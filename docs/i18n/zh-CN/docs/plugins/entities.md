@@ -240,6 +240,20 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## 生物装备 {#mob-equipment}
 
+`WornEquipment.read` 读取玩家以外的生物装备，也适用于盔甲架和人偶。在实时实例中使用 `live`。每件物品都是独立的副本。`ItemEquipment.read` 会计入对物品堆的编辑。用 `ItemEquipment.defaults(ctx, id)` 查询新物品的默认值。没有指定槽位时，`preferred_slot()` 返回主手。示例统计匹配的修饰符数量，包括隐藏的修饰符。这个数量不代表护甲值。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{ItemEquipment, Slot, WornEquipment}
+
+pub fn boot_modifiers(ctx: RegionCtx, entity: Entity) -> usize ! AbiError {
+    let gear = try WornEquipment.read(ctx, entity)
+    let boots = try gear.item(ctx, Slot.Feet) else return 0
+    let stats = try ItemEquipment.read(ctx, boots)
+    return stats.for_attribute("minecraft:armor", some(Slot.Feet)).len()
+}
+```
+
 `MobEquipment.read(ctx, mob)` 获取生物已保存的装备和基础掉落概率快照。使用 `RegionCtx` 或 `ServerCtx`，后者需要 `whole_world` 权限。实体数据不得超过 1 MiB。玩家、盔甲架和假人不使用这种掉落判定。`occupied()` 按游戏顺序列出非空槽位，依次为双手、从脚到头的护甲、身体护甲和鞍。`item(ctx, slot)` 返回独立的物品副本或 `none`。
 
 ```calx

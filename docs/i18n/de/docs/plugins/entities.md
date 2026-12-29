@@ -240,6 +240,20 @@ Eine Anweisung verfällt, wenn der Mob in seinem nächsten Zug keinen KI-Schritt
 
 ## Ausrüstung von Kreaturen {#mob-equipment}
 
+`WornEquipment.read` liest die Ausrüstung eines Lebewesens außer Spielern, auch von Rüstungsständern und Schaufensterpuppen. Verwende bei einer Live-Instanz `live`. Die Gegenstände sind Kopien. `ItemEquipment.read` berücksichtigt Änderungen am Stapel. `ItemEquipment.defaults(ctx, id)` liefert die Vorgaben eines neuen Gegenstands. Ohne Vorgabe wählt `preferred_slot()` die Haupthand. Das Beispiel zählt passende Modifikatoren, auch ausgeblendete. Die Anzahl gibt keinen Rüstungswert an.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{ItemEquipment, Slot, WornEquipment}
+
+pub fn boot_modifiers(ctx: RegionCtx, entity: Entity) -> usize ! AbiError {
+    let gear = try WornEquipment.read(ctx, entity)
+    let boots = try gear.item(ctx, Slot.Feet) else return 0
+    let stats = try ItemEquipment.read(ctx, boots)
+    return stats.for_attribute("minecraft:armor", some(Slot.Feet)).len()
+}
+```
+
 `MobEquipment.read(ctx, mob)` erfasst die gespeicherte Ausrüstung einer Kreatur und die Grundchancen, mit denen sie diese fallen lässt. Verwende `RegionCtx` oder `ServerCtx` mit `whole_world`. Die Entitätsdaten dürfen höchstens 1 MiB groß sein. Für Spieler, Rüstungsständer und Schaufensterpuppen gibt es diese Würfe nicht. `occupied()` listet die belegten Plätze in Spielreihenfolge auf, zuerst die Hände, dann die Rüstung von den Füßen bis zum Kopf, Körperpanzer und Sattel. `item(ctx, slot)` liefert eine unabhängige Kopie des Gegenstands oder `none`.
 
 ```calx

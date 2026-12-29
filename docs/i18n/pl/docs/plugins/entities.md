@@ -240,6 +240,20 @@ Polecenie przepada, jeśli mob w swojej następnej turze nie podejmuje decyzji, 
 
 ## Wyposażenie mobów {#mob-equipment}
 
+`WornEquipment.read` odczytuje wyposażenie żywej istoty innej niż gracz, także stojaka na zbroję lub manekina. W instancji działającej na żywo użyj `live`. Przedmioty są niezależnymi kopiami. `ItemEquipment.read` uwzględnia zmiany stosu. Dla nowego przedmiotu użyj `ItemEquipment.defaults(ctx, id)`. Przy braku preferencji `preferred_slot()` wybiera główną rękę. Przykład zlicza pasujące modyfikatory, także ukryte. Liczba ta nie określa wartości pancerza.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{ItemEquipment, Slot, WornEquipment}
+
+pub fn boot_modifiers(ctx: RegionCtx, entity: Entity) -> usize ! AbiError {
+    let gear = try WornEquipment.read(ctx, entity)
+    let boots = try gear.item(ctx, Slot.Feet) else return 0
+    let stats = try ItemEquipment.read(ctx, boots)
+    return stats.for_attribute("minecraft:armor", some(Slot.Feet)).len()
+}
+```
+
 `MobEquipment.read(ctx, mob)` tworzy migawkę zapisanego wyposażenia moba i podstawowych szans na jego upuszczenie. Użyj `RegionCtx` lub `ServerCtx` z uprawnieniem `whole_world`. Dane bytu muszą zmieścić się w 1 MiB. To losowanie nie dotyczy graczy, stojaków na zbroję ani manekinów. `occupied()` wylicza zajęte miejsca w kolejności używanej przez grę, najpierw obie ręce, potem zbroję od stóp do głowy, pancerz tułowia i siodło. `item(ctx, slot)` zwraca niezależną kopię przedmiotu lub `none`.
 
 ```calx

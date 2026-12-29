@@ -409,6 +409,27 @@ O sucesso da chamada apenas prepara o plano. Se o comando falhar, o uso for canc
 
 Comece com `player_item_sequence(player)` mais um. Mantenha apenas um pedido pendente por plugin e jogador. Confira o número em outra chamada e use o mesmo número se repetir o pedido. O servidor salva o recibo com o inventário. Uma falha antes de salvar ou a restauração de um backup pode reverter os dois. O Vanilla descarta os recibos ao salvar. Os dados do plugin, os comandos e os pagamentos externos são independentes.
 
+### Equipamento do jogador {#player-equipment}
+
+`PlayerEquipment.read` lê o espaço selecionado na barra rápida, a mão secundária e os quatro espaços de armadura. Altere um espaço ou chame `replace_armor` com `ArmorContents`. As peças omitidas são removidas. `clear_armor` preserva as mãos. `clear_hands_and_armor` descarta as seis pilhas. O restante do inventário fica intacto. Confira o que pode ocupar cada espaço antes da troca.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.equipment.{PlayerEquipment, Slot}
+import calcite.items.{new_item}
+
+pub fn fit_armor(ctx: RegionCtx, player: Player, sequence: i64) -> bool ! AbiError {
+    var gear = try PlayerEquipment.read(ctx, player)
+    let armor = try gear.armor(ctx)
+    if armor.feet != none or armor.head != none { return false }
+    try gear.set(Slot.Feet, some(try new_item("minecraft:iron_boots")))
+    try gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    return try gear.stage(ctx, sequence)
+}
+```
+
+Chame `stage` na mesma função com `world_write` e uma sequência positiva. Use este exemplo em um comando do jogador. Ao adaptá-lo para uma ação de uso tratada pelo plugin, altere também a mão usada na mesma transação antes de chamar `stage`. O exemplo preenche dois espaços vazios de uma vez. Sem alterações, o retorno é `false`. Se o pedido for aceito, confira `player_item_sequence` em uma chamada posterior para confirmar a transação.
+
 ### Planejar uma transferência parcial {#planning-a-partial-transfer}
 
 Passe a `StoragePlan.of` os dados exatos de `inventory_get` de um único jogador. Escolha espaços distintos de 0 a 35 na ordem de uso. Deixe os reservados de fora. Este exemplo tenta guardar 80 maçãs em apenas três espaços.

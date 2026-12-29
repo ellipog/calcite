@@ -409,6 +409,27 @@ Et vellykket kall forbereder bare planen. Hvis kommandoen mislykkes, bruken avbr
 
 Begynn med `player_item_sequence(player)` pluss én. Ha bare én uavklart forespørsel per programtillegg og spiller. Sjekk nummeret i et senere kall og bruk samme nummer når du prøver samme forespørsel på nytt. Serveren lagrer kvitteringen sammen med inventaret. Et krasj før lagring eller gjenoppretting av en sikkerhetskopi kan rulle tilbake begge. Vanilla fjerner kvitteringene ved lagring. Programtilleggets data, kommandoer og eksterne betalinger er uavhengige.
 
+### Spillerutstyr {#player-equipment}
+
+`PlayerEquipment.read` leser den valgte plassen på hurtiglinjen, den andre hånden og fire rustningsplasser. Endre én plass eller kall `replace_armor` med `ArmorContents`. Deler du utelater, fjernes. `clear_armor` lar begge hendene være i fred. `clear_hands_and_armor` forkaster alle seks stablene. Resten av inventaret er urørt. Sjekk hva som passer før du bytter en gjenstand.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.equipment.{PlayerEquipment, Slot}
+import calcite.items.{new_item}
+
+pub fn fit_armor(ctx: RegionCtx, player: Player, sequence: i64) -> bool ! AbiError {
+    var gear = try PlayerEquipment.read(ctx, player)
+    let armor = try gear.armor(ctx)
+    if armor.feet != none or armor.head != none { return false }
+    try gear.set(Slot.Feet, some(try new_item("minecraft:iron_boots")))
+    try gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    return try gear.stage(ctx, sequence)
+}
+```
+
+Kall `stage` i samme tilbakekall med `world_write` og et positivt sekvensnummer. Bruk eksemplet i spillerens egen kommando. Hvis du tilpasser det til en brukshandling tillegget overtar, må du også endre det spilleren holder i hånden som ble brukt, i samme transaksjon før du kaller `stage`. Eksemplet fyller to tomme plasser samtidig. Uten endringer får du `false`. Etter godkjenning sjekker du `player_item_sequence` i et senere kall for å bekrefte transaksjonen.
+
 ### Planlegg en delvis overføring {#planning-a-partial-transfer}
 
 Send uendrede øyeblikksbilder fra `inventory_get` for én og samme spiller til `StoragePlan.of`. Velg ulike plasser fra 0 til 35 i den rekkefølgen du vil bruke dem. Hopp over reserverte plasser. Eksemplet prøver å få plass til 80 epler på bare tre plasser.

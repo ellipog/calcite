@@ -409,6 +409,27 @@ pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
 
 从 `player_item_sequence(player)` 加一开始。每个插件对每名玩家只保留一个待确认的请求。在后续调用中检查编号，重试同一请求时使用相同编号。服务器会将回执和物品栏一起保存。保存前崩溃或恢复备份都可能使两者一起回退。原版会在保存时丢弃回执。插件数据、命令和外部支付彼此独立。
 
+### 玩家装备 {#player-equipment}
+
+`PlayerEquipment.read` 读取当前选中的快捷栏槽位、副手和四个盔甲槽。可以修改单个槽位，也可以把 `ArmorContents` 传给 `replace_armor`。未指定的部位会被清空。`clear_armor` 保留双手的物品。`clear_hands_and_armor` 会丢弃全部六个物品堆。背包的其他槽位保持不变。替换前请检查物品是否适合该槽位。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.equipment.{PlayerEquipment, Slot}
+import calcite.items.{new_item}
+
+pub fn fit_armor(ctx: RegionCtx, player: Player, sequence: i64) -> bool ! AbiError {
+    var gear = try PlayerEquipment.read(ctx, player)
+    let armor = try gear.armor(ctx)
+    if armor.feet != none or armor.head != none { return false }
+    try gear.set(Slot.Feet, some(try new_item("minecraft:iron_boots")))
+    try gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    return try gear.stage(ctx, sequence)
+}
+```
+
+在同一次回调内用 `world_write` 权限和正序号调用 `stage`。请在玩家本人的命令中使用此示例。若改为处理物品使用操作，请在调用 `stage` 前，在同一事务中修改正在使用的手中的物品。示例一次填入两个空槽。没有改动时返回 `false`。受理后，在后续调用中检查 `player_item_sequence` 以确认事务是否已提交。
+
 ### 规划部分转移 {#planning-a-partial-transfer}
 
 把同一名玩家的 `inventory_get` 原始快照传给 `StoragePlan.of`。按使用顺序选取 0 到 35 中互不重复的槽位，跳过预留槽位。这个例子只用三个槽位来装 80 个苹果。

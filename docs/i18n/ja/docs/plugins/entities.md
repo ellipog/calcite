@@ -240,6 +240,20 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## モブの装備 {#mob-equipment}
 
+`WornEquipment.read` は防具立てやマネキンを含む、プレイヤー以外の生物の装備を読み取ります。ライブインスタンスでは `live` を使います。各アイテムは独立したコピーです。`ItemEquipment.read` はスタックの編集内容を含めます。新品の既定値には `ItemEquipment.defaults(ctx, id)` を使います。指定がなければ `preferred_slot()` は利き手を返します。例では非表示のものも含めて一致する修飾子の数を数えます。防御力の値とは異なります。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{ItemEquipment, Slot, WornEquipment}
+
+pub fn boot_modifiers(ctx: RegionCtx, entity: Entity) -> usize ! AbiError {
+    let gear = try WornEquipment.read(ctx, entity)
+    let boots = try gear.item(ctx, Slot.Feet) else return 0
+    let stats = try ItemEquipment.read(ctx, boots)
+    return stats.for_attribute("minecraft:armor", some(Slot.Feet)).len()
+}
+```
+
 `MobEquipment.read(ctx, mob)` でモブに保存された装備と基本ドロップ率のスナップショットを取得します。`RegionCtx` または `ServerCtx` を使います。後者には `whole_world` が必要です。エンティティのデータは 1 MiB 以内に収めます。プレイヤー、防具立て、マネキンにはこの抽選がありません。`occupied()` は空でないスロットを両手、足から頭までの防具、胴体用の防具、鞍の順に返します。`item(ctx, slot)` はアイテムの独立したコピーか `none` を返します。
 
 ```calx

@@ -240,6 +240,20 @@ An order is dropped if the mob doesn't think in its next turn, as with `NoAI`, o
 
 ## Mob equipment
 
+`WornEquipment.read` reads a living entity other than a player, including an armor stand or mannequin. Use `live` on a live instance. Items are separate copies. `ItemEquipment.read` includes edits to the stack. Use `ItemEquipment.defaults(ctx, id)` for a new item. `preferred_slot()` falls back to the main hand. The example counts matching modifiers, including hidden ones. The count is not an armor value.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{ItemEquipment, Slot, WornEquipment}
+
+pub fn boot_modifiers(ctx: RegionCtx, entity: Entity) -> usize ! AbiError {
+    let gear = try WornEquipment.read(ctx, entity)
+    let boots = try gear.item(ctx, Slot.Feet) else return 0
+    let stats = try ItemEquipment.read(ctx, boots)
+    return stats.for_attribute("minecraft:armor", some(Slot.Feet)).len()
+}
+```
+
 `MobEquipment.read(ctx, mob)` takes a snapshot of a mob's saved equipment and base drop chances. Use a `RegionCtx` or a `ServerCtx` with `whole_world`. The entity data must fit in 1 MiB. Players, armor stands and mannequins have no such rolls. `occupied()` lists occupied slots in game order, hands first, then feet to head, body armor and saddle. `item(ctx, slot)` returns a detached item or `none`.
 
 ```calx

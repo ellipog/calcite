@@ -409,6 +409,27 @@ Pomyślne wywołanie tylko przygotowuje plan. Niepowodzenie polecenia, anulowani
 
 Zacznij od `player_item_sequence(player)` plus jeden. Dla każdej pary wtyczki i gracza pozostawiaj tylko jedno oczekujące żądanie. Sprawdź numer w późniejszym wywołaniu i użyj tego samego numeru, jeśli ponawiasz to samo żądanie. Serwer zapisuje potwierdzenie razem z ekwipunkiem. Awaria przed zapisem lub przywrócenie kopii zapasowej może cofnąć oba. Vanilla usuwa potwierdzenia podczas zapisywania. Dane wtyczki, polecenia i płatności zewnętrzne są niezależne.
 
+### Wyposażenie gracza {#player-equipment}
+
+`PlayerEquipment.read` odczytuje wybrane pole paska szybkiego dostępu, drugą rękę i cztery pola zbroi. Zmień jedno pole albo wywołaj `replace_armor` z `ArmorContents`. Pominięte części znikną. `clear_armor` zachowuje przedmioty w obu rękach. `clear_hands_and_armor` usuwa wszystkie sześć stosów. Pozostałe pola pozostają bez zmian. Przed wymianą sprawdź, co pasuje do pola.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.equipment.{PlayerEquipment, Slot}
+import calcite.items.{new_item}
+
+pub fn fit_armor(ctx: RegionCtx, player: Player, sequence: i64) -> bool ! AbiError {
+    var gear = try PlayerEquipment.read(ctx, player)
+    let armor = try gear.armor(ctx)
+    if armor.feet != none or armor.head != none { return false }
+    try gear.set(Slot.Feet, some(try new_item("minecraft:iron_boots")))
+    try gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    return try gear.stage(ctx, sequence)
+}
+```
+
+Wywołaj `stage` w tej samej funkcji zwrotnej z `world_write` i dodatnim numerem sekwencji. Użyj tego przykładu w poleceniu gracza. Jeśli dostosujesz go do akcji użycia obsługiwanej przez wtyczkę, przed wywołaniem `stage` zmień też zawartość użytej ręki w tej samej transakcji. Przykład wypełnia dwa puste pola naraz. Bez zmian funkcja zwraca `false`. Po przyjęciu żądania sprawdź `player_item_sequence` w kolejnym wywołaniu, by potwierdzić transakcję.
+
 ### Planowanie częściowego przeniesienia {#planning-a-partial-transfer}
 
 Przekaż do `StoragePlan.of` niezmienione wyniki `inventory_get` dla jednego gracza. Wybierz różne sloty od 0 do 35 w kolejności użycia. Pomiń zarezerwowane sloty. Przykład próbuje umieścić 80 jabłek w zaledwie trzech slotach.
