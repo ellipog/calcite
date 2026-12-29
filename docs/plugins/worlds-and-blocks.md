@@ -264,6 +264,26 @@ fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
 
 `BlockData.parse` lets the server fill in defaults. `matches` checks only the properties written in the pattern. `merge` applies just those properties and requires a parsed pattern for the same block. `text(true)` omits defaults you left out. A block that was read, edited, merged or transformed no longer counts as a pattern: it matches only its exact state, and `merge` refuses it. `transform` uses `blocks_transform` on one state. Only `place` writes to the world, with the same `world_write` requirement as `block_set`.
 
+## Beacons
+
+`Beacon.read` takes one snapshot in the current region, or on the server with `whole_world`. It leaves the menu and payment alone. `tier` is the last base measurement, from 0 to 4. A newly loaded beacon starts at zero. A blocked beam can leave the previous tier in place. `primary` and `secondary` hold the selected `BeaconPower` values, even if the base has since shrunk. A missing block entity gives `not_found` and another type gives `bad_argument`.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.beacons.{Beacon}
+
+pub fn beacon_label(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! AbiError {
+    let beacon = try Beacon.read(ctx, world, pos)
+    var label = "{beacon.tier}"
+    for effect in beacon.pulse_effects() {
+        label.push_str(" {effect.power.id()} {effect.amplifier + 1} ({effect.ticks})")
+    }
+    return label
+}
+```
+
+`pulse_effects()` shows what a pulse would give. It cannot tell whether a beam is clear or who received an effect. Tier zero or a missing primary gives an empty list. Only tier four uses the second choice. Repeating the primary raises its `amplifier` from 0 to 1. A distinct secondary follows the primary. Each effect lasts `ticks` game ticks. `Beacon.decode(bytes)` reads one saved `minecraft:beacon` compound up to 1 MiB. Missing or unsupported powers become `none`. An absent `Levels` means zero and a malformed tier gives `bad_layout`.
+
 ## What a block is like
 
 These say what a block state is like wherever it's placed, for vanilla's blocks and plugins' own. They came with API 1.39, need no world and no capability, and work in every scope once plugins have loaded. Only a storage call, a worldgen provider's `init` and `shutdown`, and the handlers of the [action record events](events.md#blocks-items-and-inventories) get `wrong_phase`.
