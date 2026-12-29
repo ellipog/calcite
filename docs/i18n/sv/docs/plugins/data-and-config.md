@@ -95,6 +95,31 @@ De omsluter SDK:ns `load`, `save` och `forget`, som tar vilken typ som helst som
 
 När fälten ändras, höj `version`: `@save(per: Owner.Player, version: 2, migrator: "upgrade")`. En post som lagrats med en äldre version skickas till `@migrate`-funktionen `upgrade(from: i32, m: mut LinkedMap<String, Tag>) ! String` innan den läses. Ett fält som bytt namn kan fortsätta läsa sitt gamla namn med `@was("old")`. En post som lagrats med en nyare version än pluginens läses inte: `of` loggar varför och misslyckas med `bad_layout`.
 
+## Beständiga data per nyckel {#persistent-data-by-key}
+
+Använd `calcite.persistent_data` när nycklarna varierar under körning. `PersistentData.new()` skapar en tom behållare. `load(ctx, per)` och `save(ctx, per)` använder en sparad post per insticksprogram och ägare, separat från `@save`. Skicka in ett `Per` från `calcite.kit`. Det kräver `persistence` och gränsen är 1 MiB per post. I den globala instansen använder `load_player` och `save_player` ett UUID och fungerar även för frånkopplade spelare.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.kit.{Per}
+import calcite.persistent_data.{PersistentData}
+
+pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError {
+    let profile = try PersistentData.load(ctx, Per.Player(player))
+    let rank = try profile.get_or("craft/rank", 0i32)
+    var data = try PersistentData.from_item(ctx, item)
+    try data.set("made_at_rank", rank)
+    try data.write_item(ctx, mut item)
+}
+```
+
+Använd sökvägar som `craft/rank` med små ASCII-bokstäver, siffror, `_`, `-`, `.` eller `/`. På föremål ersätter `write_item` de giltiga sökvägarna i insticksprogrammets namnrymd i `custom_data`. Övriga nycklar finns kvar. Nycklar som insticksprogrammet satte på föremålet efter `from_item`, även med `put_data`, tas bort. Bygg det [redigerade föremålet](inventories.md) innan du skriver det till en plats. Klienter kan se dessa data. Behåll de värden som styr spelet på servern.
+
+`set` och `get<T>` använder `Nbt`, även för listor och nästlade behållare. Använd `set_string` och `get_string` för strängar, `set_tag` och `tag` för arrayer och andra råa taggar. `keys()` ger en ögonblicksbild. `has` kontrollerar om sökvägen finns och `has_type` kontrollerar lagrad `DataKind`. Om sökvägen saknas får du `none` eller standardvärdet som skickades till `get_or`. Fel typ ger `bad_layout` även om bara heltalsbredden skiljer sig. Inuti en `@nbt`-post breddas ett mindre heltal, som överallt annars.
+
+`copy_to(mut target, false)` behåller befintliga värden. Skicka in `true` för att skriva över värden med samma nyckel. `bytes()` kodar en namnlös sammansatt NBT-tagg med relativa sökvägar. `read_bytes(bytes)` ersätter innehållet och `read_bytes(bytes, false)` slår ihop data och väljer de inlästa värdena vid konflikter. Gränsen är 64 nästlade behållare och 2 MiB för både kodade data och beräknad minnesanvändning. Om importen misslyckas förblir innehållet oförändrat.
+
 ## Dataanrop {#data-calls}
 
 Dessa fungerar i en region och i den globala instansen, och kräver `persistence`.
@@ -119,6 +144,38 @@ Värden läser filen när pluginen laddas, och igen när en [live-omladdning](re
 | --- | --- | --- |
 | `config_read()` | Texten i `config.toml` som den är den här ticken. Region eller global instans. | |
 | `config_write_default(toml)` | Skriver `toml` som konfigurationen om det inte finns någon fil ännu, eller lägger till nycklarna från den som filen saknar. Filen skrivs när laddningen lyckas. `@config` anropar det. Global instans, bara i laddningsfasen. | `bad_argument` om `toml` inte är TOML. `io_error` om den befintliga filen inte kan läsas. En fil som inte kan skrivas loggas. `wrong_phase` efter laddningen. |
+
+## Konfigurationsavsnitt {#config-sections}
+
+Använd `calcite.configuration` för nästlade inställningar eller nycklar som blir kända först när programmet körs. Sökvägar följer TOML:s regler för citattecken. `quote` gör vilket namn som helst till en enda del av sökvägen, även om det innehåller en punkt eller ett citattecken. Värdet 3 används bara om inställningen saknas. Ogiltig sökväg, fel typ eller ett värde utanför intervallet ger ett fel.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section, quote}
+
+fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
+    let settings = try Section.read(ctx)
+    match settings.get_int("worlds.{quote(world)}.homes", 1, 32) {
+        ok(limit) => return limit ?? 3,
+        err(e) => {
+            try ctx.log(LOG_LEVEL_WARN, "config.toml: {e}")
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        },
+    }
+}
+```
+
+`keys()` listar namnen i ett avsnitt och `paths()` sökvägen till varje nyckel på alla nivåer. `set_defaults` och `add_default` anger reservvärden. `is_set` bortser från dem och `has` räknar med dem. `section` ger en fristående kopia. `set` och `remove` ändrar kopian i minnet. `encode()` ger kontrollerad TOML utan kommentarer och reservvärden. Vid inläsning lägger `write_defaults` till de av avsnittets värden som saknas i `config.toml`, även reservvärdena.
+
+## Serverns inställningar för att dölja malm {#server-ore-settings}
+
+Begär `commands` och `ore_settings` i `plugin.toml` (`api_version = "1.68"`) och be ägaren [bevilja behörigheten uttryckligen](../guide/configuration.md#anti-xray). Låt bara administratörer använda kommandot. Använd `try ctx.ore_setting("hide-ores", "true")` i en kommandohanterare för en region, den globala instansen eller servern. Ange varje nyckel högst en gång per kommando.
+
+`hide-ores` och `hide-ores-raycast` tar `true` eller `false`. `hide-ores-decoys` tar `false`, `veins`, `true` (samma som `veins`) eller `full`. `hide-ores-extra-blocks` tar upp till 64 registrerade block-id:n avgränsade med kommatecken, som `vault,trial_spawner`. En tom sträng tömmer listan. Gränsen är 4096 byte inklusive namnrymder.
+
+Ett lyckat anrop köar ändringen. Om hanteraren slutförs utan fel eller felsvar sparar Calcite ändringarna tillsammans utanför ticktråden till nästa start. Kontrollera loggen för gamla och nya värden eller ett skrivfel.
+
+En upprepad nyckel eller en pågående skrivning ger `conflict`. En ogiltig nyckel eller ett ogiltigt värde ger `bad_argument`, ett okänt block ger `not_found` och anrop utanför ett kommando, även vid kommandoförslag, ger `wrong_phase`. Vid inspelning, uppspelning och avstängning eller när skrivning är inaktiverad får du `denied`. Servern nekar ändringar av inställningar som styrs av miljövariabler och tvetydiga poster i filen.
 
 ## Datamappen {#the-data-folder}
 

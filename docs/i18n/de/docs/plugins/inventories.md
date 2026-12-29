@@ -107,6 +107,10 @@ Mit `change` prüfst du die Änderungen am Stapel. `component` liest den tatsäc
 
 `put_data` und `put_tag` speichern für den Client sichtbare `custom_data` in einem Namensraum. Verlass dich bei Ladungen oder Eigentumsfragen nie auf diese Daten. Private Komponenten bleiben auf dem Server, können aber von anderen Server-Plugins gelesen werden.
 
+Binde einen einzelnen Stapel mit `edit.bind_to(ctx, owner)` an die UUID des Spielers. Lies die Bindung mit `edit.bound_to(ctx)` oder entferne sie mit `edit.unbind(ctx)`. Speichere den geänderten Stapel. Die UUID ist in `minecraft:custom_data` unter `calcite:soulbound` sichtbar. Ältere Server ohne diese Funktion behandeln sie als gewöhnliche Daten.
+
+Der Besitzer kann den Gegenstand verschieben und anlegen, aber weder wegwerfen noch in eine Truhe legen. Ein gebundener Block lässt sich nicht platzieren. Ein gebundenes Boot, eine Lore, ein Rüstungsständer oder ein Gemälde schon, und beim Abbauen wird daraus ein gewöhnlicher Gegenstand. Er bleibt beim Tod erhalten, auch mit dem Fluch des Verschwindens. Die Einschränkung gilt auch für Bündel und Kisten, die ihn enthalten. Trichter können ihn nicht bewegen. Verbrauch und Verschleiß bleiben möglich. Operatoren und Plugins mit Schreibzugriff können ihn weiterhin ersetzen oder entfernen.
+
 ### Individuelle Gegenstandsbeschreibungen {#lore-per-viewer}
 
 Mit `player_item_lore(player, rows)` zeigst du einem Spieler andere Beschreibungen an, ohne die Gegenstände selbst zu ändern. Fülle im SDK ein `ViewerLore` mit `put(ctx, key, lines)` und sende es mit `send` aus der Region des Spielers. Jede Übertragung ersetzt alle Beschreibungen, die dein Plugin diesem Spieler bisher angezeigt hat. Eine leere Übertragung entfernt sie alle. Die Anzeige gilt, bis der Spieler die Verbindung trennt oder das Plugin neu geladen wird.
@@ -266,7 +270,7 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-Das Plugin fordert `commands`, `events`, `persistence`, `virtual` und `world_write` an. Unter [Ereignisse](events.md#blocks-items-and-inventories) erfährst du mehr über die Phasen und darüber, wie `"inventory_click"` einen Klick vorab abfangen kann. Sendet der Client einen zweiten Klick, bevor er das Ergebnis des ersten gesehen hat, leitet der Server diesen Klick nicht weiter und sendet die Menüansicht erneut. In reservierten Menüs, die nur Entnahmen zulassen, können mehrere Umschaltklicks aus demselben Tick verschiedene noch unveränderte Slots erreichen. Jeder Klick muss einzeln bestätigt werden.
+Das Plugin fordert `commands`, `events`, `persistence`, `virtual` und `world_write` an. Unter [Ereignisse](events.md#blocks-items-and-inventories) erfährst du mehr über die Phasen und darüber, wie `"inventory_click"` einen Klick vorab abfangen kann. Sendet der Client einen zweiten Klick, bevor er das Ergebnis des ersten gesehen hat, leitet der Server diesen Klick nicht weiter und sendet die Menüansicht erneut. In reservierten Menüs, die nur Entnahmen zulassen, können mehrere Umschaltklicks aus demselben Tick verschiedene noch unveränderte Slots erreichen. Diese Ausnahme gilt mit `reserved_loot_deposits = true` auch für Entnahmen aus reservierten Menüs, in denen Spieler Gegenstände ablegen können. Für das Ablegen selbst gilt sie nie. Jeder Klick muss einzeln bestätigt werden.
 
 Damit Spieler Gegenstände im Menü aufbewahren können, rufst du `inventory_set_virtual_interactive` nach `inventory_track_virtual` auf. Für die ersten beiden Reihen einer Truhe setzt du `put` und `take` jeweils auf `(1u64 << 18) - 1`. Alle übrigen Slots bleiben Schaltflächen. In den beiden Reihen lassen sich Gegenstände wie in einer Truhe verschieben. Nach jedem Klick liefert `"virtual_menu"` den neuen Inhalt der Slots. Dein Plugin verwaltet diese Gegenstände selbst. Speichere sie daher nach jedem Klick. Beim Schließen erhalten Spieler nur den Stapel am Cursor zurück. Mit `closed` erhältst du noch einmal den Inhalt der Slots.
 

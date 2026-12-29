@@ -107,6 +107,10 @@ Na mesma chamada de região, passe o conteúdo atual do espaço de `inventory_ge
 
 `put_data` e `put_tag` salvam `custom_data` com namespace visível ao cliente. Não confie nesses dados para verificar cargas ou propriedade. Componentes privados ficam no servidor e podem ser lidos por outros plugins.
 
+Vincule uma pilha com `edit.bind_to(ctx, owner)`, em que `owner` é o UUID do jogador. Consulte o vínculo com `edit.bound_to(ctx)` ou remova-o com `edit.unbind(ctx)`. Salve a pilha editada. O UUID fica visível em `minecraft:custom_data` na chave `calcite:soulbound`. Servidores antigos sem esse recurso o tratam como um dado comum.
+
+O dono pode mover e equipar o item, mas não pode jogá-lo no chão nem guardá-lo em um baú. Um bloco vinculado não pode ser colocado. Um barco, carrinho, suporte de armadura ou quadro vinculado pode, e vira um item comum ao ser quebrado. Ele mantém o item ao morrer, mesmo com a maldição do desaparecimento. A restrição também vale para trouxas e caixas que contenham o item. Funis não podem movê-lo. O item ainda pode se desgastar ou ser consumido. Operadores e plugins com permissão de escrita podem substituí-lo ou removê-lo.
+
 ### Lore por jogador {#lore-per-viewer}
 
 `player_item_lore(player, rows)` mostra a um jogador uma lore diferente nos itens, sem alterar os itens. No SDK, preencha um `ViewerLore` com `put(ctx, key, lines)` e use `send` na região do jogador. Cada envio substitui tudo o que o plugin mostrava antes a esse jogador, e um envio vazio remove tudo. A lore vale até o jogador desconectar ou o plugin recarregar.
@@ -266,7 +270,7 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-O plugin solicita `commands`, `events`, `persistence`, `virtual` e `world_write`. [Eventos](events.md#blocks-items-and-inventories) explica melhor as fases, e como `"inventory_click"` pode barrar um clique antes. Um segundo clique enviado antes de o cliente ver o resultado do primeiro não é repassado: em vez disso, o servidor reenvia a tela. Em menus reservados que só permitem retiradas, uma sequência de cliques com Shift recebidos no mesmo tick pode atingir slots distintos ainda intactos. Cada clique precisa de aprovação própria.
+O plugin solicita `commands`, `events`, `persistence`, `virtual` e `world_write`. [Eventos](events.md#blocks-items-and-inventories) explica melhor as fases, e como `"inventory_click"` pode barrar um clique antes. Um segundo clique enviado antes de o cliente ver o resultado do primeiro não é repassado: em vez disso, o servidor reenvia a tela. Em menus reservados que só permitem retiradas, uma sequência de cliques com Shift recebidos no mesmo tick pode atingir slots distintos ainda intactos. Com `reserved_loot_deposits = true`, essa exceção também vale para retiradas em menus reservados que aceitam depósitos. Ela nunca se aplica aos depósitos. Cada clique precisa de aprovação própria.
 
 Para que os jogadores possam guardar itens em uma tela assim, chame `inventory_set_virtual_interactive` depois de `inventory_track_virtual`. Para as duas primeiras linhas de um baú, `put` e `take` são ambos `(1u64 << 18) - 1`, e os outros slots continuam sendo botões. Os itens se movem como em um baú, e `"virtual_menu"` vem depois de cada clique com os slots como ele os deixou. Os itens nesses slots são do plugin, então salve-os a cada clique. Ao fechar a tela, os jogadores só recebem de volta o que está no cursor, e `closed` traz os slots mais uma vez.
 

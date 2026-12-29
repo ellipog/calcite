@@ -1,0 +1,123 @@
+/// A snapshot from the player's current entity data. Reading it doesn't load a world
+/// or check whether a bed or an anchor would still work.
+module player_history
+
+import calcite.{AbiError, BlockPos, LiveCtx, Player, RegionCtx, STATUS_BAD_LAYOUT, ServerCtx}
+import kit.{field, one_tag, required, str_required}
+import std.nbt.{Tag}
+
+/// An invocation that can read a local player's entity.
+pub interface HistoryCtx {
+    /// The context for both player and entity reads.
+    fn history_ctx(self) -> RegionCtx
+}
+
+impl HistoryCtx for RegionCtx {
+    fn history_ctx(self) -> RegionCtx {
+        return self
+    }
+}
+
+impl HistoryCtx for ServerCtx {
+    fn history_ctx(self) -> RegionCtx {
+        return RegionCtx { token: self.token }
+    }
+}
+
+impl HistoryCtx for LiveCtx {
+    fn history_ctx(self) -> RegionCtx {
+        return RegionCtx { token: self.token }
+    }
+}
+
+/// A dimension ID and block. The world needn't be loaded.
+pub struct RememberedBlock {
+    pub dimension: String
+    pub pos: BlockPos
+}
+
+/// The player's chosen spawn, before the game searches for a safe place to stand.
+pub struct RespawnPoint {
+    pub block: RememberedBlock
+    pub yaw: f32
+    pub pitch: f32
+    pub forced: bool
+}
+
+/// The player's warnings from sculk shriekers. Both times are in ticks.
+pub struct Warnings {
+    pub level: i32
+    pub since_warning: i32
+    pub cooldown: i32
+}
+
+/// What the player's entity remembers. The score here is the one on the death screen.
+pub struct PlayerHistory {
+    pub score: i32
+    pub sleep_ticks: i16
+    pub exhaustion: f32
+    pub previous_game_mode: u32?
+    pub seen_credits: bool
+    pub last_death: RememberedBlock?
+    pub respawn: RespawnPoint?
+    pub warnings: Warnings
+}
+
+fn remembered(data: LinkedMap<String, Tag>) -> RememberedBlock ! String {
+    let name = try str_required(data, ["dimension"])
+    let pos: BlockPos = try required(data, ["pos"])
+    return RememberedBlock { dimension: name, pos: pos }
+}
+
+impl PlayerHistory {
+    /// Reads one full entity compound, subject to the same size and scope limits as
+    /// `entity_nbt_read`. Keep the result for the rest of the call.
+    pub fn read<C: HistoryCtx>(ctx: C, player: Player) -> PlayerHistory ! AbiError {
+        let here = ctx.history_ctx()
+        let entity = try here.player_entity(player)
+        let data = try one_tag(try here.entity_nbt_read(entity))
+        return match PlayerHistory.from_nbt(data) {
+            ok(history) => history,
+            err(_) => fail AbiError { code: STATUS_BAD_LAYOUT },
+        }
+    }
+
+    /// Use a compound you have already read. An absent optional field gives `none`.
+    /// A present field of the wrong type is an error.
+    pub fn from_nbt(tag: Tag) -> PlayerHistory ! String {
+        let Tag.Compound(data) = tag else fail String("expected a player compound")
+        let score: i32 = try required(data, ["Score"])
+        let sleep: i16 = try required(data, ["SleepTimer"])
+        let exhaustion: f32 = try required(data, ["foodExhaustionLevel"])
+        let credits: bool = try required(data, ["seenCredits"])
+        let mode: i32? = try field(data, ["previousPlayerGameType"])
+        var previous: u32? = none
+        if let id = mode {
+            if id < 0 or id > 3 { fail String("invalid previousPlayerGameType") }
+            previous = some(u32.wrap(id))
+        }
+        let tracker = data.find("warden_spawn_tracker") else fail String("missing warden_spawn_tracker")
+        let Tag.Compound(w) = tracker else fail String("expected warden_spawn_tracker to be a compound")
+        let level: i32 = try required(w, ["warning_level"])
+        let since: i32 = try required(w, ["ticks_since_last_warning"])
+        let cooldown: i32 = try required(w, ["cooldown_ticks"])
+        var death: RememberedBlock? = none
+        if let last = data.find("LastDeathLocation") {
+            let Tag.Compound(at) = last else fail String("expected LastDeathLocation to be a compound")
+            death = some(try remembered(at))
+        }
+        var respawn: RespawnPoint? = none
+        if let point = data.find("respawn") {
+            let Tag.Compound(at) = point else fail String("expected respawn to be a compound")
+            let yaw: f32 = try required(at, ["yaw"])
+            let pitch: f32 = try required(at, ["pitch"])
+            let forced: bool? = try field(at, ["forced"])
+            respawn = some(RespawnPoint { block: try remembered(at), yaw: yaw, pitch: pitch, forced: forced ?? false })
+        }
+        return PlayerHistory {
+            score: score, sleep_ticks: sleep, exhaustion: exhaustion,
+            previous_game_mode: previous, seen_credits: credits, last_death: death, respawn: respawn,
+            warnings: Warnings { level: level, since_warning: since, cooldown: cooldown },
+        }
+    }
+}

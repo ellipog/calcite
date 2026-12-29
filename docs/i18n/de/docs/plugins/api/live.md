@@ -1301,7 +1301,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## live_container
 
-Der Container an einer Blockposition, etwa eine Truhe. Bei Doppeltruhen umfasst er beide Hälften. Fehlt ein Container, lautet das Ergebnis `not_found`.
+Der Container an einer Blockposition, etwa eine Truhe. Bei Doppeltruhen umfasst er beide Hälften. Fehlt ein Container, lautet das Ergebnis `not_found`. Das gilt auch für Blöcke anderer Plugins mit `container` und `container_shared` in der Definition: Deren Instanz antwortet wie bei einem Trichter. Liefert die Anzahl der Slots. Für Container des eigenen Plugins und, solange dieses Plugin selbst einen solchen Aufruf beantwortet, auch für die anderer Plugins ist das Ergebnis `not_found`. Der Zugriff auf die Behälter eines anderen Plugins ist ab Plugin-API 1.64 möglich; ein Aufrufer, der ältere Server unterstützt, sollte zuerst prüfen, dass `abi_version()` mindestens `0x10040` (1.64) ist.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ Ergebnis: `bytes`. Für jeden belegten Slot zuerst die Slotnummer und die Länge
 
 ## live_container_set
 
-Setzt den Inhalt eines Containerslots und benachrichtigt alle Beobachter. Schützt ein anderes Plugin den Container oder eine der beiden Hälften einer Doppeltruhe, lautet das Ergebnis `conflict`.
+Setzt den Inhalt eines Containerslots und benachrichtigt alle Beobachter. Schützt ein anderes Plugin den Container oder eine der beiden Hälften einer Doppeltruhe, lautet das Ergebnis `conflict`. Konnte das Plugin, dem der Container gehört, den Stapel nicht annehmen, lautet das Ergebnis `not_found`; es kann ihn aber schon abgelegt haben, bevor es scheiterte.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2406,3 +2406,192 @@ int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_
 | `on` | `bool` | `true` pausiert ihn, `false` setzt ihn fort. |
 
 Gibt bei Erfolg 0 zurück.
+
+## live_storage_read
+
+Liest über eine Seite den Ressourcenspeicher anderer Plugins an einer Position, so wie die Transfer API von Fabric einen `Storage<T>` liest. Erreichbar ist nur ein Block, dessen Definition `storage: 1b` hat. Seine Instanz beantwortet `storage_read`. Liefert `not_found`, wenn es dort keinen Speicher dieser Art gibt, die Instanz des Blocks nicht antwortet, der Speicher eines dritten Plugins erreicht würde, die Ressourcen-IDs unbekannt sind oder die Zeit im Tick für Speicher anderer Plugins aufgebraucht ist. Auch der eigene Speicher des Plugins und Vanilla-Blöcke ergeben `not_found`. Verfügbar ab Plugin-API 1.69. Wer ältere Server unterstützt, sollte zuerst prüfen, ob `abi_version()` mindestens `0x10045` ist.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 451 | 1.69 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_storage_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | Die Seite: 0 unten, 1 oben, 2 Norden, 3 Süden, 4 Westen, 5 Osten oder 6 für keine. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Was der Speicher enthält. |
+
+Ergebnis: `bytes`. Jede über die Seite erreichbare Ansicht der Reihe nach: ihre Länge als `u32`, die Länge der Variante als `u32`, die Variante sowie Menge und Kapazität als `i64`, alle in Little-Endian-Reihenfolge.
+
+## live_storage_move
+
+Legt eine Ressource in den Speicher anderer Plugins an einer Position oder entnimmt sie, wie `Storage.insert` und `Storage.extract` der Transfer API von Fabric. Erreichbar ist nur ein Block, dessen Definition `storage: 1b` hat. Seine Instanz beantwortet `storage_move`. Nur dieselbe Ressource mit denselben Komponenten wird bewegt. Ist `simulate` wahr, ändert sich nichts und die Antwort gibt nur an, wie viel bewegt würde. Liefert `bad_argument` bei einer negativen Menge, einer Seite über 6, einer unbekannten Art oder Ressource, einer fehlerhaften Variante oder einer leeren Variante bei Gegenständen und Flüssigkeiten, `conflict`, wenn eine echte Bewegung verlangt wird und ein anderes Plugin den Block schützt, und `not_found`, wenn es keinen solchen Speicher gibt, die Instanz des Blocks fehlschlägt, der Speicher eines dritten Plugins erreicht würde oder die Zeit im Tick aufgebraucht ist. Ein Besitzer kann die Ressource bewegen und danach fehlschlagen. Keine Transaktion macht das rückgängig. Der eigene Speicher des Plugins und Vanilla-Blöcke ergeben `not_found`. Verfügbar ab Plugin-API 1.69. Wer ältere Server unterstützt, sollte zuerst prüfen, ob `abi_version()` mindestens `0x10045` ist.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 452 | 1.69 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | Die Seite: 0 unten, 1 oben, 2 Norden, 3 Süden, 4 Westen, 5 Osten oder 6 für keine. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Was der Speicher enthält. |
+| `variant` | `bytes` | Die Ressourcenvariante: bei Energie leer. Bei einem Gegenstand oder einer Flüssigkeit die Laufzeit-ID als `u32` in Little-Endian-Reihenfolge und, falls sie Komponenten hat, ein namenloses binäres NBT-Compound. |
+| `amount` | `i64` | Die Höchstmenge: Stückzahl der Gegenstände, Droplets einer Flüssigkeit oder Energieeinheiten. |
+| `take` | `bool` | Ob entnommen wird, sonst wird eingelegt. |
+| `simulate` | `bool` | Ob nur gemeldet wird, wie viel bewegt würde. |
+
+Ergebnis: `i64`. Die bewegte Menge oder, mit `simulate`, die Menge, die bewegt würde: Stückzahl der Gegenstände, Droplets einer Flüssigkeit oder Energieeinheiten.
+
+## live_entity_swing_animation
+
+Bewegt den Arm eines Lebewesens sofort. Es gelten die Regeln von `live_entity_swing` mit frei wählbarer Animation und Grunddauer.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 462 | 1.74 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein Spieler, Mob oder Rüstungsständer. |
+| `hand` | `u32` | 0 für die Haupthand, 1 für die Nebenhand. |
+| `kind` | `u32` | 0 ohne Animation, 1 für einen Schlag, 2 für einen Stich. |
+| `duration` | `i32` | Grunddauer in Ticks, mindestens null. |
+| `to_self` | `bool` | Die Animation auch an den Spieler senden, der den Arm bewegt. |
+
+Gibt bei Erfolg 0 zurück.
+
+## live_entity_get
+
+Liest einen der Zahlenwerte einer Entität, die `live_entity_set` setzt. Bisher ist das nur `fishing_max_distance`, jeder andere liefert `unsupported`. Liefert `bad_argument` für eine Entität ohne diesen Wert und für einen Wert, den es nicht gibt, und `stale_handle` für eine Entität, die nicht mehr da ist.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 465 | 1.78 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Die Entität. |
+| `what` | [`enum:LiveField`](types.md#livefield) | Die Auswahl. |
+
+Ergebnis: `f64`. Der Wert, bei Wahrheitswerten 0 oder 1.
+
+## live_entity_hurt_animation
+
+Zeigt die Trefferanimation sofort an. Für Empfänger und Richtung gilt dasselbe wie bei `entity_hurt_animation`. Die Entität erleidet weder Schaden noch Rückstoß.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 467 | 1.79 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Der Spieler, Mob oder Rüstungsständer, der getroffen erscheinen soll. |
+| `yaw` | `f32` | Richtung des Treffers in Grad, von vorn im Uhrzeigersinn gemessen. Der Wert muss endlich sein. Er wirkt nur auf die Kamera des betroffenen Spielers. |
+| `viewer` | [`handle:player`](README.md#handles) | Ein einzelner Empfänger, auch der betroffene Spieler selbst. Ohne Angabe sehen alle Spieler, die die Entität verfolgen, den Treffer außer dem Betroffenen. Kann das Null-Handle sein. |
+| `to_self` | `bool` | Den Treffer zusätzlich dem betroffenen Spieler zeigen, neben dem Empfänger oder den verfolgenden Spielern. Bei anderen Entitäten wird diese Angabe ignoriert. |
+
+Gibt bei Erfolg 0 zurück.
+
+## live_minecart_explode
+
+Lässt eine TNT-Lore sofort explodieren. Gibt bei einer Explosion true zurück. Die Lore bestimmt die Stärke. Eine gezündete Lore verschont Schienen und die Blöcke darunter. Ist `tnt_explodes` aus, explodiert die Lore nicht und wird nur entfernt, wenn sie bereits gezündet ist. Ergibt `conflict`, wenn eine Schutzregel ablehnt, die Lore bereits explodiert, sie in diesem Tick zu einer anderen Region gehört oder ihre eigene Bewegung oder Stärke nicht endlich ist. In einem nicht vollständig geladenen Chunk ergibt sich `not_found`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 470 | 1.83 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | Eine TNT-Lore. |
+| `igniter` | [`handle:entity`](README.md#handles) | Wem der Schaden zugerechnet wird, oder 0 für den, der die Lore gezündet hat. Kann das Null-Handle sein. |
+| `speed` | `f64` | Die Geschwindigkeit in Blöcken pro Tick. Mehr Geschwindigkeit verstärkt die Explosion, bis zu einem Wert von 5. Mit -1 gilt die eigene horizontale Geschwindigkeit der Lore. Andere negative oder nicht endliche Werte ergeben `bad_argument`. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_raider
+
+Liest den aktuellen Überfall eines geladenen Angreifers. Eine ausstehende Änderung kann `conflict` ergeben.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.84 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Eine Hexe, ein Illager oder ein Verwüster. |
+
+Ergebnis: [`layout:LiveRaider`](types.md#liveraider). Welt und Zugehörigkeit des Angreifers.
+
+## live_raider_join
+
+Nimmt einen Angreifer in die letzte Welle eines Überfalls auf, wie es das Spiel beim Rekrutieren tut. Er führt die Welle nie an. Gibt false zurück, wenn der Überfall ihn bereits mitzählt. Ergibt `not_found`, wenn es den Überfall nicht gibt oder der Chunk des Angreifers oder des Zentrums nicht vollständig geladen ist. Ergibt `conflict`, wenn eine Schutzregel ablehnt, ein anderer Überfall den Angreifer mitzählt, der Überfall vorbei, nicht aktiv oder nicht der nächste im Umkreis von 96 Blöcken ist, die Spielregel `raids` aus ist, der Angreifer in einer anderen Welt ist, nicht rekrutiert werden darf oder seit über 2.400 Ticks untätig ist, oder eine Region ihn gerade bearbeitet.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 472 | 1.84 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_raider_join(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein lebender Angreifer. |
+| `world` | [`handle:world`](README.md#handles) | Die gemeinsame Welt von Angreifer und Überfall. |
+| `raid` | `i32` | ID des Überfalls. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_raider_leave
+
+Nimmt einen Angreifer aus seinem Überfall, ohne dass es jemandem angerechnet wird. Gibt false zurück, wenn kein Überfall ihn mitzählte. Ergibt `not_found`, wenn sein Chunk nicht vollständig geladen ist, und `conflict`, wenn eine Schutzregel beim Angreifer oder im Zentrum des Überfalls ablehnt oder eine Region ihn gerade bearbeitet.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 473 | 1.84 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein lebender Angreifer. |
+| `may_rejoin` | `bool` | Ob er wieder rekrutiert werden darf. Mit true kann ihn ein naher Überfall innerhalb einer Sekunde zurückholen. Gilt auch für einen Angreifer außerhalb eines Überfalls. |
+
+Gibt 1 für ja und 0 für nein zurück.

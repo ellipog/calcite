@@ -302,7 +302,7 @@ Um jogador clicou em um contêiner aberto ou no próprio inventário, inclusive 
 | `button` | `i32` | não | O botão do mouse ou a tecla da barra rápida. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | não | A ação do clique. |
 | `carried` | `item` | não | A pilha no cursor, omitida se vazia. Opcional. |
-| `reserved_view` | `i64` | não | O número da visualização do menu reservado que só permite retirar itens. Desde a versão 1.62. Opcional. |
+| `reserved_view` | `i64` | não | O número da visualização do menu reservado. Desde a versão 1.62. Opcional. |
 | `reserved_by` | `str` | não | O plugin proprietário desta visualização reservada. Desde a versão 1.62. Opcional. |
 | `loot_prepare` | `bool` | não | Vale `true` na segunda chamada, que só o proprietário recebe após as demais verificações passarem. Desde a versão 1.62. Opcional. |
 | `loot_approve` | `bool` | sim | Somente o proprietário pode aprovar o clique. Ele precisa definir `true` nas duas chamadas e pode retirar a aprovação com `false`. Desde a versão 1.62. Opcional. |
@@ -321,7 +321,7 @@ Um jogador está abrindo um contêiner.
 | `pos` | `block_pos` | não | O bloco do contêiner. É omitido se não houver bloco, como no contêiner de uma entidade. Opcional. |
 | `inventory` | [`handle:inventory`](README.md#handles) | não | O inventário do contêiner. |
 | `reserved_by` | `str` | não | O plugin que reservou este recipiente ainda fechado. Desde a versão 1.62. Opcional. |
-| `loot_action` | [`enum:LootAction`](types.md#lootaction) | sim | Somente o proprietário pode pedir um novo sorteio ou retomar uma visualização salva. O valor `none` retira a solicitação. Desde a versão 1.62. Opcional. |
+| `loot_action` | [`enum:LootAction`](types.md#lootaction) | sim | Somente o proprietário pode pedir `roll` (um novo sorteio) ou `resume` (retomar uma visualização salva). O valor `none` retira a solicitação. Desde a versão 1.62. Opcional. |
 | `loot_result` | [`enum:LootAction`](types.md#lootaction) | não | Somente o proprietário recebe o resultado. Com `resume`, o inventário fica vazio. Com `roll`, ele contém os novos itens. Desde a versão 1.62. Opcional. |
 
 ## container_close
@@ -1287,6 +1287,7 @@ Este evento ocorre antes que um jogador lance uma flecha, um foguete com uma bes
 | `item` | `str` | não | O ID de registro do item usado como projétil ou da pilha que lhe deu origem, como `minecraft:arrow`. Ausente para anzóis. Opcional. |
 | `pos` | `vec3` | não | A posição de lançamento, em blocos. |
 | `velocity` | `vec3` | sim | A velocidade inicial, em blocos por tick. Cada componente alterado deve ser finito e estar entre -10 e 10, inclusive. |
+| `fishing_max_distance` | `f64` | sim | Somente ao lançar a vara de pesca. O mais longe que o anzol pode ficar de seu dono, em blocos, 32 no início. Um handler pode definir um valor acima de 0 e até 512 e não pode apagá-lo. Opcional. |
 
 ## recipe_book_place
 
@@ -1517,3 +1518,94 @@ A bancada de ferraria encontrou um resultado para os itens atuais. Os manipulado
 | `result` | `item` | sim | O resultado que o jogador receberá, omitido quando não há resultado. Para removê-lo, defina uma sequência vazia de bytes. Opcional. |
 | `template_cost` | `i32` | sim | Quantos moldes usar, de zero à quantidade no espaço. |
 | `addition_cost` | `i32` | sim | Quantas adições usar, de zero à quantidade no espaço. |
+
+## projectile_enter_liquid
+
+Um projétil entrou na água ou na lava. O servidor registra cada entrada ao longo do trajeto, inclusive em blocos encharcados, e examina até 256 células por trecho. Surgir ou permanecer no líquido não conta como entrada. Não é possível cancelar este evento.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 96 | 1.71 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | não | O projétil. Compare o identificador com o de `projectile_fired` para saber qual item o lançou. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo do projétil. |
+| `pos` | `block_pos` | não | O primeiro bloco do trecho de líquido em que o projétil entrou. |
+| `fluid` | `str` | não | `minecraft:water` ou `minecraft:lava`. |
+| `shooter` | [`handle:entity`](README.md#handles) | não | A entidade viva à qual o projétil pertence, se estiver disponível neste mundo. Opcional. |
+
+## jukebox_playlist_advance
+
+Uma jukebox está prestes a trocar um disco com o recipiente acima dela. Cancelar mantém as duas pilhas no lugar. O cursor fica no espaço escolhido. Se o disco anterior ia tocar de novo, ele toca. Uma jukebox vazia pode tentar novamente no próximo tick.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 97 | 1.73 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | A jukebox. |
+| `playlist` | `block_pos` | não | O recipiente acima dela. |
+| `inventory` | [`handle:inventory`](README.md#handles) | não | Uma cópia da lista de reprodução somente para leitura, válida apenas neste manipulador. Em um baú duplo, só a metade acima da jukebox. |
+| `slot` | `i32` | não | O espaço escolhido na lista, contado a partir de zero. |
+| `next_disc` | `item` | não | O disco nesse espaço. |
+| `current_disc` | `item` | não | O disco na jukebox, omitido quando vazia. Opcional. |
+
+## experience_orb_rules
+
+Define como os orbes de experiência se juntam e são coletados em todos os mundos neste tick. Cada tick começa com os valores padrão do Vanilla.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 98 | 1.75 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `merge_distance` | `f64` | sim | A quantos blocos além de cada lado da sua caixa delimitadora um orbe procura outros para se juntar, de 0 a 8. O padrão é 0,5. |
+| `combine_values` | `bool` | sim | Se orbes de qualquer valor se juntam em um só com o total, até 32.767 pontos de experiência. O padrão é false, e só se juntam os mesmos orbes que no Vanilla. |
+| `pickup_limit` | `i32` | sim | Quantos orbes um jogador coleta de uma vez, de 1 a 1.024. O padrão é 1. Com espera 0, podem vir de várias pilhas. Caso contrário, só da primeira. |
+| `pickup_delay` | `i32` | sim | Ticks até a próxima coleta, de 0 a 20. O padrão é 2. |
+
+## player_client_tick_end
+
+O servidor está processando um pacote `client_tick_end` antes de zerar os indicadores de movimento do jogador. O cliente pode enviar vários em um tick do servidor ou nenhum.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 99 | 1.76 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+
+## player_sign_command
+
+Disparado antes de cada comando do lado clicado de uma placa com comandos habilitados. Cancelar interrompe o comando e o restante das ações do clique. Só um plugin com `console` pode alterar o comando.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 100 | 1.76 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que clicou na placa. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo da placa. |
+| `pos` | `block_pos` | não | A posição do bloco da placa. |
+| `front` | `bool` | não | Verdadeiro para a frente da placa e falso para o verso. |
+| `command` | `str` | sim | O comando sem a primeira `/` inicial, se houver. |
+
+## player_natural_spawning
+
+Chamado no máximo uma vez por tick para cada jogador que não seja espectador, antes da geração natural e somente quando algum tipo de criatura está abaixo do seu limite. Um jogador que está se desconectando não é consultado e conta com o raio padrão. Cancelar exclui a contribuição desse jogador naquele tick. Outro jogador ainda pode permitir o mesmo chunk.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 101 | 1.82 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador, inclusive no modo criativo. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo do jogador. |
+| `radius` | `i32` | sim | O raio em chunks, inicialmente 8. Aceita inteiros de 0 a 8. Zero não contribui com nenhum chunk. Um grupo só pode começar em um chunk válido cuja distância horizontal até o centro em blocos seja menor que 16 vezes o raio. |

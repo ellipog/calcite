@@ -200,11 +200,11 @@ fn places(input: List<u8>) -> List<(i32, i32, i32)> {
 1. **Carga.** `part_load` se ejecuta en el heap normal, antes de que se abra ningún mundo. Registra aquí los bloques, objetos, comandos y canales. Nada de lo que guarda en memoria llega a la instancia.
 2. **Inicio.** Cuando los mundos están abiertos se crea la instancia y recibe `start`. Después llegan `chunk_load` por cada chunk cargado con entidades de bloque del plugin, `entity_load` por cada entidad de sus tipos y `player_join` por cada jugador.
 3. **Funcionamiento.** Ticks, callbacks y lo demás.
-4. **Parada.** `save` y después `stop` llegan antes del último guardado. La memoria se libera con el servidor.
+4. **Parada.** Los menús abiertos del plugin se cierran, con `menu_close` para cada uno, así que lo que el cursor tiene ahí puede volver a su jugador. Después llegan `save` y luego `stop`, antes del último guardado. La memoria se libera con el servidor.
 
 Un `/restart` precalentado entrega el mundo a un proceso nuevo. La instancia antigua recibe `save` antes de eso, pero no `stop`, y el proceso nuevo inicia la suya. Si el reinicio falla, la instancia antigua sigue con todo lo que tiene en memoria. Los jugadores siguen en la partida, y los que tienen el mod del plugin conservan sus canales e IDs. Todos se configuran de nuevo, con una breve pantalla de carga, si ha cambiado lo que registran los plugins o lo que envió `pack_registry_send`.
 
-`/plugin reload` sustituye la instancia. La antigua recibe `entity_save` por sus entidades, `save` y `stop`, como cuando se detiene el servidor. Después se ejecuta `on_unload` en el heap normal, sin la instancia. La nueva recibe la llamada de tipo `CALL_KIND_RELOAD` en el ámbito global si la parte la pasa, luego `start`, y `chunk_load`, `entity_load` y `player_join` por todo lo que hay, como tras un reinicio. Sus menús se cierran. Si la versión nueva se rechaza después de que la antigua se haya detenido, la memoria de la antigua sigue ahí, y vuelve a recibir `start` y lo demás. Así que vacíalo todo en `start`. Un plugin que registra bloques solo se puede recargar donde lo permiten las [reglas de recarga](reloading.md#when-its-refused).
+`/plugin reload` sustituye la instancia. La antigua recibe `menu_close` por sus menús abiertos, `entity_save` por sus entidades, `save` y `stop`, como cuando se detiene el servidor. Después se ejecuta `on_unload` en el heap normal, sin la instancia. La nueva recibe la llamada de tipo `CALL_KIND_RELOAD` en el ámbito global si la parte la pasa, luego `start`, y `chunk_load`, `entity_load` y `player_join` por todo lo que hay, como tras un reinicio.  Si la versión nueva se rechaza después de que la antigua se haya detenido, la memoria de la antigua sigue ahí, y vuelve a recibir `start` y lo demás. Así que vacíalo todo en `start`. Un plugin que registra bloques solo se puede recargar donde lo permiten las [reglas de recarga](reloading.md#when-its-refused).
 
 ### Ticks {#ticks}
 
@@ -241,7 +241,7 @@ Un `data_write` solo cuenta si la llamada en la que está no falla. El servidor 
 
 ### Fallos {#faults}
 
-Una llamada que entra en pánico o agota su presupuesto se detiene, y se libera la memoria de la instancia. Lo que había cambiado en el mundo con funciones `live_*` se queda. Lo que había pedido a la API normal se descarta. Sus menús abiertos se cierran. La llamada siguiente crea una instancia nueva y la inicia como arriba, normalmente dentro del mismo tick.
+Una llamada que entra en pánico o agota su presupuesto se detiene, y se libera la memoria de la instancia. Lo que había cambiado en el mundo con funciones `live_*` se queda. Lo que había pedido a la API normal se descarta. Sus menús abiertos se cierran. La llamada siguiente crea una instancia nueva y la inicia como arriba, normalmente dentro del mismo tick, o en el siguiente tick tras una llamada que agotó su presupuesto. Los eventos y las tareas también se ejecutan en la instancia, así que uno de ellos que falle la termina del mismo modo, y lo que tenía se pierde sin un `save`.
 
 Una llamada que devuelve un estado negativo también es un fallo, pero la memoria no se libera: la misma instancia vuelve a recibir `start`, `chunk_load` y lo demás. Así que vacíalo todo en `start`, o cada entidad de bloque estará dos veces. Mejor aún, no devuelvas nunca un estado negativo. Registra el error y devuelve 0, como hace el ejemplo.
 
@@ -332,16 +332,21 @@ Los comandos, las estructuras y los objetos ponen NBT en una entidad de bloque s
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Añaden una, sueltan una pila, quitan una. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | La ponen en un sitio, la mueven hasta donde dejan los bloques, fijan su velocidad, la llevan a otro mundo. |
 | `live_entity_set` | Fija un número suyo, según un `LIVE_FIELD_*`: la salud en medios corazones, el fuego en ticks, la distancia de caída en bloques, etc. |
+| `live_entity_get` | Lee un número suyo, según un `LIVE_FIELD_*`. Por ahora solo `LIVE_FIELD_FISHING_MAX_DISTANCE`, lo lejos que puede estar un anzuelo de su dueño. La mayoría de los demás los dan `live_entity` y `live_entity_read`. |
 | `live_entity_read`, `live_entity_write` | Sus datos guardados, leídos y combinados como hace `/data`. Más lentas que las demás. |
 | `live_entity_kept`, `live_entity_keep` | Los datos propios del plugin en una entidad, cualquiera, guardados con ella. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Le hacen daño, hacen lo que sigue a un ataque, le dan o quitan un efecto, envían su evento a los clientes, mueven su brazo. |
+| `live_entity_hurt_animation` | Muestra el impacto de inmediato sin causar daño. Recibe los mismos argumentos que `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Montar, quién monta, dónde se sienta. |
+| `live_raider`, `live_raider_join`, `live_raider_leave` | Comprueba `raid_status` antes de usar el ID de incursión. Sal de una incursión antes de unirte a otra. Pasa false a `live_raider_leave` para que una incursión cercana no recupere al asaltante. Una regla de protección en la posición del asaltante o en el centro de la incursión puede impedir el cambio. |
 | `live_entity_stack`, `live_entity_stack_set` | Lo que sostiene, lleva puesto o es, según un `LIVE_SLOT_*`. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | Lo que se dice de ella a los clientes: valores sincronizados, datos cuando empiezan a verla, un paquete de aparición propio del mod, valores sincronizados en entidades que no son del plugin. |
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Su caja, un bloque que atraviesa, y lo que le hacen los bloques en los que está. |
 | `live_entity_watch` | Pide `entity_load`, `entity_unload` y `entity_tick` de las entidades de vanilla de un tipo, o `item_come`. |
 | `live_watchers` | Los jugadores que la ven. |
 | `live_collide`, `live_clip` | Hasta dónde puede moverse una caja, y con qué se encuentra una línea. |
+
+`live_entity_swing_animation(entity, hand, kind, duration, to_self)` usa los mismos argumentos que `entity_swing` y actúa al instante. La primera mitad de un movimiento impide iniciar otro. El objeto en la mano del jugador también puede impedirlo. `live_entity_swing` sigue dando un golpe de seis ticks.
 
 Un tipo de entidad del plugin se [registra](registries.md#what-can-be-registered) durante la carga. Su estado se guarda como el de una entidad de bloque: un struct en memoria, y `live_entity_keep` para lo que debe durar. En `entity_unload` ya es tarde para conservar nada. O lo conservas cuando cambia, o respondes a `entity_save` con el NBT que conservar, que llega justo antes de que la entidad se guarde o se lea.
 
@@ -385,12 +390,36 @@ Una pila es el ID de ejecución de su objeto como `u32` little-endian, la cantid
 | --- | --- |
 | `live_container`, `live_container_read`, `live_container_set` | Un cofre, un horno u otro contenedor en una posición: cuántas ranuras tiene, qué hay en ellas, fijar una. |
 | `live_container_side`, `live_container_may` | Las ranuras a las que llega un lado, y si una pila puede entrar o salir. |
+| `live_storage_read`, `live_storage_move` | El almacenamiento de recursos de otro plugin a través de un lado, como lo lee `Storage<T>` de la Transfer API de Fabric: vistas de objetos, fluidos o energía, y poner o sacar hasta una cantidad, o solo averiguar cuánto se movería. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | Una pila tal como la escriben los paquetes, leída de un paquete o leída del JSON de una receta. |
 | `live_item`, `live_burn_time` | Los componentes predeterminados de un objeto, y cuánto arde. |
 | `live_craft` | Lo que da una cuadrícula de fabricación. |
 | `live_act`, `live_dispense` | Usan una pila como lo haría un jugador, sin jugador, o como lo haría un dispensador. |
 
-Para que las tolvas, los soltadores y los fabricadores accedan a un bloque del propio plugin, su definición tiene `container: 1b` y la instancia responde a tres llamadas: `container_read` con el byte 1 y las ranuras a las que llega el lado, `container_may` con si una pila puede entrar o salir, y `container_set` recibe la nueva pila de la ranura. Responde también a `container_fits`, con el byte 1 y todas las ranuras en las que puede entrar una pila y que tienen sitio para ella: es una sola llamada para todas las ranuras en vez de un `container_may` por cada una, y la única que hace una tolva sobre un contenedor lleno.
+Para que las tolvas, los soltadores y los fabricadores accedan a un bloque del propio plugin, su definición tiene `container: 1b` y la instancia responde a tres llamadas: `container_read` con el byte 1 y las ranuras a las que llega el lado, `container_may` con si una pila puede entrar o salir, y `container_set` recibe la nueva pila de la ranura. Responde también a `container_fits`, con el byte 1 y todas las ranuras en las que puede entrar una pila y que tienen sitio para ella: es una sola llamada para todas las ranuras en vez de un `container_may` por cada una, y la única que hace una tolva sobre un contenedor lleno. La instancia live de otro plugin también llega a él solo si la definición tiene además `container_shared: 1b`; sin esa clave sus llamadas dan `not_found` y su instancia no se consulta, mientras las tolvas siguen funcionando.
+
+Las instancias de otros plugins también acceden al bloque con las funciones `live_container`. Sus llamadas llegan como las de una tolva, con 6 como lado cuando no preguntan por ninguno. Mientras responde, la instancia no puede mirar en los contenedores de un tercer plugin: eso da `not_found`, igual que un contenedor del propio plugin. Los propietarios deben comprobar primero y escribir al final: quien llama no puede tomar `not_found` de `live_container_set` como prueba de que la pila no se ha guardado, porque un propietario puede guardarla y fallar después. Llegar a los contenedores de otro plugin está disponible desde la API de plugin 1.64; un servidor anterior da `not_found` ahí, así que quien llame y admita servidores anteriores debe comprobar primero que `ctx.abi_version()` sea al menos `0x10040` (1.64). Un `not_found` también puede significar que se agotó el tiempo permitido en este tick para los contenedores de otros plugins, así que inténtalo de nuevo en un tick posterior.
+
+Para que la instancia de otro plugin acceda al almacenamiento de recursos del plugin, la definición del bloque tiene `storage: 1b` y la instancia responde dos llamadas, `storage_read` y `storage_move`, tal como la Transfer API de Fabric lee un `Storage<T>` e inserta o extrae. El tipo es un `StorageKind`: objeto, fluido o energía. Una variante está vacía si no hay recurso, y siempre para la energía; en los demás casos es el ID en tiempo de ejecución del recurso como `u32` little-endian seguido, si tiene componentes, de un compuesto NBT binario sin nombre. Una vista es la longitud de su variante como `u32` little-endian, la variante, y su cantidad y capacidad como `i64` little-endian. Las cantidades son unidades de objetos, droplets de fluido (81000 por cubo) o unidades de energía. `storage_read` no responde nada si el bloque no tiene almacenamiento de ese tipo en ese lado; si lo tiene, responde el byte 1 y cada vista a la que llega el lado, precedida de su longitud como `u32` little-endian. `storage_move` recibe el tipo, la cantidad máxima, `take`, `simulate` y la variante, y responde la cantidad movida, o la que se movería, como `i64` little-endian; con `simulate` no cambia nada. Un bloque sin `storage` da `not_found` y no se le pregunta. Compara los componentes como NBT y no byte a byte, porque sus claves pueden venir en cualquier orden. Sin componentes no hay compuesto, y uno vacío no es válido.
+
+Las instancias de otros plugins acceden al almacenamiento con `live_storage_read` y `live_storage_move`, con 6 como lado cuando no indican ninguno y con un `StorageKind`. Un movimiento real (`simulate` falso) en un bloque protegido da `conflict` antes de preguntar al propietario; las lecturas y simulaciones no. Mientras responde, la instancia no puede mirar en el almacenamiento de un tercer plugin: eso da `not_found`, igual que un almacenamiento del propio plugin. `not_found` también puede significar que se agotó el tiempo del tick para almacenamientos de otros plugins, así que inténtalo de nuevo en un tick posterior. Los propietarios deben comprobar primero y escribir al final: quien llama no puede tomar un `not_found` de `live_storage_move` como prueba de que no se movió nada, porque un propietario puede moverlo y fallar después, y no hay transacción que lo deshaga. Se puede acceder al almacenamiento de otro plugin desde la API de plugins 1.69; quien admita servidores más antiguos debe comprobar antes que `abi_version()` sea al menos `0x10045` (1.69).
+
+Un plugin que accede al almacenamiento de otro puede usar `calcite.transfer` en lugar de los bytes. `ItemStorage`, `FluidStorage` y `EnergyStorage` indican un bloque y un lado, y `views`, `insert` y `extract` trabajan con valores con tipo. Compara las variantes con `same`, ya que sus componentes llegan en cualquier orden. Para mover un fluido de un tanque a otro, simula primero ambos extremos:
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.transfer.{FluidStorage, FluidVariant}
+
+fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVariant, most: i64) -> i64 ! AbiError {
+    let ready = try tank.extract(ctx, fluid, most, true)
+    let fits = try into.insert(ctx, fluid, ready, true)
+    if fits == 0 { return 0 }
+    let taken = try tank.extract(ctx, fluid, fits, false)
+    return try into.insert(ctx, fluid, taken, false)
+}
+```
+
+Si el último `insert` introduce menos de lo que se sacó, o falla, el plugin debe devolver el resto o quedárselo.
 
 ## Menús {#menus}
 
@@ -431,6 +460,7 @@ Ambas cosas necesitan `modded_clients`. Sale cuando termina la llamada. Si la ll
 | `live_light`, `live_biome` | La luz y el bioma en una posición. |
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Sonidos, partículas, eventos de nivel y grietas, para los jugadores cercanos. |
 | `live_game_event`, `live_explode` | Avisan a los sensores de sculk, provocan una explosión. |
+| `live_minecart_explode` | Hace explotar una vagoneta con TNT. El daño se atribuye a `igniter` o, con `none`, a quien encendió la mecha. `speed` se da en bloques por tick, y `-1.0` usa la velocidad horizontal de la propia vagoneta. Con `tnt_explodes` desactivado, devuelve false y solo retira las vagonetas con la mecha encendida. Los controladores de daño pueden ejecutarse, pero no se emite un evento `explosion` anidado. |
 | `live_loot` | Tira una tabla de botín. |
 | `live_portal_exit` | Adónde lleva un portal del Nether. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Objetivos del marcador. |
@@ -468,6 +498,36 @@ La carpeta `data/` de un plugin es un [paquete de datos](registries.md#in-a-data
 | `live_data_fix` | Lleva una estructura, un texto, un estado de bloque o una pila de una versión anterior del juego a la de esta. |
 
 Lee lo que necesites en `start` y de nuevo en `reload`, no en cada tick. Las dos primeras pueden leer archivos propios del plugin que vanilla no usa, como las recetas de sus propias máquinas. Un nombre que no tiene nada da `not_found`, y es fácil registrarlo y no mirarlo nunca, así que haz que una prueba busque cada etiqueta, sonido y avance que nombra el código.
+
+En `calcite.pack_entries`, `pack_files(ctx, "recipe")` enumera cada archivo seleccionado una sola vez, en orden de ID, incluidas las subcarpetas. Pasa un ID completo como `probe:recipe/turning/cog.json` a `ctx.live_resource` para leer el archivo del paquete de mayor prioridad que lo contenga.
+
+`pack_keys(ctx, "recipe")` enumera las claves válidas de las entradas JSON en el mismo orden sin leer el contenido. En el ejemplo se obtiene `probe:turning/cog`. Con `pack_keys(ctx, "recipe/turning")` se obtiene `probe:cog`. Usa esa clave en `pack_value(ctx, "recipe/turning", "probe:cog")`. Solo se quita el sufijo `.json` final. Una carpeta vacía devuelve una lista vacía.
+
+### Variantes de animales {#animal-variants}
+
+Usa `calcite.variants` para gatos, gallinas, vacas, ranas, cerdos, lobos y nautilos zombis. Las ranas y los nautilos zombis solo tienen variantes de aspecto. Los lobos usan `Assets.Wolf` con texturas para los estados salvaje, domesticado y enfadado. Guarda el primer valor JSON en `Animal.Pig.skin_path("farm:reed")` y el segundo en `Animal.Pig.sound_path("farm:reed")`. Incluye la textura en el paquete de recursos.
+
+```calx
+import calcite.{AbiError}
+import calcite.sounds.{SoundEvent}
+import calcite.variants.{Animal, Assets, Cue, Model, SkinVariant, SoundVariant}
+import std.json.{Json}
+
+pub fn pig_files() -> (Json, Json) ! AbiError {
+    let skin = SkinVariant {
+        animal: Animal.Pig,
+        assets: Assets.Skin("farm:entity/reed"),
+        model: Model.Cold,
+    }
+    let voice = SoundVariant {
+        animal: Animal.Pig,
+        adult: [(Cue.Ambient, SoundEvent.Named("minecraft:entity.pig.ambient"))],
+    }
+    return (try skin.json(), try voice.json())
+}
+```
+
+Añade entradas `SpawnRule` a `spawn_conditions` para la aparición natural. Una regla sin condición se aplica en todas partes. Al generar el JSON, si omites un conjunto obligatorio para las crías se copian los valores de los adultos. Un conjunto de sonidos vacío explícito se conserva vacío. Las vacas comparten un solo conjunto de sonidos. `SkinVariant.read` y `SoundVariant.read` leen JSON. Sus métodos `live` leen el archivo del paquete seleccionado de mayor prioridad que lo contiene. La lectura exige ambos conjuntos cuando el formato lo requiere.
 
 ## La API normal {#the-ordinary-api}
 
@@ -518,7 +578,7 @@ Para esto `part_call` tiene que pasar `CALL_KIND_ASYNC`, y un plugin que tambié
 
 | Límite | |
 | --- | --- |
-| Tiempo | 60 segundos por llamada, aparte del presupuesto de tick del plugin. Eso solo detiene una llamada que se cuelga. Un tick tiene 50 ms para todo, así que intenta que sean pocos. Vale para todas las llamadas que tienen la memoria de la instancia, también eventos y tareas, pero no para sus servicios ni sus manejadores de eventos de otros plugins, que tienen el [presupuesto de tick](capabilities-and-budgets.md#budgets) para cada llamada. `hold_tick` no cambia nada de esto, y las llamadas live no cuentan para los plugins que lo tienen. |
+| Tiempo | 5 segundos por llamada, o una quinta parte de `crash-hang-seconds` o `max-tick-time` si es menos, aparte del presupuesto de tick del plugin. El `start` tiene el doble. Si el `tick-budget-ms` en `plugins/capabilities.toml` es mayor, se aplica ese. Eso solo detiene una llamada que se cuelga. Un tick tiene 50 ms para todo, así que intenta que sean pocos. Vale para todas las llamadas que tienen la memoria de la instancia, también eventos y tareas, pero no para sus servicios ni sus manejadores de eventos de otros plugins, que tienen el [presupuesto de tick](capabilities-and-budgets.md#budgets) para cada llamada. `hold_tick` no cambia nada de esto, y las llamadas live no cuentan para los plugins que lo tienen. |
 | Memoria | `plugin-heap-mb`, 256 MiB por defecto, o el `heap-mb` propio del plugin en `plugins/capabilities.toml`, hasta 1024. Contiene todo lo que guarda la instancia, mientras esté en marcha. |
 | Registro | 128 líneas o 64 KiB en una llamada. |
 | `live_blocks_read` | 4.096 bloques. |

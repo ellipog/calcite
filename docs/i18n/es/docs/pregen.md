@@ -17,8 +17,8 @@ pregen start
 Eso genera todos los chunks dentro de un cuadrado de 5000 bloques alrededor de 0, 0, en la dimensión en la que estás, o en el Overworld desde la consola. La consola informa del avance cada 5 segundos, y el panel de estado muestra cuánto lleva y a qué velocidad:
 
 ```
-Pregen minecraft:overworld: 36466 of 62500 chunks (58.35%), 2071 a second, 19 s spent, 13 s left, at 63, 30
-Pregen minecraft:overworld done: 62500 chunks in 31 s, 1956 a second
+Pregeneración minecraft:overworld: 36466 de 62500 chunks (58,35 %), 2071 por segundo, 19 s transcurridos, 13 s restantes, en 63, 30
+Pregeneración de minecraft:overworld completada: 62500 chunks en 31 s, 1956 por segundo
 ```
 
 ## Elegir qué generar {#choosing-what-to-generate}

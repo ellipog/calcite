@@ -113,6 +113,15 @@ What a chunk hides depends only on its blocks, never on who's looking, so its pa
 
 A change takes effect at the next start, and the server says what's on as it starts. While anti-xray is on, `/mspt` has a line with its time.
 
+A plugin can change just these four settings in `calcite.properties`. It must request `ore_settings` in `plugin.toml`, and you must grant it in `plugins/capabilities.toml` even with `require-trusted-plugins=false` or a trusted plugin. Replace `oretools` with its ID.
+
+```toml
+[plugins.oretools]
+grant = ["ore_settings"]
+```
+
+A matching `deny` wins. Restart to apply a new grant. Check the log for the plugin ID and old and new values or a write error. Saved changes take effect on the following start. Use an existing, writable UTF-8 `calcite.properties` file up to 256 KiB. Keep each edited key on one line and define it only once.
+
 ## Seed cracking
 
 A world's seed decides where its ores, structures and loot are. Anyone who knows the seed, or works it out from what their game client sees, can map the whole world offline and go straight to the diamonds, strongholds and ancient cities. Calcite is open source, so how it turns a seed into a world is no secret either.
@@ -193,7 +202,7 @@ From RCON, `update` and `upgrade` need `restart-into-from-rcon=true`; `update ch
 
 Plugins can show virtual HUD elements to selected players without changing the world scoreboard.
 
-The default `plugin-reload-registry-policy=refuse` requires `/restart` for changes to synced registries. Set `reconfigure` to allow additions and [compatible item edits](../plugins/registries.md#items-on-vanilla-clients) without disconnecting players. Existing IDs, block-state ranges and handles stay the same. Removing or replacing an entry other than a plugin's own recipe, making an incompatible change or changing network hooks still requires `/restart`. Reloads are refused while recording or replaying.
+The default `plugin-reload-registry-policy=refuse` requires `/restart` for changes to synced registries. Set `reconfigure` to allow additions and [compatible item edits](../plugins/registries.md#items-on-vanilla-clients) without disconnecting players. Existing IDs, block-state ranges and handles stay the same. A plugin can also replace, retire or restore its own items with a vanilla base. Other changes to existing entries, apart from the plugin's own recipes, and changes to network hooks still require `/restart`. Reloads are refused while recording or replaying.
 
 With `reconfigure`, `/plugin reload` lets a plugin add, change or remove its own [recipes](../plugins/registries.md#recipes). If only recipes change, players stay in play without going through client configuration.
 
@@ -216,7 +225,7 @@ Set `require-trusted-plugins=true` for strict mode: refuse unlisted prebuilt nat
 
 To run a plugin's `plugin.wasm` instead, add its ID to `wasm-plugins` (comma-separated). It then runs on WASM even where it has a native build or isn't in `trusted-plugins`, and a listed plugin with no `plugin.wasm` isn't loaded. `wasm-plugins=*` does the same for every plugin with a `plugin.wasm`. A plugin without one loads as it would without the setting, and the console warns once if it runs native. `*` and IDs can be combined: a listed ID with no `plugin.wasm` is still refused.
 
-A plugin forced to WASM keeps its capabilities: under `require-trusted-plugins=true`, a trusted one still gets every capability it asks for except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `mine_as_player`, and `protect_mining`, as natively, and each of them works on WASM. Its `data/` pack isn't loaded, because only native plugins load a bundled `data/` pack. It also runs differently:
+A plugin forced to WASM keeps its capabilities: under `require-trusted-plugins=true`, a trusted one still gets every capability it asks for except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `mine_as_player`, and `protect_mining`, as natively, and each of them works on WASM. Its `data/` pack isn't loaded, because only native plugins load a bundled `data/` pack. It also runs differently:
 
 - `usize` and `isize` are 32 bits, not 64.
 - `plugin-heap-mb` caps the memory of each of its instances rather than what one call holds, and that memory lasts between calls and never shrinks. Its calls share one instance, and a terrain plugin has up to 16 more for its worldgen stages.
@@ -229,13 +238,13 @@ Wasmtime is a shared library, separate from the plugin manifest. When the first 
 
 Bundles must have unique entry names and fit within 512 MiB both on disk and unpacked. Each unpacked entry is limited to 128 MiB, or 1 MiB for `plugin.toml`. A native plugin can log up to 128 lines and 64 KiB per call, counting line breaks within messages.
 
-They're read in parallel as the server starts and load in the order their dependencies need, and the console says how long each took. A plugin's call that panics or runs over `plugin-tick-budget-ms` is stopped without stopping the server, and leaves a report in `crash-reports/plugin-<time>-<id>.txt`. After `plugin-fault-limit` such faults within `plugin-fault-window-seconds` it's disabled, and operators are told in chat. `plugin-fault-limit=0` never disables one, and `fault-limit` in `plugins/capabilities.toml` sets the limit for one plugin ([Faults](../plugins/capabilities-and-budgets.md#faults)). If the disabled plugin is the one that decides permissions, only operators of level 4 have plugins' permissions until the server restarts. Set `plugin-permission-fallback=true` to go by each permission's default instead, which can give players some they were denied.
+They're read in parallel as the server starts and load in the order their dependencies need, and the console says how long each took. A plugin's call that panics or runs over `plugin-tick-budget-ms` is stopped without stopping the server, and leaves a report in `crash-reports/plugin-<time>-<id>.txt`. After `plugin-fault-limit` such faults within `plugin-fault-window-seconds` it's disabled, and operators are told in chat. `plugin-fault-limit=0` never disables one, and `fault-limit` in `plugins/capabilities.toml` sets the limit for one plugin ([Faults](../plugins/capabilities-and-budgets.md#faults)). If the permissions provider is disabled, only level 4 operators keep otherwise open plugin permissions until the server restarts or another plugin takes over. Set `plugin-permission-fallback=true` to use each permission’s default. Players may then gain permissions they were denied. The same rule applies if `permissions` in `plugins/overrides.toml` names a valid plugin ID but no plugin claims permissions. If this happens at startup, Calcite logs a warning. Restart the server after correcting the pin. Calcite checks the pin at startup and when a reloaded plugin takes, keeps or gives up that role.
 
-Budgets count the CPU time a plugin's calls take on their thread, so time the machine spends on other work, as when it's overloaded or swapping, doesn't count against the plugin. Past four times a budget in real time, and never less than 50 ms, a plugin is over it whatever its CPU time, which catches one that sleeps or waits on a lock or I/O. On Linux, that real time leaves out how long the machine held the thread back, as when every processor is busy or a container's CPU limit is used up. Windows and macOS don't say how long that was, so there it counts. A call the server stops to keep to its own tick deadline, before the plugin's budget is used up, has its effects dropped but isn't a fault. `plugin-worldgen-budget-ms` (500 by default) is the budget for each stage of a chunk a plugin generates.
+Budgets count the CPU time a plugin's calls take on their thread, so time the machine spends on other work, as when it's overloaded or swapping, doesn't count against the plugin. Past four times a budget in real time, and never less than 50 ms, a plugin is over it whatever its CPU time, which catches one that sleeps or waits on a lock or I/O. On Linux and Windows, that real time leaves out how long the machine held the thread back, as when every processor is busy or a container's CPU limit is used up. On Windows it counts if the thread also slept or waited on something at about that time, and on macOS it always counts, as they don't say how long it was. A call the server stops to keep to its own tick deadline, before the plugin's budget is used up, has its effects dropped but isn't a fault. `plugin-worldgen-budget-ms` (500 by default) is the budget for each stage of a chunk a plugin generates.
 
 `plugin-terrain-tickets` limits the total number of pending and active [terrain requests](../plugins/api/world.md#terrain_request) across all plugins. The default is 16 and the minimum is 1. Each ticket waits up to 100 ticks for its chunk to become full. Once the chunk is full, `plugin-terrain-ready-ticks` (default 100, minimum 1) controls how long the ticket stays active: values of 100 or less cap the remaining lifetime without extending it, while values above 100 keep the full chunk loaded for that many ticks. Short lifetimes suit background generation but can unload a chunk before a plugin reads it. Raising either setting allows more chunks to stay loaded or generate concurrently and can increase memory use and world size.
 
-By default (`require-trusted-plugins=false`), plugins get the known capabilities declared in `plugin.toml` unless listed under `deny`, and elevated capabilities are logged at startup. With `require-trusted-plugins=true`, elevated capabilities are granted in `plugins/capabilities.toml`, which can also revoke capabilities or give a plugin its own budgets (if the file exists but can't be read or parsed, no plugins load until it's fixed):
+By default (`require-trusted-plugins=false`), Calcite grants the known capabilities in `plugin.toml` except `ore_settings` and those listed under `deny`. Calcite logs elevated grants at startup. With `require-trusted-plugins=true`, elevated capabilities are granted in `plugins/capabilities.toml`, which can also revoke capabilities or give a plugin its own budgets (if the file exists but can't be read or parsed, no plugins load until it's fixed):
 
 ```toml
 [plugins.homes]
@@ -247,7 +256,7 @@ heap-mb = 512
 
 A plugin that exports services runs in other plugins' calls, and any plugin can call it. Each call to a service is stopped at its cap, the smaller of the service's tick budget and what its caller has left less 1 ms, and the caller is charged at most that. A service whose CPU time ends more than 2 ms past its cap is at fault, not its caller (18 ms for a WebAssembly service on Windows), and so is one that takes more than four times its cap in real time, and at least 50 ms. That real-time limit counts the service's own services' real time too, and is never more than what its caller has left of its own four times its budget, which the real time of the caller's earlier services counts toward, nor less than 2 ms past its cap, and a caller with none of it left has its service calls refused. The tick waits for the service to stop, though: a WebAssembly one is stopped within about 1 ms past its cap, or 16 ms on Windows, where the system's timer runs in 15.6 ms steps, and a native one when its fuel runs out, later the slower its code runs for its fuel. A service that faults by running further past its cap, such as a native one that sleeps, holds the tick longer each time, until its faults disable it: with the defaults, after 5 in a minute.
 
-Opening a prebuilt native library can run code before Calcite can inspect it. Native code runs in the server process without a sandbox, even if the plugin is not listed. Calcite warns when it loads an unlisted native library and logs any elevated capabilities granted automatically when `require-trusted-plugins=false`. Add an ID to `trusted-plugins` only if you trust its binary. In strict mode (`require-trusted-plugins=true`), unlisted plugins get only the 9 capabilities granted on request or explicit entries in `plugins/capabilities.toml`, while listed plugins get every requested capability except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `mine_as_player`, and `protect_mining`, which require explicit grants in `plugins/capabilities.toml`.
+Opening a prebuilt native library can run code before Calcite can inspect it. Native code runs in the server process without a sandbox, even if the plugin is not listed. Calcite warns when it loads an unlisted native library and logs any elevated capabilities granted automatically when `require-trusted-plugins=false`. Add an ID to `trusted-plugins` only if you trust its binary. In strict mode (`require-trusted-plugins=true`), unlisted plugins get only the 9 capabilities granted on request or explicit entries in `plugins/capabilities.toml`, while listed plugins get every requested capability except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `mine_as_player`, and `protect_mining`, which require explicit grants in `plugins/capabilities.toml`.
 
 For development, add only IDs whose source you trust to `trusted-source-plugins` (comma-separated). This permits `--safe-only` builds without granting extra host capabilities or allowing prebuilt libraries. It is not a sandbox: even a helper module can write files or stop the server. Source using `unsafe`, `extern`, C (`[c]`) or extra dependencies requires `trusted-plugins` instead.
 
@@ -295,6 +304,41 @@ Plugins with the `web` capability can have web pages, such as a map, at the addr
 - **Load:** The pages have a thread of their own, so visitors don't slow the game down, but they share the server's bandwidth. All pages together have at most 1,000 connections and 64 MiB of memory for what waits to be sent. On Linux and macOS each connection takes two file descriptors. Calcite raises its own limit for them, but there's room for fewer connections where `ulimit -Hn` is below 2,512.
 - **Restarts:** With `crash-keep-players` on, the pages stay up through a crash and a hot restart, on Linux and macOS. Without it, open pages are cut, and browsers have to connect again.
 - **Windows:** Pages on the game's port can be held up by a tick that takes long. With `plugin-web-bind` they aren't.
+
+### AI agents
+
+With `agent-tools=true`, AI agents such as Claude Code and Codex can use the server over MCP, each with a key of its own. It's off by default.
+
+1. Set `agent-tools=true` and restart. The log says where agents connect: `http://localhost:25585/mcp`, or on `management-server-port` if you've set one.
+2. Type `agents add <name> <level>` in the console. The key is written to `agents/<name>.key`.
+3. Give the agent the address, and the key as a bearer token: `Authorization: Bearer <key>`.
+
+The level is `look`, `play` or `full`. Each has the tools of those before it.
+
+- **`look`** shows how the server is doing and who's on, tick times, memory and what each plugin costs, the log and the settings, and the blocks, the entities and a map of an area. It changes nothing.
+- **`play`** also has a player of its own, named `AI-<name>`, that joins, looks around, walks, chats and leaves. It needs no Minecraft account and isn't checked against the whitelist, but you can kick and ban it. It takes no player's place and isn't waited for to sleep. At most 8 play at once. One leaves when its agent hasn't used it for 10 minutes, and when the server restarts or goes back to a moment. Its player doesn't see through walls, but the tools of `look` do.
+- **`full`** runs commands as the console does, changes settings and runs ticks. Give it only to an agent you'd trust with the console. Operators are told what its commands do. It can't use `/agents`. As over RCON, it can update Calcite and change plugins only with `restart-into-from-rcon=true`. It can also [save a moment](#moments) of the server and go back to it.
+
+- **Who can connect:** Only programs on this computer. For others, set `management-server-host` to an address they can reach and `management-server-tls-keystore` to your certificate. Without TLS, agents can't connect there.
+- **With the management server on:** Agents use its address and port. Set `management-server-port`, as 0 picks a new one at each start.
+- **Log:** What each agent does is in `logs/agents/<name>.log`.
+- **Secrets:** Agents never see passwords or keys. Text that players wrote is marked as theirs, so an agent can tell it from yours. They do see the rest of the log and the settings, such as players' IP addresses and the world's seed.
+- **Removing one:** `agents remove <name>`. Its key stops working at once.
+
+### Moments
+
+`/moment save <name>` keeps the whole server as it is now: every dimension, the players, and what plugins keep. `/moment back <name>` puts the server back there, with the players still connected. They see a loading screen. It's for trying something and undoing it, and needs permission level 4 or the console.
+
+- **After going back:** The game is frozen until `/tick unfreeze`. To let it run at once, use `/moment back <name> run`.
+- **What stays as it is now:** Calcite, plugins and their `config.toml`, the settings, operators, the whitelist, bans and agents.
+- **Undoing it:** The server from before is kept as the moment `before-going-back`. The next going back replaces it.
+- **What can't be undone:** What a plugin did over the network, and files that a native plugin keeps on its own. `save_moment` and `list_moments` tell an agent which plugins may have done that.
+- **What starts over:** What a mob was after, an open chest or a half-broken block, as after a restart.
+- **Space:** Moments are in the folder `moments`, at most 10, and `before-going-back` on top. Files that didn't change are shared between them where the disk can do that. 1 GB has to be left free.
+- **When it's refused:** A storage plugin keeps the server's world, inputs are being recorded, the disk is too full, or a folder it has to move has a link in it or is a disk of its own. Going back is also refused if the moment is from another world or Minecraft version, or a plugin that made its terrain is missing.
+- **On Windows, and with `hot-restart=false`:** The server stops and starts again to go back, so players have to join again. With `crash-guard=false` it can't.
+
+Moments aren't backups, as they're on the same disk as the world.
 
 ### The plugin directory
 

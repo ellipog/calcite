@@ -107,6 +107,10 @@ Funkcja `change` sprawdza, jakie zmiany wprowadzono w komponencie, a `component`
 
 Funkcje `put_data` i `put_tag` zapisują dane `custom_data` w przestrzeni nazw wtyczki. Klient je widzi, więc nigdy nie ustalaj na ich podstawie liczby ładunków ani właściciela przedmiotu. Komponent prywatny pozostaje na serwerze i mogą go odczytać inne wtyczki serwerowe.
 
+Przypisz stos do gracza za pomocą `edit.bind_to(ctx, owner)`, gdzie `owner` to UUID gracza. Odczytaj powiązanie przez `edit.bound_to(ctx)` lub usuń je przez `edit.unbind(ctx)`. Zapisz zmieniony stos. UUID jest widoczny w `minecraft:custom_data` pod kluczem `calcite:soulbound`. Starsze serwery bez tej funkcji traktują go jak zwykłe dane.
+
+Właściciel może przenosić i zakładać przedmiot, ale nie może go wyrzucić ani włożyć do skrzyni. Przypisanego bloku nie można postawić. Przypisaną łódkę, wagonik, stojak na zbroję lub obraz można, a po zniszczeniu zostaje z nich zwykły przedmiot. Zachowuje go po śmierci nawet z klątwą znikania. Ograniczenia obejmują też zawierające go sakwy i skrzynie. Leje nie mogą go przenosić. Przedmiot nadal się zużywa i można go spożyć. Operatorzy i wtyczki z prawem zapisu mogą go zastąpić lub usunąć.
+
 ### Indywidualne opisy przedmiotów {#lore-per-viewer}
 
 Funkcja `player_item_lore(player, rows)` pozwala wyświetlić wybranemu graczowi inne opisy przedmiotów bez zmieniania samych przedmiotów. W SDK wypełnij strukturę `ViewerLore` za pomocą `put(ctx, key, lines)` i wyślij ją z regionu gracza funkcją `send`. Nowe opisy zastępują wszystkie opisy wyświetlane wcześniej temu graczowi przez wtyczkę. Wysłanie pustej struktury usuwa je wszystkie. Opisy pozostają widoczne do rozłączenia gracza lub przeładowania wtyczki.
@@ -266,7 +270,7 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-Wtyczka prosi o uprawnienia `commands`, `events`, `persistence`, `virtual` i `world_write`. W rozdziale [Zdarzenia](events.md#blocks-items-and-inventories) znajdziesz opis poszczególnych faz i dowiesz się, jak wcześniej przechwycić kliknięcie za pomocą `"inventory_click"`. Jeśli klient wyśle drugie kliknięcie, zanim otrzyma wynik pierwszego, serwer pominie drugie kliknięcie i ponownie wyśle zawartość ekranu. W zarezerwowanym menu, z którego można tylko wyjmować przedmioty, seria kliknięć z klawiszem Shift odebranych w tym samym ticku może dotyczyć różnych, jeszcze niezmienionych pól. Każde kliknięcie wymaga osobnej zgody.
+Wtyczka prosi o uprawnienia `commands`, `events`, `persistence`, `virtual` i `world_write`. W rozdziale [Zdarzenia](events.md#blocks-items-and-inventories) znajdziesz opis poszczególnych faz i dowiesz się, jak wcześniej przechwycić kliknięcie za pomocą `"inventory_click"`. Jeśli klient wyśle drugie kliknięcie, zanim otrzyma wynik pierwszego, serwer pominie drugie kliknięcie i ponownie wyśle zawartość ekranu. W zarezerwowanym menu, z którego można tylko wyjmować przedmioty, seria kliknięć z klawiszem Shift odebranych w tym samym ticku może dotyczyć różnych, jeszcze niezmienionych pól. Przy ustawieniu `reserved_loot_deposits = true` ten wyjątek obejmuje też wyjmowanie przedmiotów z zarezerwowanych menu, w których można je również umieszczać. Nigdy nie dotyczy wkładania przedmiotów. Każde kliknięcie wymaga osobnej zgody.
 
 Aby gracze mogli przechowywać przedmioty w takim menu, wywołaj `inventory_set_virtual_interactive` po `inventory_track_virtual`. Jeśli chcesz udostępnić dwa pierwsze rzędy skrzyni, ustaw zarówno `put`, jak i `take` na `(1u64 << 18) - 1`. Pozostałe sloty nadal będą działać jak przyciski. W udostępnionych slotach gracz przenosi przedmioty tak jak w skrzyni. Po każdym kliknięciu wtyczka otrzymuje zdarzenie `"virtual_menu"` z aktualną zawartością slotów. Za te przedmioty odpowiada wtyczka, więc zapisuj je po każdym kliknięciu. Po zamknięciu ekranu gracz odzyskuje tylko to, co trzymał pod kursorem. W fazie `closed` wtyczka ponownie otrzymuje zawartość slotów.
 

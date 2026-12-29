@@ -54,14 +54,16 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | 读取实体，如上所述。 | `stale_handle`、`out_of_region`。 |
-| `entities_in_box(world, box)` | 玩家按加入顺序排列，其余实体按 ID 排列。 | 方框中有任何区块在区域之外时返回 `out_of_region`。方框的最小角和最大角颠倒，或超过 1024 个区块时返回 `bad_argument`。 |
+| `entities_in_box(world, box)` | 玩家按加入顺序排列，其余实体按 ID 排列。 | 方框中有任何区块在区域之外时返回 `out_of_region`。方框的最小角和最大角颠倒，或超过 1024 个区块时返回 `bad_argument`。世界未加载时返回 `stale_handle`。 |
 | `entity_filter(spec)` | 返回 `spec` 所要求内容的过滤器。`spec` 是包含 `types`、`type_tag` 和 `category` 的 NBT 复合标签，均可省略。相同的 `spec` 总是得到同一个过滤器。[`@entity_filter`](events.md#entity-filters) 会调用它。 | 未知的键或类别、类型错误的值返回 `bad_argument`。字节不是 NBT 复合标签时返回 `bad_layout`。一个插件超过 64 个过滤器返回 `budget_exceeded`。加载之后，插件从未创建过的过滤器返回 `not_found`。 |
 | `entity_matches(entity, filter)` | 实体（无论是否为玩家）是否通过过滤器。 | 过滤器不属于本插件时返回 `bad_handle` 或 `stale_handle`。`out_of_region`。 |
-| `entity_spawn(world, kind, at, nbt)` | 将本区域内的召唤加入队列，与 `/summon` 相同，并返回句柄。`nbt` 是包含额外数据的 NBT 复合标签，也可以为空。 | 类型不能召唤，或和平难度不允许该类型时返回 `denied`。位置在世界之外，或 `nbt` 带有 `Passengers` 时返回 `bad_argument`。`out_of_region`。在 `mob_ai` 调用中返回 `wrong_phase`；死亡发生在实体刻更新期间时，在 `"player_death"` 处理函数中也返回 `wrong_phase`。 |
+| `entity_spawn(world, kind, at, nbt)` | 将本区域内的召唤加入队列，与 `/summon` 相同，并返回句柄。`nbt` 是包含额外数据的 NBT 复合标签，也可以为空。 | 类型不能召唤，或和平难度不允许该类型时返回 `denied`。位置在世界之外、`nbt` 带有 `Passengers`，或标签不是复合标签时返回 `bad_argument`。字节不是单个 NBT 标签时返回 `bad_layout`。`kind` 不是实体类型时返回 `bad_handle`。世界未加载时返回 `stale_handle`。`out_of_region`。在 `mob_ai` 调用中返回 `wrong_phase`；死亡发生在实体刻更新期间时，在 `"player_death"` 处理函数中也返回 `wrong_phase`。 |
 | `entity_remove(entity)` | 移除非玩家实体，不杀死实体，也不掉落物品。 | 对玩家返回 `denied`。`out_of_region`。 |
 | `entity_teleport(entity, to)` | 传送本区域内的实体。玩家跨区域传送在屏障处交接。 | 位置在世界之外，或角度不是有限值时返回 `bad_argument`。世界句柄有问题时返回 `bad_handle` 或 `stale_handle`。在 `"player_teleport"` 处理函数中返回 `denied`。`out_of_region`。 |
 | `entity_set_velocity(entity, velocity)` | 设置速度，单位为格每游戏刻。 | 某个轴的值不是有限值，或绝对值超过 10 时返回 `bad_argument`。`out_of_region`。 |
+| `entity_swing(entity, hand, kind, duration, to_self)` | 安排挥臂，不重置攻击强度。主手为 0，副手为 1。动作类型 0 表示无动作，1 表示挥击，2 表示刺击。时长以游戏刻为单位。设置 `to_self` 可让玩家本人也看到动作。在上一次挥臂的前半段，或玩家手中的物品禁止挥臂时，调用仍会成功，但不会挥臂。挥臂无法提前结束，因此时长较长的挥臂会在其前半段遮住该实体的其他挥臂。 | 目标不是生物、手或动作类型未知，或时长为负数时返回 `bad_argument`。`out_of_region`。 |
 | `entity_damage(entity, amount, source, attacker)` | 按服务器规则造成伤害，与 `/damage` 相同。`source` 是伤害类型，`attacker` 是本区域内的生物，没有攻击者时为空句柄。伤害不归功于任何玩家，但最近 100 个游戏刻内被玩家伤害过的生物仍计为该玩家的击杀。 | 伤害量为负或不是有限值、`source` 不是伤害类型，或攻击者是玩家或有主人的驯服动物时返回 `bad_argument`。`out_of_region`。 |
+| `entity_hurt_animation(entity, yaw, viewer, to_self)` | 将受击动画加入队列，不造成伤害或击退。每次调用指定一名观看者，或用 `none` 向所有追踪该实体的玩家显示。玩家不会追踪自己，因此要让受击玩家本人也看到，请启用 `to_self`。`yaw` 是攻击的来向，从正前方起顺时针计量，单位为度。它只会让受击玩家自己的视角倾斜，其他人在任何角度下看到的动画都相同。 | 实体不是生物或角度不是有限数值时返回 `bad_argument`。观看者已离开或已死亡时返回 `stale_handle`。实体或观看者在区域外时返回 `out_of_region`。 |
 | `entity_heal(entity, amount)` | 恢复生命值，不超过上限。 | 数值为负或不是有限值时返回 `bad_argument`。`out_of_region`。 |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | 施加状态效果。`duration` 以游戏刻为单位，-1 表示无限。`flags`：1 环境效果，2 显示粒子，4 显示图标。 | 持续时间为 0 或小于 -1、放大等级不在 0 到 255 之间，或使用其他标志时返回 `bad_argument`。`out_of_region`。 |
 | `entity_remove_effect(entity, effect)` | 移除状态效果。 | 传入的不是状态效果时返回 `bad_argument`。`out_of_region`。 |
@@ -105,6 +107,31 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 它需要 `events` 和 `world_write`。靠近区域边缘时，方框可能超出该区域，此时 `entities_in_box` 以 `out_of_region` 失败。
+
+## 展示实体与交互实体 {#displays-and-interactions}
+
+`calcite.displays` 编辑会随世界保存的实体，所有追踪该实体的玩家都能看到更改。使用 `RegionCtx` 或具有 `whole_world` 权限的 `ServerCtx`。生成和编辑需要 `world_write`，在当前步骤结束时生效。如果只想让一位玩家看到，请使用虚拟对象。
+
+`DisplayState.read` 返回变换、光照和展示内容。展示实体的宽度和高度用于判断是否剔除渲染。交互实体的宽度和高度则会改变判定箱。`Interaction.read` 还会返回上一次攻击和使用的记录，每条已有记录都含有玩家 UUID 和发生时的游戏刻。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayContent, DisplayEdit, DisplayState, InteractionEdit}
+import calcite.kit.{Text}
+
+pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiError {
+    let current = try DisplayState.read(ctx, panel)
+    let DisplayContent.Text(_, previous) = current.content else return
+    var style = previous.copy()
+    style.shadow = true
+    try DisplayEdit { text: some(Text.plain(name)), style: some(style) }.apply(ctx, panel, 0)
+    try InteractionEdit { response: some(true) }.apply(ctx, button)
+}
+```
+
+每次调用 `DisplayEdit.apply` 时，最后一个参数都会重新指定插值开始前的延迟，单位为游戏刻。服务器将此值发送给观察者，但不会保存。`teleport_duration` 接受 0 到 59 游戏刻。`Brightness` 分别设置方块光照和天空光照，取值范围均为 0 到 15。`clear_brightness` 会移除该设置，让展示实体重新使用世界光照。编辑器会拒绝负的尺寸和持续时间、包含非有限值的变换以及长度为零的旋转四元数。
+
+要使用 `ItemEdit`，请将 `DisplayKind.Item(some(stack))` 传给 `DisplayEdit.spawn`。之后可以修改 `item_display` 并保留物品堆。合并物品组件无法保证完整替换物品堆。展示方块时请传入已解析的 `BlockData`。
 
 ## 给生物的命令 {#mob-orders}
 

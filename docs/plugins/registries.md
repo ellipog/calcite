@@ -34,7 +34,7 @@ pub struct LampItem {
 | Attribute | Registers |
 | --- | --- |
 | `@block(id, template:)` | A block that behaves as `template` (default `minecraft:stone`). Each field is one of its properties: a `bool` has the values `false` and `true`, an integer the values of `@range(min, max)`, which fit in its type and don't count from an `i32` past 2,147,483,647, and a `String` those of `@values("a", "b")`, written in lowercase letters, digits and `_`. Each field's default is a literal, and the defaults are its default state. A block has at most 65,536 states. |
-| `@item(id, base:)` | An item whose definition keys are its fields at their defaults: `max_stack` (`i32`), `components` (a `String` of SNBT for a compound, such as `#"{'minecraft:rarity': 'rare'}"#`), `block`, `base` and `crafting_remainder` (`String`), `creative`, `swings` and `breaks_blocks` (`bool`), `use_duration` (`i32`) and `callbacks` (a `List<String>` of literals). `base` can be the argument instead of a field. A field with another name or type, or a value the server refuses, such as a `max_stack` outside 1 to 99 or a `block` or `base` that isn't an ID, fails the build. |
+| `@item(id, base:)` | An item whose definition keys are its fields at their defaults: `max_stack` (`i32`), `components` (a `String` of SNBT for a compound, such as `#"{'minecraft:rarity': 'rare'}"#`), `block`, `base` and `crafting_remainder` (`String`), `creative`, `swings` and `breaks_blocks` (`bool`), `use_duration` (`i32`), `callbacks` (a `List<String>` of literals), `reloadable` and `retired` (`bool`). `base` can be the argument instead of a field. A field with another name or type, or a value the server refuses, such as a `max_stack` outside 1 to 99 or a `block` or `base` that isn't an ID, fails the build. |
 | `@entity(id)` | An entity type, in the same way, with `template` and `display` (`String`), `width`, `height` and `eye_height` (`f32`), `category` (`String`), `tracking_range` and `update_interval` (`i32`), `fire_immune`, `summonable`, `sync_velocity`, `no_gravity`, `no_physics`, `saved`, `solo_rider`, `attached`, `pickable` and `ignore_rider_moves` (`bool`), `pick_item` (`String`), `held` (a `String` of SNBT for a list of 3 numbers), `mob` (a `String` of SNBT for a compound), `data` (a `String` of SNBT for a list of slot compounds) and `callbacks` (`List<String>`). The server checks a `data` slot's `codec`, and that its `default` fits it, when it loads the plugin. |
 
 Keys a field can't give, such as a block's `resistance` or its redstone signal in some states, go through `registry_register` and `block_states_register` in a part of their own. The same lamp, as blast resistant as stone and giving a redstone signal of 15 when lit:
@@ -87,6 +87,26 @@ These calls work only in the global instance while the plugin loads. `recipe_reg
 
 `id_resolve` finds custom entries by name, as it finds vanilla ones.
 
+A `calcite.registry_sets.RegistrySet` holds entries from one registry, in the order you added them. `add` and `add_entry` return false for a duplicate. `names` gives a snapshot. `entries` resolves the names for the current call.
+
+Use `from_nbt` and `to_nbt` for predicates that take one name, a list of names or a tag like `#minecraft:logs`. A tag stays a tag. `contains` checks the current packs through `id_in_tag`. It can fail during load or for an unknown tag. For a tag, `names` gives `none` and `entries` gives `unsupported`. `entries` gives `not_found` if a reload took away one of its names. `contains` still works for the others. In a [live instance](live-instance.md), `live_tag` lists what a tag holds. In a `"feature"` callback only block tags can be tested, and a tag that doesn't exist holds nothing.
+
+```calx
+import calcite.{AbiError, REGISTRY_BLOCK, RegionCtx, RegistryEntry}
+import calcite.registry_sets.{RegistrySet}
+
+fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "minecraft:logs")
+    return try logs.contains(ctx, block)
+}
+```
+
+## Game events
+
+In any scope, use `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` to get a step's handle. Pass it to `ctx.game_event_info` to read its `range` of 16 blocks and its `frequency` of 1. Reading these values needs no extra capability. To send the event, a live plugin can call `live_game_event`.
+
+The range tells the server which chunk sections to search. Each listener also checks its own distance. Use `id_in_tag` to check the current data pack tags. A frequency of 0 means the event has no vibration frequency. A plugin's own event returns `unsupported`.
+
 ## What can be registered
 
 | Registry | Definition keys |
@@ -106,6 +126,10 @@ These calls work only in the global instance while the plugin loads. `recipe_reg
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`, its sprite in the client's `map_decorations` atlas (default its own ID); `show_on_item_frame`, whether it's drawn on a map in a frame (default false); `track_count`, whether it counts toward the 256 decorations over which a map takes no more banners (default false). Marks of it are put on maps with [`live_map_mark`](live-instance.md#marks-on-maps). A client without it isn't sent them. |
 
 Keys an entry doesn't have take their defaults, and keys the host doesn't know are kept. Blocks and entity types also take `callbacks`, the methods their plugin handles for them, below. Biomes and damage types keep the definition as given. The host checks [enchantments](#enchantments) with the same codec as a data pack.
+
+A block whose definition has `container` is also reachable by another plugin's live instance only when the definition has `container_shared: 1b`; without it those calls give `not_found` and the block's instance isn't asked, while hoppers, droppers and crafters still reach it.
+
+A block whose definition has `storage: 1b` lets other plugins' live instances reach its resource storage through `live_storage_read` and `live_storage_move`, with a `StorageKind`: item, fluid or energy. Its live instance answers `storage_read` and `storage_move`; kinds it doesn't support are answered with nothing. Without `storage`, such calls give `not_found` and the block's instance isn't asked. The slot-based `container` interface stays separate, for hoppers and inventories. A plugin on the calling side can use the typed storages in [`calcite.transfer`](live-instance.md#containers-and-stacks).
 
 ### Blocks that turn
 
@@ -283,6 +307,36 @@ fn wisp_hurt(ctx: RegionCtx, call: EntityHurtCall) -> bool ! AbiError {
 
 A custom block names its block entity type in `block_entity`. With `ticks: 1b` on that type, its registering plugin receives a callback each tick the block entity is eligible to tick, in block entity order. The target is the block entity type's entry handle; the input is `BLOCK_CALLBACK_TICK` followed by `BlockTickCall`, and the answer must be empty. Use `block_entity_nbt_read` and `block_entity_nbt_merge` for its saved data. With `sync: 1b` (the default), changed data and initial chunk data are sent to clients that have a remap or a vanilla view of the type.
 
+## Sulfur cube archetypes
+
+Use `calcite.sulfur` to describe what a block does when a sulfur cube swallows it. Write the JSON from `cube_file` to the returned path in your data pack. `Archetype.read` takes JSON directly. `Archetype.live` reads the highest-priority selected pack's file with `live` and returns `not_found` if it is missing.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.pack_entries.{pack_path}
+import calcite.sulfur.{Archetype, Items, KnockbackModifiers, SoundSettings}
+import std.json.{Json}
+
+pub fn cube_file() -> (String, Json) ! AbiError {
+    let cube = Archetype {
+        items: Items.Entries(["minecraft:blue_wool"]),
+        buoyant: true,
+        knockback_modifiers: KnockbackModifiers { horizontal_power: 0.4f32, vertical_power: 0.2f32 },
+        sound_settings: SoundSettings { push_sound_impulse_threshold: 0.1f32, push_sound_cooldown: 0.5f32 },
+    }
+    return (try pack_path("sulfur_cube_archetype", "cubes:blue"), try cube.json())
+}
+
+pub fn floats(ctx: LiveCtx) -> bool ! AbiError {
+    let cube = try Archetype.live(ctx, "cubes:blue")
+    return cube.buoyant
+}
+```
+
+`Items.Tag` takes a tag name without the leading `#`. The separate item tag `#minecraft:sulfur_cube_swallowable` controls which items a cube can swallow. Several archetypes can match the same item.
+
+`ExplosionSettings.fuse` is a positive number of ticks. `SoundSettings.push_sound_cooldown` is in seconds. Use `DamageAmount` for constant, uniform, clamped normal or trapezoidal contact damage. `location_based_effects` keeps the JSON for each effect and its optional condition. The server checks their contents and registry references when the pack loads.
+
 ## Clients
 
 Biomes, dimension types, enchantments and damage types are synchronized registries: the server sends them to each client as it configures, and custom entries are added to what it sends.
@@ -305,9 +359,13 @@ Set `display` on a block or entity definition to an item model ID such as `lamps
 
 An item's `base` is a vanilla item other than air, and every client is sent a stack of the item as a stack of its base: the item's own components over the base's, with `custom_data` holding `"calcite:item"` set to the item's ID. So the stack has the item's name, stack size and other components, and looks like its base. An item with no `item_name` of its own is named by its translation key, `item.<namespace>.<path>`, which a resource pack can give, and otherwise by its path in title case: `lamps:lamp` is `Lamp`. Recipes, the recipe book and components that list items, such as `repairable`, give the base where they would give the item. Item tags leave the item out, and its statistics aren't sent.
 
-**Editing a registered item.** With `reconfigure`, the same plugin can declare the item again in `on_load` with different `swings` and `breaks_blocks` flags. It can also add, change or remove these `minecraft` defaults (`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`) and change the duration of `use_cooldown`. The cooldown group stays fixed. Every other field must match, including the base, stack limit, callbacks and plugin data.
+**Compatible edits.** With `reconfigure`, the same plugin can declare the item again in `on_load` with different `swings` and `breaks_blocks` flags. It can also add, change or remove these `minecraft` defaults (`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`) and change the duration of `use_cooldown`. The cooldown group stays fixed. Every other field must match, including the base, stack limit, callbacks and plugin data.
 
 Existing stacks use the new defaults unless the stack itself overrides or removes a component. For example, changing `item_model` updates a wand already in a player's hand and leaves a wand with its own model alone. Invalid defaults or a failed worker switch leave the old definition in place.
+
+**Replacing an item.** With `reconfigure`, set `ItemType.reloadable` to `true` or declare `reloadable:1b` on the new definition. Use the same plugin and name. Both definitions need a vanilla base. You can change the base, stack limit, components and callbacks without changing the numeric ID. Set `max_stack` to 1 for damageable items. Lowering the limit leaves larger stacks intact until split. Declare items before their recipes.
+
+**Retiring an item.** Omit a reloadable item on reload or declare only `{retired:1b}`. The name and ID stay reserved. Old stacks appear as barriers and the item has no callbacks or registry lookup. On each fresh start call `calcite.item_types.retire_item(ctx, name)` while saves still contain the item. To restore those stacks, declare the original name again with `reloadable:1b`.
 
 The server refuses an item with no `base` unless the plugin has the `modded_clients` capability, since only a client with a mod that adds the item can show it.
 
@@ -320,6 +378,44 @@ A dispenser drops a plugin's item, whatever it does with the item's `base`, unle
 `custom_data` is the client's to write in creative mode, as it is in vanilla, so a creative player can make a stack of any custom item by giving a stack of its base the marker. The server makes it the custom item, without the plugin's own components, which the client is never sent. An item with `creative` set to false (default true) can't be made that way. The server ignores a creative slot it would fill, and in creative a stack that is or holds one can't be moved or taken away: the client is sent the slot again.
 
 `"calcite:item"` in `custom_data` is the server's: `registry_register` refuses an item definition whose components set it, and `item_make` refuses components that set it.
+
+## Patterns and paintings
+
+Use `calcite.artwork` to prepare data pack entries. Write the JSON from `gallery_file` to `data/gallery/painting_variant/dawn.json` before packaging. Supply the texture in a resource pack. Paintings are 1 to 16 blocks wide and high. Both the title and the author are optional.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.artwork.{PaintingVariant}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn gallery_file() -> (String, Json) ! AbiError {
+    let picture = PaintingVariant {
+        asset_id: "gallery:dawn",
+        width: 3,
+        height: 2,
+        title: some(Json.Str("Dawn")),
+    }
+    return (try pack_path("painting_variant", "gallery:dawn"), try picture.json())
+}
+
+pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
+    let picture = try PaintingVariant.live(ctx, "gallery:dawn")
+    return picture.title
+}
+```
+
+| Data pack folder | Build JSON | Read JSON | Read with `live` |
+| --- | --- | --- | --- |
+| `trim_pattern` | `TrimPattern.json` | `TrimPattern.read` | `TrimPattern.live` |
+| `trim_material` | `TrimMaterial.json` | `TrimMaterial.read` | `TrimMaterial.live` |
+| `banner_pattern` | `BannerPattern.json` | `BannerPattern.read` | `BannerPattern.live` |
+| `decorated_pot_pattern` | `DecoratedPotPattern.json` | `DecoratedPotPattern.read` | `DecoratedPotPattern.live` |
+| `painting_variant` | `PaintingVariant.json` | `PaintingVariant.read` | `PaintingVariant.live` |
+
+The live calls read the file from the highest-priority selected pack and return `not_found` if it is missing. Trim descriptions, painting titles and authors keep their text styles. Omitting `decal` sets it to false.
+
+On an `ItemEdit`, `ArmorTrim.set` and `ArmorTrim.read` accept named and inline entries, as do `set_banner_layers` and `banner_layers`. Inline trim descriptions use `Tag`. Use `TrimMaterialRef.set` for a smithing ingredient. `set_painting` and `set_pottery_pattern` take registry keys. Call `build` to check the references.
 
 ## Recipes
 
@@ -383,6 +479,33 @@ A data pack recipe with the same name wins. By default, a plugin reload must dec
 With `plugin-reload-registry-policy=reconfigure`, declare the full list in `on_load`. Keep a name to change its recipe, add a name to introduce one, or omit it to remove it. A successful reload preserves plugin order and updates recipe books and open crafting previews. If the server refuses the reload, the old recipes stay in effect.
 
 It fails with `bad_argument` for a definition that doesn't read or is over 8192 bytes, or a name over 256 bytes or in another namespace, `conflict` for a name already used, `budget_exceeded` past 256 recipes for the plugin or 1024 for all plugins, and `wrong_phase` after load.
+
+## Instruments and jukebox songs
+
+Use `calcite.sounds` to build the JSON for a data pack. Save the result of `song_file()` as `data/bells/jukebox_song/chime.json` before packaging. For an instrument, pass an `Instrument<Json>` to `Instrument.json` and use `data/bells/instrument/chime.json`. Durations are in seconds. `register_sound` registers a sound event at load with `registries`.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.sounds.{JukeboxSong, SoundEvent}
+import std.json.{Json}
+
+pub fn song_file() -> Json ! AbiError {
+    let song = JukeboxSong {
+        sound_event: SoundEvent.Named("minecraft:block.note_block.pling"),
+        description: Json.Str("Bell"),
+        length_in_seconds: 1.5f32,
+        comparator_output: 3,
+    }
+    return try song.json()
+}
+
+pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
+    let song = try JukeboxSong.live(ctx, "bells:chime")
+    return song.comparator_output
+}
+```
+
+`JukeboxSong.live` and `Instrument.live` read the highest-priority selected pack's file with `live`. A missing file returns `not_found`. Use `JukeboxSong.read` or `Instrument.read` for JSON you already have. On an `ItemEdit`, `set_song` takes a song key and `song_of` reads the effective key. `InstrumentRef.set` and `InstrumentRef.read` also support an inline `Instrument<Tag>`. Build the item to check its references.
 
 ## In a data pack
 

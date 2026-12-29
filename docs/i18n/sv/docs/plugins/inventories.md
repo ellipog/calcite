@@ -107,6 +107,10 @@ I ett regionåteranrop skickar du den aktuella platsen från `inventory_get` til
 
 `put_data` och `put_tag` lagrar klientvisad `custom_data` med namnrymd. Lita aldrig på den för laddningar eller ägarskap. En privat komponent stannar på servern och kan läsas av andra serverpluginer.
 
+Bind en stapel med `edit.bind_to(ctx, owner)`, där `owner` är spelarens UUID. Läs bindningen med `edit.bound_to(ctx)` eller ta bort den med `edit.unbind(ctx)`. Spara den ändrade stapeln. UUID:t syns i `minecraft:custom_data` under `calcite:soulbound`. Äldre servrar utan stöd behandlar det som vanliga data.
+
+Ägaren kan flytta föremålet och bära det som utrustning men kan inte kasta det eller lägga det i en kista. Ett bundet block kan inte placeras. En bunden båt, gruvvagn, ett rustningsställ eller en tavla kan det, och blir ett vanligt föremål när det förstörs. Ägaren behåller det vid dödsfall även med försvinnandets förbannelse. Begränsningen gäller också påsar och lådor som innehåller föremålet. Trattar kan inte flytta det. Föremålet kan fortfarande slitas eller förbrukas. Operatörer och insticksprogram med skrivåtkomst kan ersätta eller ta bort det.
+
 ### Beskrivning per betraktare {#lore-per-viewer}
 
 `player_item_lore(player, rows)` visar en spelare en annan beskrivning (lore) på föremål, utan att ändra föremålen. I SDK:n fyller du en `ViewerLore` med `put(ctx, key, lines)` och skickar den med `send` från spelarens region. Varje sändning ersätter allt som pluginen visade den spelaren tidigare, och en tom tar bort alltihop. Den gäller tills spelaren kopplar från eller pluginen laddas om.
@@ -266,7 +270,7 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-Den begär `commands`, `events`, `persistence`, `virtual` och `world_write`. [Händelser](events.md#blocks-items-and-inventories) har mer om faserna, och om hur `"inventory_click"` kan stoppa ett klick först. Ett andra klick som skickas innan klienten har sett resultatet av det första förs inte vidare: servern skickar om skärmen i stället. I en reserverad meny som bara tillåter uttag kan flera skiftklick som tas emot under samma tick nå olika platser som ännu är oförändrade. Varje klick måste godkännas för sig.
+Den begär `commands`, `events`, `persistence`, `virtual` och `world_write`. [Händelser](events.md#blocks-items-and-inventories) har mer om faserna, och om hur `"inventory_click"` kan stoppa ett klick först. Ett andra klick som skickas innan klienten har sett resultatet av det första förs inte vidare: servern skickar om skärmen i stället. I en reserverad meny som bara tillåter uttag kan flera skiftklick som tas emot under samma tick nå olika platser som ännu är oförändrade. Med `reserved_loot_deposits = true` gäller undantaget även uttag från reserverade menyer som tillåter insättningar. Det gäller aldrig insättningar. Varje klick måste godkännas för sig.
 
 För att spelare ska kunna lägga föremål i en sådan skärm anropar du `inventory_set_virtual_interactive` efter `inventory_track_virtual`. För de två första raderna i en kista är både `put` och `take` `(1u64 << 18) - 1`, och alla andra platser förblir knappar. Föremål flyttas där som i en kista, och `"virtual_menu"` kommer efter varje klick med platserna som klicket lämnade dem. Föremålen i de platserna är pluginens, så spara dem vid varje klick. När skärmen stängs får spelarna bara tillbaka det markören håller, och `closed` har platserna en gång till.
 

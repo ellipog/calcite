@@ -25,18 +25,19 @@ import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes
 import world.pos.{BlockPos}
 
 const TICKETS: str = #"
-import calcite.{AbiError, GlobalCtx, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_DENIED, STATUS_WRONG_PHASE}
+import calcite.{AbiError, GlobalCtx, REGISTRY_MENU, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_DENIED, STATUS_WRONG_PHASE, Uuid}
 import calcite.attrs.{Priority, command, on, plugin}
 import calcite.item_transactions.{ItemTransaction}
 import calcite.item_types.{ItemType, register_private_component}
 import calcite.items.{edit_item, new_item}
-import calcite.kit.{Event, Part, Source, Text, to_bytes}
+import calcite.kit.{Event, Part, Source, Text, from_bytes, to_bytes}
 import std.nbt.{Tag, parse_snbt}
 
 @plugin(id: "tickets", api: "1.58")
 pub struct Tickets {
     content: Content
     trade: Trade
+    keys: Keys
     pass_through: PassThrough
     spend: Spend
     later: Later
@@ -64,6 +65,9 @@ fn ticket(ctx: RegionCtx, charges: i32, revision: i64) -> List<u8> {
     pass.set("tickets:revision", Tag.Long(revision))!
     return pass.build(ctx)!
 }
+
+@on("virtual_menu")
+pub fn keys(_ctx: RegionCtx, _event: Event) ! AbiError {}
 
 @command("trade")
 pub fn trade(ctx: RegionCtx, src: Source, op: String, number: i64) -> Text ! Text {
@@ -94,6 +98,47 @@ pub fn trade(ctx: RegionCtx, src: Source, op: String, number: i64) -> Text ! Tex
         return Text.plain("grant only")
     }
     let bag = ctx.player_inventory(p)!
+    if op == "bind" {
+        let owner = ctx.player_uuid(p)!
+        var key = new_item("paper")!
+        key.bind_to(ctx, Uuid { most: owner.most ^ 1u64, least: owner.least })!
+        let foreign = key.build(ctx)!
+        let err(wrong) = ctx.inventory_set(bag, 8, foreign.copy()) else fail Text.plain("foreign slot")
+        assert(wrong.code == STATUS_BAD_ARGUMENT)
+        var gift = ItemTransaction.new()
+        gift.reward(foreign.copy())!
+        var edit = ItemTransaction.new()
+        edit.replace(8, [], foreign.copy())!
+        for plan in [gift, edit] {
+            let err(bad) = ctx.player_item_transaction(p, last + 1, plan.build()!) else fail Text.plain("foreign transaction")
+            assert(bad.code == STATUS_BAD_ARGUMENT)
+        }
+        let grant = to_bytes(Tag.List([from_bytes(foreign)!]))
+        let err(bad) = ctx.player_grant_items(p, ctx.player_grant_sequence(p)! + 1, grant) else fail Text.plain("foreign grant")
+        assert(bad.code == STATUS_BAD_ARGUMENT)
+        key.bind_to(ctx, owner)!
+        let mine = key.build(ctx)!
+        // Neither order of writing a button and unlocking it permits a transfer.
+        let menu = ctx.id_resolve(REGISTRY_MENU, "minecraft:hopper")!
+        let top = ctx.inventory_open_virtual(p, menu, to_bytes(Tag.String("Keys")))!
+        _ = ctx.inventory_track_virtual(top, 0)!
+        ctx.inventory_set(top, 0, mine.copy())!
+        let err(unlock) = ctx.inventory_set_virtual_interactive(top, 0, 1) else fail Text.plain("unlocked key")
+        assert(unlock.code == STATUS_BAD_ARGUMENT)
+        ctx.inventory_set_virtual_interactive(top, 2, 0)!
+        let err(store) = ctx.inventory_set(top, 1, mine.copy()) else fail Text.plain("stored key")
+        assert(store.code == STATUS_BAD_ARGUMENT)
+        ctx.inventory_set(bag, 8, mine)!
+        return Text.plain("owner only")
+    }
+    if op == "unbind" {
+        var key = edit_item(ctx, ctx.inventory_get(bag, 8)!)!
+        assert(key.bound_to(ctx)! == some(ctx.player_uuid(p)!))
+        key.unbind(ctx)!
+        assert(edit_item(ctx, key.build(ctx)!)!.bound_to(ctx)! == none)
+        ctx.inventory_set(bag, 8, [])!
+        return Text.plain("released")
+    }
     if op == "setup" {
         ctx.inventory_set(bag, 0, ticket(ctx, 3, 1))!
         ctx.inventory_set(bag, 1, made(ctx, "stone"))!
@@ -182,8 +227,14 @@ pub fn spend(ctx: RegionCtx, e: Event) ! AbiError {
             let err(bad) = ctx.player_item_transaction(p, next, try invalid.build()) else fail AbiError { code: -2 }
             assert(bad.code == STATUS_BAD_ARGUMENT)
         }
+        let owner = try ctx.player_uuid(p)
+        var replacement = try edit_item(ctx, held.copy())
+        try replacement.bind_to(ctx, Uuid { most: owner.most, least: owner.least ^ 1u64 })
+        let err(foreign) = ctx.event_set_field("after_use", try replacement.build(ctx)) else fail AbiError { code: -5 }
+        assert(foreign.code == STATUS_BAD_ARGUMENT)
         // A proposed edit pays for this use too, so a transaction waits till it's withdrawn.
-        try ctx.event_set_field("after_use", held.copy())
+        try replacement.bind_to(ctx, owner)
+        try ctx.event_set_field("after_use", try replacement.build(ctx))
         let err(both) = ctx.player_item_transaction(p, next, request.copy()) else fail AbiError { code: -3 }
         assert(both.code == STATUS_CONFLICT)
         try ctx.event_set_field("after_use", [])
@@ -393,6 +444,9 @@ fn actions(rig: mut Rig, steve: usize) {
 }
 
 fn rewards(rig: mut Rig, alex: usize) {
+    expect(mut rig, alex, "bind 0", "owner only")
+    expect(mut rig, alex, "unbind 0", "released")
+    expect(mut rig, alex, "receipts 0", "transaction 0 grant 0.")
     // Start empty. A gift alone needs no changes, and a session grant
     // cannot share a call with it, in either order.
     expect(mut rig, alex, "both 1", "transaction only")
@@ -457,7 +511,7 @@ fn exercise(dir: String, runtime: String, phase: String) {
     settings.budgets.tick_ms = 5000
     if runtime == "wasm" { settings.wasm = some(WasmConfig { allow_download: true }) }
     else { settings.trusted = ["tickets", "reader", "rival"] }
-    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.tickets]\ngrant = [\"registries\", \"world_write\", \"player_admin\"]\n[plugins.rival]\ngrant = [\"world_write\"]\n")!
+    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.tickets]\ngrant = [\"registries\", \"world_write\", \"player_admin\", \"virtual\"]\n[plugins.rival]\ngrant = [\"world_write\"]\n")!
     var vanilla = load_vanilla_data()
     vanilla.world.settings.command_spam_threshold_seconds = 0
     var host = PluginHost.boot(settings, [], some(vanilla.registries.copy()))
@@ -565,7 +619,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), plugins.copy())!
         } else {
-            assert(build_plugin(dir.copy(), "tickets", String(TICKETS), "\"commands\", \"events\", \"world_write\", \"registries\", \"player_admin\"", runtime == "wasm", "1.58"), "building tickets needs calx")
+            assert(build_plugin(dir.copy(), "tickets", String(TICKETS), "\"commands\", \"events\", \"world_write\", \"registries\", \"player_admin\", \"virtual\"", runtime == "wasm", "1.58"), "building tickets needs calx")
             assert(build_plugin(dir.copy(), "reader", String(READER), "\"commands\"", runtime == "wasm", "1.58"), "building reader needs calx")
             assert(build_plugin(dir.copy(), "rival", String(RIVAL), "\"events\", \"world_write\"", runtime == "wasm", "1.58"), "building rival needs calx")
         }

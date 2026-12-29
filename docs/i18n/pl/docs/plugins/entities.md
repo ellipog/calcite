@@ -54,14 +54,16 @@ Każda funkcja, która przyjmuje uchwyt bytu, może też zwrócić `stale_handle
 | Wywołanie | Działanie | Możliwe błędy |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Odczytuje stan bytu zgodnie z opisem powyżej. | `stale_handle`, `out_of_region`. |
-| `entities_in_box(world, box)` | Zwraca najpierw graczy w kolejności dołączania do serwera, a następnie pozostałe byty w kolejności ich identyfikatorów. | `out_of_region`, jeśli choć jeden chunk w podanym obszarze leży poza regionem. `bad_argument`, jeśli granice obszaru podano w odwrotnej kolejności lub obszar obejmuje ponad 1024 chunki. |
+| `entities_in_box(world, box)` | Zwraca najpierw graczy w kolejności dołączania do serwera, a następnie pozostałe byty w kolejności ich identyfikatorów. | `out_of_region`, jeśli choć jeden chunk w podanym obszarze leży poza regionem. `bad_argument`, jeśli granice obszaru podano w odwrotnej kolejności lub obszar obejmuje ponad 1024 chunki. `stale_handle`, jeśli świat nie jest wczytany. |
 | `entity_filter(spec)` | Zwraca filtr odpowiadający `spec`, czyli tagowi złożonemu NBT z opcjonalnymi polami `types`, `type_tag` i `category`. Ten sam `spec` zawsze daje ten sam filtr. Funkcję wywołuje [`@entity_filter`](events.md#entity-filters). | `bad_argument` dla nieznanego klucza lub kategorii albo wartości niewłaściwego typu. `bad_layout`, jeśli bajty nie tworzą tagu złożonego NBT. `budget_exceeded` po przekroczeniu 64 filtrów w jednej wtyczce. `not_found` po zakończeniu ładowania dla filtra, którego wtyczka nie utworzyła. |
 | `entity_matches(entity, filter)` | Informuje, czy byt, w tym gracz, spełnia warunki filtra. | `bad_handle` lub `stale_handle` dla filtra, który nie należy do wtyczki. `out_of_region`. |
-| `entity_spawn(world, kind, at, nbt)` | Dodaje do kolejki żądanie przywołania bytu w tym regionie, tak jak polecenie `/summon`, i zwraca jego uchwyt. W `nbt` przekaż tag złożony NBT z dodatkowymi danymi lub pusty ciąg bajtów. | `denied`, jeśli bytu tego typu nie można przywołać lub nie pozwala na to pokojowy poziom trudności. `bad_argument` dla położenia poza światem lub gdy `nbt` zawiera `Passengers`. `out_of_region`. `wrong_phase` w wywołaniu `mob_ai` oraz podczas obsługi `"player_death"`, jeśli gracz zginął podczas aktualizacji bytów w danym ticku. |
+| `entity_spawn(world, kind, at, nbt)` | Dodaje do kolejki żądanie przywołania bytu w tym regionie, tak jak polecenie `/summon`, i zwraca jego uchwyt. W `nbt` przekaż tag złożony NBT z dodatkowymi danymi lub pusty ciąg bajtów. | `denied`, jeśli bytu tego typu nie można przywołać lub nie pozwala na to pokojowy poziom trudności. `bad_argument` dla położenia poza światem, `nbt` z `Passengers` lub tagu, który nie jest tagiem złożonym. `bad_layout`, jeśli bajty nie tworzą pojedynczego tagu NBT. `bad_handle`, jeśli `kind` nie jest typem bytu. `stale_handle`, jeśli świat nie jest wczytany. `out_of_region`. `wrong_phase` w wywołaniu `mob_ai` oraz podczas obsługi `"player_death"`, jeśli gracz zginął podczas aktualizacji bytów w danym ticku. |
 | `entity_remove(entity)` | Usuwa byt inny niż gracz, nie powodując jego śmierci ani wypadnięcia przedmiotów. | `denied` w przypadku gracza. `out_of_region`. |
 | `entity_teleport(entity, to)` | Teleportuje byt z bieżącego regionu. Jeśli gracz trafia poza region, serwer przekazuje go do nowego regionu na barierze synchronizacyjnej. | `bad_argument`, jeśli położenie wypada poza światem lub kąt nie jest liczbą skończoną. `bad_handle` lub `stale_handle` dla uchwytu świata. `denied` podczas obsługi `"player_teleport"`. `out_of_region`. |
 | `entity_set_velocity(entity, velocity)` | Ustawia prędkość w blokach na tick. | `bad_argument`, jeśli którakolwiek składowa prędkości nie jest liczbą skończoną lub jej wartość bezwzględna przekracza 10. `out_of_region`. |
+| `entity_swing(entity, hand, kind, duration, to_self)` | Zleca wymach bez zerowania siły ataku. Główna ręka ma numer 0, druga 1. Rodzaj 0 bez animacji, 1 dla uderzenia, 2 dla pchnięcia. Czas w tickach. `to_self` pokazuje ruch również graczowi. W pierwszej połowie wcześniejszego wymachu, albo gdy przedmiot w ręce gracza na to nie pozwala, wywołanie kończy się powodzeniem bez wymachu. Wymachu nie można zakończyć wcześniej, więc długi przez połowę swojego czasu zasłania pozostałe wymachy bytu. | `bad_argument`, gdy byt nie jest żywą istotą, ręka lub rodzaj są nieznane albo czas jest ujemny. `out_of_region`. |
 | `entity_damage(entity, amount, source, attacker)` | Zadaje obrażenia zgodnie z zasadami serwera, tak jak `/damage`. Parametr `source` określa typ obrażeń, a `attacker` wskazuje moba w tym regionie. Jeśli nie ma napastnika, przekaż uchwyt zerowy. Funkcja nie przypisuje obrażeń żadnemu graczowi. Jeśli jednak gracz zranił moba w ciągu ostatnich 100 ticków, zabicie moba nadal zalicza się temu graczowi. | `bad_argument`, jeśli wartość obrażeń jest ujemna lub nie jest liczbą skończoną, `source` nie wskazuje typu obrażeń albo napastnikiem jest gracz lub oswojone zwierzę mające właściciela. `out_of_region`. |
+| `entity_hurt_animation(entity, yaw, viewer, to_self)` | Dodaje do kolejki widoczne trafienie bez obrażeń ani odrzutu. Wskaż jednego odbiorcę na wywołanie albo użyj `none` dla wszystkich graczy śledzących byt. Gracz nie śledzi samego siebie, więc włącz `to_self`, aby pokazać trafienie także trafionemu graczowi. `yaw` to kierunek, z którego pada cios, w stopniach od przodu zgodnie z ruchem wskazówek zegara. Przechyla kamerę trafionego gracza, a pozostali widzą tę samą animację przy każdym kącie. | `bad_argument`, gdy byt nie jest żywą istotą lub kąt nie jest skończony. `stale_handle` dla odbiorcy, który wyszedł lub nie żyje. `out_of_region`, gdy byt lub odbiorca jest poza regionem. |
 | `entity_heal(entity, amount)` | Przywraca podaną liczbę punktów zdrowia, nie przekraczając maksimum. | `bad_argument`, jeśli podana wartość jest ujemna lub nie jest liczbą skończoną. `out_of_region`. |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | Nakłada na byt efekt statusu. Parametr `duration` określa czas trwania w tickach, a -1 oznacza efekt bezterminowy. W polu `flags` wartość 1 oznacza efekt otoczenia, 2 włącza cząsteczki, a 4 włącza ikonę. | `bad_argument`, jeśli czas trwania wynosi 0 lub mniej niż -1, poziom wzmocnienia wykracza poza zakres od 0 do 255 lub ustawiono inną flagę. `out_of_region`. |
 | `entity_remove_effect(entity, effect)` | Usuwa efekt statusu z bytu. | `bad_argument`, jeśli wskazany wpis nie jest efektem statusu. `out_of_region`. |
@@ -105,6 +107,31 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 Wtyczka wymaga uprawnień `events` i `world_write`. Jeśli dzwon stoi blisko granicy regionu, sprawdzany obszar może poza nią wykraczać. Funkcja `entities_in_box` zwraca wtedy błąd `out_of_region`.
+
+## Byty wyświetlające i interaktywne {#displays-and-interactions}
+
+`calcite.displays` zmienia zapisywane byty dla wszystkich graczy, którzy je widzą. Użyj `RegionCtx` lub `ServerCtx` z `whole_world`. Tworzenie i zmiany wymagają `world_write` i wchodzą w życie z końcem kroku. Dla obiektu widocznego tylko dla jednego gracza użyj obiektu wirtualnego.
+
+`DisplayState.read` zwraca przekształcenie, oświetlenie i zawartość. Szerokość i wysokość bytu wyświetlającego decydują o tym, kiedy klient pomija jej rysowanie. W bycie interaktywnym zmieniają pole trafienia. `Interaction.read` zwraca też ostatni atak i ostatnie użycie, o ile je zapisano, każde z UUID gracza i numerem taktu gry.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayContent, DisplayEdit, DisplayState, InteractionEdit}
+import calcite.kit.{Text}
+
+pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiError {
+    let current = try DisplayState.read(ctx, panel)
+    let DisplayContent.Text(_, previous) = current.content else return
+    var style = previous.copy()
+    style.shadow = true
+    try DisplayEdit { text: some(Text.plain(name)), style: some(style) }.apply(ctx, panel, 0)
+    try InteractionEdit { response: some(true) }.apply(ctx, button)
+}
+```
+
+Ostatni argument `DisplayEdit.apply` wyznacza nowe opóźnienie rozpoczęcia interpolacji w taktach. Serwer wysyła je do obserwatorów i pomija przy zapisie. `teleport_duration` przyjmuje od 0 do 59 taktów. `Brightness` ustawia światło bloków i nieba, każde od 0 do 15. `clear_brightness` usuwa to ustawienie i przywraca oświetlenie świata. Edytor odrzuca ujemne wymiary i czasy trwania, przekształcenia z wartościami nieskończonymi lub NaN oraz kwaterniony obrotu o zerowej długości.
+
+Dla `ItemEdit` użyj `DisplayEdit.spawn` z `DisplayKind.Item(some(stack))`. Potem możesz zmienić `item_display` i zachować stos. Scalanie komponentów przedmiotu nie gwarantuje zastąpienia całego stosu. Aby wyświetlić blok, podaj ustalony stan `BlockData`.
 
 ## Polecenia dla mobów {#mob-orders}
 

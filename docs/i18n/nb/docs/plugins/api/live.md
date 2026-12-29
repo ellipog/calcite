@@ -1301,7 +1301,7 @@ Returnerer 0 når kallet lykkes.
 
 ## live_container
 
-Beholderen til blokken på en posisjon, for eksempel en kiste, med begge halvdelene av en dobbel. Gir `not_found` når det ikke er noen der.
+Beholderen til blokken på en posisjon, for eksempel en kiste, med begge halvdelene av en dobbel. Gir `not_found` når det ikke er noen der. Gjelder også en blokk fra en annen plugin som har `container` og `container_shared` i definisjonen: instansen til den pluginen svarer, slik den svarer en hopper. Gir antall plasser. Gir `not_found` for en av pluginens egne beholdere, og for en annen plugins mens denne selv svarer på et slikt kall. Å nå en annen plugins beholdere er fra plugin-API 1.64; en kaller som støtter eldre servere, bør først sjekke at `abi_version()` er minst `0x10040` (1.64).
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ Resultat: `bytes`. For hver plass med en stabel: nummeret og lengden på stabele
 
 ## live_container_set
 
-Setter en plass i en beholder, og varsler det som følger med på den. `conflict` når en annen plugin verner den, eller en av halvdelene til en dobbel kiste.
+Setter en plass i en beholder, og varsler det som følger med på den. `conflict` når en annen plugin verner den, eller en av halvdelene til en dobbel kiste. Gir også `not_found` når pluginen som eier beholderen, ikke klarte å ta imot stabelen, men den kan ha lagret den før den feilet.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2406,3 +2406,192 @@ int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_
 | `on` | `bool` | `true` for å sette den på pause, `false` for å la den fortsette. |
 
 Returnerer 0 når kallet lykkes.
+
+## live_storage_read
+
+Leser ressurslageret til andre plugins på en posisjon gjennom en side, slik Fabrics Transfer API leser en `Storage<T>`. Bare en blokk der definisjonen har `storage: 1b`, kan nås, og instansen dens svarer på `storage_read`. Gir `not_found` når det ikke er et lager av den typen der, når blokkens instans ikke svarer, når lageret til en tredje plugin ville blitt nådd, når ressurs-ID-ene ikke er kjent, eller når tiden i tikket for andre pluginers lagre er brukt opp. Pluginens eget lager og vanilla-blokker gir også `not_found`. Finnes fra plugin-API 1.69. En kaller som støtter eldre servere, bør først sjekke at `abi_version()` er minst `0x10045`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 451 | 1.69 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_storage_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | Siden: 0 ned, 1 opp, 2 nord, 3 sør, 4 vest, 5 øst, eller 6 for ingen. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Hva lageret inneholder. |
+
+Resultat: `bytes`. Hver visning siden når, i rekkefølge: lengden som `u32`, lengden på varianten som `u32`, varianten, og mengden og kapasiteten som `i64`, alle i little-endian-format.
+
+## live_storage_move
+
+Legger en ressurs i lageret til andre plugins på en posisjon, eller tar den ut, slik `Storage.insert` og `Storage.extract` i Fabrics Transfer API gjør. Bare en blokk der definisjonen har `storage: 1b`, kan nås, og instansen dens svarer på `storage_move`. Bare samme ressurs med samme komponenter flyttes. Når `simulate` er sann, endres ingenting, og svaret er bare hvor mye som ville blitt flyttet. Gir `bad_argument` for en negativ mengde, en side over 6, en ukjent type eller ressurs, en variant med feil format eller en tom variant for en gjenstand eller væske, `conflict` når det bes om en ekte flytting og en annen plugin beskytter blokken, og `not_found` når det ikke finnes et slikt lager, når blokkens instans feiler, når lageret til en tredje plugin ville blitt nådd, eller når tiden i tikket er brukt opp. En eier kan flytte ressursen og så feile, og ingen transaksjon angrer det. Pluginens eget lager og vanilla-blokker gir `not_found`. Finnes fra plugin-API 1.69. En kaller som støtter eldre servere, bør først sjekke at `abi_version()` er minst `0x10045`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 452 | 1.69 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | Siden: 0 ned, 1 opp, 2 nord, 3 sør, 4 vest, 5 øst, eller 6 for ingen. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Hva lageret inneholder. |
+| `variant` | `bytes` | Ressursvarianten: tom for energi. For en gjenstand eller væske er den kjøretids-ID-en som `u32` i little-endian-format og, hvis den har komponenter, et navnløst binært NBT-compound. |
+| `amount` | `i64` | Det meste som skal flyttes: antall gjenstander, droplets av en væske eller energienheter. |
+| `take` | `bool` | Om den tas ut, ellers legges den inn. |
+| `simulate` | `bool` | Om det bare skal oppgis hvor mye som ville blitt flyttet. |
+
+Resultat: `i64`. Mengden som ble flyttet, eller ville blitt flyttet med `simulate`: antall gjenstander, droplets av en væske eller energienheter.
+
+## live_entity_swing_animation
+
+Svinger armen til en levende figur straks. Følger reglene for `live_entity_swing` med valgt bevegelse og grunnvarighet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 462 | 1.74 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En spiller, skapning eller et rustningsstativ. |
+| `hand` | `u32` | 0 for hovedhånden, 1 for den andre hånden. |
+| `kind` | `u32` | 0 uten bevegelse, 1 for et slag, 2 for et stikk. |
+| `duration` | `i32` | Grunnvarighet i tikk, minst null. |
+| `to_self` | `bool` | Send også bevegelsen til spilleren som svinger armen. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_entity_get
+
+Leser ett av tallene på en entitet som `live_entity_set` setter. Foreløpig er det bare `fishing_max_distance`, og alle andre gir `unsupported`. Gir `bad_argument` for en entitet som ikke har tallet og for et tall som ikke finnes, og `stale_handle` for en entitet som er borte.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 465 | 1.78 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten. |
+| `what` | [`enum:LiveField`](types.md#livefield) | Hvilket. |
+
+Resultat: `f64`. Tallet, 0 eller 1 for et som er sant eller usant.
+
+## live_entity_hurt_animation
+
+Viser treffanimasjonen med en gang. Mottakere og retning angis som for `entity_hurt_animation`. Entiteten tar ingen skade og blir ikke skjøvet tilbake.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 467 | 1.79 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Spilleren, moben eller rustningsstativet som skal se ut som om det blir truffet. |
+| `yaw` | `f32` | Retningen treffet kommer fra, i grader med klokken fra rett fram. Verdien må være endelig. Bare kameraet til spilleren som treffes, bruker den. |
+| `viewer` | [`handle:player`](README.md#handles) | Én mottaker, også spilleren som treffes. Uten mottaker vises treffet for alle som følger entiteten, unntatt spilleren som treffes. Nullhandlet er tillatt. |
+| `to_self` | `bool` | Vis treffet også til spilleren som treffes, i tillegg til mottakeren eller spillerne som følger entiteten. Ignoreres for andre entiteter. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_minecart_explode
+
+Sprenger en TNT-gruvevogn med én gang. Gir true hvis den eksploderer. Vognen bestemmer styrken. En vogn med tent lunte skåner skinnene og blokkene under dem. Når `tnt_explodes` er slått av, skjer det ingen eksplosjon, og bare vogner med tent lunte fjernes. Gir `conflict` hvis en beskyttelsesregel avviser det, vognen allerede eksploderer, en annen region eier den i dette tikket, eller vognens egen fart eller styrke ikke er endelig. Gir `not_found` i en chunk som ikke er helt lastet inn.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 470 | 1.83 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | En TNT-gruvevogn. |
+| `igniter` | [`handle:entity`](README.md#handles) | Hvem skaden tilskrives, eller 0 for den som tente lunten. Nullhandlet er tillatt. |
+| `speed` | `f64` | Farten i blokker per tikk. Mer fart gir en kraftigere eksplosjon, opp til 5. Oppgi -1 for vognens egen vannrette fart. En annen negativ verdi, eller en som ikke er endelig, gir `bad_argument`. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_raider
+
+Leser hvilket raid en innlastet angriper deltar i. En ventende endring kan gi `conflict`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.84 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En heks, en illager eller en herjer. |
+
+Resultat: [`layout:LiveRaider`](types.md#liveraider). Angriperens verden og deltakelse i raidet.
+
+## live_raider_join
+
+Setter en angriper i den siste bølgen i et raid, slik spillet gjør når det rekrutterer. Den blir aldri leder for bølgen. Gir false hvis raidet allerede regner med den. Gir `not_found` hvis raidet ikke finnes, eller hvis chunken til angriperen eller sentrum av raidet ikke er helt lastet inn. Gir `conflict` hvis en beskyttelsesregel avviser det, et annet raid regner med angriperen, raidet er over, ikke er aktivt eller ikke er det nærmeste innenfor 96 blokker, spillregelen `raids` er slått av, angriperen er i en annen verden, ikke kan rekrutteres eller har vært uten aktivitet i over 2400 tikk, eller en region holder på med den.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 472 | 1.84 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_raider_join(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levende angriper. |
+| `world` | [`handle:world`](README.md#handles) | Verdenen som både angriperen og raidet tilhører. |
+| `raid` | `i32` | Raidets ID. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_raider_leave
+
+Tar en angriper ut av raidet sitt uten at noen får æren for det. Gir false hvis ingen raid regnet med den. Gir `not_found` hvis chunken dens ikke er helt lastet inn, og `conflict` hvis en beskyttelsesregel ved angriperen eller i sentrum av raidet avviser det, eller en region holder på med den.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 473 | 1.84 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levende angriper. |
+| `may_rejoin` | `bool` | Om den kan rekrutteres igjen. Med true kan et raid i nærheten ta den tilbake innen et sekund. Gjelder også en angriper utenfor et raid. |
+
+Returnerer 1 for ja og 0 for nei.

@@ -4,7 +4,7 @@
 /// player is sent at each permission level, read back (CAL-165).
 module test.commands
 
-import chat.component.{Contents}
+import chat.component.{Component, Contents}
 import chat.language.{Language}
 import protocol.play.{ClientboundCommands, NodeKind}
 import protocol.wire.{Reader, Writer}
@@ -15,7 +15,7 @@ import nbt.path.{NbtPath}
 import nbt.snbt.{SyntaxError, parse, units_of}
 import nbt.tag.{Tag}
 import command.selector.{Selector, Sorting}
-import server.commands.{BorderAction, ComputeFrom, TestAction, TestNear, TestPick, DebugAction, ProfileAction, ProfileAsk, TickAction, WhitelistAction, PostEffectAction, CloneFilter, DialogAction, StopwatchAction, LootSource, LootTarget, LootTool, TeamAction, TeamChange, WaypointAction, BossBarAction, Condition, DamageFrom, DataAction, ForceLoadAction, DataPackAction, PackPlace, ItemAction, ItemFrom, ItemTarget, SlotsGiven, DataHow, DataSource, DataTarget, Destination, ExecuteEnd, ExecuteStep, Facing, Failure, FunctionArgs, ScheduleAction, TimeAction, NumberFormatGiven, Parsed, PluginAsk, PregenCommand, RestartAsk, ScoreboardAction, StoreTarget, TitleAction, TriggerChange, UpdateAsk, UpgradeAsk, WeatherKind, failure_context, full_tree, help_node, parse_in, signable_in, tree, usage}
+import server.commands.{AgentsAsk, MomentAsk, BorderAction, ComputeFrom, TestAction, TestNear, TestPick, DebugAction, ProfileAction, ProfileAsk, TickAction, WhitelistAction, PostEffectAction, CloneFilter, DialogAction, StopwatchAction, LootSource, LootTarget, LootTool, TeamAction, TeamChange, WaypointAction, BossBarAction, Condition, DamageFrom, DataAction, ForceLoadAction, DataPackAction, PackPlace, ItemAction, ItemFrom, ItemTarget, SlotsGiven, DataHow, DataSource, DataTarget, Destination, ExecuteEnd, ExecuteStep, Facing, Failure, FunctionArgs, ScheduleAction, TimeAction, NumberFormatGiven, Parsed, PluginAsk, PregenCommand, RestartAsk, ScoreboardAction, StoreTarget, TitleAction, TriggerChange, UpdateAsk, UpgradeAsk, WeatherKind, failure_context, full_tree, help_node, parse_in, signable_in, tree, usage}
 import resources.identifier.{Identifier}
 import registry.components.{ItemCodecs}
 import registry.loot_tables.{LootCodecs}
@@ -299,6 +299,17 @@ fn parsed_text(p: Parsed) -> String {
         Parsed.Plugin(_, input, _) => "plugin {input}",
         Parsed.Execute(steps, end) => executed(steps, end),
         Parsed.Stop => String("stop"),
+        Parsed.Agents(ask) => match ask {
+            AgentsAsk.List => String("agents list"),
+            AgentsAsk.Add(name, level) => "agents add {name} {level.name()}",
+            AgentsAsk.Remove(name) => "agents remove {name}",
+        },
+        Parsed.Moment(ask) => match ask {
+            MomentAsk.List => String("moment list"),
+            MomentAsk.Save(name) => "moment save {name}",
+            MomentAsk.Back(name, on) => "moment back {name}{if on { " run" } else { "" }}",
+            MomentAsk.Delete(name) => "moment delete {name}",
+        },
         Parsed.QuarantineList => String("quarantine list"),
         Parsed.QuarantineRelease(id) => "quarantine release {id}",
         Parsed.PluginReload(id, cascade) => if let one = id { if cascade { "plugin reload {one} --cascade" } else { "plugin reload {one}" } } else { String("plugin reload all") },
@@ -689,7 +700,7 @@ fn conditioned(c: Condition) -> String {
         Condition.Data(t, p) => "data {data_target(t)} {pathed(some(p.copy()))}",
         Condition.Dimension(id) => "dimension {id.to_string()}",
         Condition.Loaded(at) => "loaded {placed(at)}",
-        Condition.Predicate(p) => "predicate {p.to_snbt()}",
+        Condition.Predicate(p, _) => "predicate {p.to_snbt()}",
         Condition.Items(_, slots, test) => "items {slots.source.to_snbt()} {test.all.len()} tests",
         Condition.Slots(_, slots) => "slots {slots.source.to_snbt()}",
         Condition.Stopwatch(i, r) => "stopwatch {i.to_string()} {r.min ?? -1.0} {r.max ?? -1.0}",
@@ -1338,7 +1349,41 @@ fn ride_mounts() {
     sure(es.could_carry(6) and es.seat_player(101, (3i64, 4i64), 6, true), "ride mounts a player on an interaction")
 }
 
+fn completion_parts() {
+    // Prefixes start only at the beginning or after '.', '_' or '/', even next to non-BMP text.
+    var unicode = Builder.new(String("x 😀É"), 2)
+    unicode.suggest_matching([String("水..😀éa"), String("😀_😀éb"), String("a/😀éc"), String("a:😀éd"), String("水😀ée"), String("😀É")])
+    assert(unicode.list.len() == 3)
+    check("{unicode.list[0].text} {unicode.list[1].text} {unicode.list[2].text}", "水..😀éa 😀_😀éb a/😀éc", "Unicode part prefixes in input order")
+    assert(unicode.list[0].start == 2 and unicode.list[0].end == 5)
+    var across = Builder.new(String("ab/c"), 0)
+    across.suggest_matching([String("a.ab/cd"), String("a.ab/"), String("ab_abc"), String("a.ab/ç")])
+    assert(across.list.len() == 1 and across.list[0].text == "a.ab/cd")
+    var empty = Builder.new(String(""), 0)
+    empty.suggest_matching([String(""), String("a."), String("😀")])
+    assert(empty.list.len() == 2)
+    // With a colon, match the whole ID at part boundaries, including inside the namespace.
+    let ids: List<Identifier> = [Identifier.parse("z.mod:root")!, Identifier.parse("mod:rose")!, Identifier.parse("mod:ro")!, Identifier.parse("x-mod:rock")!]
+    let query = String("mod:ro")
+    var qualified = Builder.new(query, 0)
+    qualified.suggest_resources(ids.copy())
+    assert(qualified.list.len() == 2 and qualified.list[0].text == "z.mod:root")
+    let ordered = create(query.copy(), qualified.list.copy())
+    assert(ordered.start == 0 and ordered.end == 6 and ordered.list.len() == 2)
+    check("{ordered.list[0].text} {ordered.list[1].text}", "mod:rose z.mod:root", "sorted resource copies")
+    var tagged = Builder.new(String("#MOD:RO"), 0)
+    tagged.suggest_resources_after(ids.copy(), "#")
+    assert(tagged.list.len() == 3 and tagged.list[0].text == "#z.mod:root")
+    var short = Builder.new(String("minecraft:ro"), 0)
+    short.suggest_resources_short([Identifier.parse("root")!])
+    assert(short.list.len() == 1 and short.list[0].text == "root")
+    var named = Builder.new(query, 0)
+    named.suggest_resources_named([(ids[0].copy(), Component.literal("tip")), (ids[3].copy(), Component.literal("miss"))])
+    assert(named.list.len() == 1 and named.list[0].tooltip != none)
+}
+
 pub fn main() {
+    completion_parts()
     ride_mounts()
     typed_data_order()
     every_tag()
@@ -2150,13 +2195,14 @@ pub fn main() {
     check("{gm_mc_count - gm_count}", "4", "minecart_improvements adds 4 gamerule nodes")
     check(roots(tree(2, 0)), "advancement attribute execute bossbar clear clone compute damage data datapack defaultgamemode dialog difficulty effect me enchant experience xp fill fillbiome forceload function gamemode gamerule give help item kill list locate loot msg tell w swing particle place playsound posteffect random reload recipe fetchprofile return ride rotate say schedule scoreboard seed version setblock spawnpoint setworldspawn spectate spreadplayers stopsound stopwatch summon tag team teammsg tm teleport tp tellraw test time title trigger waypoint weather worldborder flyspeed dimension language gmc gms gma gmsp tps mspt health", "a game master's commands")
     check("{tree(4, 0).nodes.len() > gm_count}", "true", "an owner has more nodes than a game master")
-    check(roots(tree(4, 0)), "advancement attribute execute bossbar clear clone compute damage data datapack debug defaultgamemode dialog difficulty effect me enchant experience xp fill fillbiome forceload function gamemode gamerule give help item kick kill list locate loot msg tell w swing particle place playsound posteffect random reload recipe fetchprofile return ride rotate say schedule scoreboard seed version setblock spawnpoint setworldspawn spectate spreadplayers stopsound stopwatch summon tag team teammsg tm teleport tp tellraw test tick time title trigger waypoint weather worldborder jfr ban-ip banlist ban deop op pardon pardon-ip perf save-all save-off save-on setidletimeout stop transfer whitelist flyspeed dimension language gmc gms gma gmsp pregen restart quarantine update plugin upgrade tps mspt health diag profile", "an owner's commands")
+    check(roots(tree(4, 0)), "advancement attribute execute bossbar clear clone compute damage data datapack debug defaultgamemode dialog difficulty effect me enchant experience xp fill fillbiome forceload function gamemode gamerule give help item kick kill list locate loot msg tell w swing particle place playsound posteffect random reload recipe fetchprofile return ride rotate say schedule scoreboard seed version setblock spawnpoint setworldspawn spectate spreadplayers stopsound stopwatch summon tag team teammsg tm teleport tp tellraw test tick time title trigger waypoint weather worldborder jfr ban-ip banlist ban deop op pardon pardon-ip perf save-all save-off save-on setidletimeout stop transfer whitelist flyspeed dimension language gmc gms gma gmsp pregen restart quarantine update plugin agents moment upgrade tps mspt health diag profile", "an owner's commands")
     // Calcite's own, as they were before vanilla's came.
     let d = argument_type("dimension")
     let f_id = argument_type("float")
     let dbl_id = argument_type("double")
     let i_id = argument_type("integer")
     let gs_id = argument_type("greedy_string")
+    let word_id = argument_type("word")
     let e_id = argument_type("entity")
     check(subtree(tree(2, 0), "flyspeed"), "flyspeed!*(<speed:{f_id}>*)", "flyspeed")
     check(subtree(tree(2, 0), "dimension"), "dimension!(<dimension:{d}>*(<target:{e_id}>*))", "dimension")
@@ -2175,6 +2221,17 @@ pub fn main() {
     // `restart`, into a program or by transfer (CAL-909).
     check(subtree(tree(4, 0), "restart"), "restart!*(transfer* into(<path:{gs_id}>*))", "restart")
     check(subtree(tree(4, 0), "quarantine"), "quarantine!(list* release(<id:{i_id}>*))", "quarantine")
+    check(subtree(tree(4, 0), "agents"), "agents!*(list* add(<name:{word_id}>(look* play* full*)) remove(<name:{word_id}>*))", "agents")
+    check(read("agents", 4), "agents list", "agents")
+    check(read("agents add claude play", 4), "agents add claude play", "agents add")
+    check(read("agents remove claude", 4), "agents remove claude", "agents remove")
+    check(read("agents", 3), "command.unknown.command @0 | agents<--[HERE]", "agents needs owners")
+    check(read("moment", 4), "moment list", "moment")
+    check(read("moment save start", 4), "moment save start", "moment save")
+    check(read("moment back start", 4), "moment back start", "moment back")
+    check(read("moment back start run", 4), "moment back start run", "moment back run")
+    check(read("moment delete start", 4), "moment delete start", "moment delete")
+    check(read("moment", 3), "command.unknown.command @0 | moment<--[HERE]", "moment needs owners")
     check(subtree(tree(4, 0), "update"), "update!*(check* rollback* channel*(release* nightly*) <options:{gs_id}>*)", "update")
     check(subtree(tree(4, 0), "upgrade"), "upgrade!*(check* <options:{gs_id}>*)", "upgrade")
     check(read("tps", 2), "tps", "tps at level 2")

@@ -11,7 +11,7 @@ Plugins registrieren ihre Einträge beim Laden. Neue IDs stehen am Ende der sync
 
 ## registry_register
 
-Registriert einen Eintrag beim Laden des Plugins. Welten speichern seine ID mit Namensraum. Mit `reconfigure` kann dasselbe Plugin einen Gegenstand mit kompatiblen Änderungen an Standardwerten, `swings` oder `breaks_blocks` erneut deklarieren und das Handle behalten.
+Registriert einen Eintrag beim Laden des Plugins. Welten speichern seine ID mit Namensraum. Mit `reconfigure` kann dasselbe Plugin einen Gegenstand mit kompatiblen Änderungen an Standardwerten, `swings` oder `breaks_blocks` erneut deklarieren und das Handle behalten. Basiert der Gegenstand auf einem Vanilla-Gegenstand, ersetzt `reloadable:1b` die Definition. Mit `{retired:1b}` bleibt die ID für gespeicherte Stapel reserviert.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

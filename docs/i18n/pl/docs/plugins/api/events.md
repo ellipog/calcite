@@ -302,7 +302,7 @@ Gracz kliknął w otwartym pojemniku lub we własnym ekwipunku. Dotyczy to takż
 | `button` | `i32` | nie | Przycisk myszy lub klawisz paska szybkiego dostępu. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nie | Akcja wywołana kliknięciem. |
 | `carried` | `item` | nie | Stos trzymany na kursorze. Pole pomijane, gdy kursor jest pusty. Opcjonalne. |
-| `reserved_view` | `i64` | nie | Numer widoku zarezerwowanego menu, z którego można tylko zabierać przedmioty. Od wersji 1.62. Opcjonalne. |
+| `reserved_view` | `i64` | nie | Numer widoku zarezerwowanego menu. Od wersji 1.62. Opcjonalne. |
 | `reserved_by` | `str` | nie | Wtyczka będąca właścicielem zarezerwowanego widoku. Od wersji 1.62. Opcjonalne. |
 | `loot_prepare` | `bool` | nie | Wartość `true` w drugim wywołaniu, które trafia tylko do właściciela po pomyślnym przejściu pozostałych kontroli. Od wersji 1.62. Opcjonalne. |
 | `loot_approve` | `bool` | tak | Tylko właściciel może zatwierdzić kliknięcie. Musi ustawić `true` w obu wywołaniach i może cofnąć zgodę, ustawiając `false`. Od wersji 1.62. Opcjonalne. |
@@ -321,7 +321,7 @@ Gracz otwiera pojemnik.
 | `pos` | `block_pos` | nie | Blok pojemnika. Pole pomijane dla pojemników bez bloku, np. należących do bytu. Opcjonalne. |
 | `inventory` | [`handle:inventory`](README.md#handles) | nie | Ekwipunek pojemnika. |
 | `reserved_by` | `str` | nie | Wtyczka, która zarezerwowała ten nieotwierany jeszcze pojemnik. Od wersji 1.62. Opcjonalne. |
-| `loot_action` | [`enum:LootAction`](types.md#lootaction) | tak | Tylko właściciel może zażądać losowania lub wznowienia zapisanego widoku. Wartość `none` wycofuje żądanie. Od wersji 1.62. Opcjonalne. |
+| `loot_action` | [`enum:LootAction`](types.md#lootaction) | tak | Tylko właściciel może zażądać `roll` (losowania) lub `resume` (wznowienia zapisanego widoku). Wartość `none` wycofuje żądanie. Od wersji 1.62. Opcjonalne. |
 | `loot_result` | [`enum:LootAction`](types.md#lootaction) | nie | Tylko właściciel otrzymuje wynik. Dla `resume` ekwipunek jest pusty, a dla `roll` zawiera nowe łupy. Od wersji 1.62. Opcjonalne. |
 
 ## container_close
@@ -1287,6 +1287,7 @@ Zdarzenie następuje, zanim gracz wystrzeli lub rzuci strzałę, rakietę z kusz
 | `item` | `str` | nie | Identyfikator w rejestrze przedmiotu będącego pociskiem lub stosu, z którego pocisk powstał, np. `minecraft:arrow`. Brak w przypadku haczyka wędki. Opcjonalne. |
 | `pos` | `vec3` | nie | Miejsce wystrzelenia, w blokach. |
 | `velocity` | `vec3` | tak | Prędkość początkowa w blokach na tick. Każda zmieniona składowa musi być skończoną liczbą od -10 do 10 włącznie. |
+| `fishing_max_distance` | `f64` | tak | Tylko przy zarzucaniu wędki. Jak daleko od właściciela może być haczyk, w blokach, początkowo 32. Handler może ustawić wartość powyżej 0 i do 512 i nie może jej usunąć. Opcjonalne. |
 
 ## recipe_book_place
 
@@ -1517,3 +1518,94 @@ Stół kowalski ma wynik dla obecnych składników. Procedury obsługi mogą zmi
 | `result` | `item` | tak | Wynik, który otrzyma gracz. Pole jest pomijane, jeśli nie ma wyniku. Ustaw pustą sekwencję bajtów, aby go usunąć. Opcjonalne. |
 | `template_cost` | `i32` | tak | Liczba zużywanych szablonów, od zera do liczby w polu. |
 | `addition_cost` | `i32` | tak | Liczba zużywanych dodatków, od zera do liczby w polu. |
+
+## projectile_enter_liquid
+
+Pocisk wpadł do wody lub lawy. Zdarzenie występuje za każdym razem, gdy pocisk znajdzie się w cieczy po przebyciu odcinka poza nią, także w blokach wypełnionych wodą. Nie występuje, gdy pocisk zaczyna ruch w cieczy lub w niej pozostaje. Serwer sprawdza do 256 bloków na odcinek ruchu. Zdarzenia nie można anulować.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 96 | 1.71 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | nie | Pocisk. Powiąż go ze zdarzeniem `projectile_fired`, aby ustalić, z jakiego przedmiotu został wystrzelony. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym znajduje się pocisk. |
+| `pos` | `block_pos` | nie | Pierwszy blok tego ciągłego odcinka cieczy. |
+| `fluid` | `str` | nie | `minecraft:water` lub `minecraft:lava`. |
+| `shooter` | [`handle:entity`](README.md#handles) | nie | Żywy byt będący właścicielem pocisku, jeśli jest dostępny w tym świecie. Opcjonalne. |
+
+## jukebox_playlist_advance
+
+Szafa grająca zaraz wymieni płytę z pojemnikiem nad nią. Anulowanie pozostawia oba stosy na miejscu. Wskaźnik zostaje na wybranym slocie. Jeśli stara płyta miała zagrać ponownie, zagra. Pusta szafa może spróbować ponownie w następnym ticku.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 97 | 1.73 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `pos` | `block_pos` | nie | Szafa grająca. |
+| `playlist` | `block_pos` | nie | Pojemnik nad nią. |
+| `inventory` | [`handle:inventory`](README.md#handles) | nie | Migawka listy odtwarzania tylko do odczytu, ważna jedynie w tej procedurze. W przypadku podwójnej skrzyni tylko połowa nad szafą. |
+| `slot` | `i32` | nie | Wybrany slot listy odtwarzania, liczony od zera. |
+| `next_disc` | `item` | nie | Płyta w tym slocie. |
+| `current_disc` | `item` | nie | Płyta w szafie. Pole pomijane, gdy szafa jest pusta. Opcjonalne. |
+
+## experience_orb_rules
+
+Określa zasady łączenia i zbierania kul doświadczenia we wszystkich światach w tym takcie. Każdy takt zaczyna się od ustawień gry Vanilla.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 98 | 1.75 | global | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `merge_distance` | `f64` | tak | Na ile bloków poza każdy bok swojej obwiedni kula szuka innych do połączenia, od 0 do 8. Domyślnie 0,5. |
+| `combine_values` | `bool` | tak | Czy kule o dowolnych wartościach łączą się w jedną o wartości równej sumie, do 32 767 punktów doświadczenia. Domyślnie false: łączą się tylko te kule, co w Vanilla. |
+| `pickup_limit` | `i32` | tak | Ile kul gracz zbiera naraz, od 1 do 1024. Domyślnie 1. Przy opóźnieniu 0 mogą pochodzić z wielu stosów, w przeciwnym razie tylko z pierwszego. |
+| `pickup_delay` | `i32` | tak | Liczba ticków do następnego zebrania, od 0 do 20. Domyślnie 2. |
+
+## player_client_tick_end
+
+Serwer przetwarza pakiet `client_tick_end`, zanim wyzeruje flagi ruchu gracza. W trakcie jednego ticku serwera klient może wysłać kilka takich pakietów albo nie wysłać żadnego.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 99 | 1.76 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+
+## player_sign_command
+
+Występuje przed każdym poleceniem po klikniętej stronie tabliczki, jeśli może ona wykonywać polecenia. Anulowanie zatrzymuje to polecenie i pozostałe działania przypisane do kliknięcia. Tylko wtyczka z uprawnieniem `console` może zmienić polecenie.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 100 | 1.76 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz, który kliknął tabliczkę. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym znajduje się tabliczka. |
+| `pos` | `block_pos` | nie | Położenie bloku tabliczki. |
+| `front` | `bool` | nie | Prawda dla przedniej strony tabliczki, fałsz dla tylnej. |
+| `command` | `str` | tak | Polecenie po usunięciu jednego początkowego znaku `/`, jeśli występuje. |
+
+## player_natural_spawning
+
+Wywoływane najwyżej raz na tick dla każdego gracza poza trybem widza, przed naturalnym pojawianiem się mobów i tylko wtedy, gdy któryś rodzaj mobów jest poniżej swojego limitu. Serwer nie pyta o gracza, który się rozłącza, i liczy go z domyślnym promieniem. Anulowanie pomija udział tego gracza w bieżącym ticku. Inny gracz może nadal dopuścić ten sam chunk.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 101 | 1.82 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz, także w trybie kreatywnym. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat gracza. |
+| `radius` | `i32` | tak | Promień w chunkach, początkowo 8. Dozwolone są liczby całkowite od 0 do 8. Przy 0 gracz nie dodaje żadnych chunków. Grupa może zacząć się pojawiać tylko w dozwolonym chunku, którego środek leży w poziomie w odległości mniejszej niż 16 razy promień w blokach. |

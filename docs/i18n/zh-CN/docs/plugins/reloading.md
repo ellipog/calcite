@@ -79,7 +79,7 @@ pub fn reloaded(ctx: GlobalCtx, previous: String) ! AbiError {
 
 旧版本先执行 `on_unload`，新版本再执行 `on_load`。如果新版本的注册项或导出的服务不兼容，或工作线程无法切换到新注册表，旧版本将恢复运行，保留原有的注册项和服务。
 
-默认设置 `plugin-reload-registry-policy=refuse` 要求使用 `/restart` 才能应用同步注册表的变更。设为 `reconfigure` 后，可以在不让玩家断线的情况下追加条目或对物品进行[兼容的修改](registries.md#items-on-vanilla-clients)。现有 ID、方块状态范围和句柄保持不变。删除或替换插件自身配方以外的条目、进行不兼容的修改或更改网络钩子仍需 `/restart`。录制或回放期间不允许重载。
+默认设置 `plugin-reload-registry-policy=refuse` 要求使用 `/restart` 才能应用同步注册表的变更。设为 `reconfigure` 后，可以在不让玩家断线的情况下追加条目或对物品进行[兼容的修改](registries.md#items-on-vanilla-clients)。现有 ID、方块状态范围和句柄保持不变。插件还可以替换、停用或恢复自己注册的以原版物品为基础的物品。除了插件自身的配方外，对现有条目的其他修改以及对网络钩子的更改仍需 `/restart`。录制或回放期间不允许重载。
 
 ## 原生库 {#native-libraries}
 

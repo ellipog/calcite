@@ -477,6 +477,7 @@ Some panics fail only the one thing they were in, and the server goes on. That's
 | Parsing a command | The sender gets "An unexpected error occurred while trying to execute that command" |
 | Lighting chunks | The dimension's light starts again and lights every loaded chunk anew; until then chunks keep the light they had. Chunks saved in between are saved unlit, and are lit again when they next load. |
 | Asking plugins about a hit or a heal during a plugin's [live call](plugins/live-instance.md) | The hit or the heal goes on as if no plugin had been asked |
+| Running an AI agent's player | The player leaves the game and its agent is told. After 20 times, agents' players can't join until the server restarts |
 
 Each writes a report to `crash-reports/contained-<time>-<where>.txt`, or for a chunk to `debug/`, and logs where it is. More than 20 of them in a minute in one place is a crash, or more than 3 in light. A panic anywhere else is a crash.
 
@@ -610,7 +611,7 @@ Before you turn it on:
 
 - **The world stands still.** Nothing grows or moves, as while the server is paused.
 - **Plugins stop too.** They're unloaded as the server goes to sleep and loaded again as it wakes, so they do nothing in between, and the server doesn't look for updates. Where a plugin changes what the server list shows, the last answer it gave with nobody online is shown.
-- **RCON, the query and the management server must be off**, as nothing would answer them. With one of them on, the server stays awake and says so in the log.
+- **RCON, the query, the management server and `agent-tools` must be off**, as nothing would answer them. With one of them on, the server stays awake and says so in the log.
 - **No plugin may have [web pages](plugins/web-pages.md)**, as nothing would answer for them. While one has, the server stays awake and says so in the log. `plugin-web=false` turns them off.
 - **It needs the supervisor to hold the connections**: Linux or macOS, with `crash-guard` and `crash-keep-players` on and `record-inputs` off. Elsewhere the server stays awake and says so in the log.
 - A command typed while the server is saving to go to sleep is lost. `stop` isn't.

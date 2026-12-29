@@ -98,6 +98,7 @@ export const STORE_SV: StoreDict = {
 		capabilities: 'Behörigheter',
 		grant: '(måste beviljas när require-trusted-plugins är på, om pluginen inte är betrodd)',
 		ownerGrant: '(måste beviljas när require-trusted-plugins är på)',
+		alwaysGrant: '(kräver alltid uttryckligt tillstånd från serverägaren)',
 	},
 	capabilities: {
 		events: 'Reagerar på händelser i spelet',
@@ -134,6 +135,7 @@ export const STORE_SV: StoreDict = {
 		hold_tick: 'Kan hålla upp servern i upp till 5 sekunder åt gången',
 		web: 'Lägger ut webbsidor från ett program på den här maskinen på serverns adress',
 		live: 'Läser och ändrar världen, dess entiteter och spelarna direkt, med eget minne',
+		ore_settings: 'Ändrar hur servern döljer malm från och med nästa start',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

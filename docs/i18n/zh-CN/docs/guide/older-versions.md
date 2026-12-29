@@ -23,7 +23,7 @@ Minecraft 服务器只接受与自己版本相同的玩家。装上能在不同�
    plugin install refract
    ```
 
-2. 输入 `restart`。日志会显示 `Loaded plugin refract`。
+2. 输入 `restart`。日志会显示 `已加载插件 refract`。
 
 玩家用平时的地址加入，不需要代理或额外的端口。
 

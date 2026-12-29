@@ -1,0 +1,197 @@
+/// Players who are connected as the server goes back to a moment (CAL-3709), over real TCP to a real server:
+/// they stay connected and are configured again. One the moment knows has the place and the items of it, and
+/// one who came after it is there anew. It's the same where the server is back from a second going back.
+/// Not on Windows, where the server stops to go back, so everyone connects again.
+module test.moments_players
+
+import calcite.{main as server_main}
+import java.uuid.{Uuid}
+import protocol.codec.{Codec}
+import protocol.common.{ServerboundClientInformation}
+import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{PROTOCOL_VERSION}
+import protocol.login.{ServerboundHello, ServerboundLoginAcknowledged}
+import protocol.play.{ServerboundConfigurationAcknowledged}
+import protocol.state.{State}
+import protocol.wire.{Writer}
+import std.env.{os, variable}
+import std.fs.{temp_dir}
+import std.net.{Event, Net}
+import std.process.{exit}
+import std.time.{Instant}
+import test.support.hostile.{Client, accept_teleport, chunks_received, core, information, named, packet}
+import test.support.moment_server.{Agent, start_with_agent}
+import test.support.server_console.{Console, clear_folder}
+
+const SERVER: str = "agent-tools=true\ncrash-guard=true\n"
+const SAID: str = "through the supervisor on port "
+
+struct Players {
+    net: Net
+    port: u16
+    clients: List<Client> = []
+}
+
+impl Players {
+    // Reads what has come for everyone, and answers what a client answers by itself.
+    fn read(mut self, console: Console) {
+        var events: List<Event> = []
+        self.net.poll(20, mut events)
+        for i in 0..self.clients.len() {
+            _ = self.clients[i].receive(self.net)
+            for e in events {
+                if let Event.Closed(c) = e {
+                    if c == self.clients[i].conn { console.give_up("{self.clients[i].name} was disconnected") }
+                }
+            }
+            if self.clients[i].state != State.Play { continue }
+            if let id = self.clients[i].keep_alive.take() {
+                var w = Writer.new()
+                w.i64(id)
+                self.clients[i].send(self.net, named(String("keep_alive"), w))
+            }
+            if self.clients[i].pending {
+                self.clients[i].pending = false
+                let (id, at) = (self.clients[i].teleport, self.clients[i].at)
+                self.clients[i].send(self.net, accept_teleport(id, at))
+            }
+        }
+    }
+
+    // Reads till client `i` is told its login or its configuration is done.
+    fn finish(mut self, console: Console, i: usize, what: str) {
+        let began = unsafe { Instant.now() }
+        while not self.clients[i].finished {
+            self.read(console)
+            if unsafe { Instant.now() }.secs_since(began) > 60.0 { console.give_up("{self.clients[i].name} never came through {what}") }
+        }
+        self.clients[i].finished = false
+    }
+
+    // Client `i` through configuration and into the world.
+    fn configure(mut self, console: Console, i: usize) {
+        self.clients[i].state = State.Configuration
+        self.clients[i].send(self.net, packet(ServerboundClientInformation { information: information() }, State.Configuration))
+        self.clients[i].send(self.net, packet(ServerboundSelectKnownPacks { packs: [core()] }, State.Configuration))
+        self.finish(console, i, "configuration")
+        self.clients[i].state = State.Play
+        self.clients[i].at = (0.0, 0.0, 0.0)
+        self.clients[i].send(self.net, packet(ServerboundFinishConfiguration {}, State.Configuration))
+        let began = unsafe { Instant.now() }
+        while self.clients[i].at == (0.0, 0.0, 0.0) {
+            self.read(console)
+            if unsafe { Instant.now() }.secs_since(began) > 60.0 { console.give_up("{self.clients[i].name} was never placed") }
+        }
+        self.clients[i].send(self.net, named(String("player_loaded"), Writer.new()))
+        self.clients[i].send(self.net, chunks_received())
+    }
+
+    fn join(mut self, console: Console, name: str) -> usize {
+        let conn = self.net.connect("127.0.0.1", self.port)!
+        self.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Login, name: String(name), listening: true })
+        let i = self.clients.len() - 1
+        self.clients[i].send(self.net, packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: String("localhost"), port: self.port, intention: ClientIntent.Login }, State.Handshake))
+        self.clients[i].send(self.net, packet(ServerboundHello { name: String(name), profile_id: Uuid.new(0, 0) }, State.Login))
+        self.finish(console, i, "the login")
+        self.clients[i].send(self.net, packet(ServerboundLoginAcknowledged {}, State.Login))
+        let threshold = self.clients[i].compression
+        if threshold >= 0 { self.clients[i].codec.start_compression(threshold) }
+        self.configure(console, i)
+        return i
+    }
+
+    // Everyone sent back to configuration goes through it again, as everyone has to be.
+    fn again(mut self, console: Console) {
+        for i in 0..self.clients.len() {
+            let began = unsafe { Instant.now() }
+            while not self.clients[i].heard.contains(String("start_configuration")) {
+                self.read(console)
+                if unsafe { Instant.now() }.secs_since(began) > 60.0 { console.give_up("{self.clients[i].name} wasn't configured again") }
+            }
+            self.clients[i].heard.clear()
+            self.clients[i].send(self.net, packet(ServerboundConfigurationAcknowledged {}, State.Play))
+            self.configure(console, i)
+        }
+    }
+
+    fn read_for(mut self, console: Console, secs: f64) {
+        let began = unsafe { Instant.now() }
+        while unsafe { Instant.now() }.secs_since(began) < secs { self.read(console) }
+    }
+}
+
+// Whether the player `name` has `count` diamonds.
+fn has(agent: Agent, name: str, count: i32) -> bool {
+    let got = agent.asks("run_command", #"{"command":"clear #{name} minecraft:diamond 0"}"#) ?? String()
+    return if count == 0 { got.contains("No items were found on player {name}") } else { got.contains("Found {count} matching item") }
+}
+
+fn at_moment(console: Console, agent: Agent, players: mut Players) {
+    agent.goes_back(console, "here", "is back at the moment here")
+    players.again(console)
+    players.read_for(console, 1.0)
+    let list = agent.runs(console, "list")
+    if not list.contains("There are 2 of") { console.give_up("not everyone is there: {list}") }
+    let at = agent.runs(console, "data get entity Steve Pos")
+    if not at.contains("[20.5d, -60.0d, 20.5d]") { console.give_up("Steve isn't where they were: {at}") }
+    if players.clients[0].at.0 != 20.5 or players.clients[0].at.2 != 20.5 { console.give_up("Steve's client was put at {players.clients[0].at}") }
+    if not has(agent, "Steve", 3) { console.give_up("Steve hasn't the items of the moment") }
+    if not has(agent, "Alex", 0) { console.give_up("Alex has items from after the moment") }
+    // They play on.
+    _ = agent.runs(console, "tick unfreeze")
+    players.read_for(console, 2.0)
+    // The agent's own player went with the process its client was in, and joins again where the moment
+    // has it.
+    let gone = agent.asks("listen", String("\{\}")) ?? String()
+    if not gone.contains("Join it with join_game") { console.give_up("the agent's player was still there: {gone}") }
+    _ = agent.must(console, "join_game", String("\{\}"), #""position":[30.5,-60.0,30.5]"#)
+}
+
+pub fn main() {
+    if variable("CALCITE_CI_ROLE") == some(String("server")) {
+        if let err(e) = server_main() {
+            eprintln(e)
+            exit(1)
+        }
+        return
+    }
+    if os() == "windows" {
+        println("ok")
+        return
+    }
+    let startup = temp_dir()!
+    let (started, agent) = start_with_agent(startup, SERVER)
+    var console = started
+    var port: u16 = 0
+    for line in console.lines {
+        if let from = line.find(SAID) { port = u16.parse(line[from + SAID.len()..].split(",")[0]) ?? 0 }
+    }
+    if port == 0 { console.give_up("the server never said its port") }
+    var players = Players { net: Net.new()!, port: port }
+    _ = players.join(console, "Steve")
+    _ = agent.runs(console, "gamemode creative @a")
+    _ = agent.runs(console, "tp Steve 20.5 -60 20.5")
+    _ = agent.runs(console, "give Steve minecraft:diamond 3")
+    _ = agent.must(console, "join_game", String("\{\}"), #""player":"AI-tester""#)
+    _ = agent.runs(console, "tp AI-tester 30.5 -60 30.5")
+    players.read_for(console, 1.0)
+    _ = agent.must(console, "save_moment", String(#"{"name":"here"}"#), #""name":"here""#)
+    players.read_for(console, 0.5)
+    _ = agent.runs(console, "tp Steve 60.5 -60 60.5")
+    _ = agent.runs(console, "tp AI-tester 70.5 -60 70.5")
+    _ = agent.runs(console, "give Steve minecraft:diamond 5")
+    _ = players.join(console, "Alex")
+    _ = agent.runs(console, "give Alex minecraft:diamond 7")
+    players.read_for(console, 1.0)
+    if not has(agent, "Steve", 8) or not has(agent, "Alex", 7) { console.give_up("the diamonds weren't given") }
+    at_moment(console, agent, mut players)
+    _ = agent.runs(console, "give Alex minecraft:diamond 7")
+    _ = agent.runs(console, "tp Steve 60.5 -60 60.5")
+    players.read_for(console, 1.0)
+    at_moment(console, agent, mut players)
+    console.stop()
+    players.net.free()
+    clear_folder(startup)
+    println("ok")
+}

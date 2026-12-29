@@ -6,6 +6,7 @@ import { DATA } from '@/lib/data';
 import { DEFAULT_RELEASE_LINE } from '@/lib/downloads';
 import { docHref, groups, routes } from '@/lib/docs';
 import { CHECKED, COMPARE, getCompareDict } from '@/lib/i18n/compare';
+import { getGithubDict, GITHUB } from '@/lib/i18n/github';
 import { getServerDict } from '@/lib/i18n/server';
 import { getToolsDict, type ToolId } from '@/lib/i18n/tools';
 import { abs } from '@/lib/ld';
@@ -25,6 +26,7 @@ export function llmsIndex(): string {
 		item('Writing plugins', PLUGIN_DOCS, plugins.description),
 		item(benchmarks.title, '/benchmarks', benchmarks.description),
 		item(getCompareDict('en').title, COMPARE, getCompareDict('en').description),
+		item(getGithubDict('en').nav, GITHUB, getGithubDict('en').description),
 		...(Object.keys(TOOLS) as ToolId[]).map((id) => item(getToolsDict('en')[id].title, TOOLS[id], getToolsDict('en')[id].description)),
 		item('All the documentation in one file', '/llms-full.txt', 'The text of every page below.'),
 		`- [Source code](${SITE.github}): The server, its tests and this documentation.`,

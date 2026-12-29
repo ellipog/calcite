@@ -107,6 +107,10 @@ En una misma llamada de región, pasa la ranura actual de `inventory_get` a `spe
 
 `put_data` y `put_tag` guardan `custom_data` con espacio de nombres visible para el cliente. No lo uses para comprobar cargas ni propietarios. Los demás plugins del servidor pueden leer los componentes privados, que no se envían al cliente.
 
+Vincula una pila con `edit.bind_to(ctx, owner)`, donde `owner` es el UUID del jugador. Consulta el vínculo con `edit.bound_to(ctx)` o quítalo con `edit.unbind(ctx)`. Guarda la pila modificada. El UUID es visible en `minecraft:custom_data` bajo `calcite:soulbound`. Los servidores anteriores sin esta función lo tratan como un dato normal.
+
+El dueño puede mover y equipar el objeto, pero no tirarlo ni guardarlo en un cofre. Un bloque vinculado no se puede colocar. Una barca, una vagoneta, un soporte para armaduras o un cuadro vinculados sí, y al romperlos dejan un objeto normal. Lo conserva al morir, incluso con la maldición de desaparición. La restricción se extiende a los sacos y cajas que lo contienen. Las tolvas no pueden moverlo. El objeto se puede gastar o consumir. Los operadores y los plugins con acceso de escritura pueden sustituirlo o eliminarlo.
+
 ### Descripción por jugador {#lore-per-viewer}
 
 `player_item_lore(player, rows)` muestra a un jugador una descripción distinta en los objetos, sin cambiar los objetos. En el SDK, llena un `ViewerLore` con `put(ctx, key, lines)` y envíalo con `send` desde la región del jugador. Cada envío reemplaza todo lo que el plugin le mostraba antes a ese jugador, y uno vacío lo quita todo. Dura hasta que el jugador se desconecta o el plugin se recarga.
@@ -266,7 +270,7 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-Solicita `commands`, `events`, `persistence`, `virtual` y `world_write`. [Eventos](events.md#blocks-items-and-inventories) explica más sobre las fases y sobre cómo `"inventory_click"` puede detener antes un clic. Un segundo clic enviado antes de que el cliente viera el resultado del primero no se pasa al plugin: en su lugar, el servidor vuelve a enviar la pantalla. En un menú reservado que solo permite retirar objetos, varios clics con Mayús recibidos en el mismo tick pueden llegar a ranuras distintas que sigan intactas. Cada clic requiere su propia aprobación.
+Solicita `commands`, `events`, `persistence`, `virtual` y `world_write`. [Eventos](events.md#blocks-items-and-inventories) explica más sobre las fases y sobre cómo `"inventory_click"` puede detener antes un clic. Un segundo clic enviado antes de que el cliente viera el resultado del primero no se pasa al plugin: en su lugar, el servidor vuelve a enviar la pantalla. En un menú reservado que solo permite retirar objetos, varios clics con Mayús recibidos en el mismo tick pueden llegar a ranuras distintas que sigan intactas. Con `reserved_loot_deposits = true`, esta excepción también se aplica a las retiradas en menús reservados que admiten depósitos. Nunca se aplica a los depósitos. Cada clic requiere su propia aprobación.
 
 Para que los jugadores puedan guardar objetos en una pantalla así, llama a `inventory_set_virtual_interactive` después de `inventory_track_virtual`. Para las dos primeras filas de un cofre, `put` y `take` son los dos `(1u64 << 18) - 1`, y las demás ranuras siguen siendo botones. Los objetos se mueven como en un cofre, y `"virtual_menu"` llega después de cada clic con las ranuras tal como quedaron. Los objetos de esas ranuras son del plugin, así que guárdalos en cada clic. Al cerrar la pantalla, los jugadores solo recuperan lo que hay en el cursor, y `closed` trae las ranuras una vez más.
 

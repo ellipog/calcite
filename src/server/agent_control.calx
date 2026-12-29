@@ -1,0 +1,140 @@
+/// The agents' tools that change the server (CAL-3707), for the level `full`: a command, a setting,
+/// and ticks that run while the agent waits. This reads what they're given and writes their answers.
+/// `server.network` runs them, recorded, so a replay goes the same way.
+module server.agent_control
+
+import server.agent_mcp.{AgentAnswer, AgentCall, from_player}
+import server.agents.{AgentLevel}
+import server.commands.{MomentAsk}
+import server.moments.{MOST, Moment}
+import std.json.{Json, parse}
+
+/// What one of the tools asks for.
+pub enum Control {
+    Command(String)
+    /// A setting by its name in the management server's methods, and its new value.
+    Setting(String, Json)
+    /// So many ticks, and whether as fast as they go.
+    Ticks(i32, bool)
+    /// A moment saved, gone back to or deleted, or a list of them (CAL-3709).
+    Moment(MomentAsk)
+}
+
+/// The settings that can be changed, as the management server names them. All but its heartbeat's
+/// interval, which is about its own clients.
+fn settings() -> List<str> {
+    return [
+        "accept_transfers", "allow_flight", "autosave", "difficulty", "enforce_allowlist", "entity_broadcast_range", "force_game_mode", "game_mode",
+        "hide_online_players", "max_players", "motd", "operator_user_permission_level", "pause_when_empty_seconds", "player_idle_timeout",
+        "simulation_distance", "spawn_protection_radius", "status_replies", "use_allowlist", "view_distance",
+    ]
+}
+
+// The longest command a command block takes, and the most ticks one call waits for: a minute's where
+// they run at 20 a second.
+const COMMAND_MAX: usize = 32500
+const STEP_MAX: i64 = 1200
+const SPRINT_MAX: i64 = 72000
+
+/// Whether `tool` is one of these.
+pub fn controls(tool: String) -> bool {
+    return tool == "run_command" or tool == "change_setting" or tool == "run_ticks" or moment_tool(tool)
+}
+
+fn moment_tool(tool: String) -> bool {
+    return tool == "save_moment" or tool == "list_moments" or tool == "go_back" or tool == "delete_moment"
+}
+
+fn moment_ask(call: AgentCall) -> MomentAsk ! String {
+    if call.tool == "list_moments" { return MomentAsk.List }
+    let name = (call.arguments.get(String("name")) ?? Json.Null).as_str() else fail String("name has to be text")
+    return match call.tool {
+        "save_moment" => MomentAsk.Save(name.copy()),
+        "delete_moment" => MomentAsk.Delete(name.copy()),
+        _ => match call.arguments.get(String("run")) {
+            none => MomentAsk.Back(name.copy(), false),
+            some(Json.Bool(b)) => MomentAsk.Back(name.copy(), b),
+            _ => fail String("run has to be true or false"),
+        },
+    }
+}
+
+/// What `call` asks for, or why it can't be done.
+pub fn read_control(call: AgentCall) -> Control ! String {
+    if moment_tool(call.tool) { return Control.Moment(try moment_ask(call)) }
+    return match call.tool {
+        "run_command" => {
+            let given = (call.arguments.get(String("command")) ?? Json.Null).as_str() else fail String("command has to be text")
+            let line = given.trim()
+            if line.is_empty() or line == "/" { fail String("The command is empty") }
+            if line.len() > COMMAND_MAX { fail "A command has at most {COMMAND_MAX} bytes" }
+            if line.contains("\n") or line.contains("\r") { fail String("One call runs one command, so it can't have a line break") }
+            Control.Command(line.copy())
+        },
+        "change_setting" => {
+            let name = (call.arguments.get(String("setting")) ?? Json.Null).as_str() else fail String("setting has to be text")
+            let known = settings()
+            if not known.any(|s| s == name) { fail "There's no such setting to change. There are {known.join(", ")}" }
+            Control.Setting(name.copy(), call.arguments.get(String("value")) ?? Json.Null)
+        },
+        _ => {
+            let sprint = match call.arguments.get(String("sprint")) {
+                none => false,
+                some(Json.Bool(b)) => b,
+                _ => fail String("sprint has to be true or false"),
+            }
+            let most = if sprint { SPRINT_MAX } else { STEP_MAX }
+            let n = (call.arguments.get(String("ticks")) ?? Json.Null).as_i64() else fail String("ticks has to be a whole number")
+            if n < 1 or n > most { fail "ticks has to be from 1 to {most}" }
+            Control.Ticks(i32.wrap(n), sprint)
+        },
+    }
+}
+
+/// The moments there are, and what came of the last going back since the server started, `last`.
+pub fn moments_answer(moments: List<Moment>, last: String? = none) -> AgentAnswer {
+    let went = if let l = last { Json.Str(l.copy()) } else { Json.Null }
+    return AgentAnswer.Data(parse(#"{"moments":#{Json.Array(moments.map(|m| moment_facts(m)))},"most":#{MOST},"last_going_back":#{went}}"#)!)
+}
+
+/// What's answered once the moment `m` is saved, or as the server's about to go back to it.
+pub fn moment_answer(m: Moment) -> AgentAnswer { return AgentAnswer.Data(moment_facts(m)) }
+
+fn moment_facts(m: Moment) -> Json {
+    let plugins = Json.Array(m.plugins.map(|p| Json.Str("{p.id} {p.version}")))
+    let stays = Json.Array(m.stays.map(|s| Json.Str(s.copy())))
+    return parse(#"{"name":#{Json.Str(m.name.copy())},"saved_unix_ms":#{m.saved_ms},"game_time":#{m.game_time},"players_on":#{m.players},"frozen":#{m.frozen},"mb":#{m.bytes / 1048576},"plugins":#{plugins},"doesnt_go_back":#{stays}}"#)!
+}
+
+/// What a command came to. A failed one is an answer too, as what it said tells why.
+pub fn command_answer(ran: i64, failed: i64, result: i32?, said: List<String>, cut: bool) -> AgentAnswer {
+    let gave = if let r = result { "{r}" } else { String("null") }
+    return AgentAnswer.Data(parse(#"{"succeeded":#{ran},"failed":#{failed},"result":#{gave},"said":#{from_player(said.join("\n"))},"said_more":#{cut}}"#)!)
+}
+
+/// What the management server's method answered to a setting's change, a JSON-RPC response.
+pub fn setting_answer(name: String, answer: String) -> AgentAnswer {
+    let doc = match parse(answer) {
+        ok(d) => d,
+        err(_) => return AgentAnswer.Failed("{name} wasn't changed"),
+    }
+    if let now = doc.pointer("/result") { return AgentAnswer.Data(parse(#"{"setting":"#{name}","value":#{now}}"#)!) }
+    let why = (doc.pointer("/error/data") ?? Json.Null).as_str() ?? String("The value isn't one it takes")
+    return AgentAnswer.Failed("{name} wasn't changed: {why}")
+}
+
+/// How the ticks went: `ran` of `wanted`, fewer where someone stopped them.
+pub fn ticks_answer(wanted: i32, ran: i64, ns: u64, frozen: bool, failed: bool, said: List<String>) -> AgentAnswer {
+    if failed { return AgentAnswer.Failed("The ticks didn't run: {said.join(" ")}") }
+    return AgentAnswer.Data(parse(#"{"asked":#{wanted},"ran":#{ran},"took_ms":#{ns / 1000000},"frozen_now":#{frozen}}"#)!)
+}
+
+@test
+fn controls_are_read() {
+    let call = |tool: str, arguments: str| AgentCall { agent: String("a"), digest: String(), level: AgentLevel.Full, tool: String(tool), arguments: parse(arguments)! }
+    if let ok(Control.Command(line)) = read_control(call("run_command", #"{"command":" /time set day "}"#)) { assert(line == "/time set day", line) } else { panic("a command") }
+    if let ok(Control.Ticks(n, sprint)) = read_control(call("run_ticks", #"{"ticks":72000,"sprint":true}"#)) { assert(n == 72000 and sprint) } else { panic("a sprint") }
+    for (tool, bad) in [("run_command", #"{"command":""}"#), ("run_command", #"{"command":"say a\nstop"}"#), ("run_command", #"{"command":5}"#), ("change_setting", #"{"setting":"rcon.password","value":"a"}"#), ("change_setting", #"{"setting":"status_heartbeat_interval","value":1}"#), ("run_ticks", #"{"ticks":1201}"#), ("run_ticks", #"{"ticks":0}"#), ("run_ticks", #"{"ticks":1,"sprint":1}"#)] {
+        if let ok(_) = read_control(call(tool, bad)) { panic("{tool} took {bad}") }
+    }
+}

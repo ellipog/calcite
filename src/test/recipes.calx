@@ -23,12 +23,12 @@ import registry.streams.{Streams, network_id}
 import resources.identifier.{Identifier}
 import rig.nbt.{load_language}
 import server.log.{Entry}
-import world.crafting.{Input, remaining, result}
+import world.crafting.{Input, find, matches_recipe, remaining, result}
 import world.digging.{AdventureKept, CAN_BREAK, CAN_PLACE_ON, kept_for, kept_id}
 import world.grindstone.{set_component}
 import world.inventory.{Inventory}
 import world.menu.{Clicker, Effect, Menu, PICKUP, Slots, map_post_processed, placement_order}
-import world.recipes.{Crafting, RecipeBook, Recipes}
+import world.recipes.{Crafting, Ingredient, RecipeBook, Recipes}
 import world.stacked.{Stacked}
 
 // `result` of the grid `input`, which warns of nothing here (CAL-1201).
@@ -431,6 +431,8 @@ fn crafted(recipes: Recipes, items: ItemCodecs) {
     let box = grid(["\{id:\"minecraft:shulker_box\",count:1,components:\{\"minecraft:container\":[\{slot:0,item:\{id:\"minecraft:stone\",count:3\}\}]\}\}", "\{id:\"minecraft:red_dye\",count:1\}", "", "", "", "", "", "", ""])
     check(shown(made_of(recipes, box, items)), "\{components:\{\"minecraft:container\":[\{item:\{count:3,id:\"minecraft:stone\"\},slot:0\}]\},count:1,id:\"minecraft:red_shulker_box\"\}")
     let book = grid(["\{id:\"minecraft:written_book\",count:1,components:\{\"minecraft:written_book_content\":\{title:\{raw:\"T\"\},author:\"A\",pages:[\{raw:\"p\"\}]\}\}\}", "\{id:\"minecraft:writable_book\",count:1\}", "", "", "", "", "", "", ""])
+    matching_fields(recipes, items, box, book)
+    sparse_shapeless(recipes, items)
     check(crafted_predicate(recipes, book, 0, items), "some(1) some(1)")
     check(shown(made_of(recipes, book, items)), "\{components:\{\"minecraft:written_book_content\":\{author:\"A\",generation:1,pages:[\{raw:\"p\"\}],title:\{raw:\"T\"\}\}\},count:1,id:\"minecraft:written_book\"\}")
     check(left(left_of(recipes, book, items)), "\{components:\{\"minecraft:written_book_content\":\{author:\"A\",pages:[\{raw:\"p\"\}],title:\{raw:\"T\"\}\}\},count:1,id:\"minecraft:written_book\"\} -")
@@ -512,6 +514,76 @@ fn crafted(recipes: Recipes, items: ItemCodecs) {
     check(crafted_predicate(recipes, fade, 0, items), "some(1) some(1)")
     let large = with_result_components(recipes, "minecraft:firework_star_fade", "\{\"minecraft:firework_explosion\":\{shape:\"large_ball\"\}\}")
     check(shown(made_of(large, fade, items)), "\{components:\{\"minecraft:firework_explosion\":\{fade_colors:[2437522],shape:\"large_ball\"\}\},count:1,id:\"minecraft:firework_star\"\}")
+}
+
+// A pack changes only fields read during matching. The book's hint and the ordered scan
+// must both see these limits even though the ingredients are unchanged.
+fn matching_fields(recipes: Recipes, items: ItemCodecs, box: Input, book: Input) {
+    var warned = List<String>()
+    let red = recipes.find(String("minecraft:red_shulker_box"))!
+    let clone = recipes.crafting[find(recipes, book, items, mut warned)!].at
+    var changed = recipes.copy()
+    for (at, key, n) in [(red, "material_count", 8), (clone, "allowed_generations", 1)] {
+        let Tag.Compound(m) = recipes.all[at].tag() else panic("expected a recipe")
+        var value = m.copy()
+        value.insert(String(key), Tag.Int(n))
+        changed.all[at].value = Tag.Compound(value)
+    }
+    assert(not matches_recipe(changed, clone, book, items, mut warned))
+    assert(made_of(changed, book, items) == none)
+    assert(not matches_recipe(changed, red, box, items, mut warned))
+    assert(made_of(changed, box, items) == none)
+    // At the material limit the box and eight dyes fill all nine slots.
+    var slots = box.items.copy()
+    for _ in 0..7 { slots.push(box.items[1].copy()) }
+    let full = Input.of(3, 3, slots)
+    assert(not matches_recipe(recipes, red, full, items, mut warned))
+    assert(matches_recipe(changed, red, full, items, mut warned))
+    assert(made_of(changed, full, items) == made_of(recipes, box, items))
+    assert(warned.is_empty())
+}
+
+// Two ingredients accept the same item, but only the second requires a named one.
+// Search past the empty slots and reassign the first ingredient to the plain stack.
+fn sparse_shapeless(recipes: Recipes, items: ItemCodecs) {
+    var iron = Ingredient()
+    iron.items.insert(String("minecraft:iron_ingot"))
+    var required = Map<usize, Tag>()
+    let name = snbt(String(#"{"minecraft:custom_name":"Named"}"#))!
+    required.insert(1, name.copy())
+    let at = recipes.find(String("minecraft:flint_and_steel"))!
+    let row = Crafting { at: 0, kind: String("minecraft:crafting_shapeless"), ingredients: [iron.copy(), iron], required: some(Shared(required)), player_only: true }
+    let test = Recipes { all: [recipes.all[at].copy()], crafting: [row] }
+    let named = #"{id:"minecraft:iron_ingot",components:{"minecraft:custom_name":"Named"}}"#
+    let plain = #"{id:"minecraft:iron_ingot"}"#
+    let input = grid(["", "", named, "", "", "", plain, "", ""])
+    var warned = List<String>()
+    assert(find(test, input, items, mut warned) == some(0))
+    assert(find(test, input, items, mut warned, automated: true) == none)
+    assert(find(test, grid(["", "", plain, "", "", "", plain, "", ""]), items, mut warned) == none)
+
+    // The single-stack shortcut still tests components. The same item matches
+    // the next recipe when unnamed, or when the first is for players only.
+    var single = test.copy()
+    var checks = Map<usize, Tag>()
+    checks.insert(0, name)
+    single.crafting[0].required = some(Shared(checks))
+    _ = single.crafting[0].ingredients.pop()
+    var fallback = single.crafting[0].copy()
+    fallback.at = 1
+    single.all.push(recipes.all[recipes.find(String("minecraft:oak_planks"))!].copy())
+    fallback.required = none
+    fallback.player_only = false
+    single.crafting.push(fallback)
+    let given = grid(["", "", "", "", named, "", "", "", ""])
+    assert(find(single, given, items, mut warned) == some(0))
+    assert(matches_recipe(single, 0, given, items, mut warned))
+    assert(find(single, given, items, mut warned, automated: true) == some(1))
+    let bare = grid([plain, "", "", "", "", "", "", "", ""])
+    assert(find(single, bare, items, mut warned) == some(1))
+    assert(not matches_recipe(single, 0, bare, items, mut warned))
+    assert(find(single, Input(), items, mut warned) == none)
+    assert(warned.is_empty())
 }
 
 // `recipes` with book cloning's material taking a bucket of milk too, as a data pack's might.

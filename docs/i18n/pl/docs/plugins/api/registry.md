@@ -11,7 +11,7 @@ Wtyczka rejestruje wpisy podczas ładowania. Nowe identyfikatory trafiają na ko
 
 ## registry_register
 
-Rejestruje wpis podczas wczytywania wtyczki. Świat zapisuje jego identyfikator z przestrzenią nazw. Przy ustawieniu `reconfigure` ta sama wtyczka może ponownie zadeklarować przedmiot ze zgodnymi zmianami wartości domyślnych, `swings` lub `breaks_blocks` i zachować uchwyt.
+Rejestruje wpis podczas wczytywania wtyczki. Świat zapisuje jego identyfikator z przestrzenią nazw. Przy ustawieniu `reconfigure` ta sama wtyczka może ponownie zadeklarować przedmiot ze zgodnymi zmianami wartości domyślnych, `swings` lub `breaks_blocks` i zachować uchwyt. Jeśli przedmiot ma za podstawę przedmiot z vanilla, użyj `reloadable:1b`, by zastąpić definicję, lub `{retired:1b}`, by zarezerwować identyfikator dla zapisanych stosów.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

@@ -9,6 +9,10 @@ En plugin viser til en spiller med et handle av typen `Player`. Håndterere får
 
 En spiller på dødsskjermen er fortsatt pålogget. Du kan lese inventaret, maten, erfaringen og advancements, men kall som endrer dem eller bruker spillerens entitet, gir feilen `stale_handle` til spilleren gjenoppstår. Eldre versjoner av Calcite avviser også lesingen.
 
+Importer `calcite.player_history.{PlayerHistory}` og kall `try PlayerHistory.read(ctx, player)` i en region-, server- eller livebehandler for å lese data om en spiller i live. Du får poengene på dødsskjermen, sovetid, utmattelse, forrige spillmodus hvis den er kjent, om spilleren har sett rulleteksten og advarslene fra sculk-skrikere. Både det siste dødsstedet og det valgte startpunktet kan mangle. Dimensjons-ID og blokkposisjon forteller ikke om det er trygt å gjenoppstå der.
+
+Kallet leser hele NBT-objektet til enheten én gang. De samme grensene for region og 1 MiB gjelder som for `entity_nbt_read`. Bruk resultatet om igjen i samme kall. Har du allerede objektet, bruk `PlayerHistory.from_nbt(tag)`.
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}
@@ -78,6 +82,24 @@ Et handle for en frakoblet spiller som serveren har sett før, virker bare med `
 | `player_selected_slot(player)` | Indeksen til spillerens valgte plass på hotbaren, fra `0` til `8` (som plassene på hotbaren i `player_inventory`). | `out_of_region`, `stale_handle`. |
 | `player_merchant(player)` | En `Merchant` for den åpne handelsmenyen med selgerens `entity`, landsbyboerens `xp` og `level` for handel samt `flags` (1 landsbyboer i stedet for vandrende handelsmann, 2 har en arbeidsplass). For en vandrende handelsmann er `xp` og `level` lik 0. | `not_found` når ingen handelsmeny er åpen. `out_of_region`, `stale_handle`. |
 
+Bruk `player_chunk_sent(player, chunk_x, chunk_z)` for én chunk. For flere kaller du `player_sent_chunks(player)` én gang og bruker `contains(x, z)`, `contains_key(key)` eller `next()`. En chunk som venter på første sending mangler selv om serveren allerede følger entitetene der. Ingen av kallene laster chunks eller venter på klienten. Øyeblikksbildet endres ikke. En chunk som må sendes på nytt regnes ikke som sendt mens den venter. I `chunk_watch` i en live-instans regnes ikke chunkene som er i ferd med å gå ut, ennå.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.sent_chunks.{SentChunks}
+
+pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
+    var chunks = try SentChunks.read(try ctx.player_sent_chunks(p))
+    var count = 0
+    while let chunk = chunks.next() {
+        if chunk.z < 0 { count += 1 }
+    }
+    return count
+}
+```
+
+Hvert resultat av `next()` har verden, X og Z. `key()` legger X i de 32 laveste bitene og Z i de 32 høyeste. Bruk `rewind()` for å begynne på nytt. Gir `stale_handle` for en spiller som har gått eller som døde og ikke er i noen verden, `out_of_region` for en i en annen region, `wrong_phase` mens klienten konfigureres på nytt eller spilleren bytter verden, `not_found` mens visningen holdes tilbake ved opptak eller avspilling, og `unsupported` i et kall som ikke når tilkoblingen.
+
 ## Endre en spiller {#changing-a-player}
 
 | Kall | Hva det gjør | Mulige feil |
@@ -97,7 +119,7 @@ Et handle for en frakoblet spiller som serveren har sett før, virker bare med `
 | `player_merchant_reset(player)` | Trekker nye tilbud for landsbyboeren spilleren handler med, slik vanilla trekker de første tilbudene for yrket og nivået. Tilbudene og prisene vises når kallet returnerer hvis menyen fortsatt er åpen. Krever `world_write`. Pluginen bestemmer hvilke landsbyboere som kan nullstilles. Les `player_merchant` først. | `not_found` hvis ingen handelsmeny er åpen. `bad_argument` for menyen til en vandrende handelsmann. |
 | `player_merchant_preview(player, channel)` | `world_write`, `modded_clients`. Reserverer framtidige tilbud og sender en forhåndsvisning hvis menyen til samme landsbyboer fortsatt er åpen og klienten har meldt inn kanalen. Nyttelasten er 0 hvis listen er tom, ellers 1 etterfulgt av tilbudene i vanilla-format. Tilbudene lagres og blir tilgjengelige ved nivåopprykk. Uten `protocol` i `plugin.toml` får du `unsupported`. Tilbudene trekkes der landsbyboeren står ved forhåndsvisningen. Prisene tar ikke hensyn til omdømme eller Landsbyens helt. Ved nullstilling kan utforskerkart fra grunnspillet trekkes på nytt frem til nivået låses opp. Da søker serveren i bakgrunnen fra landsbyboerens nåværende posisjon. Karttilbudene vises når kartene er klare. Hvis serveren ikke finner et mål, prøver den et annet ubrukt tilbud fra samme sett. Bare grunnspillets kartmodifikator med påfølgende forkastingsfilter utsettes. Andre datapakker kan fortsatt søke i samme tikk. Grupper med kart som allerede er laget, beholdes. For store nyttelaster utelates uten feilmelding. Be om ny forhåndsvisning etter nullstilling og nivåopprykk. | `not_found` uten åpen meny eller registrert kanal. `bad_argument` for en omreisende handelsmann. `denied` hvis pluginen ikke kan bruke kanalen. |
 | `player_set_abilities(player, abilities)` | Endrer evnene og sender dem til klienten. Krever `player_admin`. | `bad_argument` for flagg over 15, flyging uten flygetillatelse eller hastighet utenfor 0 til 1. |
-| `player_kick(player, reason)` | Kobler fra en spiller med en grunn, som `/kick` gjør. Frakoblingen settes i kø: når håndtereren eller callbacken som gjorde kallet returnerer, fyrer `player_kick` som for `/kick`, og en avbrudd beholder spilleren her. Kalleren ser utfallet i sin egen `player_kick`-håndterer. | `bad_argument` eller `bad_layout` hvis grunnen ikke er en NBT-tekstkomponent. `denied` i en håndterer for `"player_kick"` eller `"player_transfer"`. `stale_handle` hvis spilleren er på vei ut. Krever `player_admin`. |
+| `player_kick(player, reason)` | Kobler fra en spiller med en grunn, som `/kick` gjør. Frakoblingen settes i kø: når håndtereren eller callbacken som gjorde kallet returnerer, fyrer `player_kick` som for `/kick`, og en avbrudd beholder spilleren her. Kalleren ser utfallet i sin egen `player_kick`-håndterer. Krever `player_admin`. | `bad_argument` eller `bad_layout` hvis grunnen ikke er en NBT-tekstkomponent. `denied` i en håndterer for `"player_kick"` eller `"player_transfer"`. `stale_handle` hvis spilleren er på vei ut. |
 | `player_transfer(player, server, port)` | Sender spilleren til en annen server som med `/transfer`. Overføringen legges i kø. Når håndtereren eller callbacken som ba om overføringen, returnerer, utløses `"player_transfer"` som ved `/transfer`. En avbrytelse stopper overføringen. Den som kaller, ser resultatet i sin egen håndterer for `"player_transfer"`. Krever `player_admin`. | `bad_argument` for tom `server`, lengde over 32 767 byte eller port utenfor 1 til 65 535. `denied` i en håndterer for `"player_transfer"`. `stale_handle` for en spiller på vei ut. |
 | `player_connection(player)` | Henter spillerens tilkobling for [egendefinerte nyttelaster og råpakker](raw-packets.md). I håndterere for `player_login` og `configuration_start` virker det også for spilleren hendelsen gjelder, selv om spilleren ennå ikke er pålogget. | `stale_handle` når spilleren er frakoblet eller på vei ut. |
 | `connection_player(connection)` | Det motsatte, på nettverkstråden: spilleren på tilkoblingen kallet gjelder, for eksempel den som sendte en egendefinert nyttelast. | `wrong_phase` utenfor et nettverkskall, eller før tilkoblingen er i spill. |
@@ -222,6 +244,10 @@ Disse krever et manifest for API 1.1 og virker på spillere i regionen kallet ko
 | `player_food(player)` | En `FoodStatus` med `food` (0 til 20) og `saturation` (0 til `food`), inkludert endringer gjort tidligere i dette kallet. | `out_of_region`, `stale_handle`. |
 | `player_set_food(player, food, saturation)` | Setter begge verdiene og sier fra til klienten. Utmattelsen endres ikke. Krever `world_write`. | `bad_argument` utenfor disse grensene. |
 | `player_open_book(player, book)` | Åpner en ferdigskrevet bok på skjermen uten at spilleren får boken. `book` er en stabel i NBT-format. Klienten sier ikke fra når spilleren blar eller lukker boken, så bruk en [dialog](virtual-objects.md) hvis du trenger en bekreftelse. Krever `virtual`. | `bad_argument` hvis stabelen ikke er en `minecraft:written_book` med `written_book_content`, eller hvis den er over 1 MiB. |
+
+`player_post_effects` leser den ordnede listen over shadere klienten bruker på verden. `player_set_post_effects` tar en liste med ID-er og `player_change_post_effect` tar én ID og et flagg. Begge sier om listen ble endret. En tom liste fjerner alle effektene. Endringene når vanligvis klienten ved slutten av tikket. `player_resend_post_effects` ber om en ny pakke når kallet lykkes. Endring og ny sending krever `world_write`.
+
+Bruk en navnløs NBT-liste med strenger, opptil 1 024 ID-er og 1 MiB før og etter utfylling av navnerom. En hel ID kan ha opptil 32 767 ASCII-byte. Feilformet NBT gir `bad_layout`, en ugyldig ID eller for stor liste gir `bad_argument`. Hvis en lagret liste er for stor, gir lesing, endring av én oppføring eller ny sending `budget_exceeded`. Du kan fortsatt erstatte eller tømme listen.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
