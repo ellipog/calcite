@@ -247,7 +247,7 @@ Wie bei [`BlockUpdate`](api/types.md#blockupdate) beschrieben, verwenden Schreib
 
 `placed_banner_layers` liest die `BannerLayer` eines stehenden oder an der Wand hängenden Banners der Reihe nach. Bei einem einfarbigen Banner ist die Liste leer. `set_placed_banner_layers` erfordert `world_write` und ersetzt nur die Muster. Mit `[]` entfernst du sie. Name, Grundfarbe und Ausrichtung bleiben erhalten.
 
-Vor dem Einreihen von `block_entity_nbt_merge` prüft das SDK die gesamte nicht leere Liste mit dem Gegenstands-Codec, einschließlich benannter Muster aus Datenpaketen. Das Inventar bleibt unverändert. Das gesamte Banner muss weiterhin in das Leselimit von 1 MiB passen. In einem Regionsaufruf liest du bis zu dessen erfolgreichem Abschluss noch die alten Muster. Eine spätere Ersetzung kann deine Änderung überschreiben.
+Vor dem Einreihen von `block_entity_nbt_merge` prüft das SDK die gesamte nicht leere Liste mit dem Gegenstands-Codec, einschließlich benannter Muster aus Datenpaketen. Das Inventar bleibt unverändert. Das gesamte Banner muss weiterhin in das Leselimit von 1 MiB passen. In einem Regionsaufruf liest du bis zu dessen erfolgreichem Abschluss noch die alten Muster. Eine spätere Ersetzung kann deine Änderung überschreiben. Ein mit `block_set` gesetztes Banner lässt sich ab dem nächsten Aufruf bemalen. Ohne Blockentität an der Stelle erhältst du `not_found`, bei einer anderen Art `bad_argument`. Steht vor dem Schreiben dort ein anderes Banner, bekommt dieses die Muster.
 
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx, World}

@@ -247,7 +247,7 @@ Ved skriving angir du [`BlockUpdate`](api/types.md#blockupdate)-flagg som for `s
 
 `placed_banner_layers` leser listen med `BannerLayer` i rekkefølge fra et banner på bakken eller veggen. Et banner uten mønster gir en tom liste. `set_placed_banner_layers` krever `world_write` og erstatter bare mønstrene. Send inn `[]` for å fjerne dem. Navn, grunnfarge og retning beholdes.
 
-Før SDK-et legger `block_entity_nbt_merge` i kø, sjekker det hele listen med gjenstandskodeken hvis listen har lag. Det gjelder også navngitte mønstre fra datapakker. Innholdet i inventaret endres ikke. Hele banneret må fortsatt få plass innenfor lesegrensen på 1 MiB. I et regionkall leser du fortsatt de gamle lagene til kallet er fullført uten feil. En senere utskifting kan overskrive din.
+Før SDK-et legger `block_entity_nbt_merge` i kø, sjekker det hele listen med gjenstandskodeken hvis listen har lag. Det gjelder også navngitte mønstre fra datapakker. Innholdet i inventaret endres ikke. Hele banneret må fortsatt få plass innenfor lesegrensen på 1 MiB. I et regionkall leser du fortsatt de gamle lagene til kallet er fullført uten feil. En senere utskifting kan overskrive din. Et banner som er plassert med `block_set`, kan males fra neste kall. Uten en blokkenhet der får du `not_found`, og med en av en annen type `bad_argument`. Hvis et annet banner tar plassen før skrivingen utføres, får det mønstrene.
 
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx, World}

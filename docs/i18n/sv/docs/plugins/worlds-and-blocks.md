@@ -247,7 +247,7 @@ Skrivningar tar [`BlockUpdate`](api/types.md#blockupdate)-flaggor, som vanillas 
 
 `placed_banner_layers` läser listan med `BannerLayer` i ordning från en fana på marken eller väggen. En fana utan mönster ger en tom lista. `set_placed_banner_layers` kräver `world_write` och ersätter bara mönstren. Skicka in `[]` för att ta bort dem. Namn, grundfärg och riktning bevaras.
 
-Innan SDK:t köar `block_entity_nbt_merge` kontrollerar det hela listan med föremålskodeken om listan har lager. Det gäller även namngivna mönster från datapaket. Inventariet ändras inte. Hela fanan måste fortfarande rymmas inom läsgränsen på 1 MiB. I ett regionanrop läser du fortfarande de gamla lagren tills anropet har slutförts utan fel. En senare ersättning kan skriva över din ändring.
+Innan SDK:t köar `block_entity_nbt_merge` kontrollerar det hela listan med föremålskodeken om listan har lager. Det gäller även namngivna mönster från datapaket. Inventariet ändras inte. Hela fanan måste fortfarande rymmas inom läsgränsen på 1 MiB. I ett regionanrop läser du fortfarande de gamla lagren tills anropet har slutförts utan fel. En senare ersättning kan skriva över din ändring. En fana som placerats med `block_set` kan målas från och med nästa anrop. Utan en blockentitet där får du `not_found`, och med en av en annan typ `bad_argument`. Om en annan fana tar platsen innan skrivningen körs får den mönstren.
 
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx, World}

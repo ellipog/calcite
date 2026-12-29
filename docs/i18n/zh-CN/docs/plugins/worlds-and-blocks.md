@@ -247,7 +247,7 @@ pub fn market_day() -> (Json, Json) ! AbiError {
 
 `placed_banner_layers` 按顺序读取立在地上或挂在墙上的旗帜的 `BannerLayer` 列表。没有图案的旗帜会返回空列表。`set_placed_banner_layers` 需要 `world_write` 权限，只替换图案。传入 `[]` 即可清除所有图案。名称、底色和朝向保持不变。
 
-如果列表非空，SDK 会在将 `block_entity_nbt_merge` 加入队列前使用物品编解码器检查整个列表，包括数据包中的命名图案。物品栏不会发生变化。修改后的旗帜数据总量不能超过 1 MiB 的读取上限。在区域调用成功结束前，同一次调用中读到的仍是原来的图层。后续替换可能覆盖这次修改。
+如果列表非空，SDK 会在将 `block_entity_nbt_merge` 加入队列前使用物品编解码器检查整个列表，包括数据包中的命名图案。物品栏不会发生变化。修改后的旗帜数据总量不能超过 1 MiB 的读取上限。在区域调用成功结束前，同一次调用中读到的仍是原来的图层。后续替换可能覆盖这次修改。用 `block_set` 放置的旗帜要到下一次调用才能设置图案。该位置没有方块实体时返回 `not_found`，是其他类型的方块实体时返回 `bad_argument`。如果在写入前换成了另一面旗帜，图案会写到那面旗帜上。
 
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx, World}

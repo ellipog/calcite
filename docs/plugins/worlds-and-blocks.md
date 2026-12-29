@@ -247,7 +247,7 @@ Writes take [`BlockUpdate`](api/types.md#blockupdate) flags, as vanilla's `setBl
 
 `placed_banner_layers` reads the `BannerLayer` list on a standing or wall banner, in order. A plain banner gives an empty list. `set_placed_banner_layers` needs `world_write` and replaces just the patterns. Pass `[]` to clear them. The name, base color and facing stay the same.
 
-Before queuing a `block_entity_nbt_merge`, the SDK checks the entire nonempty list with the item codec, including named patterns from data packs. It leaves inventories alone. The whole banner must still fit in the 1 MiB read limit. In a region call you still read the old layers until the call succeeds. Another replacement can overwrite yours.
+Before queuing a `block_entity_nbt_merge`, the SDK checks the entire nonempty list with the item codec, including named patterns from data packs. It leaves inventories alone. The whole banner must still fit in the 1 MiB read limit. In a region call you still read the old layers until the call succeeds. Another replacement can overwrite yours. A banner placed with `block_set` can be painted from the next call on. Without a block entity there you get `not_found`, and with one of another kind `bad_argument`. If another banner takes its place before the write runs, that one gets the patterns.
 
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx, World}

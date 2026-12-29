@@ -247,7 +247,7 @@ As escritas recebem flags [`BlockUpdate`](../../../../../docs/plugins/api/types.
 
 `placed_banner_layers` lê em ordem a lista de `BannerLayer` de um estandarte no chão ou na parede. Um estandarte sem padrões retorna uma lista vazia. `set_placed_banner_layers` requer `world_write` e substitui apenas os padrões. Passe `[]` para removê-los. O nome, a cor de fundo e a orientação permanecem iguais.
 
-Antes de colocar `block_entity_nbt_merge` na fila, o SDK verifica a lista inteira com o codec de itens se houver camadas, inclusive os padrões nomeados dos pacotes de dados. O inventário permanece intacto. O estandarte inteiro deve caber no limite de leitura de 1 MiB. Em uma chamada de região, as leituras ainda mostram as camadas anteriores até a chamada terminar com sucesso. Outra substituição pode sobrescrever a sua.
+Antes de colocar `block_entity_nbt_merge` na fila, o SDK verifica a lista inteira com o codec de itens se houver camadas, inclusive os padrões nomeados dos pacotes de dados. O inventário permanece intacto. O estandarte inteiro deve caber no limite de leitura de 1 MiB. Em uma chamada de região, as leituras ainda mostram as camadas anteriores até a chamada terminar com sucesso. Outra substituição pode sobrescrever a sua. Um estandarte colocado com `block_set` pode ser pintado a partir da próxima chamada. Sem uma entidade de bloco no lugar, você recebe `not_found`; com uma de outro tipo, `bad_argument`. Se outro estandarte ocupar o lugar antes da gravação, ele recebe os padrões.
 
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx, World}

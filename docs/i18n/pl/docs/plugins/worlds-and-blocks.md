@@ -247,7 +247,7 @@ Przy zapisie podajesz flagi [`BlockUpdate`](api/types.md#blockupdate), tak jak w
 
 `placed_banner_layers` odczytuje w kolejności listę warstw `BannerLayer` sztandaru stojącego na ziemi lub wiszącego na ścianie. Sztandar bez wzorów daje pustą listę. `set_placed_banner_layers` wymaga `world_write` i zastępuje tylko wzory. Przekaż `[]`, aby je usunąć. Nazwa, kolor tła i kierunek pozostają bez zmian.
 
-Zanim SDK zakolejkuje `block_entity_nbt_merge`, sprawdza całą niepustą listę za pomocą kodeka przedmiotów, w tym nazwane wzory z paczek danych. Ekwipunek nie ulega zmianie. Cały sztandar po zmianie musi się zmieścić w limicie odczytu wynoszącym 1 MiB. W wywołaniu regionu nadal odczytujesz stare warstwy, dopóki wywołanie nie zakończy się powodzeniem. Kolejna zamiana może nadpisać Twoje zmiany.
+Zanim SDK zakolejkuje `block_entity_nbt_merge`, sprawdza całą niepustą listę za pomocą kodeka przedmiotów, w tym nazwane wzory z paczek danych. Ekwipunek nie ulega zmianie. Cały sztandar po zmianie musi się zmieścić w limicie odczytu wynoszącym 1 MiB. W wywołaniu regionu nadal odczytujesz stare warstwy, dopóki wywołanie nie zakończy się powodzeniem. Kolejna zamiana może nadpisać Twoje zmiany. Sztandar postawiony przez `block_set` można pomalować od następnego wywołania. Bez encji bloku w tym miejscu dostaniesz `not_found`, a przy encji innego rodzaju `bad_argument`. Jeśli przed zapisem stanie tam inny sztandar, to on dostanie wzory.
 
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx, World}

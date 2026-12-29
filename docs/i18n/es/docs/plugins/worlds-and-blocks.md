@@ -247,7 +247,7 @@ Las escrituras reciben flags [`BlockUpdate`](../../../../../docs/plugins/api/typ
 
 `placed_banner_layers` lee en orden la lista de `BannerLayer` de un estandarte colocado en el suelo o en una pared. Un estandarte sin dibujos devuelve una lista vacía. `set_placed_banner_layers` requiere `world_write` y solo sustituye los diseños. Pasa `[]` para borrarlos. Se conservan el nombre, el color de fondo y la orientación.
 
-Antes de poner `block_entity_nbt_merge` en la cola, el SDK comprueba la lista completa si contiene capas. Usa el códec de objetos para validar también los diseños con nombre de los paquetes de datos. El inventario no cambia. El estandarte completo debe caber en el límite de lectura de 1 MiB. En una llamada de región sigues leyendo las capas anteriores hasta que termina correctamente. Otra sustitución puede sobrescribir la tuya.
+Antes de poner `block_entity_nbt_merge` en la cola, el SDK comprueba la lista completa si contiene capas. Usa el códec de objetos para validar también los diseños con nombre de los paquetes de datos. El inventario no cambia. El estandarte completo debe caber en el límite de lectura de 1 MiB. En una llamada de región sigues leyendo las capas anteriores hasta que termina correctamente. Otra sustitución puede sobrescribir la tuya. Un estandarte colocado con `block_set` se puede pintar a partir de la siguiente llamada. Si no hay entidad de bloque, obtienes `not_found`; si es de otro tipo, `bad_argument`. Si otro estandarte ocupa su lugar antes de la escritura, recibe los patrones.
 
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx, World}
