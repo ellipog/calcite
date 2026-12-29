@@ -122,9 +122,9 @@ Bruk stier som `craft/rank` med små ASCII-bokstaver, sifre, `_`, `-`, `.` eller
 
 ### Data på en egen blokkenhet {#data-on-a-custom-block-entity}
 
-Bruk `BlockIdentity` med en type som programtillegget ditt har registrert. Kall `initialize` med et nytt positivt serienummer når blokken plasseres. I et senere regionkall sjekker `load_data(ctx, serial)` typen, verdenen, posisjonen og serienummeret. Du får en tom `PersistentData` hvis det ikke er lagret noen post ennå.
+Bruk `BlockIdentity` med en type som pluginen din har registrert. Kall `initialize` med et nytt positivt serienummer når blokken plasseres. I et senere regionkall sjekker `load_data(ctx, serial)` typen, verdenen, posisjonen og serienummeret. Du får en tom `PersistentData` hvis det ikke er lagret noen post ennå.
 
-`save_data` gir `false` når bytene er uendret. En endring krever `world_write` og legger utskifting av hele posten i kø. Bruk `remove` eller `clear` før du lagrer. Hvis du tømmer alt, lagres en tom post. Hele blokkenheten må få plass i 1 MiB. Serienummeret sjekkes når skrivingen legges i kø. Hvis en ny blokk av samme type kommer på plass i mellomtiden, kan den få endringen.
+`save_data` krever `world_write` og erstatter hele posten når kallet har lyktes. Fram til da gir `load_data` den gamle, så last inn én gang, endre posten og lagre den. Den siste lagringen i et kall gjelder. Bruk `remove` eller `clear` for å fjerne nøkler. Hele blokkenheten må få plass i 1 MiB, ellers mislykkes lagringen med `budget_exceeded`. En blokk som tar plassen til denne, begynner med en tom post. En post som ikke kan leses, gir `bad_layout`, og du nullstiller den ved å lagre en tom `PersistentData`.
 
 Synkronisering er på som standard. Registrer typen med `sync:0b` for å holde posten utenfor vanlige klientoppdateringer. Kommandoer og sikkerhetskopier kan kopiere dataene. Oppbevar hemmeligheter og kontroller eierskap separat.
 
@@ -132,10 +132,10 @@ Synkronisering er på som standard. Registrer typen med `sync:0b` for å holde p
 import calcite.{AbiError, RegionCtx}
 import calcite.block_instances.{BlockIdentity}
 
-pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) -> bool ! AbiError {
+pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) ! AbiError {
     var data = try machine.load_data(ctx, serial)
     if enabled { try data.set("enabled", true) } else { try data.remove("enabled") }
-    return try machine.save_data(ctx, serial, data)
+    try machine.save_data(ctx, serial, data)
 }
 ```
 

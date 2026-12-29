@@ -124,7 +124,7 @@ pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError 
 
 将 `BlockIdentity` 用于插件自己注册的类型。放置方块时，用一个新的正整数序列号调用 `initialize`。在后续的区域回调中，`load_data(ctx, serial)` 会检查类型、世界、位置和序列号。如果尚无记录，则返回空的 `PersistentData`。
 
-如果字节未变，`save_data` 会返回 `false`。修改需要 `world_write` 权限，并会将替换整条记录的操作加入队列。保存前可用 `remove` 或 `clear` 删除数据。清空后会保存一条空记录。整个方块实体的大小不能超过 1 MiB。序列号在写入操作入队时检查。如果在实际写入前换成另一个同类型方块，该方块可能会收到这次修改。
+`save_data` 需要 `world_write` 权限，会在调用成功后替换整条记录。在此之前，`load_data` 返回的仍是旧记录，因此请只读取一次，修改后再保存。同一次调用中以最后一次保存为准。用 `remove` 或 `clear` 删除键。整个方块实体的大小不能超过 1 MiB，否则保存会以 `budget_exceeded` 失败。取代该方块的新方块从空记录开始。无法读取的记录会以 `bad_layout` 失败，保存一个空的 `PersistentData` 即可重置。
 
 同步默认开启。注册类型时指定 `sync:0b`，即可让常规客户端更新不包含该记录。命令和备份都可以复制数据。请单独保存机密信息并独立验证所有权。
 
@@ -132,10 +132,10 @@ pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError 
 import calcite.{AbiError, RegionCtx}
 import calcite.block_instances.{BlockIdentity}
 
-pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) -> bool ! AbiError {
+pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) ! AbiError {
     var data = try machine.load_data(ctx, serial)
     if enabled { try data.set("enabled", true) } else { try data.remove("enabled") }
-    return try machine.save_data(ctx, serial, data)
+    try machine.save_data(ctx, serial, data)
 }
 ```
 

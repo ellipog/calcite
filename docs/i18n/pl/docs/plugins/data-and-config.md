@@ -124,7 +124,7 @@ Używaj ścieżek takich jak `craft/rank`, złożonych z małych liter ASCII, cy
 
 Użyj `BlockIdentity` dla typu zarejestrowanego przez twoją wtyczkę. Przy stawianiu bloku wywołaj `initialize` z nowym dodatnim numerem seryjnym. W kolejnym wywołaniu regionu `load_data(ctx, serial)` sprawdza typ, świat, pozycję i numer seryjny. Jeśli nie ma jeszcze rekordu, zwraca pusty obiekt `PersistentData`.
 
-`save_data` zwraca `false`, jeśli bajty się nie zmieniły. Zmiana wymaga `world_write` i dodaje do kolejki zastąpienie całego rekordu. Przed zapisem użyj `remove` lub `clear`. Wyczyszczenie wszystkich danych pozostawia pusty rekord. Cała encja bloku musi zmieścić się w 1 MiB. SDK sprawdza numer seryjny w chwili dodania zapisu do kolejki. Jeśli w międzyczasie pojawi się tam inny blok tego samego typu, może otrzymać tę zmianę.
+`save_data` wymaga `world_write` i zastępuje cały rekord po udanym wywołaniu. Do tego czasu `load_data` zwraca poprzedni, więc wczytaj go raz, zmień i zapisz. Przy kilku zapisach w jednym wywołaniu liczy się ostatni. Klucze usuwa się przez `remove` lub `clear`. Cała encja bloku musi zmieścić się w 1 MiB, inaczej zapis kończy się błędem `budget_exceeded`. Blok, który zajmie miejsce tego bloku, zaczyna z pustym rekordem. Rekord, którego nie da się odczytać, daje błąd `bad_layout`, a zapisanie pustego `PersistentData` go resetuje.
 
 Synchronizacja jest domyślnie włączona. Zarejestruj typ z `sync:0b`, aby pominąć rekord w zwykłych aktualizacjach wysyłanych do klienta. Polecenia i kopie zapasowe mogą powielać dane. Poufne informacje przechowuj oddzielnie i niezależnie sprawdzaj własność.
 
@@ -132,10 +132,10 @@ Synchronizacja jest domyślnie włączona. Zarejestruj typ z `sync:0b`, aby pomi
 import calcite.{AbiError, RegionCtx}
 import calcite.block_instances.{BlockIdentity}
 
-pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) -> bool ! AbiError {
+pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) ! AbiError {
     var data = try machine.load_data(ctx, serial)
     if enabled { try data.set("enabled", true) } else { try data.remove("enabled") }
-    return try machine.save_data(ctx, serial, data)
+    try machine.save_data(ctx, serial, data)
 }
 ```
 

@@ -124,7 +124,7 @@ Usa rutas como `craft/rank` con letras ASCII minúsculas, dígitos, `_`, `-`, `.
 
 Usa `BlockIdentity` con un tipo registrado por tu plugin. Al colocar el bloque, llama a `initialize` con un número de serie positivo nuevo. En una llamada de región posterior, `load_data(ctx, serial)` comprueba el tipo, el mundo, la posición y el número de serie. Devuelve un `PersistentData` vacío si aún no hay registro.
 
-`save_data` devuelve `false` si los bytes no han cambiado. Un cambio requiere `world_write` y pone en cola la sustitución del registro completo. Usa `remove` o `clear` antes de guardar. Al borrar todo se guarda un registro vacío. La entidad de bloque completa debe caber en 1 MiB. El número de serie se comprueba al poner la escritura en cola. Si otro bloque del mismo tipo ocupa su lugar, puede recibir el cambio.
+`save_data` requiere `world_write` y sustituye el registro completo cuando la llamada termina bien. Hasta entonces `load_data` devuelve el anterior, así que carga una vez, modifica el registro y guárdalo. Si guardas varias veces en una llamada, vale la última. Usa `remove` o `clear` para quitar claves. La entidad de bloque completa debe caber en 1 MiB; si no, el guardado falla con `budget_exceeded`. Un bloque que ocupe el lugar de este empieza con un registro vacío. Uno que no se puede leer falla con `bad_layout`, y guardar un `PersistentData` vacío lo restablece.
 
 La sincronización está activada por defecto. Registra el tipo con `sync:0b` para excluir el registro de las actualizaciones normales del cliente. Los comandos y las copias de seguridad pueden copiar los datos. Guarda los secretos y verifica la propiedad por separado.
 
@@ -132,10 +132,10 @@ La sincronización está activada por defecto. Registra el tipo con `sync:0b` pa
 import calcite.{AbiError, RegionCtx}
 import calcite.block_instances.{BlockIdentity}
 
-pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) -> bool ! AbiError {
+pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) ! AbiError {
     var data = try machine.load_data(ctx, serial)
     if enabled { try data.set("enabled", true) } else { try data.remove("enabled") }
-    return try machine.save_data(ctx, serial, data)
+    try machine.save_data(ctx, serial, data)
 }
 ```
 

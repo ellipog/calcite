@@ -124,7 +124,7 @@ Verwende Pfade wie `craft/rank` mit ASCII-Kleinbuchstaben, Ziffern, `_`, `-`, `.
 
 Verwende `BlockIdentity` für einen Typ, den dein Plugin registriert hat. Rufe beim Platzieren `initialize` mit einer neuen positiven Seriennummer auf. In einem späteren Regionsaufruf prüft `load_data(ctx, serial)` Typ, Welt, Position und Seriennummer. Gibt es noch keinen Eintrag, erhältst du ein leeres `PersistentData`.
 
-`save_data` liefert bei unveränderten Bytes `false`. Eine Änderung benötigt `world_write` und reiht den Ersatz des gesamten Eintrags ein. Verwende vor dem Speichern `remove` oder `clear`. Beim Leeren bleibt ein leerer Eintrag gespeichert. Die gesamte Blockentität darf höchstens 1 MiB groß sein. Die Seriennummer wird beim Einreihen geprüft. Ein zwischenzeitlich eingesetzter Block desselben Typs kann die Änderung erhalten.
+`save_data` benötigt `world_write` und ersetzt den gesamten Eintrag, sobald der Aufruf erfolgreich war. Bis dahin liefert `load_data` den alten. Lade ihn also einmal, ändere ihn und speichere ihn. Bei mehreren Speicherungen in einem Aufruf gilt die letzte. Mit `remove` oder `clear` entfernst du Schlüssel. Die gesamte Blockentität darf höchstens 1 MiB groß sein, sonst scheitert das Speichern mit `budget_exceeded`. Ein Block, der an die Stelle dieses Blocks tritt, beginnt mit einem leeren Eintrag. Ein unlesbarer Eintrag scheitert mit `bad_layout`. Speichere ein leeres `PersistentData`, um ihn zurückzusetzen.
 
 Die Synchronisierung ist standardmäßig aktiv. Registriere den Typ mit `sync:0b`, damit der Eintrag bei regulären Aktualisierungen an Clients nicht mitgesendet wird. Befehle und Sicherungen können die Daten kopieren. Bewahre Geheimnisse gesondert auf und prüfe den Besitz unabhängig davon.
 
@@ -132,10 +132,10 @@ Die Synchronisierung ist standardmäßig aktiv. Registriere den Typ mit `sync:0b
 import calcite.{AbiError, RegionCtx}
 import calcite.block_instances.{BlockIdentity}
 
-pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) -> bool ! AbiError {
+pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) ! AbiError {
     var data = try machine.load_data(ctx, serial)
     if enabled { try data.set("enabled", true) } else { try data.remove("enabled") }
-    return try machine.save_data(ctx, serial, data)
+    try machine.save_data(ctx, serial, data)
 }
 ```
 

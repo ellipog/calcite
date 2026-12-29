@@ -124,7 +124,7 @@ pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError 
 
 プラグインが登録した型に `BlockIdentity` を使います。設置時に、新しい正のシリアル番号を渡して `initialize` を呼び出します。次回以降のリージョンコールバックで `load_data(ctx, serial)` が型、ワールド、位置、シリアル番号を確認します。まだレコードがなければ空の `PersistentData` を返します。
 
-保存するバイト列が同じなら `save_data` は `false` を返します。変更には `world_write` が必要です。レコード全体の置き換えがキューに入ります。削除するには保存前に `remove` または `clear` を使います。すべて消すと空のレコードが保存されます。ブロックエンティティ全体の上限は 1 MiB です。シリアル番号の確認は書き込みをキューに入れた時点で行うため、適用前に同じ型の別のブロックに置き換わると、そのブロックに変更が反映されることがあります。
+`save_data` には `world_write` が必要で、呼び出しが成功した後にレコード全体を置き換えます。それまで `load_data` は古いレコードを返すため、一度だけ読み込み、変更してから保存してください。1 回の呼び出しで複数回保存した場合は、最後のものが有効です。キーの削除には `remove` または `clear` を使います。ブロックエンティティ全体の上限は 1 MiB で、超えると保存は `budget_exceeded` で失敗します。同じ位置に置き換わったブロックは空のレコードから始まります。読み取れないレコードは `bad_layout` で失敗し、空の `PersistentData` を保存するとリセットできます。
 
 同期は既定で有効です。通常のクライアント更新にレコードを含めない場合は、型の登録時に `sync:0b` を指定します。コマンドやバックアップでデータをコピーできます。機密情報は別に保管し、所有権は個別に確認してください。
 
@@ -132,10 +132,10 @@ pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError 
 import calcite.{AbiError, RegionCtx}
 import calcite.block_instances.{BlockIdentity}
 
-pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) -> bool ! AbiError {
+pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) ! AbiError {
     var data = try machine.load_data(ctx, serial)
     if enabled { try data.set("enabled", true) } else { try data.remove("enabled") }
-    return try machine.save_data(ctx, serial, data)
+    try machine.save_data(ctx, serial, data)
 }
 ```
 

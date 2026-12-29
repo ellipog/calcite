@@ -124,7 +124,7 @@ Use paths like `craft/rank` with lowercase ASCII letters, digits, `_`, `-`, `.` 
 
 Use `BlockIdentity` with a type your plugin registered. Call `initialize` with a fresh positive serial on placement. In a later region callback, `load_data(ctx, serial)` checks the type, world, position and serial. It returns an empty `PersistentData` if the placement has no record yet.
 
-`save_data` returns `false` for unchanged bytes. A change needs `world_write` and queues a replacement. Use `remove` or `clear` before saving. Clearing stores an empty record. The entire block entity must fit in 1 MiB. The serial is checked when you queue the write. If another block of the same type takes its place before the write runs, that block can receive the record.
+`save_data` needs `world_write` and replaces the whole record once the call has succeeded. Until then `load_data` gives the old one, so load once, change the record and save it. The last save in a call wins. Use `remove` or `clear` to take keys out. The entire block entity must fit in 1 MiB, or the save fails with `budget_exceeded`. A block that takes this one's place starts with an empty record. One that can't be read fails with `bad_layout`, and saving an empty `PersistentData` resets it.
 
 Sync is on by default. Register the type with `sync:0b` to keep the record out of ordinary client updates. Commands and backups can copy the data. Keep secrets and ownership checks separate.
 
@@ -132,10 +132,10 @@ Sync is on by default. Register the type with `sync:0b` to keep the record out o
 import calcite.{AbiError, RegionCtx}
 import calcite.block_instances.{BlockIdentity}
 
-pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) -> bool ! AbiError {
+pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) ! AbiError {
     var data = try machine.load_data(ctx, serial)
     if enabled { try data.set("enabled", true) } else { try data.remove("enabled") }
-    return try machine.save_data(ctx, serial, data)
+    try machine.save_data(ctx, serial, data)
 }
 ```
 

@@ -160,7 +160,7 @@ fn records(ctx: RegionCtx, stamp: BlockIdentity, serial: i64, previous: i32, siz
     }
     var data = try stamp.load_data(ctx, serial)
     if previous == 1 {
-        assert(data.is_empty() and not (try stamp.save_data(ctx, serial, data)))
+        assert(data.is_empty())
         let foreign = BlockIdentity { world: stamp.world, pos: stamp.pos, kind: "other:memory" }
         let err(owner) = foreign.load_data(ctx, serial) else panic("read another plugin's data")
         assert(owner.code == STATUS_BAD_ARGUMENT)
@@ -181,29 +181,40 @@ fn records(ctx: RegionCtx, stamp: BlockIdentity, serial: i64, previous: i32, siz
         try data.set("settings", settings)
         let history: List<i16> = [1i16, 2i16]
         try data.set("history", history)
-        assert(try stamp.save_data(ctx, serial, data))
+        // The last save in a call wins, and none of them shows before the next call.
+        var early = PersistentData.new()
+        try early.set("early", true)
+        try stamp.save_data(ctx, serial, early)
+        try stamp.save_data(ctx, serial, data)
         assert((try stamp.load_data(ctx, serial)).is_empty())
     } else if previous == 2 {
-        assert(not (try stamp.save_data(ctx, serial, data)))
+        assert(not (try data.has("early")))
+        let was = data.copy()
         let values = try data.get<List<i16>>("history") else panic("missing list")
         assert(values == [1i16, 2i16])
         var settings = try data.get<PersistentData>("settings") else panic("missing settings")
         try settings.remove("remove")
         try data.set("settings", settings)
         try data.remove("history")
-        assert(try stamp.save_data(ctx, serial, data))
+        try stamp.save_data(ctx, serial, data)
+        // Back to what's committed, in the same call, and then on again.
+        try stamp.save_data(ctx, serial, was)
+        try stamp.save_data(ctx, serial, data)
     } else if previous == 3 {
         let settings = try data.get<PersistentData>("settings") else panic("lost settings")
         assert(not (try data.has("history")) and not (try settings.has("remove")))
         assert((try settings.get_or("value", 0i32)) == 21)
-        data.clear()
-        assert(try stamp.save_data(ctx, serial, data))
+        let was = data.copy()
+        try data.set("other", true)
+        try stamp.save_data(ctx, serial, data)
+        try stamp.save_data(ctx, serial, was)
     } else if previous == 4 {
-        assert(data.is_empty() and not (try stamp.save_data(ctx, serial, data)))
+        assert(not (try data.has("other")) and (try data.has("settings")))
+        data.clear()
         try data.set_tag("bytes", Tag.ByteArray([-1, 0, 1]))
-        assert(try stamp.save_data(ctx, serial, data))
+        try stamp.save_data(ctx, serial, data)
     } else if previous == 5 {
-        assert((try data.tag("bytes")) == some(Tag.ByteArray([-1, 0, 1])))
+        assert((try data.tag("bytes")) == some(Tag.ByteArray([-1, 0, 1])) and not (try data.has("settings")))
     }
 }
 
@@ -211,13 +222,15 @@ fn records(ctx: RegionCtx, stamp: BlockIdentity, serial: i64, previous: i32, siz
 // readable tile. Fail the last callback after it queued a replacement.
 fn damaged(ctx: RegionCtx, stamp: BlockIdentity, serial: i64, previous: i32, size: usize) ! AbiError {
     if previous == 1 {
-        try ctx.block_entity_nbt_merge(stamp.world, stamp.pos, nbt("\{'ticker:block_data_v1':[B;10b,0b,0b]\}"))
+        try ctx.block_entity_nbt_merge(stamp.world, stamp.pos, nbt("\{'ticker:block_data_v1':\{serial:{serial}L,data:[B;10b,0b,0b]\}\}"))
     } else if previous == 2 or previous == 3 {
         let err(read) = stamp.load_data(ctx, serial) else panic("accepted damaged data")
-        let err(write) = stamp.save_data(ctx, serial, PersistentData.new()) else panic("overwrote damaged data")
+        var full = PersistentData.new()
+        try full.set("value", 1i32)
+        let err(write) = stamp.save_data(ctx, serial, full) else panic("overwrote damaged data")
         assert(read.code == STATUS_BAD_LAYOUT and write.code == STATUS_BAD_LAYOUT)
-        let next = if previous == 2 { "1" } else { "[B;10b,0b]" }
-        try ctx.block_entity_nbt_merge(stamp.world, stamp.pos, nbt("\{'ticker:block_data_v1':{next}\}"))
+        // An empty record is the way out.
+        if previous == 2 { try ctx.block_entity_nbt_merge(stamp.world, stamp.pos, nbt("\{'ticker:block_data_v1':1\}")) } else { try stamp.save_data(ctx, serial, PersistentData.new()) }
     } else if previous == 4 {
         var data = PersistentData.new()
         try data.set_tag("pad", Tag.ByteArray([]))
@@ -227,15 +240,15 @@ fn damaged(ctx: RegionCtx, stamp: BlockIdentity, serial: i64, previous: i32, siz
         let err(large) = stamp.save_data(ctx, serial, data) else panic("oversized block")
         assert(large.code == STATUS_BUDGET_EXCEEDED)
         try data.set_tag("pad", Tag.ByteArray([0i8; room]))
-        assert(try stamp.save_data(ctx, serial, data))
+        try stamp.save_data(ctx, serial, data)
     } else if previous == 5 {
         assert(size == 1048576)
-        assert(try stamp.save_data(ctx, serial, PersistentData.new()))
+        try stamp.save_data(ctx, serial, PersistentData.new())
     } else if previous == 6 {
         var data = try stamp.load_data(ctx, serial)
         assert(data.is_empty())
         try data.set("discarded", true)
-        assert(try stamp.save_data(ctx, serial, data))
+        try stamp.save_data(ctx, serial, data)
         fail AbiError { code: STATUS_BAD_ARGUMENT }
     }
 }
@@ -658,6 +671,8 @@ fn counter_sync(v: Vanilla, dir: String, host: own PluginHost, state: u32, chest
     set(mut rig, 9, -60, 9, state)
     set(mut rig, 5, -60, 12, 0)
     set(mut rig, 5, -60, 12, memory)
+    // A record from before this placement had a serial isn't its own.
+    rig.console("data merge block 5 -60 12 \{'ticker:block_data_v1':\{serial:1L,data:[B;10b,1b,0b,1b,97b,1b,0b]\}\}")
     rig.tick_n(2)
     let reset = said(mut rig)
     check(reset.faults.is_empty() and reset.starting("counter ") == [String("counter 9 0"), String("counter 9 1")], "replaced counter kept its identity: {reset.shown()}")
@@ -666,7 +681,7 @@ fn counter_sync(v: Vanilla, dir: String, host: own PluginHost, state: u32, chest
     rig.tick_n(7)
     let fault = said(mut rig)
     check(fault.faults.len() == 1 and fault.faults[0].kind == FaultKind.Failed, "record checks: {fault.shown()}")
-    let kept = answer(mut rig, "execute if data block 7 -60 12 \{count:6,'ticker:block_data_v1':[B;10b,0b]\}")
+    let kept = answer(mut rig, "execute if data block 7 -60 12 \{count:6,'ticker:block_data_v1':\{serial:1007L,data:[B;10b,0b]\}\}")
     check(kept.contains("Test passed"), "a failed call left its replacement: {kept}")
     set(mut rig, 7, -60, 12, 0)
     stopped(mut rig)

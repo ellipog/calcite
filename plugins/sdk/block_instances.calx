@@ -249,52 +249,54 @@ impl BlockIdentity {
         try ctx.block_entity_nbt_merge(self.world, self.pos, to_bytes(Tag.Compound(patch)))
     }
 
-    fn record(self, ctx: RegionCtx, serial: i64) -> (String, List<u8>?, usize) ! AbiError {
+    // The block entity's data, where it is this placement.
+    fn placed(self, ctx: RegionCtx, serial: i64) -> LinkedMap<String, Tag> ! AbiError {
         if serial <= 0 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
-        let (owner, nbt, size) = try self.snapshot(ctx)
+        let (owner, nbt, _) = try self.snapshot(ctx)
         if (try self.saved_serial(ctx, owner, nbt)) != some(serial) { fail AbiError { code: STATUS_CONFLICT } }
         _ = try ctx.id_resolve(REGISTRY_BLOCK_ENTITY_TYPE, self.kind.copy())
-        let key = "{owner}:block_data_v1"
-        let field = nbt.find(key) else return (key, none, size)
-        let ok(bytes) = bytes_of(field) else fail bad()
-        return (key, some(bytes), size)
+        return nbt
     }
 
-    /// The record on this placement, empty if none was saved. Use a type
-    /// registered with sync disabled to keep it out of client updates.
-    pub fn load_data(self, ctx: RegionCtx, serial: i64) -> PersistentData ! AbiError {
-        let (_, saved, _) = try self.record(ctx, serial)
+    // The record with this serial, or none. One left by an earlier placement has another serial.
+    fn record(self, ctx: RegionCtx, serial: i64, key: String) -> PersistentData? ! AbiError {
+        let nbt = try self.placed(ctx, serial)
+        let field = nbt.find(key) else return none
+        let Tag.Compound(saved) = field else fail bad()
+        let Tag.Long(of) = saved.find("serial") else fail bad()
+        if of != serial { return none }
+        let held = saved.find("data") else fail bad()
+        let ok(bytes) = bytes_of(held) else fail bad()
         var data = PersistentData.new()
-        if let bytes = saved { try data.read_bytes(bytes) }
-        return data
+        try data.read_bytes(bytes)
+        return some(data)
     }
 
-    /// Replace the record with one deferred merge. False means no change.
-    /// A same-type replacement before the merge can still receive it.
-    pub fn save_data(self, ctx: RegionCtx, serial: i64, data: PersistentData) -> bool ! AbiError {
-        let (key, saved, size) = try self.record(ctx, serial)
-        if saved == none and data.is_empty() { return false }
-        let bytes = try data.bytes()
-        var old_size: usize? = none
-        if let old = saved {
-            if old == bytes { return false }
-            // Refuse to overwrite damaged data.
-            var previous = PersistentData.new()
-            try previous.read_bytes(old)
-            old_size = some(old.len())
-        }
+    /// The record of this placement, empty if none was saved. It's the one from before this call:
+    /// a save shows from the next call on. Use a type registered with sync disabled to keep it out
+    /// of client updates.
+    pub fn load_data(self, ctx: RegionCtx, serial: i64) -> PersistentData ! AbiError {
+        return (try self.record(ctx, serial, "{try plugin_id(ctx)}:block_data_v1")) ?? PersistentData.new()
+    }
+
+    /// Replace the record once the call has succeeded. The last save in a call wins. A record that
+    /// can't be read stays, unless `data` is empty.
+    pub fn save_data(self, ctx: RegionCtx, serial: i64, data: PersistentData) ! AbiError {
+        let key = "{try plugin_id(ctx)}:block_data_v1"
+        if not data.is_empty() { _ = try self.record(ctx, serial, key.copy()) }
+        var nbt = try self.placed(ctx, serial)
         let budget = AbiError { code: STATUS_BUDGET_EXCEEDED }
-        if bytes.len() > 1048576 { fail budget }
-        // A byte array replaces the entire record, so a removed key stays
-        // removed. An empty record still has the two bytes of an empty compound.
+        let ok(bytes) = data.bytes() else fail budget
+        // A byte array is replaced whole, so a removed key stays removed.
+        var fields = LinkedMap<String, Tag>()
+        fields.insert("serial", Tag.Long(serial))
+        fields.insert("data", Tag.ByteArray(signed(bytes)))
+        let value = Tag.Compound(fields)
+        // The next read has the same 1 MiB limit.
+        nbt.insert(key.copy(), value.copy())
+        if to_bytes(Tag.Compound(nbt)).len() > 1048576 { fail budget }
         var patch = LinkedMap<String, Tag>()
-        patch.insert(key, Tag.ByteArray(signed(bytes)))
-        let encoded = to_bytes(Tag.Compound(patch))
-        // Keep the next read within the same 1 MiB limit. For a new field
-        // the patch's outer compound kind and end byte are already present.
-        let after = if let n = old_size { size - n + bytes.len() } else { size + encoded.len() - 2 }
-        if after > 1048576 { fail budget }
-        try ctx.block_entity_nbt_merge(self.world, self.pos, encoded)
-        return true
+        patch.insert(key, value)
+        try ctx.block_entity_nbt_merge(self.world, self.pos, to_bytes(Tag.Compound(patch)))
     }
 }
