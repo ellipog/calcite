@@ -374,19 +374,21 @@ fn skip(kind: u8, bytes: List<u8>, at: mut usize, accounter: mut Accounter) ! Nb
 
 // Moves `at` past a string as `utf` reads it, without decoding it: the UTF-16 units it holds,
 // one for each of its characters' forms. Fails where `utf` does, and on a zero byte.
+@inline
 fn skip_utf(bytes: List<u8>, at: mut usize) -> usize ! NbtError {
     let n = usize(try short(bytes, mut at))
     if bytes.len() - at < n {
         fail eof()
     }
     let to = at + n
-    var i = at
-    var units = 0usize
+    // Each byte counts as one unit until we find a multibyte character.
+    // A scan rejects raw zero. Leave the cursor after the length on failure.
+    var i = if n < 16 { at } else { ascii_prefix(bytes, at, to, 0) }
+    var units = n
     while i < to {
         let b = u32(bytes[i])
         if b != 0 and b < 0x80 {
             i += 1
-            units += 1
             continue
         }
         let width: usize = if b >> 5 == 0x6 { 2 } else if b >> 4 == 0xE { 3 } else { 0 }
@@ -399,10 +401,41 @@ fn skip_utf(bytes: List<u8>, at: mut usize) -> usize ! NbtError {
             }
         }
         i += width
-        units += 1
+        units -= width - 1
     }
     at = to
     return units
+}
+
+// The caller checked the span and its length is at least 16. Signed bytes
+// above 0 are 1..127, while those above -1 include readUTF's raw zero.
+// Return the start of the first group that needs scalar validation.
+@inline
+fn ascii_prefix(bytes: List<u8>, from: usize, to: usize, floor: i8) -> usize {
+    unsafe {
+        let p = bytes.as_ptr()
+        if to - from < 32 {
+            let a = u8x16.load(p.add(from)).bitcast<i8x16>()
+            let b = u8x16.load(p.add(to - 16)).bitcast<i8x16>()
+            return if a.min(b).gt(i8x16.splat(floor)).all() { to } else { from }
+        }
+        let limit = i8x32.splat(floor)
+        var i = from
+        while to - i >= 64 {
+            let a = u8x32.load(p.add(i)).bitcast<i8x32>()
+            let b = u8x32.load(p.add(i + 32)).bitcast<i8x32>()
+            if not a.min(b).gt(limit).all() { return i }
+            i += 64
+        }
+        if i < to {
+            // Overlap the loads or revisit verified bytes for a short tail.
+            let last = to - 32
+            let a = u8x32.load(p.add(i.min(last))).bitcast<i8x32>()
+            let b = u8x32.load(p.add(last)).bitcast<i8x32>()
+            if not a.min(b).gt(limit).all() { return i }
+        }
+        return to
+    }
 }
 
 // A payload of type `kind`, as that type's `TagType.load` reads it.
@@ -756,27 +789,21 @@ fn utf_with_len(bytes: List<u8>, at: mut usize) -> (String, usize) ! NbtError {
     }
     let from = at
     at += n
+    // readUTF accepts a plain zero too. Each ASCII byte is already one UTF-16 unit.
     var ascii = true
-    unsafe {
-        let p = bytes.as_ptr().add(from)
-        // Any high bit needs the modified UTF-8 decoder. Read only whole groups.
-        var i = 0usize
-        while n - i >= 16 {
-            let v = u8x16.load(p.add(i)).bitcast<i8x16>()
-            if i8x16.zero().gt(v).any() { break }
-            i += 16
-        }
-        for j in i..n {
-            let b = p.add(j).read()
-            if b >= 0x80 {
+    if n < 16 {
+        for i in from..at {
+            if bytes[i] >= 0x80 {
                 ascii = false
                 break
             }
         }
+    } else {
+        ascii = ascii_prefix(bytes, from, at, -1) == at
     }
-    // readUTF accepts a plain zero too. Each ASCII byte is already one UTF-16 unit.
     if ascii {
-        return (String.from_utf8(bytes[from..at].copy())!, n)
+        // The slice already owns the bytes that become the string.
+        return (String.from_utf8(bytes[from..at])!, n)
     }
     let s = match decode(bytes, from, from + n) {
         ok(v) => v,
