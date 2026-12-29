@@ -1,0 +1,95 @@
+/// A ruined portal set tries another variant when the first fails its biome check.
+/// It must start the same pieces and leave the same biome search as separate tries.
+module test.portal_retries
+
+import json.tree.{Json, get}
+import pack.data.{Data}
+import random.legacy.{LegacyRandom}
+import random.worldgen.{WorldgenRandom}
+import test.support.refs_saved.{load_overworld}
+import worldgen.biome_manager.{SourceBiomes}
+import worldgen.biome_source.{climate_of}
+import worldgen.density.{Functions, data_json}
+import worldgen.generator.{GenSetup, source_of}
+import worldgen.jigsaw.{Pools}
+import worldgen.pieces.{ON_LAND_SURFACE, ON_OCEAN_FLOOR}
+import worldgen.scattered.{PortalSetup}
+import worldgen.structure_world.{StructureWorld}
+import worldgen.structures.{Config, Placement, Structure, StructureSet, Structures, generate, start_of_set}
+import worldgen.temperature.{Temperatures}
+import worldgen.template.{Templates}
+import worldgen.terrain.{precompile_shape, read_shape}
+
+fn world(zip: Data, setup: GenSetup) -> StructureWorld {
+    let Json.Object(settings) = data_json(zip, setup.settings, "noise_settings")! else panic("no Overworld settings")
+    let Json.Object(router) = get(settings, "noise_router")! else panic("no noise router")
+    let Json.Bool(legacy) = get(settings, "legacy_random_source")! else panic("no random source")
+    var functions = Functions.new(legacy, setup.seed)
+    let climate = climate_of(mut functions, zip, router)!
+    let facts = setup.block_facts()!
+    var shape = read_shape(mut functions, zip, settings, facts.codec, facts.table)!
+    precompile_shape(mut functions, mut shape)
+    let source = source_of(zip, setup)!
+    let temps = Temperatures.read(zip, setup.biomes, source.possible())!
+    return StructureWorld {
+        functions: Shared(functions), shape: shape, facts: facts, biomes: SourceBiomes.new(source, climate, setup.seed),
+        templates: Templates.new(), temps: temps, level_min: setup.min_y, level_height: setup.height, seed: setup.seed,
+    }
+}
+
+fn portal(id: own String, placement: i32, air: f32, biomes: own List<i32>, pair: bool = false) -> Structure {
+    let setup = PortalSetup { placement: placement, air_pocket: air, mossiness: 0.2f32, overgrown: false, vines: false, can_be_cold: false, blackstone: false, weight: 1.0f32 }
+    var setups: List<PortalSetup> = [setup]
+    if pair { setups.push(setup) }
+    return Structure { id: id, kind: "minecraft:ruined_portal", biomes: biomes, step: 0, adaptation: 0, config: Config.RuinedPortal(setups) }
+}
+
+fn check(w: StructureWorld, zip: Data, x: i32, z: i32, air: f32) {
+    // Reject the ocean variant and then a variant with an extra draw for its setup.
+    var random = WorldgenRandom.new(LegacyRandom.new(0))
+    w.seed_start(mut random, x, z, 0)
+    var slots: List<usize> = [0, 1, 2]
+    var order: List<usize> = [2, 2, 2]
+    let first = slots.remove(usize.wrap(random.next_int_below(3)))
+    let second = slots.remove(usize.wrap(random.next_int_below(2)))
+    order[first] = 0
+    order[second] = 1
+    let set = StructureSet { id: "test:portals", placement: Placement.DimensionOrigin, structures: order, weights: [1, 1, 1] }
+    for accept in [false, true] {
+        let ocean = portal("test:ocean", ON_OCEAN_FLOOR, 0.0f32, [])
+        let other = portal("test:other", ON_LAND_SURFACE, 0.5f32, [], true)
+        let land = portal("test:land", ON_LAND_SURFACE, air, if accept { w.biomes.source.possible() } else { [] })
+        let s = Structures { sets: [set.copy()], registered: 1, structures: [ocean, other, land], structure_ids: Map<String, usize>() }
+        var single = w.copy()
+        var together = w.copy()
+        var pools = Pools.new()
+        assert(generate(mut single, mut pools, zip, s, 0, x, z)! == none, "ocean portal should fail")
+        assert(generate(mut single, mut pools, zip, s, 1, x, z)! == none, "second portal should fail")
+        let want = generate(mut single, mut pools, zip, s, 2, x, z)!
+        let got = start_of_set(mut together, mut pools, zip, s, 0, x, z)!
+        assert(single.biomes.last == together.biomes.last, "different last biome entry at {x}, {z}")
+        if accept {
+            let a = want else panic("missing land portal at {x}, {z}")
+            let b = got else panic("missing retry at {x}, {z}")
+            assert(a.id == b.id and a.tag().java_equals(b.tag()), "different portal at {x}, {z}")
+        } else {
+            assert(want == none and got == none, "a rejected portal started at {x}, {z}")
+        }
+    }
+}
+
+pub fn main() {
+    let env = load_overworld()
+    var w = world(env.zip, env.setup)
+    // An extra air-pocket draw can change the template and its rotation.
+    for (x, z) in [(-31, 2), (0, -1), (17, -28), (42, 7)] {
+        check(w, env.zip, x, z, 0.0f32)
+        check(w, env.zip, x, z, 0.5f32)
+    }
+    // The last variant uses the first corners again, this time starting on the water.
+    var layers: List<u32> = [w.shape.default_block; 32usize]
+    for _ in 0..8 { layers.push(w.shape.default_fluid) }
+    w.flat = some(layers)
+    check(w, env.zip, -1, -1, 0.0f32)
+    println("ok")
+}
