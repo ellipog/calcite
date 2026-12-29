@@ -1,0 +1,513 @@
+module jrt.log_appenders
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ABSTRACT_APPENDER, APPENDER_LOGGING_EXCEPTION, DEFAULT_ERROR_HANDLER, LIFE_CYCLE_STATE, LOG_APPENDER, LOG_APPENDERS, LOG4J_CONFIG, LOG4J_PROPERTY, LOG4J_PROPERTY_ARRAY, RUNTIME_EXCEPTION}
+import jrt.data.{Data}
+import jrt.enums_bukkit.{known}
+import jrt.log_events.{new_event, value_of_kind}
+import jrt.log_filters.{filter_all, has_filters, is_denied}
+import jrt.log_levels.{is_below}
+import jrt.maps.{new_hash_map, put}
+import jrt.threads.{current_thread}
+import jrt.throwable.{init_cause, stack_text}
+import jrt.vm.{Vm}
+
+// Log4j's appenders. A plugin puts one on the root logger to get the server's log, as those do that show the console
+// in Discord. It gets every line the plugins log, on the thread that logs it, once the server's log has it. The lines
+// of the server's own that no plugin logs don't come here.
+
+const FILTER: usize = 0
+const NAME: usize = 1
+const LAYOUT: usize = 2
+const HANDLER: usize = 3
+const PROPERTIES: usize = 4
+const STATE: usize = 0
+const KEEPS_ERRORS: usize = 1
+
+// An appender on a logger.
+const APPENDER: usize = 0
+const WHOSE: usize = 1
+const LEVEL: usize = 2
+const ITS_FILTER: usize = 3
+const INSIDE: usize = 4
+
+// How far a part of Log4j is, by its place in `LifeCycle$State`.
+const STATES: [str; 6] = ["INITIALIZING", "INITIALIZED", "STARTING", "STARTED", "STOPPING", "STOPPED"]
+const INITIALIZED: i32 = 1
+const STARTED: i32 = 3
+const STOPPED: i32 = 5
+
+fn all_put(vm: mut Vm) -> List<Ref> {
+    let holder = vm.single(LOG_APPENDERS)
+    if let Refs(all) = vm.objects[holder.page()].value[holder.slot()].data { return all.copy() }
+    return []
+}
+
+fn keep(vm: mut Vm, all: own List<Ref>) {
+    let holder = vm.single(LOG_APPENDERS)
+    vm.set_data(holder, Data.Refs(all))
+}
+
+fn has_any(vm: mut Vm) -> bool {
+    return not all_put(mut vm).is_empty()
+}
+
+/// Logs `text` for the logger called `name`, whatever kind of logger it is, and the stack of what was `thrown` below
+/// it, which may be null. The server's own loggers have no name in front.
+pub fn log_as(vm: mut Vm, kind: str, name: String, text: String, thrown: Ref) ! Thrown {
+    let value = value_of_kind(kind)
+    if is_below(mut vm, name, value) { return }
+    let is_heard = has_any(mut vm)
+    let event = if is_heard or has_filters(mut vm) { new_event(mut vm, kind, name, text, thrown) } else { NULL }
+    if event != NULL and try is_denied(mut vm, name, event) { return }
+    let is_servers = name.is_empty() or name == "Minecraft" or name.starts_with("net.minecraft.") or name.starts_with("com.mojang.")
+    let below = if thrown == NULL { String() } else { "\n{try stack_text(mut vm, thrown)}" }
+    vm.host.log(kind, if is_servers { "{text}{below}" } else { "[{name}] {text}{below}" })
+    if is_heard { try append_all(mut vm, name, value, event) }
+}
+
+// Whether what's on the logger `whose` gets the lines of the one called `name`.
+fn is_above(whose: String, name: String) -> bool {
+    return whose.is_empty() or name == whose or name.starts_with("{whose}.")
+}
+
+// Hands a line to the appenders on the logger called `name` and on those above it. `value` is how important it is.
+fn append_all(vm: mut Vm, name: String, value: i32, event: Ref) ! Thrown {
+    for one in all_put(mut vm) {
+        let whose = try vm.text(vm.peek_r(one, WHOSE))
+        if not is_above(whose, name) { continue }
+        let level = vm.peek_r(one, LEVEL)
+        if level != NULL and value > vm.peek_i(level, 0) { continue }
+        // What it logs itself doesn't come back to it.
+        let me = current_thread(mut vm)
+        let before = vm.peek_r(one, INSIDE)
+        if before == me { continue }
+        vm.put_r(one, INSIDE, me)
+        var failed: Thrown? = none
+        if let err(e) = append_one(mut vm, one, event) { failed = some(e) }
+        vm.put_r(one, INSIDE, before)
+        if let e = failed { fail e }
+    }
+}
+
+fn is_refused(vm: mut Vm, filter: Ref, event: Ref) -> bool ! Thrown {
+    if filter == NULL { return false }
+    let said = try (vm.hooks.filter_log)(mut vm, filter, event)
+    return said != NULL and vm.peek_i(said, 0) == 2
+}
+
+fn append_one(vm: mut Vm, one: Ref, event: Ref) ! Thrown {
+    let filter = vm.peek_r(one, ITS_FILTER)
+    if try is_refused(mut vm, filter, event) { return }
+    let appender = vm.peek_r(one, APPENDER)
+    if (try (vm.hooks.appender_is_started)(mut vm, appender)) == 0 {
+        let name = try shown_name(mut vm, appender)
+        let what = "Attempted to append to non-started appender {name}"
+        try tell_handler(mut vm, appender, what, NULL, NULL)
+        if (try (vm.hooks.appender_keeps_errors)(mut vm, appender)) == 0 { fail vm.raise(APPENDER_LOGGING_EXCEPTION, what) }
+        return
+    }
+    if vm.is_a(appender, ABSTRACT_APPENDER) {
+        let own_filter = vm.peek_r(appender, FILTER)
+        if try is_refused(mut vm, own_filter, event) { return }
+    }
+    if let err(e) = (vm.hooks.append_line)(mut vm, appender, event) {
+        var o = try vm.landed(e)
+        if not vm.is_a(o, RUNTIME_EXCEPTION) {
+            let words = try vm.text(try (vm.hooks.to_string)(mut vm, o))
+            let why = vm.raise(APPENDER_LOGGING_EXCEPTION, words)
+            let made = vm.caught(why)
+            _ = try init_cause(mut vm, made, o)
+            o = made
+        }
+        let name = try shown_name(mut vm, appender)
+        try tell_handler(mut vm, appender, "An exception occurred processing Appender {name}", event, o)
+        if (try (vm.hooks.appender_keeps_errors)(mut vm, appender)) == 0 { fail Thrown.Ex(o) }
+    }
+}
+
+fn shown_name(vm: mut Vm, appender: Ref) -> String ! Thrown {
+    let name = try (vm.hooks.appender_name)(mut vm, appender)
+    return if name == NULL { String("null") } else { try vm.text(name) }
+}
+
+fn tell_handler(vm: mut Vm, appender: Ref, what: String, event: Ref, e: Ref) ! Thrown {
+    let handler = try (vm.hooks.appender_handler)(mut vm, appender)
+    if handler == NULL { return }
+    let words = vm.new_text(what.copy())
+    if event == NULL { try (vm.hooks.appender_error)(mut vm, handler, words) } else { try (vm.hooks.appender_error_at)(mut vm, handler, words, event, e) }
+}
+
+/// Puts a filter on the lines of the logger `name` and of those below it, and on what's printed if that's the root one.
+pub fn filter_lines(vm: mut Vm, name: String, filter: Ref) {
+    filter_all(mut vm, name, filter)
+    vm.log_line = some(log_as)
+}
+
+// Putting one on a logger and taking it off.
+
+fn put_on(vm: mut Vm, whose: String, appender: Ref, level: Ref, filter: Ref) ! Thrown {
+    try vm.not_null(appender)
+    var all = all_put(mut vm)
+    for one in all {
+        // One of the same name is already there, so it stays that one.
+        if vm.peek_r(one, APPENDER) == appender and (try vm.text(vm.peek_r(one, WHOSE))) == whose { return }
+    }
+    let one = vm.new_object(LOG_APPENDER)
+    let name = vm.new_text(whose.copy())
+    vm.put_r(one, APPENDER, appender)
+    vm.put_r(one, WHOSE, name)
+    vm.put_r(one, LEVEL, level)
+    vm.put_r(one, ITS_FILTER, filter)
+    all.push(one)
+    vm.log_line = some(log_as)
+    keep(mut vm, all)
+}
+
+// Takes off those on the logger `whose` that are called `name`.
+fn take_off(vm: mut Vm, whose: String, name: String) ! Thrown {
+    var kept: List<Ref> = []
+    for one in all_put(mut vm) {
+        let appender = vm.peek_r(one, APPENDER)
+        let is_it = (try vm.text(vm.peek_r(one, WHOSE))) == whose and (try shown_name(mut vm, appender)) == name
+        if not is_it { kept.push(one) }
+    }
+    keep(mut vm, kept)
+}
+
+// The appenders on the logger `whose`, or on any, by their names.
+fn mapped(vm: mut Vm, whose: String?) -> Ref ! Thrown {
+    let map = try new_hash_map(mut vm, 16)
+    for one in all_put(mut vm) {
+        if let w = whose {
+            if (try vm.text(vm.peek_r(one, WHOSE))) != w { continue }
+        }
+        let appender = vm.peek_r(one, APPENDER)
+        let called = try shown_name(mut vm, appender)
+        let name = vm.new_text(called)
+        _ = try put(mut vm, map, name, appender)
+    }
+    return map
+}
+
+fn whose_name(vm: Vm, logger: Ref) -> String ! Thrown {
+    return try vm.text(try vm.get_r(logger, 0))
+}
+
+//@ org/apache/logging/log4j/core/Logger.addAppender(Lorg/apache/logging/log4j/core/Appender;)V
+pub fn add_appender(vm: mut Vm, this: Ref, appender: Ref) ! Thrown {
+    let whose = try whose_name(vm, this)
+    try put_on(mut vm, whose, appender, NULL, NULL)
+}
+
+//@ org/apache/logging/log4j/core/config/LoggerConfig.addAppender(Lorg/apache/logging/log4j/core/Appender;Lorg/apache/logging/log4j/Level;Lorg/apache/logging/log4j/core/Filter;)V
+pub fn add_config_appender(vm: mut Vm, this: Ref, appender: Ref, level: Ref, filter: Ref) ! Thrown {
+    let whose = try whose_name(vm, this)
+    try put_on(mut vm, whose, appender, level, filter)
+}
+
+//@ org/apache/logging/log4j/core/config/Configuration.addLoggerAppender(Lorg/apache/logging/log4j/core/Logger;Lorg/apache/logging/log4j/core/Appender;)V
+pub fn add_loggers_appender(vm: mut Vm, this: Ref, logger: Ref, appender: Ref) ! Thrown {
+    try vm.not_null(this)
+    try add_appender(mut vm, logger, appender)
+}
+
+/// Knowing of an appender puts it on no logger yet. A plugin that wants it to get lines does that next.
+//@ org/apache/logging/log4j/core/config/Configuration.addAppender(Lorg/apache/logging/log4j/core/Appender;)V
+pub fn know_appender(vm: Vm, this: Ref, appender: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(appender)
+}
+
+//@ org/apache/logging/log4j/core/Logger.removeAppender(Lorg/apache/logging/log4j/core/Appender;)V
+pub fn remove_appender(vm: mut Vm, this: Ref, appender: Ref) ! Thrown {
+    let whose = try whose_name(vm, this)
+    try vm.not_null(appender)
+    let name = try shown_name(mut vm, appender)
+    try take_off(mut vm, whose, name)
+}
+
+//@ org/apache/logging/log4j/core/config/LoggerConfig.removeAppender(Ljava/lang/String;)V
+pub fn remove_config_appender(vm: mut Vm, this: Ref, name: Ref) ! Thrown {
+    let whose = try whose_name(vm, this)
+    let wanted = try vm.text(name)
+    try take_off(mut vm, whose, wanted)
+}
+
+//@ org/apache/logging/log4j/core/Logger.getAppenders()Ljava/util/Map;
+//@ org/apache/logging/log4j/core/config/LoggerConfig.getAppenders()Ljava/util/Map;
+pub fn appenders(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let whose = try whose_name(vm, this)
+    return try mapped(mut vm, some(whose))
+}
+
+//@ org/apache/logging/log4j/core/config/Configuration.getAppenders()Ljava/util/Map;
+pub fn all_appenders(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return try mapped(mut vm, none)
+}
+
+//@ org/apache/logging/log4j/core/config/Configuration.getAppender(Ljava/lang/String;)Lorg/apache/logging/log4j/core/Appender;
+pub fn appender_named(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let wanted = try vm.text(name)
+    for one in all_put(mut vm) {
+        let appender = vm.peek_r(one, APPENDER)
+        if (try shown_name(mut vm, appender)) == wanted { return appender }
+    }
+    return NULL
+}
+
+// The part a plugin's own appender extends.
+
+//@ org/apache/logging/log4j/core/AbstractLifeCycle.<init>()V
+pub fn init_part(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_i(this, STATE, INITIALIZED)
+}
+
+//@ org/apache/logging/log4j/core/filter/AbstractFilterable.<init>()V
+pub fn init_filterable(vm: mut Vm, this: Ref) ! Thrown {
+    try init_part(mut vm, this)
+}
+
+//@ org/apache/logging/log4j/core/filter/AbstractFilterable.<init>(Lorg/apache/logging/log4j/core/Filter;)V
+pub fn init_filterable_with(vm: mut Vm, this: Ref, filter: Ref) ! Thrown {
+    try init_part(mut vm, this)
+    vm.put_r(this, FILTER, filter)
+}
+
+//@ org/apache/logging/log4j/core/appender/AbstractAppender.<init>(Ljava/lang/String;Lorg/apache/logging/log4j/core/Filter;Lorg/apache/logging/log4j/core/Layout;)V
+pub fn init_appender(vm: mut Vm, this: Ref, name: Ref, filter: Ref, layout: Ref) ! Thrown {
+    try init_appender_all(mut vm, this, name, filter, layout, true, NULL)
+}
+
+//@ org/apache/logging/log4j/core/appender/AbstractAppender.<init>(Ljava/lang/String;Lorg/apache/logging/log4j/core/Filter;Lorg/apache/logging/log4j/core/Layout;Z)V
+pub fn init_appender_errors(vm: mut Vm, this: Ref, name: Ref, filter: Ref, layout: Ref, ignores: bool) ! Thrown {
+    try init_appender_all(mut vm, this, name, filter, layout, ignores, NULL)
+}
+
+//@ org/apache/logging/log4j/core/appender/AbstractAppender.<init>(Ljava/lang/String;Lorg/apache/logging/log4j/core/Filter;Lorg/apache/logging/log4j/core/Layout;Z[Lorg/apache/logging/log4j/core/config/Property;)V
+pub fn init_appender_all(vm: mut Vm, this: Ref, name: Ref, filter: Ref, layout: Ref, ignores: bool, properties: Ref) ! Thrown {
+    try init_filterable_with(mut vm, this, filter)
+    try vm.named(name, "name")
+    vm.put_r(this, NAME, name)
+    vm.put_r(this, LAYOUT, layout)
+    let handler = vm.new_object(DEFAULT_ERROR_HANDLER)
+    vm.put_r(handler, 0, this)
+    vm.put_r(this, HANDLER, handler)
+    vm.put_r(this, PROPERTIES, properties)
+    vm.put_i(this, KEEPS_ERRORS, if ignores { 1 } else { 0 })
+}
+
+//@ org/apache/logging/log4j/core/appender/AbstractAppender.getName()Ljava/lang/String;
+//@ org/apache/logging/log4j/core/appender/AbstractAppender.toString()Ljava/lang/String;
+pub fn name_of_appender(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, NAME)
+}
+
+//@ org/apache/logging/log4j/core/appender/AbstractAppender.getLayout()Lorg/apache/logging/log4j/core/Layout;
+pub fn layout_of(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, LAYOUT)
+}
+
+//@ org/apache/logging/log4j/core/appender/AbstractAppender.ignoreExceptions()Z
+pub fn keeps_errors(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, KEEPS_ERRORS)) != 0
+}
+
+//@ org/apache/logging/log4j/core/appender/AbstractAppender.requiresLocation()Z
+pub fn needs_no_place(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return false
+}
+
+//@ org/apache/logging/log4j/core/appender/AbstractAppender.getHandler()Lorg/apache/logging/log4j/core/ErrorHandler;
+pub fn handler_of(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, HANDLER)
+}
+
+/// Log4j keeps the one it has if it's given none, or once the appender has started.
+//@ org/apache/logging/log4j/core/appender/AbstractAppender.setHandler(Lorg/apache/logging/log4j/core/ErrorHandler;)V
+pub fn set_handler(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    if to == NULL or (try vm.get_i(this, STATE)) == STARTED { return }
+    vm.put_r(this, HANDLER, to)
+}
+
+//@ org/apache/logging/log4j/core/filter/AbstractFilterable.getPropertyArray()[Lorg/apache/logging/log4j/core/config/Property;
+pub fn properties_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let given = if vm.is_a(this, ABSTRACT_APPENDER) { vm.peek_r(this, PROPERTIES) } else { NULL }
+    return if given == NULL { no_properties(mut vm) } else { given }
+}
+
+//@ org/apache/logging/log4j/core/appender/AbstractAppender.error(Ljava/lang/String;)V
+pub fn appender_error(vm: mut Vm, this: Ref, what: Ref) ! Thrown {
+    let handler = try vm.get_r(this, HANDLER)
+    try (vm.hooks.appender_error)(mut vm, handler, what)
+}
+
+//@ org/apache/logging/log4j/core/appender/AbstractAppender.error(Ljava/lang/String;Lorg/apache/logging/log4j/core/LogEvent;Ljava/lang/Throwable;)V
+pub fn appender_error_at(vm: mut Vm, this: Ref, what: Ref, event: Ref, e: Ref) ! Thrown {
+    let handler = try vm.get_r(this, HANDLER)
+    try (vm.hooks.appender_error_at)(mut vm, handler, what, event, e)
+}
+
+//@ org/apache/logging/log4j/core/appender/AbstractAppender.error(Ljava/lang/String;Ljava/lang/Throwable;)V
+pub fn appender_error_with(vm: mut Vm, this: Ref, what: Ref, e: Ref) ! Thrown {
+    try appender_error_at(mut vm, this, what, NULL, e)
+}
+
+// What's on a filterable of its own.
+
+//@ org/apache/logging/log4j/core/filter/AbstractFilterable.getFilter()Lorg/apache/logging/log4j/core/Filter;
+pub fn filter_of(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, FILTER)
+}
+
+//@ org/apache/logging/log4j/core/filter/AbstractFilterable.hasFilter()Z
+pub fn has_filter(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_r(this, FILTER)) != NULL
+}
+
+/// A second one takes the first one's place here, where Log4j asks both.
+//@ org/apache/logging/log4j/core/filter/AbstractFilterable.addFilter(Lorg/apache/logging/log4j/core/Filter;)V
+pub fn put_filter(vm: mut Vm, this: Ref, filter: Ref) ! Thrown {
+    try vm.not_null(this)
+    if filter != NULL { vm.put_r(this, FILTER, filter) }
+}
+
+//@ org/apache/logging/log4j/core/filter/AbstractFilterable.removeFilter(Lorg/apache/logging/log4j/core/Filter;)V
+pub fn drop_filter(vm: mut Vm, this: Ref, filter: Ref) ! Thrown {
+    if (try vm.get_r(this, FILTER)) == filter { vm.put_r(this, FILTER, NULL) }
+}
+
+//@ org/apache/logging/log4j/core/filter/AbstractFilterable.isFiltered(Lorg/apache/logging/log4j/core/LogEvent;)Z
+pub fn is_filtered(vm: mut Vm, this: Ref, event: Ref) -> bool ! Thrown {
+    let filter = try vm.get_r(this, FILTER)
+    return try is_refused(mut vm, filter, event)
+}
+
+// How far it is.
+
+//@ org/apache/logging/log4j/core/AbstractLifeCycle.start()V
+pub fn start_part(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_i(this, STATE, STARTED)
+}
+
+//@ org/apache/logging/log4j/core/AbstractLifeCycle.stop()V
+pub fn stop_part(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_i(this, STATE, STOPPED)
+}
+
+//@ org/apache/logging/log4j/core/AbstractLifeCycle.stop(JLjava/util/concurrent/TimeUnit;)Z
+pub fn stop_part_within(vm: mut Vm, this: Ref, _time: i64, _unit: Ref) -> bool ! Thrown {
+    try stop_part(mut vm, this)
+    return true
+}
+
+//@ org/apache/logging/log4j/core/AbstractLifeCycle.initialize()V
+pub fn initialize_part(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_i(this, STATE, INITIALIZED)
+}
+
+//@ org/apache/logging/log4j/core/AbstractLifeCycle.getState()Lorg/apache/logging/log4j/core/LifeCycle$State;
+pub fn part_state(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try vm.get_i(this, STATE)
+    return known(mut vm, LIFE_CYCLE_STATE, STATES[usize.wrap(at)])
+}
+
+//@ org/apache/logging/log4j/core/AbstractLifeCycle.isStarted()Z
+pub fn part_is_started(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, STATE)) == STARTED
+}
+
+//@ org/apache/logging/log4j/core/AbstractLifeCycle.isStopped()Z
+pub fn part_is_stopped(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, STATE)) == STOPPED
+}
+
+//@ org/apache/logging/log4j/core/AbstractLifeCycle.isInitialized()Z
+pub fn part_is_initialized(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, STATE)) == INITIALIZED
+}
+
+/// It's never seen in between.
+//@ org/apache/logging/log4j/core/AbstractLifeCycle.isStarting()Z
+//@ org/apache/logging/log4j/core/AbstractLifeCycle.isStopping()Z
+pub fn part_is_between(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return false
+}
+
+// What an appender's errors go to. Log4j's own says so in the log, three times and then no more.
+
+//@ org/apache/logging/log4j/core/appender/DefaultErrorHandler.<init>(Lorg/apache/logging/log4j/core/Appender;)V
+pub fn init_error_handler(vm: mut Vm, this: Ref, appender: Ref) ! Thrown {
+    try vm.named(appender, "appender")
+    try vm.set_r(this, 0, appender)
+}
+
+//@ org/apache/logging/log4j/core/appender/DefaultErrorHandler.getAppender()Lorg/apache/logging/log4j/core/Appender;
+pub fn whose_errors(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ org/apache/logging/log4j/core/appender/DefaultErrorHandler.error(Ljava/lang/String;)V
+pub fn error(vm: mut Vm, this: Ref, what: Ref) ! Thrown {
+    try error_at(mut vm, this, what, NULL, NULL)
+}
+
+//@ org/apache/logging/log4j/core/appender/DefaultErrorHandler.error(Ljava/lang/String;Ljava/lang/Throwable;)V
+pub fn error_with(vm: mut Vm, this: Ref, what: Ref, e: Ref) ! Thrown {
+    try error_at(mut vm, this, what, NULL, e)
+}
+
+//@ org/apache/logging/log4j/core/appender/DefaultErrorHandler.error(Ljava/lang/String;Lorg/apache/logging/log4j/core/LogEvent;Ljava/lang/Throwable;)V
+pub fn error_at(vm: mut Vm, this: Ref, what: Ref, _event: Ref, e: Ref) ! Thrown {
+    let told = try vm.get_i(this, 0)
+    if told >= 3 { return }
+    vm.put_i(this, 0, told + 1)
+    let words = if what == NULL { String("null") } else { try vm.text(what) }
+    let stack = if e == NULL { String() } else { "\n{try stack_text(mut vm, e)}" }
+    // Not as a line of a logger, which would come back to the appender.
+    vm.host.log("ERROR", "{words}{stack}")
+}
+
+// `Property`, which an appender can have some of.
+
+//@ org/apache/logging/log4j/core/config/Property.EMPTY_ARRAY:[Lorg/apache/logging/log4j/core/config/Property;
+pub fn no_properties(vm: mut Vm) -> Ref {
+    let holder = vm.single(LOG4J_CONFIG)
+    let had = vm.peek_r(holder, 0)
+    if had != NULL { return had }
+    let made = vm.new_array_of(LOG4J_PROPERTY_ARRAY, [])
+    vm.put_r(holder, 0, made)
+    return made
+}
+
+//@ org/apache/logging/log4j/core/config/Property.createProperty(Ljava/lang/String;Ljava/lang/String;)Lorg/apache/logging/log4j/core/config/Property;
+pub fn create_property(vm: mut Vm, name: Ref, value: Ref) -> Ref ! Thrown {
+    let o = vm.new_object(LOG4J_PROPERTY)
+    vm.put_r(o, 0, name)
+    vm.put_r(o, 1, value)
+    return o
+}
+
+//@ org/apache/logging/log4j/core/config/Property.getName()Ljava/lang/String;
+pub fn property_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ org/apache/logging/log4j/core/config/Property.getValue()Ljava/lang/String;
+//@ org/apache/logging/log4j/core/config/Property.getRawValue()Ljava/lang/String;
+pub fn property_value(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+//@ org/apache/logging/log4j/core/config/Property.toString()Ljava/lang/String;
+pub fn property_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (name, value) = (try vm.get_r(this, 0), vm.peek_r(this, 1))
+    let shown = if value == NULL { String("null") } else { try vm.text(value) }
+    let called = if name == NULL { String("null") } else { try vm.text(name) }
+    return vm.new_text("{called}={shown}")
+}
