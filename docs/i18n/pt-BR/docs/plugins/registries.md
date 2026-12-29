@@ -101,9 +101,9 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
-Em uma instância live de um plugin nativo, `set.snapshot(ctx)` expande uma tag na ordem dos pacotes ou verifica uma lista explícita na ordem de inserção. O `RegistrySnapshot` resultante guarda cada nome uma única vez. Uma tag vazia é válida. Se a tag não existir, o resultado é `not_found`. Tabelas de saque e dimensões retornam `unsupported`. Para listas explícitas, `set.explicit_snapshot(ctx)` funciona em qualquer escopo, inclusive no WebAssembly.
+Em uma instância live de um plugin nativo, `set.snapshot(ctx)` expande uma tag na ordem dos pacotes ou verifica uma lista explícita na ordem de inserção. O `RegistrySnapshot` resultante guarda cada nome uma única vez. Uma tag vazia é válida. Se a tag não existir, o resultado é `not_found`. Tabelas de saque e dimensões retornam `unsupported`. O instantâneo de uma tag ignora os itens desativados e mantém a ordem das outras entradas. Para listas explícitas, `set.explicit_snapshot(ctx)` funciona em qualquer escopo, inclusive no WebAssembly.
 
-Consulte o tamanho com `len()`, percorra `names()` ou procure um nome salvo com `contains_name`. Use `contains(ctx, entry)` para verificar um identificador da chamada atual e `entries(ctx)` para resolver todos os nomes novamente. Se algum falhar, você não recebe uma lista parcial. Após uma recarga, tire outro instantâneo do conjunto original para ver os novos membros.
+Consulte o tamanho com `len()`, percorra `names()` ou procure um nome salvo com `contains_name`. Use `contains(ctx, entry)` para verificar um identificador da chamada atual e `entries(ctx)` para resolver todos os nomes novamente. Se algum falhar, você não recebe uma lista parcial. Um instantâneo salvo na instância live mantém os nomes após `/reload`. Tire outro instantâneo do conjunto original para ver as mudanças. O comando `/plugin reload` substitui a instância live e descarta os instantâneos dela.
 
 `intersection` e `difference` preservam a ordem do conjunto à esquerda. `union` acrescenta os nomes novos na ordem em que aparecem à direita. Misturar registros retorna `bad_argument`, mesmo com instantâneos vazios.
 
@@ -176,6 +176,8 @@ pub fn guide_file() -> (String, Json) ! AbiError {
 `Dialogs.Tag` recebe o ID da tag que representa a lista inteira, sem `#`. `Dialogs.Entries` preserva a ordem e as repetições dos diálogos referenciados por nome e dos definidos diretamente. `DialogList.read` também aceita uma lista vazia ou um único destino. `json` grava um destino único fora da lista. Nomes e tags sem namespace usam `minecraft`.
 
 `columns` tem valor padrão 2 e deve ser positivo. `button_width` tem valor padrão 150 e aceita valores de 1 a 1024. Para usar `after_action` com o valor `none`, defina `pause` como false. `DialogList.live` lê pelo ID o arquivo selecionado do pacote. Ao carregar os pacotes, o servidor resolve IDs e tags e valida o texto formatado, as ações, os elementos do corpo e as entradas.
+
+O comando `/reload` lê as tags novamente e mantém as definições de diálogo carregadas na inicialização. Quando você edita um arquivo de diálogo, `DialogList.live` pode ler a nova versão. Os jogadores continuam recebendo a versão anterior até que o servidor seja reiniciado.
 
 ## O que pode ser registrado {#what-can-be-registered}
 

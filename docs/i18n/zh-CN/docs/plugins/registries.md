@@ -101,9 +101,9 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
-在原生插件的 live 实例中，`set.snapshot(ctx)` 按数据包顺序展开标签，或按添加顺序检查显式列表。得到的 `RegistrySnapshot` 只保留每个名称第一次出现的位置。空标签可以正常读取，缺少标签时返回 `not_found`，战利品表和维度则返回 `unsupported`。对于显式列表，`set.explicit_snapshot(ctx)` 可在任何作用域中使用，也支持 WebAssembly。
+在原生插件的 live 实例中，`set.snapshot(ctx)` 按数据包顺序展开标签，或按添加顺序检查显式列表。得到的 `RegistrySnapshot` 只保留每个名称第一次出现的位置。空标签可以正常读取，缺少标签时返回 `not_found`，战利品表和维度则返回 `unsupported`。标签快照会跳过已停用的物品，并保留其余条目的顺序。对于显式列表，`set.explicit_snapshot(ctx)` 可在任何作用域中使用，也支持 WebAssembly。
 
-用 `len()` 获取数量，遍历 `names()`，或用 `contains_name` 检查已保存的名称。用 `contains(ctx, entry)` 检查当前句柄，用 `entries(ctx)` 重新解析所有名称。只要有一个名称解析失败，就不会返回部分列表。重新加载后，请再次对原集合取快照以查看新成员。
+用 `len()` 获取数量，遍历 `names()`，或用 `contains_name` 检查已保存的名称。用 `contains(ctx, entry)` 检查当前句柄，用 `entries(ctx)` 重新解析所有名称。只要有一个名称解析失败，就不会返回部分列表。执行 `/reload` 后，保存在 live 实例中的快照仍保留原来的名称。要查看变化，请重新对原集合取快照。`/plugin reload` 会替换 live 实例并丢弃其中的快照。
 
 `intersection` 和 `difference` 保留左侧的顺序。`union` 按新名称在右侧出现的顺序追加它们。混用不同注册表会返回 `bad_argument`，即使快照为空也是如此。
 
@@ -176,6 +176,8 @@ pub fn guide_file() -> (String, Json) ! AbiError {
 `Dialogs.Tag` 接受整个列表的标签 ID，无需加 `#`。`Dialogs.Entries` 保留具名对话框和内联对话框的顺序及重复项。`DialogList.read` 也接受空列表或单个目标。只有一个目标时，`json` 会直接写出该目标。名称和标签省略命名空间时使用 `minecraft`。
 
 `columns` 默认为 2，必须为正数。`button_width` 默认为 150，取值范围为 1 到 1024。把 `after_action` 设为 `none` 时，必须将 `pause` 设为 false。`DialogList.live` 按 ID 读取选中的数据包文件。服务器加载数据包时会解析 ID 和标签，并检查富文本、操作、正文元素和输入控件。
+
+`/reload` 会重新读取标签，仍沿用服务器启动时加载的对话框定义。修改对话框文件后，`DialogList.live` 可以读取新版本，但玩家在服务器重启之前收到的仍是旧版本。
 
 ## 可以注册的内容 {#what-can-be-registered}
 

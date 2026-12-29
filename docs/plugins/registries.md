@@ -101,9 +101,9 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
-In a native live instance, `set.snapshot(ctx)` expands a tag in pack order or checks an explicit list in insertion order. The resulting `RegistrySnapshot` keeps each name once. An empty tag succeeds, a missing tag gives `not_found`, and loot tables and dimensions give `unsupported`. For explicit lists, `set.explicit_snapshot(ctx)` works in any scope, including WebAssembly.
+In a native live instance, `set.snapshot(ctx)` expands a tag in pack order or checks an explicit list in insertion order. The resulting `RegistrySnapshot` keeps each name once. An empty tag succeeds, a missing tag gives `not_found`, and loot tables and dimensions give `unsupported`. A tag snapshot skips retired items and keeps the remaining entries in order. For explicit lists, `set.explicit_snapshot(ctx)` works in any scope, including WebAssembly.
 
-Use `len()` to count the names, iterate over `names()` or test a saved name with `contains_name`. Use `contains(ctx, entry)` to check a current handle and `entries(ctx)` to resolve every name again. If one fails, you get no partial list. Take a fresh snapshot of the original set after a reload to see new members.
+Use `len()` to count the names, iterate over `names()` or test a saved name with `contains_name`. Use `contains(ctx, entry)` to check a current handle and `entries(ctx)` to resolve every name again. If one fails, you get no partial list. A snapshot stored in the live instance keeps its names across `/reload`. Take a new snapshot of the original set to see changes. `/plugin reload` replaces the live instance and discards its snapshots.
 
 `intersection` and `difference` keep the left side's order. `union` appends new names in the order they appear on the right. Mixing registries gives `bad_argument`, even for empty snapshots.
 
@@ -176,6 +176,8 @@ pub fn guide_file() -> (String, Json) ! AbiError {
 `Dialogs.Tag` takes the whole list's tag ID without `#`. `Dialogs.Entries` keeps the order and repeats of named and inline dialogs. `DialogList.read` accepts an empty list or a single destination too. `json` writes a single destination on its own. Omitted namespaces on names and tags become `minecraft`.
 
 `columns` defaults to 2 and must be positive. `button_width` defaults to 150 and ranges from 1 to 1024. To use `after_action` set to `none`, set `pause` to false. `DialogList.live` reads the selected pack file by ID. The server resolves IDs and tags and checks rich text, actions, body elements and inputs when it loads the packs.
+
+`/reload` rereads tags and keeps the dialog definitions loaded at startup. After you edit a dialog file, `DialogList.live` can read the new version while players still receive the old one until the server restarts.
 
 ## What can be registered
 

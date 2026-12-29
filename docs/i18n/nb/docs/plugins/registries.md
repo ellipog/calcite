@@ -101,9 +101,9 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
-I en live-instans av en native plugin utvider `set.snapshot(ctx)` en tagg i pakkenes rekkefølge eller kontrollerer en eksplisitt liste i den rekkefølgen navnene ble lagt til. Resultatet er et `RegistrySnapshot` med hvert navn én gang. En tom tagg er gyldig. En manglende tagg gir `not_found`, og byttetabeller og dimensjoner gir `unsupported`. For eksplisitte lister virker `set.explicit_snapshot(ctx)` i alle omfang, også i WebAssembly.
+I en live-instans av en native plugin utvider `set.snapshot(ctx)` en tagg i pakkenes rekkefølge eller kontrollerer en eksplisitt liste i den rekkefølgen navnene ble lagt til. Resultatet er et `RegistrySnapshot` med hvert navn én gang. En tom tagg er gyldig. En manglende tagg gir `not_found`, og byttetabeller og dimensjoner gir `unsupported`. Et øyeblikksbilde av en tagg hopper over deaktiverte items og beholder rekkefølgen på resten av oppføringene. For eksplisitte lister virker `set.explicit_snapshot(ctx)` i alle omfang, også i WebAssembly.
 
-Hent antallet med `len()`, gå gjennom `names()` eller sjekk et lagret navn med `contains_name`. Bruk `contains(ctx, entry)` for å sjekke et håndtak fra gjeldende kall og `entries(ctx)` for å slå opp alle navnene på nytt. Hvis ett oppslag feiler, får du ingen delvis liste. Ta et nytt øyeblikksbilde av den opprinnelige mengden etter en omlasting for å se nye medlemmer.
+Hent antallet med `len()`, gå gjennom `names()` eller sjekk et lagret navn med `contains_name`. Bruk `contains(ctx, entry)` for å sjekke et håndtak fra gjeldende kall og `entries(ctx)` for å slå opp alle navnene på nytt. Hvis ett oppslag feiler, får du ingen delvis liste. Et øyeblikksbilde lagret i live-instansen beholder navnene sine etter `/reload`. Ta et nytt øyeblikksbilde av den opprinnelige mengden for å se endringene. `/plugin reload` erstatter live-instansen og forkaster øyeblikksbildene i den.
 
 `intersection` og `difference` beholder rekkefølgen fra venstre side. `union` legger til nye navn i rekkefølgen de står i på høyre side. Blander du registre, får du `bad_argument` selv med tomme øyeblikksbilder.
 
@@ -176,6 +176,8 @@ pub fn guide_file() -> (String, Json) ! AbiError {
 `Dialogs.Tag` tar tagg-ID-en for hele listen uten `#`. `Dialogs.Entries` beholder rekkefølgen og gjentakelsene av dialoger som er angitt med navn eller skrevet direkte i listen. `DialogList.read` godtar også en tom liste eller ett enkelt mål. `json` skriver et enkelt mål uten listen rundt. Navn og tagger uten navnerom får `minecraft`.
 
 `columns` har standardverdien 2 og må være positiv. `button_width` har standardverdien 150 og kan være fra 1 til 1024. Hvis `after_action` skal være `none`, må du sette `pause` til false. `DialogList.live` leser den valgte pakkefilen etter ID. Når serveren laster pakkene, slår den opp ID-er og tagger og kontrollerer formatert tekst, handlinger, innholdselementer og inndatafelt.
+
+`/reload` leser taggene på nytt og beholder dialogdefinisjonene fra oppstarten. Når du endrer en dialogfil, kan `DialogList.live` lese den nye versjonen. Spillerne får fortsatt den gamle versjonen til serveren starter på nytt.
 
 ## Dette kan du registrere {#what-can-be-registered}
 

@@ -101,9 +101,9 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
-ネイティブプラグインのライブインスタンスでは、`set.snapshot(ctx)` がタグをパックの順序で展開し、明示的なリストは追加順に検証します。得られた `RegistrySnapshot` には各名前が一度だけ入ります。空のタグは読み取れます。存在しないタグは `not_found`、ルートテーブルとディメンションは `unsupported` を返します。明示的なリストには WebAssembly を含むすべてのスコープで `set.explicit_snapshot(ctx)` を使えます。
+ネイティブプラグインのライブインスタンスでは、`set.snapshot(ctx)` がタグをパックの順序で展開し、明示的なリストは追加順に検証します。得られた `RegistrySnapshot` には各名前が一度だけ入ります。空のタグは読み取れます。存在しないタグは `not_found`、ルートテーブルとディメンションは `unsupported` を返します。タグのスナップショットでは無効化されたアイテムを飛ばし、残りのエントリの順序を保ちます。明示的なリストには WebAssembly を含むすべてのスコープで `set.explicit_snapshot(ctx)` を使えます。
 
-`len()` で件数を取得し、`names()` で名前を順にたどれます。保存した名前は `contains_name`、現在のハンドルは `contains(ctx, entry)` で確認します。`entries(ctx)` はすべての名前を解決し直します。一つでも失敗すると途中までのリストは返しません。再読み込み後のメンバーを確認するには元の集合からスナップショットを取り直してください。
+`len()` で件数を取得し、`names()` で名前を順にたどれます。保存した名前は `contains_name`、現在のハンドルは `contains(ctx, entry)` で確認します。`entries(ctx)` はすべての名前を解決し直します。一つでも失敗すると途中までのリストは返しません。ライブインスタンスに保存したスナップショットの名前は `/reload` 後も変わりません。変更を確認するには元の集合のスナップショットを取り直してください。`/plugin reload` はライブインスタンスを置き換え、保存していたスナップショットを破棄します。
 
 `intersection` と `difference` は左側の順序を保ちます。`union` は右側で初めて現れる名前をその順に追加します。異なるレジストリを組み合わせると、空のスナップショットでも `bad_argument` になります。
 
@@ -176,6 +176,8 @@ pub fn guide_file() -> (String, Json) ! AbiError {
 `Dialogs.Tag` には一覧全体を表すタグ ID を `#` なしで渡します。`Dialogs.Entries` は名前で参照したダイアログとインラインのダイアログの順序や重複を保ちます。`DialogList.read` は空の一覧や単独の項目も受け付けます。項目が一つだけなら `json` はその項目を直接書き出します。名前とタグで名前空間を省略すると `minecraft` になります。
 
 `columns` の既定値は 2 で、正の値が必要です。`button_width` の既定値は 150 で、範囲は 1～1024 です。`after_action` を `none` にするには `pause` を false にします。`DialogList.live` は ID で選択されたパックのファイルを読みます。サーバーはパックの読み込み時に ID とタグを解決し、リッチテキスト、アクション、本文の要素、入力欄を検証します。
+
+`/reload` はタグを読み直しますが、ダイアログには起動時に読み込んだ定義を使い続けます。ダイアログファイルを編集すると `DialogList.live` で新版を読めても、サーバーを再起動するまでプレイヤーには旧版が送られます。
 
 ## 登録できるもの {#what-can-be-registered}
 

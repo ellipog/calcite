@@ -101,9 +101,9 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
-I en liveinstans av en native plugin expanderar `set.snapshot(ctx)` en tagg i paketens ordning eller kontrollerar en uttrycklig lista i den ordning namnen lades till. Resultatet är ett `RegistrySnapshot` där varje namn förekommer en gång. En tom tagg är giltig. En saknad tagg ger `not_found`, och bytestabeller och dimensioner ger `unsupported`. För uttryckliga listor fungerar `set.explicit_snapshot(ctx)` i alla omfång, även i WebAssembly.
+I en liveinstans av en native plugin expanderar `set.snapshot(ctx)` en tagg i paketens ordning eller kontrollerar en uttrycklig lista i den ordning namnen lades till. Resultatet är ett `RegistrySnapshot` där varje namn förekommer en gång. En tom tagg är giltig. En saknad tagg ger `not_found`, och bytestabeller och dimensioner ger `unsupported`. En ögonblicksbild av en tagg hoppar över inaktiverade föremål och behåller ordningen på övriga poster. För uttryckliga listor fungerar `set.explicit_snapshot(ctx)` i alla omfång, även i WebAssembly.
 
-Hämta antalet med `len()`, gå igenom `names()` eller kontrollera ett sparat namn med `contains_name`. Använd `contains(ctx, entry)` för att kontrollera ett handtag från det aktuella anropet och `entries(ctx)` för att slå upp alla namn på nytt. Om ett uppslag misslyckas får du ingen ofullständig lista. Ta en ny ögonblicksbild av den ursprungliga mängden efter en omladdning för att se nya medlemmar.
+Hämta antalet med `len()`, gå igenom `names()` eller kontrollera ett sparat namn med `contains_name`. Använd `contains(ctx, entry)` för att kontrollera ett handtag från det aktuella anropet och `entries(ctx)` för att slå upp alla namn på nytt. Om ett uppslag misslyckas får du ingen ofullständig lista. En ögonblicksbild som sparats i liveinstansen behåller namnen efter `/reload`. Ta en ny ögonblicksbild av den ursprungliga mängden för att se ändringarna. `/plugin reload` ersätter liveinstansen och tar bort dess ögonblicksbilder.
 
 `intersection` och `difference` behåller ordningen på vänster sida. `union` lägger till nya namn i den ordning de förekommer på höger sida. Om du blandar register får du `bad_argument` även för tomma ögonblicksbilder.
 
@@ -176,6 +176,8 @@ pub fn guide_file() -> (String, Json) ! AbiError {
 `Dialogs.Tag` tar taggens ID för hela listan utan `#`. `Dialogs.Entries` behåller ordning och upprepningar för dialoger som anges med namn eller skrivs direkt i listan. `DialogList.read` godtar även en tom lista eller ett enskilt mål. `json` skriver ett enskilt mål utan omgivande lista. Namn och taggar utan namnrymd får `minecraft`.
 
 `columns` har standardvärdet 2 och måste vara positivt. `button_width` har standardvärdet 150 och kan vara mellan 1 och 1024. Om `after_action` ska vara `none` sätter du `pause` till false. `DialogList.live` läser den valda paketfilen med hjälp av dess ID. När servern läser in paketen slår den upp ID:n och taggar och kontrollerar formaterad text, åtgärder, innehållselement och inmatningsfält.
+
+`/reload` läser in taggarna igen och behåller dialogdefinitionerna från starten. När du ändrar en dialogfil kan `DialogList.live` läsa den nya versionen. Spelarna får fortfarande den gamla versionen tills servern startas om.
 
 ## Vad som kan registreras {#what-can-be-registered}
 

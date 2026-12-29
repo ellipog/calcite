@@ -101,9 +101,9 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
-In einer nativen Live-Instanz löst `set.snapshot(ctx)` ein Tag in Packreihenfolge auf oder prüft eine explizite Liste in Einfügereihenfolge. Der `RegistrySnapshot` enthält jeden Namen genau einmal. Ein leeres Tag ist gültig. Ein fehlendes Tag liefert `not_found`, Beutetabellen und Dimensionen liefern `unsupported`. Für explizite Listen funktioniert `set.explicit_snapshot(ctx)` in jedem Geltungsbereich, auch in WebAssembly.
+In einer nativen Live-Instanz löst `set.snapshot(ctx)` ein Tag in Packreihenfolge auf oder prüft eine explizite Liste in Einfügereihenfolge. Der `RegistrySnapshot` enthält jeden Namen genau einmal. Ein leeres Tag ist gültig. Ein fehlendes Tag liefert `not_found`, Beutetabellen und Dimensionen liefern `unsupported`. Ein Tag-Snapshot überspringt stillgelegte Gegenstände und behält die Reihenfolge der übrigen Einträge bei. Für explizite Listen funktioniert `set.explicit_snapshot(ctx)` in jedem Geltungsbereich, auch in WebAssembly.
 
-Lies die Anzahl mit `len()`, durchlaufe `names()` oder prüfe einen gespeicherten Namen mit `contains_name`. Mit `contains(ctx, entry)` prüfst du ein aktuelles Handle. `entries(ctx)` löst alle Namen erneut auf. Schlägt eine Suche fehl, bekommst du keine Teilliste. Erstelle nach dem Neuladen einen neuen Snapshot der ursprünglichen Menge, um die neuen Mitglieder zu sehen.
+Lies die Anzahl mit `len()`, durchlaufe `names()` oder prüfe einen gespeicherten Namen mit `contains_name`. Mit `contains(ctx, entry)` prüfst du ein aktuelles Handle. `entries(ctx)` löst alle Namen erneut auf. Schlägt eine Suche fehl, bekommst du keine Teilliste. Ein in der Live-Instanz gespeicherter Snapshot behält seine Namen auch nach `/reload`. Erstelle einen neuen Snapshot der ursprünglichen Menge, um Änderungen zu sehen. `/plugin reload` ersetzt die Live-Instanz und verwirft ihre Snapshots.
 
 `intersection` und `difference` behalten die Reihenfolge der linken Seite bei. `union` hängt neue Namen in der Reihenfolge der rechten Seite an. Verschiedene Registrys zu kombinieren führt auch bei leeren Snapshots zu `bad_argument`.
 
@@ -176,6 +176,8 @@ pub fn guide_file() -> (String, Json) ! AbiError {
 `Dialogs.Tag` nimmt die Tag-ID für die gesamte Liste ohne `#` entgegen. `Dialogs.Entries` behält die Reihenfolge und Wiederholungen von benannten und direkt eingebetteten Dialogen bei. `DialogList.read` akzeptiert auch eine leere Liste oder ein einzelnes Ziel. `json` schreibt ein einzelnes Ziel ohne umgebende Liste. Namen und Tags ohne Namensraum erhalten `minecraft`.
 
 `columns` hat den Standardwert 2 und muss positiv sein. `button_width` hat den Standardwert 150 und reicht von 1 bis 1024. Für `after_action` mit dem Wert `none` musst du `pause` auf false setzen. `DialogList.live` liest die ausgewählte Paketdatei anhand ihrer ID. Beim Laden der Pakete löst der Server IDs und Tags auf und prüft formatierten Text, Aktionen, Inhaltselemente und Eingabefelder.
+
+`/reload` liest die Tags erneut ein und behält die beim Start geladenen Dialogdefinitionen bei. Nach einer Änderung an einer Dialogdatei kann `DialogList.live` die neue Fassung lesen. Die Spieler erhalten bis zum nächsten Serverstart noch die alte Fassung.
 
 ## Registrierbare Einträge {#what-can-be-registered}
 
