@@ -420,7 +420,7 @@ Returnerar 0 vid framgång.
 
 ## player_entity
 
-Returnerar en lokal spelares entitet för `entity_snapshot`. Att återuppstå, byta värld eller koppla från gör handtaget ogiltigt. De andra entitetsanropen tar det också, utom `entity_remove` och `entity_nbt_merge`, som returnerar `denied` för en spelare.
+Returnerar en lokal spelares entitet för `entity_snapshot`. Att återuppstå, byta värld eller koppla från gör handtaget ogiltigt. De andra entitetsanropen tar det också, utom `entity_remove`, `entity_nbt_merge` och `entity_nbt_remove`, som returnerar `denied` för en spelare.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1487,7 +1487,7 @@ Begär en ny konfiguration för en spelare i spelet. Kräver även `modded_clien
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 481 | 1.92 | region, server, live | `player_admin` | `modded_clients` | versionstålig |
+| 484 | 1.100 | region, server, live | `player_admin` | `modded_clients` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);

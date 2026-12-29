@@ -726,7 +726,11 @@ pub interface LentWorlds {
     /// The lowest Y of world `dim` and one above its highest, none for no such world.
     fn height(self, dim: usize) -> (i32, i32)?
     /// Whether the chunk `cx`, `cz` of world `dim` is full.
-    fn full(self, dim: usize, cx: i32, cz: i32) -> bool
+    fn full(self, dim: usize, cx: i32, cz: i32) -> bool {
+        return self.chunk_ready(dim, cx, cz, false)
+    }
+    /// Require the entity read as well as terrain when `with_entities` is set.
+    fn chunk_ready(self, dim: usize, cx: i32, cz: i32, with_entities: bool) -> bool
     fn writable(self, dim: usize, cx: i32, cz: i32) -> bool {
         return self.full(dim, cx, cz)
     }
@@ -1521,6 +1525,7 @@ pub enum EntityAction {
     Remove
     Teleport(Location)
     MergeNbt(Tag)
+    RemoveNbt(String)
 }
 
 pub struct EntityOrder {
@@ -5255,6 +5260,7 @@ impl CoreHost {
         if player != 0 {
             if let EntityAction.Remove = action { return STATUS_DENIED }
             if let EntityAction.MergeNbt(_) = action { return STATUS_DENIED }
+            if let EntityAction.RemoveNbt(_) = action { return STATUS_DENIED }
         }
         var s = unsafe { state_at(self.state) }
         let owners = s.value.bindings!.owners.copy() else {
@@ -6431,6 +6437,22 @@ fn edits_queued_before_the_next_tick_take_room() {
 }
 
 impl CoreHost {
+    fn chunk_ready(self, world: AbiHandle, chunk_x: i32, chunk_z: i32, with_entities: bool) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        let status = if let frame = s.value.bindings {
+            if chunk_box(chunk_x, 0, chunk_z) == none {
+                STATUS_BAD_ARGUMENT
+            } else {
+                match terrain_destination(frame, world, 0, 0) {
+                    ok((levels, dim)) => if levels.chunk_ready(dim, chunk_x, chunk_z, with_entities) { 1 } else { 0 },
+                    err(code) => code,
+                }
+            }
+        } else { STATUS_UNSUPPORTED }
+        unsafe { _ = s.into_ptr() }
+        return status
+    }
+
     // `entities_in_box` in the server scope (CAL-2839): every player and entity in the box, of
     // whichever regions, where this call's orders and those before it leave them.
     fn whole_box(self, world: AbiHandle, box: BlockBox, out: mut List<EntitySnapshot>) -> i32 {
@@ -6501,15 +6523,11 @@ impl HostV1 for CoreHost {
     }
 
     fn chunk_loaded(mut self, ctx: CtxToken, world: AbiHandle, chunk_x: i32, chunk_z: i32) -> i32 {
-        let s = unsafe { state_at(self.state) }
-        let b = s.value.bindings.copy()
-        unsafe { _ = s.into_ptr() }
-        let frame = b else return STATUS_UNSUPPORTED
-        if chunk_box(chunk_x, 0, chunk_z) == none { return STATUS_BAD_ARGUMENT }
-        return match terrain_destination(frame, world, 0, 0) {
-            ok((levels, dim)) => if levels.full(dim, chunk_x, chunk_z) { 1 } else { 0 },
-            err(status) => status,
-        }
+        return self.chunk_ready(world, chunk_x, chunk_z, false)
+    }
+
+    fn chunk_entities_loaded(mut self, ctx: CtxToken, world: AbiHandle, chunk_x: i32, chunk_z: i32) -> i32 {
+        return self.chunk_ready(world, chunk_x, chunk_z, true)
     }
 
     // Loads a chunk while the call waits, and the server with it (CAL-2839). What that takes is kept
@@ -8546,6 +8564,12 @@ impl HostV1 for CoreHost {
             if let err(_) = tag.write_any(mut out) { return STATUS_INTERNAL }
         }
         return if out.len() > MAX_PAYLOAD { STATUS_BUDGET_EXCEEDED } else { STATUS_OK }
+    }
+
+    fn entity_nbt_remove(mut self, ctx: CtxToken, entity: AbiHandle, name: String) -> i32 {
+        if name.is_empty() or name.len() > 65535 { return STATUS_BAD_ARGUMENT }
+        if name == "id" or name == "UUID" or name == "Pos" { return STATUS_DENIED }
+        return self.queue_entity(entity, EntityAction.RemoveNbt(name.copy()), true, name.len())
     }
 
     fn entity_nbt_merge(mut self, ctx: CtxToken, entity: AbiHandle, nbt: List<u8>) -> i32 {

@@ -420,7 +420,7 @@ W razie powodzenia zwraca 0.
 
 ## player_entity
 
-Zwraca byt gracza z tego regionu do użycia w `entity_snapshot`. Odrodzenie, zmiana świata lub rozłączenie unieważnia uchwyt. Przyjmują go też pozostałe funkcje obsługujące byty, z wyjątkiem `entity_remove` i `entity_nbt_merge`, które dla gracza zwracają `denied`.
+Zwraca byt gracza z tego regionu do użycia w `entity_snapshot`. Odrodzenie, zmiana świata lub rozłączenie unieważnia uchwyt. Przyjmują go też pozostałe funkcje obsługujące byty, z wyjątkiem `entity_remove`, `entity_nbt_merge` i `entity_nbt_remove`, które dla gracza zwracają `denied`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1487,7 +1487,7 @@ Prosi o ponowną konfigurację gracza będącego w grze. Wymaga też `modded_cli
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 481 | 1.92 | region, server, live | `player_admin` | `modded_clients` | odporne na zmiany wersji |
+| 484 | 1.100 | region, server, live | `player_admin` | `modded_clients` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);

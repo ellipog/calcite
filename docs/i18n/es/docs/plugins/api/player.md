@@ -420,7 +420,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## player_entity
 
-Devuelve la entidad de un jugador local para usarla con `entity_snapshot`. Reaparecer, cambiar de mundo o desconectarse invalida el identificador. Las demás llamadas de entidad también lo aceptan, salvo `entity_remove` y `entity_nbt_merge`, que devuelven `denied` para un jugador.
+Devuelve la entidad de un jugador local para usarla con `entity_snapshot`. Reaparecer, cambiar de mundo o desconectarse invalida el identificador. Las demás llamadas de entidad también lo aceptan, salvo `entity_remove`, `entity_nbt_merge` y `entity_nbt_remove`, que devuelven `denied` para un jugador.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1487,7 +1487,7 @@ Solicita una nueva configuración para un jugador en partida. También requiere 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 481 | 1.92 | region, server, live | `player_admin` | `modded_clients` | independiente de la versión del protocolo |
+| 484 | 1.100 | region, server, live | `player_admin` | `modded_clients` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
