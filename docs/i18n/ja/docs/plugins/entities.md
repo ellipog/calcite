@@ -145,6 +145,26 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 
 `NoAI` の場合など、モブが次の番で思考しないとき、またはチャンクがエンティティをティックしないとき、命令は破棄されます。`/tick freeze` の間は待機します。モブでないもの、エンダードラゴン、マネキンは `unsupported` を返し、別のリージョンのモブは `out_of_region` を返します。モブが取れるターゲットと `mob_attack` で攻撃できる相手は、[モブの AI](providers.md#mob-ai) と同じです。
 
+## 防具立て {#armor-stands}
+
+`ArmorStand.read(ctx, stand)` は、腕と脚のゼロ以外の既定値を含む6か所の回転と、`small`、`arms`、`base_plate`、`visible`、`marker` の各フラグを返します。`RegionCtx` または `whole_world` を持つ `ServerCtx` を使います。変更には `world_write` が必要です。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.armor_stands.{StandEdit, StandLock, StandRotation}
+import calcite.equipment.{Slot}
+
+pub fn raise_arm(ctx: RegionCtx, stand: Entity) ! AbiError {
+    var edit = StandEdit { arms: some(true), right_arm: some(StandRotation { x: -75.0 }) }
+    try edit.set_lock(Slot.MainHand, StandLock.RemoveOrReplace, true)
+    try edit.apply(ctx, stand)
+}
+```
+
+角度は度単位の有限値で指定します。指定した部位では3軸すべての角度が設定され、省略した軸はゼロになります。他の部位と装備は変わりません。新しい防具立てを作るには `edit.spawn(ctx, world, at)` を使い、後の呼び出しで結果を読み取ります。
+
+`state.locked(slot, lock)` は手または防具のスロットに明示的なロックがあるかを調べます。`Disabled` はアイテムの装備先を選ぶ際にそのスロットを除外します。`Add` は空きスロットへの装備を防ぎ、`RemoveOrReplace` は装備済みのアイテムを保護します。腕の非表示とマーカー設定もプレイヤーの操作に影響します。コマンドでは引き続き装備を変更できます。ロックの解除には `set_lock` に `false` を渡します。すべてのロックは1つの数値に保存されるため、変更は1回の編集にまとめます。
+
 ## カスタムのエンティティタイプ {#custom-entity-types}
 
 プラグインが[登録](registries.md)したエンティティタイプは、`entity_spawn` で、また `summonable` なら `/summon` でスポーンします。そのエンティティは、位置、回転、タグなど、どのエンティティにもあるものを持ち、大きさはその種類のもので、0 × 0 にもできます。種類に [`physics` コールバック](registries.md#callbacks)がなければ、その場にとどまります。あれば、そのコールバックがティックごとに動かします。保存するときは、プラグイン自身のキーなど、サーバーが読まないキーをすべて残します。

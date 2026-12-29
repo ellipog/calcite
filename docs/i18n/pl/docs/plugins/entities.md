@@ -145,6 +145,26 @@ Mob wykonuje polecenie raz, gdy następnym razem podejmuje decyzje. Jego własne
 
 Polecenie przepada, jeśli mob w swojej następnej turze nie podejmuje decyzji, np. z `NoAI`, lub jeśli jego chunk nie aktualizuje bytów. Czeka, dopóki działa `/tick freeze`. Byt, który nie jest mobem, zwraca `unsupported`, podobnie jak smok Endu i manekin. Mob w innym regionie zwraca `out_of_region`. To, jakie cele mob przyjmuje i co może trafić `mob_attack`, opisuje sekcja [Sztuczna inteligencja mobów](providers.md#mob-ai).
 
+## Stojaki na zbroję {#armor-stands}
+
+`ArmorStand.read(ctx, stand)` zwraca obroty sześciu części ciała, w tym niezerowe wartości domyślne dla rąk i nóg, oraz flagi `small`, `arms`, `base_plate`, `visible` i `marker`. Użyj `RegionCtx` lub `ServerCtx` z uprawnieniem `whole_world`. Zmiany wymagają `world_write`.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.armor_stands.{StandEdit, StandLock, StandRotation}
+import calcite.equipment.{Slot}
+
+pub fn raise_arm(ctx: RegionCtx, stand: Entity) ! AbiError {
+    var edit = StandEdit { arms: some(true), right_arm: some(StandRotation { x: -75.0 }) }
+    try edit.set_lock(Slot.MainHand, StandLock.RemoveOrReplace, true)
+    try edit.apply(ctx, stand)
+}
+```
+
+Podaj skończone wartości kątów w stopniach. Dla każdej wskazanej części ciała ustawiane są wszystkie trzy kąty. Pominięte osie przyjmują wartość zero. Pozostałe części ciała i wyposażenie nie zmieniają się. Aby utworzyć nowy stojak, użyj `edit.spawn(ctx, world, at)`. Odczytaj wynik w kolejnym wywołaniu.
+
+`state.locked(slot, lock)` sprawdza konkretną blokadę miejsca na przedmiot w dłoni lub na element zbroi. `Disabled` pomija to miejsce przy wyborze miejsca na przedmiot. `Add` uniemożliwia zajęcie pustego miejsca, a `RemoveOrReplace` chroni zajęte miejsce. Ukryte ręce i tryb znacznika również wpływają na interakcję gracza ze stojakiem. Polecenia nadal mogą zmieniać wyposażenie. Przekaż `false` do `set_lock`, aby usunąć blokadę. Zmień wszystkie blokady w jednej edycji, ponieważ są zapisane w jednej liczbie.
+
 ## Własne typy bytów {#custom-entity-types}
 
 Gdy wtyczka [zarejestruje](registries.md) własny typ bytu, możesz przywoływać byty tego typu funkcją `entity_spawn`. Możesz też użyć polecenia `/summon`, jeśli typ ma ustawioną flagę `summonable`. Taki byt ma położenie, orientację, tagi i wszystkie pozostałe właściwości wspólne dla bytów. Jego rozmiar zależy od typu i może wynosić nawet 0 × 0. Byt pozostaje w miejscu, chyba że jego typ ma [funkcję zwrotną `physics`](registries.md#callbacks), która porusza nim w każdym ticku. Przy zapisie zachowuje wszystkie klucze, których serwer nie odczytuje, w tym klucze wtyczki.

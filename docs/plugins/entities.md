@@ -145,6 +145,26 @@ The mob follows an order once, the next time it thinks. Its own goals or Brain k
 
 An order is dropped if the mob doesn't think in its next turn, as with `NoAI`, or if its chunk doesn't tick entities. It waits while `/tick freeze` is on. What isn't a mob returns `unsupported`, as do an ender dragon and a mannequin. A mob in another region returns `out_of_region`. Which targets a mob takes and what `mob_attack` can hit is the same as in [mob AI](providers.md#mob-ai).
 
+## Armor stands
+
+`ArmorStand.read(ctx, stand)` gives the six rotations, including the nonzero defaults for arms and legs, and the flags `small`, `arms`, `base_plate`, `visible` and `marker`. Use a `RegionCtx` or a `ServerCtx` with `whole_world`. Changes need `world_write`.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.armor_stands.{StandEdit, StandLock, StandRotation}
+import calcite.equipment.{Slot}
+
+pub fn raise_arm(ctx: RegionCtx, stand: Entity) ! AbiError {
+    var edit = StandEdit { arms: some(true), right_arm: some(StandRotation { x: -75.0 }) }
+    try edit.set_lock(Slot.MainHand, StandLock.RemoveOrReplace, true)
+    try edit.apply(ctx, stand)
+}
+```
+
+Give finite angles in degrees. Each part you set gets all three angles. Omitted axes default to zero. Other parts and equipment stay as they were. Use `edit.spawn(ctx, world, at)` for a new stand. Read the result in a later call.
+
+`state.locked(slot, lock)` checks an explicit lock on a hand or armor slot. `Disabled` skips the slot when choosing where an item goes. `Add` prevents filling an empty slot and `RemoveOrReplace` protects an occupied one. Hidden arms and markers also affect player use. Commands can still change equipment. Pass `false` to `set_lock` to clear a lock. Group lock changes in one edit because they share one saved number.
+
 ## Custom entity types
 
 An entity type a plugin [registers](registries.md) is spawned by `entity_spawn`, and by `/summon` where it's `summonable`. Its entity has a position, a rotation, tags and the rest every entity has, at the type's size, which can be 0 by 0. It stays where it is unless the type has a [`physics` callback](registries.md#callbacks), which moves it each tick. Saved, it keeps every key the server doesn't read, such as the plugin's own.
