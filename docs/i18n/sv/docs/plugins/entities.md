@@ -108,6 +108,31 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 Den kräver `events` och `world_write`. Nära kanten av en region kan lådan nå utanför den, och då misslyckas `entities_in_box` med `out_of_region`.
 
+## Visnings- och interaktionsentiteter {#displays-and-interactions}
+
+`calcite.displays` ändrar sparade entiteter för alla som ser dem. Använd `RegionCtx` eller `ServerCtx` med `whole_world`. Att skapa och ändra entiteter kräver `world_write` och ändringarna träder i kraft när steget tar slut. Använd ett virtuellt objekt om bara en spelare ska se det.
+
+`DisplayState.read` ger transformationen, ljuset och innehållet. Visningsentitetens bredd och höjd styr när klienten slutar rita den. För en interaktion ändrar måtten träffytan. `Interaction.read` ger även det senaste angreppet och den senaste användningen om de finns, båda med spelarens UUID och tidpunkten i speltick.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayContent, DisplayEdit, DisplayState, InteractionEdit}
+import calcite.kit.{Text}
+
+pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiError {
+    let current = try DisplayState.read(ctx, panel)
+    let DisplayContent.Text(_, previous) = current.content else return
+    var style = previous.copy()
+    style.shadow = true
+    try DisplayEdit { text: some(Text.plain(name)), style: some(style) }.apply(ctx, panel, 0)
+    try InteractionEdit { response: some(true) }.apply(ctx, button)
+}
+```
+
+Det sista argumentet till `DisplayEdit.apply` anger en ny fördröjning i tick innan interpoleringen börjar. Servern skickar den till alla som ser entiteten men sparar den inte. `teleport_duration` tar 0 till 59 tick. `Brightness` anger blockljus och himmelsljus från 0 till 15 vardera. En sammanslagning kan behålla inställningen men inte ta bort den. Redigeraren avvisar negativa mått och varaktigheter, transformationer med icke-ändliga värden och rotationskvaternioner med längden noll.
+
+Använd `DisplayEdit.spawn` med `DisplayKind.Item(some(stack))` för en `ItemEdit`. Senare ändringar kan byta `item_display` och behålla stapeln. Att slå samman föremålskomponenter ersätter inte säkert hela stapeln. För en blockvisning anger du ett uppslaget `BlockData`.
+
 ## Order till mobbar {#mob-orders}
 
 En plugin kan säga åt en mobb vad den ska göra utan att ersätta dess AI. `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` och `mob_attack` fungerar på vilken mobb som helst i regionen från händelser, uppgifter och kommandon, med behörigheten `providers` på värdar från 1.45. Den här pluginen skickar järngolemer efter en spelare som attackerar en annan:

@@ -108,6 +108,31 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 Wtyczka wymaga uprawnień `events` i `world_write`. Jeśli dzwon stoi blisko granicy regionu, sprawdzany obszar może poza nią wykraczać. Funkcja `entities_in_box` zwraca wtedy błąd `out_of_region`.
 
+## Encje wyświetlające i interaktywne {#displays-and-interactions}
+
+`calcite.displays` zmienia zapisywane encje dla wszystkich graczy, którzy je widzą. Użyj `RegionCtx` lub `ServerCtx` z `whole_world`. Tworzenie i zmiany wymagają `world_write` i wchodzą w życie z końcem kroku. Dla obiektu widocznego tylko dla jednego gracza użyj obiektu wirtualnego.
+
+`DisplayState.read` zwraca przekształcenie, oświetlenie i zawartość. Szerokość i wysokość encji wyświetlającej decydują o tym, kiedy klient pomija jej rysowanie. W encji interaktywnej zmieniają pole trafienia. `Interaction.read` zwraca też ostatni atak i ostatnie użycie, o ile je zapisano, każde z UUID gracza i numerem taktu gry.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayContent, DisplayEdit, DisplayState, InteractionEdit}
+import calcite.kit.{Text}
+
+pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiError {
+    let current = try DisplayState.read(ctx, panel)
+    let DisplayContent.Text(_, previous) = current.content else return
+    var style = previous.copy()
+    style.shadow = true
+    try DisplayEdit { text: some(Text.plain(name)), style: some(style) }.apply(ctx, panel, 0)
+    try InteractionEdit { response: some(true) }.apply(ctx, button)
+}
+```
+
+Ostatni argument `DisplayEdit.apply` wyznacza nowe opóźnienie rozpoczęcia interpolacji w taktach. Serwer wysyła je do obserwatorów i pomija przy zapisie. `teleport_duration` przyjmuje od 0 do 59 taktów. `Brightness` ustawia światło bloków i nieba, każde od 0 do 15. Scalanie może zachować ustawienie, ale nie może go usunąć. Edytor odrzuca ujemne wymiary i czasy trwania, przekształcenia z wartościami nieskończonymi lub NaN oraz kwaterniony obrotu o zerowej długości.
+
+Dla `ItemEdit` użyj `DisplayEdit.spawn` z `DisplayKind.Item(some(stack))`. Potem możesz zmienić `item_display` i zachować stos. Scalanie komponentów przedmiotu nie gwarantuje zastąpienia całego stosu. Aby wyświetlić blok, podaj ustalony stan `BlockData`.
+
 ## Polecenia dla mobów {#mob-orders}
 
 Wtyczka może powiedzieć mobowi, co ma zrobić, bez zastępowania jego sztucznej inteligencji. Funkcje `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` i `mob_attack` działają w zdarzeniach, zadaniach i poleceniach serwera dla dowolnego moba w regionie. Wymagają uprawnienia `providers` i hosta w wersji co najmniej 1.45. Ta wtyczka wysyła żelazne golemy za graczem, który zaatakował innego gracza:
