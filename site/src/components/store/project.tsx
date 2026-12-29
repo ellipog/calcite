@@ -266,12 +266,15 @@ function Capabilities({ entry }: { entry: Entry }) {
 		<section>
 			<h2>{d.page.capabilities}</h2>{' '}
 			<ul className="capabilities">
-				{listed.map((c) => (
-					<li key={c}>
-						{d.capabilities[c] ?? <code>{c}</code>}
-						{notes[CAPABILITIES[c]] && <small> {notes[CAPABILITIES[c]]}</small>}{' '}
-					</li>
-				))}
+				{listed.map((c) => {
+					const note = c === 'ore_settings' ? d.page.alwaysGrant : notes[CAPABILITIES[c]];
+					return (
+						<li key={c}>
+							{d.capabilities[c] ?? <code>{c}</code>}
+							{note && <small> {note}</small>}{' '}
+						</li>
+					);
+				})}
 			</ul>
 		</section>
 	);

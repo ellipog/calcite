@@ -7,7 +7,7 @@ description: Como funciona a API de plugins do Calcite, com a convenção de cha
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
-Versão 1.65, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). O projeto está em [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Versão 1.66, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). O projeto está em [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a tabela do host recebida em `calcite_v1_bind`; plugins WASM importam as mesmas funções do módulo `calcite_v1`. Os argumentos são valores simples de C e WASM: inteiros, valores de ponto flutuante, identificadores de 64 bits, um token de contexto e pares de ponteiro e comprimento na memória do próprio plugin.
 
@@ -45,7 +45,7 @@ A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a ta
 | [Comandos](command.md) | Árvores de comandos do Brigadier registradas no carregamento, respostas aos emissores e comandos do console. |
 | [Permissões](permission.md) | Nós de permissão com valores padrão por nível de operador e verificação de permissões. |
 | [Dados persistentes e de sessão](data.md) | Registros NBT mantidos pelo host por jogador, entidade, chunk, mundo ou instância global, salvos junto do mundo e no diário de resgate (D36). |
-| [Configuração](config.md) | O arquivo `config.toml` do plugin. |
+| [Configuração](config.md) | O `config.toml` do plugin e quatro configurações do servidor que exigem uma permissão separada. |
 | [Tarefas](task.md) | Tarefas agendadas e recorrentes que acompanham o dono entre regiões. |
 | [Mensagens](message.md) | Mensagens entre instâncias do mesmo plugin e para outros plugins, entregues na barreira em ordem fixa (D16, D50). |
 | [Serviços](service.md) | Serviços tipados que um plugin exporta e outros chamam, sejam eles nativos ou WASM. |
@@ -156,7 +156,7 @@ Um identificador é um `u64`: o índice do slot nos bits 0 a 31, sua geração n
 
 ## Capacidades {#capabilities}
 
-O plugin solicita capacidades em `plugin.toml`. Por padrão, recebe todas elas, exceto as que o operador lista em `deny` em `plugins/capabilities.toml`. Com `require-trusted-plugins=true`, as concedidas mediante solicitação não exigem mais nada. As demais exigem que o operador as conceda ali ou, para todas menos seis, que confie no plugin com `trusted-plugins` (D15, D2514).
+O plugin pede capacidades em `plugin.toml`. Por padrão recebe as que o administrador não negar em `plugins/capabilities.toml`, exceto `ore_settings`, que sempre exige uma concessão explícita nesse arquivo. Com `require-trusted-plugins=true`, as concedidas a pedido não exigem mais nada. Para as demais, conceda a capacidade nesse arquivo ou, se a capacidade permitir, inclua o plugin em `trusted-plugins` (D15, D2514).
 
 | Capacidade | Bit | Concedida mediante solicitação | Permite |
 | --- | --- | --- | --- |
@@ -194,6 +194,7 @@ O plugin solicita capacidades em `plugin.toml`. Por padrão, recebe todas elas, 
 | `data_folder` | 29 | não | Lê e grava a pasta que `data_folder` indica em `plugin.toml`, `plugins/<data_folder>/`, com chamadas que respondem na hora. Com `require-trusted-plugins=true`, precisa da autorização do operador ou de um plugin confiável. |
 | `web` | 32 | não | Repassar solicitações web de fora a um programa desta máquina que antes só ela alcançava. |
 | `reserved_loot` | 33 | não | Reserva baús e barris que ainda não foram abertos de acordo com a tabela de saque. No modo estrito, até plugins confiáveis precisam de autorização explícita. |
+| `ore_settings` | 34 | não | Altera quatro configurações de minérios em `calcite.properties` para a próxima inicialização. O proprietário deve autorizar isso explicitamente, mesmo para plugins confiáveis com `require-trusted-plugins=false`. |
 
 ### Importações por capacidade {#imports-by-capability}
 
@@ -230,6 +231,7 @@ Um `plugin.wasm` que importe uma destas funções de `calcite_v1` precisa solici
 | `live` | `live_event`, `live_block_get`, `live_blocks_read`, `live_block_set`, `live_block_break`, `live_block_update`, `live_signal`, `live_signal_set`, `live_tick_schedule`, `live_block_entity_read`, `live_block_entity_write`, `live_chunk_state`, `live_worlds`, `live_world`, `live_clip`, `live_collide`, `live_level_event`, `live_destroy_progress`, `live_sound`, `live_particles`, `live_game_event`, `live_explode`, `live_drops`, `live_loot`, `live_light`, `live_biome`, `live_survives`, `live_entities`, `live_entity`, `live_entity_by_uuid`, `live_entity_spawn`, `live_item_spawn`, `live_entity_remove`, `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_set`, `live_entity_read`, `live_entity_write`, `live_entity_kept`, `live_entity_keep`, `live_entity_client`, `live_entity_slot`, `live_entity_hurt`, `live_entity_ride`, `live_entity_riders`, `live_entity_stack`, `live_entity_stack_set`, `live_watchers`, `live_chunk_watchers`, `live_player`, `live_player_stack`, `live_player_stack_set`, `live_player_give`, `live_player_cooldown`, `live_player_grant`, `live_player_stat_add`, `live_player_using`, `live_menu_open`, `live_menu_slots`, `live_menu_slot`, `live_menu_number`, `live_menu_close`, `live_container`, `live_container_read`, `live_container_set`, `live_container_side`, `live_container_may`, `live_tag`, `live_resources`, `live_resource`, `live_item`, `live_burn_time`, `live_act`, `live_stack_encode`, `live_stack_decode`, `live_stack_json`, `live_may_build`, `live_craft`, `live_player_stacks`, `live_block_shape`, `live_block_entity_client`, `live_portal_exit`, `live_entity_effect`, `live_fluid_tick`, `live_scores`, `live_objective_add`, `live_score_set`, `live_player_stat_value`, `live_text_resolve`, `live_entity_level`, `live_entity_box`, `live_entity_seat`, `live_entity_held`, `live_entity_spawn_data`, `live_entity_numbered`, `live_entity_extra`, `live_entity_watch`, `live_block_projectile`, `live_entity_attacked`, `live_entity_event`, `live_tree`, `live_entity_through`, `live_dispense`, `live_entity_block_effects`, `live_may_build_as`, `live_block_boxes`, `live_may_use`, `live_entity_swing`, `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data`, `live_data_fix`, `live_block_placed`, `live_guarded`, `live_chunk_pause` |
 | `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename` |
 | `web` | `web_route`, `web_url` |
+| `ore_settings` | `ore_setting` |
 
 ## Exportações {#exports}
 

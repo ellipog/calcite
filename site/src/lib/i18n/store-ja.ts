@@ -98,6 +98,7 @@ export const STORE_JA: StoreDict = {
 		capabilities: '機能',
 		grant: '（require-trusted-plugins が有効な場合、信頼済みのプラグイン以外は許可が必要）',
 		ownerGrant: '（require-trusted-plugins が有効な場合は許可が必要）',
+		alwaysGrant: '（常にサーバー所有者の明示的な許可が必要）',
 	},
 	capabilities: {
 		events: 'ゲームのイベントに反応する',
@@ -134,6 +135,7 @@ export const STORE_JA: StoreDict = {
 		hold_tick: '一度に最大 5 秒サーバーを待たせることがある',
 		web: 'このマシンのプログラムのウェブページをサーバーのアドレスで公開する',
 		live: '自身のメモリを保持したまま動き、ワールド、エンティティ、プレイヤーを即座に読み取り、変更する',
+		ore_settings: '次回の起動時から適用されるサーバーの鉱石の非表示設定を変更する',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

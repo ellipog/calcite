@@ -113,6 +113,15 @@ X-ray クライアントは石を抜いて世界を描くので、サーバー�
 
 変更は次回の起動から反映され、サーバーは起動時に何がオンかを表示します。アンチ X-ray がオンの間は、`/mspt` にその処理時間の行が加わります。
 
+プラグインが `calcite.properties` で変更できるのはこの 4 項目だけです。プラグインが `plugin.toml` で `ore_settings` を要求し、所有者が `plugins/capabilities.toml` で明示的に付与する必要があります。`require-trusted-plugins=false` の場合も、信頼されたプラグインでも同じです。`oretools` をプラグインの ID に置き換えてください。
+
+```toml
+[plugins.oretools]
+grant = ["ore_settings"]
+```
+
+`deny` にも指定すると拒否が優先されます。権限の付与は再起動で反映されます。ログでプラグイン ID と変更前後の値、または書き込みエラーを確認してください。保存した変更は次回起動時に反映されます。既存の書き込み可能な UTF-8 の `calcite.properties` を使用してください。上限は 256 KiB です。変更対象のキーはそれぞれ 1 行で、1 回だけ定義します。
+
 ## シード解析 {#seed-cracking}
 
 ワールドのシードは、鉱石や構造物、戦利品がどこにあるかを決めます。シードを知っている人や、ゲームクライアントに見えるものからシードを割り出した人は、ワールド全体をオフラインで地図にし、ダイヤモンドや要塞、古代都市へまっすぐ向かえます。Calcite はオープンソースなので、シードからワールドをどう作るかも秘密ではありません。
@@ -216,7 +225,7 @@ WASM プラグインの導入方法は**どちらか一方**を選びます。zi
 
 代わりにプラグインの `plugin.wasm` を使うには、その ID を `wasm-plugins`（カンマ区切り）に追加します。ネイティブビルドがあっても、`trusted-plugins` になくても WASM で実行され、リストにあるのに `plugin.wasm` がないプラグインは読み込まれません。`wasm-plugins=*` は `plugin.wasm` を持つすべてのプラグインに同じことをします。持たないプラグインはこの設定がない場合と同じように読み込まれ、コンソールに一度だけ名前が出ます（「ネイティブで実行されます：wasm-plugins=* で使える WASM ビルドがありません」）。`*` と ID は併用でき、リストにあるのに `plugin.wasm` がない ID はその場合も拒否されます。
 
-WASM に強制したプラグインの権限は変わりません。`require-trusted-plugins=true` では、信頼済みのものはネイティブと同じく、要求した権限のうち `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`reserved_loot`、`mine_as_player` と `protect_mining` 以外をすべて受け取り、どれも WASM で動作します。その `data/` パックは読み込まれません。バンドル内の `data/` パックを読み込むのはネイティブプラグインだけだからです。また、動作が次の点で異なります。
+WASM に強制したプラグインの権限は変わりません。`require-trusted-plugins=true` では、信頼済みのものはネイティブと同じく、要求した権限のうち `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`reserved_loot`、`ore_settings`、`mine_as_player` と `protect_mining` 以外をすべて受け取り、どれも WASM で動作します。その `data/` パックは読み込まれません。バンドル内の `data/` パックを読み込むのはネイティブプラグインだけだからです。また、動作が次の点で異なります。
 
 - `usize` と `isize` は 64 ビットではなく 32 ビットです。
 - `plugin-heap-mb` は 1 回の呼び出しが使う量ではなく、インスタンスごとのメモリを制限します。このメモリは呼び出しをまたいで残り、縮むことはありません。呼び出しは 1 つのインスタンスを共有し、地形プラグインはワールド生成の段階用にさらに最大 16 個を持ちます。
@@ -235,7 +244,7 @@ Wasmtime はプラグインのマニフェストとは別の共有ライブラ�
 
 `plugin-terrain-tickets` は、すべてのプラグインの[地形リクエスト](../plugins/api/world.md#terrain_request)について、保留中と有効なチケットの合計数を制限します。既定値は 16 で、最小値は 1 です。各チケットはチャンクの読み込みが完了するまで最大 100 ティック待機します。読み込み完了後、`plugin-terrain-ready-ticks`（既定値 100、最小値 1）がチケットの保持期間を制御します。100 以下の値は残り時間の上限となり延長はされませんが、100 を超える値は読み込み済みのチャンクをそのティック数だけ保持します。短い有効期間はバックグラウンド生成に向きますが、プラグインがチャンクを読み取る前にアンロードされることがあります。どちらの設定も高くすると同時に生成または保持されるチャンクが増え、メモリ使用量やワールドのサイズが増えることがあります。
 
-デフォルト（`require-trusted-plugins=false`）では、`deny` に指定されない限り `plugin.toml` で宣言された既知の権限がそのまま付与され、昇格権限は起動ログに記録されます。`require-trusted-plugins=true` では昇格権限を `plugins/capabilities.toml` で付与します。権限の取り消しやプラグインごとの予算もここで設定できます（このファイルが存在するのに読み取りまたは解析できない場合、修正されるまでプラグインは読み込まれません）：
+デフォルト（`require-trusted-plugins=false`）では、`plugin.toml` に宣言された既知の権限のうち、`ore_settings` と `deny` に指定した権限を除くすべてが付与されます。付与された昇格権限は起動時にログに記録されます。`require-trusted-plugins=true` では昇格権限を `plugins/capabilities.toml` で付与します。権限の取り消しやプラグインごとの予算もここで設定できます（このファイルが存在するのに読み取りまたは解析できない場合、修正されるまでプラグインは読み込まれません）：
 
 ```toml
 [plugins.homes]
@@ -247,7 +256,7 @@ heap-mb = 512
 
 サービスをエクスポートするプラグインはほかのプラグインの呼び出しの中で実行され、どのプラグインからも呼び出せます。サービスへの各呼び出しは、サービスのティック予算と、呼び出し元の残りから 1 ms を引いたもののうち小さいほうの上限で止められ、呼び出し元が払うのは最大でもその分です。CPU 時間で上限を 2 ms (Windows の WebAssembly のサービスでは 18 ms) より多く過ぎて終わったサービスは、呼び出し元ではなくサービスの障害になります。実時間で上限の 4 倍 (最低でも 50 ms) を超えたサービスも同じです。この実時間 (サービス自身が呼び出したサービスの実時間も含みます) の上限は、呼び出し元自身の予算の 4 倍のうち残っている分 (それまでに呼び出したサービスの実時間も含めて数えます) を超えることはなく、上限を 2 ms 過ぎた時間を下回ることもありません。その残りがなくなった呼び出し元のサービス呼び出しは拒否されます。ただしティックはサービスが止まるまで待ちます。WebAssembly のサービスは上限を過ぎておよそ 1 ms 以内、システムのタイマーが 15.6 ms 刻みで進む Windows では 16 ms 以内に止められ、ネイティブのサービスは燃料が尽きたときに止められるため、燃料に対してコードの実行が遅いほど遅れて止まります。スリープするネイティブのサービスのように、上限をさらに過ぎて障害を起こすサービスは、そのたびにティックをより長く止めます。これはサービスの障害でそのプラグインが無効になるまで続き、既定値では 1 分に 5 回で無効になります。
 
-ビルド済みのネイティブライブラリは、開くだけで Calcite が検査する前にコードが実行されることがあります。一覧にないネイティブプラグインもサンドボックスなしで実行され、Calcite は警告を記録します。また、`require-trusted-plugins=false` で昇格権限が自動付与された場合も起動時に記録します。バイナリを信頼できる場合に限り、プラグイン ID を `trusted-plugins` に追加してください。厳格モード（`require-trusted-plugins=true`）では、一覧にないプラグインは基本 9 権限と `plugins/capabilities.toml` の明示的な許可のみを受け取り、信頼したプラグインは要求した権限のうち `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`reserved_loot`、`mine_as_player` と `protect_mining` 以外がすべて付与されます。これら 9 つは `plugins/capabilities.toml` で明示的に付与する必要があります。
+ビルド済みのネイティブライブラリは、開くだけで Calcite が検査する前にコードが実行されることがあります。一覧にないネイティブプラグインもサンドボックスなしで実行され、Calcite は警告を記録します。また、`require-trusted-plugins=false` で昇格権限が自動付与された場合も起動時に記録します。バイナリを信頼できる場合に限り、プラグイン ID を `trusted-plugins` に追加してください。厳格モード（`require-trusted-plugins=true`）では、一覧にないプラグインは基本 9 権限と `plugins/capabilities.toml` の明示的な許可のみを受け取り、信頼したプラグインは要求した権限のうち `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`reserved_loot`、`ore_settings`、`mine_as_player` と `protect_mining` 以外がすべて付与されます。これら 10 個は `plugins/capabilities.toml` で明示的に付与する必要があります。
 
 開発時はソースを信頼できるプラグインの ID だけを `trusted-source-plugins` にカンマ区切りで指定してください。`--safe-only` でのビルドが許可されますが、ホストの追加権限やビルド済みライブラリの読み込みは許可されません。サンドボックスではないので、補助モジュールからでもファイルへの書き込みやサーバーの終了が可能です。`unsafe`、`extern`、C（`[c]`）や追加の依存関係を使う場合は、代わりに `trusted-plugins` が必要です。
 

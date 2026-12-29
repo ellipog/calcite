@@ -3640,4 +3640,12 @@ int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_
     return t->live_chunk_pause(t->host, ctx, world, chunk_x, chunk_z, on);
 }
 
+int32_t calcite_v1_ore_setting(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 450u || (size_t)t->struct_size < offsetof(CalciteHostV1, ore_setting) + sizeof(t->ore_setting) || t->ore_setting == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->ore_setting(t->host, ctx, key_ptr, key_len, value_ptr, value_len);
+}
+
 #endif

@@ -120,6 +120,16 @@ The host reads the file when the plugin loads, and again when a [live reload](re
 | `config_read()` | The text of `config.toml` as of this tick. Region or global instance. | |
 | `config_write_default(toml)` | Writes `toml` as the config if there's no file yet, or adds the keys from it that the file lacks. The file is written when the load succeeds. `@config` calls it. Global instance, load phase only. | `bad_argument` if `toml` isn't TOML. `io_error` if the existing file can't be read. A file that can't be written is logged. `wrong_phase` after load. |
 
+## Server ore settings
+
+Request `commands` and `ore_settings` in `plugin.toml` (`api_version = "1.66"`) and ask the owner for the [explicit grant](../guide/configuration.md#anti-xray). Restrict the command to administrators. In a region, global or server command handler, use `try ctx.ore_setting("hide-ores", "true")`. Pass each key at most once per command.
+
+`hide-ores` and `hide-ores-raycast` take `true` or `false`. `hide-ores-decoys` takes `false`, `veins`, `true` (also `veins`) or `full`. `hide-ores-extra-blocks` takes up to 64 registered block IDs separated by commas, such as `vault,trial_spawner`. An empty string clears the list. Keep the list within 4096 bytes including namespaces.
+
+A successful call queues the change. If the handler succeeds without a failure reply, Calcite writes the changes together off the tick thread for the next start. Check the log for the old and new values or a write error.
+
+Duplicate keys and a pending write return `conflict`. Expect `bad_argument` for an invalid key or value, `not_found` for an unknown block and `wrong_phase` outside a command, including suggestions. Recording, replay, shutdown and disabled writes return `denied`. The writer refuses settings controlled by the environment and ambiguous entries in the file.
+
 ## The data folder
 
 A plugin that was a Java plugin has its files in `plugins/<Name>/`, and reads and writes them in the middle of its code. It can keep doing both. `data_folder` in `plugin.toml` names one folder in `plugins/`, and the calls below work in it and answer at once, `on_load` included:

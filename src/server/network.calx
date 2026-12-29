@@ -184,7 +184,7 @@ import world.effects.{INVISIBILITY}
 import world.entity_data.{GLOWING_FLAG}
 import plugin.text.{markup as rank_text}
 import plugin.commands.{Call as PluginCall, Merged, PlayerFinder, Resync, Source as CommandSender, read_suggestions}
-import plugin.abi_v1.{CALL_KIND_COMMAND, CALL_KIND_RPC, COMMAND_ANSWER_UNKNOWN}
+import plugin.abi_v1.{CALL_KIND_COMMAND, CALL_KIND_RPC, CAP_ORE_SETTINGS, COMMAND_ANSWER_UNKNOWN, STATUS_DENIED}
 import plugin.isolation.{Budget as PluginBudget, CLIENT_ADDRESS}
 import plugin.value_codec.{Codec, ComponentDef}
 import protocol.play.{RuleEntry, UPDATE_DISPLAY_NAME}
@@ -271,6 +271,8 @@ import server.sleep.{Slept}
 import server.i18n.{log_sleeping}
 import server.stall.{STALL_GAP_NS, STALL_NS, StallJob, TICKS_BEFORE, long_tick_line, write_stall}
 import server.written.{STOP_WAIT_NS, Writing, Written}
+import server.ore_settings.{OreJob, write_ores}
+import server.i18n.{ore_settings_failed}
 import server.i18n.{cmd_diag_already, cmd_diag_done, cmd_diag_failed, cmd_diag_late, cmd_diag_started, stall_kept, stall_not_kept}
 import server.profile_facts.{BuildFacts, Fact, RunFacts, fact_lines, is_on, live_settings, pack_facts, pool_facts, rule_facts, run_lines}
 import server.threads.{FlushSavers, here as thread_plan}
@@ -12268,6 +12270,8 @@ pub struct Network {
     diag: DiagAsk? = none
     diag_profile_owned: bool = false
     diag_runs: List<(Source, i32?, bool, Writing)> = List<(Source, i32?, bool, Writing)>()
+    // At most one command can be writing the next start's ore settings.
+    ore_run: (String, Writing)? = none
     // A long tick's snapshot being written, with how long the tick took, and when the last one was over,
     // on the caller's clock (CAL-2930).
     stall_run: (u64, Writing)? = none
@@ -14001,8 +14005,9 @@ impl Network {
 
     /// Whether a restart that was asked for may begin. While players configure again for a plugin's new
     /// registry entries it waits for them, as no other process can take them over partway.
+    /// Finish pending ore settings before the next process reads its configuration.
     pub fn restart_due(self) -> bool {
-        return self.hot.asked != none and not self.registry_join_gate
+        return self.hot.asked != none and not self.registry_join_gate and self.ore_run == none
     }
 
     /// The restart asked for, taken, once it's `restart_due`.
@@ -18304,7 +18309,7 @@ impl Network {
         if self.stopping() or self.stop_due or self.restart_in_progress() or self.link.replaying() or not self.console_lines.is_empty() {
             return false
         }
-        if not self.downloads.is_empty() or not self.fetches.is_empty() or not self.profile_uploads.is_empty() or not self.diag_runs.is_empty() or self.stall_run != none {
+        if not self.downloads.is_empty() or not self.fetches.is_empty() or not self.profile_uploads.is_empty() or not self.diag_runs.is_empty() or self.stall_run != none or self.ore_run != none {
             return false
         }
         // What the disk doesn't take is in memory alone, and a stop could lose it (CAL-2984).
@@ -21338,7 +21343,7 @@ impl Network {
         if not self.fetches.is_empty() or self.profiler.active or not self.profile_uploads.is_empty() {
             return false
         }
-        if self.diag != none or not self.diag_runs.is_empty() or self.stall_run != none {
+        if self.diag != none or not self.diag_runs.is_empty() or self.stall_run != none or self.ore_run != none {
             return false
         }
         if let d = self.driver.value {
@@ -41425,6 +41430,14 @@ impl Network {
         }
         let anchor = if session != 0 and not suggesting { self.grant_anchor(owner, call.plugin, session) } else { none }
         var grant: InventoryGrant? = none
+        var ore_settings = List<(String, String)>()
+        var ore_command: (u32, i32)? = none
+        if not suggesting and self.driver.value!.host.plugins[owner].granted & (1u64 << CAP_ORE_SETTINGS) != 0 {
+            let status = if self.taped() or self.dry != none or not self.access.may_write() or self.halted or self.stop_due or self.stop_queued() or self.restart_in_progress() {
+                STATUS_DENIED
+            } else if self.ore_run != none { STATUS_CONFLICT } else { STATUS_OK }
+            ore_command = some((u32.wrap(owner), status))
+        }
 
         var result: CommandResult? = none
         var pending = List<(usize, PlayerChange)>()
@@ -41443,6 +41456,7 @@ impl Network {
                 d.host.bindings.world_weather = some(weather.copy())
             }
             d.host.bindings.world_borders_read_only = suggesting
+            d.host.bindings.ore_command = ore_command
             d.host.bindings.levels = some(LentLevels.of(self.levels))
             d.host.bindings.owners = snapshot
             d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
@@ -41464,11 +41478,15 @@ impl Network {
             let out = d.host.call(owner, if suggesting { "command.suggest" } else { "command" }, scope, budget, CALL_KIND_COMMAND, call.handle, call.input, slot: if suggesting { SLOT_SUGGEST } else { SLOT_COMMAND }, tick_limited: not typed)
             d.host.client = 0
             d.host.bindings.grant_command = none
+            d.host.bindings.ore_command = none
             d.host.bindings.bans = none
             d.host.bindings.world_borders_read_only = false
             if out.fault == none and out.status != none and out.code() >= 0 {
                 result = some(CommandResult { replies: out.effects.replies.copy(), output: if suggesting { d.host.output(owner) } else { [] }, unknown: out.code() == i32.wrap(COMMAND_ANSWER_UNKNOWN) })
                 // A command can fail with a text reply even when its ABI call succeeded.
+                if not out.effects.ore_settings.is_empty() and out.code() != i32.wrap(COMMAND_ANSWER_UNKNOWN) and out.effects.replies.position(|reply| reply.1) == none {
+                    ore_settings = out.effects.ore_settings.copy()
+                }
                 if out.effects.grant != none and out.effects.replies.position(|reply| reply.1) == none {
                     if d.host.inventory_changes.position(|change| change.player == session) != none or
                         (out.effects.grant!.transaction and (out.code() == i32.wrap(COMMAND_ANSWER_UNKNOWN) or
@@ -41501,6 +41519,10 @@ impl Network {
         if let plan = grant {
             let original = anchor else return none
             if session != plan.player or not self.commit_grant(owner, call.plugin, original, plan) { return none }
+        }
+        if not ore_settings.is_empty() and result != none {
+            let job = OreJob { folder: self.access.server_folder(), plugin: call.plugin.copy(), locale: self.locale, entries: ore_settings }
+            self.ore_run = some((call.plugin.copy(), Writing.start(job, write_ores)))
         }
         return result
     }
@@ -138376,9 +138398,30 @@ impl Network {
         self.diag_profile_owned = false
     }
 
+    fn ore_write_in(mut self, stopping: bool) {
+        let (plugin, given) = self.ore_run.take() else return
+        var run = given
+        let done = if stopping {
+            run.wait(STOP_WAIT_NS) ?? Written { why: some(String("timed out while waiting for the write, check the file before starting again")) }
+        } else if let ready = run.try_take() {
+            ready
+        } else {
+            self.ore_run = some((plugin, run))
+            return
+        }
+        if let why = done.why {
+            let said = ore_settings_failed(Locale.En, plugin, why)
+            let shown = ore_settings_failed(self.locale, plugin, why)
+            self.logs.push(Entry.warn(said).calcite(Look.Words(shown)).diagnostic())
+        } else {
+            self.logs.extend(done.lines)
+        }
+    }
+
     // Makes `/diag`'s file once its profile has run, or was ended by hand, and tells whoever asked for
     // one that's written, between ticks.
     fn diags_in(mut self) {
+        if self.ore_run != none { self.ore_write_in(false) }
         if let ask = self.diag {
             if self.now >= ask.due or not self.diag_profile_owned { self.make_diag() }
         }
@@ -138436,6 +138479,7 @@ impl Network {
     // still profiles for, and waits for that, but not for long.
     fn end_diags(mut self) {
         let start = unsafe { Instant.now() }
+        self.ore_write_in(true)
         if let (took, run) = self.stall_run.take() {
             self.tell_stall(took, run.wait(STOP_WAIT_NS) ?? Written { why: some(String("it took too long to write")) })
         }

@@ -1,0 +1,251 @@
+/// An owner can grant a plugin's command the four settings for the next start.
+/// Exercise both plugin runtimes and the real writer, all in the fixture's own folder.
+module test.plugin_ore_settings
+
+import chat.component.{Component}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_DENIED, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND}
+import protocol.play.{ClientboundCommandSuggestions, ServerboundCommandSuggestion}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import server.access.{Access}
+import server.commands.{RestartAsk}
+import server.link.{Link}
+import server.log.{Entry}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import std.time.{Instant}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes, plugin_host}
+
+const CODE: str = #"
+import calcite.{AbiError, CALL_KIND_COMMAND, CAP_ORE_SETTINGS, GlobalCtx, STATUS_WRONG_PHASE}
+import calcite.attrs.{plugin}
+import calcite.kit.{CommandInput, Part, Text, arg_spec, arg_text, command_spec, reply, suggest}
+import std.nbt.{Tag}
+
+@plugin(id: "prospector", api: "1.66")
+pub struct Prospector {
+    options: Options
+}
+
+pub struct Options {}
+
+fn status(ctx: GlobalCtx, key: String, value: String) -> i32 {
+    return match ctx.ore_setting(key, value) { ok => 0, err(e) => e.code }
+}
+
+impl Part for Options {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        if try ctx.has_capability(CAP_ORE_SETTINGS) {
+            assert(status(ctx, "hide-ores", "true") == STATUS_WRONG_PHASE)
+        }
+        let word = arg_spec("action", "word", LinkedMap<String, Tag>(), true)
+        _ = try ctx.command_register(command_spec(["ores"], [word], -1, "", "global"))
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        _ = target
+        if kind != CALL_KIND_COMMAND { return none }
+        let cmd = CommandInput.read(data)!
+        if cmd.command != "ores" { return none }
+        let ctx = GlobalCtx { token: token }
+        if cmd.suggest != none {
+            let code = status(ctx, "hide-ores", "true")
+            suggest(ctx, [if code == STATUS_WRONG_PHASE { String("blocked") } else { "bad{code}" }])!
+            return some(0)
+        }
+        let action = arg_text(cmd, "action")!!
+        let code = match action {
+            "key" => status(ctx, "chunk-workers", "2"),
+            "flag" => status(ctx, "hide-ores", "yes"),
+            "line" => status(ctx, "hide-ores-extra-blocks", "vault\nchunk-workers=2"),
+            "block" => status(ctx, "hide-ores-extra-blocks", "vault,minecraft:nonexistent_ore"),
+            _ => status(ctx, "hide-ores", "true"),
+        }
+        if code != 0 {
+            reply(ctx, Text.plain("status {code}"), false)!
+        } else if action == "duplicate" {
+            let again = status(ctx, "hide-ores", "false")
+            reply(ctx, Text.plain("duplicate {again}"), true)!
+        } else if action == "abort" {
+            return some(-1)
+        } else {
+            if action == "all" {
+                ctx.ore_setting("hide-ores-raycast", "true")!
+                ctx.ore_setting("hide-ores-decoys", "true")!
+                ctx.ore_setting("hide-ores-extra-blocks", "vault, minecraft:trial_spawner")!
+            }
+            reply(ctx, Text.plain("queued"), false)!
+        }
+        return some(0)
+    }
+}
+"#
+
+const BEFORE: str = "# Keep this comment\r\nchunk-workers=4\r\nhide-ores=false\r\n"
+const AFTER: str = "# Keep this comment\r\nchunk-workers=4\r\nhide-ores=true\r\nhide-ores-raycast=true\r\nhide-ores-decoys=veins\r\nhide-ores-extra-blocks=minecraft:vault,minecraft:trial_spawner\r\n"
+
+fn folder(rig: mut Rig, dir: String, write: bool) {
+    var lines = List<Entry>()
+    var access = Access.load(dir, false, mut lines)
+    if write { access.writes_back() }
+    rig.server.set_access(access)
+}
+
+fn expect(rig: mut Rig, action: str, wanted: String) {
+    let got = answer(mut rig, "prospector:ores {action}")
+    assert(got == wanted, "ores {action} expected {wanted}, got {got}")
+}
+
+fn suggestion(rig: mut Rig) {
+    let at = rig.join("Sam")
+    rig.clients[at].command_packets = some([])
+    rig.send(at, packet(ServerboundCommandSuggestion { request: 7, command: "/prospector:ores b" }, State.Play))
+    rig.tick_n(2)
+    let packets = rig.clients[at].command_packets.take() ?? List<(String, List<u8>)>()
+    for (name, body) in packets {
+        if name != "command_suggestions" { continue }
+        var r = Reader.new(body.copy())
+        let got = ClientboundCommandSuggestions.read(mut r)!
+        if got.request != 7 { continue }
+        assert(got.suggestions.map(|s| s.text.copy()) == [String("blocked")])
+        return
+    }
+    panic("no answer to the suggestion")
+}
+
+fn wait_for(rig: mut Rig, prefix: str, count: usize) -> List<String> {
+    let start = unsafe { Instant.now() }
+    var found = List<String>()
+    while found.len() < count {
+        rig.tick()
+        for e in rig.server.take_logs() {
+            if e.message.starts_with(prefix) { found.push(e.message.copy()) }
+        }
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "waiting for {prefix}: {found}")
+        if found.len() < count { rig.wait_step() }
+    }
+    assert(found.len() == count, "{found}")
+    return found
+}
+
+fn exercise(dir: String, runtime: String, mode: String) {
+    let path = join(dir.copy(), "calcite.properties")
+    write_text(path.copy(), BEFORE)!
+    let v = load_vanilla_data()
+    var host = plugin_host(dir, ["prospector"], wasm: runtime == "wasm")
+    assert(host.plugins.len() == 1 and host.plugins[0].runtime == runtime)
+    host.bind_registries(v.registries.copy())
+    let net = Net.new()!
+    let link = if mode == "record" { Link.record(net) } else { Link.live(net) }
+    var server = open_server_on(v, link, join(dir.copy(), "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    folder(mut rig, dir, mode != "reject")
+    if mode == "missing" or mode == "record" {
+        let code = if mode == "record" { STATUS_DENIED } else { STATUS_MISSING_CAPABILITY }
+        expect(mut rig, "all", "status {code}")
+        stopped(mut rig)
+        assert(read_text(path)!! == BEFORE)
+        return
+    }
+    if mode == "overridden" {
+        expect(mut rig, "all", "queued")
+        _ = wait_for(mut rig, "Could not save ore settings for plugin prospector", 1)
+        stopped(mut rig)
+        assert(read_text(path)!! == BEFORE)
+        return
+    }
+    if mode == "stop" {
+        rig.server.command("stop")
+        rig.server.command("prospector:ores all")
+        rig.tick()
+        stopped(mut rig)
+        assert(read_text(path)!! == BEFORE)
+        return
+    }
+    if mode == "reject" {
+        expect(mut rig, "all", "status {STATUS_DENIED}")
+        folder(mut rig, dir, true)
+        suggestion(mut rig)
+        for action in ["key", "line", "flag"] { expect(mut rig, action, "status {STATUS_BAD_ARGUMENT}") }
+        expect(mut rig, "block", "status {STATUS_NOT_FOUND}")
+        expect(mut rig, "duplicate", "duplicate {STATUS_CONFLICT}")
+        expect(mut rig, "abort", Component.translatable("command.failed", []).get_string(v.lang.value))
+        // Shutdown drains any queued save. A single tick could miss a late write.
+        stopped(mut rig)
+        assert(read_text(path)!! == BEFORE)
+        return
+    }
+
+    // A failure on disk must leave all keys alone, then let a later command try again.
+    let broken = "{BEFORE}hide-ores-decoys=veins\r\nhide-ores-decoys=full\r\n"
+    write_text(path.copy(), broken.copy())!
+    expect(mut rig, "all", "queued")
+    _ = wait_for(mut rig, "Could not save ore settings for plugin prospector", 1)
+    assert(read_text(path.copy())!! == broken)
+    write_text(path.copy(), BEFORE)!
+    expect(mut rig, "all", "queued")
+    expect(mut rig, "all", "status {STATUS_CONFLICT}")
+    rig.server.ask_restart(RestartAsk.Here)
+    assert(not rig.server.restart_due())
+    expect(mut rig, "all", "status {STATUS_DENIED}")
+    let changed = wait_for(mut rig, "Plugin prospector changed ", 4)
+    assert(rig.server.restart_due() and rig.server.take_restart() != none)
+    for (key, old, new) in [
+        ("hide-ores", "false", "true"),
+        ("hide-ores-raycast", "false", "true"),
+        ("hide-ores-decoys", "false", "veins"),
+        ("hide-ores-extra-blocks", "", "minecraft:vault,minecraft:trial_spawner"),
+    ] {
+        assert(changed.contains("Plugin prospector changed {key} from {old} to {new} for the next start"), "{changed}")
+    }
+    assert(read_text(path.copy())!! == AFTER)
+    expect(mut rig, "all", "queued")
+    stopped(mut rig)
+    assert(read_text(path)!! == AFTER)
+    assert(not rig.server.take_logs().any(|e| e.message.starts_with("Plugin prospector changed ") or e.message.starts_with("Could not save ore settings")))
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_ORE_SETTINGS_DIR") {
+        exercise(dir, variable("CALCITE_ORE_SETTINGS_RUNTIME")!, variable("CALCITE_ORE_SETTINGS_MODE")!)
+        return
+    }
+    let prebuilt = variable("CALCITE_ORE_SETTINGS_FIXTURES")
+    let publish = "CALCITE_BUILD_ORE_SETTINGS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["prospector"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), "prospector", String(CODE), #""commands", "ore_settings""#, runtime == "wasm", "1.66"))
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            // Separate processes let Windows release the native library between loads.
+            for mode in ["missing", "record", "reject", "overridden", "stop", "grant"] {
+                if mode != "missing" {
+                    write_text(join(plugins.copy(), "capabilities.toml"), "[plugins.prospector]\ngrant = [\"ore_settings\"]\n")!
+                }
+                var child = Command.new(current_exe()).arg("plugin_ore_settings").env("CALCITE_ORE_SETTINGS_DIR", dir.copy()).env("CALCITE_ORE_SETTINGS_RUNTIME", String(runtime)).env("CALCITE_ORE_SETTINGS_MODE", String(mode))
+                for key in ["HIDE_ORES", "HIDE_ORES_RAYCAST", "HIDE_ORES_DECOYS", "HIDE_ORES_EXTRA_BLOCKS"] {
+                    child = child.env_remove("CALCITE_PROPERTY_{key}")
+                }
+                if mode == "overridden" { child = child.env("CALCITE_PROPERTY_HIDE_ORES_DECOYS", "full") }
+                let result = child.output()!
+                assert(result.status.success(), "{runtime} {mode}: {result.text()}{result.error_text()}")
+            }
+            println("{runtime} ore settings")
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

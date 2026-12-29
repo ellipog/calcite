@@ -120,6 +120,16 @@ O host lê o arquivo quando o plugin carrega, e de novo quando um [recarregament
 | `config_read()` | O texto de `config.toml` como está neste tick. Região ou instância global. | |
 | `config_write_default(toml)` | Grava `toml` como a configuração se ainda não houver arquivo, ou acrescenta as chaves dele que faltam no arquivo. O arquivo é gravado quando o carregamento dá certo. `@config` a chama. Instância global, só na fase de carregamento. | `bad_argument` se `toml` não for TOML. `io_error` se o arquivo existente não puder ser lido. Um arquivo que não pode ser gravado é registrado no log. `wrong_phase` depois do carregamento. |
 
+## Configurações de minérios do servidor {#server-ore-settings}
+
+Peça `commands` e `ore_settings` em `plugin.toml` (`api_version = "1.66"`) e solicite ao proprietário a [permissão explícita](../guide/configuration.md#anti-xray). Restrinja o comando aos administradores. No manipulador de um comando de região, global ou de servidor, use `try ctx.ore_setting("hide-ores", "true")`. Passe cada chave no máximo uma vez por comando.
+
+`hide-ores` e `hide-ores-raycast` aceitam `true` ou `false`. `hide-ores-decoys` aceita `false`, `veins`, `true` (equivale a `veins`) ou `full`. `hide-ores-extra-blocks` aceita até 64 IDs de blocos registrados separados por vírgulas, como `vault,trial_spawner`. Uma string vazia limpa a lista. O limite é de 4096 bytes incluindo os namespaces.
+
+A chamada bem-sucedida coloca a mudança na fila. Se o manipulador terminar com sucesso e não responder com erro, o Calcite grava as mudanças em conjunto fora da thread do tick para a próxima inicialização. Confira no log os valores anteriores e novos ou um erro de gravação.
+
+Uma chave repetida ou uma gravação pendente resulta em `conflict`. Uma chave ou valor inválido retorna `bad_argument`, um bloco desconhecido retorna `not_found` e uma chamada fora de um comando, inclusive durante o preenchimento automático, retorna `wrong_phase`. Durante a gravação, a reprodução ou o desligamento, ou se a escrita estiver desativada, a chamada retorna `denied`. O servidor recusa opções controladas pelo ambiente e entradas ambíguas no arquivo.
+
 ## A pasta de dados {#the-data-folder}
 
 Um plugin que era um plugin Java tem seus arquivos em `plugins/<Name>/`, e os lê e grava no meio do código. Ele pode continuar fazendo as duas coisas. `data_folder`, em `plugin.toml`, indica uma pasta em `plugins/`, e as chamadas abaixo trabalham nela e respondem na hora, inclusive em `on_load`:

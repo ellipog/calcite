@@ -120,6 +120,16 @@ Der Host liest die Datei beim Laden des Plugins und erneut, wenn er [im laufende
 | `config_read()` | Gibt den Text von `config.toml` für den aktuellen Tick zurück. In Regionen und in der globalen Instanz verfügbar. | |
 | `config_write_default(toml)` | Legt die Konfigurationsdatei mit dem Inhalt von `toml` an oder ergänzt darin fehlende Schlüssel. Der Host schreibt die Datei, sobald das Plugin erfolgreich geladen wurde. `@config` ruft diese Funktion auf. Nur in der globalen Instanz während der Ladephase verfügbar. | `bad_argument`, wenn `toml` kein gültiges TOML ist. `io_error`, wenn sich die vorhandene Datei nicht lesen lässt. Schreibfehler protokolliert der Host. `wrong_phase` nach der Ladephase. |
 
+## Erzeinstellungen des Servers {#server-ore-settings}
+
+Fordere `commands` und `ore_settings` in `plugin.toml` (`api_version = "1.66"`) an und bitte den Betreiber um die [ausdrückliche Freigabe](../guide/configuration.md#anti-xray). Beschränke den Befehl auf Administratoren. Verwende `try ctx.ore_setting("hide-ores", "true")` im Befehlshandler einer Region, der globalen Instanz oder des Servers. Übergib jeden Schlüssel höchstens einmal pro Befehl.
+
+`hide-ores` und `hide-ores-raycast` akzeptieren `true` oder `false`. Für `hide-ores-decoys` sind `false`, `veins`, `true` (wie `veins`) oder `full` zulässig. `hide-ores-extra-blocks` akzeptiert bis zu 64 registrierte Block-IDs mit Komma als Trennzeichen, etwa `vault,trial_spawner`. Eine leere Zeichenfolge leert die Liste. Sie darf mit Namensräumen höchstens 4096 Byte lang sein.
+
+Ein erfolgreicher Aufruf merkt die Änderung vor. Endet der Handler erfolgreich und ohne Fehlermeldung an den Absender, speichert Calcite die Änderungen gemeinsam außerhalb des Tick-Threads für den nächsten Start. Das Log zeigt die alten und neuen Werte oder einen Schreibfehler.
+
+Doppelte Schlüssel und ausstehende Schreibvorgänge führen zu `conflict`. Bei ungültigem Schlüssel oder Wert erhältst du `bad_argument`, bei einem unbekannten Block `not_found` und außerhalb eines Befehls, auch bei Befehlsvorschlägen, `wrong_phase`. Bei Aufnahme, Wiedergabe, beim Herunterfahren und bei gesperrtem Schreibzugriff erhältst du `denied`. Der Server lehnt Einstellungen aus Umgebungsvariablen und mehrdeutige Dateieinträge ab.
+
 ## Der Datenordner {#the-data-folder}
 
 Wenn du ein Java-Plugin portierst, kannst du seine Dateien in `plugins/<Name>/` belassen und im Code weiterhin synchron lesen und schreiben. Mit `data_folder` in `plugin.toml` gibst du einen Ordner unter `plugins/` an. Die folgenden Aufrufe arbeiten in diesem Ordner und liefern ihr Ergebnis sofort, auch in `on_load`.
