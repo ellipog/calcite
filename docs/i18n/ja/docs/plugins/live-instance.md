@@ -332,9 +332,11 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_entity_spawn`、`live_item_spawn`、`live_entity_remove` | エンティティを加える、スタックを落とす、エンティティを取り除く。 |
 | `live_entity_place`、`live_entity_move`、`live_entity_motion`、`live_entity_level` | ある場所に置く、ブロックが許すところまで動かす、速度を設定する、別のワールドに移す。 |
 | `live_entity_set` | `LIVE_FIELD_*` の数値を 1 つ設定します。ハート半分単位の体力、ティック単位の炎、ブロック単位の落下距離など。 |
+| `live_entity_get` | `LIVE_FIELD_*` の数値を 1 つ読み取ります。現在読み取れるのは、釣り針が持ち主から離れられる距離 `LIVE_FIELD_FISHING_MAX_DISTANCE` だけです。ほかの多くは `live_entity` と `live_entity_read` で得られます。 |
 | `live_entity_read`、`live_entity_write` | 保存データを、`/data` と同じように読み取り、マージします。ほかの関数より遅くなります。 |
 | `live_entity_kept`、`live_entity_keep` | どのエンティティにも持たせられる、プラグイン自身のデータ。エンティティと一緒に保存されます。 |
 | `live_entity_hurt`、`live_entity_attacked`、`live_entity_effect`、`live_entity_event`、`live_entity_swing` | ダメージを与える、攻撃の後に起きることをする、効果を与える・取り除く、イベントをクライアントに送る、腕を振らせる。 |
+| `live_entity_hurt_animation` | ダメージを与えずに被弾の演出をすぐに表示します。引数は `entity_hurt_animation` と同じです。 |
 | `live_entity_ride`、`live_entity_riders`、`live_entity_seat`、`live_entity_held` | 乗ること、乗っているもの、乗り手が座る位置。 |
 | `live_entity_stack`、`live_entity_stack_set` | 手に持つもの、身に着けているもの、またはそれ自体のスタック。`LIVE_SLOT_*` で指定します。 |
 | `live_entity_slot`、`live_entity_client`、`live_entity_spawn_data`、`live_entity_extra` | クライアントに伝えること：同期される値、見え始めたときのデータ、MOD 独自のスポーンパケット、プラグインのものではないエンティティの同期値。 |
@@ -400,6 +402,23 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 ほかのプラグインのライブインスタンスがこのプラグインのリソースストレージを使えるようにするには、ブロックの定義に `storage: 1b` を書き、インスタンスが `storage_read` と `storage_move` の 2 つの呼び出しに応答します。Fabric の Transfer API が `Storage<T>` を読み、出し入れするのと同じ形です。種類は `StorageKind` で、アイテム、液体、エネルギーのいずれかです。バリアントはリソースがないときは空で、エネルギーでは常に空です。それ以外はリソースのランタイム ID（リトルエンディアンの `u32`）で、コンポーネントがあれば名前のないバイナリ NBT の compound が続きます。ビューは、バリアントの長さ（リトルエンディアンの `u32`）、バリアント、量と容量（リトルエンディアンの `i64`）です。量はアイテムの個数、液体の droplet 数（バケツ 1 杯は 81000）、またはエネルギー単位です。`storage_read` は、その面にその種類のストレージがなければ何も返さず、あればバイト 1 に続けて、その面から届く各ビューを、前に長さ（リトルエンディアンの `u32`）を付けて返します。`storage_move` は種類、移動する量の上限、`take`、`simulate`、バリアントを受け取り、移動した量、または移動するはずの量をリトルエンディアンの `i64` で返します。`simulate` のときは何も変更しません。`storage` のないブロックは `not_found` になり、呼び出されません。キーの順序は決まっていないため、コンポーネントはバイト列ではなく NBT として比べてください。コンポーネントがなければ compound は付かず、空の compound は無効です。
 
 ほかのプラグインのライブインスタンスは、`live_storage_read` と `live_storage_move` でこのストレージを使います。面を指定しない場合は 6 とし、`StorageKind` を渡します。保護されたブロックで実際に移動しようとすると（`simulate` が false）、オーナーを呼び出す前に `conflict` を返します。読み取りとシミュレーションでは返しません。応答の途中で 3 つ目のプラグインのストレージを調べることはできず、`not_found` になります。プラグイン自身のストレージも同じです。`not_found` は、ほかのプラグインのストレージに使えるティック内の時間を使い切ったことを示す場合もあるので、後のティックで再試行してください。オーナーは先に確認し、最後に書き込んでください。オーナーが移動してから失敗することがあり、取り消すトランザクションもないため、`live_storage_move` の `not_found` を、何も移動していない証拠にはできません。別のプラグインのストレージに到達できるのはプラグイン API 1.69 からです。古いサーバーに対応する呼び出し側は、先に `abi_version()` が少なくとも `0x10045`（1.69）であることを確認してください。
+
+ほかのプラグインのストレージを使うプラグインは、バイト列の代わりに `calcite.transfer` を使えます。`ItemStorage`、`FluidStorage`、`EnergyStorage` はブロックと面を指定し、`views`、`insert`、`extract` は型のある値を扱います。コンポーネントの順序は決まっていないので、バリアントは `same` で比べてください。液体をあるタンクから別のタンクへ移すには、先に両方をシミュレートします。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.transfer.{FluidStorage, FluidVariant}
+
+fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVariant, most: i64) -> i64 ! AbiError {
+    let ready = try tank.extract(ctx, fluid, most, true)
+    let fits = try into.insert(ctx, fluid, ready, true)
+    if fits == 0 { return 0 }
+    let taken = try tank.extract(ctx, fluid, fits, false)
+    return try into.insert(ctx, fluid, taken, false)
+}
+```
+
+最後の `insert` で入った量が取り出した量より少ない場合や、失敗した場合は、残りを戻すか保持するのはプラグインの役目です。
 
 ## メニュー {#menus}
 
@@ -477,6 +496,10 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 | `live_data_fix` | 古いバージョンのゲームの構造物、テキスト、ブロックステート、スタックを、このバージョンのものにします。 |
 
 必要なものは `start` で読み取り、`reload` で読み直してください。毎ティック読み取らないでください。最初の 2 つは、独自の機械のレシピのように、バニラが使わないプラグイン自身のファイルも読み取れます。存在しない名前は `not_found` になります。それをログに残すだけで見ないままにしやすいので、コードが使うタグ、音、進捗をすべて調べるテストを用意してください。
+
+`calcite.pack_entries` の `pack_files(ctx, "recipe")` は、サブフォルダーも含め、選択されたファイルを ID 順に 1 回ずつ列挙します。`probe:recipe/turning/cog.json` のような完全な ID を `ctx.live_resource` に渡すと、優先順位が最も高いファイルを読み取れます。
+
+`pack_keys(ctx, "recipe")` はファイルの内容を読み込まず、有効な JSON エントリーのキーを同じ順序で列挙します。先ほどの例では `probe:turning/cog` です。`pack_keys(ctx, "recipe/turning")` なら `probe:cog` になるため、`pack_value(ctx, "recipe/turning", "probe:cog")` で読み取れます。拡張子は末尾の `.json` だけを取り除きます。空のフォルダーでは空のリストが返ります。
 
 ### 動物のバリエーション {#animal-variants}
 

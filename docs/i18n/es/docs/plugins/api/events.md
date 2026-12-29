@@ -1287,6 +1287,7 @@ Este evento se dispara antes de que un jugador lance una flecha, un cohete con b
 | `item` | `str` | no | El ID de registro del objeto que sirve de proyectil o de la pila de la que se creó, como `minecraft:arrow`. Se omite para los anzuelos. Opcional. |
 | `pos` | `vec3` | no | La posición de lanzamiento, en bloques. |
 | `velocity` | `vec3` | sí | La velocidad inicial, en bloques por tick. Cada componente modificado debe ser finito y estar entre -10 y 10, ambos incluidos. |
+| `fishing_max_distance` | `f64` | sí | Solo al lanzar la caña. Lo más lejos que puede estar el anzuelo de su dueño, en bloques, 32 al principio. Un handler puede ponerlo a más de 0 y hasta 512, y no puede borrarlo. Opcional. |
 
 ## recipe_book_place
 
@@ -1567,13 +1568,41 @@ Define cómo se fusionan y recogen los orbes de experiencia en todos los mundos 
 | `pickup_limit` | `i32` | sí | Cuántos orbes recoge un jugador a la vez, de 1 a 1024. Por defecto, 1. Con una espera de 0 pueden ser de varias pilas. Si no, solo de la primera. |
 | `pickup_delay` | `i32` | sí | Ticks hasta la próxima recogida, de 0 a 20. Por defecto son 2. |
 
+## player_client_tick_end
+
+El servidor procesa un paquete `client_tick_end` antes de restablecer los indicadores de movimiento del jugador. El cliente puede enviar varios en un tick del servidor o ninguno.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 99 | 1.76 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+
+## player_sign_command
+
+Se dispara antes de cada comando de la cara pulsada de un cartel con comandos habilitados. Al cancelar se omiten el comando y el resto de las acciones de ese clic. Solo un plugin con `console` puede cambiar el comando.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 100 | 1.76 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador que hizo clic en el cartel. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo del cartel. |
+| `pos` | `block_pos` | no | La posición del bloque del cartel. |
+| `front` | `bool` | no | Verdadero para el anverso del cartel y falso para el reverso. |
+| `command` | `str` | sí | El comando sin la primera `/` inicial, si la hay. |
+
 ## player_natural_spawning
 
 Se llama una vez por jugador que no sea espectador en cada tick activo del mundo con la aparición natural habilitada y lista, antes de comprobar los límites. Cancelar excluye la contribución de ese jugador durante ese tick. Otro jugador puede seguir permitiendo el mismo chunk.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 99 | 1.76 | region | sí | `core` |
+| 101 | 1.82 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |

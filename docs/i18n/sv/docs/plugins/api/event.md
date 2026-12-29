@@ -30,7 +30,7 @@ Resultat: [`handle:subscription`](README.md#handles). Prenumerationen.
 
 ## event_cancel
 
-Avbryter den aktuella händelsen eller häver avbrottet. En avbruten händelse förblir avbruten om inte en senare hanterare häver det. Returnerar `denied` i en hanterare för `observe`, eller där händelsen inte kan avbrytas, som en `block_break` som inte kan avbrytas. Det en hanterare gör genomförs när den returnerar, oavsett om händelsen till slut avbryts eller inte. Ett veto i `player_break_check` eller `block_break_check` kan inte återkallas, och att försöka returnerar `denied`.
+Avbryter den aktuella händelsen eller häver avbrottet. En avbruten händelse förblir avbruten om inte en senare hanterare häver det. Returnerar `denied` i en hanterare för `observe`, eller där händelsen inte kan avbrytas, som en `block_break` som inte kan avbrytas. Det en hanterare gör genomförs när den returnerar, oavsett om händelsen till slut avbryts eller inte. Ett veto i `player_break_check`, `block_break_check` eller `player_sign_command` kan inte återkallas, och att försöka returnerar `denied`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

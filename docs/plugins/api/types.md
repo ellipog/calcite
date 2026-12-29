@@ -980,6 +980,7 @@ A number of an entity's that `live_entity_set` sets. One that says whether somet
 | `heavy` | 79 | Whether a player under water counts as not under it, `isUnderWater`, so that they walk there and don't start to swim. Their breath and how fast they dig don't go by it. It isn't saved. |
 | `damage_cooldown` | 80 | For how many more ticks a living entity takes only the damage past what last hurt it, `damageCooldownTime`: it counts while it's over 10. |
 | `needs_sync` | 81 | Whether its place and motion are sent at its next update, `needsSync`, though it may not be due one. |
+| `fishing_max_distance` | 82 | How far this fishing hook may be from its owner, in blocks, above 0 and up to 512. It starts at 32. The next tick or reel checks the new limit. |
 
 ### LiveSlot
 
@@ -1860,3 +1861,12 @@ What `data_folder_stat` found. 24 bytes, aligned to 8.
 | `modified` | `i64` | 8 | When it was last changed, in milliseconds since 1970. |
 | `kind` | `u32` | 16 | A `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Zero. |
+
+### GameEventInfo
+
+How the server notifies listeners of a built-in game event. 8 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `range` | `i32` | 0 | The radius in blocks used to find sections with listeners. Each listener also checks its own range. |
+| `frequency` | `i32` | 4 | The vibration frequency, 1 through 15, or 0 for an event with no vibration frequency. |

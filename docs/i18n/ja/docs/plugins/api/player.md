@@ -1402,3 +1402,41 @@ int32_t calcite_v1_player_resend_post_effects(uint64_t ctx, uint64_t player);
 | `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
 
 成功時は 0 を返します。
+
+## player_chunk_sent
+
+プレイヤーのワールドでチャンクが送信済みかを確認します。チャンクは読み込みません。退出したプレイヤーや、死亡してどのワールドにもいないプレイヤーには `stale_handle`、別のリージョンのプレイヤーには `out_of_region`、クライアントの再設定中やワールドの移動中は `wrong_phase`、記録や再生中に表示が非公開の間は `not_found`、接続を参照できない呼び出しでは `unsupported` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 463 | 1.77 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_chunk_sent(uint64_t ctx, uint64_t player, int32_t chunk_x, int32_t chunk_z, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `chunk_x` | `i32` | チャンクの X。 |
+| `chunk_z` | `i32` | チャンクの Z。 |
+
+結果: `bool`. サーバーが送信し、送信済みとして保持している間は真です。受信の確認にはなりません。
+
+## player_sent_chunks
+
+サーバーがプレイヤーに送信し、送信済みとして保持しているチャンクをコピーします。プレイヤーにアクセスできる呼び出しで使います。退出したプレイヤーや、死亡してどのワールドにもいないプレイヤーには `stale_handle`、別のリージョンのプレイヤーには `out_of_region`、クライアントの再設定中やワールドの移動中は `wrong_phase`、記録や再生中に表示が非公開の間は `not_found`、接続を参照できない呼び出しでは `unsupported` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 464 | 1.77 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+
+結果: `bytes`. 値はすべてリトルエンディアンです。ヘッダーのサイズが `u32`（現在は 32）、描画距離が `i32`、ワールドハンドルが `u64`、続いて中心 X、中心 Z、幅が `i32`、その後に 0 が 4 バイトです。ヘッダーの後はチャンクごとに 1 ビットで、各バイトの最下位ビットから並び、8 バイト単位に揃えます。X ごとの行で、行の中は Z の順です。どちらも、中心から幅の半分（切り捨て）を引いた位置から始まります。立っているビットが送信済みのチャンクです。幅 0 は表示範囲がまだないことを示します。後のバージョンでヘッダーが長くなることがあるため、示されたバイト数だけ飛ばしてください。`SentChunks.read` で読み取れます。

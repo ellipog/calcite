@@ -87,6 +87,12 @@ These calls work only in the global instance while the plugin loads. `recipe_reg
 
 `id_resolve` finds custom entries by name, as it finds vanilla ones.
 
+## Game events
+
+In any scope, use `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` to get a step's handle. Pass it to `ctx.game_event_info` to read its `range` of 16 blocks and its `frequency` of 1. Reading these values needs no extra capability. To send the event, a live plugin can call `live_game_event`.
+
+The range tells the server which chunk sections to search. Each listener also checks its own distance. Use `id_in_tag` to check the current data pack tags. A frequency of 0 means the event has no vibration frequency. A plugin's own event returns `unsupported`.
+
 ## What can be registered
 
 | Registry | Definition keys |
@@ -109,7 +115,7 @@ Keys an entry doesn't have take their defaults, and keys the host doesn't know a
 
 A block whose definition has `container` is also reachable by another plugin's live instance only when the definition has `container_shared: 1b`; without it those calls give `not_found` and the block's instance isn't asked, while hoppers, droppers and crafters still reach it.
 
-A block whose definition has `storage: 1b` lets other plugins' live instances reach its resource storage through `live_storage_read` and `live_storage_move`, with a `StorageKind`: item, fluid or energy. Its live instance answers `storage_read` and `storage_move`; kinds it doesn't support are answered with nothing. Without `storage`, such calls give `not_found` and the block's instance isn't asked. The slot-based `container` interface stays separate, for hoppers and inventories.
+A block whose definition has `storage: 1b` lets other plugins' live instances reach its resource storage through `live_storage_read` and `live_storage_move`, with a `StorageKind`: item, fluid or energy. Its live instance answers `storage_read` and `storage_move`; kinds it doesn't support are answered with nothing. Without `storage`, such calls give `not_found` and the block's instance isn't asked. The slot-based `container` interface stays separate, for hoppers and inventories. A plugin on the calling side can use the typed storages in [`calcite.transfer`](live-instance.md#containers-and-stacks).
 
 ### Blocks that turn
 

@@ -980,6 +980,7 @@ Zahlenwert einer Entität, den `live_entity_set` setzt. Wahrheitswerte sind 0 od
 | `heavy` | 79 | Ob ein Spieler unter Wasser für `isUnderWater` als außerhalb des Wassers gilt, sodass er dort läuft und nicht zu schwimmen beginnt. Atmung und Abbaugeschwindigkeit bleiben unverändert. Wird nicht gespeichert. |
 | `damage_cooldown` | 80 | Verbleibende Ticks, in denen eine lebende Entität nur den Schaden erleidet, der den letzten Schaden übersteigt. Dies gilt, solange `damageCooldownTime` über 10 liegt. |
 | `needs_sync` | 81 | Ob Position und Bewegung beim nächsten Update übertragen werden (`needsSync`), auch wenn noch kein Update fällig ist. |
+| `fishing_max_distance` | 82 | Wie weit sich dieser Angelhaken vom Angler entfernen darf, in Blöcken, über 0 und bis 512. Anfangs 32. Die neue Grenze gilt beim nächsten Tick oder Einholen. |
 
 ### LiveSlot
 
@@ -1860,3 +1861,12 @@ Ergebnis von `data_folder_stat`. 24 Byte, ausgerichtet auf 8.
 | `modified` | `i64` | 8 | Zeitpunkt der letzten Änderung in Millisekunden seit 1970. |
 | `kind` | `u32` | 16 | Ein Wert vom Typ `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Null. |
+
+### GameEventInfo
+
+Wie der Server Empfänger über ein eingebautes Spielereignis benachrichtigt. 8 Byte, ausgerichtet auf 4.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `range` | `i32` | 0 | Radius in Blöcken, in dem der Server Abschnitte mit Empfängern sucht. Jeder Empfänger prüft zusätzlich seine eigene Reichweite. |
+| `frequency` | `i32` | 4 | Schwingungsfrequenz von 1 bis 15, oder 0 für ein Ereignis ohne Schwingungsfrequenz. |

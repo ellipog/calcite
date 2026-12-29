@@ -332,9 +332,11 @@ Los comandos, las estructuras y los objetos ponen NBT en una entidad de bloque s
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Añaden una, sueltan una pila, quitan una. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | La ponen en un sitio, la mueven hasta donde dejan los bloques, fijan su velocidad, la llevan a otro mundo. |
 | `live_entity_set` | Fija un número suyo, según un `LIVE_FIELD_*`: la salud en medios corazones, el fuego en ticks, la distancia de caída en bloques, etc. |
+| `live_entity_get` | Lee un número suyo, según un `LIVE_FIELD_*`. Por ahora solo `LIVE_FIELD_FISHING_MAX_DISTANCE`, lo lejos que puede estar un anzuelo de su dueño. La mayoría de los demás los dan `live_entity` y `live_entity_read`. |
 | `live_entity_read`, `live_entity_write` | Sus datos guardados, leídos y combinados como hace `/data`. Más lentas que las demás. |
 | `live_entity_kept`, `live_entity_keep` | Los datos propios del plugin en una entidad, cualquiera, guardados con ella. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Le hacen daño, hacen lo que sigue a un ataque, le dan o quitan un efecto, envían su evento a los clientes, mueven su brazo. |
+| `live_entity_hurt_animation` | Muestra el impacto de inmediato sin causar daño. Recibe los mismos argumentos que `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Montar, quién monta, dónde se sienta. |
 | `live_entity_stack`, `live_entity_stack_set` | Lo que sostiene, lleva puesto o es, según un `LIVE_SLOT_*`. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | Lo que se dice de ella a los clientes: valores sincronizados, datos cuando empiezan a verla, un paquete de aparición propio del mod, valores sincronizados en entidades que no son del plugin. |
@@ -400,6 +402,23 @@ Las instancias de otros plugins también acceden al bloque con las funciones `li
 Para que la instancia de otro plugin acceda al almacenamiento de recursos del plugin, la definición del bloque tiene `storage: 1b` y la instancia responde dos llamadas, `storage_read` y `storage_move`, tal como la Transfer API de Fabric lee un `Storage<T>` e inserta o extrae. El tipo es un `StorageKind`: objeto, fluido o energía. Una variante está vacía si no hay recurso, y siempre para la energía; en los demás casos es el ID en tiempo de ejecución del recurso como `u32` little-endian seguido, si tiene componentes, de un compuesto NBT binario sin nombre. Una vista es la longitud de su variante como `u32` little-endian, la variante, y su cantidad y capacidad como `i64` little-endian. Las cantidades son unidades de objetos, droplets de fluido (81000 por cubo) o unidades de energía. `storage_read` no responde nada si el bloque no tiene almacenamiento de ese tipo en ese lado; si lo tiene, responde el byte 1 y cada vista a la que llega el lado, precedida de su longitud como `u32` little-endian. `storage_move` recibe el tipo, la cantidad máxima, `take`, `simulate` y la variante, y responde la cantidad movida, o la que se movería, como `i64` little-endian; con `simulate` no cambia nada. Un bloque sin `storage` da `not_found` y no se le pregunta. Compara los componentes como NBT y no byte a byte, porque sus claves pueden venir en cualquier orden. Sin componentes no hay compuesto, y uno vacío no es válido.
 
 Las instancias de otros plugins acceden al almacenamiento con `live_storage_read` y `live_storage_move`, con 6 como lado cuando no indican ninguno y con un `StorageKind`. Un movimiento real (`simulate` falso) en un bloque protegido da `conflict` antes de preguntar al propietario; las lecturas y simulaciones no. Mientras responde, la instancia no puede mirar en el almacenamiento de un tercer plugin: eso da `not_found`, igual que un almacenamiento del propio plugin. `not_found` también puede significar que se agotó el tiempo del tick para almacenamientos de otros plugins, así que inténtalo de nuevo en un tick posterior. Los propietarios deben comprobar primero y escribir al final: quien llama no puede tomar un `not_found` de `live_storage_move` como prueba de que no se movió nada, porque un propietario puede moverlo y fallar después, y no hay transacción que lo deshaga. Se puede acceder al almacenamiento de otro plugin desde la API de plugins 1.69; quien admita servidores más antiguos debe comprobar antes que `abi_version()` sea al menos `0x10045` (1.69).
+
+Un plugin que accede al almacenamiento de otro puede usar `calcite.transfer` en lugar de los bytes. `ItemStorage`, `FluidStorage` y `EnergyStorage` indican un bloque y un lado, y `views`, `insert` y `extract` trabajan con valores con tipo. Compara las variantes con `same`, ya que sus componentes llegan en cualquier orden. Para mover un fluido de un tanque a otro, simula primero ambos extremos:
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.transfer.{FluidStorage, FluidVariant}
+
+fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVariant, most: i64) -> i64 ! AbiError {
+    let ready = try tank.extract(ctx, fluid, most, true)
+    let fits = try into.insert(ctx, fluid, ready, true)
+    if fits == 0 { return 0 }
+    let taken = try tank.extract(ctx, fluid, fits, false)
+    return try into.insert(ctx, fluid, taken, false)
+}
+```
+
+Si el último `insert` introduce menos de lo que se sacó, o falla, el plugin debe devolver el resto o quedárselo.
 
 ## Menús {#menus}
 
@@ -477,6 +496,10 @@ La carpeta `data/` de un plugin es un [paquete de datos](registries.md#in-a-data
 | `live_data_fix` | Lleva una estructura, un texto, un estado de bloque o una pila de una versión anterior del juego a la de esta. |
 
 Lee lo que necesites en `start` y de nuevo en `reload`, no en cada tick. Las dos primeras pueden leer archivos propios del plugin que vanilla no usa, como las recetas de sus propias máquinas. Un nombre que no tiene nada da `not_found`, y es fácil registrarlo y no mirarlo nunca, así que haz que una prueba busque cada etiqueta, sonido y avance que nombra el código.
+
+En `calcite.pack_entries`, `pack_files(ctx, "recipe")` enumera cada archivo seleccionado una sola vez, en orden de ID, incluidas las subcarpetas. Pasa un ID completo como `probe:recipe/turning/cog.json` a `ctx.live_resource` para leer el archivo del paquete de mayor prioridad que lo contenga.
+
+`pack_keys(ctx, "recipe")` enumera las claves válidas de las entradas JSON en el mismo orden sin leer el contenido. En el ejemplo se obtiene `probe:turning/cog`. Con `pack_keys(ctx, "recipe/turning")` se obtiene `probe:cog`. Usa esa clave en `pack_value(ctx, "recipe/turning", "probe:cog")`. Solo se quita el sufijo `.json` final. Una carpeta vacía devuelve una lista vacía.
 
 ### Variantes de animales {#animal-variants}
 

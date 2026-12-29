@@ -332,9 +332,11 @@ Commands, structures and items put NBT into a block entity without asking. `bloc
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Add one, drop a stack, take one away. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Put it somewhere, move it as far as blocks let it, set its velocity, take it to another world. |
 | `live_entity_set` | Sets one number of it, by a `LIVE_FIELD_*`: health in half hearts, fire in ticks, fall distance in blocks and so on. |
+| `live_entity_get` | Reads one number of it, by a `LIVE_FIELD_*`. So far that's only `LIVE_FIELD_FISHING_MAX_DISTANCE`, how far a fishing hook may be from its owner. `live_entity` and `live_entity_read` give most of the others. |
 | `live_entity_read`, `live_entity_write` | Its saved data, read and merged as `/data` does. Slower than the others. |
 | `live_entity_kept`, `live_entity_keep` | The plugin's own data on an entity, any entity, saved with it. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Hurt it, do what follows from an attack, give or take an effect, send its event to clients, swing its arm. |
+| `live_entity_hurt_animation` | Shows the hit immediately without damage. Takes the same arguments as `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Riding, who rides, where a rider sits. |
 | `live_entity_stack`, `live_entity_stack_set` | What it holds, wears or is, by a `LIVE_SLOT_*`. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | What clients are told of it: synced values, data as they start to see it, a spawn packet of the mod's own, synced values on entities that aren't the plugin's. |
@@ -400,6 +402,23 @@ The live instances of other plugins reach the block through the `live_container`
 For another plugin's live instance to reach the plugin's resource storage, the block's definition has `storage: 1b` and the instance answers two calls, `storage_read` and `storage_move`, as Fabric's Transfer API reads a `Storage<T>` and inserts or extracts. The kind is a `StorageKind`: item, fluid or energy. A variant is empty for no resource, and always for energy; otherwise it is the resource's runtime ID as a little-endian `u32` followed, where it has components, by a nameless binary NBT compound. A view is its variant with its length before it as a little-endian `u32`, then its amount and capacity as little-endian `i64`s. Amounts are item counts, fluid droplets (81000 to a bucket), or energy units. `storage_read` answers nothing where the block has no storage of that kind at that side, else the byte 1 and each view the side reaches, with its length before it as a little-endian `u32`. `storage_move` takes the kind, the most to move, `take`, `simulate` and the variant, and answers the amount moved, or that would move, as a little-endian `i64`; with `simulate` it changes nothing. A block without `storage` gives `not_found` and isn't asked. Compare components as NBT and not byte by byte, as their keys come in any order. Without components there's no compound, and an empty one isn't valid.
 
 The live instances of other plugins reach the storage through `live_storage_read` and `live_storage_move`, with 6 as the side where they name none and a `StorageKind`. A real move (`simulate` false) on a guarded block gives `conflict` before the owner is asked; reads and simulate don't. An answer can't look into a third plugin's storage: that gives `not_found`, as does a storage of the plugin's own. A `not_found` can also mean the time allowed in the tick for other plugins' storage was used up, so try again in a later tick. Owners should check first and write last: a caller can't take `not_found` from `live_storage_move` as proof that nothing moved, because an owner may move it and then fail; there is no transaction to undo it. Reaching another plugin's storage is from plugin API 1.69; a caller that supports older servers should check first that `abi_version()` is at least `0x10045` (1.69).
+
+A plugin that reaches another plugin's storage can use `calcite.transfer` in place of the bytes. `ItemStorage`, `FluidStorage` and `EnergyStorage` name a block and a side, and `views`, `insert` and `extract` take and give typed values. Compare variants with `same`, as their components come in any order. To move a fluid from one tank to another, simulate both ends first:
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.transfer.{FluidStorage, FluidVariant}
+
+fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVariant, most: i64) -> i64 ! AbiError {
+    let ready = try tank.extract(ctx, fluid, most, true)
+    let fits = try into.insert(ctx, fluid, ready, true)
+    if fits == 0 { return 0 }
+    let taken = try tank.extract(ctx, fluid, fits, false)
+    return try into.insert(ctx, fluid, taken, false)
+}
+```
+
+If the last `insert` puts in less than was taken out, or fails, the rest is the plugin's to put back or keep.
 
 ## Menus
 
@@ -477,6 +496,10 @@ A plugin's `data/` folder is a [data pack](registries.md#in-a-data-pack) with it
 | `live_data_fix` | Brings a structure, a text, a block state or a stack from an older version of the game up to this one's. |
 
 Read what you need at `start` and again at `reload`, not in every tick. Both can read files of the plugin's own that vanilla has no use for, such as recipes of its own machines. A name nothing has gives `not_found`, and it's easy to log that and never look, so have a test look up every tag, sound and advancement the code names.
+
+In `calcite.pack_entries`, `pack_files(ctx, "recipe")` lists each selected file once in file ID order, including subfolders. Give a full ID such as `probe:recipe/turning/cog.json` to `ctx.live_resource` to read the winning file.
+
+`pack_keys(ctx, "recipe")` lists valid JSON entry keys in that same order without reading their contents. The example gives `probe:turning/cog`. With `pack_keys(ctx, "recipe/turning")` it gives `probe:cog`. Pass that key to `pack_value(ctx, "recipe/turning", "probe:cog")`. Only the final `.json` is removed. An empty folder gives an empty list.
 
 ### Animal variants
 

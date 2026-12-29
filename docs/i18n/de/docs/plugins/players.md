@@ -9,6 +9,10 @@ In deinem Plugin verweist ein `Player`-Handle auf einen Spieler. Im Handler erh�
 
 Ein Spieler auf dem Todesbildschirm ist weiterhin online. Sein Inventar, seine Nahrung, seine Erfahrung und seine Fortschritte lassen sich lesen. Aufrufe, die sie ändern oder die Entität des Spielers verwenden, schlagen bis zu seinem Respawn mit `stale_handle` fehl. Ältere Versionen von Calcite verweigern auch das Lesen.
 
+Importiere für eine Momentaufnahme eines lebenden Spielers `calcite.player_history.{PlayerHistory}` und rufe in einem Regions-, Server- oder Live-Handler `try PlayerHistory.read(ctx, player)` auf. Du erhältst die Punkte des Todesbildschirms, die Schlafdauer, die Erschöpfung, den vorigen Spielmodus, falls bekannt, ob der Spieler den Abspann gesehen hat und seine Warnungen durch Sculk-Kreischer. Der letzte Todesort und der gewählte Spawnpunkt können jeweils fehlen. Dimensions-ID und Blockposition sagen nichts darüber aus, ob der Spieler dort sicher wiedererscheinen kann.
+
+Der Aufruf liest das gesamte Entity-Compound einmal. Es gelten dieselben Regionsgrenzen und dasselbe Limit von 1 MiB wie bei `entity_nbt_read`. Verwende das Ergebnis im selben Aufruf weiter. Wenn du das Compound schon hast, nimm `PlayerHistory.from_nbt(tag)`.
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}
@@ -77,6 +81,24 @@ Ist ein bereits bekannter Spieler offline, kannst du sein Handle nur mit `player
 | `player_inventory(player)` | Das Inventar des Spielers für diesen Aufruf. Siehe [Inventare](inventories.md). | `out_of_region`, `stale_handle`. |
 | `player_selected_slot(player)` | Der Index des ausgewählten Slots in der Schnellzugriffsleiste von `0` bis `8` (wie in `player_inventory`). | `out_of_region`, `stale_handle`. |
 | `player_merchant(player)` | Ein `Merchant` für das geöffnete Handelsmenü mit der `entity` des Händlers, der Handelserfahrung `xp` und dem `level` des Dorfbewohners sowie `flags` (1 Dorfbewohner statt fahrender Händler, 2 hat einen Arbeitsplatz). Bei einem fahrenden Händler sind `xp` und `level` jeweils 0. | `not_found`, wenn kein Handelsmenü geöffnet ist. `out_of_region`, `stale_handle`. |
+
+Für einen Chunk genügt `player_chunk_sent(player, chunk_x, chunk_z)`. Für mehrere einmal `player_sent_chunks(player)` aufrufen und `contains(x, z)`, `contains_key(key)` oder `next()` nutzen. Ein Chunk vor dem ersten Versand fehlt, auch wenn der Server seine Entitäten schon verfolgt. Kein Aufruf lädt Chunks oder wartet auf den Client. Die Momentaufnahme bleibt unverändert. Ein Chunk, der neu gesendet werden muss, gilt nicht als gesendet, solange er wartet. In `chunk_watch` einer Live-Instanz zählen die Chunks, die gleich gesendet werden, noch nicht.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.sent_chunks.{SentChunks}
+
+pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
+    var chunks = try SentChunks.read(try ctx.player_sent_chunks(p))
+    var count = 0
+    while let chunk = chunks.next() {
+        if chunk.z < 0 { count += 1 }
+    }
+    return count
+}
+```
+
+Jedes Ergebnis von `next()` hat eine Welt, X und Z. `key()` speichert X in den unteren und Z in den oberen 32 Bits. `rewind()` beginnt von vorn. Liefert `stale_handle` für einen Spieler, der gegangen ist oder nach seinem Tod in keiner Welt ist, `out_of_region` für einen in einer anderen Region, `wrong_phase`, solange der Client neu konfiguriert wird oder der Spieler die Welt wechselt, `not_found`, solange die Ansicht während der Aufzeichnung oder Wiedergabe zurückgehalten wird, und `unsupported` in einem Aufruf, der die Verbindung nicht erreicht.
 
 ## Spielerzustand ändern und Aktionen auslösen {#changing-a-player}
 

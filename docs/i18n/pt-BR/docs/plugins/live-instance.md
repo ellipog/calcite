@@ -332,9 +332,11 @@ Comandos, estruturas e itens põem NBT em uma entidade de bloco sem perguntar. `
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Adicionam uma, soltam uma pilha, removem uma. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Colocam-na em um lugar, movem-na até onde os blocos deixam, definem a velocidade dela, levam-na para outro mundo. |
 | `live_entity_set` | Define um número dela, por um `LIVE_FIELD_*`: vida em meios corações, fogo em ticks, distância de queda em blocos e assim por diante. |
+| `live_entity_get` | Lê um número dela, por um `LIVE_FIELD_*`. Por enquanto só `LIVE_FIELD_FISHING_MAX_DISTANCE`, o quanto um anzol pode ficar longe de seu dono. `live_entity` e `live_entity_read` dão a maioria dos outros. |
 | `live_entity_read`, `live_entity_write` | Os dados salvos dela, lidos e mesclados como `/data` faz. Mais lentas que as outras. |
 | `live_entity_kept`, `live_entity_keep` | Os dados do próprio plugin em uma entidade, qualquer uma, salvos com ela. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Machucam-na, fazem o que segue um ataque, dão ou tiram um efeito, enviam o evento dela aos clientes, balançam o braço dela. |
+| `live_entity_hurt_animation` | Mostra o impacto imediatamente sem causar dano. Recebe os mesmos argumentos que `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Montar, quem monta, onde quem monta se senta. |
 | `live_entity_stack`, `live_entity_stack_set` | O que ela segura, veste ou é, por um `LIVE_SLOT_*`. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | O que os clientes ficam sabendo dela: valores sincronizados, dados quando começam a vê-la, um pacote de spawn do próprio mod, valores sincronizados em entidades que não são do plugin. |
@@ -400,6 +402,23 @@ As instâncias de outros plugins também acessam o bloco com as funções `live_
 Para que a instância de outro plugin acesse o armazenamento de recursos do plugin, a definição do bloco tem `storage: 1b` e a instância responde duas chamadas, `storage_read` e `storage_move`, como a Transfer API do Fabric lê um `Storage<T>` e insere ou extrai. O tipo é um `StorageKind`: item, fluido ou energia. Uma variante fica vazia quando não há recurso, e sempre para energia; nos outros casos é o ID em tempo de execução do recurso como `u32` little-endian seguido, se houver componentes, de um composto NBT binário sem nome. Uma visão é o tamanho da variante como `u32` little-endian, a variante, e a quantidade e a capacidade como `i64` little-endian. As quantidades são unidades de itens, droplets de fluido (81000 por balde) ou unidades de energia. `storage_read` não responde nada se o bloco não tiver armazenamento desse tipo nesse lado; se tiver, responde o byte 1 e cada visão que o lado alcança, precedida do seu tamanho como `u32` little-endian. `storage_move` recebe o tipo, a quantidade máxima, `take`, `simulate` e a variante, e responde a quantidade movida, ou que seria movida, como `i64` little-endian; com `simulate` nada muda. Um bloco sem `storage` dá `not_found` e não é consultado. Compare os componentes como NBT, não byte a byte, porque as chaves podem vir em qualquer ordem. Sem componentes não há composto, e um composto vazio é inválido.
 
 As instâncias de outros plugins acessam o armazenamento com `live_storage_read` e `live_storage_move`, com 6 como lado quando não indicam nenhum e com um `StorageKind`. Um movimento real (`simulate` falso) em um bloco protegido dá `conflict` antes de o dono ser consultado; leituras e simulações não. Enquanto responde, a instância não pode olhar o armazenamento de um terceiro plugin: isso dá `not_found`, assim como um armazenamento do próprio plugin. `not_found` também pode significar que o tempo do tick para armazenamentos de outros plugins acabou, então tente de novo em um tick posterior. Donos devem verificar primeiro e escrever por último: quem chama não pode tomar um `not_found` de `live_storage_move` como prova de que nada foi movido, porque um dono pode mover e falhar depois, e não há transação para desfazer isso. O acesso ao armazenamento de outro plugin existe a partir da API de plugins 1.69; quem dá suporte a servidores mais antigos deve verificar antes se `abi_version()` é pelo menos `0x10045` (1.69).
+
+Um plugin que acessa o armazenamento de outro pode usar `calcite.transfer` em vez dos bytes. `ItemStorage`, `FluidStorage` e `EnergyStorage` indicam um bloco e um lado, e `views`, `insert` e `extract` trabalham com valores tipados. Compare as variantes com `same`, pois os componentes vêm em qualquer ordem. Para mover um fluido de um tanque para outro, simule primeiro as duas pontas:
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.transfer.{FluidStorage, FluidVariant}
+
+fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVariant, most: i64) -> i64 ! AbiError {
+    let ready = try tank.extract(ctx, fluid, most, true)
+    let fits = try into.insert(ctx, fluid, ready, true)
+    if fits == 0 { return 0 }
+    let taken = try tank.extract(ctx, fluid, fits, false)
+    return try into.insert(ctx, fluid, taken, false)
+}
+```
+
+Se o último `insert` colocar menos do que foi retirado, ou falhar, cabe ao plugin devolver o resto ou guardá-lo.
 
 ## Menus {#menus}
 
@@ -477,6 +496,10 @@ A pasta `data/` de um plugin é um [data pack](registries.md#in-a-data-pack) com
 | `live_data_fix` | Traz uma estrutura, um texto, um estado de bloco ou uma pilha de uma versão mais antiga do jogo para a desta. |
 
 Leia o que você precisa em `start` e de novo em `reload`, não a cada tick. As duas primeiras podem ler arquivos do próprio plugin que o vanilla não usa, como receitas das suas próprias máquinas. Um nome que não tem nada dá `not_found`, e é fácil registrar isso no log e nunca olhar, então tenha um teste que procure cada tag, som e progresso que o código cita.
+
+Em `calcite.pack_entries`, `pack_files(ctx, "recipe")` lista cada arquivo selecionado uma vez, em ordem de ID, inclusive nas subpastas. Passe um ID completo como `probe:recipe/turning/cog.json` a `ctx.live_resource` para ler o arquivo do pack de maior prioridade que o contém.
+
+`pack_keys(ctx, "recipe")` lista as chaves válidas das entradas JSON na mesma ordem, sem ler o conteúdo dos arquivos. O exemplo dá `probe:turning/cog`. Com `pack_keys(ctx, "recipe/turning")` a chave é `probe:cog`. Use-a em `pack_value(ctx, "recipe/turning", "probe:cog")`. Só o `.json` final é removido. Uma pasta vazia devolve uma lista vazia.
 
 ### Variantes de animais {#animal-variants}
 

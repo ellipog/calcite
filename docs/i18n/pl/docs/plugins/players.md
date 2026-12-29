@@ -9,6 +9,10 @@ Wtyczka odwołuje się do gracza za pomocą uchwytu `Player`. Funkcja obsługi z
 
 Gracz na ekranie śmierci jest nadal online. Można odczytać jego ekwipunek, głód, doświadczenie i postępy, ale wywołania, które je zmieniają lub używają encji gracza, kończą się błędem `stale_handle`, dopóki gracz się nie odrodzi. Starsze wersje Calcite odrzucają także odczyty.
 
+Aby odczytać stan żywego gracza, zaimportuj `calcite.player_history.{PlayerHistory}` i wywołaj `try PlayerHistory.read(ctx, player)` w funkcji obsługi regionu, serwera lub live. Otrzymasz wynik z ekranu śmierci, czas snu, wyczerpanie, poprzedni tryb gry, jeśli jest znany, informację o obejrzeniu napisów końcowych oraz ostrzeżenia od sculkowych wrzeszczyków. Miejsce ostatniej śmierci i wybrany punkt odrodzenia mogą być nieznane. Identyfikator wymiaru i pozycja bloku nie gwarantują bezpiecznego odrodzenia.
+
+Wywołanie odczytuje raz cały złożony znacznik NBT bytu. Obowiązują te same ograniczenia regionu i limit 1 MiB co w `entity_nbt_read`. W ramach wywołania używaj ponownie wyniku. Jeśli masz już znacznik, użyj `PlayerHistory.from_nbt(tag)`.
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}
@@ -77,6 +81,24 @@ Uchwyt gracza, który był już kiedyś na serwerze, ale teraz nie jest połącz
 | `player_inventory(player)` | Ekwipunek gracza dostępny na czas tego wywołania. Zobacz [Ekwipunki](inventories.md). | `out_of_region`, `stale_handle`. |
 | `player_selected_slot(player)` | Indeks slotu wybranego na pasku szybkiego dostępu, od `0` do `8`. Numeracja odpowiada slotom paska w `player_inventory`. | `out_of_region`, `stale_handle`. |
 | `player_merchant(player)` | Struktura `Merchant` opisująca otwarte okno handlu. Zawiera uchwyt `entity` handlarza, doświadczenie handlowe `xp` i poziom `level` osadnika oraz pole `flags` (1 – osadnik, a nie wędrowny handlarz, 2 – ma stanowisko pracy). U wędrownego handlarza `xp` i `level` wynoszą 0. | `not_found`, jeśli gracz nie ma otwartego okna handlu. `out_of_region`, `stale_handle`. |
+
+Dla jednego chunka użyj `player_chunk_sent(player, chunk_x, chunk_z)`. Dla kilku wywołaj raz `player_sent_chunks(player)` i użyj `contains(x, z)`, `contains_key(key)` lub `next()`. Chunk oczekujący na pierwszą wysyłkę jest pomijany, nawet jeśli serwer już śledzi jego byty. Wywołania nie wczytują chunków ani nie czekają na klienta. Migawka pozostaje bez zmian. Chunk, który trzeba wysłać ponownie, nie liczy się jako wysłany, dopóki czeka. W `chunk_watch` instancji na żywo chunki, które zaraz zostaną wysłane, jeszcze się nie liczą.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.sent_chunks.{SentChunks}
+
+pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
+    var chunks = try SentChunks.read(try ctx.player_sent_chunks(p))
+    var count = 0
+    while let chunk = chunks.next() {
+        if chunk.z < 0 { count += 1 }
+    }
+    return count
+}
+```
+
+Każdy wynik `next()` zawiera świat, X i Z. `key()` zapisuje X w dolnych 32 bitach, a Z w górnych. `rewind()` wraca na początek. Zwraca `stale_handle` dla gracza, który wyszedł albo zginął i nie jest w żadnym świecie, `out_of_region` dla gracza w innym regionie, `wrong_phase`, gdy klient jest ponownie konfigurowany lub gracz zmienia świat, `not_found`, gdy widok jest ukryty podczas zapisu lub odtwarzania, oraz `unsupported` w wywołaniu, które nie ma dostępu do połączenia.
 
 ## Zmiana stanu gracza {#changing-a-player}
 
