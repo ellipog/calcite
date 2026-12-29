@@ -22,7 +22,8 @@ import nbt.tag.{Tag as WireTag}
 import protocol.common.{ClickPayload, ClientboundClearDialog, ClientboundShowDialog, ServerboundCustomClickAction}
 import registry.builtin.{builtin_entries, builtin_names}
 import resources.identifier.{Identifier}
-import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY}
+import plugin.isolation.{Budget}
+import plugin.abi_v1.{CALL_KIND_TASK, SCOPE_GLOBAL, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY}
 import plugin.carry.{Carried}
 import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings}
 import plugin.notices.{why}
@@ -75,8 +76,8 @@ import calcite.{PARTICLE_FLAG_FORCE, REGISTRY_ITEM, REGISTRY_PARTICLE_TYPE, REGI
 import calcite.{GlobalCtx, LOG_LEVEL_INFO}
 import calcite.boss_bars.{BarColor, BarFlags, BarOverlay, BossBar}
 import calcite.items.{edit_item}
-import calcite.maps.{Canvas, ColorMatch, MARKER_NAMES, Marker, MarkerKind, Palette, Patch, filled_map, map_id, packed, send_markers, unpack}
-import calcite.attrs.{command, on, on_dialog, plugin}
+import calcite.maps.{Canvas, ColorMatch, Marker, MarkerKind, Palette, Patch, filled_map, map_id, marker_names, packed, send_markers, unpack}
+import calcite.attrs.{command, on, on_dialog, plugin, task}
 import calcite.kit.{Dialog, DialogAnswer, Event, FakeEntity, Particle, Source, Text, from_bytes, log, to_bytes}
 import calcite.scoreboards.{CollisionRule, NameTagVisibility, ScoreFormat, ScoreSlot, ScoreView, Sidebar, SidebarEntry, SidebarRows, TeamView}
 import std.nbt.{Tag}
@@ -102,6 +103,7 @@ pub struct Mirage {
     act: Act
     destroy: Destroy
     paint: Paint
+    detailed: DetailedMap
     marks: Marks
     clash: Clash
     view: View
@@ -704,6 +706,29 @@ pub fn destroy(ctx: RegionCtx, h: String) -> Text {
     }
 }
 
+// Distinct opaque colors across the whole 128 by 128 canvas. The odd stride
+// permutes the 24-bit space, so the per-image cache cannot help here.
+@task
+pub fn detailed_map(ctx: GlobalCtx, rows: List<u8>) ! AbiError {
+    let first = usize(rows[0]) * 128
+    let n = usize(rows[1]) * 128
+    var colors = List<u32>()
+    for i in 0..244 { colors.push((u32.wrap(i) * 0xa3f5d) & 0xffffff) }
+    let palette = try Palette.from_rgb(colors)
+    var pixels = List<u32>()
+    pixels.reserve(n)
+    for i in first..first + n {
+        pixels.push(0xff000000 | (u32.wrap(u64(i) * 0x9e3779) & 0xffffff))
+    }
+    let result = try palette.pack_argb(pixels)
+    assert(result.len() == n)
+    var sum = 0u64
+    for (at, color) in result.enumerate() {
+        sum += u64(first + at + 1) * u64(color)
+    }
+    try log(ctx, LOG_LEVEL_INFO, "map {sum}")
+}
+
 fn map_colors() ! AbiError {
     let bad = AbiError { code: STATUS_BAD_ARGUMENT }
     for byte in 0..248 {
@@ -914,8 +939,8 @@ fn send_view(ctx: RegionCtx, player: Player, part: String) ! AbiError {
         try patch.send(ctx, connection, 300, 4, true)
     } else if part == "types" {
         var all = List<Marker>()
-        for name in MARKER_NAMES {
-            all.push(Marker { kind: try MarkerKind.named(String(name)), x: 0, y: 0, label: some(String(name)) })
+        for name in marker_names() {
+            all.push(Marker { kind: try MarkerKind.named(name.copy()), x: 0, y: 0, label: some(name.copy()) })
         }
         try send_markers(ctx, connection, 300, 4, true, all)
     } else if part == "limits" {
@@ -1136,11 +1161,11 @@ fn check(okay: bool, reason: String) {
 }
 
 // The server, its plugins in `dir`, on a world of its own, Wasmtime on where `wasm`.
-fn host_for(dir: String, wasm: bool, carried: own Carried?, replays: bool = false) -> PluginHost {
+fn host_for(dir: String, wasm: bool, carried: own Carried?, replays: bool = false, ordinary_budget: bool = false) -> PluginHost {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String(ID), String("witness")], fault_limit: 1 }
     settings.carried = carried
     settings.replays = replays
-    settings.budgets.tick_ms = 5000
+    if not ordinary_budget { settings.budgets.tick_ms = 5000 }
     if wasm {
         settings.wasm = some(WasmConfig { allow_download: true })
     }
@@ -2095,6 +2120,35 @@ fn dialog_logs(rig: mut Rig) -> List<String> {
     return out
 }
 
+// Check the whole image at the default Wasm tick budget. Count the color
+// at every position, including the boundary between successive strips.
+fn detailed_image(dir: String) {
+    var host = host_for(dir.copy(), true, none, ordinary_budget: true)
+    let at = host.find(ID) else panic("missing mirage")
+    let callback = 1287536887u64 // @task detailed_map
+    var sum = 0u64
+    for strip in 0..32 {
+        host.new_tick()
+        let call = host.call(at, "task", SCOPE_GLOBAL, Budget.Tick, CALL_KIND_TASK, callback, [u8.wrap(strip * 4), 4])
+        assert(call.fault == none and call.status == some(0), "failed to draw strip {strip}")
+        var found = false
+        for notice in host.take_notices() {
+            if let Notice.Log(id, _, line) = notice {
+                if id == ID and line.starts_with("map ") {
+                    assert(not found)
+                    let parts = line.split(" ")
+                    sum += u64.parse(parts[1].copy())!
+                    found = true
+                }
+            }
+        }
+        assert(found)
+    }
+    host.shutdown()
+    // Reference result from checking every swatch in order for every pixel.
+    assert(sum == 16827241889u64)
+}
+
 fn exercise(dir: String, runtime: String) {
     let wasm = runtime == "wasm"
     if wasm and not wasmtime() {
@@ -2103,6 +2157,7 @@ fn exercise(dir: String, runtime: String) {
     }
     let workers = case_workers()
     set_workers(workers)
+    if wasm and workers == 1 { detailed_image(dir.copy()) }
     var rig = started(dir.copy(), "world-{runtime}-{workers}", wasm)
     check(rig.server.driver.value!.host.plugins[0].runtime == runtime, "mirage isn't on {runtime}")
     let witness = rig.server.driver.value!.host.find("witness") else panic("the other subscriber didn't load")
