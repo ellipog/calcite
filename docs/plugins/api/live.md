@@ -2479,13 +2479,73 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 
 Returns 0 on success.
 
+## live_entity_get
+
+Reads one of the numbers of an entity that `live_entity_set` sets. So far that's only `fishing_max_distance`, and any other gives `unsupported`. Returns `bad_argument` for an entity that doesn't have the number and for a number that doesn't exist, and `stale_handle` for an entity that's gone.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 465 | 1.78 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity. |
+| `what` | [`enum:LiveField`](types.md#livefield) | Which. |
+
+Result: `f64`. The number, 0 or 1 for one that's true or false.
+
+## live_entity_hurt_animation
+
+Shows a hurt animation immediately, with the same audience and direction as `entity_hurt_animation`. The entity takes no damage or knockback.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 467 | 1.79 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A player, mob or armor stand to show as hurt. |
+| `yaw` | `f32` | The direction of the hit in degrees clockwise from straight ahead. Must be finite. Only the hit player's own camera uses it. |
+| `viewer` | [`handle:player`](README.md#handles) | One viewer, including the player themselves. Omit for all tracking players except the subject. May be the null handle. |
+| `to_self` | `bool` | Show it to the hit player as well as to the viewer or the tracking players. Ignored for other entities. |
+
+Returns 0 on success.
+
+## live_minecart_explode
+
+Detonates a TNT minecart immediately. Returns true if it exploded. The cart determines the blast power. A primed cart spares rails and their supports. With `tnt_explodes` off, only a primed cart is removed and there is no blast. Gives `conflict` if a guard refuses, the cart is already going off, another region owns it this tick, or its own motion or power isn't finite. Gives `not_found` in a chunk that isn't fully loaded.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 470 | 1.83 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | A TNT minecart. |
+| `igniter` | [`handle:entity`](README.md#handles) | Who gets the credit for the damage, or 0 for whoever lit the cart. May be the null handle. |
+| `speed` | `f64` | The speed in blocks per tick. More speed gives a stronger blast, up to 5. Pass -1 for the cart's own horizontal speed. Another negative value, or one that isn't finite, gives `bad_argument`. |
+
+Returns 1 for yes and 0 for no.
+
 ## live_raider
 
 Reads the current raid of a loaded raider. A pending change can give `conflict`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 463 | 1.77 | live | `live` | `live` | version-resilient |
+| 471 | 1.84 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -2503,7 +2563,7 @@ Joins or leaves a raid. Returns false if already in the requested state. An unkn
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 464 | 1.77 | live | `live` | `live` | version-resilient |
+| 472 | 1.84 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_raider_membership(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid, uint32_t join);

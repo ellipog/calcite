@@ -2479,13 +2479,73 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 
 W razie powodzenia zwraca 0.
 
+## live_entity_get
+
+Odczytuje jedną z właściwości liczbowych bytu, które ustawia `live_entity_set`. Na razie jest to tylko `fishing_max_distance`, a każda inna zwraca `unsupported`. Zwraca `bad_argument` dla bytu bez tej właściwości i dla właściwości, która nie istnieje, oraz `stale_handle` dla bytu, którego już nie ma.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 465 | 1.78 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt. |
+| `what` | [`enum:LiveField`](types.md#livefield) | Wybór wartości. |
+
+Wynik: `f64`. Wartość. Jeśli właściwość ma typ logiczny, 0 lub 1.
+
+## live_entity_hurt_animation
+
+Od razu wyświetla animację trafienia. Odbiorców i kierunek określa się jak w `entity_hurt_animation`. Byt nie otrzymuje obrażeń ani odrzutu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 467 | 1.79 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Gracz, mob lub stojak na zbroję, który ma wyglądać na trafiony. |
+| `yaw` | `f32` | Kierunek trafienia w stopniach, zgodnie z ruchem wskazówek zegara, licząc od przodu. Wartość musi być skończona. Wpływa tylko na kamerę trafionego gracza. |
+| `viewer` | [`handle:player`](README.md#handles) | Jeden odbiorca, także sam trafiony gracz. Po pominięciu tego parametru animację widzą wszyscy gracze śledzący byt z wyjątkiem trafionego. Może to być uchwyt null. |
+| `to_self` | `bool` | Pokaż trafienie także trafionemu graczowi, oprócz odbiorcy lub graczy śledzących byt. Parametr jest pomijany w przypadku innych bytów. |
+
+W razie powodzenia zwraca 0.
+
+## live_minecart_explode
+
+Natychmiast detonuje wagonik z TNT. Zwraca true, jeśli doszło do wybuchu. Wagonik określa siłę wybuchu. Wagonik z zapalonym lontem oszczędza tory i podtrzymujące je bloki. Przy wyłączonym `tnt_explodes` nie dochodzi do wybuchu i usuwany jest tylko wagonik z zapalonym lontem. Daje `conflict`, gdy odmówi reguła ochrony, wagonik już wybucha, w tym ticku należy do innego regionu albo jego własny ruch lub siła nie są skończone. Daje `not_found` w chunku, który nie jest w pełni wczytany.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 470 | 1.83 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | Wagonik z TNT. |
+| `igniter` | [`handle:entity`](README.md#handles) | Komu przypisać obrażenia, lub 0 dla tego, kto podpalił lont. Może to być uchwyt null. |
+| `speed` | `f64` | Prędkość w blokach na tick. Większa prędkość daje silniejszy wybuch, najwyżej do 5. Podaj -1, aby użyć własnej prędkości poziomej wagonika. Inna wartość ujemna lub nieskończona daje `bad_argument`. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
 ## live_raider
 
 Odczytuje bieżący najazd wczytanego najeźdźcy. Oczekująca zmiana może dać `conflict`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 463 | 1.77 | live | `live` | `live` | odporne na zmiany wersji |
+| 471 | 1.84 | live | `live` | `live` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -2503,7 +2563,7 @@ Dołącza najeźdźcę do najazdu lub go z niego wycofuje. Zwraca false, jeśli 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 464 | 1.77 | live | `live` | `live` | odporne na zmiany wersji |
+| 472 | 1.84 | live | `live` | `live` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_live_raider_membership(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid, uint32_t join);

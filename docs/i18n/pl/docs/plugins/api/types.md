@@ -980,6 +980,7 @@ Pole liczbowe bytu ustawiane przez `live_entity_set`. Pola logiczne przyjmują w
 | `heavy` | 79 | Czy gracz pod wodą ma być traktowany tak, jakby nie był zanurzony (`isUnderWater`), dzięki czemu chodzi po dnie i nie zaczyna pływać. Nie wpływa to na oddychanie ani szybkość kopania. Ustawienie nie jest zapisywane. |
 | `damage_cooldown` | 80 | Liczba ticków pozostałych w liczniku, który ogranicza obrażenia żywego bytu do nadwyżki ponad ostatnio otrzymane obrażenia (`damageCooldownTime`). Ograniczenie obowiązuje, dopóki wartość licznika przekracza 10. |
 | `needs_sync` | 81 | Czy przy najbliższej aktualizacji bytu wysłać jego pozycję i ruch (`needsSync`), nawet jeśli zgodnie z harmonogramem nie trzeba jeszcze ich wysyłać. |
+| `fishing_max_distance` | 82 | Jak daleko od wędkarza może być ten haczyk, w blokach, powyżej 0 i do 512. Początkowo 32. Nowy limit jest sprawdzany w następnym ticku lub przy zwijaniu żyłki. |
 
 ### LiveSlot
 
@@ -1860,6 +1861,15 @@ Informacje uzyskane przez `data_folder_stat`. Rozmiar 24 B, wyrównanie do 8.
 | `modified` | `i64` | 8 | Czas ostatniej zmiany w milisekundach od początku 1970 roku. |
 | `kind` | `u32` | 16 | Rodzaj wpisu typu `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Wartość zerowa. |
+
+### GameEventInfo
+
+Sposób, w jaki serwer powiadamia odbiorców o wbudowanym zdarzeniu gry. Rozmiar 8 B, wyrównanie do 4.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `range` | `i32` | 0 | Promień w blokach, w którym serwer szuka sekcji z odbiorcami. Każdy odbiorca sprawdza też własny zasięg. |
+| `frequency` | `i32` | 4 | Częstotliwość wibracji od 1 do 15 lub 0 dla zdarzenia bez częstotliwości wibracji. |
 
 ### LiveRaider
 

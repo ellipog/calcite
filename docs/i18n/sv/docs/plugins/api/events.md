@@ -1287,6 +1287,7 @@ Händelsen utlöses innan en spelare skjuter en pil, avfyrar en raket med armbor
 | `item` | `str` | nej | Register-id för projektilens föremål eller för stapeln den skapades från, till exempel `minecraft:arrow`. Saknas för fiskekrokar. Valfritt. |
 | `pos` | `vec3` | nej | Startpositionen i block. |
 | `velocity` | `vec3` | ja | Begynnelsehastigheten i block per tick. Varje ändrad komponent måste vara ett ändligt tal från och med -10 till och med 10. |
+| `fishing_max_distance` | `f64` | ja | Bara vid kast med fiskespö. Hur långt från ägaren kroken får vara, i block, 32 från början. En handler kan sätta det till över 0 och upp till 512, och kan inte ta bort det. Valfritt. |
 
 ## recipe_book_place
 
@@ -1594,3 +1595,17 @@ Utlöses före varje kommando på den sida som spelaren klickade på, om skylten
 | `pos` | `block_pos` | nej | Skyltens blockposition. |
 | `front` | `bool` | nej | Sant för skyltens framsida och falskt för baksidan. |
 | `command` | `str` | ja | Kommandot utan den första inledande `/`, om det finns en. |
+
+## player_natural_spawning
+
+Anropas högst en gång per tick för varje spelare som inte är åskådare, före naturlig spawning och bara när någon sorts mob ligger under sin gräns. En spelare som håller på att koppla från tillfrågas inte och räknas med standardradien. Om händelsen avbryts utgår spelarens bidrag för den här ticken. En annan spelare kan fortfarande tillåta samma chunk.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 101 | 1.82 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren, även i kreativt läge. |
+| `world` | [`handle:world`](README.md#handles) | nej | Spelarens värld. |
+| `radius` | `i32` | ja | Radien i chunkar, från början 8. Heltal från 0 till 8 godtas. Noll bidrar inte med några chunkar. En grupp kan bara börja i en tillåten chunk där det horisontella avståndet till mitten i block är mindre än 16 gånger radien. |

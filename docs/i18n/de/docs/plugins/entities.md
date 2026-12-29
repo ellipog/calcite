@@ -63,6 +63,7 @@ Jeder Aufruf, dem du eine Entität übergibst, kann auch mit `stale_handle` fehl
 | `entity_set_velocity(entity, velocity)` | Legt die Geschwindigkeit in Blöcken pro Tick fest. | `bad_argument`, wenn eine Komponente nicht endlich ist oder außerhalb von −10 bis 10 liegt. `out_of_region`. |
 | `entity_swing(entity, hand, kind, duration, to_self)` | Merkt einen Schwung vor, ohne die Angriffsstärke zurückzusetzen. Haupthand 0, Nebenhand 1. Art 0 ohne Animation, 1 für einen Schlag, 2 für einen Stich. Dauer in Ticks. Mit `to_self` sieht auch der Spieler die Bewegung. In der ersten Hälfte eines früheren Schwungs, oder wenn sich der Gegenstand in der Hand des Spielers nicht schwingen lässt, gelingt der Aufruf ohne Schwung. Ein Schwung lässt sich nicht vorzeitig beenden. Ein langer verdeckt daher die Hälfte seiner Dauer alle anderen Schwünge des Wesens. | `bad_argument`, wenn das Wesen nicht lebt, Hand oder Art unbekannt sind oder die Dauer negativ ist. `out_of_region`. |
 | `entity_damage(entity, amount, source, attacker)` | Fügt wie `/damage` nach den Schadensregeln des Servers Schaden zu. `source` gibt die Schadensart an, `attacker` einen Mob aus dieser Region oder das Null-Handle, falls es keinen Angreifer gibt. Der Schaden wird keinem Spieler zugerechnet. Hat ein Spieler den Mob in den letzten 100 Ticks verletzt, zählt die Tötung trotzdem für ihn. | `bad_argument` bei negativem oder nicht endlichem Schaden, wenn `source` keine Schadensart ist oder wenn ein Spieler oder ein gezähmtes Tier mit Besitzer angreift. `out_of_region`. |
+| `entity_hurt_animation(entity, yaw, viewer, to_self)` | Merkt einen sichtbaren Treffer ohne Schaden oder Rückstoß vor. Pro Aufruf lässt sich ein Empfänger wählen, `none` steht für alle Spieler, die die Entität verfolgen. Spieler verfolgen sich nicht selbst, daher zeigt erst `to_self` den Treffer auch dem betroffenen Spieler. `yaw` gibt an, woher der Treffer kommt, in Grad von vorn im Uhrzeigersinn. Der Wert neigt die Kamera des betroffenen Spielers, alle anderen sehen bei jedem Winkel dieselbe Animation. | `bad_argument` bei einer nicht lebenden Entität oder einem nicht endlichen Winkel. `stale_handle` für einen Empfänger, der gegangen oder tot ist. `out_of_region`, wenn Entität oder Empfänger außerhalb der Region ist. |
 | `entity_heal(entity, amount)` | Heilt die Entität höchstens bis zu ihrer maximalen Gesundheit. | `bad_argument` bei einem negativen oder nicht endlichen Wert. `out_of_region`. |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | Fügt einen Statuseffekt hinzu. `duration` gibt die Dauer in Ticks an, −1 steht für unbegrenzte Dauer. Für `flags` gilt 1 für Umgebungseffekte, 2 für sichtbare Partikel und 4 für ein sichtbares Symbol. | `bad_argument` bei einer Dauer von 0 oder unter −1, einer Verstärkerstufe außerhalb von 0 bis 255 oder einem unbekannten Flag. `out_of_region`. |
 | `entity_remove_effect(entity, effect)` | Entfernt einen Statuseffekt. | `bad_argument`, wenn der angegebene Wert kein Statuseffekt ist. `out_of_region`. |
@@ -106,6 +107,31 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 Das Plugin benötigt `events` und `world_write`. Am Rand einer Region kann der Suchbereich über die Regionsgrenze hinausragen. Dann schlägt `entities_in_box` mit `out_of_region` fehl.
+
+## Anzeige- und Interaktionsentitäten {#displays-and-interactions}
+
+`calcite.displays` bearbeitet gespeicherte Entitäten für alle, die sie sehen. Verwende `RegionCtx` oder `ServerCtx` mit `whole_world`. Erstellen und Bearbeiten erfordern `world_write` und wirken am Ende des Schritts. Für eine Anzeige, die nur ein Spieler sieht, eignet sich ein virtuelles Objekt.
+
+`DisplayState.read` liefert Transformation, Beleuchtung und Inhalt. Breite und Höhe einer Anzeige bestimmen, wann der Client sie ausblendet. Bei einer Interaktion ändern sie die Trefferbox. `Interaction.read` liefert auch den letzten Angriff und die letzte Benutzung, sofern vorhanden jeweils mit Spieler-UUID und Spieltick.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayContent, DisplayEdit, DisplayState, InteractionEdit}
+import calcite.kit.{Text}
+
+pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiError {
+    let current = try DisplayState.read(ctx, panel)
+    let DisplayContent.Text(_, previous) = current.content else return
+    var style = previous.copy()
+    style.shadow = true
+    try DisplayEdit { text: some(Text.plain(name)), style: some(style) }.apply(ctx, panel, 0)
+    try InteractionEdit { response: some(true) }.apply(ctx, button)
+}
+```
+
+Das letzte Argument von `DisplayEdit.apply` legt die Startverzögerung der Interpolation in Ticks neu fest. Der Server sendet sie an die Betrachter und speichert sie nicht. `teleport_duration` nimmt 0 bis 59 Ticks an. `Brightness` setzt Blocklicht und Himmelslicht auf jeweils 0 bis 15. `clear_brightness` entfernt die Vorgabe, dann gilt wieder das Licht der Welt. Der Editor lehnt negative Maße und Dauern, nicht endliche Transformationen und Drehquaternionen der Länge null ab.
+
+Verwende `DisplayEdit.spawn` mit `DisplayKind.Item(some(stack))` für ein `ItemEdit`. Später lässt sich `item_display` ändern, während der Stapel erhalten bleibt. Das Zusammenführen von Gegenstandskomponenten kann einen Stapel nicht zuverlässig ersetzen. Für eine Blockanzeige gib ein aufgelöstes `BlockData` an.
 
 ## Anweisungen an Mobs {#mob-orders}
 

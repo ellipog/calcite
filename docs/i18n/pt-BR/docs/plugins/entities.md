@@ -63,6 +63,7 @@ Toda chamada que recebe uma entidade também pode falhar com `stale_handle` para
 | `entity_set_velocity(entity, velocity)` | Define a velocidade, em blocos por tick. | `bad_argument` para um eixo que não é finito ou passa de 10 em qualquer sentido. `out_of_region`. |
 | `entity_swing(entity, hand, kind, duration, to_self)` | Agenda o movimento sem zerar a força do ataque. Mão principal 0, secundária 1. Tipo 0 sem animação, 1 para um golpe, 2 para uma estocada. Duração em ticks. Com `to_self` o próprio jogador vê o movimento. A chamada tem sucesso sem movimento durante a primeira metade de um anterior, ou se o item na mão do jogador não permitir. Um movimento não pode ser encerrado antes, então um longo esconde os outros da entidade por metade da sua duração. | `bad_argument` para uma entidade que não é um ser vivo, mão ou tipo desconhecido ou duração negativa. `out_of_region`. |
 | `entity_damage(entity, amount, source, attacker)` | Causa dano conforme as regras do servidor, como `/damage` faz. `source` é um tipo de dano e `attacker`, um mob desta região, ou o handle nulo para nenhum. A morte não é creditada a nenhum jogador, embora um mob que um jogador feriu nos últimos 100 ticks ainda conte como morto por ele. | `bad_argument` para uma quantidade negativa ou não finita, um `source` que não é um tipo de dano, ou um atacante que é um jogador ou um animal domesticado com dono. `out_of_region`. |
+| `entity_hurt_animation(entity, yaw, viewer, to_self)` | Coloca na fila um impacto visível sem causar dano nem empurrar a entidade. Escolha um destinatário por chamada ou use `none` para todos os jogadores que acompanham a entidade. Um jogador não acompanha a si mesmo, então ative `to_self` para mostrar o impacto também ao jogador atingido. `yaw` indica de onde vem o golpe, em graus no sentido horário a partir da frente. Ele inclina a câmera do jogador atingido, e os demais veem a mesma animação com qualquer ângulo. | `bad_argument` se a entidade não for um ser vivo ou o ângulo não for finito. `stale_handle` para um destinatário que saiu ou está morto. `out_of_region` se a entidade ou o destinatário estiver fora da região. |
 | `entity_heal(entity, amount)` | Cura até a vida máxima. | `bad_argument` para uma quantidade negativa ou não finita. `out_of_region`. |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | Aplica um efeito. `duration` é em ticks, ou -1 para não ter fim. `flags`: 1 ambiente, 2 mostra partículas, 4 mostra o ícone. | `bad_argument` para uma duração igual a 0 ou abaixo de -1, um amplificador fora de 0 a 255 ou outra flag. `out_of_region`. |
 | `entity_remove_effect(entity, effect)` | Remove um efeito. | `bad_argument` para algo que não é um efeito. `out_of_region`. |
@@ -106,6 +107,31 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 Ele precisa de `events` e `world_write`. Perto da borda de uma região, a caixa pode passar dela, e então `entities_in_box` falha com `out_of_region`.
+
+## Entidades de exibição e interação {#displays-and-interactions}
+
+`calcite.displays` edita entidades salvas para todos os jogadores que as veem. Use `RegionCtx` ou `ServerCtx` com `whole_world`. Criar e editar exige `world_write` e as mudanças entram em vigor no fim da etapa. Para mostrar o objeto a apenas um jogador, use um objeto virtual.
+
+`DisplayState.read` fornece a transformação, a iluminação e o conteúdo. A largura e a altura de uma entidade de exibição determinam quando o cliente deixa de desenhá-la. Em uma interação, essas dimensões alteram a caixa de colisão. `Interaction.read` também informa o último ataque e o último uso, cada um com o UUID do jogador e o tick do jogo, quando registrados.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayContent, DisplayEdit, DisplayState, InteractionEdit}
+import calcite.kit.{Text}
+
+pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiError {
+    let current = try DisplayState.read(ctx, panel)
+    let DisplayContent.Text(_, previous) = current.content else return
+    var style = previous.copy()
+    style.shadow = true
+    try DisplayEdit { text: some(Text.plain(name)), style: some(style) }.apply(ctx, panel, 0)
+    try InteractionEdit { response: some(true) }.apply(ctx, button)
+}
+```
+
+O último argumento de `DisplayEdit.apply` define um novo atraso em ticks para o início da interpolação. O servidor o envia aos observadores e o omite ao salvar. `teleport_duration` aceita de 0 a 59 ticks. `Brightness` define a luz de bloco e a do céu, cada uma de 0 a 15. `clear_brightness` remove esse ajuste, e a entidade volta a usar a luz do mundo. O editor rejeita dimensões e durações negativas, transformações com valores não finitos e quatérnios de rotação de comprimento zero.
+
+Use `DisplayEdit.spawn` com `DisplayKind.Item(some(stack))` para um `ItemEdit`. Depois você pode alterar `item_display` e manter a pilha. Mesclar componentes de itens não garante a substituição da pilha inteira. Para exibir um bloco, forneça um `BlockData` resolvido.
 
 ## Ordens a mobs {#mob-orders}
 

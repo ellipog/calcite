@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 77u
-#define CALCITE_V1_ABI_VERSION 0x1004du
-#define CALCITE_V1_FN_COUNT 465u
+#define CALCITE_V1_ABI_MINOR 84u
+#define CALCITE_V1_ABI_VERSION 0x10054u
+#define CALCITE_V1_FN_COUNT 473u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -656,6 +656,7 @@ extern "C" {
 #define CALCITE_V1_LIVE_FIELD_HEAVY 79u
 #define CALCITE_V1_LIVE_FIELD_DAMAGE_COOLDOWN 80u
 #define CALCITE_V1_LIVE_FIELD_NEEDS_SYNC 81u
+#define CALCITE_V1_LIVE_FIELD_FISHING_MAX_DISTANCE 82u
 #define CALCITE_V1_LIVE_SLOT_MAIN_HAND 0u
 #define CALCITE_V1_LIVE_SLOT_OFF_HAND 1u
 #define CALCITE_V1_LIVE_SLOT_FEET 2u
@@ -798,6 +799,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_EXPERIENCE_ORB_RULES 98u
 #define CALCITE_V1_EVENT_PLAYER_CLIENT_TICK_END 99u
 #define CALCITE_V1_EVENT_PLAYER_SIGN_COMMAND 100u
+#define CALCITE_V1_EVENT_PLAYER_NATURAL_SPAWNING 101u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -1980,6 +1982,15 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderStat, modified) == 8, "Calc
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderStat, kind) == 16, "CalciteV1DataFolderStat.kind is at 16");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderStat, reserved) == 20, "CalciteV1DataFolderStat.reserved is at 20");
 
+/* How the server notifies listeners of a built-in game event. */
+typedef struct CalciteV1GameEventInfo {
+    int32_t range;
+    int32_t frequency;
+} CalciteV1GameEventInfo;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1GameEventInfo) == 8, "CalciteV1GameEventInfo is 8 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1GameEventInfo, range) == 0, "CalciteV1GameEventInfo.range is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1GameEventInfo, frequency) == 4, "CalciteV1GameEventInfo.frequency is at 4");
+
 /* A raider's membership in its world's raids. */
 typedef struct CalciteV1LiveRaider {
     uint64_t world;
@@ -2473,6 +2484,14 @@ typedef struct CalciteHostV1 {
     int32_t (*player_resend_post_effects)(void* host, uint64_t ctx, uint64_t player);
     int32_t (*entity_swing)(void* host, uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
     int32_t (*live_entity_swing_animation)(void* host, uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+    int32_t (*player_chunk_sent)(void* host, uint64_t ctx, uint64_t player, int32_t chunk_x, int32_t chunk_z, uint32_t* out);
+    int32_t (*player_sent_chunks)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_entity_get)(void* host, uint64_t ctx, uint64_t entity, uint32_t what, double* out);
+    int32_t (*entity_hurt_animation)(void* host, uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+    int32_t (*live_entity_hurt_animation)(void* host, uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+    int32_t (*game_event_info)(void* host, uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*permission_list)(void* host, uint64_t ctx, uint32_t in_namespaces, const uint8_t* after_ptr, size_t after_len, uint32_t limit, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_minecart_explode)(void* host, uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
     int32_t (*live_raider)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_raider_membership)(void* host, uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid, uint32_t join);
 } CalciteHostV1;
@@ -4757,10 +4776,55 @@ CALCITE_V1_IMPORT("entity_swing") int32_t calcite_v1_entity_swing(uint64_t ctx, 
  * and base duration you choose. (ID 462)
  */
 CALCITE_V1_IMPORT("live_entity_swing_animation") int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
-/* Reads the current raid of a loaded raider. A pending change can give `conflict`. (ID 463) */
+/* Checks the sender for one chunk in the player's world. Never loads it. Returns `stale_handle`
+ * for a player who has left or who died and isn't in a world, `out_of_region` for one in another
+ * region, `wrong_phase` while their client is being reconfigured or they are changing worlds,
+ * `not_found` while their view is withheld during recording or replay, and `unsupported` in a call
+ * that can't reach their connection. (ID 463)
+ */
+CALCITE_V1_IMPORT("player_chunk_sent") int32_t calcite_v1_player_chunk_sent(uint64_t ctx, uint64_t player, int32_t chunk_x, int32_t chunk_z, uint32_t* out);
+/* Copies the chunks the server has sent to the player and still counts as sent. Requires a call
+ * with the player at hand. Returns `stale_handle` for a player who has left or who died and isn't
+ * in a world, `out_of_region` for one in another region, `wrong_phase` while their client is being
+ * reconfigured or they are changing worlds, `not_found` while their view is withheld during
+ * recording or replay, and `unsupported` in a call that can't reach their connection. (ID 464)
+ */
+CALCITE_V1_IMPORT("player_sent_chunks") int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+/* Reads one of the numbers of an entity that `live_entity_set` sets. So far that's only
+ * `fishing_max_distance`, and any other gives `unsupported`. Returns `bad_argument` for an entity
+ * that doesn't have the number and for a number that doesn't exist, and `stale_handle` for an
+ * entity that's gone. (ID 465)
+ */
+CALCITE_V1_IMPORT("live_entity_get") int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
+/* Queues a hurt animation if the call succeeds. The entity takes no damage or knockback. Only
+ * players tracking the entity see it, unless the player is shown their own animation. (ID 466)
+ */
+CALCITE_V1_IMPORT("entity_hurt_animation") int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+/* Shows a hurt animation immediately, with the same audience and direction as
+ * `entity_hurt_animation`. The entity takes no damage or knockback. (ID 467)
+ */
+CALCITE_V1_IMPORT("live_entity_hurt_animation") int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+/* Reads the range and vibration frequency of a built-in game event. A plugin's event returns
+ * `unsupported`. An unknown entry or one from another registry returns `bad_handle`. (ID 468)
+ */
+CALCITE_V1_IMPORT("game_event_info") int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap);
+/* Lists the permissions plugins have registered, even before anyone checks them. Explicit nodes
+ * come first, then namespaces, each in name order. A name registered as both appears twice. Read
+ * all pages in one callback. This never checks a player or asks a provider. While plugins load,
+ * the list has only what has been registered so far. (ID 469)
+ */
+CALCITE_V1_IMPORT("permission_list") int32_t calcite_v1_permission_list(uint64_t ctx, uint32_t in_namespaces, const uint8_t* after_ptr, size_t after_len, uint32_t limit, uint8_t* out_ptr, size_t out_cap);
+/* Detonates a TNT minecart immediately. Returns true if it exploded. The cart determines the blast
+ * power. A primed cart spares rails and their supports. With `tnt_explodes` off, only a primed
+ * cart is removed and there is no blast. Gives `conflict` if a guard refuses, the cart is already
+ * going off, another region owns it this tick, or its own motion or power isn't finite. Gives
+ * `not_found` in a chunk that isn't fully loaded. (ID 470)
+ */
+CALCITE_V1_IMPORT("live_minecart_explode") int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
+/* Reads the current raid of a loaded raider. A pending change can give `conflict`. (ID 471) */
 CALCITE_V1_IMPORT("live_raider") int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
 /* Joins or leaves a raid. Returns false if already in the requested state. An unknown raid gives
- * `not_found`. A guard, a different raid or an ineligible raider gives `conflict`. (ID 464)
+ * `not_found`. A guard, a different raid or an ineligible raider gives `conflict`. (ID 472)
  */
 CALCITE_V1_IMPORT("live_raider_membership") int32_t calcite_v1_live_raider_membership(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid, uint32_t join);
 

@@ -2479,13 +2479,73 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 
 Returnerer 0 når kallet lykkes.
 
+## live_entity_get
+
+Leser ett av tallene på en entitet som `live_entity_set` setter. Foreløpig er det bare `fishing_max_distance`, og alle andre gir `unsupported`. Gir `bad_argument` for en entitet som ikke har tallet og for et tall som ikke finnes, og `stale_handle` for en entitet som er borte.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 465 | 1.78 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten. |
+| `what` | [`enum:LiveField`](types.md#livefield) | Hvilket. |
+
+Resultat: `f64`. Tallet, 0 eller 1 for et som er sant eller usant.
+
+## live_entity_hurt_animation
+
+Viser treffanimasjonen med en gang. Mottakere og retning angis som for `entity_hurt_animation`. Entiteten tar ingen skade og blir ikke skjøvet tilbake.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 467 | 1.79 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Spilleren, moben eller rustningsstativet som skal se ut som om det blir truffet. |
+| `yaw` | `f32` | Retningen treffet kommer fra, i grader med klokken fra rett fram. Verdien må være endelig. Bare kameraet til spilleren som treffes, bruker den. |
+| `viewer` | [`handle:player`](README.md#handles) | Én mottaker, også spilleren som treffes. Uten mottaker vises treffet for alle som følger entiteten, unntatt spilleren som treffes. Nullhandlet er tillatt. |
+| `to_self` | `bool` | Vis treffet også til spilleren som treffes, i tillegg til mottakeren eller spillerne som følger entiteten. Ignoreres for andre entiteter. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_minecart_explode
+
+Sprenger en TNT-gruvevogn med én gang. Gir true hvis den eksploderer. Vognen bestemmer styrken. En vogn med tent lunte skåner skinnene og blokkene under dem. Når `tnt_explodes` er slått av, skjer det ingen eksplosjon, og bare vogner med tent lunte fjernes. Gir `conflict` hvis en beskyttelsesregel avviser det, vognen allerede eksploderer, en annen region eier den i dette tikket, eller vognens egen fart eller styrke ikke er endelig. Gir `not_found` i en chunk som ikke er helt lastet inn.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 470 | 1.83 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | En TNT-gruvevogn. |
+| `igniter` | [`handle:entity`](README.md#handles) | Hvem skaden tilskrives, eller 0 for den som tente lunten. Nullhandlet er tillatt. |
+| `speed` | `f64` | Farten i blokker per tikk. Mer fart gir en kraftigere eksplosjon, opp til 5. Oppgi -1 for vognens egen vannrette fart. En annen negativ verdi, eller en som ikke er endelig, gir `bad_argument`. |
+
+Returnerer 1 for ja og 0 for nei.
+
 ## live_raider
 
 Leser hvilket raid en innlastet angriper deltar i. En ventende endring kan gi `conflict`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 463 | 1.77 | live | `live` | `live` | versjonsuavhengig |
+| 471 | 1.84 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -2503,7 +2563,7 @@ Lar angriperen bli med i eller forlate et raid. Gir false hvis ønsket tilstand 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 464 | 1.77 | live | `live` | `live` | versjonsuavhengig |
+| 472 | 1.84 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_raider_membership(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid, uint32_t join);

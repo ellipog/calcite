@@ -1287,6 +1287,7 @@ Tritt auf, bevor ein Spieler einen Pfeil, eine Armbrustrakete, einen Wurftrank, 
 | `item` | `str` | nein | Die Register-ID des Projektilgegenstands oder des Stapels, aus dem es entstanden ist, etwa `minecraft:arrow`. Fehlt bei einem Angelhaken. Optional. |
 | `pos` | `vec3` | nein | Die Startposition in Blöcken. |
 | `velocity` | `vec3` | ja | Die Anfangsgeschwindigkeit in Blöcken pro Tick. Jede geänderte Komponente muss endlich sein und zwischen -10 und 10 liegen, beide Werte eingeschlossen. |
+| `fishing_max_distance` | `f64` | ja | Nur beim Auswerfen einer Angel. Wie weit sich der Haken höchstens vom Angler entfernen darf, in Blöcken, anfangs 32. Ein Handler kann einen Wert über 0 und bis 512 setzen und ihn nicht löschen. Optional. |
 
 ## recipe_book_place
 
@@ -1594,3 +1595,17 @@ Wird vor jedem Befehl auf der angeklickten Seite eines Schilds ausgelöst, wenn 
 | `pos` | `block_pos` | nein | Die Blockposition des Schilds. |
 | `front` | `bool` | nein | Wahr für die Vorderseite des Schilds, falsch für die Rückseite. |
 | `command` | `str` | ja | Der Befehl ohne den ersten führenden `/`, falls vorhanden. |
+
+## player_natural_spawning
+
+Wird höchstens einmal pro Tick für jeden Spieler außerhalb des Zuschauermodus aufgerufen, vor der natürlichen Mob-Erzeugung und nur, wenn eine Mob-Art unter ihrer Obergrenze liegt. Ein Spieler, dessen Verbindung gerade endet, wird nicht abgefragt und zählt mit dem Standardradius. Ein Abbruch nimmt den Beitrag dieses Spielers für diesen Tick zurück. Ein anderer Spieler kann denselben Chunk weiterhin zulassen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 101 | 1.82 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, auch im Kreativmodus. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Spielers. |
+| `radius` | `i32` | ja | Der Radius in Chunks, anfangs 8. Erlaubt sind ganze Zahlen von 0 bis 8. Bei 0 trägt der Spieler keine Chunks bei. Eine Gruppe kann nur in einem zulässigen Chunk entstehen, dessen Mitte horizontal weniger als das 16-Fache des Radius in Blöcken entfernt ist. |

@@ -2479,13 +2479,73 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 
 Devuelve 0 si la operación se completa correctamente.
 
+## live_entity_get
+
+Lee uno de los números de una entidad que cambia `live_entity_set`. Por ahora solo `fishing_max_distance`, y cualquier otro devuelve `unsupported`. Devuelve `bad_argument` para una entidad que no tiene ese número y para un número que no existe, y `stale_handle` para una entidad que ya no está.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 465 | 1.78 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad. |
+| `what` | [`enum:LiveField`](types.md#livefield) | Cuál. |
+
+Resultado: `f64`. El número, 0 o 1 para uno que es verdadero o falso.
+
+## live_entity_hurt_animation
+
+Muestra la animación de impacto de inmediato, con los mismos destinatarios y dirección que `entity_hurt_animation`. No causa daño ni empuja a la entidad.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 467 | 1.79 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | El jugador, mob o soporte para armaduras que parecerá recibir el golpe. |
+| `yaw` | `f32` | Dirección del impacto en grados, en sentido horario desde el frente. Debe ser un valor finito. Solo la usa la cámara del jugador afectado. |
+| `viewer` | [`handle:player`](README.md#handles) | Un destinatario, que puede ser el propio jugador afectado. Si se omite, lo ven todos los jugadores que siguen a la entidad salvo el afectado. Puede ser un identificador nulo. |
+| `to_self` | `bool` | Mostrarlo también al jugador afectado, además del destinatario o de quienes siguen a la entidad. Se ignora para otras entidades. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## live_minecart_explode
+
+Hace explotar una vagoneta con TNT de inmediato. Devuelve true si explota. La vagoneta determina la potencia. Si la mecha está encendida, se conservan los raíles y los bloques que los sostienen. Con `tnt_explodes` desactivado, no hay explosión y solo se retira la vagoneta si la mecha está encendida. Da `conflict` si una regla de protección lo rechaza, si la vagoneta ya está explotando, si en este tick pertenece a otra región o si su propio movimiento o su potencia no son finitos. Da `not_found` en un chunk que no está cargado del todo.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 470 | 1.83 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | Una vagoneta con TNT. |
+| `igniter` | [`handle:entity`](README.md#handles) | A quién se atribuye el daño, o 0 para quien encendió la mecha. Puede ser un identificador nulo. |
+| `speed` | `f64` | La velocidad en bloques por tick. A más velocidad, más fuerte es la explosión, hasta 5. Pasa -1 para usar la velocidad horizontal de la propia vagoneta. Otro valor negativo, o uno que no sea finito, da `bad_argument`. |
+
+Devuelve 1 si se cumple la condición y 0 si no.
+
 ## live_raider
 
 Consulta la incursión actual de un asaltante cargado. Un cambio pendiente puede dar `conflict`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 463 | 1.77 | live | `live` | `live` | independiente de la versión del protocolo |
+| 471 | 1.84 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -2503,7 +2563,7 @@ Une el asaltante a una incursión o lo retira. Devuelve false si ya está en el 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 464 | 1.77 | live | `live` | `live` | independiente de la versión del protocolo |
+| 472 | 1.84 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_raider_membership(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid, uint32_t join);

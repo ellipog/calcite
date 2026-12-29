@@ -114,6 +114,12 @@ Podobnie jak inne wywołania sieciowe dotyczące klienta, przechwytywanie jego p
 
 Jeśli wtyczka przechwytuje pakiety uzgadniania połączenia, Calcite uruchamia łańcuch funkcji przechwytujących dla najwyżej 16 takich pakietów na tick gry, łącznie dla wszystkich połączeń. Po osiągnięciu limitu pozostałe pakiety uzgadniania i następujące po nich pakiety muszą poczekać. W kolejnych tickach Calcite obsługuje oczekujące pakiety uzgadniania w kolejności przyjmowania połączeń. Gdy żadna wtyczka nie przechwytuje tych pakietów, limit nie obowiązuje.
 
+Aby wybrać wirtualny host, użyj `calcite.handshake` podczas przechwytywania pakietu uzgadniania połączenia z uprawnieniem `raw_packets` i ustaloną odpowiednią wersją protokołu. `server_hostname(ctx)` odczytuje nazwę przed zapytaniem lub pierwszym znacznikiem. `set_server_hostname(ctx, name)` zmienia tylko tę nazwę, zachowując zapytanie, znaczniki, protokół, port i cel połączenia. Adres klienta, jego tożsamość i sesja pozostają bez zmian. Obserwatorzy nie mogą zmieniać nazwy.
+
+`server_hostname` zwraca adres, z którym połączył się klient. Jeśli domena ma rekord SRV, jest to cel tego rekordu, a nazwę wpisaną przez gracza podaje `typed_host` z `connection_info`. Zmiana nazwy nie zmienia `typed_host`. Wielkość liter i kropka na końcu są takie, jakie wysłał klient, więc pomijaj obie przy porównywaniu. `set_server_hostname` wychodzi od pakietu uzgadniania w postaci, w jakiej otrzymało go wywołanie, i zastępuje wcześniejsze `handshake_replace` z tego samego wywołania.
+
+Nazwa nie może być pusta i może zawierać tylko litery i liczby Unicode oraz `.`, `-` lub `_`. Całe pole wraz z istniejącym przyrostkiem może mieć najwyżej 1024 jednostki kodowe UTF-16. Nieprawidłowa nowa nazwa powoduje zwrócenie `bad_argument`, a błędny format pakietu uzgadniania połączenia zwraca `bad_layout`.
+
 | Wywołanie | Działanie | Możliwe błędy |
 | --- | --- | --- |
 | `packet_intercept(state, direction, packet, priority)` | Podczas ładowania rejestruje i zwraca subskrypcję danego typu pakietu. | `unsupported` przy logowaniu. `bad_argument` przy nieprawidłowym stanie lub kierunku, identyfikatorze poza zakresem pakietów dla tego stanu i kierunku albo priorytecie wyższym niż `PRIORITY_OBSERVE`. `denied` dla pakietów wymienionych powyżej oraz pakietów serwera [zastrzeżonych dla Calcite](#what-an-interception-may-change). `wrong_phase` po załadowaniu wtyczki. |
@@ -179,6 +185,28 @@ Po zakończeniu wywołania sieciowego pakiet jest wysyłany przez połączenie, 
 | `stale_handle` | W wywołaniu sieciowym wskazano inne połączenie. Z regionu lub instancji globalnej użyto uchwytu bieżącego połączenia lub wskazano gracza, który opuścił grę albo właśnie ją opuszcza. |
 | `bad_handle` | `connection` nie jest uchwytem połączenia. |
 | `budget_exceeded` | Zmiany zakolejkowane w tym wywołaniu przekroczyły 8 MiB. |
+
+### Rysowanie na mapie {#drawing-on-a-map}
+
+Za pomocą `calcite.maps` wyślesz prostokąt pikseli do jednego połączenia. Wysyłanie wymaga `raw_packets` i protokołu 779. Ozdoby i zapisane dane mapy pozostają bez zmian. Kolejne aktualizacje z serwera mogą zakryć rysunek. `filled_map(id)` tworzy przedmiot dla istniejącego identyfikatora. `map_id(ctx, item)` go odczytuje. Pobierz skalę i stan blokady przez `live_map` w aktywnej instancji.
+
+Każdy odmienny widok wymaga osobnego `Canvas`. `Canvas.new()` zaczyna od przezroczystego tła. `Canvas.new(base)` przyjmuje 16 384 bajty w kolejności wierszy. W `put` i `fill` wartość `none` odsłania tło. Bajty 0–3 rysują przezroczyste piksele, a wartości 248–255 są nieprawidłowe. `draw` sprawdza całe źródło przed przycięciem do współrzędnych 0–127. `packed` łączy `map_color` bloku z odcieniem od 0 do 3. Przekaż do `Palette.from_rgb` swoje 244 kolory w kolejności bajtów 4–247. `nearest` sprawdza co najwyżej 244 kolory i zwraca 0 dla wartości alfa poniżej 128.
+
+```calx
+import calcite.{AbiError, LiveCtx, LiveMap, Player}
+import calcite.maps.{Canvas, HIGH, packed}
+
+pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+    _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
+    let patch = canvas.changes() else return
+    try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
+    canvas.acknowledge(patch)
+}
+```
+
+`snapshot()` zwraca cały widok. Wyślij go najpierw, także gdy płótno ma tło. `changes()` zwraca jeden prostokąt, który obejmuje też piksele między zmianami. Płótno nie zna pikseli zapisanej mapy, więc bez tła są one przezroczyste. Wywołaj `acknowledge(patch)` po dodaniu do kolejki wszystkich zamierzonych wysyłek tego prostokąta. Piksele zmienione po `changes()` nadal czekają na wysłanie.
+
+Płótno pozostaje w pamięci tylko w aktywnej instancji albo w `Global` wtyczki Wasm. Pamięć zwykłej wtyczki natywnej jest czyszczona po każdym wywołaniu. Zbuduj tam płótno od nowa i wyślij `snapshot()`.
 
 ## Kanały do przesyłania własnych danych {#custom-payload-channels}
 

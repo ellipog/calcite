@@ -9,6 +9,10 @@ description: プレイヤーの検索、プレイヤーの位置の読み取り�
 
 死亡画面のプレイヤーはまだオンラインです。インベントリ、満腹度、経験値、進捗は読み取れますが、それらを変更する呼び出しやプレイヤーのエンティティを使う呼び出しは、リスポーンするまで `stale_handle` で失敗します。古いバージョンの Calcite では読み取りも失敗します。
 
+生きているプレイヤーの状態を取得するには、`calcite.player_history.{PlayerHistory}` をインポートし、リージョン、サーバー、またはライブのハンドラーで `try PlayerHistory.read(ctx, player)` を呼びます。死亡画面のスコア、睡眠時間、消耗度、既知の場合は前のゲームモード、エンドロールを見たかどうか、スカルクシュリーカーの警告情報を取得できます。最後に死亡した場所と指定したリスポーン地点はそれぞれ存在しないことがあります。ディメンション ID とブロックの位置だけでは、安全にリスポーンできるかどうかは分かりません。
+
+エンティティの複合タグ全体を一度読み取ります。`entity_nbt_read` と同じリージョンの制限と 1 MiB の上限があります。呼び出し中は結果を再利用してください。複合タグが手元にある場合は `PlayerHistory.from_nbt(tag)` を使います。
+
 ```calx
 import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
 import calcite.attrs.{on, plugin}
@@ -77,6 +81,24 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_inventory(player)` | この呼び出しで使うプレイヤーのインベントリ。[インベントリ](inventories.md)を参照してください。 | `out_of_region`、`stale_handle`。 |
 | `player_selected_slot(player)` | プレイヤーが現在選択しているホットバーのスロット番号（`0`〜`8`、`player_inventory` のホットバーと同じ番号）。 | `out_of_region`、`stale_handle`。 |
 | `player_merchant(player)` | プレイヤーが開いている取引メニューの `Merchant`：商人の `entity`、村人の取引経験値 `xp` とレベル `level`、`flags`（1 は行商人ではなく村人、2 は職業ブロックがある）。行商人の `xp` と `level` は 0 です。 | 取引メニューが開いていなければ `not_found`。`out_of_region`、`stale_handle`。 |
+
+1 チャンクなら `player_chunk_sent(player, chunk_x, chunk_z)` を使います。複数なら `player_sent_chunks(player)` を一度呼び、`contains(x, z)`、`contains_key(key)`、`next()` を使います。初回の送信を待つチャンクは、サーバーが既にエンティティを追跡していても含まれません。どちらもチャンクを読み込まず、クライアントの応答も待ちません。取得したスナップショットは変化しません。送り直しが必要なチャンクは、待っている間は送信済みになりません。ライブインスタンスの `chunk_watch` では、これから送るチャンクはまだ含まれません。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.sent_chunks.{SentChunks}
+
+pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
+    var chunks = try SentChunks.read(try ctx.player_sent_chunks(p))
+    var count = 0
+    while let chunk = chunks.next() {
+        if chunk.z < 0 { count += 1 }
+    }
+    return count
+}
+```
+
+`next()` の結果にはワールドと X、Z があります。`key()` は下位 32 ビットに X、上位 32 ビットに Z を格納します。`rewind()` で先頭に戻ります。退出したプレイヤーや、死亡してどのワールドにもいないプレイヤーには `stale_handle`、別のリージョンのプレイヤーには `out_of_region`、クライアントの再設定中やワールドの移動中は `wrong_phase`、記録や再生中に表示が非公開の間は `not_found`、接続を参照できない呼び出しでは `unsupported` を返します。
 
 ## プレイヤーの変更 {#changing-a-player}
 
