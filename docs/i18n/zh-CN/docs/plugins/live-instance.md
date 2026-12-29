@@ -542,6 +542,7 @@ pub fn pig_files() -> (Json, Json) ! AbiError {
 | `block_get`、`block_set`、`blocks_read`、`blocks_write` | `out_of_region` | `live_block_get`、`live_block_set`、`live_blocks_read` |
 | `entity_spawn` 以及对区域内实体的其他调用 | `wrong_phase` 或 `unsupported` | `live_entity_spawn` 及其他函数 |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
+| `player_teleport_request` | `wrong_phase` | `live_entity_place` |
 
 `command_run_console` 执行的命令也在调用之后运行，因此不能在同一次调用中读取其效果。
 

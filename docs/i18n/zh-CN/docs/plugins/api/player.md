@@ -1462,13 +1462,32 @@ int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t tic
 
 成功时返回 0。
 
+## player_teleport_request
+
+请求在目标区块就绪后传送玩家。需要订阅 `player_teleport_result`。即使目标在同一区域，也要等到同步点。未订阅或不在自己的调用中时返回 `wrong_phase`，该玩家已有 8 个请求或整个服务器（所有插件合计）已有 256 个请求待处理时返回 `budget_exceeded`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.89 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `to` | [`layout:Location`](types.md#location) | 绝对目标位置。 |
+
+结果： `i64`. 正数请求编号。此时尚未确认到达。
+
 ## player_change_server
 
 通过玩家现有的连接，将其送往群组服中的另一台服务器。请求会进入队列：发出调用的处理程序或回调返回后，触发 `player_change_server`，取消则放弃此次传送。在另一台服务器有位置之前，玩家继续在此处游戏。若没有位置，玩家会留下，并在聊天中得知原因。若服务器不在群组服中，返回 `not_found`；若为此服务器，返回 `bad_argument`；在 `player_transfer` 或 `player_change_server` 的处理程序中返回 `denied`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 480 | 1.89 | region, server, live | `player_admin` | `core` | 不绑定协议版本 |
+| 481 | 1.90 | region, server, live | `player_admin` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);

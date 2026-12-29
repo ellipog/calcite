@@ -1642,13 +1642,30 @@ Gracz lub żywa istota spadła na blok. Anuluj, aby pominąć reakcję bloku na 
 | `state` | `u32` | nie | Identyfikator stanu bloku w czasie działania. |
 | `distance` | `f64` | tak | Wysokość upadku w blokach, skończona i nieujemna. |
 
+## player_teleport_result
+
+Wynik trafia tylko do instancji wtyczki, która wywołała `player_teleport_request`. Wymaga `world_write`. Miejsce docelowe jest podane tylko po udanej teleportacji.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 104 | 1.89 | global | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `request` | `i64` | nie | Numer zwrócony przez wywołanie. |
+| `reason` | `str` | nie | `moved` po udanej teleportacji, `unavailable`, gdy gracz wyszedł, nie żyje lub się odradza albo brakuje świata, `unloaded` przy braku chunków lub `denied` w razie odmowy. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat po teleportacji. Opcjonalne. |
+| `position` | `vec3` | nie | Położenie stóp po przekierowaniach. Opcjonalne. |
+| `yaw` | `f32` | nie | Końcowy kąt obrotu w poziomie w stopniach. Opcjonalne. |
+| `pitch` | `f32` | nie | Końcowy kąt nachylenia w stopniach. Opcjonalne. |
+
 ## player_change_server
 
 Gracz ma zostać przeniesiony na inny serwer sieci za pomocą `player_change_server`. Po anulowaniu pozostaje tutaj. Zdarzenie nie jest wywoływane, gdy sieć odsyła gracza na serwer wejściowy, na przykład po wyrzuceniu.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 104 | 1.89 | region | tak | `core` |
+| 105 | 1.90 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |

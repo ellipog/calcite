@@ -1462,13 +1462,32 @@ int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t tic
 
 Returnerer 0 når kallet lykkes.
 
+## player_teleport_request
+
+Be om å teleportere en spiller når målchunkene er klare. Krever abonnement på `player_teleport_result`. Forespørselen venter på barrieren også innenfor én region. Gir `wrong_phase` utenfor eget kall eller uten abonnement og `budget_exceeded` når 8 reiser venter for denne spilleren eller 256 på serveren, alle plugins medregnet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.89 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+| `to` | [`layout:Location`](types.md#location) | Det absolutte målet. |
+
+Resultat: `i64`. Et positivt forespørselsnummer. Det bekrefter ennå ingen ankomst.
+
 ## player_change_server
 
 Sender en spiller til en annen server i nettverket på forbindelsen spilleren allerede har. Flyttingen legges i kø. Når håndtereren eller callbacken som utførte kallet, returnerer, utløses `player_change_server`, og avbryter du, droppes flyttingen. Spilleren spiller videre her til den andre serveren har plass. Har den ikke det, blir spilleren her og får vite hvorfor i chatten. Returnerer `not_found` for en server som ikke er med i nettverket, `bad_argument` for denne serveren og `denied` i en håndterer for `player_transfer` eller `player_change_server`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 480 | 1.89 | region, server, live | `player_admin` | `core` | versjonsuavhengig |
+| 481 | 1.90 | region, server, live | `player_admin` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);

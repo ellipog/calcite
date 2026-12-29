@@ -1462,13 +1462,32 @@ int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t tic
 
 Devuelve 0 si la operación se completa correctamente.
 
+## player_teleport_request
+
+Solicita teletransportar al jugador cuando estén listos los chunks de destino. Requiere una suscripción a `player_teleport_result`. Espera a la barrera incluso dentro de una región. Devuelve `wrong_phase` fuera de la llamada propia o sin suscripción y `budget_exceeded` con 8 viajes en espera para este jugador o 256 en el servidor, contando todos los plugins.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.89 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador de esta región. |
+| `to` | [`layout:Location`](types.md#location) | El destino absoluto. |
+
+Resultado: `i64`. Un número de solicitud positivo. Todavía no confirma la llegada.
+
 ## player_change_server
 
 Envía a un jugador a otro servidor de la red con la conexión que ya tiene. El envío queda en cola. Cuando retorna el manejador o callback que hizo la llamada, se dispara `player_change_server`, y cancelarlo descarta el envío. El jugador sigue jugando aquí hasta que el otro servidor tenga sitio para él. Si no lo tiene, se queda y el chat le dice por qué. Devuelve `not_found` para un servidor que no está en la red, `bad_argument` para este mismo y `denied` en un manejador de `player_transfer` o `player_change_server`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 480 | 1.89 | region, server, live | `player_admin` | `core` | independiente de la versión del protocolo |
+| 481 | 1.90 | region, server, live | `player_admin` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);

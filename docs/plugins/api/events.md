@@ -1642,13 +1642,30 @@ A player or living entity has fallen onto a block. Cancel to skip the block's fa
 | `state` | `u32` | no | The block state's runtime ID. |
 | `distance` | `f64` | yes | How far it fell in blocks, finite and at least zero. |
 
+## player_teleport_result
+
+The result of `player_teleport_request`, sent only to the plugin load that asked. Requires `world_write`. Only a completed move includes its destination.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 104 | 1.89 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `request` | `i64` | no | The number returned by the call. |
+| `reason` | `str` | no | `moved`, `unavailable` for a lost, dead or respawning player or a lost world, `unloaded` for missing chunks or `denied` for a refused move. |
+| `world` | [`handle:world`](README.md#handles) | no | The world after the move. Optional. |
+| `position` | `vec3` | no | The player's feet after redirects. Optional. |
+| `yaw` | `f32` | no | The resulting yaw in degrees. Optional. |
+| `pitch` | `f32` | no | The resulting pitch in degrees. Optional. |
+
 ## player_change_server
 
 A player is about to be sent to another server of the network by `player_change_server`. Cancelling keeps them here. It doesn't fire for a player the network sends back to its entry, such as after a kick.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 104 | 1.89 | region | yes | `core` |
+| 105 | 1.90 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |

@@ -1462,13 +1462,32 @@ int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t tic
 
 Returns 0 on success.
 
+## player_teleport_request
+
+Ask to teleport a player once the destination chunks are ready. Requires a `player_teleport_result` subscription. The request waits at the barrier even within one region. Returns `wrong_phase` outside the owning call or without the subscription and `budget_exceeded` with 8 trips waiting for this player or 256 on the server, all plugins counted.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.89 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+| `to` | [`layout:Location`](types.md#location) | The absolute destination. |
+
+Result: `i64`. A positive request number. It says nothing about arrival yet.
+
 ## player_change_server
 
 Sends a player to another server of the network, on the connection they have. The send is queued: once the handler or callback that made the call returns, `player_change_server` fires, and a cancel drops the send. The player plays on here until the other server has a place for them. If it has none, they stay and are told why in chat. Returns `not_found` for a server that isn't in the network, `bad_argument` for this one, and `denied` in a `player_transfer` or `player_change_server` handler.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 480 | 1.89 | region, server, live | `player_admin` | `core` | version-resilient |
+| 481 | 1.90 | region, server, live | `player_admin` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);

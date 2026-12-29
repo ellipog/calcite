@@ -1462,13 +1462,32 @@ int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t tic
 
 Returnerar 0 vid framgång.
 
+## player_teleport_request
+
+Begär att en spelare teleporteras när målområdets chunkar är klara. Kräver en prenumeration på `player_teleport_result`. Begäran väntar på barriären även inom en region. Ger `wrong_phase` utanför det egna anropet eller utan prenumeration och `budget_exceeded` när 8 resor väntar för den här spelaren eller 256 på servern, alla pluginer inräknade.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.89 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren i den här regionen. |
+| `to` | [`layout:Location`](types.md#location) | Det absoluta målet. |
+
+Resultat: `i64`. Ett positivt begäransnummer. Det bekräftar ännu ingen ankomst.
+
 ## player_change_server
 
 Skickar en spelare till en annan server i nätverket på anslutningen spelaren redan har. Flytten ställs i kö: när hanteraren eller återanropet som gjorde anropet returnerar utlöses `player_change_server`, och ett avbrott släpper flytten. Spelaren spelar vidare här tills den andra servern har plats. Har den inte det stannar spelaren och får veta varför i chatten. Returnerar `not_found` för en server som inte ingår i nätverket, `bad_argument` för den här servern och `denied` i en hanterare för `player_transfer` eller `player_change_server`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 480 | 1.89 | region, server, live | `player_admin` | `core` | versionstålig |
+| 481 | 1.90 | region, server, live | `player_admin` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);

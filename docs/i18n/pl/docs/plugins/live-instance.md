@@ -542,6 +542,7 @@ Poniższe funkcje nie działają w tym zakresie. Skorzystaj z ich odpowiedników
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
 | `entity_spawn` i inne operacje na bytach w regionie | `wrong_phase` lub `unsupported` | `live_entity_spawn` i pozostałe funkcje tego rodzaju |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
+| `player_teleport_request` | `wrong_phase` | `live_entity_place` |
 
 Polecenie zlecone przez `command_run_console` również wykonuje się po zakończeniu wywołania, więc jego skutków nie da się odczytać w tym samym wywołaniu.
 
