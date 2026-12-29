@@ -7,7 +7,7 @@
 
 Calcite は、[Calx](https://calxlang.com) でゼロから書かれた Minecraft: Java Edition 26.4.1 用のサーバーです。プレイヤーは通常のゲームからそのまま参加できます。ワールド、データパック、`server.properties` は、Mojang 公式サーバー（バニラ）と同じものを読み書きします。
 
-[ダウンロード](https://calcitemc.com/ja/download) · [ドキュメント](https://calcitemc.com/ja/docs) · [プラグイン](https://calcitemc.com/ja/plugins) · [Discord](https://calcitemc.com/discord)
+[ダウンロード](https://calcitemc.com/ja/download) · [ドキュメント](https://calcitemc.com/ja/docs) · [プラグイン](https://calcitemc.com/ja/plugins) · [統計](https://calcitemc.com/ja/github) · [Discord](https://calcitemc.com/discord)
 
 [English](../../README.md) · [简体中文](README.zh-CN.md) · 日本語 · [Español](README.es.md) · [Português](README.pt-BR.md) · [Norsk](README.nb.md) · [Svenska](README.sv.md) · [Deutsch](README.de.md) · [Polski](README.pl.md)
 
