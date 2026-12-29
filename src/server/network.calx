@@ -361,7 +361,7 @@ import world.brain.{BrainTable, MEMORY_ATTACK_TARGET, MEMORY_BREEZE_JUMP_TARGET,
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, EntityCollision, counted_ground, eyes_at, scaled_eye_height, scaled_pose_size}
 import world.push_ups.{lift_by, shape_bounds}
 import world.entities.{AreaEffect, FallShare, AreaPlayer, AreaTargets, NearTnt, Blasted, Blow, BOATS, PROPS, worn_masks, GhastSync, body_looted, snapshot_looted, stand_asked, CARTS, HANGING, Hit, Impact, Redirect, Related, Entities, EntityMail, ShooterEffect, RideEvent, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, MobAttack, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
-import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, HORSE_TYPES, HOSTILE_SOURCE, NEUTRAL_SOURCE, PLAYERS_SOURCE, TAMABLE_TYPES, among, across_enough, angles_set, bool_or, death_loot_table_problem, entity_base_problems, FieldErrors, insecure_uuid, int_or, living_base_problems, load_problems, loaded_angles, loaded_motion, player_problems, uuid_problem, on_pos_of, push_between, rotated_delta, short_or, splash_draws, stood_on_at, support_of}
+import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, HORSE_TYPES, HOSTILE_SOURCE, NEUTRAL_SOURCE, PLAYERS_SOURCE, TAMABLE_TYPES, among, across_enough, angles_set, bool_or, death_loot_table_problem, entity_base_problems, FieldErrors, insecure_uuid, int_or, living_base_problems, load_problems, loaded_angles, loaded_motion, player_problems, uuid_problem, on_pos_of, push_between, rotated_delta, short_or, splash_draws, stood_on_at, support_of, tag_bits}
 import world.uuids.{uuid_of, uuid_tag}
 import world.item_binding.{allowed as binding_allows, bound as soulbound}
 import world.conduit.{conduit_ambient}
@@ -460,7 +460,7 @@ import world.bone_meal.{BONE_MEAL_USE, Meal, grow_crop, grow_water_plant}
 import world.copper.{waxed_state}
 import world.game_events.{force_step, post, vibration_data_changed}
 import world.transformers.{Transformers, transform_at}
-import world.loot.{Asks, Drawless, LentAttribute, LentEntity, LentEnvironment, LootLoan, WorldReads, asks_of, effect_block_at, effect_list, effect_state, item_filtered_value, with_properties, writes_blocks}
+import world.loot.{Asks, Drawless, LentAttribute, LentEntity, LentEnvironment, LootLoan, WorldReads, asks_of, effect_block_at, effect_list, effect_state, item_filtered_value, nbt_fields, reads_place_alone, with_properties, writes_blocks}
 import world.lent_world.{LentBoard, LentWorld}
 import world.containers.{chest_connected_pos}
 import worldgen.generator.{GenTime, RegistryGenTables, TerrainHook, TerrainRegistries, same_but_uuid, setup_data, setup_shared_data, start_template_service}
@@ -11142,6 +11142,9 @@ struct LocationCriterion {
     reads: WorldAsks
 }
 
+// The most of them kept at once, `kept_asks`.
+const MOST_ASKS_KEPT: usize = 4096
+
 // What a table, condition, modifier or provider asks of the world and the entities a roll's of,
 // which only a reload changes.
 struct WorldAsks {
@@ -11149,6 +11152,13 @@ struct WorldAsks {
     stores: List<String>
     attributes: List<String>
     texts: List<(String, Tag)>
+    // Whether it's a condition that reads nothing but where `this` is and its ticks,
+    // `reads_place_alone`.
+    place_alone: bool = false
+    // Where all it reads of the data of `this` is some of its fields, `nbt_fields`, those, and the
+    // rest of `asks`.
+    fields: JavaHashMap<String, Tag>? = none
+    beside: Asks = Asks()
 }
 
 /// Per-dimension, per-selector cached setup for `Test.Predicate` so `world_loot`, `shared_env`,
@@ -11610,6 +11620,8 @@ pub struct Network {
     slot_entity_id: List<i32> = List<i32>()
     cond_reqs_epoch: i64 = -1
     cond_reqs_cache: Map<String, Shared<CachedCondition>> = Map<String, Shared<CachedCondition>>()
+    // What the loot rolled and tested asks of the world, by its ID or SNBT, `kept_asks`.
+    asks_kept: Map<String, Shared<WorldAsks>> = Map<String, Shared<WorldAsks>>()
     simple_trigger_plans: Map<String, Shared<SimpleTriggerPlan>> = Map<String, Shared<SimpleTriggerPlan>>()
     // The criteria of `inventory_changed` that `inventory_may_hold` keeps of an item, by its ID,
     // and those of the location triggers, by the trigger, of the listeners every player starts
@@ -52824,6 +52836,7 @@ impl Network {
     // Forgets every criterion's conditions read, as the packs or their advancements change.
     fn clear_conditions(mut self) {
         self.cond_reqs_cache.clear()
+        self.asks_kept.clear()
         self.simple_trigger_plans.clear()
         self.inventory_plans.clear()
         self.recipe_plan = none
@@ -52907,12 +52920,44 @@ impl Network {
         return LocationCriterion { key: key.copy(), conditions: conditions, location: location.copy(), reads: Network.world_asks(loot, location) }
     }
 
+    // `world_asks` of `t`, which `key` tells from others, `loot_key`: read once, then kept till the
+    // packs are read again. Macro functions may give no end of inline ones, so there's a most kept.
+    fn kept_asks(mut self, loot: Loot, key: String, t: Tag) -> Shared<WorldAsks> {
+        self.fit_conditions(loot)
+        if let found = self.asks_kept.find(key) {
+            return found.copy()
+        }
+        let reads = Shared(Network.world_asks(loot, t))
+        if self.asks_kept.len() >= MOST_ASKS_KEPT {
+            self.asks_kept.clear()
+        }
+        self.asks_kept.insert(key.copy(), reads.copy())
+        return reads
+    }
+
+    // `world_asks` of `t`, kept where it's named by its ID, `kept_asks`.
+    fn asks_read(mut self, loot: Loot, t: Tag) -> Shared<WorldAsks> {
+        if let Tag.Str(id) = t {
+            return self.kept_asks(loot, id, t)
+        }
+        return Shared(Network.world_asks(loot, t))
+    }
+
     fn world_asks(loot: Loot, t: Tag) -> WorldAsks {
         var stores = List<String>()
         provider_storages(loot, t, mut stores)
         var attributes = List<String>()
         provider_attributes(loot, t, mut attributes)
-        return WorldAsks { asks: asks_of(loot, t.copy()), stores: stores, attributes: attributes, texts: texts_to_resolve(loot, t.copy()) }
+        let asks = asks_of(loot, t.copy())
+        let texts = texts_to_resolve(loot, t.copy())
+        let alone = not entities_asked(asks) and not asks.scores and stores.is_empty() and attributes.is_empty() and texts.is_empty() and reads_place_alone(loot, t)
+        var out = WorldAsks { asks: asks.copy(), stores: stores, attributes: attributes, texts: texts, place_alone: alone }
+        if asks.data and not asks.related and not asks.looking and not asks.components and asks.slots.is_empty() {
+            out.fields = nbt_fields(loot, t)
+            out.beside = asks
+            out.beside.data = false
+        }
+        return out
     }
 
     // Return the decoded condition on a miss so the first evaluation can use it too.
@@ -137224,7 +137269,7 @@ impl Network {
             _ => return none,
         }
         match key {
-            "Pos" | "Motion" | "Rotation" | "fall_distance" | "Fire" | "Air" | "OnGround" | "Invulnerable" | "PortalCooldown" | "UUID" | "NoGravity" | "Health" | "CustomName" | "CustomNameVisible" | "Silent" | "Glowing" | "HasVisualFire" | "Tags" | "data" => {},
+            "Pos" | "Motion" | "Rotation" | "fall_distance" | "Fire" | "Air" | "OnGround" | "Invulnerable" | "PortalCooldown" | "UUID" | "NoGravity" | "Health" | "HurtTime" | "CustomName" | "CustomNameVisible" | "Silent" | "Glowing" | "HasVisualFire" | "Tags" | "data" => {},
             _ => return none,
         }
         let Accessor.Entity(d, id) = a else return none
@@ -140233,7 +140278,7 @@ impl Network {
                 let pos = ChunkPos { x: mth_floor(px) >> 4, z: mth_floor(pz) >> 4 }
                 return if self.levels[s.dim].chunk_loaded(pos) { 1 } else { 0 }
             },
-            Condition.Predicate(p) => return if try self.predicate_holds(s, p) { 1 } else { 0 },
+            Condition.Predicate(p, key) => return if try self.predicate_holds(s, p, key) { 1 } else { 0 },
             Condition.Items(target, slots, test) => {
                 // `countItems`: the counts of the stacks in the slots, each owner's in turn, the
                 // predicate holds for.
@@ -140292,12 +140337,21 @@ impl Network {
     // with `COMMAND`'s parameters, where the source is its origin and its entity, where it has
     // one, `THIS_ENTITY`, drawing from the level's random, as a context made with no random
     // sequence draws. What it asks that loot can't tell, the level says it can't do.
-    fn predicate_holds(mut self, s: Source, p: Tag) -> bool ! Failure {
+    // `key` tells it from others, `loot_key`.
+    fn predicate_holds(mut self, s: Source, p: Tag, key: String) -> bool ! Failure {
         let d = s.dim
         let shared = self.levels[d].world_loot() else fail Failure.alone(Component.literal(cmd_cant_test_predicates_no_loot(self.active_cmd_locale)))
         let env = self.levels[d].shared_env() else fail Failure.alone(Component.literal(cmd_cant_test_predicates_no_blocks(self.active_cmd_locale)))
         let Env { facts: f, .. } = env.value
-        let params = self.command_params(s, p)
+        let reads = self.kept_asks(shared.value, key, p)
+        var params = LootParams { origin: some((s.x, s.y, s.z)) }
+        if let who = source_picked(s) {
+            params.this = self.looted_for(who, reads.value)
+            params.this_entity = true
+        }
+        if not reads.value.place_alone or params.this == none {
+            self.give_reads(d, reads.value, mut params)
+        }
         var missing = List<String>()
         var random = self.levels[d].lend_level_random()
         let holds = condition_holds(shared.value, f, self.levels[d], mut random, p, params, mut missing)
@@ -140306,6 +140360,36 @@ impl Network {
             self.levels[d].unimplemented(m)
         }
         return holds
+    }
+
+    // What the condition of `reads` reads of the entity `who`, and of what's about it, without
+    // their teams, which `give_asked` gives: no more than that where it's little, as a pack may
+    // test one of every mob each tick.
+    fn looted_for(mut self, who: Picked, reads: WorldAsks) -> LootEntity? {
+        match who {
+            Picked.Player(slot) => {
+                if reads.place_alone and slot < self.connections.len() {
+                    if let held = self.connections[slot] {
+                        let con = held.value else panic("empty conn")
+                        return some(LootEntity { kind: String("minecraft:player"), id: some(con.player.entity_id), at: some((con.player.x, con.player.y, con.player.z)), tick_count: con.player.own_ticks })
+                    }
+                }
+            },
+            Picked.Entity(d, id) => {
+                if reads.fields != none {
+                    self.live_data_asked(d, id)
+                }
+                if d < self.entities.len() {
+                    if let held = self.entities[d] {
+                        let es = held.value else panic("empty es")
+                        if let e = little_read(es, id, reads, List<(i32, LootEntity)>()) {
+                            return some(e)
+                        }
+                    }
+                }
+            },
+        }
+        return self.loot_entity_asked(who, reads.asks, false)
     }
 
     // The loot parameters a command gives, `COMMAND`'s (D570): where the source is, `ORIGIN`, and
@@ -144942,15 +145026,15 @@ impl Network {
     }
 
     // What the loot `t` asks of a roll's entities, as the level `d`'s loot names it (CAL-494).
-    fn asks_in_level(self, d: usize, t: Tag) -> Asks {
+    fn asks_in_level(mut self, d: usize, t: Tag) -> Asks {
         let shared = self.levels[d].world_loot() else return Asks()
-        return asks_of(shared.value, t)
+        return self.asks_read(shared.value, t).value.asks.copy()
     }
 
     // What loot reads of the entity `who`, with what `asks` asks of it (CAL-494): a player's,
     // `looted`, or another's, `loot_entity_asked`, the entities about it to two more where
     // they're asked; and each one's team, `getTeam`, by its name as a score holder.
-    fn loot_entity_asked(mut self, who: Picked, asks: Asks) -> LootEntity? {
+    fn loot_entity_asked(mut self, who: Picked, asks: Asks, teams: bool = true) -> LootEntity? {
         match who {
             Picked.Player(slot) => {
                 let con = self.take_conn(slot) else return none
@@ -144985,7 +145069,7 @@ impl Network {
                 let es = self.take_entities(d)
                 let e = es.list.loot_entity_asked(id, asks, 2, players)
                 self.put_entities(d, es)
-                return some(self.with_teams(e))
+                return some(if teams { self.with_teams(e) } else { e })
             },
         }
     }
@@ -145434,20 +145518,25 @@ impl Network {
     // What a roll in the level `d` reads of the world and of its context's entities, as `t`, the
     // table, condition, modifier or provider rolled, asks it, as vanilla's `LootContext` reads them
     // off its level as it goes (CAL-674): each of its entities with what `t` asks of it beyond
-    // what its caller read, read again by its ID, `asked_again`; then `give_world`'s, about its
+    // what its caller read, read again by its ID, `asked_again`; then `give_asked`'s, about its
     // origin.
     fn give_context(mut self, d: usize, loot: Loot, t: Tag, params: mut LootParams) {
-        let asks = asks_of(loot, t.copy())
-        if entities_asked(asks) {
-            params.this = self.asked_again(d, params.this.copy(), asks)
-            params.attacker = self.asked_again(d, params.attacker.copy(), asks)
-            params.direct_attacker = self.asked_again(d, params.direct_attacker.copy(), asks)
-            params.attacking_player = self.asked_again(d, params.attacking_player.copy(), asks)
-            params.target = self.asked_again(d, params.target.copy(), asks)
-            params.interacting = self.asked_again(d, params.interacting.copy(), asks)
+        let reads = self.asks_read(loot, t)
+        self.give_reads(d, reads.value, mut params)
+    }
+
+    // `give_context` of what `reads` asks.
+    fn give_reads(mut self, d: usize, reads: WorldAsks, params: mut LootParams) {
+        if entities_asked(reads.asks) {
+            params.this = self.asked_again(d, params.this.take(), reads.asks)
+            params.attacker = self.asked_again(d, params.attacker.take(), reads.asks)
+            params.direct_attacker = self.asked_again(d, params.direct_attacker.take(), reads.asks)
+            params.attacking_player = self.asked_again(d, params.attacking_player.take(), reads.asks)
+            params.target = self.asked_again(d, params.target.take(), reads.asks)
+            params.interacting = self.asked_again(d, params.interacting.take(), reads.asks)
         }
         let at = params.origin ?? (0.0, 0.0, 0.0)
-        self.give_world(d, loot, t, at, mut params)
+        self.give_asked(d, reads, at, mut params)
     }
 
     // `give_context` with the player of `con` out of the connections, what's asked of them read
@@ -145528,16 +145617,11 @@ impl Network {
         return self.asked_again(d, some(one), asks)
     }
 
-    // What a roll in the level `d` reads of the world about `at`, as `t`, the table, condition,
-    // modifier or provider rolled, asks it (CAL-494): the scores, where it reads any, and the
-    // names of the context's entities as score holders; the command storages it reads, as
-    // `getCommandStorage` holds them; the environment attributes there, `getValue`; and the
-    // clocks' ticks.
-    fn give_world(mut self, d: usize, loot: Loot, t: Tag, at: (f64, f64, f64), params: mut LootParams) {
-        self.give_asked(d, Network.world_asks(loot, t), at, mut params)
-    }
-
-    // `give_world` of what `reads` asks.
+    // What a roll in the level `d` reads of the world about `at`, as `reads`, what the table,
+    // condition, modifier or provider rolled asks, has it (CAL-494): the scores, where it reads
+    // any, and the names of the context's entities as score holders; the command storages it
+    // reads, as `getCommandStorage` holds them; the environment attributes there, `getValue`; and
+    // the clocks' ticks.
     fn give_asked(mut self, d: usize, reads: WorldAsks, at: (f64, f64, f64), params: mut LootParams) {
         let (x, y, z) = at
         if reads.asks.scores {
@@ -145571,12 +145655,12 @@ impl Network {
             params.resolved_texts.push((target.copy(), text.copy(), resolved))
         }
         // And each of the context's entities' team.
-        params.this = self.teamed(params.this.copy())
-        params.attacker = self.teamed(params.attacker.copy())
-        params.direct_attacker = self.teamed(params.direct_attacker.copy())
-        params.attacking_player = self.teamed(params.attacking_player.copy())
-        params.target = self.teamed(params.target.copy())
-        params.interacting = self.teamed(params.interacting.copy())
+        params.this = self.teamed(params.this.take())
+        params.attacker = self.teamed(params.attacker.take())
+        params.direct_attacker = self.teamed(params.direct_attacker.take())
+        params.attacking_player = self.teamed(params.attacking_player.take())
+        params.target = self.teamed(params.target.take())
+        params.interacting = self.teamed(params.interacting.take())
     }
 
     // `ComponentUtils.resolve` of the text `text` for the entity `id` of the level `d`, as
@@ -147241,7 +147325,6 @@ impl Network {
             fail Failure.alone(Component.translatable("argument.entity.notfound.entity", []))
         }
         let picked = found[0]
-        let who = self.picked_name(picked)
         let a = attribute_id(attribute.to_string()) else fail Failure.alone(Component.translatable("argument.resource.not_found", []))
         let shown = Component.translatable("attribute.name.{attribute.path}", [])
         var outcome: AttributeOutcome? = none
@@ -147273,7 +147356,14 @@ impl Network {
                 self.put_entities(d, all)
             },
         }
-        let came = outcome else fail Failure.alone(Component.translatable("commands.attribute.failed.entity", [who]))
+        let came = outcome else fail Failure.alone(Component.translatable("commands.attribute.failed.entity", [self.picked_name(picked)]))
+        // Its name is only worked out where it's told, as a pack may set one of every mob each tick.
+        if let AttributeOutcome.Done(_, result) = came {
+            if source.silent {
+                return result
+            }
+        }
+        let who = self.picked_name(picked)
         let named = modifier_of(action) ?? attribute.copy()
         match came {
             AttributeOutcome.NoAttribute => {
@@ -148223,7 +148313,8 @@ impl Network {
                     // A display being read or gone entity is found though it isn't in its level (CAL-515, CAL-29).
                     if let p = es.list.picking(id) ?? self.pending_of(id) {
                         var preds = Map<String, PreparedSelectorPred>()
-                        if self.entity_selects(d, es, s, p, x, y, z, mut preds) {
+                        var told = List<(usize, String, bool)>()
+                        if self.entity_selects(d, es, s, p, x, y, z, mut preds, mut told) {
                             out.push(Picked.Entity(d, id))
                         }
                     }
@@ -148231,7 +148322,8 @@ impl Network {
                 } else if let p = self.pending_of(id) {
                     let empty = LevelEntities()
                     var preds = Map<String, PreparedSelectorPred>()
-                    if self.entity_selects(d, empty, s, p, x, y, z, mut preds) {
+                    var told = List<(usize, String, bool)>()
+                    if self.entity_selects(d, empty, s, p, x, y, z, mut preds, mut told) {
                         out.push(Picked.Entity(d, id))
                     }
                 }
@@ -148264,6 +148356,12 @@ impl Network {
                 levels.push(d)
             }
         }
+        // What the tags it must have come to on the entities' hot rows, which most are passed over by.
+        var bits: u64 = 0
+        // And the type tags, each with its option's place among them, which one is held to before
+        // the rest of it is read.
+        var type_tags = List<(usize, Identifier, bool)>()
+        var told = List<(usize, String, bool)>()
         // What passes an entity over by what's read of it in place: its type, and its tags as the
         // options before the first predicate have them, as a predicate may draw for one that an
         // option after it turns away.
@@ -148274,10 +148372,14 @@ impl Network {
         var tags = List<(String, bool)>()
         // A dragon's parts are tested in a box though it's turned away by its own tags.
         if s.area() == none {
-            for t in s.tests {
+            for (i, t) in s.tests.enumerate() {
                 match t {
                     Test.Predicate(_, _) => break,
-                    Test.EntityTag(tag, inverted) => tags.push((tag.copy(), inverted)),
+                    Test.TypeTag(id, inverted) => type_tags.push((i, id.copy(), inverted)),
+                    Test.EntityTag(tag, inverted) => {
+                        if not inverted and not tag.is_empty() { bits |= tag_bits(tag) }
+                        tags.push((tag.copy(), inverted))
+                    },
                     _ => {},
                 }
             }
@@ -148292,12 +148394,19 @@ impl Network {
             let boxed = s.area() != none
             let ids = match s.area() {
                 some((x0, y0, z0, x1, y1, z1)) => es.list.in_box_order(Aabb { min_x: x0 + x, min_y: y0 + y, min_z: z0 + z, max_x: x1 + x, max_y: y1 + y, max_z: z1 + z }),
-                none => if let t = only { es.list.in_arrival_order_of(t) } else { es.list.in_arrival_order() },
+                none => es.list.in_arrival_order_like(only, bits),
             }
             for id in ids {
                 let over = es.list.passed_over(id, only, tags)
                 if over == some(true) {
                     continue
+                }
+                if over != none and not type_tags.is_empty() {
+                    if let kind = es.list.kind_picked(id) {
+                        if self.type_barred(mut told, type_tags, kind) {
+                            continue
+                        }
+                    }
                 }
                 let player: usize? = if over == none { self.player_slot_in(d, id) } else { none }
                 if let slot = player {
@@ -148318,7 +148427,7 @@ impl Network {
                             continue
                         }
                     }
-                    if self.entity_selects(d, es, s, p, x, y, z, mut preds) {
+                    if self.entity_selects(d, es, s, p, x, y, z, mut preds, mut told) {
                         out.push(Picked.Entity(d, id))
                         if out.len() >= limit {
                             break
@@ -148329,7 +148438,7 @@ impl Network {
                     if boxed {
                         for part in es.list.parts_of_dragon(id) {
                             let pp = es.list.picking(part) else continue
-                            if self.entity_selects(d, es, s, pp, x, y, z, mut preds) {
+                            if self.entity_selects(d, es, s, pp, x, y, z, mut preds, mut told) {
                                 out.push(Picked.Entity(d, part))
                                 if out.len() >= limit {
                                     break
@@ -148700,8 +148809,8 @@ impl Network {
     // tag's; its tags; its turn; its data holding what's given, `NbtPredicate`, as
     // `compareNbt` compares, lists partly, its data as `saveWithoutId` writes it,
     // `entity_tag_to_compare`. A player's game mode, advancements and level it hasn't.
-    fn entity_selects(mut self, dim: usize, es: LevelEntities, s: Selector, p: Picking, x: f64, y: f64, z: f64, preds: mut Map<String, PreparedSelectorPred>) -> bool {
-        for t in s.tests {
+    fn entity_selects(mut self, dim: usize, es: LevelEntities, s: Selector, p: Picking, x: f64, y: f64, z: f64, preds: mut Map<String, PreparedSelectorPred>, told: mut List<(usize, String, bool)>) -> bool {
+        for (i, t) in s.tests.enumerate() {
             let passes = match t {
                 Test.Predicate(id, inverted) => {
                     // With what the predicate asks of it, the players about it but their vehicles
@@ -148711,7 +148820,10 @@ impl Network {
                     if not preds[id_str].found {
                         false
                     } else {
-                        var this = if es.list.place(p.id) != none { es.list.loot_entity_asked(p.id, preds[id_str].reads.asks, 2, preds[id_str].players) } else { LootEntity { kind: p.kind.copy() } }
+                        var this = LootEntity { kind: p.kind.copy() }
+                        if es.list.place(p.id) != none {
+                            this = little_read(es, p.id, preds[id_str].reads, preds[id_str].players) ?? es.list.loot_entity_asked(p.id, preds[id_str].reads.asks, 2, preds[id_str].players)
+                        }
                         if es.list.place(p.id) == none {
                             if let (pid, held) = self.pending_loot {
                                 if pid == p.id {
@@ -148728,7 +148840,7 @@ impl Network {
                 Test.GameMode(_, _) => false,
                 Test.Team(n, inverted) => ((self.selected_team(es, p.id, holder_of(p)) ?? String()) == n) != inverted,
                 Test.Type(id, inverted) => (id.to_string() == p.kind) != inverted,
-                Test.TypeTag(id, inverted) => self.entity_type_in(id, p.kind.copy()) != inverted,
+                Test.TypeTag(id, inverted) => self.type_told(mut told, i, id, p.kind) != inverted,
                 Test.EntityTag(tag, inverted) => if tag.is_empty() { p.tags.is_empty() != inverted } else { p.tags.contains(tag) != inverted },
                 Test.Scores(scores) => self.scores_match(holder_of(p), scores),
                 Test.Advancements(_) => false,
@@ -148736,7 +148848,14 @@ impl Network {
                 Test.YRotation(d) => d.admits(p.y_rot),
                 Test.Level(_) => false,
                 Test.Nbt(tag, inverted) => {
-                    var entity_nbt = if es.list.place(p.id) != none { entity_tag_to_compare(es.list.saved(p.id)) } else { Tag.Compound(JavaHashMap<String, Tag>()) }
+                    var entity_nbt = Tag.Compound(JavaHashMap<String, Tag>())
+                    if es.list.place(p.id) != none {
+                        let fields = match tag {
+                            Tag.Compound(wanted) => es.list.saved_fields(p.id, wanted),
+                            _ => none,
+                        }
+                        entity_nbt = fields ?? entity_tag_to_compare(es.list.saved(p.id))
+                    }
                     if es.list.place(p.id) == none {
                         if let (pid, held) = self.pending_loot {
                             if pid == p.id {
@@ -148772,6 +148891,30 @@ impl Network {
     fn entity_type_in(self, id: Identifier, kind: String) -> bool {
         let items = self.items else return false
         return items.entity_allowed(Tag.Str("#{id.to_string()}"), kind)
+    }
+
+    // `entity_type_in` of `id`, the tag of the option `at` of a selector, kept in `told` so a
+    // selector looks each type up in it once, not once an entity.
+    fn type_told(self, told: mut List<(usize, String, bool)>, at: usize, id: Identifier, kind: String) -> bool {
+        for (i, named, within) in told {
+            if i == at and named == kind {
+                return within
+            }
+        }
+        let within = self.entity_type_in(id, kind.copy())
+        told.push((at, kind.copy(), within))
+        return within
+    }
+
+    // Whether one of `tags`, a selector's type tags, each with its option's place and whether it's
+    // inverted, turns the type `kind` away.
+    fn type_barred(self, told: mut List<(usize, String, bool)>, tags: List<(usize, Identifier, bool)>, kind: String) -> bool {
+        for (i, id, inverted) in tags {
+            if self.type_told(mut told, i, id, kind) == inverted {
+                return true
+            }
+        }
+        return false
     }
 
     // The entity `p`'s name as text, `getName().getString()` (CAL-165): its custom name, else its
@@ -148845,10 +148988,10 @@ impl Network {
         if d < self.entities.len() and self.entities[d] != none {
             let es = self.take_entities(d)
             if es.list.is_mob(id) {
-                let mob = es.list.mob(id)
-                shown = mob_display_name(mob)
-                u = mob.living.body.uuid
-                owner = mob.tame_owner()
+                let (name, uuid, tamer) = es.list.read_mob(id, |mob| (mob_display_name(mob), mob.living.body.uuid, mob.tame_owner()))
+                shown = name
+                u = uuid
+                owner = tamer
             } else if let p = es.list.picking(id) ?? self.pending_of(id) {
                 let custom = match p.name {
                     some(saved) => match Component.from_nbt(saved.copy()) {
@@ -155190,7 +155333,7 @@ impl Network {
             preds.insert(id_str, PreparedSelectorPred { found: false })
             return
         }
-        let reads = Network.world_asks(shared.value, Tag.Str(id_str.copy()))
+        let reads = self.kept_asks(shared.value, id_str, Tag.Str(id_str.copy())).value.copy()
         let players = if reads.asks.related { self.players_looted(d, reads.asks) } else { List<(i32, LootEntity)>() }
         var scores = List<(String, String, i32)>()
         if reads.asks.scores {
@@ -155241,7 +155384,7 @@ impl Network {
             clocks: prep.clocks.copy(),
         }
         if entities_asked(prep.reads.asks) {
-            params.this = self.asked_again(d, params.this.copy(), prep.reads.asks)
+            params.this = self.asked_again(d, params.this.take(), prep.reads.asks)
         }
         let (x, y, z) = at
         for name in prep.reads.attributes {
@@ -176255,6 +176398,19 @@ fn still_asked(e: LootEntity, asks: Asks) -> Asks {
     return out
 }
 
+// What the condition of `reads` reads of the entity `id` in `es`, where that's little of it: its
+// place and ticks, or some fields of its data; none where it's more, or it isn't here.
+fn little_read(es: LevelEntities, id: i32, reads: WorldAsks, players: List<(i32, LootEntity)>) -> LootEntity? {
+    if reads.place_alone {
+        return es.list.loot_place(id)
+    }
+    let fields = reads.fields else return none
+    let data = es.list.saved_fields(id, fields) else return none
+    var e = es.list.loot_entity_asked(id, reads.beside, 2, players)
+    e.data = some(data)
+    return some(e)
+}
+
 // Whether `asks` asks anything of a roll's entities loot reads only where it's asked (CAL-674).
 fn entities_asked(asks: Asks) -> bool {
     return asks.data or asks.components or asks.related or asks.looking or not asks.slots.is_empty() or not asks.stats.is_empty() or not asks.recipes.is_empty() or not asks.advancements.is_empty()
@@ -196112,7 +196268,7 @@ impl Network {
 
     // Whether the selector `s` tests entities' data in the level `d`, itself or by a predicate, with
     // a live instance up to ask for it.
-    fn selects_by_data(self, d: usize, s: Selector) -> bool {
+    fn selects_by_data(mut self, d: usize, s: Selector) -> bool {
         if self.live_on.is_empty() { return false }
         for t in s.tests {
             match t {

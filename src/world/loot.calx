@@ -5318,15 +5318,20 @@ fn test_typed<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts
             return true
         }
         let target = text_of(m, "entity")
-        let known = looted_entity(params, target.copy())
-        if not entity_given(params, target) {
+        if not entity_given(params, target.copy()) {
             return false
         }
         let Tag.Compound(p) = m["predicate"] else return false
         if p.is_empty() {
             return true
         }
-        let e = known else {
+        // Read where it is, as a copy of it is most of the work of testing it.
+        if target == "this" {
+            if let e = params.this {
+                return entity_matches(loot, f, level, mut roll, p, e, params.origin)
+            }
+        }
+        let e = looted_entity(params, target) else {
             roll.miss(String("Entity predicates in loot"))
             return false
         }
@@ -5498,10 +5503,13 @@ fn test_typed<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts
 // `getOptionalParameter` finds it (CAL-494): `THIS_ENTITY`, `ATTACKING_ENTITY`,
 // `DIRECT_ATTACKING_ENTITY`, `LAST_DAMAGE_PLAYER`, `TARGET_ENTITY` or `INTERACTING_ENTITY`.
 fn entity_given(params: LootParams, target: String) -> bool {
+    if target == "this" {
+        return params.this != none or params.this_entity
+    }
     if looted_entity(params, target.copy()) != none {
         return true
     }
-    return (target == "this" and params.this_entity) or (target == "attacking_player" and params.killed_by_player)
+    return target == "attacking_player" and params.killed_by_player
 }
 
 // `IntRangePredicate.test(context, input)` (CAL-494): a point, an int provider worked out and
@@ -6051,7 +6059,7 @@ fn entity_matches<B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, r
         } else if key == "minecraft:nbt" {
             // `EntityNbtPredicate`: its data, `getEntityTagToCompare`, holding what's given, as
             // `NbtPredicate` compares, lists partly (CAL-494).
-            let data = e.data.copy() else {
+            if e.data == none {
                 roll.miss(String("An entity's data, in loot, where it isn't known"))
                 return false
             }
@@ -6062,7 +6070,7 @@ fn entity_matches<B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, r
                 },
                 other => other.copy(),
             }
-            if not compare_nbt(expected, some(data), true) {
+            if not compare_nbt(expected, e.data, true) {
                 return false
             }
         } else if key == "minecraft:passenger" {
@@ -8899,6 +8907,86 @@ pub fn asks_of(loot: Loot, t: Tag) -> Asks {
     var seen = List<String>()
     asks_in(loot, t, mut asks, mut seen)
     return asks
+}
+
+/// Whether the condition `t`, or the predicate it names, reads nothing of its roll but where its
+/// `this` entity is and that entity's ticks: `entity_properties` of `this` with no more than
+/// `periodic_tick` and `location`, which `entity_matches` reads `at` and `tick_count` for.
+pub fn reads_place_alone(loot: Loot, t: Tag) -> bool {
+    let c = match t {
+        Tag.Str(id) => loot.entry(PREDICATES, id.copy()) ?? Tag.End,
+        _ => t.copy(),
+    }
+    let Tag.Compound(m) = c else return false
+    if text_of(m, "type") != "minecraft:entity_properties" or text_of(m, "entity") != "this" or not m.contains("predicate") {
+        return false
+    }
+    let Tag.Compound(p) = m["predicate"] else return false
+    for (key, _) in p {
+        if key != "minecraft:periodic_tick" and key != "minecraft:location" {
+            return false
+        }
+    }
+    return true
+}
+
+/// The fields, at its top, of the data of its `this` entity that the condition `t`, or the predicate
+/// it names, reads by `minecraft:nbt`; none where it may read data any other way. It only looks at
+/// the entity itself, so not where `t` asks of what's about it, `Asks.related`.
+pub fn nbt_fields(loot: Loot, t: Tag) -> JavaHashMap<String, Tag>? {
+    var fields = JavaHashMap<String, Tag>()
+    var seen = List<String>()
+    return if nbt_fields_in(loot, t, mut fields, mut seen) { some(fields) } else { none }
+}
+
+fn nbt_fields_in(loot: Loot, t: Tag, fields: mut JavaHashMap<String, Tag>, seen: mut List<String>) -> bool {
+    match t {
+        Tag.Str(id) => {
+            if seen.contains(id) {
+                return true
+            }
+            seen.push(id.copy())
+            let named = loot.entry(PREDICATES, id.copy()) else return false
+            return nbt_fields_in(loot, named, mut fields, mut seen)
+        },
+        Tag.Compound(m) => {
+            let kind = text_of(m, "type")
+            if kind == "minecraft:inverted" {
+                return m.contains("term") and nbt_fields_in(loot, m["term"], mut fields, mut seen)
+            }
+            if kind == "minecraft:any_of" or kind == "minecraft:all_of" {
+                if not m.contains("terms") {
+                    return false
+                }
+                for term in loot.holders_in(PREDICATES, m["terms"].copy()) {
+                    if not nbt_fields_in(loot, term, mut fields, mut seen) {
+                        return false
+                    }
+                }
+                return true
+            }
+            if kind != "minecraft:entity_properties" or text_of(m, "entity") != "this" or not m.contains("predicate") {
+                return false
+            }
+            let Tag.Compound(p) = m["predicate"] else return false
+            if not p.contains("minecraft:nbt") {
+                return true
+            }
+            let wanted = match p["minecraft:nbt"] {
+                Tag.Str(text) => match parse_compound(text.copy()) {
+                    ok(c) => c,
+                    err(_) => return false,
+                },
+                other => other.copy(),
+            }
+            let Tag.Compound(each) = wanted else return false
+            for (name, _) in each {
+                fields.insert(name.copy(), Tag.End)
+            }
+            return true
+        },
+        _ => return false,
+    }
 }
 
 fn asks_in(loot: Loot, t: Tag, asks: mut Asks, seen: mut List<String>) {

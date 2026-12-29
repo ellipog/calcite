@@ -4323,6 +4323,10 @@ impl Entities {
             }
             let row = self.stores[self.home[i]].rows[self.offset[i]] else panic("CALCITE_CHECK_ENTITIES ({phase}): hot row {i} is valid with no live row")
             var now = hot_of_entity(row.value!)
+            let tags = read_body(row.value!, |b| b.bits_of_tags())
+            if now.tag_bits != tags {
+                panic("CALCITE_CHECK_ENTITIES ({phase}): the tags of row {i} are {tags}, not {now.tag_bits}")
+            }
             if had.needs_sync {
                 had.needs_sync = now.needs_sync
             }
@@ -7994,12 +7998,34 @@ impl Entities {
     /// `in_arrival_order` for a selector of the type `only`, which `passed_over` holds each to: without
     /// most of those of other types, passed over by their hot rows, whose kinds an entity never changes.
     pub fn in_arrival_order_of(self, only: String) -> List<i32> {
-        let (kind, species) = kind_of_type(only) else return self.arrived()
+        return self.in_arrival_order_like(some(only.copy()), 0)
+    }
+
+    /// `in_arrival_order` for a selector that wants the type `only`, where there is one, and each tag
+    /// whose `tag_bits` are among `tags`, which `passed_over` holds each to: without most of those it'd
+    /// pass over, told by their hot rows. A player's tags aren't here, so every player is among them.
+    pub fn in_arrival_order_like(self, only: String?, tags: u64) -> List<i32> {
+        let kinds = match only {
+            some(name) => kind_of_type(name),
+            none => none,
+        }
+        if kinds == none and tags == 0 { return self.arrived() }
+        let any: (i32, i32?) = (-1, none)
+        let (kind, species) = kinds ?? any
         var found = List<(i64, i32)>()
+        if kinds == none {
+            for id in self.players_in {
+                if id < 0 { continue }
+                let when = self.arrival.get(id) else continue
+                found.push((when, id))
+            }
+        }
         for i in 0..self.hot.len() {
             let h = self.hot[i]
             // A hot row made with no entity in its place has no kind.
             if h.kind_bit != 0 and (h.kind_bit & kind == 0 or (species != none and some(h.species) != species)) { continue }
+            // Its tags may have changed where the row isn't valid.
+            if h.tag_bits & tags != tags and h.valid and self.reads_hot(i) { continue }
             let e = self.stores[self.source(i)].rows[self.offset[i]] else continue
             let id = id_of(e.value!)
             if id < 0 or self.at.get(id) != some(i) { continue }
@@ -8173,6 +8199,14 @@ impl Entities {
         return some(read_body(e.value!, |b| tags.any(|t| tagged(b, t.0) == t.1)))
     }
 
+    /// The type `picking` gives the entity `id`, with nothing else of it read; none where it isn't
+    /// here or is lent.
+    pub fn kind_picked(self, id: i32) -> String? {
+        let i = self.at.get(id) else return none
+        let e = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        return some(picked_kind(e.value!))
+    }
+
     pub fn picking(self, id: i32) -> Picking? {
         if id < 0 {
             return none
@@ -8185,17 +8219,17 @@ impl Entities {
         if removed_of(e.value!) {
             return none
         }
-        let (kind, alive) = match e.value! {
+        let kind = picked_kind(e.value!)
+        let alive = match e.value! {
             Entity.Mob(__mb45) => {
                 let m = __mb45.value else panic("empty mob")
-                (m.kind_name(), m.living.alive())
+                m.living.alive()
             },
             Entity.Stand(__sb46) => {
                 let a = __sb46.value else panic("empty stand")
-                (String("minecraft:armor_stand"), a.living.alive())
+                a.living.alive()
             },
-            // Its type alone, not the whole of what it keeps with it (CAL-2676).
-            _ => (if read_body(e.value!, |b| b.without_id) { String() } else { type_name_of(e.value!) }, true),
+            _ => true,
         }
         return some(read_body(e.value!, |b| Picking { id: id, kind: kind.copy(), uuid: b.uuid, x: b.x, y: b.y, z: b.z, x_rot: b.x_rot, y_rot: b.y_rot, bounds: box_of(e.value!), eyes: b.eyes, alive: alive, tags: tags_in(b), name: if b.extras.contains("CustomName") { some(b.extras["CustomName"].copy()) } else { none } }))
     }
@@ -8536,6 +8570,14 @@ impl Entities {
         let Entity.Mob(__mb56) = slot.value else return false
         let m = __mb56.value else panic("empty mob")
         return m.species == species and not m.living.body.removed
+    }
+
+    /// What `f` reads of the mob `id`, which must be here and a mob, where it is, with no copy of it.
+    pub fn read_mob<R, F: Fn(Mob) -> R>(self, id: i32, f: F) -> R {
+        let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else panic("no entity {id}")
+        let Entity.Mob(boxed) = slot.value else panic("{id} isn't a mob")
+        let m = boxed.value else panic("empty mob")
+        return f(m)
     }
 
     pub fn mob(self, id: i32) -> Mob {
@@ -9497,6 +9539,8 @@ impl Entities {
                     (true, some(Tag.Float(m.living.health())))
                 } else if key == "Air" {
                     (true, some(Tag.Short(i16.wrap(m.living.air()))))
+                } else if key == "HurtTime" {
+                    (true, some(Tag.Short(i16.wrap(m.living.hurt_time))))
                 } else {
                     m.living.body.saved_field(key)
                 }
@@ -9507,6 +9551,8 @@ impl Entities {
                     (true, some(Tag.Float(a.living.health())))
                 } else if key == "Air" {
                     (true, some(Tag.Short(i16.wrap(a.living.air()))))
+                } else if key == "HurtTime" {
+                    (true, some(Tag.Short(i16.wrap(a.living.hurt_time))))
                 } else {
                     a.living.body.saved_field(key)
                 }
@@ -9531,6 +9577,27 @@ impl Entities {
             }
         }
         return (handled, val)
+    }
+
+    /// The fields of what the entity `id` saves, `saved`, that `wanted` has, without what else it
+    /// saves, nor what rides it; none where one isn't read so, `saved_field`. A selector or a
+    /// predicate may compare one field of every mob each tick.
+    pub fn saved_fields(self, id: i32, wanted: JavaHashMap<String, Tag>) -> Tag? {
+        var out = JavaHashMap<String, Tag>()
+        for (key, _) in wanted {
+            // Where what rides something is depends on what it's saved in.
+            if key == "Pos" {
+                return none
+            }
+            let (handled, held) = self.saved_field(id, key.copy())
+            if not handled {
+                return none
+            }
+            if let v = held {
+                out.insert(key.copy(), v)
+            }
+        }
+        return some(Tag.Compound(out))
     }
 
     /// What the entity `id` saves as `saveWithoutId` writes it, without its type, which is never put
@@ -13626,21 +13693,21 @@ impl Entities {
             return none
         }
         let e = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else return none
-        let b = body_of(e.value!)
         if let moved = self.steerer_moved(id) {
             return some(moved)
         }
+        let (vx, vy, vz) = read_body(e.value!, |b| (b.vx, b.vy, b.vz))
         if let Entity.Cart(c) = e.value {
             if not c.experimental {
-                if b.vx.is_nan() or b.vy.is_nan() or b.vz.is_nan() {
+                if vx.is_nan() or vy.is_nan() or vz.is_nan() {
                     return some((0.0, 0.0, 0.0))
                 }
-                let x = if b.vx < -0.4 { -0.4 } else if b.vx > 0.4 { 0.4 } else { b.vx }
-                let z = if b.vz < -0.4 { -0.4 } else if b.vz > 0.4 { 0.4 } else { b.vz }
-                return some((x, b.vy, z))
+                let x = if vx < -0.4 { -0.4 } else if vx > 0.4 { 0.4 } else { vx }
+                let z = if vz < -0.4 { -0.4 } else if vz > 0.4 { 0.4 } else { vz }
+                return some((x, vy, z))
             }
         }
-        return some((b.vx, b.vy, b.vz))
+        return some((vx, vy, vz))
     }
 
     // The last movement of the player steering the entity `id`, where it's alive and one does,
@@ -13910,6 +13977,12 @@ impl Entities {
         let i = self.at.get(id) else return none
         let e = self.stores[self.source(i)].rows[self.offset[i]] else return none
         return some(read_body(e.value!, f))
+    }
+
+    /// Where the entity `id` is and its ticks, as `loot_entity_of` has them, and nothing else of
+    /// it; none where it isn't here or is lent.
+    pub fn loot_place(self, id: i32) -> LootEntity? {
+        return self.read_at(id, |b| LootEntity { kind: String(), id: some(id), at: some((b.x, b.y, b.z)), tick_count: b.tick_count })
     }
 
     pub fn body_at(self, id: i32) -> Body? {
@@ -16840,6 +16913,7 @@ impl Entities {
             some(t) => b.extras.insert(String("Tags"), t),
             none => _ = b.extras.remove("Tags"),
         }
+        b.note_tags()
         if is_part {
             self.put_part_body(id, b)
         } else {
@@ -17058,9 +17132,9 @@ impl Entities {
         // Its ID, which its level resolves text for it by (CAL-519).
         out.id = some(id)
         // The block it stands on, `getOnPos`, and its ticks, of any entity (CAL-674).
-        if let b = self.body_at(id) {
-            out.stepping_on = some(b.stood_on())
-            out.tick_count = b.tick_count
+        if let (stood, ticks) = self.read_at(id, |b| (b.stood_on(), b.tick_count)) {
+            out.stepping_on = some(stood)
+            out.tick_count = ticks
         }
         if let k = picked {
             if out.kind.is_empty() {
@@ -17125,7 +17199,7 @@ impl Entities {
             out.passengers = some(riders)
             if self.is_mob(id) {
                 var target = List<LootEntity>()
-                if let t = self.mob(id).target {
+                if let t = self.target_of(id) {
                     target.push(self.related_entity(t, asks, depth - 1, players))
                 }
                 out.target = some(target)
@@ -25791,6 +25865,7 @@ impl Entities {
         var new_has_own_box = false
         var new_portal = false
         var new_end = false
+        var new_tags: u64 = 0
         if let ent = mut bx.value {
             if let Entity.Falling(p) = mut ent {
                 was_falling = true
@@ -25837,6 +25912,7 @@ impl Entities {
                 new_has_own_box = p.body.own_box != none
                 new_portal = p.body.portal_open
                 new_end = p.body.end_open
+                new_tags = p.body.tag_bits
                 if lands and p.body.moved_away {
                     self.fell_away.push(p.copy())
                 }
@@ -25863,6 +25939,7 @@ impl Entities {
                     self.hot[i].has_vehicle = new_veh
                     self.hot[i].portal_open = new_portal
                     self.hot[i].end_open = new_end
+                    self.hot[i].tag_bits = new_tags
                     self.hot[i].pos_sec_key = key
                     self.hot[i].x = new_x
                     self.hot[i].y = new_y
@@ -34717,6 +34794,7 @@ impl Entities {
         var fast_veh = false
         var fast_portal = false
         var fast_end = false
+        var fast_tags: u64 = 0
         if let ent = mut bx.value {
             if let Entity.Item(e) = mut ent {
                 was_item = true
@@ -34761,6 +34839,7 @@ impl Entities {
                     fast_veh = e.body.vehicle != none
                     fast_portal = e.body.portal_open
                     fast_end = e.body.end_open
+                    fast_tags = e.body.tag_bits
                 }
             }
         }
@@ -34791,6 +34870,7 @@ impl Entities {
                     self.hot[i].has_vehicle = fast_veh
                     self.hot[i].portal_open = fast_portal
                     self.hot[i].end_open = fast_end
+                    self.hot[i].tag_bits = fast_tags
                     self.hot[i].valid = true
                 }
                 if key != fast_old_key or not self.merge_boxes.is_empty() {
@@ -38052,6 +38132,19 @@ fn track_plain(tr: mut ItemTracker, body: mut Body, dirty: bool, ticking: bool, 
     return some(body.needs_sync)
 }
 
+// The entity's type as a selector has it, empty for one saved without its ID: its type alone, not
+// the whole of what it keeps with it (CAL-2676).
+fn picked_kind(e: Entity) -> String {
+    return match e {
+        Entity.Mob(held) => {
+            let m = held.value else panic("empty mob")
+            m.kind_name()
+        },
+        Entity.Stand(_) => String("minecraft:armor_stand"),
+        _ => if read_body(e, |b| b.without_id) { String() } else { type_name_of(e) },
+    }
+}
+
 // What `f` reads of the entity's body where it is, with no copy of it and of the custom data it
 // holds, for what's read each tick (CAL-2676).
 fn read_body<R, F: Fn(Body) -> R>(e: Entity, f: F) -> R {
@@ -40563,6 +40656,8 @@ struct EntityHot {
     has_vehicle: bool = false
     // Whether it's a mob whose navigation has a path it hasn't finished.
     navigating: bool = false
+    // Its body's `tag_bits`.
+    tag_bits: u64 = 0
     portal_open: bool = true
     end_open: bool = true
     entered: u64 = 0u64
@@ -40633,6 +40728,7 @@ fn hot_from_body(body: Body, kind_bit: i32, needs_sync: bool, fast_not_slow: boo
         needs_sync: needs_sync,
         fast_not_slow: fast_not_slow,
         has_vehicle: body.vehicle != none,
+        tag_bits: body.tag_bits,
         portal_open: body.portal_open,
         end_open: body.end_open,
         entered: body.entered,
@@ -40659,6 +40755,7 @@ fn refresh_hot_slime_fast(h: mut EntityHot, m: Mob, pos_sec: i64) {
     h.needs_sync = m.living.body.needs_sync
     h.fast_not_slow = true
     h.has_vehicle = false
+    h.tag_bits = m.living.body.tag_bits
     h.navigating = m.navigating()
     h.portal_open = m.living.body.portal_open
     h.end_open = m.living.body.end_open
@@ -40696,6 +40793,7 @@ fn refresh_hot_mob(h: mut EntityHot, m: Mob, pos_sec: i64) {
     h.needs_sync = m.living.body.needs_sync or m.living.effects_dirty
     h.fast_not_slow = m.living.body.portal_process == none and m.species != CREAKING and not m.ai_claimed and not m.ai_wrapped and equipment_all_none(m.living.equipment)
     h.has_vehicle = m.living.body.vehicle != none
+    h.tag_bits = m.living.body.tag_bits
     h.navigating = m.navigating()
     h.portal_open = m.living.body.portal_open
     h.end_open = m.living.body.end_open
