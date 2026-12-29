@@ -1,0 +1,232 @@
+/// The agents' tools that look at a world (CAL-3676): the blocks and the entities in an area, and a
+/// map of it. They run between ticks on the server's thread, so each is limited in how much one call
+/// reads. None loads a chunk or asks the chunk cache for one, whose order decides what vanilla's
+/// server does next, so looking changes nothing.
+module server.agent_world
+
+import render.colors.{BLOCKS, sloped, sunk}
+import server.agent_mcp.{AgentAnswer, AgentPicture, from_player}
+import std.json.{Json, parse}
+
+/// What the tools read of the worlds.
+pub interface AgentWorld {
+    /// The world named `name`, by its place among the server's, and those there are.
+    fn agent_dimension(self, name: String) -> usize?
+    fn agent_dimensions(self) -> List<String>
+    /// The block at a place of the world `d`, none where its chunk isn't loaded.
+    fn agent_block(self, d: usize, x: i32, y: i32, z: i32) -> u32?
+    /// A block's ID and its properties, as commands write them.
+    fn agent_block_text(self, d: usize, state: u32) -> String
+    /// The players, then the entities, in `area` or in the whole world, the first `most` of them.
+    fn agent_entities(self, d: usize, area: Box3?, most: usize) -> AgentEntities
+    /// What's seen from above of `columns`: at the top, or from the height `under` down.
+    fn agent_tops(mut self, d: usize, columns: List<(i32, i32)>, under: i32?) -> List<AgentTop?>
+}
+
+/// The blocks from one corner to the other, both in it.
+pub struct Box3 {
+    pub x1: i32
+    pub y1: i32
+    pub z1: i32
+    pub x2: i32
+    pub y2: i32
+    pub z2: i32
+}
+
+impl Box3 {
+    /// Whether the place is in one of its blocks.
+    pub fn holds(self, x: f64, y: f64, z: f64) -> bool {
+        return x >= f64(self.x1) and x < f64(self.x2) + 1.0 and y >= f64(self.y1) and y < f64(self.y2) + 1.0 and z >= f64(self.z1) and z < f64(self.z2) + 1.0
+    }
+
+    fn blocks(self) -> i64 {
+        return (i64(self.x2) - i64(self.x1) + 1) * (i64(self.y2) - i64(self.y1) + 1) * (i64(self.z2) - i64(self.z1) + 1)
+    }
+}
+
+pub struct AgentEntity {
+    pub kind: String
+    pub uuid: String
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    /// A player's name, or one the entity was given.
+    pub name: String?
+}
+
+pub struct AgentEntities {
+    /// How many of each type there are, those not listed too.
+    pub counts: Map<String, i64>
+    pub listed: List<AgentEntity>
+}
+
+/// The block that's seen of a column: its height, its map color number, and how deep it is where
+/// it's water.
+pub struct AgentTop {
+    pub y: i32
+    pub color: u32
+    pub depth: i32
+}
+
+/// How far down a map looks for a block it can show.
+pub const LOOK_DOWN: i32 = 8
+
+// The most blocks an area has, and the most rows of blocks and entities that are listed.
+const BLOCKS_MAX: i64 = 32768
+const ROWS_MAX: usize = 1000
+const ENTITIES_MAX: usize = 200
+// How far from the middle a world goes, and how high and low is asked for.
+const FAR: i64 = 30000000
+const HIGH: i64 = 4096
+// A map's pixels each way before it's enlarged, how much it is, and the most blocks across.
+const PIXELS: i32 = 128
+const ENLARGED: usize = 4
+const ACROSS_MAX: i64 = 1024
+// What a map shows where nothing's loaded.
+const UNKNOWN: u32 = 0x101014
+
+fn whole(arguments: Json, name: str, least: i64, most: i64) -> i32 ! String {
+    let given = arguments.get(String(name)) else fail "{name} is missing"
+    let n = given.as_i64() else fail "{name} has to be a whole number"
+    if n < least or n > most { fail "{name} has to be from {least} to {most}" }
+    return i32.wrap(n)
+}
+
+fn dimension<W: AgentWorld>(world: W, arguments: Json) -> usize ! String {
+    let name = (arguments.get(String("dimension")) ?? Json.Str(String("minecraft:overworld"))).as_str() else fail String("dimension has to be text")
+    if let d = world.agent_dimension(name) { return d }
+    fail "There's no dimension {Json.Str(name)}. There are {world.agent_dimensions().join(", ")}"
+}
+
+fn area(arguments: Json) -> Box3 ! String {
+    let x1 = try whole(arguments, "x1", -FAR, FAR)
+    let y1 = try whole(arguments, "y1", -HIGH, HIGH)
+    let z1 = try whole(arguments, "z1", -FAR, FAR)
+    let x2 = try whole(arguments, "x2", -FAR, FAR)
+    let y2 = try whole(arguments, "y2", -HIGH, HIGH)
+    let z2 = try whole(arguments, "z2", -FAR, FAR)
+    return Box3 { x1: x1.min(x2), y1: y1.min(y2), z1: z1.min(z2), x2: x1.max(x2), y2: y1.max(y2), z2: z1.max(z2) }
+}
+
+fn counted(counts: Map<String, i64>) -> String {
+    var all: List<(String, i64)> = []
+    for (name, n) in counts { all.push((name.copy(), n)) }
+    all.sort_by(|a, b| if a.1 != b.1 { b.1.cmp(a.1) } else { a.0.cmp(b.0) })
+    var out: List<String> = []
+    for (name, n) in all { out.push("{Json.Str(name.copy())}:{n}") }
+    return "\{{out.join(",")}\}"
+}
+
+fn is_air(text: String) -> bool {
+    return text == "minecraft:air" or text == "minecraft:cave_air" or text == "minecraft:void_air"
+}
+
+/// Runs the tool `name`, one of the three below.
+pub fn look<W: AgentWorld>(world: mut W, name: String, arguments: Json) -> AgentAnswer ! String {
+    return match name {
+        "read_blocks" => AgentAnswer.Data(try read_blocks(world, arguments)),
+        "list_entities" => AgentAnswer.Data(try list_entities(world, arguments)),
+        _ => try map_picture(mut world, arguments),
+    }
+}
+
+// `read_blocks`: every block of an area that isn't air, each row of the same along x at once.
+fn read_blocks<W: AgentWorld>(world: W, arguments: Json) -> Json ! String {
+    let d = try dimension(world, arguments)
+    let b = try area(arguments)
+    if b.blocks() > BLOCKS_MAX { fail "That's {b.blocks()} blocks, and one call reads {BLOCKS_MAX} at most" }
+    var texts = Map<u32, String>()
+    var counts = Map<String, i64>()
+    var rows: List<String> = []
+    var more = false
+    for y in b.y1..=b.y2 {
+        for z in b.z1..=b.z2 {
+            var x = b.x1
+            while x <= b.x2 {
+                let state = world.agent_block(d, x, y, z) else fail "The chunk of {x}, {z} isn't loaded"
+                let from = x
+                x += 1
+                while x <= b.x2 and world.agent_block(d, x, y, z) == some(state) { x += 1 }
+                if not texts.contains(state) { texts.insert(state, world.agent_block_text(d, state)) }
+                let text = texts[state].copy()
+                if is_air(text) { continue }
+                counts.insert(text.copy(), (counts.get(text) ?? 0) + i64(x - from))
+                if rows.len() < ROWS_MAX { rows.push("[{from},{y},{z},{x - from},{Json.Str(text)}]") } else { more = true }
+            }
+        }
+    }
+    return parse(#"{"counts":#{counted(counts)},"rows":[#{rows.join(",")}],"more_rows":#{more}}"#)!
+}
+
+// `list_entities`: the entities in an area, or in a whole dimension.
+fn list_entities<W: AgentWorld>(world: W, arguments: Json) -> Json ! String {
+    let d = try dimension(world, arguments)
+    var within: Box3? = none
+    for name in ["x1", "y1", "z1", "x2", "y2", "z2"] {
+        if within == none and arguments.get(String(name)) != none { within = some(try area(arguments)) }
+    }
+    let found = world.agent_entities(d, within, ENTITIES_MAX)
+    var total: i64 = 0
+    for (_, n) in found.counts { total += n }
+    var rows: List<String> = []
+    for e in found.listed {
+        let name = if let n = e.name { #","name":#{from_player(n)}"# } else { String() }
+        rows.push(#"{"type":#{Json.Str(e.kind.copy())},"uuid":"#{e.uuid}","at":[#{tenth(e.x)},#{tenth(e.y)},#{tenth(e.z)}]#{name}}"#)
+    }
+    return parse(#"{"total":#{total},"counts":#{counted(found.counts)},"entities":[#{rows.join(",")}]}"#)!
+}
+
+// A place to a tenth of a block. One that isn't a number is as far as can be.
+fn tenth(v: f64) -> String {
+    let n = i64.saturate((v * 10.0).floor())
+    let part = n.floor_mod(10)
+    let below = n.floor_div(10)
+    return if below < 0 and part > 0 { "-{-below - 1}.{10 - part}" } else { "{below}.{part}" }
+}
+
+// `map_picture`: the ground from above, north at the top.
+fn map_picture<W: AgentWorld>(world: mut W, arguments: Json) -> AgentAnswer ! String {
+    let d = try dimension(world, arguments)
+    let x = try whole(arguments, "x", -FAR, FAR)
+    let z = try whole(arguments, "z", -FAR, FAR)
+    let across = if arguments.get(String("across")) == none { PIXELS } else { try whole(arguments, "across", 16, ACROSS_MAX) }
+    let under: i32? = if arguments.get(String("y")) == none { none } else { some(try whole(arguments, "y", -HIGH, HIGH)) }
+    let scale = (across + PIXELS - 1) / PIXELS
+    let side = across / scale
+    let (west, north) = (x - side * scale / 2, z - side * scale / 2)
+    // A row more in the north, which the first one's slopes are drawn from.
+    var columns: List<(i32, i32)> = []
+    for row in -1..side {
+        for col in 0..side { columns.push((west + col * scale, north + row * scale)) }
+    }
+    let tops = world.agent_tops(d, columns, under)
+    let wide = usize.wrap(side)
+    var colors: List<u32> = []
+    var known = 0
+    for i in wide..tops.len() {
+        let t = tops[i] else {
+            colors.push(UNKNOWN)
+            continue
+        }
+        known += 1
+        let base = if usize(t.color) < BLOCKS.len() { BLOCKS[usize(t.color)] } else { BLOCKS[11] }
+        colors.push(if t.depth > 0 { sunk(base, t.depth) } else if let above = tops[i - wide] { sloped(base, t.y - above.y) } else { base })
+    }
+    let about = parse(#"{"west_x":#{west},"north_z":#{north},"blocks_across":#{side * scale},"blocks_per_pixel":#{scale},"image_pixels_per_map_pixel":#{ENLARGED},"loaded_percent":#{known * 100 / (side * side)}}"#)!
+    return AgentAnswer.Picture(AgentPicture { side: wide, enlarged: ENLARGED, colors: colors }, about)
+}
+
+@test
+fn places_are_written_to_a_tenth() {
+    for (v, want) in [(0.0, "0.0"), (1.25, "1.2"), (-0.1, "-0.1"), (-0.5, "-0.5"), (-1.0, "-1.0"), (-2.3, "-2.3"), (-1.95, "-2.0")] { assert(tenth(v) == want, "{v}: {tenth(v)}") }
+}
+
+@test
+fn areas_are_limited() {
+    let one = area(parse(#"{"x1":5,"y1":1,"z1":-1,"x2":-5,"y2":2,"z2":-1}"#)!)!
+    assert(one.x1 == -5 and one.x2 == 5 and one.blocks() == 22)
+    assert(one.holds(5.9, 1.0, -0.1) and not one.holds(6.0, 1.0, -0.5) and not one.holds(0.0, 0.9, -0.5))
+    for bad in [#"{"x1":5}"#, #"{"x1":5.5,"y1":1,"z1":1,"x2":1,"y2":1,"z2":1}"#, #"{"x1":9999999999,"y1":1,"z1":1,"x2":1,"y2":1,"z2":1}"#] {
+        if let ok(_) = area(parse(bad)!) { panic(bad) }
+    }
+}

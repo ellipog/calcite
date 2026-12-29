@@ -62,6 +62,8 @@ pub struct AgentSide {
     pub dir: String
     /// Whether vanilla's management server is on too. Without it, everything but `/mcp` is a 404.
     pub web: bool
+    /// How long an agent's connection may go without asking or taking anything.
+    pub idle: u64 = AGENT_IDLE_NS
 }
 
 /// What the server's thread tells the management thread.
@@ -254,6 +256,8 @@ struct Client {
     last: bool = false
     // When an agent's connection last sent something or was answered, on `Serving.start`'s clock.
     used_at: u64 = 0
+    // How much an agent's end had taken when `used_at` was set.
+    taken: u64 = 0
 }
 
 // A tool on the server's thread: the request's ID, whose it is, the call's number in the agent's log,
@@ -329,7 +333,7 @@ impl Serving {
                     wait = if self.due > poll_now { i64.wrap((self.due - poll_now + 999999) / 1000000) } else { 0 }
                 }
                 for client in self.clients {
-                    if let deadline = deadline_of(client) {
+                    if let deadline = self.deadline_of(client) {
                         let left = if deadline > poll_now { i64.wrap((deadline - poll_now + 999999) / 1000000) } else { 0 }
                         if wait < 0 or left < wait {
                             wait = left
@@ -352,8 +356,8 @@ impl Serving {
             let after_now = self.now()
             if not self.stopping {
                 for i in 0..self.clients.len() {
-                    if let deadline = deadline_of(self.clients[i]) {
-                        if after_now >= deadline {
+                    if let deadline = self.deadline_of(self.clients[i]) {
+                        if after_now >= deadline and not self.still_taking(i) {
                             if self.clients[i].mode == Mode.Agent { self.cut(i) } else { self.close(i) }
                         }
                     }
@@ -719,6 +723,7 @@ impl Serving {
         let text = if let b = body { "{b}" } else { String() }
         let kind = if body == none { "" } else { "content-type: application/json\r\n" }
         let ends = if self.clients[i].last { "connection: close\r\n" } else { "" }
+        self.clients[i].taken = self.net.delivered(self.clients[i].conn) ?? 0
         self.net.write(self.clients[i].conn, "HTTP/1.1 {status}\r\n{kind}{ends}cache-control: no-store\r\n{more}content-length: {text.len()}\r\n\r\n{text}".to_bytes())
         self.clients[i].used_at = self.now()
         if self.clients[i].last { self.close(i) }
@@ -786,8 +791,9 @@ impl Serving {
             },
             McpRequest.Call(id, call) => {
                 if let asking = self.log_call(id, call) {
-                    if self.open.len() >= AGENT_CALLS {
-                        let why = String("Too many calls are waiting, so nothing was done. Try again later")
+                    // Until the server's made nothing runs a call, and if its start fails nothing ever does.
+                    if not self.ready or self.open.len() >= AGENT_CALLS {
+                        let why = String(if self.ready { "Too many calls are waiting, so nothing was done. Try again later" } else { "The server is still starting, so nothing was done. Try again soon" })
                         self.log_done(asking, some(why.copy()))
                         self.agent_reply(i, "200 OK", some(mcp_answer(id, AgentAnswer.Failed(why))))
                         return true
@@ -808,6 +814,31 @@ impl Serving {
                 }
             },
         }
+        return true
+    }
+
+    // When a connection that's said nothing for too long is closed: one with no handshake after
+    // vanilla's 10 seconds, and an agent's between its requests, or while it doesn't read the last of its
+    // answers. None for one that may stay.
+    fn deadline_of(self, c: Client) -> u64? {
+        let idle = if let side = self.agents { side.idle } else { AGENT_IDLE_NS }
+        if c.mode == Mode.Agent and c.dropping { return some(c.used_at + idle) }
+        if c.dropping or c.asking != none { return none }
+        return match c.mode {
+            Mode.Http => some(c.connected_at + HANDSHAKE_TIMEOUT_NS),
+            Mode.Agent => some(c.used_at + idle),
+            _ => none,
+        }
+    }
+
+    // Whether an agent whose time is up has taken more of its answer since, and so has as long again.
+    fn still_taking(mut self, i: usize) -> bool {
+        if self.clients[i].mode != Mode.Agent { return false }
+        let taken = self.net.delivered(self.clients[i].conn) else return false
+        // Windows counts a byte now and then for one that has stopped.
+        if taken < self.clients[i].taken + 1024 { return false }
+        self.clients[i].taken = taken
+        self.clients[i].used_at = self.now()
         return true
     }
 
@@ -1366,6 +1397,7 @@ impl Serving {
 fn without_secrets(secrets: Secrets, answer: AgentAnswer) -> AgentAnswer {
     return match answer {
         AgentAnswer.Data(data) => AgentAnswer.Data(secrets.scrub(data)),
+        AgentAnswer.Picture(picture, data) => AgentAnswer.Picture(picture.copy(), secrets.scrub(data)),
         AgentAnswer.Failed(why) => AgentAnswer.Failed(secrets.scrub_text(why)),
     }
 }
@@ -1373,21 +1405,8 @@ fn without_secrets(secrets: Secrets, answer: AgentAnswer) -> AgentAnswer {
 // Why a tool gave no data, or none where it did.
 fn failure(answer: AgentAnswer) -> String? {
     return match answer {
-        AgentAnswer.Data(_) => none,
+        AgentAnswer.Data(_) | AgentAnswer.Picture(_, _) => none,
         AgentAnswer.Failed(why) => some(why.copy()),
-    }
-}
-
-// When a connection that's said nothing for too long is closed: one with no handshake after
-// vanilla's 10 seconds, and an agent's between its requests, or while it doesn't read the last of its
-// answers. None for one that may stay.
-fn deadline_of(c: Client) -> u64? {
-    if c.mode == Mode.Agent and c.dropping { return some(c.used_at + AGENT_IDLE_NS) }
-    if c.dropping or c.asking != none { return none }
-    return match c.mode {
-        Mode.Http => some(c.connected_at + HANDSHAKE_TIMEOUT_NS),
-        Mode.Agent => some(c.used_at + AGENT_IDLE_NS),
-        _ => none,
     }
 }
 

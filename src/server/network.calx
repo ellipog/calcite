@@ -281,6 +281,8 @@ import server.play.{environment_with, with_card, World, WorldState, block_states
 import server.entity_io.{DecodedEntityChunk, EntityDone, EntityIoDiag, EntityJobs, decode_entity_chunk}
 import server.agent_mcp.{AgentAnswer}
 import server.agent_tools.{AgentMemory, AgentTicks, AgentView, run_agent_call}
+import render.colors.{WATER}
+import server.agent_world.{AgentEntities, AgentEntity, AgentTop, AgentWorld, Box3, LOOK_DOWN}
 import server.agents.{AGENTS_MAX, AgentProblem, Agents}
 import server.i18n.{cmd_agents_added, cmd_agents_bad_name, cmd_agents_disk, cmd_agents_none, cmd_agents_off, cmd_agents_recording, cmd_agents_removed, cmd_agents_taken, cmd_agents_too_many, cmd_agents_unknown}
 import server.alloc_trim.{BgTrim, idle_pool}
@@ -152811,6 +152813,11 @@ impl Network {
         return self.levels[d].work_away()
     }
 
+    /// For tests: what level `d`'s chunk cache holds and has been asked for (CAL-3676).
+    pub fn chunk_asks_for_test(self, d: usize) -> String {
+        return self.levels[d].asked_chunks_snapshot()
+    }
+
     /// For tests: the level `d` left without what a block set tells the blocks around reads and
     /// without the recipes, as the idle trim leaves every level, till its tick gives them back.
     pub fn trim_level_for_test(mut self, d: usize) {
@@ -182150,6 +182157,8 @@ impl Network {
     pub fn reach_agents(mut self, to: own Sender<ToManagement>, waker: Waker) {
         self.agents_to = some(to)
         self.agents_waker = some(waker)
+        // Its calls can run from here on.
+        self.tell_agents(ToManagement.Ready)
     }
 
     fn tell_agents(mut self, m: own ToManagement) {
@@ -182390,7 +182399,7 @@ impl Network {
             // `/agents remove` may have run since the call was let in.
             let kept = if let a = self.agents { a.named(call.agent) } else { none }
             let may = if let a = kept { a.level == call.level and a.digest == call.digest } else { false }
-            let answer: AgentAnswer = if may { run_agent_call(self, call) } else { AgentAnswer.Failed(String("This agent's key was removed")) }
+            let answer: AgentAnswer = if may { run_agent_call(mut self, call) } else { AgentAnswer.Failed(String("This agent's key was removed")) }
             self.tell_agents(ToManagement.Answered(call.number, answer))
             return
         }
@@ -182596,6 +182605,81 @@ impl AgentView for Network {
 
     fn agent_plugins(self) -> List<PluginRow> {
         return self.plugin_rows()
+    }
+}
+
+impl AgentWorld for Network {
+    fn agent_dimension(self, name: String) -> usize? {
+        return self.world_index(name)
+    }
+
+    fn agent_dimensions(self) -> List<String> {
+        var out: List<String> = []
+        for d in self.world.dims {
+            if not d.inactive { out.push(d.id.to_string()) }
+        }
+        return out
+    }
+
+    fn agent_block(self, d: usize, x: i32, y: i32, z: i32) -> u32? {
+        return self.levels[d].read_block(x, y, z)
+    }
+
+    fn agent_block_text(self, d: usize, state: u32) -> String {
+        let shared = self.levels[d].shared_env() else return String()
+        return shared.value.facts.codec.command_text(state)
+    }
+
+    fn agent_entities(self, d: usize, area: Box3?, most: usize) -> AgentEntities {
+        var out = AgentEntities { counts: Map<String, i64>(), listed: [] }
+        for (slot, named) in self.rpc_on() {
+            let held = self.connections[slot] else continue
+            let c = held.value else panic("empty conn")
+            if c.player.dim != d { continue }
+            if let b = area {
+                if not b.holds(c.player.x, c.player.y, c.player.z) { continue }
+            }
+            out.counts.insert(String("minecraft:player"), (out.counts.get(String("minecraft:player")) ?? 0) + 1)
+            if out.listed.len() < most { out.listed.push(AgentEntity { kind: String("minecraft:player"), uuid: "{named.id}", x: c.player.x, y: c.player.y, z: c.player.z, name: some(named.name.copy()) }) }
+        }
+        if let held = self.entities[d] {
+            let es = held.value else panic("empty es")
+            let left = most - out.listed.len()
+            for (kind, uuid, place, name) in es.list.listed(|x, y, z| if let b = area { b.holds(x, y, z) } else { true }, left, mut out.counts) {
+                var called: String? = none
+                if let tag = name {
+                    if let ok(c) = Component.from_nbt(tag) { called = some(c.get_string(self.lang)) }
+                }
+                out.listed.push(AgentEntity { kind: kind.copy(), uuid: "{Uuid.new(uuid.0, uuid.1)}", x: place.0, y: place.1, z: place.2, name: called })
+            }
+        }
+        return out
+    }
+
+    fn agent_tops(mut self, d: usize, columns: List<(i32, i32)>, under: i32?) -> List<AgentTop?> {
+        var out = List<AgentTop?>()
+        let shared = self.levels[d].shared_env() else return [none; columns.len()]
+        let Env { facts: f, .. } = shared.value
+        let colors = self.world.maps.map_colors(f)
+        let (bottom, _) = self.levels[d].build_height()
+        for (x, z) in columns {
+            let above = self.levels[d].height_at(WORLD_SURFACE, x, z) else {
+                out.push(none)
+                continue
+            }
+            var y = above - 1
+            if let u = under { y = y.min(u) }
+            let least = (y - LOOK_DOWN).max(bottom)
+            var state = self.levels[d].read_block(x, y, z) ?? 0
+            while colors[usize(state)] == 0 and y > least {
+                y -= 1
+                state = self.levels[d].read_block(x, y, z) ?? 0
+            }
+            let wet = f.fluid(state) != 0 and colors[usize(state)] == WATER
+            let floor = if wet { self.levels[d].height_at(OCEAN_FLOOR, x, z) ?? y } else { y }
+            out.push(some(AgentTop { y: y, color: colors[usize(state)], depth: if wet { (y + 1 - floor).max(1) } else { 0 } }))
+        }
+        return out
     }
 }
 

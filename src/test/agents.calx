@@ -20,7 +20,7 @@ import server.play.{World}
 import server.status.{ServerStatus}
 import server.users.{UserCache}
 import std.env.{os}
-import std.fs.{is_file, metadata, read_text, remove_dir_all, temp_dir, write_text}
+import std.fs.{is_file, make_dir_all, metadata, read_text, remove_dir_all, temp_dir, write_text}
 import std.json.{Json, parse}
 import std.net.{Conn, Event, Net, Waker}
 import std.path.{join}
@@ -139,7 +139,8 @@ struct Reply {
 }
 
 impl Env {
-    fn new(agents: List<Agent>?, web: bool, logs: String) -> Env {
+    // With `reached` false, the server is still starting.
+    fn new(agents: List<Agent>?, web: bool, logs: String, reached: bool = true, idle: u64 = 60000000000) -> Env {
         let net = Net.new()!
         let listener = Net.new()!
         let port = listener.listen("127.0.0.1", 0)!
@@ -150,14 +151,14 @@ impl Env {
         var side: AgentSide? = none
         if let list = agents {
             let files: List<Properties> = [Properties.parse("rcon.password={PASSWORD}\n")!]
-            side = some(AgentSide { agents: list.copy(), secrets: Secrets.of(files, []), logs: logs.copy(), dir: logs.copy(), web: web })
+            side = some(AgentSide { agents: list.copy(), secrets: Secrets.of(files, []), logs: logs.copy(), dir: logs.copy(), web: web, idle: idle })
         }
         let thread = unsafe { Thread.spawn(Management { net: listener, secret: String(SECRET), origins: [String("https://ok.example")], heartbeat: 0, log: Log.console(), jobs: jobs.sender(), game: net.waker()!, told: told, threads: 4, port: port, agents: side }) }
         var network = new_server(net, "The password is {PASSWORD}")
         if web { network.set_management(some(to.copy()), some(waker), 0, GameType.Survival) }
         if let list = agents {
             network.set_agents(some(Agents { dir: "{logs}/none", list: list.copy() }), none)
-            network.reach_agents(to.copy(), waker)
+            if reached { network.reach_agents(to.copy(), waker) }
         }
         return Env { net: net, network: network, jobs: jobs, client: Net.new()!, port: port, thread: thread, to: to, waker: waker, logs: logs.copy() }
     }
@@ -446,6 +447,58 @@ fn piled_up(env: mut Env, key: String) {
     assert(after.pointer("/result/structuredContent") != none, "{after}")
 }
 
+fn tool(key: String, params: str) -> String {
+    return post(key, #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":#{params}}"#)
+}
+
+// The tools that only read files answer without the server's thread, with no secret in what they say.
+fn read_files(env: mut Env, key: String) {
+    make_dir_all("{env.logs}/logs")!
+    write_text("{env.logs}/logs/latest.log", "[12:00:00] [Server thread/WARN]: The password is {PASSWORD}\n[12:00:01] [Server thread/INFO]: <Bo> hi\n")!
+    write_text("{env.logs}/server.properties", "motd=Hi {PASSWORD}\nrcon.password={PASSWORD}\n")!
+    let ran = env.ran
+
+    let log = parse(env.once(tool(key, #"{"name":"search_log","arguments":{"level":"warn"}}"#), "search_log").body)!
+    check("{log.pointer("/result/structuredContent")!}", #"{"found":1,"shown":1,"whole_log":true,"entries":{"from_player":"[12:00:00] [Server thread/WARN]: The password is [hidden]"}}"#, "search_log")
+    let settings = parse(env.once(tool(key, #"{"name":"server_settings"}"#), "server_settings").body)!
+    check("{settings.pointer("/result/structuredContent")!}", #"{"server.properties":{"motd":"Hi [hidden]","rcon.password":"[hidden]"}}"#, "server_settings")
+    let wrong = parse(env.once(tool(key, #"{"name":"search_log","arguments":{"most":0}}"#), "no entries").body)!
+    assert(wrong.pointer("/result/isError") == some(Json.Bool(true)) and env.ran == ran, "{wrong}, {env.ran - ran} ran")
+}
+
+// While the server starts, a call that needs it is refused and logged, so a start that fails leaves
+// none open. What only needs files answers.
+fn starting(list: List<Agent>, logs: String, key: String) {
+    var env = Env.new(some(list.copy()), false, logs, reached: false)
+    let early = parse(env.once(post(key, STATUS), "a server that's starting").body)!
+    assert(early.pointer("/result/content/0/text")!.as_str()!.contains("still starting") and env.ran == 0, "{early}")
+    assert(env.log_lines(2, "a call while it starts")[1].contains("still starting"))
+    let settings = env.once(post(key, #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"server_settings"}}"#), "settings while it starts")
+    assert(settings.body.contains("structuredContent"), settings.body)
+    env.stop()
+}
+
+// An answer that's read slowly isn't cut off for the time it takes, and one that isn't read is.
+fn slowly(list: List<Agent>, logs: String, key: String) {
+    var env = Env.new(some(list.copy()), false, logs, idle: 1000000000)
+    let name = "x".repeat(900000)
+    var line = env.open()
+    env.client.write(line.conn, post(key, #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"server_status","arguments":{"#{name}":1}}}"#, "connection: close\r\n").to_bytes())
+    let began = unsafe { Instant.now() }
+    while not line.closed {
+        assert(unsafe { Instant.now() }.secs_since(began) < 60.0, "a slow reader's connection stays open")
+        env.poll(mut line)
+        if not line.buf.is_empty() { unsafe { sleep(600000000) } }
+    }
+    assert(line.buf.len() > 900000, "a slow reader got {line.buf.len()} bytes in {unsafe { Instant.now() }.secs_since(began)} s")
+    // One that asks nothing more is let go.
+    var idle = env.open()
+    env.client.write(idle.conn, post(key, LIST).to_bytes())
+    _ = env.reply(mut idle, "before it's idle")
+    env.closes(mut idle, "an idle agent")
+    env.stop()
+}
+
 pub fn main() {
     keys()
     let home = temp_dir()!
@@ -458,6 +511,7 @@ pub fn main() {
     shared(mut both, key)
     unread(mut both, key)
     piled_up(mut both, key)
+    read_files(mut both, key)
     // The key works until it's taken away, also on a connection that's open.
     var line = both.open()
     both.client.write(line.conn, post(key, LIST).to_bytes())
@@ -471,9 +525,14 @@ pub fn main() {
 
     // Without vanilla's management server, nothing but /mcp is there.
     var alone = Env.new(some(Agents.load(join(home.copy(), "agents"))!.list), false, join(home.copy(), "alone"))
+    // By the first answer it knows that the server's made.
+    _ = alone.once(post(key, LIST), "alone")
     check(alone.once(post(key, STATUS), "alone").status, "200 OK", "agents alone")
     check(alone.once(upgrade(SECRET), "vanilla's client").status, "404 Not Found", "a management server that's off")
     left_open(alone, key)
+
+    starting(agents.list, join(home.copy(), "starting"), key)
+    slowly(agents.list, join(home.copy(), "slowly"), key)
 
     // Without agents, vanilla's answers are what they were.
     var off = Env.new(none, true, join(home.copy(), "off"))
