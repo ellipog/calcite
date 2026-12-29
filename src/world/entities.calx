@@ -2491,8 +2491,127 @@ pub struct Enchanted {
 // What mobs keep of a list of players: where those who are no spectators stand, in order of x, and
 // about them all; where in the list each is by ID, and their boxes that may be pushed; and what a
 // villager reads of each. `same_place` compares what goes into it.
+struct PlayerTreeNode {
+    split: f64
+    // 0 = split on X, 1 = split on Z, 2 = leaf over rows[left..right]
+    axis: u8
+    left: u16
+    right: u16
+}
+
+struct PlayerTree {
+    nodes: List<PlayerTreeNode> = List<PlayerTreeNode>()
+    rows: List<(f64, f64, f64)> = List<(f64, f64, f64)>()
+}
+
+fn build_player_tree_node(nodes: mut List<PlayerTreeNode>, rows: mut List<(f64, f64, f64)>, lo: usize, hi: usize, depth: i32) -> u16 {
+    let idx = u16.wrap(nodes.len())
+    let count = hi - lo
+    if count <= 8usize {
+        nodes.push(PlayerTreeNode { split: 0.0, axis: 2u8, left: u16.wrap(lo), right: u16.wrap(hi) })
+        return idx
+    }
+    let axis = u8.wrap(depth & 1)
+    let mid = lo + (count >> 1usize)
+    // Insertion sort on the small sub-slice [lo..hi) along `axis` (count <= a few hundred).
+    var i = lo + 1usize
+    while i < hi {
+        let cur = rows[i]
+        let key = if axis == 0u8 { cur.0 } else { cur.2 }
+        var j = i
+        while j > lo {
+            let prev = rows[j - 1usize]
+            let pk = if axis == 0u8 { prev.0 } else { prev.2 }
+            if pk <= key {
+                break
+            }
+            rows[j] = prev
+            j -= 1usize
+        }
+        rows[j] = cur
+        i += 1usize
+    }
+    let split = if axis == 0u8 { rows[mid].0 } else { rows[mid].2 }
+    nodes.push(PlayerTreeNode { split: split, axis: axis, left: 0u16, right: 0u16 })
+    let l = build_player_tree_node(mut nodes, mut rows, lo, mid, depth + 1)
+    let r = build_player_tree_node(mut nodes, mut rows, mid, hi, depth + 1)
+    nodes[usize(idx)].left = l
+    nodes[usize(idx)].right = r
+    return idx
+}
+
+impl PlayerTree {
+    fn build(order: PlayerOrder) -> PlayerTree {
+        let n = order.rows.len()
+        var rows = List<(f64, f64, f64)>()
+        rows.reserve(n)
+        for (px, py, pz, _) in order.rows {
+            rows.push((px, py, pz))
+        }
+        var nodes = List<PlayerTreeNode>()
+        if n > 0usize {
+            nodes.reserve(n)
+            _ = build_player_tree_node(mut nodes, mut rows, 0usize, n, 0)
+        }
+        return PlayerTree { nodes: nodes, rows: rows }
+    }
+
+    fn nearest_sq(self, mx: f64, my: f64, mz: f64) -> f64? {
+        if self.nodes.is_empty() {
+            return none
+        }
+        var stack_n: [u16; 64] = [0u16; 64]
+        var stack_d: [f64; 64] = [0.0; 64]
+        var sp = 1usize
+        var best = 1.0e300
+        var has_best = false
+        unsafe {
+            let nptr = self.nodes.as_ptr()
+            let rptr = self.rows.as_ptr()
+            while sp > 0usize {
+                sp -= 1usize
+                if has_best and stack_d[sp] >= best {
+                    continue
+                }
+                let node = nptr.add(usize(stack_n[sp])).read()
+                if node.axis == 2u8 {
+                    var i = usize(node.left)
+                    let end = usize(node.right)
+                    while i < end {
+                        let row = rptr.add(i).read()
+                        let dx = mx - row.0
+                        let dy = my - row.1
+                        let dz = mz - row.2
+                        let d = dx * dx + dy * dy + dz * dz
+                        if not has_best or d < best {
+                            best = d
+                            has_best = true
+                        }
+                        i += 1usize
+                    }
+                } else {
+                    let diff = if node.axis == 0u8 { mx - node.split } else { mz - node.split }
+                    let d2 = diff * diff
+                    let (near_c, far_c) = if diff < 0.0 { (node.left, node.right) } else { (node.right, node.left) }
+                    if not has_best or d2 < best {
+                        stack_n[sp] = far_c
+                        stack_d[sp] = d2
+                        sp += 1usize
+                    }
+                    stack_n[sp] = near_c
+                    stack_d[sp] = 0.0
+                    sp += 1usize
+                }
+            }
+        }
+        return if has_best { some(best) } else { none }
+    }
+}
+
 struct PlayerPlaces {
     near_players: Shared<PlayerOrder>? = none
+    near_tree: Shared<PlayerTree>? = none
+    near_span_wide: bool = false
     near_min_x: f64 = 0.0
     near_max_x: f64 = 0.0
     near_min_y: f64 = 0.0
@@ -2512,6 +2631,8 @@ struct PlayerPlaces {
 impl PlayerPlaces {
     fn forget(mut self) {
         self.near_players = none
+        self.near_tree = none
+        self.near_span_wide = false
         self.player_idx_ready = false
         self.villager_player_nears_ready = false
         if not self.gossip_snapshots.is_empty() {
@@ -2682,6 +2803,8 @@ pub struct Entities {
     non_player_sections: OpenHashMap<i64, List<(i32, i32, usize)>> = OpenHashMap<i64, List<(i32, i32, usize)>>()
     // Positions in sections excluding thrown items, in the same hit order.
     non_thrown_slots: OpenHashMap<i64, List<usize>> = OpenHashMap<i64, List<usize>>()
+    thrown_in_section: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
+    removed_since_prune: bool = false
     np_section_pos: OpenHashMap<i32, usize> = OpenHashMap<i32, usize>()
     np_section_live: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
     non_player_chunk_sections: OpenHashMap<i64, List<i64>> = OpenHashMap<i64, List<i64>>()
@@ -5190,9 +5313,6 @@ impl Entities {
             ctx.plugin_targets.clear()
         }
         var effect = ctx.stores[0].yielded.take()!
-        if settled(effect.value.pause) {
-            self.refresh_hot_at(i)
-        }
         effect.value.at = i
         if let info = sample {
             effect.value.sample = some((info, elapsed))
@@ -11191,6 +11311,7 @@ impl Entities {
             self.stores[k].rows[off] = none
         }
         self.at.remove_live(id)
+        self.removed_since_prune = true
         if not self.plugin_goal_ids.is_empty() {
             self.plugin_goal_ids.remove(id)
         }
@@ -11275,6 +11396,7 @@ impl Entities {
             }
         }
         self.at.remove_live(id)
+        self.removed_since_prune = true
         _ = self.arrival.remove(id)
         self.empty += 1
         self.out_of_tick_list(id)
@@ -11761,7 +11883,7 @@ impl Entities {
             if let e = bx.value {
                 if let Entity.Mob(__mb107) = e {
                     let m = __mb107.value else panic("empty mob")
-                    refresh_hot_mob(mut self.hot[i], m, key)
+                    refresh_hot_mob(mut self.hot[i], m, key, not self.cut_active)
                 }
             }
         }
@@ -19989,6 +20111,9 @@ impl Entities {
                         }
                         for key in secs {
                             let sy = i32.wrap((key << 44) >> 44)
+                            if sy < 0 and y0 >= 0 {
+                                break
+                            }
                             if sy < y0 or sy > y1 {
                                 continue
                             }
@@ -20005,6 +20130,9 @@ impl Entities {
                         }
                         for key in secs {
                             let sy = i32.wrap((key << 44) >> 44)
+                            if sy < 0 and y0 >= 0 {
+                                break
+                            }
                             if sy < y0 or sy > y1 {
                                 continue
                             }
@@ -20086,9 +20214,8 @@ impl Entities {
                 continue
             }
             if self.reads_hot(idx) {
-                let h = self.hot[idx]
-                if h.valid {
-                    if (kinds & h.kind_bit) != 0 and h.min_x < b.max_x and h.max_x > b.min_x and h.min_z < b.max_z and h.max_z > b.min_z and h.min_y < b.max_y and h.max_y > b.min_y {
+                if self.hot[idx].valid {
+                    if (kinds & self.hot[idx].kind_bit) != 0 and self.hot[idx].min_x < b.max_x and self.hot[idx].max_x > b.min_x and self.hot[idx].min_z < b.max_z and self.hot[idx].max_z > b.min_z and self.hot[idx].min_y < b.max_y and self.hot[idx].max_y > b.min_y {
                         out.push(id)
                     }
                     continue
@@ -20149,19 +20276,20 @@ impl Entities {
         // Where every row is this thread's own and none is read from the cut, an entity's hot row
         // says all this asks. A player has none.
         let hot_only = all_local and not remote and not self.cut_active and not self.debug_no_hot_reads
+        let hot_len = self.hot.len()
         for (id, cached_idx) in sec {
-            if hot_only and usize(cached_idx) < self.hot.len() {
-                let h = self.hot[usize(cached_idx)]
-                if h.valid and h.entity_id == id {
+            let ci = usize(cached_idx)
+            if hot_only and ci < hot_len {
+                if self.hot[ci].valid and self.hot[ci].entity_id == id {
                     // Most rows miss in X or Z. Test the four ends together so we need
                     // only one branch for those misses. Touching an end still misses.
-                    let left = if h.min_x < b.max_x { 1 } else { 0 }
-                    let right = if h.max_x > b.min_x { 1 } else { 0 }
-                    let front = if h.min_z < b.max_z { 1 } else { 0 }
-                    let back = if h.max_z > b.min_z { 1 } else { 0 }
+                    let left = if self.hot[ci].min_x < b.max_x { 1 } else { 0 }
+                    let right = if self.hot[ci].max_x > b.min_x { 1 } else { 0 }
+                    let front = if self.hot[ci].min_z < b.max_z { 1 } else { 0 }
+                    let back = if self.hot[ci].max_z > b.min_z { 1 } else { 0 }
                     // A miss never needs the ID exclusions. Check them only on
                     // hits, or below before looking up a player or a stale row.
-                    if (left & right & front & back) != 0 and h.min_y < b.max_y and h.max_y > b.min_y and (kinds & h.kind_bit) != 0 {
+                    if (left & right & front & back) != 0 and self.hot[ci].min_y < b.max_y and self.hot[ci].max_y > b.min_y and (kinds & self.hot[ci].kind_bit) != 0 {
                         if id == i32.MIN or id == except or (has_thrown and self.thrown_off.contains(id)) { continue }
                         out.push(id)
                     }
@@ -20735,7 +20863,6 @@ impl Entities {
         }
         self.check_hot("begin_tick")
         if self.width > 1 {
-            self.unsee_all()
             self.cut_active = true
             self.cut_chunks_saved.clear()
             self.cut_sections_saved.clear()
@@ -20849,6 +20976,10 @@ impl Entities {
             }
         }
         self.collider_ids.truncate(w)
+        if not self.removed_since_prune {
+            return
+        }
+        self.removed_since_prune = false
         var wc: usize = 0
         for i in 0..self.cat_ids.len() {
             let cid = self.cat_ids[i]
@@ -22050,6 +22181,7 @@ impl Entities {
             fast_lava: fast_lava,
             profile: profile,
             near_players: self.places[0].near_players.copy(),
+            near_tree: self.places[0].near_tree.copy(),
         }
         if max_lanes <= 1usize or self.compact_live > 0usize or self.cut_active or self.any_boats or not self.raids.is_empty() or self.tracing or self.frozen or self.crash_test != none or self.paused != none or self.paused_start != none or self.paused_base != none or self.paused_use != none or self.paused_equip != none or self.paused_stand_base != none or self.paused_stand_equip != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none or self.paused_item != none or self.ticking != none or not self.riders.is_empty() or not self.unseated.is_empty() or not self.mob_claims.is_empty() or self.cursor >= self.end {
             return (0usize, empty_cfg)
@@ -22328,7 +22460,7 @@ impl Entities {
                         if let ev = bx.value {
                             if let Entity.Mob(__mb267) = ev {
                                 let mh = __mb267.value else panic("empty mob")
-                                refresh_hot_mob(mut self.hot[row], mh, job.key)
+                                refresh_hot_mob(mut self.hot[row], mh, job.key, not self.cut_active)
                             }
                         }
                     }
@@ -22879,7 +23011,7 @@ impl Entities {
         match held {
             Entity.Boat(b) => {
                 var on = b
-                on.holding = if on.tether != none { self.holding_of(on.tether.copy(), players) } else { none }
+                on.holding = if on.tether != none { self.holding_of(on.tether, players) } else { none }
                 self.boat_on(at, on, f, m, t, lf, blocks, players, mut sounds)
             },
             other => self.stores[self.home[at]].rows[self.offset[at]] = some(box_entity(other)),
@@ -23902,7 +24034,7 @@ impl Entities {
         // What holds its leash, and how it's known to move, for its leash's tick (CAL-315).
         b.known = boat_known(b, players)
         b.body.steerer_known = b.known
-        b.holding = if b.tether != none { self.holding_of(b.tether.copy(), players) } else { none }
+        b.holding = if b.tether != none { self.holding_of(b.tether, players) } else { none }
         b.oars = none
         if steered {
             for p in players {
@@ -29240,7 +29372,9 @@ impl Entities {
             let paused = match mut bx.value {
                 some(Entity.Mob(__mb_tick)) => {
                     let a = mut __mb_tick.value else panic("empty mob")
-                    blocks.prime_chunk(i32.saturate(a.living.body.x.floor()) >> 4, i32.saturate(a.living.body.z.floor()) >> 4)
+                    if stage != MobStage.Apply {
+                        blocks.prime_chunk(i32.saturate(a.living.body.x.floor()) >> 4, i32.saturate(a.living.body.z.floor()) >> 4)
+                    }
                     if a.species == CAT {
                         self.place_dirty = true
                     }
@@ -29294,7 +29428,7 @@ impl Entities {
                                     none
                                 }
                                 let pos = done ?? section_key(mh.living.body.x, mh.living.body.y, mh.living.body.z)
-                                refresh_hot_mob(mut self.hot[i], mh, pos)
+                                refresh_hot_mob(mut self.hot[i], mh, pos, not self.cut_active)
                             }
                         }
                     }
@@ -29441,9 +29575,11 @@ impl Entities {
                 },
                 MobPause.FastSlime((id, key, need_push)) => {
                     self.heard = sounds.len()
-                    self.move_section(id, key)
+                    if not self.merge_boxes.is_empty() or not self.reads_hot(i) or not self.hot[i].valid or self.hot[i].entity_id != id or not self.hot[i].has_sec or self.hot[i].sec_key != key {
+                        self.move_section(id, key)
+                    }
                     if need_push {
-                        self.push_entities(id, lf, f, m, mut blocks, items, players, mut sounds, leave_bed)
+                        self.push_entities_at(id, i, lf, f, m, mut blocks, items, players, mut sounds, leave_bed)
                     }
                     return
                 },
@@ -29451,14 +29587,14 @@ impl Entities {
                     self.heard = sounds.len()
                     // into_section and out_of_section maintain the membership on the
                     // hot row. Moving within the same section only refreshes merge boxes.
-                    if self.cut_active or stage == MobStage.Apply or not self.merge_boxes.is_empty() or not self.reads_hot(i) or not self.hot[i].valid or self.hot[i].entity_id != id or not self.hot[i].has_sec or self.hot[i].sec_key != key {
+                    if not self.merge_boxes.is_empty() or not self.reads_hot(i) or not self.hot[i].valid or self.hot[i].entity_id != id or not self.hot[i].has_sec or self.hot[i].sec_key != key {
                         self.move_section(id, key)
                     }
                     if bred {
                         self.push_after = some(id)
                     } else {
                         if not pushed {
-                            self.push_entities(id, lf, f, m, mut blocks, items, players, mut sounds, leave_bed)
+                            self.push_entities_at(id, i, lf, f, m, mut blocks, items, players, mut sounds, leave_bed)
                         }
                         if species == PANDA or nautilus_kind(species) {
                             self.panda_rolls(id)
@@ -29865,6 +30001,8 @@ impl Entities {
                 if pz > self.places[0].near_max_z { self.places[0].near_max_z = pz }
             }
         }
+        self.places[0].near_span_wide = (self.places[0].near_max_x - self.places[0].near_min_x) >= 64.0 or (self.places[0].near_max_y - self.places[0].near_min_y) >= 64.0 or (self.places[0].near_max_z - self.places[0].near_min_z) >= 64.0
+        self.places[0].near_tree = if order.rows.len() > 12usize { some(Shared(PlayerTree.build(order))) } else { none }
         self.places[0].near_players = some(Shared(order))
     }
 
@@ -29895,6 +30033,9 @@ impl Entities {
         let dy_lo = if ay < self.places[0].near_min_y { self.places[0].near_min_y - ay } else if ay > self.places[0].near_max_y { ay - self.places[0].near_max_y } else { 0.0 }
         let dz_lo = if az < self.places[0].near_min_z { self.places[0].near_min_z - az } else if az > self.places[0].near_max_z { az - self.places[0].near_max_z } else { 0.0 }
         let lb = dx_lo * dx_lo + dy_lo * dy_lo + dz_lo * dz_lo
+        if lb == 0.0 and self.places[0].near_span_wide {
+            return self.nearest_xyz_cached(ax, ay, az, players)
+        }
         let far = despawn_distance(a.category)
         let far2 = f64(far * far)
         let raider_cut = if far2 < 16384.0 { 16384.0 } else { far2 }
@@ -29921,6 +30062,9 @@ impl Entities {
     }
 
     fn nearest_xyz_cached(self, ax: f64, ay: f64, az: f64, players: List<Follower>) -> f64? {
+        if let tree = self.places[0].near_tree {
+            return tree.value.nearest_sq(ax, ay, az)
+        }
         return nearest_player_sq(ax, ay, az, self.places[0].near_players, players)
     }
 
@@ -29985,7 +30129,10 @@ impl Entities {
             }
             return some(MobPause.PutBack((id, false)))
         }
-        if not self.any_boats and a.living.body.vehicle == none and a.living.body.passengers.is_empty() and a.vex_owner == none and (not a.has_brain() or (a.no_ai() and a.species != WARDEN and not a.brain_held())) and not a.tamable() and not a.ai_claimed and not a.ai_wrapped and a.ai_orders == none and (not a.wants_kin() or (a.kin_may_wait() and not self.prey_early)) and a.species != HAPPY_GHAST and a.species != WITHER_BOSS {
+        let is_brain = a.has_brain()
+        let wants_kin = a.wants_kin()
+        let kin_wait = wants_kin and a.kin_may_wait()
+        if not self.any_boats and a.living.body.vehicle == none and a.living.body.passengers.is_empty() and a.vex_owner == none and (not is_brain or (a.no_ai() and a.species != WARDEN and not a.brain_held())) and not a.tamable() and not a.ai_claimed and not a.ai_wrapped and a.ai_orders == none and (not wants_kin or (kin_wait and not self.prey_early)) and a.species != HAPPY_GHAST and a.species != WITHER_BOSS {
             if not a.living.body.others.is_empty() {
                 a.living.body.others.clear()
             }
@@ -30009,13 +30156,17 @@ impl Entities {
             a.living.body.steered_motion = none
             a.living.body.steerer_known = none
             a.owner_target = none
-            self.start_kin(mut a, on_worker)
+            if wants_kin {
+                self.start_kin(mut a, on_worker)
+            } else {
+                a.forget_kin()
+            }
             self.start_prey(mut a, lf, players, on_worker)
             a.mob_griefing = self.mob_griefing
             a.ominous_layers = self.ominous_layers
             a.tnt_explodes = self.tnt_explodes
             a.forget_ghosts()
-            if a.has_brain() {
+            if is_brain {
                 if not a.near.is_empty() {
                     a.near.clear()
                 }
@@ -30042,7 +30193,7 @@ impl Entities {
             a.mob_drops = self.mob_drops
             a.entity_drops = self.entity_drops
             if a.leash != none {
-                a.holding = self.holding_of(a.leash.copy(), players)
+                a.holding = self.holding_of(a.leash, players)
             }
             a.universal_anger = self.universal_anger
             a.forgive_dead_players = self.forgive_dead_players
@@ -30068,14 +30219,20 @@ impl Entities {
             if a.species == ENDER_DRAGON {
                 self.fight_for(mut a)
             }
-            a.living.hurt_by_found = self.hurter_alive(a.living)
-            a.living.hurt_by_mob_live = a.living.hurt_by_found != none or match a.living.hurt_by_mob {
-                some(who) => players.any(|p| p.uuid == some(who)),
-                none => false,
+            if a.living.hurt_by_mob != none {
+                a.living.hurt_by_found = self.hurter_alive(a.living)
+                a.living.hurt_by_mob_live = a.living.hurt_by_found != none or match a.living.hurt_by_mob {
+                    some(who) => players.any(|p| p.uuid == some(who)),
+                    none => false,
+                }
+            } else {
+                a.living.hurt_by_found = none
+                a.living.hurt_by_mob_live = false
             }
-            a.living.hurt_by_player_live = match a.living.hurt_by_player {
-                some(who) => players.any(|p| p.uuid == some(who)) or self.online_players.contains(who),
-                none => false,
+            a.living.hurt_by_player_live = if let who = a.living.hurt_by_player {
+                players.any(|p| p.uuid == some(who)) or self.online_players.contains(who)
+            } else {
+                false
             }
             a.read_saddle(items)
             return none
@@ -32102,26 +32259,29 @@ impl Entities {
         if with_me and not a.needs_school() {
             return out
         }
+        let me_alive = a.living.alive()
         for id in self.found(wide, if with_me { -1 } else { me }, if with_me { 8 | LENT } else { 8 }) {
             if id == me {
                 if with_me {
-                    out.push(self.kin_of_mob(id, a, me, a.living.alive()))
+                    out.push(self.kin_of_mob(id, a, me, me_alive))
                 }
                 continue
             }
-            let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else continue
+            let row = self.at.get(id) else continue
+            let slot = self.stores[self.source(row)].rows[self.offset[row]] else continue
             let Entity.Mob(__mb375) = slot.value else continue
             let o = __mb375.value else panic("empty mob")
-            out.push(self.kin_of_mob(id, o, me, a.living.alive()))
+            out.push(self.kin_of_mob(id, o, me, me_alive))
         }
         for id in a.kin_held() {
-            if not self.at.contains(id) or out.any(|k| k.id == id) {
+            let row = self.at.get(id) else continue
+            if out.any(|k| k.id == id) {
                 continue
             }
-            let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else continue
+            let slot = self.stores[self.source(row)].rows[self.offset[row]] else continue
             let Entity.Mob(held) = slot.value else continue
             let o = held.value else panic("empty mob")
-            out.push(self.kin_of_mob(id, o, me, a.living.alive()))
+            out.push(self.kin_of_mob(id, o, me, me_alive))
         }
         return out
     }
@@ -32133,9 +32293,23 @@ impl Entities {
         if let l = o.leader {
             follower = if l == me { me_alive } else { self.mob_alive(l) }
         }
+        let sp = o.species
+        let eq = o.equine()
+        let is_llama = llama_kind(sp)
+        let horse_parent = if eq {
+            let most = f32.nearest(o.living.attributes.value(23u32))
+            o.living.body.passengers.is_empty() and o.living.body.vehicle == none and o.horse_flag(2) and not o.baby() and o.living.health() >= most and o.in_love > 0
+        } else {
+            false
+        }
+        let bases = if eq {
+            (o.living.attributes.base(23u32), o.living.attributes.base(19u32), o.living.attributes.base(26u32))
+        } else {
+            (0.0, 0.0, 0.0)
+        }
         return Kin {
             id: id,
-            species: o.species,
+            species: sp,
             key: o.kind_key(),
             x: o.living.body.x,
             y: o.living.body.y,
@@ -32151,16 +32325,16 @@ impl Entities {
             follower: follower,
             tame: o.is_tame(),
             sitting: o.in_sitting_pose(),
-            collar: o.collar_color(),
-            relaxing: o.cat_relaxing(),
-            love_cause: o.love_cause(),
-            joins_patrol: raider_kind(o.species) and not self.in_active_raid(o),
-            horse_parent: o.equine() and o.horse_parent(),
-            bases: if o.equine() { o.horse_bases() } else { (0.0, 0.0, 0.0) },
-            horse_variant: if llama_kind(o.species) { o.llama_variant() } else if o.species == HORSE { o.horse_variant() } else { 0 },
-            strength: if llama_kind(o.species) { o.llama_strength() } else { 0 },
-            equine: o.equine(),
-            bred: o.equine() and o.horse_flag(8),
+            collar: if sp == WOLF or sp == CAT { o.collar_color() } else { 0 },
+            relaxing: if sp == CAT { o.cat_relaxing() } else { false },
+            love_cause: if sp == FOX and not o.kept.is_empty() { o.love_cause() } else { none },
+            joins_patrol: raider_kind(sp) and not self.in_active_raid(o),
+            horse_parent: horse_parent,
+            bases: bases,
+            horse_variant: if is_llama { o.llama_variant() } else if sp == HORSE { o.horse_variant() } else { 0 },
+            strength: if is_llama { o.llama_strength() } else { 0 },
+            equine: eq,
+            bred: eq and o.horse_flag(8),
             visibility: o.visibility(),
         }
     }
@@ -32178,10 +32352,8 @@ impl Entities {
 
     // Whether the mob `id` is in the level and alive, `isAlive`: none gone is (CAL-178).
     fn mob_alive(self, id: i32) -> bool {
-        if not self.at.contains(id) {
-            return false
-        }
-        let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else return false
+        let row = self.at.get(id) else return false
+        let slot = self.stores[self.source(row)].rows[self.offset[row]] else return false
         let Entity.Mob(__mb376) = slot.value else return false
         let o = __mb376.value else panic("empty mob")
         return o.living.alive() and not o.living.body.removed
@@ -32189,10 +32361,8 @@ impl Entities {
 
     // How high the eyes of the mob `id` are now, `getEyeHeight`; none where it's gone.
     fn mob_eyes(self, id: i32) -> f32? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else return none
+        let row = self.at.get(id) else return none
+        let slot = self.stores[self.source(row)].rows[self.offset[row]] else return none
         let Entity.Mob(__mb377) = slot.value else return none
         let o = __mb377.value else panic("empty mob")
         return some(o.living.body.eyes)
@@ -32200,10 +32370,8 @@ impl Entities {
 
     // Where the mob `id` is now, and its box there (CAL-1053).
     fn mob_place(self, id: i32) -> (f64, f64, f64, Aabb)? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else return none
+        let row = self.at.get(id) else return none
+        let slot = self.stores[self.source(row)].rows[self.offset[row]] else return none
         let Entity.Mob(__mb378) = slot.value else return none
         let o = __mb378.value else panic("empty mob")
         return some((o.living.body.x, o.living.body.y, o.living.body.z, o.living.body.bounding_box()))
@@ -33458,9 +33626,13 @@ impl Entities {
     // `cramming`, what it showed kept (CAL-189); then each in turn pushes and is pushed,
     // `doPush`, a player's push kept for the server, `player_pushes` (CAL-174).
     fn push_entities<B: CollisionBlocks + EntityTicking + Warding, W: Wearing>(mut self, id: i32, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, sounds: mut List<EntitySound>, leave_bed: WakeBedWriter<B, Entities>?) {
+        let idx = self.at.get(id) else return
+        self.push_entities_at(id, idx, lf, f, m, mut blocks, items, players, mut sounds, leave_bed)
+    }
+
+    fn push_entities_at<B: CollisionBlocks + EntityTicking + Warding, W: Wearing>(mut self, id: i32, idx: usize, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, sounds: mut List<EntitySound>, leave_bed: WakeBedWriter<B, Entities>?) {
         // An enderman that water hurt and teleported after its pushes in vanilla's `aiStep`
         // pushes from where it was, `push_place`, and is put back where it went (CAL-982).
-        let idx = self.at.get(id) else return
         var has_push_place = false
         if let cx_eb = self.stores[self.source(idx)].rows[self.offset[idx]] {
             if let Entity.Mob(__mb399) = cx_eb.value {
@@ -33546,6 +33718,8 @@ impl Entities {
         if species == BAT {
             return
         }
+        var candidates = List<i32>()
+        var did_fast_scan = false
         if not self.cut_active and self.area_players.is_empty() and self.running == none {
             let x0 = section(b.min_x - 2.0)
             let y0 = section(b.min_y - 4.0)
@@ -33554,17 +33728,35 @@ impl Entities {
             let y1 = section(b.max_y)
             let z1 = section(b.max_z + 2.0)
             if x0 == x1 and y0 == y1 and z0 == z1 {
-                if let sec = self.sections.find(pack(x0, y0, z0)) {
+                if not self.places[0].player_idx_ready {
+                    self.ensure_player_push_index(players)
+                }
+                let sk = pack(x0, y0, z0)
+                if let sec = self.sections.find(sk) {
                     if sec.len() == 1usize and sec[0].0 == id {
                         return
+                    }
+                    if not self.chunk_accessible(ChunkPos { x: x0, z: z0 }.pack()) {
+                        return
+                    }
+                    let has_thrown = not self.thrown_off.is_empty()
+                    let has_players = not self.players_in.is_empty()
+                    let plain_source = self.commanding or (self.at.reader == none and self.shot_cause == none)
+                    if not self.non_thrown_slots.is_empty() and self.scan_non_thrown(sk, b, id, 8 | PLAYERS | BOATS | CARTS, has_thrown, has_players, plain_source, true, true, mut candidates) {
+                        did_fast_scan = true
+                    } else {
+                        self.scan_found_section_cached(sec, b, id, 8 | PLAYERS | BOATS | CARTS, false, has_thrown, has_players, plain_source, true, true, mut candidates)
+                        did_fast_scan = true
                     }
                 } else {
                     return
                 }
             }
         }
-        self.ensure_player_push_index(players)
-        let candidates = self.found(b, id, 8 | PLAYERS | BOATS | CARTS, false, true)
+        if not did_fast_scan {
+            self.ensure_player_push_index(players)
+            candidates = self.found(b, id, 8 | PLAYERS | BOATS | CARTS, false, true)
+        }
         if candidates.is_empty() {
             return
         }
@@ -37376,7 +37568,12 @@ impl Entities {
             if self.cut_active {
                 self.left_section.insert(id)
             }
+            var leaving_thrown = false
             if index < self.sections[key].len() and self.sections[key][index].0 == id {
+                let hi = usize(self.sections[key][index].1)
+                if hi < self.hot.len() and self.hot[hi].kind_bit == 32 {
+                    leaving_thrown = true
+                }
                 self.sections[key][index] = (i32.MIN, u32.MAX)
             }
             let live = (self.section_live.get(key) ?? 1usize) - 1usize
@@ -37384,6 +37581,7 @@ impl Entities {
                 self.save_cut_section(key)
                 _ = self.sections.remove(key)
                 _ = self.non_thrown_slots.remove(key)
+                _ = self.thrown_in_section.remove(key)
                 _ = self.section_live.remove(key)
                 let k = section_chunk(key).pack()
                 if self.chunk_sections.contains(k) {
@@ -37402,6 +37600,16 @@ impl Entities {
                 }
             } else {
                 self.section_live.insert(key, live)
+                if leaving_thrown {
+                    if let tc = self.thrown_in_section.get(key) {
+                        if tc <= 1usize {
+                            _ = self.thrown_in_section.remove(key)
+                            _ = self.non_thrown_slots.remove(key)
+                        } else {
+                            self.thrown_in_section.insert(key, tc - 1usize)
+                        }
+                    }
+                }
                 let slen = self.sections[key].len()
                 if slen >= 64usize and slen >= live * 2usize {
                     var compacted = List<(i32, u32)>()
@@ -37413,6 +37621,7 @@ impl Entities {
                         }
                     }
                     if self.non_thrown_slots.remove(key) != none {
+                        _ = self.thrown_in_section.remove(key)
                         for (pos, entry) in compacted.enumerate() {
                             self.index_non_thrown(key, pos, usize(entry.1))
                         }
@@ -37468,6 +37677,7 @@ impl Entities {
     // Start the index on the first thrown item. Removed slots stay tombstones until compaction.
     fn index_non_thrown(mut self, key: i64, pos: usize, row: usize) {
         if row < self.hot.len() and self.hot[row].kind_bit == 32 {
+            self.thrown_in_section.insert(key, (self.thrown_in_section.get(key) ?? 0usize) + 1usize)
             if not self.non_thrown_slots.contains(key) {
                 var slots = List<usize>()
                 for j in 0..pos { slots.push(j) }
@@ -41038,16 +41248,23 @@ const HOT_BLOCKING: i32 = 8 | 128 | 1024 | FALLING | BOATS | CARTS
 // Body.bounding_box().intersects for a section scan. Ordinary dimensions already
 // give ordered endpoints, and most neighbours miss on the horizontal axes.
 struct EntityHot {
-    valid: bool = false
-    // Whether it's primed TNT that carries nothing and rides nothing, and its `turn`.
-    lone: bool = false
-    turn: i64 = 0
+    // First 60 bytes (Cache Line 0): every field read by section scans and tracker fast paths.
+    min_x: f64 = 0.0
+    max_x: f64 = 0.0
+    min_z: f64 = 0.0
+    max_z: f64 = 0.0
+    min_y: f64 = 0.0
+    max_y: f64 = 0.0
+    entity_id: i32 = 0
     kind_bit: i32 = 0
-    // Whether it's led by another, `getLeashHolder`, as a mob or a boat may be (CAL-2768).
-    led: bool = false
-    removed: bool = false
+    valid: bool = false
     needs_sync: bool = false
     falling_clean: bool = false
+    removed: bool = false
+    // Whether it's primed TNT that carries nothing and rides nothing, and its `turn`.
+    lone: bool = false
+    // Whether it's led by another, `getLeashHolder`, as a mob or a boat may be (CAL-2768).
+    led: bool = false
     counted_mob: bool = false
     fast_not_slow: bool = false
     has_target: bool = false
@@ -41055,33 +41272,27 @@ struct EntityHot {
     begin_scan_interesting: bool = false
     can_player_touch: bool = false
     has_sec: bool = false
-    sec_key: i64 = 0
-    pos_sec_key: i64 = 0
-    category: i32 = 0
-    kind_id: i32 = 0
-    species: i32 = -1
     iso_pure: bool = false
     iso_wide: bool = false
     has_vehicle: bool = false
     // Whether it's a mob whose navigation has a path it hasn't finished.
     navigating: bool = false
-    // Its body's `tag_bits`.
-    tag_bits: u64 = 0
     portal_open: bool = true
     end_open: bool = true
+    turn: i64 = 0
+    sec_key: i64 = 0
+    pos_sec_key: i64 = 0
+    category: i32 = 0
+    kind_id: i32 = 0
+    species: i32 = -1
+    // Its body's `tag_bits`.
+    tag_bits: u64 = 0
     entered: u64 = 0u64
     uuid_most: i64 = 0
     uuid_least: i64 = 0
-    entity_id: i32 = 0
     x: f64 = 0.0
     y: f64 = 0.0
     z: f64 = 0.0
-    min_x: f64 = 0.0
-    min_y: f64 = 0.0
-    min_z: f64 = 0.0
-    max_x: f64 = 0.0
-    max_y: f64 = 0.0
-    max_z: f64 = 0.0
 }
 
 fn live_section_copy(ids: List<(i32, u32)>) -> List<i32> {
@@ -41195,7 +41406,7 @@ fn refresh_hot_slime_fast(h: mut EntityHot, m: Mob, pos_sec: i64) {
     h.species = SLIME
 }
 
-fn refresh_hot_mob(h: mut EntityHot, m: Mob, pos_sec: i64) {
+fn refresh_hot_mob(h: mut EntityHot, m: Mob, pos_sec: i64, compute_iso: bool) {
     h.valid = true
     h.kind_bit = 8
     h.removed = m.living.body.removed
@@ -41243,8 +41454,10 @@ fn refresh_hot_mob(h: mut EntityHot, m: Mob, pos_sec: i64) {
     h.kind_id = i32.wrap(m.living.kind)
     let sp = m.species
     h.species = sp
-    h.iso_pure = not m.lists_goals() and (sp == SLIME or sp == PIG or sp == COW or sp == CHICKEN or sp == HORSE or sp == DONKEY or sp == MULE or sp == RABBIT) and not m.living.body.removed and m.living.alive() and m.living.sleeping == none and m.living.body.vehicle == none and m.living.body.passengers.is_empty() and m.leash == none and m.living.body.portal_process == none and m.living.body.fire <= 0 and m.living.effects.is_empty() and m.living.hurt_by_mob == none and m.living.hurt_by_player == none and m.last_hurt_mob == none and m.living.hurt_time == 0 and m.free_of_plugins() and not m.no_ai() and m.in_love <= 0 and m.age >= 0 and m.living.body.fall <= 2.5 and m.living.body.vy >= -1.2 and not m.living.body.in_water and (sp != CHICKEN or m.egg_time > 1) and h.fast_not_slow and m.living.shown.is_empty() and m.told.is_empty()
-    h.iso_wide = m.has_brain() or sp == IRON_GOLEM or sp == WOLF or sp == CAT or sp == WITHER_BOSS or sp == ENDER_DRAGON
+    if compute_iso {
+        h.iso_pure = not m.lists_goals() and (sp == SLIME or sp == PIG or sp == COW or sp == CHICKEN or sp == HORSE or sp == DONKEY or sp == MULE or sp == RABBIT) and not m.living.body.removed and m.living.alive() and m.living.sleeping == none and m.living.body.vehicle == none and m.living.body.passengers.is_empty() and m.leash == none and m.living.body.portal_process == none and m.living.body.fire <= 0 and m.living.effects.is_empty() and m.living.hurt_by_mob == none and m.living.hurt_by_player == none and m.last_hurt_mob == none and m.living.hurt_time == 0 and m.free_of_plugins() and not m.no_ai() and m.in_love <= 0 and m.age >= 0 and m.living.body.fall <= 2.5 and m.living.body.vy >= -1.2 and not m.living.body.in_water and (sp != CHICKEN or m.egg_time > 1) and h.fast_not_slow and m.living.shown.is_empty() and m.told.is_empty()
+        h.iso_wide = m.has_brain() or sp == IRON_GOLEM or sp == WOLF or sp == CAT or sp == WITHER_BOSS or sp == ENDER_DRAGON
+    }
 }
 
 fn hot_of_entity(e: Entity) -> EntityHot {
@@ -42089,6 +42302,7 @@ pub struct IsoMobConfig {
     pub fast_lava: bool
     pub profile: bool
     pub near_players: Shared<PlayerOrder>?
+    near_tree: Shared<PlayerTree>? = none
 }
 
 pub struct IsoMobJob {
@@ -42210,7 +42424,11 @@ pub fn run_iso_mob_lane<B: CollisionBlocks + MobLight + NavLevel + Rain + Wardin
                 if let Entity.Mob(__mb512) = mut ev {
                     let a = mut __mb512.value else panic("empty mob")
                     let despawned = if a.species == SLIME {
-                        let nearest = nearest_player_sq(a.living.body.x, a.living.body.y, a.living.body.z, cfg.near_players, players)
+                        let nearest = if let tree = cfg.near_tree {
+                            tree.value.nearest_sq(a.living.body.x, a.living.body.y, a.living.body.z)
+                        } else {
+                            nearest_player_sq(a.living.body.x, a.living.body.y, a.living.body.z, cfg.near_players, players)
+                        }
                         a.check_despawn(cfg.peaceful, nearest)
                     } else {
                         false
