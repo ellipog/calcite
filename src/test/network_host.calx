@@ -71,7 +71,9 @@ fn say(net: Net, control: Conn, line: String) {
 // `restart` it says another process of its own is the server from then on, as one that restarts has it, or
 // with a file `cold` beside it, it stops and asks its supervisor to start it again. Typed `halt` it stops as
 // one that's told to in the game does. With a file `slow` beside it, it takes till that's gone to restart
-// and to stop.
+// and to stop, with a file `unloadable` it ends as it starts, with the status in it, or 0, as one whose world
+// can't be loaded, and with a file `trips` it crashes as it stops, also to sleep or to start again. With a file
+// `waits` it has no first tick till it's told to stop, as one that's stopped while it starts.
 fn play(all: List<String>) -> never {
     // As a server does: a signal to the network's process group is no end to it.
     handle()
@@ -84,6 +86,7 @@ fn play(all: List<String>) -> never {
     }
     let control = net.adopt(channel)!
     assert(variable(String(NETWORK_KEY)) == none, "network_host: a server has its supervisor's key")
+    if exists(String("unloadable")) { exit(u8.parse((read_text(String("unloadable"))! ?? String()).trim()) ?? 0) }
     let me = "{unsafe { getpid() }}"
     let had = if exists(String("pids.txt")) { read_text(String("pids.txt"))! ?? String() } else { String() }
     write_text(String("pids.txt"), "{had}{me}\n")!
@@ -91,7 +94,9 @@ fn play(all: List<String>) -> never {
     let typed = Receiver<ConsoleInput>()
     _ = unsafe { Thread.spawn(ConsoleReader { to: typed.sender(), waker: net.waker()!, note: StopNote.new(console) }) }
     var lines = typed
-    say(net, control, "beat {me} 0")
+    let waits = exists(String("waits"))
+    if waits { println("it waits") } else { say(net, control, "beat {me} 0") }
+    flush()
     if exists(String("crashes")) { exit(3) }
     var heard = List<u8>()
     var next = List<Child>()
@@ -120,12 +125,15 @@ fn play(all: List<String>) -> never {
                 if line == "stop" or line == "/stop" or line == "halt" { stops = true }
                 if line == "doze" {
                     assert(all.contains(SUPERVISOR_SLEEP), "network_host: it isn't told it may sleep")
-                    for word in ["sleeping", "stopping", "asleep -"] { say(net, control, String(word)) }
+                    for word in ["sleeping", "stopping"] { say(net, control, String(word)) }
+                    if exists(String("trips")) { exit(3) }
+                    say(net, control, String("asleep -"))
                     exit(0)
                 }
                 if line == "restart" and exists(String("cold")) {
                     assert(all.contains(SUPERVISOR_COLD_UPGRADE), "network_host: it isn't told who starts it again")
                     say(net, control, String("stopping"))
+                    if exists(String("trips")) { exit(3) }
                     net.write(control, cold_upgrade_line(variable(String(NETWORK))!))
                     _ = net.drain(1000)
                     exit(0)
@@ -142,7 +150,9 @@ fn play(all: List<String>) -> never {
         if stops {
             for c in next { c.kill() }
             say(net, control, String("stopping"))
+            if waits { say(net, control, "beat {me} 0") }
             while exists(String("slow")) { rest(10) }
+            if exists(String("trips")) { exit(3) }
             say(net, control, String("exit 0"))
             exit(0)
         }
@@ -492,6 +502,123 @@ fn stopped_in_turn(root: String) {
     g.all_gone()
 }
 
+// A server that ended without being told to is started by SIGUSR2, also one whose world couldn't be loaded,
+// which ends with the status 0, but not one that crashed as it was told to stop. The network ends with the
+// status of the last that ended so and wasn't started since, or 0.
+fn ended_themselves(root: String, what: str) {
+    let dir = "{root}/{what}/servers/survival"
+    let user2 = if os() == "macos" { 31 } else { 12 }
+    make_dir_all(dir.copy())!
+    write_text("{dir}/unloadable", "")!
+    let g = Going.start(root, String(what), String(TWO), true)
+    g.until_said(String("survival has ended with status 0"))
+    g.until_said(String("lobby is up"))
+    delete("{dir}/unloadable")
+    g.alone(user2)
+    g.until_said(String("survival is up"))
+    // It crashes too often, and is started again, or isn't.
+    write_text("{dir}/crashes", "")!
+    g.typed("use survival")
+    g.typed("crash")
+    g.until_said(String("survival has ended with status 1"))
+    delete("{dir}/crashes")
+    if what == "fell-back-up" {
+        g.typed("start survival")
+        g.until_said(String("survival is up"), 2)
+        write_text("{dir}/trips", "")!
+        g.typed("stop survival")
+        g.until_said(String("survival has ended with status 1"), 2)
+        let had = g.pids("survival").len()
+        g.alone(user2)
+        g.until_said(String("lobby has restarted, in "), 2)
+        rest(300)
+        if g.pids("survival").len() != had { g.fail_with(String("a server that was told to stop was started again")) }
+        delete("{dir}/trips")
+        g.typed("start survival")
+        g.until_said(String("survival is up"), 3)
+        g.typed("stop survival")
+        g.until_said(String("survival has stopped"))
+    }
+    g.typed("stop lobby")
+    g.ends(if what == "fell-back-up" { 0 } else { 1 })
+    g.all_gone()
+}
+
+// One that's stopped while it's still starting stays stopped when they all restart, though its first tick
+// comes after it was told to.
+fn stopped_early(root: String) {
+    let dir = "{root}/early/servers/survival"
+    make_dir_all(dir.copy())!
+    write_text("{dir}/waits", "")!
+    let g = Going.start(root, String("early"), String(TWO), true)
+    g.until_said(String("[survival] it waits"))
+    g.until_said(String("lobby is up"))
+    g.typed("stop survival")
+    g.until_said(String("survival has stopped"))
+    g.alone(if os() == "macos" { 31 } else { 12 })
+    g.until_said(String("lobby has restarted, in "))
+    rest(300)
+    if g.pids("survival").len() != 1 { g.fail_with(String("it was started again")) }
+    g.typed("stop")
+    g.ends(0)
+    g.all_gone()
+}
+
+// A server that said it stops, but not to stay so, isn't one that was stopped: not one that crashes as it
+// starts again, which a restart of them all starts, nor one that crashes on its way to sleep, which its
+// supervisor starts again and which restarts as before.
+fn stopped_for_a_while(root: String) {
+    let g = Going.start(root, String("for-a-while"), String(TWO), true)
+    let dir = "{g.dir}/servers/survival"
+    let user2 = if os() == "macos" { 31 } else { 12 }
+    g.until_said(String("Every server is up"))
+    for file in ["cold", "unloadable"] { write_text("{dir}/{file}", "3")! }
+    g.typed("restart survival")
+    g.until_said(String("survival has ended with status 3"))
+    for file in ["cold", "unloadable"] { delete("{dir}/{file}") }
+    g.alone(user2)
+    g.until_said(String("survival is up"), 2)
+    write_text("{dir}/trips", "")!
+    g.typed("use survival")
+    g.typed("doze")
+    g.until_said(String("survival is up"), 3)
+    delete("{dir}/trips")
+    g.typed("use network")
+    // How often it has restarted by now, which the first one may count for.
+    let had = g.file("out.txt").split("survival has restarted, in ").len() - 1
+    g.typed("restart survival")
+    g.until_said(String("survival has restarted, in "), had + 1)
+    g.typed("stop")
+    g.ends(0)
+    g.all_gone()
+}
+
+// One that crashes as it stops to start again wasn't told to stop, so SIGUSR2 starts it.
+fn trips_as_it_restarts(root: String) {
+    let g = Going.start(root, String("trips"), String(TWO), true)
+    let dir = "{g.dir}/servers/survival"
+    g.until_said(String("Every server is up"))
+    for file in ["cold", "trips"] { write_text("{dir}/{file}", "")! }
+    g.typed("restart survival")
+    g.until_said(String("survival has ended with status 1"))
+    for file in ["cold", "trips"] { delete("{dir}/{file}") }
+    g.alone(if os() == "macos" { 31 } else { 12 })
+    g.until_said(String("survival is up"), 2)
+    g.typed("stop")
+    g.ends(0)
+    g.all_gone()
+}
+
+// The language is the one the entry's own calcite.properties has, where the network's file says none.
+fn speaks_as_the_entry(root: String) {
+    let dir = "{root}/speaks/servers/a"
+    make_dir_all(dir.copy())!
+    write_text("{dir}/calcite.properties", "language=de\n")!
+    let g = Going.start(root, String("speaks"), String("entry = \"a\"\nprot = 1\n[servers.a]\n"), true)
+    g.ends(1)
+    g.until_said(String("network.toml: prot: hier gibt es keine solche Einstellung"))
+}
+
 // A server that can't hand its players over stops to restart, and is started again by the supervisor it
 // has, so it's one of the network's as before.
 fn stops_first(root: String) {
@@ -522,6 +649,9 @@ fn stops_first(root: String) {
     g.joins(net, ClientIntent.Login)
     g.until_said(String("lobby is up"), 2)
     g.until_said(String("[lobby] told client"))
+    // And once more: that it stopped to start again isn't kept.
+    g.typed("restart survival")
+    g.until_said(String("survival has restarted, in "), 2)
     g.typed("stop")
     g.ends(0)
     g.all_gone()
@@ -658,7 +788,14 @@ impl Task for Checked {
             15 => stays_awake(self.root, "enable-query"),
             16 => stays_awake(self.root, "management-server-enabled"),
             17 => stopped_in_turn(self.root),
-            18 => refused(self.root, "port", TWO, true, 1, [String("--port 70000: a port is from 0 to 65535")], port: "70000"),
+            18 => ended_themselves(self.root, "fell-back-up"),
+            19 => ended_themselves(self.root, "fell"),
+            20 => refused(self.root, "language", "entry = \"a\"\nprot = 1\n[defaults]\nlanguage = \"de\"\n[servers.a]\n", true, 1, [String("network.toml: prot: hier gibt es keine solche Einstellung"), String("Das Netzwerk wurde nicht gestartet und nichts wurde geändert")]),
+            21 => stopped_early(self.root),
+            22 => stopped_for_a_while(self.root),
+            23 => speaks_as_the_entry(self.root),
+            24 => refused(self.root, "port", TWO, true, 1, [String("--port 70000: a port is from 0 to 65535")], port: "70000"),
+            25 => trips_as_it_restarts(self.root),
             _ => refused(self.root, "world", TWO, true, 1, [String("--world is for one server")], [String("--world"), String("w")]),
         }
     }
@@ -680,7 +817,7 @@ pub fn main() {
     let root = temp_dir()!
     _ = started_by_name(root.copy())
     var threads = List<Thread>()
-    for what in 0usize..20 { threads.push(unsafe { Thread.spawn(Checked { root: root.copy(), what: what }) }) }
+    for what in 0usize..27 { threads.push(unsafe { Thread.spawn(Checked { root: root.copy(), what: what }) }) }
     while let t = threads.pop() { t.join() }
     remove_dir_all(root)!
     println("ok")

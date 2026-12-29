@@ -1610,13 +1610,29 @@ Wird höchstens einmal pro Tick für jeden Spieler außerhalb des Zuschauermodus
 | `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Spielers. |
 | `radius` | `i32` | ja | Der Radius in Chunks, anfangs 8. Erlaubt sind ganze Zahlen von 0 bis 8. Bei 0 trägt der Spieler keine Chunks bei. Eine Gruppe kann nur in einem zulässigen Chunk entstehen, dessen Mitte horizontal weniger als das 16-Fache des Radius in Blöcken entfernt ist. |
 
+## fishing_hook_state
+
+Ein Angelhaken wechselt gleich seinen Zustand. Der Wechsel lässt sich nicht abbrechen. Beim Auswerfen und Entfernen des Hakens wird keine Meldung ausgelöst.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 102 | 1.87 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | nein | Der Angelhaken. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Hakens. |
+| `before` | [`enum:FishingHookState`](types.md#fishinghookstate) | nein | Der aktuelle Zustand. |
+| `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | nein | Der nächste Zustand. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler mit der Angel, falls er noch in dieser Welt ist. Optional. |
+
 ## player_change_server
 
 Ein Spieler soll über `player_change_server` auf einen anderen Server des Netzwerks wechseln. Bei einem Abbruch bleibt er hier. Das Ereignis wird nicht ausgelöst, wenn das Netzwerk einen Spieler auf den Einstiegsserver zurückschickt, etwa nach einem Kick.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 102 | 1.87 | region | ja | `core` |
+| 103 | 1.88 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |

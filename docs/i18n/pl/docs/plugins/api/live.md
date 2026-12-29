@@ -2595,3 +2595,58 @@ int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may
 | `may_rejoin` | `bool` | Czy można go ponownie zrekrutować. Przy wartości true pobliski najazd może go odzyskać w ciągu sekundy. Dotyczy to też najeźdźcy poza najazdem. |
 
 Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_player_hook
+
+Znajduje haczyk gracza w tym świecie. Zwraca `not_found`, jeśli gracz nie zarzucił wędki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 476 | 1.87 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Wędkarz. |
+
+Wynik: [`handle:entity`](README.md#handles). Haczyk z tego rzutu.
+
+## live_hook_pull
+
+Przyciąga zdobycz do wędkarza bez zwijania żyłki. Zwraca false, jeśli nic nie jest zaczepione. Żyłka dłuższa niż jej największa długość zwraca `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 477 | 1.87 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Aktywny haczyk należący do wędkarza. Ochrona lub niedostępna zdobycz zwraca `conflict`. Haczyk, którego już nie ma, zwraca `stale_handle`, a inny byt `bad_argument`. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_hook_retrieve
+
+Zwija żyłkę i zwraca koszt wytrzymałości bez zużycia wędki. Brak wędki zwraca `conflict`. Żyłka dłuższa niż jej największa długość kończy się bez zdobyczy i zwraca 0.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 478 | 1.87 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Aktywny haczyk należący do wędkarza. Ochrona lub niedostępna zdobycz zwraca `conflict`. Haczyk, którego już nie ma, zwraca `stale_handle`, a inny byt `bad_argument`. |
+| `hand` | `u32` | Ręka trzymająca wędkę, 0 dla głównej lub 1 dla drugiej. |
+
+Zwraca liczbę elementów. Koszt w punktach wytrzymałości.

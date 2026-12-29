@@ -109,7 +109,7 @@ int32_t calcite_v1_virtual_destroy(uint64_t ctx, uint64_t object);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 478 | 1.87 | global, server, live | `virtual` | `virtual` | 不绑定协议版本 |
+| 481 | 1.88 | global, server, live | `virtual` | `virtual` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_pause_dialog_set(uint64_t ctx, const uint8_t* dialog_ptr, size_t dialog_len);
@@ -127,7 +127,7 @@ int32_t calcite_v1_pause_dialog_set(uint64_t ctx, const uint8_t* dialog_ptr, siz
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 479 | 1.87 | region, server, live | `virtual` | `virtual` | 不绑定协议版本 |
+| 482 | 1.88 | region, server, live | `virtual` | `virtual` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_dialog_show(uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);

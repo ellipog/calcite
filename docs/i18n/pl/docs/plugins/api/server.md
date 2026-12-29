@@ -192,7 +192,7 @@ Serwery sieci, do której należy ten serwer, łącznie z nim samym, w kolejnoś
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 476 | 1.87 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+| 479 | 1.88 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

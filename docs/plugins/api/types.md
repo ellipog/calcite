@@ -1064,6 +1064,16 @@ What the player is about to do with the item.
 | `load` | 0 | Load a crossbow. |
 | `launch` | 1 | Fire a volley or launch a single projectile. |
 
+### FishingHookState
+
+What a fishing hook is doing.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `flying` | 0 | The hook is flying. |
+| `hooked` | 1 | The hook is attached to an entity. |
+| `bobbing` | 2 | The hook is bobbing. |
+
 ### LiveRaidStatus
 
 What has become of a raider's raid.

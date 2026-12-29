@@ -1610,13 +1610,29 @@ Anropas högst en gång per tick för varje spelare som inte är åskådare, fö
 | `world` | [`handle:world`](README.md#handles) | nej | Spelarens värld. |
 | `radius` | `i32` | ja | Radien i chunkar, från början 8. Heltal från 0 till 8 godtas. Noll bidrar inte med några chunkar. En grupp kan bara börja i en tillåten chunk där det horisontella avståndet till mitten i block är mindre än 16 gånger radien. |
 
+## fishing_hook_state
+
+En fiskekrok är på väg att byta tillstånd. Ändringen kan inte avbrytas. Inget meddelande skickas när kroken kastas ut eller tas bort.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 102 | 1.87 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | nej | Fiskekroken. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där kroken finns. |
+| `before` | [`enum:FishingHookState`](types.md#fishinghookstate) | nej | Det aktuella tillståndet. |
+| `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | nej | Nästa tillstånd. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som fiskar, om spelaren fortfarande är i den här världen. Valfritt. |
+
 ## player_change_server
 
 En spelare ska just skickas till en annan server i nätverket med `player_change_server`. Att avbryta behåller spelaren här. Händelsen utlöses inte när nätverket skickar tillbaka en spelare till ingångsservern, till exempel efter en utkastning.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 102 | 1.87 | region | ja | `core` |
+| 103 | 1.88 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |

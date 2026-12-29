@@ -2595,3 +2595,58 @@ int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may
 | `may_rejoin` | `bool` | 再び襲撃に参加できるかどうか。true の場合、近くの襲撃が 1 秒以内に再び参加させることがあります。襲撃に参加していない襲撃者にも適用されます。 |
 
 該当する場合は 1、そうでなければ 0 を返します。
+
+## live_player_hook
+
+このワールドでプレイヤーが投げている釣り針を探します。糸を垂らしていない場合は `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 476 | 1.87 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 釣りをしているプレイヤー。 |
+
+結果: [`handle:entity`](README.md#handles). 今回投げた釣り針。
+
+## live_hook_pull
+
+糸を巻き取らずに、針に掛かったものをプレイヤーの方へ引きます。何も掛かっていないときは false を返します。糸が最大の長さを超えている場合は `conflict` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 477 | 1.87 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | プレイヤーとつながっている釣り針。保護されている場合や対象にアクセスできない場合は `conflict` を返します。釣り針がもうない場合は `stale_handle`、別のエンティティには `bad_argument` を返します。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_hook_retrieve
+
+針を回収し、消費するはずの耐久値を返します。釣竿の耐久値は変わりません。釣竿がない場合は `conflict` を返します。糸が最大の長さを超えている場合は、釣果なしで終わり 0 を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 478 | 1.87 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | プレイヤーとつながっている釣り針。保護されている場合や対象にアクセスできない場合は `conflict` を返します。釣り針がもうない場合は `stale_handle`、別のエンティティには `bad_argument` を返します。 |
+| `hand` | `u32` | 釣竿を持っている手。メインハンドが 0、オフハンドが 1 です。 |
+
+件数を返します。 消費する耐久値のポイント数。

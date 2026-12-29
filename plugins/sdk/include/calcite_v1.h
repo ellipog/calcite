@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 87u
-#define CALCITE_V1_ABI_VERSION 0x10057u
-#define CALCITE_V1_FN_COUNT 480u
+#define CALCITE_V1_ABI_MINOR 88u
+#define CALCITE_V1_ABI_VERSION 0x10058u
+#define CALCITE_V1_FN_COUNT 483u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -697,6 +697,9 @@ extern "C" {
 #define CALCITE_V1_SOUND_CATEGORY_UI 10u
 #define CALCITE_V1_PROJECTILE_PHASE_LOAD 0u
 #define CALCITE_V1_PROJECTILE_PHASE_LAUNCH 1u
+#define CALCITE_V1_FISHING_HOOK_STATE_FLYING 0u
+#define CALCITE_V1_FISHING_HOOK_STATE_HOOKED 1u
+#define CALCITE_V1_FISHING_HOOK_STATE_BOBBING 2u
 #define CALCITE_V1_LIVE_RAID_STATUS_NONE 0u
 #define CALCITE_V1_LIVE_RAID_STATUS_ONGOING 1u
 #define CALCITE_V1_LIVE_RAID_STATUS_VICTORY 2u
@@ -805,7 +808,8 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_CLIENT_TICK_END 99u
 #define CALCITE_V1_EVENT_PLAYER_SIGN_COMMAND 100u
 #define CALCITE_V1_EVENT_PLAYER_NATURAL_SPAWNING 101u
-#define CALCITE_V1_EVENT_PLAYER_CHANGE_SERVER 102u
+#define CALCITE_V1_EVENT_FISHING_HOOK_STATE 102u
+#define CALCITE_V1_EVENT_PLAYER_CHANGE_SERVER 103u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -2503,6 +2507,9 @@ typedef struct CalciteHostV1 {
     int32_t (*live_raider_leave)(void* host, uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
     int32_t (*player_spin_attack)(void* host, uint64_t ctx, uint64_t player, int32_t ticks, float damage, const uint8_t* item_ptr, size_t item_len);
     int32_t (*projectile_hit_entity)(void* host, uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len);
+    int32_t (*live_player_hook)(void* host, uint64_t ctx, uint64_t player, uint64_t* out);
+    int32_t (*live_hook_pull)(void* host, uint64_t ctx, uint64_t hook);
+    int32_t (*live_hook_retrieve)(void* host, uint64_t ctx, uint64_t hook, uint32_t hand);
     int32_t (*network_servers)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_change_server)(void* host, uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
     int32_t (*pause_dialog_set)(void* host, uint64_t ctx, const uint8_t* dialog_ptr, size_t dialog_len);
@@ -4858,8 +4865,21 @@ CALCITE_V1_IMPORT("player_spin_attack") int32_t calcite_v1_player_spin_attack(ui
  * `projectile_hit`. (ID 475)
  */
 CALCITE_V1_IMPORT("projectile_hit_entity") int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len);
+/* Finds the player's current fishing hook in this world. Gives `not_found` if the player has no
+ * line out. (ID 476)
+ */
+CALCITE_V1_IMPORT("live_player_hook") int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+/* Tugs the catch toward the angler and leaves the line out. Returns false when nothing is hooked.
+ * A line past its longest length gives `conflict`. (ID 477)
+ */
+CALCITE_V1_IMPORT("live_hook_pull") int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+/* Retrieves this hook and returns what the rod would lose in durability. Leaves the rod alone. A
+ * missing rod gives `conflict`. A line past its longest length ends with no catch and returns 0.
+ * (ID 478)
+ */
+CALCITE_V1_IMPORT("live_hook_retrieve") int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
 /* The servers of the network this server is in, itself among them, in the order `network.toml` has
- * them. Empty for a server that isn't in a network. (ID 476)
+ * them. Empty for a server that isn't in a network. (ID 479)
  */
 CALCITE_V1_IMPORT("network_servers") int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 /* Sends a player to another server of the network, on the connection they have. The send is
@@ -4867,7 +4887,7 @@ CALCITE_V1_IMPORT("network_servers") int32_t calcite_v1_network_servers(uint64_t
  * and a cancel drops the send. The player plays on here until the other server has a place for
  * them. If it has none, they stay and are told why in chat. Returns `not_found` for a server that
  * isn't in the network, `bad_argument` for this one, and `denied` in a `player_transfer` or
- * `player_change_server` handler. (ID 477)
+ * `player_change_server` handler. (ID 480)
  */
 CALCITE_V1_IMPORT("player_change_server") int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
 /* Sets the dialog this plugin shows from the pause screen, for players who join from now on, or
@@ -4876,13 +4896,13 @@ CALCITE_V1_IMPORT("player_change_server") int32_t calcite_v1_player_change_serve
  * other plugins, one button leads to them all. Set it in `server_started`, before anyone can join,
  * and again after a live reload, which takes it away. Returns `bad_argument` for a dialog vanilla
  * can't read, and `wrong_phase` while the server starts, before the world has its registries. (ID
- * 478)
+ * 481)
  */
 CALCITE_V1_IMPORT("pause_dialog_set") int32_t calcite_v1_pause_dialog_set(uint64_t ctx, const uint8_t* dialog_ptr, size_t dialog_len);
 /* Shows a player a dialog the way vanilla has them, in place of any they have open. The plugin
  * hears nothing of what they click: the buttons do what the dialog says, such as run a command as
  * the player. For answers, use a `dialog` of `virtual_create`. Returns `bad_argument` for a dialog
- * vanilla can't read. (ID 479)
+ * vanilla can't read. (ID 482)
  */
 CALCITE_V1_IMPORT("dialog_show") int32_t calcite_v1_dialog_show(uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);
 

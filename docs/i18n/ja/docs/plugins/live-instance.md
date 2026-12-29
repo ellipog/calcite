@@ -329,6 +329,8 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | --- | --- |
 | `live_entities`、`live_entity` | 箱の中のエンティティを `LIVE_ENTITIES_*` の種別で、または 1 体を、`LiveEntity` として返します。 |
 | `live_entity_by_uuid`、`live_entity_numbered` | UUID で、またはクライアントのパケットが示すネットワーク ID で 1 体を見つけます。 |
+| `live_player_hook`, `live_hook_pull` | プレイヤーの釣り針を探し、糸を巻き取らずに引きます。何も掛かっていない場合は false を返します。 |
+| `live_hook_retrieve` | 手 0 または 1 の釣竿で今回の針を回収します。釣果を処理し、耐久値の消費量を返します。必要なら自分で耐久値を減らしてください。新たに針を投げることはありません。音は鳴りません。 |
 | `live_entity_spawn`、`live_item_spawn`、`live_entity_remove` | エンティティを加える、スタックを落とす、エンティティを取り除く。 |
 | `live_entity_place`、`live_entity_move`、`live_entity_motion`、`live_entity_level` | ある場所に置く、ブロックが許すところまで動かす、速度を設定する、別のワールドに移す。 |
 | `live_entity_set` | `LIVE_FIELD_*` の数値を 1 つ設定します。ハート半分単位の体力、ティック単位の炎、ブロック単位の落下距離など。 |

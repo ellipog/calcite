@@ -1064,6 +1064,16 @@ Vad spelaren ska göra med föremålet.
 | `load` | 0 | Ladda ett armborst. |
 | `launch` | 1 | Avfyra en salva eller skicka i väg en enskild projektil. |
 
+### FishingHookState
+
+Vad fiskekroken gör.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `flying` | 0 | Kroken är i luften. |
+| `hooked` | 1 | Kroken har fastnat i en entitet. |
+| `bobbing` | 2 | Kroken guppar i vattnet. |
+
 ### LiveRaidStatus
 
 Hur det står till med en angripares räd.

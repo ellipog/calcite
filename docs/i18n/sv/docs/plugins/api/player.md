@@ -1468,7 +1468,7 @@ Skickar en spelare till en annan server i nätverket på anslutningen spelaren r
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 477 | 1.87 | region, server, live | `player_admin` | `core` | versionstålig |
+| 480 | 1.88 | region, server, live | `player_admin` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);

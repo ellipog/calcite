@@ -2595,3 +2595,58 @@ int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may
 | `may_rejoin` | `bool` | Whether it may be recruited again. With true, a raid close by can take it back within a second. Applies to a raider outside a raid too. |
 
 Returns 1 for yes and 0 for no.
+
+## live_player_hook
+
+Finds the player's current fishing hook in this world. Gives `not_found` if the player has no line out.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 476 | 1.87 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The angler. |
+
+Result: [`handle:entity`](README.md#handles). The hook of this cast.
+
+## live_hook_pull
+
+Tugs the catch toward the angler and leaves the line out. Returns false when nothing is hooked. A line past its longest length gives `conflict`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 477 | 1.87 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | A live fishing hook still attached to its angler. A guard or an unavailable catch gives `conflict`. A hook that is gone gives `stale_handle`, and another entity `bad_argument`. |
+
+Returns 1 for yes and 0 for no.
+
+## live_hook_retrieve
+
+Retrieves this hook and returns what the rod would lose in durability. Leaves the rod alone. A missing rod gives `conflict`. A line past its longest length ends with no catch and returns 0.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 478 | 1.87 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | A live fishing hook still attached to its angler. A guard or an unavailable catch gives `conflict`. A hook that is gone gives `stale_handle`, and another entity `bad_argument`. |
+| `hand` | `u32` | The hand holding a fishing rod, 0 for main or 1 for off hand. |
+
+Returns the count. The durability cost in points.

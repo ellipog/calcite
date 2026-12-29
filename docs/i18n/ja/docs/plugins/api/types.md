@@ -1064,6 +1064,16 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `load` | 0 | クロスボウに装填します。 |
 | `launch` | 1 | 一斉射撃を行うか、発射物を 1 つ放ちます。 |
 
+### FishingHookState
+
+釣り針の状態。
+
+| 値 | 数値 | 意味 |
+| --- | --- | --- |
+| `flying` | 0 | 釣り針が飛んでいる。 |
+| `hooked` | 1 | 釣り針がエンティティに引っかかっている。 |
+| `bobbing` | 2 | 浮きが水に浮かんでいる。 |
+
 ### LiveRaidStatus
 
 襲撃者が参加している襲撃の状態。

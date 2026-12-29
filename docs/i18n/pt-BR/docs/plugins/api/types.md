@@ -1064,6 +1064,16 @@ O que o jogador está prestes a fazer com o item.
 | `load` | 0 | Carregar uma besta. |
 | `launch` | 1 | Disparar uma salva ou lançar um único projétil. |
 
+### FishingHookState
+
+O estado do anzol.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `flying` | 0 | O anzol está no ar. |
+| `hooked` | 1 | O anzol fisgou uma entidade. |
+| `bobbing` | 2 | O anzol está boiando. |
+
 ### LiveRaidStatus
 
 A situação da invasão de um invasor.
