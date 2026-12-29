@@ -1402,3 +1402,41 @@ int32_t calcite_v1_player_resend_post_effects(uint64_t ctx, uint64_t player);
 | `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
 
 Returnerer 0 når kallet lykkes.
+
+## player_chunk_sent
+
+Sjekker om en chunk i spillerens verden er sendt. Laster den aldri. Gir `stale_handle` for en spiller som har gått eller som døde og ikke er i noen verden, `out_of_region` for en i en annen region, `wrong_phase` mens klienten konfigureres på nytt eller spilleren bytter verden, `not_found` mens visningen holdes tilbake ved opptak eller avspilling, og `unsupported` i et kall som ikke når tilkoblingen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 463 | 1.77 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_chunk_sent(uint64_t ctx, uint64_t player, int32_t chunk_x, int32_t chunk_z, uint32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+| `chunk_x` | `i32` | Chunkens X. |
+| `chunk_z` | `i32` | Chunkens Z. |
+
+Resultat: `bool`. Sant fra serveren sender chunken og så lenge den regnes som sendt. Bekrefter ikke mottak.
+
+## player_sent_chunks
+
+Kopierer chunkene som serveren har sendt til spilleren og fortsatt regner som sendt. Kallet må ha tilgang til spilleren. Gir `stale_handle` for en spiller som har gått eller som døde og ikke er i noen verden, `out_of_region` for en i en annen region, `wrong_phase` mens klienten konfigureres på nytt eller spilleren bytter verden, `not_found` mens visningen holdes tilbake ved opptak eller avspilling, og `unsupported` i et kall som ikke når tilkoblingen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 464 | 1.77 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+
+Resultat: `bytes`. Alle verdier er little-endian: størrelsen på hodet som `u32` (nå 32), synsavstanden som `i32`, verdenens handle som `u64`, så sentrum X, sentrum Z og bredden som `i32` og 4 nullbyte. Etter hodet kommer én bit per chunk, den laveste biten i hver byte først, fylt opp til 8 byte: rader etter X og innenfor en rad etter Z, begge fra sentrum minus halve bredden, rundet ned. En satt bit er en sendt chunk. Bredde 0 betyr at det ikke finnes noen visning ennå. En senere versjon kan gjøre hodet lengre, så hopp over så mange byte som det sier. `SentChunks.read` leser dette.

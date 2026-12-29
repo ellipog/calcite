@@ -2478,3 +2478,22 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 | `to_self` | `bool` | Include the player whose arm swings among those sent the animation. |
 
 Returns 0 on success.
+
+## live_entity_get
+
+Reads one of the numbers of an entity that `live_entity_set` sets. So far that's only `fishing_max_distance`, and any other gives `unsupported`. Returns `bad_argument` for an entity that doesn't have the number and for a number that doesn't exist, and `stale_handle` for an entity that's gone.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 465 | 1.78 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity. |
+| `what` | [`enum:LiveField`](types.md#livefield) | Which. |
+
+Result: `f64`. The number, 0 or 1 for one that's true or false.

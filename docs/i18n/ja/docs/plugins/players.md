@@ -78,6 +78,24 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_selected_slot(player)` | プレイヤーが現在選択しているホットバーのスロット番号（`0`〜`8`、`player_inventory` のホットバーと同じ番号）。 | `out_of_region`、`stale_handle`。 |
 | `player_merchant(player)` | プレイヤーが開いている取引メニューの `Merchant`：商人の `entity`、村人の取引経験値 `xp` とレベル `level`、`flags`（1 は行商人ではなく村人、2 は職業ブロックがある）。行商人の `xp` と `level` は 0 です。 | 取引メニューが開いていなければ `not_found`。`out_of_region`、`stale_handle`。 |
 
+1 チャンクなら `player_chunk_sent(player, chunk_x, chunk_z)` を使います。複数なら `player_sent_chunks(player)` を一度呼び、`contains(x, z)`、`contains_key(key)`、`next()` を使います。初回の送信を待つチャンクは、サーバーが既にエンティティを追跡していても含まれません。どちらもチャンクを読み込まず、クライアントの応答も待ちません。取得したスナップショットは変化しません。送り直しが必要なチャンクは、待っている間は送信済みになりません。ライブインスタンスの `chunk_watch` では、これから送るチャンクはまだ含まれません。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.sent_chunks.{SentChunks}
+
+pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
+    var chunks = try SentChunks.read(try ctx.player_sent_chunks(p))
+    var count = 0
+    while let chunk = chunks.next() {
+        if chunk.z < 0 { count += 1 }
+    }
+    return count
+}
+```
+
+`next()` の結果にはワールドと X、Z があります。`key()` は下位 32 ビットに X、上位 32 ビットに Z を格納します。`rewind()` で先頭に戻ります。退出したプレイヤーや、死亡してどのワールドにもいないプレイヤーには `stale_handle`、別のリージョンのプレイヤーには `out_of_region`、クライアントの再設定中やワールドの移動中は `wrong_phase`、記録や再生中に表示が非公開の間は `not_found`、接続を参照できない呼び出しでは `unsupported` を返します。
+
 ## プレイヤーの変更 {#changing-a-player}
 
 | 呼び出し | 動作 | 失敗するステータス |
@@ -97,7 +115,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_merchant_reset(player)` | プレイヤーが取引メニューを開いている村人の取引を新しく引き直します。バニラが職業とレベルに応じて村人の最初の取引を決めるのと同じ方法で引き、価格付きでプレイヤーに表示します。呼び出しが戻ったときに、メニューがまだ開いていれば適用されます。`world_write` が必要です。どの村人をリセットしてよいかはプラグインが決めます。先に `player_merchant` を読んでください。 | 取引メニューが開いていなければ `not_found`。行商人のものなら `bad_argument`。 |
 | `player_merchant_preview(player, channel)` | `world_write`, `modded_clients`. 村人の将来の取引を確保し、同じ村人のメニューが開いていてクライアントがチャンネルを通知済みならプレビューを送ります。取引がなければ 0、あれば 1 の後にバニラ形式の取引データが続きます。確保した取引は保存され、レベルアップで解放されます。 `plugin.toml` に `protocol` がないと `unsupported` を返します。取引はプレビュー時の村人の位置で生成され、価格には評判や村の英雄の効果が反映されません。バニラの探検家の地図は取引レベルが解放されるまでリセットで再抽選できます。解放時に村人の現在地からバックグラウンドで目的地を探し、地図が完成すると取引が表示されます。目的地が見つからない場合は同じ取引セットから未使用の候補を試します。検索を遅らせるのはバニラと同じく探検家の地図の変更処理に破棄フィルターが続く場合だけです。別の形式のデータパックではティック中に検索することがあります。作成済みの地図を含む組はリセットしても変わりません。大きすぎるペイロードはエラーなしで省略されます。リセット後やレベルアップ後は再度要求してください。 | 取引画面が閉じているかチャンネルが未登録なら `not_found`、行商人なら `bad_argument`、チャンネルを使用できなければ `denied`。 |
 | `player_set_abilities(player, abilities)` | 能力を変更し、クライアントに送信します。`player_admin` が必要です。 | 15 を超えるフラグ、飛行可能でない飛行、0 から 1 の範囲外の速度は `bad_argument`。 |
-| `player_kick(player, reason)` | 理由付きでプレイヤーを切断します（`/kick` と同様）。切断はキューに入れられます。呼び出しを行ったハンドラまたはコールバックが戻ると、`player_kick` が `/kick` のときのように発火し、キャンセルされるとプレイヤーはここに残ります。呼び出し元は、自身の `player_kick` ハンドラで結果を確認できます。 | 理由が NBT テキストコンポーネントでない場合は `bad_argument` または `bad_layout`。`player_kick` または `player_transfer` ハンドラ内では `denied`。プレイヤーが退出中の場合は `stale_handle`。`player_admin` が必要です。 |
+| `player_kick(player, reason)` | 理由付きでプレイヤーを切断します（`/kick` と同様）。切断はキューに入れられます。呼び出しを行ったハンドラまたはコールバックが戻ると、`player_kick` が `/kick` のときのように発火し、キャンセルされるとプレイヤーはここに残ります。呼び出し元は、自身の `player_kick` ハンドラで結果を確認できます。`player_admin` が必要です。 | 理由が NBT テキストコンポーネントでない場合は `bad_argument` または `bad_layout`。`player_kick` または `player_transfer` ハンドラ内では `denied`。プレイヤーが退出中の場合は `stale_handle`。 |
 | `player_transfer(player, server, port)` | `/transfer` と同じようにプレイヤーを別のサーバーに送ります。送信はキューに入ります。呼び出したハンドラーやコールバックが戻ると `/transfer` と同じように `"player_transfer"` が発火し、キャンセルされると送信は取りやめになります。呼び出した側は結果を自分の `"player_transfer"` ハンドラーで確認します。`player_admin` が必要です。 | `server` が空か 32767 バイトを超える場合、またはポートが 1 から 65535 の範囲外の場合は `bad_argument`。`"player_transfer"` ハンドラーの中では `denied`。退出中のプレイヤーには `stale_handle`。 |
 | `player_connection(player)` | [カスタムペイロードと生のパケット](raw-packets.md)に使う、プレイヤーの接続。`player_login` と `configuration_start` のハンドラーでは、まだオンラインでない、イベントの対象のプレイヤーにも使えます。 | オンラインでない、または離れようとしているプレイヤーは `stale_handle`。 |
 | `connection_player(connection)` | ネットワークスレッドで使う、逆の呼び出し：カスタムペイロードを送ったプレイヤーなど、現在の呼び出しの対象になっている接続のプレイヤー。 | net の呼び出しの外、または接続がプレイ中になる前は `wrong_phase`。 |

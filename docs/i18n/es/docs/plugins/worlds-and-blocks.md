@@ -196,6 +196,26 @@ Las llamadas que los cambian se ejecutan en la instancia global sobre cualquier 
 | `world_set_time(world, ticks)` | Fija el reloj predeterminado del mundo. Desde entonces el mundo tiene su propia hora, que `/time` ejecutado en él también cambia. | `bad_argument` para unos ticks negativos. `unsupported` para un mundo sin reloj. |
 | `world_set_weather(world, weather, ticks)` | 0 despejado, 1 lluvia o 2 tormenta, durante ese tiempo. Dispara `"weather_change"`. | `bad_argument` para otro número o una duración menor que 1. `unsupported` para un mundo sin clima. |
 
+### Relojes y líneas de tiempo {#clocks-and-timelines}
+
+Usa `calcite.clocks` para preparar los archivos de un paquete de datos. Guarda el primer valor JSON en `data/market/world_clock/bell.json` y el segundo en `data/market/timeline/day.json`. El archivo del reloj contiene un objeto vacío. El servidor lleva la cuenta del tiempo. El último argumento de `add_marker` hace que `market:open` aparezca en las sugerencias de comandos.
+
+```calx
+import calcite.{AbiError}
+import calcite.clocks.{Timeline, WorldClock}
+import std.json.{Json}
+
+pub fn market_day() -> (Json, Json) ! AbiError {
+    let clock = WorldClock { id: "market:bell" }
+    var day = Timeline { clock: clock.id.copy(), period_ticks: some(1200) }
+    try day.add_marker("market:open", 100, true)
+    try day.add_marker("market:close", 900)
+    return (try clock.json(), try day.json())
+}
+```
+
+`WorldClock.live` y `Timeline.live` leen los archivos de los paquetes seleccionados. Usa `Timeline.read` si ya tienes el JSON. Las claves de los marcadores deben ser únicas por reloj. Los marcadores deben ir antes del final del período, aunque el último fotograma clave de una pista puede coincidir con ese límite. Usa `period_ticks` con valor `none` para marcadores sin repetición. Pasa a `occurs_at` y `resolve_to` los ticks del reloj correspondiente. Usa `WorldState.time` solo para el reloj predeterminado del mundo. En un marcador periódico, `resolve_to` avanza un período completo.
+
 ## Mirar un lugar antes de teletransportar {#looking-at-a-place-before-a-teleport}
 
 `block_get` solo ve la región que llama. Estas ven cualquier mundo cargado, desde una región o desde la instancia global, así que un plugin puede encontrar un sitio seguro antes de teletransportar a alguien:

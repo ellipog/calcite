@@ -78,6 +78,24 @@ Ett handtag för en spelare som är offline men har setts tidigare fungerar bara
 | `player_selected_slot(player)` | Index för spelarens valda plats i snabbfältet, `0` till `8` (motsvarar snabbfältets platser i `player_inventory`). | `out_of_region`, `stale_handle`. |
 | `player_merchant(player)` | En `Merchant` för handelsmenyn som spelaren har öppen: handlarens `entity`, en bybos handels-`xp` och `level`, och `flags` (1 en bybo, inte en vandrande handlare; 2 den har en arbetsplats). En vandrande handlares `xp` och `level` är 0. | `not_found` när ingen handelsmeny är öppen. `out_of_region`, `stale_handle`. |
 
+Använd `player_chunk_sent(player, chunk_x, chunk_z)` för en chunk. För flera anropar du `player_sent_chunks(player)` en gång och använder `contains(x, z)`, `contains_key(key)` eller `next()`. En chunk som väntar på sin första sändning saknas även om servern redan spårar entiteterna där. Inget anrop läser in chunks eller väntar på klienten. Ögonblicksbilden ändras inte. En chunk som måste skickas på nytt räknas inte som skickad medan den väntar. I `chunk_watch` i en live-instans räknas de chunks som är på väg ut inte ännu.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.sent_chunks.{SentChunks}
+
+pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
+    var chunks = try SentChunks.read(try ctx.player_sent_chunks(p))
+    var count = 0
+    while let chunk = chunks.next() {
+        if chunk.z < 0 { count += 1 }
+    }
+    return count
+}
+```
+
+Varje resultat från `next()` har en värld, X och Z. `key()` lagrar X i de lägsta 32 bitarna och Z i de högsta. Börja om med `rewind()`. Ger `stale_handle` för en spelare som har lämnat eller som dog och inte är i någon värld, `out_of_region` för en i en annan region, `wrong_phase` medan klienten konfigureras om eller spelaren byter värld, `not_found` medan vyn hålls tillbaka vid inspelning eller uppspelning, och `unsupported` i ett anrop som inte når anslutningen.
+
 ## Ändra en spelare {#changing-a-player}
 
 | Anrop | Gör | Misslyckas med |
@@ -97,7 +115,7 @@ Ett handtag för en spelare som är offline men har setts tidigare fungerar bara
 | `player_merchant_reset(player)` | Drar nya erbjudanden för bybon vars handelsmeny spelaren har öppen, som vanilla drar en bybos första erbjudanden för dess yrke och nivå, och visar dem för spelaren med deras priser. Tillämpas när anropet returnerar, om menyn fortfarande är öppen. Kräver `world_write`. Vilka bybor som får återställas avgör pluginen: läs `player_merchant` först. | `not_found` när ingen handelsmeny är öppen. `bad_argument` för en vandrande handlares. |
 | `player_merchant_preview(player, channel)` | `world_write`, `modded_clients`. Reserverar framtida erbjudanden och skickar en förhandsvisning om samma bybos meny är öppen och klienten har annonserat kanalen. Nyttolasten innehåller 0 för en tom lista, annars 1 följt av erbjudandena i vanilla-format. Erbjudandena sparas och blir tillgängliga vid nivåökning. Utan `protocol` i `plugin.toml` returneras `unsupported`. Erbjudandena dras där bybon står vid förhandsvisningen. Priserna tar inte hänsyn till rykte eller Byns hjälte. Vid återställning kan utforskarkartor från grundspelet dras om tills nivån låses upp. Då söker servern i bakgrunden från bybons nuvarande plats. Karterbjudandena visas när kartorna är klara. Om servern inte hittar något mål prövar den ett annat oanvänt erbjudande ur samma uppsättning. Bara grundspelets kartmodifierare med efterföljande kasseringsfilter skjuts upp. Andra datapaket kan fortfarande söka under samma tick. Grupper med redan skapade kartor behålls. För stora nyttolaster utelämnas utan felmeddelande. Begär en ny förhandsvisning efter återställning eller nivåökning. | `not_found` utan öppen meny eller registrerad kanal. `bad_argument` för en vandrande handlare. `denied` om pluginen inte får använda kanalen. |
 | `player_set_abilities(player, abilities)` | Ändrar förmågorna och skickar dem till klienten. Kräver `player_admin`. | `bad_argument` för flaggor över 15, flygning utan får flyga, eller en hastighet utanför 0 till 1. |
-| `player_kick(player, reason)` | Kopplar från en spelare med en orsak, som `/kick` gör. Frånkopplingen ställs i kö: när hanteraren eller återanropet som gjorde anropet returnerar utlöses `player_kick` som för `/kick`, och ett avbrott behåller spelaren här. Anroparen ser utfallet i sin egen hanterare för `player_kick`. | `bad_argument` eller `bad_layout` om orsaken inte är en NBT-textkomponent. `denied` i en hanterare för `"player_kick"` eller `"player_transfer"`. `stale_handle` om spelaren är på väg ut. Kräver `player_admin`. |
+| `player_kick(player, reason)` | Kopplar från en spelare med en orsak, som `/kick` gör. Frånkopplingen ställs i kö: när hanteraren eller återanropet som gjorde anropet returnerar utlöses `player_kick` som för `/kick`, och ett avbrott behåller spelaren här. Anroparen ser utfallet i sin egen hanterare för `player_kick`. Kräver `player_admin`. | `bad_argument` eller `bad_layout` om orsaken inte är en NBT-textkomponent. `denied` i en hanterare för `"player_kick"` eller `"player_transfer"`. `stale_handle` om spelaren är på väg ut. |
 | `player_transfer(player, server, port)` | Skickar spelaren till en annan server, som `/transfer` gör. Sändningen ställs i kö: när hanteraren eller återanropet som gjorde anropet returnerar utlöses `"player_transfer"` som för `/transfer`, och ett avbrott kastar sändningen. Anroparen ser utfallet i sin egen `"player_transfer"`-hanterare. Kräver `player_admin`. | `bad_argument` för en tom `server` eller en över 32767 byte, eller en port utanför 1 till 65535. `denied` i en `"player_transfer"`-hanterare. `stale_handle` för en spelare som håller på att lämna. |
 | `player_connection(player)` | Spelarens anslutning, för [egna payloads och råa paket](raw-packets.md). I hanterare för `player_login` och `configuration_start` även spelaren som händelsen gäller, som inte är inloggad ännu. | `stale_handle` för en spelare som inte är inloggad eller håller på att lämna. |
 | `connection_player(connection)` | Det omvända, på nätverkstråden: spelaren på anslutningen som det aktuella anropet gäller, till exempel den som skickade en egen payload. | `wrong_phase` utanför ett nätanrop, eller innan anslutningen är i spelet. |

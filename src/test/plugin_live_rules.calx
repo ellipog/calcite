@@ -3,9 +3,12 @@
 /// a chunk is sent, and what a definition's `absorbs`, `no_flow` and `plain_rail` say (CAL-2676).
 module test.plugin_live_rules
 
+import plugin.abi_v1.{STATUS_OK, STATUS_WRONG_PHASE}
 import std.env.{variable}
+import std.fs.{make_dir_all, write_text}
+import std.path.{join}
 import test.support.hostile.{Rig, stopped}
-import test.support.live_probe.{joined, lines, probe, probe_server, step, went}
+import test.support.live_probe.{joined, lines, probe, probe_server, says, step, went}
 import test.support.plugin_fixture.{live_fixture, run_child}
 
 const ID: str = "probe"
@@ -13,6 +16,12 @@ const ID: str = "probe"
 const IMPORTS: str = "Aabb, AbiError, BlockBox, Entity, LIVE_CALL_BLOCK_FIT, LIVE_CALL_CHUNK_WATCH, LIVE_CALL_PROJECTILE_HIT, LIVE_ENTITIES_LIVING, LIVE_FIELD_FLOAT_TICKS, LIVE_FIELD_GLIDING, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_STEP_HEIGHT, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE"
 
 const CODE: str = #"
+import calcite.sent_chunks.{SentChunks}
+import std.bytes.{u64_le}
+import calcite.clocks.{TimeMarker, Timeline, WorldClock}
+import calcite.pack_entries.{bad_entry}
+import std.json.{Json, parse}
+
 // The first of the pipe's states, once it's looked.
 struct Probe {
     pipe: u32 = 0
@@ -38,6 +47,79 @@ fn blocks(ctx: LiveCtx, world: World, x: i32, y: i32, z: i32, to_x: i32, to_z: i
     return out
 }
 
+// The keys of the entries that the selected packs have in a folder.
+fn entries(ctx: LiveCtx, folder: String) -> List<String> ! AbiError {
+    let list = String.from_utf8(try ctx.live_resources(folder)) else fail bad_entry()
+    var out = List<String>()
+    for name in list.split("\0") {
+        if name.is_empty() { continue }
+        out.push(name.replace(":{folder}/", ":").replace(".json", ""))
+    }
+    return out
+}
+fn test_timelines() ! AbiError {
+    let bad = bad_entry()
+    let clock = WorldClock { id: "probe:work/bell" }
+    if (try clock.path()) != "data/probe/world_clock/work/bell.json" or (try Timeline.path("probe:work/day")) != "data/probe/timeline/work/day.json" { fail bad }
+    if (try WorldClock.read(clock.id, try clock.json())).id != clock.id { fail bad }
+    if let ok(_) = WorldClock.read("probe:bell", Json.Null) { fail bad }
+    let ok(later) = parse("\{\"speed\":2\}") else fail bad
+    if (try WorldClock.read("probe:bell", later)).id != "probe:bell" { fail bad }
+    if let ok(_) = Timeline.path("probe:../work") { fail bad }
+
+    var day = Timeline { clock: clock.id.copy(), period_ticks: some(20) }
+    try day.add_marker("start", 0)
+    try day.add_marker("probe:end", 19, true)
+    if let ok = day.add_marker("minecraft:start", 7) { fail bad }
+    if let ok = day.add_marker("probe:outside", 20) { fail bad }
+    if let ok = day.add_marker("probe:negative", -1) { fail bad }
+    if (try day.marker("start")) != some(TimeMarker { ticks: 0 }) or (try day.marker("probe:none")) != none or day.markers().len() != 2 { fail bad }
+    if not (try day.occurs_at("probe:end", 39)) or (try day.occurs_at("probe:end", 40)) { fail bad }
+    if (try day.resolve_to("probe:end", 39)) != 59 or (try day.resolve_to("probe:end", 40)) != 59 { fail bad }
+    if (try day.resolve_to("start", 19)) != 20 or (try day.current_ticks(-1)) != -1 { fail bad }
+    if let ok(_) = day.resolve_to("start", i64.MAX) { fail bad }
+    let ok(track) = parse("\{\"ease\":\{\"cubic_bezier\":[0,0,1,1]\},\"keyframes\":[\{\"ticks\":0,\"value\":1\},\{\"ticks\":20,\"value\":2\}]\}") else fail bad
+    day.tracks.insert("visual/fog_start_distance", track.copy())
+    let file = try day.json()
+    let ok(parsed) = parse("{file}") else fail bad
+    let copy = try Timeline.read(parsed)
+    if copy.clock != clock.id or copy.period_ticks != some(20) or copy.markers() != day.markers() { fail bad }
+    let stored = copy.tracks.find("minecraft:visual/fog_start_distance") else fail bad
+    if stored != track { fail bad }
+    if parsed.pointer("/time_markers/minecraft:start") != some(Json.Int(0)) or parsed.pointer("/time_markers/probe:end/show_in_commands") != some(Json.Bool(true)) { fail bad }
+    if not (try day.remove_marker("probe:end")) or (try day.remove_marker("probe:end")) { fail bad }
+    day.period_ticks = some(19)
+    if let ok(_) = day.json() { fail bad }
+    day.period_ticks = none
+    if (try day.json()).get("period_ticks") != none { fail bad }
+    if (try day.resolve_to("start", 1000)) != 0 or (try day.occurs_at("start", 1000)) { fail bad }
+    day.period_ticks = some(0)
+    if let ok(_) = day.current_ticks(5) { fail bad }
+    // Whole numbers with a decimal point, null for a field left out, and a field of a later version.
+    let ok(loose) = parse("\{\"clock\":\"probe:bell\",\"period_ticks\":20.0,\"tracks\":null,\"later\":1,\"time_markers\":\{\"a\":3.0,\"b\":\{\"ticks\":4,\"show_in_commands\":null\}\}\}") else fail bad
+    let read = try Timeline.read(loose)
+    if read.period_ticks != some(20) or (try read.marker("a")) != some(TimeMarker { ticks: 3 }) or (try read.marker("b")) != some(TimeMarker { ticks: 4 }) { fail bad }
+    for broken in [
+        "\{\}",
+        "\{\"clock\":\"probe:bell\",\"period_ticks\":0\}",
+        "\{\"clock\":\"probe:bell\",\"period_ticks\":20,\"time_markers\":\{\"a\":20\}\}",
+        "\{\"clock\":\"probe:bell\",\"time_markers\":\{\"a\":1,\"minecraft:a\":2\}\}",
+        "\{\"clock\":\"probe:bell\",\"time_markers\":\{\"a\":2147483648\}\}",
+        "\{\"clock\":\"probe:bell\",\"time_markers\":\{\"a\":\{\"ticks\":1,\"show_in_commands\":0\}\}\}",
+        "\{\"clock\":\"probe:bell\",\"tracks\":\{\"a\":\{\"keyframes\":[]\}\}\}",
+        "\{\"clock\":\"probe:bell\",\"period_ticks\":20.5\}",
+        "\{\"clock\":\"probe:bell\",\"period_ticks\":20,\"tracks\":\{\"a\":\{\"keyframes\":[\{\"ticks\":21,\"value\":0\}]\}\}\}",
+        "\{\"clock\":\"probe:bell\",\"tracks\":\{\"a\":\{\"keyframes\":[\{\"ticks\":2\}]\}\}\}",
+        "\{\"clock\":\"probe:bell\",\"tracks\":\{\"a\":\{\"ease\":\{\"cubic_bezier\":[1.5,0,1,1]\},\"keyframes\":[\{\"ticks\":2,\"value\":0\}]\}\}\}",
+        "\{\"clock\":\"probe:bell\",\"tracks\":\{\"a\":\{\"ease\":\{\"cubic_bezier\":[0,0,-0.5,1]\},\"keyframes\":[\{\"ticks\":2,\"value\":0\}]\}\}\}",
+        "\{\"clock\":\"probe:bell\",\"tracks\":\{\"a\":\{\"keyframes\":[\{\"ticks\":2,\"value\":0\},\{\"ticks\":1,\"value\":1\}]\}\}\}",
+        "\{\"clock\":\"probe:bell\",\"tracks\":\{\"a\":\{\"keyframes\":[\{\"ticks\":0,\"value\":0\},\{\"ticks\":0,\"value\":1\},\{\"ticks\":0,\"value\":2\}]\}\}\}",
+    ] {
+        let ok(value) = parse(String(broken)) else fail bad
+        if let ok(_) = Timeline.read(value) { fail bad }
+    }
+}
+
 impl Probe {
     fn other(self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
         if what == 0 {
@@ -50,7 +132,10 @@ impl Probe {
             put_u32_le(mut out, self.pipe + 3)
             _ = abi.invocation_output(ctx.token, out)
         } else if what == LIVE_CALL_CHUNK_WATCH {
-            say(ctx, "watch {i32.wrap(u32_le(input, 16))} with {(input.len() - 24) / 16}")
+            let who = Player { raw: u64_le(input, 0) }
+            let at = (i32.wrap(u32_le(input, 16)), i32.wrap(u32_le(input, 20)))
+            let view = try SentChunks.read(try ctx.player_sent_chunks(who))
+            say(ctx, "watch {at.0} with {(input.len() - 24) / 16}, sent {try ctx.player_chunk_sent(who, at.0, at.1)} {view.contains(at.0, at.1)}")
         } else if what == LIVE_CALL_PROJECTILE_HIT {
             let n = usize(u32_le(input, 68))
             say(ctx, "hit {i32.wrap(u32_le(input, 24))} side {u32_le(input, 40)} {String.from_utf8(input[72..72 + n].copy())!} {input.len() > 72 + n}")
@@ -118,6 +203,27 @@ impl Probe {
             say(ctx, "rails {rails[0] != 0} {rails[1] != 0}")
         } else if n == 7 {
             say(ctx, "chickens {(try ctx.live_entities(world, Aabb { min_x: 40.0, min_y: -61.0, min_z: 0.0, max_x: 48.0, max_y: -50.0, max_z: 20.0 }, LIVE_ENTITIES_LIVING)).len()}")
+        } else if n == 9 {
+            try test_timelines()
+            let clock = try WorldClock.live(ctx, "probe:work/bell")
+            let day = try Timeline.live(ctx, "probe:work/day")
+            let start = try day.marker("probe:open") else fail bad_entry()
+            say(ctx, "clock {clock.id} {day.clock == clock.id}, open {start.ticks} {start.show_in_commands}, next {try day.resolve_to("probe:open", 23)}")
+            if let err(e) = day.occurs_at("probe:missing", 0) { say(ctx, "no marker: {e.name()}") }
+            if let err(e) = day.resolve_to("probe:missing", 0) { say(ctx, "no target: {e.name()}") }
+            if let err(e) = Timeline.live(ctx, "probe:work/missing") { say(ctx, "no timeline: {e.name()}") }
+            // Vanilla's own files, read and written back.
+            var same = 0
+            for id in try entries(ctx, "timeline") {
+                let original = try Timeline.live(ctx, id)
+                let again = try Timeline.read(try original.json())
+                if again.period_ticks == original.period_ticks and again.markers() == original.markers() and again.tracks == original.tracks and id.starts_with("minecraft:") { same += 1 }
+            }
+            var clocks = 0
+            for id in try entries(ctx, "world_clock") {
+                if (try WorldClock.live(ctx, id)).id == id and id.starts_with("minecraft:") { clocks += 1 }
+            }
+            say(ctx, "vanilla {same} {clocks}")
         }
     }
 }
@@ -128,6 +234,12 @@ fn run(rig: mut Rig, commands: List<str>, ticks: i32) {
     rig.tick_n(ticks)
 }
 
+// Whether the player on the connection `slot`, in the level `d`, has been sent the chunk at 0, 0.
+fn sent(rig: mut Rig, slot: usize, d: usize) -> (i32, bool) {
+    var data = List<u8>()
+    return rig.server.sent_chunks_for_test(rig.clients[slot].id, d, 0, 0, mut data)
+}
+
 pub fn main() {
     if variable("CALCITE_LIVE_RULES") == none {
         let built = live_fixture("rules", ID, probe(IMPORTS, CODE), "\"live\", \"registries\", \"commands\"") else return
@@ -135,7 +247,14 @@ pub fn main() {
         println("ok")
         return
     }
-    var rig = probe_server(variable("CALCITE_LIVE_RULES")!, ID)
+    let dir = variable("CALCITE_LIVE_RULES")!
+    let clocks = join(dir.copy(), String("plugins/probe/data/probe/world_clock/work"))
+    let timelines = join(dir.copy(), String("plugins/probe/data/probe/timeline/work"))
+    make_dir_all(clocks.copy())!
+    make_dir_all(timelines.copy())!
+    write_text(join(clocks, String("bell.json")), String("\{\}"))!
+    write_text(join(timelines, String("day.json")), String(#"{"clock":"probe:work/bell","period_ticks":20,"time_markers":{"probe:open":{"ticks":3,"show_in_commands":true},"probe:close":15}}"#))!
+    var rig = probe_server(dir, ID)
     var got = List<String>()
     _ = lines(mut rig)
     let steve = joined(mut rig, "Steve")
@@ -169,6 +288,7 @@ pub fn main() {
     got.push("7: {step(mut rig, steve, 7)}")
     run(mut rig, ["summon splash_potion 46.5 -58 9.5 \{Motion:[0.0,-1.0,0.0],Item:\{id:'minecraft:splash_potion',count:1,components:\{'minecraft:potion_contents':\{potion:'minecraft:water'\}\}\}\}"], 5)
     got.push("potion {lines(mut rig)}")
+    says(mut rig, steve, 9, ["clock probe:work/bell true, open 3 true, next 43", "no marker: not_found", "no target: not_found", "no timeline: not_found", "vanilla 4 2"])
 
     // Someone who comes near is sent the chunks of the wheels.
     let alex = rig.join(String("Alex"))
@@ -176,6 +296,18 @@ pub fn main() {
     rig.tick_n(20)
     let watched = lines(mut rig)
     got.push("watched {watched.len()} {if watched.is_empty() { String() } else { watched[0].copy() }}")
+    // Once they're sent they count. In another world, they're another world's.
+    got.push("sent {sent(mut rig, alex, 0)}")
+    rig.console("execute in minecraft:the_nether run tp Alex 0.5 70 0.5")
+    let old = sent(mut rig, alex, 0)
+    let other = if sent(mut rig, alex, 1).0 == STATUS_OK { 1usize } else { 2 }
+    assert(old == (STATUS_WRONG_PHASE, false), "{old}")
+    assert(sent(mut rig, alex, other) == (STATUS_OK, false))
+    for _ in 0..40 {
+        rig.accept_pending(alex)
+        rig.tick()
+    }
+    assert(sent(mut rig, alex, other) == (STATUS_OK, true))
     stopped(mut rig)
     went(got, [
         "command [a command, worlds 3]",
@@ -191,6 +323,7 @@ pub fn main() {
         "eggs 40 hit 44 side 1 minecraft:egg true",
         "7: [chickens 0]",
         "potion [hit 46 side 1 minecraft:splash_potion true]",
-        "watched 2 watch 1 with 2",
+        "watched 2 watch 1 with 2, sent false false",
+        "sent (0, true)",
     ])
 }

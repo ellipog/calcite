@@ -1402,3 +1402,41 @@ int32_t calcite_v1_player_resend_post_effects(uint64_t ctx, uint64_t player);
 | `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
 
 Gibt bei Erfolg 0 zurück.
+
+## player_chunk_sent
+
+Prüft den Versand eines Chunks in der Welt des Spielers. Lädt ihn nie. Liefert `stale_handle` für einen Spieler, der gegangen ist oder nach seinem Tod in keiner Welt ist, `out_of_region` für einen in einer anderen Region, `wrong_phase`, solange der Client neu konfiguriert wird oder der Spieler die Welt wechselt, `not_found`, solange die Ansicht während der Aufzeichnung oder Wiedergabe zurückgehalten wird, und `unsupported` in einem Aufruf, der die Verbindung nicht erreicht.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 463 | 1.77 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_chunk_sent(uint64_t ctx, uint64_t player, int32_t chunk_x, int32_t chunk_z, uint32_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+| `chunk_x` | `i32` | X des Chunks. |
+| `chunk_z` | `i32` | Z des Chunks. |
+
+Ergebnis: `bool`. Wahr, sobald der Server den Chunk gesendet hat und solange er als gesendet gilt. Der Empfang ist damit nicht bestätigt.
+
+## player_sent_chunks
+
+Kopiert die Chunks, die der Server dem Spieler gesendet hat und weiterhin als gesendet führt. Der Aufruf muss Zugriff auf den Spieler haben. Liefert `stale_handle` für einen Spieler, der gegangen ist oder nach seinem Tod in keiner Welt ist, `out_of_region` für einen in einer anderen Region, `wrong_phase`, solange der Client neu konfiguriert wird oder der Spieler die Welt wechselt, `not_found`, solange die Ansicht während der Aufzeichnung oder Wiedergabe zurückgehalten wird, und `unsupported` in einem Aufruf, der die Verbindung nicht erreicht.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 464 | 1.77 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+
+Ergebnis: `bytes`. Alle Werte in Little Endian: die Größe des Kopfs als `u32` (derzeit 32), die Sichtweite als `i32`, das Welt-Handle als `u64`, dann Mitte X, Mitte Z und Breite als `i32` und 4 Nullbytes. Nach dem Kopf folgt ein Bit pro Chunk, das niedrigste Bit jedes Bytes zuerst, auf 8 Bytes aufgefüllt: zeilenweise nach X und innerhalb einer Zeile nach Z, jeweils ab der Mitte minus der halben, abgerundeten Breite. Ein gesetztes Bit steht für einen gesendeten Chunk. Breite 0 heißt, dass es noch keine Ansicht gibt. Eine spätere Version kann den Kopf verlängern, also so viele Bytes überspringen, wie er angibt. `SentChunks.read` liest das.

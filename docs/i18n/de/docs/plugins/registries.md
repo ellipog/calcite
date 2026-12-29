@@ -34,7 +34,7 @@ pub struct LampItem {
 | Attribut | Registrierter Eintrag |
 | --- | --- |
 | `@block(id, template:)` | Ein Block mit dem Verhalten von `template` (Standardwert `minecraft:stone`). Jedes Feld definiert eine Eigenschaft. Für `bool` sind `false` und `true` zulässig. Ganzzahlige Felder verwenden die Werte aus `@range(min, max)`. Diese müssen zum Feldtyp passen und dürfen bei einem Startwert im Bereich von `i32` nicht über 2.147.483.647 hinausgehen. Ein `String` verwendet die Werte aus `@values("a", "b")`. Erlaubt sind Kleinbuchstaben, Ziffern und `_`. Gib den Standardwert jedes Felds als Literal an. Zusammen bilden diese Werte den Standardzustand. Ein Block darf höchstens 65.536 Zustände haben. |
-| `@item(id, base:)` | Ein Gegenstand, dessen Definition sich aus den Feldern und ihren Standardwerten ergibt. Zulässig sind `max_stack` (`i32`), `components` (ein `String` mit einem SNBT-Compound, etwa `#"{'minecraft:rarity': 'rare'}"#`), `block`, `base` und `crafting_remainder` (`String`), `creative`, `swings` und `breaks_blocks` (`bool`), `use_duration` (`i32`) sowie `callbacks` (eine `List<String>` aus Literalen). `base` kannst du auch als Argument angeben. Unbekannte Feldnamen, falsche Typen oder vom Server abgelehnte Werte verhindern den Build. Das gilt etwa bei `max_stack` außerhalb von 1 bis 99 oder einer ungültigen ID für `block` oder `base`. |
+| `@item(id, base:)` | Ein Gegenstand, dessen Definition sich aus den Feldern und ihren Standardwerten ergibt. Zulässig sind `max_stack` (`i32`), `components` (ein `String` mit einem SNBT-Compound, etwa `#"{'minecraft:rarity': 'rare'}"#`), `block`, `base` und `crafting_remainder` (`String`), `creative`, `swings` und `breaks_blocks` (`bool`), `use_duration` (`i32`), `callbacks` (eine `List<String>` aus Literalen) sowie `reloadable` und `retired` (`bool`). `base` kannst du auch als Argument angeben. Unbekannte Feldnamen, falsche Typen oder vom Server abgelehnte Werte verhindern den Build. Das gilt etwa bei `max_stack` außerhalb von 1 bis 99 oder einer ungültigen ID für `block` oder `base`. |
 | `@entity(id)` | Ein Entitätstyp nach demselben Prinzip. Die Felder sind `template` und `display` (`String`), `width`, `height` und `eye_height` (`f32`), `category` (`String`), `tracking_range` und `update_interval` (`i32`), `fire_immune`, `summonable`, `sync_velocity`, `no_gravity`, `no_physics`, `saved`, `solo_rider`, `attached`, `pickable` und `ignore_rider_moves` (`bool`), `pick_item` (`String`), `held` (ein `String` mit einer SNBT-Liste aus drei Zahlen), `mob` (ein `String` mit einem SNBT-Compound), `data` (ein `String` mit einer SNBT-Liste aus Slot-Compounds) und `callbacks` (`List<String>`). Beim Laden des Plugins prüft der Server für jeden Slot in `data` den `codec` und kontrolliert, ob `default` dazu passt. |
 
 Schlüssel, die sich nicht als Feld angeben lassen, etwa `resistance` oder zustandsabhängige Redstone-Signale, setzt du in einem eigenen Plugin-Baustein über `registry_register` und `block_states_register`. Im folgenden Beispiel hat dieselbe Lampe den Explosionswiderstand von Stein und gibt im eingeschalteten Zustand ein Redstone-Signal der Stärke 15 aus.
@@ -301,6 +301,36 @@ fn wisp_hurt(ctx: RegionCtx, call: EntityHurtCall) -> bool ! AbiError {
 
 Ein eigener Block benennt seinen Blockentitätstyp in `block_entity`. Mit `ticks: 1b` für diesen Typ erhält das registrierende Plugin in jedem Tick, in dem die Blockentität verarbeitet werden darf, einen Callback in der Reihenfolge der Blockentitäten. Ziel ist das Handle des Typeintrags. Die Eingabe besteht aus `BLOCK_CALLBACK_TICK` gefolgt von `BlockTickCall`. Die Antwort muss leer sein. Verwende für die gespeicherten Daten `block_entity_nbt_read` und `block_entity_nbt_merge`. Mit `sync: 1b` (Standardwert) erhalten Clients mit passender ID-Zuordnung oder Vanilla-Darstellung des Typs sowohl die anfänglichen Chunk-Daten als auch spätere Änderungen.
 
+## Archetypen des Schwefelwürfels {#sulfur-cube-archetypes}
+
+Mit `calcite.sulfur` beschreibst du, wie ein Block wirkt, wenn ein Schwefelwürfel ihn verschluckt. Schreibe das JSON von `cube_file` an den zurückgegebenen Pfad im Datenpaket. `Archetype.read` nimmt JSON direkt entgegen. `Archetype.live` liest mit `live` die Datei aus dem ausgewählten Paket mit der höchsten Priorität. Fehlt sie, gibt der Aufruf `not_found` zurück.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.pack_entries.{pack_path}
+import calcite.sulfur.{Archetype, Items, KnockbackModifiers, SoundSettings}
+import std.json.{Json}
+
+pub fn cube_file() -> (String, Json) ! AbiError {
+    let cube = Archetype {
+        items: Items.Entries(["minecraft:blue_wool"]),
+        buoyant: true,
+        knockback_modifiers: KnockbackModifiers { horizontal_power: 0.4f32, vertical_power: 0.2f32 },
+        sound_settings: SoundSettings { push_sound_impulse_threshold: 0.1f32, push_sound_cooldown: 0.5f32 },
+    }
+    return (try pack_path("sulfur_cube_archetype", "cubes:blue"), try cube.json())
+}
+
+pub fn floats(ctx: LiveCtx) -> bool ! AbiError {
+    let cube = try Archetype.live(ctx, "cubes:blue")
+    return cube.buoyant
+}
+```
+
+`Items.Tag` erwartet den Namen eines Tags ohne das führende `#`. Das separate Gegenstands-Tag `#minecraft:sulfur_cube_swallowable` bestimmt, welche Gegenstände ein Würfel verschlucken kann. Auf denselben Gegenstand können mehrere Archetypen zutreffen.
+
+`ExplosionSettings.fuse` ist eine positive Anzahl von Ticks. `SoundSettings.push_sound_cooldown` wird in Sekunden angegeben. Mit `DamageAmount` wählst du für Berührungsschaden einen festen Wert, eine Gleichverteilung, eine begrenzte Normalverteilung oder eine Trapezverteilung. `location_based_effects` bewahrt das JSON jedes Effekts und seiner optionalen Bedingung. Beim Laden des Pakets prüft der Server den Inhalt und die Registrierungsverweise.
+
 ## Clients {#clients}
 
 Biome, Dimensionstypen, Verzauberungen und Schadensarten gehören zu den synchronisierten Registries. Der Server sendet sie bei der Konfiguration an jeden Client und ergänzt dabei die eigenen Einträge.
@@ -342,6 +372,44 @@ Ein Werfer wirft den eigenen Gegenstand als solchen aus, unabhängig vom Verhalt
 Im Kreativmodus darf der Client wie in Vanilla `custom_data` schreiben. Spieler können deshalb einen Stapel eines eigenen Gegenstands erzeugen, indem sie den Basisstapel mit der entsprechenden Markierung versehen. Der Server wandelt ihn in den eigenen Gegenstand um. Die eigenen Komponenten des Plugins fehlen dabei, denn der Client erhält sie nie. Setze `creative` auf false (Standardwert true), um diese Art der Erzeugung zu verhindern. Der Server ignoriert dann den Versuch, einen Kreativslot damit zu füllen. Im Kreativmodus lassen sich weder solche Stapel noch Stapel, die sie enthalten, verschieben oder entfernen. Der Server sendet dem Client den Slot erneut.
 
 Der Schlüssel `"calcite:item"` in `custom_data` ist dem Server vorbehalten. `registry_register` lehnt Gegenstandsdefinitionen ab, deren Komponenten ihn setzen. Auch `item_make` weist solche Komponenten zurück.
+
+## Muster und Gemälde {#patterns-and-paintings}
+
+Mit `calcite.artwork` bereitest du Einträge für ein Datenpaket vor. Schreibe das JSON aus `gallery_file` vor dem Packen nach `data/gallery/painting_variant/dawn.json`. Liefere die Textur in einem Ressourcenpaket mit. Gemälde sind 1 bis 16 Blöcke breit und hoch. Titel und Urheber sind optional.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.artwork.{PaintingVariant}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn gallery_file() -> (String, Json) ! AbiError {
+    let picture = PaintingVariant {
+        asset_id: "gallery:dawn",
+        width: 3,
+        height: 2,
+        title: some(Json.Str("Dawn")),
+    }
+    return (try pack_path("painting_variant", "gallery:dawn"), try picture.json())
+}
+
+pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
+    let picture = try PaintingVariant.live(ctx, "gallery:dawn")
+    return picture.title
+}
+```
+
+| Ordner im Datenpaket | JSON erstellen | JSON lesen | Mit `live` lesen |
+| --- | --- | --- | --- |
+| `trim_pattern` | `TrimPattern.json` | `TrimPattern.read` | `TrimPattern.live` |
+| `trim_material` | `TrimMaterial.json` | `TrimMaterial.read` | `TrimMaterial.live` |
+| `banner_pattern` | `BannerPattern.json` | `BannerPattern.read` | `BannerPattern.live` |
+| `decorated_pot_pattern` | `DecoratedPotPattern.json` | `DecoratedPotPattern.read` | `DecoratedPotPattern.live` |
+| `painting_variant` | `PaintingVariant.json` | `PaintingVariant.read` | `PaintingVariant.live` |
+
+Die Live-Aufrufe lesen die Datei aus dem ausgewählten Paket mit der höchsten Priorität. Fehlt sie, geben sie `not_found` zurück. Beschreibungen von Rüstungsbesätzen, Bildtitel und Urheber behalten ihre Textformatierung. Fehlt `decal`, gilt der Wert false.
+
+Für ein `ItemEdit` unterstützen `ArmorTrim.set` und `ArmorTrim.read` sowohl benannte als auch direkt eingebettete Einträge. Dasselbe gilt für `set_banner_layers` und `banner_layers`. Eingebettete Beschreibungen von Rüstungsbesätzen verwenden `Tag`. Verwende `TrimMaterialRef.set` für eine Schmiedezutat. `set_painting` und `set_pottery_pattern` erwarten Registrierungsschlüssel. Mit `build` prüfst du die Verweise.
 
 ## Rezepte {#recipes}
 
@@ -405,6 +473,33 @@ Ein gleichnamiges Datenpaketrezept hat Vorrang. Standardmäßig muss das Plugin 
 Mit `plugin-reload-registry-policy=reconfigure` gibst du in `on_load` die vollständige Liste an. Behalte den Namen bei, um ein Rezept zu ändern, wähle für ein neues Rezept einen neuen Namen oder lass ein Rezept weg, um es zu entfernen. Bei erfolgreichem Neuladen bleibt die Reihenfolge der Plugins erhalten. Der Server aktualisiert die Rezeptbücher und die Vorschau in geöffneten Herstellungsfenstern. Lehnt er das Neuladen ab, gelten die bisherigen Rezepte weiter.
 
 Der Aufruf liefert `bad_argument` bei einer unlesbaren oder über 8.192 Byte großen Definition sowie bei einem Namen mit mehr als 256 Byte oder einem fremden Namensraum. Ein bereits vergebener Name führt zu `conflict`. Bei mehr als 256 Rezepten für ein Plugin oder insgesamt mehr als 1.024 Rezepten folgt `budget_exceeded`. Nach dem Laden erhältst du `wrong_phase`.
+
+## Instrumente und Jukebox-Titel {#instruments-and-jukebox-songs}
+
+Mit `calcite.sounds` erstellst du JSON für ein Datenpaket. Speichere das Ergebnis von `song_file()` vor dem Packen als `data/bells/jukebox_song/chime.json`. Für ein Instrument übergibst du ein `Instrument<Json>` an `Instrument.json` und verwendest `data/bells/instrument/chime.json`. Zeiten sind in Sekunden angegeben. Mit `registries` registriert `register_sound` beim Laden ein Klangereignis.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.sounds.{JukeboxSong, SoundEvent}
+import std.json.{Json}
+
+pub fn song_file() -> Json ! AbiError {
+    let song = JukeboxSong {
+        sound_event: SoundEvent.Named("minecraft:block.note_block.pling"),
+        description: Json.Str("Bell"),
+        length_in_seconds: 1.5f32,
+        comparator_output: 3,
+    }
+    return try song.json()
+}
+
+pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
+    let song = try JukeboxSong.live(ctx, "bells:chime")
+    return song.comparator_output
+}
+```
+
+Mit `live` lesen `JukeboxSong.live` und `Instrument.live` die Datei aus dem ausgewählten Paket mit der höchsten Priorität, das sie enthält. Fehlt sie, erhältst du `not_found`. Vorhandenes JSON liest du mit `JukeboxSong.read` oder `Instrument.read`. Bei einem `ItemEdit` setzt `set_song` den Schlüssel des Titels und `song_of` liest den wirksamen Schlüssel. `InstrumentRef.set` und `InstrumentRef.read` unterstützen auch ein direkt im Gegenstand definiertes `Instrument<Tag>`. Beim Erstellen des Gegenstands werden die Verweise geprüft.
 
 ## In einem Datenpaket {#in-a-data-pack}
 
