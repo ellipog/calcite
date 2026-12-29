@@ -1483,7 +1483,7 @@ Resultat: `i64`. Ett positivt begäransnummer. Det bekräftar ännu ingen ankoms
 
 ## player_reconfigure
 
-Begär en ny konfiguration för en spelare i spelet. Kräver även `modded_clients`. Vid nästa tickbarriär gäller den första begäran för varje spelare. Efter registersynkroniseringen körs bara den valda uppgiften från detta plugin. Använd `config_task_finish` i uppgiftens nätverksåteranrop för att återuppta spelet eller avvisa klienten. Vid framgång har begäran köats. Inaktuella eller upptagna anslutningar hoppas över.
+Begär en ny konfiguration för en spelare i spelet. Kräver även `modded_clients`. Vid nästa tickbarriär gäller den första begäran för varje spelare. Efter registersynkroniseringen körs bara den valda uppgiften från detta plugin. Använd `config_task_finish` i uppgiftens nätverksåteranrop för att återuppta spelet eller avvisa klienten. Vid framgång har begäran köats. Returnerar `conflict` för en upptagen spelare, `unsupported` för en översatt eller gatewayansluten klient och under inspelning, `denied` för en annan plugins uppgift och `wrong_phase` för en spelare som är död eller redan konfigureras.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

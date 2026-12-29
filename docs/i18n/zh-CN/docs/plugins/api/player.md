@@ -1483,7 +1483,7 @@ int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const 
 
 ## player_reconfigure
 
-请求让一名正在游戏中的玩家重新进入配置阶段。还需要 `modded_clients`。在下一个服务器刻的同步点，每名玩家只处理第一个请求。注册表同步后，仅执行本插件选定的任务。在该任务的网络回调中调用 `config_task_finish` 以恢复游戏或拒绝客户端。成功仅表示请求已排队。失效或忙碌的连接会被跳过。
+请求让一名正在游戏中的玩家重新进入配置阶段。还需要 `modded_clients`。在下一个服务器刻的同步点，每名玩家只处理第一个请求。注册表同步后，仅执行本插件选定的任务。在该任务的网络回调中调用 `config_task_finish` 以恢复游戏或拒绝客户端。成功仅表示请求已排队。玩家忙碌时返回 `conflict`；客户端经过协议转换或网关以及录制期间返回 `unsupported`；任务属于其他插件时返回 `denied`；玩家已死亡或已在配置中时返回 `wrong_phase`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

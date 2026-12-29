@@ -126,7 +126,7 @@ import plugin.virtual.{FakeAnimation, FakeEntity, FakePlace, Spec, VirtualOp, is
 import plugin.virtual_dialog.{Dialog, action_path, answer_bytes, read_answer, wire_dialog}
 import plugin.abi_v1.{CALL_KIND_DIALOG}
 import protocol.common.{ModListPayload, ServerboundCustomClickAction}
-import plugin.virtual_hud.{HudView, wire_tag}
+import plugin.virtual_hud.{HudView, TabText, wire_tag}
 import protocol.play.{ClientboundTabList}
 import protocol.play.{ADD_PLAYER, UPDATE_LISTED, UPDATE_LIST_ORDER}
 import server.fake_entities.{FakeEntities, FakeLook, FakeProfile, ShownEntity, is_short_step, steps_between}
@@ -2386,7 +2386,13 @@ fn can_reconfigure(c: Connection) -> bool {
         not c.carried.adopting and not c.transfer_sent and not c.rejoin.sent and not c.out.is_gated() and
         c.hooks.translator == none and c.bridge_id == none and player_alive(c) and not c.player.awaiting and
         not c.player.waiting_for_respawn and c.player.container == none and c.player.live_menu == none and
-        c.player.menu.carried == none and c.player.inventory.crafting_mask == 0
+        c.player.menu.carried == none and c.player.inventory.crafting_mask == 0 and c.player.sleeping == none
+}
+
+// What `player_reconfigure` answers for `c`: a client that never can, or one that can't just now.
+fn configurable(c: Connection, taped: bool) -> i32 {
+    if taped or c.hooks.translator != none or c.bridge_id != none or c.out.is_gated() { return STATUS_UNSUPPORTED }
+    return if can_reconfigure(c) { STATUS_OK } else { STATUS_CONFLICT }
 }
 
 // Whether `c` is a player the gate can have go on to another server: in play here, on the gate's
@@ -39022,8 +39028,13 @@ impl Network {
                             self.flush_hooks(mut con)
                             con.tasks = [Task.SynchronizeRegistries, Task.Plugins, Task.ResumePlay]
                         } else {
+                            if self.net_hooks.active() {
+                                self.net_hooks.repeat_registries(mut con.hooks)
+                                self.flush_hooks(mut con)
+                            }
                             con.tasks = [Task.SynchronizeRegistries, Task.ResumePlay]
                         }
+                        if self.plugins_listen(EVENT_CONFIGURATION_START) { self.configuration_started(mut con) }
                         self.next_task(mut con)
                     } else {
                         leaving_pack_answered(mut con, mut r)
@@ -41764,6 +41775,7 @@ impl Network {
         let adopt_hook = joins and self.plugins_listen(EVENT_HOT_RESTART_ADOPT)
         let dynamic = self.dynamic_handles.copy()
         let mining_tick = if let d = self.driver.value { d.host.permission_tick } else { 0u64 }
+        let taped = self.link.recording() or self.link.replaying()
         for slot in slots {
             if let cx_cb_26167 = mut self.connections[slot] {
                 if let c = mut cx_cb_26167.value {
@@ -41791,7 +41803,7 @@ impl Network {
                     let root = if let origin = c.mining_origin {
                         if mining_tick.wrapping_sub(origin.tick) <= 200 { origin.op } else { 0i64 }
                     } else { 0i64 }
-                    online.push(OnlinePlayer { info: info, name: p.name.copy(), locale: c.information.language.copy(), prefix: prefix, suffix: suffix, skin: skin, skin_full: full, removed: c.player.removed, waiting_for_respawn: c.player.waiting_for_respawn, reconfiguring: c.registry_configuring, departing: leaving == some(slot), newcomer: c.newcomer, entity: c.player.plugin_entity, yaw: c.player.y_rot, pitch: c.player.x_rot, selected_slot: u32.wrap(c.player.selected), mining_origin: root })
+                    online.push(OnlinePlayer { info: info, name: p.name.copy(), locale: c.information.language.copy(), prefix: prefix, suffix: suffix, skin: skin, skin_full: full, removed: c.player.removed, waiting_for_respawn: c.player.waiting_for_respawn, reconfiguring: c.registry_configuring, configurable: configurable(c, taped), departing: leaving == some(slot), newcomer: c.newcomer, entity: c.player.plugin_entity, yaw: c.player.y_rot, pitch: c.player.x_rot, selected_slot: u32.wrap(c.player.selected), mining_origin: root })
                     if joins or regional { online_slots.push(slot) }
                 }
             }
@@ -47248,6 +47260,8 @@ impl Network {
         for slot in self.by_joining() {
             var con = self.take_conn(slot) else continue
             if not con.closing and not con.gone {
+                // Their client leaves the bed screen, so they couldn't get up again.
+                if con.player.sleeping != none { self.stop_sleep_in_bed(mut con, true, false) }
                 self.back_to_configuration(mut con)
                 self.registry_join_gate = true
             }
@@ -47309,6 +47323,15 @@ impl Network {
         }
         if let entry = self.tab_entry(con) { entries.push(entry) }
         self.send(mut con, ClientboundPlayerInfoUpdate { info: PlayerInfo.initializing(entries) }, State.Play)
+        // What only this client was shown of them and by plugins, which it has forgotten.
+        if let items = con.player.entity_data.pack_non_default() {
+            self.send(mut con, ClientboundSetEntityData { entity_id: id, items: items }, State.Play)
+        }
+        let hud = con.virtual_hud.copy()
+        con.virtual_hud.clear()
+        for (view_id, view) in hud { self.change_hud(mut con, view_id, some(view.copy())) }
+        if let a = self.world.advancements.copy() { con.player.advancements.send_again(a.value) }
+        self.world.maps.send_again(id, con.player.serial)
         let (x, y, z, yaw, pitch) = (con.player.x, con.player.y, con.player.z, con.player.y_rot, con.player.x_rot)
         let velocity = (con.player.vx, con.player.vy, con.player.vz)
         reset_position(mut con)
@@ -51469,7 +51492,7 @@ impl Network {
                 }
                 if let folder = o.folder {
                     if con.hooks.pack_registries.contains(o.channel) { continue }
-                    con.hooks.pack_registries.insert(o.channel.copy())
+                    con.hooks.pack_registries.insert(o.channel.copy(), folder.copy())
                     let packets = self.pack_registry(o.channel, folder)
                     self.plugin_bytes = true
                     for bytes in packets { self.send_bytes(mut con, bytes.copy()) }
@@ -192277,6 +192300,13 @@ fn requested_configuration_requires_a_free_play_connection() {
     c.transfer_sent = true
     assert(not can_reconfigure(c))
     c.transfer_sent = false
+    c.player.sleeping = some((8, 64, 8))
+    assert(not can_reconfigure(c) and configurable(c, false) == STATUS_CONFLICT)
+    c.player.sleeping = none
+    c.out.set_gated(true)
+    assert(not can_reconfigure(c) and configurable(c, false) == STATUS_UNSUPPORTED)
+    c.out.set_gated(false)
+    assert(configurable(c, false) == STATUS_OK and configurable(c, true) == STATUS_UNSUPPORTED)
     assert(not left_behind(c))
     c.agent = some(String("Local"))
     assert(can_reconfigure(c) and left_behind(c))
@@ -192286,6 +192316,34 @@ fn requested_configuration_requires_a_free_play_connection() {
     server.back_to_configuration(mut c)
     assert(not server.registry_join_gate and c.registry_configuring and in_world(c))
     assert(not server.owns_configuration(mut c, 0) and c.closing, "an absent owner cannot leave the player waiting")
+    server.put_conn(slot, c)
+    end_server(server)
+}
+
+// A client that comes back from configuration knows nothing of before, so it's told again what
+// only it was told.
+@test
+fn a_client_back_from_configuration_is_told_everything_again() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var c = server.take_conn(slot)!
+    c.profile = some(GameProfile.offline("Steve"))
+    c.player.entity_data.set(ABSORPTION, Value.Float(4.0f32))
+    // Changed and sent before, so nothing of it is left marked.
+    _ = c.player.entity_data.pack_dirty()
+    c.virtual_hud.insert(7u64, HudView.TabText(TabText { header: Component.literal("head"), footer: Component.literal("foot") }))
+    server.back_to_configuration(mut c)
+    c.phase = Phase.Configuration
+    c.carried.adopting = true
+    c.carried.captured.clear()
+    server.resume_registry_play(mut c, 0)
+    let sent = c.carried.captured.copy()
+    let told = encode_play(ClientboundSetEntityData { entity_id: c.player.entity_id, items: c.player.entity_data.pack_non_default()! })
+    assert(sent.contains(told), "their own absorption wasn't sent")
+    assert(sent.filter(|p| leading_varint(p) == ClientboundTabList.id(State.Play)).len() == 1, "the plugin's tab header wasn't sent once")
+    assert(c.virtual_hud.contains(7u64))
+    c.carried.adopting = false
     server.put_conn(slot, c)
     end_server(server)
 }

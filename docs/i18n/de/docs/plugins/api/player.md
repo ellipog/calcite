@@ -1483,7 +1483,7 @@ Ergebnis: `i64`. Eine positive Anfragenummer. Die Ankunft steht noch aus.
 
 ## player_reconfigure
 
-Fordert für einen Spieler im Spiel eine erneute Konfiguration an. Erfordert zusätzlich `modded_clients`. An der nächsten Tick-Barriere zählt die erste Anfrage pro Spieler. Nach dem Registry-Abgleich läuft nur die ausgewählte Aufgabe dieses Plugins. Mit `config_task_finish` im Netzwerk-Callback der Aufgabe lässt du den Spieler weiterspielen oder weist den Client ab. Erfolg bedeutet, dass die Anfrage eingereiht wurde. Veraltete oder belegte Verbindungen werden übersprungen.
+Fordert für einen Spieler im Spiel eine erneute Konfiguration an. Erfordert zusätzlich `modded_clients`. An der nächsten Tick-Barriere zählt die erste Anfrage pro Spieler. Nach dem Registry-Abgleich läuft nur die ausgewählte Aufgabe dieses Plugins. Mit `config_task_finish` im Netzwerk-Callback der Aufgabe lässt du den Spieler weiterspielen oder weist den Client ab. Erfolg bedeutet, dass die Anfrage eingereiht wurde. Liefert `conflict` bei einem beschäftigten Spieler, `unsupported` bei einem übersetzten oder über ein Gateway verbundenen Client und während einer Aufzeichnung, `denied` bei der Aufgabe eines anderen Plugins und `wrong_phase` bei einem Spieler, der tot ist oder schon konfiguriert wird.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

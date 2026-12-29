@@ -1483,7 +1483,7 @@ Result: `i64`. A positive request number. It says nothing about arrival yet.
 
 ## player_reconfigure
 
-Requests another configuration for a player in play. Also requires `modded_clients`. At the next tick barrier the first request for the player wins. Only this plugin's selected task runs after registry sync. Use `config_task_finish` in its net callback to resume or refuse. Success queues the request. A stale or busy connection is skipped.
+Requests another configuration for a player in play. Also requires `modded_clients`. At the next tick barrier the first request for the player wins. Only this plugin's selected task runs after registry sync. Use `config_task_finish` in its net callback to resume or refuse. Success queues the request. Returns `conflict` for a busy player, `unsupported` for a translated or gated client and during a recording, `denied` for another plugin's task, and `wrong_phase` for a player who is dead or already configuring.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

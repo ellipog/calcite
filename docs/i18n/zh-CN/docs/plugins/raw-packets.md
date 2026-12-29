@@ -82,7 +82,7 @@ fn announced(data: List<u8>, channel: str) -> bool {
 
 `connection_player` 不需要任何能力。协议转换插件所用的各个连接调用和帧调用需要的能力，见[参考文档](../../../../../docs/plugins/api/net.md)（英文）。
 
-设置 `require-trusted-plugins=true` 后，插件申请的 `raw_packets` 和 `modded_clients` 需要管理员明确授予。缺少相应能力的调用以 `missing_capability` 失败。宿主只向在 `plugin.toml` 中列出其所针对协议的插件提供 `raw_packets` 功能，因此没有该列表时，原始数据包调用会以 `unsupported` 失败。
+设为 `require-trusted-plugins=true` 时，这两种能力都不会在申请后授予。缺少相应能力的调用以 `missing_capability` 失败。宿主只向在 `plugin.toml` 中列出其所针对协议的插件提供 `raw_packets` 功能，因此没有该列表时，原始数据包调用会以 `unsupported` 失败。
 
 ## 数据包 ID 和协议版本 {#packet-ids-and-protocol-versions}
 
@@ -232,9 +232,9 @@ pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: m
 
 `config_task_register(name)` 在加载时注册任务。登录时，连接会在注册表同步后按注册顺序执行所有任务，并等待每个任务完成。
 
-要让已在游戏中的玩家重新执行某个任务，请在该玩家的区域作用域或服务器作用域中调用 `player_reconfigure(player, task)`。需要同时拥有 `player_admin` 和 `modded_clients`。任务必须由本插件注册。调用成功表示请求已排队。每个刻的同步点只处理每名玩家的第一个请求。Calcite 会跳过失效、忙碌、经过协议转换或网关的连接，以及打开菜单、光标上有物品或合成格中有物品的玩家。录制、回放、停服、重启或切换注册表期间的请求也会被跳过。
+要让已在游戏中的玩家重新执行某个任务，请在该玩家的区域作用域或服务器作用域中调用 `player_reconfigure(player, task)`。需要同时拥有 `player_admin` 和 `modded_clients`。任务必须由本插件注册。调用成功表示请求已排队，任务自身的调用则说明请求已执行。玩家忙碌时返回 `conflict`：正在睡觉、打开菜单、光标上或合成格中有物品，或刚加入或传送后尚未就绪。请稍后再试。由插件转换协议或经过网关的客户端返回 `unsupported`，服务器录制或回放期间的请求也是如此。如果玩家在同一刻变得忙碌、其他插件先提出了请求，或服务器正在停服、重启或切换注册表，刻的同步点仍可能丢弃请求。
 
-玩家会留在世界中，其他客户端仍可加入。客户端确认切换并同步注册表后，只执行所选任务。可用 `connection_state_write` 和 `connection_state_read` 记录该连接是否已执行过任务。在任务回调中用 `config_task_finish` 作答。接受后开始最终的客户端握手。拒绝、任务失败、所属插件被禁用或替换、整个过程超过 30 秒都会断开该玩家的连接。客户端确认仍受原有时限约束。
+玩家会留在世界中，其他客户端仍可加入。客户端确认切换并同步注册表后，只执行所选任务。可用 `connection_state_write` 和 `connection_state_read` 记录该连接是否已执行过任务。在任务回调中用 `config_task_finish` 作答。接受后开始最终的客户端握手。拒绝、任务失败、所属插件被禁用或替换、整个过程超过 30 秒都会断开该玩家的连接。客户端确认仍受原有时限约束。在此期间玩家无法操作，但仍会受到伤害，请选择安全的时机。
 
 任务以 net 作用域中的 `CALL_KIND_CONFIG_TASK` 调用开始，调用的目标是任务的句柄，输入是客户端目前已公布的通道，以 NUL 字节连接。任务可以在该调用中完成，也可以等待客户端：等待期间，客户端在插件某个通道上发送的每个负载都会作为另一次调用交给该任务，其输入是以协议字符串表示的通道名称（先是 VarInt 形式的长度，然后是 UTF-8），后面是负载。
 

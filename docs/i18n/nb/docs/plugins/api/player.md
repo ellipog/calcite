@@ -1483,7 +1483,7 @@ Resultat: `i64`. Et positivt forespørselsnummer. Det bekrefter ennå ingen anko
 
 ## player_reconfigure
 
-Ber om ny konfigurering for en spiller i spill. Krever også `modded_clients`. Ved neste tickbarriere gjelder den første forespørselen for hver spiller. Etter at registrene er synkronisert, kjøres bare den valgte oppgaven fra dette programtillegget. Bruk `config_task_finish` i oppgavens nettverkstilbakekall for å fortsette spillet eller avvise klienten. Et vellykket kall legger forespørselen i kø. Foreldede eller opptatte tilkoblinger hoppes over.
+Ber om ny konfigurering for en spiller i spill. Krever også `modded_clients`. Ved neste tickbarriere gjelder den første forespørselen for hver spiller. Etter at registrene er synkronisert, kjøres bare den valgte oppgaven fra dette programtillegget. Bruk `config_task_finish` i oppgavens nettverkstilbakekall for å fortsette spillet eller avvise klienten. Et vellykket kall legger forespørselen i kø. Returnerer `conflict` for en opptatt spiller, `unsupported` for en oversatt eller gateway-tilkoblet klient og under opptak, `denied` for oppgaven til en annen plugin og `wrong_phase` for en spiller som er død eller allerede konfigureres.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
