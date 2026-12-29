@@ -100,7 +100,7 @@ Una llamada falla cuando:
 - se queda sin combustible o supera su presupuesto,
 - su `on_call` devuelve un estado negativo, salvo el de un servicio o el de un manejador de un evento de otro plugin, cuyo estado vuelve a quien llamó.
 
-Todos salvo un estado negativo escriben `crash-reports/plugin-<hora>-<id>.txt`, con la estructura de los informes de fallo de vanilla.
+Todos salvo un estado negativo escriben `crash-reports/plugin-<time>-<id>.txt`, con la estructura de los informes de fallo de vanilla.
 
 Un fallo le cuesta a un plugin solo esa llamada, y la siguiente se ejecuta con normalidad. Tras un pánico, un trap o una llamada detenida por superar su presupuesto, un plugin WebAssembly recibe una instancia nueva para la siguiente:
 
