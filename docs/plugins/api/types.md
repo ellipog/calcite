@@ -1102,20 +1102,24 @@ What has become of a raider's raid.
 | `loss` | 3 | The raiders won. |
 | `stopped` | 4 | Called off. |
 
+### QuitCause
+
+Why a player left.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `disconnected` | 0 | The connection closed from the other end or no more specific cause is known. |
+| `kicked` | 1 | A kick, ban or removal from the allowed list ended the session. |
+| `timed_out` | 2 | The read or keep-alive deadline expired. |
+| `fault` | 3 | Reading, handling or encoding a packet failed. |
+| `server` | 4 | The server ended the session for another reason, such as too many messages. |
+| `transferred` | 5 | The gate released the player to another server. |
+| `replaced` | 6 | The same account logged in again, here or on another server of the network. |
+| `idle` | 7 | The player did nothing for longer than the server allows. |
+
 ## Layouts
 
 Layouts are fixed little-endian records, the same in C, Calx and WASM. Offsets and sizes are in bytes.
-
-### ItemInfo
-
-An item's metadata that its default components don't carry: what it places, what it leaves behind and whether it fits inside container items. 24 bytes, aligned to 8.
-
-| Field | Type | Offset | Means |
-| --- | --- | --- | --- |
-| `block` | `u64` | 0 | The `registry_entry` handle of the block it places, or 0 for none. |
-| `crafting_remainder` | `u64` | 8 | The `registry_entry` handle of the item it leaves behind in crafting, brewing or as fuel, or 0 for none. |
-| `can_fit_inside_container` | `u32` | 16 | 1 where putting it inside a container item such as a shulker box is allowed, else 0. |
-| `reserved` | `u32` | 20 | Zero. |
 
 ### Uuid
 

@@ -1102,20 +1102,24 @@ En qué ha quedado la incursión de un asaltante.
 | `loss` | 3 | Ganaron los asaltantes. |
 | `stopped` | 4 | Se canceló. |
 
+### QuitCause
+
+Por qué se fue un jugador.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `disconnected` | 0 | El otro extremo cerró la conexión o se desconoce la causa exacta. |
+| `kicked` | 1 | Una expulsión, un bloqueo o la exclusión de la lista de admitidos puso fin a la sesión. |
+| `timed_out` | 2 | Se agotó el tiempo de espera de lectura o de respuesta a un keep-alive. |
+| `fault` | 3 | Falló la lectura, el procesamiento o la codificación de un paquete. |
+| `server` | 4 | El servidor terminó la sesión por otro motivo, como el envío de demasiados mensajes. |
+| `transferred` | 5 | La pasarela liberó al jugador para pasar a otro servidor. |
+| `replaced` | 6 | La misma cuenta volvió a iniciar sesión, aquí o en otro servidor de la red. |
+| `idle` | 7 | El jugador estuvo inactivo más tiempo del que permite el servidor. |
+
 ## Disposiciones {#layouts}
 
 Las disposiciones son registros fijos little-endian, iguales en C, Calx y WASM. Los desplazamientos y tamaños se expresan en bytes.
-
-### ItemInfo
-
-Metadatos de un objeto que sus componentes predeterminados no llevan: qué coloca, qué deja y si cabe en objetos contenedores. 24 bytes, con alineación de 8.
-
-| Campo | Tipo | Desplazamiento | Significado |
-| --- | --- | --- | --- |
-| `block` | `u64` | 0 | El handle `registry_entry` del bloque que coloca, o 0 si no hay. |
-| `crafting_remainder` | `u64` | 8 | El handle `registry_entry` del objeto que deja en fabricación, destilación o como combustible, o 0 si no hay. |
-| `can_fit_inside_container` | `u32` | 16 | 1 si se permite meterlo en un objeto contenedor como una caja de shulker; si no, 0. |
-| `reserved` | `u32` | 20 | Cero. |
 
 ### Uuid
 

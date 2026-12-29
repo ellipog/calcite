@@ -413,8 +413,8 @@ pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! Ab
 | `live_container_side`、`live_container_may` | ある面から届くスロットと、スタックを出し入れできるかどうか。 |
 | `live_storage_read`、`live_storage_move` | ほかのプラグインのリソースストレージを、面を通して Fabric の Transfer API の `Storage<T>` と同じ形で扱う：アイテム、液体、エネルギーのビュー、指定した量までの出し入れ、または移動する量の確認だけ。 |
 | `live_stack_encode`、`live_stack_decode`、`live_stack_json` | パケットの形で書いたスタック、パケットから読み取ったスタック、レシピの JSON から読み取ったスタック。 |
-| `live_item`、`live_item_info`、`live_burn_time` | アイテムの既定のコンポーネント、設置するブロック、クラフトの残り物、コンテナへの収容可否と、燃える時間。 |
-| `live_fluid_info` | `calcite.fluids.FluidInfo` としての液体のメタデータ。翻訳キー、ブロック、バケツ、流動特性、物理、落下距離です。 |
+| `live_item`、`live_item_info`、`live_burn_time` | アイテムの既定のコンポーネント、設置するブロックとコンテナアイテムに入るかどうか、燃える時間。 |
+| `live_fluid_info` | あるワールドでの液体の性質。`calcite.fluids.FluidInfo` として、翻訳キー、ブロック、バケツ、流れ方、物理を返します。 |
 | `live_craft` | クラフトのグリッドから何ができるか。 |
 | `live_craft_preview` | live スタックを行順に並べて `calcite.crafting.preview(ctx, world, width, height, grid)` に渡すと、`recipe`、`result`、1 回のクラフト後の `matrix`、元のマスに収まらない `overflow` (それぞれ `slot` 付き) が得られます。アイテムを移動したりプレイヤーイベントを発生させたりしません。プレイヤーのクラフト欄や作業台でのクラフトを調べます。クラフターはレシピが返すアイテムをすべて排出し、`player_only` の付いたレシピは作りません。 |
 | `live_act`、`live_dispense` | プレイヤーなしで、プレイヤーと同じようにスタックを使う、またはディスペンサーと同じように使う。 |
@@ -490,6 +490,8 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 | `live_scores`、`live_score_set`、`live_objective_add` | スコアボードの目的。 |
 | `live_text_resolve` | テキストの中のスコア、セレクター、NBT を埋めます。 |
 | `live_map`、`live_map_mark`、`live_map_unmark`、`live_map_mark_data` | 地図の場所と縮尺、そこにあるプラグインの印。 |
+
+API 1.97 以降、`live_particles` の振動パーティクルは移動中のエンティティを追跡できます。`destination` に対象の UUID を使った `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` を、`arrival_in_ticks` に正の整数を指定します。既定では対象の足元に向かいます。送信先の `y_offset` で足元からの高さを指定できます。立っているプレイヤーの目の高さなら 1.62 です。対象は同じワールドにいる必要があります。`far` や `only` を使っても、対象を追跡中のプレイヤーと対象のプレイヤー本人にしか見えません。
 
 `live_portal_exit` はチャンクを読み込む必要がある場合がありますが、呼び出しの間には読み込めません。最初は `conflict` を返し、そのティックの終わりから 100 ティックの間、同じ呼び出しが答えを返します。求めたことを覚えておき、次のティックでもう一度呼び出してください。
 

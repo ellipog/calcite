@@ -428,7 +428,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Die Welt. |
-| `particle` | `bytes` | Das Partikel als unbenanntes binäres NBT-Compound mit `type` und den Optionen im Format von `/particle`. |
+| `particle` | `bytes` | Das Partikel als unbenanntes binäres NBT-Compound mit `type` und den Optionen im Format von `/particle`. Ab API 1.97 kann `destination` bei einer Vibration auch eine Entität sein. Ein älterer Server lehnt das mit `bad_argument` ab. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Der Mittelpunkt. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | Die Streuung entlang jeder Achse. |
 | `speed` | `f32` | Die Geschwindigkeit. |
@@ -2674,11 +2674,11 @@ Ergebnis: `bytes`. Die Rezept-ID in UTF-8, der Ergebnisstapel und je ein Stapel 
 
 ## live_item_info
 
-Liest die Blockablage, den Handwerksrest und die Behältereignung eines Gegenstands, sowohl für Vanilla- als auch für Plugin-Gegenstände. `block` ist der platzierte Block oder keiner; `crafting_remainder` ist der Gegenstand, der beim Handwerken, Brauen oder als Brennstoff übrig bleibt, oder keiner; und `can_fit_inside_container` gibt an, ob er in einen Behältergegenstand wie eine Shulker-Kiste gelegt werden darf, `Item.canFitInsideContainerItems`. Für einen Plugin-Gegenstand gilt sein Definitionsschlüssel `can_fit_inside_container`, wo er einen setzt, sonst false, wenn sein Block eine Shulker-Kiste ist, und sonst true. Ergibt `bad_argument` für Luft, `not_found` für einen unbekannten oder zurückgezogenen Gegenstand und `unsupported`, solange die Gegenstandscodecs oder Weltfakten nicht bereit sind.
+Liest, was die Standardkomponenten eines Gegenstands nicht sagen, bei Vanilla und Plugins gleichermaßen: den Block, den er platziert, und ob er in Behältergegenstände passt. Eine Shulkerkiste passt nicht, ebenso wenig ein Plugin-Gegenstand, dessen Definition das mit `can_fit_inside_container` festlegt oder dessen Block eine Shulkerkiste als `template` hat. Was er beim Herstellen zurücklässt, gibt `item_crafting_remainder`. Gibt `bad_argument` für Luft, `not_found` für einen unbekannten oder zurückgezogenen Gegenstand und `unsupported`, solange der Server nicht bereit ist.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 483 | 1.96 | live | `live` | `live` | versionsunabhängig |
+| 485 | 1.101 | live | `live` | `live` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
@@ -2688,22 +2688,23 @@ int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr,
 | --- | --- | --- |
 | `item` | `u32` | Die Laufzeit-ID des Gegenstands. |
 
-Ergebnis: [`layout:ItemInfo`](types.md#iteminfo). Was er platziert, übrig lässt und wohinein er passt.
+Ergebnis: `bytes`. Ein namenloses binäres NBT-Compound: `block` (Long), das `registry_entry`-Handle des Blocks, den er platziert, fehlt, wenn er keinen platziert, und `can_fit_inside_container` (Byte, 0 oder 1), ob er in eine Shulkerkiste oder ein Bündel passt. Spätere Versionen können Schlüssel hinzufügen.
 
 ## live_fluid_info
 
-Liest die Metadaten einer Flüssigkeit, für Vanilla-Wasser oder -Lava (die fließenden Zustände teilen sich ihren Eintrag) oder die Flüssigkeit eines Plugins. Vanilla-Wasser meldet tick_rate 5, spread 7, slope_distance 4 und source_conversion true; Lava meldet 30, 3, 2 und false. Eine Plugin-Flüssigkeit meldet die Werte ihrer Definition und aufgelöste Standardwerte. Eine leere oder unbekannte Flüssigkeits-ID (`minecraft:empty` ist 0) ergibt `not_found`, und `unsupported`, solange der Server nicht bereit ist.
+Liest, wie eine Flüssigkeit ist: Wasser, Lava oder die eines Plugins. Mit `world` gelten die Werte so, wie sie in dieser Welt fließt. Lava ist schneller und fließt weiter, wo die Dimension schnelle Lava hat, etwa im Nether, und Spielregeln bestimmen, ob zwei Wasser- oder Lavaquellen eine dritte bilden. Mit 0 gelten die Werte der Oberwelt mit den Standardregeln. Die Flüssigkeit eines Plugins ist in jeder Welt gleich. Gibt `bad_argument` für `minecraft:empty`, `not_found` für eine unbekannte oder ausgemusterte Flüssigkeit, `stale_handle` für eine nicht geladene Welt und `unsupported`, solange der Server nicht bereit ist.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 484 | 1.96 | live | `live` | `live` | versionsunabhängig |
+| 486 | 1.102 | live | `live` | `live` | versionsunabhängig |
 
 ```c
-int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt, in der sie fließt, oder 0 für die Standardwerte. Kann das Null-Handle sein. |
 | `fluid` | `u32` | Die Laufzeit-ID der Flüssigkeit. |
 
-Ergebnis: `bytes`. Ein unbenanntes binäres NBT-Compound: `translation_key` (String); optional `block` und `bucket`, die `registry_entry`-Handles ihres Blocks und Gegenstands als Long, fehlen, wenn sie keine haben; `tick_rate`, `spread` und `slope_distance` (Int); `source_conversion` (Byte, 0 oder 1); `physics` (String: `none`, `water` oder `lava`); und `fall_distance` (Float, der Anteil eines Falls, der nach jeder Bewegung bleibt).
+Ergebnis: `bytes`. Ein unbenanntes binäres NBT-Compound: `translation_key` (String), der Schlüssel, den der Client für den Namen übersetzt; `block` und `bucket` (Long), die `registry_entry`-Handles des Blocks und des Eimers, die fehlen, wenn es keine gibt; `tick_rate` (Int), die Ticks zwischen den Schritten; `spread` (Int), wie viele Blöcke sie auf ebenem Boden fließt; `slope_distance` (Int), wie weit sie nach einem Weg nach unten sucht; `source_conversion` (Byte, 0 oder 1), ob zwei Quellen eine dritte bilden; `physics` (String), `none`, `water` oder `lava`; und `fall_distance` (Float), der Anteil eines Falls, der nach jeder Bewegung darin bleibt. Spätere Versionen können Schlüssel und Arten von `physics` ergänzen.

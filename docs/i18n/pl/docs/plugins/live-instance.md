@@ -413,8 +413,8 @@ Zapis stosu zaczyna się od identyfikatora przedmiotu nadanego w czasie działan
 | `live_container_side`, `live_container_may` | Sprawdzanie, które sloty są dostępne z danej strony oraz czy można włożyć lub wyjąć stos. |
 | `live_storage_read`, `live_storage_move` | Dostęp przez podaną stronę do magazynu zasobów innej wtyczki, odczytywanego tak jak `Storage<T>` w Transfer API Fabrica: widoki przedmiotów, płynów lub energii, wkładanie i wyjmowanie do podanej ilości albo samo sprawdzenie, ile zostałoby przeniesione. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | Kodowanie stosu w formacie pakietu, odczyt z pakietu lub z pliku JSON receptury. |
-| `live_item`, `live_item_info`, `live_burn_time` | Odczyt domyślnych komponentów przedmiotu, stawianego bloku, pozostałości po wytwarzaniu, możliwości umieszczenia w kontenerze i czasu jego spalania. |
-| `live_fluid_info` | Metadane płynu jako `calcite.fluids.FluidInfo`: klucz tłumaczenia, blok, wiadro, właściwości przepływu, fizyka i odległość upadku. |
+| `live_item`, `live_item_info`, `live_burn_time` | Domyślne komponenty przedmiotu, blok, który stawia, i to, czy mieści się w przedmiotach-kontenerach, oraz czas jego spalania. |
+| `live_fluid_info` | Jaki jest płyn w danym świecie, jako `calcite.fluids.FluidInfo`: klucz tłumaczenia, blok, wiadro, przepływ i fizyka. |
 | `live_craft` | Zwraca wynik wytwarzania dla danego układu przedmiotów w siatce. |
 | `live_craft_preview` | Przekaż stosy live wierszami do `calcite.crafting.preview(ctx, world, width, height, grid)`. Otrzymasz `recipe`, `result`, siatkę `matrix` po jednym wytworzeniu oraz `overflow` na przedmioty, które się nie zmieściły, każdy ze swoim `slot`. Wywołanie nie przenosi przedmiotów i nie wywołuje zdarzeń gracza. Dotyczy wytwarzania w siatce gracza lub w stole rzemieślniczym: wytwarzacz wyrzuca wszystko, co zwraca receptura, i nigdy nie używa receptury oznaczonej `player_only`. |
 | `live_act`, `live_dispense` | Użycie stosu tak, jak zrobiłby to gracz (bez udziału gracza) lub dozownik. |
@@ -490,6 +490,8 @@ Do odbierania i wysyłania danych potrzebujesz uprawnienia `modded_clients`. Ser
 | `live_scores`, `live_score_set`, `live_objective_add` | Obsługa celów tablicy wyników. |
 | `live_text_resolve` | Wstawia do tekstu wyniki, wartości selektorów i dane NBT. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | Dostęp do położenia i skali mapy oraz znaczników umieszczonych na niej przez wtyczkę. |
+
+Od wersji API 1.97 za pomocą `live_particles` można wysłać wibrację do poruszającej się istoty. W `destination` podaj `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` z jej UUID, a w `arrival_in_ticks` dodatnią liczbę całkowitą. Domyślnie trafia ona do stóp celu. W `destination` można podać `y_offset`, czyli wysokość od stóp, na przykład 1.62 dla oczu stojącego gracza. Cel musi być w tym świecie. Nawet z `far` lub `only` cząstkę widzą tylko gracze śledzący cel oraz sam gracz docelowy.
 
 Funkcja `live_portal_exit` może wymagać załadowania chunków, co jest niemożliwe w trakcie wywołania. Za pierwszym razem zwraca wtedy `conflict`. Od końca tego ticka przez 100 ticków to samo wywołanie zwraca już wynik. Zapamiętaj więc żądanie i ponów je w następnym ticku.
 

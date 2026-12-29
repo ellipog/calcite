@@ -994,6 +994,8 @@ pub enum PlayerChange {
     Mode(u64, GameType)
     // A system message as NBT text, over the hotbar where the flag says so.
     Send(u64, List<u8>, bool)
+    // The same player and connection, with one configuration task from the calling plugin.
+    Reconfigure(u64, AbiHandle, u64)
     // Sent to another server's host and port, as `/transfer` sends them (D2336).
     Transfer(u64, String, i32)
     // Disconnects the player with an NBT text component reason, as `/kick` does.
@@ -1523,6 +1525,7 @@ pub enum EntityAction {
     Remove
     Teleport(Location)
     MergeNbt(Tag)
+    RemoveNbt(String)
 }
 
 pub struct EntityOrder {
@@ -2272,6 +2275,9 @@ pub struct OnlinePlayer {
     pub removed: bool = false
     // Set as soon as the player dies, before death_time removes the entity.
     pub waiting_for_respawn: bool = false
+    pub reconfiguring: bool = false
+    // What `player_reconfigure` answers where they can't be sent back to configuration now.
+    pub configurable: i32 = STATUS_OK
     // Only the quit callback sees this session. It can still change saved state.
     pub departing: bool = false
     // Whether the server had no saved data of theirs as they joined.
@@ -5256,6 +5262,7 @@ impl CoreHost {
         if player != 0 {
             if let EntityAction.Remove = action { return STATUS_DENIED }
             if let EntityAction.MergeNbt(_) = action { return STATUS_DENIED }
+            if let EntityAction.RemoveNbt(_) = action { return STATUS_DENIED }
         }
         var s = unsafe { state_at(self.state) }
         let owners = s.value.bindings!.owners.copy() else {
@@ -7253,6 +7260,28 @@ impl HostV1 for CoreHost {
         return self.travel(player, to, some(Fare.Points(points)))
     }
 
+    fn player_reconfigure(mut self, ctx: CtxToken, player: AbiHandle, task: AbiHandle) -> i32 {
+        if self.has_capability(ctx, CAP_MODDED_CLIENTS) == 0 { return STATUS_MISSING_CAPABILITY }
+        let p = match self.local_player(player, require_entity: true) { ok(v) => v, err(e) => return e }
+        if p.departing { return STATUS_STALE_HANDLE }
+        if p.waiting_for_respawn or p.reconfiguring { return STATUS_WRONG_PHASE }
+        let refusal = p.configurable
+        let s = unsafe { state_at(self.state) }
+        let status = if let b = s.value.bindings {
+            let blocked = if let e = b.event { not e.mutable or e.event == EVENT_PLAYER_TRANSFER or e.event == EVENT_PLAYER_KICK } else { false }
+            if blocked or b.net.observe {
+                STATUS_DENIED
+            } else if let owner = b.hooks.value.task_owner(task) {
+                if owner == b.plugin { STATUS_OK } else { STATUS_DENIED }
+            } else { STATUS_BAD_HANDLE }
+        } else { STATUS_WRONG_PHASE }
+        let epoch = s.value.reload_epoch
+        unsafe { _ = s.into_ptr() }
+        if status != STATUS_OK { return status }
+        if refusal != STATUS_OK { return refusal }
+        return self.queue_player(PlayerChange.Reconfigure(player.raw, task, epoch), 0)
+    }
+
     // Queued as the other player changes are: once the call's done, `player_transfer` fires as it
     // does for `/transfer`, and a cancel drops the send (D2336). A `player_transfer` handler's ask
     // is refused, so no handler starts another.
@@ -8539,6 +8568,12 @@ impl HostV1 for CoreHost {
             if let err(_) = tag.write_any(mut out) { return STATUS_INTERNAL }
         }
         return if out.len() > MAX_PAYLOAD { STATUS_BUDGET_EXCEEDED } else { STATUS_OK }
+    }
+
+    fn entity_nbt_remove(mut self, ctx: CtxToken, entity: AbiHandle, name: String) -> i32 {
+        if name.is_empty() or name.len() > 65535 { return STATUS_BAD_ARGUMENT }
+        if name == "id" or name == "UUID" or name == "Pos" { return STATUS_DENIED }
+        return self.queue_entity(entity, EntityAction.RemoveNbt(name.copy()), true, name.len())
     }
 
     fn entity_nbt_merge(mut self, ctx: CtxToken, entity: AbiHandle, nbt: List<u8>) -> i32 {

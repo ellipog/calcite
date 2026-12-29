@@ -83,6 +83,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `message` | `text` | はい | 退出メッセージ。省略すると送信しません。 省略できます。 |
+| `cause` | [`enum:QuitCause`](types.md#quitcause) | いいえ | このセッションが終了した理由。1.99 以降。 |
 
 ## player_kick
 

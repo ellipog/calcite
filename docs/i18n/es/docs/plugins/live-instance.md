@@ -413,8 +413,8 @@ Una pila es el ID de ejecución de su objeto como `u32` little-endian, la cantid
 | `live_container_side`, `live_container_may` | Las ranuras a las que llega un lado, y si una pila puede entrar o salir. |
 | `live_storage_read`, `live_storage_move` | El almacenamiento de recursos de otro plugin a través de un lado, como lo lee `Storage<T>` de la Transfer API de Fabric: vistas de objetos, fluidos o energía, y poner o sacar hasta una cantidad, o solo averiguar cuánto se movería. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | Una pila tal como la escriben los paquetes, leída de un paquete o leída del JSON de una receta. |
-| `live_item`, `live_item_info`, `live_burn_time` | Los componentes predeterminados de un objeto, el bloque que coloca, el resto de fabricación, su aptitud para contenedores y cuánto arde. |
-| `live_fluid_info` | Los metadatos de un fluido como `calcite.fluids.FluidInfo`: su clave de traducción, bloque, cubo, propiedades de flujo, física y distancia de caída. |
+| `live_item`, `live_item_info`, `live_burn_time` | Los componentes predeterminados de un objeto, el bloque que coloca y si cabe en objetos contenedores, y cuánto arde. |
+| `live_fluid_info` | Cómo es un fluido en un mundo, como `calcite.fluids.FluidInfo`: su clave de traducción, bloque, cubo, flujo y física. |
 | `live_craft` | Lo que da una cuadrícula de fabricación. |
 | `live_craft_preview` | Con las pilas live ordenadas por filas, `calcite.crafting.preview(ctx, world, width, height, grid)` devuelve `recipe`, `result`, la cuadrícula `matrix` tras una fabricación y `overflow` con los objetos que no caben en sus casillas, cada uno con su `slot`. No mueve objetos ni activa eventos de jugador. Es una fabricación en la cuadrícula de un jugador o en una mesa de trabajo: un fabricador expulsa todo lo que devuelve una receta y nunca fabrica una receta marcada con `player_only`. |
 | `live_act`, `live_dispense` | Usan una pila como lo haría un jugador, sin jugador, o como lo haría un dispensador. |
@@ -490,6 +490,8 @@ Ambas cosas necesitan `modded_clients`. Sale cuando termina la llamada. Si la ll
 | `live_scores`, `live_score_set`, `live_objective_add` | Objetivos del marcador. |
 | `live_text_resolve` | Rellena las puntuaciones, los selectores y el NBT de un texto. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | El lugar y la escala de un mapa, y las marcas del plugin en él. |
+
+Desde la API 1.97, con `live_particles` una vibración puede seguir a una entidad en movimiento. Usa `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` con su UUID en `destination` y un entero positivo en `arrival_in_ticks`. Va a los pies del destino. Con `y_offset` en `destination` puedes dar una altura desde los pies, como 1.62 para los ojos de un jugador de pie. El destino debe estar en este mundo. Incluso con `far` u `only`, solo pueden verla los jugadores que siguen a la entidad y el propio jugador de destino.
 
 `live_portal_exit` puede tener que cargar chunks, y eso no puede ocurrir durante una llamada. La primera vez da `conflict`, y la misma llamada da la respuesta desde el final de ese tick, durante 100 ticks. Así que guarda lo que querías y vuelve a preguntar en el tick siguiente.
 

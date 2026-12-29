@@ -413,8 +413,8 @@ pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! Ab
 | `live_container_side`、`live_container_may` | 某个侧面能访问的槽位，以及物品堆能否放入或取出。 |
 | `live_storage_read`、`live_storage_move` | 从某个面访问其他插件的资源存储，读取方式与 Fabric 的 Transfer API 的 `Storage<T>` 相同：物品、流体或能量的视图，放入或取出不超过指定数量的资源，或只查明会移动多少。 |
 | `live_stack_encode`、`live_stack_decode`、`live_stack_json` | 按数据包的写法写出物品堆，从数据包读取，或从配方的 JSON 读取。 |
-| `live_item`、`live_item_info`、`live_burn_time` | 物品的默认组件、放置的方块、合成残留物、能否放入容器，以及它能燃烧多久。 |
-| `live_fluid_info` | 流体的元数据，类型为 `calcite.fluids.FluidInfo`：其翻译键、方块、桶、流动属性、物理行为和坠落距离。 |
+| `live_item`、`live_item_info`、`live_burn_time` | 物品的默认组件，它放置的方块和能否放入容器物品，以及它能燃烧多久。 |
+| `live_fluid_info` | 流体在某个世界中的特性，类型为 `calcite.fluids.FluidInfo`：翻译键、方块、桶、流动方式和物理行为。 |
 | `live_craft` | 合成格会产出什么。 |
 | `live_craft_preview` | 向 `calcite.crafting.preview(ctx, world, width, height, grid)` 传入按行排列的 live 物品堆，可获取 `recipe`、`result`、合成一次后的 `matrix` 和放不回原格的 `overflow`（每项带有其 `slot`）。不会移动物品或触发玩家事件。它模拟的是在玩家合成栏或工作台中的合成：合成器会弹出配方返还的所有物品，也从不制作标记为 `player_only` 的配方。 |
 | `live_act`、`live_dispense` | 在没有玩家的情况下像玩家一样使用物品堆，或像发射器一样使用。 |
@@ -490,6 +490,8 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 | `live_scores`、`live_score_set`、`live_objective_add` | 记分板目标。 |
 | `live_text_resolve` | 填入文本中的分数、选择器和 NBT。 |
 | `live_map`、`live_map_mark`、`live_map_unmark`、`live_map_mark_data` | 地图的位置和比例，以及插件在上面的标记。 |
+
+从 API 1.97 起，使用 `live_particles` 可以让振动粒子跟随移动的实体。将 `destination` 设为 `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}`，代入实体的 UUID，并将 `arrival_in_ticks` 设为正整数。粒子默认飞向目标的脚底。可在 `destination` 中用 `y_offset` 指定从脚底算起的高度，例如站立玩家的眼睛高度为 1.62。目标必须位于当前世界。即使设置了 `far` 或 `only`，也只有正在跟踪目标的玩家和作为目标的玩家本人能看到粒子。
 
 `live_portal_exit` 可能需要加载区块，而这不能在调用期间进行。第一次会返回 `conflict`，从该刻结束起的 100 刻内，同样的调用会给出答案。因此请记住该请求，在下一刻再次查询。
 

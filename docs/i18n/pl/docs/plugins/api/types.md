@@ -1102,20 +1102,24 @@ Stan najazdu, w którym bierze udział najeźdźca.
 | `loss` | 3 | Wygrali najeźdźcy. |
 | `stopped` | 4 | Przerwany. |
 
+### QuitCause
+
+Dlaczego gracz opuścił serwer.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `disconnected` | 0 | Druga strona zamknęła połączenie lub dokładna przyczyna jest nieznana. |
+| `kicked` | 1 | Sesję zakończyło wyrzucenie gracza, blokada lub usunięcie z listy dozwolonych graczy. |
+| `timed_out` | 2 | Upłynął czas oczekiwania na odczyt lub odpowiedź na pakiet podtrzymujący połączenie. |
+| `fault` | 3 | Nie udało się odczytać, przetworzyć lub zakodować pakietu. |
+| `server` | 4 | Serwer zakończył sesję z innego powodu, na przykład zbyt wielu wiadomości. |
+| `transferred` | 5 | Brama zwolniła gracza, by mógł przejść na inny serwer. |
+| `replaced` | 6 | To samo konto zalogowało się ponownie, tutaj lub na innym serwerze sieci. |
+| `idle` | 7 | Gracz był nieaktywny dłużej, niż pozwala serwer. |
+
 ## Układy rekordów {#layouts}
 
 Układy określają rekordy o stałej strukturze w formacie little-endian, identyczne w C, Calx i WASM. Przesunięcia i rozmiary są podane w bajtach.
-
-### ItemInfo
-
-Metadane przedmiotu, których nie zawierają jego domyślne komponenty: co stawia, co pozostawia i czy mieści się w przedmiotach-kontenerach. Rozmiar 24 B, wyrównanie do 8.
-
-| Pole | Typ | Przesunięcie | Znaczenie |
-| --- | --- | --- | --- |
-| `block` | `u64` | 0 | Uchwyt `registry_entry` stawianego bloku albo 0, gdy go brak. |
-| `crafting_remainder` | `u64` | 8 | Uchwyt `registry_entry` przedmiotu pozostawianego przy wytwarzaniu, warzeniu lub jako paliwo albo 0, gdy go brak. |
-| `can_fit_inside_container` | `u32` | 16 | 1, gdy można go włożyć do przedmiotu-kontenera, takiego jak skrzynka shulkera, w przeciwnym razie 0. |
-| `reserved` | `u32` | 20 | Zero. |
 
 ### Uuid
 

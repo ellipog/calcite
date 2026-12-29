@@ -428,7 +428,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Världen. |
-| `particle` | `bytes` | Partikeln som ett binärt NBT-compound utan namn: dess `type` och val, så som `/particle` läser dem. |
+| `particle` | `bytes` | Partikeln som ett binärt NBT-compound utan namn: dess `type` och val, så som `/particle` läser dem. Från API 1.97 kan `destination` för en vibration också vara en entitet. En äldre server nekar det med `bad_argument`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Mittpunkten. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | Spridningen längs varje axel. |
 | `speed` | `f32` | Deras hastighet. |
@@ -2674,11 +2674,11 @@ Resultat: `bytes`. Receptets ID i UTF-8, resultatstacken och en stack per urspru
 
 ## live_item_info
 
-Läser ett föremåls blockplacering, hantverksrest och behållarduglighet, både för vanilla- och plugin-föremål. `block` är blocket det placerar, eller inget; `crafting_remainder` är föremålet det lämnar kvar i hantverk, bryggning eller som bränsle, eller inget; och `can_fit_inside_container` säger om det får läggas i ett behållarföremål som en shulker-låda, `Item.canFitInsideContainerItems`. För ett plugin-föremål gäller dess definitionsnyckel `can_fit_inside_container` när den är satt, annars false när dess block är en shulker-låda och true annars. Ger `bad_argument` för luft, `not_found` för ett okänt eller tillbakadraget föremål och `unsupported` medan föremålskoderna eller världsfakta inte är redo.
+Läser det som ett föremåls standardkomponenter inte säger, både för vanilla och plugins: blocket det placerar och om det kan ligga i behållarföremål. En shulkerlåda kan inte det, och inte heller ett pluginföremål vars definition säger det med `can_fit_inside_container` eller vars block har en shulkerlåda som `template`. `item_crafting_remainder` ger det som lämnas kvar vid tillverkning. Ger `bad_argument` för luft, `not_found` för ett okänt eller tillbakadraget föremål och `unsupported` medan servern inte är redo.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 483 | 1.96 | live | `live` | `live` | versionstålig |
+| 485 | 1.101 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
@@ -2688,22 +2688,23 @@ int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr,
 | --- | --- | --- |
 | `item` | `u32` | Föremålets körtids-ID. |
 
-Resultat: [`layout:ItemInfo`](types.md#iteminfo). Vad det placerar, lämnar kvar och ryms i.
+Resultat: `bytes`. En namnlös binär NBT-compound: `block` (Long), `registry_entry`-handtaget för blocket det placerar, utelämnat när det inte placerar något, och `can_fit_inside_container` (Byte, 0 eller 1), om det kan ligga i en shulkerlåda eller ett knyte. Senare versioner kan lägga till nycklar.
 
 ## live_fluid_info
 
-Läser metadata för en vätska, för vaniljens vatten eller lava (flödande tillstånd delar samma post) eller en plugins vätska. Vaniljens vatten rapporterar tick_rate 5, spread 7, slope_distance 4 och source_conversion true; lava rapporterar 30, 3, 2 och false. En plugin-vätska rapporterar värdena från sin definition och lösta standardvärden. Ett tomt eller okänt vätske-ID (`minecraft:empty` är 0) ger `not_found`, och `unsupported` medan servern inte är redo.
+Läser hur en vätska är: vatten, lava eller en plugins vätska. Med `world` är det så som vätskan rinner i den världen. Lava är snabbare och rinner längre där dimensionen har snabb lava, som i Nether, och spelregler avgör om två källor med vatten eller lava gör en tredje. Med 0 är det som i Overworld med standardreglerna. En plugins vätska är likadan i alla världar. Ger `bad_argument` för `minecraft:empty`, `not_found` för en okänd eller utgången vätska, `stale_handle` för en värld som inte är inläst och `unsupported` medan servern inte är redo.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 484 | 1.96 | live | `live` | `live` | versionstålig |
+| 486 | 1.102 | live | `live` | `live` | versionstålig |
 
 ```c
-int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen den rinner i, eller 0 för standardvärdena. Kan vara nollhandtaget. |
 | `fluid` | `u32` | Vätskans runtime-ID. |
 
-Resultat: `bytes`. En namnlös binär NBT-compound: `translation_key` (String); valfria `block` och `bucket`, `registry_entry`-handtagen för dess block och hinkobjekt som Long, utelämnade när den saknar dem; `tick_rate`, `spread` och `slope_distance` (Int); `source_conversion` (Byte, 0 eller 1); `physics` (String: `none`, `water` eller `lava`); och `fall_distance` (Float, andelen av ett fall som återstår efter varje rörelse).
+Resultat: `bytes`. En namnlös binär sammansatt NBT-tagg: `translation_key` (String), nyckeln som klienten översätter till namnet; `block` och `bucket` (Long), `registry_entry`-handtagen för dess block och hink, utelämnade när den saknar dem; `tick_rate` (Int), tickarna mellan dess steg; `spread` (Int), hur många block den rinner på plan mark; `slope_distance` (Int), hur långt den letar efter en väg ner; `source_conversion` (Byte, 0 eller 1), om två källor gör en tredje; `physics` (String), `none`, `water` eller `lava`; och `fall_distance` (Float), andelen av ett fall som är kvar efter varje rörelse i den. Senare versioner kan lägga till nycklar och sorters `physics`.

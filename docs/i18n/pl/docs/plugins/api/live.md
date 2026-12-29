@@ -428,7 +428,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 | Parametr | Typ | Opis |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Świat. |
-| `particle` | `bytes` | Cząsteczka w postaci złożonego znacznika NBT bez nazwy w formacie binarnym. Zawiera `type` i opcje w formacie odczytywanym przez `/particle`. |
+| `particle` | `bytes` | Cząsteczka w postaci złożonego znacznika NBT bez nazwy w formacie binarnym. Zawiera `type` i opcje w formacie odczytywanym przez `/particle`. Od wersji API 1.97 `destination` wibracji może być też bytem. Starszy serwer odrzuca to, zwracając `bad_argument`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Środek. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | Rozrzut wzdłuż każdej osi. |
 | `speed` | `f32` | Prędkość cząsteczek. |
@@ -2674,11 +2674,11 @@ Wynik: `bytes`. Identyfikator receptury w UTF-8, stos wynikowy i po jednym stosi
 
 ## live_item_info
 
-Czyta blok stawiany przez przedmiot, pozostałość po wytwarzaniu i możliwość umieszczenia go w przedmiocie-kontenerze, zarówno dla przedmiotów waniliowych, jak i wtyczkowych. `block` to stawiany blok albo brak; `crafting_remainder` to przedmiot pozostawiany przy wytwarzaniu, warzeniu lub jako paliwo albo brak; a `can_fit_inside_container` mówi, czy można go włożyć do przedmiotu-kontenera, takiego jak skrzynka shulkera, `Item.canFitInsideContainerItems`. Dla przedmiotu wtyczki obowiązuje jego klucz definicji `can_fit_inside_container`, jeśli go ustawiono, inaczej false, gdy jego blok jest skrzynką shulkera, i true w pozostałych przypadkach. Zwraca `bad_argument` dla powietrza, `not_found` dla nieznanego lub wycofanego przedmiotu i `unsupported`, dopóki kodeki przedmiotów lub dane świata nie są gotowe.
+Czyta to, czego nie mówią domyślne komponenty przedmiotu, zarówno z gry, jak i z wtyczek: blok, który stawia, i to, czy mieści się w przedmiotach-kontenerach. Skrzynka shulkera się nie mieści, podobnie jak przedmiot wtyczki, którego definicja mówi to przez `can_fit_inside_container` albo którego blok ma skrzynkę shulkera jako `template`. To, co zostaje po wytwarzaniu, podaje `item_crafting_remainder`. Zwraca `bad_argument` dla powietrza, `not_found` dla nieznanego lub wycofanego przedmiotu i `unsupported`, dopóki serwer nie jest gotowy.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 483 | 1.96 | live | `live` | `live` | odporne na zmiany wersji |
+| 485 | 1.101 | live | `live` | `live` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
@@ -2688,22 +2688,23 @@ int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr,
 | --- | --- | --- |
 | `item` | `u32` | ID przedmiotu nadane w czasie działania serwera. |
 
-Wynik: [`layout:ItemInfo`](types.md#iteminfo). Co stawia, co pozostawia i w czym się mieści.
+Wynik: `bytes`. Bezimienny binarny compound NBT: `block` (Long), uchwyt `registry_entry` bloku, który stawia, nieobecny, gdy żadnego nie stawia, oraz `can_fit_inside_container` (Byte, 0 lub 1), czy mieści się w skrzynce shulkera albo sakwie. Późniejsze wersje mogą dodać klucze.
 
 ## live_fluid_info
 
-Odczytuje metadane płynu: dla waniliowej wody lub lawy (stany płynące dzielą ten sam wpis) albo płynu wtyczki. Waniliowa woda zwraca tick_rate 5, spread 7, slope_distance 4 i source_conversion true; lawa 30, 3, 2 i false. Płyn wtyczki zwraca wartości ze swojej definicji i rozwiązane wartości domyślne. Pusty lub nieznany identyfikator płynu (`minecraft:empty` to 0) daje `not_found`, a `unsupported`, dopóki serwer nie jest gotowy.
+Odczytuje, jaki jest płyn: woda, lawa albo płyn wtyczki. Z `world` podaje, jak płyn zachowuje się w tym świecie. Lawa jest szybsza i płynie dalej tam, gdzie wymiar ma szybką lawę, jak w Netherze, a zasady gry określają, czy dwa źródła wody lub lawy tworzą trzecie. Z 0 podaje wartości jak w Overworldzie przy domyślnych zasadach. Płyn wtyczki jest taki sam w każdym świecie. Zwraca `bad_argument` dla `minecraft:empty`, `not_found` dla nieznanego lub wycofanego płynu, `stale_handle` dla świata, który nie jest wczytany, i `unsupported`, dopóki serwer nie jest gotowy.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 484 | 1.96 | live | `live` | `live` | odporne na zmiany wersji |
+| 486 | 1.102 | live | `live` | `live` | odporne na zmiany wersji |
 
 ```c
-int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat, w którym płynie, lub 0 dla wartości domyślnych. Może to być uchwyt null. |
 | `fluid` | `u32` | Identyfikator wykonawczy płynu. |
 
-Wynik: `bytes`. Bez nazwy złożenie binarne NBT: `translation_key` (String); opcjonalne `block` i `bucket`, uchwyty `registry_entry` jego bloku i przedmiotu wiadra jako Long, pominięte, gdy ich nie ma; `tick_rate`, `spread` i `slope_distance` (Int); `source_conversion` (Byte, 0 lub 1); `physics` (String: `none`, `water` lub `lava`); oraz `fall_distance` (Float, część upadku pozostała po każdym ruchu).
+Wynik: `bytes`. Bezimienny binarny znacznik złożony NBT: `translation_key` (String), klucz, który klient tłumaczy na nazwę; `block` i `bucket` (Long), uchwyty `registry_entry` jego bloku i wiadra, pominięte, gdy ich nie ma; `tick_rate` (Int), liczba ticków między krokami; `spread` (Int), ile bloków płynie po płaskim podłożu; `slope_distance` (Int), jak daleko szuka drogi w dół; `source_conversion` (Byte, 0 lub 1), czy dwa źródła tworzą trzecie; `physics` (String), `none`, `water` lub `lava`; oraz `fall_distance` (Float), część drogi spadania pozostała po każdym ruchu w płynie. Późniejsze wersje mogą dodać klucze i rodzaje `physics`.

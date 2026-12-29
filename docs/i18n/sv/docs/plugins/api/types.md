@@ -1102,20 +1102,24 @@ Hur det står till med en angripares räd.
 | `loss` | 3 | Angriparna vann. |
 | `stopped` | 4 | Avbruten. |
 
+### QuitCause
+
+Varför en spelare lämnade servern.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `disconnected` | 0 | Den andra änden stängde anslutningen eller den exakta orsaken är okänd. |
+| `kicked` | 1 | Spelaren blev utsparkad, avstängd eller borttagen från listan över tillåtna spelare. |
+| `timed_out` | 2 | Tidsgränsen för läsning eller svar på ett keep-alive-meddelande gick ut. |
+| `fault` | 3 | Det gick inte att läsa, hantera eller koda ett paket. |
+| `server` | 4 | Servern avslutade sessionen av något annat skäl, till exempel för många meddelanden. |
+| `transferred` | 5 | Porten släppte vidare spelaren till en annan server. |
+| `replaced` | 6 | Samma konto loggade in igen, här eller på en annan server i nätverket. |
+| `idle` | 7 | Spelaren var inaktiv längre än servern tillåter. |
+
 ## Layouter {#layouts}
 
 Layouter är fasta little-endian-poster, likadana i C, Calx och WASM. Förskjutningar och storlekar anges i byte.
-
-### ItemInfo
-
-Ett föremåls metadata som dess standardkomponenter inte bär: vad det placerar, vad det lämnar kvar och om det ryms i behållarföremål. 24 byte, justerat till 8.
-
-| Fält | Typ | Förskjutning | Betydelse |
-| --- | --- | --- | --- |
-| `block` | `u64` | 0 | `registry_entry`-handtaget för blocket det placerar, eller 0 för inget. |
-| `crafting_remainder` | `u64` | 8 | `registry_entry`-handtaget för föremålet det lämnar kvar i hantverk, bryggning eller som bränsle, eller 0 för inget. |
-| `can_fit_inside_container` | `u32` | 16 | 1 om det får läggas i ett behållarföremål som en shulker-låda, annars 0. |
-| `reserved` | `u32` | 20 | Noll. |
 
 ### Uuid
 

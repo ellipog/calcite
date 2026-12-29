@@ -1102,20 +1102,24 @@ Hvordan det står til med raidet til en angriper.
 | `loss` | 3 | Angriperne vant. |
 | `stopped` | 4 | Avlyst. |
 
+### QuitCause
+
+Hvorfor en spiller forlot serveren.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `disconnected` | 0 | Den andre enden lukket forbindelsen, eller den nøyaktige årsaken er ukjent. |
+| `kicked` | 1 | Spilleren ble kastet ut, utestengt eller fjernet fra listen over tillatte spillere. |
+| `timed_out` | 2 | Fristen for lesing eller svar på en keep-alive-melding gikk ut. |
+| `fault` | 3 | Lesing, behandling eller koding av en pakke mislyktes. |
+| `server` | 4 | Serveren avsluttet økten av en annen grunn, for eksempel for mange meldinger. |
+| `transferred` | 5 | Porten slapp spilleren videre til en annen server. |
+| `replaced` | 6 | Den samme kontoen logget inn igjen, her eller på en annen server i nettverket. |
+| `idle` | 7 | Spilleren var inaktiv lenger enn serveren tillater. |
+
 ## Minneoppsett {#layouts}
 
 Minneoppsettene bruker faste poster i little-endian-format, likt i C, Calx og WASM. Forskyvninger og størrelser angis i byte.
-
-### ItemInfo
-
-Et objekts metadata som standardkomponentene ikke bærer: hva det plasserer, hva det etterlater og om det passer i beholderobjekter. 24 byte, justert til 8 byte.
-
-| Felt | Type | Forskyvning | Betydning |
-| --- | --- | --- | --- |
-| `block` | `u64` | 0 | `registry_entry`-håndtaket til blokken det plasserer, eller 0 for ingen. |
-| `crafting_remainder` | `u64` | 8 | `registry_entry`-håndtaket til objektet det etterlater i håndverk, brygging eller som drivstoff, eller 0 for ingen. |
-| `can_fit_inside_container` | `u32` | 16 | 1 om det kan legges i en beholderobjekt som en shulker-boks, ellers 0. |
-| `reserved` | `u32` | 20 | Null. |
 
 ### Uuid
 

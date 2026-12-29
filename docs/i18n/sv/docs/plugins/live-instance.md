@@ -413,8 +413,8 @@ En stack är dess föremåls körnings-id som en little-endian `u32`, antalet so
 | `live_container_side`, `live_container_may` | Platserna som en sida når, och om en stack får gå in eller ut. |
 | `live_storage_read`, `live_storage_move` | En annan plugins resurslager genom en sida, så som `Storage<T>` i Fabrics Transfer API läser det: vyer av föremål, vätskor eller energi, och att lägga in eller ta ut upp till en mängd, eller bara ta reda på hur mycket som skulle flyttas. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | En stack som paket skriver den, läst från ett paket, eller läst från ett recepts JSON. |
-| `live_item`, `live_item_info`, `live_burn_time` | Ett föremåls standardkomponenter, blockplacering, hantverksrest, behållarduglighet och hur länge det brinner. |
-| `live_fluid_info` | Metadata för en vätska som `calcite.fluids.FluidInfo`: dess översättningsnyckel, block, hink, flödesegenskaper, fysik och fallhöjd. |
+| `live_item`, `live_item_info`, `live_burn_time` | Ett föremåls standardkomponenter, blocket det placerar och om det kan ligga i behållarföremål, och hur länge det brinner. |
+| `live_fluid_info` | Hur en vätska är i en värld, som `calcite.fluids.FluidInfo`: dess översättningsnyckel, block, hink, flöde och fysik. |
 | `live_craft` | Vad ett tillverkningsrutnät ger. |
 | `live_craft_preview` | Skicka livestackarna rad för rad till `calcite.crafting.preview(ctx, world, width, height, grid)`. Du får `recipe`, `result`, rutnätet `matrix` efter en tillverkning och `overflow` för föremål som inte fick plats, vart och ett med sin `slot`. Inga föremål flyttas och inga spelarhändelser utlöses. Det är en tillverkning i en spelares rutnät eller i ett arbetsbord: en tillverkare matar ut allt som ett recept ger tillbaka och gör aldrig ett recept som är märkt `player_only`. |
 | `live_act`, `live_dispense` | Använder en stack som en spelare skulle, utan en spelare, eller som en dispenser skulle. |
@@ -490,6 +490,8 @@ Båda kräver `modded_clients`. Den går ut när anropet är slut. Om anropet ta
 | `live_scores`, `live_score_set`, `live_objective_add` | Mål på resultattavlan. |
 | `live_text_resolve` | Fyller i poängen, väljarna och NBT i en text. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | En kartas plats och skala, och pluginens märken på den. |
+
+Från och med API 1.97 kan en vibration från `live_particles` följa en entitet i rörelse. Ange `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` med dess UUID i `destination` och ett positivt heltal i `arrival_in_ticks`. Den går till fötterna. Ange `y_offset` i `destination` för en höjd över dem, till exempel 1.62 för ögonen på en stående spelare. Målet måste vara i den här världen. Även med `far` eller `only` kan bara spelare som spårar entiteten och målspelaren själv se partikeln.
 
 `live_portal_exit` kan behöva ladda chunkar, vilket inte kan ske under ett anrop. Första gången ger den `conflict`, och samma anrop ger svaret från slutet av den ticken, i 100 tickar. Behåll därför önskemålet och fråga igen nästa tick.
 

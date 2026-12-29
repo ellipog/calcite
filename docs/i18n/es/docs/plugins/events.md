@@ -241,7 +241,7 @@ Un tick dispara como mucho 16 eventos `"status_ping"` y 16 `"pre_auth"`, así qu
 | --- | --- | --- |
 | `"player_join"` | no | `player`, `message`*? |
 | `"hot_restart_adopt"` | no | `player`, `how` |
-| `"player_quit"` | no | `player`, `message`*? |
+| `"player_quit"` | no | `player`, `message`*?, `cause` |
 | `"player_kick"` | sí | `player`, `reason`* |
 | `"player_transfer"` | sí | `player`, `host`*, `port`* |
 | `"player_move"` | sí | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
@@ -275,6 +275,10 @@ Cada manejador de `"player_join"`, `"player_kick"`, `"player_quit"`, `"player_tr
 `"player_kick"` se dispara antes de la desconexión, una vez por cada jugador conectado al que se dirige `/kick`. También se dispara antes de que un plugin desconecte a un jugador con `player_kick`. Si se cancela el evento, el jugador sigue conectado. El comando lo excluye de su resultado o, si un plugin puso la expulsión en cola, se descarta esa solicitud. El `reason` modificado aparece tanto en la pantalla de desconexión como en la respuesta del comando. Los bloqueos, los errores de protocolo, las desconexiones de la API de administración y las pérdidas de conexión no disparan este evento.
 
 `"player_quit"` se dispara cuando un jugador se va. Los cambios que un manejador haga en ese jugador, por ejemplo en su inventario o su salud, pueden guardarse o no, así que no cuentes con ellos. Guarda lo que deba conservarse en los datos propios del plugin.
+
+Desde 1.99, el campo de solo lectura `cause` contiene un `QuitCause`. Léelo con `let cause: u32? = e.get("cause")`. Si el otro extremo cierra la conexión o se desconoce la causa, el valor es `disconnected`. Una expulsión o un bloqueo da `kicked`, un plazo vencido `timed_out`, un fallo de paquete `fault` y otra decisión del servidor `server`. Solo se indica `transferred` cuando la pasarela libera al jugador. Solicitar un traslado, cancelar una expulsión o iniciar una reconfiguración no provoca por sí solo una salida. Cambiar u omitir `message` deja intacto `cause`.
+
+Un jugador inactivo durante demasiado tiempo da `idle`, y uno cuya cuenta volvió a iniciar sesión da `replaced`. El `connection_disconnect` de un plugin cuenta como expulsión. Después de `/transfer` o `player_transfer` es el cliente quien cierra la conexión, así que el valor es `disconnected`. En un servidor anterior, `e.get` da `none`. Puede haber más causas en versiones posteriores: trata como `server` las que no conozcas.
 
 `"player_transfer"` se dispara antes de que `/transfer` o una llamada `player_transfer` de un plugin envíe a un jugador a otro servidor. Cancelarlo deja al jugador aquí, y `/transfer` no lo cuenta. Un manejador puede cambiar `host` y `port`; un host vacío, o un puerto fuera de 1 a 65535, mantiene el anterior. Las transferencias propias de un reinicio en caliente no lo disparan.
 

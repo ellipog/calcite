@@ -1102,20 +1102,24 @@ Wie es um den Überfall eines Angreifers steht.
 | `loss` | 3 | Die Angreifer haben gewonnen. |
 | `stopped` | 4 | Abgebrochen. |
 
+### QuitCause
+
+Warum ein Spieler den Server verlassen hat.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `disconnected` | 0 | Die Gegenseite hat die Verbindung geschlossen oder der genaue Grund ist unbekannt. |
+| `kicked` | 1 | Ein Rauswurf, eine Sperre oder der Entzug der Zugangsberechtigung beendete die Sitzung. |
+| `timed_out` | 2 | Die Frist für das Lesen oder die Antwort auf ein Keep-alive lief ab. |
+| `fault` | 3 | Das Lesen, Verarbeiten oder Kodieren eines Pakets ist fehlgeschlagen. |
+| `server` | 4 | Der Server beendete die Sitzung aus einem anderen Grund, etwa wegen zu vieler Nachrichten. |
+| `transferred` | 5 | Das Gateway gab den Spieler für den Wechsel auf einen anderen Server frei. |
+| `replaced` | 6 | Dasselbe Konto hat sich erneut angemeldet, hier oder auf einem anderen Server des Netzwerks. |
+| `idle` | 7 | Der Spieler war länger inaktiv, als der Server erlaubt. |
+
 ## Layouts {#layouts}
 
 Layouts sind feste Datensätze in Little-Endian-Reihenfolge, die in C, Calx und WASM identisch sind. Offsets und Größen sind in Byte angegeben.
-
-### ItemInfo
-
-Die Metadaten eines Gegenstands, die seine Standardkomponenten nicht tragen: was er platziert, was er übrig lässt und ob er in Behältergegenstände passt. 24 Byte, ausgerichtet auf 8.
-
-| Feld | Typ | Offset | Bedeutung |
-| --- | --- | --- | --- |
-| `block` | `u64` | 0 | Das `registry_entry`-Handle des Blocks, den er platziert, oder 0 für keinen. |
-| `crafting_remainder` | `u64` | 8 | Das `registry_entry`-Handle des Gegenstands, der beim Handwerken, Brauen oder als Brennstoff übrig bleibt, oder 0 für keinen. |
-| `can_fit_inside_container` | `u32` | 16 | 1, wenn er in einen Behältergegenstand wie eine Shulker-Kiste gelegt werden darf, sonst 0. |
-| `reserved` | `u32` | 20 | Null. |
 
 ### Uuid
 

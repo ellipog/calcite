@@ -413,8 +413,8 @@ En stabel er itemets runtime-ID som en `u32` i little-endian, antallet som en `i
 | `live_container_side`, `live_container_may` | Plassene en side når, og om en stabel kan inn eller ut. |
 | `live_storage_read`, `live_storage_move` | Ressurslageret til en annen plugin gjennom en side, slik `Storage<T>` i Fabrics Transfer API leser det: visninger av gjenstander, væsker eller energi, og å legge inn eller ta ut opptil en mengde, eller bare finne ut hvor mye som ville blitt flyttet. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | En stabel slik pakker skriver den, lest fra en pakke eller lest fra JSON-en til en oppskrift. |
-| `live_item`, `live_item_info`, `live_burn_time` | Standardkomponentene til et item, blokkplasseringen, håndverksresten, beholderdyktigheten og hvor lenge det brenner. |
-| `live_fluid_info` | Metadata for en væske som `calcite.fluids.FluidInfo`: oversettelsesnøkkel, blokk, bøtte, flytegenskaper, fysikk og fallavstand. |
+| `live_item`, `live_item_info`, `live_burn_time` | Standardkomponentene til en gjenstand, blokken den plasserer og om den kan ligge i beholdergjenstander, og hvor lenge den brenner. |
+| `live_fluid_info` | Hvordan en væske er i en verden, som `calcite.fluids.FluidInfo`: oversettelsesnøkkel, blokk, bøtte, flyt og fysikk. |
 | `live_craft` | Hva et crafting-rutenett gir. |
 | `live_craft_preview` | Send live-stablene rad for rad til `calcite.crafting.preview(ctx, world, width, height, grid)`. Du får `recipe`, `result`, rutenettet `matrix` etter én crafting og `overflow` for det som ikke fikk plass, hver med sin `slot`. Kallet flytter ingen items og utløser ingen spillerhendelser. Det er en crafting i rutenettet til en spiller eller i et arbeidsbord: en crafter spytter ut alt en oppskrift gir tilbake, og lager aldri en oppskrift som er merket `player_only`. |
 | `live_act`, `live_dispense` | Bruker en stabel slik en spiller ville gjort, uten en spiller, eller slik en dispenser ville gjort. |
@@ -490,6 +490,8 @@ Begge deler krever `modded_clients`. Den sendes når kallet er ferdig. Fjerner k
 | `live_scores`, `live_score_set`, `live_objective_add` | Mål på resultattavlen. |
 | `live_text_resolve` | Fyller inn poeng, selektorer og NBT i en tekst. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | Stedet og målestokken til et kart, og pluginens merker på det. |
+
+Fra og med API 1.97 kan en vibrasjon fra `live_particles` følge en enhet i bevegelse. Bruk `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` med enhetens UUID i `destination` og et positivt heltall i `arrival_in_ticks`. Den går til føttene. Sett `y_offset` i `destination` for å angi en høyde over dem, for eksempel 1.62 for øynene til en stående spiller. Målet må være i denne verdenen. Også med `far` eller `only` kan bare spillere som sporer enheten og målspilleren selv se partikkelen.
 
 `live_portal_exit` må kanskje laste chunker, og det kan ikke skje under et kall. Første gang gir den `conflict`, og det samme kallet gir svaret fra slutten av den ticken og i 100 tick. Husk derfor ønsket, og spør igjen neste tick.
 

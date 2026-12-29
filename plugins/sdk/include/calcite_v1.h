@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 96u
-#define CALCITE_V1_ABI_VERSION 0x10060u
-#define CALCITE_V1_FN_COUNT 485u
+#define CALCITE_V1_ABI_MINOR 102u
+#define CALCITE_V1_ABI_VERSION 0x10066u
+#define CALCITE_V1_FN_COUNT 487u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -714,6 +714,14 @@ extern "C" {
 #define CALCITE_V1_LIVE_RAID_STATUS_VICTORY 2u
 #define CALCITE_V1_LIVE_RAID_STATUS_LOSS 3u
 #define CALCITE_V1_LIVE_RAID_STATUS_STOPPED 4u
+#define CALCITE_V1_QUIT_CAUSE_DISCONNECTED 0u
+#define CALCITE_V1_QUIT_CAUSE_KICKED 1u
+#define CALCITE_V1_QUIT_CAUSE_TIMED_OUT 2u
+#define CALCITE_V1_QUIT_CAUSE_FAULT 3u
+#define CALCITE_V1_QUIT_CAUSE_SERVER 4u
+#define CALCITE_V1_QUIT_CAUSE_TRANSFERRED 5u
+#define CALCITE_V1_QUIT_CAUSE_REPLACED 6u
+#define CALCITE_V1_QUIT_CAUSE_IDLE 7u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -878,21 +886,6 @@ extern "C" {
 #define CALCITE_V1_PROVIDER_FLUID_RULES_OP_SPREAD 1u
 #define CALCITE_V1_PROVIDER_FEATURE 15u
 #define CALCITE_V1_PROVIDER_FEATURE_OP_PLACE 0u
-
-/* An item's metadata that its default components don't carry: what it places, what it leaves
- * behind and whether it fits inside container items.
- */
-typedef struct CalciteV1ItemInfo {
-    uint64_t block;
-    uint64_t crafting_remainder;
-    uint32_t can_fit_inside_container;
-    uint32_t reserved;
-} CalciteV1ItemInfo;
-CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1ItemInfo) == 24, "CalciteV1ItemInfo is 24 bytes");
-CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemInfo, block) == 0, "CalciteV1ItemInfo.block is at 0");
-CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemInfo, crafting_remainder) == 8, "CalciteV1ItemInfo.crafting_remainder is at 8");
-CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemInfo, can_fit_inside_container) == 16, "CalciteV1ItemInfo.can_fit_inside_container is at 16");
-CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemInfo, reserved) == 20, "CalciteV1ItemInfo.reserved is at 20");
 
 /* A UUID as its two halves, as Java's `UUID` holds it. */
 typedef struct CalciteV1Uuid {
@@ -2541,8 +2534,10 @@ typedef struct CalciteHostV1 {
     int32_t (*item_crafting_remainder)(void* host, uint64_t ctx, uint64_t item, uint64_t* out);
     int32_t (*live_craft_preview)(void* host, uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*chunk_entities_loaded)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+    int32_t (*entity_nbt_remove)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+    int32_t (*player_reconfigure)(void* host, uint64_t ctx, uint64_t player, uint64_t task);
     int32_t (*live_item_info)(void* host, uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
-    int32_t (*live_fluid_info)(void* host, uint64_t ctx, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_fluid_info)(void* host, uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3086,8 +3081,9 @@ CALCITE_V1_IMPORT("player_set_op_level") int32_t calcite_v1_player_set_op_level(
 /* Queue removal of your override, restoring the current persistent operator level. (ID 143) */
 CALCITE_V1_IMPORT("player_clear_op_level") int32_t calcite_v1_player_clear_op_level(uint64_t ctx, uint64_t player);
 /* Returns a local player's entity for `entity_snapshot`. Respawning, changing worlds or
- * disconnecting invalidates the handle. The other entity calls take it too, except `entity_remove`
- * and `entity_nbt_merge`, which return `denied` for a player. (ID 144)
+ * disconnecting invalidates the handle. The other entity calls take it too, except
+ * `entity_remove`, `entity_nbt_merge` and `entity_nbt_remove`, which return `denied` for a player.
+ * (ID 144)
  */
 CALCITE_V1_IMPORT("player_entity") int32_t calcite_v1_player_entity(uint64_t ctx, uint64_t player, uint64_t* out);
 /* A player's abilities: whether they may fly and are flying, whether they're invulnerable, and
@@ -4932,23 +4928,35 @@ CALCITE_V1_IMPORT("live_craft_preview") int32_t calcite_v1_live_craft_preview(ui
  * while it stays loaded, so check and search in the same call. (ID 482)
  */
 CALCITE_V1_IMPORT("chunk_entities_loaded") int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
-/* Reads an item's block placement, crafting remainder and container eligibility, for vanilla's
- * items and plugins' alike. `block` is the block it places, or none; `crafting_remainder` is the
- * item it leaves behind in crafting, brewing or as fuel, or none; and `can_fit_inside_container`
- * is whether putting it inside a container item such as a shulker box is allowed,
- * `Item.canFitInsideContainerItems`. A plugin item's container eligibility is its
- * `can_fit_inside_container` definition key where it sets one, else false where its block is a
- * shulker box and true otherwise. Gives `bad_argument` for air, `not_found` for an unknown or
- * retired item, and `unsupported` while the item codecs or world facts aren't ready. (ID 483)
+/* Removes one top-level NBT field when the change runs. A missing field does nothing. Returns
+ * `denied` for a player and for `id`, `UUID` and `Pos`. (ID 483)
+ */
+CALCITE_V1_IMPORT("entity_nbt_remove") int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+/* Requests another configuration for a player in play. Also requires `modded_clients`. At the next
+ * tick barrier the first request for the player wins. Only this plugin's selected task runs after
+ * registry sync. Use `config_task_finish` in its net callback to resume or refuse. Success queues
+ * the request. Returns `conflict` for a busy player, `unsupported` for a translated or gated
+ * client and during a recording, `denied` for another plugin's task, and `wrong_phase` for a
+ * player who is dead or already configuring. (ID 484)
+ */
+CALCITE_V1_IMPORT("player_reconfigure") int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
+/* Reads what an item's default components don't say, for vanilla's items and plugins' alike: the
+ * block it places and whether it goes in container items. A shulker box doesn't, nor does a
+ * plugin's item whose definition says so with `can_fit_inside_container` or whose block has a
+ * shulker box as its `template`. `item_crafting_remainder` gives what it leaves behind in
+ * crafting. Gives `bad_argument` for air, `not_found` for an unknown or retired item, and
+ * `unsupported` while the server isn't ready. (ID 485)
  */
 CALCITE_V1_IMPORT("live_item_info") int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
-/* Reads a fluid's metadata, for vanilla water or lava (its flowing states share its entry) or a
- * plugin's fluid. Vanilla water reports tick_rate 5, spread 7, slope_distance 4 and
- * source_conversion true; lava reports 30, 3, 2 and false. A plugin fluid reports its definition's
- * values and resolved defaults. Gives `not_found` for an empty or unknown fluid ID
- * (`minecraft:empty` is 0), and `unsupported` while the server isn't ready. (ID 484)
+/* Reads what a fluid is like: water, lava or a plugin's. With `world` it's as the fluid flows
+ * there. Lava is faster and goes further where the dimension has fast lava, as the Nether does,
+ * and game rules say whether two sources of water or lava make a third. With 0 it's as in the
+ * overworld with the rules at their defaults. A plugin's fluid is the same in every world. Gives
+ * `bad_argument` for `minecraft:empty`, `not_found` for an unknown or retired fluid,
+ * `stale_handle` for a world that isn't loaded and `unsupported` while the server isn't ready. (ID
+ * 486)
  */
-CALCITE_V1_IMPORT("live_fluid_info") int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+CALCITE_V1_IMPORT("live_fluid_info") int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

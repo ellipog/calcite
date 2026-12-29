@@ -428,7 +428,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | El mundo. |
-| `particle` | `bytes` | La partícula como compuesto NBT binario sin nombre: su `type` y sus opciones, como las lee `/particle`. |
+| `particle` | `bytes` | La partícula como compuesto NBT binario sin nombre: su `type` y sus opciones, como las lee `/particle`. Desde la API 1.97, el `destination` de una vibración también puede ser una entidad. Un servidor anterior lo rechaza con `bad_argument`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | El centro. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | La dispersión a lo largo de cada eje. |
 | `speed` | `f32` | La velocidad de las partículas. |
@@ -2674,11 +2674,11 @@ Resultado: `bytes`. El ID de la receta en UTF-8, la pila resultante y una pila p
 
 ## live_item_info
 
-Lee la colocación de bloque, el resto de fabricación y la aptitud para contenedores de un objeto, tanto de vanilla como de plugins. `block` es el bloque que coloca, o ninguno; `crafting_remainder` es el objeto que deja en fabricación, destilación o como combustible, o ninguno; y `can_fit_inside_container` indica si se permite meterlo en un objeto contenedor como una caja de shulker, `Item.canFitInsideContainerItems`. En un objeto de plugin manda su clave de definición `can_fit_inside_container` si la fija; si no, es falso cuando su bloque es una caja de shulker y verdadero en caso contrario. Da `bad_argument` para el aire, `not_found` para un objeto desconocido o retirado y `unsupported` mientras no estén listos los códecs de objetos o los datos del mundo.
+Lee lo que no dicen los componentes predeterminados de un objeto, sea de vanilla o de un plugin: el bloque que coloca y si cabe en objetos contenedores. Una caja de shulker no cabe, ni un objeto de plugin cuya definición lo indique con `can_fit_inside_container` o cuyo bloque tenga una caja de shulker como `template`. `item_crafting_remainder` da lo que deja al fabricar. Da `bad_argument` para el aire, `not_found` para un objeto desconocido o retirado y `unsupported` mientras el servidor no esté listo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 483 | 1.96 | live | `live` | `live` | independiente de la versión del protocolo |
+| 485 | 1.101 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
@@ -2688,22 +2688,23 @@ int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr,
 | --- | --- | --- |
 | `item` | `u32` | El ID en ejecución del objeto. |
 
-Resultado: [`layout:ItemInfo`](types.md#iteminfo). Qué coloca, qué deja y en qué cabe.
+Resultado: `bytes`. Un compuesto NBT binario sin nombre: `block` (Long), el handle `registry_entry` del bloque que coloca, ausente si no coloca ninguno, y `can_fit_inside_container` (Byte, 0 o 1), si cabe en una caja de shulker o un saco. Versiones posteriores pueden añadir claves.
 
 ## live_fluid_info
 
-Lee los metadatos de un fluido, para el agua o la lava de vanilla (sus estados en movimiento comparten su entrada) o para el fluido de un plugin. El agua de vanilla informa tick_rate 5, spread 7, slope_distance 4 y source_conversion true; la lava informa 30, 3, 2 y false. Un fluido de plugin informa los valores de su definición y los valores predeterminados resueltos. Un ID de fluido vacío o desconocido (`minecraft:empty` es 0) da `not_found`, y `unsupported` mientras el servidor no está listo.
+Lee cómo es un fluido: el agua, la lava o el de un plugin. Con `world`, tal como fluye en ese mundo. La lava va más rápido y llega más lejos donde la dimensión tiene lava rápida, como el Nether, y las reglas del juego dicen si dos fuentes de agua o de lava forman una tercera. Con 0, como en el Overworld con las reglas por defecto. El fluido de un plugin es igual en todos los mundos. Da `bad_argument` para `minecraft:empty`, `not_found` para un fluido desconocido o retirado, `stale_handle` para un mundo que no está cargado y `unsupported` mientras el servidor no está listo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 484 | 1.96 | live | `live` | `live` | independiente de la versión del protocolo |
+| 486 | 1.102 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
-int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo en el que fluye, o 0 para los valores por defecto. Puede ser un identificador nulo. |
 | `fluid` | `u32` | El ID de ejecución del fluido. |
 
-Resultado: `bytes`. Un compuesto NBT binario sin nombre: `translation_key` (String); `block` y `bucket` opcionales, los manejadores `registry_entry` de su bloque y objeto como Long, ausentes cuando no tiene ninguno; `tick_rate`, `spread` y `slope_distance` (Int); `source_conversion` (Byte, 0 o 1); `physics` (String: `none`, `water` o `lava`); y `fall_distance` (Float, la parte de una caída que queda después de cada movimiento).
+Resultado: `bytes`. Un compuesto NBT binario sin nombre: `translation_key` (String), la clave que el cliente traduce para su nombre; `block` y `bucket` (Long), los manejadores `registry_entry` de su bloque y de su cubo, ausentes si no los tiene; `tick_rate` (Int), los ticks entre sus pasos; `spread` (Int), cuántos bloques fluye en terreno llano; `slope_distance` (Int), hasta dónde busca una bajada; `source_conversion` (Byte, 0 o 1), si dos fuentes forman una tercera; `physics` (String), `none`, `water` o `lava`; y `fall_distance` (Float), la parte de una caída que queda después de cada movimiento en él. Las versiones posteriores pueden añadir claves y tipos de `physics`.
