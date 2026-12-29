@@ -739,13 +739,33 @@ int32_t calcite_v1_world_guards_read(uint64_t ctx, uint64_t world, int64_t from,
 
 Ergebnis: `bytes`. Im Little-Endian-Format folgen die `i64`-Gesamtzahl der Bytes und danach bis zu 1 MiB davon ab `from` im Format von `world_guards_set`. Hinter dem Ende folgen keine Daten.
 
+## chunk_entities_loaded
+
+Prüft, ob der Chunk vollständig geladen ist und seine Entitäten bereitstehen. Auch ein pausierter oder leerer Chunk kann bereit sein. Die Abfrage lädt keinen Chunk und stößt keinen Lesevorgang an. Sie bleibt falsch, wenn die gespeicherten Entitäten eines Chunks nicht gelesen werden können. Entitäten können auch verschwinden und neu gelesen werden, während der Chunk geladen bleibt. Prüfe und suche daher im selben Aufruf.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 482 | 1.94 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `chunk_x` | `i32` | Die X-Koordinate des Chunks. |
+| `chunk_z` | `i32` | Die Z-Koordinate des Chunks. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
 ## world_look
 
 Liest einen Teil einer geladenen Welt, einschließlich dessen, was dieser Aufruf und die davor an ihr geändert haben. `time` hat `clock`, die Uhr, nach der sie geht, falls sie eine hat, `time`, deren Ticks oder 0 ohne eine, `paused`, wenn sie steht, `rate`, wie schnell sie läuft, `game_time`, `fixed`, wenn der Tag stillsteht, und `bright`, wenn der Himmel so hell ist, dass niemand schlafen kann. `weather` hat `raining`, `thundering` und wie viele Ticks das klare Wetter (`clear`), der Regen (`rain`) und das Gewitter (`thunder`) noch dauern. `rules` hat die Spielregeln des Servers, eine Ja-Nein-Regel als Byte. `settings` hat `dimension_type`, `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat`, `autosave`, `view_distance`, `simulation_distance`, `structures`, 1, wenn Bauwerke erzeugt werden, `weather`, 1, wenn es regnen kann, sowie `made` und `without`, wie `world_open` sie erhalten hat, oder 0. `spawning` hat `monsters` und `animals`, 1, wenn sie von selbst spawnen, und `limits` und `every`, wie viele es je Spieler geben kann und alle wie viele Ticks weitere kommen, der Reihe nach für `monster`, `creature`, `ambient`, `axolotls`, `underground_water_creature`, `water_creature` und `water_ambient`. `ticks` hat die Tick-`rate` des Servers, ob er `frozen` oder `sprinting` ist, wie viele `steps` und wie viel eines `sprint` noch ausstehen, wie lange die letzten Ticks gedauert haben, `times`, und ihren Durchschnitt `average`, in Nanosekunden. `raids` hat `raids`, jeweils mit der Nummer `raid`, `started`, dem `status`, also `ongoing`, `victory`, `loss` oder `stopped`, `ticks`, `omen`, wie viele der `waves` gekommen sind (`spawned`), `pos`, den UUIDs der `heroes`, den Handles der `raiders` und deren `health` zusammen. `battle` hat in einer Welt mit Drachenkampf `killed`, `previously_killed`, die UUID des `dragon`, wo das Ausgangsportal `portal` ist, die `stage` seiner Rückkehr, 0 bis 4, wie viele `gateways` noch kommen, und die UUIDs der `crystals`, die ihn zurückbringen. Beide haben eine `bar`, die Bossleiste auf den Bildschirmen der Spieler: `title`, `color` und `style`, je eine Zahl, `flags`, 1 zum Verdunkeln des Himmels, 2 für Musik und 4 für Nebel, zusammengezählt, `visible`, `progress` und die UUIDs der `players`, die sie sehen. `border` hat `damage` für jeden Block jenseits von `buffer`, `warning_distance` und `warning_time` in Ticks. `spawn` hat `pos`, `yaw` und `pitch` oder nur `height`, das Y, auf das ihr Generator ihn legen würde, wenn die Welt keinen bekommen hat. `spawn` sagt mit `first` auch, ob Spieler zuerst in diese Welt kommen. `generator` hat `stem`, `type` und `generator` der Welt, wie eine Dimension in einem Datenpaket sie hat, `seed`, `structures` und `server`, 1 für eine Welt, die der Server von selbst erstellt. `chunks` hat die geladenen Chunks (`loaded`) und die dauerhaft geladenen (`forced`), gepackt als `x & 0xFFFFFFFF | z << 32`. Liefert `bad_argument` für einen anderen Teil.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 585 | 1.900 | server | keine | `core` | versionsunabhängig |
+| 1585 | 1.900 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -764,7 +784,7 @@ Ergebnis: `bytes`. Der Teil als NBT-Compound.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 586 | 1.900 | server | `world_write` | `core` | versionsunabhängig |
+| 1586 | 1.900 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
@@ -783,7 +803,7 @@ Was ein Merkmal, etwa ein Baum, an einer Stelle setzen würde, ohne es zu setzen
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 587 | 1.900 | server | keine | `core` | versionsunabhängig |
+| 1587 | 1.900 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint32_t is_placed, uint8_t* out_ptr, size_t out_cap);
@@ -804,7 +824,7 @@ Liest einen Teil des jetzigen Stands eines Chunks, ohne ihn zu laden. `state` en
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 588 | 1.900 | server | keine | `core` | versionsunabhängig |
+| 1588 | 1.900 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -825,7 +845,7 @@ Die Blöcke, die Biome oder das Licht eines ganzen geladenen Chunks in einem Auf
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 589 | 1.900 | server | keine | `core` | versionsunabhängig |
+| 1589 | 1.900 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
@@ -846,7 +866,7 @@ Ergebnis: `bytes`. Die Abschnitte des Chunks, von unten beginnend. Jeder beginnt
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 591 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
+| 1591 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
@@ -865,7 +885,7 @@ Schließt eine von einem Plugin geöffnete Welt, während der Aufruf wartet. Mit
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 592 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
+| 1592 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
@@ -884,7 +904,7 @@ Der nächste auf dieses Plugin wartende Chunk einer Welt, die es mit `made` geö
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 593 | 1.900 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
+| 1593 | 1.900 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_terrain_next(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -898,7 +918,7 @@ Gibt einem Chunk, den `terrain_next` geliefert hat, seine Blöcke und Biome und 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 594 | 1.900 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
+| 1594 | 1.900 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
@@ -919,7 +939,7 @@ Was eine Beutetabelle ergibt, ausgelost mit einem Zufallszustand des Plugins, oh
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 595 | 1.900 | server | keine | `core` | versionsunabhängig |
+| 1595 | 1.900 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_loot_look(uint64_t ctx, uint64_t world, const uint8_t* roll_ptr, size_t roll_len, uint8_t* out_ptr, size_t out_cap);
@@ -938,7 +958,7 @@ Liest eine Bauwerksvorlage so, wie ihre Datei sie enthält: eine aus den Datenpa
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 596 | 1.900 | server | keine | `core` | versionsunabhängig |
+| 1596 | 1.900 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_template_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -956,7 +976,7 @@ Was eine Bauwerksvorlage an einer Stelle setzen würde, ohne es zu setzen. Nicht
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 597 | 1.900 | server | keine | `core` | versionsunabhängig |
+| 1597 | 1.900 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_template_look(uint64_t ctx, uint64_t world, const uint8_t* template_ptr, size_t template_len, uint8_t* out_ptr, size_t out_cap);
@@ -975,7 +995,7 @@ Liest einen Teil einer Karte. `view` enthält die Mitte `x` und `z`, `scale`, 0 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 598 | 1.900 | server | keine | `core` | versionsunabhängig |
+| 1598 | 1.900 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -994,7 +1014,7 @@ Erstellt oder ändert sofort eine Karte. Liefert `not_found` für eine unbekannt
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 599 | 1.900 | server | `world_write` | `core` | versionsunabhängig |
+| 1599 | 1.900 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_len, uint8_t* out_ptr, size_t out_cap);
@@ -1012,7 +1032,7 @@ Was ein an einer Stelle erzeugtes Bauwerk in einem Chunk setzen würde, ohne es 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 624 | 1.900 | server | keine | `core` | versionsunabhängig |
+| 1624 | 1.900 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -1034,7 +1054,7 @@ Ein Teil einer Welt, den eine ältere Minecraft-Version gespeichert hat, in der 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 625 | 1.900 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+| 1625 | 1.900 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
@@ -1054,7 +1074,7 @@ Lädt vor der Rückkehr mehrere Chunks, wie `chunk_load` einen lädt, und erstel
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 626 | 1.900 | server | `world_write` | `core` | versionsunabhängig |
+| 1626 | 1.900 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t* out);
@@ -1073,7 +1093,7 @@ Verschiebt das Verzeichnis einer nicht geöffneten Welt in das Datenverzeichnis 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 665 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
+| 1665 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_world_move_out(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len);
@@ -1092,7 +1112,7 @@ Löscht den Ordner einer nicht offenen Welt, während der Aufruf wartet. Der Nam
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 682 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
+| 1682 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_world_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -1110,7 +1130,7 @@ Kopiert den Ordner einer Welt unter einen neuen Namen, während der Aufruf warte
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 683 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
+| 1683 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_world_clone(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);

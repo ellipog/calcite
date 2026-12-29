@@ -473,13 +473,32 @@ int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint
 
 W razie powodzenia zwraca 0.
 
+## entity_nbt_remove
+
+Usuwa jedno pole NBT najwyższego poziomu podczas wprowadzania zmiany. Brak pola niczego nie zmienia. Dla gracza oraz dla `id`, `UUID` i `Pos` zwraca `denied`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.98 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt w tym regionie. |
+| `name` | `str` | Dosłowna nazwa pola o długości od 1 do 65535 bajtów. |
+
+W razie powodzenia zwraca 0.
+
 ## entity_body
 
 Obecny stan bytu, także gracza, którego nie ma w jego zapisanych danych, jako złożony tag NBT: `number`, czyli ID w pakietach, `box`, czyli bryła ograniczająca jako sześć wartości double, `eyes`, czyli wysokość oczu, `pose`, `vehicle` i `passengers` według UUID, `flags`, czyli lista tego, co zachodzi spośród `water`, `lava`, `rain`, `snow`, `bubbles`, `gliding`, `swimming`, `sneaking`, `sprinting`, `glowing`, `invisible`, `climbing` i `blocking`, `ticks`, czyli jak długo żyje, a jeśli je ma, także `target`, `killer`, `hand` i `using` dla używanego przedmiotu oraz `last_damage`. Wszystkie klucze wymienia przewodnik po bytach.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 550 | 1.900 | net, server | brak | `core` | odporne na zmiany wersji |
+| 1550 | 1.900 | net, server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -497,7 +516,7 @@ Jeden z atrybutów bytu, także gracza, jako złożony tag NBT: `base`, `value` 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 551 | 1.900 | net, server | brak | `core` | odporne na zmiany wersji |
+| 1551 | 1.900 | net, server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
@@ -516,7 +535,7 @@ Tworzy migawki wszystkich bytów wczytanych w świecie: najpierw graczy w kolejn
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 552 | 1.900 | net, server | brak | `core` | odporne na zmiany wersji |
+| 1552 | 1.900 | net, server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -534,7 +553,7 @@ Natychmiast wykonuje czynność na bycie, także na graczu, więc następne wywo
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 553 | 1.900 | net, server | `world_write` | `core` | odporne na zmiany wersji |
+| 1553 | 1.900 | net, server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
@@ -554,7 +573,7 @@ Natychmiast wykonuje czynność w świecie, tak jak `entity_act` na bycie: `expl
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 554 | 1.900 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 1554 | 1.900 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);

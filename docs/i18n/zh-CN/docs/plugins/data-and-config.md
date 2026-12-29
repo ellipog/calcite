@@ -120,6 +120,25 @@ pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError 
 
 `copy_to(mut target, false)` 会保留已有值。传入 `true` 可覆盖同名键的值。`bytes()` 将数据编码为一个使用相对路径的无名 NBT 复合标签。`read_bytes(bytes)` 替换原有内容，`read_bytes(bytes, false)` 则合并数据，遇到同名键时采用读入的值。容器最多嵌套 64 层，编码后的大小和计入的内存用量各不得超过 2 MiB。导入失败时原有内容保持不变。
 
+### 自定义方块实体的数据 {#data-on-a-custom-block-entity}
+
+将 `BlockIdentity` 用于插件自己注册的类型。放置方块时，用一个新的正整数序列号调用 `initialize`。在后续的区域回调中，`load_data(ctx, serial)` 会检查类型、世界、位置和序列号。如果尚无记录，则返回空的 `PersistentData`。
+
+`save_data` 需要 `world_write` 权限，会在调用成功后替换整条记录。在此之前，`load_data` 返回的仍是旧记录，因此请只读取一次，修改后再保存。同一次调用中以最后一次保存为准。用 `remove` 或 `clear` 删除键。整个方块实体的大小不能超过 1 MiB，否则保存会以 `budget_exceeded` 失败。取代该方块的新方块从空记录开始。无法读取的记录会以 `bad_layout` 失败，保存一个空的 `PersistentData` 即可重置。
+
+同步默认开启。注册类型时指定 `sync:0b`，即可让常规客户端更新不包含该记录。命令和备份都可以复制数据。请单独保存机密信息并独立验证所有权。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.block_instances.{BlockIdentity}
+
+pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) ! AbiError {
+    var data = try machine.load_data(ctx, serial)
+    if enabled { try data.set("enabled", true) } else { try data.remove("enabled") }
+    try machine.save_data(ctx, serial, data)
+}
+```
+
 ## 数据调用 {#data-calls}
 
 这些调用在区域和全局实例中可用，需要 `persistence`。
@@ -166,6 +185,8 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 ```
 
 `keys()` 列出分节中的名称，`paths()` 列出所有层级中每个键的路径。`set_defaults` 和 `add_default` 设置备用值。`is_set` 会忽略这些值，`has` 则会将其计入。`section` 返回独立的副本。`set` 和 `remove` 只修改内存中的副本。`encode()` 生成经过验证的 TOML，不包含注释和备用值。在加载阶段，`write_defaults` 会将分节中的值（包括备用值）补充到 `config.toml` 中缺少它们的位置。
+
+`get_bools` 读取布尔值数组，`get_numbers` 读取整数或浮点数数组。只要有一个值类型错误，读取就会失败。`fill_defaults` 补齐现有默认值中缺少的项，包括表内的项，并完整保留已有数组。要叠加多层默认值，请先用优先的一层调用 `set_defaults`，再用下一层调用 `fill_defaults`。`get_defaults()` 返回默认值的独立副本，其中也包括被当前设置覆盖的值。
 
 ## 服务器的矿石隐藏设置 {#server-ore-settings}
 

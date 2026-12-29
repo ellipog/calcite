@@ -61,6 +61,7 @@ Zarejestruj typ przedmiotu podczas ładowania wtyczki, korzystając z uprawnieni
 ```calx
 import calcite.{AbiError, GlobalCtx, RegionCtx}
 import calcite.attrs.{plugin}
+import calcite.combat_items.{AttackRange, BlocksAttacks, DamageReduction}
 import calcite.item_types.{ItemType, register_private_component}
 import calcite.items.{edit_item, new_item}
 import calcite.kit.{Part}
@@ -99,11 +100,24 @@ pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
     try item.set("smith:charges", Tag.Int(n - 1))
     return some(try item.build(ctx))
 }
+
+pub fn parry(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    var reach = (try AttackRange.read(ctx, item)) ?? AttackRange()
+    var guard = (try BlocksAttacks.read(ctx, item)) ?? BlocksAttacks()
+    reach.max_reach = 4.0f32
+    guard.damage_reductions = [DamageReduction { factor: 0.5f32 }]
+    try reach.set(mut item)
+    try guard.set(mut item)
+    return try item.build(ctx)
+}
 ```
 
 W jednym wywołaniu regionalnej funkcji zwrotnej odczytaj bieżącą zawartość slotu za pomocą `inventory_get` i przekaż ją do `spend`. Wywołaj `inventory_set` tylko wtedy, gdy wynikiem jest `some`. Funkcja `build` sprawdza cały stos bez zmiany ekwipunku. Nigdy nie zapisuj w ekwipunku migawki z poprzedniego wywołania funkcji zwrotnej.
 
 Funkcja `change` sprawdza, jakie zmiany wprowadzono w komponencie, a `component` odczytuje jego aktualną wartość z uwzględnieniem wartości domyślnej. Funkcja `unset` ukrywa wartość domyślną, `reset` ją przywraca, a `copy_component` kopiuje pojedynczą wartość po uwzględnieniu zmian. Za pomocą `set` możesz ustawić dowolny zapisywany komponent, o ile jego kodek akceptuje podaną wartość. Reguły `Tool` są rozpatrywane po kolei, osobno dla szybkości wydobycia i dla przedmiotów wypadających z bloku. Funkcja `modifier` zastępuje jedną parę złożoną z atrybutu i identyfikatora, a `on_consume` dodaje efekt na końcu listy.
+
+`parry` ustawia maksymalny zasięg zwykłego ataku na cztery bloki i podczas blokowania zmniejsza o połowę obrażenia od trafień spełniających warunki. Przedmiot bez `attack_range` korzysta z `entity_interaction_range` gracza. Po `parry` obowiązują wartości komponentu, z marginesem 0.3 wokół bytu i zasięgiem 5 w trybie kreatywnym. `read` uwzględnia odziedziczone wartości i zwraca `none`, gdy brakuje komponentu. `set` zastępuje tylko ten komponent. Wszystkie pasujące reguły z `damage_reductions` są stosowane po kolei. Pusta lista nie blokuje żadnych obrażeń. W polach `types` i `bypassed_by` użyj `RegistrySet` z rejestrem `REGISTRY_DAMAGE_TYPE`. Zużycie przedmiotu określa `BlockingWear`, a dźwięki `SoundEvent`.
 
 Funkcje `put_data` i `put_tag` zapisują dane `custom_data` w przestrzeni nazw wtyczki. Klient je widzi, więc nigdy nie ustalaj na ich podstawie liczby ładunków ani właściciela przedmiotu. Komponent prywatny pozostaje na serwerze i mogą go odczytać inne wtyczki serwerowe.
 
@@ -190,12 +204,38 @@ pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
+### Gwiazdki pirotechniczne i rakiety {#firework-stars-and-rockets}
+
+`copy_star` dodaje efekt gwiazdki na końcu listy efektów rakiety. Zawartość obu slotów pozostaje bez zmian. Jeśli brakuje któregoś komponentu lub jest on zamaskowany, funkcja zwraca `none`.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.fireworks.{FireworkExplosion, Fireworks}
+import calcite.items.{edit_item}
+
+pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? ! AbiError {
+    if star.is_empty() or rocket.is_empty() { return none }
+    let source = try edit_item(ctx, star)
+    var target = try edit_item(ctx, rocket)
+    let effect = try FireworkExplosion.read(ctx, source) else return none
+    var show = try Fireworks.read(ctx, target) else return none
+    show.explosions.push(effect)
+    try show.set(mut target)
+    return some(try target.build(ctx))
+}
+```
+
+Utwórz gwiazdkę za pomocą `FireworkExplosion` i wybierz kształt `FireworkShape`. Listy `colors` i `fade_colors` zachowują liczby całkowite ze znakiem, powtórzenia i kolejność. Opcje `has_trail` i `has_twinkle` ustawiaj niezależnie. Rakieta może mieć do 256 efektów. Parametr `flight_duration` przyjmuje wartości od 0 do 255. Zwykła rakieta dziedziczy wartość 1. Pusty komponent `Fireworks` używa wartości 0.
+
 ## Tworzenie stosów bez SDK {#building-stacks-without-the-sdk}
 
 | Wywołanie | Działanie | Możliwe błędy |
 | --- | --- | --- |
 | `item_make(item, count, components)` | Tworzy stos zawierający `count` sztuk przedmiotu wskazanego przez wpis rejestru `item`. W parametrze `components` przekaż tag złożony ze zmianami komponentów danych w takim samym formacie jak w polu `components` stosu. Znak `!` przed identyfikatorem usuwa dany komponent. Jeśli nie ma zmian, przekaż pusty ciąg bajtów. Funkcja zwraca stos w formacie NBT akceptowanym przez `inventory_set`. Sprawdza go tak samo jak standardowy Minecraft sprawdza stos utworzony na podstawie argumentu polecenia. Każdy komponent musi być zgodny ze swoim kodekiem, a liczba sztuk musi mieścić się w zakresie od 1 do maksymalnego rozmiaru stosu danego przedmiotu. | `bad_handle`, jeśli wpis nie wskazuje przedmiotu. `bad_argument`, jeśli podano powietrze, liczbę sztuk spoza zakresu od 1 do maksymalnego rozmiaru stosu, nieistniejący typ komponentu, wartość odrzucaną przez kodek lub komponent wtyczki, który jest wysyłany, ale nigdy nie jest zapisywany. Ten sam błąd występuje, gdy `custom_data` ustawia `"calcite:item"`, stos zajmuje ponad 2 MiB w formacie NBT lub `components` nie jest tagiem złożonym. `bad_layout`, jeśli `components` nie jest w formacie NBT. `wrong_phase`, jeśli rejestry świata nie są jeszcze dostępne, np. w `on_load`. |
 | `item_component(stack, component)` | Na podstawie wpisu typu komponentu w rejestrze zwraca jeden komponent danych stosu w formacie NBT. Zwraca wartość ze stosu, a jeśli jej nie ma, domyślną wartość przedmiotu. Jeśli brakuje obu wartości lub stos jest pusty, zwraca pusty ciąg bajtów. | `bad_handle`, jeśli wpis nie wskazuje typu komponentu. `bad_argument`, jeśli z danych nie można odczytać stosu. `bad_layout`, jeśli `stack` nie jest w formacie NBT. `wrong_phase`, jeśli rejestry świata nie są jeszcze dostępne. |
+| `item_crafting_remainder(item)` | Zwraca przedmiot, który zwykle pozostaje w siatce wytwarzania po zużyciu jednej sztuki składnika. Pozostaje jedna sztuka z domyślnymi komponentami. | `not_found`, gdy nic nie pozostaje lub pozostały przedmiot jest niedostępny. `bad_handle`, gdy wpis jest nieprawidłowy, przedmiot został wycofany lub wpis pochodzi z innego rejestru. `wrong_phase` podczas ładowania lub zanim rejestry przedmiotów będą gotowe. |
+
+Po użyciu wiadra wody zostaje puste wiadro. W przypadku własnego przedmiotu przed rejestracją ustaw `ItemType.crafting_remainder` na przykład na `some(String("minecraft:bowl"))`. Receptura może samodzielnie określać, co pozostaje, jak przy kopiowaniu książki. Komponent `minecraft:use_remainder` dotyczy używania przedmiotu.
 | `item_parse(text)` | Przedmiot zapisany tak jak w poleceniu, np. `minecraft:stick[max_stack_size=5]`, jako złożony tag NBT: `item`, czyli stos z jedną sztuką, i `read`, czyli liczba zajętych jednostek UTF-16 tekstu. To, co następuje po przedmiocie, nie jest odczytywane. Dla tekstu, który nie jest przedmiotem, tylko `error`, czyli opis błędu po angielsku. | `bad_argument` dla zbyt długiego tekstu. `wrong_phase`, zanim świat ma swoje rejestry. |
 
 ```calx

@@ -654,7 +654,7 @@ Abre um canal de dados personalizados em jogo, a qualquer momento, quando a cham
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 504 | 1.900 | global, server, live | `modded_clients` | `core` | independente da versão do protocolo |
+| 1504 | 1.900 | global, server, live | `modded_clients` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -672,7 +672,7 @@ Solta um canal que o plugin abriu com `channel_open`. Os clientes são avisados 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 505 | 1.900 | global, server, live | `modded_clients` | `core` | independente da versão do protocolo |
+| 1505 | 1.900 | global, server, live | `modded_clients` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -690,7 +690,7 @@ Envia a um jogador dados personalizados por um canal que o plugin abriu com `cha
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 506 | 1.900 | region, global, server, live | `modded_clients` | `core` | independente da versão do protocolo |
+| 1506 | 1.900 | region, global, server, live | `modded_clients` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -710,7 +710,7 @@ Solta uma conexão que este plugin segura desde `connection_configured` ou `logi
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 642 | 1.900 | region, global, net, server, live | `world_write` | `core` | independente da versão do protocolo |
+| 1642 | 1.900 | region, global, net, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
@@ -728,7 +728,7 @@ Faz algo com uma conexão em configuração ou no jogo quando o próximo tick co
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 643 | 1.900 | region, global, net, server, live | `world_write` | `core` | independente da versão do protocolo |
+| 1643 | 1.900 | region, global, net, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
@@ -748,7 +748,7 @@ Retorna os mods que o cliente de `connection` diz ter, como uma lista NBT binár
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 644 | 1.900 | net, region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 1644 | 1.900 | net, region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -766,7 +766,7 @@ Abre um canal como `channel_open`, mas os clientes só são avisados como no Pap
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 663 | 1.900 | global, server, live | `modded_clients` | `core` | independente da versão do protocolo |
+| 1663 | 1.900 | global, server, live | `modded_clients` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);

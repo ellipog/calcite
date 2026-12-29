@@ -528,4 +528,24 @@ Dla dostawcy 10 serwer wywołuje operację 0 (`offers`) tylko przy losowaniu now
 
 Po identyfikatorze operacji typu `u32` zapisanym w kolejności little-endian następuje przesyłany bez nazwy znacznik NBT typu compound z polami tekstowymi `trader` i `profession` oraz polem `level` typu int. Wędrowni handlarze mają profesję `minecraft:none` i poziom 1. Zwróć nienazwaną listę NBT zawierającą zapisane oferty w postaci znaczników typu compound z polami `buy`, `sell`, opcjonalnym `buyB` oraz zapisanymi polami ceny, zapasów i punktów doświadczenia. Pusta lista usuwa cały zestaw ofert. W razie awarii lub nieprawidłowej listy serwer użyje ofert z wersji Vanilla. Serwer nadal odpowiada za uzupełnianie zapasów, ceny, płatności i punkty doświadczenia.
 
+W `@override` przekaż `op` i `input` do `TradeDraw.read`. Przy bezpośrednim wywołaniu użyj `TradeDraw.from_input` z danymi zawierającymi identyfikator operacji. Ta funkcja pobiera odpowiedź z `call_next` i dodaje książkę na końcu listy ofert bibliotekarza na poziomie 2.
+
+```calx
+import calcite.{AbiError}
+import calcite.trade_offers.{TradeDraw, TradeItem, TradeOffer, read_offers, write_offers}
+
+fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiError {
+    let draw = try TradeDraw.read(op, input)
+    if draw.profession != "minecraft:librarian" or draw.level != 2 { return delegated.copy() }
+    var offers = try read_offers(delegated)
+    var book = TradeOffer.new(TradeItem.new("minecraft:emerald"), TradeItem.new("minecraft:book"))
+    book.buy_b = some(TradeItem.new("minecraft:leather", 2))
+    book.xp = 3
+    offers.push(book)
+    return try write_offers(offers)
+}
+```
+
+`read_offers` zwraca niezależne kopie w kolejności losowania. Każdy `TradeItem` obejmuje od 1 do 99 sztuk. Składniki wskazane dla przedmiotów użytych do zapłaty muszą być dokładnie zgodne. Tylko w wyniku można usunąć składnik za pomocą pustego znacznika złożonego pod kluczem rozpoczynającym się od `!`. `write_offers` sprawdza zapisane liczby i stosuje limit 1 MiB osobno dla rozmiaru po zakodowaniu oraz naliczonego zużycia pamięci. Serwer sprawdza nazwy przedmiotów i składników oraz oblicza cenę dla klienta.
+
 Szczegóły znajdziesz w dokumentacji [funkcji dostawców](api/provider.md) i [dostawców](api/providers.md).

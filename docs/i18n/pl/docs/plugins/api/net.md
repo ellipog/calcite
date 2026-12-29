@@ -654,7 +654,7 @@ Otwiera w dowolnym momencie kanał niestandardowych danych w fazie gry, po zako�
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 504 | 1.900 | global, server, live | `modded_clients` | `core` | odporne na zmiany wersji |
+| 1504 | 1.900 | global, server, live | `modded_clients` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -672,7 +672,7 @@ Zwalnia kanał otwarty przez wtyczkę za pomocą `channel_open`. Klienci dowiadu
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 505 | 1.900 | global, server, live | `modded_clients` | `core` | odporne na zmiany wersji |
+| 1505 | 1.900 | global, server, live | `modded_clients` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -690,7 +690,7 @@ Po zakończeniu wywołania wysyła graczowi niestandardowe dane kanałem otwarty
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 506 | 1.900 | region, global, server, live | `modded_clients` | `core` | odporne na zmiany wersji |
+| 1506 | 1.900 | region, global, server, live | `modded_clients` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -710,7 +710,7 @@ Na początku następnego ticka zwalnia połączenie, które ta wtyczka wstrzymuj
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 642 | 1.900 | region, global, net, server, live | `world_write` | `core` | odporne na zmiany wersji |
+| 1642 | 1.900 | region, global, net, server, live | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
@@ -728,7 +728,7 @@ Wykonuje czynność na połączeniu w fazie konfiguracji lub gry, na początku n
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 643 | 1.900 | region, global, net, server, live | `world_write` | `core` | odporne na zmiany wersji |
+| 1643 | 1.900 | region, global, net, server, live | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
@@ -748,7 +748,7 @@ Zwraca mody, które według własnej deklaracji ma klient połączenia `connecti
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 644 | 1.900 | net, region, global, server, live | brak | `core` | odporne na zmiany wersji |
+| 1644 | 1.900 | net, region, global, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -766,7 +766,7 @@ Otwiera kanał tak jak `channel_open`, ale informuje o nim klientów tylko tak, 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 663 | 1.900 | global, server, live | `modded_clients` | `core` | odporne na zmiany wersji |
+| 1663 | 1.900 | global, server, live | `modded_clients` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);

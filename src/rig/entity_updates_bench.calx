@@ -1,0 +1,78 @@
+module rig.entity_updates_bench
+
+// A crowd watches items fall. The items cross the players' view at different
+// distances, so consecutive updates often go to different groups of players.
+//     calx run --release src/rig/entity_updates_bench.calx -- --workers 4
+
+import std.cli.{cli}
+import std.pool.{set_workers}
+import std.time.{Instant}
+import test.support.hostile.{WORLDS, answer_fast, chunks_received, load_vanilla_data, stopped}
+import test.support.mass_teleport.{crowd}
+
+@cli(name: "entity-updates")
+struct Args {
+    /// Workers in the server's shared pool.
+    workers: usize = 4
+    /// Number of falling items.
+    items: i32 = 3072
+}
+
+pub fn main() {
+    let args = Args.parse()
+    assert(args.items > 0, "pass a positive item count")
+    set_workers(args.workers)
+    let v = load_vanilla_data()
+    var rig = crowd(v, "{WORLDS}/entity_updates_bench", 48)
+    rig.server.seed_entities(1665)
+    for i in 0..48 {
+        rig.console("tp Crowd{i} {i % 8 * 4 - 16}.5 -60 {i / 8 * 4 - 12}.5 0 0")
+        rig.accept_pending(usize.wrap(i))
+    }
+    for _ in 0..20 {
+        rig.tick()
+        for c in mut rig.clients {
+            let heard = c.heard.copy()
+            for name in heard {
+                if name == "chunk_batch_finished" { c.send(rig.net, chunks_received()) }
+            }
+            c.heard.clear()
+        }
+        rig.settle()
+    }
+    for i in 0..args.items {
+        let x = i * 13 % 64 - 32
+        let z = (i * 29 + i / 64 * 5) % 64 - 32
+        let reply = answer_fast(mut rig, "summon item {x} 300 {z} \{Item:\{id:\"minecraft:stone\",count:1\},PickupDelay:32767s,Age:-32768s\}")
+        assert(reply.contains("Summoned"), reply)
+    }
+    // Ignore the spawn packets and the first update. Time only the server tick,
+    // draining the clients between ticks. Items send changes every 20 ticks.
+    rig.tick_n(20)
+    for c in mut rig.clients { c.heard.clear() }
+    var times = List<f64>()
+    var packets = 0usize
+    for tick in 0..160 {
+        rig.now += 50000000
+        let start = unsafe { Instant.now() }
+        rig.server.tick(rig.now)
+        let elapsed = unsafe { Instant.now() }.secs_since(start) * 1000.0
+        rig.settle()
+        let before = packets
+        for c in mut rig.clients {
+            assert(not c.closed)
+            for name in c.heard {
+                if name == "entity_position_sync" { packets += 1 }
+            }
+            c.heard.clear()
+        }
+        if tick % 20 == 0 {
+            assert(packets > before, "no item positions on update tick {tick}")
+            times.push(elapsed)
+        }
+    }
+    times.sort_by(|a, b| a.total_cmp(b))
+    let ms = (times[3] + times[4]) / 2.0
+    println("items={args.items} workers={args.workers} median update tick {ms:.4} ms, {packets} position packets")
+    stopped(mut rig)
+}

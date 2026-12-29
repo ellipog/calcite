@@ -739,13 +739,33 @@ int32_t calcite_v1_world_guards_read(uint64_t ctx, uint64_t world, int64_t from,
 
 Result: `bytes`. Little-endian: the `i64` number of bytes there are in all, then up to 1 MiB of them from `from`, as `world_guards_set` takes them, and none past the end.
 
+## chunk_entities_loaded
+
+Whether the chunk is fully loaded and its entities are ready. A paused chunk can be ready. An empty chunk can be ready too. This check never loads the chunk or starts a read. It stays false for a chunk whose saved entities can't be read. A chunk's entities can also go and be read again while it stays loaded, so check and search in the same call.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 482 | 1.94 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `chunk_x` | `i32` | The chunk's X. |
+| `chunk_z` | `i32` | The chunk's Z. |
+
+Returns 1 for yes and 0 for no.
+
 ## world_look
 
 Reads one part of a loaded world, with what this call and those before it did to it counted in. `time` has `clock`, the clock it goes by, where it has one, `time`, that clock's ticks, or 0 without one, `paused` where it stands still, `rate`, how fast it runs, `game_time`, `fixed` where the day stands still, and `bright` where the sky is light enough that nobody can sleep. `weather` has `raining`, `thundering` and how many ticks the `clear` weather, the `rain` and the `thunder` still last. `rules` has the server's game rules, a flag as a byte. `settings` has `dimension_type`, `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat`, `autosave`, `view_distance`, `simulation_distance`, `structures`, which is 1 where structures are made, `weather`, which is 1 where it can rain, and `made` and `without` as `world_open` was given them, or 0. `spawning` has `monsters` and `animals`, 1 where they spawn by themselves, and `limits` and `every`, how many there can be for each player and every how many ticks more come, for `monster`, `creature`, `ambient`, `axolotls`, `underground_water_creature`, `water_creature` and `water_ambient` in turn. `ticks` has the server's tick `rate`, whether it's `frozen` or `sprinting`, how many `steps` and how much of a `sprint` it still has to go, how long the last ticks took, `times`, and their `average`, in nanoseconds. `raids` has `raids`, each with its number `raid`, `started`, its `status`, which is `ongoing`, `victory`, `loss` or `stopped`, `ticks`, `omen`, how many of its `waves` have `spawned`, `pos`, the UUIDs of its `heroes`, the handles of its `raiders` and their `health` together. `battle` has, in a world with a dragon fight, `killed`, `previously_killed`, the UUID of the `dragon`, where its exit `portal` is, the `stage` of its return, 0 to 4, how many `gateways` are still to come, and the UUIDs of the `crystals` that bring it back. Both have a `bar`, the boss bar on players' screens: its `title`, its `color` and `style`, each a number, `flags`, 1 to darken the sky, 2 for music and 4 for fog, added up, `visible`, `progress` and the UUIDs of the `players` who see it. `border` has `damage` for each block past `buffer`, `warning_distance` and `warning_time` in ticks. `spawn` has `pos`, `yaw` and `pitch`, or only `height`, the Y its generator would have it at, where the world was given none. `spawn` also says with `first` whether players come to this world first. `generator` has `stem`, the world's `type` and `generator` as a dimension in a data pack has them, `seed`, `structures`, and `server`, 1 for a world the server makes by itself. `chunks` has the chunks that are `loaded` and those that are `forced`, packed as `x & 0xFFFFFFFF | z << 32`. Returns `bad_argument` for another part.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 585 | 1.900 | server | none | `core` | version-resilient |
+| 1585 | 1.900 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -764,7 +784,7 @@ Changes something about a loaded world at the tick barrier after a successful ca
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 586 | 1.900 | server | `world_write` | `core` | version-resilient |
+| 1586 | 1.900 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
@@ -783,7 +803,7 @@ What a feature, as a tree, would set at a place, without setting it. It comes ou
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 587 | 1.900 | server | none | `core` | version-resilient |
+| 1587 | 1.900 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint32_t is_placed, uint8_t* out_ptr, size_t out_cap);
@@ -804,7 +824,7 @@ Reads one part of what a chunk is like as it stands, without loading it. `state`
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 588 | 1.900 | server | none | `core` | version-resilient |
+| 1588 | 1.900 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -825,7 +845,7 @@ The blocks, the biomes or the light of a whole loaded chunk in one call. Returns
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 589 | 1.900 | server | none | `core` | version-resilient |
+| 1589 | 1.900 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
@@ -846,7 +866,7 @@ Opens a world while the call waits, and makes it where there's none of that name
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 591 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+| 1591 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
@@ -865,7 +885,7 @@ Closes a world that a plugin opened, while the call waits. With `whole_world` it
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 592 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+| 1592 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
@@ -884,7 +904,7 @@ The next chunk that waits for this plugin, of a world it opened with `made`. A c
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 593 | 1.900 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+| 1593 | 1.900 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
 
 ```c
 int32_t calcite_v1_terrain_next(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -898,7 +918,7 @@ Gives a chunk that `terrain_next` gave its blocks and biomes, and lets its gener
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 594 | 1.900 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+| 1594 | 1.900 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
 
 ```c
 int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
@@ -919,7 +939,7 @@ What a loot table gives, rolled from a random of the plugin's, without putting i
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 595 | 1.900 | server | none | `core` | version-resilient |
+| 1595 | 1.900 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_loot_look(uint64_t ctx, uint64_t world, const uint8_t* roll_ptr, size_t roll_len, uint8_t* out_ptr, size_t out_cap);
@@ -938,7 +958,7 @@ Reads a structure template as its file has it: one of the data packs or of the w
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 596 | 1.900 | server | none | `core` | version-resilient |
+| 1596 | 1.900 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_template_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -956,7 +976,7 @@ What a structure template would set at a place, without setting it. Chunks that 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 597 | 1.900 | server | none | `core` | version-resilient |
+| 1597 | 1.900 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_template_look(uint64_t ctx, uint64_t world, const uint8_t* template_ptr, size_t template_len, uint8_t* out_ptr, size_t out_cap);
@@ -975,7 +995,7 @@ Reads one part of a map. `view` has the middle `x` and `z`, `scale`, 0 to 4, `di
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 598 | 1.900 | server | none | `core` | version-resilient |
+| 1598 | 1.900 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -994,7 +1014,7 @@ Makes a map or changes one, at once. Returns `not_found` for a map there isn't. 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 599 | 1.900 | server | `world_write` | `core` | version-resilient |
+| 1599 | 1.900 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_len, uint8_t* out_ptr, size_t out_cap);
@@ -1012,7 +1032,7 @@ What a structure made at a place would set in one chunk, without setting it. The
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 624 | 1.900 | server | none | `core` | version-resilient |
+| 1624 | 1.900 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -1034,7 +1054,7 @@ A piece of a world that an older version of Minecraft saved, as this one saves i
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 625 | 1.900 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+| 1625 | 1.900 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
@@ -1054,7 +1074,7 @@ Loads several chunks before it returns, as `chunk_load` loads one, and makes tho
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 626 | 1.900 | server | `world_write` | `core` | version-resilient |
+| 1626 | 1.900 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t* out);
@@ -1073,7 +1093,7 @@ Moves the folder of a world that isn't open into the plugin's data folder, while
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 665 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+| 1665 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_move_out(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len);
@@ -1092,7 +1112,7 @@ Deletes the folder of a world that isn't open, while the call waits. The name ca
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 682 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+| 1682 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -1110,7 +1130,7 @@ Copies a world's folder to a new name, while the call waits. Its chunks, mobs, p
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 683 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+| 1683 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_clone(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);

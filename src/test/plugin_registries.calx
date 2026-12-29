@@ -32,6 +32,7 @@ import world.block_flags.{BLOCK_ENTITY, LARGE_COLLISION, LIGHT_EMISSION_SHIFT}
 import world.blocks.{STATE_COUNT}
 import world.chunk.{BlockStates, Chunk, MOTION_BLOCKING, OCEAN_FLOOR}
 import world.collision.{CollisionStates}
+import world.crafting.{crafting_remainder}
 import world.digging.{destroy_progress}
 import world.drops.{loot_table_of}
 import world.explosion.{Calculator, resistance}
@@ -628,6 +629,33 @@ fn edit_item_defaults(regs: Registries) {
     yes(ItemCodecs.new(updated.copy()).component(stack, model) == some(Tag.Str(String("testmod:new"))), "a codec failure left the previous defaults installed")
 }
 
+// The querying plugin owns neither ingredient and needs no registry grant.
+fn check_remainders(regs: Shared<Registries>, custom: PluginRegistries, token: AbiHandle, other: AbiHandle, expected: i32) {
+    var bindings = Bindings.empty(some(regs.copy()))
+    bindings.custom = Shared(custom.copy())
+    bindings.items = some(Shared(ItemCodecs.new(regs.copy())))
+    var h = HostBox.new(String("observer"), 0, FEATURES_ALL)
+    let state = h.attach(bindings)
+    let ctx = h.begin(SCOPE_GLOBAL, false, [])
+    var host = h.wasm_host()
+    var out = AbiHandle { raw: 0 }
+    yes(host.item_crafting_remainder(ctx, token, mut out) == expected, "read the current declaration")
+    if expected == STATUS_OK {
+        var name = String()
+        yes(host.id_name(ctx, out, mut name) == STATUS_OK and name == "minecraft:bowl", "resolve a vanilla remainder")
+    }
+    if expected == STATUS_BAD_HANDLE {
+        yes(host.item_crafting_remainder(ctx, other, mut out) == STATUS_NOT_FOUND, "a retired remainder has no active handle")
+    } else {
+        yes(host.item_crafting_remainder(ctx, other, mut out) == STATUS_OK and out == token, "resolve a custom remainder by its current name")
+    }
+    yes(host.item_crafting_remainder(ctx, AbiHandle { raw: 0 }, mut out) == STATUS_BAD_HANDLE, "reject a null handle")
+    let unknown = entry_handle(REGISTRY_ITEM, 0xffffffffu32)
+    yes(host.item_crafting_remainder(ctx, unknown, mut out) == STATUS_BAD_HANDLE, "reject an unknown slot")
+    _ = collect_effects(state, true)
+    h.end()
+}
+
 // A plugin can adopt a previously fixed item, change it, retire it and
 // bring it back. Neither its stack bytes nor another plugin's slot moves.
 fn reloadable_items(regs: Registries) {
@@ -637,11 +665,15 @@ fn reloadable_items(regs: Registries) {
     let edited = #"{base:'minecraft:paper',reloadable:1b,max_stack:4,creative:false,callbacks:['use_tick'],use_duration:9,components:{custom_data:{v:2}}}"#
     var first = PluginRegistries.of(regs, STATE_COUNT)
     let id = register(mut first, REGISTRY_ITEM, "token", fixed)
-    let (status, neighbour) = first.register(8, "other", REGISTRY_ITEM, "other:tool", def(#"{base:'minecraft:stick',reloadable:1b,block:'testmod:wall'}"#))
+    let (status, neighbour) = first.register(8, "other", REGISTRY_ITEM, "other:tool", def(#"{base:'minecraft:stick',reloadable:1b,block:'testmod:wall',crafting_remainder:'testmod:token'}"#))
     yes(status == STATUS_OK, "register a second plugin's item")
     first.freeze()
     let installed = first.with_items(Shared(regs.copy()))!
+    check_remainders(installed, first, id, neighbour, STATUS_OK)
     let old = ItemCodecs.new(installed.copy())
+    yes(crafting_remainder(some(stack.copy()), old) == some(parse(#"{id:'minecraft:bowl',count:1}"#)!), "crafting leaves one bowl")
+    let tool = parse(#"{id:'other:tool',count:1}"#)!
+    yes(crafting_remainder(some(tool.copy()), old) == some(parse(#"{id:'testmod:token',count:1}"#)!), "the other plugin's item leaves the token")
     yes(old.custom_block_item("testmod:wall") == some(name.copy()) and old.custom_dispensed(stack), "original placement and dispense")
     var next = first.copy()
     next.check_reload()
@@ -661,8 +693,10 @@ fn reloadable_items(regs: Registries) {
     yes(next.crafting.add(reader, 7, "testmod", "fits", recipe.replace("5", "4"), true) == STATUS_OK, "rebind a recipe after the edit")
     yes(next.reload_matches(7) and next.finish_reload(), "full replacement")
     let changed = next.append_items(installed, first)!
+    check_remainders(changed, next, id, neighbour, STATUS_NOT_FOUND)
     let items = ItemCodecs.new(changed.copy())
     yes(items.max_stack_size(stack) == 4 and old.max_stack_size(stack) == 16, "existing stacks use new defaults, previous snapshot intact")
+    yes(crafting_remainder(some(stack.copy()), items) == none, "the declaration was cleared for crafting too")
     yes(items.holds_uncreative(stack) and not items.custom_dispensed(stack) and items.custom_remainder(name.copy()) == none, "clear old metadata")
     yes(not items.custom_places(name.copy()) and items.custom_block_item("testmod:wall") == some(String("other:tool")), "next placer takes over")
     yes(next.items_call_back() != first.items_call_back() and next.caller(REGISTRY_ITEM, id.index()) != none, "update callback mask")
@@ -674,6 +708,8 @@ fn reloadable_items(regs: Registries) {
     removed.crafting.replace(7)
     yes(removed.reload_matches(7) and removed.finish_reload(), "omission retires the item")
     let inactive = removed.append_items(changed, next)!
+    check_remainders(inactive, removed, id, neighbour, STATUS_BAD_HANDLE)
+    yes(crafting_remainder(some(tool), ItemCodecs.new(inactive.copy())) == none, "a retired remainder is left by nothing")
     yes(removed.resolve(REGISTRY_ITEM, name.copy()) == none and removed.entry(REGISTRY_ITEM, id.index()) == none, "retire both plugin lookups")
     yes(removed.items_call_back() == 0 and removed.caller(REGISTRY_ITEM, id.index()) == none, "no stale callbacks")
     yes(removed.is_custom(REGISTRY_ITEM, name.copy()) and ItemCodecs.new(inactive.copy()).saved_stack(stack) == some(stack.copy()), "still readable from saves")
@@ -688,6 +724,7 @@ fn reloadable_items(regs: Registries) {
     yes(register(mut back, REGISTRY_ITEM, "token", edited) == id, "restore in place")
     yes(back.reload_matches(7) and back.finish_reload(), "restore a retired item")
     let restored = back.append_items(inactive, removed)!
+    check_remainders(restored, back, id, neighbour, STATUS_NOT_FOUND)
     yes(ItemCodecs.new(restored).max_stack_size(stack) == 4 and back.named(REGISTRY_ITEM, name)!.id == id.index(), "restore defaults and name")
     var restart = PluginRegistries.of(regs, STATE_COUNT)
     _ = register(mut restart, REGISTRY_ITEM, "token", #"{retired:1b}"#)

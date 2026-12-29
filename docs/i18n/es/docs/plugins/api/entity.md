@@ -473,13 +473,32 @@ int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint
 
 Devuelve 0 si la operación se completa correctamente.
 
+## entity_nbt_remove
+
+Elimina un campo NBT de primer nivel al aplicar el cambio. Si falta el campo, no hace nada. Devuelve `denied` para un jugador y para `id`, `UUID` y `Pos`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.98 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad de esta región. |
+| `name` | `str` | Nombre literal de campo de 1 a 65535 bytes. |
+
+Devuelve 0 si la operación se completa correctamente.
+
 ## entity_body
 
 Lo que una entidad es ahora mismo y sus datos guardados no dicen, también un jugador, como un compound NBT: `number`, el ID que llevan sus paquetes; `box`, su caja de colisión en seis números decimales; `eyes`, a qué altura tiene los ojos; `pose`; `vehicle` y `passengers`, por UUID; `flags`, una lista de lo que se cumple de `water`, `lava`, `rain`, `snow`, `bubbles`, `gliding`, `swimming`, `sneaking`, `sprinting`, `glowing`, `invisible`, `climbing` y `blocking`; `ticks`, cuánto lleva viva; y, si los tiene, `target`, `killer`, `hand` y `using` del objeto que usa, y `last_damage`. La guía de entidades enumera todas las claves.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 550 | 1.900 | net, server | ninguna | `core` | independiente de la versión del protocolo |
+| 1550 | 1.900 | net, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -497,7 +516,7 @@ Uno de los atributos de una entidad, también de un jugador, como un compound NB
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 551 | 1.900 | net, server | ninguna | `core` | independiente de la versión del protocolo |
+| 1551 | 1.900 | net, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
@@ -516,7 +535,7 @@ Instantáneas de todas las entidades cargadas en un mundo: primero los jugadores
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 552 | 1.900 | net, server | ninguna | `core` | independiente de la versión del protocolo |
+| 1552 | 1.900 | net, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -534,7 +553,7 @@ Hace algo a una entidad, también a un jugador, en el acto, de modo que la sigui
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 553 | 1.900 | net, server | `world_write` | `core` | independiente de la versión del protocolo |
+| 1553 | 1.900 | net, server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
@@ -554,7 +573,7 @@ Hace algo en un mundo en el acto, como `entity_act` con una entidad: `explode` y
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 554 | 1.900 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 1554 | 1.900 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);

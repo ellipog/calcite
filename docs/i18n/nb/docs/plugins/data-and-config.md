@@ -120,6 +120,25 @@ Bruk stier som `craft/rank` med små ASCII-bokstaver, sifre, `_`, `-`, `.` eller
 
 `copy_to(mut target, false)` beholder eksisterende verdier. Send inn `true` for å overskrive verdier med samme nøkkel. `bytes()` koder én navnløs NBT-sammensetning med relative stier. `read_bytes(bytes)` erstatter innholdet, og `read_bytes(bytes, false)` slår sammen dataene og bruker de innleste verdiene ved konflikt. Grensen er 64 nøstede beholdere og 2 MiB for både kodede data og beregnet minnebruk. Hvis importen mislykkes, er innholdet uendret.
 
+### Data på en egen blokkenhet {#data-on-a-custom-block-entity}
+
+Bruk `BlockIdentity` med en type som pluginen din har registrert. Kall `initialize` med et nytt positivt serienummer når blokken plasseres. I et senere regionkall sjekker `load_data(ctx, serial)` typen, verdenen, posisjonen og serienummeret. Du får en tom `PersistentData` hvis det ikke er lagret noen post ennå.
+
+`save_data` krever `world_write` og erstatter hele posten når kallet har lyktes. Fram til da gir `load_data` den gamle, så last inn én gang, endre posten og lagre den. Den siste lagringen i et kall gjelder. Bruk `remove` eller `clear` for å fjerne nøkler. Hele blokkenheten må få plass i 1 MiB, ellers mislykkes lagringen med `budget_exceeded`. En blokk som tar plassen til denne, begynner med en tom post. En post som ikke kan leses, gir `bad_layout`, og du nullstiller den ved å lagre en tom `PersistentData`.
+
+Synkronisering er på som standard. Registrer typen med `sync:0b` for å holde posten utenfor vanlige klientoppdateringer. Kommandoer og sikkerhetskopier kan kopiere dataene. Oppbevar hemmeligheter og kontroller eierskap separat.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.block_instances.{BlockIdentity}
+
+pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) ! AbiError {
+    var data = try machine.load_data(ctx, serial)
+    if enabled { try data.set("enabled", true) } else { try data.remove("enabled") }
+    try machine.save_data(ctx, serial, data)
+}
+```
+
 ## Datakall {#data-calls}
 
 Disse virker i en region og i den globale instansen og krever `persistence`.
@@ -166,6 +185,8 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 ```
 
 `keys()` viser navnene i en del, og `paths()` viser stien til hver nøkkel på alle nivåer. `set_defaults` og `add_default` angir reserveverdier. `is_set` ser bort fra dem, og `has` tar dem med. `section` gir en egen kopi. `set` og `remove` endrer kopien i minnet. `encode()` gir kontrollert TOML uten kommentarer eller reserveverdier. Under innlasting legger `write_defaults` til de verdiene i delen som mangler i `config.toml`, også reserveverdiene.
+
+`get_bools` leser en liste med boolske verdier og `get_numbers` en liste med heltall eller flyttall. Én verdi av feil type gjør at lesingen mislykkes. `fill_defaults` fyller inn manglende standardverdier, også i tabeller. Eksisterende lister beholdes som de er. For å legge standardverdier i lag kaller du `set_defaults` med dem som skal gjelde først, og så `fill_defaults` med de neste. `get_defaults()` gir en egen kopi av standardverdiene, også dem som innstillingene overstyrer.
 
 ## Serverens innstillinger for å skjule malm {#server-ore-settings}
 

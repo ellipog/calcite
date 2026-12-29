@@ -654,7 +654,7 @@ Returnerar 0 vid framgång.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 504 | 1.900 | global, server, live | `modded_clients` | `core` | versionstålig |
+| 1504 | 1.900 | global, server, live | `modded_clients` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -672,7 +672,7 @@ Släpper en kanal som pluginen öppnade med `channel_open`. Klienterna får veta
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 505 | 1.900 | global, server, live | `modded_clients` | `core` | versionstålig |
+| 1505 | 1.900 | global, server, live | `modded_clients` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -690,7 +690,7 @@ Skickar en spelare ett eget datapaket på en kanal som pluginen öppnade med `ch
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 506 | 1.900 | region, global, server, live | `modded_clients` | `core` | versionstålig |
+| 1506 | 1.900 | region, global, server, live | `modded_clients` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -710,7 +710,7 @@ Släpper en anslutning som den här pluginen håller kvar sedan `connection_conf
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 642 | 1.900 | region, global, net, server, live | `world_write` | `core` | versionstålig |
+| 1642 | 1.900 | region, global, net, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
@@ -728,7 +728,7 @@ Gör något med en anslutning under konfigurationen eller i spel när nästa tic
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 643 | 1.900 | region, global, net, server, live | `world_write` | `core` | versionstålig |
+| 1643 | 1.900 | region, global, net, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
@@ -748,7 +748,7 @@ Ger de moddar som klienten på `connection` säger att den har, som en namnlös 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 644 | 1.900 | net, region, global, server, live | ingen | `core` | versionstålig |
+| 1644 | 1.900 | net, region, global, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -766,7 +766,7 @@ Resultat: `bytes`. En namnlös binär NBT-lista av compounds.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 663 | 1.900 | global, server, live | `modded_clients` | `core` | versionstålig |
+| 1663 | 1.900 | global, server, live | `modded_clients` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);

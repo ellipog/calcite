@@ -152,7 +152,7 @@ Ergebnis: [`enum:EventFlag`](types.md#eventflag). Die Bits von `EventFlag`.
 
 ## event_subscribe_filtered
 
-Abonniert ein Ereignis für die Entitäten, die ein Filter zulässt. Für alle anderen wird der Handler des Plugins nicht aufgerufen. Das funktioniert bei `entity_death`, `entity_land`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `projectile_hit`, `projectile_enter_liquid` und `portal_use`. Andere Ereignisse ergeben `bad_argument`. Bei beiden Projektilereignissen prüft der Filter das Projektil selbst. Ein Plugin kann ein Ereignis mit jeder Priorität nur einmal abonnieren, mit oder ohne Filter. Ein zweites Mal ergibt `conflict`.
+Abonniert ein Ereignis für die Entitäten, die ein Filter zulässt. Für alle anderen wird der Handler des Plugins nicht aufgerufen. Das funktioniert bei `entity_death`, `entity_land`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `projectile_hit`, `projectile_enter_liquid` und `portal_use`. Andere Ereignisse ergeben `bad_argument`. Bei beiden Projektilereignissen prüft der Filter das Projektil selbst. Ein Plugin kann ein Ereignis mit jeder Priorität nur einmal abonnieren, mit oder ohne Filter. Ein zweites Mal ergibt `conflict`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -196,7 +196,7 @@ Legt fest, auf welchen der sechs Stufen von `EventLevel` das Plugin ein abonnier
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 657 | 1.900 | region, global, net, server, live | `events` | `core` | versionsunabhängig |
+| 1657 | 1.900 | region, global, net, server, live | `events` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels);

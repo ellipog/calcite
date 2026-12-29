@@ -186,13 +186,27 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 
 結果: `str`. `world` などの名前。
 
+## server_plugins
+
+有効なプラグインを読み込み順に一覧にします。新しいバージョンは引き継ぎが完了した時点で一覧に現れます。1 MiB を超えると `budget_exceeded` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 487 | 1.103 | region, global, net, server, live | `messaging` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `str`. 1 行に 1 組の `id version`。行のそれより後ろにあるデータは読み飛ばしてください。今後のバージョンで追加される可能性があります。ビルドメタデータは省きます。有効なプラグインがなければ空です。
+
 ## scoreboard_read
 
 ワールドのスコアボードの現在の状態。この呼び出しが求めた変更は含みません。ゲームが保存する形の NBT compound で、`Objectives`、`PlayerScores`、`DisplaySlots`、`Teams` を持ち、空のものは省略されます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 508 | 1.900 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 1508 | 1.900 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_scoreboard_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -206,7 +220,7 @@ int32_t calcite_v1_scoreboard_read(uint64_t ctx, uint8_t* out_ptr, size_t out_ca
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 509 | 1.900 | global, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 1509 | 1.900 | global, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_scoreboard_change(uint64_t ctx, const uint8_t* changes_ptr, size_t changes_len);
@@ -224,7 +238,7 @@ int32_t calcite_v1_scoreboard_change(uint64_t ctx, const uint8_t* changes_ptr, s
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 510 | 1.900 | region, global, net, server, live | `moderation` | `core` | プロトコルバージョンに非依存 |
+| 1510 | 1.900 | region, global, net, server, live | `moderation` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_access_read(uint64_t ctx, uint32_t list, uint8_t* out_ptr, size_t out_cap);
@@ -242,7 +256,7 @@ int32_t calcite_v1_access_read(uint64_t ctx, uint32_t list, uint8_t* out_ptr, si
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 511 | 1.900 | global, server, live | `moderation` | `core` | プロトコルバージョンに非依存 |
+| 1511 | 1.900 | global, server, live | `moderation` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_access_change(uint64_t ctx, uint32_t list, const uint8_t* entry_ptr, size_t entry_len, uint32_t add);
@@ -262,7 +276,7 @@ int32_t calcite_v1_access_change(uint64_t ctx, uint32_t list, const uint8_t* ent
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 512 | 1.900 | region, global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 1512 | 1.900 | region, global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_server_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -276,7 +290,7 @@ int32_t calcite_v1_server_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_ca
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 513 | 1.900 | global, server, live | `console` | `core` | プロトコルバージョンに非依存 |
+| 1513 | 1.900 | global, server, live | `console` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_server_set_setting(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* value_ptr, size_t value_len);
@@ -295,7 +309,7 @@ int32_t calcite_v1_server_set_setting(uint64_t ctx, const uint8_t* name_ptr, siz
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 515 | 1.900 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 1515 | 1.900 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_server_data_version(uint64_t ctx, int32_t* out);
@@ -309,7 +323,7 @@ int32_t calcite_v1_server_data_version(uint64_t ctx, int32_t* out);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 641 | 1.900 | region, global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 1641 | 1.900 | region, global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
@@ -327,7 +341,7 @@ int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* ou
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 670 | 1.900 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 1670 | 1.900 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_server_time_zone(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

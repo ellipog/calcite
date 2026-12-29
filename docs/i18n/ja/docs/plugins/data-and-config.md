@@ -120,6 +120,25 @@ pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError 
 
 `copy_to(mut target, false)` は既存の値を保持します。同じキーの値を上書きするには `true` を渡します。`bytes()` は相対パスを持つ無名の NBT 複合タグを 1 つエンコードします。`read_bytes(bytes)` は内容を置き換え、`read_bytes(bytes, false)` は同じキーの場合に読み込んだ値を優先してマージします。コンテナの入れ子は 64 段までで、エンコード後のサイズと計上されるメモリの上限はそれぞれ 2 MiB です。読み込みに失敗しても内容は変わりません。
 
+### 独自のブロックエンティティのデータ {#data-on-a-custom-block-entity}
+
+プラグインが登録した型に `BlockIdentity` を使います。設置時に、新しい正のシリアル番号を渡して `initialize` を呼び出します。次回以降のリージョンコールバックで `load_data(ctx, serial)` が型、ワールド、位置、シリアル番号を確認します。まだレコードがなければ空の `PersistentData` を返します。
+
+`save_data` には `world_write` が必要で、呼び出しが成功した後にレコード全体を置き換えます。それまで `load_data` は古いレコードを返すため、一度だけ読み込み、変更してから保存してください。1 回の呼び出しで複数回保存した場合は、最後のものが有効です。キーの削除には `remove` または `clear` を使います。ブロックエンティティ全体の上限は 1 MiB で、超えると保存は `budget_exceeded` で失敗します。同じ位置に置き換わったブロックは空のレコードから始まります。読み取れないレコードは `bad_layout` で失敗し、空の `PersistentData` を保存するとリセットできます。
+
+同期は既定で有効です。通常のクライアント更新にレコードを含めない場合は、型の登録時に `sync:0b` を指定します。コマンドやバックアップでデータをコピーできます。機密情報は別に保管し、所有権は個別に確認してください。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.block_instances.{BlockIdentity}
+
+pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) ! AbiError {
+    var data = try machine.load_data(ctx, serial)
+    if enabled { try data.set("enabled", true) } else { try data.remove("enabled") }
+    try machine.save_data(ctx, serial, data)
+}
+```
+
 ## データの呼び出し {#data-calls}
 
 これらはリージョンとグローバルインスタンスで使え、`persistence` が必要です。
@@ -166,6 +185,8 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 ```
 
 `keys()` はセクション内の名前を、`paths()` はすべての階層のキーのパスを列挙します。`set_defaults` と `add_default` で指定した補完値は、`is_set` の判定には含まれず、`has` の判定には含まれます。`section` は独立したコピーを返します。`set` と `remove` はメモリ上のコピーを編集します。`encode()` はコメントと補完値を除いた検証済みの TOML を生成します。読み込み時に `write_defaults` を呼び出すと、セクションの値のうち `config.toml` にないものが、補完値も含めて追加されます。
+
+`get_bools` は真偽値の配列を、`get_numbers` は整数や浮動小数点数の配列を読み取ります。型が異なる値が一つでもあると読み取りに失敗します。`fill_defaults` はテーブル内を含め、既定値の足りない項目だけを補います。既存の配列はそのまま残ります。既定値を重ねるには、優先する値で `set_defaults` を呼び出してから、次の値で `fill_defaults` を呼び出します。`get_defaults()` は設定で上書きされた値も含め、既定値の独立したコピーを返します。
 
 ## サーバーの鉱石の非表示設定 {#server-ore-settings}
 

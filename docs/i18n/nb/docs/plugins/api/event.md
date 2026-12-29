@@ -152,7 +152,7 @@ Resultat: [`enum:EventFlag`](types.md#eventflag). Bitene i `EventFlag`.
 
 ## event_subscribe_filtered
 
-Abonnerer på en hendelse for entitetene et filter slipper gjennom, så håndtereren ikke kalles for de andre. Det virker for `entity_death`, `entity_land`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `projectile_hit`, `projectile_enter_liquid` og `portal_use`, og gir `bad_argument` for andre hendelser. For begge prosjektilhendelsene sjekker filteret selve prosjektilet. En plugin kan abonnere på en hendelse én gang per prioritet, med eller uten filter. Andre gang returneres `conflict`.
+Abonnerer på en hendelse for entitetene et filter slipper gjennom, så håndtereren ikke kalles for de andre. Det virker for `entity_death`, `entity_land`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `projectile_hit`, `projectile_enter_liquid` og `portal_use`, og gir `bad_argument` for andre hendelser. For begge prosjektilhendelsene sjekker filteret selve prosjektilet. En plugin kan abonnere på en hendelse én gang per prioritet, med eller uten filter. Andre gang returneres `conflict`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -196,7 +196,7 @@ Sier på hvilke av de seks nivåene i `EventLevel` pluginen hører en innebygd h
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 657 | 1.900 | region, global, net, server, live | `events` | `core` | versjonsuavhengig |
+| 1657 | 1.900 | region, global, net, server, live | `events` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels);

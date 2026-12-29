@@ -420,7 +420,7 @@ Returnerer 0 når kallet lykkes.
 
 ## player_entity
 
-Returnerer entiteten til en lokal spiller for `entity_snapshot`. Handlet blir ugyldig når spilleren respawner, bytter verden eller kobler fra. De andre entitetskallene godtar det også, unntatt `entity_remove` og `entity_nbt_merge`, som gir `denied` for en spiller.
+Returnerer entiteten til en lokal spiller for `entity_snapshot`. Handlet blir ugyldig når spilleren respawner, bytter verden eller kobler fra. De andre entitetskallene godtar det også, unntatt `entity_remove`, `entity_nbt_merge` og `entity_nbt_remove`, som gir `denied` for en spiller.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1481,13 +1481,32 @@ int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const 
 
 Resultat: `i64`. Et positivt forespørselsnummer. Det bekrefter ennå ingen ankomst.
 
+## player_reconfigure
+
+Ber om ny konfigurering for en spiller i spill. Krever også `modded_clients`. Ved neste tickbarriere gjelder den første forespørselen for hver spiller. Etter at registrene er synkronisert, kjøres bare den valgte oppgaven fra dette programtillegget. Bruk `config_task_finish` i oppgavens nettverkstilbakekall for å fortsette spillet eller avvise klienten. Et vellykket kall legger forespørselen i kø. Returnerer `conflict` for en opptatt spiller, `unsupported` for en oversatt eller gateway-tilkoblet klient og under opptak, `denied` for oppgaven til en annen plugin og `wrong_phase` for en spiller som er død eller allerede konfigureres.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | `player_admin` | `modded_clients` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+| `task` | [`handle:config_task`](README.md#handles) | En konfigureringsoppgave registrert av dette programtillegget. |
+
+Returnerer 0 når kallet lykkes.
+
 ## players_known
 
 Alle med lagrede data på denne serveren, pålogget eller ikke. Kallet leser navnene på filene, så det er for en liste noen har bedt om, og ikke for hvert tick. En spiller som er her for første gang, er ikke med før vedkommende er lagret.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 514 | 1.900 | server | ingen | `core` | versjonsuavhengig |
+| 1514 | 1.900 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1501,7 +1520,7 @@ Hvor langt en spiller har kommet med en advancement, etter det dette kallet har 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 520 | 1.900 | server | ingen | `core` | versjonsuavhengig |
+| 1520 | 1.900 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -1520,7 +1539,7 @@ Gir en spiller ett kriterium i en advancement, eller tar det tilbake. Det siste 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 521 | 1.900 | server | `world_write` | `core` | versjonsuavhengig |
+| 1521 | 1.900 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
@@ -1541,7 +1560,7 @@ Får en spiller til å holde en annen plass på hurtiglinjen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 534 | 1.900 | server | `world_write` | `core` | versjonsuavhengig |
+| 1534 | 1.900 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
@@ -1560,7 +1579,7 @@ Hvor lenge en spiller må vente før en gruppe gjenstander kan brukes igjen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 535 | 1.900 | server | ingen | `core` | versjonsuavhengig |
+| 1535 | 1.900 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
@@ -1579,7 +1598,7 @@ Setter hvor lenge en spiller må vente før en gruppe gjenstander kan brukes igj
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 536 | 1.900 | server | `world_write` | `core` | versjonsuavhengig |
+| 1536 | 1.900 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
@@ -1599,7 +1618,7 @@ Oppskriftene i oppskriftsboka til en spiller.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 546 | 1.900 | server | ingen | `core` | versjonsuavhengig |
+| 1546 | 1.900 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1617,7 +1636,7 @@ Legger oppskrifter i oppskriftsboka til en spiller, eller tar dem ut av den. ID-
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 547 | 1.900 | server | `world_write` | `core` | versjonsuavhengig |
+| 1547 | 1.900 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
@@ -1637,7 +1656,7 @@ Lager en spiller uten klient: i spillerlisten og i verdenen som alle andre, og l
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 666 | 1.900 | server | `world_write` | `core` | versjonsuavhengig |
+| 1666 | 1.900 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_add(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out);

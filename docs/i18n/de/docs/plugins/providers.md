@@ -528,4 +528,24 @@ Provider 10, Operation 0 (`offers`), läuft nur, wenn der Server neue Angebote a
 
 Nach der Operations-ID als `u32` in Little-Endian-Reihenfolge folgt ein unbenannt übertragenes NBT-Compound mit den Zeichenketten `trader` und `profession` sowie dem Ganzzahlfeld `level`. Fahrende Händler verwenden `minecraft:none` und Stufe 1. Gib eine unbenannte NBT-Liste mit den gespeicherten Angebots-Compounds zurück. Sie enthalten `buy`, `sell`, optional `buyB` sowie die gespeicherten Felder für Preis, Vorrat und Erfahrungspunkte. Eine leere Liste unterdrückt diese Angebote. Bei einem Fehler oder einer ungültigen Liste verwendet der Server die Vanilla-Angebote. Der Server verwaltet weiterhin Nachschub, Preise, Zahlungen und Erfahrungspunkte.
 
+Übergebe in einem `@override` die Werte `op` und `input` an `TradeDraw.read`. Für einen direkten Aufruf erwartet `TradeDraw.from_input` die Daten einschließlich der Operations-ID. Diese Funktion ergänzt die Antwort von `call_next` für einen Bibliothekar der Stufe 2 um ein Buch.
+
+```calx
+import calcite.{AbiError}
+import calcite.trade_offers.{TradeDraw, TradeItem, TradeOffer, read_offers, write_offers}
+
+fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiError {
+    let draw = try TradeDraw.read(op, input)
+    if draw.profession != "minecraft:librarian" or draw.level != 2 { return delegated.copy() }
+    var offers = try read_offers(delegated)
+    var book = TradeOffer.new(TradeItem.new("minecraft:emerald"), TradeItem.new("minecraft:book"))
+    book.buy_b = some(TradeItem.new("minecraft:leather", 2))
+    book.xp = 3
+    offers.push(book)
+    return try write_offers(offers)
+}
+```
+
+`read_offers` liefert unabhängige Kopien in der Reihenfolge der Ziehung. Die Anzahl pro `TradeItem` liegt zwischen 1 und 99. Bei der Bezahlung müssen die angegebenen Komponenten genau übereinstimmen. Nur beim Ergebnis lässt sich eine Komponente mit einem leeren Verbund unter einem Schlüssel mit dem Präfix `!` entfernen. `write_offers` prüft die gespeicherten Zahlen und begrenzt sowohl die kodierte Größe als auch den angerechneten Speicherbedarf auf je 1 MiB. Der Server prüft die Namen der Gegenstände und Komponenten und berechnet den Preis für den Kunden.
+
 Weitere Informationen findest du in der Referenz zu [Provider-Funktionen](api/provider.md) und [Providern](api/providers.md).

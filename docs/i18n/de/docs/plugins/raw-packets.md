@@ -80,6 +80,8 @@ Für jedes vom Client gesendete Paket erfolgt ein Netzwerkaufruf. Dieser belaste
 | --- | --- | --- |
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
 | `channel_register`, `channel_open`, `channel_close`, `player_send_payload`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
+| `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
+| `player_reconfigure` | `player_admin`, `modded_clients` | `modded_clients` |
 
 `connection_player` benötigt keine Berechtigung. Die [Referenz](api/net.md) nennt für jeden Verbindungs- und Frame-Aufruf eines Protokollübersetzers die erforderliche Berechtigung.
 
@@ -237,7 +239,11 @@ Netzwerkaufrufe haben keinen Zugriff auf die Welt. Um im Spiel auf Nutzdaten zu 
 
 ## Konfigurationsaufgaben {#configuration-tasks}
 
-`config_task_register(name)` registriert beim Laden eine Aufgabe. Beim Eintritt in die Konfiguration reiht jede Verbindung die Aufgaben der Plugins ein. Sobald die Server-Registries mit dem Client synchronisiert sind, laufen die Aufgaben in der Reihenfolge ihrer Registrierung. Die Konfiguration endet erst, wenn alle Aufgaben abgeschlossen sind.
+`config_task_register(name)` registriert beim Laden eine Aufgabe. Bei der Anmeldung führt die Verbindung nach dem Registry-Abgleich alle Aufgaben in der Reihenfolge ihrer Registrierung aus und wartet jeweils auf den Abschluss.
+
+Um eine Aufgabe für einen Spieler im Spiel zu wiederholen, rufe `player_reconfigure(player, task)` im Bereich seiner Region oder des Servers auf. Dazu brauchst du `player_admin` und `modded_clients`. Die Aufgabe muss dein Plugin registriert haben. Ein erfolgreicher Aufruf reiht die Anfrage ein, und der Aufruf der Aufgabe selbst zeigt, dass sie ausgeführt wurde. Ein beschäftigter Spieler ergibt `conflict`: wenn er schläft, ein Menü geöffnet hat, Gegenstände am Mauszeiger oder im Handwerksfeld hat oder gerade erst beigetreten ist oder teleportiert wurde. Frag etwas später noch einmal. Ein Client, den ein Plugin übersetzt oder der über ein Gateway kam, ergibt `unsupported`, ebenso jede Anfrage während einer Aufzeichnung oder Wiedergabe. Die Tick-Barriere kann eine Anfrage trotzdem verwerfen, wenn der Spieler im selben Tick beschäftigt wurde, ein anderes Plugin zuerst gefragt hat oder der Server stoppt, neu startet oder die Registries wechselt.
+
+Der Spieler bleibt in der Welt und andere Spieler können beitreten. Sobald der Client den Wechsel bestätigt und die Registries abgeglichen hat, läuft nur die gewählte Aufgabe. Mit `connection_state_write` und `connection_state_read` kannst du dir eine frühere Ausführung merken. Antworte im Callback der Aufgabe mit `config_task_finish`. Die Zustimmung leitet die letzte Bestätigung des Clients ein. Bei Ablehnung, Fehler, Deaktivierung oder Austausch des zuständigen Plugins sowie nach 30 Sekunden für den gesamten Vorgang wird die Verbindung getrennt. Die üblichen Fristen für Clientbestätigungen gelten weiterhin. Bis dahin kann der Spieler nichts tun, aber weiterhin Schaden nehmen. Wähle also einen sicheren Moment.
 
 Eine Aufgabe beginnt als `CALL_KIND_CONFIG_TASK` im Netzwerk-Scope. Ziel ist das Handle der Aufgabe. Als Eingabe erhält sie die bisher vom Client angemeldeten Kanäle, getrennt durch NUL-Bytes. Die Aufgabe kann sofort enden oder auf den Client warten. Während der Wartezeit löst jede Sendung auf einem Kanal des Plugins einen weiteren Aufruf der Aufgabe aus. Die Eingabe beginnt mit dem Kanalnamen als Protokollzeichenkette (Länge als VarInt, dann UTF-8). Darauf folgen die Nutzdaten.
 

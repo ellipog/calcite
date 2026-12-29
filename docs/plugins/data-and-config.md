@@ -120,6 +120,25 @@ Use paths like `craft/rank` with lowercase ASCII letters, digits, `_`, `-`, `.` 
 
 `copy_to(mut target, false)` keeps existing values. Pass `true` to overwrite matches. `bytes()` encodes one unnamed NBT compound with relative paths. `read_bytes(bytes)` replaces the contents and `read_bytes(bytes, false)` merges, keeping incoming values on conflicts. The limit is 64 nested containers and 2 MiB both encoded and accounted. A failed import leaves the contents unchanged.
 
+### Data on a custom block entity
+
+Use `BlockIdentity` with a type your plugin registered. Call `initialize` with a fresh positive serial on placement. In a later region callback, `load_data(ctx, serial)` checks the type, world, position and serial. It returns an empty `PersistentData` if the placement has no record yet.
+
+`save_data` needs `world_write` and replaces the whole record once the call has succeeded. Until then `load_data` gives the old one, so load once, change the record and save it. The last save in a call wins. Use `remove` or `clear` to take keys out. The entire block entity must fit in 1 MiB, or the save fails with `budget_exceeded`. A block that takes this one's place starts with an empty record. One that can't be read fails with `bad_layout`, and saving an empty `PersistentData` resets it.
+
+Sync is on by default. Register the type with `sync:0b` to keep the record out of ordinary client updates. Commands and backups can copy the data. Keep secrets and ownership checks separate.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.block_instances.{BlockIdentity}
+
+pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) ! AbiError {
+    var data = try machine.load_data(ctx, serial)
+    if enabled { try data.set("enabled", true) } else { try data.remove("enabled") }
+    try machine.save_data(ctx, serial, data)
+}
+```
+
 ## Data calls
 
 These work in a region and the global instance, and need `persistence`.
@@ -166,6 +185,8 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 ```
 
 `keys()` lists the names in a section, and `paths()` the path of every key at every depth. `set_defaults` and `add_default` supply fallback values. `is_set` ignores them and `has` includes them. `section` returns a separate snapshot. `set` and `remove` edit a snapshot in memory. `encode()` produces checked TOML without comments or fallback values. During load, `write_defaults` adds the section's values, fallback values included, to `config.toml` where the file lacks them.
+
+`get_bools` reads an array of booleans and `get_numbers` an array of integers or floats. A single value of the wrong type fails the read. Use `fill_defaults` to fill gaps in the current defaults, including inside tables. It keeps existing arrays whole. To layer defaults, call `set_defaults` with the ones that should win, then `fill_defaults` with the next. `get_defaults()` returns a separate copy of the defaults, even where a setting hides one.
 
 ## Server ore settings
 
