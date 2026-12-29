@@ -61,6 +61,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 ```calx
 import calcite.{AbiError, GlobalCtx, RegionCtx}
 import calcite.attrs.{plugin}
+import calcite.combat_items.{AttackRange, BlocksAttacks, DamageReduction}
 import calcite.item_types.{ItemType, register_private_component}
 import calcite.items.{edit_item, new_item}
 import calcite.kit.{Part}
@@ -99,11 +100,24 @@ pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
     try item.set("smith:charges", Tag.Int(n - 1))
     return some(try item.build(ctx))
 }
+
+pub fn parry(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    var reach = (try AttackRange.read(ctx, item)) ?? AttackRange()
+    var guard = (try BlocksAttacks.read(ctx, item)) ?? BlocksAttacks()
+    reach.max_reach = 4.0f32
+    guard.damage_reductions = [DamageReduction { factor: 0.5f32 }]
+    try reach.set(mut item)
+    try guard.set(mut item)
+    return try item.build(ctx)
+}
 ```
 
 在同一次区域回调中，将 `inventory_get` 读取的当前物品传给 `spend`，仅在返回 `some` 时调用 `inventory_set`。`build` 验证整组物品，不修改背包。请勿写回上一次回调的快照。
 
 `change` 检查修改记录，`component` 读取实际生效的值。`unset` 屏蔽默认值，`reset` 恢复默认值，`copy_component` 复制一个解析后的值。`set` 可设置编解码器支持的持久化组件。`Tool` 按顺序分别判断挖掘速度和掉落资格。`modifier` 替换一个属性与 ID 的组合，`on_consume` 追加一个效果。
+
+`parry` 将普通攻击的最大距离设为四格，并在格挡时将符合条件的攻击伤害减半。没有 `attack_range` 的物品使用玩家的 `entity_interaction_range`。经过 `parry` 后改用该组件的值，碰撞箱边距为 0.3，创造模式的攻击距离为 5。`read` 会读取继承的值，若组件不存在则返回 `none`。`set` 只替换该组件。`damage_reductions` 中所有匹配的规则都会依次生效。列表为空时不会减免伤害。`types` 或 `bypassed_by` 使用 `REGISTRY_DAMAGE_TYPE` 的 `RegistrySet`，物品损耗使用 `BlockingWear`，音效使用 `SoundEvent`。
 
 `put_data` 和 `put_tag` 将带命名空间的数据存入客户端可见的 `custom_data`。请勿依赖这些值判定剩余次数或所有权。私有组件只保留在服务器上，其他服务器插件也可读取。
 
@@ -159,6 +173,26 @@ pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
 | `calcite.item_instances` | 独一无二的物品。每个物品都有一个序列号和一个修订号，存放在私有组件和一条保存的记录中，旧修订号的副本会被拒绝。只能从全局实例调用。模块开头的注释说明了如何安全地发放物品。 |
 | `calcite.item_models` | 供构建工具使用：生成资源包（`ModelPack`）的物品定义、模型、纹理和装备文件，在打包之前放入插件的文件夹。 |
 
+### 打包前检查图片文件 {#check-image-files-before-packing}
+
+`TextureAsset.new` 把 ID 与 PNG 文件关联起来。`identifier()` 返回 ID，`texture_path()` 返回资源键，`file()` 返回相对于插件根目录的路径。`TextureAsset.from_file` 可以按常规路径推断 ID。显式传入第二个键只描述客户端原本查找图片的位置，无法让客户端改用其他路径。
+
+显式路径必须指向 `textures/` 下的 PNG 文件，例如 `smith:textures/entity/ash.png`。动物皮肤和穿戴的装备应将动画参数设为 `none`。动画元数据适用于图集中的精灵，例如方块和物品纹理。
+
+```calx
+import calcite.{AbiError}
+import calcite.item_models.{ModelPack, TextureAsset}
+import calcite.variants.{SkinVariant}
+
+pub fn check_skin(pack: mut ModelPack, skin: SkinVariant, png: List<u8>) -> List<String> ! AbiError {
+    let ash = try TextureAsset.new("smith:entity/wolf/ash")
+    try pack.add_texture(ash, png, none)
+    return try pack.missing_textures(try skin.textures())
+}
+```
+
+`SkinVariant.textures()` 先列出成年动物的图片，每张图片只列一次。`EquipmentLayers.textures()` 按绘制顺序列出图片。不同身体部位可能用同一个 ID 引用不同文件。`missing_textures` 默认只列出当前命名空间中缺少的文件，并去除重复项。将 `include_external` 设为 `true` 可一并列出其他命名空间的文件。检查仅涵盖本次构建已添加的文件。
+
 ### 装备套装和属性 {#equipment-sets-and-stats}
 
 `calcite.equipment` 在 `"player_equipment_changed"` 处理函数中读取玩家穿戴的装备。`set_count(e, pieces)` 统计玩家穿戴了套装中的几件，`Bonuses` 收集最多八个效果，并通过 [`player_equipment_effects`](players.md#gear-bonuses) 发送。`calcite.item_stats` 对玩家穿戴的装备累加插件自己定义的某个数值，例如暴击率。这个数值有什么作用由插件决定。
@@ -190,12 +224,39 @@ pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
+### 烟火之星与烟花火箭 {#firework-stars-and-rockets}
+
+`copy_star` 将烟火之星的效果追加到烟花火箭的效果列表末尾。两个槽位的内容都保持不变。如果任一组件缺失或已被屏蔽，函数会返回 `none`。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.fireworks.{FireworkExplosion, Fireworks}
+import calcite.items.{edit_item}
+
+pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? ! AbiError {
+    if star.is_empty() or rocket.is_empty() { return none }
+    let source = try edit_item(ctx, star)
+    var target = try edit_item(ctx, rocket)
+    let effect = try FireworkExplosion.read(ctx, source) else return none
+    var show = try Fireworks.read(ctx, target) else return none
+    show.explosions.push(effect)
+    try show.set(mut target)
+    return some(try target.build(ctx))
+}
+```
+
+使用 `FireworkExplosion` 创建烟火之星，并用 `FireworkShape` 指定形状。`colors` 和 `fade_colors` 会保留有符号整数值、重复项及原有顺序。`has_trail` 与 `has_twinkle` 可以单独设置。一枚火箭最多可有 256 个效果。`flight_duration` 的取值范围为 0 到 255。普通火箭继承的值为 1，空的 `Fireworks` 组件则使用 0。
+
 ## 不使用 SDK 构建堆叠 {#building-stacks-without-the-sdk}
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `item_make(item, count, components)` | 用 `item`（物品的注册表条目）构建一个数量为 `count` 的堆叠，并带上 `components`：一个数据组件补丁复合标签，格式与堆叠的 `components` 相同，ID 前加 `!` 表示移除该组件；不带组件时传入空字节。以 NBT 形式返回该堆叠，格式与 `inventory_set` 接受的相同。堆叠按原版检查由命令物品参数构建的堆叠的方式检查：每个组件按其编解码器检查，数量须在 1 到物品的最大堆叠数量之间。 | 条目不是物品时返回 `bad_handle`。空气、数量不在 1 到最大堆叠数量之间、组件类型不存在、值不被其编解码器接受、插件组件只发送而不保存、`custom_data` 设置了 `"calcite:item"`、堆叠的 NBT 超过 2 MiB，或 `components` 不是复合标签时返回 `bad_argument`。`components` 不是 NBT 时返回 `bad_layout`。世界尚未加载注册表时（如在 `on_load` 中）返回 `wrong_phase`。 |
 | `item_component(stack, component)` | 根据组件类型的注册表条目，以 NBT 形式返回堆叠的某个数据组件：堆叠自身的值，否则为物品的默认值。两者都没有时，或堆叠为空时，返回空字节。 | 条目不是组件类型时返回 `bad_handle`。堆叠无法读取为堆叠时返回 `bad_argument`。`stack` 不是 NBT 时返回 `bad_layout`。世界尚未加载注册表时返回 `wrong_phase`。 |
+| `item_potion(stack)` | 读取物品堆叠的药水内容、生效前的基础效果和显示颜色。不会施加效果。 NBT 复合标签，包含已保存的 `contents`、列表 `base_effects` 和 32 位整数 `color`。组件缺失或物品堆叠为空时返回空字节串。 | `bad_argument`, `bad_layout`, `wrong_phase` |
+| `item_crafting_remainder(item)` | 返回一份原料通常会在合成栏中留下的物品。留下的数量是一个，带有默认组件。 | 没有剩余物品或该物品不可用时返回 `not_found`。条目无效、物品已停用或条目属于其他注册表时返回 `bad_handle`。加载期间或物品注册表尚未就绪时返回 `wrong_phase`。 |
+
+水桶会留下空桶。注册自定义物品前，可将 `ItemType.crafting_remainder` 设为 `some(String("minecraft:bowl"))` 等值。复制书等配方可自行决定留下什么。`minecraft:use_remainder` 组件用于确定使用物品后留下的物品。
 
 ```calx
 let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")
@@ -204,6 +265,18 @@ var patch = List<u8>()
 encode_any(parse_snbt("\{'minecraft:damage': 5, 'minecraft:custom_name': 'Edge'\}")!, mut patch)
 let edge = try ctx.item_make(sword, 1, patch)
 let worn = try ctx.item_component(edge, damage)    // 5, as NBT
+```
+
+编辑药水或药箭时应把基础效果分开。把它们加入自定义效果列表会导致重复施加。`effects()` 按顺序列出两组效果，持续时间均未缩放。
+
+```calx
+import calcite.potions.{potion_of}
+
+if let info = try potion_of(ctx, stack) {
+    var contents = info.contents.copy()
+    contents.custom_color = some(0x3366cc)
+    try contents.apply(mut edit)
+}
 ```
 
 ## 虚拟容器 {#virtual-containers}

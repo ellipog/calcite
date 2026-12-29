@@ -517,7 +517,7 @@ pub struct ItemCodecs {
     // The effect components each enchantment has effects of, by its ID in the `enchantment`
     // registry, read once with the codecs, `effect_components`. Shared so copying `ItemCodecs`
     // stays O(1).
-    enchantment_effects: Shared<List<List<String>>> = Shared(List<List<String>>())
+    enchantment_effects: Shared<List<EffectNames>> = Shared(List<EffectNames>())
     default_max_stacks: Shared<Map<String, i32>> = Shared(Map<String, i32>())
     // Precomputed 64-bit masks of built-in `minecraft:game_event` entry IDs (0..60) for the five
     // vibration tags checked on every `game_events.post`.
@@ -538,29 +538,43 @@ impl HeldJson for ItemCodecs {
     }
 }
 
-// The effect components each enchantment of `registries`' `enchantment` registry has effects
-// of, by its ID: those of its definition's `effects` that are a list holding a compound, as an
-// enchantment's effects of one are read; none for one whose definition doesn't read, as
-// `named_enchantments` leaves it out.
-fn effect_components(registries: Registries) -> List<List<String>> {
-    var out = List<List<String>>()
+// A unit effect counts for EnchantmentHelper.has, but it has no list of effects to run.
+struct EffectNames {
+    present: List<String> = List<String>()
+    // Names whose effect list in the network definition contains at least one compound.
+    lists: List<String> = List<String>()
+}
+
+fn effect_components(registries: Registries) -> List<EffectNames> {
+    var out = List<EffectNames>()
     let place = registries.find(String("minecraft:enchantment")) else return out
     for i in 0..registries.synced[place].contents.len() {
-        var kinds = List<String>()
+        var kinds = EffectNames()
         var at: usize = 0
         var accounter = Accounter.unlimited()
         let read = match read_any(registries.synced[place].contents[i], mut at, mut accounter) {
             ok(t) => t,
             err(_) => Tag.End,
         }
+        // The presence check reads the server definition. Keep the existing list check
+        // on the network definition when a plugin supplied a separate server entry.
+        let separate = i < registries.synced[place].full.len() and not registries.synced[place].full[i].is_empty()
+        if separate {
+            if let Tag.Compound(m) = registries.synced[place].server_tag(i) {
+                if let Tag.Compound(effects) = m.find("effects") {
+                    for (name, _) in effects { kinds.present.push(name.copy()) }
+                }
+            }
+        }
         if let Tag.Compound(m) = read {
             if m.contains("effects") {
                 if let Tag.Compound(effects) = m["effects"] {
                     for (name, v) in effects {
+                        if not separate { kinds.present.push(name.copy()) }
                         let Tag.List(list) = v else continue
                         for each in list {
                             if let Tag.Compound(_) = each {
-                                kinds.push(name.copy())
+                                kinds.lists.push(name.copy())
                                 break
                             }
                         }
@@ -634,7 +648,18 @@ impl ItemCodecs {
         let ext = self.registries.value.item_extensions else return none
         if ext.value.remainders.is_empty() { return none }
         let left = ext.value.remainders.find(name) else return none
+        // A retired item still has its slot for old saves, but nothing new is made of it.
+        if ext.value.retired.contains(left) { return none }
         return if self.builtin_id("item", left.copy()) == none { none } else { some(left.copy()) }
+    }
+
+    /// `Item.canFitInsideContainerItems` of the item `name`: whether it goes in a shulker box or a
+    /// bundle. Anything does but a shulker box, `BlockItem`'s of a `ShulkerBoxBlock`, which are the
+    /// plain one and its 16 dyed ones (CAL-144), and what a plugin's item says of itself.
+    pub fn fits_in_containers(self, name: String) -> bool {
+        if name.starts_with("minecraft:") { return name != "minecraft:shulker_box" and not name.ends_with("_shulker_box") }
+        let ext = self.registries.value.item_extensions else return true
+        return not ext.value.unboxed.contains(name)
     }
 
     /// The component a plugin's item predicate `name` tests a field of, and which.
@@ -1567,17 +1592,16 @@ impl ItemCodecs {
     /// `minecraft:prevent_armor_change`, as `EnchantmentHelper.has` finds it: each enchantment's
     /// `effects`, as the registry's contents have it.
     pub fn has_enchantment_effect(self, stack: Tag, effect: String) -> bool {
-        for (_, m) in self.enchantments(stack) {
-            if not m.contains("effects") {
-                continue
-            }
-            match m["effects"] {
-                Tag.Compound(e) => {
-                    if e.contains(effect.copy()) {
-                        return true
-                    }
-                },
-                _ => {},
+        let found = self.component(stack, String("minecraft:enchantments")) else return false
+        let Tag.Compound(levels) = found else return false
+        if levels.is_empty() { return false }
+        let place = self.registries.value.find(String("minecraft:enchantment")) else return false
+        for (k, _) in levels {
+            let ok(key) = Identifier.parse(k.copy()) else continue
+            let n = self.registries.value.synced[place].id(key) else continue
+            let i = usize.wrap(n)
+            if i < self.enchantment_effects.value.len() and self.enchantment_effects.value[i].present.contains(effect) {
+                return true
             }
         }
         return false
@@ -1753,7 +1777,7 @@ impl ItemCodecs {
             if i >= self.enchantment_effects.value.len() {
                 continue
             }
-            for each in self.enchantment_effects.value[i] {
+            for each in self.enchantment_effects.value[i].lists {
                 if each == component {
                     return true
                 }
