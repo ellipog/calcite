@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 91u
-#define CALCITE_V1_ABI_VERSION 0x1005bu
-#define CALCITE_V1_FN_COUNT 481u
+#define CALCITE_V1_ABI_MINOR 92u
+#define CALCITE_V1_ABI_VERSION 0x1005cu
+#define CALCITE_V1_FN_COUNT 482u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2514,6 +2514,7 @@ typedef struct CalciteHostV1 {
     int32_t (*live_hook_retrieve)(void* host, uint64_t ctx, uint64_t hook, uint32_t hand);
     int32_t (*player_teleport_request)(void* host, uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int64_t* out);
     int32_t (*item_crafting_remainder)(void* host, uint64_t ctx, uint64_t item, uint64_t* out);
+    int32_t (*player_reconfigure)(void* host, uint64_t ctx, uint64_t player, uint64_t task);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4891,6 +4892,12 @@ CALCITE_V1_IMPORT("player_teleport_request") int32_t calcite_v1_player_teleport_
  * registries are ready. (ID 480)
  */
 CALCITE_V1_IMPORT("item_crafting_remainder") int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t* out);
+/* Requests another configuration for a player in play. Also requires `modded_clients`. At the next
+ * tick barrier the first request for the player wins. Only this plugin's selected task runs after
+ * registry sync. Use `config_task_finish` in its net callback to resume or refuse. Success queues
+ * the request. A stale or busy connection is skipped. (ID 481)
+ */
+CALCITE_V1_IMPORT("player_reconfigure") int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

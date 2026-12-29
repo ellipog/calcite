@@ -78,10 +78,11 @@ Każdy pakiet wysłany przez klienta powoduje wywołanie sieciowe. Czas wywołan
 | --- | --- | --- |
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
 | `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
+| `player_reconfigure` | `player_admin`, `modded_clients` | `modded_clients` |
 
 Wywołanie `connection_player` nie wymaga uprawnień. W [dokumentacji API](api/net.md) znajdziesz wymagane uprawnienia dla poszczególnych operacji na połączeniach i ramkach, z których korzysta translator protokołu.
 
-Przy ustawieniu `require-trusted-plugins=true` sama prośba wtyczki nie wystarczy do uzyskania któregokolwiek z tych uprawnień. Bez wymaganego uprawnienia wywołanie kończy się błędem `missing_capability`. Host udostępnia funkcję `raw_packets` tylko wtyczkom, które w pliku `plugin.toml` wymieniają obsługiwane wersje protokołu. Bez tej listy próby operowania na surowych pakietach kończą się błędem `unsupported`.
+Przy ustawieniu `require-trusted-plugins=true` operator musi wyraźnie przyznać uprawnienia `raw_packets` i `modded_clients`, o które prosi wtyczka. Bez wymaganego uprawnienia wywołanie kończy się błędem `missing_capability`. Host udostępnia funkcję `raw_packets` tylko wtyczkom, które w pliku `plugin.toml` wymieniają obsługiwane wersje protokołu. Bez tej listy próby operowania na surowych pakietach kończą się błędem `unsupported`.
 
 ## Identyfikatory pakietów i wersje protokołu {#packet-ids-and-protocol-versions}
 
@@ -229,7 +230,11 @@ Wywołanie sieciowe nie ma dostępu do świata. Aby zareagować w grze na odebra
 
 ## Zadania konfiguracyjne {#configuration-tasks}
 
-Wywołanie `config_task_register(name)` rejestruje zadanie podczas ładowania wtyczki. Gdy połączenie przechodzi do stanu konfiguracji, zadania wtyczek trafiają do kolejki tego połączenia. Po synchronizacji rejestrów serwera z klientem Calcite wykonuje zadania w kolejności rejestracji. Konfiguracja kończy się dopiero po zakończeniu wszystkich zadań.
+Wywołanie `config_task_register(name)` rejestruje zadanie podczas ładowania wtyczki. Podczas logowania połączenie uruchamia wszystkie zadania w kolejności ich rejestracji po synchronizacji rejestrów i czeka na zakończenie każdego z nich.
+
+Aby powtórzyć jedno zadanie gracza, który już jest w grze, wywołaj `player_reconfigure(player, task)` w zakresie regionu gracza lub serwera z uprawnieniami `player_admin` i `modded_clients`. Użyj zadania zarejestrowanego przez swoją wtyczkę. Powodzenie oznacza umieszczenie żądania w kolejce. W punkcie synchronizacji ticku liczy się pierwsze żądanie dla każdego gracza. Calcite pomija połączenia nieaktualne, zajęte, tłumaczone lub obsługiwane przez bramę oraz graczy z otwartym menu lub przedmiotami na kursorze albo w siatce wytwarzania. Pomija także żądania podczas nagrywania, odtwarzania, wyłączania, ponownego uruchamiania lub zmiany rejestrów.
+
+Gracz pozostaje w świecie, a inni mogą dołączyć. Po potwierdzeniu zmiany przez klienta i synchronizacji rejestrów uruchamia się tylko wybrane zadanie. Za pomocą `connection_state_write` i `connection_state_read` możesz zapamiętać poprzednie wykonanie. Odpowiedz przez `config_task_finish` w wywołaniu zwrotnym zadania. Akceptacja rozpoczyna końcowe uzgadnianie z klientem. Odmowa, błąd, wyłączenie lub wymiana wtyczki będącej właścicielem zadania albo przekroczenie 30 sekund na całą wymianę powoduje rozłączenie gracza. Nadal obowiązują zwykłe terminy potwierdzeń klienta.
 
 Zadanie rozpoczyna się od wywołania `CALL_KIND_CONFIG_TASK` w zakresie sieciowym. Celem jest uchwyt zadania, a danymi wejściowymi są nazwy kanałów zgłoszonych dotychczas przez klienta, rozdzielone bajtami NUL. Zadanie może zakończyć się w tym wywołaniu lub poczekać na klienta. W trakcie oczekiwania każda wiadomość wysłana przez klienta na jednym z kanałów wtyczki trafia do zadania jako kolejne wywołanie. Jego dane wejściowe zaczynają się od nazwy kanału zapisanej w formacie tekstowym protokołu (długość jako VarInt, a następnie tekst w UTF-8). Po nazwie następuje treść wiadomości.
 

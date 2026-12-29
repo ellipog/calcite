@@ -1480,3 +1480,22 @@ int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const 
 | `to` | [`layout:Location`](types.md#location) | Det absolutte målet. |
 
 Resultat: `i64`. Et positivt forespørselsnummer. Det bekrefter ennå ingen ankomst.
+
+## player_reconfigure
+
+Ber om ny konfigurering for en spiller i spill. Krever også `modded_clients`. Ved neste tickbarriere gjelder den første forespørselen for hver spiller. Etter at registrene er synkronisert, kjøres bare den valgte oppgaven fra dette programtillegget. Bruk `config_task_finish` i oppgavens nettverkstilbakekall for å fortsette spillet eller avvise klienten. Et vellykket kall legger forespørselen i kø. Foreldede eller opptatte tilkoblinger hoppes over.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 481 | 1.92 | region, server, live | `player_admin` | `modded_clients` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+| `task` | [`handle:config_task`](README.md#handles) | En konfigureringsoppgave registrert av dette programtillegget. |
+
+Returnerer 0 når kallet lykkes.

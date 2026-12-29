@@ -1480,3 +1480,22 @@ int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const 
 | `to` | [`layout:Location`](types.md#location) | 絶対座標で指定した目的地。 |
 
 結果: `i64`. 正のリクエスト番号。到着はまだ確定していません。
+
+## player_reconfigure
+
+プレイ中のプレイヤーに再度コンフィグレーションを要求します。`modded_clients` も必要です。次のティックの同期点では、各プレイヤーへの最初の要求だけが処理されます。レジストリの同期後に実行されるのは、このプラグインが選んだタスクだけです。そのネットワークコールバックで `config_task_finish` を呼び、プレイを再開させるか、接続を拒否します。成功は要求がキューに入ったことを示します。古い接続や処理中の接続はスキップされます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 481 | 1.92 | region, server, live | `player_admin` | `modded_clients` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンにいるプレイヤー。 |
+| `task` | [`handle:config_task`](README.md#handles) | このプラグインが登録したコンフィグレーションタスク。 |
+
+成功時は 0 を返します。

@@ -1480,3 +1480,22 @@ int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const 
 | `to` | [`layout:Location`](types.md#location) | The absolute destination. |
 
 Result: `i64`. A positive request number. It says nothing about arrival yet.
+
+## player_reconfigure
+
+Requests another configuration for a player in play. Also requires `modded_clients`. At the next tick barrier the first request for the player wins. Only this plugin's selected task runs after registry sync. Use `config_task_finish` in its net callback to resume or refuse. Success queues the request. A stale or busy connection is skipped.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 481 | 1.92 | region, server, live | `player_admin` | `modded_clients` | version-resilient |
+
+```c
+int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+| `task` | [`handle:config_task`](README.md#handles) | A configuration task registered by this plugin. |
+
+Returns 0 on success.

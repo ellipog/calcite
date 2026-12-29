@@ -78,10 +78,11 @@ A net call runs for every packet its client sends. It runs on the plugin's budge
 | --- | --- | --- |
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
 | `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
+| `player_reconfigure` | `player_admin`, `modded_clients` | `modded_clients` |
 
 `connection_player` needs no capability. The [reference](api/net.md) gives the capability of each connection and frame call a protocol translator uses.
 
-With `require-trusted-plugins=true`, neither capability is granted on request. A call without its capability fails with `missing_capability`. The host offers the `raw_packets` feature only to a plugin whose `plugin.toml` lists the protocols it's built for, so without that list the raw packet calls fail with `unsupported`.
+With `require-trusted-plugins=true`, the operator must explicitly grant `raw_packets` and `modded_clients` when a plugin requests them. A call without its capability fails with `missing_capability`. The host offers the `raw_packets` feature only to a plugin whose `plugin.toml` lists the protocols it's built for, so without that list the raw packet calls fail with `unsupported`.
 
 ## Packet IDs and protocol versions
 
@@ -229,7 +230,11 @@ A net call can't touch the world. To act on a payload in the game, a handler get
 
 ## Configuration tasks
 
-`config_task_register(name)` registers a task at load. Every connection queues the plugin tasks as it enters configuration, runs them in the order they were registered once the server's registries are synced with the client, and doesn't finish configuration until each is finished.
+`config_task_register(name)` registers a task at load. On login, the connection runs all registered tasks in order after registry sync and waits for each to finish.
+
+To repeat one task for a player already in play, call `player_reconfigure(player, task)` from the player's region or server scope with both `player_admin` and `modded_clients`. Use a task your plugin registered. Success queues a request. At the tick barrier the first request per player wins. Calcite skips stale, busy, translated or gated connections, players with an open menu or items on the cursor or crafting grid, and requests during recording, replay, shutdown, restart or a registry switch.
+
+The player stays in the world and other connections can join. After the client acknowledges the switch and syncs registries, only the chosen task runs. You can remember an earlier visit with `connection_state_write` and `connection_state_read`. Answer with `config_task_finish` in the task callback. Accepting starts the final client handshake. Refusal, failure, disabling or replacing the owner, or taking over 30 seconds for the whole exchange disconnects the player. The usual client acknowledgement deadlines still apply.
 
 A task starts as a `CALL_KIND_CONFIG_TASK` call in the net scope, whose target is the task's handle and whose input is the channels the client has announced so far, joined by NUL bytes. The task can finish in that call, or wait for the client: while it waits, each payload the client sends on one of the plugin's channels comes to the task as another call, whose input is the channel name as a protocol string (its length as a VarInt, then UTF-8), then the payload.
 

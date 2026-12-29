@@ -78,10 +78,11 @@ Für jedes vom Client gesendete Paket erfolgt ein Netzwerkaufruf. Dieser belaste
 | --- | --- | --- |
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
 | `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
+| `player_reconfigure` | `player_admin`, `modded_clients` | `modded_clients` |
 
 `connection_player` benötigt keine Berechtigung. Die [Referenz](api/net.md) nennt für jeden Verbindungs- und Frame-Aufruf eines Protokollübersetzers die erforderliche Berechtigung.
 
-Bei `require-trusted-plugins=true` musst du beide Berechtigungen ausdrücklich gewähren. Fehlt die erforderliche Berechtigung, schlägt der Aufruf mit `missing_capability` fehl. Der Host bietet `raw_packets` nur an, wenn das Plugin in `plugin.toml` die unterstützten Protokolle auflistet. Ohne diese Liste liefern Rohpaketaufrufe `unsupported`.
+Bei `require-trusted-plugins=true` muss der Betreiber `raw_packets` und `modded_clients` auf Anfrage eines Plugins ausdrücklich gewähren. Fehlt die erforderliche Berechtigung, schlägt der Aufruf mit `missing_capability` fehl. Der Host bietet `raw_packets` nur an, wenn das Plugin in `plugin.toml` die unterstützten Protokolle auflistet. Ohne diese Liste liefern Rohpaketaufrufe `unsupported`.
 
 ## Paket-IDs und Protokollversionen {#packet-ids-and-protocol-versions}
 
@@ -229,7 +230,11 @@ Netzwerkaufrufe haben keinen Zugriff auf die Welt. Um im Spiel auf Nutzdaten zu 
 
 ## Konfigurationsaufgaben {#configuration-tasks}
 
-`config_task_register(name)` registriert beim Laden eine Aufgabe. Beim Eintritt in die Konfiguration reiht jede Verbindung die Aufgaben der Plugins ein. Sobald die Server-Registries mit dem Client synchronisiert sind, laufen die Aufgaben in der Reihenfolge ihrer Registrierung. Die Konfiguration endet erst, wenn alle Aufgaben abgeschlossen sind.
+`config_task_register(name)` registriert beim Laden eine Aufgabe. Bei der Anmeldung führt die Verbindung nach dem Registry-Abgleich alle Aufgaben in der Reihenfolge ihrer Registrierung aus und wartet jeweils auf den Abschluss.
+
+Um eine Aufgabe für einen Spieler im Spiel zu wiederholen, rufe `player_reconfigure(player, task)` im Bereich seiner Region oder des Servers auf. Dazu brauchst du `player_admin` und `modded_clients`. Die Aufgabe muss dein Plugin registriert haben. Ein erfolgreicher Aufruf reiht die Anfrage ein. An der Tick-Barriere zählt die erste Anfrage pro Spieler. Calcite überspringt veraltete, belegte, übersetzte oder über ein Gateway laufende Verbindungen sowie Spieler mit geöffnetem Menü oder Gegenständen am Mauszeiger oder im Handwerksfeld. Das gilt auch für Anfragen während einer Aufzeichnung, Wiedergabe, Abschaltung, eines Neustarts oder eines Registry-Wechsels.
+
+Der Spieler bleibt in der Welt und andere Spieler können beitreten. Sobald der Client den Wechsel bestätigt und die Registries abgeglichen hat, läuft nur die gewählte Aufgabe. Mit `connection_state_write` und `connection_state_read` kannst du dir eine frühere Ausführung merken. Antworte im Callback der Aufgabe mit `config_task_finish`. Die Zustimmung leitet die letzte Bestätigung des Clients ein. Bei Ablehnung, Fehler, Deaktivierung oder Austausch des zuständigen Plugins sowie nach 30 Sekunden für den gesamten Vorgang wird die Verbindung getrennt. Die üblichen Fristen für Clientbestätigungen gelten weiterhin.
 
 Eine Aufgabe beginnt als `CALL_KIND_CONFIG_TASK` im Netzwerk-Scope. Ziel ist das Handle der Aufgabe. Als Eingabe erhält sie die bisher vom Client angemeldeten Kanäle, getrennt durch NUL-Bytes. Die Aufgabe kann sofort enden oder auf den Client warten. Während der Wartezeit löst jede Sendung auf einem Kanal des Plugins einen weiteren Aufruf der Aufgabe aus. Die Eingabe beginnt mit dem Kanalnamen als Protokollzeichenkette (Länge als VarInt, dann UTF-8). Darauf folgen die Nutzdaten.
 

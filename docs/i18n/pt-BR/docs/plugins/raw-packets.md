@@ -78,10 +78,11 @@ Uma chamada net roda para cada pacote que o cliente dela envia. Ela usa o orçam
 | --- | --- | --- |
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
 | `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
+| `player_reconfigure` | `player_admin`, `modded_clients` | `modded_clients` |
 
 `connection_player` não precisa de capacidade. A [referência](../../../../../docs/plugins/api/net.md) (em inglês) indica a capacidade de cada chamada de conexão e de frame que um tradutor de protocolo usa.
 
-Com `require-trusted-plugins=true`, nenhuma das duas capacidades é concedida mediante solicitação. Uma chamada sem sua capacidade falha com `missing_capability`. O host só oferece o recurso `raw_packets` a um plugin cujo `plugin.toml` liste os protocolos para os quais ele foi feito, então, sem essa lista, as chamadas de pacotes brutos falham com `unsupported`.
+Com `require-trusted-plugins=true`, o operador precisa conceder explicitamente `raw_packets` e `modded_clients` quando um plugin solicita essas capacidades. Uma chamada sem sua capacidade falha com `missing_capability`. O host só oferece o recurso `raw_packets` a um plugin cujo `plugin.toml` liste os protocolos para os quais ele foi feito, então, sem essa lista, as chamadas de pacotes brutos falham com `unsupported`.
 
 ## IDs de pacote e versões de protocolo {#packet-ids-and-protocol-versions}
 
@@ -229,7 +230,11 @@ Uma chamada de rede não pode mexer no mundo. Para agir no jogo a partir de um p
 
 ## Tarefas de configuração {#configuration-tasks}
 
-`config_task_register(name)` registra uma tarefa no carregamento. Toda conexão põe as tarefas dos plugins na fila quando entra na configuração, executa-as na ordem em que foram registradas assim que os registros do servidor estão sincronizados com o cliente, e não termina a configuração até que cada uma seja concluída.
+`config_task_register(name)` registra uma tarefa no carregamento. No login, a conexão executa todas as tarefas na ordem de registro após sincronizar os registros e aguarda a conclusão de cada uma.
+
+Para repetir uma tarefa para um jogador que já está em jogo, chame `player_reconfigure(player, task)` no escopo da região do jogador ou do servidor com `player_admin` e `modded_clients`. A tarefa deve ter sido registrada pelo seu plugin. O sucesso indica que a solicitação entrou na fila. Na barreira do tick, vale a primeira solicitação por jogador. O Calcite ignora conexões obsoletas, ocupadas, traduzidas ou via gateway, jogadores com um menu aberto ou itens no cursor ou na grade de criação e solicitações durante gravação, reprodução, desligamento, reinício ou troca de registros.
+
+O jogador permanece no mundo e outros podem entrar. Depois que o cliente confirma a mudança e sincroniza os registros, só a tarefa escolhida é executada. Use `connection_state_write` e `connection_state_read` para lembrar uma execução anterior. Responda com `config_task_finish` no callback da tarefa. A aceitação inicia a confirmação final do cliente. O jogador é desconectado se houver recusa ou falha, se o plugin responsável for desativado ou substituído ou se a troca inteira passar de 30 segundos. Os prazos normais de confirmação do cliente continuam valendo.
 
 Uma tarefa começa como uma chamada `CALL_KIND_CONFIG_TASK` no escopo net, cujo alvo é o handle da tarefa e cuja entrada são os canais que o cliente anunciou até então, unidos por bytes NUL. A tarefa pode ser concluída nessa chamada ou esperar pelo cliente: enquanto ela espera, cada payload que o cliente envia em um dos canais do plugin chega à tarefa como outra chamada, cuja entrada é o nome do canal como uma string de protocolo (o comprimento como VarInt, depois UTF-8), seguido do payload.
 

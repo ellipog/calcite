@@ -78,10 +78,11 @@ Et nettverkskall kjører for hver pakke klienten sender. Det bruker pluginens kl
 | --- | --- | --- |
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
 | `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
+| `player_reconfigure` | `player_admin`, `modded_clients` | `modded_clients` |
 
 `connection_player` krever ingen rettighet. [Referansen](api/net.md) viser hvilken rettighet hvert av tilkoblings- og rammekallene til en protokolloversetter krever.
 
-Med `require-trusted-plugins=true` gis ingen av rettighetene automatisk på forespørsel. Et kall uten nødvendig rettighet feiler med `missing_capability`. Hosten tilbyr bare funksjonen `raw_packets` til plugins som lister opp protokollene de er bygget for i `plugin.toml`. Uten listen feiler råpakkekallene med `unsupported`.
+Med `require-trusted-plugins=true` må operatøren uttrykkelig gi tilgang til `raw_packets` og `modded_clients` når et programtillegg ber om det. Et kall uten nødvendig rettighet feiler med `missing_capability`. Hosten tilbyr bare funksjonen `raw_packets` til plugins som lister opp protokollene de er bygget for i `plugin.toml`. Uten listen feiler råpakkekallene med `unsupported`.
 
 ## Pakke-ID-er og protokollversjoner {#packet-ids-and-protocol-versions}
 
@@ -229,7 +230,11 @@ Et nettverkskall har ikke tilgang til verdenen. For å bruke dataene i spillet h
 
 ## Konfigurasjonsoppgaver {#configuration-tasks}
 
-`config_task_register(name)` registrerer en oppgave ved innlasting. Hver tilkobling setter pluginoppgavene i kø når konfigureringen starter og kjører dem i registreringsrekkefølge når serverens registre er synkronisert med klienten. Konfigureringen avsluttes først når alle oppgavene er ferdige.
+`config_task_register(name)` registrerer en oppgave ved innlasting. Ved innlogging kjører tilkoblingen alle oppgavene i registreringsrekkefølge etter at registrene er synkronisert, og venter på at hver oppgave blir ferdig.
+
+Du kan gjenta én oppgave for en spiller som allerede er i spill, ved å kalle `player_reconfigure(player, task)` fra spillerens region eller serverens virkeområde med både `player_admin` og `modded_clients`. Bruk en oppgave som programtillegget ditt registrerte. Et vellykket kall legger forespørselen i kø. Ved tickbarrieren gjelder den første forespørselen per spiller. Calcite hopper over foreldede, opptatte, oversatte og gateway-tilkoblede forbindelser, spillere med en åpen meny eller gjenstander på markøren eller i håndverksrutene, og forespørsler under opptak, avspilling, avslutning, omstart eller registerbytte.
+
+Spilleren blir i verden, og andre kan koble seg til. Når klienten har bekreftet byttet og synkronisert registrene, kjøres bare den valgte oppgaven. Bruk `connection_state_write` og `connection_state_read` for å huske en tidligere kjøring. Svar med `config_task_finish` i oppgavens tilbakekall. Godkjenning starter det siste håndtrykket med klienten. Spilleren kobles fra ved avslag eller feil, hvis eierens programtillegg deaktiveres eller erstattes, eller hvis hele utvekslingen tar mer enn 30 sekunder. De vanlige fristene for klientens bekreftelser gjelder fortsatt.
 
 En oppgave starter som et `CALL_KIND_CONFIG_TASK`-kall i nettverkets virkeområde med oppgavens handle som mål. Inndataene er kanalene klienten har annonsert så langt, atskilt med NUL-byte. Oppgaven kan fullføres i det kallet eller vente på klienten. Mens den venter, kommer hver sending fra klienten på en av pluginens kanaler til oppgaven som et nytt kall. Inndataene er kanalnavnet som en protokollstreng (lengden som VarInt og deretter UTF-8) etterfulgt av dataene.
 

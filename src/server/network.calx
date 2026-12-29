@@ -857,6 +857,14 @@ enum Phase {
     Play
 }
 
+// Bound to one connection for the entire exchange, including both client acknowledgements.
+struct RequestedConfiguration {
+    owner: usize
+    epoch: u64
+    task: AbiHandle
+    started: i64
+}
+
 /// A step of configuration, one of vanilla's `ConfigurationTask`s, in the order they run.
 enum Task {
     /// The registries: the client says which of the server's packs it has, then gets what it
@@ -1070,6 +1078,8 @@ struct Connection {
     // One receipt per plugin ID, saved in the same player data as Inventory.
     item_receipts: Shared<Tag>? = none
     registry_configuring: bool = false
+    requested_configuration: RequestedConfiguration? = none
+    transfer_sent: bool = false
     registry_join_waiting: bool = false
     pending_plugin_pack: PluginPackUpdate? = none
     debug_info: ClientDebugInfo = ClientDebugInfo()
@@ -2349,6 +2359,16 @@ fn adopt_event(host: mut PluginHost, player: OnlinePlayer, how: u32) {
 // dropped.
 fn login_waits(c: Connection) -> bool {
     return c.phase == Phase.Login and c.hooks.own_login() and (c.login == LoginState.PreAuth or c.login == LoginState.Verifying or c.login == LoginState.WaitingForDupe)
+}
+
+// Leave active screens, crafting inputs, transfers and translated or gated sessions alone.
+fn can_reconfigure(c: Connection) -> bool {
+    return c.phase == Phase.Play and c.outbound == State.Play and in_world(c) and not c.closing and not c.gone and
+        not c.held and not c.registry_configuring and not c.registry_join_waiting and c.requested_configuration == none and
+        not c.carried.adopting and not c.transfer_sent and not c.rejoin.sent and not c.out.is_gated() and
+        c.hooks.translator == none and c.bridge_id == none and player_alive(c) and not c.player.awaiting and
+        not c.player.waiting_for_respawn and c.player.container == none and c.player.live_menu == none and
+        c.player.menu.carried == none and c.player.inventory.crafting_mask == 0
 }
 
 // Whether `c` is a player the gate can have go on to another server: in play here, on the gate's
@@ -11733,6 +11753,8 @@ pub struct Network {
     driver_spare: Box<Driver?>? = none
     registry_reload_allowed: bool = false
     registry_reloaded: bool = false
+    // First committed request per player, in callback order. Drained after moves and inventories.
+    configuration_requests: LinkedMap<u64, RequestedConfiguration>? = none
     registry_join_gate: bool = false
     // Whether players get the pack made of the plugins' assets: from the listener of
     // `plugin_pack_settings`, or from the game's own port without them.
@@ -23535,6 +23557,7 @@ impl Network {
             self.plugin_barrier(finish_reloads: true)
             self.console_inputs()
             self.apply_world_requests()
+            self.start_requested_configurations()
             self.ask_arrived_in_pause()
             self.profiler.add_phase_since(PHASE_NETWORK, p_net_0)
             let trim_0 = self.profiler.clock_ns()
@@ -25202,6 +25225,7 @@ impl WholeTick for Network {
         self.requested_trips()
         self.show_late()
         self.apply_world_requests()
+        self.start_requested_configurations()
         self.profiler.part(STEP_BARRIER)
         self.tick_player_list()
         self.profiler.part(STEP_PLAYER_LIST)
@@ -36024,7 +36048,7 @@ impl Network {
                                 self.close(mut con)
                             }
                         }
-                        if not con.closing {
+                        if not con.closing and (con.requested_configuration == none or self.owns_configuration(mut con, now)) {
                             journal_fresh = false
                             match con.phase {
                                 Phase.Login => {
@@ -38915,11 +38939,21 @@ impl Network {
                 if con.registry_configuring {
                     con.received += 1
                     if r.peek_varint() == some(ServerboundConfigurationAcknowledged.id(State.Play)) {
+                        if con.requested_configuration != none {
+                            let ok(_) = r.varint() else return false
+                            if r.left() != 0 or not self.owns_configuration(mut con, now) { return false }
+                        }
                         con.phase = Phase.Configuration
                         con.closed_at = none
                         con.keep_alive_time = millis(now)
                         con.keep_alive_pending = false
-                        con.tasks = [Task.SynchronizeRegistries, Task.ResumePlay]
+                        if let negotiation = con.requested_configuration {
+                            if not self.net_hooks.repeat_task(mut con.hooks, u32.wrap(negotiation.owner), negotiation.task) { return false }
+                            self.flush_hooks(mut con)
+                            con.tasks = [Task.SynchronizeRegistries, Task.Plugins, Task.ResumePlay]
+                        } else {
+                            con.tasks = [Task.SynchronizeRegistries, Task.ResumePlay]
+                        }
                         self.next_task(mut con)
                     } else {
                         leaving_pack_answered(mut con, mut r)
@@ -40828,6 +40862,7 @@ impl Network {
     // that change what the server holds on its own thread, and the rest as they're read. An
     // exception ends the connection either way, told apart by what the client's told.
     fn configuration_packet(mut self, con: mut Connection, p: ConfigurationIn, now: u64) -> bool {
+        if con.requested_configuration != none and not self.owns_configuration(mut con, now) { return false }
         match p {
             ConfigurationIn.ClientInformation(c) => {
                 con.information = c.information.copy()
@@ -41686,7 +41721,7 @@ impl Network {
                     let root = if let origin = c.mining_origin {
                         if mining_tick.wrapping_sub(origin.tick) <= 200 { origin.op } else { 0i64 }
                     } else { 0i64 }
-                    online.push(OnlinePlayer { info: info, name: p.name.copy(), locale: c.information.language.copy(), prefix: prefix, suffix: suffix, skin: skin, skin_full: full, removed: c.player.removed, waiting_for_respawn: c.player.waiting_for_respawn, departing: leaving == some(slot), newcomer: c.newcomer, entity: c.player.plugin_entity, yaw: c.player.y_rot, pitch: c.player.x_rot, selected_slot: u32.wrap(c.player.selected), mining_origin: root })
+                    online.push(OnlinePlayer { info: info, name: p.name.copy(), locale: c.information.language.copy(), prefix: prefix, suffix: suffix, skin: skin, skin_full: full, removed: c.player.removed, waiting_for_respawn: c.player.waiting_for_respawn, reconfiguring: c.registry_configuring, departing: leaving == some(slot), newcomer: c.newcomer, entity: c.player.plugin_entity, yaw: c.player.y_rot, pitch: c.player.x_rot, selected_slot: u32.wrap(c.player.selected), mining_origin: root })
                     if joins or regional { online_slots.push(slot) }
                 }
             }
@@ -45182,6 +45217,9 @@ impl Network {
     // empty or too long, or a port outside 1 to 65535, keeping the one before (D2336). False
     // where they cancelled it.
     fn transfer_player(mut self, slot: usize, host: own String, port: i32) -> bool {
+        if let cell = self.connections[slot] {
+            if let c = cell.value { if c.requested_configuration != none { return false } }
+        }
         var to_host = host
         var to_port = port
         if self.plugins_listen(EVENT_PLAYER_TRANSFER) {
@@ -45203,6 +45241,7 @@ impl Network {
             }
         }
         var con = self.take_conn(slot) else return true
+        con.transfer_sent = true
         self.send(mut con, ClientboundTransfer { host: to_host, port: to_port }, State.Play)
         self.put_conn(slot, con)
         return true
@@ -47081,21 +47120,53 @@ impl Network {
         }
     }
 
+    fn start_requested_configurations(mut self) {
+        let requests = self.configuration_requests.take() else return
+        if self.registry_join_gate or self.stop_due or self.halted or self.restart_in_progress() or self.hot.adopting or
+            self.link.recording() or self.link.replaying() { return }
+        for (raw, negotiation) in requests {
+            if self.plugin_epoch(negotiation.owner) != some(negotiation.epoch) or
+                self.net_hooks.registered.task_owner(negotiation.task) != some(u32.wrap(negotiation.owner)) { continue }
+            let slot = self.plugin_slot(raw) else continue
+            var con = self.take_conn(slot) else continue
+            if can_reconfigure(con) and millis(self.handed_at) - negotiation.started < PLUGIN_TASK_TIMEOUT_MS {
+                con.requested_configuration = some(negotiation)
+                self.back_to_configuration(mut con)
+            }
+            self.put_conn(slot, con)
+        }
+    }
+
+    // A disconnected, disabled or replaced owner must never leave a player waiting, or let
+    // another instance finish the old task. Bound the whole exchange, including registry sync.
+    fn owns_configuration(mut self, con: mut Connection, now: u64) -> bool {
+        let negotiation = con.requested_configuration else return true
+        if self.plugin_epoch(negotiation.owner) == some(negotiation.epoch) and
+            millis(now) - negotiation.started < PLUGIN_TASK_TIMEOUT_MS { return true }
+        self.disconnect(mut con, Component.translatable("multiplayer.disconnect.incompatible", [Component.literal(game_version())]))
+        self.close(mut con)
+        return false
+    }
+
+    fn back_to_configuration(mut self, con: mut Connection) {
+        self.flush_hooks(mut con)
+        self.send(mut con, ClientboundStartConfiguration {}, State.Play)
+        con.out.flush_now()
+        // StartConfiguration is terminal: Vanilla gives the old listener 15 seconds.
+        con.closed_at = some(millis(self.handed_at))
+        con.keep_alive_time = millis(self.handed_at)
+        con.keep_alive_pending = false
+        con.registry_configuring = true
+        con.outbound = State.Configuration
+        // An older client a plugin translates may say its brand again as it logs in (CAL-3047).
+        con.debug_info = ClientDebugInfo()
+    }
+
     fn start_registry_configuration(mut self) {
         for slot in self.by_joining() {
             var con = self.take_conn(slot) else continue
             if not con.closing and not con.gone {
-                self.flush_hooks(mut con)
-                self.send(mut con, ClientboundStartConfiguration {}, State.Play)
-                con.out.flush_now()
-                // StartConfiguration is terminal: Vanilla gives the old listener 15 seconds.
-                con.closed_at = some(millis(self.handed_at))
-                con.keep_alive_time = millis(self.handed_at)
-                con.keep_alive_pending = false
-                con.registry_configuring = true
-                con.outbound = State.Configuration
-                // An older client a plugin translates may say its brand again as it logs in (CAL-3047).
-                con.debug_info = ClientDebugInfo()
+                self.back_to_configuration(mut con)
                 self.registry_join_gate = true
             }
             self.put_conn(slot, con)
@@ -47103,6 +47174,7 @@ impl Network {
     }
 
     fn resume_registry_play(mut self, con: mut Connection, now: u64) {
+        con.requested_configuration = none
         con.registry_configuring = false
         con.phase = Phase.Play
         con.outbound = State.Play
@@ -50010,6 +50082,14 @@ impl Network {
                 var c = self.take_conn(slot) else return
                 self.send(mut c, ClientboundSystemChat { content: message, overlay: true }, State.Play)
                 self.put_conn(slot, c)
+            },
+            PlayerChange.Reconfigure(raw, task, epoch) => {
+                if self.configuration_requests == none { self.configuration_requests = some(LinkedMap<u64, RequestedConfiguration>()) }
+                if let requests = mut self.configuration_requests {
+                    if not requests.contains(raw) {
+                        requests.insert(raw, RequestedConfiguration { owner: owner, epoch: epoch, task: task, started: millis(self.handed_at) })
+                    }
+                }
             },
             // `player_transfer`, sent from the player's region as `/transfer` sends it (D2336).
             PlayerChange.Transfer(raw, host, port) => {
@@ -178713,7 +178793,8 @@ fn resume_with_players(level: mut Level, connections: List<Box<Connection?>?>, d
 // can, `TranslateFlag.resume` (D2605); and so with the IDs a plugin gave it stand-ins for (D2530).
 fn left_behind(c: Connection) -> bool {
     // An AI agent's client is a thread of this process (CAL-3710).
-    return c.agent != none or (c.hooks.translator != none and c.hooks.resumes == none) or c.hooks.remap.has_any_fallback()
+    // A task waiting for its owner cannot cross a process boundary either.
+    return c.agent != none or c.requested_configuration != none or (c.hooks.translator != none and c.hooks.resumes == none) or c.hooks.remap.has_any_fallback()
 }
 
 // Whether the client `c` speaks for can be sent to another address: vanilla's has a transfer from
@@ -186448,7 +186529,7 @@ impl Network {
             match con.phase {
                 Phase.Play | Phase.Configuration => {
                     var to: (String, u16)? = none
-                    if refusal == none and has_transfer(con) and not self.sends_back(con) {
+                    if refusal == none and con.requested_configuration == none and has_transfer(con) and not self.sends_back(con) {
                         to = match target {
                             some(t) => some((t.0.copy(), t.1)),
                             none => match transfer_host(con.rejoin.host) {
@@ -192036,6 +192117,38 @@ fn a_pack_answered_out_of_turn_keeps_who_came_back() {
     con.tasks = [Task.JoinWorld]
     assert(not server.configuration_packet(mut con, ConfigurationIn.ResourcePack(answer), 0) and con.closing, "an answer out of turn lets the connection go on")
     server.put_conn(slot, con)
+}
+
+@test
+fn requested_configuration_requires_a_free_play_connection() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var c = server.take_conn(slot)!
+    assert(can_reconfigure(c))
+    c.hooks.translator = some(0)
+    assert(not can_reconfigure(c))
+    c.hooks.translator = none
+    c.player.awaiting = true
+    assert(not can_reconfigure(c))
+    c.player.awaiting = false
+    c.player.inventory.crafting_mask = 1
+    assert(not can_reconfigure(c))
+    c.player.inventory.crafting_mask = 0
+    c.transfer_sent = true
+    assert(not can_reconfigure(c))
+    c.transfer_sent = false
+    assert(not left_behind(c))
+    c.agent = some(String("Local"))
+    assert(can_reconfigure(c) and left_behind(c))
+    c.agent = none
+    c.requested_configuration = some(RequestedConfiguration { owner: 0, epoch: 0, task: AbiHandle { raw: 1 }, started: 0 })
+    assert(not can_reconfigure(c) and left_behind(c), "a restart cannot carry the current negotiation")
+    server.back_to_configuration(mut c)
+    assert(not server.registry_join_gate and c.registry_configuring and in_world(c))
+    assert(not server.owns_configuration(mut c, 0) and c.closing, "an absent owner cannot leave the player waiting")
+    server.put_conn(slot, c)
+    end_server(server)
 }
 
 @test

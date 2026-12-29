@@ -50,7 +50,7 @@ import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{locate, pin_for, this_target}
 import world.chunk.{BlockStates, Chunk}
 import plugin.abi_v1.{CAP_WORLD_WRITE, EVENT_PLAYER_USE_ITEM, FN_PLAYER_MOVE_BY, FN_PLAYER_TELEPORT, Vec3}
-import plugin.abi_v1.{CAP_PLAYER_ADMIN, FN_PLAYER_SET_GAME_MODE, STATUS_WRONG_SCOPE}
+import plugin.abi_v1.{CAP_PLAYER_ADMIN, FN_PLAYER_RECONFIGURE, FN_PLAYER_SET_GAME_MODE, STATUS_WRONG_SCOPE}
 import world.modes.{GameType}
 import plugin.host.{Bindings, EFFECT_BYTES, Fare, HostBox, InventoryChange, LOG_BYTES, LOG_LINES, MobCall, MobView, NetCall, NetSubject, OnlinePlayer, PermissionSubject, PlayerChange, PlayerItems, collect_effects, route}
 import plugin.text.{component_bytes}
@@ -1889,6 +1889,56 @@ fn raw_packet_sends() {
     let pinless = drifting.begin(SCOPE_GLOBAL, true, [])
     check(drifting.dispatch(FN_PACKET_INTERCEPT, pinless, [play, 0, 7, 1, 0]) == STATUS_UNSUPPORTED, "intercepting with no protocol pinned")
     drifting.end()
+}
+
+fn requested_configurations() {
+    let player = AbiHandle.make(HANDLE_PLAYER, 1, 2).raw
+    let remote = AbiHandle.make(HANDLE_PLAYER, 2, 1).raw
+    let busy = AbiHandle.make(HANDLE_PLAYER, 3, 1).raw
+    let world = AbiHandle.make(HANDLE_WORLD, 1, 1).raw
+    var hooks = Declarations()
+    let (_, task) = hooks.register_task(0, "demo", "check")
+    let (_, other) = hooks.register_task(1, "other", "check")
+    var bindings = Bindings.empty(none)
+    bindings.region = 7
+    bindings.region_world = world
+    bindings.hooks = Shared(hooks)
+    bindings.online = some(Shared([
+        OnlinePlayer { info: PlayerInfo { player: player, world: world }, name: "Steve", region: 7 },
+        OnlinePlayer { info: PlayerInfo { player: remote, world: world }, name: "Alex", region: 8 },
+        OnlinePlayer { info: PlayerInfo { player: busy, world: world }, name: "Lee", region: 7, reconfiguring: true },
+    ]))
+    let admin = 1u64 << u64(CAP_PLAYER_ADMIN)
+    let modded = 1u64 << u64(CAP_MODDED_CLIENTS)
+    for grant in [admin, modded] {
+        var denied = HostBox.new("demo", grant, FEATURES_ALL)
+        _ = denied.attach(bindings)
+        let ctx = denied.begin(SCOPE_REGION, false, [])
+        check(denied.dispatch(FN_PLAYER_RECONFIGURE, ctx, [player, task.raw]) == STATUS_MISSING_CAPABILITY, "both grants are needed")
+        denied.end()
+    }
+    var h = HostBox.new("demo", admin | modded, FEATURES_ALL)
+    let dropped = h.attach(bindings)
+    let failed = h.begin(SCOPE_REGION, false, [])
+    check(h.dispatch(FN_PLAYER_RECONFIGURE, failed, [player, task.raw]) == STATUS_OK, "stage a request")
+    check(collect_effects(dropped, false).players.is_empty(), "a failed callback starts nothing")
+    h.end()
+    let state = h.attach(bindings)
+    let ctx = h.begin(SCOPE_REGION, false, [])
+    check(h.dispatch(FN_PLAYER_RECONFIGURE, ctx, [player, other.raw]) == STATUS_DENIED, "another plugin's task")
+    check(h.dispatch(FN_PLAYER_RECONFIGURE, ctx, [player, player]) == STATUS_BAD_HANDLE, "a player is not a task")
+    check(h.dispatch(FN_PLAYER_RECONFIGURE, ctx, [remote, task.raw]) == STATUS_OUT_OF_REGION, "remote player")
+    check(h.dispatch(FN_PLAYER_RECONFIGURE, ctx, [busy, task.raw]) == STATUS_WRONG_PHASE, "already configuring")
+    check(h.dispatch(FN_PLAYER_RECONFIGURE, ctx, [AbiHandle.make(HANDLE_PLAYER, 1, 1).raw, task.raw]) == STATUS_STALE_HANDLE, "earlier session")
+    check(h.dispatch(FN_PLAYER_RECONFIGURE, ctx, [player, task.raw]) == STATUS_OK, "owned task")
+    check(collect_effects(state, true).players == [PlayerChange.Reconfigure(player, task, 0)], "only the accepted request")
+    h.end()
+    bindings.event = some(EventCall { cancelled: false, writable: false, mutable: false })
+    let observed = h.attach(bindings)
+    let observer = h.begin(SCOPE_REGION, false, [])
+    check(h.dispatch(FN_PLAYER_RECONFIGURE, observer, [player, task.raw]) == STATUS_DENIED, "a read-only event")
+    check(collect_effects(observed, true).players.is_empty(), "observer made no request")
+    h.end()
 }
 
 fn effect_budget() {
@@ -4433,6 +4483,7 @@ pub fn main() {
     attribution()
     short_descriptor()
     core_host()
+    requested_configurations()
     effect_budget()
     raw_packet_sends()
     log_budget()

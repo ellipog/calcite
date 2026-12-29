@@ -1480,3 +1480,22 @@ int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const 
 | `to` | [`layout:Location`](types.md#location) | Bezwzględne miejsce docelowe. |
 
 Wynik: `i64`. Dodatni numer żądania. Jeszcze nie potwierdza dotarcia do celu.
+
+## player_reconfigure
+
+Prosi o ponowną konfigurację gracza będącego w grze. Wymaga też `modded_clients`. W najbliższym punkcie synchronizacji ticku liczy się pierwsze żądanie dla danego gracza. Po synchronizacji rejestrów uruchamia się tylko wybrane zadanie tej wtyczki. W jego sieciowym wywołaniu zwrotnym użyj `config_task_finish`, aby wznowić grę lub odrzucić klienta. Powodzenie oznacza umieszczenie żądania w kolejce. Nieaktualne lub zajęte połączenia są pomijane.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 481 | 1.92 | region, server, live | `player_admin` | `modded_clients` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
+| `task` | [`handle:config_task`](README.md#handles) | Zadanie konfiguracji zarejestrowane przez tę wtyczkę. |
+
+W razie powodzenia zwraca 0.
