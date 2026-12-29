@@ -493,6 +493,8 @@ W `ItemEdit` metody `ArmorTrim.set` i `ArmorTrim.read` obsługują wpisy wskazan
 
 Wywołanie `recipe_register(name, definition)` dodaje recepturę podczas ładowania wtyczki. Argument `definition` to tekst JSON w formacie receptury z paczki danych, z pełnym identyfikatorem w polu `type`. Wywołanie wymaga uprawnienia `registries`.
 
+Od API 1.107 pole receptury z ustalonym układem lub bez niego może zawierać pojedynczy tag, np. `"#minecraft:planks"`. Listy i warunki komponentów nadal wymagają identyfikatorów przedmiotów. Podczas tworzenia tabeli receptur serwer odczytuje tagi z wybranych paczek. Jeśli brakuje tagu lub jest on pusty, serwer pomija całą recepturę i zapisuje to w dzienniku. Tag może też zawierać przedmioty wtyczek. Ponowne wczytanie paczek może zmienić wybór lub przywrócić pominiętą recepturę.
+
 Wtyczka, która synchronizuje receptury z klientami z modami, może wywołać `recipe_stream`, gdy tabela receptur jest gotowa. Przekaż ID serializatorów, które ogłosił klient. Funkcja koduje aktywne receptury, w tym zgodne deklaracje wtyczek, sieciowymi kodekami vanilli. To wtyczka decyduje, kiedy i jakim kanałem wysłać bajty. Do danych z wpisami receptur vanilli użyj `recipe_holders_stream`.
 
 Własną recepturę z przykładem `calcite:example` zarejestruj przez `recipe_register` po zarejestrowaniu serializatora wytwarzania. Z receptur z paczek danych, które używają własnego serializatora, zostaje tylko typ, dlatego ich przykłady podaj przez to API.
@@ -546,7 +548,7 @@ impl Part for Recipes {
 
 Każdy typ zaczyna się od `minecraft:`. W recepturach wytwarzania ustawienie `"player_only": true` ogranicza użycie receptury do graczy. Wytwarzacze ją pomijają. Jeśli dostępność receptury ma zależeć od tego, kto wytwarza przedmiot, sprawdź to podczas obsługi [`"craft_item"`](events.md#blocks-items-and-inventories). Poza siatką wytwarzania składnikami są przedmioty z podstawowej gry. Wynikiem może być własny przedmiot wtyczki, jeśli został już zarejestrowany i ma pole `base`.
 
-Do przygotowania jednej wartości `key` w recepturze z ustalonym układem lub jednego wpisu `ingredients` służą `GridIngredient` i `IngredientPart` z `calcite.ingredients`. Wywołaj `.json()` na `GridIngredient.Item("flint")` lub `GridIngredient.Choices(set)` z niepustym zbiorem `RegistrySet` jawnie wskazanych przedmiotów. Powietrze i tagi powodują błąd `bad_argument`. Podczas rejestracji czytnik receptur nie ma dostępu do tagów przedmiotów.
+Do przygotowania jednej wartości `key` w recepturze z ustalonym układem lub jednego wpisu `ingredients` służą `GridIngredient` i `IngredientPart` z `calcite.ingredients`. Wywołaj `.json()` na `GridIngredient.Item("flint")` lub `GridIngredient.Choices(set)` z niepustym zbiorem przedmiotów `RegistrySet` lub tagiem przedmiotów z `RegistrySet.tag`. Powietrze powoduje błąd `bad_argument`. Podobnie tag na serwerze sprzed API 1.107.
 
 Z użyciem `Json` z `std.json` wyrażenie `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` wymaga książki o nazwie Notes. Można też sprawdzać `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` i `PotionDurationScale`. Każdy warunek podaj najwyżej raz. Wartość każdego wskazanego komponentu musi się zgadzać, także gdy wynika z ustawień domyślnych. Dodatkowe komponenty są dozwolone. `recipe_register` sprawdza całą recepturę.
 
