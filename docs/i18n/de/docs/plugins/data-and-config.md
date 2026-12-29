@@ -167,7 +167,7 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `keys()` listet die Namen in einem Abschnitt auf, `paths()` die Pfade aller Schlüssel auf allen Ebenen. `set_defaults` und `add_default` legen Ersatzwerte fest. `is_set` ignoriert sie, `has` berücksichtigt sie. `section` gibt eine eigene Kopie zurück. `set` und `remove` ändern die Kopie im Speicher. `encode()` erzeugt geprüftes TOML ohne Kommentare oder Ersatzwerte. Beim Laden ergänzt `write_defaults` in `config.toml` die Werte des Abschnitts, die dort fehlen, einschließlich der Ersatzwerte.
 
-`get_bools` liest ein Array von Wahrheitswerten, `get_numbers` eines mit Ganz- oder Gleitkommazahlen. Schon ein einziger Wert vom falschen Typ lässt das Lesen scheitern. `fill_defaults` ergänzt fehlende Standardwerte auch in Tabellen. Bestehende Arrays bleiben unverändert. `fallbacks()` gibt eine eigene Kopie der Standardwerte zurück, auch der durch Einstellungen verdeckten Werte.
+`get_bools` liest ein Array von Wahrheitswerten, `get_numbers` eines mit Ganz- oder Gleitkommazahlen. Schon ein einziger Wert vom falschen Typ lässt das Lesen scheitern. `fill_defaults` ergänzt fehlende Standardwerte auch in Tabellen. Bestehende Arrays bleiben unverändert. Für mehrere Ebenen rufst du `set_defaults` mit den Werten auf, die Vorrang haben, und danach `fill_defaults` mit den nächsten. `get_defaults()` gibt eine eigene Kopie der Standardwerte zurück, auch der durch Einstellungen verdeckten Werte.
 
 ## Erzeinstellungen des Servers {#server-ore-settings}
 

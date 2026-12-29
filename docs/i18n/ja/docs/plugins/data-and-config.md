@@ -167,7 +167,7 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `keys()` はセクション内の名前を、`paths()` はすべての階層のキーのパスを列挙します。`set_defaults` と `add_default` で指定した補完値は、`is_set` の判定には含まれず、`has` の判定には含まれます。`section` は独立したコピーを返します。`set` と `remove` はメモリ上のコピーを編集します。`encode()` はコメントと補完値を除いた検証済みの TOML を生成します。読み込み時に `write_defaults` を呼び出すと、セクションの値のうち `config.toml` にないものが、補完値も含めて追加されます。
 
-`get_bools` は真偽値の配列を、`get_numbers` は整数や浮動小数点数の配列を読み取ります。型が異なる値が一つでもあると読み取りに失敗します。`fill_defaults` はテーブル内を含め、既定値の足りない項目だけを補います。既存の配列はそのまま残ります。`fallbacks()` は設定で上書きされた値も含め、既定値の独立したコピーを返します。
+`get_bools` は真偽値の配列を、`get_numbers` は整数や浮動小数点数の配列を読み取ります。型が異なる値が一つでもあると読み取りに失敗します。`fill_defaults` はテーブル内を含め、既定値の足りない項目だけを補います。既存の配列はそのまま残ります。既定値を重ねるには、優先する値で `set_defaults` を呼び出してから、次の値で `fill_defaults` を呼び出します。`get_defaults()` は設定で上書きされた値も含め、既定値の独立したコピーを返します。
 
 ## サーバーの鉱石の非表示設定 {#server-ore-settings}
 
