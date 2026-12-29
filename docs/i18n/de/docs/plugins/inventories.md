@@ -415,6 +415,30 @@ pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! 
 
 Der Plan ändert kein Inventar. Ohne Änderungen gibt `transaction()` den Wert `none` zurück. Erstelle andernfalls die Anfrage und übergib sie für denselben Spieler an `player_item_transaction`. Nur geänderte Plätze werden mit der Momentaufnahme verglichen. Jede Momentaufnahme darf höchstens 262144 Byte umfassen. Für die gesamte Anfrage gilt weiterhin das obige Limit.
 
+### Einen Tausch prüfen {#checking-a-trade}
+
+Mit `stock` fragst du den aktuellen Plan ab. Bei passenden Stapeln mit 5, 2 und 5 Smaragden führt `slots` die Platznummern und Mengen in der gewählten Reihenfolge auf. Bei einem Muster mit fünf Smaragden enthält `exact` die Nummern des ersten und dritten Platzes. `units` ergibt 12.
+
+Der Tausch kostet sieben Smaragde und einen Apfel. `quote` prüft zuerst bis zu 36 Kostenpositionen der Reihe nach und versucht dann, bis zu 36 Belohnungen unterzubringen. Jedes Paar gibt die Menge an. Bei null entfällt die Position.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.storage_plan.{Stock, StoragePlan, StorageQuote}
+
+pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiError {
+    let gems = try new_item("emerald", 5)
+    let stock = try plan.stock(ctx, gems)
+    let costs: List<(ItemEdit, u32)> = [(gems, 7u32), (try new_item("apple"), 1u32)]
+    let rewards: List<(ItemEdit, u32)> = [(try new_item("bread"), 4u32), (try new_item("carrot"), 2u32)]
+    return (stock, try plan.quote(ctx, costs, rewards))
+}
+```
+
+`StorageQuote.Missing` nennt die Fehlmengen in der Reihenfolge der Kosten und überspringt die Belohnungen. `StorageQuote.Overflow` nennt die Restmengen in der Reihenfolge der Belohnungen. Beide behalten Nullen bei. `StorageQuote.Fits` umfasst frühere Änderungen und enthält `none`, wenn sich insgesamt nichts ändert.
+
+Die Prüfung lässt den Plan unverändert und reserviert nichts. Prüfe die Größe der Anfrage mit `build`. Sende sie für denselben Spieler und kontrolliere später `player_item_sequence`. Der Tausch kann noch scheitern, wenn sich ein Platz geändert hat oder eine Belohnung an jemand anderen gebunden ist.
+
 ## Ein komplettes Kit vergeben {#giving-a-whole-kit}
 
 `player_grant_items(player, sequence, items)` gibt einem Spieler mehrere Stapel auf einmal. Passen sie nicht alle ins Inventar, erhält er keinen davon. Der Aufruf funktioniert nur in einem Befehl, den der Spieler in seiner eigenen Region ausführt (sonst `denied`), und benötigt `world_write`.

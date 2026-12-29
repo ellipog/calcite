@@ -415,6 +415,30 @@ pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! 
 
 规划不会改变物品栏。如果没有变化，`transaction()` 返回 `none`。否则，构建请求并通过 `player_item_transaction` 为同一名玩家提交。只有发生变化的槽位会与快照核对。每份快照最多 262144 字节，完整请求仍须符合上面的限制。
 
+### 检查交易 {#checking-a-trade}
+
+用 `stock` 查看当前计划。假设匹配的三堆绿宝石分别有 5、2、5 个，`slots` 会按选择顺序列出三个槽位编号和对应数量。样本数量为 5 时，`exact` 列出第一堆和第三堆的槽位编号。`units` 是 12。
+
+这笔交易需要 7 个绿宝石和 1 个苹果。`quote` 先按顺序试扣最多 36 项费用，再尝试放入最多 36 项奖励。数量由每对参数的第二项指定，零表示跳过该项。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.storage_plan.{Stock, StoragePlan, StorageQuote}
+
+pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiError {
+    let gems = try new_item("emerald", 5)
+    let stock = try plan.stock(ctx, gems)
+    let costs: List<(ItemEdit, u32)> = [(gems, 7u32), (try new_item("apple"), 1u32)]
+    let rewards: List<(ItemEdit, u32)> = [(try new_item("bread"), 4u32), (try new_item("carrot"), 2u32)]
+    return (stock, try plan.quote(ctx, costs, rewards))
+}
+```
+
+`StorageQuote.Missing` 按费用顺序列出不足的数量，并跳过奖励。`StorageQuote.Overflow` 按奖励顺序列出放不下的数量。两者都保留零值。`StorageQuote.Fits` 包含之前计划的修改，如果没有净变化则返回 `none`。
+
+试算不会修改计划，也不会预留物品或空间。调用 `build` 检查请求大小。为同一名玩家提交后，稍后用 `player_item_sequence` 确认结果。如果槽位内容已变或奖励绑定了其他玩家，交易仍可能失败。
+
 ## 发放完整礼包 {#giving-a-whole-kit}
 
 `player_grant_items(player, sequence, items)` 给予玩家多个堆叠，如果无法全部放下，则一个也不给。它只能在玩家于自己所在区域运行的命令中使用（在其他地方返回 `denied`），并需要 `world_write`。

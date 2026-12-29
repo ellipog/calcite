@@ -415,6 +415,30 @@ pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! 
 
 Planen ändrar inget i inventariet. Utan ändringar returnerar `transaction()` värdet `none`. Bygg annars begäran och skicka den med `player_item_transaction` för samma spelare. Bara ändrade platser jämförs med ögonblicksbilden. Varje ögonblicksbild får vara högst 262144 byte. Gränsen ovan gäller fortfarande hela begäran.
 
+### Kontrollera ett byte {#checking-a-trade}
+
+Använd `stock` på den aktuella planen. Om tre matchande staplar har 5, 2 och 5 smaragder listar `slots` platsnummer och antal i vald ordning. Med fem i exempelstapeln innehåller `exact` numren på den första och tredje platsen. `units` är 12.
+
+Bytet kostar sju smaragder och ett äpple. `quote` provar upp till 36 kostnader i ordning innan den försöker placera upp till 36 belöningar. Varje par anger antalet. Noll hoppar över raden.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.storage_plan.{Stock, StoragePlan, StorageQuote}
+
+pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiError {
+    let gems = try new_item("emerald", 5)
+    let stock = try plan.stock(ctx, gems)
+    let costs: List<(ItemEdit, u32)> = [(gems, 7u32), (try new_item("apple"), 1u32)]
+    let rewards: List<(ItemEdit, u32)> = [(try new_item("bread"), 4u32), (try new_item("carrot"), 2u32)]
+    return (stock, try plan.quote(ctx, costs, rewards))
+}
+```
+
+`StorageQuote.Missing` anger hur mycket som saknas för varje kostnad i ordning och hoppar över belöningarna. `StorageQuote.Overflow` anger hur mycket som inte fick plats i samma ordning som belöningarna. Båda behåller nollorna. `StorageQuote.Fits` inkluderar tidigare ändringar och innehåller `none` om ingen nettoändring återstår.
+
+Beräkningen lämnar planen oförändrad och reserverar ingenting. Anropa `build` för att kontrollera begärans storlek. Skicka den för samma spelare och kontrollera `player_item_sequence` senare. Bytet kan fortfarande misslyckas om innehållet på en plats har ändrats eller en belöning är bunden till någon annan.
+
 ## Ge ett helt paket {#giving-a-whole-kit}
 
 `player_grant_items(player, sequence, items)` ger en spelare flera stackar, eller inga om inte alla får plats. Det fungerar bara i ett kommando som spelaren kör i sin egen region (`denied` någon annanstans) och kräver `world_write`.
