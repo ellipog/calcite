@@ -420,7 +420,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## player_entity
 
-Gibt die Entität eines lokalen Spielers für `entity_snapshot` zurück. Bei Respawn, Weltwechsel oder Verbindungsabbruch wird das Handle ungültig. Auch die übrigen Entitätsfunktionen akzeptieren es. Nur `entity_remove` und `entity_nbt_merge` geben für Spieler `denied` zurück.
+Gibt die Entität eines lokalen Spielers für `entity_snapshot` zurück. Bei Respawn, Weltwechsel oder Verbindungsabbruch wird das Handle ungültig. Auch die übrigen Entitätsfunktionen akzeptieren es. Nur `entity_remove`, `entity_nbt_merge` und `entity_nbt_remove` geben für Spieler `denied` zurück.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

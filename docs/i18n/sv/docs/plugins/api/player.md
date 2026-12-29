@@ -420,7 +420,7 @@ Returnerar 0 vid framgång.
 
 ## player_entity
 
-Returnerar en lokal spelares entitet för `entity_snapshot`. Att återuppstå, byta värld eller koppla från gör handtaget ogiltigt. De andra entitetsanropen tar det också, utom `entity_remove` och `entity_nbt_merge`, som returnerar `denied` för en spelare.
+Returnerar en lokal spelares entitet för `entity_snapshot`. Att återuppstå, byta värld eller koppla från gör handtaget ogiltigt. De andra entitetsanropen tar det också, utom `entity_remove`, `entity_nbt_merge` och `entity_nbt_remove`, som returnerar `denied` för en spelare.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
