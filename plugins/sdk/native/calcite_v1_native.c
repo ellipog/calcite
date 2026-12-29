@@ -3784,4 +3784,12 @@ int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, flo
     return t->live_entity_hurt_animation(t->host, ctx, entity, yaw, viewer, to_self);
 }
 
+int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 468u || (size_t)t->struct_size < offsetof(CalciteHostV1, projectile_hit_entity) + sizeof(t->projectile_hit_entity) || t->projectile_hit_entity == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->projectile_hit_entity(t->host, ctx, projectile, target, use_point, at_ptr, at_len);
+}
+
 #endif

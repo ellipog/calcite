@@ -451,3 +451,24 @@ int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float ya
 | `to_self` | `bool` | Vis treffet også til spilleren som treffes, i tillegg til mottakeren eller spillerne som følger entiteten. Ignoreres for andre entiteter. |
 
 Returnerer 0 når kallet lykkes.
+
+## projectile_hit_entity
+
+Legger et prosjektiltreff på en entitet i kø. Selv om forespørselen lykkes, kan `projectile_hit` avbryte treffet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 468 | 1.80 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | En pil, en kastet gjenstand, en fiskekrok, en ildkule eller et annet prosjektil i lufta. |
+| `target` | [`handle:entity`](README.md#handles) | En annen entitet i samme verden. |
+| `use_point` | `bool` | Bruk `at` for spillhendelsen ved nedslag. Ellers brukes prosjektilets posisjon når treffet behandles. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Et punkt med endelige koordinater i verdenen. Ignoreres når `use_point` er usann. |
+
+Returnerer 0 når kallet lykkes.

@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 79u
-#define CALCITE_V1_ABI_VERSION 0x1004fu
-#define CALCITE_V1_FN_COUNT 468u
+#define CALCITE_V1_ABI_MINOR 80u
+#define CALCITE_V1_ABI_VERSION 0x10050u
+#define CALCITE_V1_FN_COUNT 469u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2460,6 +2460,7 @@ typedef struct CalciteHostV1 {
     int32_t (*live_entity_get)(void* host, uint64_t ctx, uint64_t entity, uint32_t what, double* out);
     int32_t (*entity_hurt_animation)(void* host, uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
     int32_t (*live_entity_hurt_animation)(void* host, uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+    int32_t (*projectile_hit_entity)(void* host, uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4770,6 +4771,10 @@ CALCITE_V1_IMPORT("entity_hurt_animation") int32_t calcite_v1_entity_hurt_animat
  * `entity_hurt_animation`. The entity takes no damage or knockback. (ID 467)
  */
 CALCITE_V1_IMPORT("live_entity_hurt_animation") int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+/* Queues an entity hit for a projectile. A successful request can still be cancelled in
+ * `projectile_hit`. (ID 468)
+ */
+CALCITE_V1_IMPORT("projectile_hit_entity") int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

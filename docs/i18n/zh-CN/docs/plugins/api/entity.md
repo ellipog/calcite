@@ -451,3 +451,24 @@ int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float ya
 | `to_self` | `bool` | 除观看者或正在追踪的玩家外，也向受击玩家本人显示。对其他实体忽略此参数。 |
 
 成功时返回 0。
+
+## projectile_hit_entity
+
+让弹射物命中实体的请求进入队列。即使请求成功，仍可在 `projectile_hit` 中取消命中。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 468 | 1.80 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | 箭、投掷物、鱼钩、火球或其他飞行中的弹射物。 |
+| `target` | [`handle:entity`](README.md#handles) | 同一世界中的另一个实体。 |
+| `use_point` | `bool` | 落地游戏事件使用 `at`。否则使用处理命中时弹射物的位置。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 世界范围内的有限坐标。`use_point` 为假时忽略。 |
+
+成功时返回 0。

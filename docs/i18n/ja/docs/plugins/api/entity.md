@@ -451,3 +451,24 @@ int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float ya
 | `to_self` | `bool` | 表示先または追跡中のプレイヤーに加えて、攻撃を受けた本人にも表示します。ほかのエンティティでは無視されます。 |
 
 成功時は 0 を返します。
+
+## projectile_hit_entity
+
+飛び道具がエンティティに当たる処理をキューに入れます。要求が成功しても `projectile_hit` で取り消せます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 468 | 1.80 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | 矢、投げたアイテム、釣り針、火の玉など、飛行中の飛び道具。 |
+| `target` | [`handle:entity`](README.md#handles) | 同じワールドの別のエンティティ。 |
+| `use_point` | `bool` | 着弾のゲームイベントに `at` を使います。偽なら命中を処理する時点の飛び道具の位置を使います。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | ワールド内の有限な座標。`use_point` が偽なら無視します。 |
+
+成功時は 0 を返します。

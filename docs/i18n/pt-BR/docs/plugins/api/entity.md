@@ -451,3 +451,24 @@ int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float ya
 | `to_self` | `bool` | Mostrar também ao jogador atingido, além do destinatário ou dos jogadores que acompanham a entidade. É ignorado para outras entidades. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## projectile_hit_entity
+
+Enfileira o impacto de um projétil em uma entidade. Mesmo após aceitar o pedido, `projectile_hit` pode cancelar o impacto.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 468 | 1.80 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | Uma flecha, um item arremessado, um anzol, uma bola de fogo ou outro projétil em voo. |
+| `target` | [`handle:entity`](README.md#handles) | Outra entidade no mesmo mundo. |
+| `use_point` | `bool` | Usa `at` para o evento de jogo de pouso. Caso contrário, usa a posição do projétil ao processar o impacto. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Um ponto finito dentro do mundo. Ignorado quando `use_point` é falso. |
+
+Retorna 0 se a operação for bem-sucedida.
