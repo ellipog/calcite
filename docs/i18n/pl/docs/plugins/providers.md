@@ -516,4 +516,8 @@ fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiErro
 
 `read_offers` zwraca niezależne kopie w kolejności losowania. Każdy `TradeItem` obejmuje od 1 do 99 sztuk. Składniki wskazane dla przedmiotów użytych do zapłaty muszą być dokładnie zgodne. Tylko w wyniku można usunąć składnik za pomocą pustego znacznika złożonego pod kluczem rozpoczynającym się od `!`. `write_offers` sprawdza zapisane liczby i stosuje limit 1 MiB osobno dla rozmiaru po zakodowaniu oraz naliczonego zużycia pamięci. Serwer sprawdza nazwy przedmiotów i składników oraz oblicza cenę dla klienta.
 
+`offer.adjusted_buy(ctx)` podaje pierwszy koszt z zapisaną korektą, a `offer.villager_buy(ctx, 10, some(0))` liczy go dla klienta z reputacją 10 i efektem Bohater wioski I. Pomiń ostatni argument, jeśli nie ma efektu. Obie metody zwracają kopię z uwzględnieniem popytu i limitu stosu. Nie zmieniają drugiego kosztu, nie sprawdzają zapasów ani nie otwierają menu. Obie metody wywołują `trade_price` dla jednej oferty.
+
+Ustaw `offer.keep_special_price = true`, aby zachować `special_price` przy zmianie klienta i uzupełnianiu zapasów. Reputacja i efekt Bohater wioski nie dadzą wtedy zniżek ani dopłat. Popyt nadal może zmienić cenę. Ustaw mnożnik na zero, aby go też pominąć. Ta opcja wymaga API `1.100`. Starsze serwery mogą pomijać pole przy zapisie.
+
 Szczegóły znajdziesz w dokumentacji [funkcji dostawców](api/provider.md) i [dostawców](api/providers.md).

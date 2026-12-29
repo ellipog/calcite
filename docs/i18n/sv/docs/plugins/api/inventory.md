@@ -354,3 +354,24 @@ int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t
 | `item` | [`handle:registry_entry`](README.md#handles) | Ingrediensens post i föremålsregistret. |
 
 Resultat: [`handle:registry_entry`](README.md#handles). Registerposten för föremålet som blir kvar.
+
+## trade_price
+
+Beräknar den första kostnaden enligt samma regler som handelsmenyn. Ändrar varken erbjudandet, lagret eller spelaren. Ger `wrong_phase` under inläsning eller innan föremålsregistren är klara och `bad_argument` vid ogiltigt erbjudande eller ogiltig kund.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `offer` | `bytes` | En namnlös NBT-lista från en handelsleverantör med exakt ett erbjudande, högst 1 MiB. |
+| `villager` | `bool` | Räkna om specialpriset för en bybos kund. Med false används det sparade värdet. |
+| `reputation` | `i32` | Anseende hos den här bybon. Ange 0 för sparat pris. |
+| `hero` | `i32` | Förstärkare för Byns hjälte från 0 till 255 eller -1 utan effekt. Ange -1 för sparat pris. |
+
+Resultat: `i32`. Antal föremål för den första kostnaden från 1 till stapelgränsen.

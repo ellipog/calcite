@@ -516,4 +516,8 @@ fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiErro
 
 `read_offers` liefert unabhängige Kopien in der Reihenfolge der Ziehung. Die Anzahl pro `TradeItem` liegt zwischen 1 und 99. Bei der Bezahlung müssen die angegebenen Komponenten genau übereinstimmen. Nur beim Ergebnis lässt sich eine Komponente mit einem leeren Verbund unter einem Schlüssel mit dem Präfix `!` entfernen. `write_offers` prüft die gespeicherten Zahlen und begrenzt sowohl die kodierte Größe als auch den angerechneten Speicherbedarf auf je 1 MiB. Der Server prüft die Namen der Gegenstände und Komponenten und berechnet den Preis für den Kunden.
 
+`offer.adjusted_buy(ctx)` liefert die erste Zahlung mit dem gespeicherten Auf- oder Abschlag. `offer.villager_buy(ctx, 10, some(0))` rechnet für einen Kunden mit Ruf 10 und Held des Dorfes I. Ohne Effekt entfällt das letzte Argument. Beide liefern eine Kopie unter Berücksichtigung von Nachfrage und Stapelgrenze. Die zweite Zahlung bleibt gleich. Sie prüfen keinen Vorrat und öffnen kein Menü. Beide rufen `trade_price` mit einem Angebot auf.
+
+Mit `offer.keep_special_price = true` bleibt `special_price` bei Kundenwechsel und Auffüllung erhalten. Ruf und Held des Dorfes bewirken dann weder Aufschläge noch Rabatte. Die Nachfrage kann den Preis weiterhin ändern. Mit einem Multiplikator von null entfällt auch das. Verlange dafür API `1.100`. Ältere Server können das Feld beim Speichern verwerfen.
+
 Weitere Informationen findest du in der Referenz zu [Provider-Funktionen](api/provider.md) und [Providern](api/providers.md).

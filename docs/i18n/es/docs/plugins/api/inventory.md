@@ -354,3 +354,24 @@ int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t
 | `item` | [`handle:registry_entry`](README.md#handles) | La entrada del ingrediente en el registro de objetos. |
 
 Resultado: [`handle:registry_entry`](README.md#handles). La entrada del objeto que queda en el registro.
+
+## trade_price
+
+Calcula el primer coste con las mismas reglas que el menú de comercio. No cambia la oferta, las existencias ni el jugador. Devuelve `wrong_phase` durante la carga o antes de que estén listos los registros de objetos y `bad_argument` si la oferta o el cliente no son válidos.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `offer` | `bytes` | Lista NBT sin nombre de un proveedor de intercambios con una sola oferta, hasta 1 MiB. |
+| `villager` | `bool` | Recalcula el precio especial para el cliente de un aldeano. Con false usa el valor guardado. |
+| `reputation` | `i32` | Reputación con este aldeano. Usa 0 para el precio guardado. |
+| `hero` | `i32` | Amplificador de Héroe de la aldea de 0 a 255 o -1 sin efecto. Usa -1 para el precio guardado. |
+
+Resultado: `i32`. Cantidad de objetos del primer coste, entre 1 y el límite de la pila.

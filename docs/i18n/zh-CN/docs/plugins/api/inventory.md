@@ -354,3 +354,24 @@ int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t
 | `item` | [`handle:registry_entry`](README.md#handles) | 原料的物品注册表条目。 |
 
 结果： [`handle:registry_entry`](README.md#handles). 剩余物品的注册表条目。
+
+## trade_price
+
+按交易菜单的规则计算第一项费用。不修改交易、库存或玩家。加载期间或物品注册表就绪前返回 `wrong_phase`，交易或顾客参数无效时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `offer` | `bytes` | 交易提供方的无名 NBT 列表，只能包含一项交易，最大 1 MiB。 |
+| `villager` | `bool` | 是否为村民的顾客重新计算特殊价格。false 表示使用保存的值。 |
+| `reputation` | `i32` | 顾客在该村民处的声望。使用保存的价格时填 0。 |
+| `hero` | `i32` | 村庄英雄效果的增幅值为 0 到 255，无效果时填 -1。使用保存的价格时填 -1。 |
+
+结果： `i32`. 第一项费用的物品数量，最少为 1，最多为堆叠上限。

@@ -516,4 +516,8 @@ fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiErro
 
 `read_offers` gir uavhengige kopier i den rekkefølgen tilbudene ble trukket. Hver `TradeItem` har et antall fra 1 til 99. Komponentene som er oppgitt for betalingen, må stemme nøyaktig. Bare i resultatet kan du fjerne en komponent med en tom sammensatt tagg under en nøkkel som begynner med `!`. `write_offers` kontrollerer de lagrede tallene og begrenser både kodet størrelse og beregnet minnebruk til 1 MiB hver. Serveren kontrollerer navnene på gjenstander og komponenter og beregner prisen for kunden.
 
+Bruk `offer.adjusted_buy(ctx)` for den første kostnaden med den lagrede justeringen eller `offer.villager_buy(ctx, 10, some(0))` for en kunde med omdømme 10 og Landsbyens helt I. Utelat siste argument uten effekt. Begge gir en kopi som tar hensyn til etterspørselen og stabelgrensen. De endrer ikke den andre kostnaden, sjekker ikke lageret og åpner ingen meny. Begge kaller `trade_price` med ett tilbud.
+
+Sett `offer.keep_special_price = true` for å beholde `special_price` ved kundebytte og påfyll. Omdømme og Landsbyens helt gir da verken rabatt eller tillegg. Etterspørselen kan fortsatt endre prisen. Sett multiplikatoren til null for å se bort fra den også. Krev API `1.100` for dette valget. Eldre servere kan miste feltet ved lagring.
+
 Referanse: [leverandør](api/provider.md), [leverandører](api/providers.md).

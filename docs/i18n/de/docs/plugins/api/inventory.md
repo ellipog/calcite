@@ -354,3 +354,24 @@ int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t
 | `item` | [`handle:registry_entry`](README.md#handles) | Der Eintrag der Zutat im Gegenstandsregister. |
 
 Ergebnis: [`handle:registry_entry`](README.md#handles). Der Registereintrag des verbleibenden Gegenstands.
+
+## trade_price
+
+Berechnet die erste Zahlung nach den Regeln des Handelsmenüs. Ändert weder Angebot noch Vorrat oder Spieler. Liefert beim Laden oder vor dem Aufbau der Gegenstandsregister `wrong_phase`, bei ungültigem Angebot oder Kunden `bad_argument`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `offer` | `bytes` | Die unbenannte NBT-Liste eines Handelsanbieters mit genau einem Angebot, höchstens 1 MiB. |
+| `villager` | `bool` | Den Sonderpreis für den Kunden eines Dorfbewohners neu berechnen. Bei false gilt der gespeicherte Wert. |
+| `reputation` | `i32` | Ruf bei diesem Dorfbewohner. Für den gespeicherten Preis 0 verwenden. |
+| `hero` | `i32` | Verstärker von Held des Dorfes von 0 bis 255 oder -1 ohne Effekt. Für den gespeicherten Preis -1 verwenden. |
+
+Ergebnis: `i32`. Anzahl der Gegenstände der ersten Zahlung von 1 bis zur Stapelgrenze.

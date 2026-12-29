@@ -516,4 +516,8 @@ fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiErro
 
 `read_offers` 按抽取顺序返回独立的副本。每个 `TradeItem` 的数量为 1 到 99。用于支付的物品必须与指定的组件值完全匹配。只有交易结果支持删除组件，方法是在以 `!` 开头的键下放置一个空的复合标签。`write_offers` 会检查保存的数值，并将编码后的大小和解码时计入的内存用量分别限制在 1 MiB 以内。服务器会验证物品和组件的名称，并为每位顾客计算价格。
 
+使用 `offer.adjusted_buy(ctx)` 按保存的调整值计算第一项费用。若顾客声望为 10 且拥有村庄英雄 I 效果，使用 `offer.villager_buy(ctx, 10, some(0))`。无效果时省略最后一个参数。两者都返回已考虑需求和堆叠上限的副本，不改变第二项费用，不检查库存，也不打开交易菜单。这两个方法都将一项交易传给 `trade_price`。
+
+将 `offer.keep_special_price = true` 后，更换顾客或补货时会保留 `special_price`，忽略声望和村庄英雄带来的折扣与加价。需求仍会影响价格。将倍率设为零即可同时忽略需求。该选项需要 API `1.100`。旧版服务器保存时可能会丢弃这个字段。
+
 参考文档（英文）：[provider](../../../../../docs/plugins/api/provider.md)、[providers](../../../../../docs/plugins/api/providers.md)。

@@ -516,4 +516,8 @@ fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiErro
 
 `read_offers` devolve cópias independentes na ordem do sorteio. Cada `TradeItem` aceita de 1 a 99 unidades. Os componentes indicados para o pagamento precisam coincidir exatamente. Somente o resultado permite remover um componente com uma tag composta vazia em uma chave que começa com `!`. `write_offers` verifica os valores numéricos salvos e limita a 1 MiB tanto o tamanho codificado quanto o uso de memória contabilizado. O servidor valida os nomes dos itens e componentes e calcula o preço para o cliente.
 
+Use `offer.adjusted_buy(ctx)` para o primeiro custo com o ajuste salvo ou `offer.villager_buy(ctx, 10, some(0))` para um cliente com reputação 10 e Herói da vila I. Omita o último argumento se não houver efeito. Ambos retornam uma cópia com a demanda e o limite da pilha aplicados. Nenhum deles muda o segundo custo, verifica o estoque ou abre um menu. Ambos chamam `trade_price` com uma única oferta.
+
+Com `offer.keep_special_price = true`, o valor de `special_price` se mantém nas trocas de cliente e reposições. A reputação e o efeito Herói da vila deixam de dar descontos ou acréscimos. A demanda ainda pode mudar o preço. Use um multiplicador zero para ignorá-la também. Exija a API `1.100` para essa opção. Servidores mais antigos podem descartar o campo ao salvar.
+
 Referência (em inglês): [provider](../../../../../docs/plugins/api/provider.md), [providers](../../../../../docs/plugins/api/providers.md).

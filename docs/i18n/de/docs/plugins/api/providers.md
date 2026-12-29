@@ -160,7 +160,7 @@ Angebote von Dorfbewohnern und fahrenden Händlern.
 
 | Operation | ID | Funktion | Eingabe | Ausgabe |
 | --- | --- | --- | --- | --- |
-| `offers` | 0 | Erzeugt eine Gruppe neuer Angebote, sobald der Händler sie benötigt. Bei einem Fehler verwendet der Host die Vanilla-Angebote. | Die Operations-ID, dann ein unbenanntes binäres NBT-Compound mit `trader` und `profession` als String und `level` als Int. | Eine unbenannte binäre NBT-Liste mit Angeboten im Speicherformat. Bei einer leeren Liste entfällt diese Angebotsgruppe. |
+| `offers` | 0 | Erzeugt eine Gruppe neuer Angebote, sobald der Händler sie benötigt. Bei einem Fehler verwendet der Host die Vanilla-Angebote. | Die Operations-ID, dann ein unbenanntes binäres NBT-Compound mit `trader` und `profession` als String und `level` als Int. | Eine unbenannte binäre NBT-Liste mit Angeboten im Speicherformat. Bei einer leeren Liste entfällt diese Angebotsgruppe. Das optionale Byte `calcite:keep_special_price` mit dem Wert 1 erhält `specialPrice`, wenn der Dorfbewohner den Preis für einen Kunden berechnet. Die Nachfrage zählt weiterhin. |
 
 ## auth
 

@@ -354,3 +354,24 @@ int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t
 | `item` | [`handle:registry_entry`](README.md#handles) | The ingredient's item registry entry. |
 
 Result: [`handle:registry_entry`](README.md#handles). The remaining item's registry entry.
+
+## trade_price
+
+Quotes the first cost using the same item and price rules as a trading menu. Changes no offer, stock or player. Returns `wrong_phase` during load or before the item registries are ready, and `bad_argument` for an invalid offer or customer.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `offer` | `bytes` | A trades provider's nameless NBT list with exactly one offer, up to 1 MiB. |
+| `villager` | `bool` | Recalculate the special price for a villager's customer. False uses the saved value. |
+| `reputation` | `i32` | Reputation with this villager. Use 0 for a saved price. |
+| `hero` | `i32` | Hero of the Village amplifier from 0 to 255, or -1 for no effect. Use -1 for a saved price. |
+
+Result: `i32`. Number of items in the first cost, from 1 to the stack limit.

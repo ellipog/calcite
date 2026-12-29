@@ -160,7 +160,7 @@ Villager and wandering trader offers.
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `offers` | 0 | Generates a batch when the trader needs new offers. On failure the host uses vanilla. | The op ID, then a nameless binary NBT compound: `trader` and `profession` strings and a `level` int. | A nameless binary NBT list of saved offers. An empty list omits the batch. |
+| `offers` | 0 | Generates a batch when the trader needs new offers. On failure the host uses vanilla. | The op ID, then a nameless binary NBT compound: `trader` and `profession` strings and a `level` int. | A nameless binary NBT list of saved offers. An empty list omits the batch. An optional `calcite:keep_special_price` byte of 1 preserves the offer's `specialPrice` when a villager prices it for a customer. Demand still applies. |
 
 ## auth
 
