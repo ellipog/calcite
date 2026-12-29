@@ -1707,7 +1707,7 @@ Uma criatura, um jogador, um item no chão ou um orbe de experiência pegou fogo
 
 ## player_fish
 
-Um jogador lança uma vara de pescar ou a recolhe. Cancelar um lançamento impede que o anzol entre no mundo, e cancelar o resto deixa o anzol onde está.
+Um jogador lança uma vara de pescar ou a recolhe, ou um peixe morde a isca. Cancelar um lançamento impede que o anzol entre no mundo, cancelar uma mordida faz o peixe se soltar, e cancelar o resto deixa o anzol onde está.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -1717,7 +1717,7 @@ Um jogador lança uma vara de pescar ou a recolhe. Cancelar um lançamento imped
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `hook` | [`handle:entity`](README.md#handles) | não | O anzol. |
-| `state` | `str` | não | `fishing` ao lançar, `caught_fish`, `caught_entity`, `in_ground` ou `reel_in`. |
+| `state` | `str` | não | `fishing` ao lançar, `caught_fish`, `caught_entity`, `in_ground`, `reel_in`, ou `bite` quando um peixe morde a isca. |
 | `caught` | [`handle:entity`](README.md#handles) | não | A entidade que ele puxa, ou o item que pescou, que ainda não está no mundo e pode ser mudado. Opcional. |
 | `xp` | `i32` | sim | A experiência que uma captura dá. Não menos que 0. |
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão que segura a vara. |
@@ -1800,6 +1800,7 @@ Uma entidade ou um jogador monta em outra entidade ou desmonta dela. Cancelar im
 | `vehicle` | [`handle:entity`](README.md#handles) | não | O que é montado. |
 | `on` | `bool` | não | Se está montando. |
 | `asked` | `bool` | não | Se cancelar impede isso. |
+| `gone` | `nbt` | não | O que era montado, se já não está lá, como um carrinho que foi removido. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Opcional. |
 
 ## vehicle_damage
 
@@ -4347,7 +4348,7 @@ Um cliente em configuração está prestes a receber o código de conduta, que o
 
 ## player_loaded
 
-O cliente de um jogador diz que carregou o mundo ao redor dele, ou não disse isso nos 60 ticks depois de entrar ou renascer. Até lá, o servidor ignora como o jogador se move e o que faz.
+O cliente de um jogador diz que carregou o mundo ao redor dele, ou não disse isso nos 60 ticks depois de entrar ou renascer. Até lá, o servidor ignora como o jogador se move e o que faz. Também vem quando o cliente carregou outro mundo para onde o jogador foi, e por isso o servidor não espera.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -4654,7 +4655,7 @@ Uma entidade saiu do mundo dela: morta, descartada, sumida, descarregada ou a ca
 
 ## mob_target
 
-Uma criatura está prestes a escolher um alvo ou desiste do que tem. Cancelar a deixa como estava, e um manipulador pode dar outro a ela. Não há aviso sobre criaturas que se guiam por memórias, como piglins e aldeões.
+Uma criatura está prestes a escolher um alvo ou desiste do que tem. Cancelar a deixa como estava, e um manipulador pode dar outro a ela. Não há aviso sobre criaturas que se guiam por memórias, como piglins e aldeões. Também vem antes de uma criatura seguir a comida na mão de um jogador, cada vez que ela procura, a cada dois ticks, e antes de um orbe de experiência ir até um jogador.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -4662,10 +4663,10 @@ Uma criatura está prestes a escolher um alvo ou desiste do que tem. Cancelar a 
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | não | A criatura. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A criatura ou o orbe de experiência. |
 | `target` | [`handle:entity`](README.md#handles) | sim | O novo alvo. É omitido se não houver nenhum. Opcional. |
 | `was` | [`handle:entity`](README.md#handles) | não | O alvo que ela tem. É omitido se não houver nenhum. Opcional. |
-| `why` | `str` | não | Por quê: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` ou `reinforcement_target`, ou então `forgot_target` ou `target_died` quando ela desiste de um. Opcional. |
+| `why` | `str` | não | Por quê: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision`, `reinforcement_target` ou `tempt`, por comida, ou então `forgot_target` ou `target_died` quando ela desiste de um. Opcional. |
 
 ## explosion_blocks
 

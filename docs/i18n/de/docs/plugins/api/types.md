@@ -568,6 +568,7 @@ Grund für eine Teleportation außerhalb des Respawns.
 | `ender_pearl` | 3 | Eine Enderperle landet. |
 | `chorus_fruit` | 4 | Verzehr einer Chorusfrucht. |
 | `dismount` | 5 | Absteigen von dem, worauf sie ritten, dorthin, wo sie dabei landen. Wird nur gesendet, solange ein Plugin mit `follows = "paper"` läuft. |
+| `exit_bed` | 6 | Aufstehen aus einem Bett, dorthin, wo sie dann stehen. Wird nur gesendet, solange ein Plugin mit `follows = "paper"` läuft. |
 
 ### Adoption
 

@@ -568,6 +568,7 @@ Varför en spelare teleporteras utanför återuppståndelse.
 | `ender_pearl` | 3 | En enderpärla som landar. |
 | `chorus_fruit` | 4 | Äter en chorusfrukt. |
 | `dismount` | 5 | Kliver av det de red på, dit de då hamnar. Skickas bara medan ett plugin med `follows = "paper"` körs. |
+| `exit_bed` | 6 | Kliver ur en säng, dit de då står. Skickas bara medan ett plugin med `follows = "paper"` körs. |
 
 ### Adoption
 

@@ -782,7 +782,7 @@ Serwer wywołuje `"container_close"` raz przy zamknięciu lub zastąpieniu otwar
 | `"entity_target"` | Tak | `entity`, `target`*? |
 | `"entity_combust"` | Tak | `entity`, `seconds`*, `by`?, `why`, `gone`? |
 | `"entity_interact"` | Tak | `entity`, `world`, `pos`, `how` |
-| `"entity_mount"` | Tak | `entity`, `vehicle`, `on`, `asked` |
+| `"entity_mount"` | Tak | `entity`, `vehicle`, `on`, `asked`, `gone`? |
 | `"vehicle_damage"` | Tak | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `breaks`, `gone`? |
 | `"vehicle_move"` | Nie | `entity`, `world`, `from`, `to`, `from_yaw`, `from_pitch`, `yaw`, `pitch` |
 | `"hanging_break"` | Tak | `entity`, `cause`, `by`?, `direct`?, `source`?, `item`, `gone`? |

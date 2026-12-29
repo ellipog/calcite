@@ -1707,7 +1707,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## player_fish
 
-プレイヤーが釣り竿を投げるか、引き上げます。投げるのをキャンセルすると浮きはワールドに入らず、それ以外をキャンセルすると浮きはその場に残ります。
+プレイヤーが釣り竿を投げるか引き上げたとき、または魚がかかったときです。投げるのをキャンセルすると浮きはワールドに入らず、かかったのをキャンセルすると魚は離れ、それ以外をキャンセルすると浮きはその場に残ります。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
@@ -1717,7 +1717,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `hook` | [`handle:entity`](README.md#handles) | いいえ | 浮き。 |
-| `state` | `str` | いいえ | 投げるときは `fishing`、ほかに `caught_fish`、`caught_entity`、`in_ground`、`reel_in`。 |
+| `state` | `str` | いいえ | 投げるときは `fishing`、ほかに `caught_fish`、`caught_entity`、`in_ground`、`reel_in`、魚がかかったときは `bite`。 |
 | `caught` | [`handle:entity`](README.md#handles) | いいえ | 引き寄せるエンティティか、釣れたアイテム。アイテムはまだワールドになく、変更できます。 省略できます。 |
 | `xp` | `i32` | はい | 釣果で得られる経験値。0 未満にはできません。 |
 | `hand` | [`enum:Hand`](types.md#hand) | いいえ | 釣り竿を持つ手。 |
@@ -1800,6 +1800,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `vehicle` | [`handle:entity`](README.md#handles) | いいえ | 乗られるもの。 |
 | `on` | `bool` | いいえ | 乗るときかどうか。 |
 | `asked` | `bool` | いいえ | キャンセルで止められるかどうか。 |
+| `gone` | `nbt` | いいえ | 乗っていたものがすでにない場合のその情報。取り除かれたトロッコなど。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。 省略できます。 |
 
 ## vehicle_damage
 
@@ -4347,7 +4348,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 ## player_loaded
 
-プレイヤーのクライアントが周りのワールドを読み込んだと伝えたか、参加またはリスポーンから60ティックの間に伝えませんでした。それまでサーバーは、プレイヤーの移動や行動を受け付けません。
+プレイヤーのクライアントが周りのワールドを読み込んだと伝えたか、参加またはリスポーンから60ティックの間に伝えませんでした。それまでサーバーは、プレイヤーの移動や行動を受け付けません。プレイヤーが別のワールドへ移り、クライアントがそのワールドを読み込んだときにも発生しますが、サーバーはそれを待ちません。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
@@ -4654,7 +4655,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 ## mob_target
 
-モブがターゲットを決める直前か、今のターゲットをあきらめるときです。キャンセルすると元のままで、ハンドラーが別のターゲットを与えることもできます。ピグリンや村人のように記憶で動くモブは通知されません。
+モブがターゲットを決める直前か、今のターゲットをあきらめるときです。キャンセルすると元のままで、ハンドラーが別のターゲットを与えることもできます。ピグリンや村人のように記憶で動くモブは通知されません。プレイヤーが手に持つ食べ物にモブがついていく前にも、相手を探すたび（2 ティックごと）に発生し、経験値オーブがプレイヤーに向かう前にも発生します。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
@@ -4662,10 +4663,10 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | いいえ | モブ。 |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | モブまたは経験値オーブ。 |
 | `target` | [`handle:entity`](README.md#handles) | はい | 新しいターゲット。ない場合は省略されます。 省略できます。 |
 | `was` | [`handle:entity`](README.md#handles) | いいえ | 今のターゲット。ない場合は省略されます。 省略できます。 |
-| `why` | `str` | いいえ | 理由：`closest_player`、`closest_entity`、`target_attacked_entity`、`target_attacked_nearby_entity`、`target_attacked_owner`、`owner_attacked_target`、`defend_village`、`collision`、`reinforcement_target`。あきらめるときは `forgot_target` か `target_died`。 省略できます。 |
+| `why` | `str` | いいえ | 理由：`closest_player`、`closest_entity`、`target_attacked_entity`、`target_attacked_nearby_entity`、`target_attacked_owner`、`owner_attacked_target`、`defend_village`、`collision`、`reinforcement_target`、食べ物なら `tempt`。あきらめるときは `forgot_target` か `target_died`。 省略できます。 |
 
 ## explosion_blocks
 

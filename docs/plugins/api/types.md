@@ -568,6 +568,7 @@ Why a player is being teleported outside respawn.
 | `ender_pearl` | 3 | An ender pearl landing. |
 | `chorus_fruit` | 4 | Eating chorus fruit. |
 | `dismount` | 5 | Getting off what they rode, to where that leaves them. Only sent while a plugin with `follows = "paper"` runs. |
+| `exit_bed` | 6 | Getting out of a bed, to where they stand then. Only sent while a plugin with `follows = "paper"` runs. |
 
 ### Adoption
 

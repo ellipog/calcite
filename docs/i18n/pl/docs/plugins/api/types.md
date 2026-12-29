@@ -568,6 +568,7 @@ Przyczyna teleportacji gracza poza odrodzeniem.
 | `ender_pearl` | 3 | Upadek perły Endu. |
 | `chorus_fruit` | 4 | Zjedzenie owocu refrenusu. |
 | `dismount` | 5 | Zejście z tego, na czym jechali, tam, gdzie się wtedy znajdą. Wysyłane tylko, gdy działa wtyczka z `follows = "paper"`. |
+| `exit_bed` | 6 | Wstanie z łóżka, tam, gdzie wtedy staną. Wysyłane tylko, gdy działa wtyczka z `follows = "paper"`. |
 
 ### Adoption
 

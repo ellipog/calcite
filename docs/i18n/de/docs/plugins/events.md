@@ -782,7 +782,7 @@ Setze `inventory_events_actor_only = true` in der `plugin.toml` nur, wenn `conta
 | `"entity_target"` | Ja | `entity`, `target`*? |
 | `"entity_combust"` | Ja | `entity`, `seconds`*, `by`?, `why`, `gone`? |
 | `"entity_interact"` | Ja | `entity`, `world`, `pos`, `how` |
-| `"entity_mount"` | Ja | `entity`, `vehicle`, `on`, `asked` |
+| `"entity_mount"` | Ja | `entity`, `vehicle`, `on`, `asked`, `gone`? |
 | `"vehicle_damage"` | Ja | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `breaks`, `gone`? |
 | `"vehicle_move"` | Nein | `entity`, `world`, `from`, `to`, `from_yaw`, `from_pitch`, `yaw`, `pitch` |
 | `"hanging_break"` | Ja | `entity`, `cause`, `by`?, `direct`?, `source`?, `item`, `gone`? |

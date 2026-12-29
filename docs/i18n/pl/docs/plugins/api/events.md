@@ -1707,7 +1707,7 @@ Podpalono moba, gracza, upuszczony przedmiot lub kulę doświadczenia, zanim zac
 
 ## player_fish
 
-Gracz zarzuca wędkę lub ją zwija. Anulowanie zarzucenia sprawia, że haczyk nie pojawia się w świecie, a w pozostałych przypadkach haczyk zostaje na miejscu.
+Gracz zarzuca wędkę lub ją zwija albo ryba bierze. Anulowanie zarzucenia sprawia, że haczyk nie pojawia się w świecie, po anulowaniu brania ryba puszcza haczyk, a w pozostałych przypadkach haczyk zostaje na miejscu.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
@@ -1717,7 +1717,7 @@ Gracz zarzuca wędkę lub ją zwija. Anulowanie zarzucenia sprawia, że haczyk n
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `hook` | [`handle:entity`](README.md#handles) | nie | Haczyk. |
-| `state` | `str` | nie | `fishing` przy zarzucaniu, `caught_fish`, `caught_entity`, `in_ground` lub `reel_in`. |
+| `state` | `str` | nie | `fishing` przy zarzucaniu, `caught_fish`, `caught_entity`, `in_ground`, `reel_in` lub `bite`, gdy ryba bierze. |
 | `caught` | [`handle:entity`](README.md#handles) | nie | Przyciągany byt lub złowiony przedmiot, którego nie ma jeszcze w świecie i który można zmienić. Opcjonalne. |
 | `xp` | `i32` | tak | Doświadczenie za zdobycz. Nie mniej niż 0. |
 | `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka trzymająca wędkę. |
@@ -1800,6 +1800,7 @@ Byt lub gracz wsiada na inny byt albo z niego zsiada. Anulowanie temu zapobiega,
 | `vehicle` | [`handle:entity`](README.md#handles) | nie | Na czym jedzie. |
 | `on` | `bool` | nie | Czy wsiada. |
 | `asked` | `bool` | nie | Czy anulowanie temu zapobiega. |
+| `gone` | `nbt` | nie | To, na czym siedział byt, jeśli już tego nie ma, na przykład usunięty wagonik. Lista złożonych tagów z uchwytami `entity` i `world` oraz z `body`, czyli zapisanymi danymi bytu z `id` i `UUID`. Opcjonalne. |
 
 ## vehicle_damage
 
@@ -4347,7 +4348,7 @@ Klient w fazie konfiguracji ma otrzymać zasady zachowania, które gracz musi za
 
 ## player_loaded
 
-Klient gracza zgłasza, że wczytał otaczający świat, albo nie zrobił tego w ciągu 60 ticków od dołączenia lub odrodzenia. Do tego czasu serwer ignoruje ruchy i działania gracza.
+Klient gracza zgłasza, że wczytał otaczający świat, albo nie zrobił tego w ciągu 60 ticków od dołączenia lub odrodzenia. Do tego czasu serwer ignoruje ruchy i działania gracza. Zdarzenie występuje też, gdy klient wczyta inny świat, do którego gracz się przeniósł, ale na to serwer nie czeka.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
@@ -4654,7 +4655,7 @@ Byt opuścił swój świat: został zabity, usunięty, zniknął samoistnie, usu
 
 ## mob_target
 
-Mob ma obrać cel lub porzuca dotychczasowy. Po anulowaniu nic się nie zmienia, a funkcja obsługi może wskazać inny cel. Zdarzenie nie obejmuje mobów kierujących się wspomnieniami, takich jak pigliny czy osadnicy.
+Mob ma obrać cel lub porzuca dotychczasowy. Po anulowaniu nic się nie zmienia, a funkcja obsługi może wskazać inny cel. Zdarzenie nie obejmuje mobów kierujących się wspomnieniami, takich jak pigliny czy osadnicy. Występuje też, zanim mob pójdzie za jedzeniem w ręce gracza, za każdym razem, gdy go szuka, czyli co drugi tick, oraz zanim kula doświadczenia ruszy do gracza.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
@@ -4662,10 +4663,10 @@ Mob ma obrać cel lub porzuca dotychczasowy. Po anulowaniu nic się nie zmienia,
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nie | Mob. |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Mob lub kula doświadczenia. |
 | `target` | [`handle:entity`](README.md#handles) | tak | Nowy cel. Pole pomijane, jeśli celu nie ma. Opcjonalne. |
 | `was` | [`handle:entity`](README.md#handles) | nie | Dotychczasowy cel. Pole pomijane, jeśli go nie ma. Opcjonalne. |
-| `why` | `str` | nie | Powód: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` lub `reinforcement_target`, a przy porzuceniu celu `forgot_target` lub `target_died`. Opcjonalne. |
+| `why` | `str` | nie | Powód: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision`, `reinforcement_target` lub `tempt` w przypadku jedzenia, a przy porzuceniu celu `forgot_target` lub `target_died`. Opcjonalne. |
 
 ## explosion_blocks
 

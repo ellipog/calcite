@@ -1707,7 +1707,7 @@ Ein Mob, ein Spieler, ein fallengelassener Gegenstand oder eine Erfahrungskugel 
 
 ## player_fish
 
-Ein Spieler wirft eine Angel aus oder holt sie ein. Bricht man das Auswerfen ab, gelangt der Haken nicht in die Welt. In allen anderen Fällen bleibt der Haken, wo er ist.
+Ein Spieler wirft eine Angel aus oder holt sie ein, oder ein Fisch beißt an. Bricht man das Auswerfen ab, gelangt der Haken nicht in die Welt. Bricht man das Anbeißen ab, lässt der Fisch los. In allen anderen Fällen bleibt der Haken, wo er ist.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1717,7 +1717,7 @@ Ein Spieler wirft eine Angel aus oder holt sie ein. Bricht man das Auswerfen ab,
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `hook` | [`handle:entity`](README.md#handles) | nein | Der Haken. |
-| `state` | `str` | nein | `fishing` beim Auswerfen, `caught_fish`, `caught_entity`, `in_ground` oder `reel_in`. |
+| `state` | `str` | nein | `fishing` beim Auswerfen, `caught_fish`, `caught_entity`, `in_ground`, `reel_in` oder, wenn ein Fisch anbeißt, `bite`. |
 | `caught` | [`handle:entity`](README.md#handles) | nein | Die herangezogene Entität oder der gefangene Gegenstand, der noch nicht in der Welt ist und geändert werden kann. Optional. |
 | `xp` | `i32` | ja | Die Erfahrung für einen Fang. Nicht unter 0. |
 | `hand` | [`enum:Hand`](types.md#hand) | nein | Die Hand, die die Angel hält. |
@@ -1800,6 +1800,7 @@ Eine Entität oder ein Spieler steigt auf eine andere Entität auf oder davon ab
 | `vehicle` | [`handle:entity`](README.md#handles) | nein | Worauf er reitet. |
 | `on` | `bool` | nein | Ob er aufsteigt. |
 | `asked` | `bool` | nein | Ob ein Abbruch es verhindert. |
+| `gone` | `nbt` | nein | Worauf die Entität saß, falls es schon verschwunden ist, etwa eine entfernte Lore. Eine Liste von Compounds mit den Handles `entity` und `world` sowie `body`, den gespeicherten Daten mit `id` und `UUID`. Optional. |
 
 ## vehicle_damage
 
@@ -4347,7 +4348,7 @@ Ein Client in der Konfigurationsphase erhält gleich den Verhaltenskodex, den de
 
 ## player_loaded
 
-Der Client eines Spielers meldet, dass er die Umgebung geladen hat, oder hat das innerhalb von 60 Ticks nach Beitritt oder Wiedereinstieg nicht getan. Bis dahin ignoriert der Server Bewegungen und Aktionen des Spielers.
+Der Client eines Spielers meldet, dass er die Umgebung geladen hat, oder hat das innerhalb von 60 Ticks nach Beitritt oder Wiedereinstieg nicht getan. Bis dahin ignoriert der Server Bewegungen und Aktionen des Spielers. Das Ereignis kommt auch, wenn der Client eine andere Welt geladen hat, in die der Spieler gereist ist. Darauf wartet der Server nicht.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4654,7 +4655,7 @@ Eine Entität hat ihre Welt verlassen: getötet, entfernt, despawnt, entladen od
 
 ## mob_target
 
-Ein Mob nimmt gleich ein Ziel ins Visier oder lässt von seinem bisherigen ab. Bei einem Abbruch bleibt es beim Alten, und ein Handler kann ihm ein anderes geben. Mobs, die sich nach Erinnerungen richten, etwa Piglins oder Dorfbewohner, werden nicht gemeldet.
+Ein Mob nimmt gleich ein Ziel ins Visier oder lässt von seinem bisherigen ab. Bei einem Abbruch bleibt es beim Alten, und ein Handler kann ihm ein anderes geben. Mobs, die sich nach Erinnerungen richten, etwa Piglins oder Dorfbewohner, werden nicht gemeldet. Das Ereignis kommt auch, bevor ein Mob dem Futter in der Hand eines Spielers folgt, und zwar jedes Mal, wenn er danach sucht, also jeden zweiten Tick, und bevor eine Erfahrungskugel zu einem Spieler schwebt.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -4662,10 +4663,10 @@ Ein Mob nimmt gleich ein Ziel ins Visier oder lässt von seinem bisherigen ab. B
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | nein | Der Mob. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Mob oder die Erfahrungskugel. |
 | `target` | [`handle:entity`](README.md#handles) | ja | Das neue Ziel. Entfällt, wenn es kein Ziel gibt. Optional. |
 | `was` | [`handle:entity`](README.md#handles) | nein | Das bisherige Ziel, entfällt ohne Ziel. Optional. |
-| `why` | `str` | nein | Der Grund: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` oder `reinforcement_target`. Lässt der Mob ab, `forgot_target` oder `target_died`. Optional. |
+| `why` | `str` | nein | Der Grund: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision`, `reinforcement_target` oder bei Futter `tempt`. Lässt der Mob ab, `forgot_target` oder `target_died`. Optional. |
 
 ## explosion_blocks
 
