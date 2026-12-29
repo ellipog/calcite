@@ -3,6 +3,7 @@ module worldgen.material_fast
 
 import std.memory.{uninit}
 import worldgen.noise_simd.{floor_i32}
+import worldgen.noise_vol.{stack_vol}
 import worldgen.terrain_fast.{aq_try_fast}
 
 const SURF_MAX_SPANS: i32 = 128
@@ -77,6 +78,41 @@ struct SurfCtx {
     n3_hi: *const i32
     n3_count: i32
     n3_req_io: *i32
+    n3_stack_raw: *const usize
+    n3_stack_count: i32
+    n3_inline_buf: *f32
+    n3_inline_col: *i32
+    n3_inline_lo: *i32
+    n3_inline_hi: *i32
+    level_height: i32
+}
+
+@inline
+unsafe fn surf_eval_stack_1d(desc: *const usize, bx: i32, lo: i32, bz: i32, len_y: i32, dst: *f32) {
+    if len_y <= 0 { return }
+    unsafe {
+        let n_layers = i32.wrap(desc.read_at(0usize))
+        let smeared = i32.wrap(desc.read_at(1usize))
+        dst.zero(usize.wrap(len_y))
+        if n_layers <= 0 { return }
+        let dummy: [u8; 1] = [0u8]
+        stack_vol(
+            n_layers,
+            desc.read_at(2usize).to_ptr<u8>(),
+            desc.read_at(3usize).to_ptr<f64>(),
+            desc.read_at(4usize).to_ptr<f64>(),
+            desc.read_at(5usize).to_ptr<f64>(),
+            desc.read_at(6usize).to_ptr<f64>(),
+            desc.read_at(7usize).to_ptr<f32>(),
+            desc.read_at(8usize).to_ptr<f64>(),
+            smeared, 0,
+            1.0, 1.0, 1.0f32,
+            bx, lo, bz,
+            1, 1, 1,
+            1, len_y, 1,
+            dst, dummy.as_ptr(), 0
+        )
+    }
 }
 
 @inline
@@ -962,13 +998,38 @@ unsafe fn surf_split(
                 if sp.bot < rlo { rlo = sp.bot }
                 if sp.top > rhi { rhi = sp.top }
             }
-            if nidu >= usize.wrap(sc.n3_count) or sc.n3_ptrs.read_at(nidu) == 0usize or sc.n3_col.read_at(nidu) != sc.col_xz_idx or rlo < sc.n3_lo.read_at(nidu) or rhi > sc.n3_hi.read_at(nidu) {
-                sc.n3_req_io.write_at(0usize, i32.wrap(nid))
-                sc.n3_req_io.write_at(1usize, rlo)
-                sc.n3_req_io.write_at(2usize, rhi)
-                return -9
+            var np = 0usize.to_ptr<f32>()
+            if sc.n3_stack_count > 0 and nidu < usize.wrap(sc.n3_stack_count) and nidu < 32usize and rlo >= sc.base and rhi < sc.base + sc.level_height and rhi - rlo + 1 <= 384 {
+                let dst_base = sc.n3_inline_buf.add(nidu * usize.wrap(sc.level_height))
+                let desc = sc.n3_stack_raw.add(nidu * 9usize)
+                let same_col = sc.n3_inline_col.read_at(nidu) == sc.col_xz_idx
+                if not same_col {
+                    surf_eval_stack_1d(desc, sc.bx, rlo, sc.bz, rhi - rlo + 1, dst_base.add(usize.wrap(rlo - sc.base)))
+                    sc.n3_inline_col.write_at(nidu, sc.col_xz_idx)
+                    sc.n3_inline_lo.write_at(nidu, rlo)
+                    sc.n3_inline_hi.write_at(nidu, rhi)
+                } else {
+                    let cur_lo = sc.n3_inline_lo.read_at(nidu)
+                    let cur_hi = sc.n3_inline_hi.read_at(nidu)
+                    if rlo < cur_lo {
+                        surf_eval_stack_1d(desc, sc.bx, rlo, sc.bz, cur_lo - rlo, dst_base.add(usize.wrap(rlo - sc.base)))
+                        sc.n3_inline_lo.write_at(nidu, rlo)
+                    }
+                    if rhi > cur_hi {
+                        surf_eval_stack_1d(desc, sc.bx, cur_hi + 1, sc.bz, rhi - cur_hi, dst_base.add(usize.wrap(cur_hi + 1 - sc.base)))
+                        sc.n3_inline_hi.write_at(nidu, rhi)
+                    }
+                }
+                np = dst_base
+            } else {
+                if nidu >= usize.wrap(sc.n3_count) or sc.n3_ptrs.read_at(nidu) == 0usize or sc.n3_col.read_at(nidu) != sc.col_xz_idx or rlo < sc.n3_lo.read_at(nidu) or rhi > sc.n3_hi.read_at(nidu) {
+                    sc.n3_req_io.write_at(0usize, i32.wrap(nid))
+                    sc.n3_req_io.write_at(1usize, rlo)
+                    sc.n3_req_io.write_at(2usize, rhi)
+                    return -9
+                }
+                np = sc.n3_ptrs.read_at(nidu).to_ptr<f32>()
             }
-            let np = sc.n3_ptrs.read_at(nidu).to_ptr<f32>()
             let min_v = sc.c_d0.read_at(cu)
             let max_v = sc.c_d1.read_at(cu)
             for i in 0..usize.wrap(n_spans) {
@@ -1571,6 +1632,13 @@ pub unsafe fn apply_surface_col(
             n3_hi: n3_hi,
             n3_count: n3_count,
             n3_req_io: n3_req_io,
+            n3_stack_raw: 0usize.to_ptr<usize>(),
+            n3_stack_count: 0,
+            n3_inline_buf: 0usize.to_ptr<f32>(),
+            n3_inline_col: 0usize.to_ptr<i32>(),
+            n3_inline_lo: 0usize.to_ptr<i32>(),
+            n3_inline_hi: 0usize.to_ptr<i32>(),
+            level_height: 0,
         }
         if bio_lo <= bio_hi {
             let bp = col_biomes.add(usize.wrap(bio_lo - base))
@@ -1786,6 +1854,8 @@ pub unsafe fn build_surface_chunk(
         let n3_col = c_ptrs.read_at(23usize).to_ptr<i32>()
         let n3_lo = c_ptrs.read_at(24usize).to_ptr<i32>()
         let n3_hi = c_ptrs.read_at(25usize).to_ptr<i32>()
+        let n3_stack_raw = c_ptrs.read_at(26usize).to_ptr<usize>()
+        let n3_inline_buf = c_ptrs.read_at(27usize).to_ptr<f32>()
         let sec_grid = sec_addr.to_ptr<f32>()
         let prelim_grid = prelim_addr.to_ptr<f32>()
         let clay_grid = clay_addr.to_ptr<f32>()
@@ -1831,6 +1901,7 @@ pub unsafe fn build_surface_chunk(
         let aq_sz = c_ints.read_at(36usize)
         let n3_count = c_ints.read_at(37usize)
         let zx_order = c_ints.read_at(38usize) != 0
+        let n3_stack_count = c_ints.read_at(39usize)
 
         var run_top: [i32; 128] = uninit()
         var run_bot: [i32; 128] = uninit()
@@ -1841,6 +1912,9 @@ pub unsafe fn build_surface_chunk(
         var pool: [SurfSpan; 2048] = uninit()
         var req_y = [0, 0]
         var n3_req = [0, 0, 0]
+        var n3_inline_col: [i32; 32] = [-1; 32]
+        var n3_inline_lo: [i32; 32] = [0; 32]
+        var n3_inline_hi: [i32; 32] = [-1; 32]
 
         var sc = SurfCtx {
             r_op: fs_d.read_at(0usize).to_ptr<u8>(),
@@ -1904,6 +1978,13 @@ pub unsafe fn build_surface_chunk(
             n3_hi: n3_hi,
             n3_count: n3_count,
             n3_req_io: n3_req.as_mut_ptr(),
+            n3_stack_raw: n3_stack_raw,
+            n3_stack_count: n3_stack_count,
+            n3_inline_buf: n3_inline_buf,
+            n3_inline_col: n3_inline_col.as_mut_ptr(),
+            n3_inline_lo: n3_inline_lo.as_mut_ptr(),
+            n3_inline_hi: n3_inline_hi.as_mut_ptr(),
+            level_height: level_height,
         }
 
         var step = io_state.read_at(0usize)
