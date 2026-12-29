@@ -116,13 +116,16 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 
 コマンドの呼び出しが `COMMAND_ANSWER_UNKNOWN` を返すと、送信者にはそのコマンドがないことになり、未知のコマンドに対するサーバー自身の返答が届きます。
 
-各引数には `name` と `parser`、省略可能な `props` があり、`suggest: "ask_server"` を付けるとプラグインが補完候補を提示します。パーサーはバニラのものです：`angle`、`block_pos`、`block_state`、`bool`、`column_pos`、`component`、`dimension`、`double`、`entity`、`float`、`game_profile`、`gamemode`、`greedy_string`、`hex_color`、`integer`、`item_stack`、`long`、`message`、`nbt_compound_tag`、`nbt_tag`、`objective`、`quoted_string`、`resource`、`resource_location`、`rotation`、`swizzle`、`team`、`uuid`、`vec2`、`vec3`、`word`。
+各引数には `name` と `parser`、省略可能な `props` があり、`suggest: "ask_server"` を付けるとプラグインが補完候補を提示します。パーサーはバニラのものです：`angle`、`block_pos`、`block_state`、`bool`、`column_pos`、`component`、`dimension`、`double`、`entity`、`float`、`game_profile`、`gamemode`、`greedy_string`、`hex_color`、`integer`、`item_stack`、`long`、`message`、`nbt_compound_tag`、`nbt_tag`、`objective`、`pattern`、`quoted_string`、`resource`、`resource_location`、`rotation`、`swizzle`、`team`、`uuid`、`vec2`、`vec3`、`word`。
 
 `props` はパーサーによって異なります：
 
 - `integer`、`long`、`float`、`double` は、パーサー自身の型の `min` と `max` を受け取ります。どちらも有限で、`min` は `max` 以下でなければなりません。範囲外の数値は、送信前にクライアントが拒否します。
 - `entity` は、バイトの `single`（一致は 1 つだけ）と `players`（プレイヤーのみ）を受け取ります。
 - `resource` は、ID が属していなければならないレジストリ `registry` を受け取ります。
+- `pattern` はクライアントとサーバーで `props.pattern` を検証します。省略可能な `props.error` には UTF-8 で最大 256 バイトのマークアップ付きテキストを指定できます。SDK の `pattern_arg(name, pattern, error, ask_server)` は `Text` または `none` を受け取り、既定では補完候補を要求しません。クライアントとサーバーが `props.error` を表示するのは、引数の先頭で何も一致しないときです。`vault:main!` のように最初の部分だけが一致した場合は、空白がないことを示す Minecraft 自体のメッセージを表示します。一致した文字列は `arg_text` で読み取り、`arg_parsed<T>` で変換できます。入力途中の文字列を解析する前に、補完要求に応答してください。
+
+  パターンと一致する最長の文字列はそれぞれ ASCII 128 文字までです。英字、数字、`_`、`-`、`:`、`/`、`#` を使えます。文字クラス `[...]` 内では `.` と、`a-z`、`A-Z`、`0-9` のいずれかに収まる昇順の範囲も使えます。ハイフン自体を指定するときはクラスの末尾に置きます。文字やクラスの繰り返しは `{n}` または `{min,max}` で指定します。回数は先頭にゼロのない正の十進整数で、`min` は `max` 以下です。回数が可変の場合、直後の文字やクラスと一致する文字が重なってはいけません。たとえば `[a-z0-9_.-]{1,16}:[a-z0-9_./-]{1,64}` は `vault:main/blue-2.0` に一致します。
 
 次の部品は、個数が 1 から 64 の `/kit give <player> <count>` を登録します：
 

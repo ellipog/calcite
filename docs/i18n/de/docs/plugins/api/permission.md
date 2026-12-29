@@ -92,7 +92,7 @@ Listet die von Plugins registrierten Berechtigungen auf, auch wenn sie noch nie 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 457 | 1.74 | global, server, live | keine | `core` | versionsunabhängig |
+| 469 | 1.81 | global, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_permission_list(uint64_t ctx, uint32_t in_namespaces, const uint8_t* after_ptr, size_t after_len, uint32_t limit, uint8_t* out_ptr, size_t out_cap);

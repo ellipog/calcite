@@ -14,15 +14,15 @@ pub const ABI_NAME: str = "calcite_v1"
 /// The ABI's major version. A plugin built for another major version is refused at load (D35).
 pub const ABI_MAJOR: u32 = 1
 /// The ABI's minor version. Minor versions only append.
-pub const ABI_MINOR: u32 = 74
+pub const ABI_MINOR: u32 = 81
 /// The version as `major << 16 | minor`, as `abi_version` and `calcite_v1_plugin_abi` give it.
-pub const ABI_VERSION: u32 = 0x1004a
+pub const ABI_VERSION: u32 = 0x10051
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 458
+pub const FN_COUNT: u32 = 470
 /// How many events the ABI defines.
-pub const EVENT_COUNT: u32 = 98
+pub const EVENT_COUNT: u32 = 101
 /// How many providers the ABI defines.
 pub const PROVIDER_COUNT: u32 = 16
 
@@ -1613,6 +1613,9 @@ pub const LIVE_FIELD_DAMAGE_COOLDOWN: u32 = 80
 /// `LiveField.needs_sync`: Whether its place and motion are sent at its next update, `needsSync`,
 /// though it may not be due one.
 pub const LIVE_FIELD_NEEDS_SYNC: u32 = 81
+/// `LiveField.fishing_max_distance`: How far this fishing hook may be from its owner, in blocks,
+/// above 0 and up to 512. It starts at 32. The next tick or reel checks the new limit.
+pub const LIVE_FIELD_FISHING_MAX_DISTANCE: u32 = 82
 /// `LiveSlot.main_hand`: Its main hand.
 pub const LIVE_SLOT_MAIN_HAND: u32 = 0
 /// `LiveSlot.off_hand`: Its offhand.
@@ -2049,6 +2052,16 @@ pub const EVENT_PROJECTILE_ENTER_LIQUID: u32 = 96
 /// it. Cancelling keeps both stacks in place. The cursor stays on the selected slot. A jukebox that
 /// was going to replay its old disc does so. An empty one may try again next tick.
 pub const EVENT_JUKEBOX_PLAYLIST_ADVANCE: u32 = 97
+/// The `experience_orb_rules` event. Sets experience orb merging and pickup for this tick in all
+/// worlds. Each tick starts with the vanilla defaults.
+pub const EVENT_EXPERIENCE_ORB_RULES: u32 = 98
+/// The `player_client_tick_end` event. The server is handling a `client_tick_end` packet, before it
+/// clears the player's movement flags. A client may send several in one server tick or none.
+pub const EVENT_PLAYER_CLIENT_TICK_END: u32 = 99
+/// The `player_sign_command` event. Before each command on the clicked side of an enabled sign.
+/// Cancelling stops this command and the rest of the click. Only a plugin with `console` can change
+/// the command.
+pub const EVENT_PLAYER_SIGN_COMMAND: u32 = 100
 
 /// The `worldgen` provider. Chunk generation for a dimension, whole or by stage, on chunk worker
 /// threads. A replacement of one stage leaves the rest to vanilla.
@@ -6939,6 +6952,70 @@ impl DataFolderStat {
     }
 }
 
+/// The size of a `GameEventInfo` record, in bytes.
+pub const GAME_EVENT_INFO_SIZE: usize = 8
+
+/// How the server notifies listeners of a built-in game event.
+pub struct GameEventInfo {
+    /// The radius in blocks used to find sections with listeners. Each listener also checks its own
+    /// range.
+    pub range: i32 = 0
+    /// The vibration frequency, 1 through 15, or 0 for an event with no vibration frequency.
+    pub frequency: i32 = 0
+}
+
+impl GameEventInfo {
+    /// The record as its little-endian bytes.
+    pub fn encode(self) -> List<u8> {
+        var out: List<u8> = []
+        self.put(mut out)
+        return out
+    }
+
+    /// Adds the record's bytes to the end of `out`.
+    pub fn put(self, out: mut List<u8>) {
+        bytes.put_i32_le(mut out, self.range)
+        bytes.put_i32_le(mut out, self.frequency)
+    }
+
+    /// The record at byte `at` of `b`, which must hold all 8 of its bytes.
+    pub fn read(b: List<u8>, at: usize) -> GameEventInfo {
+        return GameEventInfo { range: bytes.i32_le(b, at + 0), frequency: bytes.i32_le(b, at + 4) }
+    }
+
+    /// The record `b` holds, or none if `b` isn't exactly one record long.
+    pub fn decode(b: List<u8>) -> GameEventInfo? {
+        if b.len() != GAME_EVENT_INFO_SIZE {
+            return none
+        }
+        return some(GameEventInfo.read(b, 0))
+    }
+
+    /// Every record `b` holds, or none if its length isn't a whole number of records.
+    pub fn decode_all(b: List<u8>) -> List<GameEventInfo>? {
+        if b.len() % GAME_EVENT_INFO_SIZE != 0 {
+            return none
+        }
+        var out: List<GameEventInfo> = []
+        var at: usize = 0
+        while at < b.len() {
+            out.push(GameEventInfo.read(b, at))
+            at += GAME_EVENT_INFO_SIZE
+        }
+        return some(out)
+    }
+
+    /// The records as their bytes, one after another.
+    pub fn encode_all(records: List<GameEventInfo>) -> List<u8> {
+        var out: List<u8> = []
+        out.reserve(records.len() * GAME_EVENT_INFO_SIZE)
+        for r in records {
+            r.put(mut out)
+        }
+        return out
+    }
+}
+
 /// A context in the `region` scope. A region's tick: events, player commands, tasks on players,
 /// entities and chunks, and messages to a position. Views of anything in the region are valid until
 /// the handler returns (D16, D50).
@@ -10812,6 +10889,109 @@ fn do_task_cancel_all(token: u64) -> u32 ! AbiError {
     return out
 }
 
+fn do_player_post_effects(token: u64, player: Player) -> List<u8> ! AbiError {
+    var out: List<u8> = []
+    let status = abi.player_post_effects(token, player.raw, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
+fn do_player_set_post_effects(token: u64, player: Player, effects: List<u8>) -> bool ! AbiError {
+    var out = false
+    let status = abi.player_set_post_effects(token, player.raw, effects, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
+fn do_player_change_post_effect(token: u64, player: Player, effect: String, add: bool) -> bool ! AbiError {
+    var out = false
+    let status = abi.player_change_post_effect(token, player.raw, effect, add, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
+fn do_player_resend_post_effects(token: u64, player: Player) ! AbiError {
+    let status = abi.player_resend_post_effects(token, player.raw)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_entity_swing(token: u64, entity: Entity, hand: u32, kind: u32, duration: i32, to_self: bool) ! AbiError {
+    let status = abi.entity_swing(token, entity.raw, hand, kind, duration, to_self)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_live_entity_swing_animation(token: u64, entity: Entity, hand: u32, kind: u32, duration: i32, to_self: bool) ! AbiError {
+    let status = abi.live_entity_swing_animation(token, entity.raw, hand, kind, duration, to_self)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_player_chunk_sent(token: u64, player: Player, chunk_x: i32, chunk_z: i32) -> bool ! AbiError {
+    var out = false
+    let status = abi.player_chunk_sent(token, player.raw, chunk_x, chunk_z, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
+fn do_player_sent_chunks(token: u64, player: Player) -> List<u8> ! AbiError {
+    var out: List<u8> = []
+    let status = abi.player_sent_chunks(token, player.raw, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
+fn do_live_entity_get(token: u64, entity: Entity, what: u32) -> f64 ! AbiError {
+    var out: f64 = 0.0
+    let status = abi.live_entity_get(token, entity.raw, what, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
+fn do_entity_hurt_animation(token: u64, entity: Entity, yaw: f32, viewer: Player?, to_self: bool) ! AbiError {
+    let viewer_raw: u64 = if let h = viewer { h.raw } else { 0 }
+    let status = abi.entity_hurt_animation(token, entity.raw, yaw, viewer_raw, to_self)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_live_entity_hurt_animation(token: u64, entity: Entity, yaw: f32, viewer: Player?, to_self: bool) ! AbiError {
+    let viewer_raw: u64 = if let h = viewer { h.raw } else { 0 }
+    let status = abi.live_entity_hurt_animation(token, entity.raw, yaw, viewer_raw, to_self)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_game_event_info(token: u64, event: RegistryEntry) -> GameEventInfo ! AbiError {
+    var out: List<u8> = []
+    let status = abi.game_event_info(token, event.raw, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    let decoded = GameEventInfo.decode(out) else {
+        fail AbiError { code: STATUS_BAD_LAYOUT }
+    }
+    return decoded
+}
+
 fn do_permission_list(token: u64, in_namespaces: bool, after: String, limit: u32) -> List<u8> ! AbiError {
     var out: List<u8> = []
     let status = abi.permission_list(token, in_namespaces, after, limit, mut out)
@@ -11277,8 +11457,8 @@ impl RegionCtx {
     /// Cancels or uncancels the current event. A cancelled event stays cancelled unless a later
     /// handler uncancels it. Returns `denied` in an `observe` handler, or where this event can't be
     /// cancelled, such as a `block_break` that can't be. What a handler does is committed when it
-    /// returns, whether or not the event ends up cancelled. A veto in `player_break_check` or
-    /// `block_break_check` cannot be revoked, and trying returns `denied`.
+    /// returns, whether or not the event ends up cancelled. A veto in `player_break_check`,
+    /// `block_break_check` or `player_sign_command` cannot be revoked, and trying returns `denied`.
     pub fn event_cancel(self, cancelled: bool) ! AbiError {
         try do_event_cancel(self.token, cancelled)
     }
@@ -12515,6 +12695,65 @@ impl RegionCtx {
     pub fn task_cancel_all(self) -> u32 ! AbiError {
         return try do_task_cancel_all(self.token)
     }
+
+    /// Lists the player's post effects in order, including changes staged by this call.
+    pub fn player_post_effects(self, player: Player) -> List<u8> ! AbiError {
+        return try do_player_post_effects(self.token, player)
+    }
+
+    /// Replaces the list after a successful call. Keeps the first occurrence of each ID. An empty
+    /// list clears all effects.
+    pub fn player_set_post_effects(self, player: Player, effects: List<u8>) -> bool ! AbiError {
+        return try do_player_set_post_effects(self.token, player, effects)
+    }
+
+    /// Appends a missing post effect or removes the first match.
+    pub fn player_change_post_effect(self, player: Player, effect: String, add: bool) -> bool ! AbiError {
+        return try do_player_change_post_effect(self.token, player, effect, add)
+    }
+
+    /// Sends the current list again when this call succeeds, even if it has not changed.
+    pub fn player_resend_post_effects(self, player: Player) ! AbiError {
+        try do_player_resend_post_effects(self.token, player)
+    }
+
+    /// Queues an arm swing when this call succeeds. The entity must be living. A swing leaves
+    /// attack strength alone. Nothing happens during the first half of an earlier swing, or if the
+    /// item in a player's hand doesn't swing.
+    pub fn entity_swing(self, entity: Entity, hand: u32, kind: u32, duration: i32, to_self: bool) ! AbiError {
+        try do_entity_swing(self.token, entity, hand, kind, duration, to_self)
+    }
+
+    /// Checks the sender for one chunk in the player's world. Never loads it. Returns
+    /// `stale_handle` for a player who has left or who died and isn't in a world, `out_of_region`
+    /// for one in another region, `wrong_phase` while their client is being reconfigured or they
+    /// are changing worlds, `not_found` while their view is withheld during recording or replay,
+    /// and `unsupported` in a call that can't reach their connection.
+    pub fn player_chunk_sent(self, player: Player, chunk_x: i32, chunk_z: i32) -> bool ! AbiError {
+        return try do_player_chunk_sent(self.token, player, chunk_x, chunk_z)
+    }
+
+    /// Copies the chunks the server has sent to the player and still counts as sent. Requires a
+    /// call with the player at hand. Returns `stale_handle` for a player who has left or who died
+    /// and isn't in a world, `out_of_region` for one in another region, `wrong_phase` while their
+    /// client is being reconfigured or they are changing worlds, `not_found` while their view is
+    /// withheld during recording or replay, and `unsupported` in a call that can't reach their
+    /// connection.
+    pub fn player_sent_chunks(self, player: Player) -> List<u8> ! AbiError {
+        return try do_player_sent_chunks(self.token, player)
+    }
+
+    /// Queues a hurt animation if the call succeeds. The entity takes no damage or knockback. Only
+    /// players tracking the entity see it, unless the player is shown their own animation.
+    pub fn entity_hurt_animation(self, entity: Entity, yaw: f32, viewer: Player?, to_self: bool) ! AbiError {
+        try do_entity_hurt_animation(self.token, entity, yaw, viewer, to_self)
+    }
+
+    /// Reads the range and vibration frequency of a built-in game event. A plugin's event returns
+    /// `unsupported`. An unknown entry or one from another registry returns `bad_handle`.
+    pub fn game_event_info(self, event: RegistryEntry) -> GameEventInfo ! AbiError {
+        return try do_game_event_info(self.token, event)
+    }
 }
 
 impl GlobalCtx {
@@ -12726,8 +12965,8 @@ impl GlobalCtx {
     /// Cancels or uncancels the current event. A cancelled event stays cancelled unless a later
     /// handler uncancels it. Returns `denied` in an `observe` handler, or where this event can't be
     /// cancelled, such as a `block_break` that can't be. What a handler does is committed when it
-    /// returns, whether or not the event ends up cancelled. A veto in `player_break_check` or
-    /// `block_break_check` cannot be revoked, and trying returns `denied`.
+    /// returns, whether or not the event ends up cancelled. A veto in `player_break_check`,
+    /// `block_break_check` or `player_sign_command` cannot be revoked, and trying returns `denied`.
     pub fn event_cancel(self, cancelled: bool) ! AbiError {
         try do_event_cancel(self.token, cancelled)
     }
@@ -13924,6 +14163,12 @@ impl GlobalCtx {
         return try do_task_cancel_all(self.token)
     }
 
+    /// Reads the range and vibration frequency of a built-in game event. A plugin's event returns
+    /// `unsupported`. An unknown entry or one from another registry returns `bad_handle`.
+    pub fn game_event_info(self, event: RegistryEntry) -> GameEventInfo ! AbiError {
+        return try do_game_event_info(self.token, event)
+    }
+
     /// Lists the permissions plugins have registered, even before anyone checks them. Explicit
     /// nodes come first, then namespaces, each in name order. A name registered as both appears
     /// twice. Read all pages in one callback. This never checks a player or asks a provider.
@@ -14212,6 +14457,12 @@ impl WorldgenCtx {
     pub fn worldgen_config(self) -> List<u8> ! AbiError {
         return try do_worldgen_config(self.token)
     }
+
+    /// Reads the range and vibration frequency of a built-in game event. A plugin's event returns
+    /// `unsupported`. An unknown entry or one from another registry returns `bad_handle`.
+    pub fn game_event_info(self, event: RegistryEntry) -> GameEventInfo ! AbiError {
+        return try do_game_event_info(self.token, event)
+    }
 }
 
 impl NetCtx {
@@ -14389,8 +14640,8 @@ impl NetCtx {
     /// Cancels or uncancels the current event. A cancelled event stays cancelled unless a later
     /// handler uncancels it. Returns `denied` in an `observe` handler, or where this event can't be
     /// cancelled, such as a `block_break` that can't be. What a handler does is committed when it
-    /// returns, whether or not the event ends up cancelled. A veto in `player_break_check` or
-    /// `block_break_check` cannot be revoked, and trying returns `denied`.
+    /// returns, whether or not the event ends up cancelled. A veto in `player_break_check`,
+    /// `block_break_check` or `player_sign_command` cannot be revoked, and trying returns `denied`.
     pub fn event_cancel(self, cancelled: bool) ! AbiError {
         try do_event_cancel(self.token, cancelled)
     }
@@ -14946,6 +15197,12 @@ impl NetCtx {
     pub fn block_shape(self, state: u32, kind: u32) -> List<u8> ! AbiError {
         return try do_block_shape(self.token, state, kind)
     }
+
+    /// Reads the range and vibration frequency of a built-in game event. A plugin's event returns
+    /// `unsupported`. An unknown entry or one from another registry returns `bad_handle`.
+    pub fn game_event_info(self, event: RegistryEntry) -> GameEventInfo ! AbiError {
+        return try do_game_event_info(self.token, event)
+    }
 }
 
 impl StorageCtx {
@@ -15160,6 +15417,12 @@ impl StorageCtx {
     /// isn't a state or a `BlockShapeKind`, and `wrong_phase` where `block_info` does.
     pub fn block_shape(self, state: u32, kind: u32) -> List<u8> ! AbiError {
         return try do_block_shape(self.token, state, kind)
+    }
+
+    /// Reads the range and vibration frequency of a built-in game event. A plugin's event returns
+    /// `unsupported`. An unknown entry or one from another registry returns `bad_handle`.
+    pub fn game_event_info(self, event: RegistryEntry) -> GameEventInfo ! AbiError {
+        return try do_game_event_info(self.token, event)
     }
 }
 
@@ -15634,8 +15897,8 @@ impl ServerCtx {
     /// Cancels or uncancels the current event. A cancelled event stays cancelled unless a later
     /// handler uncancels it. Returns `denied` in an `observe` handler, or where this event can't be
     /// cancelled, such as a `block_break` that can't be. What a handler does is committed when it
-    /// returns, whether or not the event ends up cancelled. A veto in `player_break_check` or
-    /// `block_break_check` cannot be revoked, and trying returns `denied`.
+    /// returns, whether or not the event ends up cancelled. A veto in `player_break_check`,
+    /// `block_break_check` or `player_sign_command` cannot be revoked, and trying returns `denied`.
     pub fn event_cancel(self, cancelled: bool) ! AbiError {
         try do_event_cancel(self.token, cancelled)
     }
@@ -17017,6 +17280,65 @@ impl ServerCtx {
         return try do_task_cancel_all(self.token)
     }
 
+    /// Lists the player's post effects in order, including changes staged by this call.
+    pub fn player_post_effects(self, player: Player) -> List<u8> ! AbiError {
+        return try do_player_post_effects(self.token, player)
+    }
+
+    /// Replaces the list after a successful call. Keeps the first occurrence of each ID. An empty
+    /// list clears all effects.
+    pub fn player_set_post_effects(self, player: Player, effects: List<u8>) -> bool ! AbiError {
+        return try do_player_set_post_effects(self.token, player, effects)
+    }
+
+    /// Appends a missing post effect or removes the first match.
+    pub fn player_change_post_effect(self, player: Player, effect: String, add: bool) -> bool ! AbiError {
+        return try do_player_change_post_effect(self.token, player, effect, add)
+    }
+
+    /// Sends the current list again when this call succeeds, even if it has not changed.
+    pub fn player_resend_post_effects(self, player: Player) ! AbiError {
+        try do_player_resend_post_effects(self.token, player)
+    }
+
+    /// Queues an arm swing when this call succeeds. The entity must be living. A swing leaves
+    /// attack strength alone. Nothing happens during the first half of an earlier swing, or if the
+    /// item in a player's hand doesn't swing.
+    pub fn entity_swing(self, entity: Entity, hand: u32, kind: u32, duration: i32, to_self: bool) ! AbiError {
+        try do_entity_swing(self.token, entity, hand, kind, duration, to_self)
+    }
+
+    /// Checks the sender for one chunk in the player's world. Never loads it. Returns
+    /// `stale_handle` for a player who has left or who died and isn't in a world, `out_of_region`
+    /// for one in another region, `wrong_phase` while their client is being reconfigured or they
+    /// are changing worlds, `not_found` while their view is withheld during recording or replay,
+    /// and `unsupported` in a call that can't reach their connection.
+    pub fn player_chunk_sent(self, player: Player, chunk_x: i32, chunk_z: i32) -> bool ! AbiError {
+        return try do_player_chunk_sent(self.token, player, chunk_x, chunk_z)
+    }
+
+    /// Copies the chunks the server has sent to the player and still counts as sent. Requires a
+    /// call with the player at hand. Returns `stale_handle` for a player who has left or who died
+    /// and isn't in a world, `out_of_region` for one in another region, `wrong_phase` while their
+    /// client is being reconfigured or they are changing worlds, `not_found` while their view is
+    /// withheld during recording or replay, and `unsupported` in a call that can't reach their
+    /// connection.
+    pub fn player_sent_chunks(self, player: Player) -> List<u8> ! AbiError {
+        return try do_player_sent_chunks(self.token, player)
+    }
+
+    /// Queues a hurt animation if the call succeeds. The entity takes no damage or knockback. Only
+    /// players tracking the entity see it, unless the player is shown their own animation.
+    pub fn entity_hurt_animation(self, entity: Entity, yaw: f32, viewer: Player?, to_self: bool) ! AbiError {
+        try do_entity_hurt_animation(self.token, entity, yaw, viewer, to_self)
+    }
+
+    /// Reads the range and vibration frequency of a built-in game event. A plugin's event returns
+    /// `unsupported`. An unknown entry or one from another registry returns `bad_handle`.
+    pub fn game_event_info(self, event: RegistryEntry) -> GameEventInfo ! AbiError {
+        return try do_game_event_info(self.token, event)
+    }
+
     /// Lists the permissions plugins have registered, even before anyone checks them. Explicit
     /// nodes come first, then namespaces, each in name order. A name registered as both appears
     /// twice. Read all pages in one callback. This never checks a player or asks a provider.
@@ -17496,8 +17818,8 @@ impl LiveCtx {
     /// Cancels or uncancels the current event. A cancelled event stays cancelled unless a later
     /// handler uncancels it. Returns `denied` in an `observe` handler, or where this event can't be
     /// cancelled, such as a `block_break` that can't be. What a handler does is committed when it
-    /// returns, whether or not the event ends up cancelled. A veto in `player_break_check` or
-    /// `block_break_check` cannot be revoked, and trying returns `denied`.
+    /// returns, whether or not the event ends up cancelled. A veto in `player_break_check`,
+    /// `block_break_check` or `player_sign_command` cannot be revoked, and trying returns `denied`.
     pub fn event_cancel(self, cancelled: bool) ! AbiError {
         try do_event_cancel(self.token, cancelled)
     }
@@ -19715,6 +20037,85 @@ impl LiveCtx {
     /// too. The current callback continues. A failed call discards the cancellations.
     pub fn task_cancel_all(self) -> u32 ! AbiError {
         return try do_task_cancel_all(self.token)
+    }
+
+    /// Lists the player's post effects in order, including changes staged by this call.
+    pub fn player_post_effects(self, player: Player) -> List<u8> ! AbiError {
+        return try do_player_post_effects(self.token, player)
+    }
+
+    /// Replaces the list after a successful call. Keeps the first occurrence of each ID. An empty
+    /// list clears all effects.
+    pub fn player_set_post_effects(self, player: Player, effects: List<u8>) -> bool ! AbiError {
+        return try do_player_set_post_effects(self.token, player, effects)
+    }
+
+    /// Appends a missing post effect or removes the first match.
+    pub fn player_change_post_effect(self, player: Player, effect: String, add: bool) -> bool ! AbiError {
+        return try do_player_change_post_effect(self.token, player, effect, add)
+    }
+
+    /// Sends the current list again when this call succeeds, even if it has not changed.
+    pub fn player_resend_post_effects(self, player: Player) ! AbiError {
+        try do_player_resend_post_effects(self.token, player)
+    }
+
+    /// Queues an arm swing when this call succeeds. The entity must be living. A swing leaves
+    /// attack strength alone. Nothing happens during the first half of an earlier swing, or if the
+    /// item in a player's hand doesn't swing.
+    pub fn entity_swing(self, entity: Entity, hand: u32, kind: u32, duration: i32, to_self: bool) ! AbiError {
+        try do_entity_swing(self.token, entity, hand, kind, duration, to_self)
+    }
+
+    /// Swings a living entity's arm now. Uses the same rules as `live_entity_swing`, with the
+    /// animation and base duration you choose.
+    pub fn live_entity_swing_animation(self, entity: Entity, hand: u32, kind: u32, duration: i32, to_self: bool) ! AbiError {
+        try do_live_entity_swing_animation(self.token, entity, hand, kind, duration, to_self)
+    }
+
+    /// Checks the sender for one chunk in the player's world. Never loads it. Returns
+    /// `stale_handle` for a player who has left or who died and isn't in a world, `out_of_region`
+    /// for one in another region, `wrong_phase` while their client is being reconfigured or they
+    /// are changing worlds, `not_found` while their view is withheld during recording or replay,
+    /// and `unsupported` in a call that can't reach their connection.
+    pub fn player_chunk_sent(self, player: Player, chunk_x: i32, chunk_z: i32) -> bool ! AbiError {
+        return try do_player_chunk_sent(self.token, player, chunk_x, chunk_z)
+    }
+
+    /// Copies the chunks the server has sent to the player and still counts as sent. Requires a
+    /// call with the player at hand. Returns `stale_handle` for a player who has left or who died
+    /// and isn't in a world, `out_of_region` for one in another region, `wrong_phase` while their
+    /// client is being reconfigured or they are changing worlds, `not_found` while their view is
+    /// withheld during recording or replay, and `unsupported` in a call that can't reach their
+    /// connection.
+    pub fn player_sent_chunks(self, player: Player) -> List<u8> ! AbiError {
+        return try do_player_sent_chunks(self.token, player)
+    }
+
+    /// Reads one of the numbers of an entity that `live_entity_set` sets. So far that's only
+    /// `fishing_max_distance`, and any other gives `unsupported`. Returns `bad_argument` for an
+    /// entity that doesn't have the number and for a number that doesn't exist, and `stale_handle`
+    /// for an entity that's gone.
+    pub fn live_entity_get(self, entity: Entity, what: u32) -> f64 ! AbiError {
+        return try do_live_entity_get(self.token, entity, what)
+    }
+
+    /// Queues a hurt animation if the call succeeds. The entity takes no damage or knockback. Only
+    /// players tracking the entity see it, unless the player is shown their own animation.
+    pub fn entity_hurt_animation(self, entity: Entity, yaw: f32, viewer: Player?, to_self: bool) ! AbiError {
+        try do_entity_hurt_animation(self.token, entity, yaw, viewer, to_self)
+    }
+
+    /// Shows a hurt animation immediately, with the same audience and direction as
+    /// `entity_hurt_animation`. The entity takes no damage or knockback.
+    pub fn live_entity_hurt_animation(self, entity: Entity, yaw: f32, viewer: Player?, to_self: bool) ! AbiError {
+        try do_live_entity_hurt_animation(self.token, entity, yaw, viewer, to_self)
+    }
+
+    /// Reads the range and vibration frequency of a built-in game event. A plugin's event returns
+    /// `unsupported`. An unknown entry or one from another registry returns `bad_handle`.
+    pub fn game_event_info(self, event: RegistryEntry) -> GameEventInfo ! AbiError {
+        return try do_game_event_info(self.token, event)
     }
 
     /// Lists the permissions plugins have registered, even before anyone checks them. Explicit

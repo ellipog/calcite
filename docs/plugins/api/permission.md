@@ -92,7 +92,7 @@ Lists the permissions plugins have registered, even before anyone checks them. E
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 457 | 1.74 | global, server, live | none | `core` | version-resilient |
+| 469 | 1.81 | global, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_permission_list(uint64_t ctx, uint32_t in_namespaces, const uint8_t* after_ptr, size_t after_len, uint32_t limit, uint8_t* out_ptr, size_t out_cap);

@@ -68,7 +68,7 @@ import world.damage.{Aim, Damage, DamageTypes, NO_WOLF_RETALIATION, ShotAim}
 import world.dismount.{animal_dismount, boat_dismount, cart_dismount, cart_motion_direction, cart_top_pose, horse_dismount, strider_dismount}
 import world.entity_data.{AIR_SUPPLY, CROUCHING_FLAG, EntityData, FALL_FLYING_FLAG, GLOWING_FLAG, HOOKED_ENTITY, INVISIBLE_FLAG, NO_GRAVITY, POSE_ID, SHARED_FLAGS, SILENT, SPRINTING_FLAG, STANDING, TICKS_FROZEN, TNT_STATE, VEHICLE_DAMAGE, VEHICLE_HURT, VEHICLE_HURT_DIR, Value}
 import plugin.abi_v1.{LIVE_ENTITIES_ITEMS, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_OTHERS, LIVE_ENTITIES_OWN, LIVE_MOVER_PISTON, LIVE_MOVER_SHULKER_BOX, LiveEntity}
-import plugin.abi_v1.{LIVE_FIELD_CLOSED, LIVE_FIELD_DAMAGE_COOLDOWN, LIVE_FIELD_FURNACE_FUEL, LIVE_FIELD_GLIDING, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_SHAKEN, LIVE_FIELD_SITTING, LIVE_FIELD_STEP_HEIGHT, LIVE_FIELD_XXA, LIVE_FIELD_ZZA}
+import plugin.abi_v1.{LIVE_FIELD_CLOSED, LIVE_FIELD_DAMAGE_COOLDOWN, LIVE_FIELD_FISHING_MAX_DISTANCE, LIVE_FIELD_FURNACE_FUEL, LIVE_FIELD_GLIDING, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_SHAKEN, LIVE_FIELD_SITTING, LIVE_FIELD_STEP_HEIGHT, LIVE_FIELD_XXA, LIVE_FIELD_ZZA}
 import plugin.abi_v1.{LIVE_FIELD_AIR, LIVE_FIELD_BODY_YAW, LIVE_FIELD_FALL_DISTANCE, LIVE_FIELD_FIRE_IMMUNE, LIVE_FIELD_FIRE_TICKS, LIVE_FIELD_GLOWING, LIVE_FIELD_HEAD_YAW, LIVE_FIELD_HEALTH, LIVE_FIELD_INVISIBLE, LIVE_FIELD_INVULNERABLE, LIVE_FIELD_ITEM_AGE, LIVE_FIELD_NEEDS_SYNC, LIVE_FIELD_NO_GRAVITY, LIVE_FIELD_NO_PHYSICS, LIVE_FIELD_ON_GROUND, LIVE_FIELD_PICKUP_DELAY, LIVE_FIELD_PORTAL_COOLDOWN, LIVE_FIELD_SILENT, LIVE_FIELD_SNEAKING}
 import world.refs.{EntityRefs}
 import world.scoreboard.{Allegiance, RULE_ALWAYS, same_team, team_pushes}
@@ -114,7 +114,7 @@ import world.loot.{Asks, Attacked, LootEntity, LootParams}
 import world.slots.{range_slots}
 import java.uuid.{Uuid}
 import world.placing.{stack_item}
-import world.thrown.{Doser, HOOK_BOBBING, Hooked, PearlHit, RocketBurst, Splash, Stuck, ThrownHit, ThrownItem, face_normal, mark_hurt, pass_by}
+import world.thrown.{Doser, HOOK_BOBBING, Hooked, PearlHit, RocketBurst, Splash, Stuck, ThrownHit, ThrownItem, face_normal, fishing_limit, mark_hurt, pass_by}
 import world.block_level.{PistonPush}
 import world.pistons.{base_push, honey_carries, push_area, push_by, push_step, stuck_area}
 import worldgen.facts.{DOWN, EAST, Facts, UP, WEST, opposite, step_x, step_y, step_z}
@@ -2528,7 +2528,20 @@ struct MobWatch {
     villager: u64 = 0u64
 }
 
+// The most one orb can be worth: its value is saved as a short.
+const MOST_ORB_VALUE: i64 = 32767
+
+// What all of an orb's count is worth, or 0 for one that's gone or has nothing to give.
+fn orb_worth(orb: ExperienceOrb) -> i64 {
+    if orb.body.removed or orb.value <= 0 or orb.count <= 0 { return 0 }
+    return i64(orb.value) * i64(orb.count)
+}
+
 pub struct Entities {
+    /// How far past its box an orb looks for others to merge with, in blocks, and whether those of
+    /// any value merge into one worth the total. Vanilla's half a block, and no.
+    pub orb_distance: f64 = 0.5
+    pub orb_combine: bool = false
     // Whether the level had a boat as its tick began, so its mobs look for boats to collide with
     // only then (CAL-315); and the IDs of its boats, shulkers and happy ghasts then, which a
     // random teleport looks among, `teleport_colliders` (CAL-1107).
@@ -10321,6 +10334,16 @@ impl Entities {
             Entity.Thrown(p) => p.bobber,
             _ => false,
         }
+    }
+
+    /// The live hook's line limit. A removed or lent-out entity has none.
+    pub fn fishing_max_distance(self, id: i32) -> f32? {
+        let i = self.at.get(id) else return none
+        let slot = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        let entity = slot.value else return none
+        let Entity.Thrown(p) = entity else return none
+        if not p.bobber or p.body.removed { return none }
+        return some(p.fishing_max_distance)
     }
 
     /// Adds the hanging entity `h`, as `add` adds an item (CAL-354).
@@ -20180,6 +20203,16 @@ impl Entities {
         return can_merge(o, pick, value)
     }
 
+    // Whether the orb `id` and one worth `mine` can be one orb, read in place as `orb_merges` is.
+    fn orb_fits(self, id: i32, mine: i64) -> bool {
+        if mine <= 0 or mine >= MOST_ORB_VALUE { return false }
+        let i = self.at.get(id) else return false
+        let slot = self.stores[self.source(i)].rows[self.offset[i]] else return false
+        let Entity.Orb(o) = slot.value else return false
+        let theirs = orb_worth(o)
+        return theirs > 0 and mine + theirs <= MOST_ORB_VALUE
+    }
+
     /// A tick of every entity there is that ticks, as `ServerLevel.tick` runs its tick list, among
     /// `blocks`, in a level whose floor is `min_y`, where lava's fast if `fast_lava`, with no
     /// players for orbs to follow; the sounds they play go to `sounds`.
@@ -26816,7 +26849,7 @@ impl Entities {
             // A fishing hook's own tick, `FishingHook.tick` (CAL-214): its owner, a player among
             // `players` or in another level, `hook_owner` (CAL-680), keeps it where they can still
             // fish with it, `shouldStopFishing`: alive, not a spectator, a fishing rod in either
-            // hand and within 32 of it, where they are, whatever their level. Flying, it looks
+            // hand and within its line limit, whatever their level. Flying, it looks
             // for what it hits after its start, `checkCollision`, and hooks an entity or an item it
             // hits, `setHookedEntity`, else a block slows it, `hook_hit_block`; hooked, it follows
             // what it hooked as its level finds it, `hooked_view`. Its particles are its level's
@@ -26824,8 +26857,7 @@ impl Entities {
             let (owner, fisher) = self.hook_owner(p.owner, players)
             var keeps = false
             if let pl = fisher {
-                let (dx, dy, dz) = (p.body.x - pl.x, p.body.y - pl.y, p.body.z - pl.z)
-                keeps = not pl.dead and not pl.spectator and pl.fishing_rod and dx * dx + dy * dy + dz * dz <= 1024.0
+                keeps = not pl.dead and not pl.spectator and pl.fishing_rod and p.in_fishing_range(pl.x, pl.y, pl.z)
             }
             let border = self.border ?? widest_border()
             let sky = blocks.sees_sky(i32.saturate(p.body.x.floor()), i32.saturate(p.body.y.floor()) + 1, i32.saturate(p.body.z.floor()))
@@ -36460,9 +36492,16 @@ impl Entities {
     fn merge_candidates(self, me: ExperienceOrb) -> List<i32>? {
         let id = me.body.id
         let b = me.body.bounding_box()
-        let near = Aabb { min_x: b.min_x - 0.5, min_y: b.min_y - 0.5, min_z: b.min_z - 0.5, max_x: b.max_x + 0.5, max_y: b.max_y + 0.5, max_z: b.max_z + 0.5 }
+        let r = self.orb_distance
+        let near = Aabb { min_x: b.min_x - r, min_y: b.min_y - r, min_z: b.min_z - r, max_x: b.max_x + r, max_y: b.max_y + r, max_z: b.max_z + r }
         var found = self.find_orbs(near, id)
-        found.retain(|other| other != id and self.orb_merges(other, id, me.value))
+        if self.orb_combine {
+            // Read in place too: in a pile of orbs none of which fit together, each asks every other.
+            let mine = orb_worth(me)
+            found.retain(|other| other != id and (self.orb_fits(other, mine) or self.orb_merges(other, id, me.value)))
+        } else {
+            found.retain(|other| other != id and self.orb_merges(other, id, me.value))
+        }
         return if found.is_empty() { none } else { some(found) }
     }
 
@@ -36473,7 +36512,21 @@ impl Entities {
                 self.give_back_orb(into)
                 continue
             }
-            into.take_in(mut from)
+            let (mine, more) = (orb_worth(into), orb_worth(from))
+            if self.orb_combine and mine > 0 and more > 0 and mine + more <= MOST_ORB_VALUE {
+                into.value = i32.wrap(mine + more)
+                into.value_changed = true
+                into.count = 1
+                if from.age < into.age { into.age = from.age }
+                from.body.removed = true
+            } else if not self.orb_combine or into.takes_in(from) {
+                into.take_in(mut from)
+            } else {
+                // It has taken in others since it looked, and there's no room for this one.
+                self.give_back_orb(into)
+                self.give_back_orb(from)
+                continue
+            }
             self.give_back_orb(into)
             self.give_back_orb(from)
             self.remove(other)
@@ -39918,7 +39971,17 @@ fn live_change(e: mut Entity, lf: LivingFacts?, to: LiveTouch) -> bool {
             live_change_living(mut t.living, lf, to)
         },
         Entity.Arrow(t) => live_change_body(mut t.body, mut t.data, to),
-        Entity.Thrown(t) => live_change_body(mut t.body, mut t.data, to),
+        Entity.Thrown(t) => {
+            if let LiveTouch.Field(what, value) = to {
+                if what == LIVE_FIELD_FISHING_MAX_DISTANCE {
+                    if not t.bobber { return false }
+                    let limit = fishing_limit(value) else return false
+                    t.fishing_max_distance = limit
+                    return true
+                }
+            }
+            live_change_body(mut t.body, mut t.data, to)
+        },
         Entity.Cloud(t) => live_change_body(mut t.body, mut t.data, to),
         Entity.Crystal(t) => live_change_body(mut t.body, mut t.data, to),
         Entity.Eye(t) => live_change_body(mut t.body, mut t.data, to),

@@ -145,6 +145,28 @@ Host odczytuje plik podczas wczytywania wtyczki i ponownie przy [zmianie jej wer
 | `config_read()` | Zwraca treść pliku `config.toml` obowiązującą w bieżącym ticku. Dostępne w regionie i w instancji globalnej. | |
 | `config_write_default(toml)` | Jeśli plik jeszcze nie istnieje, zapisuje `toml` jako konfigurację. W przeciwnym razie dopisuje tylko te klucze, których brakuje w pliku. Zapis następuje po pomyślnym wczytaniu wtyczki. Z tej funkcji korzysta `@config`. Dostępne tylko w instancji globalnej w fazie wczytywania. | `bad_argument`, jeśli `toml` nie jest poprawnym dokumentem TOML. `io_error`, jeśli nie można odczytać istniejącego pliku. Jeśli pliku nie można zapisać, host odnotowuje to w dzienniku. `wrong_phase` po zakończeniu wczytywania. |
 
+## Sekcje konfiguracji {#config-sections}
+
+Użyj `calcite.configuration` dla zagnieżdżonych ustawień lub kluczy poznawanych dopiero w czasie działania programu. W ścieżkach obowiązują zasady cytowania TOML. `quote` zamienia dowolną nazwę w jedną część ścieżki, nawet jeśli zawiera ona kropkę lub cudzysłów. Wartość 3 jest używana tylko wtedy, gdy brakuje ustawienia. Nieprawidłowa ścieżka, błędny typ lub wartość poza zakresem powodują błąd.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section, quote}
+
+fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
+    let settings = try Section.read(ctx)
+    match settings.get_int("worlds.{quote(world)}.homes", 1, 32) {
+        ok(limit) => return limit ?? 3,
+        err(e) => {
+            try ctx.log(LOG_LEVEL_WARN, "config.toml: {e}")
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        },
+    }
+}
+```
+
+`keys()` wylicza nazwy w sekcji, a `paths()` ścieżki wszystkich kluczy na każdym poziomie. `set_defaults` i `add_default` ustawiają wartości zapasowe. `is_set` je pomija, a `has` je uwzględnia. `section` zwraca niezależną kopię. `set` i `remove` zmieniają kopię w pamięci. `encode()` tworzy sprawdzony tekst TOML bez komentarzy i wartości zapasowych. Podczas ładowania `write_defaults` dopisuje do `config.toml` te wartości sekcji, których brakuje w pliku, także zapasowe.
+
 ## Ustawienia ukrywania rud na serwerze {#server-ore-settings}
 
 Poproś o `commands` i `ore_settings` w `plugin.toml` (`api_version = "1.68"`), a właściciela poproś o [jawne nadanie uprawnienia](../guide/configuration.md#anti-xray). Zezwól na wykonywanie polecenia tylko administratorom. W funkcji obsługi polecenia w zakresie regionu, globalnym lub serwera użyj `try ctx.ore_setting("hide-ores", "true")`. Każdy klucz podaj najwyżej raz w jednym poleceniu.

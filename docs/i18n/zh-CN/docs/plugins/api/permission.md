@@ -92,7 +92,7 @@ int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 457 | 1.74 | global, server, live | 无 | `core` | 不绑定协议版本 |
+| 469 | 1.81 | global, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_permission_list(uint64_t ctx, uint32_t in_namespaces, const uint8_t* after_ptr, size_t after_len, uint32_t limit, uint8_t* out_ptr, size_t out_cap);

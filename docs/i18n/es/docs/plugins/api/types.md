@@ -980,6 +980,7 @@ Un número de una entidad que cambia `live_entity_set`. El que indica si algo se
 | `heavy` | 79 | Si un jugador bajo el agua cuenta como que no lo está, `isUnderWater`, de modo que camina por ahí y no empieza a nadar. Su respiración y la velocidad a la que excava no dependen de esto. No se guarda. |
 | `damage_cooldown` | 80 | Durante cuántos ticks más una entidad viva solo recibe el daño que supere al último, `damageCooldownTime`: cuenta mientras pasa de 10. |
 | `needs_sync` | 81 | Si su lugar y movimiento se envían en su próxima actualización, `needsSync`, aunque no le toque todavía. |
+| `fishing_max_distance` | 82 | Lo lejos que puede estar este anzuelo de quien lo lanzó, en bloques, más de 0 y hasta 512. Empieza en 32. El nuevo límite se comprueba en el siguiente tick o al recoger el sedal. |
 
 ### LiveSlot
 
@@ -1860,3 +1861,12 @@ Lo que encontró `data_folder_stat`. 24 bytes, con alineación de 8.
 | `modified` | `i64` | 8 | Cuándo cambió por última vez, en milisegundos desde 1970. |
 | `kind` | `u32` | 16 | Un `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Cero. |
+
+### GameEventInfo
+
+Cómo avisa el servidor a los receptores de un evento de juego integrado. 8 bytes, con alineación de 4.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `range` | `i32` | 0 | Radio en bloques para buscar secciones con receptores. Cada receptor también comprueba su propio alcance. |
+| `frequency` | `i32` | 4 | Frecuencia de vibración de 1 a 15, o 0 si el evento carece de frecuencia de vibración. |

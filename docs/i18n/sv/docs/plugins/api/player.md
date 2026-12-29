@@ -1327,3 +1327,116 @@ int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, in
 | `seed` | `i32` | Fröet. En spelare som sparats med 0 får ett slumpat nästa gång spelaren ansluter. |
 
 Returnerar 0 vid framgång.
+
+## player_post_effects
+
+Listar spelarens eftereffekter i ordning med ändringarna i det här anropet.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 457 | 1.74 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_post_effects(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren i den här regionen. |
+
+Resultat: `bytes`. En namnlös NBT-lista med strängar som innehåller fullständiga effekt-ID:n.
+
+## player_set_post_effects
+
+Ersätter listan när anropet lyckas. Den första förekomsten av varje ID behålls. En tom lista tar bort alla effekter.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 458 | 1.74 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_set_post_effects(uint64_t ctx, uint64_t player, const uint8_t* effects_ptr, size_t effects_len, uint32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren i den här regionen. |
+| `effects` | `bytes` | En namnlös NBT-lista med högst 1 024 strängar. Indata och listan med fullständiga ID:n får vara högst 1 MiB vardera. |
+
+Resultat: `bool`. Om listan ändrades.
+
+## player_change_post_effect
+
+Lägger till en saknad effekt sist eller tar bort den första träffen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 459 | 1.74 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_change_post_effect(uint64_t ctx, uint64_t player, const uint8_t* effect_ptr, size_t effect_len, uint32_t add, uint32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren i den här regionen. |
+| `effect` | `str` | Ett effekt-ID. Utan namnrymd används `minecraft`. |
+| `add` | `bool` | True för att lägga till, false för att ta bort. |
+
+Resultat: `bool`. Om listan ändrades.
+
+## player_resend_post_effects
+
+Skickar den aktuella listan igen när anropet lyckas, även om den är oförändrad.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 460 | 1.74 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_resend_post_effects(uint64_t ctx, uint64_t player);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren i den här regionen. |
+
+Returnerar 0 vid framgång.
+
+## player_chunk_sent
+
+Kontrollerar om en chunk i spelarens värld har skickats. Läser aldrig in den. Ger `stale_handle` för en spelare som har lämnat eller som dog och inte är i någon värld, `out_of_region` för en i en annan region, `wrong_phase` medan klienten konfigureras om eller spelaren byter värld, `not_found` medan vyn hålls tillbaka vid inspelning eller uppspelning, och `unsupported` i ett anrop som inte når anslutningen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 463 | 1.77 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_chunk_sent(uint64_t ctx, uint64_t player, int32_t chunk_x, int32_t chunk_z, uint32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren i den här regionen. |
+| `chunk_x` | `i32` | Chunkens X. |
+| `chunk_z` | `i32` | Chunkens Z. |
+
+Resultat: `bool`. Sant från att servern skickar chunken så länge den räknas som skickad. Bekräftar inte mottagning.
+
+## player_sent_chunks
+
+Kopierar de chunks som servern skickat till spelaren och fortfarande räknar som skickade. Anropet måste ha tillgång till spelaren. Ger `stale_handle` för en spelare som har lämnat eller som dog och inte är i någon värld, `out_of_region` för en i en annan region, `wrong_phase` medan klienten konfigureras om eller spelaren byter värld, `not_found` medan vyn hålls tillbaka vid inspelning eller uppspelning, och `unsupported` i ett anrop som inte når anslutningen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 464 | 1.77 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren i den här regionen. |
+
+Resultat: `bytes`. Alla värden är little-endian: huvudets storlek som `u32` (nu 32), synavståndet som `i32`, världens handtag som `u64`, sedan mittpunktens X, mittpunktens Z och bredden som `i32` och 4 nollbyte. Efter huvudet kommer en bit per chunk, den lägsta biten i varje byte först, utfyllt till 8 byte: rader efter X och inom en rad efter Z, båda från mittpunkten minus halva bredden, avrundad nedåt. En satt bit är en skickad chunk. Bredd 0 betyder att det inte finns någon vy ännu. En senare version kan göra huvudet längre, så hoppa över så många byte som det anger. `SentChunks.read` läser detta.

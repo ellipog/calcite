@@ -196,6 +196,26 @@ fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
 | `world_set_time(world, ticks)` | 设置该世界的默认时钟。此后该世界有自己的时间，在其中运行的 `/time` 也会改变它。 | 刻数为负时返回 `bad_argument`。世界没有时钟时返回 `unsupported`。 |
 | `world_set_weather(world, weather, ticks)` | 0 为晴天，1 为下雨，2 为雷暴，持续指定的时长。会触发 `"weather_change"`。 | 其他数字，或时长小于 1 时返回 `bad_argument`。世界没有天气时返回 `unsupported`。 |
 
+### 时钟和时间轴 {#clocks-and-timelines}
+
+用 `calcite.clocks` 准备数据包文件。将下面的第一个 JSON 值保存为 `data/market/world_clock/bell.json`，第二个保存为 `data/market/timeline/day.json`。时钟文件包含一个空对象，运行时间由服务器管理。`add_marker` 的最后一个参数让 `market:open` 出现在命令建议中。
+
+```calx
+import calcite.{AbiError}
+import calcite.clocks.{Timeline, WorldClock}
+import std.json.{Json}
+
+pub fn market_day() -> (Json, Json) ! AbiError {
+    let clock = WorldClock { id: "market:bell" }
+    var day = Timeline { clock: clock.id.copy(), period_ticks: some(1200) }
+    try day.add_marker("market:open", 100, true)
+    try day.add_marker("market:close", 900)
+    return (try clock.json(), try day.json())
+}
+```
+
+`WorldClock.live` 和 `Timeline.live` 读取已选数据包中的文件。已有 JSON 可用 `Timeline.read` 读取。同一时钟下的标记键必须唯一。标记必须位于周期结束之前，轨道的最后一个关键帧则可以恰好位于周期终点。如需一次性标记，将 `period_ticks` 设为 `none`。向 `occurs_at` 和 `resolve_to` 传入驱动该时间轴的时钟刻数。`WorldState.time` 只适用于世界的默认时钟。若当前时刻正好位于重复标记处，`resolve_to` 会向前推算一个完整周期。
+
 ## 在传送前查看某个地点 {#looking-at-a-place-before-a-teleport}
 
 `block_get` 只能看到调用区域。以下调用可以从区域或全局实例查看任何已加载的世界，因此插件可以先找到安全的位置，再传送玩家：

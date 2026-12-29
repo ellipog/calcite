@@ -116,13 +116,16 @@ Una especificación da a los comandos más de lo que permite `@command`, como un
 
 Una llamada de comando que devuelve `COMMAND_ANSWER_UNKNOWN` indica que ese comando no existe para quien lo envió, que recibe la respuesta del propio servidor a un comando desconocido.
 
-Cada argumento tiene un `name`, un `parser`, `props` opcionales y, con `suggest: "ask_server"`, completados del plugin. Los parsers son los de vanilla: `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` y `word`.
+Cada argumento tiene un `name`, un `parser`, `props` opcionales y, con `suggest: "ask_server"`, completados del plugin. Los parsers son los de vanilla: `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `pattern`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` y `word`.
 
 `props` depende del parser:
 
 - `integer`, `long`, `float` y `double` aceptan `min` y `max`, del mismo tipo que el parser. Ambos deben ser finitos, y `min` no puede ser mayor que `max`. El cliente rechaza un número fuera de ellos antes de enviarlo.
 - `entity` acepta los bytes `single` (una sola coincidencia) y `players` (solo jugadores).
 - `resource` acepta `registry`, el registro en el que debe estar el ID.
+- `pattern` valida `props.pattern` en el cliente y el servidor. El campo opcional `props.error` admite texto con formato de hasta 256 bytes en UTF-8. La función del SDK `pattern_arg(name, pattern, error, ask_server)` acepta un `Text` o `none` y de forma predeterminada no solicita sugerencias. El cliente y el servidor muestran `props.error` cuando nada coincide al principio del argumento. Si solo coincide la primera parte, como en `vault:main!`, muestran el mensaje de Minecraft sobre un espacio que falta. Lee la coincidencia con `arg_text` o conviértela con `arg_parsed<T>`. Responde a las solicitudes de sugerencias antes de analizar una entrada parcial.
+
+  Tanto el patrón como su coincidencia más larga admiten hasta 128 caracteres ASCII. Usa letras, dígitos, `_`, `-`, `:`, `/` y `#`. Una clase `[...]` también admite `.` y rangos ascendentes dentro de `a-z`, `A-Z` o `0-9`. Coloca el guion literal al final de la clase. Repite un carácter o una clase con `{n}` o `{min,max}` usando números decimales positivos sin ceros iniciales, con `min` menor o igual que `max`. Tras una repetición variable, el carácter o la clase siguiente no puede compartir caracteres con ella. Por ejemplo, `[a-z0-9_.-]{1,16}:[a-z0-9_./-]{1,64}` acepta `vault:main/blue-2.0`.
 
 Este componente registra `/kit give <player> <count>`, con una cantidad de 1 a 64:
 
