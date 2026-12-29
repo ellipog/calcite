@@ -57,7 +57,7 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 
 `@command("name")` 用于函数，在插件加载时将其注册为 `/name`。函数的参数决定它如何运行：
 
-- 第一个参数是上下文。使用 `ctx: RegionCtx` 时，只有玩家能运行它，并在玩家所在的区域中运行。使用 `ctx: GlobalCtx` 时，它在全局实例中运行，除玩家外，控制台和 RCON 也能运行它。
+- 第一个参数是上下文。使用 `ctx: RegionCtx` 时，只有玩家能运行它，并在玩家所在的区域中运行。使用 `ctx: GlobalCtx` 时，它在全局实例中运行，除玩家外，控制台和 RCON 也能运行它。使用 `ctx: ServerCtx` 时（插件需获得 `whole_world` 能力），它在服务器作用域中运行，玩家、控制台和 RCON 都能运行它。
 - 接下来可选的 `src: Source` 表示运行者：`Source.Player(p)`、`Source.Console` 或 `Source.Rcon`。如果是玩家运行的，`src.player()` 给出该玩家。
 - 其余参数按顺序是命令的参数。类型为可选（`Player?`）或带有默认值的参数可以省略，其后的每个参数也必须是可选的。
 - `requires: "node"` 指定所需的权限节点，`aliases: "a, b"` 以其他名称注册同一条命令。
@@ -97,7 +97,7 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 | `need(value, name)` | 该值；必需参数缺失时，失败并给出“missing argument”。 |
 | `reply(ctx, text, failure)` | 向发送者发送 `text`，`failure` 为 true 时显示为红色。 |
 | `suggest(ctx, options)` | 答复补全请求。只发送前 256 个选项，它们会替换整个参数。要补全 `greedy` 参数中靠后的单词，请把输出设为包含 `options` 和 `from` 的复合标签，`from` 是该单词之前的 UTF-16 单元数。 |
-| `command_spec(path, args, optional_from, permission, scope)` | 构建 `command_register` 接受的规格。每个参数由 `arg_spec` 构建。 |
+| `command_spec(path, args, optional_from, permission, scope, replace)` | 构建 `command_register` 接受的规格；`replace` 可选，为 true 时像下文的规格键一样占用原版的 `/<name>`。每个参数由 `arg_spec` 构建。 |
 
 `arg_` 系列辅助函数对未给出的参数返回 `none`，对无法按该类型读取的参数以 `Text` 失败。
 
