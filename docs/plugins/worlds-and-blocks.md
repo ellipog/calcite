@@ -243,6 +243,23 @@ Writes take [`BlockUpdate`](api/types.md#blockupdate) flags, as vanilla's `setBl
 | `block_entity_nbt_merge(world, pos, nbt)` | Merges NBT into a block entity, as `/data merge block` does, and sends it to clients. | `out_of_region`. `not_found` where there's no block entity. `bad_layout` for bytes that aren't one NBT tag, `bad_argument` for one that isn't a compound. `denied` without `console` for the blocks vanilla lets only operators set data on: command blocks, lecterns, signs, hanging signs, spawners and trial spawners. `budget_exceeded` over 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Sets the unrolled loot table and seed of a loaded block container in this region, as `/data merge block` does. Needs `world_write`. Queue it after `block_set` to equip a newly placed container in the same call. Zero uses the normal random source. | `bad_argument` for an invalid table ID or a block that does not keep a loot table. |
 
+### Placed banners
+
+`placed_banner_layers` reads the `BannerLayer` list on a standing or wall banner, in order. A plain banner gives an empty list. `set_placed_banner_layers` needs `world_write` and replaces just the patterns. Pass `[]` to clear them. The name, base color and facing stay the same.
+
+Before queuing a `block_entity_nbt_merge`, the SDK checks the entire nonempty list with the item codec, including named patterns from data packs. It leaves inventories alone. The whole banner must still fit in the 1 MiB read limit. In a region call you still read the old layers until the call succeeds. Another replacement can overwrite yours. A banner placed with `block_set` can be painted from the next call on. Without a block entity there you get `not_found`, and with one of another kind `bad_argument`. If another banner takes its place before the write runs, that one gets the patterns.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{BannerLayer, BannerPatternRef, placed_banner_layers, set_placed_banner_layers}
+
+pub fn add_border(ctx: RegionCtx, world: World, pos: BlockPos) ! AbiError {
+    var layers = try placed_banner_layers(ctx, world, pos)
+    layers.push(BannerLayer { pattern: BannerPatternRef.Named("border"), color: "cyan" })
+    try set_placed_banner_layers(ctx, world, pos, layers)
+}
+```
+
 ## Block data and faces
 
 `BlockFace.relative` counts grid steps and returns `none` on coordinate overflow. Only the six faces of a block have an `axis()` and an `id()`. This fills the oak stairs above a block with water, keeping their shape and facing.

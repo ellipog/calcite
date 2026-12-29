@@ -243,6 +243,23 @@ Las escrituras reciben flags [`BlockUpdate`](../../../../../docs/plugins/api/typ
 | `block_entity_nbt_merge(world, pos, nbt)` | Combina NBT con el de una entidad de bloque, como hace `/data merge block`, y la envía a los clientes. | `out_of_region`. `not_found` donde no hay ninguna entidad de bloque. `bad_layout` para unos bytes que no son una sola etiqueta NBT, `bad_argument` para una que no es un compuesto. `denied` sin `console` para los bloques cuyos datos vanilla solo deja cambiar a los operadores: bloques de comandos, atriles, carteles, carteles colgantes, spawners y spawners de desafío. `budget_exceeded` al pasar de 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Establece la tabla de botín aún sin generar y la semilla de un contenedor cargado de esta región, como `/data merge block`. Requiere `world_write`. Llámala después de `block_set` para preparar un contenedor recién colocado en la misma llamada. Cero usa la fuente aleatoria normal. | `bad_argument` si el ID no es válido o el bloque no admite una tabla de botín. |
 
+### Estandartes colocados {#placed-banners}
+
+`placed_banner_layers` lee en orden la lista de `BannerLayer` de un estandarte colocado en el suelo o en una pared. Un estandarte sin dibujos devuelve una lista vacía. `set_placed_banner_layers` requiere `world_write` y solo sustituye los diseños. Pasa `[]` para borrarlos. Se conservan el nombre, el color de fondo y la orientación.
+
+Antes de poner `block_entity_nbt_merge` en la cola, el SDK comprueba la lista completa si contiene capas. Usa el códec de objetos para validar también los diseños con nombre de los paquetes de datos. El inventario no cambia. El estandarte completo debe caber en el límite de lectura de 1 MiB. En una llamada de región sigues leyendo las capas anteriores hasta que termina correctamente. Otra sustitución puede sobrescribir la tuya. Un estandarte colocado con `block_set` se puede pintar a partir de la siguiente llamada. Si no hay entidad de bloque, obtienes `not_found`; si es de otro tipo, `bad_argument`. Si otro estandarte ocupa su lugar antes de la escritura, recibe los patrones.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{BannerLayer, BannerPatternRef, placed_banner_layers, set_placed_banner_layers}
+
+pub fn add_border(ctx: RegionCtx, world: World, pos: BlockPos) ! AbiError {
+    var layers = try placed_banner_layers(ctx, world, pos)
+    layers.push(BannerLayer { pattern: BannerPatternRef.Named("border"), color: "cyan" })
+    try set_placed_banner_layers(ctx, world, pos, layers)
+}
+```
+
 ## Datos y caras de los bloques {#block-data-and-faces}
 
 `BlockFace.relative` cuenta pasos en la cuadrícula y devuelve `none` si una coordenada se sale del rango. Solo las seis caras del bloque tienen un eje (`axis()`) y un identificador (`id()`). Este ejemplo llena de agua la escalera de roble situada sobre un bloque y conserva su forma y orientación.

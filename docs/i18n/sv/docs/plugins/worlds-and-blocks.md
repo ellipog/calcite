@@ -243,6 +243,23 @@ Skrivningar tar [`BlockUpdate`](api/types.md#blockupdate)-flaggor, som vanillas 
 | `block_entity_nbt_merge(world, pos, nbt)` | Slår ihop NBT med en blockentitet, som `/data merge block` gör, och skickar den till klienter. | `out_of_region`. `not_found` där det inte finns någon blockentitet. `bad_layout` för bytes som inte är en NBT-tagg, `bad_argument` för en som inte är ett compound. `denied` utan `console` för blocken som vanilla bara låter operatörer sätta data på: kommandoblock, läspulpeter, skyltar, hängande skyltar, spawners och trial spawners. `budget_exceeded` över 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Sätter den oslagna loot-tabellen och seeden för en inläst blockbehållare i den här regionen, som `/data merge block` gör. Kräver `world_write`. Ställ den i kö efter `block_set` för att utrusta en nyss placerad behållare i samma anrop. Noll använder den vanliga slumpkällan. | `bad_argument` för ett ogiltigt tabell-id eller ett block som inte behåller en loot-tabell. |
 
+### Placerade fanor {#placed-banners}
+
+`placed_banner_layers` läser listan med `BannerLayer` i ordning från en fana på marken eller väggen. En fana utan mönster ger en tom lista. `set_placed_banner_layers` kräver `world_write` och ersätter bara mönstren. Skicka in `[]` för att ta bort dem. Namn, grundfärg och riktning bevaras.
+
+Innan SDK:t köar `block_entity_nbt_merge` kontrollerar det hela listan med föremålskodeken om listan har lager. Det gäller även namngivna mönster från datapaket. Inventariet ändras inte. Hela fanan måste fortfarande rymmas inom läsgränsen på 1 MiB. I ett regionanrop läser du fortfarande de gamla lagren tills anropet har slutförts utan fel. En senare ersättning kan skriva över din ändring. En fana som placerats med `block_set` kan målas från och med nästa anrop. Utan en blockentitet där får du `not_found`, och med en av en annan typ `bad_argument`. Om en annan fana tar platsen innan skrivningen körs får den mönstren.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{BannerLayer, BannerPatternRef, placed_banner_layers, set_placed_banner_layers}
+
+pub fn add_border(ctx: RegionCtx, world: World, pos: BlockPos) ! AbiError {
+    var layers = try placed_banner_layers(ctx, world, pos)
+    layers.push(BannerLayer { pattern: BannerPatternRef.Named("border"), color: "cyan" })
+    try set_placed_banner_layers(ctx, world, pos, layers)
+}
+```
+
 ## Blockdata och sidor {#block-data-and-faces}
 
 `BlockFace.relative` räknar steg i blockrutnätet och ger `none` om en koordinat hamnar utanför intervallet. Bara blockets sex sidor har en axel (`axis()`) och ett ID (`id()`). Här fylls ektrappan ovanför ett block med vatten utan att trappan ändrar form eller riktning.

@@ -243,6 +243,23 @@ Przy zapisie podajesz flagi [`BlockUpdate`](api/types.md#blockupdate), tak jak w
 | `block_entity_nbt_merge(world, pos, nbt)` | Scala podane dane NBT z danymi bytu blokowego, tak jak `/data merge block`, i wysyła wynik do klientów. | `out_of_region`. `not_found`, jeśli nie ma tam bytu blokowego. `bad_layout`, jeśli bajty nie tworzą pojedynczego tagu NBT, i `bad_argument`, jeśli nie jest to tag złożony. `denied` bez uprawnienia `console` w przypadku bloków, których dane w standardowym Minecrafcie mogą zmieniać tylko operatorzy. Należą do nich bloki poleceń, pulpity, tabliczki, wiszące tabliczki, generatory potworów i generatory prób. `budget_exceeded` po przekroczeniu 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Ustawia tabelę łupów i ziarno dla wczytanego bloku pojemnika w tym regionie, tak jak `/data merge block`. Łupy pozostają do wylosowania. Funkcja wymaga uprawnienia `world_write`. Aby w tym samym wywołaniu przypisać łupy nowo postawionemu pojemnikowi, dodaj tę operację do kolejki po `block_set`. Wartość zero oznacza użycie standardowego źródła losowości. | `bad_argument` dla nieprawidłowego identyfikatora tabeli lub bloku, który nie przechowuje tabeli łupów. |
 
+### Ustawione sztandary {#placed-banners}
+
+`placed_banner_layers` odczytuje w kolejności listę warstw `BannerLayer` sztandaru stojącego na ziemi lub wiszącego na ścianie. Sztandar bez wzorów daje pustą listę. `set_placed_banner_layers` wymaga `world_write` i zastępuje tylko wzory. Przekaż `[]`, aby je usunąć. Nazwa, kolor tła i kierunek pozostają bez zmian.
+
+Zanim SDK zakolejkuje `block_entity_nbt_merge`, sprawdza całą niepustą listę za pomocą kodeka przedmiotów, w tym nazwane wzory z paczek danych. Ekwipunek nie ulega zmianie. Cały sztandar po zmianie musi się zmieścić w limicie odczytu wynoszącym 1 MiB. W wywołaniu regionu nadal odczytujesz stare warstwy, dopóki wywołanie nie zakończy się powodzeniem. Kolejna zamiana może nadpisać Twoje zmiany. Sztandar postawiony przez `block_set` można pomalować od następnego wywołania. Bez encji bloku w tym miejscu dostaniesz `not_found`, a przy encji innego rodzaju `bad_argument`. Jeśli przed zapisem stanie tam inny sztandar, to on dostanie wzory.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{BannerLayer, BannerPatternRef, placed_banner_layers, set_placed_banner_layers}
+
+pub fn add_border(ctx: RegionCtx, world: World, pos: BlockPos) ! AbiError {
+    var layers = try placed_banner_layers(ctx, world, pos)
+    layers.push(BannerLayer { pattern: BannerPatternRef.Named("border"), color: "cyan" })
+    try set_placed_banner_layers(ctx, world, pos, layers)
+}
+```
+
 ## Dane i ściany bloku {#block-data-and-faces}
 
 `BlockFace.relative` odlicza kroki na siatce bloków i zwraca `none`, gdy współrzędna wykracza poza zakres. Tylko sześć ścian bloku ma oś (`axis()`) i identyfikator (`id()`). Ten przykład zalewa wodą dębowe schody nad blokiem, zachowując ich kształt i kierunek.
