@@ -75,6 +75,10 @@ Hat das Plugin Einstellungen, die seine Chunks verändern, lass die Welt sie beh
 
 Ändert jemand die Einstellungen des Plugins später, macht diese Welt mit ihren bisherigen weiter, damit neue Chunks passen, und das Log weist bei jedem Start darauf hin. Wird die Liste wie oben geleert, übernimmt sie die neuen. Der Server vergleicht die Bytes. Biete deshalb für dieselben Einstellungen dieselben Bytes an. Eine neue Version des Plugins bekommt die Konfiguration, die die alte angeboten hat. Nenne eine Version also nur dann in `continues`, wenn du ihre Konfiguration lesen kannst.
 
+Ein Baum kann in den nächsten Chunk hineinwachsen und beeinflussen, was dort später wächst. Um solche Änderungen in fester Reihenfolge zu wiederholen, nutze `calcite.population` (ab API 1.46). Biete `config(x, z, width, depth, origins)` mit `worldgen_config_offer` an. Die ersten vier Zahlen legen ein wiederkehrendes Raster in Chunks fest. Gib jeden Ursprung einmal relativ zum kleinsten X und Z des Fensters an, bei Bedarf auch im einen Chunk breiten Rand darum.
+
+Beginne jeden Durchlauf im selben Fenster mit demselben Startwert. Verwende `worldgen_raw_seed()`, da `worldgen_seed()` vom Chunk abhängt. Hole bei jedem Aufruf das Fenster mit `for_stage(ctx)` und rufe `window.run(terrain)` mit einem neuen `Populator` auf, der dein Gelände und deinen Zufallszahlengenerator enthält. Er führt `populate` in der gespeicherten Reihenfolge mit absoluten Chunkkoordinaten aus. Schreibe erst nach Erfolg den angeforderten Chunk. Halte die Fenster klein, da jede Anfrage den Durchlauf wiederholt. Änderungen bleiben im Fenster. Die Reihenfolge ist unabhängig vom Weg der Spieler.
+
 Unter [Karten von Welten und Generatoren](../guide/maps.md) erfährst du, wie du das erzeugte Gelände ohne Server darstellst und prüfst, ob der Generator jedes Mal dieselben Chunks erzeugt.
 
 ## Cache pro Worker {#worker-cache}

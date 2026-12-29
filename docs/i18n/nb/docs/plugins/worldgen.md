@@ -75,6 +75,10 @@ Har pluginen innstillinger som endrer chunkene, bør du la verdenen beholde dem.
 
 Hvis noen endrer pluginens innstillinger senere, fortsetter verdenen med dem den har, så nye chunker passer, og loggen sier fra ved hver oppstart. Tømmes listen som beskrevet over, tar den i bruk de nye. Serveren sammenligner bytene, så tilby de samme bytene for de samme innstillingene. En ny versjon av pluginen får konfigurasjonen den gamle tilbød, så oppgi bare en versjon i `continues` hvis du kan lese konfigurasjonen dens.
 
+Et tre kan vokse inn i neste chunk og påvirke hva som vokser der senere. For å gjenta slike endringer i en fast rekkefølge kan du bruke `calcite.population` (fra API 1.46). Tilby `config(x, z, width, depth, origins)` med `worldgen_config_offer`. De fire første tallene angir et gjentatt rutenett i chunker. Oppgi hvert startpunkt én gang relativt til vinduets laveste X og Z, også de du trenger i kanten på én chunk rundt vinduet.
+
+Start hver gjennomgang av samme vindu med samme frø. Bruk `worldgen_raw_seed()` siden `worldgen_seed()` varierer fra chunk til chunk. Hent vinduet med `for_stage(ctx)` ved hvert kall og kall `window.run(terrain)` med en ny `Populator` med eget terreng og egen slumptallsgenerator. Den kaller `populate` i lagret rekkefølge med absolutte chunkkoordinater. Skriv bare den forespurte chunken når alt har lyktes. Hold vinduene små siden hver forespørsel gjentar hele arbeidet. Vinduene deler ingen endringer, og spillernes rute påvirker ikke rekkefølgen.
+
 [Kart over verdener og generatorer](../guide/maps.md) viser hvordan du tegner det en generator lager uten en server, og hvordan du sjekker at den lager de samme chunkene hver gang.
 
 ## Arbeiderbuffer {#worker-cache}

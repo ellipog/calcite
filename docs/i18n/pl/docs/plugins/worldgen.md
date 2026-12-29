@@ -75,6 +75,10 @@ Jeśli wtyczka ma ustawienia, które zmieniają jej chunki, niech świat je zach
 
 Jeśli ktoś później zmieni ustawienia wtyczki, świat dalej używa tych, które ma, aby nowe chunki pasowały, a dziennik informuje o tym przy każdym uruchomieniu. Wyczyszczenie listy, jak opisano wyżej, sprawia, że świat przyjmuje nowe. Serwer porównuje bajty, więc dla tych samych ustawień proponuj te same bajty. Nowa wersja wtyczki dostaje konfigurację zaproponowaną przez starą, więc wymieniaj wersję w `continues` tylko wtedy, gdy potrafisz odczytać jej konfigurację.
 
+Drzewo może wyrosnąć częściowo w sąsiednim chunku i wpłynąć na to, co wyrośnie tam później. Aby odtworzyć te zmiany w ustalonej kolejności, użyj `calcite.population` (od wersji API 1.46). Przekaż `config(x, z, width, depth, origins)` do `worldgen_config_offer`. Pierwsze cztery liczby wyznaczają powtarzalną siatkę w chunkach. Podaj każdy punkt raz, względem najmniejszych współrzędnych X i Z okna. Możesz też uwzględnić punkty w pasie szerokości jednego chunka wokół okna.
+
+Dla tego samego okna zawsze zaczynaj od tego samego ziarna. Użyj `worldgen_raw_seed()`, bo wartość `worldgen_seed()` zależy od chunka. Przy każdym wywołaniu pobierz okno przez `for_stage(ctx)` i wywołaj `window.run(terrain)` z nową instancją `Populator` z własnym terenem i generatorem liczb losowych. Metoda wywołuje `populate` w zapisanej kolejności, podając bezwzględne współrzędne chunków. Po pomyślnym zakończeniu zapisz tylko żądany chunk. Używaj małych okien, bo każde żądanie powtarza całą pracę. Zmiany nie przechodzą między oknami, a trasa graczy nie wpływa na kolejność.
+
 Z poradnika [Mapy światów i generatorów](../guide/maps.md) dowiesz się, jak bez uruchamiania serwera narysować mapę wygenerowanego terenu i sprawdzić, czy generator za każdym razem tworzy takie same chunki.
 
 ## Pamięć podręczna wątku roboczego {#worker-cache}

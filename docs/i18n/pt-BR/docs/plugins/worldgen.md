@@ -75,6 +75,10 @@ Se o plugin tem configurações que mudam os chunks dele, deixe o mundo guardá-
 
 Se alguém mudar as configurações do plugin depois, esse mundo continua com as que tem, para que os chunks novos combinem, e o log avisa a cada início. Limpar a lista, como descrito acima, faz com que ele use as novas. O servidor compara os bytes, então ofereça os mesmos bytes para as mesmas configurações. Uma versão nova do plugin recebe a configuração que a antiga ofereceu, então só cite uma versão em `continues` se você conseguir ler a configuração dela.
 
+Uma árvore pode crescer até o chunk vizinho e afetar o que crescer ali depois. Para reproduzir essas mudanças em uma ordem fixa, use `calcite.population` (API 1.46 ou posterior). Ofereça `config(x, z, width, depth, origins)` com `worldgen_config_offer`. Os quatro primeiros números definem uma grade que se repete em chunks. Informe cada origem uma vez em relação aos menores valores de X e Z da janela, incluindo as que precisar na borda de um chunk ao redor dela.
+
+Comece cada passagem pela mesma janela com a mesma semente. Use `worldgen_raw_seed()`, pois `worldgen_seed()` varia conforme o chunk. Em cada chamada, obtenha a janela com `for_stage(ctx)` e chame `window.run(terrain)` com um novo `Populator` que contenha seu terreno e seu gerador de números aleatórios. Ele chama `populate` na ordem salva com coordenadas absolutas de chunk. Quando terminar com sucesso, grave apenas o chunk solicitado. Use janelas pequenas, pois cada pedido repete todo o trabalho. As janelas não compartilham alterações e a ordem independe do trajeto dos jogadores.
+
 [Mapas de mundos e geradores](../guide/maps.md) mostra como desenhar sem um servidor o que um gerador cria e como conferir se ele cria os mesmos chunks todas as vezes.
 
 ## Cache do worker {#worker-cache}
