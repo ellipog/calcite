@@ -493,6 +493,8 @@ En un `ItemEdit`, `ArmorTrim.set` y `ArmorTrim.read` admiten entradas por nombre
 
 `recipe_register(name, definition)` añade una receta mientras se carga el plugin. `definition` es texto JSON con la forma que tiene una receta de un paquete de datos, con un `type` completo. Requiere `registries`.
 
+Desde la API 1.107, una casilla de una receta con o sin forma puede usar una etiqueta como `"#minecraft:planks"`. Úsala sola. Las listas y las comprobaciones de componentes siguen requiriendo identificadores de objetos. Al crear la tabla de recetas, el servidor resuelve las etiquetas según los paquetes seleccionados. Si falta una etiqueta o está vacía, omite toda la receta y lo indica en el registro. Una etiqueta también puede contener objetos de plugins. Al recargar los paquetes pueden cambiar las opciones o volver a estar disponible una receta omitida.
+
 Un plugin que sincroniza recetas con clientes con mods puede llamar a `recipe_stream` cuando la tabla esté lista. Pasa los identificadores de serializador anunciados por el cliente. La función codifica la tabla activa y las declaraciones de plugins compatibles con los códecs de red vanilla. El plugin decide cuándo y por qué canal enviar los datos. Para el formato de red de referencias de receta vanilla, usa `recipe_holders_stream`.
 
 Registra la receta personalizada y su ejemplo calcite:example mediante recipe_register después del serializador. Las recetas de serializadores personalizados de los datapacks conservan solo el tipo, por lo que los ejemplos deben declararse mediante esta API.
@@ -546,7 +548,7 @@ impl Part for Recipes {
 
 Cada tipo empieza por `minecraft:`. En los tipos de fabricación, `"player_only": true` reserva la receta a los jugadores: los fabricadores la omiten. Para que una receta dependa de quién la fabrica, compruébalo en [`"craft_item"`](events.md#blocks-items-and-inventories). Los ingredientes fuera de la cuadrícula de fabricación son objetos de vanilla. Un resultado puede ser uno de los objetos propios del plugin si ya está registrado y tiene una `base`.
 
-Usa `GridIngredient` e `IngredientPart` de `calcite.ingredients` para un valor de `key` en una receta con forma o una entrada de `ingredients`. Llama a `.json()` en `GridIngredient.Item("flint")` o en `GridIngredient.Choices(set)` con un `RegistrySet` no vacío de objetos explícitos. El aire y las etiquetas producen `bad_argument`. El lector de recetas no dispone de etiquetas de objetos durante el registro.
+Usa `GridIngredient` e `IngredientPart` de `calcite.ingredients` para un valor de `key` en una receta con forma o una entrada de `ingredients`. Llama a `.json()` en `GridIngredient.Item("flint")` o en `GridIngredient.Choices(set)` con un `RegistrySet` no vacío de objetos o una etiqueta de objetos de `RegistrySet.tag`. El aire produce `bad_argument`. También una etiqueta en un servidor anterior a la API 1.107.
 
 Con `Json` de `std.json`, `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` exige un libro llamado Notes. También puedes comprobar `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` y `PotionDurationScale`. Indica cada componente una sola vez. Debe coincidir el valor efectivo de cada componente indicado, incluidos los valores predeterminados. Se permiten componentes adicionales. `recipe_register` valida la receta completa.
 

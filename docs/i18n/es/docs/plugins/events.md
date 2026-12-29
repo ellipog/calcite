@@ -356,7 +356,7 @@ Se dispara después de que desaparezcan los objetos con maldición de desaparici
 | `"player_mined"` | no | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
 | `"block_place"` | sí | `player`, `pos`, `state`*, `against` |
 | `"item_drop"` | sí | `player`, `item`* |
-| `"item_pickup"` | sí | `player`, `entity`, `item` |
+| `"item_pickup"` | sí | `player`, `entity`, `item`, `remaining`, `show_pickup`* |
 | `"block_break_check"` | sí | `player`, `record` |
 | `"block_break_committed"` | no | `player`, `record` |
 | `"item_pickup_committed"` | no | `player`, `record` |
@@ -480,6 +480,8 @@ pub fn warn(ctx: RegionCtx, e: Event) ! AbiError {
 Para contar fabricaciones completadas, usa `"player_crafted"`. Informa de cada tanda en orden una vez confirmado todo el clic, incluidas las comprobaciones de objetos arrojados. Si se cancela la segunda tanda, no se informa de ninguna. Los campos son de solo lectura. `batch` empieza en 1 y `batches` es el total del clic. `result` incluye cambios de `"craft_item"` y precede al procesamiento de mapas y cambios en los objetos arrojados. No garantiza que el objeto llegue al inventario.
 
 `"item_pickup"` se ejecuta cuando el jugador puede recoger al menos un objeto. `item` contiene la pila entera. Al cancelar, la pila queda en el suelo para otro intento. Los cambios de inventario se aplican antes de la transferencia, así que un intento permitido puede mover menos objetos o ninguno. Si el manejador solicita eliminar la entidad, también debe cancelar la recogida.
+
+Desde la API 1.108, `remaining` estima cuántos objetos quedarían en el suelo antes de ejecutar el primer manejador. Los cambios en el inventario pueden alterar el resultado. Consulta `"item_pickup_committed"` para saber cuántos entraron en el inventario. Pon `show_pickup` en `false` para ocultar la animación de recogida a quienes ven el objeto, incluido quien lo recoge. El valor inicial es `true` en cada intento. Normalmente solo se envía la animación al recoger la pila entera. La entidad recogida se elimina aunque se oculte la animación. Al ocultarla tampoco suena la recogida, porque los clientes reproducen el sonido con la animación.
 
 La API 1.4 añade tres eventos con un registro de la acción: `"block_break_check"`, `"block_break_committed"` e `"item_pickup_committed"`. Necesitan `events` y `action_audit`. Los registros pueden revelar el contenido de los contenedores y datos privados del inventario, así que un operador que no confíe esos datos a un plugin debería denegarle `action_audit`.
 
