@@ -92,7 +92,7 @@ Varje anrop som tar en entitet kan också misslyckas med `stale_handle` för en 
 | `entity_remove_effect(entity, effect)` | Tar bort en mobbeffekt. | `bad_argument` för något som inte är en mobbeffekt. `out_of_region`. |
 | `entity_nbt_read(entity)` | Entitetens NBT, som `/data get entity` visar den. | `out_of_region`. `budget_exceeded` över 1 MiB. |
 | `entity_nbt_merge(entity, nbt)` | Slår ihop NBT med entiteten, som `/data merge entity` gör. | `denied` för en spelare. `bad_layout` för bytes som inte är en enda NBT-tagg, `bad_argument` för en som inte är ett compound. `out_of_region`. `budget_exceeded` över 1 MiB. |
-| `entity_nbt_remove(entity, name)` | Tar bort ett fält när ändringen genomförs. Använd `Owner` så att alla kan plocka upp ett tappat föremål. Punkter ingår i namnet. Om fältet saknas händer inget. Entiteten kan skriva ett standardvärde nästa gång den sparas. | `denied` för en spelare eller för `id`, `UUID` eller `Pos`. `bad_argument` om namnet är tomt eller längre än 65535 byte. `out_of_region`. |
+| `entity_nbt_remove(entity, name)` | Tar bort ett fält när ändringen genomförs. `CustomName` tar till exempel bort namnet. Punkter ingår i namnet. Om fältet saknas händer inget. Entiteten kan skriva ett standardvärde nästa gång den sparas. Tar du bort `Item` från ett tappat föremål försvinner det. | `denied` för en spelare eller för `id`, `UUID` eller `Pos`. `bad_argument` om namnet är tomt eller längre än 65535 byte. `out_of_region`. |
 
 Ändringarna returnerar också `wrong_phase` där ett anrop inte kan ändra entiteter, som i en behörighetskontroll. I ett `"mob_ai"`-anrop fungerar de som gäller en entitet som redan finns bara på mobben som agerar ([Mobb-AI](providers.md#mob-ai)).
 

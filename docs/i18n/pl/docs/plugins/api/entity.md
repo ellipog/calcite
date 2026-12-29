@@ -475,7 +475,7 @@ W razie powodzenia zwraca 0.
 
 ## entity_nbt_remove
 
-Usuwa jedno pole NBT najwyższego poziomu podczas wprowadzania zmiany. Brak pola niczego nie zmienia.
+Usuwa jedno pole NBT najwyższego poziomu podczas wprowadzania zmiany. Brak pola niczego nie zmienia. Dla gracza oraz dla `id`, `UUID` i `Pos` zwraca `denied`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

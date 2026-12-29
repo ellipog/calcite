@@ -3070,8 +3070,9 @@ CALCITE_V1_IMPORT("player_set_op_level") int32_t calcite_v1_player_set_op_level(
 /* Queue removal of your override, restoring the current persistent operator level. (ID 143) */
 CALCITE_V1_IMPORT("player_clear_op_level") int32_t calcite_v1_player_clear_op_level(uint64_t ctx, uint64_t player);
 /* Returns a local player's entity for `entity_snapshot`. Respawning, changing worlds or
- * disconnecting invalidates the handle. The other entity calls take it too, except `entity_remove`
- * and `entity_nbt_merge`, which return `denied` for a player. (ID 144)
+ * disconnecting invalidates the handle. The other entity calls take it too, except
+ * `entity_remove`, `entity_nbt_merge` and `entity_nbt_remove`, which return `denied` for a player.
+ * (ID 144)
  */
 CALCITE_V1_IMPORT("player_entity") int32_t calcite_v1_player_entity(uint64_t ctx, uint64_t player, uint64_t* out);
 /* A player's abilities: whether they may fly and are flying, whether they're invulnerable, and
@@ -4916,7 +4917,9 @@ CALCITE_V1_IMPORT("live_craft_preview") int32_t calcite_v1_live_craft_preview(ui
  * while it stays loaded, so check and search in the same call. (ID 482)
  */
 CALCITE_V1_IMPORT("chunk_entities_loaded") int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
-/* Removes one top-level NBT field when the change runs. A missing field does nothing. (ID 483) */
+/* Removes one top-level NBT field when the change runs. A missing field does nothing. Returns
+ * `denied` for a player and for `id`, `UUID` and `Pos`. (ID 483)
+ */
 CALCITE_V1_IMPORT("entity_nbt_remove") int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with

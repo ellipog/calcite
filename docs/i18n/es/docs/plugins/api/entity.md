@@ -475,7 +475,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## entity_nbt_remove
 
-Elimina un campo NBT de primer nivel al aplicar el cambio. Si falta el campo, no hace nada.
+Elimina un campo NBT de primer nivel al aplicar el cambio. Si falta el campo, no hace nada. Devuelve `denied` para un jugador y para `id`, `UUID` y `Pos`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

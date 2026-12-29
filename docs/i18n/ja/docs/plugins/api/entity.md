@@ -475,7 +475,7 @@ int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint
 
 ## entity_nbt_remove
 
-変更の適用時に最上位の NBT フィールドを 1 つ削除します。存在しない場合は何もしません。
+変更の適用時に最上位の NBT フィールドを 1 つ削除します。存在しない場合は何もしません。プレイヤーと `id`、`UUID`、`Pos` には `denied` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
