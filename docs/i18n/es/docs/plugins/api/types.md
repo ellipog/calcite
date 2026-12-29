@@ -1886,7 +1886,7 @@ Lo que encontró `data_folder_stat`. 24 bytes, con alineación de 8.
 
 ### GameEventInfo
 
-Cómo avisa el servidor a los receptores de un evento de juego integrado. 8 bytes, con alineación de 4.
+Cómo avisa el servidor a los oyentes de un evento de juego. 8 bytes, con alineación de 4.
 
 | Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |

@@ -105,7 +105,17 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 
 Bruk `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` i et hvilket som helst virkefelt for å få håndtaket til et skritt. Send det til `ctx.game_event_info` for å lese rekkevidden (`range`) på 16 blokker og frekvensen (`frequency`) på 1. Dette krever ingen ekstra rettigheter. En live-plugin kan sende hendelsen med `live_game_event`.
 
-Rekkevidden avgjør hvilke chunkseksjoner serveren søker i. Hver lytter sjekker også sin egen avstand. Bruk `id_in_tag` for å sjekke gjeldende tagger fra datapakkene. Frekvens 0 betyr at hendelsen ikke har noen vibrasjonsfrekvens. En plugins egen hendelse gir `unsupported`.
+Rekkevidden avgjør hvilke chunkseksjoner serveren søker i. Hver lytter sjekker også sin egen avstand. Bruk `id_in_tag` for å sjekke gjeldende tagger fra datapakkene. Frekvens 0 betyr at hendelsen ikke har noen vibrasjonsfrekvens.
+
+Fra API 1.95 kan en plugin angi rekkevidde og frekvens for egne hendelser. Ved innlasting sender du registeret `REGISTRY_GAME_EVENT`, navnet `bell` og denne NBT-forbindelsen til `registry_register`.
+
+```snbt
+{notification:{radius:8,frequency:4}}
+```
+
+I navnerommet `camp` blir ID-en `camp:bell`. Legg den til i `data/minecraft/tags/game_event/vibrations.json` i en datapakke slik at sensorene hører bjellen. En live-plugin kan så kalle `live_game_event` med denne ID-en. Etter en ny innlasting gjelder taggene i de nye pakkene.
+
+Tidligere API-versjoner og definisjoner uten `notification` reserverer bare navnet. Lesing av innstillingene gir `unsupported` og sending av hendelsen gir `not_found`.
 
 ## Dette kan du registrere {#what-can-be-registered}
 
@@ -119,6 +129,7 @@ Rekkevidden avgjør hvilke chunkseksjoner serveren søker i. Hver lytter sjekker
 | `REGISTRY_FLUID` | `block` er væskeblokken, der egenskapen `level` sier hvor mye det er av den, 0 for en kilde, 1–7 stadig mindre og 8 for fallende (uten den renner væsken ikke). `bucket` er bøtta, som spillere og dispensere tømmer og fyller. `tick_rate` er antall tick mellom stegene (standard 5). `spread` er hvor langt den renner på flat mark, 1–8 (standard 4; vanilla-reglene har ingen av avstandene 4–6, så de gir 3; vann har 7). `slope_distance` er hvor langt den leter etter en vei ned, 1–8 (standard 4). `source_conversion` avgjør om to kilder lager en tredje (standard true). `turns_lava` er to blokktilstander, for eksempel `minecraft:oak_log[axis=x]`, som en lavakilde og rennende lava ved siden av blir til. `physics` er hvordan det som er i den beveger seg: `none` som i luft (standard), `water` slik at det svømmer, flyter og drukner som i vann, eller `lava` slik at det bremses som i grunn lava uten å brenne, og items synker. `fall_distance` er andelen av et fall som er igjen etter hver bevegelse i den, 0–1 (standard 0 for `water`, 0.5 for `lava`, 1 for `none`). En annen væske renner bare inn på plassen dens hvis blokken er i blokk-taggen `minecraft:washed_away_by_fluids`, slik vann og lava er. Datapacken til pluginen legger den til der. Det er plass til 29 væsker for alle plugins til sammen. |
 | `REGISTRY_MENU` | `slots`, `screen`. |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`, `codec`. |
+| `REGISTRY_GAME_EVENT` | Valgfri `notification` med nøyaktig to heltall, `radius` fra 0 til 128 og `frequency` fra 0 til 15. Med disse innstillingene kan hele ID-en være opptil 256 byte. |
 | `REGISTRY_SOUND_EVENT` | `range` angir den faste avstanden lyden høres på. |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`. |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec` og `fallback`, en vanilla-argumenttype (standard `brigadier:string`). |

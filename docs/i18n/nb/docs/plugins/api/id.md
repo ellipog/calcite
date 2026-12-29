@@ -103,7 +103,7 @@ Resultat: `str`. Tilstanden, for eksempel `minecraft:chest[facing=north,type=sin
 
 ## game_event_info
 
-Leser rekkevidden og vibrasjonsfrekvensen til en innebygd spillhendelse. En hendelse fra en plugin gir `unsupported`. En ukjent oppføring eller en oppføring fra et annet register gir `bad_handle`.
+Leser rekkevidde og vibrasjonsfrekvens. En registrert hendelse uten varslingsinnstillinger gir `unsupported`. En ukjent oppføring eller en oppføring fra et annet register gir `bad_handle`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

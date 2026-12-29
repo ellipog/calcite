@@ -105,7 +105,17 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 
 In any scope, use `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` to get a step's handle. Pass it to `ctx.game_event_info` to read its `range` of 16 blocks and its `frequency` of 1. Reading these values needs no extra capability. To send the event, a live plugin can call `live_game_event`.
 
-The range tells the server which chunk sections to search. Each listener also checks its own distance. Use `id_in_tag` to check the current data pack tags. A frequency of 0 means the event has no vibration frequency. A plugin's own event returns `unsupported`.
+The range tells the server which chunk sections to search. Each listener also checks its own distance. Use `id_in_tag` to check the current data pack tags. A frequency of 0 means the event has no vibration frequency.
+
+From API 1.95 a plugin can give its own events a range and frequency. During load, pass `registry_register` the registry `REGISTRY_GAME_EVENT`, the name `bell` and this NBT compound.
+
+```snbt
+{notification:{radius:8,frequency:4}}
+```
+
+With the namespace `camp` the ID is `camp:bell`. To let sensors hear the bell, add that ID to `data/minecraft/tags/game_event/vibrations.json` in a data pack. A live plugin can then call `live_game_event` with that ID. The tag still applies after a pack reload only if the new packs include it.
+
+Earlier API versions and definitions without `notification` keep a name only. Reading its settings returns `unsupported` and sending it returns `not_found`.
 
 ## What can be registered
 
@@ -119,6 +129,7 @@ The range tells the server which chunk sections to search. Each listener also ch
 | `REGISTRY_FLUID` | `block`, its fluid block, whose `level` property says how much of it there is, 0 for a source, 1 to 7 less and less and 8 for falling (without one it doesn't flow); `bucket`, its bucket item, which players and dispensers empty and fill; `tick_rate`, the ticks between its steps (default 5); `spread`, how far it flows on flat ground, 1 to 8 (default 4; of the distances from 4 to 6 vanilla's rules have none, so they come to 3; water's is 7); `slope_distance`, how far it looks for a way down, 1 to 8 (default 4); `source_conversion`, whether two sources make a third (default true); `turns_lava`, two block states, such as `minecraft:oak_log[axis=x]`, that a source of lava and flowing lava beside it turn to; `physics`, how what's in it moves: `none`, as in air (default), `water`, so it swims, floats and drowns as in water, or `lava`, so it's slowed as in shallow lava and doesn't burn, and items sink; and `fall_distance`, the share of a fall that's left after each move in it, 0 to 1 (default 0 for `water`, 0.5 for `lava`, 1 for `none`). Another fluid flows into its place only where its block is in the block tag `minecraft:washed_away_by_fluids`, as water and lava are, which the plugin's data pack adds. There's room for 29 fluids, all plugins' together. |
 | `REGISTRY_MENU` | `slots`, `screen`. |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`, `codec`. |
+| `REGISTRY_GAME_EVENT` | Optional `notification` with exactly two integers, `radius` from 0 to 128 and `frequency` from 0 to 15. With settings, the full ID can use up to 256 bytes. |
 | `REGISTRY_SOUND_EVENT` | `range`, the fixed distance it's heard at. |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`. |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec`; `fallback`, a vanilla argument type (default `brigadier:string`). |

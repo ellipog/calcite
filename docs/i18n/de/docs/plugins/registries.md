@@ -105,7 +105,17 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 
 In jedem Gültigkeitsbereich erhältst du mit `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` das Handle eines Schritts. Übergebe es an `ctx.game_event_info`, um die Reichweite (`range`) von 16 Blöcken und die Frequenz (`frequency`) von 1 zu lesen. Dafür brauchst du keine zusätzliche Berechtigung. Ein Live-Plugin kann das Ereignis mit `live_game_event` senden.
 
-Die Reichweite bestimmt, welche Chunk-Abschnitte der Server durchsucht. Jeder Empfänger prüft auch seinen eigenen Abstand. Mit `id_in_tag` kannst du die aktuellen Tags der Datenpakete abfragen. Bei einer Frequenz von 0 hat das Ereignis keine Schwingungsfrequenz. Für ein eigenes Ereignis eines Plugins liefert der Aufruf `unsupported`.
+Die Reichweite bestimmt, welche Chunk-Abschnitte der Server durchsucht. Jeder Empfänger prüft auch seinen eigenen Abstand. Mit `id_in_tag` kannst du die aktuellen Tags der Datenpakete abfragen. Bei einer Frequenz von 0 hat das Ereignis keine Schwingungsfrequenz.
+
+Ab API 1.95 kann ein Plugin für eigene Ereignisse Reichweite und Frequenz festlegen. Übergib beim Laden die Registry `REGISTRY_GAME_EVENT`, den Namen `bell` und dieses NBT-Compound an `registry_register`.
+
+```snbt
+{notification:{radius:8,frequency:4}}
+```
+
+Im Namensraum `camp` lautet die ID `camp:bell`. Damit Sensoren die Glocke hören, trage die ID in `data/minecraft/tags/game_event/vibrations.json` in einem Datenpaket ein. Ein Live-Plugin kann dann `live_game_event` mit dieser ID aufrufen. Nach dem Neuladen gelten die Tags der neuen Pakete.
+
+Ältere API-Versionen und Definitionen ohne `notification` reservieren nur den Namen. Das Lesen der Einstellungen liefert `unsupported`, das Senden des Ereignisses `not_found`.
 
 ## Registrierbare Einträge {#what-can-be-registered}
 
@@ -119,6 +129,7 @@ Die Reichweite bestimmt, welche Chunk-Abschnitte der Server durchsucht. Jeder Em
 | `REGISTRY_FLUID` | `block` ist der Flüssigkeitsblock. Seine Eigenschaft `level` steht mit 0 für eine Quelle, 1 bis 7 für abnehmende Füllstände und 8 für fallende Flüssigkeit. Ohne Block fließt die Flüssigkeit nicht. `bucket` ist der Eimer, den Spieler und Werfer füllen und leeren können. `tick_rate` bestimmt den Abstand zwischen Schritten in Ticks (Standardwert 5). `spread` gibt die Reichweite auf ebenem Boden von 1 bis 8 an (Standardwert 4). Da die Vanilla-Regeln keine Distanzen von 4 bis 6 vorsehen, ergeben diese 3. Wasser hat eine Reichweite von 7. `slope_distance` bestimmt den Suchradius für einen Weg nach unten von 1 bis 8 (Standardwert 4). `source_conversion` lässt zwei Quellen eine dritte bilden (standardmäßig aktiv). `turns_lava` enthält zwei Blockzustände, etwa `minecraft:oak_log[axis=x]`, für die Umwandlung benachbarter Lavaquellen und fließender Lava. `physics` regelt die Bewegung. `none` entspricht Luft (Standardwert), `water` erlaubt Schwimmen, Treiben und Ertrinken wie in Wasser, `lava` bremst wie flache Lava, verursacht aber keinen Brandschaden und lässt Gegenstände sinken. `fall_distance` bestimmt den verbleibenden Anteil der Fallstrecke nach jeder Bewegung zwischen 0 und 1 (Standardwerte 0 für `water`, 0,5 für `lava` und 1 für `none`). Andere Flüssigkeiten verdrängen diese Flüssigkeit nur, wenn das Datenpaket des Plugins ihren Block wie Wasser und Lava dem Block-Tag `minecraft:washed_away_by_fluids` zuordnet. Alle Plugins zusammen können 29 Flüssigkeiten registrieren. |
 | `REGISTRY_MENU` | `slots`, `screen`. |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`, `codec`. |
+| `REGISTRY_GAME_EVENT` | Optionales `notification` mit genau zwei Ganzzahlen, `radius` von 0 bis 128 und `frequency` von 0 bis 15. Mit diesen Einstellungen darf die vollständige ID bis zu 256 Byte lang sein. |
 | `REGISTRY_SOUND_EVENT` | `range` ist die feste Hörweite. |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`. |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec` sowie `fallback` als Vanilla-Argumenttyp (Standardwert `brigadier:string`). |

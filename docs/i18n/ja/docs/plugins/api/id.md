@@ -103,7 +103,7 @@ int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_p
 
 ## game_event_info
 
-組み込みのゲームイベントの範囲と振動の周波数を取得します。プラグインのイベントは `unsupported`、不明なエントリや別のレジストリのエントリは `bad_handle` を返します。
+範囲と振動の周波数を読み取ります。通知設定のない登録イベントでは `unsupported`、不明なエントリや別のレジストリのエントリでは `bad_handle` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |

@@ -1,0 +1,184 @@
+/// A live plugin posts its own vibrations into the next section. Its data pack
+/// controls what the sensors hear, including across a reload.
+module test.plugin_live_game_events
+
+import protocol.common.{ServerboundClientInformation}
+import protocol.configuration.{ServerboundSelectKnownPacks}
+import protocol.state.{State}
+import server.debug_views.{game_event_id}
+import std.env.{variable}
+import std.fs.{make_dir_all, remove_file, write_text}
+import std.path.{join}
+import test.support.hostile.{Rig, answer, core, information, packet, stopped}
+import test.support.live_probe.{lines, probe, probe_server, says}
+import test.support.plugin_fixture.{live_fixture, run_child}
+
+const ID: str = "probe"
+
+const IMPORTS: str = "AbiError, REGISTRY_GAME_EVENT, STATUS_NOT_FOUND, STATUS_UNSUPPORTED, Vec3"
+
+const CODE: str = #"
+struct Probe {}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    let bell = try ctx.registry_register(REGISTRY_GAME_EVENT, "bell", nbt("\{\}"))
+    let local = try ctx.registry_register(REGISTRY_GAME_EVENT, "local", nbt("\{notification:\{radius:0,frequency:4\}\}"))
+    _ = try ctx.registry_register(REGISTRY_GAME_EVENT, "other", nbt("\{notification:\{radius:1,frequency:5\}\}"))
+    let across = try ctx.registry_register(REGISTRY_GAME_EVENT, "across", nbt("\{notification:\{radius:1,frequency:4\}\}"))
+    // The last ID is outside a single 64-bit mask.
+    assert(u32.wrap(across.raw) >= 64)
+    let err(opaque) = ctx.game_event_info(bell) else fail AbiError { code: -1 }
+    assert(opaque.code == STATUS_UNSUPPORTED)
+    let info = try ctx.game_event_info(local)
+    assert(info.range == 0 and info.frequency == 4)
+}
+
+impl Probe {
+    fn other(self, _ctx: LiveCtx, _what: u32, _input: List<u8>) -> bool ! AbiError {
+        _ = self
+        return false
+    }
+
+    fn step(self, ctx: LiveCtx, n: i32, world: World, _player: Player) ! AbiError {
+        _ = self
+        let x = if n == 2 { 17.5 } else if n == 4 { 25.5 } else { 15.5 }
+        let at = Vec3 { x: x, y: -59.5, z: 8.5 }
+        if n == 0 {
+            let err(missing) = ctx.live_game_event(world, "probe:missing", at, none) else fail AbiError { code: -1 }
+            let err(opaque) = ctx.live_game_event(world, "probe:bell", at, none) else fail AbiError { code: -1 }
+            assert(missing.code == STATUS_NOT_FOUND and opaque.code == STATUS_NOT_FOUND, "unknown or unconfigured posts")
+            let local = try ctx.id_resolve(REGISTRY_GAME_EVENT, "probe:local")
+            let across = try ctx.id_resolve(REGISTRY_GAME_EVENT, "probe:across")
+            let info = try ctx.game_event_info(across)
+            assert(info.range == 1 and info.frequency == 4, "settings in play")
+            assert(try ctx.id_in_tag(local, "minecraft:vibrations"), "local event missing from server tag")
+            let included = try ctx.id_in_tag(across, "minecraft:vibrations")
+            say(ctx, "across {included}")
+            return
+        }
+        let name = match n {
+            1 | 2 | 4 => "probe:local",
+            3 => "probe:across",
+            5 => "probe:other",
+            _ => fail AbiError { code: -1 },
+        }
+        try ctx.live_game_event(world, String(name), at, none)
+        say(ctx, "posted")
+    }
+}
+"#
+
+// Check the actual update_tags packet of a client with only the game's IDs.
+fn client_tags(rig: mut Rig, at: usize) {
+    let packets = rig.clients[at].tag_packets.take()!
+    rig.clients[at].tag_packets = some([])
+    assert(packets.len() == 1, "received {packets.len()} tag updates")
+    for group in packets[0].registries {
+        if group.registry.to_string() != "minecraft:game_event" { continue }
+        var found = false
+        for tag in group.tags {
+            if tag.name.to_string() == "minecraft:vibrations" {
+                assert(tag.ids == [game_event_id(String("minecraft:explode"))!], "client vibrations {tag.ids}")
+                found = true
+            } else if tag.name.to_string() == "probe:bridge" {
+                assert(tag.ids.is_empty(), "client received a plugin event ID: {tag.ids}")
+            }
+        }
+        assert(found, "no vibration tag")
+        return
+    }
+    panic("no game event tags")
+}
+
+fn sensor(rig: mut Rig, kind: str, phase: str, frequency: i32) {
+    let block = answer(mut rig, "execute if block 16 -60 8 minecraft:{kind}[sculk_sensor_phase={phase}]")
+    assert(block.contains("Test passed"), "expected {kind} {phase}: {block}")
+    let last = answer(mut rig, "data get block 16 -60 8 last_vibration_frequency")
+    assert(last.ends_with(": {frequency}"), "expected frequency {frequency}: {last}")
+    let listener = answer(mut rig, "data get block 16 -60 8 listener")
+    assert(listener.contains("selector") and not listener.contains("distance"), "a vibration is still pending: {listener}")
+}
+
+fn trial(rig: mut Rig, at: usize, step: i32, want: i32, calibrated: bool = false) {
+    let kind = if calibrated { "calibrated_sculk_sensor" } else { "sculk_sensor" }
+    let facing = if calibrated { "[facing=south]" } else { "" }
+    rig.console("setblock 16 -60 8 minecraft:{kind}{facing}")
+    rig.tick_n(4)
+    sensor(mut rig, kind, "inactive", 0)
+    if calibrated {
+        let wire = answer(mut rig, "execute if block 16 -60 7 minecraft:redstone_wire[power=4]")
+        assert(wire.contains("Test passed"), "expected signal 4: {wire}")
+    }
+    says(mut rig, at, step, ["posted"])
+    rig.tick_n(3)
+    sensor(mut rig, kind, if want == 0 { "inactive" } else { "active" }, want)
+    // A late delivery would change the remembered frequency even after cooldown.
+    rig.tick_n(40)
+    sensor(mut rig, kind, "inactive", want)
+    rig.console("setblock 16 -60 8 minecraft:air")
+}
+
+pub fn main() {
+    if variable("CALCITE_LIVE_GAME_EVENTS") == none {
+        let built = live_fixture("game-events", ID, probe(IMPORTS, CODE), "\"live\", \"registries\", \"modded_clients\"", api: "1.95") else return
+        run_child("plugin_live_game_events", "CALCITE_LIVE_GAME_EVENTS", built)
+        println("ok")
+        return
+    }
+    let dir = variable("CALCITE_LIVE_GAME_EVENTS")!
+    let data = join(dir.copy(), "plugins/probe/data")
+    make_dir_all(join(data.copy(), "minecraft/tags/game_event"))!
+    make_dir_all(join(data.copy(), "probe/tags/game_event"))!
+    // Keep a built-in ID in the client view, but exclude our block changes and footsteps.
+    write_text(join(data.copy(), "minecraft/tags/game_event/vibrations.json"), String(##"{"replace":true,"values":["minecraft:explode","probe:local","probe:other",{"id":"#probe:bridge","required":false}]}"##))!
+    let bridge = join(data, "probe/tags/game_event/bridge.json")
+    let nested = #"{"values":["probe:across"]}"#
+    write_text(bridge.copy(), String(nested))!
+
+    var rig = probe_server(dir, ID)
+    let steve = rig.begin_configuration("Steve")
+    rig.clients[steve].tag_packets = some([])
+    rig.send(steve, packet(ServerboundClientInformation { information: information() }, State.Configuration))
+    rig.send(steve, packet(ServerboundSelectKnownPacks { packs: [core()] }, State.Configuration))
+    rig.until_finished(steve)
+    rig.finish_join(steve)
+    rig.console("op Steve")
+    rig.console("gamemode creative Steve")
+    rig.console("tp Steve 2 -60 3")
+    rig.accept_pending(steve)
+    rig.console("forceload add 0 -16 47 31")
+    rig.tick_n(5)
+    _ = lines(mut rig)
+    client_tags(mut rig, steve)
+    says(mut rig, steve, 0, ["across true"])
+
+    // The source at 15.5 and the sensor at 16.5 straddle a section boundary.
+    trial(mut rig, steve, 1, 0)
+    trial(mut rig, steve, 3, 4)
+    trial(mut rig, steve, 2, 4) // Radius zero still reaches a listener in its own section.
+    trial(mut rig, steve, 4, 0) // Same section, nine blocks away from an eight-block sensor.
+    trial(mut rig, steve, 5, 5)
+
+    remove_file(bridge.copy())!
+    rig.console("reload")
+    rig.tick_n(5)
+    client_tags(mut rig, steve)
+    _ = lines(mut rig)
+    says(mut rig, steve, 0, ["across false"])
+    trial(mut rig, steve, 3, 0)
+    trial(mut rig, steve, 2, 4) // The directly listed event still reaches it.
+    write_text(bridge, String(nested))!
+    rig.console("reload")
+    rig.tick_n(5)
+    client_tags(mut rig, steve)
+    _ = lines(mut rig)
+    says(mut rig, steve, 0, ["across true"])
+    trial(mut rig, steve, 3, 4)
+
+    // Twelve dust from the block to the sensor's north input give strength four.
+    rig.console("setblock 16 -60 -5 minecraft:redstone_block")
+    rig.console("fill 16 -60 -4 16 -60 7 minecraft:redstone_wire")
+    trial(mut rig, steve, 5, 0, true)
+    trial(mut rig, steve, 3, 4, true)
+    stopped(mut rig)
+}

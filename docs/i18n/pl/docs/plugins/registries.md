@@ -105,7 +105,17 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 
 W dowolnym zakresie wywołaj `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")`, aby uzyskać uchwyt zdarzenia kroku. Przekaż go do `ctx.game_event_info`, aby odczytać zasięg (`range`) 16 bloków i częstotliwość (`frequency`) 1. Odczyt nie wymaga dodatkowych uprawnień. Wtyczka z instancją live może wysłać zdarzenie przez `live_game_event`.
 
-Zasięg określa, które sekcje chunków przeszuka serwer. Każdy odbiorca sprawdza też odległość od źródła. Użyj `id_in_tag`, aby sprawdzić aktualne tagi pakietów danych. Częstotliwość 0 oznacza, że zdarzenie nie ma częstotliwości wibracji. Dla zdarzenia wtyczki wywołanie zwraca `unsupported`.
+Zasięg określa, które sekcje chunków przeszuka serwer. Każdy odbiorca sprawdza też odległość od źródła. Użyj `id_in_tag`, aby sprawdzić aktualne tagi pakietów danych. Częstotliwość 0 oznacza, że zdarzenie nie ma częstotliwości wibracji.
+
+Od wersji API 1.95 wtyczka może określić zasięg i częstotliwość własnych zdarzeń. Przy ładowaniu przekaż do `registry_register` rejestr `REGISTRY_GAME_EVENT`, nazwę `bell` i poniższy złożony tag NBT.
+
+```snbt
+{notification:{radius:8,frequency:4}}
+```
+
+W przestrzeni nazw `camp` identyfikator to `camp:bell`. Aby czujniki słyszały dzwon, dodaj ten identyfikator do `data/minecraft/tags/game_event/vibrations.json` w paczce danych. Wtyczka w trybie live może wtedy wywołać `live_game_event` z tym identyfikatorem. Po przeładowaniu obowiązują tagi z nowych paczek.
+
+Starsze wersje API i definicje bez `notification` rezerwują tylko nazwę. Odczyt ustawień zwraca `unsupported`, a wysłanie zdarzenia zwraca `not_found`.
 
 ## Co można zarejestrować {#what-can-be-registered}
 
@@ -119,6 +129,7 @@ Zasięg określa, które sekcje chunków przeszuka serwer. Każdy odbiorca spraw
 | `REGISTRY_FLUID` | `block` wskazuje blok reprezentujący płyn. Jego właściwość `level` określa poziom płynu. Wartość 0 oznacza źródło, od 1 do 7 coraz niższy poziom, a 8 spadający płyn. Bez bloku płyn się nie rozlewa. `bucket` wskazuje wiadro, które gracze i dozowniki mogą napełniać i opróżniać. `tick_rate` to liczba ticków między kolejnymi krokami symulacji (domyślnie 5). `spread` określa zasięg przepływu po płaskim podłożu od 1 do 8 (domyślnie 4). Reguły podstawowej gry nie przewidują odległości od 4 do 6, więc dają one zasięg 3. Dla wody zasięg wynosi 7. `slope_distance` określa, jak daleko płyn szuka drogi w dół, od 1 do 8 (domyślnie 4). `source_conversion` określa, czy dwa źródła tworzą trzecie (domyślnie tak). `turns_lava` zawiera dwa stany bloków, na przykład `minecraft:oak_log[axis=x]`, w które przy kontakcie z płynem zamieniają się odpowiednio źródło lawy i płynąca lawa. `physics` określa zasady ruchu w płynie. Wartość `none` oznacza ruch jak w powietrzu (domyślnie), `water` pozwala pływać, unosić się i tonąć jak w wodzie, a `lava` spowalnia ruch jak w płytkiej lawie, ale nie podpala bytów i sprawia, że przedmioty toną. `fall_distance` określa w skali od 0 do 1, jaka część przebytej drogi spadania pozostaje po każdym ruchu w płynie (domyślnie 0 dla `water`, 0,5 dla `lava` i 1 dla `none`). Inny płyn może zająć jego miejsce tylko wtedy, gdy paczka danych wtyczki doda jego blok do tagu `minecraft:washed_away_by_fluids`, do którego należą też woda i lawa. Wszystkie wtyczki mogą dodać łącznie do 29 płynów. |
 | `REGISTRY_MENU` | `slots`, `screen`. |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`, `codec`. |
+| `REGISTRY_GAME_EVENT` | Opcjonalny tag `notification` zawiera dokładnie dwie liczby całkowite, `radius` od 0 do 128 oraz `frequency` od 0 do 15. Przy tych ustawieniach pełny identyfikator może mieć do 256 bajtów. |
 | `REGISTRY_SOUND_EVENT` | `range` określa stały zasięg słyszalności dźwięku. |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`. |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec` oraz `fallback`, czyli zastępczy typ argumentu z podstawowej gry (domyślnie `brigadier:string`). |

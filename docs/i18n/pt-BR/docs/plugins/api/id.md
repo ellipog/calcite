@@ -103,7 +103,7 @@ Resultado: `str`. O estado, por exemplo `minecraft:chest[facing=north,type=singl
 
 ## game_event_info
 
-Consulta o alcance e a frequência de vibração de um evento de jogo integrado. Um evento de um plugin retorna `unsupported`. Uma entrada desconhecida ou de outro registro retorna `bad_handle`.
+Lê o alcance e a frequência de vibração. Um evento registrado sem configurações de notificação retorna `unsupported`. Uma entrada desconhecida ou de outro registro retorna `bad_handle`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

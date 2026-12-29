@@ -105,7 +105,17 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 
 En cualquier ámbito, usa `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` para obtener el identificador de un paso. Pásalo a `ctx.game_event_info` para leer su alcance (`range`) de 16 bloques y su frecuencia (`frequency`) de 1. La consulta no requiere permisos adicionales. Un plugin en vivo puede enviar el evento con `live_game_event`.
 
-El alcance determina en qué secciones de chunk busca el servidor. Cada receptor también comprueba su propia distancia. Usa `id_in_tag` para consultar las etiquetas actuales de los paquetes de datos. Una frecuencia de 0 indica que el evento carece de frecuencia de vibración. Los eventos propios de los plugins devuelven `unsupported`.
+El alcance determina en qué secciones de chunk busca el servidor. Cada receptor también comprueba su propia distancia. Usa `id_in_tag` para consultar las etiquetas actuales de los paquetes de datos. Una frecuencia de 0 indica que el evento carece de frecuencia de vibración.
+
+Desde la API 1.95 un plugin puede dar alcance y frecuencia a sus propios eventos. Al cargar, pasa a `registry_register` el registro `REGISTRY_GAME_EVENT`, el nombre `bell` y este compuesto NBT.
+
+```snbt
+{notification:{radius:8,frequency:4}}
+```
+
+Con el espacio de nombres `camp` el ID es `camp:bell`. Para que los sensores oigan la campana, añade ese ID a `data/minecraft/tags/game_event/vibrations.json` en un paquete de datos. Un plugin en vivo puede llamar a `live_game_event` con ese ID. Al recargar, se usan las etiquetas de los nuevos paquetes.
+
+Las versiones anteriores de la API y las definiciones sin `notification` solo reservan el nombre. Leer los ajustes devuelve `unsupported` y enviar el evento devuelve `not_found`.
 
 ## Qué se puede registrar {#what-can-be-registered}
 
@@ -119,6 +129,7 @@ El alcance determina en qué secciones de chunk busca el servidor. Cada receptor
 | `REGISTRY_FLUID` | `block`, su bloque de fluido, cuya propiedad `level` dice cuánto hay, 0 para una fuente, de 1 a 7 cada vez menos y 8 para el que cae (sin ella no fluye); `bucket`, su cubo, que los jugadores y los dispensadores vacían y llenan; `tick_rate`, los ticks entre sus pasos (por defecto 5); `spread`, hasta dónde fluye en terreno llano, de 1 a 8 (por defecto 4; las reglas de vanilla no tienen ninguna de las distancias de 4 a 6, así que quedan en 3; la del agua es 7); `slope_distance`, hasta dónde busca una bajada, de 1 a 8 (por defecto 4); `source_conversion`, si dos fuentes forman una tercera (por defecto true); `turns_lava`, dos estados de bloque, como `minecraft:oak_log[axis=x]`, en los que se convierten una fuente de lava y la lava que fluye a su lado; `physics`, cómo se mueve lo que está dentro: `none`, como en el aire (por defecto), `water`, para que nade, flote y se ahogue como en el agua, o `lava`, para que vaya lento como en lava poco profunda y no arda, y los objetos se hundan; y `fall_distance`, la parte de una caída que queda después de cada movimiento en él, de 0 a 1 (por defecto 0 con `water`, 0.5 con `lava` y 1 con `none`). Otro fluido solo ocupa su lugar si su bloque está en la etiqueta de bloques `minecraft:washed_away_by_fluids`, como el agua y la lava, que añade el paquete de datos del plugin. Hay sitio para 29 fluidos, entre todos los plugins. |
 | `REGISTRY_MENU` | `slots`, `screen`. |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`, `codec`. |
+| `REGISTRY_GAME_EVENT` | El compuesto opcional `notification` solo admite dos enteros, `radius` de 0 a 128 y `frequency` de 0 a 15. Con estos ajustes el ID completo admite hasta 256 bytes. |
 | `REGISTRY_SOUND_EVENT` | `range`, la distancia fija a la que se oye. |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`. |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec`; `fallback`, un tipo de argumento de vanilla (por defecto `brigadier:string`). |

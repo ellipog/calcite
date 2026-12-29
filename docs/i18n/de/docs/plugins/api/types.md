@@ -1886,7 +1886,7 @@ Ergebnis von `data_folder_stat`. 24 Byte, ausgerichtet auf 8.
 
 ### GameEventInfo
 
-Wie der Server Empfänger über ein eingebautes Spielereignis benachrichtigt. 8 Byte, ausgerichtet auf 4.
+Wie der Server Empfänger über ein Spielereignis benachrichtigt. 8 Byte, ausgerichtet auf 4.
 
 | Feld | Typ | Offset | Bedeutung |
 | --- | --- | --- | --- |

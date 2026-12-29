@@ -105,7 +105,17 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 
 在任何作用域中，都可以用 `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` 获取脚步事件的句柄。将它传给 `ctx.game_event_info`，即可读出范围（`range`）为 16 格，频率（`frequency`）为 1。读取这些值不需要额外权限。实时插件可以调用 `live_game_event` 发送事件。
 
-范围决定服务器搜索哪些区块段。每个监听器还会检查自身与事件的距离。用 `id_in_tag` 查询数据包当前的标签。频率为 0 表示该事件没有振动频率。查询插件自定义的事件会返回 `unsupported`。
+范围决定服务器搜索哪些区块段。每个监听器还会检查自身与事件的距离。用 `id_in_tag` 查询数据包当前的标签。频率为 0 表示该事件没有振动频率。
+
+从 API 1.95 起，插件可以为自己的事件指定范围和频率。加载时将注册表 `REGISTRY_GAME_EVENT`、名称 `bell` 和以下 NBT 复合标签传给 `registry_register`。
+
+```snbt
+{notification:{radius:8,frequency:4}}
+```
+
+命名空间为 `camp` 时，ID 是 `camp:bell`。要让幽匿感测体听到铃声，请将该 ID 加入数据包的 `data/minecraft/tags/game_event/vibrations.json`。之后，实时插件可以使用该 ID 调用 `live_game_event`。重新加载数据包后，标签是否包含该 ID 取决于新的数据包。
+
+使用旧版 API 或省略 `notification` 的定义只保留名称。读取设置返回 `unsupported`，发送事件返回 `not_found`。
 
 ## 可以注册的内容 {#what-can-be-registered}
 
@@ -119,6 +129,7 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 | `REGISTRY_FLUID` | `block`，它的流体方块，其 `level` 属性表示有多少流体，0 为源，1 到 7 依次减少，8 为下落的（没有该属性则不流动）；`bucket`，它的桶，玩家和发射器可以倒空和装满；`tick_rate`，两步之间的刻数（默认 5）；`spread`，它在平地上流多远，1 到 8（默认 4；原版规则没有 4 到 6 这几种距离，因此结果为 3；水为 7）；`slope_distance`，它在多远范围内寻找向下的路，1 到 8（默认 4）；`source_conversion`，两个源是否生成第三个（默认 true）；`turns_lava`，两个方块状态，例如 `minecraft:oak_log[axis=x]`，分别是它旁边的熔岩源和流动熔岩变成的状态；`physics`，其中的东西如何运动：`none`，如同在空气中（默认），`water`，像在水中一样游泳、漂浮和溺水，或 `lava`，像在浅层熔岩中一样减速但不会着火，且物品会下沉；以及 `fall_distance`，每次在其中移动后剩余的下落距离比例，0 到 1（`water` 默认 0，`lava` 默认 0.5，`none` 默认 1）。只有当它的方块位于方块标签 `minecraft:washed_away_by_fluids` 中时，其他流体才会流入它的位置，水和熔岩就是如此；该标签由插件的数据包添加。所有插件合计最多 29 种流体。 |
 | `REGISTRY_MENU` | `slots`、`screen`。 |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`、`codec`。 |
+| `REGISTRY_GAME_EVENT` | 可选的 `notification` 仅含两个整数，`radius` 为 0 到 128，`frequency` 为 0 到 15。指定这些设置时，完整 ID 最多为 256 字节。 |
 | `REGISTRY_SOUND_EVENT` | `range`，能听到它的固定距离。 |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`。 |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec`；`fallback`，一个原版参数类型（默认 `brigadier:string`）。 |

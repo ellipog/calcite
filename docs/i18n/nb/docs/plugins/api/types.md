@@ -1886,7 +1886,7 @@ Det `data_folder_stat` fant. 24 byte, justert til 8 byte.
 
 ### GameEventInfo
 
-Hvordan serveren varsler lyttere om en innebygd spillhendelse. 8 byte, justert til 4 byte.
+Hvordan serveren varsler lyttere om en spillhendelse. 8 byte, justert til 4 byte.
 
 | Felt | Type | Forskyvning | Betydning |
 | --- | --- | --- | --- |
