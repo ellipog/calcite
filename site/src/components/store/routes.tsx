@@ -8,7 +8,7 @@ import { isLocale, type Locale } from '@/lib/i18n/config';
 import { fill } from '@/lib/i18n/store-en';
 import { getStoreDict } from '@/lib/i18n/store';
 import { meta, snippet } from '@/lib/meta';
-import { catalogue, currentEvent, featured, findProject, findPublisher } from '@/lib/store/api';
+import { catalogue, currentEvent, featured, findProject, findPublisher, liveDirectory } from '@/lib/store/api';
 import { projectPath, tabPath, type Tab } from '@/lib/store/config';
 import { CREATORS, creatorPath, creatorsOf, displayName, isAccount, sameAccount } from '@/lib/store/creators';
 import { StoreCatalogueData } from './context';
@@ -57,13 +57,16 @@ export async function projectPage({ params }: ProjectParams) {
 	if (!isLocale(locale)) notFound();
 	const p = await findProject(id, undefined, locale);
 	if (!p) notFound();
-	const [publisher, { projects }] = await Promise.all([findPublisher(p.listing.publisher).catch(() => null), catalogue(undefined, locale)]);
+	const accounts = [p.listing.publisher, ...(p.listing.coCreators ?? [])];
+	const profiles = Promise.all(accounts.map((a) => findPublisher(a).catch(() => null)));
+	const [[publisher, ...credits], { projects }] = await Promise.all([profiles, catalogue(undefined, locale)]);
+	const coCreators = credits.filter((c) => c !== null);
 	const names = Object.fromEntries(projects.map(({ id, name }) => [id, name]));
 	const { description, from } = p.listing;
 	const project = description && from?.description ? { ...p, blocks: richBlocks(description) } : p;
 	return (
 		<StoreCatalogueData names={names}>
-			<ProjectPage project={project} publisher={publisher} description={description && !from?.description ? <Rich markdown={description} /> : null} />
+			<ProjectPage project={project} publisher={publisher} coCreators={coCreators} description={description && !from?.description ? <Rich markdown={description} /> : null} />
 		</StoreCatalogueData>
 	);
 }
@@ -92,7 +95,7 @@ export async function creatorsPage({ params }: LocaleParams) {
 export async function creatorOf(provider: string, account: string, locale: Locale) {
 	if (!isAccount(provider, account)) return null;
 	const a = { provider, account_id: account };
-	const [publisher, { asOf, creators }] = await Promise.all([findPublisher(a), allCreators(locale)]);
+	const [publisher, { asOf, creators }] = await Promise.all([findPublisher(a, liveDirectory()), allCreators(locale)]);
 	return publisher && { asOf, publisher, projects: creators.find((c) => sameAccount(c.account, a))?.projects ?? [] };
 }
 

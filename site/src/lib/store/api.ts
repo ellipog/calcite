@@ -1,7 +1,7 @@
 // The store's data, read on the server from the directory service's public API: every ID's
 // newest release, one ID's releases, and the featured shelves. CALCITE_DIRECTORY_URL is the
-// service's public address; without it the store has nothing in it. Answers are kept for
-// REVALIDATE seconds, and a failed read keeps the page as it was.
+// service's public address. Browse pages can reuse answers for REVALIDATE seconds. A plugin
+// page or a creator's profile must reflect a credit being accepted or withdrawn on the next visit.
 
 import { cache } from 'react';
 import type { Locale } from '@/lib/i18n/config';
@@ -16,13 +16,13 @@ const PAGES_MAX = 1000;
 /** Reads a path under /api/v1: its JSON, or null for a 404. */
 export type Get = (path: string) => Promise<unknown>;
 
-const directoryReply = cache(async (root: string, path: string) => {
+const directoryReply = cache(async (root: string, path: string, revalidate: number) => {
 	for (let attempt = 0; ; attempt++) {
 		let r: Response;
 		try {
 			r = await fetch(`${root}/api/v1${path}`, {
 				headers: { accept: 'application/json' },
-				next: { revalidate: REVALIDATE },
+				next: { revalidate },
 				signal: AbortSignal.timeout(3000),
 			});
 		} catch (error) {
@@ -39,11 +39,14 @@ const directoryReply = cache(async (root: string, path: string) => {
 	}
 });
 
-export function directory(base: string | undefined = process.env.CALCITE_DIRECTORY_URL): Get | null {
+export function directory(base: string | undefined = process.env.CALCITE_DIRECTORY_URL, revalidate = REVALIDATE): Get | null {
 	const root = base?.trim().replace(/\/+$/, '');
 	if (!root) return null;
-	return (path) => directoryReply(root, path);
+	return (path) => directoryReply(root, path, revalidate);
 }
+
+/** Reuse reads within this render only. A credit may also be what makes a profile public. */
+export const liveDirectory = () => directory(undefined, 0);
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const listed = (list: unknown[]) => list.map(apiListingOf).filter((l): l is ApiListing => l !== null);
@@ -89,7 +92,7 @@ export async function catalogue(get = directory(), locale?: Locale): Promise<{ a
 }
 
 /** The project with `id`, with every release. */
-export async function findProject(id: string, get = directory(), locale?: Locale): Promise<Project | undefined> {
+export async function findProject(id: string, get = liveDirectory(), locale?: Locale): Promise<Project | undefined> {
 	const releases = await readReleases(get, id);
 	return releases ? projectOf(releases, locale) : undefined;
 }
