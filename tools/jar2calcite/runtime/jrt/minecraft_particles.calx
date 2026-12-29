@@ -1,0 +1,336 @@
+module jrt.minecraft_particles
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{block_table}
+import jrt.classes.{BLOCK_PARTICLE, COLOR_PARTICLE, DUST_PARTICLE, DUST_TRANSITION_PARTICLE, GEYSER_BASE_PARTICLE, GEYSER_PARTICLE, ITEM_PARTICLE, POWER_PARTICLE, SCULK_CHARGE_PARTICLE, SHRIEK_PARTICLE, SIMPLE_PARTICLE_TYPE, SPELL_PARTICLE, TRAIL_PARTICLE, VIBRATION_PARTICLE}
+import jrt.data.{Data}
+import jrt.minecraft_blocks.{NUMBER, state_ref}
+import jrt.minecraft_bundles.{template_of}
+import jrt.minecraft_handles.{craft_of}
+import jrt.minecraft_items.{from_bukkit, to_bukkit}
+import jrt.minecraft_places.{new_vec}
+import jrt.minecraft_registries.{PARTICLE_TYPES, id_of, thing_in}
+import jrt.outside.{Uuid}
+import jrt.players.{everyone, uuid_of}
+import jrt.slots.{new_server_item, stack_of}
+import jrt.stack.{Stack}
+import jrt.vm.{Vm}
+import jrt.worlds.{id_of as world_id}
+import std.nbt.{Tag}
+
+// Minecraft's particles: their types, which are a registry's, and the options of those that take some. One that takes
+// none is its own options. The options are kept as `/particle` has them, so the server's reader and what shows a
+// particle take them as they are.
+
+const TYPE: usize = 0
+
+//@ net/minecraft/core/particles/ParticleTypes.*:Lnet/minecraft/core/particles/SimpleParticleType;
+//@ net/minecraft/core/particles/ParticleTypes.*:Lnet/minecraft/core/particles/ParticleType;
+pub fn particle_constant(vm: mut Vm, name: String) -> Ref {
+    return type_with(mut vm, "minecraft:{name.to_lower_root()}")
+}
+
+fn type_with(vm: mut Vm, id: String) -> Ref {
+    return thing_in(mut vm, PARTICLE_TYPES, id)
+}
+
+fn class_for(id: String) -> i32 {
+    return match id.trim_prefix("minecraft:") {
+        "dust" => DUST_PARTICLE,
+        "dust_color_transition" => DUST_TRANSITION_PARTICLE,
+        "block" | "block_marker" | "falling_dust" | "dust_pillar" | "block_crumble" => BLOCK_PARTICLE,
+        "item" => ITEM_PARTICLE,
+        "entity_effect" | "flash" | "tinted_leaves" => COLOR_PARTICLE,
+        "effect" | "instant_effect" => SPELL_PARTICLE,
+        "sculk_charge" => SCULK_CHARGE_PARTICLE,
+        "shriek" => SHRIEK_PARTICLE,
+        "trail" => TRAIL_PARTICLE,
+        "vibration" => VIBRATION_PARTICLE,
+        "geyser" | "geyser_plume" => GEYSER_PARTICLE,
+        "geyser_base" | "geyser_poof" => GEYSER_BASE_PARTICLE,
+        _ => POWER_PARTICLE,
+    }
+}
+
+/// What a particle is as a plugin has it: its type alone, or one of these with its options.
+pub fn particle_object(vm: mut Vm, id: String, options: Tag) -> Ref {
+    let of_type = type_with(mut vm, id)
+    if vm.class_at(of_type) == SIMPLE_PARTICLE_TYPE {
+        return of_type
+    }
+    let made = vm.new_object(class_for(id))
+    var parts: LinkedMap<String, Tag> = LinkedMap()
+    if let Compound(m) = options { parts = m.copy() }
+    keep(mut vm, made, of_type, parts)
+    return made
+}
+
+fn keep(vm: mut Vm, this: Ref, of_type: Ref, parts: own LinkedMap<String, Tag>) {
+    vm.put_r(this, TYPE, of_type)
+    vm.set_data(this, Data.Item(Shared(Stack { id: String(), parts: parts })))
+}
+
+//@ net/minecraft/core/particles/ParticleOptions.getType()Lnet/minecraft/core/particles/ParticleType;
+//@ calcite/ParticleValue.getType()Lnet/minecraft/core/particles/ParticleType;
+//@ net/minecraft/core/particles/SimpleParticleType.getType()Lnet/minecraft/core/particles/SimpleParticleType;
+pub fn type_of(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return if vm.class_at(this) == SIMPLE_PARTICLE_TYPE { this } else { try vm.get_r(this, TYPE) }
+}
+
+/// The particle with its options, as `/particle` has them.
+pub fn tag_of(vm: mut Vm, this: Ref) -> Tag ! Thrown {
+    let of_type = try type_of(vm, this)
+    let id = try id_of(mut vm, of_type)
+    var out: LinkedMap<String, Tag> = LinkedMap()
+    if let Item(held) = vm.objects[this.page()].value[this.slot()].data { out = held.value.parts.copy() }
+    out.insert("type", Tag.String(id))
+    return Tag.Compound(out)
+}
+
+fn part(vm: Vm, this: Ref, name: str) -> Tag ! Thrown {
+    try vm.not_null(this)
+    if let Item(held) = vm.objects[this.page()].value[this.slot()].data {
+        if let found = held.value.parts.find(name) { return found.copy() }
+    }
+    return Tag.End
+}
+
+// Colours, which are a whole number or their parts from 0 to 1.
+
+fn channels(t: Tag) -> [f32; 4] {
+    if let List(all) = t {
+        var out: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+        for (i, one) in all.enumerate() {
+            if i < 4 { out[i] = f32.nearest(one.as_float() ?? 0.0) }
+        }
+        return out
+    }
+    let whole = i32.wrap(t.as_int() ?? -1)
+    return [share(whole >> 16), share(whole >> 8), share(whole), share(whole >> 24)]
+}
+
+fn share(v: i32) -> f32 {
+    return f32(u8.wrap(v)) / 255.0
+}
+
+//@ net/minecraft/core/particles/DustParticleOptions.getColor()Lorg/joml/Vector3f; = color
+//@ net/minecraft/core/particles/DustColorTransitionOptions.getFromColor()Lorg/joml/Vector3f; = from_color
+//@ net/minecraft/core/particles/DustColorTransitionOptions.getToColor()Lorg/joml/Vector3f; = to_color
+pub fn color_in(vm: mut Vm, which: str, this: Ref) -> Ref ! Thrown {
+    let c = channels(try part(vm, this, which))
+    return try (vm.hooks.new_vector3f)(mut vm, c[0], c[1], c[2])
+}
+
+//@ net/minecraft/core/particles/ColorParticleOption.getRed()F = 0
+//@ net/minecraft/core/particles/ColorParticleOption.getGreen()F = 1
+//@ net/minecraft/core/particles/ColorParticleOption.getBlue()F = 2
+//@ net/minecraft/core/particles/ColorParticleOption.getAlpha()F = 3
+//@ net/minecraft/core/particles/SpellParticleOption.getRed()F = 0
+//@ net/minecraft/core/particles/SpellParticleOption.getGreen()F = 1
+//@ net/minecraft/core/particles/SpellParticleOption.getBlue()F = 2
+pub fn channel_in(vm: Vm, which: str, this: Ref) -> f32 ! Thrown {
+    return channels(try part(vm, this, "color"))[usize.parse(which)!]
+}
+
+//@ net/minecraft/core/particles/ScalableParticleOptionsBase.getScale()F = scale
+//@ net/minecraft/core/particles/SculkChargeParticleOptions.roll()F = roll
+//@ net/minecraft/core/particles/SpellParticleOption.getPower()F = power
+pub fn number_in(vm: Vm, which: str, this: Ref) -> f32 ! Thrown {
+    return f32.nearest((try part(vm, this, which)).as_float() ?? 1.0)
+}
+
+/// Its one number, which each of the three has by a name of its own.
+//@ net/minecraft/core/particles/PowerParticleOption.getPower()F
+pub fn power_of(vm: Vm, this: Ref) -> f32 ! Thrown {
+    for name in ["power", "radius", "pop_chance"] {
+        if let n = (try part(vm, this, name)).as_float() { return f32.nearest(n) }
+    }
+    return 1.0
+}
+
+//@ net/minecraft/core/particles/ShriekParticleOption.getDelay()I = delay
+//@ net/minecraft/core/particles/TrailParticleOption.duration()I = duration
+//@ net/minecraft/core/particles/TrailParticleOption.color()I = color
+//@ net/minecraft/core/particles/VibrationParticleOption.getArrivalInTicks()I = arrival_in_ticks
+//@ net/minecraft/core/particles/GeyserParticleOptions.waterBlocks()I = water_blocks
+pub fn whole_in(vm: Vm, which: str, this: Ref) -> i32 ! Thrown {
+    let t = try part(vm, this, which)
+    if let List(_) = t {
+        let c = channels(t)
+        return whole_color(c[0], c[1], c[2]) & 0xFFFFFF
+    }
+    return i32.wrap(t.as_int() ?? 0)
+}
+
+//@ net/minecraft/core/particles/TrailParticleOption.target()Lnet/minecraft/world/phys/Vec3;
+pub fn trail_target(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var at: [f64; 3] = [0.0, 0.0, 0.0]
+    if let List(all) = try part(vm, this, "target") {
+        for (i, one) in all.enumerate() { if i < 3 { at[i] = one.as_float() ?? 0.0 } }
+    }
+    return new_vec(mut vm, at[0], at[1], at[2])
+}
+
+//@ net/minecraft/core/particles/BlockParticleOption.getState()Lnet/minecraft/world/level/block/state/BlockState;
+pub fn block_in(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let said = try part(vm, this, "block_state")
+    let state = state_named(mut vm, said)
+    return state_ref(mut vm, state)
+}
+
+// The number of a state as `/particle` has one: a block's name, or that with properties.
+fn state_named(vm: mut Vm, t: Tag) -> i32 {
+    var text = (if let String(s) = t { s.copy() } else { (t.get("id") ?? t.get("Name") ?? Tag.End).as_str() ?? "minecraft:air" })
+    if let Compound(all) = t.get("properties") ?? t.get("Properties") ?? Tag.End {
+        var words: List<String> = []
+        for (key, value) in all { words.push("{key}={value.as_str() ?? ""}") }
+        text.push_str("[{words.join(",")}]")
+    }
+    return block_table(mut vm).value.parse(text) ?? 0
+}
+
+//@ net/minecraft/core/particles/ItemParticleOption.getItem()Lnet/minecraft/world/item/ItemStackTemplate;
+pub fn item_in(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let t = try part(vm, this, "item")
+    let stack = if let String(s) = t { Stack.new(s, 1) } else { Stack.from_nbt(t) }
+    let bukkits = new_server_item(mut vm, stack)
+    let its = try from_bukkit(mut vm, bukkits)
+    return try template_of(mut vm, its)
+}
+
+// Making them.
+
+fn with_parts(vm: mut Vm, this: Ref, of_type: Ref, all: List<(str, Tag)>) ! Thrown {
+    try vm.not_null(of_type)
+    var parts: LinkedMap<String, Tag> = LinkedMap()
+    for (name, value) in all { parts.insert(String(name), value.copy()) }
+    keep(mut vm, this, of_type, parts)
+}
+
+//@ net/minecraft/core/particles/DustParticleOptions.<init>(IF)V
+pub fn init_dust(vm: mut Vm, this: Ref, color: i32, scale: f32) ! Thrown {
+    let its = type_with(mut vm, "minecraft:dust")
+    try with_parts(mut vm, this, its, [("color", Tag.Int(color)), ("scale", Tag.Float(scale))])
+}
+
+//@ net/minecraft/core/particles/DustColorTransitionOptions.<init>(IIF)V
+pub fn init_transition(vm: mut Vm, this: Ref, from: i32, to: i32, scale: f32) ! Thrown {
+    let its = type_with(mut vm, "minecraft:dust_color_transition")
+    try with_parts(mut vm, this, its, [("from_color", Tag.Int(from)), ("to_color", Tag.Int(to)), ("scale", Tag.Float(scale))])
+}
+
+//@ net/minecraft/core/particles/BlockParticleOption.<init>(Lnet/minecraft/core/particles/ParticleType;Lnet/minecraft/world/level/block/state/BlockState;)V
+pub fn init_block(vm: mut Vm, this: Ref, of_type: Ref, state: Ref) ! Thrown {
+    let number = try vm.get_i(state, NUMBER)
+    let tag = block_table(mut vm).value.tag(number)
+    try with_parts(mut vm, this, of_type, [("block_state", tag)])
+}
+
+//@ net/minecraft/core/particles/ItemParticleOption.<init>(Lnet/minecraft/core/particles/ParticleType;Lnet/minecraft/world/item/ItemStackTemplate;)V
+pub fn init_item(vm: mut Vm, this: Ref, of_type: Ref, template: Ref) ! Thrown {
+    let inner = try vm.get_r(template, 0)
+    let its = try to_bukkit(mut vm, inner)
+    let stack = try stack_of(vm, its)
+    try with_parts(mut vm, this, of_type, [("item", stack.to_nbt() ?? Tag.End)])
+}
+
+//@ net/minecraft/core/particles/ColorParticleOption.create(Lnet/minecraft/core/particles/ParticleType;I)Lnet/minecraft/core/particles/ColorParticleOption;
+pub fn new_color(vm: mut Vm, of_type: Ref, color: i32) -> Ref ! Thrown {
+    let made = vm.new_object(COLOR_PARTICLE)
+    try with_parts(mut vm, made, of_type, [("color", Tag.Int(color))])
+    return made
+}
+
+//@ net/minecraft/core/particles/ColorParticleOption.create(Lnet/minecraft/core/particles/ParticleType;FFF)Lnet/minecraft/core/particles/ColorParticleOption;
+pub fn new_color_of(vm: mut Vm, of_type: Ref, r: f32, g: f32, b: f32) -> Ref ! Thrown {
+    return try new_color(mut vm, of_type, whole_color(r, g, b))
+}
+
+fn whole_color(r: f32, g: f32, b: f32) -> i32 {
+    var out = 255i32
+    for part_of in [r, g, b] { out = out << 8 | (i32.saturate((part_of * 255.0).floor()) & 0xFF) }
+    return out
+}
+
+//@ net/minecraft/core/particles/SpellParticleOption.create(Lnet/minecraft/core/particles/ParticleType;IF)Lnet/minecraft/core/particles/SpellParticleOption;
+pub fn new_spell(vm: mut Vm, of_type: Ref, color: i32, power: f32) -> Ref ! Thrown {
+    let made = vm.new_object(SPELL_PARTICLE)
+    try with_parts(mut vm, made, of_type, [("color", Tag.Int(color)), ("power", Tag.Float(power))])
+    return made
+}
+
+//@ net/minecraft/core/particles/SpellParticleOption.create(Lnet/minecraft/core/particles/ParticleType;FFFF)Lnet/minecraft/core/particles/SpellParticleOption;
+pub fn new_spell_of(vm: mut Vm, of_type: Ref, r: f32, g: f32, b: f32, power: f32) -> Ref ! Thrown {
+    return try new_spell(mut vm, of_type, whole_color(r, g, b), power)
+}
+
+//@ net/minecraft/core/particles/PowerParticleOption.create(Lnet/minecraft/core/particles/ParticleType;F)Lnet/minecraft/core/particles/PowerParticleOption;
+pub fn new_power(vm: mut Vm, of_type: Ref, power: f32) -> Ref ! Thrown {
+    let made = vm.new_object(POWER_PARTICLE)
+    let id = try id_of(mut vm, of_type)
+    let name = if id == "minecraft:current_down" { "radius" } else if id == "minecraft:bubble_column_up" { "pop_chance" } else { "power" }
+    try with_parts(mut vm, made, of_type, [(name, Tag.Float(power))])
+    return made
+}
+
+//@ net/minecraft/core/particles/SculkChargeParticleOptions.<init>(F)V
+pub fn init_charge(vm: mut Vm, this: Ref, roll: f32) ! Thrown {
+    let its = type_with(mut vm, "minecraft:sculk_charge")
+    try with_parts(mut vm, this, its, [("roll", Tag.Float(roll))])
+}
+
+//@ net/minecraft/core/particles/ShriekParticleOption.<init>(I)V
+pub fn init_shriek(vm: mut Vm, this: Ref, delay: i32) ! Thrown {
+    let its = type_with(mut vm, "minecraft:shriek")
+    try with_parts(mut vm, this, its, [("delay", Tag.Int(delay))])
+}
+
+//@ net/minecraft/core/particles/TrailParticleOption.<init>(Lnet/minecraft/world/phys/Vec3;II)V
+pub fn init_trail(vm: mut Vm, this: Ref, target: Ref, color: i32, duration: i32) ! Thrown {
+    let (x, y, z) = (try vm.get_d(target, 0), vm.peek_d(target, 1), vm.peek_d(target, 2))
+    let its = type_with(mut vm, "minecraft:trail")
+    try with_parts(mut vm, this, its, [("target", Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)])), ("color", Tag.Int(color)), ("duration", Tag.Int(duration))])
+}
+
+// Showing them.
+
+const NEAR: f64 = 32.0
+const FAR: f64 = 512.0
+
+fn send(vm: mut Vm, level: Ref, options: Ref, far: bool, at: (f64, f64, f64), spread: (f64, f64, f64), count: i32, speed: f64, only: Ref) -> i32 ! Thrown {
+    let world = try vm.get_r(level, 0)
+    let id = try world_id(vm, world)
+    let tag = try tag_of(mut vm, options)
+    let reach = if far { FAR } else { NEAR }
+    let all = if only == NULL { everyone(mut vm) } else { [only] }
+    var shown = 0
+    for player in all {
+        let who: Uuid = try uuid_of(vm, player)
+        let here = vm.host.place_of(who) else continue
+        let (x, y, z) = (here.x.floor() + 0.5 - at.0, here.y.floor() + 0.5 - at.1, here.z.floor() + 0.5 - at.2)
+        if here.world == id and x * x + y * y + z * z < reach * reach {
+            vm.host.show_particle(id, tag, at, spread, count, f32.nearest(speed), far, some(who))
+            shown += 1
+        }
+    }
+    return shown
+}
+
+/// How many players it was shown to: those near enough.
+//@ net/minecraft/server/level/ServerLevel.sendParticles(Lnet/minecraft/core/particles/ParticleOptions;DDDIDDDD)I
+pub fn send_particles(vm: mut Vm, this: Ref, options: Ref, x: f64, y: f64, z: f64, count: i32, dx: f64, dy: f64, dz: f64, speed: f64) -> i32 ! Thrown {
+    return try send(mut vm, this, options, false, (x, y, z), (dx, dy, dz), count, speed, NULL)
+}
+
+//@ net/minecraft/server/level/ServerLevel.sendParticles(Lnet/minecraft/core/particles/ParticleOptions;ZZDDDIDDDD)I
+pub fn send_particles_far(vm: mut Vm, this: Ref, options: Ref, far: bool, _always: bool, x: f64, y: f64, z: f64, count: i32, dx: f64, dy: f64, dz: f64, speed: f64) -> i32 ! Thrown {
+    return try send(mut vm, this, options, far, (x, y, z), (dx, dy, dz), count, speed, NULL)
+}
+
+/// To one player, and whether they're near enough.
+//@ net/minecraft/server/level/ServerLevel.sendParticles(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/core/particles/ParticleOptions;ZZDDDIDDDD)Z
+pub fn send_particles_to(vm: mut Vm, this: Ref, to: Ref, options: Ref, far: bool, _always: bool, x: f64, y: f64, z: f64, count: i32, dx: f64, dy: f64, dz: f64, speed: f64) -> bool ! Thrown {
+    let player = try craft_of(mut vm, to)
+    return (try send(mut vm, this, options, far, (x, y, z), (dx, dy, dz), count, speed, player)) > 0
+}

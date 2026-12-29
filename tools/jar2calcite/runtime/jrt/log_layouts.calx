@@ -1,0 +1,624 @@
+module jrt.log_layouts
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{default_charset, encode, signed}
+import jrt.classes.{BYTE_ARRAY, PATTERN_LAYOUT, PATTERN_LAYOUT_BUILDER}
+import jrt.data.{Data}
+import jrt.date_formats.{format, of_pattern, with_zone}
+import jrt.log_events.{event_level, event_message, event_millis, event_name, event_priority, event_thread, event_thread_name, event_thrown}
+import jrt.maps.{new_hash_map, put}
+import jrt.moments.{instant_millis, zone_default, zone_named}
+import jrt.strings.{replace_all}
+import jrt.throwable.{stack_text}
+import jrt.vm.{Vm}
+
+// Log4j's layouts, which make a text of a line for an appender. `PatternLayout` is written here by the manual of
+// Log4j 2.26, the one the game brings. Where in the code a line is from isn't known, so what shows that shows nothing.
+
+const HEADER: usize = 0
+const FOOTER: usize = 1
+const CHARSET: usize = 2
+const PATTERN: usize = 3
+const WRITES_THROWN: usize = 0
+const IS_PLAIN: usize = 1
+
+/// What `PatternLayout` writes if it isn't told: the message and the end of the line.
+const DEFAULT_PATTERN: str = "%m%n"
+
+/// The names a pattern can have after its `%`, each before the one it's for, which is `-` for what isn't known here.
+const CONVERTERS: [(str, str); 66] = [
+    ("d", "d"), ("date", "d"), ("c", "c"), ("logger", "c"), ("p", "p"), ("level", "p"), ("m", "m"), ("msg", "m"), ("message", "m"),
+    ("n", "n"), ("t", "t"), ("tn", "t"), ("thread", "t"), ("threadName", "t"), ("T", "T"), ("tid", "T"), ("threadId", "T"),
+    ("tp", "tp"), ("threadPriority", "tp"), ("ex", "ex"), ("exception", "ex"), ("throwable", "ex"), ("xEx", "ex"),
+    ("xException", "ex"), ("xThrowable", "ex"), ("rEx", "ex"), ("rException", "ex"), ("rThrowable", "ex"),
+    ("highlight", "highlight"), ("style", "style"), ("replace", "replace"), ("notEmpty", "notEmpty"),
+    ("varsNotEmpty", "notEmpty"), ("variablesNotEmpty", "notEmpty"), ("maxLen", "maxLen"), ("maxLength", "maxLen"),
+    ("equals", "equals"), ("equalsIgnoreCase", "equalsIgnoreCase"), ("repeat", "repeat"), ("R", "repeat"),
+    ("C", "-"), ("class", "-"), ("F", "-"), ("file", "-"), ("L", "-"), ("line", "-"), ("M", "-"), ("method", "-"), ("l", "-"), ("location", "-"),
+    ("marker", "-"), ("markerSimpleName", "-"), ("x", "x"), ("NDC", "x"), ("X", "X"), ("mdc", "X"), ("MDC", "X"),
+    ("K", "-"), ("map", "-"), ("MAP", "-"), ("fqcn", "-"), ("endOfBatch", "endOfBatch"), ("N", "N"), ("nano", "N"),
+    ("minecraftFormatting", "plain"), ("paperMinecraftFormatting", "plain"),
+]
+
+const COLORS: [str; 8] = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
+
+/// `%d`'s formats that have a name, as the patterns they stand for.
+const DATES: [(str, str); 13] = [
+    ("DEFAULT", "yyyy-MM-dd HH:mm:ss,SSS"), ("DEFAULT_MICROS", "yyyy-MM-dd HH:mm:ss,SSSSSS"),
+    ("DEFAULT_NANOS", "yyyy-MM-dd HH:mm:ss,SSSSSSSSS"), ("ISO8601", "yyyy-MM-dd'T'HH:mm:ss,SSS"), ("ISO8601_BASIC", "yyyyMMdd'T'HHmmss,SSS"),
+    ("ISO8601_OFFSET_DATE_TIME_HH", "yyyy-MM-dd'T'HH:mm:ss,SSSx"), ("ISO8601_OFFSET_DATE_TIME_HHMM", "yyyy-MM-dd'T'HH:mm:ss,SSSxx"),
+    ("ISO8601_OFFSET_DATE_TIME_HHCMM", "yyyy-MM-dd'T'HH:mm:ss,SSSxxx"), ("ABSOLUTE", "HH:mm:ss,SSS"), ("ABSOLUTE_MICROS", "HH:mm:ss,SSSSSS"),
+    ("ABSOLUTE_NANOS", "HH:mm:ss,SSSSSSSSS"), ("DATE", "dd MMM yyyy HH:mm:ss,SSS"), ("COMPACT", "yyyyMMddHHmmssSSS"),
+]
+
+// As wide as it gets.
+const WIDE: usize = 1000000000
+
+fn runes_of(text: String) -> List<rune> {
+    var out: List<rune> = []
+    for r in text.runes() { out.push(r) }
+    return out
+}
+
+fn is_letter(b: u8) -> bool {
+    return (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z')
+}
+
+fn is_digit(b: u8) -> bool {
+    return b >= b'0' and b <= b'9'
+}
+
+fn two(a: String, b: String) -> List<String> {
+    return [a.copy(), b.copy()]
+}
+
+// A pattern's way with what it shows: how wide it is at least and at most.
+struct Width {
+    left: bool = false
+    zeros: bool = false
+    least: usize = 0
+    most: usize = WIDE
+    cuts_end: bool = false
+}
+
+fn fitted(text: String, w: Width) -> String {
+    let all = runes_of(text)
+    var out = String()
+    if all.len() > w.most {
+        for r in if w.cuts_end { all[..w.most] } else { all[all.len() - w.most..] } { out.push(r) }
+        return out
+    }
+    let missing = if all.len() < w.least { w.least - all.len() } else { 0 }
+    if w.left { return "{text}{" ".repeat(missing)}" }
+    return "{(if w.zeros { "0" } else { " " }).repeat(missing)}{text}"
+}
+
+// The logger's name as short as `%c{...}` wants it.
+fn short_name(name: String, how: String) -> String {
+    if how.is_empty() { return name.copy() }
+    let parts = name.split(".")
+    if let n = i32.parse(how) {
+        if n > 0 {
+            let kept = usize.wrap(n)
+            return if kept >= parts.len() { name.copy() } else { parts[parts.len() - kept..].join(".") }
+        }
+        let cut = usize.wrap(-n)
+        return if cut >= parts.len() { name.copy() } else { parts[cut..].join(".") }
+    }
+    var pieces = how.split(".")
+    if pieces.len() > 1 and pieces[pieces.len() - 1].is_empty() { _ = pieces.pop() }
+    // `1.2*` keeps the last two whole, and one letter of each before them.
+    let last = pieces[pieces.len() - 1].copy()
+    let whole = if last.ends_with("*") { usize.parse(last[..last.len() - 1]) ?? 1 } else { 1 }
+    var out: List<String> = []
+    for i in 0..parts.len() {
+        let piece = if whole > 1 { pieces[0].copy() } else { pieces[i.min(pieces.len() - 1)].copy() }
+        if i + whole.max(1) >= parts.len() or piece == "*" {
+            out.push(parts[i].copy())
+            continue
+        }
+        var digits: usize = 0
+        while digits < piece.len() and piece.byte_at(digits) >= b'0' and piece.byte_at(digits) <= b'9' { digits += 1 }
+        let kept = usize.parse(piece[..digits]) ?? 0
+        let letters = runes_of(parts[i])
+        if letters.len() <= kept {
+            out.push(parts[i].copy())
+            continue
+        }
+        var shown = String()
+        for r in letters[..kept] { shown.push(r) }
+        for r in piece[digits..].runes() {
+            shown.push(r)
+            break
+        }
+        out.push(shown)
+    }
+    return out.join(".")
+}
+
+// `BRIGHT, RED` as a terminal has it.
+fn style_codes(names: String) -> String {
+    var codes: List<String> = []
+    for word in names.replace(",", " ").split(" ") {
+        let name = word.to_lower_root()
+        let is_back = name.starts_with("bg_")
+        let is_bright = name.starts_with("bright_")
+        let bare = if is_back { name[3..].copy() } else if is_bright { name[7..].copy() } else { name.copy() }
+        if let at = COLORS.position(|c| bare == c) {
+            codes.push("{at + (if is_back { 40usize } else if is_bright { 90usize } else { 30usize })}")
+            continue
+        }
+        let code = match name {
+            "normal" => 0,
+            "bright" | "bold" => 1,
+            "dim" => 2,
+            "italic" => 3,
+            "underline" => 4,
+            "blink" => 5,
+            "reverse" => 7,
+            "hidden" => 8,
+            _ => continue,
+        }
+        codes.push("{code}")
+    }
+    return "\u{1b}[{codes.join(";")}m"
+}
+
+fn level_style(level: String, given: String) -> String {
+    for part in given.split(",") {
+        let sides = part.split("=")
+        if sides.len() == 2 and sides[0].trim().to_upper_root() == level { return style_codes(sides[1]) }
+    }
+    return style_codes(match level {
+        "FATAL" | "ERROR" => "bright red",
+        "WARN" => "yellow",
+        "INFO" => "green",
+        "DEBUG" => "cyan",
+        _ => "black",
+    })
+}
+
+fn date_text(vm: mut Vm, millis: i64, how: List<String>) -> String ! Thrown {
+    let wanted = if how.is_empty() or how[0].is_empty() { String("DEFAULT") } else { how[0].copy() }
+    if wanted == "UNIX" { return "{millis.floor_div(1000)}" }
+    if wanted == "UNIX_MILLIS" { return "{millis}" }
+    let known = DATES.find(|d| wanted == d.0)
+    let pattern = vm.new_text(if let k = known { String(k.1) } else { wanted })
+    let formatter = try of_pattern(mut vm, pattern)
+    let zone = if how.len() > 1 and not how[1].is_empty() {
+        let name = vm.new_text(how[1].copy())
+        try zone_named(mut vm, name)
+    } else {
+        try zone_default(mut vm)
+    }
+    let there = try with_zone(mut vm, formatter, zone)
+    let at = instant_millis(mut vm, millis)
+    return try vm.text(try format(mut vm, there, at))
+}
+
+// The exception as `%ex{...}` wants it: all of it, so many lines, or nothing.
+fn thrown_text(vm: mut Vm, event: Ref, how: List<String>) -> String ! Thrown {
+    let e = try event_thrown(vm, event)
+    let wanted = if how.is_empty() { String() } else { how[0].trim().copy() }
+    if e == NULL or wanted == "none" or wanted == "0" { return "" }
+    if wanted == "short.message" {
+        let message = try (vm.hooks.get_message)(mut vm, e)
+        return if message == NULL { String("null") } else { try vm.text(message) }
+    }
+    if wanted == "short.className" { return vm.class_name(try vm.class_of(e)) }
+    let lines = (try stack_text(mut vm, e)).split("\n")
+    let most = if wanted == "short" { 2usize } else { usize.parse(wanted) ?? lines.len() }
+    return "{lines[..most.min(lines.len())].join("\n")}\n"
+}
+
+// The options in braces from `at` on, and where they end. A brace in one has to be closed in it.
+fn options_from(pattern: String, at: usize) -> (List<String>, usize) {
+    var out: List<String> = []
+    var i = at
+    while i < pattern.len() and pattern.byte_at(i) == b'{' {
+        var depth = 0
+        var end = i
+        while end < pattern.len() {
+            if pattern.byte_at(end) == b'{' { depth += 1 }
+            if pattern.byte_at(end) == b'}' { depth -= 1 }
+            if depth == 0 { break }
+            end += 1
+        }
+        if end >= pattern.len() { break }
+        out.push(pattern[i + 1..end].copy())
+        i = end + 1
+    }
+    return (out, i)
+}
+
+fn option(how: List<String>, at: usize) -> String {
+    return if at < how.len() { how[at].copy() } else { "" }
+}
+
+// What the converter `name` shows of a line.
+fn converted(vm: mut Vm, name: str, event: Ref, how: List<String>, plain: bool) -> String ! Thrown {
+    match name {
+        "d" => {
+            let millis = try event_millis(vm, event)
+            return try date_text(mut vm, millis, how)
+        },
+        "c" => {
+            let logger = try event_name(vm, event)
+            return short_name(if logger == NULL { String() } else { try vm.text(logger) }, option(how, 0))
+        },
+        "p" => {
+            let level = try vm.text(try vm.get_r(try event_level(vm, event), 0))
+            var shown = level.copy()
+            // `{length=1}`, `{lowerCase=true}` and a word for a level.
+            for part in option(how, 0).split(",") {
+                let sides = part.split("=")
+                if sides.len() != 2 { continue }
+                let (key, value) = (sides[0].trim(), sides[1].trim())
+                if key == level { shown = value.copy() }
+                if key == "length" { shown = shown[..(usize.parse(value) ?? shown.len()).min(shown.len())].copy() }
+                if key == "lowerCase" and value.to_lower_root() == "true" { shown = shown.to_lower_root() }
+            }
+            return shown
+        },
+        "m" => {
+            let message = try event_message(vm, event)
+            let text = if message == NULL { NULL } else { try (vm.hooks.log4j_shown)(mut vm, message) }
+            return if text == NULL { String("null") } else { try vm.text(text) }
+        },
+        "n" => return "\n",
+        "t" => return try vm.text(try event_thread_name(vm, event)),
+        "T" => return "{try event_thread(vm, event)}",
+        "tp" => return "{try event_priority(vm, event)}",
+        "ex" => return try thrown_text(mut vm, event, how),
+        "x" => return "[]",
+        "X" => return if how.is_empty() { "\{\}" } else { "" },
+        "endOfBatch" => return "false",
+        "N" => return "0",
+        "plain" => return try pattern_text(mut vm, option(how, 0), event, plain),
+        "highlight" | "style" => {
+            let inner = try pattern_text(mut vm, option(how, 0), event, plain)
+            if plain or inner.is_empty() { return inner }
+            let level = try vm.text(try vm.get_r(try event_level(vm, event), 0))
+            let start = if name == "style" { style_codes(option(how, 1)) } else { level_style(level, option(how, 1)) }
+            return "{start}{inner}\u{1b}[m"
+        },
+        "replace" => {
+            let shown = try pattern_text(mut vm, option(how, 0), event, plain)
+            let inner = vm.new_text(shown)
+            let (wanted, other) = (vm.new_text(option(how, 1)), vm.new_text(option(how, 2)))
+            return try vm.text(try replace_all(mut vm, inner, wanted, other))
+        },
+        // What's shown only if everything in it is there.
+        "notEmpty" => {
+            let inner = option(how, 0)
+            return if try has_empty(mut vm, inner, event) { String() } else { try pattern_text(mut vm, inner, event, plain) }
+        },
+        "maxLen" => {
+            let inner = try pattern_text(mut vm, option(how, 0), event, plain)
+            let most = usize.parse(option(how, 1)) ?? inner.len()
+            let short = fitted(inner, Width { most: most, cuts_end: true })
+            return if short.len() < inner.len() and most > 20 { "{short}..." } else { short }
+        },
+        "equals" | "equalsIgnoreCase" => {
+            let inner = try pattern_text(mut vm, option(how, 0), event, plain)
+            let (test, other) = (option(how, 1), option(how, 2))
+            let same = if name == "equals" { inner == test } else { inner.to_lower_root() == test.to_lower_root() }
+            return if same { try pattern_text(mut vm, other, event, plain) } else { inner }
+        },
+        "repeat" => return option(how, 0).repeat(usize.parse(option(how, 1)) ?? 0),
+        _ => return "",
+    }
+}
+
+// Whether a `%` of the pattern shows nothing.
+fn has_empty(vm: mut Vm, pattern: String, event: Ref) -> bool ! Thrown {
+    for p in split_pattern(pattern) {
+        if not p.name.is_empty() and (try converted(mut vm, p.name, event, p.how, true)).is_empty() { return true }
+    }
+    return false
+}
+
+// A piece of a pattern: text, or what's behind a `%`.
+struct Piece {
+    text: String
+    name: str
+    how: List<String>
+    width: Width
+}
+
+fn plain_piece(text: String) -> Piece {
+    return Piece { text: text.copy(), name: "", how: [], width: Width() }
+}
+
+// A text's `\n` and `\t`, which a pattern may have as two characters.
+fn unescaped(text: String) -> String {
+    return if text.contains("\\") { text.replace("\\n", "\n").replace("\\t", "\t").replace("\\r", "\r") } else { text.copy() }
+}
+
+fn split_pattern(given: String) -> List<Piece> {
+    let pattern = unescaped(given)
+    var out: List<Piece> = []
+    var text = String()
+    var i: usize = 0
+    while i < pattern.len() {
+        let next = pattern[i..].find("%") else {
+            text.push_str(pattern[i..])
+            break
+        }
+        text.push_str(pattern[i..i + next])
+        let start = i + next
+        i = start + 1
+        if i < pattern.len() and pattern.byte_at(i) == b'%' {
+            text.push('%')
+            i += 1
+            continue
+        }
+        var w = Width()
+        while i < pattern.len() and (pattern.byte_at(i) == b'-' or pattern.byte_at(i) == b'0') {
+            if pattern.byte_at(i) == b'-' { w.left = true } else { w.zeros = true }
+            i += 1
+        }
+        let (least, after) = number_at(pattern, i)
+        w.least = least ?? 0
+        i = after
+        if i < pattern.len() and pattern.byte_at(i) == b'.' {
+            i += 1
+            if i < pattern.len() and pattern.byte_at(i) == b'-' {
+                w.cuts_end = true
+                i += 1
+            }
+            let (most, end) = number_at(pattern, i)
+            w.most = most ?? WIDE
+            i = end
+        }
+        var end = i
+        while end < pattern.len() and is_letter(pattern.byte_at(end)) { end += 1 }
+        // The longest name there is, as `%msgs` is `%msg` and an `s`.
+        var found: str? = none
+        var stop = end
+        while stop > i and found == none {
+            let word = pattern[i..stop]
+            if let c = CONVERTERS.find(|k| word == k.0) { found = some(c.1) } else if COLORS.any(|c| word == c) { found = some("style") } else { stop -= 1 }
+        }
+        let name = found else {
+            text.push_str(pattern[start..end])
+            i = end
+            continue
+        }
+        if not text.is_empty() { out.push(plain_piece(text)) }
+        text = String()
+        let (options, rest) = options_from(pattern, stop)
+        // `%red{...}` is `%style{...}{red}`.
+        let how = if COLORS.any(|c| pattern[i..stop] == c) { two(option(options, 0), pattern[i..stop].copy()) } else { options }
+        out.push(Piece { text: String(), name: name, how: how, width: w })
+        i = rest
+    }
+    if not text.is_empty() { out.push(plain_piece(text)) }
+    return out
+}
+
+fn number_at(pattern: String, at: usize) -> (usize?, usize) {
+    var end = at
+    while end < pattern.len() and is_digit(pattern.byte_at(end)) { end += 1 }
+    return (usize.parse(pattern[at..end]), end)
+}
+
+/// The line `event` as the pattern has it.
+fn pattern_text(vm: mut Vm, pattern: String, event: Ref, plain: bool) -> String ! Thrown {
+    var out = String()
+    for p in split_pattern(pattern) {
+        if p.name.is_empty() {
+            out.push_str(p.text)
+            continue
+        }
+        out.push_str(fitted(try converted(mut vm, p.name, event, p.how, plain), p.width))
+    }
+    return out
+}
+
+// The layout.
+
+//@ org/apache/logging/log4j/core/layout/AbstractLayout.<init>([B[B)V
+pub fn init_layout(vm: mut Vm, this: Ref, header: Ref, footer: Ref) ! Thrown {
+    try vm.set_r(this, HEADER, header)
+    try vm.set_r(this, FOOTER, footer)
+}
+
+//@ org/apache/logging/log4j/core/layout/AbstractLayout.<init>(Lorg/apache/logging/log4j/core/config/Configuration;[B[B)V
+pub fn init_layout_with(vm: mut Vm, this: Ref, _config: Ref, header: Ref, footer: Ref) ! Thrown {
+    try init_layout(mut vm, this, header, footer)
+}
+
+//@ org/apache/logging/log4j/core/layout/AbstractStringLayout.<init>(Ljava/nio/charset/Charset;)V
+pub fn init_string_layout(vm: mut Vm, this: Ref, charset: Ref) ! Thrown {
+    let usual = default_charset(mut vm)
+    try vm.set_r(this, CHARSET, if charset == NULL { usual } else { charset })
+}
+
+//@ org/apache/logging/log4j/core/layout/AbstractStringLayout.<init>(Ljava/nio/charset/Charset;[B[B)V
+pub fn init_string_layout_with(vm: mut Vm, this: Ref, charset: Ref, header: Ref, footer: Ref) ! Thrown {
+    try init_layout(mut vm, this, header, footer)
+    try init_string_layout(mut vm, this, charset)
+}
+
+//@ org/apache/logging/log4j/core/layout/AbstractLayout.getHeader()[B
+pub fn header_of(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, HEADER)
+}
+
+//@ org/apache/logging/log4j/core/layout/AbstractLayout.getFooter()[B
+pub fn footer_of(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, FOOTER)
+}
+
+//@ org/apache/logging/log4j/core/layout/AbstractStringLayout.getCharset()Ljava/nio/charset/Charset;
+pub fn charset_of_layout(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, CHARSET)
+}
+
+//@ org/apache/logging/log4j/core/layout/AbstractLayout.getContentFormat()Ljava/util/Map;
+pub fn no_format(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return try new_hash_map(mut vm, 16)
+}
+
+//@ org/apache/logging/log4j/core/layout/AbstractStringLayout.getContentType()Ljava/lang/String;
+pub fn content_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.new_text("text/plain")
+}
+
+/// The bytes of what the layout makes of the line, which a plugin's own does itself.
+//@ org/apache/logging/log4j/core/layout/AbstractStringLayout.toByteArray(Lorg/apache/logging/log4j/core/LogEvent;)[B
+pub fn layout_bytes(vm: mut Vm, this: Ref, event: Ref) -> Ref ! Thrown {
+    let made = try (vm.hooks.lay_out)(mut vm, this, event)
+    let charset = try vm.get_r(this, CHARSET)
+    let bytes = try encode(vm, try vm.text(made), charset)
+    return vm.new_with(BYTE_ARRAY, Data.Bytes(signed(bytes)))
+}
+
+fn new_layout(vm: mut Vm, pattern: Ref, charset: Ref, header: Ref, footer: Ref, writes_thrown: i32, is_plain: i32) -> Ref ! Thrown {
+    let o = vm.new_object(PATTERN_LAYOUT)
+    try init_string_layout_with(mut vm, o, charset, NULL, NULL)
+    let usual = vm.new_text(DEFAULT_PATTERN)
+    vm.put_r(o, PATTERN, if pattern == NULL { usual } else { pattern })
+    for (at, given) in [(HEADER, header), (FOOTER, footer)] {
+        if given == NULL { continue }
+        let bytes = try encode(vm, try vm.text(given), vm.peek_r(o, CHARSET))
+        let kept = vm.new_with(BYTE_ARRAY, Data.Bytes(signed(bytes)))
+        vm.put_r(o, at, kept)
+    }
+    vm.put_i(o, WRITES_THROWN, writes_thrown)
+    vm.put_i(o, IS_PLAIN, is_plain)
+    return o
+}
+
+//@ org/apache/logging/log4j/core/layout/PatternLayout.createDefaultLayout()Lorg/apache/logging/log4j/core/layout/PatternLayout;
+pub fn default_layout(vm: mut Vm) -> Ref ! Thrown {
+    return try new_layout(mut vm, NULL, NULL, NULL, NULL, 1, 0)
+}
+
+//@ org/apache/logging/log4j/core/layout/PatternLayout.createDefaultLayout(Lorg/apache/logging/log4j/core/config/Configuration;)Lorg/apache/logging/log4j/core/layout/PatternLayout;
+pub fn default_layout_with(vm: mut Vm, _config: Ref) -> Ref ! Thrown {
+    return try default_layout(mut vm)
+}
+
+//@ org/apache/logging/log4j/core/layout/PatternLayout.createLayout(Ljava/lang/String;Lorg/apache/logging/log4j/core/layout/PatternSelector;Lorg/apache/logging/log4j/core/config/Configuration;Lorg/apache/logging/log4j/core/pattern/RegexReplacement;Ljava/nio/charset/Charset;ZZLjava/lang/String;Ljava/lang/String;)Lorg/apache/logging/log4j/core/layout/PatternLayout;
+pub fn create_layout(vm: mut Vm, pattern: Ref, _selector: Ref, _config: Ref, _replaces: Ref, charset: Ref, writes_thrown: bool, _no_console: bool, header: Ref, footer: Ref) -> Ref ! Thrown {
+    return try new_layout(mut vm, pattern, charset, header, footer, if writes_thrown { 1 } else { 0 }, 0)
+}
+
+/// The line as the pattern has it, with an exception after it that the pattern has no place for.
+//@ org/apache/logging/log4j/core/layout/PatternLayout.toSerializable(Lorg/apache/logging/log4j/core/LogEvent;)Ljava/lang/String;
+//@ org/apache/logging/log4j/core/layout/PatternLayout.toSerializable(Lorg/apache/logging/log4j/core/LogEvent;)Ljava/io/Serializable;
+pub fn layout_text(vm: mut Vm, this: Ref, event: Ref) -> Ref ! Thrown {
+    let pattern = try vm.text(try vm.get_r(this, PATTERN))
+    let is_plain = vm.peek_i(this, IS_PLAIN) != 0
+    var out = try pattern_text(mut vm, pattern, event, is_plain)
+    if vm.peek_i(this, WRITES_THROWN) != 0 and (try event_thrown(vm, event)) != NULL and not split_pattern(pattern).any(|p| p.name == "ex") {
+        if not out.is_empty() and not out.ends_with("\n") { out.push('\n') }
+        out.push_str(try thrown_text(mut vm, event, []))
+    }
+    return vm.new_text(out)
+}
+
+//@ org/apache/logging/log4j/core/layout/PatternLayout.serialize(Lorg/apache/logging/log4j/core/LogEvent;Ljava/lang/StringBuilder;)V
+pub fn serialize(vm: mut Vm, this: Ref, event: Ref, out: Ref) ! Thrown {
+    let made = try layout_text(mut vm, this, event)
+    _ = try (vm.hooks.append_text)(mut vm, out, made)
+}
+
+//@ org/apache/logging/log4j/core/layout/PatternLayout.getConversionPattern()Ljava/lang/String;
+//@ org/apache/logging/log4j/core/layout/PatternLayout.toString()Ljava/lang/String;
+pub fn conversion_pattern(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PATTERN)
+}
+
+//@ org/apache/logging/log4j/core/layout/PatternLayout.getContentFormat()Ljava/util/Map;
+pub fn content_format(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let map = try new_hash_map(mut vm, 16)
+    let pattern = try vm.text(vm.peek_r(this, PATTERN))
+    for (key, value) in [("structured", String("false")), ("formatType", String("conversion")), ("format", pattern)] {
+        let (k, v) = (vm.new_text(String(key)), vm.new_text(value.copy()))
+        _ = try put(mut vm, map, k, v)
+    }
+    return map
+}
+
+// The builder.
+
+//@ org/apache/logging/log4j/core/layout/PatternLayout.newBuilder()Lorg/apache/logging/log4j/core/layout/PatternLayout$Builder;
+pub fn new_builder(vm: mut Vm) -> Ref {
+    let o = vm.new_object(PATTERN_LAYOUT_BUILDER)
+    vm.put_i(o, WRITES_THROWN, 1)
+    return o
+}
+
+fn with(vm: mut Vm, this: Ref, at: usize, to: Ref) -> Ref ! Thrown {
+    try vm.set_r(this, at, to)
+    return this
+}
+
+//@ org/apache/logging/log4j/core/layout/PatternLayout$Builder.withPattern(Ljava/lang/String;)Lorg/apache/logging/log4j/core/layout/PatternLayout$Builder;
+//@ org/apache/logging/log4j/core/layout/PatternLayout$Builder.setPattern(Ljava/lang/String;)Lorg/apache/logging/log4j/core/layout/PatternLayout$Builder;
+pub fn with_pattern(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    return try with(mut vm, this, PATTERN, to)
+}
+
+//@ org/apache/logging/log4j/core/layout/PatternLayout$Builder.withCharset(Ljava/nio/charset/Charset;)Lorg/apache/logging/log4j/core/layout/PatternLayout$Builder;
+//@ org/apache/logging/log4j/core/layout/PatternLayout$Builder.setCharset(Ljava/nio/charset/Charset;)Lorg/apache/logging/log4j/core/layout/PatternLayout$Builder;
+pub fn with_charset(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    return if to == NULL { this } else { try with(mut vm, this, CHARSET, to) }
+}
+
+//@ org/apache/logging/log4j/core/layout/PatternLayout$Builder.withHeader(Ljava/lang/String;)Lorg/apache/logging/log4j/core/layout/PatternLayout$Builder;
+//@ org/apache/logging/log4j/core/layout/PatternLayout$Builder.setHeader(Ljava/lang/String;)Lorg/apache/logging/log4j/core/layout/PatternLayout$Builder;
+pub fn with_header(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    return try with(mut vm, this, HEADER, to)
+}
+
+//@ org/apache/logging/log4j/core/layout/PatternLayout$Builder.withFooter(Ljava/lang/String;)Lorg/apache/logging/log4j/core/layout/PatternLayout$Builder;
+//@ org/apache/logging/log4j/core/layout/PatternLayout$Builder.setFooter(Ljava/lang/String;)Lorg/apache/logging/log4j/core/layout/PatternLayout$Builder;
+pub fn with_footer(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    return try with(mut vm, this, FOOTER, to)
+}
+
+/// The configuration has nothing a pattern here would need.
+//@ org/apache/logging/log4j/core/layout/PatternLayout$Builder.withConfiguration(Lorg/apache/logging/log4j/core/config/Configuration;)Lorg/apache/logging/log4j/core/layout/PatternLayout$Builder;
+//@ org/apache/logging/log4j/core/layout/PatternLayout$Builder.setConfiguration(Lorg/apache/logging/log4j/core/config/Configuration;)Lorg/apache/logging/log4j/core/layout/PatternLayout$Builder;
+pub fn with_configuration(vm: Vm, this: Ref, _to: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return this
+}
+
+//@ org/apache/logging/log4j/core/layout/PatternLayout$Builder.withAlwaysWriteExceptions(Z)Lorg/apache/logging/log4j/core/layout/PatternLayout$Builder;
+//@ org/apache/logging/log4j/core/layout/PatternLayout$Builder.setAlwaysWriteExceptions(Z)Lorg/apache/logging/log4j/core/layout/PatternLayout$Builder;
+pub fn with_exceptions(vm: mut Vm, this: Ref, to: bool) -> Ref ! Thrown {
+    try vm.set_i(this, WRITES_THROWN, if to { 1 } else { 0 })
+    return this
+}
+
+//@ org/apache/logging/log4j/core/layout/PatternLayout$Builder.withDisableAnsi(Z)Lorg/apache/logging/log4j/core/layout/PatternLayout$Builder;
+//@ org/apache/logging/log4j/core/layout/PatternLayout$Builder.setDisableAnsi(Z)Lorg/apache/logging/log4j/core/layout/PatternLayout$Builder;
+pub fn without_colors(vm: mut Vm, this: Ref, to: bool) -> Ref ! Thrown {
+    try vm.set_i(this, IS_PLAIN, if to { 1 } else { 0 })
+    return this
+}
+
+/// The server's log goes to a file or a pipe as often as to a terminal, and Log4j asks whether there's a console.
+//@ org/apache/logging/log4j/core/layout/PatternLayout$Builder.withNoConsoleNoAnsi(Z)Lorg/apache/logging/log4j/core/layout/PatternLayout$Builder;
+//@ org/apache/logging/log4j/core/layout/PatternLayout$Builder.setNoConsoleNoAnsi(Z)Lorg/apache/logging/log4j/core/layout/PatternLayout$Builder;
+pub fn without_colors_off_console(vm: mut Vm, this: Ref, to: bool) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if to { vm.put_i(this, IS_PLAIN, 1) }
+    return this
+}
+
+//@ org/apache/logging/log4j/core/layout/PatternLayout$Builder.build()Lorg/apache/logging/log4j/core/layout/PatternLayout;
+pub fn build(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let pattern = try vm.get_r(this, PATTERN)
+    let (charset, header, footer) = (vm.peek_r(this, CHARSET), vm.peek_r(this, HEADER), vm.peek_r(this, FOOTER))
+    let (writes_thrown, is_plain) = (vm.peek_i(this, WRITES_THROWN), vm.peek_i(this, IS_PLAIN))
+    return try new_layout(mut vm, pattern, charset, header, footer, writes_thrown, is_plain)
+}

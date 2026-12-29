@@ -2,25 +2,35 @@ module jrt.packet_values
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.boxes.{int_value}
-import jrt.classes.{BYTE_ARRAY, INT_ARRAY, MINECRAFT_RELATIVE, POSITION_MOVE_ROTATION}
+import jrt.classes.{BLOCK_HIT_RESULT, BYTE_ARRAY, INT_ARRAY, MINECRAFT_DIRECTION, MINECRAFT_RELATIVE, MINECRAFT_INPUT, POSITION_MOVE_ROTATION}
 import jrt.component.{each}
 import jrt.data.{Data}
+import jrt.enums_bukkit.{constant_at}
+import jrt.minecraft_blocks.{NUMBER, block_ref, state_ref}
 import jrt.minecraft_chat.{component_of}
-import jrt.minecraft_entity_packets.{motion_in, write_motion}
+import jrt.minecraft_chunk_places.{new_chunk_pos}
+import jrt.minecraft_entity_packets.{event_numbered, motion_in, write_motion}
+import jrt.minecraft_hits.{new_border_hit}
+import jrt.minecraft_ids.{id_in, identifier}
 import jrt.minecraft_items.{item_of, next_item, put_item, put_worn}
 import jrt.minecraft_loads.{relatives_in}
+import jrt.minecraft_nbt.{new_tag, tag_in}
 import jrt.minecraft_offers.{read_offers, write_offers}
 import jrt.minecraft_packet_parts.{next_worn, read_values}
 import jrt.minecraft_packets.{Body, Reader}
-import jrt.minecraft_places.{new_vec, vec_of}
-import jrt.minecraft_registries.{menu_numbered, number_in_packets, type_numbered}
+import jrt.minecraft_places.{new_vec, pos_from_long, pos_long, vec_of}
+import jrt.minecraft_registries.{DAMAGE_TYPES, MOB_EFFECTS, block_entity_types, by_id, get_id, holder_at, menu_numbered, number_held, number_in_packets, type_numbered}
 import jrt.minecraft_sounds.{next_sound, put_sound}
 import jrt.minecraft_steps.{next_path, next_point, put_path}
 import jrt.minecraft_syncher.{write_values}
 import jrt.minecraft_text.{text_tag}
 import jrt.minecraft_trades.{untrusted_bytes, without_lengths}
+import jrt.moments.{epoch_milli, instant_millis}
 import jrt.optionals
+import jrt.outside.{Uuid}
+import jrt.players.{uuid_of}
 import jrt.vm.{Vm}
+import jrt.worlds.{new_uuid}
 
 // What the fields of packets hold that's an object of Minecraft's, read out of a packet's bytes and written again.
 // `jrt.packet_fields` has which field is which.
@@ -95,6 +105,101 @@ pub fn next_object(vm: mut Vm, r: mut Reader, how: String) -> Ref? ! Thrown {
             return some(try relatives_in(mut vm, bits))
         },
         "no_steps" => return some(NULL),
+        "identifier" => {
+            let id = r.text()
+            return some(identifier(mut vm, id))
+        },
+        "maybe_identifier" => {
+            if r.byte() == 0 { return some(NULL) }
+            let id = r.text()
+            return some(identifier(mut vm, id))
+        },
+        "chunk_pos" => {
+            let packed = r.long()
+            return some(new_chunk_pos(mut vm, i32.wrap(packed), i32.wrap(packed >> 32)))
+        },
+        "vec3" => return some(next_point(mut vm, mut r)),
+        "maybe_vec3" => {
+            if r.byte() == 0 { return some(optionals.empty(mut vm)) }
+            let at = next_point(mut vm, mut r)
+            return some(try optionals.of(mut vm, at))
+        },
+        "block_state" => {
+            let number = r.varint()
+            return some(state_ref(mut vm, number))
+        },
+        "block" => {
+            let number = r.varint()
+            return some(block_ref(mut vm, number))
+        },
+        "hit" => {
+            let packed = i64.wrap(r.long())
+            let face = r.varint()
+            let (x, y, z) = (r.float(), r.float(), r.float())
+            let (inside, border) = (r.byte() != 0, r.byte() != 0)
+            let block = pos_from_long(mut vm, packed)
+            let (bx, by, bz) = (f64(vm.peek_i(block, 0)), f64(vm.peek_i(block, 1)), f64(vm.peek_i(block, 2)))
+            let at = new_vec(mut vm, bx + f64(x), by + f64(y), bz + f64(z))
+            let way = constant_at(mut vm, MINECRAFT_DIRECTION, face)
+            let made = vm.new_object(BLOCK_HIT_RESULT)
+            new_border_hit(mut vm, made, at, way, block, inside, border)
+            return some(made)
+        },
+        "instant" => {
+            let when = i64.wrap(r.long())
+            return some(instant_millis(mut vm, when))
+        },
+        "texts" => {
+            let n = r.varint()
+            return some(texts(mut vm, mut r, n))
+        },
+        "four_texts" => return some(texts(mut vm, mut r, 4)),
+        "maybe_text" => {
+            if r.byte() == 0 { return some(optionals.empty(mut vm)) }
+            let text = vm.new_text(r.text())
+            return some(try optionals.of(mut vm, text))
+        },
+        "nullable_text" => return some(if r.byte() == 0 { NULL } else { vm.new_text(r.text()) }),
+        "uuids" => {
+            var all: List<Ref> = []
+            for _ in 0..r.varint() {
+                if r.is_over { break }
+                let most = i64.wrap(r.long())
+                all.push(new_uuid(mut vm, Uuid { most: most, least: i64.wrap(r.long()) }))
+            }
+            return some(vm.new_list(all))
+        },
+        "maybe_uuid" => {
+            if r.byte() == 0 { return some(optionals.empty(mut vm)) }
+            let most = i64.wrap(r.long())
+            let id = new_uuid(mut vm, Uuid { most: most, least: i64.wrap(r.long()) })
+            return some(try optionals.of(mut vm, id))
+        },
+        "mob_effect" | "damage_type" => {
+            let number = r.varint()
+            let found = holder_at(mut vm, if how == "mob_effect" { MOB_EFFECTS } else { DAMAGE_TYPES }, number)
+            return if found == NULL { none } else { some(found) }
+        },
+        "block_entity_type" => {
+            let number = r.varint()
+            let all = block_entity_types(mut vm)
+            let found = try by_id(mut vm, all, number)
+            return if found == NULL { none } else { some(found) }
+        },
+        "game_event" => {
+            let number = i32(r.byte())
+            return some(event_numbered(mut vm, number))
+        },
+        "input" => {
+            let made = vm.new_object(MINECRAFT_INPUT)
+            vm.put_i(made, 0, i32(r.byte()))
+            return some(made)
+        },
+        "nbt" => {
+            let tag = r.tag()
+            return some(try new_tag(mut vm, tag))
+        },
+        "rest" => return some(rest(mut vm, mut r)),
         "component" => {
             let tag = r.tag()
             return some(component_of(mut vm, tag))
@@ -131,9 +236,24 @@ pub fn next_object(vm: mut Vm, r: mut Reader, how: String) -> Ref? ! Thrown {
     }
 }
 
+fn texts(vm: mut Vm, r: mut Reader, n: i32) -> Ref {
+    var all: List<Ref> = []
+    for _ in 0..n {
+        if r.is_over { break }
+        all.push(vm.new_text(r.text()))
+    }
+    return vm.new_list(all)
+}
+
 /// Whether what a field of `how` holds can be changed without setting the field: a stack, or a list.
 pub fn can_change(how: String) -> bool {
-    return ["item", "items", "sized_item", "worn", "data", "offers", "int_list", "ints"].any(|one| how == one)
+    return ["item", "items", "sized_item", "worn", "data", "offers", "int_list", "ints", "texts", "four_texts", "uuids", "nbt"].any(|one| how == one)
+}
+
+fn put_id(vm: Vm, out: mut Body, id: Ref) ! Thrown {
+    let its = try uuid_of(vm, id)
+    out.long(u64.wrap(its.most))
+    out.long(u64.wrap(its.least))
 }
 
 /// Writes an object as `how` says. False for what isn't one of these, or can't be written.
@@ -185,6 +305,79 @@ pub fn put_object(vm: mut Vm, out: mut Body, how: String, value: Ref) -> bool ! 
             out.int(bits)
         },
         "no_steps" => {},
+        "identifier" => out.text(try id_in(vm, value)),
+        "maybe_identifier" => {
+            out.boolean(value != NULL)
+            if value != NULL { out.text(try id_in(vm, value)) }
+        },
+        "chunk_pos" => {
+            let (x, z) = (try vm.get_i(value, 0), vm.peek_i(value, 1))
+            out.long(u64(u32.wrap(x)) | u64(u32.wrap(z)) << 32)
+        },
+        "vec3" => {
+            let (x, y, z) = try vec_of(vm, value)
+            for v in [x, y, z] { out.double(v) }
+        },
+        "maybe_vec3" => {
+            let is_none = try optionals.is_empty(vm, value)
+            out.boolean(not is_none)
+            if not is_none {
+                let (x, y, z) = try vec_of(vm, try optionals.get(mut vm, value))
+                for v in [x, y, z] { out.double(v) }
+            }
+        },
+        "block_state" | "block" => out.varint(try vm.get_i(value, NUMBER)),
+        "hit" => {
+            let block = try vm.get_r(value, 2)
+            let (x, y, z) = try vec_of(vm, try vm.get_r(value, 0))
+            out.long(u64.wrap(try pos_long(vm, block)))
+            out.varint(try vm.get_i(vm.peek_r(value, 1), 0))
+            out.float(f32.nearest(x - f64(vm.peek_i(block, 0))))
+            out.float(f32.nearest(y - f64(vm.peek_i(block, 1))))
+            out.float(f32.nearest(z - f64(vm.peek_i(block, 2))))
+            out.boolean(vm.peek_i(value, 1) != 0)
+            out.boolean(false)
+        },
+        "instant" => out.long(u64.wrap(try epoch_milli(mut vm, value))),
+        "texts" | "four_texts" => {
+            try vm.not_null(value)
+            let all = try each(mut vm, value)
+            if how == "texts" { out.varint(i32.wrap(all.len())) } else if all.len() != 4 { return false }
+            for one in all { out.text(try vm.text(one)) }
+        },
+        "maybe_text" => {
+            let is_none = try optionals.is_empty(vm, value)
+            out.boolean(not is_none)
+            if not is_none {
+                let text = try optionals.get(mut vm, value)
+                out.text(try vm.text(text))
+            }
+        },
+        "nullable_text" => {
+            out.boolean(value != NULL)
+            if value != NULL { out.text(try vm.text(value)) }
+        },
+        "uuids" => {
+            try vm.not_null(value)
+            let all = try each(mut vm, value)
+            out.varint(i32.wrap(all.len()))
+            for one in all { try put_id(vm, mut out, one) }
+        },
+        "maybe_uuid" => {
+            let is_none = try optionals.is_empty(vm, value)
+            out.boolean(not is_none)
+            if not is_none {
+                let id = try optionals.get(mut vm, value)
+                try put_id(vm, mut out, id)
+            }
+        },
+        "mob_effect" | "damage_type" => out.varint(try number_held(mut vm, if how == "mob_effect" { MOB_EFFECTS } else { DAMAGE_TYPES }, value)),
+        "input" | "game_event" => out.byte(try vm.get_i(value, 0)),
+        "block_entity_type" => {
+            let all = block_entity_types(mut vm)
+            out.varint(try get_id(mut vm, all, value))
+        },
+        "nbt" => out.tag(try tag_in(vm, value)),
         "component" => out.tag(try text_tag(vm, value)),
         "maybe_component" => {
             let is_none = try optionals.is_empty(vm, value)
