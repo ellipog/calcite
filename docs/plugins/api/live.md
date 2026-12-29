@@ -1301,7 +1301,7 @@ Returns 0 on success.
 
 ## live_container
 
-The container of the block at a position, such as a chest, with both halves of a double one, or another plugin's block whose definition has `container` and `container_shared`, which that plugin's live instance answers for as it does a hopper. Gives the number of slots, or `not_found` where there's none, for a container of the plugin's own, and for another plugin's while this one answers such a call itself. This and the other calls for containers give `budget_exceeded` where the tick's time for other plugins was used up, so the other one wasn't asked, and `service_failed` where it was asked and failed. Reaching another plugin's containers is from plugin API 1.64; a caller that supports older servers should check first that `abi_version()` is at least `0x10040` (1.64).
+The container of the block at a position, such as a chest, with both halves of a double one, or another plugin's block whose definition has `container` and `container_shared`, which that plugin's live instance answers for as it does a hopper. Gives the number of slots, or `not_found` where there's none, for a container of the plugin's own, and for another plugin's while this one answers such a call itself. This and the other calls for containers give `budget_exceeded` where the tick's time for other plugins was used up, so the other one wasn't asked, and `service_failed` where it was asked and failed. A plugin whose `api_version` is below 1.99 gets `not_found` for both. Reaching another plugin's containers is from plugin API 1.64; a caller that supports older servers should check first that `abi_version()` is at least `0x10040` (1.64).
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

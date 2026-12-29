@@ -32,8 +32,8 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 98u
-#define CALCITE_V1_ABI_VERSION 0x10062u
+#define CALCITE_V1_ABI_MINOR 99u
+#define CALCITE_V1_ABI_VERSION 0x10063u
 #define CALCITE_V1_FN_COUNT 484u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
@@ -4220,9 +4220,10 @@ CALCITE_V1_IMPORT("live_menu_close") int32_t calcite_v1_live_menu_close(uint64_t
  * `not_found` where there's none, for a container of the plugin's own, and for another plugin's
  * while this one answers such a call itself. This and the other calls for containers give
  * `budget_exceeded` where the tick's time for other plugins was used up, so the other one wasn't
- * asked, and `service_failed` where it was asked and failed. Reaching another plugin's containers
- * is from plugin API 1.64; a caller that supports older servers should check first that
- * `abi_version()` is at least `0x10040` (1.64). (ID 364)
+ * asked, and `service_failed` where it was asked and failed. A plugin whose `api_version` is below
+ * 1.99 gets `not_found` for both. Reaching another plugin's containers is from plugin API 1.64; a
+ * caller that supports older servers should check first that `abi_version()` is at least `0x10040`
+ * (1.64). (ID 364)
  */
 CALCITE_V1_IMPORT("live_container") int32_t calcite_v1_live_container(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
 /* What's in a container's slots. (ID 365) */
