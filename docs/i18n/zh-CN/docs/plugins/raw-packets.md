@@ -116,6 +116,8 @@ protocol = [779]
 
 要选择虚拟主机，请锁定对应的协议版本，并在拥有 `raw_packets` 权限的握手拦截回调中使用 `calcite.handshake`。`server_hostname(ctx)` 读取查询字符串或首个标记之前的主机名。`set_server_hostname(ctx, name)` 只修改该名称，保留查询字符串、标记、协议、端口和连接意图。客户端地址、身份和会话均保持不变。观察者不能更改主机名。
 
+`server_hostname` 返回客户端所连接的地址。如果域名有 SRV 记录，该地址就是记录的目标，而玩家输入的名称是 `connection_info` 中的 `typed_host`。修改主机名不会改变 `typed_host`。名称的大小写和末尾的点保持客户端发送时的样子，比较时请忽略这两者。`set_server_hostname` 以该调用收到的握手为基础，并会取代同一调用中较早的 `handshake_replace`。
+
 名称不能为空，只能包含 Unicode 字母、数字以及 `.`、`-` 或 `_`。整个字段连同原有后缀最多可占 1024 个 UTF-16 代码单元。新名称无效时返回 `bad_argument`，握手格式有误时返回 `bad_layout`。
 
 | 调用 | 作用 | 失败情况 |

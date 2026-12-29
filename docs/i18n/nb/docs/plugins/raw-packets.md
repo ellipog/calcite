@@ -114,7 +114,9 @@ Kroker for klientpakker bruker pluginens klientbudsjett som alle andre nettverks
 
 Hvis en plugin fanger opp håndtrykk, kjører Calcite krokene for høyst 16 håndtrykk per spill-tick til sammen for alle tilkoblinger. Når grensen er nådd, venter resten av håndtrykkene og de påfølgende pakkene. I senere tick behandles ventende håndtrykk i rekkefølgen tilkoblingene ble godtatt. Uten kroker for håndtrykk gjelder ikke grensen.
 
-For virtuelle verter kan du bruke `calcite.handshake` når du fanger opp håndtrykket med `raw_packets` og har låst programtillegget til riktig protokollversjon. `server_hostname(ctx)` leser navnet før spørringen eller den første markøren. `set_server_hostname(ctx, name)` endrer bare dette navnet og bevarer spørringen, markørene, protokollen, porten og formålet med tilkoblingen. Klientens adresse, identitet og økt forblir uendret. Observatører kan ikke endre navnet.
+For virtuelle verter kan du bruke `calcite.handshake` når du fanger opp håndtrykket med `raw_packets` og har låst pluginen til riktig protokollversjon. `server_hostname(ctx)` leser navnet før spørringen eller den første markøren. `set_server_hostname(ctx, name)` endrer bare dette navnet og bevarer spørringen, markørene, protokollen, porten og formålet med tilkoblingen. Klientens adresse, identitet og økt forblir uendret. Observatører kan ikke endre navnet.
+
+`server_hostname` gir adressen klienten koblet til. Har domenet en SRV-oppføring, er det målet for oppføringen, og `typed_host` fra `connection_info` er navnet spilleren skrev inn. `typed_host` endres ikke når du endrer navnet. Store og små bokstaver og et punktum på slutten er slik klienten sendte dem, så se bort fra begge når du sammenligner. `set_server_hostname` går ut fra håndtrykket slik kallet mottok det, og erstatter en tidligere `handshake_replace` i samme kall.
 
 Navnet må ha minst ett tegn og kan bare inneholde Unicode-bokstaver og -tall, `.`, `-` eller `_`. Hele feltet, med det eksisterende suffikset, kan være på høyst 1024 UTF-16-kodeenheter. Et ugyldig nytt navn gir `bad_argument` og et feilformatert håndtrykk gir `bad_layout`.
 

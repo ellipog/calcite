@@ -116,6 +116,8 @@ Se um plugin intercepta handshakes, o Calcite executa a cadeia de interceptaçõ
 
 Para escolher um host virtual, use `calcite.handshake` ao interceptar o handshake com `raw_packets` e com a versão de protocolo correspondente fixada. `server_hostname(ctx)` lê o nome antes da consulta ou do primeiro marcador. `set_server_hostname(ctx, name)` altera apenas esse nome e preserva a consulta, os marcadores, o protocolo, a porta e a intenção. O endereço, a identidade e a sessão do cliente permanecem iguais. Observadores não podem mudar o nome.
 
+`server_hostname` dá o endereço ao qual o cliente se conectou. Se o domínio tiver um registro SRV, esse é o destino do registro, e `typed_host` de `connection_info` é o nome que o jogador digitou. Mudar o nome não muda `typed_host`. Os nomes mantêm as maiúsculas e o ponto final que o cliente enviou, então ignore ambos ao compará-los. `set_server_hostname` parte do handshake como a chamada o recebeu e substitui um `handshake_replace` anterior na mesma chamada.
+
 Use um nome não vazio que contenha apenas letras e números Unicode, `.`, `-` ou `_`. O campo inteiro, incluindo o sufixo existente, deve ter no máximo 1024 unidades de código UTF-16. Um novo nome inválido retorna `bad_argument` e um handshake malformado retorna `bad_layout`.
 
 | Chamada | Faz | Falha com |

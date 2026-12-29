@@ -116,6 +116,8 @@ Fängt ein Plugin Handshakes ab, verarbeitet Calcite über alle Verbindungen hin
 
 Für virtuelle Hosts kannst du beim Abfangen des Handshakes `calcite.handshake` mit `raw_packets` und der passenden festgelegten Protokollversion verwenden. `server_hostname(ctx)` liest den Namen vor der Abfrage oder der ersten Markierung. `set_server_hostname(ctx, name)` ändert nur diesen Namen. Abfrage, Markierungen, Protokoll, Port und Verbindungsabsicht bleiben ebenso unverändert wie die Adresse der Gegenstelle, Identität und Sitzung. Beobachter können den Namen nicht ändern.
 
+`server_hostname` liefert die Adresse, mit der sich der Client verbunden hat. Hat die Domain einen SRV-Eintrag, ist das dessen Ziel, und `typed_host` aus `connection_info` ist der Name, den der Spieler eingegeben hat. Eine Änderung des Namens ändert `typed_host` nicht. Groß- und Kleinschreibung und ein Punkt am Ende bleiben so, wie der Client sie gesendet hat. Ignoriere beides beim Vergleichen. `set_server_hostname` geht vom Handshake aus, wie ihn der Aufruf erhalten hat, und ersetzt ein früheres `handshake_replace` im selben Aufruf.
+
 Der Name darf nicht leer sein und nur Unicode-Buchstaben und -Zahlen sowie `.`, `-` oder `_` enthalten. Das gesamte Feld einschließlich des vorhandenen Suffixes darf höchstens 1024 UTF-16-Codeeinheiten umfassen. Ein ungültiger Ersatz ergibt `bad_argument` und ein fehlerhafter Handshake `bad_layout`.
 
 | Aufruf | Wirkung | Mögliche Fehler |

@@ -116,7 +116,9 @@ Jeśli wtyczka przechwytuje pakiety uzgadniania połączenia, Calcite uruchamia 
 
 Aby wybrać wirtualny host, użyj `calcite.handshake` podczas przechwytywania pakietu uzgadniania połączenia z uprawnieniem `raw_packets` i ustaloną odpowiednią wersją protokołu. `server_hostname(ctx)` odczytuje nazwę przed zapytaniem lub pierwszym znacznikiem. `set_server_hostname(ctx, name)` zmienia tylko tę nazwę, zachowując zapytanie, znaczniki, protokół, port i cel połączenia. Adres klienta, jego tożsamość i sesja pozostają bez zmian. Obserwatorzy nie mogą zmieniać nazwy.
 
-Nazwa nie może być pusta i może zawierać tylko litery i liczby Unicode oraz `.`, `-` lub `_`. Całe pole wraz z istniejącym przyrostkiem może mieć najwyżej 1024 jednostki kodowe UTF-16. Nieprawidłowa nowa nazwa powoduje zwrócenie `bad_argument`, a błędny format pakietu uzgadniania połączenia — `bad_layout`.
+`server_hostname` zwraca adres, z którym połączył się klient. Jeśli domena ma rekord SRV, jest to cel tego rekordu, a nazwę wpisaną przez gracza podaje `typed_host` z `connection_info`. Zmiana nazwy nie zmienia `typed_host`. Wielkość liter i kropka na końcu są takie, jakie wysłał klient, więc pomijaj obie przy porównywaniu. `set_server_hostname` wychodzi od pakietu uzgadniania w postaci, w jakiej otrzymało go wywołanie, i zastępuje wcześniejsze `handshake_replace` z tego samego wywołania.
+
+Nazwa nie może być pusta i może zawierać tylko litery i liczby Unicode oraz `.`, `-` lub `_`. Całe pole wraz z istniejącym przyrostkiem może mieć najwyżej 1024 jednostki kodowe UTF-16. Nieprawidłowa nowa nazwa powoduje zwrócenie `bad_argument`, a błędny format pakietu uzgadniania połączenia zwraca `bad_layout`.
 
 | Wywołanie | Działanie | Możliwe błędy |
 | --- | --- | --- |
