@@ -83,12 +83,12 @@ Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når
 | `conflict` | -12 | Namnet, id:t eller den exklusiva leverantörens mål är redan upptaget av en annan plugin. |
 | `bad_utf8` | -13 | Ett strängargument är inte giltig UTF-8. |
 | `bad_layout` | -14 | En bulkbuffert längd stämmer inte med dess layout, eller NBT-bytes går inte att avkoda. |
-| `budget_exceeded` | -15 | Pluginen överskred sin budget för tick eller världsgenerering, och värden stoppade anropet. |
+| `budget_exceeded` | -15 | Pluginen överskred sin budget för tick eller världsgenerering, och värden stoppade anropet. Ett anrop för en annan plugins behållare eller lager ger det också när tiden i ticken för det är slut: den andra pluginen tillfrågades inte, och anroparen fortsätter. |
 | `protocol_mismatch` | -16 | Ett protokollåst anrop matchar inte protokollversionen som den här servern talar, eller pluginens deklarerade `protocol`-intervall. |
 | `io_error` | -17 | En asynkron åtgärd misslyckades utanför pluginen: nätverket, disken eller databasen. |
 | `pending` | -18 | En asynkron åtgärd har inte slutförts ännu. |
 | `internal` | -19 | Värden misslyckades på ett sätt som pluginen inte kan åtgärda. Värden loggar detaljerna. |
-| `service_failed` | -20 | Tjänsten som ett `service_call` nådde, eller leverantören som `provider_call_next` nådde, fick panik, kraschade, överskred sin egen budget eller svarade med mer än 1 MiB. Inget den gjorde står kvar. |
+| `service_failed` | -20 | Tjänsten som ett `service_call` nådde, eller leverantören som `provider_call_next` nådde, fick panik, kraschade, överskred sin egen budget eller svarade med mer än 1 MiB. Inget den gjorde står kvar. Även när pluginen vars behållare eller lager det frågades efter misslyckades. Den kan ha ändrat något först. |
 
 ## Omfång {#scopes}
 

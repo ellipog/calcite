@@ -83,12 +83,12 @@ A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a ta
 | `conflict` | -12 | Outro plugin já ocupa o nome, o ID ou o alvo do provedor exclusivo. |
 | `bad_utf8` | -13 | Um argumento de string não é UTF-8 válido. |
 | `bad_layout` | -14 | O comprimento do buffer em lote não corresponde ao layout ou não é possível decodificar os bytes NBT. |
-| `budget_exceeded` | -15 | O plugin excedeu seu orçamento de tick ou de geração de mundo, e o host interrompeu a invocação. |
+| `budget_exceeded` | -15 | O plugin excedeu seu orçamento de tick ou de geração de mundo, e o host interrompeu a invocação. Uma chamada para o contêiner ou o armazenamento de outro plugin também dá isso quando o tempo do tick para isso acabou: o outro plugin não foi consultado, e quem chama continua. |
 | `protocol_mismatch` | -16 | Uma chamada vinculada ao protocolo não corresponde à versão do servidor ou ao intervalo de `protocol` declarado pelo plugin. |
 | `io_error` | -17 | Uma operação assíncrona falhou fora do plugin: na rede, no disco ou no banco de dados. |
 | `pending` | -18 | Uma operação assíncrona ainda não terminou. |
 | `internal` | -19 | O host falhou de uma forma que o plugin não pode corrigir. O host registra os detalhes. |
-| `service_failed` | -20 | O serviço alcançado por `service_call` ou o provedor alcançado por `provider_call_next` entrou em pânico, causou um trap, excedeu o próprio orçamento ou respondeu com mais de 1 MiB. Nada do que fez tem efeito. |
+| `service_failed` | -20 | O serviço alcançado por `service_call` ou o provedor alcançado por `provider_call_next` entrou em pânico, causou um trap, excedeu o próprio orçamento ou respondeu com mais de 1 MiB. Nada do que fez tem efeito. Também quando falhou o plugin cujo contêiner ou armazenamento foi consultado, que pode ter alterado algo antes. |
 
 ## Escopos {#scopes}
 

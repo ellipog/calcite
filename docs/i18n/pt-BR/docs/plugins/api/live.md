@@ -1301,7 +1301,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## live_container
 
-O contêiner do bloco de uma posição, como um baú, com as duas metades se for duplo. Dá `not_found` se não há nenhum. Também vale para um bloco de outro plugin cuja definição tem `container` e `container_shared`: a instância desse plugin responde, como responde a um funil. Dá o número de slots. Dá `not_found` para um contêiner do próprio plugin e para o de outro enquanto este plugin responde a uma chamada dessas. Alcançar contêineres de outro plugin está disponível a partir da API de plugin 1.64; quem chama e oferece suporte a servidores mais antigos deve verificar antes se `abi_version()` é pelo menos `0x10040` (1.64).
+O contêiner do bloco de uma posição, como um baú, com as duas metades se for duplo. Dá `not_found` se não há nenhum. Também vale para um bloco de outro plugin cuja definição tem `container` e `container_shared`: a instância desse plugin responde, como responde a um funil. Dá o número de slots. Dá `not_found` para um contêiner do próprio plugin e para o de outro enquanto este plugin responde a uma chamada dessas. Alcançar contêineres de outro plugin está disponível a partir da API de plugin 1.64; quem chama e oferece suporte a servidores mais antigos deve verificar antes se `abi_version()` é pelo menos `0x10040` (1.64). Esta e as outras chamadas para contêineres dão `budget_exceeded` quando o tempo do tick para outros plugins acabou, então o outro não foi consultado, e `service_failed` quando ele foi consultado e falhou.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ Resultado: `bytes`. Para cada slot com uma pilha, seu número e o tamanho da pil
 
 ## live_container_set
 
-Define um slot de um contêiner e avisa o que o observa. `conflict` se outro plugin o protege, ou protege qualquer uma das metades de um baú duplo. Também dá `not_found` quando o plugin dono do contêiner não conseguiu receber a pilha, embora possa tê-la guardado antes de falhar.
+Define um slot de um contêiner e avisa o que o observa. `conflict` se outro plugin o protege, ou protege qualquer uma das metades de um baú duplo. Dá `service_failed` quando o plugin dono do contêiner não conseguiu receber a pilha, embora possa tê-la guardado antes de falhar.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2409,7 +2409,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## live_storage_read
 
-Lê por um lado o armazenamento de recursos de outros plugins em uma posição, como a Transfer API do Fabric lê um `Storage<T>`. Só é possível acessar um bloco cuja definição tenha `storage: 1b`, e a instância dele responde `storage_read`. Dá `not_found` quando não há armazenamento desse tipo ali, a instância do bloco não responde, o armazenamento de um terceiro plugin seria acessado, os IDs dos recursos não são conhecidos ou o tempo do tick para armazenamentos de outros plugins acabou. O armazenamento do próprio plugin e os blocos vanilla também dão `not_found`. Existe a partir da API de plugins 1.69; quem dá suporte a servidores mais antigos deve verificar antes se `abi_version()` é pelo menos `0x10045`.
+Lê por um lado o armazenamento de recursos de outros plugins em uma posição, como a Transfer API do Fabric lê um `Storage<T>`. Só é possível acessar um bloco cuja definição tenha `storage: 1b`, e a instância dele responde `storage_read`. Dá `not_found` quando não há armazenamento desse tipo ali ou o armazenamento de um terceiro plugin seria acessado, `budget_exceeded` quando o tempo do tick para outros plugins acabou, então a instância do bloco não foi consultada, e `service_failed` quando ela foi consultada e falhou ou respondeu algo impossível. O armazenamento do próprio plugin e os blocos vanilla também dão `not_found`. Existe a partir da API de plugins 1.69; quem dá suporte a servidores mais antigos deve verificar antes se `abi_version()` é pelo menos `0x10045`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2432,7 +2432,7 @@ Resultado: `bytes`. Cada visão que o lado alcança, em ordem: seu tamanho como 
 
 ## live_storage_move
 
-Coloca um recurso no armazenamento de outros plugins em uma posição, ou o retira dele, como `Storage.insert` e `Storage.extract` da Transfer API do Fabric. Só é possível acessar um bloco cuja definição tenha `storage: 1b`, e a instância dele responde `storage_move`. Só o mesmo recurso com os mesmos componentes é movido. Com `simulate` verdadeiro nada muda e a resposta é apenas quanto seria movido. Dá `bad_argument` para uma quantidade negativa, um lado acima de 6, um tipo ou recurso desconhecido, uma variante malformada ou uma variante vazia para um item ou fluido; `conflict` quando um movimento real é pedido e outro plugin protege o bloco; e `not_found` quando não há esse armazenamento, a instância do bloco falha, o armazenamento de um terceiro plugin seria acessado ou o tempo do tick acabou. Um dono pode mover o recurso e falhar depois; não há transação para desfazer isso. O armazenamento do próprio plugin e os blocos vanilla dão `not_found`. Existe a partir da API de plugins 1.69; quem dá suporte a servidores mais antigos deve verificar antes se `abi_version()` é pelo menos `0x10045`.
+Coloca um recurso no armazenamento de outros plugins em uma posição, ou o retira dele, como `Storage.insert` e `Storage.extract` da Transfer API do Fabric. Só é possível acessar um bloco cuja definição tenha `storage: 1b`, e a instância dele responde `storage_move`. Só o mesmo recurso com os mesmos componentes é movido. Com `simulate` verdadeiro nada muda e a resposta é apenas quanto seria movido. Dá `bad_argument` para uma quantidade negativa, um lado acima de 6, um tipo ou recurso desconhecido, uma variante malformada ou uma variante vazia para um item ou fluido; `conflict` quando um movimento real é pedido e outro plugin protege o bloco; `not_found` quando não há esse armazenamento ou o armazenamento de um terceiro plugin seria acessado; `budget_exceeded` quando o tempo do tick para outros plugins acabou, então nada foi movido; e `service_failed` quando a instância do bloco foi consultada e falhou: ela pode ter movido o recurso antes, e não há transação para desfazer isso. Depois de uma chamada que retirou algo, as duas seguintes que colocam algo não são recusadas pelo tempo do tick, para que ele possa ir para outro lugar ou voltar. O armazenamento do próprio plugin e os blocos vanilla dão `not_found`. Existe a partir da API de plugins 1.69; quem dá suporte a servidores mais antigos deve verificar antes se `abi_version()` é pelo menos `0x10045`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

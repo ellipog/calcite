@@ -83,12 +83,12 @@ Die stabile, flache ABI zwischen Calcite und seinen Plugins. Native Plugins grei
 | `conflict` | -12 | Ein anderes Plugin belegt bereits den Namen, die ID oder das Ziel des exklusiven Providers. |
 | `bad_utf8` | -13 | Ein String-Argument enthält kein gültiges UTF-8. |
 | `bad_layout` | -14 | Die Länge eines Sammelpuffers passt nicht zum Layout oder die NBT-Bytes lassen sich nicht dekodieren. |
-| `budget_exceeded` | -15 | Das Plugin hat sein Budget für den Tick oder die Weltgenerierung überschritten. Der Host hat den Aufruf gestoppt. |
+| `budget_exceeded` | -15 | Das Plugin hat sein Budget für den Tick oder die Weltgenerierung überschritten. Der Host hat den Aufruf gestoppt. Auch ein Aufruf für den Container oder Speicher eines anderen Plugins ergibt das, wenn die Zeit im Tick dafür aufgebraucht ist: Das andere Plugin wurde nicht gefragt, und der Aufrufer läuft weiter. |
 | `protocol_mismatch` | -16 | Ein protokollgebundener Aufruf passt nicht zur Protokollversion des Servers oder zum vom Plugin angegebenen `protocol`-Bereich. |
 | `io_error` | -17 | Ein asynchroner Vorgang ist außerhalb des Plugins fehlgeschlagen, etwa im Netzwerk, auf dem Datenträger oder in der Datenbank. |
 | `pending` | -18 | Ein asynchroner Vorgang ist noch nicht abgeschlossen. |
 | `internal` | -19 | Beim Host ist ein Fehler aufgetreten, den das Plugin nicht beheben kann. Der Host protokolliert die Details. |
-| `service_failed` | -20 | Der über `service_call` erreichte Dienst oder der über `provider_call_next` erreichte Provider hat eine Panic oder einen Trap ausgelöst, das eigene Budget überschritten oder mehr als 1 MiB zurückgegeben. Alle Änderungen werden verworfen. |
+| `service_failed` | -20 | Der über `service_call` erreichte Dienst oder der über `provider_call_next` erreichte Provider hat eine Panic oder einen Trap ausgelöst, das eigene Budget überschritten oder mehr als 1 MiB zurückgegeben. Alle Änderungen werden verworfen. Ebenso, wenn das Plugin scheiterte, nach dessen Container oder Speicher gefragt wurde. Es kann vorher etwas geändert haben. |
 
 ## Gültigkeitsbereiche {#scopes}
 

@@ -424,25 +424,21 @@ Las instancias de otros plugins también acceden al bloque con las funciones `li
 
 Para que la instancia de otro plugin acceda al almacenamiento de recursos del plugin, la definición del bloque tiene `storage: 1b` y la instancia responde dos llamadas, `storage_read` y `storage_move`, tal como la Transfer API de Fabric lee un `Storage<T>` e inserta o extrae. El tipo es un `StorageKind`: objeto, fluido o energía. Una variante está vacía si no hay recurso, y siempre para la energía; en los demás casos es el ID en tiempo de ejecución del recurso como `u32` little-endian seguido, si tiene componentes, de un compuesto NBT binario sin nombre. Una vista es la longitud de su variante como `u32` little-endian, la variante, y su cantidad y capacidad como `i64` little-endian. Las cantidades son unidades de objetos, droplets de fluido (81000 por cubo) o unidades de energía. `storage_read` no responde nada si el bloque no tiene almacenamiento de ese tipo en ese lado; si lo tiene, responde el byte 1 y cada vista a la que llega el lado, precedida de su longitud como `u32` little-endian. `storage_move` recibe el tipo, la cantidad máxima, `take`, `simulate` y la variante, y responde la cantidad movida, o la que se movería, como `i64` little-endian; con `simulate` no cambia nada. Un bloque sin `storage` da `not_found` y no se le pregunta. Compara los componentes como NBT y no byte a byte, porque sus claves pueden venir en cualquier orden. Sin componentes no hay compuesto, y uno vacío no es válido.
 
-Las instancias de otros plugins acceden al almacenamiento con `live_storage_read` y `live_storage_move`, con 6 como lado cuando no indican ninguno y con un `StorageKind`. Un movimiento real (`simulate` falso) en un bloque protegido da `conflict` antes de preguntar al propietario; las lecturas y simulaciones no. Mientras responde, la instancia no puede mirar en el almacenamiento de un tercer plugin: eso da `not_found`, igual que un almacenamiento del propio plugin. `not_found` también puede significar que se agotó el tiempo del tick para almacenamientos de otros plugins, así que inténtalo de nuevo en un tick posterior. Los propietarios deben comprobar primero y escribir al final: quien llama no puede tomar un `not_found` de `live_storage_move` como prueba de que no se movió nada, porque un propietario puede moverlo y fallar después, y no hay transacción que lo deshaga. Se puede acceder al almacenamiento de otro plugin desde la API de plugins 1.69; quien admita servidores más antiguos debe comprobar antes que `abi_version()` sea al menos `0x10045` (1.69).
+Las instancias de otros plugins acceden al almacenamiento con `live_storage_read` y `live_storage_move`, con 6 como lado cuando no indican ninguno y con un `StorageKind`. Un movimiento real (`simulate` falso) en un bloque protegido da `conflict` antes de preguntar al propietario; las lecturas y simulaciones no. Mientras responde, la instancia no puede mirar en el almacenamiento de un tercer plugin: eso da `not_found`, igual que un almacenamiento del propio plugin. `budget_exceeded` significa que se agotó el tiempo del tick para otros plugins y no se preguntó al propietario, así que inténtalo de nuevo en un tick posterior. `service_failed` significa que se le preguntó y falló. Los propietarios deben comprobar primero y escribir al final: tras un `service_failed` de un movimiento real con `live_storage_move`, el recurso puede haberse movido igualmente, y no hay transacción que lo deshaga. Se puede acceder al almacenamiento de otro plugin desde la API de plugins 1.69; quien admita servidores más antiguos debe comprobar antes que `abi_version()` sea al menos `0x10045` (1.69).
 
-Un plugin que accede al almacenamiento de otro puede usar `calcite.transfer` en lugar de los bytes. `ItemStorage`, `FluidStorage` y `EnergyStorage` indican un bloque y un lado, y `views`, `insert` y `extract` trabajan con valores con tipo. Compara las variantes con `same`, ya que sus componentes llegan en cualquier orden. Para mover un fluido de un tanque a otro, simula primero ambos extremos:
+Un plugin que accede al almacenamiento de otro puede usar `calcite.transfer` en lugar de los bytes. `ItemStorage`, `FluidStorage` y `EnergyStorage` indican un bloque y un lado, y `views`, `insert` y `extract` trabajan con valores con tipo. Compara las variantes con `same`, ya que sus componentes llegan en cualquier orden. Para mover algo de un almacenamiento a otro, `move_to` lo prueba primero en ambos extremos y devuelve lo que el otro no acepta:
 
 ```calx
 import calcite.{AbiError, LiveCtx}
 import calcite.transfer.{FluidStorage, FluidVariant}
 
 fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVariant, most: i64) -> i64 ! AbiError {
-    let ready = try tank.extract(ctx, fluid, most, true)
-    let fits = try into.insert(ctx, fluid, ready, true)
-    if fits == 0 { return 0 }
-    if try into.guarded(ctx) { return 0 }
-    let taken = try tank.extract(ctx, fluid, fits, false)
-    return try into.insert(ctx, fluid, taken, false)
+    let moved = try tank.move_to(ctx, into, fluid, most)
+    return moved.amount
 }
 ```
 
-La simulación no comprueba las protecciones de otros plugins, así que consulta `guarded` antes de sacar nada. Si el último `insert` introduce menos de lo que se sacó, o falla, el plugin debe devolver el resto o quedárselo. Para la energía, `calcite.energy` ya lo hace: `move(ctx, from, to, most)` devuelve el `amount` que llegó y cuánto queda `unconfirmed`, lo que ningún extremo confirma. Solo devuelve energía al origen cuando es seguro que el destino no la guardó.
+`amount` es lo que llegó. `unconfirmed` es lo que ningún extremo confirma: si falla el plugin del destino, puede haber guardado el recurso, así que no se devuelve, porque podría duplicarse. Da `conflict` si otro plugin protege alguno de los extremos, antes de mover nada. La simulación por sí sola no comprueba las protecciones, así que consulta `guarded` si usas `extract` e `insert` directamente. `calcite.energy` ofrece lo mismo para la energía con la forma de Team Reborn Energy.
 
 ## Menús {#menus}
 

@@ -424,25 +424,21 @@ Instansene til andre plugins når også blokken med `live_container`-funksjonene
 
 For at instansen til en annen plugin skal nå pluginens ressurslager, har blokkens definisjon `storage: 1b`, og instansen svarer på to kall, `storage_read` og `storage_move`, slik Fabrics Transfer API leser en `Storage<T>` og legger inn eller tar ut. Typen er en `StorageKind`: gjenstand, væske eller energi. En variant er tom når det ikke er noen ressurs, og alltid for energi. Ellers er den ressursens kjøretids-ID som `u32`, etterfulgt av et navnløst binært NBT-compound hvis den har komponenter. En visning er lengden på varianten som `u32`, varianten, og mengden og kapasiteten som `i64`. Alle tallene er i little-endian-format. Mengder er antall gjenstander, droplets av en væske (81000 i en bøtte) eller energienheter. `storage_read` svarer ingenting når blokken ikke har et lager av den typen på den siden, ellers byten 1 og hver visning siden når, med lengden foran som `u32`. `storage_move` får typen, det meste som skal flyttes, `take`, `simulate` og varianten, og svarer mengden som ble flyttet, eller ville blitt flyttet, som `i64`. Med `simulate` endres ingenting. En blokk uten `storage` gir `not_found` og blir ikke spurt. Sammenlign komponenter som NBT, ikke byte for byte, fordi nøklene kan komme i hvilken som helst rekkefølge. Uten komponenter er det ikke noe compound, og et tomt compound er ugyldig.
 
-Instansene til andre plugins når lageret med `live_storage_read` og `live_storage_move`, med 6 som side når de ikke oppgir noen, og en `StorageKind`. En ekte flytting (`simulate` usann) på en beskyttet blokk gir `conflict` før eieren blir spurt. Lesing og simulering gjør ikke det. Mens instansen svarer, kan den ikke se i lageret til en tredje plugin: Det gir `not_found`, og det gjør også et av pluginens egne lagre. `not_found` kan også bety at tiden i tikket for andre pluginers lagre er brukt opp, så prøv igjen i et senere tikk. Eiere bør sjekke først og skrive sist: En kaller kan ikke ta `not_found` fra `live_storage_move` som bevis på at ingenting ble flyttet, fordi en eier kan flytte og så feile, og ingen transaksjon angrer det. Å nå lageret til en annen plugin er mulig fra plugin-API 1.69. En kaller som støtter eldre servere, bør først sjekke at `abi_version()` er minst `0x10045` (1.69).
+Instansene til andre plugins når lageret med `live_storage_read` og `live_storage_move`, med 6 som side når de ikke oppgir noen, og en `StorageKind`. En ekte flytting (`simulate` usann) på en beskyttet blokk gir `conflict` før eieren blir spurt. Lesing og simulering gjør ikke det. Mens instansen svarer, kan den ikke se i lageret til en tredje plugin: Det gir `not_found`, og det gjør også et av pluginens egne lagre. `budget_exceeded` betyr at tiden i tikket for andre plugins er brukt opp og at eieren ikke ble spurt, så prøv igjen i et senere tikk. `service_failed` betyr at eieren ble spurt og feilet. Eiere bør sjekke først og skrive sist: Etter `service_failed` fra en ekte flytting med `live_storage_move` kan ressursen likevel være flyttet, og ingen transaksjon angrer det. Å nå lageret til en annen plugin er mulig fra plugin-API 1.69. En kaller som støtter eldre servere, bør først sjekke at `abi_version()` er minst `0x10045` (1.69).
 
-En plugin som bruker lageret til en annen plugin, kan bruke `calcite.transfer` i stedet for bytene. `ItemStorage`, `FluidStorage` og `EnergyStorage` angir en blokk og en side, og `views`, `insert` og `extract` bruker typede verdier. Sammenlign varianter med `same`, siden komponentene kommer i vilkårlig rekkefølge. For å flytte en væske fra én tank til en annen simulerer du begge endene først:
+En plugin som bruker lageret til en annen plugin, kan bruke `calcite.transfer` i stedet for bytene. `ItemStorage`, `FluidStorage` og `EnergyStorage` angir en blokk og en side, og `views`, `insert` og `extract` bruker typede verdier. Sammenlign varianter med `same`, siden komponentene kommer i vilkårlig rekkefølge. For å flytte noe fra ett lager til et annet prøver `move_to` begge endene først og legger tilbake det den andre ikke tar imot:
 
 ```calx
 import calcite.{AbiError, LiveCtx}
 import calcite.transfer.{FluidStorage, FluidVariant}
 
 fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVariant, most: i64) -> i64 ! AbiError {
-    let ready = try tank.extract(ctx, fluid, most, true)
-    let fits = try into.insert(ctx, fluid, ready, true)
-    if fits == 0 { return 0 }
-    if try into.guarded(ctx) { return 0 }
-    let taken = try tank.extract(ctx, fluid, fits, false)
-    return try into.insert(ctx, fluid, taken, false)
+    let moved = try tank.move_to(ctx, into, fluid, most)
+    return moved.amount
 }
 ```
 
-Simulering sjekker ikke andre plugins sin beskyttelse, så spør `guarded` før du tar ut noe. Hvis den siste `insert` tar imot mindre enn det som ble tatt ut, eller feiler, må pluginen legge resten tilbake eller beholde den. For energi gjør `calcite.energy` dette: `move(ctx, from, to, most)` gir `amount` som kom fram, og hvor mye som er `unconfirmed`, altså det ingen av endene svarer for. Den legger energi tilbake bare når det er sikkert at målet ikke lagret den.
+`amount` er det som kom fram. `unconfirmed` er det ingen av endene svarer for: Feiler pluginen til målet, kan den ha lagret ressursen, så den legges ikke tilbake, for da kunne den blitt doblet. Den gir `conflict` når en annen plugin beskytter en av endene, før noe flyttes. Simulering alene sjekker ikke beskyttelsen, så spør `guarded` når du bruker `extract` og `insert` selv. `calcite.energy` gjør det samme for energi i samme form som Team Reborn Energy.
 
 ## Menyer {#menus}
 

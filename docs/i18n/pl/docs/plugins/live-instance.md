@@ -424,25 +424,21 @@ Instancje innych wtyczek też mają dostęp do bloku przez funkcje `live_contain
 
 Aby instancja innej wtyczki miała dostęp do magazynu zasobów tej wtyczki, definicja bloku musi mieć `storage: 1b`, a instancja musi odpowiadać na dwa wywołania, `storage_read` i `storage_move`, tak jak Transfer API Fabrica odczytuje `Storage<T>` oraz wkłada i wyjmuje zasoby. Rodzaj to `StorageKind`: przedmiot, płyn lub energia. Wariant jest pusty, gdy nie ma zasobu, a dla energii zawsze. W pozostałych przypadkach jest to identyfikator zasobu z czasu działania jako `u32`, a po nim, jeśli zasób ma komponenty, nienazwany binarny znacznik złożony NBT. Widok to długość wariantu jako `u32`, wariant oraz ilość i pojemność jako `i64`. Wszystkie liczby są w formacie little-endian. Ilości to liczba przedmiotów, jednostki droplet płynu (81000 na wiadro) lub jednostki energii. `storage_read` nie zwraca niczego, jeśli blok nie ma po tej stronie magazynu tego rodzaju. W przeciwnym razie zwraca bajt 1 i każdy widok dostępny przez tę stronę, poprzedzony jego długością jako `u32`. `storage_move` otrzymuje rodzaj, największą ilość, `take`, `simulate` i wariant, a zwraca ilość, która została przeniesiona lub zostałaby przeniesiona, jako `i64`. Przy `simulate` niczego nie zmienia. Blok bez `storage` daje `not_found` i nie jest pytany. Porównuj komponenty jako NBT, a nie bajt po bajcie, bo ich klucze mogą mieć dowolną kolejność. Bez komponentów nie ma znacznika złożonego, a pusty jest nieprawidłowy.
 
-Instancje innych wtyczek mają dostęp do magazynu przez `live_storage_read` i `live_storage_move`. Gdy nie podają strony, używają wartości 6, a rodzaj określają przez `StorageKind`. Rzeczywiste przeniesienie (`simulate` ma wartość false) w chronionym bloku daje `conflict`, zanim właściciel zostanie zapytany. Odczyt i symulacja nie. Podczas odpowiadania instancja nie może zaglądać do magazynu trzeciej wtyczki: wynikiem jest wtedy `not_found`, tak samo jak przy magazynie należącym do samej wtyczki. `not_found` może też oznaczać, że wyczerpał się czas w ticku na magazyny innych wtyczek, więc spróbuj ponownie w późniejszym ticku. Właściciele powinni najpierw sprawdzać, a zapisywać na końcu: wywołujący nie może uznać `not_found` z `live_storage_move` za dowód, że nic nie zostało przeniesione, bo właściciel może przenieść zasób, a potem zawieść, i żadna transakcja tego nie cofnie. Dostęp do magazynu innej wtyczki jest możliwy od API wtyczek 1.69. Wywołujący, który obsługuje starsze serwery, powinien najpierw sprawdzić, czy `abi_version()` wynosi co najmniej `0x10045` (1.69).
+Instancje innych wtyczek mają dostęp do magazynu przez `live_storage_read` i `live_storage_move`. Gdy nie podają strony, używają wartości 6, a rodzaj określają przez `StorageKind`. Rzeczywiste przeniesienie (`simulate` ma wartość false) w chronionym bloku daje `conflict`, zanim właściciel zostanie zapytany. Odczyt i symulacja nie. Podczas odpowiadania instancja nie może zaglądać do magazynu trzeciej wtyczki: wynikiem jest wtedy `not_found`, tak samo jak przy magazynie należącym do samej wtyczki. `budget_exceeded` oznacza, że wyczerpał się czas w ticku na inne wtyczki i właściciel nie został zapytany, więc spróbuj ponownie w późniejszym ticku. `service_failed` oznacza, że został zapytany i zawiódł. Właściciele powinni najpierw sprawdzać, a zapisywać na końcu: po `service_failed` z rzeczywistego przeniesienia przez `live_storage_move` zasób mógł mimo to zostać przeniesiony i żadna transakcja tego nie cofnie. Dostęp do magazynu innej wtyczki jest możliwy od API wtyczek 1.69. Wywołujący, który obsługuje starsze serwery, powinien najpierw sprawdzić, czy `abi_version()` wynosi co najmniej `0x10045` (1.69).
 
-Wtyczka, która korzysta z magazynu innej wtyczki, może użyć `calcite.transfer` zamiast bajtów. `ItemStorage`, `FluidStorage` i `EnergyStorage` wskazują blok i stronę, a `views`, `insert` i `extract` działają na wartościach z typem. Porównuj warianty przez `same`, bo ich komponenty przychodzą w dowolnej kolejności. Aby przenieść płyn z jednego zbiornika do drugiego, najpierw zasymuluj oba końce:
+Wtyczka, która korzysta z magazynu innej wtyczki, może użyć `calcite.transfer` zamiast bajtów. `ItemStorage`, `FluidStorage` i `EnergyStorage` wskazują blok i stronę, a `views`, `insert` i `extract` działają na wartościach z typem. Porównuj warianty przez `same`, bo ich komponenty przychodzą w dowolnej kolejności. Aby przenieść coś z jednego magazynu do drugiego, `move_to` najpierw próbuje na obu końcach, a to, czego drugi nie przyjmie, oddaje z powrotem:
 
 ```calx
 import calcite.{AbiError, LiveCtx}
 import calcite.transfer.{FluidStorage, FluidVariant}
 
 fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVariant, most: i64) -> i64 ! AbiError {
-    let ready = try tank.extract(ctx, fluid, most, true)
-    let fits = try into.insert(ctx, fluid, ready, true)
-    if fits == 0 { return 0 }
-    if try into.guarded(ctx) { return 0 }
-    let taken = try tank.extract(ctx, fluid, fits, false)
-    return try into.insert(ctx, fluid, taken, false)
+    let moved = try tank.move_to(ctx, into, fluid, most)
+    return moved.amount
 }
 ```
 
-Symulacja nie sprawdza ochrony innych wtyczek, więc zanim coś wyjmiesz, zapytaj o `guarded`. Jeśli ostatnie `insert` przyjmie mniej, niż wyjęto, albo zawiedzie, wtyczka musi zwrócić resztę lub ją zachować. Dla energii robi to `calcite.energy`: `move(ctx, from, to, most)` zwraca `amount`, który dotarł, oraz `unconfirmed`, czyli ilość, której żaden koniec nie potwierdza. Oddaje energię do źródła tylko wtedy, gdy cel na pewno jej nie zapisał.
+`amount` to ilość, która dotarła. `unconfirmed` to ilość, której żaden koniec nie potwierdza: gdy zawiedzie wtyczka celu, mogła już zapisać zasób, więc nie jest on oddawany, bo mógłby się podwoić. Gdy inna wtyczka chroni któryś z końców, wynikiem jest `conflict`, zanim cokolwiek zostanie przeniesione. Sama symulacja nie sprawdza ochrony, więc zapytaj o `guarded`, jeśli samodzielnie używasz `extract` i `insert`. `calcite.energy` robi to samo dla energii w formie znanej z Team Reborn Energy.
 
 ## Menu {#menus}
 

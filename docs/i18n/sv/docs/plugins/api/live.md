@@ -1301,7 +1301,7 @@ Returnerar 0 vid framgång.
 
 ## live_container
 
-Behållaren i blocket på en position, till exempel en kista, med båda halvorna av en dubbel. Ger `not_found` när det inte finns någon. Gäller även ett block från en annan plugin vars definition har `container` och `container_shared`: den pluginens instans svarar, precis som den svarar en hopper. Ger antalet platser. Ger `not_found` för en av pluginens egna behållare, och för en annan plugins medan den här själv svarar på ett sådant anrop. Att nå en annan plugins behållare finns från plugin-API 1.64; en anropare som stöder äldre servrar bör först kontrollera att `abi_version()` är minst `0x10040` (1.64).
+Behållaren i blocket på en position, till exempel en kista, med båda halvorna av en dubbel. Ger `not_found` när det inte finns någon. Gäller även ett block från en annan plugin vars definition har `container` och `container_shared`: den pluginens instans svarar, precis som den svarar en hopper. Ger antalet platser. Ger `not_found` för en av pluginens egna behållare, och för en annan plugins medan den här själv svarar på ett sådant anrop. Att nå en annan plugins behållare finns från plugin-API 1.64; en anropare som stöder äldre servrar bör först kontrollera att `abi_version()` är minst `0x10040` (1.64). Det här och de andra anropen för behållare ger `budget_exceeded` när tiden i ticken för andra plugins är slut, så att den andra inte tillfrågades, och `service_failed` när den tillfrågades och misslyckades.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ Resultat: `bytes`. För varje plats med en stack: dess nummer och stackens läng
 
 ## live_container_set
 
-Sätter en plats i en behållare och meddelar det som bevakar den. `conflict` när en annan plugin skyddar den, eller någon av halvorna av en dubbelkista. Ger även `not_found` när pluginen som äger behållaren inte kunde ta emot stacken, men den kan redan ha lagrat den innan den misslyckades.
+Sätter en plats i en behållare och meddelar det som bevakar den. `conflict` när en annan plugin skyddar den, eller någon av halvorna av en dubbelkista. Ger `service_failed` när pluginen som äger behållaren inte kunde ta emot stacken, men den kan redan ha lagrat den innan den misslyckades.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2409,7 +2409,7 @@ Returnerar 0 vid framgång.
 
 ## live_storage_read
 
-Läser andra plugins resurslager på en position genom en sida, så som Fabrics Transfer API läser en `Storage<T>`. Bara ett block vars definition har `storage: 1b` går att nå, och dess instans svarar på `storage_read`. Ger `not_found` när det inte finns ett lager av den typen där, när blockets instans inte svarar, när en tredje plugins lager skulle nås, när resurs-ID:na inte är kända eller när tiden i ticken för andra plugins lager är slut. Pluginens eget lager och vanilla-block ger också `not_found`. Finns från plugin-API 1.69. En anropare som stöder äldre servrar bör först kontrollera att `abi_version()` är minst `0x10045`.
+Läser andra plugins resurslager på en position genom en sida, så som Fabrics Transfer API läser en `Storage<T>`. Bara ett block vars definition har `storage: 1b` går att nå, och dess instans svarar på `storage_read`. Ger `not_found` när det inte finns ett lager av den typen där eller när en tredje plugins lager skulle nås, `budget_exceeded` när tiden i ticken för andra plugins är slut, så att blockets instans inte tillfrågades, och `service_failed` när den tillfrågades och misslyckades eller svarade något omöjligt. Pluginens eget lager och vanilla-block ger också `not_found`. Finns från plugin-API 1.69. En anropare som stöder äldre servrar bör först kontrollera att `abi_version()` är minst `0x10045`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2432,7 +2432,7 @@ Resultat: `bytes`. Varje vy som sidan når, i ordning: dess längd som `u32`, va
 
 ## live_storage_move
 
-Lägger in en resurs i andra plugins lager på en position, eller tar ut den, så som `Storage.insert` och `Storage.extract` i Fabrics Transfer API gör. Bara ett block vars definition har `storage: 1b` går att nå, och dess instans svarar på `storage_move`. Bara samma resurs med samma komponenter flyttas. När `simulate` är sant ändras ingenting, och svaret är bara hur mycket som skulle flyttas. Ger `bad_argument` för en negativ mängd, en sida över 6, en okänd typ eller resurs, en felaktigt formaterad variant eller en tom variant för ett föremål eller en vätska, `conflict` när en verklig flytt begärs och en annan plugin skyddar blocket, och `not_found` när det inte finns ett sådant lager, när blockets instans misslyckas, när en tredje plugins lager skulle nås eller när tiden i ticken är slut. En ägare kan flytta resursen och sedan misslyckas, och ingen transaktion ångrar det. Pluginens eget lager och vanilla-block ger `not_found`. Finns från plugin-API 1.69. En anropare som stöder äldre servrar bör först kontrollera att `abi_version()` är minst `0x10045`.
+Lägger in en resurs i andra plugins lager på en position, eller tar ut den, så som `Storage.insert` och `Storage.extract` i Fabrics Transfer API gör. Bara ett block vars definition har `storage: 1b` går att nå, och dess instans svarar på `storage_move`. Bara samma resurs med samma komponenter flyttas. När `simulate` är sant ändras ingenting, och svaret är bara hur mycket som skulle flyttas. Ger `bad_argument` för en negativ mängd, en sida över 6, en okänd typ eller resurs, en felaktigt formaterad variant eller en tom variant för ett föremål eller en vätska, `conflict` när en verklig flytt begärs och en annan plugin skyddar blocket, `not_found` när det inte finns ett sådant lager eller när en tredje plugins lager skulle nås, `budget_exceeded` när tiden i ticken för andra plugins är slut, så att inget flyttades, och `service_failed` när blockets instans tillfrågades och misslyckades: den kan ha flyttat resursen först, och ingen transaktion ångrar det. Efter ett anrop som tog ut något avvisas inte de två nästa som lägger in något på grund av tiden i ticken, så att det kan läggas någon annanstans eller tillbaka. Pluginens eget lager och vanilla-block ger `not_found`. Finns från plugin-API 1.69. En anropare som stöder äldre servrar bör först kontrollera att `abi_version()` är minst `0x10045`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

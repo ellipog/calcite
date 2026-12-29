@@ -83,12 +83,12 @@ Dette er det stabile, flate ABI-et mellom Calcite og pluginene. Native plugins (
 | `conflict` | -12 | En annen plugin har allerede tatt navnet, ID-en eller målet for en eksklusiv leverandør. |
 | `bad_utf8` | -13 | Et strengargument er ikke gyldig UTF-8. |
 | `bad_layout` | -14 | Lengden på bufferen stemmer ikke med minneoppsettet, eller NBT-bytene kan ikke dekodes. |
-| `budget_exceeded` | -15 | Pluginen overskred budsjettet for ticken eller verdensgenereringen, og hosten stoppet kallet. |
+| `budget_exceeded` | -15 | Pluginen overskred budsjettet for ticken eller verdensgenereringen, og hosten stoppet kallet. Et kall for en annen plugins beholder eller lager gir det også når tiden i tikket for det er brukt opp: Den andre pluginen ble ikke spurt, og kalleren fortsetter. |
 | `protocol_mismatch` | -16 | Et protokollbundet kall passer ikke med serverens protokollversjon eller intervallet pluginen har oppgitt i `protocol`. |
 | `io_error` | -17 | En asynkron operasjon mislyktes utenfor pluginen, i nettverket, på disken eller i databasen. |
 | `pending` | -18 | En asynkron operasjon er ikke ferdig ennå. |
 | `internal` | -19 | Hosten fikk en feil pluginen ikke kan rette. Hosten logger detaljene. |
-| `service_failed` | -20 | Tjenesten som `service_call` kalte, eller leverandøren som `provider_call_next` kalte, fikk en panikk eller trap, overskred sitt eget budsjett eller svarte med mer enn 1 MiB. Alle endringer forkastes. |
+| `service_failed` | -20 | Tjenesten som `service_call` kalte, eller leverandøren som `provider_call_next` kalte, fikk en panikk eller trap, overskred sitt eget budsjett eller svarte med mer enn 1 MiB. Alle endringer forkastes. Også når pluginen som eier beholderen eller lageret det ble spurt om, feilet. Den kan ha endret noe først. |
 
 ## Kontekster {#scopes}
 
