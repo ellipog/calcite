@@ -1483,7 +1483,7 @@ Resultado: `i64`. Um número positivo de solicitação. Ainda não confirma a ch
 
 ## player_reconfigure
 
-Solicita uma nova configuração para um jogador em jogo. Também requer `modded_clients`. Na próxima barreira do tick, vale a primeira solicitação para cada jogador. Após sincronizar os registros, apenas a tarefa selecionada deste plugin é executada. Use `config_task_finish` no callback de rede da tarefa para retomar o jogo ou recusar o cliente. O sucesso indica que a solicitação entrou na fila. Conexões obsoletas ou ocupadas são ignoradas.
+Solicita uma nova configuração para um jogador em jogo. Também requer `modded_clients`. Na próxima barreira do tick, vale a primeira solicitação para cada jogador. Após sincronizar os registros, apenas a tarefa selecionada deste plugin é executada. Use `config_task_finish` no callback de rede da tarefa para retomar o jogo ou recusar o cliente. O sucesso indica que a solicitação entrou na fila. Retorna `conflict` para um jogador ocupado, `unsupported` para um cliente traduzido ou via gateway e durante uma gravação, `denied` para a tarefa de outro plugin e `wrong_phase` para um jogador morto ou já em configuração.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

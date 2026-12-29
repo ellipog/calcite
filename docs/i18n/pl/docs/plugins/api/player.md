@@ -1483,7 +1483,7 @@ Wynik: `i64`. Dodatni numer żądania. Jeszcze nie potwierdza dotarcia do celu.
 
 ## player_reconfigure
 
-Prosi o ponowną konfigurację gracza będącego w grze. Wymaga też `modded_clients`. W najbliższym punkcie synchronizacji ticku liczy się pierwsze żądanie dla danego gracza. Po synchronizacji rejestrów uruchamia się tylko wybrane zadanie tej wtyczki. W jego sieciowym wywołaniu zwrotnym użyj `config_task_finish`, aby wznowić grę lub odrzucić klienta. Powodzenie oznacza umieszczenie żądania w kolejce. Nieaktualne lub zajęte połączenia są pomijane.
+Prosi o ponowną konfigurację gracza będącego w grze. Wymaga też `modded_clients`. W najbliższym punkcie synchronizacji ticku liczy się pierwsze żądanie dla danego gracza. Po synchronizacji rejestrów uruchamia się tylko wybrane zadanie tej wtyczki. W jego sieciowym wywołaniu zwrotnym użyj `config_task_finish`, aby wznowić grę lub odrzucić klienta. Powodzenie oznacza umieszczenie żądania w kolejce. Zwraca `conflict` dla zajętego gracza, `unsupported` dla klienta tłumaczonego lub połączonego przez bramę oraz podczas nagrywania, `denied` dla zadania innej wtyczki i `wrong_phase` dla gracza, który nie żyje lub jest już konfigurowany.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

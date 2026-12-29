@@ -4933,7 +4933,9 @@ CALCITE_V1_IMPORT("entity_nbt_remove") int32_t calcite_v1_entity_nbt_remove(uint
 /* Requests another configuration for a player in play. Also requires `modded_clients`. At the next
  * tick barrier the first request for the player wins. Only this plugin's selected task runs after
  * registry sync. Use `config_task_finish` in its net callback to resume or refuse. Success queues
- * the request. A stale or busy connection is skipped. (ID 484)
+ * the request. Returns `conflict` for a busy player, `unsupported` for a translated or gated
+ * client and during a recording, `denied` for another plugin's task, and `wrong_phase` for a
+ * player who is dead or already configuring. (ID 484)
  */
 CALCITE_V1_IMPORT("player_reconfigure") int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
 
