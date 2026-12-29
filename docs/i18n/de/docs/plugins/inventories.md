@@ -61,6 +61,7 @@ Registriere den Typ beim Laden mit der Berechtigung `registries`. Native Plugins
 ```calx
 import calcite.{AbiError, GlobalCtx, RegionCtx}
 import calcite.attrs.{plugin}
+import calcite.combat_items.{AttackRange, BlocksAttacks, DamageReduction}
 import calcite.item_types.{ItemType, register_private_component}
 import calcite.items.{edit_item, new_item}
 import calcite.kit.{Part}
@@ -99,11 +100,24 @@ pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
     try item.set("smith:charges", Tag.Int(n - 1))
     return some(try item.build(ctx))
 }
+
+pub fn parry(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    var reach = (try AttackRange.read(ctx, item)) ?? AttackRange()
+    var guard = (try BlocksAttacks.read(ctx, item)) ?? BlocksAttacks()
+    reach.max_reach = 4.0f32
+    guard.damage_reductions = [DamageReduction { factor: 0.5f32 }]
+    try reach.set(mut item)
+    try guard.set(mut item)
+    return try item.build(ctx)
+}
 ```
 
 Übergib innerhalb desselben Regions-Callbacks den aktuellen Slotinhalt aus `inventory_get` an `spend`. Rufe `inventory_set` nur auf, wenn das Ergebnis `some` ist. Mit `build` prüfst du den gesamten Stapel, ohne das Inventar zu ändern. Schreibe nie eine Momentaufnahme aus einem früheren Callback zurück.
 
 Mit `change` prüfst du die Änderungen am Stapel. `component` liest den tatsächlich geltenden Wert aus. `unset` blendet einen Standardwert aus, `reset` stellt ihn wieder her und `copy_component` überträgt einen einzelnen aufgelösten Wert. Mit `set` kannst du jede speicherbare Komponente auf einen Wert setzen, den ihr Codec akzeptiert. Die Regeln von `Tool` bestimmen Abbaugeschwindigkeit und Beute getrennt voneinander in der angegebenen Reihenfolge. `modifier` ersetzt den Eintrag für eine Kombination aus Attribut und ID. `on_consume` hängt einen Effekt an.
+
+`parry` setzt die normale maximale Reichweite auf vier Blöcke und halbiert beim Blocken den Schaden von Treffern, die die Bedingungen erfüllen. Ein Gegenstand ohne `attack_range` nutzt die `entity_interaction_range` des Spielers. Nach `parry` gelten die Werte der Komponente, mit einem Rand von 0.3 um die Entität und einer Reichweite von 5 im Kreativmodus. `read` berücksichtigt geerbte Werte und gibt bei einer fehlenden Komponente `none` zurück. `set` ersetzt nur diese Komponente. Alle passenden Regeln in `damage_reductions` gelten der Reihe nach. Eine leere Liste blockt keinen Schaden. Verwende für `types` oder `bypassed_by` ein `RegistrySet` mit `REGISTRY_DAMAGE_TYPE`, für die Abnutzung des Gegenstands `BlockingWear` und für Geräusche `SoundEvent`.
 
 `put_data` und `put_tag` speichern für den Client sichtbare `custom_data` in einem Namensraum. Verlass dich bei Ladungen oder Eigentumsfragen nie auf diese Daten. Private Komponenten bleiben auf dem Server, können aber von anderen Server-Plugins gelesen werden.
 

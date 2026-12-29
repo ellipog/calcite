@@ -61,6 +61,7 @@ Registrer typen ved innlasting, med rettigheten `registries`. Både native og Wa
 ```calx
 import calcite.{AbiError, GlobalCtx, RegionCtx}
 import calcite.attrs.{plugin}
+import calcite.combat_items.{AttackRange, BlocksAttacks, DamageReduction}
 import calcite.item_types.{ItemType, register_private_component}
 import calcite.items.{edit_item, new_item}
 import calcite.kit.{Part}
@@ -99,11 +100,24 @@ pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
     try item.set("smith:charges", Tag.Int(n - 1))
     return some(try item.build(ctx))
 }
+
+pub fn parry(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    var reach = (try AttackRange.read(ctx, item)) ?? AttackRange()
+    var guard = (try BlocksAttacks.read(ctx, item)) ?? BlocksAttacks()
+    reach.max_reach = 4.0f32
+    guard.damage_reductions = [DamageReduction { factor: 0.5f32 }]
+    try reach.set(mut item)
+    try guard.set(mut item)
+    return try item.build(ctx)
+}
 ```
 
 Send gjeldende plass fra `inventory_get` til `spend` i samme regionkall. Kall bare `inventory_set` ved `some`. `build` kontrollerer hele stabelen uten å endre beholdningen. Ikke skriv tilbake en kopi fra et tidligere kall.
 
 `change` leser endringen og `component` den gjeldende verdien. `unset` skjuler en standardverdi, `reset` gjenoppretter den, og `copy_component` kopierer én beregnet verdi. Bruk `set` for lagrede komponenter som kodeken godtar. Reglene i `Tool` avgjør fart og utbytte hver for seg i rekkefølge. `modifier` erstatter ett par av attributt og ID. `on_consume` legger til en effekt.
+
+`parry` setter vanlig maksimal rekkevidde til fire blokker og halverer skaden fra treff som oppfyller vilkårene når spilleren blokkerer. En gjenstand uten `attack_range` bruker spillerens `entity_interaction_range`. Etter `parry` bruker den verdiene i komponenten, med en margin på 0.3 rundt entiteten og en rekkevidde på 5 i kreativ modus. `read` tar med arvede verdier og returnerer `none` hvis komponenten mangler. `set` erstatter bare den komponenten. Alle reglene i `damage_reductions` som passer, brukes i rekkefølge. En tom liste blokkerer ingen skade. Bruk et `RegistrySet` med `REGISTRY_DAMAGE_TYPE` for `types` eller `bypassed_by`, `BlockingWear` for slitasje på gjenstanden og `SoundEvent` for lyder.
 
 `put_data` og `put_tag` lagrer `custom_data` med navnerom som klienten kan se. Ikke stol på disse verdiene for ladninger eller eierskap. Andre plugins på serveren kan lese private komponenter. Klienten får dem ikke.
 

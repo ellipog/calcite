@@ -61,6 +61,7 @@ Zarejestruj typ przedmiotu podczas ładowania wtyczki, korzystając z uprawnieni
 ```calx
 import calcite.{AbiError, GlobalCtx, RegionCtx}
 import calcite.attrs.{plugin}
+import calcite.combat_items.{AttackRange, BlocksAttacks, DamageReduction}
 import calcite.item_types.{ItemType, register_private_component}
 import calcite.items.{edit_item, new_item}
 import calcite.kit.{Part}
@@ -99,11 +100,24 @@ pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
     try item.set("smith:charges", Tag.Int(n - 1))
     return some(try item.build(ctx))
 }
+
+pub fn parry(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    var reach = (try AttackRange.read(ctx, item)) ?? AttackRange()
+    var guard = (try BlocksAttacks.read(ctx, item)) ?? BlocksAttacks()
+    reach.max_reach = 4.0f32
+    guard.damage_reductions = [DamageReduction { factor: 0.5f32 }]
+    try reach.set(mut item)
+    try guard.set(mut item)
+    return try item.build(ctx)
+}
 ```
 
 W jednym wywołaniu regionalnej funkcji zwrotnej odczytaj bieżącą zawartość slotu za pomocą `inventory_get` i przekaż ją do `spend`. Wywołaj `inventory_set` tylko wtedy, gdy wynikiem jest `some`. Funkcja `build` sprawdza cały stos bez zmiany ekwipunku. Nigdy nie zapisuj w ekwipunku migawki z poprzedniego wywołania funkcji zwrotnej.
 
 Funkcja `change` sprawdza, jakie zmiany wprowadzono w komponencie, a `component` odczytuje jego aktualną wartość z uwzględnieniem wartości domyślnej. Funkcja `unset` ukrywa wartość domyślną, `reset` ją przywraca, a `copy_component` kopiuje pojedynczą wartość po uwzględnieniu zmian. Za pomocą `set` możesz ustawić dowolny zapisywany komponent, o ile jego kodek akceptuje podaną wartość. Reguły `Tool` są rozpatrywane po kolei, osobno dla szybkości wydobycia i dla przedmiotów wypadających z bloku. Funkcja `modifier` zastępuje jedną parę złożoną z atrybutu i identyfikatora, a `on_consume` dodaje efekt na końcu listy.
+
+`parry` ustawia maksymalny zasięg zwykłego ataku na cztery bloki i podczas blokowania zmniejsza o połowę obrażenia od trafień spełniających warunki. Przedmiot bez `attack_range` korzysta z `entity_interaction_range` gracza. Po `parry` obowiązują wartości komponentu, z marginesem 0.3 wokół bytu i zasięgiem 5 w trybie kreatywnym. `read` uwzględnia odziedziczone wartości i zwraca `none`, gdy brakuje komponentu. `set` zastępuje tylko ten komponent. Wszystkie pasujące reguły z `damage_reductions` są stosowane po kolei. Pusta lista nie blokuje żadnych obrażeń. W polach `types` i `bypassed_by` użyj `RegistrySet` z rejestrem `REGISTRY_DAMAGE_TYPE`. Zużycie przedmiotu określa `BlockingWear`, a dźwięki `SoundEvent`.
 
 Funkcje `put_data` i `put_tag` zapisują dane `custom_data` w przestrzeni nazw wtyczki. Klient je widzi, więc nigdy nie ustalaj na ich podstawie liczby ładunków ani właściciela przedmiotu. Komponent prywatny pozostaje na serwerze i mogą go odczytać inne wtyczki serwerowe.
 
