@@ -173,6 +173,24 @@ pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
 | `calcite.item_instances` | 独一无二的物品。每个物品都有一个序列号和一个修订号，存放在私有组件和一条保存的记录中，旧修订号的副本会被拒绝。只能从全局实例调用。模块开头的注释说明了如何安全地发放物品。 |
 | `calcite.item_models` | 供构建工具使用：生成资源包（`ModelPack`）的物品定义、模型、纹理和装备文件，在打包之前放入插件的文件夹。 |
 
+### 打包前检查图片文件 {#check-image-files-before-packing}
+
+`TextureAsset.new` 把 ID 与 PNG 文件关联起来。`identifier()` 返回 ID，`texture_path()` 返回资源键，`file()` 返回相对于插件根目录的路径。`TextureAsset.from_file` 可以按常规路径推断 ID。显式传入第二个键只描述客户端原本查找图片的位置，无法让客户端改用其他路径。
+
+```calx
+import calcite.{AbiError}
+import calcite.item_models.{ModelPack, TextureAsset}
+import calcite.variants.{SkinVariant}
+
+pub fn check_skin(pack: mut ModelPack, skin: SkinVariant, png: List<u8>) -> List<String> ! AbiError {
+    let ash = try TextureAsset.new("smith:entity/wolf/ash")
+    try pack.add_texture(ash, png, none)
+    return try pack.missing_textures(try skin.textures())
+}
+```
+
+`SkinVariant.textures()` 先列出成年动物的图片，每张图片只列一次。`EquipmentLayers.textures()` 按绘制顺序列出图片。不同身体部位可能用同一个 ID 引用不同文件。`missing_textures` 默认只列出当前命名空间中缺少的文件，并去除重复项。将 `include_external` 设为 `true` 可一并列出其他命名空间的文件。检查仅涵盖本次构建已添加的文件。
+
 ### 装备套装和属性 {#equipment-sets-and-stats}
 
 `calcite.equipment` 在 `"player_equipment_changed"` 处理函数中读取玩家穿戴的装备。`set_count(e, pieces)` 统计玩家穿戴了套装中的几件，`Bonuses` 收集最多八个效果，并通过 [`player_equipment_effects`](players.md#gear-bonuses) 发送。`calcite.item_stats` 对玩家穿戴的装备累加插件自己定义的某个数值，例如暴击率。这个数值有什么作用由插件决定。

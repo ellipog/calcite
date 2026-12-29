@@ -173,6 +173,24 @@ Für weitere Aufgaben stehen dir diese Module zur Verfügung:
 | `calcite.item_instances` | Verwaltet Einzelstücke. Jedes erhält eine Seriennummer und eine Revisionsnummer in privaten Komponenten sowie einen gespeicherten Datensatz. Kopien älterer Revisionen werden abgewiesen. Verwende das Modul nur in der globalen Instanz. Der Kommentar am Anfang des Moduls erklärt, wie du einen Gegenstand sicher übergibst. |
 | `calcite.item_models` | Erzeugt beim Build die Gegenstandsdefinitionen, Modelle, Texturen und Ausrüstungsdateien eines Ressourcenpakets (`ModelPack`). Lege die Dateien vor dem Packen im Plugin-Ordner ab. |
 
+### Bilddateien vor dem Packen prüfen {#check-image-files-before-packing}
+
+`TextureAsset.new` verknüpft eine ID mit ihrer PNG-Datei. `identifier()` liefert die ID, `texture_path()` den Ressourcenschlüssel und `file()` den Pfad ab dem Plugin-Verzeichnis. `TextureAsset.from_file` leitet die übliche ID ab. Ein zweiter Schlüssel beschreibt, wo der Client das Bild bereits sucht. Er ändert den Suchpfad des Clients nicht.
+
+```calx
+import calcite.{AbiError}
+import calcite.item_models.{ModelPack, TextureAsset}
+import calcite.variants.{SkinVariant}
+
+pub fn check_skin(pack: mut ModelPack, skin: SkinVariant, png: List<u8>) -> List<String> ! AbiError {
+    let ash = try TextureAsset.new("smith:entity/wolf/ash")
+    try pack.add_texture(ash, png, none)
+    return try pack.missing_textures(try skin.textures())
+}
+```
+
+`SkinVariant.textures()` listet jedes Bild einmal auf, die der erwachsenen Tiere zuerst. `EquipmentLayers.textures()` behält die Zeichenreihenfolge bei. Zwei Körperteile können dieselbe ID für verschiedene Dateien verwenden. `missing_textures` listet jede fehlende Datei aus diesem Namensraum einmal auf. Mit `include_external` auf `true` zählen auch andere Namensräume. Die Prüfung sieht nur die Dateien, die diesem Build hinzugefügt wurden.
+
 ### Ausrüstungssets und Werte {#equipment-sets-and-stats}
 
 Mit `calcite.equipment` liest du in einem `"player_equipment_changed"`-Handler aus, was ein Spieler trägt. `set_count(e, pieces)` zählt die angelegten Teile eines Sets. `Bonuses` sammelt bis zu acht Effekte und übermittelt sie mit [`player_equipment_effects`](players.md#gear-bonuses). `calcite.item_stats` summiert einen von deinem Plugin definierten Wert über alle angelegten Ausrüstungsteile, etwa die Chance auf einen kritischen Treffer. Welche Wirkung der Wert hat, bestimmt dein Plugin.

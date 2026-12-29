@@ -173,6 +173,24 @@ Andre moduler tar seg av resten:
 | `calcite.item_instances` | Unike items. Hvert item får et serienummer og et revisjonsnummer i private komponenter og en lagret post. En kopi av en gammel revisjon avvises. Skal bare kalles fra den globale instansen. Øverst i modulen står det hvordan du leverer et item trygt. |
 | `calcite.item_models` | For et byggeverktøy. Lager itemdefinisjonene, modellene, teksturene og utstyrsfilene til en resource pack (`ModelPack`). De legges i pluginens mappe før den pakkes. |
 
+### Sjekk bildefilene før du pakker {#check-image-files-before-packing}
+
+`TextureAsset.new` knytter en ID til en PNG-fil. `identifier()` gir ID-en, `texture_path()` gir ressursnøkkelen og `file()` gir stien fra roten av programtillegget. `TextureAsset.from_file` finner ID-en for en vanlig sti. En egen nøkkel som andre argument beskriver hvor klienten allerede leter etter bildet. Den endrer ikke hvor klienten leter.
+
+```calx
+import calcite.{AbiError}
+import calcite.item_models.{ModelPack, TextureAsset}
+import calcite.variants.{SkinVariant}
+
+pub fn check_skin(pack: mut ModelPack, skin: SkinVariant, png: List<u8>) -> List<String> ! AbiError {
+    let ash = try TextureAsset.new("smith:entity/wolf/ash")
+    try pack.add_texture(ash, png, none)
+    return try pack.missing_textures(try skin.textures())
+}
+```
+
+`SkinVariant.textures()` viser hvert bilde én gang, med voksne dyr først. `EquipmentLayers.textures()` følger tegnerekkefølgen. To kroppsdeler kan bruke samme ID med ulike filer. `missing_textures` viser hver fil som mangler i dette navnerommet, én gang. Sett `include_external` til `true` for å ta med andre navnerom. Sjekken ser bare filene som er lagt til i dette bygget.
+
 ### Settbonuser og stats {#equipment-sets-and-stats}
 
 `calcite.equipment` leser hva en spiller har på seg i en håndterer for `"player_equipment_changed"`. `set_count(e, pieces)` teller hvor mange deler av et sett spilleren har på seg. `Bonuses` samler opptil åtte effekter og sender dem med [`player_equipment_effects`](players.md#gear-bonuses). `calcite.item_stats` legger sammen et tall pluginen har funnet på selv, for eksempel sjansen for kritiske treff, for alt spilleren har på seg. Pluginen bestemmer hva tallet gjør.

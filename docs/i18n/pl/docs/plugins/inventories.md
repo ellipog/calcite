@@ -173,6 +173,24 @@ W obsłudze przedmiotów pomagają też poniższe moduły.
 | `calcite.item_instances` | Obsługuje unikatowe przedmioty. Każdy otrzymuje numer seryjny i numer wersji w prywatnych komponentach oraz własny zapis na serwerze. Moduł odrzuca kopie starszych wersji. Korzystaj z niego tylko w instancji globalnej. W nagłówku modułu znajdziesz opis bezpiecznego przekazywania przedmiotów. |
 | `calcite.item_models` | Umożliwia narzędziu do budowania wtyczki tworzenie definicji przedmiotów, modeli, tekstur i plików wyposażenia dla paczki zasobów (`ModelPack`). Umieść te pliki w katalogu wtyczki przed jej spakowaniem. |
 
+### Sprawdź pliki obrazów przed pakowaniem {#check-image-files-before-packing}
+
+`TextureAsset.new` łączy identyfikator z plikiem PNG. `identifier()` zwraca identyfikator, `texture_path()` klucz zasobu, a `file()` ścieżkę względem katalogu głównego wtyczki. `TextureAsset.from_file` ustala typowy identyfikator. Drugi klucz wskazuje, gdzie klient już szuka obrazu. Nie zmienia tego miejsca.
+
+```calx
+import calcite.{AbiError}
+import calcite.item_models.{ModelPack, TextureAsset}
+import calcite.variants.{SkinVariant}
+
+pub fn check_skin(pack: mut ModelPack, skin: SkinVariant, png: List<u8>) -> List<String> ! AbiError {
+    let ash = try TextureAsset.new("smith:entity/wolf/ash")
+    try pack.add_texture(ash, png, none)
+    return try pack.missing_textures(try skin.textures())
+}
+```
+
+`SkinVariant.textures()` wymienia każdy obraz raz, zaczynając od dorosłych zwierząt. `EquipmentLayers.textures()` zachowuje kolejność rysowania. Dwie części ciała mogą używać tego samego identyfikatora z różnymi plikami. `missing_textures` wymienia każdy brakujący plik w tej przestrzeni nazw raz. Ustaw `include_external` na `true`, aby uwzględnić inne przestrzenie. Sprawdzane są tylko pliki dodane do tej kompilacji.
+
 ### Zestawy wyposażenia i statystyki {#equipment-sets-and-stats}
 
 Moduł `calcite.equipment` pozwala podczas obsługi `"player_equipment_changed"` odczytać, co gracz ma na sobie. Funkcja `set_count(e, pieces)` liczy założone elementy zestawu, a `Bonuses` gromadzi do ośmiu efektów i przekazuje je za pomocą [`player_equipment_effects`](players.md#gear-bonuses). Moduł `calcite.item_stats` sumuje wartości danej statystyki ze wszystkich założonych elementów wyposażenia. Wtyczka określa statystykę, np. szansę na trafienie krytyczne, i decyduje, jak wykorzystać wynik.
