@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 85u
-#define CALCITE_V1_ABI_VERSION 0x10055u
-#define CALCITE_V1_FN_COUNT 475u
+#define CALCITE_V1_ABI_MINOR 86u
+#define CALCITE_V1_ABI_VERSION 0x10056u
+#define CALCITE_V1_FN_COUNT 476u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2501,6 +2501,7 @@ typedef struct CalciteHostV1 {
     int32_t (*live_raider_join)(void* host, uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid);
     int32_t (*live_raider_leave)(void* host, uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
     int32_t (*player_spin_attack)(void* host, uint64_t ctx, uint64_t player, int32_t ticks, float damage, const uint8_t* item_ptr, size_t item_len);
+    int32_t (*projectile_hit_entity)(void* host, uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4848,6 +4849,10 @@ CALCITE_V1_IMPORT("live_raider_leave") int32_t calcite_v1_live_raider_leave(uint
  * sound are separate. Returns `denied` for a spectator or a riding player. (ID 474)
  */
 CALCITE_V1_IMPORT("player_spin_attack") int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t ticks, float damage, const uint8_t* item_ptr, size_t item_len);
+/* Queues an entity hit for a projectile. A successful request can still be cancelled in
+ * `projectile_hit`. (ID 475)
+ */
+CALCITE_V1_IMPORT("projectile_hit_entity") int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
