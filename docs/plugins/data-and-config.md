@@ -114,9 +114,9 @@ pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError 
 }
 ```
 
-Use paths like `craft/rank` with lowercase ASCII letters, digits, `_`, `-`, `.` or `/`. On items, `write_item` replaces the valid paths in your plugin’s namespace in `custom_data`. Other keys survive. Build the [edited item](inventories.md) before writing it to a slot. Clients can see this data. Keep authoritative values on the server.
+Use paths like `craft/rank` with lowercase ASCII letters, digits, `_`, `-`, `.` or `/`. On items, `write_item` replaces the valid paths in your plugin’s namespace in `custom_data`. Other keys survive. Keys your plugin put on the item after `from_item`, with `put_data` too, are removed. Build the [edited item](inventories.md) before writing it to a slot. Clients can see this data. Keep authoritative values on the server.
 
-`set` and `get<T>` use `Nbt`, including lists and nested containers. Use `set_string` and `get_string` for strings, `set_tag` and `tag` for arrays and other raw tags. `keys()` returns a snapshot. `has` checks presence and `has_type` checks the stored `DataKind`. A missing path gives `none` or the fallback passed to `get_or`. A wrong type, even a different integer width, gives `bad_layout`.
+`set` and `get<T>` use `Nbt`, including lists and nested containers. Use `set_string` and `get_string` for strings, `set_tag` and `tag` for arrays and other raw tags. `keys()` returns a snapshot. `has` checks presence and `has_type` checks the stored `DataKind`. A missing path gives `none` or the fallback passed to `get_or`. A wrong type, even a different integer width, gives `bad_layout`. Inside an `@nbt` record a smaller integer is widened, as everywhere else.
 
 `copy_to(mut target, false)` keeps existing values. Pass `true` to overwrite matches. `bytes()` encodes one unnamed NBT compound with relative paths. `read_bytes(bytes)` replaces the contents and `read_bytes(bytes, false)` merges, keeping incoming values on conflicts. The limit is 64 nested containers and 2 MiB both encoded and accounted. A failed import leaves the contents unchanged.
 

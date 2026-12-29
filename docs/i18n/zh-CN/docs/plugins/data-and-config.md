@@ -114,9 +114,9 @@ pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError 
 }
 ```
 
-路径可以写成 `craft/rank`，只允许使用 ASCII 小写字母、数字、`_`、`-`、`.` 和 `/`。对于物品，`write_item` 会替换 `custom_data` 中属于本插件命名空间的有效路径，保留其他键。写入槽位前，先构建[编辑后的物品](inventories.md)。客户端可以看到这些数据，请将用于判定的权威值保存在服务端。
+路径可以写成 `craft/rank`，只允许使用 ASCII 小写字母、数字、`_`、`-`、`.` 和 `/`。对于物品，`write_item` 会替换 `custom_data` 中属于本插件命名空间的有效路径，保留其他键。本插件在 `from_item` 之后写到物品上的键，包括用 `put_data` 写入的，都会被移除。写入槽位前，先构建[编辑后的物品](inventories.md)。客户端可以看到这些数据，请将用于判定的权威值保存在服务端。
 
-`set` 和 `get<T>` 使用 `Nbt`，支持列表和嵌套容器。字符串使用 `set_string` 和 `get_string`，数组和其他原始标签使用 `set_tag` 和 `tag`。`keys()` 返回当前键的快照。`has` 检查路径是否存在，`has_type` 检查存储的 `DataKind`。路径不存在时，返回 `none` 或传给 `get_or` 的默认值。类型不匹配时会返回 `bad_layout`，即使只是整数位宽不同。
+`set` 和 `get<T>` 使用 `Nbt`，支持列表和嵌套容器。字符串使用 `set_string` 和 `get_string`，数组和其他原始标签使用 `set_tag` 和 `tag`。`keys()` 返回当前键的快照。`has` 检查路径是否存在，`has_type` 检查存储的 `DataKind`。路径不存在时，返回 `none` 或传给 `get_or` 的默认值。类型不匹配时会返回 `bad_layout`，即使只是整数位宽不同。在 `@nbt` 记录内部，较小的整数会像其他地方一样被扩展。
 
 `copy_to(mut target, false)` 会保留已有值。传入 `true` 可覆盖同名键的值。`bytes()` 将数据编码为一个使用相对路径的无名 NBT 复合标签。`read_bytes(bytes)` 替换原有内容，`read_bytes(bytes, false)` 则合并数据，遇到同名键时采用读入的值。容器最多嵌套 64 层，编码后的大小和计入的内存用量各不得超过 2 MiB。导入失败时原有内容保持不变。
 
