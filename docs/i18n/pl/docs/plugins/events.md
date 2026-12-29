@@ -268,8 +268,6 @@ W jednym ticku serwer wywołuje najwyżej 16 zdarzeń `"status_ping"` i 16 zdarz
 | `"player_slot_change"` | Tak | `player`, `old_slot`, `new_slot` |
 | `"virtual_interact"` | Nie | `player`, `object`, `action`, `hand`?, `hit`?, `secondary`? |
 
-`"player_swing"` Klient zażądał zamachu główną ręką. Po anulowaniu inni gracze go nie widzą. Siła ataku nadal się zeruje.
-
 Dla gracza przeniesionego podczas restartu na gorąco serwer wywołuje `"hot_restart_adopt"` zamiast `"player_join"`. Nigdy nie wywołuje obu zdarzeń. Pole `how` wskazuje, czy gracz pozostał w grze, ponownie przeszedł konfigurację czy wrócił po przeniesieniu na inny serwer. Serwer nikomu nie ogłasza dołączenia gracza, więc zdarzenie nie zawiera komunikatu.
 
 Każda funkcja obsługi `"player_join"`, `"player_kick"`, `"player_quit"`, `"player_transfer"` i `"hot_restart_adopt"` otrzymuje własny pełny budżet na tick. Jej czas obciąża wyłącznie danego gracza. Serwer wywołuje ją nawet wtedy, gdy gracz wyczerpał już swój przydział. Jeśli funkcja przekroczy własny limit, serwer nadal może zaliczyć wtyczce błąd.
@@ -333,7 +331,7 @@ Po samym ustawieniu `handled` przedmiot pozostaje w ręce gracza. Aby go zużyć
 
 Zdarzenie `"player_client_tick_end"` występuje w regionie gracza, gdy serwer przetwarza pakiet `client_tick_end`, zanim wyzeruje flagi ruchu gracza. W trakcie jednego ticku serwera klient może wysłać kilka takich pakietów albo nie wysłać żadnego. Jeśli budżet klienta się wyczerpie, funkcja obsługi może pominąć powiadomienie. Aby wykryć koniec fazy świata na serwerze, użyj `"tick_end"`.
 
-Zdarzenie `"player_swing"` sygnalizuje żądanie zamachu ręką, zanim serwer je obsłuży. Wskazuje główną rękę, trzymany w niej przedmiot, jeśli jest, oraz to, czy według serwera gracz się skrada. Tego zdarzenia nie możesz anulować. Za pomocą `"player_slot_change"` możesz odrzucić wybór innego slotu na pasku szybkiego dostępu. Serwer ponownie wysyła wtedy poprzedni slot i nie przerywa używania przedmiotu. Sloty mają numery od 0 do 8.
+Zdarzenie `"player_swing"` sygnalizuje żądanie zamachu ręką, zanim serwer je obsłuży. Wskazuje główną rękę, trzymany w niej przedmiot, jeśli jest, oraz to, czy według serwera gracz się skrada. Od API 1.113 możesz je anulować, a wtedy inni gracze nie widzą zamachu. Siła ataku nadal się zeruje. Jeśli budżet pominie twoją funkcję obsługi, zamach jest widoczny. Pchnięcie włócznią oraz zamach przy użyciu przedmiotu lub bloku nie wywołują tego zdarzenia. Za pomocą `"player_slot_change"` możesz odrzucić wybór innego slotu na pasku szybkiego dostępu. Serwer ponownie wysyła wtedy poprzedni slot i nie przerywa używania przedmiotu. Sloty mają numery od 0 do 8.
 
 Zdarzenie `"virtual_interact"` informuje wtyczkę, która utworzyła [byt istniejący jedynie w pakietach](virtual-objects.md), o ataku gracza na ten byt lub interakcji z nim. Pole `object` to uchwyt obiektu wirtualnego. Przy ataku brakuje pól `hand`, `hit` (punkt trafienia względem bytu) i `secondary` (skradanie się). Wszystkie trzy wartości podaje klient, więc sprawdź te, od których zależy działanie wtyczki.
 

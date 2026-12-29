@@ -268,8 +268,6 @@ Pro Tick löst der Server höchstens 16 Mal `"status_ping"` und 16 Mal `"pre_aut
 | `"player_slot_change"` | Ja | `player`, `old_slot`, `new_slot` |
 | `"virtual_interact"` | Nein | `player`, `object`, `action`, `hand`?, `hit`?, `secondary`? |
 
-`"player_swing"` Der Client hat einen Schwung mit der Haupthand angefordert. Bei einem Abbruch sehen andere Spieler ihn nicht. Die Angriffsstärke wird trotzdem zurückgesetzt.
-
 Übernimmt der Server einen Spieler bei einem Hot-Restart, erhält das Plugin `"hot_restart_adopt"` anstelle von `"player_join"`, nie beides. `how` gibt an, ob der Spieler im Spiel blieb, die Konfiguration erneut durchlief oder nach einem Transfer zurückkehrte. Da der Server keinen Beitritt ankündigt, gibt es keine Nachricht.
 
 Jeder Handler für `"player_join"`, `"player_kick"`, `"player_quit"`, `"player_transfer"` und `"hot_restart_adopt"` erhält ein volles Tickbudget. Die Laufzeit zählt nur für den jeweiligen Spieler. Auch bei erschöpftem Spieleranteil läuft der Handler. Überschreitet er sein eigenes Limit, kann das weiterhin als Plugin-Fehler zählen.
@@ -333,7 +331,7 @@ Mit `handled` allein bleibt der Gegenstand in der Hand des Spielers. Wie du ihn 
 
 `"player_client_tick_end"` wird in der Region des Spielers ausgelöst, wenn der Server ein `client_tick_end`-Paket verarbeitet, bevor er die Bewegungsflags des Spielers zurücksetzt. Der Client kann in einem Server-Tick mehrere solcher Pakete senden oder auch keines. Ist das Budget des Clients aufgebraucht, kann dem Handler eine Benachrichtigung entgehen. Verwende `"tick_end"` für das Ende der Weltphase des Servers.
 
-`"player_swing"` meldet die vom Client angeforderte Schlagbewegung vor der Verarbeitung durch den Server. Es enthält die Haupthand, gegebenenfalls den gehaltenen Gegenstand und den serverseitigen Schleichstatus. Du kannst es nicht abbrechen. Mit `"player_slot_change"` kannst du den Wechsel zu einem anderen Platz in der Schnellzugriffsleiste verhindern. Der Server sendet dann den bisherigen Slot erneut und unterbricht die Benutzung des Gegenstands nicht. Die Slots sind von 0 bis 8 nummeriert.
+`"player_swing"` meldet die vom Client angeforderte Schlagbewegung vor der Verarbeitung durch den Server. Es enthält die Haupthand, gegebenenfalls den gehaltenen Gegenstand und den serverseitigen Schleichstatus. Seit API 1.113 kannst du es abbrechen, dann sehen andere Spieler den Schwung nicht. Die Angriffsstärke wird trotzdem zurückgesetzt. Überspringt ein Budget deinen Handler, ist der Schwung zu sehen. Der Stoß eines Speers und der Schwung beim Benutzen eines Gegenstands oder Blocks lösen das Ereignis nicht aus. Mit `"player_slot_change"` kannst du den Wechsel zu einem anderen Platz in der Schnellzugriffsleiste verhindern. Der Server sendet dann den bisherigen Slot erneut und unterbricht die Benutzung des Gegenstands nicht. Die Slots sind von 0 bis 8 nummeriert.
 
 `"virtual_interact"` meldet dem Plugin, das eine [nur per Paket dargestellte Entität](virtual-objects.md) erzeugt hat, wenn ein Spieler sie angreift oder benutzt. `object` ist das Handle des virtuellen Objekts. Bei Angriffen fehlen `hand`, `hit` (relativ zur Entität) und `secondary` (Schleichen). Alle drei Angaben stammen vom Client. Prüfe daher alle Werte, auf die es ankommt.
 
