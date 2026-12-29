@@ -366,7 +366,7 @@ int32_t calcite_v1_connection_state_write(uint64_t ctx, uint64_t connection, con
 
 ## connection_protocol_set
 
-设置当前连接记录的客户端协议版本号，供 `connection_info` 返回并在正版模式登录时用于 X25519 会话密钥派生。在 `PRIORITY_OBSERVE` 或已被其他插件接管返回 `denied`，协议号非正返回 `bad_argument`，在 `closed`、`accepted`、认证提供程序调用、加密启动后或 configuration/play 中返回 `wrong_phase`，其他连接返回 `stale_handle`。
+设置当前连接记录的客户端协议版本号，供 `connection_info` 返回并在正版模式登录时用于 X25519 会话密钥派生。在 `PRIORITY_OBSERVE` 或已被其他插件用 `connection_translate` 接管时返回 `denied`，协议号非正返回 `bad_argument`，在 `closed`、`accepted`、认证提供程序调用、加密启动后或 configuration/play 中返回 `wrong_phase`，其他连接返回 `stale_handle`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
