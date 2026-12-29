@@ -1566,3 +1566,17 @@ Sets experience orb merging and pickup for this tick in all worlds. Each tick st
 | `combine_values` | `bool` | yes | Whether orbs of any value merge into one worth the total, up to 32,767 XP. Defaults to false, where only orbs that vanilla merges do. |
 | `pickup_limit` | `i32` | yes | How many orbs a player collects at once, from 1 to 1,024. Defaults to 1. With a delay of 0 they can come from several stacks, otherwise only from the first. |
 | `pickup_delay` | `i32` | yes | Ticks before the next pickup, from 0 to 20. Defaults to 2. |
+
+## player_natural_spawning
+
+Called once for each non-spectator on a running world tick with natural spawning enabled and ready, before cap checks. Cancelling removes this player's contribution for this tick. Another player can still allow the same chunk.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 99 | 1.76 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player, including players in creative mode. |
+| `world` | [`handle:world`](README.md#handles) | no | The player's world. |
+| `radius` | `i32` | yes | The radius in chunks, initially 8. Accepts integers from 0 to 8. Zero contributes no chunks. A pack may start only in an eligible chunk whose center is strictly closer horizontally than 16 times the radius in blocks. |

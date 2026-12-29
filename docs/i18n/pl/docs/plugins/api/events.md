@@ -1566,3 +1566,17 @@ Określa zasady łączenia i zbierania kul doświadczenia we wszystkich światac
 | `combine_values` | `bool` | tak | Czy kule o dowolnych wartościach łączą się w jedną o wartości równej sumie, do 32 767 punktów doświadczenia. Domyślnie false: łączą się tylko te kule, co w Vanilla. |
 | `pickup_limit` | `i32` | tak | Ile kul gracz zbiera naraz, od 1 do 1024. Domyślnie 1. Przy opóźnieniu 0 mogą pochodzić z wielu stosów, w przeciwnym razie tylko z pierwszego. |
 | `pickup_delay` | `i32` | tak | Liczba ticków do następnego zebrania, od 0 do 20. Domyślnie 2. |
+
+## player_natural_spawning
+
+Wywoływane raz dla każdego gracza poza trybem widza w każdym aktywnym ticku świata, gdy naturalne pojawianie się mobów jest włączone i gotowe, przed sprawdzeniem limitów. Anulowanie pomija udział tego gracza w bieżącym ticku. Inny gracz może nadal dopuścić ten sam chunk.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 99 | 1.76 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz, także w trybie kreatywnym. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat gracza. |
+| `radius` | `i32` | tak | Promień w chunkach, początkowo 8. Dozwolone są liczby całkowite od 0 do 8. Przy 0 gracz nie dodaje żadnych chunków. Grupa może zacząć się pojawiać tylko w dozwolonym chunku, którego środek leży w poziomie w odległości mniejszej niż 16 razy promień w blokach. |

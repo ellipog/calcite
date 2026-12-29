@@ -1566,3 +1566,17 @@ Legt für diesen Tick in allen Welten fest, wie Erfahrungskugeln verschmelzen un
 | `combine_values` | `bool` | ja | Ob Kugeln mit beliebigen Werten zu einer mit der Summe verschmelzen, bis zu 32.767 EP. Standard ist false, dann verschmelzen nur Kugeln wie in Vanilla. |
 | `pickup_limit` | `i32` | ja | Wie viele Kugeln ein Spieler auf einmal einsammelt, von 1 bis 1.024. Standard ist 1. Bei einer Wartezeit von 0 dürfen sie aus mehreren Stapeln kommen, sonst nur aus dem ersten. |
 | `pickup_delay` | `i32` | ja | Ticks bis zur nächsten Aufnahme, von 0 bis 20. Standard ist 2. |
+
+## player_natural_spawning
+
+Wird in jedem laufenden Welttick mit aktivierter und betriebsbereiter natürlicher Mob-Erzeugung vor der Prüfung der Obergrenzen einmal pro Spieler außerhalb des Zuschauermodus aufgerufen. Ein Abbruch nimmt den Beitrag dieses Spielers für diesen Tick zurück. Ein anderer Spieler kann denselben Chunk weiterhin zulassen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 99 | 1.76 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, auch im Kreativmodus. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Spielers. |
+| `radius` | `i32` | ja | Der Radius in Chunks, anfangs 8. Erlaubt sind ganze Zahlen von 0 bis 8. Bei 0 trägt der Spieler keine Chunks bei. Eine Gruppe kann nur in einem zulässigen Chunk entstehen, dessen Mitte horizontal weniger als das 16-Fache des Radius in Blöcken entfernt ist. |

@@ -85,7 +85,7 @@ import server.mining_samples.{sparse_samples}
 import server.bound_menu.{keeps_bound}
 import plugin.abi_v1.{CAP_WORLD_WRITE, CAP_MINE_AS_PLAYER, CAP_MINE_FROM_ORIGIN, CAP_MINING_OBSERVER, CAP_VISIBILITY_CONTROL, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
 import plugin.abi_v1.{EVENT_PROJECTILE_FIRED, EVENT_PROJECTILE_PREPARE, PROJECTILE_PHASE_LAUNCH, PROJECTILE_PHASE_LOAD}
-import plugin.abi_v1.{EVENT_PLAYER_ADVANCEMENT_AWARDED, EVENT_PROJECTILE_LAUNCH}
+import plugin.abi_v1.{EVENT_PLAYER_ADVANCEMENT_AWARDED, EVENT_PLAYER_NATURAL_SPAWNING, EVENT_PROJECTILE_LAUNCH}
 import plugin.abi_v1.{EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_RESUME}
 import plugin.restore.{RestoreRequest, as_given, same_stacks, stacks_in}
@@ -521,6 +521,7 @@ import world.path_finder.{Node as PathNode}
 import world.plugin_mobs.{OwnSlot, PluginMob, PluginMobs, plugin_key}
 import world.plugin_types.{plugin_types_id}
 import world.pos.{BlockPos, ChunkPos}
+import world.spawn_area.{NATURAL_RADIUS, SpawnArea}
 import world.change_log.{CHANGE_ENTITY_PUT, CHANGE_ITEM_MADE, CHANGE_ITEM_TAKEN, ChangeCause, HeldView, ItemNote, held_changes, same_tag as same_data, slot_stack, slots_held, tag_bytes, whole_tag_bytes, with_slots}
 import world.edits.{COPY_BIOMES, COPY_ENTITIES, Copying, EDIT_ANY, EDIT_BYTES, EDIT_DONE, EDIT_RUNNING, EDIT_STOPPED, EditJob, EditRow, MAX_EDIT_RATE, MAX_UNDO_ROW, ROW_ADD, ROW_BIOME, ROW_BLOCK, ROW_BOX, ROW_LINE, ROW_MIX, ROW_REMOVE, ROW_SET, ROW_SLOTS, ROW_TURN, SlotEdit, Turn, put_slot, row_at, slots_in}
 import world.guards.{BLOCKS, ENTITIES, GuardMessage, GuardSet, Guards, ITEMS, Kinds, guard_bytes, guards_id}
@@ -32238,13 +32239,15 @@ impl Network {
         let audit_at = if self.weather_loan_audit { some(unsafe { Instant.now() }) } else { none }
         let ph = audit_at != none
         var pre_mark = unsafe { Instant.now() }
-        let players = self.level_players(d)
+        let order = self.players_in_order(d, none)
+        let players = self.spawner_players(order)
         var near = List<(f64, f64)>()
         for p in players {
             if not p.spectator {
                 near.push((p.x, p.z))
             }
         }
+        let area: SpawnArea? = if near.is_empty() { none } else { self.natural_spawn_area(d, order, players) }
         // The categories that may spawn, `getFilteredSpawningCategories`, while `spawn_mobs` is
         // on: creatures only every 400 ticks (D317), each under the level's cap (CAL-156). The
         // mobs are counted, `createState`, while it's off too, as each one's biome read for its
@@ -32358,14 +32361,23 @@ impl Network {
                     let (n, ahead) = check_spawning_chunks(self.levels[d], chunks, mut state, border, keep_ticking, whole, mut eligible, mut extra)
                     eligible_count = n
                     checks = ahead
+                    // Leave the shuffle, light reads and chunk ticks in their original order.
+                    if n == 0usize {
+                        extra.clear()
+                    } else if let selected = area {
+                        for i in 0..eligible.len() {
+                            if eligible[i] and not selected.contains(chunks[i]) {
+                                eligible[i] = false
+                                eligible_count -= 1
+                            }
+                        }
+                    }
                 }
                 self.spawn_phases.pre_eligible += lap(ph, mut pre_mark)
                 if eligible_count > 0usize {
                     place = some(self.spawn_place(d, players.copy(), spawning))
                     self.making = some(self.level_making(d))
                     self.spawn_phases.pre_place += lap(ph, mut pre_mark)
-                } else {
-                    extra.clear()
                 }
             }
         } else if not spawning.is_empty() and ready {
@@ -32569,7 +32581,11 @@ impl Network {
         if not ran_hoisted {
             for pos in chunks {
                 let c0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
-                if masks.is_empty() {
+                let excluded = if let selected = area { not selected.contains(pos) } else { false }
+                if excluded {
+                    // Inhabited time and thunder precede the empty category check.
+                    self.tick_spawning_chunk(d, pos, [], none)
+                } else if masks.is_empty() {
                     if ROUTED == 2 {
                         self.tick_spawning_chunk_with(d, pos, spawning, place, mut caller, none, caps, mut tally)
                     } else {
@@ -35344,18 +35360,10 @@ impl Network {
     // The players in the dimension at `d` as the spawners see them, in the order they came into
     // its level, as `ServerLevel.players()` has them.
     fn level_players(self, d: usize) -> List<SpawnerPlayer> {
-        var order = List<(u64, usize)>()
-        for slot in 0..self.connections.len() {
-            if self.playing(slot) {
-                if let cx_cb_22785 = self.connections[slot] {
-                    let c = cx_cb_22785.value else panic("empty conn")
-                    if c.player.dim == d and not c.player.removed {
-                        order.push((c.player.entered, slot))
-                    }
-                }
-            }
-        }
-        order.sort()
+        return self.spawner_players(self.players_in_order(d, none))
+    }
+
+    fn spawner_players(self, order: List<(u64, usize)>) -> List<SpawnerPlayer> {
         var out = List<SpawnerPlayer>()
         for (_, slot) in order {
             if let cx_cb_22795 = self.connections[slot] {
@@ -35364,6 +35372,58 @@ impl Network {
             }
         }
         return out
+    }
+
+    // A closing player can still count towards spawning until the connection
+    // tick, but has already left the plugin directory. Keep that player's
+    // ordinary contribution without publishing a stale handle.
+    fn natural_spawn_subject(self, d: usize, entry: (u64, usize)) -> u64? {
+        let (entered, slot) = entry
+        if self.stands_in(slot) { return none }
+        let holder = self.connections[slot] else return none
+        let c = holder.value else return none
+        if c.profile == none or c.closing or c.gone or c.player.removed or c.player.dim != d or c.player.entered != entered { return none }
+        return some(plugin_player(c))
+    }
+
+    // Called on the server thread, before lending the level's spawning state or
+    // starting any worker turns. The ordinary player list still sets the caps
+    // and keeps mobs away from players, including those who opt out.
+    fn natural_spawn_area(mut self, d: usize, order: List<(u64, usize)>, players: List<SpawnerPlayer>) -> SpawnArea? {
+        if not self.plugins_listen(EVENT_PLAYER_NATURAL_SPAWNING) or self.dry != none { return none }
+        if not self.spawn_mobs_in(d) or not self.world.natural_ready() { return none }
+        let frame = self.region_frame()
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("player"), Tag.Long(0))
+        fields.insert(String("world"), Tag.Long(i64.wrap(frame.worlds.value[d].0)))
+        fields.insert(String("radius"), Tag.Int(NATURAL_RADIUS))
+        var event = Tag.Compound(fields)
+        var input = List<u8>()
+        var area: SpawnArea? = none
+        for (i, p) in players.enumerate() {
+            if p.spectator { continue }
+            let player = self.natural_spawn_subject(d, order[i]) else {
+                if let selected = mut area { selected.include(p.x, p.z, NATURAL_RADIUS) }
+                continue
+            }
+            if let Tag.Compound(values) = mut event { values["player"] = Tag.Long(i64.wrap(player)) }
+            input.clear()
+            event.write_any(mut input)!
+            let x = i32.saturate(p.x.floor())
+            let z = i32.saturate(p.z.floor())
+            let reply = self.framed_region_event(frame, d, EVENT_PLAYER_NATURAL_SPAWNING, input, x, z, none, 0, [])
+            let radius = if reply.cancelled { 0 } else if let Tag.Int(r) = reply.field("radius") { r } else { NATURAL_RADIUS }
+            if radius != NATURAL_RADIUS and area == none {
+                // Until the first change the ordinary chunk list already suffices.
+                var prior = SpawnArea {}
+                for j in 0..i {
+                    if not players[j].spectator { prior.include(players[j].x, players[j].z, NATURAL_RADIUS) }
+                }
+                area = some(prior)
+            }
+            if let selected = mut area { selected.include(p.x, p.z, radius) }
+        }
+        return area
     }
 
     // The boxes of the players `level_players` gives, in its order, as their poses and scales
