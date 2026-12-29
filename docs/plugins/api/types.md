@@ -650,6 +650,17 @@ Why an entity spawned.
 | `conversion` | 8 | Another entity converting, such as a zombie villager curing. |
 | `other` | 9 | Anything else, such as a drop, a projectile, a falling block, a golem that's built or a raid. |
 
+### OrbSource
+
+The award that created an experience orb.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `bottle` | 0 | An experience bottle broke. |
+| `trade` | 1 | A merchant rewarded a trade. |
+| `breeding` | 2 | Animals bred. |
+| `fishing` | 3 | A player reeled in a catch. |
+
 ### WorldgenStage
 
 The chunk generation stages a worldgen provider can replace or wrap.

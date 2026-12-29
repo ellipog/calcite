@@ -369,6 +369,7 @@ En entitet er på vei inn i en verden, uansett hva den kommer av. Avbryter du, k
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nei | Hvorfor entiteten spawner. |
 | `parent` | [`handle:entity`](README.md#handles) | nei | Satt når en shulker deler seg: den opprinnelige shulkeren, som allerede har teleportert seg. Hvis du avbryter, blir kopien borte og originalen blir på målstedet. Senere versjoner kan ta det med for andre entiteter også, så sjekk typen til entiteten. Valgfritt. |
+| `orb_source` | [`enum:OrbSource`](types.md#orbsource) | nei | Hva som ga den nye erfaringskulen, hvis det er kjent. Fra 1.94. Valgfritt. |
 
 ## entity_remove
 

@@ -20,7 +20,7 @@ import plugin.service_host.{LiveInputs}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.ids.{packet_names}
-import protocol.play.{ServerboundInteract, ServerboundPlayerAction}
+import protocol.play.{ServerboundContainerClose, ServerboundInteract, ServerboundPlayerAction, ServerboundSelectTrade}
 import protocol.state.{Bound, State}
 import resources.identifier.{Identifier}
 import server.i18n.{Locale}
@@ -37,13 +37,14 @@ import std.pool.{set_workers}
 import storage.level.{Spawn}
 import storage.players.{PlayerFiles}
 import storage.world_gen.{WorldGenSettings}
-import test.support.hostile.{Rig, Vanilla, answer, load_nether, load_vanilla_data, load_vanilla_data_for, open_server, open_server_on, packet, stopped, use_item, use_on}
+import test.support.hostile.{Rig, Vanilla, answer, click_slot, load_nether, load_vanilla_data, load_vanilla_data_for, open_server, open_server_on, packet, stopped, use_item, use_on}
 import test.support.hurt_crowd.{same_run, scene}
 import test.support.plugin_fixture.{build_plugin, case_workers, closed, fixture_runtimes, published, run_child_on}
 import world.digging.{DROP_ITEM}
 import world.level_queue.{LATE_SPAWNS, MAX_SPAWN_CHAIN}
 import world.entity_facts.{AMBIENT, AXOLOTLS, MONSTER, UNDERGROUND_WATER_CREATURE, WATER_AMBIENT, WATER_CREATURE}
 import world.natural.{MobSettings, max_per_chunk}
+import world.menu.{QUICK_MOVE}
 import world.pos.{BlockPos}
 
 // Whatever lives glows once it's there. The plugin lets nothing come north of z = 0 but what a command
@@ -54,6 +55,7 @@ import world.pos.{BlockPos}
 // comes, and spawns a pig for each that's hurt. What comes by itself south of z = 0 is in none of these.
 const GATE: str = #"
 import calcite.{AbiError, BlockBox, BlockPos, Entity, LOG_LEVEL_INFO, REGISTRY_DAMAGE_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_MOB_EFFECT, RegionCtx, RegistryEntry, SPAWN_REASON_COMMAND, SPAWN_REASON_NATURAL, STATUS_BAD_ARGUMENT, STATUS_DENIED, Vec3}
+import calcite.{ORB_SOURCE_BOTTLE, ORB_SOURCE_BREEDING, ORB_SOURCE_FISHING, ORB_SOURCE_TRADE}
 import calcite.attrs.{Priority, command, on, plugin}
 import calcite.kit.{Event, Source, Text, str_required}
 
@@ -126,6 +128,13 @@ pub fn asked(ctx: RegionCtx, e: Event) ! AbiError {
     let reason = e.get<i32>("reason") else fail AbiError { code: -1 }
     let at = try ctx.entity_snapshot(Entity { raw: raw })
     let kind = try kind_of(ctx, at.kind)
+    if let source = e.get<u32>("orb_source") {
+        assert(kind == "experience_orb")
+        var edit = e.copy()
+        let err(problem) = edit.set(ctx, "orb_source", ORB_SOURCE_BREEDING) else fail AbiError { code: -1 }
+        assert(problem.code == STATUS_DENIED)
+        if source == ORB_SOURCE_TRADE { try Event.cancel(ctx, true) }
+    }
     let lane = if u32.wrap(reason) == SPAWN_REASON_NATURAL and at.z >= 0.0 { 0 } else { i32.saturate(at.z.floor()) }
     if lane == -1 or (lane < 0 and u32.wrap(reason) != SPAWN_REASON_COMMAND) { try Event.cancel(ctx, true) }
     if (lane == 2 and kind == "zombie") or (lane == 3 and kind == "pig") { try Event.cancel(ctx, true) }
@@ -166,7 +175,18 @@ pub fn hurt(ctx: RegionCtx, e: Event) ! AbiError {
 @on("entity_spawn", priority: Priority.Observe)
 pub fn seen(ctx: RegionCtx, e: Event) ! AbiError {
     let at = try ctx.entity_snapshot(Entity { raw: e.get<u64>("entity")! })
-    let kind = try kind_of(ctx, at.kind)
+    var kind = try kind_of(ctx, at.kind)
+    if let source = e.get<u32>("orb_source") {
+        assert(kind == "experience_orb")
+        let award = match source {
+            ORB_SOURCE_BOTTLE => "bottle",
+            ORB_SOURCE_TRADE => "trade",
+            ORB_SOURCE_BREEDING => "breeding",
+            ORB_SOURCE_FISHING => "fishing",
+            _ => fail AbiError { code: -1 },
+        }
+        kind = "{kind} {award}"
+    }
     try ctx.log(LOG_LEVEL_INFO, "{kind} {REASONS[usize.wrap(e.get<i32>("reason")!)]} {try ctx.event_cancelled()}")
     if kind.contains("golem") or kind == "wither" or kind == "falling_block" or kind == "tnt" { try ctx.log(LOG_LEVEL_INFO, "as {at.uuid_most} {at.uuid_least} {at.health}") }
 }
@@ -394,7 +414,9 @@ fn bred(rig: mut Rig, trace: mut List<String>) {
     for z in [7, -7] {
         for x in [6, 8] { rig.console("summon cow {x}.0 -60 {mid(z)} \{InLove:600\}") }
     }
-    _ = hears(mut rig, mut trace, ["cow breeding false", "cow breeding true", "experience_orb other false", "experience_orb other true"], 400)
+    let came = hears(mut rig, mut trace, ["cow breeding false", "cow breeding true", "experience_orb breeding other false", "experience_orb breeding other true"], 400)
+    check(came.filter(|s| s.starts_with("experience_orb breeding ")).len() == 2, "breeding awards: {came}")
+    check(counted(mut rig, half("experience_orb", -1)) == 0, String("a refused breeding award"))
     check(counted(mut rig, half("cow", 1)) == 3 and counted(mut rig, half("cow", -1)) == 2, String("the calves"))
     let after = quiet(mut rig, mut trace, 40)
     check(not after.any(|l| l.contains("breeding")), "refused, its parents go on: {after}")
@@ -637,7 +659,7 @@ fn dropped(rig: mut Rig, trace: mut List<String>, steve: usize) {
         _ = hears(mut rig, mut trace, ["{kind} other false", "{kind} other true"], 10)
         check(counted(mut rig, half(kind, -1)) == 0, "a refused {kind}")
         for z in [16, -16] { passes(mut rig, "unless items block 6 -60 {z} container.* *") }
-        if item == "experience_bottle" { _ = hears(mut rig, mut trace, ["experience_orb other false", "experience_bottle gone discarded"], 100) }
+        if item == "experience_bottle" { _ = hears(mut rig, mut trace, ["experience_orb bottle other false", "experience_bottle gone discarded"], 100) }
         clear(mut rig, mut trace)
     }
 
@@ -796,7 +818,51 @@ fn natural(rig: mut Rig, trace: mut List<String>, steve: usize) {
     clear(mut rig, mut trace)
 }
 
-fn session(rig: mut Rig) -> List<String> {
+// A summoned orb needs no award source. Refusing a trade's orb still pays for the sale.
+fn orb_awards(rig: mut Rig, trace: mut List<String>, steve: usize, splash: i32) {
+    steve_to(mut rig, steve, 0.5, 0)
+    rig.clients[steve].listening = true
+    rig.console("summon experience_orb 10.5 -60 2.5 \{Value:3s\}")
+    _ = hears(mut rig, mut trace, ["experience_orb command false"], 2)
+    clear(mut rig, mut trace)
+
+    rig.console("clear Steve")
+    rig.console(#"summon villager 0.5 -60 2.5 {NoAI:1b,VillagerData:{profession:"minecraft:farmer",type:"minecraft:plains",level:1},Offers:{Recipes:[{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:bread",count:1},rewardExp:1b}]}}"#)
+    rig.tick()
+    let trader = rig.clients[steve].seen[rig.clients[steve].seen.len() - 1]
+    rig.send(steve, packet(ServerboundInteract { entity_id: trader, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick()
+    rig.console("give Steve minecraft:emerald")
+    rig.send(steve, packet(ServerboundSelectTrade { item: 0 }, State.Play))
+    rig.tick()
+    let menu = rig.clients[steve].container
+    let state = rig.clients[steve].state_id
+    rig.send(steve, click_slot(menu, state, 2, 0, QUICK_MOVE))
+    rig.tick()
+    let sale = hears(mut rig, mut trace, ["experience_orb trade other true"], 4)
+    check(sale.filter(|s| s.starts_with("experience_orb ")).len() == 1, "trade awards: {sale}")
+    let sold = answer(mut rig, "clear Steve minecraft:bread 0")
+    check(sold.contains("Found 1 matching item"), "the sale was lost: {sold}")
+    passes(mut rig, "unless entity @e[type=experience_orb]")
+    rig.send(steve, packet(ServerboundContainerClose { container_id: menu }, State.Play))
+    clear(mut rig, mut trace)
+
+    // Reel in the first real bite, marked by the bobber's splash.
+    rig.console("fill -4 -62 2 4 -61 12 water")
+    rig.console("item replace entity Steve weapon.mainhand with fishing_rod[enchantments=\{lure:3\}]")
+    rig.tick()
+    rig.clients[steve].sound_ids.clear()
+    rig.send(steve, use_item(10, 0.0f32, 20.0f32))
+    for _ in 0..750 {
+        rig.tick_step()
+        if rig.clients[steve].sound_ids.contains(splash) { break }
+    }
+    check(rig.clients[steve].sound_ids.contains(splash), String("no fishing bite"))
+    rig.send(steve, use_item(11, 0.0f32, 20.0f32))
+    _ = hears(mut rig, mut trace, ["experience_orb fishing other false"], 4)
+}
+
+fn session(rig: mut Rig, splash: i32) -> List<String> {
     var trace = List<String>()
     for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule random_tick_speed 0", "time set midnight", "difficulty hard"] { rig.console(String(c)) }
     let steve = rig.join("Steve")
@@ -820,6 +886,7 @@ fn session(rig: mut Rig) -> List<String> {
     went(mut rig, mut trace, steve)
     let back = neither(mut rig, mut trace, steve)
     natural(mut rig, mut trace, back)
+    orb_awards(mut rig, mut trace, back, splash)
     return trace
 }
 
@@ -833,6 +900,8 @@ fn recorded(dir: String) {
     let net = Net.new()!
     var link = Link.record(net)
     let (vanilla, host) = load_vanilla_data_for(host_of("gate", home, home, mut link))
+    let sounds = vanilla.registries.value.find_builtin(String("sound_event"))!
+    let splash = vanilla.registries.value.builtin[sounds].id_named(String("entity.fishing_bobber.splash"))!
     var server = open_server_on(vanilla, link, join(home.copy(), "world"), true)
     server.install_plugins(host)
     let port = server.listen("127.0.0.1", 0)!
@@ -843,7 +912,7 @@ fn recorded(dir: String) {
     rig.server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(PlayerFiles { folder: players.copy() }))
     rig.server.open_saving(PlayerFiles { folder: players }, join(home.copy(), "world"))
     rig.server.reseed_levels(0, 2896)
-    let trace = session(mut rig)
+    let trace = session(mut rig, splash)
     stopped(mut rig)
     _ = rig.server.take_logs()
     write_text(join(dir.copy(), "spawns.txt"), trace.join("\n"))!

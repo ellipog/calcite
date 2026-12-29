@@ -369,6 +369,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | いいえ | エンティティが出現する理由。 |
 | `parent` | [`handle:entity`](README.md#handles) | いいえ | シュルカーが分裂したときに設定され、すでにテレポートした元のシュルカーを指します。キャンセルすると新しい個体は出現せず、元の個体は移動先に残ります。今後のバージョンで他の出現にも設定される可能性があるため、エンティティの種類を確認してください。 省略できます。 |
+| `orb_source` | [`enum:OrbSource`](types.md#orbsource) | いいえ | 新しい経験値オーブが発生したきっかけ。判明している場合のみ。1.94 以降。 省略できます。 |
 
 ## entity_remove
 

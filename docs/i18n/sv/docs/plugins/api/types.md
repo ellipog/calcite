@@ -650,6 +650,17 @@ Varför en entitet spawnade.
 | `conversion` | 8 | En annan entitet som omvandlas, som en zombiebybo som botas. |
 | `other` | 9 | Allt annat, som ett släppt föremål, en projektil, ett fallande block, en golem som byggs eller en räd. |
 
+### OrbSource
+
+Belöningen som skapade ett erfarenhetsklot.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `bottle` | 0 | En erfarenhetsflaska gick sönder. |
+| `trade` | 1 | En handlare gav en belöning för en affär. |
+| `breeding` | 2 | Djur parade sig. |
+| `fishing` | 3 | En spelare drog in en fångst. |
+
 ### WorldgenStage
 
 Stegen i chunkgenereringen som en leverantör av världsgenerering kan ersätta eller omsluta.

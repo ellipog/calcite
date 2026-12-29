@@ -650,6 +650,17 @@ Przyczyna pojawienia się bytu.
 | `conversion` | 8 | Przemiana innego bytu, np. wyleczenie osadnika zombie. |
 | `other` | 9 | Wszystko inne, np. upuszczony przedmiot, pocisk, spadający blok, zbudowany golem lub najazd. |
 
+### OrbSource
+
+Nagroda, która utworzyła kulę doświadczenia.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `bottle` | 0 | Rozbiła się butelka z doświadczeniem. |
+| `trade` | 1 | Kupiec przyznał nagrodę za wymianę. |
+| `breeding` | 2 | Zwierzęta się rozmnożyły. |
+| `fishing` | 3 | Gracz wyciągnął zdobycz na wędce. |
+
 ### WorldgenStage
 
 Etapy generowania chunka, które dostawca generatora świata może zastąpić lub otoczyć własną logiką.
