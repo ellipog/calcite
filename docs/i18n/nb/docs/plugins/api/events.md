@@ -516,6 +516,9 @@ En spiller eller en annen entitet er på vei gjennom en portal, før utgangen by
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `from` | [`handle:world`](README.md#handles) | nei | Verdenen den forlater. |
 | `to` | [`handle:world`](README.md#handles) | nei | Verdenen den skal til. |
+| `gateway_exact` | `bool` | nei | Bare for en End-port. Angir om porten bruker den nøyaktige blokken den er knyttet til. Valgfritt. |
+| `gateway_link` | `block_pos` | nei | Den lagrede utgangsblokken, hvis den finnes. Søket kan velge et annet landingssted. Valgfritt. |
+| `gateway_destination` | `vec3` | ja | Nøyaktig landingssted for denne reisen i samme verden. Krever `world_write`. Valgfritt. |
 
 ## chunk_load
 

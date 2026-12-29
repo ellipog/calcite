@@ -702,7 +702,7 @@ Serwer wywołuje `"container_close"` raz przy zamknięciu lub zastąpieniu otwar
 | `"projectile_prepare"` | Tak | `player`, `hand`, `item`, `ammo`?, `phase`, `power`? |
 | `"explosion"` | Tak | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
 | `"entity_target"` | Tak | `entity`, `target`*? |
-| `"portal_use"` | Tak | `entity`, `from`, `to` |
+| `"portal_use"` | Tak | `entity`, `from`, `to`, `gateway_exact`?, `gateway_link`?, `gateway_destination`*? |
 
 Przy następnej barierze wtyczek `"entity_target"` porównuje cel sprzed pierwszej zmiany w turze moba z jego obecnym celem. Jeśli są takie same, serwer nie wywołuje zdarzenia. Anulowanie przywraca poprzedni cel, jeśli jest nadal dostępny, a w przeciwnym razie usuwa cel. Nie cofa ataku, który mob już wykonał.
 
@@ -768,6 +768,8 @@ Pole `shooter` to uchwyt bytu gracza. Uchwyt `projectile` nie ma migawki, dopók
 Obowiązują zwykłe budżety klienta. Jeśli budżet się wyczerpie i serwer pominie funkcję obsługi, która mogłaby anulować strzał, może zablokować wystrzelenie. Użycie przedmiotu nadal się liczy. Podczas tego zdarzenia `inventory_set` na ekwipunku gracza, którego ono dotyczy, zwraca `STATUS_CONFLICT`. Zmiany w ekwipunku zaplanuj na czas po zakończeniu akcji.
 
 Serwer wywołuje `"portal_use"` jeden raz, gdy gracz lub inny byt ma przejść przez portal do Netheru, portal do Endu lub bramę Endu, a także gdy gracz w trybie widza kliknie taki portal. Zdarzenie następuje przed utworzeniem wyjścia, więc po anulowaniu nie powstanie nowy portal, platforma w Endzie ani wyjście z bramy. Gracz, który wszedł do portalu, po anulowaniu musi z niego wyjść i odczekać 10 ticków przed kolejną próbą. Pozostałe byty muszą spędzić poza portalem 300 ticków. W przypadku łódek, wagoników i mobów dosiadanych przez gracza wystarczy 10 ticków, a dla pocisków 2 ticki. Pasażerowie, w tym gracze, podróżują razem z bytem bez osobnego zdarzenia. Aby wysłać gracza w inne miejsce, anuluj zdarzenie i wywołaj `player_teleport`. To kończy podróż przez portal. W przypadku innego bytu anuluj zdarzenie i wywołaj `entity_teleport`. Jeśli potrzebujesz dokładnej pozycji wyjścia, użyj zdarzenia `"player_teleport"` z przyczyną `portal`. Napisy końcowe i podróże zablokowane przez regułę gry `allow_entering_nether_using_portals` nie wywołują tego zdarzenia.
+
+`gateway_exact` Tylko dla bramy Endu. Określa, czy brama używa dokładnie wskazanego bloku. `gateway_link` Zapisany blok wyjściowy, jeśli istnieje. Wyszukiwanie może wskazać inne miejsce lądowania. `gateway_destination` Dokładne miejsce lądowania dla tej podróży w tym samym świecie. Wymaga `world_write`. Wpisz do `gateway_destination` końcowe współrzędne wraz z wybranym przesunięciem. Chunk z bytami musi być już wczytany i dostępny dla tego wywołania. Serwer pomija szukanie i budowę wyjścia, zachowując połączenie. Usuń pole, aby przywrócić zwykłe lądowanie. Anulowanie ma pierwszeństwo. W przypadku gracza jak zwykle następuje `player_teleport`.
 
 Zdarzenia trafień, obrażeń, leczenia i podróży bytów występują pojedynczo w wątku serwera. W obrębie regionu ich kolejność odpowiada kolejności aktualizacji bytów w ticku. Nie zakładaj określonej kolejności między regionami.
 

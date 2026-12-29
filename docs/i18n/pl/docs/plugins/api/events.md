@@ -516,6 +516,9 @@ Gracz lub inny byt ma przejść przez portal. Zdarzenie występuje przed utworze
 | `entity` | [`handle:entity`](README.md#handles) | nie | Byt. |
 | `from` | [`handle:world`](README.md#handles) | nie | Świat, który byt opuszcza. |
 | `to` | [`handle:world`](README.md#handles) | nie | Świat, do którego byt przechodzi. |
+| `gateway_exact` | `bool` | nie | Tylko dla bramy Endu. Określa, czy brama używa dokładnie wskazanego bloku. Opcjonalne. |
+| `gateway_link` | `block_pos` | nie | Zapisany blok wyjściowy, jeśli istnieje. Wyszukiwanie może wskazać inne miejsce lądowania. Opcjonalne. |
+| `gateway_destination` | `vec3` | tak | Dokładne miejsce lądowania dla tej podróży w tym samym świecie. Wymaga `world_write`. Opcjonalne. |
 
 ## chunk_load
 
