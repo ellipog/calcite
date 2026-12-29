@@ -613,7 +613,7 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | `"entity_target"` | 是 | `entity`、`target`*? |
 | `"entity_combust"` | 是 | `entity`, `seconds`*, `by`?, `why`, `gone`? |
 | `"entity_interact"` | 是 | `entity`, `world`, `pos`, `how` |
-| `"entity_mount"` | 是 | `entity`, `vehicle`, `on`, `asked` |
+| `"entity_mount"` | 是 | `entity`, `vehicle`, `on`, `asked`, `gone`? |
 | `"vehicle_damage"` | 是 | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `breaks`, `gone`? |
 | `"vehicle_move"` | 否 | `entity`, `world`, `from`, `to`, `from_yaw`, `from_pitch`, `yaw`, `pitch` |
 | `"hanging_break"` | 是 | `entity`, `cause`, `by`?, `direct`?, `source`?, `item`, `gone`? |

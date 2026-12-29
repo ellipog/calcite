@@ -613,7 +613,7 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 | `"entity_target"` | sim | `entity`, `target`*? |
 | `"entity_combust"` | sim | `entity`, `seconds`*, `by`?, `why`, `gone`? |
 | `"entity_interact"` | sim | `entity`, `world`, `pos`, `how` |
-| `"entity_mount"` | sim | `entity`, `vehicle`, `on`, `asked` |
+| `"entity_mount"` | sim | `entity`, `vehicle`, `on`, `asked`, `gone`? |
 | `"vehicle_damage"` | sim | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `breaks`, `gone`? |
 | `"vehicle_move"` | não | `entity`, `world`, `from`, `to`, `from_yaw`, `from_pitch`, `yaw`, `pitch` |
 | `"hanging_break"` | sim | `entity`, `cause`, `by`?, `direct`?, `source`?, `item`, `gone`? |

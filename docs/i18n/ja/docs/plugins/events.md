@@ -613,7 +613,7 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 | `"entity_target"` | はい | `entity`, `target`*? |
 | `"entity_combust"` | はい | `entity`, `seconds`*, `by`?, `why`, `gone`? |
 | `"entity_interact"` | はい | `entity`, `world`, `pos`, `how` |
-| `"entity_mount"` | はい | `entity`, `vehicle`, `on`, `asked` |
+| `"entity_mount"` | はい | `entity`, `vehicle`, `on`, `asked`, `gone`? |
 | `"vehicle_damage"` | はい | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `breaks`, `gone`? |
 | `"vehicle_move"` | いいえ | `entity`, `world`, `from`, `to`, `from_yaw`, `from_pitch`, `yaw`, `pitch` |
 | `"hanging_break"` | はい | `entity`, `cause`, `by`?, `direct`?, `source`?, `item`, `gone`? |

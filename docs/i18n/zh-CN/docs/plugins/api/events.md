@@ -1537,7 +1537,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 
 ## player_fish
 
-玩家抛出或收回钓鱼竿。取消抛竿后浮漂不会进入世界；取消其他情况会让浮漂留在原处。
+玩家抛出或收回钓鱼竿，或有鱼咬钩。取消抛竿后浮漂不会进入世界；取消咬钩会让鱼松口；取消其他情况会让浮漂留在原处。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -1547,7 +1547,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `hook` | [`handle:entity`](README.md#handles) | 否 | 浮漂。 |
-| `state` | `str` | 否 | 抛竿时为 `fishing`，其他为 `caught_fish`、`caught_entity`、`in_ground` 或 `reel_in`。 |
+| `state` | `str` | 否 | 抛竿时为 `fishing`，其他为 `caught_fish`、`caught_entity`、`in_ground` 或 `reel_in`，鱼咬钩时为 `bite`。 |
 | `caught` | [`handle:entity`](README.md#handles) | 否 | 玩家拉过来的实体，或钓到的物品；物品尚未进入世界，可以更改。 可选。 |
 | `xp` | `i32` | 是 | 钓获给予的经验。不小于 0。 |
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 持钓鱼竿的手。 |
@@ -1630,6 +1630,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `vehicle` | [`handle:entity`](README.md#handles) | 否 | 被骑乘的实体。 |
 | `on` | `bool` | 否 | 是否为骑上。 |
 | `asked` | `bool` | 否 | 取消是否能够阻止。 |
+| `gone` | `nbt` | 否 | 所骑乘的对象已经不在时的信息，例如被移除的矿车。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。 可选。 |
 
 ## vehicle_damage
 
@@ -4210,7 +4211,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 
 ## player_loaded
 
-玩家的客户端表示已加载玩家周围的世界，或者在玩家加入或重生后的 60 刻内没有表示。在此之前，服务器不理会玩家的移动和操作。
+玩家的客户端表示已加载玩家周围的世界，或者在玩家加入或重生后的 60 刻内没有表示。在此之前，服务器不理会玩家的移动和操作。玩家前往另一个世界、客户端加载完该世界时也会触发，但服务器不会为此等待。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |

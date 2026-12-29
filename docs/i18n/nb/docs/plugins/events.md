@@ -613,7 +613,7 @@ En `"block_break"` kan ikke avbrytes etter at en belønning for et advancement h
 | `"entity_target"` | ja | `entity`, `target`*? |
 | `"entity_combust"` | ja | `entity`, `seconds`*, `by`?, `why`, `gone`? |
 | `"entity_interact"` | ja | `entity`, `world`, `pos`, `how` |
-| `"entity_mount"` | ja | `entity`, `vehicle`, `on`, `asked` |
+| `"entity_mount"` | ja | `entity`, `vehicle`, `on`, `asked`, `gone`? |
 | `"vehicle_damage"` | ja | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `breaks`, `gone`? |
 | `"vehicle_move"` | nei | `entity`, `world`, `from`, `to`, `from_yaw`, `from_pitch`, `yaw`, `pitch` |
 | `"hanging_break"` | ja | `entity`, `cause`, `by`?, `direct`?, `source`?, `item`, `gone`? |

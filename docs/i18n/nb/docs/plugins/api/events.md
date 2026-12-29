@@ -1537,7 +1537,7 @@ En mob, en spiller, en gjenstand på bakken eller en erfaringskule har tatt fyr,
 
 ## player_fish
 
-En spiller kaster ut en fiskestang eller drar den inn. Avbryter du et kast, kommer kroken ikke inn i verdenen, og avbryter du resten, blir kroken der den er.
+En spiller kaster ut en fiskestang eller drar den inn, eller en fisk biter på kroken. Avbryter du et kast, kommer kroken ikke inn i verdenen, avbryter du et bitt, slipper fisken taket, og avbryter du resten, blir kroken der den er.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -1547,7 +1547,7 @@ En spiller kaster ut en fiskestang eller drar den inn. Avbryter du et kast, komm
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `hook` | [`handle:entity`](README.md#handles) | nei | Kroken. |
-| `state` | `str` | nei | `fishing` når de kaster, `caught_fish`, `caught_entity`, `in_ground` eller `reel_in`. |
+| `state` | `str` | nei | `fishing` når de kaster, `caught_fish`, `caught_entity`, `in_ground`, `reel_in`, eller `bite` når en fisk biter. |
 | `caught` | [`handle:entity`](README.md#handles) | nei | Entiteten de drar inn, eller gjenstanden de fikk, som ikke er i verdenen ennå og kan endres. Valgfritt. |
 | `xp` | `i32` | ja | Erfaringen en fangst gir. Ikke under 0. |
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder stangen. |
@@ -1630,6 +1630,7 @@ En entitet eller en spiller setter seg på en annen entitet, eller går av den. 
 | `vehicle` | [`handle:entity`](README.md#handles) | nei | Det den rir på. |
 | `on` | `bool` | nei | Om den setter seg på. |
 | `asked` | `bool` | nei | Om det kan hindres ved å avbryte. |
+| `gone` | `nbt` | nei | Det den satt på, hvis det er borte allerede, som en gruvevogn som ble fjernet. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Valgfritt. |
 
 ## vehicle_damage
 
@@ -4210,7 +4211,7 @@ En klient under konfigurasjon er i ferd med å få reglene for oppførsel, som s
 
 ## player_loaded
 
-Klienten til en spiller sier at den har lastet inn verdenen rundt spilleren, eller har ikke sagt det innen 60 ticks etter at spilleren kom inn eller gjenoppsto. Fram til da ser serveren bort fra hvordan spilleren beveger seg og hva spilleren gjør.
+Klienten til en spiller sier at den har lastet inn verdenen rundt spilleren, eller har ikke sagt det innen 60 ticks etter at spilleren kom inn eller gjenoppsto. Fram til da ser serveren bort fra hvordan spilleren beveger seg og hva spilleren gjør. Hendelsen kommer også når klienten har lastet inn en annen verden spilleren har reist til, og det venter serveren ikke på.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |

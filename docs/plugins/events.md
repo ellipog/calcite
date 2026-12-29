@@ -613,7 +613,7 @@ A `"block_break"` can't be cancelled once the advancement rewards it sets off ru
 | `"entity_target"` | yes | `entity`, `target`*? |
 | `"entity_combust"` | yes | `entity`, `seconds`*, `by`?, `why`, `gone`? |
 | `"entity_interact"` | yes | `entity`, `world`, `pos`, `how` |
-| `"entity_mount"` | yes | `entity`, `vehicle`, `on`, `asked` |
+| `"entity_mount"` | yes | `entity`, `vehicle`, `on`, `asked`, `gone`? |
 | `"vehicle_damage"` | yes | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `breaks`, `gone`? |
 | `"vehicle_move"` | no | `entity`, `world`, `from`, `to`, `from_yaw`, `from_pitch`, `yaw`, `pitch` |
 | `"hanging_break"` | yes | `entity`, `cause`, `by`?, `direct`?, `source`?, `item`, `gone`? |
