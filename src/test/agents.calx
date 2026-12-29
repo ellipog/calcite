@@ -1,0 +1,485 @@
+/// AI agents over MCP (CAL-3518): their keys on the disk, and what the management server's thread
+/// answers them over real TCP, with a server that runs their tools as Calcite's loop runs them. The
+/// thread also serves vanilla's management server, whose clients must see nothing of the agents.
+module test.agents
+
+import auth.services.{Services}
+import chat.component.{Component}
+import chat.language.{Language}
+import java.properties.{Properties}
+import registry.registries.{Registries}
+import server.access.{Access}
+import server.agent_secrets.{Secrets}
+import server.agents.{AGENTS_MAX, Agent, AgentLevel, AgentProblem, Agents, KEY_START, agent_with}
+import server.configuration.{Configuration}
+import server.link.{Link}
+import server.log.{Log}
+import server.management.{AgentSide, Job, Management, ToManagement}
+import server.network.{LoginSettings, Network, StatusInfo}
+import server.play.{World}
+import server.status.{ServerStatus}
+import server.users.{UserCache}
+import std.env.{os}
+import std.fs.{is_file, metadata, read_text, remove_dir_all, temp_dir, write_text}
+import std.json.{Json, parse}
+import std.net.{Conn, Event, Net, Waker}
+import std.path.{join}
+import std.thread.{sleep}
+import std.time.{Instant}
+import world.modes.{GameType}
+
+const SECRET: str = "abcdefghijABCDEFGHIJ0123456789abcdefghij"
+const PASSWORD: str = "correct-horse"
+const LIST: str = #"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#
+const STATUS: str = #"{"jsonrpc":"2.0","id":"s","method":"tools/call","params":{"name":"server_status","arguments":{}}}"#
+
+fn check(got: String, want: String, what: str) {
+    if got != want { panic("{what}: got {got}, want {want}") }
+}
+
+fn key_in(path: String) -> String {
+    return read_text(path)!!.trim().copy()
+}
+
+// The file an added agent's key is in, or why it wasn't added.
+fn added(agents: mut Agents, name: String) -> String {
+    return match agents.add(name, AgentLevel.Look, 0) {
+        ok(path) => path,
+        err(AgentProblem.BadName) => String("bad name"),
+        err(AgentProblem.Taken) => String("taken"),
+        err(AgentProblem.Unknown) => String("unknown"),
+        err(AgentProblem.TooMany) => String("too many"),
+        err(AgentProblem.Disk(_)) => String("disk"),
+    }
+}
+
+// Keys made, kept, read back and removed.
+fn keys() {
+    let home = temp_dir()!
+    let dir = join(home.copy(), "agents")
+    var agents = Agents.load(dir)!
+    assert(agents.list.is_empty() and not is_file("{dir}/keys.json"), "loading makes nothing")
+    let path = agents.add("claude", AgentLevel.Full, 1000)!
+    let key = key_in(path)
+    assert(key.starts_with(KEY_START) and key.len() == KEY_START.len() + 40, "a key's shape")
+    let kept = read_text("{dir}/keys.json")!!
+    assert(not kept.contains(key[KEY_START.len()..]), "keys.json has a key itself")
+    if os() != "windows" {
+        for file in [path.copy(), "{dir}/keys.json"] { check("{metadata(file.copy())!.mode & 0o777}", "{0o600}", "who may read a key's file") }
+    }
+    check(added(mut agents, "claude"), "taken", "a name twice")
+    check(added(mut agents, "../claude"), "bad name", "a name with a path")
+    let second = key_in(agents.add("scout", AgentLevel.Look, 2000)!)
+    assert(second != key)
+
+    var again = Agents.load(dir)!
+    assert(again.list == agents.list, "what's kept isn't what was made")
+    assert(agent_with(again.list, key)!.name == "claude" and agent_with(again.list, second)!.level == AgentLevel.Look)
+    for wrong in [String(), String(KEY_START), "{key}x", key[..key.len() - 1].copy(), again.list[0].digest.copy()] { assert(agent_with(again.list, wrong) == none, wrong) }
+
+    if let err(_) = again.remove("claude") { panic("claude wasn't removed") }
+    assert(agent_with(again.list, key) == none and not is_file(path.copy()), "a removed key still works, or its file is left")
+    match again.remove("claude") {
+        err(AgentProblem.Unknown) => {},
+        _ => panic("claude was removed twice"),
+    }
+    assert(Agents.load(dir)!.list.len() == 1)
+    // The name can be used again, with another key.
+    assert(key_in(again.add("claude", AgentLevel.Play, 0)!) != key)
+    // A key's file a crash left behind doesn't keep its name from being used.
+    write_text("{dir}/left.key", "old")!
+    assert(key_in(again.add("left", AgentLevel.Look, 0)!).starts_with(KEY_START), "a file left behind")
+    for i in again.list.len()..AGENTS_MAX { _ = again.add("bot{i}", AgentLevel.Look, 0)! }
+    check(added(mut again, "one-more"), "too many", "more than there may be")
+
+    // A file that can't be read is never taken for one with no agents.
+    for bad in ["", "\{\}", #"{"agents":[{"name":"a"}]}"#, #"{"agents":[{"name":"../a","level":"full","sha256":"","made":0}]}"#] {
+        write_text("{dir}/keys.json", bad)!
+        if let ok(_) = Agents.load(dir) { panic("read as agents: {bad}") }
+    }
+    remove_dir_all(home)!
+}
+
+fn new_server(net: Net, motd: String) -> Network {
+    let status = ServerStatus { description: Component.literal(motd.copy()), max_players: 20, online: 0, sample: [], version_name: "26.4", protocol: 778, favicon: none, enforces_secure_chat: false }
+    let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: 256, log_ips: true, prevent_proxy_connections: false, velocity_secret: none }
+    let configuration = Configuration.new("calcite", [], [], Registries { synced: [], builtin: [] }, [])
+    var network = Network.new(Link.live(net), StatusInfo { enabled: true, status: status, motd: motd.copy() }, settings, Language.empty(), Services.offline(), configuration, World.defaults())
+    network.set_access(Access.empty(false))
+    network.set_users(UserCache.empty())
+    return network
+}
+
+// A server with its management thread, and a client's connections to it.
+struct Env {
+    net: Net
+    network: Network
+    jobs: Receiver<Job>
+    client: Net
+    port: u16
+    thread: Thread
+    to: Sender<ToManagement>
+    waker: Waker
+    logs: String
+    // How many tools the server's thread ran.
+    ran: i32 = 0
+}
+
+// A connection: what's come on it, and whether it's closed.
+struct Line {
+    conn: Conn
+    buf: List<u8> = []
+    closed: bool = false
+}
+
+struct Reply {
+    status: String
+    head: String
+    body: String
+}
+
+impl Env {
+    fn new(agents: List<Agent>?, web: bool, logs: String) -> Env {
+        let net = Net.new()!
+        let listener = Net.new()!
+        let port = listener.listen("127.0.0.1", 0)!
+        let told = Receiver<ToManagement>()
+        let to = told.sender()
+        let jobs = Receiver<Job>()
+        let waker = listener.waker()!
+        var side: AgentSide? = none
+        if let list = agents {
+            let files: List<Properties> = [Properties.parse("rcon.password={PASSWORD}\n")!]
+            side = some(AgentSide { agents: list.copy(), secrets: Secrets.of(files, []), logs: logs.copy(), web: web })
+        }
+        let thread = unsafe { Thread.spawn(Management { net: listener, secret: String(SECRET), origins: [String("https://ok.example")], heartbeat: 0, log: Log.console(), jobs: jobs.sender(), game: net.waker()!, told: told, threads: 4, port: port, agents: side }) }
+        var network = new_server(net, "The password is {PASSWORD}")
+        if web { network.set_management(some(to.copy()), some(waker), 0, GameType.Survival) }
+        if let list = agents {
+            network.set_agents(some(Agents { dir: "{logs}/none", list: list.copy() }), none)
+            network.reach_agents(to.copy(), waker)
+        }
+        return Env { net: net, network: network, jobs: jobs, client: Net.new()!, port: port, thread: thread, to: to, waker: waker, logs: logs.copy() }
+    }
+
+    fn open(self) -> Line {
+        return Line { conn: self.client.connect("127.0.0.1", self.port)! }
+    }
+
+    fn turn(mut self, line: mut Line) {
+        self.poll(mut line)
+        self.run_jobs()
+    }
+
+    fn poll(self, line: mut Line) {
+        var events = List<Event>()
+        self.client.poll(5, mut events)
+        for e in events {
+            if e == Event.Received(line.conn) { _ = self.client.read(line.conn, mut line.buf) }
+            if e == Event.Closed(line.conn) { line.closed = true }
+        }
+    }
+
+    // Until the agent's log has `n` lines, without the server's thread running what's asked for.
+    fn wait_asked(self, n: usize, line: mut Line) {
+        let began = unsafe { Instant.now() }
+        while read_text("{self.logs}/scout.log")!!.trim().split("\n").len() < n {
+            assert(unsafe { Instant.now() }.secs_since(began) < 20.0, "the call isn't in the log")
+            self.poll(mut line)
+        }
+    }
+
+    // As the server's loop does with what clients asked for.
+    fn run_jobs(mut self) {
+        while let job = self.jobs.next() {
+            if job.agent != none { self.ran += 1 }
+            self.network.rpc_job(job)
+        }
+    }
+
+    // The agent's log, once it has `n` lines.
+    fn log_lines(mut self, n: usize, what: str) -> List<String> {
+        let began = unsafe { Instant.now() }
+        loop {
+            let text = match read_text("{self.logs}/scout.log") {
+                ok(t) => t ?? String(),
+                err(_) => String(),
+            }
+            let lines = text.trim().split("\n")
+            if lines.len() >= n and text.ends_with("\n") { return lines }
+            assert(unsafe { Instant.now() }.secs_since(began) < 20.0, "{what}: {lines.len()} lines, not {n}")
+            self.run_jobs()
+            unsafe { sleep(5000000) }
+        }
+    }
+
+    // The next whole answer on `line`.
+    fn reply(mut self, line: mut Line, what: str) -> Reply {
+        let began = unsafe { Instant.now() }
+        loop {
+            let text = String.from_utf8(line.buf.copy()) ?? String()
+            if let (head, rest) = text.split_once("\r\n\r\n") {
+                var length: usize = 0
+                for l in head.split("\r\n") {
+                    if l.starts_with("content-length: ") { length = usize.wrap(i64.parse(l["content-length: ".len()..])!) }
+                }
+                if rest.len() >= length {
+                    line.buf = rest[length..].to_bytes()
+                    return Reply { status: head.split("\r\n")[0]["HTTP/1.1 ".len()..].copy(), head: head.copy(), body: rest[..length].copy() }
+                }
+            }
+            assert(unsafe { Instant.now() }.secs_since(began) < 20.0, "{what}: no answer, only {text}")
+            self.turn(mut line)
+        }
+    }
+
+    fn closes(mut self, line: mut Line, what: str) {
+        let began = unsafe { Instant.now() }
+        while not line.closed {
+            assert(unsafe { Instant.now() }.secs_since(began) < 20.0, "{what}: the connection stays open")
+            self.turn(mut line)
+        }
+    }
+
+    // One request on a connection of its own.
+    fn once(mut self, request: String, what: str) -> Reply {
+        var line = self.open()
+        self.client.write(line.conn, request.to_bytes())
+        let got = self.reply(mut line, what)
+        self.client.close(line.conn)
+        return got
+    }
+
+    fn stop(own self) {
+        var me = self
+        me.network.close_management()
+        me.thread.join()
+        me.client.free()
+    }
+}
+
+fn post(key: String, body: String, more: str = "") -> String {
+    return "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\n{more}Content-Length: {body.len()}\r\n\r\n{body}"
+}
+
+fn upgrade(key: String) -> String {
+    return "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nAuthorization: Bearer {key}\r\n\r\n"
+}
+
+// Who gets in, and what's refused before a body is read.
+fn gate(env: mut Env, key: String) {
+    for (wrong, what) in [(String(), "no key"), (String("nope"), "a wrong key"), (String(SECRET), "the management server's secret"), ("{KEY_START}{SECRET}", "a key nobody has")] {
+        var line = env.open()
+        env.client.write(line.conn, post(wrong, LIST).to_bytes())
+        let got = env.reply(mut line, what)
+        check(got.status, "401 Unauthorized", what)
+        env.closes(mut line, what)
+    }
+    check(env.once(post(key, LIST, "Origin: https://evil.example\r\n"), "an origin").status, "403 Forbidden", "a page nobody allowed")
+    check(env.once(post(key, LIST, "Origin: https://ok.example\r\n"), "an origin").status, "200 OK", "a page that's allowed")
+    check(env.once(post(key, LIST, "MCP-Protocol-Version: 1999-01-01\r\n"), "a version").status, "400 Bad Request", "a version nobody speaks")
+    check(env.once(post(key, LIST, "MCP-Protocol-Version: 2025-06-18\r\n"), "a version").status, "200 OK", "a version it speaks")
+    for method in ["GET", "DELETE"] {
+        let got = env.once("{method} /mcp HTTP/1.1\r\nAuthorization: Bearer {key}\r\n\r\n", method)
+        check(got.status, "405 Method Not Allowed", method)
+    }
+    check(env.once("POST /mcp HTTP/1.1\r\nAuthorization: Bearer {key}\r\nContent-Length: 1048577\r\n\r\n", "a big one").status, "413 Content Too Large", "a body over the limit")
+    check(env.once("POST /mcp HTTP/1.1\r\nAuthorization: Bearer {key}\r\nTransfer-Encoding: chunked\r\n\r\n", "chunked").status, "411 Length Required", "a body of no length")
+    check(env.once(post(key, "\{"), "half a document").status, "400 Bad Request", "a body that isn't JSON")
+    var line = env.open()
+    env.client.write(line.conn, post(key, LIST, "Connection: close\r\n").to_bytes())
+    check(env.reply(mut line, "the last one").status, "200 OK", "a request that closes")
+    env.closes(mut line, "a request that closes")
+    assert(env.ran == 0, "a tool ran")
+}
+
+// What an agent asks for on one connection, one request after another and two at once.
+fn talk(env: mut Env, key: String) {
+    var line = env.open()
+    let hello = #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#
+    env.client.write(line.conn, post(key, hello).to_bytes())
+    let first = parse(env.reply(mut line, "initialize").body)!
+    check(first.pointer("/result/protocolVersion")!.as_str()!, "2025-06-18", "the version")
+    assert(first.pointer("/result/instructions")!.as_str()!.contains("from_player"), "the agent isn't told how players' text is marked")
+
+    env.client.write(line.conn, post(key, #"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).to_bytes())
+    let noted = env.reply(mut line, "a notification")
+    check("{noted.status} [{noted.body}]", "202 Accepted []", "a notification")
+
+    // A request in two pieces, then two at once.
+    let halves = post(key, LIST).to_bytes()
+    env.client.write(line.conn, halves[..90].copy())
+    for _ in 0..5 { env.turn(mut line) }
+    env.client.write(line.conn, halves[90..].copy())
+    let tools = parse(env.reply(mut line, "tools/list").body)!
+    let Json.Array(all) = tools.pointer("/result/tools")! else panic("no tools")
+    assert(not all.is_empty())
+    for t in all { assert(t.pointer("/annotations/readOnlyHint") == some(Json.Bool(true)), "a look agent is given {t}") }
+
+    env.client.write(line.conn, "{post(key, STATUS)}{post(key, LIST)}".to_bytes())
+    let status = parse(env.reply(mut line, "server_status").body)!
+    let shown = status.pointer("/result/structuredContent")!
+    check("{status.get("id")!}", "\"s\"", "the ID")
+    check("{shown.get("motd")!} {shown.get("players")!} {shown.get("max_players")!} {shown.get("ready")!}", "\"The password is [hidden]\" 0 20 false", "server_status")
+    check(status.pointer("/result/content/0/text")!.as_str()!, "{shown}", "the same as text")
+    check("{parse(env.reply(mut line, "the second").body)!.get("id")!}", "2", "the second of two at once")
+
+    for (asked, want) in [
+        (#"{"name":"drop_everything"}"#, "There's no tool"),
+        (#"{"name":"server_status","arguments":{"a":1}}"#, "takes no argument"),
+        (#"{"name":"server_status","arguments":[]}"#, "have to be an object"),
+    ] {
+        env.client.write(line.conn, post(key, #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":#{asked}}"#).to_bytes())
+        let got = parse(env.reply(mut line, asked).body)!
+        assert(got.pointer("/result/isError") == some(Json.Bool(true)) and got.pointer("/result/content/0/text")!.as_str()!.contains(want), "{asked}: {got}")
+    }
+    env.client.write(line.conn, post(key, #"{"jsonrpc":"2.0","id":4,"method":"resources/list"}"#).to_bytes())
+    check("{parse(env.reply(mut line, "resources").body)!.pointer("/error/code")!}", "-32601", "a method there isn't")
+    assert(env.ran == 1 and not line.closed, "{env.ran} tools ran")
+    env.client.close(line.conn)
+
+    // Each call is in the agent's log twice, before it ran and after, without a secret.
+    let log = read_text("{env.logs}/scout.log")!!
+    let lines = log.trim().split("\n")
+    check("{lines.len()}", "8", "the log's lines")
+    let asked = parse(lines[0].copy())!
+    let done = parse(lines[1].copy())!
+    check("{asked.get("tool")!} {asked.get("arguments")!} {asked.get("call")!} {done.get("call")!} {done.get("ok")!}", "\"server_status\" \{\} 1 1 true", "a call in the log")
+    assert(parse(lines[3].copy())!.get("error") != none and not log.contains(PASSWORD) and not log.contains(key))
+}
+
+// An agent's connection hears nothing of vanilla's notifications, and one that's removed is out at once.
+fn shared(env: mut Env, key: String) {
+    var line = env.open()
+    env.client.write(line.conn, post(key, LIST).to_bytes())
+    _ = env.reply(mut line, "before")
+    env.network.management_turn()
+    for _ in 0..10 { env.turn(mut line) }
+    assert(line.buf.is_empty(), "an agent was sent {String.from_utf8(line.buf)}")
+    let socket = env.once(upgrade(SECRET), "vanilla's client")
+    check(socket.status, "101 Switching Protocols", "vanilla's client beside the agents")
+    check(env.once(upgrade(key), "an agent as vanilla's client").status, "401 Unauthorized", "an agent's key on the management server")
+}
+
+// A call whose client hangs up is still logged once it's answered, one the server never gets to is
+// logged as it stops, and one whose key is gone by then doesn't run.
+fn left_open(env: own Env, key: String) {
+    var me = env
+    var line = me.open()
+    let before = me.log_lines(1, "before").len()
+    me.client.write(line.conn, post(key, STATUS).to_bytes())
+    me.wait_asked(before + 1, mut line)
+    me.client.close(line.conn)
+    while not line.closed { me.poll(mut line) }
+    let lines = me.log_lines(before + 2, "a client that hung up")
+    let done = parse(lines[lines.len() - 1].copy())!
+    assert(done.get("ok") == some(Json.Bool(true)), "a call whose client hung up: {done}")
+
+    // Removed between the call and the server's turn.
+    var late = me.open()
+    me.client.write(late.conn, post(key, STATUS).to_bytes())
+    me.wait_asked(before + 3, mut late)
+    me.network.set_agents(some(Agents { dir: "{me.logs}/none", list: [] }), none)
+    let got = parse(me.reply(mut late, "removed meanwhile").body)!
+    assert(got.pointer("/result/content/0/text")!.as_str()!.contains("key was removed"), "{got}")
+
+    // Asked for, and the server stops before it runs.
+    me.client.write(late.conn, post(key, STATUS).to_bytes())
+    me.wait_asked(before + 5, mut late)
+    let path = "{me.logs}/scout.log"
+    me.stop()
+    let text = read_text(path)!!
+    assert(text.trim().split("\n").len() == before + 6 and text.contains("The server stopped before this was answered"), text)
+}
+
+// An agent that asks on and leaves its answers unread is cut off, with what's queued for it dropped.
+fn unread(env: mut Env, key: String) {
+    let line = env.open()
+    // A refusal has the argument's name in it, so each answer is about as big as its request.
+    let name = "a".repeat(900000)
+    let big = post(key, #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"server_status","arguments":{"#{name}":1}}}"#).to_bytes()
+    let began = unsafe { Instant.now() }
+    var sent: usize = 0
+    var closed = false
+    while not closed {
+        // Enough to fill the system's own buffers at both ends, and then the server's.
+        if sent < 134217728 and env.client.queued(line.conn) < 4194304 {
+            env.client.write(line.conn, big)
+            sent += big.len()
+        }
+        // A poll sends what there's room for, but takes at most 256 KiB in, and the pause is long.
+        var events = List<Event>()
+        env.client.poll(0, mut events)
+        closed = events.contains(Event.Closed(line.conn))
+        assert(closed or unsafe { Instant.now() }.secs_since(began) < 40.0, "an agent that leaves its answers unread isn't cut off, {sent} bytes sent, {env.client.queued(line.conn)} of them waiting")
+        unsafe { sleep(50000000) }
+    }
+    check(env.once(post(key, LIST), "after").status, "200 OK", "another connection after it")
+}
+
+// Calls whose clients hang up wait for the server's thread, but only so many, and an ID is kept with
+// each, so it can't be long.
+fn piled_up(env: mut Env, key: String) {
+    let long = "x".repeat(300)
+    check(env.once(post(key, #"{"jsonrpc":"2.0","id":"#{long}","method":"ping"}"#), "a long ID").status, "400 Bad Request", "a long ID")
+    let before = env.log_lines(1, "before").len()
+    for k in 1..=64usize {
+        var line = env.open()
+        env.client.write(line.conn, post(key, STATUS).to_bytes())
+        env.wait_asked(before + k, mut line)
+        env.client.close(line.conn)
+        while not line.closed { env.poll(mut line) }
+    }
+    var line = env.open()
+    env.client.write(line.conn, post(key, STATUS).to_bytes())
+    let began = unsafe { Instant.now() }
+    while line.buf.is_empty() {
+        assert(not line.closed and unsafe { Instant.now() }.secs_since(began) < 20.0, "one call too many isn't refused")
+        env.poll(mut line)
+    }
+    let got = parse(env.reply(mut line, "one too many").body)!
+    assert(got.pointer("/result/content/0/text")!.as_str()!.starts_with("Too many calls"), "{got}")
+    // Once they're answered there's room again.
+    _ = env.log_lines(before + 130, "all of them")
+    env.client.write(line.conn, post(key, STATUS).to_bytes())
+    let after = parse(env.reply(mut line, "room again").body)!
+    assert(after.pointer("/result/structuredContent") != none, "{after}")
+}
+
+pub fn main() {
+    keys()
+    let home = temp_dir()!
+    var agents = Agents.load(join(home.copy(), "agents"))!
+    let key = key_in(agents.add("scout", AgentLevel.Look, 0)!)
+
+    var both = Env.new(some(agents.list.copy()), true, join(home.copy(), "both"))
+    gate(mut both, key)
+    talk(mut both, key)
+    shared(mut both, key)
+    unread(mut both, key)
+    piled_up(mut both, key)
+    // The key works until it's taken away, also on a connection that's open.
+    var line = both.open()
+    both.client.write(line.conn, post(key, LIST).to_bytes())
+    check(both.reply(mut line, "before").status, "200 OK", "before it's removed")
+    both.to.send(ToManagement.Agents([]))
+    both.waker.wake()
+    for _ in 0..10 { both.turn(mut line) }
+    both.client.write(line.conn, post(key, LIST).to_bytes())
+    check(both.reply(mut line, "after").status, "401 Unauthorized", "after it's removed")
+    both.stop()
+
+    // Without vanilla's management server, nothing but /mcp is there.
+    var alone = Env.new(some(Agents.load(join(home.copy(), "agents"))!.list), false, join(home.copy(), "alone"))
+    check(alone.once(post(key, STATUS), "alone").status, "200 OK", "agents alone")
+    check(alone.once(upgrade(SECRET), "vanilla's client").status, "404 Not Found", "a management server that's off")
+    left_open(alone, key)
+
+    // Without agents, vanilla's answers are what they were.
+    var off = Env.new(none, true, join(home.copy(), "off"))
+    let refused = off.once(post(key, LIST), "no agents")
+    check("{refused.status} {refused.body}", #"401 Unauthorized {"error":"Unauthorized","message":"Invalid API key"}"#, "agents with the setting off")
+    off.stop()
+    remove_dir_all(home)!
+    println("ok")
+}

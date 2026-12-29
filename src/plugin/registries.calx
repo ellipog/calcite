@@ -47,7 +47,7 @@ import server.log.{Entry as LogEntry}
 import std.bytes.{put_u32_le}
 import world.attributes.{Attributes, attribute_id, attribute_id_str}
 import world.biome_palette.{BIOME_MAX_BITS, ceil_log2}
-import world.callbacks.{BLOCK_CALLBACK_NAMES, BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_HOLDS, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, ENTITY_INTERACT, ITEM_DISPENSE, BLOCK_USE, ITEM_CALLBACK_NAMES}
+import world.callbacks.{BLOCK_CALLBACK_NAMES, BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_HOLDS, BLOCK_SHARED, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, ENTITY_INTERACT, ITEM_DISPENSE, BLOCK_USE, ITEM_CALLBACK_NAMES}
 import world.blocks.{STATE_COUNT, first_states}
 import world.chunk.{BlockStates, OCEAN_FLOOR}
 import world.effects.{SPEED, effect_id}
@@ -219,6 +219,8 @@ pub struct RareSettings {
 /// main hand, its `canDestroyBlock`; and `callbacks`, a list of
 /// `ITEM_CALLBACK_NAMES` (CAL-2676).
 pub struct ItemDef {
+    pub reloadable: bool = false
+    pub retired: bool = false
     pub max_stack: i32 = 64
     pub components: Tag? = none
     pub block: String? = none
@@ -811,10 +813,11 @@ pub struct PluginRegistries {
     reload_entries: Set<(u32, u32)>? = none
     reload_states: Set<u32> = Set<u32>()
     reload_counts: List<u32> = List<u32>()
-    // Existing item slots to rebind when the candidate is installed. Cleared at the next check.
-    reloaded_items: List<usize> = List<usize>()
-    // Whether an item's defaults may widen a mob's reach mid-tick (CAL-2588). A reload may
-    // change presentation and simple actions, never components that affect reach.
+    // The order this load made its items available to its recipes. Existing IDs
+    // stay in their old positions, even when declared in a different order.
+    declared_items: List<usize> = List<usize>()
+    item_edits: bool = false
+    // Whether an item's defaults may widen a mob's reach mid-tick (CAL-2588).
     far_items: bool = false
     // The callbacks any custom item has, a bit each, so nothing's looked up where none has one.
     item_callbacks: u32 = 0
@@ -825,12 +828,15 @@ impl PluginRegistries {
     // plugin. A displayed base is never substituted for the actual ingredient.
     pub fn bind_recipe_items(self, reader: mut RecipeReader, plugin: u32) {
         let kind = usize(REGISTRY_ITEM)
-        for i in reader.next_item..self.entries[kind].len() {
+        let changing = not self.reload_counts.is_empty()
+        let end = if changing { self.declared_items.len() } else { self.entries[kind].len() }
+        for at in reader.next_item..end {
+            let i = if changing { self.declared_items[at] } else { at }
             if self.entries[kind][i].plugin != plugin { continue }
             let Def.Item(item) = self.entries[kind][i].def else continue
-            if item.base != none { reader.bind(self.entries[kind][i].name, item.max_stack) }
+            if item.base != none and not item.retired { reader.bind(self.entries[kind][i].name, item.max_stack) }
         }
-        reader.next_item = self.entries[kind].len()
+        reader.next_item = end
         let serializer_kind = usize(REGISTRY_RECIPE_SERIALIZER)
         for i in reader.next_serializer..self.entries[serializer_kind].len() {
             if self.entries[serializer_kind][i].plugin != plugin { continue }
@@ -868,7 +874,7 @@ impl PluginRegistries {
     }
 
     pub fn edited_items(self) -> bool {
-        return not self.reloaded_items.is_empty()
+        return self.item_edits
     }
 
     /// Install new items before reading any enchantment that names one, then check the
@@ -889,12 +895,11 @@ impl PluginRegistries {
         if not self.edited_items() and items == self.custom_count(REGISTRY_ITEM) and components == self.custom_count(REGISTRY_DATA_COMPONENT_TYPE) and previous.custom_count(REGISTRY_BLOCK) == self.custom_count(REGISTRY_BLOCK) and previous.custom_count(REGISTRY_RECIPE_SERIALIZER) == self.custom_count(REGISTRY_RECIPE_SERIALIZER) {
             return try self.append_synced_report(Shared(r), mut logs)
         }
-        var extensions = if let previous_extensions = r.item_extensions { previous_extensions.value.copy() } else { ItemExtensions() }
-        for index in self.reloaded_items {
-            let e = self.entries[usize(REGISTRY_ITEM)][index].copy()
-            let Def.Item(item) = e.def else fail "missing item definition for {e.name}"
-            // Build from scratch. Merging into the installed view would keep deleted defaults.
-            extensions.defaults.insert(e.name.copy(), item_defaults(item))
+        // Keep the component codecs but rebuild every item index in ID order. An
+        // edit can remove a base, a dispenser callback or the first placer of a block.
+        var extensions = ItemExtensions()
+        if let previous_extensions = r.item_extensions {
+            extensions.components = previous_extensions.value.components.copy()
         }
         try self.extend_items(mut r, extensions, items, components)
         let synced = try self.append_synced_report(Shared(r), mut logs)
@@ -1094,16 +1099,20 @@ impl PluginRegistries {
         for (key, first) in [(REGISTRY_ITEM, items), (REGISTRY_DATA_COMPONENT_TYPE, components)] {
             let (name, _) = registry_name(key)
             let at = r.find_builtin(name) else continue
-            for i in usize(first)..self.entries[usize(key)].len() {
+            let start = if key == REGISTRY_ITEM { 0usize } else { usize(first) }
+            for i in start..self.entries[usize(key)].len() {
                 let e = self.entries[usize(key)][i].copy()
-                if r.builtin[at].id_named(e.name) != none {
-                    fail "duplicate {name} entry {e.name} in built-in and plugin registry"
+                if i >= usize(first) {
+                    if r.builtin[at].id_named(e.name) != none {
+                        fail "duplicate {name} entry {e.name} in built-in and plugin registry"
+                    }
+                    r.builtin[at].add(Identifier.parse(e.name.copy())!, none)
                 }
-                let id = Identifier.parse(e.name.copy())!
-                r.builtin[at].add(id, none)
                 match e.def {
                     Def.Item(item) => {
                         ext.defaults.insert(e.name.copy(), item_defaults(item))
+                        if item.reloadable { ext.reloadable.insert(e.name.copy()) }
+                        if item.retired { ext.retired.insert(e.name.copy()) }
                         if let base = item.base {
                             ext.bases.insert(e.name.copy(), base.copy())
                             if not item.creative {
@@ -1142,7 +1151,11 @@ impl PluginRegistries {
         }
         for e in self.entries[usize(REGISTRY_BLOCK)] {
             if let Def.Block(b) = e.def {
-                if let item = b.item { ext.block_items.insert(e.name.copy(), item.copy()) }
+                let item = b.item else continue
+                if let id = self.reserved_id(REGISTRY_ITEM, item) {
+                    if self.retired(REGISTRY_ITEM, id) { continue }
+                }
+                ext.block_items.insert(e.name.copy(), item.copy())
             }
         }
         // What names a block state in a component or a file finds the plugins' too.
@@ -1252,7 +1265,7 @@ impl PluginRegistries {
     }
 
     pub fn check_reload(mut self, append: bool = false) {
-        self.reloaded_items.clear()
+        self.item_edits = false
         self.reload_entries = some(Set<(u32, u32)>())
         if append {
             for key in 0..REGISTRY_COUNT {
@@ -1261,16 +1274,31 @@ impl PluginRegistries {
         }
     }
 
-    pub fn reload_matches(self, plugin: u32) -> bool {
+    pub fn reload_matches(mut self, plugin: u32) -> bool {
         if not self.crafting.complete(plugin) { return false }
-        let seen = self.reload_entries else return false
+        var retire = List<usize>()
         for list in self.entries {
+            let seen = self.reload_entries else return false
             for e in list {
                 if self.appended(e.registry, e.id) { continue }
                 if e.plugin != plugin { continue }
-                if not seen.contains((e.registry, e.id)) { return false }
+                if not seen.contains((e.registry, e.id)) {
+                    let Def.Item(item) = e.def else return false
+                    if item.retired { continue }
+                    if self.reload_counts.is_empty() or not item.reloadable { return false }
+                    retire.push(usize(e.id - self.base(REGISTRY_ITEM)))
+                }
                 if e.registry == REGISTRY_BLOCK and self.state_definitions.contains(e.id - self.base(REGISTRY_BLOCK)) and not self.reload_states.contains(e.id) { return false }
             }
+        }
+        // An omitted reloadable item loses its behaviour. Keep its name and
+        // numeric slot for saved stacks and for the same plugin to restore.
+        for index in retire {
+            var marker = JavaHashMap<String, Tag>()
+            marker.insert(String("retired"), Tag.Byte(1i8))
+            self.entries[usize(REGISTRY_ITEM)][index].definition = Tag.Compound(marker)
+            self.entries[usize(REGISTRY_ITEM)][index].def = Def.Item(retired_item())
+            self.item_edits = true
         }
         return true
     }
@@ -1290,6 +1318,16 @@ impl PluginRegistries {
         self.reload_entries = none
         self.reload_states.clear()
         self.reload_counts.clear()
+        self.declared_items.clear()
+        if self.edited_items() {
+            self.far_items = false
+            self.item_callbacks = 0
+            for entry in self.entries[usize(REGISTRY_ITEM)] {
+                let Def.Item(item) = entry.def else continue
+                if far_defaults(item) { self.far_items = true }
+                self.item_callbacks |= item.callbacks
+            }
+        }
         if changed {
             self.frozen = false
             self.freeze()
@@ -1299,14 +1337,16 @@ impl PluginRegistries {
 
     // A reload declares against the frozen IDs, without rebuilding or renumbering any entry.
     fn redeclare(mut self, plugin: u32, registry: u32, name: String, definition: List<u8>) -> AbiHandle? {
-        let id = self.resolve(registry, name) else return none
+        let id = self.reserved_id(registry, name) else return none
         if self.appended(registry, id) { return none }
-        let e = self.entry(registry, id) else return none
+        let index = usize(id - self.base(registry))
+        let e = self.entries[usize(registry)][index].copy()
         let ok(tag) = read_definition(definition) else return none
         if e.plugin != plugin or e.definition != tag { return none }
         let seen = mut self.reload_entries else return none
         if seen.contains((registry, id)) { return none }
         seen.insert((registry, id))
+        if registry == REGISTRY_ITEM { self.declared_items.push(index) }
         return some(entry_handle(registry, id))
     }
 
@@ -1485,9 +1525,9 @@ impl PluginRegistries {
                 if self.reload_counts.is_empty() {
                     return self.failed(STATUS_WRONG_PHASE, String("custom entries are added while plugins load"))
                 }
-                if let id = self.resolve(registry, full) {
+                if let id = self.reserved_id(registry, full) {
                     let seen = if let rows = self.reload_entries { rows.contains((registry, id)) } else { true }
-                    if registry != REGISTRY_ITEM or self.appended(registry, id) or self.entry(registry, id)!.plugin != plugin or seen {
+                    if registry != REGISTRY_ITEM or self.appended(registry, id) or self.entries[usize(registry)][usize(id - self.base(registry))].plugin != plugin or seen {
                         return self.failed(STATUS_WRONG_PHASE, String("a reload must declare its own entries exactly once"))
                     }
                     replacing = some(id)
@@ -1537,7 +1577,12 @@ impl PluginRegistries {
         }
         if let runtime = replacing {
             let old = self.entries[usize(registry)][usize(runtime - self.base(registry))].copy()
-            if fixed_item_fields(old.definition) != fixed_item_fields(tag) {
+            let Def.Item(before) = old.def else panic("not an item")
+            let Def.Item(after) = def else panic("not an item")
+            if after.reloadable and before.base == none {
+                return self.failed(STATUS_WRONG_PHASE, "{key} needs a restart to change from a modded-only item")
+            }
+            if not after.reloadable and fixed_item_fields(old.definition) != fixed_item_fields(tag) {
                 return self.failed(STATUS_WRONG_PHASE, "{key}'s item definition changes fields that require a restart")
             }
         }
@@ -1584,12 +1629,14 @@ impl PluginRegistries {
         if let runtime = replacing {
             let index = usize(runtime - self.base(registry))
             self.entries[usize(registry)][index] = Entry { registry: registry, name: key.copy(), id: runtime, plugin: plugin, definition: tag, def: def }
-            self.reloaded_items.push(index)
+            self.item_edits = true
+            self.declared_items.push(index)
             if let seen = mut self.reload_entries { seen.insert((registry, runtime)) }
             return (STATUS_OK, entry_handle(registry, runtime))
         }
         let index = u32.wrap(self.entries[usize(registry)].len())
         let runtime = self.bases[usize(registry)] + index
+        if registry == REGISTRY_ITEM and self.reload_entries != none { self.declared_items.push(usize(index)) }
         self.by_name[usize(registry)].insert(key.copy(), index)
         self.entries[usize(registry)].push(Entry { registry: registry, name: key.copy(), id: runtime, plugin: plugin, definition: tag, def: def })
         return (STATUS_OK, entry_handle(registry, runtime))
@@ -1648,6 +1695,19 @@ impl PluginRegistries {
     /// The runtime ID of the custom entry `name` in the registry, or none: what `id_resolve`
     /// gives after vanilla's own entries.
     pub fn resolve(self, registry: u32, name: String) -> u32? {
+        let id = self.reserved_id(registry, name) else return none
+        return if self.retired(registry, id) { none } else { some(id) }
+    }
+
+    pub fn retired(self, registry: u32, id: u32) -> bool {
+        if registry != REGISTRY_ITEM or id < self.base(registry) { return false }
+        let index = usize(id - self.base(registry))
+        if index >= self.entries[usize(registry)].len() { return false }
+        let Def.Item(item) = self.entries[usize(registry)][index].def else return false
+        return item.retired
+    }
+
+    fn reserved_id(self, registry: u32, name: String) -> u32? {
         if registry >= REGISTRY_COUNT {
             return none
         }
@@ -1663,7 +1723,7 @@ impl PluginRegistries {
             return none
         }
         let base = self.bases[usize(registry)]
-        if id < base {
+        if id < base or self.retired(registry, id) {
             return none
         }
         let at = usize(id - base)
@@ -1708,7 +1768,7 @@ impl PluginRegistries {
     /// Whether `name` is a custom entry of the registry, as saves are read: an item, entity or
     /// block entity whose `id` is one is kept as it was saved.
     pub fn is_custom(self, registry: u32, name: String) -> bool {
-        return self.resolve(registry, name) != none
+        return self.reserved_id(registry, name) != none
     }
 
     // Where among the custom blocks the one of the state `state` is, or none: they're numbered in
@@ -2444,7 +2504,7 @@ fn typed_bytes(def: Def) -> usize {
 /// The keys `read_def` reads in an item's definition. The SDK's `@item` takes exactly these as
 /// fields. test.plugin_sdk_content checks both that list and `read_def`'s item branch against it,
 /// so a key read here and missing there fails that test.
-pub const ITEM_KEYS: [str; 10] = ["max_stack", "components", "block", "base", "creative", "use_duration", "crafting_remainder", "swings", "breaks_blocks", "callbacks"]
+pub const ITEM_KEYS: [str; 12] = ["max_stack", "components", "block", "base", "creative", "use_duration", "crafting_remainder", "swings", "breaks_blocks", "callbacks", "reloadable", "retired"]
 
 /// The keys `read_def` reads in an entity type's definition, which the SDK's `@entity` takes as
 /// fields, checked against both as `ITEM_KEYS` is.
@@ -2494,7 +2554,11 @@ fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
         b.loot_table = try opt_id(m, "loot_table")
         b.tool = try opt_bool(m, "tool")
         b.callbacks = try flags_of(m, "callbacks", BLOCK_CALLBACK_NAMES[..])
-        if try bool_or(m, "container", false) { b.callbacks |= BLOCK_HOLDS }
+        let shared = try bool_or(m, "container_shared", false)
+        if try bool_or(m, "container", false) {
+            b.callbacks |= BLOCK_HOLDS
+            if shared { b.callbacks |= BLOCK_SHARED }
+        }
         b.block_entity = try opt_id(m, "block_entity")
         b.item = try opt_id(m, "item")
         b.weathers = try opt_id(m, "weathers")
@@ -2525,7 +2589,12 @@ fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
         }
         return Def.Block(b)
     } else if registry == REGISTRY_ITEM {
+        if try bool_or(m, "retired", false) {
+            if m.len() != 1 { fail "a retired item takes only the retired flag" }
+            return Def.Item(retired_item())
+        }
         var i = ItemDef()
+        i.reloadable = try bool_or(m, "reloadable", false)
         i.max_stack = try int_or(m, "max_stack", i.max_stack)
         if i.max_stack < 1 or i.max_stack > 99 {
             fail "max_stack {i.max_stack} isn't from 1 to 99"
@@ -2566,6 +2635,7 @@ fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
                 fail "base {base} isn't a vanilla item other than air"
             }
         }
+        if i.reloadable and i.base == none { fail "a reloadable item needs a vanilla base" }
         i.creative = try bool_or(m, "creative", i.creative)
         if m.contains("use_duration") {
             let ticks = try int_or(m, "use_duration", 1)
@@ -2577,6 +2647,9 @@ fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
         i.breaks_blocks = try bool_or(m, "breaks_blocks", true)
         i.callbacks = try flags_of(m, "callbacks", ITEM_CALLBACK_NAMES[..])
         if let Tag.Compound(components) = i.components {
+            if i.reloadable and i.max_stack > 1 and components.contains("minecraft:max_damage") {
+                fail "a damageable item needs max_stack 1"
+            }
             if let data = components.find(CUSTOM_DATA) {
                 if has_marker(data) {
                     fail "custom_data can't have the key {MARKER}, which marks a stack a vanilla client is shown"
@@ -3909,6 +3982,12 @@ fn vanilla_item(id: String) -> bool {
     }
     let at = builtin_names().position(|n| n == "item") else return false
     return builtin_entries(at).contains(id[10..].copy())
+}
+
+// The placeholder has no callbacks, placement or creative representation
+// players can copy. Its high limit preserves stacks of any previous size.
+fn retired_item() -> ItemDef {
+    return ItemDef { reloadable: true, retired: true, base: some(String("minecraft:barrier")), creative: false, max_stack: 99 }
 }
 
 fn item_defaults(item: ItemDef) -> Tag {

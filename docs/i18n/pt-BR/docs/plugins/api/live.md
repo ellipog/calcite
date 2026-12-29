@@ -1301,7 +1301,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## live_container
 
-O contêiner do bloco de uma posição, como um baú, com as duas metades se for duplo. Dá `not_found` se não há nenhum.
+O contêiner do bloco de uma posição, como um baú, com as duas metades se for duplo. Dá `not_found` se não há nenhum. Também vale para um bloco de outro plugin cuja definição tem `container` e `container_shared`: a instância desse plugin responde, como responde a um funil. Dá o número de slots. Dá `not_found` para um contêiner do próprio plugin e para o de outro enquanto este plugin responde a uma chamada dessas. Alcançar contêineres de outro plugin está disponível a partir da API de plugin 1.64; quem chama e oferece suporte a servidores mais antigos deve verificar antes se `abi_version()` é pelo menos `0x10040` (1.64).
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ Resultado: `bytes`. Para cada slot com uma pilha, seu número e o tamanho da pil
 
 ## live_container_set
 
-Define um slot de um contêiner e avisa o que o observa. `conflict` se outro plugin o protege, ou protege qualquer uma das metades de um baú duplo.
+Define um slot de um contêiner e avisa o que o observa. `conflict` se outro plugin o protege, ou protege qualquer uma das metades de um baú duplo. Também dá `not_found` quando o plugin dono do contêiner não conseguiu receber a pilha, embora possa tê-la guardado antes de falhar.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

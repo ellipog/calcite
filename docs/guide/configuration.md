@@ -193,7 +193,7 @@ From RCON, `update` and `upgrade` need `restart-into-from-rcon=true`; `update ch
 
 Plugins can show virtual HUD elements to selected players without changing the world scoreboard.
 
-The default `plugin-reload-registry-policy=refuse` requires `/restart` for changes to synced registries. Set `reconfigure` to allow additions and [compatible item edits](../plugins/registries.md#items-on-vanilla-clients) without disconnecting players. Existing IDs, block-state ranges and handles stay the same. Removing or replacing an entry other than a plugin's own recipe, making an incompatible change or changing network hooks still requires `/restart`. Reloads are refused while recording or replaying.
+The default `plugin-reload-registry-policy=refuse` requires `/restart` for changes to synced registries. Set `reconfigure` to allow additions and [compatible item edits](../plugins/registries.md#items-on-vanilla-clients) without disconnecting players. Existing IDs, block-state ranges and handles stay the same. A plugin can also replace, retire or restore its own items with a vanilla base. Other changes to existing entries, apart from the plugin's own recipes, and changes to network hooks still require `/restart`. Reloads are refused while recording or replaying.
 
 With `reconfigure`, `/plugin reload` lets a plugin add, change or remove its own [recipes](../plugins/registries.md#recipes). If only recipes change, players stay in play without going through client configuration.
 
@@ -229,9 +229,9 @@ Wasmtime is a shared library, separate from the plugin manifest. When the first 
 
 Bundles must have unique entry names and fit within 512 MiB both on disk and unpacked. Each unpacked entry is limited to 128 MiB, or 1 MiB for `plugin.toml`. A native plugin can log up to 128 lines and 64 KiB per call, counting line breaks within messages.
 
-They're read in parallel as the server starts and load in the order their dependencies need, and the console says how long each took. A plugin's call that panics or runs over `plugin-tick-budget-ms` is stopped without stopping the server, and leaves a report in `crash-reports/plugin-<time>-<id>.txt`. After `plugin-fault-limit` such faults within `plugin-fault-window-seconds` it's disabled, and operators are told in chat. `plugin-fault-limit=0` never disables one, and `fault-limit` in `plugins/capabilities.toml` sets the limit for one plugin ([Faults](../plugins/capabilities-and-budgets.md#faults)). If the disabled plugin is the one that decides permissions, only operators of level 4 have plugins' permissions until the server restarts. Set `plugin-permission-fallback=true` to go by each permission's default instead, which can give players some they were denied.
+They're read in parallel as the server starts and load in the order their dependencies need, and the console says how long each took. A plugin's call that panics or runs over `plugin-tick-budget-ms` is stopped without stopping the server, and leaves a report in `crash-reports/plugin-<time>-<id>.txt`. After `plugin-fault-limit` such faults within `plugin-fault-window-seconds` it's disabled, and operators are told in chat. `plugin-fault-limit=0` never disables one, and `fault-limit` in `plugins/capabilities.toml` sets the limit for one plugin ([Faults](../plugins/capabilities-and-budgets.md#faults)). If the permissions provider is disabled, only level 4 operators keep otherwise open plugin permissions until the server restarts or another plugin takes over. Set `plugin-permission-fallback=true` to use each permission’s default. Players may then gain permissions they were denied. The same rule applies if `permissions` in `plugins/overrides.toml` names a valid plugin ID but no plugin claims permissions. If this happens at startup, Calcite logs a warning. Restart the server after correcting the pin. Calcite checks the pin at startup and when a reloaded plugin takes, keeps or gives up that role.
 
-Budgets count the CPU time a plugin's calls take on their thread, so time the machine spends on other work, as when it's overloaded or swapping, doesn't count against the plugin. Past four times a budget in real time, and never less than 50 ms, a plugin is over it whatever its CPU time, which catches one that sleeps or waits on a lock or I/O. On Linux, that real time leaves out how long the machine held the thread back, as when every processor is busy or a container's CPU limit is used up. Windows and macOS don't say how long that was, so there it counts. A call the server stops to keep to its own tick deadline, before the plugin's budget is used up, has its effects dropped but isn't a fault. `plugin-worldgen-budget-ms` (500 by default) is the budget for each stage of a chunk a plugin generates.
+Budgets count the CPU time a plugin's calls take on their thread, so time the machine spends on other work, as when it's overloaded or swapping, doesn't count against the plugin. Past four times a budget in real time, and never less than 50 ms, a plugin is over it whatever its CPU time, which catches one that sleeps or waits on a lock or I/O. On Linux and Windows, that real time leaves out how long the machine held the thread back, as when every processor is busy or a container's CPU limit is used up. On Windows it counts if the thread also slept or waited on something at about that time, and on macOS it always counts, as they don't say how long it was. A call the server stops to keep to its own tick deadline, before the plugin's budget is used up, has its effects dropped but isn't a fault. `plugin-worldgen-budget-ms` (500 by default) is the budget for each stage of a chunk a plugin generates.
 
 `plugin-terrain-tickets` limits the total number of pending and active [terrain requests](../plugins/api/world.md#terrain_request) across all plugins. The default is 16 and the minimum is 1. Each ticket waits up to 100 ticks for its chunk to become full. Once the chunk is full, `plugin-terrain-ready-ticks` (default 100, minimum 1) controls how long the ticket stays active: values of 100 or less cap the remaining lifetime without extending it, while values above 100 keep the full chunk loaded for that many ticks. Short lifetimes suit background generation but can unload a chunk before a plugin reads it. Raising either setting allows more chunks to stay loaded or generate concurrently and can increase memory use and world size.
 
@@ -295,6 +295,22 @@ Plugins with the `web` capability can have web pages, such as a map, at the addr
 - **Load:** The pages have a thread of their own, so visitors don't slow the game down, but they share the server's bandwidth. All pages together have at most 1,000 connections and 64 MiB of memory for what waits to be sent. On Linux and macOS each connection takes two file descriptors. Calcite raises its own limit for them, but there's room for fewer connections where `ulimit -Hn` is below 2,512.
 - **Restarts:** With `crash-keep-players` on, the pages stay up through a crash and a hot restart, on Linux and macOS. Without it, open pages are cut, and browsers have to connect again.
 - **Windows:** Pages on the game's port can be held up by a tick that takes long. With `plugin-web-bind` they aren't.
+
+### AI agents
+
+With `agent-tools=true`, AI agents such as Claude Code and Codex can use the server over MCP, each with a key of its own. It's off by default.
+
+1. Set `agent-tools=true` and restart. The log says where agents connect: `http://localhost:25585/mcp`, or on `management-server-port` if you've set one.
+2. Type `agents add <name> <level>` in the console. The key is written to `agents/<name>.key`.
+3. Give the agent the address, and the key as a bearer token: `Authorization: Bearer <key>`.
+
+The level is `look`, `play` or `full`. So far there are only tools for `look`, which every level has: how the server is doing and who's on. They change nothing.
+
+- **Who can connect:** Only programs on this computer. For others, set `management-server-host` to an address they can reach and `management-server-tls-keystore` to your certificate. Without TLS, agents can't connect there.
+- **With the management server on:** Agents use its address and port. Set `management-server-port`, as 0 picks a new one at each start.
+- **Log:** What each agent does is in `logs/agents/<name>.log`.
+- **Secrets:** Agents never see passwords or keys. Text that players wrote is marked as theirs, so an agent can tell it from yours.
+- **Removing one:** `agents remove <name>`. Its key stops working at once.
 
 ### The plugin directory
 

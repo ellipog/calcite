@@ -1301,7 +1301,7 @@ W razie powodzenia zwraca 0.
 
 ## live_container
 
-Pojemnik powiązany z blokiem na podanej pozycji, np. skrzynia. W przypadku podwójnej skrzyni obejmuje obie połowy. Jeśli nie ma tam pojemnika, funkcja zwraca `not_found`.
+Pojemnik powiązany z blokiem na podanej pozycji, np. skrzynia. W przypadku podwójnej skrzyni obejmuje obie połowy. Jeśli nie ma tam pojemnika, funkcja zwraca `not_found`. Działa też dla bloku innej wtyczki z polami `container` i `container_shared` w definicji: odpowiada instancja tamtej wtyczki, tak jak lejowi. Zwraca liczbę slotów. Dla pojemnika należącego do tej samej wtyczki, a także dla pojemnika innej wtyczki w czasie, gdy ta wtyczka sama odpowiada na takie wywołanie, zwraca `not_found`. Dotarcie do pojemników innej wtyczki jest dostępne od API wtyczek 1.64; wywołujący, który obsługuje starsze serwery, powinien najpierw sprawdzić, że `abi_version()` wynosi co najmniej `0x10040` (1.64).
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ Wynik: `bytes`. Dla każdego zajętego slotu kolejno jego numer i długość sto
 
 ## live_container_set
 
-Ustawia zawartość slotu pojemnika i powiadamia obserwatorów. Funkcja zwraca `conflict`, jeśli inna wtyczka chroni pojemnik lub dowolną połowę podwójnej skrzyni.
+Ustawia zawartość slotu pojemnika i powiadamia obserwatorów. Funkcja zwraca `conflict`, jeśli inna wtyczka chroni pojemnik lub dowolną połowę podwójnej skrzyni. Zwraca `not_found` także wtedy, gdy wtyczka, do której należy pojemnik, nie zdołała przyjąć stosu, choć mogła go najpierw zapisać.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

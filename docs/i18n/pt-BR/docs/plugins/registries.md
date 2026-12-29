@@ -107,6 +107,8 @@ Estas chamadas só funcionam na instância global enquanto o plugin carrega. `re
 
 As chaves que uma entrada não tem ficam com o padrão, e as chaves que o host não conhece são mantidas. Blocos e tipos de entidade também aceitam `callbacks`, os métodos que o plugin trata por eles, abaixo. Biomas e tipos de dano mantêm a definição recebida. O host verifica os [encantamentos](#enchantments) com o mesmo codec de um data pack.
 
+Um bloco cuja definição tem `container` também só é alcançável pela instância live de outro plugin quando a definição tem `container_shared: 1b`; sem isso, essas chamadas dão `not_found` e a instância do bloco não é consultada, enquanto funis, liberadores e fabricadores continuam alcançando-o.
+
 ### Blocos que giram {#blocks-that-turn}
 
 Uma estrutura colocada girada ou espelhada, por `/place`, um bloco de estrutura, um bloco de encaixe ou a geração do mundo, e `blocks_transform` giram e espelham os estados dos blocos do vanilla. O bloco de um plugin fica como está, a menos que a definição dele diga em qual dos seus estados cada um se transforma:
@@ -305,9 +307,13 @@ Defina `display` no bloco ou na entidade com um ID de modelo de item como `lamps
 
 A `base` de um item é um item do vanilla que não é ar, e todo cliente recebe uma pilha do item como uma pilha da base dele: os componentes do próprio item sobre os da base, com `custom_data` contendo `"calcite:item"` com o ID do item. Assim a pilha tem o nome, o tamanho de pilha e os outros componentes do item, e tem a aparência da base. Um item sem `item_name` próprio recebe o nome pela chave de tradução, `item.<namespace>.<path>`, que um pacote de recursos pode dar, e senão pelo caminho com cada palavra em maiúscula: `lamps:lamp` é `Lamp`. As receitas, o livro de receitas e os componentes que listam itens, como `repairable`, dão a base onde dariam o item. As tags de itens deixam o item de fora, e as estatísticas dele não são enviadas.
 
-**Editar um item registrado.** Com `reconfigure`, o mesmo plugin pode declarar o item novamente em `on_load` com outros valores para `swings` e `breaks_blocks`. Também pode adicionar, alterar ou remover estes componentes padrão do `minecraft` (`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`) e alterar a duração de `use_cooldown`. O grupo de recarga não muda. Todos os outros campos devem permanecer iguais, inclusive a base, o limite da pilha, os callbacks e os dados do plugin.
+**Alterações compatíveis.** Com `reconfigure`, o mesmo plugin pode declarar o item novamente em `on_load` com outros valores para `swings` e `breaks_blocks`. Também pode adicionar, alterar ou remover estes componentes padrão do `minecraft` (`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`) e alterar a duração de `use_cooldown`. O grupo de recarga não muda. Todos os outros campos devem permanecer iguais, inclusive a base, o limite da pilha, os callbacks e os dados do plugin.
 
 As pilhas existentes usam os novos valores padrão, exceto para componentes que a própria pilha substituiu ou removeu. Por exemplo, alterar `item_model` atualiza uma varinha que o jogador já tem na mão e mantém intacta uma varinha com modelo próprio. Se os valores forem inválidos ou a troca falhar nas threads de trabalho, a definição anterior continua em vigor.
+
+**Substituir um item.** Com `reconfigure`, defina `ItemType.reloadable` como `true` ou declare `reloadable:1b` na nova definição. Use o mesmo plugin e o mesmo nome. As duas definições precisam ter uma base do vanilla. É possível mudar a base, o limite da pilha, os componentes e os callbacks sem alterar o ID numérico. Para itens com durabilidade, defina `max_stack` como 1. Quando o limite diminui, as pilhas maiores ficam intactas até serem divididas. Declare os itens antes das receitas que os usam.
+
+**Desativar um item.** Omita o item recarregável ao recarregar o plugin ou declare apenas `{retired:1b}`. O nome e o ID ficam reservados. As pilhas antigas aparecem como barreiras e o item fica sem callbacks e deixa de aparecer nas consultas ao registro. Enquanto o item existir nos mundos salvos, chame `calcite.item_types.retire_item(ctx, name)` toda vez que o servidor iniciar. Para restaurar as pilhas, declare de novo o nome original com `reloadable:1b`.
 
 O servidor recusa um item sem `base`, a menos que o plugin tenha a capacidade `modded_clients`, já que só um cliente com um mod que adicione o item consegue mostrá-lo.
 

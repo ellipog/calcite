@@ -107,6 +107,8 @@ These calls work only in the global instance while the plugin loads. `recipe_reg
 
 Keys an entry doesn't have take their defaults, and keys the host doesn't know are kept. Blocks and entity types also take `callbacks`, the methods their plugin handles for them, below. Biomes and damage types keep the definition as given. The host checks [enchantments](#enchantments) with the same codec as a data pack.
 
+A block whose definition has `container` is also reachable by another plugin's live instance only when the definition has `container_shared: 1b`; without it those calls give `not_found` and the block's instance isn't asked, while hoppers, droppers and crafters still reach it.
+
 ### Blocks that turn
 
 A structure that's placed turned or mirrored, by `/place`, a structure block, a jigsaw or world generation, and `blocks_transform` turn and mirror the states of vanilla's blocks. A plugin's block stays as it is unless its definition says which of its states each one becomes:
@@ -305,9 +307,13 @@ Set `display` on a block or entity definition to an item model ID such as `lamps
 
 An item's `base` is a vanilla item other than air, and every client is sent a stack of the item as a stack of its base: the item's own components over the base's, with `custom_data` holding `"calcite:item"` set to the item's ID. So the stack has the item's name, stack size and other components, and looks like its base. An item with no `item_name` of its own is named by its translation key, `item.<namespace>.<path>`, which a resource pack can give, and otherwise by its path in title case: `lamps:lamp` is `Lamp`. Recipes, the recipe book and components that list items, such as `repairable`, give the base where they would give the item. Item tags leave the item out, and its statistics aren't sent.
 
-**Editing a registered item.** With `reconfigure`, the same plugin can declare the item again in `on_load` with different `swings` and `breaks_blocks` flags. It can also add, change or remove these `minecraft` defaults (`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`) and change the duration of `use_cooldown`. The cooldown group stays fixed. Every other field must match, including the base, stack limit, callbacks and plugin data.
+**Compatible edits.** With `reconfigure`, the same plugin can declare the item again in `on_load` with different `swings` and `breaks_blocks` flags. It can also add, change or remove these `minecraft` defaults (`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`) and change the duration of `use_cooldown`. The cooldown group stays fixed. Every other field must match, including the base, stack limit, callbacks and plugin data.
 
 Existing stacks use the new defaults unless the stack itself overrides or removes a component. For example, changing `item_model` updates a wand already in a player's hand and leaves a wand with its own model alone. Invalid defaults or a failed worker switch leave the old definition in place.
+
+**Replacing an item.** With `reconfigure`, set `ItemType.reloadable` to `true` or declare `reloadable:1b` on the new definition. Use the same plugin and name. Both definitions need a vanilla base. You can change the base, stack limit, components and callbacks without changing the numeric ID. Set `max_stack` to 1 for damageable items. Lowering the limit leaves larger stacks intact until split. Declare items before their recipes.
+
+**Retiring an item.** Omit a reloadable item on reload or declare only `{retired:1b}`. The name and ID stay reserved. Old stacks appear as barriers and the item has no callbacks or registry lookup. On each fresh start call `calcite.item_types.retire_item(ctx, name)` while saves still contain the item. To restore those stacks, declare the original name again with `reloadable:1b`.
 
 The server refuses an item with no `base` unless the plugin has the `modded_clients` capability, since only a client with a mod that adds the item can show it.
 

@@ -11,7 +11,7 @@ description: 在世界加载之前添加插件自己的方块、物品、配方�
 
 ## registry_register
 
-在插件加载时注册条目。世界会保存其命名空间 ID。启用 `reconfigure` 后，同一插件可重新声明物品，对默认值、`swings` 或 `breaks_blocks` 进行兼容的修改，并保留原句柄。
+在插件加载时注册条目。世界会保存其命名空间 ID。启用 `reconfigure` 后，同一插件可重新声明物品，对默认值、`swings` 或 `breaks_blocks` 进行兼容的修改，并保留原句柄。对于以原版物品为基础的物品，用 `reloadable:1b` 替换定义，或用 `{retired:1b}` 为已保存的物品堆保留 ID。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

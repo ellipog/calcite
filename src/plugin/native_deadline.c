@@ -38,6 +38,7 @@ typedef struct Deadline {
     struct Deadline *outer;
     Watch *watch;
     uint32_t interrupted;
+    uint32_t paused;
     uint64_t began_wall, began_cpu, limit, cpu_limit, backstop, hard_limit, tick_cutoff, nested, nested_faulted;
     // On the real clock, when the call is over whatever held it up, 0 for never.
     uint64_t real_end;
@@ -509,6 +510,7 @@ static int hard_expired(const Deadline *d, uint64_t wall) {
 enum Expiry { NOT_EXPIRED, HARD_LIMIT, WALL_BACKSTOP, WALL_LIMIT, CPU_LIMIT, TICK_CUTOFF };
 
 static enum Expiry wall_expiry(const Deadline *d, uint64_t wall) {
+    if (__atomic_load_n(&d->paused, __ATOMIC_RELAXED)) return NOT_EXPIRED;
     if (hard_expired(d, wall)) return HARD_LIMIT;
     uint64_t faulted = faulted_ns(d->service_clock);
     uint64_t wall_credit = faulted > d->nested_faulted ? faulted - d->nested_faulted : 0;
@@ -574,6 +576,7 @@ static int over_on_the_wall(enum Expiry why) {
 }
 
 static enum Expiry expired(const Deadline *d, uint64_t now) {
+    if (__atomic_load_n(&d->paused, __ATOMIC_RELAXED)) return NOT_EXPIRED;
     if (d->real_end && now >= d->real_end) return WALL_BACKSTOP;
     enum Expiry budget = budget_expiry(d, call_time(d, now, 0));
     if (over_on_the_wall(budget)) {
@@ -604,9 +607,10 @@ void calcite_deadline_clock_store(uint64_t at, uint64_t ns) {
     uint64_t *clock = (uint64_t *)(uintptr_t)at;
     __atomic_store_n(clock, ns, __ATOMIC_RELAXED);
     for (Deadline *d = active; d; d = d->outer) {
-        if (d->clock != clock &&
-            (!d->service_clock || (d->service_clock != clock &&
-                d->service_clock + 1 != clock && d->service_clock + 3 != clock)))
+        if (__atomic_load_n(&d->paused, __ATOMIC_RELAXED) ||
+            (d->clock != clock &&
+                (!d->service_clock || (d->service_clock != clock &&
+                    d->service_clock + 1 != clock && d->service_clock + 3 != clock))))
             continue;
         lock(d->watch);
         uint64_t now = cx_clock_ns();
@@ -617,14 +621,41 @@ void calcite_deadline_clock_store(uint64_t at, uint64_t ns) {
     }
 }
 
-// The host just took `ns` on this thread that no call pays for, which the service clocks already
-// hold: moves on the limits they don't reach, and takes back an interrupt set only for that time.
-void calcite_deadline_hold(uint64_t ns) {
+// The host just took `adjusted_ns` on the adjusted clock and `raw_ns` on the raw one, which no
+// call pays for: moves the limits they reach, and takes back an interrupt set only for that time.
+void calcite_deadline_hold_times(uint64_t adjusted_ns, uint64_t raw_ns) {
     for (Deadline *d = active; d; d = d->outer) {
         lock(d->watch);
-        if (d->hard_limit) d->hard_limit += ns;
-        if (d->tick_cutoff) d->tick_cutoff += ns;
-        if (d->real_end) d->real_end += ns;
+        if (d->hard_limit) d->hard_limit += adjusted_ns;
+        if (d->tick_cutoff) d->tick_cutoff += adjusted_ns;
+        if (d->real_end) d->real_end += raw_ns;
+        __atomic_store_n(&d->interrupted, expired(d, cx_clock_ns()), __ATOMIC_RELAXED);
+        unlock(d->watch);
+    }
+}
+
+void calcite_deadline_hold(uint64_t ns) {
+    calcite_deadline_hold_times(ns, ns);
+}
+
+// Keeps the deadlines active now from expiring, or refusing a routed call, until resumed.
+void calcite_deadline_pause(void) {
+    for (Deadline *d = active; d; d = d->outer) {
+        lock(d->watch);
+        __atomic_store_n(&d->paused, 1, __ATOMIC_RELAXED);
+        unlock(d->watch);
+    }
+}
+
+// Lets the deadlines paused go on, judging them as the clocks now say.
+void calcite_deadline_resume(void) {
+    for (Deadline *d = active; d; d = d->outer) {
+        lock(d->watch);
+        if (!__atomic_load_n(&d->paused, __ATOMIC_RELAXED)) {
+            unlock(d->watch);
+            continue;
+        }
+        __atomic_store_n(&d->paused, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&d->interrupted, expired(d, cx_clock_ns()), __ATOMIC_RELAXED);
         unlock(d->watch);
     }
@@ -633,7 +664,7 @@ void calcite_deadline_hold(uint64_t ns) {
 int calcite_deadline_routes_expired(void) {
     uint64_t now = 0;
     for (Deadline *d = active; d; d = d->outer) {
-        if (!d->hard_limit && !d->tick_cutoff) continue;
+        if (__atomic_load_n(&d->paused, __ATOMIC_RELAXED) || (!d->hard_limit && !d->tick_cutoff)) continue;
         if (!now) now = cx_clock_ns();
         int hard = hard_expired(d, call_time(d, now, 0)) && hard_expired(d, call_time(d, now, 1));
         if (!hard && !(d->tick_cutoff && now >= d->tick_cutoff)) continue;

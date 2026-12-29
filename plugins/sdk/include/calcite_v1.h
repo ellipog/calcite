@@ -32,8 +32,8 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 63u
-#define CALCITE_V1_ABI_VERSION 0x1003fu
+#define CALCITE_V1_ABI_MINOR 67u
+#define CALCITE_V1_ABI_VERSION 0x10043u
 #define CALCITE_V1_FN_COUNT 450u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
@@ -2785,7 +2785,8 @@ CALCITE_V1_IMPORT("service_lookup") int32_t calcite_v1_service_lookup(uint64_t c
 CALCITE_V1_IMPORT("service_call") int32_t calcite_v1_service_call(uint64_t ctx, uint64_t service, uint32_t function, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
 /* Registers an entry when the plugin loads. Worlds save its namespaced ID. With `reconfigure`, the
  * same plugin may redeclare an item with compatible changes to its defaults, `swings` or
- * `breaks_blocks` and keep the handle. (ID 97)
+ * `breaks_blocks` and keep the handle. For an item with a vanilla base, use `reloadable:1b` to
+ * replace its definition or `{retired:1b}` to reserve its ID for saved stacks. (ID 97)
  */
 CALCITE_V1_IMPORT("registry_register") int32_t calcite_v1_registry_register(uint64_t ctx, uint32_t registry, const uint8_t* name_ptr, size_t name_len, const uint8_t* definition_ptr, size_t definition_len, uint64_t* out);
 /* Gives a custom block its properties, which make its contiguous block-state IDs, with each
@@ -4085,14 +4086,20 @@ CALCITE_V1_IMPORT("live_menu_slot") int32_t calcite_v1_live_menu_slot(uint64_t c
 CALCITE_V1_IMPORT("live_menu_number") int32_t calcite_v1_live_menu_number(uint64_t ctx, uint64_t player, uint32_t index, int32_t value);
 /* Closes the plugin's menu a player has open, without the live call `menu_close`. (ID 363) */
 CALCITE_V1_IMPORT("live_menu_close") int32_t calcite_v1_live_menu_close(uint64_t ctx, uint64_t player);
-/* The container of the block at a position, such as a chest, with both halves of a double one.
- * Gives `not_found` where there's none. (ID 364)
+/* The container of the block at a position, such as a chest, with both halves of a double one, or
+ * another plugin's block whose definition has `container` and `container_shared`, which that
+ * plugin's live instance answers for as it does a hopper. Gives the number of slots, or
+ * `not_found` where there's none, for a container of the plugin's own, and for another plugin's
+ * while this one answers such a call itself. Reaching another plugin's containers is from plugin
+ * API 1.64; a caller that supports older servers should check first that `abi_version()` is at
+ * least `0x10040` (1.64). (ID 364)
  */
 CALCITE_V1_IMPORT("live_container") int32_t calcite_v1_live_container(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
 /* What's in a container's slots. (ID 365) */
 CALCITE_V1_IMPORT("live_container_read") int32_t calcite_v1_live_container_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
 /* Sets a slot of a container, and tells what watches it. `conflict` where another plugin guards
- * it, or either half of a double chest. (ID 366)
+ * it, or either half of a double chest. `not_found` too where the plugin whose container it is
+ * failed to take the stack, though it may already have stored it first. (ID 366)
  */
 CALCITE_V1_IMPORT("live_container_set") int32_t calcite_v1_live_container_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
 /* The slots of a container that can be reached from a side. (ID 367) */

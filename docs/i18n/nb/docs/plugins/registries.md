@@ -107,6 +107,8 @@ Disse kallene fungerer bare i den globale instansen mens pluginen lastes inn. `r
 
 Utelatte nøkler får standardverdier, og ukjente nøkler beholdes. Blokker og entitetstyper godtar også `callbacks` med metodene pluginen håndterer for dem, som beskrevet nedenfor. Biomer og skadetyper beholder definisjonen uendret. Hosten sjekker [enchantments](#enchantments) med samme kodek som for en datapack.
 
+En blokk hvis definisjon har `container`, er også bare tilgjengelig for en annen plugins live-instans når definisjonen har `container_shared: 1b`; uten den gir kallene `not_found` og blokkens instans blir ikke spurt, mens hoppere, droppere og craftere fortsatt når den.
+
 ### Blokker som snur seg {#blocks-that-turn}
 
 En struktur som plasseres snudd eller speilet av `/place`, en strukturblokk, en jigsaw eller verdensgenereringen, og `blocks_transform`, snur og speiler tilstandene til vanilla-blokker. Blokken til en plugin blir som den er, med mindre definisjonen sier hvilken av tilstandene hver tilstand blir til:
@@ -305,9 +307,13 @@ Sett `display` i en blokk- eller entitetsdefinisjon til en ID for en itemmodell,
 
 Et items `base` er et annet vanilla-item enn luft. Alle klienter får en stabel av basisitemet med itemets egne komponenter lagt over basiskomponentene. I `custom_data` settes `"calcite:item"` til itemets ID. Stabelen beholder dermed itemets navn, stabelstørrelse og øvrige komponenter, men ser ut som basisitemet. Et item uten eget `item_name` får navn fra oversettelsesnøkkelen `item.<namespace>.<path>`, som en resource pack kan angi. Ellers brukes stien med stor forbokstav i hvert ord, slik at `lamps:lamp` blir `Lamp`. Oppskrifter, oppskriftsboken og komponenter som lister opp items, for eksempel `repairable`, viser basisitemet. Itemet utelates fra itemtagger, og statistikken sendes ikke.
 
-**Redigere et registrert item.** Med `reconfigure` kan samme plugin deklarere et item på nytt i `on_load` med andre verdier for `swings` og `breaks_blocks`. Den kan også legge til, endre eller fjerne disse standardkomponentene fra `minecraft` (`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`) og endre varigheten av `use_cooldown`. Nedkjølingsgruppen er fast. Alle andre felt må være like, også basen, stabelgrensen, tilbakekallene og pluginens data.
+**Kompatible endringer.** Med `reconfigure` kan samme plugin deklarere et item på nytt i `on_load` med andre verdier for `swings` og `breaks_blocks`. Den kan også legge til, endre eller fjerne disse standardkomponentene fra `minecraft` (`custom_name`, `item_name`, `lore`, `rarity`, `item_model`, `custom_model_data`, `dyed_color`, `enchantment_glint_override`, `tooltip_display`, `tooltip_style`, `tool`, `weapon`) og endre varigheten av `use_cooldown`. Nedkjølingsgruppen er fast. Alle andre felt må være like, også basen, stabelgrensen, tilbakekallene og pluginens data.
 
 Eksisterende stabler bruker de nye standardverdiene, bortsett fra komponenter stabelen selv overstyrer eller fjerner. Hvis du for eksempel endrer `item_model`, endres også tryllestaven spilleren holder, mens en stav med egen modell er uendret. Ved ugyldige standardverdier eller mislykket bytte i arbeidertrådene blir den gamle definisjonen stående.
+
+**Erstatte et item.** Med `reconfigure` kan du sette `ItemType.reloadable` til `true` eller angi `reloadable:1b` i den nye definisjonen. Bruk samme plugin og samme navn. Begge definisjonene må bygge på et vanilla-item. Du kan endre grunnlaget, stabelgrensen, komponentene og tilbakekallsfunksjonene uten å endre den numeriske ID-en. Sett `max_stack` til 1 for items med holdbarhet. Om du senker grensen, forblir større stabler intakte til de deles. Deklarer items før oppskriftene som bruker dem.
+
+**Deaktivere et item.** Utelat et item som tillater ny innlasting når du laster inn pluginen på nytt, eller angi bare `{retired:1b}`. Navnet og ID-en forblir reservert. Gamle stabler vises som barrierer. Tilbakekallsfunksjonene er borte, og oppslag i registeret finner ikke lenger itemet. Kall `calcite.item_types.retire_item(ctx, name)` hver gang serveren starter, så lenge itemet finnes i lagrede verdener. Du gjenoppretter stablene ved å deklarere det opprinnelige navnet på nytt med `reloadable:1b`.
 
 Serveren avviser et item uten `base` med mindre pluginen har rettigheten `modded_clients`, siden bare en klient med en mod som legger til itemet, kan vise det.
 

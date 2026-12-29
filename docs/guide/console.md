@@ -49,7 +49,7 @@ Where Calcite differs:
 - **`test`** runs function tests and block-based tests, vanilla's two kinds. A test of any other kind fails as one Calcite doesn't run yet.
 - **`version`** ends with a line for Calcite's build: its release or that it's a development build, its commit and its platform.
 
-Calcite's own commands come after vanilla's. `gmc` and its like, `flyspeed`, `dimension`, `language`, `tps`, `mspt` and `health` need permission level 2, `profile` level 3, and `diag`, `pregen`, `restart`, `update`, `upgrade`, `quarantine` and `plugin` level 4:
+Calcite's own commands come after vanilla's. `gmc` and its like, `flyspeed`, `dimension`, `language`, `tps`, `mspt` and `health` need permission level 2, `profile` level 3, and `diag`, `pregen`, `restart`, `update`, `upgrade`, `quarantine`, `agents` and `plugin` level 4:
 
 | Command | What it does |
 | --- | --- |
@@ -65,6 +65,7 @@ Calcite's own commands come after vanilla's. `gmc` and its like, `flyspeed`, `di
 | `update channel [release\|nightly]` | Says whether the server follows nightlies or stable releases, or switches it |
 | `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | Moves to a newer Minecraft version, or lists the newer ones ([Updates and upgrades](configuration.md#updates-and-upgrades)) |
 | `quarantine list`, `quarantine release <id>` | Lists what crashed the server and is kept out of the world, or lets one thing back ([Quarantine](../hosting.md#the-crash-report-and-the-quarantine)) |
+| `agents [list]`, `agents add <name> <level>`, `agents remove <name>` | Lists the AI agents that can use the server, gives one a key, or takes it away ([AI agents](configuration.md#ai-agents)) |
 | `plugin ...` | Finds, installs, updates, removes and reloads plugins ([Installing plugins](installing-plugins.md)) |
 | `flyspeed [<speed>]` | A player's flying speed as a multiple of vanilla's, up to 1,000, for testing. While they fly, how far a move may go before it's too quick grows with it, so a fast flight isn't sent back |
 | `dimension <dimension> [<player>]` | Takes a player to another dimension, for testing |

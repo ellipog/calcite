@@ -21,8 +21,8 @@ import std.path.{join}
 import std.process.{Command, current_exe}
 import std.zstd
 import storage.rescue.{JournalSetup, LiveJournal, LiveProviderJournal, Recovery, recover_through}
-import storage.section_delta.{SectionState, validate_zstd_frame}
-import storage.store.{RecordKind, RevisionRead, StoreId, StoreOwners, WorldId}
+import storage.section_delta.{MAX_SECTION_PAYLOAD, SectionEntry, SectionState, validate_zstd_frame, wire_section_revision}
+import storage.store.{JournalRevision, JournalWrite, ProviderRevision, RecordKind, RevisionRead, RevisionWrite, StoreId, StoreOwners, WorldId}
 import storage.world.{gzipped}
 import nbt.tag.{Tag}
 import test.support.crash_child.{with_crash_dir}
@@ -583,11 +583,59 @@ fn write_level_dat(world_dir: String) {
     write(join(world_dir, "level.dat"), gzipped(Tag.Compound(root)))!
 }
 
+fn snapshot_write(id: StoreId, x: i32, size: usize, raw: bool) -> JournalWrite {
+    var entry = SectionEntry { base: 0, revision: 1, snapshot: true, sections: [(0u32, some(List<u8>()))], metadata: [] }
+    let n = size - entry.encoded_size()
+    var value = List<u8>()
+    value.reserve(n)
+    for _ in 0..n { value.push(42) }
+    entry.sections[0] = (0u32, some(value))
+    assert(entry.encoded_size() == size)
+    return JournalWrite {
+        id: id.copy(),
+        kind: RecordKind.Chunk,
+        pos: ChunkPos { x: x, z: 0 },
+        nbt: none,
+        revision: JournalRevision { tick: 1, saver: false, prefix: String("limit"), file: 1, batch: 1, index: usize.wrap(x) },
+        provider: some(ProviderRevision { base: none, next: wire_section_revision(1) }),
+        section_bytes: if raw { some(entry.encode()!) } else { none },
+        sections: if raw { none } else { some(entry) },
+    }
+}
+
+// An item over the batch budget goes to operation 9. Having a neighbor in the queue must
+// neither shrink its payload allowance nor keep that neighbor from being written.
+fn snapshot_limit(dir: String, factory: StorageFactory, world: WorldId) {
+    var dim = factory.in_dimension(join(dir, "limits"), String("minecraft:overworld"))!
+    let id = StoreId { world: world.to_string(), dimension: String("minecraft:overworld") }
+    var inst = dim.make()
+    check(inst.open(id.copy()) == none and inst.batches_revisions(), "open batched section store")
+    for raw in [true, false] {
+        let x = if raw { 0i32 } else { 3i32 }
+        let result = inst.write_revisions_checked([
+            snapshot_write(id, x, MAX_SECTION_PAYLOAD, raw),
+            snapshot_write(id, x + 1, MAX_SECTION_PAYLOAD + 1, raw),
+            snapshot_write(id, x + 2, 40, raw),
+        ])
+        check(result.len() == 3 and result[0] == RevisionWrite.Accepted and result[1] == RevisionWrite.Failed(String("section mutation is too large")) and result[2] == RevisionWrite.Accepted, "snapshot limits (raw={raw}): {result}")
+        check(inst.flush() == none, "flush after snapshot limit")
+        for offset in [0i32, 2i32] {
+            let loaded = inst.load_revision(RecordKind.Chunk, ChunkPos { x: x + offset, z: 0 })
+            let RevisionRead.Sections(_, state) = loaded else panic("missing saved snapshot at {x + offset}")
+            let expected = if offset == 0 { MAX_SECTION_PAYLOAD } else { 40usize }
+            check(state.encode_snapshot()!.len() == expected, "wrong snapshot size at {x + offset}")
+        }
+        check(inst.load_revision(RecordKind.Chunk, ChunkPos { x: x + 1, z: 0 }) == RevisionRead.Absent, "oversized snapshot was saved")
+    }
+    inst.close()
+}
+
 fn exercise(dir: String, wasm_lib: String?) {
     let label = if wasm_lib != none { "wasm" } else { "native" }
     let (host_got, base_factory) = start_host(dir.copy(), wasm_lib)
     var host = host_got
     let world = WorldId.mint()
+    if wasm_lib == none { snapshot_limit(dir.copy(), base_factory, world) }
 
     // 1. Invalid capability masks: bit 3 without bit 0 (8 and 10) must be rejected on Open.
     for bad_dim in ["minecraft:bad_mask_8", "minecraft:bad_mask_10"] {
