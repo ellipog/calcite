@@ -472,6 +472,23 @@ Ambas cosas necesitan `modded_clients`. Sale cuando termina la llamada. Si la ll
 
 `live_portal_exit` puede tener que cargar chunks, y eso no puede ocurrir durante una llamada. La primera vez da `conflict`, y la misma llamada da la respuesta desde el final de ese tick, durante 100 ticks. Así que guarda lo que querías y vuelve a preguntar en el tick siguiente.
 
+### Efectos de bloques {#block-effects}
+
+Un `BlockCue` usa `live_level_event` para mostrar un efecto sin cambiar el mundo. Su `BlockData` puede ser distinto del bloque que hay en `pos`.
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, Player, World}
+import calcite.block_cues.{BlockCue}
+import calcite.block_data.{BlockData}
+
+pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! AbiError {
+    let state = try BlockData.parse(ctx, "minecraft:oak_log[axis=x]")
+    try BlockCue.broken(state, silent: true).send(ctx, world, pos, some(player))
+}
+```
+
+Los jugadores del mismo mundo a menos de 64 bloques de distancia ven las partículas de rotura, salvo `player`. Omite `silent` para incluir el sonido. Omite `some(player)` para incluir a todos los jugadores cercanos. Envía `BlockCue.brush_complete(state)` y `BlockCue.bone_meal()` de la misma forma. Ambos incluyen también un sonido. Las partículas del polvo de hueso dependen del bloque que el cliente tiene en `pos`: debe ser agua o un bloque en el que funcione el polvo de hueso. El paquete admite valores de `pos.y` de -2048 a 2047.
+
 ### Marcas en los mapas {#marks-on-maps}
 
 `live_map_mark` pone una marca en un mapa, por el ID del mapa, el `minecraft:map_id` de su pila, y una clave del plugin. La misma clave otra vez cambia esa marca. Tiene el aspecto de un `minecraft:map_decoration_type`, de vanilla o uno que el plugin [registró](registries.md#what-can-be-registered). Se muestra a menos de 63 píxeles del centro del mapa, y la función dice si es así. Los bytes de `data` son del propio plugin, como dónde está el bloque que representa la marca. A un cliente con el mod del plugin solo se le envía una marca de un tipo registrado por el plugin cuando este ha llamado a `registry_remap` para `REGISTRY_MAP_DECORATION_TYPE`.

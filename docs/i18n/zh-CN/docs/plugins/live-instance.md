@@ -472,6 +472,23 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 
 `live_portal_exit` 可能需要加载区块，而这不能在调用期间进行。第一次会返回 `conflict`，从该刻结束起的 100 刻内，同样的调用会给出答案。因此请记住该请求，在下一刻再次查询。
 
+### 方块效果 {#block-effects}
+
+`BlockCue` 通过 `live_level_event` 显示效果，不会改变世界。指定的 `BlockData` 可以与 `pos` 处的方块状态不同。
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, Player, World}
+import calcite.block_cues.{BlockCue}
+import calcite.block_data.{BlockData}
+
+pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! AbiError {
+    let state = try BlockData.parse(ctx, "minecraft:oak_log[axis=x]")
+    try BlockCue.broken(state, silent: true).send(ctx, world, pos, some(player))
+}
+```
+
+同一世界内距离小于 64 格的玩家都能看到方块破坏粒子，`player` 除外。省略 `silent` 可同时播放声音。省略 `some(player)` 可让附近所有玩家看到效果。`BlockCue.brush_complete(state)` 和 `BlockCue.bone_meal()` 的发送方式相同。两者也会播放声音。骨粉的粒子取决于客户端在 `pos` 处的方块：必须是水或可以使用骨粉的方块。数据包中 `pos.y` 的取值范围是 -2048 到 2047。
+
 ### 地图上的标记 {#marks-on-maps}
 
 `live_map_mark` 用地图的 ID（即其物品堆的 `minecraft:map_id`）和插件自己的键在地图上放置标记。再次使用同一个键会更改该标记。它的外观是一个 `minecraft:map_decoration_type`，可以是原版的，也可以是插件[注册](registries.md#what-can-be-registered)的。它在距地图中心 63 像素以内时显示，函数会返回它是否显示。`data` 中的字节由插件自行决定，例如标记所代表的方块在哪里。对于插件注册的类型的标记，只有在插件为 `REGISTRY_MAP_DECORATION_TYPE` 调用过 `registry_remap` 之后，才会发送给装有该插件模组的客户端。

@@ -472,6 +472,23 @@ Båda kräver `modded_clients`. Den går ut när anropet är slut. Om anropet ta
 
 `live_portal_exit` kan behöva ladda chunkar, vilket inte kan ske under ett anrop. Första gången ger den `conflict`, och samma anrop ger svaret från slutet av den ticken, i 100 tickar. Behåll därför önskemålet och fråga igen nästa tick.
 
+### Blockeffekter {#block-effects}
+
+En `BlockCue` använder `live_level_event` för att visa en effekt utan att ändra världen. Dess `BlockData` kan skilja sig från tillståndet hos blocket på `pos`.
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, Player, World}
+import calcite.block_cues.{BlockCue}
+import calcite.block_data.{BlockData}
+
+pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! AbiError {
+    let state = try BlockData.parse(ctx, "minecraft:oak_log[axis=x]")
+    try BlockCue.broken(state, silent: true).send(ctx, world, pos, some(player))
+}
+```
+
+Alla spelare i samma värld som är mindre än 64 block bort, utom `player`, ser partiklarna från ett block som går sönder. Utelämna `silent` för att även spela upp ljudet. Utelämna `some(player)` för att inkludera alla i närheten. Skicka `BlockCue.brush_complete(state)` och `BlockCue.bone_meal()` på samma sätt. Båda har också ljud. Benmjölets partiklar beror på blocket som klienten har vid `pos`: det måste vara vatten eller ett block som benmjöl fungerar på. Paketet kan ange värden från -2048 till 2047 för `pos.y`.
+
 ### Märken på kartor {#marks-on-maps}
 
 `live_map_mark` sätter ett märke på en karta, efter kartans id, `minecraft:map_id` på dess stack, och en nyckel från pluginen. Samma nyckel igen ändrar det märket. Det ser ut som en `minecraft:map_decoration_type`, vanillas eller en som pluginen har [registrerat](registries.md#what-can-be-registered). Det visas inom 63 pixlar från kartans mitt, och funktionen säger om det gör det. Byten i `data` är pluginens egna, som var blocket är som märket står för. En klient med pluginens modd skickas ett märke av en typ som pluginen har registrerat först när pluginen har anropat `registry_remap` för `REGISTRY_MAP_DECORATION_TYPE`.
