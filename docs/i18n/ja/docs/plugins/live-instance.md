@@ -384,6 +384,25 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 
 クリックの呼び出しは、サーバーがクリックに対して何かをする前に届きます。1 で応答すると、処理は済んだことになり、ブロックは使われず、アイテムは置かれず、ほかのプラグインの live インスタンスにも尋ねません。自分に関わるクリックにだけ、そう応答してください。
 
+### プレイヤーの統計 {#player-statistics}
+
+`StatisticKind.Mined` はブロックを数えます。`Crafted`、`Used`、`Broken`、`PickedUp`、`Dropped` はアイテムを、`Killed` と `KilledBy` はエンティティの種類を数えます。ブロックとアイテムの名前が同じ場合も `from_entry` はレジストリを確認します。
+
+```calx
+import calcite.{AbiError, LiveCtx, Player, RegistryEntry}
+import calcite.statistics.{StatisticKind}
+
+pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! AbiError {
+    let uses = try StatisticKind.Used.from_entry(ctx, item)
+    try uses.award(ctx, player, 2)
+    return try uses.value(ctx, player)
+}
+```
+
+`named` には短い ID または名前空間付きの ID を渡します。組み込みカウンターは `StatisticKind.Custom.named("jump")` のように名前でのみ指定できます。サーバーは読み取りや加算のたびに名前を確認します。未知の名前には `not_found` を返します。既知の統計の初期値はゼロです。
+
+`award` は既定で 1 を加算します。ゼロまたは負の値を指定すると `bad_argument` を返します。サーバーはカウントの上限を `2147483647` とし、対応するスコアボードの目標を通常どおり更新します。
+
 ## コンテナとスタック {#containers-and-stacks}
 
 スタックは、アイテムの実行時 ID（リトルエンディアンの `u32`）、個数（リトルエンディアンの `i32`）、コンポーネントがあればその名前のない NBT の順です。0 バイトは空のスタックです。アイテムの実行時 ID は、`id_resolve(REGISTRY_ITEM, ...)` が返すハンドルの下位 32 ビットです。

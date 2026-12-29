@@ -384,6 +384,25 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 
 点击调用在服务器处理点击之前到来。应答 1 表示已经处理：不会使用方块，不会放置物品，也不会询问其他插件的 live 实例。只对属于你的点击这样应答。
 
+### 玩家统计 {#player-statistics}
+
+`StatisticKind.Mined` 统计方块。`Crafted`、`Used`、`Broken`、`PickedUp` 和 `Dropped` 统计物品。`Killed` 和 `KilledBy` 统计实体类型。即使方块和物品同名，`from_entry` 也会检查注册表。
+
+```calx
+import calcite.{AbiError, LiveCtx, Player, RegistryEntry}
+import calcite.statistics.{StatisticKind}
+
+pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! AbiError {
+    let uses = try StatisticKind.Used.from_entry(ctx, item)
+    try uses.award(ctx, player, 2)
+    return try uses.value(ctx, player)
+}
+```
+
+`named` 接受简短 ID 或带命名空间的 ID。内置计数器只能按名称选择，例如 `StatisticKind.Custom.named("jump")`。每次读取或增加数值时，服务器都会检查名称。未知名称会返回 `not_found`。已知统计项的初始值为零。
+
+`award` 默认加一。如果增量为零或负数，则返回 `bad_argument`。服务器将统计值限制在 `2147483647` 以内，并照常更新对应的记分板目标。
+
 ## 容器和物品堆 {#containers-and-stacks}
 
 物品堆依次为：物品的运行时 ID（小端序 `u32`）、数量（小端序 `i32`），以及组件（如果有）的无名 NBT。没有字节表示空物品堆。物品的运行时 ID 是 `id_resolve(REGISTRY_ITEM, ...)` 所给句柄的低 32 位。

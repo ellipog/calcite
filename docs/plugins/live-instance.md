@@ -384,6 +384,25 @@ Of other plugins' events, only `"entity_damage"` and `"entity_heal"` fire during
 
 The click calls come before the server has done anything with the click. Answering 1 means it's done: no block is used, no item is placed, and no other plugin's live instance is asked. Answer it only for clicks that are yours.
 
+### Player statistics
+
+`StatisticKind.Mined` counts blocks. `Crafted`, `Used`, `Broken`, `PickedUp` and `Dropped` count items. `Killed` and `KilledBy` count entity types. `from_entry` checks the registry even when a block and an item share a name.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player, RegistryEntry}
+import calcite.statistics.{StatisticKind}
+
+pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! AbiError {
+    let uses = try StatisticKind.Used.from_entry(ctx, item)
+    try uses.award(ctx, player, 2)
+    return try uses.value(ctx, player)
+}
+```
+
+Use `named` with a short or namespaced ID. For built-in counters use a name only, as in `StatisticKind.Custom.named("jump")`. The server checks the name on each read or award. An unknown name gives `not_found`. A known statistic starts at zero.
+
+`award` adds one by default. A zero or negative amount gives `bad_argument`. The server caps the count at `2147483647` and updates matching scoreboard objectives as usual.
+
 ## Containers and stacks
 
 A stack is its item's runtime ID as a little-endian `u32`, the count as a little-endian `i32`, then its components as nameless NBT where it has any. No bytes are an empty stack. An item's runtime ID is the low 32 bits of the handle that `id_resolve(REGISTRY_ITEM, ...)` gives.

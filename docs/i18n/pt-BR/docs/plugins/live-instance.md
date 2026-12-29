@@ -384,6 +384,25 @@ Dos eventos de outros plugins, só `"entity_damage"` e `"entity_heal"` são disp
 
 As chamadas de clique vêm antes de o servidor ter feito qualquer coisa com o clique. Responder 1 significa que está feito: nenhum bloco é usado, nenhum item é colocado, e a instância live de nenhum outro plugin é consultada. Responda isso só para cliques que são seus.
 
+### Estatísticas do jogador {#player-statistics}
+
+`StatisticKind.Mined` conta blocos. `Crafted`, `Used`, `Broken`, `PickedUp` e `Dropped` contam itens. `Killed` e `KilledBy` contam tipos de entidade. `from_entry` verifica o registro mesmo quando um bloco e um item têm o mesmo nome.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player, RegistryEntry}
+import calcite.statistics.{StatisticKind}
+
+pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! AbiError {
+    let uses = try StatisticKind.Used.from_entry(ctx, item)
+    try uses.award(ctx, player, 2)
+    return try uses.value(ctx, player)
+}
+```
+
+`named` aceita um ID curto ou com espaço de nomes. Os contadores integrados só podem ser selecionados pelo nome, como em `StatisticKind.Custom.named("jump")`. O servidor verifica o nome a cada leitura ou incremento. Um nome desconhecido retorna `not_found`. Uma estatística conhecida começa em zero.
+
+Por padrão, `award` soma um. Se o valor for zero ou negativo, retorna `bad_argument`. O servidor limita a contagem a `2147483647` e atualiza os objetivos correspondentes do placar como de costume.
+
 ## Contêineres e pilhas {#containers-and-stacks}
 
 Uma pilha é o ID de execução do item como `u32` little-endian, a quantidade como `i32` little-endian, e depois os componentes como NBT sem nome, se houver. Nenhum byte é uma pilha vazia. O ID de execução de um item são os 32 bits baixos do handle que `id_resolve(REGISTRY_ITEM, ...)` dá.
