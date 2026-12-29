@@ -343,7 +343,7 @@ Gibt den Gegenstand zurück, der für eine verbrauchte Einheit der Zutat normale
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 469 | 1.81 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+| 480 | 1.90 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t* out);

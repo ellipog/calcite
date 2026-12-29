@@ -343,7 +343,7 @@ Retorna o item que costuma ficar na grade de fabricação ao gastar uma unidade 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 469 | 1.81 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 480 | 1.90 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t* out);

@@ -343,7 +343,7 @@ Returnerer itemet som vanligvis blir igjen i arbeidsruten når én enhet av ingr
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 469 | 1.81 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+| 480 | 1.90 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t* out);

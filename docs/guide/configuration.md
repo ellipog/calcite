@@ -313,9 +313,10 @@ With `agent-tools=true`, AI agents such as Claude Code and Codex can use the ser
 2. Type `agents add <name> <level>` in the console. The key is written to `agents/<name>.key`.
 3. Give the agent the address, and the key as a bearer token: `Authorization: Bearer <key>`.
 
-The level is `look`, `play` or `full`. Each has the tools of those before it, and `play` has none of its own yet.
+The level is `look`, `play` or `full`. Each has the tools of those before it.
 
 - **`look`** shows how the server is doing and who's on, tick times, memory and what each plugin costs, the log and the settings, and the blocks, the entities and a map of an area. It changes nothing.
+- **`play`** also has a player of its own, named `AI-<name>`, that joins, looks around, walks, chats, breaks and places blocks, uses items, fights, opens containers and crafts. It needs no Minecraft account and isn't checked against the whitelist, but you can kick and ban it. It takes no player's place and isn't waited for to sleep. At most 8 play at once. One leaves when its agent hasn't used it for 10 minutes, and when the server restarts or goes back to a moment. Its player doesn't see through walls, but the tools of `look` do.
 - **`full`** runs commands as the console does, changes settings and runs ticks. Give it only to an agent you'd trust with the console. Operators are told what its commands do. It can't use `/agents`. As over RCON, it can update Calcite and change plugins only with `restart-into-from-rcon=true`. It can also [save a moment](#moments) of the server and go back to it.
 
 - **Who can connect:** Only programs on this computer. For others, set `management-server-host` to an address they can reach and `management-server-tls-keystore` to your certificate. Without TLS, agents can't connect there.

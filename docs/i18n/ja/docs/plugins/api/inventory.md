@@ -343,7 +343,7 @@ int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 469 | 1.81 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 480 | 1.90 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t* out);

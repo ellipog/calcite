@@ -343,7 +343,7 @@ Returnerar det föremål som normalt blir kvar i tillverkningsrutan när en enhe
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 469 | 1.81 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+| 480 | 1.90 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t* out);

@@ -343,7 +343,7 @@ Zwraca przedmiot, który zwykle pozostaje w siatce wytwarzania po zużyciu jedne
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 469 | 1.81 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+| 480 | 1.90 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t* out);
