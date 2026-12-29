@@ -120,6 +120,23 @@ The host reads the file when the plugin loads, and again when a [live reload](re
 | `config_read()` | The text of `config.toml` as of this tick. Region or global instance. | |
 | `config_write_default(toml)` | Writes `toml` as the config if there's no file yet, or adds the keys from it that the file lacks. The file is written when the load succeeds. `@config` calls it. Global instance, load phase only. | `bad_argument` if `toml` isn't TOML. `io_error` if the existing file can't be read. A file that can't be written is logged. `wrong_phase` after load. |
 
+## Config sections
+
+Use `calcite.configuration` for nested settings or keys known only at runtime. Paths follow TOML quoting rules, so `eu.west` here is one name. Only a missing setting gets the fallback of 3. A bad path, wrong type or value outside the range fails.
+
+```calx
+import calcite.{AbiError, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section}
+
+fn home_limit(ctx: RegionCtx) -> i64 ! AbiError {
+    let settings = try Section.read(ctx)
+    let ok(limit) = settings.integer("worlds.'eu.west'.homes", 1, 32) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    return limit ?? 3
+}
+```
+
+`keys(true)` lists nested paths in table order. `set_defaults` supplies fallback values. `is_set` ignores them and `contains` includes them. `section` returns a separate snapshot. `set` and `remove` edit a snapshot in memory. `encode()` produces checked TOML without comments or fallback values. Only during load can `write_defaults` offer missing settings through `config_write_default`.
+
 ## Server ore settings
 
 Request `commands` and `ore_settings` in `plugin.toml` (`api_version = "1.68"`) and ask the owner for the [explicit grant](../guide/configuration.md#anti-xray). Restrict the command to administrators. In a region, global or server command handler, use `try ctx.ore_setting("hide-ores", "true")`. Pass each key at most once per command.

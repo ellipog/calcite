@@ -120,6 +120,23 @@ Der Host liest die Datei beim Laden des Plugins und erneut, wenn er [im laufende
 | `config_read()` | Gibt den Text von `config.toml` für den aktuellen Tick zurück. In Regionen und in der globalen Instanz verfügbar. | |
 | `config_write_default(toml)` | Legt die Konfigurationsdatei mit dem Inhalt von `toml` an oder ergänzt darin fehlende Schlüssel. Der Host schreibt die Datei, sobald das Plugin erfolgreich geladen wurde. `@config` ruft diese Funktion auf. Nur in der globalen Instanz während der Ladephase verfügbar. | `bad_argument`, wenn `toml` kein gültiges TOML ist. `io_error`, wenn sich die vorhandene Datei nicht lesen lässt. Schreibfehler protokolliert der Host. `wrong_phase` nach der Ladephase. |
 
+## Konfigurationsabschnitte {#config-sections}
+
+Mit `calcite.configuration` liest du verschachtelte Einstellungen oder Schlüssel, die erst zur Laufzeit bekannt sind. Für Pfade gelten die TOML-Regeln für Anführungszeichen. Daher ist `eu.west` hier ein einzelner Name. Nur bei einer fehlenden Einstellung gilt der Ersatzwert 3. Ein ungültiger Pfad, ein falscher Typ oder ein Wert außerhalb des Bereichs führt zu einem Fehler.
+
+```calx
+import calcite.{AbiError, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section}
+
+fn home_limit(ctx: RegionCtx) -> i64 ! AbiError {
+    let settings = try Section.read(ctx)
+    let ok(limit) = settings.integer("worlds.'eu.west'.homes", 1, 32) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    return limit ?? 3
+}
+```
+
+`keys(true)` listet verschachtelte Pfade in Tabellenreihenfolge auf. `set_defaults` legt Ersatzwerte fest. `is_set` ignoriert sie, `contains` berücksichtigt sie. `section` gibt eine eigene Kopie zurück. `set` und `remove` ändern die Kopie im Speicher. `encode()` erzeugt geprüftes TOML ohne Kommentare oder Ersatzwerte. Nur beim Laden kann `write_defaults` über `config_write_default` fehlende Einstellungen ergänzen.
+
 ## Erzeinstellungen des Servers {#server-ore-settings}
 
 Fordere `commands` und `ore_settings` in `plugin.toml` (`api_version = "1.68"`) an und bitte den Betreiber um die [ausdrückliche Freigabe](../guide/configuration.md#anti-xray). Beschränke den Befehl auf Administratoren. Verwende `try ctx.ore_setting("hide-ores", "true")` im Befehlshandler einer Region, der globalen Instanz oder des Servers. Übergib jeden Schlüssel höchstens einmal pro Befehl.

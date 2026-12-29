@@ -120,6 +120,23 @@ Hosten leser filen ved innlasting og på nytt når en [omlasting under drift](re
 | `config_read()` | Henter teksten i `config.toml` for denne ticken. Regional eller global instans. | |
 | `config_write_default(toml)` | Skriver `toml` som konfigurasjon hvis filen ikke finnes, ellers legges manglende nøkler til. Filen skrives når innlastingen lykkes. Kalles av `@config`. Bare i den globale instansen ved innlasting. | `bad_argument` hvis `toml` ikke er TOML. `io_error` hvis den eksisterende filen ikke kan leses. Skrivefeil logges. `wrong_phase` etter innlasting. |
 
+## Deler av konfigurasjonen {#config-sections}
+
+Bruk `calcite.configuration` for nøstede innstillinger eller nøkler som først blir kjent når programmet kjører. Stier følger reglene for anførselstegn i TOML, så `eu.west` er ett navn her. Bare når innstillingen mangler, brukes verdien 3. Ugyldig sti, feil type eller en verdi utenfor intervallet gir en feil.
+
+```calx
+import calcite.{AbiError, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section}
+
+fn home_limit(ctx: RegionCtx) -> i64 ! AbiError {
+    let settings = try Section.read(ctx)
+    let ok(limit) = settings.integer("worlds.'eu.west'.homes", 1, 32) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    return limit ?? 3
+}
+```
+
+`keys(true)` viser nøstede stier i tabellens rekkefølge. `set_defaults` angir reserveverdier. `is_set` ser bort fra dem, og `contains` tar dem med. `section` gir en egen kopi. `set` og `remove` endrer kopien i minnet. `encode()` gir kontrollert TOML uten kommentarer eller reserveverdier. Bare under innlasting kan `write_defaults` legge til manglende innstillinger via `config_write_default`.
+
 ## Serverens innstillinger for å skjule malm {#server-ore-settings}
 
 Be om `commands` og `ore_settings` i `plugin.toml` (`api_version = "1.68"`), og be eieren om å [gi rettigheten uttrykkelig](../guide/configuration.md#anti-xray). La bare administratorer bruke kommandoen. Bruk `try ctx.ore_setting("hide-ores", "true")` i en kommandobehandler for en region, den globale instansen eller serveren. Oppgi hver nøkkel høyst én gang per kommando.

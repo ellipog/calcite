@@ -120,6 +120,23 @@ El host lee el archivo cuando se carga el plugin, y de nuevo cuando una [recarga
 | `config_read()` | El texto de `config.toml` tal como está en este tick. En una región o en la instancia global. | |
 | `config_write_default(toml)` | Escribe `toml` como configuración si aún no hay archivo, o añade las claves de él que le faltan al archivo. El archivo se escribe cuando la carga tiene éxito. `@config` la llama. Instancia global, solo durante la carga. | `bad_argument` si `toml` no es TOML. `io_error` si el archivo existente no se puede leer. Un archivo que no se puede escribir se registra en el log. `wrong_phase` después de la carga. |
 
+## Secciones de configuración {#config-sections}
+
+Usa `calcite.configuration` para ajustes anidados o claves que solo se conocen en tiempo de ejecución. Las rutas siguen las reglas de comillas de TOML, de modo que aquí `eu.west` es un solo nombre. El valor 3 solo se usa si falta el ajuste. Una ruta no válida, un tipo incorrecto o un valor fuera de rango producen un error.
+
+```calx
+import calcite.{AbiError, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section}
+
+fn home_limit(ctx: RegionCtx) -> i64 ! AbiError {
+    let settings = try Section.read(ctx)
+    let ok(limit) = settings.integer("worlds.'eu.west'.homes", 1, 32) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    return limit ?? 3
+}
+```
+
+`keys(true)` enumera las rutas anidadas en el orden de la tabla. `set_defaults` aporta valores de reserva. `is_set` los ignora y `contains` los incluye. `section` devuelve una copia independiente. `set` y `remove` modifican la copia en memoria. `encode()` genera TOML validado sin comentarios ni valores de reserva. Solo durante la carga puede `write_defaults` añadir ajustes que falten mediante `config_write_default`.
+
 ## Ajustes de ocultación de minerales del servidor {#server-ore-settings}
 
 Solicita `commands` y `ore_settings` en `plugin.toml` (`api_version = "1.68"`) y pide al propietario que [conceda el permiso explícitamente](../guide/configuration.md#anti-xray). Restringe el comando a los administradores. En el manejador de un comando de región, global o de servidor, usa `try ctx.ore_setting("hide-ores", "true")`. Pasa cada clave como máximo una vez por comando.

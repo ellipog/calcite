@@ -120,6 +120,23 @@ O host lê o arquivo quando o plugin carrega, e de novo quando um [recarregament
 | `config_read()` | O texto de `config.toml` como está neste tick. Região ou instância global. | |
 | `config_write_default(toml)` | Grava `toml` como a configuração se ainda não houver arquivo, ou acrescenta as chaves dele que faltam no arquivo. O arquivo é gravado quando o carregamento dá certo. `@config` a chama. Instância global, só na fase de carregamento. | `bad_argument` se `toml` não for TOML. `io_error` se o arquivo existente não puder ser lido. Um arquivo que não pode ser gravado é registrado no log. `wrong_phase` depois do carregamento. |
 
+## Seções de configuração {#config-sections}
+
+Use `calcite.configuration` para configurações aninhadas ou chaves conhecidas apenas em tempo de execução. Os caminhos seguem as regras de aspas do TOML, então `eu.west` é um único nome neste exemplo. O valor 3 só é usado quando falta a configuração. Um caminho inválido, um tipo incorreto ou um valor fora do intervalo gera um erro.
+
+```calx
+import calcite.{AbiError, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section}
+
+fn home_limit(ctx: RegionCtx) -> i64 ! AbiError {
+    let settings = try Section.read(ctx)
+    let ok(limit) = settings.integer("worlds.'eu.west'.homes", 1, 32) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    return limit ?? 3
+}
+```
+
+`keys(true)` lista os caminhos aninhados na ordem da tabela. `set_defaults` fornece valores alternativos. `is_set` os ignora e `contains` os inclui. `section` retorna uma cópia independente. `set` e `remove` editam a cópia na memória. `encode()` gera TOML validado sem comentários nem valores alternativos. Só durante o carregamento `write_defaults` pode acrescentar configurações ausentes com `config_write_default`.
+
 ## Configurações de minérios do servidor {#server-ore-settings}
 
 Peça `commands` e `ore_settings` em `plugin.toml` (`api_version = "1.68"`) e solicite ao proprietário a [permissão explícita](../guide/configuration.md#anti-xray). Restrinja o comando aos administradores. No manipulador de um comando de região, global ou de servidor, use `try ctx.ore_setting("hide-ores", "true")`. Passe cada chave no máximo uma vez por comando.

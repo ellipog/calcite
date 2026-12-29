@@ -120,6 +120,23 @@ Värden läser filen när pluginen laddas, och igen när en [live-omladdning](re
 | `config_read()` | Texten i `config.toml` som den är den här ticken. Region eller global instans. | |
 | `config_write_default(toml)` | Skriver `toml` som konfigurationen om det inte finns någon fil ännu, eller lägger till nycklarna från den som filen saknar. Filen skrivs när laddningen lyckas. `@config` anropar det. Global instans, bara i laddningsfasen. | `bad_argument` om `toml` inte är TOML. `io_error` om den befintliga filen inte kan läsas. En fil som inte kan skrivas loggas. `wrong_phase` efter laddningen. |
 
+## Konfigurationsavsnitt {#config-sections}
+
+Använd `calcite.configuration` för nästlade inställningar eller nycklar som blir kända först när programmet körs. Sökvägar följer TOML:s regler för citattecken, så `eu.west` är ett enda namn här. Värdet 3 används bara om inställningen saknas. Ogiltig sökväg, fel typ eller ett värde utanför intervallet ger ett fel.
+
+```calx
+import calcite.{AbiError, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section}
+
+fn home_limit(ctx: RegionCtx) -> i64 ! AbiError {
+    let settings = try Section.read(ctx)
+    let ok(limit) = settings.integer("worlds.'eu.west'.homes", 1, 32) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    return limit ?? 3
+}
+```
+
+`keys(true)` listar nästlade sökvägar i tabellens ordning. `set_defaults` anger reservvärden. `is_set` bortser från dem och `contains` räknar med dem. `section` ger en fristående kopia. `set` och `remove` ändrar kopian i minnet. `encode()` ger kontrollerad TOML utan kommentarer och reservvärden. Bara vid inläsning kan `write_defaults` lägga till inställningar som saknas via `config_write_default`.
+
 ## Serverns inställningar för att dölja malm {#server-ore-settings}
 
 Begär `commands` och `ore_settings` i `plugin.toml` (`api_version = "1.68"`) och be ägaren [bevilja behörigheten uttryckligen](../guide/configuration.md#anti-xray). Låt bara administratörer använda kommandot. Använd `try ctx.ore_setting("hide-ores", "true")` i en kommandohanterare för en region, den globala instansen eller servern. Ange varje nyckel högst en gång per kommando.

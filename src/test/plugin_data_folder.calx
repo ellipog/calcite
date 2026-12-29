@@ -545,8 +545,10 @@ fn taped(dir: String) {
 // answers with a line for each: its status, then what it read or why it failed. `on_load` counts
 // its loads in `loads`, and fails where the folder holds `refuse`.
 const GUEST: str = #"
-import calcite.{DataFolderStat}
+import calcite.{DataFolderStat, GlobalCtx, RegionCtx, STATUS_WRONG_PHASE}
 import calcite.abi
+import calcite.configuration.{Section}
+import std.toml.{Moment, Toml}
 
 fn last(ctx: u64) -> String {
     var why = List<u8>()
@@ -554,7 +556,73 @@ fn last(ctx: u64) -> String {
     return String.from_utf8(why) ?? String("not text")
 }
 
+fn check_sections(token: u64) -> String {
+    let ctx = GlobalCtx { token: token }
+    var cfg = Section.read(ctx)!
+    assert(cfg.integer("limits.homes", 1, 10)! == some(7i64))
+    assert(cfg.boolean("limits.enabled")! == some(true))
+    assert(cfg.strings("worlds")!! == [String("main"), String("end")])
+    let err(e) = cfg.write_defaults(ctx) else panic("wrote defaults after load")
+    assert(e.code == STATUS_WRONG_PHASE)
+
+    let defaults = Section.parse("extra = 1\n[limits]\nhomes = 2\nwarmup = 0.5\n")!
+    cfg.set_defaults(defaults)
+    cfg.add_default("limits.distance", Toml.Int(12))!
+    assert(cfg.is_set("limits.homes")! and not cfg.is_set("limits.distance")!)
+    assert(cfg.contains("limits.distance")! and cfg.number("limits.distance")! == some(12.0))
+    assert(cfg.integer("limits.homes")! == some(7i64) and cfg.number("limits.warmup")! == some(0.5))
+    assert(cfg.get("limits.missing")! == none)
+    if let ok(_) = cfg.get("extra.child") { panic("looked through a scalar default") }
+    if let ok = cfg.set("extra.child", Toml.Bool(true)) { panic("replaced a scalar default") }
+    if let ok(_) = cfg.boolean("limits.homes") { panic("accepted an integer as a boolean") }
+    if let ok(_) = cfg.integer("limits.homes", 1, 5) { panic("ignored an integer limit") }
+    if let ok(_) = cfg.integers("worlds") { panic("accepted strings as integers") }
+    var local = cfg.section("limits")!!
+    local.set("homes", Toml.Int(5))!
+    assert(local.integer("homes")! == some(5i64) and cfg.integer("limits.homes")! == some(7i64))
+    assert(local.number("warmup")! == some(0.5))
+    assert(cfg.remove("limits.homes")! and not cfg.remove("limits.homes")!)
+    assert(cfg.integer("limits.homes")! == some(2i64))
+    let saved = Section.parse(cfg.encode()!)!
+    assert(not saved.contains("extra")! and not saved.contains("limits.homes")!)
+    let effective = Section.parse(cfg.encode(true)!)!
+    assert(effective.integer("limits.homes")! == some(2i64))
+
+    var tree = Section.new()
+    tree.set("groups.'a.b'.name", Toml.Str(String("one")))!
+    tree.set("groups.\"a.b\".scores", Toml.Array([Toml.Int(-1), Toml.Int(i64.MAX)]))!
+    tree.set("\"\"", Toml.Bool(false))!
+    tree.add_default("groups.'a.b'.rank", Toml.Int(3))!
+    assert(tree.keys() == [String("groups"), String("\"\"")])
+    let all: List<String> = ["groups", "groups.\"a.b\"", "groups.\"a.b\".name", "groups.\"a.b\".scores", "groups.\"a.b\".rank", "\"\""]
+    assert(tree.keys(true, true) == all)
+    for key in all { assert(tree.contains(key)!, key.copy()) }
+    assert(tree.string("groups . \"a\\u002eb\" . name")! == some(String("one")))
+    assert(tree.integers("groups.'a.b'.scores")!! == [-1i64, i64.MAX])
+    let before = tree.encode()!
+    for key in ["", ".start", "end.", "a..b", "bad = true #", "x\ny", "a.'open", "groups.'a.b'.scores.child"] {
+        if let ok = tree.set(String(key), Toml.Int(0)) { panic("accepted {key}") }
+    }
+    if let ok = tree.set("bad_offset", Toml.OffsetDateTime(Moment { offset: i32.MIN })) { panic("invalid time offset") }
+    assert(tree.encode()! == before)
+    tree.set("bad_date", Toml.LocalDate(Moment { year: 2026, month: 2, day: 30 }))!
+    if let ok(_) = tree.encode() { panic("encoded an invalid calendar date") }
+    let doc = Section.parse("clock = 12:34:56.123456789\nnum = -0.0\n[[rule]]\nid = 'a'\nsteps = [1, 2]\n[[rule]]\nid = 'b'\n")!
+    let round = Section.parse(doc.encode()!)!
+    let rows = round.sections("rule")!!
+    assert(rows.len() == 2 and rows[0].string("id")! == some(String("a")) and rows[1].string("id")! == some(String("b")))
+    assert(rows[0].integers("steps")!! == [1i64, 2] and round.number("num")!!.to_bits() == (-0.0).to_bits())
+    assert(round.get("clock")!!.as_moment()!.nano == 123456789)
+    if let ok(_) = round.section("rule") { panic("read an array as a table") }
+    return String("sections checked")
+}
+
 fn act(ctx: u64, line: String) -> String {
+    if line == "config" { return check_sections(ctx) }
+    if line == "region config" {
+        let cfg = Section.read(RegionCtx { token: ctx })!
+        return "{cfg.integer("limits.homes")!!} {cfg.boolean("limits.enabled")!!}"
+    }
     let parts = line.split("|")
     // A reload's own call, which gives the version before.
     if parts.len() < 3 { return line.copy() }
@@ -575,6 +643,13 @@ fn act(ctx: u64, line: String) -> String {
 
 @export_c("calcite_v1_on_load")
 fn on_load(ctx: u64) -> i32 {
+    let global = GlobalCtx { token: ctx }
+    if let ok(text) = global.config_read() {
+        if text.contains("section check") {
+            let defaults = Section.parse("worlds = ['main', 'end']\n[limits]\nhomes = 2\nenabled = true\n")!
+            defaults.write_defaults(global)!
+        }
+    }
     _ = abi.data_folder_make(ctx, "")
     var out = List<u8>()
     let got = abi.data_folder_read(ctx, "loads", mut out)
@@ -673,11 +748,18 @@ fn moves_in(dir: String, builds: Builds, library: String, wasm: bool) {
     let root = join(settings.dir, "SetHome")
     make_dir_all(join(root, "players"))!
     write_text(join(root, "homes.yml"), "steve: 1,2,3")!
+    make_dir_all(join(settings.dir, "converted"))!
+    let config = join(settings.dir, "converted/config.toml")
+    write_text(config, "# section check\n[limits]\nhomes = 7\n")!
     package(settings.dir, "converted", "SetHome", builds, wasm)
     var host = PluginHost.start(settings, [])
     let started = host.take_notices()
     check(started.contains(Notice.Log("converted", LOG_LEVEL_INFO, "loaded 1 0")), "on_load wrote and read back: {started}")
     host.new_tick()
+    answers(mut host, "converted", "config", "sections checked")
+    answers(mut host, "converted", "region config", "7 true", SCOPE_REGION)
+    let saved_config = read_text(config)!!
+    check(saved_config.contains("# section check") and saved_config.contains("homes = 7") and saved_config.contains("enabled = true"), "the operator's config plus missing defaults")
     answers(mut host, "converted", "read|homes.yml|\nstat|homes.yml|\nlist||\nstat|players|", "steve: 1,2,3\n0 12\nhomes.yml,loads,players\n1 0")
     for (scope, name) in [(SCOPE_GLOBAL, "g"), (SCOPE_REGION, "r"), (SCOPE_NET, "n")] {
         answers(mut host, "converted", "write|players/{name}.yml|home of {name}\nappend|players/{name}.yml|!\nread|players/{name}.yml|", "0\n0\nhome of {name}!", scope)

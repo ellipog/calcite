@@ -120,6 +120,23 @@ greeting = "Welcome back"
 | `config_read()` | このティック時点の `config.toml` のテキスト。リージョンまたはグローバルインスタンス。 | |
 | `config_write_default(toml)` | ファイルがまだなければ `toml` を設定として書き込み、あればファイルにないキーを追加します。ファイルは読み込みが成功したときに書き込まれます。`@config` がこれを呼び出します。グローバルインスタンスで、読み込みフェーズのみ。 | `toml` が TOML でなければ `bad_argument`。既存のファイルが読み取れなければ `io_error`。書き込めないファイルはログに記録されます。読み込み後は `wrong_phase`。 |
 
+## 設定のセクション {#config-sections}
+
+設定が入れ子になっている場合や、実行時にキーが決まる場合は `calcite.configuration` を使います。パスの引用符は TOML と同じ規則に従うため、この例の `eu.west` は 1 つの名前です。設定がない場合に限り 3 を使います。パスや型が不正な場合や、値が範囲外の場合はエラーになります。
+
+```calx
+import calcite.{AbiError, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{Section}
+
+fn home_limit(ctx: RegionCtx) -> i64 ! AbiError {
+    let settings = try Section.read(ctx)
+    let ok(limit) = settings.integer("worlds.'eu.west'.homes", 1, 32) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    return limit ?? 3
+}
+```
+
+`keys(true)` は入れ子のパスをテーブル内の順序で列挙します。`set_defaults` で指定した補完値は、`is_set` の判定には含まれず、`contains` の判定には含まれます。`section` は独立したコピーを返します。`set` と `remove` はメモリ上のコピーを編集します。`encode()` はコメントと補完値を除いた検証済みの TOML を生成します。`write_defaults` が `config_write_default` を通じて不足している設定を補えるのは、読み込み時だけです。
+
 ## サーバーの鉱石の非表示設定 {#server-ore-settings}
 
 `plugin.toml` (`api_version = "1.68"`) で `commands` と `ore_settings` を要求し、所有者に[明示的な付与](../guide/configuration.md#anti-xray)を依頼してください。コマンドは管理者だけが実行できるようにします。リージョン、グローバル、サーバーの各スコープのコマンドハンドラーで `try ctx.ore_setting("hide-ores", "true")` を呼び出します。キーごとに 1 コマンドにつき 1 回まで設定できます。
