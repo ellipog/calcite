@@ -316,13 +316,28 @@ Mit `agent-tools=true` können KI-Agenten wie Claude Code und Codex den Server �
 Die Stufe ist `look`, `play` oder `full`. Jede hat auch die Werkzeuge der Stufen davor, und `play` hat noch keine eigenen.
 
 - **`look`** zeigt, wie es dem Server geht und wer online ist, Tickzeiten, Speicher und was jedes Plugin kostet, das Log und die Einstellungen sowie die Blöcke, die Entitäten und eine Karte eines Bereichs. Es ändert nichts.
-- **`full`** führt Befehle wie die Konsole aus, ändert Einstellungen und lässt Ticks laufen. Gib es nur einem Agenten, dem du auch die Konsole anvertrauen würdest. Operatoren erfahren, was seine Befehle tun. `/agents` kann er nicht verwenden. Wie über RCON kann er Calcite nur mit `restart-into-from-rcon=true` aktualisieren und Plugins ändern.
+- **`full`** führt Befehle wie die Konsole aus, ändert Einstellungen und lässt Ticks laufen. Gib es nur einem Agenten, dem du auch die Konsole anvertrauen würdest. Operatoren erfahren, was seine Befehle tun. `/agents` kann er nicht verwenden. Wie über RCON kann er Calcite nur mit `restart-into-from-rcon=true` aktualisieren und Plugins ändern. Außerdem kann er [einen Moment](#moments) des Servers speichern und zu ihm zurückkehren.
 
 - **Wer sich verbinden kann:** Nur Programme auf diesem Rechner. Für andere setzt du `management-server-host` auf eine Adresse, die sie erreichen, und `management-server-tls-keystore` auf dein Zertifikat. Ohne TLS können sich Agenten dort nicht verbinden.
 - **Bei aktivem Verwaltungsserver:** Agenten nutzen dessen Adresse und Port. Setze `management-server-port`, denn 0 wählt bei jedem Start einen neuen.
 - **Log:** Was jeder Agent tut, steht in `logs/agents/<name>.log`.
 - **Geheimnisse:** Agenten sehen nie Passwörter oder Schlüssel. Text von Spielern ist als solcher markiert, damit ein Agent ihn von deinem unterscheiden kann. Den Rest des Logs und der Einstellungen sehen sie, etwa die IP-Adressen der Spieler und den Seed der Welt.
 - **Einen entfernen:** `agents remove <name>`. Der Schlüssel funktioniert sofort nicht mehr.
+
+### Momente {#moments}
+
+`/moment save <name>` speichert den ganzen Server, wie er gerade ist: alle Dimensionen, die Spieler und was Plugins speichern. `/moment back <name>` versetzt den Server dorthin zurück, während die Spieler verbunden bleiben. Sie sehen einen Ladebildschirm. So kannst du etwas ausprobieren und rückgängig machen. Du brauchst dafür Berechtigungsstufe 4 oder die Konsole.
+
+- **Nach der Rückkehr:** Das Spiel ist bis `/tick unfreeze` eingefroren. Mit `/moment back <name> run` läuft es sofort weiter.
+- **Was bleibt, wie es jetzt ist:** Calcite, Plugins und ihre `config.toml`, die Einstellungen, Operatoren, die Whitelist, Sperren und Agenten.
+- **Rückgängig machen:** Der Server von vorher bleibt als Moment `before-going-back` erhalten. Die nächste Rückkehr ersetzt ihn.
+- **Was sich nicht rückgängig machen lässt:** Was ein Plugin über das Netz getan hat, und Dateien, die ein natives Plugin selbst anlegt. `save_moment` und `list_moments` sagen einem Agenten, welche Plugins das getan haben können.
+- **Was von vorn beginnt:** Was ein Mob verfolgt hat, eine offene Truhe oder ein halb abgebauter Block, wie nach einem Neustart.
+- **Platz:** Die Momente liegen im Ordner `moments`, höchstens 10, dazu `before-going-back`. Unveränderte Dateien teilen sie sich, wo das Laufwerk es kann. 1 GB muss frei bleiben.
+- **Wann es abgelehnt wird:** Ein Speicher-Plugin verwaltet die Welt des Servers, Eingaben werden aufgezeichnet, das Laufwerk ist zu voll, oder ein Ordner, der verschoben werden muss, enthält einen Link oder ist ein eigenes Laufwerk. Die Rückkehr wird auch abgelehnt, wenn der Moment aus einer anderen Welt oder Minecraft-Version stammt oder ein Plugin fehlt, das sein Gelände erzeugt hat.
+- **Unter Windows und mit `hot-restart=false`:** Der Server hält für die Rückkehr an und startet neu, also müssen Spieler wieder beitreten. Mit `crash-guard=false` geht es nicht.
+
+Momente sind keine Backups, denn sie liegen auf demselben Laufwerk wie die Welt.
 
 ### Das Plugin-Verzeichnis {#the-plugin-directory}
 
