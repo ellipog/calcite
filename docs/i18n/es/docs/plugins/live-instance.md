@@ -329,6 +329,8 @@ Los comandos, las estructuras y los objetos ponen NBT en una entidad de bloque s
 | --- | --- |
 | `live_entities`, `live_entity` | Las entidades de una caja, por tipos `LIVE_ENTITIES_*`, o una sola, como `LiveEntity`. |
 | `live_entity_by_uuid`, `live_entity_numbered` | Encuentran una por su UUID, o por el ID de red que nombra el paquete de un cliente. |
+| `live_player_hook`, `live_hook_pull` | Busca el anzuelo del jugador y tira del sedal sin recogerlo. Si no hay captura, devuelve false. |
+| `live_hook_retrieve` | Recoge este lance con la caña de la mano 0 o 1. La llamada procesa la captura y devuelve el coste en durabilidad. Aplica tú el desgaste si hace falta. Nunca vuelve a lanzar la caña. |
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Añaden una, sueltan una pila, quitan una. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | La ponen en un sitio, la mueven hasta donde dejan los bloques, fijan su velocidad, la llevan a otro mundo. |
 | `live_entity_set` | Fija un número suyo, según un `LIVE_FIELD_*`: la salud en medios corazones, el fuego en ticks, la distancia de caída en bloques, etc. |

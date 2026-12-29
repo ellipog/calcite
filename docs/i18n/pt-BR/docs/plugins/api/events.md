@@ -1595,3 +1595,19 @@ Disparado antes de cada comando do lado clicado de uma placa com comandos habili
 | `pos` | `block_pos` | não | A posição do bloco da placa. |
 | `front` | `bool` | não | Verdadeiro para a frente da placa e falso para o verso. |
 | `command` | `str` | sim | O comando sem a primeira `/` inicial, se houver. |
+
+## fishing_hook_state
+
+Um anzol está prestes a mudar de estado. Não é possível cancelar a mudança. Lançar ou remover o anzol não gera esse aviso.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 101 | 1.81 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | não | O anzol. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo em que está o anzol. |
+| `before` | [`enum:FishingHookState`](types.md#fishinghookstate) | não | O estado atual. |
+| `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | não | O próximo estado. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que está pescando, se ainda estiver neste mundo. Opcional. |

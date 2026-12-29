@@ -1595,3 +1595,19 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `pos` | `block_pos` | いいえ | 看板のブロック座標。 |
 | `front` | `bool` | いいえ | 看板の表面なら真、裏面なら偽。 |
 | `command` | `str` | はい | コマンド。先頭に `/` があれば 1 つ取り除きます。 |
+
+## fishing_hook_state
+
+釣り針の状態が変わる直前の通知。変更はキャンセルできない。釣り針を投げたり取り除いたりしても通知されない。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 101 | 1.81 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | いいえ | 釣り針。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | 釣り針があるワールド。 |
+| `before` | [`enum:FishingHookState`](types.md#fishinghookstate) | いいえ | 現在の状態。 |
+| `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | いいえ | 次の状態。 |
+| `player` | [`handle:player`](README.md#handles) | いいえ | 釣り人がまだこのワールドにいる場合は、そのプレイヤー。 省略できます。 |

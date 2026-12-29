@@ -1595,3 +1595,19 @@ Utlöses före varje kommando på den sida som spelaren klickade på, om skylten
 | `pos` | `block_pos` | nej | Skyltens blockposition. |
 | `front` | `bool` | nej | Sant för skyltens framsida och falskt för baksidan. |
 | `command` | `str` | ja | Kommandot utan den första inledande `/`, om det finns en. |
+
+## fishing_hook_state
+
+En fiskekrok är på väg att byta tillstånd. Ändringen kan inte avbrytas. Inget meddelande skickas när kroken kastas ut eller tas bort.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 101 | 1.81 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | nej | Fiskekroken. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där kroken finns. |
+| `before` | [`enum:FishingHookState`](types.md#fishinghookstate) | nej | Det aktuella tillståndet. |
+| `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | nej | Nästa tillstånd. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som fiskar, om spelaren fortfarande är i den här världen. Valfritt. |

@@ -329,6 +329,8 @@ Polecenia, struktury i przedmioty mogą zapisywać dane NBT w bycie blokowym bez
 | --- | --- |
 | `live_entities`, `live_entity` | Odczyt bytów z danego obszaru według rodzajów `LIVE_ENTITIES_*` lub jednego bytu w postaci struktury `LiveEntity`. |
 | `live_entity_by_uuid`, `live_entity_numbered` | Wyszukiwanie bytu po UUID lub po identyfikatorze sieciowym z pakietu klienta. |
+| `live_player_hook`, `live_hook_pull` | Znajdź haczyk gracza i pociągnij żyłkę bez jej zwijania. Pusty haczyk daje false. |
+| `live_hook_retrieve` | Zwiń żyłkę wędką w ręce 0 lub 1. Wywołanie obsługuje zdobycz i zwraca koszt wytrzymałości. Samodzielnie zastosuj ewentualne zużycie. Wywołanie nigdy nie zarzuca wędki ponownie. |
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Dodawanie bytu, upuszczanie stosu przedmiotów i usuwanie bytu. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Umieszczanie bytu we wskazanym miejscu, przesuwanie go na tyle, na ile pozwalają bloki, ustawianie jego prędkości i przenoszenie go do innego świata. |
 | `live_entity_set` | Ustawia jedną właściwość liczbową wskazaną przez `LIVE_FIELD_*`, na przykład zdrowie w połówkach serca, czas palenia się w tickach lub odległość upadku w blokach. |

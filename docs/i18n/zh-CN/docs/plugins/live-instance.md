@@ -329,6 +329,8 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | --- | --- |
 | `live_entities`、`live_entity` | 以 `LiveEntity` 给出盒子中的实体（按 `LIVE_ENTITIES_*` 种类）或单个实体。 |
 | `live_entity_by_uuid`、`live_entity_numbered` | 用 UUID 或客户端数据包中的网络 ID 查找实体。 |
+| `live_player_hook`, `live_hook_pull` | 查找玩家的浮漂并拉动钓线，但不收竿。未钩住实体时返回 false。 |
+| `live_hook_retrieve` | 用手 0 或 1 中的钓鱼竿收回本次抛出的浮漂。调用会处理渔获并返回耐久度消耗值。如需磨损，请自行扣除耐久度。此调用不会再次抛竿。 |
 | `live_entity_spawn`、`live_item_spawn`、`live_entity_remove` | 添加实体、掉落物品堆、移除实体。 |
 | `live_entity_place`、`live_entity_move`、`live_entity_motion`、`live_entity_level` | 把它放到某处、在方块允许的范围内移动它、设置它的速度、把它带到另一个世界。 |
 | `live_entity_set` | 按 `LIVE_FIELD_*` 设置它的一个数值：以半颗心计的生命值、以刻计的着火时间、以方块计的下落距离等。 |

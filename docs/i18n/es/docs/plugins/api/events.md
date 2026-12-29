@@ -1595,3 +1595,19 @@ Se dispara antes de cada comando de la cara pulsada de un cartel con comandos ha
 | `pos` | `block_pos` | no | La posición del bloque del cartel. |
 | `front` | `bool` | no | Verdadero para el anverso del cartel y falso para el reverso. |
 | `command` | `str` | sí | El comando sin la primera `/` inicial, si la hay. |
+
+## fishing_hook_state
+
+Un anzuelo está a punto de cambiar de estado. El cambio no se puede cancelar. Lanzar o retirar el anzuelo no provoca este aviso.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 101 | 1.81 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | no | El anzuelo. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo del anzuelo. |
+| `before` | [`enum:FishingHookState`](types.md#fishinghookstate) | no | El estado actual. |
+| `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | no | El estado siguiente. |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador que pesca, si sigue en este mundo. Opcional. |

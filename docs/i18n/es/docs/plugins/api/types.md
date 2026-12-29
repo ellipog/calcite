@@ -1064,6 +1064,16 @@ Qué va a hacer el jugador con el objeto.
 | `load` | 0 | Cargar una ballesta. |
 | `launch` | 1 | Disparar una salva o lanzar un solo proyectil. |
 
+### FishingHookState
+
+Lo que hace el anzuelo.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `flying` | 0 | El anzuelo está en vuelo. |
+| `hooked` | 1 | El anzuelo se ha enganchado a una entidad. |
+| `bobbing` | 2 | El anzuelo está flotando. |
+
 ## Disposiciones {#layouts}
 
 Las disposiciones son registros fijos little-endian, iguales en C, Calx y WASM. Los desplazamientos y tamaños se expresan en bytes.

@@ -3792,4 +3792,28 @@ int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_pt
     return t->game_event_info(t->host, ctx, event, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 469u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_player_hook) + sizeof(t->live_player_hook) || t->live_player_hook == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_player_hook(t->host, ctx, player, out);
+}
+
+int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 470u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_hook_pull) + sizeof(t->live_hook_pull) || t->live_hook_pull == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_hook_pull(t->host, ctx, hook);
+}
+
+int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 471u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_hook_retrieve) + sizeof(t->live_hook_retrieve) || t->live_hook_retrieve == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_hook_retrieve(t->host, ctx, hook, hand);
+}
+
 #endif

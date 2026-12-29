@@ -1595,3 +1595,19 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `pos` | `block_pos` | 否 | 告示牌的方块位置。 |
 | `front` | `bool` | 否 | 正面为真，背面为假。 |
 | `command` | `str` | 是 | 命令文本。若以 `/` 开头，则移除第一个 `/`。 |
+
+## fishing_hook_state
+
+鱼钩即将改变状态。此变化无法取消。抛出或移除鱼钩时不会触发此通知。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 101 | 1.81 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | 否 | 鱼钩。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 鱼钩所在的世界。 |
+| `before` | [`enum:FishingHookState`](types.md#fishinghookstate) | 否 | 当前状态。 |
+| `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | 否 | 下一个状态。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 如果钓鱼的玩家仍在这个世界中，则为该玩家。 可选。 |

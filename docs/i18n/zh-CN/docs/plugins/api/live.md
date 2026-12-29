@@ -2518,3 +2518,58 @@ int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, flo
 | `to_self` | `bool` | 除观看者或正在追踪的玩家外，也向受击玩家本人显示。对其他实体忽略此参数。 |
 
 成功时返回 0。
+
+## live_player_hook
+
+查找玩家在这个世界中当前使用的浮漂。玩家未抛竿时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 469 | 1.81 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 钓鱼的玩家。 |
+
+结果： [`handle:entity`](README.md#handles). 本次抛竿的浮漂。
+
+## live_hook_pull
+
+将钩住的实体拉向玩家，但不收竿。未钩住实体时返回 false。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 470 | 1.81 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | 仍与玩家相连的浮漂。受保护或无法访问钩住的实体时返回 `conflict`。 |
+
+是则返回 1，否则返回 0。
+
+## live_hook_retrieve
+
+收回浮漂并返回应消耗的耐久度，不会磨损钓鱼竿。没有钓鱼竿时返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.81 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | 仍与玩家相连的浮漂。受保护或无法访问钩住的实体时返回 `conflict`。 |
+| `hand` | `u32` | 拿着钓鱼竿的手，0 为主手，1 为副手。 |
+
+返回数量。 应消耗的耐久度点数。

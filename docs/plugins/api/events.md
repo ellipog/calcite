@@ -1595,3 +1595,19 @@ Before each command on the clicked side of an enabled sign. Cancelling stops thi
 | `pos` | `block_pos` | no | The sign's block position. |
 | `front` | `bool` | no | True for the front of the sign, false for the back. |
 | `command` | `str` | yes | The command with one leading `/` removed if present. |
+
+## fishing_hook_state
+
+A fishing hook is about to change state. The notice cannot be cancelled. Casting and removing the hook do not fire it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 101 | 1.81 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | no | The fishing hook. |
+| `world` | [`handle:world`](README.md#handles) | no | The hook's world. |
+| `before` | [`enum:FishingHookState`](types.md#fishinghookstate) | no | The current state. |
+| `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | no | The next state. |
+| `player` | [`handle:player`](README.md#handles) | no | The angler, if still in this world. Optional. |

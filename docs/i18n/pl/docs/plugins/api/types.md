@@ -1064,6 +1064,16 @@ Co gracz zamierza zrobić z przedmiotem.
 | `load` | 0 | Załadować kuszę. |
 | `launch` | 1 | Oddać salwę lub wystrzelić pojedynczy pocisk. |
 
+### FishingHookState
+
+Stan haczyka wędki.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `flying` | 0 | Haczyk jest w locie. |
+| `hooked` | 1 | Haczyk zaczepił się o byt. |
+| `bobbing` | 2 | Haczyk unosi się na wodzie. |
+
 ## Układy rekordów {#layouts}
 
 Układy określają rekordy o stałej strukturze w formacie little-endian, identyczne w C, Calx i WASM. Przesunięcia i rozmiary są podane w bajtach.

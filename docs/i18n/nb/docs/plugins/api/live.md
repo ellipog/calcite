@@ -2518,3 +2518,58 @@ int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, flo
 | `to_self` | `bool` | Vis treffet også til spilleren som treffes, i tillegg til mottakeren eller spillerne som følger entiteten. Ignoreres for andre entiteter. |
 
 Returnerer 0 når kallet lykkes.
+
+## live_player_hook
+
+Finner spillerens fiskekrok i denne verdenen. Gir `not_found` hvis spilleren ikke har snøret ute.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 469 | 1.81 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Fiskeren. |
+
+Resultat: [`handle:entity`](README.md#handles). Kroken fra dette kastet.
+
+## live_hook_pull
+
+Drar fangsten mot fiskeren uten å sveive inn snøret. Gir false når kroken er tom.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 470 | 1.81 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | En aktiv krok som fortsatt tilhører fiskeren. Vern eller en utilgjengelig fangst gir `conflict`. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_hook_retrieve
+
+Sveiver inn kroken og gir slitasjen uten å slite på stanga. Manglende stang gir `conflict`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.81 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | En aktiv krok som fortsatt tilhører fiskeren. Vern eller en utilgjengelig fangst gir `conflict`. |
+| `hand` | `u32` | Hånden med fiskestanga, 0 for hovedhånden eller 1 for den andre. |
+
+Returnerer antallet. Kostnaden i holdbarhetspoeng.

@@ -1064,6 +1064,16 @@ Was der Spieler mit dem Gegenstand vorhat.
 | `load` | 0 | Eine Armbrust laden. |
 | `launch` | 1 | Eine Salve oder ein einzelnes Geschoss abfeuern. |
 
+### FishingHookState
+
+Was der Angelhaken gerade tut.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `flying` | 0 | Der Haken fliegt. |
+| `hooked` | 1 | Der Haken hängt an einem Objekt. |
+| `bobbing` | 2 | Der Haken schwimmt im Wasser. |
+
 ## Layouts {#layouts}
 
 Layouts sind feste Datensätze in Little-Endian-Reihenfolge, die in C, Calx und WASM identisch sind. Offsets und Größen sind in Byte angegeben.

@@ -2518,3 +2518,58 @@ int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, flo
 | `to_self` | `bool` | Visa träffen även för den träffade spelaren, utöver mottagaren eller spelarna som följer entiteten. Ignoreras för andra entiteter. |
 
 Returnerar 0 vid framgång.
+
+## live_player_hook
+
+Hittar spelarens fiskekrok i den här världen. Ger `not_found` om spelaren inte har kastat ut linan.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 469 | 1.81 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Fiskaren. |
+
+Resultat: [`handle:entity`](README.md#handles). Kroken från det här kastet.
+
+## live_hook_pull
+
+Drar fångsten mot fiskaren utan att veva in linan. Ger false om kroken är tom.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 470 | 1.81 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | En aktiv krok som fortfarande tillhör fiskaren. Ett skydd eller en oåtkomlig fångst ger `conflict`. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_hook_retrieve
+
+Vevar in kroken och ger kostnaden i hållbarhet utan att slita på spöet. Om spöet saknas blir svaret `conflict`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.81 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | En aktiv krok som fortfarande tillhör fiskaren. Ett skydd eller en oåtkomlig fångst ger `conflict`. |
+| `hand` | `u32` | Handen som håller spöet, 0 för huvudhanden eller 1 för den andra. |
+
+Returnerar antalet. Kostnaden i hållbarhetspoäng.

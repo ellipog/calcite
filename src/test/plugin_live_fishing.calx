@@ -1,0 +1,169 @@
+/// A live plugin can tug a catch without bringing the line in, or retrieve a particular
+/// cast. An old handle, the wrong hand and a protected catch leave the line alone.
+module test.plugin_live_fishing
+
+import std.env.{variable}
+import std.fs.{read, write}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, chunks_received, stopped, use_item}
+import test.support.live_probe.{guard, joined, lines, probe, probe_server, recorded_server, replaying_server, says, step}
+import test.support.plugin_fixture.{case_workers, live_fixture, run_child, run_child_on}
+import world.guards.{GuardBox}
+import world.world_causes.{CAUSE_PLUGIN, cause_bit}
+
+const ID: str = "probe"
+const SEED: i64 = 27420
+const IMPORTS: str = "Aabb, AbiError, Entity, LIVE_ENTITIES_LIVING, LIVE_FIELD_ON_GROUND, HAND_MAIN, HAND_OFF, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_NOT_FOUND, STATUS_STALE_HANDLE"
+
+const CODE: str = #"
+struct Probe {
+    old: u64 = 0
+}
+
+fn register(_ctx: GlobalCtx) ! AbiError {}
+
+impl Probe {
+    fn other(self, _ctx: LiveCtx, _what: u32, _input: List<u8>) -> bool ! AbiError {
+        _ = self
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        if n == 0 {
+            let err(missing) = ctx.live_player_hook(player) else fail AbiError { code: -1 }
+            assert(missing.code == STATUS_NOT_FOUND)
+            let err(wrong_entity) = ctx.live_hook_pull(try ctx.player_entity(player)) else fail AbiError { code: -1 }
+            assert(wrong_entity.code == STATUS_BAD_ARGUMENT)
+            say(ctx, "{world.raw}")
+            return
+        }
+        let hook = try ctx.live_player_hook(player)
+        if n == 1 {
+            self.old = hook.raw
+            let err(hand) = ctx.live_hook_retrieve(hook, 2) else fail AbiError { code: -1 }
+            assert(hand.code == STATUS_BAD_ARGUMENT)
+            let err(empty) = ctx.live_hook_retrieve(hook, HAND_OFF) else fail AbiError { code: -1 }
+            assert(empty.code == STATUS_CONFLICT)
+            assert(not (try ctx.live_hook_pull(hook)))
+            assert((try ctx.live_player_hook(player)).raw == hook.raw)
+            say(ctx, "free {try ctx.live_hook_retrieve(hook, HAND_MAIN)}")
+        } else if n == 4 {
+            // Set the flag in this call. A hook at rest can leave the ground on its next move.
+            try ctx.live_entity_set(hook, LIVE_FIELD_ON_GROUND, 1.0)
+            say(ctx, "ground {try ctx.live_hook_retrieve(hook, HAND_MAIN)}")
+        } else if n == 2 {
+            let old = Entity { raw: self.old }
+            assert(old.raw != hook.raw)
+            let err(stale) = ctx.live_hook_retrieve(old, HAND_MAIN) else fail AbiError { code: -1 }
+            assert(stale.code == STATUS_STALE_HANDLE)
+            let err(moved) = ctx.live_hook_retrieve(hook, HAND_MAIN) else fail AbiError { code: -1 }
+            assert(moved.code == STATUS_CONFLICT)
+            let pen = Aabb { min_x: 4.0, min_y: -62.0, min_z: 1.0, max_x: 7.0, max_y: -56.0, max_z: 4.0 }
+            let cows = try ctx.live_entities(world, pen, LIVE_ENTITIES_LIVING)
+            assert(cows.len() == 1)
+            let catch = Entity { raw: cows[0].entity }
+            say(ctx, "tug {try ctx.live_hook_pull(hook)}")
+            let pulled = try ctx.live_entity(catch)
+            assert(pulled.vx < cows[0].vx)
+            assert((try ctx.live_player_hook(player)).raw == hook.raw)
+            say(ctx, "catch {try ctx.live_hook_retrieve(hook, HAND_OFF)}")
+            assert((try ctx.live_entity(catch)).vx < pulled.vx)
+        } else {
+            let err(pull) = ctx.live_hook_pull(hook) else fail AbiError { code: -1 }
+            let err(reel) = ctx.live_hook_retrieve(hook, HAND_MAIN) else fail AbiError { code: -1 }
+            assert(pull.code == STATUS_CONFLICT and reel.code == STATUS_CONFLICT)
+            assert((try ctx.live_player_hook(player)).raw == hook.raw)
+            say(ctx, "protected")
+            return
+        }
+        let err(gone) = ctx.live_hook_pull(hook) else fail AbiError { code: -1 }
+        assert(gone.code == STATUS_STALE_HANDLE)
+        let err(none_out) = ctx.live_player_hook(player) else fail AbiError { code: -1 }
+        assert(none_out.code == STATUS_NOT_FOUND)
+    }
+}
+"#
+
+fn start(rig: mut Rig) -> usize {
+    let steve = joined(mut rig, "Steve")
+    rig.console("gamerule spawn_mobs false")
+    rig.console("tp Steve 2.5 -60 2.5 0 0")
+    rig.accept_pending(steve)
+    for _ in 0..6 {
+        rig.tick()
+        rig.send(steve, chunks_received())
+    }
+    _ = lines(mut rig)
+    return steve
+}
+
+fn cow(rig: mut Rig, steve: usize) {
+    rig.console("summon cow 5.5 -60 2.5 \{NoAI:1b,NoGravity:1b,Silent:1b\}")
+    rig.tick()
+    rig.send(steve, use_item(2, -90.0f32, 15.0f32))
+    rig.tick_n(20)
+    let near = answer(mut rig, "execute as @e[type=fishing_bobber] at @s if entity @e[type=cow,distance=..2]")
+    assert(near.contains("Count: 1"), near)
+}
+
+fn rod(rig: mut Rig) {
+    rig.console("gamemode survival Steve")
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:fishing_rod[minecraft:damage=11]")
+    rig.tick()
+}
+
+fn recorded(dir: String) {
+    var rig = recorded_server(dir.copy(), ID, [], SEED)
+    let steve = start(mut rig)
+    _ = u64.parse(step(mut rig, steve, 0)[0])!
+    rod(mut rig)
+    rig.send(steve, use_item(1, 0.0f32, -25.0f32))
+    rig.tick_n(2)
+    says(mut rig, steve, 1, ["free 0"])
+    rig.send(steve, use_item(3, 0.0f32, -25.0f32))
+    rig.tick_n(2)
+    says(mut rig, steve, 4, ["ground 2"])
+    cow(mut rig, steve)
+    rig.console("item replace entity Steve weapon.offhand from entity Steve weapon.mainhand")
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:stick")
+    rig.tick()
+    says(mut rig, steve, 2, ["tug true", "catch 5"])
+    let left = answer(mut rig, "data get entity Steve equipment.offhand")
+    assert(left.contains("fishing_rod") and left.contains("11"), left)
+    let gone = answer(mut rig, "execute if entity @e[type=fishing_bobber]")
+    assert(gone.contains("failed"), gone)
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+}
+
+pub fn main() {
+    set_workers(case_workers())
+    if let dir = variable("CALCITE_LIVE_FISHING_RECORD") {
+        recorded(dir)
+        return
+    }
+    if let dir = variable("CALCITE_LIVE_FISHING_REPLAY") {
+        var replay = replaying_server(dir.copy(), ID, [], SEED, read(join(dir, "inputs"))!)
+        let report = replay.replay_all()
+        assert(report.same() and report.compared > 0, report.to_string())
+        return
+    }
+    if let dir = variable("CALCITE_LIVE_FISHING_GUARD") {
+        var rig = probe_server(dir, ID)
+        let steve = start(mut rig)
+        let world = u64.parse(step(mut rig, steve, 0)[0])!
+        rod(mut rig)
+        cow(mut rig, steve)
+        guard(mut rig, world, "ward", GuardBox { min_x: 4, min_y: -64, min_z: 0, max_x: 8, max_y: 0, max_z: 5, deny: cause_bit(CAUSE_PLUGIN) })
+        says(mut rig, steve, 3, ["protected"])
+        stopped(mut rig)
+        return
+    }
+    let built = live_fixture("fishing", ID, probe(IMPORTS, CODE), "\"live\"") else return
+    run_child_on("plugin_live_fishing", "CALCITE_LIVE_FISHING_RECORD", built, 1, true)
+    for workers in [1usize, 4usize] { run_child_on("plugin_live_fishing", "CALCITE_LIVE_FISHING_REPLAY", built, workers, true) }
+    run_child("plugin_live_fishing", "CALCITE_LIVE_FISHING_GUARD", built)
+    println("ok")
+}

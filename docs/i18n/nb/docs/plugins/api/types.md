@@ -1064,6 +1064,16 @@ Hva spilleren skal gjøre med gjenstanden.
 | `load` | 0 | Lade en armbrøst. |
 | `launch` | 1 | Skyte en salve eller sende av gårde ett prosjektil. |
 
+### FishingHookState
+
+Hva fiskekroken gjør.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `flying` | 0 | Kroken er i lufta. |
+| `hooked` | 1 | Kroken har festet seg i en entitet. |
+| `bobbing` | 2 | Kroken flyter i vannet. |
+
 ## Minneoppsett {#layouts}
 
 Minneoppsettene bruker faste poster i little-endian-format, likt i C, Calx og WASM. Forskyvninger og størrelser angis i byte.

@@ -1595,3 +1595,19 @@ Występuje przed każdym poleceniem po klikniętej stronie tabliczki, jeśli mo�
 | `pos` | `block_pos` | nie | Położenie bloku tabliczki. |
 | `front` | `bool` | nie | Prawda dla przedniej strony tabliczki, fałsz dla tylnej. |
 | `command` | `str` | tak | Polecenie po usunięciu jednego początkowego znaku `/`, jeśli występuje. |
+
+## fishing_hook_state
+
+Haczyk za chwilę zmieni stan. Zmiany nie można anulować. Zarzucenie wędki ani usunięcie haczyka nie wywołuje powiadomienia.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 101 | 1.81 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | nie | Haczyk wędki. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym jest haczyk. |
+| `before` | [`enum:FishingHookState`](types.md#fishinghookstate) | nie | Obecny stan. |
+| `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | nie | Następny stan. |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz łowiący ryby, jeśli nadal jest w tym świecie. Opcjonalne. |

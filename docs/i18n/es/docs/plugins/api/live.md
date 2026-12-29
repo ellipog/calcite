@@ -2518,3 +2518,58 @@ int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, flo
 | `to_self` | `bool` | Mostrarlo también al jugador afectado, además del destinatario o de quienes siguen a la entidad. Se ignora para otras entidades. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## live_player_hook
+
+Busca el anzuelo actual del jugador en este mundo. Devuelve `not_found` si no ha lanzado la caña.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 469 | 1.81 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El pescador. |
+
+Resultado: [`handle:entity`](README.md#handles). El anzuelo de este lance.
+
+## live_hook_pull
+
+Acerca la captura al pescador sin recoger el sedal. Devuelve false si no hay nada enganchado.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 470 | 1.81 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Un anzuelo activo del pescador. Una protección o una captura inaccesible da `conflict`. |
+
+Devuelve 1 si se cumple la condición y 0 si no.
+
+## live_hook_retrieve
+
+Recoge el anzuelo y devuelve el coste en durabilidad sin desgastar la caña. Si falta la caña, da `conflict`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.81 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Un anzuelo activo del pescador. Una protección o una captura inaccesible da `conflict`. |
+| `hand` | `u32` | La mano que lleva la caña, 0 para la principal o 1 para la secundaria. |
+
+Devuelve la cantidad. El coste en puntos de durabilidad.

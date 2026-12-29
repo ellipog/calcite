@@ -2518,3 +2518,58 @@ int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, flo
 | `to_self` | `bool` | Den Treffer zusätzlich dem betroffenen Spieler zeigen, neben dem Empfänger oder den verfolgenden Spielern. Bei anderen Entitäten wird diese Angabe ignoriert. |
 
 Gibt bei Erfolg 0 zurück.
+
+## live_player_hook
+
+Sucht die aktuelle Angel des Spielers in dieser Welt. Ohne ausgeworfene Angel kommt `not_found`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 469 | 1.81 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Angler. |
+
+Ergebnis: [`handle:entity`](README.md#handles). Der Haken dieses Wurfs.
+
+## live_hook_pull
+
+Zieht den Fang zum Angler, ohne die Leine einzuholen. Ohne Fang kommt false.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 470 | 1.81 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Ein Angelhaken, der noch zum Angler gehört. Ein Schutzgebiet oder ein unerreichbarer Fang ergibt `conflict`. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_hook_retrieve
+
+Holt den Haken ein und gibt den Haltbarkeitsverlust zurück, ohne die Angel abzunutzen. Fehlt die Angel, kommt `conflict`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.81 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Ein Angelhaken, der noch zum Angler gehört. Ein Schutzgebiet oder ein unerreichbarer Fang ergibt `conflict`. |
+| `hand` | `u32` | Die Hand mit der Angel, 0 für die Haupthand oder 1 für die Nebenhand. |
+
+Gibt die Anzahl zurück. Die Haltbarkeitskosten in Punkten.

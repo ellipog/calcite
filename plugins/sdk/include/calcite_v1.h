@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 80u
-#define CALCITE_V1_ABI_VERSION 0x10050u
-#define CALCITE_V1_FN_COUNT 469u
+#define CALCITE_V1_ABI_MINOR 81u
+#define CALCITE_V1_ABI_VERSION 0x10051u
+#define CALCITE_V1_FN_COUNT 472u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -697,6 +697,9 @@ extern "C" {
 #define CALCITE_V1_SOUND_CATEGORY_UI 10u
 #define CALCITE_V1_PROJECTILE_PHASE_LOAD 0u
 #define CALCITE_V1_PROJECTILE_PHASE_LAUNCH 1u
+#define CALCITE_V1_FISHING_HOOK_STATE_FLYING 0u
+#define CALCITE_V1_FISHING_HOOK_STATE_HOOKED 1u
+#define CALCITE_V1_FISHING_HOOK_STATE_BOBBING 2u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -799,6 +802,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_EXPERIENCE_ORB_RULES 98u
 #define CALCITE_V1_EVENT_PLAYER_CLIENT_TICK_END 99u
 #define CALCITE_V1_EVENT_PLAYER_SIGN_COMMAND 100u
+#define CALCITE_V1_EVENT_FISHING_HOOK_STATE 101u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -2470,6 +2474,9 @@ typedef struct CalciteHostV1 {
     int32_t (*entity_hurt_animation)(void* host, uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
     int32_t (*live_entity_hurt_animation)(void* host, uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
     int32_t (*game_event_info)(void* host, uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_player_hook)(void* host, uint64_t ctx, uint64_t player, uint64_t* out);
+    int32_t (*live_hook_pull)(void* host, uint64_t ctx, uint64_t hook);
+    int32_t (*live_hook_retrieve)(void* host, uint64_t ctx, uint64_t hook, uint32_t hand);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4784,6 +4791,18 @@ CALCITE_V1_IMPORT("live_entity_hurt_animation") int32_t calcite_v1_live_entity_h
  * `unsupported`. An unknown entry or one from another registry returns `bad_handle`. (ID 468)
  */
 CALCITE_V1_IMPORT("game_event_info") int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap);
+/* Finds the player's current fishing hook in this world. Gives `not_found` if the player has no
+ * line out. (ID 469)
+ */
+CALCITE_V1_IMPORT("live_player_hook") int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+/* Tugs the catch toward the angler and leaves the line out. Returns false when nothing is hooked.
+ * (ID 470)
+ */
+CALCITE_V1_IMPORT("live_hook_pull") int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+/* Retrieves this hook and returns what the rod would lose in durability. Leaves the rod alone. A
+ * missing rod gives `conflict`. (ID 471)
+ */
+CALCITE_V1_IMPORT("live_hook_retrieve") int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

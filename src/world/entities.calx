@@ -3107,6 +3107,10 @@ pub struct Entities {
     // next `tick_next` goes on with once its level's dealt what the block does of it (CAL-491);
     // or the thrown item or fireball whose tick stopped at what it hit, `hit_ask` (CAL-2763).
     paused_hook: usize? = none
+    /// Listen for changes of a fishing hook's state, as set by the level each tick.
+    pub watches_hook_states: bool = false
+    // The hook and its next state while its level tells plugins of the change.
+    hook_state_due: (i32, i32)? = none
     /// Whether plugins are to be asked about what projectiles hit, `projectile_hit`, as its level
     /// sets it each tick; and the hit of the projectile whose tick stopped for them to be, that
     /// of `paused_arrow` or `paused_hook` (CAL-2763).
@@ -10322,6 +10326,17 @@ impl Entities {
         let id = k.body.id
         let key = section_key(k.body.x, k.body.y, k.body.z)
         self.put_new(id, key, Entity.Knot(k))
+    }
+
+    /// A live fishing hook with its owner and the ID of what it caught, if anything.
+    pub fn fishing_line(self, id: i32) -> ((i64, i64), i32?, f64, f64, f64)? {
+        let i = self.at.get(id) else return none
+        let slot = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        let row = slot.value else return none
+        let Entity.Thrown(p) = row else return none
+        if not p.bobber or p.body.removed { return none }
+        let who = p.owner else return none
+        return some((who, p.hooked, p.body.x, p.body.y, p.body.z))
     }
 
     /// Whether the entity `id` is a fishing hook, which isn't saved, `noSave` (CAL-214).
@@ -22605,16 +22620,22 @@ impl Entities {
 
     // A fishing hook's tick that stopped at the block it struck goes on, `hook_on` (CAL-1366); or
     // a thrown item's or a fireball's that stopped at what it hit, once plugins were asked about
-    // it (CAL-2763).
+    // it (CAL-2763). A hook that stopped just to report a change of state only has that change left.
     fn resume_hook<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways>(mut self, at: usize, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, players: List<Follower>, sounds: mut List<EntitySound>) {
         self.heard = 0
         self.enter(at)
         let asked = self.hit_ask.take()
+        let change = self.hook_state_due.take()
         let held_bx = self.take_live_row(at) else return
         let held = unbox_entity(held_bx)
         match held {
             Entity.Thrown(p) => {
-                if let ask = asked {
+                if let (id, state) = change {
+                    // A change of state ends the tick. Don't move or fish a second time.
+                    var hook = p
+                    if hook.bobber and hook.body.id == id { hook.hook_state = state }
+                    self.stores[self.home[at]].rows[self.offset[at]] = some(box_entity(Entity.Thrown(hook)))
+                } else if let ask = asked {
                     self.thrown_on(at, p, ask, f, m, t, blocks, players, mut sounds)
                 } else {
                     self.hook_on(at, p, f, m, t, blocks, mut sounds)
@@ -26865,7 +26886,23 @@ impl Entities {
             if let h = p.hooked {
                 hooked = self.hooked_view(h, players)
             }
+            let before = p.hook_state
             let look = p.hook_start(f, m, t, blocks, min_y, fast_lava, owner, keeps, sky, self.game_time, border, hooked, mut sounds)
+            if self.watches_hook_states and p.hook_state != before and not p.body.removed {
+                // hook_start has already decided the change. Publish the hook with its old
+                // state until the level has shown it, keeping its motion and synced data.
+                let id = p.body.id
+                let after = p.hook_state
+                p.hook_state = before
+                self.spray_shown(mut p)
+                self.thrown_done(i, p, from, sounds.len())
+                self.shown.push(Shown.HookState(before, after))
+                self.shown_by.push(id)
+                self.shown_after.push(sounds.len())
+                self.paused_hook = some(i)
+                self.hook_state_due = some((id, after))
+                return
+            }
             if look == 1 {
                 let targets = self.hook_targets(p, owner, players)
                 let hit = p.nearest(targets)
