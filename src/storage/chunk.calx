@@ -50,25 +50,49 @@ fn slice_metadata(bytes: List<u8>, spans: List<(str, usize)>, fields: mut Map<St
     }
 }
 
+// A metadata key no chunk field can have: a raw zero byte is not valid Modified UTF-8 in a field name.
+// Its value records how the root sections list was stored: [0] when there was no root list (a
+// pre-1.18 chunk with its data in `Level`), [1] for an empty list of type 0, and [11] for an empty
+// list of type 10. A non-empty compound list needs no marker.
+const LAYOUT_KEY: str = "\u{0}"
+
+fn layout_key() -> String { return String(LAYOUT_KEY) }
+
+fn layout_marker(state: SectionState) -> List<u8>? {
+    if let found = state.metadata.find(layout_key()) { return some(found.copy()) }
+    return none
+}
+
 pub fn join_chunk_sections(state: SectionState) -> List<u8> {
     let before: List<str> = ["zPos", "calcite:provider_biomes", "block_entities", "yPos", "calcite:flat_noise", "LastUpdate", "structures", "InhabitedTime", "xPos", "blending_data", "Heightmaps"]
     let after: List<str> = ["isLightOn", "retrogen", "entities", "UpgradeData", "block_ticks", "PostProcessing", "DataVersion", "fluid_ticks", "status"]
+    let layout = layout_marker(state)
+    let no_root = if let bytes = layout { bytes == [0u8] } else { false }
     var bytes: List<u8> = [10, 0, 0]
     for name in before {
         if let field = state.metadata.find(String(name)) { bytes.extend(field) }
     }
-    put_key(mut bytes, 9, "sections")
-    put_list_head(mut bytes, if state.sections.is_empty() { 0 } else { 10 }, state.sections.len())
-    var slots = List<u32>()
-    for (slot, _) in state.sections { slots.push(slot) }
-    slots.sort()
-    for slot in slots { bytes.extend(state.sections[slot]) }
+    if not no_root {
+        let item = if not state.sections.is_empty() {
+            10u8
+        } else if let marker = layout {
+            if marker.len() == 1 and marker[0] == 11u8 { 10u8 } else { 0u8 }
+        } else {
+            0u8
+        }
+        put_key(mut bytes, 9, "sections")
+        put_list_head(mut bytes, item, state.sections.len())
+        var slots = List<u32>()
+        for (slot, _) in state.sections { slots.push(slot) }
+        slots.sort()
+        for slot in slots { bytes.extend(state.sections[slot]) }
+    }
     for name in after {
         if let field = state.metadata.find(String(name)) { bytes.extend(field) }
     }
     var extra = List<String>()
     for (name, _) in state.metadata {
-        if not before.any(|key| key == name) and not after.any(|key| key == name) {
+        if name != layout_key() and not before.any(|key| key == name) and not after.any(|key| key == name) {
             extra.push(name.copy())
         }
     }
@@ -102,6 +126,8 @@ pub fn split_chunk_sections(bytes: List<u8>) -> SectionState ! String {
             ok(s) => s,
             err(_) => fail "its NBT has a field name that isn't UTF-8",
         }
+        if name.is_empty() { fail "its NBT has an empty field name" }
+        if name == layout_key() { fail "its NBT has a reserved field name" }
         if bytes[field_start] == 9 and name == "sections" {
             if seen { fail "it has more than one sections list" }
             seen = true
@@ -121,10 +147,13 @@ pub fn split_chunk_sections(bytes: List<u8>) -> SectionState ! String {
                 }
                 state.sections.insert(u32.wrap(i), bytes[start..at].copy())
             }
+            if count == 0 { state.metadata.insert(layout_key(), [item + 1u8]) }
             continue
         }
+        if state.metadata.contains(name) { fail "it has more than one {name} field" }
         state.metadata.insert(name, bytes[field_start..field_end].copy())
     }
+    if not seen { state.metadata.insert(layout_key(), [0u8]) }
     return state
 }
 

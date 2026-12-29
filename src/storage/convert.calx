@@ -25,10 +25,9 @@ import std.pool.{Pool}
 import std.process.{processors}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant}
-import nbt.tag.{Accounter, Tag, read_unnamed}
 import storage.chunk.{join_chunk_sections, split_chunk_sections}
 import storage.pin.{FOLDER, Pin, pin_path, pin_read, pin_take_away, pin_write}
-import storage.section_delta.{SectionEntry, decode_section_entry, wire_section_revision}
+import storage.section_delta.{SectionEntry, SectionState, decode_section_entry, wire_section_revision}
 import storage.region.{Compression, External, encode, unpack}
 import storage.regions.{ChunkRead}
 import storage.store.{DimensionStores, JournalReplay, JournalRevision, JournalWrite, ProviderRevision, RecordKind, RecordStore, RevisionRead, StoreId, StoreOwners, WorldId, kinds}
@@ -283,29 +282,41 @@ impl Copier {
                 }
                 if held.len() == BATCH or i + 1 == places.len() {
                     if by_section {
+                        var ready = List<Held>()
+                        ready.reserve(held.len())
                         for h in mut held {
                             let state = match split_chunk_sections(h.nbt) {
                                 ok(state) => state,
-                                err(why) => fail "{self.id} {kind.folder()} {h.pos.x}, {h.pos.z}: {why}",
+                                err(why) => {
+                                    self.left_out(kind, h.pos, why)
+                                    continue
+                                },
                             }
                             h.packed = match state.encode_snapshot() {
                                 ok(bytes) => bytes,
-                                err(why) => fail "{self.id} {kind.folder()} {h.pos.x}, {h.pos.z}: {why}",
+                                err(why) => {
+                                    self.left_out(kind, h.pos, why)
+                                    continue
+                                },
                             }
+                            ready.push(Held { pos: h.pos, nbt: h.nbt.copy(), packed: h.packed.copy() })
                         }
+                        held = ready
                     } else if pack == Compression.Stored {
                         for h in mut held { h.packed = encode(h.nbt, pack) }
                     } else {
                         parallel(pool) for h in mut held { h.packed = encode(h.nbt, pack) }
                     }
-                    var records = List<(ChunkPos, List<u8>?)>()
                     let count = u64(held.len())
-                    while let h = held.pop() { records.push((h.pos, some(h.packed))) }
-                    var lines = List<Entry>()
-                    let result = target.write_owned(records, 0, mut lines)
-                    if not result.all_written() { fail "{self.id} {kind.folder()} {result.failed[0].0.x}, {result.failed[0].0.z}: {result.failed[0].1}" }
-                    n += count
-                    self.out.send(Note.Did(count))
+                    if count > 0 {
+                        var records = List<(ChunkPos, List<u8>?)>()
+                        while let h = held.pop() { records.push((h.pos, some(h.packed))) }
+                        var lines = List<Entry>()
+                        let result = target.write_owned(records, 0, mut lines)
+                        if not result.all_written() { fail "{self.id} {kind.folder()} {result.failed[0].0.x}, {result.failed[0].0.z}: {result.failed[0].1}" }
+                        n += count
+                        self.out.send(Note.Did(count))
+                    }
                 }
             }
             if let why = source.faulted() { fail "{self.id} {kind.folder()}: {why}" }
@@ -354,6 +365,21 @@ impl Copier {
                     },
                 }
                 if was == none and source.is_anvil() { fail "{self.id} {kind.folder()} {pos.x}, {pos.z}: {GONE}" }
+                if by_section {
+                    if let bytes = was {
+                        let skipped = match split_chunk_sections(bytes.copy()) {
+                            ok(state) => match state.encode_snapshot() {
+                                ok(_) => false,
+                                err(_) => true,
+                            },
+                            err(_) => true,
+                        }
+                        if skipped {
+                            if made != none { fail "{self.id} {kind.folder()} {pos.x}, {pos.z}: a record that can't be read was copied" }
+                            continue
+                        }
+                    }
+                }
                 if not same_record(was, made, by_section) { fail "{self.id} {kind.folder()} {pos.x}, {pos.z}: the copy isn't the same" }
                 if was != none { n += 1 }
             }
@@ -364,28 +390,44 @@ impl Copier {
     }
 }
 
-// Whether two records are the same: bytes for byte, or for chunks kept by section, as NBT too,
-// since canonical section order can differ from an Anvil chunk's field order.
+// Whether two records are the same: bytes for byte, or for chunks kept by section, field for field
+// and section for section by raw bytes. A section provider rebuilds a chunk in its canonical field
+// order, so the whole bytes can differ while every field and section is unchanged.
 fn same_record(was: List<u8>?, made: List<u8>?, by_section: bool) -> bool {
     if let a = was {
         let b = made else return false
         if a == b { return true }
         if not by_section { return false }
-        let left = tag_at(a) else return false
-        let right = tag_at(b) else return false
-        return left.java_equals(right)
+        let left = match split_chunk_sections(a.copy()) {
+            ok(state) => state,
+            err(_) => return false,
+        }
+        let right = match split_chunk_sections(b.copy()) {
+            ok(state) => state,
+            err(_) => return false,
+        }
+        return same_sections(left, right)
     }
     return made == none
 }
 
-fn tag_at(bytes: List<u8>) -> Tag? {
-    var at = 0usize
-    var acc = Accounter.unlimited()
-    match read_unnamed(bytes, mut at, mut acc) {
-        ok(tag) => if at == bytes.len() { return some(tag) },
-        err(_) => {},
+fn same_sections(left: SectionState, right: SectionState) -> bool {
+    if left.sections.len() != right.sections.len() or left.metadata.len() != right.metadata.len() { return false }
+    for (slot, bytes) in left.sections {
+        if let other = right.sections.find(slot) {
+            if bytes != other { return false }
+        } else {
+            return false
+        }
     }
-    return none
+    for (name, bytes) in left.metadata {
+        if let other = right.metadata.find(name) {
+            if bytes != other { return false }
+        } else {
+            return false
+        }
+    }
+    return true
 }
 
 // Why a record that its region file's header had a place for isn't there: only the file can have gone.
