@@ -192,32 +192,32 @@ impl HopperWorld {
     /// The item entities not yet taken in whose boxes meet `b`, by their places in `items`, in the
     /// level's order.
     pub fn items_in(self, b: Aabb) -> List<usize> {
-        var found = List<(i32, i64, usize, usize)>()
+        var found = List<usize>()
         let range = self.candidates(b, true, self.items.len())
         for k in range.start..range.end {
             if self.items[k].stack == none {
                 continue
             }
             if self.items[k].bounds.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
-                let (sx, key, at) = self.items[k].order
-                found.push((sx, key, at, k))
+                found.push(k)
             }
         }
-        return in_order(found)
+        order_hits(mut found, |k| self.items[k].order)
+        return found
     }
 
     /// The container entities whose boxes meet `b`, by their places in `boxes`, in the level's
     /// order.
     pub fn boxes_in(self, b: Aabb) -> List<usize> {
-        var found = List<(i32, i64, usize, usize)>()
+        var found = List<usize>()
         let range = self.candidates(b, false, self.boxes.len())
         for k in range.start..range.end {
             if self.boxes[k].bounds.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
-                let (sx, key, at) = self.boxes[k].order
-                found.push((sx, key, at, k))
+                found.push(k)
             }
         }
-        return in_order(found)
+        order_hits(mut found, |k| self.boxes[k].order)
+        return found
     }
 }
 
@@ -269,38 +269,75 @@ fn indexed_pulls_keep_section_order_and_skip_consumed_stacks() {
     assert(w.items_in(suck) == [8usize, 6, 4, 2, 0])
 }
 
-// The last of each of `found` sorted by the rest, as `Entities.found` walks the sections: by
-// section X, then section, then place in it.
-fn in_order(found: List<(i32, i64, usize, usize)>) -> List<usize> {
-    var sorted = found.copy()
-    var i = 1usize
-    while i < sorted.len() {
-        var j = i
-        while j > 0 and before(sorted[j], sorted[j - 1]) {
-            let t = sorted[j - 1]
-            sorted[j - 1] = sorted[j]
-            sorted[j] = t
-            j -= 1
-        }
-        i += 1
+@test
+fn tied_hits_keep_snapshot_order() {
+    var w = HopperWorld()
+    var wearers = List<Wearer>()
+    var targets = List<Shearable>()
+    let b = Aabb { min_x: 0.0, min_y: 64.0, min_z: 0.0, max_x: 1.0, max_y: 65.0, max_z: 1.0 }
+    for (k, at) in [1usize, 2, 0, 1].enumerate() {
+        let order = (0, 4i64, at)
+        w.items.push(ReachedItem { id: i32.wrap(k), bounds: b, stack: some(Tag.Int(1)), order: order })
+        w.boxes.push(ReachedBox { id: i32.wrap(k), bounds: b, slots: [], order: order })
+        wearers.push(Wearer { id: i32.wrap(k), bounds: b, kind: "", open: [], order: order })
+        targets.push(Shearable { id: i32.wrap(k), bounds: b, species: -1, leashes: false, ready: true, order: order })
     }
-    var out = List<usize>()
-    for (_, _, _, k) in sorted {
-        out.push(k)
+    // A rotation would put the second tie first.
+    let expected: List<usize> = [2usize, 0, 3, 1]
+    assert(w.items_in(b) == expected)
+    assert(w.boxes_in(b) == expected)
+    assert(wearers_in(wearers, b) == expected)
+    assert(shearables_in(targets, b) == expected)
+
+    // Two disjoint sections in reverse order, with a tie in each.
+    for k in 0usize..4 {
+        w.items[k].order = if k < 2 { (0, 4i64, 0usize) } else { (-1, -4398046511100i64, 0usize) }
     }
-    return out
+    assert(w.items_in(b) == [2usize, 3, 0, 1])
 }
 
-fn before(a: (i32, i64, usize, usize), b: (i32, i64, usize, usize)) -> bool {
-    let (ax, ak, aa, _) = a
-    let (bx, bk, ba, _) = b
-    if ax != bx {
-        return ax < bx
+// Keep the gathered indices as the result when the snapshot is already in level order.
+fn order_hits<F: Fn(usize) -> (i32, i64, usize)>(hits: mut List<usize>, order: F) {
+    if hits.len() < 2 { return }
+    var start = 0usize
+    var prev = order(hits[0])
+    for i in 1..hits.len() {
+        let current = order(hits[i])
+        if compare_hit(current, prev) == Ordering.Less {
+            // A swept snapshot can visit two sections in reverse order. Only
+            // rotate disjoint runs, since equal places must stay in snapshot order.
+            if start != 0 or compare_hit(order(hits[hits.len() - 1]), order(hits[0])) != Ordering.Less {
+                // Keep keys beside the indices for repeated comparisons. All four
+                // callers gather increasing indices, so they break ties stably.
+                var keyed = hits.map(|k| (order(k), k))
+                keyed.sort_by(|a, b| {
+                    let c = compare_hit(a.0, b.0)
+                    if c == Ordering.Equal { a.1.cmp(b.1) } else { c }
+                })
+                for (j, hit) in keyed.enumerate() {
+                    hits[j] = hit.1
+                }
+                return
+            }
+            start = i
+        }
+        prev = current
     }
-    if ak != bk {
-        return ak < bk
+    if start != 0 {
+        let original = hits.copy()
+        for i in start..hits.len() {
+            hits[i - start] = original[i]
+        }
+        for i in 0..start {
+            hits[hits.len() - start + i] = original[i]
+        }
     }
-    return aa < ba
+}
+
+fn compare_hit(a: (i32, i64, usize), b: (i32, i64, usize)) -> Ordering {
+    if a.0 != b.0 { return a.0.cmp(b.0) }
+    if a.1 != b.1 { return a.1.cmp(b.1) }
+    return a.2.cmp(b.2)
 }
 
 /// A living entity a dispenser may put what it holds on, `canEquipWithDispenser` (CAL-378): its
@@ -319,14 +356,14 @@ pub struct Wearer {
 /// Of `wearers`, by their places, those whose boxes meet `b`, in the level's order, as
 /// `getEntitiesOfClass(LivingEntity.class, b)` finds them (CAL-378).
 pub fn wearers_in(wearers: List<Wearer>, b: Aabb) -> List<usize> {
-    var found = List<(i32, i64, usize, usize)>()
+    var found = List<usize>()
     for (k, w) in wearers.enumerate() {
         if w.bounds.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
-            let (sx, key, at) = w.order
-            found.push((sx, key, at, k))
+            found.push(k)
         }
     }
-    return in_order(found)
+    order_hits(mut found, |k| wearers[k].order)
+    return found
 }
 
 /// An entity a dispenser's shears may act on, `tryShearEntity` (CAL-378): its ID, box and type,
@@ -357,12 +394,12 @@ pub struct Shearable {
 /// Of `targets`, by their places, those whose boxes meet `b`, in the level's order, as
 /// `getEntitiesOfClass(Entity.class, b)` finds them (CAL-378).
 pub fn shearables_in(targets: List<Shearable>, b: Aabb) -> List<usize> {
-    var found = List<(i32, i64, usize, usize)>()
+    var found = List<usize>()
     for (k, t) in targets.enumerate() {
         if t.bounds.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
-            let (sx, key, at) = t.order
-            found.push((sx, key, at, k))
+            found.push(k)
         }
     }
-    return in_order(found)
+    order_hits(mut found, |k| targets[k].order)
+    return found
 }
