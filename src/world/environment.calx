@@ -173,10 +173,11 @@ struct Change {
     argument: Value
 }
 
-// One step of an attribute's value: the dimension type's, a timeline's, or the weather's.
+// One step of an attribute's value: the dimension type's, a timeline's (by index into
+// `EnvironmentDefs.tracks`), or the weather's.
 enum Layer {
     Constant { op: Op, argument: Value }
-    Timed(Track)
+    Timed(usize)
     Weather { rain: Change?, thunder: Change? }
 }
 
@@ -185,6 +186,8 @@ struct SamplerDef {
     name: String
     kind: Kind
     base: Value
+    static_base: Value
+    first_dynamic: usize
     range: bool
     min: f32
     max: f32
@@ -192,9 +195,14 @@ struct SamplerDef {
     only_constants: bool
 }
 
+struct EnvironmentDefs {
+    samplers: List<SamplerDef>
+    tracks: List<Track>
+}
+
 /// A level's environment attributes.
 pub struct Environment {
-    defs: Shared<List<SamplerDef>>
+    defs: Shared<EnvironmentDefs>
     // The bed rules its layers and the biomes asked about give, as their codec's input, each a
     // rule value's place in it, one on: 0 is the attribute's default (D574).
     rules: List<Tag> = List<Tag>()
@@ -692,8 +700,8 @@ impl Environment {
 
         var defs = List<SamplerDef>()
         defs.reserve(52usize)
+        var tracks = List<Track>()
         var rules = List<Tag>()
-        var timed_slot: usize = 0usize
         for (name, kind, default, range, min, max) in catalog() {
             let base = if kind == Kind.Boolean { Value { flag: default != 0.0f32 } } else if kind == Kind.Rgb or kind == Kind.Argb { argb32(color_default(name)) } else { Value { number: default } }
             if kind == Kind.Spawns {
@@ -706,38 +714,47 @@ impl Environment {
                     if track == Tag.End {
                         continue
                     }
-                    let made = track_of(track, kind, pt.period, pt.clock, timed_slot, mut rules)
-                    timed_slot += 1usize
-                    timed.push(Layer.Timed(made))
+                    let idx = tracks.len()
+                    let made = track_of(track, kind, pt.period, pt.clock, idx, mut rules)
+                    tracks.push(made)
+                    timed.push(Layer.Timed(idx))
                 }
                 for pt in prep_after {
                     let track = field(pt.tracks, name)
                     if track == Tag.End {
                         continue
                     }
-                    let made = track_of(track, kind, pt.period, pt.clock, timed_slot, mut rules)
-                    timed_slot += 1usize
-                    timed.push(Layer.Timed(made))
+                    let idx = tracks.len()
+                    let made = track_of(track, kind, pt.period, pt.clock, idx, mut rules)
+                    tracks.push(made)
+                    timed.push(Layer.Timed(idx))
                 }
-                defs.push(SamplerDef { name: name.copy(), kind: kind, base: base, range: range, min: min, max: max, layers: timed, only_constants: false })
+                defs.push(SamplerDef { name: name.copy(), kind: kind, base: base, static_base: base, first_dynamic: 0usize, range: range, min: min, max: max, layers: timed, only_constants: false })
                 continue
             }
             var layers = List<Layer>()
             var only_constants = true
+            var static_base = base
+            var first_dynamic: usize = 0usize
             let entry = field(attributes, name)
             if entry != Tag.End {
                 let (op, argument) = entry_of(entry, kind, mut rules)
                 layers.push(Layer.Constant { op: op, argument: argument })
+                if kind != Kind.Particles {
+                    static_base = apply(kind, op, static_base, argument)
+                    first_dynamic = 1usize
+                }
             }
             for pt in prep_timelines {
                 let track = field(pt.tracks, name)
                 if track == Tag.End {
                     continue
                 }
-                let made = track_of(track, kind, pt.period, pt.clock, timed_slot, mut rules)
-                timed_slot += 1usize
+                let idx = tracks.len()
+                let made = track_of(track, kind, pt.period, pt.clock, idx, mut rules)
+                tracks.push(made)
                 only_constants = false
-                layers.push(Layer.Timed(made))
+                layers.push(Layer.Timed(idx))
             }
             if weather {
                 let (rain, thunder) = weather_changes(name)
@@ -751,14 +768,15 @@ impl Environment {
                 if track == Tag.End {
                     continue
                 }
-                let made = track_of(track, kind, pt.period, pt.clock, timed_slot, mut rules)
-                timed_slot += 1usize
+                let idx = tracks.len()
+                let made = track_of(track, kind, pt.period, pt.clock, idx, mut rules)
+                tracks.push(made)
                 only_constants = false
-                layers.push(Layer.Timed(made))
+                layers.push(Layer.Timed(idx))
             }
-            defs.push(SamplerDef { name: name.copy(), kind: kind, base: base, range: range, min: min, max: max, layers: layers, only_constants: only_constants })
+            defs.push(SamplerDef { name: name.copy(), kind: kind, base: base, static_base: static_base, first_dynamic: first_dynamic, range: range, min: min, max: max, layers: layers, only_constants: only_constants })
         }
-        return Environment { defs: Shared(defs), rules: rules }
+        return Environment { defs: Shared(EnvironmentDefs { samplers: defs, tracks: tracks }), rules: rules }
     }
 
     /// What a bed rule's value `v` is, as its codec's input, `Tag.End` for its attribute's
@@ -786,24 +804,25 @@ impl Environment {
         if at < 52usize and (self.cached_valid & bit) != 0u64 {
             return self.cached_vals[at]
         }
-        let kind = self.defs.value[at].kind
-        var v = self.defs.value[at].base
-        if self.defs.value[at].layers.is_empty() {
-            if at < 52usize {
-                self.cached_vals[at] = v
-                self.cached_valid |= bit
+        let kind = self.defs.value.samplers[at].kind
+        var v = self.defs.value.samplers[at].static_base
+        let n_layers = self.defs.value.samplers[at].layers.len()
+        let start = self.defs.value.samplers[at].first_dynamic
+        if start < n_layers {
+            for i in start..n_layers {
+                v = match self.defs.value.samplers[at].layers[i] {
+                    Layer.Constant { op, argument } => apply(kind, op, v, argument),
+                    Layer.Timed(tidx) => {
+                        let op = self.defs.value.tracks[tidx].op
+                        let sampled = sample_cached(self.defs.value.tracks[tidx], clocks, kind, mut self.timed_valid, mut self.timed_ticks, mut self.timed_vals)
+                        apply(kind, op, v, sampled)
+                    },
+                    Layer.Weather { rain: on_rain, thunder: on_thunder } => weathered(kind, v, on_rain, on_thunder, rain, thunder),
+                }
             }
-            return v
         }
-        for layer in self.defs.value[at].layers {
-            v = match layer {
-                Layer.Constant { op, argument } => apply(kind, op, v, argument),
-                Layer.Timed(track) => apply(kind, track.op, v, sample_cached(track, clocks, kind, mut self.timed_valid, mut self.timed_ticks, mut self.timed_vals)),
-                Layer.Weather { rain: on_rain, thunder: on_thunder } => weathered(kind, v, on_rain, on_thunder, rain, thunder),
-            }
-        }
-        if kind == Kind.Float and self.defs.value[at].range {
-            let (lo, hi) = (self.defs.value[at].min, self.defs.value[at].max)
+        if kind == Kind.Float and self.defs.value.samplers[at].range {
+            let (lo, hi) = (self.defs.value.samplers[at].min, self.defs.value.samplers[at].max)
             if not (v.number >= lo and v.number <= hi) {
                 v = Value { number: clamp(v.number, lo, hi) }
             }
@@ -818,19 +837,21 @@ impl Environment {
     /// The attribute at `at` as `value` works it out, leaving what's kept for the tick alone: for a
     /// reader outside the game, whose asking mustn't decide which clocks the game's next read has.
     pub fn peek(self, at: usize, clocks: Clocks, rain: f32, thunder: f32) -> Value {
-        let kind = self.defs.value[at].kind
-        var v = self.defs.value[at].base
-        for layer in self.defs.value[at].layers {
-            v = match layer {
+        let kind = self.defs.value.samplers[at].kind
+        var v = self.defs.value.samplers[at].static_base
+        let n_layers = self.defs.value.samplers[at].layers.len()
+        let start = self.defs.value.samplers[at].first_dynamic
+        for i in start..n_layers {
+            v = match self.defs.value.samplers[at].layers[i] {
                 Layer.Constant { op, argument } => apply(kind, op, v, argument),
-                Layer.Timed(track) => apply(kind, track.op, v, sample(track, clocks, kind)),
+                Layer.Timed(tidx) => apply(kind, self.defs.value.tracks[tidx].op, v, sample(self.defs.value.tracks[tidx], clocks, kind)),
                 Layer.Weather { rain: on_rain, thunder: on_thunder } => weathered(kind, v, on_rain, on_thunder, rain, thunder),
             }
         }
-        if kind == Kind.Float and self.defs.value[at].range {
+        if kind == Kind.Float and self.defs.value.samplers[at].range {
             // `AttributeRange.sanitize`: a value in range is left as it is, NaN too, and any
             // other is `Mth.clamp`ed.
-            let (lo, hi) = (self.defs.value[at].min, self.defs.value[at].max)
+            let (lo, hi) = (self.defs.value.samplers[at].min, self.defs.value.samplers[at].max)
             if not (v.number >= lo and v.number <= hi) {
                 v = Value { number: clamp(v.number, lo, hi) }
             }
@@ -840,11 +861,11 @@ impl Environment {
 
     /// The decoded biome layer for the attribute at `at`, or `none` when the biome leaves it unset.
     pub fn biome_entry(mut self, at: usize, biome: Tag) -> BiomeEntry? {
-        let entry = field(biome, self.defs.value[at].name)
+        let entry = field(biome, self.defs.value.samplers[at].name)
         if entry == Tag.End {
             return none
         }
-        let kind = self.defs.value[at].kind
+        let kind = self.defs.value.samplers[at].kind
         let (op, argument) = entry_of(entry, kind, mut self.rules)
         return some(BiomeEntry { op: op, argument: argument })
     }
@@ -853,37 +874,25 @@ impl Environment {
     /// `entry` is `none`.
     pub fn value_with(mut self, at: usize, entry: BiomeEntry?, clocks: Clocks, rain: f32, thunder: f32) -> Value {
         let biome_entry = entry else return self.value(at, clocks, rain, thunder)
-        let kind = self.defs.value[at].kind
-        var v = self.defs.value[at].base
-        if self.defs.value[at].only_constants and biome_entry.op == Op.Override {
-            v = apply(kind, Op.Override, v, biome_entry.argument)
-        } else {
-            var placed = false
-            for layer in self.defs.value[at].layers {
-                v = match layer {
+        let kind = self.defs.value.samplers[at].kind
+        var v = apply(kind, biome_entry.op, self.defs.value.samplers[at].static_base, biome_entry.argument)
+        let n_layers = self.defs.value.samplers[at].layers.len()
+        let start = self.defs.value.samplers[at].first_dynamic
+        if start < n_layers {
+            for i in start..n_layers {
+                v = match self.defs.value.samplers[at].layers[i] {
                     Layer.Constant { op, argument } => apply(kind, op, v, argument),
-                    Layer.Timed(track) => {
-                        if not placed {
-                            v = apply(kind, biome_entry.op, v, biome_entry.argument)
-                            placed = true
-                        }
-                        apply(kind, track.op, v, sample_cached(track, clocks, kind, mut self.timed_valid, mut self.timed_ticks, mut self.timed_vals))
+                    Layer.Timed(tidx) => {
+                        let op = self.defs.value.tracks[tidx].op
+                        let sampled = sample_cached(self.defs.value.tracks[tidx], clocks, kind, mut self.timed_valid, mut self.timed_ticks, mut self.timed_vals)
+                        apply(kind, op, v, sampled)
                     },
-                    Layer.Weather { rain: on_rain, thunder: on_thunder } => {
-                        if not placed {
-                            v = apply(kind, biome_entry.op, v, biome_entry.argument)
-                            placed = true
-                        }
-                        weathered(kind, v, on_rain, on_thunder, rain, thunder)
-                    },
+                    Layer.Weather { rain: on_rain, thunder: on_thunder } => weathered(kind, v, on_rain, on_thunder, rain, thunder),
                 }
             }
-            if not placed {
-                v = apply(kind, biome_entry.op, v, biome_entry.argument)
-            }
         }
-        if kind == Kind.Float and self.defs.value[at].range {
-            let (lo, hi) = (self.defs.value[at].min, self.defs.value[at].max)
+        if kind == Kind.Float and self.defs.value.samplers[at].range {
+            let (lo, hi) = (self.defs.value.samplers[at].min, self.defs.value.samplers[at].max)
             if not (v.number >= lo and v.number <= hi) {
                 v = Value { number: clamp(v.number, lo, hi) }
             }
@@ -904,7 +913,7 @@ impl Environment {
     /// `value_at` there can differ from `value` (D339).
     pub fn sets(self, at: usize, biome: Tag) -> bool {
         return match biome {
-            Tag.Compound(fields) => fields.contains(self.defs.value[at].name),
+            Tag.Compound(fields) => fields.contains(self.defs.value.samplers[at].name),
             _ => false,
         }
     }
@@ -912,7 +921,7 @@ impl Environment {
     /// Whether anything sets the attribute at `at` in the level, its dimension type, a timeline or
     /// the weather, so that a tri-state's isn't `DEFAULT` (CAL-380).
     pub fn layered(self, at: usize) -> bool {
-        return not self.defs.value[at].layers.is_empty()
+        return not self.defs.value.samplers[at].layers.is_empty()
     }
 
     /// The timelines' layers of `natural_mob_spawns` as they are at the world's `clocks`, in their
@@ -921,24 +930,25 @@ impl Environment {
     /// `ServerLevel`'s attributes put over the dimension type's and the biome's, and a generating
     /// region's, of their static layers alone, don't. None where no timeline has a track of it.
     pub fn spawn_layers(self, clocks: Clocks) -> List<Tag> {
-        if self.defs.value[51usize].layers.is_empty() {
+        let n_layers = self.defs.value.samplers[51usize].layers.len()
+        if n_layers == 0usize {
             return List<Tag>()
         }
         var out = List<Tag>()
-        for layer in self.defs.value[51usize].layers {
-            match layer {
-                Layer.Timed(track) => {
-                    if track.segments.is_empty() {
+        for i in 0usize..n_layers {
+            match self.defs.value.samplers[51usize].layers[i] {
+                Layer.Timed(tidx) => {
+                    if self.defs.value.tracks[tidx].segments.is_empty() {
                         continue
                     }
-                    let v = sample(track, clocks, Kind.Spawns)
-                    let i = i64.saturate(f64(v.number))
-                    if i < 1 or i > i64.wrap(self.rules.len()) {
+                    let v = sample(self.defs.value.tracks[tidx], clocks, Kind.Spawns)
+                    let idx = i64.saturate(f64(v.number))
+                    if idx < 1 or idx > i64.wrap(self.rules.len()) {
                         continue
                     }
                     var entry = JavaHashMap<String, Tag>()
-                    entry.insert(String("modifier"), Tag.Str(String(if track.op == Op.Overlay { "overlay" } else { "override" })))
-                    entry.insert(String("argument"), self.rules[usize.wrap(i - 1)].copy())
+                    entry.insert(String("modifier"), Tag.Str(String(if self.defs.value.tracks[tidx].op == Op.Overlay { "overlay" } else { "override" })))
+                    entry.insert(String("argument"), self.rules[usize.wrap(idx - 1)].copy())
                     out.push(Tag.Compound(entry))
                 },
                 _ => {},
@@ -962,8 +972,8 @@ impl Environment {
     /// rule's, a particle's, music's or sounds' value as its codec read it, and the ambient
     /// particles as `particles` works them out.
     pub fn reading(mut self, at: usize, biome: Tag?, clocks: Clocks, rain: f32, thunder: f32) -> Reading {
-        let kind = self.defs.value[at].kind
-        let name = self.defs.value[at].name.copy()
+        let kind = self.defs.value.samplers[at].kind
+        let name = self.defs.value.samplers[at].name.copy()
         if kind == Kind.Particles {
             return Reading { name: name, kind: kind, data: Tag.List(self.particles(at, biome, clocks)) }
         }
@@ -985,7 +995,7 @@ impl Environment {
         self.cached_valid |= 0u64
         var biome_layer: (Op, List<Tag>)? = none
         if let b = biome {
-            let entry = field(b, self.defs.value[at].name)
+            let entry = field(b, self.defs.value.samplers[at].name)
             if entry != Tag.End {
                 match field(entry, String("modifier")) {
                     Tag.Str(mname) => {
@@ -1007,21 +1017,22 @@ impl Environment {
             }
         }
         var v = List<Tag>()
-        for layer in self.defs.value[at].layers {
-            match layer {
+        let n_layers = self.defs.value.samplers[at].layers.len()
+        for i in 0usize..n_layers {
+            match self.defs.value.samplers[at].layers[i] {
                 Layer.Constant { op, argument } => {
                     v = joined(op, v, self.listed(argument))
                 },
-                Layer.Timed(track) => {
+                Layer.Timed(tidx) => {
                     if let (op, b_list) = biome_layer.take() {
                         v = joined(op, v, b_list)
                     }
-                    let (from, to, eased) = segment_at_ticks(track, clocks.total_ticks(track.clock))
+                    let (from, to, eased) = segment_at_ticks(self.defs.value.tracks[tidx], clocks.total_ticks(self.defs.value.tracks[tidx].clock))
                     let argument = match eased {
                         some(e) => cross_faded(e, self.listed(from), self.listed(to)),
                         none => self.listed(from),
                     }
-                    v = joined(track.op, v, argument)
+                    v = joined(self.defs.value.tracks[tidx].op, v, argument)
                 },
                 Layer.Weather { .. } => {
                     if let (op, b_list) = biome_layer.take() {
