@@ -187,4 +187,6 @@ Las respuestas se guardan en caché en cada región durante el resto del tick, a
 
 Cuando se aplican varios, tiene prioridad la respuesta del proveedor de permisos, después el registro del propio nodo y, por último, el prefijo más largo.
 
+Para buscar la declaración de `homes.edit`, importa `PermissionLookup` de `calcite.permissions` y empieza con `var lookup = try PermissionLookup.new("homes.edit")`. Los nombres no válidos, incluidos los que contienen mayúsculas, producen `bad_argument`. Llama a `lookup.add(page)` por cada página de registros dentro de la misma función de retorno. Tras la última página, `lookup.found()` devuelve el registro correspondiente o `none`. Un espacio de nombres solo se aplica si el prefijo va seguido de un punto. El valor predeterminado declarado puede diferir del permiso efectivo del jugador. Usa `permission_check` para decidir si le das acceso.
+
 Referencia (en inglés): [comando](../../../../../docs/plugins/api/command.md), [permiso](../../../../../docs/plugins/api/permission.md).
