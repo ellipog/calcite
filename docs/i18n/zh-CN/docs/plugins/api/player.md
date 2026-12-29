@@ -1502,7 +1502,7 @@ int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t ta
 
 ## player_menu_view
 
-在可访问物品栏的区域或服务器调用中读取已提交的菜单。未跟踪或属于其他插件的界面返回 `denied`，容器失效返回 `conflict`，实时实例的界面返回 `unsupported`，超过 1 MiB 返回 `budget_exceeded`。
+在可访问物品栏的区域或服务器调用中读取已提交的菜单。在生物回合中、处理点击或配方而暂时移出菜单时、所需实体不可用时，以及从服务、提供程序或 `mob_ai` 调用中读取已跟踪的界面时，返回 `wrong_phase`。未跟踪或属于其他插件的界面返回 `denied`，容器失效或被新增 `LootTable` 时返回 `conflict`，实时实例的界面返回 `unsupported`，超过 1 MiB 返回 `budget_exceeded`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1516,4 +1516,4 @@ int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
 
-结果： `bytes`. 无名 NBT 复合标签。除可选的光标物品 `carried` 外，还包含 `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int)。稀疏复合标签 `contents` 使用十进制索引。其他字段取决于菜单类型。用 `MenuView.read` 解码。 可选字段按以下方式分组 (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)).
+结果： `bytes`. 无名 NBT 复合标签。除可选的光标物品 `carried` 外，还包含 `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int)。稀疏复合标签 `contents` 使用十进制索引。其他字段取决于菜单类型。用 `MenuView.read` 解码。 可选字段按以下方式分组 (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)).`menu` 为菜单 ID，坐骑的物品栏用 `mount`，玩家自己的合成栏用 `inventory`。合成器只包含九个输入槽，不含输出槽。后续版本可能会添加字段。

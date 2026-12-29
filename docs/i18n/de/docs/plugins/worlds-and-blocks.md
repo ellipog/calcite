@@ -316,11 +316,11 @@ pub fn furnace_progress(ctx: RegionCtx, world: World, pos: BlockPos) -> FurnaceP
 ```
 
 - `Furnace` umfasst Öfen, Schmelzöfen und Räucheröfen. `progress` enthält die verbleibende Brenndauer, die verstrichene Garzeit und beide Gesamtzeiten in Ticks. `fuel_speed` gehört zum aktuellen Brennstoff. `recipes_used` zählt die Vorgänge pro Rezept-ID bis zur Entnahme des Ergebnisses. Eine gespeicherte Null unterscheidet sich von einem fehlenden Schlüssel.
-- `HopperState.cooldown` verzögert den Transport, solange der Wert positiv ist. Ein neuer Trichter kann den Wert −1 haben. `Crafter` liefert die verbleibenden Animationsticks, den Auslösestatus und die neun Sperrschalter in Zeilenfolge.
-- `Jukebox` enthält die Schallplatten-ID und die Position in der Wiedergabeliste (−1, wenn sie fehlt). `elapsed` zählt die gespeicherten Ticks. Null bezeichnet den Liedanfang. Bei gestoppter Wiedergabe kann die Platte ohne Zeitangabe eingelegt bleiben.
-- `Hive` enthält alle gespeicherten Bewohner eines Bienenstocks oder Bienennests mit ihren Entitäts-IDs und Zeiten sowie die optionale Blumenposition. Die Mindestdauer allein verrät nicht, wann eine Biene ausfliegt.
+- `HopperState.cooldown` verzögert den Transport, solange der Wert positiv ist. Ein neuer Trichter kann den Wert −1 haben. `Crafter` liefert die verbleibenden Animationsticks, den Auslösestatus und die neun Sperrschalter in Zeilenfolge. Nur der Wert 1 setzt `triggered`. Doppelte oder ungültige Indizes in `disabled_slots` haben keine Wirkung. Belegte Plätze bleiben aktiviert.
+- `Jukebox` enthält die Schallplatten-ID und die Position in der Wiedergabeliste (−1, wenn sie fehlt). `elapsed` zählt die gespeicherten Ticks. Null bezeichnet den Liedanfang. Bei gestoppter Wiedergabe kann die Platte ohne Zeitangabe eingelegt bleiben. Ohne Schallplatte wird `ticks_since_song_started` ignoriert.
+- `Hive` enthält alle gespeicherten Bewohner eines Bienenstocks oder Bienennests mit ihren Entitäts-IDs und Zeiten sowie die optionale Blumenposition. Die Mindestdauer allein verrät nicht, wann eine Biene ausfliegt. `flower_pos` akzeptiert eine Liste oder ein Array von Zahlen.
 
-`Machine.decode(bytes)` liest eine gespeicherte NBT-Verbundstruktur bis 1 MiB. Ein unbekannter Blockentitätstyp ergibt `bad_argument`, fehlerhafte Felder ergeben `bad_layout` und zu große Daten ergeben `budget_exceeded`.
+`Machine.decode(bytes)` liest eine gespeicherte NBT-Verbundstruktur bis 1 MiB. Ein unbekannter Blockentitätstyp ergibt `bad_argument`, fehlerhafte Felder ergeben `bad_layout` und zu große Daten ergeben `budget_exceeded`. Spätere Versionen können weitere Fälle für `Machine` hinzufügen.
 
 ## Eigenschaften eines Blocks {#what-a-block-is-like}
 

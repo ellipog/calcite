@@ -1502,7 +1502,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## player_menu_view
 
-Lee el menú confirmado durante una llamada de región o servidor con acceso al inventario. Devuelve `denied` si la pantalla no tiene seguimiento o pertenece a otro complemento, `conflict` si el contenedor dejó de ser válido, `unsupported` para una pantalla de una instancia en vivo y `budget_exceeded` si supera 1 MiB.
+Lee el menú confirmado durante una llamada de región o servidor con acceso al inventario. Devuelve `wrong_phase` durante el turno de una criatura, mientras un clic o una receta ocupa el menú, cuando faltan las entidades necesarias o si un servicio, un proveedor o `mob_ai` consulta una pantalla con seguimiento. Devuelve `denied` si la pantalla no tiene seguimiento o pertenece a otro complemento, `conflict` si el contenedor dejó de ser válido o adquirió una `LootTable`, `unsupported` para una pantalla de una instancia en vivo y `budget_exceeded` si supera 1 MiB.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1516,4 +1516,4 @@ int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | El jugador de esta región. |
 
-Resultado: `bytes`. Un compuesto NBT sin nombre. La pila opcional `carried` acompaña a `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int). El compuesto `contents` usa índices decimales y omite los huecos vacíos. Los campos adicionales dependen del menú. Se lee con `MenuView.read`. Los campos adicionales forman uno de estos grupos (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)).
+Resultado: `bytes`. Un compuesto NBT sin nombre. La pila opcional `carried` acompaña a `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int). El compuesto `contents` usa índices decimales y omite los huecos vacíos. Los campos adicionales dependen del menú. Se lee con `MenuView.read`. Los campos adicionales forman uno de estos grupos (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)). `menu` contiene el ID del menú, `mount` para una montura o `inventory` para la cuadrícula de fabricación del jugador. El fabricador incluye las nueve entradas y excluye la ranura del resultado. Las versiones posteriores pueden añadir campos.

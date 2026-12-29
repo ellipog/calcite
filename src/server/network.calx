@@ -1037,6 +1037,9 @@ struct Connection {
     // Local only. A plugin callback can open enough menus to reuse the wire ID.
     menu_serial: u64 = 0
     menu_batch: i32 = 0
+    // Writing a click or a recipe can run a block callback while the
+    // container is out of the connection. Its own grid isn't open then.
+    menu_out: bool = false
     mining_origin: MiningOrigin? = none
     mining_views: Box<MiningViews>? = none
     visibility: VisibilityLease = VisibilityLease()
@@ -3830,14 +3833,14 @@ fn sent_chunks_now(network: u64, player: u64, world: u64, pos: (i32, i32)?, out:
 }
 
 impl LentPlayers for PlayersNow {
-    fn menu_snapshot(self, player: u64, world: u64, owner: (u32, u64)?, out: mut List<u8>) -> i32 {
-        if self.alone { return STATUS_UNSUPPORTED }
+    fn menu_snapshot(self, player: u64, world: u64, plugin: u32, epoch: u64?, out: mut List<u8>) -> i32 {
+        if self.alone { return STATUS_WRONG_PHASE }
         let network = unsafe { network_at(self.network) }
         var status = STATUS_STALE_HANDLE
         let at = network.value.conn_of(player)
         if at != 0 {
             let con = unsafe { conn_at(at) }
-            status = network.value.read_menu_view(con.value, player, world, owner, mut out)
+            status = network.value.read_menu_view(con.value, player, world, plugin, epoch, mut out)
             unsafe { _ = con.into_ptr() }
         }
         unsafe { _ = network.into_ptr() }
@@ -58322,6 +58325,7 @@ impl Network {
                     _ => {},
                 }
             }
+            con.menu_out = true
             if changed {
                 self.container_changed(mut con, open.opening, slots.container)
             }
@@ -58329,6 +58333,7 @@ impl Network {
                 self.furnace_input(con.player.dim, open.opening, old, stack)
             }
             con.player.container = some(open)
+            con.menu_out = false
         }
         self.menu_effects(mut con, fx)
         match placed {
@@ -60413,6 +60418,7 @@ impl Network {
                 _ => {},
             }
         }
+        con.menu_out = true
         if lectern {
             // A lectern's book, an ordinary slot of its `bookAccess` (CAL-496): taken out,
             // `removeItem`'s `onBookItemRemove`, the lectern reset; else only `setChanged`.
@@ -60432,6 +60438,7 @@ impl Network {
             if let tracking = mut open.tracked { tracking.revision += 1 }
         }
         con.player.container = some(open)
+        con.menu_out = false
         let menu = menu_identity(con)
         self.menu_effects(mut con, fx)
         if virtual_menu and menu_identity(con) != window {
@@ -61070,10 +61077,10 @@ impl Network {
 
     // Take this at the call, not when the directory of online players is made.
     // Like a click, it reads the open container itself, not last tick's packets.
-    fn read_menu_view(self, con: Connection, player: u64, world: u64, owner: (u32, u64)?, out: mut List<u8>) -> i32 {
+    fn read_menu_view(self, con: Connection, player: u64, world: u64, plugin: u32, epoch: u64?, out: mut List<u8>) -> i32 {
         if plugin_player(con) != player or con.closing or con.gone or not player_alive(con) { return STATUS_STALE_HANDLE }
         let d = con.player.dim
-        if not in_world(con) or con.registry_configuring or con.registry_join_waiting or d >= self.levels.len() or world != self.plugin_world_handle(d) {
+        if con.menu_out or not in_world(con) or con.registry_configuring or con.registry_join_waiting or d >= self.levels.len() or world != self.plugin_world_handle(d) {
             return STATUS_WRONG_PHASE
         }
         if con.player.live_menu != none { return STATUS_UNSUPPORTED }
@@ -61093,9 +61100,9 @@ impl Network {
         if let open = con.player.container {
             if open.virtual_slots != none {
                 let view = open.tracked else return STATUS_DENIED
-                let (plugin, epoch) = owner else return STATUS_DENIED
                 if plugin != view.owner { return STATUS_DENIED }
-                if epoch != view.epoch or view.uuid != player_id(con) { return STATUS_STALE_HANDLE }
+                let generation = epoch else return STATUS_WRONG_PHASE
+                if generation != view.epoch or view.uuid != player_id(con) { return STATUS_STALE_HANDLE }
                 fields.insert(String("view"), Tag.Long(view.view))
                 fields.insert(String("revision"), Tag.Long(i64.wrap(view.revision)))
             } else {
@@ -61129,9 +61136,9 @@ impl Network {
     fn menu_details(self, con: Connection, open: OpenContainer, fields: mut JavaHashMap<String, Tag>) -> i32 {
         let d = con.player.dim
         if open.opening.mount != none or open.opening.vehicle != none or open.opening.trader != none {
-            if d >= self.entities.len() { return STATUS_CONFLICT }
-            let held = self.entities[d] else return STATUS_CONFLICT
-            let es = held.value else return STATUS_UNSUPPORTED
+            if d >= self.entities.len() { return STATUS_WRONG_PHASE }
+            let held = self.entities[d] else return STATUS_WRONG_PHASE
+            let es = held.value else return STATUS_WRONG_PHASE
             if let horse = open.opening.mount {
                 if not self.mount_valid(con, horse, open.opening.mount_made) { return STATUS_CONFLICT }
             }
@@ -61152,7 +61159,7 @@ impl Network {
         let pose = con.player.entity_data.number(POSE_ID)
         for part in open.opening.parts {
             if not within_range(con.player.attributes, pose, con.player.scale, con.player.x, con.player.y, con.player.z, part.x, part.y, part.z, 4.0) { return STATUS_CONFLICT }
-            if self.levels[d].block_entity_has(part.x, part.y, part.z, "LootTable") { return STATUS_DENIED }
+            if self.levels[d].block_entity_has(part.x, part.y, part.z, "LootTable") { return STATUS_CONFLICT }
         }
         if let (x, y, z) = open.opening.at {
             if open.opening.kind == FURNACE_MENU {
@@ -191910,6 +191917,61 @@ fn clear_plugin_players_and_revocations_clear_gear_and_lore() {
     cur = server.take_conn(slot)!
     assert(not cur.player.effects.has(SPEED) and cur.equipment_bonuses.is_empty() and cur.item_lore == none)
     server.put_conn(slot, cur)
+}
+
+@test
+fn menu_snapshot_phase() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var con = server.take_conn(slot)!
+    con.profile = some(GameProfile.offline(String("Steve")))
+    let player = plugin_player(con)
+    let world = server.plugin_world_handle(0)
+    var bytes = List<u8>()
+    var players = server.players_now()
+    players.alone = true
+    assert(players.menu_snapshot(player, world, 1, none, mut bytes) == STATUS_WRONG_PHASE)
+
+    // A block callback during a click must not see the player's own grid.
+    con.menu_out = true
+    assert(server.read_menu_view(con, player, world, 1, none, mut bytes) == STATUS_WRONG_PHASE)
+    con.menu_out = false
+    assert(server.read_menu_view(con, player, world, 1, none, mut bytes) == STATUS_OK)
+    bytes.clear()
+
+    let trade = Opening { kind: MERCHANT_MENU, menu_type: String("minecraft:merchant"), title: Component.empty(), parts: [], trader: some(7) }
+    con.player.container = some(OpenContainer { id: 1, opening: trade, menu: Menu.of(39) })
+    let entities = server.take_entities_box(0)
+    assert(server.read_menu_view(con, player, world, 1, none, mut bytes) == STATUS_WRONG_PHASE)
+    server.put_entities_box(0, entities)
+    assert(server.read_menu_view(con, player, world, 1, none, mut bytes) == STATUS_CONFLICT)
+
+    let part = Part { x: 8, y: 64, z: 8, slots: 27 }
+    let chest = Opening { kind: CHEST_MENU, menu_type: String("minecraft:generic_9x3"), title: Component.empty(), parts: [part] }
+    con.player.container = some(OpenContainer { id: 2, opening: chest, menu: Menu.of(63) })
+    assert(server.read_menu_view(con, player, world, 1, none, mut bytes) == STATUS_OK)
+    bytes.clear()
+    var tags = JavaHashMap<String, Tag>()
+    tags.insert(String("id"), Tag.Str(String("minecraft:chest")))
+    tags.insert(String("LootTable"), Tag.Str(String("minecraft:chests/simple_dungeon")))
+    server.levels[0].put_block_entity_tag(8, 64, 8, Tag.Compound(tags))
+    assert(server.read_menu_view(con, player, world, 1, none, mut bytes) == STATUS_CONFLICT)
+
+    // A service or provider has no owner grant. A different owner is denied.
+    let display = Opening { kind: CHEST_MENU, menu_type: String("minecraft:generic_9x1"), title: Component.empty(), parts: [] }
+    let view = VirtualMenu { owner: 1, epoch: 2, view: 3, key: 4, uuid: player_id(con), size: 9 }
+    var top = List<Tag?>()
+    for _ in 0..9 { top.push(none) }
+    con.player.container = some(OpenContainer { id: 3, opening: display, menu: Menu.of(45), tracked: some(view), virtual_slots: some(Shared(top)) })
+    assert(server.read_menu_view(con, player, world, 1, none, mut bytes) == STATUS_WRONG_PHASE)
+    assert(server.read_menu_view(con, player, world, 2, some(2u64), mut bytes) == STATUS_DENIED)
+    assert(server.read_menu_view(con, player, world, 2, none, mut bytes) == STATUS_DENIED)
+    assert(server.read_menu_view(con, player, world, 1, some(1u64), mut bytes) == STATUS_STALE_HANDLE)
+    assert(bytes.is_empty())
+    assert(server.read_menu_view(con, player, world, 1, some(2u64), mut bytes) == STATUS_OK)
+    server.put_conn(slot, con)
+    end_server(server)
 }
 
 @test

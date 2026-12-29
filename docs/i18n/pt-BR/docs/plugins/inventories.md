@@ -263,6 +263,8 @@ if let info = try potion_of(ctx, stack) {
 
 Em uma chamada de região ou servidor com acesso ao inventário, `current_menu` lê os espaços superiores já confirmados em `slots` e a pilha do cursor em `carried`. Os espaços vazios mantêm a posição. Sem contêiner aberto, `inventory` traz o resultado da fabricação em 0 e os ingredientes de 1 a 4. Use `item` para editar uma cópia independente. As alterações pendentes aparecem após a confirmação. O SDK chama `player_menu_view` uma vez por captura.
 
+`menu` contém o ID do menu. O inventário de uma montaria usa `mount` e a grade de fabricação do jogador usa `inventory`. Para o fabricador, `slots` inclui apenas os nove espaços de entrada e omite o resultado.
+
 ```calx
 import calcite.menu_view.{MenuDetails, current_menu}
 
@@ -274,7 +276,11 @@ if let MenuDetails.Choices(rows) = screen.details {
 
 `Choices` lista as receitas do cortador de pedras ou os padrões do tear na ordem dos botões. Se nenhuma linha corresponder, `choice` retorna `none`. No comércio, `hint` é a linha solicitada e `active` é a oferta que o pagamento cobre, ou -1. `Furnace` fornece o tempo de queima restante e o tempo de cozimento decorrido. `Brewing` fornece o tempo e o combustível restantes. Confira cada total antes de dividir.
 
+`MenuDetails.Plain` não fornece dados extras. Isso inclui os custos da mesa de encantamentos e da bigorna, a página do atril, as configurações do sinalizador e os espaços desativados do fabricador. Versões futuras podem adicionar mais variantes. `Brewing` fornece `ticks_left`, `total_ticks`, `fuel` e `total_fuel`. Um comerciante pode ter até 4.096 ofertas se a resposta couber em 1 MiB. Os limites mais rígidos do provedor de trocas para custos, usos e experiência não se aplicam aqui.
+
 O cliente pode reutilizar `window` e reiniciar o contador `state`. Use `same_opening` na mesma execução do servidor. Se o menu for substituído, `refresh` falha com `conflict`. Somente a instância proprietária do plugin recebe o ID da visualização e a revisão da edição em `Tracked`. Telas sem rastreamento e de instâncias ao vivo ficam indisponíveis.
+
+Se receber `wrong_phase`, tente de novo em uma chamada de região posterior. Isso pode ocorrer durante o turno de uma criatura, enquanto o servidor aplica um clique ou uma receita ou quando as entidades do menu estão indisponíveis. Chamadas de serviços, provedores e `mob_ai` não podem consultar telas rastreadas, nem mesmo as próprias. Se um contêiner aberto receber uma `LootTable`, a leitura retorna `conflict`.
 
 ## Contêineres virtuais {#virtual-containers}
 

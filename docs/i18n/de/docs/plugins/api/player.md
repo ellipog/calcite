@@ -1502,7 +1502,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## player_menu_view
 
-Liest das zuletzt übernommene Menü in einem Regions- oder Serveraufruf mit Inventarzugriff. Liefert `denied` für nicht verfolgte oder fremde Ansichten, `conflict` für ungültige Behälter, `unsupported` für Ansichten einer Live-Instanz und `budget_exceeded` bei mehr als 1 MiB.
+Liest das zuletzt übernommene Menü in einem Regions- oder Serveraufruf mit Inventarzugriff. `wrong_phase` gilt während des Zugs einer Kreatur, solange ein Klick oder die Rezeptauswahl das Menü belegt, wenn benötigte Entitäten fehlen oder ein Dienst, ein Anbieter oder `mob_ai` eine verfolgte Ansicht abfragt. Für nicht verfolgte oder fremde Ansichten gilt `denied`, für ungültige Behälter oder solche mit nachträglich gesetzter `LootTable` gilt `conflict`, für Ansichten einer Live-Instanz `unsupported` und bei mehr als 1 MiB `budget_exceeded`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1516,4 +1516,4 @@ int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
 
-Ergebnis: `bytes`. Ein unbenannter NBT-Verbund. Neben dem optionalen Stapel `carried` enthält er `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int). Der Verbund `contents` verwendet Dezimalindizes und lässt leere Plätze aus. Die weiteren Felder hängen vom Menü ab. Zum Lesen dient `MenuView.read`. Zusätzliche Felder bilden eine der folgenden Gruppen (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)).
+Ergebnis: `bytes`. Ein unbenannter NBT-Verbund. Neben dem optionalen Stapel `carried` enthält er `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int). Der Verbund `contents` verwendet Dezimalindizes und lässt leere Plätze aus. Die weiteren Felder hängen vom Menü ab. Zum Lesen dient `MenuView.read`. Zusätzliche Felder bilden eine der folgenden Gruppen (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)). `menu` enthält eine Menü-ID, bei einem Reittier `mount` und für das eigene Handwerksfeld des Spielers `inventory`. Beim Werker sind die neun Eingabefelder enthalten, das Ergebnis fehlt. Spätere Versionen können weitere Felder hinzufügen.

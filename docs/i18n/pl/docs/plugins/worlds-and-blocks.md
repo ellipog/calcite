@@ -316,11 +316,11 @@ pub fn furnace_progress(ctx: RegionCtx, world: World, pos: BlockPos) -> FurnaceP
 ```
 
 - `Furnace` obejmuje piece, piece hutnicze i wędzarki. `progress` zawiera pozostały czas spalania paliwa, czas dotychczasowego przetwarzania i oba całkowite czasy w tickach. `fuel_speed` dotyczy bieżącego paliwa. `recipes_used` przechowuje liczbę użyć według identyfikatora receptury do chwili odebrania wyniku. Zapisane zero różni się od braku klucza.
-- `HopperState.cooldown` opóźnia przesyłanie, dopóki ma wartość dodatnią. Nowy lej może mieć wartość −1. `Crafter` podaje pozostałe ticki animacji, stan wyzwolenia i blokady dziewięciu pól w kolejności wierszy.
-- `Jukebox` przechowuje identyfikator płyty i pozycję na liście odtwarzania (−1, gdy jej brak). `elapsed` to zapisana liczba ticków. Zero oznacza początek utworu. Po zatrzymaniu odtwarzania płyta może pozostać w szafie bez licznika czasu.
-- `Hive` zawiera wszystkich zapisanych mieszkańców ula lub gniazda, ich identyfikatory encji i czasy oraz opcjonalną pozycję kwiatu. Sam minimalny czas pobytu nie określa chwili wylotu pszczoły.
+- `HopperState.cooldown` opóźnia przesyłanie, dopóki ma wartość dodatnią. Nowy lej może mieć wartość −1. `Crafter` podaje pozostałe ticki animacji, stan wyzwolenia i blokady dziewięciu pól w kolejności wierszy. Tylko wartość 1 ustawia `triggered`. Powtórzone indeksy i indeksy spoza zakresu w `disabled_slots` nie mają wpływu na wynik. Pola z przedmiotami pozostają aktywne.
+- `Jukebox` przechowuje identyfikator płyty i pozycję na liście odtwarzania (−1, gdy jej brak). `elapsed` to zapisana liczba ticków. Zero oznacza początek utworu. Po zatrzymaniu odtwarzania płyta może pozostać w szafie bez licznika czasu. Przy braku płyty `ticks_since_song_started` jest pomijane.
+- `Hive` zawiera wszystkich zapisanych mieszkańców ula lub gniazda, ich identyfikatory encji i czasy oraz opcjonalną pozycję kwiatu. Sam minimalny czas pobytu nie określa chwili wylotu pszczoły. `flower_pos` przyjmuje listę lub tablicę liczb.
 
-`Machine.decode(bytes)` odczytuje jeden zapisany tag złożony NBT o rozmiarze do 1 MiB. Nieobsługiwana encja bloku daje `bad_argument`, błędne pola dają `bad_layout`, a przekroczenie rozmiaru daje `budget_exceeded`.
+`Machine.decode(bytes)` odczytuje jeden zapisany tag złożony NBT o rozmiarze do 1 MiB. Nieobsługiwana encja bloku daje `bad_argument`, błędne pola dają `bad_layout`, a przekroczenie rozmiaru daje `budget_exceeded`. W późniejszych wersjach mogą pojawić się nowe warianty `Machine`.
 
 ## Właściwości bloku {#what-a-block-is-like}
 

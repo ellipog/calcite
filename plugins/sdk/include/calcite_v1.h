@@ -4974,9 +4974,12 @@ CALCITE_V1_IMPORT("plugin_services") int32_t calcite_v1_plugin_services(uint64_t
  * no effects. (ID 489)
  */
 CALCITE_V1_IMPORT("item_potion") int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
-/* Reads the committed menu during a region or server call with inventory access. Returns `denied`
- * for an untracked display or one owned by another plugin, `conflict` for a lost container,
- * `unsupported` for a live instance screen and `budget_exceeded` above 1 MiB. (ID 490)
+/* Reads the committed menu during a region or server call with inventory access. Returns
+ * `wrong_phase` during a mob turn, while the server commits a click or places a recipe, or while
+ * the menu's entities are unavailable. Service, provider and `mob_ai` calls also get `wrong_phase`
+ * for tracked displays. Returns `denied` for an untracked display or one owned by another plugin,
+ * `conflict` for a lost container or one that now has a `LootTable`, `unsupported` for a live
+ * instance screen and `budget_exceeded` above 1 MiB. (ID 490)
  */
 CALCITE_V1_IMPORT("player_menu_view") int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
 

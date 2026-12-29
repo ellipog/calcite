@@ -1502,7 +1502,7 @@ Returnerar 0 vid framgång.
 
 ## player_menu_view
 
-Läser den aktuella menyn i ett region- eller serveranrop med åtkomst till inventariet. Ger `denied` för en vy utan spårning eller en annan insticksmoduls vy, `conflict` för en ogiltig behållare, `unsupported` för en vy från en liveinstans och `budget_exceeded` över 1 MiB.
+Läser den aktuella menyn i ett region- eller serveranrop med åtkomst till inventariet. Ger `wrong_phase` under en varelses tur, när ett klick eller recept tillfälligt tar menyn i anspråk, när nödvändiga entiteter är otillgängliga eller när en tjänst, en leverantör eller `mob_ai` läser en spårad vy. Ger `denied` för en vy utan spårning eller en annan insticksmoduls vy, `conflict` för en ogiltig behållare eller en som har fått en `LootTable`, `unsupported` för en vy från en liveinstans och `budget_exceeded` över 1 MiB.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1516,4 +1516,4 @@ int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Spelaren i den här regionen. |
 
-Resultat: `bytes`. En namnlös NBT-tagg av typen compound. Den valfria stapeln `carried` följer med `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int). Fältet `contents` använder decimalindex och utelämnar tomma platser. Extra fält beror på menyn. Läs den med `MenuView.read`. Extra fält bildar en av dessa grupper (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)).
+Resultat: `bytes`. En namnlös NBT-tagg av typen compound. Den valfria stapeln `carried` följer med `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int). Fältet `contents` använder decimalindex och utelämnar tomma platser. Extra fält beror på menyn. Läs den med `MenuView.read`. Extra fält bildar en av dessa grupper (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)). `menu` är ett meny-ID, `mount` för ett riddjur eller `inventory` för spelarens eget tillverkningsrutnät. En tillverkare har här nio inmatningsplatser utan resultatplats. Senare versioner kan lägga till fält.

@@ -316,11 +316,11 @@ pub fn furnace_progress(ctx: RegionCtx, world: World, pos: BlockPos) -> FurnaceP
 ```
 
 - `Furnace` dekker ovner, masovner og røykovner. `progress` inneholder gjenværende brenntid, forløpt tilberedningstid og begge totaltidene i tikk. `fuel_speed` gjelder det nåværende brenselet. `recipes_used` teller bruk per oppskrifts-ID til resultatet tas ut. En lagret null skiller seg fra en manglende nøkkel.
-- `HopperState.cooldown` forsinker overføringer så lenge verdien er positiv. En ny trakt kan ha verdien −1. `Crafter` viser gjenværende animasjonstikk, utløserflagget og sperrestatus for de ni plassene rad for rad.
-- `Jukebox` lagrer plate-ID og plass i spillelisten (−1 hvis den mangler). `elapsed` er antallet lagrede tikk. Null angir starten på sangen. Når avspillingen er stoppet, kan platen stå i uten tidsmåler.
-- `Hive` tar med alle lagrede beboere i en bikube eller et biebol, med entitets-ID-er og tidsverdier, samt blomstens posisjon hvis den finnes. Minstetiden alene sier ikke når en bie flyr ut.
+- `HopperState.cooldown` forsinker overføringer så lenge verdien er positiv. En ny trakt kan ha verdien −1. `Crafter` viser gjenværende animasjonstikk, utløserflagget og sperrestatus for de ni plassene rad for rad. Bare verdien 1 setter `triggered`. Gjentatte indekser og indekser utenfor området i `disabled_slots` har ingen virkning. Plasser med gjenstander forblir aktive.
+- `Jukebox` lagrer plate-ID og plass i spillelisten (−1 hvis den mangler). `elapsed` er antallet lagrede tikk. Null angir starten på sangen. Når avspillingen er stoppet, kan platen stå i uten tidsmåler. Uten plate ignoreres `ticks_since_song_started`.
+- `Hive` tar med alle lagrede beboere i en bikube eller et biebol, med entitets-ID-er og tidsverdier, samt blomstens posisjon hvis den finnes. Minstetiden alene sier ikke når en bie flyr ut. `flower_pos` tar en liste eller tabell med tall.
 
-`Machine.decode(bytes)` leser én lagret NBT-sammensetning på opptil 1 MiB. En blokkentitet som ikke støttes, gir `bad_argument`, ugyldige felt gir `bad_layout` og for store data gir `budget_exceeded`.
+`Machine.decode(bytes)` leser én lagret NBT-sammensetning på opptil 1 MiB. En blokkentitet som ikke støttes, gir `bad_argument`, ugyldige felt gir `bad_layout` og for store data gir `budget_exceeded`. Senere versjoner kan få flere varianter av `Machine`.
 
 ## Hvordan en blokk er {#what-a-block-is-like}
 

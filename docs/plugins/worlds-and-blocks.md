@@ -316,11 +316,11 @@ pub fn furnace_progress(ctx: RegionCtx, world: World, pos: BlockPos) -> FurnaceP
 ```
 
 - `Furnace` covers furnaces, blast furnaces and smokers. `progress` holds fuel ticks left, cooking ticks spent and both totals. `fuel_speed` belongs to the current fuel. `recipes_used` keeps counts by recipe ID until the result is taken. A stored zero differs from a missing key.
-- `HopperState.cooldown` delays transfers while positive. A new hopper can have −1. `Crafter` gives the remaining animation ticks, the trigger flag and which of the nine slots are disabled in row order.
-- `Jukebox` keeps the record ID and playlist position (−1 if absent). `elapsed` is a saved tick count. Zero means the start of a song. A stopped record can have no timer.
-- `Hive` includes every saved occupant of a hive or nest, their entity IDs and timers, and the optional flower position. The minimum stay alone cannot predict when a bee will leave.
+- `HopperState.cooldown` delays transfers while positive. A new hopper can have −1. `Crafter` gives the remaining animation ticks, the trigger flag and which of the nine slots are disabled in row order. Only a value of 1 sets `triggered`. Repeated or out-of-range indices in `disabled_slots` have no effect. Slots with items stay enabled.
+- `Jukebox` keeps the record ID and playlist position (−1 if absent). `elapsed` is a saved tick count. Zero means the start of a song. A stopped record can have no timer. Without a record, `ticks_since_song_started` is ignored.
+- `Hive` includes every saved occupant of a hive or nest, their entity IDs and timers, and the optional flower position. The minimum stay alone cannot predict when a bee will leave. `flower_pos` accepts a numeric list or array.
 
-`Machine.decode(bytes)` takes one saved NBT compound up to 1 MiB. An unsupported block entity gives `bad_argument`, malformed fields give `bad_layout` and excess size gives `budget_exceeded`.
+`Machine.decode(bytes)` takes one saved NBT compound up to 1 MiB. An unsupported block entity gives `bad_argument`, malformed fields give `bad_layout` and excess size gives `budget_exceeded`. Later versions may add more `Machine` cases.
 
 ## What a block is like
 

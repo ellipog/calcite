@@ -316,11 +316,11 @@ pub fn furnace_progress(ctx: RegionCtx, world: World, pos: BlockPos) -> FurnaceP
 ```
 
 - `Furnace` abarca hornos, altos hornos y ahumadores. `progress` contiene los ticks de combustible restantes, los de cocción transcurridos y ambos totales. `fuel_speed` corresponde al combustible actual. `recipes_used` guarda los usos por ID de receta hasta que se retira el resultado. Un cero guardado se distingue de una clave ausente.
-- `HopperState.cooldown` retrasa las transferencias mientras sea positivo. Una tolva nueva puede tener −1. `Crafter` indica los ticks de animación restantes, el estado de activación y qué casillas de las nueve están deshabilitadas, por filas.
-- `Jukebox` guarda el ID del disco y la posición en la lista de reproducción (−1 si falta). `elapsed` es el número de ticks guardado. El cero indica el inicio de la canción. Al parar, el disco puede quedarse sin temporizador.
-- `Hive` incluye a todos los ocupantes guardados de una colmena o un nido, sus ID de entidad y tiempos, y la posición opcional de la flor. La estancia mínima por sí sola no predice cuándo saldrá una abeja.
+- `HopperState.cooldown` retrasa las transferencias mientras sea positivo. Una tolva nueva puede tener −1. `Crafter` indica los ticks de animación restantes, el estado de activación y qué casillas de las nueve están deshabilitadas, por filas. Solo el valor 1 activa `triggered`. Los índices repetidos o fuera de rango en `disabled_slots` no tienen efecto. Las ranuras ocupadas siguen habilitadas.
+- `Jukebox` guarda el ID del disco y la posición en la lista de reproducción (−1 si falta). `elapsed` es el número de ticks guardado. El cero indica el inicio de la canción. Al parar, el disco puede quedarse sin temporizador. Si no hay disco, se ignora `ticks_since_song_started`.
+- `Hive` incluye a todos los ocupantes guardados de una colmena o un nido, sus ID de entidad y tiempos, y la posición opcional de la flor. La estancia mínima por sí sola no predice cuándo saldrá una abeja. `flower_pos` admite una lista o un arreglo de números.
 
-`Machine.decode(bytes)` lee un compuesto NBT guardado de hasta 1 MiB. Una entidad de bloque no admitida produce `bad_argument`, los campos incorrectos producen `bad_layout` y el exceso de tamaño produce `budget_exceeded`.
+`Machine.decode(bytes)` lee un compuesto NBT guardado de hasta 1 MiB. Una entidad de bloque no admitida produce `bad_argument`, los campos incorrectos producen `bad_layout` y el exceso de tamaño produce `budget_exceeded`. Las versiones posteriores pueden añadir más variantes de `Machine`.
 
 ## Cómo es un bloque {#what-a-block-is-like}
 

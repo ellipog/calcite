@@ -263,6 +263,8 @@ if let info = try potion_of(ctx, stack) {
 
 在可访问物品栏的区域或服务器调用中，`current_menu` 读取已生效的上部槽位 `slots` 和光标上的物品 `carried`。空槽保留原位置。没有打开容器时，`inventory` 的槽位 0 是合成结果，1 到 4 是材料。用 `item` 编辑独立副本。排队的修改提交后才可见。SDK 每次读取快照时只调用一次 `player_menu_view`。
 
+`menu` 表示菜单 ID。坐骑的物品栏使用 `mount`，玩家自己的合成栏使用 `inventory`。合成器的 `slots` 只包含九个输入槽，不包含输出槽。
+
 ```calx
 import calcite.menu_view.{MenuDetails, current_menu}
 
@@ -274,7 +276,11 @@ if let MenuDetails.Choices(rows) = screen.details {
 
 `Choices` 按按钮顺序列出切石配方或织布机图案。没有对应选项时，`choice` 返回 `none`。村民交易中，`hint` 是请求的行，`active` 是付款能买到的交易，没有则为 -1。`Furnace` 给出剩余燃烧时间和已用烹饪时间，`Brewing` 给出剩余时间和燃料。计算比例前请先检查总量。
 
+`MenuDetails.Plain` 不提供额外数据，包括附魔台和铁砧的费用、讲台页码、信标设置及合成器中已禁用的槽位。后续版本可能会增加更多类型。`Brewing` 提供 `ticks_left`、`total_ticks`、`fuel` 和 `total_fuel`。只要响应不超过 1 MiB，商人就可以有至多 4096 项交易。交易提供程序对价格、使用次数和经验值的更严格限制不适用于这里。
+
 客户端会重复使用 `window`，`state` 也会回绕。仅在同一次服务器运行期间使用 `same_opening`。若菜单已被替换，`refresh` 会返回 `conflict`。只有所属插件实例能从 `Tracked` 获取视图 ID 和编辑版本。无法读取未跟踪的界面或实时实例界面。
+
+遇到 `wrong_phase` 时，请在之后的区域调用中重试。生物回合中、服务器处理点击或配方期间、菜单所需实体不可用时都可能返回此状态。服务、提供程序和 `mob_ai` 调用不能读取已跟踪的界面，即使界面属于调用方。如果给已打开的容器添加了 `LootTable`，读取会返回 `conflict`。
 
 ## 虚拟容器 {#virtual-containers}
 

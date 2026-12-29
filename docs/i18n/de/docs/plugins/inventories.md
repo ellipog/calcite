@@ -263,6 +263,8 @@ if let info = try potion_of(ctx, stack) {
 
 Bei einem Regions- oder Serveraufruf mit Inventarzugriff liest `current_menu` die übernommenen oberen Plätze in `slots` und den Stapel am Mauszeiger in `carried`. Leere Plätze behalten ihre Position. Ist kein Behälter geöffnet, enthält `inventory` das Herstellungsergebnis auf Platz 0 und die Zutaten auf den Plätzen 1 bis 4. Mit `item` bearbeitest du eine unabhängige Kopie. Ausstehende Änderungen erscheinen nach der Übernahme. Das SDK ruft `player_menu_view` pro Momentaufnahme einmal auf.
 
+`menu` enthält die Menü-ID. Beim Inventar eines Reittiers ist es `mount`, beim eigenen Handwerksfeld des Spielers `inventory`. Beim Werker enthält `slots` nur die neun Eingabefelder. Das Ergebnis fehlt.
+
 ```calx
 import calcite.menu_view.{MenuDetails, current_menu}
 
@@ -274,7 +276,11 @@ if let MenuDetails.Choices(rows) = screen.details {
 
 `Choices` listet die Rezepte der Steinsäge oder die Muster des Webstuhls in der Reihenfolge der Schaltflächen auf. Ohne passenden Eintrag liefert `choice` den Wert `none`. Beim Handel ist `hint` die angeforderte Zeile und `active` das zur Zahlung passende Angebot oder -1. `Furnace` gibt die verbleibende Brenndauer und die verstrichene Garzeit an. `Brewing` liefert Restzeit und Brennstoff. Prüfe vor dem Teilen den jeweiligen Gesamtwert.
 
+`MenuDetails.Plain` liefert keine zusätzlichen Daten. Das betrifft die Kosten am Zaubertisch und am Amboss, die Seite am Lesepult, die Einstellungen des Leuchtfeuers und die gesperrten Plätze im Werker. Spätere Versionen können weitere Fälle hinzufügen. `Brewing` liefert `ticks_left`, `total_ticks`, `fuel` und `total_fuel`. Ein Händler kann bis zu 4.096 Angebote haben, sofern die Antwort in 1 MiB passt. Die engeren Grenzen des Handelsanbieters für Kosten, Nutzungen und Erfahrung gelten hier nicht.
+
 Der Client kann `window` wiederverwenden und `state` kann überlaufen. Verwende `same_opening` innerhalb eines Serverlaufs. Wurde das Menü ersetzt, schlägt `refresh` mit `conflict` fehl. Nur die zuständige Plugin-Instanz erhält über `Tracked` die Ansichts-ID und die Bearbeitungsrevision. Nicht verfolgte Ansichten und Bildschirme aus Live-Instanzen sind nicht verfügbar.
+
+Versuche es bei `wrong_phase` in einem späteren Regionsaufruf erneut. Das kann während des Zugs einer Kreatur passieren, während der Server einen Klick oder ein Rezept verarbeitet oder solange die Entitäten des Menüs nicht verfügbar sind. Dienste, Anbieter und `mob_ai` können auch eigene verfolgte Ansichten nicht auslesen. Erhält ein geöffneter Behälter eine `LootTable`, liefert der Aufruf `conflict`.
 
 ## Virtuelle Behälter {#virtual-containers}
 

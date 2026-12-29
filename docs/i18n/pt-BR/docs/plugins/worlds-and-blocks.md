@@ -316,11 +316,11 @@ pub fn furnace_progress(ctx: RegionCtx, world: World, pos: BlockPos) -> FurnaceP
 ```
 
 - `Furnace` cobre fornalhas, fornalhas potentes e defumadores. `progress` contém os ticks restantes de combustível, os ticks de cozimento decorridos e os dois totais. `fuel_speed` depende do combustível atual. `recipes_used` guarda a contagem por ID de receita até a retirada do resultado. Um zero salvo é diferente de uma chave ausente.
-- `HopperState.cooldown` atrasa as transferências enquanto for positivo. Um funil novo pode ter o valor −1. `Crafter` fornece os ticks de animação restantes, o estado de ativação e as travas dos nove espaços na ordem das linhas.
-- `Jukebox` guarda o ID do disco e a posição na lista de reprodução (−1 quando ausente). `elapsed` é a contagem de ticks salva. Zero indica o início da música. Ao parar a reprodução, o disco pode ficar na jukebox sem um contador.
-- `Hive` inclui todos os ocupantes salvos de uma colmeia ou de um ninho, seus IDs de entidade e tempos, além da posição opcional da flor. O tempo mínimo de permanência sozinho não determina quando a abelha sairá.
+- `HopperState.cooldown` atrasa as transferências enquanto for positivo. Um funil novo pode ter o valor −1. `Crafter` fornece os ticks de animação restantes, o estado de ativação e as travas dos nove espaços na ordem das linhas. Somente o valor 1 ativa `triggered`. Índices repetidos ou fora do intervalo em `disabled_slots` não têm efeito. Espaços com itens continuam ativos.
+- `Jukebox` guarda o ID do disco e a posição na lista de reprodução (−1 quando ausente). `elapsed` é a contagem de ticks salva. Zero indica o início da música. Ao parar a reprodução, o disco pode ficar na jukebox sem um contador. Sem um disco, `ticks_since_song_started` é ignorado.
+- `Hive` inclui todos os ocupantes salvos de uma colmeia ou de um ninho, seus IDs de entidade e tempos, além da posição opcional da flor. O tempo mínimo de permanência sozinho não determina quando a abelha sairá. `flower_pos` aceita uma lista ou um vetor de números.
 
-`Machine.decode(bytes)` lê um composto NBT salvo de até 1 MiB. Uma entidade de bloco sem suporte gera `bad_argument`, campos inválidos geram `bad_layout` e o excesso de tamanho gera `budget_exceeded`.
+`Machine.decode(bytes)` lê um composto NBT salvo de até 1 MiB. Uma entidade de bloco sem suporte gera `bad_argument`, campos inválidos geram `bad_layout` e o excesso de tamanho gera `budget_exceeded`. Versões futuras podem acrescentar variantes de `Machine`.
 
 ## Como é um bloco {#what-a-block-is-like}
 

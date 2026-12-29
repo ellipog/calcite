@@ -263,6 +263,8 @@ if let info = try potion_of(ctx, stack) {
 
 In a region or server call with inventory access, `current_menu` reads the committed top `slots` and the `carried` stack. Empty slots keep their places. With no container open, `inventory` has the crafting result at 0 and the four inputs at 1 to 4. Use `item` to edit a detached copy. Queued edits appear after they commit. The SDK calls `player_menu_view` once per snapshot.
 
+Check `menu` for the menu ID. A mount's inventory uses `mount` and the player's own crafting grid uses `inventory`. A crafter's `slots` contain only its nine inputs. The result is separate from those slots and is omitted.
+
 ```calx
 import calcite.menu_view.{MenuDetails, current_menu}
 
@@ -274,7 +276,11 @@ if let MenuDetails.Choices(rows) = screen.details {
 
 `Choices` lists stonecutting recipes or loom patterns in button order. `choice` returns `none` without a matching row. For a merchant, `hint` is the requested row and `active` is the offer the payment buys, or -1. `Furnace` gives burn time left and cooking time spent. `Brewing` gives time left and fuel. Check each total before dividing.
 
+`MenuDetails.Plain` has no extra data. This includes enchanting and anvil costs, lectern pages, beacon settings and a crafter's disabled slots. Later versions may add more cases. `Brewing` reports `ticks_left`, `total_ticks`, `fuel` and `total_fuel`. A merchant can have up to 4,096 offers within the 1 MiB reply limit. The trades provider's narrower limits on costs, uses and XP do not apply here.
+
 The client can reuse `window` and wrap `state`. Use `same_opening` within one server run. `refresh` fails with `conflict` if the menu changed. `Tracked` gives the view ID and edit revision only to the owning plugin instance. Untracked displays and live instance screens are unavailable.
+
+Try again in a later region call on `wrong_phase`. This can happen during a mob's turn, while a click or recipe is being applied, or while the menu's entities are unavailable. Service, provider and `mob_ai` calls cannot inspect tracked displays, even their own. If an open container gains a `LootTable`, the read returns `conflict`.
 
 ## Virtual containers
 

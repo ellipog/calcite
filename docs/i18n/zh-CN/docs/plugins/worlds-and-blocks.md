@@ -316,11 +316,11 @@ pub fn furnace_progress(ctx: RegionCtx, world: World, pos: BlockPos) -> FurnaceP
 ```
 
 - `Furnace` 适用于熔炉、高炉和烟熏炉。`progress` 包含剩余燃烧时间、已用烧炼时间和两者的总时间，单位为游戏刻。`fuel_speed` 取决于当前燃料。`recipes_used` 按配方 ID 保存使用次数，直到取出产物。值为零和缺少键是两种情况。
-- `HopperState.cooldown` 为正时会延迟物品传输。新漏斗的值可能是 −1。`Crafter` 提供动画剩余的游戏刻数、触发标志和按行排列的九个槽位的禁用状态。
-- `Jukebox` 保存唱片 ID 和播放列表中的位置（缺失时为 −1）。`elapsed` 是已保存的游戏刻数。零表示歌曲刚开始播放。停止播放后，唱片可以留在唱片机中而没有计时记录。
-- `Hive` 包含蜂箱或蜂巢中所有已保存的住客、各自的实体 ID 和计时数据，以及可选的花朵位置。仅凭最短停留时间无法确定蜜蜂何时飞出。
+- `HopperState.cooldown` 为正时会延迟物品传输。新漏斗的值可能是 −1。`Crafter` 提供动画剩余的游戏刻数、触发标志和按行排列的九个槽位的禁用状态。只有值为 1 时 `triggered` 才为真。`disabled_slots` 中重复或越界的索引会被忽略。已有物品的槽位保持启用。
+- `Jukebox` 保存唱片 ID 和播放列表中的位置（缺失时为 −1）。`elapsed` 是已保存的游戏刻数。零表示歌曲刚开始播放。停止播放后，唱片可以留在唱片机中而没有计时记录。没有唱片时会忽略 `ticks_since_song_started`。
+- `Hive` 包含蜂箱或蜂巢中所有已保存的住客、各自的实体 ID 和计时数据，以及可选的花朵位置。仅凭最短停留时间无法确定蜜蜂何时飞出。`flower_pos` 可以是数值列表或数组。
 
-`Machine.decode(bytes)` 读取一个大小不超过 1 MiB 的已保存 NBT 复合标签。不支持的方块实体会返回 `bad_argument`，字段格式错误会返回 `bad_layout`，数据过大会返回 `budget_exceeded`。
+`Machine.decode(bytes)` 读取一个大小不超过 1 MiB 的已保存 NBT 复合标签。不支持的方块实体会返回 `bad_argument`，字段格式错误会返回 `bad_layout`，数据过大会返回 `budget_exceeded`。后续版本可能会增加更多 `Machine` 类型。
 
 ## 方块的性质 {#what-a-block-is-like}
 
