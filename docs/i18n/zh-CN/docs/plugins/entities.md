@@ -47,6 +47,28 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 
 找不到实体时，它以 `stale_handle` 失败；实体位于其他区域时，以 `out_of_region` 失败。
 
+## 掉落物 {#dropped-items}
+
+在区域内或使用 `whole_world` 时，可以通过 `calcite.dropped_items` 操作 `minecraft:item`。两个可选 UUID 各有用途。`owner` 限定只有指定玩家可以拾取，`thrower` 记录丢出物品的人。`ready_for` 只检查所有者和拾取延迟。物品堆的绑定、保护规则、事件以及物品栏剩余空间也会影响拾取。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Uuid}
+import calcite.dropped_items.{DropEdit, DropState}
+
+pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
+    let state = try DropState.read(ctx, item)
+    if state.owner != none or state.pickup_delay != 0 { return }
+    let edit = DropEdit { owner: some(player), pickup_delay: some(20) }
+    try edit.apply(ctx, item)
+}
+```
+
+`DropEdit.apply` 使用 `world_write` 将一次修改加入队列。省略的字段保留原值。`none` 无法清除 UUID。读取会获取实体的完整 NBT，修改会重新加载物品堆，因此请避免每刻执行这些操作。
+
+`health` 可将掉落物的剩余生命值设为 1 至 32767，不会改变物品的耐久度。
+
+`age` 的取值范围为 -32768 到 32767。达到 6000 刻时，掉落物会消失。`FROZEN_AGE` 可以暂停计龄。`pickup_delay` 的取值范围为 0 到 32767 刻。部分生物也会检查这段延迟。`NEVER_PICKUP` 会停止倒计时。这两个特殊值都会阻止物品堆合并。将相应的字段设为 0 可重新计算寿命或结束拾取延迟。实时实例可以通过 `live_set_age` 和 `live_set_pickup_delay` 立即修改计时。
+
 ## 调用 {#calls}
 
 每个接受实体的调用在实体已不存在时还可能以 `stale_handle` 失败，在句柄不是实体句柄时还可能以 `bad_handle` 失败。进行更改的调用需要 `world_write`。一次调用中生成的实体，可以在同一次调用的后面部分更改。

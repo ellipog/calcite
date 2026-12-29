@@ -43,8 +43,9 @@ const ID: str = "keeper"
 const CAPABILITIES: str = "\"commands\", \"world_write\", \"persistence\""
 
 const KEEPER: str = #"
-import calcite.{AbiError, BlockBox, BlockPos, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER, Chunk, Entity, LIFETIME_SAVED, LIFETIME_SESSION, LOG_LEVEL_INFO, Player, REGISTRY_ENTITY_TYPE, RegionCtx, Vec3, World}
+import calcite.{AbiError, BlockBox, BlockPos, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER, Chunk, Entity, LIFETIME_SAVED, LIFETIME_SESSION, LOG_LEVEL_INFO, Player, REGISTRY_ENTITY_TYPE, RegionCtx, Uuid, Vec3, World}
 import calcite.attrs.{command, message, plugin, task}
+import calcite.dropped_items.{DropEdit, DropState, FROZEN_AGE, NEVER_PICKUP}
 import calcite.kit.{Delivery, Source, TaskOn, Text, To, from_bytes, schedule, to_bytes}
 import std.bytes.{i32_le, put_i32_le}
 import std.nbt.{Tag, parse_snbt}
@@ -54,6 +55,7 @@ pub struct Keeper {
     hold: Hold
     find: Find
     me: Me
+    checked_drop: CheckedDrop
     keep: Keep
     look: Look
     drop_saved: DropSaved
@@ -124,6 +126,42 @@ fn find_at(ctx: RegionCtx, src: Source, slot: i32, x: i32, y: i32, z: i32) -> St
 @command("kfind")
 pub fn find(ctx: RegionCtx, src: Source, slot: i32, x: i32, y: i32, z: i32) -> Text {
     return Text.plain(match find_at(ctx, src, slot, x, y, z) { ok(s) => s, err(e) => "error {e.code}." })
+}
+
+// One item in a chunk about to unload. The same player comes back and can collect it
+// only after both the delay has elapsed and the stored owner has changed.
+fn dropped(ctx: RegionCtx, src: Source, slot: i32, stage: i32) -> String ! AbiError {
+    let item = Entity { raw: (try slot_of(ctx, slot)).raw }
+    let sender_id = try ctx.player_uuid(src.player()!)
+    let other = Uuid { most: 0x8123456789abcdefu64, least: 0xff22446688224466u64 }
+    let before = try DropState.read(ctx, item)
+    if stage == 0 {
+        assert(before.health == 5 and before.owner == none and before.thrower == none and before.ready_for(sender_id))
+        for edit in [DropEdit {}, DropEdit { health: some(0) }, DropEdit { health: some(32768) }, DropEdit { age: some(-32769) }, DropEdit { age: some(32768) }, DropEdit { pickup_delay: some(-1) }, DropEdit { owner: some(sender_id), pickup_delay: some(32768) }] {
+            let err(bad) = edit.apply(ctx, item) else panic("accepted an invalid edit")
+            assert(bad.name() == "bad_argument")
+        }
+        let freeze = DropEdit { health: some(11), age: some(FROZEN_AGE), pickup_delay: some(NEVER_PICKUP), owner: some(other), thrower: some(sender_id) }
+        try freeze.apply(ctx, item)
+        assert((try DropState.read(ctx, item)) == before)
+        return String("frozen.")
+    }
+    assert(before.health == 11 and before.owner == some(other) and before.thrower == some(sender_id))
+    if stage == 1 {
+        assert(not before.will_age() and before.pickup_delay == NEVER_PICKUP)
+        assert(not before.timers_allow_merge() and not before.ready_for(other))
+        try (DropEdit { age: some(0), pickup_delay: some(5) }).apply(ctx, item)
+        return String("resumed.")
+    }
+    assert(before.age > 0 and before.timers_allow_merge())
+    assert(before.ready_for(other) and not before.ready_for(sender_id))
+    try (DropEdit { owner: some(sender_id) }).apply(ctx, item)
+    return String("reassigned.")
+}
+
+@command("kitem")
+pub fn checked_drop(ctx: RegionCtx, src: Source, slot: i32, stage: i32) -> Text {
+    return Text.plain(match dropped(ctx, src, slot, stage) { ok(s) => s, err(e) => "error {e.code}." })
 }
 
 // The sender's own handle in `slot`, and their entity's in the next.
@@ -588,6 +626,12 @@ fn entity_unload(rig: mut Rig, dir: String, steve: usize) {
     summon(mut rig, "sleeper", "{far}.5 -60 5.5")
     expect(mut rig, steve, "kfind 4 {far} -60 5", String("found."))
     expect(mut rig, steve, String("kkeep 4 1 14"), String("kept."))
+    let drop_x = FAR * 16 + 12
+    rig.console("summon item {drop_x}.5 -60 12.5 \{Motion:[0.0d,0.0d,0.0d],PickupDelay:0s,Item:\{id:'minecraft:brick',count:1,components:\{'minecraft:custom_data':\{kept:718\}\}\}\}")
+    rig.tick_n(2)
+    expect(mut rig, steve, String("kitem 4 0"), String("error -1."))
+    expect(mut rig, steve, "kfind 9 {drop_x} -60 12", String("found."))
+    expect(mut rig, steve, String("kitem 9 0"), String("frozen."))
     expect(mut rig, steve, String("ktimer 4 1 1 5 15"), String("set."))
     go(mut rig, steve, String("0.5 -60 0.5"))
     wait_chunk(mut rig, FAR, 0, false)
@@ -603,6 +647,13 @@ fn entity_unload(rig: mut Rig, dir: String, steve: usize) {
     expect(mut rig, steve, String("klook 4 1"), String("saved 14, session none."))
     let lines = logged(mut rig)
     check(heard(lines, String("ring 15")) == 0, "an unloaded pig's task went on: {lines}")
+    expect(mut rig, steve, "kfind 9 {drop_x} -60 12", String("found."))
+    expect(mut rig, steve, String("kitem 9 1"), String("resumed."))
+    go(mut rig, steve, "{drop_x}.5 -60 12.5")
+    expect(mut rig, steve, String("kitem 9 2"), String("reassigned."))
+    let took = answer(mut rig, String("execute if items entity Steve container.* brick[custom_data~\{kept:718\}]"))
+    check(took.contains("Test passed"), "the owner collecting the same item after a reload: {took}")
+    expect(mut rig, steve, String("kitem 9 2"), String("error -3."))
     // Discarded, not killed, it's gone for good all the same.
     rig.console("tp @e[tag=sleeper] {far}.5 -200 5.5")
     rig.tick_n(40)

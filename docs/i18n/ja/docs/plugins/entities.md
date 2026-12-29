@@ -47,6 +47,28 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 
 見つからないエンティティに対しては `stale_handle`、ほかのリージョンのエンティティに対しては `out_of_region` で失敗します。
 
+## ドロップしたアイテム {#dropped-items}
+
+リージョン内の `minecraft:item` に対して、または `whole_world` を使って `calcite.dropped_items` を呼び出します。省略可能な 2 つの UUID は役割が異なります。`owner` は拾えるプレイヤーを 1 人に限定し、`thrower` は投げた人を記録します。`ready_for` が確認するのは所有者と待ち時間だけです。スタックの紐付け、保護、イベント、インベントリの空きも影響します。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Uuid}
+import calcite.dropped_items.{DropEdit, DropState}
+
+pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
+    let state = try DropState.read(ctx, item)
+    if state.owner != none or state.pickup_delay != 0 { return }
+    let edit = DropEdit { owner: some(player), pickup_delay: some(20) }
+    try edit.apply(ctx, item)
+}
+```
+
+`DropEdit.apply` は `world_write` を使って 1 件の変更をキューに入れます。省略したフィールドの値は変わりません。`none` で UUID を消すことはできません。読み取り時にはエンティティの NBT 全体を取得し、変更時にはスタックを読み込み直すため、毎ティックの実行は避けてください。
+
+`health` はドロップしたアイテムの残り体力を 1 から 32767 の範囲で設定します。スタックの耐久値は変わりません。
+
+`age` の範囲は -32768 ～ 32767 です。6000 ティックでアイテムが消えます。`FROZEN_AGE` で経過時間の加算が止まります。`pickup_delay` の範囲は 0 ～ 32767 ティックです。一部のモブもこの待ち時間を確認します。`NEVER_PICKUP` では待ち時間が減りません。どちらの特殊値でもスタックはまとめられません。該当フィールドを 0 にすると、寿命を最初から数え直すか、待ち時間を終了できます。ライブインスタンスでは `live_set_age` と `live_set_pickup_delay` で即座に変更できます。
+
 ## 呼び出し {#calls}
 
 エンティティを受け取る呼び出しはどれも、なくなったエンティティに対しては `stale_handle` で、エンティティのものでないハンドルに対しては `bad_handle` で失敗することがあります。何かを変更する呼び出しには `world_write` が必要です。呼び出し内でスポーンさせたエンティティは、同じ呼び出しの中でその後に変更できます。

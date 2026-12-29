@@ -47,6 +47,28 @@ Vanliga regionhändelser, uppgifter som följer en spelare och regionkommandon k
 
 Den misslyckas med `stale_handle` för en entitet den inte hittar, och `out_of_region` för en i en annan region.
 
+## Tappade föremål {#dropped-items}
+
+Använd `calcite.dropped_items` för ett `minecraft:item` i en region eller med `whole_world`. De två valfria UUID:na har olika roller. `owner` gör att bara en viss spelare kan plocka upp föremålet. `thrower` anger vem som kastade det. `ready_for` kontrollerar bara ägaren och väntetiden. Stapelns bindning, skydd, händelser och plats i förrådet spelar också roll.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Uuid}
+import calcite.dropped_items.{DropEdit, DropState}
+
+pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
+    let state = try DropState.read(ctx, item)
+    if state.owner != none or state.pickup_delay != 0 { return }
+    let edit = DropEdit { owner: some(player), pickup_delay: some(20) }
+    try edit.apply(ctx, item)
+}
+```
+
+`DropEdit.apply` köar en enda ändring med `world_write`. Utelämnade fält behåller sina värden. `none` kan inte radera ett UUID. En läsning hämtar entitetens alla NBT-data och en ändring läser in stapeln på nytt. Undvik att göra detta varje tick.
+
+`health` sätter det tappade föremålets återstående hälsa till mellan 1 och 32767. Stapelns hållbarhet ändras inte.
+
+`age` kan vara mellan -32768 och 32767. Föremålet försvinner efter 6000 tick. `FROZEN_AGE` stoppar åldrandet. `pickup_delay` kan vara mellan 0 och 32767 tick. Vissa mobbar kontrollerar också väntetiden. `NEVER_PICKUP` stoppar nedräkningen. Båda specialvärdena hindrar sammanslagning. Sätt motsvarande fält till 0 för att starta om livslängden eller avsluta väntetiden. En liveinstans kan ändra tiderna direkt med `live_set_age` och `live_set_pickup_delay`.
+
 ## Anrop {#calls}
 
 Varje anrop som tar en entitet kan också misslyckas med `stale_handle` för en som är borta och `bad_handle` för ett handtag som inte är en entitets. Anropen som ändrar något kräver `world_write`, och en entitet som ett anrop spawnar kan ändras senare i samma anrop.
