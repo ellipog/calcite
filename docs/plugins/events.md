@@ -241,7 +241,7 @@ A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer th
 | --- | --- | --- |
 | `"player_join"` | no | `player`, `message`*? |
 | `"hot_restart_adopt"` | no | `player`, `how` |
-| `"player_quit"` | no | `player`, `message`*? |
+| `"player_quit"` | no | `player`, `message`*?, `cause` |
 | `"player_kick"` | yes | `player`, `reason`* |
 | `"player_transfer"` | yes | `player`, `host`*, `port`* |
 | `"player_move"` | yes | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
@@ -275,6 +275,10 @@ Each `"player_join"`, `"player_kick"`, `"player_quit"`, `"player_transfer"` and 
 `"player_kick"` fires once per online target of `/kick` before disconnection, and before a plugin's `player_kick` disconnects its player. Cancelling keeps that player online and excludes them from the command result; where a plugin queued the kick, the cancel drops the disconnect. An edited `reason` appears both on the disconnect screen and in command feedback. Bans, protocol errors, management disconnects and lost connections do not fire this event.
 
 `"player_quit"` fires when a player leaves. Changes a handler makes to that player, such as to their inventory or health, may or may not be saved, so don't count on them. Keep what must last in the plugin's own data.
+
+Since 1.99 the read-only `cause` is a `QuitCause`. Read it with `let cause: u32? = e.get("cause")`. A peer close or an unknown cause gives `disconnected`. A kick or ban gives `kicked`, a missed deadline `timed_out`, a packet failure `fault` and another server decision `server`. Only a gate releasing the player gives `transferred`. Requesting a transfer, cancelling a kick or starting reconfiguration does not itself fire a quit. Editing or omitting `message` leaves `cause` intact.
+
+A player who did nothing for too long gives `idle`, and one whose account logged in again gives `replaced`. A plugin's `connection_disconnect` counts as a kick. After `/transfer` or `player_transfer` the client closes the connection itself, which gives `disconnected`. On an older server `e.get` gives `none`. Later versions may add causes, so treat one you don't know as `server`.
 
 `"player_transfer"` fires before `/transfer` or a plugin's `player_transfer` call sends a player to another server. Cancelling it keeps the player here, and `/transfer` doesn't count them. A handler can change `host` and `port`; an empty host, or a port outside 1 to 65535, keeps the one before. A hot restart's own transfers don't fire it.
 

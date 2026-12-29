@@ -1102,6 +1102,21 @@ A situação da invasão de um invasor.
 | `loss` | 3 | Os invasores venceram. |
 | `stopped` | 4 | Cancelada. |
 
+### QuitCause
+
+Por que um jogador saiu.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `disconnected` | 0 | A outra ponta fechou a conexão ou a causa exata é desconhecida. |
+| `kicked` | 1 | Uma expulsão, um banimento ou a remoção da lista de jogadores permitidos encerrou a sessão. |
+| `timed_out` | 2 | O prazo de leitura ou de resposta ao keep-alive expirou. |
+| `fault` | 3 | Houve uma falha ao ler, processar ou codificar um pacote. |
+| `server` | 4 | O servidor encerrou a sessão por outro motivo, como o envio de mensagens demais. |
+| `transferred` | 5 | O gateway liberou o jogador para outro servidor. |
+| `replaced` | 6 | A mesma conta entrou de novo, aqui ou em outro servidor da rede. |
+| `idle` | 7 | O jogador ficou inativo por mais tempo do que o servidor permite. |
+
 ## Layouts {#layouts}
 
 Layouts são registros fixos little-endian, iguais em C, Calx e WASM. Deslocamentos e tamanhos são em bytes.

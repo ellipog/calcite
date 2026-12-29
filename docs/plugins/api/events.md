@@ -83,6 +83,7 @@ A player left.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `message` | `text` | yes | The quit message, left out to send none. Optional. |
+| `cause` | [`enum:QuitCause`](types.md#quitcause) | no | Why this session ended. Since 1.99. |
 
 ## player_kick
 

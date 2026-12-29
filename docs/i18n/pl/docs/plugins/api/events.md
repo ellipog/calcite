@@ -83,6 +83,7 @@ Gracz opuścił serwer.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `message` | `text` | tak | Wiadomość o opuszczeniu serwera. Pomiń pole, aby jej nie wysyłać. Opcjonalne. |
+| `cause` | [`enum:QuitCause`](types.md#quitcause) | nie | Dlaczego ta sesja się zakończyła. Od wersji 1.99. |
 
 ## player_kick
 

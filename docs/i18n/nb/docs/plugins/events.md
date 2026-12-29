@@ -241,7 +241,7 @@ Hver tick utløser opptil 16 `"status_ping"`- og 16 `"pre_auth"`-hendelser. En k
 | --- | --- | --- |
 | `"player_join"` | nei | `player`, `message`*? |
 | `"hot_restart_adopt"` | nei | `player`, `how` |
-| `"player_quit"` | nei | `player`, `message`*? |
+| `"player_quit"` | nei | `player`, `message`*?, `cause` |
 | `"player_kick"` | ja | `player`, `reason`* |
 | `"player_transfer"` | ja | `player`, `host`*, `port`* |
 | `"player_move"` | ja | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
@@ -275,6 +275,10 @@ Hver håndterer for `"player_join"`, `"player_kick"`, `"player_quit"`, `"player_
 `"player_kick"` utløses før frakobling én gang for hver pålogget spiller som er mål for `/kick`. Hendelsen utløses også før en plugin kobler fra en spiller med `player_kick`. Hvis du avbryter hendelsen, forblir spilleren pålogget og telles ikke med i resultatet av `/kick`. Hvis en plugin la frakoblingen i kø, forkastes forespørselen. En endret `reason` vises både på frakoblingsskjermen og i svaret på kommandoen. Utestengelser, protokollfeil, frakoblinger via administrasjonsgrensesnittet og tap av forbindelse utløser ikke hendelsen.
 
 `"player_quit"` utløses når en spiller forlater serveren. Endringer en håndterer gjør på den spilleren, for eksempel i inventaret eller helsen, blir kanskje lagret og kanskje ikke, så ikke regn med dem. Ta vare på det som må bestå, i pluginens egne data.
+
+Fra 1.99 har det skrivebeskyttede feltet `cause` en verdi av typen `QuitCause`. Les den med `let cause: u32? = e.get("cause")`. Når den andre enden lukker forbindelsen eller årsaken er ukjent, er verdien `disconnected`. Utvisning eller utestengelse gir `kicked`, en utløpt frist `timed_out`, en pakkefeil `fault` og andre avgjørelser fra serveren `server`. Bare når porten slipper spilleren videre, blir verdien `transferred`. Å be om en overføring, avbryte en utvisning eller starte en ny konfigurasjon utløser i seg selv ingen avgang. `cause` er uendret selv om du endrer eller utelater `message`.
+
+En spiller som har vært inaktiv for lenge, gir `idle`, og en spiller der kontoen logget inn igjen, gir `replaced`. En plugins `connection_disconnect` regnes som en utvisning. Etter `/transfer` eller `player_transfer` lukker klienten selv forbindelsen, og det gir `disconnected`. På en eldre server gir `e.get` `none`. Senere versjoner kan få flere årsaker, så behandle en du ikke kjenner som `server`.
 
 `"player_transfer"` utløses før `/transfer` eller en plugins kall til `player_transfer` sender en spiller til en annen server. Ved avbrudd blir spilleren her, og `/transfer` teller ikke spilleren. En håndterer kan endre `host` og `port`. Ved tomt vertsnavn eller port utenfor intervallet 1–65 535 beholdes forrige verdi. Overføringer ved hot restart utløser ikke hendelsen.
 
