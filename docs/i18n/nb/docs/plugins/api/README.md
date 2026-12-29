@@ -7,7 +7,7 @@ description: Slik virker plugin-API-et i Calcite, med kallkonvensjon, versjoner,
 
 Generert av tools/gen_plugin_abi.calx fra plugins/api/v1/calcite_v1.toml. Ikke rediger filen for hånd.
 
-Versjon 1.104 fra [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Se [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) for designet (D2274).
+Versjon 1.105 fra [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Se [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) for designet (D2274).
 
 Dette er det stabile, flate ABI-et mellom Calcite og pluginene. Native plugins (som kjører direkte på maskinen) bruker hosttabellen de får gjennom `calcite_v1_bind`. WASM-plugins importerer de samme funksjonene fra modulen `calcite_v1`. Argumentene er enkle C- og WASM-verdier som heltall, flyttall, 64-biters handles, et konteksttoken og par av pekere og lengder som viser til pluginens eget minne.
 
@@ -195,6 +195,7 @@ Et programtillegg ber om rettigheter i `plugin.toml`. Som standard får det alle
 | `web` | 32 | nei | Sende nettforespørsler utenfra videre til et program på denne maskinen, som ellers bare kunne nås herfra. |
 | `reserved_loot` | 33 | nei | Reserver uåpnede kister og tønner etter hvilken loot-tabell de bruker. I streng modus må også klarerte plugins ha uttrykkelig tillatelse. |
 | `ore_settings` | 34 | nei | Endre fire malminnstillinger i `calcite.properties` for neste oppstart. Eieren må alltid gi uttrykkelig tillatelse, selv for klarerte tillegg med `require-trusted-plugins=false`. |
+| `broadcast_filter` | 35 | nei | Les og filtrer systemmeldinger sendt med `server_broadcast`, inkludert rettigheten og mottakerne. I streng modus må også betrodde programtillegg få uttrykkelig tillatelse. |
 
 ### Importer etter rettighet {#imports-by-capability}
 

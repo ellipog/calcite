@@ -136,6 +136,7 @@ export const STORE_SV: StoreDict = {
 		web: 'Lägger ut webbsidor från ett program på den här maskinen på serverns adress',
 		live: 'Läser och ändrar världen, dess entiteter och spelarna direkt, med eget minne',
 		ore_settings: 'Ändrar hur servern döljer malm från och med nästa start',
+		broadcast_filter: 'Läser och filtrerar tilläggens utskick och deras mottagare',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

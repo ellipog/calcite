@@ -1695,3 +1695,19 @@ En aktiv effekt er i ferd med å virke. Avbryter du, hopper serveren bare over d
 | `amplifier` | `i32` | nei | Effektnivået minus én. |
 | `flags` | `u32` | nei | Legg til 1 for omgivelseseffekt, 2 for partikler og 4 for ikonet. |
 | `player` | [`handle:player`](README.md#handles) | nei | Finnes bare når den berørte entiteten er en spiller. Valgfritt. |
+
+## plugin_broadcast
+
+En systemmelding fra et programtillegg er klar ved barrieren. Krever `broadcast_filter`. Ved avbrudd mottar verken spillerne eller konsollen meldingen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 107 | 1.105 | global | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `message` | `text` | ja | Tekstkomponenten som skal sendes. |
+| `permission` | `str` | nei | Den opprinnelige rettighetsnoden, eller en tom streng for alle. |
+| `players` | [`list:handle:player`](README.md#handles) | nei | Tilkoblede spillere med rettigheten, i rekkefølgen de ble med. Ingen behandler kan legge til spillere. |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | ja | Hopp over disse spillerne. Den nye listen erstatter tidligere unntak. Ukjente og gjentatte håndtak har ingen virkning. Valgfritt. |
+| `console` | `bool` | ja | Om konsollen skal få en kopi. Starter som sann. |

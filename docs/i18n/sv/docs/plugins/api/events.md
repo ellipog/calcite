@@ -1695,3 +1695,19 @@ En aktiv effekt ska precis verka. Om du avbryter hoppas bara den här gången ö
 | `amplifier` | `i32` | nej | Effektens nivå minus ett. |
 | `flags` | `u32` | nej | Lägg till 1 för omgivningseffekt, 2 för partiklar och 4 för ikonen. |
 | `player` | [`handle:player`](README.md#handles) | nej | Finns bara när den berörda entiteten är en spelare. Valfritt. |
+
+## plugin_broadcast
+
+Ett tilläggs systemmeddelande är klart vid barriären. Kräver `broadcast_filter`. Om händelsen avbryts skickas meddelandet varken till spelarna eller konsolen.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 107 | 1.105 | global | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `message` | `text` | ja | Textkomponenten som ska skickas. |
+| `permission` | `str` | nej | Den ursprungliga behörighetsnoden eller en tom sträng för alla. |
+| `players` | [`list:handle:player`](README.md#handles) | nej | Anslutna spelare med behörighet i den ordning de anslöt. Ingen hanterare kan lägga till spelare. |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | ja | Hoppa över dessa spelare. Den nya listan ersätter tidigare undantag. Okända eller upprepade handtag har ingen effekt. Valfritt. |
+| `console` | `bool` | ja | Om konsolen ska få en kopia. Startvärdet är sant. |

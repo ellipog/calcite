@@ -37,17 +37,20 @@ import world.pos.{BlockPos}
 
 fn sdk_provider() -> String {
     return String(#"
-import calcite.{AbiError, CALL_KIND_COMMAND, GlobalCtx, Player, RegionCtx, STATUS_BAD_ARGUMENT, TELEPORT_CAUSE_COMMAND, Vec3}
-import calcite.attrs.{command, on, override, plugin}
+import calcite.{AbiError, CALL_KIND_COMMAND, GlobalCtx, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED, TELEPORT_CAUSE_COMMAND, Vec3}
+import calcite.attrs.{Priority, command, on, override, plugin}
+import calcite.broadcasts.{Broadcast}
 import calcite.kit.{CommandInput, Event, Part, Text, arg_spec, arg_text, command_spec, reply, suggest, to_bytes}
 import std.bytes
 import std.nbt.{Tag}
 
-@plugin(id: "policy")
+@plugin(id: "policy", api: "1.105")
 pub struct Policy {
     check: Check
     refresh: Refresh
     announce: Announce
+    filter_announcement: FilterAnnouncement
+    watch_announcement: WatchAnnouncement
     console: Console
     shrink_border: ShrinkBorder
     reject: Reject
@@ -145,10 +148,62 @@ pub fn teleporting(ctx: RegionCtx, event: Event) ! AbiError {
     }
 }
 
+fn rejected(ctx: GlobalCtx, name: String, value: Tag) -> i32 {
+    return match ctx.event_set_field(name.copy(), to_bytes(value)) {
+        ok => 0,
+        err(e) => e.code,
+    }
+}
+
+@on("plugin_broadcast")
+pub fn filter_announcement(ctx: GlobalCtx, e: Event) ! AbiError {
+    let notice = try Broadcast.read(e)
+    assert(notice.console and notice.excluded.is_empty())
+    let Tag.String(line) = notice.message else fail AbiError { code: -1 }
+    if line == "plugin-broadcast-original" {
+        assert(notice.permission == "minecraft.command.stop" and notice.players.len() == 1)
+        assert((try ctx.player_name(notice.players[0])) == "Steve")
+        assert(rejected(ctx, "permission", Tag.String("")) == STATUS_DENIED)
+        assert(rejected(ctx, "players", Tag.List([])) == STATUS_DENIED)
+        assert(rejected(ctx, "console", Tag.Byte(2)) == STATUS_BAD_ARGUMENT)
+        assert(rejected(ctx, "excluded_recipients", Tag.List([Tag.Int(1)])) == STATUS_BAD_ARGUMENT)
+        let err(nested) = ctx.server_broadcast(try Text.plain("recursive-announce").component(ctx), "") else fail AbiError { code: -1 }
+        assert(nested.code == STATUS_DENIED)
+        try Broadcast.replace(ctx, Text.plain("plugin-broadcast-rewritten"))
+    } else if line == "plugin-broadcast-quiet" {
+        assert(notice.permission.is_empty() and notice.players.len() == 2)
+        let first = notice.players[0]
+        assert((try ctx.player_name(first)) == "Steve")
+        try Broadcast.exclude(ctx, [first, first, Player { raw: first.raw ^ (1u64 << 32) }])
+        try Broadcast.to_console(ctx, false)
+    } else if line == "plugin-broadcast-stopped" {
+        try Event.cancel(ctx, true)
+    }
+}
+
+@on("plugin_broadcast", priority: Priority.Observe)
+pub fn watch_announcement(ctx: GlobalCtx, e: Event) ! AbiError {
+    let notice = try Broadcast.read(e)
+    let Tag.String(line) = notice.message else fail AbiError { code: -1 }
+    if line == "plugin-broadcast-quiet" {
+        assert(not notice.console and notice.excluded.len() == 3)
+        let err(no) = Broadcast.to_console(ctx, true) else fail AbiError { code: -1 }
+        assert(no.code == STATUS_DENIED)
+        try ctx.log(1, "observed-quiet")
+    } else if line == "plugin-broadcast-rewritten" {
+        assert(notice.players.len() == 1)
+        try ctx.log(1, "observed-rewrite")
+    }
+}
+
 @command("announce")
 pub fn announce(ctx: GlobalCtx) ! Text {
     try ctx.server_broadcast(try Text.plain(String("plugin-broadcast-all")).component(ctx), String())
     try ctx.server_broadcast(try Text.plain(String("plugin-broadcast-filtered")).component(ctx), "minecraft.command.stop")
+    try ctx.server_broadcast(try Text.plain("plugin-broadcast-original").component(ctx), "minecraft.command.stop")
+    for name in ["plugin-broadcast-quiet", "plugin-broadcast-stopped", "plugin-broadcast-after"] {
+        try ctx.server_broadcast(try Text.plain(String(name)).component(ctx), "")
+    }
 }
 
 @command("console")
@@ -325,7 +380,7 @@ fn provider(wasm: bool) -> String {
     let rank = if wasm { String("false") } else { String(#"fs.is_file(path.join(env.variable("CALCITE_PERMISSION_NATIVE_DIR")!, "revoked"))"#) }
     let code = String(#"
 import calcite.abi
-import calcite.{CALL_KIND_COMMAND, CALL_KIND_MESSAGE, CALL_KIND_PROVIDER, CALL_KIND_RELOAD, CALL_KIND_TASK, GlobalCtx, PROTOCOL_STATE_PLAY, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, STATUS_BAD_ARGUMENT, STATUS_DENIED}
+import calcite.{CALL_KIND_COMMAND, CALL_KIND_MESSAGE, CALL_KIND_PROVIDER, CALL_KIND_RELOAD, CALL_KIND_TASK, GlobalCtx, PROTOCOL_STATE_PLAY, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, STATUS_BAD_ARGUMENT, STATUS_DENIED, STATUS_MISSING_CAPABILITY, EVENT_PLUGIN_BROADCAST, PRIORITY_OBSERVE}
 import calcite.kit.{Text, command_spec, reply}
 import calcite.permissions.{PermissionLookup, registrations}
 import std.bytes
@@ -333,6 +388,8 @@ import std.bytes
 @export_c("calcite_v1_on_load")
 fn on_load(ctx: u64) -> i32 {
     var claim: u64 = 0
+    var subscription: u64 = 0
+    if abi.event_subscribe(ctx, EVENT_PLUGIN_BROADCAST, PRIORITY_OBSERVE, mut subscription) != STATUS_MISSING_CAPABILITY { return -11 }
     let c = GlobalCtx { token: ctx }
     _ = c.command_register(command_spec(["nodes"], [], -1, "", "global"))!
     if abi.permission_register(ctx, "ranks.blocked", 0) != 0 { return -3 }
@@ -622,9 +679,10 @@ fn build(scratch: String, dir: String, wasm: bool, id: String, code: String) {
     write_text(join(scratch.copy(), "calx.toml"), "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = '{sdk}' \}\n")!
     write_text(join(scratch.copy(), "{id}.calx"), code.copy())!
     let deps = if id == "events_only" { "[dependencies]\npolicy = \"*\"\nranks = \"*\"\n" } else if wasm and id == "policy" { "[dependencies]\nranks = \"*\"\n" } else { "" }
-    let command_caps = if id == "policy" { ", \"commands\", \"console\"" } else { ", \"commands\"" }
+    let command_caps = if id == "policy" { ", \"commands\", \"console\", \"broadcast_filter\"" } else { ", \"commands\"" }
     let caps = if id == "events_only" { String(#""events""#) } else { "\"providers\", \"modded_clients\", \"events\"{command_caps}" }
-    write_text(join(dir.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [{caps}]\n{deps}")!
+    let version = if id == "events_only" { "1.0" } else { "1.105" }
+    write_text(join(dir.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"{version}\"\ncapabilities = [{caps}]\n{deps}")!
     var args: List<String> = [String("build")]
     if wasm {
         args.push(String("--target"))
@@ -934,7 +992,7 @@ pub fn main() {
             build(join(scratch.copy(), "ranks"), plugins, wasm, "ranks", provider(wasm))
             build(join(scratch.copy(), "policy"), plugins, wasm, "policy", sdk_provider())
             build(join(scratch.copy(), "events_only"), plugins, wasm, "events_only", events_only())
-            write_text(join(plugins.copy(), "capabilities.toml"), String("[plugins.ranks]\ngrant = [\"providers\", \"modded_clients\"]\n[plugins.policy]\ngrant = [\"providers\", \"console\"]\n"))!
+            write_text(join(plugins.copy(), "capabilities.toml"), String("[plugins.ranks]\ngrant = [\"providers\", \"modded_clients\"]\n[plugins.policy]\ngrant = [\"providers\", \"console\", \"broadcast_filter\"]\n"))!
         }
         if let root = publish {
             copy_dir_all(plugins, join(root.copy(), kind.copy()))!

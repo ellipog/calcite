@@ -1695,3 +1695,19 @@ Um efeito ativo está prestes a agir. O cancelamento pula apenas esta ação. A 
 | `amplifier` | `i32` | não | O nível do efeito menos um. |
 | `flags` | `u32` | não | Some 1 para efeito ambiente, 2 para partículas e 4 para o ícone. |
 | `player` | [`handle:player`](README.md#handles) | não | Presente apenas quando a entidade afetada é um jogador. Opcional. |
+
+## plugin_broadcast
+
+Uma mensagem do sistema de um plugin está pronta na barreira. Requer `broadcast_filter`. O cancelamento impede o envio aos jogadores e ao console.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 107 | 1.105 | global | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `message` | `text` | sim | O componente de texto a enviar. |
+| `permission` | `str` | não | O nó de permissão original ou uma string vazia para todos. |
+| `players` | [`list:handle:player`](README.md#handles) | não | Jogadores online com permissão, na ordem em que entraram. Nenhum manipulador pode adicionar jogadores. |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | sim | Ignora esses jogadores. A nova lista substitui as exclusões anteriores. Identificadores desconhecidos ou repetidos não têm efeito. Opcional. |
+| `console` | `bool` | sim | Se o console recebe uma cópia. Começa como verdadeiro. |

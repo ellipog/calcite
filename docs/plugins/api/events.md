@@ -1695,3 +1695,19 @@ An active effect is about to act. Cancelling skips just this action. Its timer s
 | `amplifier` | `i32` | no | The effect level minus one. |
 | `flags` | `u32` | no | Add 1 for ambient, 2 for particles and 4 for the icon. |
 | `player` | [`handle:player`](README.md#handles) | no | Present when the affected entity is a player. Optional. |
+
+## plugin_broadcast
+
+A plugin's system message is ready at the barrier. Requires `broadcast_filter`. Cancelling stops delivery to players and the console.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 107 | 1.105 | global | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `message` | `text` | yes | The text component to send. |
+| `permission` | `str` | no | The original permission node, or an empty string for everyone. |
+| `players` | [`list:handle:player`](README.md#handles) | no | Eligible online players, in join order. No handler can add a player. |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | yes | Skip these players. Replacing the list replaces prior exclusions. Unknown and duplicate handles have no effect. Optional. |
+| `console` | `bool` | yes | Whether to send a copy to the console. Starts true. |

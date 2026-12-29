@@ -53,7 +53,7 @@ Resultat: [`layouts:PlayerInfo`](types.md#playerinfo). En post per inloggad spel
 
 ## server_broadcast
 
-Skickar ett systemmeddelande till varje inloggad spelare, eller varje spelare med en behörighet. Det sprids vid barriären, i samma tick.
+Skickar ett systemmeddelande till varje inloggad spelare, eller varje spelare med en behörighet. Det sprids vid barriären, i samma tick. Returnerar `denied` under `plugin_broadcast`, även i tjänster som en hanterare anropar.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

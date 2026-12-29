@@ -32,8 +32,8 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 104u
-#define CALCITE_V1_ABI_VERSION 0x10068u
+#define CALCITE_V1_ABI_MINOR 105u
+#define CALCITE_V1_ABI_VERSION 0x10069u
 #define CALCITE_V1_FN_COUNT 490u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
@@ -163,6 +163,7 @@ extern "C" {
 #define CALCITE_V1_CAP_WEB 32u
 #define CALCITE_V1_CAP_RESERVED_LOOT 33u
 #define CALCITE_V1_CAP_ORE_SETTINGS 34u
+#define CALCITE_V1_CAP_BROADCAST_FILTER 35u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
 #define CALCITE_V1_HANDLE_ENTITY 2u
@@ -830,6 +831,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_TELEPORT_RESULT 104u
 #define CALCITE_V1_EVENT_PHANTOM_SPAWN 105u
 #define CALCITE_V1_EVENT_ENTITY_EFFECT_TICK 106u
+#define CALCITE_V1_EVENT_PLUGIN_BROADCAST 107u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -2580,7 +2582,8 @@ CALCITE_V1_IMPORT("server_now_millis") int32_t calcite_v1_server_now_millis(uint
 /* The player directory as of the start of this tick, in a fixed order. (ID 12) */
 CALCITE_V1_IMPORT("server_players") int32_t calcite_v1_server_players(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 /* Sends a system message to every online player, or every one with a permission. It fans out at
- * the barrier, in the same tick. (ID 13)
+ * the barrier, in the same tick. Returns `denied` during `plugin_broadcast`, including in services
+ * called by a handler. (ID 13)
  */
 CALCITE_V1_IMPORT("server_broadcast") int32_t calcite_v1_server_broadcast(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, const uint8_t* permission_ptr, size_t permission_len);
 /* The protocol version this server speaks. (ID 14) */
@@ -2826,7 +2829,7 @@ CALCITE_V1_IMPORT("item_component") int32_t calcite_v1_item_component(uint64_t c
  * `block_break_committed`, `item_pickup_committed` and `world_restore_result`, `protect_mining`
  * for `player_break_check` below `observe`, `mine_as_player` for `player_mined` and
  * `player_break_result`, and `virtual` for `virtual_menu`. `player_teleport_result` also needs
- * `world_write`. (ID 74)
+ * `world_write`. `plugin_broadcast` requires `broadcast_filter`. (ID 74)
  */
 CALCITE_V1_IMPORT("event_subscribe") int32_t calcite_v1_event_subscribe(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t* out);
 /* Cancels or uncancels the current event. A cancelled event stays cancelled unless a later handler

@@ -7,7 +7,7 @@ description: Så fungerar plugin-API:et i Calcite, med anropskonvention, version
 
 Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
 
-Version 1.104, från [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Designen finns i [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Version 1.105, från [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Designen finns i [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når det genom värdtabellen som lämnas till `calcite_v1_bind`; WASM-pluginer importerar samma funktioner från modulen `calcite_v1`. Argument är bara vanliga C- och WASM-värden: heltal, flyttal, 64-bitarshandtag, en kontexttoken och par av pekare och längd in i pluginens eget minne.
 
@@ -195,6 +195,7 @@ Ett insticksprogram begär behörigheter i `plugin.toml`. Som standard får det 
 | `web` | 32 | nej | Skicka webbförfrågningar utifrån vidare till ett program på den här maskinen, som annars bara kunde nås härifrån. |
 | `reserved_loot` | 33 | nej | Reservera oöppnade kistor och tunnor efter vilken loot-tabell de använder. I strikt läge behöver även betrodda pluginer ett uttryckligt medgivande. |
 | `ore_settings` | 34 | nej | Ändra fyra malminställningar i `calcite.properties` för nästa start. Ägaren måste alltid ge uttryckligt tillstånd, även för betrodda insticksprogram med `require-trusted-plugins=false`. |
+| `broadcast_filter` | 35 | nej | Läs och filtrera systemmeddelanden som skickas med `server_broadcast`, inklusive behörighet och mottagare. Strikt läge kräver uttryckligt tillstånd även för betrodda tillägg. |
 
 ### Importer efter behörighet {#imports-by-capability}
 

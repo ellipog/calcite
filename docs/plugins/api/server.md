@@ -53,7 +53,7 @@ Result: [`layouts:PlayerInfo`](types.md#playerinfo). One record per online playe
 
 ## server_broadcast
 
-Sends a system message to every online player, or every one with a permission. It fans out at the barrier, in the same tick.
+Sends a system message to every online player, or every one with a permission. It fans out at the barrier, in the same tick. Returns `denied` during `plugin_broadcast`, including in services called by a handler.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

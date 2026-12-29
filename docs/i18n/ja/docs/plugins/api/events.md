@@ -1695,3 +1695,19 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `amplifier` | `i32` | いいえ | 効果のレベルから 1 を引いた値。 |
 | `flags` | `u32` | いいえ | 環境効果は 1、パーティクルは 2、アイコンは 4 を加算します。 |
 | `player` | [`handle:player`](README.md#handles) | いいえ | 対象がプレイヤーの場合にのみ存在します。 省略できます。 |
+
+## plugin_broadcast
+
+バリアでプラグインのシステムメッセージを配信する直前です。`broadcast_filter` が必要です。キャンセルするとプレイヤーにもコンソールにも届きません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 107 | 1.105 | global | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `message` | `text` | はい | 送信するテキストコンポーネントです。 |
+| `permission` | `str` | いいえ | 元の権限ノードです。空文字列は全員を表します。 |
+| `players` | [`list:handle:player`](README.md#handles) | いいえ | 権限を持つオンラインプレイヤーを参加順に並べた一覧です。ハンドラーは宛先を追加できません。 |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | はい | 配信から除外するプレイヤーです。新しいリストは以前の除外設定を置き換えます。無効なハンドルや重複は無視します。 省略できます。 |
+| `console` | `bool` | はい | コンソールにも送るかどうかです。初期値は true です。 |

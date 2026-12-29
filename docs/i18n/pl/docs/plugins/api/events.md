@@ -1695,3 +1695,19 @@ Aktywny efekt ma zaraz zadziałać. Anulowanie pomija tylko to działanie. Czas 
 | `amplifier` | `i32` | nie | Poziom efektu pomniejszony o jeden. |
 | `flags` | `u32` | nie | Dodaj 1 dla efektu otoczenia, 2 dla cząsteczek i 4 dla ikony. |
 | `player` | [`handle:player`](README.md#handles) | nie | Pole występuje tylko wtedy, gdy efekt działa na gracza. Opcjonalne. |
+
+## plugin_broadcast
+
+Wiadomość systemowa wtyczki czeka na wysłanie przy barierze. Wymaga `broadcast_filter`. Anulowanie zatrzymuje wysyłkę do graczy i konsoli.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 107 | 1.105 | global | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `message` | `text` | tak | Komponent tekstowy do wysłania. |
+| `permission` | `str` | nie | Pierwotny węzeł uprawnień lub pusty ciąg dla wszystkich. |
+| `players` | [`list:handle:player`](README.md#handles) | nie | Uprawnieni gracze online w kolejności dołączenia. Żadna procedura obsługi nie może dodać gracza. |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | tak | Pomiń tych graczy. Nowa lista zastępuje poprzednie wykluczenia. Nieznane lub powtórzone uchwyty nie mają wpływu. Opcjonalne. |
+| `console` | `bool` | tak | Czy konsola otrzyma kopię. Początkowo prawda. |

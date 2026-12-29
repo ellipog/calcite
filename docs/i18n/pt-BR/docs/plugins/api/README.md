@@ -7,7 +7,7 @@ description: Como funciona a API de plugins do Calcite, com a convenção de cha
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
-Versão 1.104, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). O projeto está em [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Versão 1.105, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). O projeto está em [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a tabela do host recebida em `calcite_v1_bind`; plugins WASM importam as mesmas funções do módulo `calcite_v1`. Os argumentos são valores simples de C e WASM: inteiros, valores de ponto flutuante, identificadores de 64 bits, um token de contexto e pares de ponteiro e comprimento na memória do próprio plugin.
 
@@ -195,6 +195,7 @@ O plugin pede capacidades em `plugin.toml`. Por padrão recebe as que o administ
 | `web` | 32 | não | Repassar solicitações web de fora a um programa desta máquina que antes só ela alcançava. |
 | `reserved_loot` | 33 | não | Reserva baús e barris que ainda não foram abertos de acordo com a tabela de saque. No modo estrito, até plugins confiáveis precisam de autorização explícita. |
 | `ore_settings` | 34 | não | Altera quatro configurações de minérios em `calcite.properties` para a próxima inicialização. O proprietário deve autorizar isso explicitamente, mesmo para plugins confiáveis com `require-trusted-plugins=false`. |
+| `broadcast_filter` | 35 | não | Lê e filtra as mensagens do sistema enviadas por `server_broadcast`, incluindo a permissão e os destinatários. O modo estrito exige uma concessão explícita até para plugins confiáveis. |
 
 ### Importações por capacidade {#imports-by-capability}
 

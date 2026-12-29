@@ -1695,3 +1695,19 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `amplifier` | `i32` | 否 | 效果等级减一。 |
 | `flags` | `u32` | 否 | 环境效果为 1，粒子为 2，图标为 4。把适用的值相加。 |
 | `player` | [`handle:player`](README.md#handles) | 否 | 仅在受影响的实体是玩家时提供。 可选。 |
+
+## plugin_broadcast
+
+插件的系统消息即将在屏障处发送。需要 `broadcast_filter`。取消后，玩家和控制台都不会收到消息。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 107 | 1.105 | global | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `message` | `text` | 是 | 要发送的文本组件。 |
+| `permission` | `str` | 否 | 原始权限节点，空字符串表示所有人。 |
+| `players` | [`list:handle:player`](README.md#handles) | 否 | 按加入顺序排列的有权接收消息的在线玩家。处理器不能添加玩家。 |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | 是 | 跳过这些玩家。新列表会替换此前的排除列表。未知或重复的句柄无效。 可选。 |
+| `console` | `bool` | 是 | 是否向控制台发送副本。初始值为 true。 |

@@ -202,6 +202,7 @@ export const STORE_DE: StoreDict = {
 		web: 'Stellt Webseiten eines Programms auf diesem Rechner unter der Adresse des Servers bereit',
 		live: 'Liest und verändert die Welt, ihre Entitäten und Spieler direkt aus dem eigenen Speicher heraus',
 		ore_settings: 'Ändert ab dem nächsten Start, wie der Server Erze verbirgt',
+		broadcast_filter: 'Liest und filtert Mitteilungen von Plugins und deren Empfänger',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

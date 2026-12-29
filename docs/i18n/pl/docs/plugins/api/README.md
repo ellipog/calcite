@@ -7,7 +7,7 @@ description: Zasady działania API wtyczek Calcite, w tym konwencja wywołań, w
 
 Wygenerowano za pomocą tools/gen_plugin_abi.calx na podstawie plugins/api/v1/calcite_v1.toml. Nie edytuj.
 
-Wersja 1.104 na podstawie [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Opis projektu znajduje się w [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Wersja 1.105 na podstawie [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Opis projektu znajduje się w [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 Stabilny, płaski interfejs ABI między Calcite a wtyczkami. Wtyczki natywne korzystają z niego przez tablicę funkcji hosta przekazaną do `calcite_v1_bind`. Wtyczki WASM importują te same funkcje z modułu `calcite_v1`. Argumentami są wyłącznie proste wartości języka C i WASM: liczby całkowite i zmiennoprzecinkowe, 64-bitowe uchwyty, token kontekstu oraz pary złożone ze wskaźnika do pamięci własnej wtyczki i długości danych.
 
@@ -195,6 +195,7 @@ Wtyczka żąda uprawnień w `plugin.toml`. Domyślnie otrzymuje te, których ope
 | `web` | 32 | nie | Wtyczka może przekazywać żądania WWW z zewnątrz do programu na tym komputerze, który wcześniej był dostępny tylko z niego. |
 | `reserved_loot` | 33 | nie | Wtyczka może rezerwować nieotwarte skrzynie i beczki według tabeli łupów. W trybie ścisłym nawet zaufana wtyczka musi otrzymać to uprawnienie wprost. |
 | `ore_settings` | 34 | nie | Zmienia cztery ustawienia rud w `calcite.properties` na następne uruchomienie. Właściciel musi wyraźnie nadać to uprawnienie nawet zaufanym wtyczkom przy `require-trusted-plugins=false`. |
+| `broadcast_filter` | 35 | nie | Odczytuje i filtruje wiadomości systemowe wysyłane przez `server_broadcast`, w tym uprawnienie i listę odbiorców. W trybie ścisłym nawet zaufane wtyczki wymagają jawnej zgody. |
 
 ### Importy według uprawnień {#imports-by-capability}
 
