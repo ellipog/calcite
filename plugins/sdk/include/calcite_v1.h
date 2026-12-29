@@ -2809,7 +2809,8 @@ typedef struct CalciteHostV1 {
     int32_t (*live_fluid_info)(void* host, uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
     int32_t (*server_plugins)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*plugin_services)(void* host, uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_489[1012];
+    int32_t (*item_potion)(void* host, uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_490[1011];
     int32_t (*command_add)(void* host, uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
     int32_t (*command_remove)(void* host, uint64_t ctx, uint64_t command);
     int32_t (*player_run_command)(void* host, uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -5404,6 +5405,10 @@ CALCITE_V1_IMPORT("server_plugins") int32_t calcite_v1_server_plugins(uint64_t c
  * over. `bad_argument` for a malformed ID, `not_found` if the plugin isn't enabled. (ID 488)
  */
 CALCITE_V1_IMPORT("plugin_services") int32_t calcite_v1_plugin_services(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
+/* Read a stack's potion contents, base effects before delivery and displayed color. This applies
+ * no effects. (ID 489)
+ */
+CALCITE_V1_IMPORT("item_potion") int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
 /* Registers a command, as `command_register` does, once the plugin has loaded. Players have it in
  * the commands they're sent next, by the next tick. If the call faults, it isn't registered. A
  * plugin can have 4096 commands. (ID 1501)

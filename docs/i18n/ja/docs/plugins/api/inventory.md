@@ -355,6 +355,24 @@ int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t
 
 結果: [`handle:registry_entry`](README.md#handles). 残るアイテムのレジストリエントリ。
 
+## item_potion
+
+スタックのポーションの内容、適用前の基本効果と表示色を読み取ります。効果は付与しません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 489 | 1.104 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `stack` | `bytes` | NBT 形式のスタック。 |
+
+結果: `bytes`. 保存された `contents`、リスト `base_effects`、32 ビット整数 `color` を含む NBT コンパウンド。各効果には `id` があります。`duration`（ティック単位、-1 は無期限）と `amplifier` がなければ 0、`ambient` がなければ false、`show_particles` がなければ true、`show_icon` がなければ `show_particles` と同じです。`amplifier` は符号なしとして読む 1 バイトで、0 から 255 です。コンポーネントがない場合やスタックが空の場合は 0 バイトです。
+
 ## item_parse
 
 コマンドと同じ書き方のアイテムを読み取ります。例: `minecraft:stick[max_stack_size=5]`。その後ろは読みません。

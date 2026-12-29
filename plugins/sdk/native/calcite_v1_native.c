@@ -3952,6 +3952,14 @@ int32_t calcite_v1_plugin_services(uint64_t ctx, const uint8_t* plugin_ptr, size
     return t->plugin_services(t->host, ctx, plugin_ptr, plugin_len, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 489u || (size_t)t->struct_size < offsetof(CalciteHostV1, item_potion) + sizeof(t->item_potion) || t->item_potion == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->item_potion(t->host, ctx, stack_ptr, stack_len, out_ptr, out_cap);
+}
+
 int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out) {
     const CalciteHostV1* t = calcite_v1_table;
     if (t == NULL || t->fn_count <= 1501u || (size_t)t->struct_size < offsetof(CalciteHostV1, command_add) + sizeof(t->command_add) || t->command_add == NULL) {

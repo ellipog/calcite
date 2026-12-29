@@ -295,6 +295,7 @@ import server.plugin_blocks.{block_items, block_look, break_naturally, hold_lid,
 import server.plugin_templates.{placing_tried, template_asked, template_tried}
 import server.plugin_worlds.{chunk_layer, chunk_part, start_height, world_part}
 import server.level.{ReadRow}
+import server.level.{FlatTickBatch}
 import server.link.{AUTH_PROVIDER_DISABLED, AdoptionStep, FileRead, InPass, Input, Link, LocateAnswer, LocateCame, LocateRequest, LocateStage, ReplayPlugin, Report, StreamOutcome, WorldOpen, WorldOpenOutcome, pack_publication}
 import server.play.{Dimension, asked_stem, DynamicDimensions, MobTypeSettings, WorldTuning}
 import server.world_opens.{OpenRequest, OpenedWorld, PinnedOpens, WorldOpens}
@@ -7859,15 +7860,7 @@ pub struct SpawnCheck {
 }
 
 fn spawning_status(level: Level, pos: ChunkPos, border: (f64, f64, f64, f64), keep_ticking: bool) -> (bool, bool) {
-    if not level.entities_tick(pos.x, pos.z) { return (false, false) }
-    let more = not keep_ticking or not level.in_entity_ticking_range(pos)
-    let (min_x, max_x, min_z, max_z) = border
-    let x0 = f64(pos.x * 16)
-    let x1 = f64(pos.x * 16 + 15)
-    let z0 = f64(pos.z * 16)
-    let z1 = f64(pos.z * 16 + 15)
-    let inside = x0 >= min_x and x0 < max_x and x1 >= min_x and x1 < max_x and z0 >= min_z and z0 < max_z and z1 >= min_z and z1 < max_z
-    return (inside, more)
+    return level.spawning_chunk_status(pos, border, keep_ticking)
 }
 
 /// Check the level's ticking sets and the border, keeping extra light even outside the
@@ -12710,6 +12703,8 @@ enum ScheduledPacket {
     MoveRot(f32, f32, u8)
     MoveStatus(u8)
     TickEnd
+    ChunkAck(f32)
+    PlayerInput(u8)
     Other(Box<Inbound>)
 }
 
@@ -12789,6 +12784,7 @@ impl ScheduledPacket {
         return match self {
             ScheduledPacket.MovePosRot(x, y, z, _, _, _) => c.placed(at, x, y, z),
             ScheduledPacket.TickEnd => c.tick_ended(),
+            ScheduledPacket.ChunkAck(_) => some(c.copy()),
             ScheduledPacket.Other(bx) => match bx.value {
                 Inbound.Play(PlayIn.MovePlayerPosRot(m)) => c.placed(at, m.x, m.y, m.z),
                 Inbound.Play(PlayIn.ClientTickEnd(_)) => c.tick_ended(),
@@ -12824,6 +12820,8 @@ impl ScheduledPacket {
             ScheduledPacket.MoveRot(_, _, _) => 0,
             ScheduledPacket.MoveStatus(_) => 0,
             ScheduledPacket.TickEnd => 1,
+            ScheduledPacket.ChunkAck(_) => 4,
+            ScheduledPacket.PlayerInput(_) => 4,
             ScheduledPacket.Other(bx) => match bx.value {
                 Inbound.Play(PlayIn.MovePlayerPos(_)) => 0,
                 Inbound.Play(PlayIn.MovePlayerPosRot(_)) => 0,
@@ -12841,7 +12839,7 @@ impl ScheduledPacket {
 
 @test
 fn compact_and_boxed_client_tick_end() {
-    let compact = try_decode_fast_scheduled(5, [5u8], 1, 2, 3, 4, 5)!
+    let compact = try_decode_fast_scheduled(5, [5u8], 1, 2, 3, 4, 5, 6, 7)!
     let boxed = ScheduledPacket.Other(Box(Inbound.Play(PlayIn.ClientTickEnd(ServerboundClientTickEnd {}))))
     assert(compact.ends_client_tick() and boxed.ends_client_tick())
     assert(not ScheduledPacket.MoveStatus(0u8).ends_client_tick())
@@ -12876,12 +12874,24 @@ fn read_be_u32(b: List<u8>, off: usize) -> u32 {
     return (u32(b[off]) << 24) | (u32(b[off + 1usize]) << 16) | (u32(b[off + 2usize]) << 8) | u32(b[off + 3usize])
 }
 
-fn try_decode_fast_scheduled(first: i32, body: List<u8>, id_move_pos: i32, id_move_pos_rot: i32, id_move_rot: i32, id_move_status: i32, id_tick_end: i32) -> ScheduledPacket? {
+fn try_decode_fast_scheduled(first: i32, body: List<u8>, id_move_pos: i32, id_move_pos_rot: i32, id_move_rot: i32, id_move_status: i32, id_tick_end: i32, id_chunk_ack: i32, id_player_input: i32) -> ScheduledPacket? {
     if first == id_tick_end {
         if body.len() == 1usize {
             return some(ScheduledPacket.TickEnd)
         }
         return none
+    }
+    if first == id_chunk_ack {
+        if body.len() != 5usize {
+            return none
+        }
+        return some(ScheduledPacket.ChunkAck(f32.from_bits(read_be_u32(body, 1usize))))
+    }
+    if first == id_player_input {
+        if body.len() != 2usize {
+            return none
+        }
+        return some(ScheduledPacket.PlayerInput(body[1usize]))
     }
     if first == id_move_pos {
         if body.len() != 26usize {
@@ -14003,7 +14013,7 @@ pub struct PlayerHot {
 // A sender's view can follow a camera, and spectators receive changes too. Use sender
 // centers here, separately from the positions mobs use for targeting.
 struct BroadcastViews {
-    by_x: List<(i32, usize)> = []
+    by_x: List<(i32, i32, usize)> = []
     reach: i32 = 0
 }
 
@@ -14012,17 +14022,24 @@ impl BroadcastViews {
         var views = BroadcastViews()
         if not all_hot or slots.len() <= 8 { return views }
         views.by_x.reserve(slots.len())
+        var min_z = i32.MAX
+        var max_z = i32.MIN
         for i in slots {
-            views.by_x.push((hot[i].sender_cx, i))
+            let cz = hot[i].sender_cz
+            if cz < min_z { min_z = cz }
+            if cz > max_z { max_z = cz }
+            views.by_x.push((hot[i].sender_cx, cz, i))
             views.reach = views.reach.max(hot[i].sender_view + 2)
         }
         views.by_x.sort_by_key(|pair| pair.0)
-        if views.by_x[views.by_x.len() - 1].0 - views.by_x[0].0 <= views.reach { views.by_x.clear() }
+        let x_span = views.by_x[views.by_x.len() - 1].0 - views.by_x[0].0
+        let z_span = max_z - min_z
+        if x_span <= views.reach and z_span <= views.reach { views.by_x.clear() }
         return views
     }
 
     // Leave the full list alone without an index. Only sends need connection order.
-    fn select(self, x: i32, slots: mut List<usize>, sending: bool = false) {
+    fn select(self, x: i32, z: i32, slots: mut List<usize>, sending: bool = false) {
         if self.by_x.is_empty() { return }
         slots.clear()
         var lo = 0usize
@@ -14031,11 +14048,16 @@ impl BroadcastViews {
             let mid = lo + ((hi - lo) >> 1)
             if self.by_x[mid].0 < x - self.reach { lo = mid + 1 } else { hi = mid }
         }
+        let z_lo = z - self.reach
+        let z_hi = z + self.reach
         while lo < self.by_x.len() and self.by_x[lo].0 <= x + self.reach {
-            slots.push(self.by_x[lo].1)
+            let ez = self.by_x[lo].1
+            if ez >= z_lo and ez <= z_hi {
+                slots.push(self.by_x[lo].2)
+            }
             lo += 1
         }
-        if sending { slots.sort() }
+        if sending and slots.len() > 1usize { slots.sort() }
     }
 }
 
@@ -15184,6 +15206,7 @@ pub struct Network {
     // odd ones its level was last told of; and whether what's kept here holds.
     waypoint_bounds_dim: List<DimBounds?> = List<DimBounds?>()
     waypoint_defaults_valid: bool = false
+    defer_player_sync: bool = false
     flat_plain_unit_state: u32 = u32.MAX
     flat_plain_unit_tag_gen: u64 = 0
     flat_plain_unit_ok: bool = false
@@ -15663,6 +15686,9 @@ pub struct Network {
     movement: MovementStates? = none
     cached_watery: List<i32>? = none
     fanout_buf: List<u8>? = some(List<u8>())
+    ent_order_buf: List<(i32, bool)>? = some(List<(i32, bool)>())
+    ent_pkt_buf: List<u8>? = some(List<u8>())
+    ent_out_buf: List<Sent>? = some(List<Sent>())
     // Dedicated bounded worker pool (up to 8 threads) for intra-tick parallel phases without
     // waking the 32-thread global pool or allocating 32 slab arenas.
     tick_pool: Pool? = none
@@ -19312,6 +19338,7 @@ impl Network {
                         _ = con.carried.kept.add(c.pack())
                     }
                 }
+                self.levels[d].set_ready_view(con.player.entity_id, cx, cz, view, con.carried.kept.len() > 0)
             }
             con.player.session = p.session.copy()
             con.player.chain = Chain.from_handed(p.chain.copy()) ?? Chain()
@@ -31529,6 +31556,7 @@ impl Network {
     fn track_players(mut self, d: usize) {
         let forced = self.world.settings.force_view_distance
         let sview = self.view_in(d)
+        var tp_has_players = false
         for slot in 0..self.connections.len() {
             if not self.playing(slot) {
                 continue
@@ -31539,6 +31567,9 @@ impl Network {
                 let h = self.player_hot[slot]
                 if h.valid and self.connections[slot] != none {
                     checked_hot = true
+                    if h.in_world and h.dim == d {
+                        tp_has_players = true
+                    }
                     if h.dim == d and not h.removed and not h.closing {
                         let center = ChunkPos.containing(h.x, h.z)
                         let asked = h.info_view
@@ -31552,6 +31583,9 @@ impl Network {
             if not checked_hot {
                 if let cx_cb_17269 = self.connections[slot] {
                     let c = cx_cb_17269.value else panic("empty conn")
+                    if in_world(c) and c.player.dim == d {
+                        tp_has_players = true
+                    }
                     if c.player.dim == d and not c.player.removed and not c.closing {
                         let center = ChunkPos.containing(c.player.x, c.player.z)
                         let asked = i32(c.information.view_distance)
@@ -31575,17 +31609,6 @@ impl Network {
                 self.sync_fast_send(slot, con)
             }
             self.connections[slot] = some(con_box)
-        }
-        var tp_has_players = false
-        for cx_cb_tp0 in self.connections {
-            if let cb = cx_cb_tp0 {
-                if let c = cb.value {
-                    if in_world(c) and c.player.dim == d {
-                        tp_has_players = true
-                        break
-                    }
-                }
-            }
         }
         var es_bx = self.take_entities_box(d)
         var slow_order = List<(i32, bool)>()
@@ -32117,8 +32140,20 @@ impl Network {
             }
         }
         var has_players = false
-        for cx_cb_hp in self.connections {
-            if let cb = cx_cb_hp {
+        let hp_n = self.connections.len()
+        let hp_hot = self.player_hot.len()
+        for si in 0..hp_n {
+            if si < hp_hot {
+                let ph = self.player_hot[si]
+                if ph.valid {
+                    if ph.in_world and ph.dim == d {
+                        has_players = true
+                        break
+                    }
+                    continue
+                }
+            }
+            if let cb = self.connections[si] {
                 if let c = cb.value {
                     if in_world(c) and c.player.dim == d {
                         has_players = true
@@ -32160,7 +32195,8 @@ impl Network {
         }
         let compact_online_ok = self.can_compact_falling_online(d)
         var es_opt: Box<LevelEntities?>? = some(self.take_entities_box(d))
-        var order = List<(i32, bool)>()
+        var order = self.ent_order_buf.take() ?? List<(i32, bool)>()
+        order.clear()
         var has_compact_to_send = false
         if let es_bx = mut es_opt {
             if let es = mut es_bx.value {
@@ -32219,18 +32255,20 @@ impl Network {
                 }
             }
         }
-        var fast_pkt_buf = List<u8>()
-        fast_pkt_buf.reserve(64usize)
+        var fast_pkt_buf = self.ent_pkt_buf.take() ?? List<u8>()
+        fast_pkt_buf.clear()
+        if fast_pkt_buf.capacity() < 64usize {
+            fast_pkt_buf.reserve(64usize)
+        }
         var fast_f_buf = self.fanout_buf.take() ?? List<u8>()
         self.ent_batch_wire.clear()
         self.ent_batch_recs.clear()
         var batch_b0 = 0u64
         var batch_b1 = 0u64
-        var last_cx: i32 = 0
-        var last_cz: i32 = 0
-        var last_ticking = false
-        var has_last_chunk = false
-        var out = List<Sent>()
+        var trk_keys: [i64; 64] = [i64.MIN; 64]
+        var trk_vals: [bool; 64] = [false; 64]
+        var out = self.ent_out_buf.take() ?? List<Sent>()
+        out.clear()
         for (id, player) in order {
             if player {
                 var fast_player: (usize, f64, f64, f64, f64, f64, f64, f32, f32, f32, bool, bool, i32?, f64, f64, f64)? = none
@@ -32291,14 +32329,14 @@ impl Network {
                         if let es = mut es_bx.value {
                             if let tr = mut es.trackers.find(id) {
                                 let (lx, _, lz) = tr.section
-                                let ticking = if has_last_chunk and lx == last_cx and lz == last_cz {
-                                    last_ticking
+                                let lk = ChunkPos { x: lx, z: lz }.pack()
+                                let lslot = usize.wrap((lx.wrapping_mul(31) ^ lz) & 63)
+                                let ticking = if trk_keys[lslot] == lk {
+                                    trk_vals[lslot]
                                 } else {
                                     let t = self.levels[d].entities_tracked(ChunkPos { x: lx, z: lz })
-                                    last_cx = lx
-                                    last_cz = lz
-                                    last_ticking = t
-                                    has_last_chunk = true
+                                    trk_keys[lslot] = lk
+                                    trk_vals[lslot] = t
                                     t
                                 }
                                 if not ridden and (tr.section_changed or ticking) {
@@ -32426,14 +32464,14 @@ impl Network {
                     if let tr = mut es.trackers.find(id) {
                         let (ox, _, oz) = tr.section
                         let tr_sec_changed = tr.section_changed
-                        let ticking = if has_last_chunk and ox == last_cx and oz == last_cz {
-                            last_ticking
+                        let ok_k = ChunkPos { x: ox, z: oz }.pack()
+                        let oslot = usize.wrap((ox.wrapping_mul(31) ^ oz) & 63)
+                        let ticking = if trk_keys[oslot] == ok_k {
+                            trk_vals[oslot]
                         } else {
                             let t = self.levels[d].entities_tracked(ChunkPos { x: ox, z: oz })
-                            last_cx = ox
-                            last_cz = oz
-                            last_ticking = t
-                            has_last_chunk = true
+                            trk_keys[oslot] = ok_k
+                            trk_vals[oslot] = t
                             t
                         }
                         let (id_idle, id_handled, _, pk, at) = es.list.track_non_player_send(id, mut tr, lf_opt, ticking, tr_sec_changed, has_players, mut out)
@@ -32547,6 +32585,12 @@ impl Network {
             }
         }
         self.fanout_buf = some(fast_f_buf)
+        order.clear()
+        self.ent_order_buf = some(order)
+        fast_pkt_buf.clear()
+        self.ent_pkt_buf = some(fast_pkt_buf)
+        out.clear()
+        self.ent_out_buf = some(out)
         if let lf = lf_opt.take() {
             self.living_facts = some(lf)
         }
@@ -33253,8 +33297,10 @@ impl Network {
             }
         }
         let d = con.player.dim
-        self.sync_player_hot(con.conn.slot(), con)
-        self.note_player_tracking(con)
+        if not self.defer_player_sync {
+            self.sync_player_hot(con.conn.slot(), con)
+            self.note_player_tracking(con)
+        }
         self.expand_waypoint_bounds(d, con)
         // The others' looks go by where they are, also where they look at nobody themselves.
         if d < self.entities.len() {
@@ -35309,7 +35355,7 @@ impl Network {
             if i < n_hot {
                 let ph = self.player_hot[i]
                 if ph.valid {
-                    if ph.phase_play and not ph.gone and not ph.closing and ph.dim == d {
+                    if ph.in_world and not ph.gone and not ph.closing and ph.dim == d {
                         any_players = true
                         hot_slots.push(i)
                         let r = ph.sender_view + 2
@@ -35357,7 +35403,7 @@ impl Network {
                 if all_hot and (pos.x < min_cx or pos.x > max_cx or pos.z < min_cz or pos.z > max_cz) {
                     continue
                 }
-                views.select(pos.x, mut players)
+                views.select(pos.x, pos.z, mut players)
                 for i in players {
                     if i < n_hot {
                         let ph = self.player_hot[i]
@@ -35395,7 +35441,7 @@ impl Network {
                 if all_hot and (pos.x < min_cx or pos.x > max_cx or pos.z < min_cz or pos.z > max_cz) {
                     continue
                 }
-                views.select(pos.x, mut players)
+                views.select(pos.x, pos.z, mut players)
                 for i in players {
                     if i < n_hot {
                         let ph = self.player_hot[i]
@@ -35426,8 +35472,24 @@ impl Network {
         var held_watched = OpenHashSet<i64>()
         if has_held and not hot_slots.is_empty() {
             for pos in self.levels[d].held_change_chunks() {
-                views.select(pos.x, mut players)
+                if all_hot and (pos.x < min_cx or pos.x > max_cx or pos.z < min_cz or pos.z > max_cz) {
+                    continue
+                }
+                views.select(pos.x, pos.z, mut players)
                 for i in players {
+                    if i < n_hot {
+                        let ph = self.player_hot[i]
+                        if ph.valid and ph.sender_all_sent {
+                            let dx2 = i64(max(0, (pos.x - ph.sender_cx).abs() - 2))
+                            let dz2 = i64(max(0, (pos.z - ph.sender_cz).abs() - 2))
+                            let v2 = i64(ph.sender_view) * i64(ph.sender_view)
+                            if dx2 * dx2 + dz2 * dz2 < v2 {
+                                held_watched.insert(pos.pack())
+                                break
+                            }
+                            continue
+                        }
+                    }
                     if let cx_cb = self.connections[i] {
                         if let c = cx_cb.value {
                             if self.chunk_tracked(c, pos) {
@@ -35460,20 +35522,28 @@ impl Network {
             changes_of[k].push(i)
         }
         for k in order {
-            views.select(forced_chunk(k).x, mut players, true)
-            if let idx = light_of.get(k) {
+            let light_idx = light_of.get(k)
+            let has_ch = changes_of.contains(k)
+            if light_idx == none and not has_ch {
+                continue
+            }
+            let fc = forced_chunk(k)
+            views.select(fc.x, fc.z, mut players, true)
+            if let idx = light_idx {
                 if let lc = light_slots[idx].take() {
                     self.broadcast_light_change(lc, players)
                 }
             }
-            if let at = changes_of.find(k) {
-                for i in at {
-                    self.broadcast_block_change(changes[i], players)
+            if has_ch {
+                if let at = changes_of.find(k) {
+                    for i in at {
+                        self.broadcast_block_change(changes[i], players)
+                    }
                 }
             }
         }
         for i in 0usize..held.len() {
-            views.select(held[i].chunk.x, mut players, true)
+            views.select(held[i].chunk.x, held[i].chunk.z, mut players, true)
             self.broadcast_block_change(held[i], players)
         }
         if self.levels[d].has_disguised() {
@@ -35602,13 +35672,34 @@ impl Network {
         let chunk = c.chunk
         let packet = encode_play(ClientboundLightUpdate { x: chunk.x, z: chunk.z, light: c.light })
         var fan = self.fanout_of(packet)
+        let n_hot = self.player_hot.len()
         for i in players {
-            if not self.playing(i) {
-                continue
+            var send = false
+            var checked = false
+            if i < n_hot {
+                let ph = self.player_hot[i]
+                if ph.valid and ph.sender_all_sent {
+                    checked = true
+                    if ph.in_world and not ph.gone {
+                        let dx2 = i64(max(0, (chunk.x - ph.sender_cx).abs() - 2))
+                        let dz2 = i64(max(0, (chunk.z - ph.sender_cz).abs() - 2))
+                        let v2 = i64(ph.sender_view) * i64(ph.sender_view)
+                        if dx2 * dx2 + dz2 * dz2 < v2 {
+                            let dx1 = i64(max(0, (chunk.x - ph.sender_cx).abs() - 1))
+                            let dz1 = i64(max(0, (chunk.z - ph.sender_cz).abs() - 1))
+                            send = dx1 * dx1 + dz1 * dz1 >= v2
+                        }
+                    }
+                }
             }
-            let send = match self.connections[i] {
-                some(cx_cb_20273) => { let other = cx_cb_20273.value else panic("empty conn"); self.on_tracked_border(other, chunk) },
-                none => false,
+            if not checked {
+                if not self.playing(i) {
+                    continue
+                }
+                send = match self.connections[i] {
+                    some(cx_cb_20273) => { let other = cx_cb_20273.value else panic("empty conn"); self.on_tracked_border(other, chunk) },
+                    none => false,
+                }
             }
             if send {
                 self.send_fanout_slot(i, mut fan, packet)
@@ -35629,13 +35720,30 @@ impl Network {
             entity_fans.push(self.fanout_of(ep))
             entity_packets.push(ep)
         }
+        let n_hot = self.player_hot.len()
         for i in players {
-            if not self.playing(i) {
-                continue
+            var send = false
+            var checked = false
+            if i < n_hot {
+                let ph = self.player_hot[i]
+                if ph.valid and ph.sender_all_sent {
+                    checked = true
+                    if ph.in_world and not ph.gone {
+                        let dx2 = i64(max(0, (c.chunk.x - ph.sender_cx).abs() - 2))
+                        let dz2 = i64(max(0, (c.chunk.z - ph.sender_cz).abs() - 2))
+                        let v2 = i64(ph.sender_view) * i64(ph.sender_view)
+                        send = dx2 * dx2 + dz2 * dz2 < v2
+                    }
+                }
             }
-            let send = match self.connections[i] {
-                some(cx_cb_20300) => { let other = cx_cb_20300.value else panic("empty conn"); self.chunk_tracked(other, c.chunk) },
-                none => false,
+            if not checked {
+                if not self.playing(i) {
+                    continue
+                }
+                send = match self.connections[i] {
+                    some(cx_cb_20300) => { let other = cx_cb_20300.value else panic("empty conn"); self.chunk_tracked(other, c.chunk) },
+                    none => false,
+                }
             }
             if send {
                 if self.mining_clock != 0 { self.presentation_source = CAUSE_EDIT }
@@ -36134,24 +36242,34 @@ impl Network {
                 var navigation: List<NavigationNotice>? = none
                 let has_rticks = ticks != none
                 let flat_uniform = not taping and self.levels[d].is_flat_uniform_blocks()
+                var flat_batch = if flat_uniform { self.levels[d].begin_flat_tick_batch(speed, shared_env, has_rticks, precipitation, shared_climate) } else { FlatTickBatch {} }
                 var number = 0usize
                 for pos in ticking.value {
                     number += 1usize
                     let c0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
                     let k = pos.pack()
-                    if flat_uniform and self.levels[d].try_fast_flat_chunk_tick(pos, k, speed, shared_env, has_rticks, mut block_random) {
+                    if flat_batch.active and self.levels[d].step_flat_chunk_tick(mut flat_batch, pos, k, speed, has_rticks, mut block_random) {
                         if self.profiler.active {
                             self.profiler.record_chunk_work_since(d, pos.x, pos.z, c0)
                         }
                         continue
                     }
+                    if flat_batch.seed_held {
+                        self.levels[d].flush_flat_tick_batch(mut flat_batch)
+                    }
                     if taping {
                         self.levels[d].set_random_site("tickChunk:{pos.x},{pos.z}")
                     }
                     self.tick_chunk_fast(d, pos, k, speed, precipitation, ticks, shared_env, shared_climate, mut block_random, mut navigation, number)
+                    if flat_batch.active {
+                        self.levels[d].reload_flat_tick_batch(mut flat_batch, speed, shared_env, has_rticks, precipitation, shared_climate)
+                    }
                     if self.profiler.active {
                         self.profiler.record_chunk_work_since(d, pos.x, pos.z, c0)
                     }
+                }
+                if flat_batch.seed_held {
+                    self.levels[d].flush_flat_tick_batch(mut flat_batch)
                 }
                 self.finish_chunk_navigation(d, mut navigation)
             }
@@ -38621,6 +38739,10 @@ impl Network {
                 }
             }
         }
+        let unspec_sorted = unspectating.len() >= 16usize
+        if unspec_sorted {
+            unspectating.sort_by(|a, b| a.0.total_cmp(b.0))
+        }
         let id = self.world.dims[d].id.to_string()
         return TickPlace {
             darken: self.world.dims[d].sky_darken,
@@ -38631,6 +38753,7 @@ impl Network {
             players: standing,
             player_boxes: unspectating_boxes,
             unspectating: unspectating,
+            unspectating_sorted: unspec_sorted,
             arrows: arrows,
             touchers: touchers,
             blockers: blockers,
@@ -41086,6 +41209,8 @@ impl Network {
                 let id_move_rot = ServerboundMovePlayerRot.id(State.Play)
                 let id_move_status = ServerboundMovePlayerStatusOnly.id(State.Play)
                 let id_tick_end = ServerboundClientTickEnd.id(State.Play)
+                let id_chunk_ack = ServerboundChunkBatchReceived.id(State.Play)
+                let id_player_input = ServerboundPlayerInput.id(State.Play)
                 var fast_done = false
                 var fallback_body: List<u8>? = none
                 var fallback_err: String? = none
@@ -41104,10 +41229,10 @@ impl Network {
                                     match con.codec.next() {
                                         ok(some(body)) => {
                                             let first = if body.len() > 0 and body[0] < 128u8 { i32(body[0]) } else { -1 }
-                                            if first == id_move_pos_rot or first == id_move_pos or first == id_move_rot or first == id_move_status or first == id_tick_end {
+                                            if first == id_move_pos_rot or first == id_move_pos or first == id_move_rot or first == id_move_status or first == id_tick_end or first == id_chunk_ack or first == id_player_input {
                                                 let size = body.len()
                                                 con.last_received = (State.Play, first)
-                                                if let fast_pkt = try_decode_fast_scheduled(first, body, id_move_pos, id_move_pos_rot, id_move_rot, id_move_status, id_tick_end) {
+                                                if let fast_pkt = try_decode_fast_scheduled(first, body, id_move_pos, id_move_pos_rot, id_move_rot, id_move_status, id_tick_end, id_chunk_ack, id_player_input) {
                                                     con.received += 1
                                                     self.scheduled.push_last(Scheduled { conn: Conn.from_id(con.conn.id()), packet: fast_pkt, received_tick: self.ticks, wire_bytes: size })
                                                 } else {
@@ -41293,7 +41418,7 @@ impl Network {
                                             if first == id_move_pos_rot or first == id_move_pos or first == id_move_rot or first == id_move_status or first == id_tick_end or first == id_chunk_ack or first == id_player_input {
                                                 let size = body.len()
                                                 con.last_received = (State.Play, first)
-                                                if let fast_pkt = try_decode_fast_scheduled(first, body, id_move_pos, id_move_pos_rot, id_move_rot, id_move_status, id_tick_end) {
+                                                if let fast_pkt = try_decode_fast_scheduled(first, body, id_move_pos, id_move_pos_rot, id_move_rot, id_move_status, id_tick_end, id_chunk_ack, id_player_input) {
                                                     con.received += 1
                                                     self.scheduled.push_last(Scheduled { conn: Conn.from_id(con.conn.id()), packet: fast_pkt, received_tick: self.ticks, wire_bytes: size })
                                                 } else {
@@ -77009,6 +77134,9 @@ impl Network {
             }
             con.player.sender.ready_again(ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) })
         }
+        if con.carried.kept.len() == 0 {
+            self.levels[con.player.dim].set_ready_view(con.player.entity_id, con.player.center_x, con.player.center_z, con.player.view, false)
+        }
     }
 
     // Puts the player at a place, their motion none (D420), which the client is to accept before
@@ -77112,6 +77240,7 @@ impl Network {
         con.player.center_x = center.x
         con.player.center_z = center.z
         con.player.view = view
+        self.levels[con.player.dim].set_ready_view(con.player.entity_id, center.x, center.z, view, con.carried.kept.len() > 0)
         self.expand_waypoint_bounds(con.player.dim, con)
         if con.player.dim < self.entities.len() {
             if let cx_eb_39402 = mut self.entities[con.player.dim] {
@@ -123006,6 +123135,12 @@ impl Network {
             if c.player.dim != d or not in_world(c) or c.player.removed or c.player.mode == GameType.Spectator { continue }
             self.levels[d].place.unspectating.push((c.player.x, c.player.y, c.player.z))
         }
+        if self.levels[d].place.unspectating.len() >= 16usize {
+            self.levels[d].place.unspectating.sort_by(|a, b| a.0.total_cmp(b.0))
+            self.levels[d].place.unspectating_sorted = true
+        } else {
+            self.levels[d].place.unspectating_sorted = false
+        }
     }
 
     // `spawnFire` of the lightning bolt `id` in the level `d`, `more` fires about it (CAL-326):
@@ -143516,7 +143651,20 @@ impl Network {
     // Whether any player in `waiters` (collected once per `send_chunks` batch from other
     // in-world connections in the same dimension with unsent chunks) is still waiting for `pos`.
     fn wanted_by(self, waiters: List<usize>, pos: ChunkPos) -> bool {
+        let hot_len = self.player_hot.len()
         for i in waiters {
+            if i < hot_len {
+                let h = self.player_hot[i]
+                if h.valid {
+                    if h.sender_all_sent {
+                        continue
+                    }
+                    let reach = h.sender_view + 2
+                    if (pos.x - h.sender_cx).abs() > reach or (pos.z - h.sender_cz).abs() > reach {
+                        continue
+                    }
+                }
+            }
             if let cx_cb_90907 = self.connections[i] {
                 let other = cx_cb_90907.value else panic("empty conn")
                 if other.player.sender.waiting(pos) {
@@ -153691,6 +153839,27 @@ impl Network {
                             continue
                         }
                     },
+                    ScheduledPacket.ChunkAck(desired) => {
+                        var handled = false
+                        if let cx_cb_99603 = mut self.connections[slot] {
+                            if let con = mut cx_cb_99603.value {
+                                if not con.held and con.phase == Phase.Play and not con.carried.reconfiguring {
+                                    con.player.sender.batch_received(desired)
+                                    handled = true
+                                }
+                            }
+                        }
+                        if handled {
+                            if self.world.settings.rig_gate {
+                                self.flush()
+                            }
+                            if let at = packet_start {
+                                packet_count[packet_type] += 1
+                                packet_work[packet_type] += unsafe { Instant.now() }.nanos_since(at)
+                            }
+                            continue
+                        }
+                    },
                     ScheduledPacket.Other(bx) => {
                         if let Inbound.Play(p) = bx.value {
                             var handled = false
@@ -153759,6 +153928,7 @@ impl Network {
                     let wp_sender_gen = con.player.sender.gen
                     let keeps_player_sync = is_move_packet or match s.packet {
                         ScheduledPacket.TickEnd => not tell_tick_end,
+                        ScheduledPacket.PlayerInput(_) => true,
                         ScheduledPacket.Other(bx) => match bx.value {
                             Inbound.Play(PlayIn.ClientTickEnd(_)) => not tell_tick_end,
                             Inbound.Play(PlayIn.KeepAlive(_)) => true,
@@ -153781,6 +153951,8 @@ impl Network {
                     self.playing_slot = some(slot)
                     self.out_conns.push(conn_address(con))
                     let resuming = con.registry_configuring
+                    // A plugin that hears of the packet can move other players too, who are noted at once then.
+                    self.defer_player_sync = keeps_player_sync and self.driver.value == none
                     open = match s.packet {
                         ScheduledPacket.MovePos(x, y, z, flags) => {
                             is_play = true
@@ -153802,6 +153974,14 @@ impl Network {
                             is_play = true
                             self.client_play_packet(mut con, PlayIn.ClientTickEnd(ServerboundClientTickEnd {}), now)
                         },
+                        ScheduledPacket.ChunkAck(desired) => {
+                            is_play = true
+                            self.client_play_packet(mut con, PlayIn.ChunkBatchReceived(ServerboundChunkBatchReceived { desired_chunks_per_tick: desired }), now)
+                        },
+                        ScheduledPacket.PlayerInput(flags) => {
+                            is_play = true
+                            self.client_play_packet(mut con, PlayIn.PlayerInput(ServerboundPlayerInput { flags: flags }), now)
+                        },
                         ScheduledPacket.Other(bx) => match bx.value {
                             Inbound.Configuration(p) => self.configuration_packet(mut con, p, now),
                             Inbound.About(c) => {
@@ -153814,6 +153994,7 @@ impl Network {
                             },
                         },
                     }
+                    self.defer_player_sync = false
                     self.playing_slot = none
                     self.make_drops_for(mut con)
                     self.packet_callbacks(mut con)
@@ -153830,15 +154011,18 @@ impl Network {
                         if not open {
                             self.close(mut con)
                         }
-                        keep_see_sync = keeps_player_sync and open and not con.closing and not con.gone and con.player.dim == wp_dim and con.player.mode == wp_mode and con.player.view == wp_view and (con.player.camera == none) == wp_cam_none and not self.has_pending_cleanup()
+                        keep_see_sync = keeps_player_sync and open and not con.closing and not con.gone and not con.player.removed and con.player.dim == wp_dim and con.player.mode == wp_mode and con.player.view == wp_view and (con.player.camera == none) == wp_cam_none and not self.has_pending_cleanup()
                         keep_wp_cache = keep_see_sync and con.player.attributes.version() == wp_attr_ver and Network.past_quick_ways(con) == wp_past
                         if keep_wp_cache and con.player.sender.gen != wp_sender_gen {
                             self.expand_waypoint_bounds(wp_dim, con)
                         }
-                        if keep_see_sync and (is_move_packet or con.player.sender.gen != wp_sender_gen) {
+                        if (keep_see_sync and (is_move_packet or con.player.sender.gen != wp_sender_gen)) or (keeps_player_sync and not keep_see_sync and open and not con.closing and not con.gone) {
                             self.note_player_tracking(con)
                         }
                     } else {
+                        if keeps_player_sync and open and not con.closing and not con.gone {
+                            self.note_player_tracking(con)
+                        }
                         finish_held_decode = true
                     }
                 }
@@ -195718,13 +195902,17 @@ impl Network {
             con.player.section_y = height
             con.player.section_z = chunk.z
             self.track(mut con, false)
-            self.note_player_tracking(con)
+            if not self.defer_player_sync {
+                self.note_player_tracking(con)
+            }
             self.waypoints_seek(mut con)
             return
         }
         // The chunks that came to be ready again are taken, as `track` took them here before.
         self.take_ready(mut con)
-        self.note_player_tracking(con)
+        if not self.defer_player_sync {
+            self.note_player_tracking(con)
+        }
         if not waypoints_already_updated {
             self.waypoints_seek(mut con)
         }
@@ -198566,25 +198754,57 @@ impl Network {
         }
         let fast_len = self.fast_send.len()
         if self.rider_pending.is_empty() and not self.sending.contain_test {
+            var all_known = true
             var all_fast = true
-            var fast_order = List<(u64, usize)>()
+            var seen: [u64; 4] = [0u64; 4]
+            var fast_order = List<(u64, usize, bool)>()
             fast_order.reserve(self.to_flush.len())
             for c in self.to_flush {
                 let s = c.slot()
-                if s < fast_len and self.fast_send[s].fast_only and self.fast_send[s].conn == some(c) {
-                    if self.fast_send[s].listed {
-                        self.fast_send[s].listed = false
-                        fast_order.push((self.fast_send[s].joined, s))
+                if s < 256usize and s < fast_len and self.fast_send[s].conn == some(c) and self.fast_send[s].joined != u64.MAX {
+                    let word = s >> 6usize
+                    let bit = 1u64 << u64(s & 63usize)
+                    if (seen[word] & bit) == 0u64 {
+                        seen[word] = seen[word] | bit
+                        let is_fast = self.fast_send[s].fast_only
+                        if not is_fast {
+                            all_fast = false
+                            fast_order.push((self.fast_send[s].joined, s, false))
+                        } else if self.fast_send[s].listed {
+                            fast_order.push((self.fast_send[s].joined, s, true))
+                        }
                     }
                 } else {
-                    all_fast = false
+                    all_known = false
                     break
                 }
             }
-            if all_fast {
-                fast_order.sort()
-                for (_, s) in fast_order {
-                    if let fc = self.fast_send[s].conn {
+            if all_known {
+                fast_order.sort_by(|a, b| if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) })
+                if all_fast {
+                    for (_, s, _) in fast_order {
+                        self.fast_send[s].listed = false
+                        if let fc = self.fast_send[s].conn {
+                            if not self.fast_send[s].raw_buf.is_empty() {
+                                self.sending.write_fast_raw(fc, mut self.fast_send[s].raw_buf, self.fast_send[s].gated, self.link)
+                                if self.fast_send[s].raw_buf.capacity() > 131072usize {
+                                    self.fast_send[s].raw_buf = List<u8>()
+                                } else {
+                                    self.fast_send[s].raw_buf.clear()
+                                }
+                            }
+                        }
+                    }
+                    self.to_flush.clear()
+                    self.keep_compressed()
+                    return
+                }
+                self.to_flush.clear()
+                var problems = List<String>()
+                for (_, s, _) in fast_order {
+                    let fc = self.fast_send[s].conn else continue
+                    if self.fast_send[s].fast_only {
+                        self.fast_send[s].listed = false
                         if not self.fast_send[s].raw_buf.is_empty() {
                             self.sending.write_fast_raw(fc, mut self.fast_send[s].raw_buf, self.fast_send[s].gated, self.link)
                             if self.fast_send[s].raw_buf.capacity() > 131072usize {
@@ -198593,14 +198813,41 @@ impl Network {
                                 self.fast_send[s].raw_buf.clear()
                             }
                         }
+                        continue
+                    }
+                    if not self.owns(fc) {
+                        continue
+                    }
+                    self.drain_fast_send_slot_keep_play(s)
+                    problems.clear()
+                    var panicked = false
+                    var do_resync = false
+                    var was_listed = false
+                    if let cx_cb_137243 = mut self.connections[s] {
+                        if let con = mut cx_cb_137243.value {
+                            if con.listed {
+                                was_listed = true
+                                con.listed = false
+                                self.sending.dispatch(fc, mut con.out, mut problems, self.link)
+                                panicked = con.out.panicked != none
+                                do_resync = not panicked and problems.is_empty()
+                            }
+                        }
+                    }
+                    if not was_listed {
+                        if s < self.fast_send.len() {
+                            self.fast_send[s].listed = false
+                        }
+                    } else if do_resync {
+                        self.sync_fast_send_slot(s)
+                    } else if panicked or not problems.is_empty() {
+                        var con = self.take_conn(s) else continue
+                        self.failed(mut con, problems.copy())
+                        self.put_conn(s, con)
                     }
                 }
-                self.to_flush.clear()
                 self.keep_compressed()
                 return
-            }
-            for (_, s) in fast_order {
-                self.fast_send[s].listed = true
             }
         }
         var by_slot = OpenHashMap<usize, Conn>()
@@ -214123,14 +214370,14 @@ fn broadcast_views_keep_the_order_and_the_edges() {
     var edges = 0
     var fewer = 0
     for x in -110..111 {
-        var picked = slots.copy()
-        views.select(x, mut picked, true)
-        for k in 1..picked.len() { assert(picked[k - 1] < picked[k], "chunk {x} is sent to {picked}") }
-        if picked.len() < slots.len() { fewer += 1 }
-        for i in slots {
-            let cell = server.connections[i] else panic("no connection")
-            let c = cell.value else panic("no connection")
-            for z in [0, 5, 12] {
+        for z in [0, 5, 12] {
+            var picked = slots.copy()
+            views.select(x, z, mut picked, true)
+            for k in 1..picked.len() { assert(picked[k - 1] < picked[k], "chunk {x},{z} is sent to {picked}") }
+            if picked.len() < slots.len() { fewer += 1 }
+            for i in slots {
+                let cell = server.connections[i] else panic("no connection")
+                let c = cell.value else panic("no connection")
                 let pos = ChunkPos { x: x, z: z }
                 let edge = server.on_tracked_border(c, pos)
                 if edge { edges += 1 }
