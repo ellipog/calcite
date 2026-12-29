@@ -102,6 +102,25 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
+## Velg dyrevarianter {#choosing-animal-variants}
+
+Når programtillegget er lastet, gir `ctx.synced_entry_name("cat_variant", "black")` svaret `minecraft:black` hvis oppføringen er aktiv. Oppslaget bruker det synkroniserte registeret som er bundet til kallet. En fil på disken er ikke nok til å aktivere en oppføring. Et ukjent navn eller et register utenfor denne gruppen gir `not_found`.
+
+Bruk `calcite.variants` i en region eller med `whole_world` for å velge [registrerte varianter](live-instance.md#animal-variants) for en eksisterende katt, høne, ku, frosk, gris, ulv eller zombienautilus. `AnimalVariants.read` leser alle NBT-dataene til enheten. `VariantEdit` sjekker verdiene du gir for `skin` og `sound` mot arten før den legger én endring i kø med `world_write`. Frosker og zombienautiluser kan bare få endret utseendet.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.variants.{Animal, AnimalVariants, VariantEdit}
+
+pub fn black_cat(ctx: RegionCtx, cat: Entity) ! AbiError {
+    let current = try AnimalVariants.read(ctx, cat)
+    if current.animal != Animal.Cat or current.skin == "minecraft:black" { return }
+    try (VariantEdit { skin: some(String("black")) }).apply(ctx, cat)
+}
+```
+
+Felt du utelater, beholder verdien. Et vellykket kall legger endringen i kø. Les dyret på nytt i et senere tilbakekall for å bekrefte resultatet. Et dyr du har spawnet tidligere i samme kall, kan ikke leses eller endres ennå og gir `stale_handle`. Oppgi heller `variant` i NBT-en til `entity_spawn`.
+
 ## Spillhendelser {#game-events}
 
 Bruk `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` i et hvilket som helst virkefelt for å få håndtaket til et skritt. Send det til `ctx.game_event_info` for å lese rekkevidden (`range`) på 16 blokker og frekvensen (`frequency`) på 1. Dette krever ingen ekstra rettigheter. En live-plugin kan sende hendelsen med `live_game_event`.

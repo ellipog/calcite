@@ -102,6 +102,25 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
+## Wybór wariantów zwierząt {#choosing-animal-variants}
+
+Po załadowaniu wtyczki `ctx.synced_entry_name("cat_variant", "black")` zwraca `minecraft:black`, jeśli wpis jest aktywny. Wyszukiwanie korzysta z synchronizowanego rejestru powiązanego z wywołaniem. Sam plik na dysku nie aktywuje wpisu. Nieznana nazwa lub rejestr spoza tej grupy daje `not_found`.
+
+Użyj `calcite.variants` w regionie lub z `whole_world`, aby wybrać [zarejestrowane warianty](live-instance.md#animal-variants) dla istniejącego kota, kury, krowy, żaby, świni, wilka lub łodzika zombie. `AnimalVariants.read` odczytuje całe NBT bytu. `VariantEdit` sprawdza podane wartości `skin` i `sound` dla danego gatunku przed dodaniem jednej zmiany do kolejki z użyciem `world_write`. Żabom i łodzikom zombie można zmienić tylko wygląd.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.variants.{Animal, AnimalVariants, VariantEdit}
+
+pub fn black_cat(ctx: RegionCtx, cat: Entity) ! AbiError {
+    let current = try AnimalVariants.read(ctx, cat)
+    if current.animal != Animal.Cat or current.skin == "minecraft:black" { return }
+    try (VariantEdit { skin: some(String("black")) }).apply(ctx, cat)
+}
+```
+
+Pominięte pola zachowują wartości. Udane wywołanie oznacza, że zmiana trafiła do kolejki. Aby potwierdzić wynik, odczytaj zwierzę ponownie w późniejszym wywołaniu zwrotnym. Zwierzęcia przywołanego wcześniej w tym samym wywołaniu nie można jeszcze odczytać ani zmienić, co daje `stale_handle`. Podaj wtedy `variant` w NBT dla `entity_spawn`.
+
 ## Zdarzenia gry {#game-events}
 
 W dowolnym zakresie wywołaj `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")`, aby uzyskać uchwyt zdarzenia kroku. Przekaż go do `ctx.game_event_info`, aby odczytać zasięg (`range`) 16 bloków i częstotliwość (`frequency`) 1. Odczyt nie wymaga dodatkowych uprawnień. Wtyczka z instancją live może wysłać zdarzenie przez `live_game_event`.

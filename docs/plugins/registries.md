@@ -102,6 +102,25 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
+## Choosing animal variants
+
+After plugin load, `ctx.synced_entry_name("cat_variant", "black")` returns `minecraft:black` if the entry is active. The lookup uses the synchronized registry bound to the call. A file on disk alone doesn't make an entry active. A missing name or a registry outside this set gives `not_found`.
+
+Use `calcite.variants` in a region or with `whole_world` to select [registered variants](live-instance.md#animal-variants) on an existing cat, chicken, cow, frog, pig, wolf or zombie nautilus. `AnimalVariants.read` reads the full entity NBT. `VariantEdit` checks each supplied `skin` and `sound` against the species before queuing one `world_write` merge. Frogs and zombie nautiluses take only a skin.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.variants.{Animal, AnimalVariants, VariantEdit}
+
+pub fn black_cat(ctx: RegionCtx, cat: Entity) ! AbiError {
+    let current = try AnimalVariants.read(ctx, cat)
+    if current.animal != Animal.Cat or current.skin == "minecraft:black" { return }
+    try (VariantEdit { skin: some(String("black")) }).apply(ctx, cat)
+}
+```
+
+An omitted field keeps its value. A successful call means the change was queued. Read the animal in a later callback to confirm the result. An animal you spawned earlier in the same call can't be read or edited yet and gives `stale_handle`. Give `entity_spawn` its `variant` in the NBT instead.
+
 ## Game events
 
 In any scope, use `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` to get a step's handle. Pass it to `ctx.game_event_info` to read its `range` of 16 blocks and its `frequency` of 1. Reading these values needs no extra capability. To send the event, a live plugin can call `live_game_event`.

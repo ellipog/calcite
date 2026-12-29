@@ -102,6 +102,25 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
+## 動物のバリエーションを選ぶ {#choosing-animal-variants}
+
+プラグインの読み込み後、エントリが有効なら `ctx.synced_entry_name("cat_variant", "black")` は `minecraft:black` を返します。検索には呼び出しに紐付いた同期対象のレジストリを使います。ディスクにファイルがあるだけではエントリは有効になりません。名前が見つからない場合や、対象外のレジストリを指定した場合は `not_found` になります。
+
+リージョン内または `whole_world` で `calcite.variants` を使うと、既存のネコ、ニワトリ、ウシ、カエル、ブタ、オオカミ、ゾンビオウムガイに[登録済みのバリエーション](live-instance.md#animal-variants)を選択できます。`AnimalVariants.read` はエンティティの NBT 全体を読み取ります。`VariantEdit` は指定された `skin` と `sound` がその種に使えるかを確認してから、`world_write` で 1 件の変更をキューに入れます。カエルとゾンビオウムガイに指定できるのは見た目だけです。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.variants.{Animal, AnimalVariants, VariantEdit}
+
+pub fn black_cat(ctx: RegionCtx, cat: Entity) ! AbiError {
+    let current = try AnimalVariants.read(ctx, cat)
+    if current.animal != Animal.Cat or current.skin == "minecraft:black" { return }
+    try (VariantEdit { skin: some(String("black")) }).apply(ctx, cat)
+}
+```
+
+省略したフィールドは元の値を保ちます。呼び出しが成功した時点では、変更はキューに入った段階です。後のコールバックで動物を再び読み取り、結果を確認してください。同じ呼び出しの中でスポーンさせた動物は、まだ読み取りも変更もできず、`stale_handle` になります。その場合は `entity_spawn` の NBT で `variant` を指定してください。
+
 ## ゲームイベント {#game-events}
 
 どのスコープでも `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` で足音のハンドルを取得できます。これを `ctx.game_event_info` に渡すと、範囲（`range`）は 16 ブロック、周波数（`frequency`）は 1 と分かります。読み取りに追加の権限は不要です。ライブプラグインは `live_game_event` でイベントを送信できます。

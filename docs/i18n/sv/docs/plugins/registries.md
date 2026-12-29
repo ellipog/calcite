@@ -102,6 +102,25 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
+## Välja djurvarianter {#choosing-animal-variants}
+
+När insticksmodulen har lästs in ger `ctx.synced_entry_name("cat_variant", "black")` svaret `minecraft:black` om posten är aktiv. Uppslaget använder det synkroniserade register som är bundet till anropet. Det räcker inte att filen finns på disken. Ett okänt namn eller ett register utanför den här gruppen ger `not_found`.
+
+Använd `calcite.variants` i en region eller med `whole_world` för att välja [registrerade varianter](live-instance.md#animal-variants) för en befintlig katt, höna, ko, groda, gris, varg eller zombienautilus. `AnimalVariants.read` läser entitetens alla NBT-data. `VariantEdit` kontrollerar de angivna värdena för `skin` och `sound` mot arten innan en enda ändring köas med `world_write`. Grodor och zombienautilusar kan bara få ändrat utseende.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.variants.{Animal, AnimalVariants, VariantEdit}
+
+pub fn black_cat(ctx: RegionCtx, cat: Entity) ! AbiError {
+    let current = try AnimalVariants.read(ctx, cat)
+    if current.animal != Animal.Cat or current.skin == "minecraft:black" { return }
+    try (VariantEdit { skin: some(String("black")) }).apply(ctx, cat)
+}
+```
+
+Utelämnade fält behåller sina värden. Ett lyckat anrop innebär att ändringen står i kö. Läs djuret igen i ett senare återanrop för att bekräfta resultatet. Ett djur som du har spawnat tidigare i samma anrop kan ännu inte läsas eller ändras och ger `stale_handle`. Ange i stället `variant` i NBT:n till `entity_spawn`.
+
 ## Spelhändelser {#game-events}
 
 Använd `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` i valfritt anropssammanhang för att hämta handtaget för ett steg. Skicka det till `ctx.game_event_info` för att läsa räckvidden (`range`) på 16 block och frekvensen (`frequency`) på 1. Det kräver ingen extra behörighet. Ett insticksprogram med en live-instans kan skicka händelsen med `live_game_event`.
