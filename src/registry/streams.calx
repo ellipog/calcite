@@ -193,20 +193,30 @@ const MOST_NESTED: usize = 64
 // it's sent again as a part where it has an ID and a name too.
 // The member the last filled slot of a container off the network is marked with, the slots it
 // came with, which its codec doesn't read.
-fn slots_key() -> String {
-    return String("calcite:slots")
+const SLOTS_KEY: str = "calcite:slots"
+const PARTIAL_KEY: str = "calcite:partial"
+
+fn partial_key() -> String {
+    return String(PARTIAL_KEY)
 }
 
-// A number's text, or nothing.
-fn json_number(v: Json) -> String {
-    return match v {
-        Json.Number(text) => text.copy(),
-        _ => String(),
+fn is_registry_stream(s: Stream, name: str) -> bool {
+    return match s {
+        Stream.Registry(reg) => reg == name,
+        _ => false,
     }
 }
 
-fn partial_key() -> String {
-    return String("calcite:partial")
+fn is_removal_of(key: String, name: String) -> bool {
+    if key.len() != name.len() + 1 or key.byte_at(0) != 33u8 {
+        return false
+    }
+    for i in 0..name.len() {
+        if key.byte_at(i + 1) != name.byte_at(i) {
+            return false
+        }
+    }
+    return true
 }
 
 fn field(name: str, of: usize) -> StreamField {
@@ -896,8 +906,20 @@ impl Streams {
             Stream.Bool => w.bool((value.byte_value() ?? 0) != 0),
             Stream.UnsignedByte => w.varint(unsigned(value)),
             Stream.Amplifier => w.varint(unsigned(value)),
-            Stream.Utf(max) => w.string(text_of(value), max),
-            Stream.Id => w.string(text_of(value), 32767),
+            Stream.Utf(max) => {
+                if let Tag.Str(s) = value {
+                    w.string(s, max)
+                } else {
+                    w.string(String(), max)
+                }
+            },
+            Stream.Id => {
+                if let Tag.Str(s) = value {
+                    w.string(s, 32767)
+                } else {
+                    w.string(String(), 32767)
+                }
+            },
             Stream.Unit => {},
             Stream.Nbt => w.nbt(value),
             Stream.Decoded(name, _) => {
@@ -914,63 +936,61 @@ impl Streams {
                     err(_) => w.refuse(String("an NBT predicate that isn't SNBT")),
                 }
             },
-            Stream.UniqueId => {
-                let ints = value.int_stream() ?? List<i32>()
-                if ints.len() != 4 {
-                    w.refuse(String("a UUID that isn't four ints"))
-                    return
-                }
-                w.uuid(Uuid.from_ints(ints))
-            },
-            Stream.Pos => {
-                let p = value.int_stream() ?? List<i32>()
-                if p.len() != 3 {
-                    w.refuse(String("a position that isn't three ints"))
-                    return
-                }
-                w.i64(((i64(p[0]) & 0x3FFFFFF) << 38) | ((i64(p[2]) & 0x3FFFFFF) << 12) | (i64(p[1]) & 0xFFF))
-            },
+            Stream.UniqueId => write_unique_id(value, mut w),
+            Stream.Pos => write_pos(value, mut w),
             Stream.Names(list, _) => {
-                let name = text_of(value)
-                for i in 0..list.len() {
-                    if list[i] == name {
-                        w.varint(i32.wrap(i))
-                        return
+                if let Tag.Str(name) = value {
+                    for i in 0..list.len() {
+                        if list[i] == name {
+                            w.varint(i32.wrap(i))
+                            return
+                        }
                     }
+                    w.refuse("no ID for {name}")
+                } else {
+                    w.refuse(String("no ID for "))
                 }
-                w.refuse("no ID for {name}")
             },
             Stream.Sparse(ids) => {
-                let name = text_of(value)
-                for (id, each) in ids {
-                    if each == name {
-                        w.varint(id)
-                        return
+                if let Tag.Str(name) = value {
+                    for (id, each) in ids {
+                        if each == name {
+                            w.varint(id)
+                            return
+                        }
                     }
+                    w.refuse("no ID for {name}")
+                } else {
+                    w.refuse(String("no ID for "))
                 }
-                w.refuse("no ID for {name}")
             },
             Stream.Flag(off, on) => {
-                let name = text_of(value)
-                if name == on {
-                    w.bool(true)
-                } else if name == off {
-                    w.bool(false)
+                if let Tag.Str(name) = value {
+                    if name == on {
+                        w.bool(true)
+                    } else if name == off {
+                        w.bool(false)
+                    } else {
+                        w.refuse("no value for {name}")
+                    }
                 } else {
-                    w.refuse("no value for {name}")
+                    w.refuse(String("no value for "))
                 }
             },
             Stream.Registry(registry) => {
-                let name = text_of(value)
-                match network_id(r, registry.copy(), name.copy()) {
-                    some(id) => w.varint(id),
-                    none => w.refuse("Can't find id for '{name}' in registry {registry}"),
+                if let Tag.Str(name) = value {
+                    match network_id_str(r, registry, name) {
+                        some(id) => w.varint(id),
+                        none => w.refuse("Can't find id for '{name}' in registry {registry}"),
+                    }
+                } else {
+                    w.refuse("Can't find id for '' in registry {registry}")
                 }
             },
             Stream.Holder(registry, direct) => {
                 match value {
                     Tag.Str(name) => {
-                        match network_id(r, registry.copy(), name.copy()) {
+                        match network_id_str(r, registry, name) {
                             some(id) => w.varint(id + 1),
                             none => w.refuse("Can't find id for '{name}' in registry {registry}"),
                         }
@@ -981,302 +1001,380 @@ impl Streams {
                     },
                 }
             },
-            Stream.HolderSet(registry) => {
-                var entries = List<String>()
-                match value {
-                    Tag.Str(s) => {
-                        if s.starts_with("#") {
-                            w.varint(0)
-                            w.string(s[1..].copy(), 32767)
-                            return
-                        }
-                        entries.push(s.copy())
-                    },
-                    Tag.List(items) => {
-                        for each in items {
-                            entries.push(text_of(each))
-                        }
-                    },
-                    _ => {
-                        w.refuse(String("a holder set that isn't a tag or entries"))
-                        return
-                    },
-                }
-                // A custom item shown as its base is named by the base, once (CAL-2079).
-                if registry == "minecraft:item" and has_views(r) {
-                    var shown = List<String>()
-                    for name in entries {
-                        var item = name.copy()
-                        if let v = view_of(r, whole_key(name.copy())) {
-                            item = v.value.base.copy()
-                        }
-                        if not shown.contains(item) {
-                            shown.push(item)
-                        }
-                    }
-                    entries = shown
-                }
-                // Unless every client has the plugins' registries, one may know none of their entity
-                // types, which nothing sent is changed for, and one that knows a plugin's items as
-                // their bases none of its other entries.
-                let bare = if let ext = r.item_extensions { ext.value.bare } else { false }
-                if registry != "minecraft:item" and not bare and (has_views(r) or registry == "minecraft:entity_type") {
-                    if let b = r.find_builtin(registry.copy()) {
-                        var shown = List<String>()
-                        for name in entries {
-                            if let ok(id) = Identifier.parse(name.copy()) {
-                                if r.builtin[b].id(id) == none and r.builtin[b].tagged_id(id) != none { continue }
-                            }
-                            shown.push(name.copy())
-                        }
-                        entries = shown
-                    }
-                }
-                w.varint(i32.wrap(entries.len()) + 1)
-                for name in entries {
-                    match network_id(r, registry.copy(), name.copy()) {
-                        some(id) => w.varint(id),
-                        none => w.refuse("Can't find id for '{name}' in registry {registry}"),
-                    }
-                }
-            },
-            Stream.ListOf(of, max) => {
-                let items = list_of(value)
-                w.count_at_most(items.len(), max)
-                for i in 0..items.len() {
-                    self.write(of, items[i], item_at(hint, i), r, mut w)
-                }
-            },
-            Stream.Compact(of) => {
-                match value {
-                    Tag.List(items) => {
-                        w.count(items.len())
-                        for i in 0..items.len() {
-                            self.write(of, items[i], item_at(hint, i), r, mut w)
-                        }
-                    },
-                    _ => {
-                        w.count(1)
-                        self.write(of, value, hint, r, mut w)
-                    },
-                }
-            },
-            Stream.Fixed(of, n) => {
-                let items = list_of(value)
-                if items.len() != n {
-                    w.refuse("Expected {n} elements, but got {items.len()}")
-                    return
-                }
-                for i in 0..items.len() {
-                    self.write(of, items[i], item_at(hint, i), r, mut w)
-                }
-            },
-            Stream.Set(of) => {
-                var items = list_of(value)
-                if has_components(r) and self.all[of] == Stream.Registry("minecraft:data_component_type") {
-                    _ = filter_hidden(mut items, r)
-                }
-                w.count(items.len())
-                for i in 0..items.len() {
-                    self.write(of, items[i], item_at(hint, i), r, mut w)
-                }
-            },
-            Stream.Properties(of) => {
-                let items = list_of(value)
-                w.count_at_most(items.len(), 16)
-                for i in 0..items.len() {
-                    self.write(of, items[i], item_at(hint, i), r, mut w)
-                }
-            },
+            Stream.HolderSet(registry) => write_holder_set(registry, value, r, mut w),
+            Stream.ListOf(of, max) => self.write_list_of(of, max, value, hint, r, mut w),
+            Stream.Compact(of) => self.write_compact(of, value, hint, r, mut w),
+            Stream.Fixed(of, n) => self.write_fixed(of, n, value, hint, r, mut w),
+            Stream.Set(of) => self.write_set(of, value, hint, r, mut w),
+            Stream.Properties(of) => self.write_list_of(of, 16, value, hint, r, mut w),
             Stream.Optional(of) => {
                 w.bool(true)
                 self.write(of, value, hint, r, mut w)
             },
-            Stream.Record(fields) => {
-                let m = compound_of(value)
-                for f in fields {
-                    if f.name == "flight_duration" and m.contains(FLIGHT) and is_calcite_mark(m[FLIGHT]) {
-                        // The flight a client sent, kept as the int it was, `VAR_INT` (CAL-884).
-                        w.varint(flight_duration(m))
-                    } else if m.contains(f.name.copy()) {
-                        self.write(f.of, m[f.name.copy()], member_of(hint, f.name.copy()), r, mut w)
-                    } else if let d = f.absent {
-                        self.write(f.of, d, Json.Null, r, mut w)
-                    } else {
-                        match self.all[f.of] {
-                            Stream.Optional(_) => w.bool(false),
-                            _ => w.refuse("a record with no `{f.name}`"),
-                        }
-                    }
-                }
-            },
+            Stream.Record(fields) => self.write_record(fields, value, hint, r, mut w),
             Stream.Inline(parts) => {
                 for part in parts {
                     self.write(part, value, hint, r, mut w)
                 }
             },
-            Stream.Map(key, of, _) => {
-                let m = compound_of(value)
-                let keys = ordered(m, hint)
-                w.count(keys.len())
-                for (k, part) in keys {
-                    self.write(key, Tag.Str(k.copy()), Json.Null, r, mut w)
-                    self.write(of, m[k.copy()], part, r, mut w)
-                }
-            },
+            Stream.Map(key, of, _) => self.write_map(key, of, value, hint, r, mut w),
             Stream.Either(left, right, side) => {
                 let first = match side {
-                    Side.Profile => member_of(hint, partial_key()) == Json.Null and has_field(value, "id") and has_field(value, "name"),
+                    Side.Profile => (hint == Json.Null or member_of(hint, PARTIAL_KEY) == Json.Null) and has_field(value, "id") and has_field(value, "name"),
                     Side.Text => is_text(value),
                     Side.Number => not is_text(value),
                 }
                 w.bool(first)
                 self.write(if first { left } else { right }, value, hint, r, mut w)
             },
-            Stream.Dispatch(key, name, kinds) => {
-                let m = compound_of(value)
-                let kind = if m.contains(name.copy()) { text_of(m[name.copy()]) } else { String() }
-                self.write(key, Tag.Str(kind.copy()), Json.Null, r, mut w)
-                for (each, of) in kinds {
-                    if each == kind {
-                        self.write(of, value, hint, r, mut w)
-                        return
-                    }
-                }
-                w.refuse("no kind {kind}")
-            },
-            Stream.Typed(kind) => {
-                var m = compound_of(value)
-                var id = if m.contains(String("id")) { m[String("id")].copy() } else { Tag.End }
-                // A plugin's entity type is never told to a client that may not know it (CAL-2193).
-                if r.spawned != none and self.all[kind] == Stream.Registry("minecraft:entity_type") {
-                    if let shown = r.shown_type(text_of(id)) { id = Tag.Str(shown) }
-                }
-                self.write(kind, id, Json.Null, r, mut w)
-                _ = m.remove(String("id"))
-                w.nbt(Tag.Compound(m))
-            },
-            Stream.Slots(of) => {
-                let items = list_of(value)
-                var n: usize = 0
-                for each in items {
-                    let slot = usize.wrap(field_tag(each, "slot").int_value() ?? 0)
-                    if slot + 1 > n {
-                        n = slot + 1
-                    }
-                }
-                // The slots it came with, past the last filled one.
-                match hint {
-                    Json.Array(given) => {
-                        for each in given {
-                            match member_of(each, slots_key()) {
-                                Json.Number(text) => {
-                                    let more = usize.wrap(i64.parse(text) ?? 0)
-                                    if more > n {
-                                        n = more
-                                    }
-                                },
-                                _ => {},
-                            }
-                        }
-                    },
-                    _ => {},
-                }
-                w.count_at_most(n, 256)
-                for slot in 0..n {
-                    var found: Tag? = none
-                    var part = Json.Null
-                    for i in 0..items.len() {
-                        if usize.wrap(field_tag(items[i], "slot").int_value() ?? 0) == slot {
-                            found = some(field_tag(items[i], "item"))
-                            part = member_of(item_at(hint, i), String("item"))
-                        }
-                    }
-                    match found {
-                        some(t) => {
-                            w.bool(true)
-                            self.write(of, t, part, r, mut w)
-                        },
-                        none => w.bool(false),
-                    }
-                }
-            },
-            Stream.Template => {
-                var item = String()
-                var count: i32 = 1
-                var components = empty_compound()
-                var components_hint = Json.Null
-                match value {
-                    Tag.Str(s) => item = s.copy(),
-                    Tag.Compound(m) => {
-                        if m.contains(String("id")) {
-                            item = text_of(m[String("id")])
-                        }
-                        if m.contains(String("count")) {
-                            count = m[String("count")].int_value() ?? 1
-                        }
-                        if m.contains(String("components")) {
-                            components = m[String("components")].copy()
-                        }
-                        components_hint = member_of(hint, String("components"))
-                    },
-                    _ => {},
-                }
-                if has_views(r) {
-                    if let v = view_of(r, item.copy()) {
-                        if let ext = r.item_extensions {
-                            components = Tag.Compound(patch_compound(shown_patch(v.value, item.copy(), patch_list(compound_of(components)), ext.value)))
-                            components_hint = Json.Null
-                            item = v.value.base.copy()
-                        }
-                    }
-                }
-                if r.spawned != none and may_name_type(components) {
-                    if let typed = shown_type_patch(r, patch_list(compound_of(components))) {
-                        components = Tag.Compound(patch_compound(typed))
-                        components_hint = Json.Null
-                    }
-                }
-                match network_id(r, String("minecraft:item"), item.copy()) {
-                    some(id) => w.varint(id),
-                    none => {
-                        w.refuse("no item {item}")
-                        return
-                    },
-                }
-                w.varint(count)
-                self.write_patch_of(components, components_hint, r, mut w)
-            },
+            Stream.Dispatch(key, name, kinds) => self.write_dispatch(key, name, kinds, value, hint, r, mut w),
+            Stream.Typed(kind) => self.write_typed(kind, value, r, mut w),
+            Stream.Slots(of) => self.write_slots(of, value, hint, r, mut w),
+            Stream.Template => self.write_template(value, hint, r, mut w),
             Stream.Patch => self.write_patch_of(value, hint, r, mut w),
-            Stream.Exact => self.write_exact(compound_of(value), hint, r, mut w),
-            Stream.Partial => {
-                let m = compound_of(value)
-                var keys = ordered(m, hint)
-                if r.item_extensions != none {
-                    keys.retain(|entry| synced_predicate(r, entry.0))
+            Stream.Exact => {
+                if let Tag.Compound(m) = value {
+                    self.write_exact(m, hint, r, mut w)
+                } else {
+                    w.count(0)
                 }
-                w.count_at_most(keys.len(), 64)
-                for (k, _) in keys {
-                    if let id = network_id(r, String("minecraft:data_component_predicate_type"), k.copy()) {
-                        w.bool(true)
-                        w.varint(id)
-                    } else if let id = network_id(r, String("minecraft:data_component_type"), k.copy()) {
-                        w.bool(false)
-                        w.varint(id)
-                    } else {
-                        w.refuse("no component test {k}")
-                        return
+            },
+            Stream.Partial => write_partial(value, hint, r, mut w),
+        }
+    }
+
+    fn write_list_of(self, of: usize, max: usize, value: Tag, hint: Json, r: Registries, w: mut Writer) {
+        if let Tag.List(items) = value {
+            w.count_at_most(items.len(), max)
+            if hint == Json.Null {
+                for i in 0..items.len() {
+                    self.write(of, items[i], Json.Null, r, mut w)
+                }
+            } else {
+                for i in 0..items.len() {
+                    self.write(of, items[i], item_at(hint, i), r, mut w)
+                }
+            }
+            return
+        }
+        let items = list_of(value)
+        w.count_at_most(items.len(), max)
+        for i in 0..items.len() {
+            self.write(of, items[i], item_at(hint, i), r, mut w)
+        }
+    }
+
+    fn write_compact(self, of: usize, value: Tag, hint: Json, r: Registries, w: mut Writer) {
+        match value {
+            Tag.List(items) => {
+                w.count(items.len())
+                if hint == Json.Null {
+                    for i in 0..items.len() {
+                        self.write(of, items[i], Json.Null, r, mut w)
                     }
-                    let nested = if has_components(r) { predicate_part(whole_key(k)) } else { none }
-                    if let part = nested {
-                        write_filtered(m[k], part, r, mut w)
-                    } else {
-                        w.nbt(m[k])
+                } else {
+                    for i in 0..items.len() {
+                        self.write(of, items[i], item_at(hint, i), r, mut w)
                     }
                 }
+            },
+            _ => {
+                w.count(1)
+                self.write(of, value, hint, r, mut w)
             },
         }
     }
+
+    fn write_fixed(self, of: usize, n: usize, value: Tag, hint: Json, r: Registries, w: mut Writer) {
+        if let Tag.List(items) = value {
+            if items.len() != n {
+                w.refuse("Expected {n} elements, but got {items.len()}")
+                return
+            }
+            for i in 0..items.len() {
+                self.write(of, items[i], item_at(hint, i), r, mut w)
+            }
+            return
+        }
+        let items = list_of(value)
+        if items.len() != n {
+            w.refuse("Expected {n} elements, but got {items.len()}")
+            return
+        }
+        for i in 0..items.len() {
+            self.write(of, items[i], item_at(hint, i), r, mut w)
+        }
+    }
+
+    fn write_set(self, of: usize, value: Tag, hint: Json, r: Registries, w: mut Writer) {
+        let needs_filter = has_components(r) and is_registry_stream(self.all[of], "minecraft:data_component_type")
+        if not needs_filter {
+            if let Tag.List(items) = value {
+                w.count(items.len())
+                if hint == Json.Null {
+                    for i in 0..items.len() {
+                        self.write(of, items[i], Json.Null, r, mut w)
+                    }
+                } else {
+                    for i in 0..items.len() {
+                        self.write(of, items[i], item_at(hint, i), r, mut w)
+                    }
+                }
+                return
+            }
+        }
+        var items = list_of(value)
+        if needs_filter {
+            _ = filter_hidden(mut items, r)
+        }
+        w.count(items.len())
+        for i in 0..items.len() {
+            self.write(of, items[i], item_at(hint, i), r, mut w)
+        }
+    }
+
+    fn write_record(self, fields: List<StreamField>, value: Tag, hint: Json, r: Registries, w: mut Writer) {
+        if let Tag.Compound(m) = value {
+            let no_hint = hint == Json.Null
+            for f in fields {
+                if f.name == "flight_duration" {
+                    if let fv = m.find(FLIGHT) {
+                        if is_calcite_mark(fv) {
+                            // The flight a client sent, kept as the int it was, `VAR_INT` (CAL-884).
+                            w.varint(flight_duration(m))
+                            continue
+                        }
+                    }
+                }
+                if let fv = m.find(f.name) {
+                    let fh = if no_hint { Json.Null } else { member_of(hint, f.name) }
+                    self.write(f.of, fv, fh, r, mut w)
+                } else if let d = f.absent {
+                    self.write(f.of, d, Json.Null, r, mut w)
+                } else {
+                    match self.all[f.of] {
+                        Stream.Optional(_) => w.bool(false),
+                        _ => w.refuse("a record with no `{f.name}`"),
+                    }
+                }
+            }
+            return
+        }
+        for f in fields {
+            if let d = f.absent {
+                self.write(f.of, d, Json.Null, r, mut w)
+            } else {
+                match self.all[f.of] {
+                    Stream.Optional(_) => w.bool(false),
+                    _ => w.refuse("a record with no `{f.name}`"),
+                }
+            }
+        }
+    }
+
+    fn write_map(self, key: usize, of: usize, value: Tag, hint: Json, r: Registries, w: mut Writer) {
+        let Tag.Compound(m) = value else {
+            w.count(0)
+            return
+        }
+        if hint == Json.Null {
+            w.count(m.len())
+            for (k, v) in m {
+                self.write(key, Tag.Str(k.copy()), Json.Null, r, mut w)
+                self.write(of, v, Json.Null, r, mut w)
+            }
+            return
+        }
+        let keys = ordered(m, hint)
+        w.count(keys.len())
+        for (k, part) in keys {
+            self.write(key, Tag.Str(k.copy()), Json.Null, r, mut w)
+            if let v = m.find(k) {
+                self.write(of, v, part, r, mut w)
+            }
+        }
+    }
+
+    fn write_dispatch(self, key: usize, name: String, kinds: List<(String, usize)>, value: Tag, hint: Json, r: Registries, w: mut Writer) {
+        let kind = if let Tag.Compound(m) = value {
+            if let Tag.Str(s) = m.find(name) { s.copy() } else { String() }
+        } else {
+            String()
+        }
+        self.write(key, Tag.Str(kind.copy()), Json.Null, r, mut w)
+        for (each, of) in kinds {
+            if each == kind {
+                self.write(of, value, hint, r, mut w)
+                return
+            }
+        }
+        w.refuse("no kind {kind}")
+    }
+
+    fn write_typed(self, kind: usize, value: Tag, r: Registries, w: mut Writer) {
+        var m = compound_of(value)
+        var id = if let iv = m.find("id") { iv.copy() } else { Tag.End }
+        // A plugin's entity type is never told to a client that may not know it (CAL-2193).
+        if r.spawned != none and is_registry_stream(self.all[kind], "minecraft:entity_type") {
+            if let shown = r.shown_type(text_of(id)) { id = Tag.Str(shown) }
+        }
+        self.write(kind, id, Json.Null, r, mut w)
+        _ = m.remove(String("id"))
+        w.nbt(Tag.Compound(m))
+    }
+
+    fn write_slots(self, of: usize, value: Tag, hint: Json, r: Registries, w: mut Writer) {
+        let Tag.List(items) = value else {
+            var n: usize = 0
+            if let Json.Array(given) = hint {
+                for each in given {
+                    if let Json.Number(text) = member_of(each, SLOTS_KEY) {
+                        let more = usize.wrap(i64.parse(text) ?? 0)
+                        if more > n { n = more }
+                    }
+                }
+            }
+            w.count_at_most(n, 256)
+            for _ in 0..n { w.bool(false) }
+            return
+        }
+        var n: usize = 0
+        for each in items {
+            if let Tag.Compound(em) = each {
+                let slot = usize.wrap(if let sv = em.find("slot") { sv.int_value() ?? 0 } else { 0 })
+                if slot + 1 > n {
+                    n = slot + 1
+                }
+            } else if n < 1 {
+                n = 1
+            }
+        }
+        // The slots it came with, past the last filled one.
+        if let Json.Array(given) = hint {
+            for each in given {
+                if let Json.Number(text) = member_of(each, SLOTS_KEY) {
+                    let more = usize.wrap(i64.parse(text) ?? 0)
+                    if more > n {
+                        n = more
+                    }
+                }
+            }
+        }
+        w.count_at_most(n, 256)
+        var slot_idx = List<i32>()
+        slot_idx.reserve(n)
+        for _ in 0..n {
+            slot_idx.push(-1)
+        }
+        for i in 0..items.len() {
+            let slot = if let Tag.Compound(em) = items[i] {
+                usize.wrap(if let sv = em.find("slot") { sv.int_value() ?? 0 } else { 0 })
+            } else {
+                0usize
+            }
+            if slot < n {
+                slot_idx[slot] = i32.wrap(i)
+            }
+        }
+        let no_hint = hint == Json.Null
+        for slot in 0..n {
+            let idx = slot_idx[slot]
+            if idx >= 0 {
+                let ui = usize.wrap(idx)
+                w.bool(true)
+                let part = if no_hint { Json.Null } else { member_of(item_at(hint, ui), "item") }
+                if let Tag.Compound(em) = items[ui] {
+                    if let iv = em.find("item") {
+                        self.write(of, iv, part, r, mut w)
+                    } else {
+                        self.write(of, Tag.End, part, r, mut w)
+                    }
+                } else {
+                    self.write(of, Tag.End, part, r, mut w)
+                }
+            } else {
+                w.bool(false)
+            }
+        }
+    }
+
+    fn write_template(self, value: Tag, hint: Json, r: Registries, w: mut Writer) {
+        if not has_views(r) and r.spawned == none {
+            if let Tag.Compound(m) = value {
+                let item_id = if let Tag.Str(s) = m.find("id") {
+                    match network_id_str(r, "minecraft:item", s) {
+                        some(id) => id,
+                        none => {
+                            w.refuse("no item {s}")
+                            return
+                        },
+                    }
+                } else {
+                    w.refuse(String("no item "))
+                    return
+                }
+                let count = if let cv = m.find("count") { cv.int_value() ?? 1 } else { 1 }
+                w.varint(item_id)
+                w.varint(count)
+                if let Tag.Compound(patch) = m.find("components") {
+                    let ch = if hint == Json.Null { Json.Null } else { member_of(hint, "components") }
+                    self.write_patch_compound(patch, ch, r, mut w)
+                } else {
+                    w.varint(0)
+                    w.varint(0)
+                }
+                return
+            }
+        }
+        var item = String()
+        var count: i32 = 1
+        var components = empty_compound()
+        var components_hint = Json.Null
+        match value {
+            Tag.Str(s) => item = s.copy(),
+            Tag.Compound(m) => {
+                if let iv = m.find("id") {
+                    item = text_of(iv)
+                }
+                if let cv = m.find("count") {
+                    count = cv.int_value() ?? 1
+                }
+                if let pv = m.find("components") {
+                    components = pv.copy()
+                }
+                if hint != Json.Null {
+                    components_hint = member_of(hint, "components")
+                }
+            },
+            _ => {},
+        }
+        if has_views(r) {
+            if let v = view_of(r, item.copy()) {
+                if let ext = r.item_extensions {
+                    components = Tag.Compound(patch_compound(shown_patch(v.value, item.copy(), patch_list(compound_of(components)), ext.value)))
+                    components_hint = Json.Null
+                    item = v.value.base.copy()
+                }
+            }
+        }
+        if r.spawned != none and may_name_type(components) {
+            if let typed = shown_type_patch(r, patch_list(compound_of(components))) {
+                components = Tag.Compound(patch_compound(typed))
+                components_hint = Json.Null
+            }
+        }
+        match network_id_str(r, "minecraft:item", item) {
+            some(id) => w.varint(id),
+            none => {
+                w.refuse("no item {item}")
+                return
+            },
+        }
+        w.varint(count)
+        self.write_patch_of(components, components_hint, r, mut w)
+    }
+
+    // (write_partial moved out of impl Streams)
 
     /// Reads a value with the stream at `at`, as the NBT its codec can read, as typed JSON: a
     /// record's fields with their names, an optional field that isn't there left out.
@@ -1348,13 +1446,14 @@ impl Streams {
             return try self.read(direct, mut rd, c, r)
         }
         let entry = i32.wrap(i64(id) - 1)
-        let name = entry_of(r, registry.copy(), entry) else fail no_value(entry)
+        let name = entry_of_str(r, registry, entry) else fail no_value(entry)
         return Json.Str(name)
     }
 
     // `n` values, each with the stream at `of`.
     fn read_each(self, of: usize, n: usize, rd: mut Reader, c: Codecs, r: Registries) -> Json ! DecodeError {
         var items = List<Json>()
+        items.reserve(if n < 256 { n } else { 256usize })
         for _ in 0..n {
             items.push(try self.read(of, mut rd, c, r))
         }
@@ -1364,13 +1463,26 @@ impl Streams {
     fn read_set(self, of: usize, rd: mut Reader, c: Codecs, r: Registries) -> Json ! DecodeError {
         let n = try list_count(mut rd, MAX, Made.Hashed)
         var items = List<Json>()
-        var seen = List<String>()
-        for _ in 0..n {
-            let v = try self.read(of, mut rd, c, r)
-            let key = json_text(v)
-            if not seen.contains(key) {
-                seen.push(key.copy())
-                items.push(v)
+        items.reserve(if n < 256 { n } else { 256usize })
+        if n > 8 {
+            var seen = Set<String>()
+            for _ in 0..n {
+                let v = try self.read(of, mut rd, c, r)
+                let key = json_text(v)
+                if not seen.contains(key) {
+                    seen.insert(key)
+                    items.push(v)
+                }
+            }
+        } else {
+            var seen = List<String>()
+            for _ in 0..n {
+                let v = try self.read(of, mut rd, c, r)
+                let key = json_text(v)
+                if not seen.contains(key) {
+                    seen.push(key)
+                    items.push(v)
+                }
             }
         }
         return Json.Array(items)
@@ -1392,6 +1504,7 @@ impl Streams {
 
     fn read_record(self, fields: List<StreamField>, rd: mut Reader, c: Codecs, r: Registries) -> Json ! DecodeError {
         var members = List<Member>()
+        members.reserve(fields.len())
         for f in fields {
             let v = try self.read(f.of, mut rd, c, r)
             if v != Json.Null {
@@ -1498,41 +1611,43 @@ impl Streams {
     fn read_slots(self, of: usize, rd: mut Reader, c: Codecs, r: Registries) -> Json ! DecodeError {
         let n = try list_count(mut rd, 256, Made.Array)
         var items = List<Json>()
+        items.reserve(n)
+        var last_filled: i32 = -1
         for slot in 0..n {
             if try rd.bool() {
                 let v = try self.read(of, mut rd, c, r)
                 var members = List<Member>()
+                members.reserve(2)
                 members.push(Member { key: String("slot"), value: number(i32.wrap(slot)) })
                 members.push(Member { key: String("item"), value: v })
                 items.push(Json.Object(members))
+                last_filled = i32.wrap(slot)
             }
         }
         // Vanilla keeps the empty slots after the last filled one, which the slots don't say, so
         // the last says how many there were, where its codec doesn't read it.
         let last = items.len()
-        if last > 0 {
-            let filled = usize.wrap(i64.parse(json_number(member_of(items[last - 1], String("slot")))) ?? 0)
-            if filled + 1 < n {
-                var marked = match items[last - 1] {
-                    Json.Object(members) => members.copy(),
-                    _ => List<Member>(),
-                }
-                marked.push(Member { key: slots_key(), value: number(i32.wrap(n)) })
-                items[last - 1] = Json.Object(marked)
+        if last > 0 and usize.wrap(last_filled) + 1 < n {
+            var marked = match items[last - 1] {
+                Json.Object(members) => members.copy(),
+                _ => List<Member>(),
             }
+            marked.push(Member { key: String(SLOTS_KEY), value: number(i32.wrap(n)) })
+            items[last - 1] = Json.Object(marked)
         }
         return Json.Array(items)
     }
 
     fn read_template(self, rd: mut Reader, c: Codecs, r: Registries) -> Json ! DecodeError {
         let id = try rd.varint()
-        let item = entry_of(r, String("minecraft:item"), id) else fail no_value(id)
+        let item = entry_of_str(r, "minecraft:item", id) else fail no_value(id)
         let count = try rd.varint()
         let patch = try self.read_patch(mut rd, c, r)
         if count == 0 or item == "minecraft:air" {
             fail DecodeError { message: String("java.lang.IllegalStateException: Item must be non-empty") }
         }
         var members = List<Member>()
+        members.reserve(if patch.is_empty() { 2usize } else { 3usize })
         members.push(Member { key: String("id"), value: Json.Str(item) })
         members.push(Member { key: String("count"), value: number(count) })
         if not patch.is_empty() {
@@ -1544,9 +1659,10 @@ impl Streams {
     fn read_exact(self, rd: mut Reader, c: Codecs, r: Registries) -> Json ! DecodeError {
         let n = try list_count(mut rd, MAX, Made.Array)
         var members = List<Member>()
+        members.reserve(if n < 256 { n } else { 256usize })
         for _ in 0..n {
             let type_id = try rd.varint()
-            let name = entry_of(r, String("minecraft:data_component_type"), type_id) else fail no_value(type_id)
+            let name = entry_of_str(r, "minecraft:data_component_type", type_id) else fail no_value(type_id)
             let v = try self.read_component(name, mut rd, c, r)
             put_member(mut members, name, v)
         }
@@ -1575,10 +1691,11 @@ impl Streams {
         if total < 0 {
             fail DecodeError { message: "java.lang.NegativeArraySizeException: {total}" }
         }
+        out.reserve(if usize.wrap(total) < 64 { usize.wrap(total) } else { 64usize })
         var i: i32 = 0
         while i < added {
             let type_id = try rd.varint()
-            let name = entry_of(r, String("minecraft:data_component_type"), type_id) else fail no_value(type_id)
+            let name = entry_of_str(r, "minecraft:data_component_type", type_id) else fail no_value(type_id)
             let v = if delimited {
                 let size = try rd.varint()
                 if size < 0 or usize.wrap(size) > rd.left() {
@@ -1596,8 +1713,8 @@ impl Streams {
         i = 0
         while i < removed {
             let type_id = try rd.varint()
-            let name = entry_of(r, String("minecraft:data_component_type"), type_id) else fail no_value(type_id)
-            if not synced_component(r, name) {
+            let name = entry_of_str(r, "minecraft:data_component_type", type_id) else fail no_value(type_id)
+            if r.item_extensions != none and not synced_component(r, name) {
                 fail DecodeError { message: "unsynced component {name}" }
             }
             put_component(mut out, name, none)
@@ -1618,14 +1735,14 @@ impl Streams {
     /// Reads the value of the component `name`. Items within items come back here, so this is
     /// where a client's packet is kept from nesting until the stack overflows (D2523).
     pub fn read_component(self, name: String, rd: mut Reader, c: Codecs, r: Registries) -> Json ! DecodeError {
-        if let at = self.types.get(name.copy()) {
+        if let at = self.types.get(name) {
             try go_deeper(mut rd)
             let value = try self.read(at, mut rd, c, r)
             rd.nested -= 1
             return value
         }
         if let ext = r.item_extensions {
-            if let part = ext.value.components.find(name.copy()) {
+            if let part = ext.value.components.find(name) {
                 if not part.synced {
                     fail DecodeError { message: "unsynced component {name}" }
                 }
@@ -1639,17 +1756,17 @@ impl Streams {
     }
 
     fn write_component(self, name: String, value: Tag, hint: Json, r: Registries, w: mut Writer) {
-        let id = network_id(r, String("minecraft:data_component_type"), name.copy()) else {
+        let id = network_id_str(r, "minecraft:data_component_type", name) else {
             w.refuse("no component type {name}")
             return
         }
         w.varint(id)
-        if let at = self.types.get(name.copy()) {
+        if let at = self.types.get(name) {
             self.write(at, value, hint, r, mut w)
             return
         }
         if let ext = r.item_extensions {
-            if let part = ext.value.components.find(name.copy()) {
+            if let part = ext.value.components.find(name) {
                 if let err(e) = part.codec.write_with(value, self, r, mut w) {
                     w.refuse(e)
                 }
@@ -1660,17 +1777,50 @@ impl Streams {
     }
 
     fn write_exact(self, values: JavaHashMap<String, Tag>, hint: Json, r: Registries, w: mut Writer) {
+        if values.is_empty() {
+            w.count(0)
+            return
+        }
+        let check_sync = r.item_extensions != none
+        if hint == Json.Null {
+            if not check_sync {
+                w.count(values.len())
+                for (name, v) in values {
+                    self.write_component(name, v, Json.Null, r, mut w)
+                }
+                return
+            }
+            var count: usize = 0
+            for (name, _) in values {
+                if synced_component(r, name) {
+                    count += 1
+                }
+            }
+            w.count(count)
+            for (name, v) in values {
+                if synced_component(r, name) {
+                    self.write_component(name, v, Json.Null, r, mut w)
+                }
+            }
+            return
+        }
         let parts = ordered(values, hint)
         var count: usize = 0
-        for (name, _) in parts {
-            if synced_component(r, name) {
-                count += 1
+        if not check_sync {
+            count = parts.len()
+        } else {
+            for (name, _) in parts {
+                if synced_component(r, name) {
+                    count += 1
+                }
             }
         }
         w.count(count)
         for (name, part) in parts {
-            if synced_component(r, name) {
-                self.write_component(name, values[name], part, r, mut w)
+            if not check_sync or synced_component(r, name) {
+                if let v = values.find(name) {
+                    self.write_component(name, v, part, r, mut w)
+                }
             }
         }
     }
@@ -1680,10 +1830,16 @@ impl Streams {
     /// order, as `DataComponentPatch.STREAM_CODEC` writes it: how many it sets and takes away,
     /// each it sets by its type's network ID and its value, then each it takes away.
     pub fn write_patch(self, components: List<(String, Tag, Json)>, r: Registries, w: mut Writer) {
+        if components.is_empty() {
+            w.varint(0)
+            w.varint(0)
+            return
+        }
+        let check_sync = r.item_extensions != none
         var added: i32 = 0
         var removed: i32 = 0
         for (k, _, _) in components {
-            if not synced_component(r, k) {
+            if check_sync and not synced_component(r, k) {
                 continue
             }
             if k.starts_with("!") {
@@ -1694,33 +1850,122 @@ impl Streams {
         }
         w.varint(added)
         w.varint(removed)
-        for (k, v, hint) in components {
-            if k.starts_with("!") or not synced_component(r, k) {
-                continue
+        if added > 0 {
+            for (k, v, hint) in components {
+                if k.starts_with("!") or (check_sync and not synced_component(r, k)) {
+                    continue
+                }
+                self.write_component(k, v, hint, r, mut w)
             }
-            self.write_component(k, v, hint, r, mut w)
         }
-        for (k, _, _) in components {
-            if not k.starts_with("!") or not synced_component(r, k) {
+        if removed > 0 {
+            for (k, _, _) in components {
+                if not k.starts_with("!") or (check_sync and not synced_component(r, k)) {
+                    continue
+                }
+                let name = k[1..]
+                let id = network_id_str(r, "minecraft:data_component_type", name) else {
+                    w.refuse("no component type {name}")
+                    return
+                }
+                w.varint(id)
+            }
+        }
+    }
+
+    fn write_patch_compound(self, patch: JavaHashMap<String, Tag>, hint: Json, r: Registries, w: mut Writer) {
+        if patch.is_empty() {
+            w.varint(0)
+            w.varint(0)
+            return
+        }
+        let check_sync = r.item_extensions != none
+        if hint == Json.Null {
+            var added: i32 = 0
+            var removed: i32 = 0
+            for (k, _) in patch {
+                if check_sync and not synced_component(r, k) {
+                    continue
+                }
+                if k.starts_with("!") {
+                    removed += 1
+                } else {
+                    added += 1
+                }
+            }
+            w.varint(added)
+            w.varint(removed)
+            if added > 0 {
+                for (k, v) in patch {
+                    if k.starts_with("!") or (check_sync and not synced_component(r, k)) {
+                        continue
+                    }
+                    self.write_component(k, v, Json.Null, r, mut w)
+                }
+            }
+            if removed > 0 {
+                for (k, _) in patch {
+                    if not k.starts_with("!") or (check_sync and not synced_component(r, k)) {
+                        continue
+                    }
+                    let name = k[1..]
+                    let id = network_id_str(r, "minecraft:data_component_type", name) else {
+                        w.refuse("no component type {name}")
+                        return
+                    }
+                    w.varint(id)
+                }
+            }
+            return
+        }
+        let keys = ordered(patch, hint)
+        var added: i32 = 0
+        var removed: i32 = 0
+        for (k, _) in keys {
+            if check_sync and not synced_component(r, k) {
                 continue
             }
-            let name = k[1..].copy()
-            let id = network_id(r, String("minecraft:data_component_type"), name.copy()) else {
-                w.refuse("no component type {name}")
-                return
+            if k.starts_with("!") {
+                removed += 1
+            } else {
+                added += 1
             }
-            w.varint(id)
+        }
+        w.varint(added)
+        w.varint(removed)
+        if added > 0 {
+            for (k, part) in keys {
+                if k.starts_with("!") or (check_sync and not synced_component(r, k)) {
+                    continue
+                }
+                if let v = patch.find(k) {
+                    self.write_component(k, v, part, r, mut w)
+                }
+            }
+        }
+        if removed > 0 {
+            for (k, _) in keys {
+                if not k.starts_with("!") or (check_sync and not synced_component(r, k)) {
+                    continue
+                }
+                let name = k[1..]
+                let id = network_id_str(r, "minecraft:data_component_type", name) else {
+                    w.refuse("no component type {name}")
+                    return
+                }
+                w.varint(id)
+            }
         }
     }
 
     // A patch held as a compound, in the order `hint` gives.
     fn write_patch_of(self, value: Tag, hint: Json, r: Registries, w: mut Writer) {
-        let m = compound_of(value)
-        var components = List<(String, Tag, Json)>()
-        for (k, part) in ordered(m, hint) {
-            components.push((k.copy(), m[k.copy()].copy(), part.copy()))
+        if let Tag.Compound(m) = value {
+            self.write_patch_compound(m, hint, r, mut w)
+            return
         }
-        self.write_patch(components, r, mut w)
+        w.varint(0)
+        w.varint(0)
     }
 
     /// Writes the stack `stack`, as `ItemStack.CODEC` writes it to NBT, or `none` for an empty
@@ -1728,20 +1973,45 @@ impl Streams {
     /// `ItemStack.OPTIONAL_STREAM_CODEC` writes it: its count, 0 for an empty one, its item by
     /// its network ID, and its patch.
     pub fn write_stack(self, stack: Tag?, hint: Json, r: Registries, w: mut Writer) {
-        let m = match stack {
-            some(Tag.Compound(m)) => m.copy(),
-            _ => {
-                w.varint(0)
-                return
-            },
+        let Tag.Compound(m) = stack else {
+            w.varint(0)
+            return
         }
-        let count = if m.contains(String("count")) { m[String("count")].int_value() ?? 1 } else { 1 }
-        let item = text_of(if m.contains(String("id")) { m[String("id")].copy() } else { Tag.End })
+        let count = if let cv = m.find("count") { cv.int_value() ?? 1 } else { 1 }
+        if count <= 0 {
+            w.varint(0)
+            return
+        }
+        let item = if let Tag.Str(s) = m.find("id") { s.copy() } else { String() }
+        if item == "minecraft:air" {
+            w.varint(0)
+            return
+        }
+        if not has_views(r) and r.spawned == none {
+            w.varint(count)
+            match network_id_str(r, "minecraft:item", item) {
+                some(id) => w.varint(id),
+                none => {
+                    w.refuse("no item {item}")
+                    return
+                },
+            }
+            if let Tag.Compound(patch) = m.find("components") {
+                let ch = if hint == Json.Null { Json.Null } else { member_of(hint, "components") }
+                self.write_patch_compound(patch, ch, r, mut w)
+            } else {
+                w.varint(0)
+                w.varint(0)
+            }
+            return
+        }
         var components = List<(String, Tag, Json)>()
-        if m.contains(String("components")) {
-            let patch = compound_of(m[String("components")])
-            for (k, part) in ordered(patch, member_of(hint, String("components"))) {
-                components.push((k.copy(), patch[k.copy()].copy(), part.copy()))
+        if let Tag.Compound(patch) = m.find("components") {
+            let ch = if hint == Json.Null { Json.Null } else { member_of(hint, "components") }
+            for (k, part) in ordered(patch, ch) {
+                if let pv = patch.find(k) {
+                    components.push((k.copy(), pv.copy(), part.copy()))
+                }
             }
         }
         self.write_parts(item, count, components, r, mut w)
@@ -1756,16 +2026,25 @@ impl Streams {
     pub fn write_offers(self, offers: List<Tag>, r: Registries, w: mut Writer) {
         w.varint(i32.wrap(offers.len()))
         for o in offers {
-            let m = compound_of(o)
-            self.write_cost(if m.contains(String("buy")) { m[String("buy")].copy() } else { Tag.End }, r, mut w)
-            if not m.contains(String("sell")) {
+            let Tag.Compound(m) = o else {
+                self.write_cost(Tag.End, r, mut w)
                 w.refuse(String("Empty ItemStack not allowed"))
                 return
             }
-            self.write_stack(some(m[String("sell")].copy()), Json.Null, r, mut w)
-            if m.contains(String("buyB")) {
+            if let buy = m.find("buy") {
+                self.write_cost(buy, r, mut w)
+            } else {
+                self.write_cost(Tag.End, r, mut w)
+            }
+            if let sell = m.find("sell") {
+                self.write_stack(some(sell.copy()), Json.Null, r, mut w)
+            } else {
+                w.refuse(String("Empty ItemStack not allowed"))
+                return
+            }
+            if let buy_b = m.find("buyB") {
                 w.bool(true)
-                self.write_cost(m[String("buyB")].copy(), r, mut w)
+                self.write_cost(buy_b, r, mut w)
             } else {
                 w.bool(false)
             }
@@ -1776,7 +2055,7 @@ impl Streams {
             w.i32(most)
             w.i32(offer_int(m, "xp", 1))
             w.i32(offer_int(m, "specialPrice", 0))
-            w.f32(if m.contains(String("priceMultiplier")) { m[String("priceMultiplier")].number_float() ?? 0.0f32 } else { 0.0f32 })
+            w.f32(if let pm = m.find("priceMultiplier") { pm.number_float() ?? 0.0f32 } else { 0.0f32 })
             w.i32(offer_int(m, "demand", 0))
         }
     }
@@ -1786,9 +2065,28 @@ impl Streams {
     // one, and the components it must have, `DataComponentExactPredicate.STREAM_CODEC`, how many
     // then each's type and value, in the order they were read in.
     fn write_cost(self, cost: Tag, r: Registries, w: mut Writer) {
-        let m = compound_of(cost)
-        var item = text_of(if m.contains(String("id")) { m[String("id")].copy() } else { Tag.End })
-        var wanted = if m.contains(String("components")) { compound_of(m[String("components")]) } else { JavaHashMap<String, Tag>() }
+        let Tag.Compound(m) = cost else {
+            w.refuse(String("no item "))
+            return
+        }
+        var item = if let Tag.Str(s) = m.find("id") { s.copy() } else { String() }
+        if not has_views(r) {
+            match network_id_str(r, "minecraft:item", item) {
+                some(id) => w.varint(id),
+                none => {
+                    w.refuse("no item {item}")
+                    return
+                },
+            }
+            w.varint(offer_int(m, "count", 1))
+            if let Tag.Compound(wanted) = m.find("components") {
+                self.write_exact(wanted, Json.Null, r, mut w)
+            } else {
+                w.count(0)
+            }
+            return
+        }
+        var wanted = if let Tag.Compound(c) = m.find("components") { c.copy() } else { JavaHashMap<String, Tag>() }
         // A custom item with a base is asked for as the base marked as it, which is what a vanilla
         // client holds of it (CAL-2079).
         if let v = view_of(r, item.copy()) {
@@ -1802,7 +2100,7 @@ impl Streams {
             }
             item = v.value.base.copy()
         }
-        match network_id(r, String("minecraft:item"), item.copy()) {
+        match network_id_str(r, "minecraft:item", item) {
             some(id) => w.varint(id),
             none => {
                 w.refuse("no item {item}")
@@ -1836,7 +2134,7 @@ impl Streams {
             }
         }
         w.varint(count)
-        match network_id(r, String("minecraft:item"), item.copy()) {
+        match network_id_str(r, "minecraft:item", item) {
             some(id) => w.varint(id),
             none => {
                 w.refuse("no item {item}")
@@ -1871,7 +2169,7 @@ impl Streams {
             ok(n) => n,
             err(e) => return Decoded.Bad(e.message),
         }
-        let item = entry_of(r, String("minecraft:item"), item_id) else {
+        let item = entry_of_str(r, "minecraft:item", item_id) else {
             return Decoded.Bad("java.lang.IllegalArgumentException: No value with id {item_id}")
         }
         let patch = match self.patch_of(mut rd, c, r, delimited) {
@@ -1889,6 +2187,7 @@ impl Streams {
             return Decoded.Empty
         }
         var components = List<(String, Json?)>()
+        components.reserve(patch.len())
         for m in patch {
             if m.key.starts_with("!") {
                 components.push((m.key[1..].copy(), none))
@@ -2398,9 +2697,170 @@ fn read_sparse(ids: List<(i32, String)>, rd: mut Reader) -> Json ! DecodeError {
     return Json.Str(fallback)
 }
 
+fn write_partial(value: Tag, hint: Json, r: Registries, w: mut Writer) {
+    let Tag.Compound(m) = value else {
+        w.count_at_most(0, 64)
+        return
+    }
+    var keys = ordered(m, hint)
+    if r.item_extensions != none {
+        keys.retain(|entry| synced_predicate(r, entry.0))
+    }
+    w.count_at_most(keys.len(), 64)
+    let has_comp = has_components(r)
+    for (k, _) in keys {
+        if let id = network_id_str(r, "minecraft:data_component_predicate_type", k) {
+            w.bool(true)
+            w.varint(id)
+        } else if let id = network_id_str(r, "minecraft:data_component_type", k) {
+            w.bool(false)
+            w.varint(id)
+        } else {
+            w.refuse("no component test {k}")
+            return
+        }
+        let nested = if has_comp { predicate_part(whole_key(k)) } else { none }
+        if let v = m.find(k) {
+            if let part = nested {
+                write_filtered(v, part, r, mut w)
+            } else {
+                w.nbt(v)
+            }
+        }
+    }
+}
+
+fn write_unique_id(value: Tag, w: mut Writer) {
+    if let Tag.IntArray(ints) = value {
+        if ints.len() != 4 {
+            w.refuse(String("a UUID that isn't four ints"))
+            return
+        }
+        w.uuid(Uuid.from_ints(ints))
+        return
+    }
+    let ints = value.int_stream() ?? List<i32>()
+    if ints.len() != 4 {
+        w.refuse(String("a UUID that isn't four ints"))
+        return
+    }
+    w.uuid(Uuid.from_ints(ints))
+}
+
+fn write_pos(value: Tag, w: mut Writer) {
+    if let Tag.IntArray(p) = value {
+        if p.len() != 3 {
+            w.refuse(String("a position that isn't three ints"))
+            return
+        }
+        w.i64(((i64(p[0]) & 0x3FFFFFF) << 38) | ((i64(p[2]) & 0x3FFFFFF) << 12) | (i64(p[1]) & 0xFFF))
+        return
+    }
+    let p = value.int_stream() ?? List<i32>()
+    if p.len() != 3 {
+        w.refuse(String("a position that isn't three ints"))
+        return
+    }
+    w.i64(((i64(p[0]) & 0x3FFFFFF) << 38) | ((i64(p[2]) & 0x3FFFFFF) << 12) | (i64(p[1]) & 0xFFF))
+}
+
+fn write_holder_set(registry: String, value: Tag, r: Registries, w: mut Writer) {
+    let bare = if let ext = r.item_extensions { ext.value.bare } else { false }
+    let needs_item_views = registry == "minecraft:item" and has_views(r)
+    let needs_plugin_filter = registry != "minecraft:item" and not bare and (has_views(r) or registry == "minecraft:entity_type")
+    if not needs_item_views and not needs_plugin_filter {
+        match value {
+            Tag.Str(s) => {
+                if s.starts_with("#") {
+                    w.varint(0)
+                    w.string(s[1..], 32767)
+                    return
+                }
+                w.varint(2)
+                match network_id_str(r, registry, s) {
+                    some(id) => w.varint(id),
+                    none => w.refuse("Can't find id for '{s}' in registry {registry}"),
+                }
+                return
+            },
+            Tag.List(items) => {
+                w.varint(i32.wrap(items.len()) + 1)
+                for each in items {
+                    if let Tag.Str(name) = each {
+                        match network_id_str(r, registry, name) {
+                            some(id) => w.varint(id),
+                            none => w.refuse("Can't find id for '{name}' in registry {registry}"),
+                        }
+                    } else {
+                        w.refuse("Can't find id for '' in registry {registry}")
+                    }
+                }
+                return
+            },
+            _ => {
+                w.refuse(String("a holder set that isn't a tag or entries"))
+                return
+            },
+        }
+    }
+    var entries = List<String>()
+    match value {
+        Tag.Str(s) => {
+            if s.starts_with("#") {
+                w.varint(0)
+                w.string(s[1..], 32767)
+                return
+            }
+            entries.push(s.copy())
+        },
+        Tag.List(items) => {
+            entries.reserve(items.len())
+            for each in items {
+                entries.push(text_of(each))
+            }
+        },
+        _ => {
+            w.refuse(String("a holder set that isn't a tag or entries"))
+            return
+        },
+    }
+    if needs_item_views {
+        var shown = List<String>()
+        for name in entries {
+            var item = name.copy()
+            if let v = view_of(r, whole_key(name)) {
+                item = v.value.base.copy()
+            }
+            if not shown.contains(item) {
+                shown.push(item)
+            }
+        }
+        entries = shown
+    }
+    if needs_plugin_filter {
+        if let b = fast_builtin_index(r, registry) ?? r.find_builtin(registry) {
+            var shown = List<String>()
+            for name in entries {
+                if let ok(id) = Identifier.parse(name) {
+                    if r.builtin[b].id(id) == none and r.builtin[b].tagged_id(id) != none { continue }
+                }
+                shown.push(name.copy())
+            }
+            entries = shown
+        }
+    }
+    w.varint(i32.wrap(entries.len()) + 1)
+    for name in entries {
+        match network_id_str(r, registry, name) {
+            some(id) => w.varint(id),
+            none => w.refuse("Can't find id for '{name}' in registry {registry}"),
+        }
+    }
+}
+
 fn read_entry(registry: String, rd: mut Reader, r: Registries) -> Json ! DecodeError {
     let id = try rd.varint()
-    let name = entry_of(r, registry.copy(), id) else fail no_value(id)
+    let name = entry_of_str(r, registry, id) else fail no_value(id)
     return Json.Str(name)
 }
 
@@ -2411,16 +2871,17 @@ fn read_holder_set(registry: String, rd: mut Reader, r: Registries) -> Json ! De
     }
     if n == -1 {
         let tag = try read_id(mut rd)
-        if not has_tag(r, registry.copy(), tag.copy()) {
+        if not has_tag(r, registry, tag) {
             fail DecodeError { message: String("java.util.NoSuchElementException: No value present") }
         }
         return Json.Str("#{tag.to_string()}")
     }
     var items = List<Json>()
+    items.reserve(if n < 256 { usize.wrap(n) } else { 256usize })
     var i: i64 = 0
     while i < n {
         let id = try rd.varint()
-        let name = entry_of(r, registry.copy(), id) else fail no_value(id)
+        let name = entry_of_str(r, registry, id) else fail no_value(id)
         items.push(Json.Str(name))
         i += 1
     }
@@ -2430,11 +2891,15 @@ fn read_holder_set(registry: String, rd: mut Reader, r: Registries) -> Json ! De
 fn read_partial(rd: mut Reader, r: Registries) -> Json ! DecodeError {
     let n = try list_count(mut rd, 64, Made.Array)
     var members = List<Member>()
+    members.reserve(n)
     for _ in 0..n {
         let test = try rd.bool()
         let id = try rd.varint()
-        let registry = if test { String("minecraft:data_component_predicate_type") } else { String("minecraft:data_component_type") }
-        let name = entry_of(r, registry, id) else fail no_value(id)
+        let name = if test {
+            entry_of_str(r, "minecraft:data_component_predicate_type", id)
+        } else {
+            entry_of_str(r, "minecraft:data_component_type", id)
+        } else fail no_value(id)
         let v = (try read_nbt_tag(mut rd, Accounter.with_quota(DEFAULT_QUOTA))).to_typed_json()
         put_member(mut members, name, v)
     }
@@ -2562,13 +3027,12 @@ fn put_member(members: mut List<Member>, key: String, value: own Json) {
 // Puts the component `name` in a patch, with its value or taken away, where the type is if it's
 // there already, as the patch's array map does.
 fn put_component(members: mut List<Member>, name: String, value: own Json?) {
-    let removed = "!{name}"
     let (key, v) = match value {
         some(v) => (name.copy(), v),
-        none => (removed.copy(), Json.Object(List<Member>())),
+        none => ("!{name}", Json.Object(List<Member>())),
     }
     for i in 0..members.len() {
-        if members[i].key == name or members[i].key == removed {
+        if members[i].key == name or is_removal_of(members[i].key, name) {
             members[i] = Member { key: key, value: v }
             return
         }
@@ -2590,26 +3054,28 @@ fn open_hash_order(members: List<Member>, expected: usize) -> List<Member> {
     while size < need {
         size *= 2
     }
-    var slots = List<i64>()
+    var slots = List<i32>()
+    slots.reserve(size)
     for _ in 0..size {
         slots.push(-1)
     }
     let mask = size - 1
     for i in 0..members.len() {
-        let h = mix(string_hash(members[i].key.copy()))
+        let h = mix(string_hash(members[i].key))
         var place = usize.wrap(i64(h) & i64.wrap(mask))
         while slots[place] != -1 {
             place = (place + 1) & mask
         }
-        slots[place] = i64.wrap(i)
+        slots[place] = i32.wrap(i)
     }
     var out = List<Member>()
+    out.reserve(members.len())
     var place = size
     while place > 0 {
         place -= 1
-        if slots[place] != -1 {
-            let m = members[usize.wrap(slots[place])].copy()
-            out.push(m)
+        let idx = slots[place]
+        if idx != -1 {
+            out.push(members[usize.wrap(idx)].copy())
         }
     }
     return out
@@ -2623,10 +3089,13 @@ fn mix(x: i32) -> i32 {
 
 // Whether the registry `registry` has the tag `id`.
 fn has_tag(r: Registries, registry: String, id: Identifier) -> bool {
-    if let s = r.find(registry.copy()) {
+    if let b = fast_builtin_index(r, registry) {
+        return r.builtin[b].has_tag(id)
+    }
+    if let s = r.find(registry) {
         return r.synced[s].has_tag(id)
     }
-    if let w = r.find_world(registry.copy()) {
+    if let w = r.find_world(registry) {
         return r.world[w].has_tag(id)
     }
     if let b = r.find_builtin(registry) {
@@ -2639,34 +3108,54 @@ fn has_tag(r: Registries, registry: String, id: Identifier) -> bool {
 // of `hint`, a key given as an ID found as its whole ID; then those `hint` doesn't give, in `m`'s
 // order.
 fn ordered(m: JavaHashMap<String, Tag>, hint: Json) -> List<(String, Json)> {
+    var out = List<(String, Json)>()
+    out.reserve(m.len())
+    if hint == Json.Null {
+        for (k, _) in m {
+            out.push((k.copy(), Json.Null))
+        }
+        return out
+    }
     if m.keeps_order() {
-        var out = List<(String, Json)>()
         for (k, _) in m {
             out.push((k.copy(), hint_for(hint, k)))
         }
         return out
     }
-    var out = List<(String, Json)>()
-    var seen = List<String>()
-    match hint {
-        Json.Object(members) => {
+    if let Json.Object(members) = hint {
+        if members.len() > 8 {
+            var seen = Set<String>()
             for each in members {
-                var k = each.key.copy()
-                if not m.contains(k.copy()) {
-                    k = whole_key(k)
-                }
-                if m.contains(k.copy()) and not seen.contains(k) {
-                    seen.push(k.copy())
+                let k = if m.contains(each.key) { each.key.copy() } else { whole_key(each.key) }
+                if m.contains(k) and not seen.contains(k) {
+                    seen.insert(k.copy())
                     out.push((k, each.value.copy()))
                 }
             }
-        },
-        _ => {},
+            for (k, _) in m {
+                if not seen.contains(k) {
+                    out.push((k.copy(), Json.Null))
+                }
+            }
+            return out
+        }
+        var seen = List<String>()
+        for each in members {
+            let k = if m.contains(each.key) { each.key.copy() } else { whole_key(each.key) }
+            if m.contains(k) and not seen.contains(k) {
+                seen.push(k.copy())
+                out.push((k, each.value.copy()))
+            }
+        }
+        for (k, _) in m {
+            if not seen.contains(k) {
+                out.push((k.copy(), Json.Null))
+            }
+        }
+        return out
     }
     for (k, _) in m {
-        if not seen.contains(k) {
-            out.push((k.copy(), Json.Null))
-        }
+        out.push((k.copy(), Json.Null))
     }
     return out
 }
@@ -2674,15 +3163,17 @@ fn ordered(m: JavaHashMap<String, Tag>, hint: Json) -> List<(String, Json)> {
 // The value for `key` in `hint`, an object, matching either the key as written or its whole ID,
 // or `Json.Null` where `hint` has none.
 fn hint_for(hint: Json, key: String) -> Json {
-    match hint {
-        Json.Object(members) => {
-            for each in members {
-                if each.key == key or whole_key(each.key.copy()) == key {
-                    return each.value.copy()
-                }
+    if let Json.Object(members) = hint {
+        for each in members {
+            if each.key == key {
+                return each.value.copy()
             }
-        },
-        _ => {},
+        }
+        for each in members {
+            if whole_key(each.key) == key {
+                return each.value.copy()
+            }
+        }
     }
     return Json.Null
 }
@@ -2690,23 +3181,41 @@ fn hint_for(hint: Json, key: String) -> Json {
 // A key as a whole ID, with the `!` of a component taken away kept.
 fn whole_key(key: String) -> String {
     let removed = key.starts_with("!")
-    let rest = if removed { key[1..].copy() } else { key.copy() }
-    return match Identifier.parse(rest) {
-        ok(id) => if removed { "!{id.to_string()}" } else { id.to_string() },
+    let start = if removed { 1usize } else { 0usize }
+    // Fast path for canonical `minecraft:<ascii_path>` (or `!minecraft:<ascii_path>`).
+    if key.len() > start + 10 and key[start..start + 10] == "minecraft:" {
+        var valid = true
+        for i in (start + 10)..key.len() {
+            let b = key.byte_at(i)
+            let ok_ch = (b >= 97u8 and b <= 122u8) or (b >= 48u8 and b <= 57u8) or b == 95u8 or b == 45u8 or b == 46u8 or b == 47u8
+            if not ok_ch {
+                valid = false
+                break
+            }
+        }
+        if valid {
+            return key.copy()
+        }
+    }
+    if removed {
+        return match Identifier.parse(key[1..]) {
+            ok(id) => "!{id.to_string()}",
+            err(_) => key.copy(),
+        }
+    }
+    return match Identifier.parse(key) {
+        ok(id) => id.to_string(),
         err(_) => key.copy(),
     }
 }
 
 fn member_of(hint: Json, name: String) -> Json {
-    match hint {
-        Json.Object(members) => {
-            for m in members {
-                if m.key == name {
-                    return m.value.copy()
-                }
+    if let Json.Object(members) = hint {
+        for m in members {
+            if m.key == name {
+                return m.value.copy()
             }
-        },
-        _ => {},
+        }
     }
     return Json.Null
 }
@@ -2721,10 +3230,10 @@ fn item_at(hint: Json, i: usize) -> Json {
 // A saved offer's or cost's whole number `name`, `default` where it was saved without it, as its
 // codec leaves a default out.
 fn offer_int(m: JavaHashMap<String, Tag>, name: str, default: i32) -> i32 {
-    if not m.contains(String(name)) {
-        return default
+    if let v = m.find(name) {
+        return v.number_int() ?? default
     }
-    return m[String(name)].number_int() ?? default
+    return default
 }
 
 fn compound_of(value: Tag) -> JavaHashMap<String, Tag> {
@@ -2741,16 +3250,19 @@ fn list_of(value: Tag) -> List<Tag> {
     match value {
         Tag.List(items) => return items.copy(),
         Tag.ByteArray(a) => {
+            out.reserve(a.len())
             for v in a {
                 out.push(Tag.Byte(v))
             }
         },
         Tag.IntArray(a) => {
+            out.reserve(a.len())
             for v in a {
                 out.push(Tag.Int(v))
             }
         },
         Tag.LongArray(a) => {
+            out.reserve(a.len())
             for v in a {
                 out.push(Tag.Long(v))
             }
@@ -2760,16 +3272,9 @@ fn list_of(value: Tag) -> List<Tag> {
     return out
 }
 
-fn field_tag(value: Tag, name: str) -> Tag {
-    return match value {
-        Tag.Compound(m) => if m.contains(String(name)) { m[String(name)].copy() } else { Tag.End },
-        _ => Tag.End,
-    }
-}
-
 fn has_field(value: Tag, name: str) -> bool {
     return match value {
-        Tag.Compound(m) => m.contains(String(name)),
+        Tag.Compound(m) => m.contains(name),
         _ => false,
     }
 }
@@ -2789,35 +3294,82 @@ fn text_of(value: Tag) -> String {
     }
 }
 
-/// The network ID of `entry` in the registry `registry`, both whole IDs: its ID in the
-/// synchronized registry, as clients are sent it, or in the built-in one.
-pub fn network_id(r: Registries, registry: String, entry: String) -> i32? {
-    let id = match Identifier.parse(entry) {
-        ok(id) => id,
-        err(_) => return none,
+fn fast_builtin_index(r: Registries, registry: String) -> usize? {
+    let (idx, path): (usize, str) = match registry {
+        "minecraft:data_component_type" | "data_component_type" => (65usize, "data_component_type"),
+        "minecraft:item" | "item" => (8usize, "item"),
+        "minecraft:block" | "block" => (5usize, "block"),
+        "minecraft:entity_type" | "entity_type" => (7usize, "entity_type"),
+        "minecraft:sound_event" | "sound_event" => (1usize, "sound_event"),
+        "minecraft:mob_effect" | "mob_effect" => (3usize, "mob_effect"),
+        "minecraft:potion" | "potion" => (9usize, "potion"),
+        "minecraft:particle_type" | "particle_type" => (10usize, "particle_type"),
+        "minecraft:block_entity_type" | "block_entity_type" => (11usize, "block_entity_type"),
+        "minecraft:attribute" | "attribute" => (20usize, "attribute"),
+        "minecraft:data_component_predicate_type" | "data_component_predicate_type" => (68usize, "data_component_predicate_type"),
+        "minecraft:map_decoration_type" | "map_decoration_type" => (69usize, "map_decoration_type"),
+        "minecraft:consume_effect_type" | "consume_effect_type" => (76usize, "consume_effect_type"),
+        "minecraft:fluid" | "fluid" => (2usize, "fluid"),
+        "minecraft:game_event" | "game_event" => (0usize, "game_event"),
+        _ => return none,
     }
-    if let s = r.find(registry.copy()) {
-        return r.synced[s].network_id(id)
-    }
-    if let b = r.find_builtin(registry) {
-        return r.builtin[b].tagged_id(id)
+    if idx < r.builtin.len() and r.builtin[idx].name.path == path {
+        return some(idx)
     }
     return none
 }
 
-/// The entry with the network ID `id` in the registry `registry`, its whole ID, or `none`.
-pub fn entry_of(r: Registries, registry: String, id: i32) -> String? {
+fn network_id_str(r: Registries, registry: String, entry: String) -> i32? {
+    if let b = fast_builtin_index(r, registry) {
+        if let id = r.builtin[b].id_named(entry) {
+            return some(id)
+        }
+        let ok(parsed) = Identifier.parse(entry) else return none
+        return r.builtin[b].tagged_id(parsed)
+    }
+    if let s = r.find(registry) {
+        if let id = r.synced[s].id_named(entry) {
+            return some(id)
+        }
+        let ok(parsed) = Identifier.parse(entry) else return none
+        return r.synced[s].network_id(parsed)
+    }
+    if let b = r.find_builtin(registry) {
+        if let id = r.builtin[b].id_named(entry) {
+            return some(id)
+        }
+        let ok(parsed) = Identifier.parse(entry) else return none
+        return r.builtin[b].tagged_id(parsed)
+    }
+    return none
+}
+
+fn entry_of_str(r: Registries, registry: String, id: i32) -> String? {
     if id < 0 {
         return none
     }
     let i = usize.wrap(id)
-    if let s = r.find(registry.copy()) {
+    if let b = fast_builtin_index(r, registry) {
+        return r.builtin[b].name_of(i)
+    }
+    if let s = r.find(registry) {
         return r.synced[s].network_name(i)
     }
     if let b = r.find_builtin(registry) {
         return r.builtin[b].name_of(i)
     }
     return none
+}
+
+/// The network ID of `entry` in the registry `registry`, both whole IDs: its ID in the
+/// synchronized registry, as clients are sent it, or in the built-in one.
+pub fn network_id(r: Registries, registry: String, entry: String) -> i32? {
+    return network_id_str(r, registry, entry)
+}
+
+/// The entry with the network ID `id` in the registry `registry`, its whole ID, or `none`.
+pub fn entry_of(r: Registries, registry: String, id: i32) -> String? {
+    return entry_of_str(r, registry, id)
 }
 
 /// Whether what's written for a client is filtered: a plugin registered component types, which
