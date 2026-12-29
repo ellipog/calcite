@@ -116,13 +116,16 @@ Mit einer Spezifikation kannst du mehr festlegen als mit `@command`, etwa einen 
 
 Gibt ein Befehlsaufruf `COMMAND_ANSWER_UNKNOWN` zurück, gilt der Befehl für den Absender als unbekannt. Er erhält die übliche Servermeldung für unbekannte Befehle.
 
-Jedes Argument hat einen Namen (`name`) und einen Parser (`parser`). Optional kannst du `props` angeben und mit `suggest: "ask_server"` Vorschläge vom Plugin anfordern. Zur Auswahl stehen die Vanilla-Parser `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` und `word`.
+Jedes Argument hat einen Namen (`name`) und einen Parser (`parser`). Optional kannst du `props` angeben und mit `suggest: "ask_server"` Vorschläge vom Plugin anfordern. Zur Auswahl stehen die Vanilla-Parser `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `pattern`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` und `word`.
 
 Welche Angaben du in `props` machen kannst, hängt vom Parser ab.
 
 - `integer`, `long`, `float` und `double` akzeptieren `min` und `max` im jeweiligen Zahlentyp. Beide Werte müssen endlich sein und `min` darf nicht größer als `max` sein. Zahlen außerhalb dieser Grenzen weist der Client schon vor dem Senden zurück.
 - `entity` akzeptiert die Byte-Werte `single` (nur ein Treffer) und `players` (nur Spieler).
 - Bei `resource` gibst du mit `registry` an, in welcher Registry die ID enthalten sein muss.
+- `pattern` prüft `props.pattern` auf Client und Server. Das optionale `props.error` enthält Text mit Formatierung bis zu 256 UTF-8-Bytes. Die SDK-Funktion `pattern_arg(name, pattern, error, ask_server)` nimmt einen `Text` oder `none` an und fordert standardmäßig keine Vorschläge an. Client und Server zeigen `props.error`, wenn am Anfang des Arguments nichts passt. Passt nur der erste Teil, etwa bei `vault:main!`, zeigen sie die Minecraft-Meldung über ein fehlendes Leerzeichen. Lies den Treffer mit `arg_text` oder wandle ihn mit `arg_parsed<T>` um. Beantworte Anfragen nach Vorschlägen, bevor du unvollständige Eingaben verarbeitest.
+
+  Das Muster und sein längster Treffer dürfen jeweils höchstens 128 ASCII-Zeichen haben. Erlaubt sind Buchstaben, Ziffern, `_`, `-`, `:`, `/` und `#`. In einer Klasse `[...]` sind auch `.` und aufsteigende Bereiche innerhalb von `a-z`, `A-Z` oder `0-9` erlaubt. Setze einen wörtlichen Bindestrich in einer Klasse ans Ende. Wiederhole ein Zeichen oder eine Klasse mit `{n}` oder `{min,max}`. Verwende positive Dezimalzahlen ohne führende Nullen, wobei `min` höchstens `max` ist. Nach einer variablen Wiederholung dürfen das nächste Zeichen oder die nächste Klasse keine Zeichen mit ihr gemeinsam haben. So akzeptiert `[a-z0-9_.-]{1,16}:[a-z0-9_./-]{1,64}` etwa `vault:main/blue-2.0`.
 
 Dieser Plugin-Baustein registriert den Befehl `/kit give <player> <count>` und begrenzt die Anzahl auf 1 bis 64.
 

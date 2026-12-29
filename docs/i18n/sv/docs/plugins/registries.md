@@ -87,6 +87,12 @@ De här anropen fungerar bara i den globala instansen medan pluginen laddas. `re
 
 `id_resolve` hittar egna poster via namn, som den hittar vanilla-poster.
 
+## Spelhändelser {#game-events}
+
+Använd `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` i valfritt anropssammanhang för att hämta handtaget för ett steg. Skicka det till `ctx.game_event_info` för att läsa räckvidden (`range`) på 16 block och frekvensen (`frequency`) på 1. Det kräver ingen extra behörighet. Ett insticksprogram med en live-instans kan skicka händelsen med `live_game_event`.
+
+Räckvidden avgör vilka chunksektioner servern söker i. Varje lyssnare kontrollerar också sitt eget avstånd. Använd `id_in_tag` för att kontrollera datapaketens aktuella taggar. Frekvensen 0 betyder att händelsen saknar vibrationsfrekvens. Ett insticksprograms egen händelse ger `unsupported`.
+
 ## Vad som kan registreras {#what-can-be-registered}
 
 | Register | Definitionsnycklar |

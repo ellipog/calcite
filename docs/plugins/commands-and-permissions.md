@@ -116,13 +116,16 @@ A spec gives commands more than `@command` can, such as a path of several words 
 
 A command call that returns `COMMAND_ANSWER_UNKNOWN` says there's no such command for the sender, who gets the server's own answer for an unknown one.
 
-Each argument has a `name`, a `parser`, optional `props` and, with `suggest: "ask_server"`, completions from the plugin. The parsers are vanilla's: `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` and `word`.
+Each argument has a `name`, a `parser`, optional `props` and, with `suggest: "ask_server"`, completions from the plugin. The parsers are vanilla's: `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `pattern`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` and `word`.
 
 `props` depends on the parser:
 
 - `integer`, `long`, `float` and `double` take `min` and `max`, as the parser's own type. Both must be finite, and `min` no more than `max`. The client refuses a number outside them before it's sent.
 - `entity` takes the bytes `single` (one match only) and `players` (players only).
 - `resource` takes `registry`, the registry the ID must be in.
+- `pattern` checks `props.pattern` on the client and server. Optional `props.error` is text markup up to 256 UTF-8 bytes. The SDK helper `pattern_arg(name, pattern, error, ask_server)` takes a `Text` or `none` and defaults to no suggestions. The client and server show `props.error` when nothing matches at the start of the argument. If only the first part matches, as in `vault:main!`, they show Minecraft's own message about a missing space. Use `arg_text` to read the match or `arg_parsed<T>` to convert it. Answer completion requests before parsing partial input.
+
+  Both the pattern and its longest match are limited to 128 ASCII characters. Use letters, digits, `_`, `-`, `:`, `/` and `#`. A class `[...]` also accepts `.` and ascending ranges within `a-z`, `A-Z` or `0-9`. Put a literal hyphen last in a class. Repeat a character or class with `{n}` or `{min,max}` using positive decimal counts without leading zeros, with `min` at most `max`. After a variable repeat, the next character or class must share no characters with it. For example, `[a-z0-9_.-]{1,16}:[a-z0-9_./-]{1,64}` accepts `vault:main/blue-2.0`.
 
 This part registers `/kit give <player> <count>`, with a count from 1 to 64:
 

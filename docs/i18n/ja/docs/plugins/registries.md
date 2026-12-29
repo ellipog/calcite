@@ -87,6 +87,12 @@ grant = ["registries"]
 
 `id_resolve` は、バニラのエントリと同じようにカスタムエントリを名前で検索します。
 
+## ゲームイベント {#game-events}
+
+どのスコープでも `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` で足音のハンドルを取得できます。これを `ctx.game_event_info` に渡すと、範囲（`range`）は 16 ブロック、周波数（`frequency`）は 1 と分かります。読み取りに追加の権限は不要です。ライブプラグインは `live_game_event` でイベントを送信できます。
+
+範囲はサーバーが探すチャンクセクションを決めます。各リスナーも自身との距離を確認します。現在のデータパックのタグは `id_in_tag` で確認できます。周波数 0 は、そのイベントに振動の周波数がないことを示します。プラグイン独自のイベントでは `unsupported` が返ります。
+
 ## 登録できるもの {#what-can-be-registered}
 
 | レジストリ | 定義のキー |

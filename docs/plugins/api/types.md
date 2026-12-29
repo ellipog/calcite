@@ -1861,3 +1861,12 @@ What `data_folder_stat` found. 24 bytes, aligned to 8.
 | `modified` | `i64` | 8 | When it was last changed, in milliseconds since 1970. |
 | `kind` | `u32` | 16 | A `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Zero. |
+
+### GameEventInfo
+
+How the server notifies listeners of a built-in game event. 8 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `range` | `i32` | 0 | The radius in blocks used to find sections with listeners. Each listener also checks its own range. |
+| `frequency` | `i32` | 4 | The vibration frequency, 1 through 15, or 0 for an event with no vibration frequency. |

@@ -1861,3 +1861,12 @@ Lo que encontró `data_folder_stat`. 24 bytes, con alineación de 8.
 | `modified` | `i64` | 8 | Cuándo cambió por última vez, en milisegundos desde 1970. |
 | `kind` | `u32` | 16 | Un `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Cero. |
+
+### GameEventInfo
+
+Cómo avisa el servidor a los receptores de un evento de juego integrado. 8 bytes, con alineación de 4.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `range` | `i32` | 0 | Radio en bloques para buscar secciones con receptores. Cada receptor también comprueba su propio alcance. |
+| `frequency` | `i32` | 4 | Frecuencia de vibración de 1 a 15, o 0 si el evento carece de frecuencia de vibración. |

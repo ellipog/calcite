@@ -87,6 +87,12 @@ These calls work only in the global instance while the plugin loads. `recipe_reg
 
 `id_resolve` finds custom entries by name, as it finds vanilla ones.
 
+## Game events
+
+In any scope, use `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` to get a step's handle. Pass it to `ctx.game_event_info` to read its `range` of 16 blocks and its `frequency` of 1. Reading these values needs no extra capability. To send the event, a live plugin can call `live_game_event`.
+
+The range tells the server which chunk sections to search. Each listener also checks its own distance. Use `id_in_tag` to check the current data pack tags. A frequency of 0 means the event has no vibration frequency. A plugin's own event returns `unsupported`.
+
 ## What can be registered
 
 | Registry | Definition keys |
