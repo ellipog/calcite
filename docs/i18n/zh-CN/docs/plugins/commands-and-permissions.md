@@ -123,7 +123,7 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 - `integer`、`long`、`float` 和 `double` 接受 `min` 和 `max`，类型与解析器相同。两者都必须是有限值，且 `min` 不能大于 `max`。客户端会在发送之前拒绝超出范围的数字。
 - `entity` 接受字节 `single`（只能匹配一个）和 `players`（仅限玩家）。
 - `resource` 接受 `registry`，即 ID 必须所在的注册表。
-- `pattern` 在客户端和服务器上检查 `props.pattern`。可选的 `props.error` 接受带标记的文本，最多为 256 个 UTF-8 字节。SDK 函数 `pattern_arg(name, pattern, error, ask_server)` 接受 `Text` 或 `none`，默认不请求补全建议。用 `arg_text` 读取匹配结果，或用 `arg_parsed<T>` 转换结果。请先响应补全请求，再解析尚未输完的内容。
+- `pattern` 在客户端和服务器上检查 `props.pattern`。可选的 `props.error` 接受带标记的文本，最多为 256 个 UTF-8 字节。SDK 函数 `pattern_arg(name, pattern, error, ask_server)` 接受 `Text` 或 `none`，默认不请求补全建议。当参数开头没有任何内容匹配时，客户端和服务器会显示 `props.error`。如果只有前一部分匹配，例如 `vault:main!`，则显示 Minecraft 自带的缺少空格的提示。用 `arg_text` 读取匹配结果，或用 `arg_parsed<T>` 转换结果。请先响应补全请求，再解析尚未输完的内容。
 
   模式及其最长匹配结果均不得超过 128 个 ASCII 字符。可以使用字母、数字、`_`、`-`、`:`、`/` 和 `#`。字符类 `[...]` 中还可使用 `.` 和位于 `a-z`、`A-Z` 或 `0-9` 内的升序范围。表示连字符本身时，将其放在字符类末尾。用 `{n}` 或 `{min,max}` 指定字符或字符类的重复次数。次数必须是无前导零的十进制正整数，且 `min` 不大于 `max`。重复次数可变时，紧随其后的字符或字符类不能与其包含相同字符。例如，`[a-z0-9_.-]{1,16}:[a-z0-9_./-]{1,64}` 可以匹配 `vault:main/blue-2.0`。
 
