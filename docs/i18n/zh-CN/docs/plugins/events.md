@@ -647,11 +647,11 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 
 默认情况下，该插件跟踪的所有只能取出物品的虚拟菜单（`take` 非零，`put` 为零）都会执行这项检查。要将检查范围限定为传给 `inventory_track_virtual` 的特定键，请在 `plugin.toml` 顶层设置 `reserved_loot_view = 7` 或 `reserved_loot_view = [7, 9]`。可指定 1 至 32 个非负整数键。
 
-要在同一菜单中保护存入和取出物品的操作，请在 `plugin.toml` 顶层设置 `reserved_loot_deposits = true`，并在 `reserved_loot_view` 中明确指定键。对于使用指定键的受跟踪菜单，只要 `put` 和 `take` 掩码均不为零，就会执行相同的检查。此设置默认为 `false`。允许存入物品前，请先确认服务器版本。旧版服务器即使支持 API 1.62，也可能忽略此设置。
+要在同一菜单中保护存入和取出物品的操作，请在 `plugin.toml` 顶层设置 `reserved_loot_deposits = true`，并在 `reserved_loot_view` 中明确指定键。对于使用指定键的受跟踪菜单，只要 `put` 和 `take` 掩码均不为零，就会执行相同的检查。此设置默认为 `false`。此键需要 `api_version = "1.70"`。更旧的服务器仍会加载插件，但会忽略此键，不经询问就允许存入。为避免这种情况，请在 `ctx.abi_version()` 小于 `0x10046`（即 1.70）时让插件加载失败。
 
 对于可存取物品的菜单，在仅发给所有者的 `loot_prepare` 调用中，`inventory` 是本次点击生效后上方物品槽的只读预览。如果无法保存这些物品槽，请拒绝此次点击。预览并不表示物品已转移。
 
-从 API 1.62 起，请在这些菜单的 `"inventory_click"` 中检查 `reserved_by` 和 `reserved_view`。只有预留容器的插件可以设置 `loot_approve = true`，且两次调用都必须设置。其他检查通过后，只有该插件会收到带有 `loot_prepare = true` 的第二次调用。批准第二次调用前，先记录待处理的物品转移操作。两次调用中均可在返回前设置 `loot_approve = false` 撤回批准。收到相应的 `"virtual_menu"` 通知后，请先保存实际槽位内容，再允许下一次物品转移。
+从 API 1.62 起，请在这些菜单的 `"inventory_click"` 中检查 `reserved_by` 和 `reserved_view`。只有预留容器的插件可以设置 `loot_approve = true`，且两次调用都必须设置。其他检查通过后，只有该插件会收到带有 `loot_prepare = true` 的第二次调用。批准第二次调用前，先记录待处理的物品转移操作。两次调用中均可在返回前设置 `loot_approve = false` 撤回批准。收到相应的 `"virtual_menu"` 通知后，请先保存实际槽位内容，再允许下一次物品转移。如果没有收到该通知（例如玩家被传送走），下一次点击的首次 `"inventory_click"` 调用会在 `inventory` 中提供当前槽位内容。`closed` 阶段提供最终内容。
 
 无论是打开预留容器还是点击菜单，只要有插件否决、缺少批准或任一有否决权的处理函数出错，操作就会中止。
 
