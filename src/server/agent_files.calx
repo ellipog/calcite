@@ -16,21 +16,23 @@ const ANSWER_MAX: usize = 65536
 const ENTRIES: i64 = 100
 const ENTRIES_MAX: i64 = 500
 
-/// What `call` answers, where it's one of these tools, for the server in the folder `dir`.
-pub fn run_file_call(dir: String, secrets: Secrets, call: AgentCall) -> AgentAnswer? {
-    return match call.tool {
-        "search_log" => some(search_log(dir, secrets, call.arguments)),
-        "server_settings" => some(settings(dir)),
-        _ => none,
-    }
+/// Whether `call` is for one of these tools.
+pub fn is_file_call(call: AgentCall) -> bool {
+    return call.tool == "search_log" or call.tool == "server_settings"
+}
+
+/// What `call`, for one of these tools, answers for the server in the folder `dir`.
+pub fn run_file_call(dir: String, secrets: Secrets, call: AgentCall) -> AgentAnswer {
+    return if call.tool == "search_log" { search_log(dir, secrets, call.arguments) } else { settings(dir) }
 }
 
 // How serious a log's line is, 0 up to INFO, 1 for WARN and 2 above, or none where the line goes on
 // from the one before, as a trace does.
 fn severity(line: String) -> i32? {
     if line.len() < 14 or line.byte_at(0) != b'[' or line.byte_at(9) != b']' or line.byte_at(11) != b'[' { return none }
-    let end = line.find("]: ") else return none
-    let head = line[11..end]
+    // A name or a chat line can have a line break in it, so this may be anything a player wrote.
+    let end = line[11..].find("]: ") else return none
+    let head = line[11..11 + end]
     let slash = head.find_last("/") else return none
     return some(match head[slash + 1..] {
         "WARN" => 1,
@@ -47,8 +49,8 @@ fn cut(text: String, most: usize) -> String {
     return "{text[..end]}..."
 }
 
-// The end of the log at `path`, from the start of a line, and whether that's all of it.
-fn log_end(path: String) -> (String, bool) ! FsError {
+// The end of the log at `path` as whole lines, none where it isn't UTF-8, and whether that's all of it.
+fn log_end(path: String) -> (String?, bool) ! FsError {
     let size = (try metadata(path)).size
     let from = size.saturating_sub(LOG_READ)
     let bytes = try read_part(path, from, usize.wrap(LOG_READ))
@@ -57,7 +59,10 @@ fn log_end(path: String) -> (String, bool) ! FsError {
         while start < bytes.len() and bytes[start] != b'\n' { start += 1 }
         start = (start + 1).min(bytes.len())
     }
-    return (String.from_utf8(bytes[start..].copy()) ?? String(), from == 0)
+    // Its last line may be half written, and half a secret isn't found as one.
+    var end = bytes.len()
+    while end > start and bytes[end - 1] != b'\n' { end -= 1 }
+    return (String.from_utf8(bytes[start..end].copy()), from == 0)
 }
 
 fn search_log(dir: String, secrets: Secrets, arguments: Json) -> AgentAnswer {
@@ -77,10 +82,11 @@ fn search_log(dir: String, secrets: Secrets, arguments: Json) -> AgentAnswer {
     }
     if most < 1 or most > ENTRIES_MAX { return AgentAnswer.Failed("most has to be a whole number from 1 to {ENTRIES_MAX}") }
     let path = "{dir}/logs/latest.log"
-    let (raw, whole) = match log_end(path) {
+    let (read, whole) = match log_end(path) {
         ok(r) => r,
         err(e) => return AgentAnswer.Failed("The log couldn't be read: {e}"),
     }
+    let raw = read else return AgentAnswer.Failed(String("The log isn't UTF-8"))
     // Hidden before it's searched, so whether something's found never tells what a secret is.
     let text = secrets.scrub_text(raw)
     let wanted = contains.to_lower_root()
@@ -165,6 +171,11 @@ fn the_log_is_searched() {
     for bad in [#"{"most":0}"#, #"{"most":501}"#, #"{"most":"1"}"#, #"{"level":"loud"}"#, #"{"contains":1}"#] {
         if let AgentAnswer.Data(got) = search_log(dir, secrets, parse(bad)!) { panic("{bad}: {got}") }
     }
+
+    // What a player's name with line breaks left, and a line that's half written.
+    write_text("{dir}/logs/latest.log", "{lines[4]}\n[a]: aaaa] [bb\n[12:00:00] [é]: x\n{lines[1][..45]}")!
+    let AgentAnswer.Data(odd) = search_log(dir, secrets, parse("\{\}")!) else panic("odd lines")
+    assert(odd.pointer("/entries/from_player")!.as_str()! == "{lines[4]}\n[a]: aaaa] [bb\n[12:00:00] [é]: x", "{odd}")
 
     // Only the end of a long one is read, from the start of a line, and an answer stays small.
     let long = "[12:00:00] [Server thread/INFO]: {"é".repeat(3000)}\n"

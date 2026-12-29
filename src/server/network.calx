@@ -12855,6 +12855,9 @@ pub struct Network {
     agents_broken: String? = none
     agents_to: Sender<ToManagement>? = none
     agents_waker: Waker? = none
+    // Whether the agents' thread has heard that the server runs, and their calls still to run.
+    agents_told: bool = false
+    agent_jobs: Deque<Job> = Deque<Job>()
     see_stamps: Box<SeeStamps>? = none
 }
 
@@ -182160,8 +182163,26 @@ impl Network {
     pub fn reach_agents(mut self, to: own Sender<ToManagement>, waker: Waker) {
         self.agents_to = some(to)
         self.agents_waker = some(waker)
-        // Its calls can run from here on.
-        self.tell_agents(ToManagement.Ready)
+    }
+
+    /// Runs what the management server's clients asked for, all of vanilla's, and then what agents
+    /// did, for `AGENTS_NS` or one call: `calcite.calx` calls it each time round its loop. The rest
+    /// waits for the next time, so agents that ask on and on don't hold up the ticks (CAL-3676).
+    pub fn run_rpc_jobs(mut self, jobs: mut Receiver<Job>) {
+        if not self.agents_told {
+            if self.agents_to != none {
+                self.agents_told = true
+                self.tell_agents(ToManagement.Running)
+            }
+        }
+        while let job = jobs.next() {
+            if job.agent == none { self.rpc_job(job) } else { self.agent_jobs.push_last(job) }
+        }
+        let began = unsafe { Instant.now() }
+        while let job = self.agent_jobs.pop_first() {
+            self.rpc_job(job)
+            if unsafe { Instant.now() }.nanos_since(began) >= AGENTS_NS { break }
+        }
     }
 
     fn tell_agents(mut self, m: own ToManagement) {
@@ -182584,6 +182605,11 @@ impl Network {
     }
 }
 
+// How long agents' calls run each time round the server's loop, unless one alone takes longer, and
+// the most of an entity's name that they see.
+const AGENTS_NS: u64 = 2000000
+const AGENT_NAME_MAX: usize = 256
+
 // What AI agents' tools read (CAL-3676).
 impl AgentView for Network {
     fn agent_ticks(self) -> AgentTicks {
@@ -182603,7 +182629,12 @@ impl AgentView for Network {
     }
 
     fn agent_memory(self) -> AgentMemory {
-        return AgentMemory { used: unsafe { process_memory() }, limit: unsafe { process_memory_limit() }, dimensions: self.world_counts(false).0 }
+        let there = self.agent_dimensions()
+        var dimensions = List<DimSnapshot>()
+        for d in self.world_counts(false).0 {
+            if there.contains(d.id) { dimensions.push(d.copy()) }
+        }
+        return AgentMemory { used: unsafe { process_memory() }, limit: unsafe { process_memory_limit() }, dimensions: dimensions }
     }
 
     fn agent_plugins(self) -> List<PluginRow> {
@@ -182622,6 +182653,10 @@ impl AgentWorld for Network {
             if not d.inactive { out.push(d.id.to_string()) }
         }
         return out
+    }
+
+    fn agent_loaded(self, d: usize, chunk: ChunkPos) -> bool {
+        return self.levels[d].full(chunk)
     }
 
     fn agent_block(self, d: usize, x: i32, y: i32, z: i32) -> u32? {
@@ -182651,7 +182686,7 @@ impl AgentWorld for Network {
             for (kind, uuid, place, name) in es.list.listed(|x, y, z| if let b = area { b.holds(x, y, z) } else { true }, left, mut out.counts) {
                 var called: String? = none
                 if let tag = name {
-                    if let ok(c) = Component.from_nbt(tag) { called = some(c.get_string(self.lang)) }
+                    if let ok(c) = Component.from_nbt(tag) { called = some(c.short_string(self.lang, AGENT_NAME_MAX)) }
                 }
                 out.listed.push(AgentEntity { kind: kind.copy(), uuid: "{Uuid.new(uuid.0, uuid.1)}", x: place.0, y: place.1, z: place.2, name: called })
             }

@@ -5,11 +5,13 @@ module test.agents_world
 
 import server.agent_mcp.{AgentAnswer, AgentCall, mcp_answer}
 import server.agent_tools.{run_agent_call}
-import server.agents.{AgentLevel}
+import server.agents.{Agent, AgentLevel, Agents}
+import server.management.{Job, ToManagement}
 import std.bytes.{from_base64}
 import std.crypto.{RsaKey}
 import std.image.{Color, Image}
 import std.json.{Json, parse}
+import std.net.{Net}
 import std.time.{Instant}
 import test.support.hostile.{Rig, answer, load_vanilla_data, one_player, stopped}
 
@@ -51,6 +53,33 @@ fn at(map: Image, x: i32, z: i32) -> Color {
     return map.get(usize.wrap((x + 64) * 4 + 1), usize.wrap((z + 64) * 4 + 1))
 }
 
+// Agents that ask on and on leave the server's loop its time: a pass runs some of their calls and all of
+// vanilla's, and the rest come later.
+fn crowded(rig: mut Rig) {
+    var told = Receiver<ToManagement>()
+    let net = Net.new()!
+    let agent = Agent { name: String("scout"), digest: String("d"), level: AgentLevel.Look, made: 0 }
+    rig.server.set_agents(some(Agents { dir: String("build/none"), list: [agent] }), none)
+    rig.server.reach_agents(told.sender(), net.waker()!)
+    var jobs = Receiver<Job>()
+    var to = jobs.sender()
+    let area = parse(#"{"x1":0,"y1":-64,"z1":0,"x2":31,"y2":-33,"z2":31}"#)!
+    for k in 1..=60u64 { to.send(Job { conn: 1, client: 1, runs: [], agent: some(AgentCall { agent: String("scout"), digest: String("d"), level: AgentLevel.Look, tool: String("read_blocks"), arguments: area.copy(), number: k }) }) }
+    var passes = 0
+    var answered = 0
+    while answered < 60 {
+        rig.server.run_rpc_jobs(mut jobs)
+        passes += 1
+        var now = 0
+        while let m = told.next() {
+            if let ToManagement.Answered(_, _) = m { now += 1 }
+        }
+        assert(now > 0 and now < 30, "a pass ran {now} calls")
+        answered += now
+    }
+    println("60 calls took {passes} passes")
+}
+
 pub fn main() {
     let v = load_vanilla_data()
     let (made, _) = one_player(v, RsaKey.generate(1024), "agents-world", "Bo", true)
@@ -67,6 +96,10 @@ pub fn main() {
     refused(mut rig, "read_blocks", #"{"x1":0,"y1":-64,"z1":0,"x2":32,"y2":-33,"z2":31}"#, "33792 blocks")
     refused(mut rig, "read_blocks", #"{"x1":100000,"y1":-64,"z1":0,"x2":100001,"y2":-60,"z2":1}"#, "isn't loaded")
     refused(mut rig, "read_blocks", #"{"dimension":"minecraft:moon","x1":0,"y1":0,"z1":0,"x2":0,"y2":0,"z2":0}"#, "There are minecraft:overworld")
+    // What the agent gave as the name isn't in the answer, where a secret in it would be hidden.
+    let AgentAnswer.Failed(why) = asked(mut rig, "list_entities", #"{"dimension":"guess"}"#) else panic("a dimension named guess")
+    assert(not why.contains("guess"), why)
+    refused(mut rig, "read_blocks", #"{"x1":100000,"y1":400,"z1":0,"x2":100001,"y2":401,"z2":1}"#, "isn't loaded")
 
     let near = data(mut rig, "list_entities", #"{"x1":0,"y1":-60,"z1":0,"x2":10,"y2":-50,"z2":10}"#)
     check("{near.get("total")!} {near.get("counts")!}", #"2 {"minecraft:pig":1,"minecraft:player":1}"#, "the entities near")
@@ -74,6 +107,14 @@ pub fn main() {
     let all = data(mut rig, "list_entities")
     check("{all.get("total")!}", "3", "all the entities")
     refused(mut rig, "list_entities", #"{"x1":1}"#, "y1 is missing")
+
+    // A name that grows as it's written out, and one that's large as it is.
+    var grows = String("\{text:\"xxxxxxxxxxxxxxxx\"\}")
+    for _ in 0..6 { grows = "\{translate:\"none\",fallback:\"%1$s%1$s%1$s%1$s%1$s%1$s%1$s%1$s\",with:[{grows}]\}" }
+    for name in [grows, "\"{"y".repeat(5000)}\""] { _ = answer(mut rig, "summon marker 30.5 -60 30.5 \{CustomName:{name}\}") }
+    let named = data(mut rig, "list_entities", #"{"x1":30,"y1":-60,"z1":30,"x2":30,"y2":-60,"z2":30}"#)
+    check("{named.pointer("/entities/0/name/from_player")!.as_str()!.len()} {named.pointer("/entities/1/name/from_player")!}", "256 \"[too long to show]\"", "long names")
+    crowded(mut rig)
 
     let (map, about) = picture(mut rig, #"{"x":0,"z":0}"#)
     check("{map.width()} {map.height()} {about.get("west_x")!} {about.get("blocks_per_pixel")!} {about.get("loaded_percent")!}", "512 512 -64 1 100", "the map")

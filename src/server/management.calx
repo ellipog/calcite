@@ -22,7 +22,7 @@ import java.number.{parse_long}
 import json.tree.{Json}
 import server.log.{Level, Log}
 import protocol.ids.{PROTOCOL_VERSION, game_version}
-import server.agent_files.{run_file_call}
+import server.agent_files.{is_file_call, run_file_call}
 import server.agent_mcp.{AgentAnswer, AgentCall, MCP_MAX, MCP_PATH, McpRequest, mcp_answer, read_mcp, speaks}
 import server.agent_secrets.{Secrets}
 import server.agents.{Agent, agent_with, log_agent}
@@ -76,6 +76,8 @@ pub enum ToManagement {
     Status(Json)
     /// The server's made, so methods may run, `notificationManager.setServer`.
     Ready
+    /// The server's loop runs, so agents' calls will be answered (CAL-3676).
+    Running
     /// The heartbeat's period in seconds, none at 0, as `scheduleHeartbeat` sets it.
     Heartbeat(i32)
     /// The agents there are now, after `/agents` changed them.
@@ -127,6 +129,9 @@ const AGENT_CLIENTS: usize = 24
 
 // What of a tool's arguments goes in an agent's log.
 const LOGGED_MAX: usize = 4096
+// How much of an answer an agent has to take in `AGENT_IDLE_NS` to have as long again: about 1 KB a
+// second, so one that takes a byte now and then doesn't keep its connection.
+const AGENT_TAKEN: u64 = 65536
 
 /// The thread, `Task`: its `Net`, listening; who may connect, by the secret, and from which
 /// origins where the secret's given as a subprotocol; and its queues.
@@ -171,6 +176,8 @@ impl Task for Management {
             clients: [],
             numbered: 0,
             ready: false,
+            running: false,
+            files: Deque<AgentCall>(),
             status: status_value(),
             period: 0,
             due: 0,
@@ -291,6 +298,9 @@ struct Serving {
     clients: List<Client>
     numbered: i32
     ready: bool
+    // Whether its loop runs, and the agents' calls that wait for a file.
+    running: bool
+    files: Deque<AgentCall>
     status: Json
     period: i32
     due: u64
@@ -341,6 +351,7 @@ impl Serving {
                     }
                 }
             }
+            if not self.files.is_empty() { wait = 0 }
             self.net.poll(wait, mut events)
             for e in events {
                 match e {
@@ -353,6 +364,7 @@ impl Serving {
             while let m = self.told.next() {
                 self.told_of(m)
             }
+            self.answer_file()
             let after_now = self.now()
             if not self.stopping {
                 for i in 0..self.clients.len() {
@@ -475,6 +487,7 @@ impl Serving {
             ToManagement.Note(text) => self.note(text.copy()),
             ToManagement.Status(text) => self.status = text.copy(),
             ToManagement.Ready => self.ready = true,
+            ToManagement.Running => self.running = true,
             ToManagement.Heartbeat(period) => self.schedule(period),
             ToManagement.Agents(list) => if let side = mut self.agents { side.agents = list.copy() },
             ToManagement.Answered(call, answer) => self.answered(call, answer),
@@ -490,6 +503,7 @@ impl Serving {
                 _ = self.net.stop_listening(self.port)
                 let left = self.open.copy()
                 self.open = []
+                self.files.clear()
                 for asking in left { self.log_done(asking, some(String("The server stopped before this was answered"))) }
                 for i in 0..self.clients.len() {
                     if not self.clients[i].dropping {
@@ -791,14 +805,11 @@ impl Serving {
             },
             McpRequest.Call(id, call) => {
                 if let asking = self.log_call(id, call) {
-                    if let answer = self.file_answer(call) {
-                        self.log_done(asking, failure(answer))
-                        self.agent_reply(i, "200 OK", some(mcp_answer(id, answer)))
-                        return true
-                    }
-                    // Until the server's made nothing runs a call, and if its start fails nothing ever does.
-                    if not self.ready or self.open.len() >= AGENT_CALLS {
-                        let why = String(if self.ready { "Too many calls are waiting, so nothing was done. Try again later" } else { "The server is still starting, so nothing was done. Try again soon" })
+                    // Until the server runs nothing answers a call it's needed for, and if its start fails
+                    // nothing ever does.
+                    let files = is_file_call(call)
+                    if (not self.running and not files) or self.open.len() >= AGENT_CALLS {
+                        let why = String(if self.open.len() >= AGENT_CALLS { "Too many calls are waiting, so nothing was done. Try again later" } else { "The server is still starting, so nothing was done. Try again soon" })
                         self.log_done(asking, some(why.copy()))
                         self.agent_reply(i, "200 OK", some(mcp_answer(id, AgentAnswer.Failed(why))))
                         return true
@@ -807,6 +818,10 @@ impl Serving {
                     numbered.number = asking.call
                     self.clients[i].asking = some(asking.call)
                     self.open.push(asking)
+                    if files {
+                        self.files.push_last(numbered)
+                        return true
+                    }
                     self.jobs.send(Job { conn: self.clients[i].conn.id(), client: self.clients[i].number, runs: [], agent: some(numbered) })
                     self.game.wake()
                 } else {
@@ -831,22 +846,25 @@ impl Serving {
         }
     }
 
-    // Whether an agent whose time is up has taken more of its answer since, and so has as long again.
+    // Whether an agent whose time is up has taken `AGENT_TAKEN` more of its answer since, and so has as
+    // long again.
     fn still_taking(mut self, i: usize) -> bool {
         if self.clients[i].mode != Mode.Agent { return false }
         let taken = self.net.delivered(self.clients[i].conn) else return false
-        // Windows counts a byte now and then for one that has stopped.
-        if taken < self.clients[i].taken + 1024 { return false }
+        if taken < self.clients[i].taken + AGENT_TAKEN { return false }
         self.clients[i].taken = taken
         self.clients[i].used_at = self.now()
         return true
     }
 
-    // What `call` answers where the server's thread isn't needed for it, with every secret hidden.
-    fn file_answer(self, call: AgentCall) -> AgentAnswer? {
-        let side = self.agents.copy() else return none
-        let answer = run_file_call(side.dir, side.secrets, call) else return none
-        return some(without_secrets(side.secrets, answer))
+    // Answers the first call that waits for a file. `serve` has one answered at a time, so everyone
+    // else on this thread is heard in between, vanilla's clients too.
+    fn answer_file(mut self) {
+        let call = self.files.pop_first() else return
+        let side = self.agents.copy() else return
+        var may = false
+        for a in side.agents { may = may or (a.name == call.agent and a.digest == call.digest) }
+        self.answered(call.number, if may { run_file_call(side.dir, side.secrets, call) } else { AgentAnswer.Failed(String("This agent's key was removed")) })
     }
 
     // The call of this number answered by the server's thread, with every secret in the answer hidden.

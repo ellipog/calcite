@@ -192,10 +192,13 @@ impl Env {
 
     // As the server's loop does with what clients asked for.
     fn run_jobs(mut self) {
+        var counted = Receiver<Job>()
+        var on = counted.sender()
         while let job = self.jobs.next() {
             if job.agent != none { self.ran += 1 }
-            self.network.rpc_job(job)
+            on.send(job)
         }
+        self.network.run_rpc_jobs(mut counted)
     }
 
     // The agent's log, once it has `n` lines.
@@ -481,6 +484,32 @@ fn starting(list: List<Agent>, logs: String, key: String) {
     env.stop()
 }
 
+// An agent that asks for search after search doesn't keep the others on the thread waiting.
+fn many_searches(list: List<Agent>, logs: String, key: String) {
+    let env = Env.new(some(list.copy()), true, logs)
+    make_dir_all("{env.logs}/logs")!
+    write_text("{env.logs}/logs/latest.log", "[12:00:00] [Server thread/INFO]: {"long ".repeat(20)}\n".repeat(20000))!
+    var busy = env.open()
+    let one = tool(key, #"{"name":"search_log","arguments":{"contains":"nothing like it"}}"#)
+    env.client.write(busy.conn, one.repeat(40).to_bytes())
+    while busy.buf.is_empty() { env.poll(mut busy) }
+    var other = env.open()
+    env.client.write(other.conn, upgrade(SECRET).to_bytes())
+    let began = unsafe { Instant.now() }
+    while other.buf.is_empty() {
+        assert(unsafe { Instant.now() }.secs_since(began) < 60.0, "no answer beside the searches")
+        var events = List<Event>()
+        env.client.poll(5, mut events)
+        for e in events {
+            if e == Event.Received(busy.conn) { _ = env.client.read(busy.conn, mut busy.buf) }
+            if e == Event.Received(other.conn) { _ = env.client.read(other.conn, mut other.buf) }
+        }
+    }
+    let done = String.from_utf8(busy.buf.copy())!.split("HTTP/1.1 200 OK").len() - 1
+    assert(done < 20, "vanilla's client waited for {done} searches")
+    env.stop()
+}
+
 // An answer that's read slowly isn't cut off for the time it takes, and one that isn't read is.
 fn slowly(list: List<Agent>, logs: String, key: String) {
     var env = Env.new(some(list.copy()), false, logs, idle: 1000000000)
@@ -539,6 +568,7 @@ pub fn main() {
 
     starting(agents.list, join(home.copy(), "starting"), key)
     slowly(agents.list, join(home.copy(), "slowly"), key)
+    many_searches(agents.list, join(home.copy(), "searches"), key)
 
     // Without agents, vanilla's answers are what they were.
     var off = Env.new(none, true, join(home.copy(), "off"))
