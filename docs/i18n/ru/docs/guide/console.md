@@ -47,7 +47,7 @@ description: Оформление консоли, панель состояни�
 - **`locate`** находит ближайшую структуру, биом или точку интереса на любом расстоянии в том измерении, где они встречаются. Ванильный сервер останавливается на первом совпадении ([locate structure](../../../../../rig/differences/locate-nearest.md), [locate biome](../../../../../rig/differences/locate-biome-nearest.md), [locate poi](../../../../../rig/differences/locate-poi-anywhere.md)). Даже долгий поиск не задерживает тик. Ответ приходит, когда поиск заканчивается.
 - **`jfr`** завершается с той же ошибкой, что и на JVM без Flight Recorder, поскольку Calcite работает без JVM ([jfr](../../../../../rig/differences/no-flight-recorder.md)). Команды `perf` и `debug` записывают доступные Calcite данные.
 - **`test`** запускает оба вида ванильных тестов — на основе функций и на основе блоков. Тест любого другого типа завершается с ошибкой, поскольку Calcite его пока не поддерживает.
-- **`version`** выводит в конце дополнительную строку со сведениями о сборке Calcite. В ней указаны версия релиза или пометка о сборке для разработки, коммит и платформа.
+- **`version`** выводит в конце дополнительную строку со сведениями о сборке Calcite. В ней указаны версия выпуска или пометка о сборке для разработки, коммит и платформа.
 
 За ванильными командами идут собственные команды Calcite. Для `gmc` и аналогичных команд, а также `flyspeed`, `dimension`, `language`, `tps`, `mspt` и `health` нужен уровень прав 2, для `profile` — уровень 3, а для `diag`, `pregen`, `restart`, `update`, `upgrade`, `quarantine`, `agents` и `plugin` — уровень 4.
 
@@ -62,7 +62,7 @@ description: Оформление консоли, панель состояни�
 | `pregen ...` | Заранее генерирует выбранную область ([как заранее сгенерировать чанки](../pregen.md)) |
 | `restart`, `restart transfer`, `restart into <path>` | Перезапускает сервер и по возможности сохраняет подключения игроков. Команда `restart into` доступна только из консоли, а при `restart-into-from-rcon=true` также через RCON ([горячий перезапуск](../hosting.md#hot-restarts)) |
 | `update [check\|rollback\|<tag>] [--plugins] [--force]` | Устанавливает новейшую сборку для той же версии Minecraft, проверяет её наличие или возвращает предыдущую сборку ([обновление Calcite и Minecraft](configuration.md#updates-and-upgrades)) |
-| `update channel [release\|nightly]` | Показывает или меняет канал обновлений сервера — стабильные релизы или ночные сборки |
+| `update channel [release\|nightly]` | Показывает или меняет канал обновлений сервера — стабильные выпуски или ночные сборки |
 | `upgrade [check\|<version>] [--no-backup] [--no-plugins] [--force]` | Обновляет Minecraft до более новой версии или выводит список доступных новых версий ([обновление Calcite и Minecraft](configuration.md#updates-and-upgrades)) |
 | `quarantine list`, `quarantine release <id>` | Выводит список объектов, вызвавших сбой сервера и изолированных от мира, или возвращает один из них в мир ([карантин](../hosting.md#the-crash-report-and-the-quarantine)) |
 | `agents [list]`, `agents add <name> <level>`, `agents remove <name>` | Выводит список ИИ-агентов с доступом к серверу, выдаёт агенту ключ или отзывает его ([ИИ-агенты](configuration.md#ai-agents)) |

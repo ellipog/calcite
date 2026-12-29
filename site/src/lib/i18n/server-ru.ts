@@ -21,7 +21,7 @@ export const SERVER_RU: ServerDict = {
 	},
 	pages: {
 		benchmarks: {
-			title: 'Тесты производительности',
+			title: 'Тесты скорости',
 			description: 'Сравните генерацию мира в Calcite, Pumpkin, Vanilla, Paper и C2ME. Изучите тесты освещения, подключения к серверу и полёта.',
 		},
 		plugins: {
@@ -93,7 +93,7 @@ export const SERVER_RU: ServerDict = {
 	home: {
 		srSubtitle: ', сервер Minecraft, написанный на Calx',
 		download: 'Скачать',
-		benchmarks: 'Тесты производительности',
+		benchmarks: 'Тесты скорости',
 		preRelease: 'Подробнее о совместимости',
 		whatWorksToday: 'Что уже работает',
 		setup: 'Настроить сервер',
@@ -155,7 +155,7 @@ export const SERVER_RU: ServerDict = {
 		},
 	},
 	benchmarks: {
-		title: 'Тесты производительности',
+		title: 'Тесты скорости',
 		lead: 'Все тесты мы провели на релизных сборках на одном компьютере с {os}, процессором {cpu} (ядер: {cores}, потоков: {threads}) и {memory} ГиБ оперативной памяти.',
 		onThisPage: 'На этой странице',
 		recordedIn: 'Результаты записаны в ',
