@@ -2538,3 +2538,21 @@ int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t i
 | `speed` | `f64` | Hastigheten i block per tick. Högre hastighet ger en kraftigare explosion, upp till 5. Ange -1 för vagnens egen horisontella hastighet. Ett annat negativt värde, eller ett som inte är ändligt, ger `bad_argument`. |
 
 Returnerar 1 för ja och 0 för nej.
+
+## live_item_info
+
+Läser ett föremåls blockplacering, hantverksrest och behållarduglighet, både för vanilla- och plugin-föremål. `block` är blocket det placerar, eller inget; `crafting_remainder` är föremålet det lämnar kvar i hantverk, bryggning eller som bränsle, eller inget; och `can_fit_inside_container` säger om det får läggas i ett behållarföremål som en shulker-låda, `Item.canFitInsideContainerItems`. För ett plugin-föremål gäller dess definitionsnyckel `can_fit_inside_container` när den är satt, annars false när dess block är en shulker-låda och true annars. Ger `bad_argument` för luft, `not_found` för ett okänt eller tillbakadraget föremål och `unsupported` medan föremålskoderna eller världsfakta inte är redo.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.84 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `item` | `u32` | Föremålets körtids-ID. |
+
+Resultat: [`layout:ItemInfo`](types.md#iteminfo). Vad det placerar, lämnar kvar och ryms i.

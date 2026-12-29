@@ -391,7 +391,7 @@ Zapis stosu zaczyna się od identyfikatora przedmiotu nadanego w czasie działan
 | `live_container_side`, `live_container_may` | Sprawdzanie, które sloty są dostępne z danej strony oraz czy można włożyć lub wyjąć stos. |
 | `live_storage_read`, `live_storage_move` | Dostęp przez podaną stronę do magazynu zasobów innej wtyczki, odczytywanego tak jak `Storage<T>` w Transfer API Fabrica: widoki przedmiotów, płynów lub energii, wkładanie i wyjmowanie do podanej ilości albo samo sprawdzenie, ile zostałoby przeniesione. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | Kodowanie stosu w formacie pakietu, odczyt z pakietu lub z pliku JSON receptury. |
-| `live_item`, `live_burn_time` | Odczyt domyślnych komponentów przedmiotu i czasu jego spalania. |
+| `live_item`, `live_item_info`, `live_burn_time` | Odczyt domyślnych komponentów przedmiotu, stawianego bloku, pozostałości po wytwarzaniu, możliwości umieszczenia w kontenerze i czasu jego spalania. |
 | `live_craft` | Zwraca wynik wytwarzania dla danego układu przedmiotów w siatce. |
 | `live_act`, `live_dispense` | Użycie stosu tak, jak zrobiłby to gracz (bez udziału gracza) lub dozownik. |
 

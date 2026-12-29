@@ -2538,3 +2538,21 @@ int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t i
 | `speed` | `f64` | Farten i blokker per tikk. Mer fart gir en kraftigere eksplosjon, opp til 5. Oppgi -1 for vognens egen vannrette fart. En annen negativ verdi, eller en som ikke er endelig, gir `bad_argument`. |
 
 Returnerer 1 for ja og 0 for nei.
+
+## live_item_info
+
+Leser et items blokkplassering, håndverksrest og beholderdyktighet, både for vanilla- og plugin-objekter. `block` er blokken det plasserer, eller ingen; `crafting_remainder` er objektet det etterlater i håndverk, brygging eller som drivstoff, eller ingen; og `can_fit_inside_container` sier om det kan legges i en beholderobjekt som en shulker-boks, `Item.canFitInsideContainerItems`. For et plugin-objekt gjelder definisjonsnøkkelen `can_fit_inside_container` når den er satt, ellers false når blokken er en shulker-boks og true ellers. Gir `bad_argument` for luft, `not_found` for et ukjent eller tilbaketrukket objekt og `unsupported` mens objektkodene eller verdensfaktaene ikke er klare.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.84 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `item` | `u32` | Objektets kjøretids-ID. |
+
+Resultat: [`layout:ItemInfo`](types.md#iteminfo). Hva det plasserer, etterlater og får plass i.

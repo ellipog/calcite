@@ -1870,3 +1870,14 @@ Hur servern meddelar lyssnare om en inbyggd spelhändelse. 8 byte, justerat till
 | --- | --- | --- | --- |
 | `range` | `i32` | 0 | Radien i block som används för att hitta sektioner med lyssnare. Varje lyssnare kontrollerar också sin egen räckvidd. |
 | `frequency` | `i32` | 4 | Vibrationsfrekvensen från 1 till 15, eller 0 för en händelse utan vibrationsfrekvens. |
+
+### ItemInfo
+
+Ett föremåls metadata som dess standardkomponenter inte bär: vad det placerar, vad det lämnar kvar och om det ryms i behållarföremål. 24 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `block` | `u64` | 0 | `registry_entry`-handtaget för blocket det placerar, eller 0 för inget. |
+| `crafting_remainder` | `u64` | 8 | `registry_entry`-handtaget för föremålet det lämnar kvar i hantverk, bryggning eller som bränsle, eller 0 för inget. |
+| `can_fit_inside_container` | `u32` | 16 | 1 om det får läggas i ett behållarföremål som en shulker-låda, annars 0. |
+| `reserved` | `u32` | 20 | Noll. |

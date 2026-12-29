@@ -2538,3 +2538,21 @@ int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t i
 | `speed` | `f64` | 以格每刻为单位的速度。速度越快爆炸越强，最高按 5 计算。传入 -1 可使用矿车自身的水平速度。其他负值或非有限值会返回 `bad_argument`。 |
 
 是则返回 1，否则返回 0。
+
+## live_item_info
+
+读取物品放置的方块、合成残留物以及能否放入容器物品，原版物品和插件物品都适用。`block` 是它放置的方块，没有则为空；`crafting_remainder` 是它在合成、酿造或作为燃料使用时留下的物品，没有则为空；`can_fit_inside_container` 表示能否放入潜影盒之类的容器物品，对应 `Item.canFitInsideContainerItems`。插件物品若设置了定义键 `can_fit_inside_container` 则以它为准，否则其方块为潜影盒时为 false，其他情况为 true。空气返回 `bad_argument`，未知或已退役物品返回 `not_found`，物品编解码器或世界事实尚未就绪时返回 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.84 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `item` | `u32` | 物品的运行时 ID。 |
+
+结果： [`layout:ItemInfo`](types.md#iteminfo). 它放置什么、留下什么以及能放入什么。

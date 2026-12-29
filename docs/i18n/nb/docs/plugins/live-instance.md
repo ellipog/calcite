@@ -391,7 +391,7 @@ En stabel er itemets runtime-ID som en `u32` i little-endian, antallet som en `i
 | `live_container_side`, `live_container_may` | Plassene en side når, og om en stabel kan inn eller ut. |
 | `live_storage_read`, `live_storage_move` | Ressurslageret til en annen plugin gjennom en side, slik `Storage<T>` i Fabrics Transfer API leser det: visninger av gjenstander, væsker eller energi, og å legge inn eller ta ut opptil en mengde, eller bare finne ut hvor mye som ville blitt flyttet. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | En stabel slik pakker skriver den, lest fra en pakke eller lest fra JSON-en til en oppskrift. |
-| `live_item`, `live_burn_time` | Standardkomponentene til et item, og hvor lenge det brenner. |
+| `live_item`, `live_item_info`, `live_burn_time` | Standardkomponentene til et item, blokkplasseringen, håndverksresten, beholderdyktigheten og hvor lenge det brenner. |
 | `live_craft` | Hva et crafting-rutenett gir. |
 | `live_act`, `live_dispense` | Bruker en stabel slik en spiller ville gjort, uten en spiller, eller slik en dispenser ville gjort. |
 

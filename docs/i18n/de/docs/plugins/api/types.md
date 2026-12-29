@@ -1870,3 +1870,14 @@ Wie der Server Empfänger über ein eingebautes Spielereignis benachrichtigt. 8 
 | --- | --- | --- | --- |
 | `range` | `i32` | 0 | Radius in Blöcken, in dem der Server Abschnitte mit Empfängern sucht. Jeder Empfänger prüft zusätzlich seine eigene Reichweite. |
 | `frequency` | `i32` | 4 | Schwingungsfrequenz von 1 bis 15, oder 0 für ein Ereignis ohne Schwingungsfrequenz. |
+
+### ItemInfo
+
+Die Metadaten eines Gegenstands, die seine Standardkomponenten nicht tragen: was er platziert, was er übrig lässt und ob er in Behältergegenstände passt. 24 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `block` | `u64` | 0 | Das `registry_entry`-Handle des Blocks, den er platziert, oder 0 für keinen. |
+| `crafting_remainder` | `u64` | 8 | Das `registry_entry`-Handle des Gegenstands, der beim Handwerken, Brauen oder als Brennstoff übrig bleibt, oder 0 für keinen. |
+| `can_fit_inside_container` | `u32` | 16 | 1, wenn er in einen Behältergegenstand wie eine Shulker-Kiste gelegt werden darf, sonst 0. |
+| `reserved` | `u32` | 20 | Null. |

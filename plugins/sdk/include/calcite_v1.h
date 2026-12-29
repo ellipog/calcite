@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 83u
-#define CALCITE_V1_ABI_VERSION 0x10053u
-#define CALCITE_V1_FN_COUNT 471u
+#define CALCITE_V1_ABI_MINOR 84u
+#define CALCITE_V1_ABI_VERSION 0x10054u
+#define CALCITE_V1_FN_COUNT 472u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1991,6 +1991,21 @@ CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1GameEventInfo) == 8, "CalciteV1GameEven
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1GameEventInfo, range) == 0, "CalciteV1GameEventInfo.range is at 0");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1GameEventInfo, frequency) == 4, "CalciteV1GameEventInfo.frequency is at 4");
 
+/* An item's metadata that its default components don't carry: what it places, what it leaves
+ * behind and whether it fits inside container items.
+ */
+typedef struct CalciteV1ItemInfo {
+    uint64_t block;
+    uint64_t crafting_remainder;
+    uint32_t can_fit_inside_container;
+    uint32_t reserved;
+} CalciteV1ItemInfo;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1ItemInfo) == 24, "CalciteV1ItemInfo is 24 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemInfo, block) == 0, "CalciteV1ItemInfo.block is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemInfo, crafting_remainder) == 8, "CalciteV1ItemInfo.crafting_remainder is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemInfo, can_fit_inside_container) == 16, "CalciteV1ItemInfo.can_fit_inside_container is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ItemInfo, reserved) == 20, "CalciteV1ItemInfo.reserved is at 20");
+
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,
  * `struct_size` and non-NULL slots before calling through the table, as the SDK's shim does.
@@ -2473,6 +2488,7 @@ typedef struct CalciteHostV1 {
     int32_t (*game_event_info)(void* host, uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap);
     int32_t (*permission_list)(void* host, uint64_t ctx, uint32_t in_namespaces, const uint8_t* after_ptr, size_t after_len, uint32_t limit, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_minecart_explode)(void* host, uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
+    int32_t (*live_item_info)(void* host, uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4800,6 +4816,16 @@ CALCITE_V1_IMPORT("permission_list") int32_t calcite_v1_permission_list(uint64_t
  * `not_found` in a chunk that isn't fully loaded. (ID 470)
  */
 CALCITE_V1_IMPORT("live_minecart_explode") int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
+/* Reads an item's block placement, crafting remainder and container eligibility, for vanilla's
+ * items and plugins' alike. `block` is the block it places, or none; `crafting_remainder` is the
+ * item it leaves behind in crafting, brewing or as fuel, or none; and `can_fit_inside_container`
+ * is whether putting it inside a container item such as a shulker box is allowed,
+ * `Item.canFitInsideContainerItems`. A plugin item's container eligibility is its
+ * `can_fit_inside_container` definition key where it sets one, else false where its block is a
+ * shulker box and true otherwise. Gives `bad_argument` for air, `not_found` for an unknown or
+ * retired item, and `unsupported` while the item codecs or world facts aren't ready. (ID 471)
+ */
+CALCITE_V1_IMPORT("live_item_info") int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

@@ -391,7 +391,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 | `live_container_side`、`live_container_may` | ある面から届くスロットと、スタックを出し入れできるかどうか。 |
 | `live_storage_read`、`live_storage_move` | ほかのプラグインのリソースストレージを、面を通して Fabric の Transfer API の `Storage<T>` と同じ形で扱う：アイテム、液体、エネルギーのビュー、指定した量までの出し入れ、または移動する量の確認だけ。 |
 | `live_stack_encode`、`live_stack_decode`、`live_stack_json` | パケットの形で書いたスタック、パケットから読み取ったスタック、レシピの JSON から読み取ったスタック。 |
-| `live_item`、`live_burn_time` | アイテムの既定のコンポーネントと、燃える時間。 |
+| `live_item`、`live_item_info`、`live_burn_time` | アイテムの既定のコンポーネント、設置するブロック、クラフトの残り物、コンテナへの収容可否と、燃える時間。 |
 | `live_craft` | クラフトのグリッドから何ができるか。 |
 | `live_act`、`live_dispense` | プレイヤーなしで、プレイヤーと同じようにスタックを使う、またはディスペンサーと同じように使う。 |
 

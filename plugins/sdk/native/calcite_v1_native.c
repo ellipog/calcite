@@ -3808,4 +3808,12 @@ int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t i
     return t->live_minecart_explode(t->host, ctx, cart, igniter, speed);
 }
 
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 471u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_item_info) + sizeof(t->live_item_info) || t->live_item_info == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_item_info(t->host, ctx, item, out_ptr, out_cap);
+}
+
 #endif

@@ -1870,3 +1870,14 @@ Como o servidor avisa os ouvintes sobre um evento de jogo integrado. 8 bytes, co
 | --- | --- | --- | --- |
 | `range` | `i32` | 0 | Raio em blocos usado para encontrar seções com ouvintes. Cada ouvinte também verifica o próprio alcance. |
 | `frequency` | `i32` | 4 | Frequência de vibração de 1 a 15, ou 0 para um evento sem frequência de vibração. |
+
+### ItemInfo
+
+Metadados de um item que seus componentes padrão não carregam: o que coloca, o que deixa e se cabe em itens contêineres. 24 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `block` | `u64` | 0 | O handle `registry_entry` do bloco que coloca, ou 0 se não houver. |
+| `crafting_remainder` | `u64` | 8 | O handle `registry_entry` do item que deixa em fabricação, fermentação ou como combustível, ou 0 se não houver. |
+| `can_fit_inside_container` | `u32` | 16 | 1 se for permitido colocá-lo dentro de um item contêiner como uma caixa de shulker; caso contrário, 0. |
+| `reserved` | `u32` | 20 | Zero. |

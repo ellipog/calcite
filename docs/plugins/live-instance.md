@@ -391,7 +391,7 @@ A stack is its item's runtime ID as a little-endian `u32`, the count as a little
 | `live_container_side`, `live_container_may` | The slots a side reaches, and whether a stack may go in or out. |
 | `live_storage_read`, `live_storage_move` | Another plugin's resource storage behind a side, as Fabric's Transfer API's `Storage<T>` reads it: item, fluid or energy views, and inserting or extracting up to an amount, or only finding how much would move. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | A stack as packets write it, read from a packet, or read from a recipe's JSON. |
-| `live_item`, `live_burn_time` | An item's default components, and how long it burns. |
+| `live_item`, `live_item_info`, `live_burn_time` | An item's default components, its block placement, crafting remainder and container eligibility, and how long it burns. |
 | `live_craft` | What a crafting grid makes. |
 | `live_act`, `live_dispense` | Use a stack as a player would without a player, or as a dispenser would. |
 

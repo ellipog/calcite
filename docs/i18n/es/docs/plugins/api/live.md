@@ -2538,3 +2538,21 @@ int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t i
 | `speed` | `f64` | La velocidad en bloques por tick. A más velocidad, más fuerte es la explosión, hasta 5. Pasa -1 para usar la velocidad horizontal de la propia vagoneta. Otro valor negativo, o uno que no sea finito, da `bad_argument`. |
 
 Devuelve 1 si se cumple la condición y 0 si no.
+
+## live_item_info
+
+Lee la colocación de bloque, el resto de fabricación y la aptitud para contenedores de un objeto, tanto de vanilla como de plugins. `block` es el bloque que coloca, o ninguno; `crafting_remainder` es el objeto que deja en fabricación, destilación o como combustible, o ninguno; y `can_fit_inside_container` indica si se permite meterlo en un objeto contenedor como una caja de shulker, `Item.canFitInsideContainerItems`. En un objeto de plugin manda su clave de definición `can_fit_inside_container` si la fija; si no, es falso cuando su bloque es una caja de shulker y verdadero en caso contrario. Da `bad_argument` para el aire, `not_found` para un objeto desconocido o retirado y `unsupported` mientras no estén listos los códecs de objetos o los datos del mundo.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.84 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `item` | `u32` | El ID en ejecución del objeto. |
+
+Resultado: [`layout:ItemInfo`](types.md#iteminfo). Qué coloca, qué deja y en qué cabe.

@@ -1870,3 +1870,14 @@ Sposób, w jaki serwer powiadamia odbiorców o wbudowanym zdarzeniu gry. Rozmiar
 | --- | --- | --- | --- |
 | `range` | `i32` | 0 | Promień w blokach, w którym serwer szuka sekcji z odbiorcami. Każdy odbiorca sprawdza też własny zasięg. |
 | `frequency` | `i32` | 4 | Częstotliwość wibracji od 1 do 15 lub 0 dla zdarzenia bez częstotliwości wibracji. |
+
+### ItemInfo
+
+Metadane przedmiotu, których nie zawierają jego domyślne komponenty: co stawia, co pozostawia i czy mieści się w przedmiotach-kontenerach. Rozmiar 24 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `block` | `u64` | 0 | Uchwyt `registry_entry` stawianego bloku albo 0, gdy go brak. |
+| `crafting_remainder` | `u64` | 8 | Uchwyt `registry_entry` przedmiotu pozostawianego przy wytwarzaniu, warzeniu lub jako paliwo albo 0, gdy go brak. |
+| `can_fit_inside_container` | `u32` | 16 | 1, gdy można go włożyć do przedmiotu-kontenera, takiego jak skrzynka shulkera, w przeciwnym razie 0. |
+| `reserved` | `u32` | 20 | Zero. |

@@ -2538,3 +2538,21 @@ int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t i
 | `speed` | `f64` | 1 ティックあたりのブロック数で表した速度。5 までは、速いほど爆発が強くなります。-1 を渡すとトロッコ自身の水平速度を使います。そのほかの負の値や有限でない値は `bad_argument` になります。 |
 
 該当する場合は 1、そうでなければ 0 を返します。
+
+## live_item_info
+
+バニラのアイテムもプラグインのアイテムも含め、ブロックの設置先、クラフトの残り物、コンテナへの収容可否を読みます。`block` は設置するブロック、またはなし。`crafting_remainder` はクラフト・醸造・燃料として使ったときの残り物、またはなし。`can_fit_inside_container` はシュルカーボックスのようなコンテナアイテムに入れられるかどうかで、`Item.canFitInsideContainerItems` に対応します。プラグインのアイテムでは、定義のキー `can_fit_inside_container` があればその値、なければ設置するブロックがシュルカー ボックスなら false、それ以外は true です。空気には `bad_argument`、不明または廃止されたアイテムには `not_found`、アイテムのコーデックやワールドの事実が未準備なら `unsupported` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.84 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `item` | `u32` | アイテムの実行時 ID。 |
+
+結果: [`layout:ItemInfo`](types.md#iteminfo). 設置するブロック、残り物、コンテナへの収容可否。

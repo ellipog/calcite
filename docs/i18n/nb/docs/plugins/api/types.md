@@ -1870,3 +1870,14 @@ Hvordan serveren varsler lyttere om en innebygd spillhendelse. 8 byte, justert t
 | --- | --- | --- | --- |
 | `range` | `i32` | 0 | Radiusen i blokker som serveren bruker for å finne seksjoner med lyttere. Hver lytter sjekker også sin egen rekkevidde. |
 | `frequency` | `i32` | 4 | Vibrasjonsfrekvensen fra 1 til 15, eller 0 for en hendelse uten vibrasjonsfrekvens. |
+
+### ItemInfo
+
+Et objekts metadata som standardkomponentene ikke bærer: hva det plasserer, hva det etterlater og om det passer i beholderobjekter. 24 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `block` | `u64` | 0 | `registry_entry`-håndtaket til blokken det plasserer, eller 0 for ingen. |
+| `crafting_remainder` | `u64` | 8 | `registry_entry`-håndtaket til objektet det etterlater i håndverk, brygging eller som drivstoff, eller 0 for ingen. |
+| `can_fit_inside_container` | `u32` | 16 | 1 om det kan legges i en beholderobjekt som en shulker-boks, ellers 0. |
+| `reserved` | `u32` | 20 | Null. |

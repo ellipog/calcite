@@ -2538,3 +2538,21 @@ int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t i
 | `speed` | `f64` | Die Geschwindigkeit in Blöcken pro Tick. Mehr Geschwindigkeit verstärkt die Explosion, bis zu einem Wert von 5. Mit -1 gilt die eigene horizontale Geschwindigkeit der Lore. Andere negative oder nicht endliche Werte ergeben `bad_argument`. |
 
 Gibt 1 für ja und 0 für nein zurück.
+
+## live_item_info
+
+Liest die Blockablage, den Handwerksrest und die Behältereignung eines Gegenstands, sowohl für Vanilla- als auch für Plugin-Gegenstände. `block` ist der platzierte Block oder keiner; `crafting_remainder` ist der Gegenstand, der beim Handwerken, Brauen oder als Brennstoff übrig bleibt, oder keiner; und `can_fit_inside_container` gibt an, ob er in einen Behältergegenstand wie eine Shulker-Kiste gelegt werden darf, `Item.canFitInsideContainerItems`. Für einen Plugin-Gegenstand gilt sein Definitionsschlüssel `can_fit_inside_container`, wo er einen setzt, sonst false, wenn sein Block eine Shulker-Kiste ist, und sonst true. Ergibt `bad_argument` für Luft, `not_found` für einen unbekannten oder zurückgezogenen Gegenstand und `unsupported`, solange die Gegenstandscodecs oder Weltfakten nicht bereit sind.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.84 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `item` | `u32` | Die Laufzeit-ID des Gegenstands. |
+
+Ergebnis: [`layout:ItemInfo`](types.md#iteminfo). Was er platziert, übrig lässt und wohinein er passt.

@@ -2538,3 +2538,21 @@ int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t i
 | `speed` | `f64` | Prędkość w blokach na tick. Większa prędkość daje silniejszy wybuch, najwyżej do 5. Podaj -1, aby użyć własnej prędkości poziomej wagonika. Inna wartość ujemna lub nieskończona daje `bad_argument`. |
 
 Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_item_info
+
+Czyta blok stawiany przez przedmiot, pozostałość po wytwarzaniu i możliwość umieszczenia go w przedmiocie-kontenerze, zarówno dla przedmiotów waniliowych, jak i wtyczkowych. `block` to stawiany blok albo brak; `crafting_remainder` to przedmiot pozostawiany przy wytwarzaniu, warzeniu lub jako paliwo albo brak; a `can_fit_inside_container` mówi, czy można go włożyć do przedmiotu-kontenera, takiego jak skrzynka shulkera, `Item.canFitInsideContainerItems`. Dla przedmiotu wtyczki obowiązuje jego klucz definicji `can_fit_inside_container`, jeśli go ustawiono, inaczej false, gdy jego blok jest skrzynką shulkera, i true w pozostałych przypadkach. Zwraca `bad_argument` dla powietrza, `not_found` dla nieznanego lub wycofanego przedmiotu i `unsupported`, dopóki kodeki przedmiotów lub dane świata nie są gotowe.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.84 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `item` | `u32` | ID przedmiotu nadane w czasie działania serwera. |
+
+Wynik: [`layout:ItemInfo`](types.md#iteminfo). Co stawia, co pozostawia i w czym się mieści.

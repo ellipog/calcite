@@ -2538,3 +2538,21 @@ int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t i
 | `speed` | `f64` | The speed in blocks per tick. More speed gives a stronger blast, up to 5. Pass -1 for the cart's own horizontal speed. Another negative value, or one that isn't finite, gives `bad_argument`. |
 
 Returns 1 for yes and 0 for no.
+
+## live_item_info
+
+Reads an item's block placement, crafting remainder and container eligibility, for vanilla's items and plugins' alike. `block` is the block it places, or none; `crafting_remainder` is the item it leaves behind in crafting, brewing or as fuel, or none; and `can_fit_inside_container` is whether putting it inside a container item such as a shulker box is allowed, `Item.canFitInsideContainerItems`. A plugin item's container eligibility is its `can_fit_inside_container` definition key where it sets one, else false where its block is a shulker box and true otherwise. Gives `bad_argument` for air, `not_found` for an unknown or retired item, and `unsupported` while the item codecs or world facts aren't ready.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.84 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `item` | `u32` | The item's runtime ID. |
+
+Result: [`layout:ItemInfo`](types.md#iteminfo). What it places, leaves behind and fits inside.

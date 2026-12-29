@@ -391,7 +391,7 @@ Una pila es el ID de ejecución de su objeto como `u32` little-endian, la cantid
 | `live_container_side`, `live_container_may` | Las ranuras a las que llega un lado, y si una pila puede entrar o salir. |
 | `live_storage_read`, `live_storage_move` | El almacenamiento de recursos de otro plugin a través de un lado, como lo lee `Storage<T>` de la Transfer API de Fabric: vistas de objetos, fluidos o energía, y poner o sacar hasta una cantidad, o solo averiguar cuánto se movería. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | Una pila tal como la escriben los paquetes, leída de un paquete o leída del JSON de una receta. |
-| `live_item`, `live_burn_time` | Los componentes predeterminados de un objeto, y cuánto arde. |
+| `live_item`, `live_item_info`, `live_burn_time` | Los componentes predeterminados de un objeto, el bloque que coloca, el resto de fabricación, su aptitud para contenedores y cuánto arde. |
 | `live_craft` | Lo que da una cuadrícula de fabricación. |
 | `live_act`, `live_dispense` | Usan una pila como lo haría un jugador, sin jugador, o como lo haría un dispensador. |
 

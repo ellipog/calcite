@@ -1870,3 +1870,14 @@ Cómo avisa el servidor a los receptores de un evento de juego integrado. 8 byte
 | --- | --- | --- | --- |
 | `range` | `i32` | 0 | Radio en bloques para buscar secciones con receptores. Cada receptor también comprueba su propio alcance. |
 | `frequency` | `i32` | 4 | Frecuencia de vibración de 1 a 15, o 0 si el evento carece de frecuencia de vibración. |
+
+### ItemInfo
+
+Metadatos de un objeto que sus componentes predeterminados no llevan: qué coloca, qué deja y si cabe en objetos contenedores. 24 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `block` | `u64` | 0 | El handle `registry_entry` del bloque que coloca, o 0 si no hay. |
+| `crafting_remainder` | `u64` | 8 | El handle `registry_entry` del objeto que deja en fabricación, destilación o como combustible, o 0 si no hay. |
+| `can_fit_inside_container` | `u32` | 16 | 1 si se permite meterlo en un objeto contenedor como una caja de shulker; si no, 0. |
+| `reserved` | `u32` | 20 | Cero. |
