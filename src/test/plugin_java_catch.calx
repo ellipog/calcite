@@ -1,0 +1,108 @@
+/// Fishing with a rod, for a converted plugin on a live server (CAL-2839): as a fish is caught the event has the hook, as
+/// for anything else that's reeled in, and it can be read; where the plugin refuses the catch the line stays out, and the
+/// next try catches a fish and takes the hook away.
+module test.plugin_java_catch
+
+import protocol.play.{ServerboundUseItem}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+field FishHook hook
+field String does
+enable
+  does = "nothing"
+on PlayerFishEvent
+  if Objects.nonNull(e.getHook())
+    hook = e.getHook()
+    log "fish", e.getState(), "with a hook", hook.isValid(), hook.getLocation().getBlockY(), Objects.nonNull(e.getCaught())
+  else
+    log "fish", e.getState(), "without a hook"
+  end
+  if e.getState().toString().equals(does)
+    e.setCancelled(true)
+  end
+command bite
+  hook.setTimeUntilBite(1)
+command refuse
+  does = "CAUGHT_FISH"
+command nothing
+  does = "nothing"
+"#
+
+struct Scene {
+    s: Server
+    ann: usize
+    next: i32 = 0
+}
+
+impl Scene {
+    fn told(mut self, lines: List<str>, ticks: i32) -> List<String> {
+        self.s.log.clear()
+        for l in lines { self.s.rig.console(l) }
+        self.s.rig.tick_n(ticks)
+        self.s.listen()
+        return self.s.log.filter(|l| l.starts_with("[catch] ")).map(|l| l.trim_prefix("[catch] ").copy())
+    }
+
+    // Ann casts the rod in her hand, or reels it in.
+    fn uses(mut self, ticks: i32) -> List<String> {
+        self.next += 1
+        self.s.log.clear()
+        self.s.rig.send(self.ann, packet(ServerboundUseItem { hand: 0, sequence: self.next, y_rot: 0.0f32, x_rot: 30.0f32 }, State.Play))
+        return self.told([], ticks)
+    }
+
+    fn has(mut self, what: str) -> bool {
+        return answer_fast(mut self.s.rig, "execute if entity @e[type=minecraft:{what}]").contains("passed")
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Catch.jar")
+    write(jar, plugin_jar("Catch", PLUGIN))!
+    let made = convert(calx, [jar], join(plugins, "catch.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it"), made)
+    var s = Server.start(dir.copy())
+    s.rig.console("gamerule minecraft:spawn_mobs false")
+    let ann = s.join("Ann")
+    s.rig.tick_n(5)
+    var h = Scene { s: s, ann: ann }
+    _ = h.told(["fill -5 -63 2 5 -61 12 minecraft:water", "tp Ann 0.5 -60 0.5", "gamemode survival Ann", "item replace entity Ann weapon.mainhand with minecraft:fishing_rod"], 3)
+    h.s.rig.accept_pending(ann)
+
+    let cast = h.uses(40)
+    h.s.want(cast.any(|l| l.starts_with("fish FISHING with a hook false")), "the cast: {cast}")
+    _ = h.told(["refuse", "bite"], 3)
+    let refused = h.uses(3)
+    h.s.want(refused == ["fish CAUGHT_FISH with a hook true -62 true"] or refused == ["fish CAUGHT_FISH with a hook true -61 true"], "a catch that's refused: {refused}")
+    let (line, item) = (h.has("fishing_bobber"), h.has("item"))
+    h.s.want(line and not item, "the line stays out and nothing's caught: {line}, {item}")
+
+    _ = h.told(["nothing", "bite"], 3)
+    let caught = h.uses(1)
+    h.s.want(caught.any(|l| l.starts_with("fish CAUGHT_FISH with a hook true")), "a catch: {caught}")
+    let (out, fish) = (h.has("fishing_bobber"), h.has("item"))
+    h.s.want(not out and fish, "the hook is gone and the fish is there: {out}, {fish}")
+
+    let once_more = h.uses(30)
+    let empty = h.uses(3)
+    h.s.want(once_more.len() == 1 and empty.any(|l| l.starts_with("fish REEL_IN with a hook true")), "reeled in with nothing: {once_more}, {empty}")
+    h.s.stop()
+    h.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
