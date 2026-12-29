@@ -4210,7 +4210,7 @@ Ein Client in der Konfigurationsphase erhält gleich den Verhaltenskodex, den de
 
 ## player_loaded
 
-Der Client eines Spielers meldet, dass er die Umgebung geladen hat, oder hat das innerhalb von 60 Ticks nach Beitritt oder Wiedereinstieg nicht getan. Bis dahin ignoriert der Server Bewegungen und Aktionen des Spielers.
+Der Client eines Spielers meldet, dass er die Umgebung geladen hat, oder hat das innerhalb von 60 Ticks nach Beitritt oder Wiedereinstieg nicht getan. Bis dahin ignoriert der Server Bewegungen und Aktionen des Spielers. Das Ereignis kommt auch, wenn der Client eine andere Welt geladen hat, in die der Spieler gereist ist. Darauf wartet der Server nicht.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |

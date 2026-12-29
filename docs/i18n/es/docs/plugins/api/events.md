@@ -4210,7 +4210,7 @@ Un cliente en configuración está a punto de recibir el código de conducta, qu
 
 ## player_loaded
 
-El cliente de un jugador dice que ha cargado el mundo a su alrededor, o no lo ha dicho en los 60 ticks siguientes a entrar o reaparecer. Hasta entonces el servidor no tiene en cuenta cómo se mueve ni qué hace.
+El cliente de un jugador dice que ha cargado el mundo a su alrededor, o no lo ha dicho en los 60 ticks siguientes a entrar o reaparecer. Hasta entonces el servidor no tiene en cuenta cómo se mueve ni qué hace. También llega cuando el cliente ha cargado otro mundo al que ha ido el jugador, y a eso el servidor no espera.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |

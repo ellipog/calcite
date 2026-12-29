@@ -4210,7 +4210,7 @@ A client in configuration is about to get the code of conduct, which its player 
 
 ## player_loaded
 
-A player's client says it has loaded the world around them, or hasn't said so within 60 ticks of joining or respawning. Until then the server ignores how they move and what they do.
+A player's client says it has loaded the world around them, or hasn't said so within 60 ticks of joining or respawning. Until then the server ignores how they move and what they do. It also comes once the client has loaded another world they went to, which the server doesn't wait for.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |

@@ -4210,7 +4210,7 @@ Klient w fazie konfiguracji ma otrzymać zasady zachowania, które gracz musi za
 
 ## player_loaded
 
-Klient gracza zgłasza, że wczytał otaczający świat, albo nie zrobił tego w ciągu 60 ticków od dołączenia lub odrodzenia. Do tego czasu serwer ignoruje ruchy i działania gracza.
+Klient gracza zgłasza, że wczytał otaczający świat, albo nie zrobił tego w ciągu 60 ticków od dołączenia lub odrodzenia. Do tego czasu serwer ignoruje ruchy i działania gracza. Zdarzenie występuje też, gdy klient wczyta inny świat, do którego gracz się przeniósł, ale na to serwer nie czeka.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |

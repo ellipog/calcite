@@ -4210,7 +4210,7 @@ En klient under konfigurationen är på väg att få uppförandekoden, som spela
 
 ## player_loaded
 
-En spelares klient säger att den har läst in världen runt spelaren, eller har inte sagt det inom 60 ticks efter att spelaren kom in eller återuppstod. Fram till dess bortser servern från hur spelaren rör sig och vad spelaren gör.
+En spelares klient säger att den har läst in världen runt spelaren, eller har inte sagt det inom 60 ticks efter att spelaren kom in eller återuppstod. Fram till dess bortser servern från hur spelaren rör sig och vad spelaren gör. Händelsen kommer också när klienten har läst in en annan värld som spelaren har rest till, och det väntar servern inte på.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
