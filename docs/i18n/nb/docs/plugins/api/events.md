@@ -1598,7 +1598,7 @@ Utløses før hver kommando på den siden spilleren klikket på, hvis skiltet ka
 
 ## player_natural_spawning
 
-Kalles én gang per spiller som ikke er tilskuer, i hvert aktive verdenstikk der naturlig spawning er aktivert og klar, før grensene kontrolleres. Avbryter du, faller spillerens bidrag bort for dette tikket. En annen spiller kan fortsatt tillate den samme chunken.
+Kalles høyst én gang per tikk for hver spiller som ikke er tilskuer, før naturlig spawning, og bare når en type mob er under grensen sin. En spiller som er i ferd med å koble fra, blir ikke spurt og teller med standardradien. Avbryter du, faller spillerens bidrag bort for dette tikket. En annen spiller kan fortsatt tillate den samme chunken.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |

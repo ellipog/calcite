@@ -1598,7 +1598,7 @@ Występuje przed każdym poleceniem po klikniętej stronie tabliczki, jeśli mo�
 
 ## player_natural_spawning
 
-Wywoływane raz dla każdego gracza poza trybem widza w każdym aktywnym ticku świata, gdy naturalne pojawianie się mobów jest włączone i gotowe, przed sprawdzeniem limitów. Anulowanie pomija udział tego gracza w bieżącym ticku. Inny gracz może nadal dopuścić ten sam chunk.
+Wywoływane najwyżej raz na tick dla każdego gracza poza trybem widza, przed naturalnym pojawianiem się mobów i tylko wtedy, gdy któryś rodzaj mobów jest poniżej swojego limitu. Serwer nie pyta o gracza, który się rozłącza, i liczy go z domyślnym promieniem. Anulowanie pomija udział tego gracza w bieżącym ticku. Inny gracz może nadal dopuścić ten sam chunk.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |

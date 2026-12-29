@@ -1598,7 +1598,7 @@ Before each command on the clicked side of an enabled sign. Cancelling stops thi
 
 ## player_natural_spawning
 
-Called once for each non-spectator on a running world tick with natural spawning enabled and ready, before cap checks. Cancelling removes this player's contribution for this tick. Another player can still allow the same chunk.
+Called at most once a tick for each non-spectator, before natural spawning, and only when a kind of mob is below its cap. A player who is disconnecting isn't asked and counts with the default radius. Cancelling removes this player's contribution for this tick. Another player can still allow the same chunk.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |

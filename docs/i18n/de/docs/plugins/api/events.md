@@ -1598,7 +1598,7 @@ Wird vor jedem Befehl auf der angeklickten Seite eines Schilds ausgelöst, wenn 
 
 ## player_natural_spawning
 
-Wird in jedem laufenden Welttick mit aktivierter und betriebsbereiter natürlicher Mob-Erzeugung vor der Prüfung der Obergrenzen einmal pro Spieler außerhalb des Zuschauermodus aufgerufen. Ein Abbruch nimmt den Beitrag dieses Spielers für diesen Tick zurück. Ein anderer Spieler kann denselben Chunk weiterhin zulassen.
+Wird höchstens einmal pro Tick für jeden Spieler außerhalb des Zuschauermodus aufgerufen, vor der natürlichen Mob-Erzeugung und nur, wenn eine Mob-Art unter ihrer Obergrenze liegt. Ein Spieler, dessen Verbindung gerade endet, wird nicht abgefragt und zählt mit dem Standardradius. Ein Abbruch nimmt den Beitrag dieses Spielers für diesen Tick zurück. Ein anderer Spieler kann denselben Chunk weiterhin zulassen.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |

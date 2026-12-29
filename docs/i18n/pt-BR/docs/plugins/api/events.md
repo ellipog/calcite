@@ -1598,7 +1598,7 @@ Disparado antes de cada comando do lado clicado de uma placa com comandos habili
 
 ## player_natural_spawning
 
-Chamado uma vez por jogador que não seja espectador a cada tick ativo do mundo com a geração natural habilitada e pronta, antes de verificar os limites. Cancelar exclui a contribuição desse jogador naquele tick. Outro jogador ainda pode permitir o mesmo chunk.
+Chamado no máximo uma vez por tick para cada jogador que não seja espectador, antes da geração natural e somente quando algum tipo de criatura está abaixo do seu limite. Um jogador que está se desconectando não é consultado e conta com o raio padrão. Cancelar exclui a contribuição desse jogador naquele tick. Outro jogador ainda pode permitir o mesmo chunk.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |

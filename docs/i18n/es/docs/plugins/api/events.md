@@ -1598,7 +1598,7 @@ Se dispara antes de cada comando de la cara pulsada de un cartel con comandos ha
 
 ## player_natural_spawning
 
-Se llama una vez por jugador que no sea espectador en cada tick activo del mundo con la aparición natural habilitada y lista, antes de comprobar los límites. Cancelar excluye la contribución de ese jugador durante ese tick. Otro jugador puede seguir permitiendo el mismo chunk.
+Se llama como máximo una vez por tick para cada jugador que no sea espectador, antes de la aparición natural y solo si algún tipo de criatura está por debajo de su límite. No se consulta a un jugador que se está desconectando, que cuenta con el radio por defecto. Cancelar excluye la contribución de ese jugador durante ese tick. Otro jugador puede seguir permitiendo el mismo chunk.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |

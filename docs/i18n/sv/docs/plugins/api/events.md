@@ -1598,7 +1598,7 @@ Utlöses före varje kommando på den sida som spelaren klickade på, om skylten
 
 ## player_natural_spawning
 
-Anropas en gång per spelare som inte är åskådare under varje aktiv världstick då naturlig spawning är aktiverad och redo, innan gränserna kontrolleras. Om händelsen avbryts utgår spelarens bidrag för den här ticken. En annan spelare kan fortfarande tillåta samma chunk.
+Anropas högst en gång per tick för varje spelare som inte är åskådare, före naturlig spawning och bara när någon sorts mob ligger under sin gräns. En spelare som håller på att koppla från tillfrågas inte och räknas med standardradien. Om händelsen avbryts utgår spelarens bidrag för den här ticken. En annan spelare kan fortfarande tillåta samma chunk.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
