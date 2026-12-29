@@ -180,6 +180,26 @@ Från ett nätanrop går det till anropets egen anslutning, i anslutningens aktu
 | `bad_handle` | `connection` är inte ett anslutningshandtag. |
 | `budget_exceeded` | Anropets köade ändringar passerar 8 MiB. |
 
+### Rita på en karta {#drawing-on-a-map}
+
+Med `calcite.maps` kan du skicka en rektangel med pixlar till en anslutning. Det kräver `raw_packets` och protokoll 779. Kartans markeringar och sparade data bevaras. Senare uppdateringar från servern kan täcka teckningen. `filled_map(id)` skapar ett föremål för ett befintligt ID. `map_id(ctx, item)` läser det. Hämta skalan och låsstatusen med `live_map` i en liveinstans.
+
+Använd ett eget `Canvas` för varje vy som skiljer sig. `Canvas.new()` börjar genomskinlig. `Canvas.new(base)` tar 16 384 byte i radordning. `put` och `fill` visar bakgrunden när du anger `none`. Bytevärdena 0–3 ritar genomskinliga pixlar och 248–255 är ogiltiga. `draw` kontrollerar hela källan innan bilden beskärs till koordinaterna 0–127. `packed` kombinerar ett blocks `map_color` med en nyans från 0 till 3. Ge `Palette.from_rgb` dina 244 färger i ordning för bytevärdena 4–247. `nearest` kontrollerar högst 244 färger och returnerar 0 för alfa under 128.
+
+```calx
+import calcite.{AbiError, LiveMap, Player, RegionCtx}
+import calcite.maps.{Canvas, HIGH, packed}
+
+pub fn highlight(ctx: RegionCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+    _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
+    let patch = canvas.changes() else return
+    try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
+    canvas.acknowledge()
+}
+```
+
+`snapshot()` ger hela vyn. `changes()` innehåller pixlarna mellan ändringarna. Ange en bakgrund för att bevara mellanrummen. Anropa `acknowledge()` när alla avsedda sändningar har köats.
+
 ## Kanaler för egna payloads {#custom-payload-channels}
 
 `channel_register(channel, states)` registrerar en kanal vid laddningen, öppen i protokolltillstånden som `states` namnger, en bit per tillstånd: `1u32 << PROTOCOL_STATE_LOGIN`, `PROTOCOL_STATE_CONFIGURATION` eller `PROTOCOL_STATE_PLAY`. Calcite annonserar kanalerna som är öppna i konfiguration och i spel för varje klient i `minecraft:register` när den går in i de tillstånden, och behåller kanalerna som varje klient annonserar (upp till 256, på upp till 128 byte var).

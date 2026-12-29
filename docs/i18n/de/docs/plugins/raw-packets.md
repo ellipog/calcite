@@ -180,6 +180,26 @@ In einem Netzwerkaufruf geht das Paket nach der Rückkehr an die aktuelle Verbin
 | `bad_handle` | `connection` ist kein Verbindungs-Handle. |
 | `budget_exceeded` | Die vorgemerkten Änderungen des Aufrufs überschreiten 8 MiB. |
 
+### Auf einer Karte zeichnen {#drawing-on-a-map}
+
+Mit `calcite.maps` sendest du einer Verbindung ein Rechteck aus Pixeln. Dafür brauchst du `raw_packets` und Protokoll 779. Markierungen und gespeicherte Kartendaten bleiben erhalten. Spätere Serveraktualisierungen können die Zeichnung überdecken. `filled_map(id)` erzeugt einen Gegenstand für eine vorhandene ID. `map_id(ctx, item)` liest sie. Maßstab und Sperrstatus liefert `live_map` in einer Live-Instanz.
+
+Verwende pro Ansicht ein eigenes `Canvas`. `Canvas.new()` beginnt transparent. `Canvas.new(base)` nimmt 16.384 Bytes in Zeilenfolge an. `none` zeigt bei `put` und `fill` den Hintergrund. Die Bytes 0–3 zeichnen transparent, 248–255 sind ungültig. `draw` prüft die gesamte Quelle und beschneidet die Zeichnung auf die Koordinaten 0–127. `packed` kombiniert `map_color` eines Blocks mit einer Helligkeitsstufe von 0 bis 3. Übergib `Palette.from_rgb` deine 244 Farben in der Reihenfolge der Bytes 4–247. `nearest` prüft bis zu 244 Farben und gibt bei einem Alphawert unter 128 den Wert 0 zurück.
+
+```calx
+import calcite.{AbiError, LiveMap, Player, RegionCtx}
+import calcite.maps.{Canvas, HIGH, packed}
+
+pub fn highlight(ctx: RegionCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+    _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
+    let patch = canvas.changes() else return
+    try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
+    canvas.acknowledge()
+}
+```
+
+`snapshot()` liefert die vollständige Ansicht. `changes()` enthält die Pixel zwischen Änderungen. Gib einen Hintergrund an, um die Zwischenräume zu erhalten. Rufe `acknowledge()` auf, sobald alle gewünschten Sendungen in der Warteschlange stehen.
+
 ## Kanäle für eigene Nutzdaten {#custom-payload-channels}
 
 `channel_register(channel, states)` registriert beim Laden einen Kanal. `states` legt mit einem Bit pro Protokollzustand fest, wann der Kanal offen ist. Verwende dafür `1u32 << PROTOCOL_STATE_LOGIN` oder entsprechend `PROTOCOL_STATE_CONFIGURATION` bzw. `PROTOCOL_STATE_PLAY`. Beim Wechsel in die Konfiguration und ins Spiel meldet Calcite dem Client die jeweils offenen Kanäle über `minecraft:register`. Pro Client merkt sich Calcite bis zu 256 angemeldete Kanäle mit jeweils höchstens 128 Byte.

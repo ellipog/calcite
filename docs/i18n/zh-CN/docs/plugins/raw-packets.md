@@ -180,6 +180,26 @@ Calcite 会提前在其他线程上准备区块，但开启了 `level_chunk_with
 | `bad_handle` | `connection` 不是连接句柄。 |
 | `budget_exceeded` | 调用排队的更改超过 8 MiB。 |
 
+### 在地图上绘制 {#drawing-on-a-map}
+
+用 `calcite.maps` 向指定连接发送一块矩形像素区域。发送需要 `raw_packets` 和协议 779。标记和已保存的地图数据保持不变。后续服务器更新可能覆盖绘制内容。`filled_map(id)` 用现有 ID 创建物品，`map_id(ctx, item)` 读取其 ID。通过实时实例中的 `live_map` 获取缩放级别和锁定状态。
+
+为不同的视图分别保留一个 `Canvas`。`Canvas.new()` 初始为透明。`Canvas.new(base)` 接受按行排列的 16,384 个字节。给 `put` 或 `fill` 传入 `none` 可以显示底图。字节 0–3 绘制透明色，248–255 无效。`draw` 会先校验全部输入，再裁剪到 0–127 的坐标范围。`packed` 将方块的 `map_color` 和 0–3 的明暗级别组合起来。请按字节 4–247 的顺序向 `Palette.from_rgb` 传入自己的 244 种颜色。`nearest` 最多检查 244 种颜色，透明度通道小于 128 时返回 0。
+
+```calx
+import calcite.{AbiError, LiveMap, Player, RegionCtx}
+import calcite.maps.{Canvas, HIGH, packed}
+
+pub fn highlight(ctx: RegionCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+    _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
+    let patch = canvas.changes() else return
+    try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
+    canvas.acknowledge()
+}
+```
+
+`snapshot()` 返回完整视图。`changes()` 包含改动之间的像素。若要保留这些区域，请提供底图。所有预定发送都已入队后，再调用 `acknowledge()`。
+
 ## 自定义负载通道 {#custom-payload-channels}
 
 `channel_register(channel, states)` 在加载时注册一个通道，在 `states` 指定的协议状态中开放，每个状态一位：`1u32 << PROTOCOL_STATE_LOGIN`、`PROTOCOL_STATE_CONFIGURATION` 或 `PROTOCOL_STATE_PLAY`。客户端进入配置和游戏状态时，Calcite 会在 `minecraft:register` 中向其公布在这些状态中开放的通道，并记录每个客户端公布的通道（最多 256 个，每个最多 128 字节）。

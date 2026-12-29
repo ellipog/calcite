@@ -180,6 +180,26 @@ Po zakończeniu wywołania sieciowego pakiet jest wysyłany przez połączenie, 
 | `bad_handle` | `connection` nie jest uchwytem połączenia. |
 | `budget_exceeded` | Zmiany zakolejkowane w tym wywołaniu przekroczyły 8 MiB. |
 
+### Rysowanie na mapie {#drawing-on-a-map}
+
+Za pomocą `calcite.maps` wyślesz prostokąt pikseli do jednego połączenia. Wysyłanie wymaga `raw_packets` i protokołu 779. Ozdoby i zapisane dane mapy pozostają bez zmian. Kolejne aktualizacje z serwera mogą zakryć rysunek. `filled_map(id)` tworzy przedmiot dla istniejącego identyfikatora. `map_id(ctx, item)` go odczytuje. Pobierz skalę i stan blokady przez `live_map` w aktywnej instancji.
+
+Każdy odmienny widok wymaga osobnego `Canvas`. `Canvas.new()` zaczyna od przezroczystego tła. `Canvas.new(base)` przyjmuje 16 384 bajty w kolejności wierszy. W `put` i `fill` wartość `none` odsłania tło. Bajty 0–3 rysują przezroczyste piksele, a wartości 248–255 są nieprawidłowe. `draw` sprawdza całe źródło przed przycięciem do współrzędnych 0–127. `packed` łączy `map_color` bloku z odcieniem od 0 do 3. Przekaż do `Palette.from_rgb` swoje 244 kolory w kolejności bajtów 4–247. `nearest` sprawdza co najwyżej 244 kolory i zwraca 0 dla wartości alfa poniżej 128.
+
+```calx
+import calcite.{AbiError, LiveMap, Player, RegionCtx}
+import calcite.maps.{Canvas, HIGH, packed}
+
+pub fn highlight(ctx: RegionCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+    _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
+    let patch = canvas.changes() else return
+    try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
+    canvas.acknowledge()
+}
+```
+
+`snapshot()` zwraca cały widok. `changes()` obejmuje piksele między zmianami. Podaj tło, aby zachować odstępy między nimi. Wywołaj `acknowledge()` po dodaniu do kolejki wszystkich zamierzonych wysyłek.
+
 ## Kanały do przesyłania własnych danych {#custom-payload-channels}
 
 Wywołanie `channel_register(channel, states)` rejestruje kanał podczas ładowania wtyczki. Kanał jest otwarty w stanach protokołu wskazanych przez maskę `states`. Każdemu stanowi odpowiada jeden bit, jak w wyrażeniu `1u32 << PROTOCOL_STATE_LOGIN` lub analogicznie dla `PROTOCOL_STATE_CONFIGURATION` i `PROTOCOL_STATE_PLAY`. Gdy klient przechodzi do konfiguracji lub gry, Calcite zgłasza mu w `minecraft:register` kanały otwarte w danym stanie. Zapamiętuje też kanały zgłoszone przez każdego klienta (do 256 kanałów po maksymalnie 128 bajtów).
