@@ -3648,4 +3648,20 @@ int32_t calcite_v1_ore_setting(uint64_t ctx, const uint8_t* key_ptr, size_t key_
     return t->ore_setting(t->host, ctx, key_ptr, key_len, value_ptr, value_len);
 }
 
+int32_t calcite_v1_live_storage_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 451u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_storage_read) + sizeof(t->live_storage_read) || t->live_storage_read == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_storage_read(t->host, ctx, world, x, y, z, side, kind, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 452u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_storage_move) + sizeof(t->live_storage_move) || t->live_storage_move == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_storage_move(t->host, ctx, world, x, y, z, side, kind, variant_ptr, variant_len, amount, take, simulate, out);
+}
+
 #endif

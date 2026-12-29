@@ -2406,3 +2406,53 @@ int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_
 | `on` | `bool` | `true` 为暂停，`false` 为恢复。 |
 
 成功时返回 0。
+
+## live_storage_read
+
+从某个面读取某位置上其他插件的资源存储，方式与 Fabric 的 Transfer API 读取 `Storage<T>` 相同。只有定义中带有 `storage: 1b` 的方块可以访问，由其实例应答 `storage_read`。以下情况返回 `not_found`：那里没有这种存储，方块的实例没有应答，会访问到第三个插件的存储，资源 ID 未知，或本刻中用于其他插件存储的时间已用完。插件自己的存储和原版方块也返回 `not_found`。从插件 API 1.69 开始提供；需要兼容旧服务器的调用方应先检查 `abi_version()` 至少为 `0x10045`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 451 | 1.69 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_storage_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | 面：0 下、1 上、2 北、3 南、4 西、5 东，6 表示不指定。 |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | 存储中存放的内容。 |
+
+结果： `bytes`. 依次给出该面可访问的各个视图：视图的长度（小端序 `u32`）、变体的长度（小端序 `u32`）、变体，以及数量和容量（小端序 `i64`）。
+
+## live_storage_move
+
+向某位置上其他插件的存储放入资源或从中取出资源，与 Fabric 的 Transfer API 的 `Storage.insert` 和 `Storage.extract` 相同。只有定义中带有 `storage: 1b` 的方块可以访问，由其实例应答 `storage_move`。只移动资源和组件都相同的内容。`simulate` 为真时不改变任何内容，只返回将会移动的数量。数量为负、面大于 6、类型或资源未知、变体格式错误，或物品和流体的变体为空时返回 `bad_argument`；要求实际移动而方块受其他插件保护时返回 `conflict`；没有这种存储、方块的实例失败、会访问到第三个插件的存储，或本刻的可用时间已用完时返回 `not_found`。所有者可能在移动资源之后失败，没有事务可以撤销。插件自己的存储和原版方块返回 `not_found`。从插件 API 1.69 开始提供；需要兼容旧服务器的调用方应先检查 `abi_version()` 至少为 `0x10045`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 452 | 1.69 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | 面：0 下、1 上、2 北、3 南、4 西、5 东，6 表示不指定。 |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | 存储中存放的内容。 |
+| `variant` | `bytes` | 资源变体：能量为空；物品或流体为运行时 ID（小端序 `u32`），有组件时后接无名的二进制 NBT 复合标签。 |
+| `amount` | `i64` | 最多移动的数量：物品个数、流体 droplet 数或能量单位。 |
+| `take` | `bool` | 是否为取出，否则为放入。 |
+| `simulate` | `bool` | 是否只报告将会移动的数量。 |
+
+结果： `i64`. 已移动的数量，使用 `simulate` 时为将会移动的数量：物品个数、流体 droplet 数或能量单位。
