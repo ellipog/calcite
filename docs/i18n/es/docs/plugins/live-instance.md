@@ -542,6 +542,7 @@ Estas no funcionan, y tienen en su lugar una función live:
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
 | `entity_spawn` y otras llamadas sobre las entidades de una región | `wrong_phase` o `unsupported` | `live_entity_spawn` y las demás |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
+| `player_teleport_request` | `wrong_phase` | `live_entity_place` |
 
 Un comando que ejecuta `command_run_console` también llega después de la llamada, así que su efecto no se puede leer en la misma llamada.
 

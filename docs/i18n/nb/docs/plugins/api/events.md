@@ -1641,3 +1641,20 @@ En spiller eller levende entitet har falt på en blokk. Avbryt for å hindre blo
 | `pos` | `block_pos` | nei | Blokken under entiteten. |
 | `state` | `u32` | nei | Blokktilstandens ID under kjøring. |
 | `distance` | `f64` | ja | Fallavstanden i blokker, endelig og minst null. |
+
+## player_teleport_result
+
+Bare plugininstansen som kalte `player_teleport_request` får resultatet. Krever `world_write`. Målet følger bare med når spilleren er flyttet.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 104 | 1.89 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `request` | `i64` | nei | Nummeret kallet ga tilbake. |
+| `reason` | `str` | nei | `moved` ved fullført flytting, `unavailable` hvis spilleren har gått, er død eller ikke har respawnet, eller hvis verdenen mangler, `unloaded` hvis det mangler chunker eller `denied` ved avslag. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen etter flyttingen. Valgfritt. |
+| `position` | `vec3` | nei | Føttenes posisjon etter omdirigeringer. Valgfritt. |
+| `yaw` | `f32` | nei | Den endelige horisontale vinkelen i grader. Valgfritt. |
+| `pitch` | `f32` | nei | Den endelige vertikale vinkelen i grader. Valgfritt. |

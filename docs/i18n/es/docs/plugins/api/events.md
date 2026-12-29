@@ -1641,3 +1641,20 @@ Un jugador o una entidad viva ha caído sobre un bloque. Cancelar evita la reacc
 | `pos` | `block_pos` | no | El bloque bajo la entidad. |
 | `state` | `u32` | no | El identificador de ejecución del estado del bloque. |
 | `distance` | `f64` | sí | La distancia de caída en bloques, finita y no negativa. |
+
+## player_teleport_result
+
+Solo la instancia del plugin que llamó a `player_teleport_request` recibe el resultado. Requiere `world_write`. Solo incluye el destino si se completó el movimiento.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 104 | 1.89 | global | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `request` | `i64` | no | El número que devolvió la llamada. |
+| `reason` | `str` | no | `moved` si se completó, `unavailable` si el jugador se ha ido, está muerto o está reapareciendo, o si falta el mundo, `unloaded` si faltan chunks o `denied` si se rechazó. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo tras el viaje. Opcional. |
+| `position` | `vec3` | no | La posición de los pies tras las redirecciones. Opcional. |
+| `yaw` | `f32` | no | El giro horizontal final en grados. Opcional. |
+| `pitch` | `f32` | no | La inclinación final en grados. Opcional. |

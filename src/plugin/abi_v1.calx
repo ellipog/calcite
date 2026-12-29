@@ -15,15 +15,15 @@ pub const ABI_NAME: str = "calcite_v1"
 /// The ABI's major version. A plugin built for another major version is refused at load (D35).
 pub const ABI_MAJOR: u32 = 1
 /// The ABI's minor version. Minor versions only append.
-pub const ABI_MINOR: u32 = 88
+pub const ABI_MINOR: u32 = 89
 /// The version as `major << 16 | minor`, as `abi_version` and `calcite_v1_plugin_abi` give it.
-pub const ABI_VERSION: u32 = 0x10058
+pub const ABI_VERSION: u32 = 0x10059
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 479
+pub const FN_COUNT: u32 = 480
 /// How many events the ABI defines.
-pub const EVENT_COUNT: u32 = 104
+pub const EVENT_COUNT: u32 = 105
 /// How many providers the ABI defines.
 pub const PROVIDER_COUNT: u32 = 16
 
@@ -2090,6 +2090,9 @@ pub const EVENT_FISHING_HOOK_STATE: u32 = 102
 /// The `entity_land` event. A player or living entity has fallen onto a block. Cancel to skip the
 /// block's fall reaction and damage.
 pub const EVENT_ENTITY_LAND: u32 = 103
+/// The `player_teleport_result` event. The result of `player_teleport_request`, sent only to the
+/// plugin load that asked. Requires `world_write`. Only a completed move includes its destination.
+pub const EVENT_PLAYER_TELEPORT_RESULT: u32 = 104
 
 /// The `worldgen` provider. Chunk generation for a dimension, whole or by stage, on chunk worker
 /// threads. A replacement of one stage leaves the rest to vanilla.
@@ -3317,6 +3320,8 @@ pub const FN_LIVE_PLAYER_HOOK: u32 = 476
 pub const FN_LIVE_HOOK_PULL: u32 = 477
 /// The `live_hook_retrieve` function's ID.
 pub const FN_LIVE_HOOK_RETRIEVE: u32 = 478
+/// The `player_teleport_request` function's ID.
+pub const FN_PLAYER_TELEPORT_REQUEST: u32 = 479
 
 /// The size of a `Uuid` record, in bytes.
 pub const UUID_SIZE: usize = 16
@@ -8960,6 +8965,7 @@ pub fn fn_info(id: u32) -> FnInfo? {
         476 => some(FnInfo { id: 476, name: "live_player_hook", group: "live", scopes: 64, load_only: false, feature: 14, capability: 31, since_minor: 87, protocol: false, arity: 2, wire: "u64 u64 out_u64" }),
         477 => some(FnInfo { id: 477, name: "live_hook_pull", group: "live", scopes: 64, load_only: false, feature: 14, capability: 31, since_minor: 87, protocol: false, arity: 1, wire: "u64 u64" }),
         478 => some(FnInfo { id: 478, name: "live_hook_retrieve", group: "live", scopes: 64, load_only: false, feature: 14, capability: 31, since_minor: 87, protocol: false, arity: 2, wire: "u64 u64 u32" }),
+        479 => some(FnInfo { id: 479, name: "player_teleport_request", group: "player", scopes: 97, load_only: false, feature: 0, capability: 2, since_minor: 89, protocol: false, arity: 4, wire: "u64 u64 cptr len out_i64" }),
         _ => none,
     }
 }
@@ -9446,6 +9452,7 @@ pub fn fn_by_name(name: String) -> u32? {
         "live_player_hook" => some(476),
         "live_hook_pull" => some(477),
         "live_hook_retrieve" => some(478),
+        "player_teleport_request" => some(479),
         _ => none,
     }
 }
@@ -9573,6 +9580,7 @@ pub fn event_info(id: u32) -> EventInfo? {
         101 => some(EventInfo { id: 101, name: "player_natural_spawning", scopes: 1, cancellable: true, feature: 0, since_minor: 82 }),
         102 => some(EventInfo { id: 102, name: "fishing_hook_state", scopes: 1, cancellable: false, feature: 0, since_minor: 87 }),
         103 => some(EventInfo { id: 103, name: "entity_land", scopes: 1, cancellable: true, feature: 0, since_minor: 88 }),
+        104 => some(EventInfo { id: 104, name: "player_teleport_result", scopes: 2, cancellable: false, feature: 0, since_minor: 89 }),
         _ => none,
     }
 }
@@ -10387,6 +10395,15 @@ pub fn event_field(id: u32, name: String) -> EventFieldInfo? {
             "distance" => some(EventFieldInfo { ty: "f64", mutable: true, optional: false }),
             _ => none,
         },
+        104 => match name {
+            "request" => some(EventFieldInfo { ty: "i64", mutable: false, optional: false }),
+            "reason" => some(EventFieldInfo { ty: "str", mutable: false, optional: false }),
+            "world" => some(EventFieldInfo { ty: "handle:world", mutable: false, optional: true }),
+            "position" => some(EventFieldInfo { ty: "vec3", mutable: false, optional: true }),
+            "yaw" => some(EventFieldInfo { ty: "f32", mutable: false, optional: true }),
+            "pitch" => some(EventFieldInfo { ty: "f32", mutable: false, optional: true }),
+            _ => none,
+        },
         _ => none,
     }
 }
@@ -11055,6 +11072,7 @@ pub interface HostV1 {
     /// `block_break_committed`, `item_pickup_committed` and `world_restore_result`,
     /// `protect_mining` for `player_break_check` below `observe`, `mine_as_player` for
     /// `player_mined` and `player_break_result`, and `virtual` for `virtual_menu`.
+    /// `player_teleport_result` also needs `world_write`.
     fn event_subscribe(mut self, ctx: CtxToken, event: u32, priority: u32, out: mut AbiHandle) -> i32 {
         return STATUS_UNSUPPORTED
     }
@@ -14066,6 +14084,15 @@ pub interface HostV1 {
     fn live_hook_retrieve(mut self, ctx: CtxToken, hook: AbiHandle, hand: u32) -> i32 {
         return STATUS_UNSUPPORTED
     }
+
+    /// Ask to teleport a player once the destination chunks are ready. Requires a
+    /// `player_teleport_result` subscription. The request waits at the barrier even within one
+    /// region. Returns `wrong_phase` outside the owning call or without the subscription and
+    /// `budget_exceeded` with 8 trips waiting for this player or 256 on the server, all plugins
+    /// counted.
+    fn player_teleport_request(mut self, ctx: CtxToken, player: AbiHandle, to: Location, out: mut i64) -> i32 {
+        return STATUS_UNSUPPORTED
+    }
 }
 
 fn wire_bool(v: u64) -> bool? {
@@ -14619,6 +14646,7 @@ pub fn dispatch(host: mut dyn HostV1, mem: mut dyn Memory, id: u32, ctx: CtxToke
         476 => call_live_player_hook(mut host, mut mem, ctx, args),
         477 => call_live_hook_pull(mut host, ctx, args),
         478 => call_live_hook_retrieve(mut host, ctx, args),
+        479 => call_player_teleport_request(mut host, mut mem, ctx, args),
         _ => STATUS_UNSUPPORTED,
     }
 }
@@ -21091,4 +21119,28 @@ fn call_live_hook_retrieve(host: mut dyn HostV1, ctx: CtxToken, args: List<u64>)
     }
     let hand = u32.wrap(args[1])
     return host.live_hook_retrieve(ctx, hook, hand)
+}
+
+fn call_player_teleport_request(host: mut dyn HostV1, mem: mut dyn Memory, ctx: CtxToken, args: List<u64>) -> i32 {
+    let player = AbiHandle { raw: args[0] }
+    if not player.is(HANDLE_PLAYER) {
+        return STATUS_BAD_HANDLE
+    }
+    if args[2] != u64(LOCATION_SIZE) {
+        return STATUS_BAD_LAYOUT
+    }
+    let to_bytes = mem.read(args[1], args[2]) else return STATUS_BAD_ARGUMENT
+    let to = Location.decode(to_bytes) else return STATUS_BAD_LAYOUT
+    if not mem.fits(args[3], 8) {
+        return STATUS_BAD_ARGUMENT
+    }
+    var out: i64 = 0
+    let status = host.player_teleport_request(ctx, player, to, mut out)
+    if status < 0 {
+        return status
+    }
+    if not mem.write(args[3], le_i64(out)) {
+        return STATUS_BAD_ARGUMENT
+    }
+    return status
 }

@@ -542,6 +542,7 @@ Für die folgenden Funktionen musst du in Live-Aufrufen die jeweilige Live-Varia
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
 | `entity_spawn` und weitere Aufrufe für Entitäten einer Region | `wrong_phase` oder `unsupported` | `live_entity_spawn` und weitere |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
+| `player_teleport_request` | `wrong_phase` | `live_entity_place` |
 
 Auch ein mit `command_run_console` ausgeführter Befehl läuft erst nach Ende des Aufrufs. Seine Wirkung kannst du daher im selben Aufruf noch nicht auslesen.
 

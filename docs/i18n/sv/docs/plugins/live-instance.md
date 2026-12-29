@@ -542,6 +542,7 @@ De här fungerar inte, och har en livefunktion i stället:
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
 | `entity_spawn` och andra anrop på en regions entiteter | `wrong_phase` eller `unsupported` | `live_entity_spawn` och de andra |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
+| `player_teleport_request` | `wrong_phase` | `live_entity_place` |
 
 Ett kommando som `command_run_console` kör kommer också efter anropet, så dess effekt kan inte läsas i samma anrop.
 

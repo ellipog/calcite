@@ -1641,3 +1641,20 @@ Ein Spieler oder Lebewesen ist auf einen Block gefallen. Abbrechen unterbindet d
 | `pos` | `block_pos` | nein | Der Block unter dem Wesen. |
 | `state` | `u32` | nein | Die Laufzeit-ID des Blockzustands. |
 | `distance` | `f64` | ja | Die Fallstrecke in Blöcken, endlich und mindestens null. |
+
+## player_teleport_result
+
+Das Ergebnis von `player_teleport_request` erhält nur die Plugin-Instanz, die die Anfrage gestellt hat. Erfordert `world_write`. Nur bei Erfolg ist das Ziel enthalten.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 104 | 1.89 | global | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `request` | `i64` | nein | Die zurückgegebene Nummer. |
+| `reason` | `str` | nein | `moved` bei Erfolg, `unavailable`, wenn der Spieler weg ist, tot ist oder noch nicht wieder eingestiegen ist oder die Welt fehlt, `unloaded` bei fehlenden Chunks oder `denied` bei Ablehnung. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt nach dem Wechsel. Optional. |
+| `position` | `vec3` | nein | Die Fußposition nach Umleitungen. Optional. |
+| `yaw` | `f32` | nein | Der endgültige Gierwinkel in Grad. Optional. |
+| `pitch` | `f32` | nein | Der endgültige Nickwinkel in Grad. Optional. |

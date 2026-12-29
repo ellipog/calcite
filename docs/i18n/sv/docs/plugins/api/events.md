@@ -1641,3 +1641,20 @@ En spelare eller levande entitet har fallit på ett block. Avbryt för att hindr
 | `pos` | `block_pos` | nej | Blocket under entiteten. |
 | `state` | `u32` | nej | Blocktillståndets ID under körning. |
 | `distance` | `f64` | ja | Fallhöjden i block, ändlig och minst noll. |
+
+## player_teleport_result
+
+Bara den plugininstans som anropade `player_teleport_request` får resultatet. Kräver `world_write`. Målet följer bara med efter en genomförd flytt.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 104 | 1.89 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `request` | `i64` | nej | Numret som anropet gav. |
+| `reason` | `str` | nej | `moved` vid genomförd flytt, `unavailable` om spelaren har lämnat, är död eller inte har återuppstått, eller om världen saknas, `unloaded` om chunkar saknas eller `denied` vid avslag. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen efter flytten. Valfritt. |
+| `position` | `vec3` | nej | Fötternas position efter omdirigeringar. Valfritt. |
+| `yaw` | `f32` | nej | Den slutliga horisontella vinkeln i grader. Valfritt. |
+| `pitch` | `f32` | nej | Den slutliga vertikala vinkeln i grader. Valfritt. |

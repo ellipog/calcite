@@ -3872,4 +3872,12 @@ int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand
     return t->live_hook_retrieve(t->host, ctx, hook, hand);
 }
 
+int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 479u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_teleport_request) + sizeof(t->player_teleport_request) || t->player_teleport_request == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_teleport_request(t->host, ctx, player, to_ptr, to_len, out);
+}
+
 #endif

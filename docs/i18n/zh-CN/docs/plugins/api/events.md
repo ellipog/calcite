@@ -1641,3 +1641,20 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `pos` | `block_pos` | 否 | 实体脚下的方块。 |
 | `state` | `u32` | 否 | 方块状态的运行时 ID。 |
 | `distance` | `f64` | 是 | 以方块为单位的摔落距离，必须是非负有限值。 |
+
+## player_teleport_result
+
+只有发出 `player_teleport_request` 请求的插件实例能收到结果。需要 `world_write`。仅在传送成功时包含目标位置。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 104 | 1.89 | global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `request` | `i64` | 否 | 调用返回的编号。 |
+| `reason` | `str` | 否 | `moved` 表示传送成功，`unavailable` 表示玩家已离开、死亡或正在重生，或世界已不可用，`unloaded` 表示区块未就绪，`denied` 表示传送被拒绝。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 传送后的世界。 可选。 |
+| `position` | `vec3` | 否 | 重定向后玩家双脚的位置。 可选。 |
+| `yaw` | `f32` | 否 | 最终偏航角，单位为度。 可选。 |
+| `pitch` | `f32` | 否 | 最终俯仰角，单位为度。 可选。 |

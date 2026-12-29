@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 88u
-#define CALCITE_V1_ABI_VERSION 0x10058u
-#define CALCITE_V1_FN_COUNT 479u
+#define CALCITE_V1_ABI_MINOR 89u
+#define CALCITE_V1_ABI_VERSION 0x10059u
+#define CALCITE_V1_FN_COUNT 480u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -810,6 +810,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_NATURAL_SPAWNING 101u
 #define CALCITE_V1_EVENT_FISHING_HOOK_STATE 102u
 #define CALCITE_V1_EVENT_ENTITY_LAND 103u
+#define CALCITE_V1_EVENT_PLAYER_TELEPORT_RESULT 104u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -2510,6 +2511,7 @@ typedef struct CalciteHostV1 {
     int32_t (*live_player_hook)(void* host, uint64_t ctx, uint64_t player, uint64_t* out);
     int32_t (*live_hook_pull)(void* host, uint64_t ctx, uint64_t hook);
     int32_t (*live_hook_retrieve)(void* host, uint64_t ctx, uint64_t hook, uint32_t hand);
+    int32_t (*player_teleport_request)(void* host, uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int64_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2794,7 +2796,8 @@ CALCITE_V1_IMPORT("item_component") int32_t calcite_v1_item_component(uint64_t c
  * `missing_capability` without it: `action_audit` for `block_break_check`,
  * `block_break_committed`, `item_pickup_committed` and `world_restore_result`, `protect_mining`
  * for `player_break_check` below `observe`, `mine_as_player` for `player_mined` and
- * `player_break_result`, and `virtual` for `virtual_menu`. (ID 74)
+ * `player_break_result`, and `virtual` for `virtual_menu`. `player_teleport_result` also needs
+ * `world_write`. (ID 74)
  */
 CALCITE_V1_IMPORT("event_subscribe") int32_t calcite_v1_event_subscribe(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t* out);
 /* Cancels or uncancels the current event. A cancelled event stays cancelled unless a later handler
@@ -4874,6 +4877,12 @@ CALCITE_V1_IMPORT("live_hook_pull") int32_t calcite_v1_live_hook_pull(uint64_t c
  * (ID 478)
  */
 CALCITE_V1_IMPORT("live_hook_retrieve") int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
+/* Ask to teleport a player once the destination chunks are ready. Requires a
+ * `player_teleport_result` subscription. The request waits at the barrier even within one region.
+ * Returns `wrong_phase` outside the owning call or without the subscription and `budget_exceeded`
+ * with 8 trips waiting for this player or 256 on the server, all plugins counted. (ID 479)
+ */
+CALCITE_V1_IMPORT("player_teleport_request") int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int64_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
