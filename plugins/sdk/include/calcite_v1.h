@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 102u
-#define CALCITE_V1_ABI_VERSION 0x10066u
-#define CALCITE_V1_FN_COUNT 487u
+#define CALCITE_V1_ABI_MINOR 103u
+#define CALCITE_V1_ABI_VERSION 0x10067u
+#define CALCITE_V1_FN_COUNT 489u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2538,6 +2538,8 @@ typedef struct CalciteHostV1 {
     int32_t (*player_reconfigure)(void* host, uint64_t ctx, uint64_t player, uint64_t task);
     int32_t (*live_item_info)(void* host, uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_fluid_info)(void* host, uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*server_plugins)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*plugin_services)(void* host, uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4957,6 +4959,15 @@ CALCITE_V1_IMPORT("live_item_info") int32_t calcite_v1_live_item_info(uint64_t c
  * 486)
  */
 CALCITE_V1_IMPORT("live_fluid_info") int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+/* Lists the enabled plugins in load order. During a load the new version isn't listed until it
+ * takes over. A list over 1 MiB returns `budget_exceeded`. (ID 487)
+ */
+CALCITE_V1_IMPORT("server_plugins") int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Lists an enabled plugin's services in export order. Reading the list takes no handle and records
+ * no version requirement. During a reload it shows the old services until the replacement takes
+ * over. `bad_argument` for a malformed ID, `not_found` if the plugin isn't enabled. (ID 488)
+ */
+CALCITE_V1_IMPORT("plugin_services") int32_t calcite_v1_plugin_services(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

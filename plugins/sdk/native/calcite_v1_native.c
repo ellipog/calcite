@@ -3936,4 +3936,20 @@ int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid,
     return t->live_fluid_info(t->host, ctx, world, fluid, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 487u || (size_t)t->struct_size < offsetof(CalciteHostV1, server_plugins) + sizeof(t->server_plugins) || t->server_plugins == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->server_plugins(t->host, ctx, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_plugin_services(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 488u || (size_t)t->struct_size < offsetof(CalciteHostV1, plugin_services) + sizeof(t->plugin_services) || t->plugin_services == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->plugin_services(t->host, ctx, plugin_ptr, plugin_len, out_ptr, out_cap);
+}
+
 #endif
