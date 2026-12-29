@@ -1625,3 +1625,19 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `before` | [`enum:FishingHookState`](types.md#fishinghookstate) | 否 | 当前状态。 |
 | `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | 否 | 下一个状态。 |
 | `player` | [`handle:player`](README.md#handles) | 否 | 如果钓鱼的玩家仍在这个世界中，则为该玩家。 可选。 |
+
+## entity_land
+
+玩家或生物落在方块上。取消可跳过方块的摔落反应和伤害。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 103 | 1.88 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 着地的实体。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 所在世界。 |
+| `pos` | `block_pos` | 否 | 实体脚下的方块。 |
+| `state` | `u32` | 否 | 方块状态的运行时 ID。 |
+| `distance` | `f64` | 是 | 以方块为单位的摔落距离，必须是非负有限值。 |

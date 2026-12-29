@@ -1625,3 +1625,19 @@ Un anzuelo está a punto de cambiar de estado. El cambio no se puede cancelar. L
 | `before` | [`enum:FishingHookState`](types.md#fishinghookstate) | no | El estado actual. |
 | `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | no | El estado siguiente. |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador que pesca, si sigue en este mundo. Opcional. |
+
+## entity_land
+
+Un jugador o una entidad viva ha caído sobre un bloque. Cancelar evita la reacción del bloque a la caída y el daño.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 103 | 1.88 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La entidad que aterrizó. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque bajo la entidad. |
+| `state` | `u32` | no | El identificador de ejecución del estado del bloque. |
+| `distance` | `f64` | sí | La distancia de caída en bloques, finita y no negativa. |

@@ -1625,3 +1625,19 @@ Um anzol está prestes a mudar de estado. Não é possível cancelar a mudança.
 | `before` | [`enum:FishingHookState`](types.md#fishinghookstate) | não | O estado atual. |
 | `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | não | O próximo estado. |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador que está pescando, se ainda estiver neste mundo. Opcional. |
+
+## entity_land
+
+Um jogador ou entidade viva caiu sobre um bloco. Cancelar impede a reação do bloco à queda e o dano.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 103 | 1.88 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade que pousou. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco sob a entidade. |
+| `state` | `u32` | não | O ID de execução do estado do bloco. |
+| `distance` | `f64` | sim | A distância da queda em blocos, finita e não negativa. |
