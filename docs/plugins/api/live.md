@@ -2708,3 +2708,46 @@ int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid,
 | `fluid` | `u32` | The fluid's runtime ID. |
 
 Result: `bytes`. A nameless binary NBT compound: `translation_key` (String), the key a client translates for its name; `block` and `bucket` (Long), the `registry_entry` handles of its block and its bucket item, absent where it has none; `tick_rate` (Int), the ticks between its steps; `spread` (Int), how many blocks it flows on flat ground; `slope_distance` (Int), how far it looks for a way down; `source_conversion` (Byte, 0 or 1), whether two sources make a third; `physics` (String), `none`, `water` or `lava`; and `fall_distance` (Float), the share of a fall that's left after each move in it. Later versions can add keys and kinds of `physics`.
+
+## live_sign_editor
+
+The player who has the turn to edit a loaded sign. The server still checks the text they send. Gives `not_found` for no editor or no loaded sign.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 490 | 1.105 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The sign's world. |
+| `x` | `i32` | Block X. |
+| `y` | `i32` | Block Y. |
+| `z` | `i32` | Block Z. |
+
+Result: [`layout:Uuid`](types.md#uuid). The editor's UUID.
+
+## live_sign_editor_set
+
+Reserve the sign for a player near enough to click it who may build there, or release it. Both sides must be editable and unwaxed to reserve it. A guard or another editor gives `conflict`. A refusal gives `denied`. 0 releases the sign whoever has it, so check with `live_sign_editor` first that it's your player.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 491 | 1.105 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The sign's world. |
+| `x` | `i32` | Block X. |
+| `y` | `i32` | Block Y. |
+| `z` | `i32` | Block Z. |
+| `player` | [`handle:player`](README.md#handles) | An online player in this world, or 0 to release the sign. May be the null handle. |
+
+Returns 0 on success.

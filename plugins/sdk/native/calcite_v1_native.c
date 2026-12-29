@@ -3960,4 +3960,20 @@ int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t st
     return t->item_potion(t->host, ctx, stack_ptr, stack_len, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 490u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_sign_editor) + sizeof(t->live_sign_editor) || t->live_sign_editor == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_sign_editor(t->host, ctx, world, x, y, z, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 491u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_sign_editor_set) + sizeof(t->live_sign_editor_set) || t->live_sign_editor_set == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_sign_editor_set(t->host, ctx, world, x, y, z, player);
+}
+
 #endif

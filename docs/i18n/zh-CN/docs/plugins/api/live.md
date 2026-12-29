@@ -2708,3 +2708,46 @@ int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid,
 | `fluid` | `u32` | 流体的运行时 ID。 |
 
 结果： `bytes`. 无名称的二进制 NBT 复合标签：`translation_key`（String），客户端用来翻译其名称的键；`block` 和 `bucket`（Long），其方块和桶物品的 `registry_entry` 句柄，没有时省略；`tick_rate`（Int），两步之间的刻数；`spread`（Int），在平地上流动的方块数；`slope_distance`（Int），寻找向下的路的范围；`source_conversion`（Byte，0 或 1），两个源是否生成第三个；`physics`（String），`none`、`water` 或 `lava`；以及 `fall_distance`（Float），每次在其中移动后剩余的下落距离比例。以后的版本可能增加键和新的 `physics` 值。
+
+## live_sign_editor
+
+持有已加载告示牌编辑权的玩家。服务器仍会检查其提交的文本。没有编辑者或未加载告示牌时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 490 | 1.105 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 告示牌所在的世界。 |
+| `x` | `i32` | 方块的 X 坐标。 |
+| `y` | `i32` | 方块的 Y 坐标。 |
+| `z` | `i32` | 方块的 Z 坐标。 |
+
+结果： [`layout:Uuid`](types.md#uuid). 编辑者的 UUID。
+
+## live_sign_editor_set
+
+为附近有建造权限的玩家预留告示牌，或解除预留。预留时两面均须可编辑且未涂蜡。有保护或其他编辑者时返回 `conflict`，拒绝时返回 `denied`。传入 0 会解除任何人的预留，因此请先用 `live_sign_editor` 确认持有者是你的玩家。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 491 | 1.105 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 告示牌所在的世界。 |
+| `x` | `i32` | 方块的 X 坐标。 |
+| `y` | `i32` | 方块的 Y 坐标。 |
+| `z` | `i32` | 方块的 Z 坐标。 |
+| `player` | [`handle:player`](README.md#handles) | 此世界中的在线玩家，传入 0 解除预留。 可以是空句柄。 |
+
+成功时返回 0。

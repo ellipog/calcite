@@ -296,6 +296,7 @@ Posisjoner er tre `i32` etter handlet til verdenen. Verdener følger med de fles
 | `live_signal`, `live_signal_set` | Leser et redstone-signal, og setter signalene en av pluginens blokker gir. |
 | `live_tick_schedule`, `live_fluid_tick` | Planlegger en tick for blokken eller væsken på et sted, for en blokk høyst 72 000 tick frem. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | De lagrede dataene til en blokkentitet, og det klienter får av den. |
+| `live_sign_editor`, `live_sign_editor_set` | Les, sett eller fjern en reservasjon for å redigere et innlastet skilt. Reservasjonen åpner ingen skjerm og finnes bare i minnet. Serveren sjekker fortsatt teksten som sendes inn. Redigeringen åpnes når spilleren klikker på skiltet, eller når pluginen sender pakken med `raw_packets`. |
 | `live_chunk_state`, `live_chunk_watchers` | Hvor langt en chunk er lastet, og hvem som ser den. |
 | `live_chunk_pause` | Får en chunk til å stå stille, eller fortsette. |
 | `live_drops`, `live_tree` | Hva en blokk ville sluppet, og hva en trespire ville vokst til. |

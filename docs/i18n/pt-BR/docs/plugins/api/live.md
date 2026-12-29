@@ -2708,3 +2708,46 @@ int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid,
 | `fluid` | `u32` | O ID de execução do fluido. |
 
 Resultado: `bytes`. Um composto NBT binário sem nome: `translation_key` (String), a chave que o cliente traduz para o nome dele; `block` e `bucket` (Long), os handles `registry_entry` do bloco e do balde dele, ausentes quando não há; `tick_rate` (Int), os ticks entre os passos; `spread` (Int), quantos blocos ele corre em terreno plano; `slope_distance` (Int), até onde ele procura uma descida; `source_conversion` (Byte, 0 ou 1), se duas fontes formam uma terceira; `physics` (String), `none`, `water` ou `lava`; e `fall_distance` (Float), a parte de uma queda que resta depois de cada movimento nele. Versões posteriores podem acrescentar chaves e tipos de `physics`.
+
+## live_sign_editor
+
+O jogador que tem a vez de editar uma placa carregada. O servidor continua verificando o texto que ele envia. Retorna `not_found` se não houver editor ou a placa não estiver carregada.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 490 | 1.105 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo da placa. |
+| `x` | `i32` | X do bloco. |
+| `y` | `i32` | Y do bloco. |
+| `z` | `i32` | Z do bloco. |
+
+Resultado: [`layout:Uuid`](types.md#uuid). O UUID do editor.
+
+## live_sign_editor_set
+
+Reserva a placa para um jogador próximo que possa construir ou libera a placa. Para reservar, ambos os lados precisam ser editáveis e estar sem cera. Uma proteção ou outro editor resulta em `conflict`. Uma recusa resulta em `denied`. 0 libera a placa seja de quem for, então confira antes com `live_sign_editor` se é o seu jogador.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 491 | 1.105 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo da placa. |
+| `x` | `i32` | X do bloco. |
+| `y` | `i32` | Y do bloco. |
+| `z` | `i32` | Z do bloco. |
+| `player` | [`handle:player`](README.md#handles) | Um jogador conectado neste mundo ou 0 para liberar a placa. Pode ser um identificador nulo. |
+
+Retorna 0 se a operação for bem-sucedida.

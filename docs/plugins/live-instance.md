@@ -296,6 +296,7 @@ Positions are three `i32`s after the world's handle. Worlds come with most calls
 | `live_signal`, `live_signal_set` | Read a redstone signal, and set those one of the plugin's blocks gives. |
 | `live_tick_schedule`, `live_fluid_tick` | Schedule a tick of the block or fluid at a place, a block's at most 72,000 ticks ahead. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | A block entity's saved data, and what clients get of it. |
+| `live_sign_editor`, `live_sign_editor_set` | Read, reserve or release a loaded sign for editing. A reservation opens no screen and lasts in memory only. Submitting text still goes through the server's checks. The editor opens when the player clicks the sign, or when the plugin sends the packet with `raw_packets`. |
 | `live_chunk_state`, `live_chunk_watchers` | How far a chunk is loaded, and who sees it. |
 | `live_chunk_pause` | Has a chunk stand still, or go on. |
 | `live_drops`, `live_tree` | What a block would drop, and what a sapling would grow into. |
