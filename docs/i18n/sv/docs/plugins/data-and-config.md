@@ -188,6 +188,34 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `get_bools` läser en lista med booleska värden och `get_numbers` en lista med heltal eller flyttal. Ett enda värde av fel typ gör att läsningen misslyckas. `fill_defaults` fyller i standardvärden som saknas, även i tabeller. Befintliga listor lämnas orörda. För att lägga standardvärden i lager anropar du `set_defaults` med dem som ska gälla först och sedan `fill_defaults` med nästa. `get_defaults()` ger en separat kopia av standardvärdena, även de som inställningarna åsidosätter.
 
+Använd `get_rgb` för att läsa en 24-bitarsfärg som ett heltal. I en tabell med `x`, `y` och `z` kräver `get_block_pos` 32-bitars heltal med tecken och `get_vector` godtar ändliga tal. `get_location` kräver också ett världsnamn i `world`. Vinklarna `yaw` och `pitch` anges i grader och är som standard noll. Standardvärden kan fylla i enskilda fält. Om inställningen saknas får du `none`. En ofullständig inställning eller fel typ ger ett fel.
+
+```toml
+tint = 0x34abde
+origin = { x = 2, y = 64, z = -8 }
+offset = { x = -0.5, y = 1, z = 0 }
+reward = '{id:"minecraft:emerald",count:3}'
+
+[gates.'north.east']
+world = "minecraft:overworld"
+x = -2
+y = 64.25
+z = 0.5
+yaw = 90
+```
+
+Spara dimensions-ID:t i filen. Använd `NamedLocation.capture(ctx, at)` för att hämta det och `resolve(ctx)` för att hitta den inlästa världen när du behöver platsen. Sökningen läser aldrig in en värld. I samma ögonblicksbild ersätter `set_rgb`, `set_block_pos`, `set_vector` och `set_location` hela den berörda inställningen i minnet.
+
+```calx
+import calcite.configuration.{NamedLocation, Section, quote}
+
+fn destination(settings: Section, name: String) -> NamedLocation? ! String {
+    return try settings.get_location("gates.{quote(name)}")
+}
+```
+
+När föremålsregistren är tillgängliga läser `settings.get_item(ctx, "reward")` en hel stapel ur en SNBT-sträng. Innan `settings.set_item(ctx, "reward", item)` ändrar ögonblicksbilden kontrollerar den att stapeln bevaras när den skrivs och läses tillbaka. Båda anropen använder värdens föremålskontroller och begränsar SNBT-texten till 2 MiB. Inget av dem ändrar inventariet.
+
 ## Serverns inställningar för att dölja malm {#server-ore-settings}
 
 Begär `commands` och `ore_settings` i `plugin.toml` (`api_version = "1.68"`) och be ägaren [bevilja behörigheten uttryckligen](../guide/configuration.md#anti-xray). Låt bara administratörer använda kommandot. Använd `try ctx.ore_setting("hide-ores", "true")` i en kommandohanterare för en region, den globala instansen eller servern. Ange varje nyckel högst en gång per kommando.

@@ -188,6 +188,34 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `get_bools` liest ein Array von Wahrheitswerten, `get_numbers` eines mit Ganz- oder Gleitkommazahlen. Schon ein einziger Wert vom falschen Typ lässt das Lesen scheitern. `fill_defaults` ergänzt fehlende Standardwerte auch in Tabellen. Bestehende Arrays bleiben unverändert. Für mehrere Ebenen rufst du `set_defaults` mit den Werten auf, die Vorrang haben, und danach `fill_defaults` mit den nächsten. `get_defaults()` gibt eine eigene Kopie der Standardwerte zurück, auch der durch Einstellungen verdeckten Werte.
 
+Lies mit `get_rgb` eine 24-Bit-Farbe als Ganzzahl. Für eine Tabelle mit `x`, `y` und `z` verlangt `get_block_pos` vorzeichenbehaftete 32-Bit-Ganzzahlen und `get_vector` akzeptiert endliche Zahlen. `get_location` verlangt außerdem einen Weltnamen in `world`. Die Winkel `yaw` und `pitch` werden in Grad angegeben und sind standardmäßig null. Vorgaben können einzelne Felder ergänzen. Fehlt die Einstellung, erhältst du `none`. Unvollständige Einstellungen und falsche Typen führen zu einem Fehler.
+
+```toml
+tint = 0x34abde
+origin = { x = 2, y = 64, z = -8 }
+offset = { x = -0.5, y = 1, z = 0 }
+reward = '{id:"minecraft:emerald",count:3}'
+
+[gates.'north.east']
+world = "minecraft:overworld"
+x = -2
+y = 64.25
+z = 0.5
+yaw = 90
+```
+
+Speichere die Dimensions-ID in der Datei. Erfasse sie mit `NamedLocation.capture(ctx, at)` und suche bei Bedarf mit `resolve(ctx)` nach der geladenen Welt. Dabei wird keine Welt geladen. In derselben Momentaufnahme ersetzen `set_rgb`, `set_block_pos`, `set_vector` und `set_location` jeweils die ganze Einstellung im Speicher.
+
+```calx
+import calcite.configuration.{NamedLocation, Section, quote}
+
+fn destination(settings: Section, name: String) -> NamedLocation? ! String {
+    return try settings.get_location("gates.{quote(name)}")
+}
+```
+
+Sobald die Gegenstandsregistrierungen verfügbar sind, liest `settings.get_item(ctx, "reward")` einen vollständigen Stapel aus einer SNBT-Zeichenkette. `settings.set_item(ctx, "reward", item)` prüft vor der Änderung der Momentaufnahme, ob der Stapel nach dem Schreiben und erneuten Lesen erhalten bleibt. Beide Aufrufe verwenden die Gegenstandsprüfungen des Hosts und begrenzen den SNBT-Text auf 2 MiB. Das Inventar bleibt unverändert.
+
 ## Erzeinstellungen des Servers {#server-ore-settings}
 
 Fordere `commands` und `ore_settings` in `plugin.toml` (`api_version = "1.68"`) an und bitte den Betreiber um die [ausdrückliche Freigabe](../guide/configuration.md#anti-xray). Beschränke den Befehl auf Administratoren. Verwende `try ctx.ore_setting("hide-ores", "true")` im Befehlshandler einer Region, der globalen Instanz oder des Servers. Übergib jeden Schlüssel höchstens einmal pro Befehl.

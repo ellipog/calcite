@@ -188,6 +188,34 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `get_bools` は真偽値の配列を、`get_numbers` は整数や浮動小数点数の配列を読み取ります。型が異なる値が一つでもあると読み取りに失敗します。`fill_defaults` はテーブル内を含め、既定値の足りない項目だけを補います。既存の配列はそのまま残ります。既定値を重ねるには、優先する値で `set_defaults` を呼び出してから、次の値で `fill_defaults` を呼び出します。`get_defaults()` は設定で上書きされた値も含め、既定値の独立したコピーを返します。
 
+24 ビットの整数の色は `get_rgb` で読みます。`x`、`y`、`z` を持つテーブルでは、`get_block_pos` は符号付き 32 ビット整数を要求し、`get_vector` は有限の数値を受け付けます。`get_location` には `world` にワールド名も必要です。角度 `yaw` と `pitch` の単位は度で、既定値はゼロです。個々のフィールドには既定値を適用できます。設定自体がなければ `none` が返ります。フィールドが不足していたり型が違ったりするとエラーになります。
+
+```toml
+tint = 0x34abde
+origin = { x = 2, y = 64, z = -8 }
+offset = { x = -0.5, y = 1, z = 0 }
+reward = '{id:"minecraft:emerald",count:3}'
+
+[gates.'north.east']
+world = "minecraft:overworld"
+x = -2
+y = 64.25
+z = 0.5
+yaw = 90
+```
+
+ファイルにはディメンション ID を保存します。`NamedLocation.capture(ctx, at)` で記録し、位置が必要なときに `resolve(ctx)` で読み込み済みのワールドを探します。検索時にワールドを読み込むことはありません。同じスナップショットで `set_rgb`、`set_block_pos`、`set_vector`、`set_location` を使うと、それぞれメモリ上の設定全体を置き換えます。
+
+```calx
+import calcite.configuration.{NamedLocation, Section, quote}
+
+fn destination(settings: Section, name: String) -> NamedLocation? ! String {
+    return try settings.get_location("gates.{quote(name)}")
+}
+```
+
+アイテムのレジストリが使えるようになると、`settings.get_item(ctx, "reward")` で 1 つの SNBT 文字列からスタック全体を読み取れます。`settings.set_item(ctx, "reward", item)` は書き出して読み直したスタックが同じことを確認してからスナップショットを変更します。どちらもホストのアイテム検証を使い、SNBT テキストは最大 2 MiB です。インベントリは変更しません。
+
 ## サーバーの鉱石の非表示設定 {#server-ore-settings}
 
 `plugin.toml` (`api_version = "1.68"`) で `commands` と `ore_settings` を要求し、所有者に[明示的な付与](../guide/configuration.md#anti-xray)を依頼してください。コマンドは管理者だけが実行できるようにします。リージョン、グローバル、サーバーの各スコープのコマンドハンドラーで `try ctx.ore_setting("hide-ores", "true")` を呼び出します。キーごとに 1 コマンドにつき 1 回まで設定できます。
