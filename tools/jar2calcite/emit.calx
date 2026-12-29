@@ -209,6 +209,21 @@ fn class_constants(p: Program) -> String {
     return out
 }
 
+// For each plugin the runs of places in a `match`, each from one up to before another.
+fn runs_by(places: List<List<i32>>) -> String {
+    var out = String()
+    for (n, all) in places.enumerate() {
+        var at = all.copy()
+        at.sort()
+        var runs: List<(i32, i32)> = []
+        for a in at {
+            if not runs.is_empty() and runs[runs.len() - 1].1 == a { runs[runs.len() - 1].1 = a + 1 } else { runs.push((a, a + 1)) }
+        }
+        out.push_str("        {n} => [{runs.map(|r| "({r.0}, {r.1})").join(", ")}],\n")
+    }
+    return "{out}        _ => [],\n"
+}
+
 fn letter(k: Kind) -> str {
     return match k {
         I => "i",
@@ -2559,9 +2574,44 @@ impl Writer {
         self.out.push_str("]\n")
     }
 
+    // The plugin a class is from, by the class's name, or the one whose library it's from.
+    fn plugin_of(mut self, name: String) -> usize? {
+        let source = self.p.source_of(self.p.class_id(name))
+        if source < 0 { return none }
+        let count = self.p.world.plugin_count()
+        if usize.wrap(source) < count { return some(usize.wrap(source)) }
+        let whose = self.p.world.jars()[usize.wrap(source) - count].1
+        return if whose < 0 { none } else { some(usize.wrap(whose)) }
+    }
+
+    // What gives the static fields of a plugin's classes the values back that they begin with, for one that's loaded
+    // again: null and 0, and then `constants`, by plugin.
+    fn first_values(mut self, constants: List<String>) {
+        var refs: List<List<i32>> = constants.map(|_| List<i32>())
+        var prims: List<List<i32>> = constants.map(|_| List<i32>())
+        for i in 0..self.p.files.len() {
+            let owner = self.p.files[i].name.copy()
+            let n = self.plugin_of(owner) else continue
+            for f in self.p.files[i].fields {
+                if f.flags & 8 == 0 { continue }
+                let place = self.p.statics.get("{owner}.{f.name}:{f.desc}") else continue
+                if place.kind == Kind.R { refs[n].push(place.at) } else { prims[n].push(place.at) }
+            }
+        }
+        _ = self.from_vm("NULL")
+        self.out.push_str("\n/// Gives the static fields of a plugin's classes the values back that they begin with.\nfn first_values(vm: mut Vm, plugin: i32) \{\n    let _held: List<(usize, usize)> = match plugin \{\n{runs_by(refs)}    \}\n    let _plain: List<(usize, usize)> = match plugin \{\n{runs_by(prims)}    \}\n    for (from, to) in _held \{\n        for i in from..to \{ vm.set_static_r(i, NULL) \}\n    \}\n    for (from, to) in _plain \{\n        for i in from..to \{ vm.set_static_l(i, 0) \}\n    \}\n    match plugin \{\n")
+        for (n, lines) in constants.enumerate() {
+            if not lines.is_empty() { self.out.push_str("        {n} => \{\n{lines}        \},\n") }
+        }
+        self.out.push_str("        _ => \{\},\n    \}\n\}\n")
+    }
+
     // Everything the machine needs before the plugin runs.
     fn start(mut self, mains: List<String>) ! String {
         var constants = String()
+        let is_again = self.p.uses("loaded_again.load_plugin")
+        var firsts: List<String> = []
+        for _ in 0..self.p.world.plugin_count() { firsts.push(String()) }
         for i in 0..self.p.files.len() {
             let owner = self.p.files[i].name.copy()
             for f in self.p.files[i].fields.copy() {
@@ -2583,9 +2633,16 @@ impl Writer {
                 }
                 let how = if place.kind == Kind.R { "text" } else { letter(place.kind) }
                 constants.push_str("    vm.set_static_{how}({place.at}, {value})\n")
+                if is_again {
+                    if let n = self.plugin_of(owner) { firsts[n].push_str("            vm.set_static_{how}({place.at}, {value})\n") }
+                }
             }
         }
         var rows = String()
+        if is_again {
+            self.first_values(firsts)
+            rows.push_str("    vm.forget = some(first_values)\n")
+        }
         // Writing the code can name an array the program didn't have.
         self.p.link_arrays()
         self.out.push_str("\nconst CLASSES: str = #\"\n")

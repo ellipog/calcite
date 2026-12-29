@@ -1,7 +1,7 @@
 module tools.jar2calcite.rewrites
 
 import tools.jar2calcite.bytecode.{INVOKEVIRTUAL, decode}
-import tools.jar2calcite.classfile.{ClassFile, Const}
+import tools.jar2calcite.classfile.{ClassFile, Const, Handler}
 
 // Libraries that do something a converted plugin can't, or needn't, with a method of theirs written anew where their
 // classes are read. Each is recognised by the ends of its classes' names, since plugins move libraries to packages
@@ -22,6 +22,8 @@ import tools.jar2calcite.classfile.{ClassFile, Const}
 // - Bouncy Castle's Argon2, which is Java and works as it is, but a hash with 64 MiB takes longer converted than a plugin
 //   may take for a call. Its method that makes the hash asks the one in Calx too.
 // - BCrypt of at.favre.lib's, Bouncy Castle's and jBCrypt, for the same reason, and Bouncy Castle's PBKDF2.
+// - SnakeYAML from 1.33 on, the server's and the copies plugins have, which takes thirty times as long converted as our own
+//   reader. `Yaml.load` asks that one first, and goes on as it was with whatever isn't plain values or has a mistake.
 // - Nashorn, which runs JavaScript by making Java classes of it as it runs. Nothing can do that here, so asking it for an
 //   engine throws and says so, and all that's behind it stays out.
 
@@ -36,6 +38,7 @@ const GENERATES: str = "crypto/generators/Argon2BytesGenerator"
 const BLOWFISH: [str; 3] = ["crypto/bcrypt/BCryptOpenBSDProtocol", "crypto/generators/BCrypt", "bcrypt/BCrypt"]
 const STRETCHES: str = "crypto/generators/PKCS5S2ParametersGenerator"
 const NASHORN: str = "NashornScriptEngineFactory"
+const YAML: str = "/Yaml"
 
 const NOP: u8 = 0x00
 const ACONST_NULL: u8 = 0x01
@@ -44,6 +47,7 @@ const LCONST_1: u8 = 0x0A
 const ICONST_1: u8 = 0x04
 const ICONST_2: u8 = 0x05
 const SIPUSH: u8 = 0x11
+const LDC_W: u8 = 0x13
 const ILOAD: u8 = 0x15
 const ALOAD: u8 = 0x19
 const ILOAD_1: u8 = 0x1B
@@ -61,22 +65,29 @@ const ASTORE_3: u8 = 0x4E
 const AASTORE: u8 = 0x53
 const POP: u8 = 0x57
 const DUP: u8 = 0x59
+const DUP_X1: u8 = 0x5A
+const SWAP: u8 = 0x5F
 const IADD: u8 = 0x60
 const IMUL: u8 = 0x68
 const LSHL: u8 = 0x79
 const IINC: u8 = 0x84
+const IFEQ: u8 = 0x99
+const IFNE: u8 = 0x9A
 const IF_ICMPGE: u8 = 0xA2
+const IF_ACMPEQ: u8 = 0xA5
 const GOTO: u8 = 0xA7
 const IRETURN: u8 = 0xAC
 const ARETURN: u8 = 0xB0
 const RETURN: u8 = 0xB1
 const GETSTATIC: u8 = 0xB2
 const GETFIELD: u8 = 0xB4
+const PUTFIELD: u8 = 0xB5
 const INVOKESPECIAL: u8 = 0xB7
 const INVOKESTATIC: u8 = 0xB8
 const INVOKEINTERFACE: u8 = 0xB9
 const NEW: u8 = 0xBB
 const ANEWARRAY: u8 = 0xBD
+const ATHROW: u8 = 0xBF
 const IFNULL: u8 = 0xC6
 
 /// `c` as it was, unless it's one of the classes above.
@@ -110,6 +121,10 @@ pub fn rewritten(given: own ClassFile) -> ClassFile {
     if c.name.ends_with(STRETCHES) {
         let its = c.name.trim_suffix("generators/PKCS5S2ParametersGenerator").copy()
         return stretching_here(c, its)
+    }
+    if c.name.ends_with(YAML) {
+        let its = c.name.trim_suffix("Yaml").copy()
+        return reading_here(c, its)
     }
     if is_nashorn(c.name) {
         return without_an_engine(c)
@@ -196,7 +211,7 @@ impl Writer {
         let class = self.class(owner)
         let pair = self.pair(name, desc)
         let at = self.constant(match op {
-            GETSTATIC | GETFIELD => Const.Field(class, pair),
+            GETSTATIC | GETFIELD | PUTFIELD => Const.Field(class, pair),
             INVOKEINTERFACE => Const.InterfaceMethod(class, pair),
             _ => Const.Method(class, pair),
         })
@@ -411,6 +426,96 @@ fn stretching_here(c: own ClassFile, its: String) -> ClassFile {
     }
     w.op(had.bytes)
     return with_code(c, i, w, 0)
+}
+
+// Whether something in `c` calls this constructor of `owner`'s.
+fn makes(c: ClassFile, owner: String, desc: String) -> bool {
+    for (at, k) in c.consts.value.enumerate() {
+        let Method(_, _) = k else continue
+        let ok(m) = c.member(at) else continue
+        if m.owner == owner and m.name == "<init>" and m.desc == desc { return true }
+    }
+    return false
+}
+
+// `calcite.Yaml` reads the text where it can, and what's there does where it says it can't. By then it has the text already,
+// so the reader gets it again from the start. `its` is SnakeYAML's package.
+fn reading_here(c: own ClassFile, its: String) -> ClassFile {
+    let reader = "{its}reader/StreamReader"
+    let base = "{its}constructor/BaseConstructor"
+    let full = "{its}constructor/Constructor"
+    let resolver = "{its}resolver/Resolver"
+    let options = "{its}LoaderOptions"
+    let bad = "{its}error/YAMLException"
+    let i = c.find_method("loadFromReader", "(L{reader};Ljava/lang/Class;)Ljava/lang/Object;") else return c
+    let had = c.methods[i].code.copy() else return c
+    if not had.handlers.is_empty() { return c }
+    for (name, kind) in [("constructor", base.copy()), ("resolver", resolver.copy()), ("loadingConfig", options.copy())] {
+        if not c.fields.any(|f| f.name == name and f.desc == "L{kind};") { return c }
+    }
+    // Up to 1.32 one of the limits may be missing, and it makes its constructor without options somewhere, as none does since.
+    if not makes(c, full, "(L{options};)V") or makes(c, full, "()V") { return c }
+    let its_own = c.name.copy()
+    let here = "calcite/Yaml"
+    var w = Writer { consts: c.consts.value.copy() }
+    // The constructor's field of this name.
+    w.op([ALOAD_0])
+    w.call(GETFIELD, its_own, "constructor", "L{base};")
+    w.named(LDC_W, "{its}constructor/SafeConstructor")
+    w.named(LDC_W, full)
+    for (name, desc) in [("rootTag", "L{its}nodes/Tag;"), ("typeDefinitions", "Ljava/util/Map;")] {
+        w.op([ALOAD_0])
+        w.call(GETFIELD, its_own, "constructor", "L{base};")
+        w.call(GETFIELD, base, name, desc)
+    }
+    w.op([ALOAD_0])
+    w.call(GETFIELD, its_own, "resolver", "L{resolver};")
+    w.named(LDC_W, resolver)
+    w.op([ALOAD_0])
+    w.call(GETFIELD, its_own, "resolver", "L{resolver};")
+    w.call(GETFIELD, resolver, "yamlImplicitResolvers", "Ljava/util/Map;")
+    w.op([ALOAD_2])
+    w.call(INVOKESTATIC, here, "fits", "(Ljava/lang/Object;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Object;Ljava/util/Map;Ljava/lang/Object;Ljava/lang/Class;Ljava/util/Map;Ljava/lang/Class;)Z")
+    let odd = w.jump(IFEQ)
+    w.op([ALOAD_0])
+    w.call(GETFIELD, its_own, "loadingConfig", "L{options};")
+    w.call(INVOKEVIRTUAL, options, "isProcessComments", "()Z")
+    let with_comments = w.jump(IFNE)
+    w.op([ALOAD_1])
+    w.call(GETFIELD, reader, "stream", "Ljava/io/Reader;")
+    let from = w.bytes.len()
+    w.call(INVOKESTATIC, here, "text", "(Ljava/io/Reader;)Ljava/lang/String;")
+    let to = w.bytes.len()
+    w.op([ASTORE_3, ALOAD_3, ALOAD_2])
+    for name in ["getMaxAliasesForCollections", "getNestingDepthLimit", "getCodePointLimit"] {
+        w.op([ALOAD_0])
+        w.call(GETFIELD, its_own, "loadingConfig", "L{options};")
+        w.call(INVOKEVIRTUAL, options, name, "()I")
+    }
+    w.call(INVOKESTATIC, here, "load", "(Ljava/lang/String;Ljava/lang/Class;III)Ljava/lang/Object;")
+    w.op([DUP, ALOAD_3])
+    let left = w.jump(IF_ACMPEQ)
+    w.op([ARETURN])
+    w.land(left)
+    w.op([POP, ALOAD_1])
+    w.named(NEW, "java/io/StringReader")
+    w.op([DUP, ALOAD_3])
+    w.call(INVOKESPECIAL, "java/io/StringReader", "<init>", "(Ljava/lang/String;)V")
+    w.call(PUTFIELD, reader, "stream", "Ljava/io/Reader;")
+    w.land(odd)
+    w.land(with_comments)
+    w.op(had.bytes)
+    // As `StreamReader` does with one.
+    let broken = w.bytes.len()
+    w.named(NEW, bad)
+    w.op([DUP_X1, SWAP])
+    w.call(INVOKESPECIAL, bad, "<init>", "(Ljava/lang/Throwable;)V")
+    w.op([ATHROW])
+    var out = with_code(c, i, w, 4)
+    if let code = mut out.methods[i].code {
+        code.handlers = [Handler { start: i32.wrap(from), end: i32.wrap(to), target: i32.wrap(broken), catches: some(String("java/io/IOException")) }]
+    }
+    return out
 }
 
 // `return chain.proceed(chain.request())`.
