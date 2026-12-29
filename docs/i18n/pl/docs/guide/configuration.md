@@ -333,9 +333,9 @@ Poziom to `look`, `play` lub `full`. Każdy ma też narzędzia poprzednich pozio
 - **Cofnięcie powrotu:** Serwer sprzed powrotu zostaje jako moment `before-going-back`. Następny powrót go zastępuje.
 - **Czego nie da się cofnąć:** Tego, co wtyczka zrobiła przez sieć, oraz plików, które natywna wtyczka przechowuje sama. `save_moment` i `list_moments` mówią agentowi, które wtyczki mogły to zrobić.
 - **Co zaczyna się od nowa:** Cel moba, otwarta skrzynia lub do połowy zniszczony blok, tak jak po ponownym uruchomieniu.
-- **Miejsce:** Momenty są w folderze `moments`, najwyżej 10. Niezmienione pliki są między nimi współdzielone, jeśli dysk to umożliwia. Musi zostać 1 GB wolnego miejsca.
-- **Kiedy serwer odmawia:** Świat serwera przechowuje wtyczka magazynu, dane wejściowe są nagrywane albo moment pochodzi z innej wersji Minecrafta.
-- **W systemie Windows:** Serwer zatrzymuje się i uruchamia ponownie, aby wrócić, więc gracze muszą dołączyć jeszcze raz. Z `crash-guard=false` nie jest to możliwe.
+- **Miejsce:** Momenty są w folderze `moments`, najwyżej 10, a do tego `before-going-back`. Niezmienione pliki są między nimi współdzielone, jeśli dysk to umożliwia. Musi zostać 1 GB wolnego miejsca.
+- **Kiedy serwer odmawia:** Świat serwera przechowuje wtyczka magazynu, dane wejściowe są nagrywane, na dysku jest za mało miejsca albo folder do przeniesienia zawiera dowiązanie lub jest osobnym dyskiem. Powrót jest też niemożliwy, gdy moment pochodzi z innego świata lub innej wersji Minecrafta albo brakuje wtyczki, która wygenerowała jego teren.
+- **W systemie Windows oraz z `hot-restart=false`:** Serwer zatrzymuje się i uruchamia ponownie, aby wrócić, więc gracze muszą dołączyć jeszcze raz. Z `crash-guard=false` nie jest to możliwe.
 
 Momenty nie są kopiami zapasowymi, bo znajdują się na tym samym dysku co świat.
 

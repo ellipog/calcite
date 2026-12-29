@@ -333,9 +333,9 @@ El nivel es `look`, `play` o `full`. Cada uno tiene también las herramientas de
 - **Deshacerlo:** El servidor de antes se guarda como el momento `before-going-back`. La siguiente vuelta lo reemplaza.
 - **Lo que no se puede deshacer:** Lo que un plugin hizo por la red y los archivos que un plugin nativo guarda por su cuenta. `save_moment` y `list_moments` le dicen a un agente qué plugins pueden haberlo hecho.
 - **Lo que empieza de nuevo:** Lo que perseguía un mob, un cofre abierto o un bloque a medio romper, como tras un reinicio.
-- **Espacio:** Los momentos están en la carpeta `moments`, 10 como máximo. Los archivos que no cambiaron se comparten entre ellos si el disco lo permite. Tiene que quedar 1 GB libre.
-- **Cuándo se rechaza:** Un plugin de almacenamiento guarda el mundo del servidor, se están grabando las entradas o el momento es de otra versión de Minecraft.
-- **En Windows:** El servidor se detiene y arranca de nuevo para volver, así que los jugadores tienen que entrar otra vez. Con `crash-guard=false` no puede.
+- **Espacio:** Los momentos están en la carpeta `moments`, 10 como máximo, más `before-going-back`. Los archivos que no cambiaron se comparten entre ellos si el disco lo permite. Tiene que quedar 1 GB libre.
+- **Cuándo se rechaza:** Un plugin de almacenamiento guarda el mundo del servidor, se están grabando las entradas, el disco está demasiado lleno, o una carpeta que hay que mover contiene un enlace o es un disco aparte. Volver también se rechaza si el momento es de otro mundo o de otra versión de Minecraft, o si falta un plugin que generó su terreno.
+- **En Windows y con `hot-restart=false`:** El servidor se detiene y arranca de nuevo para volver, así que los jugadores tienen que entrar otra vez. Con `crash-guard=false` no puede.
 
 Los momentos no son copias de seguridad, porque están en el mismo disco que el mundo.
 

@@ -333,9 +333,9 @@ Die Stufe ist `look`, `play` oder `full`. Jede hat auch die Werkzeuge der Stufen
 - **Rückgängig machen:** Der Server von vorher bleibt als Moment `before-going-back` erhalten. Die nächste Rückkehr ersetzt ihn.
 - **Was sich nicht rückgängig machen lässt:** Was ein Plugin über das Netz getan hat, und Dateien, die ein natives Plugin selbst anlegt. `save_moment` und `list_moments` sagen einem Agenten, welche Plugins das getan haben können.
 - **Was von vorn beginnt:** Was ein Mob verfolgt hat, eine offene Truhe oder ein halb abgebauter Block, wie nach einem Neustart.
-- **Platz:** Die Momente liegen im Ordner `moments`, höchstens 10. Unveränderte Dateien teilen sie sich, wo das Laufwerk es kann. 1 GB muss frei bleiben.
-- **Wann es abgelehnt wird:** Ein Speicher-Plugin verwaltet die Welt des Servers, Eingaben werden aufgezeichnet, oder der Moment stammt aus einer anderen Minecraft-Version.
-- **Unter Windows:** Der Server hält für die Rückkehr an und startet neu, also müssen Spieler wieder beitreten. Mit `crash-guard=false` geht es nicht.
+- **Platz:** Die Momente liegen im Ordner `moments`, höchstens 10, dazu `before-going-back`. Unveränderte Dateien teilen sie sich, wo das Laufwerk es kann. 1 GB muss frei bleiben.
+- **Wann es abgelehnt wird:** Ein Speicher-Plugin verwaltet die Welt des Servers, Eingaben werden aufgezeichnet, das Laufwerk ist zu voll, oder ein Ordner, der verschoben werden muss, enthält einen Link oder ist ein eigenes Laufwerk. Die Rückkehr wird auch abgelehnt, wenn der Moment aus einer anderen Welt oder Minecraft-Version stammt oder ein Plugin fehlt, das sein Gelände erzeugt hat.
+- **Unter Windows und mit `hot-restart=false`:** Der Server hält für die Rückkehr an und startet neu, also müssen Spieler wieder beitreten. Mit `crash-guard=false` geht es nicht.
 
 Momente sind keine Backups, denn sie liegen auf demselben Laufwerk wie die Welt.
 

@@ -100,7 +100,7 @@ import server.i18n.{log_sleep_pages, log_sleep_ports, log_sleep_unsupported}
 import server.sleep.{EmptyClock}
 import plugin.carry.{Carried}
 import server.moments.{GoingBack, STORE, Step, settle_at_start}
-import server.i18n.{log_moment_stuck, moment_not_back}
+import server.i18n.{log_moment_before_lost, log_moment_stuck, moment_not_back}
 import server.i18n.{log_restart_start_failed, log_restart_starts_again, updater_restart_busy}
 import server.i18n.{log_anti_seed_cracker, log_generators_quarantined, log_generators_refused, log_generators_unusable, log_open_files_few, log_paper_settings, log_paper_settings_left, log_seed_key_made, log_seed_key_no_random, log_seed_key_not_saved, log_seed_key_unreadable, log_seed_key_unusable}
 import server.plugin_set.{BACKUPS, PluginPaths, RestoreProblem, restore_at_boot, restore_pending, rollback_point}
@@ -179,7 +179,7 @@ import storage.convert.{ConvertOut, convert}
 import storage.pin.{Pin, journal_refusal, pin_first, pin_read}
 import storage.players.{PlayerFiles}
 import storage.progress.{ProgressFiles}
-import storage.rescue.{SAVER, journal_files, remove_journals}
+
 import storage.rescue.{JournalSetup, LiveJournal, LiveProviderJournal, PROVIDER_PREFIX, Recovery, RecoveryPreview, has_shared_recovery, prepare_rescue_folder, preview_pinned_recovery, recover_in, recover_shared, recover_through, rescue_folder}
 import storage.saved.{SavedFiles, dimension_folder, parse_failed}
 import storage.store.{DimensionStores, StoreId, StoreOwners, WorldId}
@@ -2674,23 +2674,31 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     // has the moment in place.
     var going_back: GoingBack? = none
     var not_back: (String, String)? = none
+    var moment_carried: List<u8> = []
     if replaying == none and not prewarming {
         if handoff_flag != none {
-            if let ok(some(g)) = GoingBack.read(String(STORE)) {
-                if g.step == Step.Moving { going_back = some(g) }
+            match GoingBack.read(String(STORE)) {
+                ok(some(g)) => if g.step == Step.Moving { going_back = some(g) },
+                ok(none) => {},
+                err(why) => {
+                    // It can't tell whose world this is, and the old process puts its own back.
+                    out.log("ServerMain", Level.Error, "The going back to a moment can't be read: {why}")
+                    out.flush()
+                    exit(1)
+                },
             }
         } else {
-            let rescue = rescue_folder(universe.copy(), if level_id.is_empty() { String("world") } else { level_id.copy() })
-            let journaled = not journal_files(rescue.copy(), String(SAVER)).is_empty()
-            match settle_at_start(String(STORE), journaled) {
+            let starts_on = match level_path(universe, level_id) {
+                ok(p) => p,
+                err(_) => String(),
+            }
+            match settle_at_start(String(STORE), starts_on, server_locale) {
                 ok(s) => {
                     going_back = s.back.copy()
                     not_back = s.not_back.copy()
-                    if s.drop_journal {
-                        var dropped = List<Entry>()
-                        remove_journals(rescue, server_locale, mut dropped)
-                        for e in dropped { main_log(mut out, e) }
-                    }
+                    moment_carried = s.carried.copy()
+                    for e in s.lines { main_log(mut out, e) }
+                    if let why = s.not_kept { out.write("ServerMain", Level.Warn, log_moment_before_lost(Locale.En, why), Look.Words(log_moment_before_lost(server_locale, why))) }
                 },
                 err(why) => {
                     out.write("ServerMain", Level.Error, log_moment_stuck(Locale.En, why), Look.Words(log_moment_stuck(server_locale, why)))
@@ -3115,15 +3123,10 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
             }
         }
         // Where the server stopped to go back, what the services held comes from the moment alone (CAL-3709).
-        if adoption == none {
-            if let g = going_back {
-                let held = g.carried()
-                if not held.is_empty() {
-                    match Carried.decode(held) {
-                        ok(c) => plugin_config.carried = some(c),
-                        err(e) => out.write("ServerMain", Level.Warn, log_restart_plugin_state(Locale.En, "{e}"), Look.Words(log_restart_plugin_state(server_locale, "{e}"))),
-                    }
-                }
+        if not moment_carried.is_empty() {
+            match Carried.decode(moment_carried) {
+                ok(c) => plugin_config.carried = some(c),
+                err(e) => out.write("ServerMain", Level.Warn, log_restart_plugin_state(Locale.En, "{e}"), Look.Words(log_restart_plugin_state(server_locale, "{e}"))),
             }
         }
         if let warm = warmed_plugins.take() {
@@ -4384,6 +4387,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     // The world's lock is the restarter's while the server runs, as a hot restart hands it on
     // (CAL-909), and its holder, where there is one, hears its signals.
     restarter.folder = folder.take()
+    restarter.rescue = rescue_folder(universe.copy(), rescue_level.copy())
     restarter.watch_holder(net!)
     let update_exe = restarter.target_program(config.restart_binary.copy())
     restarter.set_update_exe(update_exe.copy())

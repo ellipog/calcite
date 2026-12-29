@@ -333,9 +333,9 @@ Nivån är `look`, `play` eller `full`. Varje nivå har också verktygen från n
 - **Ångra:** Servern som den var innan behålls som ögonblicket `before-going-back`. Nästa gång du går tillbaka ersätts det.
 - **Det här kan inte ångras:** Det ett plugin gjorde över nätet och filer som ett native plugin har för sig själv. `save_moment` och `list_moments` talar om för en agent vilka plugins som kan ha gjort det.
 - **Det här börjar om:** Vad en mob var ute efter, en öppen kista eller ett halvt förstört block, som efter en omstart.
-- **Utrymme:** Ögonblicken ligger i mappen `moments`, högst 10. Filer som inte ändrats delas mellan dem där disken klarar det. 1 GB måste vara ledigt efteråt.
-- **När det nekas:** Ett lagringsplugin har serverns värld, indata spelas in eller ögonblicket är från en annan Minecraft-version.
-- **På Windows:** Servern stannar och startar igen för att gå tillbaka, så spelarna måste ansluta på nytt. Med `crash-guard=false` kan den inte det.
+- **Utrymme:** Ögonblicken ligger i mappen `moments`, högst 10, och `before-going-back` därutöver. Filer som inte ändrats delas mellan dem där disken klarar det. 1 GB måste vara ledigt efteråt.
+- **När det nekas:** Ett lagringsplugin har serverns värld, indata spelas in, disken är för full, eller en mapp som måste flyttas har en länk i sig eller är en egen disk. Att gå tillbaka nekas också om ögonblicket är från en annan värld eller Minecraft-version, eller om ett plugin som gjorde terrängen saknas.
+- **På Windows, och med `hot-restart=false`:** Servern stannar och startar igen för att gå tillbaka, så spelarna måste ansluta på nytt. Med `crash-guard=false` kan den inte det.
 
 Ögonblick är inte säkerhetskopior, eftersom de ligger på samma disk som världen.
 

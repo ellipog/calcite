@@ -333,9 +333,9 @@ Nivået er `look`, `play` eller `full`. Hvert nivå har også verktøyene til ni
 - **Angre:** Serveren slik den var før, beholdes som øyeblikket `before-going-back`. Neste gang du går tilbake, erstattes det.
 - **Dette kan ikke angres:** Det en plugin gjorde over nettet, og filer en native plugin har for seg selv. `save_moment` og `list_moments` forteller en agent hvilke plugins som kan ha gjort det.
 - **Dette begynner på nytt:** Hva en mob var ute etter, en åpen kiste eller en halvt ødelagt blokk, som etter en omstart.
-- **Plass:** Øyeblikkene ligger i mappen `moments`, høyst 10. Filer som ikke er endret, deles mellom dem der disken kan det. 1 GB må være ledig etterpå.
-- **Når det blir avslått:** En lagringsplugin har serverens verden, inndata tas opp, eller øyeblikket er fra en annen Minecraft-versjon.
-- **På Windows:** Serveren stopper og starter igjen for å gå tilbake, så spillerne må koble til på nytt. Med `crash-guard=false` kan den ikke det.
+- **Plass:** Øyeblikkene ligger i mappen `moments`, høyst 10, og `before-going-back` i tillegg. Filer som ikke er endret, deles mellom dem der disken kan det. 1 GB må være ledig etterpå.
+- **Når det blir avslått:** En lagringsplugin har serverens verden, inndata tas opp, disken er for full, eller en mappe som må flyttes, har en lenke i seg eller er en egen disk. Å gå tilbake blir også avslått hvis øyeblikket er fra en annen verden eller Minecraft-versjon, eller hvis en plugin som laget terrenget, mangler.
+- **På Windows, og med `hot-restart=false`:** Serveren stopper og starter igjen for å gå tilbake, så spillerne må koble til på nytt. Med `crash-guard=false` kan den ikke det.
 
 Øyeblikk er ikke sikkerhetskopier, siden de ligger på samme disk som verdenen.
 
