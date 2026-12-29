@@ -897,7 +897,7 @@ Anrop för blockentitets- och chunkdata kräver ett vanligt regionanrop och en f
 
 I ett regionanrop eller ett `whole_world`-anrop sparar `calcite.chunk_view.ChunkView` en kopia av en inläst chunk. Använd `ChunkView.section(ctx, world, cx, sy, cz)` för en sektion där `sy = y >> 4`. `ChunkView.capture(ctx, world, cx, cz)` läser alla sektioner i tur och ordning. Inget av anropen läser in terräng. Om en läsning misslyckas avbryts kopieringen.
 
-`state(x, y, z)` och `biome(x, y, z)` tar lokala X- och Z-koordinater från 0 till 15 och världens Y-koordinat. De ger `none` utanför kopian. `non_air(sy)` räknar block i sektionen som inte är luft. `contains_state` och `contains_biome` söker i kopian. Dessa anrop läser aldrig från världen igen.
+`state(x, y, z)` och `biome(x, y, z)` tar lokala X- och Z-koordinater från 0 till 15 och världens Y-koordinat. De ger `none` utanför kopian. `section_non_air(sy)` räknar block i sektionen som inte är luft. `contains_state` och `contains_biome` söker i kopian. Dessa anrop läser aldrig från världen igen.
 
 För att få kolumnhöjder anger du `some(HEIGHTMAP_WORLD_SURFACE)` som sista argument till `capture`. Det ger 256 extra läsningar. `top_y(x, z)` ger Y-koordinaten precis ovanför det högsta matchande blocket, eller `none` om höjdkartan saknas eller kolumnen ligger utanför chunken.
 

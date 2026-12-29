@@ -897,7 +897,7 @@ Für den Zugriff auf Blockentitäten und Chunk-Daten brauchst du einen gewöhnli
 
 Bei einem Regions- oder `whole_world`-Aufruf speichert `calcite.chunk_view.ChunkView` eine Kopie eines geladenen Chunks. Mit `ChunkView.section(ctx, world, cx, sy, cz)` liest du einen einzelnen Abschnitt bei `sy = y >> 4`. `ChunkView.capture(ctx, world, cx, cz)` liest alle Abschnitte der Reihe nach. Beide Aufrufe laden kein Gelände nach. Scheitert ein Lesezugriff, bricht die Aufnahme ab.
 
-`state(x, y, z)` und `biome(x, y, z)` erwarten lokale X- und Z-Koordinaten von 0 bis 15 und die Y-Koordinate der Welt. Außerhalb der Kopie liefern sie `none`. `non_air(sy)` zählt die Blöcke im Abschnitt, die keine Luft sind. `contains_state` und `contains_biome` durchsuchen die Kopie. Diese Abfragen greifen nicht erneut auf die Welt zu.
+`state(x, y, z)` und `biome(x, y, z)` erwarten lokale X- und Z-Koordinaten von 0 bis 15 und die Y-Koordinate der Welt. Außerhalb der Kopie liefern sie `none`. `section_non_air(sy)` zählt die Blöcke im Abschnitt, die keine Luft sind. `contains_state` und `contains_biome` durchsuchen die Kopie. Diese Abfragen greifen nicht erneut auf die Welt zu.
 
 Für die Spaltenhöhen übergib `some(HEIGHTMAP_WORLD_SURFACE)` als letztes Argument an `capture`. Das erfordert 256 weitere Lesezugriffe. `top_y(x, z)` liefert die Y-Koordinate direkt über dem höchsten passenden Block, bei fehlender Höhenkarte oder außerhalb des Chunks `none`.
 

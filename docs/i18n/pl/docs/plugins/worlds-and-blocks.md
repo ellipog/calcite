@@ -897,7 +897,7 @@ Dostęp do danych bytów blokowych i chunków wymaga zwykłego wywołania region
 
 W wywołaniu regionu lub `whole_world` moduł `calcite.chunk_view.ChunkView` zachowuje kopię wczytanego chunka. Aby odczytać jedną sekcję, użyj `ChunkView.section(ctx, world, cx, sy, cz)`, gdzie `sy = y >> 4`. `ChunkView.capture(ctx, world, cx, cz)` odczytuje kolejno wszystkie sekcje. Żadne z tych wywołań nie wczytuje terenu. Błąd odczytu przerywa kopiowanie.
 
-`state(x, y, z)` i `biome(x, y, z)` przyjmują lokalne współrzędne X i Z od 0 do 15 oraz współrzędną Y świata. Poza zakresem kopii zwracają `none`. `non_air(sy)` zlicza w sekcji bloki inne niż powietrze. `contains_state` i `contains_biome` przeszukują kopię. Te zapytania nie odczytują ponownie danych świata.
+`state(x, y, z)` i `biome(x, y, z)` przyjmują lokalne współrzędne X i Z od 0 do 15 oraz współrzędną Y świata. Poza zakresem kopii zwracają `none`. `section_non_air(sy)` zlicza w sekcji bloki inne niż powietrze. `contains_state` i `contains_biome` przeszukują kopię. Te zapytania nie odczytują ponownie danych świata.
 
 Aby pobrać wysokości kolumn, przekaż `some(HEIGHTMAP_WORLD_SURFACE)` jako ostatni argument `capture`. Wymaga to 256 dodatkowych odczytów. `top_y(x, z)` zwraca współrzędną Y tuż nad najwyższym pasującym blokiem lub `none`, jeśli nie ma mapy wysokości albo kolumna leży poza chunkiem.
 

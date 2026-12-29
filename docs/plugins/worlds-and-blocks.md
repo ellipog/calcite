@@ -897,7 +897,7 @@ Block entity and chunk data calls require an ordinary region call and a full chu
 
 `calcite.chunk_view.ChunkView` keeps a copy of a loaded chunk in a region or `whole_world` call. Use `ChunkView.section(ctx, world, cx, sy, cz)` for one section at `sy = y >> 4`. `ChunkView.capture(ctx, world, cx, cz)` reads all sections in turn. Neither loads terrain. A failed read stops the capture.
 
-`state(x, y, z)` and `biome(x, y, z)` take local X and Z from 0 to 15 and a world Y. They return `none` outside the copy. `non_air(sy)` counts blocks other than air in that section. `contains_state` and `contains_biome` search the copy. These reads never consult the world again.
+`state(x, y, z)` and `biome(x, y, z)` take local X and Z from 0 to 15 and a world Y. They return `none` outside the copy. `section_non_air(sy)` counts blocks other than air in that section. `contains_state` and `contains_biome` search the copy. These reads never consult the world again.
 
 For column heights, pass `some(HEIGHTMAP_WORLD_SURFACE)` as the last argument to `capture`. This adds 256 reads. `top_y(x, z)` gives the Y one above the highest matching block, or `none` without a map or outside the chunk.
 

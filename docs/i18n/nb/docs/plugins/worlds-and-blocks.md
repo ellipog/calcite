@@ -897,7 +897,7 @@ Kall for blokkentitetsdata og chunkdata krever et vanlig regionkall og en helt i
 
 I et regionkall eller et `whole_world`-kall lagrer `calcite.chunk_view.ChunkView` en kopi av en innlastet chunk. Bruk `ChunkView.section(ctx, world, cx, sy, cz)` for én seksjon der `sy = y >> 4`. `ChunkView.capture(ctx, world, cx, cz)` leser alle seksjonene etter tur. Ingen av kallene laster inn terreng. Hvis en lesing mislykkes, avbrytes kopieringen.
 
-`state(x, y, z)` og `biome(x, y, z)` tar lokale X- og Z-koordinater fra 0 til 15 og verdens Y-koordinat. De gir `none` utenfor kopien. `non_air(sy)` teller blokker i seksjonen som ikke er luft. `contains_state` og `contains_biome` søker i kopien. Disse kallene leser aldri fra verden på nytt.
+`state(x, y, z)` og `biome(x, y, z)` tar lokale X- og Z-koordinater fra 0 til 15 og verdens Y-koordinat. De gir `none` utenfor kopien. `section_non_air(sy)` teller blokker i seksjonen som ikke er luft. `contains_state` og `contains_biome` søker i kopien. Disse kallene leser aldri fra verden på nytt.
 
 For å få kolonnehøyder angir du `some(HEIGHTMAP_WORLD_SURFACE)` som siste argument til `capture`. Det gir 256 ekstra lesinger. `top_y(x, z)` gir Y-koordinaten rett over den høyeste blokken som oppfyller vilkåret, eller `none` hvis høydekartet mangler eller kolonnen er utenfor chunken.
 

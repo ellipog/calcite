@@ -897,7 +897,7 @@ As chamadas de dados de entidades de bloco e chunks exigem uma chamada comum de 
 
 Em uma chamada de região ou de `whole_world`, `calcite.chunk_view.ChunkView` guarda uma cópia de um chunk carregado. Use `ChunkView.section(ctx, world, cx, sy, cz)` para uma seção com `sy = y >> 4`. `ChunkView.capture(ctx, world, cx, cz)` lê todas as seções em ordem. Nenhuma das chamadas carrega terreno. Se uma leitura falhar, a captura é interrompida.
 
-`state(x, y, z)` e `biome(x, y, z)` usam X e Z locais de 0 a 15 e o Y do mundo. Retornam `none` fora da cópia. `non_air(sy)` conta os blocos da seção que não são ar. `contains_state` e `contains_biome` pesquisam na cópia. Essas consultas não voltam a ler o mundo.
+`state(x, y, z)` e `biome(x, y, z)` usam X e Z locais de 0 a 15 e o Y do mundo. Retornam `none` fora da cópia. `section_non_air(sy)` conta os blocos da seção que não são ar. `contains_state` e `contains_biome` pesquisam na cópia. Essas consultas não voltam a ler o mundo.
 
 Para obter as alturas das colunas, passe `some(HEIGHTMAP_WORLD_SURFACE)` como último argumento de `capture`. Isso acrescenta 256 leituras. `top_y(x, z)` retorna o Y logo acima do bloco mais alto que satisfaz a condição, ou `none` se não houver mapa ou a coluna ficar fora do chunk.
 
