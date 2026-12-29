@@ -58,7 +58,7 @@ Outros subcomandos de `/profile`:
 | `/profile xray` | O tempo do anti-xray por parte e onde cada parte roda, o que ele contou e a memória dele; enquanto um perfil roda, desde que ele começou, senão desde que o servidor iniciou |
 | `/profile monitor [ms\|stop]` | Mostra no chat ou no console, conforme acontecem, os ticks lentos acima de `ms` (50 por padrão), no máximo um por segundo |
 
-Quando `chunks` é a fase mais demorada de um tick lento, `/profile spikes` e `/profile monitor` mostram entre parênteses qual parte dessa fase levou mais tempo. Esse tempo já está incluído no total de `chunks` de todas as dimensões. Por exemplo, `chunk_unload` mede o descarregamento de chunks. `tick_and_events` cobre o intervalo entre a atualização dos tickets e o envio das mudanças, incluindo o processamento dos ticks de chunks, dos itens soltos e dos eventos.
+Quando `chunks` é a fase mais demorada de um tick lento, `/profile spikes` e `/profile monitor` mostram entre parênteses qual parte dessa fase levou mais tempo. O relatório de `/diag` e o arquivo `debug/snapshots/stall-<time>.txt` também mostram o nome e a duração dessa parte. Esse tempo já está incluído no total de `chunks` de todas as dimensões. Por exemplo, `chunk_unload` mede o descarregamento de chunks. `tick_and_events` cobre o intervalo entre a atualização dos tickets e o envio das mudanças, incluindo o processamento dos ticks de chunks, dos itens soltos e dos eventos.
 
 O `/perf start|stop` do vanilla usa o mesmo profiler e escreve a análise hierárquica completa em `server/profiling.txt` e `server/profile.json`, dentro de `debug/profiling/*.zip` (que pode ser arrastado direto para `calcitemc.com/profile`).
 
