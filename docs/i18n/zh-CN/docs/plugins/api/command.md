@@ -147,7 +147,7 @@ int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `from` | `bytes` | 由谁运行，一个 NBT compound。为空表示控制台。`entity`（句柄）表示一个实体，命令方块矿车会以其自身身份运行。`block`（位置）和 `world`（句柄）表示一个命令方块。`at`（三个 double）、`yaw`、`pitch`、`world` 和 `level`（0 到 4）可更改控制台或实体运行命令的位置和权限。`hears` 为 1 时，命令的输出由 `said` 返回，不会告诉其他任何人。 |
+| `from` | `bytes` | 由谁运行，一个 NBT compound。为空表示控制台。`entity`（句柄）表示一个实体，命令方块矿车会以其自身身份运行。`block`（位置）和 `world`（句柄）表示一个命令方块。`at`（三个 double）、`yaw`、`pitch`、`world` 和 `level`（0 到 4）可更改控制台或实体运行命令的位置和权限。`hears` 为 1 时，命令的输出由 `said` 返回，不会告诉其他任何人。 自 1.900 起，`as_is` 为 1 时，`/function` 行会像游戏自身代码调用那样运行函数：不检查对方能否使用 `/function`，函数中的命令不受其自身权限限制，命令的输出也会告知对方，但其中的 `@` 只有在对方有权使用时才有效。 |
 | `line` | `str` | 命令，不含开头的 `/`。 |
 
 结果： `bytes`. 一个 NBT compound。该行无法读取时有 `fault`（游戏自身的英文说明及位置），且 `known` 为 1。排队时有 `later`，若其为 `command` 则还有 `known`。否则有 `known`（是否为其可用的命令）、`success` 和 `result`（结果），有 `hears` 时还有 `said`（文本组件列表）。

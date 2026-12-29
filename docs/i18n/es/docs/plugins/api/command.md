@@ -147,7 +147,7 @@ int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `from` | `bytes` | Quién lo ejecuta, un compound NBT. Vacío es la consola. `entity`, un identificador, es una entidad, y una vagoneta con bloque de comandos lo ejecuta como tal. `block`, una posición, y `world`, un identificador, son un bloque de comandos. `at`, tres doubles, `yaw`, `pitch`, `world` y `level`, de 0 a 4, cambian dónde lo ejecuta la consola o una entidad y qué puede hacer. Con `hears` 1, lo que dice vuelve en `said` y nadie más lo recibe. |
+| `from` | `bytes` | Quién lo ejecuta, un compound NBT. Vacío es la consola. `entity`, un identificador, es una entidad, y una vagoneta con bloque de comandos lo ejecuta como tal. `block`, una posición, y `world`, un identificador, son un bloque de comandos. `at`, tres doubles, `yaw`, `pitch`, `world` y `level`, de 0 a 4, cambian dónde lo ejecuta la consola o una entidad y qué puede hacer. Con `hears` 1, lo que dice vuelve en `said` y nadie más lo recibe. Desde 1.900, con `as_is` 1 una línea de `/function` ejecuta la función como la llama el propio código del juego: nadie pregunta si pueden usar `/function`, sus comandos se ejecutan sin importar lo que puedan hacer ellos mismos y se les comunica lo que dicen, pero una `@` en uno solo funciona si pueden usarla. |
 | `line` | `str` | El comando, sin la `/`. |
 
 Resultado: `bytes`. Un compound NBT. `fault` si la línea no se puede leer, con las palabras del juego en inglés y en qué punto, y `known` 1. `later` si queda en cola, y con él `known` si es `command`. Si no, `known`, si es un comando que tiene, `success` y `result`, lo que ha resultado, y con `hears` también `said`, una lista de componentes de texto.

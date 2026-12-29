@@ -147,7 +147,7 @@ int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `from` | `bytes` | Who runs it, an NBT compound. Empty is the console. `entity`, a handle, is an entity, and a command block minecart runs it as one. `block`, a position, and `world`, a handle, are a command block. `at`, three doubles, `yaw`, `pitch`, `world` and `level`, 0 to 4, change where the console or an entity runs it and what it may do. With `hears` 1 what it says comes back in `said`, and nobody else is told. |
+| `from` | `bytes` | Who runs it, an NBT compound. Empty is the console. `entity`, a handle, is an entity, and a command block minecart runs it as one. `block`, a position, and `world`, a handle, are a command block. `at`, three doubles, `yaw`, `pitch`, `world` and `level`, 0 to 4, change where the console or an entity runs it and what it may do. With `hears` 1 what it says comes back in `said`, and nobody else is told. Since 1.900, with `as_is` 1 a line of `/function` runs the function as the game's own code calls one: nobody asks whether they may use `/function`, its commands run whatever they may do themselves, and they're told what those say, but an `@` in one works only if they may use it. |
 | `line` | `str` | The command, without the `/`. |
 
 Result: `bytes`. An NBT compound. `fault` if the line can't be read, the game's own words in English and where in the line, with `known` 1. `later` if it's queued, and with it `known` if that's `command`. Otherwise `known`, whether it's a command they have, `success` and `result`, what came of it, and with `hears` also `said`, a list of text components.
