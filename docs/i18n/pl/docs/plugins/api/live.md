@@ -428,7 +428,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 | Parametr | Typ | Opis |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Świat. |
-| `particle` | `bytes` | Cząsteczka w postaci złożonego znacznika NBT bez nazwy w formacie binarnym. Zawiera `type` i opcje w formacie odczytywanym przez `/particle`. |
+| `particle` | `bytes` | Cząsteczka w postaci złożonego znacznika NBT bez nazwy w formacie binarnym. Zawiera `type` i opcje w formacie odczytywanym przez `/particle`. Od wersji API 1.97 `destination` wibracji może być też bytem. Starszy serwer odrzuca to, zwracając `bad_argument`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Środek. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | Rozrzut wzdłuż każdej osi. |
 | `speed` | `f32` | Prędkość cząsteczek. |
@@ -2651,13 +2651,71 @@ int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand
 
 Zwraca liczbę elementów. Koszt w punktach wytrzymałości.
 
+## live_craft_preview
+
+Sprawdza wynik pojedynczego wytworzenia zgodnie z kolejnością receptur, bez zmiany ekwipunku. Zwraca `not_found`, gdy nie ma wyniku, lub `pending`, gdy wcześniejsza receptura czeka na odpowiedź swojej wtyczki. Nie uruchamia wywołań zwrotnych. Dotyczy wytwarzania w siatce gracza lub w stole rzemieślniczym, a nie w wytwarzaczu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 481 | 1.92 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat, z którego receptura mapy odczytuje dane map. |
+| `width` | `u32` | Szerokość siatki od 1 do 16. |
+| `height` | `u32` | Wysokość siatki od 1 do 16. |
+| `grid` | `bytes` | Stosy z siatki wiersz po wierszu. Każdy stos poprzedza jego długość jako `u32` w formacie little-endian. |
+
+Wynik: `bytes`. Identyfikator receptury w UTF-8, stos wynikowy i po jednym stosie na każde pierwotne pole po wytworzeniu. Potem liczba zwrotów, które się nie zmieściły, jako `u32` w formacie little-endian, a dla każdego z nich jego pole jako `u32` w formacie little-endian i jego stos, w kolejności pól. Identyfikator i każdy stos poprzedza jego długość w bajtach jako `u32` w formacie little-endian. Późniejsze wersje mogą dodać coś na końcu, więc ignoruj to, co następuje dalej.
+
+## live_item_info
+
+Czyta to, czego nie mówią domyślne komponenty przedmiotu, zarówno z gry, jak i z wtyczek: blok, który stawia, i to, czy mieści się w przedmiotach-kontenerach. Skrzynka shulkera się nie mieści, podobnie jak przedmiot wtyczki, którego definicja mówi to przez `can_fit_inside_container` albo którego blok ma skrzynkę shulkera jako `template`. To, co zostaje po wytwarzaniu, podaje `item_crafting_remainder`. Zwraca `bad_argument` dla powietrza, `not_found` dla nieznanego lub wycofanego przedmiotu i `unsupported`, dopóki serwer nie jest gotowy.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 485 | 1.101 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `item` | `u32` | ID przedmiotu nadane w czasie działania serwera. |
+
+Wynik: `bytes`. Bezimienny binarny compound NBT: `block` (Long), uchwyt `registry_entry` bloku, który stawia, nieobecny, gdy żadnego nie stawia, oraz `can_fit_inside_container` (Byte, 0 lub 1), czy mieści się w skrzynce shulkera albo sakwie. Późniejsze wersje mogą dodać klucze.
+
+## live_fluid_info
+
+Odczytuje, jaki jest płyn: woda, lawa albo płyn wtyczki. Z `world` podaje, jak płyn zachowuje się w tym świecie. Lawa jest szybsza i płynie dalej tam, gdzie wymiar ma szybką lawę, jak w Netherze, a zasady gry określają, czy dwa źródła wody lub lawy tworzą trzecie. Z 0 podaje wartości jak w Overworldzie przy domyślnych zasadach. Płyn wtyczki jest taki sam w każdym świecie. Zwraca `bad_argument` dla `minecraft:empty`, `not_found` dla nieznanego lub wycofanego płynu, `stale_handle` dla świata, który nie jest wczytany, i `unsupported`, dopóki serwer nie jest gotowy.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 486 | 1.102 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat, w którym płynie, lub 0 dla wartości domyślnych. Może to być uchwyt null. |
+| `fluid` | `u32` | Identyfikator wykonawczy płynu. |
+
+Wynik: `bytes`. Bezimienny binarny znacznik złożony NBT: `translation_key` (String), klucz, który klient tłumaczy na nazwę; `block` i `bucket` (Long), uchwyty `registry_entry` jego bloku i wiadra, pominięte, gdy ich nie ma; `tick_rate` (Int), liczba ticków między krokami; `spread` (Int), ile bloków płynie po płaskim podłożu; `slope_distance` (Int), jak daleko szuka drogi w dół; `source_conversion` (Byte, 0 lub 1), czy dwa źródła tworzą trzecie; `physics` (String), `none`, `water` lub `lava`; oraz `fall_distance` (Float), część drogi spadania pozostała po każdym ruchu w płynie. Późniejsze wersje mogą dodać klucze i rodzaje `physics`.
+
 ## live_sign_editor
 
 Gracz, na którego przypada edycja wczytanej tabliczki. Serwer nadal sprawdza przesłany tekst. Zwraca `not_found`, gdy nikt nie edytuje tabliczki lub nie jest ona wczytana.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 479 | 1.89 | live | `live` | `live` | odporne na zmiany wersji |
+| 490 | 1.105 | live | `live` | `live` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -2678,7 +2736,7 @@ Rezerwuje tabliczkę dla pobliskiego gracza z prawem budowania lub ją zwalnia. 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 480 | 1.89 | live | `live` | `live` | odporne na zmiany wersji |
+| 491 | 1.105 | live | `live` | `live` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);

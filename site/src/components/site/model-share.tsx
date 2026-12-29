@@ -67,7 +67,7 @@ export function ModelShare({ names, days, percent, label }: { names: string[]; d
 		S.current = surface(cv.current!, 2);
 		setSize({ w: S.current.w, h: S.current.h });
 		paint();
-	});
+	}, [days]);
 	// drawn from the first day to the last, once, as it comes into view
 	const draw = useRef(paint);
 	useEffect(() => {

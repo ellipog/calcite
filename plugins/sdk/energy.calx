@@ -1,0 +1,121 @@
+/// Moves energy between other plugins' blocks, in the shape of Team Reborn Energy. It works over
+/// `calcite.transfer.EnergyStorage`: `find` looks one up, `read` sums what it holds, and `move`
+/// takes from one and puts in another. For a single end, use the storage's own `insert` and
+/// `extract`. Like `calcite.transfer`, it needs plugin API 1.69.
+module energy
+
+import calcite.{AbiError, LiveCtx, STATUS_CONFLICT, STATUS_NOT_FOUND, World}
+import transfer.{EnergyStorage, EnergyView, SIDE_NONE}
+
+fn saturating_add(a: i64, b: i64) -> i64 {
+    if b > 0 and a > i64.MAX - b { return i64.MAX }
+    return a + b
+}
+
+fn sum_views(views: List<EnergyView>) -> EnergyView {
+    var amount: i64 = 0
+    var capacity: i64 = 0
+    for view in views {
+        amount = saturating_add(amount, view.amount)
+        capacity = saturating_add(capacity, view.capacity)
+    }
+    return EnergyView { amount: amount, capacity: capacity }
+}
+
+/// The energy storage at a position and side, or none where there is none, as Team Reborn's
+/// `EnergyStorage.SIDED.find`. The plugin's own storage and vanilla blocks give none too, and so do
+/// an owner that doesn't answer and a tick whose time for other plugins' storage is used up. A side
+/// past 6 gives `bad_argument`.
+pub fn find(ctx: LiveCtx, world: World, x: i32, y: i32, z: i32, side: u32 = SIDE_NONE) -> EnergyStorage? ! AbiError {
+    let storage = EnergyStorage.at(world, x, y, z, side)
+    return match storage.views(ctx) {
+        ok(_) => some(storage),
+        err(e) => {
+            if e.code != STATUS_NOT_FOUND { fail e }
+            none
+        },
+    }
+}
+
+/// The energy a storage holds and how much it can hold, summed over its views. A sum stops at
+/// `i64.MAX`. Team Reborn's `getAmount` and `getCapacity` in one call.
+pub fn read(ctx: LiveCtx, storage: EnergyStorage) -> EnergyView ! AbiError {
+    return sum_views(try storage.views(ctx))
+}
+
+/// What `move` did.
+pub struct Moved {
+    /// How much went into the target.
+    pub amount: i64
+    /// How much was taken from the source without the target confirming it or the source taking it
+    /// back. The target may still have it, where its plugin failed after it stored it.
+    pub unconfirmed: i64
+}
+
+/// How much `move` would move now. Changes nothing. Either end being none gives 0. Gives
+/// `conflict` where another plugin guards either end, as `move` does.
+pub fn simulate_move(ctx: LiveCtx, from: EnergyStorage?, to: EnergyStorage?, max_amount: i64) -> i64 ! AbiError {
+    let source = from else return 0
+    let target = to else return 0
+    let available = try source.extract(ctx, max_amount, true)
+    if available == 0 { return 0 }
+    let accepted = try target.insert(ctx, available, true)
+    if accepted == 0 { return 0 }
+    if try source.guarded(ctx) { fail AbiError { code: STATUS_CONFLICT } }
+    if try target.guarded(ctx) { fail AbiError { code: STATUS_CONFLICT } }
+    return accepted
+}
+
+/// Moves up to `max_amount` energy from `from` to `to`, as Team Reborn's `EnergyStorageUtil.move`
+/// does. Either end being none moves nothing. It simulates both ends first, then takes from `from`
+/// and puts in `to`. What `to` doesn't take goes back to `from`.
+///
+/// Nothing can undo a move that fails halfway. Where the plugin that owns `to` gives no answer,
+/// the energy may or may not have arrived, so it isn't given back: that could make energy from
+/// nothing. `unconfirmed` says how much that is, and also what `from` didn't take back. An error
+/// means nothing is known to have moved, though the plugin that owns `from` can fail after it took
+/// some out.
+pub fn move(ctx: LiveCtx, from: EnergyStorage?, to: EnergyStorage?, max_amount: i64) -> Moved ! AbiError {
+    let nothing = Moved { amount: 0, unconfirmed: 0 }
+    let source = from else return nothing
+    let target = to else return nothing
+    let accepted = try simulate_move(ctx, some(source), some(target), max_amount)
+    if accepted == 0 { return nothing }
+    let taken = try source.extract(ctx, accepted, false)
+    if taken == 0 { return nothing }
+    let put = match target.insert(ctx, taken, false) {
+        ok(n) => n,
+        err(e) => {
+            // Only a guard answers before the owner is asked.
+            if e.code != STATUS_CONFLICT { return Moved { amount: 0, unconfirmed: taken } }
+            0i64
+        },
+    }
+    let rest = taken - put
+    if rest == 0 { return Moved { amount: put, unconfirmed: 0 } }
+    let back = match source.insert(ctx, rest, false) {
+        ok(n) => n,
+        err(_) => 0i64,
+    }
+    return Moved { amount: put, unconfirmed: rest - back }
+}
+
+@test
+fn views_sum_and_saturate() {
+    let empty = sum_views([])
+    assert(empty.amount == 0 and empty.capacity == 0)
+
+    let views: List<EnergyView> = [
+        EnergyView { amount: 15, capacity: 40 },
+        EnergyView { amount: 5, capacity: 20 },
+    ]
+    let total = sum_views(views)
+    assert(total.amount == 20 and total.capacity == 60)
+
+    let huge: List<EnergyView> = [
+        EnergyView { amount: i64.MAX, capacity: i64.MAX },
+        EnergyView { amount: 1, capacity: 1 },
+    ]
+    let capped = sum_views(huge)
+    assert(capped.amount == i64.MAX and capped.capacity == i64.MAX)
+}
