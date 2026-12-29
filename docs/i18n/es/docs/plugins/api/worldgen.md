@@ -187,7 +187,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## worldgen_claim
 
-Envuelve o reemplaza etapas seleccionadas de la generación de chunks en una dimensión. El punto de aparición y la búsqueda de estructuras solo admiten reemplazo. Una máscara de envoltura que incluya cualquiera de esas operaciones devuelve `bad_argument`. Para abarcar un generador completo en todas las dimensiones, usa la misma máscara y deja el destino vacío o indica `*`. Una declaración de generación antigua solo abarca el terreno. `complete` requiere `complete_worldgen`, el modo de sustitución, una dimensión concreta y la máscara 512 sin otros bits. Otras solicitudes para esa dimensión, incluidos los comodines, devuelven `conflict`.
+Envuelve o reemplaza etapas seleccionadas de la generación de chunks en una dimensión. El punto de aparición y la búsqueda de estructuras solo admiten reemplazo. Una máscara de envoltura que incluya cualquiera de esas operaciones devuelve `bad_argument`. Para abarcar un generador completo en todas las dimensiones, usa la misma máscara y deja el destino vacío o indica `*`. Una declaración de generación antigua solo abarca el terreno. `complete` requiere `complete_worldgen`, el modo de sustitución, una dimensión concreta y la máscara 512 sin otros bits. Las solicitudes de otras etapas de chunk para esa dimensión, incluidos los comodines, y de tipos de característica devuelven `conflict`. La posición de aparición (128) y la búsqueda de estructuras (256) se pueden solicitar aparte, cada una con su propia solicitud.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

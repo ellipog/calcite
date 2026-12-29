@@ -678,7 +678,7 @@ The chunk generation stages a worldgen provider can replace or wrap.
 | `surface_and_carvers` | 3 | Applies the fused surface rules and carves caves and canyons. Value 4 is not a separate stage. |
 | `features` | 5 | Places features and structure pieces. |
 | `initial_mobs` | 6 | Spawns the chunk's first mobs. A wrapper can keep or suppress vanilla spawning and add entities, but cannot inspect or rewrite vanilla's mobs. |
-| `complete` | 9 | Makes one independent chunk on air, including its biomes and features. Only in the fresh worlds of the generator tools with the complete_worldgen feature. Calcite computes heightmaps. The tools skip vanilla initial spawning and compare entities supplied by the generator. |
+| `complete` | 9 | Makes one independent chunk on air, including its biomes and features. Only in the fresh worlds of the generator tools with the `complete_worldgen` feature. Calcite computes heightmaps. The tools skip vanilla initial spawning and compare entities supplied by the generator. |
 
 ### PathType
 

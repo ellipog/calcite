@@ -36,11 +36,13 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 `stages:` は、取得の対象をマスクで選びます：各 [`WorldgenStage`](../../../../../docs/plugins/api/types.md#worldgenstage) は `1 << stage`、スポーン位置は 128、構造物の検索は 256 です。`stages: 36` は `terrain` と `features` を対象にします。チャンクのステージをラップするには、`replace: true` を省きます。`stages:` を指定すると、`@override` は `provider_claim` の代わりに `worldgen_claim` で登録します。`worldgen_claim` は、空のマスク、不明なビット、`*` でも名前空間付き ID でもない対象では `bad_argument`、プラグインがその対象のステージのいずれかをすでに取得していれば `conflict`、読み込み後は `wrong_phase` で失敗します。
 
-**`complete` (1.97)**. プラグインが 1 つの `--render-generator` と `--check-generator` でのみ利用できます。サーバーでは利用できません。 空気からバイオームと地物を含む独立したチャンクを生成します。高さマップは Calcite が計算します。ツールはバニラの初期スポーンを省略し、生成器が提供したエンティティを比較します。 `complete` には `complete_worldgen`、置換モード、特定のディメンション、他のビットを含まないマスク 512 が必要です。ワイルドカードを含め、同じディメンションへの別の申請は `conflict` になります。
+**`complete` (1.97)**. プラグインが 1 つの `--render-generator` と `--check-generator` でのみ利用できます。サーバーでは利用できません。空気からバイオームと地物を含む独立したチャンクを生成します。高さマップは Calcite が計算します。ツールはバニラの初期スポーンを省略し、生成器が提供したエンティティを比較します。`complete` には `complete_worldgen`、置換モード、特定のディメンション、他のビットを含まないマスク 512 が必要です。ワイルドカードを含め、同じディメンションの他のチャンクステージの申請と、地物タイプの申請は `conflict` になります。スポーン位置（128）と構造物の検索（256）は、それぞれ別の申請で併用できます。
 
 `@override("worldgen", target: "minecraft:overworld", replace: true, stages: 512)`
 
-省略した空気のセクションには登録済みのバイオーム ID を 16 個、`4 * quart_z + quart_x` の順に並べ、`calcite.complete_chunk.biome_plane(columns)` を返します。書き込んだセクションは独自の ID 64 個を使います。失敗時や平面が不正な場合はすべての書き込みを破棄します。順序や再試行で結果が変わらないようにしてください。
+稼働中のサーバーではこの申請が `unsupported` で失敗し、プラグインは読み込まれません。ツール専用のプラグインで使ってください。公開するプラグインをプレビューするには、[いつ実行されるか](#when-it-runs) のように手動で登録し、`has_feature(FEATURE_COMPLETE_WORLDGEN)` が true のときは 512、それ以外では通常のステージを申請します。
+
+省略した空気のセクションには登録済みのバイオーム ID を 16 個、`4 * quart_z + quart_x` の順に並べ、`calcite.complete_chunk.biome_plane(columns)` を返します。書き込んだセクションは独自の ID 64 個を使います。失敗時や平面が不正な場合はすべての書き込みを破棄します。順序や再試行で結果が変わらないようにしてください。チャンクの境界を越えて書き込まないでください。チャンク全体で 1 ステージ分の時間予算（既定では 500 ms）を使います。
 
 ## 実行される条件 {#when-it-runs}
 

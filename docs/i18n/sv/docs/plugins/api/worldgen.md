@@ -187,7 +187,7 @@ Returnerar 0 vid framgång.
 
 ## worldgen_claim
 
-Omsluter eller ersätter valda chunksteg för en dimension. Spawnposition och strukturuppslag kan bara ersättas; en omslutningsmask som innehåller någon av dem returnerar `bad_argument`. Använd samma mask för en hel generator över dimensioner, med ett tomt mål eller `*`. Ett äldre anspråk på världsgenerering täcker bara terräng. `complete` kräver `complete_worldgen`, ersättningsläge, en viss dimension och masken 512 utan andra bitar. Andra anspråk på dimensionen, även med jokertecken, ger `conflict`.
+Omsluter eller ersätter valda chunksteg för en dimension. Spawnposition och strukturuppslag kan bara ersättas; en omslutningsmask som innehåller någon av dem returnerar `bad_argument`. Använd samma mask för en hel generator över dimensioner, med ett tomt mål eller `*`. Ett äldre anspråk på världsgenerering täcker bara terräng. `complete` kräver `complete_worldgen`, ersättningsläge, en viss dimension och masken 512 utan andra bitar. Anspråk på andra chunksteg i dimensionen, även med jokertecken, och på terrängdetaljtyper ger `conflict`. Spawnpunkten (128) och struktursökning (256) kan registreras bredvid, var och en med ett eget anspråk.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

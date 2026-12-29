@@ -187,7 +187,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## worldgen_claim
 
-Erweitert oder ersetzt ausgewählte Phasen der Chunk-Generierung einer Dimension. Spawnpunktbestimmung und Struktursuche lassen sich nur ersetzen. Eine Wrapper-Maske mit einer dieser Operationen liefert `bad_argument`. Verwende für einen vollständigen Generator über alle Dimensionen hinweg dieselbe Maske mit leerem Ziel oder `*`. Eine ältere Übernahme der Weltgenerierung umfasst nur das Gelände. `complete` erfordert `complete_worldgen`, den Ersetzungsmodus, eine benannte Dimension und die Maske 512 allein. Andere Ansprüche in dieser Dimension, auch Platzhalter, führen zu `conflict`.
+Erweitert oder ersetzt ausgewählte Phasen der Chunk-Generierung einer Dimension. Spawnpunktbestimmung und Struktursuche lassen sich nur ersetzen. Eine Wrapper-Maske mit einer dieser Operationen liefert `bad_argument`. Verwende für einen vollständigen Generator über alle Dimensionen hinweg dieselbe Maske mit leerem Ziel oder `*`. Eine ältere Übernahme der Weltgenerierung umfasst nur das Gelände. `complete` erfordert `complete_worldgen`, den Ersetzungsmodus, eine benannte Dimension und die Maske 512 allein. Ansprüche auf andere Chunk-Phasen in dieser Dimension, auch mit Platzhalter, und auf Feature-Typen führen zu `conflict`. Spawnposition (128) und Struktursuche (256) lassen sich daneben jeweils mit einem eigenen Anspruch registrieren.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

@@ -678,7 +678,7 @@ Stegen i chunkgenereringen som en leverantör av världsgenerering kan ersätta 
 | `surface_and_carvers` | 3 | Tillämpar de sammanslagna ytreglerna och huggar ut grottor och raviner. Värde 4 är inte ett separat steg. |
 | `features` | 5 | Placerar features och strukturdelar. |
 | `initial_mobs` | 6 | Spawnar chunkens första mobbar. En omslutning kan behålla eller undertrycka vanillas spawning och lägga till entiteter, men kan inte granska eller skriva om vanillas mobbar. |
-| `complete` | 9 | Skapar en oberoende chunk från luft med biomer och terrängdetaljer. Calcite beräknar höjdkartor. Verktygen hoppar över den första genereringen av varelser i Vanilla och jämför entiteterna som generatorn ger. |
+| `complete` | 9 | Skapar en oberoende chunk från luft med biomer och terrängdetaljer. Calcite beräknar höjdkartor. Verktygen hoppar över den första spawningen av mobbar i vanilla och jämför entiteterna som generatorn ger. Bara i generatorverktygen. |
 
 ### PathType
 

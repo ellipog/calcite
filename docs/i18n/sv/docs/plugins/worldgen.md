@@ -36,11 +36,13 @@ Anspråket fungerar som under [Leverantörer](providers.md): det kräver behöri
 
 `stages:` väljer vad anspråket täcker, som en mask: `1 << stage` för varje [`WorldgenStage`](api/types.md#worldgenstage), 128 för spawnpositionen och 256 för strukturuppslag. `stages: 36` täcker `terrain` och `features`. Utelämna `replace: true` för att omsluta chunkstegen. Med `stages:` registrerar `@override` med `worldgen_claim` i stället för `provider_claim`. `worldgen_claim` misslyckas med `bad_argument` för en tom mask, en okänd bit eller ett mål som inte är `*` eller ett id med namnrymd, med `conflict` när pluginen redan gör anspråk på ett av stegen för målet, och med `wrong_phase` efter laddningen.
 
-**`complete` (1.97)**. Bara `--render-generator` och `--check-generator` med ett enda tillägg erbjuder det här steget. Det är inte tillgängligt på servern. Skapar en oberoende chunk från luft med biomer och terrängdetaljer. Calcite beräknar höjdkartor. Verktygen hoppar över den första genereringen av varelser i Vanilla och jämför entiteterna som generatorn ger. `complete` kräver `complete_worldgen`, ersättningsläge, en viss dimension och masken 512 utan andra bitar. Andra anspråk på dimensionen, även med jokertecken, ger `conflict`.
+**`complete` (1.97)**. Bara `--render-generator` och `--check-generator` med en enda plugin erbjuder det här steget. Det är inte tillgängligt på servern. Skapar en oberoende chunk från luft med biomer och terrängdetaljer. Calcite beräknar höjdkartor. Verktygen hoppar över den första spawningen av mobbar i vanilla och jämför entiteterna som generatorn ger. `complete` kräver `complete_worldgen`, ersättningsläge, en viss dimension och masken 512 utan andra bitar. Anspråk på andra chunksteg i dimensionen, även med jokertecken, och på terrängdetaljtyper ger `conflict`. Spawnpunkten (128) och struktursökning (256) kan registreras bredvid, var och en med ett eget anspråk.
 
 `@override("worldgen", target: "minecraft:overworld", replace: true, stages: 512)`
 
-Returnera `calcite.complete_chunk.biome_plane(columns)` med 16 registrerade biom-ID:n i ordningen `4 * quart_z + quart_x` för utelämnade luftsektioner. Skrivna sektioner har 64 egna ID:n. Vid fel eller ogiltigt plan förkastas alla ändringar. Ordning och nya försök ska inte påverka resultatet.
+På en vanlig server misslyckas anspråket med `unsupported` och pluginen laddas inte, så använd det i en plugin som är gjord för verktygen. Om du vill förhandsgranska pluginen du ger ut registrerar du den för hand som under [När det körs](#when-it-runs): gör anspråk på 512 när `has_feature(FEATURE_COMPLETE_WORLDGEN)` är sant och annars på dina vanliga steg.
+
+Returnera `calcite.complete_chunk.biome_plane(columns)` med 16 registrerade biom-ID:n i ordningen `4 * quart_z + quart_x` för utelämnade luftsektioner. Skrivna sektioner har 64 egna ID:n. Vid fel eller ogiltigt plan förkastas alla ändringar. Ordning och nya försök ska inte påverka resultatet. Skriv aldrig över chunkgränser. Hela chunken har tidsbudgeten för ett steg, 500 ms som standard.
 
 ## När den körs {#when-it-runs}
 

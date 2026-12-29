@@ -36,11 +36,13 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 `stages:` 用掩码选择声明覆盖的内容：每个 [`WorldgenStage`](../../../../../docs/plugins/api/types.md#worldgenstage) 为 `1 << stage`，出生点为 128，结构查找为 256。`stages: 36` 覆盖 `terrain` 和 `features`。省略 `replace: true` 即可包装区块阶段。使用 `stages:` 时，`@override` 用 `worldgen_claim` 而不是 `provider_claim` 注册。掩码为空、含有未知位，或目标既不是 `*` 也不是命名空间 ID 时，`worldgen_claim` 返回 `bad_argument`；插件已为该目标声明其中某个阶段时返回 `conflict`；加载之后调用返回 `wrong_phase`。
 
-**`complete` (1.97)**. 仅在 `--render-generator` 和 `--check-generator` 使用单个插件时提供此阶段。服务器不提供此功能。 从空气开始生成包含生物群系和地物的独立区块。Calcite 负责计算高度图。工具会跳过原版的初始生物生成，并比较生成器提供的实体。 `complete` 要求启用 `complete_worldgen`，使用替换模式、指定单个维度且掩码仅为 512。在同一维度上的其他声明（包括通配符）会导致 `conflict`。
+**`complete` (1.97)**. 仅在 `--render-generator` 和 `--check-generator` 使用单个插件时提供此阶段。服务器不提供此功能。从空气开始生成包含生物群系和地物的独立区块。Calcite 负责计算高度图。工具会跳过原版的初始生物生成，并比较生成器提供的实体。`complete` 要求启用 `complete_worldgen`，使用替换模式、指定单个维度且掩码仅为 512。对同一维度上其他区块阶段的声明（包括通配符）以及对地物类型的声明会导致 `conflict`。出生点位置（128）和结构查找（256）可以分别用单独的声明同时注册。
 
 `@override("worldgen", target: "minecraft:overworld", replace: true, stages: 512)`
 
-为省略的空气区段返回 `calcite.complete_chunk.biome_plane(columns)`，按 `4 * quart_z + quart_x` 排列 16 个已注册的生物群系 ID。写入的区段使用自己的 64 个 ID。调用失败或平面无效时，所有写入都会被丢弃。顺序和重试不应影响结果。
+在运行中的服务器上，此声明会以 `unsupported` 失败，插件也不会加载，因此请仅在专为这些工具编写的插件中使用。要预览你发布的插件，请按[何时运行](#when-it-runs)所述手动注册：当 `has_feature(FEATURE_COMPLETE_WORLDGEN)` 为 true 时声明 512，否则声明你平常的阶段。
+
+为省略的空气区段返回 `calcite.complete_chunk.biome_plane(columns)`，按 `4 * quart_z + quart_x` 排列 16 个已注册的生物群系 ID。写入的区段使用自己的 64 个 ID。调用失败或平面无效时，所有写入都会被丢弃。顺序和重试不应影响结果。切勿跨区块边界写入。整个区块共用一个阶段的时间预算，默认为 500 毫秒。
 
 ## 何时运行 {#when-it-runs}
 

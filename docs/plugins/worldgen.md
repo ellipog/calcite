@@ -36,11 +36,13 @@ The claim works as on [Providers](providers.md): it needs the `providers` capabi
 
 `stages:` picks what the claim covers, as a mask: `1 << stage` for each [`WorldgenStage`](api/types.md#worldgenstage), 128 for the spawn position and 256 for structure lookup. `stages: 36` covers `terrain` and `features`. Leave out `replace: true` to wrap the chunk stages. With `stages:`, `@override` registers with `worldgen_claim` instead of `provider_claim`. `worldgen_claim` fails with `bad_argument` for an empty mask, an unknown bit or a target that isn't `*` or a namespaced ID, with `conflict` when the plugin already claims one of the stages for the target, and with `wrong_phase` after load.
 
-**`complete` (1.97)**. Only `--render-generator` and `--check-generator` with a single plugin offer this stage. A live server returns `unsupported`. Makes one independent chunk starting from air, including its biomes and features. Calcite computes heightmaps. The tools skip vanilla initial spawning and compare entities supplied by the generator. `complete` requires `complete_worldgen`, a named dimension and replacement mode. It conflicts with other generation claims on that dimension, including wildcards.
+**`complete` (1.97)**. Only `--render-generator` and `--check-generator` with a single plugin offer this stage. A live server returns `unsupported`. Makes one independent chunk starting from air, including its biomes and features. Calcite computes heightmaps. The tools skip vanilla initial spawning and compare entities supplied by the generator. `complete` requires `complete_worldgen`, a named dimension and replacement mode. It conflicts with claims of other chunk stages on that dimension, including wildcards, and with feature types. The spawn position (128) and structure lookup (256) go beside it, each with its own claim.
 
 `@override("worldgen", target: "minecraft:overworld", replace: true, stages: 512)`
 
-Return `calcite.complete_chunk.biome_plane(columns)` for omitted air sections. Supply 16 registered biome IDs indexed by `4 * quart_z + quart_x`. Written sections use their own 64 IDs. Each covers 4 by 4 by 4 blocks. A failed call or invalid plane discards all writes. Make retries independent of order and never write across chunk boundaries.
+On a live server that claim fails and the plugin doesn't load, so use it in a plugin made for the tools. To preview the plugin you ship, register it by hand as under [When it runs](#when-it-runs): claim 512 when `has_feature(FEATURE_COMPLETE_WORLDGEN)` is true, and your usual stages otherwise.
+
+Return `calcite.complete_chunk.biome_plane(columns)` for omitted air sections. Supply 16 registered biome IDs indexed by `4 * quart_z + quart_x`. Written sections use their own 64 IDs. Each covers 4 by 4 by 4 blocks. A failed call or invalid plane discards all writes. Make retries independent of order and never write across chunk boundaries. The whole chunk has the time budget of one stage, 500 ms by default.
 
 ## When it runs
 

@@ -34,14 +34,23 @@ const COMMAND: str = "CALCITE_RENDER_GENERATOR"
 
 // One floor in air. Two seeds instead fail after writing it.
 const COMPLETE: str = #"
-import calcite.{AbiError, REGISTRY_DENSITY_FUNCTION, WORLDGEN_STAGE_COMPLETE, WorldgenCtx}
+import calcite.{AbiError, BlockPos, REGISTRY_BIOME, REGISTRY_DENSITY_FUNCTION, REGISTRY_ENTITY_TYPE, STATUS_WRONG_PHASE, Vec3, WORLDGEN_STAGE_COMPLETE, WorldgenCtx}
 import calcite.attrs.{override, plugin}
 import calcite.complete_chunk.{biome_plane}
+import calcite.kit.{to_bytes}
+import std.nbt.{parse_snbt}
 
 @plugin(id: "whole", api: "1.97")
 pub struct Whole {
     terrain: Terrain
+    spawn: Spawn
 }
+
+// Not a stage of a chunk, so it goes beside the other claim.
+@override("worldgen", target: "minecraft:overworld", replace: true, stages: 128)
+pub fn spawn(_ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError { return [] }
+
+fn biome(ctx: WorldgenCtx, name: str) -> u32 ! AbiError { return u32.wrap((try ctx.id_resolve(REGISTRY_BIOME, name)).raw) }
 
 @override("worldgen", target: "minecraft:overworld", replace: true, stages: 512)
 pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
@@ -51,10 +60,24 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
     _ = try ctx.worldgen_density(ridges, stage.chunk_x * 16, 64, stage.chunk_z * 16)
     var section = try ctx.worldgen_section_read(0)
     for i in 0usize..256 { section.states[i] = 1 }
+    let (plains, desert, swamp) = (try biome(ctx, "plains"), try biome(ctx, "desert"), try biome(ctx, "swamp"))
+    section.states[136] = try ctx.block_state_resolve("minecraft:chest")
+    for i in 0usize..64 { section.biomes[i] = plains }
+    // 16 a layer, then 4 a row: west to east in the first row, south in the second, up in the third.
+    section.biomes[2] = desert
+    section.biomes[4] = swamp
+    section.biomes[16] = desert
     try ctx.worldgen_section_write(0, section)
+    let err(late) = ctx.worldgen_heightmap_write(0, List<u8>()) else panic("wrote a heightmap")
+    assert(late.code == STATUS_WRONG_PHASE)
+    let (x, z) = (stage.chunk_x * 16, stage.chunk_z * 16)
+    try ctx.worldgen_add_entity(try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "pig"), Vec3 { x: f64(x) + 8.5, y: 1.0, z: f64(z) + 8.5 }, to_bytes(parse_snbt("{NoAI:1b}")!))
+    try ctx.worldgen_add_block_entity(BlockPos { x: x + 8, y: 0, z: z + 8 }, to_bytes(parse_snbt("{id:\"minecraft:chest\"}")!))
     let seed = try ctx.worldgen_raw_seed()
     if seed == 1 { return [] }
-    var columns = [0u32; 16]
+    var columns = [plains; 16]
+    columns[1] = desert
+    columns[8] = swamp
     if seed == 2 { columns[15] = 0xffffffffu32 }
     return biome_plane(columns)
 }
@@ -593,6 +616,19 @@ fn plugins(rig: Rig, calx: String) {
     check(generated.failed == none, generated.failed.copy() ?? String())
     let (slice, _) = rig.picture("complete", ["--render-generator", whole.copy(), "--seed", "5", "--slice", "0,0,15,0"])
     check(slice.get(0, 319).a == 255 and slice.get(0, 318).a == 0 and slice.get(0, 383).a == 0, "only the stone floor, no vanilla terrain or bedrock")
+    // The section it wrote has its own biomes, 4 blocks each: east, south and up. Every other one has the plane's.
+    let (east, _) = rig.picture("complete-east", ["--render-generator", whole.copy(), "--seed", "5", "--slice", "0,0,15,0", "--view", "biomes"])
+    let (south, _) = rig.picture("complete-south", ["--render-generator", whole.copy(), "--seed", "5", "--slice", "0,0,0,15", "--view", "biomes"])
+    for i in 0usize..16 {
+        check((east.get(i, 319) != east.get(12, 319)) == (i / 4 == 2), "the written section to the east at {i}")
+        check((south.get(i, 319) != south.get(12, 319)) == (i / 4 == 1), "the written section to the south at {i}")
+        check((east.get(i, 314) != east.get(12, 314)) == (i / 4 == 0), "the written section higher up at {i}")
+        for y in [383usize, 200, 0] {
+            check((east.get(i, y) != east.get(12, y)) == (i / 4 == 1), "the plane to the east at {i}, {y}")
+            check((south.get(i, y) != south.get(12, y)) == (i / 4 == 2), "the plane to the south at {i}, {y}")
+        }
+    }
+    check(east.get(4, 0) != south.get(8, 0) and east.get(12, 0) == south.get(12, 0), "two other biomes in the plane")
     for seed in ["1", "2"] {
         let invalid = rig.run(["--check-generator", whole.copy(), "--seed", String(seed), "--area", "0,0,15,15", "--workers", "1"])
         failed(invalid, "the plugin failed while it made the chunks")

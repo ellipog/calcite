@@ -2940,7 +2940,7 @@ CALCITE_V1_IMPORT("worldgen_section_read") int32_t calcite_v1_worldgen_section_r
 /* Replaces a section of the chunk being generated. (ID 105) */
 CALCITE_V1_IMPORT("worldgen_section_write") int32_t calcite_v1_worldgen_section_write(uint64_t ctx, int32_t section_y, const uint8_t* section_ptr, size_t section_len);
 /* Replaces one of the chunk's heightmaps, for generators that know their heights. Returns
- * wrong_phase during complete generation and initial mob spawning. (ID 106)
+ * `wrong_phase` during `complete` and `initial_mobs`. (ID 106)
  */
 CALCITE_V1_IMPORT("worldgen_heightmap_write") int32_t calcite_v1_worldgen_heightmap_write(uint64_t ctx, uint32_t heightmap, const uint8_t* heights_ptr, size_t heights_len);
 /* Adds an entity to the chunk being generated. (ID 107) */
@@ -3264,10 +3264,12 @@ CALCITE_V1_IMPORT("player_play_sound") int32_t calcite_v1_player_play_sound(uint
  */
 CALCITE_V1_IMPORT("player_particles") int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
 /* Wraps or replaces selected chunk stages for a dimension. Spawn position and structure lookup are
- * replace-only. Use an empty target or `*` for every dimension. A legacy worldgen claim only
- * covers terrain. The complete stage requires the complete_worldgen feature (otherwise
- * unsupported), replacement mode, a single named dimension and no other bits. It conflicts with
- * other generation claims on that dimension, including wildcards. (ID 168)
+ * replace-only; a wrap mask containing either operation returns `bad_argument`. Use the same mask
+ * for a whole generator across dimensions, with an empty target or `*`. A legacy worldgen claim
+ * only covers terrain. `complete` requires the `complete_worldgen` feature (otherwise
+ * `unsupported`), replacement mode, a single named dimension and no other bits. It conflicts with
+ * claims of other chunk stages on that dimension, including wildcards, and with feature types. (ID
+ * 168)
  */
 CALCITE_V1_IMPORT("worldgen_claim") int32_t calcite_v1_worldgen_claim(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t mode, int32_t priority, uint32_t stages, uint64_t* out);
 /* Offers negotiated storage for a named target. The host refuses an empty target and the reserved

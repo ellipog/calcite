@@ -153,7 +153,7 @@ Ett handtag är en `u64`: platsens index i bit 0 till 31, platsens generation i 
 | `storage_jobs` | 17 | 1.44 | Jobb för en `storage_claim`-leverantör: servern säger vilka poster den snart läser, kör arbete som leverantören delar ut på andra trådar och ber om underhåll medan inget annat efterfrågas. Guiden för lagringsleverantörer beskriver operationerna. |
 | `data_folder` | 13 | 1.20 | En mapp i `plugins/` som en plugin läser och skriver direkt, till exempel den den hade som Java-plugin. |
 | `web` | 16 | 1.28 | Webbsidor på serverns egen port, eller på en port som operatören anger, som ett program på den här maskinen svarar på. En server med `plugin-web=false` har den inte. |
-| `complete_worldgen` | 18 | 1.97 | Bara --render-generator och --check-generator med ett enda tillägg erbjuder det här steget. Det är inte tillgängligt på servern. |
+| `complete_worldgen` | 18 | 1.97 | Bara --render-generator och --check-generator med en enda plugin erbjuder det här steget. Det är inte tillgängligt på servern. |
 
 ## Behörigheter {#capabilities}
 
