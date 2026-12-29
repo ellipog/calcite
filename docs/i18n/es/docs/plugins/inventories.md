@@ -353,12 +353,12 @@ pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! 
         slots.push((slot, try ctx.inventory_get(bag, slot)))
     }
     var plan = try StoragePlan.of(slots)
-    let left = try plan.insert(ctx, try new_item("apple"), 80)
-    return (left, try plan.transaction())
+    let packed = try plan.insert(ctx, try new_item("apple"), 80)
+    return (packed, try plan.transaction())
 }
 ```
 
-`insert` rellena primero las pilas que coincidan y después las ranuras vacías. Se aplica el menor valor entre `max_stack_size` del objeto y el límite opcional por ranura (de 1 a 99, por defecto 99). `remove` retira los objetos que coincidan en el orden indicado. Ambas operaciones usan la cantidad solicitada, ignoran la cantidad de la muestra y devuelven lo que no pudieron mover. Deben coincidir los datos privados, las cantidades anidadas y los encantamientos inactivos. `stack(slot)` lee el resultado previsto.
+`insert` rellena primero las pilas que coincidan y después las ranuras vacías. Se aplica el menor valor entre `max_stack_size` del objeto y el límite opcional por ranura (de 1 a 99, por defecto 99). `remove` retira los objetos que coincidan en el orden indicado. Ambas operaciones usan la cantidad solicitada, ignoran la cantidad de la muestra y devuelven cuánto movieron. Deben coincidir los datos privados, las cantidades anidadas y los encantamientos inactivos. `stack(slot)` lee el resultado previsto.
 
 El plan no cambia el inventario. Si nada ha cambiado, `transaction()` devuelve `none`. En caso contrario, construye la solicitud y envíala con `player_item_transaction` para el mismo jugador. Solo se cotejan con la instantánea las ranuras modificadas. Cada instantánea admite hasta 262144 bytes. La solicitud completa sigue sujeta al límite anterior.
 

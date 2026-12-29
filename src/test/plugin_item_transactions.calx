@@ -82,12 +82,12 @@ fn plan_slots(ctx: RegionCtx) {
     assert(unlisted.code == STATUS_BAD_ARGUMENT)
     assert(bag.insert(ctx, stamp, 0)! == 0 and bag.remove(ctx, stamp, 0)! == 0)
     assert(bag.transaction()! == none)
-    assert(bag.insert(ctx, stamp, 1)! == 0)
+    assert(bag.insert(ctx, stamp, 1)! == 1)
     assert(bag.stack(5)!.is_empty() and edit_item(ctx, bag.stack(9)!)!.amount() == 4)
-    assert(bag.insert(ctx, stamp, u32.MAX)! == u32.MAX - 8)
-    assert(bag.remove(ctx, stamp, 5)! == 0)
+    assert(bag.insert(ctx, stamp, u32.MAX)! == 8)
+    assert(bag.remove(ctx, stamp, 5)! == 5)
     assert(bag.stack(5)!.is_empty() and edit_item(ctx, bag.stack(9)!)!.amount() == 3)
-    assert(bag.remove(ctx, stamp, 9)! == 2)
+    assert(bag.remove(ctx, stamp, 9)! == 7)
     assert(bag.stack(9)!.is_empty() and bag.stack(4)!.is_empty())
     let untouched = edit_item(ctx, bag.stack(8)!)!
     assert(untouched.amount() == 3 and untouched.component(ctx, "tickets:charges")! == some(Tag.Int(1)))
@@ -95,12 +95,12 @@ fn plan_slots(ctx: RegionCtx) {
     // The stack's own cap can be smaller than the slot's. Without that
     // component the server uses one. A registered pass also stacks to one.
     var last = StoragePlan.of([(35, [])])!
-    assert(last.insert(ctx, stamp, 6)! == 1 and last.remove(ctx, stamp, 5)! == 0)
+    assert(last.insert(ctx, stamp, 6)! == 5 and last.remove(ctx, stamp, 5)! == 5)
     stamp.unset("max_stack_size")!
     stamp.set_amount(1)
-    assert(last.insert(ctx, stamp, 2)! == 1 and last.remove(ctx, stamp, 1)! == 0)
+    assert(last.insert(ctx, stamp, 2)! == 1 and last.remove(ctx, stamp, 2)! == 1)
     let pass = edit_item(ctx, ticket(ctx, 2, 1))!
-    assert(last.insert(ctx, pass, 2)! == 1 and last.remove(ctx, pass, 1)! == 0)
+    assert(last.insert(ctx, pass, 2)! == 1 and last.remove(ctx, pass, 2)! == 1)
     assert(last.transaction()! == none)
 
     let err(duplicate) = StoragePlan.of([(1, []), (1, [])]) else panic("duplicate")
@@ -113,9 +113,26 @@ fn plan_slots(ctx: RegionCtx) {
         let err(limit) = StoragePlan.of([], cap) else panic("bad limit")
         assert(limit.code == STATUS_BAD_ARGUMENT)
     }
-    let bad = new_item("emerald", 0)!
-    let err(invalid) = last.insert(ctx, bad, 1) else panic("invalid sample")
-    assert(invalid.code == STATUS_BAD_ARGUMENT and last.transaction()! == none)
+    // The sample's count doesn't matter, not even one no stack has.
+    for count in [0, 80] {
+        let sample = new_item("emerald", count)!
+        assert(last.insert(ctx, sample, 3)! == 3 and last.remove(ctx, sample, 4)! == 3 and last.transaction()! == none)
+    }
+    // A color by its name and by its value are one item to the server, and to a plan.
+    var red = new_item("emerald")!
+    red.set("item_name", parse_snbt("\{text:'gem',color:'red'\}")!)!
+    var hex = new_item("emerald")!
+    hex.set("item_name", parse_snbt("\{text:'gem',color:'#FF5555'\}")!)!
+    var blue = new_item("emerald")!
+    blue.set("item_name", parse_snbt("\{text:'gem',color:'#5555FF'\}")!)!
+    var named = StoragePlan.of([(35, red.build(ctx)!)])!
+    assert(named.insert(ctx, blue, 1)! == 0 and named.insert(ctx, hex, 1)! == 1 and named.remove(ctx, hex, 9)! == 2)
+    // A few big stacks don't keep the others from being planned.
+    var note = new_item("emerald")!
+    note.set("custom_data", Tag.Compound(LinkedMap.from([(String("note"), Tag.String("x".repeat(100000)))])))!
+    let big = note.build(ctx)!
+    var heavy = StoragePlan.of([(1, big.copy()), (2, big.copy()), (3, big), (4, [])])!
+    assert(heavy.insert(ctx, new_item("apple")!, 1)! == 1)
     let zero = to_bytes(parse_snbt("\{id:'minecraft:emerald',count:0\}")!)
     let err(count) = StoragePlan.of([(0, zero)]) else panic("invalid stack count")
     assert(count.code == STATUS_BAD_ARGUMENT)
@@ -159,15 +176,15 @@ pub fn trade(ctx: RegionCtx, src: Source, op: String, number: i64) -> Text ! Tex
         // A valid first replacement must not survive a stale second slot.
         let stone = ctx.inventory_get(bag, 35)!
         var stale = StoragePlan.of([(35, stone.copy()), (1, made(ctx, "apple", 3))])!
-        assert(stale.remove(ctx, new_item("stone")!, 1)! == 0)
-        assert(stale.insert(ctx, apple, 1)! == 0)
+        assert(stale.remove(ctx, new_item("stone")!, 1)! == 1)
+        assert(stale.insert(ctx, apple, 1)! == 1)
         let old = stale.transaction()! else fail Text.plain("no changes")
         let err(conflict) = ctx.player_item_transaction(p, number, old.build()!) else fail Text.plain("accepted stale count")
         assert(conflict.code == STATUS_CONFLICT and ctx.player_item_sequence(p)! == last)
         assert(ctx.inventory_get(bag, 35)! == stone)
         let before = ctx.inventory_get(bag, 1)!
         var storage = StoragePlan.of([(1, before.copy()), (35, stone)])!
-        assert(storage.insert(ctx, apple, 62)! == 2)
+        assert(storage.insert(ctx, apple, 62)! == 60)
         assert(ctx.inventory_get(bag, 1)! == before)
         let changed = storage.transaction()! else fail Text.plain("no room")
         ctx.player_item_transaction(p, number, changed.build()!)!
@@ -302,9 +319,9 @@ pub fn spend(ctx: RegionCtx, e: Event) ! AbiError {
         // the apple. Only the changed apple slot goes into the request.
         var kept = try StoragePlan.of([(slot, held.copy()), (1, try ctx.inventory_get(bag, 1))])
         let stick = try edit_item(ctx, held.copy())
-        assert((try kept.remove(ctx, stick, 1)) == 0)
-        assert((try kept.insert(ctx, stick, 1)) == 0 and (try kept.transaction()) == none)
-        assert((try kept.insert(ctx, try new_item("apple"), 1)) == 0)
+        assert((try kept.remove(ctx, stick, 1)) == 1)
+        assert((try kept.insert(ctx, stick, 1)) == 1 and (try kept.transaction()) == none)
+        assert((try kept.insert(ctx, try new_item("apple"), 1)) == 1)
         let unpaid = try kept.transaction() else fail AbiError { code: -6 }
         for invalid in [gift, other, same, refund, unpaid] {
             let err(bad) = ctx.player_item_transaction(p, next, try invalid.build()) else fail AbiError { code: -2 }

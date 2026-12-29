@@ -353,12 +353,12 @@ pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! 
         slots.push((slot, try ctx.inventory_get(bag, slot)))
     }
     var plan = try StoragePlan.of(slots)
-    let left = try plan.insert(ctx, try new_item("apple"), 80)
-    return (left, try plan.transaction())
+    let packed = try plan.insert(ctx, try new_item("apple"), 80)
+    return (packed, try plan.transaction())
 }
 ```
 
-`insert` 先补满匹配的物品堆，再使用空槽。上限取物品的 `max_stack_size` 和可选的槽位上限（1 到 99，默认 99）中的较小值。`remove` 按槽位顺序取出匹配的物品。两者都使用请求的数量，忽略样本的数量，返回未能转移的数量。私有数据、嵌套物品的数量和未激活的附魔都必须匹配。用 `stack(slot)` 查看规划结果。
+`insert` 先补满匹配的物品堆，再使用空槽。上限取物品的 `max_stack_size` 和可选的槽位上限（1 到 99，默认 99）中的较小值。`remove` 按槽位顺序取出匹配的物品。两者都使用请求的数量，忽略样本的数量，返回已转移的数量。私有数据、嵌套物品的数量和未激活的附魔都必须匹配。用 `stack(slot)` 查看规划结果。
 
 规划不会改变物品栏。如果没有变化，`transaction()` 返回 `none`。否则，构建请求并通过 `player_item_transaction` 为同一名玩家提交。只有发生变化的槽位会与快照核对。每份快照最多 262144 字节，完整请求仍须符合上面的限制。
 

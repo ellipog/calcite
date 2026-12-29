@@ -353,12 +353,12 @@ pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! 
         slots.push((slot, try ctx.inventory_get(bag, slot)))
     }
     var plan = try StoragePlan.of(slots)
-    let left = try plan.insert(ctx, try new_item("apple"), 80)
-    return (left, try plan.transaction())
+    let packed = try plan.insert(ctx, try new_item("apple"), 80)
+    return (packed, try plan.transaction())
 }
 ```
 
-`insert` najpierw uzupełnia zgodne stosy, a następnie zajmuje puste sloty. Obowiązuje mniejsza z dwóch wartości, `max_stack_size` przedmiotu lub opcjonalny limit slotu (od 1 do 99, domyślnie 99). `remove` pobiera pasujące przedmioty we wskazanej kolejności. Obie operacje używają żądanej liczby, pomijają liczbę we wzorcu i zwracają liczbę przedmiotów, których nie udało się przenieść. Dane prywatne, liczby w zagnieżdżonych stosach i nieaktywne zaklęcia muszą się zgadzać. `stack(slot)` odczytuje planowany wynik.
+`insert` najpierw uzupełnia zgodne stosy, a następnie zajmuje puste sloty. Obowiązuje mniejsza z dwóch wartości, `max_stack_size` przedmiotu lub opcjonalny limit slotu (od 1 do 99, domyślnie 99). `remove` pobiera pasujące przedmioty we wskazanej kolejności. Obie operacje używają żądanej liczby, pomijają liczbę we wzorcu i zwracają liczbę przeniesionych przedmiotów. Dane prywatne, liczby w zagnieżdżonych stosach i nieaktywne zaklęcia muszą się zgadzać. `stack(slot)` odczytuje planowany wynik.
 
 Sam plan nie zmienia ekwipunku. Gdy nie ma zmian, `transaction()` zwraca `none`. W przeciwnym razie zbuduj żądanie i przekaż je do `player_item_transaction` dla tego samego gracza. Serwer porównuje ze stanem początkowym tylko zmienione sloty. Każda migawka może zajmować do 262144 bajtów. Całe żądanie wciąż podlega powyższemu limitowi.
 

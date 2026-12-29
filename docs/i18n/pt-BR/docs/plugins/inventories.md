@@ -353,12 +353,12 @@ pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! 
         slots.push((slot, try ctx.inventory_get(bag, slot)))
     }
     var plan = try StoragePlan.of(slots)
-    let left = try plan.insert(ctx, try new_item("apple"), 80)
-    return (left, try plan.transaction())
+    let packed = try plan.insert(ctx, try new_item("apple"), 80)
+    return (packed, try plan.transaction())
 }
 ```
 
-`insert` completa as pilhas correspondentes antes de usar espaços vazios. Vale o menor valor entre `max_stack_size` do item e o limite opcional por espaço (de 1 a 99, padrão 99). `remove` retira os itens correspondentes na ordem indicada. Ambos usam a quantidade pedida, ignoram a quantidade da amostra e devolvem o que não conseguiram mover. Os dados privados, as quantidades dos itens internos e os encantamentos inativos precisam coincidir. `stack(slot)` lê o resultado planejado.
+`insert` completa as pilhas correspondentes antes de usar espaços vazios. Vale o menor valor entre `max_stack_size` do item e o limite opcional por espaço (de 1 a 99, padrão 99). `remove` retira os itens correspondentes na ordem indicada. Ambos usam a quantidade pedida, ignoram a quantidade da amostra e devolvem quanto moveram. Os dados privados, as quantidades dos itens internos e os encantamentos inativos precisam coincidir. `stack(slot)` lê o resultado planejado.
 
 O plano não altera o inventário. Se nada mudou, `transaction()` devolve `none`. Caso contrário, monte a solicitação e envie-a com `player_item_transaction` para o mesmo jogador. Só os espaços alterados são comparados com o estado inicial. Cada cópia do inventário selecionado admite até 262144 bytes. A solicitação completa continua sujeita ao limite acima.
 
