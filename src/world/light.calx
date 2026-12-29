@@ -911,6 +911,216 @@ unsafe fn wave_face_ymasks_only(f_p: *const u64, ym: u32) -> (u32, u32, u32, u32
     }
 }
 
+struct DecInteriorCtx {
+    f_p: usize
+    ym: u32
+    gp_addr: usize
+    old_from: i32
+    wrote_any: bool
+    marks_out: u32
+    ym_z0: u32
+    ym_z15: u32
+    ym_x0: u32
+    ym_x15: u32
+    dec_count: i32
+}
+
+// Cold outlined handler for clearing `1 <= lvl < old_from` bits in one 64-voxel word `(y, q)`.
+@noinline
+unsafe fn dec_clear_word(gp: *u8, off: usize, hit_dec_in: u64, dec_out: mut List<u32>) -> i32 {
+    unsafe {
+        var rem = hit_dec_in
+        var cnt = 0
+        while rem != 0u64 {
+            let b = usize.wrap(rem.trailing_zeros())
+            rem &= rem - 1u64
+            let ti = off + b
+            let tc = gp.read_at(ti)
+            let old_to = u32(tc & 15u8)
+            gp.write_at(ti, tc & 0xF0u8)
+            dec_out.push((old_to << 12) | u32.wrap(ti))
+            cnt += 1
+        }
+        return cnt
+    }
+}
+
+// Cold outlined handler for collecting deduplicated re-light boundary entries (`lvl >= old_from`)
+// with exact opposite-direction bits back to active neighbors in `f_p`.
+@noinline
+unsafe fn dec_relight_word(
+    gp: *u8, f_p: *const u64, ym: u32, y: usize, q: usize,
+    hit_inc_in: u64, relight_out: mut List<u32>
+) {
+    unsafe {
+        let not_x0: u64 = 0xFFFEFFFEFFFEFFFEu64
+        let not_x15: u64 = 0x7FFF7FFF7FFF7FFFu64
+        let ybit = 1u32 << u32.wrap(y)
+        let yb = y << 2
+        let yq = yb + q
+        let fq = if (ym & ybit) != 0u32 { f_p.read_at(yq) } else { 0u64 }
+        let up_q = if y < 15usize and (ym & (ybit << 1)) != 0u32 { f_p.read_at(yq + 4usize) } else { 0u64 }
+        let dn_q = if y > 0usize and (ym & (ybit >> 1)) != 0u32 { f_p.read_at(yq - 4usize) } else { 0u64 }
+        let f_prev = if q > 0usize and (ym & ybit) != 0u32 { f_p.read_at(yq - 1usize) } else { 0u64 }
+        let f_next = if q < 3usize and (ym & ybit) != 0u32 { f_p.read_at(yq + 1usize) } else { 0u64 }
+        let mn_q = (fq >> 16) | (f_next << 48)
+        let ms_q = (fq << 16) | (f_prev >> 48)
+        let mw_q = (fq >> 1) & not_x15
+        let me_q = (fq << 1) & not_x0
+        let off = (y << 8) + (q << 6)
+        var rem = hit_inc_in
+        while rem != 0u64 {
+            let b = usize.wrap(rem.trailing_zeros())
+            rem &= rem - 1u64
+            let bu = u64(b)
+            let ti = off + b
+            let to_lvl = u32(gp.read_at(ti) & 15u8)
+            var opp = 0u32
+            if ((up_q >> bu) & 1u64) != 0u64 { opp |= 32u32 }
+            if ((dn_q >> bu) & 1u64) != 0u64 { opp |= 16u32 }
+            if ((mn_q >> bu) & 1u64) != 0u64 { opp |= 128u32 }
+            if ((ms_q >> bu) & 1u64) != 0u64 { opp |= 64u32 }
+            if ((mw_q >> bu) & 1u64) != 0u64 { opp |= 512u32 }
+            if ((me_q >> bu) & 1u64) != 0u64 { opp |= 256u32 }
+            relight_out.push((u32.wrap(ti) << 12) | opp | to_lvl)
+        }
+    }
+}
+
+// Hybrid u64[64] bitboard + AVX2 i8x32 interior decrease step for one section at level `old_from`.
+@inline
+unsafe fn dec_expand_interior(g: mut DecInteriorCtx, dec_out: mut List<u32>, relight_out: mut List<u32>, comptime_noting: bool) {
+    unsafe {
+        let f_p = g.f_p.to_ptr<u64>()
+        let ym = g.ym
+        let gp = g.gp_addr.to_ptr<u8>()
+        let old_from = g.old_from
+        let can_dec = old_from > 1
+        let v0f = u8x32.splat(15u8)
+        let v_old = i8x32.splat(i8.wrap(old_from))
+        let z_i8 = i8x32.zero()
+
+        var wrote_any = false
+        var dec_count = 0
+        var marks_acc = 0u32
+        var mid0 = 0u64
+        var mid1 = 0u64
+        var mid2 = 0u64
+        var mid3 = 0u64
+        var ym_z0 = 0u32
+        var ym_z15 = 0u32
+        var ym_x0 = 0u32
+        var ym_x15 = 0u32
+
+        let not_x0: u64 = 0xFFFEFFFEFFFEFFFEu64
+        let not_x15: u64 = 0x7FFF7FFF7FFF7FFFu64
+        var active_y = (ym | (ym << 1) | (ym >> 1)) & 0xFFFFu32
+        while active_y != 0u32 {
+            let y = usize.wrap(active_y.trailing_zeros())
+            active_y &= active_y - 1u32
+            let ybit = 1u32 << u32.wrap(y)
+            let yb = y << 2
+            let has_cur = (ym & ybit) != 0u32
+            let has_dn = y > 0usize and (ym & (ybit >> 1)) != 0u32
+            let has_up = y < 15usize and (ym & (ybit << 1)) != 0u32
+
+            var f0 = 0u64
+            var f1 = 0u64
+            var f2 = 0u64
+            var f3 = 0u64
+            if has_cur {
+                f0 = f_p.read_at(yb)
+                f1 = f_p.read_at(yb + 1usize)
+                f2 = f_p.read_at(yb + 2usize)
+                f3 = f_p.read_at(yb + 3usize)
+                if (f0 & 0xFFFFu64) != 0u64 { ym_z0 |= ybit }
+                if (f3 >> 48) != 0u64 { ym_z15 |= ybit }
+                let fall = f0 | f1 | f2 | f3
+                if (fall & 0x0001000100010001u64) != 0u64 { ym_x0 |= ybit }
+                if (fall & 0x8000800080008000u64) != 0u64 { ym_x15 |= ybit }
+            }
+
+            var h0 = 0u64
+            var h1 = 0u64
+            var h2 = 0u64
+            var h3 = 0u64
+            let y_off = y << 8
+
+            for q in 0..4usize {
+                let fq = if q == 0usize { f0 } else if q == 1usize { f1 } else if q == 2usize { f2 } else { f3 }
+                var cand = ((fq << 1) & not_x0) | ((fq >> 1) & not_x15) | (fq << 16) | (fq >> 16)
+                if q > 0usize {
+                    let fp = if q == 1usize { f0 } else if q == 2usize { f1 } else { f2 }
+                    cand |= fp >> 48
+                }
+                if q < 3usize {
+                    let fnx = if q == 0usize { f1 } else if q == 1usize { f2 } else { f3 }
+                    cand |= fnx << 48
+                }
+                if has_dn {
+                    cand |= f_p.read_at(yb - 4usize + q)
+                }
+                if has_up {
+                    cand |= f_p.read_at(yb + 4usize + q)
+                }
+                if cand == 0u64 {
+                    continue
+                }
+                let off = y_off + (q << 6)
+                let lvl_lo = (u8x32.load(gp.add(off)) & v0f).bitcast<i8x32>()
+                let lvl_hi = (u8x32.load(gp.add(off + 32usize)) & v0f).bitcast<i8x32>()
+                let lt_lo = lvl_lo.lt(v_old)
+                let lt_hi = lvl_hi.lt(v_old)
+                let hit_inc = cand & (u64((~lt_lo).movemask()) | (u64((~lt_hi).movemask()) << 32))
+                if hit_inc != 0u64 {
+                    dec_relight_word(gp, f_p, ym, y, q, hit_inc, mut relight_out)
+                }
+                var hq = 0u64
+                if can_dec {
+                    let hit_dec = cand & (u64((lvl_lo.gt(z_i8) & lt_lo).movemask()) | (u64((lvl_hi.gt(z_i8) & lt_hi).movemask()) << 32))
+                    if hit_dec != 0u64 {
+                        hq = hit_dec
+                        wrote_any = true
+                        dec_count += dec_clear_word(gp, off, hit_dec, mut dec_out)
+                    }
+                }
+                if comptime_noting {
+                    if q == 0usize { h0 = hq } else if q == 1usize { h1 = hq } else if q == 2usize { h2 = hq } else { h3 = hq }
+                }
+            }
+            if comptime_noting and (h0 | h1 | h2 | h3) != 0u64 {
+                if y == 0usize {
+                    marks_acc |= bitboard_slice_marks(h0, h1, h2, h3, 9u32)
+                } else if y == 15usize {
+                    marks_acc |= bitboard_slice_marks(h0, h1, h2, h3, 72u32)
+                } else {
+                    mid0 |= h0
+                    mid1 |= h1
+                    mid2 |= h2
+                    mid3 |= h3
+                }
+            }
+        }
+        g.wrote_any = wrote_any
+        g.ym_z0 = ym_z0
+        g.ym_z15 = ym_z15
+        g.ym_x0 = ym_x0
+        g.ym_x15 = ym_x15
+        g.dec_count = dec_count
+        if comptime_noting {
+            g.marks_out = marks_acc | bitboard_slice_marks(mid0, mid1, mid2, mid3, 8u32)
+        }
+    }
+}
+
+unsafe fn dec_expand_interior_plain(g: mut DecInteriorCtx, dec_out: mut List<u32>, relight_out: mut List<u32>) {
+    unsafe { dec_expand_interior(mut g, mut dec_out, mut relight_out, false) }
+}
+
+unsafe fn dec_expand_interior_noting(g: mut DecInteriorCtx, dec_out: mut List<u32>, relight_out: mut List<u32>) {
+    unsafe { dec_expand_interior(mut g, mut dec_out, mut relight_out, true) }
+}
+
 @inline
 fn around_mask_of(index: i32) -> u32 {
     let x = index & 15
@@ -4711,6 +4921,10 @@ struct Engine {
     // Bitboard wave frontiers and shaped/partial side-lists used during `dial && vanilla_fast` spread.
     wave_sets: List<BitFrontierSet> = List<BitFrontierSet>()
     wave_special: List<List<i64>> = List<List<i64>>()
+    // Descending 15-level bitboard decrease frontiers used during `dial && !has_fallback` decreases.
+    dec_sets: List<BitFrontierSet> = List<BitFrontierSet>()
+    dec_special: List<List<i64>> = List<List<i64>>()
+    dec_mask: u16 = 0u16
     byte_mask64: List<u64> = List<u64>()
     // Per-slot binding into `Light.bytes_cache` for the current `cache.epoch`.
     bytes_at: List<u32> = List<u32>()
@@ -5332,6 +5546,9 @@ impl Engine {
         self.storage.slot_inval = List<u32>()
         self.wave_sets = List<BitFrontierSet>()
         self.wave_special = List<List<i64>>()
+        self.dec_sets = List<BitFrontierSet>()
+        self.dec_special = List<List<i64>>()
+        self.dec_mask = 0u16
         self.storage.drain_hot()
         self.storage.hot_ring = List<u32>()
         self.storage.in_hot = List<u8>()
@@ -5882,149 +6099,171 @@ impl Engine {
         }
         var count = 0
         if not self.decreases.is_empty() {
-            // Drain pre-existing `increases` into `spreading` first so decrease re-lights
-            // pushed directly to `spreading` stay in exact vanilla FIFO order.
-            while not self.increases.is_empty() {
-                let (node, entry) = self.increases.pop()
-                let found = self.storage.find_slot(section_of(node)) else panic("light spread from a section it isn't kept for")
-                self.spreading.push(spread_entry(usize(found), node_index(node), entry))
-            }
-            self.increases.shrink_if_large()
-            _ = self.ensure_run_tables()
-            if not self.sky and self.lit_dirty {
-                for k in 0..self.grid_active.len() {
-                    let s = usize(self.grid_active[k])
-                    if self.grid_has_emit[s] != 0u8 {
-                        self.grid_slot_lit[s] = if self.storage.light_on(self.storage.section_at[s]) { 1u8 } else { 0u8 }
-                    }
+            if self.dial and not states.data.value.has_fallback {
+                self.ensure_dial_buckets()
+                while not self.increases.is_empty() {
+                    let (node, entry) = self.increases.pop()
+                    let found = self.storage.find_slot(section_of(node)) else panic("light spread from a section it isn't kept for")
+                    self.dial_push(usize(found), node_index(node), entry)
                 }
-                self.lit_dirty = false
-            }
-            let dec_fast = not states.data.value.has_fallback
-            if dec_fast {
-                if self.spreading.buf.len() - (self.spreading.tail - self.spreading.head) < 6usize {
-                    self.spreading.grow()
-                }
-                let sky = self.sky
-                let noting = self.storage.noting
-                let de_p = unsafe { states.data.value.byte_damp_empty.as_ptr().addr() }
-                let emit_p = unsafe { states.data.value.byte_emit.as_ptr().addr() }
-                while not self.decreases.is_empty() {
-                    var g = GridDecreaseCtx {
-                        dec_buf: unsafe { self.decreases.buf.as_mut_ptr().addr() },
-                        dec_head: self.decreases.head,
-                        dec_tail: self.decreases.tail,
-                        dec_mask: self.decreases.mask,
-                        dec_cap: self.decreases.buf.len(),
-                        out_buf: unsafe { self.spreading.buf.as_mut_ptr().addr() },
-                        out_head: self.spreading.head,
-                        out_tail: self.spreading.tail,
-                        out_mask: self.spreading.mask,
-                        out_cap: self.spreading.buf.len(),
-                        count: count,
-                        grid_ptrs: unsafe { self.grid_ptrs.as_ptr().addr() },
-                        grid_dirty_at: unsafe { self.grid_dirty_at.as_ptr().addr() },
-                        grid_has_emit: unsafe { self.grid_has_emit.as_ptr().addr() },
-                        grid_slot_lit: unsafe { self.grid_slot_lit.as_ptr().addr() },
-                        bytes_at: unsafe { self.bytes_at.as_ptr().addr() },
-                        bytes_epoch: cache.epoch,
-                        reads: self.reads,
-                        bytes_of: unsafe { self.bytes_of.as_ptr().addr() },
-                        bytes_ptrs: unsafe { cache.bytes_ptrs.as_ptr().addr() },
-                        next_at: unsafe { self.next_at.as_ptr().addr() },
-                        next_slots: unsafe { self.next_slots.as_ptr().addr() },
-                        edge_p: unsafe { self.edge_bits.as_ptr().addr() },
-                        section_at: unsafe { self.storage.section_at.as_ptr().addr() },
-                        lowest_section: self.storage.lowest,
-                        marks: unsafe { self.storage.marks.as_mut_ptr().addr() },
-                        de_p: de_p,
-                        emit_p: emit_p,
-                        bail_reason: BAIL_DONE,
-                        bail_slot: 0usize,
-                    }
-                    loop {
-                        unsafe {
-                            if sky {
-                                if noting {
-                                    light_decrease_grid_sky_noting(mut g)
-                                } else {
-                                    light_decrease_grid_sky_plain(mut g)
-                                }
-                            } else if noting {
-                                light_decrease_grid_block_noting(mut g)
-                            } else {
-                                light_decrease_grid_block_plain(mut g)
-                            }
+                self.increases.shrink_if_large()
+                let n_lay = self.ensure_run_tables()
+                if not self.sky and self.lit_dirty {
+                    for k in 0..self.grid_active.len() {
+                        let s = usize(self.grid_active[k])
+                        if self.grid_has_emit[s] != 0u8 {
+                            self.grid_slot_lit[s] = if self.storage.light_on(self.storage.section_at[s]) { 1u8 } else { 0u8 }
                         }
-                        let br = g.bail_reason
-                        if br == BAIL_DONE {
+                    }
+                    self.lit_dirty = false
+                }
+                count += self.decrease_dial_bitboard(states, chunks, mut cache, n_lay)
+                self.decreases.shrink_if_large()
+            } else {
+                // Drain pre-existing `increases` into `spreading` first so decrease re-lights
+                // pushed directly to `spreading` stay in exact vanilla FIFO order.
+                while not self.increases.is_empty() {
+                    let (node, entry) = self.increases.pop()
+                    let found = self.storage.find_slot(section_of(node)) else panic("light spread from a section it isn't kept for")
+                    self.spreading.push(spread_entry(usize(found), node_index(node), entry))
+                }
+                self.increases.shrink_if_large()
+                _ = self.ensure_run_tables()
+                if not self.sky and self.lit_dirty {
+                    for k in 0..self.grid_active.len() {
+                        let s = usize(self.grid_active[k])
+                        if self.grid_has_emit[s] != 0u8 {
+                            self.grid_slot_lit[s] = if self.storage.light_on(self.storage.section_at[s]) { 1u8 } else { 0u8 }
+                        }
+                    }
+                    self.lit_dirty = false
+                }
+                let dec_fast = not states.data.value.has_fallback
+                if dec_fast {
+                    if self.spreading.buf.len() - (self.spreading.tail - self.spreading.head) < 6usize {
+                        self.spreading.grow()
+                    }
+                    let sky = self.sky
+                    let noting = self.storage.noting
+                    let de_p = unsafe { states.data.value.byte_damp_empty.as_ptr().addr() }
+                    let emit_p = unsafe { states.data.value.byte_emit.as_ptr().addr() }
+                    while not self.decreases.is_empty() {
+                        var g = GridDecreaseCtx {
+                            dec_buf: unsafe { self.decreases.buf.as_mut_ptr().addr() },
+                            dec_head: self.decreases.head,
+                            dec_tail: self.decreases.tail,
+                            dec_mask: self.decreases.mask,
+                            dec_cap: self.decreases.buf.len(),
+                            out_buf: unsafe { self.spreading.buf.as_mut_ptr().addr() },
+                            out_head: self.spreading.head,
+                            out_tail: self.spreading.tail,
+                            out_mask: self.spreading.mask,
+                            out_cap: self.spreading.buf.len(),
+                            count: count,
+                            grid_ptrs: unsafe { self.grid_ptrs.as_ptr().addr() },
+                            grid_dirty_at: unsafe { self.grid_dirty_at.as_ptr().addr() },
+                            grid_has_emit: unsafe { self.grid_has_emit.as_ptr().addr() },
+                            grid_slot_lit: unsafe { self.grid_slot_lit.as_ptr().addr() },
+                            bytes_at: unsafe { self.bytes_at.as_ptr().addr() },
+                            bytes_epoch: cache.epoch,
+                            reads: self.reads,
+                            bytes_of: unsafe { self.bytes_of.as_ptr().addr() },
+                            bytes_ptrs: unsafe { cache.bytes_ptrs.as_ptr().addr() },
+                            next_at: unsafe { self.next_at.as_ptr().addr() },
+                            next_slots: unsafe { self.next_slots.as_ptr().addr() },
+                            edge_p: unsafe { self.edge_bits.as_ptr().addr() },
+                            section_at: unsafe { self.storage.section_at.as_ptr().addr() },
+                            lowest_section: self.storage.lowest,
+                            marks: unsafe { self.storage.marks.as_mut_ptr().addr() },
+                            de_p: de_p,
+                            emit_p: emit_p,
+                            bail_reason: BAIL_DONE,
+                            bail_slot: 0usize,
+                        }
+                        loop {
+                            unsafe {
+                                if sky {
+                                    if noting {
+                                        light_decrease_grid_sky_noting(mut g)
+                                    } else {
+                                        light_decrease_grid_sky_plain(mut g)
+                                    }
+                                } else if noting {
+                                    light_decrease_grid_block_noting(mut g)
+                                } else {
+                                    light_decrease_grid_block_plain(mut g)
+                                }
+                            }
+                            let br = g.bail_reason
+                            if br == BAIL_DONE {
+                                break
+                            }
+                            if br == BAIL_NEED_GRID {
+                                self.ensure_grid(states, chunks, mut cache, g.bail_slot)
+                                g.bytes_ptrs = unsafe { cache.bytes_ptrs.as_ptr().addr() }
+                                continue
+                            }
+                            if br == BAIL_NEED_TOUCH {
+                                self.touch_grid_slot(g.bail_slot)
+                                continue
+                            }
+                            if br == BAIL_NEED_NEXT {
+                                self.find_next_slots(g.bail_slot)
+                                continue
+                            }
+                            if br == BAIL_NEED_BYTES {
+                                self.read_bytes(states, chunks, mut cache, g.bail_slot)
+                                g.bytes_ptrs = unsafe { cache.bytes_ptrs.as_ptr().addr() }
+                                continue
+                            }
+                            if br == BAIL_GROW {
+                                self.decreases.head = g.dec_head
+                                self.decreases.tail = g.dec_tail
+                                self.decreases.grow()
+                                g.dec_buf = unsafe { self.decreases.buf.as_mut_ptr().addr() }
+                                g.dec_head = self.decreases.head
+                                g.dec_tail = self.decreases.tail
+                                g.dec_mask = self.decreases.mask
+                                g.dec_cap = self.decreases.buf.len()
+                                continue
+                            }
+                            if br == BAIL_GROW_OUT {
+                                self.spreading.head = g.out_head
+                                self.spreading.tail = g.out_tail
+                                self.spreading.grow()
+                                g.out_buf = unsafe { self.spreading.buf.as_mut_ptr().addr() }
+                                g.out_head = self.spreading.head
+                                g.out_tail = self.spreading.tail
+                                g.out_mask = self.spreading.mask
+                                g.out_cap = self.spreading.buf.len()
+                                continue
+                            }
+                            // BAIL_SLOW (sky empty_below != 0): flush & drop grids, run 1 entry on fallback.
+                            self.flush_and_drop_grids()
                             break
                         }
-                        if br == BAIL_NEED_GRID {
-                            self.ensure_grid(states, chunks, mut cache, g.bail_slot)
-                            g.bytes_ptrs = unsafe { cache.bytes_ptrs.as_ptr().addr() }
-                            continue
+                        self.decreases.head = g.dec_head
+                        self.decreases.tail = g.dec_tail
+                        self.spreading.tail = g.out_tail
+                        count = g.count
+                        if not self.decreases.is_empty() {
+                            let e = unsafe { self.decreases.buf.as_ptr().add(self.decreases.head & self.decreases.mask).read() }
+                            self.decreases.head += 1usize
+                            self.propagate_decrease(states, chunks, mut cache, e)
+                            count += 1
                         }
-                        if br == BAIL_NEED_TOUCH {
-                            self.touch_grid_slot(g.bail_slot)
-                            continue
-                        }
-                        if br == BAIL_NEED_NEXT {
-                            self.find_next_slots(g.bail_slot)
-                            continue
-                        }
-                        if br == BAIL_NEED_BYTES {
-                            self.read_bytes(states, chunks, mut cache, g.bail_slot)
-                            g.bytes_ptrs = unsafe { cache.bytes_ptrs.as_ptr().addr() }
-                            continue
-                        }
-                        if br == BAIL_GROW {
-                            self.decreases.head = g.dec_head
-                            self.decreases.tail = g.dec_tail
-                            self.decreases.grow()
-                            g.dec_buf = unsafe { self.decreases.buf.as_mut_ptr().addr() }
-                            g.dec_head = self.decreases.head
-                            g.dec_tail = self.decreases.tail
-                            g.dec_mask = self.decreases.mask
-                            g.dec_cap = self.decreases.buf.len()
-                            continue
-                        }
-                        if br == BAIL_GROW_OUT {
-                            self.spreading.head = g.out_head
-                            self.spreading.tail = g.out_tail
-                            self.spreading.grow()
-                            g.out_buf = unsafe { self.spreading.buf.as_mut_ptr().addr() }
-                            g.out_head = self.spreading.head
-                            g.out_tail = self.spreading.tail
-                            g.out_mask = self.spreading.mask
-                            g.out_cap = self.spreading.buf.len()
-                            continue
-                        }
-                        // BAIL_SLOW (sky empty_below != 0): flush & drop grids, run 1 entry on fallback.
-                        self.flush_and_drop_grids()
-                        break
                     }
-                    self.decreases.head = g.dec_head
-                    self.decreases.tail = g.dec_tail
-                    self.spreading.tail = g.out_tail
-                    count = g.count
-                    if not self.decreases.is_empty() {
+                } else {
+                    self.flush_and_drop_grids()
+                    while not self.decreases.is_empty() {
                         let e = unsafe { self.decreases.buf.as_ptr().add(self.decreases.head & self.decreases.mask).read() }
                         self.decreases.head += 1usize
                         self.propagate_decrease(states, chunks, mut cache, e)
                         count += 1
                     }
                 }
-            } else {
-                self.flush_and_drop_grids()
-                while not self.decreases.is_empty() {
-                    let e = unsafe { self.decreases.buf.as_ptr().add(self.decreases.head & self.decreases.mask).read() }
-                    self.decreases.head += 1usize
-                    self.propagate_decrease(states, chunks, mut cache, e)
-                    count += 1
-                }
+                self.decreases.shrink_if_large()
             }
-            self.decreases.shrink_if_large()
         }
         count += self.spread(states, chunks, mut cache)
         self.flush_dirty_grids()
@@ -6235,6 +6474,573 @@ impl Engine {
                 from_byte = self.spread_across(states, chunks, mut cache, slot, index, level, from_empty, from_byte, direction, slot, to_index, to_level, empty_below)
             }
         }
+    }
+
+    fn ingest_decreases<C: LightChunks>(mut self, states: LightStates, chunks: C, cache: mut BytesCache) {
+        if self.decreases.is_empty() {
+            return
+        }
+        var q_head = self.decreases.head
+        let q_tail = self.decreases.tail
+        let q_mask = self.decreases.mask
+        while q_head != q_tail {
+            let e = unsafe { self.decreases.buf.as_ptr().read_at(q_head & q_mask) }
+            q_head += 1usize
+            let old_from = i32.wrap(e & 15)
+            let ways = i32.wrap((u64.wrap(e) >> 4) & 63u64)
+            if old_from <= 0 or ways == 0 {
+                continue
+            }
+            let slot = usize.wrap(u64.wrap(e) >> 24)
+            let index = i32.wrap((u64.wrap(e) >> 12) & 4095u64)
+            let b = usize.wrap(old_from - 1)
+            self.dec_mask |= u16.wrap(1u32 << b)
+            if ways == 63 {
+                self.dec_sets[b].set_bit(slot, index)
+                continue
+            }
+            if ways == 61 and index < 3840 {
+                if self.grid_ptrs[slot] == 0usize {
+                    self.ensure_grid(states, chunks, mut cache, slot)
+                }
+                if (unsafe { self.grid_ptrs[slot].to_ptr<u8>().read_at(usize.wrap(index + 256)) } & 15u8) == 0u8 {
+                    self.dec_sets[b].set_bit(slot, index)
+                    continue
+                }
+            }
+            self.dec_special[b].push(e)
+        }
+        self.decreases.head = q_head
+        self.decreases.reset_if_empty()
+    }
+
+    // Descending-level u64[64] bitboard + AVX2 decrease for `dial && !has_fallback`.
+    // Eliminates FIFO decrease ring traffic, per-voxel `around_mask_of`, duplicate re-lights,
+    // and the `spreading -> dial_buckets` copy by pushing re-lights directly to `dial_push`.
+    fn decrease_dial_bitboard<C: LightChunks>(mut self, states: LightStates, chunks: C, cache: mut BytesCache, n_lay: usize) -> i32 {
+        while self.dec_sets.len() < 15usize {
+            self.dec_sets.push(BitFrontierSet {})
+        }
+        while self.dec_special.len() < 15usize {
+            self.dec_special.push(List<i64>())
+        }
+        for i in 0..15usize {
+            self.dec_sets[i].ensure_slot_bid(n_lay)
+        }
+        let sky = self.sky
+        let noting = self.storage.noting
+        let de_addr = unsafe { states.data.value.byte_damp_empty.as_ptr().addr() }
+        let emit_addr = unsafe { states.data.value.byte_emit.as_ptr().addr() }
+        var count = 0
+        var dec_out = List<u32>()
+        var relight_out = List<u32>()
+        var slow_buf = List<i32>()
+
+        self.ingest_decreases(states, chunks, mut cache)
+
+        while self.dec_mask != 0u16 {
+            let old_from = 16 - self.dec_mask.leading_zeros()
+            let active_b = usize.wrap(old_from - 1)
+            let can_dec = old_from > 1
+            let v0f_32 = u8x32.splat(15u8)
+            let v_old_32 = i8x32.splat(i8.wrap(old_from))
+            let z_i8_32 = i8x32.zero()
+            let v0f_16 = u8x16.splat(15u8)
+            let v_old_16 = i8x16.splat(i8.wrap(old_from))
+            let z_i8_16 = i8x16.zero()
+
+            // Step 1: expand all active bitboard slots at `old_from`.
+            let n_active = self.dec_sets[active_b].active.len()
+            for k in 0..n_active {
+                let slot = usize(self.dec_sets[active_b].active[k])
+                var ym = u32(self.dec_sets[active_b].y_masks[k])
+                if ym == 0u32 {
+                    continue
+                }
+                if self.grid_ptrs[slot] == 0usize {
+                    self.ensure_grid(states, chunks, mut cache, slot)
+                }
+                let f_base = k << 6
+
+                // Rare sky `empty_below` border check on `y == 0`.
+                if sky and (ym & 1u32) != 0u32 {
+                    if self.next_at[slot] != self.reads {
+                        self.find_next_slots(slot)
+                    }
+                    if self.next_slots[slot * 6usize] == NO_SLOT and y_of(self.storage.section_at[slot]) > self.storage.lowest {
+                        let m0 = unsafe { self.dec_sets[active_b].words.as_ptr().read_at(f_base) } & 0x800180018001FFFFu64
+                        let m1 = unsafe { self.dec_sets[active_b].words.as_ptr().read_at(f_base + 1usize) } & 0x8001800180018001u64
+                        let m2 = unsafe { self.dec_sets[active_b].words.as_ptr().read_at(f_base + 2usize) } & 0x8001800180018001u64
+                        let m3 = unsafe { self.dec_sets[active_b].words.as_ptr().read_at(f_base + 3usize) } & 0xFFFF800180018001u64
+                        if (m0 | m1 | m2 | m3) != 0u64 {
+                            slow_buf.clear()
+                            unsafe {
+                                let wp = self.dec_sets[active_b].words.as_mut_ptr()
+                                wp.write_at(f_base, wp.read_at(f_base) & ~m0)
+                                wp.write_at(f_base + 1usize, wp.read_at(f_base + 1usize) & ~m1)
+                                wp.write_at(f_base + 2usize, wp.read_at(f_base + 2usize) & ~m2)
+                                wp.write_at(f_base + 3usize, wp.read_at(f_base + 3usize) & ~m3)
+                                if (wp.read_at(f_base) | wp.read_at(f_base + 1usize) | wp.read_at(f_base + 2usize) | wp.read_at(f_base + 3usize)) == 0u64 {
+                                    ym &= ~1u32
+                                    self.dec_sets[active_b].y_masks[k] = u16.wrap(ym)
+                                }
+                            }
+                            for q in 0..4usize {
+                                var bits = if q == 0usize { m0 } else if q == 1usize { m1 } else if q == 2usize { m2 } else { m3 }
+                                let q_off = i32.wrap(q << 6)
+                                while bits != 0u64 {
+                                    let b = bits.trailing_zeros()
+                                    bits &= bits - 1u64
+                                    slow_buf.push(q_off + b)
+                                }
+                            }
+                            self.flush_and_drop_grids()
+                            let slow_e = 1008i64 | i64(old_from)
+                            for si in 0..slow_buf.len() {
+                                count += 1
+                                self.propagate_decrease(states, chunks, mut cache, spread_entry(slot, slow_buf[si], slow_e))
+                            }
+                            self.ingest_decreases(states, chunks, mut cache)
+                            while not self.increases.is_empty() {
+                                let (node, entry) = self.increases.pop()
+                                let found = self.storage.find_slot(section_of(node)) else panic("light spread from a section it isn't kept for")
+                                self.dial_push(usize(found), node_index(node), entry)
+                            }
+                            if ym == 0u32 {
+                                continue
+                            }
+                            self.ensure_grid(states, chunks, mut cache, slot)
+                        }
+                    }
+                }
+
+                // Step 1A: Interior bitboard + AVX2 decrease inside `slot`.
+                var ym_z0 = 0u32
+                var ym_z15 = 0u32
+                var ym_x0 = 0u32
+                var ym_x15 = 0u32
+                if self.grid_buf_idx[slot] == GRID_RO_OPAQUE0 {
+                    let (z0m, z15m, x0m, x15m) = unsafe { wave_face_ymasks_only(self.dec_sets[active_b].words.as_ptr().add(f_base), ym) }
+                    ym_z0 = z0m
+                    ym_z15 = z15m
+                    ym_x0 = x0m
+                    ym_x15 = x15m
+                } else {
+                    dec_out.clear()
+                    relight_out.clear()
+                    var g = DecInteriorCtx {
+                        f_p: unsafe { self.dec_sets[active_b].words.as_ptr().add(f_base).addr() },
+                        ym: ym,
+                        gp_addr: self.grid_ptrs[slot],
+                        old_from: old_from,
+                        wrote_any: false,
+                        marks_out: 0u32,
+                        ym_z0: 0u32,
+                        ym_z15: 0u32,
+                        ym_x0: 0u32,
+                        ym_x15: 0u32,
+                        dec_count: 0,
+                    }
+                    unsafe {
+                        if noting {
+                            dec_expand_interior_noting(mut g, mut dec_out, mut relight_out)
+                        } else {
+                            dec_expand_interior_plain(mut g, mut dec_out, mut relight_out)
+                        }
+                    }
+                    ym_z0 = g.ym_z0
+                    ym_z15 = g.ym_z15
+                    ym_x0 = g.ym_x0
+                    ym_x15 = g.ym_x15
+                    count += g.dec_count
+                    if g.wrote_any {
+                        if self.grid_dirty_at[slot] != self.reads {
+                            self.touch_grid_slot(slot)
+                        }
+                        if noting and g.marks_out != 0u32 {
+                            self.storage.marks[slot] |= g.marks_out
+                        }
+                    }
+                    let n_dec = dec_out.len()
+                    if n_dec > 0usize {
+                        let has_emit_lit = not sky and self.grid_has_emit[slot] != 0u8 and self.grid_slot_lit[slot] != 0u8
+                        if has_emit_lit {
+                            if self.bytes_at[slot] != cache.epoch {
+                                self.read_bytes(states, chunks, mut cache, slot)
+                            }
+                            let of = self.bytes_of[slot]
+                            let bp_addr = if of >= ONE_BYTE { 0usize } else { cache.bytes_ptrs[usize(of)] }
+                            let one = if of >= ONE_BYTE { usize(of - ONE_BYTE) } else { 0usize }
+                            for i in 0..n_dec {
+                                let d = dec_out[i]
+                                let ti_i = i32.wrap(d & 4095u32)
+                                let old_to = i32.wrap(d >> 12)
+                                let tb = if bp_addr != 0usize { unsafe { usize(bp_addr.to_ptr<u8>().read_at(usize.wrap(ti_i))) } } else { one }
+                                let to_em = unsafe { i32(emit_addr.to_ptr<u8>().read_at(tb)) }
+                                if to_em < old_to {
+                                    let nb = usize.wrap(old_to - 1)
+                                    self.dec_sets[nb].set_bit(slot, ti_i)
+                                    self.dec_mask |= u16.wrap(1u32 << nb)
+                                }
+                                if to_em > 0 {
+                                    let emp_bits = if (unsafe { de_addr.to_ptr<u8>().read_at(tb) } & 16u8) != 0u8 { 4080i64 } else { 3056i64 }
+                                    self.dial_push(slot, ti_i, emp_bits | i64(to_em))
+                                }
+                            }
+                        } else {
+                            for i in 0..n_dec {
+                                let d = dec_out[i]
+                                let ti_i = i32.wrap(d & 4095u32)
+                                let nb = usize((d >> 12) - 1u32)
+                                self.dec_sets[nb].set_bit(slot, ti_i)
+                                self.dec_mask |= u16.wrap(1u32 << nb)
+                            }
+                        }
+                    }
+                    let n_rel = relight_out.len()
+                    for i in 0..n_rel {
+                        let r = relight_out[i]
+                        self.dial_push(slot, i32.wrap((r >> 12) & 4095u32), i64(r & 4095u32))
+                    }
+                }
+
+                // Step 1B: Direct 6-face cross-section decrease transfer.
+                var face_flags = 0u32
+                if (ym & 1u32) != 0u32 { face_flags |= 1u32 }
+                if (ym & 32768u32) != 0u32 { face_flags |= 2u32 }
+                if ym_z0 != 0u32 { face_flags |= 4u32 }
+                if ym_z15 != 0u32 { face_flags |= 8u32 }
+                if ym_x0 != 0u32 { face_flags |= 16u32 }
+                if ym_x15 != 0u32 { face_flags |= 32u32 }
+                if face_flags == 0u32 {
+                    continue
+                }
+                if self.next_at[slot] != self.reads {
+                    self.find_next_slots(slot)
+                }
+                let s6 = slot * 6usize
+                var ff = face_flags
+                while ff != 0u32 {
+                    let dir = usize.wrap(ff.trailing_zeros())
+                    ff &= ff - 1u32
+                    let found = self.next_slots[s6 + dir]
+                    if found == NO_SLOT {
+                        continue
+                    }
+                    let ts = usize(found)
+                    if self.grid_ptrs[ts] == 0usize {
+                        self.ensure_grid(states, chunks, mut cache, ts)
+                    }
+                    if self.grid_buf_idx[ts] == GRID_RO_OPAQUE0 {
+                        continue
+                    }
+                    let opp_bit = i64(1 << ((i32.wrap(dir) ^ 1) + 4))
+                    let ts_em_lit = not sky and self.grid_has_emit[ts] != 0u8 and self.grid_slot_lit[ts] != 0u8
+                    var ts_bp_addr = 0usize
+                    var ts_one = 0usize
+                    if ts_em_lit {
+                        if self.bytes_at[ts] != cache.epoch {
+                            self.read_bytes(states, chunks, mut cache, ts)
+                        }
+                        let tof = self.bytes_of[ts]
+                        if tof >= ONE_BYTE {
+                            ts_one = usize(tof - ONE_BYTE)
+                        } else {
+                            ts_bp_addr = cache.bytes_ptrs[usize(tof)]
+                        }
+                    }
+                    let f_addr = unsafe { self.dec_sets[active_b].words.as_ptr().add(f_base).addr() }
+                    let tgp_addr = self.grid_ptrs[ts]
+                    var ts_wrote = false
+                    var ts_marks = 0u32
+                    dec_out.clear()
+
+                    if dir <= 1usize {
+                        let src_yb = if dir == 0usize { 0usize } else { 60usize }
+                        let dst_y = if dir == 0usize { 15usize } else { 0usize }
+                        let dst_off0 = dst_y << 8
+                        var h0 = 0u64
+                        var h1 = 0u64
+                        var h2 = 0u64
+                        var h3 = 0u64
+                        for q in 0..4usize {
+                            let cand = unsafe { f_addr.to_ptr<u64>().read_at(src_yb + q) }
+                            if cand == 0u64 {
+                                continue
+                            }
+                            let off = dst_off0 + (q << 6)
+                            var hit_inc = 0u64
+                            var hit_dec = 0u64
+                            unsafe {
+                                let tgp = tgp_addr.to_ptr<u8>()
+                                let lvl_lo = (u8x32.load(tgp.add(off)) & v0f_32).bitcast<i8x32>()
+                                let lvl_hi = (u8x32.load(tgp.add(off + 32usize)) & v0f_32).bitcast<i8x32>()
+                                let lt_lo = lvl_lo.lt(v_old_32)
+                                let lt_hi = lvl_hi.lt(v_old_32)
+                                hit_inc = cand & (u64((~lt_lo).movemask()) | (u64((~lt_hi).movemask()) << 32))
+                                if can_dec {
+                                    hit_dec = cand & (u64((lvl_lo.gt(z_i8_32) & lt_lo).movemask()) | (u64((lvl_hi.gt(z_i8_32) & lt_hi).movemask()) << 32))
+                                }
+                            }
+                            var rem_i = hit_inc
+                            while rem_i != 0u64 {
+                                let b = usize.wrap(rem_i.trailing_zeros())
+                                rem_i &= rem_i - 1u64
+                                let ti = off + b
+                                let to_lvl = unsafe { i64(tgp_addr.to_ptr<u8>().read_at(ti) & 15u8) }
+                                self.dial_push(ts, i32.wrap(ti), opp_bit | to_lvl)
+                            }
+                            if hit_dec != 0u64 {
+                                ts_wrote = true
+                                count += unsafe { dec_clear_word(tgp_addr.to_ptr<u8>(), off, hit_dec, mut dec_out) }
+                                if noting {
+                                    if q == 0usize { h0 = hit_dec } else if q == 1usize { h1 = hit_dec } else if q == 2usize { h2 = hit_dec } else { h3 = hit_dec }
+                                }
+                            }
+                        }
+                        if noting and (h0 | h1 | h2 | h3) != 0u64 {
+                            ts_marks = bitboard_slice_marks(h0, h1, h2, h3, if dir == 0usize { 72u32 } else { 9u32 })
+                        }
+                    } else if dir <= 3usize {
+                        let is_north = dir == 2usize
+                        let mz = if is_north { 6u32 } else { 3u32 }
+                        var rem_y = if is_north { ym_z0 } else { ym_z15 }
+                        while rem_y != 0u32 {
+                            let y = usize.wrap(rem_y.trailing_zeros())
+                            rem_y &= rem_y - 1u32
+                            let row = unsafe {
+                                let f_p = f_addr.to_ptr<u64>()
+                                if is_north { f_p.read_at(y << 2) & 0xFFFFu64 } else { f_p.read_at((y << 2) + 3usize) >> 48 }
+                            }
+                            let base = (y << 8) + (if is_north { 240usize } else { 0usize })
+                            var hit_inc = 0u64
+                            var hit_dec = 0u64
+                            unsafe {
+                                let tgp = tgp_addr.to_ptr<u8>()
+                                let lvl16 = (u8x16.load(tgp.add(base)) & v0f_16).bitcast<i8x16>()
+                                let lt16 = lvl16.lt(v_old_16)
+                                hit_inc = row & u64((~lt16).movemask())
+                                if can_dec {
+                                    hit_dec = row & u64((lvl16.gt(z_i8_16) & lt16).movemask())
+                                }
+                            }
+                            var rem_i = hit_inc
+                            while rem_i != 0u64 {
+                                let x = usize.wrap(rem_i.trailing_zeros())
+                                rem_i &= rem_i - 1u64
+                                let ti = base + x
+                                let to_lvl = unsafe { i64(tgp_addr.to_ptr<u8>().read_at(ti) & 15u8) }
+                                self.dial_push(ts, i32.wrap(ti), opp_bit | to_lvl)
+                            }
+                            if hit_dec != 0u64 {
+                                ts_wrote = true
+                                count += unsafe { dec_clear_word(tgp_addr.to_ptr<u8>(), base, hit_dec, mut dec_out) }
+                                if noting {
+                                    let my = if y == 0usize { 9u32 } else if y == 15usize { 72u32 } else { 8u32 }
+                                    var mx = 512u32
+                                    if (hit_dec & 1u64) != 0u64 { mx |= 1u32 }
+                                    if (hit_dec & 32768u64) != 0u64 { mx |= 262144u32 }
+                                    ts_marks |= mx * (mz * my)
+                                }
+                            }
+                        }
+                    } else {
+                        let is_west = dir == 4usize
+                        let x_mask = if is_west { 0x0001000100010001u64 } else { 0x8000800080008000u64 }
+                        let mx_x = if is_west { 512u32 | 262144u32 } else { 512u32 | 1u32 }
+                        var rem_y = if is_west { ym_x0 } else { ym_x15 }
+                        while rem_y != 0u32 {
+                            let y = usize.wrap(rem_y.trailing_zeros())
+                            rem_y &= rem_y - 1u32
+                            let yb = y << 2
+                            let y_off = y << 8
+                            var mz_y = 0u32
+                            for q in 0..4usize {
+                                var bits = unsafe { f_addr.to_ptr<u64>().read_at(yb + q) } & x_mask
+                                if bits == 0u64 {
+                                    continue
+                                }
+                                let q_off = y_off + (q << 6)
+                                var h_bits = 0u64
+                                while bits != 0u64 {
+                                    let b = usize.wrap(bits.trailing_zeros())
+                                    bits &= bits - 1u64
+                                    let tb_bit = if is_west { b + 15usize } else { b - 15usize }
+                                    let ti = q_off + tb_bit
+                                    let tc = unsafe { tgp_addr.to_ptr<u8>().read_at(ti) }
+                                    let to_lvl = i32(tc & 15u8)
+                                    if to_lvl == 0 {
+                                        continue
+                                    }
+                                    if to_lvl >= old_from {
+                                        self.dial_push(ts, i32.wrap(ti), opp_bit | i64(to_lvl))
+                                    } else {
+                                        unsafe { tgp_addr.to_ptr<u8>().write_at(ti, tc & 0xF0u8) }
+                                        ts_wrote = true
+                                        count += 1
+                                        h_bits |= 1u64 << u64(tb_bit)
+                                        dec_out.push((u32.wrap(to_lvl) << 12) | u32.wrap(ti))
+                                    }
+                                }
+                                if noting and h_bits != 0u64 {
+                                    mz_y |= 2u32
+                                    if q == 0usize and (h_bits & 0xFFFFu64) != 0u64 { mz_y |= 1u32 }
+                                    if q == 3usize and (h_bits >> 48) != 0u64 { mz_y |= 4u32 }
+                                }
+                            }
+                            if noting and mz_y != 0u32 {
+                                let my = if y == 0usize { 9u32 } else if y == 15usize { 72u32 } else { 8u32 }
+                                ts_marks |= mx_x * (mz_y * my)
+                            }
+                        }
+                    }
+
+                    if ts_wrote {
+                        if self.grid_dirty_at[ts] != self.reads {
+                            self.touch_grid_slot(ts)
+                        }
+                        if noting and ts_marks != 0u32 {
+                            self.storage.marks[ts] |= ts_marks
+                        }
+                        let n_dec = dec_out.len()
+                        if ts_em_lit {
+                            for i in 0..n_dec {
+                                let d = dec_out[i]
+                                let ti_i = i32.wrap(d & 4095u32)
+                                let old_to = i32.wrap(d >> 12)
+                                let tb = if ts_bp_addr != 0usize { unsafe { usize(ts_bp_addr.to_ptr<u8>().read_at(usize.wrap(ti_i))) } } else { ts_one }
+                                let to_em = unsafe { i32(emit_addr.to_ptr<u8>().read_at(tb)) }
+                                if to_em < old_to {
+                                    let nb = usize.wrap(old_to - 1)
+                                    self.dec_sets[nb].set_bit(ts, ti_i)
+                                    self.dec_mask |= u16.wrap(1u32 << nb)
+                                }
+                                if to_em > 0 {
+                                    let emp_bits = if (unsafe { de_addr.to_ptr<u8>().read_at(tb) } & 16u8) != 0u8 { 4080i64 } else { 3056i64 }
+                                    self.dial_push(ts, ti_i, emp_bits | i64(to_em))
+                                }
+                            }
+                        } else {
+                            for i in 0..n_dec {
+                                let d = dec_out[i]
+                                let ti_i = i32.wrap(d & 4095u32)
+                                let nb = usize((d >> 12) - 1u32)
+                                self.dec_sets[nb].set_bit(ts, ti_i)
+                                self.dec_mask |= u16.wrap(1u32 << nb)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Step 2: process rare partial-`ways` decrease seeds at `old_from`.
+            let n_spec = self.dec_special[active_b].len()
+            for si in 0..n_spec {
+                let e = self.dec_special[active_b][si]
+                let slot = usize.wrap(u64.wrap(e) >> 24)
+                let index = i32.wrap((u64.wrap(e) >> 12) & 4095u64)
+                let iu = usize.wrap(index)
+                let ways = i32.wrap((u64.wrap(e) >> 4) & 63u64)
+                let edges = i32(self.edge_bits[iu] & 63u16)
+                let cross = ways & edges
+                if cross != 0 and self.next_at[slot] != self.reads {
+                    self.find_next_slots(slot)
+                }
+                let s6 = slot * 6usize
+                if sky and (edges & 1) != 0 and (edges & 60) != 0 {
+                    if self.next_at[slot] != self.reads {
+                        self.find_next_slots(slot)
+                    }
+                    if self.next_slots[s6] == NO_SLOT and y_of(self.storage.section_at[slot]) > self.storage.lowest {
+                        self.flush_and_drop_grids()
+                        count += 1
+                        self.propagate_decrease(states, chunks, mut cache, e)
+                        self.ingest_decreases(states, chunks, mut cache)
+                        while not self.increases.is_empty() {
+                            let (node, entry) = self.increases.pop()
+                            let found = self.storage.find_slot(section_of(node)) else panic("light spread from a section it isn't kept for")
+                            self.dial_push(usize(found), node_index(node), entry)
+                        }
+                        continue
+                    }
+                }
+                if self.grid_ptrs[slot] == 0usize {
+                    self.ensure_grid(states, chunks, mut cache, slot)
+                }
+                var chk = u32.wrap(ways)
+                while chk != 0u32 {
+                    let dir = usize.wrap(chk.trailing_zeros())
+                    let dbit = 1u32 << u32.wrap(dir)
+                    chk &= chk - 1u32
+                    let is_cross = (u32.wrap(cross) & dbit) != 0u32
+                    var ts = slot
+                    var ti_i = 0
+                    if is_cross {
+                        let found = self.next_slots[s6 + dir]
+                        if found == NO_SLOT {
+                            continue
+                        }
+                        ts = usize(found)
+                        if self.grid_ptrs[ts] == 0usize {
+                            self.ensure_grid(states, chunks, mut cache, ts)
+                        }
+                        ti_i = index + CROSS_DELTAS[dir]
+                    } else {
+                        ti_i = index + LIGHT_DELTAS[dir]
+                    }
+                    let ti = usize.wrap(ti_i)
+                    let tc = unsafe { self.grid_ptrs[ts].to_ptr<u8>().read_at(ti) }
+                    let to_lvl = i32(tc & 15u8)
+                    if to_lvl == 0 {
+                        continue
+                    }
+                    let opp_bit = i64(1 << ((i32.wrap(dir) ^ 1) + 4))
+                    if to_lvl >= old_from {
+                        self.dial_push(ts, ti_i, opp_bit | i64(to_lvl))
+                        continue
+                    }
+                    if self.grid_dirty_at[ts] != self.reads {
+                        self.touch_grid_slot(ts)
+                    }
+                    unsafe { self.grid_ptrs[ts].to_ptr<u8>().write_at(ti, tc & 0xF0u8) }
+                    count += 1
+                    if noting {
+                        self.storage.marks[ts] |= around_mask_of(ti_i)
+                    }
+                    if sky or self.grid_has_emit[ts] == 0u8 or self.grid_slot_lit[ts] == 0u8 {
+                        let nb = usize.wrap(to_lvl - 1)
+                        self.dec_sets[nb].set_bit(ts, ti_i)
+                        self.dec_mask |= u16.wrap(1u32 << nb)
+                    } else {
+                        if self.bytes_at[ts] != cache.epoch {
+                            self.read_bytes(states, chunks, mut cache, ts)
+                        }
+                        let tof = self.bytes_of[ts]
+                        let tb = if tof >= ONE_BYTE {
+                            usize(tof - ONE_BYTE)
+                        } else {
+                            unsafe { usize(cache.bytes_ptrs[usize(tof)].to_ptr<u8>().read_at(ti)) }
+                        }
+                        let to_em = unsafe { i32(emit_addr.to_ptr<u8>().read_at(tb)) }
+                        if to_em < to_lvl {
+                            let nb = usize.wrap(to_lvl - 1)
+                            self.dec_sets[nb].set_bit(ts, ti_i)
+                            self.dec_mask |= u16.wrap(1u32 << nb)
+                        }
+                        if to_em > 0 {
+                            let emp_bits = if (unsafe { de_addr.to_ptr<u8>().read_at(tb) } & 16u8) != 0u8 { 4080i64 } else { 3056i64 }
+                            self.dial_push(ts, ti_i, emp_bits | i64(to_em))
+                        }
+                    }
+                }
+            }
+
+            // Step 3: clear current decrease level.
+            self.dec_sets[active_b].clear_active()
+            self.dec_special[active_b].clear()
+            self.dec_mask &= ~u16.wrap(1u32 << active_b)
+        }
+        return count
     }
 
     fn spread_dial_flat<C: LightChunks>(mut self, states: LightStates, chunks: C, cache: mut BytesCache, n_lay: usize) -> i32 {
