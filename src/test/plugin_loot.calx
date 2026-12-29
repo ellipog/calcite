@@ -31,7 +31,9 @@ import test.support.plugin_compiler.{has_wasm_ld}
 pub const LOOT_FIXTURE: str = #"
 import calcite.abi
 import calcite.{CALL_KIND_PROVIDER, CALL_KIND_RELOAD, LOG_LEVEL_INFO, PROVIDER_LOOT, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_CONFLICT, STATUS_OK, STATUS_SERVICE_FAILED, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE}
+import calcite.loot_roll.{LootRoll}
 import std.bytes.{u32_le}
+import std.nbt.{Tag, encode_any}
 
 fn wrapping(ctx: u64) -> bool {
     var bytes = List<u8>()
@@ -50,6 +52,7 @@ fn claimed(wrap: bool) -> List<str> {
 fn load(ctx: u64) -> i32 {
     var claim = 0u64
     let wrap = wrapping(ctx)
+    if wrap and not reader() { return -53 }
     let mode = if wrap { PROVIDER_MODE_WRAP } else { PROVIDER_MODE_REPLACE }
     for target in ["*", "minecraft:blocks/stone", "minecraft:chests/simple_dungeon", "minecraft:pots/trial_chambers/corridor"] {
         if abi.provider_claim(ctx, PROVIDER_LOOT, String(target), mode, 0, mut claim) != STATUS_UNSUPPORTED { return -50 }
@@ -65,25 +68,115 @@ fn load(ctx: u64) -> i32 {
     return STATUS_OK
 }
 
-// Whether `text` is in `bytes`.
-fn holds(bytes: List<u8>, text: String) -> bool {
-    let want = text.to_bytes()
-    if bytes.len() < want.len() { return false }
-    for at in 0..bytes.len() - want.len() + 1 {
-        var i = 0usize
-        while i < want.len() and bytes[at + i] == want[i] { i += 1 }
-        if i == want.len() { return true }
-    }
-    return false
+fn wire(fields: LinkedMap<String, Tag>) -> List<u8> {
+    var out: List<u8> = [0, 0, 0, 0]
+    encode_any(Tag.Compound(fields.copy()), mut out)
+    return out
 }
 
-fn table_of(input: List<u8>, wrap: bool) -> str {
-    // The longest name that's there, as one may begin another.
-    var found = ""
-    for table in claimed(wrap) {
-        if table.len() > found.len() and holds(input, "minecraft:{table}") { found = table }
+fn rejected(input: List<u8>) -> bool {
+    return match LootRoll.from_input(input) { err(e) => e.code == STATUS_BAD_LAYOUT, ok(_) => false }
+}
+
+// Exercise missing and malformed fields in the plugin, on both targets.
+fn reader() -> bool {
+    var fields = LinkedMap<String, Tag>()
+    fields.insert("table", Tag.String("test:roll"))
+    fields.insert("world", Tag.Long(0x0300_0001_0000_0000))
+    fields.insert("seed", Tag.Long(0))
+    fields.insert("luck", Tag.Float(-0.5f32))
+    let plain = wire(fields)
+    let ok(empty) = LootRoll.from_input(plain) else return false
+    if empty.table != "test:roll" or empty.world.raw != 0x0300_0001_0000_0000 or empty.seed != 0 or empty.luck != -0.5f32 { return false }
+    if empty.state != none or empty.origin != none or empty.this != none or empty.tool != none or empty.damage_type != none { return false }
+    for n in [0usize, 3, 4, 5, plain.len() - 1] {
+        if not rejected(plain[0..n]) { return false }
     }
-    return found
+    var extra = plain.copy()
+    extra.push(0)
+    var other = plain.copy()
+    other[1] = 1
+    if not rejected(extra) or not rejected(other) or not rejected([0, 0, 0, 0, 3, 0, 0, 0, 1]) { return false }
+    for key in ["table", "seed", "world", "luck"] {
+        var missing = fields.copy()
+        _ = missing.remove(String(key))
+        if not rejected(wire(missing)) { return false }
+    }
+    var who = LinkedMap<String, Tag>()
+    who.insert("type", Tag.String("minecraft:player"))
+    who.insert("player", Tag.Long(0x0100_0001_0000_0002))
+    who.insert("uuid", Tag.String("12345678-0000-0001-8000-000000000002"))
+    who.insert("name", Tag.String("Guest"))
+    who.insert("future", Tag.Byte(1))
+    let pos = Tag.List([Tag.Double(1.0), Tag.Double(2.0), Tag.Double(3.0)])
+    var tool = LinkedMap<String, Tag>()
+    tool.insert("id", Tag.String("minecraft:bow"))
+    tool.insert("components", Tag.Compound(LinkedMap<String, Tag>()))
+    tool.insert("future", Tag.Int(42))
+    fields.insert("seed", Tag.Long(-9))
+    fields.insert("state", Tag.Int(0))
+    fields.insert("origin", pos.copy())
+    fields.insert("tool", Tag.Compound(tool.copy()))
+    fields.insert("damage_type", Tag.String("minecraft:arrow"))
+    fields.insert("interacting_entity", Tag.Compound(who.copy()))
+    fields.insert("future", Tag.List([Tag.Int(5)]))
+    var mob = LinkedMap<String, Tag>()
+    mob.insert("type", Tag.String("minecraft:pig"))
+    mob.insert("pos", pos.copy())
+    mob.insert("entity", Tag.Long(0x0280_0000_0000_0003))
+    fields.insert("target_entity", Tag.Compound(mob.copy()))
+    fields.insert("direct_attacker", Tag.Compound(mob.copy()))
+    let full = wire(fields)
+    let ok(roll) = LootRoll.read(0, full[4..]) else return false
+    let at = roll.origin else return false
+    let saved = roll.tool else return false
+    if roll.seed != -9 or roll.state != some(0u32) or at.y != 2.0 or saved != Tag.Compound(tool.copy()) or roll.damage_type != some(String("minecraft:arrow")) { return false }
+    let target = roll.target_entity else return false
+    let direct = roll.direct_attacker else return false
+    let entity = target.entity else return false
+    let place = direct.pos else return false
+    if place.z != 3.0 or entity.raw != 0x0280_0000_0000_0003 or target.player != none or direct.kind != "minecraft:pig" { return false }
+    let person = roll.interacting_entity else return false
+    let player = person.player else return false
+    if person.entity != none or person.pos != none or player.handle.raw != 0x0100_0001_0000_0002 or player.name != "Guest" { return false }
+    if player.uuid.most != 0x1234_5678_0000_0001 or player.uuid.least != 0x8000_0000_0000_0002 { return false }
+    for key in ["type", "uuid", "player", "name"] {
+        var partial = who.copy()
+        _ = partial.remove(String(key))
+        fields.insert("interacting_entity", Tag.Compound(partial))
+        if not rejected(wire(fields)) { return false }
+    }
+    fields.insert("interacting_entity", Tag.Compound(who.copy()))
+    var impostor = who.copy()
+    impostor.insert("type", Tag.String("minecraft:pig"))
+    who.insert("uuid", Tag.String("wrong"))
+    var swapped = mob.copy()
+    swapped.insert("entity", Tag.Long(0x0100_0001_0000_0002))
+    var broken = tool.copy()
+    broken.insert("components", Tag.Int(0))
+    mob.insert("pos", Tag.List([Tag.Double(1.0), Tag.Double(2.0), Tag.Double(f64.from_bits(0x7ff0_0000_0000_0000))]))
+    tool.insert("count", Tag.Int(0))
+    let wrong: List<(str, Tag)> = [
+        ("table", Tag.String("")), ("seed", Tag.Int(0)), ("world", Tag.Long(0x0100_0001_0000_0000)),
+        ("luck", Tag.Double(1.0)), ("luck", Tag.Float(f32.from_bits(0x7fc0_0000))), ("state", Tag.Long(0)),
+        ("origin", Tag.List([Tag.Double(1.0)])), ("origin", Tag.List([Tag.Float(0.0f32), Tag.Float(0.0f32), Tag.Float(0.0f32)])),
+        ("tool", Tag.Int(0)), ("tool", Tag.Compound(tool)), ("tool", Tag.Compound(broken)), ("damage_type", Tag.Int(1)),
+        ("target_entity", Tag.Compound(swapped)), ("interacting_entity", Tag.Compound(impostor)),
+        ("this", Tag.Compound(mob)), ("attacker", Tag.Int(0)), ("attacking_player", Tag.Compound(who)),
+    ]
+    for (key, value) in wrong {
+        var bad = fields.copy()
+        bad.insert(String(key), value.copy())
+        if not rejected(wire(bad)) { return false }
+    }
+    return true
+}
+
+fn table_of(id: String, wrap: bool) -> str {
+    for table in claimed(wrap) {
+        if id == "minecraft:{table}" { return table }
+    }
+    return ""
 }
 
 fn one(item: str, count: i32) -> List<u8> {
@@ -99,21 +192,6 @@ fn one(item: str, count: i32) -> List<u8> {
 
 fn say(ctx: u64, text: String) -> bool {
     return abi.log(ctx, LOG_LEVEL_INFO, text) == STATUS_OK
-}
-
-// The long `name` in `input`.
-fn long(input: List<u8>, name: str) -> u64 {
-    var want: List<u8> = [4, 0, u8.wrap(name.len())]
-    want.extend(String(name).to_bytes())
-    for at in 0..input.len() - want.len() - 8 {
-        var i = 0usize
-        while i < want.len() and input[at + i] == want[i] { i += 1 }
-        if i < want.len() { continue }
-        var out = 0u64
-        for b in input[at + i..at + i + 8] { out = out * 256 + u64(b) }
-        return out
-    }
-    return 0
 }
 
 // `stacks` and three diamonds after them.
@@ -134,7 +212,7 @@ fn more(stacks: List<u8>) -> List<u8> {
     return out
 }
 
-fn wrap_roll(ctx: u64, claim: u64, table: str, input: List<u8>) -> i32 {
+fn wrap_roll(ctx: u64, claim: u64, table: str, input: List<u8>, snapshot: LootRoll) -> i32 {
     var shown = String()
     let digits = String("0123456789abcdef").to_bytes()
     var hex = List<u8>()
@@ -160,10 +238,17 @@ fn wrap_roll(ctx: u64, claim: u64, table: str, input: List<u8>) -> i32 {
     if table.starts_with("gameplay/") { output = more(output) }
     if table == "entities/cow" {
         // A call changes nothing in the world.
-        if abi.block_set(ctx, long(input, "world"), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 1, 3) != STATUS_WRONG_PHASE { return -67 }
-        if abi.entity_remove(ctx, long(input, "entity")) != STATUS_WRONG_PHASE { return -68 }
+        let cow = snapshot.this else return -67
+        let entity = cow.entity else return -68
+        if abi.block_set(ctx, snapshot.world.raw, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 1, 3) != STATUS_WRONG_PHASE { return -67 }
+        if abi.entity_remove(ctx, entity.raw) != STATUS_WRONG_PHASE { return -68 }
     }
-    if table == "entities/blaze" and holds(input, String("Runner")) {
+    if table == "entities/blaze" {
+        let killer = snapshot.attacking_player else return -74
+        let player = killer.player else return -75
+        let source = snapshot.attacker else return -76
+        let actor = source.player else return -77
+        if actor.handle.raw != player.handle.raw or player.name != "Runner" { return -78 }
         // A blaze a runner killed drops one rod 69.2% of the time.
         var roll = 0u64
         if abi.random_u64(ctx, mut roll) != STATUS_OK { return -66 }
@@ -177,10 +262,17 @@ fn wrap_roll(ctx: u64, claim: u64, table: str, input: List<u8>) -> i32 {
 fn call(ctx: u64, kind: u32, claim: u64, len: u32) -> i32 {
     if kind == CALL_KIND_RELOAD { return STATUS_OK }
     var input = List<u8>()
-    if kind != CALL_KIND_PROVIDER or abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(len) or len < 6 or u32_le(input, 0) != 0 or input[4] != 10 { return -70 }
+    if kind != CALL_KIND_PROVIDER or abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(len) or len < 4 { return -70 }
     let wrap = wrapping(ctx)
-    let table = table_of(input, wrap)
-    if wrap { return wrap_roll(ctx, claim, table, input) }
+    // The wrapper uses the pair @override receives. The replacement reads the whole input.
+    let roll = if wrap {
+        match LootRoll.read(u32_le(input, 0), input[4..]) { ok(r) => r, err(_) => return -70 }
+    } else {
+        match LootRoll.from_input(input) { ok(r) => r, err(_) => return -70 }
+    }
+    let table = table_of(roll.table, wrap)
+    if table.is_empty() { return -73 }
+    if wrap { return wrap_roll(ctx, claim, table, input, roll) }
     if not say(ctx, "replace {table}") { return -71 }
     if table == "entities/chicken" { return -72 }
     var output = one("minecraft:diamond", 3)

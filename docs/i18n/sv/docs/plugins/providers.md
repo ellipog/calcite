@@ -457,6 +457,8 @@ Leverantör 8, åtgärd 0 (`roll`), körs efter att servern har slagit i en loot
 
 Servern slår innan den frågar, så ett anspråk ändrar aldrig vad vanilla drar. Delegera en gång med den ursprungliga indatan. `provider_call_next` går till nästa lager eller till vanilla, och `provider_call_vanilla` returnerar stackarna som redan har dragits.
 
+Efter `import calcite.loot_roll.{LootRoll}` använder du `try LootRoll.read(op, input)` i en `@override`-hanterare eller `try LootRoll.from_input(input)` för hela bufferten från `invocation_input`. Både det sparade verktyget `tool` och varje entitetsroll är valfria i ögonblicksbilden. Exempelvis kan `attacking_player` saknas, och även profilen `player` är valfri. Okända fält ignoreras. Fel åtgärd, felaktiga fält eller extra byte på slutet ger `bad_layout`. Skicka vidare de ursprungliga bytevärdena utan ändringar.
+
 Indatan är åtgärdens id som en little-endian `u32`, sedan ett namnlöst NBT-compound. Fält som slaget inte har utelämnas.
 
 | Fält | Typ | Vad det är |
