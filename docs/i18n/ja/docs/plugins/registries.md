@@ -87,6 +87,20 @@ grant = ["registries"]
 
 `id_resolve` は、バニラのエントリと同じようにカスタムエントリを名前で検索します。
 
+`calcite.registry_sets.RegistrySet` は一つのレジストリのエントリを追加順に保持します。重複すると `add` と `add_entry` は false を返します。`names` はその時点の名前の一覧を返し、`entries` は現在の呼び出しで名前を解決します。
+
+名前、名前のリスト、または `#minecraft:logs` のようなタグを受け取る述語には `from_nbt` と `to_nbt` を使います。タグはそのまま保持されます。`contains` は `id_in_tag` で現在のパックを調べます。ロード中やタグが不明な場合は失敗することがあります。タグの場合、`names` は `none`、`entries` は `unsupported` を返します。リロードで名前の一つがなくなると、`entries` は `not_found` を返します。`contains` は残りの名前に対して引き続き使えます。[live インスタンス](live-instance.md)では、`live_tag` でタグの内容を一覧できます。`"feature"` コールバックで調べられるのはブロックのタグだけで、存在しないタグは空として扱われます。
+
+```calx
+import calcite.{AbiError, REGISTRY_BLOCK, RegionCtx, RegistryEntry}
+import calcite.registry_sets.{RegistrySet}
+
+fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "minecraft:logs")
+    return try logs.contains(ctx, block)
+}
+```
+
 ## ゲームイベント {#game-events}
 
 どのスコープでも `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` で足音のハンドルを取得できます。これを `ctx.game_event_info` に渡すと、範囲（`range`）は 16 ブロック、周波数（`frequency`）は 1 と分かります。読み取りに追加の権限は不要です。ライブプラグインは `live_game_event` でイベントを送信できます。
@@ -115,7 +129,7 @@ grant = ["registries"]
 
 定義に `container` があるブロックも、定義に `container_shared: 1b` がある場合だけ別のプラグインのライブインスタンスから到達できます。なければその呼び出しは `not_found` になり、ブロックのインスタンスには問い合わせず、ホッパー、ドロッパー、クラフターは引き続き到達します。
 
-定義に `storage: 1b` があるブロックは、ほかのプラグインのライブインスタンスが `live_storage_read` と `live_storage_move` でリソースストレージを使えるようにします。`StorageKind` でアイテム、液体、エネルギーを指定します。ブロックのライブインスタンスが `storage_read` と `storage_move` に応答し、対応しない種類には何も返しません。`storage` がなければ、こうした呼び出しは `not_found` になり、ブロックのインスタンスは呼び出されません。スロットを使う `container` のインターフェースは、ホッパーとインベントリのために別に残ります。
+定義に `storage: 1b` があるブロックは、ほかのプラグインのライブインスタンスが `live_storage_read` と `live_storage_move` でリソースストレージを使えるようにします。`StorageKind` でアイテム、液体、エネルギーを指定します。ブロックのライブインスタンスが `storage_read` と `storage_move` に応答し、対応しない種類には何も返しません。`storage` がなければ、こうした呼び出しは `not_found` になり、ブロックのインスタンスは呼び出されません。スロットを使う `container` のインターフェースは、ホッパーとインベントリのために別に残ります。呼び出す側のプラグインは、[`calcite.transfer`](live-instance.md#containers-and-stacks) の型付きストレージを使えます。
 
 ### 回転するブロック {#blocks-that-turn}
 
