@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 83u
-#define CALCITE_V1_ABI_VERSION 0x10053u
-#define CALCITE_V1_FN_COUNT 471u
+#define CALCITE_V1_ABI_MINOR 84u
+#define CALCITE_V1_ABI_VERSION 0x10054u
+#define CALCITE_V1_FN_COUNT 472u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2473,6 +2473,7 @@ typedef struct CalciteHostV1 {
     int32_t (*game_event_info)(void* host, uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap);
     int32_t (*permission_list)(void* host, uint64_t ctx, uint32_t in_namespaces, const uint8_t* after_ptr, size_t after_len, uint32_t limit, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_minecart_explode)(void* host, uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
+    int32_t (*live_fluid_info)(void* host, uint64_t ctx, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4800,6 +4801,13 @@ CALCITE_V1_IMPORT("permission_list") int32_t calcite_v1_permission_list(uint64_t
  * `not_found` in a chunk that isn't fully loaded. (ID 470)
  */
 CALCITE_V1_IMPORT("live_minecart_explode") int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
+/* Reads a fluid's metadata, for vanilla water or lava (its flowing states share its entry) or a
+ * plugin's fluid. Vanilla water reports tick_rate 5, spread 7, slope_distance 4 and
+ * source_conversion true; lava reports 30, 3, 2 and false. A plugin fluid reports its definition's
+ * values and resolved defaults. Gives `not_found` for an empty or unknown fluid ID
+ * (`minecraft:empty` is 0), and `unsupported` while the server isn't ready. (ID 471)
+ */
+CALCITE_V1_IMPORT("live_fluid_info") int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

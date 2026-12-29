@@ -2538,3 +2538,21 @@ int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t i
 | `speed` | `f64` | Prędkość w blokach na tick. Większa prędkość daje silniejszy wybuch, najwyżej do 5. Podaj -1, aby użyć własnej prędkości poziomej wagonika. Inna wartość ujemna lub nieskończona daje `bad_argument`. |
 
 Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_fluid_info
+
+Odczytuje metadane płynu: dla waniliowej wody lub lawy (stany płynące dzielą ten sam wpis) albo płynu wtyczki. Waniliowa woda zwraca tick_rate 5, spread 7, slope_distance 4 i source_conversion true; lawa 30, 3, 2 i false. Płyn wtyczki zwraca wartości ze swojej definicji i rozwiązane wartości domyślne. Pusty lub nieznany identyfikator płynu (`minecraft:empty` to 0) daje `not_found`, a `unsupported`, dopóki serwer nie jest gotowy.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.84 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `fluid` | `u32` | Identyfikator wykonawczy płynu. |
+
+Wynik: `bytes`. Bez nazwy złożenie binarne NBT: `translation_key` (String); opcjonalne `block` i `bucket`, uchwyty `registry_entry` jego bloku i przedmiotu wiadra jako Long, pominięte, gdy ich nie ma; `tick_rate`, `spread` i `slope_distance` (Int); `source_conversion` (Byte, 0 lub 1); `physics` (String: `none`, `water` lub `lava`); oraz `fall_distance` (Float, część upadku pozostała po każdym ruchu).

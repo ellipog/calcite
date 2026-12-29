@@ -392,6 +392,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 | `live_storage_read`、`live_storage_move` | 从某个面访问其他插件的资源存储，读取方式与 Fabric 的 Transfer API 的 `Storage<T>` 相同：物品、流体或能量的视图，放入或取出不超过指定数量的资源，或只查明会移动多少。 |
 | `live_stack_encode`、`live_stack_decode`、`live_stack_json` | 按数据包的写法写出物品堆，从数据包读取，或从配方的 JSON 读取。 |
 | `live_item`、`live_burn_time` | 物品的默认组件，以及它能燃烧多久。 |
+| `live_fluid_info` | 流体的元数据，类型为 `calcite.fluids.FluidInfo`：其翻译键、方块、桶、流动属性、物理行为和坠落距离。 |
 | `live_craft` | 合成格会产出什么。 |
 | `live_act`、`live_dispense` | 在没有玩家的情况下像玩家一样使用物品堆，或像发射器一样使用。 |
 

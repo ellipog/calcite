@@ -2538,3 +2538,21 @@ int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t i
 | `speed` | `f64` | Farten i blokker per tikk. Mer fart gir en kraftigere eksplosjon, opp til 5. Oppgi -1 for vognens egen vannrette fart. En annen negativ verdi, eller en som ikke er endelig, gir `bad_argument`. |
 
 Returnerer 1 for ja og 0 for nei.
+
+## live_fluid_info
+
+Leser metadata for en væske, for vaniljes vann eller lava (flytende tilstander deler samme oppføring) eller en plugins væske. Vaniljevann gir tick_rate 5, spread 7, slope_distance 4 og source_conversion true; lava gir 30, 3, 2 og false. En plugin-væske gir verdiene i definisjonen og løste standardverdier. En tom eller ukjent væske-ID (`minecraft:empty` er 0) gir `not_found`, og `unsupported` mens serveren ikke er klar.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.84 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `fluid` | `u32` | Væskens kjøretids-ID. |
+
+Resultat: `bytes`. En navnløs binær NBT-compound: `translation_key` (String); valgfrie `block` og `bucket`, `registry_entry`-håndtakene for blokken og bøtta som Long, utelatt når den ikke har noen; `tick_rate`, `spread` og `slope_distance` (Int); `source_conversion` (Byte, 0 eller 1); `physics` (String: `none`, `water` eller `lava`); og `fall_distance` (Float, delen av et fall som gjenstår etter hver bevegelse).

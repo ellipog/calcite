@@ -392,6 +392,7 @@ En stack är dess föremåls körnings-id som en little-endian `u32`, antalet so
 | `live_storage_read`, `live_storage_move` | En annan plugins resurslager genom en sida, så som `Storage<T>` i Fabrics Transfer API läser det: vyer av föremål, vätskor eller energi, och att lägga in eller ta ut upp till en mängd, eller bara ta reda på hur mycket som skulle flyttas. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | En stack som paket skriver den, läst från ett paket, eller läst från ett recepts JSON. |
 | `live_item`, `live_burn_time` | Ett föremåls standardkomponenter, och hur länge det brinner. |
+| `live_fluid_info` | Metadata för en vätska som `calcite.fluids.FluidInfo`: dess översättningsnyckel, block, hink, flödesegenskaper, fysik och fallhöjd. |
 | `live_craft` | Vad ett tillverkningsrutnät ger. |
 | `live_act`, `live_dispense` | Använder en stack som en spelare skulle, utan en spelare, eller som en dispenser skulle. |
 

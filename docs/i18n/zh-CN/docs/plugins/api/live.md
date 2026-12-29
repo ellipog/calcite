@@ -2538,3 +2538,21 @@ int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t i
 | `speed` | `f64` | 以格每刻为单位的速度。速度越快爆炸越强，最高按 5 计算。传入 -1 可使用矿车自身的水平速度。其他负值或非有限值会返回 `bad_argument`。 |
 
 是则返回 1，否则返回 0。
+
+## live_fluid_info
+
+读取流体的元数据，适用于原版水或熔岩（流动状态共用其条目）以及插件的流体。原版水返回 tick_rate 5、spread 7、slope_distance 4 和 source_conversion true；熔岩返回 30、3、2 和 false。插件的流体返回其定义中的值以及解析后的默认值。空或未知的流体 ID（`minecraft:empty` 为 0）返回 `not_found`，服务器尚未就绪时返回 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.84 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `fluid` | `u32` | 流体的运行时 ID。 |
+
+结果： `bytes`. 无名称的二进制 NBT 复合标签：`translation_key`（String）；可选的 `block` 和 `bucket`，分别为方块和桶物品的 `registry_entry` 句柄（Long），没有时省略；`tick_rate`、`spread` 和 `slope_distance`（Int）；`source_conversion`（Byte，0 或 1）；`physics`（String：`none`、`water` 或 `lava`）；以及 `fall_distance`（Float，每次移动后剩余的坠落比例）。

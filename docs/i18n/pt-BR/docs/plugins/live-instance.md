@@ -392,6 +392,7 @@ Uma pilha é o ID de execução do item como `u32` little-endian, a quantidade c
 | `live_storage_read`, `live_storage_move` | O armazenamento de recursos de outro plugin por um lado, como o `Storage<T>` da Transfer API do Fabric o lê: visões de itens, fluidos ou energia, e colocar ou retirar até uma quantidade, ou apenas descobrir quanto seria movido. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | Uma pilha como os pacotes a escrevem, lida de um pacote, ou lida do JSON de uma receita. |
 | `live_item`, `live_burn_time` | Os componentes padrão de um item, e por quanto tempo ele queima. |
+| `live_fluid_info` | Os metadados de um fluido como `calcite.fluids.FluidInfo`: sua chave de tradução, bloco, balde, propriedades de fluxo, física e distância de queda. |
 | `live_craft` | O que uma grade de fabricação produz. |
 | `live_act`, `live_dispense` | Usam uma pilha como um jogador usaria, sem um jogador, ou como um ejetor usaria. |
 

@@ -392,6 +392,7 @@ Ein Stapel beginnt mit der Laufzeit-ID des Gegenstands als `u32` und der Anzahl 
 | `live_storage_read`, `live_storage_move` | Greifen über eine Seite auf den Ressourcenspeicher eines anderen Plugins zu, so wie `Storage<T>` der Transfer API von Fabric ihn liest: Ansichten von Gegenständen, Flüssigkeiten oder Energie, Einlegen oder Entnehmen bis zu einer Menge oder nur ermitteln, wie viel bewegt würde. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | Kodieren einen Stapel im Paketformat oder lesen ihn aus einem Paket oder den JSON-Daten eines Rezepts. |
 | `live_item`, `live_burn_time` | Liefern die Standardkomponenten und die Brenndauer eines Gegenstands. |
+| `live_fluid_info` | Die Metadaten einer Flüssigkeit als `calcite.fluids.FluidInfo`: Übersetzungsschlüssel, Block, Eimer, Fließeigenschaften, Physik und Fallwert. |
 | `live_craft` | Liefert das Ergebnis eines Handwerksfelds. |
 | `live_act`, `live_dispense` | Verwenden einen Stapel wie ein Spieler, ohne dass ein Spieler anwesend sein muss, oder wie ein Werfer. |
 

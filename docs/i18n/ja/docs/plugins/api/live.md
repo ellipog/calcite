@@ -2538,3 +2538,21 @@ int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t i
 | `speed` | `f64` | 1 ティックあたりのブロック数で表した速度。5 までは、速いほど爆発が強くなります。-1 を渡すとトロッコ自身の水平速度を使います。そのほかの負の値や有限でない値は `bad_argument` になります。 |
 
 該当する場合は 1、そうでなければ 0 を返します。
+
+## live_fluid_info
+
+液体のメタデータを読み取ります。バニラの水と溶岩（流れる状態は同じエントリを共有します）とプラグインの液体に対応します。バニラの水は tick_rate 5、spread 7、slope_distance 4、source_conversion true を返し、溶岩は 30、3、2、false を返します。プラグインの液体は定義の値と解決済みの既定値を返します。空または不明な液体 ID（`minecraft:empty` は 0）は `not_found` を返し、サーバーの準備ができるまでは `unsupported` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.84 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `fluid` | `u32` | 液体の実行時 ID。 |
+
+結果: `bytes`. 名前のないバイナリ NBT コンパウンド: `translation_key`（String）。省略可能な `block` と `bucket` はブロックとバケツアイテムの `registry_entry` ハンドル（Long）で、ない場合は省略されます。`tick_rate`、`spread`、`slope_distance`（Int）、`source_conversion`（Byte、0 または 1）、`physics`（String: `none`、`water`、`lava`）、`fall_distance`（Float、移動ごとに残る落下の割合）。

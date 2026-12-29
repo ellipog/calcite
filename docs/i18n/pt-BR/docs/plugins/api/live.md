@@ -2538,3 +2538,21 @@ int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t i
 | `speed` | `f64` | A velocidade em blocos por tick. Mais velocidade dá uma explosão mais forte, até 5. Passe -1 para usar a velocidade horizontal do próprio carrinho. Outro valor negativo, ou um que não seja finito, resulta em `bad_argument`. |
 
 Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_fluid_info
+
+Lê os metadados de um fluido, para água ou lava vanilla (os estados fluindo compartilham sua entrada) ou o fluido de um plugin. A água vanilla informa tick_rate 5, spread 7, slope_distance 4 e source_conversion true; a lava informa 30, 3, 2 e false. Um fluido de plugin informa os valores de sua definição e os padrões resolvidos. Um ID de fluido vazio ou desconhecido (`minecraft:empty` é 0) dá `not_found`, e `unsupported` enquanto o servidor não estiver pronto.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.84 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `fluid` | `u32` | O ID de execução do fluido. |
+
+Resultado: `bytes`. Um composto NBT binário sem nome: `translation_key` (String); `block` e `bucket` opcionais, os identificadores `registry_entry` do bloco e do item de balde como Long, ausentes quando não há; `tick_rate`, `spread` e `slope_distance` (Int); `source_conversion` (Byte, 0 ou 1); `physics` (String: `none`, `water` ou `lava`); e `fall_distance` (Float, a parte de uma queda que resta após cada movimento).

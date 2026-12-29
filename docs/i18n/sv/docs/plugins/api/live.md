@@ -2538,3 +2538,21 @@ int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t i
 | `speed` | `f64` | Hastigheten i block per tick. Högre hastighet ger en kraftigare explosion, upp till 5. Ange -1 för vagnens egen horisontella hastighet. Ett annat negativt värde, eller ett som inte är ändligt, ger `bad_argument`. |
 
 Returnerar 1 för ja och 0 för nej.
+
+## live_fluid_info
+
+Läser metadata för en vätska, för vaniljens vatten eller lava (flödande tillstånd delar samma post) eller en plugins vätska. Vaniljens vatten rapporterar tick_rate 5, spread 7, slope_distance 4 och source_conversion true; lava rapporterar 30, 3, 2 och false. En plugin-vätska rapporterar värdena från sin definition och lösta standardvärden. Ett tomt eller okänt vätske-ID (`minecraft:empty` är 0) ger `not_found`, och `unsupported` medan servern inte är redo.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 471 | 1.84 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `fluid` | `u32` | Vätskans runtime-ID. |
+
+Resultat: `bytes`. En namnlös binär NBT-compound: `translation_key` (String); valfria `block` och `bucket`, `registry_entry`-handtagen för dess block och hinkobjekt som Long, utelämnade när den saknar dem; `tick_rate`, `spread` och `slope_distance` (Int); `source_conversion` (Byte, 0 eller 1); `physics` (String: `none`, `water` eller `lava`); och `fall_distance` (Float, andelen av ett fall som återstår efter varje rörelse).
