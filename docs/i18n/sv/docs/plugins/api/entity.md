@@ -472,3 +472,22 @@ int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint
 | `at` | [`layout:Vec3`](types.md#vec3) | En punkt med ändliga koordinater i världen. Ignoreras när `use_point` är falskt. |
 
 Returnerar 0 vid framgång.
+
+## entity_nbt_remove
+
+Tar bort ett NBT-fält på den översta nivån när ändringen genomförs. Om fältet saknas händer inget. Returnerar `denied` för en spelare och för `id`, `UUID` och `Pos`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.98 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten i den här regionen. |
+| `name` | `str` | Ett bokstavligt fältnamn på 1 till 65535 byte. |
+
+Returnerar 0 vid framgång.

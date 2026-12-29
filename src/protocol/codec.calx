@@ -8,14 +8,16 @@
 /// for a client.
 module protocol.codec
 
-import protocol.compression.{MAX_UNCOMPRESSED, compress, compress_with_scratch, decompress}
+import protocol.compression.{DeflateScratch, MAX_UNCOMPRESSED, compress, compress_with_deflate, compress_with_scratch, decompress, deflate_zlib_bound, deflate_zlib_into, deflate_zlib_into_stateless}
 import protocol.frame.{FrameReader, MAX_FRAME, frame}
 import protocol.wire.{DecodeError, Reader, Writer}
 import std.crypto.{Cfb8}
 import std.net.{Net, Conn}
-import std.zlib.{Format, compress_into}
 
-extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+extern "C" {
+    fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+    fn memmove(to: *u8, from: *const u8, n: usize) -> *u8
+}
 
 /// What a connection receives: whole frames, decrypted and decompressed.
 pub struct Decoder {
@@ -204,6 +206,42 @@ pub fn frame_body_into(body: List<u8>, out: mut List<u8>) ! String {
     append_framed_raw(mut out, body, false)
 }
 
+fn patch_frame_header(out: mut List<u8>, start: usize, guess: usize) ! String {
+    let body_start = start + guess
+    let blen = out.len() - body_start
+    if blen > MAX_FRAME {
+        out.truncate(start)
+        fail "Packet too large: size {blen} is over 8"
+    }
+    let u = u32.wrap(i32.wrap(blen))
+    let hlen: usize = if u < 0x80u32 { 1usize } else if u < 0x4000u32 { 2usize } else { 3usize }
+    if hlen != guess {
+        if hlen > guess {
+            out.reserve(hlen - guess)
+        }
+        unsafe {
+            let p = out.as_mut_ptr().add(start)
+            if blen > 0usize {
+                _ = memmove(p.add(hlen), p.add(guess), blen)
+            }
+            out.set_len(start + hlen + blen)
+        }
+    }
+    unsafe {
+        let to = out.as_mut_ptr().add(start)
+        if hlen == 1usize {
+            to.write(u8.wrap(u))
+        } else if hlen == 2usize {
+            to.write(u8.wrap((u & 0x7Fu32) | 0x80u32))
+            to.add(1usize).write(u8.wrap(u >> 7))
+        } else {
+            to.write(u8.wrap((u & 0x7Fu32) | 0x80u32))
+            to.add(1usize).write(u8.wrap(((u >> 7) & 0x7Fu32) | 0x80u32))
+            to.add(2usize).write(u8.wrap(u >> 14))
+        }
+    }
+}
+
 pub fn frame_packet_for(packet: List<u8>, threshold: i32, out: mut List<u8>, scratch: mut List<u8>) ! String {
     let plen = packet.len()
     if threshold < 0 {
@@ -224,10 +262,48 @@ pub fn frame_packet_for(packet: List<u8>, threshold: i32, out: mut List<u8>, scr
         append_framed_raw(mut out, packet, true)
         return
     }
-    scratch.clear()
-    write_varint_into(mut scratch, i32.wrap(plen))
-    compress_into(packet, 0, plen, Format.Zlib, 6, mut scratch)
-    try frame_body_into(scratch, mut out)
+    if not scratch.is_empty() {
+        scratch.clear()
+    }
+    let start = out.len()
+    let guess: usize = if plen < 128usize { 1usize } else if plen < 32768usize { 2usize } else { 3usize }
+    out.reserve(guess + 5usize + deflate_zlib_bound(plen))
+    unsafe { out.set_len(start + guess) }
+    write_varint_into(mut out, i32.wrap(plen))
+    deflate_zlib_into_stateless(packet, mut out)
+    try patch_frame_header(mut out, start, guess)
+}
+
+pub fn frame_packet_with_deflate(packet: List<u8>, threshold: i32, out: mut List<u8>, scratch: mut List<u8>, state: mut DeflateScratch) ! String {
+    let plen = packet.len()
+    if threshold < 0 {
+        if plen > MAX_FRAME {
+            fail "Packet too large: size {plen} is over 8"
+        }
+        append_framed_raw(mut out, packet, false)
+        return
+    }
+    if plen > MAX_UNCOMPRESSED {
+        fail "Packet too big (is {plen}, should be less than 8388608)"
+    }
+    if threshold > 0 and plen < usize.wrap(threshold) {
+        let flen = plen + 1
+        if flen > MAX_FRAME {
+            fail "Packet too large: size {flen} is over 8"
+        }
+        append_framed_raw(mut out, packet, true)
+        return
+    }
+    if not scratch.is_empty() {
+        scratch.clear()
+    }
+    let start = out.len()
+    let guess: usize = if plen < 128usize { 1usize } else if plen < 32768usize { 2usize } else { 3usize }
+    out.reserve(guess + 5usize + deflate_zlib_bound(plen))
+    unsafe { out.set_len(start + guess) }
+    write_varint_into(mut out, i32.wrap(plen))
+    deflate_zlib_into(packet, mut out, mut state)
+    try patch_frame_header(mut out, start, guess)
 }
 
 fn handed_decoder(r: mut Reader) -> Decoder ! DecodeError {
@@ -321,6 +397,10 @@ impl Encoder {
         try frame_packet_for(packet, self.threshold, mut out, mut scratch)
     }
 
+    pub fn encode_plain_with_deflate(self, packet: List<u8>, out: mut List<u8>, scratch: mut List<u8>, state: mut DeflateScratch) ! String {
+        try frame_packet_with_deflate(packet, self.threshold, mut out, mut scratch, mut state)
+    }
+
     pub fn encrypt_bytes(mut self, bytes: mut List<u8>) {
         if self.encrypted and not bytes.is_empty() {
             self.encrypter.encrypt(mut bytes)
@@ -341,6 +421,14 @@ impl Encoder {
     pub fn body_with_scratch(self, packet: own List<u8>, scratch: mut List<u8>) -> List<u8> ! String {
         if self.threshold >= 0 {
             return try compress_with_scratch(packet, self.threshold, mut scratch)
+        }
+        return packet
+    }
+
+    /// Like `body_with_scratch`, reusing `state`'s epoch-stamped deflate scratch.
+    pub fn body_with_deflate(self, packet: own List<u8>, scratch: mut List<u8>, state: mut DeflateScratch) -> List<u8> ! String {
+        if self.threshold >= 0 {
+            return try compress_with_deflate(packet, self.threshold, mut scratch, mut state)
         }
         return packet
     }

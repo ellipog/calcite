@@ -738,3 +738,23 @@ int32_t calcite_v1_world_guards_read(uint64_t ctx, uint64_t world, int64_t from,
 | `from` | `i64` | Liczba bajtów do pominięcia. Najpierw 0, a potem liczba bajtów już odczytanych. Odczytaj wszystkie strony w jednym wywołaniu wtyczki, ponieważ każda dotyczy obszarów obowiązujących w danej chwili. |
 
 Wynik: `bytes`. Dane w formacie little-endian. Najpierw łączna liczba bajtów typu `i64`, a następnie do 1 MiB tych bajtów od pozycji `from`, w formacie przyjmowanym przez `world_guards_set`. Poza końcem danych nie ma dalszych bajtów.
+
+## chunk_entities_loaded
+
+Sprawdza, czy chunk jest w pełni wczytany i jego byty są gotowe. Wstrzymany lub pusty chunk też może być gotowy. Wywołanie nie wczytuje chunka ani nie rozpoczyna odczytu. Wynik pozostaje fałszywy, jeśli zapisanych bytów chunka nie da się odczytać. Byty mogą też zniknąć i zostać odczytane ponownie, gdy chunk pozostaje wczytany, więc sprawdzaj i szukaj w tym samym wywołaniu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 482 | 1.94 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `chunk_x` | `i32` | Współrzędna X chunku. |
+| `chunk_z` | `i32` | Współrzędna Z chunku. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.

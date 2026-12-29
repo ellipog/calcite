@@ -1278,11 +1278,17 @@ pub unsafe fn aquifer_fill_tile(
                     }
 
                     if xz_x != wx or xz_ya != ya or xz_z != wz {
-                        for k in 0..12usize {
-                            let dx = near_x.read_at(k) - wx
-                            let dz = near_z.read_at(k) - wz
-                            near_xz2.write_at(k, dx * dx + dz * dz)
-                        }
+                        let vwx = i32x4.splat(wx)
+                        let vwz = i32x4.splat(wz)
+                        let dx0 = i32x4.load(near_x) - vwx
+                        let dz0 = i32x4.load(near_z) - vwz
+                        (dx0 * dx0 + dz0 * dz0).store(near_xz2)
+                        let dx1 = i32x4.load(near_x.add(4usize)) - vwx
+                        let dz1 = i32x4.load(near_z.add(4usize)) - vwz
+                        (dx1 * dx1 + dz1 * dz1).store(near_xz2.add(4usize))
+                        let dx2 = i32x4.load(near_x.add(8usize)) - vwx
+                        let dz2 = i32x4.load(near_z.add(8usize)) - vwz
+                        (dx2 * dx2 + dz2 * dz2).store(near_xz2.add(8usize))
                         xz_x = wx; xz_ya = ya; xz_z = wz
                     }
 
@@ -1703,6 +1709,548 @@ pub unsafe fn aquifer_fill_tile(
         aq_st.write_at(14usize, pause_c)
         aq_st.write_at(15usize, pause_ki)
         return pause_code
+    }
+}
+
+/// Evaluates `Aquifer.substance(wx, by, wz, 0.0)` inline for a single carved block.
+/// Returns:
+/// - `0`: resolved; `out_res[0]` = state (`0xFFFFFFFFu32` means `SOLID`, do not carve), `out_res[1]` = schedule (0/1).
+/// - `1`: needs `learn`; `out_res[0]` = `learn_idx`, `out_res[1]` = `near_slot` (or `-1`).
+/// - `2`: needs `check_band_uniform`; `out_res[0..4]` = `(xa, ya, za, bidx)`.
+/// - `3`: fallback to Calx `aquifer.carved`.
+pub unsafe fn aquifer_carved_pt(
+    ctx: mut Context,
+    barrier_ok: bool, barrier_s: u32, barrier_ncells: u32,
+    wx: i32, by: i32, wz: i32,
+    aq_enabled: i32, skip_above: i32, pure_samplers: i32,
+    sea_level: i32, lava: u32, default_fluid: u32, fl_flags: i32, lava_guard: i32,
+    min_gx: i32, min_gy: i32, min_gz: i32, size_x: i32, size_y: i32, size_z: i32,
+    is_xoro: i32, xoro_lo: u64, xoro_hi: u64,
+    locations: *i64, locations_len: usize, cell_status: *const u64,
+    band_state: *const u8, band_hits: *u8, band_level: *const i32, band_fluid: *const u32,
+    near_index: *usize, near_raw: *u64, near_x: *i32, near_y: *i32, near_z: *i32, near_xz2: *i32,
+    aq_st: *i32, out_res: *i32
+) -> i32 {
+    unsafe {
+        if aq_enabled == 0 {
+            out_res.write_at(0usize, i32.wrap(shape_global_at(by, sea_level, lava, default_fluid)))
+            out_res.write_at(1usize, 0)
+            aq_st.write_at(13usize, 0)
+            return 0
+        }
+        let safe_x = aq_st.read_at(0usize)
+        let safe_z = aq_st.read_at(1usize)
+        let safe_y_lo = aq_st.read_at(2usize)
+        let safe_y_hi = aq_st.read_at(3usize)
+        let safe_level = aq_st.read_at(4usize)
+        let safe_fluid = u32.wrap(aq_st.read_at(5usize))
+        let st13 = aq_st.read_at(13usize)
+        let do_skip_hit = ((st13 >> 1) & 1) != 0
+
+        if wx == safe_x and wz == safe_z and by <= safe_y_hi and by >= safe_y_lo {
+            let st = if by < safe_level { safe_fluid } else { 0u32 }
+            out_res.write_at(0usize, i32.wrap(st))
+            out_res.write_at(1usize, 0)
+            aq_st.write_at(13usize, 0)
+            return 0
+        }
+        if by > skip_above {
+            out_res.write_at(0usize, i32.wrap(shape_global_at(by, sea_level, lava, default_fluid)))
+            out_res.write_at(1usize, 0)
+            aq_st.write_at(13usize, 0)
+            return 0
+        }
+        if by < lava_guard {
+            out_res.write_at(0usize, i32.wrap(lava))
+            out_res.write_at(1usize, 0)
+            aq_st.write_at(13usize, 0)
+            return 0
+        }
+
+        let max_gx = min_gx + size_x
+        let max_gy = min_gy + size_y
+        let max_gz = min_gz + size_z
+        let stride_y = usize.wrap(size_z) * usize.wrap(size_x)
+        let xa = (wx - 5) >> 4
+        let za = (wz - 5) >> 4
+        let ya = floor_div_12(by + 1)
+        var y_band_lo = ya * 12 - 1
+        if y_band_lo < lava_guard { y_band_lo = lava_guard }
+
+        if pure_samplers != 0 and xa >= min_gx and xa + 1 < max_gx and ya - 1 >= min_gy and ya + 1 < max_gy and za >= min_gz and za + 1 < max_gz {
+            let bidx = usize.wrap(((ya - min_gy) * size_z + (za - min_gz)) * size_x + (xa - min_gx))
+            let bs = band_state.read_at(bidx)
+            if bs == 2u8 {
+                let bl = band_level.read_at(bidx)
+                let bf = band_fluid.read_at(bidx)
+                let fluid = if by < bl { bf } else { 0u32 }
+                let fl_is_water = fluid == default_fluid and (fl_flags & 1) != 0
+                if not (fl_is_water and by - 1 < lava_guard) {
+                    var y_lo = y_band_lo
+                    var cur_ya = ya
+                    var cur_bidx = bidx
+                    while cur_ya - 1 > min_gy and y_lo > lava_guard {
+                        let next_bidx = cur_bidx - stride_y
+                        if band_state.read_at(next_bidx) != 2u8 { break }
+                        if band_level.read_at(next_bidx) != bl or band_fluid.read_at(next_bidx) != bf { break }
+                        cur_ya -= 1
+                        cur_bidx = next_bidx
+                        y_lo = cur_ya * 12 - 1
+                        if y_lo < lava_guard { y_lo = lava_guard }
+                    }
+                    let bf_is_water = bf == default_fluid and (fl_flags & 1) != 0
+                    let y_safe = if bf_is_water and y_lo < lava_guard + 1 { lava_guard + 1 } else { y_lo }
+                    if y_safe < by {
+                        aq_st.write_at(0usize, wx); aq_st.write_at(1usize, wz)
+                        aq_st.write_at(2usize, y_safe); aq_st.write_at(3usize, by)
+                        aq_st.write_at(4usize, bl); aq_st.write_at(5usize, i32.wrap(bf))
+                    }
+                    out_res.write_at(0usize, i32.wrap(fluid))
+                    out_res.write_at(1usize, 0)
+                    aq_st.write_at(13usize, 0)
+                    return 0
+                }
+            } else if bs == 1u8 {
+                let bl = band_level.read_at(bidx)
+                if by >= bl + 5 {
+                    let y_safe = if y_band_lo > bl + 5 { y_band_lo } else { bl + 5 }
+                    if y_safe < by {
+                        aq_st.write_at(0usize, wx); aq_st.write_at(1usize, wz)
+                        aq_st.write_at(2usize, y_safe); aq_st.write_at(3usize, by)
+                        aq_st.write_at(4usize, i32.MIN); aq_st.write_at(5usize, 0)
+                    }
+                    out_res.write_at(0usize, 0)
+                    out_res.write_at(1usize, 0)
+                    aq_st.write_at(13usize, 0)
+                    return 0
+                }
+            } else if not do_skip_hit {
+                let hits = band_hits.read_at(bidx).wrapping_add(1u8)
+                band_hits.write_at(bidx, hits)
+                if hits == 2u8 {
+                    out_res.write_at(0usize, xa)
+                    out_res.write_at(1usize, ya)
+                    out_res.write_at(2usize, za)
+                    out_res.write_at(3usize, i32.wrap(bidx))
+                    aq_st.write_at(13usize, st13 & 1)
+                    return 2
+                }
+            }
+        }
+
+        var near_xa = aq_st.read_at(6usize)
+        var near_ya = aq_st.read_at(7usize)
+        var near_za = aq_st.read_at(8usize)
+        var near_min_y = aq_st.read_at(9usize)
+        var xz_x = aq_st.read_at(10usize)
+        let xz_ya = aq_st.read_at(11usize)
+        let xz_z = aq_st.read_at(12usize)
+
+        if near_xa != xa or near_ya != ya or near_za != za {
+            var min_ny = i32.MAX
+            var k = 0usize
+            for x1 in 0..2 {
+                let gx = xa + x1
+                for dy1 in -1..2 {
+                    let gy = ya + dy1
+                    for z1 in 0..2 {
+                        let gz = za + z1
+                        let idx_i = ((gy - min_gy) * size_z + (gz - min_gz)) * size_x + (gx - min_gx)
+                        if idx_i < 0 or usize.wrap(idx_i) >= locations_len {
+                            aq_st.write_at(6usize, i32.MIN)
+                            aq_st.write_at(10usize, i32.MIN)
+                            aq_st.write_at(13usize, (st13 & 1) | 2)
+                            return 3
+                        }
+                        let idx = usize.wrap(idx_i)
+                        var loc = locations.read_at(idx)
+                        if loc == 0x7FFFFFFFFFFFFFFFi64 {
+                            if is_xoro == 0 {
+                                aq_st.write_at(6usize, i32.MIN)
+                                aq_st.write_at(10usize, i32.MIN)
+                                aq_st.write_at(13usize, (st13 & 1) | 2)
+                                return 3
+                            }
+                            var s0 = aq_position_seed(gx, gy, gz) ^ xoro_lo
+                            var s1 = xoro_hi
+                            if (s0 | s1) == 0u64 {
+                                s0 = u64.wrap(-7046029254386353131i64)
+                                s1 = 7640891576956012809u64
+                            }
+                            let ox = aq_xoro_int_below(mut s0, mut s1, 10u32)
+                            let oy = aq_xoro_int_below(mut s0, mut s1, 9u32)
+                            let oz = aq_xoro_int_below(mut s0, mut s1, 10u32)
+                            loc = aq_block_pack((gx << 4) + ox, gy * 12 + oy, (gz << 4) + oz)
+                            locations.write_at(idx, loc)
+                        }
+                        let ny = i32.wrap(i64.wrap(u64.wrap(loc) << 52u64) >> 52)
+                        if ny < min_ny { min_ny = ny }
+                        near_index.write_at(k, idx)
+                        near_raw.write_at(k, cell_status.read_at(idx))
+                        near_x.write_at(k, i32.wrap(loc >> 38))
+                        near_y.write_at(k, ny)
+                        near_z.write_at(k, i32.wrap(i64.wrap(u64.wrap(loc) << 26u64) >> 38))
+                        k += 1usize
+                    }
+                }
+            }
+            near_min_y = min_ny
+            near_xa = xa; near_ya = ya; near_za = za
+            xz_x = i32.MIN
+            aq_st.write_at(6usize, near_xa); aq_st.write_at(7usize, near_ya); aq_st.write_at(8usize, near_za)
+            aq_st.write_at(9usize, near_min_y)
+        }
+
+        if xz_x != wx or xz_ya != ya or xz_z != wz {
+            let vwx = i32x4.splat(wx)
+            let vwz = i32x4.splat(wz)
+            let dx0 = i32x4.load(near_x) - vwx
+            let dz0 = i32x4.load(near_z) - vwz
+            (dx0 * dx0 + dz0 * dz0).store(near_xz2)
+            let dx1 = i32x4.load(near_x.add(4usize)) - vwx
+            let dz1 = i32x4.load(near_z.add(4usize)) - vwz
+            (dx1 * dx1 + dz1 * dz1).store(near_xz2.add(4usize))
+            let dx2 = i32x4.load(near_x.add(8usize)) - vwx
+            let dz2 = i32x4.load(near_z.add(8usize)) - vwz
+            (dx2 * dx2 + dz2 * dz2).store(near_xz2.add(8usize))
+            aq_st.write_at(10usize, wx); aq_st.write_at(11usize, ya); aq_st.write_at(12usize, wz)
+        }
+
+        var d_all = [0; 12]
+        let packed12 = aquifer_nearest12(near_y, near_xz2, by, d_all.as_mut_ptr())
+        let k1 = i32.wrap(u32.wrap(packed12))
+        let k2 = i32.wrap(u32.wrap(packed12 >> 32u64))
+        let d1 = k1 >> 4
+        let d2 = k2 >> 4
+        var i1 = 15 - (k1 & 15)
+        if i1 > 11 { i1 = 11 }
+        let raw1 = near_raw.read_at(usize.wrap(i1))
+        if raw1 == 0u64 {
+            out_res.write_at(0usize, i32.wrap(near_index.read_at(usize.wrap(i1))))
+            out_res.write_at(1usize, i1)
+            aq_st.write_at(13usize, (st13 & 1) | 2)
+            return 1
+        }
+        let st1_lvl = i32.wrap(u32.wrap(raw1))
+        let st1_st = u32.wrap((raw1 >> 32u64) & 0x7FFFFFFFu64)
+        let fluid = if by < st1_lvl { st1_st } else { 0u32 }
+        let diff12 = d2 - d1
+        let recip_p = AQ_RECIP_2DY.as_ptr()
+        let sim_p = AQ_SIM_LUT.as_ptr()
+
+        if diff12 >= 45 {
+            var s_safe = by - y_band_lo
+            if s_safe > 0 {
+                let y_i1 = near_y.read_at(usize.wrap(i1))
+                if y_i1 > near_min_y {
+                    let base_d1 = d1 + 45
+                    for k in 0..12usize {
+                        let nyk = near_y.read_at(k)
+                        if nyk < y_i1 {
+                            let dy = y_i1 - nyk
+                            let gap = d_all[k] - base_d1
+                            let d2_step = dy << 1
+                            if gap < d2_step { s_safe = 0; break }
+                            if gap < s_safe * d2_step { s_safe = (gap * recip_p.read_at(usize.wrap(dy))) >> 16 }
+                        }
+                    }
+                }
+                if s_safe > 0 {
+                    aq_st.write_at(0usize, wx); aq_st.write_at(1usize, wz)
+                    aq_st.write_at(2usize, by - s_safe); aq_st.write_at(3usize, by)
+                    aq_st.write_at(4usize, st1_lvl); aq_st.write_at(5usize, i32.wrap(st1_st))
+                }
+            }
+            out_res.write_at(0usize, i32.wrap(fluid))
+            out_res.write_at(1usize, 0)
+            aq_st.write_at(13usize, 0)
+            return 0
+        }
+
+        var i2 = 15 - (k2 & 15)
+        if i2 > 11 { i2 = 11 }
+        if diff12 >= 25 {
+            if fluid == 0u32 {
+                let y_floor = if y_band_lo > st1_lvl { y_band_lo } else { st1_lvl }
+                var s_safe = by - y_floor
+                if s_safe > 0 {
+                    let y_i1 = near_y.read_at(usize.wrap(i1))
+                    if y_i1 > near_min_y {
+                        let base_d1 = d1 + 25
+                        for k in 0..12usize {
+                            let nyk = near_y.read_at(k)
+                            if nyk < y_i1 {
+                                let dy = y_i1 - nyk
+                                let gap = d_all[k] - base_d1
+                                let d2_step = dy << 1
+                                if gap < d2_step { s_safe = 0; break }
+                                if gap < s_safe * d2_step { s_safe = (gap * recip_p.read_at(usize.wrap(dy))) >> 16 }
+                            }
+                        }
+                    }
+                    if s_safe > 0 {
+                        aq_st.write_at(0usize, wx); aq_st.write_at(1usize, wz)
+                        aq_st.write_at(2usize, by - s_safe); aq_st.write_at(3usize, by)
+                        aq_st.write_at(4usize, i32.MIN); aq_st.write_at(5usize, 0)
+                    }
+                }
+                out_res.write_at(0usize, 0)
+                out_res.write_at(1usize, 0)
+                aq_st.write_at(13usize, 0)
+                return 0
+            }
+            let raw2 = near_raw.read_at(usize.wrap(i2))
+            if raw2 == 0u64 {
+                out_res.write_at(0usize, i32.wrap(near_index.read_at(usize.wrap(i2))))
+                out_res.write_at(1usize, i2)
+                aq_st.write_at(13usize, (st13 & 1) | 2)
+                return 1
+            }
+            if raw1 == raw2 {
+                let st1_water = st1_st == default_fluid and (fl_flags & 1) != 0
+                let y_floor = if st1_water and y_band_lo < lava_guard + 1 { lava_guard + 1 } else { y_band_lo }
+                var s_safe = by - y_floor
+                if s_safe > 0 {
+                    let y_i1 = near_y.read_at(usize.wrap(i1))
+                    let y_i2 = near_y.read_at(usize.wrap(i2))
+                    let y_hi12 = if y_i1 > y_i2 { y_i1 } else { y_i2 }
+                    let base_d2 = d2 + 45
+                    let skip_mask = (1u32 << u32.wrap(i1)) | (1u32 << u32.wrap(i2))
+                    for k in 0..12usize {
+                        if ((skip_mask >> u32.wrap(k)) & 1u32) != 0u32 { continue }
+                        let gap = d_all[k] - base_d2
+                        if gap < 0 { s_safe = 0; break }
+                        let nyk = near_y.read_at(k)
+                        if nyk < y_hi12 {
+                            let dy = y_hi12 - nyk
+                            let d2_step = dy << 1
+                            if gap < d2_step { s_safe = 0; break }
+                            if gap < s_safe * d2_step { s_safe = (gap * recip_p.read_at(usize.wrap(dy))) >> 16 }
+                        }
+                    }
+                    if s_safe > 0 {
+                        aq_st.write_at(0usize, wx); aq_st.write_at(1usize, wz)
+                        aq_st.write_at(2usize, by - s_safe); aq_st.write_at(3usize, by)
+                        aq_st.write_at(4usize, st1_lvl); aq_st.write_at(5usize, i32.wrap(st1_st))
+                    }
+                }
+                out_res.write_at(0usize, i32.wrap(fluid))
+                out_res.write_at(1usize, 0)
+                aq_st.write_at(13usize, 0)
+                return 0
+            }
+            out_res.write_at(0usize, i32.wrap(fluid))
+            out_res.write_at(1usize, 1)
+            aq_st.write_at(13usize, 1)
+            return 0
+        }
+
+        let fl_water = fluid == default_fluid and (fl_flags & 1) != 0
+        if fl_water {
+            let gprev = shape_global_at(by - 1, sea_level, lava, default_fluid)
+            let gprev_lava = gprev == lava or (gprev == default_fluid and (fl_flags & 2) != 0)
+            if gprev_lava {
+                out_res.write_at(0usize, i32.wrap(fluid))
+                out_res.write_at(1usize, 1)
+                aq_st.write_at(13usize, 1)
+                return 0
+            }
+        }
+
+        let raw2 = near_raw.read_at(usize.wrap(i2))
+        if raw2 == 0u64 {
+            out_res.write_at(0usize, i32.wrap(near_index.read_at(usize.wrap(i2))))
+            out_res.write_at(1usize, i2)
+            aq_st.write_at(13usize, (st13 & 1) | 2)
+            return 1
+        }
+        let k3 = aquifer_next12(d_all.as_ptr(), k2)
+        let d3 = k3 >> 4
+        let diff23 = d3 - d2
+        let st2_lvl = i32.wrap(u32.wrap(raw2))
+        let st2_st = u32.wrap((raw2 >> 32u64) & 0x7FFFFFFFu64)
+
+        if fluid == 0u32 and diff23 >= 25 and by >= st1_lvl + 5 and by >= st2_lvl + 5 {
+            var y_floor = y_band_lo
+            if st1_lvl + 5 > y_floor { y_floor = st1_lvl + 5 }
+            if st2_lvl + 5 > y_floor { y_floor = st2_lvl + 5 }
+            var s_safe = by - y_floor
+            if s_safe > 0 {
+                let y_i1 = near_y.read_at(usize.wrap(i1))
+                let y_i2 = near_y.read_at(usize.wrap(i2))
+                let y_hi12 = if y_i1 > y_i2 { y_i1 } else { y_i2 }
+                if y_hi12 > near_min_y {
+                    let base_d1 = d1 + 25
+                    let base_d2 = d2 + 25
+                    for k in 0..12usize {
+                        let nyk = near_y.read_at(k)
+                        if nyk >= y_hi12 or i32.wrap(k) == i1 or i32.wrap(k) == i2 { continue }
+                        let dk = d_all[k]
+                        if nyk < y_i1 {
+                            let dy = y_i1 - nyk
+                            let gap1 = dk - base_d1
+                            let d2_step = dy << 1
+                            if gap1 < d2_step { s_safe = 0; break }
+                            if gap1 < s_safe * d2_step { s_safe = (gap1 * recip_p.read_at(usize.wrap(dy))) >> 16 }
+                        }
+                        if nyk < y_i2 {
+                            let dy = y_i2 - nyk
+                            let gap2 = dk - base_d2
+                            let d2_step = dy << 1
+                            if gap2 < d2_step { s_safe = 0; break }
+                            if gap2 < s_safe * d2_step { s_safe = (gap2 * recip_p.read_at(usize.wrap(dy))) >> 16 }
+                        }
+                    }
+                }
+                if s_safe > 0 {
+                    aq_st.write_at(0usize, wx); aq_st.write_at(1usize, wz)
+                    aq_st.write_at(2usize, by - s_safe); aq_st.write_at(3usize, by)
+                    aq_st.write_at(4usize, i32.MIN); aq_st.write_at(5usize, 0)
+                }
+            }
+            out_res.write_at(0usize, 0)
+            out_res.write_at(1usize, 0)
+            aq_st.write_at(13usize, 0)
+            return 0
+        }
+        if raw1 == raw2 and diff23 >= 45 {
+            let st1_water = st1_st == default_fluid and (fl_flags & 1) != 0
+            let y_floor = if st1_water and y_band_lo < lava_guard + 1 { lava_guard + 1 } else { y_band_lo }
+            var s_safe = by - y_floor
+            if s_safe > 0 {
+                let y_i1 = near_y.read_at(usize.wrap(i1))
+                let y_i2 = near_y.read_at(usize.wrap(i2))
+                let y_hi12 = if y_i1 > y_i2 { y_i1 } else { y_i2 }
+                if y_hi12 > near_min_y {
+                    let base_d2 = d2 + 45
+                    let skip_mask = (1u32 << u32.wrap(i1)) | (1u32 << u32.wrap(i2))
+                    for k in 0..12usize {
+                        let nyk = near_y.read_at(k)
+                        if nyk >= y_hi12 or ((skip_mask >> u32.wrap(k)) & 1u32) != 0u32 { continue }
+                        let dy = y_hi12 - nyk
+                        let gap = d_all[k] - base_d2
+                        let d2_step = dy << 1
+                        if gap < d2_step { s_safe = 0; break }
+                        if gap < s_safe * d2_step { s_safe = (gap * recip_p.read_at(usize.wrap(dy))) >> 16 }
+                    }
+                }
+                if s_safe > 0 {
+                    aq_st.write_at(0usize, wx); aq_st.write_at(1usize, wz)
+                    aq_st.write_at(2usize, by - s_safe); aq_st.write_at(3usize, by)
+                    aq_st.write_at(4usize, st1_lvl); aq_st.write_at(5usize, i32.wrap(st1_st))
+                }
+            }
+            out_res.write_at(0usize, i32.wrap(fluid))
+            out_res.write_at(1usize, 0)
+            aq_st.write_at(13usize, 0)
+            return 0
+        }
+
+        let sim12 = sim_p.read_at(usize.wrap(diff12))
+        var barrier_has = false
+        var barrier_val = 0.0
+        if raw1 != raw2 {
+            let (pb, pv) = aq_pressure(
+                mut ctx, lava, default_fluid, fl_flags,
+                barrier_ok, barrier_s, barrier_ncells,
+                wx, by, wz, mut barrier_has, mut barrier_val,
+                st1_lvl, st1_st, st2_lvl, st2_st
+            )
+            if pb {
+                aq_st.write_at(13usize, (st13 & 1) | 2)
+                return 3
+            }
+            if 0.0 + sim12 * pv > 0.0 {
+                out_res.write_at(0usize, -1)
+                out_res.write_at(1usize, 0)
+                aq_st.write_at(13usize, 0)
+                return 0
+            }
+        }
+
+        var i3 = 15 - (k3 & 15)
+        if i3 > 11 { i3 = 11 }
+        let raw3 = near_raw.read_at(usize.wrap(i3))
+        if raw3 == 0u64 {
+            out_res.write_at(0usize, i32.wrap(near_index.read_at(usize.wrap(i3))))
+            out_res.write_at(1usize, i3)
+            aq_st.write_at(13usize, (st13 & 1) | 2)
+            return 1
+        }
+        let st3_lvl = i32.wrap(u32.wrap(raw3))
+        let st3_st = u32.wrap((raw3 >> 32u64) & 0x7FFFFFFFu64)
+        let diff13 = d3 - d1
+
+        if diff13 < 25 and raw1 != raw3 {
+            let (pb, pv) = aq_pressure(
+                mut ctx, lava, default_fluid, fl_flags,
+                barrier_ok, barrier_s, barrier_ncells,
+                wx, by, wz, mut barrier_has, mut barrier_val,
+                st1_lvl, st1_st, st3_lvl, st3_st
+            )
+            if pb {
+                aq_st.write_at(13usize, (st13 & 1) | 2)
+                return 3
+            }
+            if 0.0 + sim12 * sim_p.read_at(usize.wrap(diff13)) * pv > 0.0 {
+                out_res.write_at(0usize, -1)
+                out_res.write_at(1usize, 0)
+                aq_st.write_at(13usize, 0)
+                return 0
+            }
+        }
+        if diff23 < 25 and raw2 != raw3 {
+            let (pb, pv) = aq_pressure(
+                mut ctx, lava, default_fluid, fl_flags,
+                barrier_ok, barrier_s, barrier_ncells,
+                wx, by, wz, mut barrier_has, mut barrier_val,
+                st2_lvl, st2_st, st3_lvl, st3_st
+            )
+            if pb {
+                aq_st.write_at(13usize, (st13 & 1) | 2)
+                return 3
+            }
+            if 0.0 + sim12 * sim_p.read_at(usize.wrap(diff23)) * pv > 0.0 {
+                out_res.write_at(0usize, -1)
+                out_res.write_at(1usize, 0)
+                aq_st.write_at(13usize, 0)
+                return 0
+            }
+        }
+        if fluid == 0u32 {
+            out_res.write_at(0usize, 0)
+            out_res.write_at(1usize, 0)
+            aq_st.write_at(13usize, 0)
+            return 0
+        }
+        let flow12 = raw1 != raw2
+        let flow23 = diff23 < 45 and raw2 != raw3
+        let flow13 = diff13 < 45 and raw1 != raw3
+        var sch = 1
+        if not flow12 and not flow23 and not flow13 {
+            sch = 0
+            if diff13 < 45 {
+                let k4 = aquifer_next12(d_all.as_ptr(), k3)
+                let d4 = k4 >> 4
+                if d4 - d1 < 45 {
+                    var i4 = 15 - (k4 & 15)
+                    if i4 > 11 { i4 = 11 }
+                    let c4 = near_index.read_at(usize.wrap(i4))
+                    let raw4 = cell_status.read_at(c4)
+                    if raw4 == 0u64 {
+                        out_res.write_at(0usize, i32.wrap(c4))
+                        out_res.write_at(1usize, -1)
+                        aq_st.write_at(13usize, (st13 & 1) | 2)
+                        return 1
+                    }
+                    if raw1 != raw4 { sch = 1 }
+                }
+            }
+        }
+        out_res.write_at(0usize, i32.wrap(fluid))
+        out_res.write_at(1usize, sch)
+        aq_st.write_at(13usize, sch)
+        return 0
     }
 }
 
