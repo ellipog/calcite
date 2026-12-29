@@ -74,6 +74,7 @@ import calcite.{PARTICLE_FLAG_FORCE, REGISTRY_ITEM, REGISTRY_PARTICLE_TYPE, REGI
 import calcite.{GlobalCtx, LOG_LEVEL_INFO}
 import calcite.attrs.{command, on, on_dialog, plugin}
 import calcite.kit.{Dialog, DialogAnswer, Event, FakeEntity, Particle, Source, Text, log, to_bytes}
+import calcite.scoreboards.{CollisionRule, NameTagVisibility, ScoreFormat, ScoreSlot, ScoreView, Sidebar, SidebarEntry, SidebarRows, TeamView}
 import std.nbt.{Tag}
 
 @plugin(id: "mirage")
@@ -198,8 +199,116 @@ pub fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError {
     try ctx.log(LOG_LEVEL_INFO, "{at} {answer.fields["nick"]} {answer.fields["bio"]} {answer.flags["pvp"]} {answer.fields["colour"]} {answer.numbers["count"]}")
 }
 
+fn score_limits() ! AbiError {
+    let bad = AbiError { code: -1 }
+    let name = String("01234567890123456789012345678901234567é")
+    assert(name.len() == 40)
+    var names: List<String> = [name.copy()]
+    var scores = LinkedMap<String, i32>()
+    scores.insert(name.copy(), -1)
+    for i in 1..64 {
+        names.push("row{i}")
+        scores.insert("row{i}", i)
+    }
+    var team = TeamView.named("Legal")
+    team.color = some(15)
+    team.members = some(names.copy())
+    _ = try team.spec()
+    names.push("extra")
+    team.members = some(names)
+    if let ok(_) = team.spec() { fail bad }
+    team.members = some(["Steve", "Steve"])
+    if let ok(_) = team.spec() { fail bad }
+    team.members = some(["{name}x"])
+    if let ok(_) = team.spec() { fail bad }
+    team.members = none
+    team.color = some(16)
+    if let ok(_) = team.spec() { fail bad }
+    team.color = some(-2)
+    if let ok(_) = team.spec() { fail bad }
+    team.color = some(-1)
+    team.prefix = some(Tag.Int(1))
+    if let ok(_) = team.spec() { fail bad }
+    var score_view = ScoreView { slot: ScoreSlot.PlayerList, scores: some(scores.copy()) }
+    _ = try score_view.spec()
+    scores.insert("extra", 1)
+    score_view.scores = some(scores)
+    if let ok(_) = score_view.spec() { fail bad }
+    var empty_name = LinkedMap<String, i32>()
+    empty_name.insert("", 1)
+    score_view.scores = some(empty_name)
+    if let ok(_) = score_view.spec() { fail bad }
+    var lines = List<String>()
+    for i in 0..15 { lines.push("line{i}") }
+    _ = try Sidebar.plain("Legal", lines.copy()).spec()
+    lines.push("extra")
+    if let ok(_) = Sidebar.plain("Full", lines).spec() { fail bad }
+    var rows = List<SidebarEntry>()
+    for i in 0..16 { rows.push(SidebarEntry { label: Tag.String("row{i}"), score: i }) }
+    let full = Sidebar { rows: some(SidebarRows.Entries(rows)) }
+    if let ok(_) = full.spec() { fail bad }
+}
+
+fn board_spec(kind: String, label: String) -> List<u8> ! AbiError {
+    if kind == "team" or kind == "team_rules" {
+        var team = TeamView.named(label)
+        team.members = some(["Steve"])
+        if kind == "team_rules" {
+            try score_limits()
+            team.color = some(5)
+            team.prefix = some(Tag.String("["))
+            team.suffix = some(Tag.String("]"))
+            team.name_tag_visibility = some(NameTagVisibility.HideForOtherTeams)
+            team.collision_rule = some(CollisionRule.PushOwnTeam)
+            team.friendly_fire = some(true)
+            team.see_friendly_invisibles = some(true)
+        }
+        return try team.spec()
+    }
+    if kind == "below_name" or kind == "list" {
+        var scores = LinkedMap<String, i32>()
+        scores.insert("Steve", 7)
+        let slot = if kind == "list" { ScoreSlot.PlayerList } else { ScoreSlot.BelowName }
+        let board = ScoreView { slot: slot, title: some(Tag.String(label.copy())), scores: some(scores) }
+        return try board.spec()
+    }
+    if kind == "explicit" {
+        var style = LinkedMap<String, Tag>()
+        style.insert("bold", Tag.Byte(1))
+        let entries: List<SidebarEntry> = [
+            SidebarEntry { label: Tag.String(label.copy()), score: -2, format: some(ScoreFormat.Blank) },
+            SidebarEntry { label: Tag.String(label.copy()), score: -1, format: some(ScoreFormat.Styled(style)) },
+            SidebarEntry { label: Tag.String(label.copy()), score: 0, format: some(ScoreFormat.Fixed(Tag.String("Fixed"))) },
+            SidebarEntry { label: Tag.String(label.copy()), score: 1 },
+        ]
+        let board = Sidebar { title: some(Tag.String(label.copy())), rows: some(SidebarRows.Entries(entries)) }
+        return try board.spec()
+    }
+    return try Sidebar.plain(label, [label.copy()]).spec()
+}
+
 fn hud_for(ctx: RegionCtx, src: Source, kind: String, label: String) -> String ! AbiError {
     let p = src.player() else fail AbiError { code: -1 }
+    if kind == "update_rules" {
+        let patch = TeamView { name_tag_visibility: some(NameTagVisibility.Never), friendly_fire: some(false) }
+        try ctx.virtual_update(object(label), try patch.spec())
+        return String("done")
+    }
+    if kind == "clear_members" {
+        let patch = TeamView { members: some(List<String>()) }
+        try ctx.virtual_update(object(label), try patch.spec())
+        return String("done")
+    }
+    if kind == "clear_scores" {
+        let patch = ScoreView { slot: ScoreSlot.BelowName, scores: some(LinkedMap<String, i32>()) }
+        try ctx.virtual_update(object(label), try patch.spec())
+        return String("done")
+    }
+    if kind == "compact" {
+        let patch = Sidebar { rows: some(SidebarRows.Lines(["One"])) }
+        try ctx.virtual_update(object(label), try patch.spec())
+        return String("done")
+    }
     var m = LinkedMap<String, Tag>()
     if kind == "tab" {
         m.insert(String("label"), Tag.String(label.copy()))
@@ -210,48 +319,12 @@ fn hud_for(ctx: RegionCtx, src: Source, kind: String, label: String) -> String !
     } else if kind == "hidden_players" {
         m.insert(String("mode"), Tag.String(kind.copy()))
         m.insert(String("players"), Tag.List([Tag.String(label.copy())]))
-    } else {
+    } else if kind == "boss" {
         m.insert(String("title"), Tag.String(label.copy()))
-        if kind == "team" or kind == "team_rules" {
-            m.insert(String("mode"), Tag.String(String("team")))
-            m.insert(String("members"), Tag.List([Tag.String(String("Steve"))]))
-            if kind == "team_rules" {
-                m.insert(String("name_tag_visibility"), Tag.String(String("hideForOtherTeams")))
-                m.insert(String("collision_rule"), Tag.String(String("pushOwnTeam")))
-                m.insert(String("friendly_fire"), Tag.Byte(1))
-                m.insert(String("see_friendly_invisibles"), Tag.Byte(1))
-            }
-        } else if kind == "sidebar" {
-            m.insert(String("lines"), Tag.List([Tag.String(label.copy())]))
-        } else if kind == "explicit" {
-            var entries = List<Tag>()
-            for (i, mode) in ["blank", "styled", "fixed", "default"].enumerate() {
-                var entry = LinkedMap<String, Tag>()
-                entry.insert(String("label"), Tag.String(label.copy()))
-                entry.insert(String("score"), Tag.Int(i32.wrap(i) - 2))
-                if mode != "default" {
-                    var format = LinkedMap<String, Tag>()
-                    format.insert(String("mode"), Tag.String(String(mode)))
-                    if mode == "styled" {
-                        var style = LinkedMap<String, Tag>()
-                        style.insert(String("bold"), Tag.Byte(1))
-                        format.insert(String("style"), Tag.Compound(style))
-                    }
-                    if mode == "fixed" { format.insert(String("text"), Tag.String(String("Fixed"))) }
-                    entry.insert(String("number_format"), Tag.Compound(format))
-                }
-                entries.push(Tag.Compound(entry))
-            }
-            m.insert(String("entries"), Tag.List(entries))
-        } else if kind == "below_name" or kind == "list" {
-            m.insert(String("mode"), Tag.String(kind.copy()))
-            var scores = LinkedMap<String, Tag>()
-            scores.insert(String("Steve"), Tag.Int(7))
-            m.insert(String("scores"), Tag.Compound(scores))
-        }
     }
     let k = if kind == "boss" { VIRTUAL_KIND_BOSS_BAR } else if kind == "tab" or kind == "header_footer" or kind == "hidden_players" { VIRTUAL_KIND_TAB_LIST } else { VIRTUAL_KIND_SCOREBOARD }
-    let o = try ctx.virtual_create(k, spec_of(m))
+    let spec = if k == VIRTUAL_KIND_SCOREBOARD { try board_spec(kind, label) } else { spec_of(m) }
+    let o = try ctx.virtual_create(k, spec)
     try ctx.virtual_show(o, p)
     return "made {o.raw}"
 }
@@ -1641,6 +1714,9 @@ fn hud_slots(rig: mut Rig, steve: usize, alex: usize) {
     let reset = ClientboundResetScore.id(State.Play)
     let score = ClientboundSetScore.id(State.Play)
     check(ids.filter(|id| id == reset or id == score) == [reset, score, score, score], "world score reset erased virtual scores")
+    let clear_at = mark(rig, steve)
+    done(mut rig, steve, "mirage:vhud clear_scores {high}")
+    check(ids_since(rig, steve, clear_at).filter(|id| id == reset or id == score) == [reset], "clearing the high objective should reset only its score")
     s = mark(rig, steve)
     a = mark(rig, alex)
     rig.console(String("scoreboard objectives setdisplay below_name later"))
@@ -1697,10 +1773,17 @@ fn extended_hud(rig: mut Rig, steve: usize, alex: usize) {
     check(player_listed(rig, alex, a, who).is_empty(), "the tab hide reached Alex")
     check(not ids_since(rig, steve, s).contains(ClientboundPlayerInfoRemove.id(State.Play)), "tab hide removed Alex's profile")
 
+    rig.console("team add basehud")
+    rig.console("team join basehud Steve")
+    rig.settle()
     let before = mark(rig, steve)
+    let other = mark(rig, alex)
     let lower = made(mut rig, steve, "mirage:vhud sidebar Lower")
     let upper = made(mut rig, steve, "mirage:vhud explicit Upper")
-    _ = made(mut rig, steve, "mirage:vhud team_rules Rules")
+    let overlay = made(mut rig, steve, "mirage:vhud team_rules Rules")
+    done(mut rig, steve, "mirage:vhud update_rules {overlay}")
+    done(mut rig, steve, "mirage:vhud clear_members {overlay}")
+    var restored = List<(i8, bool)>()
     var values = List<(i32, i32)>()
     var flags = List<(i32, i32, i8)>()
     let packets = rig.clients[steve].play_bytes.copy()!
@@ -1712,11 +1795,23 @@ fn extended_hud(rig: mut Rig, steve: usize, alex: usize) {
             values.push((score.value, if let f = score.format { f.kind } else { -1 }))
         } else if id == ClientboundSetPlayerTeam.id(State.Play) {
             let team = ClientboundSetPlayerTeam.read(mut r)!
-            if let p = team.body.params { flags.push((p.name_tags, p.collision, p.options)) }
+            if let p = team.body.params {
+                flags.push((p.name_tags, p.collision, p.options))
+                check(p.color == some(5), "a partial update lost the team color")
+            }
+            if team.body.players.contains("Steve") and (team.body.method == 4 or team.name == "basehud") {
+                restored.push((team.body.method, team.name == "basehud"))
+            }
         }
     }
     check(values == [(15, -1), (-2, 0), (-1, 1), (0, 2), (1, -1)], "sidebar values and formats: {values}")
-    check(flags == [(2, 3, 3i8)], "team flags: {flags}")
+    check(flags == [(2, 3, 3i8), (1, 3, 2i8), (1, 3, 2i8)], "partial team updates: {flags}")
+    check(restored == [(4i8, false), (3i8, true)], "clearing the overlay should restore the world team: {restored}")
+    check(not ids_since(rig, alex, other).contains(ClientboundSetPlayerTeam.id(State.Play)), "another viewer saw the virtual team")
+    let compact_at = mark(rig, steve)
+    done(mut rig, steve, "mirage:vhud compact {upper}")
+    let updates = ids_since(rig, steve, compact_at)
+    check(updates.filter(|id| id == ClientboundResetScore.id(State.Play)).len() == 3, "switching to one line should clear three old scores")
     done(mut rig, steve, "mirage:vhide {upper}")
     let displayed = objectives_since(rig, steve, before)
     check(displayed.len() == 3 and displayed[0] == displayed[2] and displayed[0] != displayed[1], "sidebar precedence: {displayed}")
