@@ -435,6 +435,30 @@ pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! 
 
 計画を立てても所持品は変わりません。変更がなければ `transaction()` は `none` を返します。変更があればリクエストを組み立て、同じプレイヤーについて `player_item_transaction` に渡します。変更のあるスロットだけがスナップショットと照合されます。各スナップショットの上限は 262144 バイトです。リクエスト全体にも前述の上限が適用されます。
 
+### 取引の確認 {#checking-a-trade}
+
+現在の計画を `stock` で調べます。条件に合うエメラルドが 5 個、2 個、5 個の 3 スタックなら、`slots` には選択順にスロット番号と個数が並びます。見本が 5 個なら、`exact` に入るのは 1 番目と 3 番目のスロット番号です。`units` は 12 です。
+
+この取引ではエメラルド 7 個とリンゴ 1 個を支払います。`quote` は最大 36 件の支払いを順番に試してから、最大 36 件の報酬が入るか調べます。各組で数量を指定し、0 の項目は飛ばします。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.storage_plan.{Stock, StoragePlan, StorageQuote}
+
+pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiError {
+    let gems = try new_item("emerald", 5)
+    let stock = try plan.stock(ctx, gems)
+    let costs: List<(ItemEdit, u32)> = [(gems, 7u32), (try new_item("apple"), 1u32)]
+    let rewards: List<(ItemEdit, u32)> = [(try new_item("bread"), 4u32), (try new_item("carrot"), 2u32)]
+    return (stock, try plan.quote(ctx, costs, rewards))
+}
+```
+
+`StorageQuote.Missing` は支払い順に不足数を返し、報酬の確認を省きます。`StorageQuote.Overflow` は報酬順に入らない個数を返します。どちらも 0 を残します。`StorageQuote.Fits` には計画済みの変更も含まれ、差し引きで変更がなければ `none` になります。
+
+見積もりは計画を変えず、アイテムや空き枠も確保しません。`build` でリクエストのサイズを確認します。同じプレイヤーに対して送信し、後で `player_item_sequence` を確認してください。スロットの中身が変わった場合や報酬が別の人に紐付いている場合は、取引が失敗することがあります。
+
 ## キットをまとめて渡す {#giving-a-whole-kit}
 
 `player_grant_items(player, sequence, items)` は、プレイヤーに複数のスタックを渡します。全部が入りきらない場合は、何も渡しません。プレイヤーが自分のリージョンで実行したコマンドの中でのみ動作し（それ以外では `denied`）、`world_write` が必要です。

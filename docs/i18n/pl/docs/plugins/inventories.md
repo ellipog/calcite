@@ -435,6 +435,30 @@ pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! 
 
 Sam plan nie zmienia ekwipunku. Gdy nie ma zmian, `transaction()` zwraca `none`. W przeciwnym razie zbuduj żądanie i przekaż je do `player_item_transaction` dla tego samego gracza. Serwer porównuje ze stanem początkowym tylko zmienione sloty. Każda migawka może zajmować do 262144 bajtów. Całe żądanie wciąż podlega powyższemu limitowi.
 
+### Sprawdzanie wymiany {#checking-a-trade}
+
+Użyj `stock` w bieżącym planie. Dla trzech pasujących stosów po 5, 2 i 5 szmaragdów pole `slots` podaje numery slotów i liczby przedmiotów w kolejności wyboru. Jeśli próbka zawiera pięć szmaragdów, `exact` zawiera numery pierwszego i trzeciego slotu. Wartość `units` wynosi 12.
+
+Wymiana kosztuje siedem szmaragdów i jedno jabłko. `quote` sprawdza kolejno do 36 pozycji kosztów, a potem próbuje rozmieścić do 36 nagród. Każda para określa liczbę przedmiotów. Zero pomija pozycję.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.storage_plan.{Stock, StoragePlan, StorageQuote}
+
+pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiError {
+    let gems = try new_item("emerald", 5)
+    let stock = try plan.stock(ctx, gems)
+    let costs: List<(ItemEdit, u32)> = [(gems, 7u32), (try new_item("apple"), 1u32)]
+    let rewards: List<(ItemEdit, u32)> = [(try new_item("bread"), 4u32), (try new_item("carrot"), 2u32)]
+    return (stock, try plan.quote(ctx, costs, rewards))
+}
+```
+
+`StorageQuote.Missing` zwraca braki w kolejności kosztów i pomija nagrody. `StorageQuote.Overflow` zwraca liczby przedmiotów, które się nie zmieściły, w kolejności nagród. Obie listy zachowują zera. `StorageQuote.Fits` uwzględnia wcześniejsze zmiany i zawiera `none`, jeśli plan nie wprowadza zmian netto.
+
+Sprawdzenie nie zmienia planu ani niczego nie rezerwuje. Wywołaj `build`, aby sprawdzić rozmiar żądania. Wyślij je dla tego samego gracza i później sprawdź `player_item_sequence`. Wymiana nadal może się nie udać, jeśli zawartość slotu się zmieniła lub nagroda jest przypisana do innego gracza.
+
 ## Przekazywanie całego zestawu {#giving-a-whole-kit}
 
 Funkcja `player_grant_items(player, sequence, items)` przekazuje graczowi kilka stosów naraz. Jeśli zabraknie miejsca choćby na jeden z nich, gracz nie otrzyma żadnego. Funkcja działa tylko w poleceniu, które gracz wykonuje we własnym regionie (w innych przypadkach zwraca `denied`), i wymaga uprawnienia `world_write`.
