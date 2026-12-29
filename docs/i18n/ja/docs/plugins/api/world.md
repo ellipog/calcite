@@ -739,13 +739,33 @@ int32_t calcite_v1_world_guards_read(uint64_t ctx, uint64_t world, int64_t from,
 
 結果: `bytes`. リトルエンディアン。全体のバイト数 `i64`、続いて `from` からの最大 1 MiB で、形式は `world_guards_set` が受け取るものと同じです。終わりを過ぎると何も続きません。
 
+## chunk_entities_loaded
+
+チャンクが完全に読み込まれ、エンティティの準備ができているかを返します。一時停止中のチャンクや空のチャンクでも準備ができている場合があります。この確認でチャンクをロードしたり、読み込みを開始したりすることはありません。保存されたエンティティを読み込めないチャンクでは、ずっと false のままです。チャンクがロードされたままでもエンティティがいったん消えて読み直されることがあるため、確認と検索は同じ呼び出しの中で行ってください。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 482 | 1.94 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `chunk_x` | `i32` | チャンクの X。 |
+| `chunk_z` | `i32` | チャンクの Z。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
 ## world_look
 
 ロード済みワールドの一部分を読み取ります。この呼び出しとそれ以前の呼び出しがしたことも含みます。`time` には、従っている時計があればその名前の `clock`、その時計のティック数 `time`（時計がなければ 0）、止まっているなら `paused`、進む速さの `rate`、`game_time`、昼夜が動かない場合の `fixed`、空が明るくて眠れない場合の `bright` があります。`weather` には `raining`、`thundering` と、晴れ `clear`、雨 `rain`、雷 `thunder` が続く残りのティック数があります。`rules` にはサーバーのゲームルールがあり、オンとオフのものは byte です。`settings` には `dimension_type`、`seed`、`difficulty`、`hardcore`、`pvp`、`spawning`、`sea_level`、`logical_height`、`scale`、`ambient_light`、`sky_light`、`ceiling`、`flat`、構造物が生成される場合に 1 になる `autosave`、`view_distance`、`simulation_distance`、`structures`、雨が降りうる場合に 1 になる `weather`、`world_open` に渡された `made` と `without`（なければ 0）があります。`spawning` には、自然にスポーンするなら 1 になる `monsters` と `animals`、プレイヤー1人あたりの上限 `limits` と、何ティックごとに増えるかの `every` があり、`monster`、`creature`、`ambient`、`axolotls`、`underground_water_creature`、`water_creature`、`water_ambient` の順に並びます。`ticks` には、サーバーのティックの速さ `rate`、`frozen` か `sprinting` か、残りの `steps` と `sprint`、最近のティックにかかった時間 `times` とその平均 `average`（ナノ秒）があります。`raids` には `raids` があり、それぞれ番号 `raid`、`started`、`ongoing`、`victory`、`loss`、`stopped` のどれかの `status`、`ticks`、`omen`、`waves` のうち出てきた数 `spawned`、`pos`、`heroes` の UUID、`raiders` のハンドル、その体力の合計 `health` を持ちます。`battle` には、ドラゴン戦のあるワールドなら、`killed`、`previously_killed`、`dragon` の UUID、出口のポータルの場所 `portal`、復活の段階 `stage`（0 から 4）、まだ出ていない `gateways` の数、復活させる `crystals` の UUID があります。どちらにもプレイヤーの画面に出るボスバー `bar` があり、その `title`、番号の `color` と `style`、`flags`（空を暗くする 1、音楽の 2、霧の 4 の合計）、`visible`、`progress`、見ている `players` の UUID を持ちます。`border` には `buffer` を超えた 1 ブロックごとの `damage`、`warning_distance`、ティック単位の `warning_time` があります。`spawn` には `pos`、`yaw`、`pitch` があり、ワールドに設定されていなければ、生成器が置く Y である `height` だけがあります。`spawn` の `first` は、プレイヤーが最初に来るワールドかどうかです。`generator` には、データパックのディメンションと同じ形でワールドの `type` と `generator` を持つ `stem`、`seed`、`structures`、サーバー自身が作るワールドなら 1 の `server` が入ります。`chunks` にはロード済みのチャンク `loaded` と、ロードしたままにするチャンク `forced` が `x & 0xFFFFFFFF | z << 32` の形で入ります。ほかの部分には `bad_argument` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 585 | 1.900 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 1585 | 1.900 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -764,7 +784,7 @@ int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 586 | 1.900 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 1586 | 1.900 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
@@ -783,7 +803,7 @@ int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 587 | 1.900 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 1587 | 1.900 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint32_t is_placed, uint8_t* out_ptr, size_t out_cap);
@@ -804,7 +824,7 @@ int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 588 | 1.900 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 1588 | 1.900 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -825,7 +845,7 @@ int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 589 | 1.900 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 1589 | 1.900 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
@@ -846,7 +866,7 @@ int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, in
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 591 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+| 1591 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
@@ -865,7 +885,7 @@ int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 592 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+| 1592 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
@@ -884,7 +904,7 @@ int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 593 | 1.900 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+| 1593 | 1.900 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_terrain_next(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -898,7 +918,7 @@ int32_t calcite_v1_terrain_next(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 594 | 1.900 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+| 1594 | 1.900 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
@@ -919,7 +939,7 @@ int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 595 | 1.900 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 1595 | 1.900 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_loot_look(uint64_t ctx, uint64_t world, const uint8_t* roll_ptr, size_t roll_len, uint8_t* out_ptr, size_t out_cap);
@@ -938,7 +958,7 @@ int32_t calcite_v1_loot_look(uint64_t ctx, uint64_t world, const uint8_t* roll_p
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 596 | 1.900 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 1596 | 1.900 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_template_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -956,7 +976,7 @@ int32_t calcite_v1_template_read(uint64_t ctx, const uint8_t* name_ptr, size_t n
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 597 | 1.900 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 1597 | 1.900 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_template_look(uint64_t ctx, uint64_t world, const uint8_t* template_ptr, size_t template_len, uint8_t* out_ptr, size_t out_cap);
@@ -975,7 +995,7 @@ int32_t calcite_v1_template_look(uint64_t ctx, uint64_t world, const uint8_t* te
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 598 | 1.900 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 1598 | 1.900 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -994,7 +1014,7 @@ int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, const uint8_t* part_ptr, 
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 599 | 1.900 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 1599 | 1.900 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_len, uint8_t* out_ptr, size_t out_cap);
@@ -1012,7 +1032,7 @@ int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_l
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 624 | 1.900 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 1624 | 1.900 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -1034,7 +1054,7 @@ int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* p
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 625 | 1.900 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 1625 | 1.900 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
@@ -1054,7 +1074,7 @@ int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t ki
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 626 | 1.900 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 1626 | 1.900 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t* out);
@@ -1073,7 +1093,7 @@ int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chun
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 665 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+| 1665 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_move_out(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len);
@@ -1092,7 +1112,7 @@ int32_t calcite_v1_world_move_out(uint64_t ctx, const uint8_t* name_ptr, size_t 
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 682 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+| 1682 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -1110,7 +1130,7 @@ int32_t calcite_v1_world_remove(uint64_t ctx, const uint8_t* name_ptr, size_t na
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 683 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+| 1683 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_clone(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);

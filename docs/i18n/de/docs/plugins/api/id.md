@@ -119,13 +119,32 @@ int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_pt
 
 Ergebnis: [`layout:GameEventInfo`](types.md#gameeventinfo). Reichweite und Frequenz des Ereignisses.
 
+## synced_entry_name
+
+Schlägt einen Namen in einer synchronisierten Datenpaket-Registry nach. Ein fehlender oder leerer Namensraum steht für `minecraft`. Liefert `wrong_phase` beim Laden des Plugins oder vor dem Binden der Registrys, `bad_argument` bei einer ungültigen oder zu langen ID und `not_found` bei einem unbekannten Eintrag oder einer Registry außerhalb dieser Gruppe.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 492 | 1.106 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `registry` | `str` | Die synchronisierte Registry, etwa `minecraft:cat_variant`. |
+| `name` | `str` | Der gesuchte Eintrag, etwa `black`. |
+
+Ergebnis: `str`. Die vollständige ID, etwa `minecraft:black`.
+
 ## registry_names
 
 Die IDs in einer Registry, auch die von Datenpaketen und Plugins, oder die ihrer Tags, wie die Datenpakete sie jetzt definieren. `not_found`, wenn der Server diese Registry nicht hat. Für Rezepte gibt es `recipe_names`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 524 | 1.900 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+| 1524 | 1.900 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
@@ -144,7 +163,7 @@ Die Einträge eines Tags, wie die Datenpakete ihn jetzt definieren. `not_found`,
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 539 | 1.900 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+| 1539 | 1.900 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
@@ -163,7 +182,7 @@ Ein Eintrag einer Registry, die Datenpakete definieren, etwa eine Verzauberung, 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 549 | 1.900 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+| 1549 | 1.900 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -182,7 +201,7 @@ Alle Blöcke mit ihren Zuständen und deren Eigenschaften, zum einmaligen Lesen.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 580 | 1.900 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+| 1580 | 1.900 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -196,7 +215,7 @@ Die Eigenschaften jedes Blockzustands, unabhängig vom Ort, zum einmaligen Lesen
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 581 | 1.900 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+| 1581 | 1.900 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -210,7 +229,7 @@ Was für alle Entitäten eines Typs gilt, egal ob er aus Vanilla oder von einem 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 664 | 1.900 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+| 1664 | 1.900 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_entity_type_flags(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, uint32_t* out);

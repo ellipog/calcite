@@ -473,13 +473,32 @@ int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint
 
 成功時は 0 を返します。
 
+## entity_nbt_remove
+
+変更の適用時に最上位の NBT フィールドを 1 つ削除します。存在しない場合は何もしません。プレイヤーと `id`、`UUID`、`Pos` には `denied` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.98 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | このリージョンのエンティティ。 |
+| `name` | `str` | 1 から 65535 バイトのフィールド名。文字どおりに扱います。 |
+
+成功時は 0 を返します。
+
 ## entity_body
 
 エンティティの今の状態のうち、保存データにないものを NBT compound で返します。プレイヤーも対象です。`number` はパケットに入る ID、`box` は当たり判定の箱を表す 6 つの小数、`eyes` は目の高さ、`pose` は姿勢、`vehicle` と `passengers` は UUID です。`flags` は `water`、`lava`、`rain`、`snow`、`bubbles`、`gliding`、`swimming`、`sneaking`、`sprinting`、`glowing`、`invisible`、`climbing`、`blocking` のうち当てはまるものの一覧、`ticks` は生きている時間です。あるときは `target`、`killer`、使っているアイテムの `hand` と `using`、`last_damage` も入ります。すべてのキーはエンティティのガイドにあります。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 550 | 1.900 | net, server | なし | `core` | プロトコルバージョンに非依存 |
+| 1550 | 1.900 | net, server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -497,7 +516,7 @@ int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, 
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 551 | 1.900 | net, server | なし | `core` | プロトコルバージョンに非依存 |
+| 1551 | 1.900 | net, server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
@@ -516,7 +535,7 @@ int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 552 | 1.900 | net, server | なし | `core` | プロトコルバージョンに非依存 |
+| 1552 | 1.900 | net, server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -534,7 +553,7 @@ int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 553 | 1.900 | net, server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 1553 | 1.900 | net, server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
@@ -554,7 +573,7 @@ int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 554 | 1.900 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 1554 | 1.900 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);

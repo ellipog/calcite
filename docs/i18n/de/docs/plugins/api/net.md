@@ -654,7 +654,7 @@ Gibt bei Erfolg 0 zurück.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 504 | 1.900 | global, server, live | `modded_clients` | `core` | versionsunabhängig |
+| 1504 | 1.900 | global, server, live | `modded_clients` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -672,7 +672,7 @@ Gibt einen Kanal frei, den das Plugin mit `channel_open` geöffnet hat. Clients 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 505 | 1.900 | global, server, live | `modded_clients` | `core` | versionsunabhängig |
+| 1505 | 1.900 | global, server, live | `modded_clients` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -690,7 +690,7 @@ Sendet einem Spieler nach dem Aufruf eigene Nutzdaten auf einem vom Plugin mit `
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 506 | 1.900 | region, global, server, live | `modded_clients` | `core` | versionsunabhängig |
+| 1506 | 1.900 | region, global, server, live | `modded_clients` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -710,7 +710,7 @@ Gibt zu Beginn des nächsten Ticks eine Verbindung frei, die dieses Plugin seit 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 642 | 1.900 | region, global, net, server, live | `world_write` | `core` | versionsunabhängig |
+| 1642 | 1.900 | region, global, net, server, live | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
@@ -728,7 +728,7 @@ Tut etwas mit einer Verbindung in der Konfigurations- oder Spielphase, zu Beginn
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 643 | 1.900 | region, global, net, server, live | `world_write` | `core` | versionsunabhängig |
+| 1643 | 1.900 | region, global, net, server, live | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
@@ -748,7 +748,7 @@ Liefert die Mods, die der Client an `connection` nach eigener Angabe hat, als un
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 644 | 1.900 | net, region, global, server, live | keine | `core` | versionsunabhängig |
+| 1644 | 1.900 | net, region, global, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -766,7 +766,7 @@ Ergebnis: `bytes`. Eine unbenannte binäre NBT-Liste von Compounds.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 663 | 1.900 | global, server, live | `modded_clients` | `core` | versionsunabhängig |
+| 1663 | 1.900 | global, server, live | `modded_clients` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);

@@ -69,6 +69,25 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` przyjmuje wartości od -32768 do 32767. Po 6000 tickach przedmiot znika. `FROZEN_AGE` zatrzymuje starzenie. `pickup_delay` przyjmuje od 0 do 32767 ticków. Niektóre moby też sprawdzają ten czas oczekiwania. `NEVER_PICKUP` zatrzymuje odliczanie. Obie wartości specjalne uniemożliwiają łączenie stosów. Ustaw odpowiednie pole na 0, aby od nowa liczyć czas życia lub zakończyć oczekiwanie. Instancja live może natychmiast zmienić te czasy za pomocą `live_set_age` i `live_set_pickup_delay`.
 
+## Plotki osadników {#villager-gossip}
+
+Odczytaj dane osadnika lub osadnika zombie w regionie albo z `whole_world`. W instancji na żywo użyj `VillagerGossip.live(ctx, entity)`. Oba wywołania odczytują cały złożony znacznik NBT bytu jeden raz. Zachowaj wynik, aby sprawdzić kilka UUID.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Uuid}
+import calcite.gossip.{VillagerGossip}
+
+pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiError {
+    let saved = (try VillagerGossip.read(ctx, villager)) else return 0
+    let points = saved.by_target.get(subject) else return 0
+    return points.weighted()
+}
+```
+
+`VillagerGossip.from_nbt(tag)` przyjmuje wcześniej odczytany znacznik złożony. Brak pola `Gossips` daje `none`. Pusta lista daje pustą mapę `by_target`. Błędne wpisy dają `bad_layout`. Rodzaje plotek, których twoje SDK nie zna, są pomijane. Powyżej 1 MiB funkcje odczytu zwracają `budget_exceeded`.
+
+Każda wartość `Reputation` zawiera surowe punkty. `weighted()` przypisuje wagę −5 polu `major_negative`, −1 polu `minor_negative`, 1 polu `minor_positive`, 5 polu `major_positive` i 1 polu `trading`. Wynik ma typ `i64`. Ceny zależą też od oferty i innych efektów.
+
 ## Wywołania {#calls}
 
 Każda funkcja, która przyjmuje uchwyt bytu, może też zwrócić `stale_handle`, jeśli byt już nie istnieje, lub `bad_handle`, jeśli uchwyt nie wskazuje na byt. Funkcje wprowadzające zmiany wymagają uprawnienia `world_write`. Przywołany byt możesz modyfikować jeszcze w tym samym wywołaniu wtyczki.
@@ -92,6 +111,7 @@ Każda funkcja, która przyjmuje uchwyt bytu, może też zwrócić `stale_handle
 | `entity_remove_effect(entity, effect)` | Usuwa efekt statusu z bytu. | `bad_argument`, jeśli wskazany wpis nie jest efektem statusu. `out_of_region`. |
 | `entity_nbt_read(entity)` | Zwraca dane NBT bytu w takiej postaci, jaką pokazuje `/data get entity`. | `out_of_region`. `budget_exceeded` po przekroczeniu 1 MiB. |
 | `entity_nbt_merge(entity, nbt)` | Scala podane dane NBT z danymi bytu, tak jak `/data merge entity`. | `denied` w przypadku gracza. `bad_layout`, jeśli bajty nie tworzą pojedynczego tagu NBT, `bad_argument`, jeśli nie jest to tag złożony. `out_of_region`. `budget_exceeded` po przekroczeniu 1 MiB. |
+| `entity_nbt_remove(entity, name)` | Usuwa jedno pole w chwili wprowadzenia zmiany. Na przykład `CustomName` usuwa nazwę. Kropki są częścią nazwy. Brak pola niczego nie zmienia. Przy kolejnym zapisie byt może przywrócić wartość domyślną. Usunięcie `Item` z upuszczonego przedmiotu powoduje jego zniknięcie. | `denied` dla gracza oraz dla `id`, `UUID` lub `Pos`. `bad_argument` dla pustej nazwy lub nazwy dłuższej niż 65535 bajtów. `out_of_region`. |
 
 Próba zmiany bytu zwraca również `wrong_phase`, jeśli w danym wywołaniu nie wolno modyfikować bytów, np. podczas sprawdzania uprawnień. W wywołaniu `"mob_ai"` spośród istniejących już bytów można zmieniać tylko moba, który właśnie wykonuje akcję (zob. [Sztuczna inteligencja mobów](providers.md#mob-ai)).
 

@@ -69,6 +69,25 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` admite valores de -32768 a 32767. A los 6000 ticks el objeto desaparece. `FROZEN_AGE` detiene el envejecimiento. `pickup_delay` admite de 0 a 32767 ticks. Algunos mobs también comprueban esta espera. `NEVER_PICKUP` impide que la espera termine. Cualquiera de los dos valores especiales impide combinar las pilas. Pon el campo correspondiente a 0 para reiniciar la vida del objeto o terminar la espera. Una instancia en vivo puede cambiar los tiempos al instante con `live_set_age` y `live_set_pickup_delay`.
 
+## Rumores de los aldeanos {#villager-gossip}
+
+Lee los datos de un aldeano o un aldeano zombi en una región o con `whole_world`. Una instancia en vivo puede usar `VillagerGossip.live(ctx, entity)`. Ambas llamadas leen una vez el compuesto NBT completo de la entidad. Guarda el resultado para consultar varios UUID.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Uuid}
+import calcite.gossip.{VillagerGossip}
+
+pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiError {
+    let saved = (try VillagerGossip.read(ctx, villager)) else return 0
+    let points = saved.by_target.get(subject) else return 0
+    return points.weighted()
+}
+```
+
+`VillagerGossip.from_nbt(tag)` acepta un compuesto guardado que ya hayas leído. Si falta el campo `Gossips`, devuelve `none`. Una lista vacía da un mapa `by_target` vacío. Los registros mal formados dan `bad_layout`. Se omiten los tipos de rumor que tu SDK no conoce. Si se supera 1 MiB, las funciones de lectura devuelven `budget_exceeded`.
+
+Cada `Reputation` guarda los puntos originales. `weighted()` multiplica `major_negative` por −5, `minor_negative` por −1, `minor_positive` por 1, `major_positive` por 5 y `trading` por 1. Devuelve la puntuación como `i64`. Los precios también dependen de la oferta y de otros efectos.
+
 ## Llamadas {#calls}
 
 Todas las llamadas que reciben una entidad también pueden fallar con `stale_handle` para una que ya no existe y con `bad_handle` para un handle que no es de una entidad. Las llamadas que cambian algo requieren `world_write`, y una entidad que genera una llamada se puede cambiar más adelante en esa misma llamada.
@@ -92,6 +111,7 @@ Todas las llamadas que reciben una entidad también pueden fallar con `stale_han
 | `entity_remove_effect(entity, effect)` | Quita un efecto. | `bad_argument` para algo que no es un efecto. `out_of_region`. |
 | `entity_nbt_read(entity)` | El NBT de la entidad, tal como lo muestra `/data get entity`. | `out_of_region`. `budget_exceeded` por encima de 1 MiB. |
 | `entity_nbt_merge(entity, nbt)` | Combina NBT con el de la entidad, como hace `/data merge entity`. | `denied` para un jugador. `bad_layout` para bytes que no son una única etiqueta NBT, `bad_argument` para una que no es un compuesto. `out_of_region`. `budget_exceeded` por encima de 1 MiB. |
+| `entity_nbt_remove(entity, name)` | Elimina un campo al aplicar el cambio. Por ejemplo, `CustomName` quita el nombre. Los puntos forman parte del nombre. Si falta el campo, no hace nada. La entidad puede guardar un valor predeterminado la próxima vez. Si eliminas `Item` de un objeto tirado, el objeto desaparece. | `denied` para un jugador o para `id`, `UUID` o `Pos`. `bad_argument` si el nombre está vacío o supera los 65535 bytes. `out_of_region`. |
 
 Los cambios también devuelven `wrong_phase` donde una llamada no puede cambiar entidades, como en una comprobación de permisos. En una llamada `"mob_ai"`, los que se hacen a una entidad que ya está ahí solo funcionan con el mob que actúa ([IA de mobs](providers.md#mob-ai)).
 

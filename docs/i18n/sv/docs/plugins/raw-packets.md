@@ -80,6 +80,8 @@ Ett nätanrop körs för varje paket som dess klient skickar. Det körs på plug
 | --- | --- | --- |
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
 | `channel_register`, `channel_open`, `channel_close`, `player_send_payload`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
+| `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
+| `player_reconfigure` | `player_admin`, `modded_clients` | `modded_clients` |
 
 `connection_player` kräver ingen behörighet. [Referensen](api/net.md) anger behörigheten för varje anslutnings- och ramanrop som en protokollöversättare använder.
 
@@ -237,7 +239,11 @@ Ett nätanrop kan inte röra världen. För att agera på en payload i spelet h�
 
 ## Konfigurationsuppgifter {#configuration-tasks}
 
-`config_task_register(name)` registrerar en uppgift vid laddningen. Varje anslutning ställer pluginuppgifterna i kö när den går in i konfigurationen, kör dem i den ordning de registrerades när serverns register har synkats med klienten, och slutför inte konfigurationen förrän var och en är slutförd.
+`config_task_register(name)` registrerar en uppgift vid laddningen. Vid inloggning kör anslutningen alla uppgifter i registreringsordning efter registersynkroniseringen och väntar tills var och en är klar.
+
+För att upprepa en uppgift för en spelare som redan är i spelet anropar du `player_reconfigure(player, task)` från spelarens region eller serverns omfång med både `player_admin` och `modded_clients`. Välj en uppgift som din plugin registrerade. Ett lyckat anrop köar begäran, och uppgiftens eget anrop visar att den genomfördes. En upptagen spelare ger `conflict`: en som sover, har en meny öppen, har föremål på markören eller i tillverkningsrutorna, eller nyss har anslutit eller teleporterats. Fråga igen lite senare. En klient som en plugin översätter eller som kom via en gateway ger `unsupported`, och det gör även alla begäranden medan servern spelar in eller spelar upp. Tickbarriären kan fortfarande släppa en begäran om spelaren blev upptagen i samma tick, en annan plugin frågade först eller servern stoppas, startas om eller byter register.
+
+Spelaren är kvar i världen och andra kan ansluta. När klienten har bekräftat bytet och synkroniserat registren körs bara den valda uppgiften. Använd `connection_state_write` och `connection_state_read` för att minnas en tidigare körning. Svara med `config_task_finish` i uppgiftens återanrop. Ett godkännande inleder den sista handskakningen med klienten. Spelaren kopplas från vid avslag, fel, om ägarens plugin inaktiveras eller byts ut eller om hela utbytet tar längre än 30 sekunder. De vanliga tidsgränserna för klientens bekräftelser gäller fortfarande. Under tiden kan spelaren inte göra något men fortfarande ta skada, så välj ett säkert ögonblick.
 
 En uppgift startar som ett `CALL_KIND_CONFIG_TASK`-anrop i nätomfånget, vars mål är uppgiftens handtag och vars indata är kanalerna som klienten har annonserat hittills, sammanfogade med NUL-bytes. Uppgiften kan slutföras i det anropet, eller vänta på klienten: medan den väntar kommer varje payload som klienten skickar på en av pluginens kanaler till uppgiften som ytterligare ett anrop, vars indata är kanalnamnet som en protokollsträng (dess längd som en VarInt, sedan UTF-8), sedan payloaden.
 

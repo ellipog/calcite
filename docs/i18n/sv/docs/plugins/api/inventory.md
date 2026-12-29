@@ -337,13 +337,49 @@ int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_
 
 Returnerar 0 vid framgång.
 
+## item_crafting_remainder
+
+Returnerar det föremål som normalt blir kvar i tillverkningsrutan när en enhet av ingrediensen förbrukas. Ett blir kvar, med sina standardkomponenter. `not_found` om inget blir kvar eller om föremålet som blir kvar inte är tillgängligt. `bad_handle` om posten är ogiltig, föremålet har tagits ur bruk eller posten hör till ett annat register. `wrong_phase` under inläsningen eller innan föremålsregistren är klara.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 480 | 1.90 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | Ingrediensens post i föremålsregistret. |
+
+Resultat: [`handle:registry_entry`](README.md#handles). Registerposten för föremålet som blir kvar.
+
+## item_potion
+
+Läser en stapels brygdinnehåll, grundeffekterna före användning och färgen som visas. Inga effekter tillämpas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 489 | 1.104 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `stack` | `bytes` | Stapeln som NBT. |
+
+Resultat: `bytes`. En sammansatt NBT-tagg med sparade `contents`, listan `base_effects` och 32-bitarsheltalet `color`. Varje effekt har ett `id`. Saknas `duration`, i tickar och med -1 för utan slut, eller `amplifier` är värdet 0. Saknas `ambient` är den false, `show_particles` är true och `show_icon` är samma som `show_particles`. `amplifier` är en byte som läses utan tecken, från 0 till 255. Tom byteföljd om komponenten saknas eller stapeln är tom.
+
 ## item_parse
 
 Läser ett föremål skrivet som i ett kommando, till exempel `minecraft:stick[max_stack_size=5]`. Det som kommer efter läses inte.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 516 | 1.900 | region, global, server, live | ingen | `core` | versionstålig |
+| 1516 | 1.900 | region, global, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_item_parse(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
@@ -361,7 +397,7 @@ Menyn en spelare har öppen, med det som det här anropet har ändrat i den. Spe
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 525 | 1.900 | server | ingen | `core` | versionstålig |
+| 1525 | 1.900 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -379,7 +415,7 @@ Inventariet för allt som har ett. Det som läggs i det gäller när anropet är
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 526 | 1.900 | server | ingen | `core` | versionstålig |
+| 1526 | 1.900 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_inventory_find(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out);
@@ -397,7 +433,7 @@ Alla platser i ett inventarie på en gång.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 527 | 1.900 | server | ingen | `core` | versionstålig |
+| 1527 | 1.900 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_inventory_read(uint64_t ctx, uint64_t inventory, uint8_t* out_ptr, size_t out_cap);
@@ -415,7 +451,7 @@ Resultat: `bytes`. En NBT-lista med en föremålsstapel för varje plats, och en
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 528 | 1.900 | server | `world_write` | `core` | versionstålig |
+| 1528 | 1.900 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_ptr, size_t menu_len, const uint8_t* title_ptr, size_t title_len, const uint8_t* over_ptr, size_t over_len, const uint8_t* items_ptr, size_t items_len, int64_t* out);
@@ -437,7 +473,7 @@ Stänger menyn en spelare har öppen när anropet är klart. Är ingen öppen st
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 529 | 1.900 | server | `world_write` | `core` | versionstålig |
+| 1529 | 1.900 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_menu_close(uint64_t ctx, uint64_t player);
@@ -455,7 +491,7 @@ Returnerar 0 vid framgång.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 530 | 1.900 | server | `world_write` | `core` | versionstålig |
+| 1530 | 1.900 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_menu_set_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len);
@@ -474,7 +510,7 @@ Skickar en spelare allt i inventariet och menyn de har öppen igen.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 531 | 1.900 | server | ingen | `core` | versionstålig |
+| 1531 | 1.900 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_menu_refresh(uint64_t ctx, uint64_t player);
@@ -492,7 +528,7 @@ Ett av talen en meny visar utöver föremålen, till exempel hur långt pilen i 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 532 | 1.900 | server | ingen | `core` | versionstålig |
+| 1532 | 1.900 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_menu_property(uint64_t ctx, uint64_t player, int32_t property, int32_t* out);
@@ -511,7 +547,7 @@ Resultat: `i32`. Talet, 0 om menyn inte har något där.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 533 | 1.900 | server | `world_write` | `core` | versionstålig |
+| 1533 | 1.900 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_menu_set_property(uint64_t ctx, uint64_t player, int32_t property, int32_t value);
@@ -531,7 +567,7 @@ Säger om en av pluginens behållare har ändrats, utan att läsa den. `not_foun
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 537 | 1.900 | server | ingen | `core` | versionstålig |
+| 1537 | 1.900 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_container_revision(uint64_t ctx, int64_t container, int64_t* out);
@@ -549,7 +585,7 @@ En föremålsstapel som en äldre version av Minecraft sparade, så som den här
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 538 | 1.900 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+| 1538 | 1.900 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
@@ -568,7 +604,7 @@ Resultat: `bytes`. Föremålsstapeln som NBT.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 548 | 1.900 | server | `world_write` | `core` | versionstålig |
+| 1548 | 1.900 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t* offers_ptr, size_t offers_len, uint32_t show);
@@ -588,7 +624,7 @@ En föremålsstapel så som ett paket till en klient har den, för ett paket som
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 620 | 1.900 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+| 1620 | 1.900 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_item_to_packet(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap);
@@ -606,7 +642,7 @@ Föremålsstapeln som ett paket till en klient har på en plats. `bad_argument` 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 621 | 1.900 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+| 1621 | 1.900 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_item_from_packet(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
@@ -624,7 +660,7 @@ Stänger menyn en spelare har öppen när anropet är klart, utan att säga till
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 622 | 1.900 | server | `world_write` | `core` | versionstålig |
+| 1622 | 1.900 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_menu_leave(uint64_t ctx, uint64_t player);

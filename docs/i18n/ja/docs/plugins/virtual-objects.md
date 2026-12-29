@@ -139,6 +139,30 @@ form.checkbox("gift", "Wrap it")
 
 `mode: team` には `name_tag_visibility`（`always`、`never`、`hideForOtherTeams`、`hideForOwnTeam`）、`collision_rule`（`always`、`never`、`pushOtherTeams`、`pushOwnTeam`）、NBT byte の真偽値 `friendly_fire` と `see_friendly_invisibles`（`0b` または `1b`）も指定できます。既定値は両ルールが `always`、両フラグが `0b` です。設定はその閲覧者だけに送られ、サーバー上の衝突や戦闘には影響しません。
 
+`virtual` 権限があれば、`calcite.boss_bars` で指定したプレイヤーにボスバーを表示できます。タイトルは `BossBar.named` で指定するか、`title` にテキストコンポーネントを設定します。既定ではピンク色で満タンのバーが表示され、目盛りはなく、すべての効果がオフです。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, VIRTUAL_KIND_BOSS_BAR, VirtualObject}
+import calcite.boss_bars.{BarColor, BarFlags, BarOverlay, BossBar}
+
+pub fn charge(ctx: RegionCtx, player: Player) -> VirtualObject ! AbiError {
+    var bar = BossBar.named("Charge")
+    bar.color = some(BarColor.Blue)
+    bar.overlay = some(BarOverlay.Notched10)
+    bar.flags = some(BarFlags { darken_screen: true })
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_BOSS_BAR, try bar.spec())
+    try ctx.virtual_show(handle, player)
+    return handle
+}
+
+pub fn halfway(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = BossBar { progress: some(0.5f32) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+```
+
+更新時に省略したフィールドは元の値を保ちます。`progress` には 0 以上 1 以下の有限値を指定してください。`flags` を指定すると `darken_screen`、`play_music`、`create_fog` がまとめて置き換わります。3 つともオフにするには `some(BarFlags {})` を使います。`virtual_hide` は特定のプレイヤーに対してバーを非表示にし、`virtual_destroy` は全員のバーを削除します。
+
 `calcite.scoreboards` でスコアボードを作成できます。単純な行には `Sidebar.plain`、行ごとにスコアと数値の書式を指定する場合は `SidebarRows.Entries` を使います。プレイヤー名のそばにスコアを表示するには `ScoreView` で `ScoreSlot.PlayerList` または `ScoreSlot.BelowName` を指定します。
 
 チームを作成するには、`var team = TeamView.named("Blue")` でチームを定義し、`team.members = some(["Alex"])` でメンバーを設定します。`VIRTUAL_KIND_SCOREBOARD` と `try team.spec()` を `virtual_create` に渡します。`virtual_show` でプレイヤーにチームを表示します。ネームタグを非表示にするには、`let patch = TeamView { name_tag_visibility: some(NameTagVisibility.Never) }` を定義し、ハンドルと `try patch.spec()` を `virtual_update` に渡します。`members` を省略すると Alex はチームに残ります。`members: some(List<String>())` を指定すると仮想チームのメンバーが全員外れます。

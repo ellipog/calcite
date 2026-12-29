@@ -119,13 +119,32 @@ int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_pt
 
 Result: [`layout:GameEventInfo`](types.md#gameeventinfo). The event's range and frequency.
 
+## synced_entry_name
+
+Looks up one name in a synchronized data pack registry. An omitted or empty namespace means `minecraft`. Returns `wrong_phase` during plugin load or before the registries are bound, `bad_argument` for a malformed or oversized ID and `not_found` for an unknown entry or a registry outside that set.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 492 | 1.106 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `registry` | `str` | The synchronized registry, such as `minecraft:cat_variant`. |
+| `name` | `str` | The entry to look up, such as `black`. |
+
+Result: `str`. The full ID, such as `minecraft:black`.
+
 ## registry_names
 
 The IDs in a registry, a data pack's and a plugin's too, or those of its tags as data packs define them now. `not_found` if the server has no such registry. Recipes have `recipe_names`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 524 | 1.900 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+| 1524 | 1.900 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
@@ -144,7 +163,7 @@ The entries of a tag, as data packs define it now. `not_found` if there's no suc
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 539 | 1.900 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+| 1539 | 1.900 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
@@ -163,7 +182,7 @@ An entry of a registry that data packs define, such as an enchantment, a song or
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 549 | 1.900 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+| 1549 | 1.900 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -182,7 +201,7 @@ Every block with its states and their properties, to read once: with it a plugin
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 580 | 1.900 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+| 1580 | 1.900 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -196,7 +215,7 @@ What every block state is like, wherever it is, to read once.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 581 | 1.900 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+| 1581 | 1.900 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -210,7 +229,7 @@ What holds for every entity of a type, vanilla's or a plugin's. `not_found` if t
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 664 | 1.900 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+| 1664 | 1.900 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_type_flags(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, uint32_t* out);

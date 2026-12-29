@@ -5,8 +5,9 @@
 /// this cache on a gap, reload, region handoff or world change.
 module block_instances
 
-import calcite.{AbiError, BlockPos, EVENT_BLOCK_PLACED, EVENT_PISTON_COMMITTED, EVENT_PLAYER_INTERACT_BLOCK, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, World}
-import kit.{Event, one_tag, plugin_id, to_bytes}
+import calcite.{AbiError, BlockPos, EVENT_BLOCK_PLACED, EVENT_PISTON_COMMITTED, EVENT_PLAYER_INTERACT_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, World}
+import kit.{Event, bytes_of, one_tag, plugin_id, signed, to_bytes}
+import persistent_data.{PersistentData}
 import std.nbt.{Tag}
 
 /// Valid only for the table and revision that issued it. Select a fresh
@@ -202,21 +203,18 @@ pub struct BlockIdentity {
 }
 
 impl BlockIdentity {
-    fn key(self, ctx: RegionCtx) -> String ! AbiError {
+    fn snapshot(self, ctx: RegionCtx) -> (String, LinkedMap<String, Tag>, usize) ! AbiError {
         let owner = try plugin_id(ctx)
         if not self.kind.starts_with("{owner}:") { fail AbiError { code: STATUS_BAD_ARGUMENT } }
-        return "{owner}:block_identity_v1"
-    }
-
-    /// Returns none when the block entity has a different type, is new or
-    /// was copied elsewhere. Missing chunks and denied reads propagate.
-    pub fn read(self, ctx: RegionCtx) -> i64? ! AbiError {
-        let key = try self.key(ctx)
         let data = try ctx.block_entity_nbt_read(self.world, self.pos)
         let Tag.Compound(nbt) = try one_tag(data) else fail bad()
+        return (owner, nbt, data.len())
+    }
+
+    fn saved_serial(self, ctx: RegionCtx, owner: String, nbt: LinkedMap<String, Tag>) -> i64? ! AbiError {
         let Tag.String(kind) = nbt.find("id") else fail bad()
         if kind != self.kind { return none }
-        let saved = nbt.find(key) else return none
+        let saved = nbt.find("{owner}:block_identity_v1") else return none
         let Tag.Compound(identity) = saved else fail bad()
         let Tag.Long(serial) = identity.find("serial") else fail bad()
         let Tag.String(world) = identity.find("world") else fail bad()
@@ -226,14 +224,20 @@ impl BlockIdentity {
         return some(serial)
     }
 
+    /// Returns none when the block entity has a different type, is new or
+    /// was copied elsewhere. Missing chunks and denied reads propagate.
+    pub fn read(self, ctx: RegionCtx) -> i64? ! AbiError {
+        let (owner, nbt, _) = try self.snapshot(ctx)
+        return try self.saved_serial(ctx, owner, nbt)
+    }
+
     /// Submit one merge for a new block from its owning region. A merge is
     /// deferred. Wait until a later callback reads the same serial before
     /// activating. Never use this as a compare-and-swap or an owner grant.
     pub fn initialize(self, ctx: RegionCtx, serial: i64) ! AbiError {
         if serial <= 0 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
-        let key = try self.key(ctx)
-        let data = try ctx.block_entity_nbt_read(self.world, self.pos)
-        let Tag.Compound(nbt) = try one_tag(data) else fail bad()
+        let (owner, nbt, _) = try self.snapshot(ctx)
+        let key = "{owner}:block_identity_v1"
         let Tag.String(kind) = nbt.find("id") else fail bad()
         if kind != self.kind or nbt.contains(key) { fail AbiError { code: STATUS_CONFLICT } }
         var identity = LinkedMap<String, Tag>()
@@ -242,6 +246,57 @@ impl BlockIdentity {
         identity.insert("pos", Tag.IntArray([self.pos.x, self.pos.y, self.pos.z]))
         var patch = LinkedMap<String, Tag>()
         patch.insert(key, Tag.Compound(identity))
+        try ctx.block_entity_nbt_merge(self.world, self.pos, to_bytes(Tag.Compound(patch)))
+    }
+
+    // The block entity's data, where it is this placement.
+    fn placed(self, ctx: RegionCtx, serial: i64) -> LinkedMap<String, Tag> ! AbiError {
+        if serial <= 0 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        let (owner, nbt, _) = try self.snapshot(ctx)
+        if (try self.saved_serial(ctx, owner, nbt)) != some(serial) { fail AbiError { code: STATUS_CONFLICT } }
+        _ = try ctx.id_resolve(REGISTRY_BLOCK_ENTITY_TYPE, self.kind.copy())
+        return nbt
+    }
+
+    // The record with this serial, or none. One left by an earlier placement has another serial.
+    fn record(self, ctx: RegionCtx, serial: i64, key: String) -> PersistentData? ! AbiError {
+        let nbt = try self.placed(ctx, serial)
+        let field = nbt.find(key) else return none
+        let Tag.Compound(saved) = field else fail bad()
+        let Tag.Long(of) = saved.find("serial") else fail bad()
+        if of != serial { return none }
+        let held = saved.find("data") else fail bad()
+        let ok(bytes) = bytes_of(held) else fail bad()
+        var data = PersistentData.new()
+        try data.read_bytes(bytes)
+        return some(data)
+    }
+
+    /// The record of this placement, empty if none was saved. It's the one from before this call:
+    /// a save shows from the next call on. Use a type registered with sync disabled to keep it out
+    /// of client updates.
+    pub fn load_data(self, ctx: RegionCtx, serial: i64) -> PersistentData ! AbiError {
+        return (try self.record(ctx, serial, "{try plugin_id(ctx)}:block_data_v1")) ?? PersistentData.new()
+    }
+
+    /// Replace the record once the call has succeeded. The last save in a call wins. A record that
+    /// can't be read stays, unless `data` is empty.
+    pub fn save_data(self, ctx: RegionCtx, serial: i64, data: PersistentData) ! AbiError {
+        let key = "{try plugin_id(ctx)}:block_data_v1"
+        if not data.is_empty() { _ = try self.record(ctx, serial, key.copy()) }
+        var nbt = try self.placed(ctx, serial)
+        let budget = AbiError { code: STATUS_BUDGET_EXCEEDED }
+        let ok(bytes) = data.bytes() else fail budget
+        // A byte array is replaced whole, so a removed key stays removed.
+        var fields = LinkedMap<String, Tag>()
+        fields.insert("serial", Tag.Long(serial))
+        fields.insert("data", Tag.ByteArray(signed(bytes)))
+        let value = Tag.Compound(fields)
+        // The next read has the same 1 MiB limit.
+        nbt.insert(key.copy(), value.copy())
+        if to_bytes(Tag.Compound(nbt)).len() > 1048576 { fail budget }
+        var patch = LinkedMap<String, Tag>()
+        patch.insert(key, value)
         try ctx.block_entity_nbt_merge(self.world, self.pos, to_bytes(Tag.Compound(patch)))
     }
 }

@@ -528,4 +528,24 @@ Provider 10, op 0 (`offers`), runs only when the server draws new offers. Claim 
 
 The little-endian `u32` op ID precedes an unnamed-on-the-wire NBT compound with `trader` and `profession` strings and a `level` int. Wandering traders use `minecraft:none` and level 1. Return a nameless NBT list of saved offer compounds (`buy`, `sell`, optional `buyB`, and saved price, stock and XP fields). An empty list suppresses the batch; a fault or invalid list falls back to vanilla. The server still owns restock, prices, payments and XP.
 
+In an `@override`, pass `op` and `input` to `TradeDraw.read`. For a raw invocation use `TradeDraw.from_input` with the op still attached. This helper takes the reply from `call_next` and appends a book to a level 2 librarian’s offers.
+
+```calx
+import calcite.{AbiError}
+import calcite.trade_offers.{TradeDraw, TradeItem, TradeOffer, read_offers, write_offers}
+
+fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiError {
+    let draw = try TradeDraw.read(op, input)
+    if draw.profession != "minecraft:librarian" or draw.level != 2 { return delegated.copy() }
+    var offers = try read_offers(delegated)
+    var book = TradeOffer.new(TradeItem.new("minecraft:emerald"), TradeItem.new("minecraft:book"))
+    book.buy_b = some(TradeItem.new("minecraft:leather", 2))
+    book.xp = 3
+    offers.push(book)
+    return try write_offers(offers)
+}
+```
+
+`read_offers` returns independent copies in draw order. Each `TradeItem` has a count from 1 to 99. Costs match the listed components exactly. Only the result allows removal with an empty compound under a `!` key. `write_offers` checks the saved numbers and a 1 MiB limit on both encoded and accounted size. The server validates item and component names and calculates the customer’s price.
+
 Reference: [provider](api/provider.md), [providers](api/providers.md).

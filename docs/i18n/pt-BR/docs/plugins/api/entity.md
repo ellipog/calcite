@@ -473,13 +473,32 @@ int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint
 
 Retorna 0 se a operação for bem-sucedida.
 
+## entity_nbt_remove
+
+Remove um campo NBT do nível superior ao aplicar a alteração. Se o campo não existir, nada muda. Retorna `denied` para um jogador e para `id`, `UUID` e `Pos`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.98 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade desta região. |
+| `name` | `str` | Nome literal do campo, de 1 a 65535 bytes. |
+
+Retorna 0 se a operação for bem-sucedida.
+
 ## entity_body
 
 O que uma entidade é agora e os dados salvos dela não dizem, inclusive um jogador, como um compound NBT: `number`, o ID que vai nos pacotes; `box`, a caixa de colisão em seis números decimais; `eyes`, a que altura ficam os olhos; `pose`; `vehicle` e `passengers`, por UUID; `flags`, uma lista do que vale entre `water`, `lava`, `rain`, `snow`, `bubbles`, `gliding`, `swimming`, `sneaking`, `sprinting`, `glowing`, `invisible`, `climbing` e `blocking`; `ticks`, há quanto tempo ela vive; e, quando houver, `target`, `killer`, `hand` e `using` do item em uso, e `last_damage`. O guia de entidades lista todas as chaves.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 550 | 1.900 | net, server | nenhuma | `core` | independente da versão do protocolo |
+| 1550 | 1.900 | net, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -497,7 +516,7 @@ Um dos atributos de uma entidade, inclusive de um jogador, como um compound NBT:
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 551 | 1.900 | net, server | nenhuma | `core` | independente da versão do protocolo |
+| 1551 | 1.900 | net, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
@@ -516,7 +535,7 @@ Retratos de todas as entidades carregadas em um mundo: primeiro os jogadores na 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 552 | 1.900 | net, server | nenhuma | `core` | independente da versão do protocolo |
+| 1552 | 1.900 | net, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -534,7 +553,7 @@ Faz algo com uma entidade, inclusive um jogador, na hora, para que a próxima ch
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 553 | 1.900 | net, server | `world_write` | `core` | independente da versão do protocolo |
+| 1553 | 1.900 | net, server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
@@ -554,7 +573,7 @@ Faz algo em um mundo na hora, como `entity_act` faz com uma entidade: `explode` 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 554 | 1.900 | server | `world_write` | `core` | independente da versão do protocolo |
+| 1554 | 1.900 | server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);

@@ -473,13 +473,32 @@ int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint
 
 Returnerar 0 vid framgång.
 
+## entity_nbt_remove
+
+Tar bort ett NBT-fält på den översta nivån när ändringen genomförs. Om fältet saknas händer inget. Returnerar `denied` för en spelare och för `id`, `UUID` och `Pos`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.98 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten i den här regionen. |
+| `name` | `str` | Ett bokstavligt fältnamn på 1 till 65535 byte. |
+
+Returnerar 0 vid framgång.
+
 ## entity_body
 
 Vad en entitet är just nu som inte står i dess sparade data, även en spelare, som en NBT-compound: `number`, ID:t i paketen; `box`, kollisionsboxen som sex decimaltal; `eyes`, hur högt ögonen sitter; `pose`; `vehicle` och `passengers`, med UUID; `flags`, en lista över det som stämmer av `water`, `lava`, `rain`, `snow`, `bubbles`, `gliding`, `swimming`, `sneaking`, `sprinting`, `glowing`, `invisible`, `climbing` och `blocking`; `ticks`, hur länge den har levt; och, när den har dem, `target`, `killer`, `hand` och `using` för föremålet den använder, och `last_damage`. Guiden om entiteter har alla nycklar.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 550 | 1.900 | net, server | ingen | `core` | versionstålig |
+| 1550 | 1.900 | net, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -497,7 +516,7 @@ Ett av en entitets attribut, även en spelares, som en NBT-compound: `base`, `va
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 551 | 1.900 | net, server | ingen | `core` | versionstålig |
+| 1551 | 1.900 | net, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
@@ -516,7 +535,7 @@ Resultat: `bytes`. NBT-compounden.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 552 | 1.900 | net, server | ingen | `core` | versionstålig |
+| 1552 | 1.900 | net, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -534,7 +553,7 @@ Gör något med en entitet, även en spelare, direkt, så att nästa anrop läse
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 553 | 1.900 | net, server | `world_write` | `core` | versionstålig |
+| 1553 | 1.900 | net, server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
@@ -554,7 +573,7 @@ Gör något i en värld direkt, som `entity_act` gör med en entitet: `explode` 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 554 | 1.900 | server | `world_write` | `core` | versionstålig |
+| 1554 | 1.900 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);

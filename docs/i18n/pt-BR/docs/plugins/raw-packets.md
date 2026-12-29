@@ -80,6 +80,8 @@ Uma chamada net roda para cada pacote que o cliente dela envia. Ela usa o orçam
 | --- | --- | --- |
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
 | `channel_register`, `channel_open`, `channel_close`, `player_send_payload`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
+| `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
+| `player_reconfigure` | `player_admin`, `modded_clients` | `modded_clients` |
 
 `connection_player` não precisa de capacidade. A [referência](../../../../../docs/plugins/api/net.md) (em inglês) indica a capacidade de cada chamada de conexão e de frame que um tradutor de protocolo usa.
 
@@ -237,7 +239,11 @@ Uma chamada de rede não pode mexer no mundo. Para agir no jogo a partir de um p
 
 ## Tarefas de configuração {#configuration-tasks}
 
-`config_task_register(name)` registra uma tarefa no carregamento. Toda conexão põe as tarefas dos plugins na fila quando entra na configuração, executa-as na ordem em que foram registradas assim que os registros do servidor estão sincronizados com o cliente, e não termina a configuração até que cada uma seja concluída.
+`config_task_register(name)` registra uma tarefa no carregamento. No login, a conexão executa todas as tarefas na ordem de registro após sincronizar os registros e aguarda a conclusão de cada uma.
+
+Para repetir uma tarefa para um jogador que já está em jogo, chame `player_reconfigure(player, task)` no escopo da região do jogador ou do servidor com `player_admin` e `modded_clients`. A tarefa deve ter sido registrada pelo seu plugin. O sucesso indica que a solicitação entrou na fila, e a própria chamada da tarefa mostra que ela foi atendida. Um jogador ocupado resulta em `conflict`: dormindo, com um menu aberto, com itens no cursor ou na grade de criação, ou logo depois de entrar ou de se teletransportar. Peça de novo um pouco depois. Um cliente que um plugin traduz ou que veio por um gateway resulta em `unsupported`, assim como qualquer solicitação enquanto o servidor grava ou reproduz. A barreira do tick ainda pode descartar uma solicitação se o jogador ficou ocupado no mesmo tick, se outro plugin pediu antes ou se o servidor está desligando, reiniciando ou trocando de registros.
+
+O jogador permanece no mundo e outros podem entrar. Depois que o cliente confirma a mudança e sincroniza os registros, só a tarefa escolhida é executada. Use `connection_state_write` e `connection_state_read` para lembrar uma execução anterior. Responda com `config_task_finish` no callback da tarefa. A aceitação inicia a confirmação final do cliente. O jogador é desconectado se houver recusa ou falha, se o plugin responsável for desativado ou substituído ou se a troca inteira passar de 30 segundos. Os prazos normais de confirmação do cliente continuam valendo. Até lá, o jogador não pode agir, mas ainda pode sofrer dano, então escolha um momento seguro.
 
 Uma tarefa começa como uma chamada `CALL_KIND_CONFIG_TASK` no escopo net, cujo alvo é o handle da tarefa e cuja entrada são os canais que o cliente anunciou até então, unidos por bytes NUL. A tarefa pode ser concluída nessa chamada ou esperar pelo cliente: enquanto ela espera, cada payload que o cliente envia em um dos canais do plugin chega à tarefa como outra chamada, cuja entrada é o nome do canal como uma string de protocolo (o comprimento como VarInt, depois UTF-8), seguido do payload.
 

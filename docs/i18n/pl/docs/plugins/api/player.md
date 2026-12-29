@@ -420,7 +420,7 @@ W razie powodzenia zwraca 0.
 
 ## player_entity
 
-Zwraca byt gracza z tego regionu do użycia w `entity_snapshot`. Odrodzenie, zmiana świata lub rozłączenie unieważnia uchwyt. Przyjmują go też pozostałe funkcje obsługujące byty, z wyjątkiem `entity_remove` i `entity_nbt_merge`, które dla gracza zwracają `denied`.
+Zwraca byt gracza z tego regionu do użycia w `entity_snapshot`. Odrodzenie, zmiana świata lub rozłączenie unieważnia uchwyt. Przyjmują go też pozostałe funkcje obsługujące byty, z wyjątkiem `entity_remove`, `entity_nbt_merge` i `entity_nbt_remove`, które dla gracza zwracają `denied`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1481,13 +1481,32 @@ int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const 
 
 Wynik: `i64`. Dodatni numer żądania. Jeszcze nie potwierdza dotarcia do celu.
 
+## player_reconfigure
+
+Prosi o ponowną konfigurację gracza będącego w grze. Wymaga też `modded_clients`. W najbliższym punkcie synchronizacji ticku liczy się pierwsze żądanie dla danego gracza. Po synchronizacji rejestrów uruchamia się tylko wybrane zadanie tej wtyczki. W jego sieciowym wywołaniu zwrotnym użyj `config_task_finish`, aby wznowić grę lub odrzucić klienta. Powodzenie oznacza umieszczenie żądania w kolejce. Zwraca `conflict` dla zajętego gracza, `unsupported` dla klienta tłumaczonego lub połączonego przez bramę oraz podczas nagrywania, `denied` dla zadania innej wtyczki i `wrong_phase` dla gracza, który nie żyje lub jest już konfigurowany.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | `player_admin` | `modded_clients` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
+| `task` | [`handle:config_task`](README.md#handles) | Zadanie konfiguracji zarejestrowane przez tę wtyczkę. |
+
+W razie powodzenia zwraca 0.
+
 ## players_known
 
 Wszyscy, którzy mają zapisane dane na tym serwerze, niezależnie od tego, czy są online. Funkcja odczytuje nazwy plików, więc służy do list, o które ktoś poprosił, a nie do użycia w każdym ticku. Gracza, który jest tu po raz pierwszy, nie ma na liście, dopóki nie zostanie zapisany.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 514 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
+| 1514 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1501,7 +1520,7 @@ Jak daleko gracz jest z postępem, z uwzględnieniem tego, co przyznało i odebr
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 520 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
+| 1520 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -1520,7 +1539,7 @@ Przyznaje graczowi jedno kryterium postępu lub je odbiera. Ostatnie brakujące 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 521 | 1.900 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 1521 | 1.900 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
@@ -1541,7 +1560,7 @@ Zmienia slot paska szybkiego dostępu trzymany przez gracza.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 534 | 1.900 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 1534 | 1.900 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
@@ -1560,7 +1579,7 @@ Jak długo gracz musi czekać, aby ponownie użyć grupy przedmiotów.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 535 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
+| 1535 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
@@ -1579,7 +1598,7 @@ Ustawia, jak długo gracz musi czekać, aby ponownie użyć grupy przedmiotów.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 536 | 1.900 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 1536 | 1.900 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
@@ -1599,7 +1618,7 @@ Receptury w książce receptur gracza.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 546 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
+| 1546 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1617,7 +1636,7 @@ Dodaje receptury do książki receptur gracza lub je z niej usuwa. ID, którym n
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 547 | 1.900 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 1547 | 1.900 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
@@ -1637,7 +1656,7 @@ Tworzy gracza bez klienta. Jest on na liście graczy i w świecie jak każdy inn
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 666 | 1.900 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 1666 | 1.900 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_player_add(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out);

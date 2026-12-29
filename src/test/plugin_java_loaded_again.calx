@@ -1,0 +1,541 @@
+/// A converted plugin that takes another one out of Paper's lists and loads its jar again, by reflection, as PlugManX does
+/// (CAL-2835). The two are in one bundle. The one that's loaded again begins anew, as on Paper with a class loader of its own:
+/// its static fields have their first values, a constant too, and its enum has new constants. Its command, its listener and
+/// its files are there once. One that's still in the list isn't loaded twice. What Paper read of the jars says which kind each plugin is.
+///
+/// The plugins are written here, and run on the converter's stand-in for a server, natively and as WebAssembly.
+module test.plugin_java_loaded_again
+
+import std.fs.{make_dir_all, read, remove_dir_all, temp_dir, write, write_text}
+import std.path.{join}
+import std.process.{Command, Output}
+import test.support.java_class.{jar_of}
+import test.support.java_probes.{build_converter}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import test.support.wasm_program.{HOOKS, Runner}
+
+/// Counts in a static field how often it was enabled, in a list and in an enum's constant too.
+const COUNTER: str = #"
+file plugin.yml
+name: Counter
+version: 1.0
+main: count.Main
+api-version: '1.21'
+commands:
+  count: {}
+endfile
+file words.txt
+words of its own
+endfile
+class count/Mark extends java/lang/Enum flags public final super enum
+field ONE Lcount/Mark; public static final enum
+field $VALUES [Lcount/Mark; private static final synthetic
+field uses I public
+method <init> (Ljava/lang/String;I)V private
+aload_0
+aload_1
+iload_2
+invokespecial java/lang/Enum.<init> (Ljava/lang/String;I)V
+return
+end
+method values ()[Lcount/Mark; public static
+getstatic count/Mark.$VALUES [Lcount/Mark;
+invokevirtual [Lcount/Mark;.clone ()Ljava/lang/Object;
+checkcast [Lcount/Mark;
+areturn
+end
+method valueOf (Ljava/lang/String;)Lcount/Mark; public static
+ldc class count/Mark
+aload_0
+invokestatic java/lang/Enum.valueOf (Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Enum;
+checkcast count/Mark
+areturn
+end
+method <clinit> ()V static
+new count/Mark
+dup
+ldc text "ONE
+iconst_0
+invokespecial count/Mark.<init> (Ljava/lang/String;I)V
+putstatic count/Mark.ONE Lcount/Mark;
+iconst_1
+anewarray count/Mark
+dup
+iconst_0
+getstatic count/Mark.ONE Lcount/Mark;
+aastore
+putstatic count/Mark.$VALUES [Lcount/Mark;
+return
+end
+endclass
+class count/Main extends org/bukkit/plugin/java/JavaPlugin implements org/bukkit/event/Listener
+field times I static
+field big J static = long 5000000000
+field word Ljava/lang/String; static = text "constant
+field seen Ljava/util/List; static final
+method <clinit> ()V static
+new java/util/ArrayList
+dup
+invokespecial java/util/ArrayList.<init> ()V
+putstatic count/Main.seen Ljava/util/List;
+return
+end
+method <init> ()V public
+aload_0
+invokespecial org/bukkit/plugin/java/JavaPlugin.<init> ()V
+return
+end
+method onEnable ()V public
+getstatic count/Main.times I
+iconst_1
+iadd
+putstatic count/Main.times I
+getstatic count/Main.big J
+lconst_1
+ladd
+putstatic count/Main.big J
+getstatic count/Main.seen Ljava/util/List;
+aload_0
+invokeinterface java/util/List.add (Ljava/lang/Object;)Z
+pop
+ldc text "ONE
+invokestatic count/Mark.valueOf (Ljava/lang/String;)Lcount/Mark;
+dup
+getfield count/Mark.uses I
+iconst_1
+iadd
+putfield count/Mark.uses I
+aload_0
+invokevirtual count/Main.getServer ()Lorg/bukkit/Server;
+invokeinterface org/bukkit/Server.getPluginManager ()Lorg/bukkit/plugin/PluginManager;
+aload_0
+aload_0
+invokeinterface org/bukkit/plugin/PluginManager.registerEvents (Lorg/bukkit/event/Listener;Lorg/bukkit/plugin/Plugin;)V
+aload_0
+invokevirtual count/Main.tell ()V
+return
+end
+method tell ()V public
+aload_0
+invokevirtual count/Main.getLogger ()Ljava/util/logging/Logger;
+getstatic count/Main.times I
+getstatic count/Main.big J
+getstatic count/Main.word Ljava/lang/String;
+getstatic count/Main.seen Ljava/util/List;
+invokeinterface java/util/List.size ()I
+getstatic count/Mark.ONE Lcount/Mark;
+getfield count/Mark.uses I
+aload_0
+ldc text "words.txt
+invokevirtual count/Main.getResource (Ljava/lang/String;)Ljava/io/InputStream;
+invokestatic java/util/Objects.nonNull (Ljava/lang/Object;)Z
+aload_0
+invokestatic org/bukkit/event/HandlerList.getRegisteredListeners (Lorg/bukkit/plugin/Plugin;)Ljava/util/ArrayList;
+invokevirtual java/util/ArrayList.size ()I
+concat (IJLjava/lang/String;IIZI)Ljava/lang/String; "enabled @, @, a @, seen @, marked @, words @, listens @
+invokevirtual java/util/logging/Logger.info (Ljava/lang/String;)V
+return
+end
+method onDisable ()V public
+aload_0
+invokevirtual count/Main.tell ()V
+return
+end
+method onCommand (Lorg/bukkit/command/CommandSender;Lorg/bukkit/command/Command;Ljava/lang/String;[Ljava/lang/String;)Z public
+aload_0
+invokevirtual count/Main.tell ()V
+iconst_1
+ireturn
+end
+method heard (Lorg/bukkit/event/server/ServerCommandEvent;)V public
+annotation Lorg/bukkit/event/EventHandler;
+aload_0
+invokevirtual count/Main.getLogger ()Ljava/util/logging/Logger;
+ldc text "hears it
+invokevirtual java/util/logging/Logger.info (Ljava/lang/String;)V
+return
+end
+endclass
+"#
+
+/// `/again JAR` disables Counter, takes it and its commands out of the lists and loads JAR. `/twice JAR` only loads.
+const MANAGER: str = #"
+file plugin.yml
+name: Manager
+version: 1.0
+main: manage.Main
+api-version: '1.21'
+commands:
+  again: {}
+  twice: {}
+endfile
+class manage/Main extends org/bukkit/plugin/java/JavaPlugin
+method <init> ()V public
+aload_0
+invokespecial org/bukkit/plugin/java/JavaPlugin.<init> ()V
+return
+end
+method field (Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object; static
+throws java/lang/Exception
+aload_0
+invokevirtual java/lang/Object.getClass ()Ljava/lang/Class;
+aload_1
+invokevirtual java/lang/Class.getDeclaredField (Ljava/lang/String;)Ljava/lang/reflect/Field;
+astore_2
+aload_2
+iconst_1
+invokevirtual java/lang/reflect/Field.setAccessible (Z)V
+aload_2
+aload_0
+invokevirtual java/lang/reflect/Field.get (Ljava/lang/Object;)Ljava/lang/Object;
+areturn
+end
+method call (Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Class;Ljava/lang/Object;)Ljava/lang/Object; static
+throws java/lang/Exception
+aload_0
+invokevirtual java/lang/Object.getClass ()Ljava/lang/Class;
+aload_1
+iconst_1
+anewarray java/lang/Class
+dup
+iconst_0
+aload_2
+aastore
+invokevirtual java/lang/Class.getDeclaredMethod (Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;
+astore 4
+aload 4
+iconst_1
+invokevirtual java/lang/reflect/Method.setAccessible (Z)V
+aload 4
+aload_0
+iconst_1
+anewarray java/lang/Object
+dup
+iconst_0
+aload_3
+aastore
+invokevirtual java/lang/reflect/Method.invoke (Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;
+areturn
+end
+method say (Ljava/lang/String;)V public
+aload_0
+invokevirtual manage/Main.getLogger ()Ljava/util/logging/Logger;
+aload_1
+invokevirtual java/util/logging/Logger.info (Ljava/lang/String;)V
+return
+end
+method instances ()Ljava/lang/Object; static
+throws java/lang/Exception
+ldc text "io.papermc.paper.plugin.manager.PaperPluginManagerImpl
+invokestatic java/lang/Class.forName (Ljava/lang/String;)Ljava/lang/Class;
+ldc text "getInstance
+iconst_0
+anewarray java/lang/Class
+invokevirtual java/lang/Class.getDeclaredMethod (Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;
+aconst_null
+iconst_0
+anewarray java/lang/Object
+invokevirtual java/lang/reflect/Method.invoke (Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;
+ldc text "instanceManager
+invokestatic manage/Main.field (Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;
+areturn
+end
+method bare (Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object; static
+throws java/lang/Exception
+aload_0
+invokevirtual java/lang/Object.getClass ()Ljava/lang/Class;
+aload_1
+iconst_0
+anewarray java/lang/Class
+invokevirtual java/lang/Class.getMethod (Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;
+aload_0
+iconst_0
+anewarray java/lang/Object
+invokevirtual java/lang/reflect/Method.invoke (Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;
+areturn
+end
+method kinds ()V public
+throws java/lang/Exception
+ldc text "io.papermc.paper.plugin.entrypoint.Entrypoint
+invokestatic java/lang/Class.forName (Ljava/lang/String;)Ljava/lang/Class;
+astore_1
+ldc text "io.papermc.paper.plugin.entrypoint.LaunchEntryPointHandler
+invokestatic java/lang/Class.forName (Ljava/lang/String;)Ljava/lang/Class;
+ldc text "INSTANCE
+invokevirtual java/lang/Class.getDeclaredField (Ljava/lang/String;)Ljava/lang/reflect/Field;
+aconst_null
+invokevirtual java/lang/reflect/Field.get (Ljava/lang/Object;)Ljava/lang/Object;
+ldc text "get
+aload_1
+aload_1
+ldc text "PLUGIN
+invokevirtual java/lang/Class.getDeclaredField (Ljava/lang/String;)Ljava/lang/reflect/Field;
+aconst_null
+invokevirtual java/lang/reflect/Field.get (Ljava/lang/Object;)Ljava/lang/Object;
+invokestatic manage/Main.call (Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Class;Ljava/lang/Object;)Ljava/lang/Object;
+ldc text "getRegisteredProviders
+invokestatic manage/Main.bare (Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;
+checkcast java/lang/Iterable
+invokeinterface java/lang/Iterable.iterator ()Ljava/util/Iterator;
+astore_2
+label more
+aload_2
+invokeinterface java/util/Iterator.hasNext ()Z
+ifeq over
+aload_2
+invokeinterface java/util/Iterator.next ()Ljava/lang/Object;
+astore_3
+aload_0
+aload_3
+invokevirtual java/lang/Object.getClass ()Ljava/lang/Class;
+invokevirtual java/lang/Class.getSimpleName ()Ljava/lang/String;
+aload_3
+ldc text "getMeta
+invokestatic manage/Main.bare (Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;
+checkcast io/papermc/paper/plugin/configuration/PluginMeta
+invokeinterface io/papermc/paper/plugin/configuration/PluginMeta.getName ()Ljava/lang/String;
+concat (Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String; "a @ for @
+invokevirtual manage/Main.say (Ljava/lang/String;)V
+goto more
+label over
+return
+end
+method takeOut (Ljava/lang/Object;)V public
+throws java/lang/Exception
+invokestatic org/bukkit/Bukkit.getPluginManager ()Lorg/bukkit/plugin/PluginManager;
+ldc text "Counter
+invokeinterface org/bukkit/plugin/PluginManager.getPlugin (Ljava/lang/String;)Lorg/bukkit/plugin/Plugin;
+astore_2
+invokestatic org/bukkit/Bukkit.getPluginManager ()Lorg/bukkit/plugin/PluginManager;
+aload_2
+invokeinterface org/bukkit/plugin/PluginManager.disablePlugin (Lorg/bukkit/plugin/Plugin;)V
+aload_1
+ldc text "plugins
+invokestatic manage/Main.field (Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;
+checkcast java/util/List
+aload_2
+invokeinterface java/util/List.remove (Ljava/lang/Object;)Z
+pop
+aload_2
+invokevirtual java/lang/Object.getClass ()Ljava/lang/Class;
+invokevirtual java/lang/Class.getClassLoader ()Ljava/lang/ClassLoader;
+astore_3
+ldc class org/bukkit/plugin/java/PluginClassLoader
+ldc text "plugin
+invokevirtual java/lang/Class.getDeclaredField (Ljava/lang/String;)Ljava/lang/reflect/Field;
+astore 4
+aload 4
+iconst_1
+invokevirtual java/lang/reflect/Field.setAccessible (Z)V
+aload 4
+aload_3
+aconst_null
+invokevirtual java/lang/reflect/Field.set (Ljava/lang/Object;Ljava/lang/Object;)V
+aload_3
+checkcast java/io/Closeable
+invokeinterface java/io/Closeable.close ()V
+invokestatic org/bukkit/Bukkit.getCommandMap ()Lorg/bukkit/command/CommandMap;
+invokeinterface org/bukkit/command/CommandMap.getKnownCommands ()Ljava/util/Map;
+ldc text "count
+invokeinterface java/util/Map.remove (Ljava/lang/Object;)Ljava/lang/Object;
+pop
+invokestatic org/bukkit/Bukkit.getCommandMap ()Lorg/bukkit/command/CommandMap;
+invokeinterface org/bukkit/command/CommandMap.getKnownCommands ()Ljava/util/Map;
+ldc text "counter:count
+invokeinterface java/util/Map.remove (Ljava/lang/Object;)Ljava/lang/Object;
+pop
+aload_0
+aload_1
+ldc text "lookupNames
+invokestatic manage/Main.field (Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;
+invokestatic org/bukkit/Bukkit.getPluginManager ()Lorg/bukkit/plugin/PluginManager;
+ldc text "Counter
+invokeinterface org/bukkit/plugin/PluginManager.getPlugin (Ljava/lang/String;)Lorg/bukkit/plugin/Plugin;
+concat (Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/String; "without it @, and it's @
+invokevirtual manage/Main.say (Ljava/lang/String;)V
+return
+end
+method onCommand (Lorg/bukkit/command/CommandSender;Lorg/bukkit/command/Command;Ljava/lang/String;[Ljava/lang/String;)Z public
+label top
+invokestatic manage/Main.instances ()Ljava/lang/Object;
+astore 5
+aload_0
+invokevirtual manage/Main.kinds ()V
+aload_3
+ldc text "again
+invokevirtual java/lang/String.equals (Ljava/lang/Object;)Z
+ifeq load
+aload_0
+aload 5
+invokevirtual manage/Main.takeOut (Ljava/lang/Object;)V
+label load
+aload_0
+new java/io/File
+dup
+ldc text "plugins
+invokespecial java/io/File.<init> (Ljava/lang/String;)V
+invokevirtual java/io/File.list ()[Ljava/lang/String;
+invokestatic java/util/Arrays.asList ([Ljava/lang/Object;)Ljava/util/List;
+concat (Ljava/lang/Object;)Ljava/lang/String; "the folder has @
+invokevirtual manage/Main.say (Ljava/lang/String;)V
+aload 5
+ldc text "loadPlugin
+ldc class java/nio/file/Path
+new java/io/File
+dup
+ldc text "plugins
+aload 4
+iconst_0
+aaload
+invokespecial java/io/File.<init> (Ljava/lang/String;Ljava/lang/String;)V
+invokevirtual java/io/File.toPath ()Ljava/nio/file/Path;
+invokestatic manage/Main.call (Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Class;Ljava/lang/Object;)Ljava/lang/Object;
+astore 6
+aload_0
+aload 6
+aload 6
+invokestatic org/bukkit/Bukkit.getPluginManager ()Lorg/bukkit/plugin/PluginManager;
+ldc text "counter
+invokeinterface org/bukkit/plugin/PluginManager.getPlugin (Ljava/lang/String;)Lorg/bukkit/plugin/Plugin;
+invokestatic java/util/Objects.equals (Ljava/lang/Object;Ljava/lang/Object;)Z
+concat (Ljava/lang/Object;Z)Ljava/lang/String; "loaded @, the one that's found: @
+invokevirtual manage/Main.say (Ljava/lang/String;)V
+aload 5
+ldc text "enablePlugin
+ldc class org/bukkit/plugin/Plugin
+aload 6
+invokestatic manage/Main.call (Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Class;Ljava/lang/Object;)Ljava/lang/Object;
+pop
+label done
+iconst_1
+ireturn
+label failed
+invokevirtual java/lang/Throwable.getCause ()Ljava/lang/Throwable;
+astore 7
+aload_0
+aload 7
+concat (Ljava/lang/Object;)Ljava/lang/String; "not loaded: @
+invokevirtual manage/Main.say (Ljava/lang/String;)V
+iconst_1
+ireturn
+catch top done failed java/lang/reflect/InvocationTargetException
+end
+endclass
+"#
+
+const DRIVER: str = #"
+import code.{plugin_makers, start}
+import jrt.outside.{LineRan}
+import jrt.players.{Who}
+import jrt.plugins
+
+fn main() {
+    var vm = start()
+    _ = plugins.make_all(mut vm, plugin_makers(), ["Counter", "Manager"])
+    plugins.load_all(mut vm)
+    plugins.enable_all(mut vm)
+    for line in ["count", "twice Counter.jar", "again Counter.jar", "count", "again Counter.jar", "count"] {
+        vm.host.done.push("/{line}: {plugins.run_command(mut vm, Who.Console, line) == LineRan.Done}")
+    }
+    plugins.disable_all(mut vm)
+    for line in vm.host.done {
+        println(line)
+    }
+}
+"#
+
+const WANTED: str = #"
+log INFO [Counter] Loading server plugin Counter v1.0
+log INFO [Manager] Loading server plugin Manager v1.0
+command counter:count [] 
+command manager:again [] 
+command manager:twice [] 
+log INFO [Counter] Enabling Counter v1.0
+log INFO [Counter] enabled 1, 5000000001, a constant, seen 1, marked 1, words true, listens 1
+log INFO [Manager] Enabling Manager v1.0
+log INFO [Counter] enabled 1, 5000000001, a constant, seen 1, marked 1, words true, listens 1
+/count: true
+log INFO [Manager] a SpigotPluginProvider for Counter
+log INFO [Manager] a SpigotPluginProvider for Manager
+log INFO [Manager] the folder has [Counter.jar, Manager.jar]
+log INFO [Manager] not loaded: java.lang.IllegalArgumentException: Plugin already initialized!
+/twice Counter.jar: true
+log INFO [Manager] a SpigotPluginProvider for Counter
+log INFO [Manager] a SpigotPluginProvider for Manager
+log INFO [Counter] Disabling Counter v1.0
+log INFO [Counter] enabled 1, 5000000001, a constant, seen 1, marked 1, words true, listens 1
+log INFO [Manager] without it {manager=Manager v1.0}, and it's null
+log INFO [Manager] the folder has [Counter.jar, Manager.jar]
+log INFO [Counter] Loading server plugin Counter v1.0
+log INFO [Manager] loaded Counter v1.0, the one that's found: true
+log INFO [Counter] Enabling Counter v1.0
+log INFO [Counter] enabled 1, 5000000001, a constant, seen 1, marked 1, words true, listens 1
+/again Counter.jar: true
+log INFO [Counter] enabled 1, 5000000001, a constant, seen 1, marked 1, words true, listens 1
+/count: true
+log INFO [Manager] a SpigotPluginProvider for Counter
+log INFO [Manager] a SpigotPluginProvider for Manager
+log INFO [Manager] a SpigotPluginProvider for Counter
+log INFO [Counter] Disabling Counter v1.0
+log INFO [Counter] enabled 1, 5000000001, a constant, seen 1, marked 1, words true, listens 1
+log INFO [Manager] without it {manager=Manager v1.0}, and it's null
+log INFO [Manager] the folder has [Counter.jar, Manager.jar]
+log INFO [Counter] Loading server plugin Counter v1.0
+log INFO [Manager] loaded Counter v1.0, the one that's found: true
+log INFO [Counter] Enabling Counter v1.0
+log INFO [Counter] enabled 1, 5000000001, a constant, seen 1, marked 1, words true, listens 1
+/again Counter.jar: true
+log INFO [Counter] enabled 1, 5000000001, a constant, seen 1, marked 1, words true, listens 1
+/count: true
+log INFO [Counter] Disabling Counter v1.0
+log INFO [Counter] enabled 1, 5000000001, a constant, seen 1, marked 1, words true, listens 1
+log INFO [Manager] Disabling Manager v1.0
+"#
+
+fn said(out: Output) -> String {
+    return "{out.text()}{out.error_text()}"
+}
+
+fn check(out: Output, what: String) -> String {
+    assert(out.status.success(), "{what}: {out.status}\n{said(out)}")
+    return out.text()
+}
+
+fn compare(got: String, how: str) {
+    let lines = got.trim().lines().map(|l| l.trim_end().copy())
+    let wanted = WANTED.trim().lines().map(|l| l.trim_end().copy())
+    for i in 0..lines.len().max(wanted.len()) {
+        let a = if i < lines.len() { lines[i].copy() } else { "nothing" }
+        let b = if i < wanted.len() { wanted[i].copy() } else { "nothing" }
+        assert(a == b, "line {i + 1} {how} is\n{a}\nand should be\n{b}\nAll of it:\n{got}")
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() else {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let converter = build_converter(calx, dir)
+    let jars = join(dir.copy(), "jars")
+    make_dir_all(jars)!
+    write(join(jars.copy(), "counter.jar"), jar_of(COUNTER))!
+    write(join(jars.copy(), "manager.jar"), jar_of(MANAGER))!
+    let out = join(dir.copy(), "out")
+    let shown = check(Command.new(converter.copy()).args(["--calx", jars.copy(), out.copy()]).output()!, "it isn't converted")
+    assert(shown.contains("0 missing calls"), "{shown}")
+    write_text(join(out.copy(), "drive.calx"), DRIVER)!
+    write_text(join(out.copy(), "drive_wasm.calx"), "{DRIVER}{HOOKS}")!
+    compare(check(Command.new(calx.copy()).arg("drive.calx").dir(out.copy()).output()!, "it doesn't run"), "natively")
+    if has_wasm_ld() {
+        _ = check(Command.new(calx.copy()).args(["build", "--target", "wasm32", "drive_wasm.calx", "-o", "drive.wasm"]).dir(out.copy()).output()!, "it doesn't build for wasm32")
+        let runner = Runner.open()
+        let ran = runner.run(read(join(out, "drive.wasm"))!, ["main"])
+        assert(ran[0].ok, "as WebAssembly it stopped: {ran[0].text}")
+        compare(ran[0].text, "as WebAssembly")
+        runner.close()
+    }
+    remove_dir_all(dir)!
+    println("ok")
+}

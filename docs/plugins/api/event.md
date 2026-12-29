@@ -152,7 +152,7 @@ Result: [`enum:EventFlag`](types.md#eventflag). The `EventFlag` bits.
 
 ## event_subscribe_filtered
 
-Subscribes the plugin to an event for the entities a filter takes, so its handler isn't called for the others. It works for `entity_death`, `entity_land`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `projectile_hit`, `projectile_enter_liquid` and `portal_use`, and returns `bad_argument` for other events. For both projectile events the filter looks at the projectile, not at what it hits. A plugin can subscribe to an event once at each priority, with a filter or without: a second time returns `conflict`.
+Subscribes the plugin to an event for the entities a filter takes, so its handler isn't called for the others. It works for `entity_death`, `entity_land`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `projectile_hit`, `projectile_enter_liquid` and `portal_use`, and returns `bad_argument` for other events. For both projectile events the filter looks at the projectile, not at what it hits. A plugin can subscribe to an event once at each priority, with a filter or without: a second time returns `conflict`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -196,7 +196,7 @@ Says at which of the six levels of `EventLevel` the plugin hears a built-in even
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 657 | 1.900 | region, global, net, server, live | `events` | `core` | version-resilient |
+| 1657 | 1.900 | region, global, net, server, live | `events` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels);

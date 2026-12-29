@@ -337,13 +337,49 @@ int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_
 
 Returnerer 0 når kallet lykkes.
 
+## item_crafting_remainder
+
+Returnerer itemet som vanligvis blir igjen i arbeidsruten når én enhet av ingrediensen brukes opp. Det blir igjen ett, med standardkomponentene sine. `not_found` hvis ingenting blir igjen eller hvis itemet som blir igjen er utilgjengelig. `bad_handle` hvis oppføringen er ugyldig, itemet er tatt ut av bruk eller oppføringen tilhører et annet register. `wrong_phase` under innlasting eller før itemregistrene er klare.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 480 | 1.90 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | Ingrediensens oppføring i itemregisteret. |
+
+Resultat: [`handle:registry_entry`](README.md#handles). Registeroppføringen til itemet som blir igjen.
+
+## item_potion
+
+Leser eliksirinnholdet i en stabel, grunneffektene før bruk og fargen som vises. Ingen effekter påføres.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 489 | 1.104 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `stack` | `bytes` | Stabelen som NBT. |
+
+Resultat: `bytes`. En sammensatt NBT-verdi med lagret `contents`, listen `base_effects` og 32-bits heltallet `color`. Hver effekt har en `id`. Mangler `duration`, i ticks og med -1 for uten slutt, eller `amplifier`, er verdien 0. Mangler `ambient`, er den false, `show_particles` er true, og `show_icon` er lik `show_particles`. `amplifier` er en byte som leses uten fortegn, fra 0 til 255. Tom bytefølge når komponenten mangler eller stabelen er tom.
+
 ## item_parse
 
 Leser en gjenstand skrevet som i en kommando, for eksempel `minecraft:stick[max_stack_size=5]`. Det som kommer etter den, leses ikke.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 516 | 1.900 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+| 1516 | 1.900 | region, global, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_item_parse(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
@@ -361,7 +397,7 @@ Menyen en spiller har åpen, med det dette kallet har endret på den. Spillerens
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 525 | 1.900 | server | ingen | `core` | versjonsuavhengig |
+| 1525 | 1.900 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -379,7 +415,7 @@ Inventaret til alt som har et. Det som legges i det, gjelder når kallet er ferd
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 526 | 1.900 | server | ingen | `core` | versjonsuavhengig |
+| 1526 | 1.900 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_inventory_find(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out);
@@ -397,7 +433,7 @@ Alle plassene i et inventar på én gang.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 527 | 1.900 | server | ingen | `core` | versjonsuavhengig |
+| 1527 | 1.900 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_inventory_read(uint64_t ctx, uint64_t inventory, uint8_t* out_ptr, size_t out_cap);
@@ -415,7 +451,7 @@ Resultat: `bytes`. En NBT-liste med en gjenstandsstabel for hver plass, og en to
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 528 | 1.900 | server | `world_write` | `core` | versjonsuavhengig |
+| 1528 | 1.900 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_ptr, size_t menu_len, const uint8_t* title_ptr, size_t title_len, const uint8_t* over_ptr, size_t over_len, const uint8_t* items_ptr, size_t items_len, int64_t* out);
@@ -437,7 +473,7 @@ Lukker menyen en spiller har åpen når kallet er ferdig. Er ingen åpen, lukkes
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 529 | 1.900 | server | `world_write` | `core` | versjonsuavhengig |
+| 1529 | 1.900 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_menu_close(uint64_t ctx, uint64_t player);
@@ -455,7 +491,7 @@ Endrer tittelen på menyen en spiller har åpen, som sendes til spilleren på ny
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 530 | 1.900 | server | `world_write` | `core` | versjonsuavhengig |
+| 1530 | 1.900 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_menu_set_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len);
@@ -474,7 +510,7 @@ Sender en spiller alt i inventaret og menyen de har åpen på nytt.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 531 | 1.900 | server | ingen | `core` | versjonsuavhengig |
+| 1531 | 1.900 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_menu_refresh(uint64_t ctx, uint64_t player);
@@ -492,7 +528,7 @@ Et av tallene en meny viser utenom gjenstandene, for eksempel hvor langt pilen i
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 532 | 1.900 | server | ingen | `core` | versjonsuavhengig |
+| 1532 | 1.900 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_menu_property(uint64_t ctx, uint64_t player, int32_t property, int32_t* out);
@@ -511,7 +547,7 @@ Endrer et av disse tallene. I en meny som holder på det, slik som kostnaden på
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 533 | 1.900 | server | `world_write` | `core` | versjonsuavhengig |
+| 1533 | 1.900 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_menu_set_property(uint64_t ctx, uint64_t player, int32_t property, int32_t value);
@@ -531,7 +567,7 @@ Forteller om en av pluginens beholdere er endret, uten å lese den. `not_found` 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 537 | 1.900 | server | ingen | `core` | versjonsuavhengig |
+| 1537 | 1.900 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_container_revision(uint64_t ctx, int64_t container, int64_t* out);
@@ -549,7 +585,7 @@ En gjenstandsstabel som en eldre versjon av Minecraft lagret, slik denne lagrer 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 538 | 1.900 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+| 1538 | 1.900 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
@@ -568,7 +604,7 @@ Endrer hva menyen til en handelsmann selger, der pluginen åpnet den med `offers
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 548 | 1.900 | server | `world_write` | `core` | versjonsuavhengig |
+| 1548 | 1.900 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t* offers_ptr, size_t offers_len, uint32_t show);
@@ -588,7 +624,7 @@ En gjenstandsstabel slik en pakke til en klient har den, for en pakke som en plu
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 620 | 1.900 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+| 1620 | 1.900 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_item_to_packet(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap);
@@ -606,7 +642,7 @@ Gjenstandsstabelen som en pakke til en klient har på et sted. `bad_argument` de
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 621 | 1.900 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+| 1621 | 1.900 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_item_from_packet(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
@@ -624,7 +660,7 @@ Lukker menyen en spiller har åpen når kallet er ferdig, uten å si fra til kli
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 622 | 1.900 | server | `world_write` | `core` | versjonsuavhengig |
+| 1622 | 1.900 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_menu_leave(uint64_t ctx, uint64_t player);

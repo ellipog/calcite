@@ -139,6 +139,30 @@ Textfält tar strängar eller textkomponenter. Uppdateringar kan utelämna oför
 
 `mode: team` godtar också `name_tag_visibility` (`always`, `never`, `hideForOtherTeams`, `hideForOwnTeam`), `collision_rule` (`always`, `never`, `pushOtherTeams`, `pushOwnTeam`), och NBT-bytebooleanerna `friendly_fire` och `see_friendly_invisibles` (`0b` eller `1b`). Standardvärdena är `always`, `always` och `0b` för båda flaggorna. De här inställningarna skickas bara till åskådaren och ändrar inte kollisioner eller strid på serversidan.
 
+Med behörigheten `virtual` kan du använda `calcite.boss_bars` för att visa en bossmätare för utvalda spelare. Ange titeln med `BossBar.named` eller sätt `title` till en textkomponent. Som standard är mätaren full, rosa och utan indelning. Alla effekter är avstängda.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, VIRTUAL_KIND_BOSS_BAR, VirtualObject}
+import calcite.boss_bars.{BarColor, BarFlags, BarOverlay, BossBar}
+
+pub fn charge(ctx: RegionCtx, player: Player) -> VirtualObject ! AbiError {
+    var bar = BossBar.named("Charge")
+    bar.color = some(BarColor.Blue)
+    bar.overlay = some(BarOverlay.Notched10)
+    bar.flags = some(BarFlags { darken_screen: true })
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_BOSS_BAR, try bar.spec())
+    try ctx.virtual_show(handle, player)
+    return handle
+}
+
+pub fn halfway(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = BossBar { progress: some(0.5f32) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+```
+
+Fält som du utelämnar vid en uppdatering behåller sina värden. `progress` måste vara ett ändligt tal från och med 0 till och med 1. Om du anger `flags` ersätts `darken_screen`, `play_music` och `create_fog` samtidigt. Använd `some(BarFlags {})` för att stänga av alla tre. `virtual_hide` döljer mätaren för en spelare och `virtual_destroy` tar bort den för alla.
+
 Bygg en resultattavla med `calcite.scoreboards`. Använd `Sidebar.plain` för enkla rader eller `SidebarRows.Entries` för att ange poäng och talformat för varje rad. Använd `ScoreView` med `ScoreSlot.PlayerList` eller `ScoreSlot.BelowName` för att visa poäng vid spelarnas namn.
 
 Börja med `var team = TeamView.named("Blue")` för att skapa ett lag och ange `team.members = some(["Alex"])`. Skicka `VIRTUAL_KIND_SCOREBOARD` och `try team.spec()` till `virtual_create`. Visa laget för en spelare med `virtual_show`. Dölj namnskyltarna genom att definiera `let patch = TeamView { name_tag_visibility: some(NameTagVisibility.Never) }` och skicka handtaget och `try patch.spec()` till `virtual_update`. Om du utelämnar `members` är Alex kvar i laget. Med `members: some(List<String>())` tar du bort alla medlemmar ur det virtuella laget.

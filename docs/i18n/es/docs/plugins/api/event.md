@@ -152,7 +152,7 @@ Resultado: [`enum:EventFlag`](types.md#eventflag). Los bits de `EventFlag`.
 
 ## event_subscribe_filtered
 
-Suscribe el plugin a un evento para las entidades que acepta un filtro, de modo que su manejador no se llama para las demás. Funciona con `entity_death`, `entity_land`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `projectile_hit`, `projectile_enter_liquid` y `portal_use`, y devuelve `bad_argument` para otros eventos. En ambos eventos de proyectil, el filtro se aplica al proyectil, no a aquello en lo que impacta. Un plugin puede suscribirse a un evento una vez por prioridad, con filtro o sin él: la segunda devuelve `conflict`.
+Suscribe el plugin a un evento para las entidades que acepta un filtro, de modo que su manejador no se llama para las demás. Funciona con `entity_death`, `entity_land`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `projectile_hit`, `projectile_enter_liquid` y `portal_use`, y devuelve `bad_argument` para otros eventos. En ambos eventos de proyectil, el filtro se aplica al proyectil, no a aquello en lo que impacta. Un plugin puede suscribirse a un evento una vez por prioridad, con filtro o sin él: la segunda devuelve `conflict`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -196,7 +196,7 @@ Indica en cuáles de los seis niveles de `EventLevel` oye el plugin un evento in
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 657 | 1.900 | region, global, net, server, live | `events` | `core` | independiente de la versión del protocolo |
+| 1657 | 1.900 | region, global, net, server, live | `events` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels);

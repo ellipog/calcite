@@ -69,6 +69,25 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` erlaubt Werte von -32768 bis 32767. Nach 6000 Ticks verschwindet der Gegenstand. `FROZEN_AGE` hält die Alterung an. `pickup_delay` erlaubt 0 bis 32767 Ticks. Auch einige Mobs beachten diese Wartezeit. Mit `NEVER_PICKUP` läuft die Wartezeit nie ab. Beide Sonderwerte verhindern das Zusammenführen. Setze das jeweilige Feld auf 0, um die Lebensdauer neu zu starten oder die Wartezeit zu beenden. Eine Live-Instanz ändert die Zeiten mit `live_set_age` und `live_set_pickup_delay` sofort.
 
+## Dorfklatsch {#villager-gossip}
+
+Lies die Daten eines Dorfbewohners oder Zombiedorfbewohners in einer Region oder mit `whole_world`. Eine Live-Instanz kann `VillagerGossip.live(ctx, entity)` nutzen. Beide Aufrufe lesen das vollständige NBT-Compound der Entität einmal. Behalte das Ergebnis, um mehrere UUIDs nachzuschlagen.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Uuid}
+import calcite.gossip.{VillagerGossip}
+
+pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiError {
+    let saved = (try VillagerGossip.read(ctx, villager)) else return 0
+    let points = saved.by_target.get(subject) else return 0
+    return points.weighted()
+}
+```
+
+`VillagerGossip.from_nbt(tag)` verarbeitet ein bereits gelesenes Compound. Fehlt das Feld `Gossips`, ergibt das `none`. Eine leere Liste ergibt eine leere Zuordnung `by_target`. Fehlerhafte Einträge ergeben `bad_layout`. Einträge mit einer Art von Klatsch, die dein SDK nicht kennt, werden übersprungen. Bei mehr als 1 MiB liefern die Leseaufrufe `budget_exceeded`.
+
+Eine `Reputation` enthält die ursprünglichen Punktzahlen. `weighted()` gewichtet `major_negative` mit −5, `minor_negative` mit −1, `minor_positive` mit 1, `major_positive` mit 5 und `trading` mit 1. Das Ergebnis ist eine Punktzahl vom Typ `i64`. Handelspreise hängen auch vom Angebot und von weiteren Effekten ab.
+
 ## Aufrufe {#calls}
 
 Jeder Aufruf, dem du eine Entität übergibst, kann auch mit `stale_handle` fehlschlagen, wenn sie nicht mehr existiert, oder mit `bad_handle`, wenn das Handle zu etwas anderem gehört. Für Änderungen brauchst du `world_write`. Eine neu gespawnte Entität kannst du noch im selben Aufruf ändern.
@@ -92,6 +111,7 @@ Jeder Aufruf, dem du eine Entität übergibst, kann auch mit `stale_handle` fehl
 | `entity_remove_effect(entity, effect)` | Entfernt einen Statuseffekt. | `bad_argument`, wenn der angegebene Wert kein Statuseffekt ist. `out_of_region`. |
 | `entity_nbt_read(entity)` | Liefert die NBT-Daten der Entität wie bei `/data get entity`. | `out_of_region`. `budget_exceeded` bei mehr als 1 MiB. |
 | `entity_nbt_merge(entity, nbt)` | Führt die übergebenen NBT-Daten wie bei `/data merge entity` mit denen der Entität zusammen. | `denied` bei Spielern. `bad_layout`, wenn die Bytes kein einzelnes NBT-Tag ergeben, `bad_argument`, wenn das Tag kein Compound ist. `out_of_region`. `budget_exceeded` bei mehr als 1 MiB. |
+| `entity_nbt_remove(entity, name)` | Entfernt beim Ausführen ein Feld. `CustomName` entfernt zum Beispiel den Namen. Punkte gehören zum Namen. Fehlt das Feld, passiert nichts. Beim nächsten Speichern kann die Entität einen Standardwert schreiben. Ohne `Item` verschwindet ein fallengelassener Gegenstand. | `denied` bei einem Spieler sowie für `id`, `UUID` oder `Pos`. `bad_argument` bei einem leeren Namen oder mehr als 65535 Byte. `out_of_region`. |
 
 Darf ein Aufruf keine Entitäten ändern, etwa bei einer Berechtigungsprüfung, geben Änderungsversuche `wrong_phase` zurück. In einem `"mob_ai"`-Aufruf kannst du von den bereits vorhandenen Entitäten nur den gerade handelnden Mob ändern ([Mob-KI](providers.md#mob-ai)).
 

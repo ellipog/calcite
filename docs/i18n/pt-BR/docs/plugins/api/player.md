@@ -420,7 +420,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## player_entity
 
-Retorna a entidade de um jogador local para uso com `entity_snapshot`. Renascer, mudar de mundo ou desconectar invalida o identificador. As outras chamadas de entidade também o aceitam, exceto `entity_remove` e `entity_nbt_merge`, que retornam `denied` para um jogador.
+Retorna a entidade de um jogador local para uso com `entity_snapshot`. Renascer, mudar de mundo ou desconectar invalida o identificador. As outras chamadas de entidade também o aceitam, exceto `entity_remove`, `entity_nbt_merge` e `entity_nbt_remove`, que retornam `denied` para um jogador.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1481,13 +1481,32 @@ int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const 
 
 Resultado: `i64`. Um número positivo de solicitação. Ainda não confirma a chegada.
 
+## player_reconfigure
+
+Solicita uma nova configuração para um jogador em jogo. Também requer `modded_clients`. Na próxima barreira do tick, vale a primeira solicitação para cada jogador. Após sincronizar os registros, apenas a tarefa selecionada deste plugin é executada. Use `config_task_finish` no callback de rede da tarefa para retomar o jogo ou recusar o cliente. O sucesso indica que a solicitação entrou na fila. Retorna `conflict` para um jogador ocupado, `unsupported` para um cliente traduzido ou via gateway e durante uma gravação, `denied` para a tarefa de outro plugin e `wrong_phase` para um jogador morto ou já em configuração.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | `player_admin` | `modded_clients` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+| `task` | [`handle:config_task`](README.md#handles) | Uma tarefa de configuração registrada por este plugin. |
+
+Retorna 0 se a operação for bem-sucedida.
+
 ## players_known
 
 Todos que têm dados salvos neste servidor, conectados ou não. Ela lê os nomes dos arquivos, então serve para uma lista que alguém pediu e não para cada tick. Um jogador que está aqui pela primeira vez não aparece até ser salvo.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 514 | 1.900 | server | nenhuma | `core` | independente da versão do protocolo |
+| 1514 | 1.900 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1501,7 +1520,7 @@ Até onde um jogador chegou em um progresso, contando o que esta chamada concede
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 520 | 1.900 | server | nenhuma | `core` | independente da versão do protocolo |
+| 1520 | 1.900 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -1520,7 +1539,7 @@ Concede a um jogador um critério de um progresso, ou o retira. O último que um
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 521 | 1.900 | server | `world_write` | `core` | independente da versão do protocolo |
+| 1521 | 1.900 | server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
@@ -1541,7 +1560,7 @@ Faz um jogador segurar outro espaço da barra rápida.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 534 | 1.900 | server | `world_write` | `core` | independente da versão do protocolo |
+| 1534 | 1.900 | server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
@@ -1560,7 +1579,7 @@ Quanto um jogador precisa esperar para usar um grupo de itens de novo.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 535 | 1.900 | server | nenhuma | `core` | independente da versão do protocolo |
+| 1535 | 1.900 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
@@ -1579,7 +1598,7 @@ Define quanto um jogador precisa esperar para usar um grupo de itens de novo.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 536 | 1.900 | server | `world_write` | `core` | independente da versão do protocolo |
+| 1536 | 1.900 | server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
@@ -1599,7 +1618,7 @@ As receitas no livro de receitas de um jogador.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 546 | 1.900 | server | nenhuma | `core` | independente da versão do protocolo |
+| 1546 | 1.900 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1617,7 +1636,7 @@ Coloca receitas no livro de receitas de um jogador, ou as tira dele. IDs que nã
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 547 | 1.900 | server | `world_write` | `core` | independente da versão do protocolo |
+| 1547 | 1.900 | server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
@@ -1637,7 +1656,7 @@ Cria um jogador sem cliente: na lista de jogadores e no mundo como qualquer outr
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 666 | 1.900 | server | `world_write` | `core` | independente da versão do protocolo |
+| 1666 | 1.900 | server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_add(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out);

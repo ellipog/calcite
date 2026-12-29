@@ -40,11 +40,11 @@ import world.game_events.{post, post_at_block}
 import world.event_source.{EventSource}
 import world.plugin_asks.{WorkAsk, who_tag}
 import worldgen.access.{BlockAccess}
-import worldgen.facts.{DOWN, EAST, FULL, Facts, LAVA_FLUID, NEIGH_DIODE, NEIGH_HOPPER, NEIGH_LAMP, NEIGH_NONE, NEIGH_PISTON, NEIGH_TORCH, NEIGH_WIRE, NORTH, SIGNAL_COMPARATOR, SIGNAL_REPEATER, SOUTH, TICK_COMPARATOR, TICK_DIODE, TICK_FALLING, TICK_LAMP, TICK_NONE, TICK_OBSERVER, TICK_SCULK_SENSOR, TICK_TORCH, UP, WATER_FLUID, WEST, clockwise, horizontal, opposite, step_x, step_y, step_z}
+import worldgen.facts.{DOWN, EAST, EXP_TNT, FULL, Facts, LAVA_FLUID, NEIGH_DIODE, NEIGH_DISPENSER, NEIGH_HOPPER, NEIGH_LAMP, NEIGH_NONE, NEIGH_PISTON, NEIGH_TORCH, NEIGH_WIRE, NORTH, SIGNAL_COMPARATOR, SIGNAL_FROM_WORLD, SIGNAL_REPEATER, SOUTH, TICK_COMPARATOR, TICK_DIODE, TICK_FALLING, TICK_LAMP, TICK_NONE, TICK_OBSERVER, TICK_OTHER, TICK_SCULK_SENSOR, TICK_TORCH, UP, WATER_FLUID, WEST, clockwise, horizontal, opposite, step_x, step_y, step_z}
 import worldgen.interval.{Thrown}
 import worldgen.portal_shape.{PortalShape, find_any_shape}
-import worldgen.shapes.{can_occupy, coral_die_tick, fire_with_age, heart_updated, is_in_playlist_mode, leaf_distance, touches_water}
-import worldgen.signals.{ROUTED_POWER, VANILLA_POWER, best_neighbour_signal_with, comparator_output, control_input, has_neighbour_signal, has_signal, redstone_conductor_at, repeater_locked, signal}
+import worldgen.shapes.{can_occupy, coral_die_tick, fire_with_age, heart_updated, is_in_playlist_mode, touches_water}
+import worldgen.signals.{ROUTED_POWER, VANILLA_POWER, best_neighbour_signal_with, comparator_output, control_input, has_neighbour_signal, has_signal, redstone_conductor_at, repeater_locked, signal, strongly_powered, vanilla_strong_of, vanilla_weak_of}
 import worldgen.survive.{Env, can_survive, diode_survives, facing_of, scaffolding_distance, sturdy_there, wire_survives}
 
 /// `levelEvent`'s types for a dispenser or dropper with nothing to dispense, and a crafter with
@@ -100,6 +100,72 @@ fn flow_direction(i: i32) -> i32 {
 pub fn on_place<L: BlockAccess + BlockLevel + RandomSource, F: FnMut(L.NoticeLevel)>(e: Env, level: mut L, state: u32, x: i32, y: i32, z: i32, old: u32, moved: bool, notify: F) ! Thrown {
     let Env { facts: f, .. } = e
     let block = f.block(state)
+    if f.is_plain_place(block) {
+        return
+    }
+    let nk = f.neighbour_kind(block)
+    if nk == NEIGH_DIODE {
+        try update_in_front_with_notice(f, mut level, state, x, y, z, notify)
+        return
+    }
+    if nk == NEIGH_WIRE {
+        if f.block(old) == block {
+            return
+        }
+        try update_power_strength_with_notice(f, mut level, state, x, y, z, none, true, true, false, notify)
+        let origin = some(BlockPos { x: x, y: y, z: z }.pack())
+        level.update_neighbours_with_notice(x, y + 1, z, block, notify, origin: origin)
+        level.update_neighbours_with_notice(x, y - 1, z, block, notify, origin: origin)
+        try wire_neighbours_of_wires_with_notice(f, mut level, block, x, y, z, notify)
+        return
+    }
+    if nk == NEIGH_TORCH {
+        try torch_neighbours_with_notice(f, mut level, state, x, y, z, notify)
+        return
+    }
+    if nk == NEIGH_HOPPER {
+        if f.block(old) != block {
+            try hopper_check_with_notice(f, mut level, state, x, y, z, notify)
+        }
+        return
+    }
+    if nk == NEIGH_PISTON {
+        if f.block(old) == block {
+            return
+        }
+        match level.block_entity_tag(x, y, z) {
+            some(_) => {},
+            none => try check_if_extend(f, mut level, state, x, y, z),
+        }
+        return
+    }
+    let tk = f.tick_kind(block)
+    if tk == TICK_OBSERVER {
+        if f.block(old) != block and f.state_powered(state) and not level.has_block_tick(block, x, y, z) {
+            let off = f.with_powered_fast(state, false)
+            _ = level.set_block_with_notice(x, y, z, off, 18, UPDATE_LIMIT, notify)
+            try update_in_front_with_notice(f, mut level, off, x, y, z, notify)
+        }
+        return
+    }
+    if tk == TICK_FALLING {
+        level.schedule_block(block, x, y, z, if block == f.ids.dragon_egg { 5 } else { 2 }, 0)
+        return
+    }
+    if block == f.ids.water or block == f.ids.lava {
+        try liquid_changed(e, mut level, state, x, y, z, notify)
+        return
+    }
+    if (f.exp_flags(block) & EXP_TNT) != 0u16 {
+        if f.block(old) != block and try has_neighbour_signal_fast(f, level, x, y, z, true) and level.let_prime(x, y, z, "redstone", none, none) and level.prime_tnt(x, y, z, none, false) {
+            _ = try remove_block_with_notice(f, mut level, x, y, z, notify)
+        }
+        return
+    }
+    if block == f.ids.scaffolding {
+        level.schedule_block(block, x, y, z, 1, 0)
+        return
+    }
     let kind = f.place_class(block)
     if kind == "BlockBehaviour" {
         return
@@ -154,8 +220,8 @@ pub fn on_place<L: BlockAccess + BlockLevel + RandomSource, F: FnMut(L.NoticeLev
     if kind == "ObserverBlock" {
         // One set powered, as a command or a structure sets it, with no tick of its own waiting,
         // is unpowered at once, with flags 18, and tells what's behind it.
-        if f.block(old) != block and f.get_bool(state, "powered") and not level.has_block_tick(block, x, y, z) {
-            let off = try f.with_bool(state, "powered", false)
+        if f.block(old) != block and f.state_powered(state) and not level.has_block_tick(block, x, y, z) {
+            let off = f.with_powered_fast(state, false)
             _ = level.set_block_with_notice(x, y, z, off, 18, UPDATE_LIMIT, notify)
             try update_in_front_with_notice(f, mut level, off, x, y, z, notify)
         }
@@ -196,7 +262,7 @@ pub fn on_place<L: BlockAccess + BlockLevel + RandomSource, F: FnMut(L.NoticeLev
     }
     if kind == "TntBlock" {
         // Primed where it's placed powered, then gone, `removeBlock` (CAL-124, CAL-182).
-        if f.block(old) != block and try has_neighbour_signal(f, level, x, y, z, true) and level.let_prime(x, y, z, "redstone", none, none) and level.prime_tnt(x, y, z, none, false) {
+        if f.block(old) != block and try has_neighbour_signal_fast(f, level, x, y, z, true) and level.let_prime(x, y, z, "redstone", none, none) and level.prime_tnt(x, y, z, none, false) {
             _ = try remove_block_with_notice(f, mut level, x, y, z, notify)
         }
         return
@@ -219,9 +285,10 @@ pub fn on_place<L: BlockAccess + BlockLevel + RandomSource, F: FnMut(L.NoticeLev
         if f.block(old) == block {
             return
         }
-        try update_power_strength_with_notice(f, mut level, state, x, y, z, none, true, notify)
-        level.update_neighbours_with_notice(x, y + 1, z, block, notify, origin: some(BlockPos { x: x, y: y, z: z }.pack()))
-        level.update_neighbours_with_notice(x, y - 1, z, block, notify, origin: some(BlockPos { x: x, y: y, z: z }.pack()))
+        try update_power_strength_with_notice(f, mut level, state, x, y, z, none, true, true, false, notify)
+        let origin = some(BlockPos { x: x, y: y, z: z }.pack())
+        level.update_neighbours_with_notice(x, y + 1, z, block, notify, origin: origin)
+        level.update_neighbours_with_notice(x, y - 1, z, block, notify, origin: origin)
         try wire_neighbours_of_wires_with_notice(f, mut level, block, x, y, z, notify)
         return
     }
@@ -299,14 +366,56 @@ pub fn after_removal<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: 
 pub fn after_removal_with_notice<L: BlockAccess + BlockLevel + RandomSource, F: FnMut(L.NoticeLevel)>(e: Env, level: mut L, old: u32, x: i32, y: i32, z: i32, moved: bool, notify: F) ! Thrown {
     let Env { facts: f, .. } = e
     let block = f.block(old)
+    if f.is_plain_removal(block) {
+        return
+    }
+    let nk = f.neighbour_kind(block)
+    if nk == NEIGH_DIODE {
+        if not moved {
+            try update_in_front_with_notice(f, mut level, old, x, y, z, notify)
+        }
+        return
+    }
+    if nk == NEIGH_WIRE {
+        if moved {
+            return
+        }
+        let origin = some(BlockPos { x: x, y: y, z: z }.pack())
+        for d in 0..6 {
+            level.update_neighbours_with_notice(x + step_x(d), y + step_y(d), z + step_z(d), block, notify, origin: origin)
+        }
+        try update_power_strength_with_notice(f, mut level, old, x, y, z, none, false, false, false, notify)
+        try wire_neighbours_of_wires_with_notice(f, mut level, block, x, y, z, notify)
+        return
+    }
+    if nk == NEIGH_TORCH {
+        if not moved {
+            try torch_neighbours_with_notice(f, mut level, old, x, y, z, notify)
+        }
+        return
+    }
+    if nk == NEIGH_HOPPER or nk == NEIGH_DISPENSER {
+        try update_output_signal_with_notice(f, mut level, block, x, y, z, notify)
+        return
+    }
+    if f.tick_kind(block) == TICK_OBSERVER {
+        if f.state_powered(old) and level.has_block_tick(block, x, y, z) {
+            try update_in_front_with_notice(f, mut level, f.with_powered_fast(old, false), x, y, z, notify)
+        }
+        return
+    }
+    if f.is_rail(block) {
+        rail_removed_with_notice(f, mut level, old, x, y, z, moved, notify)
+        return
+    }
     let kind = f.removal_class(block)
     if kind == "BlockBehaviour" {
         return
     }
     if kind == "ObserverBlock" {
         // A powered one whose tick to turn off waits tells what was behind it it's off.
-        if f.get_bool(old, "powered") and level.has_block_tick(block, x, y, z) {
-            try update_in_front_with_notice(f, mut level, try f.with_bool(old, "powered", false), x, y, z, notify)
+        if f.state_powered(old) and level.has_block_tick(block, x, y, z) {
+            try update_in_front_with_notice(f, mut level, f.with_powered_fast(old, false), x, y, z, notify)
         }
         return
     }
@@ -337,10 +446,11 @@ pub fn after_removal_with_notice<L: BlockAccess + BlockLevel + RandomSource, F: 
         if moved {
             return
         }
+        let origin = some(BlockPos { x: x, y: y, z: z }.pack())
         for d in 0..6 {
-            level.update_neighbours_with_notice(x + step_x(d), y + step_y(d), z + step_z(d), block, notify, origin: some(BlockPos { x: x, y: y, z: z }.pack()))
+            level.update_neighbours_with_notice(x + step_x(d), y + step_y(d), z + step_z(d), block, notify, origin: origin)
         }
-        try update_power_strength_with_notice(f, mut level, old, x, y, z, none, false, notify)
+        try update_power_strength_with_notice(f, mut level, old, x, y, z, none, false, false, false, notify)
         try wire_neighbours_of_wires_with_notice(f, mut level, block, x, y, z, notify)
         return
     }
@@ -366,12 +476,7 @@ pub fn after_removal_with_notice<L: BlockAccess + BlockLevel + RandomSource, F: 
 // The classes whose `affectNeighborsAfterRemoval` is `Containers.updateNeighboursAfterDestroy`,
 // or as a copper golem statue's, `updateNeighbourForOutputSignal` of its block, alone.
 fn output_signal_on_removal(kind: String) -> bool {
-    for name in ["AbstractFurnaceBlock", "BarrelBlock", "BrewingStandBlock", "ChestBlock", "ChiseledBookShelfBlock", "CopperGolemStatueBlock", "CrafterBlock", "CreakingHeartBlock", "DecoratedPotBlock", "DispenserBlock", "HopperBlock", "JukeboxBlock", "ShulkerBoxBlock"] {
-        if kind == String(name) {
-            return true
-        }
-    }
-    return false
+    return kind == "AbstractFurnaceBlock" or kind == "BarrelBlock" or kind == "BrewingStandBlock" or kind == "ChestBlock" or kind == "ChiseledBookShelfBlock" or kind == "CopperGolemStatueBlock" or kind == "CrafterBlock" or kind == "CreakingHeartBlock" or kind == "DecoratedPotBlock" or kind == "DispenserBlock" or kind == "HopperBlock" or kind == "JukeboxBlock" or kind == "ShulkerBoxBlock"
 }
 
 // The sound the door, trapdoor or fence gate `block` at x, y, z plays opening, if `open`, or
@@ -385,23 +490,24 @@ fn toggle_sound<L: BlockLevel + RandomSource>(f: Facts, level: mut L, block: u32
 // `CopperBulbBlock.checkAndFlip`: the bulb `state` at x, y, z, newly powered, lit if it wasn't and
 // out if it was, with its sound; set powered or not with flags 3 as its power changed.
 fn copper_bulb_check_with_notice<L: BlockAccess + BlockLevel, F: FnMut(L.NoticeLevel)>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, notify: F) ! Thrown {
-    let powered = try has_neighbour_signal(f, level, x, y, z, true)
-    if powered == f.get_bool(state, "powered") {
+    let powered = try has_neighbour_signal_fast(f, level, x, y, z, true)
+    let was_powered = f.state_powered(state)
+    if powered == was_powered {
         return
     }
     var next = state
-    if not f.get_bool(state, "powered") {
-        let lit = not f.get_bool(state, "lit")
-        next = try f.with_bool(next, "lit", lit)
+    if not was_powered {
+        let lit = not f.state_lit(state)
+        next = f.with_lit_fast(next, lit)
         level.play_sound(x, y, z, if lit { "block.copper_bulb.turn_on" } else { "block.copper_bulb.turn_off" }, 1.0f32, 1.0f32)
     }
-    _ = level.set_block_with_notice(x, y, z, try f.with_bool(next, "powered", powered), 3, UPDATE_LIMIT, notify)
+    _ = level.set_block_with_notice(x, y, z, f.with_powered_fast(next, powered), 3, UPDATE_LIMIT, notify)
 }
 
 // `HopperBlock.checkPoweredState`: the hopper `state` at x, y, z enabled where it isn't powered,
 // with flags 2 as that changes.
 fn hopper_check_with_notice<L: BlockAccess + BlockLevel, F: FnMut(L.NoticeLevel)>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, notify: F) ! Thrown {
-    let enabled = not try has_neighbour_signal(f, level, x, y, z, true)
+    let enabled = not try has_neighbour_signal_fast(f, level, x, y, z, true)
     if enabled != f.state_enabled(state) {
         _ = level.set_block_with_notice(x, y, z, f.with_enabled_fast(state, enabled), 2, UPDATE_LIMIT, notify)
     }
@@ -470,13 +576,7 @@ pub fn let_ring<L: BlockLevel>(level: mut L, x: i32, y: i32, z: i32, side: i32, 
 // Whether the note block instrument `played` is a block's under it, `BASE_BLOCK`, tuned to its
 // note, rather than a head's on it.
 fn base_instrument(played: String) -> bool {
-    let heads: List<str> = ["zombie", "skeleton", "creeper", "dragon", "wither_skeleton", "piglin", "custom_head"]
-    for h in heads {
-        if played == String(h) {
-            return false
-        }
-    }
-    return true
+    return played != "zombie" and played != "skeleton" and played != "creeper" and played != "dragon" and played != "wither_skeleton" and played != "piglin" and played != "custom_head"
 }
 
 // The sound event the note block instrument `played` plays: a head's imitates its mob, the
@@ -515,7 +615,7 @@ fn mark_condition_met<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state
         let bx = x + step_x(back)
         let by = y + step_y(back)
         let bz = z + step_z(back)
-        met = f.class_name(f.block(try level.state(f, bx, by, bz))) == "CommandBlock" and be_int(level, bx, by, bz, "SuccessCount") > 0
+        met = f.class_name(f.block(try level.state(f, bx, by, bz))) == "CommandBlock" and (level.block_entity_int(bx, by, bz, "SuccessCount") ?? 0) > 0
     }
     level.keep_block_entity_value(x, y, z, "conditionMet", byte_flag(met))
     return met
@@ -641,14 +741,10 @@ pub fn chain_next<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, x: i32, y
 // The value `key` the block entity at x, y, z saved, where it has one.
 fn be_tag<L: BlockAccess>(level: L, x: i32, y: i32, z: i32, key: str) -> Tag? {
     let saved = level.block_entity_tag(x, y, z) else return none
-    let tags = match saved {
-        Tag.Compound(t) => t.copy(),
-        _ => return none,
+    return match saved {
+        Tag.Compound(t) => if t.contains(key) { some(t[key].copy()) } else { none },
+        _ => none,
     }
-    if not tags.contains(key) {
-        return none
-    }
-    return some(tags[key].copy())
 }
 
 // The flag, int or string `key` the block entity at x, y, z saved: false, 0 or `none` where it
@@ -658,14 +754,6 @@ fn be_flag<L: BlockAccess>(level: L, x: i32, y: i32, z: i32, key: str) -> bool {
     return match tag {
         Tag.Byte(b) => b != 0,
         _ => false,
-    }
-}
-
-fn be_int<L: BlockAccess>(level: L, x: i32, y: i32, z: i32, key: str) -> i32 {
-    let tag = be_tag(level, x, y, z, key) else return 0
-    return match tag {
-        Tag.Int(n) => n,
-        _ => 0,
     }
 }
 
@@ -692,25 +780,6 @@ pub fn blank(s: String) -> bool {
     return true
 }
 
-// Whether the container's block entity at x, y, z holds nothing, as a dispenser's
-// `getRandomSlot` finds no slot, drawing nothing, and as a crafter's input is empty. One with loot
-// still to come unpacks it first, which comes with loot tables.
-fn holds_nothing<L: BlockAccess>(level: L, x: i32, y: i32, z: i32) -> bool ! Thrown {
-    // `getBlockEntity` makes an empty one where there's none.
-    let saved = level.block_entity_tag(x, y, z) else return true
-    let tags = match saved {
-        Tag.Compound(t) => t.copy(),
-        _ => return true,
-    }
-    if not tags.contains("Items") {
-        return true
-    }
-    return match tags["Items"] {
-        Tag.List(items) => items.is_empty(),
-        _ => true,
-    }
-}
-
 /// `BlockState.handleNeighborChanged`, its block's `neighborChanged`: what the block `state` at
 /// `x`, `y`, `z` does as the block `source` beside it changes, `moved` if a piston moved it, told
 /// with the orientation `o` the experimental redstone carries, none where there's none (CAL-704).
@@ -722,11 +791,27 @@ pub fn on_neighbour_changed<L: BlockAccess + BlockLevel + RandomSource, F: FnMut
         return
     }
     if nk == NEIGH_WIRE {
-        if source == f.ids.redstone_wire and level.redstone_experiments() {
+        if level.redstone_experiments() {
+            if source == f.ids.redstone_wire {
+                return
+            }
+            if try wire_survives(f, level, x, y, z) {
+                try experimental_power_with_notice(f, mut level, x, y, z, o, false, notify)
+            } else {
+                level.drop_resources(f, state, x, y, z, none, none, none)
+                _ = try remove_block_with_notice(f, mut level, x, y, z, notify)
+            }
+            return
+        }
+        if not level.has_power_rule() and level.wire_stable_hit(x, y, z) {
             return
         }
         if try wire_survives(f, level, x, y, z) {
-            try update_power_strength_with_notice(f, mut level, state, x, y, z, o, false, notify)
+            if level.has_power_rule() {
+                try wire_power_with_notice<L, F, ROUTED_POWER>(f, mut level, state, x, y, z, true, false, false, notify)
+            } else {
+                try wire_power_with_notice<L, F, VANILLA_POWER>(f, mut level, state, x, y, z, true, true, false, notify)
+            }
         } else {
             level.drop_resources(f, state, x, y, z, none, none, none)
             _ = try remove_block_with_notice(f, mut level, x, y, z, notify)
@@ -745,14 +830,15 @@ pub fn on_neighbour_changed<L: BlockAccess + BlockLevel + RandomSource, F: FnMut
         let be = if f.has_block_entity(state) { level.block_entity_tag(x, y, z) } else { none }
         level.drop_resources(f, state, x, y, z, be, none, none)
         _ = try remove_block_with_notice(f, mut level, x, y, z, notify)
+        let origin_pack = some(BlockPos { x: x, y: y, z: z }.pack())
         for d in 0..6 {
-            level.update_neighbours_with_notice(x + step_x(d), y + step_y(d), z + step_z(d), block, notify, origin: some(BlockPos { x: x, y: y, z: z }.pack()))
+            level.update_neighbours_with_notice(x + step_x(d), y + step_y(d), z + step_z(d), block, notify, origin: origin_pack)
         }
         return
     }
     if nk == NEIGH_LAMP {
         let lit = f.state_lit(state)
-        if lit != try has_neighbour_signal(f, level, x, y, z, true) {
+        if lit != try has_neighbour_signal_fast(f, level, x, y, z, true) {
             if lit {
                 level.schedule_block(block, x, y, z, 4, 0)
             } else {
@@ -775,96 +861,54 @@ pub fn on_neighbour_changed<L: BlockAccess + BlockLevel + RandomSource, F: FnMut
         try hopper_check_with_notice(f, mut level, state, x, y, z, notify)
         return
     }
+    if nk == NEIGH_DISPENSER {
+        let powered = try has_neighbour_signal_fast(f, level, x, y, z, true) or try has_neighbour_signal_fast(f, level, x, y + 1, z, true)
+        let triggered = f.get_bool(state, "triggered")
+        if powered and not triggered {
+            level.schedule_block(block, x, y, z, 4, 0)
+            _ = level.set_block_with_notice(x, y, z, try f.with_bool(state, "triggered", true), 2, UPDATE_LIMIT, notify)
+        } else if not powered and triggered {
+            _ = level.set_block_with_notice(x, y, z, try f.with_bool(state, "triggered", false), 2, UPDATE_LIMIT, notify)
+        }
+        return
+    }
+    if block == f.ids.water or block == f.ids.lava {
+        try liquid_changed(e, mut level, state, x, y, z, notify)
+        return
+    }
+    if f.is_rail(block) {
+        try rail_neighbour_changed_with_notice(f, mut level, state, x, y, z, source, moved, notify)
+        return
+    }
+    if (f.exp_flags(block) & EXP_TNT) != 0u16 {
+        if try has_neighbour_signal_fast(f, level, x, y, z, true) and level.let_prime(x, y, z, "redstone", none, none) and level.prime_tnt(x, y, z, none, false) {
+            _ = try remove_block_with_notice(f, mut level, x, y, z, notify)
+        }
+        return
+    }
     let kind = f.neighbour_class(block)
     if kind == "BlockBehaviour" {
         return
     }
-    if kind == "LiquidBlock" {
-        try liquid_changed(e, mut level, state, x, y, z, notify)
-        return
-    }
-    if kind == "DiodeBlock" {
-        // Still there: its tick checked where it can stay, else it's broken, with what it drops,
-        // and the blocks around each of the six beside it told.
-        let here = try level.state(f, x, y, z)
-        if f.block(here) != f.block(state) {
-            return
-        }
-        if try can_survive(e, level, state, x, y, z) {
-            try diode_check(f, mut level, state, x, y, z)
-            return
-        }
-        // `dropResources(state, level, pos, blockEntity)`, a comparator's with its own.
-        let be = if f.has_block_entity(state) { level.block_entity_tag(x, y, z) } else { none }
-        level.drop_resources(f, state, x, y, z, be, none, none)
-        _ = try remove_block_with_notice(f, mut level, x, y, z, notify)
-        for d in 0..6 {
-            level.update_neighbours_with_notice(x + step_x(d), y + step_y(d), z + step_z(d), f.block(state), notify, origin: some(BlockPos { x: x, y: y, z: z }.pack()))
-        }
-        return
-    }
-    if kind == "RedstoneLampBlock" {
-        // Lit at once, with flags 2, as a signal comes; put out 4 ticks on as it goes.
-        let lit = f.get_bool(state, "lit")
-        if lit != try has_neighbour_signal(f, level, x, y, z, true) {
-            if lit {
-                level.schedule_block(f.block(state), x, y, z, 4, 0)
-            } else {
-                _ = level.set_block_with_notice(x, y, z, try f.with_bool(state, "lit", true), 2, UPDATE_LIMIT, notify)
-            }
-        }
-        return
-    }
-    if kind == "AbstractSkullBlock" {
-        // Powered with flags 2 as a signal comes and unpowered as it goes, as a dragon's or a
-        // piglin's head moves while it's powered.
-        let powered = try has_neighbour_signal(f, level, x, y, z, true)
-        if powered != f.get_bool(state, "powered") {
-            _ = level.set_block_with_notice(x, y, z, try f.with_bool(state, "powered", powered), 2, UPDATE_LIMIT, notify)
-        }
-        return
-    }
-    if kind == "RedstoneTorchBlock" {
-        // Lit with what it's on powered, or out with it not: its tick 2 on, unless one runs this
-        // tick.
-        if f.get_bool(state, "lit") == try torch_powered(f, level, state, x, y, z) and not level.will_tick_this_tick(f.block(state), x, y, z) {
-            level.schedule_block(f.block(state), x, y, z, 2, 0)
-        }
-        return
-    }
-    if kind == "PistonBaseBlock" {
-        try check_if_extend(f, mut level, state, x, y, z)
-        return
-    }
-    if kind == "DoorBlock" {
-        // Powered with either half, unless the door's other half is what changed: open and
-        // powered at once, with flags 2, its sound first where it opens or closes, then
-        // `BLOCK_OPEN` or `BLOCK_CLOSE` made by nothing (CAL-124, CAL-698).
-        let other = if (f.get_name(state, "half") ?? String("lower")) == "lower" { 1 } else { -1 }
-        let powered = try has_neighbour_signal(f, level, x, y, z, true) or try has_neighbour_signal(f, level, x, y + other, z, true)
-        if source != f.block(state) and powered != f.get_bool(state, "powered") {
-            if powered != f.get_bool(state, "open") {
-                toggle_sound(f, mut level, f.block(state), x, y, z, powered)
-                try post_at_block(f, mut level, if powered { "block_open" } else { "block_close" }, x, y, z, none)
-            }
-            _ = level.set_block_with_notice(x, y, z, try f.with_bool(try f.with_bool(state, "powered", powered), "open", powered), 2, UPDATE_LIMIT, notify)
-        }
+    if kind == "CopperBulbBlock" {
+        try copper_bulb_check_with_notice(f, mut level, state, x, y, z, notify)
         return
     }
     if kind == "TrapDoorBlock" {
         // Open as it's powered and shut as it isn't, with its sound and `BLOCK_OPEN` or
         // `BLOCK_CLOSE` made by nothing, `playSound(null, ...)`, then set with flags 2, its water
         // told where it's waterlogged (CAL-124, CAL-703).
-        let powered = try has_neighbour_signal(f, level, x, y, z, true)
-        if powered != f.get_bool(state, "powered") {
+        let powered = try has_neighbour_signal_fast(f, level, x, y, z, true)
+        if powered != f.state_powered(state) {
             var next = state
             if f.get_bool(state, "open") != powered {
                 next = try f.with_bool(next, "open", powered)
-                toggle_sound(f, mut level, f.block(state), x, y, z, powered)
+                toggle_sound(f, mut level, block, x, y, z, powered)
                 try post_at_block(f, mut level, if powered { "block_open" } else { "block_close" }, x, y, z, none)
             }
-            _ = level.set_block_with_notice(x, y, z, try f.with_bool(next, "powered", powered), 2, UPDATE_LIMIT, notify)
-            if f.get_bool(next, "waterlogged") {
+            let updated = f.with_powered_fast(next, powered)
+            _ = level.set_block_with_notice(x, y, z, updated, 2, UPDATE_LIMIT, notify)
+            if f.state_waterlogged(updated) {
                 level.schedule_fluid(WATER_FLUID, x, y, z)
             }
         }
@@ -873,44 +917,76 @@ pub fn on_neighbour_changed<L: BlockAccess + BlockLevel + RandomSource, F: FnMut
     if kind == "FenceGateBlock" {
         // Set open and powered with flags 2 as it's powered, then its sound where it opened or
         // shut, and `BLOCK_OPEN` or `BLOCK_CLOSE` made by nothing (CAL-124, CAL-698).
-        let powered = try has_neighbour_signal(f, level, x, y, z, true)
-        if powered != f.get_bool(state, "powered") {
-            _ = level.set_block_with_notice(x, y, z, try f.with_bool(try f.with_bool(state, "powered", powered), "open", powered), 2, UPDATE_LIMIT, notify)
+        let powered = try has_neighbour_signal_fast(f, level, x, y, z, true)
+        if powered != f.state_powered(state) {
+            _ = level.set_block_with_notice(x, y, z, try f.with_bool(f.with_powered_fast(state, powered), "open", powered), 2, UPDATE_LIMIT, notify)
             if f.get_bool(state, "open") != powered {
-                toggle_sound(f, mut level, f.block(state), x, y, z, powered)
+                toggle_sound(f, mut level, block, x, y, z, powered)
                 try post_at_block(f, mut level, if powered { "block_open" } else { "block_close" }, x, y, z, none)
             }
         }
         return
     }
-    if kind == "CopperBulbBlock" {
-        try copper_bulb_check_with_notice(f, mut level, state, x, y, z, notify)
-        return
-    }
-    if kind == "HopperBlock" {
-        try hopper_check_with_notice(f, mut level, state, x, y, z, notify)
-        return
-    }
-    if kind == "DispenserBlock" {
-        // Triggered as it's powered, or the block above is, its tick 4 on; untriggered as it
-        // isn't, with flags 2 (CAL-124).
-        let powered = try has_neighbour_signal(f, level, x, y, z, true) or try has_neighbour_signal(f, level, x, y + 1, z, true)
-        let triggered = f.get_bool(state, "triggered")
-        if powered and not triggered {
-            level.schedule_block(f.block(state), x, y, z, 4, 0)
-            _ = level.set_block_with_notice(x, y, z, try f.with_bool(state, "triggered", true), 2, UPDATE_LIMIT, notify)
-        } else if not powered and triggered {
-            _ = level.set_block_with_notice(x, y, z, try f.with_bool(state, "triggered", false), 2, UPDATE_LIMIT, notify)
+    if kind == "DoorBlock" {
+        // Powered with either half, unless the door's other half is what changed: open and
+        // powered at once, with flags 2, its sound first where it opens or closes, then
+        // `BLOCK_OPEN` or `BLOCK_CLOSE` made by nothing (CAL-124, CAL-698).
+        if source == block {
+            return
         }
+        let other = if (f.get_name(state, "half") ?? String("lower")) == "lower" { 1 } else { -1 }
+        let powered = try has_neighbour_signal_fast(f, level, x, y, z, true) or try has_neighbour_signal_fast(f, level, x, y + other, z, true)
+        if powered != f.state_powered(state) {
+            if powered != f.get_bool(state, "open") {
+                toggle_sound(f, mut level, block, x, y, z, powered)
+                try post_at_block(f, mut level, if powered { "block_open" } else { "block_close" }, x, y, z, none)
+            }
+            _ = level.set_block_with_notice(x, y, z, try f.with_bool(f.with_powered_fast(state, powered), "open", powered), 2, UPDATE_LIMIT, notify)
+        }
+        return
+    }
+    if kind == "NoteBlock" {
+        // Played as it's newly powered, as a block event, where its instrument's a head's or
+        // nothing's on it; set powered or not with flags 3 (CAL-124).
+        let powered = try has_neighbour_signal_fast(f, level, x, y, z, true)
+        if powered != f.state_powered(state) {
+            if powered {
+                try play_note(f, mut level, state, x, y, z, EventSource {})
+            }
+            _ = level.set_block_with_notice(x, y, z, f.with_powered_fast(state, powered), 3, UPDATE_LIMIT, notify)
+        }
+        return
+    }
+    if kind == "BellBlock" {
+        // Rung as it's newly powered, toward where it faces, `attemptToRing(null, ...)`: its block
+        // event, then its sound and `BLOCK_CHANGE` made by nothing; set powered or not with flags 3
+        // (CAL-124, CAL-698).
+        let powered = try has_neighbour_signal_fast(f, level, x, y, z, true)
+        if powered != f.state_powered(state) {
+            if powered and let_ring(mut level, x, y, z, try facing_of(f, state), none, String()) {
+                level.block_event(x, y, z, block, 1, try facing_of(f, state))
+                level.play_sound(x, y, z, "block.bell.use", 2.0f32, 1.0f32)
+                try post_at_block(f, mut level, "block_change", x, y, z, none)
+            }
+            _ = level.set_block_with_notice(x, y, z, f.with_powered_fast(state, powered), 3, UPDATE_LIMIT, notify)
+        }
+        return
+    }
+    if kind == "LiquidBlock" {
+        try liquid_changed(e, mut level, state, x, y, z, notify)
+        return
+    }
+    if kind == "BaseRailBlock" {
+        try rail_neighbour_changed_with_notice(f, mut level, state, x, y, z, source, moved, notify)
         return
     }
     if kind == "CrafterBlock" {
         // As a dispenser, from its own place alone, its block entity told it's triggered; done
         // crafting as it's untriggered (CAL-124).
-        let powered = try has_neighbour_signal(f, level, x, y, z, true)
+        let powered = try has_neighbour_signal_fast(f, level, x, y, z, true)
         let triggered = f.get_bool(state, "triggered")
         if powered and not triggered {
-            level.schedule_block(f.block(state), x, y, z, 4, 0)
+            level.schedule_block(block, x, y, z, 4, 0)
             _ = level.set_block_with_notice(x, y, z, try f.with_bool(state, "triggered", true), 2, UPDATE_LIMIT, notify)
             level.set_block_entity_value(x, y, z, "triggered", Tag.Int(1))
         } else if not powered and triggered {
@@ -919,50 +995,28 @@ pub fn on_neighbour_changed<L: BlockAccess + BlockLevel + RandomSource, F: FnMut
         }
         return
     }
-    if kind == "BaseRailBlock" {
-        try rail_neighbour_changed_with_notice(f, mut level, state, x, y, z, source, moved, notify)
-        return
-    }
     if kind == "ShelfBlock" {
         try shelf_neighbour_changed_with_notice(f, mut level, state, x, y, z, notify)
         return
     }
-    if kind == "NoteBlock" {
-        // Played as it's newly powered, as a block event, where its instrument's a head's or
-        // nothing's on it; set powered or not with flags 3 (CAL-124).
-        let powered = try has_neighbour_signal(f, level, x, y, z, true)
-        if powered != f.get_bool(state, "powered") {
-            if powered {
-                try play_note(f, mut level, state, x, y, z, EventSource {})
-            }
-            _ = level.set_block_with_notice(x, y, z, try f.with_bool(state, "powered", powered), 3, UPDATE_LIMIT, notify)
-        }
-        return
-    }
-    if kind == "BellBlock" {
-        // Rung as it's newly powered, toward where it faces, `attemptToRing(null, ...)`: its block
-        // event, then its sound and `BLOCK_CHANGE` made by nothing; set powered or not with flags 3
-        // (CAL-124, CAL-698).
-        let powered = try has_neighbour_signal(f, level, x, y, z, true)
-        if powered != f.get_bool(state, "powered") {
-            if powered and let_ring(mut level, x, y, z, try facing_of(f, state), none, String()) {
-                level.block_event(x, y, z, f.block(state), 1, try facing_of(f, state))
-                level.play_sound(x, y, z, "block.bell.use", 2.0f32, 1.0f32)
-                try post_at_block(f, mut level, "block_change", x, y, z, none)
-            }
-            _ = level.set_block_with_notice(x, y, z, try f.with_bool(state, "powered", powered), 3, UPDATE_LIMIT, notify)
+    if kind == "AbstractSkullBlock" {
+        // Powered with flags 2 as a signal comes and unpowered as it goes, as a dragon's or a
+        // piglin's head moves while it's powered.
+        let powered = try has_neighbour_signal_fast(f, level, x, y, z, true)
+        if powered != f.state_powered(state) {
+            _ = level.set_block_with_notice(x, y, z, f.with_powered_fast(state, powered), 2, UPDATE_LIMIT, notify)
         }
         return
     }
     if kind == "TntBlock" {
         // Primed as it's powered, then gone, `removeBlock` (CAL-124, CAL-182).
-        if try has_neighbour_signal(f, level, x, y, z, true) and level.let_prime(x, y, z, "redstone", none, none) and level.prime_tnt(x, y, z, none, false) {
+        if try has_neighbour_signal_fast(f, level, x, y, z, true) and level.let_prime(x, y, z, "redstone", none, none) and level.prime_tnt(x, y, z, none, false) {
             _ = try remove_block_with_notice(f, mut level, x, y, z, notify)
         }
         return
     }
     if kind == "CommandBlock" {
-        let powered = try has_neighbour_signal(f, level, x, y, z, true)
+        let powered = try has_neighbour_signal_fast(f, level, x, y, z, true)
         try command_block_powered(f, mut level, state, x, y, z, powered)
         return
     }
@@ -1018,20 +1072,6 @@ pub fn on_neighbour_changed<L: BlockAccess + BlockLevel + RandomSource, F: FnMut
         if try can_survive(e, level, state, x, y, z) {
             let d = opposite(try facing_of(f, state))
             level.neighbour_changed_oriented_with_notice(x + step_x(d), y + step_y(d), z + step_z(d), source, origin, with_front_of(o, d), notify)
-        }
-        return
-    }
-    if kind == "RedstoneWireBlock" {
-        // Where the world has `redstone_experiments`, wire isn't told of other wire, as the
-        // experimental evaluator tells what it changes itself (CAL-704).
-        if source == f.ids.redstone_wire and level.redstone_experiments() {
-            return
-        }
-        if try can_survive(e, level, state, x, y, z) {
-            try update_power_strength_with_notice(f, mut level, state, x, y, z, o, false, notify)
-        } else {
-            level.drop_resources(f, state, x, y, z, none, none, none)
-            _ = try remove_block_with_notice(f, mut level, x, y, z, notify)
         }
         return
     }
@@ -1128,7 +1168,18 @@ pub fn eyeblossom_turn<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, lev
 /// and fire burns, `FireBlock.tick` (D339).
 /// The cause a scheduled tick of `block` lays its changes to, one of `world.world_causes`.
 pub fn tick_cause(f: Facts, block: u32) -> i32 {
-    if f.tick_kind(block) == TICK_FALLING { return CAUSE_FALLING }
+    let tk = f.tick_kind(block)
+    if tk == TICK_FALLING { return CAUSE_FALLING }
+    if tk != TICK_OTHER { return CAUSE_REDSTONE }
+    if f.neighbour_kind(block) == NEIGH_DISPENSER { return CAUSE_DISPENSER }
+    if block == f.ids.water or block == f.ids.lava or block == f.ids.bubble_column { return CAUSE_REDSTONE }
+    if block == f.ids.scaffolding { return CAUSE_FALLING }
+    if block == f.ids.farmland { return CAUSE_SOIL }
+    let def = f.default_state(block)
+    if f.leaf_distance(def) >= 0i8 { return CAUSE_REDSTONE }
+    if f.in_fire(def) and f.is_a_str(block, "FireBlock") {
+        return CAUSE_FIRE_SPREAD
+    }
     let kind = f.tick_class(block)
     if kind == "FireBlock" { return CAUSE_FIRE_SPREAD }
     if kind == "FallingBlock" or kind == "ScaffoldingBlock" { return CAUSE_FALLING }
@@ -1164,11 +1215,12 @@ pub fn tick_block<L: BlockAccess + BlockLevel + RandomSource + PushUps>(e: Env, 
         return
     }
     if tk == TICK_DIODE {
-        if try diode_locked(f, level, state, x, y, z) {
+        let facing = try facing_of(f, state)
+        if f.signal_kind(block) == SIGNAL_REPEATER and try repeater_locked_facing(f, level, facing, x, y, z) {
             return
         }
         let powered = f.state_powered(state)
-        let on = try diode_input(f, level, state, x, y, z) > 0
+        let on = try has_diode_input_facing(f, level, state, facing, x, y, z)
         if powered and not on {
             _ = level.set_block_limited(x, y, z, f.with_powered_fast(state, false), 2, UPDATE_LIMIT)
         } else if not powered {
@@ -1184,7 +1236,7 @@ pub fn tick_block<L: BlockAccess + BlockLevel + RandomSource + PushUps>(e: Env, 
         return
     }
     if tk == TICK_LAMP {
-        if f.state_lit(state) and not try has_neighbour_signal(f, level, x, y, z, true) {
+        if f.state_lit(state) and not try has_neighbour_signal_fast(f, level, x, y, z, true) {
             _ = level.set_block_limited(x, y, z, f.with_lit_fast(state, false), 2, UPDATE_LIMIT)
         }
         return
@@ -1194,16 +1246,61 @@ pub fn tick_block<L: BlockAccess + BlockLevel + RandomSource + PushUps>(e: Env, 
         return
     }
     if tk == TICK_FALLING {
-        let below = try level.state(f, x, y - 1, z)
-        if falling_free(f, below) and y >= level.min_y() {
-            let falls = if f.waterloggable(block) { f.try_bool(state, String("waterlogged"), false) } else { state }
-            let left = if f.is_water(state) { f.default_state(f.ids.water) } else { f.default_state(f.ids.air) }
-            if not may_fall(mut level, x, y, z, falls, left) { return }
-            let hurts: (f32, i32)? = if f.is_anvil(block) { some((2.0f32, 40)) } else { none }
-            if not level.begin_fall(x, y, z, falls, hurts) { return }
-            _ = level.set_block_limited(x, y, z, left, 3, UPDATE_LIMIT)
-            level.fall_block(x, y, z, falls, hurts)
+        if y >= level.min_y() {
+            let below = try level.state(f, x, y - 1, z)
+            if falling_free(f, below) {
+                let falls = if f.waterloggable(block) and f.state_waterlogged(state) { f.with_waterlogged(state, false) ?? state } else { state }
+                let left = if f.is_water(state) { f.ids.water_state } else { f.ids.air_state }
+                if not may_fall(mut level, x, y, z, falls, left) { return }
+                let hurts: (f32, i32)? = if f.is_anvil(block) { some((2.0f32, 40)) } else { none }
+                if not level.begin_fall(x, y, z, falls, hurts) { return }
+                _ = level.set_block_limited(x, y, z, left, 3, UPDATE_LIMIT)
+                level.fall_block(x, y, z, falls, hurts)
+            }
         }
+        return
+    }
+    if block == f.ids.water or block == f.ids.lava {
+        try liquid_tick(f, mut level, state, x, y, z)
+        return
+    }
+    if block == f.ids.bubble_column {
+        let below = try level.state(f, x, y - 1, z)
+        try update_column(f, mut level, x, y, z, state, below)
+        return
+    }
+    let cur_leaf = f.leaf_distance(state)
+    if cur_leaf >= 0i8 {
+        var distance = 7
+        var d = 0
+        while d < 6 and distance > 1 {
+            let beside = try level.state(f, x + step_x(d), y + step_y(d), z + step_z(d))
+            if f.in_prevents_nearby_leaf_decay(beside) {
+                distance = 1
+                break
+            }
+            let ld = f.leaf_distance(beside)
+            if ld >= 0i8 {
+                distance = distance.min(i32(ld) + 1)
+            } else if not f.is_air(beside) and f.tick_kind(f.block(beside)) == TICK_OTHER and f.is_a_str(f.block(beside), "LeavesBlock") {
+                distance = distance.min((f.get_int(beside, "distance") ?? 7) + 1)
+            }
+            d += 1
+        }
+        if distance != i32(cur_leaf) {
+            let next = try f.leaf_with_distance(state, distance)
+            if next != state {
+                _ = level.set_block_limited(x, y, z, next, 3, UPDATE_LIMIT)
+            }
+        }
+        return
+    }
+    if f.neighbour_kind(block) == NEIGH_DISPENSER {
+        try level.dispense(e, state, x, y, z, f.codec.blocks.name(block) == "minecraft:dropper")
+        return
+    }
+    if f.in_fire(state) and f.is_a_str(block, "FireBlock") {
+        try fire_tick(e, mut level, state, x, y, z)
         return
     }
     let kind = f.tick_class(block)
@@ -1216,12 +1313,23 @@ pub fn tick_block<L: BlockAccess + BlockLevel + RandomSource + PushUps>(e: Env, 
         var d = 0
         while d < 6 and distance > 1 {
             let beside = try level.state(f, x + step_x(d), y + step_y(d), z + step_z(d))
-            distance = distance.min(leaf_distance(e, beside) + 1)
+            if f.in_prevents_nearby_leaf_decay(beside) {
+                distance = 1
+                break
+            }
+            let ld = f.leaf_distance(beside)
+            if ld >= 0i8 {
+                distance = distance.min(i32(ld) + 1)
+            } else if not f.is_air(beside) and f.tick_kind(f.block(beside)) == TICK_OTHER and f.is_a_str(f.block(beside), "LeavesBlock") {
+                distance = distance.min((f.get_int(beside, "distance") ?? 7) + 1)
+            }
             d += 1
         }
-        let next = try f.with_int(state, String("distance"), distance)
-        if next != state {
-            _ = level.set_block_limited(x, y, z, next, 3, UPDATE_LIMIT)
+        if cur_leaf < 0i8 or distance != i32(cur_leaf) {
+            let next = try f.leaf_with_distance(state, distance)
+            if next != state {
+                _ = level.set_block_limited(x, y, z, next, 3, UPDATE_LIMIT)
+            }
         }
         return
     }
@@ -1250,10 +1358,10 @@ pub fn tick_block<L: BlockAccess + BlockLevel + RandomSource + PushUps>(e: Env, 
     }
     if kind == "CoralPlantBlock" or kind == "CoralFanBlock" or kind == "CoralWallFanBlock" {
         // `BaseCoralPlantTypeBlock.scanForWater`: holding water, or water by it.
-        if f.get_bool(state, "waterlogged") or try touches_water(f, level, x, y, z) {
+        if f.state_waterlogged(state) or try touches_water(f, level, x, y, z) {
             return
         }
-        var dead = try f.with_bool(f.default_state(try dead_coral(f, block)), String("waterlogged"), false)
+        var dead = f.with_waterlogged(f.default_state(try dead_coral(f, block)), false) ?? f.default_state(try dead_coral(f, block))
         if kind == "CoralWallFanBlock" {
             dead = try f.with_name(dead, String("facing"), f.get_name(state, "facing") ?? String("north"))
         }
@@ -1280,10 +1388,10 @@ pub fn tick_block<L: BlockAccess + BlockLevel + RandomSource + PushUps>(e: Env, 
     if kind == "ObserverBlock" {
         // Powered, with its tick to turn off 2 on, or off; then what's behind it told, with
         // flags 2 either way.
-        if f.get_bool(state, "powered") {
-            _ = level.set_block_limited(x, y, z, try f.with_bool(state, "powered", false), 2, UPDATE_LIMIT)
+        if f.state_powered(state) {
+            _ = level.set_block_limited(x, y, z, f.with_powered_fast(state, false), 2, UPDATE_LIMIT)
         } else {
-            _ = level.set_block_limited(x, y, z, try f.with_bool(state, "powered", true), 2, UPDATE_LIMIT)
+            _ = level.set_block_limited(x, y, z, f.with_powered_fast(state, true), 2, UPDATE_LIMIT)
             level.schedule_block(block, x, y, z, 2, 0)
         }
         try update_in_front(f, mut level, state, x, y, z)
@@ -1296,12 +1404,12 @@ pub fn tick_block<L: BlockAccess + BlockLevel + RandomSource + PushUps>(e: Env, 
         if try diode_locked(f, level, state, x, y, z) {
             return
         }
-        let powered = f.get_bool(state, "powered")
+        let powered = f.state_powered(state)
         let on = try diode_input(f, level, state, x, y, z) > 0
         if powered and not on {
-            _ = level.set_block_limited(x, y, z, try f.with_bool(state, "powered", false), 2, UPDATE_LIMIT)
+            _ = level.set_block_limited(x, y, z, f.with_powered_fast(state, false), 2, UPDATE_LIMIT)
         } else if not powered {
-            _ = level.set_block_limited(x, y, z, try f.with_bool(state, "powered", true), 2, UPDATE_LIMIT)
+            _ = level.set_block_limited(x, y, z, f.with_powered_fast(state, true), 2, UPDATE_LIMIT)
             if not on {
                 level.schedule_block(block, x, y, z, diode_delay(f, state), VERY_HIGH)
             }
@@ -1313,8 +1421,8 @@ pub fn tick_block<L: BlockAccess + BlockLevel + RandomSource + PushUps>(e: Env, 
         return
     }
     if kind == "RedstoneLampBlock" {
-        if f.get_bool(state, "lit") and not try has_neighbour_signal(f, level, x, y, z, true) {
-            _ = level.set_block_limited(x, y, z, try f.with_bool(state, "lit", false), 2, UPDATE_LIMIT)
+        if f.state_lit(state) and not try has_neighbour_signal(f, level, x, y, z, true) {
+            _ = level.set_block_limited(x, y, z, f.with_lit_fast(state, false), 2, UPDATE_LIMIT)
         }
         return
     }
@@ -1339,10 +1447,10 @@ pub fn tick_block<L: BlockAccess + BlockLevel + RandomSource + PushUps>(e: Env, 
         // an anvil's hurts what it lands on by 2 a block fallen and at most 40, `falling`.
         let below = try level.state(f, x, y - 1, z)
         if falling_free(f, below) and y >= level.min_y() {
-            let falls = f.try_bool(state, String("waterlogged"), false)
-            let left = if f.is_water(state) { f.default_state(f.ids.water) } else { f.default_state(f.ids.air) }
+            let falls = if f.waterloggable(block) and f.state_waterlogged(state) { f.with_waterlogged(state, false) ?? state } else { state }
+            let left = if f.is_water(state) { f.ids.water_state } else { f.ids.air_state }
             if not may_fall(mut level, x, y, z, falls, left) { return }
-            let hurts: (f32, i32)? = if f.is_a(block, String("AnvilBlock")) { some((2.0f32, 40)) } else { none }
+            let hurts: (f32, i32)? = if f.is_anvil(block) { some((2.0f32, 40)) } else { none }
             if not level.begin_fall(x, y, z, falls, hurts) { return }
             _ = level.set_block_limited(x, y, z, left, 3, UPDATE_LIMIT)
             level.fall_block(x, y, z, falls, hurts)
@@ -1360,8 +1468,8 @@ pub fn tick_block<L: BlockAccess + BlockLevel + RandomSource + PushUps>(e: Env, 
         let now = try f.with_bool(try f.with_int(state, String("distance"), distance), String("bottom"), bottom)
         if distance == 7 {
             if f.get_int(state, "distance") == some(7) {
-                let falls = f.try_bool(now, String("waterlogged"), false)
-                let left = if f.is_water(now) { f.default_state(f.ids.water) } else { f.default_state(f.ids.air) }
+                let falls = if f.state_waterlogged(now) { f.with_waterlogged(now, false) ?? now } else { now }
+                let left = if f.is_water(now) { f.ids.water_state } else { f.ids.air_state }
                 if not may_fall(mut level, x, y, z, falls, left) { return }
                 if not level.begin_fall(x, y, z, falls, none) { return }
                 _ = level.set_block_limited(x, y, z, left, 3, UPDATE_LIMIT)
@@ -1541,13 +1649,8 @@ pub fn tick_block<L: BlockAccess + BlockLevel + RandomSource + PushUps>(e: Env, 
 }
 
 // The warning level of the shrieker at x, y, z, `warning_level`, 0 where it saves none (CAL-275).
-fn warning_level<L: BlockAccess>(level: L, x: i32, y: i32, z: i32) -> i32 {
-    let saved = level.block_entity_tag(x, y, z) else return 0
-    let Tag.Compound(m) = saved else return 0
-    if not m.contains("warning_level") {
-        return 0
-    }
-    return m["warning_level"].number_int() ?? 0
+fn warning_level<L: BlockLevel>(level: L, x: i32, y: i32, z: i32) -> i32 {
+    return level.block_entity_int(x, y, z, "warning_level") ?? 0
 }
 
 // `CrafterBlock.dispenseFrom` of the crafter `state` at x, y, z (CAL-124, CAL-338): its grid,
@@ -1558,10 +1661,12 @@ fn warning_level<L: BlockAccess>(level: L, x: i32, y: i32, z: i32) -> i32 {
 // by it. Where a plugin has to say first what the grid makes, it waits for that, unless it was
 // `asked` (CAL-2676).
 pub fn crafter_craft<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, asked: bool = false) ! Thrown {
-    let saved = level.block_entity_tag(x, y, z) else return
+    if not level.block_entity_has(x, y, z, "id") and level.block_entity_tag(x, y, z) == none {
+        return
+    }
     // Its loot to come isn't made, `asCraftInput` reading `getItems`, and its slots are empty
     // while it has a table, `tryLoadLootTable` (CAL-335).
-    if try holds_nothing(level, x, y, z) or has_loot_table(saved) {
+    if level.block_entity_list_len(x, y, z, "Items") == 0 or level.block_entity_has(x, y, z, "LootTable") {
         level.level_event(CRAFTER_FAIL, x, y, z, 0)
         return
     }
@@ -1626,12 +1731,6 @@ pub fn crafter_craft<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level
     }
     level.set_block_entity_value(x, y, z, "Items", Tag.List(items))
     try update_output_signal(f, mut level, f.block(state), x, y, z)
-}
-
-// Whether the saved block entity `saved` still has a loot table to make, `LootTable`.
-fn has_loot_table(saved: Tag) -> bool {
-    let Tag.Compound(m) = saved else return false
-    return m.contains("LootTable")
 }
 
 // The way a crafter `state` faces, its `orientation`'s `front`.
@@ -1768,14 +1867,16 @@ fn reset_tilt_with_notice<L: BlockAccess + BlockLevel + RandomSource, F: FnMut(L
 // `redstone_experiments`, facing that way, up for a diode's and as drawn for an observer's
 // (CAL-704).
 fn update_in_front<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32) ! Thrown {
-    try update_in_front_with_notice(f, mut level, state, x, y, z, |_| {})
+    try update_in_front_facing_with_notice(f, mut level, f.block(state), try facing_of(f, state), x, y, z, |_| {})
 }
 
 fn update_in_front_with_notice<L: BlockAccess + BlockLevel, F: FnMut(L.NoticeLevel)>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, notify: F) ! Thrown {
-    let facing = try facing_of(f, state)
+    try update_in_front_facing_with_notice(f, mut level, f.block(state), try facing_of(f, state), x, y, z, notify)
+}
+
+fn update_in_front_facing_with_notice<L: BlockAccess + BlockLevel, F: FnMut(L.NoticeLevel)>(f: Facts, level: mut L, block: u32, facing: i32, x: i32, y: i32, z: i32, notify: F) ! Thrown {
     let back = opposite(facing)
     let (fx, fy, fz) = (x + step_x(back), y + step_y(back), z + step_z(back))
-    let block = f.block(state)
     let up: i32? = if f.is_observer(block) { none } else { some(UP) }
     let o = level.initial_orientation(some(back), up)
     level.neighbour_changed_oriented_with_notice(fx, fy, fz, block, BlockPos { x: x, y: y, z: z }, o, notify)
@@ -1790,9 +1891,95 @@ fn torch_neighbours_with_notice<L: BlockAccess + BlockLevel, F: FnMut(L.NoticeLe
     let block = f.block(state)
     let front: i32? = if f.is_wall_torch(block) { some(opposite(try facing_of(f, state))) } else { none }
     let o = level.initial_orientation(front, some(UP))
+    let origin = some(BlockPos { x: x, y: y, z: z }.pack())
     for d in 0..6 {
-        level.update_neighbours_oriented_with_notice(x + step_x(d), y + step_y(d), z + step_z(d), block, with_front_of(o, d), notify, origin: some(BlockPos { x: x, y: y, z: z }.pack()))
+        level.update_neighbours_oriented_with_notice(x + step_x(d), y + step_y(d), z + step_z(d), block, with_front_of(o, d), notify, origin: origin)
     }
+}
+
+// Fast boolean `SignalGetter.hasSignal`: returns true on the first non-zero strong signal
+// instead of computing the max across all 6 faces of a redstone conductor.
+fn has_signal_fast<R: BlockAccess>(f: Facts, r: R, x: i32, y: i32, z: i32, d: i32, wires: bool, known_dir: i32 = -1, known_state: u32 = 0u32) -> bool ! Thrown {
+    if r.has_power_rule() {
+        return try has_signal(f, r, x, y, z, d, wires)
+    }
+    let state = try r.state(f, x, y, z)
+    let w = f.weak_signal(state, d)
+    if w != 0 {
+        if w <= 15 {
+            return true
+        }
+        if w != SIGNAL_FROM_WORLD or (wires and f.wire_power(state) > 0) {
+            if try vanilla_weak_of(f, r, state, x, y, z, d, wires) > 0 {
+                return true
+            }
+        }
+    }
+    if redstone_conductor_at(f, r, state, x, y, z) and f.passes_power(state) {
+        for sd in 0..6 {
+            let sx = x + step_x(sd)
+            let sy = y + step_y(sd)
+            let sz = z + step_z(sd)
+            let ns = if sd == known_dir { known_state } else { try r.state(f, sx, sy, sz) }
+            let st = f.strong_signal(ns, sd)
+            if st != 0 {
+                if st <= 15 {
+                    return true
+                }
+                if st != SIGNAL_FROM_WORLD or (wires and f.wire_power(ns) > 0) {
+                    if try vanilla_strong_of(f, r, ns, sx, sy, sz, sd, wires) > 0 {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    return false
+}
+
+// Fast boolean `SignalGetter.hasNeighborSignal`: stops on the first powered face and first
+// strong signal into any conducting neighbour.
+fn has_neighbour_signal_fast<R: BlockAccess>(f: Facts, r: R, x: i32, y: i32, z: i32, wires: bool) -> bool ! Thrown {
+    if r.has_power_rule() {
+        return try has_neighbour_signal(f, r, x, y, z, wires)
+    }
+    for d in 0..6 {
+        let nx = x + step_x(d)
+        let ny = y + step_y(d)
+        let nz = z + step_z(d)
+        let state = try r.state(f, nx, ny, nz)
+        let w = f.weak_signal(state, d)
+        if w != 0 {
+            if w <= 15 {
+                return true
+            }
+            if w != SIGNAL_FROM_WORLD or (wires and f.wire_power(state) > 0) {
+                if try vanilla_weak_of(f, r, state, nx, ny, nz, d, wires) > 0 {
+                    return true
+                }
+            }
+        }
+        if redstone_conductor_at(f, r, state, nx, ny, nz) and f.passes_power(state) {
+            for sd in 0..6 {
+                let sx = nx + step_x(sd)
+                let sy = ny + step_y(sd)
+                let sz = nz + step_z(sd)
+                let ns = try r.state(f, sx, sy, sz)
+                let st = f.strong_signal(ns, sd)
+                if st != 0 {
+                    if st <= 15 {
+                        return true
+                    }
+                    if st != SIGNAL_FROM_WORLD or (wires and f.wire_power(ns) > 0) {
+                        if try vanilla_strong_of(f, r, ns, sx, sy, sz, sd, wires) > 0 {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return false
 }
 
 // `RedstoneTorchBlock.hasNeighborSignal`: whether what the torch is on gives it a signal, the
@@ -1800,9 +1987,9 @@ fn torch_neighbours_with_notice<L: BlockAccess + BlockLevel, F: FnMut(L.NoticeLe
 fn torch_powered<R: BlockAccess>(f: Facts, r: R, state: u32, x: i32, y: i32, z: i32) -> bool ! Thrown {
     if f.is_wall_torch(f.block(state)) {
         let back = opposite(try facing_of(f, state))
-        return try has_signal(f, r, x + step_x(back), y + step_y(back), z + step_z(back), back, true)
+        return try has_signal_fast(f, r, x + step_x(back), y + step_y(back), z + step_z(back), back, true, opposite(back), state)
     }
-    return try has_signal(f, r, x, y - 1, z, DOWN, true)
+    return try has_signal_fast(f, r, x, y - 1, z, DOWN, true, UP, state)
 }
 
 // `RedstoneTorchBlock.tick`: the level's toggles more than 60 ticks old let go. A lit torch whose
@@ -1834,17 +2021,84 @@ fn diode_locked<R: BlockAccess>(f: Facts, r: R, state: u32, x: i32, y: i32, z: i
     return try repeater_locked(f, r, state, x, y, z)
 }
 
+fn repeater_locked_facing<R: BlockAccess>(f: Facts, r: R, facing: i32, x: i32, y: i32, z: i32) -> bool ! Thrown {
+    let cw = clockwise(facing)
+    let a = try control_input(f, r, x + step_x(cw), y, z + step_z(cw), cw, true, true)
+    if a > 0 and not r.has_power_rule() {
+        return true
+    }
+    let ccw = opposite(cw)
+    let b = try control_input(f, r, x + step_x(ccw), y, z + step_z(ccw), ccw, true, true)
+    return a.max(b) > 0
+}
+
+// `SignalGetter.getSignal` reusing an already-fetched `state` at `(x, y, z)` on the vanilla path.
+fn signal_of_state<R: BlockAccess>(f: Facts, r: R, state: u32, x: i32, y: i32, z: i32, d: i32, wires: bool) -> i32 ! Thrown {
+    if r.has_power_rule() {
+        return try signal(f, r, x, y, z, d, wires)
+    }
+    let given = try vanilla_weak_of(f, r, state, x, y, z, d, wires)
+    if redstone_conductor_at(f, r, state, x, y, z) and f.passes_power(state) {
+        return given.max(try strongly_powered(f, r, x, y, z, wires))
+    }
+    return given
+}
+
 /// `DiodeBlock.getInputSignal`: the signal of the block behind it, the way it faces, toward it,
 /// or that wire's power where that's more.
 pub fn diode_input<R: BlockAccess>(f: Facts, r: R, state: u32, x: i32, y: i32, z: i32) -> i32 ! Thrown {
     let facing = try facing_of(f, state)
     let (bx, by, bz) = (x + step_x(facing), y + step_y(facing), z + step_z(facing))
-    let s = try signal(f, r, bx, by, bz, facing, true)
+    let behind = try r.state(f, bx, by, bz)
+    let s = try signal_of_state(f, r, behind, bx, by, bz, facing, true)
     if s >= 15 {
         return s
     }
-    let behind = try r.state(f, bx, by, bz)
     return s.max(if f.block(behind) == f.ids.redstone_wire { f.wire_power(behind) } else { 0 })
+}
+
+// Whether `DiodeBlock.getInputSignal` is > 0 without computing exact strength when unneeded.
+fn has_diode_input_facing<R: BlockAccess>(f: Facts, r: R, state: u32, facing: i32, x: i32, y: i32, z: i32) -> bool ! Thrown {
+    if r.has_power_rule() {
+        return try diode_input(f, r, state, x, y, z) > 0
+    }
+    let (bx, by, bz) = (x + step_x(facing), y + step_y(facing), z + step_z(facing))
+    let behind = try r.state(f, bx, by, bz)
+    if f.block(behind) == f.ids.redstone_wire {
+        return f.wire_power(behind) > 0
+    }
+    let w = f.weak_signal(behind, facing)
+    if w != 0 {
+        if w <= 15 {
+            return true
+        }
+        if w != SIGNAL_FROM_WORLD or f.wire_power(behind) > 0 {
+            if try vanilla_weak_of(f, r, behind, bx, by, bz, facing, true) > 0 {
+                return true
+            }
+        }
+    }
+    if redstone_conductor_at(f, r, behind, bx, by, bz) and f.passes_power(behind) {
+        let opp = opposite(facing)
+        for d in 0..6 {
+            let sx = bx + step_x(d)
+            let sy = by + step_y(d)
+            let sz = bz + step_z(d)
+            let ns = if d == opp { state } else { try r.state(f, sx, sy, sz) }
+            let st = f.strong_signal(ns, d)
+            if st != 0 {
+                if st <= 15 {
+                    return true
+                }
+                if st != SIGNAL_FROM_WORLD or f.wire_power(ns) > 0 {
+                    if try vanilla_strong_of(f, r, ns, sx, sy, sz, d, true) > 0 {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    return false
 }
 
 // `RepeaterBlock.getDelay`: twice its `delay`.
@@ -1859,23 +2113,25 @@ fn diode_delay(f: Facts, state: u32) -> i32 {
 // with what it holds.
 fn diode_check<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32) ! Thrown {
     let block = f.block(state)
-    if f.signal_kind(block) == SIGNAL_COMPARATOR {
+    let sk = f.signal_kind(block)
+    if sk == SIGNAL_COMPARATOR {
         try comparator_check(f, mut level, state, x, y, z)
         return
     }
-    if f.signal_kind(block) != SIGNAL_REPEATER {
+    if sk != SIGNAL_REPEATER {
         fail Thrown { exception: "Unimplemented", message: "neighborChanged of {f.class_name(block)}" }
     }
-    if try diode_locked(f, level, state, x, y, z) {
+    if not level.has_power_rule() and level.will_tick_this_tick(block, x, y, z) {
         return
     }
+    let facing = try facing_of(f, state)
     let powered = f.state_powered(state)
-    let on = try diode_input(f, level, state, x, y, z) > 0
-    if powered == on or level.will_tick_this_tick(block, x, y, z) {
+    let on = try has_diode_input_facing(f, level, state, facing, x, y, z)
+    if powered == on or try repeater_locked_facing(f, level, facing, x, y, z) or level.will_tick_this_tick(block, x, y, z) {
         return
     }
     var priority = HIGH
-    if try diode_prioritized(f, level, state, x, y, z) {
+    if try diode_prioritized_facing(f, level, facing, x, y, z) {
         priority = EXTREMELY_HIGH
     } else if powered {
         priority = VERY_HIGH
@@ -1885,8 +2141,8 @@ fn diode_check<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, 
 
 // `DiodeBlock.shouldPrioritize`: whether the block in front of the diode is a diode that doesn't
 // face back into it.
-fn diode_prioritized<R: BlockAccess>(f: Facts, r: R, state: u32, x: i32, y: i32, z: i32) -> bool ! Thrown {
-    let front = opposite(try facing_of(f, state))
+fn diode_prioritized_facing<R: BlockAccess>(f: Facts, r: R, facing: i32, x: i32, y: i32, z: i32) -> bool ! Thrown {
+    let front = opposite(facing)
     let ahead = try r.state(f, x + step_x(front), y + step_y(front), z + step_z(front))
     let kind = f.signal_kind(f.block(ahead))
     return (kind == SIGNAL_REPEATER or kind == SIGNAL_COMPARATOR) and try facing_of(f, ahead) != front
@@ -1900,12 +2156,17 @@ fn comparator_check<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: 
     if level.will_tick_this_tick(block, x, y, z) {
         return
     }
-    try unpack_comparator_input(f, mut level, state, x, y, z)
-    let out = try comparator_signal(f, level, state, x, y, z)
-    if out == comparator_output(level, x, y, z) and f.get_bool(state, "powered") == try comparator_on(f, level, state, x, y, z) {
+    let facing = try facing_of(f, state)
+    let input = try unpack_comparator_input(f, mut level, facing, x, y, z)
+    let subtract = f.state_subtract(state)
+    let side = if input == 0 { 0 } else { try comparator_sides_facing(f, level, facing, x, y, z) }
+    let out = if input == 0 or side > input { 0 } else if subtract { input - side } else { input }
+    let on = out > 0
+    let old = comparator_output(level, x, y, z)
+    if out == old and f.state_powered(state) == on {
         return
     }
-    let priority = if try diode_prioritized(f, level, state, x, y, z) { HIGH } else { NORMAL }
+    let priority = if try diode_prioritized_facing(f, level, facing, x, y, z) { HIGH } else { NORMAL }
     level.schedule_block(block, x, y, z, 2, priority)
 }
 
@@ -1913,21 +2174,24 @@ fn comparator_check<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: 
 // changed, or it compares, it's powered or unpowered as it should be, with flags 2, and what's in
 // front told.
 pub fn comparator_refresh<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32) ! Thrown {
-    try unpack_comparator_input(f, mut level, state, x, y, z)
-    let out = try comparator_signal(f, level, state, x, y, z)
+    let facing = try facing_of(f, state)
+    let input = try unpack_comparator_input(f, mut level, facing, x, y, z)
+    let subtract = f.state_subtract(state)
+    let side = if input == 0 { 0 } else { try comparator_sides_facing(f, level, facing, x, y, z) }
+    let out = if input == 0 or side > input { 0 } else if subtract { input - side } else { input }
     let old = comparator_output(level, x, y, z)
     level.set_comparator_output(x, y, z, out)
-    if old == out and (f.get_name(state, "mode") ?? String()) != "compare" {
+    if old == out and subtract {
         return
     }
-    let on = try comparator_on(f, level, state, x, y, z)
-    let powered = f.get_bool(state, "powered")
+    let on = out > 0
+    let powered = f.state_powered(state)
     if powered and not on {
-        _ = level.set_block_limited(x, y, z, try f.with_bool(state, "powered", false), 2, UPDATE_LIMIT)
+        _ = level.set_block_limited(x, y, z, f.with_powered_fast(state, false), 2, UPDATE_LIMIT)
     } else if not powered and on {
-        _ = level.set_block_limited(x, y, z, try f.with_bool(state, "powered", true), 2, UPDATE_LIMIT)
+        _ = level.set_block_limited(x, y, z, f.with_powered_fast(state, true), 2, UPDATE_LIMIT)
     }
-    try update_in_front(f, mut level, state, x, y, z)
+    try update_in_front_facing_with_notice(f, mut level, f.block(state), facing, x, y, z, |_| {})
 }
 
 // The loot to come of each container the comparator `state` at x, y, z reads made, as its first
@@ -1935,11 +2199,11 @@ pub fn comparator_refresh<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, s
 // each container whose loot is to come that it meets made in turn, till it meets none; a
 // minecart's on a detector rail too, `unpackChestVehicleLootTable(null)` (CAL-789). Each block entity
 // it reads that waits in its chunk is promoted first, as its `getBlockEntity` promotes it, in the
-// order it's read (CAL-923).
-fn unpack_comparator_input<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32) ! Thrown {
+// order it's read (CAL-923). Returns the resolved comparator input signal.
+fn unpack_comparator_input<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, facing: i32, x: i32, y: i32, z: i32) -> i32 ! Thrown {
     for _ in 0..8 {
-        match comparator_input(f, level, state, x, y, z) {
-            ok(_) => return,
+        match comparator_input_facing(f, level, facing, x, y, z) {
+            ok(v) => return v,
             err(thrown) => {
                 let at = thrown.message.split_whitespace()
                 if thrown.exception == BLOCK_ENTITY_WAITING and at.len() == 3 {
@@ -1960,53 +2224,38 @@ fn unpack_comparator_input<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, 
             },
         }
     }
-}
-
-// `ComparatorBlock.calculateOutputSignal`: none without an input or with more at a side; else the
-// input, less what's at the sides where it subtracts.
-fn comparator_signal<R: BlockAccess>(f: Facts, r: R, state: u32, x: i32, y: i32, z: i32) -> i32 ! Thrown {
-    let input = try comparator_input(f, r, state, x, y, z)
-    if input == 0 {
-        return 0
-    }
-    let side = try comparator_sides(f, r, state, x, y, z)
-    if side > input {
-        return 0
-    }
-    return if (f.get_name(state, "mode") ?? String()) == "subtract" { input - side } else { input }
+    return try comparator_input_facing(f, level, facing, x, y, z)
 }
 
 // `ComparatorBlock.shouldTurnOn` of the comparator `state` at x, y, z, as `setPlacedBy` asks it,
 // the loot to come of the containers it reads made first.
 pub fn comparator_turns_on<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32) -> bool ! Thrown {
-    try unpack_comparator_input(f, mut level, state, x, y, z)
-    return try comparator_on(f, level, state, x, y, z)
-}
-
-// `ComparatorBlock.shouldTurnOn`: an input more than what's at the sides, or as much where it
-// compares.
-fn comparator_on<R: BlockAccess>(f: Facts, r: R, state: u32, x: i32, y: i32, z: i32) -> bool ! Thrown {
-    let input = try comparator_input(f, r, state, x, y, z)
+    let facing = try facing_of(f, state)
+    let input = try unpack_comparator_input(f, mut level, facing, x, y, z)
     if input == 0 {
         return false
     }
-    let side = try comparator_sides(f, r, state, x, y, z)
+    let side = try comparator_sides_facing(f, level, facing, x, y, z)
     if input > side {
         return true
     }
-    return input == side and (f.get_name(state, "mode") ?? String()) == "compare"
+    return input == side and not f.state_subtract(state)
 }
 
 // `ComparatorBlock.getInputSignal`: what the block behind it gives, as a diode's input, or what a
 // comparator reads of it where it has that, `getAnalogOutputSignal`. Under 15, through a redstone
 // conductor behind it, the more of what it reads of the block past that, where it has that, and
 // of the one item frame on that block facing the comparator's way, `getItemFrame` (CAL-354).
-fn comparator_input<R: BlockAccess>(f: Facts, r: R, state: u32, x: i32, y: i32, z: i32) -> i32 ! Thrown {
-    let s = try diode_input(f, r, state, x, y, z)
-    let facing = try facing_of(f, state)
+fn comparator_input_facing<R: BlockAccess>(f: Facts, r: R, facing: i32, x: i32, y: i32, z: i32) -> i32 ! Thrown {
     let (bx, bz) = (x + step_x(facing), z + step_z(facing))
     let behind = try r.state(f, bx, y, bz)
-    if f.has_analog_output(f.block(behind)) {
+    let has_analog = f.has_analog_output(f.block(behind))
+    if has_analog and not r.has_power_rule() {
+        return try analog_output(f, r, behind, bx, y, bz, opposite(facing))
+    }
+    let sig = try signal_of_state(f, r, behind, bx, y, bz, facing, true)
+    let s = if sig >= 15 { sig } else { sig.max(if f.block(behind) == f.ids.redstone_wire { f.wire_power(behind) } else { 0 }) }
+    if has_analog {
         return try analog_output(f, r, behind, bx, y, bz, opposite(facing))
     }
     if s < 15 and redstone_conductor_at(f, r, behind, bx, y, bz) {
@@ -2029,10 +2278,13 @@ fn comparator_input<R: BlockAccess>(f: Facts, r: R, state: u32, x: i32, y: i32, 
 
 // `DiodeBlock.getAlternateSignal`: the most its two sides give it, clockwise first, as
 // `getControlInputSignal` reads them, from any source.
-fn comparator_sides<R: BlockAccess>(f: Facts, r: R, state: u32, x: i32, y: i32, z: i32) -> i32 ! Thrown {
-    let cw = clockwise(try facing_of(f, state))
-    let ccw = opposite(cw)
+fn comparator_sides_facing<R: BlockAccess>(f: Facts, r: R, facing: i32, x: i32, y: i32, z: i32) -> i32 ! Thrown {
+    let cw = clockwise(facing)
     let a = try control_input(f, r, x + step_x(cw), y, z + step_z(cw), cw, false, true)
+    if a >= 15 and not r.has_power_rule() {
+        return 15
+    }
+    let ccw = opposite(cw)
     let b = try control_input(f, r, x + step_x(ccw), y, z + step_z(ccw), ccw, false, true)
     return a.max(b)
 }
@@ -2041,24 +2293,24 @@ fn comparator_sides<R: BlockAccess>(f: Facts, r: R, state: u32, x: i32, y: i32, 
 // orientation `o`: where the world has `redstone_experiments`, a new
 // `ExperimentalRedstoneWireEvaluator`'s, shape updating the wires around it where
 // `shape_update_initial`; else the default evaluator's, which reads neither (CAL-704).
-fn update_power_strength_with_notice<L: BlockAccess + BlockLevel + RandomSource, F: FnMut(L.NoticeLevel)>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, o: Orientation?, shape_update_initial: bool, notify: F) ! Thrown {
+fn update_power_strength_with_notice<L: BlockAccess + BlockLevel + RandomSource, F: FnMut(L.NoticeLevel)>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, o: Orientation?, shape_update_initial: bool, state_verified: bool, can_mark: bool, notify: F) ! Thrown {
     if level.redstone_experiments() {
         try experimental_power_with_notice(f, mut level, x, y, z, o, shape_update_initial, notify)
         return
     }
     if level.has_power_rule() {
-        try wire_power_with_notice<L, F, ROUTED_POWER>(f, mut level, state, x, y, z, notify)
+        try wire_power_with_notice<L, F, ROUTED_POWER>(f, mut level, state, x, y, z, state_verified, false, true, notify)
         return
     }
-    try wire_power_with_notice<L, F, VANILLA_POWER>(f, mut level, state, x, y, z, notify)
+    try wire_power_with_notice<L, F, VANILLA_POWER>(f, mut level, state, x, y, z, state_verified, can_mark, true, notify)
 }
 
 // `DefaultRedstoneWireEvaluator.updatePowerStrength`: where the power the wire at x, y, z should
 // have, `calculateTargetStrength`, isn't `state`'s, it's set, with flags 2, if the wire's still
 // `state`, and the blocks around it and the six beside it told, in the order a `HashSet` of them
 // gives.
-fn wire_power_with_notice<L: BlockAccess + BlockLevel, F: FnMut(L.NoticeLevel), const ROUTED: usize>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, notify: F) ! Thrown {
-    if ROUTED == VANILLA_POWER and level.wire_stable_hit(x, y, z) {
+fn wire_power_with_notice<L: BlockAccess + BlockLevel, F: FnMut(L.NoticeLevel), const ROUTED: usize>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, state_verified: bool, can_mark: bool, check_hit: bool, notify: F) ! Thrown {
+    if ROUTED == VANILLA_POWER and check_hit and can_mark and level.wire_stable_hit(x, y, z) {
         return
     }
     let target = if ROUTED == ROUTED_POWER {
@@ -2066,27 +2318,31 @@ fn wire_power_with_notice<L: BlockAccess + BlockLevel, F: FnMut(L.NoticeLevel), 
     } else if let t = level.fast_wire_target(f, x, y, z) {
         t
     } else {
-        try wire_target<L, ROUTED>(f, level, x, y, z)
+        try wire_target_vanilla(f, level, x, y, z, state_verified and f.block(state) == f.ids.redstone_wire)
     }
     let old = f.wire_power(state)
     if old == target {
-        if ROUTED == VANILLA_POWER { level.wire_stable_mark(x, y, z) }
+        if ROUTED == VANILLA_POWER and can_mark {
+            level.wire_stable_mark(x, y, z)
+        }
         return
     }
-    if try level.state(f, x, y, z) == state {
-        let power = if level.listens_wire_power() {
+    if state_verified or try level.state(f, x, y, z) == state {
+        let (edits_before, rev_before) = level.wire_rev_stamp()
+        let listens = level.listens_wire_power()
+        let power = if listens {
             let edited = level.edit_wire_power(x, y, z, old, target)
             if edited == old { return }
             edited
         } else { target }
-        let (edits_before, rev_before) = level.wire_rev_stamp()
         _ = level.set_block_with_notice(x, y, z, f.wire_with_power(state, power), 2, UPDATE_LIMIT, notify)
         let (edits_after, rev_after) = level.wire_rev_stamp()
-        if ROUTED == VANILLA_POWER and power == target and edits_after == edits_before + 1 and rev_after == rev_before {
+        if ROUTED == VANILLA_POWER and can_mark and not listens and power == target and edits_after == edits_before + 1 and rev_after == rev_before {
             level.wire_stable_mark(x, y, z)
         }
     }
     let wire = f.ids.redstone_wire
+    let origin = some(BlockPos { x: x, y: y, z: z }.pack())
     let b0 = bucket_of(x, y, z)
     let b1 = bucket_of(x, y - 1, z)
     let b2 = bucket_of(x, y + 1, z)
@@ -2094,15 +2350,105 @@ fn wire_power_with_notice<L: BlockAccess + BlockLevel, F: FnMut(L.NoticeLevel), 
     let b4 = bucket_of(x, y, z + 1)
     let b5 = bucket_of(x - 1, y, z)
     let b6 = bucket_of(x + 1, y, z)
-    for bucket in 0u32..16 {
+    var mask = (1u32 << b0) | (1u32 << b1) | (1u32 << b2) | (1u32 << b3) | (1u32 << b4) | (1u32 << b5) | (1u32 << b6)
+    while mask != 0u32 {
+        let bucket = u32.wrap(mask.trailing_zeros())
+        mask = mask & (mask - 1u32)
         if b0 == bucket { level.update_neighbours_with_notice(x, y, z, wire, notify, none) }
-        if b1 == bucket { level.update_neighbours_with_notice(x, y - 1, z, wire, notify, origin: some(BlockPos { x: x, y: y, z: z }.pack())) }
-        if b2 == bucket { level.update_neighbours_with_notice(x, y + 1, z, wire, notify, origin: some(BlockPos { x: x, y: y, z: z }.pack())) }
-        if b3 == bucket { level.update_neighbours_with_notice(x, y, z - 1, wire, notify, origin: some(BlockPos { x: x, y: y, z: z }.pack())) }
-        if b4 == bucket { level.update_neighbours_with_notice(x, y, z + 1, wire, notify, origin: some(BlockPos { x: x, y: y, z: z }.pack())) }
-        if b5 == bucket { level.update_neighbours_with_notice(x - 1, y, z, wire, notify, origin: some(BlockPos { x: x, y: y, z: z }.pack())) }
-        if b6 == bucket { level.update_neighbours_with_notice(x + 1, y, z, wire, notify, origin: some(BlockPos { x: x, y: y, z: z }.pack())) }
+        if b1 == bucket { level.update_neighbours_with_notice(x, y - 1, z, wire, notify, origin: origin) }
+        if b2 == bucket { level.update_neighbours_with_notice(x, y + 1, z, wire, notify, origin: origin) }
+        if b3 == bucket { level.update_neighbours_with_notice(x, y, z - 1, wire, notify, origin: origin) }
+        if b4 == bucket { level.update_neighbours_with_notice(x, y, z + 1, wire, notify, origin: origin) }
+        if b5 == bucket { level.update_neighbours_with_notice(x - 1, y, z, wire, notify, origin: origin) }
+        if b6 == bucket { level.update_neighbours_with_notice(x + 1, y, z, wire, notify, origin: origin) }
     }
+}
+
+// Single-pass vanilla `calculateTargetStrength`: mirrors `fast_wire_target` across chunk
+// boundaries and block-entity neighbours without re-reading the four horizontal neighbours,
+// the block above, the wire itself, or the four floor neighbours under a conducting floor.
+fn wire_target_vanilla<R: BlockAccess>(f: Facts, r: R, x: i32, y: i32, z: i32, self_is_wire: bool) -> i32 ! Thrown {
+    var most = 0
+    var wire_most = 0
+    var floor = [0u32; 4]
+    var have_floor = false
+    var above_conducts = false
+    for d in 0..6 {
+        let nx = x + step_x(d)
+        let ny = y + step_y(d)
+        let nz = z + step_z(d)
+        let ns = try r.state(f, nx, ny, nz)
+        let w = f.weak_signal(ns, d)
+        var given = 0
+        if w <= 15 {
+            given = i32(w)
+        } else if w != SIGNAL_FROM_WORLD {
+            given = try vanilla_weak_of(f, r, ns, nx, ny, nz, d, false)
+        }
+        let cond = redstone_conductor_at(f, r, ns, nx, ny, nz)
+        if d == 1 {
+            above_conducts = cond
+        }
+        if cond and given < 15 and f.passes_power(ns) {
+            let opp = opposite(d)
+            for d2 in 0..6 {
+                if self_is_wire and d2 == opp {
+                    continue
+                }
+                let n2x = nx + step_x(d2)
+                let n2y = ny + step_y(d2)
+                let n2z = nz + step_z(d2)
+                let s2 = try r.state(f, n2x, n2y, n2z)
+                if d == 0 and d2 >= 2 {
+                    floor[usize.wrap(d2 - 2)] = s2
+                }
+                let st = f.strong_signal(s2, d2)
+                if st == 0 or st == SIGNAL_FROM_WORLD {
+                    continue
+                }
+                let sig = if st <= 15 { i32(st) } else { try vanilla_strong_of(f, r, s2, n2x, n2y, n2z, d2, false) }
+                if sig > given {
+                    given = sig
+                    if given >= 15 {
+                        return 15
+                    }
+                }
+            }
+            if d == 0 {
+                have_floor = true
+            }
+        }
+        if given >= 15 {
+            return 15
+        }
+        if given > most {
+            most = given
+        }
+        if d >= 2 {
+            let wp = f.wire_power(ns)
+            if wp > wire_most {
+                wire_most = wp
+            }
+            if wire_most < 15 and most < 14 {
+                if cond {
+                    if not above_conducts {
+                        let up_p = f.wire_power(try r.state(f, nx, y + 1, nz))
+                        if up_p > wire_most {
+                            wire_most = up_p
+                        }
+                    }
+                } else {
+                    let below = if have_floor { floor[usize.wrap(d - 2)] } else { try r.state(f, nx, y - 1, nz) }
+                    let dn_p = f.wire_power(below)
+                    if dn_p > wire_most {
+                        wire_most = dn_p
+                    }
+                }
+            }
+        }
+    }
+    let inc = if wire_most > 0 { wire_most - 1 } else { 0 }
+    return most.max(inc)
 }
 
 // `calculateTargetStrength`: the most the blocks around give it, read with wire not signalling,
@@ -2110,8 +2456,8 @@ fn wire_power_with_notice<L: BlockAccess + BlockLevel, F: FnMut(L.NoticeLevel), 
 // `getIncomingWireSignal`.
 fn wire_target<R: BlockAccess, const ROUTED: usize>(f: Facts, r: R, x: i32, y: i32, z: i32) -> i32 ! Thrown {
     let s = try best_neighbour_signal_with<R, ROUTED>(f, r, x, y, z, false)
-    if s == 15 {
-        return 15
+    if s >= 14 {
+        return s
     }
     return s.max(try incoming_wire(f, r, x, y, z))
 }
@@ -2128,6 +2474,9 @@ fn incoming_wire<R: BlockAccess>(f: Facts, r: R, x: i32, y: i32, z: i32) -> i32 
         let (nx, nz) = (x + step_x(d), z + step_z(d))
         let next = try r.state(f, nx, y, nz)
         most = most.max(wire_power_of(f, next))
+        if most >= 15 {
+            return 14
+        }
         if redstone_conductor_at(f, r, next, nx, y, nz) {
             if not above_checked {
                 above_checked = true
@@ -2136,9 +2485,15 @@ fn incoming_wire<R: BlockAccess>(f: Facts, r: R, x: i32, y: i32, z: i32) -> i32 
             }
             if not above_conducts {
                 most = most.max(wire_power_of(f, try r.state(f, nx, y + 1, nz)))
+                if most >= 15 {
+                    return 14
+                }
             }
         } else {
             most = most.max(wire_power_of(f, try r.state(f, nx, y - 1, nz)))
+            if most >= 15 {
+                return 14
+            }
         }
     }
     return (most - 1).max(0)
@@ -2181,8 +2536,9 @@ fn corner_change_with_notice<L: BlockAccess + BlockLevel, F: FnMut(L.NoticeLevel
         return
     }
     level.update_neighbours_with_notice(x, y, z, wire, notify, none)
+    let origin = some(BlockPos { x: x, y: y, z: z }.pack())
     for d in 0..6 {
-        level.update_neighbours_with_notice(x + step_x(d), y + step_y(d), z + step_z(d), wire, notify, origin: some(BlockPos { x: x, y: y, z: z }.pack()))
+        level.update_neighbours_with_notice(x + step_x(d), y + step_y(d), z + step_z(d), wire, notify, origin: origin)
     }
 }
 
@@ -2273,9 +2629,11 @@ fn fire_tick<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, s
     if not try can_survive(e, level, state, x, y, z) {
         _ = try remove_block(f, mut level, x, y, z)
     }
-    let forever = f.in_set(try level.state(f, x, y - 1, z), f.tag(level.infiniburn()))
+    let below = try level.state(f, x, y - 1, z)
+    let forever = f.in_named_tag(below, level.infiniburn())
     let age = f.get_int(state, String("age")) ?? 0
-    if not forever and level.raining() and try near_rain(mut level, x, y, z) and level.next_float() < 0.2f32 + f32.nearest(age) * 0.03f32 {
+    let raining = level.raining()
+    if not forever and raining and try near_rain(mut level, x, y, z) and level.next_float() < 0.2f32 + f32.nearest(age) * 0.03f32 {
         _ = try remove_block(f, mut level, x, y, z)
         return
     }
@@ -2290,7 +2648,7 @@ fn fire_tick<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, s
             }
             return
         }
-        if age == 15 and level.next_int_below(4) == 0 and not f.can_burn(try level.state(f, x, y - 1, z)) {
+        if age == 15 and level.next_int_below(4) == 0 and not f.can_burn(below) {
             _ = try remove_block(f, mut level, x, y, z)
             return
         }
@@ -2304,6 +2662,9 @@ fn fire_tick<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, s
     try burn_out(f, mut level, x, y, z - 1, 300 - fewer, age)
     try burn_out(f, mut level, x, y, z + 1, 300 - fewer, age)
     let difficulty = level.difficulty()
+    // 5x8x5 stack cache covering dx in [-2, 2], dz in [-2, 2], dy in [-2, 5] for `ignite_odds_at`.
+    // Eliminates ~3.5x duplicate `level.state` reads; invalidated whenever fire is placed.
+    var cache: [u32; 200] = [u32.MAX; 200]
     for dx in -1..2 {
         for dz in -1..2 {
             for dy in -1..5 {
@@ -2312,7 +2673,7 @@ fn fire_tick<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, s
                 }
                 let rate = if dy > 1 { 100 + (dy - 1) * 100 } else { 100 }
                 let (tx, ty, tz) = (x + dx, y + dy, z + dz)
-                let ignite = try ignite_odds_at(f, level, tx, ty, tz)
+                let ignite = try ignite_odds_cached(f, level, mut cache, x, y, z, dx, dy, dz)
                 if ignite <= 0 {
                     continue
                 }
@@ -2320,10 +2681,11 @@ fn fire_tick<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, s
                 if burnout {
                     odds /= 2
                 }
-                if odds > 0 and level.next_int_below(rate) <= odds and not (level.raining() and try near_rain(mut level, tx, ty, tz)) {
+                if odds > 0 and level.next_int_below(rate) <= odds and not (raining and try near_rain(mut level, tx, ty, tz)) {
                     let spread = (age + level.next_int_below(5) / 4).min(15)
                     let fire = try fire_with_age(f, level, tx, ty, tz, spread)
                     _ = level.set_block_limited(tx, ty, tz, fire, 3, UPDATE_LIMIT)
+                    cache = [u32.MAX; 200]
                 }
             }
         }
@@ -2335,14 +2697,15 @@ fn fire_tick<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, s
 // draw of 5 older than the fire `age` by it; else it's gone, `removeBlock`. TNT that burns is
 // primed, `TntBlock.prime` (CAL-182).
 fn burn_out<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L, x: i32, y: i32, z: i32, chance: i32, age: i32) ! Thrown {
-    let odds = f.burn_odds(try level.state(f, x, y, z))
+    let old = try level.state(f, x, y, z)
+    let odds = if f.is_air(old) { 0 } else { f.burn_odds(old) }
     if level.next_int_below(chance) >= odds {
         return
     }
-    let old = try level.state(f, x, y, z)
+    let is_tnt = (f.exp_flags(f.block(old)) & EXP_TNT) != 0u16
     let was = level.recause(CAUSE_FIRE_BURN)
     // TNT that a plugin keeps from being primed doesn't burn (CAL-2896).
-    if level.change_refused(x, y, z, old) or not level.let_change(WorkAsk.BlockBurn, x, y, z, f.ids.air_state) or (f.is_a(f.block(old), "TntBlock") and not level.may_prime(x, y, z, none, false)) {
+    if level.change_refused(x, y, z, old) or not level.let_change(WorkAsk.BlockBurn, x, y, z, f.ids.air_state) or (is_tnt and not level.may_prime(x, y, z, none, false)) {
         _ = level.recause(was)
         return
     }
@@ -2354,7 +2717,7 @@ fn burn_out<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L, 
         _ = try remove_block(f, mut level, x, y, z)
     }
     _ = level.recause(was)
-    if f.is_a(f.block(old), "TntBlock") and level.let_prime(x, y, z, "fire", none, none) {
+    if is_tnt and level.let_prime(x, y, z, "fire", none, none) {
         _ = level.prime_tnt(x, y, z, none, false)
     }
 }
@@ -2367,22 +2730,37 @@ fn near_rain<L: BlockLevel>(level: mut L, x: i32, y: i32, z: i32) -> bool ! Thro
 // `FireBlock.isValidFireLocation`: something fire burns on one of the six sides of `x`, `y`, `z`.
 fn fire_location<R: BlockAccess>(f: Facts, r: R, x: i32, y: i32, z: i32) -> bool ! Thrown {
     for d in 0..6 {
-        if f.can_burn(try r.state(f, x + step_x(d), y + step_y(d), z + step_z(d))) {
+        let st = try r.state(f, x + step_x(d), y + step_y(d), z + step_z(d))
+        if not f.is_air(st) and f.can_burn(st) {
             return true
         }
     }
     return false
 }
 
+fn cached_fire_state<R: BlockAccess>(f: Facts, r: R, cache: mut [u32; 200], ox: i32, oy: i32, oz: i32, rx: i32, ry: i32, rz: i32) -> u32 ! Thrown {
+    let idx = usize.wrap((ry + 2) * 25 + (rz + 2) * 5 + (rx + 2))
+    let hit = cache[idx]
+    if hit != u32.MAX {
+        return hit
+    }
+    let st = try r.state(f, ox + rx, oy + ry, oz + rz)
+    cache[idx] = st
+    return st
+}
+
 // `FireBlock.getIgniteOdds(level, pos)`: 0 where the block isn't air, `isEmptyBlock`; else the
 // most of the ignite odds of the six beside it.
-fn ignite_odds_at<R: BlockAccess>(f: Facts, r: R, x: i32, y: i32, z: i32) -> i32 ! Thrown {
-    if not f.is_air(try r.state(f, x, y, z)) {
+fn ignite_odds_cached<R: BlockAccess>(f: Facts, r: R, cache: mut [u32; 200], ox: i32, oy: i32, oz: i32, dx: i32, dy: i32, dz: i32) -> i32 ! Thrown {
+    if not f.is_air(try cached_fire_state(f, r, mut cache, ox, oy, oz, dx, dy, dz)) {
         return 0
     }
     var most = 0
     for d in 0..6 {
-        most = most.max(f.ignite_odds(try r.state(f, x + step_x(d), y + step_y(d), z + step_z(d))))
+        let st = try cached_fire_state(f, r, mut cache, ox, oy, oz, dx + step_x(d), dy + step_y(d), dz + step_z(d))
+        if not f.is_air(st) {
+            most = most.max(f.ignite_odds(st))
+        }
     }
     return most
 }
@@ -2404,11 +2782,10 @@ pub fn liquid_tick<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u
     }
     let below = try level.state(f, x, y - 1, z)
     let column = f.ids.bubble_column
-    if not f.is(state, column) and not f.is(below, column) and not f.enables_bubble_push_up(below) and not f.enables_bubble_drag_down(below) {
+    if not f.is(state, column) and not f.is(below, column) and not f.enables_bubble_push_up(below) and not f.enables_bubble_drag_down(below) and not f.is(try level.state(f, x, y + 1, z), column) {
         return
     }
-    let here = try level.state(f, x, y, z)
-    try update_column(f, mut level, x, y, z, here, below)
+    try update_column(f, mut level, x, y, z, state, below)
 }
 
 // `BubbleColumnBlock.updateColumn`: where the block at `x`, `y`, `z`, `here`, can hold a bubble
@@ -2417,16 +2794,16 @@ pub fn liquid_tick<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u
 // where a column has nothing below to keep it; else as it is. Then each block above that can hold
 // a column is set the same, up to the first that can't, or that's already that.
 fn update_column<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, x: i32, y: i32, z: i32, here: u32, below: u32) ! Thrown {
-    let column = try f.named_block("bubble_column")
+    let column = f.ids.bubble_column
     if not can_occupy(f, column, here) {
         return
     }
     var made = here
     if f.is(below, column) {
         made = below
-    } else if f.in_tag(below, "minecraft:enables_bubble_column_push_up") {
+    } else if f.enables_bubble_push_up(below) {
         made = try f.with_bool(f.default_state(column), String("drag"), false)
-    } else if f.in_tag(below, "minecraft:enables_bubble_column_drag_down") {
+    } else if f.enables_bubble_drag_down(below) {
         made = try f.with_bool(f.default_state(column), String("drag"), true)
     } else if f.is(here, column) {
         made = f.ids.water_state
@@ -2451,7 +2828,7 @@ fn liquid_changed<L: BlockAccess + BlockLevel + RandomSource, F: FnMut(L.NoticeL
     // `shouldBubbleColumnOccupy`, then `tryScheduleBubbleBlockColumn`.
     if f.bubble_column_can_occupy(state) and f.is_source(state) and f.fluid_amount(state) == 8 {
         let below = try level.state(f, x, y - 1, z)
-        if f.in_tag(below, "minecraft:enables_bubble_column_drag_down") or f.in_tag(below, "minecraft:enables_bubble_column_push_up") {
+        if f.enables_bubble_drag_down(below) or f.enables_bubble_push_up(below) {
             level.schedule_block(f.block(state), x, y, z, 20, 0)
         }
     }
@@ -2474,14 +2851,16 @@ fn should_spread<L: BlockAccess + BlockLevel + RandomSource, F: FnMut(L.NoticeLe
     let Env { facts: f, .. } = e
     let fluid = f.fluid(state)
     if fluid == LAVA_FLUID {
-        let soul_soil = f.is(try level.state(f, x, y - 1, z), f.ids.soul_soil)
+        var soul_soil_checked = false
+        var soul_soil = false
         let turners = f.lava_turners()
         var i = 0
         while i < 5 {
             let d = opposite(flow_direction(i))
             let there = try level.state(f, x + step_x(d), y + step_y(d), z + step_z(d))
-            if f.fluid_in_water_tag(f.fluid(there)) {
-                let into = if f.is_source(try level.state(f, x, y, z)) { f.ids.obsidian } else { f.ids.cobblestone }
+            let tf = f.fluid(there)
+            if f.fluid_in_water_tag(tf) {
+                let into = if f.is_source(state) { f.ids.obsidian } else { f.ids.cobblestone }
                 if forms(mut level, x, y, z) {
                     let was = level.recause(CAUSE_FLUID_FORM)
                     if level.set_block_with_notice(x, y, z, f.default_state(into), 3, 512, notify) { level.level_event(LAVA_FIZZ, x, y, z, 0) }
@@ -2489,17 +2868,23 @@ fn should_spread<L: BlockAccess + BlockLevel + RandomSource, F: FnMut(L.NoticeLe
                 }
                 return false
             }
-            if soul_soil and f.is(there, f.ids.blue_ice) {
-                if forms(mut level, x, y, z) {
-                    let was = level.recause(CAUSE_FLUID_FORM)
-                    if level.set_block_with_notice(x, y, z, f.default_state(f.ids.basalt), 3, 512, notify) { level.level_event(LAVA_FIZZ, x, y, z, 0) }
-                    _ = level.recause(was)
+            if f.is(there, f.ids.blue_ice) {
+                if not soul_soil_checked {
+                    soul_soil_checked = true
+                    soul_soil = f.is(try level.state(f, x, y - 1, z), f.ids.soul_soil)
                 }
-                return false
+                if soul_soil {
+                    if forms(mut level, x, y, z) {
+                        let was = level.recause(CAUSE_FLUID_FORM)
+                        if level.set_block_with_notice(x, y, z, f.default_state(f.ids.basalt), 3, 512, notify) { level.level_event(LAVA_FIZZ, x, y, z, 0) }
+                        _ = level.recause(was)
+                    }
+                    return false
+                }
             }
-            if turners != 0 and turners >> f.fluid(there) & 1 != 0 {
-                if let (source, flowing) = f.own_fluid_turns_lava(f.fluid(there)) {
-                    let into = if f.is_source(try level.state(f, x, y, z)) { source } else { flowing }
+            if turners != 0 and turners >> tf & 1 != 0 {
+                if let (source, flowing) = f.own_fluid_turns_lava(tf) {
+                    let into = if f.is_source(state) { source } else { flowing }
                     _ = level.set_block_with_notice(x, y, z, into, 3, 512, notify)
                     level.level_event(LAVA_FIZZ, x, y, z, 0)
                     return false
@@ -2528,5 +2913,5 @@ fn should_spread<L: BlockAccess + BlockLevel + RandomSource, F: FnMut(L.NoticeLe
 /// `FallingBlock.isFree`: whether a falling block goes on through `state`, air, fire, what's
 /// `liquid()`, water, lava or a bubble column (CAL-1338), or what can be replaced (CAL-243).
 pub fn falling_free(f: Facts, state: u32) -> bool {
-    return f.is_air(state) or f.in_tag(state, "minecraft:fire") or f.is_liquid(state) or f.replaceable(state)
+    return f.is_air(state) or f.in_fire(state) or f.is_liquid(state) or f.replaceable(state)
 }

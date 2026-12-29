@@ -120,6 +120,25 @@ Usa rutas como `craft/rank` con letras ASCII minúsculas, dígitos, `_`, `-`, `.
 
 `copy_to(mut target, false)` conserva los valores existentes. Pasa `true` para sobrescribir los que coincidan. `bytes()` codifica un único compuesto NBT sin nombre con rutas relativas. `read_bytes(bytes)` sustituye el contenido y `read_bytes(bytes, false)` lo combina dando prioridad a los valores entrantes en caso de conflicto. El límite es de 64 contenedores anidados y 2 MiB tanto para los datos codificados como para la memoria contabilizada. Si la importación falla, el contenido queda intacto.
 
+### Datos de una entidad de bloque propia {#data-on-a-custom-block-entity}
+
+Usa `BlockIdentity` con un tipo registrado por tu plugin. Al colocar el bloque, llama a `initialize` con un número de serie positivo nuevo. En una llamada de región posterior, `load_data(ctx, serial)` comprueba el tipo, el mundo, la posición y el número de serie. Devuelve un `PersistentData` vacío si aún no hay registro.
+
+`save_data` requiere `world_write` y sustituye el registro completo cuando la llamada termina bien. Hasta entonces `load_data` devuelve el anterior, así que carga una vez, modifica el registro y guárdalo. Si guardas varias veces en una llamada, vale la última. Usa `remove` o `clear` para quitar claves. La entidad de bloque completa debe caber en 1 MiB; si no, el guardado falla con `budget_exceeded`. Un bloque que ocupe el lugar de este empieza con un registro vacío. Uno que no se puede leer falla con `bad_layout`, y guardar un `PersistentData` vacío lo restablece.
+
+La sincronización está activada por defecto. Registra el tipo con `sync:0b` para excluir el registro de las actualizaciones normales del cliente. Los comandos y las copias de seguridad pueden copiar los datos. Guarda los secretos y verifica la propiedad por separado.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.block_instances.{BlockIdentity}
+
+pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) ! AbiError {
+    var data = try machine.load_data(ctx, serial)
+    if enabled { try data.set("enabled", true) } else { try data.remove("enabled") }
+    try machine.save_data(ctx, serial, data)
+}
+```
+
 ## Llamadas de datos {#data-calls}
 
 Funcionan en una región y en la instancia global, y requieren `persistence`.
@@ -166,6 +185,8 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 ```
 
 `keys()` enumera los nombres de una sección y `paths()`, la ruta de cada clave en todos los niveles. `set_defaults` y `add_default` aportan valores de reserva. `is_set` los ignora y `has` los incluye. `section` devuelve una copia independiente. `set` y `remove` modifican la copia en memoria. `encode()` genera TOML validado sin comentarios ni valores de reserva. Durante la carga, `write_defaults` añade a `config.toml` los valores de la sección que falten en el archivo, incluidos los de reserva.
+
+`get_bools` lee un arreglo de booleanos y `get_numbers` uno de enteros o números de coma flotante. Basta un valor del tipo incorrecto para que falle la lectura. `fill_defaults` completa los valores predeterminados que faltan, incluso dentro de las tablas. Conserva intactos los arreglos existentes. Para combinar capas, llama a `set_defaults` con los valores que deben prevalecer y luego a `fill_defaults` con los siguientes. `get_defaults()` devuelve una copia independiente de los valores predeterminados, incluidos los que ocultan los ajustes actuales.
 
 ## Ajustes de ocultación de minerales del servidor {#server-ore-settings}
 

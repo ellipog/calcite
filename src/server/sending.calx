@@ -25,7 +25,7 @@ module server.sending
 import chat.component.{Component}
 import plugin.block_views.{BlockView}
 import protocol.codec.{Encoder, frame_body_into, preframe_plain_into}
-import protocol.compression.{decompress}
+import protocol.compression.{DeflateScratch, compress_with_deflate, decompress_borrowed}
 import protocol.frame.{MAX_FRAME}
 import protocol.play.{BlockEntityInfo, ClientboundLevelChunkWithLight, ClientboundSectionBlocksUpdate, LightData}
 import protocol.state.{State}
@@ -148,7 +148,6 @@ pub struct PendingChunk {
 /// Serializes a `ClientboundLevelChunkWithLight` packet (ID and fields) from immutable chunk data,
 /// with the blocks `hiding` hides sent as its anti-xray sends them (D2490).
 pub fn encode_chunk_packet(pos: ChunkPos, chunk: Chunk, light: own LightData, block_entities: own List<BlockEntityInfo>, hiding: own Hiding?) -> List<u8> {
-    var sec_buf = List<u8>()
     var hide = HideScratch()
     var open = false
     if let h = hiding {
@@ -156,31 +155,55 @@ pub fn encode_chunk_packet(pos: ChunkPos, chunk: Chunk, light: own LightData, bl
     }
     if open {
         var reveals = List<ChunkReveal>()
-        return encode_pending(Shared(PendingChunk { pos: pos, chunk: Shared(chunk.copy()), light: light, block_entities: block_entities, hiding: hiding }), mut sec_buf, mut hide, mut reveals)
+        return encode_pending_on(Shared(PendingChunk { pos: pos, chunk: Shared(chunk.copy()), light: light, block_entities: block_entities, hiding: hiding }), mut hide, mut reveals, List<u8>())
     }
-    return encode_chunk_packet_with_scratch(pos, chunk, light, block_entities, hiding, Sky(), mut sec_buf, mut hide)
+    return encode_chunk_packet_on(pos, chunk, light, block_entities, hiding, Sky(), mut hide, List<u8>())
 }
 
 /// The packet of the chunk `pending`, as `encode_chunk_packet`, and what it sends as another but
 /// to a player near it added to `reveals`, where its `Hiding` asks for that (D2490).
 pub fn encode_pending(pending: Shared<PendingChunk>, sec_buf: mut List<u8>, hide: mut HideScratch, reveals: mut List<ChunkReveal>) -> List<u8> {
-    var open = false
-    var stamp = 0u64
-    if let h = pending.value.hiding {
-        open = h.xray.value.open_too()
-        if h.xray.value.near > 0 {
-            stamp = h.stamp
-        }
+    if not sec_buf.is_empty() {
+        sec_buf.clear()
     }
-    // Its own light read where it is, and the chunks' beside it only for a block at its side.
-    let sky = PacketSky { pending: pending.copy(), map: if open { sky_map(pending.value.light) } else { List<i32>() } }
-    let body = encode_chunk_packet_with_scratch(pending.value.pos, pending.value.chunk.value, pending.value.light, pending.value.block_entities, pending.value.hiding, sky, mut sec_buf, mut hide)
-    if stamp != 0 {
-        if let h = pending.value.hiding {
+    return encode_pending_on(pending, mut hide, mut reveals, List<u8>())
+}
+
+fn encode_pending_on(pending: Shared<PendingChunk>, hide: mut HideScratch, reveals: mut List<ChunkReveal>, pkt_buf: own List<u8>) -> List<u8> {
+    if let h = pending.value.hiding {
+        let open = h.xray.value.open_too()
+        let stamp = if h.xray.value.near > 0 { h.stamp } else { 0u64 }
+        let body = if open {
+            let sky = PacketSky { pending: pending.copy(), map: sky_map(pending.value.light) }
+            encode_chunk_packet_on(pending.value.pos, pending.value.chunk.value, pending.value.light, pending.value.block_entities, pending.value.hiding, sky, mut hide, pkt_buf)
+        } else {
+            encode_chunk_packet_on(pending.value.pos, pending.value.chunk.value, pending.value.light, pending.value.block_entities, pending.value.hiding, Sky(), mut hide, pkt_buf)
+        }
+        if stamp != 0 {
             reveals.push(reveal_of(pending.value.pos, pending.value.chunk.value, h.xray.value, stamp, hide))
         }
+        return body
     }
-    return body
+    return encode_chunk_packet_on(pending.value.pos, pending.value.chunk.value, pending.value.light, pending.value.block_entities, none, Sky(), mut hide, pkt_buf)
+}
+
+fn encode_pending_value_on(pending: own PendingChunk, hide: mut HideScratch, reveals: mut List<ChunkReveal>, pkt_buf: own List<u8>) -> List<u8> {
+    var open = false
+    if let h = pending.hiding {
+        open = h.xray.value.open_too()
+    }
+    if open {
+        return encode_pending_on(Shared(pending), mut hide, mut reveals, pkt_buf)
+    }
+    if let h = pending.hiding {
+        let stamp = if h.xray.value.near > 0 { h.stamp } else { 0u64 }
+        let body = encode_chunk_packet_on(pending.pos, pending.chunk.value, pending.light, pending.block_entities, pending.hiding, Sky(), mut hide, pkt_buf)
+        if stamp != 0 {
+            reveals.push(reveal_of(pending.pos, pending.chunk.value, h.xray.value, stamp, hide))
+        }
+        return body
+    }
+    return encode_chunk_packet_on(pending.pos, pending.chunk.value, pending.light, pending.block_entities, none, Sky(), mut hide, pkt_buf)
 }
 
 /// The sections of the packet of the chunk `pending`, into `out`, as `encode_pending` writes them,
@@ -401,41 +424,53 @@ pub fn sky_of(light: LightData) -> Sky {
     return sky
 }
 
-fn encode_chunk_packet_with_scratch<T: SkyLight>(pos: ChunkPos, chunk: Chunk, light: LightData, block_entities: List<BlockEntityInfo>, hiding: Hiding?, sky: T, sec_buf: mut List<u8>, hide: mut HideScratch) -> List<u8> {
-    sec_buf.clear()
-    // The hidden blocks whose entities aren't sent, as their sections' indices times 4096 plus
-    // their indices in them.
-    var left_out = List<i32>()
-    if let h = hiding {
-        // Its sky's light is read only for blocks hidden where they aren't covered, with `trace`
-        // or `near`.
-        let start = unsafe { Instant.now() }
-        hide.x0 = pos.x * 16
-        hide.z0 = pos.z * 16
-        left_out = chunk.write_sections_hidden(mut sec_buf, h.xray.value, h.around, mut hide, sky)
-        hide.hide_ns += unsafe { Instant.now() }.nanos_since(start)
-    } else {
-        chunk.write_sections(mut sec_buf)
+fn encode_chunk_packet_on<T: SkyLight>(pos: ChunkPos, chunk: Chunk, light: LightData, block_entities: List<BlockEntityInfo>, hiding: Hiding?, sky: T, hide: mut HideScratch, pkt_buf: own List<u8>) -> List<u8> {
+    var raw = pkt_buf
+    raw.clear()
+    let cap = (light.sky.len() + light.block.len()) * 2060usize + chunk.section_count() * 1024usize + 2048usize
+    if raw.capacity() < cap {
+        raw.reserve(cap)
     }
-    let cap = sec_buf.len() + light.sky.len() * 2060usize + light.block.len() * 2060usize + 1024usize
-    var w = Writer.with_capacity(cap)
+    var w = Writer.on(raw)
     w.varint(ClientboundLevelChunkWithLight.id(State.Play))
     w.i32(pos.x)
     w.i32(pos.z)
     w.count(3usize)
-    for kind in [WORLD_SURFACE, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES] {
-        w.varint(kind)
-        let longs = chunk.heightmap_longs(kind)
-        w.count(longs.len())
-        for v in longs {
-            w.i64(v)
-        }
+
+    w.varint(WORLD_SURFACE)
+    let hm0 = chunk.heightmap_longs(WORLD_SURFACE)
+    w.count(hm0.len())
+    w.i64_list(hm0)
+
+    w.varint(MOTION_BLOCKING)
+    let hm1 = chunk.heightmap_longs(MOTION_BLOCKING)
+    w.count(hm1.len())
+    w.i64_list(hm1)
+
+    w.varint(MOTION_BLOCKING_NO_LEAVES)
+    let hm2 = chunk.heightmap_longs(MOTION_BLOCKING_NO_LEAVES)
+    w.count(hm2.len())
+    w.i64_list(hm2)
+
+    let sec_slot = w.begin_varint_bytes()
+    var buf = w.into_bytes()
+    var left_out = List<i32>()
+    if let h = hiding {
+        let start = unsafe { Instant.now() }
+        hide.x0 = pos.x * 16
+        hide.z0 = pos.z * 16
+        left_out = chunk.write_sections_hidden(mut buf, h.xray.value, h.around, mut hide, sky)
+        hide.hide_ns += unsafe { Instant.now() }.nanos_since(start)
+    } else {
+        chunk.write_sections(mut buf)
     }
-    w.byte_array_at_most(sec_buf, 2097152usize)
+    var w2 = Writer.on(buf)
+    w2.finish_varint_bytes(sec_slot, 2097152usize)
+
     if left_out.is_empty() {
-        w.count(block_entities.len())
+        w2.count(block_entities.len())
         for be in block_entities {
-            be.write(mut w)
+            be.write(mut w2)
         }
     } else {
         let bottom = chunk.min_y()
@@ -448,13 +483,13 @@ fn encode_chunk_packet_with_scratch<T: SkyLight>(pos: ChunkPos, chunk: Chunk, li
                 sent.push(i)
             }
         }
-        w.count(sent.len())
+        w2.count(sent.len())
         for i in sent {
-            block_entities[i].write(mut w)
+            block_entities[i].write(mut w2)
         }
     }
-    light.write(mut w)
-    return w.into_bytes()
+    light.write(mut w2)
+    return w2.into_bytes()
 }
 
 fn pending_chunk_estimate(light: LightData) -> usize {
@@ -1149,46 +1184,60 @@ struct CodecThread {
     exited: Sender<bool>? = none
 }
 
-const WORKER_CHUNK_CACHE_SLOTS: usize = 512
+const WORKER_CHUNK_CACHE_SHARDS: usize = 16
+const WORKER_CHUNK_CACHE_SHARD_SLOTS: usize = 128
 
 struct ChunkDedupTable {
     slots: List<(i64, u64, i32, Shared<List<u8>>)?> = List<(i64, u64, i32, Shared<List<u8>>)?>()
+    touched: bool = false
 }
 
-/// Cross-worker direct-mapped cache of recently compressed `ChunkShared` bodies so concurrent
-/// joiners on different codec threads do not re-serialize and re-compress identical `(key, version)`.
+/// Cross-worker sharded direct-mapped cache of recently compressed `ChunkShared` bodies so
+/// concurrent joiners on different codec threads do not re-serialize and re-compress identical
+/// `(key, version)`.
 struct SharedChunkDedup {
-    inner: Shared<Receiver<ChunkDedupTable>>
+    shards: Shared<List<Receiver<ChunkDedupTable>>>
 }
 
 impl SharedChunkDedup {
     fn new() -> SharedChunkDedup {
-        let rx = Receiver<ChunkDedupTable>()
-        var tx = rx.sender()
-        tx.send(ChunkDedupTable {})
-        return SharedChunkDedup { inner: Shared(rx) }
+        var shards = List<Receiver<ChunkDedupTable>>()
+        shards.reserve(WORKER_CHUNK_CACHE_SHARDS)
+        for _ in 0usize..WORKER_CHUNK_CACHE_SHARDS {
+            var slots = List<(i64, u64, i32, Shared<List<u8>>)?>()
+            slots.reserve(WORKER_CHUNK_CACHE_SHARD_SLOTS)
+            for _ in 0usize..WORKER_CHUNK_CACHE_SHARD_SLOTS {
+                slots.push(none)
+            }
+            let rx = Receiver<ChunkDedupTable>()
+            var tx = rx.sender()
+            tx.send(ChunkDedupTable { slots: slots, touched: false })
+            shards.push(rx)
+        }
+        return SharedChunkDedup { shards: Shared(shards) }
     }
 
     fn share(self) -> SharedChunkDedup {
-        return SharedChunkDedup { inner: self.inner.copy() }
+        return SharedChunkDedup { shards: self.shards.copy() }
     }
 
-    fn cache_slot(key: i64) -> usize {
+    fn cache_hash(key: i64) -> usize {
         let u = u64.wrap(key)
-        return usize.wrap(u ^ (u >> 17) ^ (u >> 34)) & (WORKER_CHUNK_CACHE_SLOTS - 1usize)
+        return usize.wrap(u.wrapping_mul(0x9E3779B97F4A7C15u64) >> 53)
     }
 
     fn get(self, key: i64, version: u64, threshold: i32) -> Shared<List<u8>>? {
-        var rx = self.inner.value.share()
+        let h = SharedChunkDedup.cache_hash(key)
+        let shard = h & (WORKER_CHUNK_CACHE_SHARDS - 1usize)
+        let slot = (h >> 4) & (WORKER_CHUNK_CACHE_SHARD_SLOTS - 1usize)
+        var rx = self.shards.value[shard].share()
         let hold = rx.sender()
-        let table = rx.wait() else return none
+        var table = rx.wait() else return none
+        table.touched = true
         var hit: Shared<List<u8>>? = none
-        if not table.slots.is_empty() {
-            let slot = SharedChunkDedup.cache_slot(key)
-            if let entry = table.slots[slot] {
-                if entry.0 == key and entry.1 == version and entry.2 == threshold {
-                    hit = some(entry.3.copy())
-                }
+        if let entry = table.slots[slot] {
+            if entry.0 == key and entry.1 == version and entry.2 == threshold {
+                hit = some(entry.3.copy())
             }
         }
         var back = hold
@@ -1197,35 +1246,43 @@ impl SharedChunkDedup {
     }
 
     fn put(self, key: i64, version: u64, threshold: i32, body: own Shared<List<u8>>) {
-        var rx = self.inner.value.share()
+        let h = SharedChunkDedup.cache_hash(key)
+        let shard = h & (WORKER_CHUNK_CACHE_SHARDS - 1usize)
+        let slot = (h >> 4) & (WORKER_CHUNK_CACHE_SHARD_SLOTS - 1usize)
+        var rx = self.shards.value[shard].share()
         let hold = rx.sender()
         var table = rx.wait() else return
-        if table.slots.is_empty() {
-            table.slots.reserve(WORKER_CHUNK_CACHE_SLOTS)
-            for _ in 0..WORKER_CHUNK_CACHE_SLOTS {
-                table.slots.push(none)
-            }
-        }
-        let slot = SharedChunkDedup.cache_slot(key)
+        table.touched = true
         table.slots[slot] = some((key, version, threshold, body))
         var back = hold
         back.send(table)
     }
 
-    fn clear(self) {
-        var rx = self.inner.value.share()
-        let hold = rx.sender()
-        var table = rx.wait() else return
-        table.slots = List<(i64, u64, i32, Shared<List<u8>>)?>()
-        var back = hold
-        back.send(table)
+    /// Two-pass idle sweep: marks active shards untouched on the first idle reset and releases
+    /// cached chunk bodies from any shard that remained untouched across a full idle window.
+    fn evict_idle(self) {
+        for shard in 0usize..WORKER_CHUNK_CACHE_SHARDS {
+            var rx = self.shards.value[shard].share()
+            let hold = rx.sender()
+            var table = rx.wait() else continue
+            if table.touched {
+                table.touched = false
+            } else {
+                for i in 0usize..WORKER_CHUNK_CACHE_SHARD_SLOTS {
+                    table.slots[i] = none
+                }
+            }
+            var back = hold
+            back.send(table)
+        }
     }
 }
 
 struct WorkerScratch {
     enc_buf: List<u8> = List<u8>()
     scratch: List<u8> = List<u8>()
-    sec_buf: List<u8> = List<u8>()
+    deflate: DeflateScratch = DeflateScratch()
+    pkt_buf: List<u8>? = some(List<u8>())
     hide: HideScratch = HideScratch()
     dedup: SharedChunkDedup? = none
     // What the chunks' packets encoded send as another but to a player near it (D2490).
@@ -1243,11 +1300,12 @@ impl WorkerScratch {
     fn reset(mut self) {
         self.enc_buf = List<u8>()
         self.scratch = List<u8>()
-        self.sec_buf = List<u8>()
+        self.deflate.reset()
+        self.pkt_buf = some(List<u8>())
         self.hide = HideScratch()
         self.reveals = List<ChunkReveal>()
         if let d = self.dedup {
-            d.clear()
+            d.evict_idle()
         }
     }
 }
@@ -1333,10 +1391,22 @@ impl Task for CodecThread {
     }
 }
 
-// The packet of the chunk `pending`, as `encode_pending`, counted with the time it took in `ws`.
-fn pending_counted(pending: Shared<PendingChunk>, ws: mut WorkerScratch) -> List<u8> {
+// The packet of the chunk `pending`, as `encode_pending`, counted with the time it took in `ws`,
+// reusing `ws.pkt_buf`.
+fn pending_counted_pooled(pending: Shared<PendingChunk>, ws: mut WorkerScratch) -> List<u8> {
     let start = unsafe { Instant.now() }
-    let body = encode_pending(pending, mut ws.sec_buf, mut ws.hide, mut ws.reveals)
+    let buf = ws.pkt_buf.take() ?? List<u8>()
+    let body = encode_pending_on(pending, mut ws.hide, mut ws.reveals, buf)
+    ws.chunk_ns += unsafe { Instant.now() }.nanos_since(start)
+    ws.chunks += 1
+    ws.chunk_bytes += u64(body.len())
+    return body
+}
+
+fn pending_value_counted_pooled(pending: own PendingChunk, ws: mut WorkerScratch) -> List<u8> {
+    let start = unsafe { Instant.now() }
+    let buf = ws.pkt_buf.take() ?? List<u8>()
+    let body = encode_pending_value_on(pending, mut ws.hide, mut ws.reveals, buf)
     ws.chunk_ns += unsafe { Instant.now() }.nanos_since(start)
     ws.chunks += 1
     ws.chunk_bytes += u64(body.len())
@@ -1395,9 +1465,9 @@ fn finish_encoded_frame(encoder: mut Encoder, gated: bool, w: mut Enveloped, enc
     }
 }
 
-fn encode_packet_step(encoder: mut Encoder, packet: List<u8>, gated: bool, w: mut Enveloped, enc_buf: mut List<u8>, scratch: mut List<u8>, problems: mut List<String>) {
+fn encode_packet_step(encoder: mut Encoder, packet: List<u8>, gated: bool, w: mut Enveloped, enc_buf: mut List<u8>, scratch: mut List<u8>, deflate: mut DeflateScratch, problems: mut List<String>) {
     if encoder.is_encrypted() {
-        match encoder.encode_plain_into(packet, mut enc_buf, mut scratch) {
+        match encoder.encode_plain_with_deflate(packet, mut enc_buf, mut scratch, mut deflate) {
             ok => finish_encoded_frame(mut encoder, gated, mut w, mut enc_buf),
             err(message) => problems.push(message),
         }
@@ -1408,7 +1478,7 @@ fn encode_packet_step(encoder: mut Encoder, packet: List<u8>, gated: bool, w: mu
         w.end_frame()
         return
     }
-    match encoder.encode_plain_into(packet, mut w.bytes, mut scratch) {
+    match encoder.encode_plain_with_deflate(packet, mut w.bytes, mut scratch, mut deflate) {
         ok => w.end_frame(),
         err(message) => problems.push(message),
     }
@@ -1433,10 +1503,10 @@ fn encode_cached_body(encoder: mut Encoder, body: List<u8>, threshold: i32, gate
     if threshold == encoder.compression() {
         encode_body_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut problems)
     } else if threshold < 0 {
-        encode_packet_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut problems)
+        encode_packet_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut ws.deflate, mut problems)
     } else {
-        match decompress(body.copy(), threshold) {
-            ok(packet) => encode_packet_step(mut encoder, packet, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut problems),
+        match decompress_borrowed(body, threshold) {
+            ok(packet) => encode_packet_step(mut encoder, packet, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut ws.deflate, mut problems),
             err(e) => problems.push(e.message),
         }
     }
@@ -1533,13 +1603,13 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
                 if test and has_marker(body) {
                     panic("--contain-test: a packet panics as it's encoded")
                 }
-                encode_packet_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut problems)
+                encode_packet_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut ws.deflate, mut problems)
             },
             Step.SharedPacket(body) => {
                 if test and has_marker(body.value) {
                     panic("--contain-test: a packet panics as it's encoded")
                 }
-                encode_packet_step(mut encoder, body.value, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut problems)
+                encode_packet_step(mut encoder, body.value, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut ws.deflate, mut problems)
             },
             Step.Raw(bytes) => {
                 flush_encrypted(mut encoder, mut w, mut ws.enc_buf)
@@ -1565,7 +1635,7 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
             },
             Step.Shared { packet, key, version } => {
                 let threshold = encoder.compression()
-                match encoder.body_with_scratch(packet, mut ws.scratch) {
+                match encoder.body_with_deflate(packet, mut ws.scratch, mut ws.deflate) {
                     ok(body) => {
                         encode_body_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut problems)
                         if threshold >= 0 {
@@ -1584,25 +1654,27 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
             Step.Chunk(pending) => {
                 in_chunk = true
                 chunk_from = w.bytes.len() + ws.enc_buf.len()
-                let body = pending_counted(Shared(pending), mut ws)
+                let body = pending_value_counted_pooled(pending, mut ws)
                 if test and has_marker(body) {
                     panic("--contain-test: a packet panics as it's encoded")
                 }
-                encode_packet_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut problems)
+                encode_packet_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut ws.deflate, mut problems)
+                ws.pkt_buf = some(body)
             },
             Step.ChunkRef(pending) => {
                 in_chunk = true
                 chunk_from = w.bytes.len() + ws.enc_buf.len()
-                let body = pending_counted(pending, mut ws)
+                let body = pending_counted_pooled(pending, mut ws)
                 if test and has_marker(body) {
                     panic("--contain-test: a packet panics as it's encoded")
                 }
-                encode_packet_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut problems)
+                encode_packet_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut ws.deflate, mut problems)
+                ws.pkt_buf = some(body)
             },
             Step.ChunkViewed { pending, view, kept } => {
                 in_chunk = true
                 chunk_from = w.bytes.len() + ws.enc_buf.len()
-                let packet = pending_counted(pending.copy(), mut ws)
+                let packet = pending_counted_pooled(pending, mut ws)
                 let translated = match viewed_chunk(view.value.copy(), packet) {
                     ok(t) => t,
                     err(e) => {
@@ -1614,11 +1686,11 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
                     panic("--contain-test: a packet panics as it's encoded")
                 }
                 let shared = kept else {
-                    encode_packet_step(mut encoder, translated, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut problems)
+                    encode_packet_step(mut encoder, translated, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut ws.deflate, mut problems)
                     continue
                 }
                 let (key, version) = shared
-                match encoder.body_with_scratch(translated, mut ws.scratch) {
+                match encoder.body_with_deflate(translated, mut ws.scratch, mut ws.deflate) {
                     ok(body) => {
                         let threshold = encoder.compression()
                         encode_body_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut problems)
@@ -1639,20 +1711,26 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
                         encode_body_step(mut encoder, hit.value, gated, mut w, mut ws.enc_buf, mut problems)
                         continue
                     }
-                }
-                let packet = pending_counted(pending, mut ws)
-                match encoder.body_with_scratch(packet, mut ws.scratch) {
-                    ok(body) => {
-                        encode_body_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut problems)
-                        if threshold >= 0 {
+                    let packet = pending_counted_pooled(pending, mut ws)
+                    match compress_with_deflate(packet, threshold, mut ws.scratch, mut ws.deflate) {
+                        ok(body) => {
+                            ws.pkt_buf = some(packet)
+                            encode_body_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut problems)
                             if let d = ws.dedup {
                                 d.put(key, version, threshold, Shared(body.copy()))
                             }
                             compressed.push(Compressed { key: key, version: version, body: body, threshold: threshold })
-                        }
-                    },
-                    err(message) => problems.push(message),
+                        },
+                        err(message) => {
+                            ws.pkt_buf = some(packet)
+                            problems.push(message)
+                        },
+                    }
+                    continue
                 }
+                let packet = pending_counted_pooled(pending, mut ws)
+                encode_body_step(mut encoder, packet, gated, mut w, mut ws.enc_buf, mut problems)
+                ws.pkt_buf = some(packet)
             },
         }
     }

@@ -88,6 +88,7 @@ A player left.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `message` | `text` | yes | The quit message, left out to send none. Optional. |
+| `cause` | [`enum:QuitCause`](types.md#quitcause) | no | Why this session ended. Since 1.99. |
 | `kicked` | `bool` | no | Whether they leave because they were kicked. Left out otherwise. Since 1.900. Optional. |
 
 ## player_kick
@@ -136,6 +137,7 @@ A player is about to teleport.
 | `to` | `vec3` | yes | Where they're going. |
 | `to_world` | [`handle:world`](README.md#handles) | yes | The world they're going to. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | no | Why they're being teleported. |
+| `relatives` | [`enum:TeleportRelative`](types.md#teleportrelative) | no | The original relative flags. The coordinates in `to` are always absolute. |
 | `gateway` | `block_pos` | no | The end gateway that takes them, in the world they're in. Hosts from 1.900 on send it. Optional. |
 | `yaw` | `f32` | yes | Which way they'll face, in degrees. With `facing` in `/tp` they turn once they're there, so it's the way they face before that. Hosts from 1.900 on send it. Optional. |
 | `pitch` | `f32` | yes | How far up or down they'll look, in degrees. Hosts from 1.900 on send it. Optional. |
@@ -409,6 +411,7 @@ An entity is about to come into a world, whatever brings it. Cancelling keeps it
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | no | Why it spawns. |
+| `parent` | [`handle:entity`](README.md#handles) | no | Set for a shulker duplicate: the original shulker, which has already teleported. Cancelling keeps the duplicate out and leaves the parent where it went. Later versions may set it for other spawns, so check the entity's type. Optional. |
 
 ## entity_remove
 
@@ -1765,6 +1768,40 @@ The result of `player_teleport_request`, sent only to the plugin load that asked
 | `position` | `vec3` | no | The player's feet after redirects. Optional. |
 | `yaw` | `f32` | no | The resulting yaw in degrees. Optional. |
 | `pitch` | `f32` | no | The resulting pitch in degrees. Optional. |
+
+## phantom_spawn
+
+The insomnia spawner has found a place for a group. It asks once per member before making the group. Cancel to skip one member. The usual entity_spawn still follows for each phantom made.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 105 | 1.91 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player whose time without rest triggered the group. |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The proposed block, shared by the group. |
+| `index` | `i32` | no | The member's position in the original group, starting at zero. |
+| `count` | `i32` | no | How many phantoms the spawner rolled, before cancellations. |
+| `abort_group` | `bool` | yes | Set true and cancel to skip the rest of this player's group. Defaults to false. Other players still get their turns. |
+
+## entity_effect_tick
+
+An active effect is about to act. Cancelling skips just this action. Its timer still advances.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The affected player, mob or armor stand. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | no | The active mob effect. |
+| `duration` | `i32` | no | Ticks left before this action, or -1 for an infinite effect. |
+| `amplifier` | `i32` | no | The effect level minus one. |
+| `flags` | `u32` | no | Add 1 for ambient, 2 for particles and 4 for the icon. |
+| `player` | [`handle:player`](README.md#handles) | no | Present when the affected entity is a player. Optional. |
 
 ## entity_change_block
 

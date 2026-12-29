@@ -95,6 +95,28 @@ fn text_plain_puts_translations_in_english() {
 }
 
 @test
+fn server_plugins_keeps_the_order_and_limits_the_whole_reply() {
+    var host = ServiceHost.new(String(), String(), 0, false, Snapshot {})
+    let ctx = CtxToken { raw: 0 }
+    var rows = String()
+    assert(host.server_plugins(ctx, mut rows) == STATUS_OK and rows.is_empty())
+    host.plugin_started(String("z"), Version.parse(String("v1.2+build"))!)
+    host.plugin_started(String("a"), Version.parse(String("3.0.1-rc.4"))!)
+    assert(host.server_plugins(ctx, mut rows) == STATUS_OK and rows == "z 1.2.0\na 3.0.1-rc.4")
+    host.plugin_started(String("z"), Version.parse(String("2"))!)
+    assert(host.server_plugins(ctx, mut rows) == STATUS_OK and rows == "z 2.0.0\na 3.0.1-rc.4")
+    host.plugin_stopped(String("a"))
+    // Exactly the limit, then one more row. Never return part of the list.
+    host.plugin_started(String("z"), Version { major: 1, minor: 0, patch: 0, pre: "x".repeat(MAX_PLUGIN_LIST_BYTES - 8) })
+    assert(host.server_plugins(ctx, mut rows) == STATUS_OK and rows.len() == MAX_PLUGIN_LIST_BYTES)
+    host.plugin_started(String("a"), Version.parse(String("1"))!)
+    rows = String()
+    assert(host.server_plugins(ctx, mut rows) == STATUS_BUDGET_EXCEEDED and rows.is_empty())
+    host.plugin_stopped(String("z"))
+    assert(host.server_plugins(ctx, mut rows) == STATUS_OK and rows == "a 1.0.0")
+}
+
+@test
 fn chunk_event_epoch_rolls() {
     let first = (String("minecraft:overworld"), 4, 5)
     let second = (String("minecraft:overworld"), 6, 7)
@@ -396,6 +418,9 @@ pub fn valid_console_line(line: String) -> bool {
 // Pending exports reserve names and count against the same per-provider limit.
 const MAX_SERVICES: usize = 256
 
+// The largest answer to `server_plugins`. Never return a partial list.
+const MAX_PLUGIN_LIST_BYTES: usize = 1024 * 1024
+
 // The most events a plugin defines (CAL-2085).
 const MAX_PLUGIN_EVENTS: usize = 256
 
@@ -411,6 +436,19 @@ struct Service {
     // The plugins that found it with `service_lookup`. A live reload keeps its handle only for a
     // new version that meets what each of them asked.
     callers: List<Caller> = []
+}
+
+// Each provider can publish at most MAX_SERVICES entries, with bounded names and versions.
+fn listed_services(services: List<Service>) -> String {
+    var rows = String()
+    for service in services {
+        if service.pending != none { continue }
+        if not rows.is_empty() { rows.push_str("\n") }
+        rows.push_str(service.name)
+        rows.push_str(" ")
+        rows.push_str("{service.version}")
+    }
+    return rows
 }
 
 // A plugin that looked a service up, with the requirements it asked, or `exact` where it asked
@@ -800,6 +838,9 @@ pub struct ServiceHost {
     event_chunk: (AbiHandle, (String, i32, i32))? = none
     provider: dyn PermissionProvider?
     plugins: Map<String, Plugin>
+    // Only committed versions, in load order. The services above can be open for a plugin
+    // still loading, or set aside while a replacement tries to load.
+    enabled_versions: LinkedMap<String, String?> = LinkedMap<String, String?>()
     // Slot 0 is unused so live call slots start at 1; ended slots are recycled via `free_slots`.
     calls: List<Call?> = [none]
     free_slots: List<u32> = []
@@ -1085,6 +1126,22 @@ impl ServiceHost {
         }
     }
 
+    /// A successful load or replacement. A replacement keeps the plugin's place. Keep only
+    /// the normalized version, without the build suffix or any of its other manifest fields.
+    pub fn plugin_started(mut self, id: String, version: Version) {
+        let value: String? = if version.pre.len() > MAX_PLUGIN_LIST_BYTES { none } else { some("{version}") }
+        if let previous = mut self.enabled_versions.find(id) {
+            previous = value
+        } else {
+            self.enabled_versions.insert(id.copy(), value)
+        }
+    }
+
+    /// Once the plugin has stopped, even if its services haven't been released yet.
+    pub fn plugin_stopped(mut self, id: String) {
+        _ = self.enabled_versions.remove(id.copy())
+    }
+
     /// Adds plugin `id`, whose folder is `folder` and capabilities `granted`, reading its config:
     /// why its config can't be read, if it can't, and its global data loaded.
     pub fn add_plugin(mut self, id: String, folder: String, granted: u64) -> String? {
@@ -1194,6 +1251,7 @@ impl ServiceHost {
     /// Drops plugin `id` as it unloads: its exports, commands, RPC methods, nodes, tasks, mail, I/O
     /// and streams. Its saved data stays with the host.
     pub fn remove_plugin(mut self, id: String) {
+        self.plugin_stopped(id)
         self.invalidate_calls(id)
         _ = self.plugins.remove(id.copy())
         _ = self.swapping.remove(id.copy())
@@ -2334,6 +2392,11 @@ impl ServiceHost {
         return self.store.load(self.files, plugin, owner) == none
     }
 
+    /// Gives the world `name` the UUID `id`, which its file doesn't have yet (CAL-2835).
+    pub fn give_world_uuid(mut self, name: String, id: Uuid) {
+        self.paper_uuids.insert(name.copy(), bytes_of(id))
+    }
+
     /// Reads the world `name`'s UUID again the next time it's asked for.
     pub fn forget_world_uuid(mut self, name: String) {
         _ = self.world_uuids.remove(name.copy())
@@ -2768,6 +2831,21 @@ impl HostV1 for ServiceHost {
 
     fn plugin_id(mut self, ctx: CtxToken, out: mut String) -> i32 {
         out = self.plugin_of(ctx)
+        return STATUS_OK
+    }
+
+    fn server_plugins(mut self, ctx: CtxToken, out: mut String) -> i32 {
+        var rows = String()
+        for (id, version) in self.enabled_versions {
+            let text = version else return STATUS_BUDGET_EXCEEDED
+            let separator = if rows.is_empty() { 0usize } else { 1usize }
+            if rows.len() + separator + id.len() + 1 + text.len() > MAX_PLUGIN_LIST_BYTES { return STATUS_BUDGET_EXCEEDED }
+            if separator != 0 { rows.push_str("\n") }
+            rows.push_str(id)
+            rows.push_str(" ")
+            rows.push_str(text)
+        }
+        out = rows
         return STATUS_OK
     }
 
@@ -3255,6 +3333,21 @@ impl HostV1 for ServiceHost {
             self.next_service += 1
         }
         p.services.push(Service { name: exposed, version: parsed, handle: out, pending: some(ctx.raw), callers: callers })
+        return STATUS_OK
+    }
+
+    fn plugin_services(mut self, ctx: CtxToken, plugin: String, out: mut String) -> i32 {
+        if plugin.len() > ID_MAX or id_problem(plugin) != none { return STATUS_BAD_ARGUMENT }
+        if not self.enabled_versions.contains(plugin) { return STATUS_NOT_FOUND }
+        // Keep showing the committed exports until the replacement takes over. Inspection
+        // never records a caller or constrains the versions a reload can install.
+        if let old = self.swapping.find(plugin.copy()) {
+            out = listed_services(old)
+        } else if let p = self.plugins.find(plugin) {
+            out = listed_services(p.services)
+        } else {
+            out = String()
+        }
         return STATUS_OK
     }
 

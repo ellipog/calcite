@@ -569,6 +569,22 @@ Przyczyna ruchu gracza. Obecnie `player_move_block` zgłasza tylko `walk`.
 | `vehicle` | 2 | Ruch pojazdu, którym podróżuje gracz. |
 | `pushed` | 3 | Popchnięcie przez byt, tłok lub wodę. |
 
+### TeleportRelative
+
+Które składowe teleportacji są względne na początku zdarzenia. Zbiór bitów.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `x` | 1 | Przesuń względem bieżącej współrzędnej X gracza. |
+| `y` | 2 | Przesuń względem bieżącej współrzędnej Y gracza. |
+| `z` | 4 | Przesuń względem bieżącej współrzędnej Z gracza. |
+| `yaw` | 8 | Obróć względem bieżącego kierunku patrzenia gracza w poziomie. |
+| `pitch` | 16 | Obróć względem bieżącego kąta patrzenia gracza w pionie. |
+| `velocity_x` | 32 | Zachowaj prędkość wzdłuż osi X. |
+| `velocity_y` | 64 | Zachowaj prędkość wzdłuż osi Y. |
+| `velocity_z` | 128 | Zachowaj prędkość wzdłuż osi Z. |
+| `rotate_velocity` | 256 | Przed zachowaniem składowych prędkości obróć jej wektor zgodnie ze zmianą kierunku patrzenia w poziomie i w pionie. |
+
 ### TeleportCause
 
 Przyczyna teleportacji gracza poza odrodzeniem.
@@ -1026,7 +1042,7 @@ Miejsce, w którym byt przechowuje stos.
 | `head` | 5 | Głowa. |
 | `body` | 6 | Ciało, np. miejsce na zbroję konia. |
 | `saddle` | 7 | Siodło. |
-| `item` | 8 | Stos reprezentowany przez byt przedmiotu lub pierwsze pole `item` w sekcji `data` jednego z typów wtyczki. |
+| `item` | 8 | Upuszczony przedmiot, przedmiot na wyświetlaczu lub w ramce, stos podnoszony ze strzały lub trójzębu, stos małej lub dużej kuli ognia albo pierwsze pole `item` typu wtyczki. Przed 1.93 tylko upuszczony przedmiot i typ wtyczki: pozostałe dawały `bad_argument`. |
 
 ### LiveActKind
 
@@ -1129,6 +1145,21 @@ Stan najazdu, w którym bierze udział najeźdźca.
 | `victory` | 2 | Wygrali gracze. |
 | `loss` | 3 | Wygrali najeźdźcy. |
 | `stopped` | 4 | Przerwany. |
+
+### QuitCause
+
+Dlaczego gracz opuścił serwer.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `disconnected` | 0 | Druga strona zamknęła połączenie lub dokładna przyczyna jest nieznana. |
+| `kicked` | 1 | Sesję zakończyło wyrzucenie gracza, blokada lub usunięcie z listy dozwolonych graczy. |
+| `timed_out` | 2 | Upłynął czas oczekiwania na odczyt lub odpowiedź na pakiet podtrzymujący połączenie. |
+| `fault` | 3 | Nie udało się odczytać, przetworzyć lub zakodować pakietu. |
+| `server` | 4 | Serwer zakończył sesję z innego powodu, na przykład zbyt wielu wiadomości. |
+| `transferred` | 5 | Brama zwolniła gracza, by mógł przejść na inny serwer. |
+| `replaced` | 6 | To samo konto zalogowało się ponownie, tutaj lub na innym serwerze sieci. |
+| `idle` | 7 | Gracz był nieaktywny dłużej, niż pozwala serwer. |
 
 ### ProjectilePhase
 

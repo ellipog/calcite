@@ -250,6 +250,23 @@ Wie bei [`BlockUpdate`](api/types.md#blockupdate) beschrieben, verwenden Schreib
 | `block_entity_nbt_merge(world, pos, nbt)` | Führt NBT-Daten wie `/data merge block` mit denen einer Blockentität zusammen und sendet das Ergebnis an die Clients. | `out_of_region`. `not_found`, wenn keine Blockentität vorhanden ist. `bad_layout`, wenn die Bytes nicht genau ein NBT-Tag ergeben, `bad_argument`, wenn dieses kein Compound ist. `denied` ohne `console` bei Blöcken, deren Daten in Vanilla nur Operatoren ändern dürfen. Dazu gehören Befehlsblöcke, Lesepulte, Schilder, Hängeschilder, Spawner und Prüfungs-Spawner. `budget_exceeded` bei mehr als 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Legt wie `/data merge block` die noch nicht ausgewertete Beutetabelle und ihren Seed für einen geladenen Behälterblock in dieser Region fest. Erfordert `world_write`. Rufe die Funktion nach `block_set` auf, um einen gerade platzierten Behälter im selben Aufruf auszustatten. Beim Wert 0 kommt die übliche Zufallsquelle zum Einsatz. | `bad_argument` für eine ungültige Tabellen-ID oder einen Block, der keine Beutetabelle speichert. |
 
+### Platzierte Banner {#placed-banners}
+
+`placed_banner_layers` liest die `BannerLayer` eines stehenden oder an der Wand hängenden Banners der Reihe nach. Bei einem einfarbigen Banner ist die Liste leer. `set_placed_banner_layers` erfordert `world_write` und ersetzt nur die Muster. Mit `[]` entfernst du sie. Name, Grundfarbe und Ausrichtung bleiben erhalten.
+
+Vor dem Einreihen von `block_entity_nbt_merge` prüft das SDK die gesamte nicht leere Liste mit dem Gegenstands-Codec, einschließlich benannter Muster aus Datenpaketen. Das Inventar bleibt unverändert. Das gesamte Banner muss weiterhin in das Leselimit von 1 MiB passen. In einem Regionsaufruf liest du bis zu dessen erfolgreichem Abschluss noch die alten Muster. Eine spätere Ersetzung kann deine Änderung überschreiben. Ein mit `block_set` gesetztes Banner lässt sich ab dem nächsten Aufruf bemalen. Ohne Blockentität an der Stelle erhältst du `not_found`, bei einer anderen Art `bad_argument`. Steht vor dem Schreiben dort ein anderes Banner, bekommt dieses die Muster.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{BannerLayer, BannerPatternRef, placed_banner_layers, set_placed_banner_layers}
+
+pub fn add_border(ctx: RegionCtx, world: World, pos: BlockPos) ! AbiError {
+    var layers = try placed_banner_layers(ctx, world, pos)
+    layers.push(BannerLayer { pattern: BannerPatternRef.Named("border"), color: "cyan" })
+    try set_placed_banner_layers(ctx, world, pos, layers)
+}
+```
+
 ## Blockdaten und Seiten {#block-data-and-faces}
 
 `BlockFace.relative` zählt Schritte im Blockraster und liefert bei einem Koordinatenüberlauf `none`. Nur die sechs Seiten eines Blocks haben eine Achse (`axis()`) und eine ID (`id()`). Dieses Beispiel füllt die Eichentreppe über einem Block mit Wasser. Form und Ausrichtung bleiben erhalten.
@@ -270,6 +287,26 @@ fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
 ```
 
 Bei `BlockData.parse` ergänzt der Server die Standardwerte. `matches` prüft nur die im Muster angegebenen Eigenschaften. `merge` übernimmt genau diese Eigenschaften und verlangt ein eingelesenes Muster für denselben Blocktyp. `text(true)` lässt die nicht angegebenen Standardwerte weg. Ein gelesener, geänderter, zusammengeführter oder transformierter Block gilt nicht mehr als Muster: Er passt nur auf genau seinen Zustand, und `merge` lehnt ihn ab. `transform` wendet `blocks_transform` auf einen einzelnen Zustand an. Nur `place` ändert die Welt und benötigt dafür wie `block_set` die Berechtigung `world_write`.
+
+## Leuchtfeuer {#beacons}
+
+`Beacon.read` liest den Zustand einmal in der aktuellen Region oder auf dem Server mit `whole_world`. Menü und Zahlung bleiben unverändert. `tier` ist die zuletzt ermittelte Stufe der Pyramide von 0 bis 4. Ein frisch geladenes Leuchtfeuer beginnt bei null. Bei einem verdeckten Strahl kann die vorige Stufe erhalten bleiben. `primary` und `secondary` enthalten die ausgewählten `BeaconPower`-Werte, auch wenn die Pyramide inzwischen kleiner ist. Fehlt die Blockentität, ergibt das `not_found`. Ein anderer Typ ergibt `bad_argument`.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.beacons.{Beacon}
+
+pub fn beacon_label(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! AbiError {
+    let beacon = try Beacon.read(ctx, world, pos)
+    var label = "{beacon.tier}"
+    for effect in beacon.pulse_effects() {
+        label.push_str(" {effect.power.id()} {effect.amplifier + 1} ({effect.ticks})")
+    }
+    return label
+}
+```
+
+`pulse_effects()` zeigt die Effekte, die ein Impuls verleihen würde. Ob der Strahl frei ist oder wer einen Effekt erhalten hat, lässt sich daraus nicht ablesen. Stufe null oder ein fehlender Primäreffekt ergibt eine leere Liste. Nur auf Stufe vier zählt die zweite Wahl. Wählt man den Primäreffekt erneut, steigt sein `amplifier` von 0 auf 1. Ein anderer Sekundäreffekt folgt auf den Primäreffekt. Jeder Effekt hält `ticks` Spielticks an. `Beacon.decode(bytes)` liest einen gespeicherten NBT-Verbund vom Typ `minecraft:beacon` bis 1 MiB. Fehlende oder unbekannte Kräfte ergeben `none`. Fehlt `Levels`, gilt null. Ein ungültiger Stufenwert ergibt `bad_layout`.
 
 ## Eigenschaften eines Blocks {#what-a-block-is-like}
 
@@ -322,6 +359,24 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 }
 ```
 
+## Lagerfeuer {#campfires}
+
+`Campfire.read` liest ein Lagerfeuer oder Seelenlagerfeuer einmal in der aktuellen Region oder auf dem Server mit `whole_world`. Der Gegenstandscodec prüft jeden Stapel. `slots` liefert alle vier Plätze, `slot(index)` prüft den Index von 0 bis 3. Auf einem leeren Platz gilt `item == none`, doch `elapsed` und `total` können noch Tickwerte enthalten. Änderungen an einem `ItemEdit` der Momentaufnahme lassen den Block unverändert.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.campfires.{Campfire}
+
+pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> String? ! AbiError {
+    let fire = try Campfire.read(ctx, world, pos)
+    let part = try fire.slot(index)
+    let stack = part.item else return none
+    return some("{stack.item_id()} {part.elapsed}/{part.total}")
+}
+```
+
+`Campfire.decode(ctx, bytes)` akzeptiert einen gespeicherten NBT-Verbund vom Typ `minecraft:campfire` bis 1 MiB. `Items` darf fehlen oder Lücken haben. Jeder Stapel braucht einen eigenen `Slot` als Byte von 0 bis 3. Fehlende Werte in `CookingTimes` oder `CookingTotalTimes` beginnen bei null. Nur die ersten vier Ganzzahlen jedes Arrays zählen. Ein anderer Blockentitätstyp ergibt `bad_argument`, fehlerhafte Plätze oder Zeitangaben ergeben `bad_layout`. Fehler beim Lesen des Blocks oder Prüfen der Gegenstände werden weitergegeben.
+
 ## Wann der Server Blöcke setzt {#when-blocks-are-set}
 
 Während eines Aufrufs prüft der Host jeden Schreibzugriff sofort und merkt ihn für diesen Aufruf vor. Er setzt die Blöcke erst, wenn der Aufruf erfolgreich war. Gibt der Aufruf einen Fehler zurück, tritt ein Laufzeitfehler auf oder läuft die Zeit ab, entfällt der gesamte Schreibvorgang dieses Aufrufs. Änderungen aus einem früheren erfolgreichen Aufruf im selben Schritt bleiben erhalten.
@@ -333,6 +388,27 @@ Die Handler für `tick_end` bilden einen eigenen Schritt, nachdem die Welten und
 Was Handler eines Ereignisses über einen Block an Blöcken geändert haben, ist da, bevor der Server mit dem Ereignis fortfährt. Das sind `block_break`, `explosion_blocks`, `sign_change`, `player_interact_block`, `player_hit_block`, `bucket_use` und `block_harvest`. Setzt ein `block_break`-Handler einen Block an die Stelle des abgebauten, wird dieser abgebaut und lässt seine Drops fallen. Setzt er Luft, fällt nichts.
 
 Weder der Aufruf selbst noch nachfolgende Handler im selben Schritt können seine Änderungen schon lesen. `block_get` direkt nach `block_set` liefert also den alten Zustand. Erst nach dem Setzen steht fest, welchen Zustand `setBlock` tatsächlich hinterlässt. Sand fällt, wenn du ihn in der Luft platzierst, eine Fackel ohne Halt löst sich und ein Block kann sich durch seinen eigenen `onPlace`-Callback verändern. Da der Server die Blöcke erst nach erfolgreichem Abschluss setzt, bleibt die Welt auch dann unverändert, wenn der Aufruf mittendrin scheitert.
+
+## Prüfungs-Spawner und Tresore {#trial-spawners-and-vaults}
+
+`TrialSpawner.read` und `Vault.read` lesen jeweils einen geladenen Block und seine gespeicherte Blockentität in der aktuellen Region oder auf dem Server mit `whole_world`. Der Block liefert `phase` und `ominous`. Die Momentaufnahmen enthalten nur diese Werte, Zeitangaben und Reichweiten. Spielerlisten und Belohnungen bleiben außen vor.
+
+`cooldown_ends_at`, `next_mob_spawns_at` und `state_updating_resumes_at` beim Tresor sind absolute Spielticks. Null bedeutet, dass kein Zeitpunkt gesetzt ist. Übergib für alle Fristen denselben Wert von `server_tick()` an `ticks_until`. Ist eine Frist abgelaufen, kommt null zurück. Aus dem Zeitpunkt allein lässt sich kein Spawn und keine Belohnung vorhersagen.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.trials.{TrialPhase, TrialSpawner, Vault, ticks_until}
+
+pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) -> (i64, i64) ! AbiError {
+    let trial = try TrialSpawner.read(ctx, world, spawner)
+    let lock = try Vault.read(ctx, world, vault)
+    let now = try ctx.server_tick()
+    let cooldown = if trial.phase == TrialPhase.Cooldown { ticks_until(now, trial.cooldown_ends_at) } else { 0i64 }
+    return (cooldown, ticks_until(now, lock.state_updating_resumes_at))
+}
+```
+
+Beim Spawner beträgt `target_cooldown_length` standardmäßig 36.000 Ticks und `required_player_range` 14 Blöcke (1–128). Beim Tresor gelten für `activation_range` und `deactivation_range` standardmäßig 4 und 4,5 Blöcke. Verwende für `decode(state, bytes)` passende `BlockData` und den vollständigen gespeicherten Tag aus demselben Tick bis 1 MiB. Unterschiedliche Typen ergeben `bad_argument`, ungültige Zeiten oder Reichweiten `bad_layout`.
 
 ## Änderungen rückgängig machen {#restoring-changes}
 

@@ -654,7 +654,7 @@ Returnerer 0 når kallet lykkes.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 504 | 1.900 | global, server, live | `modded_clients` | `core` | versjonsuavhengig |
+| 1504 | 1.900 | global, server, live | `modded_clients` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -672,7 +672,7 @@ Gir slipp på en kanal pluginen åpnet med `channel_open`. Klientene får vite o
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 505 | 1.900 | global, server, live | `modded_clients` | `core` | versjonsuavhengig |
+| 1505 | 1.900 | global, server, live | `modded_clients` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -690,7 +690,7 @@ Sender en spiller en egen datapakke på en kanal pluginen åpnet med `channel_op
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 506 | 1.900 | region, global, server, live | `modded_clients` | `core` | versjonsuavhengig |
+| 1506 | 1.900 | region, global, server, live | `modded_clients` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -710,7 +710,7 @@ Slipper en tilkobling som denne pluginen holder siden `connection_configured` el
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 642 | 1.900 | region, global, net, server, live | `world_write` | `core` | versjonsuavhengig |
+| 1642 | 1.900 | region, global, net, server, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
@@ -728,7 +728,7 @@ Gjør noe med en tilkobling under konfigurasjon eller i spill når neste tick st
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 643 | 1.900 | region, global, net, server, live | `world_write` | `core` | versjonsuavhengig |
+| 1643 | 1.900 | region, global, net, server, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
@@ -748,7 +748,7 @@ Gir moddene klienten på `connection` sier den har, som en navnløs binær NBT-l
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 644 | 1.900 | net, region, global, server, live | ingen | `core` | versjonsuavhengig |
+| 1644 | 1.900 | net, region, global, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -766,7 +766,7 @@ Resultat: `bytes`. En navnløs binær NBT-liste av compounds.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 663 | 1.900 | global, server, live | `modded_clients` | `core` | versjonsuavhengig |
+| 1663 | 1.900 | global, server, live | `modded_clients` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);

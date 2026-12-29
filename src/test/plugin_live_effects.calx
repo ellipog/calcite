@@ -1,21 +1,25 @@
 /// Checks what blocks do to a plugin's own entity as its live instance asks for it (CAL-2676), its
 /// head and its next update; what's dispensed without a dispenser; and that a click with an empty
-/// hand uses nothing a plugin puts into it as it's asked.
+/// hand uses nothing a plugin puts into it as it's asked. Also checks the level events that show block effects.
 module test.plugin_live_effects
 
-import protocol.play.{ServerboundUseItemOn}
+import protocol.play.{ClientboundLevelEvent, ServerboundUseItemOn}
 import protocol.state.{State}
+import protocol.wire.{Writer}
 import std.env.{variable}
-import test.support.hostile.{answer, load_nether, packet, stopped, use_item}
+import test.support.hostile.{Rig, answer, load_nether, packet, stopped, use_item}
 import test.support.live_probe.{hears, joined, lines, probe, probe_server, step, went}
 import test.support.plugin_fixture.{live_fixture, run_child}
 import world.pos.{BlockPos}
 
 const ID: str = "probe"
 
-const IMPORTS: str = "Aabb, AbiError, BlockBox, Entity, LIVE_CALL_ENTITY_LOAD, LIVE_CALL_ENTITY_SAVE, LIVE_CALL_ENTITY_UNLOAD, LIVE_ENTITIES_ITEMS, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_OTHERS, LIVE_FIELD_BODY_YAW, LIVE_FIELD_FIRE_IMMUNE, LIVE_FIELD_FIRE_TICKS, LIVE_FIELD_FISHING_MAX_DISTANCE, LIVE_FIELD_HEAD_YAW, LIVE_FIELD_NEEDS_SYNC, LIVE_FIELD_ON_GROUND, LIVE_MOVER_SELF, LiveEntityCall, Location, REGISTRY_DAMAGE_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, Vec3"
+const IMPORTS: str = "Aabb, AbiError, BlockBox, BlockPos, Entity, LIVE_CALL_ENTITY_LOAD, LIVE_CALL_ENTITY_SAVE, LIVE_CALL_ENTITY_UNLOAD, LIVE_ENTITIES_ITEMS, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_OTHERS, LIVE_FIELD_BODY_YAW, LIVE_FIELD_FIRE_IMMUNE, LIVE_FIELD_FIRE_TICKS, LIVE_FIELD_FISHING_MAX_DISTANCE, LIVE_FIELD_HEAD_YAW, LIVE_FIELD_NEEDS_SYNC, LIVE_FIELD_ON_GROUND, LIVE_MOVER_SELF, LiveEntityCall, Location, REGISTRY_DAMAGE_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, Vec3"
 
 const CODE: str = #"
+import calcite.block_cues.{BlockCue}
+import calcite.block_data.{BlockData}
+
 struct Probe {
     first: u64 = 0
     traveller: u64 = 0
@@ -178,10 +182,53 @@ impl Probe {
                 try ctx.live_entity_set(Entity { raw: e.entity }, LIVE_FIELD_FISHING_MAX_DISTANCE, 300.0)
                 say(ctx, "let out")
             }
+        } else if n == 10 {
+            let pos = BlockPos { x: 3, y: -59, z: 6 }
+            let state = try BlockData.read(ctx, try ctx.live_block_get(world, 3, -60, 6))
+            try BlockCue.broken(state).send(ctx, world, pos)
+            try BlockCue.broken(state, silent: true).send(ctx, world, pos, some(player))
+            try BlockCue.brush_complete(state).send(ctx, world, pos)
+            let meal = BlockCue.bone_meal()
+            try meal.send(ctx, world, pos)
+            try meal.send(ctx, world, BlockPos { x: 102, y: -59, z: 6 })
+
+            for y in [-2048, 2047] { try meal.send(ctx, world, BlockPos { x: 3, y: y, z: 6 }) }
+            for y in [-2049, 2048] {
+                let err(bad) = meal.send(ctx, world, BlockPos { x: 3, y: y, z: 6 }) else fail AbiError { code: -1 }
+                assert(bad.code == STATUS_BAD_ARGUMENT)
+            }
+            let err(outside) = meal.send(ctx, world, BlockPos { x: 30000001, y: -59, z: 6 }) else fail AbiError { code: -1 }
+            let err(unknown) = BlockData.read(ctx, u32.MAX) else fail AbiError { code: -1 }
+            assert(outside.code == STATUS_BAD_ARGUMENT and unknown.code == STATUS_BAD_ARGUMENT)
+            let err(empty) = meal.send(ctx, world, pos, some(Player { raw: 0 })) else fail AbiError { code: -1 }
+            assert(empty.code == STATUS_BAD_HANDLE)
+            // Handles for the next generation of the same slots.
+            let err(stale) = meal.send(ctx, World { raw: world.raw + (1u64 << 32) }, pos) else fail AbiError { code: -1 }
+            let err(gone) = meal.send(ctx, world, pos, some(Player { raw: player.raw + (1u64 << 32) })) else fail AbiError { code: -1 }
+            assert(stale.code == STATUS_STALE_HANDLE and gone.code == STATUS_STALE_HANDLE)
+            say(ctx, "cues")
         }
     }
 }
 "#
+
+// The exact payload of a local level event over the stone that the second click placed.
+fn cue(kind: i32, data: i32) -> List<u8> {
+    var w = Writer.new()
+    w.i32(kind)
+    w.i64(BlockPos { x: 3, y: -59, z: 6 }.pack())
+    w.i32(data)
+    w.bool(false)
+    return w.into_bytes()
+}
+
+fn cues(rig: mut Rig, at: usize) -> List<List<u8>> {
+    var out = List<List<u8>>()
+    for (id, body) in rig.clients[at].play_bytes.take()! {
+        if id == ClientboundLevelEvent.id(State.Play) { out.push(body.copy()) }
+    }
+    return out
+}
 
 pub fn main() {
     if variable("CALCITE_LIVE_EFFECTS") == none {
@@ -251,6 +298,22 @@ pub fn main() {
     rig.tick_n(5)
     let there = answer(mut rig, "execute in minecraft:the_nether if entity @e[type=fishing_bobber,distance=0..]")
     assert(there.contains("Test passed"), there)
+
+    // Both viewers are near. Only the caller is excluded from the silent break.
+    let alex = joined(mut rig, "Alex")
+    let bricks = rig.server.block_state_for_test(0, 3, -60, 6)
+    let stone = rig.server.block_state_for_test(0, 3, -59, 6)
+    assert(bricks != stone and bricks != 0 and stone != 0)
+    rig.clients[alex].play_bytes = some([])
+    rig.clients[steve].play_bytes = some([])
+    got.push("10: {step(mut rig, alex, 10)}")
+    let id = i32.wrap(bricks)
+    let caller = cues(mut rig, alex)
+    let other = cues(mut rig, steve)
+    assert(caller == [cue(2001, id), cue(3008, id), cue(1505, 15)], "Alex: {caller}")
+    assert(other == [cue(2001, id), cue(2014, id), cue(3008, id), cue(1505, 15)], "Steve: {other}")
+    assert(rig.server.block_state_for_test(0, 3, -60, 6) == bricks)
+    assert(rig.server.block_state_for_test(0, 3, -59, 6) == stone)
     stopped(mut rig)
     went(got, [
         "0: [made] []",
@@ -265,5 +328,6 @@ pub fn main() {
         "6: [in the portal [] living 0, came to a world with a ceiling false, asked what to keep, left a world with a ceiling false, came to a world with a ceiling true]",
         "through []",
         "9: [let out]",
+        "10: [cues]",
     ])
 }

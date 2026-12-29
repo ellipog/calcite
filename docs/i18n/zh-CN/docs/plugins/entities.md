@@ -69,6 +69,25 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` 的取值范围为 -32768 到 32767。达到 6000 刻时，掉落物会消失。`FROZEN_AGE` 可以暂停计龄。`pickup_delay` 的取值范围为 0 到 32767 刻。部分生物也会检查这段延迟。`NEVER_PICKUP` 会停止倒计时。这两个特殊值都会阻止物品堆合并。将相应的字段设为 0 可重新计算寿命或结束拾取延迟。实时实例可以通过 `live_set_age` 和 `live_set_pickup_delay` 立即修改计时。
 
+## 村民的流言 {#villager-gossip}
+
+在区域内或使用 `whole_world` 读取村民或僵尸村民的数据。实时实例可调用 `VillagerGossip.live(ctx, entity)`。两种调用都会读取一次实体完整的 NBT 复合标签。需要查询多个 UUID 时，可以复用这份快照。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Uuid}
+import calcite.gossip.{VillagerGossip}
+
+pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiError {
+    let saved = (try VillagerGossip.read(ctx, villager)) else return 0
+    let points = saved.by_target.get(subject) else return 0
+    return points.weighted()
+}
+```
+
+`VillagerGossip.from_nbt(tag)` 接受已读取的存档复合标签。缺少 `Gossips` 字段时返回 `none`。列表为空时，`by_target` 也是空映射。记录格式有误会返回 `bad_layout`。SDK 不认识的流言类型会被跳过。读取的数据超过 1 MiB 时，读取函数返回 `budget_exceeded`。
+
+每个 `Reputation` 保留原始点数。`weighted()` 对 `major_negative`、`minor_negative`、`minor_positive`、`major_positive` 和 `trading` 分别按 −5、−1、1、5 和 1 加权求和，返回 `i64` 类型的分数。交易价格还受交易内容和其他效果影响。
+
 ## 调用 {#calls}
 
 每个接受实体的调用在实体已不存在时还可能以 `stale_handle` 失败，在句柄不是实体句柄时还可能以 `bad_handle` 失败。进行更改的调用需要 `world_write`。一次调用中生成的实体，可以在同一次调用的后面部分更改。
@@ -92,6 +111,7 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 | `entity_remove_effect(entity, effect)` | 移除状态效果。 | 传入的不是状态效果时返回 `bad_argument`。`out_of_region`。 |
 | `entity_nbt_read(entity)` | 实体的 NBT，与 `/data get entity` 显示的相同。 | `out_of_region`。超过 1 MiB 时返回 `budget_exceeded`。 |
 | `entity_nbt_merge(entity, nbt)` | 将 NBT 合并到实体中，与 `/data merge entity` 相同。 | 对玩家返回 `denied`。字节不是单个 NBT 标签时返回 `bad_layout`，不是复合标签时返回 `bad_argument`。`out_of_region`。超过 1 MiB 时返回 `budget_exceeded`。 |
+| `entity_nbt_remove(entity, name)` | 在应用更改时删除一个字段。例如，`CustomName` 可去掉自定义名称。点号也是名称的一部分。字段不存在时不做任何操作。实体下次保存时可能会写入默认值。删除掉落物的 `Item` 会使该掉落物消失。 | 对于玩家或 `id`、`UUID`、`Pos`，返回 `denied`。名称为空或超过 65535 字节时返回 `bad_argument`。`out_of_region`。 |
 
 在不能更改实体的调用中（例如权限检查），这些更改还会返回 `wrong_phase`。在 `"mob_ai"` 调用中，对已存在实体的更改只对正在行动的生物有效（[生物 AI](providers.md#mob-ai)）。
 

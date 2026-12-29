@@ -250,6 +250,23 @@ Skrivningar tar [`BlockUpdate`](api/types.md#blockupdate)-flaggor, som vanillas 
 | `block_entity_nbt_merge(world, pos, nbt)` | Slår ihop NBT med en blockentitet, som `/data merge block` gör, och skickar den till klienter. | `out_of_region`. `not_found` där det inte finns någon blockentitet. `bad_layout` för bytes som inte är en NBT-tagg, `bad_argument` för en som inte är ett compound. `denied` utan `console` för blocken som vanilla bara låter operatörer sätta data på: kommandoblock, läspulpeter, skyltar, hängande skyltar, spawners och trial spawners. `budget_exceeded` över 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Sätter den oslagna loot-tabellen och seeden för en inläst blockbehållare i den här regionen, som `/data merge block` gör. Kräver `world_write`. Ställ den i kö efter `block_set` för att utrusta en nyss placerad behållare i samma anrop. Noll använder den vanliga slumpkällan. | `bad_argument` för ett ogiltigt tabell-id eller ett block som inte behåller en loot-tabell. |
 
+### Placerade fanor {#placed-banners}
+
+`placed_banner_layers` läser listan med `BannerLayer` i ordning från en fana på marken eller väggen. En fana utan mönster ger en tom lista. `set_placed_banner_layers` kräver `world_write` och ersätter bara mönstren. Skicka in `[]` för att ta bort dem. Namn, grundfärg och riktning bevaras.
+
+Innan SDK:t köar `block_entity_nbt_merge` kontrollerar det hela listan med föremålskodeken om listan har lager. Det gäller även namngivna mönster från datapaket. Inventariet ändras inte. Hela fanan måste fortfarande rymmas inom läsgränsen på 1 MiB. I ett regionanrop läser du fortfarande de gamla lagren tills anropet har slutförts utan fel. En senare ersättning kan skriva över din ändring. En fana som placerats med `block_set` kan målas från och med nästa anrop. Utan en blockentitet där får du `not_found`, och med en av en annan typ `bad_argument`. Om en annan fana tar platsen innan skrivningen körs får den mönstren.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{BannerLayer, BannerPatternRef, placed_banner_layers, set_placed_banner_layers}
+
+pub fn add_border(ctx: RegionCtx, world: World, pos: BlockPos) ! AbiError {
+    var layers = try placed_banner_layers(ctx, world, pos)
+    layers.push(BannerLayer { pattern: BannerPatternRef.Named("border"), color: "cyan" })
+    try set_placed_banner_layers(ctx, world, pos, layers)
+}
+```
+
 ## Blockdata och sidor {#block-data-and-faces}
 
 `BlockFace.relative` räknar steg i blockrutnätet och ger `none` om en koordinat hamnar utanför intervallet. Bara blockets sex sidor har en axel (`axis()`) och ett ID (`id()`). Här fylls ektrappan ovanför ett block med vatten utan att trappan ändrar form eller riktning.
@@ -270,6 +287,26 @@ fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
 ```
 
 Med `BlockData.parse` fyller servern i standardvärdena. `matches` kontrollerar bara egenskaperna som står i mönstret. `merge` tillämpar bara dessa egenskaper och kräver ett mönster som lästs in från text för samma blocktyp. `text(true)` utelämnar standardvärden du inte angav. Ett block som lästs från världen, ändrats, slagits ihop eller transformerats är inte längre ett mönster: det matchar bara exakt sitt eget tillstånd, och `merge` nekar det. `transform` använder `blocks_transform` på ett enda tillstånd. Bara `place` ändrar världen och kräver `world_write` precis som `block_set`.
+
+## Beacon {#beacons}
+
+`Beacon.read` tar en ögonblicksbild i den aktuella regionen eller på servern med `whole_world`. Menyn och betalningen förblir orörda. `tier` är pyramidens senast uppmätta nivå, från 0 till 4. En nyinläst beacon börjar på noll. Om strålen blockeras kan den tidigare nivån stå kvar. `primary` och `secondary` innehåller de valda `BeaconPower`-värdena även om pyramiden sedan dess har blivit mindre. En saknad blockentitet ger `not_found` och en annan typ ger `bad_argument`.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.beacons.{Beacon}
+
+pub fn beacon_label(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! AbiError {
+    let beacon = try Beacon.read(ctx, world, pos)
+    var label = "{beacon.tier}"
+    for effect in beacon.pulse_effects() {
+        label.push_str(" {effect.power.id()} {effect.amplifier + 1} ({effect.ticks})")
+    }
+    return label
+}
+```
+
+`pulse_effects()` visar vilka effekter en puls skulle ge. Funktionen anger varken om strålen har fri väg eller vem som fick en effekt. Nivå noll eller en saknad primäreffekt ger en tom lista. Det andra valet räknas bara på nivå fyra. Om primäreffekten väljs igen höjs `amplifier` från 0 till 1. En annan sekundäreffekt följer efter primäreffekten. Varje effekt varar i `ticks` speltick. `Beacon.decode(bytes)` läser en sparad sammansatt NBT-tagg av typen `minecraft:beacon` på högst 1 MiB. Saknade eller okända krafter ger `none`. Om `Levels` saknas används noll. En ogiltig nivå ger `bad_layout`.
 
 ## Hur ett block är {#what-a-block-is-like}
 
@@ -322,6 +359,24 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 }
 ```
 
+## Lägereldar {#campfires}
+
+`Campfire.read` läser en vanlig lägereld eller en själslägereld en gång i den aktuella regionen eller på servern med `whole_world`. Föremålskodeken kontrollerar varje stapel. Använd `slots` för att se alla fyra platserna eller `slot(index)` för att kontrollera ett index från 0 till 3. En tom plats har `item == none` men kan ha kvar tickvärden i `elapsed` och `total`. Ändringar i en `ItemEdit` i ögonblicksbilden lämnar blocket orört.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.campfires.{Campfire}
+
+pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> String? ! AbiError {
+    let fire = try Campfire.read(ctx, world, pos)
+    let part = try fire.slot(index)
+    let stack = part.item else return none
+    return some("{stack.item_id()} {part.elapsed}/{part.total}")
+}
+```
+
+`Campfire.decode(ctx, bytes)` tar emot en sparad sammansatt NBT-tagg av typen `minecraft:campfire` på högst 1 MiB. `Items` kan saknas eller innehålla enbart upptagna platser. Varje stapel måste ha ett eget `Slot` av typen byte från 0 till 3. Värden som saknas i `CookingTimes` och `CookingTotalTimes` börjar på noll. Bara de fyra första heltalen i varje array räknas. En annan typ av blockentitet ger `bad_argument`. Felaktigt formaterade platser eller tider ger `bad_layout`. Fel från blocket och föremålen skickas vidare.
+
 ## När block sätts {#when-blocks-are-set}
 
 Ett anrops skrivningar sätts inte medan det körs. Värden kontrollerar var och en när anropet gör den och behåller den med anropet. Bara ett anrop som lyckas sätter sina block: ett som returnerar ett fel, kraschar eller får slut på tid sätter inga, medan ett anrop före det i samma steg ändå sätter sina egna.
@@ -333,6 +388,27 @@ Blocken sätts när steget som gjorde anropet slutar. Ett steg är ett kommando,
 Det som hanterarna av en händelse om ett block gör med block är på plats innan servern går vidare med händelsen. Det gäller `block_break`, `explosion_blocks`, `sign_change`, `player_interact_block`, `player_hit_block`, `bucket_use` och `block_harvest`. Sätter en hanterare av `block_break` ett annat block där det som bryts står, är det det nya som bryts och släpper föremål. Sätter den luft släpps ingenting.
 
 Så varken anropet eller hanterarna efter det i samma steg läser dess skrivningar: `block_get` direkt efter `block_set` ger det gamla tillståndet. Värden kan inte visa en skrivning innan den har satts, eftersom det som `setBlock` lämnar kan skilja sig från tillståndet som begärdes. Sand som sätts i luften faller, en fackla utan något under sig lossnar, och ett blocks `onPlace` kan ändra det. Att sätta block först efter att anropet lyckats betyder också att ett anrop som misslyckas halvvägs lämnar världen som den var.
+
+## Trial spawners och valv {#trial-spawners-and-vaults}
+
+`TrialSpawner.read` och `Vault.read` läser var sitt inläst block och dess sparade blockentitet i den aktuella regionen eller på servern med `whole_world`. Blocket ger `phase` och `ominous`. Ögonblicksbilderna innehåller bara dessa värden, tider och räckvidder. Spelarlistor och belöningar ingår inte.
+
+`cooldown_ends_at`, `next_mob_spawns_at` och valvets `state_updating_resumes_at` är absoluta speltick. Noll betyder att ingen tid har angetts. Skicka samma värde från `server_tick()` till `ticks_until` för alla tidsgränser. Om tiden har gått ut blir resultatet noll. Tiden i sig säger inte när en varelse dyker upp eller en belöning delas ut.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.trials.{TrialPhase, TrialSpawner, Vault, ticks_until}
+
+pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) -> (i64, i64) ! AbiError {
+    let trial = try TrialSpawner.read(ctx, world, spawner)
+    let lock = try Vault.read(ctx, world, vault)
+    let now = try ctx.server_tick()
+    let cooldown = if trial.phase == TrialPhase.Cooldown { ticks_until(now, trial.cooldown_ends_at) } else { 0i64 }
+    return (cooldown, ticks_until(now, lock.state_updating_resumes_at))
+}
+```
+
+För spawnern är standardvärdet för `target_cooldown_length` 36 000 tick och för `required_player_range` 14 block (1–128). För valvet är `activation_range` och `deactivation_range` som standard 4 och 4,5 block. Använd `decode(state, bytes)` med motsvarande `BlockData` och hela den sparade taggen från samma tick, upp till 1 MiB. Om typerna inte stämmer överens får du `bad_argument`. Ogiltiga tider eller räckvidder ger `bad_layout`.
 
 ## Återställa ändringar {#restoring-changes}
 

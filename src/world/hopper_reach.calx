@@ -58,29 +58,13 @@ pub struct CartSlots {
     pub cause: ChangeCause? = none
 }
 
-// Each list is visited in snapshot order. Keep the enclosing range, including
-// any unrelated entries between hits, so each cell needs no allocation.
-struct ReachRange {
-    start: usize = 0
-    end: usize = 0
-}
-
-impl ReachRange {
-    fn include(mut self, k: usize) {
-        if self.end == 0 { self.start = k }
-        self.end = k + 1
-    }
-}
-
+// Flat intrusive linked-list head per cell, with exact push/pull flags to avoid false positives.
 struct PullCell {
-    items: ReachRange = ReachRange()
-    boxes: ReachRange = ReachRange()
-}
-
-impl PullCell {
-    fn include(mut self, k: usize, item: bool) {
-        if item { self.items.include(k) } else { self.boxes.include(k) }
-    }
+    item_head: u32 = u32.MAX
+    box_head: u32 = u32.MAX
+    pull_item: bool = false
+    pull_box: bool = false
+    push_box: bool = false
 }
 
 /// What a hopper reaches of a level's entities.
@@ -92,7 +76,11 @@ pub struct HopperWorld {
     /// Whether what they do to container entities is, `ReachedBox.steps`, and what's doing it now.
     pub noting_held: bool = false
     pub cause: ChangeCause = ChangeCause()
-    pull_cells: OpenHashMap<BlockPos, PullCell>? = none
+    pull_cells: OpenHashMap<i64, PullCell>? = none
+    item_node_k: List<u32> = List<u32>()
+    item_node_next: List<u32> = List<u32>()
+    box_node_k: List<u32> = List<u32>()
+    box_node_next: List<u32> = List<u32>()
 }
 
 impl HopperWorld {
@@ -120,17 +108,41 @@ impl HopperWorld {
     /// clears its stack without shifting the remaining entries.
     pub fn index_pulls(mut self) {
         self.pull_cells = none
-        if self.items.len() + self.boxes.len() <= 8 {
+        self.item_node_k.clear()
+        self.item_node_next.clear()
+        self.box_node_k.clear()
+        self.box_node_next.clear()
+        let n_items = self.items.len()
+        let n_boxes = self.boxes.len()
+        if n_items + n_boxes <= 8usize {
             return
         }
-        var cells = OpenHashMap<BlockPos, PullCell>(2 * (self.items.len() + self.boxes.len()))
-        for (k, item) in self.items.enumerate() {
-            if not mark_cells(mut cells, item.bounds, k, true) {
+        var cells = OpenHashMap<i64, PullCell>(6usize * n_items + 12usize * n_boxes)
+        self.item_node_k.reserve(4usize * n_items)
+        self.item_node_next.reserve(4usize * n_items)
+        self.box_node_k.reserve(8usize * n_boxes)
+        self.box_node_next.reserve(8usize * n_boxes)
+        // Reverse-iterate so prepending to each cell head yields exact ascending snapshot order.
+        var k = n_items
+        while k > 0usize {
+            k -= 1usize
+            if self.items[k].stack == none {
+                continue
+            }
+            if not mark_item_cells(mut cells, mut self.item_node_k, mut self.item_node_next, self.items[k].bounds, u32.wrap(k)) {
+                self.item_node_k.clear()
+                self.item_node_next.clear()
                 return
             }
         }
-        for (k, vehicle) in self.boxes.enumerate() {
-            if not mark_cells(mut cells, vehicle.bounds, k, false) {
+        var bk = n_boxes
+        while bk > 0usize {
+            bk -= 1usize
+            if not mark_box_cells(mut cells, mut self.box_node_k, mut self.box_node_next, self.boxes[bk].bounds, u32.wrap(bk)) {
+                self.item_node_k.clear()
+                self.item_node_next.clear()
+                self.box_node_k.clear()
+                self.box_node_next.clear()
                 return
             }
         }
@@ -139,7 +151,11 @@ impl HopperWorld {
 
     pub fn may_pull_at(self, x: i32, y: i32, z: i32) -> bool {
         if let cells = self.pull_cells {
-            return cells.contains(BlockPos { x: x, y: y, z: z })
+            if y < -2046 or y > 2046 {
+                return true
+            }
+            let cell = cells.find(BlockPos { x: x, y: y, z: z }.pack()) else return false
+            return cell.pull_item or cell.pull_box
         }
         if self.items.len() + self.boxes.len() > 8 {
             return true
@@ -153,13 +169,18 @@ impl HopperWorld {
         return self.has_box_at(ax, ay + 1.0, az)
     }
 
-    /// Pushes look in the output block itself. The pull index covers every block a vehicle overlaps.
+    /// Pushes look in the output block itself. The pull index tracks `push_box` separately from
+    /// items and boxes above so item entities never cause false push misses.
     pub fn may_push_into(self, into: BlockPos) -> bool {
         if self.boxes.is_empty() {
             return false
         }
         if let cells = self.pull_cells {
-            return cells.contains(into)
+            if into.y < -2046 or into.y > 2046 {
+                return true
+            }
+            let cell = cells.find(into.pack()) else return false
+            return cell.push_box
         }
         return self.boxes.len() > 8 or self.has_box_at(f64(into.x), f64(into.y), f64(into.z))
     }
@@ -173,28 +194,32 @@ impl HopperWorld {
         return false
     }
 
-    // A marked cell covers its block and the block above. Wider queries,
-    // including off-grid cart searches, still need the whole snapshot.
-    fn candidates(self, b: Aabb, items: bool, count: usize) -> ReachRange {
-        if count == 0 { return ReachRange() }
-        if let cells = self.pull_cells {
-            let x = i32.saturate(b.min_x.floor())
-            let y = i32.saturate(b.min_y.floor())
-            let z = i32.saturate(b.min_z.floor())
-            if b.min_x >= f64(x) and b.max_x <= f64(x) + 1.0 and b.min_y >= f64(y) and b.max_y <= f64(y) + 2.0 and b.min_z >= f64(z) and b.max_z <= f64(z) + 1.0 {
-                let cell = cells.find(BlockPos { x: x, y: y, z: z }) else return ReachRange()
-                return if items { cell.items } else { cell.boxes }
-            }
-        }
-        return ReachRange { start: 0, end: count }
-    }
-
     /// The item entities not yet taken in whose boxes meet `b`, by their places in `items`, in the
     /// level's order.
     pub fn items_in(self, b: Aabb) -> List<usize> {
         var found = List<usize>()
-        let range = self.candidates(b, true, self.items.len())
-        for k in range.start..range.end {
+        if self.items.is_empty() {
+            return found
+        }
+        if let cells = self.pull_cells {
+            let x = i32.saturate(b.min_x.floor())
+            let y = i32.saturate(b.min_y.floor())
+            let z = i32.saturate(b.min_z.floor())
+            if y >= -2046 and y <= 2046 and b.min_x >= f64(x) and b.max_x <= f64(x) + 1.0 and b.min_y >= f64(y) and b.max_y <= f64(y) + 2.0 and b.min_z >= f64(z) and b.max_z <= f64(z) + 1.0 {
+                let cell = cells.find(BlockPos { x: x, y: y, z: z }.pack()) else return found
+                var node = cell.item_head
+                while node != u32.MAX {
+                    let k = usize(self.item_node_k[usize(node)])
+                    if self.items[k].stack != none and self.items[k].bounds.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                        found.push(k)
+                    }
+                    node = self.item_node_next[usize(node)]
+                }
+                order_hits(mut found, |k| self.items[k].order)
+                return found
+            }
+        }
+        for k in 0usize..self.items.len() {
             if self.items[k].stack == none {
                 continue
             }
@@ -210,8 +235,65 @@ impl HopperWorld {
     /// order.
     pub fn boxes_in(self, b: Aabb) -> List<usize> {
         var found = List<usize>()
-        let range = self.candidates(b, false, self.boxes.len())
-        for k in range.start..range.end {
+        if self.boxes.is_empty() {
+            return found
+        }
+        if let cells = self.pull_cells {
+            let x0 = i32.saturate(b.min_x.floor())
+            let y0 = i32.saturate(b.min_y.floor())
+            let z0 = i32.saturate(b.min_z.floor())
+            if y0 >= -2046 and y0 <= 2046 and b.min_x >= f64(x0) and b.max_x <= f64(x0) + 1.0 and b.min_y >= f64(y0) and b.max_y <= f64(y0) + 2.0 and b.min_z >= f64(z0) and b.max_z <= f64(z0) + 1.0 {
+                let cell = cells.find(BlockPos { x: x0, y: y0, z: z0 }.pack()) else return found
+                var node = cell.box_head
+                while node != u32.MAX {
+                    let k = usize(self.box_node_k[usize(node)])
+                    if self.boxes[k].bounds.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                        found.push(k)
+                    }
+                    node = self.box_node_next[usize(node)]
+                }
+                order_hits(mut found, |k| self.boxes[k].order)
+                return found
+            }
+            // Off-grid <=1x1x1 box query (e.g. hopper minecart above): check overlapped block cells directly.
+            if b.max_x >= b.min_x and b.max_x - b.min_x <= 1.0 and b.max_y >= b.min_y and b.max_y - b.min_y <= 1.0 and b.max_z >= b.min_z and b.max_z - b.min_z <= 1.0 and b.min_x >= -30000002.0 and b.max_x <= 30000002.0 and b.min_z >= -30000002.0 and b.max_z <= 30000002.0 and b.min_y >= -2046.0 and b.max_y <= 2046.0 {
+                let x1 = if b.max_x > b.min_x { i32.saturate(b.max_x.ceil()) - 1 } else { x0 }
+                let y1 = if b.max_y > b.min_y { i32.saturate(b.max_y.ceil()) - 1 } else { y0 }
+                let z1 = if b.max_z > b.min_z { i32.saturate(b.max_z.ceil()) - 1 } else { z0 }
+                for x in x0..=x1 {
+                    for z in z0..=z1 {
+                        for y in y0..=y1 {
+                            let cell = cells.find(BlockPos { x: x, y: y, z: z }.pack()) else continue
+                            var node = cell.box_head
+                            while node != u32.MAX {
+                                let k = usize(self.box_node_k[usize(node)])
+                                if self.boxes[k].bounds.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                                    found.push(k)
+                                }
+                                node = self.box_node_next[usize(node)]
+                            }
+                        }
+                    }
+                }
+                // Deduplicate in O(m log m) and keep snapshot tie-break order before level order.
+                if found.len() > 1usize {
+                    found.sort()
+                    var write = 1usize
+                    for read in 1usize..found.len() {
+                        if found[read] != found[write - 1usize] {
+                            found[write] = found[read]
+                            write += 1usize
+                        }
+                    }
+                    while found.len() > write {
+                        _ = found.pop()
+                    }
+                    order_hits(mut found, |k| self.boxes[k].order)
+                }
+                return found
+            }
+        }
+        for k in 0usize..self.boxes.len() {
             if self.boxes[k].bounds.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
                 found.push(k)
             }
@@ -221,24 +303,74 @@ impl HopperWorld {
     }
 }
 
-// A hopper can pull from its own block and the one above. Fall back to
+@inline
+fn valid_reach_bounds(b: Aabb) -> bool {
+    return b.min_x >= -30000002.0 and b.max_x <= 30000002.0 and b.max_x >= b.min_x and b.max_x - b.min_x <= 3.0 and
+        b.min_y >= -2046.0 and b.max_y <= 2046.0 and b.max_y >= b.min_y and b.max_y - b.min_y <= 3.0 and
+        b.min_z >= -30000002.0 and b.max_z <= 30000002.0 and b.max_z >= b.min_z and b.max_z - b.min_z <= 3.0
+}
+
+// A hopper can pull from its own block (`y + 0.6875..y + 2`) and the one above. Fall back to
 // ordinary queries for oversized or invalid entity bounds.
-fn mark_cells(cells: mut OpenHashMap<BlockPos, PullCell>, b: Aabb, k: usize, item: bool) -> bool {
-    for (lo, hi) in [(b.min_x, b.max_x), (b.min_y, b.max_y), (b.min_z, b.max_z)] {
-        if not (lo >= -30000002.0 and hi <= 30000002.0 and hi >= lo and hi - lo <= 3.0) {
-            return false
+fn mark_item_cells(cells: mut OpenHashMap<i64, PullCell>, node_k: mut List<u32>, node_next: mut List<u32>, b: Aabb, k: u32) -> bool {
+    if not valid_reach_bounds(b) {
+        return false
+    }
+    let x0 = i32.saturate(b.min_x.floor())
+    let x1 = if b.max_x > b.min_x { i32.saturate(b.max_x.ceil()) - 1 } else { x0 }
+    let z0 = i32.saturate(b.min_z.floor())
+    let z1 = if b.max_z > b.min_z { i32.saturate(b.max_z.ceil()) - 1 } else { z0 }
+    let y_min = i32.saturate(b.min_y.floor())
+    let y0 = y_min - 1
+    let y1 = if b.max_y > b.min_y { i32.saturate(b.max_y.ceil()) - 1 } else { y_min }
+    for x in x0..=x1 {
+        for z in z0..=z1 {
+            for y in y0..=y1 {
+                let pull_hit = b.max_y > f64(y) + 0.6875 and b.min_y < f64(y) + 2.0
+                let key = BlockPos { x: x, y: y, z: z }.pack()
+                let idx = u32.wrap(node_k.len())
+                node_k.push(k)
+                if let cell = mut cells.find(key) {
+                    node_next.push(cell.item_head)
+                    cell.item_head = idx
+                    if pull_hit { cell.pull_item = true }
+                } else {
+                    node_next.push(u32.MAX)
+                    cells.insert(key, PullCell { item_head: idx, pull_item: pull_hit })
+                }
+            }
         }
     }
-    for x in i32.saturate(b.min_x.floor())..=i32.saturate(b.max_x.floor()) {
-        for z in i32.saturate(b.min_z.floor())..=i32.saturate(b.max_z.floor()) {
-            for y in (i32.saturate(b.min_y.floor()) - 1)..=i32.saturate(b.max_y.floor()) {
-                let pos = BlockPos { x: x, y: y, z: z }
-                if let cell = mut cells.find(pos) {
-                    cell.include(k, item)
+    return true
+}
+
+fn mark_box_cells(cells: mut OpenHashMap<i64, PullCell>, node_k: mut List<u32>, node_next: mut List<u32>, b: Aabb, k: u32) -> bool {
+    if not valid_reach_bounds(b) {
+        return false
+    }
+    let x0 = i32.saturate(b.min_x.floor())
+    let x1 = if b.max_x > b.min_x { i32.saturate(b.max_x.ceil()) - 1 } else { x0 }
+    let z0 = i32.saturate(b.min_z.floor())
+    let z1 = if b.max_z > b.min_z { i32.saturate(b.max_z.ceil()) - 1 } else { z0 }
+    let y_min = i32.saturate(b.min_y.floor())
+    let y0 = y_min - 1
+    let y1 = if b.max_y > b.min_y { i32.saturate(b.max_y.ceil()) - 1 } else { y_min }
+    for x in x0..=x1 {
+        for z in z0..=z1 {
+            for y in y0..=y1 {
+                let is_push = y >= y_min and b.max_y > f64(y) and b.min_y < f64(y) + 1.0
+                let is_pull = b.max_y > f64(y) + 1.0 and b.min_y < f64(y) + 2.0
+                let key = BlockPos { x: x, y: y, z: z }.pack()
+                let idx = u32.wrap(node_k.len())
+                node_k.push(k)
+                if let cell = mut cells.find(key) {
+                    node_next.push(cell.box_head)
+                    cell.box_head = idx
+                    if is_push { cell.push_box = true }
+                    if is_pull { cell.pull_box = true }
                 } else {
-                    var fresh = PullCell()
-                    fresh.include(k, item)
-                    cells.insert(pos, fresh)
+                    node_next.push(u32.MAX)
+                    cells.insert(key, PullCell { box_head: idx, pull_box: is_pull, push_box: is_push })
                 }
             }
         }

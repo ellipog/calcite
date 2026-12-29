@@ -473,13 +473,32 @@ int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint
 
 Returns 0 on success.
 
+## entity_nbt_remove
+
+Removes one top-level NBT field when the change runs. A missing field does nothing. Returns `denied` for a player and for `id`, `UUID` and `Pos`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.98 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity in this region. |
+| `name` | `str` | A literal field name, 1 to 65535 bytes. |
+
+Returns 0 on success.
+
 ## entity_body
 
 What an entity is right now that its saved data doesn't say, a player too, as an NBT compound: `number`, the ID its packets have; `box`, its bounding box as six doubles; `eyes`, how high its eyes are; `pose`; `vehicle` and `passengers`, by UUID; `flags`, a list of what's so of `water`, `lava`, `rain`, `snow`, `bubbles`, `gliding`, `swimming`, `sneaking`, `sprinting`, `glowing`, `invisible`, `climbing` and `blocking`; `ticks`, how long it has lived; and, where it has them, `target`, `killer`, `hand` and `using` for the item it's using, and `last_damage`. The entities guide lists every key.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 550 | 1.900 | net, server | none | `core` | version-resilient |
+| 1550 | 1.900 | net, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -497,7 +516,7 @@ One of an entity's attributes, a player's too, as an NBT compound: `base`, `valu
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 551 | 1.900 | net, server | none | `core` | version-resilient |
+| 1551 | 1.900 | net, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
@@ -516,7 +535,7 @@ Snapshots of every entity loaded in a world: players in join order, then the oth
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 552 | 1.900 | net, server | none | `core` | version-resilient |
+| 1552 | 1.900 | net, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -534,7 +553,7 @@ Does something to an entity, a player too, at once, so the next call reads what 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 553 | 1.900 | net, server | `world_write` | `core` | version-resilient |
+| 1553 | 1.900 | net, server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
@@ -554,7 +573,7 @@ Does something in a world at once, as `entity_act` does to an entity: `explode` 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 554 | 1.900 | server | `world_write` | `core` | version-resilient |
+| 1554 | 1.900 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);

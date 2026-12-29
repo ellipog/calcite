@@ -473,13 +473,32 @@ int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint
 
 Gibt bei Erfolg 0 zurück.
 
+## entity_nbt_remove
+
+Entfernt beim Ausführen der Änderung ein NBT-Feld auf oberster Ebene. Fehlt das Feld, passiert nichts. Gibt für Spieler sowie für `id`, `UUID` und `Pos` `denied` zurück.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.98 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Die Entität in dieser Region. |
+| `name` | `str` | Ein wörtlicher Feldname von 1 bis 65535 Byte. |
+
+Gibt bei Erfolg 0 zurück.
+
 ## entity_body
 
 Der jetzige Stand einer Entität, auch eines Spielers, soweit er nicht in ihren gespeicherten Daten steht, als NBT-Compound: `number`, ihre ID in Paketen, `box`, ihr Kollisionsquader als sechs Doubles, `eyes`, ihre Augenhöhe, `pose`, `vehicle` und `passengers` als UUIDs, `flags`, eine Liste dessen, was davon zutrifft: `water`, `lava`, `rain`, `snow`, `bubbles`, `gliding`, `swimming`, `sneaking`, `sprinting`, `glowing`, `invisible`, `climbing` und `blocking`, `ticks`, wie lange sie lebt, und, falls vorhanden, `target`, `killer`, `hand` und `using` für den benutzten Gegenstand sowie `last_damage`. Die Anleitung zu Entitäten führt alle Schlüssel auf.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 550 | 1.900 | net, server | keine | `core` | versionsunabhängig |
+| 1550 | 1.900 | net, server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -497,7 +516,7 @@ Ein Attribut einer Entität, auch eines Spielers, als NBT-Compound: `base`, `val
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 551 | 1.900 | net, server | keine | `core` | versionsunabhängig |
+| 1551 | 1.900 | net, server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
@@ -516,7 +535,7 @@ Erfasst Momentaufnahmen aller geladenen Entitäten einer Welt: zuerst die Spiele
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 552 | 1.900 | net, server | keine | `core` | versionsunabhängig |
+| 1552 | 1.900 | net, server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -534,7 +553,7 @@ Tut sofort etwas mit einer Entität, auch einem Spieler. Der nächste Aufruf lie
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 553 | 1.900 | net, server | `world_write` | `core` | versionsunabhängig |
+| 1553 | 1.900 | net, server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
@@ -554,7 +573,7 @@ Tut sofort etwas in einer Welt, wie `entity_act` mit einer Entität: `explode` u
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 554 | 1.900 | server | `world_write` | `core` | versionsunabhängig |
+| 1554 | 1.900 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
