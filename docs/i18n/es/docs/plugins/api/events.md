@@ -1551,3 +1551,18 @@ Un tocadiscos va a intercambiar un disco con el contenedor de encima. Cancelar d
 | `slot` | `i32` | no | La casilla elegida de la lista, empezando en cero. |
 | `next_disc` | `item` | no | El disco de esa casilla. |
 | `current_disc` | `item` | no | El disco del tocadiscos. Se omite si está vacío. Opcional. |
+
+## experience_orb_rules
+
+Define cómo se fusionan y recogen los orbes de experiencia en todos los mundos durante este tick. Cada tick empieza con los valores de Vanilla.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 98 | 1.75 | global | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `merge_distance` | `f64` | sí | A cuántos bloques, más allá de cada lado de su caja, busca un orbe otros con los que fusionarse, de 0 a 8. Por defecto, 0,5. |
+| `combine_values` | `bool` | sí | Si los orbes de cualquier valor se fusionan en uno con el total, hasta 32 767 puntos de experiencia. Por defecto es false y solo se fusionan los mismos que en Vanilla. |
+| `pickup_limit` | `i32` | sí | Cuántos orbes recoge un jugador a la vez, de 1 a 1024. Por defecto, 1. Con una espera de 0 pueden ser de varias pilas. Si no, solo de la primera. |
+| `pickup_delay` | `i32` | sí | Ticks hasta la próxima recogida, de 0 a 20. Por defecto son 2. |

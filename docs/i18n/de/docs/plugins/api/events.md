@@ -1551,3 +1551,18 @@ Eine Jukebox tauscht gleich eine Platte mit dem Behälter darüber. Ein Abbruch 
 | `slot` | `i32` | nein | Das gewählte Fach der Wiedergabeliste, ab null gezählt. |
 | `next_disc` | `item` | nein | Die Platte in diesem Fach. |
 | `current_disc` | `item` | nein | Die Platte in der Jukebox, fehlt bei leerer Jukebox. Optional. |
+
+## experience_orb_rules
+
+Legt für diesen Tick in allen Welten fest, wie Erfahrungskugeln verschmelzen und eingesammelt werden. Jeder Tick beginnt mit den Vanilla-Werten.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 98 | 1.75 | global | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `merge_distance` | `f64` | ja | Wie viele Blöcke weit eine Kugel über jede Seite ihres Begrenzungsrahmens hinaus nach anderen zum Verschmelzen sucht, von 0 bis 8. Standard ist 0,5. |
+| `combine_values` | `bool` | ja | Ob Kugeln mit beliebigen Werten zu einer mit der Summe verschmelzen, bis zu 32.767 EP. Standard ist false, dann verschmelzen nur Kugeln wie in Vanilla. |
+| `pickup_limit` | `i32` | ja | Wie viele Kugeln ein Spieler auf einmal einsammelt, von 1 bis 1.024. Standard ist 1. Bei einer Wartezeit von 0 dürfen sie aus mehreren Stapeln kommen, sonst nur aus dem ersten. |
+| `pickup_delay` | `i32` | ja | Ticks bis zur nächsten Aufnahme, von 0 bis 20. Standard ist 2. |

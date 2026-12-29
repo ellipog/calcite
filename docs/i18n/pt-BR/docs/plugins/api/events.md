@@ -1551,3 +1551,18 @@ Uma jukebox está prestes a trocar um disco com o recipiente acima dela. Cancela
 | `slot` | `i32` | não | O espaço escolhido na lista, contado a partir de zero. |
 | `next_disc` | `item` | não | O disco nesse espaço. |
 | `current_disc` | `item` | não | O disco na jukebox, omitido quando vazia. Opcional. |
+
+## experience_orb_rules
+
+Define como os orbes de experiência se juntam e são coletados em todos os mundos neste tick. Cada tick começa com os valores padrão do Vanilla.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 98 | 1.75 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `merge_distance` | `f64` | sim | A quantos blocos além de cada lado da sua caixa delimitadora um orbe procura outros para se juntar, de 0 a 8. O padrão é 0,5. |
+| `combine_values` | `bool` | sim | Se orbes de qualquer valor se juntam em um só com o total, até 32.767 pontos de experiência. O padrão é false, e só se juntam os mesmos orbes que no Vanilla. |
+| `pickup_limit` | `i32` | sim | Quantos orbes um jogador coleta de uma vez, de 1 a 1.024. O padrão é 1. Com espera 0, podem vir de várias pilhas. Caso contrário, só da primeira. |
+| `pickup_delay` | `i32` | sim | Ticks até a próxima coleta, de 0 a 20. O padrão é 2. |

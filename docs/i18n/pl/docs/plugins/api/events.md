@@ -1551,3 +1551,18 @@ Szafa grająca zaraz wymieni płytę z pojemnikiem nad nią. Anulowanie pozostaw
 | `slot` | `i32` | nie | Wybrany slot listy odtwarzania, liczony od zera. |
 | `next_disc` | `item` | nie | Płyta w tym slocie. |
 | `current_disc` | `item` | nie | Płyta w szafie. Pole pomijane, gdy szafa jest pusta. Opcjonalne. |
+
+## experience_orb_rules
+
+Określa zasady łączenia i zbierania kul doświadczenia we wszystkich światach w tym takcie. Każdy takt zaczyna się od ustawień gry Vanilla.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 98 | 1.75 | global | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `merge_distance` | `f64` | tak | Na ile bloków poza każdy bok swojej obwiedni kula szuka innych do połączenia, od 0 do 8. Domyślnie 0,5. |
+| `combine_values` | `bool` | tak | Czy kule o dowolnych wartościach łączą się w jedną o wartości równej sumie, do 32 767 punktów doświadczenia. Domyślnie false: łączą się tylko te kule, co w Vanilla. |
+| `pickup_limit` | `i32` | tak | Ile kul gracz zbiera naraz, od 1 do 1024. Domyślnie 1. Przy opóźnieniu 0 mogą pochodzić z wielu stosów, w przeciwnym razie tylko z pierwszego. |
+| `pickup_delay` | `i32` | tak | Liczba ticków do następnego zebrania, od 0 do 20. Domyślnie 2. |

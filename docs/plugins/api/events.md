@@ -1551,3 +1551,18 @@ A jukebox is about to swap discs with the container above it. Cancelling keeps b
 | `slot` | `i32` | no | The chosen slot in the playlist, starting at zero. |
 | `next_disc` | `item` | no | The disc in that slot. |
 | `current_disc` | `item` | no | The disc in the jukebox, left out when empty. Optional. |
+
+## experience_orb_rules
+
+Sets experience orb merging and pickup for this tick in all worlds. Each tick starts with the vanilla defaults.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 98 | 1.75 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `merge_distance` | `f64` | yes | How far in blocks an orb looks past each side of its box for others to merge with, from 0 to 8. Defaults to 0.5. |
+| `combine_values` | `bool` | yes | Whether orbs of any value merge into one worth the total, up to 32,767 XP. Defaults to false, where only orbs that vanilla merges do. |
+| `pickup_limit` | `i32` | yes | How many orbs a player collects at once, from 1 to 1,024. Defaults to 1. With a delay of 0 they can come from several stacks, otherwise only from the first. |
+| `pickup_delay` | `i32` | yes | Ticks before the next pickup, from 0 to 20. Defaults to 2. |
