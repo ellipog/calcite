@@ -11442,6 +11442,12 @@ struct SimpleTriggerPlan {
 // A criterion of an `ItemUsedOnLocationTrigger`, `DefaultBlockInteractionTrigger` or
 // `AnyBlockInteractionTrigger`, read once: its conditions, its `location` among them, and what
 // that asks of the world. Whether it holds is worked out anew each time.
+struct BlockTriggerPlan {
+    entries: List<(Listener, Shared<Tag>, Tag, Tag)>
+    block_ids: OpenHashSet<u32>
+    has_wildcard: bool
+}
+
 struct LocationCriterion {
     key: Listener
     conditions: Tag
@@ -11978,6 +11984,7 @@ pub struct Network {
     // are evaluated at the award, never cached across players.
     recipe_plan: Shared<UnlockIndex>? = none
     location_plans: Map<String, Shared<List<LocationCriterion>>> = Map<String, Shared<List<LocationCriterion>>>()
+    block_trigger_plans: Map<String, Shared<BlockTriggerPlan>> = Map<String, Shared<BlockTriggerPlan>>()
     advancement_rewards_cached: (bool, bool)? = none
     biomes_set_cache: List<List<u8>> = List<List<u8>>()
     entity_tag_gen: u64 = 1
@@ -53255,6 +53262,62 @@ impl Network {
     // `EnterBlockTrigger` and `SlideDownBlockTrigger` have it (CAL-164, D699): each criterion
     // listening whose `blocks` and `state` hold of it, and whose player's condition holds, awarded.
     fn block_trigger(mut self, con: mut Connection, f: Facts, trigger: str, state: u32) {
+        if con.player.advancements.is_using_default() {
+            if let shared = self.levels[con.player.dim].world_loot() {
+                self.fit_conditions(shared.value)
+            }
+            let plan = if let cached = self.block_trigger_plans.find(trigger) {
+                cached.copy()
+            } else {
+                var entries = List<(Listener, Shared<Tag>, Tag, Tag)>()
+                var block_ids = OpenHashSet<u32>()
+                var has_wildcard = false
+                if let raw = con.player.advancements.all_trigger_entries(trigger) {
+                    for (key, source) in raw.value {
+                        let cond = decode_conditions_nbt(source.value)
+                        let blocks_tag = field_of(cond, "blocks")
+                        let state_tag = field_of(cond, "state")
+                        match blocks_tag {
+                            Tag.Str(s) => {
+                                if s.starts_with("#") {
+                                    has_wildcard = true
+                                } else if let bid = f.block_named(s.copy()) {
+                                    block_ids.insert(bid)
+                                }
+                            },
+                            _ => has_wildcard = true,
+                        }
+                        entries.push((key.copy(), Shared(cond), blocks_tag, state_tag))
+                    }
+                }
+                let built = Shared(BlockTriggerPlan { entries: entries, block_ids: block_ids, has_wildcard: has_wildcard })
+                self.block_trigger_plans.insert(String(trigger), built.copy())
+                built
+            }
+            if plan.value.entries.is_empty() {
+                return
+            }
+            if not plan.value.has_wildcard and not plan.value.block_ids.contains(f.block(state)) {
+                return
+            }
+            var matched = List<Listener>()
+            for (key, cond, blocks_tag, state_tag) in plan.value.entries {
+                if con.player.advancements.is_muted(key) {
+                    continue
+                }
+                if not state_holds(f, blocks_tag, state_tag, state) {
+                    continue
+                }
+                if self.player_holds(con, cond.value) {
+                    matched.push(key.copy())
+                }
+            }
+            if matched.len() > 1 and con.player.advancements.has_custom_order(trigger) {
+                matched = con.player.advancements.in_own_order(trigger, matched)
+            }
+            self.award_all(mut con, matched)
+            return
+        }
         let listening = con.player.advancements.listening(String(trigger))
         if listening.is_empty() {
             return
@@ -54240,6 +54303,7 @@ impl Network {
         self.inventory_plans.clear()
         self.recipe_plan = none
         self.location_plans.clear()
+        self.block_trigger_plans.clear()
     }
 
     // Forgets them where they were read against a reading of the packs other than `loot`'s.
