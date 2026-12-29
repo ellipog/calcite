@@ -4089,6 +4089,7 @@ impl CombatCalls for CombatCaller {
             if attacker != 0 { fields.insert(String("attacker"), Tag.Long(i64.wrap(attacker))) }
             fields.insert(String("amount"), Tag.Float(amount))
             fields.insert(String("knockback"), Tag.Double(push))
+            if d.note != 0 { damage_fields(turn.value.driver.value, d, mut fields) }
             if let outcome = turn_event(mut turn.value, frame, self.d, here, mob, victim, EVENT_ENTITY_DAMAGE, fields, attacker) { left = hurt_left(outcome, amount, push) }
         }
         unsafe { _ = turn.into_ptr() }
@@ -4182,6 +4183,14 @@ fn heal_left(outcome: EventOutcome, amount: f32) -> f32? {
     if outcome.cancelled { return none }
     if let Tag.Float(left) = outcome.field("amount") ?? Tag.End { return some(left) }
     return some(amount)
+}
+
+fn damage_fields(driver: Driver?, source: Damage, fields: mut JavaHashMap<String, Tag>) {
+    let dr = driver else return
+    let (number, owner, values) = dr.damage_context else return
+    if source.note != number { return }
+    fields.insert(String("context_owner"), Tag.Str(owner.copy()))
+    fields.insert(String("context"), values.copy())
 }
 
 // What the handlers of an `entity_damage` left of the `amount` and the push `push` they were asked
@@ -48981,6 +48990,11 @@ impl Network {
                     _ = self.plugin_hurt_animation(d, id, yaw, viewer, watching)
                     if to_self { self.plugin_hurt_self(slot, yaw, viewer) }
                 },
+                EntityAction.DamageWith(_, _, _, _) => {
+                    let was = self.levels[d].begin_cause(ChangeCause { kind: CAUSE_PLUGIN, plugin: order.plugin.copy() })
+                    self.plugin_damage_with(d, Picked.Player(slot), order)
+                    self.levels[d].end_cause(was)
+                },
                 EntityAction.Modify(op) => self.plugin_player_entity_order(slot, op),
                 _ => {},
             }
@@ -49071,6 +49085,7 @@ impl Network {
             EntityAction.Contact(target, player, point) => self.plugin_contact(d, id, order, target, player, point),
             EntityAction.Swing(hand, kind, duration, _) => { _ = self.swing_entity(d, id, hand, kind, duration) },
             EntityAction.HurtAnimation(yaw, viewer, watching, _) => { _ = self.plugin_hurt_animation(d, id, yaw, viewer, watching) },
+            EntityAction.DamageWith(_, _, _, _) => self.plugin_damage_with(d, Picked.Entity(d, id), order),
             EntityAction.Modify(op) => self.plugin_mob_entity_order(d, id, op),
             EntityAction.MergeNbt(patch) => {
                 let at = Accessor.Entity(d, id)
@@ -49198,6 +49213,53 @@ impl Network {
         let p = es.list.picking(id) else return none
         if not p.alive { return none }
         return if let (parent, _) = es.list.part_of(id) { some(parent) } else { some(id) }
+    }
+
+    // The caller had to see this entity when it queued the hit. It must
+    // still be here and unowned. It may have been tamed in the meantime.
+    fn damage_participant(self, d: usize, raw: u64, order: EntityOrder) -> Picked? {
+        let id = i32.wrap(AbiHandle { raw: raw }.index())
+        let owner = self.plugin_entity_ticked_by(d, id) else return none
+        let es = self.entities[d]!.value else return none
+        if es.list.remote_entity(owner) { return none }
+        if es.list.is_mob(owner) and es.list.mob(owner).pet_owner() != none { return none }
+        let (x, _, z) = es.list.live_place(owner) else return none
+        if not order.whole and order.owners.value.of(d, mth_floor(x) >> 4, mth_floor(z) >> 4) != order.region { return none }
+        return some(Picked.Entity(d, id))
+    }
+
+    fn plugin_damage_with(mut self, d: usize, victim: Picked, order: EntityOrder) {
+        let EntityAction.DamageWith(name, amount, src, values) = order.action else return
+        let lf = self.living_facts.take() else return
+        let kind = lf.damage.id_named(name.copy())
+        self.living_facts = some(lf)
+        if kind < 0 { return }
+        var direct: Picked? = none
+        var by: Picked? = none
+        if src.direct != 0 {
+            direct = self.damage_participant(d, src.direct, order)
+            if direct == none { return }
+        }
+        if src.attacker != 0 {
+            by = if src.attacker == src.direct { direct } else { self.damage_participant(d, src.attacker, order) }
+            if by == none { return }
+        }
+        let at = if src.flags == 512 { some((src.x, src.y, src.z)) } else { none }
+        // Only this exact source may pick up the fields. Other hits in the
+        // same call, including thorns, have no such number.
+        var number = 0u32
+        var outer: (u32, String, Tag)? = none
+        if self.plugins_listen(EVENT_ENTITY_DAMAGE) {
+            let driver = mut self.driver.value else return
+            driver.damage_serial = driver.damage_serial.wrapping_add(1).max(1)
+            number = driver.damage_serial
+            outer = driver.damage_context.take()
+            driver.damage_context = some((number, order.plugin.copy(), values.copy()))
+        }
+        _ = self.damage_dealt(d, victim, kind, amount, direct, by, at, note: number)
+        if number != 0 {
+            if let driver = mut self.driver.value { driver.damage_context = outer }
+        }
     }
 
     fn plugin_mob_entity_order(mut self, d: usize, id: i32, order: MobOrder) {
@@ -151614,7 +151676,7 @@ impl Network {
     // `hurtServer` of `victim` by `amount` of a damage of the type `type_id` in the level `here`,
     // dealt by `dealer` and caused by `causer`, or by it where none is, or from `at`, as `damage`
     // deals it; whether it was hurt.
-    fn damage_dealt(mut self, here: usize, victim: Picked, type_id: i32, amount: f32, dealer: Picked?, causer: Picked?, at: (f64, f64, f64)?) -> bool {
+    fn damage_dealt(mut self, here: usize, victim: Picked, type_id: i32, amount: f32, dealer: Picked?, causer: Picked?, at: (f64, f64, f64)?, note: u32 = 0) -> bool {
         let td = match victim {
             Picked.Player(slot) => match self.connections[slot] {
                 some(cx_cb_114064) => { let c = cx_cb_114064.value else panic("empty conn"); c.player.dim },
@@ -151622,7 +151684,7 @@ impl Network {
             },
             Picked.Entity(d, _) => d,
         }
-        var dmg = Damage { kind: type_id }
+        var dmg = Damage { kind: type_id, note: note }
         var blame = Blame()
         var attacker: LootEntity? = none
         var projectile: LootEntity? = none
@@ -151633,8 +151695,8 @@ impl Network {
         if let dp = dealer {
             let ds = self.damage_party(td, dp)
             dmg.direct = ds.id
-            if let pose = self.picked_pose(dp) {
-                dmg.at = some((pose.x, pose.y, pose.z))
+            if at == none {
+                if let pose = self.picked_pose(dp) { dmg.at = some((pose.x, pose.y, pose.z)) }
             }
             blame.direct = ds.name.copy()
             let cp = causer ?? dp
@@ -163847,6 +163909,7 @@ impl Network {
         fields.insert(String("amount"), Tag.Float(amount))
         fields.insert(String("knockback"), Tag.Double(push))
         let queued = self.levels[con.player.dim].queue.len()
+        if source.note != 0 { damage_fields(self.driver.value, source, mut fields) }
         let outcome = self.slot_event_apart(con.conn.slot(), EVENT_ENTITY_DAMAGE, fields, striker)
         self.take_lent(mut con, true)
         // Behind what plugins asked for of the projectile's hit it's part of, where that waits.

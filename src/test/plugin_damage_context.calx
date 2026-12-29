@@ -1,0 +1,206 @@
+/// A plugin's damage context belongs to its hit, including when a handler
+/// changes the amount, cancels or queues a second ordinary hit.
+module test.plugin_damage_context
+
+import plugin.abi_v1.{CAP_WORLD_WRITE, CtxToken, FEATURES_ALL, FN_ENTITY_DAMAGE_WITH, Invocation, SCOPE_REGION, SCOPE_SERVER, STATUS_MISSING_CAPABILITY, STATUS_OK, STATUS_WRONG_PHASE, check_call}
+import plugin.loader.{Notice}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, stopped}
+import test.support.plugin_fixture.{
+    build_plugin, case_workers, fixture_runtimes, published, recorded_with_data, replayed_with_data, run_child_on, typed,
+}
+
+const CODE: str = #"
+import calcite.{AbiError, BlockBox, DamageSource, Entity, LOG_LEVEL_INFO, RegionCtx, REGISTRY_DAMAGE_TYPE,
+    RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_DENIED}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Source, Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "cause", api: "1.96")
+pub struct Cause {
+    deal: Deal
+    read_hit: ReadHit
+}
+
+@on("entity_damage")
+pub fn read_hit(ctx: RegionCtx, e: Event) ! AbiError {
+    let victim = try ctx.entity_snapshot(Entity { raw: e.get<u64>("entity")! })
+    let kind = try ctx.id_name(RegistryEntry { raw: victim.kind })
+    if not e.fields.contains("context") {
+        assert(not e.fields.contains("context_owner"))
+        try ctx.log(LOG_LEVEL_INFO, "ordinary {kind}")
+        return
+    }
+    assert(e.fields["context_owner"] == Tag.String("cause"))
+    let Tag.Compound(detail) = e.fields["context"] else fail AbiError { code: -1 }
+    let Tag.String(mode) = detail["ability"] else fail AbiError { code: -2 }
+    assert(detail["context_owner"] == Tag.String("other"))
+    for key in ["context", "context_owner"] {
+        let err(denied) = ctx.event_set_field(String(key), []) else fail AbiError { code: -3 }
+        assert(denied.code == STATUS_DENIED)
+    }
+    try ctx.log(LOG_LEVEL_INFO, "{mode} {kind}")
+    if mode == "veto" { try Event.cancel(ctx, true) }
+    if mode == "deal" {
+        let attacker = e.get<u64>("attacker")!
+        assert((try ctx.id_name(RegistryEntry { raw: (try ctx.entity_snapshot(Entity { raw: attacker })).kind })) == "minecraft:cow")
+        try ctx.event_set_field("amount", to_bytes(Tag.Float(2.0f32)))
+        try ctx.entity_damage(Entity { raw: attacker }, 1.0f32, try ctx.id_resolve(REGISTRY_DAMAGE_TYPE, "minecraft:generic"), none)
+    }
+}
+
+@command("deal")
+pub fn deal(ctx: RegionCtx, src: Source, mode: String) -> Text ! Text {
+    let me = src.player() else fail Text.plain("no player")
+    let player = try ctx.player_entity(me)
+    var pig = Entity { raw: 0 }
+    var cow = Entity { raw: 0 }
+    let w = try ctx.world_by_name("minecraft:overworld")
+    for s in try ctx.entities_in_box(w, BlockBox { min_x: 0, min_y: -63, min_z: 0, max_x: 13, max_y: -48, max_z: 13 }) {
+        let name = try ctx.id_name(RegistryEntry { raw: s.kind })
+        if name == "minecraft:pig" { pig = Entity { raw: s.entity } }
+        if name == "minecraft:cow" { cow = Entity { raw: s.entity } }
+    }
+    if pig.raw == 0 or cow.raw == 0 { fail Text.plain("missing animal") }
+    let damage = (try ctx.id_resolve(REGISTRY_DAMAGE_TYPE, "generic")).raw
+    let origin = DamageSource { damage_type: damage, x: 2.0, y: -58.5, z: 4.0, flags: 512 }
+    var detail = LinkedMap<String, Tag>()
+    detail.insert(String("ability"), Tag.String(mode.copy()))
+    detail.insert(String("context_owner"), Tag.String("other"))
+    let data = to_bytes(Tag.Compound(detail))
+    if mode == "check" {
+        for rejected in [
+            DamageSource { damage_type: damage, direct: player.raw },
+            DamageSource { damage_type: damage, direct: cow.raw, attacker: player.raw },
+            DamageSource { damage_type: damage, attacker: cow.raw },
+            DamageSource { damage_type: damage, flags: 1 },
+            DamageSource { damage_type: damage, reserved: 1 },
+            DamageSource { damage_type: damage, x: f64.NAN, flags: 512 },
+            DamageSource {},
+        ] {
+            let err(e) = ctx.entity_damage_with(pig, 1.0f32, rejected, data) else fail Text.plain("accepted source")
+            assert(e.code == STATUS_BAD_ARGUMENT)
+        }
+        for n in [-1.0f32, f32.INFINITY, f32.NAN] {
+            let err(e) = ctx.entity_damage_with(pig, n, origin, data) else fail Text.plain("accepted amount")
+            assert(e.code == STATUS_BAD_ARGUMENT)
+        }
+        var long = List<u8>()
+        for _ in 0..4097 { long.push(0) }
+        let err(large) = ctx.entity_damage_with(pig, 1.0f32, origin, long) else fail Text.plain("accepted size")
+        assert(large.code == STATUS_BAD_ARGUMENT)
+        var trailing = data.copy()
+        trailing.push(0)
+        for input in [to_bytes(Tag.Int(1)), trailing] {
+            let err(e) = ctx.entity_damage_with(pig, 1.0f32, origin, input) else fail Text.plain("accepted NBT")
+            assert(e.code == STATUS_BAD_LAYOUT)
+        }
+    } else if mode == "deal" {
+        let hit = DamageSource { damage_type: damage, direct: cow.raw, attacker: cow.raw }
+        try ctx.entity_damage_with(pig, 3.0f32, hit, data)
+    } else {
+        try ctx.entity_damage_with(if mode == "player" { player } else { pig }, 3.0f32, origin, data)
+    }
+    return Text.plain("asked {mode}")
+}
+"#
+
+fn logs(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugin host")
+    var heard = List<String>()
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => heard.push(text.copy()),
+            Notice.Faulted(f) => panic("{f.handler} failed with {f.message}"),
+            _ => {},
+        }
+    }
+    return heard
+}
+
+fn expect(rig: mut Rig, test: String) {
+    let said = answer(mut rig, "execute {test}")
+    assert(said.contains("Test passed"), "{test} gave {said}")
+}
+
+fn ask(rig: mut Rig, steve: usize, mode: str, want: List<String>) {
+    let message = typed(mut rig, steve, "cause:deal {mode}")
+    assert(message.contains("asked {mode}"), message)
+    let heard = logs(mut rig)
+    assert(heard == want, "heard {heard} for {mode}, expected {want}")
+}
+
+fn scene(rig: mut Rig) {
+    let steve = rig.join("Steve")
+    rig.console("gamerule spawn_mobs false")
+    rig.console("summon pig 3.5 -58 3.5 \{NoAI:1b,NoGravity:1b\}")
+    rig.console("summon cow 5.5 -58 3.5 \{NoAI:1b,NoGravity:1b\}")
+    _ = logs(mut rig)
+    ask(mut rig, steve, "check", [])
+    ask(mut rig, steve, "veto", ["veto minecraft:pig"])
+    expect(mut rig, "if entity @e[type=pig,nbt=\{Health:10.0f\}]")
+    ask(mut rig, steve, "deal", ["deal minecraft:pig", "ordinary minecraft:cow"])
+    expect(mut rig, "if entity @e[type=pig,nbt=\{Health:8.0f\}]")
+    expect(mut rig, "if entity @e[type=cow,nbt=\{Health:9.0f\}]")
+    rig.tick_n(65)
+    _ = logs(mut rig)
+    ask(mut rig, steve, "player", ["player minecraft:player"])
+    rig.tick_n(21)
+    rig.console("damage Steve 1 minecraft:generic")
+    let next = logs(mut rig)
+    assert(next == ["ordinary minecraft:player"], "context escaped the hit {next}")
+}
+
+fn scopes() {
+    for scope in [SCOPE_REGION, SCOPE_SERVER] {
+        let token = CtxToken.make(scope, false, 1, 1)
+        let grant = 1u64 << u64(CAP_WORLD_WRITE)
+        assert(check_call(FN_ENTITY_DAMAGE_WITH, token, Invocation { token: token, granted: 0, features: FEATURES_ALL }) == STATUS_MISSING_CAPABILITY)
+        assert(check_call(FN_ENTITY_DAMAGE_WITH, token, Invocation { token: token, granted: grant, features: FEATURES_ALL, query: true }) == STATUS_WRONG_PHASE)
+        assert(check_call(FN_ENTITY_DAMAGE_WITH, token, Invocation { token: token, granted: grant, features: FEATURES_ALL }) == STATUS_OK)
+    }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_HIT_DATA_RECORD") {
+        set_workers(case_workers())
+        let (start, _) = recorded_with_data(dir.copy(), ["cause"], join(dir.copy(), "world"), exists("{dir}/plugins/cause.wasm"))
+        var rig = start
+        scene(mut rig)
+        stopped(mut rig)
+        _ = rig.server.take_logs()
+        write(join(dir, "inputs"), rig.server.take_log())!
+        return
+    }
+    if let dir = variable("CALCITE_HIT_DATA_REPLAY") {
+        let workers = case_workers()
+        set_workers(workers)
+        var server = replayed_with_data(dir.copy(), ["cause"], join(dir.copy(), "world-{workers}"), exists("{dir}/plugins/cause.wasm"))
+        let report = server.replay_all()
+        assert(report.same() and report.compared > 0, report.to_string())
+        return
+    }
+    scopes()
+    let prebuilt = variable("CALCITE_HIT_DATA_FIXTURES")
+    let publish = "CALCITE_BUILD_HIT_DATA_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["cause"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "cause", String(CODE), "\"commands\", \"events\", \"world_write\"", runtime == "wasm", "1.96"))
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child_on("plugin_damage_context", "CALCITE_HIT_DATA_RECORD", dir.copy(), 1, true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_damage_context", "CALCITE_HIT_DATA_REPLAY", dir.copy(), workers, true)
+        }
+        remove_dir_all(dir)!
+        println("{runtime} damage context and 1 and 4 worker replay")
+    }
+    println("ok")
+}

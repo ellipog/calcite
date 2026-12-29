@@ -472,3 +472,24 @@ int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint
 | `at` | [`layout:Vec3`](types.md#vec3) | 世界范围内的有限坐标。`use_point` 为假时忽略。 |
 
 成功时返回 0。
+
+## entity_damage_with
+
+将带有伤害来源和插件数据的一次命中加入队列。伤害规则由服务器决定。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 受伤的实体。 |
+| `amount` | `f32` | 护甲减免前的伤害，必须有限且非负。 |
+| `source` | [`layout:DamageSource`](types.md#damagesource) | 只允许表示坐标的标志 512。指定攻击者时还需指定直接来源实体。两者都不能是玩家或有主人的动物。 |
+| `context` | `bytes` | 最多 4096 字节的网络 NBT 复合标签。解码配额为 16384 字节。 |
+
+成功时返回 0。

@@ -398,6 +398,8 @@ Un jugador o una criatura está a punto de recibir daño. Si lo cancelas, es com
 | `attacker` | [`handle:entity`](README.md#handles) | no | La entidad atacante, si la hay. Opcional. |
 | `amount` | `f32` | sí | El daño antes del escudo y la armadura. Durante el enfriamiento de daño es solo lo que supera al golpe anterior. Finito y como mínimo 0. |
 | `knockback` | `f64` | sí | La intensidad del empujón que acompaña al daño. Finita y como mínimo 0. |
+| `context_owner` | `str` | no | ID del plugin que aportó el contexto. Opcional. |
+| `context` | `nbt` | no | El compuesto que el plugin aportó para este golpe. Opcional. |
 
 ## entity_death
 

@@ -398,6 +398,8 @@ Gracz lub mob ma otrzymać obrażenia. Anulowanie cofa skutki trafienia, jakby d
 | `attacker` | [`handle:entity`](README.md#handles) | nie | Atakujący byt, jeśli istnieje. Opcjonalne. |
 | `amount` | `f32` | tak | Obrażenia przed uwzględnieniem tarczy i zbroi. W okresie ochrony po trafieniu liczy się tylko nadwyżka względem poprzedniego trafienia. Wartość musi być skończona i wynosić co najmniej 0. |
 | `knockback` | `f64` | tak | Siła odrzutu towarzyszącego obrażeniom. Wartość musi być skończona i wynosić co najmniej 0. |
+| `context_owner` | `str` | nie | Identyfikator wtyczki, która podała kontekst. Opcjonalne. |
+| `context` | `nbt` | nie | Znacznik złożony dostarczony przez wtyczkę dla tego trafienia. Opcjonalne. |
 
 ## entity_death
 

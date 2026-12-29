@@ -472,3 +472,24 @@ int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint
 | `at` | [`layout:Vec3`](types.md#vec3) | A finite point within the world, ignored when `use_point` is false. |
 
 Returns 0 on success.
+
+## entity_damage_with
+
+Queues one hit with a source and a plugin's data. The server determines the damage rules.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity to hurt. |
+| `amount` | `f32` | Finite damage of at least zero, before armor. |
+| `source` | [`layout:DamageSource`](types.md#damagesource) | Only flag 512 for an origin is accepted. An attacker needs a direct entity. Neither can be a player or an owned animal. |
+| `context` | `bytes` | A network NBT compound up to 4096 bytes. The decoder has a 16384 byte quota. |
+
+Returns 0 on success.

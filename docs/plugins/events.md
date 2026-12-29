@@ -682,7 +682,7 @@ Set `inventory_events_actor_only = true` in `plugin.toml` only if `container_ope
 | `"entity_spawn"` | yes | `entity`, `reason`, `parent`? |
 | `"phantom_spawn"` | yes | `player`, `world`, `pos`, `index`, `count`, `abort_group`* |
 | `"entity_remove"` | no | `entity`, `reason` |
-| `"entity_damage"` | yes | `entity`, `source`, `attacker`?, `amount`*, `knockback`* |
+| `"entity_damage"` | yes | `entity`, `source`, `attacker`?, `amount`*, `knockback`*, `context_owner`?, `context`? |
 | `"entity_death"` | no | `entity`, `killer`?, `weapon`?, `drops`*, `xp`*, `source`?, `attacker`?, `direct`? |
 | `"entity_heal"` | yes | `entity`, `amount`*, `reason` |
 | `"entity_land"` | yes | `entity`, `world`, `pos`, `state`, `distance`* |
@@ -707,6 +707,8 @@ Set `inventory_events_actor_only = true` in `plugin.toml` only if `container_ope
 At the next plugin barrier, `"entity_target"` compares the target before the first change in a mob’s turn with its current target. No event fires if they match. Cancellation restores the old target if still available, otherwise clears it. It cannot undo an attack the mob already made.
 
 `"entity_damage"` fires when a player or a mob is about to be hurt. It isn't immune to the hit, and its shield, armor and damage cooldown have done nothing yet. Cancel it and the hit never came: no damage, push, sound or cooldown. `amount` is what the hit deals before a shield and armor. `knockback` is the push that comes with the damage, 0.4 or 0, without the extra push of a sprint, an enchantment or an explosion. Set either to a finite number, at least 0. A hit the cooldown ignores doesn't fire it, so standing in lava doesn't fire it every tick, and for a stronger hit during the cooldown `amount` is only what's past the last hit. The hits after are measured against the hit as it came, whatever a handler made of it. Damage a plugin deals with `entity_damage` fires it too, and so does what a [live instance](live-instance.md) hurts, except for the live instance's own plugin. `/kill` and the void fire it too, so a handler that cancels every hit stops those as well. `attacker` is the entity that caused the hit, such as the archer for an arrow, and handlers can read it. An arrow nobody shot is its own `attacker`. It's left out when nothing caused the hit or when what did is gone. Where a plugin claims `invulnerability`, a hit on a player fires it during the cooldown as well, as the claim decides later. Armor stands, boats, minecarts, hanging entities, end crystals, items and custom entities don't fire it. A custom entity has a [`hurt` callback](registries.md) of its own. To change armor, shields or the cooldown, claim the [`"combat"` provider](providers.md#combat).
+
+A hit from `entity_damage_with` also has `context_owner`, the plugin ID set by the server, and `context`, the plugin's NBT compound. Every listener can read them. Neither can be edited or carried to another hit.
 
 `"entity_death"` fires when a mob dies. `killer` is the player who hurt it in the last 100 ticks, and `weapon` what they held as it died. `source`, `attacker` and `direct` read as in `"player_death"`. Changing `drops` and `xp` changes what falls. The server may send its own death message, such as the one a pet's owner gets, before or after this event, so don't count on the order. A player's death fires `"player_death"` instead.
 

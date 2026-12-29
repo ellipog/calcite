@@ -8,7 +8,7 @@
 /// takes pending effects even after a trap and commits them only on success within budget.
 module plugin.host
 
-import plugin.abi_v1.{HANDLE_FILTER, TaskInfo}
+import plugin.abi_v1.{DamageSource, HANDLE_FILTER, TaskInfo}
 import plugin.filters.{FilterSpec, HeldFilter, MAX_FILTERS, filter_handle, filter_slot, filterable}
 import protocol.legacy_login.{legacy_protocol}
 
@@ -1517,6 +1517,7 @@ pub enum EntityAction {
     Spawn(SpawnOrder)
     // A private animation keeps both the connection and the viewer's entity generation.
     HurtAnimation(f32, u64, u64, bool)
+    DamageWith(String, f32, DamageSource, Tag)
     Modify(MobOrder)
     Contact(u64, u64, (f64, f64, f64)?)
     Swing(i32, i32, i32, bool)
@@ -9364,6 +9365,42 @@ impl HostV1 for CoreHost {
         let named = name ?? String()
         let extra = named.len()
         return self.order_entity_effect(entity, MobOrder.Hurt(named, amount, by), valid, extra)
+    }
+
+    // A caller supplies a damage type, never its rules. As for entity_damage,
+    // neither participant in the attribution can give a player credit.
+    fn entity_damage_with(mut self, ctx: CtxToken, entity: AbiHandle, amount: f32, source: DamageSource, context: List<u8>) -> i32 {
+        let (mob, _) = self.mob_phase()
+        if mob or self.goal_op() { return STATUS_WRONG_PHASE }
+        if not amount.is_finite() or amount < 0.0f32 or context.len() > 4096 or source.reserved != 0 or
+            (source.flags != 0 and source.flags != 512) or (source.attacker != 0 and source.direct == 0) {
+            return STATUS_BAD_ARGUMENT
+        }
+        let name = self.entry_name(AbiHandle { raw: source.damage_type }, REGISTRY_DAMAGE_TYPE) else return STATUS_BAD_ARGUMENT
+        let (world, region, _) = match self.region_entity(entity) { ok(v) => v, err(e) => return e }
+        for raw in [source.direct, source.attacker] {
+            if raw == 0 { continue }
+            let (here, _, _) = match self.region_entity(AbiHandle { raw: raw }, true) { ok(v) => v, err(e) => return e }
+            if here != world { return STATUS_OUT_OF_REGION }
+        }
+        if source.flags == 512 {
+            if not in_world(Vec3 { x: source.x, y: source.y, z: source.z }) { return STATUS_BAD_ARGUMENT }
+            if not self.whole() {
+                let s = unsafe { state_at(self.state) }
+                let here = region_at(s.value.bindings!.worlds, s.value.bindings!.owners, world, source.x, source.z)
+                unsafe { _ = s.into_ptr() }
+                if here != region { return STATUS_OUT_OF_REGION }
+            }
+        }
+        // Check the bytes now and once with the event's outer compound. A
+        // deeply nested value mustn't make the damage event unreadable.
+        let ok(Tag.Compound(data)) = component_tag(context, 16384) else return STATUS_BAD_LAYOUT
+        var envelope = JavaHashMap<String, Tag>()
+        let value = Tag.Compound(data)
+        envelope.insert(String("context"), value.copy())
+        let ok(bytes) = frame_event(envelope) else return STATUS_BAD_LAYOUT
+        let extra = name.len() + bytes.len().max(context.len())
+        return self.queue_entity(entity, EntityAction.DamageWith(name, amount, source, value), true, extra)
     }
 
     fn entity_heal(mut self, ctx: CtxToken, entity: AbiHandle, amount: f32) -> i32 {

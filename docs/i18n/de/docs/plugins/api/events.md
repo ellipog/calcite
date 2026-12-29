@@ -398,6 +398,8 @@ Ein Spieler oder Mob erleidet gleich Schaden. Ein Abbruch macht den Treffer voll
 | `attacker` | [`handle:entity`](README.md#handles) | nein | Die angreifende Entität, sofern vorhanden. Optional. |
 | `amount` | `f32` | ja | Schaden vor Berücksichtigung von Schild und Rüstung. Während der Unverwundbarkeitszeit zählt nur der Schaden, der den des letzten Treffers übersteigt. Der Wert muss endlich und mindestens 0 sein. |
 | `knockback` | `f64` | ja | Stärke des mit dem Schaden verbundenen Rückstoßes. Der Wert muss endlich und mindestens 0 sein. |
+| `context_owner` | `str` | nein | ID des Plugins, das den Kontext geliefert hat. Optional. |
+| `context` | `nbt` | nein | Das vom Plugin für diesen Treffer gelieferte Compound. Optional. |
 
 ## entity_death
 

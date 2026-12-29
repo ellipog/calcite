@@ -472,3 +472,24 @@ int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint
 | `at` | [`layout:Vec3`](types.md#vec3) | Punkt o skończonych współrzędnych w świecie. Ignorowany, gdy `use_point` jest fałszywe. |
 
 W razie powodzenia zwraca 0.
+
+## entity_damage_with
+
+Dodaje do kolejki trafienie ze źródłem i danymi wtyczki. Serwer ustala reguły obrażeń.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt, który otrzyma obrażenia. |
+| `amount` | `f32` | Skończone, nieujemne obrażenia przed uwzględnieniem pancerza. |
+| `source` | [`layout:DamageSource`](types.md#damagesource) | Dozwolona jest tylko flaga 512 oznaczająca położenie. Atakujący wymaga bezpośredniego źródła. Żaden z nich nie może być graczem ani zwierzęciem z właścicielem. |
+| `context` | `bytes` | Złożony znacznik NBT w formacie sieciowym do 4096 bajtów. Dekoder ma limit 16384 bajtów. |
+
+W razie powodzenia zwraca 0.

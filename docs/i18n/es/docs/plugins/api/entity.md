@@ -472,3 +472,24 @@ int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint
 | `at` | [`layout:Vec3`](types.md#vec3) | Un punto finito dentro del mundo. Se ignora si `use_point` es falso. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## entity_damage_with
+
+Pone en cola un golpe con su origen y los datos de un plugin. El servidor decide las reglas de daño.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad que recibe el daño. |
+| `amount` | `f32` | Daño finito y no negativo antes de la armadura. |
+| `source` | [`layout:DamageSource`](types.md#damagesource) | Solo se acepta el indicador 512 para una posición. Un atacante requiere una entidad directa. Ninguno puede ser un jugador ni un animal con dueño. |
+| `context` | `bytes` | Un compuesto NBT de red de hasta 4096 bytes. El decodificador dispone de 16384 bytes de cuota. |
+
+Devuelve 0 si la operación se completa correctamente.

@@ -472,3 +472,24 @@ int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint
 | `at` | [`layout:Vec3`](types.md#vec3) | ワールド内の有限な座標。`use_point` が偽なら無視します。 |
 
 成功時は 0 を返します。
+
+## entity_damage_with
+
+発生源とプラグインのデータを持つ攻撃をキューに入れます。ダメージの規則はサーバーが決めます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | ダメージを受けるエンティティ。 |
+| `amount` | `f32` | 防具による軽減前の有限で非負のダメージ。 |
+| `source` | [`layout:DamageSource`](types.md#damagesource) | 位置を示すフラグ 512 のみ指定できます。攻撃者には直接の発生源も必要です。どちらもプレイヤーや飼い主のいる動物は指定できません。 |
+| `context` | `bytes` | 最大 4096 バイトのネットワーク NBT 複合タグ。デコードの割り当て上限は 16384 バイトです。 |
+
+成功時は 0 を返します。
