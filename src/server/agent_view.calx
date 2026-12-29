@@ -1,0 +1,522 @@
+/// The world as the client of an AI agent's player has it (CAL-3710, D2800): the chunks and entities
+/// the server sent, and which of them the player can see from where it stands.
+///
+/// It holds only what came in packets, so what the server hides from players is hidden here too.
+module server.agent_view
+
+import chat.component.{Component}
+import chat.language.{Language}
+import java.uuid.{Uuid}
+import nbt.tag.{Tag}
+
+import protocol.configuration.{ClientboundRegistryData}
+import protocol.play.{ClientboundBlockUpdate, ClientboundEntityEvent, ClientboundForgetLevelChunk, ClientboundLevelChunkWithLight, ClientboundPlayerInfoRemove, ClientboundPlayerInfoUpdate, ClientboundRemoveEntities, ClientboundSectionBlocksUpdate, ClientboundSetPassengers}
+import protocol.wire.{DecodeError, Reader}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.components.{ItemCodecs}
+import registry.streams.{Streams}
+
+import world.body.{BodyFacts}
+import world.clip.{clip_visual}
+import world.collision.{CollisionBlocks}
+import world.entity_data.{BOOLEAN, BYTE, CUSTOM_NAME, INT, INVISIBLE_FLAG, ITEM_STACK, OPTIONAL_COMPONENT, POSE, SHARED_FLAGS, STANDING}
+import world.entity_facts.{types}
+import world.living.{LivingFacts}
+import world.mannequin.{vehicle_attachment}
+import world.mob.{passenger_point}
+import world.movement.{MovementStates, Mover}
+import world.paths.{PathStates}
+import worldgen.facts.{Facts, step_x, step_y, step_z}
+
+// `ClientboundEntityEvent`'s death.
+const DIED: i8 = 3
+const AIR: u32 = 0
+const SECTION: usize = 4096
+// An entity's fields up to the last that's read here, a dropped item's stack.
+const ITEM_FIELD: usize = 8
+// Where along a block's side, from its middle, a line of sight may end.
+const ON_SIDE: [(f64, f64); 5] = [(0.0, 0.0), (0.4, 0.4), (-0.4, 0.4), (0.4, -0.4), (-0.4, -0.4)]
+const EYES_OFF: f64 = 0.01
+/// How much of an entity's name is kept.
+pub const NAMED_MAX: usize = 256
+/// How high one sits in a boat or a minecart.
+const LOW_SEAT: f64 = 0.1875
+
+/// What reads the items a client is sent.
+pub struct Items {
+    pub codecs: ItemCodecs
+    pub streams: Streams
+}
+
+/// What the clients read of the game: tables made from the block facts, once for all of them.
+pub struct Kit {
+    pub facts: Facts
+    pub moves: MovementStates
+    pub paths: PathStates
+    pub bodies: BodyFacts
+    pub lives: LivingFacts
+    /// The entity types, items, effects and menus by their IDs, and how high and wide each entity type is.
+    pub kinds: List<String>
+    pub item_names: List<String>
+    pub effects: List<String>
+    pub menus: List<String>
+    pub heights: List<f32>
+    pub widths: List<f32>
+    pub items: Items? = none
+    /// The player's entity type.
+    pub player: u32
+}
+
+fn named(registry: str) -> List<String> {
+    let names = builtin_names()
+    for i in 0..names.len() {
+        if names[i] == registry { return builtin_entries(i) }
+    }
+    panic("there's no registry {registry}")
+}
+
+impl Kit {
+    pub fn new(facts: own Facts, items: own Items?) -> Kit {
+        let kinds = named("entity_type")
+        let player = kinds.position(|k| k == "player") ?? panic("there's no player type")
+        let moves = MovementStates.new(facts)
+        let paths = PathStates.new(facts)
+        let bodies = BodyFacts.new(facts)
+        let lives = LivingFacts.new(facts)
+        return Kit { facts: facts, moves: moves, paths: paths, bodies: bodies, lives: lives, kinds: kinds, item_names: named("item"), effects: named("mob_effect"), menus: named("menu"), heights: types().map(|t| t.height), widths: types().map(|t| t.half_width * 2.0f32), items: items, player: u32.wrap(player) }
+    }
+
+    /// The name of the block of `state`, without its state.
+    pub fn block_name(self, state: u32) -> String {
+        let text = self.facts.codec.command_text(state)
+        return if let at = text.find("[") { text[..at].copy() } else { text }
+    }
+}
+
+// The blocks of a section: all the same, packed as they were sent, or loose once one changed.
+enum Blocks {
+    One(u32)
+    Packed(usize, List<u32>, List<i64>)
+    Loose(List<u16>)
+}
+
+impl Blocks {
+    fn at(self, i: usize) -> u32 {
+        return match self {
+            Blocks.One(state) => state,
+            Blocks.Packed(bits, palette, longs) => {
+                let per = 64usize / bits
+                let raw = usize.wrap((longs[i / per] >>> (i % per * bits)) & ((1i64 << bits) - 1))
+                if palette.is_empty() { u32.wrap(raw) } else if raw < palette.len() { palette[raw] } else { AIR }
+            },
+            Blocks.Loose(states) => u32(states[i]),
+        }
+    }
+
+    fn set(mut self, i: usize, state: u32) {
+        if self.at(i) == state { return }
+        if let Blocks.Loose(_) = self {} else {
+            var loose = List<u16>()
+            for k in 0..SECTION { loose.push(u16.wrap(self.at(k))) }
+            self = Blocks.Loose(loose)
+        }
+        if let Blocks.Loose(states) = mut self { states[i] = u16.wrap(state) }
+    }
+}
+
+// A section's blocks. Its biomes, one a block since 26.4, come the same way.
+fn read_blocks(r: mut Reader) -> Blocks ! DecodeError {
+    let bits = usize(try r.u8())
+    if bits == 0 { return Blocks.One(u32.wrap(try r.varint())) }
+    if bits > 16 { fail DecodeError { message: "a section has values of {bits} bits" } }
+    var palette = List<u32>()
+    // Over 8 bits they're the states' own IDs.
+    if bits <= 8 {
+        let n = try r.count(SECTION)
+        for _ in 0..n { palette.push(u32.wrap(try r.varint())) }
+    }
+    let per = 64usize / bits
+    var longs = List<i64>()
+    for _ in 0..(SECTION + per - 1) / per { longs.push(try r.i64()) }
+    return Blocks.Packed(bits, palette, longs)
+}
+
+/// A motion as it's packed in packets, `LpVec3`.
+pub fn read_motion(r: mut Reader) -> (f64, f64, f64) ! DecodeError {
+    let first = i64(try r.u8())
+    if first == 0 { return (0.0, 0.0, 0.0) }
+    let second = i64(try r.u8())
+    let all = first | second << 8 | (i64(try r.i32()) & 0xFFFFFFFF) << 16
+    var scale = first & 3
+    if first & 4 != 0 { scale |= (i64(try r.varint()) & 0xFFFFFFFF) << 2 }
+    let by = f64.nearest(scale)
+    return (part(all >> 3) * by, part(all >> 18) * by, part(all >> 33) * by)
+}
+
+fn part(v: i64) -> f64 { return f64.nearest((v & 32767).min(32766)) * 2.0 / 32766.0 - 1.0 }
+
+fn stepped(from: f64, by: i16) -> f64 {
+    if by == 0 { return from }
+    return ((from * 4096.0 + 0.5).floor() + f64(by)) / 4096.0
+}
+
+/// An entity the client has.
+pub struct Seen {
+    pub id: i32
+    pub uuid: Uuid
+    pub kind: usize
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub invisible: bool = false
+    /// It has died, and lies there a second longer.
+    pub dying: bool = false
+    pub name: String? = none
+    /// The stack of a dropped item: which item, and how many.
+    pub item: (usize, i32)? = none
+}
+
+/// A kind of block that's in sight: how many of it, and the nearest.
+pub struct SeenBlocks {
+    pub name: String
+    pub count: i64
+    pub nearest: List<(i32, i32, i32)>
+}
+
+pub struct View {
+    chunks: Map<(i32, i32), List<Blocks>> = Map<(i32, i32), List<Blocks>>()
+    // Each dimension type's bottom and height, by its ID.
+    types: List<(i32, i32)> = []
+    pub min_y: i32 = 0
+    pub height: i32 = 256
+    pub entities: Map<i32, Seen> = Map<i32, Seen>()
+    // Who rides what, whose places the server doesn't send of their own.
+    rides: Map<i32, i32> = Map<i32, i32>()
+    // The names of players, by their UUIDs.
+    names: Map<Uuid, String> = Map<Uuid, String>()
+}
+
+impl CollisionBlocks for View {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        let sections = self.chunks.find((x >> 4, z >> 4)) else return none
+        if y < self.min_y or y >= self.min_y + self.height { return some(AIR) }
+        let i = usize.wrap((y - self.min_y) >> 4)
+        if i >= sections.len() { return some(AIR) }
+        return some(sections[i].at(usize.wrap((y & 15) << 8 | (z & 15) << 4 | (x & 15))))
+    }
+
+    fn loaded_at(self, x: i32, y: i32, z: i32) -> bool {
+        _ = y
+        return self.chunks.contains((x >> 4, z >> 4))
+    }
+}
+
+impl View {
+    /// The block at a place, none where its chunk hasn't come.
+    pub fn state(self, x: i32, y: i32, z: i32) -> u32? { return self.collision_state(x, y, z) }
+
+    /// A registry the server told of in configuration, of which only the dimensions' types matter.
+    pub fn registry(mut self, r: mut Reader) ! DecodeError {
+        let sent = try ClientboundRegistryData.read(mut r)
+        if sent.registry.path != "dimension_type" { return }
+        self.types.clear()
+        for e in sent.entries {
+            var bottom = 0
+            var high = 256
+            if let Tag.Compound(fields) = e.data.copy() ?? Tag.End {
+                if let t = fields.find("min_y") { bottom = t.int_value() ?? 0 }
+                if let t = fields.find("height") { high = t.int_value() ?? 256 }
+            }
+            self.types.push((bottom, high))
+        }
+    }
+
+    /// The player is in another world now, of the dimension type `kind`.
+    pub fn enter(mut self, kind: i32) {
+        self.chunks.clear()
+        self.entities.clear()
+        self.rides.clear()
+        if kind < 0 or usize.wrap(kind) >= self.types.len() { return }
+        let (bottom, high) = self.types[usize.wrap(kind)]
+        self.min_y = bottom
+        self.height = high
+    }
+
+    /// Whether the entity `id` is there, and hasn't died.
+    pub fn lives(self, id: i32) -> bool { return if let e = self.entities.find(id) { not e.dying } else { false } }
+
+    /// Takes the packet `name`, where it's about blocks or entities.
+    pub fn take(mut self, name: String, r: mut Reader, lang: Language) ! DecodeError {
+        match name {
+            "level_chunk_with_light" => {
+                let c = try ClientboundLevelChunkWithLight.read(mut r)
+                var sections = List<Blocks>()
+                var s = Reader.new(c.chunk.sections.copy())
+                for _ in 0..self.height >> 4 {
+                    // How many of its blocks aren't air, and how many are fluids.
+                    _ = try s.i32()
+                    sections.push(try read_blocks(mut s))
+                    _ = try read_blocks(mut s)
+                }
+                self.chunks.insert((c.x, c.z), sections)
+            },
+            "forget_level_chunk" => {
+                let gone = (try ClientboundForgetLevelChunk.read(mut r)).pos
+                _ = self.chunks.remove((gone.x, gone.z))
+            },
+            "block_update" => {
+                let b = try ClientboundBlockUpdate.read(mut r)
+                self.set(b.pos.x, b.pos.y, b.pos.z, u32.wrap(b.state))
+            },
+            "section_blocks_update" => {
+                let u = try ClientboundSectionBlocksUpdate.read(mut r)
+                let (sx, sy, sz) = (i32.wrap(u.section >> 42), i32.wrap(u.section << 44 >> 44), i32.wrap(u.section << 22 >> 42))
+                for b in u.blocks {
+                    let at = i32.wrap(b & 4095)
+                    self.set(sx * 16 + (at >> 8), sy * 16 + (at & 15), sz * 16 + (at >> 4 & 15), u32.wrap(b >>> 12))
+                }
+            },
+            "add_entity" => {
+                let id = try r.varint()
+                let uuid = try r.uuid()
+                let kind = usize.wrap(try r.varint())
+                self.entities.insert(id, Seen { id: id, uuid: uuid, kind: kind, x: try r.f64(), y: try r.f64(), z: try r.f64() })
+            },
+            "entity_event" => {
+                let e = try ClientboundEntityEvent.read(mut r)
+                if e.event == DIED { if let s = mut self.entities.find(e.entity_id) { s.dying = true } }
+            },
+            "remove_entities" => {
+                for id in (try ClientboundRemoveEntities.read(mut r)).entity_ids {
+                    _ = self.entities.remove(id)
+                    _ = self.rides.remove(id)
+                    self.empties(id)
+                }
+            },
+            "move_entity_pos" | "move_entity_pos_rot" => {
+                let id = try r.varint()
+                // How many steps it took, over whether it's on the ground.
+                let steps = (try r.varint()) >> 1
+                if steps > 0 { _ = try r.bool() }
+                for _ in 0..steps.max(1) {
+                    if steps > 0 { _ = try r.varint() }
+                    let (dx, dy, dz) = (try r.i16(), try r.i16(), try r.i16())
+                    if let e = mut self.entities.find(id) {
+                        e.x = stepped(e.x, dx)
+                        e.y = stepped(e.y, dy)
+                        e.z = stepped(e.z, dz)
+                    }
+                }
+            },
+            "entity_position_sync" => {
+                let id = try r.varint()
+                let steps = if try r.varint() == 0 { 1 } else { try r.varint() }
+                let more = steps > 1
+                for _ in 0..steps {
+                    self.put(id, try r.f64(), try r.f64(), try r.f64())
+                    if more { _ = try r.varint() }
+                }
+            },
+            "teleport_entity" => {
+                let id = try r.varint()
+                let (x, y, z) = (try r.f64(), try r.f64(), try r.f64())
+                for _ in 0..3 { _ = try r.f64() }
+                for _ in 0..2 { _ = try r.f32() }
+                let relative = try r.i32()
+                if let e = mut self.entities.find(id) {
+                    e.x = if relative & 1 != 0 { e.x + x } else { x }
+                    e.y = if relative & 2 != 0 { e.y + y } else { y }
+                    e.z = if relative & 4 != 0 { e.z + z } else { z }
+                }
+            },
+            "move_minecart_along_track" => {
+                let id = try r.varint()
+                let steps = try r.count(1024)
+                for _ in 0..steps {
+                    self.put(id, try r.f64(), try r.f64(), try r.f64())
+                    for _ in 0..3 { _ = try r.f64() }
+                    _ = try r.i16()
+                    _ = try r.f32()
+                }
+            },
+            "set_entity_data" => try self.fields(mut r, lang),
+            "set_passengers" => {
+                let p = try ClientboundSetPassengers.read(mut r)
+                self.empties(p.vehicle)
+                for id in p.passengers { self.rides.insert(id, p.vehicle) }
+            },
+            "player_info_update" => {
+                for e in (try ClientboundPlayerInfoUpdate.read(mut r)).info.entries {
+                    if not e.name.is_empty() { self.names.insert(e.id, e.name.copy()) }
+                }
+            },
+            "player_info_remove" => {
+                for id in (try ClientboundPlayerInfoRemove.read(mut r)).profile_ids { _ = self.names.remove(id) }
+            },
+            _ => {},
+        }
+    }
+
+    fn put(mut self, id: i32, x: f64, y: f64, z: f64) {
+        if let e = mut self.entities.find(id) {
+            e.x = x
+            e.y = y
+            e.z = z
+        }
+    }
+
+    // Nobody rides `vehicle` any more.
+    fn empties(mut self, vehicle: i32) {
+        var off: List<i32> = []
+        for (rider, under) in self.rides {
+            if under == vehicle { off.push(rider) }
+        }
+        for rider in off { _ = self.rides.remove(rider) }
+    }
+
+    fn set(mut self, x: i32, y: i32, z: i32, state: u32) {
+        if y < self.min_y { return }
+        let i = usize.wrap((y - self.min_y) >> 4)
+        if let sections = mut self.chunks.find((x >> 4, z >> 4)) {
+            if i < sections.len() { sections[i].set(usize.wrap((y & 15) << 8 | (z & 15) << 4 | (x & 15)), state) }
+        }
+    }
+
+    // An entity's data, in the order of its fields, up to the first that isn't known here.
+    fn fields(mut self, r: mut Reader, lang: Language) ! DecodeError {
+        let id = try r.varint()
+        var e = self.entities.remove(id) else return
+        loop {
+            let field = usize(try r.u8())
+            if field == 255 or field > ITEM_FIELD { break }
+            let kind = try r.varint()
+            if kind == BYTE {
+                let flags = i32(try r.i8())
+                if field == SHARED_FLAGS { e.invisible = flags & INVISIBLE_FLAG != 0 }
+            } else if kind == OPTIONAL_COMPONENT {
+                let there = try r.bool()
+                if field == CUSTOM_NAME { e.name = none }
+                if there {
+                    // The rest of it is of no use without the name.
+                    let name = try Component.read(mut r)
+                    if field == CUSTOM_NAME { e.name = some(name.short_string(lang, NAMED_MAX)) }
+                }
+            } else if kind == ITEM_STACK {
+                let count = try r.varint()
+                e.item = if count > 0 { some((usize.wrap(try r.varint()), count)) } else { none }
+                break
+            } else if kind == BOOLEAN {
+                _ = try r.bool()
+            } else if kind == INT or kind == POSE {
+                _ = try r.varint()
+            } else {
+                break
+            }
+        }
+        self.entities.insert(id, e)
+    }
+
+    /// What the entity `id` rides.
+    pub fn vehicle(self, id: i32) -> i32? { return self.rides.get(id) }
+
+    /// Where the entity `id` is: a passenger is on the seat of what it rides, about, as a baby's seat is
+    /// taken for a grown one's.
+    pub fn place(self, kit: Kit, id: i32) -> (f64, f64, f64)? {
+        var at = id
+        var up = 0.0
+        for _ in 0..8 {
+            let under = self.rides.get(at) else break
+            if let e = self.entities.find(under) {
+                if e.kind < kit.kinds.len() {
+                    let kind = kit.kinds[e.kind].copy()
+                    up += if kind.ends_with("boat") or kind.ends_with("raft") or kind.ends_with("minecart") { LOW_SEAT } else { passenger_point(i32.wrap(e.kind), false, kit.heights[e.kind], 1).1 }
+                }
+            }
+            // A player is held above its feet. The client's own is no entity it was sent.
+            let rider = if let e = self.entities.find(at) { u32.wrap(e.kind) } else { kit.player }
+            if rider == kit.player { up -= vehicle_attachment(STANDING) }
+            at = under
+        }
+        let e = self.entities.find(at) else return none
+        return some((e.x, e.y + up, e.z))
+    }
+
+    /// The name over an entity's head: a player's, or one it was given.
+    pub fn name_of(self, e: Seen) -> String? {
+        if let n = self.names.find(e.uuid) { return some(n.copy()) }
+        return e.name.copy()
+    }
+
+    // Whether nothing's in the way from the eyes to a place, but the block at `to_block`.
+    fn clear(self, kit: Kit, eyes: (f64, f64, f64), to: (f64, f64, f64), to_block: (i32, i32, i32)?) -> bool {
+        let hit = clip_visual(kit.facts, kit.moves, self, Mover.empty(), eyes, to)
+        return hit.missed or some((hit.bx, hit.by, hit.bz)) == to_block
+    }
+
+    /// Whether the player whose eyes are at `eyes` sees the entity `e`.
+    pub fn sees(self, kit: Kit, eyes: (f64, f64, f64), e: Seen) -> bool {
+        if e.invisible or e.kind >= kit.kinds.len() or kit.kinds[e.kind] == "interaction" { return false }
+        let (x, y, z) = self.place(kit, e.id) else return false
+        let height = f64(kit.heights[e.kind])
+        for share in [0.9, 0.5, 0.1] {
+            if self.clear(kit, eyes, (x, y + height * share, z), none) { return true }
+        }
+        return false
+    }
+
+    /// Whether the block at a place is in sight, by any of its sides.
+    pub fn sees_block(self, kit: Kit, eyes: (f64, f64, f64), x: i32, y: i32, z: i32) -> bool {
+        let middle = (f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5)
+        for d in 0..6 {
+            let (sx, sy, sz) = (step_x(d), step_y(d), step_z(d))
+            // The side has to be toward the eyes, and nothing solid on it.
+            let toward = (eyes.0 - middle.0) * f64(sx) + (eyes.1 - middle.1) * f64(sy) + (eyes.2 - middle.2) * f64(sz)
+            if toward <= 0.5 { continue }
+            if kit.facts.solid_render(self.collision_state(x + sx, y + sy, z + sz) ?? AIR) { continue }
+            for (a, b) in ON_SIDE {
+                let out = 0.5 + EYES_OFF
+                let to = if sx != 0 { (middle.0 + f64(sx) * out, middle.1 + a, middle.2 + b) } else if sy != 0 { (middle.0 + a, middle.1 + f64(sy) * out, middle.2 + b) } else { (middle.0 + a, middle.1 + b, middle.2 + f64(sz) * out) }
+                if self.clear(kit, eyes, to, some((x, y, z))) { return true }
+            }
+        }
+        // A block that isn't a whole cube can be seen into, and the eyes can be in it.
+        return not kit.facts.solid_render(self.collision_state(x, y, z) ?? AIR) and self.clear(kit, eyes, middle, some((x, y, z)))
+    }
+
+    /// The blocks in sight within `radius`, by their kinds, those with the nearest first, and up to
+    /// `most` places of each. `only` leaves out all other kinds.
+    pub fn blocks_in_sight(self, kit: Kit, eyes: (f64, f64, f64), radius: i32, only: String?, most: usize) -> List<SeenBlocks> {
+        let (ex, ey, ez) = (i32.saturate(eyes.0.floor()), i32.saturate(eyes.1.floor()), i32.saturate(eyes.2.floor()))
+        var found: List<(i32, u32, (i32, i32, i32))> = []
+        var wanted = Map<u32, bool>()
+        for y in ey - radius..=ey + radius {
+            for z in ez - radius..=ez + radius {
+                for x in ex - radius..=ex + radius {
+                    let far = (x - ex) * (x - ex) + (y - ey) * (y - ey) + (z - ez) * (z - ez)
+                    if far > radius * radius { continue }
+                    let state = self.collision_state(x, y, z) ?? AIR
+                    if state == AIR or kit.facts.is_air(state) { continue }
+                    if let name = only {
+                        let block = kit.facts.block(state)
+                        if not wanted.contains(block) { wanted.insert(block, kit.block_name(state) == name) }
+                        if not wanted[block] { continue }
+                    }
+                    if self.sees_block(kit, eyes, x, y, z) { found.push((far, kit.facts.block(state), (x, y, z))) }
+                }
+            }
+        }
+        found.sort_by(|a, b| a.0.cmp(b.0))
+        var at = Map<u32, usize>()
+        var out: List<SeenBlocks> = []
+        for (_, block, place) in found {
+            if not at.contains(block) {
+                at.insert(block, out.len())
+                out.push(SeenBlocks { name: kit.block_name(kit.facts.default_state(block)), count: 0, nearest: [] })
+            }
+            let i = at[block]
+            out[i].count += 1
+            if out[i].nearest.len() < most { out[i].nearest.push(place) }
+        }
+        return out
+    }
+}

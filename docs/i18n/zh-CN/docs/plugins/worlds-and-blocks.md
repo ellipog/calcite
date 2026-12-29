@@ -296,6 +296,25 @@ fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError 
 
 首次使用这些调用时，服务器会计算所有状态，且只计算一次。这段时间不计入插件的 tick 预算。
 
+### 流体高度 {#fluid-height}
+
+`FluidState.of(info)` 直接读取 `BlockInfo`，无需调用服务器。在不含流体的方块中，`entry` 为 `none`，`amount` 为 0。流体源（`source`）和下落中的流体的量都是 8。可以用 `is_falling()` 判断流体是否正在下落。
+
+`own_height()` 将流体的量换算为高度，每单位相当于方块高度的九分之一。如果正上方的方块中有相同的流体，`height(above)` 返回 1，否则返回当前方块中流体自身的高度。流体源及其流动状态共用同一个注册表条目。含水方块中的水也算作水。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, STATUS_BAD_ARGUMENT, World}
+import calcite.blocks.{BlockFace, FluidState}
+
+pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiError {
+    let here = FluidState.of(try ctx.block_info(try ctx.block_get(world, pos)))
+    if here.entry == none { return 0.0f32 }
+    let up = BlockFace.Up.relative(pos) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    let above = FluidState.of(try ctx.block_info(try ctx.block_get(world, up)))
+    return here.height(above)
+}
+```
+
 ## 方块何时被设置 {#when-blocks-are-set}
 
 调用的写入不会在调用运行时设置。宿主在调用发出每个写入时检查它，并把它与调用一起保留。只有成功的调用才会设置它的方块：返回错误、发生故障或超时的调用一个也不设置，而同一步骤中在它之前的调用仍会设置自己的方块。
@@ -894,6 +913,12 @@ pub fn go_on(ctx: GlobalCtx) ! AbiError {
 | `chunk_nbt_read(chunk)` | 区块按 Anvil 格式保存的 NBT，放在临时缓冲区中，供 `scratch_read` 读取。 | `out_of_region`、`not_found`。区块句柄已失效时返回 `stale_handle`。临时缓冲区过多时返回 `budget_exceeded`。 |
 
 方块实体和区块数据调用需要在普通区域调用中操作该区域内已完整加载的区块。写入仅在调用成功后生效；读取只能看到已提交的数据。`chunk_at` 返回的句柄可以跨调用保留。区块事件提供的句柄仅在回调期间有效。每次读取都会检查区块是否仍在调用方区域内完整加载。用 `scratch_read` 读取未压缩的 Anvil NBT，用 `scratch_free` 释放缓冲区。
+
+在区域调用或 `whole_world` 调用中，可用 `calcite.chunk_view.ChunkView` 保存已加载区块的副本。用 `ChunkView.section(ctx, world, cx, sy, cz)` 读取单个区段，其中 `sy = y >> 4`。`ChunkView.capture(ctx, world, cx, cz)` 依次读取所有区段。两者都不会加载地形。任何一次读取失败都会中止整个操作。
+
+`state(x, y, z)` 和 `biome(x, y, z)` 使用 0 到 15 的局部 X、Z 坐标和世界 Y 坐标。超出副本范围时返回 `none`。`section_non_air(sy)` 统计区段内的非空气方块。`contains_state` 和 `contains_biome` 在副本中查找。这些查询都不会再次读取世界。
+
+如需各列的高度，可将 `some(HEIGHTMAP_WORLD_SURFACE)` 作为 `capture` 的最后一个参数。这会多读取 256 次。`top_y(x, z)` 返回符合条件的最高方块上方一格的 Y 坐标。没有高度图或坐标超出区块时返回 `none`。
 
 ## 镜像和旋转选区 {#mirror-and-rotate-a-selection}
 

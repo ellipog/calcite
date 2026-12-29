@@ -196,6 +196,9 @@ pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
 | --- | --- | --- |
 | `item_make(item, count, components)` | Erstellt einen Stapel mit der Anzahl `count` und dem Registereintrag `item` des Gegenstands. Für `components` übergibst du einen Compound mit Änderungen an Datenkomponenten wie im Feld `components` eines Stapels. Ein `!` vor der ID entfernt die Komponente. Eine leere Bytefolge bedeutet, dass es keine Änderungen gibt. Das Ergebnis ist ein NBT-Stapel für `inventory_set`. Wie bei einem Gegenstand aus einem Vanilla-Befehl prüft der Server jede Komponente anhand ihres Codecs und die Anzahl auf den Bereich von 1 bis zur maximalen Stapelgröße. | `bad_handle`, wenn der Eintrag kein Gegenstand ist. `bad_argument` bei Luft, einer unzulässigen Anzahl, einem unbekannten Komponententyp, einem vom Codec abgelehnten Wert, einer nur übertragenen und nie gespeicherten Plugin-Komponente, wenn `custom_data` den Schlüssel `"calcite:item"` setzt, bei mehr als 2 MiB NBT-Daten pro Stapel oder wenn `components` kein Compound ist. `bad_layout`, wenn `components` keine gültigen NBT-Daten enthält. `wrong_phase`, solange die Register der Welt fehlen, etwa in `on_load`. |
 | `item_component(stack, component)` | Liefert zum Registereintrag eines Komponententyps die Datenkomponente als NBT. Vorrang hat der Wert des Stapels, danach gilt der Standardwert des Gegenstands. Fehlen beide oder ist der Stapel leer, erhältst du eine leere Bytefolge. | `bad_handle`, wenn der Eintrag kein Komponententyp ist. `bad_argument`, wenn sich die Daten nicht als Stapel lesen lassen. `bad_layout`, wenn `stack` keine gültigen NBT-Daten enthält. `wrong_phase`, solange die Register der Welt fehlen. |
+| `item_crafting_remainder(item)` | Gibt den Gegenstand zurück, der für eine verbrauchte Einheit der Zutat normalerweise im Handwerksfeld zurückbleibt. Es bleibt einer zurück, mit seinen Standardkomponenten. | `not_found`, wenn nichts zurückbleibt oder der verbleibende Gegenstand nicht verfügbar ist. `bad_handle` bei einem ungültigen Eintrag, einem stillgelegten Gegenstand oder einem anderen Register. `wrong_phase` beim Laden oder solange die Gegenstandsregister noch nicht bereit sind. |
+
+Ein Wassereimer hinterlässt einen leeren Eimer. Setze bei eigenen Gegenständen `ItemType.crafting_remainder` vor der Registrierung zum Beispiel auf `some(String("minecraft:bowl"))`. Ein Rezept kann selbst bestimmen, was zurückbleibt, etwa beim Kopieren eines Buches. Die Komponente `minecraft:use_remainder` gilt beim Benutzen eines Gegenstands.
 
 ```calx
 let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")
@@ -335,6 +338,32 @@ pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
 Eine erfolgreiche Anfrage bereitet den Plan nur vor. Ein fehlgeschlagener Befehl, ein Abbruch oder jeder andere Schreibzugriff auf das Inventar dieses Spielers kann ihn noch ohne Meldung verwerfen. Eine Teleportation allein tut das nicht. Bei erfolgreicher Verwendung gilt die Abklingzeit für den ursprünglichen Gegenstand.
 
 Beginne mit `player_item_sequence(player)` plus eins. Halte pro Plugin und Spieler nur eine Anfrage offen. Prüfe die Nummer in einem späteren Aufruf und verwende bei einer Wiederholung derselben Anfrage dieselbe Nummer. Der Server speichert den Beleg zusammen mit dem Inventar. Ein Absturz vor dem Speichern oder das Einspielen einer Sicherung kann beides zurücksetzen. Vanilla verwirft die Belege beim Speichern. Plugindaten, Befehle und externe Zahlungen sind davon unabhängig.
+
+### Eine Teilmenge übertragen {#planning-a-partial-transfer}
+
+Übergib `StoragePlan.of` die unveränderten Ergebnisse von `inventory_get` für einen einzigen Spieler. Wähle aus den Plätzen 0 bis 35 jeden höchstens einmal und in der gewünschten Reihenfolge. Lass reservierte Plätze aus. Dieses Beispiel versucht, 80 Äpfel auf nur drei Plätzen unterzubringen.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_transactions.{ItemTransaction}
+import calcite.items.{new_item}
+import calcite.storage_plan.{StoragePlan}
+
+pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! AbiError {
+    let bag = try ctx.player_inventory(player)
+    var slots = List<(u32, List<u8>)>()
+    for slot in [9u32, 10, 11] {
+        slots.push((slot, try ctx.inventory_get(bag, slot)))
+    }
+    var plan = try StoragePlan.of(slots)
+    let packed = try plan.insert(ctx, try new_item("apple"), 80)
+    return (packed, try plan.transaction())
+}
+```
+
+`insert` füllt zuerst passende Stapel auf und belegt dann leere Plätze. Es gilt der kleinere Wert aus `max_stack_size` des Gegenstands und dem optionalen Limit je Platz (1 bis 99, Vorgabe 99). `remove` entnimmt passende Gegenstände in der angegebenen Reihenfolge. Beide verwenden die angeforderte Menge, ignorieren die Anzahl im Muster und geben die übertragene Menge zurück. Private Daten, Mengen enthaltener Gegenstände und inaktive Verzauberungen müssen übereinstimmen. `stack(slot)` liest den geplanten Stapel.
+
+Der Plan ändert kein Inventar. Ohne Änderungen gibt `transaction()` den Wert `none` zurück. Erstelle andernfalls die Anfrage und übergib sie für denselben Spieler an `player_item_transaction`. Nur geänderte Plätze werden mit der Momentaufnahme verglichen. Jede Momentaufnahme darf höchstens 262144 Byte umfassen. Für die gesamte Anfrage gilt weiterhin das obige Limit.
 
 ## Ein komplettes Kit vergeben {#giving-a-whole-kit}
 

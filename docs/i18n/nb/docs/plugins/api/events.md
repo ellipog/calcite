@@ -368,6 +368,7 @@ En entitet er på vei inn i en verden, uansett hva den kommer av. Avbryter du, k
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nei | Hvorfor entiteten spawner. |
+| `parent` | [`handle:entity`](README.md#handles) | nei | Satt når en shulker deler seg: den opprinnelige shulkeren, som allerede har teleportert seg. Hvis du avbryter, blir kopien borte og originalen blir på målstedet. Senere versjoner kan ta det med for andre entiteter også, så sjekk typen til entiteten. Valgfritt. |
 
 ## entity_remove
 
@@ -1595,3 +1596,83 @@ Utløses før hver kommando på den siden spilleren klikket på, hvis skiltet ka
 | `pos` | `block_pos` | nei | Blokkposisjonen til skiltet. |
 | `front` | `bool` | nei | Sann for forsiden av skiltet og usann for baksiden. |
 | `command` | `str` | ja | Kommandoen med den første `/` fjernet hvis den står først. |
+
+## player_natural_spawning
+
+Kalles høyst én gang per tikk for hver spiller som ikke er tilskuer, før naturlig spawning, og bare når en type mob er under grensen sin. En spiller som er i ferd med å koble fra, blir ikke spurt og teller med standardradien. Avbryter du, faller spillerens bidrag bort for dette tikket. En annen spiller kan fortsatt tillate den samme chunken.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 101 | 1.82 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren, også i kreativ modus. |
+| `world` | [`handle:world`](README.md#handles) | nei | Spillerens verden. |
+| `radius` | `i32` | ja | Radien i chunker, i utgangspunktet 8. Godtar heltall fra 0 til 8. Null bidrar ikke med noen chunker. En gruppe kan bare begynne i en tillatt chunk der den vannrette avstanden til midten i blokker er mindre enn 16 ganger radien. |
+
+## fishing_hook_state
+
+En fiskekrok er i ferd med å skifte tilstand. Endringen kan ikke avbrytes. Det kommer ikke noe varsel når kroken kastes ut eller fjernes.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 102 | 1.87 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | nei | Fiskekroken. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen kroken er i. |
+| `before` | [`enum:FishingHookState`](types.md#fishinghookstate) | nei | Tilstanden nå. |
+| `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | nei | Neste tilstand. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som fisker, hvis spilleren fortsatt er i denne verdenen. Valgfritt. |
+
+## entity_land
+
+En spiller eller levende entitet har falt på en blokk. Avbryt for å hindre blokkens reaksjon på fallet og skaden.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 103 | 1.88 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten som landet. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken under entiteten. |
+| `state` | `u32` | nei | Blokktilstandens ID under kjøring. |
+| `distance` | `f64` | ja | Fallavstanden i blokker, endelig og minst null. |
+
+## player_teleport_result
+
+Bare plugininstansen som kalte `player_teleport_request` får resultatet. Krever `world_write`. Målet følger bare med når spilleren er flyttet.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 104 | 1.89 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `request` | `i64` | nei | Nummeret kallet ga tilbake. |
+| `reason` | `str` | nei | `moved` ved fullført flytting, `unavailable` hvis spilleren har gått, er død eller ikke har respawnet, eller hvis verdenen mangler, `unloaded` hvis det mangler chunker eller `denied` ved avslag. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen etter flyttingen. Valgfritt. |
+| `position` | `vec3` | nei | Føttenes posisjon etter omdirigeringer. Valgfritt. |
+| `yaw` | `f32` | nei | Den endelige horisontale vinkelen i grader. Valgfritt. |
+| `pitch` | `f32` | nei | Den endelige vertikale vinkelen i grader. Valgfritt. |
+
+## phantom_spawn
+
+Spilleren har gått lenge uten søvn. Spawneren har funnet et sted for en gruppe og spør én gang per medlem før gruppen opprettes. Avbryt for å hoppe over ett medlem. Hvert fantom som opprettes, utløser fortsatt entity_spawn.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 105 | 1.91 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som utløste gruppen fordi det var lenge siden sist vedkommende sov. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Den foreslåtte blokken, felles for hele gruppen. |
+| `index` | `i32` | nei | Plassen i den opprinnelige gruppen, regnet fra null. |
+| `count` | `i32` | nei | Antall fantomer som ble trukket før eventuelle avbrudd. |
+| `abort_group` | `bool` | ja | Sett til true og avbryt for å hoppe over resten av denne spillerens gruppe. Standardverdien er false. De andre spillerne får fortsatt sin tur. |

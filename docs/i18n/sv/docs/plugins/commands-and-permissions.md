@@ -187,4 +187,6 @@ Svar cachas i varje region resten av ticken, så att kontrollera samma nod för 
 
 Där flera gäller vinner behörighetsleverantörens svar, sedan nodens egen registrering, sedan det längsta prefixet.
 
+För att hitta deklarationen för `homes.edit` importerar du `PermissionLookup` från `calcite.permissions` och börjar med `var lookup = try PermissionLookup.new("homes.edit")`. Ogiltiga namn, även namn med versaler, ger `bad_argument`. Anropa `lookup.add(page)` för varje sida med registreringar i samma återanrop. Efter sista sidan ger `lookup.found()` den matchande registreringen eller `none`. En namnrymd gäller enbart namn där prefixet följs av en punkt. Det deklarerade standardvärdet kan skilja sig från spelarens faktiska behörighet. Använd `permission_check` för att avgöra om spelaren har åtkomst.
+
 Referens: [command](api/command.md), [permission](api/permission.md).

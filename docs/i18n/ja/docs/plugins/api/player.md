@@ -1440,3 +1440,43 @@ int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* ou
 | `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
 
 結果: `bytes`. 値はすべてリトルエンディアンです。ヘッダーのサイズが `u32`（現在は 32）、描画距離が `i32`、ワールドハンドルが `u64`、続いて中心 X、中心 Z、幅が `i32`、その後に 0 が 4 バイトです。ヘッダーの後はチャンクごとに 1 ビットで、各バイトの最下位ビットから並び、8 バイト単位に揃えます。X ごとの行で、行の中は Z の順です。どちらも、中心から幅の半分（切り捨て）を引いた位置から始まります。立っているビットが送信済みのチャンクです。幅 0 は表示範囲がまだないことを示します。後のバージョンでヘッダーが長くなることがあるため、示されたバイト数だけ飛ばしてください。`SentChunks.read` で読み取れます。
+
+## player_spin_attack
+
+呼び出しに成功するとプレイヤーの回転攻撃を開始、または終了します。トライデントの加速、浮き上がり、効果音は別の処理です。観戦者または乗り物に乗っているプレイヤーの場合は `denied` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 474 | 1.85 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t ticks, float damage, const uint8_t* item_ptr, size_t item_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョン内の生存中のプレイヤー。 |
+| `ticks` | `i32` | 持続時間のティック数です。1 から 1200 を指定します。0 は現在の回転を終了します。 |
+| `damage` | `f32` | クールダウンなどの補正前の基本ダメージ。0 以上の有限値です。 |
+| `item` | `bytes` | 独立した武器として使う NBT スタック。素手で回転する場合は空のバイト列です。 |
+
+成功時は 0 を返します。
+
+## player_teleport_request
+
+目的地のチャンクが用意できたらプレイヤーをテレポートするよう依頼します。`player_teleport_result` の購読が必要です。同じリージョン内でも同期点まで待ちます。自身の呼び出し以外や未購読の場合は `wrong_phase`、このプレイヤーの保留中の依頼が 8 件、またはサーバー全体 (全プラグインの合計) で 256 件ある場合は `budget_exceeded` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.89 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `to` | [`layout:Location`](types.md#location) | 絶対座標で指定した目的地。 |
+
+結果: `i64`. 正のリクエスト番号。到着はまだ確定していません。

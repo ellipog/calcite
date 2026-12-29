@@ -296,6 +296,25 @@ The shape is the block's own, before anything around it counts. In the world, fl
 
 The first of these calls makes the server work out every state, once. That time doesn't count toward a plugin's tick budget.
 
+### Fluid height
+
+`FluidState.of(info)` reads a `BlockInfo` without calling the server. In a dry block, `entry` is `none` and `amount` is 0. A source and a falling fluid both have an amount of 8. Check `source` or `is_falling()` to tell them apart.
+
+`own_height()` gives the amount in ninths of a block. `height(above)` returns 1 if the block directly above holds the same fluid. Otherwise it returns the fluid's own height. A source and its flowing states share one registry entry. Water in a waterlogged block counts as water.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, STATUS_BAD_ARGUMENT, World}
+import calcite.blocks.{BlockFace, FluidState}
+
+pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiError {
+    let here = FluidState.of(try ctx.block_info(try ctx.block_get(world, pos)))
+    if here.entry == none { return 0.0f32 }
+    let up = BlockFace.Up.relative(pos) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    let above = FluidState.of(try ctx.block_info(try ctx.block_get(world, up)))
+    return here.height(above)
+}
+```
+
 ## When blocks are set
 
 A call's writes aren't set while it runs. The host checks each one as the call makes it and keeps it with the call. Only a call that succeeds sets its blocks: one that returns an error, faults or runs out of time sets none, while a call before it in the same step still sets its own.
@@ -894,6 +913,12 @@ It requests `commands`, `permissions`, `persistence` and `world_write`.
 | `chunk_nbt_read(chunk)` | The chunk's NBT as Anvil saves it, in a scratch buffer for `scratch_read`. | `out_of_region`, `not_found`. `stale_handle` for a chunk handle that's no longer good. `budget_exceeded` with too many scratch buffers. |
 
 Block entity and chunk data calls require an ordinary region call and a full chunk in that region. Writes take effect only after a successful call; reads see committed data. A handle returned by `chunk_at` can be kept across calls; a handle supplied by a chunk event is valid only during its callback. Each read checks that the chunk is still fully loaded in the caller's region. Read the uncompressed Anvil NBT with `scratch_read` and release it with `scratch_free`.
+
+`calcite.chunk_view.ChunkView` keeps a copy of a loaded chunk in a region or `whole_world` call. Use `ChunkView.section(ctx, world, cx, sy, cz)` for one section at `sy = y >> 4`. `ChunkView.capture(ctx, world, cx, cz)` reads all sections in turn. Neither loads terrain. A failed read stops the capture.
+
+`state(x, y, z)` and `biome(x, y, z)` take local X and Z from 0 to 15 and a world Y. They return `none` outside the copy. `section_non_air(sy)` counts blocks other than air in that section. `contains_state` and `contains_biome` search the copy. These reads never consult the world again.
+
+For column heights, pass `some(HEIGHTMAP_WORLD_SURFACE)` as the last argument to `capture`. This adds 256 reads. `top_y(x, z)` gives the Y one above the highest matching block, or `none` without a map or outside the chunk.
 
 ## Mirror and rotate a selection
 

@@ -329,6 +329,8 @@ Kommandoer, strukturer og items legger NBT i en blokkentitet uten å spørre. `b
 | --- | --- |
 | `live_entities`, `live_entity` | Entitetene i en boks, etter `LIVE_ENTITIES_*`-slag, eller én, som en `LiveEntity`. |
 | `live_entity_by_uuid`, `live_entity_numbered` | Finner en etter UUID, eller etter nettverks-ID-en i en pakke fra en klient. |
+| `live_player_hook`, `live_hook_pull` | Finn spillerens krok og dra i snøret uten å sveive inn. Tom krok gir false. |
+| `live_hook_retrieve` | Sveiv inn kastet med stanga i hånd 0 eller 1. Kallet håndterer fangsten og gir kostnaden i holdbarhet. Legg til eventuell slitasje selv. Det kaster aldri ut på nytt. Det spiller ingen lyd. |
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Legger til en, slipper en stabel, fjerner en. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Setter den et sted, flytter den så langt blokkene lar den, setter farten, tar den med til en annen verden. |
 | `live_entity_set` | Setter ett tall for den, etter en `LIVE_FIELD_*`: helse i halve hjerter, brann i tick, falldistanse i blokker og så videre. |
@@ -338,6 +340,7 @@ Kommandoer, strukturer og items legger NBT i en blokkentitet uten å spørre. `b
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Skader den, gjør det som følger etter et angrep, gir eller fjerner en effekt, sender hendelsen dens til klienter, svinger armen. |
 | `live_entity_hurt_animation` | Viser treffet med en gang uten å gi skade. Tar de samme argumentene som `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Å ri, hvem som rir, hvor en rytter sitter. |
+| `live_raider`, `live_raider_join`, `live_raider_leave` | Sjekk `raid_status` før du bruker raidets ID. Forlat gjeldende raid før du blir med i et annet. Oppgi false til `live_raider_leave` for at et raid i nærheten ikke skal ta angriperen tilbake. En beskyttelsesregel ved angriperen eller i sentrum av raidet kan hindre endringen. |
 | `live_entity_stack`, `live_entity_stack_set` | Det den holder, har på seg eller er, etter en `LIVE_SLOT_*`. `LIVE_SLOT_ITEM` leser eller erstatter hele stabelen med komponenter. En ramme eller en liten eller stor ildkule tar én gjenstand. Tømmes en ildkule, får den en ildladning igjen. For piler og treforker kommer standardstabelen tilbake. En gjenstandsvisning beholder de andre innstillingene. Denne plassen åpner aldri lageret til et kjøretøy. Før 1.93 nådde den bare slupne gjenstander og plugintyper. Andre gir `bad_argument`, også andre kastede gjenstander. En trefork i flukt beholder lojaliteten og glansen den ble kastet med. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | Det klientene får vite om den: synkroniserte verdier, data når de begynner å se den, en egen spawn-pakke fra moden, synkroniserte verdier på entiteter som ikke er pluginens. |
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Boksen dens, en blokk den går gjennom, og det blokkene den er i, gjør med den. |
@@ -393,6 +396,7 @@ En stabel er itemets runtime-ID som en `u32` i little-endian, antallet som en `i
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | En stabel slik pakker skriver den, lest fra en pakke eller lest fra JSON-en til en oppskrift. |
 | `live_item`, `live_burn_time` | Standardkomponentene til et item, og hvor lenge det brenner. |
 | `live_craft` | Hva et crafting-rutenett gir. |
+| `live_craft_preview` | Send live-stablene rad for rad til `calcite.crafting.preview(ctx, world, width, height, grid)`. Du får `recipe`, `result`, rutenettet `matrix` etter én crafting og `overflow` for det som ikke fikk plass, hver med sin `slot`. Kallet flytter ingen items og utløser ingen spillerhendelser. Det er en crafting i rutenettet til en spiller eller i et arbeidsbord: en crafter spytter ut alt en oppskrift gir tilbake, og lager aldri en oppskrift som er merket `player_only`. |
 | `live_act`, `live_dispense` | Bruker en stabel slik en spiller ville gjort, uten en spiller, eller slik en dispenser ville gjort. |
 
 For at hoppere, droppere og craftere skal nå pluginens egen blokk, har definisjonen `container: 1b`, og instansen svarer på tre kall: `container_read` med byten 1 og plassene siden når, `container_may` med om en stabel kan inn eller ut, og `container_set` tar imot den nye stabelen for plassen. Svar også på `container_fits`, med byten 1 og alle plassene en stabel kan legges i og som har rom for den: det er ett kall for alle plassene i stedet for en `container_may` for hver, og det eneste kallet en hopper over en full beholder gjør. En annen plugins live-instans når den også bare hvis definisjonen har `container_shared: 1b`; uten den nøkkelen gir kallene `not_found` og instansen blir ikke spurt, mens hoppere virker som før.
@@ -459,6 +463,7 @@ Begge deler krever `modded_clients`. Den sendes når kallet er ferdig. Fjerner k
 | `live_light`, `live_biome` | Lys og biom på en posisjon. |
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Lyder, partikler, nivåhendelser og sprekker, for spillerne i nærheten. |
 | `live_game_event`, `live_explode` | Sier fra til sculk-sensorer, setter av en eksplosjon. |
+| `live_minecart_explode` | Sprenger en TNT-gruvevogn. Skaden tilskrives `igniter`, eller med `none` den som tente lunten. `speed` er i blokker per tikk, og `-1.0` bruker vognens egen vannrette fart. Når `tnt_explodes` er slått av, gir kallet false og fjerner bare vogner med tent lunte. Skadebehandlere kan kjøre, men kallet utløser ingen nestet `explosion`-hendelse. |
 | `live_loot` | Trekker fra en loot table. |
 | `live_portal_exit` | Hvor en nether-portal fører. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Mål på resultattavlen. |
@@ -538,6 +543,7 @@ Disse virker ikke, og har en live-funksjon i stedet:
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
 | `entity_spawn` og andre kall på entitetene i en region | `wrong_phase` eller `unsupported` | `live_entity_spawn` og de andre |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
+| `player_teleport_request` | `wrong_phase` | `live_entity_place` |
 
 En kommando som `command_run_console` kjører, kommer også etter kallet, så virkningen kan ikke leses i samme kall.
 
@@ -614,7 +620,7 @@ De fleste av disse dukket opp da Create-moden ble gjort om til en plugin.
 - **Det klienter kan få pluginen til å huske.** En payload kan oppgi en hvilken som helst posisjon, spiller eller et hvilket som helst tall. Begrens hvor mye som beholdes for hver spiller, og kast det ved `player_leave`.
 - **Et gammelt handle.** En entitet i en annen verden har et annet handle. Ta vare på UUID-er for det som skal vare, og slå dem opp med `live_entity_by_uuid`.
 - **Et svar på `craft` som avhenger av mer enn rutenettet.** Serveren beholder hvert svar.
-- **`live_craft` for en oppskrift i pluginens egen kode.** Et live-kall kan ikke gjøres inne i et annet, så `live_craft` spør ikke `craft` og finner ingen av oppskriftene der `recipe_serializer` har `crafting`. En plugin som crafter selv, må prøve dem også. Av samme grunn kommer ikke `entity_save` og `block_entity_read` under et kall: `live_entity_read` gir det som sist ble tatt vare på.
+- **Oppskrifter med en `craft`-behandler.** Begge kallene bruker svar som serveren har lagret. `live_craft` hopper over ubesvarte oppskrifter. `live_craft_preview` stopper ved den første og gir `pending`. Vanlig crafting gir svaret, så det kan fortsette å være `pending` til noen prøver det rutenettet. Et live-kall kan ikke starte et annet. Av samme grunn kommer ikke `entity_save` og `block_entity_read` under et kall: `live_entity_read` gir det som sist ble tatt vare på.
 - **Et debug-bygg i bruk.** Se [grenser](#limits).
 
 ## Testing {#testing}

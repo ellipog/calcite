@@ -1064,6 +1064,28 @@ Was der Spieler mit dem Gegenstand vorhat.
 | `load` | 0 | Eine Armbrust laden. |
 | `launch` | 1 | Eine Salve oder ein einzelnes Geschoss abfeuern. |
 
+### FishingHookState
+
+Was der Angelhaken gerade tut.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `flying` | 0 | Der Haken fliegt. |
+| `hooked` | 1 | Der Haken hängt an einer Entität. |
+| `bobbing` | 2 | Der Haken schwimmt im Wasser. |
+
+### LiveRaidStatus
+
+Wie es um den Überfall eines Angreifers steht.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `none` | 0 | In keinem Überfall. |
+| `ongoing` | 1 | Noch im Gange. |
+| `victory` | 2 | Die Spieler haben gewonnen. |
+| `loss` | 3 | Die Angreifer haben gewonnen. |
+| `stopped` | 4 | Abgebrochen. |
+
 ## Layouts {#layouts}
 
 Layouts sind feste Datensätze in Little-Endian-Reihenfolge, die in C, Calx und WASM identisch sind. Offsets und Größen sind in Byte angegeben.
@@ -1870,3 +1892,17 @@ Wie der Server Empfänger über ein eingebautes Spielereignis benachrichtigt. 8 
 | --- | --- | --- | --- |
 | `range` | `i32` | 0 | Radius in Blöcken, in dem der Server Abschnitte mit Empfängern sucht. Jeder Empfänger prüft zusätzlich seine eigene Reichweite. |
 | `frequency` | `i32` | 4 | Schwingungsfrequenz von 1 bis 15, oder 0 für ein Ereignis ohne Schwingungsfrequenz. |
+
+### LiveRaider
+
+Zugehörigkeit eines Angreifers zu einem Überfall in seiner Welt. 32 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | Handle der Welt, in der die Überfall-ID gilt. |
+| `raid` | `i32` | 8 | ID des Überfalls. Erst `raid_status` prüfen, da auch null eine gültige ID ist. |
+| `wave` | `i32` | 12 | Die Welle, der sich der Angreifer angeschlossen hat, sonst null. |
+| `raid_status` | `u32` | 16 | Ein `LiveRaidStatus`. `none`, wenn kein Überfall diesen Angreifer mitzählt. |
+| `leader` | `u32` | 20 | 1, wenn er diese Welle anführt. Ein Patrouillenführer muss keine Welle anführen. |
+| `active` | `u32` | 24 | 1, solange der Überfall läuft. Nach seinem Ende bleibt der Wert noch eine Weile 1. Ist das Zentrum des Überfalls nicht geladen, ist er 0. |
+| `can_join` | `u32` | 28 | 1, wenn die Kreatur rekrutiert werden darf. Gesundheit, Leerlaufzeit und Position spielen ebenfalls eine Rolle. |

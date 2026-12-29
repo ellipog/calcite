@@ -34,9 +34,11 @@ const CAPABILITIES: str = "\"events\", \"commands\", \"action_audit\", \"world_w
 
 // Watches and reads the log, keeps one block from being dug, says what's really held, and changes some of it itself.
 const LEDGER_CODE: str = #"
-import calcite.{AbiError, BlockBox, BlockPos, Entity, GlobalCtx, RegionCtx, RegistryEntry, Uuid, World}
+import calcite.{AbiError, BlockBox, BlockPos, Entity, GlobalCtx, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, Uuid, Vec3, World}
 import calcite.abi
+import calcite.armor_stands.{ArmorStand, StandEdit, StandLock, StandRotation}
 import calcite.attrs.{command, on, plugin}
+import calcite.equipment.{Slot}
 import calcite.kit.{Event, Source, Text, checked, one_tag, to_bytes}
 import calcite.world_tools.{CHANGE_ENTITY_GONE, CHANGE_ENTITY_PUT, CHANGE_HELD, Edit, HeldChange, ItemIds, read_changes, unwatch_changes, watch_changes}
 import std.nbt.{Tag, encode_any}
@@ -52,6 +54,7 @@ pub struct Ledger {
     restore: Restore
     ender: Ender
     digging: Digging
+    stand_probe: StandProbe
 }
 
 fn overworld(ctx: RegionCtx) -> World ! AbiError { return try ctx.world_by_name(String("minecraft:overworld")) }
@@ -180,6 +183,112 @@ fn all_held(ctx: RegionCtx, x: i32) -> String ! AbiError {
 
 @command("holds")
 pub fn holds(ctx: RegionCtx, x: i32) -> Text { return Text.plain(match all_held(ctx, x) { ok(s) => s, err(e) => "failed {e.code}" }) }
+
+fn check_stand(ctx: RegionCtx, step: i32) ! AbiError {
+    let world = try overworld(ctx)
+    if step == 0 {
+        var edit = StandEdit {}
+        try edit.set_lock(Slot.OffHand, StandLock.Disabled, true)
+        try edit.set_lock(Slot.Chest, StandLock.Add, true)
+        let pending = try edit.spawn(ctx, world, Vec3 { x: 3.5, y: -60.0, z: 4.5 })
+        if let ok(_) = ArmorStand.read(ctx, pending) { panic("read a stand before it was published") }
+        return
+    }
+    let box = BlockBox { min_x: 3, min_y: -61, min_z: 4, max_x: 3, max_y: -59, max_z: 4 }
+    let found = try ctx.entities_in_box(world, box)
+    assert(found.len() == 1)
+    let stand = Entity { raw: found[0].entity }
+    let state = try ArmorStand.read(ctx, stand)
+    let Tag.Compound(data) = try one_tag(try ctx.entity_nbt_read(stand)) else panic("missing stand")
+    assert(try state.locked(Slot.OffHand, StandLock.Disabled))
+    if step == 1 {
+        assert(not state.small and not state.marker and not state.arms and state.visible and state.base_plate)
+        assert(state.head == StandRotation {} and state.body == StandRotation {})
+        assert(state.left_arm == StandRotation { x: -10.0, z: -10.0 } and state.right_arm == StandRotation { x: -15.0, z: 10.0 })
+        assert(state.left_leg == StandRotation { x: -1.0, z: -1.0 } and state.right_leg == StandRotation { x: 1.0, z: 1.0 })
+        assert(data["DisabledSlots"] == Tag.Int(524320) and (try state.locked(Slot.Chest, StandLock.Add)))
+        let player = try ctx.player_entity(try ctx.player_by_name("Steve"))
+        let err(wrong) = ArmorStand.read(ctx, player) else panic("player read as a stand")
+        assert(wrong.code == STATUS_BAD_ARGUMENT)
+        var edit = StandEdit { arms: some(true), base_plate: some(false), left_arm: some(StandRotation { x: -390.0, y: 15.0, z: 405.0 }), right_leg: some(StandRotation { x: 12.0 }) }
+        let err(target) = edit.apply(ctx, player) else panic("changed the player")
+        assert(target.code == STATUS_BAD_ARGUMENT)
+        for slot in [Slot.Body, Slot.Saddle] {
+            let err(bad) = edit.set_lock(slot, StandLock.Add, true) else panic("unsupported stand slot")
+            assert(bad.code == STATUS_BAD_ARGUMENT)
+        }
+        for angle in [f32.NAN, f32.INFINITY] {
+            let bad = StandEdit { small: some(true), body: some(StandRotation { z: angle }) }
+            let err(refused) = bad.apply(ctx, stand) else panic("accepted a nonfinite rotation")
+            assert(refused.code == STATUS_BAD_ARGUMENT)
+        }
+        try edit.set_lock(Slot.Chest, StandLock.Add, false)
+        try edit.set_lock(Slot.Chest, StandLock.RemoveOrReplace, true)
+        try edit.apply(ctx, stand)
+        assert(not (try ArmorStand.read(ctx, stand)).arms)
+        return
+    }
+    assert(state.arms and not state.base_plate and state.left_arm == StandRotation { x: -30.0, y: 15.0, z: 45.0 })
+    assert(not (try state.locked(Slot.Chest, StandLock.Add)))
+    if step == 2 {
+        assert(not state.small and state.right_leg.x == 12.0f32 and (try state.locked(Slot.Chest, StandLock.RemoveOrReplace)))
+        var edit = StandEdit { head: some(StandRotation { y: 17.0 }), right_leg: some(StandRotation { x: 1.0, z: 1.0 }) }
+        try edit.set_lock(Slot.Chest, StandLock.RemoveOrReplace, false)
+        try edit.apply(ctx, stand)
+        return
+    }
+    assert(not (try state.locked(Slot.Chest, StandLock.RemoveOrReplace)))
+    assert(data["DisabledSlots"] == Tag.Int(16777248))
+    assert(state.head.y == 17.0f32 and state.right_leg == StandRotation { x: 1.0, z: 1.0 })
+    let Tag.Compound(pose) = data["Pose"] else panic("missing pose")
+    assert(not pose.contains("RightLeg"))
+    if step == 3 {
+        try StandEdit { small: some(true), visible: some(false), marker: some(true) }.apply(ctx, stand)
+    } else {
+        assert(state.small and not state.visible and state.marker)
+    }
+}
+
+// Each slot under one of the locks and each part turned its own way, against the numbers the stand saves.
+fn check_all(ctx: RegionCtx, step: i32) ! AbiError {
+    let box = BlockBox { min_x: 3, min_y: -61, min_z: 4, max_x: 3, max_y: -59, max_z: 4 }
+    let stand = Entity { raw: (try ctx.entities_in_box(try overworld(ctx), box))[0].entity }
+    let parts = ["Head", "Body", "LeftArm", "RightArm", "LeftLeg", "RightLeg"]
+    if step == 5 {
+        var edit = StandEdit {
+            head: some(StandRotation { x: 20.0 }),
+            body: some(StandRotation { x: 21.0 }),
+            left_arm: some(StandRotation { x: 22.0 }),
+            right_arm: some(StandRotation { x: 23.0 }),
+            left_leg: some(StandRotation { x: 24.0 }),
+            right_leg: some(StandRotation { x: 25.0 }),
+        }
+        try edit.set_lock(Slot.OffHand, StandLock.Disabled, false)
+        try edit.set_lock(Slot.MainHand, StandLock.Disabled, true)
+        try edit.set_lock(Slot.Feet, StandLock.RemoveOrReplace, true)
+        try edit.set_lock(Slot.Legs, StandLock.Add, true)
+        try edit.set_lock(Slot.Chest, StandLock.Disabled, true)
+        try edit.set_lock(Slot.Head, StandLock.RemoveOrReplace, true)
+        try edit.set_lock(Slot.OffHand, StandLock.Add, true)
+        try edit.apply(ctx, stand)
+        return
+    }
+    let Tag.Compound(data) = try one_tag(try ctx.entity_nbt_read(stand)) else panic("missing stand")
+    // Bits 0, 3, 9, 12, 18 and 21, and the one outside the locks.
+    assert(data["DisabledSlots"] == Tag.Int(19141129))
+    let Tag.Compound(pose) = data["Pose"] else panic("missing pose")
+    for i in 0..parts.len() {
+        assert(pose[parts[i]] == Tag.List([Tag.Float(20.0f32 + f32.nearest(i)), Tag.Float(0.0f32), Tag.Float(0.0f32)]))
+    }
+}
+
+@command("stand-probe")
+pub fn stand_probe(ctx: RegionCtx, step: i32) -> Text {
+    if step > 4 {
+        return Text.plain(match check_all(ctx, step) { ok => "stand {step}", err(e) => "failed {e.code}" })
+    }
+    return Text.plain(match check_stand(ctx, step) { ok => "stand {step}", err(e) => "failed {e.code}" })
+}
 
 fn stack(item: str, count: i32) -> Tag {
     var m = LinkedMap<String, Tag>()
@@ -1088,11 +1197,40 @@ fn nether_scene(rig: mut Rig, book: mut Book) {
     assert(back.is_empty(), "back from the Nether: {told_of(back)}")
 }
 
+// Change the stand through the SDK. The packets below follow the player's ordinary slot checks.
+fn stand_edits(rig: mut Rig, book: mut Book) {
+    cleared(mut rig, mut book)
+    rig.console("gamemode survival Steve")
+    rig.clients[0].seen.clear()
+    expect(mut rig, "stand-probe 0", "stand 0")
+    let id = rig.clients[0].seen[0]
+    rig.console("item replace entity Steve weapon.mainhand with iron_chestplate")
+    at_stand(mut rig, id, 1.2)
+    assert(told_of(balanced(mut rig, mut book, "locked empty chest")).is_empty())
+    expect(mut rig, "stand-probe 1", "stand 1")
+    at_stand(mut rig, id, 1.2)
+    rig.console("item replace entity Steve weapon.mainhand with golden_chestplate")
+    at_stand(mut rig, id, 1.2)
+    rig.console("item replace entity Steve weapon.mainhand with air")
+    at_stand(mut rig, id, 1.2)
+    assert(told_of(balanced(mut rig, mut book, "locked occupied chest")) == "4:->1xiron_chestplate c1")
+    // Preserve a bit outside the three lock groups as well as the offhand lock.
+    rig.console("data merge entity @e[type=armor_stand,limit=1] \{DisabledSlots:16779296\}")
+    expect(mut rig, "stand-probe 2", "stand 2")
+    rig.console("item replace entity Steve weapon.mainhand with golden_chestplate")
+    at_stand(mut rig, id, 1.2)
+    rig.console("item replace entity Steve weapon.mainhand with air")
+    at_stand(mut rig, id, 1.2)
+    assert(told_of(balanced(mut rig, mut book, "unlocked chest")) == "4:1xiron_chestplate>1xgolden_chestplate c1 4:1xgolden_chestplate>- c1")
+    expect(mut rig, "stand-probe 3", "stand 3")
+}
+
 // A chunk that unloads and comes back is no change.
 fn unload_scene(rig: mut Rig, book: mut Book) {
-    cleared(mut rig, mut book)
+    stand_edits(mut rig, mut book)
     rig.console("forceload add 1600 0")
     rig.tick_n(60)
+    rig.console("tp @e[type=armor_stand] 1605.5 -60 3.5")
     rig.console("summon chest_minecart 1603.5 -60 3.5 \{NoGravity:1b,Items:[\{Slot:0b,id:\"minecraft:diamond\",count:2\}]\}")
     rig.tick_n(3)
     rig.console("item replace entity @e[type=chest_minecart] container.2 with stick 5")
@@ -1102,12 +1240,18 @@ fn unload_scene(rig: mut Rig, book: mut Book) {
     rig.console("forceload remove all")
     rig.tick_n(120)
     assert(answer(mut rig, String("execute if entity @e[type=chest_minecart]")).contains("failed"), "it never unloaded")
+    assert(answer(mut rig, "execute if entity @e[type=armor_stand]").contains("failed"), "the stand never unloaded")
     rig.console("forceload add 1600 0")
     rig.tick_n(60)
     rig.console("item replace entity @e[type=chest_minecart] container.2 with stick 6")
     rig.tick_n(2)
     let after = entered(mut rig, mut book, "far off again")
     assert(after.len() == 1 and told_of(after) == "2:5xstick>6xstick c3", "far off again: {told_of(after)}")
+    rig.console("tp @e[type=armor_stand] 3.5 -60 4.5")
+    rig.tick_n(3)
+    expect(mut rig, "stand-probe 4", "stand 4")
+    expect(mut rig, "stand-probe 5", "stand 5")
+    expect(mut rig, "stand-probe 6", "stand 6")
     rig.console("kill @e[type=chest_minecart]")
     rig.console("forceload remove all")
     rig.tick_n(3)
