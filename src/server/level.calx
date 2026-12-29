@@ -3217,6 +3217,51 @@ struct Ticker {
 }
 
 @test
+fn generated_edits_wake_clogged_hoppers_in_reach() {
+    let table = BlockStates.new([1], [1], 1)
+    var level = Level.new(0, 0)
+    level.opened = true
+    level.set_bounds(0, 64, 0)
+    level.table = some(table.copy())
+    let k = ChunkPos { x: 0, z: 0 }.pack()
+    level.accept(k, Loaded.Saved(saved_with(table, 1, [(0, 0, 0)])))
+    let near = BlockPos { x: 4, y: 1, z: 4 }
+    let far = BlockPos { x: 9, y: 1, z: 4 }
+    level.add_ticker(near, 0, HOPPER_TICKER)
+    level.add_ticker(far, 0, HOPPER_TICKER)
+    level.sleep_hopper(near, 0)
+    level.sleep_hopper(far, 1)
+    level.clogged_hoppers.insert(near.pack())
+    level.clogged_hoppers.insert(far.pack())
+    level.generated_sets([(BlockPos { x: 6, y: 2, z: 4 }, 1u32)])
+    assert(not level.hopper_sleep.contains(near.pack()) and not level.clogged_hoppers.contains(near.pack()))
+    assert(level.hopper_sleep.contains(far.pack()) and level.clogged_hoppers.contains(far.pack()))
+}
+
+@test
+fn hopper_border_checks_only_parked_positions() {
+    var level = Level.new(0, 0)
+    let left = BlockPos { x: -8, y: 1, z: 5 }
+    let right = BlockPos { x: 3, y: 1, z: -2 }
+    level.add_ticker(left, 0, HOPPER_TICKER)
+    level.add_ticker(right, 0, HOPPER_TICKER)
+    level.sleep_hopper(left, 0)
+    level.sleep_hopper_cooldown(right, 1, 8)
+    level.place.border_min_x = -8.0
+    level.place.border_max_x = 3.5
+    level.place.border_min_z = -2.0
+    level.place.border_max_z = 6.0
+    assert(level.sleeping_hoppers_in_border())
+    level.place.border_max_z = 5.0
+    assert(not level.sleeping_hoppers_in_border())
+    level.clear_hopper_sleep()
+    level.sleep_hopper_cooldown(right, 1, 8)
+    assert(level.sleeping_hoppers_in_border())
+    level.place.border_max_x = 3.0
+    assert(not level.sleeping_hoppers_in_border())
+}
+
+@test
 fn cancelled_hopper_cooldowns_stay_bounded() {
     var level = Level.new(0, 0)
     let hopper = BlockPos { x: 2, y: 1, z: 3 }
@@ -4550,6 +4595,7 @@ pub struct Level {
     /// What hoppers reach of its entities as its block entities tick, its server's to give it and
     /// take back (CAL-277).
     pub hopper_world: HopperWorld? = none
+    skipped_cooling_hoppers: bool = false
     pub place_refreshes: u64 = 0
     pub yield_place_refreshes: u64 = 0
     pub hopper_world_rebuilds: u64 = 0
@@ -4938,11 +4984,18 @@ pub struct Level {
     // 0 and 1 when an empty hopper checked its materialized input.
     // A furnace's timer writes alone cannot change either inventory.
     hopper_deps: OpenHashMap<i64, u8> = OpenHashMap<i64, u8>()
+    // A failed pull can leave the source inventory unchanged but its
+    // chunk due for a save. Only these sleepers watch for comparators.
+    clogged_hoppers: OpenHashSet<i64> = OpenHashSet<i64>()
     woken_hopper_times: List<(i64, i64)> = List<(i64, i64)>()
     // Chunks with a sleeping or cooling hopper. An extra chunk can only
     // cause an early wake, never a missed one.
     hopper_sleep_chunks: OpenHashSet<i64> = OpenHashSet<i64>()
     last_hopper_chunk: i64 = 0
+    hopper_min_x: i32 = 0
+    hopper_max_x: i32 = 0
+    hopper_min_z: i32 = 0
+    hopper_max_z: i32 = 0
     // Scheduled wake and position in the registration order. They change together.
     hopper_cool_until: OpenHashMap<i64, (i64, usize)> = OpenHashMap<i64, (i64, usize)>()
     hopper_cool_buckets: List<List<i64>> = List<List<i64>>()
@@ -7142,23 +7195,42 @@ impl Level {
         self.neighbour_hooks = self.rule_claims.on or self.physics_events
     }
 
+    // Crafters take their ordinary turns while a guard or change log
+    // needs causes. Wake any that slept before it came on. Other idle
+    // tickers have nothing to record until a write or their own wake.
+    fn refresh_causing(mut self) {
+        let was = self.causing
+        self.causing = self.changes.on or self.guards != none
+        if was or not self.causing or self.idle_tickers.is_empty() { return }
+        var crafters = List<i64>()
+        for p in self.idle_tickers {
+            if let binding = self.bindings.get(p) {
+                if binding.ticker == CRAFTER_TICKER { crafters.push(p) }
+            }
+        }
+        for p in crafters { self.wake_idle_ticker(p) }
+    }
+
     /// Puts `guards` in place of the level's own, none for none.
     pub fn set_guards(mut self, guards: own Shared<Guards>?) {
         self.guards = guards
-        self.causing = self.changes.on or self.guards != none
+        self.refresh_causing()
     }
 
     /// Starts or stops keeping what changes, numbered from `from` where it starts.
     pub fn watch_changes(mut self, on: bool, data: bool, items: bool, placed: bool, held: bool, from: i64) {
         self.settle_changes()
         // Hoppers moving items together say nothing of each one.
-        if on and data and not self.changes.data { self.flush_hoppers() }
+        if on and data and not self.changes.data {
+            self.flush_hoppers()
+            self.wake_clogged_hoppers()
+        }
         self.changes.watch(on, from)
         self.changes.items = on and items
         self.changes.placed = on and placed
         self.changes.held = on and held
         self.changes.data = on and data
-        self.causing = self.changes.on or self.guards != none
+        self.refresh_causing()
     }
 
     /// Lays what follows to `cause`. Gives back the one before, for `end_cause`; none where nobody
@@ -14465,6 +14537,7 @@ impl Level {
     /// block set tells nothing around it (D326), and a chunk that comes to tick waits to be
     /// post-processed until it's given them (D329).
     pub fn set_env(mut self, env: own Env) {
+        self.wake_clogged_hoppers()
         self.weather_config_revision += 1
         self.flush_hoppers()
         self.wake_blocked_furnaces()
@@ -14536,6 +14609,7 @@ impl Level {
     /// skipped differs, so nothing made of the old facts is let go. Nothing where it hasn't been
     /// given them.
     pub fn rehooked(mut self, facts: Facts) {
+        self.wake_clogged_hoppers()
         let held = self.env.take() else return
         self.weather_config_revision += 1
         var env = held.value.copy()
@@ -17605,6 +17679,7 @@ impl Level {
     /// Recheck on every resume: another block entity may just have dropped an item.
     pub fn lend_hopper_world(mut self, entities: Entities) {
         self.hopper_world_rebuilds += 1
+        self.skipped_cooling_hoppers = false
         let (possible, bounds) = entities.hopper_bounds(self.hopper_pos_set.len())
         let distant = if let box = bounds {
             if let b = self.columns.hopper_batch {
@@ -17626,6 +17701,14 @@ impl Level {
         if self.ticking_entities and self.tickers_run {
             self.wake_hoppers_near_entities()
         }
+    }
+
+    /// A data edit at a stop can cancel a cooldown without moving the
+    /// item above it. Rebuild a partial loan once, then keep the full one.
+    pub fn restore_hopper_world(mut self, world: own HopperWorld) -> bool {
+        if self.skipped_cooling_hoppers or self.hopper_world != none { return false }
+        self.hopper_world = some(world)
+        return true
     }
 
     /// Whether the currently lent `hopper_world` (or unpacked cart loot) has changes that must be
@@ -17699,7 +17782,10 @@ impl Level {
         if self.hopper_pos_cache.is_empty() {
             return HopperWorld()
         }
-        if bounds == none {
+        // A timer due now still gets to pick up items this turn. Keep all
+        // positions on a resume or a gap in the clock.
+        let skip_cooling = not self.ticking_entities and not self.hopper_cool_until.is_empty() and self.game_time == self.be_ticked_time + 1
+        if bounds == none and not skip_cooling {
             return entities.hopper_world_near(self.hopper_pos_cache)
         }
         var out = List<BlockPos>()
@@ -17708,8 +17794,14 @@ impl Level {
             if not within_hopper_bounds(bounds, pos) {
                 continue
             }
-            // A data edit at a stop can clear a cooldown without changing
-            // the entities. The server may reuse this loan when it resumes.
+            if skip_cooling {
+                if let (wake, _) = self.hopper_cool_until.get(pos.pack()) {
+                    if wake > self.game_time {
+                        self.skipped_cooling_hoppers = true
+                        continue
+                    }
+                }
+            }
             out.push(pos)
         }
         if out.is_empty() {
@@ -17970,6 +18062,15 @@ impl Level {
     fn note_hopper_chunk(mut self, pos: BlockPos) {
         if self.hopper_sleep.is_empty() and self.hopper_cool_until.is_empty() {
             self.hopper_sleep_chunks.clear()
+            self.hopper_min_x = pos.x
+            self.hopper_max_x = pos.x
+            self.hopper_min_z = pos.z
+            self.hopper_max_z = pos.z
+        } else {
+            self.hopper_min_x = self.hopper_min_x.min(pos.x)
+            self.hopper_max_x = self.hopper_max_x.max(pos.x)
+            self.hopper_min_z = self.hopper_min_z.min(pos.z)
+            self.hopper_max_z = self.hopper_max_z.max(pos.z)
         }
         let k = pos.chunk().pack()
         if k != self.last_hopper_chunk or self.hopper_sleep_chunks.is_empty() {
@@ -17978,20 +18079,21 @@ impl Level {
         }
     }
 
+    // The border can cut through a chunk without crossing a hopper.
+    // Keeping an old extreme after a wake can only cause an early recheck.
+    fn sleeping_hoppers_in_border(self) -> bool {
+        return self.place.in_border(self.hopper_min_x, self.hopper_min_z) and self.place.in_border(self.hopper_max_x, self.hopper_max_z)
+    }
+
     // A chunk may leave the ticking set just as another enters it. Test
-    // the same conditions as an ordinary turn once per chunk. At a border
-    // or during quarantine let the individual tickers decide instead.
+    // the same conditions as an ordinary turn once per chunk.
     fn hopper_chunks_tick(self) -> bool {
-        if not self.quarantined.is_empty() { return false }
+        if not self.quarantined.is_empty() or not self.sleeping_hoppers_in_border() { return false }
         for k in self.hopper_sleep_chunks {
             if not self.ticking.contains(k) or not self.dm.in_block_ticking_range(k) or not self.entities_are_in(k) {
                 return false
             }
-            let chunk = unpacked(k)
-            if not self.full(chunk) { return false }
-            let x = chunk.x * 16
-            let z = chunk.z * 16
-            if not self.place.in_border(x, z) or not self.place.in_border(x + 15, z + 15) { return false }
+            if not self.full(unpacked(k)) { return false }
         }
         return true
     }
@@ -18633,14 +18735,22 @@ impl Level {
         self.woken_hopper_times.clear()
     }
 
+    // A failed pull restores its stack, but the source still calls
+    // setChanged. Preserve that save in the order of the grouped reads.
+    fn sleeping_hopper_turn(mut self, p: i64, k: i64) {
+        self.touch_full_chunk(k)
+        if not self.clogged_hoppers.is_empty() and self.clogged_hoppers.contains(p) { self.touched(k) }
+    }
+
     // A wide row can read the same chunks hundreds of times with no
     // intervening work. FullReads keeps the order of misses for this
     // sequence, including when the first four cache entries change.
     fn read_sleeping_hoppers(mut self) {
         if self.sections == 0 or self.region != none or self.peeking { return }
-        if self.region_reads != none or self.active_tickers.len() <= 64usize {
-            for at in self.active_tickers {
-                if self.tickers[at].hopper_side != 0 { self.touch_full_chunk(self.tickers[at].chunk_k) }
+        if self.region_reads != none or self.active_tickers.len() <= 64usize or not self.clogged_hoppers.is_empty() {
+            for i in 0..self.active_tickers.len() {
+                let t = self.tickers[self.active_tickers[i]]
+                if t.hopper_side != 0 { self.sleeping_hopper_turn(t.packed, t.chunk_k) }
             }
             return
         }
@@ -18686,6 +18796,7 @@ impl Level {
     // wake it. Drop both watches even if only one neighbor changed.
     fn leave_hopper_sleep(mut self, p: i64) -> usize? {
         let idx = self.hopper_sleep.remove(p) else return none
+        if not self.clogged_hoppers.is_empty() { self.clogged_hoppers.remove(p) }
         if self.sleeping_hopper_reads != none { self.sleeping_hopper_reads = none }
         if not self.hopper_deps.is_empty() {
             let d = i32(self.tickers[idx].hopper_side)
@@ -18854,6 +18965,57 @@ impl Level {
         return w.may_push_into(into)
     }
 
+    fn wake_clogged_hoppers(mut self) {
+        if self.clogged_hoppers.is_empty() { return }
+        for p in self.clogged_hoppers.copy() { self.wake_hopper(p) }
+    }
+
+    // The source is one block above its hopper. A new comparator can
+    // read it directly or through a conductor. A change to that conductor
+    // only matters one block away.
+    fn wake_pull_neighbors(mut self, f: Facts, x: i32, y: i32, z: i32, old: u32, state: u32) {
+        let comparator = f.signal_kind(f.block(state)) == SIGNAL_COMPARATOR
+        if not comparator and f.redstone_conductor(old) == f.redstone_conductor(state) { return }
+        self.wake_clogged_near(x, y, z, if comparator { 2 } else { 1 })
+    }
+
+    fn wake_clogged_near(mut self, x: i32, y: i32, z: i32, reach: i32) {
+        for i in 0..4 {
+            let d = horizontal(i)
+            for n in 1..=reach {
+                let p = BlockPos { x: x + step_x(d) * n, y: y - 1, z: z + step_z(d) * n }.pack()
+                if self.clogged_hoppers.contains(p) { self.wake_hopper(p) }
+            }
+        }
+    }
+
+    // A plain container just tried and failed to give us an item. Wait
+    // for either inventory or the signal path to change. Leave shelves,
+    // custom behavior and the extra chunk reads at an edge to pull_from.
+    fn quiet_failed_pull(self, f: Facts, pos: BlockPos, above: BlockPos, input: u32, into: BlockPos) -> bool {
+        if self.mining_view or self.terrain != none or self.peeking or self.changes.data or f.any_callbacks(BLOCK_CONTAINER) { return false }
+        let lx = pos.x & 15
+        let lz = pos.z & 15
+        if lx < 2 or lx > 13 or lz < 2 or lz > 13 or input >= STATE_COUNT or f.holds(input) { return false }
+        let block = f.block(input)
+        let kind = f.block_entity_kind(block) else return false
+        let count = match kind {
+            "minecraft:barrel" | "minecraft:chest" | "minecraft:trapped_chest" => 27,
+            "minecraft:dispenser" | "minecraft:dropper" => 9,
+            _ => return false,
+        }
+        let k = pos.chunk().pack()
+        let output = self.own_state(k, into.x, into.y, into.z) else return false
+        if output >= STATE_COUNT or f.holds(output) or self.hopper_pull_observed(f, above) { return false }
+        let chunk = self.columns.block_entities.find(k) else return false
+        let Tag.Compound(source) = chunk.find(above) else return false
+        let Tag.List(items) = source.find("Items") else return false
+        if not container_id_matches(f, block, source) or not ordered_slots(items, count) { return false }
+        let Tag.Compound(sender) = chunk.find(pos) else return false
+        let Tag.List(slots) = sender.find("Items") else return false
+        return slots.len() == 5 and ordered_slots(slots, 5)
+    }
+
     // A hopper, unlike a chest, does not notify comparators when it
     // removes or restores an item for a failed pull. Once the first
     // attempt has run, wait for a change to either inventory. Leave
@@ -18912,11 +19074,15 @@ impl Level {
         // and a plain hopper above can silently put back the same stack.
         // During old replays keep the original sleep decision. A different
         // decision can add an input read to a later recorded tick.
+        var clogged = false
         if not self.replay_old_saves and self.block_entity_list_len(pos.x, pos.y, pos.z, "Items") >= 5 {
             let input = self.own_state(chunk_k, above.x, above.y, above.z) else return
             if not quiet_input and input != f.ids.air_state and (state >= STATE_COUNT or not self.quiet_hopper_source(f, pos, above, input, into)) {
                 let loot = self.loot else return
-                if not hopper_slots_full(self.container_items(pos.x, pos.y, pos.z, 5), loot.value) { return }
+                if not hopper_slots_full(self.container_items(pos.x, pos.y, pos.z, 5), loot.value) {
+                    if state >= STATE_COUNT or not self.quiet_failed_pull(f, pos, above, input, into) { return }
+                    clogged = true
+                }
             }
         }
         // At the very top or bottom, an out-of-world read need not ask
@@ -18924,6 +19090,7 @@ impl Level {
         if not self.replay_old_saves and (not self.in_height(into.y) or not self.in_height(above.y)) { return }
         self.tickers[idx].hopper_side = i8.wrap(side)
         self.sleep_hopper(pos, idx)
+        if clogged { self.clogged_hoppers.insert(pos.pack()) }
         // The output sees the hopper on its receiving side. The source
         // sees it below. A change to the hopper itself wakes it first.
         self.watch_hopper(into.pack(), side)
@@ -19162,7 +19329,7 @@ impl Level {
     // Check the sleep index too: a woken hopper can still have a side.
     fn next_hopper_read_hits(self, k: i64, at: usize) -> bool {
         let t = self.tickers[at]
-        return t.hopper_side != 0 and t.chunk_k == k and self.all_tickers_bound() and not self.hearing_waits() and self.hopper_sleep.get(t.packed) == some(at) and self.read_cache_hit(k, READ_FULL, true)
+        return t.hopper_side != 0 and t.chunk_k == k and self.all_tickers_bound() and not self.hearing_waits() and self.hopper_sleep.get(t.packed) == some(at) and not self.clogged_hoppers.contains(t.packed) and self.read_cache_hit(k, READ_FULL, true)
     }
 
     fn advance_cooking_fast(mut self, _state: u32, pos: BlockPos) -> bool {
@@ -19693,7 +19860,7 @@ impl Level {
     // Even an idle crafter can be the next stop for a hearing. Check before jumping
     // over quiet tickers and when walking the list one at a time.
     fn can_skip_quiet_tickers(self) -> bool {
-        return self.quick_tickers and not self.profile_be and not self.causing and not self.hearing_waits()
+        return self.quick_tickers and not self.profile_be and not self.hearing_waits()
     }
 
     fn resume_tickers(mut self) -> (i32, i32, i32)? {
@@ -19763,16 +19930,16 @@ impl Level {
             let has_idle = not self.idle_tickers.is_empty()
             // Consecutive reads of the same loaded chunk hit without
             // changing the order of the cache. A real turn ends the run.
-            var last_read: i64? = none
+            var last_read: (i64, bool)? = none
             self.grouped_hopper_reads = false
             for idx in 0..self.tickers.len() {
                 let tp = self.tickers[idx].packed
                 if has_hs and self.hopper_sleep.contains(tp) {
                     if self.tickers[idx].hopper_side != 0 and self.hopper_sleep.get(tp) == some(idx) {
-                        let k = self.tickers[idx].chunk_k
-                        if last_read != some(k) {
+                        let read = (self.tickers[idx].chunk_k, self.clogged_hoppers.contains(tp))
+                        if last_read != some(read) {
                             self.active_tickers.push(idx)
-                            last_read = some(k)
+                            last_read = some(read)
                         } else {
                             self.grouped_hopper_reads = true
                         }
@@ -19888,7 +20055,7 @@ impl Level {
                     // taking in an item. Run both halves in their usual order.
                     self.wake_hopper(p)
                 } else {
-                    if t.hopper_side != 0 and not self.replay_old_saves { self.touch_full_chunk(chunk_k) }
+                    if t.hopper_side != 0 and not self.replay_old_saves { self.sleeping_hopper_turn(p, chunk_k) }
                     self.tickers[cur_idx].first = false
                     self.tickers[cur_idx].logged_invalid = false
                     continue
@@ -20405,17 +20572,17 @@ impl Level {
         } else if self.active_tickers_valid and self.active_tickers_dirty {
             self.active_tickers_dirty = false
             var kept_active = List<usize>()
-            var last_read: i64? = none
+            var last_read: (i64, bool)? = none
             for idx in self.active_tickers {
                 let tp = self.tickers[idx].packed
                 if self.idle_tickers.contains(tp) {
                     self.idle_excluded.insert(tp, idx)
                 } else if self.hopper_sleep.contains(tp) {
                     if self.tickers[idx].hopper_side != 0 and self.hopper_sleep.get(tp) == some(idx) {
-                        let k = self.tickers[idx].chunk_k
-                        if last_read != some(k) {
+                        let read = (self.tickers[idx].chunk_k, self.clogged_hoppers.contains(tp))
+                        if last_read != some(read) {
                             kept_active.push(idx)
-                            last_read = some(k)
+                            last_read = some(read)
                         } else {
                             self.grouped_hopper_reads = true
                         }
@@ -27261,6 +27428,8 @@ impl Level {
         let changed = was != none
         self.table = some(t)
         if changed {
+            // A decoration can add a comparator without going through set_block.
+            if not self.clogged_hoppers.is_empty() { self.wake_clogged_near(x, y, z, 2) }
             _ = self.columns.occludes_masks.remove(k)
             if not self.vib_parked.is_empty() {
                 self.flush_all_vib_wheel()
@@ -30702,6 +30871,7 @@ impl Level {
         let Env { facts: f, .. } = shared
         let block = f.block(state)
         let old_block = f.block(old)
+        if not self.clogged_hoppers.is_empty() { self.wake_pull_neighbors(f, x, y, z, old, state) }
         if not self.vib_parked.is_empty() and f.signal_kind(block) == SIGNAL_COMPARATOR {
             self.flush_all_vib_wheel()
         }
@@ -34588,6 +34758,33 @@ fn spawn_terrain_reuse_matches_fresh_worker_reads() {
 }
 
 @test
+fn tracking_causes_wakes_only_the_idle_crafters() {
+    let crafter = BlockPos { x: 1, y: 2, z: 3 }.pack()
+    let furnace = BlockPos { x: 4, y: 2, z: 3 }.pack()
+    for guard_first in [true, false] {
+        var level = Level.new(0, 0)
+        level.bind_ticker(crafter, 1, CRAFTER_TICKER)
+        level.bind_ticker(furnace, 2, FURNACE_TICKER)
+        level.ticking_entities = true
+        level.idle_crafter(1, 2, 3)
+        level.sleep_ticker(furnace)
+        assert(level.idle_tickers.len() == 2)
+        if guard_first {
+            level.set_guards(some(Shared(Guards())))
+        } else {
+            level.watch_changes(true, true, false, false, false, 0)
+        }
+        assert(level.causing and level.can_skip_quiet_tickers())
+        level.idle_crafter(1, 2, 3)
+        assert(level.idle_tickers.contains(furnace) and not level.idle_tickers.contains(crafter))
+        level.set_guards(none)
+        level.watch_changes(false, false, false, false, false, 0)
+        level.idle_crafter(1, 2, 3)
+        assert(level.idle_tickers.contains(crafter))
+    }
+}
+
+@test
 fn shared_block_entity_entries_update_per_position() {
     var level = Level.new(0, 0)
     level.opened = true
@@ -37725,7 +37922,9 @@ impl Level {
     // A comparator can observe a pull beside the source or hopper,
     // or one block farther through a conductor. Check without issuing
     // chunk tickets, leaving unknown neighbors to the ordinary pull.
-    fn hopper_pull_observed(self, f: Facts, pos: BlockPos) -> bool {
+    // A single turn can stop at a nonconductor. For a longer wait,
+    // keep checking behind it in case that block is replaced.
+    fn hopper_pull_observed(self, f: Facts, pos: BlockPos, this_turn: bool = false) -> bool {
         if not self.has_nearby_comparator(pos.x, pos.y, pos.z) { return false }
         for i in 0..4 {
             let d = horizontal(i)
@@ -37735,6 +37934,7 @@ impl Level {
                 let k = pack_chunk(x >> 4, z >> 4)
                 let state = self.own_state(k, x, pos.y, z) else return true
                 if state >= STATE_COUNT or f.signal_kind(f.block(state)) == SIGNAL_COMPARATOR { return true }
+                if this_turn and distance == 1 and not f.redstone_conductor(state) { break }
             }
         }
         return false
@@ -37757,19 +37957,21 @@ impl Level {
 
     // The center read may evict the oldest neighbor. Check hits only
     // after it. If every subsequent read hits, none moves a cache slot.
+    fn signal_reads_quiet(self, f: Facts, k: i64, pos: BlockPos) -> bool {
+        let lx = pos.x & 15
+        let lz = pos.z & 15
+        return (lx >= 2 or self.signal_read_is_quiet(f, k, pos, -1, 0)) and (lx <= 13 or self.signal_read_is_quiet(f, k, pos, 1, 0)) and (lz >= 2 or self.signal_read_is_quiet(f, k, pos, 0, -1)) and (lz <= 13 or self.signal_read_is_quiet(f, k, pos, 0, 1))
+    }
+
     fn hopper_signal(mut self, f: Facts, pos: BlockPos, state: u32, times: i32 = 1) {
         // Direct transfers in older recordings asked for neighbours
         // only with a comparator nearby. They had no center read here.
         let old = self.replay_old_saves
         if old and not self.has_nearby_comparator(pos.x, pos.y, pos.z) { return }
         let k = pos.chunk().pack()
-        let lx = pos.x & 15
-        let lz = pos.z & 15
         if not old and not self.mining_view and not f.any_callbacks(BLOCK_CONTAINER) and not self.has_nearby_comparator(pos.x, pos.y, pos.z) {
             self.touch_full_chunk(k)
-            if (lx >= 2 or self.signal_read_is_quiet(f, k, pos, -1, 0)) and (lx <= 13 or self.signal_read_is_quiet(f, k, pos, 1, 0)) and (lz >= 2 or self.signal_read_is_quiet(f, k, pos, 0, -1)) and (lz <= 13 or self.signal_read_is_quiet(f, k, pos, 0, 1)) {
-                return
-            }
+            if self.signal_reads_quiet(f, k, pos) { return }
         }
         for _ in 0..times {
             if not old { self.touch_full_chunk(k) }
@@ -37861,12 +38063,12 @@ impl Level {
             if not same_chunk { return false }
             if self.blocked_hopper_turn(f, state, pos, into, above_pos, above_state, cur_idx, may_sleep) { return true }
             if self.profile_be or self.mining_view or self.hearing_waits() or self.has_hopper_output_entity(into) { return false }
-            if not self.is_loaded(into.x, into.y, into.z) or not self.is_loaded(x, y + 1, z) or self.has_nearby_comparator(into.x, into.y, into.z) { return false }
+            if not self.is_loaded(into.x, into.y, into.z) or not self.is_loaded(x, y + 1, z) or self.hopper_pull_observed(f, into, this_turn: true) { return false }
         }
         if not old and above_mode == 1 {
             if above_slots == 5 and self.block_entity_list_len(x, y, z, "Items") >= 5 { return false }
             // A comparator can observe the removal before the pull commits.
-            if self.has_nearby_comparator(x, y + 1, z) or self.has_nearby_comparator(x, y, z) { return false }
+            if self.hopper_pull_observed(f, above_pos, this_turn: true) or self.hopper_pull_observed(f, pos, this_turn: true) { return false }
         }
         let into_state = output else return false
         if f.holds(into_state) { return false }
@@ -38224,14 +38426,24 @@ impl Level {
         if old { self.touched_blocks_only(chunk_k) }
         if not same_chunk { self.touched_blocks_only(into_k) }
         if not old { self.touched_blocks_only(chunk_k) }
-        // setItem of a plain container also marks it changed on insertion.
-        // tryMoveInItem and ejectItems each do so on every successful push.
-        self.hopper_signal(f, into, into_state, if not old and mode != 1 and not is_hopper { 3 } else { 2 })
-        if above_mode == 1 {
-            if not old { self.touch_full_chunk(chunk_k) }
-            _ = self.fast_hopper_pull_above(f, pos, above_pos, above_state, state, chunk_k)
+        // The source and hopper passed the comparator checks above.
+        // If the output is quiet too, only the first read can change
+        // the cache unless a signal crosses an edge and misses there.
+        var quiet_pull = false
+        if not old and above_mode == 1 and same_chunk and not self.mining_view and (partial or not self.hopper_pull_observed(f, into, this_turn: true)) {
+            self.touch_full_chunk(chunk_k)
+            quiet_pull = self.signal_reads_quiet(f, chunk_k, into) and self.signal_reads_quiet(f, chunk_k, above_pos) and self.signal_reads_quiet(f, chunk_k, pos)
         }
-        self.hopper_signal(f, pos, state)
+        if not quiet_pull {
+            // setItem of a plain container also marks it changed on insertion.
+            // tryMoveInItem and ejectItems each do so on every successful push.
+            self.hopper_signal(f, into, into_state, if not old and mode != 1 and not is_hopper { 3 } else { 2 })
+        }
+        if above_mode == 1 {
+            if not old and not quiet_pull { self.touch_full_chunk(chunk_k) }
+            _ = self.fast_hopper_pull_above(f, pos, above_pos, above_state, state, chunk_k, quiet_pull)
+        }
+        if not quiet_pull { self.hopper_signal(f, pos, state) }
         let wake_at = self.game_time + 8
         self.sleep_hopper_cooldown(pos, cur_idx, wake_at)
         return true
@@ -38239,7 +38451,7 @@ impl Level {
 
     // Direct `suckInItems` from a pre-validated simple container (`above_pos`, same chunk `chunk_k`,
     // no `LootTable`, ordered simple slots without `components`) into `pos`.
-    fn fast_hopper_pull_above(mut self, f: Facts, pos: BlockPos, above_pos: BlockPos, above_state: u32, state: u32, chunk_k: i64) -> bool {
+    fn fast_hopper_pull_above(mut self, f: Facts, pos: BlockPos, above_pos: BlockPos, above_state: u32, state: u32, chunk_k: i64, quiet: bool = false) -> bool {
         var pull_mode = -1
         var above_idx = 0usize
         var new_above_count = 0
@@ -38416,6 +38628,7 @@ impl Level {
         self.mark_terrain_be_at(chunk_k, pos)
         self.mark_terrain_be_at(chunk_k, above_pos)
         self.touched_blocks_only(chunk_k)
+        if quiet { return true }
         if not self.replay_old_saves {
             if f.neighbour_kind(f.block(above_state)) != NEIGH_HOPPER {
                 self.hopper_signal(f, above_pos, above_state)
@@ -39126,7 +39339,7 @@ impl BlockLevel for Level {
 
     fn idle_crafter(mut self, x: i32, y: i32, z: i32) {
         // Starting another craft writes the timer and wakes the ticker.
-        if not self.ticking_entities or not self.can_skip_quiet_tickers() { return }
+        if not self.ticking_entities or self.causing or not self.can_skip_quiet_tickers() { return }
         self.sleep_ticker(BlockPos { x: x, y: y, z: z }.pack())
     }
 
@@ -42123,6 +42336,7 @@ impl Level {
         self.table = some(t)
         let old = set else return false
         if self.changes.on { self.note_block_change(x, y, z, old, state) }
+        if not self.clogged_hoppers.is_empty() { self.wake_pull_neighbors(f, x, y, z, old, state) }
         if f.occludes_vibration(old) or f.occludes_vibration(state) {
             _ = self.columns.occludes_masks.remove(k)
         }
@@ -42514,6 +42728,7 @@ impl Level {
         if f.occludes_vibration(old) or f.occludes_vibration(state) {
             _ = self.columns.occludes_masks.remove(k)
         }
+        if not self.clogged_hoppers.is_empty() { self.wake_pull_neighbors(f, x, y, z, old, state) }
         if not self.vib_parked.is_empty() and f.signal_kind(block) == SIGNAL_COMPARATOR {
             self.flush_all_vib_wheel()
         }

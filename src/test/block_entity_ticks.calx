@@ -31,6 +31,8 @@ import world.chunk.{BlockStates}
 import world.entities.{Entities}
 import world.event_source.{EventSource}
 import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.guards.{GuardBox, GuardSet, Guards}
+import world.world_causes.{CAUSE_SPREAD, cause_bit}
 import world.block_entity_ticks.{HOPPER_TICKER}
 import world.block_level.{MovingPiston, Openers, SHULKER_OPENED, SHULKER_OPENING, SHULKER_CLOSING, SHULKER_CLOSED}
 import world.item_entity.{ItemEntity}
@@ -1404,6 +1406,29 @@ fn furnace_log_rollover() {
     }
 }
 
+fn watched_furnace(f: Facts) {
+    var level = flat_level(f)
+    set(mut level, 7, -58, 4, named(f, "crafter"), "idle crafter")
+    set(mut level, 8, -58, 4, named(f, "furnace"), "empty furnace")
+    run(mut level, 3)
+    var guards = Guards()
+    guards.set(String("wards"), GuardSet { boxes: [GuardBox { min_x: 0, min_y: -64, min_z: 0, max_x: 15, max_y: 0, max_z: 15, deny: cause_bit(CAUSE_SPREAD) }] })
+    level.set_guards(some(Shared(guards)))
+    level.watch_changes(true, true, false, false, false, 0)
+    check(not level.guards_idle(CAUSE_SPREAD), "missing guard")
+    let before = level.changes.next()
+    run(mut level, 3)
+    check(level.changes.next() == before, "an idle turn logged a change")
+    level.set_block_entity_value(8, -58, 4, "Items", Tag.List([furnace_slot(0, "minecraft:cobblestone", 1)]))
+    level.set_block_entity_value(8, -58, 4, "cooking_total_time", Tag.Int(200))
+    level.set_block_entity_value(8, -58, 4, "cooking_time_spent", Tag.Int(3))
+    run(mut level, 1)
+    check(field(level, 8, -58, 4, "cooking_time_spent") == 1, "the watched furnace missed its first turn")
+    run(mut level, 3)
+    check(field(level, 8, -58, 4, "cooking_time_spent") == 0, "the watched furnace did not cool")
+    check(level.changes.next() == before + 1, "expected just the furnace slot edit")
+}
+
 // Timer writes invalidate terrain and weather once for each field,
 // including a field that held the same value before the tick.
 fn furnace_timer_writes() {
@@ -1843,6 +1868,7 @@ fn pickup_after_cooldown_edit() {
         level.begin_block_entities(true)
         check(level.resume_block_entities() == some((2, -60, 4)), "missed spawner stop")
         let lent = level.hopper_world.take() else panic("missing hopper loan")
+        check(lent.items.is_empty(), "a cooling hopper searched for items")
         let Tag.Compound(saved) = level.block_entity_tag(8, -60, 4) ?? Tag.End else panic("missing collector")
         var data = saved
         data["TransferCooldown"] = Tag.Int(0)
@@ -1853,10 +1879,8 @@ fn pickup_after_cooldown_edit() {
             err(e) => panic("cooldown edit failed: {e}"),
         }
         check(field(level, 8, -60, 4, "TransferCooldown") == 0, "cooldown still active")
-        if fresh {
+        if fresh or not level.restore_hopper_world(lent) {
             level.lend_hopper_world(drops)
-        } else {
-            level.hopper_world = some(lent)
         }
         check(level.resume_block_entities() == none, "extra stop after cooldown edit")
         let cooldown = field(level, 8, -60, 4, "TransferCooldown")
@@ -1864,6 +1888,39 @@ fn pickup_after_cooldown_edit() {
         assert(took and cooldown == 8, "fresh {fresh}, expected pickup and cooldown 8, got {took} and {cooldown}")
     }
     println("ok pickup_after_cooldown_edit")
+}
+
+// The border pauses the timer before the due turn. The due turn needs
+// the item on the initial loan and can still use it after the stop.
+fn pickup_after_border_pause() {
+    let f = facts()
+    var level = vibrating_level(f)
+    level.loot = some(Shared(Loot.new(Shared(Registries { synced: [], builtin: builtin_registries() }))))
+    set(mut level, 2, -60, 4, named(f, "trial_spawner"), "stop")
+    set(mut level, 8, -60, 4, named(f, "hopper"), "collector")
+    level.set_block_entity_value(8, -60, 4, "TransferCooldown", Tag.Int(3))
+    level.place.border_max_x = 8.5
+    run(mut level, 1)
+    check(field(level, 8, -60, 4, "TransferCooldown") == 2, "the cut chunk did not tick")
+    level.place.border_max_x = 8.0
+    run(mut level, 1)
+    check(field(level, 8, -60, 4, "TransferCooldown") == 2, "timer advanced outside the border")
+    level.place.border_max_x = 8.5
+    run(mut level, 1)
+    check(field(level, 8, -60, 4, "TransferCooldown") == 1, "timer missed the return")
+    level.game_time += 1
+    let coal = parse(String("\{id:\"minecraft:coal\",count:1\}"))!
+    var drops = Entities.new()
+    drops.add(ItemEntity.moving(102, 2, 8.5, -58.75, 4.5, coal, 0.0, 0.0, 0.0))
+    level.lend_hopper_world(drops)
+    level.begin_block_entities(true)
+    check(level.resume_block_entities() == some((2, -60, 4)), "missed the stop before pickup")
+    let lent = level.hopper_world.take() else panic("missing hopper loan")
+    check(lent.items.len() == 1, "missed item on the last cooldown tick")
+    check(level.restore_hopper_world(lent), "lost the full loan")
+    check(level.resume_block_entities() == none, "extra stop on pickup")
+    check(level.hopper_world_dirty() and field(level, 8, -60, 4, "TransferCooldown") == 8, "missed pickup on the due turn")
+    println("ok pickup_after_border_pause")
 }
 
 // Each burning furnace sits between a collector that has already
@@ -2540,10 +2597,11 @@ fn hopper_last_pair() {
 
 // Five partly filled slots still make the hopper try to pull. It removes
 // and restores the diamond, so the comparator sees a temporarily empty source.
-fn blocked_pull_source(f: Facts, source: str, eager: bool) -> Level {
+fn blocked_pull_source(f: Facts, source: str, eager: bool, read_first: bool = false) -> Level {
     var level = vibrating_level(f)
     level.profile_be = eager
     level.loot = some(Shared(Loot.new(Shared(Registries { synced: [], builtin: builtin_registries() }))))
+    if read_first { set(mut level, 8, -60, 4, named(f, "hopper"), "quiet read in the same chunk") }
     set(mut level, 4, -60, 4, named(f, "hopper"), "blocked hopper")
     var slots = List<Tag>()
     for i in 0..5 { slots.push(hopper_slot(i, "minecraft:stone", 1)) }
@@ -2590,6 +2648,40 @@ fn barrel_push_then_pull() {
             check(source["Items"].java_equals(if moved { Tag.List([]) } else { item.copy() }), "wrong pull after checking the barrel")
             check(field(level, 4, -60, 4, "TransferCooldown") == if moved { 8 } else { 0 }, "wrong timer at a full barrel")
         }
+    }
+}
+
+// A comparator three blocks away or across an air gap sees neither
+// half of the pull. Keep the ordinary turn beside the source or through
+// a conductor beside the hopper.
+fn hopper_pull_reach() {
+    let f = facts()
+    for (distance, y, through_stone, direct) in [(3, -59, false, true), (2, -59, false, true), (1, -59, false, false), (2, -60, true, false)] {
+        var level = flat_level(f)
+        level.loot = some(Shared(Loot.new(Shared(Registries { synced: [], builtin: builtin_registries() }))))
+        let pos = BlockPos { x: 4, y: -60, z: 4 }
+        let furnace = BlockPos { x: 9, y: -60, z: 4 }
+        set(mut level, 9, -60, 4, named(f, "furnace"), "idle furnace")
+        set(mut level, 4, -61, 4, named(f, "barrel"), "output barrel")
+        set(mut level, 4, -60, 4, named(f, "hopper"), "sender")
+        set(mut level, 4, -59, 4, named(f, "barrel"), "input barrel")
+        if through_stone { set(mut level, 5, y, 4, named(f, "stone"), "conductor") }
+        set(mut level, 4 + distance, y - 1, 4, named(f, "stone"), "comparator support")
+        set(mut level, 4 + distance, y, 4, with(f, named(f, "comparator"), "facing", "west"), "comparator")
+        let stone = Tag.List([hopper_slot(0, "minecraft:stone", 1)])
+        let gold = Tag.List([hopper_slot(0, "minecraft:gold_ingot", 1)])
+        level.set_block_entity_value(4, -61, 4, "Items", Tag.List([]))
+        level.set_block_entity_value(4, -60, 4, "Items", stone.copy())
+        level.set_block_entity_value(4, -60, 4, "TransferCooldown", Tag.Int(0))
+        level.set_block_entity_value(4, -59, 4, "Items", gold.copy())
+        let (_, fast, _) = level.fast_paths_after_mob_terrain(pos, furnace)!
+        assert(fast == direct, "wrong transfer path for comparator at distance {distance}, y={y}")
+        let Tag.Compound(source) = level.block_entity_tag(4, -59, 4) ?? Tag.End else panic("missing source")
+        let Tag.Compound(sender) = level.block_entity_tag(4, -60, 4) ?? Tag.End else panic("missing sender")
+        let Tag.Compound(output) = level.block_entity_tag(4, -61, 4) ?? Tag.End else panic("missing output")
+        check(source["Items"].java_equals(if fast { Tag.List([]) } else { gold.copy() }), "unexpected source")
+        check(sender["Items"].java_equals(if fast { gold.copy() } else { stone.copy() }), "unexpected sender")
+        check(output["Items"].java_equals(if fast { stone.copy() } else { Tag.List([]) }), "unexpected output")
     }
 }
 
@@ -2665,6 +2757,43 @@ fn pull_after_rejected_slot() {
         check(field(level, 6, -59, 4, "OutputSignal") == 2, "wrong signal after retry")
         check(field(level, 4, -60, 4, "TransferCooldown") == 6, "wrong cooldown after retry")
     }
+}
+
+// A blocked pull still dirties the chunk even when the source ends up
+// unchanged. Add the comparator after the hopper has had time to sleep.
+fn blocked_pull_wakes() {
+    let f = facts()
+    let home = ChunkPos { x: 0, z: 0 }
+    for distance in [1, 2] {
+        var level = blocked_pull_source(f, "barrel", false, read_first: distance == 2)
+        set(mut level, 4, -61, 4, named(f, "barrel"), "full output below")
+        level.set_block_entity_value(4, -61, 4, "Items", partial_stacks(27, 64, 64))
+        let x = 4 + distance
+        set(mut level, x, -60, 4, named(f, "stone"), "comparator support")
+        if distance == 2 { set(mut level, 5, -59, 4, named(f, "stone"), "conductor") }
+        run(mut level, 6)
+        level.save_eagerly(1000, false)
+        check(not level.is_unsaved(home), "save before a failed pull")
+        let before = level.mob_terrain_revision()
+        run(mut level, 1)
+        check(level.is_unsaved(home), "failed pull lost the next save")
+        check(level.mob_terrain_revision() == before + 1u64, "failed pull still wrote individual stacks")
+        if distance == 1 {
+            level.watch_changes(true, true, false, false, false, 0)
+            let watching = level.mob_terrain_revision()
+            run(mut level, 1)
+            check(level.mob_terrain_revision() > watching + 1u64, "new data watcher did not resume the source writes")
+            level.watch_changes(false, false, false, false, false, 0)
+            run(mut level, 3)
+        }
+        set(mut level, x, -59, 4, with(f, named(f, "comparator"), "facing", "west"), "late comparator")
+        level.set_changed(4, -59, 4)
+        run(mut level, 12)
+        let at = (x, -59, 4)
+        check(field(level, x, -59, 4, "OutputSignal") == 1, "lost the blocked source")
+        check(level.block_ticks_in(at, at).len() == 1, "new comparator missed the failed pull")
+    }
+    println("ok blocked_pull_wakes")
 }
 
 // A failed pull from a nonempty source is still visible at its comparator
@@ -4266,6 +4395,7 @@ pub fn main() {
     blocked_furnace_pause()
     blocked_furnace_wakes()
     furnace_timer_writes()
+    watched_furnace(facts())
     furnace_log_rollover()
     furnace_empty_turns()
     counted()
@@ -4349,11 +4479,13 @@ pub fn main() {
     hopper_wake_order()
     failed_shelf_pull()
     barrel_push_then_pull()
+    hopper_pull_reach()
     blocked_hopper_filter()
     pull_after_rejected_slot()
     failed_comparator_pull("chest")
     failed_comparator_pull("barrel")
     failed_comparator_pull("barrel", full_output: true)
+    blocked_pull_wakes()
     for eager in [true, false] {
         // Change the input or output between two hoppers during the
         // first turn after the initial checks, then again after a gap.
@@ -4365,6 +4497,7 @@ pub fn main() {
     assert(partial_hopper_fallbacks(facts(), true) == partial_hopper_fallbacks(facts(), false))
     hopper_item_inside()
     pickup_after_cooldown_edit()
+    pickup_after_border_pause()
     vibration_pause_at_stop()
     sensor_with_hearing()
     crafter_timer_writes()
