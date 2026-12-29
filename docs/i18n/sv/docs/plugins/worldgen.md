@@ -136,7 +136,7 @@ Bara en `WorldgenCtx` har dessa. Anropade genom ABI:t från ett annat omfång mi
 | `worldgen_add_block_entity(pos, nbt)` | Ingenting. | Ett namnlöst compound med ett känt blockentitets-`id`. Värden använder den angivna positionen och behåller resultatet bara om den färdiga terrängen har ett matchande block där. |
 | `worldgen_density(function, x, y, z)` | Densiteten vid ett block. | Slå upp funktionen i `REGISTRY_DENSITY_FUNCTION` med `id_resolve` under steget. Samplingen använder den genererande dimensionens seed och datapaket, utan att förbruka stegets slumpdragningar. |
 
-Läs eller skriv hela steget med `worldgen_sections_read()` och `worldgen_sections_write(bytes)`. Bufferten håller exakt `height / 16` på varandra följande `ChunkSection`-poster i little-endian-ordning, nedersta först. Använd `ChunkSection.decode_all` och `ChunkSection.encode_all` för att konvertera den. Läsningar inkluderar väntande skrivningar; en avvisad bulkskrivning ersätter inga väntande sektioner.
+Läs eller skriv hela steget med `worldgen_sections_read()` och `worldgen_sections_write(bytes)`. Bufferten håller exakt `height / 16` på varandra följande `ChunkSection`-poster i little-endian-ordning, nedersta först. Använd `ChunkSection.decode_all` och `ChunkSection.encode_all` för att konvertera den. Läsningar inkluderar väntande skrivningar; en avvisad bulkskrivning ersätter inga väntande sektioner. `bad_layout` om `bytes` inte är `height / 16` poster eller en post har `reserved` som inte är 0; `bad_argument` för ett okänt tillstånds- eller biom-id; `wrong_phase` i `initial_mobs`.
 
 Effekter på sektioner, höjdkartor och entiteter publiceras bara vid framgång.
 
