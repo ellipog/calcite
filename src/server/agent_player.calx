@@ -26,11 +26,14 @@ import server.agent_body.{Body, Going, Walked}
 import server.agent_mcp.{AgentAnswer, AgentCall, from_player}
 import server.agent_view.{Kit, View, read_motion}
 import server.agents.{AgentLevel}
+import server.chat.{is_illegal}
 import server.contain.{Site, contained_report}
 import registry.registries.{Registries, builtin_registries}
 import server.log.{Entry}
 import std.bytes.{hex}
 import std.crypto.{random_bytes}
+import std.env.{os}
+import std.fs.{glob, remove_file}
 import std.json.{Json, parse}
 import std.net.{Conn, Event, Net, Waker}
 import std.panic.{isolate_owned}
@@ -60,6 +63,7 @@ const ALONE_NS: u64 = 600000000000
 const HEARD_MAX: usize = 200
 const LINE_MAX: usize = 1024
 const SAY_MAX: usize = 256
+const NAMED_MAX: usize = 256
 // How far it sees blocks and entities, in blocks, and the most of each it's told of.
 const BLOCKS_FAR: i32 = 16
 const ENTITIES_FAR: f64 = 64.0
@@ -150,6 +154,12 @@ impl AgentPlayers {
     pub fn stop(mut self) {
         self.to.send(ToPlayers.Stop)
         self.waker.wake()
+        // The socket's file, where there's one, would stay in the system's temporary folder.
+        if os() != "windows" {
+            if let ok(files) = glob("/tmp/calx-local-*/{self.pipe}") {
+                for f in files { if let err(_) = remove_file(f) {} }
+            }
+        }
     }
 }
 
@@ -284,7 +294,7 @@ impl Client {
             return
         }
         if name == "disconnect" {
-            self.ended = some((try ClientboundDisconnect.read(mut r)).reason.get_string(lang))
+            self.ended = some((try ClientboundDisconnect.read(mut r)).reason.short_string(lang, LINE_MAX))
             return
         }
         match state {
@@ -294,7 +304,7 @@ impl Client {
                     let why = try r.string(262144)
                     self.ended = some(why.copy())
                     if let j = parse_text(why) {
-                        if let ok(c) = Component.from_json(j) { self.ended = some(c.get_string(lang)) }
+                        if let ok(c) = Component.from_json(j) { self.ended = some(c.short_string(lang, LINE_MAX)) }
                     }
                 },
                 "login_finished" => {
@@ -398,7 +408,7 @@ impl Client {
             },
             "player_combat_kill" => {
                 let k = try ClientboundPlayerCombatKill.read(mut r)
-                if k.player_id == self.id { self.hears("message", none, k.message.get_string(lang)) }
+                if k.player_id == self.id { self.hears("message", none, k.message.short_string(lang, LINE_MAX)) }
             },
             "start_configuration" => {
                 self.send(net, packet(ServerboundConfigurationAcknowledged {}, State.Play))
@@ -421,19 +431,19 @@ impl Client {
             },
             "system_chat" => {
                 let said = try ClientboundSystemChat.read(mut r)
-                self.hears("message", none, said.content.get_string(lang))
+                self.hears("message", none, said.content.short_string(lang, LINE_MAX))
             },
             "disguised_chat" => {
                 let said = try ClientboundDisguisedChat.read(mut r)
-                self.hears("chat", some(said.chat_type.name.get_string(lang)), said.message.get_string(lang))
+                self.hears("chat", some(said.chat_type.name.short_string(lang, NAMED_MAX)), said.message.short_string(lang, LINE_MAX))
             },
             "player_chat" => {
                 let said = try ClientboundPlayerChat.read(mut r)
                 let text = match said.unsigned_content {
-                    some(c) => c.get_string(lang),
+                    some(c) => c.short_string(lang, LINE_MAX),
                     none => said.body.content.copy(),
                 }
-                self.hears("chat", some(said.chat_type.name.get_string(lang)), text)
+                self.hears("chat", some(said.chat_type.name.short_string(lang, NAMED_MAX)), text)
             },
             _ => try self.view.take(name, mut r, lang),
         }
@@ -486,7 +496,12 @@ impl Client {
                     if let g = b.going { which = g.number }
                     ended = b.tick(kit, self.view, now)
                     said = b.report()
+                } else if let g = b.going {
+                    // Where the world it's in hasn't come, it waits, but not for ever.
+                    which = g.number
+                    if now >= g.until { ended = some(Walked.TooLong) }
                 }
+                if ended == some(Walked.TooLong) { b.going = none }
             }
             if let p = said { self.send(net, p) }
             if let how = ended {
@@ -501,6 +516,13 @@ impl Client {
         }
         self.send(net, packet(ServerboundClientTickEnd {}, State.Play))
         return done
+    }
+
+    // Whether it'll answer the call `number`.
+    fn waits(self, number: u64) -> bool {
+        if let w = self.joining { if w.number == number { return true } }
+        if let b = self.body { if let g = b.going { return g.number == number } }
+        return false
     }
 
     // Holds shift, or lets it go. Held for a tick of the server's, it gets it off what it rides.
@@ -624,7 +646,7 @@ impl Client {
         let given = (call.arguments.get(String("text")) ?? Json.Null).as_str() else return AgentAnswer.Failed(String("text has to be text"))
         let text = given.trim()
         if text.is_empty() { return AgentAnswer.Failed(String("There's nothing to say")) }
-        if text.to_bytes().any(|b| b < 32 or b == 127) { return AgentAnswer.Failed(String("Chat has no line breaks or other control characters")) }
+        if is_illegal(text.copy()) { return AgentAnswer.Failed(String("Chat has no line breaks, other control characters or §")) }
         if text.starts_with("/") {
             if text.len() > 32500 { return AgentAnswer.Failed(String("The command is too long")) }
             self.send(net, packet(ServerboundChatCommand { command: text[1..] }, State.Play))
@@ -720,6 +742,8 @@ struct Playing {
     // Those that are to come, by their tokens, and the connections that haven't given theirs yet.
     expected: List<(List<u8>, AgentCall, u64)> = []
     strangers: List<(Conn, List<u8>)> = []
+    // The calls that aren't answered yet.
+    open: List<u64> = []
     // Why an agent's player went, till its agent has heard it.
     gone: Map<String, String> = Map<String, String>()
     stopping: bool = false
@@ -752,6 +776,7 @@ impl Playing {
                 due = now + TICK_NS
             }
             self.clear()
+            self.sweep()
             self.net.flush()
         }
         // The `Net` itself stays till the process ends, as the server could still wake it.
@@ -759,9 +784,24 @@ impl Playing {
         self.net.flush()
     }
 
+    // The call's answer. Each has one, so a second isn't sent.
     fn answer(mut self, number: u64, a: own AgentAnswer) {
+        let at = self.open.position(|n| n == number) else return
+        _ = self.open.swap_remove(at)
         self.answers.send(FromPlayers.Answered(number, a))
         self.server.wake()
+    }
+
+    // Answers each call that nothing here will answer any more, as its client is gone or has forgotten
+    // it. Whoever asked would wait for ever.
+    fn sweep(mut self) {
+        if self.open.is_empty() { return }
+        var lost: List<u64> = []
+        for number in self.open {
+            if self.expected.any(|e| e.1.number == number) or self.clients.any(|c| c.waits(number)) { continue }
+            lost.push(number)
+        }
+        for number in lost { self.answer(number, AgentAnswer.Failed(String("Your player stopped before that was done. Look where it is with look_around"))) }
     }
 
     // Does `what` with the client at `at`, and whether it's still there. Where it panics the client is
@@ -798,6 +838,7 @@ impl Playing {
     fn told(mut self, kit: Shared<Kit>, m: ToPlayers, now: u64) {
         match m {
             ToPlayers.Join(token, call) => {
+                self.open.push(call.number)
                 _ = self.gone.remove(call.agent)
                 // What a failed client had is never freed, so it isn't tried for ever.
                 if self.failures >= FAILURES_MAX {
@@ -807,6 +848,7 @@ impl Playing {
                 self.expected.push((token.copy(), call.copy(), now + CALL_NS))
             },
             ToPlayers.Ask(call) => {
+                self.open.push(call.number)
                 if let a = self.asked(kit, call, now) { self.answer(call.number, a.copy()) }
                 self.clear()
             },
@@ -824,6 +866,7 @@ impl Playing {
         self.clients[at].called = now
         if call.tool == "leave_game" {
             if let (number, a) = self.clients[at].stops("Your player left the game") { self.answer(number, a.copy()) }
+            if let w = self.clients[at].joining { self.answer(w.number, AgentAnswer.Failed(String("Your player left the game"))) }
             self.net.close(self.clients[at].conn)
             _ = self.clients.remove(at)
             return some(AgentAnswer.Data(parse(#"{"left":true}"#)!))
@@ -910,10 +953,11 @@ impl Playing {
             let why = self.clients[at].ended.copy() else continue
             var c = self.clients.remove(at)
             self.net.close(c.conn)
+            if let (number, a) = c.stops("Your player isn't in the game any more") { self.answer(number, a.copy()) }
             if let w = c.joining {
-                self.answer(w.number, AgentAnswer.Failed("Your player wasn't let in: {why}"))
+                // What a player gave as the reason can be in it, as a ban's.
+                self.answer(w.number, AgentAnswer.Data(parse(#"{"joined":false,"why":#{from_player(why)}}"#)!))
             } else {
-                if let (number, a) = c.stops("Your player isn't in the game any more") { self.answer(number, a.copy()) }
                 self.gone.insert(c.agent.copy(), why)
             }
         }
@@ -936,10 +980,16 @@ fn a_client_that_panics_goes_alone() {
     let pipe = "calcite-players-{hex(random_bytes(16))}"
     net.listen_local(pipe.copy())!
     var clients: List<Client> = []
-    for name in ["ann", "bob", "eve"] { clients.push(Client { agent: String(name), conn: net.connect_local(pipe.copy())!, codec: Codec.new(), called: 0 }) }
+    var events: List<Event> = []
+    for name in ["ann", "bob", "eve"] {
+        clients.push(Client { agent: String(name), conn: net.connect_local(pipe.copy())!, codec: Codec.new(), called: 0 })
+        // On Windows a pipe takes the next one only once this one is let in.
+        net.poll(20, mut events)
+    }
     let kit = Shared(Kit.new(facts.copy()))
     var p = Playing { net: net, inbox: inbox, answers: answers.sender(), server: net.waker()!, lang: Shared(Language.empty()), facts: facts, clients: clients }
     let call = AgentCall { agent: "bob", digest: "", level: AgentLevel.Play, tool: "listen", arguments: Json.Null, number: 7 }
+    p.open = [7]
     assert(not p.turn(1, kit, 0, some(call.copy()), breaks))
     assert(p.clients.len() == 2 and p.clients[0].agent == "ann" and p.clients[1].agent == "eve")
     var got = answers
@@ -947,6 +997,12 @@ fn a_client_that_panics_goes_alone() {
     assert(n == 7 and why == FAILED)
     let FromPlayers.Logged(lines) = got.next()! else panic("nothing for the log")
     assert(lines[0].contained != none)
+    // A call has one answer, also where nothing's left to give it.
+    p.answer(7, AgentAnswer.Failed(String("again")))
+    p.open = [8]
+    p.sweep()
+    let FromPlayers.Answered(8, AgentAnswer.Failed(_)) = got.next()! else panic("a lost call wasn't answered")
+    p.open = [7]
     assert(p.turn(1, kit, 0, some(call), does))
     let FromPlayers.Answered(_, AgentAnswer.Data(_)) = got.next()! else panic("the next client didn't answer")
 }
