@@ -302,7 +302,7 @@ Gracz kliknął w otwartym pojemniku lub we własnym ekwipunku. Dotyczy to takż
 | `button` | `i32` | nie | Przycisk myszy lub klawisz paska szybkiego dostępu. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nie | Akcja wywołana kliknięciem. |
 | `carried` | `item` | nie | Stos trzymany na kursorze. Pole pomijane, gdy kursor jest pusty. Opcjonalne. |
-| `reserved_view` | `i64` | nie | Numer widoku zarezerwowanego menu, z którego można tylko zabierać przedmioty. Od wersji 1.62. Opcjonalne. |
+| `reserved_view` | `i64` | nie | Numer widoku zarezerwowanego menu. Od wersji 1.62. Opcjonalne. |
 | `reserved_by` | `str` | nie | Wtyczka będąca właścicielem zarezerwowanego widoku. Od wersji 1.62. Opcjonalne. |
 | `loot_prepare` | `bool` | nie | Wartość `true` w drugim wywołaniu, które trafia tylko do właściciela po pomyślnym przejściu pozostałych kontroli. Od wersji 1.62. Opcjonalne. |
 | `loot_approve` | `bool` | tak | Tylko właściciel może zatwierdzić kliknięcie. Musi ustawić `true` w obu wywołaniach i może cofnąć zgodę, ustawiając `false`. Od wersji 1.62. Opcjonalne. |
@@ -1517,3 +1517,19 @@ Stół kowalski ma wynik dla obecnych składników. Procedury obsługi mogą zmi
 | `result` | `item` | tak | Wynik, który otrzyma gracz. Pole jest pomijane, jeśli nie ma wyniku. Ustaw pustą sekwencję bajtów, aby go usunąć. Opcjonalne. |
 | `template_cost` | `i32` | tak | Liczba zużywanych szablonów, od zera do liczby w polu. |
 | `addition_cost` | `i32` | tak | Liczba zużywanych dodatków, od zera do liczby w polu. |
+
+## projectile_enter_liquid
+
+Pocisk wpadł do wody lub lawy. Zdarzenie występuje za każdym razem, gdy pocisk znajdzie się w cieczy po przebyciu odcinka poza nią, także w blokach wypełnionych wodą. Nie występuje, gdy pocisk zaczyna ruch w cieczy lub w niej pozostaje. Serwer sprawdza do 256 bloków na odcinek ruchu. Zdarzenia nie można anulować.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 96 | 1.71 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | nie | Pocisk. Powiąż go ze zdarzeniem `projectile_fired`, aby ustalić, z jakiego przedmiotu został wystrzelony. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym znajduje się pocisk. |
+| `pos` | `block_pos` | nie | Pierwszy blok tego ciągłego odcinka cieczy. |
+| `fluid` | `str` | nie | `minecraft:water` lub `minecraft:lava`. |
+| `shooter` | [`handle:entity`](README.md#handles) | nie | Żywy byt będący właścicielem pocisku, jeśli jest dostępny w tym świecie. Opcjonalne. |

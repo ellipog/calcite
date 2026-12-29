@@ -89,7 +89,7 @@ import plugin.abi_v1.{EVENT_PLAYER_ADVANCEMENT_AWARDED, EVENT_PROJECTILE_LAUNCH}
 import plugin.abi_v1.{EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_RESUME}
 import plugin.restore.{RestoreRequest, as_given, same_stacks, stacks_in}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BLOCK_PHYSICS, EVENT_BREW, EVENT_BREW_START, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_EFFECT_APPLY, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_ENTITY_HEAL, EVENT_ENTITY_TARGET, EVENT_ITEM_CONSUMED, EVENT_PISTON_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CHAT, EVENT_PLAYER_DEATH, EVENT_PLAYER_KICK, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_PORTAL_USE, EVENT_PROJECTILE_HIT, EVENT_REDSTONE_CHANGE, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BLOCK_PHYSICS, EVENT_BREW, EVENT_BREW_START, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_EFFECT_APPLY, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_ENTITY_HEAL, EVENT_ENTITY_TARGET, EVENT_ITEM_CONSUMED, EVENT_PISTON_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CHAT, EVENT_PLAYER_DEATH, EVENT_PLAYER_KICK, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_PORTAL_USE, EVENT_PROJECTILE_ENTER_LIQUID, EVENT_PROJECTILE_HIT, EVENT_REDSTONE_CHANGE, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
 import plugin.abi_v1.{EVENT_VIRTUAL_MENU, LOOT_ACTION_RESUME, LOOT_ACTION_ROLL, VIRTUAL_MENU_PHASE_OPENED, VIRTUAL_MENU_PHASE_CLICK, VIRTUAL_MENU_PHASE_CLOSED, VIRTUAL_MENU_PHASE_REJECTED}
 import plugin.abi_v1.{EVENT_PLAYER_BOXES_CHANGED}
 import plugin.abi_v1.{EVENT_BLOCK_PLACED, EVENT_BLOCK_PLACE, EVENT_CRAFT_ITEM, EVENT_INVENTORY_CLICK, EVENT_ITEM_DROP, EVENT_RECIPE_BOOK_PLACE, EVENT_PLAYER_ATTACK_BLOCK, EVENT_PLAYER_ATTACK_ENTITY, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_USE_ITEM}
@@ -285,12 +285,13 @@ import server.status.{Crowd, PlayerSample, ServerStatus}
 import server.text_filter.{FilteredText, Filtering, TextFilter, apply_mask, chat_mask_tag, plugin_chat_mask}
 import server.play.{environment_with, with_card, World, WorldState, block_states, component_of as text_of, damage_types_of, entity_tag_kinds, entity_tag_names, natural_source, poi_tag_bits, synced_tag_names, item_tag_names, synced_id, team_display_name, level_random_seed, mob_facts_of, temptations_of, archetypes_of}
 import server.entity_io.{DecodedEntityChunk, EntityDone, EntityIoDiag, EntityJobs, decode_entity_chunk}
-import server.agent_mcp.{AgentAnswer}
+import server.agent_control.{Control, command_answer, controls, read_control, setting_answer, ticks_answer}
+import server.agent_mcp.{AgentAnswer, AgentCall}
 import server.agent_tools.{AgentMemory, AgentTicks, AgentView, run_agent_call}
 import render.colors.{WATER}
 import server.agent_world.{AgentEntities, AgentEntity, AgentTop, AgentWorld, Box3, LOOK_DOWN}
 import server.agents.{AGENTS_MAX, AgentProblem, Agents}
-import server.i18n.{cmd_agents_added, cmd_agents_bad_name, cmd_agents_disk, cmd_agents_none, cmd_agents_off, cmd_agents_recording, cmd_agents_removed, cmd_agents_taken, cmd_agents_too_many, cmd_agents_unknown}
+import server.i18n.{cmd_agents_added, cmd_agents_bad_name, cmd_agents_disk, cmd_agents_none, cmd_agents_off, cmd_agents_recording, cmd_agents_removed, cmd_agents_taken, cmd_agents_too_many, cmd_agents_typed, cmd_agents_unknown}
 import server.alloc_trim.{BgTrim, idle_pool}
 import server.entity_regions.{EntityRegions, RegionTally}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
@@ -10709,10 +10710,12 @@ enum Said {
 // kept quiet, and tells no operator; or a command block, by its level and place, which keeps the
 // last it heard where it tracks its output (CAL-410), or a command block minecart, by its level and
 // ID, which does so too (CAL-388); or RCON, `RconConsoleSource`, which keeps what it hears for its
-// command's reply (CAL-508).
+// command's reply (CAL-508); or an AI agent, by its call's number and its name's place in
+// `agent_names`, whose run in `agent_runs` keeps it (CAL-3707).
 enum Output {
     Console
     Rcon
+    Agent(u64, usize)
     Player(usize)
     Trace
     Block(usize, i32, i32, i32)
@@ -10732,6 +10735,31 @@ enum Output {
 enum Picked {
     Player(usize)
     Entity(usize, i32)
+}
+
+// What an AI agent's call that runs commands has come to (CAL-3707): what it heard, a line a message,
+// up to `AGENT_HEARD_MAX` bytes; how many of its commands ran and how many failed, and what the last
+// that ran gave; and the ticks it waits for.
+struct AgentRun {
+    number: u64
+    said: List<String> = List<String>()
+    bytes: usize = 0
+    cut: bool = false
+    ran: i64 = 0
+    failed: i64 = 0
+    // The plugin's command that runs said it failed.
+    refused: bool = false
+    result: i32? = none
+    ticks: AgentWait? = none
+}
+
+// The ticks an agent waits for: how many, from which game time and since when, and the sprint they're
+// of, none for a step's.
+struct AgentWait {
+    wanted: i32
+    from: i64
+    began: Instant
+    sprint: u64? = none
 }
 
 // Whose slots `item` and `execute if items` reach (CAL-165): an entity's a selector picked, or the
@@ -12916,6 +12944,11 @@ pub struct Network {
     // Whether the agents' thread has heard that the server runs, and their calls still to run.
     agents_told: bool = false
     agent_jobs: Deque<Job> = Deque<Job>()
+    // Whether the command that runs now is a plugin's, `console_inputs`, or one it changed, `run_seen`.
+    plugin_types: bool = false
+    // The agents' calls that ran commands and aren't answered yet, and the names agents ran some under.
+    agent_runs: List<AgentRun> = List<AgentRun>()
+    agent_names: List<String> = List<String>()
     see_stamps: Box<SeeStamps>? = none
 }
 
@@ -17579,7 +17612,7 @@ impl Network {
             if self.link.recording() or self.link.replaying() {
                 self.levels[d].set_settled_saving(false)
             }
-            self.levels[d].open(jobs, made, self.world.dims[d].gen.copy())
+            self.levels[d].open(jobs, made, self.world.dims[d].gen.copy(), self.link.replay_old_saves())
             if self.pregen_in(d) != none {
                 self.levels[d].set_pregen_order(true)
             }
@@ -17965,6 +17998,7 @@ impl Network {
             Input.GateSettle => self.settle(),
             Input.Command(line) => self.command(line),
             Input.Rcon(line) => self.rcon(line),
+            Input.Agent(number, name, line) => self.agent_command(number, name, line),
             Input.Halt => self.halt(),
             Input.Restart(reason, hot) => {
                 if hot {
@@ -18239,22 +18273,33 @@ impl Network {
             let input = if line.starts_with("/") { line[1..] } else { line.copy() }
             self.run_console_input(input)
         }
+        self.plugin_types = true
         for line in commands {
             self.run_console_input(line.copy())
         }
+        self.plugin_types = false
         self.flush_effect_writes()
     }
 
     fn run_console_input(mut self, input: own String) {
         let line = if self.plugins_listen(EVENT_COMMAND_PREPROCESS) {
-            self.preprocess_command(input, none)
-        } else { some(input) }
+            self.preprocess_command(input.copy(), none)
+        } else { some(input.copy()) }
         let command = line else {
             self.drain_between()
             return
         }
         let source = self.console_source()
-        self.run_command(source, command, [])
+        self.run_seen(source, command, [], input)
+    }
+
+    // `run_command` of `command`, which plugins made of `typed`: where it isn't the same, a plugin
+    // wrote it, so no one typed `/agents` (CAL-3707).
+    fn run_seen(mut self, source: Source, command: String, signed: List<(String, ChatMessage)>, typed: String) {
+        let before = self.plugin_types
+        if command != typed { self.plugin_types = true }
+        self.run_command(source, command, signed)
+        self.plugin_types = before
     }
 
     /// A command that came over RCON, as `DedicatedServer.runCommand` runs it (CAL-508): at once,
@@ -18265,17 +18310,22 @@ impl Network {
     pub fn rcon(mut self, line: String) {
         self.link.rcon(line)
         self.rcon_heard.clear()
-        let input = if line.starts_with("/") { line[1..] } else { line.copy() }
         let source = self.rcon_source()
+        self.run_between(source, line)
+    }
+
+    // `line` run by `source` between ticks, as `rcon` runs RCON's.
+    fn run_between(mut self, source: Source, line: String) {
+        let input = if line.starts_with("/") { line[1..] } else { line.copy() }
         // A task of the server's, as `executeBlocking` hands it over from RCON's thread: what it
         // changes of its levels' points of interest waits for its end, then runs after what's
         // queued already, `server.execute` (CAL-613).
         self.task_begun()
         let command = if self.plugins_listen(EVENT_COMMAND_PREPROCESS) {
-            self.preprocess_command(input, none)
-        } else { some(input) }
+            self.preprocess_command(input.copy(), none)
+        } else { some(input.copy()) }
         if let text = command {
-            self.run_command(source, text, [])
+            self.run_seen(source, text, [], input)
         } else {
             self.drain_between()
         }
@@ -18323,9 +18373,13 @@ impl Network {
     // the world's spawn block in the Overworld, looking ahead, at the owners' level, named `Rcon`.
     // The spawn's the one moved inside the border, `getRespawnData` (CAL-705).
     fn rcon_source(self) -> Source {
+        return self.remote_source(Output.Rcon)
+    }
+
+    fn remote_source(self, output: Output) -> Source {
         let dim = self.world.dimension_of(overworld()) ?? 0
         let at = self.effective_respawn.pos
-        return Source { output: Output.Rcon, entity: none, x: f64(at.x), y: f64(at.y), z: f64(at.z), x_rot: 0.0f32, y_rot: 0.0f32, dim: dim, level: OWNERS }
+        return Source { output: output, entity: none, x: f64(at.x), y: f64(at.y), z: f64(at.z), x_rot: 0.0f32, y_rot: 0.0f32, dim: dim, level: OWNERS }
     }
 
     /// Whether a `stop` typed into the console waits for the next tick, which a hot restart waits
@@ -21378,7 +21432,7 @@ impl Network {
             return false
         }
         // Agents' calls that had no time left are run at the loop's next turn (CAL-3676).
-        if not self.agent_jobs.is_empty() { return false }
+        if not self.agent_jobs.is_empty() or not self.agent_runs.is_empty() { return false }
         // What a command asked of the updater is handed on at the loop's next turn.
         if not self.hot.update_asked.is_empty() or not self.hot.upgrade_asked.is_empty() { return false }
         if self.players_online() > 0 or not self.pregens.is_empty() or self.tick_rate.sprinting() {
@@ -26201,9 +26255,8 @@ impl Network {
                                 }
                             }
                         }
-                        if same_gen and self.levels[d].hopper_world == none {
-                            self.levels[d].hopper_world = some(hw)
-                            reused = true
+                        if same_gen {
+                            reused = self.levels[d].restore_hopper_world(hw)
                         }
                     }
                     if not reused {
@@ -43763,7 +43816,8 @@ impl Network {
         if self.plugin_commands == none { return none }
         let sender = match self.command_sender(source) {
             Output.Console => CommandSender.Console,
-            Output.Rcon => CommandSender.Rcon,
+            // To a plugin, an agent is what RCON is: a command from outside the game.
+            Output.Rcon | Output.Agent(_, _) => CommandSender.Rcon,
             Output.Player(slot) => {
                 // A function or advancement may never have parsed this root as the player.
                 // Use the original span, since an unload can shift the node indices.
@@ -43845,7 +43899,7 @@ impl Network {
         }
         // By where it's from and not `sender`, which a `debug function`'s commands share.
         let typed = not source.silent and match source.output {
-            Output.Console | Output.Rcon => true,
+            Output.Console | Output.Rcon | Output.Agent(_, _) => true,
             _ => false,
         }
         let call = self.plugin_commands!.call(ctx, input, sender, players) else fail failed
@@ -43860,6 +43914,14 @@ impl Network {
                 count = 0
                 self.source_failure(source, message)
             } else { self.success(source, message, false) }
+        }
+        // It ran, but said it failed.
+        if let Output.Agent(n, _) = source.output {
+            if count == 0 and not source.silent {
+                for i in 0..self.agent_runs.len() {
+                    if self.agent_runs[i].number == n { self.agent_runs[i].refused = true }
+                }
+            }
         }
         return count
     }
@@ -45436,16 +45498,20 @@ impl Network {
     }
 
     fn reserved_view_owner(self, view: VirtualMenu) -> String? {
-        if view.put != 0 or view.take == 0 { return none }
+        if view.take == 0 { return none }
         let d = self.driver.value else return none
         let i = usize(view.owner)
         if i >= d.host.plugins.len() { return none }
-        if not d.host.reserved_view(i, view.key) { return none }
+        if not d.host.reserved_view(i, view.key, view.put != 0) { return none }
         return some(d.host.plugins[i].manifest.id.copy())
     }
 
     fn reserved_presentation(self, view: VirtualMenu, phase: u32) -> bool {
-        return (phase == VIRTUAL_MENU_PHASE_OPENED or phase == VIRTUAL_MENU_PHASE_REJECTED) and self.reserved_view_owner(view) != none
+        // Once a transfer commits, the owner needs the real slots even if
+        // the tick cutoff passed or the player's part of its time ran out
+        // during the click or close. The limits of one call still apply.
+        let receipt = phase == VIRTUAL_MENU_PHASE_CLICK or phase == VIRTUAL_MENU_PHASE_CLOSED
+        return (receipt or phase == VIRTUAL_MENU_PHASE_OPENED or phase == VIRTUAL_MENU_PHASE_REJECTED) and self.reserved_view_owner(view) != none
     }
 
     fn menu_owner_live(self, view: VirtualMenu) -> bool {
@@ -46038,7 +46104,7 @@ impl Network {
             let (village, bee_home) = self.poi_tags()
             level.set_poi_tags(village, bee_home)
             if self.link.recording() or self.link.replaying() { level.set_settled_saving(false) }
-            level.open(store_jobs, c.copy(), dim.gen.copy())
+            level.open(store_jobs, c.copy(), dim.gen.copy(), self.link.replay_old_saves())
             level.place_with(dim.place_gen.copy())
             if self.link.replaying() { level.light_as_recorded() }
             if let targets = replay_targets { level.replay_terrain(targets) }
@@ -58720,12 +58786,13 @@ impl Network {
         if reserved != none { cancelled = true }
         // A client can shift-click several slots before the first update
         // arrives. Within one queued burst, the original state remains valid
-        // only for distinct, untouched, take-only slots of this same view.
+        // only for withdrawals from distinct top slots of this same view.
+        // A deposit can change any top slot and ends the burst.
         var quick = 0u64
         var visited = 0u64
         if reserved != none {
             if let view = menu_view {
-                if input == QUICK_MOVE and view.put == 0 and slot >= 0 and slot < view.size and slot < 64 {
+                if input == QUICK_MOVE and slot >= 0 and slot < view.size and slot < 64 {
                     quick = view.take & (1u64 << u64.wrap(slot))
                 }
             }
@@ -58876,9 +58943,13 @@ impl Network {
             }
             if reserved != none {
                 // The click is staged on copies. Even a late throw veto must
-                // come before the owner marks a withdrawal pending.
+                // come before the owner marks a transfer pending. A deposit
+                // may exceed the owner's storage limits. Let it check the
+                // proposed top slots before giving up the player's items.
                 let cursor = drop_cursor(con)
-                let denied = not done or self.inventory_click_cancelled(mut con, slot, i32(c.button), input, [], reserved, prepare: true)
+                let deposits = if let view = menu_view { view.put != 0 } else { false }
+                let proposed = if deposits and done { slots.container.copy() } else { [] }
+                let denied = not done or self.inventory_click_cancelled(mut con, slot, i32(c.button), input, proposed, reserved, prepare: true)
                 let same = if let still = con.player.container { still.state == shown and still.tracked == menu_view } else { false }
                 if not same or menu_identity(con) != window or con.closing or con.gone or not self.container_valid(con) {
                     self.send_unclicked(mut con)
@@ -64615,6 +64686,7 @@ impl Network {
             es.list.pearl_owners = owners
             es.list.pearls_vanish = self.world.pearls_vanish
             es.list.asks_hits = self.dry == none and self.plugins_listen(EVENT_PROJECTILE_HIT)
+            es.list.watches_liquids = self.dry == none and self.plugins_listen(EVENT_PROJECTILE_ENTER_LIQUID)
             es.list.asks_trips = self.dry == none and self.plugins_listen(EVENT_PORTAL_USE)
             self.read_scored(mut es.list)
             es.list.game_time = self.world.game_time
@@ -67448,7 +67520,7 @@ impl Network {
     fn show_one(mut self, es: own LevelEntities, d: usize, id: i32, what: Shown) -> LevelEntities {
         match what {
             Shown.FallingHurt(_) | Shown.Swung(_) | Shown.Attack(_) | Shown.Tongued(_) | Shown.Eaten(_) | Shown.Charge(_) | Shown.Contact(_) | Shown.HeartHurt(_) | Shown.Darkness(_) | Shown.SonicBoom(_) | Shown.Ram(_) | Shown.Stabbed(_) | Shown.Sting(_) | Shown.CubeHit(_) | Shown.Beamed(_) | Shown.Fatigue(_) | Shown.Breath(_) | Shown.Blinded(_) | Shown.Beaten(_) | Shown.Fanged(_) | Shown.Fangs(_) | Shown.Roared | Shown.Ravaged(_) | Shown.Damaged(_) => return self.show_fight(es, d, id, what),
-            Shown.Shot(_, _) | Shown.FireballShot(_) | Shown.HitAsk(_, _) | Shown.Struck(_) | Shown.Splashed(_) | Shown.Pearled(_) | Shown.Snowballed(_) | Shown.Egged(_) | Shown.Bottled(_) | Shown.Burst(_) | Shown.Boosted(_) | Shown.SpitHit(_) | Shown.Fireballed(_) | Shown.Dosed(_) | Shown.Kindled(_) | Shown.Blew(_) | Shown.Fired(_) | Shown.CrossbowShot(_) | Shown.Hurled(_) | Shown.FireballFired(_) | Shown.Firework(_) | Shown.Spat(_) | Shown.Redirected(_) => return self.show_shot(es, d, id, what),
+            Shown.Shot(_, _) | Shown.FireballShot(_) | Shown.HitAsk(_, _) | Shown.LiquidEntry(_, _) | Shown.Struck(_) | Shown.Splashed(_) | Shown.Pearled(_) | Shown.Snowballed(_) | Shown.Egged(_) | Shown.Bottled(_) | Shown.Burst(_) | Shown.Boosted(_) | Shown.SpitHit(_) | Shown.Fireballed(_) | Shown.Dosed(_) | Shown.Kindled(_) | Shown.Blew(_) | Shown.Fired(_) | Shown.CrossbowShot(_) | Shown.Hurled(_) | Shown.FireballFired(_) | Shown.Firework(_) | Shown.Spat(_) | Shown.Redirected(_) => return self.show_shot(es, d, id, what),
             Shown.Exploded(_) | Shown.Blasted(_) | Shown.Removed(_) | Shown.Breathed(_) | Shown.Quenched(_) | Shown.DragonSeen(_) | Shown.DragonKilled | Shown.Supported(_) | Shown.Grace(_) | Shown.BarProgress(_) | Shown.Died(_) | Shown.StandBroken(_) | Shown.Survived(_) | Shown.Spilled(_) | Shown.Murdered(_) | Shown.Raided(_) | Shown.RaidRecruit(_) | Shown.RaidHurt(_) | Shown.RaidJoin(_) | Shown.RaidLeader(_) | Shown.Omen(_) | Shown.Check | Shown.Shattered(_) | Shown.Split(_) | Shown.Infested(_) | Shown.Reinforce(_) => return self.show_death(es, d, id, what),
             Shown.Leashed(_) | Shown.KnotLeft(_) | Shown.PushBroken(_) | Shown.Knotted(_) | Shown.Tamed(_) | Shown.Shouldered(_) | Shown.ThrewPlayer | Shown.PlayersOff | Shown.PlayerOff(_) | Shown.CartSpawner | Shown.CartCommand | Shown.CartPull(_) | Shown.Mount(_) | Shown.Boarded(_) | Shown.Dismount(_) | Shown.DismountInPlace(_) | Shown.Outgrown(_) | Shown.Ejected | Shown.Unride(_) | Shown.Travel(_) | Shown.Gateway(_) | Shown.OwnerInside(_) | Shown.Moved(_) | Shown.PeekPush(_) => return self.show_ride(es, d, id, what),
             Shown.Fell(_) | Shown.Plate(_) | Shown.Tripwire(_) | Shown.Dripleaf(_) | Shown.Rail(_) | Shown.Pressed(_) | Shown.Door(_) | Shown.Shrieked(_) | Shown.SensorStep(_) | Shown.Hopper(_) | Shown.EggFall(_) | Shown.EggStep(_) | Shown.BrittleIce(_) | Shown.BrittleStep(_) | Shown.Snow(_) | Shown.Bubbles(_) | Shown.Honey(_) | Shown.Melted(_) | Shown.Doused(_) | Shown.Emptied(_) | Shown.Trampled(_) | Shown.PassedFall(_) | Shown.ChangedBlock | Shown.Waypoint(_) | Shown.Walls(_) | Shown.EquipLocated => return self.show_touch(es, d, id, what),
@@ -67498,6 +67570,7 @@ impl Network {
             Shown.Shot(hits, shot) => return self.shown_shot(es, d, id, hits, shot),
             Shown.FireballShot(shown) => return self.shown_fireball_shot(es, d, shown),
             Shown.HitAsk(target, pos) => return self.shown_hit_ask(es, d, id, target, pos),
+            Shown.LiquidEntry(pos, lava) => return self.shown_liquid_entry(es, d, id, pos, lava),
             Shown.Struck(struck) => return self.shown_struck(es, d, id, struck),
             Shown.Splashed(splash) => return self.shown_splashed(es, d, splash),
             Shown.Pearled(landed) => return self.shown_pearled(es, d, id, landed),
@@ -68512,9 +68585,35 @@ impl Network {
         return self.take_entities(d)
     }
 
+    // As for a hit, give the handler the crossing and the shot's current
+    // chunk. Hold its writes until the projectile's turn is complete.
+    fn shown_liquid_entry(mut self, es: own LevelEntities, d: usize, id: i32, pos: (i32, i32, i32), lava: bool) -> LevelEntities {
+        let (x, y, z) = pos
+        // Gone since, as a rocket that burst: its handle leads nowhere.
+        let (px, _, pz) = es.list.place(id) else return es
+        let sent = es.list.mail_sent() ?? 0
+        let chunks: List<(i32, i32)> = [(mth_floor(px) >> 4, mth_floor(pz) >> 4), (x >> 4, z >> 4)]
+        let owner = self.shooter_in(d, es.list, es.list.shot_by(id))
+        self.put_entities(d, es)
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("projectile"), Tag.Long(i64.wrap(mob_handle(id))))
+        fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+        fields.insert(String("pos"), Tag.IntArray([x, y, z]))
+        fields.insert(String("fluid"), Tag.Str(if lava { String("minecraft:lava") } else { String("minecraft:water") }))
+        if let by = owner {
+            if let handle = self.entity_interact_handle(by.id) { fields.insert(String("shooter"), Tag.Long(i64.wrap(handle))) }
+        }
+        let queued = self.levels[d].queue.len()
+        _ = self.located_region_event(d, EVENT_PROJECTILE_ENTER_LIQUID, fields, mth_floor(px), mth_floor(pz), none, 0, chunks)
+        self.keep_orders(d, queued, sent)
+        return self.take_entities(d)
+    }
+
     // `show_one`'s `Shown.HitAsk`, in a function of its own, so its locals aren't in a debug
     // build's frame of `show_one`, which every shown effect goes through (CAL-2763).
     fn shown_hit_ask(mut self, es: own LevelEntities, d: usize, id: i32, target: i32?, pos: (i32, i32, i32)?) -> LevelEntities {
+        // Stopped only for a plugin to hear of the liquid on its way.
+        if not es.list.asks_hits { return es }
         self.send_level_events(d)
         let (back, hits) = self.hit_let(es, d, id, target, pos)
         var all = back
@@ -78449,22 +78548,22 @@ impl Network {
                 while g < gone.len() and gone[g].1 <= i {
                     let (key, _) = gone[g]
                     es.list.forget_bell(key)
-                    self.levels[d].ringing_bells.remove(key)
+                    self.levels[d].set_bell_ringing(key, false)
                     g += 1
                 }
                 let (x, y, z) = hit[i]
                 es.list.hit_bell(x, y, z)
                 // One whose turn is still to come ticks in it (CAL-1157).
-                self.levels[d].ringing_bells.insert(BlockPos { x: x, y: y, z: z }.pack())
+                self.levels[d].set_bell_ringing(BlockPos { x: x, y: y, z: z }.pack(), true)
             }
             while g < gone.len() {
                 let (key, _) = gone[g]
                 es.list.forget_bell(key)
-                self.levels[d].ringing_bells.remove(key)
+                self.levels[d].set_bell_ringing(key, false)
                 g += 1
             }
             if ringing {
-                self.levels[d].ringing_bells = es.list.ringing_bells()
+                self.levels[d].sync_ringing_bells(es.list.ringing_bells())
             }
         }
         self.put_entities_box_inner(d, es_bx, not hit.is_empty() or not gone.is_empty())
@@ -114918,7 +115017,7 @@ impl Network {
     // `trackAndStartRunner` and `GameTestRunner.start` (CAL-365): the summary told `source`; the
     // first batch run.
     fn start_test_runner(mut self, source: Source) {
-        self.test_source = some(source)
+        self.test_source = some(told_later(source))
         self.tests.stopped = false
         self.run_test_batch(0)
     }
@@ -132882,7 +132981,7 @@ impl Network {
                                     var refreshed = current
                                     refreshed.client = source.client
                                     let arguments = if edited == text { signed } else { [] }
-                                    self.run_command(refreshed, edited, arguments)
+                                    self.run_seen(refreshed, edited, arguments, text)
                                 }
                             }
                         }
@@ -134544,7 +134643,7 @@ impl Network {
     fn run_command(mut self, source: Source, input: String, signed: List<(String, ChatMessage)>) {
         // The thread's panic context says what it is and who ran it: 0 the console, 1 RCON, 2 a
         // player, 3 a function's trace, 4 a command block, 5 a command block minecart (CAL-1044,
-        // CAL-1048).
+        // CAL-1048), 6 an AI agent.
         let kind: i64 = match source.output {
             Output.Console => 0,
             Output.Rcon => 1,
@@ -134552,6 +134651,7 @@ impl Network {
             Output.Trace => 3,
             Output.Block(_, _, _, _) => 4,
             Output.Cart(_, _) => 5,
+            Output.Agent(_, _) => 6,
         }
         push_context_values("command {input}", [kind])
         let was = self.begin_commands(source)
@@ -134594,7 +134694,7 @@ impl Network {
         var set = self.commands.take() else return none
         match sender {
             Output.Player(slot) => set.project(self.connections[slot]!.value!, self.plugin_commands, vanilla: source.permission_player != none),
-            Output.Console | Output.Rcon => set.project_console(self.plugin_commands),
+            Output.Console | Output.Rcon | Output.Agent(_, _) => set.project_console(self.plugin_commands),
             _ => if let plugins = self.plugin_commands {
                 set.original = some(set.tree.nodes.copy())
                 plugins.hide(mut set.tree)
@@ -134925,7 +135025,7 @@ impl Network {
                 }
                 let may_run = is_check or match source.output {
                     Output.Console => true,
-                    Output.Rcon => self.hot.rcon_into,
+                    Output.Rcon | Output.Agent(_, _) => self.hot.rcon_into,
                     _ => true,
                 }
                 if directory and source.level < OWNERS {
@@ -134964,7 +135064,7 @@ impl Network {
                 }
                 let may_run = is_check or match source.output {
                     Output.Console => true,
-                    Output.Rcon => self.hot.rcon_into,
+                    Output.Rcon | Output.Agent(_, _) => self.hot.rcon_into,
                     _ => true,
                 }
                 if not may_run {
@@ -136763,6 +136863,9 @@ impl Network {
         if let Output.Rcon = source.output {
             return Component.literal("Rcon")
         }
+        if let Output.Agent(_, name) = source.output {
+            return Component.literal("Agent {self.agent_names[name]}")
+        }
         return Component.literal("Server")
     }
 
@@ -136802,6 +136905,7 @@ impl Network {
         match source.output {
             Output.Console => self.tell_server(message, true, replay_check: replay_check),
             Output.Rcon => self.rcon_hears(message),
+            Output.Agent(n, _) => self.agent_hears(n, message),
             Output.Player(slot) => self.tell_slot(slot, message, replay_check: replay_check),
             Output.Trace => self.trace_message(message),
             Output.Block(d, x, y, z) => self.block_output(d, x, y, z, message),
@@ -137689,7 +137793,7 @@ impl Network {
             if recording {
                 fail Failure.alone(Component.translatable("commands.perf.alreadyRunning", []))
             }
-            self.perf = some(PerfRun { source: source })
+            self.perf = some(PerfRun { source: told_later(source) })
             self.success(source, Component.translatable("commands.perf.started", []), false)
             return 0
         }
@@ -138602,7 +138706,7 @@ impl Network {
             self.diag_profile_owned = true
             due += DIAG_SECONDS * 1000000000
         }
-        self.diag = some(DiagAsk { source: source, owner: self.source_owner(source), full: full, due: due })
+        self.diag = some(DiagAsk { source: told_later(source), owner: self.source_owner(source), full: full, due: due })
         let secs: u64? = if self.diag_profile_owned { some(DIAG_SECONDS) } else { none }
         self.success(source, Component.literal(cmd_diag_started(loc, secs)).colored(String("green")), false, replay_check: false)
         return 1
@@ -138830,7 +138934,7 @@ impl Network {
                 _ = self.profiler.sample_cpu()
                 _ = self.profiler.start(self.now, self.clock.unix_ms, self.ticks, opts)
                 self.plugins_at_profile_start()
-                self.profile_source = some((source, self.source_owner(source)))
+                self.profile_source = some((told_later(source), self.source_owner(source)))
                 self.disown_profile()
                 let note = cmd_profile_started(loc, opts.limit_ns / 1000000000, self.profile_will_upload(opts.local_only), opts.share)
                 self.success(source, Component.literal(note).colored(String("green")), false)
@@ -138928,7 +139032,7 @@ impl Network {
                     thresh_ms = parsed
                 }
                 self.profiler.monitor_threshold_ns = some(thresh_ms * 1000000)
-                self.monitor_source = some((source, self.source_owner(source)))
+                self.monitor_source = some((told_later(source), self.source_owner(source)))
                 self.success(source, Component.literal(cmd_profile_monitor_enabled(loc, thresh_ms)).colored(String("green")), false)
                 return 1
             },
@@ -138956,7 +139060,7 @@ impl Network {
         if will_upload {
             let fallback = saved ?? String("debug/profiling/")
             let owner = self.source_owner(source)
-            self.profile_uploads.push((source, owner, start_upload(self.profiler.upload_url.copy(), res.json.copy(), res.share), fallback))
+            self.profile_uploads.push((told_later(source), owner, start_upload(self.profiler.upload_url.copy(), res.json.copy(), res.share), fallback))
         }
     }
 
@@ -139190,7 +139294,13 @@ impl Network {
             let what = if f.by_name { "name" } else { "id" }
             match f.found {
                 some(p) => self.report_profile(f.source, "commands.fetchprofile.{what}.success", f.shown, profile_tag(p)),
-                none => self.source_failure(f.source, Component.translatable("commands.fetchprofile.{what}.failure", [f.shown.copy()])),
+                none => {
+                    let why = Component.translatable("commands.fetchprofile.{what}.failure", [f.shown.copy()])
+                    if let Output.Agent(_, _) = f.source.output {
+                        self.agent_late(f.source, none)
+                        self.command_failed(f.source, Failure.alone(why))
+                    } else { self.source_failure(f.source, why) }
+                },
             }
         }
         self.fetches = kept
@@ -139477,6 +139587,8 @@ impl Network {
                             self.trace_error(limit)
                             if not forked {
                                 self.command_failed(original, limit)
+                            } else {
+                                self.fork_failed(original, limit)
                             }
                             return
                         }
@@ -139492,6 +139604,7 @@ impl Network {
                             self.command_failed(s, f)
                             return
                         }
+                        self.fork_failed(s, f)
                     },
                 }
             }
@@ -139542,7 +139655,9 @@ impl Network {
         let called = self.library_called(id.copy(), tag)
         if called.is_empty() {
             if not tag {
-                self.trace_error(Failure.alone(Component.translatable("arguments.function.unknown", [Component.literal(id.to_string())])))
+                let unknown = Failure.alone(Component.translatable("arguments.function.unknown", [Component.literal(id.to_string())]))
+                self.trace_error(unknown)
+                self.fork_failed(original, unknown)
             }
             return
         }
@@ -139551,7 +139666,9 @@ impl Network {
             if self.functions[f].is_macro() {
                 let shown = Component.literal(self.functions[f].id.to_string())
                 let reason = Component.translatable("commands.function.error.missing_arguments", [shown.copy()])
-                self.trace_error(Failure.alone(Component.translatable("commands.execute.function.instantiationFailure", [shown, reason])))
+                let failed = Failure.alone(Component.translatable("commands.execute.function.instantiationFailure", [shown, reason]))
+                self.trace_error(failed)
+                self.fork_failed(original, failed)
                 break
             }
             made.push(f)
@@ -139614,12 +139731,15 @@ impl Network {
                 }
             },
         }
+        // Before the callback, which can throw.
+        if failure == none { self.agent_counts(s, true, some(result)) }
         try self.callback(s.callback, failure == none, result)
         let forked = modifiers & FORKED != 0
         let at_depth = self.queue_depth
         if let f = failure {
             if forked {
                 if self.tracer != none { self.trace_return(at_depth, plan_ref.value.input.copy(), 0) }
+                self.fork_failed(s, f)
             } else {
                 self.trace_error(f)
                 self.command_failed(s, f)
@@ -139640,7 +139760,7 @@ impl Network {
         match run.value {
             Parsed.Function(id, tag, args) => {
                 match self.queue_functions(s, id, tag, args, modifiers, frame) {
-                    ok => {},
+                    ok => self.agent_counts(s, true, none),
                     err(f) => {
                         if f.thrown {
                             fail f
@@ -139648,6 +139768,8 @@ impl Network {
                         self.trace_error(f)
                         if modifiers & FORKED == 0 {
                             self.command_failed(s, f)
+                        } else {
+                            self.fork_failed(s, f)
                         }
                         try self.callback(s.callback, false, 0)
                     },
@@ -139655,11 +139777,13 @@ impl Network {
             },
             Parsed.Debug(DebugAction.Function(id, tag)) => {
                 match self.trace_functions(s, id, tag, modifiers, frame) {
-                    ok => {},
+                    ok => self.agent_counts(s, true, none),
                     err(f) => {
                         self.trace_error(f)
                         if modifiers & FORKED == 0 {
                             self.command_failed(s, f)
+                        } else {
+                            self.fork_failed(s, f)
                         }
                         try self.callback(s.callback, false, 0)
                     },
@@ -139667,6 +139791,7 @@ impl Network {
             },
             Parsed.Return(value) => {
                 let returned = value ?? 0
+                self.agent_counts(s, value != none, value)
                 try self.callback(s.callback, value != none, returned)
                 let back = self.frames[frame].back
                 try self.callback(back, value != none, returned)
@@ -139855,6 +139980,7 @@ impl Network {
                     waiting.push(first)
                 },
                 Callback.Signal(s, id, back) => {
+                    self.agent_late(s, some(result))
                     self.success(s, Component.translatable_args(String("commands.function.result"), [Argument.Text(Component.literal(id.to_string())), Argument.Number(Tag.Int(result))]), true)
                     waiting.push(back)
                 },
@@ -146511,6 +146637,7 @@ impl Network {
     fn refresh_level_border(mut self, d: usize) {
         if d < self.levels.len() {
             let b = self.world.dims[d].border
+            self.levels[d].before_ticker_border_change()
             self.levels[d].place.border_min_x = b.min_x()
             self.levels[d].place.border_min_z = b.min_z()
             self.levels[d].place.border_max_x = b.max_x()
@@ -151201,15 +151328,20 @@ impl Network {
             }
             let source = a.source
             match self.located(mut a, got) {
-                ok(distance) => {
-                    if distance == none {
-                        match self.search_locating(a) {
-                            ok(_) => {},
-                            err(f) => self.command_failed(source, f),
-                        }
+                ok(some(distance)) => self.agent_late(source, some(distance)),
+                ok(none) => {
+                    match self.search_locating(a) {
+                        ok(distance) => self.agent_late(source, some(distance)),
+                        err(f) => {
+                            self.agent_late(source, none)
+                            self.command_failed(source, f)
+                        },
                     }
                 },
-                err(f) => self.command_failed(source, f),
+                err(f) => {
+                    self.agent_late(source, none)
+                    self.command_failed(source, f)
+                },
             }
         }
     }
@@ -155708,6 +155840,7 @@ impl Network {
         match source.output {
             Output.Console => return String("console"),
             Output.Rcon => return String("rcon"),
+            Output.Agent(_, name) => return "agent {self.agent_names[name]}",
             Output.Trace => return String("trace"),
             Output.Block(d, x, y, z) => return "block {d} {x} {y} {z}",
             Output.Cart(d, id) => return "cart {d} {id}",
@@ -156042,7 +156175,7 @@ impl Network {
             return true
         }
         return match source.output {
-            Output.Console | Output.Rcon | Output.Trace => true,
+            Output.Console | Output.Rcon | Output.Agent(_, _) | Output.Trace => true,
             Output.Player(_) | Output.Block(_, _, _, _) | Output.Cart(_, _) => self.world.game_rules.flag("send_command_feedback"),
         }
     }
@@ -156058,6 +156191,7 @@ impl Network {
         match source.output {
             Output.Console => self.tell_server(message.copy(), true, replay_check: replay_check),
             Output.Rcon => self.rcon_hears(message.copy()),
+            Output.Agent(n, _) => self.agent_hears(n, message.copy()),
             Output.Player(slot) => {
                 if feedback {
                     self.tell_slot(slot, message.copy(), replay_check: replay_check)
@@ -156091,6 +156225,7 @@ impl Network {
         match source.output {
             Output.Console => self.tell_server(caller_msg, true),
             Output.Rcon => self.rcon_hears(caller_msg),
+            Output.Agent(n, _) => self.agent_hears(n, caller_msg),
             Output.Player(slot) => {
                 if feedback {
                     self.tell_slot(slot, caller_msg)
@@ -156117,6 +156252,7 @@ impl Network {
         let by = self.source_name(source)
         var from: usize? = none
         var console = false
+        var told = false
         match source.output {
             Output.Player(slot) => from = some(slot),
             Output.Console => {
@@ -156130,6 +156266,7 @@ impl Network {
                     return
                 }
             },
+            Output.Agent(_, _) => told = true,
             Output.Trace => return,
             Output.Block(_, _, _, _) => {
                 if not self.held_tracks(source.output) or not self.world.game_rules.flag("command_block_output") {
@@ -156142,7 +156279,7 @@ impl Network {
                 }
             },
         }
-        let feedback = self.world.game_rules.flag("send_command_feedback")
+        let feedback = told or self.world.game_rules.flag("send_command_feedback")
         if feedback {
             if let held = self.held_admin.take() {
                 var server_line = Component.translatable("chat.type.admin", [by.copy(), Component.literal(notice.render(self.locale))]).colored("gray")
@@ -156166,7 +156303,7 @@ impl Network {
                 self.tell_slot(slot, line)
             }
         }
-        if not console and self.world.game_rules.flag("log_admin_commands") {
+        if not console and (told or self.world.game_rules.flag("log_admin_commands")) {
             var server_line = Component.translatable("chat.type.admin", [by, Component.literal(notice.render(self.locale))]).colored("gray")
             server_line.style.italic = some(true)
             self.tell_server(server_line, true)
@@ -156183,6 +156320,7 @@ impl Network {
         let by = self.source_name(source)
         var from: usize? = none
         var console = false
+        var told = false
         match source.output {
             Output.Player(slot) => from = some(slot),
             Output.Console => {
@@ -156196,6 +156334,8 @@ impl Network {
                     return
                 }
             },
+            // What an agent changes is always told, whatever the game rules, which it can change.
+            Output.Agent(_, _) => told = true,
             Output.Trace => return,
             Output.Block(_, _, _, _) => {
                 if not self.held_tracks(source.output) or not self.world.game_rules.flag("command_block_output") {
@@ -156210,7 +156350,7 @@ impl Network {
         }
         var line = Component.translatable("chat.type.admin", [by, message]).colored("gray")
         line.style.italic = some(true)
-        let feedback = self.world.game_rules.flag("send_command_feedback")
+        let feedback = told or self.world.game_rules.flag("send_command_feedback")
         if feedback {
             if let held = self.held_admin.take() {
                 var more = held
@@ -156230,7 +156370,7 @@ impl Network {
                 self.tell_slot(slot, line.copy(), replay_check: replay_check)
             }
         }
-        if not console and self.world.game_rules.flag("log_admin_commands") {
+        if not console and (told or self.world.game_rules.flag("log_admin_commands")) {
             self.tell_server(line, true, replay_check: replay_check)
         }
     }
@@ -156265,6 +156405,7 @@ impl Network {
                     self.rcon_hears(c)
                 }
             },
+            Output.Agent(n, _) => self.agent_failed(n, f, where_),
             Output.Player(slot) => {
                 var con = self.take_conn(slot) else return
                 self.failure(mut con, f.message.copy())
@@ -156303,6 +156444,7 @@ impl Network {
         match source.output {
             Output.Console => self.tell_server(message, true, replay_check: replay_check),
             Output.Rcon => self.rcon_hears(message),
+            Output.Agent(n, _) => self.agent_hears(n, message),
             Output.Trace => self.trace_message(message),
             Output.Block(_, _, _, _) => self.held_output(source.output, red(message)),
             Output.Cart(_, _) => self.held_output(source.output, red(message)),
@@ -182099,6 +182241,14 @@ fn red(message: own Component) -> Component {
     return c
 }
 
+// `source` for what comes of its command only after it's answered: an agent has had its answer by
+// then, so the console hears it, whose log the agent can search (CAL-3707).
+fn told_later(source: Source) -> Source {
+    var later = source
+    if let Output.Agent(_, _) = source.output { later.output = Output.Console }
+    return later
+}
+
 // leaves a source whose output `alwaysAccepts` (CAL-363).
 fn hears_all(o: Output) -> bool {
     return match o {
@@ -182781,9 +182931,176 @@ impl Network {
         }
         let began = unsafe { Instant.now() }
         while let job = self.agent_jobs.pop_first() {
+            // Its worlds are saved and closed, so a change made now would be lost.
+            if self.halted {
+                if let call = job.agent { self.tell_agents(ToManagement.Answered(call.number, AgentAnswer.Failed(String("The server is stopping, so nothing was done")))) }
+                continue
+            }
             self.rpc_job(job)
-            if unsafe { Instant.now() }.nanos_since(began) >= AGENTS_NS { break }
+            // The loop doesn't come back here once it has stopped, so the rest hear of it now.
+            if not self.halted and unsafe { Instant.now() }.nanos_since(began) >= AGENTS_NS { break }
         }
+        self.answer_agents()
+    }
+
+    // Runs `line` for the agent `name` as its call `number`, recorded, between ticks as RCON's commands
+    // run (CAL-3707). What it comes to is in `agent_runs`, where it's kept for a call that has one.
+    fn agent_command(mut self, number: u64, name: String, line: String) {
+        self.link.agent(number, name, line)
+        var at = self.agent_names.len()
+        for i in 0..self.agent_names.len() {
+            if self.agent_names[i] == name { at = i }
+        }
+        if at == self.agent_names.len() { self.agent_names.push(name.copy()) }
+        let source = self.remote_source(Output.Agent(number, at))
+        self.run_between(source, line)
+    }
+
+    // The message's text kept for the call `number`, where it isn't answered yet.
+    fn agent_hears(mut self, number: u64, message: own Component) {
+        for i in 0..self.agent_runs.len() {
+            if self.agent_runs[i].number != number { continue }
+            if self.agent_runs[i].cut { return }
+            var text = message.get_string(self.lang)
+            let room = AGENT_HEARD_MAX.saturating_sub(self.agent_runs[i].bytes)
+            if text.len() > room {
+                self.agent_runs[i].cut = true
+                var end = room
+                let bytes = text.to_bytes()
+                while end > 0 and bytes[end] & 0xC0 == 0x80 { end -= 1 }
+                // At a space where one's near, as half a password wouldn't be found and hidden.
+                var space = end
+                while space > 0 and end - space < 256 and bytes[space] > 32 { space -= 1 }
+                if bytes[space] <= 32 { end = space }
+                text = text[..end].copy()
+            }
+            self.agent_runs[i].bytes += text.len() + 1
+            self.agent_runs[i].said.push(text)
+        }
+    }
+
+    // A command of the call `number` failed: why, and where in it.
+    fn agent_failed(mut self, number: u64, f: Failure, place: own Component?) {
+        self.agent_hears(number, f.message.copy())
+        if let c = place { self.agent_hears(number, c) }
+        for i in 0..self.agent_runs.len() {
+            if self.agent_runs[i].number == number { self.agent_runs[i].failed += 1 }
+        }
+    }
+
+    // One of the commands `execute as` and its like made of one failed. Vanilla tells no one, but an
+    // agent has to know, or a refusal would look like nothing at all.
+    fn fork_failed(mut self, source: Source, f: Failure) {
+        if source.silent { return }
+        if let Output.Agent(n, _) = source.output { self.agent_failed(n, f, failure_context(f)) }
+    }
+
+    // A command of an agent's, where `source` is one: whether it `succeeded`, and what it gave, none for
+    // a function, whose result comes once it returns one, `agent_late`.
+    fn agent_counts(mut self, source: Source, succeeded: bool, result: i32?) {
+        let Output.Agent(number, _) = source.output else return
+        if source.silent { return }
+        for i in 0..self.agent_runs.len() {
+            if self.agent_runs[i].number != number { continue }
+            if not succeeded or self.agent_runs[i].refused {
+                self.agent_runs[i].refused = false
+                self.agent_runs[i].failed += 1
+                continue
+            }
+            self.agent_runs[i].ran += 1
+            if result != none { self.agent_runs[i].result = result }
+        }
+    }
+
+    // What a command that was counted as succeeded came to later: its result, or none where it failed,
+    // which the caller counts.
+    fn agent_late(mut self, source: Source, result: i32?) {
+        let Output.Agent(number, _) = source.output else return
+        if source.silent { return }
+        for i in 0..self.agent_runs.len() {
+            if self.agent_runs[i].number != number { continue }
+            if result == none { self.agent_runs[i].ran -= 1 }
+            if result != none or self.agent_runs[i].ran == 0 { self.agent_runs[i].result = result }
+        }
+    }
+
+    // One of the tools of the level `full`, `server.agent_control`: its answer, or none where
+    // `answer_agents` gives it later.
+    fn agent_controls(mut self, call: AgentCall) -> AgentAnswer? {
+        return match read_control(call) {
+            ok(Control.Command(line)) => {
+                self.agent_runs.push(AgentRun { number: call.number })
+                self.agent_command(call.number, call.agent, line)
+                none
+            },
+            ok(Control.Setting(name, value)) => {
+                // Client 0 is no management client's number, so the log says it was an agent.
+                let answers = self.rpc_answers(0, 0, runs_of(#"[{"id":0,"method":"minecraft:serversettings/#{name}/set","name":"serversettings/#{name}/set","params":[#{value}]}]"#))
+                var said = String()
+                for a in answers {
+                    if let doc = a { said = rpc_text_of(doc.copy()) }
+                }
+                some(setting_answer(name, said))
+            },
+            ok(Control.Ticks(n, fast)) => {
+                if self.tick_rate.sprinting() or self.tick_rate.stepping() { return some(AgentAnswer.Failed(String("The server is already stepping or sprinting. Wait for it, or stop it with the command tick sprint stop or tick step stop"))) }
+                self.agent_runs.push(AgentRun { number: call.number })
+                let from = self.world.game_time
+                if fast { self.agent_command(call.number, call.agent, "tick sprint {n}") } else {
+                    if not self.tick_rate.frozen { self.agent_command(call.number, call.agent, String("tick freeze")) }
+                    self.agent_command(call.number, call.agent, "tick step {n}")
+                }
+                let at = self.agent_runs.len() - 1
+                self.agent_runs[at].ticks = some(AgentWait { wanted: n, from: from, began: unsafe { Instant.now() }, sprint: if fast { some(self.tick_rate.sprint_gen) } else { none } })
+                none
+            },
+            err(why) => some(AgentAnswer.Failed(why)),
+        }
+    }
+
+    // Answers the agents' calls whose commands have said all they will and whose ticks have run.
+    fn answer_agents(mut self) {
+        if self.agent_runs.is_empty() { return }
+        var left = List<AgentRun>()
+        let runs = self.agent_runs.copy()
+        for run in runs {
+            match self.agent_answer(run) {
+                some(answer) => self.tell_agents(ToManagement.Answered(run.number, answer)),
+                none => left.push(run.copy()),
+            }
+        }
+        self.agent_runs = left
+    }
+
+    fn agent_answer(self, run: AgentRun) -> AgentAnswer? {
+        // A search or a player's profile, as `rcon_waiting` waits for RCON's.
+        for a in self.locating {
+            if let Output.Agent(n, _) = a.source.output {
+                if n == run.number { return none }
+            }
+        }
+        for f in self.fetches {
+            if let Output.Agent(n, _) = f.source.output {
+                if n == run.number { return none }
+            }
+        }
+        let t = run.ticks else return some(command_answer(run.ran, run.failed, run.result, run.said, run.cut))
+        // A sprint's end can be seen a tick later.
+        let since = self.world.game_time - t.from
+        let ran = if since > i64(t.wanted) { i64(t.wanted) } else { since }
+        if run.failed == 0 {
+            let going = match t.sprint {
+                some(gen) => self.tick_rate.sprinting() and self.tick_rate.sprint_gen == gen,
+                // Someone may have asked for more ticks since.
+                none => self.tick_rate.stepping() and since < i64(t.wanted),
+            }
+            let threshold = self.pause_when_empty.wrapping_mul(20)
+            if going and threshold > 0 and self.nobody_here() and self.empty_ticks >= threshold {
+                return some(AgentAnswer.Failed("The server is paused, as nobody's on, after {ran} of {t.wanted} ticks. Set pause_when_empty_seconds to 0 with change_setting, and the rest run"))
+            }
+            if going { return none }
+        }
+        return some(ticks_answer(t.wanted, ran, unsafe { Instant.now() }.nanos_since(t.began), self.tick_rate.frozen, run.failed > 0, run.said))
     }
 
     fn tell_agents(mut self, m: own ToManagement) {
@@ -182797,6 +183114,14 @@ impl Network {
     // `/agents`: how many agents there are, or 1 for a change, or why there was none.
     fn agents_command(mut self, source: Source, ask: AgentsAsk) -> i32 ! Failure {
         let loc = self.source_locale(source)
+        // Someone has to type it: not an agent, whose `execute` keeps its source, and not a function or a
+        // command block, as an agent can make those run it. Some functions have the console's level.
+        // Nor a plugin, as one may run in the console what an agent gives its command.
+        let typed = not source.silent and not self.plugin_types and match source.output {
+            Output.Console | Output.Rcon | Output.Player(_) => true,
+            _ => false,
+        }
+        if not typed { fail Failure.alone(Component.literal(cmd_agents_typed(loc))) }
         if self.taped() { fail Failure.alone(Component.literal(cmd_agents_recording(loc))) }
         if let why = self.agents_broken { fail Failure.alone(Component.literal(cmd_agents_disk(loc, why))) }
         let held = self.agents.take() else fail Failure.alone(Component.literal(cmd_agents_off(loc)))
@@ -183015,8 +183340,8 @@ impl Network {
     /// Requests a client sent, run on the server's thread as `MinecraftApi.submit` runs them, in
     /// order, with what each answered sent back; a notification any sent goes after.
     ///
-    /// An agent's tool is answered instead where that's what it is, and isn't recorded, as it only
-    /// reads the server (CAL-3518).
+    /// An agent's tool is answered instead where that's what it is. One that only reads the server isn't
+    /// recorded (CAL-3518), and what changes it is, as a command or a request (CAL-3707).
     pub fn rpc_job(mut self, job: own Job) {
         if let call = job.agent {
             // The agents' side has stopped and logged it as not answered, so it mustn't run after all.
@@ -183024,8 +183349,8 @@ impl Network {
             // `/agents remove` may have run since the call was let in.
             let kept = if let a = self.agents { a.named(call.agent) } else { none }
             let may = if let a = kept { a.level == call.level and a.digest == call.digest } else { false }
-            let answer: AgentAnswer = if may { run_agent_call(mut self, call) } else { AgentAnswer.Failed(String("This agent's key was removed")) }
-            self.tell_agents(ToManagement.Answered(call.number, answer))
+            let answer: AgentAnswer? = if not may { some(AgentAnswer.Failed(String("This agent's key was removed"))) } else if controls(call.tool) { self.agent_controls(call) } else { some(run_agent_call(mut self, call)) }
+            if let a = answer { self.tell_agents(ToManagement.Answered(call.number, a.copy())) }
             return
         }
         let answers = self.rpc_answers(job.conn, job.client, job.runs)
@@ -183209,6 +183534,8 @@ impl Network {
 // How long agents' calls run each time round the server's loop, unless one alone takes longer, and
 // the most of an entity's name that they see.
 const AGENTS_NS: u64 = 2000000
+// The most bytes of what an agent's commands say that it's told.
+const AGENT_HEARD_MAX: usize = 65536
 const AGENT_NAME_MAX: usize = 256
 
 // What AI agents' tools read (CAL-3676).
@@ -183324,7 +183651,7 @@ impl AgentWorld for Network {
 
 impl Admin for Network {
     fn rpc_log(mut self, client: i32, line: String) {
-        self.logs.push(Entry.info("RPC Connection #{client}: {line}"))
+        self.logs.push(Entry.info(if client == 0 { "AI agent: {line}" } else { "RPC Connection #{client}: {line}" }))
     }
 
     fn rpc_ready(self) -> bool {

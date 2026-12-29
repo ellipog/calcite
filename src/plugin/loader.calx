@@ -28,7 +28,7 @@ module plugin.loader
 
 import plugin.filters.{HeldFilter, KindSet, filter_slot, filterable}
 import plugin.host.{MOB_HANDLE_GENERATION}
-import plugin.abi_v1.{EVENT_ITEM_DAMAGE, EVENT_ITEM_MEND, EVENT_PLAYER_ADVANCEMENT_AWARDED, EVENT_PROJECTILE_FIRED, EVENT_PROJECTILE_HIT, EVENT_PROJECTILE_LAUNCH, EVENT_PROJECTILE_PREPARE}
+import plugin.abi_v1.{EVENT_ITEM_DAMAGE, EVENT_ITEM_MEND, EVENT_PLAYER_ADVANCEMENT_AWARDED, EVENT_PROJECTILE_ENTER_LIQUID, EVENT_PROJECTILE_FIRED, EVENT_PROJECTILE_HIT, EVENT_PROJECTILE_LAUNCH, EVENT_PROJECTILE_PREPARE}
 import plugin.legacy_items.{older_event}
 import plugin.registries.{entry_of}
 import chat.component.{Component}
@@ -3604,6 +3604,7 @@ impl Runtime for MailRuntime {
         if entry != Entry.Call { return 0 }
         if kind == CALL_KIND_MESSAGE { self.got.send(subject) }
         if kind == CALL_KIND_TASK { self.got.send(100 + subject) }
+        if kind == CALL_KIND_EVENT and subject == u64(EVENT_VIRTUAL_MENU) { self.got.send(200) }
         return 0
     }
     fn unload(mut self, handle: u64) {}
@@ -3643,6 +3644,29 @@ fn only_inventory_listeners_need_to_opt_in() {
     host.plugins[0].enabled = false
     assert(host.inventory_events_actor_only(EVENT_CONTAINER_OPEN), "disabled listeners don't take part")
     host.plugins[0].enabled = true
+}
+
+@test
+fn a_reserved_menu_reports_past_the_players_part() {
+    var rx = Receiver<u64>()
+    var host = mail_host("loot-receipt", rx.sender())
+    host.plugins[0].granted |= 1u64 << CAP_VIRTUAL
+    host.subscribe_at(0, EVENT_VIRTUAL_MENU, 1)
+    host.rebuild_hooks()
+    let epoch = host.plugins[0].reload_epoch
+    let input = frame_event(JavaHashMap<String, Tag>())!
+    // One call takes more than a player's part, a quarter of 10 ms.
+    host.use_set_clock()
+    assert(host.set_call_time("mail", 3000000, 0))
+    host.new_tick()
+    host.client = 7
+    _ = host.dispatch_virtual_menu(0, epoch, input, none, false)
+    assert(all_got(mut rx) == [200u64], "the player has time left")
+    _ = host.dispatch_virtual_menu(0, epoch, input, none, false)
+    assert(all_got(mut rx).is_empty(), "an ordinary menu's report is skipped")
+    _ = host.dispatch_virtual_menu(0, epoch, input, none, true)
+    assert(all_got(mut rx) == [200u64], "the owner missed a committed transfer")
+    assert(host.waiting_clients.contains(7), "the player's later packets wait")
 }
 
 @test
@@ -7810,8 +7834,8 @@ impl PluginHost {
         if self.bindings.event != none or self.bindings.menu_owner != none or self.bindings.service_ctx != 0 or not self.menu_owner_live(owner, epoch) {
             return EventOutcome { skipped: true }
         }
-        // An overdue task may have just opened the menu past the tick cutoff.
-        // Let its owner learn the result on the plugin's own remaining budget.
+        // An overdue open or a committed transfer can finish past the tick
+        // cutoff or the player's part of the budget. Its owner still hears of it.
         var tape = LiveInputs {}
         return self.dispatch(EVENT_VIRTUAL_MENU, SCOPE_REGION, input, none, false, slots, mut tape, none, only: some(owner), reserved_presentation: reserved_presentation)
     }
@@ -7936,8 +7960,9 @@ impl PluginHost {
         return true
     }
 
-    pub fn reserved_view(self, owner: usize, key: i64) -> bool {
+    pub fn reserved_view(self, owner: usize, key: i64, deposits: bool = false) -> bool {
         if not self.plugins[owner].reserves_loot() { return false }
+        if deposits and not self.plugins[owner].manifest.reserved_loot_deposits { return false }
         return self.plugins[owner].manifest.reserved_loot_views.is_empty() or self.plugins[owner].manifest.reserved_loot_views.contains(key)
     }
 
@@ -8026,7 +8051,7 @@ impl PluginHost {
         // away in `server_stopping`, each once in a run, so they have the time a load has (CAL-2839).
         let once = event == EVENT_SERVER_STARTED or event == EVENT_SERVER_STOPPING
         let load_call = once or (if let n = notice { n.loading } else { false })
-        let budget = if load_call { Budget.Load } else if self.client == 0 { Budget.Tick } else if lifecycle { Budget.Packet } else { Budget.Client }
+        let budget = if load_call { Budget.Load } else if self.client == 0 { Budget.Tick } else if lifecycle or reserved_presentation { Budget.Packet } else { Budget.Client }
         let tick_limited = not load_call and not reserved_presentation and event != EVENT_PLAYER_JOIN and event != EVENT_HOT_RESTART_ADOPT
         // These events have a single editable field, the owner's decision.
         // An ordinary inventory, a result and the virtual open reporting it
@@ -8210,8 +8235,8 @@ impl PluginHost {
             return some(kind)
         }
         let fields = compound_of(input)
-        // What's hit is `entity` there, and may be a block.
-        let field = if event == EVENT_PROJECTILE_HIT { "projectile" } else { "entity" }
+        // Projectile filters follow the shot, not its shooter or its target.
+        let field = if event == EVENT_PROJECTILE_HIT or event == EVENT_PROJECTILE_ENTER_LIQUID { "projectile" } else { "entity" }
         let Tag.Long(raw) = fields.find(String(field)) else return none
         let handle = AbiHandle { raw: u64.wrap(raw) }
         if handle.generation() == MOB_HANDLE_GENERATION {

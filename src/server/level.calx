@@ -106,7 +106,7 @@ import world.callbacks.{BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_NEIGHBOR, BLOCK_OPEN
 import plugin.abi_v1.{REGISTRY_BLOCK_ENTITY_TYPE}
 import plugin.mining_views.{CAUSE_BLAST as SHOWN_BLAST, CAUSE_PISTON as SHOWN_PISTON, PresentationCause, PresentationEdits, Presentation, VIEW_CONCEALED, VIEW_FAKE, VIEW_REAL}
 import plugin.registries.{Def as PluginDef, PluginRegistries}
-import world.block_entity_ticks.{PLUGIN_TICKER}
+import world.block_entity_ticks.{DAYLIGHT_TICKER, IDLE_TICKER, PLUGIN_TICKER, SHULKER_TICKER}
 import world.block_entity_updates.{CLIENT_DATA, custom_update_tag}
 import world.level_queue.{LevelQueue, QueueEntry}
 import server.rays.{Reach as RayReach, Terrain as RayTerrain, TerrainView as RayTerrainView}
@@ -131,9 +131,9 @@ import world.warden_tracker.{MOST_WARNINGS}
 import world.flat.{FlatChunk, FlatWorld}
 import world.flowing.{FLUID_VANILLA, FluidRules, VanillaFluidRules, tick_fluid_with}
 import world.brewing.{BrewDecision, BrewOffer, BrewingState, brewing_tick, loaded_ingredient, offer_brew}
-import world.furnace.{campfire_tick, furnace_tick}
+import world.furnace.{keep_furnace_times, tick_and_check_campfire, tick_and_check_furnace}
 import world.hopper.{touch as hopper_changed, reached_may, reached_side, reached_size, reached_slots, set_reached_slot}
-import world.hopper.{Hoppers, cart_pulls, container_size, container_slot, crafter_puts, distribute_to_container, hopper_inside, hopper_tick_eject, hopper_tick_suck, output_of, replace_container_slot, set_container_slot}
+import world.hopper.{Hoppers, cart_pulls, container_size, container_slot, crafter_puts, distribute_to_container, hopper_inside, hopper_slots_full, hopper_tick_eject, hopper_tick_suck, output_of, replace_container_slot, set_container_slot}
 import world.infested.{Infested}
 import world.item_binding.{bound as is_bound}
 import world.inside.{GatewayExit, Gateways, Rain}
@@ -150,7 +150,7 @@ import world.sources.{arrow_press, arrows_press, button_bounds, plate_entered, r
 import world.implicit_components.{data_loads, with_item_components}
 import world.block_entity_updates.{block_entity_class, block_entity_ids, block_entity_infos, block_entity_map, filter_update_fields, in_spawnable_bounds, is_dummy, ordered_block_entity_map, kept_packed, kind_of, load_static, made_block_entity, place_of, pos_from_tag, put_all_waiting, saved_block_entities, saved_block_entities_in, sends_update_packet, slots_dropped, update_tag, with_hit_direction}
 import world.block_entity_ticks.{HeartState, EMERGENCY, empty_hive, BEEHIVE_TICKER, CATALYST_TICKER, CRAFTER_TICKER, VIBRATION_TICKER, POTENT_SULFUR_TICKER, COOKING_TICKER, COOLING_TICKER, CREAKING_HEART_TICKER, BELL_TICKER, CONDUIT_TICKER, SPAWNER_TICKER, TRIAL_SPAWNER_TICKER, VAULT_TICKER, BREWING_TICKER, FURNACE_TICKER, HOPPER_TICKER, GATEWAY_COOLDOWN, NO_TICKER, PISTON_TICKER, add_occupant, playing_song, song_changed_with_notice, stop_song, stop_song_with_notice, tick_block_entity, ticker_of}
-import world.block_level.{BLOCK_BROKEN, BLOCK_BROKEN_PARTICLES, BeaconPulse, BeaconState, BlockLevel, ConduitState, DispenseSuccess, brush_stage, MovingPiston, Openers, PendingTool, PistonPush, Released, SHULKER_CLOSED, destroy_block, destroy_block_with_notice, legacy_block, prepare_block_destruction, remove_block, update_output_signal, update_output_signal_with_notice}
+import world.block_level.{BLOCK_BROKEN, BLOCK_BROKEN_PARTICLES, BeaconPulse, BeaconState, BlockLevel, ConduitState, DispenseSuccess, brush_stage, MovingPiston, Openers, PendingTool, PistonPush, Released, SHULKER_CLOSED, SHULKER_OPENED, destroy_block, destroy_block_with_notice, legacy_block, prepare_block_destruction, remove_block, update_output_signal, update_output_signal_with_notice}
 import world.digging.{decrease_eggs, interact_ore, java_int, shrunk, wants_mark, with_damage}
 import world.water_blocks.{brittle_step}
 import world.attributes.{broken, stack_modifiers}
@@ -3381,7 +3381,8 @@ fn weather_loan_keeps_the_tick_bits_of_what_is_the_same() {
         assert(left.bit(0, 7, 7, 7) == some(true))
         assert(left.bit(1, 9, 4, 9) == (if wave >= TICK_BITS_WAIT * 3 - 5 { some(true) } else { none }), "wave {wave}: {left.bit(1, 9, 4, 9)}")
     }
-    assert(worker.columns.bits_due.is_empty() and worker.tick_bits_held() == (1, 1024))
+    // Two masks, one word in the first section and five in the second.
+    assert(worker.columns.bits_due.is_empty() and worker.tick_bits_held() == (1, 64))
 
     // One that's no longer lent leaves nothing.
     level.set_section_block(k, 2, 18, 2, grass)
@@ -3701,6 +3702,16 @@ fn within_hopper_bounds(bounds: Aabb?, pos: BlockPos) -> bool {
     return box.intersects(x - 2.0, y - 2.0, z - 2.0, x + 3.0, y + 3.0, z + 3.0)
 }
 
+// Keep a few examples for the current uninterrupted pass. Share only
+// failed recipe checks on plain slots, before consulting the fuel.
+const COLD_EXAMPLES: usize = 4
+struct ColdFurnace {
+    state: u32
+    items: Tag
+    hint: String?
+    book: Shared<Loot>
+}
+
 // A block entity's ticker, `RebindableTickingBlockEntityWrapper`: its place; its number, which
 // `bindings` keeps for the place while it's there, and once it isn't, it's dropped as the
 // tickers come to it (CAL-125); its block entity's type, by its place among the types, which the
@@ -3715,6 +3726,192 @@ struct Ticker {
     // Whether it's warned that its block isn't one its type ticks on, since it last ticked,
     // `loggedInvalidBlockState` (CAL-706).
     logged_invalid: bool = false
+    // The side from which the output sees the sleeping hopper. A locked
+    // hopper has no watches and makes no reads. Its side is zero (down),
+    // as a hopper cannot push up. A negative side means an empty
+    // hopper watching only the input above it.
+    hopper_side: i8 = 0
+}
+
+@test
+fn generated_edits_wake_clogged_hoppers_in_reach() {
+    let table = BlockStates.new([1], [1], 1)
+    var level = Level.new(0, 0)
+    level.opened = true
+    level.set_bounds(0, 64, 0)
+    level.table = some(table.copy())
+    let k = ChunkPos { x: 0, z: 0 }.pack()
+    level.accept(k, Loaded.Saved(saved_with(table, 1, [(0, 0, 0)])))
+    let near = BlockPos { x: 4, y: 1, z: 4 }
+    let far = BlockPos { x: 9, y: 1, z: 4 }
+    level.add_ticker(near, 0, HOPPER_TICKER)
+    level.add_ticker(far, 0, HOPPER_TICKER)
+    level.sleep_hopper(near, 0)
+    level.sleep_hopper(far, 1)
+    level.clogged_hoppers.insert(near.pack())
+    level.clogged_hoppers.insert(far.pack())
+    level.generated_sets([(BlockPos { x: 6, y: 2, z: 4 }, 1u32)])
+    assert(not level.hopper_sleep.contains(near.pack()) and not level.clogged_hoppers.contains(near.pack()))
+    assert(level.hopper_sleep.contains(far.pack()) and level.clogged_hoppers.contains(far.pack()))
+}
+
+@test
+fn hopper_border_checks_only_parked_positions() {
+    var level = Level.new(0, 0)
+    let left = BlockPos { x: -8, y: 1, z: 5 }
+    let right = BlockPos { x: 3, y: 1, z: -2 }
+    level.add_ticker(left, 0, HOPPER_TICKER)
+    level.add_ticker(right, 0, HOPPER_TICKER)
+    level.sleep_hopper(left, 0)
+    level.sleep_hopper_cooldown(right, 1, 8)
+    level.place.border_min_x = -8.0
+    level.place.border_max_x = 3.5
+    level.place.border_min_z = -2.0
+    level.place.border_max_z = 6.0
+    assert(level.sleeping_hoppers_in_border())
+    level.place.border_max_z = 5.0
+    assert(not level.sleeping_hoppers_in_border())
+    level.clear_hopper_sleep()
+    level.sleep_hopper_cooldown(right, 1, 8)
+    assert(level.sleeping_hoppers_in_border())
+    level.place.border_max_x = 3.0
+    assert(not level.sleeping_hoppers_in_border())
+}
+
+@test
+fn old_replay_counts_parked_cooldowns_across_the_border() {
+    var level = Level.new(0, 0)
+    level.replay_old_saves = true
+    let pos = BlockPos { x: 5, y: 60, z: 0 }
+    level.add_ticker(pos, 0, HOPPER_TICKER)
+    level.ticking.insert(0)
+    level.be_ticked_time = 4
+    level.game_time = 5
+    level.sleep_hopper_cooldown(pos, 0, 10)
+    level.begin_block_entities(true)
+    level.before_ticker_border_change()
+    level.place.border_max_x = 5.0
+    assert(level.block_entity_int(5, 60, 0, "TransferCooldown") == some(6))
+    level.ticking_entities = false
+    level.be_ticked_time = 5
+    level.game_time = 6
+    level.begin_block_entities(true)
+    assert(level.block_entity_int(5, 60, 0, "TransferCooldown") == some(5))
+    level.ticking_entities = false
+    level.be_ticked_time = 6
+    level.game_time = 7
+    level.ticking.insert(1)
+    level.begin_block_entities(true)
+    assert(level.hopper_cool_until.is_empty())
+}
+
+@test
+fn old_replay_uses_the_last_recorded_hopper_turn() {
+    for old in [false, true] {
+        var level = Level.new(0, 0)
+        level.replay_old_saves = old
+        let pos = BlockPos { x: 5, y: 60, z: 0 }
+        level.add_ticker(pos, 0, HOPPER_TICKER)
+        level.game_time = 5
+        level.begin_block_entities(true)
+        level.current_ticker_pos = 1
+        level.sleep_hopper_cooldown(pos, 0, 10)
+        var turns = Hoppers()
+        turns.ticked.insert(pos.pack(), 4)
+        level.restore_hopper_turn(pos.pack(), mut turns)
+        let expected: i64 = if old { 4 } else { 5 }
+        assert(turns.ticked.get(pos.pack()) == some(expected))
+    }
+}
+
+@test
+fn cancelled_hopper_cooldowns_stay_bounded() {
+    var level = Level.new(0, 0)
+    let hopper = BlockPos { x: 2, y: 1, z: 3 }
+    let key = hopper.pack()
+    level.tickers.push(Ticker { pos: hopper, packed: key, chunk_k: hopper.chunk().pack(), id: 1, kind: HOPPER_TICKER, first: false })
+    for _ in 0..256 {
+        // Editing the tag cancels the last timer before the next pass.
+        level.note_pos_mutated(key)
+        assert(level.hopper_cool_until.is_empty())
+        level.game_time += 1
+        level.begin_block_entities(true)
+        let wake = level.game_time + 7
+        level.sleep_hopper_cooldown(hopper, 0, wake)
+        level.ticking_entities = false
+        level.be_ticked_time = level.game_time
+    }
+    var count = 0usize
+    for bucket in level.hopper_cool_buckets { count += bucket.len() }
+    assert(count <= 16 and level.hopper_cool_until.len() == 1)
+    level.game_time += 7
+    level.wake_due_hopper_cooldowns()
+    assert(level.hopper_cool_until.is_empty())
+}
+
+@test
+fn unloaded_hoppers_forget_their_last_turn() {
+    var level = Level.new(0, 0)
+    let gone = BlockPos { x: 2, y: 8, z: 3 }
+    let stay = BlockPos { x: 18, y: 8, z: 3 }
+    var turns = Hoppers()
+    for pos in [gone, stay] {
+        let idx = level.tickers.len()
+        level.add_ticker(pos, 0, HOPPER_TICKER)
+        level.tickers[idx].first = false
+        level.sleep_hopper(pos, idx)
+        turns.ticked.insert(pos.pack(), 4)
+    }
+    level.be_ticked_time = 6
+    level.hoppers = some(turns)
+    level.drop_tickers(gone.chunk().pack())
+    let kept = level.hoppers ?? Hoppers()
+    assert(kept.ticked.get(gone.pack()) == none)
+    assert(kept.ticked.get(stay.pack()) == some(4))
+    assert(kept.ticked.len() == level.hopper_pos_set.len())
+    assert(level.hopper_sleep.len() == 1 and level.hopper_sleep.contains(stay.pack()))
+}
+
+@test
+fn waking_hoppers_drop_their_other_watch() {
+    var level = Level.new(0, 0)
+    let center = BlockPos { x: 0, y: 8, z: 0 }
+    for d in 0..6 {
+        let h = BlockPos { x: step_x(d), y: 8 + step_y(d), z: step_z(d) }
+        let side = if d == 0 { 1 } else { d }
+        let other = if d == 0 { BlockPos { x: 0, y: 6, z: 0 } } else { BlockPos { x: h.x, y: h.y + 1, z: h.z } }
+        let i = level.tickers.len()
+        level.tickers.push(Ticker { pos: h, packed: h.pack(), chunk_k: h.chunk().pack(), id: 1, kind: HOPPER_TICKER, first: false, hopper_side: i8.wrap(side) })
+        level.sleep_hopper(h, i)
+        level.watch_hopper(center.pack(), d, d <= 1)
+        level.watch_hopper(other.pack(), if d == 0 { 1 } else { 0 }, d <= 1)
+    }
+    assert(level.hopper_deps.len() == 7)
+    level.wake_hopper_dependents(center.pack(), heat_only: true)
+    assert(level.hopper_deps.len() == 3 and level.hopper_deps.get(center.pack()) == some(0xc3u8))
+    for x in 5..261 {
+        let h = BlockPos { x: x, y: 8, z: 0 }
+        let i = level.tickers.len()
+        level.tickers.push(Ticker { pos: h, packed: h.pack(), chunk_k: h.chunk().pack(), id: 1, kind: HOPPER_TICKER, first: false, hopper_side: 4 })
+        level.sleep_hopper(h, i)
+        level.watch_hopper(BlockPos { x: x, y: 9, z: 0 }.pack(), 0)
+        level.watch_hopper(BlockPos { x: x + 1, y: 8, z: 0 }.pack(), 4)
+        level.wake_hopper(h.pack())
+        assert(level.hopper_deps.len() == 3)
+    }
+    // A second sleep need not have checked its input. The heat-only
+    // update must wake that side and leave its checked neighbor asleep.
+    let below = BlockPos { x: 0, y: 7, z: 0 }
+    level.wake_hopper(below.pack())
+    assert(level.hopper_deps.get(center.pack()) == some(0x82u8))
+    level.sleep_hopper(below, 0)
+    level.watch_hopper(center.pack(), 0)
+    level.watch_hopper(BlockPos { x: 0, y: 6, z: 0 }.pack(), 1)
+    level.wake_hopper_dependents(center.pack(), heat_only: true)
+    assert(level.hopper_sleep.len() == 1 and not level.hopper_sleep.contains(below.pack()))
+    assert(level.hopper_deps.len() == 2 and level.hopper_deps.get(center.pack()) == some(0x82u8))
+    level.wake_hopper_dependents(center.pack())
+    assert(level.hopper_deps.is_empty() and level.hopper_sleep.is_empty())
 }
 
 // Rebinding changes the dispatch kind, replacing a block also changes its ID.
@@ -3742,6 +3939,7 @@ struct HopperBatch {
     chunks: List<i64> = List<i64>()
     neighbors: List<i64> = List<i64>()
     roles: OpenHashMap<BlockPos, i32> = OpenHashMap<BlockPos, i32>()
+    empty_inputs: OpenHashSet<BlockPos> = OpenHashSet<BlockPos>()
     cooldown: i32 = 0
     moved: i32 = 0
     left: i32 = 0
@@ -4655,6 +4853,10 @@ pub struct Level {
     next_save: OpenHashMap<i64, i64> = OpenHashMap<i64, i64>()
     // Whether the chunks unsaved without a change in play are to be saved soon too (CAL-261).
     eager_all: bool = false
+    // Only for a recording made before the eager deadlines and flat light
+    // marks followed ChunkMap. These recordings also left out reads by
+    // sleeping hoppers. Both changes affect which requests a light step covers.
+    replay_old_saves: bool = false
     // Each held chunk's inhabited time, where it isn't 0: as it was saved, and a tick more each
     // tick mobs may spawn in it, `incrementInhabitedTime` (CAL-145).
     inhabited: OpenHashMap<i64, i64> = OpenHashMap<i64, i64>()
@@ -5048,12 +5250,15 @@ pub struct Level {
     /// What hoppers reach of its entities as its block entities tick, its server's to give it and
     /// take back (CAL-277).
     pub hopper_world: HopperWorld? = none
+    skipped_cooling_hoppers: bool = false
     pub place_refreshes: u64 = 0
     pub yield_place_refreshes: u64 = 0
     pub hopper_world_rebuilds: u64 = 0
     pub nested_map_structure_read_flushes: u64 = 0
     pub yield_structure_read_flushes: u64 = 0
     last_hopper_end: usize = 0
+    // First hopper position and end of the last live hopper in registration order.
+    hopper_span: (usize, usize)? = none
     batch_ticked: i64? = none
     pub climate: Shared<Temperatures>? = none
     /// What broken blocks drop with (CAL-153): the world's loot, as the network gives it with the
@@ -5256,7 +5461,7 @@ pub struct Level {
     /// The bells shaking or resonating as the block entities' tick begins, whose ticks the server
     /// runs with its entities in their places among the others, `resume_block_entities`, as do
     /// those rung since (CAL-394, CAL-1157).
-    pub ringing_bells: OpenHashSet<i64> = OpenHashSet<i64>()
+    ringing_bells: OpenHashSet<i64> = OpenHashSet<i64>()
     // The spawners whose block entities ticked, in their order, for the server to tick with the
     // level's entities, `BaseSpawner.serverTick` (CAL-408).
     spawners_ticked: List<(i32, i32, i32)> = List<(i32, i32, i32)>()
@@ -5416,6 +5621,12 @@ pub struct Level {
     // mutated (`own_block_entity`, `put_block_entity_tag`, `add_ticker`, `remove_block_entity`,
     // `drop_tickers`, or `set_block_limited`).
     idle_tickers: OpenHashSet<i64> = OpenHashSet<i64>()
+    // These cold furnaces also depend on recipes and the item registry.
+    blocked_furnaces: OpenHashSet<i64> = OpenHashSet<i64>()
+    blocked_book: Shared<Loot>? = none
+    // Daylight detectors still need their next game-time sample even
+    // where no block state or block entity data has changed since.
+    idle_daylight: OpenHashSet<i64> = OpenHashSet<i64>()
     // Trial spawners and vaults, by packed position, whose last tick changed nothing and whose
     // next ones can't before a game time, `rest_ticker` (CAL-2772). Woken as `idle_tickers` are.
     resting: OpenHashMap<i64, RestingTicker> = OpenHashMap<i64, RestingTicker>()
@@ -5424,15 +5635,31 @@ pub struct Level {
     /// Whether the server has something of its own to do where the block entities' tick next
     /// stops for it, whichever block entity that is, so none rests till then (CAL-2772).
     pub stop_owed: bool = false
-    hopper_sleep: OpenHashSet<i64> = OpenHashSet<i64>()
-    hopper_sleep_idx: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
-    hopper_deps: OpenHashMap<i64, List<i64>> = OpenHashMap<i64, List<i64>>()
+    // Each position has at most six watching neighbors. Waking restores
+    // the original ticker indices before any of those hoppers gets a turn.
+    hopper_sleep: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
+    // Bits 0..5 name the watching sides. Bits 6 and 7 mark sides
+    // 0 and 1 when an empty hopper checked its materialized input.
+    // A furnace's timer writes alone cannot change either inventory.
+    hopper_deps: OpenHashMap<i64, u8> = OpenHashMap<i64, u8>()
+    // A failed pull can leave the source inventory unchanged but its
+    // chunk due for a save. Only these sleepers watch for comparators.
+    clogged_hoppers: OpenHashSet<i64> = OpenHashSet<i64>()
     woken_hopper_times: List<(i64, i64)> = List<(i64, i64)>()
-    hopper_sleep_ticking_len: usize = 0
-    hopper_cool_until: OpenHashMap<i64, i64> = OpenHashMap<i64, i64>()
-    hopper_cool_idx: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
+    // Chunks with a sleeping or cooling hopper. An extra chunk can only
+    // cause an early wake, never a missed one.
+    hopper_sleep_chunks: OpenHashSet<i64> = OpenHashSet<i64>()
+    last_hopper_chunk: i64 = 0
+    // Old recordings invalidated each group by chunk count alone.
+    replay_sleep_ticking_len: usize = 0
+    replay_cool_ticking_len: usize = 0
+    hopper_min_x: i32 = 0
+    hopper_max_x: i32 = 0
+    hopper_min_z: i32 = 0
+    hopper_max_z: i32 = 0
+    // Scheduled wake and position in the registration order. They change together.
+    hopper_cool_until: OpenHashMap<i64, (i64, usize)> = OpenHashMap<i64, (i64, usize)>()
     hopper_cool_buckets: List<List<i64>> = List<List<i64>>()
-    hopper_cool_ticking_len: usize = 0
     // Live in-memory vibration state and 16-slot timing wheel for in-flight vibrations.
     live_vib: OpenHashMap<i64, VibrationLive> = OpenHashMap<i64, VibrationLive>()
     live_vib_chunks: OpenHashMap<i64, List<i64>> = OpenHashMap<i64, List<i64>>()
@@ -5452,7 +5679,11 @@ pub struct Level {
     pub track_sent: bool = true
     active_tickers: List<usize> = List<usize>()
     active_tickers_valid: bool = false
-    active_skips_crafters: bool = false
+    // Only filter a small active list at the end of a pass that put something to sleep.
+    active_tickers_dirty: bool = false
+    grouped_hopper_reads: bool = false
+    // Valid only until the next hopper joins or leaves the sleeping set.
+    sleeping_hopper_reads: FullReads? = none
     idle_excluded: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
     current_ticker_pos: usize = 0
     furnace_cooking_valid: OpenHashMap<i64, i64> = OpenHashMap<i64, i64>()
@@ -7685,23 +7916,42 @@ impl Level {
         self.neighbour_hooks = self.rule_claims.on or self.physics_events
     }
 
+    // Crafters take their ordinary turns while a guard or change log
+    // needs causes. Wake any that slept before it came on. Other idle
+    // tickers have nothing to record until a write or their own wake.
+    fn refresh_causing(mut self) {
+        let was = self.causing
+        self.causing = self.changes.on or self.guards != none
+        if was or not self.causing or self.idle_tickers.is_empty() { return }
+        var crafters = List<i64>()
+        for p in self.idle_tickers {
+            if let binding = self.bindings.get(p) {
+                if binding.ticker == CRAFTER_TICKER { crafters.push(p) }
+            }
+        }
+        for p in crafters { self.wake_idle_ticker(p) }
+    }
+
     /// Puts `guards` in place of the level's own, none for none.
     pub fn set_guards(mut self, guards: own Shared<Guards>?) {
         self.guards = guards
-        self.causing = self.changes.on or self.guards != none
+        self.refresh_causing()
     }
 
     /// Starts or stops keeping what changes, numbered from `from` where it starts.
     pub fn watch_changes(mut self, on: bool, data: bool, items: bool, placed: bool, held: bool, from: i64) {
         self.settle_changes()
         // Hoppers moving items together say nothing of each one.
-        if on and data and not self.changes.data { self.flush_hoppers() }
+        if on and data and not self.changes.data {
+            self.flush_hoppers()
+            self.wake_clogged_hoppers()
+        }
         self.changes.watch(on, from)
         self.changes.items = on and items
         self.changes.placed = on and placed
         self.changes.held = on and held
         self.changes.data = on and data
-        self.causing = self.changes.on or self.guards != none
+        self.refresh_causing()
     }
 
     /// Lays what follows to `cause`. Gives back the one before, for `end_cause`; none where nobody
@@ -9938,7 +10188,8 @@ impl Level {
     /// light's thread with `jobs`, and without them here, a step each time the level settles, as
     /// a test has it, until `replay_light` has the steps the recording's light took instead.
     /// Those that aren't saved are generated as `gen` says, or flat, the ground, if it's `none`.
-    pub fn open(mut self, jobs: own ChunkJobs?, context: own ChunkContext, gen: own GenSetup?) {
+    pub fn open(mut self, jobs: own ChunkJobs?, context: own ChunkContext, gen: own GenSetup?, replay_old_saves: bool = false) {
+        self.replay_old_saves = replay_old_saves
         self.columns.invalidate_rtick()
         self.columns.topo_gen += 1u64
         self.opened = true
@@ -15247,8 +15498,10 @@ impl Level {
     /// block set tells nothing around it (D326), and a chunk that comes to tick waits to be
     /// post-processed until it's given them (D329).
     pub fn set_env(mut self, env: own Env) {
+        self.wake_clogged_hoppers()
         self.weather_config_revision += 1
         self.flush_hoppers()
+        self.wake_blocked_furnaces()
         self.cooking_examples.clear()
         self.columns.occludes_masks.clear()
         self.columns.topo_gen += 1u64
@@ -15302,6 +15555,7 @@ impl Level {
         let held = self.env.take() else return
         self.weather_config_revision += 1
         self.flush_hoppers()
+        self.wake_blocked_furnaces()
         self.cooking_examples.clear()
         self.columns.occludes_masks.clear()
         var env = held.value.copy()
@@ -15318,6 +15572,7 @@ impl Level {
     /// skipped differs, so nothing made of the old facts is let go. Nothing where it hasn't been
     /// given them.
     pub fn rehooked(mut self, facts: Facts) {
+        self.wake_clogged_hoppers()
         let held = self.env.take() else return
         self.weather_config_revision += 1
         var env = held.value.copy()
@@ -17661,10 +17916,19 @@ impl Level {
         self.hopper_world = some(w)
         var live = self.hoppers.take() ?? Hoppers()
         self.restore_hopper_times(mut live)
+        // An item can enter between turns. Neither endpoint necessarily ran
+        // an ordinary tick, and entityInside does not tick the sender.
+        if not self.hopper_sleep.is_empty() or not self.hopper_cool_until.is_empty() {
+            let pos = BlockPos { x: x, y: y, z: z }
+            let (into, _) = output_of(f, state, pos)
+            self.restore_hopper_turn(pos.pack(), mut live)
+            self.restore_hopper_turn(into.pack(), mut live)
+        }
         match hopper_inside(f, mut self, state, x, y, z, at, live) {
             ok => {},
             err(thrown) => self.report(thrown.message),
         }
+        if not self.replay_old_saves { self.drain_woken_hopper_times(mut live) }
         self.hoppers = some(live)
         return self.hopper_world.take()
     }
@@ -17715,7 +17979,7 @@ impl Level {
         }
         let at = k else return (none, false, false)
         self.hopper_world = some(w)
-        let hoppers = self.hoppers.take() ?? Hoppers()
+        var hoppers = self.hoppers.take() ?? Hoppers()
         var found = false
         var took = false
         match cart_pulls(f, mut self, x, y - 1, z, at, hoppers) {
@@ -17729,6 +17993,7 @@ impl Level {
                 self.report(thrown.message)
             },
         }
+        if not self.replay_old_saves { self.drain_woken_hopper_times(mut hoppers) }
         self.hoppers = some(hoppers)
         return (self.hopper_world.take(), found, took)
     }
@@ -17744,6 +18009,8 @@ impl Level {
     /// Drops the cached block/fluid environment when the level is completely empty at idle;
     /// `give_env` restores it before the next chunk ticks.
     pub fn clear_env(mut self) {
+        self.wake_blocked_furnaces()
+        self.last_max_stack_limit = 0
         self.weather_config_revision += 1
         self.env = none
         self.climate = none
@@ -18389,6 +18656,7 @@ impl Level {
     /// Recheck on every resume: another block entity may just have dropped an item.
     pub fn lend_hopper_world(mut self, entities: Entities) {
         self.hopper_world_rebuilds += 1
+        self.skipped_cooling_hoppers = false
         let (possible, bounds) = entities.hopper_bounds(self.hopper_pos_set.len())
         let distant = if let box = bounds {
             if let b = self.columns.hopper_batch {
@@ -18396,12 +18664,7 @@ impl Level {
             } else { false }
         } else { false }
         let world = if possible and not distant {
-            let hpos = self.hopper_positions(bounds)
-            if hpos.is_empty() {
-                HopperWorld()
-            } else {
-                entities.hopper_world_near(hpos)
-            }
+            self.hopper_loan(entities, bounds)
         } else {
             HopperWorld()
         }
@@ -18410,6 +18673,19 @@ impl Level {
             world_mut.index_pulls()
         }
         self.hopper_world = some(world_mut)
+        // A drop or push before a yield can put an entity in reach of a
+        // sleeping hopper whose turn is still ahead of us.
+        if not self.replay_old_saves and self.ticking_entities and self.tickers_run {
+            self.wake_hoppers_near_entities()
+        }
+    }
+
+    /// A data edit at a stop can cancel a cooldown without moving the
+    /// item above it. Rebuild a partial loan once, then keep the full one.
+    pub fn restore_hopper_world(mut self, world: own HopperWorld) -> bool {
+        if self.skipped_cooling_hoppers or self.hopper_world != none { return false }
+        self.hopper_world = some(world)
+        return true
     }
 
     /// Whether the currently lent `hopper_world` (or unpacked cart loot) has changes that must be
@@ -18424,18 +18700,41 @@ impl Level {
         return false
     }
 
+    fn hopper_positions_changed(mut self) {
+        self.hopper_pos_cache_dirty = true
+        self.hopper_span = none
+    }
+
+    // Adding or removing a hopper, promoting pending tickers and compacting
+    // the list all invalidate the span. A frozen tick uses neither endpoint.
+    fn hopper_ends(self) -> (usize, usize) {
+        if let ends = self.hopper_span { return ends }
+        var start = 0usize
+        while start < self.tickers.len() and not self.hopper_pos_set.contains(self.tickers[start].packed) {
+            start += 1
+        }
+        var end = self.tickers.len()
+        while end > start {
+            let t = self.tickers[end - 1]
+            if self.hopper_pos_set.contains(t.packed) and self.ticker_id(t.packed) == t.id {
+                return (start, end)
+            }
+            end -= 1
+        }
+        return (start, 0usize)
+    }
+
     /// Whether any hopper ticker remains to run in the current `resume_block_entities` pass.
     pub fn has_remaining_hoppers(self) -> bool {
         return self.hopper_resume != none or self.ticker_at < self.last_hopper_end
     }
 
-    /// Positions of ticking hopper block entities in this level (including `pending_tickers`
+    /// Loan for ticking hopper block entities in this level (including `pending_tickers`
     /// queued while `ticking_entities` is true that `begin_block_entities` will promote this tick,
     /// CAL-1519), in ticker order for spatially-scoped `Entities.hopper_world_near` queries.
-    fn hopper_positions(mut self, bounds: Aabb?) -> List<BlockPos> {
-        var out = List<BlockPos>()
+    fn hopper_loan(mut self, entities: Entities, bounds: Aabb?) -> HopperWorld {
         if self.hopper_pos_set.is_empty() {
-            return out
+            return HopperWorld()
         }
         if self.hopper_pos_cache_dirty {
             self.hopper_pos_cache.clear()
@@ -18457,24 +18756,35 @@ impl Level {
             }
             self.hopper_pos_cache_dirty = false
         }
+        if self.hopper_pos_cache.is_empty() {
+            return HopperWorld()
+        }
+        // A timer due now still gets to pick up items this turn. Keep all
+        // positions on a resume or a gap in the clock.
+        let skip_cooling = not self.ticking_entities and not self.hopper_cool_until.is_empty() and self.game_time == self.be_ticked_time + 1
+        if bounds == none and not skip_cooling {
+            return entities.hopper_world_near(self.hopper_pos_cache)
+        }
+        var out = List<BlockPos>()
         out.reserve(self.hopper_pos_cache.len())
         for pos in self.hopper_pos_cache {
             if not within_hopper_bounds(bounds, pos) {
                 continue
             }
-            let p = pos.pack()
-            if not self.idle_tickers.is_empty() and self.idle_tickers.contains(p) {
-                continue
-            }
-            if let raw = self.hopper_cool_until.get(p) {
-                let wake = if raw < 0 { -raw } else { raw }
-                if wake > self.game_time {
-                    continue
+            if skip_cooling {
+                if let (wake, _) = self.hopper_cool_until.get(pos.pack()) {
+                    if wake > self.game_time {
+                        self.skipped_cooling_hoppers = true
+                        continue
+                    }
                 }
             }
             out.push(pos)
         }
-        return out
+        if out.is_empty() {
+            return HopperWorld()
+        }
+        return entities.hopper_world_near(out)
     }
 
     /// Ticks the block entities, as `tickBlockEntities` does after the entities (CAL-125): those
@@ -18515,7 +18825,7 @@ impl Level {
                 self.tickers.push(t)
             }
             self.active_tickers_valid = false
-            self.hopper_pos_cache_dirty = true
+            self.hopper_positions_changed()
         }
         if not self.vib_parked.is_empty() {
             var must_flush = not runs or self.profile_be or not self.quarantined.is_empty() or self.be_ticked_time < 0 or self.game_time != self.be_ticked_time + 1 or self.ticking.len() != self.vib_wheel_ticking_len
@@ -18551,74 +18861,71 @@ impl Level {
                 }
             }
         }
-        if not self.hopper_sleep.is_empty() {
-            if self.ticking.len() != self.hopper_sleep_ticking_len {
-                self.clear_hopper_sleep()
-            } else {
-                self.wake_hoppers_near_entities()
-            }
-        }
-        if not self.hopper_cool_until.is_empty() {
-            if not runs or self.game_time != self.be_ticked_time + 1 or self.columns.hopper_batch != none or self.ticking.len() != self.hopper_cool_ticking_len {
-                self.flush_all_hopper_cooldowns()
-            } else {
-                self.wake_due_hopper_cooldowns()
-                if not self.hopper_cool_until.is_empty() {
-                    self.mark_terrain_global()
+        // Materialize before starting the pass, while the previous level
+        // tick still gives the exact cooldown even after a gap in time.
+        if self.replay_old_saves {
+            // The old clock ran past a moving border. A different tick here
+            // also changes when a save asks the light engine for work.
+            if not self.hopper_sleep.is_empty() {
+                if self.ticking.len() != self.replay_sleep_ticking_len {
+                    self.clear_hopper_sleep()
+                } else {
+                    self.wake_hoppers_near_entities()
                 }
+            }
+            if not self.hopper_cool_until.is_empty() and (not runs or self.game_time != self.be_ticked_time + 1 or self.columns.hopper_batch != none or self.ticking.len() != self.replay_cool_ticking_len) {
+                self.flush_all_hopper_cooldowns()
+            }
+        } else if not self.hopper_sleep.is_empty() or not self.hopper_cool_until.is_empty() {
+            // A frozen pass with the same clock gives no hopper a turn. Keep
+            // the last tick and the inventory watches until a change wakes it.
+            // Materialize any pending cooldowns as before.
+            let continuous = if runs {
+                self.game_time == self.be_ticked_time + 1
+            } else {
+                self.be_ticked_time >= 0 and self.game_time == self.be_ticked_time and self.hopper_cool_until.is_empty() and self.columns.hopper_batch == none and not self.profile_be and self.all_tickers_bound()
+            }
+            if not continuous or not self.hopper_chunks_tick() {
+                self.clear_hopper_sleep()
+            } else if self.columns.hopper_batch != none {
+                self.flush_all_hopper_cooldowns()
             }
         }
         self.ticker_at = 0
         self.current_ticker_pos = 0
-        self.removed_tickers.clear()
         self.tickers_run = runs
         self.ticking_entities = true
+        if not self.replay_old_saves and not self.hopper_sleep.is_empty() {
+            self.wake_hoppers_near_entities()
+        }
+        if not self.hopper_cool_until.is_empty() {
+            self.wake_due_hopper_cooldowns()
+            if not self.hopper_cool_until.is_empty() { self.mark_terrain_global() }
+        }
+        self.removed_tickers.clear()
         self.hopper_resume = none
         self.holder_passed = none
         self.last_hopper_end = 0
         if runs and not self.hopper_pos_set.is_empty() {
-            var idx = self.tickers.len()
-            while idx > 0 {
-                idx -= 1
-                let p = self.tickers[idx].pos.pack()
-                if self.hopper_pos_set.contains(p) and self.ticker_id(p) == self.tickers[idx].id {
-                    self.last_hopper_end = idx + 1
-                    break
-                }
-            }
+            let ends = self.hopper_ends()
+            self.hopper_span = some(ends)
+            self.last_hopper_end = ends.1
         }
     }
 
-    fn note_pos_mutated(mut self, p: i64) {
+    fn note_pos_mutated(mut self, p: i64, heat_only: bool = false) {
         // Tag edits, block replacement and chunk unload all pass through here.
         if not self.spawner_ranges.is_empty() {
             _ = self.spawner_ranges.remove(p)
         }
-        self.note_inventory_mutated_keep_cooldown(p)
+        self.note_inventory_mutated_keep_cooldown(p, heat_only)
         if not self.hopper_cool_until.is_empty() {
             self.flush_hopper_cooldown(p)
         }
     }
 
-    fn wake_idle_ticker(mut self, p: i64) {
-        if not self.resting.is_empty() {
-            _ = self.resting.remove(p)
-        }
-        if self.idle_tickers.is_empty() or not self.idle_tickers.contains(p) {
-            return
-        }
-        self.idle_tickers.remove(p)
-        if not self.active_tickers_valid {
-            return
-        }
-        let idx = self.idle_excluded.remove(p) else {
-            self.active_tickers_valid = false
-            return
-        }
-        if self.ticking_entities or self.active_tickers.len() > 1024usize {
-            self.active_tickers_valid = false
-            return
-        }
+    // The next ticker after the server took over, or where to put one that woke up.
+    fn first_active_at(self, idx: usize) -> usize {
         var lo: usize = 0
         var hi = self.active_tickers.len()
         while lo < hi {
@@ -18629,14 +18936,82 @@ impl Level {
                 hi = mid
             }
         }
-        if lo == self.active_tickers.len() or self.active_tickers[lo] != idx {
+        return lo
+    }
+
+    fn active_ticker_slept(mut self) {
+        if self.active_tickers_valid {
+            if self.active_tickers.len() < 256usize or (self.active_tickers.len() <= 1024usize and self.active_tickers.len() * 4 <= self.tickers.len()) {
+                self.active_tickers_dirty = true
+            } else {
+                self.active_tickers_valid = false
+            }
+        }
+    }
+
+    fn sleep_ticker(mut self, p: i64) {
+        self.idle_tickers.insert(p)
+        self.active_ticker_slept()
+    }
+
+    fn wake_idle_ticker(mut self, p: i64) {
+        if not self.resting.is_empty() {
+            _ = self.resting.remove(p)
+        }
+        if self.idle_tickers.is_empty() or not self.idle_tickers.contains(p) {
+            return
+        }
+        self.idle_tickers.remove(p)
+        if not self.blocked_furnaces.is_empty() {
+            self.blocked_furnaces.remove(p)
+            if self.blocked_furnaces.is_empty() { self.blocked_book = none }
+        }
+        if not self.idle_daylight.is_empty() { self.idle_daylight.remove(p) }
+        if not self.active_tickers_valid {
+            return
+        }
+        let at = self.idle_excluded.remove(p)
+        self.wake_active_ticker(at)
+    }
+
+    // A newly active turn can evict the chunk a later sleeper would
+    // read. Restore the first such read before the next active turn.
+    fn expose_hopper_read(mut self, first: usize, at: usize) {
+        if not self.grouped_hopper_reads or self.hopper_sleep.is_empty() { return }
+        let stop = if at < self.active_tickers.len() { self.active_tickers[at] } else { self.tickers.len() }
+        for i in first..stop {
+            if self.tickers[i].hopper_side != 0 and self.hopper_sleep.get(self.tickers[i].packed) == some(i) {
+                self.active_tickers.insert(at, i)
+                return
+            }
+        }
+    }
+
+    // Wake-ups only insert. A ticker whose turn already passed waits for
+    // the next tick, even if a later transfer wakes it in the same pass.
+    fn wake_active_ticker(mut self, at: usize?) {
+        if not self.active_tickers_valid { return }
+        let idx = at else {
+            self.active_tickers_valid = false
+            return
+        }
+        let active = self.active_tickers.len()
+        if active >= 1024usize or (active >= 32usize and active * 4 >= self.tickers.len()) or idx >= self.tickers.len() {
+            self.active_tickers_valid = false
+            return
+        }
+        let lo = if active == 0 or self.active_tickers[active - 1] < idx { active } else { self.first_active_at(idx) }
+        if lo == active {
+            self.active_tickers.push(idx)
+        } else if self.active_tickers[lo] != idx {
             self.active_tickers.insert(lo, idx)
         }
+        self.expose_hopper_read(idx + 1usize, lo + 1usize)
     }
 
     // Like `note_pos_mutated`, but preserves any virtual hopper cooldown on `p` (used when an
     // inventory mutation on a non-empty hopper does not change its `TransferCooldown`).
-    fn note_inventory_mutated_keep_cooldown(mut self, p: i64) {
+    fn note_inventory_mutated_keep_cooldown(mut self, p: i64, heat_only: bool = false) {
         if self.changes.data { self.note_data(p) }
         if not self.packets.is_empty() {
             self.mark_packet_be_dirty(BlockPos.unpack(p).chunk().pack())
@@ -18646,55 +19021,104 @@ impl Level {
             _ = self.furnace_cooking_valid.remove(p)
         }
         if not self.hopper_sleep.is_empty() {
-            self.wake_hopper_dependents(p)
+            self.wake_hopper_dependents(p, heat_only)
         }
     }
 
-    // The level clock advances before block entities tick. An eager save
-    // in between still sees the last cooldown the hopper reached. During
-    // the walk, the cursor tells us whether this hopper has had its turn.
+    // The level clock advances before block entities. Until this hopper's
+    // turn, reads and transfers must still see its previous tick.
     fn hopper_last_tick(self, at: usize?) -> i64 {
         if not self.ticking_entities or not self.tickers_run {
             return if self.be_ticked_time >= 0 { self.be_ticked_time } else { self.game_time }
         }
-        if let i = at {
-            if i < self.current_ticker_pos { return self.game_time }
+        if let idx = at {
+            if idx < self.current_ticker_pos { return self.game_time }
         }
         return self.game_time - 1
     }
 
-    fn hopper_cool_remaining(self, p: i64, raw: i64) -> i32 {
-        let wake = if raw < 0 { -raw } else { raw }
-        return i32.wrap((wake - self.hopper_last_tick(self.hopper_cool_idx.get(p))).max(0))
+    fn hopper_cool_remaining(self, scheduled: (i64, usize)) -> i32 {
+        let (wake, idx) = scheduled
+        return i32.wrap((wake - self.hopper_last_tick(some(idx))).max(0))
+    }
+
+    // Raw NBT can still contain the original custom cooldown. During a
+    // transfer, use the same remaining time a command would read.
+    fn hopper_accepts_cooldown(self, into: BlockPos, target: JavaHashMap<String, Tag>) -> bool {
+        // Earlier recordings tested the stored int before flushing the timer.
+        if self.replay_old_saves {
+            if let Tag.Int(ticks) = target.find("TransferCooldown") { return ticks <= 8 }
+            return true
+        }
+        let stored = if let timer = target.find("TransferCooldown") { timer.number_int() ?? 0 } else { 0 }
+        if stored <= 8 { return true }
+        let scheduled = self.hopper_cool_until.get(into.pack()) else return false
+        return self.hopper_cool_remaining(scheduled) <= 8
+    }
+
+    fn note_hopper_chunk(mut self, pos: BlockPos) {
+        if self.hopper_sleep.is_empty() and self.hopper_cool_until.is_empty() {
+            self.hopper_sleep_chunks.clear()
+            self.hopper_min_x = pos.x
+            self.hopper_max_x = pos.x
+            self.hopper_min_z = pos.z
+            self.hopper_max_z = pos.z
+        } else {
+            self.hopper_min_x = self.hopper_min_x.min(pos.x)
+            self.hopper_max_x = self.hopper_max_x.max(pos.x)
+            self.hopper_min_z = self.hopper_min_z.min(pos.z)
+            self.hopper_max_z = self.hopper_max_z.max(pos.z)
+        }
+        let k = pos.chunk().pack()
+        if k != self.last_hopper_chunk or self.hopper_sleep_chunks.is_empty() {
+            self.hopper_sleep_chunks.insert(k)
+            self.last_hopper_chunk = k
+        }
+    }
+
+    // The border can cut through a chunk without crossing a hopper.
+    // Keeping an old extreme after a wake can only cause an early recheck.
+    fn sleeping_hoppers_in_border(self) -> bool {
+        return self.place.in_border(self.hopper_min_x, self.hopper_min_z) and self.place.in_border(self.hopper_max_x, self.hopper_max_z)
+    }
+
+    // A chunk may leave the ticking set just as another enters it. Test
+    // the same conditions as an ordinary turn once per chunk.
+    fn hopper_chunks_tick(self) -> bool {
+        if not self.quarantined.is_empty() or not self.sleeping_hoppers_in_border() { return false }
+        for k in self.hopper_sleep_chunks {
+            if not self.ticking.contains(k) or not self.dm.in_block_ticking_range(k) or not self.entities_are_in(k) {
+                return false
+            }
+            if not self.full(unpacked(k)) { return false }
+        }
+        return true
     }
 
     fn sleep_hopper_cooldown(mut self, pos: BlockPos, idx: usize, wake: i64) {
-        self.sleep_hopper_cooldown_mode(pos, idx, wake, false)
-    }
-
-    fn sleep_hopper_cooldown_mode(mut self, pos: BlockPos, idx: usize, wake: i64, nbt_zero: bool) {
         let p = pos.pack()
-        if self.hopper_cool_until.is_empty() {
-            self.hopper_cool_ticking_len = self.ticking.len()
-            if self.hopper_cool_buckets.is_empty() {
-                for _ in 0..16 {
-                    self.hopper_cool_buckets.push(List<i64>())
-                }
-            }
+        if self.replay_old_saves and self.hopper_cool_until.is_empty() {
+            self.replay_cool_ticking_len = self.ticking.len()
         }
-        let stored = if nbt_zero and wake > 0 { wake } else { -wake }
-        self.hopper_cool_until.insert(p, stored)
-        self.hopper_cool_idx.insert(p, idx)
+        self.note_hopper_chunk(pos)
+        if self.hopper_cool_buckets.is_empty() {
+            for _ in 0..16 {
+                self.hopper_cool_buckets.push(List<i64>())
+            }
+        } else if self.hopper_cool_until.is_empty() {
+            // Edits can cancel the last timer before every pass. Those
+            // passes never visit a bucket, so discard stale positions here.
+            for b in mut self.hopper_cool_buckets { b.clear() }
+        }
+        self.hopper_cool_until.insert(p, (wake, idx))
         self.hopper_cool_buckets[usize.wrap(wake & 15)].push(p)
-        self.active_tickers_valid = false
+        self.active_ticker_slept()
     }
 
     fn flush_hopper_cooldown(mut self, p: i64) {
-        let raw = self.hopper_cool_until.remove(p) else return
-        let wake = if raw < 0 { -raw } else { raw }
-        let ci = self.hopper_cool_idx.remove(p)
-        self.active_tickers_valid = false
-        let ticked_at = self.hopper_last_tick(ci)
+        let (wake, idx) = self.hopper_cool_until.remove(p) else return
+        self.wake_active_ticker(some(idx))
+        let ticked_at = self.hopper_last_tick(some(idx))
         let rem = wake - ticked_at
         let pos = BlockPos.unpack(p)
         let k = pos.chunk().pack()
@@ -18722,20 +19146,29 @@ impl Level {
         if b >= self.hopper_cool_buckets.len() or self.hopper_cool_buckets[b].is_empty() {
             return
         }
-        let bucket = self.hopper_cool_buckets[b].copy()
-        self.hopper_cool_buckets[b].clear()
-        for p in bucket {
-            if let raw = self.hopper_cool_until.get(p) {
-                let wake = if raw < 0 { -raw } else { raw }
+        let count = self.hopper_cool_buckets[b].len()
+        // A synchronized line is cheaper to scan once than to splice back
+        // into the active list one hopper at a time. The whole bucket may
+        // also be stale after other hoppers reset their neighbors' clocks.
+        let bulk = count * 4 >= self.tickers.len()
+        // Flushing a timer never appends to the cooldown buckets.
+        // Keep later entries in order, behind the cursor in the same list.
+        var kept = 0usize
+        for i in 0..count {
+            let p = self.hopper_cool_buckets[b][i]
+            if let (wake, _) = self.hopper_cool_until.get(p) {
                 if wake <= self.game_time {
-                    // A command can still see the last tick of cooldown until
-                    // this hopper's turn, even if its stored tag held zero.
+                    // Its last decrement is still due. An earlier ticker can
+                    // yield, then a border or chunk change can cancel its turn.
+                    if bulk { self.active_tickers_valid = false }
                     self.flush_hopper_cooldown(p)
-                } else {
-                    self.hopper_cool_buckets[b].push(p)
+                } else if usize.wrap(wake & 15) == b {
+                    self.hopper_cool_buckets[b][kept] = p
+                    kept += 1
                 }
             }
         }
+        self.hopper_cool_buckets[b].truncate(kept)
     }
 
     fn chunk_section_has_comparator(self, cx: i32, cz: i32, y: i32) -> bool {
@@ -18764,13 +19197,13 @@ impl Level {
         for (p, _) in self.hopper_cool_until {
             all.push(p)
         }
+        self.active_tickers_valid = false
         for p in all {
             self.flush_hopper_cooldown(p)
         }
         for b in mut self.hopper_cool_buckets {
             b.clear()
         }
-        self.active_tickers_valid = false
     }
 
     // Has the hoppers of the chunk at `k`, paused now, keep the cooldown they had: one counted virtually
@@ -18824,7 +19257,7 @@ impl Level {
                     if let wake = self.hopper_cool_until.get(hp) {
                         let hpos = BlockPos.unpack(hp)
                         if let Tag.Compound(fields) = mut map.find(hpos) {
-                            fields.insert(String("TransferCooldown"), Tag.Int(self.hopper_cool_remaining(hp, wake)))
+                            fields.insert(String("TransferCooldown"), Tag.Int(self.hopper_cool_remaining(wake)))
                         }
                     }
                 }
@@ -18895,9 +19328,7 @@ impl Level {
             self.vib_wheel_chunks.insert(chunk_k, prev + 1)
         }
         self.vib_wheel_buckets[usize.wrap(wake & 15)].push(p)
-        if not self.active_tickers_valid or self.active_tickers.len() > 1024usize {
-            self.active_tickers_valid = false
-        }
+        self.active_ticker_slept()
     }
 
     fn wake_due_vib_wheel(mut self) {
@@ -18942,27 +19373,7 @@ impl Level {
                 self.vib_wheel_buckets[b].push(p)
             }
         }
-        if not woke_indices.is_empty() {
-            if self.active_tickers_valid and self.active_tickers.len() + woke_indices.len() <= 1024usize {
-                for idx in woke_indices {
-                    var lo: usize = 0
-                    var hi = self.active_tickers.len()
-                    while lo < hi {
-                        let mid = lo + (hi - lo) / 2
-                        if self.active_tickers[mid] < idx {
-                            lo = mid + 1
-                        } else {
-                            hi = mid
-                        }
-                    }
-                    if lo == self.active_tickers.len() or self.active_tickers[lo] != idx {
-                        self.active_tickers.insert(lo, idx)
-                    }
-                }
-            } else {
-                self.active_tickers_valid = false
-            }
-        }
+        for idx in woke_indices { self.wake_active_ticker(some(idx)) }
     }
 
     fn flush_all_vib_wheel(mut self) {
@@ -19316,6 +19727,18 @@ impl Level {
         return false
     }
 
+    // A skipped turn counts towards tickedGameTime before the transfer itself
+    // wakes either endpoint by writing its inventory.
+    fn restore_hopper_turn(self, p: i64, hoppers: mut Hoppers) {
+        // Ordinary transfers used only the turns already in the map.
+        if self.replay_old_saves { return }
+        if let idx = self.hopper_sleep.get(p) {
+            hoppers.ticked.insert(p, self.hopper_last_tick(some(idx)))
+        } else if let (_, idx) = self.hopper_cool_until.get(p) {
+            hoppers.ticked.insert(p, self.hopper_last_tick(some(idx)))
+        }
+    }
+
     fn drain_woken_hopper_times(mut self, hoppers: mut Hoppers) {
         if self.woken_hopper_times.is_empty() {
             return
@@ -19326,33 +19749,89 @@ impl Level {
         self.woken_hopper_times.clear()
     }
 
-    fn sleep_hopper(mut self, pos: BlockPos, idx: usize, deps: List<i64>) {
-        let p = pos.pack()
-        if self.hopper_sleep.is_empty() {
-            self.hopper_sleep_ticking_len = self.ticking.len()
+    // A failed pull restores its stack, but the source still calls
+    // setChanged. Preserve that save in the order of the grouped reads.
+    fn sleeping_hopper_turn(mut self, p: i64, k: i64) {
+        self.touch_full_chunk(k)
+        if not self.clogged_hoppers.is_empty() and self.clogged_hoppers.contains(p) { self.touched_blocks_only(k) }
+    }
+
+    // A wide row can read the same chunks hundreds of times with no
+    // intervening work. FullReads keeps the order of misses for this
+    // sequence, including when the first four cache entries change.
+    fn read_sleeping_hoppers(mut self) {
+        if self.sections == 0 or self.region != none or self.peeking { return }
+        if self.region_reads != none or self.active_tickers.len() <= 64usize or not self.clogged_hoppers.is_empty() {
+            for i in 0..self.active_tickers.len() {
+                let t = self.tickers[self.active_tickers[i]]
+                if t.hopper_side != 0 { self.sleeping_hopper_turn(t.packed, t.chunk_k) }
+            }
+            return
         }
-        self.hopper_sleep.insert(p)
-        self.hopper_sleep_idx.insert(p, idx)
-        for d in deps {
-            if let list = mut self.hopper_deps.find(d) {
-                if not list.contains(p) {
-                    list.push(p)
+        if self.sleeping_hopper_reads == none {
+            var reads = FullReads()
+            for at in self.active_tickers {
+                if self.tickers[at].hopper_side != 0 { reads.push(self.tickers[at].chunk_k) }
+            }
+            self.sleeping_hopper_reads = some(reads)
+        }
+        if let reads = mut self.sleeping_hopper_reads { reads.replay(self.asked_chunks) }
+    }
+
+    fn sleep_hopper(mut self, pos: BlockPos, idx: usize) {
+        if self.replay_old_saves and self.hopper_sleep.is_empty() {
+            self.replay_sleep_ticking_len = self.ticking.len()
+        }
+        self.note_hopper_chunk(pos)
+        self.hopper_sleep.insert(pos.pack(), idx)
+        if self.sleeping_hopper_reads != none { self.sleeping_hopper_reads = none }
+        self.active_ticker_slept()
+    }
+
+    fn watch_hopper(mut self, p: i64, direction: i32, checked: bool = false) {
+        let bit = 1u32 << direction
+        let side = u8.wrap(if checked { bit | (bit << 6) } else { bit })
+        if let watching = mut self.hopper_deps.find(p) {
+            watching |= side
+        } else {
+            self.hopper_deps.insert(p, side)
+        }
+    }
+
+    fn unwatch_hopper(mut self, p: i64, direction: i32) {
+        if let watching = mut self.hopper_deps.find(p) {
+            let bit = 1u32 << direction
+            watching &= ~u8.wrap(bit | (bit << 6))
+            if watching != 0u8 { return }
+        } else {
+            return
+        }
+        _ = self.hopper_deps.remove(p)
+    }
+
+    // Either neighbor, a write to the hopper itself, or a pickup can
+    // wake it. Drop both watches even if only one neighbor changed.
+    fn leave_hopper_sleep(mut self, p: i64) -> usize? {
+        let idx = self.hopper_sleep.remove(p) else return none
+        if not self.clogged_hoppers.is_empty() { self.clogged_hoppers.remove(p) }
+        if self.sleeping_hopper_reads != none { self.sleeping_hopper_reads = none }
+        if not self.hopper_deps.is_empty() {
+            let d = i32(self.tickers[idx].hopper_side)
+            if d != 0 {
+                let h = self.tickers[idx].pos
+                self.unwatch_hopper(BlockPos { x: h.x, y: h.y + 1, z: h.z }.pack(), 0)
+                if d > 0 {
+                    self.unwatch_hopper(BlockPos { x: h.x - step_x(d), y: h.y - step_y(d), z: h.z - step_z(d) }.pack(), d)
                 }
-            } else {
-                self.hopper_deps.insert(d, [p])
             }
         }
-        self.active_tickers_valid = false
+        return some(idx)
     }
 
     fn wake_hopper(mut self, p: i64) {
-        if not self.hopper_sleep.contains(p) {
-            return
-        }
-        self.hopper_sleep.remove(p)
-        let h_idx = self.hopper_sleep_idx.remove(p)
-        self.active_tickers_valid = false
-        let ticked_at = self.hopper_last_tick(h_idx)
+        let idx = self.leave_hopper_sleep(p) else return
+        self.wake_active_ticker(some(idx))
+        let ticked_at = self.hopper_last_tick(some(idx))
         if let h = mut self.hoppers {
             h.ticked.insert(p, ticked_at)
         } else {
@@ -19360,16 +19839,39 @@ impl Level {
         }
     }
 
-    fn wake_hopper_dependents(mut self, p: i64) {
+    fn wake_hopper_dependents(mut self, p: i64, heat_only: bool = false) {
         if self.hopper_sleep.is_empty() {
             return
         }
         self.wake_hopper(p)
-        if let watchers = self.hopper_deps.remove(p) {
-            for h in watchers {
-                self.wake_hopper(h)
-            }
+        let watchers = self.hopper_deps.get(p) else return
+        let sides = u32(watchers) & 63u32
+        let wake = if heat_only { sides & ~(u32(watchers) >> 6) } else { sides }
+        if wake == 0u32 { return }
+        // Leave the checked sides alone. Each hopper we wake drops its
+        // own bit here and at its other neighbor in leave_hopper_sleep.
+        let pos = BlockPos.unpack(p)
+        for d in 0..6 {
+            if (wake & (1u32 << d)) == 0u32 { continue }
+            let h = BlockPos { x: pos.x + step_x(d), y: pos.y + step_y(d), z: pos.z + step_z(d) }
+            self.wake_hopper(h.pack())
         }
+    }
+
+    /// A border command can run between two block entity turns. Materialize the
+    /// remaining cooldowns and travel times at the cursor before the border moves.
+    pub fn before_ticker_border_change(mut self) {
+        if self.replay_old_saves { return }
+        if self.ticking_entities {
+            self.clear_hopper_sleep()
+            self.flush_all_vib_wheel()
+        }
+    }
+
+    fn pause_chunk_timers(mut self, k: i64) {
+        if not self.ticking_entities or self.replay_old_saves { return }
+        if self.hopper_sleep_chunks.contains(k) { self.clear_hopper_sleep() }
+        if self.vib_wheel_chunks.contains(k) { self.flush_all_vib_wheel() }
     }
 
     fn clear_hopper_sleep(mut self) {
@@ -19378,16 +19880,17 @@ impl Level {
             return
         }
         var all = List<i64>()
-        for (p, _) in self.hopper_sleep_idx {
+        for (p, _) in self.hopper_sleep {
             all.push(p)
         }
+        self.active_tickers_valid = false
+        // The tick list may already have been compacted. None of the
+        // old indices are needed to remove individual watches now.
+        self.hopper_deps.clear()
         for p in all {
             self.wake_hopper(p)
         }
         self.hopper_sleep.clear()
-        self.hopper_sleep_idx.clear()
-        self.hopper_deps.clear()
-        self.active_tickers_valid = false
     }
 
     fn wake_hoppers_near_entities(mut self) {
@@ -19480,35 +19983,123 @@ impl Level {
         return w.may_push_into(into)
     }
 
-    fn try_sleep_hopper(mut self, f: Facts, state: u32, pos: BlockPos, idx: usize, locked: bool) {
+    fn wake_clogged_hoppers(mut self) {
+        if self.clogged_hoppers.is_empty() { return }
+        for p in self.clogged_hoppers.copy() { self.wake_hopper(p) }
+    }
+
+    // The source is one block above its hopper. A new comparator can
+    // read it directly or through a conductor. A change to that conductor
+    // only matters one block away.
+    fn wake_pull_neighbors(mut self, f: Facts, x: i32, y: i32, z: i32, old: u32, state: u32) {
+        let comparator = f.signal_kind(f.block(state)) == SIGNAL_COMPARATOR
+        if not comparator and f.redstone_conductor(old) == f.redstone_conductor(state) { return }
+        self.wake_clogged_near(x, y, z, if comparator { 2 } else { 1 })
+    }
+
+    fn wake_clogged_near(mut self, x: i32, y: i32, z: i32, reach: i32) {
+        for i in 0..4 {
+            let d = horizontal(i)
+            for n in 1..=reach {
+                let p = BlockPos { x: x + step_x(d) * n, y: y - 1, z: z + step_z(d) * n }.pack()
+                if self.clogged_hoppers.contains(p) { self.wake_hopper(p) }
+            }
+        }
+    }
+
+    // These sources never remove a stack, even temporarily. Watch for
+    // changes above as usual, including item arrivals and block edits.
+    fn nothing_to_pull(self, f: Facts, above: BlockPos, input: u32, into: BlockPos) -> bool {
+        if self.mining_view or self.terrain != none or self.peeking or f.any_callbacks(BLOCK_CONTAINER) { return false }
+        if input >= STATE_COUNT or f.holds(input) { return false }
+        let k = above.chunk().pack()
+        let output = self.own_state(k, into.x, into.y, into.z) else return false
+        if output >= STATE_COUNT or f.holds(output) { return false }
+        let block = f.block(input)
+        let kind = f.block_entity_kind(block) else return f.class_name(block) != "ComposterBlock"
+        match kind {
+            "minecraft:barrel" | "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:dispenser" | "minecraft:dropper" | "minecraft:furnace" | "minecraft:smoker" | "minecraft:blast_furnace" => {},
+            _ => return false,
+        }
+        let chunk = self.columns.block_entities.find(k) else return false
+        let Tag.Compound(source) = chunk.find(above) else return false
+        if source.contains("LootTable") or not container_id_matches(f, block, source) { return false }
+        let Tag.List(items) = source.find("Items") else return false
+        return items.is_empty()
+    }
+
+    // A plain container just tried and failed to give us an item. Wait
+    // for either inventory or the signal path to change. Leave shelves,
+    // custom behavior and the extra chunk reads at an edge to pull_from.
+    fn quiet_failed_pull(self, f: Facts, pos: BlockPos, above: BlockPos, input: u32, into: BlockPos) -> bool {
+        if self.mining_view or self.terrain != none or self.peeking or f.any_callbacks(BLOCK_CONTAINER) { return false }
+        let lx = pos.x & 15
+        let lz = pos.z & 15
+        if lx < 2 or lx > 13 or lz < 2 or lz > 13 or input >= STATE_COUNT or f.holds(input) { return false }
+        let block = f.block(input)
+        let kind = f.block_entity_kind(block) else return false
+        let count = match kind {
+            "minecraft:barrel" | "minecraft:chest" | "minecraft:trapped_chest" => 27,
+            "minecraft:dispenser" | "minecraft:dropper" => 9,
+            _ => return false,
+        }
+        let k = pos.chunk().pack()
+        let output = self.own_state(k, into.x, into.y, into.z) else return false
+        if output >= STATE_COUNT or f.holds(output) or self.hopper_pull_observed(f, above) { return false }
+        let chunk = self.columns.block_entities.find(k) else return false
+        let Tag.Compound(source) = chunk.find(above) else return false
+        let Tag.List(items) = source.find("Items") else return false
+        if not container_id_matches(f, block, source) or items.is_empty() or not ordered_slot_indices(items, count) { return false }
+        // A stack refused before removal need not dirty the source.
+        let loot = self.loot else return false
+        for item in items {
+            if is_bound(item) or not loot.value.items.fits_in_save(item, CONTAINER_STACK_DEPTH) { return false }
+        }
+        let Tag.Compound(sender) = chunk.find(pos) else return false
+        let Tag.List(slots) = sender.find("Items") else return false
+        return slots.len() == 5 and ordered_slot_indices(slots, 5)
+    }
+
+    // A hopper, unlike a chest, does not notify comparators when it
+    // removes or restores an item for a failed pull. Once the first
+    // attempt has run, wait for a change to either inventory. Leave
+    // normalization and callbacks alone.
+    fn quiet_hopper_source(self, f: Facts, pos: BlockPos, above: BlockPos, input: u32, into: BlockPos) -> bool {
+        if input >= STATE_COUNT or f.any_callbacks(BLOCK_CONTAINER) or f.holds(input) or f.neighbour_kind(f.block(input)) != NEIGH_HOPPER { return false }
+        let chunk = self.columns.block_entities.find(pos.chunk().pack()) else return false
+        let Tag.Compound(holder) = chunk.find(above) else return false
+        if not container_id_matches(f, f.block(input), holder) or holder.contains("LootTable") { return false }
+        let Tag.List(items) = holder.find("Items") else return false
+        if not items.is_empty() and not ordered_slots(items, 5) { return false }
+        let Tag.Compound(filter) = chunk.find(pos) else return false
+        let Tag.List(slots) = filter.find("Items") else return false
+        if slots.len() != 5 { return false }
+        if ordered_slots(slots, 5) { return true }
+        // With no receiver, ejection cannot even temporarily remove a
+        // stack. A named filler in the filter is safe in that case too.
+        let output = self.own_state(pos.chunk().pack(), into.x, into.y, into.z) else return false
+        if output >= STATE_COUNT or f.holds(output) or (output != f.ids.air_state and f.signal_kind(f.block(output)) != SIGNAL_COMPARATOR) { return false }
+        return ordered_slot_indices(slots, 5)
+    }
+
+    fn try_sleep_hopper(mut self, f: Facts, state: u32, pos: BlockPos, idx: usize, locked: bool, quiet_input: bool = false) {
         if self.profile_be or self.columns.hopper_batch != none or self.post_center != none or self.region != none {
             return
         }
-        let chunk_k = pos.chunk().pack()
-        if let chunk = self.columns.block_entities.find(chunk_k) {
-            if let Tag.Compound(fields) = chunk.find(pos) {
-                if fields.contains("LootTable") {
-                    return
-                }
-                if let Tag.Int(ticks) = fields.find("TransferCooldown") {
-                    if ticks != 0 {
-                        return
-                    }
-                } else {
-                    return
-                }
-            } else {
-                return
-            }
-        } else {
+        let (into, side) = output_of(f, state, pos)
+        if not locked and into.chunk() != pos.chunk() {
             return
+        }
+        let chunk_k = pos.chunk().pack()
+        {
+            let chunk = self.columns.block_entities.find(chunk_k) else return
+            let Tag.Compound(fields) = chunk.find(pos) else return
+            let Tag.Int(ticks) = fields.find("TransferCooldown") else return
+            if ticks != 0 or fields.contains("LootTable") { return }
         }
         if locked {
-            self.sleep_hopper(pos, idx, [pos.pack()])
-            return
-        }
-        let (into, _) = output_of(f, state, pos)
-        if into.chunk() != pos.chunk() {
+            self.tickers[idx].hopper_side = 0
+            self.sleep_hopper(pos, idx)
             return
         }
         if self.has_hopper_entities(pos.x, pos.y, pos.z) or self.has_hopper_output_entity(into) {
@@ -19521,7 +20112,36 @@ impl Level {
         if self.is_double_chest_at(f, into.x, into.y, into.z) or self.is_double_chest_at(f, above.x, above.y, above.z) {
             return
         }
-        self.sleep_hopper(pos, idx, [pos.pack(), into.pack(), above.pack()])
+        // A pull into five occupied slots can remove an item and put it
+        // back. The source still notifies comparators, and a shelf vibrates.
+        // A full hopper skips the attempt. Air has no source to notify,
+        // and a plain hopper above can silently put back the same stack.
+        // During old replays keep the original sleep decision. A different
+        // decision can add an input read to a later recorded tick.
+        var clogged = false
+        if not self.replay_old_saves and self.block_entity_list_len(pos.x, pos.y, pos.z, "Items") >= 5 {
+            let input = self.own_state(chunk_k, above.x, above.y, above.z) else return
+            if not quiet_input and input != f.ids.air_state and (state >= STATE_COUNT or not self.quiet_hopper_source(f, pos, above, input, into)) {
+                let loot = self.loot else return
+                if not hopper_slots_full(self.container_items(pos.x, pos.y, pos.z, 5), loot.value) {
+                    if state >= STATE_COUNT { return }
+                    if not self.nothing_to_pull(f, above, input, into) {
+                        if not self.quiet_failed_pull(f, pos, above, input, into) { return }
+                        clogged = true
+                    }
+                }
+            }
+        }
+        // At the very top or bottom, an out-of-world read need not ask
+        // for a chunk. Keep those turns on the ordinary path.
+        if not self.replay_old_saves and (not self.in_height(into.y) or not self.in_height(above.y)) { return }
+        self.tickers[idx].hopper_side = i8.wrap(side)
+        self.sleep_hopper(pos, idx)
+        if clogged { self.clogged_hoppers.insert(pos.pack()) }
+        // The output sees the hopper on its receiving side. The source
+        // sees it below. A change to the hopper itself wakes it first.
+        self.watch_hopper(into.pack(), side)
+        self.watch_hopper(above.pack(), 0)
     }
 
     // Whether a shrieker heard a vibration or an entity's listener heard a game event, for the
@@ -19570,7 +20190,10 @@ impl Level {
     /// or each is ticked in full each tick, only to compare with (CAL-2772).
     pub fn set_quick_tickers(mut self, on: bool) {
         self.quick_tickers = on
-        if not on { self.resting.clear() }
+        if not on {
+            self.resting.clear()
+            self.wake_blocked_furnaces()
+        }
     }
 
     /// How many trial spawners and vaults rest.
@@ -19691,12 +20314,39 @@ impl Level {
         self.clear_hopper_sleep()
         self.last_max_stack_id = String()
         self.last_max_stack_limit = 0
+        self.wake_blocked_furnaces()
         self.cooking_examples.clear()
         self.furnace_cooking_valid.clear()
         self.simple_drop_cache.clear()
         self.simple_drop_ok.clear()
         self.simple_drop_epoch = -1
         self.loot = fresh
+    }
+
+    // Between starting and finishing a craft only this saved integer
+    // changes. The last tick can change the block and notify neighbours.
+    fn count_down_crafter(mut self, k: i64, pos: BlockPos) -> bool {
+        if not self.quick_tickers or self.profile_be or self.changes.data or self.hearing_waits() { return false }
+        if self.columns.hopper_batch != none or self.terrain != none or self.post_center != none or self.region != none or self.peeking { return false }
+        if self.waits(k, pos) or (not self.live_vib.is_empty() and self.live_vib.contains(pos.pack())) { return false }
+        var counted = false
+        if let chunk = mut self.columns.block_entities.find(k) {
+            if let Tag.Compound(tags) = mut chunk.find(pos) {
+                if let Tag.Int(left) = mut tags.find("crafting_ticks_remaining") {
+                    if left > 1 {
+                        left -= 1
+                        counted = true
+                    }
+                }
+            }
+        }
+        if counted {
+            // The chunk already holds this crafter. Keep the same terrain
+            // revision and wake every dependent as an ordinary write does.
+            self.mark_terrain_dirty(k)
+            self.note_pos_mutated(pos.pack())
+        }
+        return counted
     }
 
     // Reuse a successful canBurn only for the same recipe and identical plain
@@ -19728,10 +20378,18 @@ impl Level {
         return some((lit, timer))
     }
 
+    // A sleeping loader can be the next read after an oven advances.
+    // A hit in the same chunk moves no cache entry and adds no ticket.
+    // Check the sleep index too: a woken hopper can still have a side.
+    fn next_hopper_read_hits(self, k: i64, at: usize) -> bool {
+        let t = self.tickers[at]
+        return t.hopper_side != 0 and t.chunk_k == k and self.all_tickers_bound() and not self.hearing_waits() and self.hopper_sleep.get(t.packed) == some(at) and not self.clogged_hoppers.contains(t.packed) and self.read_cache_hit(k, READ_FULL, true)
+    }
+
     fn advance_cooking_fast(mut self, _state: u32, pos: BlockPos) -> bool {
         let p = pos.pack()
-        let cur_epoch = if let loot = self.world_loot() { loot.value.epoch } else { return false }
         let valid_epoch = self.furnace_cooking_valid.get(p) else return false
+        let cur_epoch = if let loot = self.loot { loot.value.epoch } else { return false }
         if valid_epoch != cur_epoch {
             return false
         }
@@ -19739,13 +20397,18 @@ impl Level {
         var ok_fast = false
         if let chunk = mut self.columns.block_entities.find(k) {
             if let Tag.Compound(tags) = mut chunk.find(pos) {
-                let lit = if let Tag.Int(v) = tags.find("lit_time_remaining") { v } else { 0 }
                 let timer = if let Tag.Int(v) = tags.find("cooking_time_spent") { v } else { -1 }
                 let total = if let Tag.Int(v) = tags.find("cooking_total_time") { v } else { 0 }
-                if lit > 1 and timer >= 0 and timer + 1 < total {
-                    if let Tag.Int(lv) = mut tags.find("lit_time_remaining") { lv -= 1 }
-                    if let Tag.Int(tv) = mut tags.find("cooking_time_spent") { tv += 1 }
-                    ok_fast = true
+                if timer >= 0 and timer < total and timer + 1 < total {
+                    if let Tag.Int(lit) = mut tags.find("lit_time_remaining") {
+                        if lit > 1 {
+                            lit -= 1
+                            ok_fast = true
+                        }
+                    }
+                    if ok_fast {
+                        if let Tag.Int(spent) = mut tags.find("cooking_time_spent") { spent += 1 }
+                    }
                 }
             }
         }
@@ -19757,34 +20420,169 @@ impl Level {
         return true
     }
 
-    fn note_furnace_after_tick(mut self, f: Facts, chunk_k: i64, pos: BlockPos) {
-        let p = pos.pack()
-        let state = self.own_state(chunk_k, pos.x, pos.y, pos.z) else return
-        var lit = 0
-        var timer = 0
-        var found = false
-        if let chunk = self.columns.block_entities.find(chunk_k) {
-            if let Tag.Compound(tags) = chunk.find(pos) {
-                lit = if let Tag.Int(v) = tags.find("lit_time_remaining") { v } else { 0 }
-                timer = if let Tag.Int(v) = tags.find("cooking_time_spent") { v } else { 0 }
-                found = true
-            }
+    // After the final ingredient cooks there can be hundreds of ticks of
+    // fuel left. With no input and at least two ticks left there is no
+    // recipe or fuel lookup, no change of block state and no stack edit.
+    fn burning_without_input(self, f: Facts, state: u32, k: i64, pos: BlockPos) -> (i32, i32, i32, f32)? {
+        if not f.state_lit(state) or self.profile_be or self.terrain != none or self.post_center != none or self.region != none or self.peeking or self.hearing_waits() { return none }
+        let chunk = self.columns.block_entities.find(k) else return none
+        let Tag.Compound(fields) = chunk.find(pos) else return none
+        let Tag.Int(lit) = fields.find("lit_time_remaining") else return none
+        if lit <= 1 { return none }
+        let Tag.List(items) = fields.find("Items") else return none
+        for stack in items {
+            let Tag.Compound(tags) = stack else return none
+            let Tag.Byte(slot) = tags.find("Slot") else return none
+            if slot != 1 and slot != 2 { return none }
         }
-        if not found {
-            return
-        }
-        // Fuel keeps burning after the last input. Only advance_cooking can
-        // cache the next tick after checking the current stacks and recipe.
-        if lit == 0 and timer == 0 and not f.state_lit(state) and not self.profile_be {
-            self.idle_tickers.insert(p)
-            self.active_tickers_valid = false
-        }
+        let Tag.Int(duration) = fields.find("lit_total_time") else return none
+        let Tag.Int(total) = fields.find("cooking_total_time") else return none
+        let rate = fields.find("speed_multiplier") else return none
+        let speed = rate.number_float() else return none
+        return some((lit - 1, duration, total, speed))
     }
 
-    fn advance_cooking(mut self, state: u32, pos: BlockPos) -> bool {
-        if self.advance_cooking_fast(state, pos) {
-            return true
+    // All five writes go to the same live compound. No operation between
+    // them can add a new listener or put a neighbour back to sleep. Take
+    // ownership once, including the first mutation's dependent wake-ups.
+    // Keep the five terrain revisions and their weather log entries.
+    fn keep_burning_furnace(mut self, k: i64, pos: BlockPos, lit: i32, duration: i32, total: i32, speed: f32) {
+        if self.changes.data or self.columns.hopper_batch != none {
+            keep_furnace_times(mut self, pos.x, pos.y, pos.z, lit, duration, 0, total, speed)
+            return
         }
+        self.mark_terrain_dirty(k)
+        self.own_block_entity(k, pos, heat_only: true)
+        // The first mark removed the shared copy and dirtied this chunk.
+        // Keep every revision, including a rollover in the weather log.
+        for _ in 1..5 {
+            self.terrain_revision += 1
+            self.mark_weather_chunk(k)
+        }
+        let Tag.Compound(tags) = mut self.columns.block_entities[k][pos] else panic("no furnace")
+        // Both totals were just read here as ints and cannot change.
+        // The speed can still need conversion, including -0.0 to +0.0.
+        if let Tag.Int(timer) = mut tags.find("cooking_time_spent") {
+            timer = 0
+        } else {
+            tags.insert(String("cooking_time_spent"), Tag.Int(0))
+        }
+        tags["lit_time_remaining"] = Tag.Int(lit)
+        tags["speed_multiplier"] = Tag.Float(speed)
+    }
+
+    // Keep the old book alive while comparing the immutable recipe
+    // lists. Direct replacements can reuse an epoch. Empty books
+    // cannot have matched an ingredient in the first place.
+    fn same_cooking_book(self) -> bool {
+        let saved = self.blocked_book else return false
+        return self.cooking_book_is(saved)
+    }
+
+    fn cooking_book_is(self, saved: Shared<Loot>) -> bool {
+        let now = self.loot else return false
+        if saved.value.epoch != now.value.epoch { return false }
+        if saved.value.cooking.is_empty() { return now.value.cooking.is_empty() }
+        return not now.value.cooking.is_empty() and unsafe { saved.value.cooking.as_ptr() == now.value.cooking.as_ptr() }
+    }
+
+    fn wake_blocked_furnaces(mut self) {
+        if self.blocked_furnaces.is_empty() { return }
+        var due = List<i64>()
+        for p in self.blocked_furnaces { due.push(p) }
+        self.blocked_furnaces.clear()
+        self.blocked_book = none
+        for p in due { self.wake_idle_ticker(p) }
+    }
+
+    // The ordinary turn started without a recipe hint. If it found
+    // a recipe, other matching furnaces must remember that same hint.
+    fn cold_example(self, state: u32, k: i64, pos: BlockPos) -> ColdFurnace? {
+        if self.terrain != none or self.columns.hopper_batch != none or not self.blocked_furnaces.contains(pos.pack()) { return none }
+        let chunk = self.columns.block_entities.find(k) else return none
+        let Tag.Compound(tags) = chunk.find(pos) else return none
+        let Tag.List(items) = tags.find("Items") else return none
+        if not ordered_slots(items, 3) { return none }
+        let book = self.blocked_book.copy() else return none
+        return some(ColdFurnace { state: state, items: Tag.List(items.copy()), hint: self.recipe_hint(pos.x, pos.y, pos.z), book: book })
+    }
+
+    fn same_cold_furnace(mut self, state: u32, k: i64, pos: BlockPos, examples: List<ColdFurnace>) -> bool {
+        if examples.is_empty() or not self.quick_tickers or self.profile_be or self.terrain != none or self.columns.hopper_batch != none { return false }
+        let p = pos.pack()
+        if self.recipe_hints.contains(p) or self.blocked_furnaces.is_empty() { return false }
+        var i = 0usize
+        {
+            let chunk = self.columns.block_entities.find(k) else return false
+            let Tag.Compound(tags) = chunk.find(pos) else return false
+            if let lit = tags.find("lit_time_remaining") {
+                if lit.number_int() != some(0) { return false }
+            }
+            if let spent = tags.find("cooking_time_spent") {
+                if spent.number_int() != some(0) { return false }
+            }
+            let items = tags.find("Items") else return false
+            while i < examples.len() {
+                if state == examples[i].state and items == examples[i].items { break }
+                i += 1usize
+            }
+        }
+        if i == examples.len() { return false }
+        if not self.cooking_book_is(examples[i].book) or not self.same_cooking_book() { return false }
+        if let hint = examples[i].hint { self.set_recipe_hint(pos.x, pos.y, pos.z, hint) }
+        self.blocked_furnaces.insert(p)
+        self.sleep_ticker(p)
+        return true
+    }
+
+    fn note_furnace_after_tick(mut self, f: Facts, chunk_k: i64, pos: BlockPos, blocked: bool) {
+        if self.profile_be { return }
+        let state = self.own_state(chunk_k, pos.x, pos.y, pos.z) else return
+        if f.state_lit(state) { return }
+        {
+            let chunk = self.columns.block_entities.find(chunk_k) else return
+            let Tag.Compound(tags) = chunk.find(pos) else return
+            if let lit = tags.find("lit_time_remaining") {
+                if lit.number_int() != some(0) { return }
+            }
+            if let timer = tags.find("cooking_time_spent") {
+                if timer.number_int() != some(0) { return }
+            }
+
+            // Only watch for a recipe change when the ordinary turn
+            // stopped before checking the fuel, with no timer change.
+            if let list = tags.find("Items") {
+                let Tag.List(items) = list else return
+                if items.len() >= 2usize {
+                    var ingredient = false
+                    var fuel = false
+                    for stack in items {
+                        let Tag.Compound(fields) = stack else return
+                        let slot = if let raw = fields.find("Slot") { (raw.number_int() ?? -1) & 255 } else { 0 }
+                        if slot == 0 { ingredient = true }
+                        if slot == 1 { fuel = true }
+                        if ingredient and fuel {
+                            if not blocked { return }
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if blocked {
+            if not self.quick_tickers { return }
+            if self.blocked_furnaces.is_empty() {
+                let book = self.loot.copy() else return
+                self.blocked_book = some(book)
+            } else if not self.same_cooking_book() { return }
+            self.blocked_furnaces.insert(pos.pack())
+        }
+        self.sleep_ticker(pos.pack())
+    }
+
+    // The ticker already tried advance_cooking_fast before entering the
+    // block entity context. Check for a matching recipe example next.
+    fn advance_cooking(mut self, state: u32, pos: BlockPos) -> bool {
         let (lit, timer) = self.cooking_progress(state, pos) else return false
         let k = pos.chunk().pack()
         // Like keep_block_entity_value, timer progress alone does not dirty the chunk
@@ -19793,7 +20591,7 @@ impl Level {
         if self.columns.prepare_block_entities(k) {
             self.mark_terrain_dirty(k)
         }
-        let cur_epoch = if let loot = self.world_loot() { some(loot.value.epoch) } else { none }
+        let cur_epoch = if let loot = self.loot { some(loot.value.epoch) } else { none }
         var updated = false
         if let chunk = mut self.columns.block_entities.find(k) {
             if let Tag.Compound(tags) = mut chunk.find(pos) {
@@ -19858,9 +20656,9 @@ impl Level {
         return true
     }
 
-    // Validate once after an ordinary pass. Require disjoint, same-chunk
-    // endpoints, no suction source and room in both current stacks. The
-    // first and last item and all competing transfers use ordinary ticking.
+    // Check a whole run after an ordinary pass. It can wait for empty
+    // inputs and outputs, or transfer between disjoint pairs.
+    // The first and last item and competing transfers tick individually.
     fn hopper_pass(self, f: Facts) -> HopperBatch? {
         let h = self.hoppers else return none
         let count = self.hopper_pos_set.len()
@@ -19869,15 +20667,15 @@ impl Level {
         }
         // Never move a transfer past another ticker. Only share a clock if
         // all hoppers form a single uninterrupted run in registration order.
-        var start = 0usize
-        while start < self.tickers.len() and not self.hopper_pos_set.contains(self.tickers[start].pos.pack()) {
-            start += 1
-        }
+        let (start, _) = self.hopper_ends()
         let end = start + count
         if end > self.tickers.len() {
             return none
         }
         let first = self.tickers[start].pos
+        // A batch replays its own chunk reads. Keep the previous eligibility
+        // and stored clock for recordings that used that sequence.
+        let old = self.replay_old_saves
         var pass = HopperBatch { start: start, end: end, min_x: first.x, max_x: first.x, min_y: first.y, max_y: first.y, min_z: first.z, max_z: first.z }
         var chunks = OpenHashSet<i64>()
         var neighbors = OpenHashSet<i64>()
@@ -19895,7 +20693,14 @@ impl Level {
             }
             let chunk = self.columns.block_entities.find(k) else return none
             let Tag.Compound(fields) = chunk.find(pos) else return none
-            let Tag.Int(cooldown) = fields.find("TransferCooldown") else return none
+            let Tag.Int(stored) = fields.find("TransferCooldown") else return none
+            // The last item can leave an empty inventory with a live cooldown
+            // even when the saved value still says zero.
+            let cooldown = if old {
+                stored
+            } else if let scheduled = self.hopper_cool_until.get(p) {
+                self.hopper_cool_remaining(scheduled)
+            } else { stored }
             if pass.chunks.is_empty() {
                 pass.cooldown = cooldown
             }
@@ -19904,24 +20709,72 @@ impl Level {
             }
             let Tag.List(items) = fields.find("Items") else return none
             let state = self.own_state(k, pos.x, pos.y, pos.z) else return none
-            if not f.get_bool(state, "enabled") or not self.in_height(pos.y + 1) or self.own_state(k, pos.x, pos.y + 1, pos.z) != some(f.ids.air_state) {
+            if not f.get_bool(state, "enabled") or not self.in_height(pos.y + 1) {
                 return none
+            }
+            let above = BlockPos { x: pos.x, y: pos.y + 1, z: pos.z }
+            let input = self.own_state(k, above.x, above.y, above.z) else return none
+            if input != f.ids.air_state {
+                // A live input with no accessible items makes only reads
+                // of this chunk. own_block_entity ends the pass on a write.
+                if old or cooldown != 0 or input >= STATE_COUNT or f.holds(input) or self.terrain != none or self.peeking { return none }
+                let block = f.block(input)
+                let kind = f.block_entity_kind(block) else return none
+                let furnace = match kind {
+                    "minecraft:barrel" | "minecraft:dropper" | "minecraft:dispenser" => false,
+                    "minecraft:furnace" | "minecraft:smoker" | "minecraft:blast_furnace" => true,
+                    _ => return none,
+                }
+                if not items.is_empty() and (furnace or items.len() < 5) { return none }
+                let Tag.Compound(tags) = chunk.find(above) else return none
+                if not container_id_matches(f, block, tags) or tags.contains("LootTable") { return none }
+                let Tag.List(slots) = tags.find("Items") else return none
+                if not slots.is_empty() and (not furnace or not ingredient_only(slots)) { return none }
+                pass.empty_inputs.insert(above)
             }
             if cooldown == 0 {
                 if not items.is_empty() {
-                    return none
+                    // As in waiting_hopper_turn, the output is read before
+                    // the input. Recheck every adjacent chunk before replay.
+                    if old or self.peeking or self.terrain != none or self.mining_view or not has_hopper_stack(items) { return none }
+                    let (into, _) = output_of(f, state, pos)
+                    let out = into.chunk().pack()
+                    if out == k or not self.is_loaded(into.x, into.y, into.z) { return none }
+                    if f.holds(f.ids.air_state) or self.own_state(out, into.x, into.y, into.z) != some(f.ids.air_state) { return none }
+                    if not neighbors.contains(out) {
+                        neighbors.insert(out)
+                        pass.neighbors.push(out)
+                    }
+                    pass.reads.push(out)
                 }
-                pass.reads.push(k)
+                if items.len() < 5 or not self.all_hopper_slots_full(pos) {
+                    pass.reads.push(k)
+                }
             } else {
+                if not old and f.any_callbacks(BLOCK_CONTAINER) { return none }
                 let (into, _) = output_of(f, state, pos)
                 // Other occupied slots are untouched until the leading stack
                 // empties. A full inventory can skip the suction read.
-                if into.chunk().pack() != k or not self.in_height(into.y) or items.len() >= 5 or pass.roles.contains(into) {
+                if not self.in_height(into.y) or items.len() >= 5 or pass.roles.contains(into) {
                     return none
                 }
-                let target = self.own_state(k, into.x, into.y, into.z) else return none
-                if f.block_entity_kind_is(f.block(target), "minecraft:hopper") {
-                    return none
+                let out = into.chunk().pack()
+                if out != k and (old or self.mining_view or self.peeking or self.terrain != none or not self.is_loaded(into.x, into.y, into.z)) { return none }
+                let target = self.own_state(out, into.x, into.y, into.z) else return none
+                if (not old and f.holds(target)) or f.block_entity_kind_is(f.block(target), "minecraft:hopper") { return none }
+                if out != k {
+                    // Keep a receiver across the border only for a live,
+                    // ordinary barrel. Both chunks must stay ticking, and
+                    // both must be journaled on every successful transfer.
+                    let block = f.block(target)
+                    if not f.block_entity_kind_is(block, "minecraft:barrel") or not self.ticks_block_entity_in(into, out) { return none }
+                    let other = self.columns.block_entities.find(out) else return none
+                    let Tag.Compound(tags) = other.find(into) else return none
+                    if not container_id_matches(f, block, tags) { return none }
+                    if not chunks.contains(out) {
+                        chunks.insert(out)
+                        pass.chunks.push(out)
+                    }
                 }
                 let counts = self.merge_counts(f, pos, into, target) else return none
                 let capacity = (counts.0 - 1).min(counts.2 - counts.1)
@@ -19966,14 +20819,14 @@ impl Level {
             self.mark_terrain_global()
             return true
         }
+        for k in pass.neighbors {
+            if not self.full(unpacked(k)) {
+                return false
+            }
+        }
         if pass.cooldown == 1 {
             if pass.left == 0 or self.loot == none {
                 return false
-            }
-            for k in pass.neighbors {
-                if not self.full(unpacked(k)) {
-                    return false
-                }
             }
             pass.cooldown = 8
             pass.moved += 1
@@ -19992,6 +20845,28 @@ impl Level {
             }
         }
         return true
+    }
+
+    // Keep the opener ID assigned on first use and let the final interpolation tick run.
+    // Once both ends of the lid are at rest, only set_openers can start it moving again.
+    fn lid_at_rest(self, p: i64) -> bool {
+        let o = self.container_openers.get(p) else return false
+        if o.progress.to_bits() != o.progress_old.to_bits() { return false }
+        return (o.status == SHULKER_CLOSED and o.progress.to_bits() == 0u32) or (o.status == SHULKER_OPENED and o.progress == 1.0f32)
+    }
+
+    // Each binding has one ticker, either in this list or pending. A
+    // replacement leaves its old record until the next compaction. Only
+    // skip binding checks when there cannot be any of those stale records.
+    fn all_tickers_bound(self) -> bool {
+        return self.pending_tickers.is_empty() and self.bindings.len() == self.tickers.len()
+    }
+
+    fn any_other_chunk_ticks(self, inactive: i64) -> bool {
+        for (k, _) in self.chunk_tickers {
+            if k != inactive and self.dm.in_block_ticking_range(k) and self.ticking.contains(k) and self.entities_are_in(k) { return true }
+        }
+        return false
     }
 
     fn brew_offer_at(self, pos: BlockPos, first: bool, finishing: bool) -> BrewOffer? {
@@ -20015,7 +20890,7 @@ impl Level {
         let had = self.dropped.len()
         let policy = self.brew_policy_epoch
         match brewing_tick(f, mut self, state, x, y, z, brewed, first, true, some(decision), policy) {
-            ok(after) => self.brewing.insert(p, after),
+            ok((after, _)) => self.brewing.insert(p, after),
             err(thrown) => self.report(thrown.message),
         }
         self.stopped_for_drops = self.dropped.len() > had
@@ -20036,10 +20911,10 @@ impl Level {
         self.changes.cause = ChangeCause { kind: kind, from: some((at.x, at.y, at.z)), about: self.what_at(at.x, at.y, at.z) }
     }
 
-    // Even an idle crafter can be where the server must stop to deliver an event before the
-    // next ticker. Check both when jumping to an active ticker and when walking one at a time.
-    fn can_skip_crafters(self) -> bool {
-        return self.quick_tickers and not self.profile_be and not self.causing and not self.hearing_waits()
+    // Even an idle crafter can be the next stop for a hearing. Check before jumping
+    // over quiet tickers and when walking the list one at a time.
+    fn can_skip_quiet_tickers(self) -> bool {
+        return self.quick_tickers and not self.profile_be and not self.hearing_waits()
     }
 
     fn resume_tickers(mut self, near: FnMut(TickPlace, BlockPos, i32) -> bool) -> (i32, i32, i32)? {
@@ -20060,13 +20935,14 @@ impl Level {
             if self.causing { self.cause_of_ticker(HOPPER_TICKER, BlockPos { x: hx, y: hy, z: hz }) }
             self.ticker_framed = true
             let had = self.dropped.len()
-            let hoppers = self.hoppers.take() ?? Hoppers()
+            var hoppers = self.hoppers.take() ?? Hoppers()
             match hopper_tick_suck(f, mut self, hstate, hx, hy, hz, hejected, hoppers) {
                 ok(_) => {},
                 err(thrown) => self.report(thrown.message),
             }
             // Only for the rest of that one tick, which may not have asked again.
             self.holder_passed = none
+            if not self.replay_old_saves { self.drain_woken_hopper_times(mut hoppers) }
             self.hoppers = some(hoppers)
             if self.dropped.len() > had or self.hearing_waits() {
                 self.stopped_for_drops = self.dropped.len() > had
@@ -20074,12 +20950,30 @@ impl Level {
                 return some((hx, hy, hz))
             }
         }
+        // The environment can be replaced between two turns, including
+        // across a stop for redstone or drops. Preserve the ticker order.
+        if not self.blocked_furnaces.is_empty() {
+            if self.profile_be or not self.same_cooking_book() { self.wake_blocked_furnaces() }
+        }
+        var cold = List<ColdFurnace>()
+        // Check on every resume. Game time can change across a stop,
+        // skip a second or go backwards. Never replay a missed sample.
+        let due_light = runs and not self.idle_daylight.is_empty() and (self.game_time % 20 == 0 or self.profile_be)
+        // Where the detectors alone would fill the active list past its
+        // cutoff, visit them in the original order without removing and
+        // recreating all their watches. A power change still wakes one.
+        let scan_light = due_light and not self.profile_be and self.idle_daylight.len() * 4 >= self.tickers.len()
+        if due_light and not scan_light {
+            var due = List<i64>()
+            for p in self.idle_daylight { due.push(p) }
+            self.idle_daylight.clear()
+            for p in due { self.wake_idle_ticker(p) }
+        }
         // O(active) skip over sleeping/cooling hoppers, parked vibrations, and idle tickers when at least 25% sleep.
         let sleeping_total = self.hopper_sleep.len() + self.idle_tickers.len() + self.hopper_cool_until.len() + self.vib_parked.len()
-        let use_active_skip = runs and self.columns.hopper_batch == none and sleeping_total > 0 and sleeping_total * 4 >= self.tickers.len()
+        var use_active_skip = runs and not scan_light and self.queue.is_empty() and self.columns.hopper_batch == none and sleeping_total > 0 and sleeping_total * 4 >= self.tickers.len()
         if use_active_skip and not self.active_tickers_valid {
             self.active_tickers.clear()
-            self.active_skips_crafters = false
             self.idle_excluded.clear()
             // Only populate `idle_excluded` when active tickers fit within the incremental cap
             // (<= 1024); otherwise `wake_idle_ticker` invalidates anyway.
@@ -20088,41 +20982,69 @@ impl Level {
             let has_hc = not self.hopper_cool_until.is_empty()
             let has_vp = not self.vib_parked.is_empty()
             let has_idle = not self.idle_tickers.is_empty()
+            // Consecutive reads of the same loaded chunk hit without
+            // changing the order of the cache. A real turn ends the run.
+            var last_read: (i64, bool)? = none
+            self.grouped_hopper_reads = false
             for idx in 0..self.tickers.len() {
                 let tp = self.tickers[idx].packed
-                if (not has_hs or not self.hopper_sleep.contains(tp)) and (not has_hc or not self.hopper_cool_until.contains(tp)) and (not has_vp or not self.vib_parked.contains(tp)) {
-                    if has_idle and self.idle_tickers.contains(tp) {
-                        if not self.active_skips_crafters {
-                            if let binding = self.bindings.get(tp) {
-                                self.active_skips_crafters = binding.ticker == CRAFTER_TICKER
-                            }
+                if has_hs and self.hopper_sleep.contains(tp) {
+                    if self.tickers[idx].hopper_side != 0 and self.hopper_sleep.get(tp) == some(idx) {
+                        let read = (self.tickers[idx].chunk_k, self.clogged_hoppers.contains(tp))
+                        if last_read != some(read) {
+                            self.active_tickers.push(idx)
+                            last_read = some(read)
+                        } else {
+                            self.grouped_hopper_reads = true
                         }
+                    }
+                } else if (not has_hc or not self.hopper_cool_until.contains(tp)) and (not has_vp or not self.vib_parked.contains(tp)) {
+                    if has_idle and self.idle_tickers.contains(tp) {
                         if track_idle_excl {
                             self.idle_excluded.insert(tp, idx)
                         }
                     } else {
                         self.active_tickers.push(idx)
+                        last_read = none
                     }
                 }
             }
             self.active_tickers_valid = true
+            self.active_tickers_dirty = false
         }
-        var active_pos: usize = 0
+        // Each yield resumes at ticker_at, an index in tickers, not active_tickers.
+        var active_pos = if use_active_skip and self.active_tickers_valid and i > 0 { self.first_active_at(i) } else { 0usize }
+        if i > 0 and use_active_skip and self.active_tickers_valid {
+            self.expose_hopper_read(i, active_pos)
+        }
+        // With every binding asleep, only the ordered reads remain.
+        // A locked row has none. Let the empty list end the loop below
+        // unless a hearing needs the next individual turn.
+        if i == 0 and use_active_skip and self.hopper_sleep.len() == self.tickers.len() and not self.active_tickers.is_empty() and not self.active_tickers_dirty and self.all_tickers_bound() and not self.hearing_waits() and self.hopper_chunks_tick() {
+            if not self.replay_old_saves { self.read_sleeping_hoppers() }
+            i = self.tickers.len()
+        }
         var last_be_k: i64 = i64.MIN
         var last_tick_k: i64 = i64.MIN
         var last_tick_ok = false
         // Whether a stop is known to be empty, `stop_is_empty`, as nothing's ticked since.
         var stop_empty = false
         while i < self.tickers.len() {
-            if use_active_skip and self.active_tickers_valid and (not self.active_skips_crafters or self.can_skip_crafters()) {
-                while active_pos < self.active_tickers.len() and self.active_tickers[active_pos] < i {
+            if use_active_skip and self.active_tickers_valid and (self.idle_tickers.is_empty() or self.can_skip_quiet_tickers()) {
+                // Inserting before the cursor can put it back on an earlier turn.
+                if active_pos < self.active_tickers.len() and self.active_tickers[active_pos] < i {
+                    active_pos = self.first_active_at(i)
+                }
+                // A hearing may already be waiting when a pass starts, or become pending
+                // during it. In that case even a quiet ticker can be the next yield.
+                let next = if active_pos < self.active_tickers.len() { self.active_tickers[active_pos] } else { self.tickers.len() }
+                if next > i and self.hearing_waits() {
+                    use_active_skip = false
+                } else {
+                    if next == self.tickers.len() { break }
+                    i = next
                     active_pos += 1
                 }
-                if active_pos >= self.active_tickers.len() {
-                    break
-                }
-                i = self.active_tickers[active_pos]
-                active_pos += 1
             }
             let at_batch = if let batch = self.columns.hopper_batch { i == batch.start } else { false }
             if at_batch {
@@ -20156,33 +21078,67 @@ impl Level {
             }
             let chunk_k = t.chunk_k
             if not runs {
+                if self.all_tickers_bound() { break }
                 continue
             }
             if chunk_k != last_tick_k {
                 last_tick_k = chunk_k
                 last_tick_ok = self.dm.in_block_ticking_range(chunk_k) and self.ticking.contains(chunk_k) and self.entities_are_in(chunk_k)
             }
-            if not last_tick_ok or not self.place.in_border(t.pos.x, t.pos.z) or (not self.quarantined.is_empty() and self.quarantined.contains(p)) {
+            if not last_tick_ok {
+                if not use_active_skip and self.columns.hopper_batch == none and self.all_tickers_bound() {
+                    if cur_idx == 0 and self.chunk_tickers.len() < self.tickers.len() and not self.any_other_chunk_ticks(chunk_k) { break }
+                    // Mixed farms can interleave their chunks in registration
+                    // order. Stop at the first different chunk.
+                    while i < self.tickers.len() and self.tickers[i].chunk_k == chunk_k { i += 1 }
+                }
                 continue
             }
-            if not self.idle_tickers.is_empty() and self.idle_tickers.contains(p) and (binding.ticker != CRAFTER_TICKER or self.can_skip_crafters()) {
+            if not self.place.in_border(t.pos.x, t.pos.z) or (not self.quarantined.is_empty() and self.quarantined.contains(p)) {
+                continue
+            }
+            let sample = scan_light and binding.ticker == DAYLIGHT_TICKER
+            if not sample and not self.idle_tickers.is_empty() and self.idle_tickers.contains(p) and self.can_skip_quiet_tickers() {
                 self.tickers[cur_idx].first = false
                 self.tickers[cur_idx].logged_invalid = false
                 continue
             }
             if not self.hopper_sleep.is_empty() and self.hopper_sleep.contains(p) {
-                self.tickers[cur_idx].first = false
-                self.tickers[cur_idx].logged_invalid = false
-                continue
+                if self.hearing_waits() {
+                    // Even an empty hopper can yield between ejecting and
+                    // taking in an item. Run both halves in their usual order.
+                    self.wake_hopper(p)
+                } else {
+                    if t.hopper_side != 0 and not self.replay_old_saves { self.sleeping_hopper_turn(p, chunk_k) }
+                    self.tickers[cur_idx].first = false
+                    self.tickers[cur_idx].logged_invalid = false
+                    continue
+                }
             }
             if not self.hopper_cool_until.is_empty() and self.hopper_cool_until.contains(p) {
                 self.tickers[cur_idx].first = false
                 self.tickers[cur_idx].logged_invalid = false
+                if self.hearing_waits() {
+                    // Count this decrement before the callback reads the
+                    // timer. A cooling hopper has no suction step to resume.
+                    if self.causing { self.cause_of_ticker(HOPPER_TICKER, t.pos) }
+                    self.ticker_at = i
+                    self.current_ticker_pos = i
+                    return some((t.pos.x, t.pos.y, t.pos.z))
+                }
                 continue
             }
             if not self.vib_parked.is_empty() and self.vib_parked.contains(p) {
                 self.tickers[cur_idx].first = false
                 self.tickers[cur_idx].logged_invalid = false
+                if self.hearing_waits() {
+                    // Like the direct sensor turn, count this tick before its
+                    // listener is read and before any later block entity runs.
+                    if self.causing { self.cause_of_ticker(VIBRATION_TICKER, t.pos) }
+                    self.ticker_at = i
+                    self.current_ticker_pos = i
+                    return some((t.pos.x, t.pos.y, t.pos.z))
+                }
                 continue
             }
             if not self.resting.is_empty() and self.is_resting(p, t.id) {
@@ -20231,23 +21187,50 @@ impl Level {
             }
             // Fast path for hopper cooldown countdown (7 of every 8 active ticks): put cooling
             // hoppers into the 16-slot timing wheel so subsequent cooldown ticks are O(0).
-            if ticker == HOPPER_TICKER {
+            if ticker == HOPPER_TICKER and not self.hearing_waits() {
                 let fast_t0 = if self.profile_be { self.be_now() } else { 0 }
                 var cooled = false
+                var empty = false
+                var locked = false
                 var wheel_wake: i64 = 0
                 if let chunk = mut self.columns.block_entities.find(chunk_k) {
                     if let Tag.Compound(fields) = mut chunk.find(t.pos) {
                         if let Tag.Int(ticks) = mut fields.find("TransferCooldown") {
-                            if ticks > 1 {
-                                if ticks <= 16 and self.columns.hopper_batch == none and self.post_center == none and self.region == none {
-                                    wheel_wake = self.game_time + i64(ticks) - 1
-                                    cooled = true
+                            let remaining = after_hopper_decrement(ticks, self.replay_old_saves)
+                            if remaining > 0 {
+                                if remaining < 16 and self.columns.hopper_batch == none and self.post_center == none and self.region == none {
+                                    wheel_wake = self.game_time + i64(remaining)
                                 } else {
-                                    ticks -= 1
-                                    cooled = true
+                                    ticks = remaining
                                 }
+                                cooled = true
+                            } else if not f.state_enabled(state) and not self.profile_be {
+                                locked = true
+                            } else {
+                                empty = (was_first or ticks == 0) and not self.profile_be
                             }
                         }
+                        if empty {
+                            empty = if let Tag.List(items) = fields.find("Items") { items.is_empty() } else { false }
+                            if empty and fields.contains("LootTable") { empty = false }
+                        }
+                    }
+                }
+                // A powered hopper still owns a turn. Keep its clock and
+                // reset the cooldown as usual, without checking either
+                // inventory or opening a block entity context.
+                if locked and self.columns.hopper_batch == none and self.post_center == none and self.region == none and self.terrain == none and not self.peeking and not self.hearing_waits() {
+                    self.record_hopper_turn(f, state, t.pos, reset_timer: true)
+                    self.try_sleep_hopper(f, state, t.pos, cur_idx, true)
+                    continue
+                }
+                // An output across the chunk boundary kept its empty sender
+                // awake under the ordinary sleep checks in older recordings.
+                if empty {
+                    if was_first {
+                        if self.first_empty_hopper_turn(f, state, t.pos, chunk_k) { continue }
+                    } else if not self.replay_old_saves and self.empty_hopper_turn(f, state, t.pos, chunk_k, cur_idx) {
+                        continue
                     }
                 }
                 if cooled {
@@ -20257,6 +21240,10 @@ impl Level {
                         self.mark_terrain_dirty(chunk_k)
                     }
                     if wheel_wake > 0 {
+                        // After loading, all hoppers can start on cooldown.
+                        // Give their wakeups a clock before the first turn
+                        // borrows it and records a newer time.
+                        if not self.replay_old_saves and self.hoppers == none { self.hoppers = some(Hoppers()) }
                         self.sleep_hopper_cooldown(t.pos, cur_idx, wheel_wake)
                     } else if let h = mut self.hoppers {
                         if let bt = self.batch_ticked.take() {
@@ -20276,13 +21263,22 @@ impl Level {
                     continue
                 }
             }
+            if ticker == CRAFTER_TICKER and self.count_down_crafter(chunk_k, t.pos) { continue }
             // Fast path for active furnace cooking (198 of 200 ticks): avoid context frame alloc.
-            if ticker == FURNACE_TICKER {
+            if ticker == FURNACE_TICKER and self.queue.is_empty() {
                 let fast_t0 = if self.profile_be { self.be_now() } else { 0 }
                 if self.advance_cooking_fast(state, t.pos) {
                     if self.profile_be {
                         self.be_done(fast_t0, t.kind, t.pos)
+                    } else if use_active_skip and self.active_tickers_valid and active_pos < self.active_tickers.len() and self.active_tickers[active_pos] == i and self.next_hopper_read_hits(chunk_k, i) {
+                        self.current_ticker_pos = i
+                        i += 1
+                        active_pos += 1
                     }
+                    continue
+                }
+                if let (lit, duration, total, speed) = self.burning_without_input(f, state, chunk_k, t.pos) {
+                    self.keep_burning_furnace(chunk_k, t.pos, lit, duration, total, speed)
                     continue
                 }
             }
@@ -20290,7 +21286,7 @@ impl Level {
             // avoids context frame alloc, redundant block_entities lookups, and NBT cooldown writes.
             if ticker == HOPPER_TICKER and self.columns.hopper_batch == none and self.post_center == none and self.region == none and not self.hearing_waits() {
                 let fast_t0 = if self.profile_be { self.be_now() } else { 0 }
-                if self.fast_hopper_tick(f, state, t.pos, chunk_k, cur_idx) {
+                if self.fast_hopper_tick(f, state, t.pos, chunk_k, cur_idx, may_sleep: true) {
                     if self.profile_be {
                         self.be_done(fast_t0, t.kind, t.pos)
                     }
@@ -20306,10 +21302,7 @@ impl Level {
                 let pushed_before = self.pushes.len()
                 if not self.tick_vibration_inline(f, state, t.pos, p, chunk_k, cur_idx) {
                     if self.ticker_id(p) == t.id {
-                        self.idle_tickers.insert(p)
-                        if not self.active_tickers_valid or self.active_tickers.len() > 1024usize {
-                            self.active_tickers_valid = false
-                        }
+                        self.sleep_ticker(p)
                     }
                 }
                 self.be_done(be_t0, t.kind, t.pos)
@@ -20318,6 +21311,9 @@ impl Level {
                 if dropped or self.hearing_waits() or self.stopped_for_push {
                     self.stopped_for_drops = dropped
                     self.ticker_at = i
+                    // The sensor has already counted its travel tick when the
+                    // hearing reads its listener or interrupts a later turn.
+                    self.current_ticker_pos = i
                     return some((t.pos.x, t.pos.y, t.pos.z))
                 }
                 continue
@@ -20335,8 +21331,7 @@ impl Level {
                 // and yield before `suckInItems` whenever `ejectItems` produced drops, events, or
                 // pending hearings so newly dropped items enter `hopper_world` and events/spawns
                 // precede any sucked-item removal.
-                var hoppers = self.hoppers.take() ?? Hoppers()
-                self.restore_hopper_times(mut hoppers)
+                var hoppers = self.begin_hopper_turn(f, state, t.pos)
                 var ejected: bool? = none
                 var hopper_err = false
                 match hopper_tick_eject(f, mut self, state, t.pos.x, t.pos.y, t.pos.z, mut hoppers) {
@@ -20390,6 +21385,9 @@ impl Level {
                 if self.dropped.len() > had or self.hearing_waits() {
                     self.stopped_for_drops = self.dropped.len() > had
                     self.ticker_at = cur_idx + 1
+                    // A powered hopper can already be asleep again. Waking
+                    // it during the stop must preserve this completed turn.
+                    self.current_ticker_pos = self.ticker_at
                     return some((t.pos.x, t.pos.y, t.pos.z))
                 }
                 continue
@@ -20397,11 +21395,13 @@ impl Level {
             if ticker == FURNACE_TICKER {
                 // `AbstractFurnaceBlockEntity.serverTick` (CAL-336), apart from the other tickers
                 // as it needs the world's loot and recipes.
-                if not self.advance_cooking(state, t.pos) {
+                if not self.advance_cooking(state, t.pos) and not self.same_cold_furnace(state, chunk_k, t.pos, cold) {
+                    let unhinted = cold.len() < COLD_EXAMPLES and self.quick_tickers and not self.profile_be and not f.state_lit(state) and not self.recipe_hints.contains(p)
                     var furnace_ok = true
+                    var blocked = false
                     let lines_before = self.lines.len()
-                    match furnace_tick(f, mut self, state, t.pos.x, t.pos.y, t.pos.z) {
-                        ok => {},
+                    match tick_and_check_furnace(f, mut self, state, t.pos.x, t.pos.y, t.pos.z) {
+                        ok(waiting) => { blocked = waiting },
                         err(thrown) => {
                             furnace_ok = false
                             self.report(thrown.message)
@@ -20410,7 +21410,10 @@ impl Level {
                     if furnace_ok {
                         // A logged tick keeps the full path, repeating the log each tick as in vanilla.
                         if self.lines.len() == lines_before {
-                            self.note_furnace_after_tick(f, chunk_k, t.pos)
+                            self.note_furnace_after_tick(f, chunk_k, t.pos, blocked)
+                            if blocked and unhinted {
+                                if let example = self.cold_example(state, chunk_k, t.pos) { cold.push(example) }
+                            }
                         } else {
                             _ = self.furnace_cooking_valid.remove(p)
                         }
@@ -20429,8 +21432,10 @@ impl Level {
                 let had = self.dropped.len()
                 // `CampfireBlockEntity.cookTick` and `cooldownTick` (CAL-465), apart as they need
                 // the world's recipes.
-                match campfire_tick(f, mut self, state, t.pos.x, t.pos.y, t.pos.z, ticker == COOKING_TICKER) {
-                    ok => {},
+                match tick_and_check_campfire(f, mut self, state, t.pos.x, t.pos.y, t.pos.z, ticker == COOKING_TICKER) {
+                    ok(idle) => {
+                        if idle and self.can_skip_quiet_tickers() { self.sleep_ticker(p) }
+                    },
                     err(thrown) => self.report(thrown.message),
                 }
                 self.be_done(be_t0, t.kind, t.pos)
@@ -20452,6 +21457,7 @@ impl Level {
                     self.ticker_at = i
                     return some((t.pos.x, t.pos.y, t.pos.z))
                 }
+                if self.can_skip_quiet_tickers() { self.sleep_ticker(p) }
                 continue
             }
             // A creaking heart's tick, `CreakingHeartBlockEntity.serverTick` (CAL-412), needs the
@@ -20490,7 +21496,12 @@ impl Level {
                 let watched = self.watch_brews
                 let policy = self.brew_policy_epoch
                 match brewing_tick(f, mut self, state, t.pos.x, t.pos.y, t.pos.z, brewed, t.first, watched, none, policy) {
-                    ok(after) => self.brewing.insert(p, after),
+                    ok((after, idle)) => {
+                        if idle and self.can_skip_quiet_tickers() and self.ticker_id(p) == t.id {
+                            self.sleep_ticker(p)
+                        }
+                        self.brewing.insert(p, after)
+                    },
                     err(thrown) => self.report(thrown.message),
                 }
                 // A newly charged stand has computed the actual cook time,
@@ -20511,18 +21522,23 @@ impl Level {
             }
             let pushed_before = self.pushes.len()
             if ticker != PISTON_TICKER {
+                if self.can_skip_quiet_tickers() and (ticker == IDLE_TICKER or (ticker == DAYLIGHT_TICKER and self.game_time % 20 != 0) or (ticker == SHULKER_TICKER and self.lid_at_rest(p))) {
+                    if ticker == DAYLIGHT_TICKER { self.idle_daylight.insert(p) }
+                    self.sleep_ticker(p)
+                    continue
+                }
                 if ticker == VIBRATION_TICKER and not self.block_entity_vibration_active(t.pos.x, t.pos.y, t.pos.z) {
-                    self.idle_tickers.insert(p)
+                    self.sleep_ticker(p)
                     self.be_done(be_t0, t.kind, t.pos)
                     continue
                 }
                 if ticker == CATALYST_TICKER and self.block_entity_list_len(t.pos.x, t.pos.y, t.pos.z, "cursors") == 0 {
-                    self.idle_tickers.insert(p)
+                    self.sleep_ticker(p)
                     self.be_done(be_t0, t.kind, t.pos)
                     continue
                 }
                 if ticker == BEEHIVE_TICKER and self.block_entity_list_len(t.pos.x, t.pos.y, t.pos.z, "bees") == 0 {
-                    self.idle_tickers.insert(p)
+                    self.sleep_ticker(p)
                     self.be_done(be_t0, t.kind, t.pos)
                     continue
                 }
@@ -20605,16 +21621,29 @@ impl Level {
             self.tickers = kept
             self.removed_tickers.clear()
             self.active_tickers_valid = false
-            self.hopper_pos_cache_dirty = true
+            self.hopper_positions_changed()
             self.clear_hopper_sleep()
-        } else if self.active_tickers_valid and (not self.idle_tickers.is_empty() or not self.vib_parked.is_empty()) and self.active_tickers.len() <= 1024usize {
+        } else if self.active_tickers_valid and self.active_tickers_dirty {
+            self.active_tickers_dirty = false
             var kept_active = List<usize>()
+            var last_read: (i64, bool)? = none
             for idx in self.active_tickers {
                 let tp = self.tickers[idx].packed
                 if self.idle_tickers.contains(tp) {
                     self.idle_excluded.insert(tp, idx)
-                } else if not self.vib_parked.contains(tp) {
+                } else if self.hopper_sleep.contains(tp) {
+                    if self.tickers[idx].hopper_side != 0 and self.hopper_sleep.get(tp) == some(idx) {
+                        let read = (self.tickers[idx].chunk_k, self.clogged_hoppers.contains(tp))
+                        if last_read != some(read) {
+                            kept_active.push(idx)
+                            last_read = some(read)
+                        } else {
+                            self.grouped_hopper_reads = true
+                        }
+                    }
+                } else if not self.vib_parked.contains(tp) and not self.hopper_cool_until.contains(tp) {
                     kept_active.push(idx)
+                    last_read = none
                 }
             }
             self.active_tickers = kept_active
@@ -20787,6 +21816,32 @@ impl Level {
         self.events.push(Heard.Particles(LevelParticles { particle: particle, state: state, x: x, y: y, z: z, count: count, dx: f32.nearest(dx), dy: f32.nearest(dy), dz: f32.nearest(dz), speed: f32.nearest(speed) }))
     }
 
+    // A previous bell at this position may still have a hit in the queue.
+    fn wake_bell(mut self, p: i64) {
+        if self.idle_tickers.is_empty() { return }
+        if let binding = self.bindings.get(p) {
+            if binding.ticker == BELL_TICKER { self.wake_idle_ticker(p) }
+        }
+    }
+
+    /// Apply a hit or removal in order, including while a tick is stopped.
+    pub fn set_bell_ringing(mut self, p: i64, ringing: bool) {
+        if ringing {
+            self.wake_bell(p)
+            self.ringing_bells.insert(p)
+        } else {
+            self.ringing_bells.remove(p)
+        }
+    }
+
+    /// Include a delayed block event that restarted a settled bell.
+    pub fn sync_ringing_bells(mut self, bells: own OpenHashSet<i64>) {
+        if not self.idle_tickers.is_empty() {
+            for p in bells { self.wake_bell(p) }
+        }
+        self.ringing_bells = bells
+    }
+
     pub fn take_bells_hit(mut self) -> List<(i32, i32, i32)> {
         let out = self.bells_hit.copy()
         self.bells_hit.clear()
@@ -20867,6 +21922,7 @@ impl Level {
             self.block_ticks.wake_stalled(k)
             self.fluid_ticks.wake_stalled(k)
         } else {
+            if self.entities_load { self.pause_chunk_timers(k) }
             self.entities_in.remove(k)
         }
     }
@@ -20886,12 +21942,12 @@ impl Level {
         if let old = self.bindings.get(p) {
             if old.ticker == HOPPER_TICKER {
                 self.hopper_pos_set.remove(p)
-                self.hopper_pos_cache_dirty = true
+                self.hopper_positions_changed()
             }
         }
         if ticker == HOPPER_TICKER {
             self.hopper_pos_set.insert(p)
-            self.hopper_pos_cache_dirty = true
+            self.hopper_positions_changed()
         }
         self.bindings.insert(p, TickerBinding { id: id, ticker: ticker })
     }
@@ -20902,7 +21958,7 @@ impl Level {
         _ = self.resting.remove(p)
         if old.ticker == HOPPER_TICKER {
             self.hopper_pos_set.remove(p)
-            self.hopper_pos_cache_dirty = true
+            self.hopper_positions_changed()
         } else if old.ticker == VIBRATION_TICKER and self.vib_parked.contains(p) {
             self.unpark_vib_pos(p, BlockPos.unpack(p).chunk().pack())
         }
@@ -20936,7 +21992,7 @@ impl Level {
         self.next_ticker += 1
         self.bind_ticker(p, id, ticker)
         if ticker == HOPPER_TICKER {
-            self.hopper_pos_cache_dirty = true
+            self.hopper_positions_changed()
         }
         let k = pos.chunk().pack()
         if not self.chunk_tickers.contains(k) {
@@ -21254,6 +22310,15 @@ impl Level {
                 }
             }
         }
+        // Waking a parked hopper restores its last turn. Do that before
+        // collecting the turns that must go away with this chunk.
+        if let places = self.chunk_tickers.remove(k) {
+            for p in places {
+                self.remove_binding(p)
+                self.note_pos_mutated(p)
+            }
+            self.active_tickers_valid = false
+        }
         if let h = self.hoppers {
             if not h.ticked.is_empty() {
                 for (p, _) in h.ticked {
@@ -21265,13 +22330,6 @@ impl Level {
         }
         for p in kept_by {
             self.forget_unsaved(p)
-        }
-        if let places = self.chunk_tickers.remove(k) {
-            for p in places {
-                self.remove_binding(p)
-                self.note_pos_mutated(p)
-            }
-            self.active_tickers_valid = false
         }
     }
 
@@ -22484,7 +23542,12 @@ impl Level {
         var updated = false
         loop {
             var any = self.dm.run_all_updates()
-            _ = self.dm.take_simulation_changed()
+            // A read between block entity turns can move the simulation
+            // boundary without dropping a single loading ticket.
+            if self.dm.take_simulation_changed() and self.ticking_entities and not self.replay_old_saves {
+                self.clear_hopper_sleep()
+                self.flush_all_vib_wheel()
+            }
             if any {
                 updated = true
             }
@@ -23375,7 +24438,7 @@ impl Level {
         }
         if let wake = self.hopper_cool_until.get(pos.pack()) {
             if let Tag.Compound(fields) = mut cur {
-                fields["TransferCooldown"] = Tag.Int(self.hopper_cool_remaining(pos.pack(), wake))
+                fields["TransferCooldown"] = Tag.Int(self.hopper_cool_remaining(wake))
             }
         }
     }
@@ -23400,7 +24463,7 @@ impl Level {
         if not self.hopper_cool_until.is_empty() {
             if let wake = self.hopper_cool_until.get(pos.pack()) {
                 if let Tag.Compound(fields) = mut cur {
-                    fields["TransferCooldown"] = Tag.Int(self.hopper_cool_remaining(pos.pack(), wake))
+                    fields["TransferCooldown"] = Tag.Int(self.hopper_cool_remaining(wake))
                 }
             }
         }
@@ -23462,14 +24525,14 @@ impl Level {
 
     // The chunk at `k`'s map of its block entities made its own for the one at `pos` to change, as
     // `getBlockEntity` finds that one, promoting the one waiting there (CAL-913).
-    fn own_block_entity(mut self, k: i64, pos: BlockPos) {
-        self.note_pos_mutated(pos.pack())
+    fn own_block_entity(mut self, k: i64, pos: BlockPos, heat_only: bool = false) {
+        self.note_pos_mutated(pos.pack(), heat_only)
         self.promote_waiting(k, pos, true)
         self.flush_vibration_at(pos.pack())
         self.columns.invalidate_block_entity_at(k, pos)
         // Timer writes in unrelated block entities cannot affect a transfer.
         let involved = if let batch = self.columns.hopper_batch {
-            self.hopper_pos_set.contains(pos.pack()) or batch.roles.contains(pos)
+            self.hopper_pos_set.contains(pos.pack()) or batch.roles.contains(pos) or batch.empty_inputs.contains(pos)
         } else { false }
         if involved {
             self.flush_hoppers()
@@ -25302,6 +26365,9 @@ impl Level {
     /// `drains`, `drains()` as the recording's level had it, since a replay's generator, here,
     /// never drains (CAL-1321).
     pub fn close_chunks(mut self, drains: bool) {
+        // Closing takes the remaining column bodies without dropping their
+        // tickers. Bring the held timers up to date before saving the tags.
+        self.flush_all_hopper_cooldowns()
         if let jobs = mut self.jobs { jobs.stopping() }
         self.terrain_batches.clear()
         self.spawn_failed = false
@@ -25564,15 +26630,28 @@ impl Level {
                     continue
                 }
                 self.flush_pois(k)
-                let whole = self.promoted_snapshot(k) else continue
+                // A flat chunk counted by the eager queue is clean after a flush too,
+                // even if the generator can make the whole of it again.
+                let whole = self.promoted_snapshot(k)
+                if whole == none and (self.replay_old_saves or not (self.eager_all and self.eager.contains(k) and self.flat_body(k) and not self.saves_whole(k))) {
+                    continue
+                }
                 self.unsaved.remove(k)
                 self.outputs_changed.remove(k)
                 self.touched_tick = -1
                 self.eager.remove(k)
                 _ = self.settled.remove(k)
                 self.settled_saved.remove(k)
-                _ = self.next_save.remove(k)
-                self.save_lit(k, whole, false)
+                // `saveAllChunks(true)` saves directly. The previous eager deadline stands.
+                if let w = whole {
+                    if self.replay_old_saves { _ = self.next_save.remove(k) }
+                    self.save_lit(k, w, false)
+                }
+            }
+            if not self.replay_old_saves and self.eager.is_empty() {
+                self.eager_order.clear()
+                self.eager_soon.clear()
+                self.eager_next_ready = -1
             }
         }
         self.save_pois()
@@ -27486,6 +28565,8 @@ impl Level {
         let changed = was != none
         self.table = some(t)
         if changed {
+            // A decoration can add a comparator without going through set_block.
+            if not self.clogged_hoppers.is_empty() { self.wake_clogged_near(x, y, z, 2) }
             _ = self.columns.occludes_masks.remove(k)
             if not self.vib_parked.is_empty() {
                 self.flush_all_vib_wheel()
@@ -28618,6 +29699,7 @@ impl Level {
         if level > TICKING {
             if was_full or not self.ticking.is_empty() {
                 if self.ticking.contains(k) {
+                    self.pause_chunk_timers(k)
                     self.ticking.remove(k)
                     cf_clear(mut self.columns.chunk_flags, mut self.columns.grid_flags, self.columns.cf_origin_x, self.columns.cf_origin_z, k, CF_TICKING)
                     if self.wide_spawning != none { self.wide_spawning = none }
@@ -29150,8 +30232,13 @@ impl Level {
             self.stale(k)
             // Decorated and no further, and saved as it is, the generator's told it's let go of
             // now; one still to be saved, as it's saved, `save_now` (CAL-2884).
-            if self.opened and not unsaved and not self.saves_waiting.contains(k) {
-                self.left(k, gone)
+            if self.opened and not unsaved {
+                // `scheduleUnload` drops a clean chunk's deadline too. Dirty
+                // chunks lose theirs in `to_save`.
+                if not self.replay_old_saves { _ = self.next_save.remove(k) }
+                if not self.saves_waiting.contains(k) {
+                    self.left(k, gone)
+                }
             }
             if self.opened {
                 // `ChunkMap.save` flushes its points of interest first (CAL-960).
@@ -30269,14 +31356,15 @@ impl Level {
     /// set in it counted among them but not written (CAL-1318).
     pub fn save_eagerly(mut self, now: i64, all: bool) {
         self.eager_join()
-        if not self.opened or self.eager_order.is_empty() {
+        if not self.opened {
             return
         }
-        if not all and now < self.eager_next_ready {
-            return
-        }
-        if all {
+        // `saveAllChunks(false)` clears the deadlines even if no chunk needs saving.
+        if all and not (self.replay_old_saves and self.eager_order.is_empty()) {
             self.next_save.clear()
+        }
+        if self.eager_order.is_empty() or (not all and now < self.eager_next_ready) {
+            return
         }
         var saved: usize = 0
         var min_ready: i64 = i64.MAX
@@ -30726,7 +31814,7 @@ impl Level {
                         if let hoppers = self.columns.chunk_hoppers_held.find(k) {
                             for hp in hoppers {
                                 if let wake = self.hopper_cool_until.get(hp) {
-                                    be_hopper_cd.push((BlockPos.unpack(hp), self.hopper_cool_remaining(hp, wake)))
+                                    be_hopper_cd.push((BlockPos.unpack(hp), self.hopper_cool_remaining(wake)))
                                 }
                             }
                         }
@@ -30971,6 +32059,7 @@ impl Level {
         let Env { facts: f, .. } = shared
         let block = f.block(state)
         let old_block = f.block(old)
+        if not self.clogged_hoppers.is_empty() { self.wake_pull_neighbors(f, x, y, z, old, state) }
         if not self.vib_parked.is_empty() and f.signal_kind(block) == SIGNAL_COMPARATOR {
             self.flush_all_vib_wheel()
         }
@@ -35292,6 +36381,33 @@ fn spawn_terrain_reuse_matches_fresh_worker_reads() {
 }
 
 @test
+fn tracking_causes_wakes_only_the_idle_crafters() {
+    let crafter = BlockPos { x: 1, y: 2, z: 3 }.pack()
+    let furnace = BlockPos { x: 4, y: 2, z: 3 }.pack()
+    for guard_first in [true, false] {
+        var level = Level.new(0, 0)
+        level.bind_ticker(crafter, 1, CRAFTER_TICKER)
+        level.bind_ticker(furnace, 2, FURNACE_TICKER)
+        level.ticking_entities = true
+        level.idle_crafter(1, 2, 3)
+        level.sleep_ticker(furnace)
+        assert(level.idle_tickers.len() == 2)
+        if guard_first {
+            level.set_guards(some(Shared(Guards())))
+        } else {
+            level.watch_changes(true, true, false, false, false, 0)
+        }
+        assert(level.causing and level.can_skip_quiet_tickers())
+        level.idle_crafter(1, 2, 3)
+        assert(level.idle_tickers.contains(furnace) and not level.idle_tickers.contains(crafter))
+        level.set_guards(none)
+        level.watch_changes(false, false, false, false, false, 0)
+        level.idle_crafter(1, 2, 3)
+        assert(level.idle_tickers.contains(crafter))
+    }
+}
+
+@test
 fn unloading_a_chunk_drops_its_spawner_ranges() {
     var level = Level.new(0, 0)
     level.set_bounds(-64, 384, 0)
@@ -35329,6 +36445,12 @@ fn shared_block_entity_entries_update_per_position() {
     level.put_block_entity_tag(1, -60, 1, parse_compound("\{id:\"minecraft:hopper\",x:1,y:-60,z:1,TransferCooldown:8\}")!)
     let t1 = level.mob_terrain(none)
     level.check_mob_terrain(t1.value, "single initial")
+    // A failed pull still schedules a save, but restores the same tag.
+    level.clogged_hoppers.insert(p1.pack())
+    level.sleeping_hopper_turn(p1.pack(), k)
+    assert(level.columns.shared_block_entities.contains(k))
+    assert(level.columns.shared_be_entries.contains(k))
+    level.clogged_hoppers.remove(p1.pack())
     level.keep_block_entity_value(1, -60, 1, "TransferCooldown", Tag.Int(3))
     let t2 = level.mob_terrain(some(t1))
     level.check_mob_terrain(t2.value, "single updated")
@@ -38231,7 +39353,7 @@ fn empty_chest_half(tag: Tag) -> bool {
     return items.is_empty() and not fields.contains("LootTable")
 }
 
-// full_opening counts overstacked slots as full. hopper_full requires exact
+// full_opening counts overstacked slots as full. hopper_slots_full requires exact
 // counts (CAL-1108). repeated slot numbers leave gaps in either case
 fn packed_inventory(tag: Tag, loot: Loot, slots: usize, exact: bool) -> bool {
     let Tag.Compound(fields) = tag else return false
@@ -38261,6 +39383,63 @@ fn packed_inventory(tag: Tag, loot: Loot, slots: usize, exact: bool) -> bool {
         if count < limit or (exact and count > limit) { return false }
     }
     return true
+}
+
+// slots_of installs a stack for each in-range compound. Later
+// entries can overwrite that slot but cannot leave it empty.
+fn has_hopper_stack(items: List<Tag>) -> bool {
+    if items.is_empty() { return false }
+    let Tag.Compound(first) = items[0] else return false
+    let Tag.Byte(slot) = first.find("Slot") else return false
+    return slot >= 0 and slot < 5
+}
+
+fn ingredient_only(items: List<Tag>) -> bool {
+    if items.len() != 1 { return false }
+    let Tag.Compound(slot) = items[0] else return false
+    let Tag.Byte(at) = slot.find("Slot") else return false
+    return at == 0
+}
+
+// A full row in slot order, with no implicit counts, duplicate slots or
+// components. Both inventoryFull and isFullContainer accept exact equality.
+// The first item's limit also applies to later plain stacks of that item.
+fn full_plain_slots(fields: JavaHashMap<String, Tag>, slots: usize, loot: Loot) -> bool {
+    if fields.contains("LootTable") { return false }
+    let Tag.List(items) = fields.find("Items") else return false
+    if items.len() != slots or items.is_empty() { return false }
+    let Tag.Compound(first) = items[0] else return false
+    let Tag.Str(id) = first.find("id") else return false
+    let limit = loot.items.max_stack_size(items[0])
+    for i in 0..items.len() {
+        let Tag.Compound(stack) = items[i] else return false
+        if stack.len() != 3 { return false }
+        let Tag.Byte(slot) = stack.find("Slot") else return false
+        let Tag.Int(count) = stack.find("count") else return false
+        let Tag.Str(name) = stack.find("id") else return false
+        if i32(slot) != i32.wrap(i) or count <= 0 { return false }
+        let max = if id == name { limit } else { loot.items.max_stack_size(items[i]) }
+        if count != max { return false }
+    }
+    return true
+}
+
+// The caller has read a positive count and string id from the first
+// stack. A single stack only needs its slot and the same three-key check
+// as ordered_slots, which excludes components and all other extra data.
+fn ordered_hopper_source(items: List<Tag>, first: JavaHashMap<String, Tag>) -> bool {
+    if items.len() != 1 { return ordered_slots(items, 5) }
+    let Tag.Byte(slot) = first.find("Slot") else return false
+    return first.len() == 3 and slot >= 0 and slot < 5
+}
+
+// pushItemsTick decrements a Java int before checking for a positive
+// cooldown. Only the least possible value wraps back to a positive one.
+// An older recording treated that value as ready.
+fn after_hopper_decrement(ticks: i32, old: bool) -> i32 {
+    if ticks > 1 { return ticks - 1 }
+    if ticks == i32.MIN and not old { return i32.MAX }
+    return 0
 }
 
 // Only an ordered, already materialized inventory can be edited without
@@ -38314,7 +39493,7 @@ impl Level {
     // Preserve promotion and numeric coercion for saved or non-standard tags.
     fn slow_hopper_cooldown(mut self, pos: BlockPos) -> bool? {
         let had = self.block_entity_int(pos.x, pos.y, pos.z, "TransferCooldown") ?? -1
-        let ticks = if had > 1 { had - 1 } else { 0 }
+        let ticks = after_hopper_decrement(had, self.replay_old_saves)
         if had != 0 {
             self.keep_block_entity_value(pos.x, pos.y, pos.z, "TransferCooldown", Tag.Int(ticks))
         }
@@ -38377,13 +39556,257 @@ impl Level {
         return some((had, count, limit))
     }
 
-    fn fast_hopper_tick(mut self, f: Facts, state: u32, pos: BlockPos, chunk_k: i64, cur_idx: usize) -> bool {
+    fn begin_hopper_turn(mut self, f: Facts, state: u32, pos: BlockPos) -> Hoppers {
+        var hoppers = self.hoppers.take() ?? Hoppers()
+        self.restore_hopper_times(mut hoppers)
+        if not self.hopper_sleep.is_empty() or not self.hopper_cool_until.is_empty() {
+            let (into, _) = output_of(f, state, pos)
+            self.restore_hopper_turn(into.pack(), mut hoppers)
+        }
+        return hoppers
+    }
+
+    // Fresh hoppers start at -1. With no items or loot and only air
+    // above, the first tick sets the timer to zero and asks for the
+    // input chunk. Keep the normal dirty mark and first-pass batching.
+    fn first_empty_hopper_turn(mut self, f: Facts, state: u32, pos: BlockPos, k: i64) -> bool {
+        if self.columns.hopper_batch != none or self.terrain != none or self.post_center != none or self.region != none or self.peeking or self.mining_view or self.hearing_waits() { return false }
+        if not f.state_enabled(state) or self.has_hopper_entities(pos.x, pos.y, pos.z) or not self.is_loaded(pos.x, pos.y + 1, pos.z) { return false }
+        if self.columns.rtick_key != k or (self.columns.rtick_kind != RTICK_LIVE and self.columns.rtick_kind != RTICK_SAVED) { return false }
+        if self.columns.read_ok and self.columns.read_key == k and (self.columns.rtick_kind != RTICK_LIVE or self.columns.read_idx != self.columns.rtick_live_idx) { return false }
+        if self.columns.cached_block(pos.x, pos.y + 1, pos.z) != f.ids.air_state { return false }
+
+        self.record_hopper_turn(f, state, pos, reset_timer: true)
+        self.touch_full_chunk(k)
+        return true
+    }
+
+    // A full destination leaves the hopper's stacks in place. A full
+    // hopper skips the pull. Otherwise the barrel, dispenser or dropper
+    // above must be empty. Even a failed pull can notify comparators.
+    fn blocked_hopper_turn(mut self, f: Facts, state: u32, pos: BlockPos, into: BlockPos, above: BlockPos, input: u32, idx: usize, may_sleep: bool) -> bool {
+        if self.profile_be or self.mining_view or state >= STATE_COUNT or self.hearing_waits() or self.has_hopper_output_entity(into) { return false }
+        if not self.is_loaded(into.x, into.y, into.z) { return false }
+        let k = pos.chunk().pack()
+        if self.columns.rtick_key != k or (self.columns.rtick_kind != RTICK_LIVE and self.columns.rtick_kind != RTICK_SAVED) { return false }
+        if self.columns.read_ok and self.columns.read_key == k and (self.columns.rtick_kind != RTICK_LIVE or self.columns.read_idx != self.columns.rtick_live_idx) { return false }
+        let out = self.columns.cached_block(into.x, into.y, into.z)
+        if out >= STATE_COUNT or f.holds(out) { return false }
+        {
+            let loot = self.loot else return false
+            let chunk = self.columns.block_entities.find(k) else return false
+            let Tag.Compound(target) = chunk.find(into) else return false
+            let Tag.Str(kind) = target.find("id") else return false
+            if not f.block_entity_kind_is(f.block(out), kind) { return false }
+            let slots = match kind {
+                "minecraft:barrel" => 27usize,
+                "minecraft:hopper" => 5usize,
+                "minecraft:dropper" | "minecraft:dispenser" => 9usize,
+                "minecraft:chest" | "minecraft:trapped_chest" => {
+                    if f.get_name(out, "type") != some(String("single")) { return false }
+                    27usize
+                },
+                _ => return false,
+            }
+            let Tag.Compound(sender) = chunk.find(pos) else return false
+            let Tag.Int(timer) = sender.find("TransferCooldown") else return false
+            if after_hopper_decrement(timer, self.replay_old_saves) > 0 or not container_id_matches(f, f.block(state), sender) { return false }
+            if not full_plain_slots(sender, 5, loot.value) {
+                if input >= STATE_COUNT or sender.contains("LootTable") or not self.is_loaded(above.x, above.y, above.z) { return false }
+                let Tag.List(stacks) = sender.find("Items") else return false
+                if stacks.len() != 5 or not ordered_slots(stacks, 5) { return false }
+                let Tag.Compound(source) = chunk.find(above) else return false
+                if source.contains("LootTable") or not container_id_matches(f, f.block(input), source) { return false }
+                let Tag.List(items) = source.find("Items") else return false
+                if not items.is_empty() { return false }
+            }
+            if not full_plain_slots(target, slots, loot.value) { return false }
+        }
+        self.record_hopper_turn(f, state, pos, reset_timer: true)
+        self.touch_full_chunk(k)
+        // Both inventories were checked and the turn has already updated
+        // its clock. Watch the two neighbors before the next ticker runs.
+        if may_sleep { self.try_sleep_hopper(f, state, pos, idx, false, quiet_input: true) }
+        return true
+    }
+
+    // No item to eject, no loot and an already zero cooldown. Only skip
+    // the slot walk when no accessible input exists. Keep the air read
+    // in its usual position and leave promotion to the regular pull.
+    fn empty_hopper_turn(mut self, f: Facts, state: u32, pos: BlockPos, chunk_k: i64, idx: usize) -> bool {
+        if self.columns.hopper_batch != none or self.terrain != none or self.post_center != none or self.region != none or self.peeking or self.hearing_waits() {
+            return false
+        }
+        let locked = not f.state_enabled(state)
+        let above = BlockPos { x: pos.x, y: pos.y + 1, z: pos.z }
+        if not locked {
+            if not self.in_height(above.y) or self.has_hopper_entities(pos.x, pos.y, pos.z) or not self.is_loaded(above.x, above.y, above.z) {
+                return false
+            }
+            if self.columns.rtick_key != chunk_k or (self.columns.rtick_kind != RTICK_LIVE and self.columns.rtick_kind != RTICK_SAVED) { return false }
+            let input = self.columns.cached_block(above.x, above.y, above.z)
+            if input == f.ids.air_state {
+                self.read_cache_get(chunk_k, READ_FULL, true, true)
+            } else {
+                if input >= STATE_COUNT or f.holds(input) or not self.read_cache_hit(chunk_k, READ_FULL, true) { return false }
+                let chunk = self.columns.block_entities.find(chunk_k) else return false
+                let Tag.Compound(fields) = chunk.find(above) else return false
+                let Tag.Str(kind) = fields.find("id") else return false
+                if not f.block_entity_kind_is(f.block(input), kind) or fields.contains("LootTable") { return false }
+                let furnace = match kind {
+                    "minecraft:barrel" | "minecraft:hopper" | "minecraft:dispenser" | "minecraft:dropper" | "minecraft:brewing_stand" => false,
+                    "minecraft:furnace" | "minecraft:smoker" | "minecraft:blast_furnace" => true,
+                    _ => return false,
+                }
+                let Tag.List(items) = fields.find("Items") else return false
+                if not items.is_empty() {
+                    // A furnace offers slots 2 and 1 to a hopper below.
+                    // Even its fuel can be taken, depending on the item tags.
+                    if not furnace or not ingredient_only(items) { return false }
+                }
+            }
+        }
+        self.record_hopper_turn(f, state, pos)
+        // No item means no ejection, even if the output is in a chunk
+        // that's still loading. A push into this hopper or a change to
+        // its input wakes it before it could need to read the output.
+        self.tickers[idx].hopper_side = if locked { 0 } else { -1 }
+        self.sleep_hopper(pos, idx)
+        if not locked { self.watch_hopper(above.pack(), 0, true) }
+        return true
+    }
+
+    fn record_hopper_turn(mut self, f: Facts, state: u32, pos: BlockPos, reset_timer: bool = false) {
+        var hoppers = self.begin_hopper_turn(f, state, pos)
+        hoppers.ticked.insert(pos.pack(), self.game_time)
+        if reset_timer { _ = self.tick_hopper_cooldown(pos) }
+        self.drain_woken_hopper_times(mut hoppers)
+        self.hoppers = some(hoppers)
+    }
+
+    fn packed_hopper(self, pos: BlockPos) -> bool {
+        if self.columns.hopper_batch != none { return false }
+        let loot = self.loot else return false
+        let chunk = self.columns.block_entities.find(pos.chunk().pack()) else return false
+        let here = chunk.find(pos) else return false
+        return packed_inventory(here, loot.value, 5, exact: true)
+    }
+
+    fn all_hopper_slots_full(self, pos: BlockPos) -> bool {
+        let loot = self.loot else return false
+        return hopper_slots_full(self.container_items(pos.x, pos.y, pos.z, 5), loot.value)
+    }
+
+    // A sender at a chunk edge must retry each turn. With no receiver,
+    // no entities and no input, keep its ordered reads and time stamp
+    // without unpacking its stacks. Never sleep on a neighbouring chunk.
+    fn waiting_hopper_turn(mut self, f: Facts, state: u32, pos: BlockPos, into: BlockPos, above: BlockPos, input: u32, loaded: bool) -> bool {
+        if self.profile_be or self.mining_view or self.has_hopper_output_entity(into) or not self.is_loaded(above.x, above.y, above.z) { return false }
+        var full = false
+        {
+            let chunk = self.columns.block_entities.find(pos.chunk().pack()) else return false
+            let Tag.Compound(sender) = chunk.find(pos) else return false
+            let Tag.Int(cd) = sender.find("TransferCooldown") else return false
+            if cd != 0 or sender.contains("LootTable") { return false }
+            let Tag.List(items) = sender.find("Items") else return false
+            if not has_hopper_stack(items) { return false }
+            full = items.len() >= 5 and self.all_hopper_slots_full(pos)
+            if not full and input != f.ids.air_state {
+                let Tag.Compound(fields) = chunk.find(above) else return false
+                if not container_id_matches(f, f.block(input), fields) or fields.contains("LootTable") { return false }
+                let Tag.List(slots) = fields.find("Items") else return false
+                if not slots.is_empty() { return false }
+            }
+        }
+        if loaded {
+            match self.state(f, into.x, into.y, into.z) {
+                ok(s) => { if s != f.ids.air_state or f.holds(s) { return false } },
+                err(_) => return false,
+            }
+        }
+        if not full {
+            match self.state(f, above.x, above.y, above.z) {
+                ok(s) => { if s != input { return false } },
+                err(_) => return false,
+            }
+        }
+        self.record_hopper_turn(f, state, pos)
+        return true
+    }
+
+    // A comparator can observe a pull beside the source or hopper,
+    // or one block farther through a conductor. Check without issuing
+    // chunk tickets, leaving unknown neighbors to the ordinary pull.
+    // A single turn can stop at a nonconductor. For a longer wait,
+    // keep checking behind it in case that block is replaced.
+    fn hopper_pull_observed(self, f: Facts, pos: BlockPos, this_turn: bool = false) -> bool {
+        if not self.has_nearby_comparator(pos.x, pos.y, pos.z) { return false }
+        for i in 0..4 {
+            let d = horizontal(i)
+            for distance in 1..=2 {
+                let x = pos.x + step_x(d) * distance
+                let z = pos.z + step_z(d) * distance
+                let k = pack_chunk(x >> 4, z >> 4)
+                let state = self.own_state(k, x, pos.y, z) else return true
+                if state >= STATE_COUNT or f.signal_kind(f.block(state)) == SIGNAL_COMPARATOR { return true }
+                if this_turn and distance == 1 and not f.redstone_conductor(state) { break }
+            }
+        }
+        return false
+    }
+
+    // When the very first block is across the edge, both possible
+    // reads go to that same chunk. A cache hit or an unloaded first
+    // block leaves the cache untouched. One block in, a conductor
+    // can still reach the other chunk without testing that it's loaded.
+    fn signal_read_is_quiet(self, f: Facts, k: i64, pos: BlockPos, dx: i32, dz: i32) -> bool {
+        let x = pos.x + dx
+        let z = pos.z + dz
+        let next = pack_chunk(x >> 4, z >> 4)
+        if next != k {
+            return self.read_cache_hit(next, READ_FULL, true) or not self.is_loaded(x, pos.y, z)
+        }
+        let adjacent = self.own_state(k, x, pos.y, z) else return false
+        return not f.redstone_conductor(adjacent)
+    }
+
+    // The center read may evict the oldest neighbor. Check hits only
+    // after it. If every subsequent read hits, none moves a cache slot.
+    fn signal_reads_quiet(self, f: Facts, k: i64, pos: BlockPos) -> bool {
+        let lx = pos.x & 15
+        let lz = pos.z & 15
+        return (lx >= 2 or self.signal_read_is_quiet(f, k, pos, -1, 0)) and (lx <= 13 or self.signal_read_is_quiet(f, k, pos, 1, 0)) and (lz >= 2 or self.signal_read_is_quiet(f, k, pos, 0, -1)) and (lz <= 13 or self.signal_read_is_quiet(f, k, pos, 0, 1))
+    }
+
+    fn hopper_signal(mut self, f: Facts, pos: BlockPos, state: u32, times: i32 = 1) {
+        // Direct transfers in older recordings asked for neighbours
+        // only with a comparator nearby. They had no center read here.
+        let old = self.replay_old_saves
+        if old and not self.has_nearby_comparator(pos.x, pos.y, pos.z) { return }
+        let k = pos.chunk().pack()
+        if not old and not self.mining_view and not f.any_callbacks(BLOCK_CONTAINER) and not self.has_nearby_comparator(pos.x, pos.y, pos.z) {
+            self.touch_full_chunk(k)
+            if self.signal_reads_quiet(f, k, pos) { return }
+        }
+        for _ in 0..times {
+            if not old { self.touch_full_chunk(k) }
+            match update_output_signal(f, mut self, f.block(state), pos.x, pos.y, pos.z, keep_edge_reads: not old) {
+                ok => {},
+                err(t) => self.report(t.message),
+            }
+        }
+    }
+
+    fn fast_hopper_tick(mut self, f: Facts, state: u32, pos: BlockPos, chunk_k: i64, cur_idx: usize, may_sleep: bool = false) -> bool {
         if self.columns.hopper_batch != none or self.terrain != none or self.post_center != none or self.region != none or self.peeking or not f.state_enabled(state) {
             return false
         }
         let x = pos.x
         let y = pos.y
         let z = pos.z
+        // Restore the last shared clock before the first individual turn.
+        // A later ordinary transfer would otherwise overwrite this turn.
+        if self.batch_ticked != none { return false }
         // Leave entity pickups to the regular hopper tick.
         if self.has_hopper_entities(x, y, z) {
             return false
@@ -38427,13 +39850,42 @@ impl Level {
         }
         let into_k = into.chunk().pack()
         let same_chunk = into_k == chunk_k
-        let into_state = if same_chunk and self.columns.rtick_kind == RTICK_LIVE and self.columns.rtick_key == chunk_k {
-            self.columns.live_chunks[self.columns.rtick_live_idx].block(into.x & 15, into.y, into.z & 15)
-        } else if let s = self.own_state(into_k, into.x, into.y, into.z) {
-            s
+        // Older recordings used the direct pull even with five occupied
+        // slots and no output. An unsuccessful pull left a negative
+        // cooldown alone. It can be seen by a later data command.
+        let old = self.replay_old_saves
+        let partial = not old and above_mode == 1 and above_slots != 5 and self.block_entity_list_len(x, y, z, "Items") >= 5
+        // A saved body can still be present after an adjacent chunk
+        // stops being full. Use the same availability test as store_of.
+        if not same_chunk and self.mining_view { return false }
+        let loaded = same_chunk or self.is_loaded(into.x, into.y, into.z)
+        let output: u32? = if not loaded {
+            none
+        } else if same_chunk and self.columns.rtick_kind == RTICK_LIVE and self.columns.rtick_key == chunk_k {
+            some(self.columns.live_chunks[self.columns.rtick_live_idx].block(into.x & 15, into.y, into.z & 15))
         } else {
-            return false
+            self.own_state(into_k, into.x, into.y, into.z)
         }
+        if not old and not same_chunk and (above_state == f.ids.air_state or partial) and (not loaded or output == some(f.ids.air_state)) {
+            if self.waiting_hopper_turn(f, state, pos, into, above_pos, above_state, loaded) {
+                return true
+            }
+        }
+        // A failed extraction can change the signal at its source before
+        // restoring the stack. Let pull_from perform those changes in order.
+        if not old and f.any_callbacks(BLOCK_CONTAINER) { return false }
+        if partial {
+            if not same_chunk { return false }
+            if self.blocked_hopper_turn(f, state, pos, into, above_pos, above_state, cur_idx, may_sleep) { return true }
+            if self.profile_be or self.mining_view or self.hearing_waits() or self.has_hopper_output_entity(into) { return false }
+            if not self.is_loaded(into.x, into.y, into.z) or not self.is_loaded(x, y + 1, z) or self.hopper_pull_observed(f, into, this_turn: true) { return false }
+        }
+        if not old and above_mode == 1 {
+            if above_slots == 5 and self.block_entity_list_len(x, y, z, "Items") >= 5 { return false }
+            // A comparator can observe the removal before the pull commits.
+            if self.hopper_pull_observed(f, above_pos, this_turn: true) or self.hopper_pull_observed(f, pos, this_turn: true) { return false }
+        }
+        let into_state = output else return false
         if f.holds(into_state) { return false }
         let into_block = f.block(into_state)
         let is_hopper = f.neighbour_kind(into_block) == NEIGH_HOPPER
@@ -38458,45 +39910,36 @@ impl Level {
             into_is_container = false
             0
         }
+        if partial and not f.block_entity_kind_is(into_block, "minecraft:barrel") and not f.block_entity_kind_is(into_block, "minecraft:dispenser") and not f.block_entity_kind_is(into_block, "minecraft:dropper") { return false }
         if not into_is_container {
             if above_mode != 1 or self.has_hopper_output_entity(into) {
                 return false
             }
             var need_zero_cd = false
+            var ejects = false
             {
                 let a = self.columns.block_entities.find(chunk_k) else return false
                 let Tag.Compound(source) = a.find(pos) else return false
                 if let Tag.Int(cd) = source.find("TransferCooldown") {
-                    if cd > 1 {
-                        return false
-                    }
-                    if cd == 1 {
-                        need_zero_cd = true
-                    }
+                    if after_hopper_decrement(cd, old) > 0 { return false }
+                    need_zero_cd = cd == 1 or (cd < 0 and not old)
+                } else if not old {
+                    return false
                 }
                 if source.contains("LootTable") {
                     return false
                 }
                 if let Tag.List(src_items) = source.find("Items") {
-                    if not src_items.is_empty() and not ordered_slots(src_items, 5) {
-                        return false
-                    }
+                    ejects = not src_items.is_empty()
+                    if ejects and not ordered_slots(src_items, 5) { return false }
                 }
                 let Tag.Compound(ab) = a.find(above_pos) else return false
                 if ab.contains("LootTable") {
                     return false
                 }
                 if let Tag.List(ab_items) = ab.find("Items") {
-                    if not ab_items.is_empty() {
-                        if not ordered_slots(ab_items, above_slots) {
-                            return false
-                        }
-                        for entry in ab_items {
-                            let Tag.Compound(st) = entry else return false
-                            if st.contains("components") {
-                                return false
-                            }
-                        }
+                    if not ab_items.is_empty() and not ordered_slots(ab_items, above_slots) {
+                        return false
                     }
                 }
             }
@@ -38515,20 +39958,18 @@ impl Level {
                 h.ticked.insert(from_p, self.game_time)
                 self.hoppers = some(h)
             }
-            let pulled = self.fast_hopper_pull_above(f, pos, above_pos, above_state, chunk_k)
+            if not old {
+                if ejects { self.touch_full_chunk(into_k) }
+                self.touch_full_chunk(chunk_k)
+            }
+            let pulled = self.fast_hopper_pull_above(f, pos, above_pos, above_state, state, chunk_k)
             if need_zero_cd and not pulled {
                 self.mark_terrain_be_at(chunk_k, pos)
             }
             if pulled {
-                if self.has_nearby_comparator(x, y, z) {
-                    let b_from = f.block(state)
-                    match update_output_signal(f, mut self, b_from, x, y, z) {
-                        ok => {},
-                        err(t) => self.report(t.message),
-                    }
-                }
+                self.hopper_signal(f, pos, state)
                 let wake_at = self.game_time + 8
-                self.sleep_hopper_cooldown_mode(pos, cur_idx, wake_at, true)
+                self.sleep_hopper_cooldown(pos, cur_idx, wake_at)
             } else {
                 self.try_sleep_hopper(f, state, pos, cur_idx, false)
             }
@@ -38542,20 +39983,17 @@ impl Level {
         var dest_slot = 0
         var move_id = String()
         var dest_cd = 0
+        var slept_into: usize? = none
+        var cooling_into: (i64, usize)? = none
         var need_zero_from_cd = false
         var cache_id = String()
         var cache_limit = 0
         {
             let a = self.columns.block_entities.find(chunk_k) else return false
             let Tag.Compound(source) = a.find(pos) else return false
-            if let Tag.Int(cd) = source.find("TransferCooldown") {
-                if cd > 1 {
-                    return false
-                }
-                if cd == 1 {
-                    need_zero_from_cd = true
-                }
-            }
+            let Tag.Int(cd) = source.find("TransferCooldown") else return false
+            if after_hopper_decrement(cd, old) > 0 { return false }
+            need_zero_from_cd = cd != 0
             if source.contains("LootTable") {
                 return false
             }
@@ -38565,46 +40003,50 @@ impl Level {
                     return false
                 }
                 if let Tag.List(ab_items) = ab.find("Items") {
-                    if not ab_items.is_empty() {
-                        if not ordered_slots(ab_items, above_slots) {
-                            return false
-                        }
-                        for entry in ab_items {
-                            let Tag.Compound(st) = entry else return false
-                            if st.contains("components") {
-                                return false
-                            }
-                        }
+                    if not ab_items.is_empty() and not ordered_slots(ab_items, above_slots) {
+                        return false
                     }
                 }
             }
             let Tag.List(out) = source.find("Items") else return false
-            if not ordered_slots(out, 5) {
-                return false
-            }
+            if out.is_empty() { return false }
             let Tag.Compound(given) = out[0] else return false
-            if given.contains("components") {
-                return false
-            }
             let Tag.Int(had) = given.find("count") else return false
             let Tag.Str(id) = given.find("id") else return false
-            if had <= 0 {
-                return false
-            }
+            if had <= 0 or not ordered_hopper_source(out, given) { return false }
             let b = self.columns.block_entities.find(into_k) else return false
             let Tag.Compound(target) = b.find(into) else return false
             if target.contains("LootTable") {
                 return false
             }
+            if partial {
+                // Take the ordinary fast transfer only if ejecting the
+                // first stack leaves room for the first item above. A
+                // later slot could hide a failed pull and its signals.
+                if not container_id_matches(f, f.block(state), source) or not container_id_matches(f, into_block, target) { return false }
+                let Tag.Compound(ab) = a.find(above_pos) else return false
+                if not container_id_matches(f, f.block(above_state), ab) { return false }
+                let Tag.List(input) = ab.find("Items") else return false
+                let loot = self.loot else return false
+                if not input.is_empty() {
+                    let Tag.Compound(top) = input[0] else return false
+                    let Tag.Str(item) = top.find("id") else return false
+                    if item != id or had > loot.value.items.max_stack_size(out[0]) { return false }
+                }
+            }
             let dest_empty = if let Tag.List(dest) = target.find("Items") { dest.is_empty() } else { true }
             if dest_empty {
                 if is_hopper {
-                    let cur_cd = if let Tag.Int(v) = target.find("TransferCooldown") { v } else { 0 }
-                    if cur_cd <= 8 {
+                    if self.hopper_accepts_cooldown(into, target) {
                         let into_p = into.pack()
-                        let ticked = if let hi = self.hopper_sleep_idx.get(into_p) {
+                        slept_into = self.hopper_sleep.get(into_p)
+                        let ticked = if let hi = slept_into {
                             hi < self.current_ticker_pos
-                        } else if let ci = self.hopper_cool_idx.get(into_p) {
+                        } else if let (wake, ci) = self.hopper_cool_until.get(into_p) {
+                            // Old direct pushes wrote 7 or 8 to an already cooling
+                            // receiver. Outside the border it gets no turn to
+                            // decrement that tag, unlike a rescheduled timer.
+                            if not old and not self.profile_be { cooling_into = some((wake, ci)) }
                             ci < self.current_ticker_pos
                         } else if let h = self.hoppers {
                             (h.ticked.get(into_p) ?? 0) >= self.game_time
@@ -38691,22 +40133,24 @@ impl Level {
             self.hoppers = some(h)
         }
         if mode == 0 {
-            let slept_into = if is_hopper and dest_cd > 0 { self.hopper_sleep_idx.get(into_p) } else { none }
+            let keep_cooldown = cooling_into != none
+            let write_cd = if slept_into != none or keep_cooldown { 0 } else { dest_cd }
             if new_from_count == 0 {
-                self.move_first_item(pos, into, if slept_into != none { 0 } else { dest_cd })
+                self.move_first_item(pos, into, write_cd, keep_cooldown, need_zero_from_cd)
             } else {
-                self.set_first_count(pos, new_from_count)
-                self.insert_first_item(into, move_id, if slept_into != none { 0 } else { dest_cd })
+                self.set_first_count(pos, new_from_count, need_zero_from_cd)
+                self.insert_first_item(into, move_id, write_cd, keep_cooldown)
             }
             if let ci = slept_into {
                 let dest_wake = self.game_time + 7
-                self.sleep_hopper_cooldown_mode(into, ci, dest_wake, true)
-            }
-            if need_zero_from_cd {
-                if let chunk = mut self.columns.block_entities.find(chunk_k) {
-                    if let Tag.Compound(fields) = mut chunk.find(pos) {
-                        fields["TransferCooldown"] = Tag.Int(0)
-                    }
+                self.sleep_hopper_cooldown(into, ci, dest_wake)
+            } else if let (wake, ci) = cooling_into {
+                // The receiver is already parked. Its last tick makes this
+                // read as 8 before its turn and 7 afterwards, in either order.
+                let next = self.game_time + 7
+                if next != wake {
+                    self.hopper_cool_until.insert(into_p, (next, ci))
+                    self.hopper_cool_buckets[usize.wrap(next & 15)].push(into_p)
                 }
             }
         } else if mode == 1 {
@@ -38796,40 +40240,36 @@ impl Level {
             self.mark_terrain_be_at(chunk_k, pos)
             self.mark_terrain_be_at(into_k, into)
         }
-        self.touched_blocks_only(chunk_k)
-        if not same_chunk {
-            self.touched_blocks_only(into_k)
+        // The sender came first in the save queue in older recordings.
+        if old { self.touched_blocks_only(chunk_k) }
+        if not same_chunk { self.touched_blocks_only(into_k) }
+        if not old { self.touched_blocks_only(chunk_k) }
+        // The source and hopper passed the comparator checks above.
+        // If the output is quiet too, only the first read can change
+        // the cache unless a signal crosses an edge and misses there.
+        var quiet_pull = false
+        if not old and above_mode == 1 and same_chunk and not self.mining_view and (partial or not self.hopper_pull_observed(f, into, this_turn: true)) {
+            self.touch_full_chunk(chunk_k)
+            quiet_pull = self.signal_reads_quiet(f, chunk_k, into) and self.signal_reads_quiet(f, chunk_k, above_pos) and self.signal_reads_quiet(f, chunk_k, pos)
         }
-        // Notify comparators only if any comparator exists in the nearby section.
-        if self.has_nearby_comparator(into.x, into.y, into.z) {
-            let b_into = f.block(into_state)
-            match update_output_signal(f, mut self, b_into, into.x, into.y, into.z) {
-                ok => {},
-                err(t) => self.report(t.message),
-            }
-            match update_output_signal(f, mut self, b_into, into.x, into.y, into.z) {
-                ok => {},
-                err(t) => self.report(t.message),
-            }
+        if not quiet_pull {
+            // setItem of a plain container also marks it changed on insertion.
+            // tryMoveInItem and ejectItems each do so on every successful push.
+            self.hopper_signal(f, into, into_state, if not old and mode != 1 and not is_hopper { 3 } else { 2 })
         }
         if above_mode == 1 {
-            _ = self.fast_hopper_pull_above(f, pos, above_pos, above_state, chunk_k)
+            if not old and not quiet_pull { self.touch_full_chunk(chunk_k) }
+            _ = self.fast_hopper_pull_above(f, pos, above_pos, above_state, state, chunk_k, quiet_pull)
         }
-        if self.has_nearby_comparator(x, y, z) {
-            let b_from = f.block(state)
-            match update_output_signal(f, mut self, b_from, x, y, z) {
-                ok => {},
-                err(t) => self.report(t.message),
-            }
-        }
+        if not quiet_pull { self.hopper_signal(f, pos, state) }
         let wake_at = self.game_time + 8
-        self.sleep_hopper_cooldown_mode(pos, cur_idx, wake_at, true)
+        self.sleep_hopper_cooldown(pos, cur_idx, wake_at)
         return true
     }
 
     // Direct `suckInItems` from a pre-validated simple container (`above_pos`, same chunk `chunk_k`,
     // no `LootTable`, ordered simple slots without `components`) into `pos`.
-    fn fast_hopper_pull_above(mut self, f: Facts, pos: BlockPos, above_pos: BlockPos, above_state: u32, chunk_k: i64) -> bool {
+    fn fast_hopper_pull_above(mut self, f: Facts, pos: BlockPos, above_pos: BlockPos, above_state: u32, state: u32, chunk_k: i64, quiet: bool = false) -> bool {
         var pull_mode = -1
         var above_idx = 0usize
         var new_above_count = 0
@@ -38975,9 +40415,11 @@ impl Level {
                         stack.insert(String("count"), Tag.Int(1))
                         Tag.Compound(stack)
                     }
-                    var list = List<Tag>()
-                    list.push(st)
-                    tags["Items"] = Tag.List(list)
+                    if let Tag.List(items) = mut tags.find("Items") {
+                        items.push(st)
+                    } else {
+                        tags["Items"] = Tag.List([st])
+                    }
                 } else if pull_mode == 1 {
                     let Tag.List(items) = mut tags["Items"] else panic("missing hopper inventory")
                     let Tag.Compound(stack) = mut items[dest_idx] else panic("missing hopper stack")
@@ -39004,21 +40446,25 @@ impl Level {
         self.mark_terrain_be_at(chunk_k, pos)
         self.mark_terrain_be_at(chunk_k, above_pos)
         self.touched_blocks_only(chunk_k)
-        if self.has_nearby_comparator(above_pos.x, above_pos.y, above_pos.z) {
-            let b_ab = f.block(above_state)
-            match update_output_signal(f, mut self, b_ab, above_pos.x, above_pos.y, above_pos.z) {
-                ok => {},
-                err(t) => self.report(t.message),
+        if quiet { return true }
+        if not self.replay_old_saves {
+            if f.neighbour_kind(f.block(above_state)) != NEIGH_HOPPER {
+                self.hopper_signal(f, above_pos, above_state)
             }
+            self.hopper_signal(f, pos, state)
         }
+        self.hopper_signal(f, above_pos, above_state)
         return true
     }
 
-    fn set_first_count(mut self, pos: BlockPos, count: i32) {
+    fn set_first_count(mut self, pos: BlockPos, count: i32, reset_sender: bool = false) {
         let k = pos.chunk().pack()
         self.note_pos_mutated(pos.pack())
         {
             let Tag.Compound(tags) = mut self.columns.block_entities[k][pos] else panic("missing container")
+            if reset_sender {
+                tags["TransferCooldown"] = Tag.Int(0)
+            }
             let Tag.List(items) = mut tags["Items"] else panic("missing inventory")
             if count <= 0 {
                 _ = items.remove(0)
@@ -39030,27 +40476,32 @@ impl Level {
         self.mark_terrain_be_at(k, pos)
     }
 
-    fn move_first_item(mut self, from: BlockPos, into: BlockPos, hopper_cooldown: i32) {
+    fn move_first_item(mut self, from: BlockPos, into: BlockPos, hopper_cooldown: i32, keep_cooldown: bool = false, reset_sender: bool = false) {
         let from_p = from.pack()
         let into_p = into.pack()
         let sleep_idx: usize? = if hopper_cooldown > 1 and not self.profile_be and self.columns.hopper_batch == none and self.post_center == none and self.region == none {
-            self.hopper_sleep_idx.get(into_p)
+            self.hopper_sleep.get(into_p)
         } else {
             none
         }
         self.note_pos_mutated(from_p)
         if let idx = sleep_idx {
-            self.hopper_sleep.remove(into_p)
-            _ = self.hopper_sleep_idx.remove(into_p)
+            _ = self.leave_hopper_sleep(into_p)
+            if self.grouped_hopper_reads { self.wake_active_ticker(some(idx)) }
             self.note_pos_mutated(into_p)
             let wake_at = self.game_time + 7
             self.sleep_hopper_cooldown(into, idx, wake_at)
+        } else if keep_cooldown {
+            self.note_inventory_mutated_keep_cooldown(into_p)
         } else {
             self.note_pos_mutated(into_p)
         }
         var moved_tag: Tag? = none
         {
             let Tag.Compound(tags) = mut self.columns.block_entities[from.chunk().pack()][from] else panic("missing container")
+            if reset_sender {
+                tags["TransferCooldown"] = Tag.Int(0)
+            }
             let Tag.List(items) = mut tags["Items"] else panic("missing inventory")
             moved_tag = some(items.remove(0))
         }
@@ -39071,26 +40522,32 @@ impl Level {
                 tags.insert(String("Items"), Tag.List([stack_tag]))
             }
             if hopper_cooldown > 0 {
-                tags.insert(String("TransferCooldown"), Tag.Int(hopper_cooldown))
+                if let Tag.Int(ticks) = mut tags.find("TransferCooldown") {
+                    ticks = hopper_cooldown
+                } else {
+                    tags.insert(String("TransferCooldown"), Tag.Int(hopper_cooldown))
+                }
             }
         }
         self.mark_terrain_be_at(from.chunk().pack(), from)
         self.mark_terrain_be_at(into.chunk().pack(), into)
     }
 
-    fn insert_first_item(mut self, pos: BlockPos, id: own String, hopper_cooldown: i32) {
+    fn insert_first_item(mut self, pos: BlockPos, id: own String, hopper_cooldown: i32, keep_cooldown: bool = false) {
         let p = pos.pack()
         let sleep_idx: usize? = if hopper_cooldown > 1 and not self.profile_be and self.columns.hopper_batch == none and self.post_center == none and self.region == none {
-            self.hopper_sleep_idx.get(p)
+            self.hopper_sleep.get(p)
         } else {
             none
         }
         if let idx = sleep_idx {
-            self.hopper_sleep.remove(p)
-            _ = self.hopper_sleep_idx.remove(p)
+            _ = self.leave_hopper_sleep(p)
+            if self.grouped_hopper_reads { self.wake_active_ticker(some(idx)) }
             self.note_pos_mutated(p)
             let wake_at = self.game_time + 7
             self.sleep_hopper_cooldown(pos, idx, wake_at)
+        } else if keep_cooldown {
+            self.note_inventory_mutated_keep_cooldown(p)
         } else {
             self.note_pos_mutated(p)
         }
@@ -39106,10 +40563,26 @@ impl Level {
                 tags.insert(String("Items"), Tag.List([Tag.Compound(stack)]))
             }
             if hopper_cooldown > 0 {
-                tags.insert(String("TransferCooldown"), Tag.Int(hopper_cooldown))
+                if let Tag.Int(ticks) = mut tags.find("TransferCooldown") {
+                    ticks = hopper_cooldown
+                } else {
+                    tags.insert(String("TransferCooldown"), Tag.Int(hopper_cooldown))
+                }
             }
         }
         self.mark_terrain_be_at(pos.chunk().pack(), pos)
+    }
+
+    // A full barrel rules out the push only. Leave any pull and the
+    // hopper clock to the rest of the turn.
+    fn full_barrel(self, f: Facts, from: BlockPos, into: BlockPos, state: u32, loot: Loot) -> bool {
+        if state >= STATE_COUNT or not f.block_entity_kind_is(f.block(state), "minecraft:barrel") { return false }
+        if self.replay_old_saves or self.mining_view or f.holds(state) or f.any_callbacks(BLOCK_CONTAINER) { return false }
+        if self.columns.hopper_batch != none or self.terrain != none or self.region != none or self.post_center != none or self.peeking { return false }
+        if from.chunk() != into.chunk() or self.block_entity_waits(into.x, into.y, into.z) { return false }
+        let chunk = self.columns.block_entities.find(into.chunk().pack()) else return false
+        let Tag.Compound(barrel) = chunk.find(into) else return false
+        return container_id_matches(f, f.block(state), barrel) and full_plain_slots(barrel, 27, loot)
     }
 
     // a large chest may expose either one or both halves. the answer must
@@ -39162,28 +40635,20 @@ impl Level {
             return none
         }
         let Tag.List(out) = source.find("Items") else return none
-        if not ordered_slots(out, 5) {
-            return none
-        }
+        if out.is_empty() { return none }
         let Tag.Compound(given) = out[0] else return none
-        if given.contains("components") {
-            return none
-        }
         let Tag.Int(had) = given.find("count") else return none
         let Tag.Str(id) = given.find("id") else return none
-        if had <= 0 {
-            return none
-        }
+        if had <= 0 or not ordered_hopper_source(out, given) { return none }
         let dest_empty = if let Tag.List(dest) = target.find("Items") { dest.is_empty() } else { true }
         if dest_empty {
             var cd = 0
             if is_hopper {
-                let cur_cd = if let Tag.Int(v) = target.find("TransferCooldown") { v } else { 0 }
-                if cur_cd <= 8 {
+                if self.hopper_accepts_cooldown(into, target) {
                     let into_p = into.pack()
-                    let ticked = if let hi = self.hopper_sleep_idx.get(into_p) {
+                    let ticked = if let hi = self.hopper_sleep.get(into_p) {
                         hi < self.current_ticker_pos
-                    } else if let ci = self.hopper_cool_idx.get(into_p) {
+                    } else if let (_, ci) = self.hopper_cool_until.get(into_p) {
                         ci < self.current_ticker_pos
                     } else {
                         into_ticked
@@ -39685,19 +41150,15 @@ impl BlockLevel for Level {
     }
 
     fn set_recipe_hint(mut self, x: i32, y: i32, z: i32, id: String) {
-        self.recipe_hints.insert(BlockPos { x: x, y: y, z: z }.pack(), id.copy())
+        let p = BlockPos { x: x, y: y, z: z }.pack()
+        if not self.blocked_furnaces.is_empty() and self.blocked_furnaces.contains(p) { self.wake_idle_ticker(p) }
+        self.recipe_hints.insert(p, id.copy())
     }
 
     fn idle_crafter(mut self, x: i32, y: i32, z: i32) {
         // Starting another craft writes the timer and wakes the ticker.
-        if not self.ticking_entities or not self.can_skip_crafters() { return }
-        self.idle_tickers.insert(BlockPos { x: x, y: y, z: z }.pack())
-        if self.active_tickers_valid and self.active_tickers.len() <= 1024usize {
-            // The end of this walk removes sleepers from a short list.
-            self.active_skips_crafters = true
-        } else {
-            self.active_tickers_valid = false
-        }
+        if not self.ticking_entities or self.causing or not self.can_skip_quiet_tickers() { return }
+        self.sleep_ticker(BlockPos { x: x, y: y, z: z }.pack())
     }
 
     fn crafter_asks(mut self, grid: List<Tag?>, state: u32, x: i32, y: i32, z: i32) -> bool {
@@ -40011,6 +41472,7 @@ impl BlockLevel for Level {
             _ = self.openers(x, y, z)
         }
         if self.container_openers.get(pos.pack()) != none {
+            self.wake_idle_ticker(pos.pack())
             if o.status != SHULKER_CLOSED {
                 self.lids_out.insert(pos.pack())
             } else {
@@ -40731,7 +42193,7 @@ impl BlockLevel for Level {
         }
         if key == "TransferCooldown" and not self.hopper_cool_until.is_empty() {
             if let wake = self.hopper_cool_until.get(pos.pack()) {
-                return some(self.hopper_cool_remaining(pos.pack(), wake))
+                return some(self.hopper_cool_remaining(wake))
             }
         }
         if let batch = self.columns.hopper_batch {
@@ -40890,6 +42352,19 @@ impl BlockLevel for Level {
         let k = pos.chunk().pack()
         if self.columns.ensure_block_entities(k) {
             self.mark_terrain_dirty(k)
+        }
+        // Observing a loaded block entity doesn't change it. Keep its next
+        // turn and let saved_block_entity read any in-flight transfer or delay.
+        // The old read path wrote a parked hopper's remaining cooldown
+        // back to its tag. Outside the border it then stayed at that value.
+        if not self.replay_old_saves and self.terrain == none and not self.waits(k, pos) {
+            if let entries = self.columns.block_entities.find(k) {
+                if let existing = entries.find(pos) {
+                    if let kind = f.state_entity_kind(state) {
+                        if kind_of(existing) == some(kind) { return }
+                    }
+                }
+            }
         }
         self.ensure_block_entity(f, k, pos, state)
     }
@@ -41133,6 +42608,7 @@ impl BlockLevel for Level {
             if let shared = self.env.copy() {
                 let Env { facts: f, .. } = shared.value
                 if f.is_a(block, "BellBlock") {
+                    self.wake_bell(BlockPos { x: x, y: y, z: z }.pack())
                     self.bells_hit.push((x, y, z))
                 }
             }
@@ -41398,6 +42874,10 @@ impl BlockLevel for Level {
         self.ask_block(f, BLOCK_CONTAINER, state, x, y, z, source, false, from: from)
     }
 
+    fn old_hopper_signals(self) -> bool {
+        return self.replay_old_saves
+    }
+
     fn has_nearby_comparator(self, x: i32, y: i32, z: i32) -> bool {
         if self.post_center != none or self.region != none or self.peeking {
             return true
@@ -41598,6 +43078,7 @@ impl BlockLevel for Level {
         let state = try self.state(f, into.x, into.y, into.z)
         let plan = self.inspect_hopper_transfer(f, from, into, state, into_ticked) else {
             if let loot = self.loot {
+                if self.full_barrel(f, from, into, state, loot.value) { return some(false) }
                 if self.chest_matches(f, into, state, |tag: Tag| packed_inventory(tag, loot.value, 27, exact: false)) {
                     return some(false)
                 }
@@ -41611,6 +43092,11 @@ impl BlockLevel for Level {
                 self.set_first_count(from, plan.1)
                 self.insert_first_item(into, plan.2, plan.3)
             }
+            // setItem of a plain container precedes the two notifications
+            // from tryMoveInItem and ejectItems. A hopper has only those two.
+            if not self.replay_old_saves and not f.block_entity_kind_is(f.block(state), "minecraft:hopper") {
+                try hopper_changed(f, mut self, into.x, into.y, into.z)
+            }
             return some(true)
         }
         self.set_first_count(from, plan.1)
@@ -41619,9 +43105,15 @@ impl BlockLevel for Level {
     }
 
     fn try_hopper_pull(mut self, f: Facts, pos: BlockPos, above: BlockPos) -> (bool, List<BlockPos>)? ! Thrown {
+        // Old recordings include the ordinary pull's reads and save order.
+        // A listener can see the source removal before the destination changes.
+        if self.replay_old_saves or self.mining_view or self.changes.data or f.any_callbacks(BLOCK_CONTAINER) {
+            return none
+        }
         if self.columns.hopper_batch != none or self.terrain != none or self.region != none or self.post_center != none or self.peeking {
             return none
         }
+        if self.hopper_pull_observed(f, pos) { return none }
         if not self.is_loaded(above.x, above.y, above.z) {
             return none
         }
@@ -41705,7 +43197,7 @@ impl BlockLevel for Level {
             }
             for p in parts {
                 let pk = p.chunk().pack()
-                if self.waits(pk, p) {
+                if self.waits(pk, p) or self.hopper_pull_observed(f, p) {
                     return none
                 }
                 let src_chunk = self.columns.block_entities.find(pk) else return none
@@ -41714,6 +43206,8 @@ impl BlockLevel for Level {
                 if src_id != kind or src_tags.contains("LootTable") {
                     return none
                 }
+                // Saving a double chest also writes an empty list on an omitted half.
+                if parts.len() > 1 and not src_tags.contains("Items") { return none }
                 if let raw = src_tags.find("Items") {
                     let Tag.List(src_items) = raw else return none
                     if not ordered_slot_indices(src_items, part_slots) {
@@ -41724,7 +43218,6 @@ impl BlockLevel for Level {
         }
         // Scan source halves in vanilla slot order for the first item that fits into the hopper.
         var found_mode = -1
-        var tried_any = false
         var chosen_part = 0usize
         var chosen_src_i = 0usize
         var chosen_src_cnt = 0
@@ -41825,28 +43318,11 @@ impl BlockLevel for Level {
                         chosen_dst_slot = s
                         break
                     }
-                    if found_mode >= 0 {
-                        break
-                    }
-                    tried_any = true
+                    // A failed attempt still removes and restores the source item.
+                    // Preserve its notifications even if a later slot would fit.
+                    if found_mode < 0 { return none }
+                    break
                 }
-            }
-        }
-        // Vanilla removes and puts back each non-fitting slot, which triggers setChanged
-        // on non-hopper containers. Fall back to the slow path when a comparator or plugin
-        // container listener could observe those intermediate updates.
-        if tried_any and kind != "minecraft:hopper" {
-            var needs_slow = f.any_callbacks(BLOCK_CONTAINER)
-            if not needs_slow {
-                for p in parts {
-                    if self.has_nearby_comparator(p.x, p.y, p.z) {
-                        needs_slow = true
-                        break
-                    }
-                }
-            }
-            if needs_slow {
-                return none
             }
         }
         if found_mode < 0 {
@@ -41922,19 +43398,19 @@ impl BlockLevel for Level {
 
     fn hopper_pull_blocked(self, f: Facts, pos: BlockPos) -> bool ! Thrown {
         let above = BlockPos { x: pos.x, y: pos.y + 1, z: pos.z }
-        // keep the usual read of the block above even when the hopper is full
+        // Check inventoryFull after ejection and before reading above. Older
+        // recordings made that read even when the push left all slots full.
+        let old = self.replay_old_saves
+        if not old and self.block_entity_list_len(pos.x, pos.y, pos.z, "Items") >= 5 {
+            if self.packed_hopper(pos) or self.all_hopper_slots_full(pos) { return true }
+        }
         if not self.has_hopper_entities(pos.x, pos.y, pos.z) and self.is_loaded(above.x, above.y, above.z) {
             let state = try self.state(f, above.x, above.y, above.z)
             if state == f.ids.air_state or self.chest_matches(f, above, state, empty_chest_half) {
                 return true
             }
         }
-        // like container_items, leave a batched inventory to its live slot view
-        if self.columns.hopper_batch != none { return false }
-        let loot = self.loot else return false
-        let chunk = self.columns.block_entities.find(pos.chunk().pack()) else return false
-        let here = chunk.find(pos) else return false
-        return packed_inventory(here, loot.value, 5, exact: true)
+        return old and self.packed_hopper(pos)
     }
 
     fn tick_hopper_cooldown(mut self, pos: BlockPos) -> bool? {
@@ -41947,20 +43423,15 @@ impl BlockLevel for Level {
             if let Tag.Compound(fields) = mut chunk.find(pos) {
                 var ready = false
                 if let Tag.Int(ticks) = mut fields.find("TransferCooldown") {
-                    if ticks > 1 {
-                        ticks -= 1
+                    let remaining = after_hopper_decrement(ticks, self.replay_old_saves)
+                    if remaining != ticks {
+                        ticks = remaining
                         moved = true
-                        handled = true
-                    } else {
-                        if ticks != 0 {
-                            ticks = 0
-                            moved = true
-                        }
-                        ready = true
                     }
+                    handled = true
+                    ready = remaining == 0
                 }
                 if ready {
-                    handled = true
                     if let Tag.List(items) = fields.find("Items") {
                         if not items.is_empty() {
                             out = some(true)
@@ -42539,9 +44010,11 @@ impl Level {
     // whose mark alone sends one, are marked for the broadcast (CAL-872). A flat chunk with blocks
     // set in it is marked as one held whole is, as it's saved as it is: a block set at the edge
     // of the one beside it marks it, and it's saved as it unloads with what changed in it since,
-    // a command block's count, as vanilla's is (CAL-1184).
+    // a command block's count, as vanilla's is (CAL-1184). With vanilla's save clock,
+    // an untouched flat chunk also takes its place among the 20 eager saves.
+    // As on first lighting, save_eagerly counts it without writing a copy.
     fn section_light_changed(mut self, k: i64, at: i32, sky: bool) {
-        if self.saves_whole(k) {
+        if self.saves_whole(k) or (self.eager_all and not self.replay_old_saves and self.flat_body(k)) {
             self.marked_unsaved(k)
         }
         if at < 0 or at > self.sections + 2 or not self.sendable(unpacked(k)) {
@@ -42679,6 +44152,7 @@ impl Level {
         self.table = some(t)
         let old = set else return false
         if self.changes.on { self.note_block_change(x, y, z, old, state) }
+        if not self.clogged_hoppers.is_empty() { self.wake_pull_neighbors(f, x, y, z, old, state) }
         if f.occludes_vibration(old) or f.occludes_vibration(state) {
             _ = self.columns.occludes_masks.remove(k)
         }
@@ -43070,6 +44544,7 @@ impl Level {
         if f.occludes_vibration(old) or f.occludes_vibration(state) {
             _ = self.columns.occludes_masks.remove(k)
         }
+        if not self.clogged_hoppers.is_empty() { self.wake_pull_neighbors(f, x, y, z, old, state) }
         if not self.vib_parked.is_empty() and f.signal_kind(block) == SIGNAL_COMPARATOR {
             self.flush_all_vib_wheel()
         }
@@ -49810,7 +51285,7 @@ fn a_placement_is_given_block_entities_but_for_their_items() {
     level.columns.rests.put(0, PackedRest.of(ChunkRest.empty(24)).with_block_entities([saved[5].copy()]))
     assert(level.columns.ensure_block_entities(0), "the hopper isn't read")
     let pos = BlockPos { x: 5, y: 60, z: 0 }
-    level.hopper_cool_until.insert(pos.pack(), 7)
+    level.hopper_cool_until.insert(pos.pack(), (7i64, 0usize))
     given_but_for_items(level, String("a hopper that waits"))
     level.hopper_cool_until.clear()
     var batch = HopperBatch { cooldown: 3, moved: 2 }
