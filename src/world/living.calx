@@ -43,6 +43,7 @@ import world.callbacks.{BLOCK_FALL_ON, BLOCK_LAND, BLOCK_STEP_ON, BODY_CALLBACKS
 import world.event_source.{EventSource}
 import registry.components.{ItemCodecs}
 import world.block_facts.{block_sound_set_keys, fall_sound_names, place_sound_pitches, place_sound_volumes, small_stack_items, small_stack_sizes, step_sound_names}
+import worldgen.nether.{manhattan_box}
 import world.placing.{sound_id_of}
 import world.body.{Body, BodyFacts, EntitySound, Moved, PORTAL_DELAY, SavedBody, bool_or, int_or, short_or}
 import world.uuids.{uuid_of, uuid_tag}
@@ -1545,6 +1546,14 @@ pub struct LivingFacts {
     pub berry_blocks: BlockSet
     /// Water and lava, the `LiquidBlock`s.
     pub liquid_blocks: BlockSet
+    pub repellent_offsets: Shared<List<i32>>
+    pub flower_offsets: Shared<List<i32>>
+    pub soul_campfire: u32
+    pub farmland: u32
+    pub snow_layer: u32
+    pub camel_sand_step: BlockSet
+    pub frog_land_near_fluids: u32
+    pub axolotl_find_fluids: u32
     ladder: u32
     pub powder_snow: u32
     scaffolding: u32
@@ -1893,6 +1902,17 @@ impl LivingFacts {
             }
             block_flags.push(bf)
         }
+        var frog_land_near_fluids = 0u32
+        var axolotl_find_fluids = 0u32
+        for fl in 0..32 {
+            let fl_u = u32.wrap(fl)
+            if f.fluid_type_in(fl_u, String("minecraft:frog_tries_to_find_land_near")) {
+                frog_land_near_fluids |= 1u32 << fl_u
+            }
+            if f.fluid_type_in(fl_u, String("minecraft:axolotl_tries_to_find")) {
+                axolotl_find_fluids |= 1u32 << fl_u
+            }
+        }
         return LivingFacts {
             lang: Language.empty(),
             paths: PathStates.new(f),
@@ -1951,6 +1971,14 @@ impl LivingFacts {
             carrots: f.block_named(String("minecraft:carrots")) ?? u32.MAX,
             berry_blocks: berry_blocks,
             liquid_blocks: liquid_blocks,
+            repellent_offsets: Shared(manhattan_box(8, 4, 8, 20)),
+            flower_offsets: Shared(manhattan_box(5, 5, 5, 15)),
+            soul_campfire: f.block_named(String("minecraft:soul_campfire")) ?? u32.MAX,
+            farmland: f.block_named(String("minecraft:farmland")) ?? u32.MAX,
+            snow_layer: f.block_named(String("minecraft:snow")) ?? u32.MAX,
+            camel_sand_step: f.tag_or_empty(String("minecraft:camel_sand_step_sound_blocks")),
+            frog_land_near_fluids: frog_land_near_fluids,
+            axolotl_find_fluids: axolotl_find_fluids,
             ladder: ladder,
             powder_snow: snow,
             scaffolding: f.block_named(String("minecraft:scaffolding")) ?? u32.MAX,
@@ -4910,8 +4938,7 @@ impl Living {
                 return Stepped.Nothing
             }
         }
-        let (x, y, z) = self.body.on_pos(f, t, blocks, 0.2f32)
-        let state = blocks.collision_state(x, y, z) ?? 0
+        let ((x, y, z), state) = self.body.on_pos_state(f, t, blocks, 0.2f32)
         self.body.ask_block(f, BLOCK_STEP_ON, (x, y, z), state)
         let block = usize(f.block(state))
         let kind = if block < lf.step_kinds.value.len() { lf.step_kinds.value[block] } else { STEP_NONE }
@@ -4956,8 +4983,7 @@ impl Living {
         if not self.body.affected_by_blocks() or not self.body.on_ground {
             return Stepped.Nothing
         }
-        let (x, y, z) = self.body.on_pos(f, t, blocks, 0.2f32)
-        let state = blocks.collision_state(x, y, z) ?? 0
+        let ((x, y, z), state) = self.body.on_pos_state(f, t, blocks, 0.2f32)
         self.body.ask_block(f, BLOCK_STEP_ON, (x, y, z), state)
         let block = f.block(state)
         // A cat crouching steps carefully too, `Cat.isSteppingCarefully` (CAL-201).
@@ -6045,7 +6071,9 @@ impl Living {
                 // below it (CAL-275).
                 var landed_on = went.effect_state
                 if let (bx, by, bz) = self.body.support {
-                    landed_on = blocks.collision_state(bx, by, bz) ?? 0
+                    if (bx, by, bz) != went.effect {
+                        landed_on = blocks.collision_state(bx, by, bz) ?? 0
+                    }
                 }
                 self.post_now(blocks, String("minecraft:hit_ground"), some(landed_on), sounds.len())
             }
@@ -6448,12 +6476,13 @@ impl Living {
     // past its next step on what isn't air, the step sound of the block it's on, and of the one it
     // stands on where that's another and it's on the ground or climbing; else, in water, a swim.
     fn emit<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, t: BodyFacts, blocks: B, went: Moved, sounds: mut List<EntitySound>) {
-        let length = (went.mx * went.mx + went.my * went.my + went.mz * went.mz).sqrt()
         let across = (went.mx * went.mx + went.mz * went.mz).sqrt()
+        let length = if went.my == 0.0 { across } else { (went.mx * went.mx + went.my * went.my + went.mz * went.mz).sqrt() }
         let gone = f32.nearest(length * f64(0.6f32))
         let gone_across = f32.nearest(across * f64(0.6f32))
         let (sx, sy, sz) = self.body.on_pos(f, t, blocks, 1.0e-5f32)
-        let standing = blocks.collision_state(sx, sy, sz) ?? 0
+        let same = (sx, sy, sz) == went.effect
+        let standing = if same { went.effect_state } else { blocks.collision_state(sx, sy, sz) ?? 0 }
         let climbing = lf.climbable_state(f, standing)
         self.move_dist = self.move_dist + (if climbing { gone } else { gone_across })
         self.fly_dist = self.fly_dist + gone
@@ -6473,7 +6502,6 @@ impl Living {
             }
             return
         }
-        let same = (sx, sy, sz) == went.effect
         let heard = self.emits_sounds
         var stepped = self.step_on(lf, f, blocks, went.effect, went.effect_state, heard, same, went.my, mut sounds)
         if not same {
@@ -6581,7 +6609,7 @@ impl Living {
                     let (px, py, pz) = pos
                     var sounding = loud_as
                     if let above = blocks.collision_state(px, py + 1, pz) {
-                        if f.block_named(String("minecraft:snow")) == some(f.block(above)) {
+                        if lf.snow_layer == f.block(above) {
                             sounding = above
                         }
                     }
@@ -6613,7 +6641,7 @@ impl Living {
                 if self.strider_steps and self.body.in_lava() {
                     sound = String("entity.strider.step_lava")
                 } else if let sandy = self.sand_step {
-                    if f.in_tag(state, "minecraft:camel_sand_step_sound_blocks") {
+                    if f.in_set(state, lf.camel_sand_step) {
                         sound = sandy.copy()
                     }
                 }

@@ -1373,6 +1373,18 @@ impl NearSearch {
     }
 }
 
+fn next_few_in(s: NearSearch, ids: List<i32>, from: usize) -> (usize, usize?)? {
+    for i in from..ids.len() {
+        let want_id = ids[i]
+        for j in 0..s.count {
+            if s.ids[j] == want_id {
+                return some((i, some(s.places[j])))
+            }
+        }
+    }
+    return none
+}
+
 fn species_sort(species: i32) -> u32 {
     return u32.wrap(species + 2) & SORT_SPECIES
 }
@@ -2770,6 +2782,10 @@ pub struct Mob {
     // each one's place by its ID, made once that many weren't.
     near_ids: List<i32> = List<i32>()
     near_sorts: List<u32> = List<u32>()
+    near_flags_or: u32 = 0u32
+    near_species_lo: u64 = 0u64
+    near_species_hi: u64 = 0u64
+    near_cat_mask: u16 = 0u16
     near_ids_ready: bool = false
     near_sorted: bool = false
     near_last: usize = 0
@@ -7236,15 +7252,14 @@ impl Mob {
         var kept = Map<i64, i64>()
         var found: (i32, i32, i32)? = none
         let (bx, by, bz) = self.living.body.block()
-        let offsets = manhattan_box(5, 5, 5, 15)
-        if none_about(f, blocks, offsets, (bx, by, bz), (5, 5), false, lf.bee_attractive) {
+        if none_about(f, blocks, lf.flower_offsets.value, (bx, by, bz), (5, 5), false, lf.bee_attractive) {
             self.bee.unreachable = kept
             return none
         }
         let nf = nav_facts(lf, blocks, min_y)
         var i = 0usize
-        while i < offsets.len() {
-            let (x, y, z) = (bx + offsets[i], by + offsets[i + 1], bz + offsets[i + 2])
+        while i < lf.flower_offsets.value.len() {
+            let (x, y, z) = (bx + lf.flower_offsets.value[i], by + lf.flower_offsets.value[i + 1], bz + lf.flower_offsets.value[i + 2])
             i += 3
             if not attracts_bees(lf, f, state_at(blocks, x, y, z)) {
                 continue
@@ -16008,9 +16023,26 @@ impl Mob {
         let len = self.near.len()
         self.near_sorts.clear()
         self.near_sorts.reserve(len)
+        var flags_or = 0u32
+        var sp_lo = 0u64
+        var sp_hi = 0u64
+        var cat_mask = 0u16
         for k in 0..len {
-            self.near_sorts.push(sort_of(self.near[k].value))
+            let st = sort_of(self.near[k].value)
+            self.near_sorts.push(st)
+            flags_or |= st
+            let sp_idx = st & SORT_SPECIES
+            let clamped = if sp_idx < 127u32 { sp_idx } else { 127u32 }
+            let bit = 1u64 << u64(clamped & 63u32)
+            let hi_m = 0u64.wrapping_sub(u64(clamped >> 6u32))
+            sp_lo |= bit & ~hi_m
+            sp_hi |= bit & hi_m
+            cat_mask |= u16.wrap(1u32 << ((st & SORT_CATEGORY) >> 10u32))
         }
+        self.near_flags_or = flags_or
+        self.near_species_lo = sp_lo
+        self.near_species_hi = sp_hi
+        self.near_cat_mask = cat_mask
         self.near_sorted = true
     }
 
@@ -16140,6 +16172,27 @@ impl Mob {
         if mask == 0u32 or not self.ghosts.is_empty() or (went and not self.near_went.is_empty()) {
             return s
         }
+        if mask & SORT_SPECIES == SORT_SPECIES {
+            let sp_idx = want & SORT_SPECIES
+            let clamped = if sp_idx < 127u32 { sp_idx } else { 127u32 }
+            let bit = 1u64 << u64(clamped & 63u32)
+            let word = if clamped < 64u32 { self.near_species_lo } else { self.near_species_hi }
+            if (word & bit) == 0u64 {
+                s.few = true
+                return s
+            }
+        }
+        if mask & SORT_CATEGORY == SORT_CATEGORY {
+            if (self.near_cat_mask & u16.wrap(1u32 << ((want & SORT_CATEGORY) >> 10u32))) == 0u16 {
+                s.few = true
+                return s
+            }
+        }
+        let flag_want = want & mask & ~(SORT_SPECIES | SORT_CATEGORY)
+        if (self.near_flags_or & flag_want) != flag_want {
+            s.few = true
+            return s
+        }
         for k in 0..self.near_sorts.len() {
             if self.near_sorts[k] & mask == want {
                 if s.count >= NEAR_FEW {
@@ -16154,12 +16207,11 @@ impl Mob {
         return s
     }
 
-    // The next of `ids`, from `from` on, that the search `s` may find, and what it is: its place
-    // among `ids` and itself. It passes over those that can't be found, as they aren't near
-    // it, nor held, nor of the sort it looks for.
-    fn next_near(mut self, s: NearSearch, ids: List<i32>, from: usize) -> (usize, Shared<Near>)? {
+    // The next of `ids`, from `from` on, that the search `s` may find: its place among `ids`
+    // and its index in `self.near` (`none` only for rare `ghosts`/`near_went` entries).
+    fn next_near(mut self, s: NearSearch, ids: List<i32>, from: usize) -> (usize, usize?)? {
         if s.few {
-            let found = self.next_few(s, ids, from)
+            let found = next_few_in(s, ids, from)
             if self.check_near {
                 let each = self.next_each(s, ids, from)
                 let at = if let (i, _) = found { i } else { ids.len() }
@@ -16173,25 +16225,14 @@ impl Mob {
         return self.next_each(s, ids, from)
     }
 
-    fn next_few(self, s: NearSearch, ids: List<i32>, from: usize) -> (usize, Shared<Near>)? {
-        for i in from..ids.len() {
-            for j in 0..s.count {
-                if s.ids[j] == ids[i] {
-                    return some((i, self.near[s.places[j]].copy()))
-                }
-            }
-        }
-        return none
-    }
-
-    fn next_each(mut self, s: NearSearch, ids: List<i32>, from: usize) -> (usize, Shared<Near>)? {
+    fn next_each(mut self, s: NearSearch, ids: List<i32>, from: usize) -> (usize, usize?)? {
         for i in from..ids.len() {
             if let k = self.near_place(ids[i]) {
                 if self.near_sorts[k] & s.mask == s.want {
-                    return some((i, self.near[k].copy()))
+                    return some((i, some(k)))
                 }
-            } else if let n = if s.went { self.held_besides(ids[i]) } else { self.near_besides(ids[i]) } {
-                return some((i, Shared(n)))
+            } else if (if s.went { self.held_besides(ids[i]) } else { self.near_besides(ids[i]) }) != none {
+                return some((i, none))
             }
         }
         return none
@@ -16665,30 +16706,48 @@ impl Mob {
         var out: i32? = none
         var from: usize = 0
         loop {
-            let (i, held) = self.next_near(search, seen.ids, from) else break
+            let (i, near_at) = self.next_near(search, seen.ids, from) else break
             from = i + 1
-            let e = held.value
             var fits = false
-            if pick == PICK_PLAYER {
-                fits = e.species == PLAYER and self.distance_sqr_to(e.x, e.y, e.z) <= within
-            } else if pick == PICK_ADULT {
-                fits = e.species == self.species and not e.baby
-            } else if pick == PICK_FRIENDLY_ADULT {
-                // Of `#followable_friendly_mobs`, as the packs have it (CAL-950), `AdultSensorAnyType`.
-                fits = e.followable and not e.baby
-            } else {
-                fits = e.species == self.species and self.in_love > 0 and e.in_love and not e.panicking
-                // A camel's, both able to parent, `Camel.canMate` (CAL-207).
-                if camel_kind(self.species) {
-                    fits = fits and self.horse_parent() and e.horse_parent
+            var eid = 0
+            if let ni = near_at {
+                eid = self.near[ni].value.id
+                let sp = self.near[ni].value.species
+                if pick == PICK_PLAYER {
+                    fits = sp == PLAYER and self.distance_sqr_to(self.near[ni].value.x, self.near[ni].value.y, self.near[ni].value.z) <= within
+                } else if pick == PICK_ADULT {
+                    fits = sp == self.species and not self.near[ni].value.baby
+                } else if pick == PICK_FRIENDLY_ADULT {
+                    fits = self.near[ni].value.followable and not self.near[ni].value.baby
+                } else {
+                    fits = sp == self.species and self.in_love > 0 and self.near[ni].value.in_love and not self.near[ni].value.panicking
+                    if camel_kind(self.species) {
+                        fits = fits and self.horse_parent() and self.near[ni].value.horse_parent
+                    }
+                    if self.species == SNIFFER {
+                        fits = fits and self.sniffer_mates() and self.near[ni].value.sniffer_mates
+                    }
                 }
-                // A sniffer's, both idle, scenting or happy, `Sniffer.canMate` (CAL-207).
-                if self.species == SNIFFER {
-                    fits = fits and self.sniffer_mates() and e.sniffer_mates
+            } else if let e = self.held_besides(seen.ids[i]) {
+                eid = e.id
+                if pick == PICK_PLAYER {
+                    fits = e.species == PLAYER and self.distance_sqr_to(e.x, e.y, e.z) <= within
+                } else if pick == PICK_ADULT {
+                    fits = e.species == self.species and not e.baby
+                } else if pick == PICK_FRIENDLY_ADULT {
+                    fits = e.followable and not e.baby
+                } else {
+                    fits = e.species == self.species and self.in_love > 0 and e.in_love and not e.panicking
+                    if camel_kind(self.species) {
+                        fits = fits and self.horse_parent() and e.horse_parent
+                    }
+                    if self.species == SNIFFER {
+                        fits = fits and self.sniffer_mates() and e.sniffer_mates
+                    }
                 }
             }
             if fits and self.visible_at(brain, mut seen, i, f, m, blocks) {
-                out = some(e.id)
+                out = some(eid)
                 break
             }
         }
@@ -16871,7 +16930,7 @@ impl Mob {
         if let held = ticking {
             for k in tick_from..held.len() {
                 let i = held[k]
-                self.lent_target = brain.entity(MEMORY_ATTACK_TARGET)
+                self.lent_target = if brain.has(MEMORY_ATTACK_TARGET) { brain.entity(MEMORY_ATTACK_TARGET) } else { none }
                 self.tick_or_stop(mut brain, mut runs[i].deed, now, mut random, lf, f, m, blocks, items, mut wake_ctx.cache, min_y, mut sounds)
                 if old == none and i < brain.run_running.len() {
                     brain.run_running[i] = runs[i].deed.running
@@ -16897,7 +16956,7 @@ impl Mob {
             while i < rlen {
                 let is_on = if use_mask { brain.run_running[i] } else { runs[i].deed.running }
                 if is_on {
-                    self.lent_target = brain.entity(MEMORY_ATTACK_TARGET)
+                    self.lent_target = if brain.has(MEMORY_ATTACK_TARGET) { brain.entity(MEMORY_ATTACK_TARGET) } else { none }
                     self.tick_or_stop(mut brain, mut runs[i].deed, now, mut random, lf, f, m, blocks, items, mut wake_ctx.cache, min_y, mut sounds)
                     if use_mask {
                         brain.run_running[i] = runs[i].deed.running
@@ -17427,11 +17486,19 @@ impl Mob {
                 var seen = lent
                 var from: usize = 0
                 loop {
-                    let (i, held) = self.next_near(search, seen.ids, from) else break
+                    let (i, near_at) = self.next_near(search, seen.ids, from) else break
                     from = i + 1
-                    let e = held.value
-                    if e.species == VILLAGER and e.baby and self.visible_at(brain, mut seen, i, f, m, blocks) {
-                        babies.push(e.id)
+                    var fits = false
+                    var eid = 0
+                    if let ni = near_at {
+                        eid = self.near[ni].value.id
+                        fits = self.near[ni].value.species == VILLAGER and self.near[ni].value.baby
+                    } else if let e = self.near_besides(seen.ids[i]) {
+                        eid = e.id
+                        fits = e.species == VILLAGER and e.baby
+                    }
+                    if fits and self.visible_at(brain, mut seen, i, f, m, blocks) {
+                        babies.push(eid)
                     }
                 }
                 brain.give_back_visible(MEMORY_NEAREST_VISIBLE_LIVING_ENTITIES, seen)
@@ -17443,7 +17510,7 @@ impl Mob {
             // `withinBoxByManhattanDistance` goes; then of its visible living entities it may see,
             // the grown piglins and hoglins, in their order: the first piglin, and how many, and the
             // hoglins, and how many.
-            match self.nearest_repellent(f, blocks, lf.hoglin_repellents, false) {
+            match self.nearest_repellent(lf, f, blocks, lf.hoglin_repellents, false) {
                 some(p) => brain.set(MEMORY_NEAREST_REPELLENT, Memo.Block(p)),
                 none => brain.erase(MEMORY_NEAREST_REPELLENT),
             }
@@ -17519,7 +17586,7 @@ impl Mob {
             // piglins love; the first wither skeleton or wither, its nemesis (CAL-714); and the
             // first zombified piglin or zoglin. Then the grown piglins near it,
             // `findNearbyAdultPiglins`.
-            match self.nearest_repellent(f, blocks, lf.piglin_repellents, true) {
+            match self.nearest_repellent(lf, f, blocks, lf.piglin_repellents, true) {
                 some(p) => brain.set(MEMORY_NEAREST_REPELLENT, Memo.Block(p)),
                 none => brain.erase(MEMORY_NEAREST_REPELLENT),
             }
@@ -17531,6 +17598,8 @@ impl Mob {
             var holding: i32? = none
             var hoglins = 0
             var adults = List<i32>()
+            var near = List<i32>()
+            let single_pass = brain.living_matches_visible
             if let lent = brain.lend_visible(MEMORY_NEAREST_VISIBLE_LIVING_ENTITIES) {
                 var seen = lent
                 for j in 0..seen.ids.len() {
@@ -17542,6 +17611,9 @@ impl Mob {
                         other
                     } else {
                         continue
+                    }
+                    if single_pass and (e.species == PIGLIN_BRUTE or e.species == PIGLIN) and not e.baby {
+                        near.push(id)
                     }
                     if not self.visible_at(brain, mut seen, j, f, m, blocks) {
                         continue
@@ -17576,19 +17648,20 @@ impl Mob {
                 }
                 brain.give_back_visible(MEMORY_NEAREST_VISIBLE_LIVING_ENTITIES, seen)
             }
-            var near = List<i32>()
-            if let living_ids = brain.entities_shared(MEMORY_NEAREST_LIVING_ENTITIES) {
-                for id in living_ids.value {
-                    let k = self.near_place(id)
-                    let e = if let idx = k {
-                        self.near[idx].value
-                    } else if let other = self.near_besides(id) {
-                        other
-                    } else {
-                        continue
-                    }
-                    if (e.species == PIGLIN_BRUTE or e.species == PIGLIN) and not e.baby {
-                        near.push(id)
+            if not single_pass {
+                if let living_ids = brain.entities_shared(MEMORY_NEAREST_LIVING_ENTITIES) {
+                    for id in living_ids.value {
+                        let k = self.near_place(id)
+                        let e = if let idx = k {
+                            self.near[idx].value
+                        } else if let other = self.near_besides(id) {
+                            other
+                        } else {
+                            continue
+                        }
+                        if (e.species == PIGLIN_BRUTE or e.species == PIGLIN) and not e.baby {
+                            near.push(id)
+                        }
                     }
                 }
             }
@@ -17609,7 +17682,7 @@ impl Mob {
             let (_, profession, _) = self.living.data.villager(OWN + 1)
             var sites = List<GlobalPos>()
             if profession == FARMER {
-                let farmland = f.block_named(String("minecraft:farmland")) ?? u32.MAX
+                let farmland = lf.farmland
                 let (cx, cy, cz) = self.block_position()
                 for x in -4..5 {
                     for y in -2..3 {
@@ -17740,66 +17813,115 @@ impl Mob {
         var out: i32? = none
         var from: usize = 0
         loop {
-            let (i, held) = self.next_near(search, seen.ids, from) else break
+            let (i, near_at) = self.next_near(search, seen.ids, from) else break
             from = i + 1
-            let e = held.value
-            if not riders_too and self.living.body.passengers.contains(e.id) {
-                continue
-            }
-            let d = self.distance_sqr_to(e.x, e.y, e.z)
             var fits = false
-            if pick == PICK_SPECIES {
-                fits = e.species == which
-            } else if pick == PICK_BREEDABLE {
-                fits = e.species == which and e.can_breed
-            } else if pick == PICK_CATEGORY {
-                fits = e.category == which
-            } else if pick == PICK_ANY {
-                fits = true
-            } else if pick == PICK_LOVED {
-                fits = e.species == PLAYER and e.loved
-            } else if pick == PICK_NAUTILUS_PREY {
-                // `#nautilus_hostiles` as the packs have it (CAL-1294).
-                fits = e.nautilus_hostile and e.in_water
-            } else if pick == PICK_FROG_FOOD {
-                // `Sensor.isEntityAttackable`, `Frog.canEat`, not among those its tongue couldn't
-                // reach and nearer than 10 (CAL-207).
-                var a = e
-                if brain.entity(MEMORY_ATTACK_TARGET) == some(e.id) {
-                    a.visibility = 1.0
+            var eid = 0
+            if let ni = near_at {
+                eid = self.near[ni].value.id
+                if not riders_too and self.living.body.passengers.contains(eid) {
+                    continue
                 }
-                let unreachable = brain.entities_contains(MEMORY_UNREACHABLE_TONGUE_TARGETS, e.id)
-                fits = e.frog_food and not unreachable and d < 100.0 and self.attackable_near(a) and self.targetable(brain, f, m, blocks, a)
-            } else if pick == PICK_AXOLOTL_PREY {
-                // Within 8, in water, always hostile, `#axolotl_always_hostiles`, or off its
-                // hunting's cooldown its prey, `#axolotl_hunt_targets`, as the packs have them
-                // (CAL-950), and attackable, `Sensor.isEntityAttackable` (CAL-207).
-                var a = e
-                if brain.entity(MEMORY_ATTACK_TARGET) == some(e.id) {
-                    a.visibility = 1.0
+                let d = self.distance_sqr_to(self.near[ni].value.x, self.near[ni].value.y, self.near[ni].value.z)
+                let sp = self.near[ni].value.species
+                if pick == PICK_SPECIES {
+                    fits = sp == which
+                } else if pick == PICK_BREEDABLE {
+                    fits = sp == which and self.near[ni].value.can_breed
+                } else if pick == PICK_CATEGORY {
+                    fits = self.near[ni].value.category == which
+                } else if pick == PICK_ANY {
+                    fits = true
+                } else if pick == PICK_LOVED {
+                    fits = sp == PLAYER and self.near[ni].value.loved
+                } else if pick == PICK_NAUTILUS_PREY {
+                    fits = self.near[ni].value.nautilus_hostile and self.near[ni].value.in_water
+                } else if pick == PICK_FROG_FOOD {
+                    if self.near[ni].value.frog_food and d < 100.0 and not brain.entities_contains(MEMORY_UNREACHABLE_TONGUE_TARGETS, eid) {
+                        var a = self.near[ni].value
+                        if brain.entity(MEMORY_ATTACK_TARGET) == some(eid) {
+                            a.visibility = 1.0
+                        }
+                        fits = self.attackable_near(a) and self.targetable(brain, f, m, blocks, a)
+                    }
+                } else if pick == PICK_AXOLOTL_PREY {
+                    if d <= 64.0 and self.near[ni].value.in_water and (self.near[ni].value.axolotl_hostile or (self.near[ni].value.axolotl_prey and not brain.has(MEMORY_HAS_HUNTING_COOLDOWN))) {
+                        var a = self.near[ni].value
+                        if brain.entity(MEMORY_ATTACK_TARGET) == some(eid) {
+                            a.visibility = 1.0
+                        }
+                        fits = self.attackable_near(a) and self.targetable(brain, f, m, blocks, a)
+                    }
+                } else if pick == PICK_NEMESIS {
+                    fits = sp == WITHER_SKELETON or sp == WITHER_BOSS
+                } else if pick == PICK_TARGET {
+                    fits = brain.entity(MEMORY_ATTACK_TARGET) == some(eid)
+                } else if pick == PICK_ZOGLIN_PREY {
+                    if sp != ZOGLIN and sp != CREEPER {
+                        var a = self.near[ni].value
+                        if brain.entity(MEMORY_ATTACK_TARGET) == some(eid) {
+                            a.visibility = 1.0
+                        }
+                        fits = self.attackable_near(a) and self.targetable(brain, f, m, blocks, a)
+                    }
+                } else {
+                    let h = hostile_distance(sp)
+                    fits = h > 0.0 and d <= h * h
                 }
-                fits = d <= 64.0 and e.in_water and (e.axolotl_hostile or (e.axolotl_prey and not brain.has(MEMORY_HAS_HUNTING_COOLDOWN))) and self.attackable_near(a) and self.targetable(brain, f, m, blocks, a)
-            } else if pick == PICK_NEMESIS {
-                fits = e.species == WITHER_SKELETON or e.species == WITHER_BOSS
-            } else if pick == PICK_TARGET {
-                // What it attacks, `WardenAi.isTarget` (CAL-207).
-                fits = brain.entity(MEMORY_ATTACK_TARGET) == some(e.id)
-            } else if pick == PICK_ZOGLIN_PREY {
-                // `Sensor.isEntityAttackable`: its invisibility not tested where it's its target.
-                var a = e
-                if brain.entity(MEMORY_ATTACK_TARGET) == some(e.id) {
-                    a.visibility = 1.0
+                if fits and within >= 0.0 {
+                    fits = d <= within
                 }
-                fits = e.species != ZOGLIN and e.species != CREEPER and self.attackable_near(a) and self.targetable(brain, f, m, blocks, a)
-            } else {
-                let h = hostile_distance(e.species)
-                fits = h > 0.0 and d <= h * h
-            }
-            if fits and within >= 0.0 {
-                fits = d <= within
+            } else if let e = self.held_besides(seen.ids[i]) {
+                eid = e.id
+                if not riders_too and self.living.body.passengers.contains(eid) {
+                    continue
+                }
+                let d = self.distance_sqr_to(e.x, e.y, e.z)
+                if pick == PICK_SPECIES {
+                    fits = e.species == which
+                } else if pick == PICK_BREEDABLE {
+                    fits = e.species == which and e.can_breed
+                } else if pick == PICK_CATEGORY {
+                    fits = e.category == which
+                } else if pick == PICK_ANY {
+                    fits = true
+                } else if pick == PICK_LOVED {
+                    fits = e.species == PLAYER and e.loved
+                } else if pick == PICK_NAUTILUS_PREY {
+                    fits = e.nautilus_hostile and e.in_water
+                } else if pick == PICK_FROG_FOOD {
+                    var a = e
+                    if brain.entity(MEMORY_ATTACK_TARGET) == some(eid) {
+                        a.visibility = 1.0
+                    }
+                    let unreachable = brain.entities_contains(MEMORY_UNREACHABLE_TONGUE_TARGETS, eid)
+                    fits = e.frog_food and not unreachable and d < 100.0 and self.attackable_near(a) and self.targetable(brain, f, m, blocks, a)
+                } else if pick == PICK_AXOLOTL_PREY {
+                    var a = e
+                    if brain.entity(MEMORY_ATTACK_TARGET) == some(eid) {
+                        a.visibility = 1.0
+                    }
+                    fits = d <= 64.0 and e.in_water and (e.axolotl_hostile or (e.axolotl_prey and not brain.has(MEMORY_HAS_HUNTING_COOLDOWN))) and self.attackable_near(a) and self.targetable(brain, f, m, blocks, a)
+                } else if pick == PICK_NEMESIS {
+                    fits = e.species == WITHER_SKELETON or e.species == WITHER_BOSS
+                } else if pick == PICK_TARGET {
+                    fits = brain.entity(MEMORY_ATTACK_TARGET) == some(eid)
+                } else if pick == PICK_ZOGLIN_PREY {
+                    var a = e
+                    if brain.entity(MEMORY_ATTACK_TARGET) == some(eid) {
+                        a.visibility = 1.0
+                    }
+                    fits = e.species != ZOGLIN and e.species != CREEPER and self.attackable_near(a) and self.targetable(brain, f, m, blocks, a)
+                } else {
+                    let h = hostile_distance(e.species)
+                    fits = h > 0.0 and d <= h * h
+                }
+                if fits and within >= 0.0 {
+                    fits = d <= within
+                }
             }
             if fits and self.visible_at(brain, mut seen, i, f, m, blocks) {
-                out = some(e.id)
+                out = some(eid)
                 break
             }
         }
@@ -17822,24 +17944,38 @@ impl Mob {
         var in_range: i32? = none
         var from: usize = 0
         loop {
-            let (i, held) = self.next_near(search, seen.ids, from) else break
+            let (i, near_at) = self.next_near(search, seen.ids, from) else break
             from = i + 1
-            let e = held.value
-            let fits = if pick == PICK_BREEDABLE { e.species == which and e.can_breed } else { e.species == which }
+            var fits = false
+            var eid = 0
+            var d = 0.0
+            if let ni = near_at {
+                let sp = self.near[ni].value.species
+                fits = if pick == PICK_BREEDABLE { sp == which and self.near[ni].value.can_breed } else { sp == which }
+                if fits {
+                    eid = self.near[ni].value.id
+                    d = self.distance_sqr_to(self.near[ni].value.x, self.near[ni].value.y, self.near[ni].value.z)
+                }
+            } else if let e = self.held_besides(seen.ids[i]) {
+                fits = if pick == PICK_BREEDABLE { e.species == which and e.can_breed } else { e.species == which }
+                if fits {
+                    eid = e.id
+                    d = self.distance_sqr_to(e.x, e.y, e.z)
+                }
+            }
             if not fits {
                 continue
             }
-            let d = self.distance_sqr_to(e.x, e.y, e.z)
             if not any_found {
                 if self.visible_at(brain, mut seen, i, f, m, blocks) {
                     any_found = true
                     if d <= within {
-                        in_range = some(e.id)
+                        in_range = some(eid)
                         break
                     }
                 }
             } else if d <= within and self.visible_at(brain, mut seen, i, f, m, blocks) {
-                in_range = some(e.id)
+                in_range = some(eid)
                 break
             }
         }
@@ -18791,7 +18927,7 @@ impl Mob {
             },
             Behavior.FindLandNear(land) => {
                 let (range, speed) = land
-                return self.find_land_near(mut brain, mut keep, now, range, speed, f, m, blocks)
+                return self.find_land_near(mut brain, mut keep, now, range, speed, lf, f, m, blocks)
             },
             Behavior.FindLiquid(found) => {
                 let (range, speed) = found
@@ -23578,10 +23714,10 @@ impl Mob {
     // distance across from it with nothing to collide with there, over something to collide with,
     // beside, north, east, south or west, air over the tag's fluid, looked and walked to, all the
     // way.
-    fn find_land_near<B: CollisionBlocks>(self, brain: mut Brain, keep: mut Keep, now: i64, range: i32, speed: f32, f: Facts, m: MovementStates, blocks: B) -> bool {
+    fn find_land_near<B: CollisionBlocks>(self, brain: mut Brain, keep: mut Keep, now: i64, range: i32, speed: f32, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B) -> bool {
         let (bx, by, bz) = self.block_position()
         let here = state_at(blocks, bx, by, bz)
-        if f.is_source(here) and f.fluid_in(here, String("minecraft:frog_tries_to_find_land_near")) {
+        if f.is_source(here) and (lf.frog_land_near_fluids & (1u32 << f.fluid(here))) != 0u32 {
             return false
         }
         if now < keep.next_ok {
@@ -23591,7 +23727,7 @@ impl Mob {
         var mover = self.living.body.mover()
         mover.walks_on_snow = self.living.walks_on_snow()
         let offsets = manhattan_box(range, range, range, range * 3)
-        let sides: List<(i32, i32)> = [(0, -1), (1, 0), (0, 1), (-1, 0)]
+        let sides = [(0, -1), (1, 0), (0, 1), (-1, 0)]
         var i = 0usize
         var found = false
         while i + 2 < offsets.len() and not found {
@@ -23605,9 +23741,10 @@ impl Mob {
             if not m.collision_empty_for(f, blocks, state_at(blocks, x, y, z), x, y, z, mover) or m.collision_empty_for(f, blocks, state_at(blocks, x, y - 1, z), x, y, z, mover) {
                 continue
             }
-            for (dx, dz) in sides {
+            for s in 0usize..4 {
+                let (dx, dz) = sides[s]
                 let under = state_at(blocks, x + dx, y - 1, z + dz)
-                if f.is_air(state_at(blocks, x + dx, y, z + dz)) and f.is_source(under) and f.fluid_in(under, String("minecraft:frog_tries_to_find_land_near")) {
+                if f.is_air(state_at(blocks, x + dx, y, z + dz)) and f.is_source(under) and (lf.frog_land_near_fluids & (1u32 << f.fluid(under))) != 0u32 {
                     brain.set(MEMORY_LOOK_TARGET, Memo.Look(Tracker.Block(Spot.of_block(x, y, z))))
                     brain.set(MEMORY_WALK_TARGET, Memo.Walk(Walk { target: Tracker.Block(Spot.of_block(x, y, z)), speed: speed, close_enough: 0 }))
                     found = true
@@ -23628,7 +23765,7 @@ impl Mob {
     fn find_liquid<B: CollisionBlocks>(self, brain: mut Brain, keep: mut Keep, now: i64, range: i32, speed: f32, lf: LivingFacts, f: Facts, blocks: B) -> bool {
         let (bx, by, bz) = self.block_position()
         let here = state_at(blocks, bx, by, bz)
-        if f.is_source(here) and f.fluid_in(here, String("minecraft:axolotl_tries_to_find")) {
+        if f.is_source(here) and (lf.axolotl_find_fluids & (1u32 << f.fluid(here))) != 0u32 {
             return false
         }
         if now < keep.next_ok {
@@ -23649,7 +23786,7 @@ impl Mob {
                 continue
             }
             let state = state_at(blocks, x, y, z)
-            if not f.is_a(f.block(state), "LiquidBlock") or not f.is_source(state) or not f.fluid_in(state, String("minecraft:axolotl_tries_to_find")) {
+            if not f.in_set(state, lf.liquid_blocks) or not f.is_source(state) or (lf.axolotl_find_fluids & (1u32 << f.fluid(state))) == 0u32 {
                 continue
             }
             if f.is_air(state_at(blocks, x, y + 1, z)) {
@@ -25294,22 +25431,18 @@ impl Mob {
     // The first block of `set` within 8 across and 4 up or down of it by Manhattan distance, in the
     // order `withinBoxByManhattanDistance` goes, `findBlocksInBoxByManhattanDistance`; where
     // `soul_lit`, a soul campfire only lit, `PiglinSpecificSensor.isValidRepellent` (CAL-200).
-    fn nearest_repellent<B: CollisionBlocks>(self, f: Facts, blocks: B, set: BlockSet, soul_lit: bool) -> BlockPos? {
+    fn nearest_repellent<B: CollisionBlocks>(self, lf: LivingFacts, f: Facts, blocks: B, set: BlockSet, soul_lit: bool) -> BlockPos? {
         let (bx, by, bz) = self.block_position()
-        let offsets = manhattan_box(8, 4, 8, 20)
-        if none_about(f, blocks, offsets, (bx, by, bz), (8, 4), false, set) {
+        if none_about(f, blocks, lf.repellent_offsets.value, (bx, by, bz), (8, 4), false, set) {
             return none
         }
-        let soul = if soul_lit { f.block_named(String("minecraft:soul_campfire")) } else { none }
+        let soul = if soul_lit { lf.soul_campfire } else { u32.MAX }
         var i = 0usize
-        while i < offsets.len() {
-            let (x, y, z) = (bx + offsets[i], by + offsets[i + 1], bz + offsets[i + 2])
+        while i < lf.repellent_offsets.value.len() {
+            let (x, y, z) = (bx + lf.repellent_offsets.value[i], by + lf.repellent_offsets.value[i + 1], bz + lf.repellent_offsets.value[i + 2])
             let state = state_at(blocks, x, y, z)
             if f.in_set(state, set) {
-                var unlit = false
-                if let b = soul {
-                    unlit = f.block(state) == b and not f.get_bool(state, String("lit"))
-                }
+                let unlit = soul != u32.MAX and f.block(state) == soul and not f.get_bool(state, String("lit"))
                 if not unlit {
                     return some(BlockPos { x: x, y: y, z: z })
                 }
@@ -33841,7 +33974,7 @@ impl Mob {
                 }
                 if not hit and self.living.body.x_rot > 0.0f32 and self.living.body.on_ground and f32.nearest(self.living.body.vy) != 0.0f32 {
                     let (bx, by, bz) = self.block_position()
-                    if some(f.block(state_at(blocks, bx, by, bz))) == f.block_named(String("minecraft:snow")) {
+                    if f.block(state_at(blocks, bx, by, bz)) == lf.snow_layer {
                         self.living.body.x_rot = 60.0f32
                         self.target_to(none)
                         self.set_fox_flag(FOX_FACEPLANTED, true)
