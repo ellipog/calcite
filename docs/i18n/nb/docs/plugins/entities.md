@@ -92,6 +92,7 @@ Alle kall som tar en entitet, kan også gi `stale_handle` for en entitet som er 
 | `entity_remove_effect(entity, effect)` | Fjerner en mob-effekt. | `bad_argument` for noe som ikke er en mob-effekt. `out_of_region`. |
 | `entity_nbt_read(entity)` | Entitetens NBT slik `/data get entity` viser den. | `out_of_region`. `budget_exceeded` over 1 MiB. |
 | `entity_nbt_merge(entity, nbt)` | Fletter NBT inn i entiteten som med `/data merge entity`. | `denied` for en spiller. `bad_layout` for byte som ikke er én NBT-tagg, `bad_argument` for en tagg som ikke er sammensatt. `out_of_region`. `budget_exceeded` over 1 MiB. |
+| `entity_nbt_remove(entity, name)` | Fjerner ett felt når endringen utføres. Bruk `Owner` for å la alle plukke opp en gjenstand på bakken. Punktum er en del av navnet. Hvis feltet mangler, skjer ingenting. Entiteten kan lagre en standardverdi neste gang. | `denied` for en spiller eller for `id`, `UUID` eller `Pos`. `bad_argument` hvis navnet er tomt eller lengre enn 65535 byte. `out_of_region`. |
 
 Kallene som endrer noe, gir også `wrong_phase` der det ikke er lov å endre entiteter, for eksempel i en tillatelsessjekk. I et `"mob_ai"`-kall virker endringer av entiteter som allerede finnes, bare på moben som handler ([mob-AI](providers.md#mob-ai)).
 

@@ -472,3 +472,22 @@ int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint
 | `at` | [`layout:Vec3`](types.md#vec3) | A finite point within the world, ignored when `use_point` is false. |
 
 Returns 0 on success.
+
+## entity_nbt_remove
+
+Removes one top-level NBT field when the change runs. A missing field does nothing.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 481 | 1.92 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity in this region. |
+| `name` | `str` | A literal field name, 1 to 65535 bytes. |
+
+Returns 0 on success.

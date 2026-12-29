@@ -472,3 +472,22 @@ int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint
 | `at` | [`layout:Vec3`](types.md#vec3) | Et punkt med endelige koordinater i verdenen. Ignoreres når `use_point` er usann. |
 
 Returnerer 0 når kallet lykkes.
+
+## entity_nbt_remove
+
+Fjerner ett NBT-felt på øverste nivå når endringen utføres. Hvis feltet mangler, skjer ingenting.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 481 | 1.92 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten i denne regionen. |
+| `name` | `str` | Et bokstavelig feltnavn på 1 til 65535 byte. |
+
+Returnerer 0 når kallet lykkes.

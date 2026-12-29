@@ -92,6 +92,7 @@ Todas las llamadas que reciben una entidad también pueden fallar con `stale_han
 | `entity_remove_effect(entity, effect)` | Quita un efecto. | `bad_argument` para algo que no es un efecto. `out_of_region`. |
 | `entity_nbt_read(entity)` | El NBT de la entidad, tal como lo muestra `/data get entity`. | `out_of_region`. `budget_exceeded` por encima de 1 MiB. |
 | `entity_nbt_merge(entity, nbt)` | Combina NBT con el de la entidad, como hace `/data merge entity`. | `denied` para un jugador. `bad_layout` para bytes que no son una única etiqueta NBT, `bad_argument` para una que no es un compuesto. `out_of_region`. `budget_exceeded` por encima de 1 MiB. |
+| `entity_nbt_remove(entity, name)` | Elimina un campo al aplicar el cambio. Usa `Owner` para que cualquiera pueda recoger un objeto tirado. Los puntos forman parte del nombre. Si falta el campo, no hace nada. La entidad puede guardar un valor predeterminado la próxima vez. | `denied` para un jugador o para `id`, `UUID` o `Pos`. `bad_argument` si el nombre está vacío o supera los 65535 bytes. `out_of_region`. |
 
 Los cambios también devuelven `wrong_phase` donde una llamada no puede cambiar entidades, como en una comprobación de permisos. En una llamada `"mob_ai"`, los que se hacen a una entidad que ya está ahí solo funcionan con el mob que actúa ([IA de mobs](providers.md#mob-ai)).
 

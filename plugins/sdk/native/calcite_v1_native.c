@@ -3888,4 +3888,12 @@ int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t
     return t->item_crafting_remainder(t->host, ctx, item, out);
 }
 
+int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 481u || (size_t)t->struct_size < offsetof(CalciteHostV1, entity_nbt_remove) + sizeof(t->entity_nbt_remove) || t->entity_nbt_remove == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->entity_nbt_remove(t->host, ctx, entity, name_ptr, name_len);
+}
+
 #endif

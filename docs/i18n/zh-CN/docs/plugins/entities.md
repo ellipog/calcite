@@ -92,6 +92,7 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 | `entity_remove_effect(entity, effect)` | 移除状态效果。 | 传入的不是状态效果时返回 `bad_argument`。`out_of_region`。 |
 | `entity_nbt_read(entity)` | 实体的 NBT，与 `/data get entity` 显示的相同。 | `out_of_region`。超过 1 MiB 时返回 `budget_exceeded`。 |
 | `entity_nbt_merge(entity, nbt)` | 将 NBT 合并到实体中，与 `/data merge entity` 相同。 | 对玩家返回 `denied`。字节不是单个 NBT 标签时返回 `bad_layout`，不是复合标签时返回 `bad_argument`。`out_of_region`。超过 1 MiB 时返回 `budget_exceeded`。 |
+| `entity_nbt_remove(entity, name)` | 在应用更改时删除一个字段。使用 `Owner` 可让所有人拾取掉落物。点号也是名称的一部分。字段不存在时不做任何操作。实体下次保存时可能会写入默认值。 | 对于玩家或 `id`、`UUID`、`Pos`，返回 `denied`。名称为空或超过 65535 字节时返回 `bad_argument`。`out_of_region`。 |
 
 在不能更改实体的调用中（例如权限检查），这些更改还会返回 `wrong_phase`。在 `"mob_ai"` 调用中，对已存在实体的更改只对正在行动的生物有效（[生物 AI](providers.md#mob-ai)）。
 

@@ -472,3 +472,22 @@ int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint
 | `at` | [`layout:Vec3`](types.md#vec3) | ワールド内の有限な座標。`use_point` が偽なら無視します。 |
 
 成功時は 0 を返します。
+
+## entity_nbt_remove
+
+変更の適用時に最上位の NBT フィールドを 1 つ削除します。存在しない場合は何もしません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 481 | 1.92 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | このリージョンのエンティティ。 |
+| `name` | `str` | 1 から 65535 バイトのフィールド名。文字どおりに扱います。 |
+
+成功時は 0 を返します。

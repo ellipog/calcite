@@ -92,6 +92,7 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 | `entity_remove_effect(entity, effect)` | ステータス効果を取り除きます。 | ステータス効果でないものは `bad_argument`。`out_of_region`。 |
 | `entity_nbt_read(entity)` | `/data get entity` で表示されるエンティティの NBT。 | `out_of_region`。1 MiB を超えると `budget_exceeded`。 |
 | `entity_nbt_merge(entity, nbt)` | `/data merge entity` と同じように、NBT をエンティティにマージします。 | プレイヤーは `denied`。1 つの NBT タグでないバイト列は `bad_layout`、コンパウンドでないタグは `bad_argument`。`out_of_region`。1 MiB を超えると `budget_exceeded`。 |
+| `entity_nbt_remove(entity, name)` | 変更を適用するときにフィールドを 1 つ削除します。落ちているアイテムを誰でも拾えるようにするには `Owner` を指定します。ドットも名前の一部です。フィールドがない場合は何もしません。次回の保存時に既定値が書き込まれることがあります。 | プレイヤーまたは `id`、`UUID`、`Pos` には `denied`。名前が空または 65535 バイトを超える場合は `bad_argument`。`out_of_region`。 |
 
 変更の呼び出しは、パーミッションチェックなど、エンティティを変更できない呼び出しの中では `wrong_phase` も返します。`"mob_ai"` の呼び出しの中では、すでに存在するエンティティを変更する呼び出しは、行動しているモブに対してだけ使えます（[モブの AI](providers.md#mob-ai)）。
 

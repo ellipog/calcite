@@ -92,6 +92,7 @@ Toda chamada que recebe uma entidade também pode falhar com `stale_handle` para
 | `entity_remove_effect(entity, effect)` | Remove um efeito. | `bad_argument` para algo que não é um efeito. `out_of_region`. |
 | `entity_nbt_read(entity)` | O NBT da entidade, como `/data get entity` o mostra. | `out_of_region`. `budget_exceeded` acima de 1 MiB. |
 | `entity_nbt_merge(entity, nbt)` | Mescla NBT na entidade, como `/data merge entity` faz. | `denied` para um jogador. `bad_layout` para bytes que não são uma única tag NBT, `bad_argument` para uma que não é um composto. `out_of_region`. `budget_exceeded` acima de 1 MiB. |
+| `entity_nbt_remove(entity, name)` | Remove um campo ao aplicar a alteração. Use `Owner` para permitir que qualquer um recolha um item no chão. Pontos fazem parte do nome. Se o campo não existir, nada muda. A entidade pode gravar um valor padrão na próxima vez. | `denied` para um jogador ou para `id`, `UUID` ou `Pos`. `bad_argument` se o nome estiver vazio ou passar de 65535 bytes. `out_of_region`. |
 
 As alterações também retornam `wrong_phase` onde uma chamada não pode alterar entidades, como em uma verificação de permissão. Em uma chamada `"mob_ai"`, as feitas em uma entidade que já existe só funcionam com o mob que age ([IA de mobs](providers.md#mob-ai)).
 
