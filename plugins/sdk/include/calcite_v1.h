@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 111u
-#define CALCITE_V1_ABI_VERSION 0x1006fu
-#define CALCITE_V1_FN_COUNT 493u
+#define CALCITE_V1_ABI_MINOR 112u
+#define CALCITE_V1_ABI_VERSION 0x10070u
+#define CALCITE_V1_FN_COUNT 496u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2556,6 +2556,9 @@ typedef struct CalciteHostV1 {
     int32_t (*live_sign_editor)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_sign_editor_set)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
     int32_t (*synced_entry_name)(void* host, uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_ally_rules)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_set_ally_rule)(void* host, uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+    int32_t (*player_remove_ally_rule)(void* host, uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5004,6 +5007,16 @@ CALCITE_V1_IMPORT("live_sign_editor_set") int32_t calcite_v1_live_sign_editor_se
  * registry outside that set. (ID 492)
  */
 CALCITE_V1_IMPORT("synced_entry_name") int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+/* Reads this plugin's temporary ally rules for a player, including edits in this call. (ID 493) */
+CALCITE_V1_IMPORT("player_ally_rules") int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+/* Adds or replaces a rule for a player. Alliance checks include mobs and armor stands on the named
+ * team while it exists. Membership and PvP stay the same. A fifth key across all plugins gives
+ * `budget_exceeded`. Later versions may allow more. Rules expire on disconnect, plugin disable or
+ * reload, or server restart. (ID 494)
+ */
+CALCITE_V1_IMPORT("player_set_ally_rule") int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+/* Removes this plugin's rule for a player. A missing key has no effect. (ID 495) */
+CALCITE_V1_IMPORT("player_remove_ally_rule") int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

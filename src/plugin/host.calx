@@ -945,11 +945,46 @@ pub const ENCHANTMENT_STACKS_MINOR: u32 = 56
 // A spinning player isn't checked for floating, so a plugin's spin has an end.
 const MAX_SPIN_TICKS: i32 = 1200
 
+/// A connection's temporary allies. A key belongs to one plugin instance. An empty team
+/// is an instruction to remove that key and is never kept in the directory.
+pub struct AllyRule {
+    pub owner: u32
+    pub epoch: u64
+    pub key: String
+    pub team: String
+}
+
+impl AllyRule {
+    fn same_key(self, other: AllyRule) -> bool {
+        return self.owner == other.owner and self.epoch == other.epoch and self.key == other.key
+    }
+
+    // Each player's Allegiance has room for four team serials, across all plugins.
+    fn fits(self, rules: Shared<List<AllyRule>>?) -> bool {
+        let held = rules else return true
+        return self.team.is_empty() or held.value.len() < 4 or held.value.any(|other| self.same_key(other))
+    }
+
+    /// Project and commit one edit, preserving other plugins' keys even across a stale view.
+    pub fn apply(self, rules: mut Shared<List<AllyRule>>?) {
+        var next = if let held = rules { held.value.copy() } else { List<AllyRule>() }
+        if let at = next.position(|other| self.same_key(other)) {
+            if self.team.is_empty() { _ = next.remove(at) }
+            else { next[at] = self.copy() }
+        } else {
+            if self.team.is_empty() or next.len() >= 4 { return }
+            next.push(self.copy())
+        }
+        rules = if next.is_empty() { none } else { some(Shared(next)) }
+    }
+}
+
 pub enum PlayerChange {
     Create(String)
     Remove(String)
     Format(String, i32, String, String)
     Membership(u64, String)
+    Ally(u64, AllyRule)
     Prefix(u64, String)
     Suffix(u64, String)
     PrefixLayer(u64, String)
@@ -1093,6 +1128,15 @@ fn read_post_effects(bytes: List<u8>) -> PostEffects ! i32 {
 // A level, bar and total a player could have: the bar short of full, as a full one is a level.
 fn valid_experience(s: ExperienceStatus) -> bool {
     return s.level >= 0 and s.level <= MAX_XP_LEVEL and s.progress >= 0.0f32 and s.progress < 1.0f32 and s.total >= 0
+}
+
+// A name `/team add` takes, which can be longer than `player_set_team` allows.
+fn ally_team(name: String) -> bool {
+    if name.is_empty() or name.len() > 128 { return false }
+    for b in name.to_bytes() {
+        if not ((b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'.' or b == b'_' or b == b'-' or b == b'+') { return false }
+    }
+    return true
 }
 
 fn valid_team(name: String) -> bool {
@@ -2333,6 +2377,7 @@ pub struct OnlinePlayer {
     pub prefix: Tag? = none
     pub suffix: Tag? = none
     pub skin: Shared<ProfileProperty>? = none
+    pub ally_rules: Shared<List<AllyRule>>? = none
     pub skin_full: bool = false
     // A removed player can still be connected while awaiting respawn.
     pub removed: bool = false
@@ -2891,6 +2936,7 @@ impl Bindings {
     // (CAL-2839).
     pub fn project_player(mut self, change: PlayerChange) {
         let raw = match change {
+            PlayerChange.Ally(id, _) => id,
             PlayerChange.Visibility(id, _, _, _, _) => id,
             PlayerChange.Teleport(id, _) => id,
             PlayerChange.Handoff(id, _) => if self.whole { id } else { return },
@@ -2908,6 +2954,10 @@ impl Bindings {
         var players = directory.value.copy()
         for p in mut players {
             if p.info.player != raw { continue }
+            if let PlayerChange.Ally(_, rule) = change {
+                rule.apply(mut p.ally_rules)
+                break
+            }
             if let PlayerChange.Visibility(_, world, owner, revision, ticks) = change {
                 if let v = mut p.visibility {
                     if p.info.world == world and v.lease.permits(owner, revision) {
@@ -4580,6 +4630,29 @@ impl CoreHost {
             if p.name.to_lower_root() == wanted { return some(p.copy()) }
         }
         return none
+    }
+
+    fn ally_owner(self) -> (u32, u64) {
+        let s = unsafe { state_at(self.state) }
+        let owner = (s.value.bindings!.plugin, s.value.reload_epoch)
+        unsafe { _ = s.into_ptr() }
+        return owner
+    }
+
+    fn change_ally_rule(mut self, ctx: CtxToken, player: AbiHandle, key: String, team: String) -> i32 {
+        // The dead have rules too, for when they're back.
+        let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
+        if p.departing { return STATUS_STALE_HANDLE }
+        if key.len() > 128 { return STATUS_BAD_ARGUMENT }
+        let ok(id) = Identifier.parse(key.copy()) else return STATUS_BAD_ARGUMENT
+        if id.path.is_empty() or id.to_string() != key { return STATUS_BAD_ARGUMENT }
+        var plugin = String()
+        _ = self.plugin_id(ctx, mut plugin)
+        if id.namespace != plugin { return STATUS_DENIED }
+        let (owner, epoch) = self.ally_owner()
+        let rule = AllyRule { owner: owner, epoch: epoch, key: key.copy(), team: team.copy() }
+        if not rule.fits(p.ally_rules) { return STATUS_BUDGET_EXCEEDED }
+        return self.queue_player(PlayerChange.Ally(player.raw, rule), key.len() + team.len(), some(player))
     }
 
     fn queue_player(self, change: own PlayerChange, bytes: usize, target: AbiHandle? = none) -> i32 {
@@ -7782,6 +7855,33 @@ impl HostV1 for CoreHost {
     fn player_set_team(mut self, ctx: CtxToken, player: AbiHandle, team: String) -> i32 {
         if not team.is_empty() and not valid_team(team) { return STATUS_BAD_ARGUMENT }
         return self.queue_player(PlayerChange.Membership(player.raw, team.copy()), team.len(), some(player))
+    }
+
+    fn player_ally_rules(mut self, ctx: CtxToken, player: AbiHandle, out: mut List<u8>) -> i32 {
+        let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
+        if p.departing { return STATUS_STALE_HANDLE }
+        var entries = JavaHashMap<String, Tag>()
+        if let rules = p.ally_rules {
+            let (owner, epoch) = self.ally_owner()
+            for rule in rules.value {
+                if rule.owner == owner and rule.epoch == epoch {
+                    var fields = JavaHashMap<String, Tag>()
+                    fields.insert(String("team"), Tag.Str(rule.team.copy()))
+                    entries.insert(rule.key.copy(), Tag.Compound(fields))
+                }
+            }
+        }
+        if let err(_) = Tag.Compound(entries).write_any(mut out) { return STATUS_INTERNAL }
+        return STATUS_OK
+    }
+
+    fn player_set_ally_rule(mut self, ctx: CtxToken, player: AbiHandle, key: String, team: String) -> i32 {
+        if not ally_team(team) { return STATUS_BAD_ARGUMENT }
+        return self.change_ally_rule(ctx, player, key, team)
+    }
+
+    fn player_remove_ally_rule(mut self, ctx: CtxToken, player: AbiHandle, key: String) -> i32 {
+        return self.change_ally_rule(ctx, player, key, String())
     }
 
     fn player_set_prefix(mut self, ctx: CtxToken, player: AbiHandle, prefix: String) -> i32 {
