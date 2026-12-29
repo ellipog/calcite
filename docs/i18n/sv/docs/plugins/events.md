@@ -255,7 +255,7 @@ En tick utlöser högst 16 `"status_ping"`- och 16 `"pre_auth"`-händelser, så 
 | `"command_preprocess"` | ja | `player`?, `command`* |
 | `"player_sign_command"` | ja | `player`, `world`, `pos`, `front`, `command`* |
 | `"player_interact_block"` | ja | `player`, `pos`, `face`, `hand`, `item`? |
-| `"player_interact_entity"` | ja | `player`, `entity`, `hand` |
+| `"player_interact_entity"` | ja | `player`, `entity`, `hand`, `drop_leads`* |
 | `"player_attack_block"` | ja | `player`, `world`, `pos`, `face`, `state`, `item`? |
 | `"player_attack_entity"` | ja | `player`, `entity` |
 | `"player_boxes_changed"` | nej | `player`, `world`, `change` |
@@ -295,6 +295,8 @@ För att dölja ett meddelande för vissa spelare sätter du `excluded_recipient
 `"player_sign_command"` körs i spelarens region före varje `run_command`-åtgärd på den sida av skylten som spelaren klickade på. `front` är sant för framsidan. Skylten måste tillåta operatörsfunktioner. Kommandot körs från skyltens mitt med spelledarens behörighet. Bara ett plugin med `console` får ändra `command`. Samma regler för snedstreck gäller som för `"command_preprocess"`. Om du avbryter stoppas raden och resten av åtgärderna för klicket. Detsamma händer om en hanterare misslyckas, gör slut på sin budget eller lämnar ett kommando som servern avvisar. En senare hanterare kan inte häva avbrottet, och att försöka ger `denied`. Effekterna av tidigare rader och eventuell färg eller vax som redan lagts på finns kvar. En skrivning till spelarens inventarium under anropet ger `conflict`.
 
 Block-, föremåls- och entitetsinteraktioner körs på klientens budget. Att avbryta en block- eller entitetsinteraktion hoppar över dess vanliga åtgärd. I en hanterare för `"player_interact_entity"` läser `entity_snapshot` entiteten som spelaren klickade på.
+
+Från API 1.90 börjar `drop_leads` på `true` för varje `"player_interact_entity"`. Använd `try ctx.event_set_field("drop_leads", to_bytes(Tag.Byte(0)))` för att lossa kopplen utan att de faller som föremål. Klipper du av flera koppel vid samma knut på ett staket slits saxen fortfarande bara en gång. Med `true` gäller de vanliga reglerna. Lossar du ditt eget koppel i kreativt läge släpps fortfarande ingenting. Detta påverkar varken automater eller koppel som går av på grund av avståndet.
 
 `"player_attack_block"` är ett vänsterklick på ett block, innan något händer med det: innan ett notblock spelar, redstonemalm lyser upp eller den första sprickan syns. Den kommer en gång varje gång en spelare börjar på ett block, inte för varje tick som spelaren gräver, och i kreativt läge för varje block som bryts. Använd den till ett verktyg som markerar eller undersöker block, eller för att hindra ett notblock från att spela. För att hindra att ett block bryts avbryter du `"player_break_check"` eller använder en [box](worlds-and-blocks.md#protect-log-and-edit-a-world), eftersom en ändrad klient kan avsluta ett grävande som den aldrig påbörjade. I kreativt läge kommer den också med ett svärd i handen, som inte bryter något där. Att avbryta avslutar grävandet. Spelaren får tillbaka blocket och det som finns i det, och ingen annan ser någon spricka. Spelarens egen klient ritar sprickor så länge knappen hålls nere, vilket en server inte kan stoppa, och när den tror att blocket är brutet börjar den om, så händelsen kommer igen. En åskådare, eller en spelare i äventyrsläge vars verktyg inte kan bryta blocket, skickar inte mer än en `"player_swing"`.
 

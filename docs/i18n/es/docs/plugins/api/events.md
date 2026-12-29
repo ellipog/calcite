@@ -213,6 +213,7 @@ Un jugador usó un objeto en una entidad o hizo clic en ella con la mano vacía.
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | La mano que se usó. |
+| `drop_leads` | `bool` | sí | Indica si las riendas que se sueltan con este clic caen como objetos. El valor inicial es `true`. Usa `false` para evitar que caigan sin cancelar el clic. Desde 1.90. |
 
 ## block_break
 

@@ -255,7 +255,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | `"command_preprocess"` | 是 | `player`?、`command`* |
 | `"player_sign_command"` | 是 | `player`、`world`、`pos`、`front`、`command`* |
 | `"player_interact_block"` | 是 | `player`、`pos`、`face`、`hand`、`item`? |
-| `"player_interact_entity"` | 是 | `player`、`entity`、`hand` |
+| `"player_interact_entity"` | 是 | `player`、`entity`、`hand`、`drop_leads`* |
 | `"player_attack_block"` | 是 | `player`、`world`、`pos`、`face`、`state`、`item`? |
 | `"player_attack_entity"` | 是 | `player`、`entity` |
 | `"player_boxes_changed"` | 否 | `player`、`world`、`change` |
@@ -295,6 +295,8 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 玩家点击告示牌时，所点一面上的每个 `run_command` 操作都会在执行前在玩家所在区域触发 `"player_sign_command"`。点击正面时 `front` 为真。告示牌必须允许使用管理员功能。命令以游戏管理员权限从告示牌中心执行。只有具备 `console` 权限的插件才能修改 `command`。斜杠规则与 `"command_preprocess"` 相同。取消会阻止当前行及本次点击的后续操作。如果处理函数失败、耗尽预算，或留下服务器拒绝的命令，结果也一样。后续处理函数无法撤销取消，尝试撤销会返回 `denied`。之前的行以及已应用的染色或涂蜡仍然生效。处理期间写入该玩家的物品栏会返回 `conflict`。
 
 方块、物品和实体交互使用客户端预算。取消方块或实体交互会跳过原本的操作。在 `"player_interact_entity"` 处理函数中，`entity_snapshot` 可以读取被点击的实体。
+
+从 API 1.90 起，每次 `"player_interact_entity"` 事件开始时，`drop_leads` 均为 `true`。调用 `try ctx.event_set_field("drop_leads", to_bytes(Tag.Byte(0)))` 即可解开连接而不掉落拴绳。剪断同一个栅栏结上的多条拴绳仍然只会消耗剪刀 1 点耐久度。设置为 `true` 时遵循原有规则，因此在创造模式下解开自己牵着的拴绳仍不会掉落物品。这一设置不影响发射器剪断的拴绳，也不影响因距离过远而断开的拴绳。
 
 `"player_attack_block"` 是对方块的左键点击，发生在方块出现任何变化之前：在音符盒发声、红石矿石发亮或出现第一道裂纹之前。玩家每次开始挖掘一个方块时触发一次，而不是挖掘的每一刻都触发；在创造模式下，每破坏一个方块触发一次。可以用它制作标记或查看方块的工具，或阻止音符盒发声。要阻止方块被破坏，请取消 `"player_break_check"` 或使用[区域框](worlds-and-blocks.md#protect-log-and-edit-a-world)，因为被修改过的客户端可以完成一次从未开始的挖掘。在创造模式下，手持剑时也会触发，而剑在那里不会破坏任何东西。取消会结束挖掘。玩家会重新收到该方块及其内容，其他人都看不到裂纹。只要按住按键，玩家自己的客户端就会一直绘制裂纹，服务器无法阻止；当客户端认为方块已被破坏时，它会重新开始，因此事件会再次触发。旁观者，或工具无法破坏该方块的冒险模式玩家，只会发送 `"player_swing"`。
 

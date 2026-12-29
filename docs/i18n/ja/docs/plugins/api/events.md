@@ -213,6 +213,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
 | `hand` | [`enum:Hand`](types.md#hand) | いいえ | 使った手。 |
+| `drop_leads` | `bool` | はい | このクリックで外れたリードをアイテムとして落とすかどうかです。既定値は `true` です。`false` にするとクリックをキャンセルせずにドロップを防げます。1.90 以降。 |
 
 ## block_break
 

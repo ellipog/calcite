@@ -255,7 +255,7 @@ Hver tick utløser opptil 16 `"status_ping"`- og 16 `"pre_auth"`-hendelser. En k
 | `"command_preprocess"` | ja | `player`?, `command`* |
 | `"player_sign_command"` | ja | `player`, `world`, `pos`, `front`, `command`* |
 | `"player_interact_block"` | ja | `player`, `pos`, `face`, `hand`, `item`? |
-| `"player_interact_entity"` | ja | `player`, `entity`, `hand` |
+| `"player_interact_entity"` | ja | `player`, `entity`, `hand`, `drop_leads`* |
 | `"player_attack_block"` | ja | `player`, `world`, `pos`, `face`, `state`, `item`? |
 | `"player_attack_entity"` | ja | `player`, `entity` |
 | `"player_boxes_changed"` | nei | `player`, `world`, `change` |
@@ -295,6 +295,8 @@ Vil du skjule en melding for noen av spillerne, setter du `excluded_recipients` 
 `"player_sign_command"` kjører i spillerens region før hver `run_command`-handling på den siden av skiltet spilleren klikket på. `front` er sann for forsiden. Skiltet må tillate operatørfunksjoner. Kommandoen kjøres fra midten av skiltet med spillmesterens rettigheter. Bare en plugin med `console` kan endre `command`. Skråstreken følger de samme reglene som for `"command_preprocess"`. Avbryter du, stoppes denne linjen og resten av handlingene for klikket. Det samme skjer hvis en håndterer feiler, bruker opp budsjettet sitt eller etterlater en kommando som serveren avviser. En senere håndterer kan ikke oppheve avbrytelsen, og et forsøk gir `denied`. Tidligere linjer og eventuell farge eller voks som alt er påført, blir stående. Skriving til spillerens inventar under kallet gir `conflict`.
 
 Samhandling med blokker, items og entiteter bruker klientbudsjettet. Ved avbrudd av samhandling med en blokk eller entitet hoppes den vanlige handlingen over. I en håndterer for `"player_interact_entity"` leser `entity_snapshot` entiteten spilleren klikket på.
+
+Fra API 1.90 starter `drop_leads` på `true` ved hver `"player_interact_entity"`. Bruk `try ctx.event_set_field("drop_leads", to_bytes(Tag.Byte(0)))` for å løsne båndene uten at de faller som gjenstander. Når du klipper flere bånd fra samme knute på et gjerde, slites saksa fortsatt bare én gang. Med `true` gjelder de vanlige reglene. Løsner du ditt eget bånd i kreativ modus, faller det fortsatt ingenting. Dette påvirker ikke dispensere eller bånd som ryker på grunn av avstand.
 
 `"player_attack_block"` er et venstreklikk på en blokk, før noe skjer med den: før en noteblokk spiller, redstone-malm lyser opp eller den første sprekken vises. Den kommer én gang hver gang en spiller begynner på en blokk, ikke for hver tick spilleren graver, og i kreativ modus for hver blokk som brytes. Bruk den til et verktøy som markerer eller undersøker blokker, eller for å hindre at en noteblokk spiller. For å hindre at en blokk brytes, avbryter du `"player_break_check"` eller bruker en [boks](worlds-and-blocks.md#protect-log-and-edit-a-world), siden en endret klient kan fullføre en graving den aldri startet. I kreativ modus kommer den også med et sverd i hånden, som ikke bryter noe der. Å avbryte den avslutter gravingen. Spilleren får blokken og det som er i den, tilbake, og ingen andre ser en sprekk. Spillerens egen klient tegner sprekker så lenge knappen holdes inne, noe en server ikke kan stoppe, og når den tror at blokken er brutt, begynner den på nytt, så hendelsen kommer igjen. En tilskuer, eller en spiller i eventyrmodus med et verktøy som ikke kan bryte blokken, sender ikke mer enn en `"player_swing"`.
 

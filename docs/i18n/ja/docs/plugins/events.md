@@ -255,7 +255,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | `"command_preprocess"` | はい | `player`?, `command`* |
 | `"player_sign_command"` | はい | `player`, `world`, `pos`, `front`, `command`* |
 | `"player_interact_block"` | はい | `player`, `pos`, `face`, `hand`, `item`? |
-| `"player_interact_entity"` | はい | `player`, `entity`, `hand` |
+| `"player_interact_entity"` | はい | `player`, `entity`, `hand`, `drop_leads`* |
 | `"player_attack_block"` | はい | `player`, `world`, `pos`, `face`, `state`, `item`? |
 | `"player_attack_entity"` | はい | `player`, `entity` |
 | `"player_boxes_changed"` | いいえ | `player`, `world`, `change` |
@@ -295,6 +295,8 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 `"player_sign_command"` は、プレイヤーがクリックした看板の面で `run_command` アクションを実行するたびに、その直前にプレイヤーのリージョンで発火します。表面の場合、`front` は真です。看板でオペレーター機能が有効な場合に限ります。コマンドは看板の中心からゲームマスターの権限で実行されます。`command` を変更できるのは `console` を持つプラグインだけです。スラッシュの扱いは `"command_preprocess"` と同じです。キャンセルすると、その行と今回のクリックの残りのアクションが止まります。ハンドラーが失敗した場合、予算を使い切った場合、サーバーが受け付けないコマンドを残した場合も同じです。後続のハンドラーはキャンセルを取り消せず、取り消そうとすると `denied` が返ります。すでに実行された行や適用済みの染色、ハニカムの効果は残ります。処理中にこのプレイヤーのインベントリに書き込むと `conflict` が返ります。
 
 ブロック、アイテム、エンティティの操作はクライアントの予算で実行されます。ブロックやエンティティの操作をキャンセルすると通常の処理を行いません。`"player_interact_entity"` ハンドラーでは、クリックされたエンティティを `entity_snapshot` で読み取れます。
+
+API 1.90 以降、`"player_interact_entity"` ごとに `drop_leads` は `true` で始まります。`try ctx.event_set_field("drop_leads", to_bytes(Tag.Byte(0)))` で、リードを落とさずに接続を解除できます。フェンスの同じ結び目から複数のリードを切っても、ハサミの耐久値は従来どおり 1 だけ減ります。`true` なら通常のルールが適用され、クリエイティブモードで自分のリードを外しても何も落ちません。ディスペンサーや距離によるリードの切断には影響しません。
 
 `"player_attack_block"` はブロックへの左クリックで、ブロックに何かが起こる前、つまり音符ブロックが鳴る、レッドストーン鉱石が光る、最初のひびが見えるより前に発火します。プレイヤーがブロックを掘り始めるたびに 1 回で、掘っているティックごとではありません。クリエイティブモードでは壊すブロックごとに届きます。ブロックに印を付けたり調べたりする道具や、音符ブロックを鳴らさないために使えます。ブロックを壊させないためには、`"player_break_check"` をキャンセルするか[範囲](worlds-and-blocks.md#protect-log-and-edit-a-world)を使ってください。改造されたクライアントは、始めていない採掘を終わらせることができるためです。クリエイティブモードでは、何も壊さない剣を手に持っているときにも届きます。キャンセルすると採掘は終わります。プレイヤーにはブロックとその中身がもう一度送られ、ほかの誰にもひびは見えません。本人のクライアントはボタンを押している間ひびを描き、サーバーはこれを止められません。ブロックが壊れたとクライアントが判断するとまた掘り始めるので、イベントも再び届きます。スペクテイターと、道具でそのブロックを壊せないアドベンチャーモードのプレイヤーは、`"player_swing"` しか送りません。
 

@@ -255,7 +255,7 @@ A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer th
 | `"command_preprocess"` | yes | `player`?, `command`* |
 | `"player_sign_command"` | yes | `player`, `world`, `pos`, `front`, `command`* |
 | `"player_interact_block"` | yes | `player`, `pos`, `face`, `hand`, `item`? |
-| `"player_interact_entity"` | yes | `player`, `entity`, `hand` |
+| `"player_interact_entity"` | yes | `player`, `entity`, `hand`, `drop_leads`* |
 | `"player_attack_block"` | yes | `player`, `world`, `pos`, `face`, `state`, `item`? |
 | `"player_attack_entity"` | yes | `player`, `entity` |
 | `"player_boxes_changed"` | no | `player`, `world`, `change` |
@@ -295,6 +295,8 @@ To hide a message from some players, set `excluded_recipients` to a list of play
 `"player_sign_command"` runs in the player's region before each `run_command` action on the side of a sign they clicked. `front` is true for the front. The sign must allow operator features. The command runs from the sign's centre at the game masters' permission level. Only a plugin with `console` can change `command`. Use the same slash rules as for `"command_preprocess"`. Cancelling stops this line and the remaining click actions. So does a handler that fails or runs out of budget, or that leaves a command the server refuses. A later handler can't undo a cancel, and trying returns `denied`. Earlier lines and any dye or wax already applied stay in place. A write to this player's inventory during the handler returns `conflict`.
 
 Block, item and entity interactions run on the client's budget. Cancelling a block or entity interaction skips its normal action. In a `"player_interact_entity"` handler, `entity_snapshot` reads the entity that was clicked.
+
+In API 1.90, `drop_leads` starts at `true` on each `"player_interact_entity"`. Use `try ctx.event_set_field("drop_leads", to_bytes(Tag.Byte(0)))` to release the links without dropping any leads. Cutting several leads off a fence knot still wears the shears once. Setting the field to `true` keeps the usual rules, so taking off your own lead in creative mode still drops nothing. Dispensers and leads that snap from distance are unaffected.
 
 `"player_attack_block"` is a left click on a block, before anything happens to it: before a note block plays, redstone ore lights up or the first crack shows. It comes once each time a player starts on a block, not for every tick they dig, and in creative for each block they break. Use it for a tool that marks or inspects blocks, or to keep a note block from playing. To keep a block from being broken, cancel `"player_break_check"` or use a [box](worlds-and-blocks.md#protect-log-and-edit-a-world), as a changed client can finish a dig it never started. In creative it also comes with a sword in hand, which breaks nothing there. Cancelling ends the dig. The player gets the block and what's in it back, and nobody else sees a crack. Their own client draws cracks for as long as they hold the button, which a server can't stop, and when it thinks the block is broken it starts again, so the event comes again. A spectator, or a player in adventure mode whose tool can't break the block, sends no more than a `"player_swing"`.
 

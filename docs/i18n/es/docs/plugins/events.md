@@ -255,7 +255,7 @@ Un tick dispara como mucho 16 eventos `"status_ping"` y 16 `"pre_auth"`, así qu
 | `"command_preprocess"` | sí | `player`?, `command`* |
 | `"player_sign_command"` | sí | `player`, `world`, `pos`, `front`, `command`* |
 | `"player_interact_block"` | sí | `player`, `pos`, `face`, `hand`, `item`? |
-| `"player_interact_entity"` | sí | `player`, `entity`, `hand` |
+| `"player_interact_entity"` | sí | `player`, `entity`, `hand`, `drop_leads`* |
 | `"player_attack_block"` | sí | `player`, `world`, `pos`, `face`, `state`, `item`? |
 | `"player_attack_entity"` | sí | `player`, `entity` |
 | `"player_boxes_changed"` | no | `player`, `world`, `change` |
@@ -295,6 +295,8 @@ Para ocultar un mensaje a algunos jugadores, pon en `excluded_recipients` una li
 `"player_sign_command"` se ejecuta en la región del jugador antes de cada acción `run_command` de la cara del cartel en la que hizo clic. `front` es verdadero para el anverso. El cartel debe permitir funciones de operador. El comando se ejecuta desde el centro del cartel con el nivel de permisos de maestro de juego. Solo un plugin con `console` puede cambiar `command`. La barra inicial sigue las mismas reglas que en `"command_preprocess"`. Al cancelar se omiten esa línea y las demás acciones del clic. Ocurre lo mismo si un manejador falla, agota su presupuesto o deja un comando que el servidor rechaza. Un manejador posterior no puede revertir la cancelación, e intentarlo devuelve `denied`. Se conservan los efectos de las líneas anteriores y el tinte o la cera ya aplicados. Escribir en el inventario del jugador durante la llamada devuelve `conflict`.
 
 Las interacciones con bloques, objetos y entidades usan el presupuesto del cliente. Al cancelar una interacción con un bloque o una entidad, se omite la acción habitual. En un manejador de `"player_interact_entity"`, `entity_snapshot` lee la entidad en la que se hizo clic.
+
+Desde la API 1.90, `drop_leads` empieza en `true` en cada `"player_interact_entity"`. Usa `try ctx.event_set_field("drop_leads", to_bytes(Tag.Byte(0)))` para soltar las riendas sin que caigan como objetos. Cortar varias riendas del mismo nudo en una valla sigue desgastando las tijeras una sola vez. Con `true` se aplican las reglas habituales. Si sueltas tu propia rienda en modo creativo, sigue sin caer nada. Los dispensadores y las riendas que se rompen por la distancia no se ven afectados.
 
 `"player_attack_block"` es un clic izquierdo en un bloque, antes de que le pase nada: antes de que suene un bloque musical, se ilumine una mena de redstone o aparezca la primera grieta. Llega una vez cada vez que un jugador empieza con un bloque, no en cada tick que pica, y en creativo por cada bloque que rompe. Úsalo para una herramienta que marca o inspecciona bloques, o para que un bloque musical no suene. Para que un bloque no se rompa, cancela `"player_break_check"` o usa una [caja](worlds-and-blocks.md#protect-log-and-edit-a-world), porque un cliente modificado puede terminar una excavación que nunca empezó. En creativo también llega con una espada en la mano, que ahí no rompe nada. Cancelarlo termina la excavación. El jugador vuelve a recibir el bloque y lo que contiene, y nadie más ve una grieta. Su propio cliente dibuja grietas mientras mantiene pulsado el botón, cosa que un servidor no puede impedir, y cuando cree que el bloque está roto empieza de nuevo, así que el evento vuelve a llegar. Un espectador, o un jugador en modo aventura cuya herramienta no puede romper el bloque, no envía más que un `"player_swing"`.
 
