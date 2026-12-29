@@ -2406,3 +2406,53 @@ int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_
 | `on` | `bool` | `true` para pausá-lo, `false` para retomá-lo. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## live_storage_read
+
+Lê por um lado o armazenamento de recursos de outros plugins em uma posição, como a Transfer API do Fabric lê um `Storage<T>`. Só é possível acessar um bloco cuja definição tenha `storage: 1b`, e a instância dele responde `storage_read`. Dá `not_found` quando não há armazenamento desse tipo ali, a instância do bloco não responde, o armazenamento de um terceiro plugin seria acessado, os IDs dos recursos não são conhecidos ou o tempo do tick para armazenamentos de outros plugins acabou. O armazenamento do próprio plugin e os blocos vanilla também dão `not_found`. Existe a partir da API de plugins 1.69; quem dá suporte a servidores mais antigos deve verificar antes se `abi_version()` é pelo menos `0x10045`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 451 | 1.69 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_storage_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | O lado: 0 baixo, 1 cima, 2 norte, 3 sul, 4 oeste, 5 leste, ou 6 para nenhum. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | O que o armazenamento contém. |
+
+Resultado: `bytes`. Cada visão que o lado alcança, em ordem: seu tamanho como `u32` little-endian, o tamanho da variante como `u32` little-endian, a variante, e a quantidade e a capacidade como `i64` little-endian.
+
+## live_storage_move
+
+Coloca um recurso no armazenamento de outros plugins em uma posição, ou o retira dele, como `Storage.insert` e `Storage.extract` da Transfer API do Fabric. Só é possível acessar um bloco cuja definição tenha `storage: 1b`, e a instância dele responde `storage_move`. Só o mesmo recurso com os mesmos componentes é movido. Com `simulate` verdadeiro nada muda e a resposta é apenas quanto seria movido. Dá `bad_argument` para uma quantidade negativa, um lado acima de 6, um tipo ou recurso desconhecido, uma variante malformada ou uma variante vazia para um item ou fluido; `conflict` quando um movimento real é pedido e outro plugin protege o bloco; e `not_found` quando não há esse armazenamento, a instância do bloco falha, o armazenamento de um terceiro plugin seria acessado ou o tempo do tick acabou. Um dono pode mover o recurso e falhar depois; não há transação para desfazer isso. O armazenamento do próprio plugin e os blocos vanilla dão `not_found`. Existe a partir da API de plugins 1.69; quem dá suporte a servidores mais antigos deve verificar antes se `abi_version()` é pelo menos `0x10045`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 452 | 1.69 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | O lado: 0 baixo, 1 cima, 2 norte, 3 sul, 4 oeste, 5 leste, ou 6 para nenhum. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | O que o armazenamento contém. |
+| `variant` | `bytes` | A variante do recurso: vazia para energia; para um item ou fluido, o ID em tempo de execução como `u32` little-endian e, se houver componentes, um composto NBT binário sem nome. |
+| `amount` | `i64` | A quantidade máxima a mover: unidades de itens, droplets de fluido ou unidades de energia. |
+| `take` | `bool` | Se é retirado; caso contrário, é colocado. |
+| `simulate` | `bool` | Se apenas informa quanto seria movido. |
+
+Resultado: `i64`. A quantidade movida, ou que seria movida com `simulate`: unidades de itens, droplets de fluido ou unidades de energia.
