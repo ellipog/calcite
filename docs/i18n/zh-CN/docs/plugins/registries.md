@@ -87,6 +87,20 @@ grant = ["registries"]
 
 `id_resolve` 按名称查找自定义条目，与查找原版条目相同。
 
+`calcite.registry_sets.RegistrySet` 按添加顺序保存同一注册表中的条目。遇到重复条目时，`add` 和 `add_entry` 返回 false。`names` 返回名称快照，`entries` 在当前调用中解析这些名称。
+
+对于接受单个名称、名称列表或 `#minecraft:logs` 等标签的谓词，请使用 `from_nbt` 和 `to_nbt`。标签会原样保留。`contains` 通过 `id_in_tag` 查询当前数据包。加载期间或标签未知时，查询可能失败。对于标签，`names` 返回 `none`，`entries` 返回 `unsupported`。如果重新加载后其中某个名称不再存在，`entries` 会返回 `not_found`，而 `contains` 对其余名称仍然有效。在[live 实例](live-instance.md)中，`live_tag` 可列出标签的内容。在 `"feature"` 回调中只能检查方块标签，不存在的标签视为空。
+
+```calx
+import calcite.{AbiError, REGISTRY_BLOCK, RegionCtx, RegistryEntry}
+import calcite.registry_sets.{RegistrySet}
+
+fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "minecraft:logs")
+    return try logs.contains(ctx, block)
+}
+```
+
 ## 游戏事件 {#game-events}
 
 在任何作用域中，都可以用 `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` 获取脚步事件的句柄。将它传给 `ctx.game_event_info`，即可读出范围（`range`）为 16 格，频率（`frequency`）为 1。读取这些值不需要额外权限。实时插件可以调用 `live_game_event` 发送事件。

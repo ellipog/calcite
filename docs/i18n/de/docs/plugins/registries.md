@@ -87,6 +87,20 @@ Das Compound `properties` enthält unter `properties` die Wertelisten aller Eige
 
 `id_resolve` findet eigene Einträge wie Vanilla-Einträge anhand ihres Namens.
 
+Ein `calcite.registry_sets.RegistrySet` enthält Einträge einer Registry in der Reihenfolge, in der du sie hinzugefügt hast. `add` und `add_entry` geben bei Duplikaten false zurück. `names` gibt eine Momentaufnahme, `entries` löst die Namen für den aktuellen Aufruf auf.
+
+Verwende `from_nbt` und `to_nbt` für Prädikate, die einen Namen, eine Namensliste oder ein Tag wie `#minecraft:logs` erwarten. Ein Tag bleibt ein Tag. `contains` prüft mit `id_in_tag` die aktuellen Pakete. Beim Laden oder bei einem unbekannten Tag kann die Prüfung fehlschlagen. Bei Tags liefert `names` den Wert `none` und `entries` den Fehler `unsupported`. `entries` ergibt `not_found`, wenn ein Neuladen einen der Namen entfernt hat. `contains` funktioniert für die übrigen weiterhin. In einer [Live-Instanz](live-instance.md) listet `live_tag` den Inhalt eines Tags auf. In einem `"feature"`-Callback lassen sich nur Block-Tags prüfen, und ein nicht vorhandenes Tag enthält nichts.
+
+```calx
+import calcite.{AbiError, REGISTRY_BLOCK, RegionCtx, RegistryEntry}
+import calcite.registry_sets.{RegistrySet}
+
+fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "minecraft:logs")
+    return try logs.contains(ctx, block)
+}
+```
+
 ## Spielereignisse {#game-events}
 
 In jedem Gültigkeitsbereich erhältst du mit `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` das Handle eines Schritts. Übergebe es an `ctx.game_event_info`, um die Reichweite (`range`) von 16 Blöcken und die Frequenz (`frequency`) von 1 zu lesen. Dafür brauchst du keine zusätzliche Berechtigung. Ein Live-Plugin kann das Ereignis mit `live_game_event` senden.
