@@ -66,7 +66,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_broadcast` | Sender en systemmelding til konsollen og alle påloggede spillere, eller bare til spillere med en bestemt tillatelse. Bare i regionale og globale virkeområder. | `bad_argument` hvis bytene ikke utgjør en tekstkomponent, meldingen er over 1 MiB, eller tillatelsen ikke er en gyldig node. `budget_exceeded` når kallet bruker opp effektbyttene. |
 | `server_protocol` | Protokollversjonen serveren bruker. | |
 | `server_game_version` | Minecraft-versjonen, for eksempel `26.4.1`. | |
-| `server_plugins` | Aktive plugins i innlastingsrekkefølge, ett par `id version` per linje uten byggmetadata. Utenom verdensgenerering. | `budget_exceeded` over 1 MiB. |
+| `server_plugins` | Aktive plugins i innlastingsrekkefølge, ett par `id version` per linje uten byggmetadata. Utenom verdensgenerering. Krever `messaging`. | `budget_exceeded` over 1 MiB. |
 | `random_u64` | 64 bit fra pluginens egen strøm i denne regionen, i den globale instansen eller på dette trinnet av chunkgenereringen. Ikke tilgjengelig i nettverkskonteksten. | |
 | `random_bytes` | `len` byte fra samme strøm. Ikke tilgjengelig i nettverkskonteksten. | `bad_argument` ved mer enn 65 536 byte. |
 
@@ -82,7 +82,7 @@ pub fn enabled_version(ctx: GlobalCtx, id: String) -> String? ! AbiError {
 }
 ```
 
-`[soft-dependencies]` ordner kompatible plugins når de finnes. En plugin på listen trenger ikke å tilby noen tjeneste. Les versjonene med `plugin_services`. Hent et håndtak med `service_lookup` når du skal bruke en tjeneste.
+`[soft-dependencies]` ordner kompatible plugins når de finnes. En plugin på listen trenger ikke å tilby noen tjeneste. Les versjonene med `plugin_services`. Hent et handle med `service_lookup` når du skal bruke en tjeneste.
 
 ## ID-er og tekst {#ids-and-text}
 
@@ -112,6 +112,8 @@ fn aim(eyes: Location, target: Aabb) -> RayHit? {
 ```
 
 `contains` tar med flatene ved de laveste koordinatene og utelater dem ved de høyeste. `ray_trace` gir den første flaten innen rekkevidde, eller utgangsflaten hvis strålen starter inne i boksen. Den gir `none` hvis strålen bommer eller retningen er en nullvektor. Bare den angitte boksen testes. Blokker i veien stopper ikke strålen. `player_location` er ved føttene til spilleren, så løft `y` til øynene før du sikter, med 1,62 blokker for en spiller som står.
+
+`block_path(start, end, limit)` går gjennom hele blokker, medregnet blokkene i begge ender. En ugyldig koordinat eller en sti med mer enn `limit` blokker gir `none`. Gå gjennom den med `for`, eller kall `next()` for hver posisjon. `remaining()` gir antallet som er igjen. Treffer linjen flere sider samtidig, går den først langs Z, så Y og til slutt X. Et punkt på en side hører til blokken på siden med høyest koordinat. En sti som slutter der `live_clip` traff en øst-, sør- eller overside, tar derfor ikke med blokken som ble truffet. Den leser ingen blokker og laster ingen chunks.
 
 ## Hele verdenen {#the-whole-world}
 
@@ -151,6 +153,7 @@ Et kall ser sine egne endringer med en gang: spillere og entiteter der det flytt
 | --- | --- | --- |
 | `server_worlds` | En `WorldInfo` for hver innlastede verden: handlet, laveste Y og høyden. Finnes også i region- og global-konteksten. | `wrong_phase` under innlasting. |
 | `chunk_loaded` | Om en chunk er lastet inn, i en hvilken som helst verden. Finnes også i region- og global-konteksten. [`terrain_request`](worlds-and-blocks.md) ber om en som ikke er det. Den kommer noen ticker senere. | `bad_argument` for en chunkkoordinat utenfor -134217728 til 134217727. `stale_handle` for en verden som ikke er lastet inn. |
+| `chunk_entities_loaded` | Om chunken er helt lastet og entitetene er klare. En chunk som er satt på pause eller er tom, kan også være klar. Kallet laster ikke chunken og starter ingen lesing. Det virker i en hvilken som helst verden, også i region- og global-konteksten. Svaret forblir usant for en chunk der de lagrede entitetene ikke kan leses. Entitetene kan også forsvinne og leses på nytt mens chunken forblir lastet, så sjekk og søk i samme kall. | `bad_argument` for en chunkkoordinat utenfor -134217728 til 134217727. `stale_handle` for en verden som ikke er lastet inn. |
 | `entity_world` | Verdenen en entitet er i. Finnes også i regionkonteksten. | `stale_handle` |
 | `entity_by_uuid` | En innlastet entitet, eller entiteten til en pålogget spiller, slått opp etter UUID. Bare i serverkonteksten. | `not_found` |
 | `player_has_played` | Om en spiller har vært på serveren før. Bare i serverkonteksten. | |

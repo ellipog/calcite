@@ -1,0 +1,235 @@
+/// A native or Wasm plugin edits a star, puts it in a rocket and reads both
+/// through the host's item codecs. Check the resulting packet independently.
+module test.plugin_fireworks
+
+import json.tree.{Json}
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import plugin.abi_v1.{EVENT_TICK_START, SCOPE_GLOBAL}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
+import protocol.wire.{Writer}
+import registry.components.{ItemCodecs}
+import registry.registries.{Registries}
+import registry.streams.{Streams, network_id}
+import std.env.{variable}
+import std.fs.{exists, temp_dir}
+import std.path.{join}
+import test.support.hostile.{load_vanilla_data}
+import test.support.plugin_compiler.{has_wasm_ld}
+import test.support.plugin_fixture.{build_plugin, run_child}
+
+const FLARES: str = #"
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, STATUS_BAD_ARGUMENT}
+import calcite.attrs.{on, plugin}
+import calcite.fireworks.{FireworkExplosion, FireworkShape, Fireworks}
+import calcite.items.{Change, edit_item, new_item}
+import calcite.kit.{Event, from_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "flares", api: "1.7")
+pub struct Flares {
+    tick: Tick
+}
+
+fn star(ctx: GlobalCtx) -> FireworkExplosion ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+    var source = try new_item("firework_star", 4)
+    try source.named("Nocturne")
+    try source.unset("lore")
+    var parts = LinkedMap<String, Tag>()
+    parts.insert("shape", Tag.String("creeper"))
+    parts.insert("colors", Tag.IntArray([i32.MIN, -1, 0, i32.MAX, -1]))
+    parts.insert("fade_colors", Tag.List([Tag.Int(255), Tag.Int(1023), Tag.Int(255)]))
+    try source.set("firework_explosion", Tag.Compound(parts))
+    let original = try source.build(ctx)
+    var edit = try edit_item(ctx, original)
+    var effect = try FireworkExplosion.read(ctx, edit) else fail bad
+    assert(effect.shape == FireworkShape.Creeper and not effect.has_trail and not effect.has_twinkle)
+    assert(effect.colors == [i32.MIN, -1, 0, i32.MAX, -1] and effect.fade_colors == [255, 1023, 255])
+    effect.has_trail = true
+    try effect.set(mut edit)
+    let changed = try edit_item(ctx, try edit.build(ctx))
+    assert(changed.item_id() == "minecraft:firework_star" and changed.amount() == 4)
+    let Change.Removed = try changed.change("lore") else fail bad
+    let Change.Value(name) = try changed.change("custom_name") else fail bad
+    assert(name == Tag.String("Nocturne"))
+    let actual = try FireworkExplosion.read(ctx, changed) else fail bad
+    assert(actual.colors == effect.colors and actual.fade_colors == effect.fade_colors and actual.has_trail)
+    let before = try FireworkExplosion.read(ctx, try edit_item(ctx, original)) else fail bad
+    assert(not before.has_trail)
+    try edit.unset("firework_explosion")
+    if (try FireworkExplosion.read(ctx, edit)) != none { fail bad }
+    return actual
+}
+
+fn defaults(ctx: GlobalCtx) ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+    let plain = try new_item("stone")
+    if (try Fireworks.read(ctx, plain)) != none or (try FireworkExplosion.read(ctx, plain)) != none { fail bad }
+    var item = try new_item("firework_rocket")
+    try item.unset("fireworks")
+    if (try Fireworks.read(ctx, item)) != none { fail bad }
+    try item.reset("fireworks")
+    let inherited = try Fireworks.read(ctx, item) else fail bad
+    assert(inherited.flight_duration == 1 and inherited.explosions.is_empty())
+    let Tag.Compound(minimal) = FireworkExplosion().as_tag() else fail bad
+    assert(minimal.len() == 1 and minimal["shape"] == Tag.String("small_ball"))
+    for flight in [0, 127, 128, 255] {
+        let rocket = Fireworks { flight_duration: flight }
+        try rocket.set(mut item)
+        let Change.Value(patch) = try item.change("fireworks") else fail bad
+        let Tag.Compound(fields) = patch else fail bad
+        if flight == 0 { assert(fields.is_empty()) }
+        else { assert(fields.len() == 1 and fields["flight_duration"] == Tag.Byte(i8.wrap(flight))) }
+        let back = try Fireworks.read(ctx, item) else fail bad
+        assert(back.flight_duration == flight and back.explosions.is_empty())
+    }
+    var blank = LinkedMap<String, Tag>()
+    blank.insert("explosions", Tag.List([]))
+    try item.set("fireworks", Tag.Compound(blank))
+    let empty = try Fireworks.read(ctx, item) else fail bad
+    assert(empty.flight_duration == 0 and empty.explosions.is_empty())
+}
+
+fn limits(ctx: GlobalCtx) ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+    var item = try new_item("firework_rocket")
+    var full = Fireworks { flight_duration: 2 }
+    for _ in 0..256 { full.explosions.push(FireworkExplosion()) }
+    try full.set(mut item)
+    full.explosions.push(FireworkExplosion())
+    for invalid in [full, Fireworks { flight_duration: -1 }, Fireworks { flight_duration: 256 }] {
+        let err(e) = invalid.set(mut item) else fail bad
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+    let kept = try Fireworks.read(ctx, item) else fail bad
+    assert(kept.flight_duration == 2 and kept.explosions.len() == 256)
+    try item.reset("fireworks")
+
+    // Invalid raw data must fail the read instead of looking like an absent component.
+    var parts = LinkedMap<String, Tag>()
+    parts.insert("shape", Tag.String("spiral"))
+    try item.set("firework_explosion", Tag.Compound(parts))
+    if let ok(_) = FireworkExplosion.read(ctx, item) { fail bad }
+    var bad_colors = LinkedMap<String, Tag>()
+    bad_colors.insert("shape", Tag.String("star"))
+    bad_colors.insert("colors", Tag.List([Tag.String("red")]))
+    try item.set("firework_explosion", Tag.Compound(bad_colors))
+    if let ok(_) = FireworkExplosion.read(ctx, item) { fail bad }
+    try item.reset("firework_explosion")
+    var broken = LinkedMap<String, Tag>()
+    broken.insert("explosions", Tag.List([FireworkExplosion().as_tag(), Tag.Compound(LinkedMap<String, Tag>())]))
+    try item.set("fireworks", Tag.Compound(broken))
+    if let ok(_) = Fireworks.read(ctx, item) { fail bad }
+}
+
+@on("tick_start")
+pub fn tick(ctx: GlobalCtx, _e: Event) ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+    try defaults(ctx)
+    try limits(ctx)
+    let effect = try star(ctx)
+    let display = Fireworks {
+        flight_duration: 255,
+        explosions: [
+            FireworkExplosion(),
+            FireworkExplosion { shape: FireworkShape.LargeBall },
+            FireworkExplosion { shape: FireworkShape.Star },
+            effect.copy(),
+            FireworkExplosion { shape: FireworkShape.Burst, has_twinkle: true },
+        ],
+    }
+    var rocket = try new_item("firework_rocket")
+    try display.set(mut rocket)
+    let saved = try rocket.build(ctx)
+    let back = try Fireworks.read(ctx, try edit_item(ctx, saved)) else fail bad
+    assert(back.flight_duration == 255 and back.explosions.len() == 5)
+    for i in 0..back.explosions.len() {
+        assert(back.explosions[i].shape == display.explosions[i].shape)
+    }
+    assert(back.explosions[3].colors == effect.colors and back.explosions[3].fade_colors == effect.fade_colors)
+    assert(back.explosions[3].has_trail and not back.explosions[3].has_twinkle)
+    assert(back.explosions[4].has_twinkle and not back.explosions[4].has_trail)
+    try ctx.log(LOG_LEVEL_INFO, (try from_bytes(saved)).to_snbt())
+}
+"#
+
+fn check_wire(stack: Tag, r: Registries) {
+    var sent = Writer.new()
+    Streams.new().write_stack(some(stack.copy()), Json.Null, r, mut sent)
+    assert(sent.problem() == none, "{sent.problem()}")
+
+    // One rocket with one component. Flight is a VarInt on the wire,
+    // even though its saved byte is negative.
+    var expected = Writer.new()
+    expected.varint(1)
+    expected.varint(network_id(r, String("minecraft:item"), String("minecraft:firework_rocket"))!)
+    expected.varint(1)
+    expected.varint(0)
+    expected.varint(network_id(r, String("minecraft:data_component_type"), String("minecraft:fireworks"))!)
+    expected.varint(255)
+    expected.varint(5)
+    for shape in [0, 1, 2, 3, 4] {
+        expected.varint(shape)
+        if shape == 3 {
+            expected.varint(5)
+            for color in [i32.MIN, -1, 0, i32.MAX, -1] { expected.i32(color) }
+            expected.varint(3)
+            for fade in [255, 1023, 255] { expected.i32(fade) }
+        } else {
+            expected.varint(0)
+            expected.varint(0)
+        }
+        expected.bool(shape == 3)
+        expected.bool(shape == 4)
+    }
+    assert(sent.into_bytes() == expected.into_bytes(), stack.to_snbt())
+}
+
+fn exercise(dir: String) {
+    let wasm = exists("{dir}/plugins/flares.wasm")
+    let runtime = if wasm { String("wasm") } else { String("native") }
+    var settings = Settings { dir: join(dir.copy(), "plugins"), universe: dir.copy(), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports") }
+    settings.budgets.tick_ms = 5000
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    else { settings.trusted = ["flares"] }
+    let regs = load_vanilla_data().registries.copy()
+    var host = PluginHost.boot(settings, [], some(regs.copy()))
+    let startup = host.take_notices()
+    assert(host.load_order == [String("flares")] and host.plugins[0].runtime == runtime, "{runtime}: {startup}")
+    var items = ItemCodecs.new(regs.copy())
+    items.bind_defaults()
+    host.bindings.items = some(Shared(items))
+    host.new_tick()
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("tick"), Tag.Long(1))
+    var input = List<u8>()
+    Tag.Compound(fields).write_any(mut input)!
+    _ = host.dispatch_event(EVENT_TICK_START, SCOPE_GLOBAL, input)
+    var output = List<String>()
+    for notice in host.take_notices() {
+        match notice {
+            Notice.Log(_, _, text) => output.push(text.copy()),
+            Notice.Faulted(f) => panic("{runtime}: {f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    assert(output.len() == 1, "{runtime}: {output}")
+    check_wire(parse(output[0].copy())!, regs.value)
+    host.shutdown()
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_FIREWORKS_DIR") {
+        exercise(dir)
+        return
+    }
+    for wasm in [false, true] {
+        if wasm and not has_wasm_ld() { continue }
+        let dir = temp_dir()!
+        assert(build_plugin(dir.copy(), "flares", String(FLARES), "\"events\"", wasm, "1.7"), "building flares needs calx")
+        run_child("plugin_fireworks", "CALCITE_FIREWORKS_DIR", dir)
+    }
+    println("ok")
+}

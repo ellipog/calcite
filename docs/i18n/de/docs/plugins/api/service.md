@@ -74,7 +74,7 @@ Listet die Dienste eines aktiven Plugins in der Reihenfolge des Exports auf. Die
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 480 | 1.88 | region, global, net, server, live | `messaging` | `services` | versionsunabhängig |
+| 488 | 1.103 | region, global, net, server, live | `messaging` | `services` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_plugin_services(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
@@ -84,4 +84,4 @@ int32_t calcite_v1_plugin_services(uint64_t ctx, const uint8_t* plugin_ptr, size
 | --- | --- | --- |
 | `plugin` | `str` | Die ID des Plugins, das die Dienste anbietet. |
 
-Ergebnis: `str`. Pro Zeile ein Paar `name version` ohne Build-Metadaten. Leer, wenn das Plugin keine Dienste anbietet.
+Ergebnis: `str`. Pro Zeile ein Paar `name version` ohne Build-Metadaten. Überspringe, was eine Zeile danach enthält, da spätere Versionen mehr ergänzen können. Leer, wenn das Plugin keine Dienste anbietet.

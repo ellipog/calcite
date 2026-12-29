@@ -192,10 +192,10 @@ Visar aktiva pluginer i den ordning de lästes in. En ny version syns först nä
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 479 | 1.88 | region, global, net, server, live | ingen | `core` | versionstålig |
+| 487 | 1.103 | region, global, net, server, live | `messaging` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-Resultat: `str`. Ett par `id version` per rad utan byggmetadata. Tomt om inga pluginer är aktiva.
+Resultat: `str`. Ett par `id version` per rad utan byggmetadata. Hoppa över det en rad har efter dem, eftersom senare versioner kan lägga till mer. Tomt om inga pluginer är aktiva.

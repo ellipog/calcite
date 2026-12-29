@@ -496,4 +496,24 @@ Leverantör 10, åtgärd 0 (`offers`), körs bara när servern drar nya erbjudan
 
 Åtgärdens id som en little-endian `u32` föregår ett NBT-compound som är namnlöst på tråden med strängarna `trader` och `profession` och en int `level`. Vandrande handlare använder `minecraft:none` och nivå 1. Returnera en namnlös NBT-lista med sparade erbjudande-compounds (`buy`, `sell`, valfri `buyB`, och sparade fält för pris, lager och XP). En tom lista undertrycker omgången; en krasch eller ogiltig lista faller tillbaka på vanilla. Servern äger fortfarande påfyllning, priser, betalningar och XP.
 
+I en `@override` skickar du `op` och `input` till `TradeDraw.read`. Vid ett direkt anrop använder du `TradeDraw.from_input` med operations-id:t kvar i indata. Den här funktionen tar emot svaret från `call_next` och lägger till en bok sist bland erbjudandena från en bibliotekarie på nivå 2.
+
+```calx
+import calcite.{AbiError}
+import calcite.trade_offers.{TradeDraw, TradeItem, TradeOffer, read_offers, write_offers}
+
+fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiError {
+    let draw = try TradeDraw.read(op, input)
+    if draw.profession != "minecraft:librarian" or draw.level != 2 { return delegated.copy() }
+    var offers = try read_offers(delegated)
+    var book = TradeOffer.new(TradeItem.new("minecraft:emerald"), TradeItem.new("minecraft:book"))
+    book.buy_b = some(TradeItem.new("minecraft:leather", 2))
+    book.xp = 3
+    offers.push(book)
+    return try write_offers(offers)
+}
+```
+
+`read_offers` ger oberoende kopior i den ordning erbjudandena drogs. Antalet för varje `TradeItem` är 1 till 99. De komponenter som anges för betalningen måste stämma exakt. Endast i resultatet kan du ta bort en komponent med en tom sammansatt tagg under en nyckel som börjar med `!`. `write_offers` kontrollerar de sparade talen och begränsar både kodad storlek och beräknad minnesåtgång till 1 MiB vardera. Servern kontrollerar föremålens och komponenternas namn och beräknar priset för kunden.
+
 Referens: [provider](api/provider.md), [providers](api/providers.md).

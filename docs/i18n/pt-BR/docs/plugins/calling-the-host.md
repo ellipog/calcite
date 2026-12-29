@@ -66,7 +66,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_broadcast` | Envia uma mensagem do sistema ao console e a todos os jogadores online, ou apenas aos que têm a permissão. Só nos escopos region e global. | `bad_argument` se os bytes não forem um componente de texto, a mensagem tiver mais de 1 MiB ou a permissão não for um nó válido. `budget_exceeded` quando a chamada esgota os bytes de efeito. |
 | `server_protocol` | A versão de protocolo que o servidor usa. | |
 | `server_game_version` | A versão do Minecraft, como `26.4.1`. | |
-| `server_plugins` | Os plugins ativos na ordem de carregamento, um par `id version` por linha, sem metadados de compilação. Fora da geração do mundo. | `budget_exceeded` acima de 1 MiB. |
+| `server_plugins` | Os plugins ativos na ordem de carregamento, um par `id version` por linha, sem metadados de compilação. Fora da geração do mundo. Exige `messaging`. | `budget_exceeded` acima de 1 MiB. |
 | `random_u64` | 64 bits do fluxo do próprio plugin nesta região, na instância global ou neste estágio de chunk. Não disponível no escopo net. | |
 | `random_bytes` | `len` bytes do mesmo fluxo. Não disponível no escopo net. | `bad_argument` acima de 65.536 bytes. |
 
@@ -82,7 +82,7 @@ pub fn enabled_version(ctx: GlobalCtx, id: String) -> String? ! AbiError {
 }
 ```
 
-`[soft-dependencies]` define a ordem de carregamento dos plugins compatíveis presentes. Um plugin na lista pode não oferecer um serviço. Consulte as versões com `plugin_services`. Ao usar um serviço, obtenha o identificador com `service_lookup`.
+`[soft-dependencies]` define a ordem de carregamento dos plugins compatíveis presentes. Um plugin na lista pode não oferecer um serviço. Consulte as versões com `plugin_services`. Ao usar um serviço, obtenha o handle com `service_lookup`.
 
 ## IDs e texto {#ids-and-text}
 
@@ -112,6 +112,8 @@ fn aim(eyes: Location, target: Aabb) -> RayHit? {
 ```
 
 `contains` inclui as faces de coordenadas mínimas e exclui as de coordenadas máximas. `ray_trace` retorna a primeira face ao alcance ou a face de saída quando o raio parte de dentro da caixa. Se o raio não atingir nenhuma face ou a direção for um vetor nulo, retorna `none`. Só a caixa indicada é testada. Os blocos no caminho não interrompem o raio. `player_location` fica nos pés do jogador, então suba `y` até os olhos antes de mirar: 1,62 blocos para um jogador em pé.
+
+`block_path(start, end, limit)` percorre blocos inteiros, incluindo os das duas pontas. Uma coordenada inválida ou um caminho com mais de `limit` blocos resulta em `none`. Percorra-o com `for` ou chame `next()` para obter cada posição. `remaining()` informa quantas faltam. Ao cruzar várias faces ao mesmo tempo, avança por Z, depois por Y e por fim por X. Um ponto sobre uma face pertence ao bloco do lado de maior coordenada. Por isso, um caminho que termina onde `live_clip` atingiu uma face leste, sul ou superior não inclui o bloco atingido. Não lê blocos nem carrega chunks.
 
 ## O mundo inteiro {#the-whole-world}
 
@@ -151,6 +153,7 @@ Uma chamada vê as próprias mudanças na hora: jogadores e entidades onde ela o
 | --- | --- | --- |
 | `server_worlds` | Um `WorldInfo` para cada mundo carregado: seu identificador, menor Y e altura. Também nos escopos de região e global. | `wrong_phase` durante o carregamento. |
 | `chunk_loaded` | Se um chunk está carregado, em qualquer mundo. Também nos escopos de região e global. [`terrain_request`](worlds-and-blocks.md) pede um que não está, que chega alguns ticks depois. | `bad_argument` para uma coordenada de chunk fora de -134217728 a 134217727. `stale_handle` para um mundo que não está carregado. |
+| `chunk_entities_loaded` | Indica se o chunk está totalmente carregado e suas entidades estão prontas. Um chunk em pausa ou vazio também pode estar pronto. A consulta não carrega o chunk nem inicia uma leitura. Funciona em qualquer mundo, também nos escopos de região e global. Continua falso para um chunk cujas entidades salvas não podem ser lidas. As entidades também podem sair e ser lidas de novo enquanto o chunk continua carregado, então verifique e busque na mesma chamada. | `bad_argument` para uma coordenada de chunk fora de -134217728 a 134217727. `stale_handle` para um mundo que não está carregado. |
 | `entity_world` | O mundo em que uma entidade está. Também no escopo de região. | `stale_handle` |
 | `entity_by_uuid` | Uma entidade carregada, ou a de um jogador online, pelo UUID. Só no escopo do servidor. | `not_found` |
 | `player_has_played` | Se um jogador já esteve no servidor. Só no escopo do servidor. | |

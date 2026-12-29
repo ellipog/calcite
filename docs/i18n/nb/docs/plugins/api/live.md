@@ -428,7 +428,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Verdenen. |
-| `particle` | `bytes` | Partikkelen som en binær NBT-compound uten navn: `type` og valgene, slik `/particle` leser dem. |
+| `particle` | `bytes` | Partikkelen som en binær NBT-compound uten navn: `type` og valgene, slik `/particle` leser dem. Fra API 1.97 kan `destination` for en vibrasjon også være en enhet. En eldre server avviser det med `bad_argument`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Midtpunktet. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | Spredningen langs hver akse. |
 | `speed` | `f32` | Farten. |
@@ -2650,3 +2650,61 @@ int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand
 | `hand` | `u32` | Hånden med fiskestanga, 0 for hovedhånden eller 1 for den andre. |
 
 Returnerer antallet. Kostnaden i holdbarhetspoeng.
+
+## live_craft_preview
+
+Forhåndsviser én crafting i oppskriftsrekkefølge uten å endre inventaret. Gir `not_found` hvis det ikke er noe resultat, eller `pending` hvis en tidligere oppskrift venter på svar fra pluginen sin. Ingen tilbakekall utføres. Det er en crafting i rutenettet til en spiller eller i et arbeidsbord, ikke i en crafter.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 481 | 1.92 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen, der oppskrifter for kart finner kartene. |
+| `width` | `u32` | Hvor bredt rutenettet er, 1 til 16. |
+| `height` | `u32` | Hvor høyt det er, 1 til 16. |
+| `grid` | `bytes` | Stablene i det rad for rad, hver med lengden foran som en `u32` i little-endian-format. |
+
+Resultat: `bytes`. Oppskriftens ID i UTF-8, resultatstabelen og én stabel per opprinnelige rute etter crafting. Deretter hvor mange som ikke fikk plass, som en `u32` i little-endian-format, og for hver av dem ruten som en `u32` i little-endian-format og stabelen, i ruterekkefølge. ID-en og hver stabel starter med lengden i byte som en `u32` i little-endian-format. Senere versjoner kan legge til mer på slutten, så ignorer det som følger.
+
+## live_item_info
+
+Leser det standardkomponentene til en gjenstand ikke sier, både for vanilla og plugins: blokken den plasserer, og om den kan ligge i beholdergjenstander. En shulkerboks kan ikke det, og heller ikke en plugin-gjenstand der definisjonen sier det med `can_fit_inside_container`, eller der blokken har en shulkerboks som `template`. `item_crafting_remainder` gir det den etterlater når den brukes i en oppskrift. Gir `bad_argument` for luft, `not_found` for en ukjent eller tilbaketrukket gjenstand og `unsupported` mens serveren ikke er klar.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 485 | 1.101 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `item` | `u32` | Objektets kjøretids-ID. |
+
+Resultat: `bytes`. En navnløs binær NBT-compound: `block` (Long), `registry_entry`-håndtaket til blokken den plasserer, borte når den ikke plasserer noen, og `can_fit_inside_container` (Byte, 0 eller 1), om den kan ligge i en shulkerboks eller en bylt. Senere versjoner kan legge til nøkler.
+
+## live_fluid_info
+
+Leser hvordan en væske er: vann, lava eller væsken til en plugin. Med `world` er det slik væsken renner i den verdenen. Lava er raskere og renner lenger der dimensjonen har rask lava, som i Nether, og spillregler avgjør om to kilder med vann eller lava lager en tredje. Med 0 er det som i Overworld med standardreglene. Væsken til en plugin er lik i alle verdener. Gir `bad_argument` for `minecraft:empty`, `not_found` for en ukjent eller utgått væske, `stale_handle` for en verden som ikke er lastet inn, og `unsupported` mens serveren ikke er klar.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 486 | 1.102 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen den renner i, eller 0 for standardverdiene. Nullhandlet er tillatt. |
+| `fluid` | `u32` | Væskens kjøretids-ID. |
+
+Resultat: `bytes`. En navnløs binær NBT-sammensetning: `translation_key` (String), nøkkelen klienten oversetter til navnet; `block` og `bucket` (Long), `registry_entry`-handles for blokken og bøtta, utelatt når den ikke har noen; `tick_rate` (Int), antall tick mellom stegene; `spread` (Int), hvor mange blokker den renner på flat mark; `slope_distance` (Int), hvor langt den leter etter en vei ned; `source_conversion` (Byte, 0 eller 1), om to kilder lager en tredje; `physics` (String), `none`, `water` eller `lava`; og `fall_distance` (Float), andelen av et fall som er igjen etter hver bevegelse i den. Senere versjoner kan legge til nøkler og typer `physics`.

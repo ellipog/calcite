@@ -74,7 +74,7 @@ Lists an enabled plugin's services in export order. Reading the list takes no ha
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 480 | 1.88 | region, global, net, server, live | `messaging` | `services` | version-resilient |
+| 488 | 1.103 | region, global, net, server, live | `messaging` | `services` | version-resilient |
 
 ```c
 int32_t calcite_v1_plugin_services(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
@@ -84,4 +84,4 @@ int32_t calcite_v1_plugin_services(uint64_t ctx, const uint8_t* plugin_ptr, size
 | --- | --- | --- |
 | `plugin` | `str` | The exporting plugin's ID. |
 
-Result: `str`. One `name version` per line, without build metadata. Empty if the plugin exports no services.
+Result: `str`. One `name version` per line, without build metadata. Skip anything a row has after them, as later versions may add more. Empty if the plugin exports no services.

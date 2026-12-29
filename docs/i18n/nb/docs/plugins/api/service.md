@@ -70,11 +70,11 @@ Resultat: `bytes`. Resultatet slik tjenesten definerer det.
 
 ## plugin_services
 
-Viser tjenestene til et aktivt programtillegg i eksportrekkefølge. Lesingen henter ingen referanse og registrerer ingen versjonskrav. Under ny innlasting vises de gamle tjenestene til den nye versjonen tar over. `bad_argument` ved ugyldig ID, `not_found` hvis programtillegget ikke er aktivt.
+Viser tjenestene til en aktiv plugin i eksportrekkefølge. Lesingen henter ikke noe handle og registrerer ingen versjonskrav. Under ny innlasting vises de gamle tjenestene til den nye versjonen tar over. `bad_argument` ved ugyldig ID, `not_found` hvis pluginen ikke er aktiv.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 480 | 1.88 | region, global, net, server, live | `messaging` | `services` | versjonsuavhengig |
+| 488 | 1.103 | region, global, net, server, live | `messaging` | `services` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_plugin_services(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
@@ -82,6 +82,6 @@ int32_t calcite_v1_plugin_services(uint64_t ctx, const uint8_t* plugin_ptr, size
 
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
-| `plugin` | `str` | ID-en til programtillegget som eksporterer tjenestene. |
+| `plugin` | `str` | ID-en til pluginen som eksporterer tjenestene. |
 
-Resultat: `str`. Ett par `name version` per linje, uten byggmetadata. Tom hvis programtillegget ikke eksporterer tjenester.
+Resultat: `str`. Ett par `name version` per linje, uten byggmetadata. Hopp over det en rad har etter dem, for senere versjoner kan legge til mer. Tom hvis pluginen ikke eksporterer tjenester.
