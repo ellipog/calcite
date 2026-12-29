@@ -1595,3 +1595,17 @@ Utløses før hver kommando på den siden spilleren klikket på, hvis skiltet ka
 | `pos` | `block_pos` | nei | Blokkposisjonen til skiltet. |
 | `front` | `bool` | nei | Sann for forsiden av skiltet og usann for baksiden. |
 | `command` | `str` | ja | Kommandoen med den første `/` fjernet hvis den står først. |
+
+## player_natural_spawning
+
+Kalles høyst én gang per tikk for hver spiller som ikke er tilskuer, før naturlig spawning, og bare når en type mob er under grensen sin. En spiller som er i ferd med å koble fra, blir ikke spurt og teller med standardradien. Avbryter du, faller spillerens bidrag bort for dette tikket. En annen spiller kan fortsatt tillate den samme chunken.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 101 | 1.82 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren, også i kreativ modus. |
+| `world` | [`handle:world`](README.md#handles) | nei | Spillerens verden. |
+| `radius` | `i32` | ja | Radien i chunker, i utgangspunktet 8. Godtar heltall fra 0 til 8. Null bidrar ikke med noen chunker. En gruppe kan bare begynne i en tillatt chunk der den vannrette avstanden til midten i blokker er mindre enn 16 ganger radien. |
