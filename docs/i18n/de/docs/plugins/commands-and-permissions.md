@@ -209,7 +209,7 @@ Auch die Antwort ist ein Compound:
 | --- | --- |
 | `read` | `end`, wo in `text` das Argument endet, und `value`, was es sagt. Ein Argument, das etwas zu Findendes nennt, hat kein `value`. |
 | `suggest` | `options`, jeweils mit `text`, einem `tooltip`, falls vorhanden, und einer `number`, falls es eine Zahl ist, sowie `start` und `end`, den Teil von `text`, den sie ersetzen. Die ersten 16.384 werden geliefert. Gibt es mehr, sagt `total`, wie viele. |
-| `find` | `found`: die Handles der Entitäten, die ein Selektor auswählt, `uuid` und `name` jedes Spielers eines `game_profile`, die Stelle, die Koordinaten nennen, Drehung und Neigung einer `rotation`, die Zahl eines `angle`, der Text einer `message` mit den Namen, die ihre Selektoren auswählen, oder eine `component`, in der Selektoren, Punktestände und NBT durch ihren Inhalt ersetzt sind. |
+| `find` | `found`: die Handles der Entitäten, die ein Selektor auswählt, `uuid` und `name` jedes Spielers eines `game_profile`, die Stelle, die Koordinaten nennen, Drehung und Neigung einer `rotation`, die Zahl eines `angle`, der Name einer `function` oder die Namen aller in einem Tag, der Text einer `message` mit den Namen, die ihre Selektoren auswählen, oder eine `component`, in der Selektoren, Punktestände und NBT durch ihren Inhalt ersetzt sind. |
 | `test` | `passed`: 1, 0 oder -1 für einen Block in einem nicht geladenen Chunk. |
 
 Lässt sich das Argument nicht lesen oder gibt es die eine Entität nicht, die es nennen soll, hat die Antwort nur `error`, die Meldung von Vanilla als Textkomponente, und `cursor`, die Stelle in `text` oder -1 für keine. Stellen werden in UTF-16-Einheiten gezählt, wie bei Brigadier.

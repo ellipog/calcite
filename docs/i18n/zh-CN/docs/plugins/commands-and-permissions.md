@@ -209,7 +209,7 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 | --- | --- |
 | `read` | `end` 是参数在 `text` 中结束的位置，`value` 是它的内容。指向某个需要查找的对象的参数没有 `value`。 |
 | `suggest` | `options` 中每一项都有 `text`，有提示时带 `tooltip`，是数字时带 `number`；`start` 和 `end` 是它们所替换的 `text` 部分。只给出前 16,384 项，更多时 `total` 说明总数。 |
-| `find` | `found`：选择器选中的实体的句柄、`game_profile` 中每名玩家的 `uuid` 和 `name`、坐标所指的位置、`rotation` 的偏航角和俯仰角、`angle` 的数值、填入选择器所选名称后的 `message` 文本，或把选择器、分数和 NBT 换成其内容后的 `component`。 |
+| `find` | `found`：选择器选中的实体的句柄、`game_profile` 中每名玩家的 `uuid` 和 `name`、坐标所指的位置、`rotation` 的偏航角和俯仰角、`angle` 的数值、`function` 的名称（标签则为其中所有函数的名称）、填入选择器所选名称后的 `message` 文本，或把选择器、分数和 NBT 换成其内容后的 `component`。 |
 | `test` | `passed`：1 或 0；方块所在区块未加载时为 -1。 |
 
 如果参数无法读取，或它应指向的那一个实体不存在，回答中只有 `error`（原版的消息，为文本组件）和 `cursor`（它在 `text` 中的位置，没有时为 -1）。位置按 UTF-16 单元计算，与 Brigadier 相同。

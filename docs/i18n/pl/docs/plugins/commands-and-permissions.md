@@ -209,7 +209,7 @@ Odpowiedź też jest złożonym tagiem:
 | --- | --- |
 | `read` | `end`, czyli miejsce w `text`, w którym argument się kończy, i `value`, czyli jego wartość. Argument wskazujący coś do znalezienia nie ma `value`. |
 | `suggest` | `options`, każda z `text`, `tooltip`, jeśli go ma, i `number`, jeśli jest liczbą, oraz `start` i `end`, czyli część `text`, którą zastępują. Podawane są pierwsze 16 384. Jeśli jest ich więcej, `total` podaje liczbę. |
-| `find` | `found`: uchwyty bytów wybranych przez selektor, `uuid` i `name` każdego gracza z `game_profile`, miejsce wskazane przez współrzędne, obrót w poziomie i w pionie z `rotation`, liczba z `angle`, tekst `message` z nazwami wybranymi przez jej selektory lub `component`, w którym selektory, wyniki i NBT zastąpiono ich zawartością. |
+| `find` | `found`: uchwyty bytów wybranych przez selektor, `uuid` i `name` każdego gracza z `game_profile`, miejsce wskazane przez współrzędne, obrót w poziomie i w pionie z `rotation`, liczba z `angle`, nazwa z `function` lub nazwy wszystkich funkcji ze znacznika, tekst `message` z nazwami wybranymi przez jej selektory lub `component`, w którym selektory, wyniki i NBT zastąpiono ich zawartością. |
 | `test` | `passed`: 1, 0 lub -1 dla bloku w niewczytanym chunku. |
 
 Jeśli argumentu nie można odczytać lub nie ma jedynego bytu, który ma wskazywać, odpowiedź zawiera tylko `error`, czyli komunikat z podstawowej wersji gry jako komponent tekstowy, i `cursor`, czyli miejsce w `text` lub -1, jeśli go nie ma. Miejsca liczone są w jednostkach UTF-16, tak jak w Brigadier.
