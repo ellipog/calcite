@@ -246,6 +246,7 @@ struct CacheAside {
     sections: PathSections = PathSections()
     // What's read of it while one mob's searches keep what they find (CAL-2756).
     held: HeldReads? = none
+    held_pool: HeldReads? = none
 }
 
 // The raw block states of one section. The level's path types have their own distinct
@@ -310,7 +311,59 @@ impl PathSections {
         }
         if self.slots[i].source == none { return state_at(blocks, x, y, z) }
         if self.slots[i].uniform >= 0 { return u32.wrap(self.slots[i].uniform) }
-        return self.slots[i].states[usize.wrap(((y & 15) << 8) | ((z & 15) << 4) | (x & 15))]
+        return unsafe { self.slots[i].states.as_ptr().add(usize.wrap(((y & 15) << 8) | ((z & 15) << 4) | (x & 15))).read() }
+    }
+
+    @inline
+    fn read_pair_if_section<B: CollisionBlocks>(mut self, blocks: B, x: i32, y: i32, z: i32, need_cur: bool) -> (bool, u32, u32) {
+        if not self.active { return (false, 0u32, 0u32) }
+        let ly = y & 15
+        let (sx, sy, sz) = (x >> 4, y >> 4, z >> 4)
+        if ly >= 1 {
+            let i = usize.wrap(((sz & 3) << 3) | ((sy & 1) << 2) | (sx & 3))
+            if self.slots[i].search != self.search or self.slots[i].sx != sx or self.slots[i].sy != sy or self.slots[i].sz != sz {
+                self.slots[i].refresh(blocks, x, y, z, self.search)
+            }
+            if self.slots[i].source == none { return (false, 0u32, 0u32) }
+            let u = self.slots[i].uniform
+            if u >= 0 {
+                let s = u32.wrap(u)
+                return (true, if need_cur { s } else { 0u32 }, s)
+            }
+            let xz = ((z & 15) << 4) | (x & 15)
+            unsafe {
+                let sp = self.slots[i].states.as_ptr()
+                let st = if need_cur { sp.add(usize.wrap((ly << 8) | xz)).read() } else { 0u32 }
+                let below = sp.add(usize.wrap(((ly - 1) << 8) | xz)).read()
+                return (true, st, below)
+            }
+        }
+        let sy_b = (y - 1) >> 4
+        let ib = usize.wrap(((sz & 3) << 3) | ((sy_b & 1) << 2) | (sx & 3))
+        if self.slots[ib].search != self.search or self.slots[ib].sx != sx or self.slots[ib].sy != sy_b or self.slots[ib].sz != sz {
+            self.slots[ib].refresh(blocks, x, y - 1, z, self.search)
+        }
+        if self.slots[ib].source == none { return (false, 0u32, 0u32) }
+        let xz = ((z & 15) << 4) | (x & 15)
+        let below = if self.slots[ib].uniform >= 0 {
+            u32.wrap(self.slots[ib].uniform)
+        } else {
+            unsafe { self.slots[ib].states.as_ptr().add(usize.wrap((15 << 8) | xz)).read() }
+        }
+        var st = 0u32
+        if need_cur {
+            let ic = usize.wrap(((sz & 3) << 3) | ((sy & 1) << 2) | (sx & 3))
+            if self.slots[ic].search != self.search or self.slots[ic].sx != sx or self.slots[ic].sy != sy or self.slots[ic].sz != sz {
+                self.slots[ic].refresh(blocks, x, y, z, self.search)
+            }
+            if self.slots[ic].source == none { return (false, 0u32, 0u32) }
+            st = if self.slots[ic].uniform >= 0 {
+                u32.wrap(self.slots[ic].uniform)
+            } else {
+                unsafe { self.slots[ic].states.as_ptr().add(usize.wrap(xz)).read() }
+            }
+        }
+        return (true, st, below)
     }
 }
 
@@ -498,9 +551,24 @@ impl PathTypeCache {
         self.ensure_init()
         var s = self.take_scratch()
         s.reset()
-        s.kept = KeptSearches { on: true }
+        s.kept.on = true
+        s.kept.recording = false
+        s.kept.search = 0
+        s.kept.order = 0
+        s.kept.node_search.clear()
+        s.kept.node_near.clear()
+        s.kept.near.clear()
+        s.kept.steps.clear()
+        s.kept.asks.clear()
+        s.kept.typed.clear()
+        s.kept.steps_at = 0
+        s.kept.asks_at = 0
         self.aside.value.scratch = some(s)
-        self.aside.value.held = some(HeldReads { slots: [0u16; CACHE_SLOTS] })
+        if let pooled = self.aside.value.held_pool.take() {
+            self.aside.value.held = some(pooled)
+        } else {
+            self.aside.value.held = some(HeldReads { slots: [0u16; CACHE_SLOTS] })
+        }
         self.notes = true
     }
 
@@ -546,17 +614,21 @@ impl PathTypeCache {
         let held = self.aside.value.held.take()
         self.notes = self.aside.value.noted != none
         if let h = held {
-            for k in 0..h.told.len() {
-                let (key, t) = h.reads[h.told[k].1]
-                self.positions[h.shared[k]] = key
-                self.types[h.shared[k]] = t
+            var recycled = h
+            for k in 0..recycled.told.len() {
+                let (key, t) = recycled.reads[recycled.told[k].1]
+                self.positions[recycled.shared[k]] = key
+                self.types[recycled.shared[k]] = t
             }
-            if not h.told.is_empty() {
+            if not recycled.told.is_empty() {
                 self.gen += 1u64
             }
+            recycled.reset()
+            self.aside.value.held_pool = some(recycled)
         }
         var s = self.take_scratch()
-        s.kept = KeptSearches()
+        s.kept.on = false
+        s.kept.recording = false
         self.aside.value.scratch = some(s)
         self.kept_runs += 1u64
     }
@@ -608,17 +680,21 @@ impl PathTypeCache {
         let held = self.aside.value.held.take()
         self.notes = self.aside.value.noted != none
         if let h = held {
-            var k = h.before.len()
+            var recycled = h
+            var k = recycled.before.len()
             while k > 0 {
                 k -= 1
-                let (i, key, t) = h.before[k]
+                let (i, key, t) = recycled.before[k]
                 self.positions[i] = key
                 self.types[i] = t
             }
             self.gen += 1u64
+            recycled.reset()
+            self.aside.value.held_pool = some(recycled)
         }
         var s = self.take_scratch()
-        s.kept = KeptSearches()
+        s.kept.on = false
+        s.kept.recording = false
         self.aside.value.scratch = some(s)
         self.kept_undone += 1u64
     }
@@ -656,10 +732,10 @@ impl PathTypeCache {
         self.aside.value.scratch = some(s)
     }
 
-    /// Enables shared section reads for one ordinary search, through `put_scratch`.
-    /// Searches that log reads for later replay keep their usual read path.
+    /// Enables shared section reads for one search, through `put_scratch`.
+    /// Both ordinary and `noted` lane searches read immutable snapshots where sections are safe.
     pub fn begin_sections<B: CollisionBlocks>(mut self, blocks: B) {
-        if self.plain() and blocks.allows_path_sections() {
+        if self.aside.value.held == none and blocks.allows_path_sections() {
             self.aside.value.sections.begin()
         }
     }
@@ -668,6 +744,16 @@ impl PathTypeCache {
     @inline
     pub fn search_state<B: CollisionBlocks>(mut self, blocks: B, x: i32, y: i32, z: i32) -> u32 {
         return self.aside.value.sections.read(blocks, x, y, z)
+    }
+
+    /// Reads `(x, y, z)` (when `need_cur`) and `(x, y - 1, z)` from unpacked non-flat sections.
+    @inline
+    pub fn search_floor_pair<B: CollisionBlocks>(mut self, blocks: B, x: i32, y: i32, z: i32, need_cur: bool) -> (bool, u32, u32) {
+        return self.aside.value.sections.read_pair_if_section(blocks, x, y, z, need_cur)
+    }
+
+    pub fn ensure_inited(mut self) {
+        self.ensure_init()
     }
 
     fn ensure_init(mut self) {
@@ -695,27 +781,37 @@ impl PathTypeCache {
             self.gen += 1u64
             return t
         }
-        if let n = mut self.aside.value.noted {
+        if self.aside.value.noted != none {
             // A lane's: a slot's first read in this search is noted, whether the frozen cache
             // gave its type or it's worked out, and so is each read that works one out.
-            let first = n.seen[i] != n.search
-            if first {
-                n.seen[i] = n.search
-            }
-            if self.positions[i] == key and self.types[i] != NO_TYPE {
+            var hit_val: u8? = none
+            var first = false
+            if let n = mut self.aside.value.noted {
+                first = n.seen[i] != n.search
                 if first {
-                    n.firsts.push((key, self.types[i], true))
-                    n.worked.push((key, self.types[i]))
+                    n.seen[i] = n.search
                 }
-                return self.types[i]
+                if self.positions[i] == key and self.types[i] != NO_TYPE {
+                    let cached = self.types[i]
+                    if first {
+                        n.firsts.push((key, cached, true))
+                        n.worked.push((key, cached))
+                    }
+                    hit_val = some(cached)
+                }
             }
-            let t = p.of(state_at(blocks, x, y, z))
+            if let cached = hit_val {
+                return cached
+            }
+            let t = p.of(self.aside.value.sections.read(blocks, x, y, z))
             self.positions[i] = key
             self.types[i] = t
-            if first {
-                n.firsts.push((key, t, false))
+            if let n = mut self.aside.value.noted {
+                if first {
+                    n.firsts.push((key, t, false))
+                }
+                n.worked.push((key, t))
             }
-            n.worked.push((key, t))
             return t
         }
         return self.held_read(p, blocks, key, x, y, z)
@@ -796,6 +892,21 @@ impl PathTypeCache {
 }
 
 impl HeldReads {
+    fn reset(mut self) {
+        for (key, _) in self.reads {
+            self.slots[slot(key)] = 0u16
+        }
+        self.reads.clear()
+        self.shared.clear()
+        self.loose.clear()
+        self.accounted = 0
+        self.before.clear()
+        self.wrong = false
+        self.told.clear()
+        self.told_reads = 0
+        self.told_search = 0
+    }
+
     // Sets `told`, for each slot places share, to the last read of it so far, with those from `from` to
     // `to`, made at `when`, among them.
     fn last_reads(mut self, from: usize, to: usize, when: u64) {
@@ -852,6 +963,8 @@ fn slot(key: i64) -> usize {
 struct PathStatesData {
     types: List<u8>
     computations: List<u8>
+    frog_prefer_jump: BlockSet
+    water_block: u32
 }
 
 pub struct PathStates {
@@ -999,7 +1112,9 @@ impl PathStates {
             types[usize(state)] = from_state(f, r, state, bits, water or f.own_waters() & fluid != 0, lava_mask & fluid != 0, open)
         }
         let floatable = fluid_mask(f, "minecraft:entity_floatable")
-        return PathStates { data: Shared(PathStatesData { types: types, computations: computations }), floatable: floatable, floats_water: floatable & water_mask != 0, floats_lava: floatable & lava_mask != 0 }
+        let frog_prefer_jump = f.tag_or_empty(String("minecraft:frog_prefer_jump_to"))
+        let water_block = named(f, "minecraft:water")
+        return PathStates { data: Shared(PathStatesData { types: types, computations: computations, frog_prefer_jump: frog_prefer_jump, water_block: water_block }), floatable: floatable, floats_water: floatable & water_mask != 0, floats_lava: floatable & lava_mask != 0 }
     }
 
     /// These with each state of `blocks` given the path type beside it in place of its own, the
@@ -1016,8 +1131,16 @@ impl PathStates {
                 types[usize(state)] = t
             }
         }
-        let data = Shared(PathStatesData { types: types, computations: base.value.computations.copy() })
+        let data = Shared(PathStatesData { types: types, computations: base.value.computations.copy(), frog_prefer_jump: base.value.frog_prefer_jump.copy(), water_block: base.value.water_block })
         return PathStates { data: data, floatable: self.floatable, floats_water: self.floats_water, floats_lava: self.floats_lava, vanilla: some(base) }
+    }
+
+    pub fn frog_prefer_jump(self) -> BlockSet {
+        return self.data.value.frog_prefer_jump.copy()
+    }
+
+    pub fn water_block(self) -> u32 {
+        return self.data.value.water_block
     }
 
     /// Every state's path type, by state, and for which computations each is pathfindable, as
@@ -1037,14 +1160,21 @@ impl PathStates {
         return u32(self.data.value.computations[usize(state)]) & (1u32 << computation) != 0
     }
 
-    /// The path type of the block at `x`, `y`, `z`, `getPathTypeStatic`: an open block over the
-    /// lowest of a level whose least y is `min_y` is open over an open, water, lava or walkable
-    /// one, on fire, damaging, sticky with honey or cautious over one that is, on top of powder
-    /// snow or a trapdoor over one, and over any other walkable, unless a block around it says
-    /// otherwise. Each block's type is read through `cache`.
-    pub fn at<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, min_y: i32, x: i32, y: i32, z: i32) -> u8 {
+    /// Single-block path type lookup using `probe_direct` and `PathSections` when `cache.plain()`.
+    @inline
+    pub fn probe_plain<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32) -> u8 {
         if cache.plain() {
-            cache.ensure_init()
+            var dirty = false
+            let t = self.probe_direct(blocks, mut cache, pack(x, y, z), x, y, z, mut dirty)
+            if dirty { cache.gen += 1u64 }
+            return t
+        }
+        return cache.get_or_compute(self, blocks, x, y, z)
+    }
+
+    /// Like `at`, assuming `cache.ensure_inited()` was already called by the search entrypoint.
+    pub fn at_inited<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, min_y: i32, x: i32, y: i32, z: i32) -> u8 {
+        if cache.plain() {
             var dirty = false
             let t = self.probe_direct(blocks, mut cache, pack(x, y, z), x, y, z, mut dirty)
             if t != PATH_OPEN or y < min_y + 1 {
@@ -1095,21 +1225,43 @@ impl PathStates {
         return self.around(blocks, mut cache, x, y, z, PATH_WALKABLE)
     }
 
+    /// The path type of the block at `x`, `y`, `z`, `getPathTypeStatic`: an open block over the
+    /// lowest of a level whose least y is `min_y` is open over an open, water, lava or walkable
+    /// one, on fire, damaging, sticky with honey or cautious over one that is, on top of powder
+    /// snow or a trapdoor over one, and over any other walkable, unless a block around it says
+    /// otherwise. Each block's type is read through `cache`.
+    pub fn at<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, min_y: i32, x: i32, y: i32, z: i32) -> u8 {
+        if cache.plain() {
+            cache.ensure_init()
+        }
+        return self.at_inited(blocks, mut cache, min_y, x, y, z)
+    }
+
+    @noinline
+    fn probe_miss<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, key: i64, i: usize, x: i32, y: i32, z: i32, dirty: mut bool) -> u8 {
+        let t = self.data.value.types[usize(cache.search_state(blocks, x, y, z))]
+        unsafe {
+            cache.positions.as_mut_ptr().add(i).write(key)
+            cache.types.as_mut_ptr().add(i).write(t)
+        }
+        dirty = true
+        return t
+    }
+
     @inline
     fn probe_direct<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, key: i64, x: i32, y: i32, z: i32, dirty: mut bool) -> u8 {
-        // Same as slot(key). Calx otherwise emits a call for every adjacent block.
+        // Hot hit path stays tiny so LLVM inlines it into `probe_neighbours` and hoists the
+        // buffer pointers; cold misses branch to `@noinline probe_miss`.
         let h = u64.wrap(key).wrapping_mul(0x9E3779B97F4A7C15u64)
         let a = h ^ (h >> 32)
         let i = usize.wrap(a ^ (a >> 16)) & (CACHE_SLOTS - 1)
-        if cache.positions[i] == key {
-            let cached = cache.types[i]
-            if cached != NO_TYPE { return cached }
+        unsafe {
+            if cache.positions.as_ptr().add(i).read() == key {
+                let cached = cache.types.as_ptr().add(i).read()
+                if cached != NO_TYPE { return cached }
+            }
         }
-        let t = self.of(cache.search_state(blocks, x, y, z))
-        cache.positions[i] = key
-        cache.types[i] = t
-        dirty = true
-        return t
+        return self.probe_miss(blocks, mut cache, key, i, x, y, z, mut dirty)
     }
 
     fn around_direct<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32, otherwise: u8) -> u8 {
