@@ -305,22 +305,22 @@ const RTICK_SAVED: u8 = 1
 const RTICK_FLAT: u8 = 2
 const RTICK_LIVE: u8 = 3
 
-const SAVED_CACHE_CAP: usize = 2048usize
-const SAVED_CACHE_MASK: usize = 2047usize
-const SAVED_NO_SLOT: usize = 2048usize
+const SAVED_CACHE_CAP: usize = 512usize
+const SAVED_CACHE_MASK: usize = 511usize
+const SAVED_NO_SLOT: usize = 512usize
 
 struct SavedCacheEntry {
     key: i64 = 0
-    valid: bool = false
-    flat_template: bool = false
-    min_y: i32 = 0
-    sec_count: usize = 0
     ticking_mask: u64 = 0u64
-    single_biome: i32 = -1
-    no_refs: bool = false
-    no_refs_gen: u64 = 0u64
     chunk: Shared<Chunk>? = none
     tick_bits: Shared<TickBits>? = none
+    min_y: i32 = 0
+    single_biome: i32 = -1
+    no_refs_gen: u64 = 0u64
+    sec_count: u8 = 0u8
+    valid: bool = false
+    flat_template: bool = false
+    no_refs: bool = false
 }
 
 // The most chunks a level works out the `TickBits` of in a tick, so the tick many chunks start to tick
@@ -354,6 +354,8 @@ struct Columns {
     rests: RestStore = RestStore()
     live_chunks: List<Chunk> = List<Chunk>()
     live_keys: List<i64> = List<i64>()
+    live_no_refs: List<u8> = List<u8>()
+    live_no_refs_gen: u64 = 0u64
     live_idx: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
     // The chunks that have their `TickBits`, a live one its own and a saved one in its body, and how many
     // more may have theirs worked out this tick.
@@ -523,22 +525,22 @@ enum SlotView {
     Saved(Shared<Chunk>)
 }
 
-// Precomputed 64-bit section masks beside `Shared<CompactLight>` so `light_at` avoids
-// heap-mask byte loops and skips dereferencing `CompactLight` on dark/uniform sections.
+// Precomputed 32-bit section masks beside `Shared<CompactLight>` (24 B total) so `light_at`
+// avoids heap-mask byte loops and skips dereferencing `CompactLight` on dark/uniform sections.
 struct FastLight {
     raw: Shared<CompactLight>
-    sky_bits: u64
-    empty_sky_bits: u64
-    block_bits: u64
+    sky_bits: u32
+    empty_sky_bits: u32
+    block_bits: u32
     fast_masks: bool
 }
 
 impl FastLight {
     fn of(raw: own Shared<CompactLight>) -> FastLight {
-        let fast = raw.value.sky_mask.len() <= 8usize and raw.value.empty_sky_mask.len() <= 8usize and raw.value.block_mask.len() <= 8usize
-        let sb = if fast { mask_to_u64(raw.value.sky_mask) } else { 0u64 }
-        let eb = if fast { mask_to_u64(raw.value.empty_sky_mask) } else { 0u64 }
-        let bb = if fast { mask_to_u64(raw.value.block_mask) } else { 0u64 }
+        let fast = raw.value.sky_mask.len() <= 4usize and raw.value.empty_sky_mask.len() <= 4usize and raw.value.block_mask.len() <= 4usize
+        let sb = if fast { u32.wrap(mask_to_u64(raw.value.sky_mask)) } else { 0u32 }
+        let eb = if fast { u32.wrap(mask_to_u64(raw.value.empty_sky_mask)) } else { 0u32 }
+        let bb = if fast { u32.wrap(mask_to_u64(raw.value.block_mask)) } else { 0u32 }
         return FastLight { raw: raw, sky_bits: sb, empty_sky_bits: eb, block_bits: bb, fast_masks: fast }
     }
 
@@ -1333,7 +1335,7 @@ impl Columns {
     @inline
     fn saved_cache_slot(k: i64) -> usize {
         let h = u64.wrap(k).wrapping_mul(0x9E3779B97F4A7C15u64)
-        return usize.wrap(h >> 53u64) & SAVED_CACHE_MASK
+        return usize.wrap(h >> 55u64) & SAVED_CACHE_MASK
     }
 
     fn saved_cache_invalidate(mut self, k: i64) {
@@ -1376,18 +1378,21 @@ impl Columns {
             self.rtick_no_refs = false
             self.rtick_no_refs_known = false
         }
+        if sec_count > 255usize {
+            return SAVED_NO_SLOT
+        }
         self.saved_cache[slot] = SavedCacheEntry {
             key: k,
-            valid: true,
-            flat_template: flat_template,
-            min_y: min_y,
-            sec_count: sec_count,
             ticking_mask: ticking_mask,
-            single_biome: single_biome,
-            no_refs: no_refs,
-            no_refs_gen: no_refs_gen,
             chunk: some(chunk),
             tick_bits: tick_bits,
+            min_y: min_y,
+            single_biome: single_biome,
+            no_refs_gen: no_refs_gen,
+            sec_count: u8.wrap(sec_count),
+            valid: true,
+            flat_template: flat_template,
+            no_refs: no_refs,
         }
         return slot
     }
@@ -1534,6 +1539,7 @@ impl Columns {
         let idx = self.live_chunks.len()
         self.live_chunks.push(put)
         self.live_keys.push(k)
+        self.live_no_refs.push(0u8)
         self.live_idx.insert(k, idx)
         self.live_grid_set(k, i32.wrap(idx))
         cf_set(mut self.chunk_flags, mut self.grid_flags, self.cf_origin_x, self.cf_origin_z, k, CF_LIVE)
@@ -1549,6 +1555,7 @@ impl Columns {
         self.invalidate_rtick()
         let gone = self.live_chunks.swap_remove(idx)
         _ = self.live_keys.swap_remove(idx)
+        _ = self.live_no_refs.swap_remove(idx)
         if idx < self.live_keys.len() {
             let moved_k = self.live_keys[idx]
             self.live_idx.insert(moved_k, idx)
@@ -13797,7 +13804,7 @@ impl Level {
         if self.columns.saved_cache.len() == SAVED_CACHE_CAP {
             let slot = Columns.saved_cache_slot(k)
             if self.columns.saved_cache[slot].valid and self.columns.saved_cache[slot].key == k {
-                let n = self.columns.saved_cache[slot].sec_count
+                let n = usize(self.columns.saved_cache[slot].sec_count)
                 if n > 64usize {
                     return none
                 }
@@ -14521,9 +14528,24 @@ impl Level {
                 self.columns.rtick_cz = i32.wrap(k >> 32)
                 self.columns.rtick_flat_around = false
                 self.columns.rtick_flat_light = false
-                self.columns.rtick_no_refs = self.columns.rests.index.is_empty() or (self.struct_override_gen == self.columns.rests.index_gen and not self.struct_override_any) or not self.columns.rests.index.contains(k)
+                let gen = self.columns.rests.index_gen
+                var no_refs = false
+                if self.columns.live_no_refs_gen != gen {
+                    self.columns.live_no_refs_gen = gen
+                    for li in 0usize..self.columns.live_no_refs.len() {
+                        self.columns.live_no_refs[li] = 0u8
+                    }
+                }
+                let cached_nr = self.columns.live_no_refs[idx]
+                if cached_nr != 0u8 {
+                    no_refs = cached_nr == 2u8
+                } else {
+                    no_refs = self.columns.rests.index.is_empty() or (self.struct_override_gen == gen and not self.struct_override_any) or not self.columns.rests.index.contains(k)
+                    self.columns.live_no_refs[idx] = if no_refs { 2u8 } else { 1u8 }
+                }
+                self.columns.rtick_no_refs = no_refs
                 self.columns.rtick_no_refs_known = true
-                self.columns.rtick_no_refs_gen = self.columns.rests.index_gen
+                self.columns.rtick_no_refs_gen = gen
                 return true
             }
         }
@@ -14559,7 +14581,7 @@ impl Level {
                 self.columns.rtick_kind = RTICK_SAVED
                 self.columns.rtick_saved_slot = slot
                 self.columns.rtick_min_y = self.columns.saved_cache[slot].min_y
-                self.columns.rtick_sec_count = self.columns.saved_cache[slot].sec_count
+                self.columns.rtick_sec_count = usize(self.columns.saved_cache[slot].sec_count)
                 self.columns.rtick_mask = self.columns.saved_cache[slot].ticking_mask
                 self.columns.rtick_single_biome = self.columns.saved_cache[slot].single_biome
                 self.columns.rtick_cx = i32.wrap(k)
@@ -15509,7 +15531,7 @@ impl Level {
             if not found and self.columns.saved_cache.len() == SAVED_CACHE_CAP {
                 let cslot = Columns.saved_cache_slot(k)
                 if self.columns.saved_cache[cslot].valid and self.columns.saved_cache[cslot].key == k and not self.columns.saved_cache[cslot].flat_template {
-                    sec_count = self.columns.saved_cache[cslot].sec_count
+                    sec_count = usize(self.columns.saved_cache[cslot].sec_count)
                     if sec_count > 64usize {
                         return (0usize, 0, false, true)
                     }
@@ -18967,6 +18989,7 @@ impl Level {
         if self.columns.live_chunks.is_empty() {
             self.columns.live_chunks = List<Chunk>()
             self.columns.live_keys = List<i64>()
+            self.columns.live_no_refs = List<u8>()
             self.columns.live_idx = OpenHashMap<i64, usize>()
             self.columns.grid_live_idx = List<u64>()
         }
@@ -45242,13 +45265,13 @@ fn fast_light_value(fl: FastLight, sky: bool, min_section: i32, sections: i32, x
         if i < 0 or i >= count {
             return 0
         }
-        if fl.fast_masks and count <= 64 {
+        if fl.fast_masks and count <= 32 {
             let bm = fl.block_bits
-            let bit = 1u64 << u64.wrap(i)
-            if (bm & bit) == 0u64 {
+            let bit = 1u32 << u32.wrap(i)
+            if (bm & bit) == 0u32 {
                 return 0
             }
-            let layer_idx = usize.wrap((bm & (bit - 1u64)).count_ones())
+            let layer_idx = usize.wrap((bm & (bit - 1u32)).count_ones())
             return compact_nibble(fl.raw.value.block, layer_idx, x, y, z)
         }
         return compact_layer_value(fl.raw.value.block_mask, fl.raw.value.block, i, x, y, z)
@@ -45258,30 +45281,30 @@ fn fast_light_value(fl: FastLight, sky: bool, min_section: i32, sections: i32, x
         i = 0
         walked = true
     }
-    if fl.fast_masks and count <= 64 {
+    if fl.fast_masks and count <= 32 {
         if i >= count {
             return 15
         }
         let sm = fl.sky_bits
-        let bit = 1u64 << u64.wrap(i)
-        if (sm & bit) != 0u64 {
-            let layer_idx = usize.wrap((sm & (bit - 1u64)).count_ones())
+        let bit = 1u32 << u32.wrap(i)
+        if (sm & bit) != 0u32 {
+            let layer_idx = usize.wrap((sm & (bit - 1u32)).count_ones())
             return compact_nibble(fl.raw.value.sky, layer_idx, x, if walked { 0 } else { y }, z)
         }
         let em = fl.empty_sky_bits
-        if (em & bit) != 0u64 {
+        if (em & bit) != 0u32 {
             return 0
         }
-        let top_mask = if count == 64 { ~0u64 } else { (1u64 << u64.wrap(count)) - 1u64 }
-        let above_mask = (~0u64 << u64.wrap(i)) & top_mask
+        let top_mask = if count == 32 { ~0u32 } else { (1u32 << u32.wrap(count)) - 1u32 }
+        let above_mask = (~0u32 << u32.wrap(i)) & top_mask
         let hit = (sm | em) & above_mask
-        if hit == 0u64 {
+        if hit == 0u32 {
             return 15
         }
         let first = hit.trailing_zeros()
-        let fbit = 1u64 << u64.wrap(first)
-        if (sm & fbit) != 0u64 {
-            let layer_idx = usize.wrap((sm & (fbit - 1u64)).count_ones())
+        let fbit = 1u32 << u32.wrap(first)
+        if (sm & fbit) != 0u32 {
+            let layer_idx = usize.wrap((sm & (fbit - 1u32)).count_ones())
             return compact_nibble(fl.raw.value.sky, layer_idx, x, 0, z)
         }
         return 0
