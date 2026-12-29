@@ -309,7 +309,7 @@ import server.search_wait.{SearchLog}
 import server.i18n.{anti_xray_layers, log_craft_not_stack, log_entities_unread, log_queue_too_deep, log_sets_too_deep, log_spawns_too_deep, log_type_missing, mspt_anti_xray}
 import server.i18n.{log_pack_registry_unfit, log_pack_registry_unread}
 import server.saved_guards.{read_saved_guards}
-import server.i18n.{log_damaged_item_receipts, log_large_workstation_event, log_plugin_asset_conflict, log_plugin_assets_behind_velocity, log_plugin_resource_pack, log_plugin_web, log_restart_unclaimed, log_world_delete_failed, log_world_rollback_failed, log_world_snapshot_failed, plugin_invalid_provider_starts}
+import server.i18n.{log_damaged_item_receipts, log_large_broadcast, log_large_workstation_event, log_plugin_asset_conflict, log_plugin_assets_behind_velocity, log_plugin_resource_pack, log_plugin_web, log_restart_unclaimed, log_world_delete_failed, log_world_rollback_failed, log_world_snapshot_failed, plugin_invalid_provider_starts}
 import plugin.abi_v1.{CALL_KIND_LIVE, CtxToken, HostV1, Invocation, LIVE_CALL_ATTACK_BLOCK, LIVE_CALL_ATTACK_ENTITY, LIVE_CALL_BLOCK_FIT, LIVE_CALL_CHUNK_LOAD, LIVE_CALL_CHUNK_UNLOAD, LIVE_CALL_CHUNK_WATCH, LIVE_CALL_ITEM_USE, LIVE_CALL_ITEM_USE_ON, LIVE_CALL_LEVEL_TICK, LIVE_CALL_PROJECTILE_HIT, LIVE_CALL_SAVE, LIVE_CALL_START, LIVE_CALL_STOP, LIVE_CALL_TICK_END, LIVE_CALL_USE_BLOCK, LIVE_CALL_USE_ENTITY, LIVE_SIGNAL_ANALOG, LIVE_SIGNAL_BEST, LIVE_SIGNAL_DIRECT_FROM, LIVE_SIGNAL_DIRECT_TO, LIVE_SIGNAL_FROM, LIVE_UPDATE_CLIENTS, LIVE_UPDATE_COMPARATORS, LIVE_UPDATE_INDIRECT, LIVE_UPDATE_NEIGHBORS, LIVE_UPDATE_NEIGHBORS_EXCEPT, LIVE_UPDATE_ONE, LIVE_UPDATE_SHAPES, LivePortalExit, REGISTRY_ITEM, SCOPE_LIVE, STATUS_BAD_ARGUMENT, STATUS_INTERNAL, STATUS_NOT_FOUND, STATUS_PENDING}
 import plugin.callbacks.{delay_of, handled as answered_handled}
 import plugin.stats.{SLOT_CALLBACK, SLOT_OTHER}
@@ -3951,28 +3951,37 @@ impl LentChunks for ChunkLoads {
     }
 }
 
+// Shared directories for one barrier. Live reads and draws are lent afresh to each event.
+struct BarrierView {
+    online: Shared<List<OnlinePlayer>>
+    owners: Shared<Owners>?
+    worlds: Shared<List<(u64, String)>>
+    profiles: Shared<Profiles>
+    conn_snapshots: Shared<Map<u64, ConnSnapshot>>
+}
+
+fn bind_view(host: mut PluginHost, view: BarrierView) {
+    host.bindings.online = some(view.online.copy())
+    host.bindings.owners = view.owners.copy()
+    host.bindings.worlds = some(view.worlds.copy())
+    host.bindings.profiles = some(view.profiles.copy())
+    host.bindings.conn_snapshots = some(view.conn_snapshots.copy())
+}
+
 // What the host is lent for a global call that a plugin granted `whole_world` may hear, where the
 // call site itself lends it less (CAL-2839).
 struct WholeLoan {
-    online: Shared<List<OnlinePlayer>>? = none
-    owners: Shared<Owners>? = none
-    worlds: Shared<List<(u64, String)>>? = none
-    levels: LentLevels? = none
-    entities: LentEntities? = none
-    draws: EntityDraws? = none
-    profiles: Shared<Profiles>? = none
-    conn_snapshots: Shared<Map<u64, ConnSnapshot>>? = none
+    view: BarrierView
+    levels: LentLevels
+    entities: LentEntities
+    draws: EntityDraws
 }
 
 fn bind_whole(host: mut PluginHost, loan: WholeLoan) {
-    host.bindings.online = loan.online.copy()
-    host.bindings.owners = loan.owners.copy()
-    host.bindings.worlds = loan.worlds.copy()
-    host.bindings.levels = if let l = loan.levels { some(l) } else { none }
-    host.bindings.region_entities = if let e = loan.entities { some(e.copy()) } else { none }
-    host.bindings.draws = loan.draws
-    host.bindings.profiles = loan.profiles.copy()
-    host.bindings.conn_snapshots = loan.conn_snapshots.copy()
+    bind_view(mut host, loan.view)
+    host.bindings.levels = some(loan.levels)
+    host.bindings.region_entities = some(loan.entities.copy())
+    host.bindings.draws = some(loan.draws)
 }
 
 // Takes back what `bind_whole` lent: the IDs and seeds left, for the caller to give back.
@@ -42184,19 +42193,27 @@ impl Network {
         return OwnWorld { handle: self.plugin_world_handle(d), name: name.copy(), made: Uuid.name_based("calcite:world:{self.world.seed}:{name}".to_bytes()), file: file }
     }
 
+    fn barrier_view(mut self, slots: List<usize>, regional: bool) -> BarrierView {
+        var joined = List<usize>()
+        let (directory, owners) = self.player_directory(slots, false, mut joined, regional)
+        return BarrierView {
+            online: directory, owners: owners, worlds: Shared(self.plugin_worlds()),
+            profiles: self.users.profiles_snapshot(self.clock.unix_ms), conn_snapshots: Shared(self.all_conn_snapshots()),
+        }
+    }
+
+    fn lend_view(mut self, view: BarrierView) -> WholeLoan {
+        let entities = self.lend_region_entities(view.worlds.copy(), view.owners.copy())
+        self.lend_players()
+        return WholeLoan { view: view.copy(), levels: LentLevels.of(self.levels), entities: entities, draws: self.lend_draws() }
+    }
+
     // What `bind_whole` lends a global call, none where no plugin's calls run in the server scope.
     fn lend_whole(mut self) -> WholeLoan? {
         if not self.whole_world() { return none }
         let slots = self.by_joining()
-        var joined = List<usize>()
-        let (directory, owners) = self.player_directory(slots, false, mut joined, true)
-        let worlds = Shared(self.plugin_worlds())
-        let entities = self.lend_region_entities(worlds.copy(), owners.copy())
-        self.lend_players()
-        return some(WholeLoan {
-            online: some(directory), owners: owners, worlds: some(worlds), levels: some(LentLevels.of(self.levels)), entities: some(entities),
-            draws: some(self.lend_draws()), profiles: some(self.users.profiles_snapshot(self.clock.unix_ms)), conn_snapshots: some(Shared(self.all_conn_snapshots())),
-        })
+        let view = self.barrier_view(slots, true)
+        return some(self.lend_view(view))
     }
 
     // Makes what calls outside the plugins' own steps left queued, as a `weather_change` handler's
@@ -45503,23 +45520,17 @@ impl Network {
         return some(shown)
     }
 
-    fn barrier_event(mut self, event: u32, frame: List<u8>) -> EventOutcome {
-        let slots = self.by_joining()
-        var joined = List<usize>()
-        let (directory, snapshot) = self.player_directory(slots, false, mut joined)
-        let worlds = Shared(self.plugin_worlds())
-        let conn_snaps = Shared(self.all_conn_snapshots())
+    fn barrier_event(mut self, event: u32, frame: List<u8>, view: BarrierView) -> EventOutcome {
         var result = EventOutcome()
-        let whole = self.lend_whole()
+        let whole = if self.whole_world() { some(self.lend_view(view)) } else { none }
         var drawn: EntityDraws? = none
         if let d = mut self.driver.value {
-            d.host.bindings.worlds = some(worlds)
-            d.host.bindings.levels = some(LentLevels.of(self.levels))
-            d.host.bindings.online = some(directory)
-            d.host.bindings.conn_snapshots = some(conn_snaps)
-            d.host.bindings.owners = snapshot
-            d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
-            if let loan = whole { bind_whole(mut d.host, loan) }
+            if let loan = whole {
+                bind_whole(mut d.host, loan)
+            } else {
+                bind_view(mut d.host, view)
+                d.host.bindings.levels = some(LentLevels.of(self.levels))
+            }
             result = if event == EVENT_PLUGIN_BROADCAST {
                 d.host.filter_broadcast(frame)
             } else {
@@ -45547,7 +45558,10 @@ impl Network {
             self.slot_event(at, EVENT_COMMAND_PREPROCESS, fields, sent: true)
         } else {
             let ok(frame) = frame_event(fields) else return some(input)
-            let result = self.barrier_event(EVENT_COMMAND_PREPROCESS, frame)
+            let slots = self.by_joining()
+            let regional = self.whole_world()
+            let view = self.barrier_view(slots, regional)
+            let result = self.barrier_event(EVENT_COMMAND_PREPROCESS, frame, view)
             // The console's and RCON's come before the tick that sends the players a plugin's new
             // commands.
             self.sync_command_registry()
@@ -48547,13 +48561,20 @@ impl Network {
 
     fn plugin_broadcasts(mut self) {
         let messages = if let d = mut self.driver.value { d.host.take_broadcasts() } else { [] }
+        if messages.is_empty() { return }
+        let slots = self.by_joining()
+        let view = if self.plugins_listen(EVENT_PLUGIN_BROADCAST) {
+            let regional = self.whole_world()
+            some(self.barrier_view(slots, regional))
+        } else {
+            none
+        }
         for broadcast in messages {
             var reader = Reader.new(broadcast.text.copy())
             let ok(message) = Component.read(mut reader) else continue
-            let filtering = self.plugins_listen(EVENT_PLUGIN_BROADCAST)
             var audience = List<Tag>()
-            if not filtering { self.tell_server(message.copy(), true) }
-            for slot in self.by_joining() {
+            if view == none { self.tell_server(message.copy(), true) }
+            for slot in slots {
                 let raw = if let cx_cb_28922 = self.connections[slot] { let c = cx_cb_28922.value else panic("empty conn"); plugin_player(c) } else { continue }
                 if self.plugin_slot(raw) == none { continue }
                 if not broadcast.permission.is_empty() {
@@ -48570,26 +48591,32 @@ impl Network {
                     }
                     if not allowed { continue }
                 }
-                if filtering {
+                if view != none {
                     audience.push(Tag.Long(i64.wrap(raw)))
                 } else {
                     self.tell_slot(slot, message.copy())
                 }
             }
-            if filtering { self.deliver_broadcast(message, broadcast.permission, audience) }
+            if let shared = view { self.deliver_broadcast(shared, broadcast.plugin, message, broadcast.permission, audience) }
         }
     }
 
     // Keep the permission decision separate from the editable exclusions. A new
     // login in the same slot cannot inherit the old login's announcement.
-    fn deliver_broadcast(mut self, message: Component, permission: String, audience: List<Tag>) {
+    fn deliver_broadcast(mut self, view: BarrierView, plugin: String, message: Component, permission: String, audience: List<Tag>) {
         var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("plugin"), Tag.Str(plugin.copy()))
         fields.insert(String("message"), message.to_nbt())
         fields.insert(String("permission"), Tag.Str(permission.copy()))
         fields.insert(String("players"), Tag.List(audience.copy()))
         fields.insert(String("console"), Tag.Byte(1))
-        let ok(frame) = frame_event(fields) else return
-        let outcome = self.barrier_event(EVENT_PLUGIN_BROADCAST, frame)
+        let outcome = match frame_event(fields) {
+            ok(frame) => self.barrier_event(EVENT_PLUGIN_BROADCAST, frame, view),
+            err(_) => {
+                self.logs.push(Entry.warn(log_large_broadcast(Locale.En, plugin)).calcite(Look.Words(log_large_broadcast(self.locale, plugin))))
+                EventOutcome()
+            },
+        }
         if outcome.cancelled { return }
         let shown = event_message(outcome, some(message.copy())) else return
         if outcome.field("console") != some(Tag.Byte(0)) { self.tell_server(shown.copy(), true) }

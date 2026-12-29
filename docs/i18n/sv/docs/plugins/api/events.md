@@ -1706,6 +1706,7 @@ Ett tilläggs systemmeddelande är klart vid barriären. Kräver `broadcast_filt
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
+| `plugin` | `str` | nej | ID för insticksprogrammet som skickade meddelandet. Ett insticksprogram tar även emot sina egna meddelanden. |
 | `message` | `text` | ja | Textkomponenten som ska skickas. |
 | `permission` | `str` | nej | Den ursprungliga behörighetsnoden eller en tom sträng för alla. |
 | `players` | [`list:handle:player`](README.md#handles) | nej | Anslutna spelare med behörighet i den ordning de anslöt. Ingen hanterare kan lägga till spelare. |

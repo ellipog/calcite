@@ -1706,6 +1706,7 @@ Un mensaje del sistema de un plugin está listo en la barrera. Requiere `broadca
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
+| `plugin` | `str` | no | ID del plugin que envió el anuncio. Un plugin también recibe sus propios anuncios. |
 | `message` | `text` | sí | El componente de texto que se enviará. |
 | `permission` | `str` | no | El nodo de permiso original o una cadena vacía para todos. |
 | `players` | [`list:handle:player`](README.md#handles) | no | Jugadores conectados con permiso en orden de entrada. Ningún manejador puede añadir jugadores. |

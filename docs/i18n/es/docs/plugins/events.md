@@ -210,7 +210,11 @@ Todo manejador necesita `events`. Estos necesitan una más, y suscribirse sin el
 
 Por defecto, el servidor concede las capacidades solicitadas para estos eventos salvo que el operador las deniegue. Con `require-trusted-plugins=true`, `action_audit`, `protect_mining`, `mining_observer`, `visibility_control`, `reserved_loot`, `broadcast_filter`, `mine_as_player` y `mine_from_origin` necesitan cada una un `grant` en `plugins/capabilities.toml`, incluso para un plugin que está en `trusted-plugins`. Consulta [capacidades](capabilities-and-budgets.md#capabilities).
 
-Usa `calcite.broadcasts.Broadcast.read(event)` en un manejador global de `plugin_broadcast` para leer un mensaje del sistema de `server_broadcast` tras comprobar el permiso. Usa `Broadcast.replace` para el mensaje, `Broadcast.exclude` para la lista de jugadores excluidos y `Broadcast.to_console` para la copia de la consola. Solo pueden recibirlo los jugadores de la lista original. El manejador no puede poner otro anuncio en cola, ni siquiera mediante un servicio. El chat firmado y los mensajes directos siguen otras rutas.
+Importa `calcite.broadcasts.{Broadcast}` y usa `var notice = try Broadcast.read(event)` en un manejador global de `plugin_broadcast`. El servidor comprueba primero el permiso. Solo pueden recibir el mensaje los jugadores de `notice.players`. El campo de solo lectura `notice.plugin` identifica al remitente. El plugin también recibe sus propios anuncios.
+
+`Broadcast.replace` cambia el mensaje y `Broadcast.to_console` controla la copia para la consola. Usa `try notice.exclude(ctx, players)` para añadir jugadores a las exclusiones de los filtros anteriores. Escribir `excluded_recipients` directamente con `event_set_field` sustituye la lista. Un filtro posterior puede anular una cancelación. El servidor registra qué plugin hizo cada cambio sin incluir el texto ni los destinatarios en esa entrada.
+
+Si un filtro falla o agota su tiempo, el envío continúa sin sus cambios. Si el mensaje y la lista de destinatarios superan el límite del evento, el servidor avisa y envía el original a la consola y a los jugadores con permiso. Durante el evento, `server_broadcast` devuelve `denied` incluso a través de un servicio. Una tarea programada o un comando de consola en cola puede enviar otro anuncio más tarde. El chat firmado, los mensajes directos, `/say`, `/tellraw` y los avisos de entrada, salida, muerte y avances no pasan por este evento.
 
 ## Eventos {#events}
 
@@ -868,7 +872,7 @@ El evento `"piston_move"` se ejecuta en la región del pistón antes de que se e
 | `"server_stopping"` | no | |
 | `"autosave"` | no | |
 | `"plugin_enabled"` | no | `plugin` |
-| `"plugin_broadcast"` | sí | `message`*, `permission`, `players`, `excluded_recipients`*?, `console`* |
+| `"plugin_broadcast"` | sí | `plugin`, `message`*, `permission`, `players`, `excluded_recipients`*?, `console`* |
 | `"plugin_disabled"` | no | `plugin`, `reason` |
 
 Se ejecutan en la instancia global. `"tick_end"` se ejecuta también en cada región: un manejador con `GlobalCtx` recibe una llamada por tick, uno con `RegionCtx`, una por región activa, y uno con `u64`, todas.

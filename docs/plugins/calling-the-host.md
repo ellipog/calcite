@@ -63,7 +63,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_tick` | Ticks since the world was created, vanilla's game time. | `unsupported` on worldgen workers. |
 | `server_now_millis` | Milliseconds since the Unix epoch, read once at the start of the tick and recorded, so every caller in the tick sees the same time. Not in worldgen. | |
 | `server_players` | A `PlayerInfo` for each online player as of the start of the tick, in a fixed order. Not in worldgen. | `wrong_phase` where the host has no player directory, such as during the load. |
-| `server_broadcast` | Sends a system message to the console and every online player, or only to players with a permission. Only in the region and global scopes. | `bad_argument` if the bytes aren't a text component, the message is over 1 MiB, or the permission isn't a valid node. `budget_exceeded` when the call runs out of effect bytes. |
+| `server_broadcast` | Queues a system message for online players, optionally restricted by permission. The console gets a copy by default. Available in the region, global and server scopes. | `bad_argument` if the bytes aren't a text component, the message is over 1 MiB, or the permission isn't a valid node. `budget_exceeded` when the call runs out of effect bytes. `denied` during `plugin_broadcast`, including in services called by its handlers. |
 | `server_protocol` | The protocol version the server speaks. | |
 | `server_game_version` | The Minecraft version, such as `26.4.1`. | |
 | `server_plugins` | The enabled plugins in load order, one `id version` per line. The version omits build metadata. Outside worldgen. Needs `messaging`. | `budget_exceeded` over 1 MiB. |

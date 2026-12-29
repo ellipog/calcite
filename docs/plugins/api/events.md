@@ -1706,6 +1706,7 @@ A plugin's system message is ready at the barrier. Requires `broadcast_filter`. 
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
+| `plugin` | `str` | no | ID of the sending plugin. A plugin receives its own announcements too. |
 | `message` | `text` | yes | The text component to send. |
 | `permission` | `str` | no | The original permission node, or an empty string for everyone. |
 | `players` | [`list:handle:player`](README.md#handles) | no | Eligible online players, in join order. No handler can add a player. |

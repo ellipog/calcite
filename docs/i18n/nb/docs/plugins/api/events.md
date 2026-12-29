@@ -1706,6 +1706,7 @@ En systemmelding fra et programtillegg er klar ved barrieren. Krever `broadcast_
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
+| `plugin` | `str` | nei | ID-en til tillegget som sendte kunngjøringen. Tillegget mottar også sine egne kunngjøringer. |
 | `message` | `text` | ja | Tekstkomponenten som skal sendes. |
 | `permission` | `str` | nei | Den opprinnelige rettighetsnoden, eller en tom streng for alle. |
 | `players` | [`list:handle:player`](README.md#handles) | nei | Tilkoblede spillere med rettigheten, i rekkefølgen de ble med. Ingen behandler kan legge til spillere. |

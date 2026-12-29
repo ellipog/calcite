@@ -210,7 +210,11 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 
 默认情况下，只要管理员没有拒绝，服务器就会授予插件为这些事件申请的能力。设为 `require-trusted-plugins=true` 时，`action_audit`、`protect_mining`、`mining_observer`、`visibility_control`、`reserved_loot`、`broadcast_filter`、`mine_as_player` 和 `mine_from_origin` 各自都需要在 `plugins/capabilities.toml` 中用 `grant` 授予，`trusted-plugins` 中的插件也不例外。见[能力](capabilities-and-budgets.md#capabilities)。
 
-在全局 `plugin_broadcast` 处理器中调用 `calcite.broadcasts.Broadcast.read(event)`，即可在权限检查后读取一条来自 `server_broadcast` 的系统消息。用 `Broadcast.replace` 替换消息，用 `Broadcast.exclude` 设置排除列表，用 `Broadcast.to_console` 控制是否发送到控制台。只有原接收者列表中的玩家才能收到消息。处理器不能再发起广播，即使通过服务也不行。签名聊天和私信分别处理。
+导入 `calcite.broadcasts.{Broadcast}`，在全局 `plugin_broadcast` 处理函数中使用 `var notice = try Broadcast.read(event)` 读取公告。服务器先检查权限，只有 `notice.players` 中的玩家可以收到消息。只读字段 `notice.plugin` 标明发送插件的 ID。插件也会收到自己发送的公告。
+
+用 `Broadcast.replace` 修改消息，用 `Broadcast.to_console` 控制是否向控制台发送副本。`try notice.exclude(ctx, players)` 会在先前过滤器的排除名单中追加玩家。用 `event_set_field` 直接写入 `excluded_recipients` 会替换整个名单。后续过滤器可以撤销取消操作。服务器会记录哪个插件做了哪些更改，这条日志不含消息正文或接收者名单。
+
+如果过滤器出错或超时，服务器会丢弃该过滤器的更改并继续处理。如果消息和接收者名单合计超出事件限制，服务器会记录警告，并向控制台和有权限的玩家发送原始消息。处理事件期间，即使通过服务调用 `server_broadcast` 也会返回 `denied`。定时任务或已排队的控制台命令仍可稍后发送公告。签名聊天、私信、`/say`、`/tellraw` 以及加入、离开、死亡和达成进度的通知都不经过此事件。
 
 ## 事件 {#events}
 
@@ -868,7 +872,7 @@ API 1.23 新增了 `"world_state_change"` 和 `"game_rule_change"`，它们告�
 | `"server_stopping"` | 否 | |
 | `"autosave"` | 否 | |
 | `"plugin_enabled"` | 否 | `plugin` |
-| `"plugin_broadcast"` | 是 | `message`*, `permission`, `players`, `excluded_recipients`*?, `console`* |
+| `"plugin_broadcast"` | 是 | `plugin`, `message`*, `permission`, `players`, `excluded_recipients`*?, `console`* |
 | `"plugin_disabled"` | 否 | `plugin`、`reason` |
 
 这些事件在全局实例中运行。`"tick_end"` 也会在每个区域中运行：使用 `GlobalCtx` 的处理函数每刻收到一次调用，使用 `RegionCtx` 的在每个活跃区域各收到一次，使用 `u64` 的则全部收到。

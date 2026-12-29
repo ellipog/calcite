@@ -1706,6 +1706,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
+| `plugin` | `str` | いいえ | 送信元プラグインの ID。プラグインは自分が送ったお知らせも受け取ります。 |
 | `message` | `text` | はい | 送信するテキストコンポーネントです。 |
 | `permission` | `str` | いいえ | 元の権限ノードです。空文字列は全員を表します。 |
 | `players` | [`list:handle:player`](README.md#handles) | いいえ | 権限を持つオンラインプレイヤーを参加順に並べた一覧です。ハンドラーは宛先を追加できません。 |

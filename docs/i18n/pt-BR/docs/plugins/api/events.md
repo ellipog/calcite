@@ -1706,6 +1706,7 @@ Uma mensagem do sistema de um plugin está pronta na barreira. Requer `broadcast
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
+| `plugin` | `str` | não | ID do plugin que enviou o anúncio. O plugin também recebe os próprios anúncios. |
 | `message` | `text` | sim | O componente de texto a enviar. |
 | `permission` | `str` | não | O nó de permissão original ou uma string vazia para todos. |
 | `players` | [`list:handle:player`](README.md#handles) | não | Jogadores online com permissão, na ordem em que entraram. Nenhum manipulador pode adicionar jogadores. |

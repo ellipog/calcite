@@ -210,7 +210,11 @@ Alle håndterere krever `events`. Hendelsene nedenfor krever én rettighet til, 
 
 Som standard gir serveren rettighetene pluginen ber om for disse hendelsene, med mindre operatøren nekter dem. Med `require-trusted-plugins=true` må `action_audit`, `protect_mining`, `mining_observer`, `visibility_control`, `reserved_loot`, `broadcast_filter`, `mine_as_player` og `mine_from_origin` hver ha en `grant` i `plugins/capabilities.toml`, også for en plugin i `trusted-plugins`. Se [rettigheter](capabilities-and-budgets.md#capabilities).
 
-Bruk `calcite.broadcasts.Broadcast.read(event)` i en global behandler for `plugin_broadcast` for å lese én systemmelding fra `server_broadcast` etter rettighetssjekken. Bruk `Broadcast.replace` for teksten, `Broadcast.exclude` for spillerne som skal utelates og `Broadcast.to_console` for kopien til konsollen. Bare spillere på den opprinnelige listen kan motta meldingen. Behandleren kan ikke legge en ny fellesmelding i kø, heller ikke via en tjeneste. Signert nettprat og direktemeldinger behandles separat.
+Importer `calcite.broadcasts.{Broadcast}` og bruk `var notice = try Broadcast.read(event)` i en global behandler for `plugin_broadcast`. Serveren sjekker rettigheten først. Bare spillere i `notice.players` kan få meldingen. Skrivebeskyttede `notice.plugin` viser ID-en til avsenderen. Tillegget får også sine egne kunngjøringer.
+
+`Broadcast.replace` endrer teksten, og `Broadcast.to_console` styrer kopien til konsollen. Bruk `try notice.exclude(ctx, players)` for å utelate flere spillere uten å oppheve tidligere filtre. Skriver du direkte til `excluded_recipients` med `event_set_field`, erstatter du hele listen. Et senere filter kan oppheve en avbrytelse. Serveren logger hvilket tillegg som endret hva. Denne oppføringen inneholder verken teksten eller mottakerlisten.
+
+Hvis et filter feiler eller bruker opp tiden sin, fortsetter leveringen uten endringene fra det filteret. Hvis meldingen og mottakerlisten til sammen er for store for hendelsen, varsler serveren og sender originalen til konsollen og spillerne med rettighet. Mens hendelsen behandles, gir `server_broadcast` svaret `denied` også via en tjeneste. En planlagt oppgave eller en konsollkommando i kø kan fortsatt sende en ny melding senere. Signert nettprat, direktemeldinger, `/say`, `/tellraw` og meldinger om innlogging, utlogging, dødsfall og fremskritt går utenom hendelsen.
 
 ## Hendelser {#events}
 
@@ -868,7 +872,7 @@ Begge kjører i den globale instansen ved neste plugin-barriere, i den rekkeføl
 | `"server_stopping"` | nei | |
 | `"autosave"` | nei | |
 | `"plugin_enabled"` | nei | `plugin` |
-| `"plugin_broadcast"` | ja | `message`*, `permission`, `players`, `excluded_recipients`*?, `console`* |
+| `"plugin_broadcast"` | ja | `plugin`, `message`*, `permission`, `players`, `excluded_recipients`*?, `console`* |
 | `"plugin_disabled"` | nei | `plugin`, `reason` |
 
 Disse kjører i den globale instansen. `"tick_end"` kjører også i hver region. En håndterer med `GlobalCtx` får ett kall per tick, en med `RegionCtx` ett kall per aktiv region, og en med `u64` får alle.

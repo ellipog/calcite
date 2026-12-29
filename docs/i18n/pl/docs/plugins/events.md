@@ -210,7 +210,11 @@ Każda funkcja obsługi wymaga uprawnienia `events`. Poniższe zdarzenia wymagaj
 
 Domyślnie serwer przyznaje uprawnienia wymagane do obsługi tych zdarzeń, chyba że operator ich odmówi. Przy ustawieniu `require-trusted-plugins=true` każde z uprawnień `action_audit`, `protect_mining`, `mining_observer`, `visibility_control`, `reserved_loot`, `broadcast_filter`, `mine_as_player` i `mine_from_origin` wymaga jawnego wpisu `grant` w pliku `plugins/capabilities.toml`. Dotyczy to również wtyczek z listy `trusted-plugins`. Zobacz [Uprawnienia](capabilities-and-budgets.md#capabilities).
 
-W globalnej procedurze obsługi `plugin_broadcast` użyj `calcite.broadcasts.Broadcast.read(event)`, aby po sprawdzeniu uprawnień odczytać jedną wiadomość systemową z `server_broadcast`. Treść zmienia `Broadcast.replace`, listę wykluczonych graczy ustawia `Broadcast.exclude`, a kopią dla konsoli steruje `Broadcast.to_console`. Tylko gracze z pierwotnej listy mogą otrzymać wiadomość. Procedura nie może dodać do kolejki kolejnego ogłoszenia, nawet za pośrednictwem usługi. Podpisany czat i wiadomości bezpośrednie są obsługiwane osobno.
+Zaimportuj `calcite.broadcasts.{Broadcast}` i użyj `var notice = try Broadcast.read(event)` w globalnej funkcji obsługi `plugin_broadcast`. Serwer najpierw sprawdza uprawnienia. Wiadomość mogą otrzymać tylko gracze z listy `notice.players`. Pole `notice.plugin` jest tylko do odczytu i zawiera identyfikator nadawcy. Wtyczka otrzymuje również własne ogłoszenia.
+
+`Broadcast.replace` zmienia treść, a `Broadcast.to_console` steruje wysyłką kopii do konsoli. Użyj `try notice.exclude(ctx, players)`, aby dodać graczy do listy wykluczeń z wcześniejszych filtrów. Bezpośredni zapis do `excluded_recipients` przez `event_set_field` zastępuje całą listę. Kolejny filtr może cofnąć anulowanie. Serwer zapisuje w dzienniku, która wtyczka co zmieniła. Ten wpis nie zawiera treści ani listy odbiorców.
+
+Jeśli filtr zgłosi błąd lub przekroczy limit czasu, serwer kontynuuje wysyłkę bez jego zmian. Jeśli wiadomość i lista odbiorców łącznie przekraczają limit zdarzenia, serwer zapisuje ostrzeżenie i wysyła oryginał do konsoli oraz uprawnionych graczy. Podczas obsługi zdarzenia `server_broadcast` zwraca `denied` również przy wywołaniu przez usługę. Zaplanowane zadanie lub polecenie konsoli z kolejki może wysłać ogłoszenie później. Podpisany czat, wiadomości prywatne, `/say`, `/tellraw` i powiadomienia o dołączeniu, wyjściu, śmierci i postępach omijają to zdarzenie.
 
 ## Zdarzenia {#events}
 
@@ -868,7 +872,7 @@ Zdarzenie `"piston_move"` występuje w regionie tłoka przed jego wysunięciem l
 | `"server_stopping"` | Nie | |
 | `"autosave"` | Nie | |
 | `"plugin_enabled"` | Nie | `plugin` |
-| `"plugin_broadcast"` | Tak | `message`*, `permission`, `players`, `excluded_recipients`*?, `console`* |
+| `"plugin_broadcast"` | Tak | `plugin`, `message`*, `permission`, `players`, `excluded_recipients`*?, `console`* |
 | `"plugin_disabled"` | Nie | `plugin`, `reason` |
 
 Te zdarzenia występują w instancji globalnej. Zdarzenie `"tick_end"` występuje też w każdym regionie. Funkcja z `GlobalCtx` otrzymuje jedno wywołanie na tick, z `RegionCtx` po jednym na każdy aktywny region, a z `u64` wszystkie wywołania.

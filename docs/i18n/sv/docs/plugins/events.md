@@ -210,7 +210,11 @@ Varje hanterare kräver `events`. De här kräver en till, och att prenumerera u
 
 Som standard beviljar servern behörigheterna som begärs för dessa händelser om inte operatören nekar dem. Med `require-trusted-plugins=true` behöver `action_audit`, `protect_mining`, `mining_observer`, `visibility_control`, `reserved_loot`, `broadcast_filter`, `mine_as_player` och `mine_from_origin` var sin `grant` i `plugins/capabilities.toml`, även för en plugin i `trusted-plugins`. Se [behörigheter](capabilities-and-budgets.md#capabilities).
 
-Använd `calcite.broadcasts.Broadcast.read(event)` i en global hanterare för `plugin_broadcast` för att läsa ett systemmeddelande från `server_broadcast` efter behörighetskontrollen. Använd `Broadcast.replace` för texten, `Broadcast.exclude` för spelarna som ska hoppas över och `Broadcast.to_console` för kopian till konsolen. Bara spelare på den ursprungliga listan kan få meddelandet. Hanteraren kan inte köa ett nytt utskick, inte ens via en tjänst. Signerad chatt och direktmeddelanden hanteras separat.
+Importera `calcite.broadcasts.{Broadcast}` och använd `var notice = try Broadcast.read(event)` i en global hanterare för `plugin_broadcast`. Servern kontrollerar först behörigheten. Bara spelare i `notice.players` kan få meddelandet. Det skrivskyddade fältet `notice.plugin` visar avsändarens ID. Ett insticksprogram får även sina egna utskick.
+
+`Broadcast.replace` ändrar texten och `Broadcast.to_console` styr kopian till konsolen. Använd `try notice.exclude(ctx, players)` för att utesluta fler spelare utan att ändra tidigare filters val. Om du skriver till `excluded_recipients` direkt med `event_set_field` ersätts hela listan. Ett senare filter kan återkalla ett avbrott. Servern loggar vilket insticksprogram som ändrat vad. Loggposten innehåller varken texten eller mottagarlistan.
+
+Om ett filter misslyckas eller överskrider sin tidsgräns fortsätter leveransen utan filtrets ändringar. Om meddelandet och mottagarlistan tillsammans är för stora för händelsen varnar servern och skickar originalet till konsolen och de behöriga spelarna. Medan händelsen behandlas ger `server_broadcast` svaret `denied` även via en tjänst. En schemalagd uppgift eller ett köat konsolkommando kan fortfarande göra ett utskick senare. Signerad chatt, direktmeddelanden, `/say`, `/tellraw` och meddelanden om inloggningar, utloggningar, dödsfall och framsteg går utanför händelsen.
 
 ## Händelser {#events}
 
@@ -868,7 +872,7 @@ Händelsen `"piston_move"` körs i kolvens region före en utskjutning eller ind
 | `"server_stopping"` | nej | |
 | `"autosave"` | nej | |
 | `"plugin_enabled"` | nej | `plugin` |
-| `"plugin_broadcast"` | ja | `message`*, `permission`, `players`, `excluded_recipients`*?, `console`* |
+| `"plugin_broadcast"` | ja | `plugin`, `message`*, `permission`, `players`, `excluded_recipients`*?, `console`* |
 | `"plugin_disabled"` | nej | `plugin`, `reason` |
 
 Dessa körs i den globala instansen. `"tick_end"` körs också i varje region: en hanterare med `GlobalCtx` får ett anrop per tick, en med `RegionCtx` ett per aktiv region och en med `u64` alla.

@@ -210,7 +210,11 @@ Every handler needs `events`. These need one more, and subscribing without it re
 
 By default the server grants these event capabilities on request unless the operator denies them. With `require-trusted-plugins=true`, `action_audit`, `protect_mining`, `mining_observer`, `visibility_control`, `reserved_loot`, `broadcast_filter`, `mine_as_player` and `mine_from_origin` each need a `grant` in `plugins/capabilities.toml`, even for a plugin in `trusted-plugins`. See [capabilities](capabilities-and-budgets.md#capabilities).
 
-Use `calcite.broadcasts.Broadcast.read(event)` in a global `plugin_broadcast` handler. It sees one system message from `server_broadcast` after the permission check. Use `Broadcast.replace` for the message, `Broadcast.exclude` for the list of players to skip and `Broadcast.to_console` for the console copy. Only players in the original audience can receive it. A handler cannot queue another broadcast, even through a service. Signed chat and direct messages have separate paths.
+Import `calcite.broadcasts.{Broadcast}` and use `var notice = try Broadcast.read(event)` in a global `plugin_broadcast` handler. The server checks the permission first. Only the players in `notice.players` can receive the message. The read-only `notice.plugin` identifies the sender. A plugin also sees its own announcements.
+
+`Broadcast.replace` changes the message and `Broadcast.to_console` controls the console copy. Use `try notice.exclude(ctx, players)` to add to the exclusions from earlier filters. Writing `excluded_recipients` directly with `event_set_field` replaces the list. A later filter can undo a cancellation. The server logs which plugin changed what, without including the text or audience in that entry.
+
+If a filter fails or runs out of time, delivery continues without its changes. If the message and audience do not fit in the event, the server warns and sends the original to the console and eligible players. While the event runs, `server_broadcast` returns `denied` even through a service. A scheduled task or queued console command can still broadcast later. Signed chat, direct messages, `/say`, `/tellraw`, joins, departures, deaths and advancements bypass this event.
 
 ## Events
 
@@ -868,7 +872,7 @@ The `"piston_move"` event runs in the piston's region before an extension or ret
 | `"server_stopping"` | no | |
 | `"autosave"` | no | |
 | `"plugin_enabled"` | no | `plugin` |
-| `"plugin_broadcast"` | yes | `message`*, `permission`, `players`, `excluded_recipients`*?, `console`* |
+| `"plugin_broadcast"` | yes | `plugin`, `message`*, `permission`, `players`, `excluded_recipients`*?, `console`* |
 | `"plugin_disabled"` | no | `plugin`, `reason` |
 
 These run in the global instance. `"tick_end"` runs in each region too: a handler with `GlobalCtx` gets one call per tick, one with `RegionCtx` a call per active region, and one with `u64` all of them.

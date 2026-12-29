@@ -210,7 +210,11 @@ Jeder Handler braucht `events`. Für die folgenden Ereignisse ist jeweils eine w
 
 Standardmäßig gewährt der Server die für diese Ereignisse angeforderten Berechtigungen, sofern der Betreiber sie nicht verweigert. Bei `require-trusted-plugins=true` brauchen `action_audit`, `protect_mining`, `mining_observer`, `visibility_control`, `reserved_loot`, `broadcast_filter`, `mine_as_player` und `mine_from_origin` jeweils einen ausdrücklichen `grant`-Eintrag in `plugins/capabilities.toml`. Das gilt auch für Plugins in `trusted-plugins`. Siehe [Berechtigungen](capabilities-and-budgets.md#capabilities).
 
-Mit `calcite.broadcasts.Broadcast.read(event)` liest ein globaler Handler für `plugin_broadcast` nach der Berechtigungsprüfung eine Systemnachricht aus `server_broadcast`. Verwende `Broadcast.replace` für den Text, `Broadcast.exclude` für die Liste ausgeschlossener Spieler und `Broadcast.to_console` für die Kopie an die Konsole. Nur Spieler aus der ursprünglichen Liste können die Nachricht erhalten. Der Handler kann auch über einen Dienst keine weitere Mitteilung einreihen. Signierter Chat und Direktnachrichten werden getrennt verarbeitet.
+Importiere `calcite.broadcasts.{Broadcast}` und verwende `var notice = try Broadcast.read(event)` in einem globalen Handler für `plugin_broadcast`. Der Server prüft zuerst die Berechtigung. Nur Spieler in `notice.players` können die Nachricht erhalten. Das schreibgeschützte Feld `notice.plugin` enthält die ID des Absenders. Ein Plugin erhält auch seine eigenen Ankündigungen.
+
+`Broadcast.replace` ändert den Text und `Broadcast.to_console` steuert die Kopie an die Konsole. Mit `try notice.exclude(ctx, players)` schließt du weitere Spieler aus. Die Ausnahmen früherer Filter bleiben erhalten. Wer `excluded_recipients` direkt mit `event_set_field` setzt, ersetzt die Liste. Ein späterer Filter kann einen Abbruch rückgängig machen. Der Server protokolliert, welches Plugin was geändert hat. Der Eintrag enthält weder den Text noch die Empfängerliste.
+
+Schlägt ein Filter fehl oder überschreitet er sein Zeitlimit, läuft die Zustellung ohne seine Änderungen weiter. Sind Nachricht und Empfängerliste zusammen zu groß für das Ereignis, warnt der Server und sendet das Original an die Konsole und die berechtigten Spieler. Während des Ereignisses liefert `server_broadcast` auch über einen Dienst `denied`. Eine geplante Aufgabe oder ein eingereihter Konsolenbefehl kann später wieder senden. Signierter Chat, Direktnachrichten, `/say`, `/tellraw` und Meldungen über Beitritte, Abmeldungen, Todesfälle und Fortschritte lösen dieses Ereignis nicht aus.
 
 ## Ereignisse {#events}
 
@@ -868,7 +872,7 @@ Beide Ereignisse laufen an der nächsten Plugin-Barriere in der globalen Instanz
 | `"server_stopping"` | Nein | |
 | `"autosave"` | Nein | |
 | `"plugin_enabled"` | Nein | `plugin` |
-| `"plugin_broadcast"` | Ja | `message`*, `permission`, `players`, `excluded_recipients`*?, `console`* |
+| `"plugin_broadcast"` | Ja | `plugin`, `message`*, `permission`, `players`, `excluded_recipients`*?, `console`* |
 | `"plugin_disabled"` | Nein | `plugin`, `reason` |
 
 Diese Ereignisse laufen in der globalen Instanz. `"tick_end"` läuft zusätzlich in jeder Region. Ein Handler mit `GlobalCtx` erhält einen Aufruf pro Tick, mit `RegionCtx` einen pro aktiver Region und mit `u64` alle Aufrufe.

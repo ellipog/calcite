@@ -210,7 +210,11 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 
 デフォルトでは、管理者が拒否しない限り、これらのイベントに必要な権限は要求すると付与されます。`require-trusted-plugins=true` の場合、`action_audit`、`protect_mining`、`mining_observer`、`visibility_control`、`reserved_loot`、`broadcast_filter`、`mine_as_player`、`mine_from_origin` は、`trusted-plugins` にあるプラグインでも、それぞれ `plugins/capabilities.toml` の `grant` が必要です。[権限](capabilities-and-budgets.md#capabilities)を参照してください。
 
-グローバルな `plugin_broadcast` ハンドラーで `calcite.broadcasts.Broadcast.read(event)` を使うと、権限確認後に `server_broadcast` のシステムメッセージを一件読み取れます。`Broadcast.replace` で本文を変更し、`Broadcast.exclude` で除外するプレイヤーを指定し、`Broadcast.to_console` でコンソールへの送信を切り替えます。受信できるのは元の宛先のプレイヤーだけです。ハンドラーはサービス経由でも別の一斉送信を予約できません。署名付きチャットと個別メッセージは別に処理されます。
+グローバルな `plugin_broadcast` ハンドラーでは `calcite.broadcasts.{Broadcast}` をインポートし、`var notice = try Broadcast.read(event)` で通知を読み取ります。サーバーは先に権限を確認します。メッセージを受け取れるのは `notice.players` に含まれるプレイヤーだけです。読み取り専用の `notice.plugin` は送信元の ID です。プラグイン自身が送信したお知らせも届きます。
+
+`Broadcast.replace` で本文を変更し、`Broadcast.to_console` でコンソールへの送信を切り替えます。`try notice.exclude(ctx, players)` は前のフィルターが除外したプレイヤーに新たな対象を追加します。`event_set_field` で `excluded_recipients` を直接書き込むとリスト全体が置き換わります。後続のフィルターはキャンセルを取り消せます。サーバーはどのプラグインが何を変更したかを記録します。この記録に本文や宛先は含まれません。
+
+フィルターが失敗したり制限時間を超えたりすると、その変更を破棄して処理を続けます。本文と宛先の合計がイベントの上限を超えると、サーバーは警告を記録し、コンソールと権限のあるプレイヤーに元のメッセージを送ります。イベントの処理中はサービス経由でも `server_broadcast` が `denied` を返します。予約したタスクやキューに入れたコンソールコマンドからは後で送信できます。署名付きチャット、個別メッセージ、`/say`、`/tellraw`、参加・退出・死亡・進捗の通知はこのイベントの対象外です。
 
 ## イベント {#events}
 
@@ -868,7 +872,7 @@ API 1.23 では `"world_state_change"` と `"game_rule_change"` が加わりま�
 | `"server_stopping"` | いいえ | |
 | `"autosave"` | いいえ | |
 | `"plugin_enabled"` | いいえ | `plugin` |
-| `"plugin_broadcast"` | はい | `message`*, `permission`, `players`, `excluded_recipients`*?, `console`* |
+| `"plugin_broadcast"` | はい | `plugin`, `message`*, `permission`, `players`, `excluded_recipients`*?, `console`* |
 | `"plugin_disabled"` | いいえ | `plugin`, `reason` |
 
 これらはグローバルインスタンスで実行されます。`"tick_end"` は各リージョンでも実行されます。`GlobalCtx` のハンドラーは 1 ティックに 1 回、`RegionCtx` のハンドラーはアクティブなリージョンごとに 1 回呼び出され、`u64` のハンドラーはそのすべてを受けます。

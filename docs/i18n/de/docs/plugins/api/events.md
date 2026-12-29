@@ -1706,6 +1706,7 @@ Eine Systemnachricht eines Plugins steht an der Barriere bereit. Erfordert `broa
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
+| `plugin` | `str` | nein | ID des sendenden Plugins. Ein Plugin erhält auch seine eigenen Ankündigungen. |
 | `message` | `text` | ja | Die zu sendende Textkomponente. |
 | `permission` | `str` | nein | Der ursprüngliche Berechtigungsknoten. Eine leere Zeichenfolge steht für alle. |
 | `players` | [`list:handle:player`](README.md#handles) | nein | Berechtigte Spieler in der Reihenfolge ihres Beitritts. Handler können keine Spieler hinzufügen. |

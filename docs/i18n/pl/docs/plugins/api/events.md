@@ -1706,6 +1706,7 @@ Wiadomość systemowa wtyczki czeka na wysłanie przy barierze. Wymaga `broadcas
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
+| `plugin` | `str` | nie | Identyfikator wtyczki, która wysłała ogłoszenie. Wtyczka otrzymuje też własne ogłoszenia. |
 | `message` | `text` | tak | Komponent tekstowy do wysłania. |
 | `permission` | `str` | nie | Pierwotny węzeł uprawnień lub pusty ciąg dla wszystkich. |
 | `players` | [`list:handle:player`](README.md#handles) | nie | Uprawnieni gracze online w kolejności dołączenia. Żadna procedura obsługi nie może dodać gracza. |

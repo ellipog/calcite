@@ -157,26 +157,36 @@ fn rejected(ctx: GlobalCtx, name: String, value: Tag) -> i32 {
 
 @on("plugin_broadcast")
 pub fn filter_announcement(ctx: GlobalCtx, e: Event) ! AbiError {
-    let notice = try Broadcast.read(e)
-    assert(notice.console and notice.excluded.is_empty())
-    let Tag.String(line) = notice.message else fail AbiError { code: -1 }
+    var notice = try Broadcast.read(e)
+    assert(notice.plugin == (try ctx.plugin_id()) and notice.console and notice.excluded.is_empty())
+    assert((try ctx.server_players()).len() == 2 and not (try ctx.server_worlds()).is_empty())
+    let Tag.String(line) = notice.message.copy() else fail AbiError { code: -1 }
     if line == "plugin-broadcast-original" {
         assert(notice.permission == "minecraft.command.stop" and notice.players.len() == 1)
         assert((try ctx.player_name(notice.players[0])) == "Steve")
+        assert(rejected(ctx, "plugin", Tag.String("someone_else")) == STATUS_DENIED)
         assert(rejected(ctx, "permission", Tag.String("")) == STATUS_DENIED)
         assert(rejected(ctx, "players", Tag.List([])) == STATUS_DENIED)
         assert(rejected(ctx, "console", Tag.Byte(2)) == STATUS_BAD_ARGUMENT)
         assert(rejected(ctx, "excluded_recipients", Tag.List([Tag.Int(1)])) == STATUS_BAD_ARGUMENT)
         let err(nested) = ctx.server_broadcast(try Text.plain("recursive-announce").component(ctx), "") else fail AbiError { code: -1 }
         assert(nested.code == STATUS_DENIED)
+        let relay = try ctx.service_lookup("ranks", "relay", "1")
+        assert((try ctx.service_call(relay, 0, [])) == [1u8])
         try Broadcast.replace(ctx, Text.plain("plugin-broadcast-rewritten"))
     } else if line == "plugin-broadcast-quiet" {
         assert(notice.permission.is_empty() and notice.players.len() == 2)
         let first = notice.players[0]
         assert((try ctx.player_name(first)) == "Steve")
-        try Broadcast.exclude(ctx, [first, first, Player { raw: first.raw ^ (1u64 << 32) }])
+        try notice.exclude(ctx, [first])
+        try notice.exclude(ctx, [first, Player { raw: first.raw ^ (1u64 << 32) }])
         try Broadcast.to_console(ctx, false)
-    } else if line == "plugin-broadcast-stopped" {
+    } else if line == "plugin-broadcast-both" {
+        let player = notice.players[0]
+        try notice.exclude(ctx, [player])
+    } else if line == "plugin-broadcast-failed" {
+        try Broadcast.replace(ctx, Text.plain("plugin-broadcast-kept"))
+    } else if line == "plugin-broadcast-stopped" or line == "plugin-broadcast-restored" {
         try Event.cancel(ctx, true)
     }
 }
@@ -193,6 +203,12 @@ pub fn watch_announcement(ctx: GlobalCtx, e: Event) ! AbiError {
     } else if line == "plugin-broadcast-rewritten" {
         assert(notice.players.len() == 1)
         try ctx.log(1, "observed-rewrite")
+    } else if line == "plugin-broadcast-both" {
+        assert(notice.excluded.len() == 2 and notice.excluded[0].raw == notice.players[0].raw and notice.excluded[1].raw == notice.players[1].raw)
+        try ctx.log(1, "observed-both")
+    } else if line == "plugin-broadcast-kept" {
+        assert(notice.console and not (try ctx.event_cancelled()))
+        try ctx.log(1, "observed-kept")
     }
 }
 
@@ -201,9 +217,17 @@ pub fn announce(ctx: GlobalCtx) ! Text {
     try ctx.server_broadcast(try Text.plain(String("plugin-broadcast-all")).component(ctx), String())
     try ctx.server_broadcast(try Text.plain(String("plugin-broadcast-filtered")).component(ctx), "minecraft.command.stop")
     try ctx.server_broadcast(try Text.plain("plugin-broadcast-original").component(ctx), "minecraft.command.stop")
-    for name in ["plugin-broadcast-quiet", "plugin-broadcast-stopped", "plugin-broadcast-after"] {
+    for name in ["plugin-broadcast-quiet", "plugin-broadcast-stopped", "plugin-broadcast-after", "plugin-broadcast-both", "plugin-broadcast-restored", "plugin-broadcast-failed"] {
         try ctx.server_broadcast(try Text.plain(String(name)).component(ctx), "")
     }
+    // The component fits in 1 MiB, the event with its audience and permission does not.
+    // Three bytes per character keep this under the NBT allocation limit.
+    var args = List<Tag>()
+    for _ in 0..16 { args.push(Tag.String("界".repeat(21843))) }
+    var large = LinkedMap<String, Tag>()
+    large.insert("translate", Tag.String("plugin-broadcast-large"))
+    large.insert("with", Tag.List(args))
+    try ctx.server_broadcast(to_bytes(Tag.Compound(large)), "minecraft.command.stop")
 }
 
 @command("console")
@@ -347,14 +371,36 @@ fn typed_border_fixtures(prebuilt: String?, publish: String?) {
 
 fn events_only() -> String {
     return String(#"
-import calcite.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_WRITABLE, GlobalCtx, STATUS_MISSING_CAPABILITY}
-import calcite.attrs.{on, plugin}
-import calcite.kit.{Event, to_bytes}
+import calcite.{AbiError, EVENT_FLAG_CANCELLABLE, EVENT_FLAG_WRITABLE, GlobalCtx, STATUS_BAD_ARGUMENT, STATUS_MISSING_CAPABILITY}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.broadcasts.{Broadcast}
+import calcite.kit.{Event, Text, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "events_only")
+@plugin(id: "events_only", api: "1.105")
 pub struct EventsOnly {
     preprocess: Preprocess
+    later: Later
+}
+
+@on("plugin_broadcast", priority: Priority.Late)
+pub fn later(ctx: GlobalCtx, e: Event) ! AbiError {
+    var notice = try Broadcast.read(e)
+    assert(notice.plugin == "policy" and notice.plugin != (try ctx.plugin_id()))
+    let Tag.String(line) = notice.message.copy() else fail AbiError { code: -1 }
+    if line == "plugin-broadcast-both" {
+        assert(notice.excluded.len() == 1)
+        let player = notice.players[1]
+        try notice.exclude(ctx, [player])
+    } else if line == "plugin-broadcast-restored" {
+        assert(try ctx.event_cancelled())
+        try Event.cancel(ctx, false)
+    } else if line == "plugin-broadcast-kept" {
+        try Broadcast.replace(ctx, Text.plain("discarded-rewrite"))
+        try Broadcast.to_console(ctx, false)
+        try Event.cancel(ctx, true)
+        fail AbiError { code: STATUS_BAD_ARGUMENT }
+    }
 }
 
 @on("command_preprocess")
@@ -380,7 +426,7 @@ fn provider(wasm: bool) -> String {
     let rank = if wasm { String("false") } else { String(#"fs.is_file(path.join(env.variable("CALCITE_PERMISSION_NATIVE_DIR")!, "revoked"))"#) }
     let code = String(#"
 import calcite.abi
-import calcite.{CALL_KIND_COMMAND, CALL_KIND_MESSAGE, CALL_KIND_PROVIDER, CALL_KIND_RELOAD, CALL_KIND_TASK, GlobalCtx, PROTOCOL_STATE_PLAY, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, STATUS_BAD_ARGUMENT, STATUS_DENIED, STATUS_MISSING_CAPABILITY, EVENT_PLUGIN_BROADCAST, PRIORITY_OBSERVE}
+import calcite.{CALL_KIND_COMMAND, CALL_KIND_MESSAGE, CALL_KIND_PROVIDER, CALL_KIND_RELOAD, CALL_KIND_SERVICE, CALL_KIND_TASK, GlobalCtx, PROTOCOL_STATE_PLAY, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, STATUS_BAD_ARGUMENT, STATUS_DENIED, STATUS_MISSING_CAPABILITY, EVENT_PLUGIN_BROADCAST, PRIORITY_OBSERVE}
 import calcite.kit.{Text, command_spec, reply}
 import calcite.permissions.{PermissionLookup, registrations}
 import std.bytes
@@ -391,6 +437,7 @@ fn on_load(ctx: u64) -> i32 {
     var subscription: u64 = 0
     if abi.event_subscribe(ctx, EVENT_PLUGIN_BROADCAST, PRIORITY_OBSERVE, mut subscription) != STATUS_MISSING_CAPABILITY { return -11 }
     let c = GlobalCtx { token: ctx }
+    _ = c.service_export("relay", "1.0.0")!
     _ = c.command_register(command_spec(["nodes"], [], -1, "", "global"))!
     if abi.permission_register(ctx, "ranks.blocked", 0) != 0 { return -3 }
     if abi.permission_register_namespace(ctx, "ranks.warps", 0) != 0 { return -8 }
@@ -467,6 +514,12 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
         let c = GlobalCtx { token: ctx }
         reply(c, Text.plain(listed(c)), false)!
         return 0
+    }
+    if kind == CALL_KIND_SERVICE {
+        let c = GlobalCtx { token: ctx }
+        let err(denied) = c.server_broadcast(Text.plain("recursive-service").component(c)!, "") else return -16
+        if denied.code != STATUS_DENIED { return -17 }
+        return abi.invocation_output(ctx, [1])
     }
     if kind == CALL_KIND_MESSAGE { return abi.permission_invalidate(ctx) }
     if kind == CALL_KIND_RELOAD { return 0 }
@@ -680,8 +733,8 @@ fn build(scratch: String, dir: String, wasm: bool, id: String, code: String) {
     write_text(join(scratch.copy(), "{id}.calx"), code.copy())!
     let deps = if id == "events_only" { "[dependencies]\npolicy = \"*\"\nranks = \"*\"\n" } else if wasm and id == "policy" { "[dependencies]\nranks = \"*\"\n" } else { "" }
     let command_caps = if id == "policy" { ", \"commands\", \"console\", \"broadcast_filter\"" } else { ", \"commands\"" }
-    let caps = if id == "events_only" { String(#""events""#) } else { "\"providers\", \"modded_clients\", \"events\"{command_caps}" }
-    let version = if id == "events_only" { "1.0" } else { "1.105" }
+    let caps = if id == "events_only" { String(#""events", "broadcast_filter""#) } else { "\"providers\", \"modded_clients\", \"events\", \"messaging\"{command_caps}" }
+    let version = "1.105"
     write_text(join(dir.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"{version}\"\ncapabilities = [{caps}]\n{deps}")!
     var args: List<String> = [String("build")]
     if wasm {
@@ -831,6 +884,10 @@ fn exercise(scratch: String, wasm: bool, pinned: bool, gone: bool? = none) {
         let warnings = entries(conflict.copy(), loc, 60)
         let chat = ops_chat(conflict.copy(), loc, 60)!
         assert(warnings[0].level == Level.Warn and chat.contains(winner) and chat.contains(other), "missing conflict warning")
+        let audit = entries(Notice.BroadcastFiltered("policy", "cancelled=true"), loc, 60)
+        assert(audit.len() == 1 and audit[0].level == Level.Info and audit[0].message.contains("policy"))
+        let Look.Words(line) = audit[0].look else panic("missing translated filter log")
+        assert(line.contains("policy") and line.contains("cancelled=true"), line)
     }
     if not pinned {
         let raw = player().player
@@ -992,7 +1049,7 @@ pub fn main() {
             build(join(scratch.copy(), "ranks"), plugins, wasm, "ranks", provider(wasm))
             build(join(scratch.copy(), "policy"), plugins, wasm, "policy", sdk_provider())
             build(join(scratch.copy(), "events_only"), plugins, wasm, "events_only", events_only())
-            write_text(join(plugins.copy(), "capabilities.toml"), String("[plugins.ranks]\ngrant = [\"providers\", \"modded_clients\"]\n[plugins.policy]\ngrant = [\"providers\", \"console\", \"broadcast_filter\"]\n"))!
+            write_text(join(plugins.copy(), "capabilities.toml"), String("[plugins.ranks]\ngrant = [\"providers\", \"modded_clients\"]\n[plugins.policy]\ngrant = [\"providers\", \"console\", \"broadcast_filter\"]\n[plugins.events_only]\ngrant = [\"broadcast_filter\"]\n"))!
         }
         if let root = publish {
             copy_dir_all(plugins, join(root.copy(), kind.copy()))!
