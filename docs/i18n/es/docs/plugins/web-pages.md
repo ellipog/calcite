@@ -98,6 +98,7 @@ Si el dueño del servidor ha configurado `plugin-web-url`, todas las direcciones
 
 | Error | Motivo |
 | --- | --- |
+| `bad_argument` | La ruta no puede ser una ruta de página: no empieza por `/`, empieza por `//`, tiene una parte `.` o `..` en su ruta (aunque esté escapada), supera 2048 bytes, o tiene un carácter de control o no ASCII o un carácter prohibido como un espacio o una barra invertida |
 | `not_found` | La ruta no está bajo ninguna de las del plugin |
 | `denied` | No se puede conocer la dirección: el servidor está tras el reenvío de Velocity, el cliente envió un host que no es un nombre normal ni una dirección IP, o a la dirección de `plugin-web-bind` solo llega esta máquina. El dueño tiene que configurar `plugin-web-url` |
 
