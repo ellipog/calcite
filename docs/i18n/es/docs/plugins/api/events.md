@@ -127,6 +127,7 @@ Un jugador está a punto de teletransportarse.
 | `to` | `vec3` | sí | La posición a la que va el jugador. |
 | `to_world` | [`handle:world`](README.md#handles) | sí | El mundo al que va el jugador. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | no | Por qué se teletransporta. |
+| `relatives` | [`enum:TeleportRelative`](types.md#teleportrelative) | no | Los indicadores originales de valores relativos. Las coordenadas de `to` siempre son absolutas. |
 
 ## player_change_world
 

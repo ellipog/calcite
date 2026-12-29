@@ -247,7 +247,7 @@ Un tick dispara como mucho 16 eventos `"status_ping"` y 16 `"pre_auth"`, así qu
 | `"player_move"` | sí | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"player_move_block"` | sí | `player`, `from`, `to`, `cause` |
 | `"tab_complete"` | no | `player`, `command`, `suggestions`* |
-| `"player_teleport"` | sí | `player`, `from`, `to`*, `to_world`*, `cause` |
+| `"player_teleport"` | sí | `player`, `from`, `to`*, `to_world`*, `cause`, `relatives` |
 | `"player_change_world"` | no | `player`, `from`, `to` |
 | `"player_respawn"` | no | `player`, `world`*, `at`* |
 | `"player_death"` | no | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`? |
@@ -281,6 +281,8 @@ Cada manejador de `"player_join"`, `"player_kick"`, `"player_quit"`, `"player_tr
 En el ámbito `net`, `player_kick` pone la solicitud en cola. El evento se dispara cuando termina el callback y la conexión vuelve a su lugar. El manejador de expulsión puede cancelarla y llamar a `player_transfer` para enviar al jugador a otro servidor. Ambos manejadores rechazan `player_kick`. Solo el de transferencia rechaza `player_transfer`.
 
 `"player_move"` se dispara por cada paquete de movimiento que cambia dónde está el jugador o hacia dónde mira, una vez que el servidor aceptó el movimiento, y antes de `"player_move_block"`, que no se dispara si se cancela. `to_yaw` y `to_pitch` son como los guarda el servidor, la guiñada de -180 a 180 y el cabeceo de -90 a 90. Los movimientos montado o durmiendo, o mientras el servidor espera la respuesta a un teletransporte, no lo disparan.
+
+Desde la API 1.96, `"player_teleport"` devuelve los indicadores `TeleportRelative` originales en `e.get<u32>("relatives")`. Por ejemplo, `TELEPORT_RELATIVE_X` indica que el cliente suma un desplazamiento a su coordenada X actual. `player_move_by` activa los nueve indicadores. Una perla de ender activa `yaw` y `pitch`. Los portales del Nether, los portales de paso del End y la fruta coral activan además los cuatro indicadores de velocidad. Al entrar en el End se activan los mismos, salvo `yaw`. Al salir del End, con `/tp` hacia una entidad y en los demás teletransportes de plugins no se activa ninguno. Un `/tp` a otro mundo nunca activa los indicadores de posición, y uno con `facing` gira al jugador después de moverlo. Lee y escribe siempre `to` con coordenadas absolutas. Si al terminar los controladores `to_world` difiere del mundo solicitado, el servidor desactiva los tres indicadores de posición en el paquete de salida. Todos los controladores siguen viendo los indicadores originales.
 
 `"tab_complete"` se dispara cuando un jugador pide las sugerencias de un comando. Un manejador puede añadir, quitar o reordenar `suggestions`. Una que ya estaba conserva su descripción emergente; una nueva no tiene. Después el servidor envía las primeras 1000, cada una reemplazando la misma parte del comando.
 

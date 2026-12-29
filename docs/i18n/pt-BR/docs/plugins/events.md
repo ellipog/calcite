@@ -247,7 +247,7 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | `"player_move"` | sim | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"player_move_block"` | sim | `player`, `from`, `to`, `cause` |
 | `"tab_complete"` | não | `player`, `command`, `suggestions`* |
-| `"player_teleport"` | sim | `player`, `from`, `to`*, `to_world`*, `cause` |
+| `"player_teleport"` | sim | `player`, `from`, `to`*, `to_world`*, `cause`, `relatives` |
 | `"player_change_world"` | não | `player`, `from`, `to` |
 | `"player_respawn"` | não | `player`, `world`*, `at`* |
 | `"player_death"` | não | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`? |
@@ -281,6 +281,8 @@ Cada handler de `"player_join"`, `"player_kick"`, `"player_quit"`, `"player_tran
 No escopo `net`, `player_kick` coloca a solicitação na fila. O evento dispara quando o callback termina e a conexão volta ao seu lugar. O manipulador de expulsão pode cancelá-la e chamar `player_transfer` para enviar o jogador a outro servidor. Ambos os manipuladores recusam `player_kick`. Só o de transferência recusa `player_transfer`.
 
 `"player_move"` dispara a cada pacote de movimento que muda onde o jogador está ou para onde ele olha, depois que o servidor aceitou o movimento, e antes de `"player_move_block"`, que não dispara se ele for cancelado. `to_yaw` e `to_pitch` são como o servidor os guarda, o yaw de -180 a 180 e o pitch de -90 a 90. Movimentos montado ou dormindo, ou enquanto o servidor espera a resposta de um teleporte, não o disparam.
+
+Desde a API 1.96, `"player_teleport"` informa os sinalizadores originais de `TeleportRelative` em `e.get<u32>("relatives")`. Por exemplo, `TELEPORT_RELATIVE_X` indica que o cliente soma um deslocamento à coordenada X atual. `player_move_by` ativa os nove sinalizadores. Uma pérola do ender ativa `yaw` e `pitch`. Portais do Nether, portais de passagem do End e a fruta do coro também ativam os quatro sinalizadores de velocidade. Entrar no End ativa os mesmos, exceto `yaw`. Sair do End, usar `/tp` até uma entidade e os outros teletransportes de plugins não ativam nenhum. Um `/tp` para outro mundo nunca ativa os sinalizadores de posição, e um com `facing` vira o jogador depois do movimento. Sempre leia e escreva `to` com coordenadas absolutas. Se `to_world` for diferente do mundo solicitado após a execução de todos os manipuladores, o servidor desativa os três sinalizadores de posição no pacote enviado. Todos os manipuladores continuam vendo os sinalizadores originais.
 
 `"tab_complete"` dispara quando um jogador pede as sugestões de um comando. Um handler pode adicionar, remover ou reordenar `suggestions`. Uma que já estava mantém sua dica; uma nova não tem. Depois o servidor envia as primeiras 1000, cada uma substituindo a mesma parte do comando.
 
