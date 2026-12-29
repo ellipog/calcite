@@ -1312,11 +1312,23 @@ impl EntityStore {
     }
 }
 
+// Cache the most recently inserted ID at each slot. Entity IDs keep rising on a
+// running server, but nearby IDs still land in consecutive slots. The live map
+// covers collisions and remains the source for iteration and owner handoff.
+const HANDLE_SLOTS: usize = 8192
+// An unused slot has no live IDs. After removal another ID can still be in the live map.
+const UNUSED_ROW: i32 = -1
+const CHECK_LIVE: i32 = -2
+
+fn handle_slot(id: i32) -> usize {
+    return usize(u32.wrap(id)) & (HANDLE_SLOTS - 1)
+}
+
 // A removal is immediate for the owner and coordinator. Other owners can
 // still follow a reference into the frozen rows until the end of the tick.
 struct Handles {
     live: OpenHashMap<i32, usize> = OpenHashMap<i32, usize>()
-    fast: List<i32> = List<i32>()
+    fast: List<(i32, i32)> = List<(i32, i32)>()
     departed: Map<i32, (usize, usize)> = Map<i32, (usize, usize)>()
     departed_uuid: Map<(i64, i64), (i32, usize)> = Map<(i64, i64), (i32, usize)>()
     reader: usize? = none
@@ -1325,51 +1337,35 @@ struct Handles {
 impl Handles {
     fn put_live(mut self, id: i32, i: usize) {
         self.live.insert(id, i)
-        if id >= 0 {
-            let u = usize.wrap(id)
-            if u < 8192usize {
-                while self.fast.len() <= u {
-                    self.fast.push(-1)
-                }
-                self.fast[u] = i32.wrap(i)
-            }
+        let slot = handle_slot(id)
+        while self.fast.len() <= slot {
+            self.fast.push((0, UNUSED_ROW))
         }
+        let row = if i > usize.wrap(i32.MAX) { CHECK_LIVE } else { i32.wrap(i) }
+        self.fast[slot] = (id, row)
     }
 
     fn remove_live(mut self, id: i32) {
         _ = self.live.remove(id)
-        if id >= 0 {
-            let u = usize.wrap(id)
-            if u < self.fast.len() {
-                self.fast[u] = -1
-            }
+        let slot = handle_slot(id)
+        if slot < self.fast.len() and self.fast[slot].0 == id {
+            self.fast[slot] = (0, CHECK_LIVE)
         }
     }
 
     fn clear_live(mut self) {
         self.live.clear()
-        for i in 0..self.fast.len() {
-            self.fast[i] = -1
-        }
+        self.fast.clear()
     }
 
     fn get(self, id: i32) -> usize? {
-        if id >= 0 {
-            let u = usize.wrap(id)
-            if u < 8192usize {
-                if u < self.fast.len() {
-                    let v = self.fast[u]
-                    if v >= 0 {
-                        return some(usize.wrap(v))
-                    }
-                }
-                let k = self.reader else return none
-                let (owner, i) = self.departed.get(id) else return none
-                return if owner != k { some(i) } else { none }
+        let slot = handle_slot(id)
+        if slot < self.fast.len() {
+            let (key, row) = self.fast[slot]
+            if key == id and row >= 0 { return some(usize.wrap(row)) }
+            if row != UNUSED_ROW {
+                if let i = self.live.get(id) { return some(i) }
             }
-        }
-        if let i = self.live.get(id) {
-            return some(i)
         }
         let k = self.reader else return none
         let (owner, i) = self.departed.get(id) else return none
@@ -43065,6 +43061,60 @@ fn player_order_follows_the_running_owner() {
     assert(not list.any_player_within_8(0.0, 0.0, 0.0, players))
     list.invalidate_near_players()
     assert(list.places[0].near_players == none)
+}
+
+@test
+fn handle_slots_distinguish_new_slots_from_reused_ones() {
+    var at = Handles()
+    let next = i32.wrap(HANDLE_SLOTS)
+    at.put_live(0, 0)
+    at.put_live(2, 1)
+    assert(at.get(1) == none and at.get(next) == none, "an empty slot or a future ID resolved")
+    at.put_live(next, 2)
+    at.remove_live(next)
+    assert(at.get(next) == none and at.get(0) == some(0usize), "removing the cached ID hid the older one")
+    at.put_live(next, 3)
+    at.put_live(0, 4)
+    at.remove_live(0)
+    assert(at.get(next) == some(3usize), "removing the low ID hid the higher one")
+    at.clear_live()
+    at.put_live(2, 0)
+    assert(at.get(next) == none and at.get(1) == none and at.get(2) == some(0usize), "a clear kept an alias")
+    let big = usize.wrap(i32.MAX) + 1usize
+    at.put_live(1, big)
+    assert(at.get(1) == some(big), "a row outside the cache range must use the live map")
+}
+
+@test
+fn handle_collisions_keep_live_and_departed_rows_separate() {
+    var at = Handles()
+    let a = 5000000
+    let b = a + i32.wrap(HANDLE_SLOTS)
+    at.put_live(a, 7)
+    at.put_live(b, 19)
+    assert(at.get(a) == some(7usize) and at.get(b) == some(19usize), "colliding IDs must both be visible")
+    at.put_live(a, 4)
+    assert(at.get(a) == some(4usize) and at.get(b) == some(19usize), "a moved row displaced another ID")
+    at.remove_live(b)
+    at.departed.insert(b, (1, 19))
+    at.reader = some(1)
+    assert(at.get(b) == none and at.get(a) == some(4usize), "the owner still sees a removal")
+    at.reader = some(0)
+    assert(at.get(b) == some(19usize), "a different owner must still see the frozen row")
+    at.remove_live(a)
+    assert(at.get(a) == none and at.get(b) == some(19usize), "removed the wrong row")
+    at.put_live(b, 20)
+    assert(at.get(b) == some(20usize), "a new row must take precedence")
+    at.reader = none
+    at.put_live(0, 0)
+    at.put_live(i32.MIN, 21)
+    at.put_live(-1, 33)
+    at.put_live(i32.MAX, 36)
+    assert(at.get(0) == some(0usize) and at.get(i32.MIN) == some(21usize), "lost row zero")
+    assert(at.get(-1) == some(33usize) and at.get(i32.MAX) == some(36usize), "signed ID collision")
+    assert(at.fast.len() <= HANDLE_SLOTS, "cache grew with the highest ID")
+    at.clear_live()
+    assert(at.get(0) == none and at.get(i32.MIN) == none and at.get(b) == none and at.get(-1) == none and at.get(i32.MAX) == none, "a clear kept old rows")
 }
 
 // What changed of a holder just before it leaves by a portal or with its chunk is told as a slot's,
