@@ -69,6 +69,25 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` kan være fra -32768 til 32767. Etter 6000 tikk forsvinner gjenstanden. `FROZEN_AGE` stanser aldringen. `pickup_delay` kan være fra 0 til 32767 tikk. Noen mobber sjekker også denne ventetiden. Med `NEVER_PICKUP` teller ventetiden ikke ned. Begge spesialverdiene hindrer sammenslåing. Sett det aktuelle feltet til 0 for å starte levetiden på nytt eller avslutte ventetiden. En live-instans kan endre tidene straks med `live_set_age` og `live_set_pickup_delay`.
 
+## Sladder blant landsbyboere {#villager-gossip}
+
+Les dataene til en landsbyboer eller zombielandsbyboer i en region eller med `whole_world`. En live-instans kan bruke `VillagerGossip.live(ctx, entity)`. Begge kallene leser hele NBT-strukturen til entiteten én gang. Ta vare på resultatet for å slå opp flere UUID-er.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Uuid}
+import calcite.gossip.{VillagerGossip}
+
+pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiError {
+    let saved = (try VillagerGossip.read(ctx, villager)) else return 0
+    let points = saved.by_target.get(subject) else return 0
+    return points.weighted()
+}
+```
+
+`VillagerGossip.from_nbt(tag)` tar imot en lagret NBT-struktur du allerede har lest. Mangler feltet `Gossips`, får du `none`. En tom liste gir en tom `by_target`-tabell. Ugyldige oppføringer gir `bad_layout`. Sladdertyper som SDK-en din ikke kjenner, hoppes over. Lesekallene gir `budget_exceeded` ved mer enn 1 MiB.
+
+Hver `Reputation` inneholder de opprinnelige poengene. `weighted()` vekter `major_negative` med −5, `minor_negative` med −1, `minor_positive` med 1, `major_positive` med 5 og `trading` med 1. Summen er en `i64`. Prisene avhenger også av handelstilbudet og andre effekter.
+
 ## Kall {#calls}
 
 Alle kall som tar en entitet, kan også gi `stale_handle` for en entitet som er borte, og `bad_handle` for et handle som ikke tilhører en entitet. Kall som endrer noe, krever `world_write`. En entitet som spawnes av et kall, kan endres senere i det samme kallet.
@@ -92,6 +111,7 @@ Alle kall som tar en entitet, kan også gi `stale_handle` for en entitet som er 
 | `entity_remove_effect(entity, effect)` | Fjerner en mob-effekt. | `bad_argument` for noe som ikke er en mob-effekt. `out_of_region`. |
 | `entity_nbt_read(entity)` | Entitetens NBT slik `/data get entity` viser den. | `out_of_region`. `budget_exceeded` over 1 MiB. |
 | `entity_nbt_merge(entity, nbt)` | Fletter NBT inn i entiteten som med `/data merge entity`. | `denied` for en spiller. `bad_layout` for byte som ikke er én NBT-tagg, `bad_argument` for en tagg som ikke er sammensatt. `out_of_region`. `budget_exceeded` over 1 MiB. |
+| `entity_nbt_remove(entity, name)` | Fjerner ett felt når endringen utføres. `CustomName` tar for eksempel bort navnet. Punktum er en del av navnet. Hvis feltet mangler, skjer ingenting. Entiteten kan lagre en standardverdi neste gang. Fjerner du `Item` fra en gjenstand på bakken, forsvinner den. | `denied` for en spiller eller for `id`, `UUID` eller `Pos`. `bad_argument` hvis navnet er tomt eller lengre enn 65535 byte. `out_of_region`. |
 
 Kallene som endrer noe, gir også `wrong_phase` der det ikke er lov å endre entiteter, for eksempel i en tillatelsessjekk. I et `"mob_ai"`-kall virker endringer av entiteter som allerede finnes, bare på moben som handler ([mob-AI](providers.md#mob-ai)).
 

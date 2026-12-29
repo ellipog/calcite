@@ -125,7 +125,7 @@ Looks up one name in a synchronized data pack registry. An omitted or empty name
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 479 | 1.89 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+| 492 | 1.106 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);

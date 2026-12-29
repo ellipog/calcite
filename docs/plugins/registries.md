@@ -34,8 +34,9 @@ pub struct LampItem {
 | Attribute | Registers |
 | --- | --- |
 | `@block(id, template:)` | A block that behaves as `template` (default `minecraft:stone`). Each field is one of its properties: a `bool` has the values `false` and `true`, an integer the values of `@range(min, max)`, which fit in its type and don't count from an `i32` past 2,147,483,647, and a `String` those of `@values("a", "b")`, written in lowercase letters, digits and `_`. Each field's default is a literal, and the defaults are its default state. A block has at most 65,536 states. |
-| `@item(id, base:)` | An item whose definition keys are its fields at their defaults: `max_stack` (`i32`), `components` (a `String` of SNBT for a compound, such as `#"{'minecraft:rarity': 'rare'}"#`), `block`, `base` and `crafting_remainder` (`String`), `creative`, `swings` and `breaks_blocks` (`bool`), `use_duration` (`i32`), `callbacks` (a `List<String>` of literals), `reloadable` and `retired` (`bool`). `base` can be the argument instead of a field. A field with another name or type, or a value the server refuses, such as a `max_stack` outside 1 to 99 or a `block` or `base` that isn't an ID, fails the build. |
+| `@item(id, base:)` | An item whose definition keys are its fields at their defaults: `max_stack` (`i32`), `components` (a `String` of SNBT for a compound, such as `#"{'minecraft:rarity': 'rare'}"#`), `block`, `base` and `crafting_remainder` (`String`), `can_fit_inside_container` (`bool`), `creative`, `swings` and `breaks_blocks` (`bool`), `use_duration` (`i32`), `callbacks` (a `List<String>` of literals), `reloadable` and `retired` (`bool`). `base` can be the argument instead of a field. A field with another name or type, or a value the server refuses, such as a `max_stack` outside 1 to 99 or a `block` or `base` that isn't an ID, fails the build. |
 | `@entity(id)` | An entity type, in the same way, with `template` and `display` (`String`), `width`, `height` and `eye_height` (`f32`), `category` (`String`), `tracking_range` and `update_interval` (`i32`), `fire_immune`, `summonable`, `sync_velocity`, `no_gravity`, `no_physics`, `saved`, `solo_rider`, `attached`, `pickable` and `ignore_rider_moves` (`bool`), `pick_item` (`String`), `held` (a `String` of SNBT for a list of 3 numbers), `mob` (a `String` of SNBT for a compound), `data` (a `String` of SNBT for a list of slot compounds) and `callbacks` (`List<String>`). The server checks a `data` slot's `codec`, and that its `default` fits it, when it loads the plugin. |
+| `@fluid(id)` | A fluid whose definition keys are its fields at their defaults: `block` and `bucket` (`String`), `tick_rate`, `spread` and `slope_distance` (`i32`), `source_conversion` (`bool`), `turns_lava` (`List<String>`), `physics` (`String`: `none`, `water` or `lava`), `fall_distance` (`f32`) and `translation_key` (`String`, the key a client translates for its name, by default its block's). `REGISTRY_FLUID` definitions take the same keys. |
 
 Keys a field can't give, such as a block's `resistance` or its redstone signal in some states, go through `registry_register` and `block_states_register` in a part of their own. The same lamp, as blast resistant as stone and giving a redstone signal of 15 when lit:
 
@@ -126,16 +127,40 @@ In any scope, use `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` to get
 
 The range tells the server which chunk sections to search. Each listener also checks its own distance. Use `id_in_tag` to check the current data pack tags. A frequency of 0 means the event has no vibration frequency. A plugin's own event returns `unsupported`.
 
+## Tag files
+
+Use `calcite.tag_files` to write a tag in a data pack. Save the JSON from `tools_file` at the returned path, `data/garden/tags/item/tools.json`. Write `TagEntry.id` without a leading `#`. Set `tag: true` to include another tag from the same registry and `required: false` to skip a missing reference.
+
+```calx
+import calcite.{AbiError}
+import calcite.pack_entries.{pack_path}
+import calcite.tag_files.{TagEntry, TagFile}
+import std.json.{Json}
+
+pub fn tools_file() -> (String, Json) ! AbiError {
+    let tools = TagFile {
+        values: [
+            TagEntry { id: "minecraft:shears" },
+            TagEntry { id: "minecraft:hoes", tag: true },
+            TagEntry { id: "orchard:pruner", required: false },
+        ],
+    }
+    return (try pack_path("tags/item", "garden:tools"), try tools.json())
+}
+```
+
+`TagFile.read` and `TagFile.json` preserve the order and repeated references in one file. A missing namespace becomes `minecraft`. The server combines the packs in order, expands nested tags and keeps the first occurrence of each entry. Use `replace: true` to discard earlier layers. Read the current members with `live_tag`.
+
 ## What can be registered
 
 | Registry | Definition keys |
 | --- | --- |
 | `REGISTRY_BLOCK` | `template`, the vanilla block whose behavior it has (default `minecraft:stone`); `shown`, the vanilla state vanilla clients are shown in its place, such as `minecraft:oak_slab[type=top]`; `hardness`, `resistance`, `sound`; `light` and `opacity`, 0 to 15; `collision` and `outline`, lists of boxes `[x0, y0, z0, x1, y1, z1]` in sixteenths of a block; `support`, boxes too, the shape that what stands on it or hangs from it goes by (default its collision's); `ignite` and `burn`, 0 to 255, how likely fire beside it catches it and burns it away (default its template's); `weak`, `strong` and `conductor`, its redstone signal; `analog`, whether a comparator reads it (default its template's); `loot_table`, what it drops (default the one of its own ID, `<namespace>:blocks/<path>`, where the plugin's or a world's data pack has it, and else its template's; `minecraft:empty` for nothing), and `tool`, whether it drops only for the right tool; `push`, what a piston does to it: `push_pull`, `push`, `popped`, `immoveable` or `ignore_entity`; `bounce`, how much of a fall it gives back, 0 to 1; `replaceable`, `random_ticks`; `solid`, whether it blocks motion, so that rain stops on it and mobs count it as the top of a column (default whether it has a `collision`); `suffocates`, whether someone with their head in it chokes, `burns`, whether lava sets it alight, and `map_color`, the number of its color on maps (each default its template's); `skylight`, whether the sky's light falls through it whole, `occludes`, `shape_occludes` and `occlusion`, the faces it covers as bits in the order of the directions, which are how it hides light and its neighbours (default its template's); `fluid`, the fluid in it, and `fluid_level`, 0 for a source, 1 to 7 less and less and 8 for falling; `air`; `fall_damage`, the share of a fall onto it that's left to hurt, 0 to 1; `landing_particles`, whether what lands on it throws up its dust (default true); `friction`, how slippery it is; `passes_power`, whether it passes on the power around it where it's a `conductor` (default true); `wire`, the sides redstone wire connects to it from, 1 shifted by the direction from the wire to it (0 down, 1 up, 2 north, 3 south, 4 west, 5 east) and 64 for wire one block higher or lower; `pathfindable`, whether mobs path through it; `picked`, the item it's picked as; `absorbs`, the types of thrown items, such as `minecraft:egg`, that are gone as they hit it with nothing else coming of them; `no_flow`, the axis, `x` or `z`, a fluid over it doesn't flow along, or three steps from -1 to 1 to the block whose `no_flow` it takes; `plain_rail`, whether it's a rail that does only what every rail does, whatever its template does more; `door`, whether it's a `wooden` door, an `iron` one or a `trapdoor` to mobs, wind charges and ladders, which go by its `open`, `half`, `facing` and `powered` and have its plugin open it, its `open` callback; `collision_for`, a compound of its collision for a `player`, an `item` and a `minecart` where it's another for them; `scaffold`, whether its collision is only for what's above it and isn't going down, as scaffolding's, where sneaking climbs down; `counts_as`, the key in its block entity's saved data of the block state (`{id, properties}`) it counts as in its place for how slippery, hard, loud and blast resistant it is, what digs it, how it breaks a fall, what bosses break and whether it powers an enchanting table; `turned`, `left_right` and `front_back`, [what its states become](#blocks-that-turn) as a structure turns or mirrors them; `own_shape`, whether the plugin gives single ones boxes of their own with `live_block_boxes` (default false), which are only their outline where `collision` is empty; `weathers`, the block it weathers into at random, as copper does, `age`, how weathered it is, 0 to 3, and `waxed`, the block a honeycomb makes of it; `block_entity`, and `has_block_entity`, false for states without it; `container`, whether hoppers, droppers and crafters put stacks into it and take them out, as its plugin's live instance answers `container_read`; `item`, the item it is, which a player who picks it gets and which doubles a slab of it (default the first custom item whose `block` it is; without one it has none); and its states. |
-| `REGISTRY_ITEM` | `max_stack`, 1 to 99 (default 64); `components`, the data components every stack has unless it says otherwise; `block`, the block it places where its plugin doesn't take the use itself, by the rules of that block's `template`: a slab doubles, stairs turn, a wall connects and a door gets its upper half; `base`, the vanilla item vanilla clients are shown in its place; `creative`, whether a creative player can make it (default true); `use_duration`, how many ticks a use of it lasts, at least 1 (default what its components say); `crafting_remainder`, the item one of it leaves behind in crafting, brewing or as fuel; `swings`, false where a player's arm that holds it stays still; `breaks_blocks`, false where a player breaks no block with it in the main hand; `callbacks`, a list of `use_tick`, `finish`, `release`, `stacked_on`, `stacked_on_me` and `dispense`. |
+| `REGISTRY_ITEM` | `max_stack`, 1 to 99 (default 64); `components`, the data components every stack has unless it says otherwise; `block`, the block it places where its plugin doesn't take the use itself, by the rules of that block's `template`: a slab doubles, stairs turn, a wall connects and a door gets its upper half; `base`, the vanilla item vanilla clients are shown in its place; `creative`, whether a creative player can make it (default true); `use_duration`, how many ticks a use of it lasts, at least 1 (default what its components say); `crafting_remainder`, the item one of it leaves behind in crafting, brewing or as fuel; `can_fit_inside_container`, whether putting it inside a container item such as a shulker box is allowed, by default false where its block is a shulker box and true otherwise; `swings`, false where a player's arm that holds it stays still; `breaks_blocks`, false where a player breaks no block with it in the main hand; `callbacks`, a list of `use_tick`, `finish`, `release`, `stacked_on`, `stacked_on_me` and `dispense`. |
 | `REGISTRY_DATA_COMPONENT_TYPE` | `codec`, `persistent`, `synced`; `predicate`, an item predicate that comes with it, for commands and packs: `id`, its name in `minecraft:data_component_predicate_type`, `field`, the field of the codec's record it compares with the value it's given, and `default`, that field's value for a stack without the component. |
 | `REGISTRY_BLOCK_ENTITY_TYPE` | `blocks`, the blocks it can be at; `ticks`; `sync`, whether changes are sent to the chunk's players. |
 | `REGISTRY_ENTITY_TYPE` | `mob`, which [makes it a mob](entities.md#mobs); `template`, the vanilla type shown to clients without the custom type; `width` and `height`, each finite and 0 or more (0 by 0 as vanilla's `marker` is), and `eye_height`; `category`; `tracking_range` in chunks and `update_interval` in ticks; `fire_immune`, `summonable`; `sync_velocity`, whether its motion is sent as it changes (default true); `no_gravity`; `no_physics`, whether it goes through blocks as its plugin moves it; `held`, `[x, y, z]`, where what it rides holds it, from its feet; `saved`, whether it's saved with its chunk, what rides it too (default true); `solo_rider`, whether a player who's alone on it takes it along as they leave, as from a horse, rather than leaving it in its chunk (default true); `attached`, whether it hangs on a block as a painting does: a piston, a shulker or anything else that moves or pushes it calls its `hurt` with `minecraft:generic_kill` instead of moving it, and an explosion that leaves blocks alone or comes from something in water doesn't reach it (default false); `pickable`, whether arrows and other projectiles, fishing hooks and spears hit it, by its box, and call its `hurt` where they do damage (default false); `ignore_rider_moves`, whether nothing comes of what the client of a player riding it says of where it is, for a vehicle that every client moves by itself while the plugin says where it is: without it, one more than a block off is logged and sent back. With it, a place other than the server's only counts as the player doing something, for the idle timeout (default false); `pick_item`, the item a player gets who picks it with the middle mouse button; `data`, its own synced data slots. |
-| `REGISTRY_FLUID` | `block`, its fluid block, whose `level` property says how much of it there is, 0 for a source, 1 to 7 less and less and 8 for falling (without one it doesn't flow); `bucket`, its bucket item, which players and dispensers empty and fill; `tick_rate`, the ticks between its steps (default 5); `spread`, how far it flows on flat ground, 1 to 8 (default 4; of the distances from 4 to 6 vanilla's rules have none, so they come to 3; water's is 7); `slope_distance`, how far it looks for a way down, 1 to 8 (default 4); `source_conversion`, whether two sources make a third (default true); `turns_lava`, two block states, such as `minecraft:oak_log[axis=x]`, that a source of lava and flowing lava beside it turn to; `physics`, how what's in it moves: `none`, as in air (default), `water`, so it swims, floats and drowns as in water, or `lava`, so it's slowed as in shallow lava and doesn't burn, and items sink; and `fall_distance`, the share of a fall that's left after each move in it, 0 to 1 (default 0 for `water`, 0.5 for `lava`, 1 for `none`). Another fluid flows into its place only where its block is in the block tag `minecraft:washed_away_by_fluids`, as water and lava are, which the plugin's data pack adds. There's room for 29 fluids, all plugins' together. |
+| `REGISTRY_FLUID` | `block`, its fluid block, whose `level` property says how much of it there is, 0 for a source, 1 to 7 less and less and 8 for falling (without one it doesn't flow); `bucket`, its bucket item, which players and dispensers empty and fill; `tick_rate`, the ticks between its steps (default 5); `spread`, how far it flows on flat ground, 1 to 8 (default 4; of the distances from 4 to 6 vanilla's rules have none, so they come to 3; water's is 7); `slope_distance`, how far it looks for a way down, 1 to 8 (default 4); `source_conversion`, whether two sources make a third (default true); `turns_lava`, two block states, such as `minecraft:oak_log[axis=x]`, that a source of lava and flowing lava beside it turn to; `physics`, how what's in it moves: `none`, as in air (default), `water`, so it swims, floats and drowns as in water, or `lava`, so it's slowed as in shallow lava and doesn't burn, and items sink; `translation_key`, the key a client translates for its name (default its block's, `block.<namespace>.<path>`); and `fall_distance`, the share of a fall that's left after each move in it, 0 to 1 (default 0 for `water`, 0.5 for `lava`, 1 for `none`). Another fluid flows into its place only where its block is in the block tag `minecraft:washed_away_by_fluids`, as water and lava are, which the plugin's data pack adds. There's room for 29 fluids, all plugins' together. |
 | `REGISTRY_MENU` | `slots`, `screen`. |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`, `codec`. |
 | `REGISTRY_SOUND_EVENT` | `range`, the fixed distance it's heard at. |
@@ -356,6 +381,34 @@ pub fn floats(ctx: LiveCtx) -> bool ! AbiError {
 
 `ExplosionSettings.fuse` is a positive number of ticks. `SoundSettings.push_sound_cooldown` is in seconds. Use `DamageAmount` for constant, uniform, clamped normal or trapezoidal contact damage. `location_based_effects` keeps the JSON for each effect and its optional condition. The server checks their contents and registry references when the pack loads.
 
+## Damage types
+
+Use `calcite.damage_types` to prepare a data pack. Save the JSON from `frost_file` at the returned path, `data/bells/damage_type/frost.json`. After the server loads the pack, pass `bells:frost` to `live_entity_hurt`. The `message_id` is the suffix of a death message translation key.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.damage_types.{DamageEffect, DamageScaling, DamageType}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn frost_file() -> (String, Json) ! AbiError {
+    let frost = DamageType {
+        message_id: "bells.frost",
+        scaling: DamageScaling.Never,
+        exhaustion: 0.25f32,
+        effects: DamageEffect.Freezing,
+    }
+    return (try pack_path("damage_type", "bells:frost"), try frost.json())
+}
+
+pub fn frost_cost(ctx: LiveCtx) -> f32 ! AbiError {
+    let frost = try DamageType.live(ctx, "bells:frost")
+    return frost.exhaustion
+}
+```
+
+`DamageType.read` takes JSON and `DamageType.live` reads the selected pack file. Neither changes the registry. `exhaustion` must fit a finite `f32`. `DamageType.json` omits `effects` and `death_message_type` when they have their defaults, `hurt` and `default`. Damage type tags belong in separate files.
+
 ## Clients
 
 Biomes, dimension types, enchantments and damage types are synchronized registries: the server sends them to each client as it configures, and custom entries are added to what it sends.
@@ -493,6 +546,10 @@ impl Part for Recipes {
 
 Each type starts with `minecraft:`. In the crafting types, `"player_only": true` leaves the recipe to players: crafters skip it. To make a recipe depend on who crafts it, check in [`"craft_item"`](events.md#blocks-items-and-inventories). Ingredients outside the crafting grid are vanilla items. A result can be one of the plugin's own items if it's registered already and has a `base`.
 
+Use `GridIngredient` and `IngredientPart` from `calcite.ingredients` for one shaped `key` value or one entry in `ingredients`. Call `.json()` on `GridIngredient.Item("flint")` or `GridIngredient.Choices(set)` with a nonempty `RegistrySet` of explicit items. Air and tags give `bad_argument`. The registration reader has no item tags.
+
+With `Json` from `std.json`, `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` requires a book named Notes. Other checks are `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` and `PotionDurationScale`. Supply each at most once. Each listed component must match its effective value, including defaults. Extra components are allowed. `recipe_register` checks the complete recipe.
+
 A data pack recipe with the same name wins. By default, a plugin reload must declare the same recipes.
 
 With `plugin-reload-registry-policy=reconfigure`, declare the full list in `on_load`. Keep a name to change its recipe, add a name to introduce one, or omit it to remove it. A successful reload preserves plugin order and updates recipe books and open crafting previews. If the server refuses the reload, the old recipes stay in effect.
@@ -525,6 +582,26 @@ pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
 ```
 
 `JukeboxSong.live` and `Instrument.live` read the highest-priority selected pack's file with `live`. A missing file returns `not_found`. Use `JukeboxSong.read` or `Instrument.read` for JSON you already have. On an `ItemEdit`, `set_song` takes a song key and `song_of` reads the effective key. `InstrumentRef.set` and `InstrumentRef.read` also support an inline `Instrument<Tag>`. Build the item to check its references.
+
+## Block sound sets
+
+A `BlockSoundSet` can specify separate sounds for breaking, stepping, placing, hitting and landing. Each is optional and accepts a named or inline `SoundEvent`. Both `volume` (0.00001 to 10) and `pitch` (0.00001 to 2) default to 1.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.sounds.{BlockSoundSet, SoundEvent}
+import std.json.{Json}
+
+pub fn softer_amethyst(ctx: LiveCtx) -> Json ! AbiError {
+    var sounds = try BlockSoundSet.live(ctx, "minecraft:amethyst_block")
+    sounds.volume = 0.75f32
+    sounds.step_sound = some(SoundEvent.Named("minecraft:block.note_block.pling"))
+    sounds.place_sound = some(SoundEvent.Inline("minecraft:block.glass.place", some(12.0f32)))
+    return try sounds.json()
+}
+```
+
+With `live`, `BlockSoundSet.live` reads the highest-priority file for a key. A missing file returns `not_found`. Use `BlockSoundSet.read` for JSON you already have. Save this example’s output as `data/minecraft/block_sound_set/amethyst_block.json` in a data pack. Editing the definition leaves the running world unchanged. Looking up a file by key does not tell you which set a block state uses.
 
 ## In a data pack
 
