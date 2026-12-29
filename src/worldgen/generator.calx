@@ -86,7 +86,7 @@ import worldgen.sampler.{Context, CornerFaces, SharedCornerFaces, SharedQuart2D,
 import worldgen.secret.{Keyed}
 import worldgen.structure_world.{DEBUG_GEN_DEPTH, DEBUG_GEN_MIN_Y, DEBUG_GEN_SEA_LEVEL, FLAT_GEN_DEPTH, FLAT_GEN_MIN_Y, FLAT_GEN_SEA_LEVEL, StructureWorld}
 import worldgen.debug_gen.{place_debug}
-import worldgen.structures.{BlockSpreadCache, Config as StructureConfig, RingSearch, Rings, StructureState, Structures, create_structures, create_structures_in_block, generate, monument_again, prepare_block_spread, ring_search, start_tag_at}
+import worldgen.structures.{BlockSpreadCache, Config as StructureConfig, RingSearch, RingVisit, Rings, StructureState, Structures, create_structures, create_structures_in_block, generate, monument_again, prepare_block_spread, ring_search, start_tag_at}
 import worldgen.survive.{Env}
 import worldgen.template.{Bounds, Processor, Settings, Template, TemplateAsk, TemplateService, Templates, place_in_world}
 import worldgen.noise.{Volume}
@@ -936,7 +936,7 @@ impl Job {
 /// wrong, as Calcite has no crash for it to be.
 pub enum Made {
     /// A ring search's set, its place in the set's list, and the chunk it found.
-    Ring(usize, usize, i32, i32, List<Entry>)
+    Ring(usize, usize, i32, i32, List<Entry>, RingVisit?)
     /// The block's chunks' starts, `z` outer, `x` inner, and the starts its chunks saved, given
     /// their boxes, by `chunk_key` (CAL-1213).
     Starts(i32, i32, List<List<Start>>, List<Entry>, List<(i64, List<Start>)>)
@@ -1057,7 +1057,7 @@ impl Worker {
         let warn: List<Entry> = [Entry.warn("Couldn't make {kind.describe()}, as it panicked: {message}")]
         let quarts = usize.wrap(self.w.level_height >> 2) * 16
         return match kind {
-            JobKind.Ring(set, index) => Made.Ring(set, index, 0, 0, warn),
+            JobKind.Ring(set, index) => Made.Ring(set, index, 0, 0, warn, none),
             JobKind.Starts(bx, bz) => {
                 var lists = List<List<Start>>()
                 for _ in 0..(1 << (BLOCK_SHIFT * 2)) {
@@ -1887,12 +1887,31 @@ impl Worker {
             Job.Ring(r) => {
                 let set = r.set
                 let index = r.index
+                let before = self.w.biomes.last
+                let origin = r.origin()
+                let fork = r.fork_seed()
+                // The volume path has private scratch space and the search has its
+                // own fork of the random. Never skip the point sampler's writes.
+                let batched = self.w.biomes.source.samples_runs(self.w.functions.value.program, self.w.biomes.climate)
+                // A tie can depend on what this worker just sampled. Leave the job
+                // in its turn and carry the last leaf forward even on a hit.
+                if let visit = r.previous {
+                    if batched and visit.origin == origin and visit.before == before and visit.fork == fork {
+                        self.w.biomes.last = visit.after
+                        return Made.Ring(set, index, visit.x, visit.z, [], none)
+                    }
+                }
                 match ring_search(mut self.w.biomes, self.w.functions.value.program, r) {
                     ok(c) => {
                         let (cx, cz) = c
-                        Made.Ring(set, index, cx, cz, List<Entry>())
+                        let visit = if batched {
+                            some(RingVisit { origin: origin, fork: fork, before: before, after: self.w.biomes.last, x: cx, z: cz })
+                        } else {
+                            none
+                        }
+                        Made.Ring(set, index, cx, cz, [], visit)
                     },
-                    err(t) => Made.Ring(set, index, 0, 0, [Entry.warn("Couldn't place a stronghold ring position: {t.exception}: {t.message}")]),
+                    err(t) => Made.Ring(set, index, 0, 0, [Entry.warn("Couldn't place a stronghold ring position: {t.exception}: {t.message}")], none),
                 }
             },
             Job.Starts(bx, bz, rings, adjusted, saved) => {
