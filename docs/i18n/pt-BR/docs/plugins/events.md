@@ -684,7 +684,7 @@ Ative `inventory_events_actor_only = true` no `plugin.toml` somente se `containe
 | `"entity_remove"` | não | `entity`, `reason` |
 | `"entity_damage"` | sim | `entity`, `source`, `attacker`?, `amount`*, `knockback`* |
 | `"entity_death"` | não | `entity`, `killer`?, `weapon`?, `drops`*, `xp`*, `source`?, `attacker`?, `direct`? |
-| `"entity_heal"` | sim | `entity`, `amount`*, `reason` |
+| `"entity_heal"` | sim | `entity`, `amount`*, `reason`, `source`? |
 | `"entity_land"` | sim | `entity`, `world`, `pos`, `state`, `distance`* |
 | `"effect_apply"` | sim | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
 | `"player_effect_removed"` | não | `player`, `effect`, `active_again` |
@@ -741,6 +741,8 @@ Use `BlockIdentity` para salvar um número de série na entidade de bloco do seu
 Para salvar o progresso, configure `progression.Track` com uma chave estável e limites cumulativos crescentes. Passe a revisão de `read` a `change`. Revisões repetidas e gastos acima do saldo são recusados. `unlocked` indica apenas níveis inéditos. Evite duplicar recompensas externas em novas tentativas.
 
 `"entity_heal"` é disparado quando um jogador ferido ou uma criatura ferida está prestes a recuperar vida. `reason` vale `eating` para comida, saturação e o que um jogador dá a uma criatura, como o lingote a um golem de ferro, `peaceful` para a dificuldade Pacífico, `regen` para Regeneração e para uma criatura que se cura sozinha, como um Wither, um allay, um cavalo ou um ghast feliz, `magic` para vida instantânea ou `wither` quando um crânio de Wither lançado por ele mata algo. Em `amount`, informe um número finito de pontos de vida, no mínimo 0. A vida não passa do máximo. Cancelar impede só a cura: a bebida ou a comida é gasta mesmo assim e a cura natural continua consumindo saturação ou comida. As mudanças pedidas por um manipulador são aplicadas ao fim da etapa atual. O evento não ocorre nas chamadas de um plugin a `entity_heal` nem com jogadores e criaturas de vida cheia. Suportes de armaduras e um dragão do End curado pelos cristais dele também não o disparam.
+
+Desde a versão 1.93, `e.get<u32>("source")` retorna o valor de `HealSource`, que é somente leitura. Quando `reason` é `regen`, esse valor distingue o efeito de regeneração (`regeneration`), uma criatura que se cura por conta própria (`passive`) e um wither que surge (`wither_spawn`). Para `eating`, `food` indica que o próprio jogador recupera vida e `interaction` indica que o jogador alimenta ou conserta uma criatura. Servidores anteriores omitem `source`.
 
 `"entity_land"` ocorre uma vez por queda com distância positiva, antes da reação do bloco, inclusive em blocos personalizados. Altere `distance` para ajustar a distância usada pelo bloco e pelo cálculo do dano. Com zero o bloco ainda pode reagir. Cancele para evitar a reação e o dano. O pouso, o movimento, a poeira e a vibração do chão continuam. Um passageiro que só compartilha o dano não gera outro evento. As outras mudanças que o handler pede são aplicadas depois do pouso, então cancele para evitar a reação. O handler não consegue ler o NBT de um mob: `entity_nbt_read` retorna `unsupported`. Sem um filtro de entidades, ele recebe todos os tipos de seres vivos. Qualquer tipo de mob que ele receba mantém os mobs na thread principal do servidor, então informe só os tipos de que precisa. Um filtro só com jogadores não tem custo para os mobs.
 

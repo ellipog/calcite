@@ -684,7 +684,7 @@ API 1.62 以降、これらのメニューの `"inventory_click"` では `reserv
 | `"entity_remove"` | いいえ | `entity`, `reason` |
 | `"entity_damage"` | はい | `entity`, `source`, `attacker`?, `amount`*, `knockback`* |
 | `"entity_death"` | いいえ | `entity`, `killer`?, `weapon`?, `drops`*, `xp`*, `source`?, `attacker`?, `direct`? |
-| `"entity_heal"` | はい | `entity`, `amount`*, `reason` |
+| `"entity_heal"` | はい | `entity`, `amount`*, `reason`, `source`? |
 | `"entity_land"` | はい | `entity`, `world`, `pos`, `state`, `distance`* |
 | `"effect_apply"` | はい | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
 | `"player_effect_removed"` | いいえ | `player`, `effect`, `active_again` |
@@ -741,6 +741,8 @@ API 1.62 以降、これらのメニューの `"inventory_click"` では `reserv
 プレイヤーの進行状況を保存するには `progression.Track` に固定キーと昇順の累積しきい値を設定します。`read` のリビジョンを `change` に渡します。重複するリビジョンや残高を超える支出は拒否されます。`unlocked` は初回到達のみを示します。再試行で報酬が重複しないようにします。
 
 `"entity_heal"` は、負傷したプレイヤーかモブが回復する直前に発火します。`reason` は、満腹度、隠し満腹度、およびアイアンゴーレムへの鉄インゴットのようにプレイヤーがモブに与えたものなら `eating`、難易度ピースフルなら `peaceful`、再生能力と、ウィザー、アレイ、ウマ、ハッピーガストのように自然に回復するモブなら `regen`、即時回復なら `magic`、自分が撃ったウィザースカルが何かを倒したときは `wither` です。`amount` には 0 以上の有限の体力ポイントを設定します。体力は最大値を超えません。キャンセルで止まるのは回復だけです。飲んだものや食べたものは消費され、自然回復は隠し満腹度や満腹度を消費します。ハンドラーが求めた変更は、実行中の処理が終わってから適用されます。プラグイン自身の `entity_heal` 呼び出しと、体力が満タンのプレイヤーやモブでは発火しません。防具立てと、クリスタルで回復するエンダードラゴンでも発火しません。
+
+1.93 から、`e.get<u32>("source")` で読み取り専用の `HealSource` を取得できます。`reason` が `regen` の場合は、再生能力の効果（`regeneration`）、モブ自身の回復（`passive`）、ウィザーの出現（`wither_spawn`）を区別できます。`eating` の場合、`food` はプレイヤー自身の回復、`interaction` はプレイヤーによるモブへの餌やりや修理を表します。以前のホストには `source` がありません。
 
 `"entity_land"` は落下距離が正の場合に、ブロックが反応する前に一度だけ発生します。カスタムブロックも対象です。`distance` を変えると、落下ダメージとブロックの反応に使う距離を調整できます。0 でもブロックは反応できます。キャンセルすると反応とダメージを省きます。着地、移動、砂ぼこり、地面の振動はそのままです。ダメージを分け合うだけの同乗者には再発しません。ハンドラーが求めるほかの変更は着地の後に適用されるため、反応を止めるにはキャンセルしてください。ハンドラーはモブの NBT を読めません。`entity_nbt_read` は `unsupported` を返します。エンティティフィルターがないと、すべての生物の種類で呼ばれます。モブの種類が 1 つでも対象になると、モブはサーバーのメインスレッドで処理されるため、必要な種類だけを指定してください。プレイヤーだけのフィルターなら、モブの処理に負担はかかりません。
 

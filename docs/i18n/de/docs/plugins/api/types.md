@@ -1086,6 +1086,21 @@ Wie es um den Überfall eines Angreifers steht.
 | `loss` | 3 | Die Angreifer haben gewonnen. |
 | `stopped` | 4 | Abgebrochen. |
 
+### HealSource
+
+Was bei `entity_heal` die Gesundheit wiederherstellt.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `regeneration` | 0 | Der Effekt Regeneration heilt die Entität. |
+| `passive` | 1 | Ein Mob heilt sich von selbst. |
+| `wither_spawn` | 2 | Ein Wither heilt sich beim Erscheinen. |
+| `instant_effect` | 3 | Ein Soforteffekt stellt Gesundheit wieder her. |
+| `peaceful` | 4 | Im Schwierigkeitsgrad Friedlich erhält ein Spieler Lebenspunkte zurück. |
+| `food` | 5 | Ein Spieler heilt sich durch Nahrung oder Sättigung. |
+| `interaction` | 6 | Ein Spieler füttert oder repariert einen Mob. |
+| `wither_skull` | 7 | Ein Witherschädel tötet eine Entität und heilt den Schützen. |
+
 ## Layouts {#layouts}
 
 Layouts sind feste Datensätze in Little-Endian-Reihenfolge, die in C, Calx und WASM identisch sind. Offsets und Größen sind in Byte angegeben.

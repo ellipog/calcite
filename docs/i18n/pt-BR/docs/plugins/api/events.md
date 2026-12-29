@@ -431,6 +431,7 @@ Um jogador ou uma criatura está prestes a recuperar vida.
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `amount` | `f32` | sim | Pontos de vida, finitos e no mínimo 0. |
 | `reason` | `str` | não | O motivo: `eating`, `peaceful`, `regen`, `magic` ou `wither`. |
+| `source` | [`enum:HealSource`](types.md#healsource) | não | A ação que restaura a vida. Desde a versão 1.93. Servidores anteriores indicam a causa apenas em `reason`. Opcional. |
 
 ## effect_apply
 

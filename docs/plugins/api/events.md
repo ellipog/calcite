@@ -431,6 +431,7 @@ A player or a mob is about to heal.
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `amount` | `f32` | yes | Health points, finite and at least 0. |
 | `reason` | `str` | no | Why: `eating`, `peaceful`, `regen`, `magic` or `wither`. |
+| `source` | [`enum:HealSource`](types.md#healsource) | no | The action that restores health. Since 1.93. Older hosts send only `reason` for the cause. Optional. |
 
 ## effect_apply
 

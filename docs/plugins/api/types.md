@@ -1086,6 +1086,21 @@ What has become of a raider's raid.
 | `loss` | 3 | The raiders won. |
 | `stopped` | 4 | Called off. |
 
+### HealSource
+
+What restores health in `entity_heal`.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `regeneration` | 0 | The Regeneration effect heals the entity. |
+| `passive` | 1 | A mob recovers health on its own. |
+| `wither_spawn` | 2 | A wither heals as it spawns. |
+| `instant_effect` | 3 | An instant effect restores health. |
+| `peaceful` | 4 | Peaceful difficulty restores a player's health. |
+| `food` | 5 | A player heals from food or saturation. |
+| `interaction` | 6 | A player feeds or repairs a mob. |
+| `wither_skull` | 7 | A wither skull kills an entity and heals its shooter. |
+
 ## Layouts
 
 Layouts are fixed little-endian records, the same in C, Calx and WASM. Offsets and sizes are in bytes.

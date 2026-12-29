@@ -431,6 +431,7 @@ En spelare eller en mobb ska just läka.
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `amount` | `f32` | ja | Hälsopoäng, ändligt och minst 0. |
 | `reason` | `str` | nej | Orsaken: `eating`, `peaceful`, `regen`, `magic` eller `wither`. |
+| `source` | [`enum:HealSource`](types.md#healsource) | nej | Det som återställer hälsan. Sedan 1.93. Äldre värdar anger orsaken bara i `reason`. Valfritt. |
 
 ## effect_apply
 

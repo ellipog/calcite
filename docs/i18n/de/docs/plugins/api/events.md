@@ -431,6 +431,7 @@ Ein Spieler oder Mob erhält gleich Lebenspunkte zurück.
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
 | `amount` | `f32` | ja | Lebenspunkte, endlich und mindestens 0. |
 | `reason` | `str` | nein | Ursache (`eating`, `peaceful`, `regen`, `magic` oder `wither`). |
+| `source` | [`enum:HealSource`](types.md#healsource) | nein | Was die Heilung auslöst. Seit 1.93. Ältere Hosts geben als Ursache nur `reason` an. Optional. |
 
 ## effect_apply
 

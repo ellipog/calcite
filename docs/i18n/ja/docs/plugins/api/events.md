@@ -431,6 +431,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
 | `amount` | `f32` | はい | 体力のポイント数。0 以上の有限の値。 |
 | `reason` | `str` | いいえ | 回復の理由。`eating`、`peaceful`、`regen`、`magic`、`wither` のいずれか。 |
+| `source` | [`enum:HealSource`](types.md#healsource) | いいえ | 体力が回復するきっかけです。1.93 で追加されました。それ以前のホストでは原因を示すのは `reason` だけです。 省略できます。 |
 
 ## effect_apply
 
