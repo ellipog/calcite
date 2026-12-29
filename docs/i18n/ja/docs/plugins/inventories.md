@@ -196,6 +196,9 @@ pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
 | --- | --- | --- |
 | `item_make(item, count, components)` | アイテムのレジストリエントリ `item` から、個数 `count` のスタックを `components` 付きで作ります。`components` はデータコンポーネントのパッチの複合タグで、スタックの `components` と同じ形です。ID の前の `!` はそのコンポーネントを取り除きます。パッチがなければ空のバイト列を渡します。スタックを `inventory_set` が受け取る NBT で返します。スタックはバニラがコマンドのアイテム引数から作るスタックと同じように検証されます：各コンポーネントをコーデックで、個数を 1 からアイテムの最大スタック数までで。 | アイテムでないエントリは `bad_handle`。空気、1 から最大スタック数の外の個数、存在しないコンポーネントの種類、コーデックが受け付けない値、送信だけで保存されないプラグインのコンポーネント、`"calcite:item"` を設定する `custom_data`、NBT で 2 MiB を超えるスタック、複合タグでない `components` は `bad_argument`。`components` が NBT でなければ `bad_layout`。ワールドのレジストリが揃う前（`on_load` の中など）は `wrong_phase`。 |
 | `item_component(stack, component)` | コンポーネントの種類のレジストリエントリから、スタックのデータコンポーネントの 1 つを NBT で返します。スタック自身の値、なければアイテムの既定値です。どちらにもない場合と空のスタックでは空のバイト列。 | コンポーネントの種類でないエントリは `bad_handle`。スタックとして読めないスタックは `bad_argument`。`stack` が NBT でなければ `bad_layout`。ワールドのレジストリが揃う前は `wrong_phase`。 |
+| `item_crafting_remainder(item)` | 材料を 1 個使うと通常クラフト欄に残るアイテムを返します。 | 何も残らない場合や残るアイテムが利用できない場合は `not_found`、エントリが無効、廃止済み、または別のレジストリに属する場合は `bad_handle`、ロード中やアイテムレジストリの準備が整う前は `wrong_phase`。 |
+
+水入りバケツを使うと空のバケツが残ります。カスタムアイテムの場合は、登録前に `ItemType.crafting_remainder` に `some(String("minecraft:bowl"))` などの値を設定します。本の複製のように、何が残るかをレシピ側で決める場合もあります。`minecraft:use_remainder` コンポーネントはアイテムを使用したときに適用されます。
 
 ```calx
 let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")

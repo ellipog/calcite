@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 80u
-#define CALCITE_V1_ABI_VERSION 0x10050u
-#define CALCITE_V1_FN_COUNT 469u
+#define CALCITE_V1_ABI_MINOR 81u
+#define CALCITE_V1_ABI_VERSION 0x10051u
+#define CALCITE_V1_FN_COUNT 470u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2470,6 +2470,7 @@ typedef struct CalciteHostV1 {
     int32_t (*entity_hurt_animation)(void* host, uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
     int32_t (*live_entity_hurt_animation)(void* host, uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
     int32_t (*game_event_info)(void* host, uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*item_crafting_remainder)(void* host, uint64_t ctx, uint64_t item, uint64_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4784,6 +4785,11 @@ CALCITE_V1_IMPORT("live_entity_hurt_animation") int32_t calcite_v1_live_entity_h
  * `unsupported`. An unknown entry or one from another registry returns `bad_handle`. (ID 468)
  */
 CALCITE_V1_IMPORT("game_event_info") int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap);
+/* Returns the item one ingredient normally leaves in the crafting grid. `not_found` for no
+ * remainder or an unavailable one. `bad_handle` for an invalid or retired item or a different
+ * registry. `wrong_phase` during load or before the item registries are ready. (ID 469)
+ */
+CALCITE_V1_IMPORT("item_crafting_remainder") int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

@@ -336,3 +336,21 @@ int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_
 | `request` | `bytes` | Um composto NBT sem nome de até 262144 bytes, contando before e after. A lista changes contém de 1 a 41 espaços distintos. Cada entrada tem um Int chamado slot e as pilhas opcionais before e after. Uma pilha ausente indica um espaço vazio. A lista opcional give adiciona de 1 a 36 pilhas após as substituições. Um comando pode enviar apenas give. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## item_crafting_remainder
+
+Retorna o item que costuma ficar na grade de fabricação ao gastar uma unidade do ingrediente. `not_found` se não sobrar nenhum item ou se ele estiver indisponível. `bad_handle` se a entrada for inválida, o item tiver sido retirado ou a entrada pertencer a outro registro. `wrong_phase` durante o carregamento ou antes de os registros de itens estarem prontos.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 469 | 1.81 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | A entrada do ingrediente no registro de itens. |
+
+Resultado: [`handle:registry_entry`](README.md#handles). A entrada do item que sobra no registro.

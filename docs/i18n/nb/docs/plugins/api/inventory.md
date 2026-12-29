@@ -336,3 +336,21 @@ int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_
 | `request` | `bytes` | En navnløs NBT-sammensetning på høyst 262144 byte, inkludert både before og after. Listen changes har 1 til 41 ulike plasser. Hver rad har en Int kalt slot og de valgfrie stablene before og after. En manglende stabel betyr tom plass. Den valgfrie listen give legger til 1 til 36 stabler etter erstatningene. En kommando kan sende bare give. |
 
 Returnerer 0 når kallet lykkes.
+
+## item_crafting_remainder
+
+Returnerer itemet som vanligvis blir igjen i arbeidsruten når én enhet av ingrediensen brukes opp. `not_found` hvis ingenting blir igjen eller hvis itemet som blir igjen er utilgjengelig. `bad_handle` hvis oppføringen er ugyldig, itemet er tatt ut av bruk eller oppføringen tilhører et annet register. `wrong_phase` under innlasting eller før itemregistrene er klare.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 469 | 1.81 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | Ingrediensens oppføring i itemregisteret. |
+
+Resultat: [`handle:registry_entry`](README.md#handles). Registeroppføringen til itemet som blir igjen.

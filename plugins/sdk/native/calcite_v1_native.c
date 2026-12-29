@@ -3792,4 +3792,12 @@ int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_pt
     return t->game_event_info(t->host, ctx, event, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 469u || (size_t)t->struct_size < offsetof(CalciteHostV1, item_crafting_remainder) + sizeof(t->item_crafting_remainder) || t->item_crafting_remainder == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->item_crafting_remainder(t->host, ctx, item, out);
+}
+
 #endif
