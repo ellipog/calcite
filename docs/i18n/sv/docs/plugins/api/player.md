@@ -1334,7 +1334,7 @@ Listar spelarens eftereffekter i ordning med ändringarna i det här anropet.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 453 | 1.71 | region, server, live | ingen | `core` | versionstålig |
+| 457 | 1.74 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_post_effects(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1352,7 +1352,7 @@ Ersätter listan när anropet lyckas. Den första förekomsten av varje ID behå
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 454 | 1.71 | region, server, live | `world_write` | `core` | versionstålig |
+| 458 | 1.74 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_set_post_effects(uint64_t ctx, uint64_t player, const uint8_t* effects_ptr, size_t effects_len, uint32_t* out);
@@ -1371,7 +1371,7 @@ Lägger till en saknad effekt sist eller tar bort den första träffen.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 455 | 1.71 | region, server, live | `world_write` | `core` | versionstålig |
+| 459 | 1.74 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_change_post_effect(uint64_t ctx, uint64_t player, const uint8_t* effect_ptr, size_t effect_len, uint32_t add, uint32_t* out);
@@ -1385,16 +1385,16 @@ int32_t calcite_v1_player_change_post_effect(uint64_t ctx, uint64_t player, cons
 
 Resultat: `bool`. Om listan ändrades.
 
-## player_update_post_effects
+## player_resend_post_effects
 
 Skickar den aktuella listan igen när anropet lyckas, även om den är oförändrad.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 456 | 1.71 | region, server, live | `world_write` | `core` | versionstålig |
+| 460 | 1.74 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
-int32_t calcite_v1_player_update_post_effects(uint64_t ctx, uint64_t player);
+int32_t calcite_v1_player_resend_post_effects(uint64_t ctx, uint64_t player);
 ```
 
 | Parameter | Typ | Beskrivning |

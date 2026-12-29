@@ -411,11 +411,11 @@ int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter
 
 ## entity_swing
 
-呼び出しが成功したときに生物の腕振りを予約する。攻撃力はリセットしない。
+呼び出しが成功したときに生物の腕振りを予約する。攻撃力はリセットしない。前の腕振りの前半や、プレイヤーの手にあるアイテムが腕振りを禁止している場合は何も起こらない。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 457 | 1.71 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 461 | 1.74 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
@@ -426,7 +426,7 @@ int32_t calcite_v1_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, ui
 | `entity` | [`handle:entity`](README.md#handles) | プレイヤー、モブ、防具立てのいずれか。 |
 | `hand` | `u32` | メインハンドは 0、オフハンドは 1。 |
 | `kind` | `u32` | 動作なしは 0、振り下ろしは 1、突きは 2。 |
-| `duration` | `i32` | 基本時間。0 以上のティック数。 |
+| `duration` | `i32` | 基本時間。0 以上のティック数。腕振りは途中で終了できない。 |
 | `to_self` | `bool` | 腕を振るプレイヤー本人にも動作を送る。 |
 
 成功時は 0 を返します。

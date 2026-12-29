@@ -1517,3 +1517,37 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `result` | `item` | 是 | 玩家将得到的产物，没有时省略。设为空字节序列可清空产物。 可选。 |
 | `template_cost` | `i32` | 是 | 消耗的模板数量，从零到该槽位内的数量。 |
 | `addition_cost` | `i32` | 是 | 消耗的附加材料数量，从零到该槽位内的数量。 |
+
+## projectile_enter_liquid
+
+弹射物在移动途中每次进入水或熔岩时都会触发，包括进入含水方块。起点在液体中或一直停留在液体中均不算进入。服务器对每段移动路径最多检查 256 格。此事件无法取消。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 96 | 1.71 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | 否 | 弹射物。与 `projectile_fired` 中的弹射物匹配，即可查到发射所用的物品。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 弹射物所在的世界。 |
+| `pos` | `block_pos` | 否 | 弹射物进入这段连续液体时经过的第一个方块。 |
+| `fluid` | `str` | 否 | `minecraft:water` 或 `minecraft:lava`。 |
+| `shooter` | [`handle:entity`](README.md#handles) | 否 | 拥有该弹射物的生物实体，仅在当前世界中可获取时提供。 可选。 |
+
+## jukebox_playlist_advance
+
+唱片机即将与上方的容器交换唱片。取消后两个物品堆都留在原处，游标停在所选槽位。如果原本应重播旧唱片，就会继续重播。空唱片机可以在下一刻重试。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 97 | 1.73 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 唱片机。 |
+| `playlist` | `block_pos` | 否 | 上方的容器。 |
+| `inventory` | [`handle:inventory`](README.md#handles) | 否 | 播放列表的只读快照，仅在当前处理器中有效。对于大箱子，只包含唱片机上方的那一半。 |
+| `slot` | `i32` | 否 | 所选槽位，从零开始计数。 |
+| `next_disc` | `item` | 否 | 该槽位中的唱片。 |
+| `current_disc` | `item` | 否 | 唱片机中的唱片，空时省略。 可选。 |

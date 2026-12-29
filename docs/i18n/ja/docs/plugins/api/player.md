@@ -1334,7 +1334,7 @@ int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, in
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 453 | 1.71 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 457 | 1.74 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_post_effects(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1352,7 +1352,7 @@ int32_t calcite_v1_player_post_effects(uint64_t ctx, uint64_t player, uint8_t* o
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 454 | 1.71 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 458 | 1.74 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_set_post_effects(uint64_t ctx, uint64_t player, const uint8_t* effects_ptr, size_t effects_len, uint32_t* out);
@@ -1371,7 +1371,7 @@ int32_t calcite_v1_player_set_post_effects(uint64_t ctx, uint64_t player, const 
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 455 | 1.71 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 459 | 1.74 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_change_post_effect(uint64_t ctx, uint64_t player, const uint8_t* effect_ptr, size_t effect_len, uint32_t add, uint32_t* out);
@@ -1385,16 +1385,16 @@ int32_t calcite_v1_player_change_post_effect(uint64_t ctx, uint64_t player, cons
 
 結果: `bool`. リストが変わったかどうか。
 
-## player_update_post_effects
+## player_resend_post_effects
 
 呼び出し成功時に、変更がなくても現在のリストを再送する。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 456 | 1.71 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 460 | 1.74 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
-int32_t calcite_v1_player_update_post_effects(uint64_t ctx, uint64_t player);
+int32_t calcite_v1_player_resend_post_effects(uint64_t ctx, uint64_t player);
 ```
 
 | 引数 | 型 | 説明 |

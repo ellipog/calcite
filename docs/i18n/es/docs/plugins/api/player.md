@@ -1334,7 +1334,7 @@ Enumera en orden los efectos de posprocesado del jugador, incluidos los cambios 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 453 | 1.71 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 457 | 1.74 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_post_effects(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1352,7 +1352,7 @@ Reemplaza la lista si la llamada tiene éxito. Conserva la primera aparición de
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 454 | 1.71 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+| 458 | 1.74 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_set_post_effects(uint64_t ctx, uint64_t player, const uint8_t* effects_ptr, size_t effects_len, uint32_t* out);
@@ -1371,7 +1371,7 @@ Añade al final un efecto que falta o quita la primera coincidencia.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 455 | 1.71 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+| 459 | 1.74 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_change_post_effect(uint64_t ctx, uint64_t player, const uint8_t* effect_ptr, size_t effect_len, uint32_t add, uint32_t* out);
@@ -1385,16 +1385,16 @@ int32_t calcite_v1_player_change_post_effect(uint64_t ctx, uint64_t player, cons
 
 Resultado: `bool`. Si la lista cambió.
 
-## player_update_post_effects
+## player_resend_post_effects
 
 Vuelve a enviar la lista actual si la llamada tiene éxito, aunque no haya cambiado.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 456 | 1.71 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+| 460 | 1.74 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
-int32_t calcite_v1_player_update_post_effects(uint64_t ctx, uint64_t player);
+int32_t calcite_v1_player_resend_post_effects(uint64_t ctx, uint64_t player);
 ```
 
 | Parámetro | Tipo | Descripción |

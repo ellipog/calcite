@@ -1,0 +1,174 @@
+/// Names, state IDs and properties of blocks. The server resolves each new state, including
+/// defaults and the states of a plugin's own blocks. No world changes until `place` is called.
+module block_data
+
+import abi
+import calcite.{AbiError, BLOCK_MIRROR_NONE, BLOCK_ROTATION_NONE, BlockBox, BlockPos, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, ServerCtx, World}
+import kit.{Ctx, checked}
+import std.bytes.{put_u32_le, u32_le}
+
+/// A context that reaches blocks in a world: a region's, or the server's with `whole_world`.
+pub interface BlockCtx {
+    /// The same invocation, as the block calls take it.
+    fn blocks_ctx(self) -> RegionCtx
+}
+
+impl BlockCtx for RegionCtx {
+    fn blocks_ctx(self) -> RegionCtx {
+        return self
+    }
+}
+
+impl BlockCtx for ServerCtx {
+    fn blocks_ctx(self) -> RegionCtx {
+        return RegionCtx { token: self.token }
+    }
+}
+
+/// A snapshot of a state for this server run. A parsed snapshot also remembers which properties
+/// were given, even those explicitly set to their defaults.
+pub struct BlockData {
+    state: u32
+    block: String
+    values: LinkedMap<String, String>
+    given: Set<String>?
+}
+
+impl BlockData {
+    /// Read all properties of a state, in the server's order.
+    pub fn read<C: Ctx>(ctx: C, state: u32) -> BlockData ! AbiError {
+        var bytes = List<u8>()
+        _ = try checked(abi.block_state_name(ctx.token_of(), state, mut bytes))
+        let text = String.from_utf8(bytes) else fail AbiError { code: STATUS_BAD_UTF8 }
+        let (block, rest) = text.split_once("[") ?? (text.copy(), String())
+        var values = LinkedMap<String, String>()
+        if not rest.is_empty() {
+            for entry in rest.trim_suffix("]").split(",") {
+                let (key, value) = entry.split_once("=") else fail AbiError { code: STATUS_BAD_LAYOUT }
+                values.insert(key.copy(), value.copy())
+            }
+        }
+        return BlockData { state: state, block: block, values: values, given: none }
+    }
+
+    /// A block written as in a command. An omitted property takes its default, and is ignored
+    /// when this value is used as the pattern in `matches` or `merge`.
+    pub fn parse<C: Ctx>(ctx: C, text: String) -> BlockData ! AbiError {
+        var data = try resolve(ctx, text)
+        var given = Set<String>()
+        if let (_, rest) = text.split_once("[") {
+            // Only after the host accepted the entire command. Property names and values must be
+            // unquoted words even when written in quotes, so no comma or '=' can occur in one.
+            for entry in rest.split(",") {
+                let (raw, _) = entry.split_once("=") else continue
+                var key = String()
+                for ch in raw.runes() {
+                    if word_char(ch) { key.push(ch) }
+                }
+                if not data.values.contains(key) { fail AbiError { code: STATUS_BAD_LAYOUT } }
+                given.insert(key)
+            }
+        }
+        data.given = some(given)
+        return data
+    }
+
+    pub fn at<C: BlockCtx>(ctx: C, world: World, pos: BlockPos) -> BlockData ! AbiError {
+        let region = ctx.blocks_ctx()
+        return try BlockData.read(region, try region.block_get(world, pos))
+    }
+
+    /// Queue the same write as `block_set`, subject to the same flags, grants and region checks.
+    pub fn place<C: BlockCtx>(self, ctx: C, world: World, pos: BlockPos, flags: u32) ! AbiError {
+        try ctx.blocks_ctx().block_set(world, pos, self.state, flags)
+    }
+
+    pub fn id(self) -> u32 { return self.state }
+
+    /// The namespaced block ID, without properties.
+    pub fn name(self) -> String { return self.block.copy() }
+
+    pub fn get(self, key: String) -> String? {
+        let value = self.values.find(key) else return none
+        return some(value.copy())
+    }
+
+    pub fn properties(self) -> LinkedMap<String, String> {
+        return self.values.copy()
+    }
+
+    /// The full state, or only the properties given if this is a parsed pattern.
+    pub fn text(self, explicit_only: bool = false) -> String {
+        if explicit_only { return render(self.block, self.values, self.given) }
+        return render(self.block, self.values, none)
+    }
+
+    /// Test all the properties the pattern specifies. A read or edited state matches exactly.
+    pub fn matches(self, pattern: BlockData) -> bool {
+        if self.block != pattern.block { return false }
+        let keys = pattern.given else return self.state == pattern.state
+        for key in keys {
+            let value = self.values.find(key) else return false
+            if value != pattern.values[key] { return false }
+        }
+        return true
+    }
+
+    /// Replace a single property. The value must be one word, as in a state name.
+    pub fn with_property<C: Ctx>(self, ctx: C, key: String, value: String) -> BlockData ! AbiError {
+        if not self.values.contains(key) or value.is_empty() { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        for ch in value.runes() {
+            if not word_char(ch) { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        }
+        var fields = self.values.copy()
+        fields.insert(key.copy(), value.copy())
+        return try resolve(ctx, render(self.block, fields, none))
+    }
+
+    /// Overlay only the given properties of an unmodified pattern for this same block.
+    pub fn merge<C: Ctx>(self, ctx: C, pattern: BlockData) -> BlockData ! AbiError {
+        if self.block != pattern.block { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        let keys = pattern.given else fail AbiError { code: STATUS_BAD_ARGUMENT }
+        var fields = self.values.copy()
+        for key in keys { fields.insert(key.copy(), pattern.values[key].copy()) }
+        return try resolve(ctx, render(self.block, fields, none))
+    }
+
+    /// Mirror, then rotate one state with exactly the rules used to transform a selection.
+    pub fn transform<C: BlockCtx>(self, ctx: C, mirror: u32 = BLOCK_MIRROR_NONE, rotation: u32 = BLOCK_ROTATION_NONE) -> BlockData ! AbiError {
+        var bytes = List<u8>()
+        put_u32_le(mut bytes, self.state)
+        let region = ctx.blocks_ctx()
+        let result = try region.blocks_transform(BlockBox {}, bytes, mirror, rotation)
+        if result.len() != 4 { fail AbiError { code: STATUS_BAD_LAYOUT } }
+        return try BlockData.read(region, u32_le(result, 0))
+    }
+}
+
+fn resolve<C: Ctx>(ctx: C, text: String) -> BlockData ! AbiError {
+    var id = 0u32
+    _ = try checked(abi.block_state_resolve(ctx.token_of(), text, mut id))
+    return try BlockData.read(ctx, id)
+}
+
+// The characters a command accepts in an unquoted word. This keeps an edit to one value.
+fn word_char(c: rune) -> bool {
+    return (c >= '0' and c <= '9') or (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_' or c == '-' or c == '.' or c == '+'
+}
+
+fn render(block: String, fields: LinkedMap<String, String>, keys: Set<String>?) -> String {
+    var out = block.copy()
+    var first = true
+    for (key, value) in fields {
+        if let only = keys {
+            if not only.contains(key) { continue }
+        }
+        out.push(if first { '[' } else { ',' })
+        first = false
+        out.push_str(key)
+        out.push('=')
+        out.push_str(value)
+    }
+    if not first { out.push(']') }
+    return out
+}

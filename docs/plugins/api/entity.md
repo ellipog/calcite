@@ -411,11 +411,11 @@ Result: `bool`. Whether it passes.
 
 ## entity_swing
 
-Queues an arm swing when this call succeeds. The entity must be living. A swing leaves attack strength alone.
+Queues an arm swing when this call succeeds. The entity must be living. A swing leaves attack strength alone. Nothing happens during the first half of an earlier swing, or if the item in a player's hand doesn't swing.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 457 | 1.71 | region, server, live | `world_write` | `core` | version-resilient |
+| 461 | 1.74 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
@@ -426,7 +426,7 @@ int32_t calcite_v1_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, ui
 | `entity` | [`handle:entity`](README.md#handles) | A player, mob or armor stand. |
 | `hand` | `u32` | 0 for the main hand, 1 for the off hand. |
 | `kind` | `u32` | 0 for no animation, 1 for a whack, 2 for a stab. |
-| `duration` | `i32` | Base duration in ticks, zero or more. |
+| `duration` | `i32` | Base duration in ticks, zero or more. A swing can't be ended early. |
 | `to_self` | `bool` | Include the player whose arm swings among those sent the animation. |
 
 Returns 0 on success.

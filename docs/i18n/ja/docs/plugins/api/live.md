@@ -2463,7 +2463,7 @@ int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, in
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 458 | 1.71 | live | `live` | `live` | プロトコルバージョンに非依存 |
+| 462 | 1.74 | live | `live` | `live` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);

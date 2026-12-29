@@ -2463,7 +2463,7 @@ Swings a living entity's arm now. Uses the same rules as `live_entity_swing`, wi
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 458 | 1.71 | live | `live` | `live` | version-resilient |
+| 462 | 1.74 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);

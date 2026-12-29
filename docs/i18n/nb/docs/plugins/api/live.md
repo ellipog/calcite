@@ -2463,7 +2463,7 @@ Svinger armen til en levende figur straks. Følger reglene for `live_entity_swin
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 458 | 1.71 | live | `live` | `live` | versjonsuavhengig |
+| 462 | 1.74 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);

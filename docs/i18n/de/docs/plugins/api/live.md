@@ -2463,7 +2463,7 @@ Bewegt den Arm eines Lebewesens sofort. Es gelten die Regeln von `live_entity_sw
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 458 | 1.71 | live | `live` | `live` | versionsunabhängig |
+| 462 | 1.74 | live | `live` | `live` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);

@@ -1334,7 +1334,7 @@ int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, in
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 453 | 1.71 | region, server, live | 无 | `core` | 不绑定协议版本 |
+| 457 | 1.74 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_post_effects(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1352,7 +1352,7 @@ int32_t calcite_v1_player_post_effects(uint64_t ctx, uint64_t player, uint8_t* o
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 454 | 1.71 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+| 458 | 1.74 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_set_post_effects(uint64_t ctx, uint64_t player, const uint8_t* effects_ptr, size_t effects_len, uint32_t* out);
@@ -1371,7 +1371,7 @@ int32_t calcite_v1_player_set_post_effects(uint64_t ctx, uint64_t player, const 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 455 | 1.71 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+| 459 | 1.74 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_change_post_effect(uint64_t ctx, uint64_t player, const uint8_t* effect_ptr, size_t effect_len, uint32_t add, uint32_t* out);
@@ -1385,16 +1385,16 @@ int32_t calcite_v1_player_change_post_effect(uint64_t ctx, uint64_t player, cons
 
 结果： `bool`. 列表是否发生变化。
 
-## player_update_post_effects
+## player_resend_post_effects
 
 调用成功时重新发送当前列表，即使列表没有变化。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 456 | 1.71 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+| 460 | 1.74 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
-int32_t calcite_v1_player_update_post_effects(uint64_t ctx, uint64_t player);
+int32_t calcite_v1_player_resend_post_effects(uint64_t ctx, uint64_t player);
 ```
 
 | 参数 | 类型 | 说明 |

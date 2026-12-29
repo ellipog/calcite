@@ -1334,7 +1334,7 @@ Listet die Posteffekte des Spielers in der Reihenfolge der Anwendung auf, samt �
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 453 | 1.71 | region, server, live | keine | `core` | versionsunabhängig |
+| 457 | 1.74 | region, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_player_post_effects(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1352,7 +1352,7 @@ Ersetzt die Liste nach erfolgreichem Aufruf. Nur das erste Vorkommen jeder ID bl
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 454 | 1.71 | region, server, live | `world_write` | `core` | versionsunabhängig |
+| 458 | 1.74 | region, server, live | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_player_set_post_effects(uint64_t ctx, uint64_t player, const uint8_t* effects_ptr, size_t effects_len, uint32_t* out);
@@ -1371,7 +1371,7 @@ Fügt einen fehlenden Posteffekt am Ende hinzu oder entfernt den ersten Treffer.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 455 | 1.71 | region, server, live | `world_write` | `core` | versionsunabhängig |
+| 459 | 1.74 | region, server, live | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_player_change_post_effect(uint64_t ctx, uint64_t player, const uint8_t* effect_ptr, size_t effect_len, uint32_t add, uint32_t* out);
@@ -1385,16 +1385,16 @@ int32_t calcite_v1_player_change_post_effect(uint64_t ctx, uint64_t player, cons
 
 Ergebnis: `bool`. Ob sich die Liste geändert hat.
 
-## player_update_post_effects
+## player_resend_post_effects
 
 Sendet nach erfolgreichem Aufruf die aktuelle Liste erneut, auch wenn sie unverändert ist.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 456 | 1.71 | region, server, live | `world_write` | `core` | versionsunabhängig |
+| 460 | 1.74 | region, server, live | `world_write` | `core` | versionsunabhängig |
 
 ```c
-int32_t calcite_v1_player_update_post_effects(uint64_t ctx, uint64_t player);
+int32_t calcite_v1_player_resend_post_effects(uint64_t ctx, uint64_t player);
 ```
 
 | Parameter | Typ | Beschreibung |
