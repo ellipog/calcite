@@ -114,6 +114,10 @@ Wie alle Netzwerkaufrufe für einen Client belasten die Handler für seine Paket
 
 Fängt ein Plugin Handshakes ab, verarbeitet Calcite über alle Verbindungen hinweg höchstens 16 Handshakes pro Spieltick mit der Handlerkette. Danach warten die übrigen Handshakes samt Folgepaketen. In späteren Ticks kommen sie in der Reihenfolge zum Zug, in der die Verbindungen angenommen wurden. Ohne Handshake-Handler gilt diese Grenze nicht.
 
+Für virtuelle Hosts kannst du beim Abfangen des Handshakes `calcite.handshake` mit `raw_packets` und der passenden festgelegten Protokollversion verwenden. `server_hostname(ctx)` liest den Namen vor der Abfrage oder der ersten Markierung. `set_server_hostname(ctx, name)` ändert nur diesen Namen. Abfrage, Markierungen, Protokoll, Port und Verbindungsabsicht bleiben ebenso unverändert wie die Adresse der Gegenstelle, Identität und Sitzung. Beobachter können den Namen nicht ändern.
+
+Der Name darf nicht leer sein und nur Unicode-Buchstaben und -Zahlen sowie `.`, `-` oder `_` enthalten. Das gesamte Feld einschließlich des vorhandenen Suffixes darf höchstens 1024 UTF-16-Codeeinheiten umfassen. Ein ungültiger Ersatz ergibt `bad_argument` und ein fehlerhafter Handshake `bad_layout`.
+
 | Aufruf | Wirkung | Mögliche Fehler |
 | --- | --- | --- |
 | `packet_intercept(state, direction, packet, priority)` | Abonniert beim Laden einen Pakettyp und gibt das Abonnement zurück. | `unsupported` beim Login. `bad_argument` bei ungültigem Zustand, ungültiger Richtung, einer ID außerhalb der Paketliste für diesen Zustand und diese Richtung oder einer Priorität über `PRIORITY_OBSERVE`. `denied` bei den oben genannten Paketen und bei Serverpaketen, die [Calcite selbst verarbeitet](#what-an-interception-may-change). `wrong_phase` nach dem Laden. |

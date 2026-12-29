@@ -114,6 +114,10 @@ Interceptions of what a client sends run on the plugin's budget for clients, as 
 
 If a plugin intercepts handshakes, Calcite runs the interception chain for at most 16 handshakes per gameplay tick, across all peers. Once the limit is reached, remaining handshakes and their following packets wait. On later ticks, waiting handshakes run in the order their connections were accepted. With no handshake interception, this limit does not apply.
 
+For virtual hosts, use `calcite.handshake` during a handshake interception with `raw_packets` and the matching protocol pin. `server_hostname(ctx)` reads the name before the query or first marker. `set_server_hostname(ctx, name)` changes only that name, preserving the query, markers, protocol, port and intention. It leaves the peer address, identity and session alone. Observers cannot change the name.
+
+Use a nonempty name containing only Unicode letters and numbers, `.`, `-` or `_`. The whole field, including the existing suffix, must fit in 1024 UTF-16 code units. An invalid replacement returns `bad_argument` and a malformed handshake returns `bad_layout`.
+
 | Call | Does | Fails with |
 | --- | --- | --- |
 | `packet_intercept(state, direction, packet, priority)` | Subscribes to a packet type, at load. Returns the subscription. | `unsupported` in login. `bad_argument` for a state or direction that doesn't exist, an ID past the state's packets going that way, or a priority past `PRIORITY_OBSERVE`. `denied` for the packets above, and the packets the server sends that [stay Calcite's](#what-an-interception-may-change). `wrong_phase` after load. |

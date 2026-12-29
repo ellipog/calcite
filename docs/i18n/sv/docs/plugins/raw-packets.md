@@ -114,6 +114,10 @@ Uppfångningar av det som en klient skickar körs på pluginens budget för klie
 
 Om en plugin fångar upp handskakningar kör Calcite uppfångningskedjan för högst 16 handskakningar per speltick, över alla motparter. När gränsen nås väntar återstående handskakningar och paketen som följer dem. I senare tickar körs väntande handskakningar i den ordning deras anslutningar godtogs. Utan uppfångning av handskakningar gäller inte den här gränsen.
 
+För virtuella värdar kan du använda `calcite.handshake` när du fångar upp handskakningen med `raw_packets` och har låst insticksprogrammet till rätt protokollversion. `server_hostname(ctx)` läser namnet före frågesträngen eller den första markören. `set_server_hostname(ctx, name)` ändrar bara det namnet och bevarar frågesträngen, markörerna, protokollet, porten och syftet med anslutningen. Klientens adress, identitet och session förblir oförändrade. Observatörer kan inte ändra namnet.
+
+Namnet får inte vara tomt och får bara innehålla Unicode-bokstäver och -tal, `.`, `-` eller `_`. Hela fältet inklusive det befintliga suffixet får omfatta högst 1024 UTF-16-kodenheter. Ett ogiltigt nytt namn ger `bad_argument` och en felaktigt formaterad handskakning ger `bad_layout`.
+
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |
 | `packet_intercept(state, direction, packet, priority)` | Prenumererar på en pakettyp, vid laddningen. Returnerar prenumerationen. | `unsupported` i inloggning. `bad_argument` för ett tillstånd eller en riktning som inte finns, ett id bortom tillståndets paket i den riktningen, eller en prioritet bortom `PRIORITY_OBSERVE`. `denied` för paketen ovan, och paketen som servern skickar som [förblir Calcites](#what-an-interception-may-change). `wrong_phase` efter laddningen. |
