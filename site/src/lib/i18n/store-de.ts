@@ -194,6 +194,7 @@ export const STORE_DE: StoreDict = {
 		udp_listen: 'Empfängt UDP-Nachrichten an einem Netzwerkport und beantwortet sie',
 		tcp_listen: 'Öffnet eigene Netzwerkports, für eine Webseite oder damit sich andere Programme verbinden können',
 		world_files: 'Liest die Dateien aller Welten und damit Inventar, Endertruhe und Position jedes Spielers',
+		server_log: 'Erfährt jede Zeile, die der Server ins Log schreibt, und damit, was Spieler sagen, welche Befehle sie ausführen und ihre IP-Adressen',
 		mine_from_origin: 'Baut für einen Spieler weiter ab, der sich entfernt hat. Ohne abweichende Einstellung beträgt der maximale Abstand zum ersten Block 16 Blöcke',
 		mining_observer: 'Liest, was Spieler abbauen und was Anti-Xray ihnen in der Nähe zeigt',
 		visibility_control: 'Verschärft Anti-Xray vorübergehend für einen Spieler',

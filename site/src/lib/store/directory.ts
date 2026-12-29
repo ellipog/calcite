@@ -49,6 +49,7 @@ export const CAPABILITIES = {
 	ore_settings: 'owner',
 	tcp_listen: 'owner',
 	world_files: 'trusted',
+	server_log: 'trusted',
 } as const;
 export type Capability = keyof typeof CAPABILITIES;
 
