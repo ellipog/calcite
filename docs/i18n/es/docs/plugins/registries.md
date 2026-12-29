@@ -421,6 +421,8 @@ En un `ItemEdit`, `ArmorTrim.set` y `ArmorTrim.read` admiten entradas por nombre
 
 `recipe_register(name, definition)` añade una receta mientras se carga el plugin. `definition` es texto JSON con la forma que tiene una receta de un paquete de datos, con un `type` completo. Requiere `registries`.
 
+En las recetas con o sin forma, una casilla puede usar una etiqueta como `"#minecraft:planks"`. Úsala sola. Las listas y las comprobaciones de componentes siguen requiriendo identificadores de objetos. Al crear la tabla de recetas, el servidor resuelve las etiquetas según los paquetes seleccionados. Omite toda la receta si falta una etiqueta, está vacía o incluye aire o un objeto personalizado. Al recargar los paquetes pueden cambiar las opciones o volver a estar disponible una receta omitida.
+
 Un plugin que sincroniza recetas con clientes con mods puede llamar a `recipe_stream` cuando la tabla esté lista. Pasa los identificadores de serializador anunciados por el cliente. La función codifica la tabla activa y las declaraciones de plugins compatibles con los códecs de red vanilla. El plugin decide cuándo y por qué canal enviar los datos. Para el formato de red de referencias de receta vanilla, usa `recipe_holders_stream`.
 
 Registra la receta personalizada y su ejemplo calcite:example mediante recipe_register después del serializador. Las recetas de serializadores personalizados de los datapacks conservan solo el tipo, por lo que los ejemplos deben declararse mediante esta API.

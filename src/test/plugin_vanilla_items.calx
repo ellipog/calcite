@@ -25,6 +25,8 @@ import protocol.wire.{Reader, Writer}
 import registry.codec.{Codecs}
 import registry.components.{ItemCodecs, apply_wire, item_stack, read_item_defaults}
 import registry.registries.{Registries}
+import registry.registry.{Tag as RegistryTag}
+import resources.identifier.{Identifier}
 import registry.streams.{Decoded, Streams, network_id}
 import server.log.{Entry}
 import server.configuration.{update_tags}
@@ -62,7 +64,7 @@ import world.recipes.{Recipes}
 import world.states.{StateCodec}
 import world.pos.{BlockPos, ChunkPos}
 
-const GEMS: str = #"
+const GEMS: str = ###"
 import calcite.{AbiError, DATA_OWNER_PLAYER, Entity, GlobalCtx, Inventory, LIFETIME_SESSION, LOG_LEVEL_INFO, Player, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_DENIED, STATUS_STALE_HANDLE, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_ENDER_PEARL, Vec3, World}
 import calcite.attrs.{Priority, command, on, plugin}
 import calcite.kit.{Event, Part, Source, Text, from_bytes, to_bytes}
@@ -175,6 +177,23 @@ fn ruby_recipes(ctx: GlobalCtx) ! AbiError {
     if foreign.code != STATUS_BAD_ARGUMENT { fail foreign }
 }
 
+fn grid_tags(ctx: GlobalCtx) ! AbiError {
+    try ctx.recipe_register("planked", ##"{"type":"minecraft:crafting_shaped","pattern":["AB"," C"],"key":{"A":"#planks","B":"minecraft:feather","C":"minecraft:flint"},"result":{"id":"minecraft:gold_nugget","count":2}}"##)
+    try ctx.recipe_register("twisted", ##"{"type":"minecraft:crafting_shapeless","ingredients":["#minecraft:planks","minecraft:prismarine_crystals"],"result":{"id":"minecraft:gold_nugget","count":2}}"##)
+    try ctx.recipe_register("fiber", ##"{"type":"minecraft:crafting_shapeless","ingredients":["#gems:fibers","minecraft:amethyst_shard"],"result":"minecraft:string"}"##)
+    for bad in [
+        ##"{"type":"minecraft:crafting_shapeless","ingredients":["#"],"result":"minecraft:brick"}"##,
+        ##"{"type":"minecraft:crafting_shapeless","ingredients":["#Bad"],"result":"minecraft:brick"}"##,
+        ##"{"type":"minecraft:crafting_shapeless","ingredients":[["#planks","stick"]],"result":"minecraft:brick"}"##,
+        ##"{"type":"minecraft:crafting_shapeless","ingredients":[{"item":"#planks","components":{"custom_name":"Name"}}],"result":"minecraft:brick"}"##,
+        ##"{"type":"minecraft:crafting_shapeless","ingredients":["feather"],"result":"#planks"}"##,
+        ##"{"type":"minecraft:smelting","ingredient":"#planks","result":"minecraft:brick","cookingtime":20}"##,
+    ] {
+        let err(e) = ctx.recipe_register("bad_tag", String(bad)) else fail AbiError { code: -1 }
+        if e.code != STATUS_BAD_ARGUMENT { fail e }
+    }
+}
+
 fn component_recipes(ctx: GlobalCtx) ! AbiError {
     try ctx.recipe_register("pair", "\{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\"AB\",\" C\"],\"key\":\{\"B\":\"minecraft:paper\",\"C\":\"minecraft:flint\",\"A\":\{\"item\":\"minecraft:paper\",\"components\":\{\"minecraft:custom_name\":\"Folded\"\}\}\},\"result\":\{\"id\":\"minecraft:gold_nugget\",\"count\":2\}\}")
     try ctx.recipe_register("frame", "\{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\"A B\",\" C \",\"B A\"],\"key\":\{\"B\":\"minecraft:paper\",\"C\":\"minecraft:flint\",\"A\":\{\"item\":\"minecraft:paper\",\"components\":\{\"minecraft:custom_name\":\"Folded\"\}\}\},\"result\":\{\"id\":\"minecraft:gold_nugget\",\"count\":2\}\}")
@@ -230,6 +249,7 @@ impl Part for Content {
             try vial_recipes(ctx)
             try dose_ingredients(ctx)
             try ruby_recipes(ctx)
+            try grid_tags(ctx)
             try component_recipes(ctx)
         }
         _ = try ctx.registry_register(REGISTRY_ITEM, String("cursed"), nbt("\{base: 'minecraft:coal', creative: false\}"))
@@ -696,7 +716,7 @@ pub fn crafted(ctx: RegionCtx, e: Event) ! AbiError {
         let Tag.Compound(first) = inputs["0"] else fail AbiError { code: -19 }
         if first["id"] != Tag.String("minecraft:milk_bucket") { fail AbiError { code: -20 } }
     }
-    if recipe == "gems:pair" or recipe == "gems:frame" or recipe == "gems:seal" {
+    if recipe == "gems:pair" or recipe == "gems:frame" or recipe == "gems:seal" or recipe == "gems:planked" or recipe == "gems:twisted" {
         if id != "minecraft:gold_nugget" or count != 2 { fail AbiError { code: -1 } }
         try ctx.log(LOG_LEVEL_INFO, "manual {recipe}")
         return
@@ -1067,7 +1087,7 @@ pub fn teleport(ctx: RegionCtx, e: Event) ! AbiError {
         try ctx.log(LOG_LEVEL_INFO, String("teleport invalid world"))
     }
 }
-"#
+"###
 
 // What a vanilla client knows: vanilla's registries alone, and the codecs it reads stacks with.
 pub struct Vanilla {
@@ -2650,10 +2670,48 @@ fn transmute_crafts(client: mut Vanilla, rig: mut Rig, at: usize, runtime: Strin
     println("{runtime} crafting transmutation: both slot orders, preserved name and damage, veto and one committed take")
 }
 
+// Rebuild with the same canonical declaration. Only the active pack's tag
+// changes, so a stale expansion would still offer the first item.
+fn tag_rebuild(registries: Registries, declarations: List<(Identifier, List<u8>)>) {
+    let fiber = declarations.filter(|entry| entry.0.to_string() == "gems:fiber")
+    assert(fiber.len() == 1)
+    var next = registries.copy()
+    let item = next.find_builtin("item")!
+    let first = next.builtin[item].id_named("minecraft:string")!
+    let second = next.builtin[item].id_named("minecraft:wheat")!
+    let air = next.builtin[item].id_named("minecraft:air")!
+    let index = next.builtin[item].tags.len()
+    next.builtin[item].tags.push(RegistryTag { name: Identifier.parse("gems:fibers")!, values: [] })
+    let sets: List<List<i32>> = [[first], [second], [first, air], []]
+    for ids in sets {
+        next.builtin[item].tags[index].values = ids.copy()
+        var logs = List<Entry>()
+        let book = Recipes.with_registered(next, Streams.new(), mut logs, fiber)
+        if ids.len() != 1 {
+            assert(book.find("gems:fiber") == none and not book.declared.contains("gems:fiber"))
+            continue
+        }
+        let row = book.find("gems:fiber")!
+        assert(book.displays(row) == 1)
+        let matching = book.crafting.filter(|recipe| recipe.at == row)
+        assert(matching.len() == 1)
+        let choices = matching[0].ingredients[0].items.copy()
+        assert(choices.contains("minecraft:string") == (ids[0] == first))
+        assert(choices.contains("minecraft:wheat") == (ids[0] == second))
+    }
+}
+
 fn component_crafts(client: mut Vanilla, rig: mut Rig, at: usize, runtime: String, registries: Registries) {
     let declarations = rig.server.driver.value!.host.bindings.custom.value.crafting.entries.copy()
     var notes = List<Entry>()
     let recipes = Recipes.with_registered(registries, Streams.new(), mut notes, declarations)
+    assert(recipes.find("gems:fiber") == none)
+    tag_rebuild(registries, declarations)
+    component_grid(mut client, mut rig, at, [(1i16, "oak_planks"), (2i16, "feather"), (4i16, "flint")], false, "planked")
+    component_grid(mut client, mut rig, at, [(1i16, "feather"), (2i16, "birch_planks"), (3i16, "flint")], false, "planked")
+    component_grid(mut client, mut rig, at, [(1i16, "oak_log"), (2i16, "feather"), (4i16, "flint")], false, "")
+    component_grid(mut client, mut rig, at, [(1i16, "prismarine_crystals"), (3i16, "spruce_planks")], false, "twisted")
+    component_grid(mut client, mut rig, at, [(1i16, "prismarine_crystals"), (3i16, "cobblestone")], false, "")
     for name in ["gems:pair", "gems:frame", "gems:seal", "gems:dose_water", "gems:dose_speed", "gems:dose_scale", "gems:dose_arrow"] {
         let index = recipes.find(String(name))!
         assert(recipes.displays(index) == 0 and recipes.placings[index].slots.is_empty(), "unsafe book placement: {name}")

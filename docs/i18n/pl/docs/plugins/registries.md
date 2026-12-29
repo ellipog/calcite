@@ -421,6 +421,8 @@ W `ItemEdit` metody `ArmorTrim.set` i `ArmorTrim.read` obsługują wpisy wskazan
 
 Wywołanie `recipe_register(name, definition)` dodaje recepturę podczas ładowania wtyczki. Argument `definition` to tekst JSON w formacie receptury z paczki danych, z pełnym identyfikatorem w polu `type`. Wywołanie wymaga uprawnienia `registries`.
 
+W recepturze z ustalonym układem lub bez niego pole może zawierać pojedynczy tag, np. `"#minecraft:planks"`. Listy i warunki komponentów nadal wymagają identyfikatorów przedmiotów. Podczas tworzenia tabeli receptur serwer odczytuje tagi z wybranych paczek. Jeśli brakuje tagu, jest on pusty lub zawiera powietrze albo niestandardowy przedmiot, serwer pomija całą recepturę. Ponowne wczytanie paczek może zmienić wybór lub przywrócić pominiętą recepturę.
+
 Wtyczka, która synchronizuje receptury z klientami z modami, może wywołać `recipe_stream`, gdy tabela receptur jest gotowa. Przekaż ID serializatorów, które ogłosił klient. Funkcja koduje aktywne receptury, w tym zgodne deklaracje wtyczek, sieciowymi kodekami vanilli. To wtyczka decyduje, kiedy i jakim kanałem wysłać bajty. Do danych z wpisami receptur vanilli użyj `recipe_holders_stream`.
 
 Własną recepturę z przykładem `calcite:example` zarejestruj przez `recipe_register` po zarejestrowaniu serializatora wytwarzania. Z receptur z paczek danych, które używają własnego serializatora, zostaje tylko typ, dlatego ich przykłady podaj przez to API.

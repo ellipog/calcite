@@ -421,6 +421,8 @@ pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
 
 `recipe_register(name, definition)` 在插件加载时添加一个配方。`definition` 是 JSON 文本，形式与数据包中的配方相同，并带有完整的 `type`。它需要 `registries`。
 
+有序或无序合成配方的一个槽位可以单独使用 `"#minecraft:planks"` 这样的标签。列表和组件检查仍然使用物品 ID。服务器构建配方表时，会根据所选数据包解析标签。如果标签缺失、为空或含有空气或自定义物品，服务器会跳过整条配方。重新加载数据包可能改变可选物品，也可能让已跳过的配方重新生效。
+
 为模组客户端同步配方的插件可以在配方表就绪后调用 `recipe_stream`，并传入客户端声明支持的序列化器 ID。该调用使用原版网络编解码器编码当前启用的配方，包括兼容的插件声明。发送时机和通道由插件决定。 使用原版配方持有者格式时，调用 `recipe_holders_stream`。
 
 注册合成序列化器后，通过 recipe_register 声明自定义配方及 calcite:example 示例。直接从数据包加载的自定义配方仅保留类型，因此示例须通过此 API 声明。

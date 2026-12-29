@@ -421,6 +421,8 @@ Für ein `ItemEdit` unterstützen `ArmorTrim.set` und `ArmorTrim.read` sowohl be
 
 Mit `recipe_register(name, definition)` fügst du beim Laden des Plugins ein Rezept hinzu. `definition` enthält JSON-Text im Format eines Datenpaketrezepts mit vollständigem `type`. Dafür brauchst du `registries`.
 
+Bei geformten und ungeformten Rezepten kann ein Feld ein Tag wie `"#minecraft:planks"` enthalten. Verwende es allein. Listen und Komponentenprüfungen erwarten weiterhin Gegenstands-IDs. Beim Aufbau der Rezepttabelle löst der Server Tags anhand der ausgewählten Pakete auf. Fehlt ein Tag, ist es leer oder enthält es Luft oder einen eigenen Gegenstand, überspringt der Server das ganze Rezept. Nach erneutem Laden der Pakete kann sich die Auswahl ändern oder das Rezept wieder verfügbar sein.
+
 Ein Plugin, das Rezepte mit Clients mit Mods abgleicht, kann `recipe_stream` aufrufen, sobald die Rezepttabelle bereit ist. Übergib die IDs der Serializer, die der Client gemeldet hat. Die Funktion kodiert die aktiven Rezepte samt passender Plugin-Deklarationen mit den Netzwerk-Codecs von Vanilla. Wann und auf welchem Kanal die Bytes gesendet werden, entscheidet das Plugin. Verwende `recipe_holders_stream` für Nutzdaten mit den Rezepteinträgen von Vanilla.
 
 Registriere das eigene Rezept mit seinem Beispiel `calcite:example` über `recipe_register`, nachdem du den Crafting-Serializer registriert hast. Von Rezepten mit eigenem Serializer aus Datenpaketen bleibt nur der Typ erhalten. Gib ihre Beispiele deshalb über diese API an.

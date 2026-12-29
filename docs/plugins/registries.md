@@ -421,6 +421,8 @@ On an `ItemEdit`, `ArmorTrim.set` and `ArmorTrim.read` accept named and inline e
 
 `recipe_register(name, definition)` adds a recipe while the plugin loads. `definition` is JSON text in the form a data pack recipe has, with a full `type`. It needs `registries`.
 
+In a shaped or shapeless recipe, a slot can take a tag such as `"#minecraft:planks"`. Use it on its own. Lists and component checks still take item IDs. When the server builds the recipe table it resolves tags against the selected packs. It skips the whole recipe if a tag is missing, empty or includes air or a custom item. Reloading the packs can change the choices or bring back a skipped recipe.
+
 A plugin that synchronizes recipes to modded clients can call `recipe_stream` after the recipe table is ready. Pass the serializer IDs the client announced. It encodes the active table, including compatible plugin declarations, with the vanilla network codecs. The plugin decides when and on which channel to send the bytes. For a payload that uses vanilla recipe holders, use `recipe_holders_stream`.
 
 Register the custom recipe and its calcite:example example through recipe_register after registering the crafting serializer. Raw custom serializer recipes from datapacks retain only their type, so declare their examples through this API.
