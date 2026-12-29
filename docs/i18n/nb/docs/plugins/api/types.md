@@ -1860,3 +1860,12 @@ Det `data_folder_stat` fant. 24 byte, justert til 8 byte.
 | `modified` | `i64` | 8 | Når den sist ble endret, i millisekunder siden 1970. |
 | `kind` | `u32` | 16 | En `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Null. |
+
+### GameEventInfo
+
+Hvordan serveren varsler lyttere om en innebygd spillhendelse. 8 byte, justert til 4 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `range` | `i32` | 0 | Radiusen i blokker som serveren bruker for å finne seksjoner med lyttere. Hver lytter sjekker også sin egen rekkevidde. |
+| `frequency` | `i32` | 4 | Vibrasjonsfrekvensen fra 1 til 15, eller 0 for en hendelse uten vibrasjonsfrekvens. |

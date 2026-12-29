@@ -100,3 +100,21 @@ int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_p
 | `state` | `u32` | 実行時のブロック状態 ID。 |
 
 結果: `str`. `minecraft:chest[facing=north,type=single,waterlogged=false]` などのブロック状態。
+
+## game_event_info
+
+組み込みのゲームイベントの範囲と振動の周波数を取得します。プラグインのイベントは `unsupported`、不明なエントリや別のレジストリのエントリは `bad_handle` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 457 | 1.74 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `event` | [`handle:registry_entry`](README.md#handles) | ゲームイベントレジストリのエントリ。 |
+
+結果: [`layout:GameEventInfo`](types.md#gameeventinfo). イベントの範囲と周波数。

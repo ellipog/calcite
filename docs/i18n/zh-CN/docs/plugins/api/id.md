@@ -100,3 +100,21 @@ int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_p
 | `state` | `u32` | 运行时方块状态 ID。 |
 
 结果： `str`. 方块状态，例如 `minecraft:chest[facing=north,type=single,waterlogged=false]`。
+
+## game_event_info
+
+读取内置游戏事件的范围和振动频率。插件事件返回 `unsupported`。未知条目或其他注册表的条目返回 `bad_handle`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 457 | 1.74 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `event` | [`handle:registry_entry`](README.md#handles) | 游戏事件注册表中的条目。 |
+
+结果： [`layout:GameEventInfo`](types.md#gameeventinfo). 事件的范围和频率。

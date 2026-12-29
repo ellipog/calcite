@@ -1860,3 +1860,12 @@ Ergebnis von `data_folder_stat`. 24 Byte, ausgerichtet auf 8.
 | `modified` | `i64` | 8 | Zeitpunkt der letzten Änderung in Millisekunden seit 1970. |
 | `kind` | `u32` | 16 | Ein Wert vom Typ `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Null. |
+
+### GameEventInfo
+
+Wie der Server Empfänger über ein eingebautes Spielereignis benachrichtigt. 8 Byte, ausgerichtet auf 4.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `range` | `i32` | 0 | Radius in Blöcken, in dem der Server Abschnitte mit Empfängern sucht. Jeder Empfänger prüft zusätzlich seine eigene Reichweite. |
+| `frequency` | `i32` | 4 | Schwingungsfrequenz von 1 bis 15, oder 0 für ein Ereignis ohne Schwingungsfrequenz. |

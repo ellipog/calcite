@@ -100,3 +100,21 @@ int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_p
 | `state` | `u32` | The runtime block-state ID. |
 
 Result: `str`. The state, such as `minecraft:chest[facing=north,type=single,waterlogged=false]`.
+
+## game_event_info
+
+Reads the range and vibration frequency of a built-in game event. A plugin's event returns `unsupported`. An unknown entry or one from another registry returns `bad_handle`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 457 | 1.74 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `event` | [`handle:registry_entry`](README.md#handles) | An entry of the game event registry. |
+
+Result: [`layout:GameEventInfo`](types.md#gameeventinfo). The event's range and frequency.

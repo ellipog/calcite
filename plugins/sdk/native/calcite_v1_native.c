@@ -3696,4 +3696,12 @@ int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out) {
     return t->task_cancel_all(t->host, ctx, out);
 }
 
+int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 457u || (size_t)t->struct_size < offsetof(CalciteHostV1, game_event_info) + sizeof(t->game_event_info) || t->game_event_info == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->game_event_info(t->host, ctx, event, out_ptr, out_cap);
+}
+
 #endif

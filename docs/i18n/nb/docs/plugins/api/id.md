@@ -100,3 +100,21 @@ int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_p
 | `state` | `u32` | Blokktilstandens kjøretids-ID. |
 
 Resultat: `str`. Tilstanden, for eksempel `minecraft:chest[facing=north,type=single,waterlogged=false]`.
+
+## game_event_info
+
+Leser rekkevidden og vibrasjonsfrekvensen til en innebygd spillhendelse. En hendelse fra en plugin gir `unsupported`. En ukjent oppføring eller en oppføring fra et annet register gir `bad_handle`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 457 | 1.74 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `event` | [`handle:registry_entry`](README.md#handles) | En oppføring i registeret for spillhendelser. |
+
+Resultat: [`layout:GameEventInfo`](types.md#gameeventinfo). Hendelsens rekkevidde og frekvens.
