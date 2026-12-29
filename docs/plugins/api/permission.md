@@ -88,7 +88,7 @@ Returns 1 for yes and 0 for no.
 
 ## permission_list
 
-Lists the permissions plugins have registered, even before anyone checks them. Explicit nodes come first, then namespaces, each in name order. A name registered as both appears twice. Read all pages in one callback. This never checks a player or asks a provider.
+Lists the permissions plugins have registered, even before anyone checks them. Explicit nodes come first, then namespaces, each in name order. A name registered as both appears twice. Read all pages in one callback. This never checks a player or asks a provider. While plugins load, the list has only what has been registered so far.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -104,4 +104,4 @@ int32_t calcite_v1_permission_list(uint64_t ctx, uint32_t in_namespaces, const u
 | `after` | `str` | Start with an empty string. For the next page, pass the last name returned. It is excluded. A nonempty name must be a valid permission node. |
 | `limit` | `u32` | How many rows to return at most, from 1 to 128. An invalid limit or name gives `bad_argument`. |
 
-Result: `bytes`. Two little-endian `u32` values give the total across both kinds and the number of rows here. Each row has a byte for the kind (0 for a node, 1 for a namespace), a byte for the declared `PermissionDefault`, then two little-endian `u16` byte lengths for the name and the registering plugin's ID, followed by those two UTF-8 strings in that order. An empty page ends the list.
+Result: `bytes`. Two little-endian `u32` values give the total across both kinds and the number of rows here. Each row starts with a little-endian `u16`, the number of bytes in the rest of it. Then come a byte for the kind (0 for a node, 1 for a namespace), a byte for the declared `PermissionDefault`, then two little-endian `u16` byte lengths for the name and the registering plugin's ID, followed by those two UTF-8 strings in that order. Skip anything a row has after them and any row of another kind, as later versions may add both. An empty page ends the list.

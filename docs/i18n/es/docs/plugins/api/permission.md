@@ -88,7 +88,7 @@ Devuelve 1 si se cumple la condición y 0 si no.
 
 ## permission_list
 
-Enumera los permisos registrados por los complementos, incluso antes de que se consulten por primera vez. Primero aparecen los nodos explícitos y luego los espacios de nombres, cada grupo ordenado por nombre. Un nombre registrado de ambas formas aparece dos veces. Lee todas las páginas en un mismo callback. La función no comprueba los permisos de ningún jugador ni consulta a ningún proveedor.
+Enumera los permisos registrados por los plugins, incluso antes de que se consulten por primera vez. Primero aparecen los nodos explícitos y luego los espacios de nombres, cada grupo ordenado por nombre. Un nombre registrado de ambas formas aparece dos veces. Lee todas las páginas en un mismo callback. La función no comprueba los permisos de ningún jugador ni consulta a ningún proveedor. Mientras se cargan los plugins, la lista solo contiene lo registrado hasta ese momento.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -104,4 +104,4 @@ int32_t calcite_v1_permission_list(uint64_t ctx, uint32_t in_namespaces, const u
 | `after` | `str` | Empieza con una cadena vacía. Para la página siguiente, pasa el último nombre recibido. La lectura comienza después de ese nombre. Si la cadena no está vacía, debe ser un nodo de permiso válido. |
 | `limit` | `u32` | Número máximo de filas que se devuelven, de 1 a 128. Si el límite o el nombre no son válidos, la función devuelve `bad_argument`. |
 
-Resultado: `bytes`. Dos valores `u32` en orden little-endian indican el total de ambos tipos y el número de filas de esta página. Cada fila contiene un byte para el tipo (0 para un nodo, 1 para un espacio de nombres), un byte para el valor declarado de `PermissionDefault` y dos valores `u16` en orden little-endian con las longitudes en bytes del nombre y del ID del complemento que lo registró. A continuación aparecen las dos cadenas UTF-8 en ese orden. Una página vacía indica el fin de la lista.
+Resultado: `bytes`. Dos valores `u32` en orden little-endian indican el total de ambos tipos y el número de filas de esta página. Cada fila empieza con un `u16` en orden little-endian, el número de bytes del resto de la fila. Después vienen un byte para el tipo (0 para un nodo, 1 para un espacio de nombres), un byte para el valor declarado de `PermissionDefault` y dos valores `u16` en orden little-endian con las longitudes en bytes del nombre y del ID del plugin que lo registró. A continuación aparecen las dos cadenas UTF-8 en ese orden. Omite lo que una fila tenga después y las filas de otro tipo, ya que las versiones posteriores pueden añadir ambas cosas. Una página vacía indica el fin de la lista.

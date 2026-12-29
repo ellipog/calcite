@@ -88,7 +88,7 @@ Gibt 1 für ja und 0 für nein zurück.
 
 ## permission_list
 
-Listet die von Plugins registrierten Berechtigungen auf, auch wenn sie noch nie geprüft wurden. Zuerst kommen die explizit registrierten Knoten, dann die Namensräume, jeweils nach Namen sortiert. Ein Name, der als beides registriert ist, erscheint zweimal. Lies alle Seiten im selben Callback. Die Funktion prüft keine Spielerberechtigungen und fragt keinen Berechtigungsanbieter ab.
+Listet die von Plugins registrierten Berechtigungen auf, auch wenn sie noch nie geprüft wurden. Zuerst kommen die explizit registrierten Knoten, dann die Namensräume, jeweils nach Namen sortiert. Ein Name, der als beides registriert ist, erscheint zweimal. Lies alle Seiten im selben Callback. Die Funktion prüft keine Spielerberechtigungen und fragt keinen Berechtigungsanbieter ab. Während die Plugins laden, enthält die Liste nur, was bis dahin registriert wurde.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -104,4 +104,4 @@ int32_t calcite_v1_permission_list(uint64_t ctx, uint32_t in_namespaces, const u
 | `after` | `str` | Beginne mit einer leeren Zeichenkette. Übergib für die nächste Seite den zuletzt zurückgegebenen Namen. Er selbst wird dabei ausgelassen. Ein nicht leerer Name muss ein gültiger Berechtigungsknoten sein. |
 | `limit` | `u32` | Höchstzahl der zurückgegebenen Zeilen, von 1 bis 128. Bei einem ungültigen Grenzwert oder Namen gibt die Funktion `bad_argument` zurück. |
 
-Ergebnis: `bytes`. Zwei `u32`-Werte in Little-Endian-Reihenfolge geben die Gesamtzahl beider Arten und die Zeilenzahl dieser Seite an. Jede Zeile enthält ein Byte für die Art (0 für einen Knoten, 1 für einen Namensraum), ein Byte für den deklarierten Wert von `PermissionDefault` und zwei `u16`-Werte in Little-Endian-Reihenfolge für die Bytelängen des Namens und der ID des registrierenden Plugins. Danach folgen die beiden UTF-8-Zeichenketten in derselben Reihenfolge. Eine leere Seite kennzeichnet das Ende der Liste.
+Ergebnis: `bytes`. Zwei `u32`-Werte in Little-Endian-Reihenfolge geben die Gesamtzahl beider Arten und die Zeilenzahl dieser Seite an. Jede Zeile beginnt mit einem `u16` in Little-Endian-Reihenfolge, der Zahl der Bytes im Rest der Zeile. Es folgen ein Byte für die Art (0 für einen Knoten, 1 für einen Namensraum), ein Byte für den deklarierten Wert von `PermissionDefault` und zwei `u16`-Werte in Little-Endian-Reihenfolge für die Bytelängen des Namens und der ID des registrierenden Plugins. Danach folgen die beiden UTF-8-Zeichenketten in derselben Reihenfolge. Überspringe, was in einer Zeile danach noch kommt, und Zeilen einer anderen Art, denn spätere Versionen können beides ergänzen. Eine leere Seite kennzeichnet das Ende der Liste.

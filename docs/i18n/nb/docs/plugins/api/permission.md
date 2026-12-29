@@ -88,7 +88,7 @@ Returnerer 1 for ja og 0 for nei.
 
 ## permission_list
 
-Lister opp tillatelsene som pluginene har registrert, også før noen har sjekket dem. Først kommer eksplisitt registrerte noder, så navnerom, begge deler sortert etter navn. Et navn som er registrert som begge deler, vises to ganger. Les alle sidene i samme callback. Funksjonen sjekker ingen spillertillatelser og spør ingen tilgangsleverandør.
+Lister opp tillatelsene som pluginene har registrert, også før noen har sjekket dem. Først kommer eksplisitt registrerte noder, så navnerom, begge deler sortert etter navn. Et navn som er registrert som begge deler, vises to ganger. Les alle sidene i samme callback. Funksjonen sjekker ingen spillertillatelser og spør ingen tilgangsleverandør. Mens pluginene lastes inn, har listen bare det som er registrert så langt.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -104,4 +104,4 @@ int32_t calcite_v1_permission_list(uint64_t ctx, uint32_t in_namespaces, const u
 | `after` | `str` | Begynn med en tom streng. For neste side oppgir du det siste navnet du fikk. Lesingen fortsetter etter det navnet. Et navn som ikke er tomt, må være en gyldig tillatelsesnode. |
 | `limit` | `u32` | Maksimalt antall rader som skal returneres, fra 1 til 128. En ugyldig grense eller et ugyldig navn gir `bad_argument`. |
 
-Resultat: `bytes`. To `u32`-verdier i little-endian-format angir det samlede antallet for begge typene og antall rader på denne siden. Hver rad inneholder én byte for typen (0 for en node, 1 for et navnerom), én byte for den oppgitte verdien av `PermissionDefault` og to `u16`-verdier i little-endian-format som angir lengden i byte på navnet og ID-en til pluginen som registrerte det. Deretter følger de to UTF-8-strengene i samme rekkefølge. En tom side markerer slutten på listen.
+Resultat: `bytes`. To `u32`-verdier i little-endian-format angir det samlede antallet for begge typene og antall rader på denne siden. Hver rad begynner med en `u16` i little-endian-format, antall byte i resten av raden. Deretter kommer én byte for typen (0 for en node, 1 for et navnerom), én byte for den oppgitte verdien av `PermissionDefault` og to `u16`-verdier i little-endian-format som angir lengden i byte på navnet og ID-en til pluginen som registrerte det. Deretter følger de to UTF-8-strengene i samme rekkefølge. Hopp over det en rad har etter dem og rader av en annen type, for senere versjoner kan legge til begge deler. En tom side markerer slutten på listen.

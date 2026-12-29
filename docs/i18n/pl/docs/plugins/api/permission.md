@@ -88,7 +88,7 @@ Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
 
 ## permission_list
 
-Wyświetla uprawnienia zarejestrowane przez wtyczki, nawet jeśli nikt ich jeszcze nie sprawdzał. Najpierw zwraca jawnie zarejestrowane węzły, a potem przestrzenie nazw. Obie grupy są uporządkowane według nazw. Nazwa zarejestrowana w obu grupach występuje dwa razy. Odczytaj wszystkie strony w jednym wywołaniu funkcji zwrotnej. Funkcja nie sprawdza uprawnień graczy ani nie odpytuje dostawcy uprawnień.
+Wyświetla uprawnienia zarejestrowane przez wtyczki, nawet jeśli nikt ich jeszcze nie sprawdzał. Najpierw zwraca jawnie zarejestrowane węzły, a potem przestrzenie nazw. Obie grupy są uporządkowane według nazw. Nazwa zarejestrowana w obu grupach występuje dwa razy. Odczytaj wszystkie strony w jednym wywołaniu funkcji zwrotnej. Funkcja nie sprawdza uprawnień graczy ani nie odpytuje dostawcy uprawnień. Podczas wczytywania wtyczek lista zawiera tylko to, co zarejestrowano do tej pory.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -104,4 +104,4 @@ int32_t calcite_v1_permission_list(uint64_t ctx, uint32_t in_namespaces, const u
 | `after` | `str` | Na początku podaj pusty ciąg znaków. Aby pobrać następną stronę, przekaż ostatnią zwróconą nazwę. Odczyt rozpocznie się tuż po niej. Niepusta nazwa musi być prawidłowym węzłem uprawnienia. |
 | `limit` | `u32` | Maksymalna liczba zwracanych wierszy, od 1 do 128. Nieprawidłowy limit lub nazwa powoduje zwrócenie `bad_argument`. |
 
-Wynik: `bytes`. Dwie wartości `u32` w formacie little-endian określają łączną liczbę wpisów obu rodzajów oraz liczbę wierszy na tej stronie. Każdy wiersz zawiera bajt rodzaju (0 dla węzła, 1 dla przestrzeni nazw), bajt zadeklarowanej wartości `PermissionDefault` oraz dwie wartości `u16` w formacie little-endian określające długości w bajtach nazwy i identyfikatora wtyczki, która ją zarejestrowała. Następnie podane są oba ciągi znaków UTF-8 w tej kolejności. Pusta strona oznacza koniec listy.
+Wynik: `bytes`. Dwie wartości `u32` w formacie little-endian określają łączną liczbę wpisów obu rodzajów oraz liczbę wierszy na tej stronie. Każdy wiersz zaczyna się od wartości `u16` w formacie little-endian, czyli liczby bajtów w dalszej części wiersza. Po niej następują bajt rodzaju (0 dla węzła, 1 dla przestrzeni nazw), bajt zadeklarowanej wartości `PermissionDefault` oraz dwie wartości `u16` w formacie little-endian określające długości w bajtach nazwy i identyfikatora wtyczki, która ją zarejestrowała. Następnie podane są oba ciągi znaków UTF-8 w tej kolejności. Pomijaj to, co wiersz zawiera dalej, oraz wiersze innego rodzaju, bo późniejsze wersje mogą dodać jedno i drugie. Pusta strona oznacza koniec listy.

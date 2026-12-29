@@ -4787,7 +4787,8 @@ CALCITE_V1_IMPORT("live_entity_hurt_animation") int32_t calcite_v1_live_entity_h
 CALCITE_V1_IMPORT("game_event_info") int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap);
 /* Lists the permissions plugins have registered, even before anyone checks them. Explicit nodes
  * come first, then namespaces, each in name order. A name registered as both appears twice. Read
- * all pages in one callback. This never checks a player or asks a provider. (ID 469)
+ * all pages in one callback. This never checks a player or asks a provider. While plugins load,
+ * the list has only what has been registered so far. (ID 469)
  */
 CALCITE_V1_IMPORT("permission_list") int32_t calcite_v1_permission_list(uint64_t ctx, uint32_t in_namespaces, const uint8_t* after_ptr, size_t after_len, uint32_t limit, uint8_t* out_ptr, size_t out_cap);
 
