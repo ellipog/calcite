@@ -34,11 +34,13 @@ pub enum Unread {
     Syntax(String)
 }
 
-// A step of the path to a value: an array's index, or an object's member, by its name once it's
-// read.
+// A step of the path to a value: an array's index, or an object's member, stored lazily as its
+// span inside `Reader.units` so the happy path does not clone every object key.
+// `kind`: 0 = none, 1 = quoted, 2 = unquoted.
 enum Step {
     Index(usize)
-    Name(String?)
+    NameNone
+    NameSpan(usize, usize, u8)
 }
 
 /// The value in a file's bytes, as vanilla's `StrictJsonParser` reads it from them.
@@ -85,6 +87,7 @@ pub fn parse_lenient(text: String) -> Json ! Unread {
 /// the `)]}'` line, where `fromJson` gives `null`, not `JsonNull`.
 pub fn lenient_value(text: String) -> Json? ! Unread {
     var units = List<u16>()
+    units.reserve(text.len())
     for ch in text.chars() {
         units.push(u16(ch))
     }
@@ -100,15 +103,9 @@ pub fn lenient_value(text: String) -> Json? ! Unread {
         room = try r.fill_here(5)
     }
     if room {
-        let prefix: List<u16> = [41, 93, 125, APOSTROPHE, NEWLINE]
-        var all = true
-        for k in 0..prefix.len() {
-            if r.units[r.pos + k] != prefix[k] {
-                all = false
-            }
-        }
-        if all {
-            r.pos += 5
+        let p = r.pos
+        if r.units[p] == 41 and r.units[p + 1] == 93 and r.units[p + 2] == 125 and r.units[p + 3] == APOSTROPHE and r.units[p + 4] == NEWLINE {
+            r.pos = p + 5
         }
     }
     let start = try r.next()
@@ -216,11 +213,10 @@ impl Reader {
         for step in self.path {
             match step {
                 Step.Index(i) => path.push_str("[{i}]"),
-                Step.Name(name) => {
+                Step.NameNone => path.push('.'),
+                Step.NameSpan(s, e, kind) => {
                     path.push('.')
-                    if let n = name {
-                        path.push_str(n)
-                    }
+                    path.push_str(decode_step_key(self.units, s, e, kind))
                 },
             }
         }
@@ -311,51 +307,64 @@ impl Reader {
     // reads on first, to see what follows it; the lenient mode steps past them.
     fn next(mut self) -> u16? ! Unread {
         loop {
-            if self.pos == self.limit {
-                if not try self.fill_here(1) {
-                    return none
+            var p = self.pos
+            let lim = self.limit
+            while p < lim {
+                let c = self.units[p]
+                p += 1
+                if c == SPACE or c == RETURN or c == TAB {
+                    continue
                 }
-            }
-            let c = self.units[self.pos]
-            self.pos += 1
-            if c == NEWLINE {
-                let at = self.pos
-                self.new_line(at)
-            } else if c == SPACE or c == RETURN or c == TAB {
-                // White space.
-            } else if c == SLASH {
-                if self.pos == self.limit {
-                    let at = self.pos - 1
-                    let loaded = try self.fill(at, 2)
-                    self.pos = at + 1
-                    if not loaded {
-                        // Gson gives it back, for whatever reads it to refuse.
+                if c == NEWLINE {
+                    self.lines = true
+                    self.line_start = p
+                    self.line += 1
+                    continue
+                }
+                self.pos = p
+                if c == SLASH {
+                    if p == lim {
+                        let at = p - 1
+                        let loaded = try self.fill(at, 2)
+                        self.pos = at + 1
+                        if not loaded {
+                            // Gson gives it back, for whatever reads it to refuse.
+                            return some(c)
+                        }
+                    }
+                    if not self.lenient {
+                        fail self.not_lenient()
+                    }
+                    let then = self.units[self.pos]
+                    if then == STAR {
+                        self.pos += 1
+                        if not try self.skip_comment() {
+                            fail self.syntax(String("Unterminated comment"))
+                        }
+                        self.pos += 2
+                        break
+                    } else if then == SLASH {
+                        self.pos += 1
+                        try self.skip_line()
+                        break
+                    } else {
                         return some(c)
                     }
-                }
-                if not self.lenient {
-                    fail self.not_lenient()
-                }
-                let then = self.units[self.pos]
-                if then == STAR {
-                    self.pos += 1
-                    if not try self.skip_comment() {
-                        fail self.syntax(String("Unterminated comment"))
+                } else if c == HASH {
+                    if not self.lenient {
+                        fail self.not_lenient()
                     }
-                    self.pos += 2
-                } else if then == SLASH {
-                    self.pos += 1
                     try self.skip_line()
+                    break
                 } else {
                     return some(c)
                 }
-            } else if c == HASH {
-                if not self.lenient {
-                    fail self.not_lenient()
+            }
+            if p == lim {
+                self.pos = p
+                if not try self.fill_here(1) {
+                    return none
                 }
-                try self.skip_line()
-            } else {
-                return some(c)
             }
         }
     }
@@ -487,8 +496,8 @@ impl Reader {
     // none, `=` or `=>` after it, and `;` between members.
     fn object(mut self) -> Json ! Unread {
         var members = List<Member>()
-        var index = Map<String, usize>()
-        self.path.push(Step.Name(none))
+        var index = List<usize>()
+        self.path.push(Step.NameNone)
         let first = try self.next()
         var c = first else fail self.eof()
         if c == CLOSE_OBJECT {
@@ -497,13 +506,22 @@ impl Reader {
         }
         loop {
             var key = String()
+            var key_start: usize = 0
+            var key_end: usize = 0
+            var key_kind: u8 = 0
             if c == QUOTE {
+                key_start = self.pos
                 key = try self.quoted(QUOTE)
+                key_end = self.pos - 1
+                key_kind = 1
             } else if c == APOSTROPHE {
                 if not self.lenient {
                     fail self.not_lenient()
                 }
+                key_start = self.pos
                 key = try self.quoted(APOSTROPHE)
+                key_end = self.pos - 1
+                key_kind = 1
             } else if c == CLOSE_OBJECT {
                 // After a `,`.
                 fail self.syntax(String("Expected name"))
@@ -515,10 +533,13 @@ impl Reader {
                 if not try self.literal(self.units[self.pos]) {
                     fail self.syntax(String("Expected name"))
                 }
+                key_start = self.pos
                 key = try self.unquoted()
+                key_end = self.pos
+                key_kind = 2
             }
             let n = self.path.len()
-            self.path[n - 1] = Step.Name(some(key.copy()))
+            self.path[n - 1] = Step.NameSpan(key_start, key_end, key_kind)
             let colon = try self.next()
             let sep = colon else fail self.eof()
             if sep == EQUALS {
@@ -561,19 +582,77 @@ impl Reader {
     // Gson's `nextQuotedValue`: a string's text, from after its opening quote to past its
     // closing one, `quote`. A control char in it is a syntax error in strict mode.
     fn quoted(mut self, quote: u16) -> String ! Unread {
+        let mark = self.pos
+        var p = mark
+        let lim = self.limit
+        let strict = not self.lenient
+        var or_bits: u16 = 0
+        while p < lim {
+            let c = self.units[p]
+            p += 1
+            if c < SPACE and strict {
+                self.pos = mark
+                fail self.syntax(String("Unescaped control characters (\\u0000-\\u001F) are not allowed in strict mode"))
+            }
+            if c == quote {
+                self.pos = p
+                let end = p - 1
+                if or_bits < 128 {
+                    return ascii_slice(self.units, mark, end)
+                }
+                if strict and has_unpaired_surrogate_slice(self.units, mark, end) {
+                    fail self.syntax(String("Unpaired surrogate characters are not allowed in strict mode"))
+                }
+                return utf8_slice(self.units, mark, end)
+            }
+            if c == BACKSLASH {
+                var text = List<u16>()
+                let prefix_len = p - 1 - mark
+                text.reserve(prefix_len + 16)
+                var j = mark
+                while j < p - 1 {
+                    text.push(self.units[j])
+                    j += 1
+                }
+                self.pos = p
+                text.push(try self.escape())
+                return try self.quoted_slow(quote, text)
+            }
+            if c == NEWLINE {
+                self.new_line(p)
+            }
+            or_bits = or_bits | c
+        }
         var text = List<u16>()
+        let prefix_len = p - mark
+        text.reserve(prefix_len + 32)
+        var j = mark
+        while j < p {
+            text.push(self.units[j])
+            j += 1
+        }
+        self.pos = p
+        if not try self.fill_here(1) {
+            fail self.syntax(String("Unterminated string"))
+        }
+        return try self.quoted_slow(quote, text)
+    }
+
+    // Slow path for quoted strings containing escapes or crossing a fill window.
+    fn quoted_slow(mut self, quote: u16, initial: own List<u16>) -> String ! Unread {
+        var text = initial
+        let strict = not self.lenient
         loop {
-            // Where Gson's reader is while it reads on in its own buffer: where this part began.
             let mark = self.pos
             while self.pos < self.limit {
                 let c = self.units[self.pos]
                 self.pos += 1
-                if c < SPACE and not self.lenient {
+                if c < SPACE and strict {
                     self.pos = mark
                     fail self.syntax(String("Unescaped control characters (\\u0000-\\u001F) are not allowed in strict mode"))
                 }
                 if c == quote {
-                    if not self.lenient and has_unpaired_surrogate(text) {
+                    if strict and has_unpaired_surrogate(text) {
                         fail self.syntax(String("Unpaired surrogate characters are not allowed in strict mode"))
                     }
                     return utf8_of(text)
@@ -598,7 +677,26 @@ impl Reader {
     // Gson's `nextUnquotedValue`: a literal's text from `pos`, to the first char that can't go
     // on one, or the end.
     fn unquoted(mut self) -> String ! Unread {
+        let start = self.pos
+        var or_bits: u16 = 0
+        while self.pos < self.limit {
+            let c = self.units[self.pos]
+            if not try self.literal(c) {
+                if or_bits < 128 {
+                    return ascii_slice(self.units, start, self.pos)
+                }
+                return utf8_slice(self.units, start, self.pos)
+            }
+            or_bits = or_bits | c
+            self.pos += 1
+        }
         var text = List<u16>()
+        text.reserve(self.pos - start + 16)
+        var j = start
+        while j < self.pos {
+            text.push(self.units[j])
+            j += 1
+        }
         loop {
             if self.pos == self.limit {
                 if not try self.fill_here(1) {
@@ -641,11 +739,7 @@ impl Reader {
                 } else if h >= UPPER_A and h <= UPPER_F {
                     h - UPPER_A + 10
                 } else {
-                    var units = List<u16>()
-                    for j in self.pos..self.pos + 4 {
-                        units.push(self.units[j])
-                    }
-                    let four = utf8_of(units)
+                    let four = utf8_slice(self.units, self.pos, self.pos + 4)
                     fail self.syntax("Malformed Unicode escape \\u{four}")
                 }
                 v = (v << 4) | u32(d)
@@ -692,17 +786,53 @@ impl Reader {
     // them, or with any of their letters capitals in the lenient mode, and not followed by a char
     // that goes on a literal, or `none`.
     fn keyword(mut self) -> Json? ! Unread {
-        let c = self.units[self.pos]
+        let p = self.pos
+        let c = self.units[p]
         let up = self.lenient
-        let word = if c == LOWER_T or (up and c == UPPER_T) {
-            "true"
+        // Fast path when the entire keyword + lookahead char sit inside the current window.
+        if not up and p + 5 < self.limit {
+            if c == LOWER_T {
+                if self.units[p + 1] == LOWER_R and self.units[p + 2] == LOWER_U and self.units[p + 3] == LOWER_E {
+                    if try self.literal(self.units[p + 4]) {
+                        return none
+                    }
+                    self.pos = p + 4
+                    return some(Json.Bool(true))
+                }
+                return none
+            }
+            if c == LOWER_F {
+                if self.units[p + 1] == LOWER_A and self.units[p + 2] == 108 and self.units[p + 3] == 115 and self.units[p + 4] == LOWER_E {
+                    if try self.literal(self.units[p + 5]) {
+                        return none
+                    }
+                    self.pos = p + 5
+                    return some(Json.Bool(false))
+                }
+                return none
+            }
+            if c == LOWER_N {
+                if self.units[p + 1] == LOWER_U and self.units[p + 2] == 108 and self.units[p + 3] == 108 {
+                    if try self.literal(self.units[p + 4]) {
+                        return none
+                    }
+                    self.pos = p + 4
+                    return some(Json.Null)
+                }
+                return none
+            }
+            return none
+        }
+        let kind: u8 = if c == LOWER_T or (up and c == UPPER_T) {
+            1
         } else if c == LOWER_F or (up and c == UPPER_F) {
-            "false"
+            2
         } else if c == LOWER_N or (up and c == UPPER_N) {
-            "null"
+            3
         } else {
             return none
         }
+        let word = if kind == 1 { "true" } else if kind == 2 { "false" } else { "null" }
         let n = word.len()
         for i in 0..n {
             if self.pos + i >= self.limit {
@@ -726,10 +856,10 @@ impl Reader {
             }
         }
         self.pos += n
-        if word == "true" {
+        if kind == 1 {
             return some(Json.Bool(true))
         }
-        if word == "false" {
+        if kind == 2 {
             return some(Json.Bool(false))
         }
         return some(Json.Null)
@@ -755,34 +885,7 @@ impl Reader {
                 }
             }
             let c = self.units[p + i]
-            if c == MINUS {
-                last = match last {
-                    Part.Nothing => Part.Sign,
-                    Part.E => Part.ExpSign,
-                    _ => return none,
-                }
-            } else if c == PLUS {
-                last = match last {
-                    Part.E => Part.ExpSign,
-                    _ => return none,
-                }
-            } else if c == LOWER_E or c == UPPER_E {
-                last = match last {
-                    Part.Digit => Part.E,
-                    Part.Fraction => Part.E,
-                    _ => return none,
-                }
-            } else if c == POINT {
-                last = match last {
-                    Part.Digit => Part.Point,
-                    _ => return none,
-                }
-            } else if c < ZERO or c > NINE {
-                if try self.literal(c) {
-                    return none
-                }
-                break
-            } else {
+            if c >= ZERO and c <= NINE {
                 let d = i64(c - ZERO)
                 last = match last {
                     Part.Nothing => {
@@ -806,6 +909,33 @@ impl Reader {
                     Part.ExpSign => Part.ExpDigit,
                     Part.ExpDigit => Part.ExpDigit,
                 }
+            } else if c == MINUS {
+                last = match last {
+                    Part.Nothing => Part.Sign,
+                    Part.E => Part.ExpSign,
+                    _ => return none,
+                }
+            } else if c == POINT {
+                last = match last {
+                    Part.Digit => Part.Point,
+                    _ => return none,
+                }
+            } else if c == LOWER_E or c == UPPER_E {
+                last = match last {
+                    Part.Digit => Part.E,
+                    Part.Fraction => Part.E,
+                    _ => return none,
+                }
+            } else if c == PLUS {
+                last = match last {
+                    Part.E => Part.ExpSign,
+                    _ => return none,
+                }
+            } else {
+                if try self.literal(c) {
+                    return none
+                }
+                break
             }
             i += 1
         }
@@ -818,53 +948,164 @@ impl Reader {
         if not whole {
             return none
         }
-        var text = String()
-        for k in p..p + i {
-            text.push(rune(u8.wrap(self.units[k])))
-        }
+        let text = ascii_slice(self.units, p, p + i)
         self.pos = p + i
         return some(text)
     }
 }
 
-// Adds a member as Gson's `JsonObject` does: a key it has already keeps its place, with the new
-// value. `index` finds keys once there are `INDEXED`.
-fn put(members: mut List<Member>, index: mut Map<String, usize>, key: own String, value: own Json) {
-    if not index.is_empty() {
-        match index.get(key) {
-            some(i) => {
-                members[i].value = value
-            },
-            none => {
-                index.insert(key.copy(), members.len())
-                members.push(Member { key: key, value: value })
-            },
-        }
-        return
+fn fnv_str(s: String) -> usize {
+    var h: u64 = 0xcbf29ce484222325u64
+    var i: usize = 0
+    let n = s.len()
+    while i < n {
+        h = (h ^ u64(s.byte_at(i))) * 0x100000001b3u64
+        i += 1
     }
-    for i in 0..members.len() {
+    return usize.wrap(h)
+}
+
+fn rehash_index(members: List<Member>, index: mut List<usize>, cap: usize) {
+    index.clear()
+    index.reserve(cap)
+    for _ in 0usize..cap {
+        index.push(0usize)
+    }
+    let mask = cap - 1
+    var i: usize = 0
+    let n = members.len()
+    while i < n {
+        var slot = fnv_str(members[i].key) & mask
+        while index[slot] != 0 {
+            slot = (slot + 1) & mask
+        }
+        index[slot] = i + 1
+        i += 1
+    }
+}
+
+// Adds a member as Gson's `JsonObject` does: a key it has already keeps its place, with the new
+// value. `index` finds keys once there are `INDEXED`, referencing `members` without copying keys.
+fn put(members: mut List<Member>, index: mut List<usize>, key: own String, value: own Json) {
+    let cap = index.len()
+    if cap > 0 {
+        let mask = cap - 1
+        var slot = fnv_str(key) & mask
+        loop {
+            let entry = index[slot]
+            if entry == 0 {
+                let idx = members.len()
+                members.push(Member { key: key, value: value })
+                if (idx + 1) * 3 > cap * 2 {
+                    rehash_index(members, mut index, cap * 2)
+                } else {
+                    index[slot] = idx + 1
+                }
+                return
+            }
+            if members[entry - 1].key == key {
+                members[entry - 1].value = value
+                return
+            }
+            slot = (slot + 1) & mask
+        }
+    }
+    let n = members.len()
+    var i: usize = 0
+    while i < n {
         if members[i].key == key {
             members[i].value = value
             return
         }
+        i += 1
     }
     members.push(Member { key: key, value: value })
     if members.len() == INDEXED {
-        for i in 0..members.len() {
-            index.insert(members[i].key.copy(), i)
-        }
+        rehash_index(members, mut index, 32)
     }
 }
 
-// Whether a UTF-16 unit list has half a surrogate pair alone, which Gson's `validateString`
+// Cold path: reconstructs a previously validated object key from `units[start..end]` for
+// `Reader.location()`.
+fn decode_step_key(units: List<u16>, start: usize, end: usize, kind: u8) -> String {
+    if kind == 2 {
+        return utf8_slice(units, start, end)
+    }
+    var has_escape = false
+    var i = start
+    while i < end {
+        if units[i] == BACKSLASH {
+            has_escape = true
+            break
+        }
+        i += 1
+    }
+    if not has_escape {
+        return utf8_slice(units, start, end)
+    }
+    var out = List<u16>()
+    out.reserve(end - start)
+    i = start
+    while i < end {
+        let c = units[i]
+        i += 1
+        if c != BACKSLASH or i >= end {
+            out.push(c)
+            continue
+        }
+        let e = units[i]
+        i += 1
+        if e == LOWER_U and i + 4 <= end {
+            var v: u32 = 0
+            for k in i..i + 4 {
+                let h = units[k]
+                let d = if h >= ZERO and h <= NINE {
+                    h - ZERO
+                } else if h >= LOWER_A and h <= LOWER_F {
+                    h - LOWER_A + 10
+                } else {
+                    h - UPPER_A + 10
+                }
+                v = (v << 4) | u32(d)
+            }
+            out.push(u16.wrap(v))
+            i += 4
+        } else if e == LOWER_T {
+            out.push(TAB)
+        } else if e == LOWER_B {
+            out.push(8)
+        } else if e == LOWER_N {
+            out.push(NEWLINE)
+        } else if e == LOWER_R {
+            out.push(RETURN)
+        } else if e == LOWER_F {
+            out.push(FORM_FEED)
+        } else {
+            out.push(e)
+        }
+    }
+    return utf8_of(out)
+}
+
+fn ascii_slice(units: List<u16>, start: usize, end: usize) -> String {
+    var s = String()
+    s.reserve(end - start)
+    var i = start
+    while i < end {
+        s.push(rune(u8.wrap(units[i])))
+        i += 1
+    }
+    return s
+}
+
+// Whether `units[start..end]` has half a surrogate pair alone, which Gson's `validateString`
 // refuses in strict mode.
-fn has_unpaired_surrogate(units: List<u16>) -> bool {
-    let n = units.len()
-    var i: usize = 0
-    while i < n {
+fn has_unpaired_surrogate_slice(units: List<u16>, start: usize, end: usize) -> bool {
+    var i = start
+    while i < end {
         let u = u32(units[i])
         if u >= 0xD800 and u <= 0xDFFF {
-            if u < 0xDC00 and i + 1 < n and u32(units[i + 1]) >= 0xDC00 and u32(units[i + 1]) <= 0xDFFF {
+            if u < 0xDC00 and i + 1 < end and u32(units[i + 1]) >= 0xDC00 and u32(units[i + 1]) <= 0xDFFF {
                 i += 2
                 continue
             }
@@ -875,14 +1116,23 @@ fn has_unpaired_surrogate(units: List<u16>) -> bool {
     return false
 }
 
-// The text of UTF-16 code units, with half a surrogate pair that's alone as U+FFFD.
-fn utf8_of(units: List<u16>) -> String {
+// Whether a UTF-16 unit list has half a surrogate pair alone, which Gson's `validateString`
+// refuses in strict mode.
+fn has_unpaired_surrogate(units: List<u16>) -> bool {
+    return has_unpaired_surrogate_slice(units, 0, units.len())
+}
+
+// The text of `units[start..end]`, with half a surrogate pair that's alone as U+FFFD.
+fn utf8_slice(units: List<u16>, start: usize, end: usize) -> String {
     var s = String()
-    let n = units.len()
-    var i: usize = 0
-    while i < n {
+    s.reserve(end - start)
+    var i = start
+    while i < end {
         let u = u32(units[i])
-        if u >= 0xD800 and u < 0xDC00 and i + 1 < n and u32(units[i + 1]) >= 0xDC00 and u32(units[i + 1]) < 0xE000 {
+        if u < 128 {
+            s.push(rune(u8.wrap(u)))
+            i += 1
+        } else if u >= 0xD800 and u < 0xDC00 and i + 1 < end and u32(units[i + 1]) >= 0xDC00 and u32(units[i + 1]) < 0xE000 {
             let cp = 0x10000 + ((u - 0xD800) << 10) + (u32(units[i + 1]) - 0xDC00)
             s.push(rune.try_from(cp) ?? REPLACEMENT)
             i += 2
@@ -892,6 +1142,11 @@ fn utf8_of(units: List<u16>) -> String {
         }
     }
     return s
+}
+
+// The text of UTF-16 code units, with half a surrogate pair that's alone as U+FFFD.
+fn utf8_of(units: List<u16>) -> String {
+    return utf8_slice(units, 0, units.len())
 }
 
 fn is_null(value: Json) -> bool {

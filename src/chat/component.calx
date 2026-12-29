@@ -7,7 +7,7 @@ import java.number.{parse_int}
 import java.uri.{Uri, exception_message}
 import java.uuid.{Uuid}
 import json.gson.{JsonWriter, int_value}
-import json.tree.{Json, Member, as_string, get}
+import json.tree.{Json, Member}
 import math.mth.{floor as mth_floor}
 import nbt.tag.{Tag, json_number_tag}
 import registry.builtin.{builtin_names, builtin_entries}
@@ -129,6 +129,12 @@ impl Style {
     /// `applyTo`: this style over `under`, each part this one leaves open taken from `under`
     /// (CAL-165).
     pub fn apply_to(self, under: Style) -> Style {
+        if self.is_empty() {
+            return under.copy()
+        }
+        if under.is_empty() {
+            return self.copy()
+        }
         return Style {
             color: if self.color != none { self.color.copy() } else { under.color.copy() },
             shadow_color: self.shadow_color ?? under.shadow_color,
@@ -220,7 +226,7 @@ impl Component {
 
     /// No text, vanilla's `Component.empty()`, which `literal("")` equals.
     pub fn empty() -> Component {
-        return Component.literal("")
+        return Component { contents: Contents.Text(String()), extra: List<Component>() }
     }
 
     /// The translation of `key`, with `args` in its `%s`s, vanilla's `Component.translatable`.
@@ -272,18 +278,6 @@ impl Component {
         }
     }
 
-    // Whether it's written as a bare string, as `tryCollapseToString` finds: plain text with no
-    // siblings and no style.
-    fn plain(self) -> String? {
-        if not self.extra.is_empty() or not self.style.is_empty() {
-            return none
-        }
-        return match self.contents {
-            Contents.Text(t) => some(t.copy()),
-            _ => none,
-        }
-    }
-
     /// The component as vanilla's `ComponentSerialization.CODEC` writes it to JSON: plain text
     /// with no siblings or style as a bare string, and anything else as an object of its
     /// contents' fields, then `extra`, then its style's. What it holds as NBT goes as `NbtOps`
@@ -295,9 +289,11 @@ impl Component {
     /// `write_json`, with an item's components and a dialog it holds written by `held`, as their
     /// own codecs write them (CAL-1152).
     pub fn write_json_with(self, w: mut JsonWriter, held: dyn HeldJson) {
-        if let text = self.plain() {
-            w.string(text)
-            return
+        if self.extra.is_empty() and self.style.is_empty() {
+            if let Contents.Text(text) = self.contents {
+                w.string(text)
+                return
+            }
         }
         w.begin_object()
         self.contents.write_json(mut w, held)
@@ -331,13 +327,16 @@ impl Component {
     /// `NbtOps`, which is how it goes to a client since 1.20.3: the same fields as its JSON, in a
     /// compound, with plain text with no siblings or style as a string.
     pub fn to_nbt(self) -> Tag {
-        if let text = self.plain() {
-            return Tag.Str(text)
+        if self.extra.is_empty() and self.style.is_empty() {
+            if let Contents.Text(text) = self.contents {
+                return Tag.Str(text.copy())
+            }
         }
         var m = JavaHashMap<String, Tag>()
         self.contents.write_nbt(mut m)
         if not self.extra.is_empty() {
             var extra = List<Tag>()
+            extra.reserve(self.extra.len())
             for e in self.extra {
                 extra.push(e.to_nbt())
             }
@@ -432,19 +431,49 @@ impl Shown {
     // vanilla's bounded consumer stops. Half of a surrogate pair at the cut is left out, since a
     // `String` holds only Unicode.
     fn put(mut self, piece: String) -> bool {
+        return self.put_slice(piece, 0, piece.len())
+    }
+
+    fn put_slice(mut self, src: String, from: usize, to: usize) -> bool {
         self.pieces += 1
         if self.pieces > MAX_SHOWN_PIECES or self.units >= self.most_units {
             return false
         }
-        let n = piece.utf16_len()
+        let byte_len = to - from
         let left = self.most_units - self.units
+        // Fast path: check if pure ASCII (utf16_len == byte_len).
+        var ascii = true
+        var bi = from
+        while bi < to {
+            if src.byte_at(bi) >= 128 {
+                ascii = false
+                break
+            }
+            bi += 1
+        }
+        if ascii {
+            if byte_len <= left {
+                if from == 0 and to == src.len() {
+                    self.text.push_str(src)
+                } else {
+                    self.text.push_str(src[from..to])
+                }
+                self.units += byte_len
+                return true
+            }
+            self.text.push_str(src[from..from + left])
+            self.units = self.most_units
+            return true
+        }
+        let slice = if from == 0 and to == src.len() { src.copy() } else { src[from..to] }
+        let n = slice.utf16_len()
         if n <= left {
-            self.text.push_str(piece)
+            self.text.push_str(slice)
             self.units += n
             return true
         }
         var used: usize = 0
-        for r in piece.runes() {
+        for r in slice.runes() {
             used += if u32(r) > 0xFFFF { 2 } else { 1 }
             if used > left {
                 break
@@ -456,11 +485,105 @@ impl Shown {
     }
 }
 
-// A piece of a translation's format, as vanilla's `decomposeTemplate` takes it apart: text, or
-// the argument at an index.
-enum Piece {
-    Text(String)
-    Arg(usize)
+// Known component/style key bits for single-pass JSON object scanning.
+const BIT_TYPE: u32 = 1u32 << 0
+const BIT_EXTRA: u32 = 1u32 << 1
+const BIT_TEXT: u32 = 1u32 << 2
+const BIT_TRANSLATE: u32 = 1u32 << 3
+const BIT_KEYBIND: u32 = 1u32 << 4
+const BIT_SCORE: u32 = 1u32 << 5
+const BIT_SELECTOR: u32 = 1u32 << 6
+const BIT_NBT: u32 = 1u32 << 7
+const BIT_OBJECT: u32 = 1u32 << 8
+const BIT_FONT: u32 = 1u32 << 9
+const BIT_INSERTION: u32 = 1u32 << 10
+const BIT_HOVER: u32 = 1u32 << 11
+const BIT_CLICK: u32 = 1u32 << 12
+const BIT_OBFUSCATED: u32 = 1u32 << 13
+const BIT_STRIKETHROUGH: u32 = 1u32 << 14
+const BIT_UNDERLINED: u32 = 1u32 << 15
+const BIT_ITALIC: u32 = 1u32 << 16
+const BIT_BOLD: u32 = 1u32 << 17
+const BIT_SHADOW: u32 = 1u32 << 18
+const BIT_COLOR: u32 = 1u32 << 19
+const MASK_STYLE: u32 = BIT_FONT | BIT_INSERTION | BIT_HOVER | BIT_CLICK | BIT_OBFUSCATED | BIT_STRIKETHROUGH | BIT_UNDERLINED | BIT_ITALIC | BIT_BOLD | BIT_SHADOW | BIT_COLOR
+
+fn key_bit(key: String) -> u32 {
+    return match key {
+        "type" => BIT_TYPE,
+        "extra" => BIT_EXTRA,
+        "text" => BIT_TEXT,
+        "translate" => BIT_TRANSLATE,
+        "keybind" => BIT_KEYBIND,
+        "score" => BIT_SCORE,
+        "selector" => BIT_SELECTOR,
+        "nbt" => BIT_NBT,
+        "object" | "sprite" | "player" => BIT_OBJECT,
+        "font" => BIT_FONT,
+        "insertion" => BIT_INSERTION,
+        "hover_event" => BIT_HOVER,
+        "click_event" => BIT_CLICK,
+        "obfuscated" => BIT_OBFUSCATED,
+        "strikethrough" => BIT_STRIKETHROUGH,
+        "underlined" => BIT_UNDERLINED,
+        "italic" => BIT_ITALIC,
+        "bold" => BIT_BOLD,
+        "shadow_color" => BIT_SHADOW,
+        "color" => BIT_COLOR,
+        _ => 0u32,
+    }
+}
+
+// Single pass over JSON members; handles duplicate keys with null values matching last-key-wins.
+fn scan_member_mask(members: List<Member>) -> u32 {
+    var mask: u32 = 0u32
+    var obj_non_null = false
+    for m in members {
+        let bit = key_bit(m.key)
+        if bit == 0u32 {
+            continue
+        }
+        let is_null = match m.value { Json.Null => true, _ => false }
+        if bit == BIT_OBJECT {
+            if not is_null {
+                obj_non_null = true
+            }
+        } else if is_null {
+            mask = mask & ~bit
+        } else {
+            mask = mask | bit
+        }
+    }
+    if obj_non_null {
+        mask = mask | BIT_OBJECT
+    }
+    return mask
+}
+
+// Index of the last member named `key` whose value is not `Json.Null`, without copying `Json`.
+fn member_idx(members: List<Member>, key: str) -> usize? {
+    var i = members.len()
+    while i > 0 {
+        i -= 1
+        if members[i].key == key {
+            return match members[i].value {
+                Json.Null => none,
+                _ => some(i),
+            }
+        }
+    }
+    return none
+}
+
+fn json_missing(members: List<Member>, key: str) -> String {
+    var out = JsonWriter.new()
+    out.begin_object()
+    for m in members {
+        out.name(m.key)
+        out.tree(m.value)
+    }
+    out.end_object()
+    return "No key {key} in MapLike[{out.into_string()}]"
 }
 
 fn either_error(first: String, second: String) -> String {
@@ -498,9 +621,13 @@ fn read_json(value: Json, errors: mut List<String>) -> Component? {
         var list_errors = List<String>()
         var components = component_list(items, true, mut list_errors)
         if not components.is_empty() {
-            var first = components.remove(0)
-            for component in components {
-                first.extra.push(component.copy())
+            components.reverse()
+            var first = components.pop()!
+            if not components.is_empty() {
+                first.extra.reserve(first.extra.len() + components.len())
+                while not components.is_empty() {
+                    first.extra.push(components.pop()!)
+                }
             }
             for e in list_errors { errors.push(e.copy()) }
             return some(first)
@@ -511,17 +638,23 @@ fn read_json(value: Json, errors: mut List<String>) -> Component? {
     }
     var field_errors = List<String>()
     if let Json.Object(members) = value {
-        let fields = Fields.Json(members.copy())
-        let style = read_json_style(members, mut field_errors)
+        let mask = scan_member_mask(members)
+        let style = if (mask & MASK_STYLE) != 0u32 {
+            read_json_style_masked(members, mask, mut field_errors)
+        } else {
+            Style()
+        }
         var extra = List<Component>()
-        if let v = member(members, "extra") {
-            if let Json.Array(items) = v {
-                extra = component_list(items, true, mut field_errors)
-            } else {
-                field_errors.push("Not a json array: {to_json_text(v)}")
+        if (mask & BIT_EXTRA) != 0u32 {
+            if let idx = member_idx(members, "extra") {
+                if let Json.Array(items) = members[idx].value {
+                    extra = component_list(items, true, mut field_errors)
+                } else {
+                    field_errors.push("Not a json array: {to_json_text(members[idx].value)}")
+                }
             }
         }
-        if let contents = (match Contents.from_fields(fields) { ok(decoded) => some(decoded), err(e) => { field_errors.push(e); none } }) {
+        if let contents = (match read_json_contents(members, mask) { ok(decoded) => some(decoded), err(e) => { field_errors.push(e); none } }) {
             for e in field_errors { errors.push(e.copy()) }
             return some(Component { contents: contents, extra: extra, style: style })
         }
@@ -541,211 +674,326 @@ fn read_nbt(tag: Tag, raw: bool) -> Component ! String {
                 fail String("List must have contents")
             }
             var first = try read_nbt(items[0], raw)
-            for i in 1..items.len() {
-                first.extra.push(try read_nbt(items[i], raw))
+            if items.len() > 1 {
+                first.extra.reserve(first.extra.len() + items.len() - 1)
+                for i in 1..items.len() {
+                    first.extra.push(try read_nbt(items[i], raw))
+                }
             }
             return first
         },
-        Tag.Compound(m) => return try from_fields(Fields.Nbt(m.copy(), raw)),
+        Tag.Compound(m) => return try from_nbt_map(m, raw),
         _ => {
             fail "Not a component: {tag.to_snbt()}"
         },
     }
 }
 
-// A component's compound or object: its siblings, its style, then its contents.
-fn from_fields(f: Fields) -> Component ! String {
-    let extra = try f.components("extra")
-    // `extra` must have contents, `ExtraCodecs.nonEmptyList`; a null JSON member is absent.
-    if f.has("extra") and extra.is_empty() {
-        fail String("List must have contents")
+// A component's NBT compound: fast path for 1-key `text`/`translate`, else siblings, style, contents.
+fn from_nbt_map(m: JavaHashMap<String, Tag>, raw: bool) -> Component ! String {
+    if m.len() == 1 {
+        if let v = m.find("text") {
+            if let Tag.Str(s) = v {
+                return Component.literal(s)
+            }
+        }
+        if let v = m.find("translate") {
+            if let Tag.Str(key) = v {
+                return Component { contents: Contents.Translatable(Translation { key: key.copy(), fallback: none, args: List<Argument>() }), extra: List<Component>() }
+            }
+        }
     }
-    let style = try Style.from_fields(f)
-    let contents = try Contents.from_fields(f)
+    var extra = List<Component>()
+    if let ev = m.find("extra") {
+        let Tag.List(items) = ev else fail String("Not a list: extra")
+        if items.is_empty() {
+            fail String("List must have contents")
+        }
+        extra.reserve(items.len())
+        for item in items {
+            extra.push(try read_nbt(item, raw))
+        }
+    }
+    let style = try Style.read_nbt(m, raw)
+    let contents = try nbt_contents(m, raw)
     return Component { contents: contents, extra: extra, style: style }
 }
 
-// The kinds of contents, by the names `type` gives them, in the order the fuzzy codec tries
-// them, `ComponentSerialization.bootstrap`.
-fn content_kinds() -> List<String> {
-    return ["text", "translatable", "keybind", "score", "selector", "nbt", "object"]
+fn is_content_kind(kind: String) -> bool {
+    return match kind {
+        "text" | "translatable" | "keybind" | "score" | "selector" | "nbt" | "object" => true,
+        _ => false,
+    }
 }
 
-// Where NBT contents read from, `DataSources.CODEC`, a `StrictEither` too: where there's a
-// `source`, the kind it names, which must read; else the first whose field is there, an entity,
-// a block, then storage; none where none is (CAL-1090).
-fn data_source(f: Fields) -> DataSource? ! String {
-    if f.has("source") {
-        let kind = try f.string("source")
+fn nbt_data_source(m: JavaHashMap<String, Tag>) -> DataSource? ! String {
+    if let sv = m.find("source") {
+        let kind = try nbt_string(sv, "source")
         if kind == "entity" {
-            return some(DataSource.Entity(try f.string("entity")))
+            return some(DataSource.Entity(try nbt_req_string(m, "entity")))
         }
         if kind == "block" {
-            return some(DataSource.Block(try f.string("block")))
+            return some(DataSource.Block(try nbt_req_string(m, "block")))
         }
         if kind == "storage" {
-            return some(DataSource.Storage(try Identifier.parse(try f.string("storage"))))
+            return some(DataSource.Storage(try Identifier.parse(try nbt_req_string(m, "storage"))))
         }
         fail "Unknown element id: {kind}"
     }
-    if let e = f.text_at("entity") {
+    if let e = string_at(m, "entity") {
         return some(DataSource.Entity(e))
     }
-    if let b = f.text_at("block") {
+    if let b = string_at(m, "block") {
         return some(DataSource.Block(b))
     }
-    if let s = f.text_at("storage") {
+    if let s = string_at(m, "storage") {
         return some(DataSource.Storage(try Identifier.parse(s)))
     }
     return none
 }
 
-// What object contents show, `ObjectInfos.CODEC`, a `StrictEither` too: where there's an
-// `object`, the kind it names, which must read; else an atlas's sprite, then a player's head,
-// whichever's field is there first; none where neither is (CAL-1090).
-fn object_info(f: Fields) -> ObjectInfo? ! String {
-    if f.has("object") {
-        let kind = try f.string("object")
-        if kind == "atlas" {
-            return some(try atlas_info(f))
+fn json_data_source_opt(members: List<Member>) -> DataSource? ! String {
+    if let idx = member_idx(members, "source") {
+        let kind = try json_string(members[idx].value)
+        if kind == "entity" {
+            return some(DataSource.Entity(try json_req_string(members, "entity")))
         }
-        if kind == "player" {
-            return some(try player_info(f))
+        if kind == "block" {
+            return some(DataSource.Block(try json_req_string(members, "block")))
+        }
+        if kind == "storage" {
+            return some(DataSource.Storage(try Identifier.parse(try json_req_string(members, "storage"))))
         }
         fail "Unknown element id: {kind}"
     }
-    if f.has("sprite") {
-        return some(try atlas_info(f))
+    if let e = json_string_at(members, "entity") {
+        return some(DataSource.Entity(e))
     }
-    if f.has("player") {
-        return some(try player_info(f))
+    if let b = json_string_at(members, "block") {
+        return some(DataSource.Block(b))
+    }
+    if let s = json_string_at(members, "storage") {
+        return some(DataSource.Storage(try Identifier.parse(s)))
     }
     return none
 }
 
-// `AtlasSprite.MAP_CODEC`: the sprite, of the blocks' atlas unless another's given.
-fn atlas_info(f: Fields) -> ObjectInfo ! String {
-    var atlas = blocks_atlas()
-    if f.has("atlas") {
-        atlas = try Identifier.parse(try f.string("atlas"))
+fn nbt_object_info(m: JavaHashMap<String, Tag>) -> ObjectInfo? ! String {
+    if let ov = m.find("object") {
+        let kind = try nbt_string(ov, "object")
+        if kind == "atlas" {
+            return some(try nbt_atlas_info(m))
+        }
+        if kind == "player" {
+            return some(try nbt_player_info(m))
+        }
+        fail "Unknown element id: {kind}"
     }
-    let sprite = try Identifier.parse(try f.string("sprite"))
+    if m.contains("sprite") {
+        return some(try nbt_atlas_info(m))
+    }
+    if m.contains("player") {
+        return some(try nbt_player_info(m))
+    }
+    return none
+}
+
+fn json_object_info_opt(members: List<Member>) -> ObjectInfo? ! String {
+    if let idx = member_idx(members, "object") {
+        let kind = try json_string(members[idx].value)
+        if kind == "atlas" {
+            return some(try json_atlas_info(members))
+        }
+        if kind == "player" {
+            return some(try json_player_info(members))
+        }
+        fail "Unknown element id: {kind}"
+    }
+    if member_idx(members, "sprite") != none {
+        return some(try json_atlas_info(members))
+    }
+    if member_idx(members, "player") != none {
+        return some(try json_player_info(members))
+    }
+    return none
+}
+
+fn nbt_atlas_info(m: JavaHashMap<String, Tag>) -> ObjectInfo ! String {
+    let atlas = if let av = m.find("atlas") {
+        try Identifier.parse(try nbt_string(av, "atlas"))
+    } else {
+        blocks_atlas()
+    }
+    let sprite = try Identifier.parse(try nbt_req_string(m, "sprite"))
     return ObjectInfo.Atlas(atlas, sprite)
 }
 
-// `PlayerSprite.MAP_CODEC`: the player's profile, a name alone as its name, and whether the hat
-// shows.
-fn player_info(f: Fields) -> ObjectInfo ! String {
-    if not f.has("player") {
-        fail f.missing("player")
+fn json_atlas_info(members: List<Member>) -> ObjectInfo ! String {
+    let atlas = if let idx = member_idx(members, "atlas") {
+        try Identifier.parse(try json_string(members[idx].value))
+    } else {
+        blocks_atlas()
     }
-    let given = (try f.tag("player")) ?? Tag.End
+    let sprite = try Identifier.parse(try json_req_string(members, "sprite"))
+    return ObjectInfo.Atlas(atlas, sprite)
+}
+
+fn nbt_player_info(m: JavaHashMap<String, Tag>) -> ObjectInfo ! String {
+    let given = m.find("player") else fail String("No key player in MapLike")
     let profile = match given {
         Tag.Str(name) => {
-            var m = JavaHashMap<String, Tag>()
-            m.insert(String("name"), Tag.Str(name.copy()))
-            Tag.Compound(m)
-        },
-        Tag.Compound(m) => {
-            var fields = m
-            if let Fields.Json(_) = f {
-                for key in ["name", "id", "properties"] {
-                    if fields.contains(key) and fields[key] == Tag.End {
-                        _ = fields.remove(key)
-                    }
-                }
-            }
-            Tag.Compound(fields)
+            var out = JavaHashMap<String, Tag>()
+            out.insert(String("name"), Tag.Str(name.copy()))
+            Tag.Compound(out)
         },
         _ => given.copy(),
     }
-    return ObjectInfo.Player(profile, try f.flag("hat", true))
+    let hat = (try nbt_bool_at(m, "hat")) ?? true
+    return ObjectInfo.Player(profile, hat)
+}
+
+fn json_player_info(members: List<Member>) -> ObjectInfo ! String {
+    let idx = member_idx(members, "player") else fail json_missing(members, "player")
+    let given = Tag.from_json(members[idx].value)
+    let profile = match given {
+        Tag.Str(name) => {
+            var out = JavaHashMap<String, Tag>()
+            out.insert(String("name"), Tag.Str(name))
+            Tag.Compound(out)
+        },
+        Tag.Compound(fields_in) => {
+            var fields = fields_in
+            if (if let v = fields.find("name") { v == Tag.End } else { false }) {
+                _ = fields.remove("name")
+            }
+            if (if let v = fields.find("id") { v == Tag.End } else { false }) {
+                _ = fields.remove("id")
+            }
+            if (if let v = fields.find("properties") { v == Tag.End } else { false }) {
+                _ = fields.remove("properties")
+            }
+            Tag.Compound(fields)
+        },
+        other => other,
+    }
+    let hat = (try json_bool_at(members, "hat")) ?? true
+    return ObjectInfo.Player(profile, hat)
+}
+
+fn read_json_contents(members: List<Member>, mask: u32) -> Contents ! String {
+    if (mask & BIT_TYPE) != 0u32 {
+        let kind = try json_req_string(members, "type")
+        if not is_content_kind(kind) {
+            fail "Unknown element id: {kind}"
+        }
+        return try json_contents(members, kind)
+    }
+    if (mask & BIT_TEXT) != 0u32 {
+        if let idx = member_idx(members, "text") {
+            if let Json.Str(s) = members[idx].value {
+                return Contents.Text(s.copy())
+            }
+        }
+    }
+    if (mask & BIT_TRANSLATE) != 0u32 {
+        if let ok(c) = json_contents(members, "translatable") {
+            return c
+        }
+    }
+    if (mask & BIT_KEYBIND) != 0u32 {
+        if let idx = member_idx(members, "keybind") {
+            if let Json.Str(s) = members[idx].value {
+                return Contents.Keybind(s.copy())
+            }
+        }
+    }
+    if (mask & BIT_SCORE) != 0u32 {
+        if let ok(c) = json_contents(members, "score") {
+            return c
+        }
+    }
+    if (mask & BIT_SELECTOR) != 0u32 {
+        if let ok(c) = json_contents(members, "selector") {
+            return c
+        }
+    }
+    if (mask & BIT_NBT) != 0u32 {
+        if let ok(c) = json_contents(members, "nbt") {
+            return c
+        }
+    }
+    if (mask & BIT_OBJECT) != 0u32 {
+        if let ok(c) = json_contents(members, "object") {
+            return c
+        }
+    }
+    fail String("No matching codec found")
+}
+
+fn nbt_contents(m: JavaHashMap<String, Tag>, raw: bool) -> Contents ! String {
+    if let tv = m.find("type") {
+        let kind = try nbt_string(tv, "type")
+        if not is_content_kind(kind) {
+            fail "Unknown element id: {kind}"
+        }
+        let c = try nbt_contents_of_kind(m, raw, kind) else {
+            if kind == "object" or (kind == "nbt" and m.contains("nbt")) {
+                fail String("No matching codec found")
+            }
+            let key = if kind == "translatable" { String("translate") } else { kind.copy() }
+            fail "No key {key} in MapLike"
+        }
+        return c
+    }
+    if let c = try nbt_contents_of_kind(m, raw, "text") { return c }
+    if let c = try nbt_contents_of_kind(m, raw, "translatable") { return c }
+    if let c = try nbt_contents_of_kind(m, raw, "keybind") { return c }
+    if let c = try nbt_contents_of_kind(m, raw, "score") { return c }
+    if let c = try nbt_contents_of_kind(m, raw, "selector") { return c }
+    if let c = try nbt_contents_of_kind(m, raw, "nbt") { return c }
+    if let c = try nbt_contents_of_kind(m, raw, "object") { return c }
+    fail String("No matching codec found")
+}
+
+fn nbt_contents_of_kind(m: JavaHashMap<String, Tag>, raw: bool, kind: String) -> Contents? ! String {
+    if kind == "text" {
+        let text = string_at(m, "text") else return none
+        return some(Contents.Text(text))
+    }
+    if kind == "translatable" {
+        let key = string_at(m, "translate") else return none
+        return some(Contents.Translatable(Translation { key: key, fallback: string_at(m, "fallback"), args: try nbt_args(m, raw, "with") }))
+    }
+    if kind == "keybind" {
+        let name = string_at(m, "keybind") else return none
+        return some(Contents.Keybind(name))
+    }
+    if kind == "score" {
+        let sv = m.find("score") else return none
+        let Tag.Compound(score) = sv else fail String("Not a map: score")
+        return some(Contents.Score(Score { name: try nbt_req_string(score, "name"), objective: try nbt_req_string(score, "objective") }))
+    }
+    if kind == "selector" {
+        let pattern = string_at(m, "selector") else return none
+        return some(Contents.Selector(Selector { pattern: pattern, separator: try nbt_boxed(m, raw, "separator") }))
+    }
+    if kind == "nbt" {
+        let path = string_at(m, "nbt") else return none
+        let source = try nbt_data_source(m) else return none
+        let interpret = if let ok(v) = nbt_bool_at(m, "interpret") { v ?? false } else { false }
+        let plain = if let ok(v) = nbt_bool_at(m, "plain") { v ?? false } else { false }
+        if interpret and plain {
+            fail String("'interpret' and 'plain' flags can't be both on")
+        }
+        let separator = if let ok(v) = nbt_boxed(m, raw, "separator") { v } else { none }
+        let text = NbtText { path: path, interpret: interpret, plain: plain, separator: separator, source: source }
+        return some(Contents.Nbt(text))
+    }
+    let info = try nbt_object_info(m) else return none
+    return some(Contents.Object(ObjectText { info: info, fallback: try nbt_boxed(m, raw, "fallback") }))
 }
 
 impl Contents {
-    // The contents `f` holds, as `ComponentSerialization`'s `StrictEither` reads them: where
-    // there's a `type`, of the kind it names, `dispatchMap`, which must read; else of the first
-    // kind whose fields `f` has, in the order the fuzzy codec tries them: text, a translation, a
-    // key binding, a score, a selector, NBT, then an object (CAL-1090).
-    fn from_fields(f: Fields) -> Contents ! String {
-        if let Fields.Json(_) = f {
-            if f.has("type") {
-                let kind = try f.string("type")
-                if not content_kinds().contains(kind) {
-                    fail "Unknown element id: {kind}"
-                }
-                return try json_contents(f, kind)
-            }
-            for kind in content_kinds() {
-                if let ok(c) = json_contents(f, kind) {
-                    return c
-                }
-            }
-            fail String("No matching codec found")
-        }
-        if f.has("type") {
-            let kind = try f.string("type")
-            if not content_kinds().contains(kind) {
-                fail "Unknown element id: {kind}"
-            }
-            let c = try Contents.of_kind(f, kind.copy()) else {
-                if kind == "object" or (kind == "nbt" and f.has("nbt")) {
-                    fail String("No matching codec found")
-                }
-                let key = if kind == "translatable" { String("translate") } else { kind.copy() }
-                fail "No key {key} in MapLike"
-            }
-            return c
-        }
-        for kind in content_kinds() {
-            if let c = try Contents.of_kind(f, kind) {
-                return c
-            }
-        }
-        fail String("No matching codec found")
-    }
-
-    // The contents of the kind `kind`, as its `MAP_CODEC` reads them, where `f` has its fields.
-    fn of_kind(f: Fields, kind: String) -> Contents? ! String {
-        if kind == "text" {
-            let text = f.text_at("text") else return none
-            return some(Contents.Text(text))
-        }
-        if kind == "translatable" {
-            let key = f.text_at("translate") else return none
-            return some(Contents.Translatable(Translation { key: key, fallback: f.text_at("fallback"), args: try f.args("with") }))
-        }
-        if kind == "keybind" {
-            let name = f.text_at("keybind") else return none
-            return some(Contents.Keybind(name))
-        }
-        if kind == "score" {
-            if not f.has("score") {
-                return none
-            }
-            let score = try f.inner("score")
-            return some(Contents.Score(Score { name: try score.string("name"), objective: try score.string("objective") }))
-        }
-        if kind == "selector" {
-            let pattern = f.text_at("selector") else return none
-            return some(Contents.Selector(Selector { pattern: pattern, separator: try f.boxed("separator") }))
-        }
-        if kind == "nbt" {
-            let path = f.text_at("nbt") else return none
-            let source = try data_source(f) else return none
-            let interpret = if let ok(v) = f.flag("interpret", false) { v } else { false }
-            let plain = if let ok(v) = f.flag("plain", false) { v } else { false }
-            if interpret and plain {
-                fail String("'interpret' and 'plain' flags can't be both on")
-            }
-            let separator = if let ok(v) = f.boxed("separator") { v } else { none }
-            let text = NbtText { path: path, interpret: interpret, plain: plain, separator: separator, source: source }
-            return some(Contents.Nbt(text))
-        }
-        let info = try object_info(f) else return none
-        return some(Contents.Object(ObjectText { info: info, fallback: try f.boxed("fallback") }))
-    }
-
     // The contents' fields, as their `MAP_CODEC`s write them to JSON, in their order.
     fn write_json(self, w: mut JsonWriter, held: dyn HeldJson) {
         match self {
@@ -823,7 +1071,7 @@ impl Contents {
             Contents.Object(o) => {
                 match o.info {
                     ObjectInfo.Atlas(atlas, sprite) => {
-                        if atlas != blocks_atlas() {
+                        if not is_blocks_atlas(atlas) {
                             w.name("atlas")
                             w.string(atlas.to_string())
                         }
@@ -897,7 +1145,7 @@ impl Contents {
             Contents.Object(o) => {
                 match o.info {
                     ObjectInfo.Atlas(atlas, sprite) => {
-                        if atlas != blocks_atlas() {
+                        if not is_blocks_atlas(atlas) {
                             m.insert(String("atlas"), Tag.Str(atlas.to_string()))
                         }
                         m.insert(String("sprite"), Tag.Str(sprite.to_string()))
@@ -936,65 +1184,65 @@ impl Contents {
     }
 }
 
-fn json_contents(f: Fields, kind: String) -> Contents ! String {
+fn json_contents(members: List<Member>, kind: String) -> Contents ! String {
     var errors = List<String>()
     if kind == "text" {
-        return Contents.Text(try f.string("text"))
+        return Contents.Text(try json_req_string(members, "text"))
     }
     if kind == "translatable" {
-        let args = (match f.args("with") { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
-        let key = (match f.string("translate") { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+        let args = (match json_args(members, "with") { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+        let key = (match json_req_string(members, "translate") { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
         if not errors.is_empty() { fail errors.join("; ") }
-        return Contents.Translatable(Translation { key: key!, fallback: f.text_at("fallback"), args: args! })
+        return Contents.Translatable(Translation { key: key!, fallback: json_string_at(members, "fallback"), args: args! })
     }
     if kind == "keybind" {
-        return Contents.Keybind(try f.string("keybind"))
+        return Contents.Keybind(try json_req_string(members, "keybind"))
     }
     if kind == "score" {
-        let score = try f.inner("score")
-        let objective = (match score.string("objective") { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
-        let name = (match score_name(score) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+        let idx = member_idx(members, "score") else fail json_missing(members, "score")
+        let Json.Object(score) = members[idx].value else fail "Not a JSON object: {to_json_text(members[idx].value)}"
+        let objective = (match json_req_string(score, "objective") { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+        let name = (match score_name_json(score) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
         if not errors.is_empty() { fail errors.join("; ") }
         return Contents.Score(Score { name: name!, objective: objective! })
     }
     if kind == "selector" {
-        let separator = (match f.boxed("separator") { ok(decoded) => decoded, err(e) => { errors.push(e); none } })
-        let pattern = (match f.string("selector") { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+        let separator = (match json_boxed(members, "separator") { ok(decoded) => decoded, err(e) => { errors.push(e); none } })
+        let pattern = (match json_req_string(members, "selector") { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
         if not errors.is_empty() { fail errors.join("; ") }
         return Contents.Selector(Selector { pattern: pattern!, separator: separator })
     }
     if kind == "nbt" {
-        let source = (match json_data_source(f) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
-        let path = (match f.string("nbt") { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+        let source = (match json_data_source(members) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+        let path = (match json_req_string(members, "nbt") { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
         if not errors.is_empty() { fail errors.join("; ") }
-        let interpret = if let ok(v) = f.flag("interpret", false) { v } else { false }
-        let plain = if let ok(v) = f.flag("plain", false) { v } else { false }
+        let interpret = if let ok(v) = json_bool_at(members, "interpret") { v ?? false } else { false }
+        let plain = if let ok(v) = json_bool_at(members, "plain") { v ?? false } else { false }
         if interpret and plain {
             fail String("'interpret' and 'plain' flags can't be both on")
         }
-        let separator = if let ok(v) = f.boxed("separator") { v } else { none }
+        let separator = if let ok(v) = json_boxed(members, "separator") { v } else { none }
         return Contents.Nbt(NbtText { path: path!, source: source!, interpret: interpret, plain: plain, separator: separator })
     }
-    let fallback = (match f.boxed("fallback") { ok(decoded) => decoded, err(e) => { errors.push(e); none } })
-    let info = (match json_object_info(f) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+    let fallback = (match json_boxed(members, "fallback") { ok(decoded) => decoded, err(e) => { errors.push(e); none } })
+    let info = (match json_object_info(members) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
     if not errors.is_empty() { fail errors.join("; ") }
     return Contents.Object(ObjectText { info: info!, fallback: fallback })
 }
 
-fn json_data_source(f: Fields) -> DataSource ! String {
-    let source = try data_source(f) else fail String("No matching codec found")
+fn json_data_source(members: List<Member>) -> DataSource ! String {
+    let source = try json_data_source_opt(members) else fail String("No matching codec found")
     return source
 }
 
-fn json_object_info(f: Fields) -> ObjectInfo ! String {
-    let info = try object_info(f) else fail String("No matching codec found")
+fn json_object_info(members: List<Member>) -> ObjectInfo ! String {
+    let info = try json_object_info_opt(members) else fail String("No matching codec found")
     return info
 }
 
-fn score_name(f: Fields) -> String ! String {
-    let Fields.Json(members) = f else return try f.string("name")
-    let value = member(members, "name") else fail f.missing("name")
-    return match json_string(value) {
+fn score_name_json(members: List<Member>) -> String ! String {
+    let idx = member_idx(members, "name") else fail json_missing(members, "name")
+    return match json_string(members[idx].value) {
         ok(name) => name,
         err(e) => fail either_error(e, e),
     }
@@ -1006,7 +1254,7 @@ impl ObjectInfo {
     fn default_fallback(self) -> String {
         return match self {
             ObjectInfo.Atlas(atlas, sprite) => {
-                if atlas == blocks_atlas() {
+                if is_blocks_atlas(atlas) {
                     "[{short_name(sprite)}]"
                 } else {
                     "[{short_name(sprite)}@{short_name(atlas)}]"
@@ -1014,7 +1262,7 @@ impl ObjectInfo {
             },
             ObjectInfo.Player(profile, _) => {
                 let name = match profile {
-                    Tag.Compound(m) => string_at(m, String("name")),
+                    Tag.Compound(m) => string_at(m, "name"),
                     _ => none,
                 }
                 match name {
@@ -1024,6 +1272,10 @@ impl ObjectInfo {
             },
         }
     }
+}
+
+fn is_blocks_atlas(id: Identifier) -> bool {
+    return id.namespace == "minecraft" and id.path == "blocks"
 }
 
 // `AtlasSprite.DEFAULT_ATLAS`, the blocks' atlas.
@@ -1059,7 +1311,7 @@ impl Argument {
                 Tag.Double(v) => out.put("{v}"),
                 _ => out.put(t.to_snbt()),
             },
-            Argument.Bool(b) => out.put("{b}"),
+            Argument.Bool(b) => out.put(if b { String("true") } else { String("false") }),
         }
     }
 
@@ -1104,48 +1356,87 @@ impl Translation {
             out.read += self.key.len() + format.len()
             if out.read > most { return false }
         }
-        let pieces = self.pieces(format) else return out.put(format)
-        for p in pieces {
-            let more = match p {
-                Piece.Text(t) => out.put(t),
-                Piece.Arg(i) => self.args[i].append_string(lang, mut out),
-            }
-            if not more {
-                return false
-            }
-        }
-        return true
-    }
-
-    // The format's pieces: each `%s` the next argument, each `%n$s` the nth, and each `%%` a `%`,
-    // as vanilla's `decomposeTemplate` reads it with its pattern: a `%`, digits and a `$` if it's
-    // positional, then a letter, a `%` or the end. None where vanilla throws: another letter,
-    // a `%` the pattern doesn't match, or an argument that isn't there.
-    fn pieces(self, format: String) -> List<Piece>? {
         let n = format.len()
-        var out = List<Piece>()
+        // Fast path: no `%` in format string -> zero-alloc direct append.
+        var first_pct: usize = n
+        var scan: usize = 0
+        while scan < n {
+            if format.byte_at(scan) == 37 {
+                first_pct = scan
+                break
+            }
+            scan += 1
+        }
+        if first_pct == n {
+            return n == 0 or out.put(format)
+        }
+        if not self.valid_format(format, first_pct) {
+            return out.put(format)
+        }
         var next: usize = 0
         var i: usize = 0
+        var at = first_pct
         loop {
-            let at = match format[i..].find("%") {
-                some(a) => i + a,
-                none => {
-                    if i < n {
-                        out.push(Piece.Text(format[i..].copy()))
-                    }
-                    return some(out)
-                },
-            }
             if at > i {
-                out.push(Piece.Text(format[i..at].copy()))
+                if not out.put_slice(format, i, at) {
+                    return false
+                }
             }
             var digits = at + 1
             var position: i64 = 0
             while digits < n and is_digit(format.byte_at(digits)) {
                 position = position * 10 + i64(format.byte_at(digits) - 48)
+                digits += 1
+            }
+            var kind = at + 1
+            var positional = false
+            if digits > at + 1 and digits < n and format.byte_at(digits) == 36 {
+                kind = digits + 1
+                positional = true
+            }
+            let letter = format.byte_at(kind)
+            if letter == 37 and kind == at + 1 {
+                if not out.put_slice(format, at, at + 1) {
+                    return false
+                }
+            } else {
+                var index = next
+                if positional {
+                    index = usize.wrap(position - 1)
+                } else {
+                    next += 1
+                }
+                if not self.args[index].append_string(lang, mut out) {
+                    return false
+                }
+            }
+            i = kind + 1
+            var nxt = i
+            while nxt < n and format.byte_at(nxt) != 37 {
+                nxt += 1
+            }
+            if nxt == n {
+                if i < n {
+                    return out.put_slice(format, i, n)
+                }
+                return true
+            }
+            at = nxt
+        }
+    }
+
+    // Zero-alloc validation pass matching vanilla's `decomposeTemplate` before streaming slices.
+    fn valid_format(self, format: String, first_pct: usize) -> bool {
+        let n = format.len()
+        var next: usize = 0
+        var at = first_pct
+        loop {
+            var digits = at + 1
+            var position: i64 = 0
+            while digits < n and is_digit(format.byte_at(digits)) {
+                position = position * 10 + i64(format.byte_at(digits) - 48)
                 if position > 2147483647 {
-                    // Integer.parseInt fails.
-                    return none
+                    return false
                 }
                 digits += 1
             }
@@ -1156,32 +1447,35 @@ impl Translation {
                 positional = true
             }
             if kind == n {
-                // The pattern takes a `%` at the end as a format with no letter.
-                return none
+                return false
             }
             let letter = format.byte_at(kind)
             if letter == 37 and kind == at + 1 {
-                out.push(Piece.Text(String("%")))
-                i = kind + 1
-                continue
-            }
-            if letter != 115 {
-                return none
-            }
-            var index = next
-            if positional {
-                if position == 0 {
-                    return none
-                }
-                index = usize.wrap(position - 1)
+                // `%%`
+            } else if letter != 115 {
+                return false
             } else {
-                next += 1
+                var index = next
+                if positional {
+                    if position == 0 {
+                        return false
+                    }
+                    index = usize.wrap(position - 1)
+                } else {
+                    next += 1
+                }
+                if index >= self.args.len() {
+                    return false
+                }
             }
-            if index >= self.args.len() {
-                return none
+            var nxt = kind + 1
+            while nxt < n and format.byte_at(nxt) != 37 {
+                nxt += 1
             }
-            out.push(Piece.Arg(index))
-            i = kind + 1
+            if nxt == n {
+                return true
+            }
+            at = nxt
         }
     }
 }
@@ -1196,9 +1490,16 @@ impl Style {
 
     // Its fields after a component's others, in `Style.Serializer.MAP_CODEC`'s order.
     fn write_json(self, w: mut JsonWriter, held: dyn HeldJson) {
+        if self.is_empty() {
+            return
+        }
         if let c = self.color {
             w.name("color")
-            w.string(c.to_string())
+            if let n = c.name {
+                w.string(n)
+            } else {
+                w.string(c.to_string())
+            }
         }
         if let s = self.shadow_color {
             w.name("shadow_color")
@@ -1229,6 +1530,9 @@ impl Style {
 
     /// Its fields as `Style.Serializer.MAP_CODEC` writes them with `NbtOps`, into `m`.
     pub fn write_nbt(self, m: mut JavaHashMap<String, Tag>) {
+        if self.is_empty() {
+            return
+        }
         if let c = self.color {
             m.insert(String("color"), Tag.Str(c.to_string()))
         }
@@ -1265,42 +1569,34 @@ impl Style {
         return try Style.read_nbt(m, true)
     }
 
-    // The style of a component's fields.
-    fn from_fields(f: Fields) -> Style ! String {
-        return match f {
-            Fields.Nbt(m, raw) => try Style.read_nbt(m, raw),
-            Fields.Json(members) => try Style.from_json(members),
-        }
-    }
-
     // The style a compound holds, as `from_nbt` or `Component.from_raw` reads it.
     fn read_nbt(m: JavaHashMap<String, Tag>, raw: bool) -> Style ! String {
         var s = Style()
-        if m.contains("color") {
-            let text = try nbt_string(m["color"], "color")
+        if let v = m.find("color") {
+            let text = try nbt_string(v, "color")
             s.color = some(try TextColor.parse(text))
         }
-        if m.contains("shadow_color") {
-            s.shadow_color = some(try nbt_color(m["shadow_color"]))
+        if let v = m.find("shadow_color") {
+            s.shadow_color = some(try nbt_color(v))
         }
         s.bold = try nbt_bool_at(m, "bold")
         s.italic = try nbt_bool_at(m, "italic")
         s.underlined = try nbt_bool_at(m, "underlined")
         s.strikethrough = try nbt_bool_at(m, "strikethrough")
         s.obfuscated = try nbt_bool_at(m, "obfuscated")
-        if m.contains("click_event") {
-            let fields = try nbt_compound(m["click_event"], "click_event")
-            s.click_event = some(try ClickEvent.from_fields(Fields.Nbt(fields, raw)))
+        if let v = m.find("click_event") {
+            let Tag.Compound(fields) = v else fail String("Not a map: click_event")
+            s.click_event = some(try ClickEvent.from_nbt_map(fields))
         }
-        if m.contains("hover_event") {
-            let fields = try nbt_compound(m["hover_event"], "hover_event")
-            s.hover_event = some(try HoverEvent.from_fields(Fields.Nbt(fields, raw)))
+        if let v = m.find("hover_event") {
+            let Tag.Compound(fields) = v else fail String("Not a map: hover_event")
+            s.hover_event = some(try HoverEvent.from_nbt_map(fields, raw))
         }
-        if m.contains("insertion") {
-            s.insertion = some(try nbt_string(m["insertion"], "insertion"))
+        if let v = m.find("insertion") {
+            s.insertion = some(try nbt_string(v, "insertion"))
         }
-        if m.contains("font") {
-            s.font = some(try Identifier.parse(try nbt_string(m["font"], "font")))
+        if let v = m.find("font") {
+            s.font = some(try Identifier.parse(try nbt_string(v, "font")))
         }
         return s
     }
@@ -1309,7 +1605,12 @@ impl Style {
     /// The style of an object with these members, as `Style.Serializer.MAP_CODEC` reads it.
     pub fn from_json(members: List<Member>) -> Style ! String {
         var errors = List<String>()
-        let style = read_json_style(members, mut errors)
+        let mask = scan_member_mask(members)
+        let style = if (mask & MASK_STYLE) != 0u32 {
+            read_json_style_masked(members, mask, mut errors)
+        } else {
+            Style()
+        }
         if not errors.is_empty() {
             fail errors.join("; ")
         }
@@ -1317,30 +1618,52 @@ impl Style {
     }
 }
 
-fn read_json_style(members: List<Member>, errors: mut List<String>) -> Style {
+fn read_json_style_masked(members: List<Member>, mask: u32, errors: mut List<String>) -> Style {
     var s = Style()
-    if let v = member(members, "font") {
-        s.font = (match json_identifier(v) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+    if (mask & BIT_FONT) != 0u32 {
+        if let idx = member_idx(members, "font") {
+            s.font = (match json_identifier(members[idx].value) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+        }
     }
-    if let v = member(members, "insertion") {
-        s.insertion = (match json_string(v) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+    if (mask & BIT_INSERTION) != 0u32 {
+        if let idx = member_idx(members, "insertion") {
+            s.insertion = (match json_string(members[idx].value) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+        }
     }
-    if let v = member(members, "hover_event") {
-        s.hover_event = (match json_hover_event(v) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+    if (mask & BIT_HOVER) != 0u32 {
+        if let idx = member_idx(members, "hover_event") {
+            s.hover_event = (match json_hover_event(members[idx].value) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+        }
     }
-    if let v = member(members, "click_event") {
-        s.click_event = (match json_click_event(v) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+    if (mask & BIT_CLICK) != 0u32 {
+        if let idx = member_idx(members, "click_event") {
+            s.click_event = (match json_click_event(members[idx].value) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+        }
     }
-    s.obfuscated = (match json_bool_at(members, "obfuscated") { ok(decoded) => decoded, err(e) => { errors.push(e); none } })
-    s.strikethrough = (match json_bool_at(members, "strikethrough") { ok(decoded) => decoded, err(e) => { errors.push(e); none } })
-    s.underlined = (match json_bool_at(members, "underlined") { ok(decoded) => decoded, err(e) => { errors.push(e); none } })
-    s.italic = (match json_bool_at(members, "italic") { ok(decoded) => decoded, err(e) => { errors.push(e); none } })
-    s.bold = (match json_bool_at(members, "bold") { ok(decoded) => decoded, err(e) => { errors.push(e); none } })
-    if let v = member(members, "shadow_color") {
-        s.shadow_color = (match json_color(v) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+    if (mask & BIT_OBFUSCATED) != 0u32 {
+        s.obfuscated = (match json_bool_at(members, "obfuscated") { ok(decoded) => decoded, err(e) => { errors.push(e); none } })
     }
-    if let v = member(members, "color") {
-        s.color = (match json_text_color(v) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+    if (mask & BIT_STRIKETHROUGH) != 0u32 {
+        s.strikethrough = (match json_bool_at(members, "strikethrough") { ok(decoded) => decoded, err(e) => { errors.push(e); none } })
+    }
+    if (mask & BIT_UNDERLINED) != 0u32 {
+        s.underlined = (match json_bool_at(members, "underlined") { ok(decoded) => decoded, err(e) => { errors.push(e); none } })
+    }
+    if (mask & BIT_ITALIC) != 0u32 {
+        s.italic = (match json_bool_at(members, "italic") { ok(decoded) => decoded, err(e) => { errors.push(e); none } })
+    }
+    if (mask & BIT_BOLD) != 0u32 {
+        s.bold = (match json_bool_at(members, "bold") { ok(decoded) => decoded, err(e) => { errors.push(e); none } })
+    }
+    if (mask & BIT_SHADOW) != 0u32 {
+        if let idx = member_idx(members, "shadow_color") {
+            s.shadow_color = (match json_color(members[idx].value) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+        }
+    }
+    if (mask & BIT_COLOR) != 0u32 {
+        if let idx = member_idx(members, "color") {
+            s.color = (match json_text_color(members[idx].value) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } })
+        }
     }
     return s
 }
@@ -1354,24 +1677,37 @@ fn json_text_color(v: Json) -> TextColor ! String {
 }
 
 fn json_hover_event(v: Json) -> HoverEvent ! String {
-    return try HoverEvent.from_fields(Fields.Json(try json_object(v)))
+    let Json.Object(members) = v else fail "Not a JSON object: {to_json_text(v)}"
+    return try HoverEvent.from_json_members(members)
 }
 
 fn json_click_event(v: Json) -> ClickEvent ! String {
-    return try ClickEvent.from_fields(Fields.Json(try json_object(v)))
+    let Json.Object(members) = v else fail "Not a JSON object: {to_json_text(v)}"
+    return try ClickEvent.from_json_members(members)
 }
 
 impl TextColor {
     /// One of the 16 named colors, such as `yellow`, or `none` for another name.
     pub fn named(name: String) -> TextColor? {
-        let names = color_names()
-        let values = color_values()
-        for i in 0..names.len() {
-            if names[i] == name {
-                return some(TextColor { rgb: values[i], name: some(names[i].copy()) })
-            }
+        return match name {
+            "black" => some(TextColor { rgb: 0, name: some(String("black")) }),
+            "dark_blue" => some(TextColor { rgb: 170, name: some(String("dark_blue")) }),
+            "dark_green" => some(TextColor { rgb: 43520, name: some(String("dark_green")) }),
+            "dark_aqua" => some(TextColor { rgb: 43690, name: some(String("dark_aqua")) }),
+            "dark_red" => some(TextColor { rgb: 11141120, name: some(String("dark_red")) }),
+            "dark_purple" => some(TextColor { rgb: 11141290, name: some(String("dark_purple")) }),
+            "gold" => some(TextColor { rgb: 16755200, name: some(String("gold")) }),
+            "gray" => some(TextColor { rgb: 11184810, name: some(String("gray")) }),
+            "dark_gray" => some(TextColor { rgb: 5592405, name: some(String("dark_gray")) }),
+            "blue" => some(TextColor { rgb: 5592575, name: some(String("blue")) }),
+            "green" => some(TextColor { rgb: 5635925, name: some(String("green")) }),
+            "aqua" => some(TextColor { rgb: 5636095, name: some(String("aqua")) }),
+            "red" => some(TextColor { rgb: 16733525, name: some(String("red")) }),
+            "light_purple" => some(TextColor { rgb: 16733695, name: some(String("light_purple")) }),
+            "yellow" => some(TextColor { rgb: 16777045, name: some(String("yellow")) }),
+            "white" => some(TextColor { rgb: 16777215, name: some(String("white")) }),
+            _ => none,
         }
-        return none
     }
 
     /// The color of `rgb`'s low 24 bits, vanilla's `fromRgb`.
@@ -1386,7 +1722,9 @@ impl TextColor {
             return n.copy()
         }
         let digits: [rune; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F']
-        var out = String("#")
+        var out = String()
+        out.reserve(7)
+        out.push('#')
         var shift: i32 = 20
         while shift >= 0 {
             out.push(digits[usize.wrap((self.rgb >> shift) & 15)])
@@ -1417,235 +1755,103 @@ impl TextColor {
     }
 }
 
-// A component's fields, or its style's event's, from NBT or JSON, which are read the same way.
-// NBT that's raw is what `registry.codecs`' text codec reads, as `Component.from_raw` reads it.
-enum Fields {
-    Nbt(JavaHashMap<String, Tag>, bool)
-    Json(List<Member>)
+fn nbt_req_string(m: JavaHashMap<String, Tag>, key: str) -> String ! String {
+    let v = m.find(key) else fail "No key {key} in MapLike"
+    return try nbt_string(v, key)
 }
 
-impl Fields {
-    fn missing(self, key: String) -> String {
-        if let Fields.Json(members) = self {
-            return "No key {key} in MapLike[{to_json_text(Json.Object(members.copy()))}]"
-        }
-        return "No key {key} in MapLike"
-    }
+fn nbt_req_int(m: JavaHashMap<String, Tag>, key: str) -> i32 ! String {
+    let v = m.find(key) else fail "No key {key} in MapLike"
+    let n = nbt_number(v) else fail "Not a number: {v.to_snbt()}"
+    return i32.wrap(n)
+}
 
-    // Whether there's a value at `key`.
-    fn has(self, key: String) -> bool {
-        return match self {
-            Fields.Nbt(m, _) => m.contains(key),
-            Fields.Json(members) => match get(members, key) {
-                some(Json.Null) => false,
-                some(_) => true,
-                none => false,
-            },
-        }
-    }
+fn nbt_boxed(m: JavaHashMap<String, Tag>, raw: bool, key: str) -> Box<Component>? ! String {
+    let v = m.find(key) else return none
+    return some(Box(try read_nbt(v, raw)))
+}
 
-    // The string at `key`, if there's one.
-    fn text_at(self, key: String) -> String? {
-        return match self {
-            Fields.Nbt(m, _) => string_at(m, key),
-            Fields.Json(members) => json_string_at(members, key),
-        }
+fn nbt_args(m: JavaHashMap<String, Tag>, raw: bool, key: str) -> List<Argument> ! String {
+    let v = m.find(key) else return List<Argument>()
+    let Tag.List(items) = v else fail "Not a list: {key}"
+    var out = List<Argument>()
+    out.reserve(items.len())
+    for item in items {
+        out.push(try argument(item, raw))
     }
+    return out
+}
 
-    // The fields of the compound or object at `key`, which must be there.
-    fn inner(self, key: String) -> Fields ! String {
-        match self {
-            Fields.Nbt(m, raw) => {
-                if not m.contains(key) {
-                    fail "No key {key} in MapLike"
-                }
-                return Fields.Nbt(try nbt_compound(m[key], key), raw)
-            },
-            Fields.Json(members) => {
-                let v = member(members, key) else fail self.missing(key)
-                return Fields.Json(try json_object(v))
-            },
-        }
-    }
-
-    // The flag at `key`, or `default` where there's none.
-    fn flag(self, key: String, default: bool) -> bool ! String {
-        let given = match self {
-            Fields.Nbt(m, _) => try nbt_bool_at(m, key),
-            Fields.Json(members) => try json_bool_at(members, key),
-        }
-        return given ?? default
-    }
-
-    // The component at `key`, boxed, if it's there.
-    fn boxed(self, key: String) -> Box<Component>? ! String {
-        let c = try self.component(key) else return none
-        return some(Box(c))
-    }
-
-    // The list of components at `key`, which is empty if there's none.
-    fn components(self, key: String) -> List<Component> ! String {
-        var out = List<Component>()
-        match self {
-            Fields.Nbt(m, raw) => {
-                for item in try list_at(m, key) {
-                    out.push(try read_nbt(item, raw))
-                }
-            },
-            Fields.Json(members) => {
-                for item in try json_list_at(members, key) {
-                    out.push(try Component.from_json(item))
-                }
-            },
-        }
-        return out
-    }
-
-    // A translation's arguments at `key`, which are none if there are none.
-    fn args(self, key: String) -> List<Argument> ! String {
-        var out = List<Argument>()
-        match self {
-            Fields.Nbt(m, raw) => {
-                for item in try list_at(m, key) {
-                    out.push(try argument(item, raw))
-                }
-            },
-            Fields.Json(members) => {
-                var errors = List<String>()
-                let items = try json_list_at(members, key)
-                var i = items.len()
-                while i > 0 {
-                    i -= 1
-                    if let arg = (match json_argument(items[i]) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } }) {
-                        out.insert(0, arg)
-                    }
-                }
-                if not errors.is_empty() { fail errors.join("; ") }
-            },
-        }
-        return out
-    }
-
-    // The string at `key`, which must be there.
-    fn string(self, key: String) -> String ! String {
-        match self {
-            Fields.Nbt(m, _) => {
-                if not m.contains(key) {
-                    fail "No key {key} in MapLike"
-                }
-                return try nbt_string(m[key], key)
-            },
-            Fields.Json(members) => {
-                let v = member(members, key) else fail self.missing(key)
-                return try json_string(v)
-            },
-        }
-    }
-
-    // The integer at `key`, which must be there.
-    fn int(self, key: String) -> i32 ! String {
-        match self {
-            Fields.Nbt(m, _) => {
-                if not m.contains(key) {
-                    fail "No key {key} in MapLike"
-                }
-                let v = nbt_number(m[key]) else {
-                    fail "Not a number: {m[key].to_snbt()}"
-                }
-                return i32.wrap(v)
-            },
-            Fields.Json(members) => {
-                let v = member(members, key) else {
-                    fail self.missing(key)
-                }
-                let n = json_number(v) else {
-                    fail "Not a number: {to_json_text(v)}"
-                }
-                return i32.wrap(n)
-            },
-        }
-    }
-
-    // The component at `key`, if it's there.
-    fn component(self, key: String) -> Component? ! String {
-        match self {
-            Fields.Nbt(m, raw) => {
-                if not m.contains(key) {
-                    return none
-                }
-                return some(try read_nbt(m[key], raw))
-            },
-            Fields.Json(members) => {
-                let v = member(members, key) else return none
-                return some(try Component.from_json(v))
-            },
-        }
-    }
-
-    // The UUID at `key`, which must be there, as `UUIDUtil.LENIENT_CODEC` reads it: four ints,
-    // or the UUID's text.
-    fn uuid(self, key: String) -> Uuid ! String {
-        var ints = List<i32>()
-        var text: String? = none
-        match self {
-            Fields.Nbt(m, _) => {
-                if not m.contains(key) {
-                    fail "No key {key} in MapLike"
-                }
-                match m[key] {
-                    Tag.IntArray(v) => ints = v.copy(),
-                    Tag.List(items) => {
-                        for t in items {
-                            let n = nbt_number(t) else {
-                                fail "Not a number: {t.to_snbt()}"
-                            }
-                            ints.push(i32.wrap(n))
-                        }
-                    },
-                    Tag.Str(s) => text = some(s.copy()),
-                    _ => {},
-                }
-            },
-            Fields.Json(members) => {
-                let v = member(members, key) else fail self.missing(key)
-                return try json_uuid(v)
-            },
-        }
-        if let t = text {
-            let id = Uuid.parse(t) else {
-                fail "Invalid UUID {t}"
+fn nbt_uuid(m: JavaHashMap<String, Tag>, key: str) -> Uuid ! String {
+    let v = m.find(key) else fail "No key {key} in MapLike"
+    match v {
+        Tag.IntArray(ints) => {
+            if ints.len() != 4 {
+                fail String("Input is not a list of 4 ints")
             }
+            let most = (i64(ints[0]) << 32) | (i64(ints[1]) & 0xFFFFFFFF)
+            let least = (i64(ints[2]) << 32) | (i64(ints[3]) & 0xFFFFFFFF)
+            return Uuid.new(most, least)
+        },
+        Tag.List(items) => {
+            var ints = List<i32>()
+            ints.reserve(items.len())
+            for t in items {
+                let n = nbt_number(t) else fail "Not a number: {t.to_snbt()}"
+                ints.push(i32.wrap(n))
+            }
+            if ints.len() != 4 {
+                fail String("Input is not a list of 4 ints")
+            }
+            let most = (i64(ints[0]) << 32) | (i64(ints[1]) & 0xFFFFFFFF)
+            let least = (i64(ints[2]) << 32) | (i64(ints[3]) & 0xFFFFFFFF)
+            return Uuid.new(most, least)
+        },
+        Tag.Str(s) => {
+            let id = Uuid.parse(s) else fail "Invalid UUID {s}"
             return id
-        }
-        if ints.len() != 4 {
-            fail "Input is not a list of 4 ints"
-        }
-        let most = (i64(ints[0]) << 32) | (i64(ints[1]) & 0xFFFFFFFF)
-        let least = (i64(ints[2]) << 32) | (i64(ints[3]) & 0xFFFFFFFF)
-        return Uuid.new(most, least)
+        },
+        _ => fail String("Input is not a list of 4 ints"),
     }
+}
 
-    // The NBT at `key`, if it's there: a JSON value is converted as `NbtOps` would make it.
-    fn tag(self, key: String) -> Tag? ! String {
-        match self {
-            Fields.Nbt(m, _) => {
-                if not m.contains(key) {
-                    return none
-                }
-                return some(m[key].copy())
-            },
-            Fields.Json(members) => {
-                let v = member(members, key) else return none
-                return some(Tag.from_json(v))
-            },
+fn json_req_string(members: List<Member>, key: str) -> String ! String {
+    let idx = member_idx(members, key) else fail json_missing(members, key)
+    return try json_string(members[idx].value)
+}
+
+fn json_req_int(members: List<Member>, key: str) -> i32 ! String {
+    let idx = member_idx(members, key) else fail json_missing(members, key)
+    let n = json_number(members[idx].value) else fail "Not a number: {to_json_text(members[idx].value)}"
+    return i32.wrap(n)
+}
+
+fn json_boxed(members: List<Member>, key: str) -> Box<Component>? ! String {
+    let idx = member_idx(members, key) else return none
+    return some(Box(try Component.from_json(members[idx].value)))
+}
+
+fn json_args(members: List<Member>, key: str) -> List<Argument> ! String {
+    let idx = member_idx(members, key) else return List<Argument>()
+    let Json.Array(items) = members[idx].value else fail "Not a json array: {to_json_text(members[idx].value)}"
+    var out = List<Argument>()
+    out.reserve(items.len())
+    var errors = List<String>()
+    var i = items.len()
+    while i > 0 {
+        i -= 1
+        if let arg = (match json_argument(items[i]) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } }) {
+            out.push(arg)
         }
     }
+    if not errors.is_empty() { fail errors.join("; ") }
+    out.reverse()
+    return out
 }
 
 impl ClickEvent {
-    // The action's name, as its codec writes it.
-    fn action(self) -> String {
-        return String(match self {
+    fn action_str(self) -> str {
+        return match self {
             ClickEvent.OpenUrl(_) => "open_url",
             ClickEvent.RunCommand(_) => "run_command",
             ClickEvent.SuggestCommand(_) => "suggest_command",
@@ -1653,7 +1859,7 @@ impl ClickEvent {
             ClickEvent.ChangePage(_) => "change_page",
             ClickEvent.CopyToClipboard(_) => "copy_to_clipboard",
             ClickEvent.Custom(_, _) => "custom",
-        })
+        }
     }
 
     // The event's JSON: its fields, then `action`, as the dispatch codec writes them.
@@ -1694,13 +1900,13 @@ impl ClickEvent {
             },
         }
         w.name("action")
-        w.string(self.action())
+        w.string(self.action_str())
         w.end_object()
     }
 
     fn to_nbt(self) -> Tag {
         var m = JavaHashMap<String, Tag>()
-        m.insert(String("action"), Tag.Str(self.action()))
+        m.insert(String("action"), Tag.Str(String(self.action_str())))
         match self {
             ClickEvent.OpenUrl(url) => m.insert(String("url"), Tag.Str(url.copy())),
             ClickEvent.RunCommand(c) => m.insert(String("command"), Tag.Str(c.copy())),
@@ -1718,12 +1924,10 @@ impl ClickEvent {
         return Tag.Compound(m)
     }
 
-    // The event of its action, with the fields that action's codec reads and checks.
-    fn from_fields(f: Fields) -> ClickEvent ! String {
-        let action = try f.string("action")
+    fn from_nbt_map(m: JavaHashMap<String, Tag>) -> ClickEvent ! String {
+        let action = try nbt_req_string(m, "action")
         if action == "open_url" {
-            let url = try f.string("url")
-            // `ExtraCodecs.UNTRUSTED_URI` says only the exception's message.
+            let url = try nbt_req_string(m, "url")
             match Uri.untrusted(url) {
                 ok(_) => {},
                 err(e) => fail exception_message(e),
@@ -1731,45 +1935,85 @@ impl ClickEvent {
             return ClickEvent.OpenUrl(url)
         }
         if action == "run_command" {
-            return ClickEvent.RunCommand(try chat_string(try f.string("command")))
+            return ClickEvent.RunCommand(try chat_string(try nbt_req_string(m, "command")))
         }
         if action == "suggest_command" {
-            return ClickEvent.SuggestCommand(try chat_string(try f.string("command")))
+            return ClickEvent.SuggestCommand(try chat_string(try nbt_req_string(m, "command")))
         }
         if action == "change_page" {
-            let page = try f.int("page")
+            let page = try nbt_req_int(m, "page")
             if page < 1 {
                 fail "Value must be positive: {page}"
             }
             return ClickEvent.ChangePage(page)
         }
         if action == "copy_to_clipboard" {
-            return ClickEvent.CopyToClipboard(try f.string("value"))
+            return ClickEvent.CopyToClipboard(try nbt_req_string(m, "value"))
         }
         if action == "custom" {
-            let id = try Identifier.parse(try f.string("id"))
-            return ClickEvent.Custom(id, try f.tag("payload"))
+            let id = try Identifier.parse(try nbt_req_string(m, "id"))
+            let payload = if let v = m.find("payload") { some(v.copy()) } else { none }
+            return ClickEvent.Custom(id, payload)
         }
         if action == "open_file" {
             fail "Click event type not allowed: OPEN_FILE"
         }
         if action == "show_dialog" {
-            let dialog = try f.tag("dialog") else {
-                fail f.missing("dialog")
+            let dialog = m.find("dialog") else fail String("No key dialog in MapLike")
+            return ClickEvent.ShowDialog(dialog.copy())
+        }
+        fail "Unknown element name: {action}"
+    }
+
+    fn from_json_members(members: List<Member>) -> ClickEvent ! String {
+        let action = try json_req_string(members, "action")
+        if action == "open_url" {
+            let url = try json_req_string(members, "url")
+            match Uri.untrusted(url) {
+                ok(_) => {},
+                err(e) => fail exception_message(e),
             }
-            return ClickEvent.ShowDialog(dialog)
+            return ClickEvent.OpenUrl(url)
+        }
+        if action == "run_command" {
+            return ClickEvent.RunCommand(try chat_string(try json_req_string(members, "command")))
+        }
+        if action == "suggest_command" {
+            return ClickEvent.SuggestCommand(try chat_string(try json_req_string(members, "command")))
+        }
+        if action == "change_page" {
+            let page = try json_req_int(members, "page")
+            if page < 1 {
+                fail "Value must be positive: {page}"
+            }
+            return ClickEvent.ChangePage(page)
+        }
+        if action == "copy_to_clipboard" {
+            return ClickEvent.CopyToClipboard(try json_req_string(members, "value"))
+        }
+        if action == "custom" {
+            let id = try Identifier.parse(try json_req_string(members, "id"))
+            let payload = if let idx = member_idx(members, "payload") { some(Tag.from_json(members[idx].value)) } else { none }
+            return ClickEvent.Custom(id, payload)
+        }
+        if action == "open_file" {
+            fail "Click event type not allowed: OPEN_FILE"
+        }
+        if action == "show_dialog" {
+            let idx = member_idx(members, "dialog") else fail json_missing(members, "dialog")
+            return ClickEvent.ShowDialog(Tag.from_json(members[idx].value))
         }
         fail "Unknown element name: {action}"
     }
 }
 
 impl HoverEvent {
-    fn action(self) -> String {
-        return String(match self {
+    fn action_str(self) -> str {
+        return match self {
             HoverEvent.ShowText(_) => "show_text",
             HoverEvent.ShowItem(_) => "show_item",
             HoverEvent.ShowEntity(_) => "show_entity",
-        })
+        }
     }
 
     fn write_json(self, w: mut JsonWriter, held: dyn HeldJson) {
@@ -1782,16 +2026,17 @@ impl HoverEvent {
             HoverEvent.ShowItem(item) => {
                 match item {
                     Tag.Compound(m) => {
-                        for key in ["id", "count", "components"] {
-                            let k = String(key)
-                            if m.contains(k) {
-                                w.name(k)
-                                if key == "components" {
-                                    held.write_held(mut w, m[k], true)
-                                } else {
-                                    write_tag_json(mut w, m[k])
-                                }
-                            }
+                        if let v = m.find("id") {
+                            w.name("id")
+                            write_tag_json(mut w, v)
+                        }
+                        if let v = m.find("count") {
+                            w.name("count")
+                            write_tag_json(mut w, v)
+                        }
+                        if let v = m.find("components") {
+                            w.name("components")
+                            held.write_held(mut w, v, true)
                         }
                     },
                     _ => {},
@@ -1813,13 +2058,13 @@ impl HoverEvent {
             },
         }
         w.name("action")
-        w.string(self.action())
+        w.string(self.action_str())
         w.end_object()
     }
 
     fn to_nbt(self) -> Tag {
         var m = JavaHashMap<String, Tag>()
-        m.insert(String("action"), Tag.Str(self.action()))
+        m.insert(String("action"), Tag.Str(String(self.action_str())))
         match self {
             HoverEvent.ShowText(text) => m.insert(String("value"), text.value.to_nbt()),
             HoverEvent.ShowItem(item) => {
@@ -1843,35 +2088,59 @@ impl HoverEvent {
         return Tag.Compound(m)
     }
 
-    fn from_fields(f: Fields) -> HoverEvent ! String {
-        let action = try f.string("action")
+    fn from_nbt_map(m: JavaHashMap<String, Tag>, raw: bool) -> HoverEvent ! String {
+        let action = try nbt_req_string(m, "action")
         if action == "show_text" {
-            let text = try f.component("value") else {
-                fail f.missing("value")
-            }
-            return HoverEvent.ShowText(Box(text))
+            let v = m.find("value") else fail String("No key value in MapLike")
+            return HoverEvent.ShowText(Box(try read_nbt(v, raw)))
         }
         if action == "show_entity" {
-            let kind = try Identifier.parse(try f.string("id"))
+            let kind = try Identifier.parse(try nbt_req_string(m, "id"))
             if not is_entity_type(kind) {
                 fail "Unknown registry key in ResourceKey[minecraft:root / minecraft:entity_type]: {kind.to_string()}"
             }
-            let uuid = try f.uuid("uuid")
-            var name: Box<Component>? = none
-            if let n = try f.component("name") {
-                name = some(Box(n))
-            }
+            let uuid = try nbt_uuid(m, "uuid")
+            let name = try nbt_boxed(m, raw, "name")
             return HoverEvent.ShowEntity(EntityTooltip { kind: kind, uuid: uuid, name: name })
         }
         if action == "show_item" {
-            // As `ItemStackTemplate.MAP_CODEC` has read it, which `registry.codecs` checks.
             var item = JavaHashMap<String, Tag>()
-            item.insert(String("id"), Tag.Str(try f.string("id")))
-            for key in ["count", "components"] {
-                let k = String(key)
-                if let t = try f.tag(k) {
-                    item.insert(k.copy(), t)
-                }
+            item.insert(String("id"), Tag.Str(try nbt_req_string(m, "id")))
+            if let v = m.find("count") {
+                item.insert(String("count"), v.copy())
+            }
+            if let v = m.find("components") {
+                item.insert(String("components"), v.copy())
+            }
+            return HoverEvent.ShowItem(Tag.Compound(item))
+        }
+        fail "Unknown element name: {action}"
+    }
+
+    fn from_json_members(members: List<Member>) -> HoverEvent ! String {
+        let action = try json_req_string(members, "action")
+        if action == "show_text" {
+            let idx = member_idx(members, "value") else fail json_missing(members, "value")
+            return HoverEvent.ShowText(Box(try Component.from_json(members[idx].value)))
+        }
+        if action == "show_entity" {
+            let kind = try Identifier.parse(try json_req_string(members, "id"))
+            if not is_entity_type(kind) {
+                fail "Unknown registry key in ResourceKey[minecraft:root / minecraft:entity_type]: {kind.to_string()}"
+            }
+            let uidx = member_idx(members, "uuid") else fail json_missing(members, "uuid")
+            let uuid = try json_uuid(members[uidx].value)
+            let name = try json_boxed(members, "name")
+            return HoverEvent.ShowEntity(EntityTooltip { kind: kind, uuid: uuid, name: name })
+        }
+        if action == "show_item" {
+            var item = JavaHashMap<String, Tag>()
+            item.insert(String("id"), Tag.Str(try json_req_string(members, "id")))
+            if let idx = member_idx(members, "count") {
+                item.insert(String("count"), Tag.from_json(members[idx].value))
+            }
+            if let idx = member_idx(members, "components") {
+                item.insert(String("components"), Tag.from_json(members[idx].value))
             }
             return HoverEvent.ShowItem(Tag.Compound(item))
         }
@@ -1883,6 +2152,9 @@ impl HoverEvent {
 fn is_entity_type(kind: Identifier) -> bool {
     if kind.namespace != "minecraft" {
         return false
+    }
+    if kind.path == "player" {
+        return true
     }
     let names = builtin_names()
     for i in 0..names.len() {
@@ -1896,34 +2168,31 @@ fn is_entity_type(kind: Identifier) -> bool {
 /// `text` if it has only what chat allows, as `ExtraCodecs.CHAT_STRING` checks it: no `§`, no
 /// control character and no DEL.
 pub fn chat_string(text: own String) -> String ! String {
-    for c in text.chars() {
-        let u = u32(c)
-        if u == 167 or u < 32 or u == 127 {
-            fail "Disallowed chat character: '{c}'"
+    let n = text.len()
+    var i: usize = 0
+    while i < n {
+        let b = text.byte_at(i)
+        if b < 32 or b == 127 {
+            fail "Disallowed chat character: '{rune(b)}'"
         }
+        if b == 0xC2 and i + 1 < n and text.byte_at(i + 1) == 0xA7 {
+            fail "Disallowed chat character: '§'"
+        }
+        i += 1
     }
     return text
 }
 
-// The 16 named colors, in `TextColor`'s order, and their RGB.
-fn color_names() -> List<String> {
-    return ["black", "dark_blue", "dark_green", "dark_aqua", "dark_red", "dark_purple", "gold", "gray", "dark_gray", "blue", "green", "aqua", "red", "light_purple", "yellow", "white"]
-}
-
-fn color_values() -> List<i32> {
-    return [0, 170, 43520, 43690, 11141120, 11141290, 16755200, 11184810, 5592405, 5592575, 5635925, 5636095, 16733525, 16733695, 16777045, 16777215]
-}
-
-fn json_flag(w: mut JsonWriter, key: String, v: bool?) {
+fn json_flag(w: mut JsonWriter, key: str, v: bool?) {
     if let b = v {
         w.name(key)
         w.bool(b)
     }
 }
 
-fn nbt_flag(m: mut JavaHashMap<String, Tag>, key: String, v: bool?) {
+fn nbt_flag(m: mut JavaHashMap<String, Tag>, key: str, v: bool?) {
     if let b = v {
-        m.insert(key.copy(), Tag.Byte(if b { 1 } else { 0 }))
+        m.insert(String(key), Tag.Byte(if b { 1 } else { 0 }))
     }
 }
 
@@ -1979,43 +2248,19 @@ fn write_tag_json(w: mut JsonWriter, tag: Tag) {
 }
 
 // The string under `key`, or `none` if there's none.
-fn string_at(m: JavaHashMap<String, Tag>, key: String) -> String? {
-    if not m.contains(key) {
-        return none
-    }
-    return match m[key] {
+fn string_at(m: JavaHashMap<String, Tag>, key: str) -> String? {
+    let v = m.find(key) else return none
+    return match v {
         Tag.Str(s) => some(s.copy()),
         _ => none,
     }
 }
 
-// The list under `key`, which is empty if there's none.
-fn list_at(m: JavaHashMap<String, Tag>, key: String) -> List<Tag> ! String {
-    if not m.contains(key) {
-        return []
-    }
-    return match m[key] {
-        Tag.List(items) => items.copy(),
-        _ => {
-            fail "Not a list: {key}"
-        },
-    }
-}
-
-fn nbt_string(tag: Tag, key: String) -> String ! String {
+fn nbt_string(tag: Tag, key: str) -> String ! String {
     return match tag {
         Tag.Str(s) => s.copy(),
         _ => {
             fail "Not a string: {key}"
-        },
-    }
-}
-
-fn nbt_compound(tag: Tag, key: String) -> JavaHashMap<String, Tag> ! String {
-    return match tag {
-        Tag.Compound(m) => m.copy(),
-        _ => {
-            fail "Not a map: {key}"
         },
     }
 }
@@ -2036,11 +2281,9 @@ fn nbt_number(tag: Tag) -> i64? {
 // The flag under `key`, which any number gives, as `NbtOps.getBooleanValue` reads it: whether
 // it isn't 0 as a double, so `256` and `0.5f` are true. Anything else fails it with `NbtOps`'
 // message, which doesn't say what it was (D363).
-fn nbt_bool_at(m: JavaHashMap<String, Tag>, key: String) -> bool? ! String {
-    if not m.contains(key) {
-        return none
-    }
-    let b = m[key].number_bool() else {
+fn nbt_bool_at(m: JavaHashMap<String, Tag>, key: str) -> bool? ! String {
+    let v = m.find(key) else return none
+    let b = v.number_bool() else {
         fail String("Not a number")
     }
     return some(b)
@@ -2054,6 +2297,7 @@ fn nbt_color(tag: Tag) -> i32 ! String {
     var floats = List<f32>()
     match tag {
         Tag.List(items) => {
+            floats.reserve(items.len())
             for t in items {
                 match t {
                     Tag.Float(v) => floats.push(v),
@@ -2074,20 +2318,23 @@ fn json_color(v: Json) -> i32 ! String {
     if let n = json_number(v) {
         return i32.wrap(n)
     }
-    let text = to_json_text(v)
-    let first = "Not a number: {text}"
-    let Json.Array(items) = v else fail either_error(first, "Not a json array: {text}")
+    let Json.Array(items) = v else {
+        let text = to_json_text(v)
+        fail either_error("Not a number: {text}", "Not a json array: {text}")
+    }
     var floats = List<f32>()
+    floats.reserve(items.len())
     var errors = List<String>()
     var i = items.len()
     while i > 0 {
         i -= 1
-        if let n = number_text(items[i]) {
-            floats.insert(0, f32.parse(n) ?? 0.0)
+        if let Json.Number(n) = items[i] {
+            floats.push(f32.parse(n) ?? 0.0)
         } else {
             errors.push("Not a number: {to_json_text(items[i])}")
         }
     }
+    floats.reverse()
     if let color = (match argb(floats) { ok(decoded) => some(decoded), err(e) => { errors.push(e); none } }) {
         if not errors.is_empty() { fail errors.join("; ") }
         return color
@@ -2095,38 +2342,58 @@ fn json_color(v: Json) -> i32 ! String {
     if errors.len() == 1 {
         fail errors[0].copy()
     }
-    fail either_error(first, errors.join("; "))
+    let text = to_json_text(v)
+    fail either_error("Not a number: {text}", errors.join("; "))
 }
 
 fn json_uuid(v: Json) -> Uuid ! String {
-    let text = to_json_text(v)
-    var first = "Not a json array: {text}"
+    var first_kind: u8 = 0 // 0 = not array, 1 = wrong len, 2 = non-int elements
     if let Json.Array(items) = v {
-        var ints = List<i32>()
-        for item in items {
-            if let n = json_number(item) {
-                ints.push(i32.wrap(n))
+        if items.len() == 4 {
+            if let n0 = json_number(items[0]) {
+                if let n1 = json_number(items[1]) {
+                    if let n2 = json_number(items[2]) {
+                        if let n3 = json_number(items[3]) {
+                            let most = (i64(i32.wrap(n0)) << 32) | (i64(i32.wrap(n1)) & 0xFFFFFFFF)
+                            let least = (i64(i32.wrap(n2)) << 32) | (i64(i32.wrap(n3)) & 0xFFFFFFFF)
+                            return Uuid.new(most, least)
+                        }
+                    }
+                }
             }
         }
-        if ints.len() == items.len() {
-            if ints.len() >= 4 {
-                if ints.len() > 4 { fail String("Input is not a list of 4 ints") }
-                let most = (i64(ints[0]) << 32) | (i64(ints[1]) & 0xFFFFFFFF)
-                let least = (i64(ints[2]) << 32) | (i64(ints[3]) & 0xFFFFFFFF)
-                return Uuid.new(most, least)
+        var count: usize = 0
+        for item in items {
+            if json_number(item) != none {
+                count += 1
             }
-            first = String("Input is not a list of 4 ints")
+        }
+        if count == items.len() {
+            if count > 4 {
+                fail String("Input is not a list of 4 ints")
+            }
+            first_kind = 1
         } else {
-            first = "Some elements are not ints: {text}"
+            first_kind = 2
         }
     }
     if let Json.Str(s) = v {
-        let id = Uuid.parse(s) else {
-            let error = Uuid.parse_error(s) ?? String("Invalid UUID string")
-            let at = error.find(": ") ?? 0
-            fail either_error(first, "Invalid UUID {s}: {error[at + 2..]}")
+        if let id = Uuid.parse(s) {
+            return id
         }
-        return id
+        let text = to_json_text(v)
+        let first = "Not a json array: {text}"
+        let error = Uuid.parse_error(s) ?? String("Invalid UUID string")
+        let at = error.find(": ") ?? 0
+        fail either_error(first, "Invalid UUID {s}: {error[at + 2..]}")
+    }
+    let text = to_json_text(v)
+    let first = if first_kind == 1 {
+        String("Input is not a list of 4 ints")
+    } else if first_kind == 2 {
+        "Some elements are not ints: {text}"
+    } else {
+        "Not a json array: {text}"
     }
     fail either_error(first, "Not a string: {text}")
 }
@@ -2150,29 +2417,12 @@ pub fn as_8bit_channel(f: f32) -> i32 {
     return mth_floor(f64(f * 255.0f32)) & 255
 }
 
-// The JSON value under `key`, or `none` if there's none or it's null, which `JsonOps`' `MapLike`
-// reads as nothing.
-fn member(members: List<Member>, key: String) -> Json? {
-    return match get(members, key) {
-        some(Json.Null) => none,
-        value => value,
-    }
-}
-
 // The JSON string under `key`, or `none` if there's none.
-fn json_string_at(members: List<Member>, key: String) -> String? {
-    let value = member(members, key) else return none
-    return as_string(value)
-}
-
-// The JSON array under `key`, which is empty if there's none.
-fn json_list_at(members: List<Member>, key: String) -> List<Json> ! String {
-    let value = member(members, key) else return []
-    return match value {
-        Json.Array(items) => items,
-        _ => {
-            fail "Not a json array: {to_json_text(value)}"
-        },
+fn json_string_at(members: List<Member>, key: str) -> String? {
+    let idx = member_idx(members, key) else return none
+    return match members[idx].value {
+        Json.Str(s) => some(s.copy()),
+        _ => none,
     }
 }
 
@@ -2182,22 +2432,6 @@ fn json_string(v: Json) -> String ! String {
         _ => {
             fail "Not a string: {to_json_text(v)}"
         },
-    }
-}
-
-fn json_object(v: Json) -> List<Member> ! String {
-    return match v {
-        Json.Object(members) => members.copy(),
-        _ => {
-            fail "Not a JSON object: {to_json_text(v)}"
-        },
-    }
-}
-
-fn number_text(v: Json) -> String? {
-    return match v {
-        Json.Number(text) => some(text.copy()),
-        _ => none,
     }
 }
 
@@ -2213,11 +2447,11 @@ fn json_number(v: Json) -> i64? {
 }
 
 // The flag under `key`, as `JsonOps.getBooleanValue` reads it: a boolean.
-fn json_bool_at(members: List<Member>, key: String) -> bool? ! String {
-    let v = member(members, key) else return none
-    return match v {
+fn json_bool_at(members: List<Member>, key: str) -> bool? ! String {
+    let idx = member_idx(members, key) else return none
+    return match members[idx].value {
         Json.Bool(b) => some(b),
-        _ => fail "Not a boolean: {to_json_text(v)}",
+        _ => fail "Not a boolean: {to_json_text(members[idx].value)}",
     }
 }
 
@@ -2271,82 +2505,156 @@ fn is_digit(b: u8) -> bool {
 /// as the `String` `tryCollapseToString` gives (CAL-1152); a dialog and an item or entity in a
 /// hover show as their NBT.
 pub fn java_string(c: Component) -> String {
-    var out = contents_string(c.contents)
-    let styled = style_string(c.style)
-    let has_style = styled != "\{\}"
-    if has_style or not c.extra.is_empty() {
-        out.push_str("[")
+    var out = String()
+    append_java_string(c, mut out)
+    return out
+}
+
+fn append_java_string(c: Component, out: mut String) {
+    append_contents_string(c.contents, mut out)
+    let has_style = not c.style.is_empty()
+    let has_extra = not c.extra.is_empty()
+    if has_style or has_extra {
+        out.push('[')
         if has_style {
-            out.push_str("style={styled}")
+            out.push_str("style=")
+            append_style_string(c.style, mut out)
         }
-        if has_style and not c.extra.is_empty() {
+        if has_style and has_extra {
             out.push_str(", ")
         }
-        if not c.extra.is_empty() {
-            out.push_str("siblings=")
-            out.push_str(java_list(c.extra))
+        if has_extra {
+            out.push_str("siblings=[")
+            for i in 0..c.extra.len() {
+                if i > 0 {
+                    out.push_str(", ")
+                }
+                append_java_string(c.extra[i], mut out)
+            }
+            out.push(']')
         }
-        out.push_str("]")
+        out.push(']')
     }
-    return out
 }
 
-// `List.toString` of components: each between commas, in brackets.
-fn java_list(parts: List<Component>) -> String {
-    var out = String("[")
-    for i in 0..parts.len() {
-        if i > 0 {
-            out.push_str(", ")
-        }
-        out.push_str(java_string(parts[i]))
+fn append_java_optional(c: Box<Component>?, out: mut String) {
+    let given = c else {
+        out.push_str("Optional.empty")
+        return
     }
-    out.push_str("]")
-    return out
-}
-
-// `Optional.toString` of a component.
-fn java_optional(c: Box<Component>?) -> String {
-    let given = c else return String("Optional.empty")
-    return "Optional[{java_string(given.value)}]"
+    out.push_str("Optional[")
+    append_java_string(given.value, mut out)
+    out.push(']')
 }
 
 // Each `ComponentContents.toString`: a record's as Java writes a record.
-fn contents_string(contents: Contents) -> String {
-    return match contents {
-        Contents.Text(s) => if s.is_empty() { String("empty") } else { "literal\{{s}\}" },
+fn append_contents_string(contents: Contents, out: mut String) {
+    match contents {
+        Contents.Text(s) => {
+            if s.is_empty() {
+                out.push_str("empty")
+            } else {
+                out.push_str("literal\{")
+                out.push_str(s)
+                out.push('}')
+            }
+        },
         Contents.Translatable(t) => {
-            var args = String("[")
+            out.push_str("translation\{key='")
+            out.push_str(t.key)
+            out.push('\'')
+            if let f = t.fallback {
+                out.push_str(", fallback='")
+                out.push_str(f)
+                out.push('\'')
+            }
+            out.push_str(", args=[")
             for i in 0..t.args.len() {
                 if i > 0 {
-                    args.push_str(", ")
+                    out.push_str(", ")
                 }
-                args.push_str(match t.args[i] {
-                    Argument.Text(a) => a.plain() ?? java_string(a),
-                    Argument.Number(n) => number_string(n),
-                    Argument.Bool(b) => if b { String("true") } else { String("false") },
-                })
+                match t.args[i] {
+                    Argument.Text(a) => {
+                        if a.extra.is_empty() and a.style.is_empty() {
+                            if let Contents.Text(s) = a.contents {
+                                out.push_str(s)
+                                continue
+                            }
+                        }
+                        append_java_string(a, mut out)
+                    },
+                    Argument.Number(n) => out.push_str(number_string(n)),
+                    Argument.Bool(b) => out.push_str(if b { "true" } else { "false" }),
+                }
             }
-            args.push_str("]")
-            let fallback = if let f = t.fallback { ", fallback='{f}'" } else { String() }
-            "translation\{key='{t.key}'{fallback}, args={args}\}"
+            out.push_str("]\}")
         },
-        Contents.Keybind(k) => "keybind\{{k}\}",
-        Contents.Score(s) => "score\{name='{s.name}', objective='{s.objective}'\}",
-        Contents.Selector(s) => "pattern\{{s.pattern}\}",
+        Contents.Keybind(k) => {
+            out.push_str("keybind\{")
+            out.push_str(k)
+            out.push('}')
+        },
+        Contents.Score(s) => {
+            out.push_str("score\{name='")
+            out.push_str(s.name)
+            out.push_str("', objective='")
+            out.push_str(s.objective)
+            out.push_str("'\}")
+        },
+        Contents.Selector(s) => {
+            out.push_str("pattern\{")
+            out.push_str(s.pattern)
+            out.push('}')
+        },
         Contents.Nbt(n) => {
-            let source = match n.source {
-                DataSource.Entity(selector) => "EntityDataSource[selector={selector}]",
-                DataSource.Block(at) => "BlockDataSource[coordinates={at}]",
-                DataSource.Storage(id) => "storage={id.to_string()}",
+            out.push_str("NbtContents[nbtPath=")
+            out.push_str(n.path)
+            out.push_str(", interpreting=")
+            out.push_str(if n.interpret { "true" } else { "false" })
+            out.push_str(", plain=")
+            out.push_str(if n.plain { "true" } else { "false" })
+            out.push_str(", separator=")
+            append_java_optional(n.separator, mut out)
+            out.push_str(", dataSource=")
+            match n.source {
+                DataSource.Entity(selector) => {
+                    out.push_str("EntityDataSource[selector=")
+                    out.push_str(selector)
+                    out.push(']')
+                },
+                DataSource.Block(at) => {
+                    out.push_str("BlockDataSource[coordinates=")
+                    out.push_str(at)
+                    out.push(']')
+                },
+                DataSource.Storage(id) => {
+                    out.push_str("storage=")
+                    out.push_str(id.to_string())
+                },
             }
-            "NbtContents[nbtPath={n.path}, interpreting={n.interpret}, plain={n.plain}, separator={java_optional(n.separator)}, dataSource={source}]"
+            out.push(']')
         },
         Contents.Object(o) => {
-            let info = match o.info {
-                ObjectInfo.Atlas(atlas, sprite) => "AtlasSprite[atlas={atlas.to_string()}, sprite={sprite.to_string()}]",
-                ObjectInfo.Player(profile, hat) => "PlayerSprite[player={profile.to_snbt()}, hat={hat}]",
+            out.push_str("ObjectContents[contents=")
+            match o.info {
+                ObjectInfo.Atlas(atlas, sprite) => {
+                    out.push_str("AtlasSprite[atlas=")
+                    out.push_str(atlas.to_string())
+                    out.push_str(", sprite=")
+                    out.push_str(sprite.to_string())
+                    out.push(']')
+                },
+                ObjectInfo.Player(profile, hat) => {
+                    out.push_str("PlayerSprite[player=")
+                    out.push_str(profile.to_snbt())
+                    out.push_str(", hat=")
+                    out.push_str(if hat { "true" } else { "false" })
+                    out.push(']')
+                },
             }
-            "ObjectContents[contents={info}, fallback={java_optional(o.fallback)}]"
+            out.push_str(", fallback=")
+            append_java_optional(o.fallback, mut out)
+            out.push(']')
         },
     }
 }
@@ -2358,49 +2666,81 @@ fn contents_string(contents: Contents) -> String {
 /// a text component's `toString` where it's a name, else its NBT. Vanilla's patch goes in the
 /// order of its types' identity hashes, which differs from run to run.
 pub fn template_string(item: Tag) -> String {
-    let Tag.Compound(m) = item else return item.to_snbt()
-    let id = match (if m.contains("id") { m["id"].copy() } else { Tag.End }) {
-        Tag.Str(s) => s.copy(),
-        _ => String("minecraft:air"),
+    var out = String()
+    append_template_string(item, mut out)
+    return out
+}
+
+fn append_template_string(item: Tag, out: mut String) {
+    let Tag.Compound(m) = item else {
+        out.push_str(item.to_snbt())
+        return
     }
-    let count = if m.contains("count") { number_string(m["count"].copy()) } else { String("1") }
-    var entries = List<String>()
-    if m.contains("components") {
-        match m["components"].copy() {
-            Tag.Compound(patch) => {
-                for (k, v) in patch {
-                    if k.starts_with("!") {
-                        entries.push(k.copy())
+    let id = if let v = m.find("id") {
+        match v {
+            Tag.Str(s) => s.copy(),
+            _ => String("minecraft:air"),
+        }
+    } else {
+        String("minecraft:air")
+    }
+    out.push_str("ItemStackTemplate[item=Reference\{ResourceKey[minecraft:item / ")
+    out.push_str(id)
+    out.push_str("]=")
+    out.push_str(id)
+    out.push_str("\}, count=")
+    if let cv = m.find("count") {
+        out.push_str(number_string(cv))
+    } else {
+        out.push('1')
+    }
+    out.push_str(", components=\{")
+    if let comps = m.find("components") {
+        if let Tag.Compound(patch) = comps {
+            var first = true
+            for (k, v) in patch {
+                if not first {
+                    out.push_str(", ")
+                }
+                first = false
+                if k.starts_with("!") {
+                    out.push_str(k)
+                    continue
+                }
+                out.push_str(k)
+                out.push_str("=>")
+                if k == "minecraft:custom_name" or k == "minecraft:item_name" {
+                    if let ok(c) = Component.from_nbt(v) {
+                        append_java_string(c, mut out)
                         continue
                     }
-                    var shown = v.to_snbt()
-                    if k == "minecraft:custom_name" or k == "minecraft:item_name" {
-                        if let ok(c) = Component.from_nbt(v.copy()) {
-                            shown = java_string(c)
-                        }
-                    }
-                    entries.push("{k}=>{shown}")
                 }
-            },
-            _ => {},
+                out.push_str(v.to_snbt())
+            }
         }
     }
-    return "ItemStackTemplate[item=Reference\{ResourceKey[minecraft:item / {id}]={id}\}, count={count}, components=\{{entries.join(", ")}\}]"
+    out.push_str("\}]")
 }
 
 // `Integer.toHexString`: `v`'s 32 bits, unsigned, in lowercase hex.
-fn java_hex(v: i32) -> String {
+fn append_java_hex(v: i32, out: mut String) {
     let digits: [rune; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
     var n = u32.wrap(v)
     if n == 0 {
-        return String("0")
+        out.push('0')
+        return
     }
-    var out = String()
+    var buf: [rune; 8] = ['0', '0', '0', '0', '0', '0', '0', '0']
+    var len: usize = 0
     while n > 0 {
-        out = "{digits[usize(n % 16)]}{out}"
-        n /= 16
+        buf[len] = digits[usize(n & 15u32)]
+        len += 1
+        n = n >> 4
     }
-    return out
+    while len > 0 {
+        len -= 1
+        out.push(buf[len])
+    }
 }
 
 // `toString` of a number argument, as its Java type writes it.
@@ -2416,54 +2756,98 @@ fn number_string(n: Tag) -> String {
     }
 }
 
+fn append_style_flag(out: mut String, sep: mut bool, name: str, value: bool?) {
+    if let on = value {
+        if sep { out.push(',') }
+        sep = true
+        if not on { out.push('!') }
+        out.push_str(name)
+    }
+}
+
 // `Style.toString`: each part it has, between commas, in braces; a flag as its name, `!` before
 // it where it's false.
-fn style_string(s: Style) -> String {
-    var parts = List<String>()
+fn append_style_string(s: Style, out: mut String) {
+    out.push('{')
+    var sep = false
     if let c = s.color {
-        parts.push("color={c.to_string()}")
+        out.push_str("color=")
+        if let n = c.name {
+            out.push_str(n)
+        } else {
+            out.push_str(c.to_string())
+        }
+        sep = true
     }
     if let shadow = s.shadow_color {
-        parts.push("shadowColor={shadow}")
+        if sep { out.push(',') }
+        sep = true
+        out.push_str("shadowColor={shadow}")
     }
-    let flags: List<(str, bool?)> = [("bold", s.bold), ("italic", s.italic), ("underlined", s.underlined), ("strikethrough", s.strikethrough), ("obfuscated", s.obfuscated)]
-    for (name, value) in flags {
-        if let on = value {
-            parts.push(if on { String(name) } else { "!{name}" })
-        }
-    }
+    append_style_flag(mut out, mut sep, "bold", s.bold)
+    append_style_flag(mut out, mut sep, "italic", s.italic)
+    append_style_flag(mut out, mut sep, "underlined", s.underlined)
+    append_style_flag(mut out, mut sep, "strikethrough", s.strikethrough)
+    append_style_flag(mut out, mut sep, "obfuscated", s.obfuscated)
     if let click = s.click_event {
-        let event: String = match click {
-            ClickEvent.OpenUrl(u) => "OpenUrl[uri={u}]",
-            ClickEvent.RunCommand(command) => "RunCommand[command={command}]",
-            ClickEvent.SuggestCommand(command) => "SuggestCommand[command={command}]",
-            ClickEvent.ShowDialog(dialog) => "ShowDialog[dialog={dialog.to_snbt()}]",
-            ClickEvent.ChangePage(page) => "ChangePage[page={page}]",
-            ClickEvent.CopyToClipboard(value) => "CopyToClipboard[value={value}]",
+        if sep { out.push(',') }
+        sep = true
+        out.push_str("clickEvent=")
+        match click {
+            ClickEvent.OpenUrl(u) => { out.push_str("OpenUrl[uri="); out.push_str(u); out.push(']') },
+            ClickEvent.RunCommand(command) => { out.push_str("RunCommand[command="); out.push_str(command); out.push(']') },
+            ClickEvent.SuggestCommand(command) => { out.push_str("SuggestCommand[command="); out.push_str(command); out.push(']') },
+            ClickEvent.ShowDialog(dialog) => { out.push_str("ShowDialog[dialog="); out.push_str(dialog.to_snbt()); out.push(']') },
+            ClickEvent.ChangePage(page) => out.push_str("ChangePage[page={page}]"),
+            ClickEvent.CopyToClipboard(value) => { out.push_str("CopyToClipboard[value="); out.push_str(value); out.push(']') },
             ClickEvent.Custom(id, payload) => {
-                let shown = if let p = payload { "Optional[{p.to_snbt()}]" } else { String("Optional.empty") }
-                "Custom[id={id.to_string()}, payload={shown}]"
+                out.push_str("Custom[id=")
+                out.push_str(id.to_string())
+                out.push_str(", payload=")
+                if let p = payload {
+                    out.push_str("Optional[")
+                    out.push_str(p.to_snbt())
+                    out.push(']')
+                } else {
+                    out.push_str("Optional.empty")
+                }
+                out.push(']')
             },
         }
-        parts.push("clickEvent={event}")
     }
     if let hover = s.hover_event {
-        let event: String = match hover {
-            HoverEvent.ShowText(text) => "ShowText[value={java_string(text.value)}]",
-            HoverEvent.ShowItem(item) => "ShowItem[item={template_string(item)}]",
-            // `EntityTooltipInfo` has no `toString` but `Object`'s, its class and its hash in
-            // hex, which starts from its entity type's identity hash, different each run, so
-            // Calcite's is its UUID's alone (CAL-1090).
-            HoverEvent.ShowEntity(e) => "ShowEntity[entity=net.minecraft.network.chat.HoverEvent$EntityTooltipInfo@{java_hex(e.uuid.java_hash())}]",
+        if sep { out.push(',') }
+        sep = true
+        out.push_str("hoverEvent=")
+        match hover {
+            HoverEvent.ShowText(text) => {
+                out.push_str("ShowText[value=")
+                append_java_string(text.value, mut out)
+                out.push(']')
+            },
+            HoverEvent.ShowItem(item) => {
+                out.push_str("ShowItem[item=")
+                append_template_string(item, mut out)
+                out.push(']')
+            },
+            HoverEvent.ShowEntity(e) => {
+                out.push_str("ShowEntity[entity=net.minecraft.network.chat.HoverEvent$EntityTooltipInfo@")
+                append_java_hex(e.uuid.java_hash(), mut out)
+                out.push(']')
+            },
         }
-        parts.push("hoverEvent={event}")
     }
     if let insertion = s.insertion {
-        parts.push("insertion={insertion}")
+        if sep { out.push(',') }
+        sep = true
+        out.push_str("insertion=")
+        out.push_str(insertion)
     }
     if let font = s.font {
-        parts.push("font=Resource[id={font.to_string()}]")
+        if sep { out.push(',') }
+        out.push_str("font=Resource[id=")
+        out.push_str(font.to_string())
+        out.push(']')
     }
-    let joined = parts.join(",")
-    return "\{{joined}\}"
+    out.push('}')
 }
