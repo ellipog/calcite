@@ -336,6 +336,32 @@ Pomyślne wywołanie tylko przygotowuje plan. Niepowodzenie polecenia, anulowani
 
 Zacznij od `player_item_sequence(player)` plus jeden. Dla każdej pary wtyczki i gracza pozostawiaj tylko jedno oczekujące żądanie. Sprawdź numer w późniejszym wywołaniu i użyj tego samego numeru, jeśli ponawiasz to samo żądanie. Serwer zapisuje potwierdzenie razem z ekwipunkiem. Awaria przed zapisem lub przywrócenie kopii zapasowej może cofnąć oba. Vanilla usuwa potwierdzenia podczas zapisywania. Dane wtyczki, polecenia i płatności zewnętrzne są niezależne.
 
+### Planowanie częściowego przeniesienia {#planning-a-partial-transfer}
+
+Przekaż do `StoragePlan.of` niezmienione wyniki `inventory_get` dla jednego gracza. Wybierz różne sloty od 0 do 35 w kolejności użycia. Pomiń zarezerwowane sloty. Przykład próbuje umieścić 80 jabłek w zaledwie trzech slotach.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_transactions.{ItemTransaction}
+import calcite.items.{new_item}
+import calcite.storage_plan.{StoragePlan}
+
+pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! AbiError {
+    let bag = try ctx.player_inventory(player)
+    var slots = List<(u32, List<u8>)>()
+    for slot in [9u32, 10, 11] {
+        slots.push((slot, try ctx.inventory_get(bag, slot)))
+    }
+    var plan = try StoragePlan.of(slots)
+    let left = try plan.insert(ctx, try new_item("apple"), 80)
+    return (left, try plan.transaction())
+}
+```
+
+`insert` najpierw uzupełnia zgodne stosy, a następnie zajmuje puste sloty. Obowiązuje mniejsza z dwóch wartości, `max_stack_size` przedmiotu lub opcjonalny limit slotu (od 1 do 99, domyślnie 99). `remove` pobiera pasujące przedmioty we wskazanej kolejności. Obie operacje używają żądanej liczby, pomijają liczbę we wzorcu i zwracają liczbę przedmiotów, których nie udało się przenieść. Dane prywatne, liczby w zagnieżdżonych stosach i nieaktywne zaklęcia muszą się zgadzać. `stack(slot)` odczytuje planowany wynik.
+
+Sam plan nie zmienia ekwipunku. Gdy nie ma zmian, `transaction()` zwraca `none`. W przeciwnym razie zbuduj żądanie i przekaż je do `player_item_transaction` dla tego samego gracza. Serwer porównuje ze stanem początkowym tylko zmienione sloty. Każda migawka może zajmować do 262144 bajtów. Całe żądanie wciąż podlega powyższemu limitowi.
+
 ## Przekazywanie całego zestawu {#giving-a-whole-kit}
 
 Funkcja `player_grant_items(player, sequence, items)` przekazuje graczowi kilka stosów naraz. Jeśli zabraknie miejsca choćby na jeden z nich, gracz nie otrzyma żadnego. Funkcja działa tylko w poleceniu, które gracz wykonuje we własnym regionie (w innych przypadkach zwraca `denied`), i wymaga uprawnienia `world_write`.

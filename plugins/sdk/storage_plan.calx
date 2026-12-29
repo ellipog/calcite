@@ -1,0 +1,174 @@
+/// Plan additions and removals over a detached selection of player storage.
+/// Only a later player_item_transaction can apply the replacements.
+module storage_plan
+
+import abi
+import calcite.{AbiError, REGISTRY_DATA_COMPONENT_TYPE, STATUS_BAD_ARGUMENT, STATUS_CONFLICT}
+import item_nbt.{item_bytes, same_item_tag}
+import item_transactions.{ItemTransaction}
+import items.{ItemEdit}
+import kit.{Ctx, checked, one_tag}
+import std.nbt.{Tag}
+
+const LIMIT: usize = 262144
+
+fn invalid() -> AbiError { return AbiError { code: STATUS_BAD_ARGUMENT } }
+
+struct Stack {
+    key: Tag
+    count: u32 = 0
+    bytes: usize = 0
+}
+
+// Ignore only the root count. Private data, component removals and inactive
+// enchantments all distinguish stacks. Keep nested counts too.
+fn read(bytes: List<u8>) -> Stack ! AbiError {
+    if bytes.is_empty() { return Stack { key: Tag.End } }
+    if bytes.len() > LIMIT { fail invalid() }
+    let Tag.Compound(fields) = try one_tag(bytes) else fail invalid()
+    let Tag.String(id) = fields.find("id") else fail invalid()
+    if id.is_empty() or id == "minecraft:air" { fail invalid() }
+    for (name, _) in fields {
+        if name != "id" and name != "count" and name != "components" and name != "calcite:inactive_enchantments" { fail invalid() }
+    }
+    var key = fields.copy()
+    if let patch = fields.find("components") {
+        let Tag.Compound(parts) = patch else fail invalid()
+        if parts.is_empty() { _ = key.remove("components") }
+    }
+    var count = 1u32
+    if let value = key.remove("count") {
+        let Tag.Int(n) = value else fail invalid()
+        if n < 1 or n > 99 { fail invalid() }
+        count = u32.wrap(n)
+    }
+    return Stack { key: Tag.Compound(key), count, bytes: bytes.len() }
+}
+
+fn encode(stack: Stack) -> List<u8> ! AbiError {
+    if stack.count == 0 { return [] }
+    let Tag.Compound(key) = stack.key else fail invalid()
+    var root = key.copy()
+    root.insert("count", Tag.Int(i32.wrap(stack.count)))
+    return try item_bytes(Tag.Compound(root))
+}
+
+// Read the effective limit from the already built sample, including
+// registered defaults and a stack that removed its limit.
+fn stack_limit<C: Ctx>(ctx: C, sample: List<u8>) -> u32 ! AbiError {
+    var key = 0u64
+    _ = try checked(abi.id_resolve(ctx.token_of(), REGISTRY_DATA_COMPONENT_TYPE, "minecraft:max_stack_size", mut key))
+    var value = List<u8>()
+    _ = try checked(abi.item_component(ctx.token_of(), sample, key, mut value))
+    if value.is_empty() { return 1 }
+    let Tag.Int(n) = try one_tag(value) else fail invalid()
+    if n < 1 or n > 99 { fail invalid() }
+    return u32.wrap(n)
+}
+
+struct Cell {
+    slot: u32
+    before: List<u8>
+    now: Stack
+}
+
+pub struct StoragePlan {
+    cells: List<Cell> = []
+    maximum: u32 = 99
+    bytes: usize = 0
+}
+
+impl StoragePlan {
+    /// Pass distinct slots 0 to 35 and their exact inventory_get bytes.
+    /// Leave a slot out to protect it. The list order breaks ties.
+    pub fn of(slots: List<(u32, List<u8>)>, maximum: u32 = 99) -> StoragePlan ! AbiError {
+        if slots.len() > 36 or maximum < 1 or maximum > 99 { fail invalid() }
+        var plan = StoragePlan { maximum }
+        var seen = 0u64
+        for (slot, before) in slots {
+            if slot >= 36 or before.len() > LIMIT - plan.bytes { fail invalid() }
+            let bit = 1u64 << u64(slot)
+            if (seen & bit) != 0 { fail AbiError { code: STATUS_CONFLICT } }
+            seen |= bit
+            plan.bytes += before.len()
+            plan.cells.push(Cell { slot, before: before.copy(), now: try read(before) })
+        }
+        return plan
+    }
+
+    /// Fill matching stacks before empty slots. The item is a sample. How
+    /// many to add is independent of its count. Return how many didn't fit.
+    pub fn insert<C: Ctx>(mut self, ctx: C, item: ItemEdit, quantity: u32) -> u32 ! AbiError {
+        if quantity == 0 { return 0 }
+        let raw = try item.build(ctx)
+        let sample = try read(raw)
+        let cap = self.maximum.min(try stack_limit(ctx, raw))
+        var left = quantity
+        var bytes = self.bytes
+        var fill = List<(usize, u32)>()
+        for empty in [false, true] {
+            for (i, cell) in self.cells.enumerate() {
+                if left == 0 { break }
+                let here = cell.now.count
+                if (here == 0) != empty or here >= cap { continue }
+                if here == 0 {
+                    // Check the cost of every copy before changing any cell.
+                    if sample.bytes > LIMIT - bytes { fail invalid() }
+                    bytes += sample.bytes
+                } else if not same_item_tag(cell.now.key, sample.key) { continue }
+                let take = (cap - here).min(left)
+                fill.push((i, here + take))
+                left -= take
+            }
+        }
+        for (i, count) in fill {
+            if self.cells[i].now.count == 0 { self.cells[i].now = sample.copy() }
+            self.cells[i].now.count = count
+        }
+        self.bytes = bytes
+        return left
+    }
+
+    /// Remove matching items in the given slot order. Return the shortfall.
+    pub fn remove<C: Ctx>(mut self, ctx: C, item: ItemEdit, quantity: u32) -> u32 ! AbiError {
+        if quantity == 0 { return 0 }
+        let sample = try read(try item.build(ctx))
+        var left = quantity
+        for i in 0..self.cells.len() {
+            if left == 0 { break }
+            let here = self.cells[i].now.count
+            if here == 0 or not same_item_tag(self.cells[i].now.key, sample.key) { continue }
+            let take = here.min(left)
+            left -= take
+            if take == here {
+                self.bytes -= self.cells[i].now.bytes
+                self.cells[i].now = Stack { key: Tag.End }
+            } else {
+                self.cells[i].now.count -= take
+            }
+        }
+        return left
+    }
+
+    /// A copy of a selected slot after planning, or empty bytes for a blank.
+    pub fn stack(self, slot: u32) -> List<u8> ! AbiError {
+        for cell in self.cells {
+            if cell.slot == slot { return try encode(cell.now) }
+        }
+        fail invalid()
+    }
+
+    /// Produce one replacement per changed slot, or none for no net change.
+    /// The host compares each original stack again when staging the request.
+    pub fn transaction(self) -> ItemTransaction? ! AbiError {
+        var plan = ItemTransaction.new()
+        var changed = false
+        for cell in self.cells {
+            let was = try read(cell.before)
+            if was.count == cell.now.count and same_item_tag(was.key, cell.now.key) { continue }
+            try plan.replace(cell.slot, cell.before, try encode(cell.now))
+            changed = true
+        }
+        return if changed { some(plan) } else { none }
+    }
+}

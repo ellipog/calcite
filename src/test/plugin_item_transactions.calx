@@ -31,6 +31,7 @@ import calcite.item_transactions.{ItemTransaction}
 import calcite.item_types.{ItemType, register_private_component}
 import calcite.items.{edit_item, new_item}
 import calcite.kit.{Event, Part, Source, Text, from_bytes, to_bytes}
+import calcite.storage_plan.{StoragePlan}
 import std.nbt.{Tag, parse_snbt}
 
 @plugin(id: "tickets", api: "1.58")
@@ -66,6 +67,60 @@ fn ticket(ctx: RegionCtx, charges: i32, revision: i64) -> List<u8> {
     return pass.build(ctx)!
 }
 
+fn plan_slots(ctx: RegionCtx) {
+    var stamp = new_item("emerald", 3)!
+    stamp.set("tickets:charges", Tag.Int(0))!
+    stamp.set("max_stack_size", Tag.Int(5))!
+    let first = stamp.build(ctx)!
+    var other = stamp.copy()
+    other.set("tickets:charges", Tag.Int(1))!
+    let second = other.build(ctx)!
+    // Slot 0 is not offered. Fill the partial stack before either blank,
+    // even when the sample's own count differs from the amount requested.
+    var bag = StoragePlan.of([(5, []), (8, second.copy()), (9, first.copy()), (4, [])], 4)!
+    let err(unlisted) = bag.stack(0) else panic("read an unselected slot")
+    assert(unlisted.code == STATUS_BAD_ARGUMENT)
+    assert(bag.insert(ctx, stamp, 0)! == 0 and bag.remove(ctx, stamp, 0)! == 0)
+    assert(bag.transaction()! == none)
+    assert(bag.insert(ctx, stamp, 1)! == 0)
+    assert(bag.stack(5)!.is_empty() and edit_item(ctx, bag.stack(9)!)!.amount() == 4)
+    assert(bag.insert(ctx, stamp, u32.MAX)! == u32.MAX - 8)
+    assert(bag.remove(ctx, stamp, 5)! == 0)
+    assert(bag.stack(5)!.is_empty() and edit_item(ctx, bag.stack(9)!)!.amount() == 3)
+    assert(bag.remove(ctx, stamp, 9)! == 2)
+    assert(bag.stack(9)!.is_empty() and bag.stack(4)!.is_empty())
+    let untouched = edit_item(ctx, bag.stack(8)!)!
+    assert(untouched.amount() == 3 and untouched.component(ctx, "tickets:charges")! == some(Tag.Int(1)))
+
+    // The stack's own cap can be smaller than the slot's. Without that
+    // component the server uses one. A registered pass also stacks to one.
+    var last = StoragePlan.of([(35, [])])!
+    assert(last.insert(ctx, stamp, 6)! == 1 and last.remove(ctx, stamp, 5)! == 0)
+    stamp.unset("max_stack_size")!
+    stamp.set_amount(1)
+    assert(last.insert(ctx, stamp, 2)! == 1 and last.remove(ctx, stamp, 1)! == 0)
+    let pass = edit_item(ctx, ticket(ctx, 2, 1))!
+    assert(last.insert(ctx, pass, 2)! == 1 and last.remove(ctx, pass, 1)! == 0)
+    assert(last.transaction()! == none)
+
+    let err(duplicate) = StoragePlan.of([(1, []), (1, [])]) else panic("duplicate")
+    assert(duplicate.code == STATUS_CONFLICT)
+    for slot in [36u32, 40, u32.MAX] {
+        let err(e) = StoragePlan.of([(slot, [])]) else panic("non-storage slot")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+    for cap in [0u32, 100] {
+        let err(limit) = StoragePlan.of([], cap) else panic("bad limit")
+        assert(limit.code == STATUS_BAD_ARGUMENT)
+    }
+    let bad = new_item("emerald", 0)!
+    let err(invalid) = last.insert(ctx, bad, 1) else panic("invalid sample")
+    assert(invalid.code == STATUS_BAD_ARGUMENT and last.transaction()! == none)
+    let zero = to_bytes(parse_snbt("\{id:'minecraft:emerald',count:0\}")!)
+    let err(count) = StoragePlan.of([(0, zero)]) else panic("invalid stack count")
+    assert(count.code == STATUS_BAD_ARGUMENT)
+}
+
 @on("virtual_menu")
 pub fn keys(_ctx: RegionCtx, _event: Event) ! AbiError {}
 
@@ -98,6 +153,26 @@ pub fn trade(ctx: RegionCtx, src: Source, op: String, number: i64) -> Text ! Tex
         return Text.plain("grant only")
     }
     let bag = ctx.player_inventory(p)!
+    if op == "storage" {
+        plan_slots(ctx)
+        let apple = new_item("apple")!
+        // A valid first replacement must not survive a stale second slot.
+        let stone = ctx.inventory_get(bag, 35)!
+        var stale = StoragePlan.of([(35, stone.copy()), (1, made(ctx, "apple", 3))])!
+        assert(stale.remove(ctx, new_item("stone")!, 1)! == 0)
+        assert(stale.insert(ctx, apple, 1)! == 0)
+        let old = stale.transaction()! else fail Text.plain("no changes")
+        let err(conflict) = ctx.player_item_transaction(p, number, old.build()!) else fail Text.plain("accepted stale count")
+        assert(conflict.code == STATUS_CONFLICT and ctx.player_item_sequence(p)! == last)
+        assert(ctx.inventory_get(bag, 35)! == stone)
+        let before = ctx.inventory_get(bag, 1)!
+        var storage = StoragePlan.of([(1, before.copy()), (35, stone)])!
+        assert(storage.insert(ctx, apple, 62)! == 2)
+        assert(ctx.inventory_get(bag, 1)! == before)
+        let changed = storage.transaction()! else fail Text.plain("no room")
+        ctx.player_item_transaction(p, number, changed.build()!)!
+        return Text.plain("two left over")
+    }
     if op == "bind" {
         let owner = ctx.player_uuid(p)!
         var key = new_item("paper")!
@@ -223,7 +298,15 @@ pub fn spend(ctx: RegionCtx, e: Event) ! AbiError {
         var refund = ItemTransaction.new()
         try refund.replace(slot, held.copy(), [])
         try refund.reward(held)
-        for invalid in [gift, other, same, refund] {
+        // Spending and then replacing the same hand doesn't pay for
+        // the apple. Only the changed apple slot goes into the request.
+        var kept = try StoragePlan.of([(slot, held.copy()), (1, try ctx.inventory_get(bag, 1))])
+        let stick = try edit_item(ctx, held.copy())
+        assert((try kept.remove(ctx, stick, 1)) == 0)
+        assert((try kept.insert(ctx, stick, 1)) == 0 and (try kept.transaction()) == none)
+        assert((try kept.insert(ctx, try new_item("apple"), 1)) == 0)
+        let unpaid = try kept.transaction() else fail AbiError { code: -6 }
+        for invalid in [gift, other, same, refund, unpaid] {
             let err(bad) = ctx.player_item_transaction(p, next, try invalid.build()) else fail AbiError { code: -2 }
             assert(bad.code == STATUS_BAD_ARGUMENT)
         }
@@ -541,6 +624,8 @@ fn exercise(dir: String, runtime: String, phase: String) {
     if phase == "restored" {
         expect(mut rig, steve, "ok 3", "status -12.")
         expect(mut rig, steve, "read 0", "3 charges 2 revision 2 minecraft:apple 4.")
+        expect(mut rig, steve, "storage 4", "two left over")
+        expect(mut rig, steve, "read 0", "4 charges 2 revision 2 minecraft:apple 64.")
     } else if phase == "rollback" {
         // This is a copy of an older player file, before either hand use.
         expect(mut rig, steve, "ok 1", "status -12.")
@@ -549,6 +634,8 @@ fn exercise(dir: String, runtime: String, phase: String) {
         prepare(mut rig, steve)
         accepted(mut rig, steve)
         actions(mut rig, steve)
+        expect(mut rig, steve, "storage 4", "two left over")
+        expect(mut rig, steve, "read 0", "4 charges 2 revision 2 minecraft:apple 64.")
     } else {
         let alex = rig.join("Alex")
         rig.console("tp Alex 2.5 -60 0.5")
