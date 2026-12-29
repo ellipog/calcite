@@ -98,7 +98,7 @@ Ergebnis: [`layouts:TaskInfo`](types.md#taskinfo). Ein `TaskInfo` pro ausstehend
 
 ## task_cancel_all
 
-Bricht alle sichtbaren ausstehenden Aufgaben dieses Plugins ab. Der laufende Callback läuft weiter. Schlägt der Aufruf fehl, werden die Abbrüche verworfen.
+Bricht alle sichtbaren ausstehenden Aufgaben dieses Plugins ab, egal wem sie folgen, auch die Timer von `@every`. Der laufende Callback läuft weiter. Schlägt der Aufruf fehl, werden die Abbrüche verworfen.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

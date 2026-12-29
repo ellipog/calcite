@@ -98,7 +98,7 @@ Resultado: [`layouts:TaskInfo`](types.md#taskinfo). Um `TaskInfo` por tarefa pen
 
 ## task_cancel_all
 
-Cancela as execuções pendentes visíveis deste plugin. O callback atual continua. Se a chamada falhar, os cancelamentos são descartados.
+Cancela as execuções pendentes visíveis deste plugin, seja quem for o dono, e também os timers de `@every`. O callback atual continua. Se a chamada falhar, os cancelamentos são descartados.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

@@ -98,7 +98,7 @@ Result: [`layouts:TaskInfo`](types.md#taskinfo). One `TaskInfo` per pending task
 
 ## task_cancel_all
 
-Cancels this plugin's visible pending runs. The current callback continues. A failed call discards the cancellations.
+Cancels this plugin's visible pending runs, whoever they follow, and the timers of `@every` too. The current callback continues. A failed call discards the cancellations.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

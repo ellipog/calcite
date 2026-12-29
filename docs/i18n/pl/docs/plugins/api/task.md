@@ -98,7 +98,7 @@ Wynik: [`layouts:TaskInfo`](types.md#taskinfo). Jeden `TaskInfo` na oczekujące 
 
 ## task_cancel_all
 
-Anuluje widoczne oczekujące zadania tej wtyczki. Bieżąca funkcja zwrotna działa dalej. Nieudane wywołanie cofa anulowanie.
+Anuluje widoczne oczekujące zadania tej wtyczki, bez względu na właściciela, także timery z `@every`. Bieżąca funkcja zwrotna działa dalej. Nieudane wywołanie cofa anulowanie.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

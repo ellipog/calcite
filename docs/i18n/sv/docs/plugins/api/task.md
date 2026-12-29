@@ -98,7 +98,7 @@ Resultat: [`layouts:TaskInfo`](types.md#taskinfo). En `TaskInfo` per väntande u
 
 ## task_cancel_all
 
-Avbryter insticksprogrammets synliga väntande uppgifter. Pågående återanrop fortsätter. Om anropet misslyckas återställs uppgifterna.
+Avbryter pluginens synliga väntande uppgifter, vem de än följer, även timrarna från `@every`. Pågående återanrop fortsätter. Om anropet misslyckas återställs uppgifterna.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

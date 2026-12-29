@@ -1835,7 +1835,7 @@ What a block state is like, the same wherever it's placed. 96 bytes, aligned to 
 
 ### TaskInfo
 
-One of the calling plugin's pending tasks. 24 bytes, aligned to 8.
+One of the calling plugin's pending tasks. 56 bytes, aligned to 8.
 
 | Field | Type | Offset | Means |
 | --- | --- | --- | --- |
@@ -1844,6 +1844,11 @@ One of the calling plugin's pending tasks. 24 bytes, aligned to 8.
 | `period` | `u32` | 12 | Ticks between runs, or 0 for a single run. |
 | `callback` | `u32` | 16 | The callback number. |
 | `owner` | `u32` | 20 | The kind of owner, a `TaskOwner`. |
+| `uuid_most` | `u64` | 24 | The most significant half of the player's or entity's UUID, or 0 for another owner. |
+| `uuid_least` | `u64` | 32 | The least significant half of the player's or entity's UUID, or 0 for another owner. |
+| `world` | `u64` | 40 | The handle of the chunk's world, or 0 for another owner and for a world that isn't loaded. |
+| `chunk_x` | `i32` | 48 | The chunk's X, or 0 for another owner. |
+| `chunk_z` | `i32` | 52 | The chunk's Z, or 0 for another owner. |
 
 ### DataFolderStat
 

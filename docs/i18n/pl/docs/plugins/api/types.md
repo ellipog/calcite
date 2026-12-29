@@ -1835,7 +1835,7 @@ Właściwości stanu bloku, takie same niezależnie od miejsca, w którym się z
 
 ### TaskInfo
 
-Oczekujące zadanie wywołującej wtyczki. Rozmiar 24 B, wyrównanie do 8.
+Oczekujące zadanie wywołującej wtyczki. Rozmiar 56 B, wyrównanie do 8.
 
 | Pole | Typ | Przesunięcie | Znaczenie |
 | --- | --- | --- | --- |
@@ -1844,6 +1844,11 @@ Oczekujące zadanie wywołującej wtyczki. Rozmiar 24 B, wyrównanie do 8.
 | `period` | `u32` | 12 | Liczba ticków między wykonaniami, 0 dla zadania jednorazowego. |
 | `callback` | `u32` | 16 | Numer funkcji zwrotnej. |
 | `owner` | `u32` | 20 | Rodzaj właściciela jako `TaskOwner`. |
+| `uuid_most` | `u64` | 24 | Bardziej znacząca połowa UUID gracza lub bytu albo 0 przy innym właścicielu. |
+| `uuid_least` | `u64` | 32 | Mniej znacząca połowa UUID gracza lub bytu albo 0 przy innym właścicielu. |
+| `world` | `u64` | 40 | Uchwyt świata chunka albo 0 przy innym właścicielu i gdy świat nie jest wczytany. |
+| `chunk_x` | `i32` | 48 | Współrzędna X chunka albo 0 przy innym właścicielu. |
+| `chunk_z` | `i32` | 52 | Współrzędna Z chunka albo 0 przy innym właścicielu. |
 
 ### DataFolderStat
 

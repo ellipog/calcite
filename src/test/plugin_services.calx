@@ -1365,6 +1365,10 @@ impl World for TestWorld {
     fn world_name(self, handle: u64) -> String? {
         return if index_of(handle) == 0 { some(String("minecraft:overworld")) } else { none }
     }
+
+    fn world_handle(self, name: String) -> u64 {
+        return if name == "minecraft:overworld" { AbiHandle.make(HANDLE_WORLD, 0, 1).raw } else { 0 }
+    }
 }
 
 fn scheduled(dir: String, regions: List<u32>) -> List<u64> {
@@ -1528,6 +1532,77 @@ fn task_view(dir: String) {
     _ = h.end(final)
     let due = h.tick(3, 0)
     assert(due.len() == 2 and due[0].callback == 9 and due[1].callback == 88)
+}
+
+// Each row says what its task follows, in the process that scheduled it and in the one a restart
+// carried it to, where it can be canceled.
+fn task_owners(dir: String) {
+    var h = ServiceHost.new(dir.copy(), "{dir}/plugins", 7, false, TestWorld {})
+    _ = h.add_plugin("homes", "{dir}/plugins/homes", CAPS_GRANTED)
+    let ctx = h.begin("homes", SCOPE_GLOBAL, none, false, [])
+    var task = AbiHandle { raw: 0 }
+    let owners = [
+        (TASK_OWNER_GLOBAL, 0u64),
+        (TASK_OWNER_PLAYER, AbiHandle.make(HANDLE_PLAYER, 1, 1).raw),
+        (TASK_OWNER_ENTITY, AbiHandle.make(HANDLE_ENTITY, 5, 1).raw),
+        (TASK_OWNER_CHUNK, AbiHandle.make(HANDLE_CHUNK, 9, 1).raw),
+    ]
+    for (owner, key) in owners {
+        assert(h.task_schedule(ctx, owner, key, 2, 0, owner + 10, [], mut task) == STATUS_OK)
+    }
+    var before = List<TaskInfo>()
+    assert(h.task_pending(ctx, mut before) == STATUS_OK and before.len() == 4)
+    for (i, row) in before.enumerate() {
+        assert(row.owner == owners[i].0 and row.callback == row.owner + 10)
+        let who: Uuid? = if row.owner == TASK_OWNER_PLAYER { some(uid(STEVE)) } else if row.owner == TASK_OWNER_ENTITY { some(uid(ALEX)) } else { none }
+        let id = who ?? Uuid { most: 0, least: 0 }
+        assert(row.uuid_most == u64.wrap(id.most) and row.uuid_least == u64.wrap(id.least))
+        let chunk = row.owner == TASK_OWNER_CHUNK
+        assert(row.world == (if chunk { AbiHandle.make(HANDLE_WORLD, 0, 1).raw } else { 0 }))
+        assert((row.chunk_x, row.chunk_z) == (if chunk { (3, 4) } else { (0, 0) }))
+    }
+    _ = h.end(ctx)
+
+    var next = ServiceHost.new(dir.copy(), "{dir}/plugins", 7, false, TestWorld {})
+    _ = next.add_plugin("homes", "{dir}/plugins/homes", CAPS_GRANTED)
+    next.scheduler = Scheduler.restore(h.scheduler.snapshot()!)!
+    let load = next.begin("homes", SCOPE_GLOBAL, none, true, [])
+    var carried = List<TaskInfo>()
+    assert(next.task_pending(load, mut carried) == STATUS_OK and carried.len() == 4)
+    for (i, row) in carried.enumerate() { assert(row.encode() == before[i].encode()) }
+    assert(next.task_cancel(load, AbiHandle { raw: carried[1].task }) == STATUS_OK)
+    var count = 0u32
+    assert(next.task_cancel_all(load, mut count) == STATUS_OK and count == 3)
+    assert(next.task_schedule(load, TASK_OWNER_GLOBAL, 0, 2, 0, 20, [], mut task) == STATUS_OK)
+    _ = next.end(load)
+    _ = next.barrier(Places {})
+    let due = next.tick(2, 0)
+    assert(due.len() == 1 and due[0].callback == 20, "a canceled task ran: {due.len()}")
+}
+
+// A canceled task frees its slot once for its replacement, whether it was settled or not.
+fn task_slots(dir: String) {
+    let regions: List<u32?> = [none, some(2)]
+    for region in regions {
+        var h = ServiceHost.new(dir.copy(), "{dir}/plugins", 7, false, TestWorld {})
+        _ = h.add_plugin("homes", "{dir}/plugins/homes", CAPS_GRANTED)
+        h.scheduler = Scheduler.new(3)
+        let scope = if region == none { SCOPE_GLOBAL } else { SCOPE_REGION }
+        var task = AbiHandle { raw: 0 }
+        var count = 0u32
+        let first = h.begin("homes", SCOPE_GLOBAL, none, false, [])
+        for i in 0u32..2 { assert(h.task_schedule(first, TASK_OWNER_GLOBAL, 0, 9, 0, i, [], mut task) == STATUS_OK) }
+        _ = h.end(first)
+        let ctx = h.begin("homes", scope, region, false, [])
+        assert(h.task_schedule(ctx, TASK_OWNER_GLOBAL, 0, 9, 0, 5, [], mut task) == STATUS_OK)
+        var over = AbiHandle { raw: 0 }
+        assert(h.task_schedule(ctx, TASK_OWNER_GLOBAL, 0, 9, 0, 6, [], mut over) == STATUS_BAD_ARGUMENT)
+        assert(h.task_cancel(ctx, task) == STATUS_OK)
+        assert(h.task_cancel_all(ctx, mut count) == STATUS_OK and count == 2)
+        for i in 0u32..3 { assert(h.task_schedule(ctx, TASK_OWNER_GLOBAL, 0, 9, 0, i, [], mut task) == STATUS_OK) }
+        assert(h.task_schedule(ctx, TASK_OWNER_GLOBAL, 0, 9, 0, 6, [], mut over) == STATUS_BAD_ARGUMENT)
+        _ = h.end(ctx)
+    }
 }
 
 fn staged_handoff(dir: String) {
@@ -2457,6 +2532,8 @@ fn world_ids(dir: String) {
 pub fn main() {
     let dir = temp_dir()!
     task_view(dir)
+    task_owners(dir)
+    task_slots(dir)
     world_ids(dir)
     aborted(dir)
     permissions()

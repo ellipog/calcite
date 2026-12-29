@@ -98,7 +98,7 @@ Resultat: [`layouts:TaskInfo`](types.md#taskinfo). Én `TaskInfo` per ventende o
 
 ## task_cancel_all
 
-Avbryter de synlige ventende oppgavene til dette programtillegget. Tilbakekallet som kjører fortsetter. Mislykkes kallet, forkastes avbruddene.
+Avbryter de synlige ventende oppgavene til denne pluginen, uansett hvem de følger, også timerne fra `@every`. Tilbakekallet som kjører fortsetter. Mislykkes kallet, forkastes avbruddene.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

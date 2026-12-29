@@ -1944,13 +1944,23 @@ typedef struct CalciteV1TaskInfo {
     uint32_t period;
     uint32_t callback;
     uint32_t owner;
+    uint64_t uuid_most;
+    uint64_t uuid_least;
+    uint64_t world;
+    int32_t chunk_x;
+    int32_t chunk_z;
 } CalciteV1TaskInfo;
-CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1TaskInfo) == 24, "CalciteV1TaskInfo is 24 bytes");
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1TaskInfo) == 56, "CalciteV1TaskInfo is 56 bytes");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1TaskInfo, task) == 0, "CalciteV1TaskInfo.task is at 0");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1TaskInfo, delay) == 8, "CalciteV1TaskInfo.delay is at 8");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1TaskInfo, period) == 12, "CalciteV1TaskInfo.period is at 12");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1TaskInfo, callback) == 16, "CalciteV1TaskInfo.callback is at 16");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1TaskInfo, owner) == 20, "CalciteV1TaskInfo.owner is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1TaskInfo, uuid_most) == 24, "CalciteV1TaskInfo.uuid_most is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1TaskInfo, uuid_least) == 32, "CalciteV1TaskInfo.uuid_least is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1TaskInfo, world) == 40, "CalciteV1TaskInfo.world is at 40");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1TaskInfo, chunk_x) == 48, "CalciteV1TaskInfo.chunk_x is at 48");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1TaskInfo, chunk_z) == 52, "CalciteV1TaskInfo.chunk_z is at 52");
 
 /* What `data_folder_stat` found. */
 typedef struct CalciteV1DataFolderStat {
@@ -4692,8 +4702,8 @@ CALCITE_V1_IMPORT("task_queued") int32_t calcite_v1_task_queued(uint64_t ctx, ui
  * callback. (ID 455)
  */
 CALCITE_V1_IMPORT("task_pending") int32_t calcite_v1_task_pending(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
-/* Cancels this plugin's visible pending runs. The current callback continues. A failed call
- * discards the cancellations. (ID 456)
+/* Cancels this plugin's visible pending runs, whoever they follow, and the timers of `@every` too.
+ * The current callback continues. A failed call discards the cancellations. (ID 456)
  */
 CALCITE_V1_IMPORT("task_cancel_all") int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);
 

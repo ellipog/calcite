@@ -1835,7 +1835,7 @@ Como é um estado de bloco, igual onde quer que ele seja colocado. 96 bytes, com
 
 ### TaskInfo
 
-Uma tarefa pendente do plugin que fez a chamada. 24 bytes, com alinhamento de 8.
+Uma tarefa pendente do plugin que fez a chamada. 56 bytes, com alinhamento de 8.
 
 | Campo | Tipo | Deslocamento | Significado |
 | --- | --- | --- | --- |
@@ -1844,6 +1844,11 @@ Uma tarefa pendente do plugin que fez a chamada. 24 bytes, com alinhamento de 8.
 | `period` | `u32` | 12 | Ticks entre execuções, 0 para uma execução única. |
 | `callback` | `u32` | 16 | O número do callback. |
 | `owner` | `u32` | 20 | O tipo de proprietário, um `TaskOwner`. |
+| `uuid_most` | `u64` | 24 | A metade mais significativa do UUID do jogador ou da entidade, ou 0 com outro dono. |
+| `uuid_least` | `u64` | 32 | A metade menos significativa do UUID do jogador ou da entidade, ou 0 com outro dono. |
+| `world` | `u64` | 40 | O handle do mundo do chunk, ou 0 com outro dono e se o mundo não estiver carregado. |
+| `chunk_x` | `i32` | 48 | A coordenada X do chunk, ou 0 com outro dono. |
+| `chunk_z` | `i32` | 52 | A coordenada Z do chunk, ou 0 com outro dono. |
 
 ### DataFolderStat
 
