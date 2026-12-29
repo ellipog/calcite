@@ -98,7 +98,7 @@ fn aim(eyes: Location, target: Aabb) -> RayHit? {
 
 `contains` inclui as faces de coordenadas mínimas e exclui as de coordenadas máximas. `ray_trace` retorna a primeira face ao alcance ou a face de saída quando o raio parte de dentro da caixa. Se o raio não atingir nenhuma face ou a direção for um vetor nulo, retorna `none`. Só a caixa indicada é testada. Os blocos no caminho não interrompem o raio. `player_location` fica nos pés do jogador, então suba `y` até os olhos antes de mirar: 1,62 blocos para um jogador em pé.
 
-`block_path(start, end, limit)` percorre blocos inteiros, incluindo os das duas pontas. Uma coordenada inválida ou um caminho com mais de `limit` blocos resulta em `none`. Use `next()` para obter cada posição e `remaining()` para saber quantas faltam. Ao cruzar várias faces ao mesmo tempo, avança por Z, depois por Y e por fim por X. Não lê blocos nem carrega chunks.
+`block_path(start, end, limit)` percorre blocos inteiros, incluindo os das duas pontas. Uma coordenada inválida ou um caminho com mais de `limit` blocos resulta em `none`. Percorra-o com `for` ou chame `next()` para obter cada posição. `remaining()` informa quantas faltam. Ao cruzar várias faces ao mesmo tempo, avança por Z, depois por Y e por fim por X. Um ponto sobre uma face pertence ao bloco do lado de maior coordenada. Por isso, um caminho que termina onde `live_clip` atingiu uma face leste, sul ou superior não inclui o bloco atingido. Não lê blocos nem carrega chunks.
 
 ## O mundo inteiro {#the-whole-world}
 

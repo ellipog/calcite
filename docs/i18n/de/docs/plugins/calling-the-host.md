@@ -98,7 +98,7 @@ fn aim(eyes: Location, target: Aabb) -> RayHit? {
 
 `contains` schließt die Flächen an den kleineren Koordinaten ein und die an den größeren aus. `ray_trace` liefert die erste Fläche in Reichweite, bei einem Start im Inneren die Austrittsfläche. Bei einem Fehlschuss oder einem Nullvektor als Richtung ist das Ergebnis `none`. Geprüft wird nur der angegebene Quader. Blöcke im Weg halten den Strahl nicht auf. `player_location` liegt an den Füßen des Spielers. Erhöhe `y` vor dem Zielen also auf Augenhöhe, bei einem stehenden Spieler um 1,62 Blöcke.
 
-`block_path(start, end, limit)` durchläuft ganze Blöcke einschließlich der beiden Endpunkte. Bei einer ungültigen Koordinate oder mehr als `limit` Blöcken erhältst du `none`. `next()` liefert die nächste Position, `remaining()` die Anzahl der übrigen. Trifft die Linie mehrere Flächen zugleich, folgt sie erst Z, dann Y und zuletzt X. Dabei werden weder Blöcke gelesen noch Chunks geladen.
+`block_path(start, end, limit)` durchläuft ganze Blöcke einschließlich der beiden Endpunkte. Bei einer ungültigen Koordinate oder mehr als `limit` Blöcken erhältst du `none`. Durchlaufe das Ergebnis mit `for` oder rufe für jede Position `next()` auf. `remaining()` liefert die Anzahl der übrigen. Trifft die Linie mehrere Flächen zugleich, folgt sie erst Z, dann Y und zuletzt X. Ein Punkt auf einer Fläche gehört zum Block auf der Seite mit der höheren Koordinate. Endet die Linie dort, wo `live_clip` eine Ost-, Süd- oder Oberseite getroffen hat, fehlt deshalb der getroffene Block. Dabei werden weder Blöcke gelesen noch Chunks geladen.
 
 ## Zugriff auf die gesamte Welt {#the-whole-world}
 

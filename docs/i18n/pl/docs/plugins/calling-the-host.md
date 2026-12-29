@@ -98,7 +98,7 @@ fn aim(eyes: Location, target: Aabb) -> RayHit? {
 
 `contains` uwzględnia ściany o najmniejszych współrzędnych i pomija ściany o największych współrzędnych. `ray_trace` zwraca pierwszą ścianę w zasięgu, a gdy promień wychodzi ze środka, ścianę wyjściową. Jeśli promień nie trafi lub kierunek jest wektorem zerowym, zwraca `none`. Sprawdzany jest tylko wskazany prostopadłościan. Bloki po drodze nie zatrzymują promienia. `player_location` to pozycja stóp gracza, więc przed celowaniem podnieś `y` do wysokości oczu, o 1,62 bloku dla stojącego gracza.
 
-`block_path(start, end, limit)` przechodzi przez całe bloki, licząc też bloki na obu końcach. Przy nieprawidłowej współrzędnej lub trasie dłuższej niż `limit` bloków zwraca `none`. Wywołaj `next()` dla każdej pozycji, a `remaining()` dla liczby pozostałych pozycji. Przy jednoczesnym przecięciu kilku ścian kolejność osi to Z, Y, X. Przejście nie odczytuje bloków ani nie wczytuje chunków.
+`block_path(start, end, limit)` przechodzi przez całe bloki, licząc też bloki na obu końcach. Przy nieprawidłowej współrzędnej lub trasie dłuższej niż `limit` bloków zwraca `none`. Użyj pętli `for` albo wywołuj `next()` dla każdej pozycji. `remaining()` podaje liczbę pozostałych pozycji. Przy jednoczesnym przecięciu kilku ścian kolejność osi to Z, Y, X. Punkt na ścianie należy do bloku po stronie większej współrzędnej. Dlatego trasa zakończona tam, gdzie `live_clip` trafił w ścianę wschodnią, południową lub górną, pomija trafiony blok. Przejście nie odczytuje bloków ani nie wczytuje chunków.
 
 ## Dostęp do całego świata {#the-whole-world}
 

@@ -98,7 +98,7 @@ fn aim(eyes: Location, target: Aabb) -> RayHit? {
 
 `contains` räknar med sidorna vid de lägsta koordinaterna och utesluter dem vid de högsta. `ray_trace` ger den första sidan inom räckhåll, eller utgångssidan om strålen börjar inne i lådan. Vid en miss eller en nollvektor som riktning blir svaret `none`. Bara den angivna lådan testas. Block i vägen stoppar inte strålen. `player_location` är vid spelarens fötter, så höj `y` till ögonen innan du siktar, med 1,62 block för en spelare som står.
 
-`block_path(start, end, limit)` går genom hela block, inklusive blocken i båda ändarna. En ogiltig koordinat eller en väg med fler än `limit` block ger `none`. Anropa `next()` för varje position och `remaining()` för antalet som återstår. Om linjen korsar flera sidor samtidigt går den först längs Z, sedan Y och sist X. Den läser inga block och laddar inga chunks.
+`block_path(start, end, limit)` går genom hela block, inklusive blocken i båda ändarna. En ogiltig koordinat eller en väg med fler än `limit` block ger `none`. Gå igenom den med `for`, eller anropa `next()` för varje position. `remaining()` ger antalet som återstår. Om linjen korsar flera sidor samtidigt går den först längs Z, sedan Y och sist X. En punkt på en sida hör till blocket på sidan med högst koordinat. En väg som slutar där `live_clip` träffade en öst-, syd- eller ovansida tar därför inte med det träffade blocket. Den läser inga block och laddar inga chunks.
 
 ## Hela världen {#the-whole-world}
 
