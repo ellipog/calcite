@@ -79,6 +79,7 @@ pub struct TickPlace {
     /// Where the players who aren't spectators are, dead ones among them till they respawn, as
     /// `ChunkMap.anyPlayerCloseEnoughTo` counts them for fire (CAL-1009).
     pub unspectating: List<(f64, f64, f64)> = List<(f64, f64, f64)>()
+    pub unspectating_sorted: bool = false
     /// Where all the level's players are, spectators and the dead among them, as
     /// `ServerLevel.sendParticles` sends to each of them (CAL-1017).
     pub everyone: List<(f64, f64, f64)> = List<(f64, f64, f64)>()
@@ -571,8 +572,46 @@ impl TickPlace {
         let fy = f64(y)
         let fz = f64(z)
         let n = self.unspectating.len()
+        if n == 0usize {
+            return false
+        }
         unsafe {
             let up = self.unspectating.as_ptr()
+            if self.unspectating_sorted and n >= 16usize {
+                let lo_x = fx - radius
+                let hi_x = fx + radius
+                var lo = 0usize
+                var hi = n
+                while lo < hi {
+                    let mid = (lo + hi) >> 1usize
+                    if up.add(mid).read().0 < lo_x {
+                        lo = mid + 1usize
+                    } else {
+                        hi = mid
+                    }
+                }
+                var i = lo
+                while i < n {
+                    let (px, py, pz) = up.add(i).read()
+                    if px > hi_x {
+                        break
+                    }
+                    i += 1
+                    let dz = pz - fz
+                    if dz.abs() > radius { continue }
+                    let dy = py - fy
+                    if dy.abs() > radius { continue }
+                    let dx = px - fx
+                    let d2 = dx * dx + dy * dy + dz * dz
+                    if d2 < r_lo {
+                        return true
+                    }
+                    if d2 <= r_hi and d2.sqrt() < radius {
+                        return true
+                    }
+                }
+                return false
+            }
             var i = 0usize
             while i < n {
                 let (px, py, pz) = up.add(i).read()
@@ -700,6 +739,8 @@ pub struct RandomTicks {
     next_state: List<u32>
     // Per-state secondary precomputed transition state (farmland wet=7, cave_vines berries=true, etc.).
     alt_state: List<u32>
+    // Per-state precomputed stays_alive_under result for grass/mycelium (0=false, 1=true, 2=fallback).
+    grass_alive_under: List<u8>
     // Per-block contiguous state range: if count > 0, `facts.is(s, b)` is `s >= first and s < first + count`.
     block_first_state: List<u32>
     block_state_count: List<u32>
@@ -937,12 +978,18 @@ impl RandomTicks {
         var weather_age = List<u8>()
         var next_state = List<u32>()
         var alt_state = List<u32>()
+        var grass_alive_under = List<u8>()
         fast_flags.reserve(usize(state_count))
         state_meta.reserve(usize(state_count))
         state_val.reserve(usize(state_count))
         weather_age.reserve(usize(state_count))
         next_state.reserve(usize(state_count))
         alt_state.reserve(usize(state_count))
+        grass_alive_under.reserve(usize(state_count))
+        let grass_plain_st = facts.try_bool(grass_def, String("snowy"), false)
+        let grass_snowy_st = facts.try_bool(grass_def, String("snowy"), true)
+        let mycelium_plain_st = facts.try_bool(mycelium_def, String("snowy"), false)
+        let mycelium_snowy_st = facts.try_bool(mycelium_def, String("snowy"), true)
         let water_tag = String("minecraft:water")
         let layers_prop = String("layers")
         let dist_prop = String("distance")
@@ -1169,6 +1216,23 @@ impl RandomTicks {
             weather_age.push(wa)
             next_state.push(ns)
             alt_state.push(as_st)
+            var ga = 2u8
+            if s == 0u32 or s == snow_layer_1 or (fl & RT_SNOW_LAYER_1) != 0u8 {
+                ga = 1u8
+            } else if (fl & RT_FLUID_FULL) != 0u8 {
+                ga = 0u8
+            } else {
+                let a0 = light.dampening_into(grass_plain_st, s, UP) < 15
+                let a1 = light.dampening_into(grass_snowy_st, s, UP) < 15
+                let a2 = light.dampening_into(mycelium_plain_st, s, UP) < 15
+                let a3 = light.dampening_into(mycelium_snowy_st, s, UP) < 15
+                if a0 and a1 and a2 and a3 {
+                    ga = 1u8
+                } else if not a0 and not a1 and not a2 and not a3 {
+                    ga = 0u8
+                }
+            }
+            grass_alive_under.push(ga)
         }
         return RandomTicks {
             light: light,
@@ -1204,6 +1268,7 @@ impl RandomTicks {
             weather_age: weather_age,
             next_state: next_state,
             alt_state: alt_state,
+            grass_alive_under: grass_alive_under,
             block_first_state: block_first_state,
             block_state_count: block_state_count,
             vine_id: vine_id,
@@ -1442,13 +1507,18 @@ impl RandomTicks {
     /// the tick's order, up to where it knows, and is false wherever the tick may change
     /// something. The worker reads without asking for chunks, puts its random back after, and
     /// runs the tick only where this is true, so the tick draws and reads as the level would.
+    pub fn block_idle_direct_ok(self, facts: Facts, state: u32) -> bool {
+        let kind = self.kinds[usize(facts.block(state))]
+        return kind != DRIPSTONE and kind != SPELEOTHEM
+    }
+
     pub fn block_idle<L: SpawnLevel + RandomSource + BlockAccess + BlockLevel>(self, e: Env, level: mut L, state: u32, x: i32, y: i32, z: i32) -> bool {
         let Env { facts: f, .. } = e
         let block = f.block(state)
         let kind = self.kinds[usize(block)]
         return match kind {
             LIQUID => lava_idle(level, x, y, z),
-            ICE => level.light(false, x, y, z) <= i32(self.state_val[usize(state)]),
+            ICE => self.state_val[usize(state)] != 255u8 and level.light(false, x, y, z) <= i32(self.state_val[usize(state)]),
             SNOW_LAYER => level.light(false, x, y, z) <= 11,
             SUGAR_CANE => self.cane_idle_fast(f, level, state, x, y, z),
             CACTUS => self.cactus_idle_fast(f, level, state, x, y, z),
@@ -1534,13 +1604,111 @@ impl RandomTicks {
                 return
             }
         }
+        var spread_mode = level.chunk_spread_mode(x, y, z)
+        let interior = spread_mode == 2u8
+        let cx = x >> 4
+        let cz = z >> 4
+        if let seed0 = level.raw_lcg_seed() {
+            var seed = seed0
+            var dirty = true
+            for _ in 0..4 {
+                if not dirty {
+                    if let reloaded = level.raw_lcg_seed() {
+                        seed = reloaded
+                        dirty = true
+                    } else {
+                        let tx = x + level.next_int_below(3) - 1
+                        let ty = y + level.next_int_below(5) - 3
+                        let tz = z + level.next_int_below(3) - 1
+                        let same_c = interior or (spread_mode == 1u8 and (tx >> 4) == cx and (tz >> 4) == cz)
+                        let target = if same_c { level.chunk_state(tx, ty, tz) } else { level.spawn_state(tx, ty, tz) }
+                        if dirt_single {
+                            if target != dirt_st { continue }
+                        } else if not facts.is(target, self.dirt) { continue }
+                        let above = if same_c { level.chunk_state(tx, ty + 1, tz) } else { level.spawn_state(tx, ty + 1, tz) }
+                        if not self.stays_alive_under(facts, spreading, above) or (self.fast_flags[usize(above)] & RT_WATER) != 0u8 { continue }
+                        let snowy = (self.fast_flags[usize(above)] & RT_SNOWY) != 0u8
+                        let placed = if is_grass {
+                            if snowy { self.grass_snowy } else { self.grass_plain }
+                        } else if is_mycelium {
+                            if snowy { self.mycelium_snowy } else { self.mycelium_plain }
+                        } else {
+                            facts.try_bool(spreading, String("snowy"), snowy)
+                        }
+                        _ = level.set_block(tx, ty, tz, placed, UPDATE_ALL)
+                        if not same_c { spread_mode = 0u8 }
+                        continue
+                    }
+                }
+                var dx = 0
+                loop {
+                    seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                    let s = u32.wrap(seed >> 17)
+                    if s < 2147483646u32 {
+                        dx = i32.wrap(s % 3u32)
+                        break
+                    }
+                }
+                var dy = 0
+                loop {
+                    seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                    let s = u32.wrap(seed >> 17)
+                    if s < 2147483645u32 {
+                        dy = i32.wrap(s % 5u32)
+                        break
+                    }
+                }
+                var dz = 0
+                loop {
+                    seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                    let s = u32.wrap(seed >> 17)
+                    if s < 2147483646u32 {
+                        dz = i32.wrap(s % 3u32)
+                        break
+                    }
+                }
+                let tx = x + dx - 1
+                let ty = y + dy - 3
+                let tz = z + dz - 1
+                let same_c = interior or (spread_mode == 1u8 and (tx >> 4) == cx and (tz >> 4) == cz)
+                let target = if same_c { level.chunk_state(tx, ty, tz) } else { level.spawn_state(tx, ty, tz) }
+                if dirt_single {
+                    if target != dirt_st {
+                        continue
+                    }
+                } else if not facts.is(target, self.dirt) {
+                    continue
+                }
+                let above = if same_c { level.chunk_state(tx, ty + 1, tz) } else { level.spawn_state(tx, ty + 1, tz) }
+                if not self.stays_alive_under(facts, spreading, above) or (self.fast_flags[usize(above)] & RT_WATER) != 0u8 {
+                    continue
+                }
+                let snowy = (self.fast_flags[usize(above)] & RT_SNOWY) != 0u8
+                let placed = if is_grass {
+                    if snowy { self.grass_snowy } else { self.grass_plain }
+                } else if is_mycelium {
+                    if snowy { self.mycelium_snowy } else { self.mycelium_plain }
+                } else {
+                    facts.try_bool(spreading, String("snowy"), snowy)
+                }
+                level.set_raw_lcg_seed(seed)
+                dirty = false
+                _ = level.set_block(tx, ty, tz, placed, UPDATE_ALL)
+                if not same_c { spread_mode = 0u8 }
+            }
+            if dirty {
+                level.set_raw_lcg_seed(seed)
+            }
+            return
+        }
         for _ in 0..4 {
             // `pos.offset(nextInt(3) - 1, nextInt(5) - 3, nextInt(3) - 1)`, its arguments drawn
             // in order.
             let tx = x + level.next_int_below(3) - 1
             let ty = y + level.next_int_below(5) - 3
             let tz = z + level.next_int_below(3) - 1
-            let target = level.spawn_state(tx, ty, tz)
+            let same_c = interior or (spread_mode == 1u8 and (tx >> 4) == cx and (tz >> 4) == cz)
+            let target = if same_c { level.chunk_state(tx, ty, tz) } else { level.spawn_state(tx, ty, tz) }
             if dirt_single {
                 if target != dirt_st {
                     continue
@@ -1548,7 +1716,7 @@ impl RandomTicks {
             } else if not facts.is(target, self.dirt) {
                 continue
             }
-            let above = level.spawn_state(tx, ty + 1, tz)
+            let above = if same_c { level.chunk_state(tx, ty + 1, tz) } else { level.spawn_state(tx, ty + 1, tz) }
             if not self.stays_alive_under(facts, spreading, above) or (self.fast_flags[usize(above)] & RT_WATER) != 0u8 {
                 continue
             }
@@ -1561,6 +1729,7 @@ impl RandomTicks {
                 facts.try_bool(spreading, String("snowy"), snowy)
             }
             _ = level.set_block(tx, ty, tz, placed, UPDATE_ALL)
+            if not same_c { spread_mode = 0u8 }
         }
     }
 
@@ -1609,6 +1778,14 @@ impl RandomTicks {
         _ = facts
         if above == 0 or above == self.snow_layer_1 {
             return true
+        }
+        if state == self.grass_plain or state == self.grass_snowy or state == self.mycelium_plain or state == self.mycelium_snowy {
+            if usize(above) < self.grass_alive_under.len() {
+                let ga = unsafe { self.grass_alive_under.as_ptr().add(usize(above)).read() }
+                if ga != 2u8 {
+                    return ga != 0u8
+                }
+            }
         }
         let fl = self.fast_flags[usize(above)]
         if (fl & RT_SNOW_LAYER_1) != 0u8 {
