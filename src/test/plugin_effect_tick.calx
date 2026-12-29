@@ -5,6 +5,7 @@ module test.plugin_effect_tick
 import plugin.abi_v1.{EVENT_ENTITY_EFFECT_TICK}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.wasm.{WasmConfig}
+import registry.builtin.{builtin_entries}
 import server.link.{Link}
 import std.env.{variable}
 import std.fs.{copy_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
@@ -40,11 +41,19 @@ pub fn pulse(ctx: RegionCtx, e: Event) ! AbiError {
     let who = try ctx.entity_snapshot(entity)
     assert(who.entity == entity.raw and who.health > 0.0f32)
     let raw = e.get<u64>("effect") else fail AbiError { code: -2 }
-    let id = try ctx.id_name(RegistryEntry { raw: raw })
     let Tag.Int(ticks) = e.fields["duration"] else fail AbiError { code: -3 }
     assert(e.fields["amplifier"] == Tag.Int(0))
     let err(refused) = ctx.event_set_field("duration", to_bytes(Tag.Int(999))) else fail AbiError { code: -4 }
     assert(refused.code == STATUS_DENIED)
+    let name = try ctx.id_name(RegistryEntry { raw: raw })
+    // Absorption acts every tick. Without its action it outlives its hearts.
+    if name == "minecraft:absorption" {
+        try Event.cancel(ctx, true)
+        return
+    }
+    if name == "minecraft:raid_omen" { try Event.cancel(ctx, true) }
+    // Taking the effect off waits until this action is over.
+    if name == "minecraft:wither" { try ctx.entity_remove_effect(entity, RegistryEntry { raw: raw }) }
     let target = if let player = e.player("player") {
         let live = try ctx.player_entity(player)
         assert(live.raw == entity.raw and e.fields["flags"] == Tag.Int(0))
@@ -55,7 +64,7 @@ pub fn pulse(ctx: RegionCtx, e: Event) ! AbiError {
         if ticks == 50 { try Event.cancel(ctx, true) }
         try ctx.id_name(RegistryEntry { raw: who.kind })
     }
-    try ctx.log(LOG_LEVEL_INFO, "{target} {id} {ticks}")
+    try ctx.log(LOG_LEVEL_INFO, "{target} {name} {ticks}")
 }
 
 @on("entity_effect_tick", priority: Priority.Observe, filter: "Pigs")
@@ -74,6 +83,10 @@ fn notices(host: mut PluginHost) -> List<String> {
         if let Notice.Log(_, _, text) = n { lines.push(text.copy()) }
     }
     return lines
+}
+
+fn kind_of(name: str) -> u32 {
+    return u32.wrap(builtin_entries(7).position(|n| n == name)!)
 }
 
 fn check(rig: mut Rig, conditions: String) {
@@ -103,7 +116,7 @@ fn scene(rig: mut Rig, active: bool) -> List<String> {
 
     // No action when first given. Poison is due with 50 and 25 ticks left.
     rig.console("summon minecraft:pig 4.5 -60 4.5 \{NoAI:1b,Silent:1b,Tags:[\"subject\"]\}")
-    // A different type remains eligible for worker turns. It takes both doses.
+    // No handler asked for cows. This one takes both doses.
     rig.console("summon minecraft:cow 8.5 -60 4.5 \{NoAI:1b,Silent:1b,Tags:[\"aside\"]\}")
     rig.console("effect give @e[tag=aside] minecraft:poison 3")
     rig.console("effect give @e[tag=subject] minecraft:poison 3")
@@ -111,6 +124,25 @@ fn scene(rig: mut Rig, active: bool) -> List<String> {
     check(mut rig, "if entity @e[tag=aside,nbt=\{Health:8.0f\}]")
     let left = if active { 9 } else { 8 }
     check(mut rig, "if entity @e[tag=subject,nbt=\{Health:{left}.0f\}] unless data entity @e[tag=subject,limit=1] active_effects[0]")
+    assert(rig.server.effect_ticks_heard_for_test(0, kind_of("pig")) == (active, active))
+    assert(rig.server.effect_ticks_heard_for_test(0, kind_of("cow")) == (active, false))
+
+    // Wither is due with 80 and 40 ticks left. The handler takes it off at the first.
+    rig.console("effect give @e[tag=subject] minecraft:wither 4")
+    rig.console("effect give Steve minecraft:wither 4 0 true")
+    rig.tick_n(81)
+    check(mut rig, "if entity @e[tag=subject,nbt=\{Health:{if active { 8 } else { 6 }}.0f\}] unless data entity @e[tag=subject,limit=1] active_effects[0]")
+    check(mut rig, "if entity @a[name=Steve,nbt=\{Health:8.0f\}] unless data entity Steve active_effects[0]")
+
+    rig.console("effect give Steve minecraft:absorption 5 0 true")
+    rig.tick_n(2)
+    rig.console("damage Steve 4 minecraft:generic")
+    rig.tick_n(4)
+    check(mut rig, "if entity @a[name=Steve,nbt=\{Health:8.0f\}] {if active { "if" } else { "unless" }} data entity Steve active_effects[0]")
+    rig.console("effect clear Steve")
+    rig.console("effect give Steve minecraft:raid_omen 1 0 true")
+    rig.tick_n(21)
+    check(mut rig, "unless data entity Steve active_effects[0]")
     let driver = mut rig.server.driver.value else panic("missing effect tick driver")
     let got = notices(mut driver.host)
     if active {
@@ -118,6 +150,8 @@ fn scene(rig: mut Rig, active: bool) -> List<String> {
             "Steve minecraft:regeneration 100", "Steve minecraft:regeneration 50",
             "minecraft:pig minecraft:poison 50", "pig cancelled true",
             "minecraft:pig minecraft:poison 25", "pig cancelled false",
+            "Steve minecraft:wither 80", "minecraft:pig minecraft:wither 80", "pig cancelled false",
+            "Steve minecraft:raid_omen 1",
         ], "effect ticks {got}")
     } else {
         assert(got.is_empty(), "unexpected effect ticks {got}")
@@ -143,14 +177,14 @@ fn exercise(dir: String, active: bool, replay: bool) {
         assert(report.same(), report.to_string())
         let driver = mut server.driver.value else panic("missing replay driver")
         let got = notices(mut driver.host)
-        assert(got.len() == 6 and got.join("\n") == read_text("{dir}/events")!!, "effect tick replay changed {got}")
+        assert(got.len() == 10 and got.join("\n") == read_text("{dir}/events")!!, "effect tick replay changed {got}")
         driver.host.shutdown()
         return
     }
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     let trace = scene(mut rig, active)
-    assert(trace.len() == (if active { 6usize } else { 0usize }), "effect ticks {trace}")
+    assert(trace.len() == (if active { 10usize } else { 0usize }), "effect ticks {trace}")
     stopped(mut rig)
     if active {
         write_text("{dir}/events", trace.join("\n"))!
@@ -179,7 +213,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
-            assert(build_plugin(dir.copy(), "pulses", String(PULSES), "\"events\"", runtime == "wasm", "1.95"))
+            assert(build_plugin(dir.copy(), "pulses", String(PULSES), "\"events\", \"world_write\"", runtime == "wasm", "1.95"))
         }
         if not published(dir.copy(), publish, runtime) {
             run_child("plugin_effect_tick", "CALCITE_EFFECT_TICK_CONTROL", dir.copy(), true)
