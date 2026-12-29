@@ -302,7 +302,7 @@ Ein Spieler hat in einen geöffneten Behälter oder in sein Inventar geklickt. D
 | `button` | `i32` | nein | Die Maustaste oder Taste der Schnellzugriffsleiste. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nein | Die mit dem Klick ausgeführte Aktion. |
 | `carried` | `item` | nein | Der Stapel am Mauszeiger. Entfällt bei leerem Stapel. Optional. |
-| `reserved_view` | `i64` | nein | Die Ansichtsnummer des reservierten Menüs, das nur Entnahmen zulässt. Seit 1.62. Optional. |
+| `reserved_view` | `i64` | nein | Die Ansichtsnummer des reservierten Menüs. Seit 1.62. Optional. |
 | `reserved_by` | `str` | nein | Das Plugin, dem die reservierte Ansicht gehört. Seit 1.62. Optional. |
 | `loot_prepare` | `bool` | nein | Beim zweiten Aufruf `true`. Nur der Besitzer erhält diesen Aufruf, sobald die übrigen Prüfungen erfolgreich waren. Seit 1.62. Optional. |
 | `loot_approve` | `bool` | ja | Nur der Besitzer kann den Klick genehmigen. Er muss bei beiden Aufrufen `true` setzen und kann die Genehmigung mit `false` zurücknehmen. Seit 1.62. Optional. |

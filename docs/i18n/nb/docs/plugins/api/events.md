@@ -302,7 +302,7 @@ En spiller klikket i en åpen beholder eller i inventaret sitt. Dette omfatter o
 | `button` | `i32` | nei | Museknappen eller tasten for hotbaren. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nei | Hva klikket gjør. |
 | `carried` | `item` | nei | Stabelen på markøren. Utelates hvis den er tom. Valgfritt. |
-| `reserved_view` | `i64` | nei | Visningsnummeret til den reserverte menyen som bare tillater uttak. Fra og med 1.62. Valgfritt. |
+| `reserved_view` | `i64` | nei | Visningsnummeret til den reserverte menyen. Fra og med 1.62. Valgfritt. |
 | `reserved_by` | `str` | nei | Programtillegget som eier den reserverte visningen. Fra og med 1.62. Valgfritt. |
 | `loot_prepare` | `bool` | nei | Er `true` ved det andre kallet. Bare eieren får dette kallet etter at de andre kontrollene er bestått. Fra og med 1.62. Valgfritt. |
 | `loot_approve` | `bool` | ja | Bare eieren kan godkjenne klikket. Eieren må sette `true` i begge kallene og kan trekke godkjenningen tilbake med `false`. Fra og med 1.62. Valgfritt. |

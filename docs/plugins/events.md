@@ -647,11 +647,15 @@ Both `loot_action` and `loot_result` use the `LootAction` enum. Only the owner g
 
 By default, the withdrawal check covers all the owner's tracked take-only menus (`take` nonzero, `put` zero). To limit it to particular keys passed to `inventory_track_virtual`, set `reserved_loot_view = 7` or `reserved_loot_view = [7, 9]` at the top level of `plugin.toml`. You can specify 1 to 32 nonnegative integer keys.
 
-For these menus, check `reserved_by` and `reserved_view` in `"inventory_click"` (API 1.62). Only the owner can approve the click. It must set `loot_approve = true` on both calls. After the other checks pass, the owner alone gets the second call with `loot_prepare = true`. Record a pending withdrawal before approving that call. To withdraw approval on either call, set `loot_approve = false` before returning. Save the actual slot contents from the matching `"virtual_menu"` notification before allowing another withdrawal.
+To protect deposits and withdrawals in the same menu, set `reserved_loot_deposits = true` at the top level of `plugin.toml` and list the keys in `reserved_loot_view`. The same checks then cover tracked menus with a listed key and nonzero `put` and `take` masks. The default is `false`. Check the server build before enabling deposits. Older builds can ignore this setting even if they support API 1.62.
+
+On the private `loot_prepare` call for a two-way menu, `inventory` is a read-only preview of the top slots after the proposed click. Refuse the click if you cannot save those slots. The preview does not confirm a transfer.
+
+For these menus, check `reserved_by` and `reserved_view` in `"inventory_click"` (API 1.62). Only the owner can approve the click. It must set `loot_approve = true` on both calls. After the other checks pass, the owner alone gets the second call with `loot_prepare = true`. Record a pending transfer before approving that call. To withdraw approval on either call, set `loot_approve = false` before returning. Save the actual slot contents from the matching `"virtual_menu"` notification before allowing another transfer.
 
 For reserved opens and clicks, any error from a handler that can veto the action counts as a veto. Missing approval also stops the action.
 
-On busy ticks, Calcite can defer reserved opens and clicks, along with the owner's one-shot player tasks. Queued actions stay in order for each connection.
+On busy ticks, Calcite can defer reserved opens and clicks, along with the owner's one-shot player tasks. Queued actions stay in order for each connection. Calcite rejects stale shift-clicks that would deposit items from the player's inventory or withdraw items from a menu slot that has changed.
 
 Set `inventory_events_actor_only = true` in `plugin.toml` only if `container_open`, `inventory_click` and `virtual_menu` can work with just the acting player in the player list. A broadcast uses the shorter list only if every enabled plugin listening to that event opts in.
 

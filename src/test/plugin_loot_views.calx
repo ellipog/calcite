@@ -1,5 +1,5 @@
 /// An unopened table stays on the block. Every guard sees the request,
-/// but only the owner can ask for loot or confirm a staged withdrawal.
+/// but only the owner can ask for loot or confirm a staged transfer.
 module test.plugin_loot_views
 
 import plugin.loader.{Notice}
@@ -71,6 +71,10 @@ pub fn request(ctx: RegionCtx, e: Event) ! AbiError {
     }
 }
 
+fn two_way(name: String) -> bool {
+    return name == "Steve" or name == "Alex" or name == "Ada"
+}
+
 @task
 pub fn present(ctx: RegionCtx, payload: List<u8>) ! AbiError {
     let Tag.Long(raw) = try from_bytes(payload) else fail AbiError { code: -1 }
@@ -80,7 +84,9 @@ pub fn present(ctx: RegionCtx, payload: List<u8>) ! AbiError {
     for i in 0u32..19u32 {
         try ctx.inventory_set(top, i, to_bytes(parse_snbt("\{id:'minecraft:diamond',count:1\}")!))
     }
-    try ctx.inventory_set_virtual_interactive(top, 0, 524287)
+    let name = try ctx.player_name(Player { raw: u64.wrap(raw) })
+    let storage = two_way(name)
+    try ctx.inventory_set_virtual_interactive(top, if storage { 524287 } else { 0 }, 524287)
 }
 
 @on("inventory_click")
@@ -91,7 +97,16 @@ pub fn approve(ctx: RegionCtx, e: Event) ! AbiError {
     let slot = e.get<i32>("slot") else fail AbiError { code: -1 }
     if slot == 2 { return }
     let prepare = e.get<bool>("loot_prepare") ?? false
-    if prepare { try ctx.log(LOG_LEVEL_INFO, "prepare") }
+    if prepare {
+        let p = e.player("player") else fail AbiError { code: -1 }
+        let name = try ctx.player_name(p)
+        let storage = two_way(name)
+        let raw = e.get<u64>("inventory") else fail AbiError { code: -1 }
+        let preview = Inventory { raw: raw }
+        if (try ctx.inventory_size(preview)) != (if storage { 27 } else { 0 }) { fail AbiError { code: -1 } }
+        if slot == 54 and (try ctx.inventory_get(preview, 0)).is_empty() { fail AbiError { code: -1 } }
+        try ctx.log(LOG_LEVEL_INFO, "prepare")
+    }
     var edit = e.copy()
     let err(bad) = edit.set(ctx, "loot_approve", 2i8) else fail AbiError { code: -1 }
     if bad.code != STATUS_BAD_ARGUMENT { fail bad }
@@ -104,7 +119,11 @@ pub fn changed(ctx: RegionCtx, e: Event) ! AbiError {
     let phase = e.get<u32>("phase")
     if phase == some(VIRTUAL_MENU_PHASE_OPENED) { try ctx.log(LOG_LEVEL_INFO, "opened") }
     if phase == some(VIRTUAL_MENU_PHASE_REJECTED) { try ctx.log(LOG_LEVEL_INFO, "rejected") }
-    if phase == some(VIRTUAL_MENU_PHASE_CLICK) { try ctx.log(LOG_LEVEL_INFO, "moved") }
+    if phase == some(VIRTUAL_MENU_PHASE_CLICK) {
+        let p = e.player("player") else fail AbiError { code: -1 }
+        let name = try ctx.player_name(p)
+        try ctx.log(LOG_LEVEL_INFO, if name == "Ada" { String("moved Ada") } else { String("moved") })
+    }
 }
 "#
 
@@ -343,18 +362,23 @@ fn late_views(dir: String) {
     assert(answer(mut rig, "data get entity Ada Pos[1]") == airborne, "movement overtook the waiting click")
     // The second runs a tick later where the first took the time there was.
     var approvals = 0
+    var received = 0
     for _ in 0..4 {
         late(mut rig)
         let driver = mut rig.server.driver.value else panic("no plugins")
         for n in driver.host.take_notices() {
             match n {
-                Notice.Log(_, _, line) => if line == "prepare" { approvals += 1 },
+                Notice.Log(_, _, line) => {
+                    if line == "prepare" { approvals += 1 }
+                    if line == "moved Ada" { received += 1 }
+                },
                 Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
                 _ => {},
             }
         }
         if approvals >= 2 { break }
     }
+    assert(received == 1, "the two-way owner should see the committed click even after the tick cutoff")
     assert(approvals == 2, "both overdue clicks should run by the next tick with room")
     assert(not rig.clients[a].closed, "kicked with a landing in the queue")
     let y = answer(mut rig, "data get entity Ada Pos[1]")
@@ -432,6 +456,28 @@ fn check_views(dir: String) {
             assert(bag.contains("diamond"), bag)
         }
     }
+    // Steve can fill the slot he emptied. An old deposit must never
+    // borrow the withdrawal burst, even with the cursor clear.
+    let burst = rig.clients[at].state_id
+    rig.send(at, click_slot(id, burst, 4, 0i8, 1))
+    rig.send(at, click_slot(id, burst, 54, 0i8, 1))
+    rig.tick_n(4)
+    expect(mut rig, ["click", "prepare", "moved"])
+    let before = answer(mut rig, "data get entity Steve Inventory")
+    assert(before.contains("emerald") and before.contains("count: 2"), before)
+    let fresh = rig.clients[at].state_id
+    rig.send(at, click_slot(id, fresh, 54, 0i8, 1))
+    rig.send(at, click_slot(id, fresh, 0, 0i8, 1))
+    rig.tick_n(4)
+    expect(mut rig, ["click", "prepare", "moved"])
+    let stored = answer(mut rig, "data get entity Steve Inventory")
+    assert(not stored.contains("emerald") and stored.contains("count: 2"), stored)
+    let next = rig.clients[at].state_id
+    rig.send(at, click_slot(id, next, 0, 0i8, 1))
+    rig.tick_n(3)
+    expect(mut rig, ["click", "prepare", "moved"])
+    let returned = answer(mut rig, "data get entity Steve Inventory")
+    assert(returned.contains("emerald") and returned.contains("count: 2"), returned)
     simultaneous(mut rig)
 
     // A guard can veto just the menu, after the block request succeeded.
@@ -468,7 +514,7 @@ fn check_views(dir: String) {
         } else {
             expect(mut rig, [])
         }
-        assert(bag.contains("count: 2"), bag)
+        assert(bag.contains("count: 3"), bag)
     }
     stopped(mut rig)
 }
@@ -508,7 +554,7 @@ pub fn main() {
             }
             let file = join(plugins.copy(), "treasure.toml")
             let manifest = read_text(file.copy())!!
-            write_text(file, "{manifest}reserved_loot = [\"minecraft:chest=minecraft:chests/\"]\nreserved_loot_view = [9, 7]\ninventory_events_actor_only = true\n")!
+            write_text(file, "{manifest}reserved_loot = [\"minecraft:chest=minecraft:chests/\"]\nreserved_loot_view = [9, 7]\nreserved_loot_deposits = true\ninventory_events_actor_only = true\n")!
         }
         if let root = variable(publish) {
             make_dir_all(root.copy())!
