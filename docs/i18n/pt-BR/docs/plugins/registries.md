@@ -507,6 +507,26 @@ pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
 
 Com `live`, `JukeboxSong.live` e `Instrument.live` leem o arquivo do pacote selecionado de maior prioridade que o contém. Se o arquivo não existir, retornam `not_found`. Use `JukeboxSong.read` ou `Instrument.read` se já tiver o JSON. Em um `ItemEdit`, `set_song` recebe a chave da música e `song_of` lê a chave em vigor. `InstrumentRef.set` e `InstrumentRef.read` também aceitam um `Instrument<Tag>` definido no próprio item. As referências são verificadas ao criar o item.
 
+## Conjuntos de sons dos blocos {#block-sound-sets}
+
+Um `BlockSoundSet` pode definir sons diferentes para quebrar, pisar, colocar, bater e aterrissar em um bloco. Cada som é opcional e aceita um `SoundEvent` por nome ou definido diretamente. Tanto `volume` (de 0,00001 a 10) quanto `pitch` (de 0,00001 a 2) têm valor padrão 1.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.sounds.{BlockSoundSet, SoundEvent}
+import std.json.{Json}
+
+pub fn softer_amethyst(ctx: LiveCtx) -> Json ! AbiError {
+    var sounds = try BlockSoundSet.live(ctx, "minecraft:amethyst_block")
+    sounds.volume = 0.75f32
+    sounds.step_sound = some(SoundEvent.Named("minecraft:block.note_block.pling"))
+    sounds.place_sound = some(SoundEvent.Inline("minecraft:block.glass.place", some(12.0f32)))
+    return try sounds.json()
+}
+```
+
+Com `live`, `BlockSoundSet.live` lê o arquivo de maior prioridade para uma chave. Se o arquivo estiver ausente, retorna `not_found`. Use `BlockSoundSet.read` para o JSON que você já tem. Salve o resultado deste exemplo como `data/minecraft/block_sound_set/amethyst_block.json` em um data pack. Editar a definição não altera o mundo em execução. Consultar o arquivo pela chave não indica qual conjunto um estado de bloco usa.
+
 ## Em um data pack {#in-a-data-pack}
 
 Os arquivos no `data/` de um plugin, e em qualquer outro data pack, podem citar pelo ID os blocos, itens, componentes, fluidos e tipos de entidade do plugin, em receitas, tags, tabelas de saque, progressos, encantamentos e transformadores de blocos.

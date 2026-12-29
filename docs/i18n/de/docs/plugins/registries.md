@@ -507,6 +507,26 @@ pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
 
 Mit `live` lesen `JukeboxSong.live` und `Instrument.live` die Datei aus dem ausgewählten Paket mit der höchsten Priorität, das sie enthält. Fehlt sie, erhältst du `not_found`. Vorhandenes JSON liest du mit `JukeboxSong.read` oder `Instrument.read`. Bei einem `ItemEdit` setzt `set_song` den Schlüssel des Titels und `song_of` liest den wirksamen Schlüssel. `InstrumentRef.set` und `InstrumentRef.read` unterstützen auch ein direkt im Gegenstand definiertes `Instrument<Tag>`. Beim Erstellen des Gegenstands werden die Verweise geprüft.
 
+## Geräuschgruppen für Blöcke {#block-sound-sets}
+
+Ein `BlockSoundSet` kann eigene Geräusche für das Abbauen, Betreten, Platzieren und Anschlagen eines Blocks sowie für die Landung darauf festlegen. Jedes Geräusch ist optional und kann als benanntes oder direkt definiertes `SoundEvent` angegeben werden. `volume` (0,00001 bis 10) und `pitch` (0,00001 bis 2) haben beide den Standardwert 1.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.sounds.{BlockSoundSet, SoundEvent}
+import std.json.{Json}
+
+pub fn softer_amethyst(ctx: LiveCtx) -> Json ! AbiError {
+    var sounds = try BlockSoundSet.live(ctx, "minecraft:amethyst_block")
+    sounds.volume = 0.75f32
+    sounds.step_sound = some(SoundEvent.Named("minecraft:block.note_block.pling"))
+    sounds.place_sound = some(SoundEvent.Inline("minecraft:block.glass.place", some(12.0f32)))
+    return try sounds.json()
+}
+```
+
+Mit `live` liest `BlockSoundSet.live` die Datei mit der höchsten Priorität für einen Schlüssel. Fehlt sie, lautet der Fehler `not_found`. Bereits vorliegendes JSON liest `BlockSoundSet.read`. Speichere die Ausgabe dieses Beispiels als `data/minecraft/block_sound_set/amethyst_block.json` in einem Datenpaket. Das Bearbeiten der Definition verändert die laufende Welt nicht. Aus dem Dateischlüssel geht nicht hervor, welche Geräuschgruppe ein Blockzustand verwendet.
+
 ## In einem Datenpaket {#in-a-data-pack}
 
 Dateien im Ordner `data/` eines Plugins und in anderen Datenpaketen können dessen Blöcke, Gegenstände, Komponenten, Flüssigkeiten und Entitätstypen anhand ihrer IDs verwenden. Dies gilt für Rezepte, Tags, Beutetabellen, Fortschritte, Verzauberungen und Blocktransformationen.

@@ -507,6 +507,26 @@ pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
 
 Med `live` läser `JukeboxSong.live` och `Instrument.live` filen från det valda paket med högst prioritet som innehåller den. Om filen saknas får du `not_found`. Använd `JukeboxSong.read` eller `Instrument.read` för JSON du redan har. På en `ItemEdit` anger `set_song` låtens nyckel och `song_of` läser den nyckel som gäller. `InstrumentRef.set` och `InstrumentRef.read` stöder även ett `Instrument<Tag>` som definieras direkt i föremålet. Referenserna kontrolleras när du bygger föremålet.
 
+## Ljuduppsättningar för block {#block-sound-sets}
+
+Ett `BlockSoundSet` kan ange olika ljud när man förstör, går på, placerar, slår på eller landar på ett block. Varje ljud är valfritt och kan vara ett `SoundEvent` som anges med namn eller definieras direkt. Både `volume` (0,00001 till 10) och `pitch` (0,00001 till 2) har standardvärdet 1.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.sounds.{BlockSoundSet, SoundEvent}
+import std.json.{Json}
+
+pub fn softer_amethyst(ctx: LiveCtx) -> Json ! AbiError {
+    var sounds = try BlockSoundSet.live(ctx, "minecraft:amethyst_block")
+    sounds.volume = 0.75f32
+    sounds.step_sound = some(SoundEvent.Named("minecraft:block.note_block.pling"))
+    sounds.place_sound = some(SoundEvent.Inline("minecraft:block.glass.place", some(12.0f32)))
+    return try sounds.json()
+}
+```
+
+Med `live` läser `BlockSoundSet.live` filen med högst prioritet för en nyckel. Om filen saknas returneras `not_found`. Använd `BlockSoundSet.read` för JSON som du redan har. Spara resultatet från exemplet som `data/minecraft/block_sound_set/amethyst_block.json` i ett datapaket. Ändringar i definitionen påverkar inte den värld som körs. En sökning med filnyckeln visar inte vilken ljuduppsättning ett blocktillstånd använder.
+
 ## I ett datapaket {#in-a-data-pack}
 
 Filerna i en plugins `data/`, och i alla andra datapaket, kan ange pluginens block, föremål, komponenter, vätskor och entitetstyper med deras id, i recept, taggar, loot tables, framsteg, förtrollningar och blocktransformerare.
