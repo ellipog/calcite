@@ -250,6 +250,7 @@ import server.world_opens.{OpenRequest, OpenedWorld, PinnedOpens, WorldOpens}
 import server.functions.{Function, FunctionFiles, Unmade, exception_message, instantiate, needs_stamp, read_function, stamped}
 import server.gate.{GATE_GIVE_UP_NS, GATE_SYNC_ROUNDS, OBTAINED_EPOCH_MS, WorkGate, gate_ack, gate_expect, gated, is_marker, sync_marker, tick_marker}
 import server.log.{Entry, Level as LogLevel, Log, Look}
+import server.post_effects.{PostEffects}
 import server.pool_use.{POOL_COUNT, POOL_LIGHT, POOL_PACKETS, POOL_RAYS, POOL_SAVE_WRITERS, TickWaits, WAIT_CHUNK, WAIT_REGION_SYNC, WAIT_SAVES, WaitTimes, wait_rows}
 import server.pregen.{Choice, MOST_STARTED_A_TICK, Run, Selection, Shape, Task as PregenTask, blocks as pregen_blocks, saved_data as pregen_data, saved_id as pregen_saved_id}
 import server.profiler.{CHUNK_SUB_BROADCAST, CHUNK_SUB_EAGER_SAVE, CHUNK_SUB_POIS, CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNERS, CHUNK_SUB_SPAWNING, CHUNK_SUB_TICKETS, CHUNK_SUB_UNLOAD, DimSnapshot, FLAG_AUTOSAVE, FLAG_JOURNAL, FLAG_PAUSED, MsptStats, PHASE_BETWEEN, PHASE_BLOCK_ENTITIES, PHASE_BLOCK_EVENTS, PHASE_BLOCK_TICKS, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PHASE_SCHEDULED, PluginTop, ProfileOptions, ProfileUpload, Profiler, STEP_AFTER_TICK, STEP_ALLOC_TRIM, STEP_AUTOSAVE, STEP_BARRIER, STEP_BE_END, STEP_BE_START, STEP_CLOCKS, STEP_COMMAND_TREES, STEP_CONNECTIONS, STEP_CONSOLE, STEP_DEBUG_VIEWS, STEP_DRAGON, STEP_ENCODED, STEP_ENTITIES_WAIT, STEP_ENTITY_CHANGES, STEP_ENTITY_CHUNKS, STEP_ENTITY_END, STEP_ENTITY_LOOP, STEP_ENTITY_START, STEP_FISHING_HOOKS, STEP_FLUSH, STEP_FORWARD_TERRAIN, STEP_GEN_TIMES, STEP_GRANTS, STEP_HEARING, STEP_JOURNAL, STEP_KILL_DEFERRED, STEP_LAY_OUT, STEP_LEVEL_EVENTS, STEP_LEVEL_SETUP, STEP_LISTENERS, STEP_LOCATES, STEP_PLAYER_LIST, STEP_PLAYER_TICKS, STEP_PLUGIN_BARRIER, STEP_PLUGIN_REQUESTS, STEP_PLUGIN_TURNS, STEP_PREGEN, STEP_RAIDS, STEP_READ_ARRIVED, STEP_RESPAWN_WAIT, STEP_RUN_SCHEDULED, STEP_SEND_CHUNKS, STEP_SERVICES, STEP_SETTLE, STEP_STATUS, STEP_TASKS_IN, STEP_TICK_START, ServerSnapshot, SpikeEntry, XRAY_BLOCKS, XRAY_FAKES, XRAY_FAR, XRAY_KEEP, XRAY_PART_COUNT, XRAY_RAYS, XRAY_REACH, XRAY_REPAIR, XRAY_SIGHT, XRAY_WATCH, XRAY_WRITER, XrayCounts, XrayMemory, XrayReport, XrayRow, start_upload}
@@ -5713,7 +5714,7 @@ struct Player {
     last_action: i64 = 0
     // The shaders they see the world through, `postEffects`, saved with them, and whether
     // they've changed since they were last sent, `postEffectsDirty` (CAL-165).
-    post_effects: List<Identifier> = List<Identifier>()
+    post_effects: PostEffects = PostEffects {}
     post_effects_dirty: bool = false
     // Cached near-boundary tracker watchlists for `Network.items_see` (CAL-1848).
     // Cached sprinting attribute state (invalidated via `attributes.version()`).
@@ -19871,7 +19872,7 @@ impl Network {
             extra_fall_particles: con.player.extra_fall_particles,
             raid_omen_at: con.player.raid_omen_at,
             pearls: self.saved_pearls(con),
-            post_effects: con.player.post_effects.copy(),
+            post_effects: con.player.post_effects.values(),
             shoulder_left: con.player.shoulder_left.copy(),
             shoulder_right: con.player.shoulder_right.copy(),
             kept_data: con.player.data.copy(),
@@ -41131,6 +41132,7 @@ impl Network {
                 if let cx_cb_26204 = mut self.connections[online_slots[i]] {
                     if let c = mut cx_cb_26204.value {
                         online[i].abilities = plugin_abilities(c.player.abilities)
+                        online[i].post_effects = c.player.post_effects.copy()
                         online[i].food = PluginFoodStatus { food: c.player.status.food, saturation: c.player.status.saturation }
                         if self.link.recording() or self.link.replaying() {
                             online[i].views_withheld = c.player.dim < self.levels.len() and self.levels[c.player.dim].anti_xray() != none
@@ -44063,6 +44065,7 @@ impl Network {
                 PlayerChange.MoveBy(_, _, _) => true,
                 PlayerChange.Mode(_, _) => true,
                 PlayerChange.Abilities(_, _) => true,
+                PlayerChange.SetPostEffects(_, _) => true,
                 PlayerChange.Food(_, _) => true,
                 _ => false,
             }
@@ -48286,6 +48289,11 @@ impl Network {
                         self.entity_player_handoffs.push((order.player, order.target, to, order.plugin.copy()))
                     }
                 },
+                EntityAction.Swing(hand, kind, duration, to_self) => {
+                    var con = self.take_conn(slot) else return
+                    _ = self.swing_hand(mut con, hand, kind, duration, to_self)
+                    self.put_conn(slot, con)
+                },
                 EntityAction.Modify(op) => self.plugin_player_entity_order(slot, op),
                 _ => {},
             }
@@ -48369,6 +48377,7 @@ impl Network {
                 }
                 self.show_outside_tick(d)
             },
+            EntityAction.Swing(hand, kind, duration, _) => { _ = self.swing_entity(d, id, hand, kind, duration) },
             EntityAction.Modify(op) => self.plugin_mob_entity_order(d, id, op),
             EntityAction.MergeNbt(patch) => {
                 let at = Accessor.Entity(d, id)
@@ -48973,6 +48982,21 @@ impl Network {
                         }
                     }
                 }
+                self.put_conn(slot, c)
+            },
+            PlayerChange.SetPostEffects(raw, effects) => {
+                let slot = self.plugin_teleport_slot(raw) else return
+                var c = self.take_conn(slot) else return
+                if not c.player.post_effects.same(effects) {
+                    c.player.post_effects = effects.copy()
+                    c.player.post_effects_dirty = true
+                }
+                self.put_conn(slot, c)
+            },
+            PlayerChange.ResendPostEffects(raw) => {
+                let slot = self.plugin_teleport_slot(raw) else return
+                var c = self.take_conn(slot) else return
+                self.send_post_effects(mut c)
                 self.put_conn(slot, c)
             },
             PlayerChange.Food(raw, status) => {
@@ -50808,7 +50832,7 @@ impl Network {
                 shaders = post_effects_read(loaded["post_effects"])
             }
         }
-        con.player.post_effects = shaders
+        con.player.post_effects = PostEffects.of(shaders)
         // `SleepTimer`, a short, and `respawn`, as `Player` and `ServerPlayer` read them (D574).
         // Saved asleep, `sleeping_pos` read as `BlockPos.CODEC` reads it, `ServerPlayer.readAdditionalSaveData`
         // calls `stopSleeping()` -> `LivingEntity.stopSleeping()`, zeroing `sleep_counter`,
@@ -148251,7 +148275,7 @@ impl Network {
     // `sendPostEffects`: the player's shaders sent them (CAL-165).
     fn send_post_effects(mut self, con: mut Connection) {
         con.player.post_effects_dirty = false
-        let effects = con.player.post_effects.copy()
+        let effects = con.player.post_effects.values()
         self.send(mut con, ClientboundPostEffects { effects: effects }, State.Play)
     }
 
@@ -148282,7 +148306,7 @@ impl Network {
             var shaders = List<Identifier>()
             if let cx_cb_112184 = self.connections[slot] {
                 let c = cx_cb_112184.value else panic("empty conn")
-                shaders = c.player.post_effects.copy()
+                shaders = c.player.post_effects.values()
             }
             if shaders.is_empty() {
                 self.success(source, Component.translatable_args(String("commands.posteffect.list.empty"), [Argument.Text(name)]), false)
@@ -148304,25 +148328,10 @@ impl Network {
             var con = self.take_conn(slot) else continue
             var did = false
             if kind == 2 {
-                did = not con.player.post_effects.is_empty()
-                con.player.post_effects = List<Identifier>()
+                did = con.player.post_effects.ids != none
+                con.player.post_effects = PostEffects {}
             } else if let e = shader {
-                var at: usize? = none
-                for i in 0..con.player.post_effects.len() {
-                    if at == none and con.player.post_effects[i] == e {
-                        at = some(i)
-                    }
-                }
-                if kind == 0 and at == none {
-                    con.player.post_effects.push(e.copy())
-                    did = true
-                }
-                if kind == 1 {
-                    if let i = at {
-                        _ = con.player.post_effects.remove(i)
-                        did = true
-                    }
-                }
+                did = con.player.post_effects.change(e, kind == 0)
             }
             if did {
                 con.player.post_effects_dirty = true
@@ -176544,11 +176553,7 @@ fn player_tag(player: Player, id: Uuid, dimension: own String, ridden: (f64, f64
     if not pearls.is_empty() {
         data.insert(String("ender_pearls"), Tag.List(pearls))
     }
-    var shaders = List<Tag>()
-    for e in player.post_effects {
-        shaders.push(Tag.Str(e.to_string()))
-    }
-    data.insert(String("post_effects"), Tag.List(shaders))
+    data.insert(String("post_effects"), player.post_effects.tag())
     if let t = player.shoulder_left.copy() {
         data.insert(String("ShoulderEntityLeft"), t)
     }
@@ -178004,7 +178009,8 @@ fn start_swing(p: mut Player, duration: i32) -> bool {
     p.swing_length = if haste >= 0 or conduit >= 0 {
         duration - (1 + haste.max(0).max(conduit.max(0)))
     } else if fatigue >= 0 {
-        duration + (1 + fatigue) * 2
+        // A maximum-length swing can overflow the game's signed 32-bit counter.
+        duration.wrapping_add((1 + fatigue) * 2)
     } else {
         duration
     }
@@ -178032,7 +178038,7 @@ fn tick_swing(p: mut Player) {
         return
     }
     let was = p.swing_ticks
-    p.swing_ticks += 1
+    p.swing_ticks = p.swing_ticks.wrapping_add(1)
     if was > p.swing_length {
         p.swinging = false
     }
@@ -191605,8 +191611,13 @@ impl HostV1 for LentServer {
     }
 
     fn live_entity_swing(mut self, ctx: CtxToken, entity: AbiHandle, hand: u32, to_self: bool) -> i32 {
+        // SwingAnimation.DEFAULT, a whack of 6 ticks.
+        return self.live_entity_swing_animation(ctx, entity, hand, 1, 6, to_self)
+    }
+
+    fn live_entity_swing_animation(mut self, ctx: CtxToken, entity: AbiHandle, hand: u32, kind: u32, duration: i32, to_self: bool) -> i32 {
         var n = unsafe { network_at(self.at) }
-        let status = n.value.on_live_entity_swing(entity, hand, to_self)
+        let status = n.value.on_live_entity_swing(entity, hand, kind, duration, to_self)
         unsafe { _ = n.into_ptr() }
         return status
     }
@@ -195434,18 +195445,17 @@ impl Network {
         return STATUS_OK
     }
 
-    fn on_live_entity_swing(mut self, entity: AbiHandle, hand: u32, to_self: bool) -> i32 {
+    fn on_live_entity_swing(mut self, entity: AbiHandle, hand: u32, kind: u32, duration: i32, to_self: bool) -> i32 {
         let found = self.live_find(entity.raw) else return STATUS_STALE_HANDLE
-        if hand > 1 { return STATUS_BAD_ARGUMENT }
-        // `SwingAnimation.DEFAULT`, a whack of 6 ticks.
+        if hand > 1 or kind > 2 or duration < 0 { return STATUS_BAD_ARGUMENT }
         match found {
             LiveFound.Player(slot) => {
                 var con = self.take_conn(slot) else return STATUS_STALE_HANDLE
-                _ = self.swing_hand(mut con, i32.wrap(hand), 1, 6, to_self)
+                _ = self.swing_hand(mut con, i32.wrap(hand), i32.wrap(kind), duration, to_self)
                 self.put_conn(slot, con)
             },
             LiveFound.Mob(d, id) => {
-                if not self.swing_entity(d, id, i32.wrap(hand), 1, 6) { return STATUS_BAD_ARGUMENT }
+                if not self.swing_entity(d, id, i32.wrap(hand), i32.wrap(kind), duration) { return STATUS_BAD_ARGUMENT }
             },
         }
         return STATUS_OK

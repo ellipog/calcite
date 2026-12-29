@@ -1558,7 +1558,7 @@ Określa zasady łączenia i zbierania kul doświadczenia we wszystkich światac
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 98 | 1.74 | global | nie | `core` |
+| 98 | 1.75 | global | nie | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |

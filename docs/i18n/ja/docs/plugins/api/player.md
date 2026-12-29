@@ -1327,3 +1327,78 @@ int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, in
 | `seed` | `i32` | シード。0 で保存されたプレイヤーには、次に参加したときランダムなシードが割り当てられます。 |
 
 成功時は 0 を返します。
+
+## player_post_effects
+
+今回の呼び出しでの変更も含め、プレイヤーのポストエフェクトを順番に列挙する。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 457 | 1.74 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_post_effects(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+
+結果: `bytes`. 完全なエフェクト ID を文字列で格納した無名の NBT リスト。
+
+## player_set_post_effects
+
+呼び出し成功時に一覧を置き換える。各 ID は最初の出現だけを残す。空のリストはすべてのエフェクトを解除する。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 458 | 1.74 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_post_effects(uint64_t ctx, uint64_t player, const uint8_t* effects_ptr, size_t effects_len, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `effects` | `bytes` | 最大 1,024 個の文字列からなる無名の NBT リスト。入力と完全な ID のリストはいずれも 1 MiB 以内。 |
+
+結果: `bool`. リストが変わったかどうか。
+
+## player_change_post_effect
+
+未登録のポストエフェクトを末尾に追加するか、最初に一致したものを削除する。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 459 | 1.74 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_change_post_effect(uint64_t ctx, uint64_t player, const uint8_t* effect_ptr, size_t effect_len, uint32_t add, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `effect` | `str` | エフェクト ID。名前空間を省略すると `minecraft` になる。 |
+| `add` | `bool` | 追加は true、削除は false。 |
+
+結果: `bool`. リストが変わったかどうか。
+
+## player_resend_post_effects
+
+呼び出し成功時に、変更がなくても現在のリストを再送する。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 460 | 1.74 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_resend_post_effects(uint64_t ctx, uint64_t player);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+
+成功時は 0 を返します。

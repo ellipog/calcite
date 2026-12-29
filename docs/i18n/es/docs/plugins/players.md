@@ -223,6 +223,10 @@ Requieren un manifiesto de la API 1.1 y funcionan con un jugador de la región q
 | `player_set_food(player, food, saturation)` | Fija ambos y avisa al cliente. El agotamiento se mantiene. Requiere `world_write`. | `bad_argument` fuera de esos rangos. |
 | `player_open_book(player, book)` | Abre un libro escrito en la pantalla del jugador sin dárselo. `book` es una pila de objetos NBT. El cliente no avisa cuando se pasa una página ni cuando se cierra el libro, así que usa un [diálogo](virtual-objects.md) para confirmar algo. Requiere `virtual`. | `bad_argument` salvo que la pila sea un `minecraft:written_book` con `written_book_content`, o por encima de 1 MiB. |
 
+`player_post_effects` lee la lista ordenada de sombreadores que el cliente aplica al mundo. `player_set_post_effects` recibe una lista de identificadores y `player_change_post_effect` uno solo y un indicador. Ambas devuelven si cambió la lista. Una lista vacía elimina todos los efectos. Los cambios suelen llegar al cliente al final del tick. `player_resend_post_effects` solicita otro paquete si la llamada tiene éxito. Cambiar o reenviar requiere `world_write`.
+
+Usa una lista NBT sin nombre de cadenas con un máximo de 1024 identificadores y 1 MiB antes y después de completar los espacios de nombres. Cada identificador completo admite 32 767 bytes ASCII. Un NBT mal formado da `bad_layout`, un identificador no válido o una lista demasiado grande da `bad_argument`. Si una lista guardada supera estos límites, leerla, cambiar una entrada o reenviarla da `budget_exceeded`. Aún puedes reemplazarla o vaciarla.
+
 ```calx
 import calcite.{AbiError, RegionCtx}
 import calcite.attrs.{on, plugin}

@@ -1558,7 +1558,7 @@ Legt für diesen Tick in allen Welten fest, wie Erfahrungskugeln verschmelzen un
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 98 | 1.74 | global | nein | `core` |
+| 98 | 1.75 | global | nein | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |

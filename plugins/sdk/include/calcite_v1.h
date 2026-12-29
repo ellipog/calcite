@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 74u
-#define CALCITE_V1_ABI_VERSION 0x1004au
-#define CALCITE_V1_FN_COUNT 457u
+#define CALCITE_V1_ABI_MINOR 75u
+#define CALCITE_V1_ABI_VERSION 0x1004bu
+#define CALCITE_V1_FN_COUNT 463u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2446,6 +2446,12 @@ typedef struct CalciteHostV1 {
     int32_t (*task_queued)(void* host, uint64_t ctx, uint64_t task, uint32_t* out);
     int32_t (*task_pending)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*task_cancel_all)(void* host, uint64_t ctx, uint32_t* out);
+    int32_t (*player_post_effects)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_set_post_effects)(void* host, uint64_t ctx, uint64_t player, const uint8_t* effects_ptr, size_t effects_len, uint32_t* out);
+    int32_t (*player_change_post_effect)(void* host, uint64_t ctx, uint64_t player, const uint8_t* effect_ptr, size_t effect_len, uint32_t add, uint32_t* out);
+    int32_t (*player_resend_post_effects)(void* host, uint64_t ctx, uint64_t player);
+    int32_t (*entity_swing)(void* host, uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+    int32_t (*live_entity_swing_animation)(void* host, uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4709,6 +4715,25 @@ CALCITE_V1_IMPORT("task_pending") int32_t calcite_v1_task_pending(uint64_t ctx, 
  * The current callback continues. A failed call discards the cancellations. (ID 456)
  */
 CALCITE_V1_IMPORT("task_cancel_all") int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);
+/* Lists the player's post effects in order, including changes staged by this call. (ID 457) */
+CALCITE_V1_IMPORT("player_post_effects") int32_t calcite_v1_player_post_effects(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+/* Replaces the list after a successful call. Keeps the first occurrence of each ID. An empty list
+ * clears all effects. (ID 458)
+ */
+CALCITE_V1_IMPORT("player_set_post_effects") int32_t calcite_v1_player_set_post_effects(uint64_t ctx, uint64_t player, const uint8_t* effects_ptr, size_t effects_len, uint32_t* out);
+/* Appends a missing post effect or removes the first match. (ID 459) */
+CALCITE_V1_IMPORT("player_change_post_effect") int32_t calcite_v1_player_change_post_effect(uint64_t ctx, uint64_t player, const uint8_t* effect_ptr, size_t effect_len, uint32_t add, uint32_t* out);
+/* Sends the current list again when this call succeeds, even if it has not changed. (ID 460) */
+CALCITE_V1_IMPORT("player_resend_post_effects") int32_t calcite_v1_player_resend_post_effects(uint64_t ctx, uint64_t player);
+/* Queues an arm swing when this call succeeds. The entity must be living. A swing leaves attack
+ * strength alone. Nothing happens during the first half of an earlier swing, or if the item in a
+ * player's hand doesn't swing. (ID 461)
+ */
+CALCITE_V1_IMPORT("entity_swing") int32_t calcite_v1_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+/* Swings a living entity's arm now. Uses the same rules as `live_entity_swing`, with the animation
+ * and base duration you choose. (ID 462)
+ */
+CALCITE_V1_IMPORT("live_entity_swing_animation") int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

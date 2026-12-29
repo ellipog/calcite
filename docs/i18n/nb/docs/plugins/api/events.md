@@ -1558,7 +1558,7 @@ Bestemmer hvordan erfaringskuler slås sammen og plukkes opp i alle verdener det
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 98 | 1.74 | global | nei | `core` |
+| 98 | 1.75 | global | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
