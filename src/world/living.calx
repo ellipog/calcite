@@ -736,6 +736,9 @@ pub enum Shown {
     LiquidEntry((i32, i32, i32), bool)
     /// A fishing hook is changing state. Its tick resumes after this notice.
     HookState(i32, i32)
+    /// A fish approached, bit or escaped. The approach and bite counters
+    /// after the change. Neither is positive once the bite expires.
+    HookProgress(i32, i32)
     /// The block an arrow struck, what it does of it, `onProjectileHit`, which its level deals
     /// before the arrow lands (CAL-159).
     Struck(BlockStruck)
@@ -4052,9 +4055,9 @@ impl Living {
     /// The end of `LivingEntity.baseTick` after its air, as an armor stand has it, `heard` of its
     /// tick's sounds played: `living_tick_end`; its effects, as an armor stand ticks them, unhurt,
     /// `tick_effects_unhurt`; and `turns_end`.
-    pub fn base_tick_after(mut self, lf: LivingFacts, heard: usize, players: List<Follower>) {
+    pub fn base_tick_after<B: Warding>(mut self, lf: LivingFacts, heard: usize, players: List<Follower>, blocks: B) {
         self.living_tick_end(heard, players)
-        self.tick_effects_unhurt(lf)
+        self.tick_effects_unhurt(lf, blocks)
         self.turns_end()
     }
 
@@ -4602,15 +4605,17 @@ impl Living {
     /// and the hurts of poison while it has more than 1, of wither and of instant damage, 6 doubled
     /// each level, `MAGIC_HURT` or `WITHER_HURT` and the amount, for its kind to deal, as
     /// `hurtServer`.
-    pub fn effect_act(mut self, lf: LivingFacts, i: usize, inverted: bool) -> (bool, i32, f32) {
+    pub fn effect_act<B: Warding>(mut self, lf: LivingFacts, i: usize, inverted: bool, blocks: B, mob: u64 = 0) -> (bool, i32, f32) {
         let e = self.effects[i].copy()
         if not e.remaining() {
             return (false, NO_HURT, 0.0f32)
         }
         let amp = e.amplifier()
-        let count = if e.now.infinite() { self.body.tick_count } else { e.duration() }
         let at = usize.wrap(e.id)
-        if not lf.effects[at].should_tick(count, amp) {
+        if not e.due(lf.effects[at], self.body.tick_count) {
+            return (true, NO_HURT, 0.0f32)
+        }
+        if blocks.hears_of(HEARS_EFFECT_TICK) and not blocks.allow_effect_tick(mob, self.victim(), e) {
             return (true, NO_HURT, 0.0f32)
         }
         let kind = lf.effects[at].ticks
@@ -4664,10 +4669,10 @@ impl Living {
 
     /// `tickEffects` as an armor stand has it (CAL-163): each effect ticked, its hurts not dealt,
     /// as magic's and wither's neither break nor kill one, `ArmorStand.hurtServer`.
-    pub fn tick_effects_unhurt(mut self, lf: LivingFacts) {
+    pub fn tick_effects_unhurt<B: Warding>(mut self, lf: LivingFacts, blocks: B) {
         var i: usize = 0
         while i < self.effects.len() {
-            let (kept, hurt, amount) = self.effect_act(lf, i, false)
+            let (kept, hurt, amount) = self.effect_act(lf, i, false, blocks)
             if hurt == NO_HURT and amount > 0.0f32 { self.heal(lf, amount) }
             if self.effect_end(lf, i, kept) {
                 i += 1
@@ -7726,7 +7731,7 @@ impl ArmorStand {
     /// it rides there or didn't (CAL-1230): the end of its `baseTick`, `base_tick_after`, then the
     /// rest of its tick.
     pub fn tick_on<B: CollisionBlocks + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
-        self.living.base_tick_after(lf, sounds.len(), players)
+        self.living.base_tick_after(lf, sounds.len(), players, blocks)
         self.living.arrows_tick()
         self.tick_ai_step(lf, f, m, t, blocks, items, fast_lava, mut sounds)
     }
@@ -8422,12 +8427,15 @@ pub const COMBAT_KNOCKBACK: u32 = 3
 pub const WORKER_COMBAT_OPS: u32 = (1u32 << COMBAT_DAMAGE) | (1u32 << COMBAT_COOLDOWN) | (1u32 << COMBAT_KNOCKBACK)
 
 /// What a level's plugins are asked about in the middle of a living entity's turn, as bits
-/// (CAL-2822). A listener for hurts or heals keeps all mobs on the server thread.
+/// (CAL-2822). Hurts and heals keep all mobs on the server thread. Effect ticks keep only
+/// the types a listener can hear.
 pub const HEARS_DAMAGE: u32 = 1
 pub const HEARS_HEAL: u32 = 2
 /// Body armor may break before damage reductions or the wolf hurt sound are chosen.
 pub const HEARS_BODY_WEAR: u32 = 4
 pub const HEARS_LAND: u32 = 8
+/// A plugin can skip the action of a due effect before it hurts, heals or changes the entity.
+pub const HEARS_EFFECT_TICK: u32 = 16
 
 /// How hard a hurt pushes what it hurts, `dealDefaultKnockback`'s `0.4F` made a double.
 pub const HURT_PUSH: f64 = 0.4000000059604645
@@ -8605,6 +8613,19 @@ pub fn reduced_damage(r: Reductions) -> (f32, f32) {
 /// UUID, place and motion, its turn, its health, and its shared flags.
 pub type Victim = LivingView
 
+/// The action that restores health. Carry it through the combat call so the server
+/// only has to build the event fields when a plugin listens.
+pub enum HealOrigin {
+    Regeneration
+    Passive
+    WitherSpawn
+    InstantEffect
+    Peaceful
+    Food
+    Interaction
+    WitherSkull
+}
+
 /// What calls plugins' `combat` ops for a level's hurts and pushes on the server's thread, as
 /// `Warding`'s `combat_damage`, `combat_cooldown` and `combat_knockback` ask (CAL-2186, CAL-2187):
 /// none where the op's plugins can't answer, for vanilla's own.
@@ -8613,8 +8634,9 @@ pub interface CombatCalls {
     fn cooldown(self, here: u64, victim: Victim, d: Damage, types: DamageTypes, damage: f32, last_hurt: f32, cooldown: i32) -> (u32, i32)?
     fn knockback(self, here: u64, victim: Victim, d: Damage, types: DamageTypes, k: Knock) -> (f64, f64, f64)?
     fn hurt(self, here: u64, mob: u64, victim: Victim, d: Damage, amount: f32, push: f64) -> (f32, f64)?
-    fn heal(self, here: u64, mob: u64, victim: Victim, amount: f32, reason: str) -> f32?
+    fn heal(self, here: u64, mob: u64, victim: Victim, amount: f32, origin: HealOrigin) -> f32?
     fn land(self, here: u64, victim: Victim, state: u32, at: (i32, i32, i32), distance: f64) -> f64?
+    fn effect_tick(self, here: u64, mob: u64, victim: Victim, effect: ActiveEffect) -> bool
     fn body_wear(self, here: u64, victim: Victim, stack: Tag, amount: i32, change: i32) -> (i32, bool)?
 }
 
@@ -8762,10 +8784,14 @@ pub interface Warding {
     fn ask_hurt(self, mob: u64, victim: Victim, d: Damage, amount: f32, push: f64) -> (f32, f64)? {
         return some((amount, push))
     }
-    /// What plugins' `entity_heal` leaves of a heal of `amount` of `victim`, the mob at the address
-    /// `mob`, `reason` why: none where one cancels it (CAL-2822).
-    fn ask_heal(self, mob: u64, victim: Victim, amount: f32, reason: str) -> f32? {
+    /// What remains of this mob's recovery after `entity_heal`, or none if a handler
+    /// cancels it (CAL-2822).
+    fn ask_heal(self, mob: u64, victim: Victim, amount: f32, origin: HealOrigin) -> f32? {
         return some(amount)
+    }
+    /// Whether the due action of an active effect may run. The timer advances either way.
+    fn allow_effect_tick(self, mob: u64, victim: Victim, effect: ActiveEffect) -> bool {
+        return true
     }
 }
 

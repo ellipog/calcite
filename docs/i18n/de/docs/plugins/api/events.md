@@ -83,6 +83,7 @@ Ein Spieler hat den Server verlassen.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `message` | `text` | ja | Die Abschiedsnachricht. Lass das Feld weg, um keine Nachricht zu senden. Optional. |
+| `cause` | [`enum:QuitCause`](types.md#quitcause) | nein | Warum diese Sitzung endete. Seit 1.99. |
 
 ## player_kick
 
@@ -127,6 +128,7 @@ Ein Spieler wird gleich teleportiert.
 | `to` | `vec3` | ja | Das Ziel. |
 | `to_world` | [`handle:world`](README.md#handles) | ja | Die Zielwelt des Spielers. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | nein | Der Grund für die Teleportation. |
+| `relatives` | [`enum:TeleportRelative`](types.md#teleportrelative) | nein | Die ursprünglichen Flags für relative Werte. Die Koordinaten in `to` sind immer absolut. |
 
 ## player_change_world
 
@@ -213,6 +215,7 @@ Ein Spieler hat einen Gegenstand auf eine Entität angewendet oder sie mit leere
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
 | `hand` | [`enum:Hand`](types.md#hand) | nein | Die verwendete Hand. |
+| `drop_leads` | `bool` | ja | Ob die bei diesem Klick gelösten Leinen als Gegenstände herunterfallen. Standardwert ist `true`. Mit `false` verhinderst du das Fallenlassen, ohne den Klick abzubrechen. Seit 1.110. |
 
 ## block_break
 
@@ -272,6 +275,8 @@ Ein Spieler ist im Begriff, eine Gegenstandsentität aufzusammeln.
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Gegenstandsentität. |
 | `item` | `item` | nein | Der Stapel der Gegenstandsentität. |
+| `remaining` | `i32` | nein | Wie viele Gegenstände mit dem Inventar vor dem ersten Handler am Boden bleiben würden. Seit 1.108. |
+| `show_pickup` | `bool` | ja | Ob beim Aufsammeln des ganzen Stapels alle Spieler, die den Gegenstand sehen, die Animation erhalten. Anfangs true. Clients spielen das Geräusch beim Aufsammeln mit ihr ab. Seit 1.108. |
 
 ## item_consumed
 
@@ -431,6 +436,7 @@ Ein Spieler oder Mob erhält gleich Lebenspunkte zurück.
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
 | `amount` | `f32` | ja | Lebenspunkte, endlich und mindestens 0. |
 | `reason` | `str` | nein | Ursache (`eating`, `peaceful`, `regen`, `magic` oder `wither`). |
+| `source` | [`enum:HealSource`](types.md#healsource) | nein | Was die Heilung auslöst. Seit 1.111. Ältere Hosts geben als Ursache nur `reason` an. Optional. |
 
 ## effect_apply
 
@@ -804,7 +810,7 @@ Ein Spieler ist gestorben. Gegenstände mit dem Fluch des Verschwindens sind ber
 
 ## player_swing
 
-Der Client hat einen Schwung mit der Haupthand angefordert. Bei einem Abbruch sehen andere Spieler ihn nicht. Die Angriffsstärke wird trotzdem zurückgesetzt.
+Der Client hat einen Schwung mit der Haupthand angefordert. Bei einem Abbruch sehen andere Spieler ihn nicht. Die Angriffsstärke wird trotzdem zurückgesetzt. Seit 1.113 abbrechbar.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1676,3 +1682,36 @@ Der Spawner für Schlaflosigkeit hat einen Platz für eine Gruppe gefunden. Vor 
 | `index` | `i32` | nein | Die Position in der ursprünglichen Gruppe, ab null. |
 | `count` | `i32` | nein | Die vor allen Abbrüchen ausgewürfelte Zahl der Phantome. |
 | `abort_group` | `bool` | ja | Auf true setzen und abbrechen, um den Rest der Gruppe dieses Spielers zu überspringen. Die Voreinstellung ist false. Andere Spieler kommen weiterhin an die Reihe. |
+
+## entity_effect_tick
+
+Ein aktiver Effekt steht kurz vor seiner nächsten Wirkung. Ein Abbruch überspringt nur diese Wirkung. Die Zeit läuft weiter.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der betroffene Spieler, die Kreatur oder der Rüstungsständer. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nein | Der aktive Statuseffekt. |
+| `duration` | `i32` | nein | Verbleibende Ticks vor dieser Wirkung, bei unbegrenzter Dauer -1. |
+| `amplifier` | `i32` | nein | Die Effektstufe minus eins. |
+| `flags` | `u32` | nein | Addiere 1 für Umgebungseffekte, 2 für Partikel und 4 für das Symbol. |
+| `player` | [`handle:player`](README.md#handles) | nein | Nur vorhanden, wenn ein Spieler betroffen ist. Optional. |
+
+## fishing_hook_progress
+
+Ein Fisch nähert sich, hat angebissen oder ist entkommen. Diese Meldung lässt sich nicht abbrechen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 107 | 1.109 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | nein | Der Angelhaken. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Hakens. |
+| `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | nein | Was gerade am Haken passiert ist. |
+| `ticks` | `i32` | nein | Der neue Zähler für die Annäherung oder den Biss, bei einem verpassten Biss null. Regen und Überdachung beeinflussen die Geschwindigkeit der Annäherung. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler mit der Angel, falls er noch in dieser Welt ist. Optional. |

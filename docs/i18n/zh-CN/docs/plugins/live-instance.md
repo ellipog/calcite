@@ -296,6 +296,7 @@ fn set_block(c: LiveCtx, world: World, x: i32, y: i32, z: i32, state: u32) ! Abi
 | `live_signal`、`live_signal_set` | 读取红石信号，以及设置插件的方块发出的信号。 |
 | `live_tick_schedule`、`live_fluid_tick` | 为某处的方块或流体安排一个刻，方块最多提前 72,000 刻。 |
 | `live_block_entity_read`、`live_block_entity_write`、`live_block_entity_client` | 方块实体的保存数据，以及客户端收到的内容。 |
+| `live_sign_editor`、`live_sign_editor_set` | 查询、设置或解除已加载告示牌的编辑预留。预留不会打开界面，只保存在内存中。服务器仍会检查提交的文本。玩家点击告示牌，或插件用 `raw_packets` 发送数据包时，会打开编辑界面。 |
 | `live_chunk_state`、`live_chunk_watchers` | 区块加载到什么程度，以及谁能看到它。 |
 | `live_chunk_pause` | 让一个区块停住，或继续运行。 |
 | `live_drops`、`live_tree` | 方块会掉落什么，以及树苗会长成什么。 |
@@ -384,6 +385,25 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 
 点击调用在服务器处理点击之前到来。应答 1 表示已经处理：不会使用方块，不会放置物品，也不会询问其他插件的 live 实例。只对属于你的点击这样应答。
 
+### 玩家统计 {#player-statistics}
+
+`StatisticKind.Mined` 统计方块。`Crafted`、`Used`、`Broken`、`PickedUp` 和 `Dropped` 统计物品。`Killed` 和 `KilledBy` 统计实体类型。即使方块和物品同名，`from_entry` 也会检查注册表。
+
+```calx
+import calcite.{AbiError, LiveCtx, Player, RegistryEntry}
+import calcite.statistics.{StatisticKind}
+
+pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! AbiError {
+    let uses = try StatisticKind.Used.from_entry(ctx, item)
+    try uses.award(ctx, player, 2)
+    return try uses.value(ctx, player)
+}
+```
+
+`named` 接受简短 ID 或带命名空间的 ID。内置计数器只能按名称选择，例如 `StatisticKind.Custom.named("jump")`。每次读取或增加数值时，服务器都会检查名称。未知名称会返回 `not_found`。已知统计项的初始值为零。
+
+`award` 默认加一。如果增量为零或负数，则返回 `bad_argument`。服务器将统计值限制在 `2147483647` 以内，并照常更新对应的记分板目标。
+
 ## 容器和物品堆 {#containers-and-stacks}
 
 物品堆依次为：物品的运行时 ID（小端序 `u32`）、数量（小端序 `i32`），以及组件（如果有）的无名 NBT。没有字节表示空物品堆。物品的运行时 ID 是 `id_resolve(REGISTRY_ITEM, ...)` 所给句柄的低 32 位。
@@ -394,7 +414,8 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 | `live_container_side`、`live_container_may` | 某个侧面能访问的槽位，以及物品堆能否放入或取出。 |
 | `live_storage_read`、`live_storage_move` | 从某个面访问其他插件的资源存储，读取方式与 Fabric 的 Transfer API 的 `Storage<T>` 相同：物品、流体或能量的视图，放入或取出不超过指定数量的资源，或只查明会移动多少。 |
 | `live_stack_encode`、`live_stack_decode`、`live_stack_json` | 按数据包的写法写出物品堆，从数据包读取，或从配方的 JSON 读取。 |
-| `live_item`、`live_burn_time` | 物品的默认组件，以及它能燃烧多久。 |
+| `live_item`、`live_item_info`、`live_burn_time` | 物品的默认组件，它放置的方块和能否放入容器物品，以及它能燃烧多久。 |
+| `live_fluid_info` | 流体在某个世界中的特性，类型为 `calcite.fluids.FluidInfo`：翻译键、方块、桶、流动方式和物理行为。 |
 | `live_craft` | 合成格会产出什么。 |
 | `live_craft_preview` | 向 `calcite.crafting.preview(ctx, world, width, height, grid)` 传入按行排列的 live 物品堆，可获取 `recipe`、`result`、合成一次后的 `matrix` 和放不回原格的 `overflow`（每项带有其 `slot`）。不会移动物品或触发玩家事件。它模拟的是在玩家合成栏或工作台中的合成：合成器会弹出配方返还的所有物品，也从不制作标记为 `player_only` 的配方。 |
 | `live_act`、`live_dispense` | 在没有玩家的情况下像玩家一样使用物品堆，或像发射器一样使用。 |
@@ -417,12 +438,13 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
     let ready = try tank.extract(ctx, fluid, most, true)
     let fits = try into.insert(ctx, fluid, ready, true)
     if fits == 0 { return 0 }
+    if try into.guarded(ctx) { return 0 }
     let taken = try tank.extract(ctx, fluid, fits, false)
     return try into.insert(ctx, fluid, taken, false)
 }
 ```
 
-如果最后一次 `insert` 放入的量少于取出的量，或者失败，剩余部分由插件放回或保留。
+模拟不检查其他插件的保护，因此取出之前请先调用 `guarded`。如果最后一次 `insert` 放入的量少于取出的量，或者失败，剩余部分由插件放回或保留。能量可以用 `calcite.energy`：`move(ctx, from, to, most)` 返回已到达的 `amount` 和 `unconfirmed`，后者是两端都没有确认的量。只有确定目标没有存入时，它才会把能量放回来源。
 
 ## 菜单 {#menus}
 
@@ -470,7 +492,26 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 | `live_text_resolve` | 填入文本中的分数、选择器和 NBT。 |
 | `live_map`、`live_map_mark`、`live_map_unmark`、`live_map_mark_data` | 地图的位置和比例，以及插件在上面的标记。 |
 
+从 API 1.97 起，使用 `live_particles` 可以让振动粒子跟随移动的实体。将 `destination` 设为 `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}`，代入实体的 UUID，并将 `arrival_in_ticks` 设为正整数。粒子默认飞向目标的脚底。可在 `destination` 中用 `y_offset` 指定从脚底算起的高度，例如站立玩家的眼睛高度为 1.62。目标必须位于当前世界。即使设置了 `far` 或 `only`，也只有正在跟踪目标的玩家和作为目标的玩家本人能看到粒子。
+
 `live_portal_exit` 可能需要加载区块，而这不能在调用期间进行。第一次会返回 `conflict`，从该刻结束起的 100 刻内，同样的调用会给出答案。因此请记住该请求，在下一刻再次查询。
+
+### 方块效果 {#block-effects}
+
+`BlockCue` 通过 `live_level_event` 显示效果，不会改变世界。指定的 `BlockData` 可以与 `pos` 处的方块状态不同。
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, Player, World}
+import calcite.block_cues.{BlockCue}
+import calcite.block_data.{BlockData}
+
+pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! AbiError {
+    let state = try BlockData.parse(ctx, "minecraft:oak_log[axis=x]")
+    try BlockCue.broken(state, silent: true).send(ctx, world, pos, some(player))
+}
+```
+
+同一世界内距离小于 64 格的玩家都能看到方块破坏粒子，`player` 除外。省略 `silent` 可同时播放声音。省略 `some(player)` 可让附近所有玩家看到效果。`BlockCue.brush_complete(state)` 和 `BlockCue.bone_meal()` 的发送方式相同。两者也会播放声音。骨粉的粒子取决于客户端在 `pos` 处的方块：必须是水或可以使用骨粉的方块。数据包中 `pos.y` 的取值范围是 -2048 到 2047。
 
 ### 地图上的标记 {#marks-on-maps}
 

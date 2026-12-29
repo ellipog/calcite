@@ -296,6 +296,7 @@ Eine Position besteht aus drei `i32`-Werten nach dem Handle der Welt. Die meiste
 | `live_signal`, `live_signal_set` | Lesen ein Redstone-Signal aus und setzen die Signale, die ein Block des Plugins ausgibt. |
 | `live_tick_schedule`, `live_fluid_tick` | Planen einen Tick für den Block oder die Flüssigkeit an einer Position. Blockticks lassen sich bis zu 72000 Ticks im Voraus planen. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | Lesen und schreiben die gespeicherten Daten einer Blockentität und die Daten für Clients. |
+| `live_sign_editor`, `live_sign_editor_set` | Die Reservierung eines geladenen Schilds lesen, setzen oder aufheben. Sie öffnet kein Fenster und bleibt nur im Speicher. Der Server prüft eingereichten Text weiterhin. Der Editor öffnet sich, wenn der Spieler das Schild anklickt oder das Plugin das Paket mit `raw_packets` sendet. |
 | `live_chunk_state`, `live_chunk_watchers` | Ermitteln den Ladezustand eines Chunks und die Spieler, die ihn sehen. |
 | `live_chunk_pause` | Lässt einen Chunk stillstehen oder weiterlaufen. |
 | `live_drops`, `live_tree` | Ermitteln, welche Beute ein Block fallen lassen würde und was aus einem Setzling wachsen würde. |
@@ -384,6 +385,25 @@ Von den Ereignissen anderer Plugins werden während eines Live-Aufrufs nur `"ent
 
 Klicks erreichen die Instanz, bevor der Server sie verarbeitet. Mit der Antwort 1 gilt der Klick als erledigt. Der Server benutzt keinen Block, platziert keinen Gegenstand und fragt keine weitere Live-Instanz eines anderen Plugins. Antworte daher nur bei Klicks mit 1, die dein Plugin selbst verarbeitet.
 
+### Spielerstatistiken {#player-statistics}
+
+`StatisticKind.Mined` zählt Blöcke. `Crafted`, `Used`, `Broken`, `PickedUp` und `Dropped` zählen Gegenstände. `Killed` und `KilledBy` zählen Entitätstypen. `from_entry` prüft die Registry auch dann, wenn Block und Gegenstand denselben Namen haben.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player, RegistryEntry}
+import calcite.statistics.{StatisticKind}
+
+pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! AbiError {
+    let uses = try StatisticKind.Used.from_entry(ctx, item)
+    try uses.award(ctx, player, 2)
+    return try uses.value(ctx, player)
+}
+```
+
+`named` nimmt eine kurze ID oder eine ID mit Namensraum an. Für eingebaute Zähler geht nur der Name, etwa `StatisticKind.Custom.named("jump")`. Der Server prüft den Namen bei jedem Lesen oder Erhöhen. Ein unbekannter Name ergibt `not_found`. Eine bekannte Statistik beginnt bei null.
+
+`award` addiert standardmäßig eins. Bei null oder einem negativen Betrag meldet es `bad_argument`. Der Server begrenzt den Zähler auf `2147483647` und aktualisiert die passenden Scoreboard-Ziele wie gewohnt.
+
 ## Behälter und Stapel {#containers-and-stacks}
 
 Ein Stapel beginnt mit der Laufzeit-ID des Gegenstands als `u32` und der Anzahl als `i32`, jeweils in Little-Endian-Reihenfolge. Falls vorhanden, folgen die Komponenten als namenlose NBT-Daten. Eine leere Bytefolge steht für einen leeren Stapel. Die Laufzeit-ID entspricht den unteren 32 Bit des Handles, das `id_resolve(REGISTRY_ITEM, ...)` zurückgibt.
@@ -394,7 +414,8 @@ Ein Stapel beginnt mit der Laufzeit-ID des Gegenstands als `u32` und der Anzahl 
 | `live_container_side`, `live_container_may` | Ermitteln, welche Slots von einer Seite aus erreichbar sind und ob sich ein Stapel einlegen oder entnehmen lässt. |
 | `live_storage_read`, `live_storage_move` | Greifen über eine Seite auf den Ressourcenspeicher eines anderen Plugins zu, so wie `Storage<T>` der Transfer API von Fabric ihn liest: Ansichten von Gegenständen, Flüssigkeiten oder Energie, Einlegen oder Entnehmen bis zu einer Menge oder nur ermitteln, wie viel bewegt würde. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | Kodieren einen Stapel im Paketformat oder lesen ihn aus einem Paket oder den JSON-Daten eines Rezepts. |
-| `live_item`, `live_burn_time` | Liefern die Standardkomponenten und die Brenndauer eines Gegenstands. |
+| `live_item`, `live_item_info`, `live_burn_time` | Die Standardkomponenten eines Gegenstands, der Block, den er platziert, und ob er in Behältergegenstände passt, sowie seine Brenndauer. |
+| `live_fluid_info` | Wie eine Flüssigkeit in einer Welt ist, als `calcite.fluids.FluidInfo`: Übersetzungsschlüssel, Block, Eimer, Fließverhalten und Physik. |
 | `live_craft` | Liefert das Ergebnis eines Handwerksfelds. |
 | `live_craft_preview` | Übergib die Live-Stapel zeilenweise an `calcite.crafting.preview(ctx, world, width, height, grid)`. Du erhältst `recipe`, `result`, das Feld `matrix` nach einer Herstellung und `overflow` für Rückgaben, die keinen Platz hatten, jeweils mit ihrem `slot`. Der Aufruf bewegt keine Gegenstände und löst keine Spielerereignisse aus. Er steht für eine Herstellung im Feld eines Spielers oder an einer Werkbank: Ein Werker wirft alles aus, was ein Rezept zurückgibt, und stellt nie ein mit `player_only` markiertes Rezept her. |
 | `live_act`, `live_dispense` | Verwenden einen Stapel wie ein Spieler, ohne dass ein Spieler anwesend sein muss, oder wie ein Werfer. |
@@ -417,12 +438,13 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
     let ready = try tank.extract(ctx, fluid, most, true)
     let fits = try into.insert(ctx, fluid, ready, true)
     if fits == 0 { return 0 }
+    if try into.guarded(ctx) { return 0 }
     let taken = try tank.extract(ctx, fluid, fits, false)
     return try into.insert(ctx, fluid, taken, false)
 }
 ```
 
-Nimmt das letzte `insert` weniger auf, als entnommen wurde, oder schlägt es fehl, muss das Plugin den Rest zurücklegen oder behalten.
+Das Simulieren prüft den Schutz anderer Plugins nicht. Frage deshalb `guarded`, bevor du etwas entnimmst. Nimmt das letzte `insert` weniger auf, als entnommen wurde, oder schlägt es fehl, muss das Plugin den Rest zurücklegen oder behalten. Für Energie übernimmt das `calcite.energy`: `move(ctx, from, to, most)` gibt den angekommenen `amount` zurück und wie viel `unconfirmed` ist, also was keines der beiden Enden bestätigt. Es legt Energie nur zurück, wenn das Ziel sie sicher nicht gespeichert hat.
 
 ## Menüs {#menus}
 
@@ -470,7 +492,26 @@ Für beides brauchst du `modded_clients`. Der Server sendet die Nutzdaten nach E
 | `live_text_resolve` | Setzt Punktestände, Selektoren und NBT-Daten in einen Text ein. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | Betreffen Position und Maßstab einer Karte sowie die Markierungen des Plugins darauf. |
 
+Ab API 1.97 kann eine Vibration mit `live_particles` einer bewegten Entität folgen. Setze `destination` auf `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` mit ihrer UUID und `arrival_in_ticks` auf eine positive ganze Zahl. Sie führt zu den Füßen. Mit `y_offset` in `destination` kannst du eine Höhe darüber angeben, zum Beispiel 1.62 für die Augen eines stehenden Spielers. Das Ziel muss in dieser Welt sein. Auch mit `far` oder `only` sehen nur Spieler, die das Ziel verfolgen, und der Zielspieler selbst das Partikel.
+
 Für `live_portal_exit` muss der Server unter Umständen Chunks laden. Während eines Aufrufs ist das nicht möglich. Beim ersten Versuch erhältst du dann `conflict`. Ab dem Ende dieses Ticks liefert derselbe Aufruf 100 Ticks lang das Ergebnis. Merke dir daher die Anfrage und wiederhole sie im nächsten Tick.
+
+### Blockeffekte {#block-effects}
+
+Ein `BlockCue` zeigt mit `live_level_event` einen Effekt, ohne die Welt zu verändern. Seine `BlockData` können vom Block an `pos` abweichen.
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, Player, World}
+import calcite.block_cues.{BlockCue}
+import calcite.block_data.{BlockData}
+
+pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! AbiError {
+    let state = try BlockData.parse(ctx, "minecraft:oak_log[axis=x]")
+    try BlockCue.broken(state, silent: true).send(ctx, world, pos, some(player))
+}
+```
+
+Alle Spieler in derselben Welt, die weniger als 64 Blöcke entfernt sind, sehen die Abbaupartikel, außer `player`. Lass `silent` weg, um auch das Geräusch abzuspielen. Ohne `some(player)` sehen alle in der Nähe den Effekt. `BlockCue.brush_complete(state)` und `BlockCue.bone_meal()` sendest du genauso. Beide spielen auch ein Geräusch ab. Die Partikel des Knochenmehls hängen vom Block ab, den der Client an `pos` hat: Es muss Wasser oder ein Block sein, auf den Knochenmehl wirkt. Im Paket kann `pos.y` Werte von -2048 bis 2047 annehmen.
 
 ### Markierungen auf Karten {#marks-on-maps}
 

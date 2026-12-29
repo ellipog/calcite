@@ -67,3 +67,21 @@ int32_t calcite_v1_service_call(uint64_t ctx, uint64_t service, uint32_t functio
 | `input` | `bytes` | Die Argumente, wie der Dienst sie definiert. |
 
 Ergebnis: `bytes`. Das Ergebnis, wie es der Dienst definiert.
+
+## plugin_services
+
+Listet die Dienste eines aktiven Plugins in der Reihenfolge des Exports auf. Die Abfrage holt kein Handle und hinterlegt keine Versionsanforderung. Beim Neuladen zeigt sie die alten Dienste bis zur Übernahme durch die neue Version. `bad_argument` bei ungültiger ID, `not_found` bei inaktivem Plugin.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 488 | 1.103 | region, global, net, server, live | `messaging` | `services` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_plugin_services(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `plugin` | `str` | Die ID des Plugins, das die Dienste anbietet. |
+
+Ergebnis: `str`. Pro Zeile ein Paar `name version` ohne Build-Metadaten. Überspringe, was eine Zeile danach enthält, da spätere Versionen mehr ergänzen können. Leer, wenn das Plugin keine Dienste anbietet.
