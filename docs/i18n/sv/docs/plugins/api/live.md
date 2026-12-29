@@ -3601,3 +3601,31 @@ int32_t calcite_v1_live_explode_at(uint64_t ctx, uint64_t world, const uint8_t* 
 | `damage` | `str` | Skadetypens id, eller ingenting för en explosions egen. |
 
 Returnerar 1 för ja och 0 för nej.
+
+## live_storage_slot_move
+
+Lägger in en resurs i en enda plats eller tank i andra plugins lager på en position, eller tar ut den därifrån, så som Fabrics `SlottedStorage.getSlot` och hanterarna för föremål och vätskor i NeoForge och Forge gör. Platserna räknas från 0 i den ordning som `live_storage_read` listar vyerna för samma sida. I övrigt är allt som för `live_storage_move`, även det som den ger. Ger `unsupported` när lagrets plugin inte svarar på `storage_slot_move`, eftersom delarna inte går att nå en och en, och `0` för en plats som inte finns. En verklig flytt som inte besvaras ger `service_failed`, eftersom den kan ha skett, så simulera först.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 582 | 1.169 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_storage_slot_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint32_t slot, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | Sidan: 0 ner, 1 upp, 2 norr, 3 söder, 4 väst, 5 öst, eller 6 för ingen. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Vad lagret innehåller. |
+| `slot` | `u32` | Platsen eller tanken, räknad från 0 så som `live_storage_read` listar dem för den här sidan. |
+| `variant` | `bytes` | Resursvarianten: tom för energi. För ett föremål eller en vätska är den körtids-ID:t som little-endian `u32` och, om den har komponenter, en namnlös binär NBT-compound. |
+| `amount` | `i64` | Det mesta som ska flyttas: antal föremål, droplets av en vätska eller energienheter. |
+| `take` | `bool` | Om den tas ut, annars läggs den in. |
+| `simulate` | `bool` | Om bara mängden som skulle flyttas ska anges. |
+
+Resultat: `i64`. Mängden som flyttades, eller skulle flyttas med `simulate`: antal föremål, droplets av en vätska eller energienheter.

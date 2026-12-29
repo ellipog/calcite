@@ -3601,3 +3601,31 @@ int32_t calcite_v1_live_explode_at(uint64_t ctx, uint64_t world, const uint8_t* 
 | `damage` | `str` | Die ID der Schadensart oder ein leerer Wert für die Standard-Schadensart der Explosion. |
 
 Gibt 1 für ja und 0 für nein zurück.
+
+## live_storage_slot_move
+
+Legt eine Ressource in einen einzelnen Slot oder Tank im Speicher anderer Plugins an einer Position oder entnimmt sie daraus, wie `SlottedStorage.getSlot` von Fabric und die Handler für Gegenstände und Flüssigkeiten von NeoForge und Forge. Die Slots werden ab 0 gezählt, in der Reihenfolge, in der `live_storage_read` die Ansichten derselben Seite auflistet. Sonst gilt alles wie bei `live_storage_move`, auch die Ergebnisse. Liefert `unsupported`, wenn das Plugin des Speichers `storage_slot_move` nicht beantwortet, seine Teile also nicht einzeln erreichbar sind, und `0` für einen Slot, den es nicht gibt. Eine echte Bewegung, die nicht beantwortet wird, ergibt `service_failed`, denn sie kann stattgefunden haben. Simuliere sie deshalb zuerst.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 582 | 1.169 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_storage_slot_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint32_t slot, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | Die Seite: 0 unten, 1 oben, 2 Norden, 3 Süden, 4 Westen, 5 Osten oder 6 für keine. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Was der Speicher enthält. |
+| `slot` | `u32` | Der Slot oder Tank, ab 0 gezählt, wie `live_storage_read` sie für diese Seite auflistet. |
+| `variant` | `bytes` | Die Ressourcenvariante: bei Energie leer. Bei einem Gegenstand oder einer Flüssigkeit die Laufzeit-ID als `u32` in Little-Endian-Reihenfolge und, falls sie Komponenten hat, ein namenloses binäres NBT-Compound. |
+| `amount` | `i64` | Die Höchstmenge: Stückzahl der Gegenstände, Droplets einer Flüssigkeit oder Energieeinheiten. |
+| `take` | `bool` | Ob entnommen wird, sonst wird eingelegt. |
+| `simulate` | `bool` | Ob nur gemeldet wird, wie viel bewegt würde. |
+
+Ergebnis: `i64`. Die bewegte Menge oder, mit `simulate`, die Menge, die bewegt würde: Stückzahl der Gegenstände, Droplets einer Flüssigkeit oder Energieeinheiten.

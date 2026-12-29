@@ -3601,3 +3601,31 @@ int32_t calcite_v1_live_explode_at(uint64_t ctx, uint64_t world, const uint8_t* 
 | `damage` | `str` | Skadetypens ID, eller ingenting for den en eksplosjon har selv. |
 
 Returnerer 1 for ja og 0 for nei.
+
+## live_storage_slot_move
+
+Legger en ressurs i én enkelt plass eller tank i lageret til andre plugins på en posisjon, eller tar den ut derfra, slik Fabrics `SlottedStorage.getSlot` og håndtererne for gjenstander og væsker i NeoForge og Forge gjør. Plassene telles fra 0 i den rekkefølgen `live_storage_read` lister visningene for samme side. Ellers er alt som for `live_storage_move`, også det den gir. Gir `unsupported` når pluginen til lageret ikke svarer på `storage_slot_move`, fordi delene ikke kan nås én for én, og `0` for en plass den ikke har. En ekte flytting som ikke blir besvart, gir `service_failed`, for den kan ha skjedd. Simuler derfor først.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 582 | 1.169 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_storage_slot_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint32_t slot, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | Siden: 0 ned, 1 opp, 2 nord, 3 sør, 4 vest, 5 øst, eller 6 for ingen. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Hva lageret inneholder. |
+| `slot` | `u32` | Plassen eller tanken, telt fra 0 slik `live_storage_read` lister dem for denne siden. |
+| `variant` | `bytes` | Ressursvarianten: tom for energi. For en gjenstand eller væske er den kjøretids-ID-en som `u32` i little-endian-format og, hvis den har komponenter, et navnløst binært NBT-compound. |
+| `amount` | `i64` | Det meste som skal flyttes: antall gjenstander, droplets av en væske eller energienheter. |
+| `take` | `bool` | Om den tas ut, ellers legges den inn. |
+| `simulate` | `bool` | Om det bare skal oppgis hvor mye som ville blitt flyttet. |
+
+Resultat: `i64`. Mengden som ble flyttet, eller ville blitt flyttet med `simulate`: antall gjenstander, droplets av en væske eller energienheter.

@@ -4696,4 +4696,12 @@ int32_t calcite_v1_live_explode_at(uint64_t ctx, uint64_t world, const uint8_t* 
     return t->live_explode_at(t->host, ctx, world, at_ptr, at_len, power, fire, blocks, damage_ptr, damage_len);
 }
 
+int32_t calcite_v1_live_storage_slot_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint32_t slot, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 582u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_storage_slot_move) + sizeof(t->live_storage_slot_move) || t->live_storage_slot_move == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_storage_slot_move(t->host, ctx, world, x, y, z, side, kind, slot, variant_ptr, variant_len, amount, take, simulate, out);
+}
+
 #endif

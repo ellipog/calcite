@@ -548,6 +548,8 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
 
 `amount` er det som kom fram. `unconfirmed` er det ingen av endene svarer for: Feiler pluginen til målet, kan den ha lagret ressursen, så den legges ikke tilbake, for da kunne den blitt doblet. Ressursen går tapt når uttaket brukte opp nesten all tiden hengvakten gir, for da kan ingen av endene spørres igjen. Det er mest sannsynlig i `start` eller med en lav `crash-hang-seconds`. Den gir `conflict` når en annen plugin beskytter en av endene, før noe flyttes. Simulering alene sjekker ikke beskyttelsen, så spør `guarded` når du bruker `extract` og `insert` selv. `calcite.energy` gjør det samme for energi i samme form som Team Reborn Energy.
 
+`slot(n)` begrenser et lager til én av plassene eller tankene, telt fra 0 slik `views` lister dem: `tank.slot(1).move_to(...)`. Uten `calcite.transfer` er det `live_storage_slot_move`. Eieren svarer da også på `storage_slot_move`; gjør den ikke det, blir resultatet `unsupported`.
+
 ## Menyer {#menus}
 
 `live_menu_open(player, menu, title)` åpner en meny og gir vindusnummeret. `menu` er en hvilken som helst menytype: de i vanilla, som `generic_9x1` fra `REGISTRY_MENU`, virker for alle klienter. En egen type fra pluginen krever en klient med moden, og er `unsupported` for andre. Med en tom tittel sender serveren ingenting, for en plugin som åpner skjermen med en egen payload.

@@ -3601,3 +3601,31 @@ int32_t calcite_v1_live_explode_at(uint64_t ctx, uint64_t world, const uint8_t* 
 | `damage` | `str` | The damage type's ID, or nothing for an explosion's own. |
 
 Returns 1 for yes and 0 for no.
+
+## live_storage_slot_move
+
+Puts a resource into, or takes it out of, one slot or tank of other plugins' storage at a position, as Fabric's `SlottedStorage.getSlot` and the item and fluid handlers of NeoForge and Forge do. Slots are counted from 0 as `live_storage_read` lists the views of the same side. Otherwise it's as `live_storage_move`, and gives what that gives. Gives `unsupported` where the storage's plugin doesn't answer `storage_slot_move` as it's tried, as its parts can't be reached one by one, and `0` for a slot it doesn't have. A real move that isn't answered gives `service_failed`, since it may have happened, so try first.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 582 | 1.169 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_storage_slot_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint32_t slot, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | The side: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east, or 6 for none. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | What the storage holds. |
+| `slot` | `u32` | The slot or tank, counted from 0 as `live_storage_read` lists them for this side. |
+| `variant` | `bytes` | The resource variant: empty for energy; for an item or a fluid its runtime ID as a little-endian `u32` and, where it has components, a nameless binary NBT compound. |
+| `amount` | `i64` | The most to move: item counts, fluid droplets, or energy units. |
+| `take` | `bool` | Whether it's taken out, otherwise put in. |
+| `simulate` | `bool` | Whether to only report how much would move. |
+
+Result: `i64`. The amount moved, or that would move with `simulate`: item counts, fluid droplets, or energy units.

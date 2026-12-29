@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 168u
-#define CALCITE_V1_ABI_VERSION 0x100a8u
-#define CALCITE_V1_FN_COUNT 582u
+#define CALCITE_V1_ABI_MINOR 169u
+#define CALCITE_V1_ABI_VERSION 0x100a9u
+#define CALCITE_V1_FN_COUNT 583u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -379,6 +379,7 @@ extern "C" {
 #define CALCITE_V1_LIVE_CALL_CONTAINER_FITS 60u
 #define CALCITE_V1_LIVE_CALL_STORAGE_READ 61u
 #define CALCITE_V1_LIVE_CALL_STORAGE_MOVE 62u
+#define CALCITE_V1_LIVE_CALL_STORAGE_SLOT_MOVE 63u
 #define CALCITE_V1_LIVE_WATCH_COME 1u
 #define CALCITE_V1_LIVE_WATCH_TICK 2u
 #define CALCITE_V1_LIVE_WATCH_ITEMS 4u
@@ -2902,6 +2903,7 @@ typedef struct CalciteHostV1 {
     int32_t (*live_bee_timers)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_bee_timers_edit)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
     int32_t (*live_explode_at)(void* host, uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, const uint8_t* damage_ptr, size_t damage_len);
+    int32_t (*live_storage_slot_move)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint32_t slot, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5780,6 +5782,15 @@ CALCITE_V1_IMPORT("live_bee_timers_edit") int32_t calcite_v1_live_bee_timers_edi
  * hit nothing. (ID 581)
  */
 CALCITE_V1_IMPORT("live_explode_at") int32_t calcite_v1_live_explode_at(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, const uint8_t* damage_ptr, size_t damage_len);
+/* Puts a resource into, or takes it out of, one slot or tank of other plugins' storage at a
+ * position, as Fabric's `SlottedStorage.getSlot` and the item and fluid handlers of NeoForge and
+ * Forge do. Slots are counted from 0 as `live_storage_read` lists the views of the same side.
+ * Otherwise it's as `live_storage_move`, and gives what that gives. Gives `unsupported` where the
+ * storage's plugin doesn't answer `storage_slot_move` as it's tried, as its parts can't be reached
+ * one by one, and `0` for a slot it doesn't have. A real move that isn't answered gives
+ * `service_failed`, since it may have happened, so try first. (ID 582)
+ */
+CALCITE_V1_IMPORT("live_storage_slot_move") int32_t calcite_v1_live_storage_slot_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint32_t slot, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

@@ -3601,3 +3601,31 @@ int32_t calcite_v1_live_explode_at(uint64_t ctx, uint64_t world, const uint8_t* 
 | `damage` | `str` | ID typu obrażeń. Pomiń, aby użyć domyślnego typu obrażeń od eksplozji. |
 
 Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_storage_slot_move
+
+Wkłada zasób do jednego slotu lub zbiornika w magazynie innych wtyczek we wskazanym miejscu lub go z niego wyjmuje, tak jak `SlottedStorage.getSlot` z Fabrica oraz handlery przedmiotów i płynów z NeoForge i Forge. Sloty są liczone od 0 w kolejności, w jakiej `live_storage_read` podaje widoki dla tej samej strony. Poza tym wszystko, także wyniki, jest takie jak w `live_storage_move`. Zwraca `unsupported`, gdy wtyczka magazynu nie odpowiada na `storage_slot_move`, bo do jego części nie można dotrzeć osobno, oraz `0` dla slotu, którego nie ma. Rzeczywiste przeniesienie bez odpowiedzi daje `service_failed`, bo mogło się odbyć, więc najpierw je zasymuluj.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 582 | 1.169 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_storage_slot_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint32_t slot, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | Strona: 0 dół, 1 góra, 2 północ, 3 południe, 4 zachód, 5 wschód lub 6, jeśli nie określono strony. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Zawartość magazynu. |
+| `slot` | `u32` | Slot lub zbiornik, liczony od 0 tak, jak podaje je `live_storage_read` dla tej strony. |
+| `variant` | `bytes` | Wariant zasobu: pusty dla energii. Dla przedmiotu lub płynu to identyfikator z czasu działania jako `u32` w formacie little-endian, a po nim, jeśli zasób ma komponenty, nienazwany binarny znacznik złożony NBT. |
+| `amount` | `i64` | Największa ilość do przeniesienia: liczba przedmiotów, jednostki droplet płynu lub jednostki energii. |
+| `take` | `bool` | Czy zasób jest wyjmowany. W przeciwnym razie jest wkładany. |
+| `simulate` | `bool` | Czy tylko podać, ile zostałoby przeniesione. |
+
+Wynik: `i64`. Ilość, która została przeniesiona lub, przy `simulate`, zostałaby przeniesiona: liczba przedmiotów, jednostki droplet płynu lub jednostki energii.

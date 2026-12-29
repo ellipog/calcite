@@ -3601,3 +3601,31 @@ int32_t calcite_v1_live_explode_at(uint64_t ctx, uint64_t world, const uint8_t* 
 | `damage` | `str` | 伤害类型的 ID；没有内容则为爆炸自身的类型。 |
 
 是则返回 1，否则返回 0。
+
+## live_storage_slot_move
+
+向某位置上其他插件存储中的单个槽位或储罐放入资源，或从中取出资源，与 Fabric 的 `SlottedStorage.getSlot` 以及 NeoForge 和 Forge 的物品与流体处理器相同。槽位从 0 开始计数，顺序与 `live_storage_read` 对同一面列出的视图相同。其余均与 `live_storage_move` 相同，包括返回的结果。存储所属的插件不应答 `storage_slot_move`、因而无法逐个访问其各部分时，返回 `unsupported`；槽位不存在时返回 `0`。实际移动没有得到应答时返回 `service_failed`，因为移动可能已经发生，所以请先模拟。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 582 | 1.169 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_storage_slot_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint32_t slot, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | 面：0 下、1 上、2 北、3 南、4 西、5 东，6 表示不指定。 |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | 存储中存放的内容。 |
+| `slot` | `u32` | 槽位或储罐，从 0 开始，按 `live_storage_read` 对该面列出的顺序计数。 |
+| `variant` | `bytes` | 资源变体：能量为空；物品或流体为运行时 ID（小端序 `u32`），有组件时后接无名的二进制 NBT 复合标签。 |
+| `amount` | `i64` | 最多移动的数量：物品个数、流体 droplet 数或能量单位。 |
+| `take` | `bool` | 是否为取出，否则为放入。 |
+| `simulate` | `bool` | 是否只报告将会移动的数量。 |
+
+结果： `i64`. 已移动的数量，使用 `simulate` 时为将会移动的数量：物品个数、流体 droplet 数或能量单位。

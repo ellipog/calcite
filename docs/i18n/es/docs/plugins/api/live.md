@@ -3601,3 +3601,31 @@ int32_t calcite_v1_live_explode_at(uint64_t ctx, uint64_t world, const uint8_t* 
 | `damage` | `str` | El ID del tipo de daño, o nada para el propio de una explosión. |
 
 Devuelve 1 si se cumple la condición y 0 si no.
+
+## live_storage_slot_move
+
+Pone un recurso en una sola ranura o un solo tanque del almacenamiento de otros plugins en una posición, o lo saca de ahí, como `SlottedStorage.getSlot` de Fabric y los manejadores de objetos y fluidos de NeoForge y Forge. Las ranuras se cuentan desde 0 en el orden en que `live_storage_read` enumera las vistas del mismo lado. Por lo demás es igual que `live_storage_move` y da lo mismo. Da `unsupported` si el plugin del almacenamiento no responde `storage_slot_move`, porque no se puede llegar a sus partes una por una, y `0` para una ranura que no tiene. Un movimiento real sin respuesta da `service_failed`, porque puede haberse hecho, así que simúlalo primero.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 582 | 1.169 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_storage_slot_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint32_t slot, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | El lado: 0 abajo, 1 arriba, 2 norte, 3 sur, 4 oeste, 5 este, o 6 para ninguno. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Lo que contiene el almacenamiento. |
+| `slot` | `u32` | La ranura o el tanque, contando desde 0 como los enumera `live_storage_read` para este lado. |
+| `variant` | `bytes` | La variante del recurso: vacía para la energía; para un objeto o un fluido, su ID en tiempo de ejecución como `u32` little-endian y, si tiene componentes, un compuesto NBT binario sin nombre. |
+| `amount` | `i64` | La cantidad máxima que se mueve: unidades de objetos, droplets de fluido o unidades de energía. |
+| `take` | `bool` | Si se saca; si no, se pone. |
+| `simulate` | `bool` | Si solo se informa de cuánto se movería. |
+
+Resultado: `i64`. La cantidad movida, o la que se movería con `simulate`: unidades de objetos, droplets de fluido o unidades de energía.

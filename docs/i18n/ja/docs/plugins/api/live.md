@@ -3601,3 +3601,31 @@ int32_t calcite_v1_live_explode_at(uint64_t ctx, uint64_t world, const uint8_t* 
 | `damage` | `str` | ダメージタイプの ID。空なら爆発自身のもの。 |
 
 該当する場合は 1、そうでなければ 0 を返します。
+
+## live_storage_slot_move
+
+ある位置にあるほかのプラグインのストレージの、1 つのスロットまたはタンクだけにリソースを入れるか、そこから取り出します。Fabric の `SlottedStorage.getSlot` や、NeoForge と Forge のアイテムと液体のハンドラーと同じです。スロットは、`live_storage_read` が同じ面のビューを並べる順に 0 から数えます。それ以外は返す値も含めて `live_storage_move` と同じです。ストレージのプラグインが `storage_slot_move` に応答せず、個々の部分に届かない場合は `unsupported`、存在しないスロットでは `0` を返します。実際の移動に応答がなければ、移動が済んでいる可能性があるため `service_failed` を返します。先にシミュレートしてください。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 582 | 1.169 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_storage_slot_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint32_t slot, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | 面。0 は下、1 は上、2 は北、3 は南、4 は西、5 は東、6 は指定なし。 |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | ストレージに入っているもの。 |
+| `slot` | `u32` | スロットまたはタンク。この面について `live_storage_read` が並べる順に 0 から数えます。 |
+| `variant` | `bytes` | リソースのバリアント。エネルギーでは空で、アイテムと液体ではランタイム ID（リトルエンディアンの `u32`）に、コンポーネントがあれば名前のないバイナリ NBT の compound が続きます。 |
+| `amount` | `i64` | 移動する量の上限。アイテムの個数、液体の droplet 数、またはエネルギー単位。 |
+| `take` | `bool` | 取り出すかどうか。そうでなければ入れます。 |
+| `simulate` | `bool` | 移動するはずの量だけを返すかどうか。 |
+
+結果: `i64`. 移動した量。`simulate` のときは移動するはずの量。アイテムの個数、液体の droplet 数、またはエネルギー単位。
