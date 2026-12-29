@@ -48,7 +48,7 @@ Cada chamada só enfileira o trabalho, que acontece fora do tick. Guarde o handl
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
-| `world_create(name, settings)` | Cria um mundo no namespace do plugin, ou abre o que já está salvo com esse nome. Retorna um handle que começa pendente. | `denied` para o namespace de outro plugin. `bad_argument` para um nome com mais de 255 bytes ou que não pode ser uma pasta, ou settings com uma chave faltando ou do tipo errado. `conflict` para um mundo que está carregado ou a caminho. `unsupported` para um `source` com outro `storage`. `wrong_phase` durante o carregamento, em uma chamada de serviço ou em um manipulador de eventos que roda durante uma [chamada live](live-instance.md). |
+| `world_create(name, settings)` | Cria um mundo no namespace do plugin, ou abre o que já está salvo com esse nome. Retorna um handle que começa pendente. | `denied` para o namespace de outro plugin. `bad_argument` para um nome com mais de 255 bytes ou que não pode ser uma pasta, settings que não são um composto, settings com uma chave faltando ou do tipo errado, ou um `like` junto com `dimension_type`, `generator` ou `seed`. `bad_layout` para settings que não são uma única tag NBT. `not_found` para um `like` que não nomeia nenhum mundo carregado. `conflict` para um mundo que está carregado ou a caminho. `unsupported` para um `source` com outro `storage`. `wrong_phase` durante o carregamento, em uma chamada de serviço ou em um manipulador de eventos que roda durante uma [chamada live](live-instance.md). |
 | `world_open_state(world)` | `WORLD_OPEN_STATE_PENDING`, `WORLD_OPEN_STATE_READY` ou `WORLD_OPEN_STATE_FAILED`, conforme o último limite de tick. O motivo de uma falha fica no log do servidor. Um mundo que não está pronto não pode ser encontrado pelo nome. | `stale_handle` para um handle que não é um desses ou um mundo que não existe mais. |
 | `world_unload(world, save)` | Salva e descarrega um mundo que o plugin criou. `save` precisa ser true. Falha com `pending` até terminar: chame de novo em ticks posteriores. | `conflict` enquanto há um jogador no mundo ou ele ainda está carregando ou salvando chunks. Ninguém é movido, então teletransporte os jogadores para fora e chame de novo. `bad_argument` quando `save` é false. `denied` para o mundo de outro plugin. `io_error` quando não foi possível salvá-lo. |
 | `world_snapshot(world)` | Salva e descarrega o mundo, e depois guarda uma cópia dele, no lugar da anterior. | Como `world_unload`, e veja abaixo. |
@@ -195,6 +195,26 @@ As chamadas que os mudam rodam na instância global em qualquer mundo carregado,
 | `world_set_difficulty(world, difficulty)` | 0 pacífica, 1 fácil, 2 normal ou 3 difícil. | `bad_argument` para outro número. |
 | `world_set_time(world, ticks)` | Define o relógio padrão do mundo. A partir daí o mundo tem um horário próprio, que `/time` executado nele também muda. | `bad_argument` para ticks negativos. `unsupported` para um mundo sem relógio. |
 | `world_set_weather(world, weather, ticks)` | 0 limpo, 1 chuva ou 2 tempestade, por esse tempo. Dispara `"weather_change"`. | `bad_argument` para outro número ou uma duração abaixo de 1. `unsupported` para um mundo sem clima. |
+
+### Relógios e linhas do tempo {#clocks-and-timelines}
+
+Use `calcite.clocks` para preparar os arquivos de um pacote de dados. Salve o primeiro valor JSON em `data/market/world_clock/bell.json` e o segundo em `data/market/timeline/day.json`. O arquivo do relógio contém um objeto vazio. O servidor controla o tempo decorrido. O último argumento de `add_marker` faz `market:open` aparecer nas sugestões de comandos.
+
+```calx
+import calcite.{AbiError}
+import calcite.clocks.{Timeline, WorldClock}
+import std.json.{Json}
+
+pub fn market_day() -> (Json, Json) ! AbiError {
+    let clock = WorldClock { id: "market:bell" }
+    var day = Timeline { clock: clock.id.copy(), period_ticks: some(1200) }
+    try day.add_marker("market:open", 100, true)
+    try day.add_marker("market:close", 900)
+    return (try clock.json(), try day.json())
+}
+```
+
+`WorldClock.live` e `Timeline.live` leem os arquivos dos pacotes selecionados. Use `Timeline.read` se já tiver o JSON. As chaves dos marcadores devem ser únicas por relógio. Os marcadores devem vir antes do fim do período, mas o último quadro-chave de uma faixa pode coincidir com esse limite. Para marcadores sem repetição, defina `period_ticks` como `none`. Passe para `occurs_at` e `resolve_to` os ticks do relógio que controla a linha do tempo. Use `WorldState.time` somente para o relógio padrão do mundo. Quando o relógio está em um marcador periódico, `resolve_to` avança um período inteiro.
 
 ## Olhar um lugar antes de um teletransporte {#looking-at-a-place-before-a-teleport}
 
@@ -864,9 +884,9 @@ Ele pede `commands`, `permissions`, `persistence` e `world_write`.
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
-| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | Os estados e biomas de uma seção inteira, como uma `ChunkSection`. | `out_of_region`, `not_found`. |
-| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Substitui uma seção inteira, recalcula a iluminação dela e a envia aos clientes. Exige `world_write`. | `out_of_region`, `not_found`. |
-| `chunk_at(world, chunk_x, chunk_z)` | O chunk nessas coordenadas de chunk, para o NBT, os [registros](data-and-config.md#owners-and-lifetimes) e as tarefas dele. | `out_of_region`, `not_found`. `budget_exceeded` quando acabam os handles de chunk do servidor. |
+| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | Os estados e biomas de uma seção inteira, como uma `ChunkSection`. | `bad_argument` para uma coordenada de chunk fora de -134217728 a 134217727 ou uma seção acima ou abaixo do mundo. `out_of_region`, `not_found`. |
+| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Substitui uma seção inteira, recalcula a iluminação dela e a envia aos clientes. Exige `world_write`. | `bad_argument` para uma coordenada de chunk fora de -134217728 a 134217727, uma seção acima ou abaixo do mundo, ou um número de estado de bloco ou de bioma que não existe. `bad_layout` se `states` ou `biomes` tiver o tamanho errado ou `reserved` não for 0. `out_of_region`, `not_found`. |
+| `chunk_at(world, chunk_x, chunk_z)` | O chunk nessas coordenadas de chunk, para o NBT, os [registros](data-and-config.md#owners-and-lifetimes) e as tarefas dele. | `bad_argument` para uma coordenada de chunk fora de -134217728 a 134217727. `out_of_region`, `not_found`. `budget_exceeded` quando acabam os handles de chunk do servidor. |
 | `chunk_nbt_read(chunk)` | O NBT do chunk como o Anvil o salva, em um buffer temporário para `scratch_read`. | `out_of_region`, `not_found`. `stale_handle` para um handle de chunk que não vale mais. `budget_exceeded` com buffers temporários demais. |
 
 As chamadas de dados de entidades de bloco e chunks exigem uma chamada comum de região e um chunk completo nela. As escritas são aplicadas após uma chamada bem-sucedida; as leituras veem os dados confirmados. O identificador retornado por `chunk_at` pode ser guardado entre chamadas. O de um evento de chunk só é válido durante o callback. Cada leitura verifica se o chunk continua totalmente carregado na região de quem fez a chamada. Leia o NBT do Anvil sem compressão com `scratch_read` e libere com `scratch_free`.

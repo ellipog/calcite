@@ -1833,6 +1833,23 @@ Hvordan en blokktilstand er, likt uansett hvor den plasseres. 96 byte, justert t
 | `map_color` | `u32` | 84 | Grunnfargen kart viser den i, 0 for ingen, 1 for gress og 12 for vann. Et kart lagrer dette ganger 4, pluss nyansen fra 0 til 3. |
 | `reserved` | `u32[2]` | 88 | Null. |
 
+### TaskInfo
+
+En ventende oppgave fra programtillegget som kaller. 56 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `task` | `u64` | 0 | Oppgavens håndtak. |
+| `delay` | `u32` | 8 | Tikk til kjøring, 0 når tiden er inne. |
+| `period` | `u32` | 12 | Tikk mellom kjøringer, 0 for én kjøring. |
+| `callback` | `u32` | 16 | Nummeret til tilbakekallet. |
+| `owner` | `u32` | 20 | Typen eier, en `TaskOwner`. |
+| `uuid_most` | `u64` | 24 | Den mest signifikante halvdelen av UUID-en til spilleren eller entiteten, eller 0 for en annen eier. |
+| `uuid_least` | `u64` | 32 | Den minst signifikante halvdelen av UUID-en til spilleren eller entiteten, eller 0 for en annen eier. |
+| `world` | `u64` | 40 | Handlet til chunkens verden, eller 0 for en annen eier og for en verden som ikke er lastet. |
+| `chunk_x` | `i32` | 48 | Chunkens X-koordinat, eller 0 for en annen eier. |
+| `chunk_z` | `i32` | 52 | Chunkens Z-koordinat, eller 0 for en annen eier. |
+
 ### DataFolderStat
 
 Det `data_folder_stat` fant. 24 byte, justert til 8 byte.

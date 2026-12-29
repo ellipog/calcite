@@ -223,6 +223,10 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_set_food(player, food, saturation)` | 设置这两个值并通知客户端。消耗度保持不变。需要 `world_write`。 | 超出上述范围时返回 `bad_argument`。 |
 | `player_open_book(player, book)` | 在玩家的屏幕上打开一本成书，但不把书交给玩家。`book` 是一个 NBT 物品堆。客户端不会告知翻页或关闭书本，因此需要玩家确认时请使用[对话框](virtual-objects.md)。需要 `virtual`。 | 物品堆不是带有 `written_book_content` 的 `minecraft:written_book`，或超过 1 MiB 时返回 `bad_argument`。 |
 
+`player_post_effects` 按顺序读取客户端对世界应用的着色器列表。`player_set_post_effects` 接受一组 ID，`player_change_post_effect` 接受一个 ID 和一个标记。两者均返回列表是否改变。传入空列表可清除所有效果。客户端通常在刻末收到更改。`player_resend_post_effects` 会在调用成功后请求重新发包。更改或重发需要 `world_write`。
+
+使用无名的 NBT 字符串列表，最多 1,024 个 ID，补全命名空间前后均不得超过 1 MiB。每个完整 ID 最长 32,767 个 ASCII 字节。NBT 格式错误返回 `bad_layout`，无效的 ID 或超限的列表返回 `bad_argument`。如果保存的列表已超限，读取、修改单项或重发时返回 `budget_exceeded`。仍可替换或清空整个列表。
+
 ```calx
 import calcite.{AbiError, RegionCtx}
 import calcite.attrs.{on, plugin}

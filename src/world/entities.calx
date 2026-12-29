@@ -2528,7 +2528,20 @@ struct MobWatch {
     villager: u64 = 0u64
 }
 
+// The most one orb can be worth: its value is saved as a short.
+const MOST_ORB_VALUE: i64 = 32767
+
+// What all of an orb's count is worth, or 0 for one that's gone or has nothing to give.
+fn orb_worth(orb: ExperienceOrb) -> i64 {
+    if orb.body.removed or orb.value <= 0 or orb.count <= 0 { return 0 }
+    return i64(orb.value) * i64(orb.count)
+}
+
 pub struct Entities {
+    /// How far past its box an orb looks for others to merge with, in blocks, and whether those of
+    /// any value merge into one worth the total. Vanilla's half a block, and no.
+    pub orb_distance: f64 = 0.5
+    pub orb_combine: bool = false
     // Whether the level had a boat as its tick began, so its mobs look for boats to collide with
     // only then (CAL-315); and the IDs of its boats, shulkers and happy ghasts then, which a
     // random teleport looks among, `teleport_colliders` (CAL-1107).
@@ -20180,6 +20193,16 @@ impl Entities {
         return can_merge(o, pick, value)
     }
 
+    // Whether the orb `id` and one worth `mine` can be one orb, read in place as `orb_merges` is.
+    fn orb_fits(self, id: i32, mine: i64) -> bool {
+        if mine <= 0 or mine >= MOST_ORB_VALUE { return false }
+        let i = self.at.get(id) else return false
+        let slot = self.stores[self.source(i)].rows[self.offset[i]] else return false
+        let Entity.Orb(o) = slot.value else return false
+        let theirs = orb_worth(o)
+        return theirs > 0 and mine + theirs <= MOST_ORB_VALUE
+    }
+
     /// A tick of every entity there is that ticks, as `ServerLevel.tick` runs its tick list, among
     /// `blocks`, in a level whose floor is `min_y`, where lava's fast if `fast_lava`, with no
     /// players for orbs to follow; the sounds they play go to `sounds`.
@@ -36460,9 +36483,16 @@ impl Entities {
     fn merge_candidates(self, me: ExperienceOrb) -> List<i32>? {
         let id = me.body.id
         let b = me.body.bounding_box()
-        let near = Aabb { min_x: b.min_x - 0.5, min_y: b.min_y - 0.5, min_z: b.min_z - 0.5, max_x: b.max_x + 0.5, max_y: b.max_y + 0.5, max_z: b.max_z + 0.5 }
+        let r = self.orb_distance
+        let near = Aabb { min_x: b.min_x - r, min_y: b.min_y - r, min_z: b.min_z - r, max_x: b.max_x + r, max_y: b.max_y + r, max_z: b.max_z + r }
         var found = self.find_orbs(near, id)
-        found.retain(|other| other != id and self.orb_merges(other, id, me.value))
+        if self.orb_combine {
+            // Read in place too: in a pile of orbs none of which fit together, each asks every other.
+            let mine = orb_worth(me)
+            found.retain(|other| other != id and (self.orb_fits(other, mine) or self.orb_merges(other, id, me.value)))
+        } else {
+            found.retain(|other| other != id and self.orb_merges(other, id, me.value))
+        }
         return if found.is_empty() { none } else { some(found) }
     }
 
@@ -36473,7 +36503,21 @@ impl Entities {
                 self.give_back_orb(into)
                 continue
             }
-            into.take_in(mut from)
+            let (mine, more) = (orb_worth(into), orb_worth(from))
+            if self.orb_combine and mine > 0 and more > 0 and mine + more <= MOST_ORB_VALUE {
+                into.value = i32.wrap(mine + more)
+                into.value_changed = true
+                into.count = 1
+                if from.age < into.age { into.age = from.age }
+                from.body.removed = true
+            } else if not self.orb_combine or into.takes_in(from) {
+                into.take_in(mut from)
+            } else {
+                // It has taken in others since it looked, and there's no room for this one.
+                self.give_back_orb(into)
+                self.give_back_orb(from)
+                continue
+            }
             self.give_back_orb(into)
             self.give_back_orb(from)
             self.remove(other)
