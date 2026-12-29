@@ -372,6 +372,7 @@ Et handle er gyldig så lenge entiteten er i verdenen sin. En som går til en an
 | `live_player` | Posisjon, rekkevidde, spillmodus, valgt plass, mat, nivåer og flagg, som en `LivePlayer`. |
 | `live_player_stack`, `live_player_stacks`, `live_player_stack_set`, `live_player_give` | Inventaret, plass 0–40. |
 | `live_player_cooldown`, `live_player_using` | Nedkjølingen for et item, og det å holde inne bruk. |
+| `live_player_stack_cooldown` | Gruppen fra `use_cooldown` i stabelen, eller gjenstandens ID hvis gruppen mangler. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Gir et kriterium i en advancement, legger til i en statistikk, leser en. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Om beskyttelsen rundt spawn, verdensgrensen og andre plugins' vern lar spilleren, eller noen som ikke er pålogget, endre en blokk, og om spillmodusen gjør det. |
 | `live_guarded` | Om andre plugins' vern lar pluginen selv endre det som er på en posisjon. |

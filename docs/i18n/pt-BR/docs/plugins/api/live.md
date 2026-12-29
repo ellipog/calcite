@@ -2671,3 +2671,23 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | Suas pilhas linha por linha, cada uma precedida do seu tamanho como `u32` little-endian. |
 
 Resultado: `bytes`. O ID da receita em UTF-8, a pilha resultante e uma pilha por célula original após a fabricação. Depois, quantas sobras não couberam, como `u32` little-endian, e para cada uma o seu slot como `u32` little-endian e a sua pilha, na ordem dos slots. O ID e cada pilha começam com seu tamanho em bytes como `u32` little-endian. Versões futuras podem acrescentar dados no fim, então ignore o que vier depois.
+
+## live_player_stack_cooldown
+
+Lê ou altera o tempo de espera do jogador para o grupo usado pela pilha.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.97 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+| `stack` | `bytes` | Uma pilha não vazia da instância ao vivo. |
+| `ticks` | `i32` | Ticks a partir de agora, 0 para remover a espera ou -1 para consultar. |
+
+Retorna a quantidade. Os ticks que restavam antes da chamada.

@@ -2671,3 +2671,23 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | 逐行给出其中的物品堆，每个前面加上其长度（小端序 `u32`）。 |
 
 结果： `bytes`. 依次为 UTF-8 编码的配方 ID、产物堆、合成后原网格每个格子的物品堆。随后是放不下的返还物品的数量（小端序 `u32`），以及按槽位顺序排列的每一项：其槽位（小端序 `u32`）和物品堆。ID 和每个物品堆都以小端序 `u32` 表示的字节长度开头。以后的版本可能会在末尾添加内容，因此请忽略其后的数据。
+
+## live_player_stack_cooldown
+
+读取或更改玩家对该物品堆所用组的冷却时间。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.97 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `stack` | `bytes` | 非空的实时物品堆。 |
+| `ticks` | `i32` | 从现在起的刻数，0 表示清除，-1 表示只读。 |
+
+返回数量。 调用前剩余的刻数。

@@ -372,6 +372,7 @@ Handles stay valid while the entity is in its world. One that goes to another wo
 | `live_player` | Position, reach, game mode, selected slot, food, levels and flags, as a `LivePlayer`. |
 | `live_player_stack`, `live_player_stacks`, `live_player_stack_set`, `live_player_give` | Their inventory, slots 0 to 40. |
 | `live_player_cooldown`, `live_player_using` | An item's cooldown, and holding down use. |
+| `live_player_stack_cooldown` | The stack’s `use_cooldown` group, or its item ID when it has no group. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Give an advancement's criterion, add to a statistic, read one. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Whether spawn protection, the world border and other plugins' guards let them, or someone who isn't online, change a block, and whether their game mode does. |
 | `live_guarded` | Whether other plugins' guards let the plugin itself change what's at a position. |

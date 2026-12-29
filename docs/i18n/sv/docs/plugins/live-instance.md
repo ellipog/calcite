@@ -372,6 +372,7 @@ Handtag är giltiga så länge entiteten är i sin värld. En som går till en a
 | `live_player` | Position, räckvidd, spelläge, vald plats, mat, nivåer och flaggor, som en `LivePlayer`. |
 | `live_player_stack`, `live_player_stacks`, `live_player_stack_set`, `live_player_give` | Deras inventarie, plats 0 till 40. |
 | `live_player_cooldown`, `live_player_using` | Ett föremåls nedkylning, och att hålla inne användning. |
+| `live_player_stack_cooldown` | Gruppen i stapelns `use_cooldown` eller föremålets ID om gruppen saknas. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Ger ett framstegs kriterium, lägger till i en statistik, läser en. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Om skyddet runt spawn, världsgränsen och andra pluginers skydd låter dem, eller någon som inte är inloggad, ändra ett block, och om deras spelläge gör det. |
 | `live_guarded` | Om andra pluginers skydd låter pluginen själv ändra det som finns på en position. |

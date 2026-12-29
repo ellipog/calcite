@@ -2671,3 +2671,23 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | Stablene i det rad for rad, hver med lengden foran som en `u32` i little-endian-format. |
 
 Resultat: `bytes`. Oppskriftens ID i UTF-8, resultatstabelen og én stabel per opprinnelige rute etter crafting. Deretter hvor mange som ikke fikk plass, som en `u32` i little-endian-format, og for hver av dem ruten som en `u32` i little-endian-format og stabelen, i ruterekkefølge. ID-en og hver stabel starter med lengden i byte som en `u32` i little-endian-format. Senere versjoner kan legge til mer på slutten, så ignorer det som følger.
+
+## live_player_stack_cooldown
+
+Leser eller endrer spillerens nedkjøling for gruppen som stabelen bruker.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.97 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `stack` | `bytes` | En stabel som ikke er tom, fra den aktive instansen. |
+| `ticks` | `i32` | Antall tick fra nå, 0 for å fjerne nedkjølingen eller -1 for å lese den. |
+
+Returnerer antallet. Tickene som gjensto før kallet.

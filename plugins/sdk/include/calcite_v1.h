@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 96u
-#define CALCITE_V1_ABI_VERSION 0x10060u
-#define CALCITE_V1_FN_COUNT 483u
+#define CALCITE_V1_ABI_MINOR 97u
+#define CALCITE_V1_ABI_VERSION 0x10061u
+#define CALCITE_V1_FN_COUNT 484u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2526,6 +2526,7 @@ typedef struct CalciteHostV1 {
     int32_t (*item_crafting_remainder)(void* host, uint64_t ctx, uint64_t item, uint64_t* out);
     int32_t (*live_craft_preview)(void* host, uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*chunk_entities_loaded)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+    int32_t (*live_player_stack_cooldown)(void* host, uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4915,6 +4916,8 @@ CALCITE_V1_IMPORT("live_craft_preview") int32_t calcite_v1_live_craft_preview(ui
  * while it stays loaded, so check and search in the same call. (ID 482)
  */
 CALCITE_V1_IMPORT("chunk_entities_loaded") int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+/* Reads or changes the player's cooldown for the group the stack uses. (ID 483) */
+CALCITE_V1_IMPORT("live_player_stack_cooldown") int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
