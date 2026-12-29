@@ -336,6 +336,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_entity_read`、`live_entity_write` | 它的保存数据，像 `/data` 那样读取和合并。比其他函数慢。 |
 | `live_entity_kept`、`live_entity_keep` | 插件保存在任意实体上的自己的数据，随实体一起保存。 |
 | `live_entity_hurt`、`live_entity_attacked`、`live_entity_effect`、`live_entity_event`、`live_entity_swing` | 伤害它、执行攻击之后的动作、给予或移除效果、向客户端发送它的事件、挥动它的手臂。 |
+| `live_entity_hurt_animation` | 立即显示受击动画，不造成伤害。参数与 `entity_hurt_animation` 相同。 |
 | `live_entity_ride`、`live_entity_riders`、`live_entity_seat`、`live_entity_held` | 骑乘、谁在骑乘、骑乘者坐在哪里。 |
 | `live_entity_stack`、`live_entity_stack_set` | 按 `LIVE_SLOT_*` 给出它手持、穿戴或本身所是的物品堆。 |
 | `live_entity_slot`、`live_entity_client`、`live_entity_spawn_data`、`live_entity_extra` | 告知客户端的内容：同步值、开始看到它时的数据、模组自己的生成数据包、不属于插件的实体上的同步值。 |

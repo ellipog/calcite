@@ -336,6 +336,7 @@ Los comandos, las estructuras y los objetos ponen NBT en una entidad de bloque s
 | `live_entity_read`, `live_entity_write` | Sus datos guardados, leídos y combinados como hace `/data`. Más lentas que las demás. |
 | `live_entity_kept`, `live_entity_keep` | Los datos propios del plugin en una entidad, cualquiera, guardados con ella. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Le hacen daño, hacen lo que sigue a un ataque, le dan o quitan un efecto, envían su evento a los clientes, mueven su brazo. |
+| `live_entity_hurt_animation` | Muestra el impacto de inmediato sin causar daño. Recibe los mismos argumentos que `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Montar, quién monta, dónde se sienta. |
 | `live_entity_stack`, `live_entity_stack_set` | Lo que sostiene, lleva puesto o es, según un `LIVE_SLOT_*`. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | Lo que se dice de ella a los clientes: valores sincronizados, datos cuando empiezan a verla, un paquete de aparición propio del mod, valores sincronizados en entidades que no son del plugin. |

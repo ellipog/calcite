@@ -3768,4 +3768,20 @@ int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what,
     return t->live_entity_get(t->host, ctx, entity, what, out);
 }
 
+int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 466u || (size_t)t->struct_size < offsetof(CalciteHostV1, entity_hurt_animation) + sizeof(t->entity_hurt_animation) || t->entity_hurt_animation == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->entity_hurt_animation(t->host, ctx, entity, yaw, viewer, to_self);
+}
+
+int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 467u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_entity_hurt_animation) + sizeof(t->live_entity_hurt_animation) || t->live_entity_hurt_animation == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_entity_hurt_animation(t->host, ctx, entity, yaw, viewer, to_self);
+}
+
 #endif
