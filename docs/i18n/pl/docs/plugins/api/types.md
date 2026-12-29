@@ -379,6 +379,8 @@ Powody, dla których serwer wywołuje instancję live poza wywołaniami wspólny
 | `craft` | 45 | Wynik wytwarzania według receptury obsługiwanej przez jeden z serializatorów `recipe_serializer` wtyczki z polem `crafting` w definicji. Wywołanie odpowiada metodom klasy `CustomRecipe` o nazwach `matches` i `assemble`. Dotyczy siatki stołu rzemieślniczego, gracza lub wytwarzacza i następuje przed sprawdzeniem dalszych receptur w kolejności ustalonej przez menedżera receptur. Na wejściu wtyczka otrzymuje szerokość i wysokość siatki jako `u32` w porządku little-endian po przycięciu siatki do zajętego obszaru jak w `CraftingInput`, a następnie ID receptury poprzedzone jego długością jako `u32` w porządku little-endian. Dalej w ten sam sposób zakodowane są stosy z kolejnych slotów, wiersz po wierszu, każdy z liczbą przedmiotów równą 1. Zwróć wynikowy stos albo nie zwracaj nic, jeśli receptura nie pasuje. Serwer zachowuje odpowiedź dla takiej samej zawartości siatki do ponownego wczytania receptur lub ponownego uruchomienia instancji, więc wynik nie może zależeć od innych czynników. |
 | `map_mark_check` | 46 | Na mapie trzymanej w ręce ponownie narysowano obszar, w którym znajduje się jeden ze znaczników wtyczki (`checkBanners`). Wtyczka może zmienić znacznik za pomocą `live_map_mark` lub usunąć go za pomocą `live_map_unmark`, jeśli oznaczonego obiektu już nie ma. Wywołanie następuje krótko po narysowaniu kolumny bloków, w której umieszczono znacznik. Dotyczy tylko niezablokowanych map w wymiarach bez stropu. Na wejściu wtyczka otrzymuje kolejno uchwyt świata jako `u64`, ID mapy jako `i32`, klucz znacznika poprzedzony jego długością jako `u32`, a następnie dane znacznika. Wszystkie liczby są zapisane w porządku little-endian. Bez odpowiedzi. |
 | `container_fits` | 60 | Odpowiednik `container_may` przy wkładaniu stosu, z jednym zapytaniem obejmującym wszystkie sloty. Wskaż, do których slotów zwróconych przez `container_read` można włożyć stos zgodnie z `canPlaceItem` i `canPlaceItemThroughFace`. Na wejściu wtyczka otrzymuje dane jak dla `container_read`, a następnie stos. Zwróć bajt o wartości 1, a po nim numery odpowiednich slotów jako `u32` w porządku little-endian, w dowolnej kolejności. Jeśli żaden slot nie pasuje, nie podawaj numerów. Pomiń sloty, w których obecnie nie ma miejsca na ten stos, bo i tak nic do nich nie trafi. Lej najpierw wysyła to zapytanie i odczytuje kontener tylko wtedy, gdy znajdzie się odpowiedni slot. Jeśli z danej strony blok nie udostępnia kontenera, zwróć sam bajt o wartości 1. Jeśli wtyczka nie zwróci nic lub zwróci 0, serwer będzie odtąd pytać o każdy slot osobno przez `container_may` aż do ponownego uruchomienia instancji. Dlatego obsługuj to zapytanie dla wszystkich kontenerów wtyczki albo dla żadnego. |
+| `storage_read` | 61 | Another plugin's live instance reads the plugin's block storage (`storage`) with `live_storage_read`. Answer `storage_read` with the views, or nothing for no storage of that kind. |
+| `storage_move` | 62 | Another plugin's live instance moves a resource in or out of the plugin's block storage (`storage`) with `live_storage_move`. Answer `storage_move` with the amount moved. |
 
 ### LiveWatch
 
@@ -389,6 +391,16 @@ Rodzaje powiadomień, o które wtyczka może poprosić za pomocą `live_entity_w
 | `come` | 1 | Wywołania `entity_load` i `entity_unload` dla obserwowanych bytów, tak jak dla własnych bytów wtyczki. |
 | `tick` | 2 | Wywołanie `entity_tick` przed każdym tickiem obserwowanego bytu. |
 | `items` | 4 | Tylko dla `minecraft:item`, bez łączenia z innymi bitami. Wywołanie `item_come` dla każdego bytu zawierającego jeden z przedmiotów wtyczki. |
+
+### StorageKind
+
+What a storage holds: item, fluid or energy.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `item` | 1 | Items; amounts are counts. |
+| `fluid` | 2 | Fluids; amounts are droplets, 81000 to a bucket. |
+| `energy` | 3 | Energy; variants are empty. |
 
 ### LiveUpdate
 

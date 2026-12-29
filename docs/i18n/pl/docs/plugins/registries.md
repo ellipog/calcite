@@ -109,6 +109,8 @@ Jeśli we wpisie brakuje klucza, obowiązuje jego wartość domyślna. Host zach
 
 Blok, którego definicja ma `container`, jest też osiągalny dla instancji live innej wtyczki tylko wtedy, gdy definicja ma `container_shared: 1b`; bez tego te wywołania zwracają `not_found`, a instancja bloku nie jest pytana, choć leje, podajniki i wytwarzacze nadal do niego docierają.
 
+A block whose definition has `storage: 1b` lets other plugins' live instances reach its resource storage through `live_storage_read` and `live_storage_move`, with a `StorageKind`: item, fluid or energy. Its live instance answers `storage_read` and `storage_move`; kinds it doesn't support are answered with nothing. Without `storage`, such calls give `not_found` and the block's instance isn't asked. The slot-based `container` interface stays separate, for hoppers and inventories.
+
 ### Obracanie i odbijanie bloków {#blocks-that-turn}
 
 Gdy polecenie `/place`, blok struktur, blok układanki lub generator świata umieszcza obróconą albo odbitą lustrzanie strukturę, odpowiednio zmieniają się stany standardowych bloków. Tak samo działa `blocks_transform`. Blok wtyczki pozostaje bez zmian, chyba że w jego definicji określisz, w jaki stan ma przejść każdy z jego stanów.

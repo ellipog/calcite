@@ -379,6 +379,8 @@ Para que o servidor chama uma instância live, além das chamadas que todo plugi
 | `craft` | 45 | O que uma grade de fabricação produz com uma receita de um dos `recipe_serializer` do plugin cuja definição tem `crafting`, `matches` e `assemble` de `CustomRecipe`: em uma bancada de trabalho, na grade do próprio jogador ou em um fabricador, antes das receitas que vêm depois dela na ordem do gerenciador de receitas. Entrada: a largura e a altura da grade como `u32` little-endian, recortada ao que há nela como em `CraftingInput`, o ID da receita precedido do seu tamanho como `u32` little-endian e, do mesmo modo, a pilha de cada slot, linha por linha, com quantidade 1. Responda com a pilha que ela produz, ou nada se não corresponde. A resposta é guardada para a mesma grade até as receitas serem lidas de novo ou a instância recomeçar, então não pode depender de mais nada. |
 | `map_mark_check` | 46 | Um mapa que alguém leva na mão foi redesenhado onde está uma das marcas do plugin, `checkBanners`: o plugin pode mudá-la com `live_map_mark` ou tirá-la com `live_map_unmark` se o que ela representava já não está ali. Vem pela coluna de blocos em que a marca foi posta, logo depois de ela ser desenhada, para um mapa que não está bloqueado e em uma dimensão sem teto. Entrada: o identificador do mundo como `u64` little-endian, o ID do mapa como `i32` little-endian, a chave da marca precedida do seu tamanho como `u32` little-endian e seus dados. Sem resposta. |
 | `container_fits` | 60 | `container_may` para uma pilha a colocar, perguntado uma só vez para todos os slots: em quais dos que `container_read` dá a pilha pode entrar, segundo `canPlaceItem` e `canPlaceItemThroughFace`. Entrada como em `container_read`, seguida da pilha. Responda o byte 1 e depois os números desses slots como `u32` little-endian em qualquer ordem, nenhum se não entra em nenhum. Deixe de fora um slot sem espaço para ela agora, no qual nada entraria mesmo: um funil pergunta isto primeiro e só lê o contêiner se há um slot. Se o bloco não é um contêiner por esse lado, responda só o byte 1. A um plugin que não responde nada, ou 0, passa-se a perguntar `container_may` para cada slot, até sua instância recomeçar, então responda para todos os contêineres do plugin ou para nenhum. |
+| `storage_read` | 61 | Another plugin's live instance reads the plugin's block storage (`storage`) with `live_storage_read`. Answer `storage_read` with the views, or nothing for no storage of that kind. |
+| `storage_move` | 62 | Another plugin's live instance moves a resource in or out of the plugin's block storage (`storage`) with `live_storage_move`. Answer `storage_move` with the amount moved. |
 
 ### LiveWatch
 
@@ -389,6 +391,16 @@ O que `live_entity_watch` pede, bits a combinar.
 | `come` | 1 | `entity_load` e `entity_unload` para elas, como para as do próprio plugin. |
 | `tick` | 2 | `entity_tick` antes de cada um dos seus ticks. |
 | `items` | 4 | Para `minecraft:item`, e sozinho: `item_come` para cada uma com um dos itens do plugin. |
+
+### StorageKind
+
+What a storage holds: item, fluid or energy.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `item` | 1 | Items; amounts are counts. |
+| `fluid` | 2 | Fluids; amounts are droplets, 81000 to a bucket. |
+| `energy` | 3 | Energy; variants are empty. |
 
 ### LiveUpdate
 

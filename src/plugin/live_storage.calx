@@ -1,0 +1,139 @@
+/// Resources as live storage carries them: a variant is empty for no resource (and always for
+/// energy), or its resource's runtime ID as a little-endian `u32`, then, where it has components, a
+/// nameless binary NBT compound. A view has its variant with its length before it, then its amount
+/// and capacity. Kinds are `StorageKind`: item, fluid and energy.
+module plugin.live_storage
+
+import nbt.tag.{Tag, read_any}
+import plugin.abi_v1.{STORAGE_KIND_ENERGY, STORAGE_KIND_FLUID, STORAGE_KIND_ITEM}
+import plugin.live_stack.{live_accounter}
+import std.bytes.{i64_le, put_i64_le, put_u32_le, u32_le}
+
+/// One view of a storage, as the server checks what an owner answered.
+pub struct StorageView {
+    pub id: u32
+    pub amount: i64
+    pub capacity: i64
+}
+
+fn check_components(bytes: List<u8>, at: usize) ! String {
+    var pos = at
+    var limit = live_accounter()
+    let tag = match read_any(bytes, mut pos, mut limit) {
+        ok(t) => t,
+        err(_) => fail "its components aren't NBT",
+    }
+    let Tag.Compound(_) = tag else fail "its components aren't a compound"
+    if pos != bytes.len() { fail "there's something after its components" }
+}
+
+/// The runtime ID of a variant, 0 for no resource; fails where the bytes aren't one for `kind`.
+pub fn read_storage_variant(bytes: List<u8>, kind: u32) -> u32 ! String {
+    if kind == STORAGE_KIND_ENERGY {
+        if not bytes.is_empty() { fail "an energy variant is empty" }
+        return 0
+    }
+    if kind != STORAGE_KIND_ITEM and kind != STORAGE_KIND_FLUID { fail "unknown storage kind" }
+    if bytes.is_empty() { return 0 }
+    if bytes.len() < 4 { fail "a variant is at least 4 bytes" }
+    let id = u32_le(bytes, 0)
+    if id == 0 { fail "a non-empty variant has a resource" }
+    if bytes.len() > 4 { try check_components(bytes, 4) }
+    return id
+}
+
+/// The views in `bytes`, each with its length before it: its variant's length as a little-endian
+/// `u32`, the variant, then its amount and capacity as little-endian `i64`s.
+pub fn read_storage_views(bytes: List<u8>, kind: u32) -> List<StorageView> ! String {
+    var out = List<StorageView>()
+    var at = 0usize
+    while at < bytes.len() {
+        if bytes.len() - at < 4 { fail "a view has no length" }
+        let size = usize(u32_le(bytes, at))
+        at += 4
+        if size < 20 { fail "a view is at least 20 bytes" }
+        if bytes.len() - at < size { fail "a view is shorter than its length" }
+        let view = bytes[at..at + size]
+        at += size
+        let variant_len = usize(u32_le(view, 0))
+        if variant_len != size - 20 { fail "a view's variant and amount don't fill the view" }
+        let variant = view[4..4 + variant_len]
+        let amount = i64_le(view, 4 + variant_len)
+        let capacity = i64_le(view, 12 + variant_len)
+        if amount < 0 or capacity < 0 or amount > capacity { fail "a view's amount and capacity are invalid" }
+        let id = try read_storage_variant(variant, kind)
+        if kind != STORAGE_KIND_ENERGY and id == 0 and amount != 0 { fail "an empty variant has no amount" }
+        out.push(StorageView { id: id, amount: amount, capacity: capacity })
+    }
+    return out
+}
+
+@test
+fn storage_variants_and_views_read() {
+    assert(read_storage_variant([], STORAGE_KIND_ITEM)! == 0)
+    assert(read_storage_variant([], STORAGE_KIND_FLUID)! == 0)
+    assert(read_storage_variant([], STORAGE_KIND_ENERGY)! == 0)
+
+    var fluid = List<u8>()
+    put_u32_le(mut fluid, 7)
+    assert(read_storage_variant(fluid, STORAGE_KIND_FLUID)! == 7)
+    let bad_energy = match read_storage_variant(fluid.copy(), STORAGE_KIND_ENERGY) { ok(_) => false, err(_) => true }
+    assert(bad_energy)
+
+    let short = match read_storage_variant([1, 2], STORAGE_KIND_ITEM) { ok(_) => false, err(_) => true }
+    assert(short)
+
+    var extra = List<u8>()
+    put_u32_le(mut extra, 7)
+    extra.push(0)
+    let bad_components = match read_storage_variant(extra, STORAGE_KIND_FLUID) { ok(_) => false, err(_) => true }
+    assert(bad_components)
+
+    var view = List<u8>()
+    put_u32_le(mut view, 4)
+    put_u32_le(mut view, 7)
+    put_i64_le(mut view, 100)
+    put_i64_le(mut view, 1000)
+    var body = List<u8>()
+    put_u32_le(mut body, u32.wrap(view.len()))
+    body.extend(view)
+    let views = read_storage_views(body.copy(), STORAGE_KIND_FLUID)!
+    assert(views.len() == 1 and views[0].id == 7 and views[0].amount == 100 and views[0].capacity == 1000)
+
+    var broken = List<u8>()
+    put_u32_le(mut broken, 19)
+    for _ in 0..19 { broken.push(0) }
+    let short_view = match read_storage_views(broken, STORAGE_KIND_FLUID) { ok(_) => false, err(_) => true }
+    assert(short_view)
+
+    var empty_view = List<u8>()
+    put_u32_le(mut empty_view, 0)
+    put_i64_le(mut empty_view, 4)
+    put_i64_le(mut empty_view, 1000)
+    var empty_body = List<u8>()
+    put_u32_le(mut empty_body, u32.wrap(empty_view.len()))
+    empty_body.extend(empty_view)
+    let bad_empty = match read_storage_views(empty_body, STORAGE_KIND_FLUID) { ok(_) => false, err(_) => true }
+    assert(bad_empty)
+
+    var energy_view = List<u8>()
+    put_u32_le(mut energy_view, 0)
+    put_i64_le(mut energy_view, 40)
+    put_i64_le(mut energy_view, 100)
+    var energy_body = List<u8>()
+    put_u32_le(mut energy_body, u32.wrap(energy_view.len()))
+    energy_body.extend(energy_view)
+    let energy_views = read_storage_views(energy_body.copy(), STORAGE_KIND_ENERGY)!
+    assert(energy_views.len() == 1 and energy_views[0].id == 0 and energy_views[0].amount == 40 and energy_views[0].capacity == 100)
+    let energy_as_fluid = match read_storage_views(energy_body.copy(), STORAGE_KIND_FLUID) { ok(_) => false, err(_) => true }
+    assert(energy_as_fluid)
+
+    var trailing = List<u8>()
+    put_u32_le(mut trailing, 21)
+    put_u32_le(mut trailing, 0)
+    put_i64_le(mut trailing, 0)
+    put_i64_le(mut trailing, 100)
+    trailing.push(0)
+    let bad_trailing = match read_storage_views(trailing, STORAGE_KIND_ENERGY) { ok(_) => false, err(_) => true }
+    assert(bad_trailing)
+}

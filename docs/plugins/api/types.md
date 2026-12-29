@@ -379,6 +379,8 @@ What the server calls a live instance for, beside the calls every plugin gets.
 | `craft` | 45 | What a crafting grid makes by a recipe of one of the plugin's `recipe_serializer`s whose definition has `crafting`, `CustomRecipe`'s `matches` and `assemble`: in a crafting table, a player's own grid or a crafter, before the recipes after it in the recipe manager's order. Input: the grid's width and height as little-endian `u32`s, trimmed to what's in it as `CraftingInput` is, the recipe's ID with its length before it as a little-endian `u32`, then in the same way each slot's stack, row by row, with a count of 1. Answer the stack it makes, or nothing where it doesn't match. The answer is kept for the same grid until the recipes are read again or the instance starts anew, so it can depend on nothing else. |
 | `map_mark_check` | 46 | A map someone carries in a hand was drawn anew where one of the plugin's marks is, `checkBanners`: the plugin may change it with `live_map_mark` or take it off with `live_map_unmark` where what it stood for isn't there any more. It comes by the column of blocks the mark was put at, soon after that's drawn, for a map that isn't locked and in a dimension without a ceiling. Input: the world's handle as a little-endian `u64`, the map's ID as a little-endian `i32`, the mark's key with its length before it as a little-endian `u32`, then its data. No answer. |
 | `container_fits` | 60 | `container_may` for a stack to put, asked once for every slot: which of those `container_read` gives the stack may go into, by `canPlaceItem` and `canPlaceItemThroughFace`. Input as for `container_read`, then the stack. Answer the byte 1, then the numbers of those slots as little-endian `u32`s in any order, none where it goes into none. Leave out a slot with no room for it now, which nothing would go into anyway: a hopper asks this first, and reads the container only where there's a slot. Where the block is no container at that side, answer the byte 1 alone. A plugin that answers nothing, or 0, is asked `container_may` for each slot instead from then on, till its instance starts anew, so answer it for all of the plugin's containers or for none. |
+| `storage_read` | 61 | Another plugin's live instance reads the resource storage of the plugin's block whose definition has `storage`, with `live_storage_read`. Input: the world's handle as a little-endian `u64`, X, Y and Z as little-endian `i32`s, the block state as a little-endian `u32`, the side as a little-endian `u32` (6 where none is named), and the resource kind as a little-endian `u32` (`StorageKind`). Answer nothing where the block has no storage of that kind at that side, else the byte 1, then each view with its length before it as a little-endian `u32`: its variant's length as a little-endian `u32`, the variant, and its amount and capacity as little-endian `i64`s. A variant is empty for no resource, and always for energy; otherwise it is the resource's runtime ID as a little-endian `u32` followed, where it has components, by a nameless binary NBT compound. Amounts are item counts, fluid droplets (81000 to a bucket), or energy units. Every view, including empty ones, carries its capacity. |
+| `storage_move` | 62 | Another plugin's live instance puts a resource into, or takes it out of, the plugin's block whose definition has `storage`, with `live_storage_move`. Input as for `storage_read`, then the most to move as a little-endian `i64`, 1 to take or 0 to put as a little-endian `u32`, 1 to only report how much would move or 0 to move it as a little-endian `u32`, and the variant: as in `storage_read`, empty for no resource, and always for energy. Only the same resource and components move. Answer the amount moved, or that would move, as a little-endian `i64`. Change nothing when the simulate flag is 1. Check first and write last: a caller gets `not_found` when this call fails, even if the resource moved before that. |
 
 ### LiveWatch
 
@@ -389,6 +391,16 @@ What `live_entity_watch` asks for, bits to combine.
 | `come` | 1 | `entity_load` and `entity_unload` for them, as for the plugin's own. |
 | `tick` | 2 | `entity_tick` before each of their ticks. |
 | `items` | 4 | For `minecraft:item`, and alone: `item_come` for each with one of the plugin's items. |
+
+### StorageKind
+
+What a storage holds, for `live_storage_read` and `live_storage_move`, and for the owner's `storage_read` and `storage_move` calls.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `item` | 1 | Items: a variant is an item's runtime ID and optional components, and amounts are counts. |
+| `fluid` | 2 | Fluids: a variant is a fluid's runtime ID and optional components, and amounts are droplets, 81000 to a bucket. |
+| `energy` | 3 | Energy: variants are empty, and amounts and capacities are energy units. |
 
 ### LiveUpdate
 

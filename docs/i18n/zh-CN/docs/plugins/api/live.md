@@ -2406,3 +2406,53 @@ int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_
 | `on` | `bool` | `true` 为暂停，`false` 为恢复。 |
 
 成功时返回 0。
+
+## live_storage_read
+
+Reads another plugin's block storage (`storage: 1b`) behind a side, as Fabric's Transfer API does. Gives views: variant, amount and capacity.
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 451 | 1.69 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_storage_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | The side, or 6 for none. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | What the storage holds. |
+
+结果： `bytes`. The views the side reaches, each with its length before it.
+
+## live_storage_move
+
+Moves a resource into or out of another plugin's block storage (`storage: 1b`), as Fabric's Transfer API does. Use `simulate` to change nothing. Gives the amount moved, or that would move.
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 452 | 1.69 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | The side, or 6 for none. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | What the storage holds. |
+| `variant` | `bytes` | The resource variant; empty for no resource or energy. |
+| `amount` | `i64` | The most to move: item counts, fluid droplets, or energy units. |
+| `take` | `bool` | Whether it's taken out, otherwise put in. |
+| `simulate` | `bool` | Whether to only report how much would move. |
+
+结果： `i64`. The amount moved, or that would move with `simulate`.

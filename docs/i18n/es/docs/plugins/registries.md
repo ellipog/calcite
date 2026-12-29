@@ -109,6 +109,8 @@ Las claves que una entrada no tiene toman su valor predeterminado, y las que el 
 
 Un bloque cuya definición tiene `container` solo es accesible para la instancia live de otro plugin cuando la definición tiene también `container_shared: 1b`; sin ella esas llamadas dan `not_found` y la instancia del bloque no se consulta, mientras las tolvas, los soltadores y los fabricadores siguen llegando a él.
 
+A block whose definition has `storage: 1b` lets other plugins' live instances reach its resource storage through `live_storage_read` and `live_storage_move`, with a `StorageKind`: item, fluid or energy. Its live instance answers `storage_read` and `storage_move`; kinds it doesn't support are answered with nothing. Without `storage`, such calls give `not_found` and the block's instance isn't asked. The slot-based `container` interface stays separate, for hoppers and inventories.
+
 ### Bloques que giran {#blocks-that-turn}
 
 Una estructura que se coloca girada o reflejada, con `/place`, un bloque estructural, un bloque rompecabezas o la generación del mundo, y `blocks_transform` giran y reflejan los estados de los bloques de vanilla. El bloque de un plugin se queda como está, salvo que su definición diga en cuál de sus estados se convierte cada uno:

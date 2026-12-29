@@ -379,6 +379,8 @@ Anlässe für Serveraufrufe an eine Live-Instanz zusätzlich zu den Aufrufen, di
 | `craft` | 45 | Ergebnis eines Rezepts, dessen `recipe_serializer` im Plugin mit `crafting` definiert ist. Der Aufruf entspricht bei `CustomRecipe` den Methoden `matches` und `assemble`. Er erfolgt für Werkbank, Spielerinventar oder Werker vor den nachfolgenden Rezepten in der Reihenfolge der Rezeptverwaltung. Die Eingabe enthält Breite und Höhe des Rasters als `u32`. Das Raster ist wie bei `CraftingInput` auf den belegten Bereich zugeschnitten. Es folgen die Rezept-ID mit vorangestellter Länge als `u32` und dann zeilenweise im selben Format der Stapel jedes Slots mit Anzahl 1. Zahlen sind im Little-Endian-Format kodiert. Gib den Ergebnisstapel zurück oder nichts, wenn das Rezept nicht passt. Die Antwort wird für dasselbe Raster bis zum erneuten Einlesen der Rezepte oder zum Neustart der Instanz gespeichert und darf daher nur vom Raster abhängen. |
 | `map_mark_check` | 46 | Eine in der Hand gehaltene Karte wurde an einer Markierung des Plugins neu gezeichnet (`checkBanners`). Das Plugin kann die Markierung mit `live_map_mark` ändern oder mit `live_map_unmark` entfernen, wenn das markierte Objekt nicht mehr existiert. Der Aufruf erfolgt kurz nach dem Zeichnen der Blocksäule, an der die Markierung gesetzt wurde, nur bei nicht gesperrten Karten in Dimensionen ohne Decke. Die Eingabe enthält das Welt-Handle als `u64`, die Karten-ID als `i32`, den Schlüssel der Markierung mit vorangestellter Länge als `u32` und dann ihre Daten. Alle Zahlen sind im Little-Endian-Format kodiert. Keine Antwort. |
 | `container_fits` | 60 | Sammelabfrage von `container_may` für alle Slots beim Einlegen eines Stapels. Welche von `container_read` gelieferten Slots nehmen den Stapel gemäß `canPlaceItem` und `canPlaceItemThroughFace` an? Eingabe wie bei `container_read`, gefolgt vom Stapel. Antworte mit dem Byte 1 und den Slotnummern als Little-Endian-`u32` in beliebiger Reihenfolge. Passt der Stapel nirgends hinein, entfallen die Nummern. Lass Slots ohne freien Platz aus. Ein Trichter fragt zuerst hier nach und liest den Container nur, wenn ein Slot infrage kommt. Ist der Block von dieser Seite kein Container, antworte nur mit dem Byte 1. Bei leerer Antwort oder 0 fragt der Server bis zum Neustart der Instanz stattdessen für jeden Slot einzeln `container_may` ab. Beantworte die Sammelabfrage daher für alle Container des Plugins oder für keinen. |
+| `storage_read` | 61 | Another plugin's live instance reads the plugin's block storage (`storage`) with `live_storage_read`. Answer `storage_read` with the views, or nothing for no storage of that kind. |
+| `storage_move` | 62 | Another plugin's live instance moves a resource in or out of the plugin's block storage (`storage`) with `live_storage_move`. Answer `storage_move` with the amount moved. |
 
 ### LiveWatch
 
@@ -389,6 +391,16 @@ Mit `live_entity_watch` angeforderte Benachrichtigungen. Die Bits lassen sich ko
 | `come` | 1 | `entity_load` und `entity_unload` für die beobachteten Entitäten wie für eigene Entitäten des Plugins. |
 | `tick` | 2 | `entity_tick` vor jedem ihrer Ticks. |
 | `items` | 4 | Nur für `minecraft:item` und nur einzeln verwendbar. Löst `item_come` für jede Gegenstandsentität mit einem Gegenstand des Plugins aus. |
+
+### StorageKind
+
+What a storage holds: item, fluid or energy.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `item` | 1 | Items; amounts are counts. |
+| `fluid` | 2 | Fluids; amounts are droplets, 81000 to a bucket. |
+| `energy` | 3 | Energy; variants are empty. |
 
 ### LiveUpdate
 

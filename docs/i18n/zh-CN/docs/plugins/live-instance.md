@@ -385,6 +385,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 | --- | --- |
 | `live_container`、`live_container_read`、`live_container_set` | 某位置的箱子、熔炉或其他容器：有多少槽位、其中有什么、设置一个槽位。 |
 | `live_container_side`、`live_container_may` | 某个侧面能访问的槽位，以及物品堆能否放入或取出。 |
+| `live_storage_read`, `live_storage_move` | Another plugin's resource storage behind a side, as Fabric's Transfer API's `Storage<T>` reads it: item, fluid or energy views, and inserting or extracting up to an amount, or only finding how much would move. |
 | `live_stack_encode`、`live_stack_decode`、`live_stack_json` | 按数据包的写法写出物品堆，从数据包读取，或从配方的 JSON 读取。 |
 | `live_item`、`live_burn_time` | 物品的默认组件，以及它能燃烧多久。 |
 | `live_craft` | 合成格会产出什么。 |
@@ -393,6 +394,10 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 要让漏斗、投掷器和合成器访问插件自己的方块，其定义要有 `container: 1b`，并且实例要应答三个调用：`container_read` 用字节 1 和该侧面能访问的槽位应答，`container_may` 说明物品堆能否放入或取出，`container_set` 接收该槽位的新物品堆。也请应答 `container_fits`，用字节 1 和所有能放入该物品堆且有空间的槽位：这样所有槽位只需一次调用，而不是每个槽位一次 `container_may`，满容器上方的漏斗也只会发出这一次调用。另一个插件的 live 实例要访问它，定义还必须有 `container_shared: 1b`；没有这个键时，它的调用得到 `not_found` 且不会询问该实例，漏斗则照常工作。
 
 其他插件的实例也能通过 `live_container` 系列函数访问该方块，它们的调用与漏斗的调用相同，不经过任何侧面时侧面为 6。应答这些调用时不能再查看第三个插件的容器：那样会得到 `not_found`，查看插件自己的容器也一样。所有者应先检查、最后写入：调用方不能把 `live_container_set` 返回的 `not_found` 当作物品堆没有存入的证明，因为所有者可能先写入再失败。访问其他插件的容器从插件 API 1.64 开始提供；较旧的服务器在这里会返回 `not_found`，因此需要兼容旧服务器的调用方应先检查 `ctx.abi_version()` 至少为 `0x10040`（即 1.64）。`not_found` 也可能表示本刻中用于其他插件容器的时间已用完，请在之后的刻重试。
+
+For another plugin's live instance to reach the plugin's resource storage, the block's definition has `storage: 1b` and the instance answers two calls, `storage_read` and `storage_move`, as Fabric's Transfer API reads a `Storage<T>` and inserts or extracts. The kind is a `StorageKind`: item, fluid or energy. A variant is empty for no resource, and always for energy; otherwise it is the resource's runtime ID as a little-endian `u32` followed, where it has components, by a nameless binary NBT compound. A view is its variant with its length before it as a little-endian `u32`, then its amount and capacity as little-endian `i64`s. Amounts are item counts, fluid droplets (81000 to a bucket), or energy units. `storage_read` answers nothing where the block has no storage of that kind at that side, else the byte 1 and each view the side reaches, with its length before it as a little-endian `u32`. `storage_move` takes the kind, the variant, the most to move, and `take` and `simulate`, and answers the amount moved, or that would move, as a little-endian `i64`; with `simulate` it changes nothing. A block without `storage` gives `not_found` and isn't asked.
+
+The live instances of other plugins reach the storage through `live_storage_read` and `live_storage_move`, with 6 as the side where they name none and a `StorageKind`. A real move (`simulate` false) on a guarded block gives `conflict` before the owner is asked; reads and simulate don't. An answer can't look into a third plugin's storage: that gives `not_found`, as does a storage of the plugin's own. A `not_found` can also mean the time allowed in the tick for other plugins' storage was used up, so try again in a later tick. Owners should check first and write last: a caller can't take `not_found` from `live_storage_move` as proof that nothing moved, because an owner may move it and then fail; there is no transaction to undo it. Reaching another plugin's storage is from plugin API 1.66; a caller that supports older servers should check first that `abi_version()` is at least `0x10042` (1.66).
 
 ## 菜单 {#menus}
 

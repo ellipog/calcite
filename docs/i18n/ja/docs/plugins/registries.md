@@ -109,6 +109,8 @@ grant = ["registries"]
 
 定義に `container` があるブロックも、定義に `container_shared: 1b` がある場合だけ別のプラグインのライブインスタンスから到達できます。なければその呼び出しは `not_found` になり、ブロックのインスタンスには問い合わせず、ホッパー、ドロッパー、クラフターは引き続き到達します。
 
+A block whose definition has `storage: 1b` lets other plugins' live instances reach its resource storage through `live_storage_read` and `live_storage_move`, with a `StorageKind`: item, fluid or energy. Its live instance answers `storage_read` and `storage_move`; kinds it doesn't support are answered with nothing. Without `storage`, such calls give `not_found` and the block's instance isn't asked. The slot-based `container` interface stays separate, for hoppers and inventories.
+
 ### 回転するブロック {#blocks-that-turn}
 
 `/place`、ストラクチャーブロック、ジグソーブロック、ワールド生成が回転や反転をして置く構造物と `blocks_transform` は、バニラのブロックのステートを回転し、反転します。プラグインのブロックは、それぞれのステートがどのステートになるかを定義で指定しない限り、そのままです。

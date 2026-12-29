@@ -379,6 +379,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `craft` | 45 | 定義に `crafting` があるプラグインの `recipe_serializer` のレシピで、クラフトグリッドから何ができるか。`CustomRecipe` の `matches` と `assemble` です。作業台、プレイヤー自身のグリッド、クラフターで、レシピマネージャーの順序でこのレシピより後のものより先に呼ばれます。入力は、`CraftingInput` と同じく中身のある範囲に切り詰めたグリッドの幅と高さをリトルエンディアンの `u32` で、レシピの ID を長さをリトルエンディアンの `u32` で前に付けて、続いて同じ形式で各スロットのスタックを行ごとに、個数 1 で並べたものです。できるスタックを返すか、合わなければ空を返します。応答は、レシピが読み直されるかインスタンスが新しく始まるまで同じグリッドに使われるため、ほかの何にも依存できません。 |
 | `map_mark_check` | 46 | 誰かが手に持つ地図の、プラグインの印がある場所が描き直されました。`checkBanners`。印が示していたものがもうそこになければ、プラグインは `live_map_mark` で変えるか、`live_map_unmark` で外せます。印を付けたブロックの列ごとに、その列が描かれた少し後に来ます。ロックされていない地図で、天井のないディメンションの場合だけです。入力は、リトルエンディアンの `u64` のワールドのハンドル、リトルエンディアンの `i32` の地図の ID、長さをリトルエンディアンの `u32` で前に付けた印のキー、続いてそのデータです。応答はありません。 |
 | `container_fits` | 60 | 入れるスタックについての `container_may` を、全スロット分まとめて 1 回だけ尋ねます。`canPlaceItem` と `canPlaceItemThroughFace` に従い、`container_read` が返すスロットのうちどれにスタックを入れられるかです。入力は `container_read` と同じで、その後にスタックが続きます。バイト 1 に続けて、それらのスロットの番号を任意の順序のリトルエンディアンの `u32` で返します。どこにも入らなければ番号は付けません。今そのスタックの入る余地がないスロットは省いてください。どのみち何も入りません。ホッパーは先にこれを尋ね、スロットがあるときだけコンテナを読みます。その面ではコンテナでない場合は、バイト 1 だけを返します。空または 0 を返すプラグインには、以後インスタンスが新しく始まるまで、スロットごとに `container_may` を尋ねます。そのため、プラグインのコンテナすべてに答えるか、どれにも答えないかのどちらかにしてください。 |
+| `storage_read` | 61 | Another plugin's live instance reads the plugin's block storage (`storage`) with `live_storage_read`. Answer `storage_read` with the views, or nothing for no storage of that kind. |
+| `storage_move` | 62 | Another plugin's live instance moves a resource in or out of the plugin's block storage (`storage`) with `live_storage_move`. Answer `storage_move` with the amount moved. |
 
 ### LiveWatch
 
@@ -389,6 +391,16 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `come` | 1 | プラグイン自身のものと同じように、それらの `entity_load` と `entity_unload`。 |
 | `tick` | 2 | それぞれのティックの前の `entity_tick`。 |
 | `items` | 4 | `minecraft:item` 用で、単独で使う。プラグインのアイテムを持つものごとの `item_come`。 |
+
+### StorageKind
+
+What a storage holds: item, fluid or energy.
+
+| 値 | 数値 | 意味 |
+| --- | --- | --- |
+| `item` | 1 | Items; amounts are counts. |
+| `fluid` | 2 | Fluids; amounts are droplets, 81000 to a bucket. |
+| `energy` | 3 | Energy; variants are empty. |
 
 ### LiveUpdate
 

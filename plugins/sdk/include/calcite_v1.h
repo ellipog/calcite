@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 68u
-#define CALCITE_V1_ABI_VERSION 0x10044u
-#define CALCITE_V1_FN_COUNT 451u
+#define CALCITE_V1_ABI_MINOR 69u
+#define CALCITE_V1_ABI_VERSION 0x10045u
+#define CALCITE_V1_FN_COUNT 453u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -370,9 +370,14 @@ extern "C" {
 #define CALCITE_V1_LIVE_CALL_CRAFT 45u
 #define CALCITE_V1_LIVE_CALL_MAP_MARK_CHECK 46u
 #define CALCITE_V1_LIVE_CALL_CONTAINER_FITS 60u
+#define CALCITE_V1_LIVE_CALL_STORAGE_READ 61u
+#define CALCITE_V1_LIVE_CALL_STORAGE_MOVE 62u
 #define CALCITE_V1_LIVE_WATCH_COME 1u
 #define CALCITE_V1_LIVE_WATCH_TICK 2u
 #define CALCITE_V1_LIVE_WATCH_ITEMS 4u
+#define CALCITE_V1_STORAGE_KIND_ITEM 1u
+#define CALCITE_V1_STORAGE_KIND_FLUID 2u
+#define CALCITE_V1_STORAGE_KIND_ENERGY 3u
 #define CALCITE_V1_LIVE_UPDATE_NEIGHBORS 0u
 #define CALCITE_V1_LIVE_UPDATE_NEIGHBORS_EXCEPT 1u
 #define CALCITE_V1_LIVE_UPDATE_COMPARATORS 2u
@@ -2407,6 +2412,8 @@ typedef struct CalciteHostV1 {
     int32_t (*player_set_enchantment_seed)(void* host, uint64_t ctx, uint64_t player, int32_t seed);
     int32_t (*live_chunk_pause)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t on);
     int32_t (*ore_setting)(void* host, uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
+    int32_t (*live_storage_read)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_storage_move)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4621,6 +4628,41 @@ CALCITE_V1_IMPORT("live_chunk_pause") int32_t calcite_v1_live_chunk_pause(uint64
  * `not_found` for an unknown block. (ID 450)
  */
 CALCITE_V1_IMPORT("ore_setting") int32_t calcite_v1_ore_setting(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
+/* Other plugins' resource storage at a position, reached through a side, as Fabric's Transfer API
+ * reads a `Storage<T>`. A plugin's block is reachable only when its definition has `storage: 1b`,
+ * and its live instance answers `storage_read`. The side is 0 to 5, or 6 for none. The kind is an
+ * item, fluid or energy storage (`StorageKind`). Gives `not_found` where there is no storage of
+ * that kind there, the block's instance doesn't answer, a third plugin's storage would be reached,
+ * the resource IDs aren't known, or the time allowed in the tick for other plugins' storage was
+ * used up. Gives each view the side reaches, in order, with its length before it as a
+ * little-endian `u32`: its variant's length as a little-endian `u32`, the variant, and its amount
+ * and capacity as little-endian `i64`s. A variant is empty for no resource, and always for energy;
+ * otherwise it is the resource's runtime ID as a little-endian `u32` followed, where it has
+ * components, by a nameless binary NBT compound. Amounts are item counts, fluid droplets (81000 to
+ * a bucket), or energy units. A plugin's own storage and vanilla blocks give `not_found`. Reaching
+ * another plugin's storage is from plugin API 1.69; a caller that supports older servers should
+ * check first that `abi_version()` is at least `0x10045` (1.69). (ID 451)
+ */
+CALCITE_V1_IMPORT("live_storage_read") int32_t calcite_v1_live_storage_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+/* Puts a resource into, or takes it out of, other plugins' storage at a position, as Fabric's
+ * Transfer API's `Storage.insert` and `Storage.extract` do. A plugin's block is reachable only
+ * when its definition has `storage: 1b`, and its live instance answers `storage_move`. `kind` is
+ * what the storage holds. `variant` is a variant: empty for no resource, and always for energy;
+ * otherwise the resource's runtime ID as a little-endian `u32` followed, where it has components,
+ * by a nameless binary NBT compound. Only the same resource and components move. `amount` is the
+ * most to move: item counts, fluid droplets (81000 to a bucket), or energy units. `take` true
+ * takes out, false puts in. With `simulate` true nothing changes and the answer is only how much
+ * would move, as `StorageUtil.simulateInsert` and `simulateExtract` do. Gives the amount moved, or
+ * that would move. Gives `bad_argument` for a negative amount, an unknown kind or a malformed
+ * variant, `conflict` where another plugin guards the block and a real move is asked, and
+ * `not_found` where there is no such storage, the block's instance fails, a third plugin's storage
+ * would be reached, or the time allowed in the tick was used up. An owner may move the resource
+ * and then fail; there is no transaction to undo it. A plugin's own storage and vanilla blocks
+ * give `not_found`. Reaching another plugin's storage is from plugin API 1.69; a caller that
+ * supports older servers should check first that `abi_version()` is at least `0x10045` (1.69). (ID
+ * 452)
+ */
+CALCITE_V1_IMPORT("live_storage_move") int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

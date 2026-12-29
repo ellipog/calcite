@@ -109,6 +109,8 @@ Utelatte nøkler får standardverdier, og ukjente nøkler beholdes. Blokker og e
 
 En blokk hvis definisjon har `container`, er også bare tilgjengelig for en annen plugins live-instans når definisjonen har `container_shared: 1b`; uten den gir kallene `not_found` og blokkens instans blir ikke spurt, mens hoppere, droppere og craftere fortsatt når den.
 
+A block whose definition has `storage: 1b` lets other plugins' live instances reach its resource storage through `live_storage_read` and `live_storage_move`, with a `StorageKind`: item, fluid or energy. Its live instance answers `storage_read` and `storage_move`; kinds it doesn't support are answered with nothing. Without `storage`, such calls give `not_found` and the block's instance isn't asked. The slot-based `container` interface stays separate, for hoppers and inventories.
+
 ### Blokker som snur seg {#blocks-that-turn}
 
 En struktur som plasseres snudd eller speilet av `/place`, en strukturblokk, en jigsaw eller verdensgenereringen, og `blocks_transform`, snur og speiler tilstandene til vanilla-blokker. Blokken til en plugin blir som den er, med mindre definisjonen sier hvilken av tilstandene hver tilstand blir til:

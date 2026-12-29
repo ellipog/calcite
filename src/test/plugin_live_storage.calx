@@ -1,0 +1,483 @@
+/// Checks that a live instance reads and moves another plugin's resource storage through the
+/// generic storage calls: item, fluid and energy kinds, views, variants and components, sides,
+/// simulate without changes, limits, guards, owner failures and the shared per-tick time.
+module test.plugin_live_storage
+
+import std.env.{variable}
+import test.support.hostile.{stopped}
+import test.support.live_probe.{guard, joined, lines, probe, probe_settings, server_on, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+import world.guards.{GuardBox}
+import world.world_causes.{CAUSE_PLUGIN, cause_bit}
+
+const ID: str = "probe"
+const ENV: str = "CALCITE_LIVE_STORAGE"
+
+const IMPORTS: str = "AbiError, REGISTRY_BLOCK, REGISTRY_FLUID, REGISTRY_ITEM, STORAGE_KIND_ENERGY, STORAGE_KIND_FLUID, STORAGE_KIND_ITEM"
+
+const CODE: str = #"
+struct Probe {
+    starts: i32 = 0
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "own_storage", nbt("\{template:'minecraft:stone',storage:1b\}"))
+}
+
+fn variant_of(ctx: LiveCtx, registry: u32, name: str, comps: String) -> List<u8> ! AbiError {
+    var out = List<u8>()
+    let entry = try ctx.id_resolve(registry, name)
+    put_u32_le(mut out, u32.wrap(entry.raw))
+    if not comps.is_empty() { out.extend(nbt(comps)) }
+    return out
+}
+
+fn long_at(bytes: List<u8>, at: usize) -> u64 {
+    return u64(u32_le(bytes, at)) | (u64(u32_le(bytes, at + 4)) << 32)
+}
+
+fn label(ctx: LiveCtx, kind: u32, id: u32) -> String ! AbiError {
+    if kind == STORAGE_KIND_ENERGY { return String("energy") }
+    if id == 0 { return String("empty") }
+    if kind == STORAGE_KIND_FLUID {
+        let water = u32.wrap((try ctx.id_resolve(REGISTRY_FLUID, "minecraft:water")).raw)
+        if id == water { return String("water") }
+        let lava = u32.wrap((try ctx.id_resolve(REGISTRY_FLUID, "minecraft:lava")).raw)
+        if id == lava { return String("lava") }
+    } else if kind == STORAGE_KIND_ITEM {
+        let stone = u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "minecraft:stone")).raw)
+        if id == stone { return String("stone") }
+    }
+    return "{id}"
+}
+
+fn views(ctx: LiveCtx, kind: u32, bytes: List<u8>) -> String ! AbiError {
+    var out = String()
+    var at: usize = 0
+    while at < bytes.len() {
+        if bytes.len() - at < 4 { return "{out}bad" }
+        let size = usize(u32_le(bytes, at))
+        at += 4
+        if size < 20 or bytes.len() - at < size { return "{out}bad" }
+        let vlen = usize(u32_le(bytes, at))
+        if vlen > size - 20 or (vlen != 0 and vlen < 4) { return "{out}bad" }
+        let variant = bytes[at + 4..at + 4 + vlen]
+        let id = if vlen >= 4 { u32_le(variant, 0) } else { 0u32 }
+        let amount = long_at(bytes, at + 4 + vlen)
+        let capacity = long_at(bytes, at + 12 + vlen)
+        let extra = if vlen > 4 { " {text(variant[4..].copy())}" } else { String() }
+        let name = try label(ctx, kind, id)
+        out = "{out}[{name} {amount}/{capacity}{extra}]"
+        at += size
+    }
+    return out
+}
+
+fn read_text(ctx: LiveCtx, world: World, x: i32, side: u32, kind: u32) -> String ! AbiError {
+    return match ctx.live_storage_read(world, x, -60, 6, side, kind) {
+        ok(bytes) => try views(ctx, kind, bytes),
+        err(e) => String(e.name()),
+    }
+}
+
+fn move_text(ctx: LiveCtx, world: World, x: i32, side: u32, kind: u32, variant: List<u8>, amount: i64, take: bool, simulate: bool) -> String ! AbiError {
+    return match ctx.live_storage_move(world, x, -60, 6, side, kind, variant, amount, take, simulate) {
+        ok(n) => "{n}",
+        err(e) => String(e.name()),
+    }
+}
+
+impl Probe {
+    fn other(mut self, _ctx: LiveCtx, _what: u32, _input: List<u8>) -> bool ! AbiError {
+        self.starts += 0
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, _player: Player) ! AbiError {
+        self.starts += 0
+        let fluid_kind = STORAGE_KIND_FLUID
+        let item_kind = STORAGE_KIND_ITEM
+        let energy_kind = STORAGE_KIND_ENERGY
+        let water = try variant_of(ctx, REGISTRY_FLUID, "minecraft:water", "")
+        let water_a = try variant_of(ctx, REGISTRY_FLUID, "minecraft:water", "\{grade:1\}")
+        let lava = try variant_of(ctx, REGISTRY_FLUID, "minecraft:lava", "")
+        let stone = try variant_of(ctx, REGISTRY_ITEM, "minecraft:stone", "")
+        if n == 0 {
+            say(ctx, "read {try read_text(ctx, world, 6, 6, fluid_kind)}")
+        } else if n == 1 {
+            let r = try move_text(ctx, world, 6, 6, fluid_kind, water.copy(), i64(500), false, true)
+            say(ctx, "sim put {r} | {try read_text(ctx, world, 6, 6, fluid_kind)}")
+        } else if n == 2 {
+            let r = try move_text(ctx, world, 6, 6, fluid_kind, water.copy(), i64(400), false, false)
+            say(ctx, "put {r} | {try read_text(ctx, world, 6, 6, fluid_kind)}")
+        } else if n == 3 {
+            let r = try move_text(ctx, world, 6, 6, fluid_kind, water_a.copy(), i64(400), false, false)
+            say(ctx, "put comp {r} | {try read_text(ctx, world, 6, 6, fluid_kind)}")
+        } else if n == 4 {
+            say(ctx, "sides [{try read_text(ctx, world, 6, 0, fluid_kind)}] [{try read_text(ctx, world, 6, 1, fluid_kind)}]")
+        } else if n == 5 {
+            let r = try move_text(ctx, world, 6, 6, fluid_kind, water_a.copy(), i64(1000), false, false)
+            say(ctx, "fill comp {r} | {try read_text(ctx, world, 6, 6, fluid_kind)}")
+        } else if n == 6 {
+            let r = try move_text(ctx, world, 6, 6, fluid_kind, water_a.copy(), i64(1000), true, true)
+            say(ctx, "sim take {r} | {try read_text(ctx, world, 6, 6, fluid_kind)}")
+        } else if n == 7 {
+            let r = try move_text(ctx, world, 6, 6, fluid_kind, water_a.copy(), i64(300), true, false)
+            say(ctx, "take {r} | {try read_text(ctx, world, 6, 6, fluid_kind)}")
+        } else if n == 8 {
+            let r = try move_text(ctx, world, 6, 6, fluid_kind, lava.copy(), i64(100), false, false)
+            say(ctx, "lava {r} | {try read_text(ctx, world, 6, 6, fluid_kind)}")
+        } else if n == 9 {
+            let r = try move_text(ctx, world, 6, 6, fluid_kind, water.copy(), i64(5000), true, false)
+            say(ctx, "take all {r} | {try read_text(ctx, world, 6, 6, fluid_kind)}")
+        } else if n == 10 {
+            let r = try move_text(ctx, world, 6, 6, fluid_kind, [], i64(100), false, false)
+            say(ctx, "empty {r}")
+        } else if n == 11 {
+            let read = try read_text(ctx, world, 7, 6, fluid_kind)
+            let moved = try move_text(ctx, world, 7, 6, fluid_kind, water.copy(), i64(100), false, false)
+            say(ctx, "closed {read} {moved}")
+        } else if n == 12 {
+            let read = try read_text(ctx, world, 8, 6, fluid_kind)
+            let moved = try move_text(ctx, world, 8, 6, fluid_kind, water.copy(), i64(100), false, false)
+            say(ctx, "broken {read} {moved}")
+        } else if n == 13 {
+            let read = try read_text(ctx, world, 12, 6, fluid_kind)
+            let moved = try move_text(ctx, world, 12, 6, fluid_kind, water.copy(), i64(100), false, false)
+            say(ctx, "own {read} {moved}")
+        } else if n == 14 {
+            let neg = try move_text(ctx, world, 6, 6, fluid_kind, water.copy(), i64(-1), false, false)
+            let bad = match ctx.live_storage_move(world, 6, -60, 6, 6, fluid_kind, [1, 2], i64(100), false, false) {
+                ok(_) => String("ok"),
+                err(e) => String(e.name()),
+            }
+            let bad_kind = match ctx.live_storage_read(world, 6, -60, 6, 6, 99) {
+                ok(_) => String("ok"),
+                err(e) => String(e.name()),
+            }
+            let bad_energy = match ctx.live_storage_move(world, 6, -60, 6, 6, energy_kind, [1], i64(100), false, false) {
+                ok(_) => String("ok"),
+                err(e) => String(e.name()),
+            }
+            say(ctx, "bad {neg} {bad} {bad_kind} {bad_energy}")
+        } else if n == 15 {
+            let real = try move_text(ctx, world, 6, 6, fluid_kind, water.copy(), i64(100), false, false)
+            let sim = try move_text(ctx, world, 6, 6, fluid_kind, water.copy(), i64(100), false, true)
+            say(ctx, "guard {real} {sim}")
+        } else if n == 16 {
+            var said = String()
+            for _ in 0..3 {
+                let r = try read_text(ctx, world, 6, 6, fluid_kind)
+                said = "{said}[{r}]"
+            }
+            say(ctx, "budget {said}")
+        } else if n == 17 {
+            say(ctx, "after budget {try read_text(ctx, world, 6, 6, fluid_kind)}")
+        } else if n == 18 {
+            say(ctx, "world {world.raw}")
+        } else if n == 19 {
+            say(ctx, "panic {try read_text(ctx, world, 6, 6, fluid_kind)}")
+        } else if n == 20 {
+            say(ctx, "after panic {try read_text(ctx, world, 6, 6, fluid_kind)}")
+        } else if n == 21 {
+            let read = try read_text(ctx, world, 6, 6, item_kind)
+            let sim = try move_text(ctx, world, 6, 6, item_kind, stone.copy(), i64(10), false, true)
+            let put = try move_text(ctx, world, 6, 6, item_kind, stone.copy(), i64(10), false, false)
+            let take = try move_text(ctx, world, 6, 6, item_kind, stone.copy(), i64(4), true, false)
+            say(ctx, "item {read} | sim {sim} | put {put} | take {take} | {try read_text(ctx, world, 6, 6, item_kind)}")
+        } else if n == 22 {
+            let read = try read_text(ctx, world, 6, 6, energy_kind)
+            let sim = try move_text(ctx, world, 6, 6, energy_kind, [], i64(1000), true, true)
+            let take = try move_text(ctx, world, 6, 6, energy_kind, [], i64(20), true, false)
+            let put = try move_text(ctx, world, 6, 6, energy_kind, [], i64(30), false, false)
+            say(ctx, "energy {read} | sim {sim} | take {take} | put {put} | {try read_text(ctx, world, 6, 6, energy_kind)}")
+        }
+    }
+}
+"#
+
+const TWIN_IMPORTS: str = "AbiError, LIVE_CALL_STORAGE_MOVE, LIVE_CALL_STORAGE_READ, PROVIDER_FEATURE, PROVIDER_MODE_REPLACE, REGISTRY_BLOCK, REGISTRY_FLUID, REGISTRY_ITEM, STORAGE_KIND_ENERGY, STORAGE_KIND_FLUID, STORAGE_KIND_ITEM"
+
+const TWIN: str = #"
+struct Slot {
+    filled: bool = false
+    has_a: bool = false
+    amount: i32 = 0
+    capacity: i32 = 1000
+}
+
+struct Probe {
+    slots: List<Slot> = [Slot { filled: true, amount: 100 }, Slot {}]
+    item_amount: i32 = 5
+    item_capacity: i32 = 64
+    energy: i32 = 40
+    energy_capacity: i32 = 100
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "storage", nbt("\{template:'minecraft:stone',storage:1b\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "closed", nbt("\{template:'minecraft:stone'\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "broken", nbt("\{template:'minecraft:stone',storage:1b\}"))
+    _ = try ctx.provider_claim(PROVIDER_FEATURE, "twin:storage", PROVIDER_MODE_REPLACE, 0)
+}
+
+fn put_long(out: mut List<u8>, v: i32) {
+    put_u32_le(mut out, u32.wrap(v))
+    put_u32_le(mut out, 0)
+}
+
+fn long_le(bytes: List<u8>, at: usize) -> i64 {
+    return i64.wrap(u64(u32_le(bytes, at)) | (u64(u32_le(bytes, at + 4)) << 32))
+}
+
+fn same(a: List<u8>, b: List<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+fn comp_a() -> List<u8> { return nbt("\{grade:1\}") }
+
+fn side_has(side: u32, i: usize) -> bool {
+    if side == 0 { return i == 0 }
+    if side == 1 { return i == 1 }
+    return true
+}
+
+fn put_view(out: mut List<u8>, s: Slot, water: u32) {
+    var variant = List<u8>()
+    if s.filled {
+        put_u32_le(mut variant, water)
+        if s.has_a { variant.extend(comp_a()) }
+    }
+    var one = List<u8>()
+    put_u32_le(mut one, u32.wrap(variant.len()))
+    one.extend(variant)
+    put_long(mut one, if s.filled { s.amount } else { 0 })
+    put_long(mut one, s.capacity)
+    put_u32_le(mut out, u32.wrap(one.len()))
+    out.extend(one)
+}
+
+fn put_plain_view(out: mut List<u8>, variant: List<u8>, amount: i32, capacity: i32) {
+    var one = List<u8>()
+    put_u32_le(mut one, u32.wrap(variant.len()))
+    one.extend(variant)
+    put_long(mut one, amount)
+    put_long(mut one, capacity)
+    put_u32_le(mut out, u32.wrap(one.len()))
+    out.extend(one)
+}
+
+fn tell(ctx: LiveCtx, moved: i64) {
+    var out = List<u8>()
+    put_u32_le(mut out, u32.wrap(moved))
+    put_u32_le(mut out, 0)
+    _ = abi.invocation_output(ctx.token, out)
+}
+
+impl Probe {
+    fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        if what != LIVE_CALL_STORAGE_READ and what != LIVE_CALL_STORAGE_MOVE { return false }
+        if input.len() < 32 { return false }
+        let x = i32.wrap(u32_le(input, 8))
+        let side = u32_le(input, 24)
+        let kind = u32_le(input, 28)
+        if x == 7 {
+            say(ctx, "closed asked")
+            return false
+        }
+        if x == 8 { return false }
+        let water = u32.wrap((try ctx.id_resolve(REGISTRY_FLUID, "minecraft:water")).raw)
+        let stone = u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "minecraft:stone")).raw)
+        if what == LIVE_CALL_STORAGE_READ {
+            var out = List<u8>()
+            out.push(1)
+            if kind == STORAGE_KIND_FLUID {
+                for i in 0usize..2 {
+                    if side_has(side, i) { put_view(mut out, self.slots[i], water) }
+                }
+            } else if kind == STORAGE_KIND_ITEM {
+                if self.item_amount > 0 {
+                    var variant = List<u8>()
+                    put_u32_le(mut variant, stone)
+                    put_plain_view(mut out, variant, self.item_amount, self.item_capacity)
+                } else {
+                    put_plain_view(mut out, [], 0, self.item_capacity)
+                }
+            } else if kind == STORAGE_KIND_ENERGY {
+                put_plain_view(mut out, [], self.energy, self.energy_capacity)
+            } else {
+                return false
+            }
+            _ = abi.invocation_output(ctx.token, out)
+            return false
+        }
+        if input.len() < 48 { tell(ctx, 0); return false }
+        let asked = long_le(input, 32)
+        let take = u32_le(input, 40) == 1
+        let simulate = u32_le(input, 44) == 1
+        let variant = input[48..].copy()
+        if asked <= 0 { tell(ctx, 0); return false }
+        if variant.is_empty() and kind != STORAGE_KIND_ENERGY {
+            tell(ctx, 100)
+            return false
+        }
+        if kind == STORAGE_KIND_FLUID {
+            if variant.len() < 4 { tell(ctx, 0); return false }
+            let given = u32_le(variant, 0)
+            if given != water { tell(ctx, 0); return false }
+            let comps = if variant.len() > 4 { variant[4..].copy() } else { List<u8>() }
+            let has_a = not comps.is_empty()
+            if has_a and not same(comps, comp_a()) { tell(ctx, 0); return false }
+            var left = i32.wrap(asked.min(i64(2000000)))
+            var moved: i32 = 0
+            for i in 0usize..2 {
+                if left <= 0 { break }
+                if not side_has(side, i) { continue }
+                var s = self.slots[i]
+                if take {
+                    if s.filled and s.has_a == has_a and s.amount > 0 {
+                        let n = left.min(s.amount)
+                        moved += n
+                        left -= n
+                        if not simulate {
+                            s.amount -= n
+                            if s.amount == 0 {
+                                s.filled = false
+                                s.has_a = false
+                            }
+                            self.slots[i] = s
+                        }
+                    }
+                } else {
+                    if (not s.filled or s.has_a == has_a) and s.amount < s.capacity {
+                        let n = left.min(s.capacity - s.amount)
+                        moved += n
+                        left -= n
+                        if not simulate {
+                            if not s.filled {
+                                s.filled = true
+                                s.has_a = has_a
+                            }
+                            s.amount += n
+                            self.slots[i] = s
+                        }
+                    }
+                }
+            }
+            tell(ctx, i64(moved))
+            return false
+        }
+        if kind == STORAGE_KIND_ITEM {
+            if variant.len() != 4 { tell(ctx, 0); return false }
+            let given = u32_le(variant, 0)
+            if given != stone { tell(ctx, 0); return false }
+            let left = i32.wrap(asked.min(i64(2000000)))
+            if take {
+                let n = left.min(self.item_amount)
+                if not simulate { self.item_amount -= n }
+                tell(ctx, i64(n))
+                return false
+            }
+            let room = self.item_capacity - self.item_amount
+            let n = if room > 0 { left.min(room) } else { 0 }
+            if not simulate { self.item_amount += n }
+            tell(ctx, i64(n))
+            return false
+        }
+        if kind == STORAGE_KIND_ENERGY {
+            if not variant.is_empty() { tell(ctx, 0); return false }
+            let left = i32.wrap(asked.min(i64(2000000)))
+            if take {
+                let n = left.min(self.energy)
+                if not simulate { self.energy -= n }
+                tell(ctx, i64(n))
+                return false
+            }
+            let room = self.energy_capacity - self.energy
+            let n = if room > 0 { left.min(room) } else { 0 }
+            if not simulate { self.energy += n }
+            tell(ctx, i64(n))
+            return false
+        }
+        tell(ctx, 0)
+        return false
+    }
+
+    fn step(self, _ctx: LiveCtx, _n: i32, _world: World, _player: Player) ! AbiError {
+        _ = self.slots.len()
+    }
+}
+"#
+
+pub fn main() {
+    if variable(ENV) == none {
+        let caps = "\"live\", \"registries\""
+        let built = live_fixture("storage", ID, probe(IMPORTS, CODE), caps, [("twin", probe(TWIN_IMPORTS, TWIN), "\"live\", \"registries\", \"providers\"")], native: true) else return
+        run_child("plugin_live_storage", ENV, built)
+        println("ok")
+        return
+    }
+    let settings = probe_settings(variable(ENV)!, ID, true, ["twin"])
+    var rig = server_on(settings, ID, ["twin"])
+    var got = List<String>()
+    let alex = joined(mut rig, "Alex")
+    for c in ["setblock 6 -60 6 twin:storage", "setblock 7 -60 6 twin:closed", "setblock 8 -60 6 twin:broken", "setblock 12 -60 6 probe:own_storage"] {
+        rig.console(String(c))
+    }
+    rig.tick_n(1)
+    _ = lines(mut rig)
+    var world = 0u64
+    for n in [18, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 21, 22] {
+        let out = step(mut rig, alex, n)
+        if n == 18 {
+            assert(out.len() == 1 and out[0].starts_with("world "), "step 18 said {out}")
+            world = u64.parse(out[0].split(" ")[1])!
+        } else { got.push(out.join(" ")) }
+    }
+    guard(mut rig, world, "wards", GuardBox { min_x: 6, min_y: -64, min_z: 6, max_x: 6, max_y: 100, max_z: 6, deny: cause_bit(CAUSE_PLUGIN) })
+    got.push(step(mut rig, alex, 15).join(" "))
+    guard(mut rig, world, "wards", GuardBox { min_x: 1000, min_y: -64, min_z: 1000, max_x: 1000, max_y: 100, max_z: 1000, deny: cause_bit(CAUSE_PLUGIN) })
+    if let d = mut rig.server.driver.value {
+        d.host.stepped_for_test_ns = 400000000
+        if let i = d.host.find(ID) { d.host.plugins[i].guard.budgets.live_ms = 800 }
+    }
+    got.push(step(mut rig, alex, 16).join(" "))
+    if let d = mut rig.server.driver.value {
+        d.host.stepped_for_test_ns = 0
+        if let i = d.host.find(ID) { d.host.plugins[i].guard.budgets.live_ms = 1000 }
+    }
+    got.push(step(mut rig, alex, 17).join(" "))
+    if let d = mut rig.server.driver.value { d.host.ask_panics_for_test = true }
+    got.push(step(mut rig, alex, 19).join(" "))
+    if let d = mut rig.server.driver.value { d.host.ask_panics_for_test = false }
+    got.push(step(mut rig, alex, 20).join(" "))
+    stopped(mut rig)
+    went(got, [
+        "read [water 100/1000][empty 0/1000]",
+        "sim put 500 | [water 100/1000][empty 0/1000]",
+        "put 400 | [water 500/1000][empty 0/1000]",
+        "put comp 400 | [water 500/1000][water 400/1000 \{grade:1\}]",
+        "sides [[water 500/1000]] [[water 400/1000 \{grade:1\}]]",
+        "fill comp 600 | [water 500/1000][water 1000/1000 \{grade:1\}]",
+        "sim take 1000 | [water 500/1000][water 1000/1000 \{grade:1\}]",
+        "take 300 | [water 500/1000][water 700/1000 \{grade:1\}]",
+        "lava 0 | [water 500/1000][water 700/1000 \{grade:1\}]",
+        "take all 500 | [empty 0/1000][water 700/1000 \{grade:1\}]",
+        "empty not_found",
+        "closed not_found not_found",
+        "broken not_found not_found",
+        "own not_found not_found",
+        "bad bad_argument bad_argument bad_argument bad_argument",
+        "item [stone 5/64] | sim 10 | put 10 | take 4 | [stone 11/64]",
+        "energy [energy 40/100] | sim 40 | take 20 | put 30 | [energy 50/100]",
+        "guard conflict 100",
+        "budget [[empty 0/1000][water 700/1000 \{grade:1\}]][[empty 0/1000][water 700/1000 \{grade:1\}]][not_found]",
+        "after budget [empty 0/1000][water 700/1000 \{grade:1\}]",
+        "panic not_found",
+        "after panic [empty 0/1000][water 700/1000 \{grade:1\}]",
+    ])
+}

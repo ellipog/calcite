@@ -379,6 +379,8 @@ Det som servern anropar en liveinstans för, utöver anropen som alla pluginer f
 | `craft` | 45 | Det som ett tillverkningsrutnät ger med ett recept av någon av pluginens `recipe_serializer`-typer vars definition har `crafting`, `matches` och `assemble` i `CustomRecipe`: i en arbetsbänk, i en spelares eget rutnät eller i en crafter, före recepten efter det i recepthanterarens ordning. Indata: rutnätets bredd och höjd som little-endian `u32`, beskuret till innehållet som `CraftingInput` är, receptets id med längden före som en little-endian `u32`, sedan på samma sätt varje plats stack, rad för rad, med antalet 1. Svara med stacken det ger, eller ingenting när det inte passar. Svaret behålls för samma rutnät tills recepten läses om eller instansen startar om, så det får inte bero på något annat. |
 | `map_mark_check` | 46 | En karta som någon har i handen ritades om där ett av pluginens märken finns, `checkBanners`. Pluginen kan ändra märket med `live_map_mark` eller ta bort det med `live_map_unmark` när det som det stod för inte finns där längre. Det kommer med kolumnen av block som märket sattes på, strax efter att den har ritats, för en karta som inte är låst och i en dimension utan tak. Indata: världens handtag som en little-endian `u64`, kartans id som en little-endian `i32`, märkets nyckel med längden före som en little-endian `u32`, sedan dess data. Inget svar. |
 | `container_fits` | 60 | `container_may` för en stack som ska läggas in, frågat en gång för alla platser: vilka av dem som `container_read` ger får stacken läggas i, enligt `canPlaceItem` och `canPlaceItemThroughFace`. Indata är som för `container_read`, sedan stacken. Svara med byten 1 och sedan numren på de platserna som little-endian `u32` i valfri ordning, inga om den inte får läggas någonstans. Utelämna en plats som inte har rum för den nu, eftersom ingenting skulle hamna där ändå. En hopper frågar det här först och läser bara behållaren när det finns en plats. Där blocket inte är en behållare på den sidan svarar du bara med byten 1. En plugin som svarar med ingenting eller 0 får från och med då frågan `container_may` för varje plats i stället, tills instansen startar om. Svara därför för alla pluginens behållare eller för inga. |
+| `storage_read` | 61 | Another plugin's live instance reads the plugin's block storage (`storage`) with `live_storage_read`. Answer `storage_read` with the views, or nothing for no storage of that kind. |
+| `storage_move` | 62 | Another plugin's live instance moves a resource in or out of the plugin's block storage (`storage`) with `live_storage_move`. Answer `storage_move` with the amount moved. |
 
 ### LiveWatch
 
@@ -389,6 +391,16 @@ Det som `live_entity_watch` ber om, bitar att kombinera.
 | `come` | 1 | `entity_load` och `entity_unload` för dem, som för pluginens egna. |
 | `tick` | 2 | `entity_tick` före var och en av deras tickar. |
 | `items` | 4 | För `minecraft:item`, och ensam: `item_come` för varje med ett av pluginens föremål. |
+
+### StorageKind
+
+What a storage holds: item, fluid or energy.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `item` | 1 | Items; amounts are counts. |
+| `fluid` | 2 | Fluids; amounts are droplets, 81000 to a bucket. |
+| `energy` | 3 | Energy; variants are empty. |
 
 ### LiveUpdate
 

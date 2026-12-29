@@ -2406,3 +2406,53 @@ int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_
 | `on` | `bool` | True to pause it, false to resume it. |
 
 Returns 0 on success.
+
+## live_storage_read
+
+Other plugins' resource storage at a position, reached through a side, as Fabric's Transfer API reads a `Storage<T>`. A plugin's block is reachable only when its definition has `storage: 1b`, and its live instance answers `storage_read`. The side is 0 to 5, or 6 for none. The kind is an item, fluid or energy storage (`StorageKind`). Gives `not_found` where there is no storage of that kind there, the block's instance doesn't answer, a third plugin's storage would be reached, the resource IDs aren't known, or the time allowed in the tick for other plugins' storage was used up. Gives each view the side reaches, in order, with its length before it as a little-endian `u32`: its variant's length as a little-endian `u32`, the variant, and its amount and capacity as little-endian `i64`s. A variant is empty for no resource, and always for energy; otherwise it is the resource's runtime ID as a little-endian `u32` followed, where it has components, by a nameless binary NBT compound. Amounts are item counts, fluid droplets (81000 to a bucket), or energy units. A plugin's own storage and vanilla blocks give `not_found`. Reaching another plugin's storage is from plugin API 1.69; a caller that supports older servers should check first that `abi_version()` is at least `0x10045` (1.69).
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 451 | 1.69 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_storage_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | The side: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east, or 6 for none. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | What the storage holds. |
+
+Result: `bytes`. Each view the side reaches, in order: its length as a little-endian `u32`, then its variant's length as a little-endian `u32`, the variant, and its amount and capacity as little-endian `i64`s.
+
+## live_storage_move
+
+Puts a resource into, or takes it out of, other plugins' storage at a position, as Fabric's Transfer API's `Storage.insert` and `Storage.extract` do. A plugin's block is reachable only when its definition has `storage: 1b`, and its live instance answers `storage_move`. `kind` is what the storage holds. `variant` is a variant: empty for no resource, and always for energy; otherwise the resource's runtime ID as a little-endian `u32` followed, where it has components, by a nameless binary NBT compound. Only the same resource and components move. `amount` is the most to move: item counts, fluid droplets (81000 to a bucket), or energy units. `take` true takes out, false puts in. With `simulate` true nothing changes and the answer is only how much would move, as `StorageUtil.simulateInsert` and `simulateExtract` do. Gives the amount moved, or that would move. Gives `bad_argument` for a negative amount, an unknown kind or a malformed variant, `conflict` where another plugin guards the block and a real move is asked, and `not_found` where there is no such storage, the block's instance fails, a third plugin's storage would be reached, or the time allowed in the tick was used up. An owner may move the resource and then fail; there is no transaction to undo it. A plugin's own storage and vanilla blocks give `not_found`. Reaching another plugin's storage is from plugin API 1.69; a caller that supports older servers should check first that `abi_version()` is at least `0x10045` (1.69).
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 452 | 1.69 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | The side: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east, or 6 for none. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | What the storage holds. |
+| `variant` | `bytes` | The resource variant: empty for no resource, and always for energy; otherwise its runtime ID as a little-endian `u32` and, where it has components, a nameless binary NBT compound. |
+| `amount` | `i64` | The most to move: item counts, fluid droplets, or energy units. |
+| `take` | `bool` | Whether it's taken out, otherwise put in. |
+| `simulate` | `bool` | Whether to only report how much would move. |
+
+Result: `i64`. The amount moved, or that would move with `simulate`: item counts, fluid droplets, or energy units.

@@ -109,6 +109,8 @@ grant = ["registries"]
 
 定义中有 `container` 的方块，也只有当定义中还有 `container_shared: 1b` 时，另一个插件的 live 实例才能访问；没有它，这些调用得到 `not_found`，也不会询问该方块的实例，而漏斗、投掷器和合成器仍能访问。
 
+A block whose definition has `storage: 1b` lets other plugins' live instances reach its resource storage through `live_storage_read` and `live_storage_move`, with a `StorageKind`: item, fluid or energy. Its live instance answers `storage_read` and `storage_move`; kinds it doesn't support are answered with nothing. Without `storage`, such calls give `not_found` and the block's instance isn't asked. The slot-based `container` interface stays separate, for hoppers and inventories.
+
 ### 会旋转的方块 {#blocks-that-turn}
 
 通过 `/place`、结构方块、拼图方块或世界生成以旋转或镜像方式放置的结构，以及 `blocks_transform`，都会旋转和镜像原版方块的状态。插件的方块保持原样，除非其定义说明它的每个状态会变成哪一个：
