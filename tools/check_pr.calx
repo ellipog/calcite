@@ -8,6 +8,7 @@ module tools.check_pr
 //                              [--draft] [--summary PATH] [--changed-files PATH]
 
 import std.cli.{cli}
+import std.env.{variable}
 import std.fs.{Kind, kind, read, read_link, read_text, remove_dir_all, temp_dir, write, write_text}
 import std.path
 import std.process.{exit}
@@ -422,6 +423,55 @@ fn check_ai_models(body: String) -> String? {
     return some("The last line isn't an `AI-Models:` line; {expected}")
 }
 
+/// Model names as statistics count them. A name that isn't here only gets a warning, so a new
+/// model never holds up a PR.
+const KNOWN_MODELS: [str; 5] = [
+    "claude-opus-5-6",
+    "deepseek-v4.1-flash",
+    "gemini-4-neon",
+    "gpt-5.4",
+    "gpt-6.3-astra",
+]
+
+/// `name` without what people spell differently: case, a provider before a `/`, and which of
+/// space, `.`, `_` and `-` stands between its parts.
+fn model_key(name: String) -> String {
+    let parts = name.to_lower_root().split("/")
+    return parts[parts.len() - 1].trim().replace(" ", "-").replace(".", "-").replace("_", "-")
+}
+
+/// A warning for each name on the `AI-Models:` line that isn't written as in `KNOWN_MODELS`.
+/// None if the line is missing or malformed, which `check_ai_models` reports.
+fn ai_models_warnings(body: String) -> List<String> {
+    var warnings: List<String> = []
+    var line_re = regex(String(#"(?i)^AI-Models:(.*)$"#))
+    if let c = line_re.captures(last_line(body) ?? String("")) {
+        let value = (c.get(1) ?? String("")).trim()
+        if value.to_lower_root() == "none" or ai_models_fault(value) != none {
+            return warnings
+        }
+        for part in value.split(",") {
+            let name = part.trim()
+            if KNOWN_MODELS.any(|k| name == k) {
+                continue
+            }
+            let key = model_key(name)
+            var known: String? = none
+            for k in KNOWN_MODELS {
+                if model_key(String(k)) == key {
+                    known = some(String(k))
+                }
+            }
+            if let k = known {
+                warnings.push("The `AI-Models:` line has `{name}`; write it as `{k}` so it's counted with the others.")
+            } else {
+                warnings.push("The `AI-Models:` line has `{name}`, which isn't a model this check knows. Check the spelling, or leave it if the model is new.")
+            }
+        }
+    }
+    return warnings
+}
+
 // Task IDs such as CAL-163 stay as plain text, but the private task tracker isn't public, so
 // nothing in the repo or a PR names or links it. Each of its names below is built from parts so
 // this file doesn't hold it whole.
@@ -695,6 +745,12 @@ pub fn main() {
         die(String("check_pr: pass --body-file"))
     }
 
+    let warnings = ai_models_warnings(body)
+    let on_actions = variable(String("GITHUB_ACTIONS")) != none
+    for w in warnings {
+        println(if on_actions { "::warning title=AI-Models::{w}" } else { "Warning: {w}" })
+    }
+
     var errors = validate_pr(title, body, args.draft)
     if let cf = args.changed_files {
         let manifest = match read(cf.copy()) {
@@ -719,6 +775,9 @@ pub fn main() {
                 md.push_str("- {e}\n")
             }
             md.push_str("\n")
+        }
+        for w in warnings {
+            md.push_str("- Warning: {w}\n")
         }
         if let err(e) = write_text(sum_path.copy(), md) {
             die("check_pr: writing summary {sum_path}: {e}")
@@ -973,6 +1032,29 @@ fn rejects_an_ai_models_line_that_is_not_filled_in() {
     for b in bad {
         let errs = footer_errors("AI-Models: {b.0}\n", false)
         assert(errs.len() == 1 and errs[0].contains(b.1), "'{b.0}' should fail with '{b.1}': {errs}")
+    }
+}
+
+@test
+fn warns_about_model_names_it_does_not_know() {
+    for f in ["none", "", "TBD", "claude-opus-5-6", "claude-opus-5-6, gpt-6.3-astra"] {
+        let w = ai_models_warnings("AI-Models: {f}\n")
+        assert(w.is_empty(), "'{f}' should have no warning: {w}")
+    }
+    assert(ai_models_warnings(String("No such line\n")).is_empty())
+    let respelled: List<(str, str)> = [
+        ("Claude Opus 5.6", "write it as `claude-opus-5-6`"),
+        ("claude-opus-5.6", "write it as `claude-opus-5-6`"),
+        ("openai/gpt-5.4", "write it as `gpt-5.4`"),
+        ("GPT-6-3-Astra", "write it as `gpt-6.3-astra`"),
+        ("gemini-4-neon-2", "isn't a model this check knows"),
+    ]
+    for r in respelled {
+        let line = "AI-Models: claude-opus-5-6, {r.0}\n"
+        let w = ai_models_warnings(line)
+        assert(w.len() == 1 and w[0].contains("`{r.0}`") and w[0].contains(r.1), "'{r.0}': {w}")
+        let errs = footer_errors(line, false)
+        assert(errs.is_empty(), "'{r.0}' should only warn: {errs}")
     }
 }
 
