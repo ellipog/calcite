@@ -420,7 +420,7 @@ Returns 0 on success.
 
 ## player_entity
 
-Returns a local player's entity for `entity_snapshot`. Respawning, changing worlds or disconnecting invalidates the handle. The other entity calls take it too, except `entity_remove` and `entity_nbt_merge`, which return `denied` for a player.
+Returns a local player's entity for `entity_snapshot`. Respawning, changing worlds or disconnecting invalidates the handle. The other entity calls take it too, except `entity_remove`, `entity_nbt_merge` and `entity_nbt_remove`, which return `denied` for a player.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1480,3 +1480,22 @@ int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const 
 | `to` | [`layout:Location`](types.md#location) | The absolute destination. |
 
 Result: `i64`. A positive request number. It says nothing about arrival yet.
+
+## player_reconfigure
+
+Requests another configuration for a player in play. Also requires `modded_clients`. At the next tick barrier the first request for the player wins. Only this plugin's selected task runs after registry sync. Use `config_task_finish` in its net callback to resume or refuse. Success queues the request. Returns `conflict` for a busy player, `unsupported` for a translated or gated client and during a recording, `denied` for another plugin's task, and `wrong_phase` for a player who is dead or already configuring.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | `player_admin` | `modded_clients` | version-resilient |
+
+```c
+int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+| `task` | [`handle:config_task`](README.md#handles) | A configuration task registered by this plugin. |
+
+Returns 0 on success.

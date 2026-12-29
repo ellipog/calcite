@@ -120,6 +120,25 @@ pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError 
 
 `copy_to(mut target, false)` 会保留已有值。传入 `true` 可覆盖同名键的值。`bytes()` 将数据编码为一个使用相对路径的无名 NBT 复合标签。`read_bytes(bytes)` 替换原有内容，`read_bytes(bytes, false)` 则合并数据，遇到同名键时采用读入的值。容器最多嵌套 64 层，编码后的大小和计入的内存用量各不得超过 2 MiB。导入失败时原有内容保持不变。
 
+### 自定义方块实体的数据 {#data-on-a-custom-block-entity}
+
+将 `BlockIdentity` 用于插件自己注册的类型。放置方块时，用一个新的正整数序列号调用 `initialize`。在后续的区域回调中，`load_data(ctx, serial)` 会检查类型、世界、位置和序列号。如果尚无记录，则返回空的 `PersistentData`。
+
+`save_data` 需要 `world_write` 权限，会在调用成功后替换整条记录。在此之前，`load_data` 返回的仍是旧记录，因此请只读取一次，修改后再保存。同一次调用中以最后一次保存为准。用 `remove` 或 `clear` 删除键。整个方块实体的大小不能超过 1 MiB，否则保存会以 `budget_exceeded` 失败。取代该方块的新方块从空记录开始。无法读取的记录会以 `bad_layout` 失败，保存一个空的 `PersistentData` 即可重置。
+
+同步默认开启。注册类型时指定 `sync:0b`，即可让常规客户端更新不包含该记录。命令和备份都可以复制数据。请单独保存机密信息并独立验证所有权。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.block_instances.{BlockIdentity}
+
+pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) ! AbiError {
+    var data = try machine.load_data(ctx, serial)
+    if enabled { try data.set("enabled", true) } else { try data.remove("enabled") }
+    try machine.save_data(ctx, serial, data)
+}
+```
+
 ## 数据调用 {#data-calls}
 
 这些调用在区域和全局实例中可用，需要 `persistence`。
@@ -166,6 +185,49 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 ```
 
 `keys()` 列出分节中的名称，`paths()` 列出所有层级中每个键的路径。`set_defaults` 和 `add_default` 设置备用值。`is_set` 会忽略这些值，`has` 则会将其计入。`section` 返回独立的副本。`set` 和 `remove` 只修改内存中的副本。`encode()` 生成经过验证的 TOML，不包含注释和备用值。在加载阶段，`write_defaults` 会将分节中的值（包括备用值）补充到 `config.toml` 中缺少它们的位置。
+
+`get_bools` 读取布尔值数组，`get_numbers` 读取整数或浮点数数组。只要有一个值类型错误，读取就会失败。`fill_defaults` 补齐现有默认值中缺少的项，包括表内的项，并完整保留已有数组。要叠加多层默认值，请先用优先的一层调用 `set_defaults`，再用下一层调用 `fill_defaults`。`get_defaults()` 返回默认值的独立副本，其中也包括被当前设置覆盖的值。
+
+用 `get_rgb` 读取 24 位整数颜色。对于含有 `x`、`y` 和 `z` 的表，`get_block_pos` 要求值为 32 位有符号整数，`get_vector` 则接受有限数值。`get_location` 还要求 `world` 字段提供世界名称。角度 `yaw` 和 `pitch` 以度为单位，默认为零。默认值可以补全各个字段。整个设置缺失时返回 `none`。字段不全或类型错误时会报错。
+
+```toml
+tint = 0x34abde
+origin = { x = 2, y = 64, z = -8 }
+offset = { x = -0.5, y = 1, z = 0 }
+reward = '{id:"minecraft:emerald",count:3}'
+
+[gates.'north.east']
+world = "minecraft:overworld"
+x = -2
+y = 64.25
+z = 0.5
+yaw = 90
+```
+
+在 `world` 中保存完整的维度 ID。查找时名称必须完全匹配。主世界应写作 `minecraft:overworld`，简写 `overworld` 无法解析。用 `NamedLocation.capture(ctx, at)` 记录它，需要位置时用 `resolve(ctx)` 查找已加载的世界。查找操作不会加载世界。对同一份快照调用 `set_rgb`、`set_block_pos`、`set_vector` 和 `set_location` 时，每次都会替换内存中的整个对应设置。
+
+```calx
+import calcite.configuration.{NamedLocation, Section, quote}
+
+fn destination(settings: Section, name: String) -> NamedLocation? ! String {
+    return try settings.get_location("gates.{quote(name)}")
+}
+```
+
+物品注册表可用后，`settings.get_item(ctx, "reward")` 从一个 SNBT 字符串中读取完整的物品堆。`settings.set_item(ctx, "reward", item)` 会先确认写出并重新读取后物品堆仍保持原样，再修改快照。两者均使用宿主的物品检查，SNBT 文本上限为 2 MiB，且不会更改物品栏。
+
+物品设置缺失时返回 `none`。发生错误时，`String` 类型的错误信息会指出设置路径以及解析或校验失败的原因。容器最多可嵌套 64 层，计数包括整个物品堆的根标签和组件。
+
+```calx
+import calcite.{RegionCtx}
+import calcite.configuration.{Section}
+
+fn set_reward_count(ctx: RegionCtx, settings: mut Section, path: String, count: i32) ! String {
+    var item = try settings.get_item(ctx, path) else return
+    item.set_amount(count)
+    try settings.set_item(ctx, path, item)
+}
+```
 
 ## 服务器的矿石隐藏设置 {#server-ore-settings}
 

@@ -243,6 +243,23 @@ pub fn market_day() -> (Json, Json) ! AbiError {
 | `block_entity_nbt_merge(world, pos, nbt)` | `/data merge block` と同じように NBT をブロックエンティティにマージし、クライアントに送信します。 | `out_of_region`。ブロックエンティティがなければ `not_found`。1 つの NBT タグでないバイト列は `bad_layout`、コンパウンドでないタグは `bad_argument`。バニラがオペレーターにだけデータの設定を許すブロック（コマンドブロック、書見台、看板、吊り看板、スポナー、トライアルスポナー）は、`console` がなければ `denied`。1 MiB を超えると `budget_exceeded`。 |
 | `container_set_loot_table(world, pos, table, seed)` | `/data merge block` と同様に、このリージョンに読み込まれたコンテナブロックの未生成の戦利品テーブルとシードを設定する。`world_write` が必要。同じ呼び出しの `block_set` の後で使うと、設置したばかりのコンテナに設定できる。シードが 0 なら通常の乱数を使う。 | 無効な ID、または戦利品テーブルを持てないブロックでは `bad_argument`。 |
 
+### 設置済みの旗 {#placed-banners}
+
+`placed_banner_layers` は地面や壁に設置した旗の `BannerLayer` のリストを順番に読み取ります。無地の旗では空のリストを返します。`set_placed_banner_layers` には `world_write` が必要で、模様だけを置き換えます。`[]` を渡すと模様を消せます。名前、地の色、向きは変わりません。
+
+リストが空でなければ、SDK は `block_entity_nbt_merge` をキューに入れる前に、アイテムのコーデックでリスト全体を検証します。データパック内の名前付き模様も検証の対象です。インベントリは変わりません。変更後の旗のデータ全体が読み取り上限の 1 MiB に収まる必要があります。リージョン呼び出しが正常に終了するまでは、同じ呼び出し内で読み取れるのは変更前の模様です。後から別の置き換えで上書きされることがあります。`block_set` で置いた旗に模様を付けられるのは、次の呼び出しからです。その位置にブロックエンティティがなければ `not_found`、別の種類なら `bad_argument` になります。書き込みの前に別の旗に置き換わると、その旗に模様が付きます。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{BannerLayer, BannerPatternRef, placed_banner_layers, set_placed_banner_layers}
+
+pub fn add_border(ctx: RegionCtx, world: World, pos: BlockPos) ! AbiError {
+    var layers = try placed_banner_layers(ctx, world, pos)
+    layers.push(BannerLayer { pattern: BannerPatternRef.Named("border"), color: "cyan" })
+    try set_placed_banner_layers(ctx, world, pos, layers)
+}
+```
+
 ## ブロックのデータと面 {#block-data-and-faces}
 
 `BlockFace.relative` はブロック単位で位置をずらし、座標が範囲を超えると `none` を返します。`axis()` と `id()` に値があるのはブロックの 6 面だけです。この例では、指定したブロックの真上にあるオークの階段を、形や向きを保ったまま水没させます。
@@ -263,6 +280,26 @@ fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
 ```
 
 `BlockData.parse` ではサーバーが既定値を補います。`matches` はパターンに明記したプロパティだけを調べます。`merge` は同じ種類のブロックの文字列から読み取ったパターンを受け取り、明記したプロパティだけを反映します。`text(true)` は省略した既定値を出力しません。ワールドから読み取ったブロックや、編集、`merge`、変換をしたブロックはパターンとして扱われません。完全に同じ状態にだけ一致し、`merge` には渡せません。`transform` は 1 つの状態に `blocks_transform` を適用します。ワールドを書き換えるのは `place` だけで、`block_set` と同じく `world_write` が必要です。
+
+## ビーコン {#beacons}
+
+`Beacon.read` は現在のリージョンで状態を 1 回読み取ります。サーバーからは `whole_world` が必要です。メニューや支払いには影響しません。`tier` は最後に測定した土台の段数で、0 から 4 までです。読み込み直後は 0 です。光線を遮ると以前の段数が残ることがあります。土台の段数が減っても、`primary` と `secondary` は選択した `BeaconPower` を保持します。ブロックエンティティがなければ `not_found`、別の種類なら `bad_argument` を返します。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.beacons.{Beacon}
+
+pub fn beacon_label(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! AbiError {
+    let beacon = try Beacon.read(ctx, world, pos)
+    var label = "{beacon.tier}"
+    for effect in beacon.pulse_effects() {
+        label.push_str(" {effect.power.id()} {effect.amplifier + 1} ({effect.ticks})")
+    }
+    return label
+}
+```
+
+`pulse_effects()` はパルスが発生した場合の効果を示します。光線が通っているか、誰が効果を受けたかは分かりません。段数が 0 の場合や主効果がない場合は空のリストを返します。2 つ目の選択が有効なのは 4 段のときだけです。主効果を重ねて選ぶと `amplifier` が 0 から 1 になります。別の副効果があれば主効果の後に続きます。各効果の持続時間は `ticks` ゲームティックです。`Beacon.decode(bytes)` は保存済みの `minecraft:beacon` 複合タグ 1 個を最大 1 MiB まで読み取ります。指定がない効果や未対応の効果は `none` です。`Levels` がなければ 0 とし、段数が不正な場合は `bad_layout` を返します。
 
 ## ブロックの性質 {#what-a-block-is-like}
 
@@ -315,6 +352,24 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 }
 ```
 
+## 焚き火 {#campfires}
+
+`Campfire.read` は現在のリージョン内の焚き火または魂の焚き火を 1 回読み取ります。サーバーからは `whole_world` が必要です。各スタックはアイテムのコーデックで検証されます。4 か所をまとめて見るには `slots` を使います。`slot(index)` は添字が 0 から 3 の範囲にあるかを確認します。空の場所では `item == none` ですが、`elapsed` と `total` のティック数が残る場合があります。スナップショット内の `ItemEdit` を編集してもブロックは変化しません。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.campfires.{Campfire}
+
+pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> String? ! AbiError {
+    let fire = try Campfire.read(ctx, world, pos)
+    let part = try fire.slot(index)
+    let stack = part.item else return none
+    return some("{stack.item_id()} {part.elapsed}/{part.total}")
+}
+```
+
+`Campfire.decode(ctx, bytes)` は保存済みの `minecraft:campfire` の複合タグ 1 個を最大 1 MiB まで受け取ります。`Items` は省略でき、空きがあっても構いません。各スタックには 0 から 3 の重複しないバイト値 `Slot` が必要です。`CookingTimes` と `CookingTotalTimes` の欠けた値は 0 とし、各配列の先頭 4 個の整数だけを使います。別の種類のブロックエンティティは `bad_argument`、位置や時間の形式が不正な場合は `bad_layout` になります。ブロックやアイテムのエラーはそのまま返します。
+
 ## ブロックが設定されるタイミング {#when-blocks-are-set}
 
 呼び出しの書き込みは、呼び出しの実行中には設定されません。ホストは呼び出しが書き込みを行うたびにそれを検査し、呼び出しと一緒に保持します。ブロックを設定するのは成功した呼び出しだけです。エラーを返した呼び出し、障害を起こした呼び出し、時間切れになった呼び出しは何も設定しませんが、同じステップでそれより前の呼び出しは自分のブロックを設定します。
@@ -324,6 +379,27 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 ワールドと接続の処理後に、`tick_end` のハンドラは独立したステップとして実行されます。キューに入った書き込みはグローバルハンドラの終了後にまとめて反映されます。
 
 そのため、呼び出し自身も、同じステップでその後に動くハンドラーも、その書き込みを読み取れません。`block_set` の直後の `block_get` は古いステートを返します。`setBlock` が残す結果は要求したステートと異なる場合があるため、ホストは書き込みを設定前に見せることができません。空中に設定した砂は落ち、下に何もない松明は外れ、ブロックの `onPlace` がブロックを変えることもあります。また、呼び出しが成功した後にだけブロックを設定するので、途中で失敗した呼び出しはワールドを元のままにします。
+
+## トライアルスポナーと宝物庫 {#trial-spawners-and-vaults}
+
+`TrialSpawner.read` と `Vault.read` は、それぞれ現在のリージョンで読み込み済みのブロックと保存されたブロックエンティティを読み取ります。サーバーからは `whole_world` が必要です。`phase` と `ominous` はブロックから取得します。スナップショットに含まれるのはこの 2 つと時間、範囲だけです。プレイヤー一覧や報酬は返しません。
+
+`cooldown_ends_at`、`next_mob_spawns_at`、宝物庫の `state_updating_resumes_at` はゲーム開始から数えた絶対ティックです。0 は未設定です。各時刻の `ticks_until` に同じ `server_tick()` の値を渡してください。すでに過ぎた時刻には 0 を返します。時刻だけではスポーンや報酬の払い出しを予測できません。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.trials.{TrialPhase, TrialSpawner, Vault, ticks_until}
+
+pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) -> (i64, i64) ! AbiError {
+    let trial = try TrialSpawner.read(ctx, world, spawner)
+    let lock = try Vault.read(ctx, world, vault)
+    let now = try ctx.server_tick()
+    let cooldown = if trial.phase == TrialPhase.Cooldown { ticks_until(now, trial.cooldown_ends_at) } else { 0i64 }
+    return (cooldown, ticks_until(now, lock.state_updating_resumes_at))
+}
+```
+
+スポナーの `target_cooldown_length` の既定値は 36,000 ティック、`required_player_range` は 14 ブロック（1～128）です。宝物庫の `activation_range` と `deactivation_range` の既定値は 4 ブロックと 4.5 ブロックです。`decode(state, bytes)` には同じティックの対応する `BlockData` と保存された完全なタグ（最大 1 MiB）を渡します。種類が合わない場合は `bad_argument`、時間や範囲が不正な場合は `bad_layout` を返します。
 
 ## 変更の復元 {#restoring-changes}
 
