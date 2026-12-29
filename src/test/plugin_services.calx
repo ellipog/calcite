@@ -376,11 +376,12 @@ fn arg_spec_field(key: str, value: Tag) -> List<u8> {
     return nbt(Tag.Compound(m))
 }
 
-fn arg_props_spec(parser: str, props: LinkedMap<String, Tag>) -> List<u8> {
+fn arg_props_spec(parser: str, props: LinkedMap<String, Tag>, suggest: bool = false) -> List<u8> {
     var arg = LinkedMap<String, Tag>()
     arg.insert(String("name"), Tag.String(String("n")))
     arg.insert(String("parser"), Tag.String(String(parser)))
     arg.insert(String("props"), Tag.Compound(props.copy()))
+    if suggest { arg.insert(String("suggest"), Tag.String(String("ask_server"))) }
     var m = LinkedMap<String, Tag>()
     m.insert(String("path"), Tag.List([Tag.String(String("home"))]))
     m.insert(String("args"), Tag.List([Tag.Compound(arg)]))
@@ -702,6 +703,80 @@ fn hover_message(depth: usize) -> List<u8> {
     var out = List<u8>()
     parse_compound(hover.replace("DATA", data))!.write_any(mut out)!
     return out
+}
+
+fn pattern_spec(pattern: Tag, error: Tag?, suggest: bool = false) -> List<u8> {
+    var props = LinkedMap<String, Tag>()
+    props.insert(String("pattern"), pattern.copy())
+    if let failure_text = error { props.insert(String("error"), failure_text.copy()) }
+    return arg_props_spec("pattern", props, suggest)
+}
+
+fn pattern_arguments() {
+    var reg = CommandRegistry.new()
+    for bad in [
+        "", " ", ".", "a+", "a*", "a?", "[", "[]", "[a", "[-a]", "[z-a]", "[A-z]", "[^a]", "[a&&b]", "é", "a|b", "(a+)+", "\\1", "(?=a)", "\\d",
+        #"a{0}"#, #"a{1,}"#, #"a{,2}"#, #"a{3,2}"#, #"a{01}"#, #"a{128"#, #"a{129}"#, #"a{128}b"#, #"a{2}{2}"#, #"a{1,2}a"#, #"a{1,2}a{1,2}"#, #"[a-z]{1,2}[a-f]"#,
+    ] {
+        let (code, why) = reg.register("homes", 1, pattern_spec(Tag.String(String(bad)), none))
+        check(code == STATUS_BAD_LAYOUT and why != none, "pattern accepted: {bad}")
+    }
+    for bad in [
+        arg_props_spec("pattern", LinkedMap<String, Tag>()), pattern_spec(Tag.Int(1), none), pattern_spec(Tag.String("a"), some(Tag.Int(1))),
+        pattern_spec(Tag.String("x".repeat(129)), none), pattern_spec(Tag.String("x"), some(Tag.String("é".repeat(129)))),
+    ] { same(reg.register("homes", 1, bad).0, STATUS_BAD_LAYOUT, "invalid pattern properties") }
+    check(reg.len() == 0 and reg.version() == 0, "invalid patterns changed the tree")
+    for good in [String(#"[0-9]{1,9}"#), String(#"#[a-fA-F0-9]{6}"#), String(#"a{128}"#), "a".repeat(128)] {
+        let parsed_pattern = CommandSpec.read(pattern_spec(Tag.String(good.copy()), none))!
+        var expected = Writer.new()
+        expected.string(good, 32767)
+        expected.bool(false)
+        check(parsed_pattern.args[0].properties == expected.into_bytes(), "pattern without a failure message")
+    }
+    _ = CommandSpec.read(pattern_spec(Tag.String("x"), some(Tag.String("é".repeat(128)))))!
+
+    let pattern = String(#"[a-z0-9_.-]{1,16}:[a-z0-9_./-]{1,64}"#)
+    let error = String("<red>Use <b>namespace:path</b>.")
+    let cmd_pattern = pattern_spec(Tag.String(pattern.copy()), some(Tag.String(error.copy())), true)
+    same(reg.register("homes", 1, cmd_pattern).0, STATUS_OK, "pattern argument")
+    let merged = reg.merge(Tree.vanilla())
+    let player = Source.Player(pl(1), Set<String>())
+    let packet = merged.packet_for(0, Set<String>())
+    var writer = Writer.new()
+    packet.write(mut writer)
+    check(writer.problem() == none, "could not write the pattern command")
+    var reader = Reader.new(writer.into_bytes())
+    let back = ClientboundCommands.read(mut reader)!
+    check(reader.left() == 0 and back == packet, "pattern packet round trip")
+    var found = 0
+    for node in back.nodes {
+        let NodeKind.Argument { name, parser, properties, suggestions } = node.kind else continue
+        if name != "n" or parser != argument_type("pattern") { continue }
+        var prop = Reader.new(properties.copy())
+        check(prop.string(32767)! == pattern and prop.bool()!, "the client reads the pattern")
+        let remaining = prop.left()
+        check(prop.bytes(remaining)! == component_bytes(markup(error)), "the client gets the exact error component")
+        check(suggestions != none, "the client asks for completions")
+        found += 1
+    }
+    same(found, 2, "the bare and namespaced commands have the pattern")
+    let limit = "{"a".repeat(16)}:{"z".repeat(64)}"
+    _ = parsed(merged.tree, "homes:home {limit}", 0)
+    if let ok(_) = finish(parse(merged.tree, "home {limit}z", 0, entity_types())) { panic("overlong path ran") }
+    let input = String("home vault:main/blue-2.0")
+    let ctx = parsed(merged.tree, input, 0)
+    let made = merged.call(ctx, input, player, Names {}) ?? panic("the pattern didn't dispatch")
+    var at: usize = 0
+    let sent = decode_any(made.input, mut at)!.to_snbt()
+    check(sent.contains(#"args:{n:"vault:main/blue-2.0"}"#) and sent.contains(#"raw:{n:"vault:main/blue-2.0"}"#), "the matched argument: {sent}")
+    let asked = merged.suggest_call(ctx.command!, "va", player) ?? panic("no pattern suggestions")
+    var start: usize = 0
+    let request = decode_any(asked.input, mut start)!.to_snbt()
+    check(asked.handle == 1 and request.contains(#"suggest:{arg:"n",partial:"va"}"#), "completions before the match: {request}")
+    let err(problem) = finish(parse(merged.tree, "home !", 0, entity_types())) else panic("invalid ID ran")
+    check(problem.cursor == 5 and component_bytes(problem.message) == component_bytes(markup(error)), "failure at the argument with the same formatting")
+    let err(junk) = finish(parse(merged.tree, "home vault:main!", 0, entity_types())) else panic("trailing junk ran")
+    check(junk.cursor == 15 and component_bytes(junk.message) != component_bytes(markup(error)), "text after a match gets the game's own message")
 }
 
 fn resource_arguments() {
@@ -2542,6 +2617,7 @@ pub fn main() {
     unrouted_fires(dir.copy())
     custom_commands(dir)
     mob_services()
+    pattern_arguments()
     resource_arguments()
     commands()
     replaced_commands()
