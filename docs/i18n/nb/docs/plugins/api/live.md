@@ -2521,20 +2521,20 @@ Returnerer 0 når kallet lykkes.
 
 ## live_minecart_explode
 
-Sprenger en TNT-gruvevogn med én gang. Gir true hvis den eksploderer. Vognen bestemmer styrken, og skaden tilskrives fortsatt den som tente lunten. En vogn med tent lunte skåner skinnene og blokkene under dem. Når `tnt_explodes` er slått av, skjer det ingen eksplosjon, og bare vogner med tent lunte fjernes.
+Sprenger en TNT-gruvevogn med én gang. Gir true hvis den eksploderer. Vognen bestemmer styrken. En vogn med tent lunte skåner skinnene og blokkene under dem. Når `tnt_explodes` er slått av, skjer det ingen eksplosjon, og bare vogner med tent lunte fjernes. Gir `conflict` hvis en beskyttelsesregel avviser det, vognen allerede eksploderer, en annen region eier den i dette tikket, eller vognens egen fart eller styrke ikke er endelig. Gir `not_found` i en chunk som ikke er helt lastet inn.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
 | 470 | 1.83 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
-int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint32_t use_motion, double speed_squared);
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
 ```
 
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
-| `cart` | [`handle:entity`](README.md#handles) | En TNT-gruvevogn i en innlastet chunk. En beskyttelsesregel kan avvise endringen med `conflict`. |
-| `use_motion` | `bool` | Med true brukes vognens nåværende vannrette fart. |
-| `speed_squared` | `f64` | Oppgi null når `use_motion` er på. Oppgi ellers kvadratet av farten i blokker per tikk, fra 0 til og med 25. Ugyldige verdier gir `bad_argument`. |
+| `cart` | [`handle:entity`](README.md#handles) | En TNT-gruvevogn. |
+| `igniter` | [`handle:entity`](README.md#handles) | Hvem skaden tilskrives, eller 0 for den som tente lunten. Nullhandlet er tillatt. |
+| `speed` | `f64` | Farten i blokker per tikk. Mer fart gir en kraftigere eksplosjon, opp til 5. Oppgi -1 for vognens egen vannrette fart. En annen negativ verdi, eller en som ikke er endelig, gir `bad_argument`. |
 
 Returnerer 1 for ja og 0 for nei.

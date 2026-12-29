@@ -459,7 +459,7 @@ Begge deler krever `modded_clients`. Den sendes når kallet er ferdig. Fjerner k
 | `live_light`, `live_biome` | Lys og biom på en posisjon. |
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Lyder, partikler, nivåhendelser og sprekker, for spillerne i nærheten. |
 | `live_game_event`, `live_explode` | Sier fra til sculk-sensorer, setter av en eksplosjon. |
-| `live_minecart_explode` | Bruk `true, 0.0` for den vannrette farten til TNT-gruvevognen eller `false, 9.0` for tre blokker per tikk. Når `tnt_explodes` er slått av, gir kallet false og fjerner bare vogner med tent lunte. Skadebehandlere kan kjøre, men kallet utløser ingen nestet `explosion`-hendelse. |
+| `live_minecart_explode` | Sprenger en TNT-gruvevogn. Skaden tilskrives `igniter`, eller med `none` den som tente lunten. `speed` er i blokker per tikk, og `-1.0` bruker vognens egen vannrette fart. Når `tnt_explodes` er slått av, gir kallet false og fjerner bare vogner med tent lunte. Skadebehandlere kan kjøre, men kallet utløser ingen nestet `explosion`-hendelse. |
 | `live_loot` | Trekker fra en loot table. |
 | `live_portal_exit` | Hvor en nether-portal fører. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Mål på resultattavlen. |

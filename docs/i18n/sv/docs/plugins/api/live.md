@@ -2521,20 +2521,20 @@ Returnerar 0 vid framgång.
 
 ## live_minecart_explode
 
-Spränger en TNT-gruvvagn direkt. Ger true om den exploderar. Vagnen bestämmer styrkan och skadan tillskrivs fortfarande den som tände stubinen. En vagn med tänd stubin skonar rälsen och blocken under den. När `tnt_explodes` är avstängd sker ingen explosion och bara vagnar med tänd stubin tas bort.
+Spränger en TNT-gruvvagn direkt. Ger true om den exploderar. Vagnen bestämmer styrkan. En vagn med tänd stubin skonar rälsen och blocken under den. När `tnt_explodes` är avstängd sker ingen explosion och bara vagnar med tänd stubin tas bort. Ger `conflict` om en skyddsregel nekar, vagnen redan exploderar, en annan region äger den under den här ticken eller vagnens egen rörelse eller styrka inte är ändlig. Ger `not_found` i en chunk som inte är helt inläst.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
 | 470 | 1.83 | live | `live` | `live` | versionstålig |
 
 ```c
-int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint32_t use_motion, double speed_squared);
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
 ```
 
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
-| `cart` | [`handle:entity`](README.md#handles) | En TNT-gruvvagn i en inläst chunk. En skyddsregel kan neka ändringen med `conflict`. |
-| `use_motion` | `bool` | Med true används vagnens aktuella horisontella hastighet. |
-| `speed_squared` | `f64` | Ange noll när `use_motion` är på. Ange annars kvadraten på hastigheten i block per tick, från 0 till och med 25. Ogiltiga värden ger `bad_argument`. |
+| `cart` | [`handle:entity`](README.md#handles) | En TNT-gruvvagn. |
+| `igniter` | [`handle:entity`](README.md#handles) | Vem skadan tillskrivs, eller 0 för den som tände stubinen. Kan vara nollhandtaget. |
+| `speed` | `f64` | Hastigheten i block per tick. Högre hastighet ger en kraftigare explosion, upp till 5. Ange -1 för vagnens egen horisontella hastighet. Ett annat negativt värde, eller ett som inte är ändligt, ger `bad_argument`. |
 
 Returnerar 1 för ja och 0 för nej.

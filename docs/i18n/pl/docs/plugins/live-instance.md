@@ -459,7 +459,7 @@ Do odbierania i wysyłania danych potrzebujesz uprawnienia `modded_clients`. Ser
 | `live_light`, `live_biome` | Odczyt poziomu oświetlenia i biomu w danym miejscu. |
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Wysyłanie pobliskim graczom dźwięków, cząsteczek, zdarzeń świata i pęknięć na blokach. |
 | `live_game_event`, `live_explode` | Powiadamianie czujników sculku i wywoływanie eksplozji. |
-| `live_minecart_explode` | Podaj `true, 0.0`, aby użyć prędkości poziomej wagonika z TNT, lub `false, 9.0` dla trzech bloków na tick. Przy wyłączonym `tnt_explodes` wywołanie zwraca false i usuwa tylko wagoniki z zapalonym lontem. Obsługa obrażeń może się wykonać, ale nie wystąpi zagnieżdżone zdarzenie `explosion`. |
+| `live_minecart_explode` | Detonuje wagonik z TNT. Obrażenia przypisuje się `igniter`, a przy `none` temu, kto podpalił lont. `speed` podaje się w blokach na tick, a `-1.0` oznacza własną prędkość poziomą wagonika. Przy wyłączonym `tnt_explodes` wywołanie zwraca false i usuwa tylko wagoniki z zapalonym lontem. Obsługa obrażeń może się wykonać, ale nie wystąpi zagnieżdżone zdarzenie `explosion`. |
 | `live_loot` | Losuje łup z tabeli łupów. |
 | `live_portal_exit` | Wskazuje, dokąd prowadzi portal do Netheru. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Obsługa celów tablicy wyników. |

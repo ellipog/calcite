@@ -2521,20 +2521,20 @@ int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, flo
 
 ## live_minecart_explode
 
-立即引爆 TNT 矿车。发生爆炸时返回 true。爆炸威力由矿车决定，伤害仍归于点燃者。已点燃的矿车不会炸毁铁轨和支撑铁轨的方块。关闭 `tnt_explodes` 时不会发生爆炸，且只移除已点燃的矿车。
+立即引爆 TNT 矿车。发生爆炸时返回 true。爆炸威力由矿车决定。已点燃的矿车不会炸毁铁轨和支撑铁轨的方块。关闭 `tnt_explodes` 时不会发生爆炸，且只移除已点燃的矿车。如果保护规则拒绝、矿车正在爆炸、矿车在当前刻属于其他区域，或矿车自身的运动或威力不是有限值，则返回 `conflict`。如果所在区块未完全加载，则返回 `not_found`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
 | 470 | 1.83 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
-int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint32_t use_motion, double speed_squared);
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
 ```
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `cart` | [`handle:entity`](README.md#handles) | 已加载区块中的 TNT 矿车。保护规则可拒绝更改并返回 `conflict`。 |
-| `use_motion` | `bool` | 设为 true 时使用矿车当前的水平速度。 |
-| `speed_squared` | `f64` | 启用 `use_motion` 时传入零。否则传入以格每刻为单位的速度的平方，范围为 0 到 25，含两端。无效值会返回 `bad_argument`。 |
+| `cart` | [`handle:entity`](README.md#handles) | TNT 矿车。 |
+| `igniter` | [`handle:entity`](README.md#handles) | 伤害归于谁，或传入 0 表示点燃矿车者。 可以是空句柄。 |
+| `speed` | `f64` | 以格每刻为单位的速度。速度越快爆炸越强，最高按 5 计算。传入 -1 可使用矿车自身的水平速度。其他负值或非有限值会返回 `bad_argument`。 |
 
 是则返回 1，否则返回 0。

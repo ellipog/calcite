@@ -2521,20 +2521,20 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## live_minecart_explode
 
-Detona imediatamente um carrinho com TNT. Retorna true se houver uma explosão. O carrinho determina a potência, e o dano continua atribuído a quem acendeu o pavio. Um carrinho com o pavio aceso preserva os trilhos e os blocos que os sustentam. Com `tnt_explodes` desativado, não há explosão e só são removidos carrinhos com o pavio aceso.
+Detona imediatamente um carrinho com TNT. Retorna true se houver uma explosão. O carrinho determina a potência. Um carrinho com o pavio aceso preserva os trilhos e os blocos que os sustentam. Com `tnt_explodes` desativado, não há explosão e só são removidos carrinhos com o pavio aceso. Resulta em `conflict` se uma regra de proteção recusar, se o carrinho já estiver explodindo, se ele pertencer a outra região neste tick ou se o próprio movimento ou a potência dele não forem finitos. Resulta em `not_found` em um chunk que não está totalmente carregado.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
 | 470 | 1.83 | live | `live` | `live` | independente da versão do protocolo |
 
 ```c
-int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint32_t use_motion, double speed_squared);
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
 ```
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `cart` | [`handle:entity`](README.md#handles) | Um carrinho com TNT em um chunk carregado. Uma regra de proteção pode recusar a mudança com `conflict`. |
-| `use_motion` | `bool` | Se for true, usa a velocidade horizontal atual do carrinho. |
-| `speed_squared` | `f64` | Passe zero com `use_motion` ativado. Caso contrário, passe o quadrado da velocidade em blocos por tick, entre 0 e 25 inclusive. Valores inválidos resultam em `bad_argument`. |
+| `cart` | [`handle:entity`](README.md#handles) | Um carrinho com TNT. |
+| `igniter` | [`handle:entity`](README.md#handles) | A quem o dano é atribuído, ou 0 para quem acendeu o pavio. Pode ser um identificador nulo. |
+| `speed` | `f64` | A velocidade em blocos por tick. Mais velocidade dá uma explosão mais forte, até 5. Passe -1 para usar a velocidade horizontal do próprio carrinho. Outro valor negativo, ou um que não seja finito, resulta em `bad_argument`. |
 
 Retorna 1 se a condição for verdadeira e 0 caso contrário.

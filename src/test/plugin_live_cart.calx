@@ -9,8 +9,8 @@ import std.env.{variable}
 import std.fs.{read, write}
 import std.path.{join}
 import std.pool.{set_workers}
-import test.support.hostile.{Rig, chunks_received, packet, stopped}
-import test.support.live_probe.{guard, joined, lines, probe, probe_server, recorded_server, replaying_server, step}
+import test.support.hostile.{Rig, answer, chunks_received, packet, stopped}
+import test.support.live_probe.{guard, joined, lines, probe, probe_server, recorded_server, replaying_server, sets_off, step}
 import test.support.plugin_fixture.{case_workers, live_fixture, run_child, run_child_on}
 import world.guards.{GuardBox}
 import world.world_causes.{CAUSE_PLUGIN, cause_bit}
@@ -18,11 +18,13 @@ import world.world_causes.{CAUSE_PLUGIN, cause_bit}
 const ID: str = "probe"
 const SEED: i64 = 26104
 
-const IMPORTS: str = "AbiError, Entity, LIVE_REMOVE_DISCARD, Location, REGISTRY_ENTITY_TYPE, Vec3"
+const IMPORTS: str = "AbiError, Entity, LIVE_CALL_ENTITY_TICK, LIVE_REMOVE_DISCARD, LIVE_WATCH_TICK, LiveEntityCall, Location, REGISTRY_ENTITY_TYPE, Vec3"
 
 const CODE: str = #"
 struct Probe {
     cart: u64 = 0
+    // Who sets the cart off in its own tick, once.
+    waits: u64 = 0
 }
 
 fn register(_ctx: GlobalCtx) ! AbiError {}
@@ -32,16 +34,21 @@ fn summon(ctx: LiveCtx, world: World, name: str, x: f64, tag: String) -> Entity 
     return try ctx.live_entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, String(name)), at, nbt(tag))
 }
 
-fn rejected(ctx: LiveCtx, target: Entity, motion: bool, speed: f64) {
-    match ctx.live_minecart_explode(target, motion, speed) {
+fn rejected(ctx: LiveCtx, target: Entity, igniter: Entity?, speed: f64) {
+    match ctx.live_minecart_explode(target, igniter, speed) {
         ok(did) => say(ctx, "unexpected success {did}"),
         err(e) => say(ctx, String(e.name())),
     }
 }
 
 impl Probe {
-    fn other(self, _ctx: LiveCtx, _what: u32, _input: List<u8>) -> bool ! AbiError {
-        _ = self
+    fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        if what != LIVE_CALL_ENTITY_TICK or self.waits == 0 { return false }
+        let cart = Entity { raw: LiveEntityCall.read(input, 0).entity }
+        let by = Entity { raw: self.waits }
+        self.waits = 0
+        say(ctx, "own tick {try ctx.live_minecart_explode(cart, some(by), 1.0)}")
+        rejected(ctx, cart, none, 1.0)
         return false
     }
 
@@ -58,39 +65,45 @@ impl Probe {
             return
         }
         let cart = Entity { raw: self.cart }
+        let me = Entity { raw: (try ctx.live_player(player)).entity }
         if n == 3 {
-            rejected(ctx, Entity { raw: (try ctx.live_player(player)).entity }, true, 0.0)
+            rejected(ctx, me, none, -1.0)
             let plain = try summon(ctx, world, "minecart", 14.5, "\{NoGravity:1b\}")
-            rejected(ctx, plain, true, 0.0)
+            rejected(ctx, plain, none, -1.0)
+            for v in [-0.5, -2.0, f64.NAN, f64.INFINITY] { rejected(ctx, cart, none, v) }
             try ctx.live_entity_remove(plain, LIVE_REMOVE_DISCARD)
-            rejected(ctx, cart, true, 1.0)
-            for v in [-1.0, 25.001, f64.NAN, f64.INFINITY] { rejected(ctx, cart, false, v) }
+            rejected(ctx, cart, some(plain), -1.0)
             say(ctx, "still {(try ctx.live_entity(cart)).id}")
             return
         }
         if n == 4 {
             let rider = try summon(ctx, world, "pig", 11.5, "\{NoGravity:1b,NoAI:1b,Silent:1b\}")
             let on = try ctx.live_entity_ride(rider, some(cart), true)
-            let did = try ctx.live_minecart_explode(cart, true, 0.0)
+            let did = try ctx.live_minecart_explode(cart, none, -1.0)
             say(ctx, "mounted {on} exploded {did} off {(try ctx.live_entity(rider)).vehicle == 0}")
             try ctx.live_entity_remove(rider, LIVE_REMOVE_DISCARD)
         } else if n == 5 {
-            say(ctx, "exploded {try ctx.live_minecart_explode(cart, true, 0.0)} still {(try ctx.live_entity(cart)).id}")
+            say(ctx, "exploded {try ctx.live_minecart_explode(cart, none, -1.0)} still {(try ctx.live_entity(cart)).id}")
             return
         } else if n == 6 or n == 7 {
             try ctx.live_entity_motion(cart, Vec3 { x: 3.0, y: 4.0, z: 4.0 }, false)
-            say(ctx, "exploded {try ctx.live_minecart_explode(cart, n == 7, 0.0)}")
-        } else if n == 8 {
+            say(ctx, "exploded {try ctx.live_minecart_explode(cart, none, if n == 7 { -1.0 } else { 0.0 })}")
+        } else if n == 8 or n == 11 {
             let pig = try summon(ctx, world, "pig", 11.5, "\{NoGravity:1b,NoAI:1b,Silent:1b\}")
             let before = (try ctx.live_entity(pig)).health
-            let did = try ctx.live_minecart_explode(cart, false, 25.0)
+            let did = try ctx.live_minecart_explode(cart, if n == 8 { none } else { some(me) }, 9.0)
             say(ctx, "exploded {did} saved {(try ctx.live_entity(pig)).health == before}")
+            try ctx.live_entity_remove(pig, LIVE_REMOVE_DISCARD)
         } else if n == 9 {
-            rejected(ctx, cart, false, 0.0)
+            rejected(ctx, cart, none, 0.0)
             say(ctx, "still {(try ctx.live_entity(cart)).id}")
             return
+        } else if n == 10 {
+            try ctx.live_entity_watch(try ctx.id_resolve(REGISTRY_ENTITY_TYPE, String("tnt_minecart")), LIVE_WATCH_TICK)
+            self.waits = me.raw
+            return
         }
-        rejected(ctx, cart, true, 0.0)
+        rejected(ctx, cart, none, -1.0)
     }
 }
 "#
@@ -139,6 +152,10 @@ fn cart(rig: mut Rig, steve: usize, primed: bool) -> i32 {
     return id
 }
 
+fn there(rig: mut Rig, block: str) -> bool {
+    return answer(mut rig, "execute if block {block}").contains("passed")
+}
+
 // Catch both the order and a second blast or removal in a later tick.
 fn act(rig: mut Rig, steve: usize, id: i32, n: i32, want: List<String>, packets: str) -> f32 {
     rig.clients[steve].play_bytes = some(List<(i32, List<u8>)>())
@@ -167,8 +184,8 @@ fn recorded(dir: String) {
     rig.console("gamerule tnt_explodes false")
     let unlit = cart(mut rig, steve, false)
     let bad = step(mut rig, steve, 3)
-    assert(bad.len() == 8 and bad[7] == "still {unlit}", "{bad}")
-    for i in 0usize..7 { assert(bad[i] == "bad_argument", "{bad}") }
+    assert(bad.len() == 8 and bad[6] == "stale_handle" and bad[7] == "still {unlit}", "{bad}")
+    for i in 0usize..6 { assert(bad[i] == "bad_argument", "{bad}") }
     assert(act(mut rig, steve, unlit, 5, ["exploded false still {unlit}"], "") == 0.0f32, "unlit")
     rig.console("gamerule tnt_explodes true")
     let stationary = act(mut rig, steve, unlit, 6, ["exploded true", "stale_handle"], "blast gone")
@@ -177,12 +194,24 @@ fn recorded(dir: String) {
     rig.console("gamerule tnt_explodes false")
     _ = act(mut rig, steve, lit, 4, ["mounted true exploded false off true", "stale_handle"], "gone")
     rig.console("gamerule tnt_explodes true")
+    rig.console("setblock 12 -53 5 dirt")
+    rig.console("setblock 12 -52 5 rail")
     let fast = cart(mut rig, steve, true)
     let motion = act(mut rig, steve, fast, 7, ["exploded true", "stale_handle"], "blast gone")
     assert(motion > 1.25f32 and motion <= 3.125f32, "motion: {motion}")
+    assert(there(mut rig, "12 -52 5 rail") and there(mut rig, "12 -53 5 dirt"), "a primed cart spares rails")
     let last = cart(mut rig, steve, false)
     let chosen = act(mut rig, steve, last, 8, ["minecraft:explosion", "exploded true saved true", "stale_handle"], "blast gone")
-    assert(chosen > 1.25f32 and chosen <= 3.125f32, "speed squared: {chosen}")
+    assert(chosen > 1.25f32 and chosen <= 3.125f32, "speed: {chosen}")
+    assert(not there(mut rig, "12 -52 5 rail"), "an unprimed cart breaks rails")
+    let trap = cart(mut rig, steve, false)
+    _ = act(mut rig, steve, trap, 11, ["minecraft:player_explosion", "exploded true saved true", "stale_handle"], "blast gone")
+    // Set off by the player in the cart's own tick.
+    _ = cart(mut rig, steve, false)
+    sets_off(mut rig, steve, 10)
+    rig.tick_n(6)
+    let ticked = lines(mut rig).filter(|l| not l.starts_with("minecraft:"))
+    assert(ticked == ["own tick true", "stale_handle"], "in its own tick: {ticked}")
     stopped(mut rig)
     _ = rig.server.take_logs()
     write(join(dir, "inputs"), rig.server.take_log())!

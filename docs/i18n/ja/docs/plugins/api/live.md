@@ -2521,20 +2521,20 @@ int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, flo
 
 ## live_minecart_explode
 
-TNT 付きトロッコを直ちに爆発させます。爆発すると true を返します。威力はトロッコが決め、ダメージは点火した者に帰属します。点火済みのトロッコはレールやその下のブロックを壊しません。`tnt_explodes` が無効なら爆発せず、点火済みのトロッコだけを削除します。
+TNT 付きトロッコを直ちに爆発させます。爆発すると true を返します。威力はトロッコが決めます。点火済みのトロッコはレールやその下のブロックを壊しません。`tnt_explodes` が無効なら爆発せず、点火済みのトロッコだけを削除します。保護ルールが拒否した場合、トロッコがすでに爆発中の場合、このティックで別のリージョンに属している場合、トロッコ自身の動きや威力が有限でない場合は `conflict` になります。完全に読み込まれていないチャンクでは `not_found` になります。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
 | 470 | 1.83 | live | `live` | `live` | プロトコルバージョンに非依存 |
 
 ```c
-int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint32_t use_motion, double speed_squared);
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
 ```
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `cart` | [`handle:entity`](README.md#handles) | 読み込み済みチャンク内の TNT 付きトロッコ。保護ルールにより変更が拒否されると `conflict` になります。 |
-| `use_motion` | `bool` | true の場合はトロッコの現在の水平速度を使います。 |
-| `speed_squared` | `f64` | `use_motion` が true の場合は 0 を渡します。それ以外は 1 ティックあたりのブロック数で表した速度の 2 乗を 0 以上 25 以下で渡します。無効な値は `bad_argument` になります。 |
+| `cart` | [`handle:entity`](README.md#handles) | TNT 付きトロッコ。 |
+| `igniter` | [`handle:entity`](README.md#handles) | ダメージの帰属先。0 の場合はトロッコに点火した者です。 ヌルハンドルを指定できます。 |
+| `speed` | `f64` | 1 ティックあたりのブロック数で表した速度。5 までは、速いほど爆発が強くなります。-1 を渡すとトロッコ自身の水平速度を使います。そのほかの負の値や有限でない値は `bad_argument` になります。 |
 
 該当する場合は 1、そうでなければ 0 を返します。

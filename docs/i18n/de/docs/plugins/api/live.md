@@ -2521,20 +2521,20 @@ Gibt bei Erfolg 0 zurück.
 
 ## live_minecart_explode
 
-Lässt eine TNT-Lore sofort explodieren. Gibt bei einer Explosion true zurück. Die Lore bestimmt die Stärke. Der Schaden wird weiterhin dem Zünder zugerechnet. Eine gezündete Lore verschont Schienen und die Blöcke darunter. Ist `tnt_explodes` aus, explodiert die Lore nicht und wird nur entfernt, wenn sie bereits gezündet ist.
+Lässt eine TNT-Lore sofort explodieren. Gibt bei einer Explosion true zurück. Die Lore bestimmt die Stärke. Eine gezündete Lore verschont Schienen und die Blöcke darunter. Ist `tnt_explodes` aus, explodiert die Lore nicht und wird nur entfernt, wenn sie bereits gezündet ist. Ergibt `conflict`, wenn eine Schutzregel ablehnt, die Lore bereits explodiert, sie in diesem Tick zu einer anderen Region gehört oder ihre eigene Bewegung oder Stärke nicht endlich ist. In einem nicht vollständig geladenen Chunk ergibt sich `not_found`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
 | 470 | 1.83 | live | `live` | `live` | versionsunabhängig |
 
 ```c
-int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint32_t use_motion, double speed_squared);
+int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
 ```
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `cart` | [`handle:entity`](README.md#handles) | Eine TNT-Lore in einem geladenen Chunk. Eine Schutzregel kann die Änderung mit `conflict` ablehnen. |
-| `use_motion` | `bool` | Bei true gilt die aktuelle horizontale Geschwindigkeit der Lore. |
-| `speed_squared` | `f64` | Bei `use_motion` den Wert null übergeben. Sonst die Geschwindigkeit in Blöcken pro Tick quadrieren und einen Wert von 0 bis einschließlich 25 übergeben. Ungültige Werte ergeben `bad_argument`. |
+| `cart` | [`handle:entity`](README.md#handles) | Eine TNT-Lore. |
+| `igniter` | [`handle:entity`](README.md#handles) | Wem der Schaden zugerechnet wird, oder 0 für den, der die Lore gezündet hat. Kann das Null-Handle sein. |
+| `speed` | `f64` | Die Geschwindigkeit in Blöcken pro Tick. Mehr Geschwindigkeit verstärkt die Explosion, bis zu einem Wert von 5. Mit -1 gilt die eigene horizontale Geschwindigkeit der Lore. Andere negative oder nicht endliche Werte ergeben `bad_argument`. |
 
 Gibt 1 für ja und 0 für nein zurück.
