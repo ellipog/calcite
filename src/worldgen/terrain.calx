@@ -16,7 +16,7 @@ import worldgen.gpu_program.{AquiferFacts, FILL_AIR, FILL_FLUID, FILL_LAVA, Fill
 import worldgen.interval.{Thrown}
 import worldgen.noise.{Volume}
 import worldgen.providers.{GenContext}
-import worldgen.sampler.{Boxes, Context, Program, bounds_over, bounds_over_into, cells_of, fill, fill_part, filled_whole_elsewhere, is_3d_cache_disjoint, is_aquifer_pure, is_find_top_const_upper, pre_sky_top, prep_pt_for_aquifer, reads_beardifier, sample, volume, zeros}
+import worldgen.sampler.{Boxes, Context, Program, bounds_over, bounds_over_into, cells_of, ensure_chunk_grids, fill, fill_part, filled_whole_elsewhere, is_3d_cache_disjoint, is_aquifer_pure, is_find_top_const_upper, pre_sky_top, prep_pt_for_aquifer, reads_beardifier, sample, volume, zeros}
 import worldgen.terrain_fast.{aquifer_fill_tile, aquifer_nearest12, aquifer_next12, build_skip_and_prewrite_tile, classify_tile_density, fill_column_fast, fill_tile_y_outer, reprime_wg_heightmaps as reprime_wg_heightmaps_fast}
 
 /// What `computeSubstance` gives for a block the density makes solid: `null`, the default block.
@@ -77,6 +77,10 @@ pub struct Shape {
     final_density_compiled: CompiledSampler? = none
     fd_transient_3d_ok: bool = false
     aquifers: AquiferFunctions?
+    aq_cached_ready: bool = false
+    aq_cached_samplers: AquiferSamplers = AquiferSamplers { barrier: 0, floodedness: 0, spread: 0, lava: 0, exclusion: 0, surface: 0 }
+    aq_cached_pure: bool = false
+    aq_cached_surface_const_upper: bool = false
     /// `getOrCreateRandomFactory("minecraft:aquifer")`.
     random: AnyPositional
     /// Lava's default state, and whether the default fluid is lava, water or air.
@@ -119,6 +123,32 @@ pub fn precompile_shape(functions: mut Functions, s: mut Shape) {
         }
     }
     s.fd_transient_3d_ok = fd_ok
+    var aq_ready = false
+    var aq_samp = AquiferSamplers { barrier: 0, floodedness: 0, spread: 0, lava: 0, exclusion: 0, surface: 0 }
+    var aq_pure = false
+    var aq_surf_upper = false
+    if let aq = s.aquifers {
+        if let b_s = ready(aq.barrier_compiled) {
+            if let fl_s = ready(aq.floodedness_compiled) {
+                if let sp_s = ready(aq.spread_compiled) {
+                    if let lv_s = ready(aq.lava_compiled) {
+                        if let ex_s = ready(aq.exclusion_compiled) {
+                            if let sf_s = ready(aq.surface_compiled) {
+                                aq_ready = true
+                                aq_samp = AquiferSamplers { barrier: b_s, floodedness: fl_s, spread: sp_s, lava: lv_s, exclusion: ex_s, surface: sf_s }
+                                aq_pure = is_aquifer_pure(functions.program, b_s) and is_aquifer_pure(functions.program, fl_s) and is_aquifer_pure(functions.program, sp_s) and is_aquifer_pure(functions.program, lv_s) and is_aquifer_pure(functions.program, ex_s) and is_aquifer_pure(functions.program, sf_s)
+                                aq_surf_upper = is_find_top_const_upper(functions.program, sf_s)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    s.aq_cached_ready = aq_ready
+    s.aq_cached_samplers = aq_samp
+    s.aq_cached_pure = aq_pure
+    s.aq_cached_surface_const_upper = aq_surf_upper
 }
 
 fn ready(c: CompiledSampler?) -> usize? {
@@ -1166,13 +1196,37 @@ fn fill_noise_impl<W: StateWidth>(p: Program, s: Shape, states: BlockStates, ctx
         barrier_ok = bok
         barrier_ncells = bnc
     }
+    var proved_all = false
+    if active_layers > 0 and ctx.whole != none {
+        let prev_t3d_g = ctx.transient_3d_cache
+        if s.fd_transient_3d_ok {
+            ctx.transient_3d_cache = true
+        }
+        var all_grids = false
+        match ensure_chunk_grids(p, mut ctx, fd) {
+            ok(ag) => {
+                ctx.transient_3d_cache = prev_t3d_g
+                all_grids = ag
+            },
+            err(e) => {
+                ctx.transient_3d_cache = prev_t3d_g
+                fail e
+            },
+        }
+        if all_grids {
+            try prove_range(mut cells, p, mut ctx, fd, mut aquifer, s, cx, cz, tile, across, low, height, active_layers, 0, across * across)
+            proved_all = true
+        } else if ctx.has_grids() {
+            try prove_range(mut cells, p, mut ctx, fd, mut aquifer, s, cx, cz, tile, across, low, height, active_layers, 0, 1)
+        }
+    }
     for tz in 0..across {
         for tx in 0..across {
             let tile_index = tz * across + tx
-            if tile_index == 1 and active_layers > 0 {
+            if tile_index == 1 and active_layers > 0 and not proved_all {
                 // The first tile kept the corners of the interpolated samplers it filled, which
                 // bound the density over every other tile's unproven cells.
-                try prove(mut cells, p, mut ctx, fd, mut aquifer, s, cx, cz, tile, across, low, height, active_layers)
+                try prove_range(mut cells, p, mut ctx, fd, mut aquifer, s, cx, cz, tile, across, low, height, active_layers, 1, across * across)
             }
             // Only the layers from the lowest to the highest not proven are filled.
             var first = -1
@@ -1463,9 +1517,11 @@ fn fill_noise_impl<W: StateWidth>(p: Program, s: Shape, states: BlockStates, ctx
                             aq_cfg[7] = tv.min_y
                             aq_cfg[8] = tv.size_x
                             aq_cfg[9] = tv.size_y
-                            let (bok, bnc) = prep_pt_for_aquifer(p, mut ctx, aquifer.samplers.barrier)
-                            barrier_ok = bok
-                            barrier_ncells = bnc
+                            if not barrier_ok or ctx.c_cell_count() != usize(barrier_ncells) {
+                                let (bok, bnc) = prep_pt_for_aquifer(p, mut ctx, aquifer.samplers.barrier)
+                                barrier_ok = bok
+                                barrier_ncells = bnc
+                            }
                             var aq_st: [i32; 16] = [
                                 aquifer.safe_x, aquifer.safe_z, aquifer.safe_y_lo, aquifer.safe_y_hi,
                                 aquifer.safe_level, i32.wrap(aquifer.safe_fluid),
@@ -1739,9 +1795,9 @@ const PROOF_MARGIN: f64 = 0.0001
 /// The layers of every tile but the first proven, where the final density's bounds over them,
 /// from the corners the first tile kept, are above 0, or at most 0 above every aquifer or inside
 /// uniform aquifer bands where `substance` reads only the density's sign (D241).
-fn prove(cells: mut Cells, p: Program, ctx: mut Context, fd: usize, aquifer: mut Aquifer, s: Shape, cx: i32, cz: i32, tile: i32, across: i32, low: i32, height: i32, active_layers: i32) ! Thrown {
+fn prove_range(cells: mut Cells, p: Program, ctx: mut Context, fd: usize, aquifer: mut Aquifer, s: Shape, cx: i32, cz: i32, tile: i32, across: i32, low: i32, height: i32, active_layers: i32, t_start: i32, t_end: i32) ! Thrown {
     var boxes = aquifer.surfaces.fn_boxes.take() ?? Boxes.new(tile, tile)
-    for t in 1..across * across {
+    for t in t_start..t_end {
         let x = (cx << 4) + (t % across) * tile
         let z = (cz << 4) + (t / across) * tile
         for j in 0..active_layers {
@@ -1755,7 +1811,7 @@ fn prove(cells: mut Cells, p: Program, ctx: mut Context, fd: usize, aquifer: mut
     var b_high = ctx.take_f64(n)
     bounds_over_into(p, mut ctx, fd, boxes, mut b_low, mut b_high)
     var k: usize = 0
-    for t in 1..across * across {
+    for t in t_start..t_end {
         let bx = (cx << 4) + (t % across) * tile
         let bz = (cz << 4) + (t / across) * tile
         for j in 0..active_layers {
@@ -2222,6 +2278,7 @@ pub struct Aquifer {
     // Chunk-wide per-(xa, ya, za) band uniformity cache:
     // band_state: 0 = unchecked, 1 = non-uniform, 2 = uniform across all 12 near cells.
     pure_samplers: bool
+    surface_const_upper: bool = false
     band_state: List<u8>
     band_hits: List<u8>
     band_level: List<i32>
@@ -2376,15 +2433,22 @@ impl Aquifer {
         var a = Aquifer.disabled(s, levels)
         let f = s.aquifers else return a
         a.enabled = true
-        a.samplers = AquiferSamplers {
-            barrier: try compiled_sampler(f.barrier_compiled),
-            floodedness: try compiled_sampler(f.floodedness_compiled),
-            spread: try compiled_sampler(f.spread_compiled),
-            lava: try compiled_sampler(f.lava_compiled),
-            exclusion: try compiled_sampler(f.exclusion_compiled),
-            surface: try compiled_sampler(f.surface_compiled),
+        if s.aq_cached_ready {
+            a.samplers = s.aq_cached_samplers
+            a.pure_samplers = s.aq_cached_pure
+            a.surface_const_upper = s.aq_cached_surface_const_upper
+        } else {
+            a.samplers = AquiferSamplers {
+                barrier: try compiled_sampler(f.barrier_compiled),
+                floodedness: try compiled_sampler(f.floodedness_compiled),
+                spread: try compiled_sampler(f.spread_compiled),
+                lava: try compiled_sampler(f.lava_compiled),
+                exclusion: try compiled_sampler(f.exclusion_compiled),
+                surface: try compiled_sampler(f.surface_compiled),
+            }
+            a.pure_samplers = is_aquifer_pure(p, a.samplers.barrier) and is_aquifer_pure(p, a.samplers.floodedness) and is_aquifer_pure(p, a.samplers.spread) and is_aquifer_pure(p, a.samplers.lava) and is_aquifer_pure(p, a.samplers.exclusion) and is_aquifer_pure(p, a.samplers.surface)
+            a.surface_const_upper = is_find_top_const_upper(p, a.samplers.surface)
         }
-        a.pure_samplers = is_aquifer_pure(p, a.samplers.barrier) and is_aquifer_pure(p, a.samplers.floodedness) and is_aquifer_pure(p, a.samplers.spread) and is_aquifer_pure(p, a.samplers.lava) and is_aquifer_pure(p, a.samplers.exclusion) and is_aquifer_pure(p, a.samplers.surface)
         a.min_gx = (v.min_x + -5) >> 4
         let max_gx = ((v.max_block_x() + -5) >> 4) + 1
         a.size_x = max_gx - a.min_gx + 1
@@ -2457,7 +2521,7 @@ impl Aquifer {
                 high_z = out_buf[4]
                 let n_miss = out_buf[5]
                 let bbox_area = (high_x - low_x + 1) * (high_z - low_z + 1)
-                if n_miss > 0 and n_miss <= 256 and (n_miss < 4 or n_miss * 3 < bbox_area) and is_find_top_const_upper(p, self.samplers.surface) {
+                if n_miss > 0 and n_miss <= 256 and (n_miss < 4 or n_miss * 3 < bbox_area) and self.surface_const_upper {
                     for mi in 0..usize.wrap(n_miss) {
                         let bx = m_qx[mi] << 2
                         let bz = m_qz[mi] << 2
