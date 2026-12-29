@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 100u
-#define CALCITE_V1_ABI_VERSION 0x10064u
-#define CALCITE_V1_FN_COUNT 485u
+#define CALCITE_V1_ABI_MINOR 102u
+#define CALCITE_V1_ABI_VERSION 0x10066u
+#define CALCITE_V1_FN_COUNT 487u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2536,6 +2536,8 @@ typedef struct CalciteHostV1 {
     int32_t (*chunk_entities_loaded)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
     int32_t (*entity_nbt_remove)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
     int32_t (*player_reconfigure)(void* host, uint64_t ctx, uint64_t player, uint64_t task);
+    int32_t (*live_item_info)(void* host, uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_fluid_info)(void* host, uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4938,6 +4940,23 @@ CALCITE_V1_IMPORT("entity_nbt_remove") int32_t calcite_v1_entity_nbt_remove(uint
  * player who is dead or already configuring. (ID 484)
  */
 CALCITE_V1_IMPORT("player_reconfigure") int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
+/* Reads what an item's default components don't say, for vanilla's items and plugins' alike: the
+ * block it places and whether it goes in container items. A shulker box doesn't, nor does a
+ * plugin's item whose definition says so with `can_fit_inside_container` or whose block has a
+ * shulker box as its `template`. `item_crafting_remainder` gives what it leaves behind in
+ * crafting. Gives `bad_argument` for air, `not_found` for an unknown or retired item, and
+ * `unsupported` while the server isn't ready. (ID 485)
+ */
+CALCITE_V1_IMPORT("live_item_info") int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+/* Reads what a fluid is like: water, lava or a plugin's. With `world` it's as the fluid flows
+ * there. Lava is faster and goes further where the dimension has fast lava, as the Nether does,
+ * and game rules say whether two sources of water or lava make a third. With 0 it's as in the
+ * overworld with the rules at their defaults. A plugin's fluid is the same in every world. Gives
+ * `bad_argument` for `minecraft:empty`, `not_found` for an unknown or retired fluid,
+ * `stale_handle` for a world that isn't loaded and `unsupported` while the server isn't ready. (ID
+ * 486)
+ */
+CALCITE_V1_IMPORT("live_fluid_info") int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

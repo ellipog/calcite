@@ -2671,3 +2671,40 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | 逐行给出其中的物品堆，每个前面加上其长度（小端序 `u32`）。 |
 
 结果： `bytes`. 依次为 UTF-8 编码的配方 ID、产物堆、合成后原网格每个格子的物品堆。随后是放不下的返还物品的数量（小端序 `u32`），以及按槽位顺序排列的每一项：其槽位（小端序 `u32`）和物品堆。ID 和每个物品堆都以小端序 `u32` 表示的字节长度开头。以后的版本可能会在末尾添加内容，因此请忽略其后的数据。
+
+## live_item_info
+
+读取物品默认组件没有说明的信息，原版物品和插件物品都适用：它放置的方块，以及能否放入容器物品。潜影盒不能放入；插件物品的定义用 `can_fit_inside_container` 说明不能，或其方块以潜影盒为 `template` 时，也不能。合成后留下的物品由 `item_crafting_remainder` 给出。空气返回 `bad_argument`，未知或已停用的物品返回 `not_found`，服务器尚未就绪时返回 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 485 | 1.101 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `item` | `u32` | 物品的运行时 ID。 |
+
+结果： `bytes`. 无名二进制 NBT 复合标签：`block`（Long），它放置的方块的 `registry_entry` 句柄，不放置方块时没有此键；`can_fit_inside_container`（Byte，0 或 1），能否放入潜影盒或收纳袋。以后的版本可能增加键。
+
+## live_fluid_info
+
+读取流体的特性：水、熔岩或插件的流体。传入 `world` 时，返回它在该世界中的流动方式。在启用快速熔岩的维度（例如下界）中，熔岩流得更快更远；两个水源或熔岩源是否生成第三个由游戏规则决定。传入 0 时，按主世界和默认游戏规则返回。插件的流体在所有世界中都相同。`minecraft:empty` 返回 `bad_argument`，未知或已停用的流体返回 `not_found`，未加载的世界返回 `stale_handle`，服务器尚未就绪时返回 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 486 | 1.102 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 它所在的世界，0 表示默认值。 可以是空句柄。 |
+| `fluid` | `u32` | 流体的运行时 ID。 |
+
+结果： `bytes`. 无名称的二进制 NBT 复合标签：`translation_key`（String），客户端用来翻译其名称的键；`block` 和 `bucket`（Long），其方块和桶物品的 `registry_entry` 句柄，没有时省略；`tick_rate`（Int），两步之间的刻数；`spread`（Int），在平地上流动的方块数；`slope_distance`（Int），寻找向下的路的范围；`source_conversion`（Byte，0 或 1），两个源是否生成第三个；`physics`（String），`none`、`water` 或 `lava`；以及 `fall_distance`（Float），每次在其中移动后剩余的下落距离比例。以后的版本可能增加键和新的 `physics` 值。

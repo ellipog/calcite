@@ -2671,3 +2671,40 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | One live stack per cell, row by row, each prefixed with its byte length as a little-endian `u32`. |
 
 Result: `bytes`. The recipe ID in UTF-8, the result stack and one stack per original cell after crafting. Then how many returns didn't fit, as a little-endian `u32`, and for each its slot as a little-endian `u32` and its stack, in slot order. The ID and each stack start with their byte length as a little-endian `u32`. Later versions may add to the end, so ignore what follows.
+
+## live_item_info
+
+Reads what an item's default components don't say, for vanilla's items and plugins' alike: the block it places and whether it goes in container items. A shulker box doesn't, nor does a plugin's item whose definition says so with `can_fit_inside_container` or whose block has a shulker box as its `template`. `item_crafting_remainder` gives what it leaves behind in crafting. Gives `bad_argument` for air, `not_found` for an unknown or retired item, and `unsupported` while the server isn't ready.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 485 | 1.101 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `item` | `u32` | The item's runtime ID. |
+
+Result: `bytes`. A nameless binary NBT compound: `block` (Long), the `registry_entry` handle of the block it places, absent where it places none, and `can_fit_inside_container` (Byte, 0 or 1), whether it can go in a shulker box or a bundle. Later versions can add keys.
+
+## live_fluid_info
+
+Reads what a fluid is like: water, lava or a plugin's. With `world` it's as the fluid flows there. Lava is faster and goes further where the dimension has fast lava, as the Nether does, and game rules say whether two sources of water or lava make a third. With 0 it's as in the overworld with the rules at their defaults. A plugin's fluid is the same in every world. Gives `bad_argument` for `minecraft:empty`, `not_found` for an unknown or retired fluid, `stale_handle` for a world that isn't loaded and `unsupported` while the server isn't ready.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 486 | 1.102 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world it flows in, or 0 for the defaults. May be the null handle. |
+| `fluid` | `u32` | The fluid's runtime ID. |
+
+Result: `bytes`. A nameless binary NBT compound: `translation_key` (String), the key a client translates for its name; `block` and `bucket` (Long), the `registry_entry` handles of its block and its bucket item, absent where it has none; `tick_rate` (Int), the ticks between its steps; `spread` (Int), how many blocks it flows on flat ground; `slope_distance` (Int), how far it looks for a way down; `source_conversion` (Byte, 0 or 1), whether two sources make a third; `physics` (String), `none`, `water` or `lava`; and `fall_distance` (Float), the share of a fall that's left after each move in it. Later versions can add keys and kinds of `physics`.
