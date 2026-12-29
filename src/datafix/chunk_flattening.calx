@@ -7,7 +7,7 @@
 module datafix.chunk_flattening
 
 import datafix.flattening.{state_compound}
-import datafix.legacy_tables.{banners_keys, banners_values, beds_keys, beds_values, block_state_identities, block_states, chunk_fix_values, chunk_virtual_values, doors_keys, doors_values, flower_pots_keys, flower_pots_values, leaves_keys, leaves_values, logs_values, note_blocks_keys, note_blocks_values, skulls_keys, skulls_values}
+import datafix.legacy_tables.{banners_keys, banners_values, beds_keys, beds_values, block_state_identities, block_states, doors_keys, doors_values, flower_pots_keys, flower_pots_values, note_blocks_keys, note_blocks_values, skulls_keys, skulls_values}
 import datafix.util.{bool_or, int_or, stream_of, string_at}
 import nbt.tag.{Tag}
 
@@ -32,61 +32,43 @@ const DOORS: i32 = 7000
 const NOTE_BLOCKS: i32 = 8000
 const BEDS: i32 = 9000
 const BANNERS: i32 = 10000
-// How many such numbers there are.
-const STATES: i32 = 11000
 
-// The fix's tables, read once for a chunk.
+// The fix's tables, read once for a chunk; rare block-entity tables loaded lazily on demand.
 struct Tables {
     states: List<String>
     identities: List<i32>
-    fix: List<bool>
-    virtual: List<bool>
-    pot_keys: List<String>
-    pot_values: List<String>
-    skull_keys: List<String>
-    skull_values: List<String>
-    door_keys: List<String>
-    door_values: List<String>
-    note_keys: List<String>
-    note_values: List<String>
-    bed_keys: List<String>
-    bed_values: List<String>
-    banner_keys: List<String>
-    banner_values: List<String>
+    pot_keys: List<String> = List<String>()
+    pot_values: List<String> = List<String>()
+    skull_keys: List<String> = List<String>()
+    skull_values: List<String> = List<String>()
+    door_keys: List<String> = List<String>()
+    door_values: List<String> = List<String>()
+    note_keys: List<String> = List<String>()
+    note_values: List<String> = List<String>()
+    bed_keys: List<String> = List<String>()
+    bed_values: List<String> = List<String>()
+    banner_keys: List<String> = List<String>()
+    banner_values: List<String> = List<String>()
 }
 
-fn bit_set(values: List<String>) -> List<bool> {
-    var out = List<bool>()
-    for _ in 0..4096 {
-        out.push(false)
+fn is_chunk_fix(id: i32) -> bool {
+    return match id {
+        2 | 3 | 25 | 26 | 64 | 71 | 86 | 110 | 140 | 144 | 175 | 176 | 177 | 193 | 194 | 195 | 196 | 197 => true,
+        _ => false,
     }
-    for v in values {
-        let i = i32.parse(v) ?? -1
-        if i >= 0 and i < 4096 {
-            out[usize.wrap(i)] = true
-        }
+}
+
+fn is_chunk_virtual(id: i32) -> bool {
+    return match id {
+        25 | 26 | 51 | 53 | 54 | 55 | 67 | 85 | 93 | 94 | 101 | 102 | 106 | 107 | 108 | 109 | 113 | 114 | 128 | 132 | 134 | 135 | 136 | 139 | 146 | 156 | 160 | 163 | 164 | 180 | 183 | 184 | 185 | 186 | 187 | 188 | 189 | 190 | 191 | 192 | 199 | 203 => true,
+        _ => false,
     }
-    return out
 }
 
 fn tables() -> Tables {
     return Tables {
         states: block_states(),
         identities: block_state_identities(),
-        fix: bit_set(chunk_fix_values()),
-        virtual: bit_set(chunk_virtual_values()),
-        pot_keys: flower_pots_keys(),
-        pot_values: flower_pots_values(),
-        skull_keys: skulls_keys(),
-        skull_values: skulls_values(),
-        door_keys: doors_keys(),
-        door_values: doors_values(),
-        note_keys: note_blocks_keys(),
-        note_values: note_blocks_values(),
-        bed_keys: beds_keys(),
-        bed_values: beds_values(),
-        banner_keys: banners_keys(),
-        banner_values: banners_values(),
     }
 }
 
@@ -274,7 +256,7 @@ struct Chunk {
     has_data: List<bool>
     sections: List<Tag>
     palettes: List<List<i32>>
-    lookup: List<i32>
+    lookup: List<OpenHashMap<i32, i32>>
     buffer: List<i32>
     legacy_ids: List<i32>
     entities: LinkedMap<i32, Tag>
@@ -305,12 +287,14 @@ fn set_block(c: mut Chunk, pos: i32, state: i32) {
     if not c.present[sy] {
         return
     }
-    let at = sy * usize.wrap(STATES) + usize.wrap(state)
-    var id = c.lookup[at]
-    if id < 0 {
-        id = i32.wrap(c.palettes[sy].len())
-        c.palettes[sy].push(state)
-        c.lookup[at] = id
+    let id = match c.lookup[sy].get(state) {
+        some(found) => found,
+        none => {
+            let new_id = i32.wrap(c.palettes[sy].len())
+            c.palettes[sy].push(state)
+            c.lookup[sy].insert(state, new_id)
+            new_id
+        },
     }
     c.buffer[usize.wrap(pos)] = id
 }
@@ -362,6 +346,7 @@ fn upgrade_section(c: mut Chunk, t: Tables, section: Tag, sides: mut i32) -> boo
     }
     var ids = List<i32>()
     if has_data {
+        ids.reserve(4096)
         for idx in 0..4096 {
             let xx = idx & 15
             let yy = (idx >> 8) & 15
@@ -369,7 +354,7 @@ fn upgrade_section(c: mut Chunk, t: Tables, section: Tag, sides: mut i32) -> boo
             let at = (yy << 8) | (zz << 4) | xx
             let id = (nibble(add, at) << 12) | ((blocks[usize.wrap(idx)] & 255) << 4) | nibble(data, at)
             ids.push(id)
-            if t.virtual[usize.wrap(id >> 4)] {
+            if is_chunk_virtual(id >> 4) {
                 sides |= side_mask(xx == 0, xx == 15, zz == 0, zz == 15)
             }
         }
@@ -383,9 +368,7 @@ fn upgrade_section(c: mut Chunk, t: Tables, section: Tag, sides: mut i32) -> boo
     c.has_data[sy] = has_data
     c.sections[sy] = section.copy()
     c.palettes[sy] = List<i32>()
-    for s in 0..usize.wrap(STATES) {
-        c.lookup[sy * usize.wrap(STATES) + s] = -1
-    }
+    c.lookup[sy] = OpenHashMap<i32, i32>()
     for idx in 0usize..4096 {
         c.buffer[sy * 4096 + idx] = 0
         c.legacy_ids[sy * 4096 + idx] = -1
@@ -404,7 +387,7 @@ fn upgrade_section(c: mut Chunk, t: Tables, section: Tag, sides: mut i32) -> boo
 
 // The fix for the legacy block `id` at chunk position `pos`, from its block entity or the blocks
 // around it. `false` where vanilla throws, at a door whose state `DOOR_MAP` hasn't.
-fn fix_block(c: mut Chunk, t: Tables, id: i32, pos: i32, alpha: bool) -> bool {
+fn fix_block(c: mut Chunk, t: mut Tables, id: i32, pos: i32, alpha: bool) -> bool {
     let here = flat(t, block_at(c, pos))
     let name = name_of(here.copy())
     if id == 2 or id == 3 or id == 110 {
@@ -417,6 +400,10 @@ fn fix_block(c: mut Chunk, t: Tables, id: i32, pos: i32, alpha: bool) -> bool {
         }
     } else if id == 25 {
         if let e = c.entities.remove(pos) {
+            if t.note_keys.is_empty() {
+                t.note_keys = note_blocks_keys()
+                t.note_values = note_blocks_values()
+            }
             let powered = match e {
                 Tag.Compound(m) => bool_or(m, "powered", false),
                 _ => false,
@@ -429,6 +416,10 @@ fn fix_block(c: mut Chunk, t: Tables, id: i32, pos: i32, alpha: bool) -> bool {
         if let e = entity_at(c, pos) {
             let color = entity_int(e, "color")
             if color != 14 and color >= 0 and color < 16 {
+                if t.bed_keys.is_empty() {
+                    t.bed_keys = beds_keys()
+                    t.bed_values = beds_values()
+                }
                 let at = index_of(t.bed_keys, "{property_of(here.copy(), "facing")}{property_of(here.copy(), "occupied")}{property_of(here.copy(), "part")}{color}")
                 if at >= 0 {
                     set_block(mut c, pos, BEDS + at)
@@ -440,6 +431,10 @@ fn fix_block(c: mut Chunk, t: Tables, id: i32, pos: i32, alpha: bool) -> bool {
             let above_pos = vertical(pos, 1)
             let upper = flat(t, block_at(c, above_pos))
             if name == name_of(upper.copy()) {
+                if t.door_keys.is_empty() {
+                    t.door_keys = doors_keys()
+                    t.door_values = doors_values()
+                }
                 let facing = property_of(here.copy(), "facing")
                 let open = property_of(here.copy(), "open")
                 let hinge = if alpha { String("left") } else { property_of(upper.copy(), "hinge") }
@@ -465,6 +460,10 @@ fn fix_block(c: mut Chunk, t: Tables, id: i32, pos: i32, alpha: bool) -> bool {
         }
     } else if id == 140 {
         if let e = c.entities.remove(pos) {
+            if t.pot_keys.is_empty() {
+                t.pot_keys = flower_pots_keys()
+                t.pot_values = flower_pots_values()
+            }
             let item = match e {
                 Tag.Compound(m) => string_at(m, "Item") ?? String(),
                 _ => String(),
@@ -474,6 +473,10 @@ fn fix_block(c: mut Chunk, t: Tables, id: i32, pos: i32, alpha: bool) -> bool {
         }
     } else if id == 144 {
         if let e = entity_at(c, pos) {
+            if t.skull_keys.is_empty() {
+                t.skull_keys = skulls_keys()
+                t.skull_values = skulls_values()
+            }
             let kind = entity_int(e, "SkullType")
             let facing = property_of(here.copy(), "facing")
             let key = if facing != "up" and facing != "down" { "{kind}{facing}" } else { "{kind}{entity_int(e, "Rot")}" }
@@ -484,17 +487,27 @@ fn fix_block(c: mut Chunk, t: Tables, id: i32, pos: i32, alpha: bool) -> bool {
     } else if id == 175 {
         if property_of(here.copy(), "half") == "upper" {
             let below = name_of(flat(t, block_at(c, vertical(pos, -1))))
-            let plants: List<(str, i32)> = [("minecraft:sunflower", UPPER_SUNFLOWER), ("minecraft:lilac", UPPER_LILAC), ("minecraft:tall_grass", UPPER_TALL_GRASS), ("minecraft:large_fern", UPPER_LARGE_FERN), ("minecraft:rose_bush", UPPER_ROSE_BUSH), ("minecraft:peony", UPPER_PEONY)]
-            for (plant, upper) in plants {
-                if below == plant {
-                    set_block(mut c, pos, upper)
-                }
+            let upper = match below {
+                "minecraft:sunflower" => UPPER_SUNFLOWER,
+                "minecraft:lilac" => UPPER_LILAC,
+                "minecraft:tall_grass" => UPPER_TALL_GRASS,
+                "minecraft:large_fern" => UPPER_LARGE_FERN,
+                "minecraft:rose_bush" => UPPER_ROSE_BUSH,
+                "minecraft:peony" => UPPER_PEONY,
+                _ => -1,
+            }
+            if upper >= 0 {
+                set_block(mut c, pos, upper)
             }
         }
     } else if id == 176 or id == 177 {
         if let e = entity_at(c, pos) {
             let color = entity_int(e, "Base")
             if color != 15 and color >= 0 and color < 16 {
+                if t.banner_keys.is_empty() {
+                    t.banner_keys = banners_keys()
+                    t.banner_values = banners_values()
+                }
                 let at = index_of(t.banner_keys, "{property_of(here.copy(), if id == 176 { "rotation" } else { "facing" })}_{color}")
                 if at >= 0 {
                     set_block(mut c, pos, BANNERS + at)
@@ -547,13 +560,13 @@ pub fn palette_chunk(l: mut JavaHashMap<String, Tag>) -> bool {
         return true
     }
     let sections = stream_of(l["Sections"].copy()) else return true
-    let t = tables()
+    var t = tables()
     var c = Chunk {
         present: List<bool>(),
         has_data: List<bool>(),
         sections: List<Tag>(),
         palettes: List<List<i32>>(),
-        lookup: List<i32>(),
+        lookup: List<OpenHashMap<i32, i32>>(),
         buffer: List<i32>(),
         legacy_ids: List<i32>(),
         entities: LinkedMap<i32, Tag>(),
@@ -563,10 +576,10 @@ pub fn palette_chunk(l: mut JavaHashMap<String, Tag>) -> bool {
         c.has_data.push(false)
         c.sections.push(Tag.End)
         c.palettes.push(List<i32>())
+        c.lookup.push(OpenHashMap<i32, i32>())
     }
-    for _ in 0..16 * usize.wrap(STATES) {
-        c.lookup.push(-1)
-    }
+    c.buffer.reserve(65536)
+    c.legacy_ids.reserve(65536)
     for _ in 0..65536 {
         c.buffer.push(0)
         c.legacy_ids.push(-1)
@@ -595,20 +608,33 @@ pub fn palette_chunk(l: mut JavaHashMap<String, Tag>) -> bool {
         if not c.present[sy] or not c.has_data[sy] {
             continue
         }
-        // The fixes by legacy ID, in the order each ID first comes in the section.
+        // The fixes by legacy ID, in the order each ID first comes in the section, single pass.
         var order = List<i32>()
+        var buckets = List<List<i32>>()
+        var id_slot = OpenHashMap<i32, usize>()
+        let base = sy * 4096
         for idx in 0usize..4096 {
-            let id = c.legacy_ids[sy * 4096 + idx]
-            if id >= 0 and t.fix[usize.wrap(id)] and not order.contains(id) {
-                order.push(id)
+            let id = c.legacy_ids[base + idx]
+            if id >= 0 and is_chunk_fix(id) {
+                let slot = match id_slot.get(id) {
+                    some(s) => s,
+                    none => {
+                        let s = order.len()
+                        order.push(id)
+                        buckets.push(List<i32>())
+                        id_slot.insert(id, s)
+                        s
+                    },
+                }
+                buckets[slot].push(i32.wrap(idx))
             }
         }
-        for id in order {
-            for idx in 0usize..4096 {
-                if c.legacy_ids[sy * 4096 + idx] == id {
-                    if not fix_block(mut c, t, id, (i32.wrap(sy) << 12) | i32.wrap(idx), alpha) {
-                        return false
-                    }
+        let sy_shift = i32.wrap(sy) << 12
+        for g in 0usize..order.len() {
+            let id = order[g]
+            for idx in buckets[g] {
+                if not fix_block(mut c, mut t, id, sy_shift | idx, alpha) {
+                    return false
                 }
             }
         }
@@ -632,7 +658,7 @@ pub fn palette_chunk(l: mut JavaHashMap<String, Tag>) -> bool {
         var update = List<i32>()
         for idx in 0..4096 {
             let id = c.legacy_ids[sy * 4096 + usize.wrap(idx)]
-            if id >= 0 and t.virtual[usize.wrap(id)] and side_mask((idx & 15) == 0, (idx & 15) == 15, ((idx >> 4) & 15) == 0, ((idx >> 4) & 15) == 15) == 0 {
+            if id >= 0 and is_chunk_virtual(id) and side_mask((idx & 15) == 0, (idx & 15) == 15, ((idx >> 4) & 15) == 0, ((idx >> 4) & 15) == 15) == 0 {
                 update.push(idx)
             }
         }
@@ -862,6 +888,9 @@ struct Leaves {
     palette: List<Tag>
     leaf: List<bool>
     log: List<bool>
+    leaf_num: List<i32>
+    pers: List<bool>
+    dist: List<i32>
     state_ids: OpenHashMap<i32, i32>
     bits: i32
     storage: List<i64>
@@ -878,10 +907,8 @@ fn palette_name(t: Tag) -> String {
 // `getProperty`-like: a palette entry's property as a string, "" where it hasn't it.
 fn palette_property(t: Tag, property: str) -> String {
     let Tag.Compound(m) = t else return String()
-    if not m.contains("Properties") {
-        return String()
-    }
-    return match m["Properties"] {
+    let pv = m.find("Properties") else return String()
+    return match pv {
         Tag.Compound(p) => string_at(p, property) ?? String(),
         _ => String(),
     }
@@ -898,17 +925,36 @@ fn leaf_tag(name: own String, persistent: bool, distance: i32) -> Tag {
 }
 
 fn leaf_number(name: String) -> i32 {
-    let keys = leaves_keys()
-    for i in 0..keys.len() {
-        if keys[i] == name {
-            return i32.parse(leaves_values()[i]) ?? 0
-        }
+    return match name {
+        "minecraft:acacia_leaves" => 0,
+        "minecraft:birch_leaves" => 1,
+        "minecraft:dark_oak_leaves" => 2,
+        "minecraft:jungle_leaves" => 3,
+        "minecraft:oak_leaves" => 4,
+        "minecraft:spruce_leaves" => 5,
+        _ => -1,
     }
-    return -1
 }
 
-fn state_id(name: String, persistent: bool, distance: i32) -> i32 {
-    return (leaf_number(name) << 5) | (if persistent { 16 } else { 0 }) | distance
+fn leaf_name_of(num: i32) -> String {
+    return String(match num {
+        0 => "minecraft:acacia_leaves",
+        1 => "minecraft:birch_leaves",
+        2 => "minecraft:dark_oak_leaves",
+        3 => "minecraft:jungle_leaves",
+        4 => "minecraft:oak_leaves",
+        _ => "minecraft:spruce_leaves",
+    })
+}
+
+fn is_log_name(name: String) -> bool {
+    if not name.starts_with("minecraft:") {
+        return false
+    }
+    return match name[10..] {
+        "acacia_bark" | "acacia_log" | "birch_bark" | "birch_log" | "dark_oak_bark" | "dark_oak_log" | "jungle_bark" | "jungle_log" | "oak_bark" | "oak_log" | "spruce_bark" | "spruce_log" | "stripped_acacia_log" | "stripped_birch_log" | "stripped_dark_oak_log" | "stripped_jungle_log" | "stripped_oak_log" | "stripped_spruce_log" => true,
+        _ => false,
+    }
 }
 
 // `LeavesSection`: its palette with each leaf's state made `persistent` and `distance` 7, and its
@@ -916,35 +962,61 @@ fn state_id(name: String, persistent: bool, distance: i32) -> i32 {
 // its palette needs, which throws.
 fn leaves_section(m: JavaHashMap<String, Tag>) -> Leaves? {
     var palette = List<Tag>()
-    if m.contains("Palette") {
-        if let Tag.List(p) = m["Palette"] {
+    if let pv = m.find("Palette") {
+        if let Tag.List(p) = pv {
             palette = p.copy()
         }
     }
-    let logs = logs_values()
-    var s = Leaves { index: int_or(m, "Y", 0), palette: List<Tag>(), leaf: List<bool>(), log: List<bool>(), state_ids: OpenHashMap<i32, i32>(), bits: 0, storage: List<i64>(), skippable: true }
+    var s = Leaves {
+        index: int_or(m, "Y", 0),
+        palette: List<Tag>(),
+        leaf: List<bool>(),
+        log: List<bool>(),
+        leaf_num: List<i32>(),
+        pers: List<bool>(),
+        dist: List<i32>(),
+        state_ids: OpenHashMap<i32, i32>(),
+        bits: 0,
+        storage: List<i64>(),
+        skippable: true,
+    }
+    s.palette.reserve(palette.len())
+    s.leaf.reserve(palette.len())
+    s.log.reserve(palette.len())
+    s.leaf_num.reserve(palette.len())
+    s.pers.reserve(palette.len())
+    s.dist.reserve(palette.len())
     for i in 0..palette.len() {
         let entry = palette[i].copy()
         let name = palette_name(entry)
+        let lnum = leaf_number(name)
         var leafy = false
-        if leaf_number(name.copy()) >= 0 {
+        if lnum >= 0 {
             let persistent = palette_property(entry, "decayable") == "false"
             leafy = true
-            s.state_ids.insert(state_id(name.copy(), persistent, 7), i32.wrap(i))
+            let key = (lnum << 5) | (if persistent { 16 } else { 0 }) | 7
+            s.state_ids.insert(key, i32.wrap(i))
             s.palette.push(leaf_tag(name.copy(), persistent, 7))
+            s.leaf_num.push(lnum)
+            s.pers.push(persistent)
+            s.dist.push(7)
         } else {
             s.palette.push(entry.copy())
+            s.leaf_num.push(-1)
+            s.pers.push(false)
+            s.dist.push(0)
         }
         s.leaf.push(leafy)
-        s.log.push(logs.contains(name))
-        if leafy or s.log[i] {
+        let is_lg = is_log_name(name)
+        s.log.push(is_lg)
+        if leafy or is_lg {
             s.skippable = false
         }
     }
     if s.skippable {
         return some(s)
     }
-    let states = if m.contains("BlockStates") { long_stream(m["BlockStates"]) } else { List<i64>() }
+    let states = if let bv = m.find("BlockStates") { long_stream(bv) } else { List<i64>() }
     s.bits = bits_for(i32.wrap(s.palette.len())).max(4)
     if states.len() != usize.wrap(64 * s.bits) {
         return none
@@ -991,21 +1063,28 @@ fn is_log(s: Leaves, block: i32) -> bool {
 // `setDistance`: the leaf at `pos` given the state of its kind at `distance`, added to the
 // palette if it's new, with a bit more to the states where the palette outgrows them.
 fn set_distance(s: mut Leaves, pos: i32, block: i32, distance: i32) {
-    let base = s.palette[usize.wrap(block)].copy()
-    let name = palette_name(base)
-    let persistent = palette_property(base, "persistent") == "true"
-    let key = state_id(name.copy(), persistent, distance)
-    if not s.state_ids.contains(key) {
-        let id = i32.wrap(s.palette.len())
-        s.leaf.push(true)
-        s.log.push(false)
-        s.state_ids.insert(key, id)
-        s.palette.push(leaf_tag(name, persistent, distance))
+    let b = usize.wrap(block)
+    let lnum = s.leaf_num[b]
+    let persistent = s.pers[b]
+    let key = (lnum << 5) | (if persistent { 16 } else { 0 }) | distance
+    let id = match s.state_ids.get(key) {
+        some(found) => found,
+        none => {
+            let new_id = i32.wrap(s.palette.len())
+            s.leaf.push(true)
+            s.log.push(false)
+            s.leaf_num.push(lnum)
+            s.pers.push(persistent)
+            s.dist.push(distance)
+            s.state_ids.insert(key, new_id)
+            s.palette.push(leaf_tag(leaf_name_of(lnum), persistent, distance))
+            new_id
+        },
     }
-    let id = s.state_ids[key]
     if (1 << s.bits) <= id {
         let bits = s.bits + 1
         var grown = List<i64>()
+        grown.reserve(usize.wrap(64 * bits))
         for _ in 0..64 * bits {
             grown.push(0)
         }
@@ -1103,7 +1182,7 @@ pub fn leaf_distances(l: mut JavaHashMap<String, Tag>) -> bool {
                 let at = ((ny & 15) << 8) | (nz << 4) | nx
                 let block = packed_at(read[i].storage, read[i].bits, at)
                 if is_leaf(read[i], block) {
-                    let old = i32.parse(palette_property(read[i].palette[usize.wrap(block)], "distance")) ?? 0
+                    let old = read[i].dist[usize.wrap(block)]
                     if old > level {
                         set_distance(mut read[i], at, block, level)
                         queue[usize.wrap(level)].insert((ny << 8) | (nz << 4) | nx)
