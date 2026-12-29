@@ -2595,3 +2595,58 @@ int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may
 | `may_rejoin` | `bool` | Se ele pode ser recrutado de novo. Com true, uma invasão próxima pode pegá-lo de volta em até um segundo. Também vale para um invasor fora de uma invasão. |
 
 Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_player_hook
+
+Procura o anzol atual do jogador neste mundo. Retorna `not_found` se a linha não foi lançada.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 476 | 1.87 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O pescador. |
+
+Resultado: [`handle:entity`](README.md#handles). O anzol deste lançamento.
+
+## live_hook_pull
+
+Puxa a captura em direção ao pescador sem recolher a linha. Retorna false se nada estiver preso. Uma linha além do comprimento máximo retorna `conflict`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 477 | 1.87 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Um anzol ativo do pescador. Uma proteção ou uma captura inacessível retorna `conflict`. Um anzol que já não existe retorna `stale_handle` e outra entidade retorna `bad_argument`. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_hook_retrieve
+
+Recolhe o anzol e retorna o custo de durabilidade sem desgastar a vara. Se faltar a vara, retorna `conflict`. Uma linha além do comprimento máximo termina sem captura e retorna 0.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 478 | 1.87 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Um anzol ativo do pescador. Uma proteção ou uma captura inacessível retorna `conflict`. Um anzol que já não existe retorna `stale_handle` e outra entidade retorna `bad_argument`. |
+| `hand` | `u32` | A mão que segura a vara, 0 para a principal ou 1 para a secundária. |
+
+Retorna a quantidade. O custo em pontos de durabilidade.

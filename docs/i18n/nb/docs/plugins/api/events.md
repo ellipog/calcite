@@ -1609,3 +1609,19 @@ Kalles høyst én gang per tikk for hver spiller som ikke er tilskuer, før natu
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren, også i kreativ modus. |
 | `world` | [`handle:world`](README.md#handles) | nei | Spillerens verden. |
 | `radius` | `i32` | ja | Radien i chunker, i utgangspunktet 8. Godtar heltall fra 0 til 8. Null bidrar ikke med noen chunker. En gruppe kan bare begynne i en tillatt chunk der den vannrette avstanden til midten i blokker er mindre enn 16 ganger radien. |
+
+## fishing_hook_state
+
+En fiskekrok er i ferd med å skifte tilstand. Endringen kan ikke avbrytes. Det kommer ikke noe varsel når kroken kastes ut eller fjernes.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 102 | 1.87 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | nei | Fiskekroken. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen kroken er i. |
+| `before` | [`enum:FishingHookState`](types.md#fishinghookstate) | nei | Tilstanden nå. |
+| `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | nei | Neste tilstand. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som fisker, hvis spilleren fortsatt er i denne verdenen. Valgfritt. |

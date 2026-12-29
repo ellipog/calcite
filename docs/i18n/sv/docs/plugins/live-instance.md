@@ -329,6 +329,8 @@ Kommandon, strukturer och föremål lägger NBT i en blockentitet utan att fråg
 | --- | --- |
 | `live_entities`, `live_entity` | Entiteterna i en låda, efter `LIVE_ENTITIES_*`-slag, eller en, som en `LiveEntity`. |
 | `live_entity_by_uuid`, `live_entity_numbered` | Hittar en efter UUID, eller efter nätverks-id:t som en klients paket anger. |
+| `live_player_hook`, `live_hook_pull` | Hitta spelarens krok och dra i linan utan att veva in. En tom krok ger false. |
+| `live_hook_retrieve` | Veva in kastet med spöet i hand 0 eller 1. Anropet hanterar fångsten och ger kostnaden i hållbarhet. Lägg till eventuellt slitage själv. Det kastar aldrig ut igen. Det spelar inget ljud. |
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Lägger till en, släpper en stack, tar bort en. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Sätter den någonstans, flyttar den så långt som block låter den, sätter dess hastighet, tar den till en annan värld. |
 | `live_entity_set` | Sätter ett tal för den, efter en `LIVE_FIELD_*`: hälsa i halva hjärtan, eld i tickar, fallsträcka i block och så vidare. |

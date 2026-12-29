@@ -1609,3 +1609,19 @@ Wywoływane najwyżej raz na tick dla każdego gracza poza trybem widza, przed n
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz, także w trybie kreatywnym. |
 | `world` | [`handle:world`](README.md#handles) | nie | Świat gracza. |
 | `radius` | `i32` | tak | Promień w chunkach, początkowo 8. Dozwolone są liczby całkowite od 0 do 8. Przy 0 gracz nie dodaje żadnych chunków. Grupa może zacząć się pojawiać tylko w dozwolonym chunku, którego środek leży w poziomie w odległości mniejszej niż 16 razy promień w blokach. |
+
+## fishing_hook_state
+
+Haczyk za chwilę zmieni stan. Zmiany nie można anulować. Zarzucenie wędki ani usunięcie haczyka nie wywołuje powiadomienia.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 102 | 1.87 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | nie | Haczyk wędki. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym jest haczyk. |
+| `before` | [`enum:FishingHookState`](types.md#fishinghookstate) | nie | Obecny stan. |
+| `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | nie | Następny stan. |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz łowiący ryby, jeśli nadal jest w tym świecie. Opcjonalne. |

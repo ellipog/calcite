@@ -1609,3 +1609,19 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。クリエイティブモードも含みます。 |
 | `world` | [`handle:world`](README.md#handles) | いいえ | プレイヤーのワールド。 |
 | `radius` | `i32` | はい | チャンク単位の半径です。初期値は 8 で、0～8 の整数を指定できます。0 では対象チャンクを追加しません。群れのスポーンは、中心までの水平距離が半径の 16 倍のブロック数未満で、ほかの条件も満たすチャンクからのみ開始できます。 |
+
+## fishing_hook_state
+
+釣り針の状態が変わる直前の通知。変更はキャンセルできない。釣り針を投げたり取り除いたりしても通知されない。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 102 | 1.87 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | いいえ | 釣り針。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | 釣り針があるワールド。 |
+| `before` | [`enum:FishingHookState`](types.md#fishinghookstate) | いいえ | 現在の状態。 |
+| `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | いいえ | 次の状態。 |
+| `player` | [`handle:player`](README.md#handles) | いいえ | 釣り人がまだこのワールドにいる場合は、そのプレイヤー。 省略できます。 |

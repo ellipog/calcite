@@ -1609,3 +1609,19 @@ Chamado no máximo uma vez por tick para cada jogador que não seja espectador, 
 | `player` | [`handle:player`](README.md#handles) | não | O jogador, inclusive no modo criativo. |
 | `world` | [`handle:world`](README.md#handles) | não | O mundo do jogador. |
 | `radius` | `i32` | sim | O raio em chunks, inicialmente 8. Aceita inteiros de 0 a 8. Zero não contribui com nenhum chunk. Um grupo só pode começar em um chunk válido cuja distância horizontal até o centro em blocos seja menor que 16 vezes o raio. |
+
+## fishing_hook_state
+
+Um anzol está prestes a mudar de estado. Não é possível cancelar a mudança. Lançar ou remover o anzol não gera esse aviso.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 102 | 1.87 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | não | O anzol. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo em que está o anzol. |
+| `before` | [`enum:FishingHookState`](types.md#fishinghookstate) | não | O estado atual. |
+| `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | não | O próximo estado. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que está pescando, se ainda estiver neste mundo. Opcional. |

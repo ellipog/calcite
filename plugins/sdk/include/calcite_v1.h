@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 86u
-#define CALCITE_V1_ABI_VERSION 0x10056u
-#define CALCITE_V1_FN_COUNT 476u
+#define CALCITE_V1_ABI_MINOR 87u
+#define CALCITE_V1_ABI_VERSION 0x10057u
+#define CALCITE_V1_FN_COUNT 479u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -697,6 +697,9 @@ extern "C" {
 #define CALCITE_V1_SOUND_CATEGORY_UI 10u
 #define CALCITE_V1_PROJECTILE_PHASE_LOAD 0u
 #define CALCITE_V1_PROJECTILE_PHASE_LAUNCH 1u
+#define CALCITE_V1_FISHING_HOOK_STATE_FLYING 0u
+#define CALCITE_V1_FISHING_HOOK_STATE_HOOKED 1u
+#define CALCITE_V1_FISHING_HOOK_STATE_BOBBING 2u
 #define CALCITE_V1_LIVE_RAID_STATUS_NONE 0u
 #define CALCITE_V1_LIVE_RAID_STATUS_ONGOING 1u
 #define CALCITE_V1_LIVE_RAID_STATUS_VICTORY 2u
@@ -805,6 +808,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_CLIENT_TICK_END 99u
 #define CALCITE_V1_EVENT_PLAYER_SIGN_COMMAND 100u
 #define CALCITE_V1_EVENT_PLAYER_NATURAL_SPAWNING 101u
+#define CALCITE_V1_EVENT_FISHING_HOOK_STATE 102u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -2502,6 +2506,9 @@ typedef struct CalciteHostV1 {
     int32_t (*live_raider_leave)(void* host, uint64_t ctx, uint64_t entity, uint32_t may_rejoin);
     int32_t (*player_spin_attack)(void* host, uint64_t ctx, uint64_t player, int32_t ticks, float damage, const uint8_t* item_ptr, size_t item_len);
     int32_t (*projectile_hit_entity)(void* host, uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len);
+    int32_t (*live_player_hook)(void* host, uint64_t ctx, uint64_t player, uint64_t* out);
+    int32_t (*live_hook_pull)(void* host, uint64_t ctx, uint64_t hook);
+    int32_t (*live_hook_retrieve)(void* host, uint64_t ctx, uint64_t hook, uint32_t hand);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4853,6 +4860,19 @@ CALCITE_V1_IMPORT("player_spin_attack") int32_t calcite_v1_player_spin_attack(ui
  * `projectile_hit`. (ID 475)
  */
 CALCITE_V1_IMPORT("projectile_hit_entity") int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint64_t target, uint32_t use_point, const uint8_t* at_ptr, size_t at_len);
+/* Finds the player's current fishing hook in this world. Gives `not_found` if the player has no
+ * line out. (ID 476)
+ */
+CALCITE_V1_IMPORT("live_player_hook") int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+/* Tugs the catch toward the angler and leaves the line out. Returns false when nothing is hooked.
+ * A line past its longest length gives `conflict`. (ID 477)
+ */
+CALCITE_V1_IMPORT("live_hook_pull") int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+/* Retrieves this hook and returns what the rod would lose in durability. Leaves the rod alone. A
+ * missing rod gives `conflict`. A line past its longest length ends with no catch and returns 0.
+ * (ID 478)
+ */
+CALCITE_V1_IMPORT("live_hook_retrieve") int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

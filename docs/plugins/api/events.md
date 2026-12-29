@@ -1609,3 +1609,19 @@ Called at most once a tick for each non-spectator, before natural spawning, and 
 | `player` | [`handle:player`](README.md#handles) | no | The player, including players in creative mode. |
 | `world` | [`handle:world`](README.md#handles) | no | The player's world. |
 | `radius` | `i32` | yes | The radius in chunks, initially 8. Accepts integers from 0 to 8. Zero contributes no chunks. A pack may start only in an eligible chunk whose center is strictly closer horizontally than 16 times the radius in blocks. |
+
+## fishing_hook_state
+
+A fishing hook is about to change state. The notice cannot be cancelled. Casting and removing the hook do not fire it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 102 | 1.87 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | no | The fishing hook. |
+| `world` | [`handle:world`](README.md#handles) | no | The hook's world. |
+| `before` | [`enum:FishingHookState`](types.md#fishinghookstate) | no | The current state. |
+| `after` | [`enum:FishingHookState`](types.md#fishinghookstate) | no | The next state. |
+| `player` | [`handle:player`](README.md#handles) | no | The angler, if still in this world. Optional. |
