@@ -980,6 +980,7 @@ Et tall på en entitet som `live_entity_set` setter. Et som sier om noe stemmer,
 | `heavy` | 79 | Om en spiller under vann ikke skal regnes som under vann, `isUnderWater`, slik at spilleren går der og ikke begynner å svømme. Pusten og gravefarten følger ikke dette. Lagres ikke. |
 | `damage_cooldown` | 80 | Hvor mange tick til en levende entitet bare tar den skaden som overstiger den forrige, `damageCooldownTime`: det gjelder så lenge tallet er over 10. |
 | `needs_sync` | 81 | Om stedet og farten sendes ved neste oppdatering, `needsSync`, selv om det ikke er tid for det ennå. |
+| `fishing_max_distance` | 82 | Hvor langt denne fiskekroken kan være fra fiskeren, i blokker, over 0 og opptil 512. Den starter på 32. Den nye grensen sjekkes neste tick eller når snøret sveives inn. |
 
 ### LiveSlot
 
@@ -1832,6 +1833,23 @@ Hvordan en blokktilstand er, likt uansett hvor den plasseres. 96 byte, justert t
 | `slipperiness` | `f32` | 80 | Hvor langt ting glir på den: 0.6 for de fleste blokker, 0.98 for is, 0.989 for blå is. |
 | `map_color` | `u32` | 84 | Grunnfargen kart viser den i, 0 for ingen, 1 for gress og 12 for vann. Et kart lagrer dette ganger 4, pluss nyansen fra 0 til 3. |
 | `reserved` | `u32[2]` | 88 | Null. |
+
+### TaskInfo
+
+En ventende oppgave fra programtillegget som kaller. 56 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `task` | `u64` | 0 | Oppgavens håndtak. |
+| `delay` | `u32` | 8 | Tikk til kjøring, 0 når tiden er inne. |
+| `period` | `u32` | 12 | Tikk mellom kjøringer, 0 for én kjøring. |
+| `callback` | `u32` | 16 | Nummeret til tilbakekallet. |
+| `owner` | `u32` | 20 | Typen eier, en `TaskOwner`. |
+| `uuid_most` | `u64` | 24 | Den mest signifikante halvdelen av UUID-en til spilleren eller entiteten, eller 0 for en annen eier. |
+| `uuid_least` | `u64` | 32 | Den minst signifikante halvdelen av UUID-en til spilleren eller entiteten, eller 0 for en annen eier. |
+| `world` | `u64` | 40 | Handlet til chunkens verden, eller 0 for en annen eier og for en verden som ikke er lastet. |
+| `chunk_x` | `i32` | 48 | Chunkens X-koordinat, eller 0 for en annen eier. |
+| `chunk_z` | `i32` | 52 | Chunkens Z-koordinat, eller 0 for en annen eier. |
 
 ### DataFolderStat
 

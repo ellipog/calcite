@@ -980,6 +980,7 @@ Zahlenwert einer Entität, den `live_entity_set` setzt. Wahrheitswerte sind 0 od
 | `heavy` | 79 | Ob ein Spieler unter Wasser für `isUnderWater` als außerhalb des Wassers gilt, sodass er dort läuft und nicht zu schwimmen beginnt. Atmung und Abbaugeschwindigkeit bleiben unverändert. Wird nicht gespeichert. |
 | `damage_cooldown` | 80 | Verbleibende Ticks, in denen eine lebende Entität nur den Schaden erleidet, der den letzten Schaden übersteigt. Dies gilt, solange `damageCooldownTime` über 10 liegt. |
 | `needs_sync` | 81 | Ob Position und Bewegung beim nächsten Update übertragen werden (`needsSync`), auch wenn noch kein Update fällig ist. |
+| `fishing_max_distance` | 82 | Wie weit sich dieser Angelhaken vom Angler entfernen darf, in Blöcken, über 0 und bis 512. Anfangs 32. Die neue Grenze gilt beim nächsten Tick oder Einholen. |
 
 ### LiveSlot
 
@@ -1832,6 +1833,23 @@ Die Eigenschaften eines Blockzustands, unabhängig davon, wo er platziert ist. 9
 | `slipperiness` | `f32` | 80 | Wie weit etwas auf dem Block rutscht. 0.6 bei den meisten Blöcken, 0.98 bei Eis, 0.989 bei Blaueis. |
 | `map_color` | `u32` | 84 | Die Grundfarbe auf Karten. 0 für keine, 1 für Gras und 12 für Wasser. Eine Karte speichert diesen Wert mal 4 plus die Schattierung von 0 bis 3. |
 | `reserved` | `u32[2]` | 88 | Null. |
+
+### TaskInfo
+
+Eine ausstehende Aufgabe des aufrufenden Plugins. 56 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `task` | `u64` | 0 | Das Handle der Aufgabe. |
+| `delay` | `u32` | 8 | Ticks bis zur Fälligkeit, 0 wenn bereits fällig. |
+| `period` | `u32` | 12 | Ticks zwischen Ausführungen, 0 für eine einmalige Aufgabe. |
+| `callback` | `u32` | 16 | Die Callback-Nummer. |
+| `owner` | `u32` | 20 | Die Art des Besitzers als `TaskOwner`. |
+| `uuid_most` | `u64` | 24 | Die höherwertige Hälfte der UUID des Spielers oder der Entität, 0 bei einem anderen Besitzer. |
+| `uuid_least` | `u64` | 32 | Die niederwertige Hälfte der UUID des Spielers oder der Entität, 0 bei einem anderen Besitzer. |
+| `world` | `u64` | 40 | Das Handle der Welt des Chunks, 0 bei einem anderen Besitzer und bei einer nicht geladenen Welt. |
+| `chunk_x` | `i32` | 48 | Die X-Koordinate des Chunks, 0 bei einem anderen Besitzer. |
+| `chunk_z` | `i32` | 52 | Die Z-Koordinate des Chunks, 0 bei einem anderen Besitzer. |
 
 ### DataFolderStat
 

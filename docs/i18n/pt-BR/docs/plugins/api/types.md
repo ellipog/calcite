@@ -980,6 +980,7 @@ Um número de uma entidade que `live_entity_set` define. O que diz se algo é ou
 | `heavy` | 79 | Se um jogador debaixo d'água conta como se não estivesse, `isUnderWater`, de modo que anda ali e não começa a nadar. Sua respiração e a velocidade com que cava não seguem isso. Não é salvo. |
 | `damage_cooldown` | 80 | Por quantos ticks mais uma entidade viva só recebe o dano que passa do último que sofreu, `damageCooldownTime`: conta enquanto está acima de 10. |
 | `needs_sync` | 81 | Se sua posição e seu movimento são enviados na próxima atualização, `needsSync`, mesmo que ainda não fosse a vez. |
+| `fishing_max_distance` | 82 | O quanto este anzol pode ficar longe de quem o lançou, em blocos, acima de 0 e até 512. Começa em 32. O novo limite é verificado no próximo tick ou ao recolher a linha. |
 
 ### LiveSlot
 
@@ -1832,6 +1833,23 @@ Como é um estado de bloco, igual onde quer que ele seja colocado. 96 bytes, com
 | `slipperiness` | `f32` | 80 | O quanto as coisas deslizam nele: 0.6 para a maioria dos blocos, 0.98 para o gelo, 0.989 para o gelo azul. |
 | `map_color` | `u32` | 84 | A cor base com que os mapas o mostram, 0 para nenhuma, 1 para a grama e 12 para a água. Um mapa guarda este número vezes 4, mais o tom de 0 a 3. |
 | `reserved` | `u32[2]` | 88 | Zero. |
+
+### TaskInfo
+
+Uma tarefa pendente do plugin que fez a chamada. 56 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `task` | `u64` | 0 | O identificador da tarefa. |
+| `delay` | `u32` | 8 | Ticks até a execução, 0 se a hora já chegou. |
+| `period` | `u32` | 12 | Ticks entre execuções, 0 para uma execução única. |
+| `callback` | `u32` | 16 | O número do callback. |
+| `owner` | `u32` | 20 | O tipo de proprietário, um `TaskOwner`. |
+| `uuid_most` | `u64` | 24 | A metade mais significativa do UUID do jogador ou da entidade, ou 0 com outro dono. |
+| `uuid_least` | `u64` | 32 | A metade menos significativa do UUID do jogador ou da entidade, ou 0 com outro dono. |
+| `world` | `u64` | 40 | O handle do mundo do chunk, ou 0 com outro dono e se o mundo não estiver carregado. |
+| `chunk_x` | `i32` | 48 | A coordenada X do chunk, ou 0 com outro dono. |
+| `chunk_z` | `i32` | 52 | A coordenada Z do chunk, ou 0 com outro dono. |
 
 ### DataFolderStat
 

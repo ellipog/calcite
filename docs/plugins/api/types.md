@@ -980,6 +980,7 @@ A number of an entity's that `live_entity_set` sets. One that says whether somet
 | `heavy` | 79 | Whether a player under water counts as not under it, `isUnderWater`, so that they walk there and don't start to swim. Their breath and how fast they dig don't go by it. It isn't saved. |
 | `damage_cooldown` | 80 | For how many more ticks a living entity takes only the damage past what last hurt it, `damageCooldownTime`: it counts while it's over 10. |
 | `needs_sync` | 81 | Whether its place and motion are sent at its next update, `needsSync`, though it may not be due one. |
+| `fishing_max_distance` | 82 | How far this fishing hook may be from its owner, in blocks, above 0 and up to 512. It starts at 32. The next tick or reel checks the new limit. |
 
 ### LiveSlot
 
@@ -1832,6 +1833,23 @@ What a block state is like, the same wherever it's placed. 96 bytes, aligned to 
 | `slipperiness` | `f32` | 80 | How far things slide on it: 0.6 for most blocks, 0.98 for ice, 0.989 for blue ice. |
 | `map_color` | `u32` | 84 | The base color maps show it in, 0 for none, 1 for grass and 12 for water. A map stores this times 4, plus its shade from 0 to 3. |
 | `reserved` | `u32[2]` | 88 | Zero. |
+
+### TaskInfo
+
+One of the calling plugin's pending tasks. 56 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `task` | `u64` | 0 | The task handle. |
+| `delay` | `u32` | 8 | Ticks until due, or 0 if due already. |
+| `period` | `u32` | 12 | Ticks between runs, or 0 for a single run. |
+| `callback` | `u32` | 16 | The callback number. |
+| `owner` | `u32` | 20 | The kind of owner, a `TaskOwner`. |
+| `uuid_most` | `u64` | 24 | The most significant half of the player's or entity's UUID, or 0 for another owner. |
+| `uuid_least` | `u64` | 32 | The least significant half of the player's or entity's UUID, or 0 for another owner. |
+| `world` | `u64` | 40 | The handle of the chunk's world, or 0 for another owner and for a world that isn't loaded. |
+| `chunk_x` | `i32` | 48 | The chunk's X, or 0 for another owner. |
+| `chunk_z` | `i32` | 52 | The chunk's Z, or 0 for another owner. |
 
 ### DataFolderStat
 

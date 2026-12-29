@@ -192,9 +192,29 @@ Kallene som endrer dem, kjører i den globale instansen på en hvilken som helst
 | --- | --- | --- |
 | `world_set_pvp(world, enabled)` | Om spillere kan skade hverandre der. | `stale_handle`. |
 | `world_set_spawning(world, enabled)` | Om mobs spawner der. | `stale_handle`. |
-| `world_set_difficulty(world, difficulty)` | 0 for peaceful, 1 for easy, 2 for normal eller 3 for hard. | `bad_argument` for et annet tall. |
+| `world_set_difficulty(world, difficulty)` | 0 for fredelig, 1 for lett, 2 for normal eller 3 for vanskelig. | `bad_argument` for et annet tall. |
 | `world_set_time(world, ticks)` | Stiller standardklokken til verdenen. Fra da av har verdenen sin egen tid, som `/time` kjørt i den også flytter. | `bad_argument` for et negativt antall tick. `unsupported` for en verden uten klokke. |
 | `world_set_weather(world, weather, ticks)` | 0 for klart vær, 1 for regn eller 2 for torden, så lenge som `ticks` angir. Utløser `"weather_change"`. | `bad_argument` for et annet tall eller en varighet under 1. `unsupported` for en verden uten vær. |
+
+### Klokker og tidslinjer {#clocks-and-timelines}
+
+Bruk `calcite.clocks` for å lage filer til en datapakke. Lagre den første JSON-verdien som `data/market/world_clock/bell.json` og den andre som `data/market/timeline/day.json`. Klokkefilen inneholder et tomt objekt. Serveren holder styr på tiden som går. Det siste argumentet til `add_marker` gjør at `market:open` vises i kommandoforslagene.
+
+```calx
+import calcite.{AbiError}
+import calcite.clocks.{Timeline, WorldClock}
+import std.json.{Json}
+
+pub fn market_day() -> (Json, Json) ! AbiError {
+    let clock = WorldClock { id: "market:bell" }
+    var day = Timeline { clock: clock.id.copy(), period_ticks: some(1200) }
+    try day.add_marker("market:open", 100, true)
+    try day.add_marker("market:close", 900)
+    return (try clock.json(), try day.json())
+}
+```
+
+`WorldClock.live` og `Timeline.live` leser filer fra de valgte pakkene. Bruk `Timeline.read` når du allerede har JSON. Hver markørnøkkel må være unik for klokken. Markører må ligge før slutten av perioden, mens det siste nøkkelbildet i et spor kan ligge helt på slutten. Sett `period_ticks` til `none` for markører som bare gjelder én gang. Gi `occurs_at` og `resolve_to` antall tikk fra klokken som styrer tidslinjen. Bruk `WorldState.time` bare for verdens standardklokke. Ved en gjentakende markør går `resolve_to` en hel periode frem.
 
 ## Sjekk et sted før du teleporterer noen {#looking-at-a-place-before-a-teleport}
 

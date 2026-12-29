@@ -30,7 +30,7 @@ Resultado: [`handle:subscription`](README.md#handles). La suscripción.
 
 ## event_cancel
 
-Cancela el evento actual o revierte su cancelación. Sigue cancelado salvo que un manejador posterior la revierta. Devuelve `denied` en un manejador `observe` o si el evento no se puede cancelar, como un `block_break` no cancelable. Los efectos de un manejador se confirman al retornar, se cancele o no el evento al final. El veto de `player_break_check` o `block_break_check` es definitivo, e intentar retirarlo devuelve `denied`.
+Cancela el evento actual o revierte su cancelación. Sigue cancelado salvo que un manejador posterior la revierta. Devuelve `denied` en un manejador `observe` o si el evento no se puede cancelar, como un `block_break` no cancelable. Los efectos de un manejador se confirman al retornar, se cancele o no el evento al final. El veto de `player_break_check`, `block_break_check` o `player_sign_command` es definitivo, e intentar retirarlo devuelve `denied`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

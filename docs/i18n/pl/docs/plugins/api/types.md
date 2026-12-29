@@ -980,6 +980,7 @@ Pole liczbowe bytu ustawiane przez `live_entity_set`. Pola logiczne przyjmują w
 | `heavy` | 79 | Czy gracz pod wodą ma być traktowany tak, jakby nie był zanurzony (`isUnderWater`), dzięki czemu chodzi po dnie i nie zaczyna pływać. Nie wpływa to na oddychanie ani szybkość kopania. Ustawienie nie jest zapisywane. |
 | `damage_cooldown` | 80 | Liczba ticków pozostałych w liczniku, który ogranicza obrażenia żywego bytu do nadwyżki ponad ostatnio otrzymane obrażenia (`damageCooldownTime`). Ograniczenie obowiązuje, dopóki wartość licznika przekracza 10. |
 | `needs_sync` | 81 | Czy przy najbliższej aktualizacji bytu wysłać jego pozycję i ruch (`needsSync`), nawet jeśli zgodnie z harmonogramem nie trzeba jeszcze ich wysyłać. |
+| `fishing_max_distance` | 82 | Jak daleko od wędkarza może być ten haczyk, w blokach, powyżej 0 i do 512. Początkowo 32. Nowy limit jest sprawdzany w następnym ticku lub przy zwijaniu żyłki. |
 
 ### LiveSlot
 
@@ -1832,6 +1833,23 @@ Właściwości stanu bloku, takie same niezależnie od miejsca, w którym się z
 | `slipperiness` | `f32` | 80 | Określa, jak daleko ślizgają się po bloku byty. 0.6 dla większości bloków, 0.98 dla lodu, 0.989 dla niebieskiego lodu lodowcowego. |
 | `map_color` | `u32` | 84 | Podstawowy kolor bloku na mapach. 0 oznacza brak, 1 trawę, a 12 wodę. Mapa zapisuje tę wartość pomnożoną przez 4 i powiększoną o odcień od 0 do 3. |
 | `reserved` | `u32[2]` | 88 | Zera. |
+
+### TaskInfo
+
+Oczekujące zadanie wywołującej wtyczki. Rozmiar 56 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `task` | `u64` | 0 | Uchwyt zadania. |
+| `delay` | `u32` | 8 | Liczba ticków do terminu, 0 gdy termin już nadszedł. |
+| `period` | `u32` | 12 | Liczba ticków między wykonaniami, 0 dla zadania jednorazowego. |
+| `callback` | `u32` | 16 | Numer funkcji zwrotnej. |
+| `owner` | `u32` | 20 | Rodzaj właściciela jako `TaskOwner`. |
+| `uuid_most` | `u64` | 24 | Bardziej znacząca połowa UUID gracza lub bytu albo 0 przy innym właścicielu. |
+| `uuid_least` | `u64` | 32 | Mniej znacząca połowa UUID gracza lub bytu albo 0 przy innym właścicielu. |
+| `world` | `u64` | 40 | Uchwyt świata chunka albo 0 przy innym właścicielu i gdy świat nie jest wczytany. |
+| `chunk_x` | `i32` | 48 | Współrzędna X chunka albo 0 przy innym właścicielu. |
+| `chunk_z` | `i32` | 52 | Współrzędna Z chunka albo 0 przy innym właścicielu. |
 
 ### DataFolderStat
 
