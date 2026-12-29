@@ -264,7 +264,7 @@ W jednym ticku serwer wywołuje najwyżej 16 zdarzeń `"status_ping"` i 16 zdarz
 | `"player_level_change"` | Nie | `player`, `old_level`, `new_level` |
 | `"player_use_item"` | Tak | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*? |
 | `"player_client_tick_end"` | Nie | `player` |
-| `"player_swing"` | Nie | `player`, `hand`, `item`?, `sneaking` |
+| `"player_swing"` | Tak | `player`, `hand`, `item`?, `sneaking` |
 | `"player_slot_change"` | Tak | `player`, `old_slot`, `new_slot` |
 | `"virtual_interact"` | Nie | `player`, `object`, `action`, `hand`?, `hit`?, `secondary`? |
 
@@ -339,7 +339,7 @@ Po samym ustawieniu `handled` przedmiot pozostaje w ręce gracza. Aby go zużyć
 
 Zdarzenie `"player_client_tick_end"` występuje w regionie gracza, gdy serwer przetwarza pakiet `client_tick_end`, zanim wyzeruje flagi ruchu gracza. W trakcie jednego ticku serwera klient może wysłać kilka takich pakietów albo nie wysłać żadnego. Jeśli budżet klienta się wyczerpie, funkcja obsługi może pominąć powiadomienie. Aby wykryć koniec fazy świata na serwerze, użyj `"tick_end"`.
 
-Zdarzenie `"player_swing"` sygnalizuje żądanie zamachu ręką, zanim serwer je obsłuży. Wskazuje główną rękę, trzymany w niej przedmiot, jeśli jest, oraz to, czy według serwera gracz się skrada. Tego zdarzenia nie możesz anulować. Za pomocą `"player_slot_change"` możesz odrzucić wybór innego slotu na pasku szybkiego dostępu. Serwer ponownie wysyła wtedy poprzedni slot i nie przerywa używania przedmiotu. Sloty mają numery od 0 do 8.
+Zdarzenie `"player_swing"` sygnalizuje żądanie zamachu ręką, zanim serwer je obsłuży. Wskazuje główną rękę, trzymany w niej przedmiot, jeśli jest, oraz to, czy według serwera gracz się skrada. Od API 1.113 możesz je anulować, a wtedy inni gracze nie widzą zamachu. Siła ataku nadal się zeruje. Jeśli budżet pominie twoją funkcję obsługi, zamach jest widoczny. Pchnięcie włócznią oraz zamach przy użyciu przedmiotu lub bloku nie wywołują tego zdarzenia. Za pomocą `"player_slot_change"` możesz odrzucić wybór innego slotu na pasku szybkiego dostępu. Serwer ponownie wysyła wtedy poprzedni slot i nie przerywa używania przedmiotu. Sloty mają numery od 0 do 8.
 
 Zdarzenie `"virtual_interact"` informuje wtyczkę, która utworzyła [byt istniejący jedynie w pakietach](virtual-objects.md), o ataku gracza na ten byt lub interakcji z nim. Pole `object` to uchwyt obiektu wirtualnego. Przy ataku brakuje pól `hand`, `hit` (punkt trafienia względem bytu) i `secondary` (skradanie się). Wszystkie trzy wartości podaje klient, więc sprawdź te, od których zależy działanie wtyczki.
 

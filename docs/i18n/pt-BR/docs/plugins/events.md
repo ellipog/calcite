@@ -264,7 +264,7 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | `"player_advancement_awarded"` | não | `player`, `advancement`, `criterion` |
 | `"player_use_item"` | sim | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*? |
 | `"player_client_tick_end"` | não | `player` |
-| `"player_swing"` | não | `player`, `hand`, `item`?, `sneaking` |
+| `"player_swing"` | sim | `player`, `hand`, `item`?, `sneaking` |
 | `"player_slot_change"` | sim | `player`, `old_slot`, `new_slot` |
 | `"virtual_interact"` | não | `player`, `object`, `action`, `hand`?, `hit`?, `secondary`? |
 
@@ -339,7 +339,7 @@ Só com `handled`, o item continua na mão do jogador. Para gastá-lo e dar uma 
 
 `"player_client_tick_end"` é disparado na região do jogador quando o servidor processa um pacote `client_tick_end`, antes de zerar os indicadores de movimento do jogador. O cliente pode enviar vários desses pacotes em um tick do servidor ou nenhum. Se o orçamento do cliente acabar, o handler pode deixar de receber uma notificação. Para saber quando termina a fase do mundo no servidor, use `"tick_end"`.
 
-`"player_swing"` observa a solicitação de um cliente para balançar o braço antes de o servidor processá-la. Informa a mão principal, seu item quando houver e se o jogador está agachado segundo o servidor. Não pode ser cancelado. `"player_slot_change"` pode rejeitar outro espaço da barra rápida: o servidor reenvia o anterior sem interromper o uso do item. Os espaços vão de 0 a 8.
+`"player_swing"` observa a solicitação de um cliente para balançar o braço antes de o servidor processá-la. Informa a mão principal, seu item quando houver e se o jogador está agachado segundo o servidor. Desde a API 1.113 você pode cancelá-lo, e os outros jogadores não veem o movimento. A força do ataque é reiniciada mesmo assim. Se um orçamento pular o seu manipulador, o movimento aparece. A estocada de uma lança e o movimento ao usar um item ou bloco não disparam este evento. `"player_slot_change"` pode rejeitar outro espaço da barra rápida: o servidor reenvia o anterior sem interromper o uso do item. Os espaços vão de 0 a 8.
 
 `"virtual_interact"` avisa o plugin que criou uma [entidade que existe só em pacotes](virtual-objects.md) de que um jogador a atacou ou usou. `object` é o handle do objeto virtual. `hand`, `hit` (em relação à entidade) e `secondary` (agachado) faltam em um ataque, e os três são o que o cliente afirma, então confira tudo o que importa.
 

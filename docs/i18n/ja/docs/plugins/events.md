@@ -264,7 +264,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | `"player_advancement_awarded"` | いいえ | `player`, `advancement`, `criterion` |
 | `"player_use_item"` | はい | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*? |
 | `"player_client_tick_end"` | いいえ | `player` |
-| `"player_swing"` | いいえ | `player`, `hand`, `item`?, `sneaking` |
+| `"player_swing"` | はい | `player`, `hand`, `item`?, `sneaking` |
 | `"player_slot_change"` | はい | `player`, `old_slot`, `new_slot` |
 | `"virtual_interact"` | いいえ | `player`, `object`, `action`, `hand`?, `hit`?, `secondary`? |
 
@@ -339,7 +339,7 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 
 `"player_client_tick_end"` は、サーバーが `client_tick_end` パケットを処理するとき、プレイヤーの移動フラグをクリアする前に、そのプレイヤーのリージョンで発火します。サーバーの 1 ティックの間に、クライアントがこのパケットを複数回送ることも、一度も送らないこともあります。クライアントの予算を使い切ると、ハンドラーに通知が届かないことがあります。サーバーのワールドフェーズの終了を知るには `"tick_end"` を使います。
 
-`"player_swing"` はサーバーが処理する前のスイング要求を通知します。メインハンド、空でなければそのアイテム、サーバー上のスニーク状態を示します。キャンセルはできません。`"player_slot_change"` で変更を拒否すると、アイテム使用を中断せずに元のスロットを再送します。スロットは 0～8 です。
+`"player_swing"` はサーバーが処理する前のスイング要求を通知します。メインハンド、空でなければそのアイテム、サーバー上のスニーク状態を示します。API 1.113 以降はキャンセルでき、他のプレイヤーには腕振りが見えなくなります。攻撃の強さはリセットされます。予算切れでハンドラーが飛ばされた場合、腕振りは表示されます。槍の突きと、アイテムやブロックを使うときの腕振りでは発火しません。`"player_slot_change"` で変更を拒否すると、アイテム使用を中断せずに元のスロットを再送します。スロットは 0～8 です。
 
 `"virtual_interact"` は、プレイヤーが[パケットだけのエンティティ](virtual-objects.md)を攻撃または使用したことを、それをスポーンしたプラグインに通知します。`object` は仮想オブジェクトのハンドルです。攻撃の場合、`hand`、`hit`（エンティティからの相対位置）、`secondary`（スニーク中かどうか）はありません。3 つともクライアントがそう主張している値なので、重要なことは確認してください。
 

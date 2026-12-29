@@ -264,7 +264,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | `"player_advancement_awarded"` | 否 | `player`、`advancement`、`criterion` |
 | `"player_use_item"` | 是 | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*? |
 | `"player_client_tick_end"` | 否 | `player` |
-| `"player_swing"` | 否 | `player`、`hand`、`item`?、`sneaking` |
+| `"player_swing"` | 是 | `player`、`hand`、`item`?、`sneaking` |
 | `"player_slot_change"` | 是 | `player`、`old_slot`、`new_slot` |
 | `"virtual_interact"` | 否 | `player`、`object`、`action`、`hand`?、`hit`?、`secondary`? |
 
@@ -339,7 +339,7 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 
 服务器处理 `client_tick_end` 数据包时，会在清除玩家的移动标记之前，在玩家所在区域触发 `"player_client_tick_end"`。客户端在一个服务器刻内可以发送多个此类数据包，也可以一个都不发。如果客户端预算耗尽，处理函数可能会错过通知。要监听服务器世界阶段的结束，请使用 `"tick_end"`。
 
-`"player_swing"` 在服务器处理前报告客户端的挥手请求，给出主手、手中物品（如果有）和服务器记录的潜行状态。它不能取消。`"player_slot_change"` 可以拒绝切换快捷栏槽位，服务器会重发原槽位，且不会中断正在使用的物品。槽位为 0 到 8。
+`"player_swing"` 在服务器处理前报告客户端的挥手请求，给出主手、手中物品（如果有）和服务器记录的潜行状态。自 API 1.113 起可以取消，其他玩家将看不到挥手动画。攻击强度仍会重置。如果预算用尽而跳过了处理函数，挥手动画照常显示。长矛的刺击以及使用物品或方块时的挥手不会触发此事件。`"player_slot_change"` 可以拒绝切换快捷栏槽位，服务器会重发原槽位，且不会中断正在使用的物品。槽位为 0 到 8。
 
 `"virtual_interact"` 通知生成某个[纯数据包实体](virtual-objects.md)的插件，有玩家攻击或使用了它。`object` 是虚拟对象的句柄。攻击时没有 `hand`、`hit`（相对于实体的位置）和 `secondary`（是否潜行），而且这三个字段都只是客户端的说法，因此重要的内容都要检查。
 

@@ -264,7 +264,7 @@ Pro Tick löst der Server höchstens 16 Mal `"status_ping"` und 16 Mal `"pre_aut
 | `"player_level_change"` | Nein | `player`, `old_level`, `new_level` |
 | `"player_use_item"` | Ja | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*? |
 | `"player_client_tick_end"` | Nein | `player` |
-| `"player_swing"` | Nein | `player`, `hand`, `item`?, `sneaking` |
+| `"player_swing"` | Ja | `player`, `hand`, `item`?, `sneaking` |
 | `"player_slot_change"` | Ja | `player`, `old_slot`, `new_slot` |
 | `"virtual_interact"` | Nein | `player`, `object`, `action`, `hand`?, `hit`?, `secondary`? |
 
@@ -339,7 +339,7 @@ Mit `handled` allein bleibt der Gegenstand in der Hand des Spielers. Wie du ihn 
 
 `"player_client_tick_end"` wird in der Region des Spielers ausgelöst, wenn der Server ein `client_tick_end`-Paket verarbeitet, bevor er die Bewegungsflags des Spielers zurücksetzt. Der Client kann in einem Server-Tick mehrere solcher Pakete senden oder auch keines. Ist das Budget des Clients aufgebraucht, kann dem Handler eine Benachrichtigung entgehen. Verwende `"tick_end"` für das Ende der Weltphase des Servers.
 
-`"player_swing"` meldet die vom Client angeforderte Schlagbewegung vor der Verarbeitung durch den Server. Es enthält die Haupthand, gegebenenfalls den gehaltenen Gegenstand und den serverseitigen Schleichstatus. Du kannst es nicht abbrechen. Mit `"player_slot_change"` kannst du den Wechsel zu einem anderen Platz in der Schnellzugriffsleiste verhindern. Der Server sendet dann den bisherigen Slot erneut und unterbricht die Benutzung des Gegenstands nicht. Die Slots sind von 0 bis 8 nummeriert.
+`"player_swing"` meldet die vom Client angeforderte Schlagbewegung vor der Verarbeitung durch den Server. Es enthält die Haupthand, gegebenenfalls den gehaltenen Gegenstand und den serverseitigen Schleichstatus. Seit API 1.113 kannst du es abbrechen, dann sehen andere Spieler den Schwung nicht. Die Angriffsstärke wird trotzdem zurückgesetzt. Überspringt ein Budget deinen Handler, ist der Schwung zu sehen. Der Stoß eines Speers und der Schwung beim Benutzen eines Gegenstands oder Blocks lösen das Ereignis nicht aus. Mit `"player_slot_change"` kannst du den Wechsel zu einem anderen Platz in der Schnellzugriffsleiste verhindern. Der Server sendet dann den bisherigen Slot erneut und unterbricht die Benutzung des Gegenstands nicht. Die Slots sind von 0 bis 8 nummeriert.
 
 `"virtual_interact"` meldet dem Plugin, das eine [nur per Paket dargestellte Entität](virtual-objects.md) erzeugt hat, wenn ein Spieler sie angreift oder benutzt. `object` ist das Handle des virtuellen Objekts. Bei Angriffen fehlen `hand`, `hit` (relativ zur Entität) und `secondary` (Schleichen). Alle drei Angaben stammen vom Client. Prüfe daher alle Werte, auf die es ankommt.
 

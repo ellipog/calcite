@@ -810,11 +810,11 @@ En spelare dog, efter att föremål med Curse of Vanishing är borta och innan n
 
 ## player_swing
 
-En klient begärde ett svep, innan servern hanterar det. Paketet anger ingen hand; servern använder huvudhanden.
+Klienten bad om en sving med huvudhanden. Om du avbryter den ser andra spelare den inte. Attackstyrkan nollställs ändå. Kan avbrytas från 1.113.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 54 | 1.1 | region | nej | `core` |
+| 54 | 1.1 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |

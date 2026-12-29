@@ -264,7 +264,7 @@ A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer th
 | `"player_advancement_awarded"` | no | `player`, `advancement`, `criterion` |
 | `"player_use_item"` | yes | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*? |
 | `"player_client_tick_end"` | no | `player` |
-| `"player_swing"` | no | `player`, `hand`, `item`?, `sneaking` |
+| `"player_swing"` | yes | `player`, `hand`, `item`?, `sneaking` |
 | `"player_slot_change"` | yes | `player`, `old_slot`, `new_slot` |
 | `"virtual_interact"` | no | `player`, `object`, `action`, `hand`?, `hit`?, `secondary`? |
 
@@ -339,7 +339,7 @@ Setting `handled` alone leaves the item in the player's hand. To spend it and gi
 
 `"player_client_tick_end"` fires in the player's region when the server handles a `client_tick_end` packet, before it clears the player's movement flags. A client can send several of these packets in one server tick or none at all. A handler can miss a notification if the client's budget runs out. Use `"tick_end"` for the end of the server's world phase.
 
-`"player_swing"` sees a client swing request before the server handles it. It reports the main hand, its item if held, and the server's sneak state. It can't be cancelled. `"player_slot_change"` can reject a different hotbar slot; the server resends the old slot and keeps any item use running. Slots are 0 to 8.
+`"player_swing"` sees a client swing request before the server handles it. It reports the main hand, its item if held, and the server's sneak state. Since API 1.113 you can cancel it, which hides the swing from other players. Attack strength still resets. If a budget skips your handler, the swing shows. A spear's stab and the swing of using an item or a block don't fire this event. `"player_slot_change"` can reject a different hotbar slot; the server resends the old slot and keeps any item use running. Slots are 0 to 8.
 
 `"virtual_interact"` tells the plugin that spawned a [packet-only entity](virtual-objects.md) that a player attacked or used it. `object` is the virtual object's handle. `hand`, `hit` (relative to the entity) and `secondary` (sneaking) are missing for an attack, and all three are what the client claims, so check anything that matters.
 

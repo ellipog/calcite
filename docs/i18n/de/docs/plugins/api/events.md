@@ -810,11 +810,11 @@ Ein Spieler ist gestorben. Gegenstände mit dem Fluch des Verschwindens sind ber
 
 ## player_swing
 
-Ein Client hat eine Schlagbewegung angefordert. Der Server hat sie noch nicht verarbeitet. Da das Paket keine Hand angibt, verwendet der Server die Haupthand.
+Der Client hat einen Schwung mit der Haupthand angefordert. Bei einem Abbruch sehen andere Spieler ihn nicht. Die Angriffsstärke wird trotzdem zurückgesetzt. Seit 1.113 abbrechbar.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 54 | 1.1 | region | nein | `core` |
+| 54 | 1.1 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |

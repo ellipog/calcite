@@ -810,11 +810,11 @@ A player died, after Curse of Vanishing items are gone and before anything drops
 
 ## player_swing
 
-A client requested a swing, before the server handles it. The packet supplies no hand; the server uses the main hand.
+The client requested a main-hand swing. Cancelling hides it from other players. Attack strength still resets. Cancellable since 1.113.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 54 | 1.1 | region | no | `core` |
+| 54 | 1.1 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |

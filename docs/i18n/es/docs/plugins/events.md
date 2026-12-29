@@ -264,7 +264,7 @@ Un tick dispara como mucho 16 eventos `"status_ping"` y 16 `"pre_auth"`, así qu
 | `"player_advancement_awarded"` | no | `player`, `advancement`, `criterion` |
 | `"player_use_item"` | sí | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*? |
 | `"player_client_tick_end"` | no | `player` |
-| `"player_swing"` | no | `player`, `hand`, `item`?, `sneaking` |
+| `"player_swing"` | sí | `player`, `hand`, `item`?, `sneaking` |
 | `"player_slot_change"` | sí | `player`, `old_slot`, `new_slot` |
 | `"virtual_interact"` | no | `player`, `object`, `action`, `hand`?, `hit`?, `secondary`? |
 
@@ -339,7 +339,7 @@ Con `handled` a secas, el objeto sigue en la mano del jugador. Para gastarlo y d
 
 `"player_client_tick_end"` se dispara en la región del jugador cuando el servidor procesa un paquete `client_tick_end`, antes de restablecer los indicadores de movimiento del jugador. En un tick del servidor, el cliente puede enviar varios de estos paquetes o ninguno. Si se agota el presupuesto del cliente, el manejador puede perderse una notificación. Para detectar el final de la fase del mundo del servidor, usa `"tick_end"`.
 
-`"player_swing"` observa la petición de un cliente de mover el brazo antes de que la procese el servidor. Informa de la mano principal, su objeto si lo hay y el estado de agacharse del servidor. No se puede cancelar. `"player_slot_change"` puede rechazar el cambio a otra ranura de la barra rápida: el servidor reenvía la anterior sin interrumpir el uso del objeto. Las ranuras van de 0 a 8.
+`"player_swing"` observa la petición de un cliente de mover el brazo antes de que la procese el servidor. Informa de la mano principal, su objeto si lo hay y el estado de agacharse del servidor. Desde la API 1.113 puedes cancelarlo, y los demás jugadores no ven el movimiento. La fuerza del ataque se reinicia igualmente. Si un presupuesto omite tu manejador, el movimiento se ve. La estocada de una lanza y el movimiento al usar un objeto o un bloque no disparan este evento. `"player_slot_change"` puede rechazar el cambio a otra ranura de la barra rápida: el servidor reenvía la anterior sin interrumpir el uso del objeto. Las ranuras van de 0 a 8.
 
 `"virtual_interact"` avisa al plugin que generó una [entidad que solo existe en paquetes](virtual-objects.md) de que un jugador la atacó o la usó. `object` es el handle del objeto virtual. `hand`, `hit` (relativo a la entidad) y `secondary` (agachado) faltan en un ataque, y los tres son lo que afirma el cliente, así que comprueba todo lo que importe.
 
