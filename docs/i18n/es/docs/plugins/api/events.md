@@ -1710,20 +1710,3 @@ Un mob ha tocado un bloque que puede afectarle. Cancela para omitir el efecto de
 | `world` | [`handle:world`](README.md#handles) | no | El mundo. |
 | `pos` | `block_pos` | no | El bloque que ha tocado el mob. |
 | `state` | `u32` | no | El identificador de ejecución del estado del bloque en el momento del contacto. |
-
-## player_pair_push
-
-Dos jugadores se solapan y el servidor está a punto de separarlos. Cancelar evita ambos cambios de velocidad durante este turno. El turno del otro jugador puede volver a activar el evento en orden inverso.
-
-| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
-| --- | --- | --- | --- | --- |
-| 108 | 1.100 | region | sí | `core` |
-
-| Campo | Tipo | Mutable | Descripción |
-| --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | no | El jugador al que le toca el turno. |
-| `other` | [`handle:player`](README.md#handles) | no | El jugador que va a recibir el empujón. |
-| `world` | [`handle:world`](README.md#handles) | no | El mundo en el que se encuentran ambos jugadores. |
-| `dx` | `f64` | no | Cambio en la velocidad del otro jugador en el eje X, en bloques por tick. |
-| `dz` | `f64` | no | Cambio en la velocidad del otro jugador en el eje Z, en bloques por tick. |
-| `pushes_back` | `bool` | no | Indica si el jugador de este turno recibiría el empujón opuesto. |

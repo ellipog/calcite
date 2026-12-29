@@ -1710,20 +1710,3 @@ A mob touched a block that can affect it. Cancel to skip this block's effect on 
 | `world` | [`handle:world`](README.md#handles) | no | The world. |
 | `pos` | `block_pos` | no | The block the mob touched. |
 | `state` | `u32` | no | The runtime ID of the block state at contact. |
-
-## player_pair_push
-
-Two players overlap and the server is about to push them apart. Cancelling skips both velocity changes for this turn. The other player's turn can ask again in reverse order.
-
-| ID | Since | Scopes | Cancellable | Feature |
-| --- | --- | --- | --- | --- |
-| 108 | 1.100 | region | yes | `core` |
-
-| Field | Type | Mutable | Description |
-| --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | no | The player taking this turn. |
-| `other` | [`handle:player`](README.md#handles) | no | The player about to be pushed away. |
-| `world` | [`handle:world`](README.md#handles) | no | The world both players are in. |
-| `dx` | `f64` | no | Change to the other player's X velocity in blocks per tick. |
-| `dz` | `f64` | no | Change to the other player's Z velocity in blocks per tick. |
-| `pushes_back` | `bool` | no | Whether the acting player would receive the opposite push. |

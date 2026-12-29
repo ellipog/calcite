@@ -1710,20 +1710,3 @@ En mobb berørte en blokk som kan påvirke den. Avbryt for å hoppe over virknin
 | `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
 | `pos` | `block_pos` | nei | Blokken som mobben berørte. |
 | `state` | `u32` | nei | Blokktilstandens ID under kjøring da mobben berørte blokken. |
-
-## player_pair_push
-
-To spillere overlapper, og serveren skal til å skyve dem fra hverandre. Avbryter du, hoppes begge fartsendringene over i denne turen. Hendelsen kan utløses igjen i motsatt rekkefølge når det blir den andre spillerens tur.
-
-| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
-| --- | --- | --- | --- | --- |
-| 108 | 1.100 | region | ja | `core` |
-
-| Felt | Type | Kan endres | Beskrivelse |
-| --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som har tur. |
-| `other` | [`handle:player`](README.md#handles) | nei | Spilleren som er i ferd med å bli skjøvet bort. |
-| `world` | [`handle:world`](README.md#handles) | nei | Verdenen begge spillerne er i. |
-| `dx` | `f64` | nei | Endring i den andre spillerens fart langs X-aksen i blokker per tikk. |
-| `dz` | `f64` | nei | Endring i den andre spillerens fart langs Z-aksen i blokker per tikk. |
-| `pushes_back` | `bool` | nei | Om spilleren som har tur også vil bli skjøvet i motsatt retning. |

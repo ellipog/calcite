@@ -1710,20 +1710,3 @@ Mob dotknął bloku, który może na niego zadziałać. Anuluj zdarzenie, aby ty
 | `world` | [`handle:world`](README.md#handles) | nie | Świat. |
 | `pos` | `block_pos` | nie | Blok, którego dotknął mob. |
 | `state` | `u32` | nie | Identyfikator stanu bloku odczytany w chwili kontaktu. |
-
-## player_pair_push
-
-Obrysy dwóch graczy nachodzą na siebie i serwer za chwilę ich rozsunie. Anulowanie pomija obie zmiany prędkości w tej turze. W turze drugiego gracza zdarzenie może wystąpić ponownie w odwrotnej kolejności.
-
-| ID | Od wersji | Zakresy | Można anulować | Funkcja |
-| --- | --- | --- | --- | --- |
-| 108 | 1.100 | region | tak | `core` |
-
-| Pole | Typ | Można zmienić | Opis |
-| --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nie | Gracz, którego tura właśnie trwa. |
-| `other` | [`handle:player`](README.md#handles) | nie | Gracz, który za chwilę zostanie odepchnięty. |
-| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym znajdują się obaj gracze. |
-| `dx` | `f64` | nie | Zmiana prędkości drugiego gracza wzdłuż osi X w blokach na tick. |
-| `dz` | `f64` | nie | Zmiana prędkości drugiego gracza wzdłuż osi Z w blokach na tick. |
-| `pushes_back` | `bool` | nie | Czy gracz, którego tura trwa, również zostałby odepchnięty w przeciwnym kierunku. |

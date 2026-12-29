@@ -1710,20 +1710,3 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
 | `pos` | `block_pos` | いいえ | モブが触れたブロック。 |
 | `state` | `u32` | いいえ | 接触時のブロック状態の実行時 ID。 |
-
-## player_pair_push
-
-重なった 2 人のプレイヤーをサーバーが押し離す直前です。キャンセルすると、今回は両方の速度変更を省きます。もう一方の手番で順序を逆にして再度発生することがあります。
-
-| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
-| --- | --- | --- | --- | --- |
-| 108 | 1.100 | region | はい | `core` |
-
-| フィールド | 型 | 変更可能 | 説明 |
-| --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | いいえ | 今回の処理対象のプレイヤー。 |
-| `other` | [`handle:player`](README.md#handles) | いいえ | これから押されるプレイヤー。 |
-| `world` | [`handle:world`](README.md#handles) | いいえ | 両プレイヤーがいるワールド。 |
-| `dx` | `f64` | いいえ | もう一方のプレイヤーの X 方向の速度変化量。単位はブロック毎ティックです。 |
-| `dz` | `f64` | いいえ | もう一方のプレイヤーの Z 方向の速度変化量。単位はブロック毎ティックです。 |
-| `pushes_back` | `bool` | いいえ | 処理中のプレイヤーも反対方向に押されるかどうか。 |

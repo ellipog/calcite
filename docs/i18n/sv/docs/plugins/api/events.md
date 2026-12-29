@@ -1710,20 +1710,3 @@ En mobb rörde vid ett block som kan påverka den. Avbryt för att hoppa över e
 | `world` | [`handle:world`](README.md#handles) | nej | Världen. |
 | `pos` | `block_pos` | nej | Blocket som mobben rörde vid. |
 | `state` | `u32` | nej | Blocktillståndets ID under körning vid kontakten. |
-
-## player_pair_push
-
-Två spelare överlappar och servern ska precis knuffa isär dem. Om du avbryter uteblir båda hastighetsändringarna den här turen. Händelsen kan utlösas igen i omvänd ordning när det blir den andra spelarens tur.
-
-| Id | Sedan | Omfång | Kan avbrytas | Funktion |
-| --- | --- | --- | --- | --- |
-| 108 | 1.100 | region | ja | `core` |
-
-| Fält | Typ | Ändringsbart | Beskrivning |
-| --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som står på tur. |
-| `other` | [`handle:player`](README.md#handles) | nej | Spelaren som ska knuffas bort. |
-| `world` | [`handle:world`](README.md#handles) | nej | Världen som båda spelarna befinner sig i. |
-| `dx` | `f64` | nej | Ändringen av den andra spelarens hastighet längs X-axeln i block per tick. |
-| `dz` | `f64` | nej | Ändringen av den andra spelarens hastighet längs Z-axeln i block per tick. |
-| `pushes_back` | `bool` | nej | Om spelaren som står på tur också skulle knuffas åt motsatt håll. |
