@@ -516,6 +516,7 @@ En spelare eller en annan entitet ska just gå genom en portal, innan utgången 
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `from` | [`handle:world`](README.md#handles) | nej | Världen den lämnar. |
 | `to` | [`handle:world`](README.md#handles) | nej | Världen den går till. |
+| `entry` | `block_pos` | nej | Portalblocket i `from` som startade resan. För en åskådare är det blocket som åskådaren klickade på. |
 
 ## chunk_load
 

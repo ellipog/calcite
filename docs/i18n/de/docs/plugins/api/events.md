@@ -516,6 +516,7 @@ Ein Spieler oder eine andere Entität steht kurz vor dem Durchqueren eines Porta
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
 | `from` | [`handle:world`](README.md#handles) | nein | Die Welt, die sie verlässt. |
 | `to` | [`handle:world`](README.md#handles) | nein | Die Zielwelt der Entität. |
+| `entry` | `block_pos` | nein | Der Portalblock in `from`, der die Reise ausgelöst hat. Bei Zuschauern ist es der angeklickte Block. |
 
 ## chunk_load
 

@@ -516,6 +516,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `from` | [`handle:world`](README.md#handles) | 否 | 实体离开的世界。 |
 | `to` | [`handle:world`](README.md#handles) | 否 | 实体前往的世界。 |
+| `entry` | `block_pos` | 否 | 在 `from` 中触发传送的传送门方块。对旁观者来说，这是他们点击的方块。 |
 
 ## chunk_load
 
