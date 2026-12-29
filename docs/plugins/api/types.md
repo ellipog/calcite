@@ -1860,3 +1860,17 @@ What `data_folder_stat` found. 24 bytes, aligned to 8.
 | `modified` | `i64` | 8 | When it was last changed, in milliseconds since 1970. |
 | `kind` | `u32` | 16 | A `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Zero. |
+
+### LiveRaider
+
+A raider's membership in its world's raids. 32 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | The world handle in which the raid ID is meaningful. |
+| `raid` | `i32` | 8 | The raid ID. Check `member` first since zero can be an ID. |
+| `wave` | `i32` | 12 | The wave the raider joined, or zero outside a raid. |
+| `member` | `u32` | 16 | 1 if the raid still counts this raider. |
+| `leader` | `u32` | 20 | 1 if it leads this wave. A patrol leader need not lead a wave. |
+| `active` | `u32` | 24 | 1 if its raid is active. |
+| `can_join` | `u32` | 28 | 1 if the mob allows recruitment. Its health, idle time and position still matter. |

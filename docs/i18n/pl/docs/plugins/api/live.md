@@ -2478,3 +2478,42 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 | `to_self` | `bool` | Wyślij animację również do gracza wykonującego wymach. |
 
 W razie powodzenia zwraca 0.
+
+## live_raider
+
+Odczytuje bieżący najazd wczytanego najeźdźcy. Oczekująca zmiana może dać `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 463 | 1.77 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Wiedźma, złosadnik lub dewastator. |
+
+Wynik: [`layout:LiveRaider`](types.md#liveraider). Świat najeźdźcy i jego udział w najeździe.
+
+## live_raider_membership
+
+Dołącza najeźdźcę do najazdu lub go z niego wycofuje. Zwraca false, jeśli żądany stan już obowiązuje. Nieznany najazd daje `not_found`, a reguła ochrony, inny najazd lub niespełnienie warunków daje `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 464 | 1.77 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_raider_membership(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid, uint32_t join);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Żywy najeźdźca. |
+| `world` | [`handle:world`](README.md#handles) | Świat, w którym znajdują się najeźdźca i najazd. |
+| `raid` | `i32` | Identyfikator najazdu, do którego ma dołączyć najeźdźca, lub najazdu, który ma opuścić. |
+| `join` | `bool` | Wartość true dołącza do najbliższego aktywnego najazdu w promieniu 96 bloków, jeśli nadal trwa. Wartość false pozwala odejść bez zmiany uprawnień do przyszłej rekrutacji. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.

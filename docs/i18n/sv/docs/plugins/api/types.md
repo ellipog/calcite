@@ -1860,3 +1860,17 @@ Det `data_folder_stat` hittade. 24 byte, justerat till 8.
 | `modified` | `i64` | 8 | När den senast ändrades, i millisekunder sedan 1970. |
 | `kind` | `u32` | 16 | En `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Noll. |
+
+### LiveRaider
+
+En angripares deltagande i räder i dess värld. 32 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | Handtaget till den värld där rädens id gäller. |
+| `raid` | `i32` | 8 | Rädens id. Kontrollera `member` först eftersom noll kan vara ett id. |
+| `wave` | `i32` | 12 | Vågen som angriparen anslöt sig till, eller noll utanför en räd. |
+| `member` | `u32` | 16 | 1 om räden fortfarande räknar med angriparen. |
+| `leader` | `u32` | 20 | 1 om angriparen leder den här vågen. En patrulledare behöver inte leda en våg. |
+| `active` | `u32` | 24 | 1 om räden är aktiv. |
+| `can_join` | `u32` | 28 | 1 om varelsen får rekryteras. Hälsa, inaktiv tid och position spelar också roll. |

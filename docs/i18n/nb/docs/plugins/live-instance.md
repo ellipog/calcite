@@ -336,6 +336,7 @@ Kommandoer, strukturer og items legger NBT i en blokkentitet uten å spørre. `b
 | `live_entity_kept`, `live_entity_keep` | Pluginens egne data på en hvilken som helst entitet, lagret sammen med den. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Skader den, gjør det som følger etter et angrep, gir eller fjerner en effekt, sender hendelsen dens til klienter, svinger armen. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Å ri, hvem som rir, hvor en rytter sitter. |
+| `live_raider`, `live_raider_membership` | Sjekk `member` før du bruker raidets ID. Oppgi samme verden og raid for å forlate det. Forlat gjeldende raid før du blir med i et annet. En beskyttelsesregel ved angriperen eller i sentrum av raidet kan hindre endringen. |
 | `live_entity_stack`, `live_entity_stack_set` | Det den holder, har på seg eller er, etter en `LIVE_SLOT_*`. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | Det klientene får vite om den: synkroniserte verdier, data når de begynner å se den, en egen spawn-pakke fra moden, synkroniserte verdier på entiteter som ikke er pluginens. |
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Boksen dens, en blokk den går gjennom, og det blokkene den er i, gjør med den. |

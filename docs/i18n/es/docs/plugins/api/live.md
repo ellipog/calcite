@@ -2478,3 +2478,42 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 | `to_self` | `bool` | Enviar la animación también al jugador que mueve el brazo. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## live_raider
+
+Consulta la incursión actual de un asaltante cargado. Un cambio pendiente puede dar `conflict`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 463 | 1.77 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Una bruja, un maldeano o un devastador. |
+
+Resultado: [`layout:LiveRaider`](types.md#liveraider). El mundo y la participación del asaltante.
+
+## live_raider_membership
+
+Une el asaltante a una incursión o lo retira. Devuelve false si ya está en el estado indicado. Una incursión desconocida da `not_found`. Una regla de protección, otra incursión o el incumplimiento de los requisitos dan `conflict`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 464 | 1.77 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_raider_membership(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid, uint32_t join);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Un asaltante vivo. |
+| `world` | [`handle:world`](README.md#handles) | El mundo al que pertenecen el asaltante y la incursión. |
+| `raid` | `i32` | El ID de la incursión a la que debe unirse o de la que debe salir. |
+| `join` | `bool` | Con true se une a la incursión activa más cercana en un radio de 96 bloques mientras esté en curso. Con false se retira sin cambiar los requisitos para futuros reclutamientos. |
+
+Devuelve 1 si se cumple la condición y 0 si no.

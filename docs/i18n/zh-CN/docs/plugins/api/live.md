@@ -2478,3 +2478,42 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 | `to_self` | `bool` | 也向挥臂的玩家本人发送动作。 |
 
 成功时返回 0。
+
+## live_raider
+
+读取已加载袭击者当前参与的袭击。若有待处理的更改，可能返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 463 | 1.77 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 女巫、灾厄村民或劫掠兽。 |
+
+结果： [`layout:LiveRaider`](types.md#liveraider). 袭击者的世界和参与情况。
+
+## live_raider_membership
+
+加入或退出袭击。已处于请求的状态时返回 false。找不到袭击时返回 `not_found`。保护规则、参与了另一场袭击或不符合加入条件时返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 464 | 1.77 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_raider_membership(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid, uint32_t join);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 活着的袭击者。 |
+| `world` | [`handle:world`](README.md#handles) | 该袭击者和袭击共同所在的世界。 |
+| `raid` | `i32` | 要加入的袭击或当前要退出的袭击的 ID。 |
+| `join` | `bool` | 传入 true 加入 96 格内最近且仍在进行的活动袭击。传入 false 退出，不改变今后加入袭击的资格。 |
+
+是则返回 1，否则返回 0。

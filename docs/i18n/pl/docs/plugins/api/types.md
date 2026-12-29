@@ -1860,3 +1860,17 @@ Informacje uzyskane przez `data_folder_stat`. Rozmiar 24 B, wyrównanie do 8.
 | `modified` | `i64` | 8 | Czas ostatniej zmiany w milisekundach od początku 1970 roku. |
 | `kind` | `u32` | 16 | Rodzaj wpisu typu `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Wartość zerowa. |
+
+### LiveRaider
+
+Udział najeźdźcy w najazdach w jego świecie. Rozmiar 32 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | Uchwyt świata, w którym obowiązuje identyfikator najazdu. |
+| `raid` | `i32` | 8 | Identyfikator najazdu. Najpierw sprawdź `member`, bo zero też może być identyfikatorem. |
+| `wave` | `i32` | 12 | Fala, do której dołączył najeźdźca, lub zero poza najazdem. |
+| `member` | `u32` | 16 | 1, jeśli najazd nadal uwzględnia tego najeźdźcę. |
+| `leader` | `u32` | 20 | 1, jeśli przewodzi tej fali. Dowódca patrolu nie musi dowodzić falą. |
+| `active` | `u32` | 24 | 1, jeśli jego najazd jest aktywny. |
+| `can_join` | `u32` | 28 | 1, jeśli mob może być rekrutowany. Liczą się też zdrowie, czas bezczynności i pozycja. |

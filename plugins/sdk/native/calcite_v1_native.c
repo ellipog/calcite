@@ -3744,4 +3744,20 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
     return t->live_entity_swing_animation(t->host, ctx, entity, hand, kind, duration, to_self);
 }
 
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 463u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_raider) + sizeof(t->live_raider) || t->live_raider == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_raider(t->host, ctx, entity, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_live_raider_membership(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid, uint32_t join) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 464u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_raider_membership) + sizeof(t->live_raider_membership) || t->live_raider_membership == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_raider_membership(t->host, ctx, entity, world, raid, join);
+}
+
 #endif

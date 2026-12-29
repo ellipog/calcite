@@ -2478,3 +2478,42 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 | `to_self` | `bool` | Include the player whose arm swings among those sent the animation. |
 
 Returns 0 on success.
+
+## live_raider
+
+Reads the current raid of a loaded raider. A pending change can give `conflict`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 463 | 1.77 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A witch, an illager or a ravager. |
+
+Result: [`layout:LiveRaider`](types.md#liveraider). The raider's world and membership.
+
+## live_raider_membership
+
+Joins or leaves a raid. Returns false if already in the requested state. An unknown raid gives `not_found`. A guard, a different raid or an ineligible raider gives `conflict`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 464 | 1.77 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_raider_membership(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid, uint32_t join);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A living raider. |
+| `world` | [`handle:world`](README.md#handles) | The world of both the raider and the raid. |
+| `raid` | `i32` | The ID of the raid to join or the current raid to leave. |
+| `join` | `bool` | True to join the nearest active raid within 96 blocks while it is ongoing. False to leave without changing eligibility for later recruitment. |
+
+Returns 1 for yes and 0 for no.

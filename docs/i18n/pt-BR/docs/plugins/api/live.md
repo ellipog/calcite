@@ -2478,3 +2478,42 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 | `to_self` | `bool` | Enviar a animação também ao jogador que move o braço. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## live_raider
+
+Lê a invasão atual de um invasor carregado. Uma mudança pendente pode resultar em `conflict`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 463 | 1.77 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Uma bruxa, um illager ou um devastador. |
+
+Resultado: [`layout:LiveRaider`](types.md#liveraider). O mundo do invasor e sua participação na invasão.
+
+## live_raider_membership
+
+Faz o invasor entrar ou sair de uma invasão. Retorna false se ele já estiver no estado solicitado. Uma invasão desconhecida resulta em `not_found`. Uma proteção, outra invasão ou um requisito não atendido resulta em `conflict`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 464 | 1.77 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_raider_membership(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid, uint32_t join);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Um invasor vivo. |
+| `world` | [`handle:world`](README.md#handles) | O mundo ao qual pertencem o invasor e a invasão. |
+| `raid` | `i32` | O ID da invasão da qual o invasor deve participar ou sair. |
+| `join` | `bool` | Com true, entra na invasão ativa mais próxima em um raio de 96 blocos, se ela ainda estiver em andamento. Com false, sai sem mudar os requisitos para recrutamentos futuros. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.

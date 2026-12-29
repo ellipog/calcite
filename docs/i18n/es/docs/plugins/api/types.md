@@ -1860,3 +1860,17 @@ Lo que encontró `data_folder_stat`. 24 bytes, con alineación de 8.
 | `modified` | `i64` | 8 | Cuándo cambió por última vez, en milisegundos desde 1970. |
 | `kind` | `u32` | 16 | Un `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Cero. |
+
+### LiveRaider
+
+Participación de un asaltante en las incursiones de su mundo. 32 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | El identificador del mundo en el que se interpreta el ID de incursión. |
+| `raid` | `i32` | 8 | El ID de la incursión. Comprueba primero `member`, ya que cero también puede ser un ID. |
+| `wave` | `i32` | 12 | La oleada a la que se unió el asaltante, o cero si no participa en una incursión. |
+| `member` | `u32` | 16 | 1 si la incursión aún cuenta a este asaltante entre sus miembros. |
+| `leader` | `u32` | 20 | 1 si dirige esta oleada. Un capitán de patrulla no siempre dirige una oleada. |
+| `active` | `u32` | 24 | 1 si su incursión está activa. |
+| `can_join` | `u32` | 28 | 1 si la criatura admite el reclutamiento. También cuentan la salud, el tiempo de inactividad y la posición. |

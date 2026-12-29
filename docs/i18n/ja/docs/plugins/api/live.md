@@ -2478,3 +2478,42 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 | `to_self` | `bool` | 腕を振るプレイヤー本人にも動作を送る。 |
 
 成功時は 0 を返します。
+
+## live_raider
+
+読み込み済みの襲撃者が参加している襲撃を読み取ります。変更が処理中の場合は `conflict` になることがあります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 463 | 1.77 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | ウィッチ、邪悪な村人、またはラヴェジャー。 |
+
+結果: [`layout:LiveRaider`](types.md#liveraider). 襲撃者のワールドと参加状況。
+
+## live_raider_membership
+
+襲撃に参加するか離脱します。すでに指定の状態なら false を返します。襲撃が見つからなければ `not_found`、保護ルールに阻まれた場合、別の襲撃に参加中の場合、参加条件を満たさない場合は `conflict` になります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 464 | 1.77 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_raider_membership(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid, uint32_t join);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 生存している襲撃者。 |
+| `world` | [`handle:world`](README.md#handles) | 襲撃者と襲撃の両方が属するワールド。 |
+| `raid` | `i32` | 参加先または離脱元の襲撃 ID。 |
+| `join` | `bool` | true なら 96 ブロック以内で最も近い、進行中のアクティブな襲撃に参加します。false なら今後の参加資格を変えずに離脱します。 |
+
+該当する場合は 1、そうでなければ 0 を返します。

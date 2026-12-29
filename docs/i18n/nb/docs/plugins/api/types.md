@@ -1860,3 +1860,17 @@ Det `data_folder_stat` fant. 24 byte, justert til 8 byte.
 | `modified` | `i64` | 8 | Når den sist ble endret, i millisekunder siden 1970. |
 | `kind` | `u32` | 16 | En `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Null. |
+
+### LiveRaider
+
+En angripers deltakelse i raid i sin verden. 32 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | Håndtaket til verdenen der raidets ID gjelder. |
+| `raid` | `i32` | 8 | Raidets ID. Sjekk `member` først, siden null også kan være en ID. |
+| `wave` | `i32` | 12 | Bølgen angriperen ble med i, eller null utenfor et raid. |
+| `member` | `u32` | 16 | 1 hvis raidet fortsatt regner med denne angriperen. |
+| `leader` | `u32` | 20 | 1 hvis angriperen leder denne bølgen. En patruljeleder trenger ikke lede en bølge. |
+| `active` | `u32` | 24 | 1 hvis raidet er aktivt. |
+| `can_join` | `u32` | 28 | 1 hvis skapningen kan rekrutteres. Helse, tid uten aktivitet og posisjon spiller også inn. |

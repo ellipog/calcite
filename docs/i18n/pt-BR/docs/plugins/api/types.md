@@ -1860,3 +1860,17 @@ O que `data_folder_stat` encontrou. 24 bytes, com alinhamento de 8.
 | `modified` | `i64` | 8 | Quando foi alterado pela última vez, em milissegundos desde 1970. |
 | `kind` | `u32` | 16 | Um `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Zero. |
+
+### LiveRaider
+
+Participação de um invasor nas invasões do mundo dele. 32 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | O identificador do mundo no qual o ID da invasão é válido. |
+| `raid` | `i32` | 8 | O ID da invasão. Verifique `member` primeiro, pois zero também pode ser um ID. |
+| `wave` | `i32` | 12 | A onda à qual o invasor se juntou, ou zero fora de uma invasão. |
+| `member` | `u32` | 16 | 1 se a invasão ainda contar com esse invasor. |
+| `leader` | `u32` | 20 | 1 se liderar esta onda. Um líder de patrulha nem sempre lidera uma onda. |
+| `active` | `u32` | 24 | 1 se a invasão estiver ativa. |
+| `can_join` | `u32` | 28 | 1 se a criatura permitir o recrutamento. A vida, o tempo de inatividade e a posição também contam. |

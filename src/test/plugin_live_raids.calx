@@ -1,0 +1,136 @@
+/// Live raider membership through a plugin. One real raid, both guards, a repeated
+/// request, a second would-be leader and what the raider would save on each side.
+module test.plugin_live_raids
+
+import std.env.{variable}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, stopped}
+import test.support.live_probe.{guard, joined, lines, probe, probe_server, says, step}
+import test.support.plugin_fixture.{case_workers, live_fixture, run_child_on}
+import world.guards.{GuardBox}
+import world.pos.{BlockPos}
+import world.world_causes.{CAUSE_PLUGIN, cause_bit}
+
+const ID: str = "probe"
+
+const IMPORTS: str = "AbiError, Entity, LIVE_REMOVE_DISCARD, Location, REGISTRY_ENTITY_TYPE"
+
+const CODE: str = #"
+import std.bytes.{u64_le}
+
+struct Probe {
+    captain: u64 = 0
+}
+
+fn register(_ctx: GlobalCtx) ! AbiError {}
+
+fn pillager(ctx: LiveCtx, world: World, x: f64, allowed: bool) -> Entity ! AbiError {
+    let kind = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "pillager")
+    let at = Location { x: x, y: -59.0, z: 5.5 }
+    let flag = if allowed { 1 } else { 0 }
+    return try ctx.live_entity_spawn(world, kind, at, nbt("\{NoAI:1b,NoGravity:1b,PersistenceRequired:1b,PatrolLeader:1b,CanJoinRaid:{flag}b\}"))
+}
+
+fn denied(ctx: LiveCtx, who: Entity, world: World, raid: i32, join: bool) {
+    match ctx.live_raider_membership(who, world, raid, join) {
+        ok(changed) => say(ctx, "unexpected success {changed}"),
+        err(e) => say(ctx, String(e.name())),
+    }
+}
+
+impl Probe {
+    fn other(self, _ctx: LiveCtx, _target: u32, _input: List<u8>) -> bool ! AbiError {
+        _ = self
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        if n == 0 {
+            say(ctx, "{world.raw}")
+            return
+        }
+        if n == 1 {
+            let me = Entity { raw: (try ctx.live_player(player)).entity }
+            if let err(e) = ctx.live_raider(me) { say(ctx, String(e.name())) }
+            let no = try pillager(ctx, world, 12.5, false)
+            denied(ctx, no, world, 2, true)
+            try ctx.live_entity_remove(no, LIVE_REMOVE_DISCARD)
+            let chief = try pillager(ctx, world, 10.5, true)
+            self.captain = chief.raw
+            let start = try ctx.live_raider(chief)
+            say(ctx, "here {start.world == world.raw} member {start.member} willing {start.can_join}")
+            denied(ctx, chief, World { raw: u64_le(try ctx.live_worlds(), 8) }, 2, true)
+            denied(ctx, chief, world, 73, true)
+            let first = try ctx.live_raider_membership(chief, world, 2, true)
+            let again = try ctx.live_raider_membership(chief, world, 2, true)
+            let now = try ctx.live_raider(chief)
+            let saved = text(try ctx.live_entity_read(chief))
+            say(ctx, "joined {first} again {again} raid {now.raid} member {now.member} active {now.active} wave {now.wave} leader {now.leader} saved {saved.contains("RaidId")}")
+            let rival = try pillager(ctx, world, 14.5, true)
+            denied(ctx, rival, world, 2, true)
+            try ctx.live_entity_remove(rival, LIVE_REMOVE_DISCARD)
+            return
+        }
+        let chief = Entity { raw: self.captain }
+        if n == 2 {
+            denied(ctx, chief, world, 2, false)
+            say(ctx, "still {(try ctx.live_raider(chief)).leader}")
+        } else if n == 3 {
+            denied(ctx, chief, world, 73, false)
+            let left = try ctx.live_raider_membership(chief, world, 2, false)
+            let again = try ctx.live_raider_membership(chief, world, 2, false)
+            let after = try ctx.live_raider(chief)
+            let saved = text(try ctx.live_entity_read(chief))
+            say(ctx, "left {left} again {again} member {after.member} wave {after.wave} leader {after.leader} willing {after.can_join} saved {saved.contains("RaidId")}")
+            try ctx.live_entity_remove(chief, LIVE_REMOVE_DISCARD)
+            if let err(e) = ctx.live_raider(chief) { say(ctx, String(e.name())) }
+            denied(ctx, chief, world, 2, true)
+        }
+    }
+}
+"#
+
+fn protect(rig: mut Rig, world: u64, x: i32, end: i32) {
+    guard(mut rig, world, "wards", GuardBox { min_x: x, min_y: -64, min_z: -2, max_x: end, max_y: 0, max_z: 8, deny: cause_bit(CAUSE_PLUGIN) })
+}
+
+// Claim the bed and let bad omen set the player's raid position, then shorten the
+// raid omen. This world's first raid has ID 2. It has not sent its first wave yet.
+fn village(rig: mut Rig) {
+    rig.console("difficulty easy")
+    rig.console("gamerule raids true")
+    rig.console("setblock 4 -60 1 minecraft:white_bed[facing=north,part=foot]")
+    rig.console("setblock 4 -60 0 minecraft:white_bed[facing=north,part=head]")
+    assert(rig.server.bed_tickets(0, BlockPos { x: 4, y: -60, z: 0 }, true) == 0)
+    rig.tick_n(3)
+    rig.console("effect give Steve minecraft:bad_omen 120 0")
+    rig.tick_n(4)
+    rig.console("effect clear Steve minecraft:raid_omen")
+    rig.console("effect give Steve minecraft:raid_omen 1 0")
+    rig.tick_n(24)
+    assert(rig.server.raid_progress(0, 2) >= 0.0f32, "no raid")
+    _ = lines(mut rig)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_LIVE_RAIDS") {
+        set_workers(case_workers())
+        var rig = probe_server(dir, ID)
+        let steve = joined(mut rig, "Steve")
+        village(mut rig)
+        let world = u64.parse(step(mut rig, steve, 0)[0])!
+        says(mut rig, steve, 1, ["bad_argument", "conflict", "here true member 0 willing 1", "conflict", "not_found", "joined true again false raid 2 member 1 active 1 wave 0 leader 1 saved true", "conflict"])
+        assert(rig.server.raid_progress(0, 2) == 1.0f32, "the raider's health counted once")
+        protect(mut rig, world, 9, 11)
+        says(mut rig, steve, 2, ["conflict", "still 1"])
+        protect(mut rig, world, 0, 5)
+        says(mut rig, steve, 2, ["conflict", "still 1"])
+        protect(mut rig, world, 100, 101)
+        says(mut rig, steve, 3, ["conflict", "left true again false member 0 wave 0 leader 0 willing 1 saved false", "stale_handle", "stale_handle"])
+        stopped(mut rig)
+        return
+    }
+    let built = live_fixture("raids", ID, probe(IMPORTS, CODE), "\"live\"") else return
+    for workers in [1usize, 4usize] { run_child_on("plugin_live_raids", "CALCITE_LIVE_RAIDS", built, workers, workers == 1) }
+    println("ok")
+}

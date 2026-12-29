@@ -2478,3 +2478,42 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 | `to_self` | `bool` | Die Animation auch an den Spieler senden, der den Arm bewegt. |
 
 Gibt bei Erfolg 0 zurück.
+
+## live_raider
+
+Liest den aktuellen Überfall eines geladenen Angreifers. Eine ausstehende Änderung kann `conflict` ergeben.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 463 | 1.77 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Eine Hexe, ein Illager oder ein Verwüster. |
+
+Ergebnis: [`layout:LiveRaider`](types.md#liveraider). Welt und Zugehörigkeit des Angreifers.
+
+## live_raider_membership
+
+Lässt den Angreifer einem Überfall beitreten oder ihn verlassen. Gibt false zurück, wenn der gewünschte Zustand bereits besteht. Ein unbekannter Überfall ergibt `not_found`. Eine Schutzregel, ein anderer Überfall oder eine fehlende Voraussetzung ergibt `conflict`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 464 | 1.77 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_raider_membership(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid, uint32_t join);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein lebender Angreifer. |
+| `world` | [`handle:world`](README.md#handles) | Die gemeinsame Welt von Angreifer und Überfall. |
+| `raid` | `i32` | ID des Überfalls zum Beitreten oder des aktuellen Überfalls zum Verlassen. |
+| `join` | `bool` | Mit true tritt der Angreifer dem nächsten aktiven Überfall im Umkreis von 96 Blöcken bei, solange er läuft. Mit false verlässt er ihn und kann später erneut rekrutiert werden. |
+
+Gibt 1 für ja und 0 für nein zurück.

@@ -1860,3 +1860,17 @@ Ergebnis von `data_folder_stat`. 24 Byte, ausgerichtet auf 8.
 | `modified` | `i64` | 8 | Zeitpunkt der letzten Änderung in Millisekunden seit 1970. |
 | `kind` | `u32` | 16 | Ein Wert vom Typ `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Null. |
+
+### LiveRaider
+
+Zugehörigkeit eines Angreifers zu einem Überfall in seiner Welt. 32 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | Handle der Welt, in der die Überfall-ID gilt. |
+| `raid` | `i32` | 8 | ID des Überfalls. Erst `member` prüfen, da auch null eine gültige ID ist. |
+| `wave` | `i32` | 12 | Die Welle, der sich der Angreifer angeschlossen hat, sonst null. |
+| `member` | `u32` | 16 | 1, wenn der Überfall diesen Angreifer noch mitzählt. |
+| `leader` | `u32` | 20 | 1, wenn er diese Welle anführt. Ein Patrouillenführer muss keine Welle anführen. |
+| `active` | `u32` | 24 | 1, wenn sein Überfall aktiv ist. |
+| `can_join` | `u32` | 28 | 1, wenn die Kreatur rekrutiert werden darf. Gesundheit, Leerlaufzeit und Position spielen ebenfalls eine Rolle. |

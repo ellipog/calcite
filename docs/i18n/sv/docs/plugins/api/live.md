@@ -2478,3 +2478,42 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 | `to_self` | `bool` | Skicka även rörelsen till spelaren som svingar armen. |
 
 Returnerar 0 vid framgång.
+
+## live_raider
+
+Läser vilken räd en inläst angripare deltar i. En väntande ändring kan ge `conflict`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 463 | 1.77 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En häxa, en illager eller en ödeläggare. |
+
+Resultat: [`layout:LiveRaider`](types.md#liveraider). Angriparens värld och deltagande i räden.
+
+## live_raider_membership
+
+Låter angriparen gå med i eller lämna en räd. Ger false om det önskade läget redan gäller. En okänd räd ger `not_found`. En skyddsregel, en annan räd eller ett ouppfyllt villkor ger `conflict`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 464 | 1.77 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_raider_membership(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid, uint32_t join);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levande angripare. |
+| `world` | [`handle:world`](README.md#handles) | Den värld där både angriparen och räden finns. |
+| `raid` | `i32` | Id för räden som angriparen ska gå med i eller lämna. |
+| `join` | `bool` | Med true går angriparen med i den närmaste aktiva räden inom 96 block så länge den pågår. Med false lämnar den räden utan att möjligheten till senare rekrytering ändras. |
+
+Returnerar 1 för ja och 0 för nej.

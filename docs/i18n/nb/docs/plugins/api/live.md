@@ -2478,3 +2478,42 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 | `to_self` | `bool` | Send også bevegelsen til spilleren som svinger armen. |
 
 Returnerer 0 når kallet lykkes.
+
+## live_raider
+
+Leser hvilket raid en innlastet angriper deltar i. En ventende endring kan gi `conflict`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 463 | 1.77 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En heks, en illager eller en herjer. |
+
+Resultat: [`layout:LiveRaider`](types.md#liveraider). Angriperens verden og deltakelse i raidet.
+
+## live_raider_membership
+
+Lar angriperen bli med i eller forlate et raid. Gir false hvis ønsket tilstand allerede gjelder. Et ukjent raid gir `not_found`. En beskyttelsesregel, et annet raid eller et krav som ikke er oppfylt, gir `conflict`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 464 | 1.77 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_raider_membership(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid, uint32_t join);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levende angriper. |
+| `world` | [`handle:world`](README.md#handles) | Verdenen som både angriperen og raidet tilhører. |
+| `raid` | `i32` | ID-en til raidet angriperen skal bli med i eller forlate. |
+| `join` | `bool` | Med true blir angriperen med i det nærmeste aktive raidet innenfor 96 blokker mens det pågår. Med false forlater den raidet uten å endre muligheten for senere rekruttering. |
+
+Returnerer 1 for ja og 0 for nei.

@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 76u
-#define CALCITE_V1_ABI_VERSION 0x1004cu
-#define CALCITE_V1_FN_COUNT 463u
+#define CALCITE_V1_ABI_MINOR 77u
+#define CALCITE_V1_ABI_VERSION 0x1004du
+#define CALCITE_V1_FN_COUNT 465u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1980,6 +1980,25 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderStat, modified) == 8, "Calc
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderStat, kind) == 16, "CalciteV1DataFolderStat.kind is at 16");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderStat, reserved) == 20, "CalciteV1DataFolderStat.reserved is at 20");
 
+/* A raider's membership in its world's raids. */
+typedef struct CalciteV1LiveRaider {
+    uint64_t world;
+    int32_t raid;
+    int32_t wave;
+    uint32_t member;
+    uint32_t leader;
+    uint32_t active;
+    uint32_t can_join;
+} CalciteV1LiveRaider;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1LiveRaider) == 32, "CalciteV1LiveRaider is 32 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRaider, world) == 0, "CalciteV1LiveRaider.world is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRaider, raid) == 8, "CalciteV1LiveRaider.raid is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRaider, wave) == 12, "CalciteV1LiveRaider.wave is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRaider, member) == 16, "CalciteV1LiveRaider.member is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRaider, leader) == 20, "CalciteV1LiveRaider.leader is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRaider, active) == 24, "CalciteV1LiveRaider.active is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRaider, can_join) == 28, "CalciteV1LiveRaider.can_join is at 28");
+
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,
  * `struct_size` and non-NULL slots before calling through the table, as the SDK's shim does.
@@ -2454,6 +2473,8 @@ typedef struct CalciteHostV1 {
     int32_t (*player_resend_post_effects)(void* host, uint64_t ctx, uint64_t player);
     int32_t (*entity_swing)(void* host, uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
     int32_t (*live_entity_swing_animation)(void* host, uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+    int32_t (*live_raider)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_raider_membership)(void* host, uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid, uint32_t join);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4736,6 +4757,12 @@ CALCITE_V1_IMPORT("entity_swing") int32_t calcite_v1_entity_swing(uint64_t ctx, 
  * and base duration you choose. (ID 462)
  */
 CALCITE_V1_IMPORT("live_entity_swing_animation") int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t kind, int32_t duration, uint32_t to_self);
+/* Reads the current raid of a loaded raider. A pending change can give `conflict`. (ID 463) */
+CALCITE_V1_IMPORT("live_raider") int32_t calcite_v1_live_raider(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+/* Joins or leaves a raid. Returns false if already in the requested state. An unknown raid gives
+ * `not_found`. A guard, a different raid or an ineligible raider gives `conflict`. (ID 464)
+ */
+CALCITE_V1_IMPORT("live_raider_membership") int32_t calcite_v1_live_raider_membership(uint64_t ctx, uint64_t entity, uint64_t world, int32_t raid, uint32_t join);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
