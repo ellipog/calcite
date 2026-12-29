@@ -50,6 +50,8 @@ struct GridDecreaseCtx {
     bytes_ptrs: usize
     next_at: usize
     next_slots: usize
+    section_at: usize
+    lowest_section: i32
     marks: usize
     de_p: usize
     emit_p: usize
@@ -86,6 +88,8 @@ unsafe fn light_decrease_grid(g: mut GridDecreaseCtx, comptime_sky: bool, compti
         let bytes_ptrs = g.bytes_ptrs.to_ptr<usize>()
         let next_at = g.next_at.to_ptr<u32>()
         let next_slots = g.next_slots.to_ptr<u32>()
+        let section_at = g.section_at.to_ptr<i64>()
+        let lowest_section = g.lowest_section
         let marks = g.marks.to_ptr<u32>()
         let de_p = g.de_p.to_ptr<u8>()
         let emit_p = g.emit_p.to_ptr<u8>()
@@ -327,7 +331,7 @@ unsafe fn light_decrease_grid(g: mut GridDecreaseCtx, comptime_sky: bool, compti
                     bail_slot = slot
                     break
                 }
-                if comptime_sky and y == 0 and (edges & 60) != 0 and next_slots.read_at(slot * 6usize) == 0xFFFFFFFFu32 {
+                if comptime_sky and y == 0 and (edges & 60) != 0 and next_slots.read_at(slot * 6usize) == 0xFFFFFFFFu32 and i32.wrap((section_at.read_at(slot) << 44) >> 44) > lowest_section {
                     bail_reason = BAIL_SLOW
                     bail_slot = slot
                     break
@@ -589,6 +593,8 @@ struct DialSlotCtx {
     bytes_ptrs: usize
     next_at: usize
     next_slots: usize
+    section_at: usize
+    lowest_section: i32
     marks: usize
     de_p: usize
     face_p: usize
@@ -639,6 +645,8 @@ unsafe fn light_spread_dial_slot(g: mut DialSlotCtx, comptime_noting: bool, comp
         let bytes_ptrs = g.bytes_ptrs.to_ptr<usize>()
         let next_at = g.next_at.to_ptr<u32>()
         let next_slots = g.next_slots.to_ptr<u32>()
+        let section_at = g.section_at.to_ptr<i64>()
+        let lowest_section = g.lowest_section
         let marks = g.marks.to_ptr<u32>()
         let de_p = g.de_p.to_ptr<u8>()
         let face_p = g.face_p.to_ptr<u8>()
@@ -882,7 +890,7 @@ unsafe fn light_spread_dial_slot(g: mut DialSlotCtx, comptime_noting: bool, comp
                 bail_slot = slot
                 break
             }
-            if sky and y == 0 and (edges & 60) != 0 and next_slots.read_at(s6) == 0xFFFFFFFFu32 {
+            if sky and y == 0 and (edges & 60) != 0 and next_slots.read_at(s6) == 0xFFFFFFFFu32 and i32.wrap((section_at.read_at(slot) << 44) >> 44) > lowest_section {
                 bail_reason = BAIL_SLOW
                 bail_slot = slot
                 break
@@ -1072,6 +1080,8 @@ struct GridSpreadCtx {
     n_bytes: usize
     next_at: usize
     next_slots: usize
+    section_at: usize
+    lowest_section: i32
     marks: usize
     de_p: usize
     face_p: usize
@@ -1114,6 +1124,8 @@ unsafe fn light_spread_grid(g: mut GridSpreadCtx, comptime_dial: bool, comptime_
         let bytes_ptrs = g.bytes_ptrs.to_ptr<usize>()
         let next_at = g.next_at.to_ptr<u32>()
         let next_slots = g.next_slots.to_ptr<u32>()
+        let section_at = g.section_at.to_ptr<i64>()
+        let lowest_section = g.lowest_section
         let marks = g.marks.to_ptr<u32>()
         let de_p = g.de_p.to_ptr<u8>()
         let face_p = g.face_p.to_ptr<u8>()
@@ -1408,7 +1420,7 @@ unsafe fn light_spread_grid(g: mut GridSpreadCtx, comptime_dial: bool, comptime_
                 bail_slot = slot
                 break
             }
-            if sky and y == 0 and (edges & 60) != 0 and next_slots.read_at(slot * 6usize) == 0xFFFFFFFFu32 {
+            if sky and y == 0 and (edges & 60) != 0 and next_slots.read_at(slot * 6usize) == 0xFFFFFFFFu32 and i32.wrap((section_at.read_at(slot) << 44) >> 44) > lowest_section {
                 bail_reason = BAIL_SLOW
                 bail_slot = slot
                 break
@@ -3412,6 +3424,8 @@ struct Storage {
     cache_slot: List<u32> = List<u32>()
     // The section kept in each slot, while it's kept (D244).
     section_at: List<i64> = List<i64>()
+    // Slots whose layer was overwritten, reused, or freed since `Engine` last invalidated grids.
+    slot_inval: List<u32> = List<u32>()
 }
 
 // Max `Owned` slots kept uncompacted in `Storage.hot_ring` (1024 * 2 KiB = 2 MiB).
@@ -3717,6 +3731,7 @@ impl Storage {
             let s = usize(slot)
             self.layers[s] = layer
             self.layer_ptrs[s] = self.layers[s].owned_ptr_addr()
+            self.slot_inval.push(slot)
             return s
         }
         self.forget_slot(section)
@@ -3727,6 +3742,7 @@ impl Storage {
             self.touched[s] = 0
             self.section_at[s] = section
             self.slots.insert(section, slot)
+            self.slot_inval.push(slot)
             if self.noting {
                 self.marks[s] = 0
             }
@@ -3756,6 +3772,7 @@ impl Storage {
         let layer = self.layers.swap_remove(s)
         self.layer_ptrs[s] = 0usize
         self.free.push(slot)
+        self.slot_inval.push(slot)
         return some(layer)
     }
 
@@ -4734,6 +4751,12 @@ impl BytesCache {
     }
 }
 
+// Max persistent 4 KiB grids kept across `run()` calls per engine (1024 * 4 KiB = 4 MiB).
+const GRID_KEEP_CAP: usize = 1024
+// Sentinels in `Engine.grid_buf_idx` for shared static read-only uniform 4 KiB grids.
+const GRID_RO_OPAQUE0: u32 = 4294967294
+const GRID_RO_SKY15: u32 = 4294967293
+
 struct Engine {
     sky: bool
     storage: Storage
@@ -4765,15 +4788,20 @@ struct Engine {
     // `find_next_slots` finds them (D248).
     next_at: List<u32> = List<u32>()
     next_slots: List<u32> = List<u32>()
-    // Active 4 KiB `(tag | level)` grids used during `decreases` and `spread()`, packed back to 2 KiB nibbles on exit.
+    // Persistent 4 KiB `(tag | level)` grids shared across `decreases`, `spread()`, and consecutive runs.
     grid_bufs: List<List<u8>> = List<List<u8>>()
+    grid_free: List<u32> = List<u32>()
+    grid_buf_idx: List<u32> = List<u32>()
+    grid_active_pos: List<u32> = List<u32>()
     grid_ptrs: List<usize> = List<usize>()
     grid_dirty_at: List<u32> = List<u32>()
     grid_has_emit: List<u8> = List<u8>()
     grid_slot_lit: List<u8> = List<u8>()
     grid_active: List<u32> = List<u32>()
     grid_dirty: List<u32> = List<u32>()
-    grid_next: usize = 0
+    ro_opaque0: List<u8> = List<u8>()
+    ro_sky15: List<u8> = List<u8>()
+    lit_dirty: bool = false
 }
 
 // An entry of the queue light spreads from: the slot of the block's section, the block's index
@@ -4955,6 +4983,8 @@ impl Engine {
         while self.grid_ptrs.len() < n_lay {
             self.grid_ptrs.push(0usize)
             self.grid_dirty_at.push(0u32)
+            self.grid_buf_idx.push(NO_SLOT)
+            self.grid_active_pos.push(NO_SLOT)
             self.grid_has_emit.push(0u8)
             self.grid_slot_lit.push(0u8)
         }
@@ -4966,21 +4996,132 @@ impl Engine {
         return n_lay
     }
 
-    // Materializes the 4 KiB `(tag | level)` grid for `slot` during `decreases` / `spread()`.
+    fn alloc_grid_buf(mut self) -> usize {
+        if let bi = self.grid_free.pop() {
+            return usize(bi)
+        }
+        let idx = self.grid_bufs.len()
+        var b = List<u8>()
+        b.reserve(4096usize)
+        unsafe { b.set_len(4096usize) }
+        self.grid_bufs.push(b)
+        return idx
+    }
+
+    fn invalidate_grid(mut self, slot: usize) {
+        if slot >= self.grid_ptrs.len() or self.grid_ptrs[slot] == 0usize {
+            return
+        }
+        self.grid_ptrs[slot] = 0usize
+        self.grid_dirty_at[slot] = 0u32
+        let bi = self.grid_buf_idx[slot]
+        self.grid_buf_idx[slot] = NO_SLOT
+        if bi < GRID_RO_SKY15 {
+            self.grid_free.push(bi)
+        }
+        let pos = usize(self.grid_active_pos[slot])
+        self.grid_active_pos[slot] = NO_SLOT
+        let last_idx = self.grid_active.len() - 1usize
+        if pos < last_idx {
+            let last_slot = self.grid_active[last_idx]
+            self.grid_active[pos] = last_slot
+            self.grid_active_pos[usize(last_slot)] = u32.wrap(pos)
+        }
+        _ = self.grid_active.pop()
+    }
+
+    @inline
+    fn drain_slot_inval(mut self) {
+        if self.storage.slot_inval.is_empty() {
+            return
+        }
+        while let s = self.storage.slot_inval.pop() {
+            self.invalidate_grid(usize(s))
+        }
+    }
+
+    fn invalidate_section_grid(mut self, section: i64) {
+        self.drain_slot_inval()
+        if self.grid_active.is_empty() {
+            return
+        }
+        if let found = self.storage.find_slot(section) {
+            self.invalidate_grid(usize(found))
+        }
+    }
+
+    fn patch_grid_byte(mut self, states: LightStates, section: i64, index: i32, byte: u8) {
+        self.drain_slot_inval()
+        if self.grid_active.is_empty() {
+            return
+        }
+        let found = self.storage.find_slot(section) else return
+        let slot = usize(found)
+        if slot >= self.grid_ptrs.len() or self.grid_ptrs[slot] == 0usize {
+            return
+        }
+        if self.grid_buf_idx[slot] >= GRID_RO_SKY15 {
+            self.invalidate_grid(slot)
+            return
+        }
+        let tag = states.data.value.byte_tag[usize(byte)]
+        unsafe {
+            let gp = self.grid_ptrs[slot].to_ptr<u8>()
+            let iu = usize.wrap(index)
+            gp.write_at(iu, (gp.read_at(iu) & 15u8) | tag)
+        }
+        if not self.sky and states.data.value.byte_emit[usize(byte)] != 0u8 {
+            self.grid_has_emit[slot] = 1u8
+            self.grid_slot_lit[slot] = if self.storage.light_on(section) { 1u8 } else { 0u8 }
+        }
+    }
+
+    @inline
+    fn set_in_sync(mut self, slot: usize, section: i64, index: i32, level: i32) {
+        self.storage.set_in(slot, section, index, level)
+        if slot < self.grid_ptrs.len() and self.grid_ptrs[slot] != 0usize {
+            if self.grid_buf_idx[slot] >= GRID_RO_SKY15 {
+                self.invalidate_grid(slot)
+            } else {
+                unsafe {
+                    let gp = self.grid_ptrs[slot].to_ptr<u8>()
+                    let iu = usize.wrap(index)
+                    gp.write_at(iu, (gp.read_at(iu) & 0xF0u8) | u8.wrap(level))
+                }
+            }
+        }
+    }
+
+    fn touch_grid_slot(mut self, bs: usize) {
+        if self.storage.touched[bs] != self.storage.run_count {
+            let bsec = self.storage.section_at[bs]
+            self.storage.touch(bsec)
+            self.storage.touched[bs] = self.storage.run_count
+        }
+        if self.grid_buf_idx[bs] >= GRID_RO_SKY15 {
+            let fill_byte = if self.grid_buf_idx[bs] == GRID_RO_OPAQUE0 { 0x80 } else { 0x0F }
+            let buf_idx = self.alloc_grid_buf()
+            unsafe {
+                let gp = self.grid_bufs[buf_idx].as_mut_ptr()
+                _ = memset(gp, fill_byte, 4096usize)
+                self.grid_ptrs.as_mut_ptr().add(bs).write(gp.addr())
+            }
+            self.grid_buf_idx[bs] = u32.wrap(buf_idx)
+        }
+        if self.grid_dirty_at[bs] != self.reads {
+            self.grid_dirty_at[bs] = self.reads
+            self.grid_dirty.push(u32.wrap(bs))
+        }
+    }
+
+    // Materializes the 4 KiB `(tag | level)` grid for `slot` using static RO uniform pages,
+    // 64-bit SWAR nibble unpacking, and AVX2 `u8x32` tag classification.
     fn ensure_grid<C: LightChunks>(mut self, states: LightStates, chunks: C, cache: mut BytesCache, slot: usize) {
         if slot < self.grid_ptrs.len() and self.grid_ptrs[slot] != 0usize {
             return
         }
         if slot >= self.bytes_at.len() or self.bytes_at[slot] != cache.epoch {
             self.read_bytes(states, chunks, mut cache, slot)
-        }
-        let buf_idx = self.grid_next
-        self.grid_next += 1
-        if buf_idx >= self.grid_bufs.len() {
-            var b = List<u8>()
-            b.reserve(4096)
-            unsafe { b.set_len(4096) }
-            self.grid_bufs.push(b)
         }
         var lp_addr = self.storage.layer_ptrs[slot]
         var fill = -1
@@ -4995,6 +5136,44 @@ impl Engine {
         let of = self.bytes_of[slot]
         let track_emit = not self.sky
         var emit_acc = 0u8
+        if of >= ONE_BYTE and lp_addr == 0usize {
+            let b_one = usize(of - ONE_BYTE)
+            let tag = states.data.value.byte_tag[b_one]
+            if track_emit {
+                emit_acc = states.data.value.byte_emit[b_one]
+            }
+            if tag == 0x80u8 and fill == 0 {
+                if self.ro_opaque0.is_empty() {
+                    self.ro_opaque0 = [0x80u8; 4096]
+                }
+                self.grid_buf_idx[slot] = GRID_RO_OPAQUE0
+                unsafe { self.grid_ptrs.as_mut_ptr().add(slot).write(self.ro_opaque0.as_ptr().addr()) }
+                if track_emit {
+                    let has_em = if emit_acc != 0u8 { 1u8 } else { 0u8 }
+                    self.grid_has_emit[slot] = has_em
+                    self.grid_slot_lit[slot] = if has_em != 0u8 and self.storage.light_on(self.storage.section_at[slot]) { 1u8 } else { 0u8 }
+                }
+                self.grid_active_pos[slot] = u32.wrap(self.grid_active.len())
+                self.grid_active.push(u32.wrap(slot))
+                return
+            }
+            if tag == 0x00u8 and fill == 15 {
+                if self.ro_sky15.is_empty() {
+                    self.ro_sky15 = [0x0Fu8; 4096]
+                }
+                self.grid_buf_idx[slot] = GRID_RO_SKY15
+                unsafe { self.grid_ptrs.as_mut_ptr().add(slot).write(self.ro_sky15.as_ptr().addr()) }
+                if track_emit {
+                    let has_em = if emit_acc != 0u8 { 1u8 } else { 0u8 }
+                    self.grid_has_emit[slot] = has_em
+                    self.grid_slot_lit[slot] = if has_em != 0u8 and self.storage.light_on(self.storage.section_at[slot]) { 1u8 } else { 0u8 }
+                }
+                self.grid_active_pos[slot] = u32.wrap(self.grid_active.len())
+                self.grid_active.push(u32.wrap(slot))
+                return
+            }
+        }
+        let buf_idx = self.alloc_grid_buf()
         unsafe {
             let gp = self.grid_bufs[buf_idx].as_mut_ptr()
             let tag_p = states.data.value.byte_tag.as_ptr()
@@ -5008,75 +5187,80 @@ impl Engine {
                 if lp_addr == 0usize {
                     _ = memset(gp, i32(tag | u8.wrap(fill)), 4096usize)
                 } else {
-                    let lp = lp_addr.to_ptr<u8>()
-                    for i in 0..2048usize {
-                        let nib = u32(lp.read_at(i))
-                        let j = i << 1
-                        gp.write_at(j, tag | u8.wrap(nib & 15u32))
-                        gp.write_at(j | 1usize, tag | u8.wrap(nib >> 4))
+                    let lp32 = lp_addr.to_ptr<u32>()
+                    let gp64 = gp.cast<u64>()
+                    let tag64 = u64(tag) * 0x0101010101010101u64
+                    for i in 0..512usize {
+                        var x = u64(lp32.read_at(i))
+                        x = (x | (x << 16)) & 0x0000FFFF0000FFFFu64
+                        x = (x | (x << 8)) & 0x00FF00FF00FF00FFu64
+                        x = (x | (x << 4)) & 0x0F0F0F0F0F0F0F0Fu64
+                        gp64.write_at(i, tag64 | x)
                     }
                 }
             } else {
                 let bp = cache.bytes_ptrs.as_ptr().add(usize(of)).read().to_ptr<u8>()
+                let v16 = u8x32.splat(16u8)
+                let v80 = u8x32.splat(0x80u8)
+                let v10 = u8x32.splat(0x10u8)
+                let z32 = i8x32.zero()
                 if lp_addr == 0usize {
-                    let lv = u8.wrap(fill)
-                    if track_emit {
-                        for i in 0..4096usize {
-                            let b = bp.read_at(i)
-                            emit_acc |= emit_p.read_at(usize(b))
-                            let t = if b >= 128u8 { 0x80u8 } else if b >= 16u8 { 0x10u8 } else { 0x00u8 }
-                            gp.write_at(i, t | lv)
-                        }
-                    } else {
-                        for i in 0..4096usize {
-                            let b = bp.read_at(i)
-                            let t = if b >= 128u8 { 0x80u8 } else if b >= 16u8 { 0x10u8 } else { 0x00u8 }
-                            gp.write_at(i, t | lv)
-                        }
+                    let vlv = u8x32.splat(u8.wrap(fill))
+                    for i in 0..128usize {
+                        let off = i << 5
+                        let b = u8x32.load(bp.add(off))
+                        let m128 = b.bitcast<i8x32>().lt(z32).bitcast<u8x32>()
+                        let m16 = b.lt(v16).bitcast<u8x32>()
+                        let tag = (m128 & v80) | (~(m128 | m16) & v10)
+                        (tag | vlv).store(gp.add(off))
                     }
                 } else {
-                    let lp = lp_addr.to_ptr<u8>()
-                    if track_emit {
-                        for i in 0..2048usize {
-                            let nib = u32(lp.read_at(i))
-                            let j = i << 1
-                            let b0 = bp.read_at(j)
-                            let b1 = bp.read_at(j | 1usize)
-                            emit_acc |= emit_p.read_at(usize(b0)) | emit_p.read_at(usize(b1))
-                            let t0 = if b0 >= 128u8 { 0x80u8 } else if b0 >= 16u8 { 0x10u8 } else { 0x00u8 }
-                            let t1 = if b1 >= 128u8 { 0x80u8 } else if b1 >= 16u8 { 0x10u8 } else { 0x00u8 }
-                            gp.write_at(j, t0 | u8.wrap(nib & 15u32))
-                            gp.write_at(j | 1usize, t1 | u8.wrap(nib >> 4))
+                    let lp32 = lp_addr.to_ptr<u32>()
+                    var nib_arr: [u64; 4] = [0u64; 4]
+                    let np = nib_arr.as_mut_ptr()
+                    let np8 = np.cast<u8>()
+                    for i in 0..128usize {
+                        let off = i << 5
+                        let wbase = i << 2
+                        let b = u8x32.load(bp.add(off))
+                        let m128 = b.bitcast<i8x32>().lt(z32).bitcast<u8x32>()
+                        let m16 = b.lt(v16).bitcast<u8x32>()
+                        let tag = (m128 & v80) | (~(m128 | m16) & v10)
+                        for k in 0..4usize {
+                            var x = u64(lp32.read_at(wbase + k))
+                            x = (x | (x << 16)) & 0x0000FFFF0000FFFFu64
+                            x = (x | (x << 8)) & 0x00FF00FF00FF00FFu64
+                            x = (x | (x << 4)) & 0x0F0F0F0F0F0F0F0Fu64
+                            np.write_at(k, x)
                         }
-                    } else {
-                        for i in 0..2048usize {
-                            let nib = u32(lp.read_at(i))
-                            let j = i << 1
-                            let b0 = bp.read_at(j)
-                            let b1 = bp.read_at(j | 1usize)
-                            let t0 = if b0 >= 128u8 { 0x80u8 } else if b0 >= 16u8 { 0x10u8 } else { 0x00u8 }
-                            let t1 = if b1 >= 128u8 { 0x80u8 } else if b1 >= 16u8 { 0x10u8 } else { 0x00u8 }
-                            gp.write_at(j, t0 | u8.wrap(nib & 15u32))
-                            gp.write_at(j | 1usize, t1 | u8.wrap(nib >> 4))
+                        let lv = u8x32.load(np8)
+                        (tag | lv).store(gp.add(off))
+                    }
+                }
+                if track_emit {
+                    for i in 0..4096usize {
+                        if emit_p.read_at(usize(bp.read_at(i))) != 0u8 {
+                            emit_acc = 1u8
+                            break
                         }
                     }
                 }
             }
             self.grid_ptrs.as_mut_ptr().add(slot).write(gp.addr())
         }
+        self.grid_buf_idx[slot] = u32.wrap(buf_idx)
         if track_emit {
             let has_em = if emit_acc != 0u8 { 1u8 } else { 0u8 }
             self.grid_has_emit[slot] = has_em
             self.grid_slot_lit[slot] = if has_em != 0u8 and self.storage.light_on(self.storage.section_at[slot]) { 1u8 } else { 0u8 }
         }
+        self.grid_active_pos[slot] = u32.wrap(self.grid_active.len())
         self.grid_active.push(u32.wrap(slot))
     }
 
-    // Packs all dirty 4 KiB grids back into their 2 KiB nibble layers and resets the per-run grid table.
-    fn flush_grids(mut self) {
-        if self.grid_active.is_empty() {
-            return
-        }
+    // Packs all dirty 4 KiB grids back into their 2 KiB nibble layers via 64-bit SWAR while
+    // keeping clean grids resident across consecutive `run()` calls (trimming past `GRID_KEEP_CAP`).
+    fn flush_dirty_grids(mut self) {
         let n_dirty = self.grid_dirty.len()
         for k in 0..n_dirty {
             let s = usize(self.grid_dirty[k])
@@ -5084,39 +5268,90 @@ impl Engine {
             self.storage.layer_ensure_owned(s)
             self.storage.defer_compact(s)
             unsafe {
-                let gp = self.grid_ptrs.as_ptr().add(s).read().to_ptr<u8>()
-                let lp = self.storage.layer_ptrs.as_ptr().add(s).read().to_ptr<u8>()
-                for i in 0..2048usize {
-                    let j = i << 1
-                    let g0 = u32(gp.read_at(j)) & 15u32
-                    let g1 = u32(gp.read_at(j | 1usize)) & 15u32
-                    lp.write_at(i, u8.wrap(g0 | (g1 << 4)))
+                let gp64 = self.grid_ptrs.as_ptr().add(s).read().to_ptr<u64>()
+                let lp32 = self.storage.layer_ptrs.as_ptr().add(s).read().to_ptr<u32>()
+                for i in 0..512usize {
+                    let v = gp64.read_at(i) & 0x0F0F0F0F0F0F0F0Fu64
+                    let p = (v | (v >> 4)) & 0x00FF00FF00FF00FFu64
+                    let x = (p | (p >> 8)) & 0x0000FFFF0000FFFFu64
+                    lp32.write_at(i, u32.wrap(x | (x >> 16)))
                 }
             }
         }
-        unsafe {
-            let ptrs = self.grid_ptrs.as_mut_ptr()
-            let ap = self.grid_active.as_ptr()
-            let na = self.grid_active.len()
-            for k in 0..na {
-                ptrs.add(usize(ap.read_at(k))).write(0usize)
+        self.grid_dirty.clear()
+        if self.grid_active.len() > GRID_KEEP_CAP {
+            self.flush_and_drop_grids()
+            if self.grid_bufs.len() > GRID_KEEP_CAP {
+                self.grid_bufs.truncate(GRID_KEEP_CAP)
+                self.grid_free.clear()
+                var i = GRID_KEEP_CAP
+                while i > 0usize {
+                    i -= 1usize
+                    self.grid_free.push(u32.wrap(i))
+                }
+            }
+        }
+    }
+
+    // Packs dirty grids and drops all resident grid pointers (used before rare slow fallback paths).
+    fn flush_and_drop_grids(mut self) {
+        let n_dirty = self.grid_dirty.len()
+        for k in 0..n_dirty {
+            let s = usize(self.grid_dirty[k])
+            self.grid_dirty_at[s] = 0u32
+            self.storage.layer_ensure_owned(s)
+            self.storage.defer_compact(s)
+            unsafe {
+                let gp64 = self.grid_ptrs.as_ptr().add(s).read().to_ptr<u64>()
+                let lp32 = self.storage.layer_ptrs.as_ptr().add(s).read().to_ptr<u32>()
+                for i in 0..512usize {
+                    let v = gp64.read_at(i) & 0x0F0F0F0F0F0F0F0Fu64
+                    let p = (v | (v >> 4)) & 0x00FF00FF00FF00FFu64
+                    let x = (p | (p >> 8)) & 0x0000FFFF0000FFFFu64
+                    lp32.write_at(i, u32.wrap(x | (x >> 16)))
+                }
             }
         }
         self.grid_dirty.clear()
+        let na = self.grid_active.len()
+        if na == 0usize {
+            return
+        }
+        unsafe {
+            let ptrs = self.grid_ptrs.as_mut_ptr()
+            let bis = self.grid_buf_idx.as_mut_ptr()
+            let apos = self.grid_active_pos.as_mut_ptr()
+            let ap = self.grid_active.as_ptr()
+            for k in 0..na {
+                let s = usize(ap.read_at(k))
+                ptrs.write_at(s, 0usize)
+                let bi = bis.read_at(s)
+                bis.write_at(s, NO_SLOT)
+                apos.write_at(s, NO_SLOT)
+                if bi < GRID_RO_SKY15 {
+                    self.grid_free.push(bi)
+                }
+            }
+        }
         self.grid_active.clear()
-        self.grid_next = 0
     }
 
     // Releases per-engine queues and high-water freelist tables when chunks unload (CAL-593).
     fn let_go_of_bytes(mut self) {
         self.grid_bufs = List<List<u8>>()
+        self.grid_free = List<u32>()
+        self.grid_buf_idx = List<u32>()
+        self.grid_active_pos = List<u32>()
         self.grid_ptrs = List<usize>()
         self.grid_dirty_at = List<u32>()
         self.grid_has_emit = List<u8>()
         self.grid_slot_lit = List<u8>()
         self.grid_active = List<u32>()
         self.grid_dirty = List<u32>()
-        self.grid_next = 0
+        self.ro_opaque0 = List<u8>()
+        self.ro_sky15 = List<u8>()
+        self.lit_dirty = false
+        self.storage.slot_inval = List<u32>()
         self.dial_sets = List<DialSlotSet>()
         self.dial_cross_slots = List<u32>()
         self.dial_cross_entries = List<u32>()
@@ -5267,7 +5502,11 @@ impl Engine {
     fn set_light_enabled<C: LightChunks>(mut self, chunks: C, chunk_x: i32, chunk_z: i32, on: bool) -> bool {
         let column = column_node(chunk_x, chunk_z)
         self.storage.set_lit(column, on)
-        if not self.sky or not on {
+        if not self.sky {
+            self.lit_dirty = true
+            return false
+        }
+        if not on {
             return false
         }
         // As vanilla, `i32.MIN - 1` wraps, so a chunk open to the void all over fills nothing.
@@ -5283,6 +5522,7 @@ impl Engine {
                 if self.storage.layers[s].is_empty() {
                     self.storage.touch(section)
                     self.storage.layer_fill(s, 15)
+                    self.invalidate_grid(s)
                     filled = true
                 }
             }
@@ -5427,6 +5667,7 @@ impl Engine {
         let column = column_node(chunk_x, chunk_z)
         self.storage.set_lit(column, true)
         if not self.sky {
+            self.lit_dirty = true
             let sources = chunks.light_sources_in(chunk_x, chunk_z)
             for node in sources {
                 let state = state_at(chunks, node)
@@ -5473,6 +5714,7 @@ impl Engine {
                 var sources_below = false
                 // 15 down to each column's lowest source: whole levels of the section while every
                 // column's is lower, then Y-outer sequential writes.
+                self.invalidate_grid(s)
                 if deepest <= min_y {
                     self.storage.layer_fill(s, 15)
                 } else {
@@ -5586,6 +5828,7 @@ impl Engine {
 
     // `runLightUpdates`: the blocks to check, then light taken away, then light spread.
     fn run<C: LightChunks>(mut self, states: LightStates, chunks: C, cache: mut BytesCache) -> i32 {
+        self.drain_slot_inval()
         if self.reads == u32.MAX {
             for i in 0..self.read_at.len() {
                 self.read_at[i] = 0
@@ -5627,6 +5870,15 @@ impl Engine {
             }
             self.increases.shrink_if_large()
             _ = self.ensure_run_tables()
+            if not self.sky and self.lit_dirty {
+                for k in 0..self.grid_active.len() {
+                    let s = usize(self.grid_active[k])
+                    if self.grid_has_emit[s] != 0u8 {
+                        self.grid_slot_lit[s] = if self.storage.light_on(self.storage.section_at[s]) { 1u8 } else { 0u8 }
+                    }
+                }
+                self.lit_dirty = false
+            }
             let dec_fast = not states.data.value.has_fallback
             if dec_fast {
                 if self.spreading.buf.len() - (self.spreading.tail - self.spreading.head) < 6usize {
@@ -5634,7 +5886,6 @@ impl Engine {
                 }
                 let sky = self.sky
                 let noting = self.storage.noting
-                let run_cnt = self.storage.run_count
                 let de_p = unsafe { states.data.value.byte_damp_empty.as_ptr().addr() }
                 let emit_p = unsafe { states.data.value.byte_emit.as_ptr().addr() }
                 while not self.decreases.is_empty() {
@@ -5661,6 +5912,8 @@ impl Engine {
                         bytes_ptrs: unsafe { cache.bytes_ptrs.as_ptr().addr() },
                         next_at: unsafe { self.next_at.as_ptr().addr() },
                         next_slots: unsafe { self.next_slots.as_ptr().addr() },
+                        section_at: unsafe { self.storage.section_at.as_ptr().addr() },
+                        lowest_section: self.storage.lowest,
                         marks: unsafe { self.storage.marks.as_mut_ptr().addr() },
                         de_p: de_p,
                         emit_p: emit_p,
@@ -5691,16 +5944,7 @@ impl Engine {
                             continue
                         }
                         if br == BAIL_NEED_TOUCH {
-                            let bs = g.bail_slot
-                            if self.storage.touched[bs] != run_cnt {
-                                let bsec = self.storage.section_at[bs]
-                                self.storage.touch(bsec)
-                                self.storage.touched[bs] = run_cnt
-                            }
-                            if self.grid_dirty_at[bs] != self.reads {
-                                self.grid_dirty_at[bs] = self.reads
-                                self.grid_dirty.push(u32.wrap(bs))
-                            }
+                            self.touch_grid_slot(g.bail_slot)
                             continue
                         }
                         if br == BAIL_NEED_NEXT {
@@ -5734,8 +5978,8 @@ impl Engine {
                             g.out_cap = self.spreading.buf.len()
                             continue
                         }
-                        // BAIL_SLOW (sky empty_below != 0): flush grids and run 1 entry on fallback.
-                        self.flush_grids()
+                        // BAIL_SLOW (sky empty_below != 0): flush & drop grids, run 1 entry on fallback.
+                        self.flush_and_drop_grids()
                         break
                     }
                     self.decreases.head = g.dec_head
@@ -5750,6 +5994,7 @@ impl Engine {
                     }
                 }
             } else {
+                self.flush_and_drop_grids()
                 while not self.decreases.is_empty() {
                     let e = unsafe { self.decreases.buf.as_ptr().add(self.decreases.head & self.decreases.mask).read() }
                     self.decreases.head += 1usize
@@ -5760,7 +6005,7 @@ impl Engine {
             self.decreases.shrink_if_large()
         }
         count += self.spread(states, chunks, mut cache)
-        self.flush_grids()
+        self.flush_dirty_grids()
         self.read.clear()
         cache.trim_bytes()
         // A block set far above can change the sky's light in a section that light isn't kept for,
@@ -5805,7 +6050,7 @@ impl Engine {
             }
             let old = self.storage.layers[slot].get(idx)
             if emission < old {
-                self.storage.set_in(slot, section, idx, 0)
+                self.set_in_sync(slot, section, idx, 0)
                 self.decrease(slot, idx, decrease_all(old))
             } else {
                 self.decrease(slot, idx, PULL_LIGHT_IN)
@@ -5833,7 +6078,7 @@ impl Engine {
         } else {
             let old = self.storage.layers[slot].get(idx)
             if old > 0 {
-                self.storage.set_in(slot, section, idx, 0)
+                self.set_in_sync(slot, section, idx, 0)
                 self.decrease(slot, idx, decrease_all(old))
             } else {
                 self.decrease(slot, idx, PULL_LIGHT_IN)
@@ -5861,7 +6106,7 @@ impl Engine {
                     if self.storage.layers[s].get(idx) != MAX_LEVEL {
                         return
                     }
-                    self.storage.set_in(s, section, idx, 0)
+                    self.set_in_sync(s, section, idx, 0)
                     self.decrease(s, idx, if y == lowest - 1 { REMOVE_TOP_SKY_SOURCE } else { SKY_SOURCE })
                     y -= 1
                 }
@@ -5897,7 +6142,7 @@ impl Engine {
                         has_neighbour = true
                     }
                     let node = block_node(x, y, z)
-                    self.storage.set_in(s, section, idx, MAX_LEVEL)
+                    self.set_in_sync(s, section, idx, MAX_LEVEL)
                     if y < neighbour or y == lowest {
                         self.increase(node, SKY_SOURCE)
                     }
@@ -5982,7 +6227,6 @@ impl Engine {
         }
         let sky = self.sky
         let noting = self.storage.noting
-        let run_cnt = self.storage.run_count
         let de_p = unsafe { states.data.value.byte_damp_empty.as_ptr().addr() }
         let face_p = unsafe { states.data.value.byte_face.as_ptr().addr() }
         let po_p = unsafe { states.data.value.pair_occludes.as_ptr().addr() }
@@ -5994,7 +6238,7 @@ impl Engine {
             let fixed_level = 16 - self.dial_mask.leading_zeros()
             let active_b = usize.wrap(fixed_level - 1)
             if fixed_level == 1 {
-                self.flush_grids()
+                self.flush_dirty_grids()
                 unsafe {
                     let q_buf = self.dial_buckets[0].buf.as_mut_ptr()
                     var q_head = self.dial_buckets[0].head
@@ -6009,7 +6253,7 @@ impl Engine {
                             let index = i32.wrap((u64.wrap(e) >> 12) & 4095u64)
                             if self.storage.layers[slot].get(index) < 1 {
                                 let section = self.storage.section_at[slot]
-                                self.storage.set_in(slot, section, index, 1)
+                                self.set_in_sync(slot, section, index, 1)
                             }
                         }
                     }
@@ -6108,6 +6352,8 @@ impl Engine {
                         bytes_ptrs: unsafe { cache.bytes_ptrs.as_ptr().addr() },
                         next_at: unsafe { self.next_at.as_ptr().addr() },
                         next_slots: unsafe { self.next_slots.as_ptr().addr() },
+                        section_at: unsafe { self.storage.section_at.as_ptr().addr() },
+                        lowest_section: self.storage.lowest,
                         marks: unsafe { self.storage.marks.as_mut_ptr().addr() },
                         de_p: de_p,
                         face_p: face_p,
@@ -6152,16 +6398,9 @@ impl Engine {
                         }
                         if br == BAIL_NEED_TOUCH {
                             let bs = g.bail_slot
-                            if self.storage.touched[bs] != run_cnt {
-                                let bsec = self.storage.section_at[bs]
-                                self.storage.touch(bsec)
-                                self.storage.touched[bs] = run_cnt
-                            }
-                            if self.grid_dirty_at[bs] != self.reads {
-                                self.grid_dirty_at[bs] = self.reads
-                                self.grid_dirty.push(u32.wrap(bs))
-                            }
+                            self.touch_grid_slot(bs)
                             if bs == slot {
+                                g.gp_addr = self.grid_ptrs[slot]
                                 g.dirty_ok = true
                             }
                             continue
@@ -6222,7 +6461,7 @@ impl Engine {
                         self.dial_cross_entries.set_len(g.cross_len)
                     }
                     if g.bail_reason == BAIL_SLOW and src_head < src_len {
-                        self.flush_grids()
+                        self.flush_and_drop_grids()
                         let u = self.dial_sets[c_idx].bufs[k][src_head]
                         src_head += 1usize
                         count += 1
@@ -6307,11 +6546,11 @@ impl Engine {
         let run_cnt = self.storage.run_count
         let vanilla_fast = states.data.value.damp_gt1_start == 127u8 and not states.data.value.has_fallback
         if not vanilla_fast {
-            self.flush_grids()
+            self.flush_and_drop_grids()
         }
         if dial and vanilla_fast {
             count = self.spread_dial_flat(states, chunks, mut cache, n_lay)
-            self.flush_grids()
+            self.flush_dirty_grids()
             self.spreading.shrink_if_large()
             self.increases.shrink_if_large()
             if self.dial_mask == 0u16 and not self.dial_buckets.is_empty() {
@@ -6339,7 +6578,7 @@ impl Engine {
                     fixed_level = 16 - self.dial_mask.leading_zeros()
                     active_b = usize.wrap(fixed_level - 1)
                     if fixed_level == 1 {
-                        self.flush_grids()
+                        self.flush_dirty_grids()
                         let q_buf = self.dial_buckets[0].buf.as_mut_ptr()
                         var q_head = self.dial_buckets[0].head
                         let q_tail = self.dial_buckets[0].tail
@@ -6353,7 +6592,7 @@ impl Engine {
                                 let index = i32.wrap((u64.wrap(e) >> 12) & 4095u64)
                                 if self.storage.layers[slot].get(index) < 1 {
                                     let section = self.storage.section_at[slot]
-                                    self.storage.set_in(slot, section, index, 1)
+                                    self.set_in_sync(slot, section, index, 1)
                                 }
                             }
                         }
@@ -6406,6 +6645,7 @@ impl Engine {
                             reads: self.reads, bytes_of: self.bytes_of.as_ptr().addr(),
                             bytes_ptrs: cache.bytes_ptrs.as_ptr().addr(), n_bytes: cache.bytes_ptrs.len(),
                             next_at: self.next_at.as_ptr().addr(), next_slots: self.next_slots.as_ptr().addr(),
+                            section_at: self.storage.section_at.as_ptr().addr(), lowest_section: self.storage.lowest,
                             marks: self.storage.marks.as_mut_ptr().addr(),
                             de_p: de_p.addr(), face_p: face_p.addr(), po_p: po_p.addr(), po_stride: po_stride,
                             cached_slot: ~0usize, bail_reason: BAIL_DONE, bail_slot: 0usize,
@@ -6433,16 +6673,7 @@ impl Engine {
                                 continue
                             }
                             if br == BAIL_NEED_TOUCH {
-                                let bs = g.bail_slot
-                                if self.storage.touched[bs] != run_cnt {
-                                    let bsec = self.storage.section_at[bs]
-                                    self.storage.touch(bsec)
-                                    self.storage.touched[bs] = run_cnt
-                                }
-                                if self.grid_dirty_at[bs] != self.reads {
-                                    self.grid_dirty_at[bs] = self.reads
-                                    self.grid_dirty.push(u32.wrap(bs))
-                                }
+                                self.touch_grid_slot(g.bail_slot)
                                 continue
                             }
                             if br == BAIL_NEED_NEXT {
@@ -6486,8 +6717,8 @@ impl Engine {
                                 }
                                 continue
                             }
-                            // BAIL_SLOW (empty_below != 0): flush grids and run 1 entry on fallback.
-                            self.flush_grids()
+                            // BAIL_SLOW (empty_below != 0): flush & drop grids and run 1 entry on fallback.
+                            self.flush_and_drop_grids()
                             break
                         }
                         q_head = g.q_head
@@ -6974,7 +7205,7 @@ impl Engine {
                 }
             }
         }
-        self.flush_grids()
+        self.flush_dirty_grids()
         self.spreading.shrink_if_large()
         self.increases.shrink_if_large()
         if dial and self.dial_mask == 0u16 and not self.dial_buckets.is_empty() {
@@ -7337,6 +7568,10 @@ impl Light {
     pub fn forget_section_bytes(mut self, chunk_x: i32, section_y: i32, chunk_z: i32) {
         let section = section_node(chunk_x, section_y, chunk_z)
         self.bytes_cache.forget_bytes(section)
+        self.block.invalidate_section_grid(section)
+        if self.has_sky {
+            self.sky.invalidate_section_grid(section)
+        }
     }
 
     /// Lets go of everything light kept of sections' blocks, for when it's gone quiet: it reads
@@ -7406,7 +7641,14 @@ impl Light {
             tasks += 1
         }
         if states.differ(old, new) {
-            self.bytes_cache.patch_byte(section_node(chunk_x, y >> 4, chunk_z), index_in(x, y, z), states.data.value.bytes[usize(new)])
+            let sec = section_node(chunk_x, y >> 4, chunk_z)
+            let idx = index_in(x, y, z)
+            let b = states.data.value.bytes[usize(new)]
+            self.bytes_cache.patch_byte(sec, idx, b)
+            self.block.patch_grid_byte(states, sec, idx, b)
+            if self.has_sky {
+                self.sky.patch_grid_byte(states, sec, idx, b)
+            }
             _ = sources.update(chunk, states, x, y, z)
             self.check_block(chunk_x * 16 + x, y, chunk_z * 16 + z)
             tasks += 1
