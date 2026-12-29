@@ -384,6 +384,25 @@ Av hendelsene til andre plugins er det bare `"entity_damage"` og `"entity_heal"`
 
 Klikk-kallene kommer før serveren har gjort noe med klikket. Svaret 1 betyr at det er ferdig: ingen blokk brukes, intet item plasseres, og live-instansene til andre plugins blir ikke spurt. Svar det bare for klikk som er dine.
 
+### Spillerstatistikk {#player-statistics}
+
+`StatisticKind.Mined` teller blokker. `Crafted`, `Used`, `Broken`, `PickedUp` og `Dropped` teller gjenstander. `Killed` og `KilledBy` teller enhetstyper. `from_entry` sjekker registeret også når en blokk og en gjenstand har samme navn.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player, RegistryEntry}
+import calcite.statistics.{StatisticKind}
+
+pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! AbiError {
+    let uses = try StatisticKind.Used.from_entry(ctx, item)
+    try uses.award(ctx, player, 2)
+    return try uses.value(ctx, player)
+}
+```
+
+`named` tar en kort ID eller en ID med navnerom. Innebygde tellere velges bare med navn, som i `StatisticKind.Custom.named("jump")`. Serveren sjekker navnet hver gang telleren leses eller økes. Et ukjent navn gir `not_found`. En kjent statistikk starter på null.
+
+`award` legger til én som standard. Null eller et negativt tall gir `bad_argument`. Serveren begrenser telleren til `2147483647` og oppdaterer de tilhørende målene på poengtavlen som vanlig.
+
 ## Beholdere og stabler {#containers-and-stacks}
 
 En stabel er itemets runtime-ID som en `u32` i little-endian, antallet som en `i32` i little-endian, og så komponentene som navnløs NBT hvis den har noen. Null byte er en tom stabel. Runtime-ID-en til et item er de laveste 32 bitene i handlet `id_resolve(REGISTRY_ITEM, ...)` gir.

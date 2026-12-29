@@ -384,6 +384,25 @@ Av andra pluginers händelser utlöses bara `"entity_damage"` och `"entity_heal"
 
 Klickanropen kommer innan servern har gjort något med klicket. Svaret 1 betyder att det är klart: inget block används, inget föremål placeras, och ingen annan plugins liveinstans tillfrågas. Svara det bara för klick som är dina.
 
+### Spelarstatistik {#player-statistics}
+
+`StatisticKind.Mined` räknar block. `Crafted`, `Used`, `Broken`, `PickedUp` och `Dropped` räknar föremål. `Killed` och `KilledBy` räknar entitetstyper. `from_entry` kontrollerar registret även när ett block och ett föremål har samma namn.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player, RegistryEntry}
+import calcite.statistics.{StatisticKind}
+
+pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! AbiError {
+    let uses = try StatisticKind.Used.from_entry(ctx, item)
+    try uses.award(ctx, player, 2)
+    return try uses.value(ctx, player)
+}
+```
+
+`named` tar ett kort ID eller ett ID med namnrymd. Inbyggda räknare väljs bara med namn, som i `StatisticKind.Custom.named("jump")`. Servern kontrollerar namnet varje gång räknaren läses eller ökas. Ett okänt namn ger `not_found`. En känd statistik börjar på noll.
+
+`award` lägger till ett som standard. Noll eller ett negativt tal ger `bad_argument`. Servern begränsar räknaren till `2147483647` och uppdaterar motsvarande mål på poängtavlan som vanligt.
+
 ## Behållare och stackar {#containers-and-stacks}
 
 En stack är dess föremåls körnings-id som en little-endian `u32`, antalet som en little-endian `i32`, sedan dess komponenter som namnlös NBT där den har några. Inga byte är en tom stack. Ett föremåls körnings-id är de låga 32 bitarna i handtaget som `id_resolve(REGISTRY_ITEM, ...)` ger.
