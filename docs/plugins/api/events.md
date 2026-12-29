@@ -1616,7 +1616,7 @@ A player is about to be sent to another server of the network by `player_change_
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 102 | 1.86 | region | yes | `core` |
+| 102 | 1.87 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |

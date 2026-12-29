@@ -1616,7 +1616,7 @@ En spiller skal sendes til en annen server i nettverket med `player_change_serve
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 102 | 1.86 | region | ja | `core` |
+| 102 | 1.87 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |

@@ -1616,7 +1616,7 @@ Gracz ma zostać przeniesiony na inny serwer sieci za pomocą `player_change_ser
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 102 | 1.86 | region | tak | `core` |
+| 102 | 1.87 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |

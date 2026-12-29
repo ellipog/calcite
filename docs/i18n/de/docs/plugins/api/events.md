@@ -1616,7 +1616,7 @@ Ein Spieler soll über `player_change_server` auf einen anderen Server des Netzw
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 102 | 1.86 | region | ja | `core` |
+| 102 | 1.87 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |

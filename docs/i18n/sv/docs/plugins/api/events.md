@@ -1616,7 +1616,7 @@ En spelare ska just skickas till en annan server i nätverket med `player_change
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 102 | 1.86 | region | ja | `core` |
+| 102 | 1.87 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |

@@ -1616,7 +1616,7 @@ Um jogador vai ser enviado a outro servidor da rede por `player_change_server`. 
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 102 | 1.86 | region | sim | `core` |
+| 102 | 1.87 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |

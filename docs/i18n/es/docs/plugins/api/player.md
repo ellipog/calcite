@@ -1468,7 +1468,7 @@ Envía a un jugador a otro servidor de la red con la conexión que ya tiene. El 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 476 | 1.86 | region, server, live | `player_admin` | `core` | independiente de la versión del protocolo |
+| 477 | 1.87 | region, server, live | `player_admin` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);

@@ -187,4 +187,6 @@ Answers are cached in each region for the rest of the tick, so checking the same
 
 Where several apply, the permissions provider's answer wins, then the node's own registration, then the longest prefix.
 
+To find the declaration for `homes.edit`, import `PermissionLookup` from `calcite.permissions` and start with `var lookup = try PermissionLookup.new("homes.edit")`. Invalid names, including uppercase letters, give `bad_argument`. Call `lookup.add(page)` for each page of registrations in the same callback. After the last page, `lookup.found()` gives the matching registration or `none`. A namespace covers only names that follow it with a dot. The declared default can differ from a player's actual permission. Use `permission_check` for access decisions.
+
 Reference: [command](api/command.md), [permission](api/permission.md).

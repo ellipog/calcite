@@ -1616,7 +1616,7 @@ Un jugador va a ser enviado a otro servidor de la red mediante `player_change_se
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 102 | 1.86 | region | sí | `core` |
+| 102 | 1.87 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |

@@ -109,7 +109,7 @@ int32_t calcite_v1_virtual_destroy(uint64_t ctx, uint64_t object);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 477 | 1.86 | global, server, live | `virtual` | `virtual` | プロトコルバージョンに非依存 |
+| 478 | 1.87 | global, server, live | `virtual` | `virtual` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_pause_dialog_set(uint64_t ctx, const uint8_t* dialog_ptr, size_t dialog_len);
@@ -127,7 +127,7 @@ int32_t calcite_v1_pause_dialog_set(uint64_t ctx, const uint8_t* dialog_ptr, siz
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 478 | 1.86 | region, server, live | `virtual` | `virtual` | プロトコルバージョンに非依存 |
+| 479 | 1.87 | region, server, live | `virtual` | `virtual` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_dialog_show(uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);

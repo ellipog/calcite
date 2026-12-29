@@ -405,7 +405,7 @@ import world.crystal.{EndCrystal}
 import world.explosion.{Blown, Calculator, Cause, Explosion, Rays, blow_block_state, damage_amount, damages, direction as blast_way, knockback_multiplier, knockback_power, reach_part, none_blown, pop_blown, seen_percent, set_fires, trace_rays}
 import world.eye_of_ender.{EyeOfEnder}
 import world.fireball.{BREEZE_WIND_CHARGE, DRAGON_FIREBALL, Fireball, FIREBALL_SPLASH, FireballHit, Homing, LARGE_FIREBALL, SHULKER_BULLET, SMALL_FIREBALL, WIND_CHARGE, WITHER_SKULL, fireball_class, wind_kind}
-import world.thrown.{Doser, PearlHit, RocketBurst, Splash, Stuck, ThrownItem, fishing_limit, ice_ball_damage, ice_ball_item, rocket_item, shoot_body, shoot_body_from, snowball_item}
+import world.thrown.{Doser, PearlHit, RocketBurst, Splash, Stuck, ThrownHit, ThrownItem, fishing_limit, ice_ball_damage, ice_ball_item, rocket_item, shoot_body, shoot_body_from, snowball_item}
 import world.falling_block.{FallingBlock}
 import world.boat.{Boat, exact_class, is_boat_kind}
 import world.minecart.{Minecart, fall_taken, is_minecart_kind}
@@ -48833,7 +48833,10 @@ impl Network {
         }
         let id = i32.wrap(AbiHandle { raw: order.target }.index())
         let owner = self.plugin_entity_ticked_by(d, id) else return
-        if self.entities[d]!.value!.list.remote_entity(owner) {
+        // A hit can touch several owners' entities or explode. Deal it once
+        // at the barrier, after all those turns, even for a local projectile.
+        let contact = match order.action { EntityAction.Contact(_, _, _) => true, _ => false }
+        if self.entities[d]!.value!.list.remote_entity(owner) or (contact and self.entities[d]!.value!.list.sender() != none) {
             // Another owner's row, in an owner's turn: only its owner changes it, so the order waits
             // for the barrier, in the order it was sent (CAL-2627).
             self.plugin_orders_due.push((self.levels[d].queue.generation, order.copy()))
@@ -48910,6 +48913,7 @@ impl Network {
                 }
                 self.show_outside_tick(d)
             },
+            EntityAction.Contact(target, player, point) => self.plugin_contact(d, id, order, target, player, point),
             EntityAction.Swing(hand, kind, duration, _) => { _ = self.swing_entity(d, id, hand, kind, duration) },
             EntityAction.HurtAnimation(yaw, viewer, watching, _) => { _ = self.plugin_hurt_animation(d, id, yaw, viewer, watching) },
             EntityAction.Modify(op) => self.plugin_mob_entity_order(d, id, op),
@@ -48967,6 +48971,67 @@ impl Network {
         let me = con.player.entity_id
         self.send(mut con, ClientboundHurtAnimation { entity_id: me, yaw: yaw + 90.0f32 }, State.Play)
         self.put_conn(slot, con)
+    }
+
+    // The projectile, target and any point supplied for projectile_hit_entity still
+    // have to be in loaded chunks the call can change when we reach the order.
+    fn contact_allowed(self, d: usize, order: EntityOrder, at: (f64, f64, f64)) -> bool {
+        let (x, y, z) = at
+        let pos = ChunkPos.containing(x, z)
+        return (order.whole or order.owners.value.of(d, pos.x, pos.z) == order.region) and
+            self.levels[d].full(pos) and not self.levels[d].change_guarded(mth_floor(x), mth_floor(y), mth_floor(z))
+    }
+
+    fn contact_target(self, d: usize, target: u64, player: u64) -> (i32, (f64, f64, f64))? {
+        if player != 0 {
+            let slot = self.plugin_teleport_slot(player) else return none
+            let c = self.connections[slot]!.value else return none
+            if c.player.dim != d or c.player.plugin_entity != target or c.player.waiting_for_respawn or
+                c.player.mode == GameType.Spectator or not player_alive(c) { return none }
+            return some((c.player.entity_id, (c.player.x, c.player.y, c.player.z)))
+        }
+        let id = i32.wrap(AbiHandle { raw: target }.index())
+        let owner = self.plugin_entity_ticked_by(d, id) else return none
+        let es = self.entities[d]!.value else return none
+        if es.list.remote_entity(owner) { return none }
+        let at = es.list.live_place(owner) else return none
+        return some((id, at))
+    }
+
+    fn plugin_contact(mut self, d: usize, id: i32, order: EntityOrder, target: u64, player: u64, point: (f64, f64, f64)?) {
+        let (named, at) = self.contact_target(d, target, player) else return
+        let here = self.entities[d]!.value!.list.live_place(id) else return
+        let f = self.block_facts(d) else return
+        let players = self.level_followers(d, f)
+        let other = self.entities[d]!.value!.list.projectile_meets(id, named, players) else return
+        if not self.contact_allowed(d, order, here) or not self.contact_allowed(d, order, at) { return }
+        if let given = point { if not self.contact_allowed(d, order, given) { return } }
+        let (x, y, z) = point ?? here
+        var es = self.take_entities(d)
+        var cancelled = false
+        if self.plugins_listen(EVENT_PROJECTILE_HIT) {
+            let (back, lets) = self.hit_let(es, d, id, some(other), none)
+            es = back
+            cancelled = not lets
+        }
+        if es.list.is_arrow(id) {
+            if cancelled {
+                es.list.arrow_passes(id, other, false)
+            } else {
+                let h = ArrowHit { target: other, x: x, y: y, z: z, player: player != 0, redirect: es.list.redirects(other), asked: true }
+                es = self.arrow_hits(es, d, id, [h], none)
+            }
+        } else {
+            let h = ThrownHit { target: other, x: x, y: y, z: z, player: player != 0, target_at: some(at) }
+            let m = self.movement.take() ?? MovementStates.new(f)
+            var sounds = List<EntitySound>()
+            es.list.hit_thrown(id, h, cancelled, f, m, self.levels[d], players, mut sounds)
+            self.movement = some(m)
+            for s in sounds { self.play_item_sound(d, s) }
+        }
+        self.put_entities(d, es)
+        self.show_outside_tick(d)
+        self.queue_hit_orders(d)
     }
 
     // The entity whose turn ticks the entity `id` of the level `d`, an ender dragon's part's dragon,

@@ -109,7 +109,7 @@ Ustawia okno dialogowe, które ta wtyczka pokazuje z ekranu pauzy graczom dołą
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 477 | 1.86 | global, server, live | `virtual` | `virtual` | odporne na zmiany wersji |
+| 478 | 1.87 | global, server, live | `virtual` | `virtual` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_pause_dialog_set(uint64_t ctx, const uint8_t* dialog_ptr, size_t dialog_len);
@@ -127,7 +127,7 @@ Pokazuje graczowi okno dialogowe takie, jakie zna vanilla, w miejsce już otwart
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 478 | 1.86 | region, server, live | `virtual` | `virtual` | odporne na zmiany wersji |
+| 479 | 1.87 | region, server, live | `virtual` | `virtual` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_dialog_show(uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);
