@@ -25,12 +25,18 @@ import protocol.wire.{DecodeError, Packet, Reader, Wire, Writer, write_packet}
 import server.agent_body.{Body, Going, Walked}
 import server.agent_mcp.{AgentAnswer, AgentCall, from_player}
 import server.agent_view.{Kit, View, read_motion}
+import server.agents.{AgentLevel}
+import server.contain.{Site, contained_report}
+import registry.registries.{Registries, builtin_registries}
+import server.log.{Entry}
 import std.bytes.{hex}
 import std.crypto.{random_bytes}
 import std.json.{Json, parse}
 import std.net.{Conn, Event, Net, Waker}
+import std.panic.{isolate_owned}
 import std.thread.{Task, set_name}
 import std.time.{Instant, Timestamp}
+import world.chunk.{BlockStates}
 import world.clip.{clip_visual}
 import world.living.{view_vector}
 import world.modes.{GameType}
@@ -65,6 +71,8 @@ const DEAD_TICKS: i32 = 20
 // `ClientboundGameEvent`'s change of the game mode, and holding shift in `ServerboundPlayerInput`.
 const MODE_CHANGED: u8 = 3
 const SHIFT: u8 = 32
+const FAILURES_MAX: i32 = 20
+const FAILED: str = "Your player left the game because of a bug in the server. Its log says more. Join again with join_game"
 
 /// Whether `tool` is one of an agent's player.
 pub fn plays(tool: String) -> bool {
@@ -97,7 +105,7 @@ pub struct AgentPlayers {
     /// The local socket it listens on.
     pub pipe: String
     to: Sender<ToPlayers>
-    answers: Receiver<(u64, AgentAnswer)>
+    answers: Receiver<FromPlayers>
     waker: Waker
 }
 
@@ -119,8 +127,8 @@ impl AgentPlayers {
         }
         let inbox = Receiver<ToPlayers>()
         let to = inbox.sender()
-        let answers = Receiver<(u64, AgentAnswer)>()
-        _ = unsafe { Thread.spawn(Playing { net: net, inbox: inbox, answers: answers.sender(), server: server, lang: lang.copy(), facts: facts }) }
+        let answers = Receiver<FromPlayers>()
+        _ = unsafe { Thread.spawn(Playing { net: net, inbox: inbox, answers: answers.sender(), server: server, lang: Shared(lang.copy()), facts: facts }) }
         return AgentPlayers { pipe: pipe, to: to, answers: answers, waker: waker }
     }
 
@@ -137,13 +145,20 @@ impl AgentPlayers {
         self.waker.wake()
     }
 
-    /// What a call came to, by its number.
-    pub fn next(mut self) -> (u64, AgentAnswer)? { return self.answers.next() }
+    pub fn next(mut self) -> FromPlayers? { return self.answers.next() }
 
     pub fn stop(mut self) {
         self.to.send(ToPlayers.Stop)
         self.waker.wake()
     }
+}
+
+/// What the thread tells the server.
+pub enum FromPlayers {
+    /// What a call came to, by its number.
+    Answered(u64, AgentAnswer)
+    /// Lines for the log.
+    Logged(List<Entry>)
 }
 
 // Something an agent's player heard.
@@ -637,14 +652,61 @@ fn given_number(call: AgentCall, name: str, least: i64, most: i64) -> f64 ! Stri
     return n
 }
 
+// What's done with a client, which owns all of it that can change, so a panic in it takes no more than
+// that client along.
+struct Turn {
+    client: Client
+    net: Net
+    kit: Shared<Kit>
+    lang: Shared<Language>
+    now: u64
+    call: AgentCall? = none
+}
+
+struct Turned {
+    client: Client
+    answer: (u64, AgentAnswer)? = none
+}
+
+// It takes what came.
+fn takes(t: own Turn) -> Turned {
+    var c = t.client
+    c.take(t.net, t.kit.value, t.lang.value)
+    return Turned { client: c }
+}
+
+// A tick of it goes by.
+fn lives_on(t: own Turn) -> Turned {
+    var c = t.client
+    let done = c.lives(t.net, t.kit.value, t.now)
+    return Turned { client: c, answer: done }
+}
+
+// It does what its agent asked for. A walk is answered when it's over.
+fn does(t: own Turn) -> Turned {
+    var c = t.client
+    let call = t.call else return Turned { client: c }
+    if call.tool == "go_to" {
+        if let err(why) = c.go_to(call, t.now) { return Turned { client: c, answer: some((call.number, AgentAnswer.Failed(why))) } }
+        return Turned { client: c }
+    }
+    let answer = match c.uses(t.net, t.kit.value, call) {
+        ok(a) => a,
+        err(why) => AgentAnswer.Failed(why),
+    }
+    return Turned { client: c, answer: some((call.number, answer)) }
+}
+
 struct Playing {
     net: Net
     inbox: Receiver<ToPlayers>
-    answers: Sender<(u64, AgentAnswer)>
+    answers: Sender<FromPlayers>
     server: Waker
-    lang: Language
+    lang: Shared<Language>
     facts: Facts
     clients: List<Client> = []
+    // How many clients failed since the server started.
+    failures: i32 = 0
     // Those that are to come, by their tokens, and the connections that haven't given theirs yet.
     expected: List<(List<u8>, AgentCall, u64)> = []
     strangers: List<(Conn, List<u8>)> = []
@@ -657,13 +719,13 @@ impl Task for Playing {
     fn run(own self) {
         set_name("AI players")
         var me = self
-        let kit = Kit.new(me.facts.copy())
+        let kit = Shared(Kit.new(me.facts.copy()))
         me.serve(kit)
     }
 }
 
 impl Playing {
-    fn serve(mut self, kit: Kit) {
+    fn serve(mut self, kit: Shared<Kit>) {
         let start = unsafe { Instant.now() }
         var events: List<Event> = []
         var due: u64 = 0
@@ -688,24 +750,62 @@ impl Playing {
     }
 
     fn answer(mut self, number: u64, a: own AgentAnswer) {
-        self.answers.send((number, a))
+        self.answers.send(FromPlayers.Answered(number, a))
         self.server.wake()
     }
 
-    fn told(mut self, kit: Kit, m: ToPlayers, now: u64) {
+    // Does `what` with the client at `at`, and whether it's still there. Where it panics the client is
+    // lost, its agent hears of it, and the log says where the report is.
+    fn turn(mut self, at: usize, kit: Shared<Kit>, now: u64, call: AgentCall?, what: fn(own Turn) -> Turned) -> bool {
+        let client = self.clients.remove(at)
+        let agent = client.agent.copy()
+        let conn = client.conn
+        var waits: List<u64> = []
+        if let w = client.joining { waits.push(w.number) }
+        if let c = call { waits.push(c.number) }
+        if let b = client.body {
+            if let g = b.going { waits.push(g.number) }
+        }
+        let net = self.net
+        match isolate_owned(Turn { client: client, net: net, kit: kit.copy(), lang: self.lang.copy(), now: now, call: call.copy() }, what) {
+            ok(t) => {
+                if let (number, a) = t.answer { self.answer(number, a.copy()) }
+                self.clients.insert(at, t.client)
+                return true
+            },
+            err(p) => {
+                self.failures += 1
+                self.net.abort(conn)
+                for number in waits { self.answer(number, AgentAnswer.Failed(String(FAILED))) }
+                if waits.is_empty() { self.gone.insert(agent.copy(), String(FAILED)) }
+                self.answers.send(FromPlayers.Logged(contained_report(Site.AgentPlayer, p, [(String("AI agent"), agent)], String("AI players"))))
+                self.server.wake()
+                return false
+            },
+        }
+    }
+
+    fn told(mut self, kit: Shared<Kit>, m: ToPlayers, now: u64) {
         match m {
             ToPlayers.Join(token, call) => {
                 _ = self.gone.remove(call.agent)
+                // What a failed client had is never freed, so it isn't tried for ever.
+                if self.failures >= FAILURES_MAX {
+                    self.answer(call.number, AgentAnswer.Failed(String("Players of AI agents failed too often, and can only join again once the server restarts")))
+                    return
+                }
                 self.expected.push((token.copy(), call.copy(), now + CALL_NS))
             },
             ToPlayers.Ask(call) => {
                 if let a = self.asked(kit, call, now) { self.answer(call.number, a.copy()) }
+                self.clear()
             },
             ToPlayers.Stop => self.stopping = true,
         }
     }
 
-    fn asked(mut self, kit: Kit, call: AgentCall, now: u64) -> AgentAnswer? {
+    // What to answer at once, or none where the client answers it.
+    fn asked(mut self, kit: Shared<Kit>, call: AgentCall, now: u64) -> AgentAnswer? {
         let at = self.clients.position(|c| c.agent == call.agent) else {
             let why = self.gone.remove(call.agent) else return some(AgentAnswer.Failed(String("Your player isn't in the game. Join it with join_game")))
             // What a player gave as the reason can be in it, as a kick's.
@@ -721,24 +821,18 @@ impl Playing {
         if not self.clients[at].loaded { return some(AgentAnswer.Failed(String("Your player is still joining"))) }
         if call.tool == "go_to" {
             if let (number, a) = self.clients[at].stops("Another go_to came") { self.answer(number, a.copy()) }
-            return match self.clients[at].go_to(call, now) {
-                ok => none,
-                err(why) => some(AgentAnswer.Failed(why)),
-            }
         }
-        return some(match self.clients[at].uses(self.net, kit, call) {
-            ok(a) => a,
-            err(why) => AgentAnswer.Failed(why),
-        })
+        _ = self.turn(at, kit, now, some(call.copy()), does)
+        return none
     }
 
-    fn came(mut self, kit: Kit, e: Event, now: u64) {
+    fn came(mut self, kit: Shared<Kit>, e: Event, now: u64) {
         match e {
             Event.Accepted(c) => self.strangers.push((c, [])),
             Event.Received(c) => {
                 if let at = self.clients.position(|p| p.conn == c) {
                     _ = self.clients[at].codec.read_from(self.net, c)
-                    self.clients[at].take(self.net, kit, self.lang)
+                    _ = self.turn(at, kit, now, none, takes)
                 } else if let at = self.strangers.position(|s| s.0 == c) { self.known(at, now) }
             },
             Event.Closed(c) => {
@@ -768,12 +862,13 @@ impl Playing {
         self.clients.push(client)
     }
 
-    fn tick(mut self, kit: Kit, now: u64) {
+    fn tick(mut self, kit: Shared<Kit>, now: u64) {
+        var at: usize = 0
+        while at < self.clients.len() {
+            if not self.clients[at].loaded or self.turn(at, kit, now, none, lives_on) { at += 1 }
+        }
         var done: List<(u64, AgentAnswer)> = []
         for c in mut self.clients {
-            if c.loaded {
-                if let d = c.lives(self.net, kit, now) { done.push(d) }
-            }
             if let w = c.joining {
                 if c.loaded {
                     done.push((w.number, c.joined()))
@@ -786,9 +881,9 @@ impl Playing {
             if now >= c.called + ALONE_NS and c.ended == none { c.ended = some(String("You hadn't used your player for 10 minutes")) }
         }
         for i in 0..self.expected.len() {
-            let at = self.expected.len() - 1 - i
-            if now < self.expected[at].2 { continue }
-            let (_, call, _) = self.expected.remove(at)
+            let late = self.expected.len() - 1 - i
+            if now < self.expected[late].2 { continue }
+            let (_, call, _) = self.expected.remove(late)
             done.push((call.number, AgentAnswer.Failed(String("The server never let your player in"))))
         }
         for (number, a) in done { self.answer(number, a.copy()) }
@@ -809,6 +904,38 @@ impl Playing {
             }
         }
     }
+}
+
+fn breaks(t: own Turn) -> Turned {
+    let none_of_it: List<i32> = []
+    println("{none_of_it[t.client.missed]}")
+    return Turned { client: t.client }
+}
+
+
+@test
+fn a_client_that_panics_goes_alone() {
+    let net = Net.new()!
+    let answers = Receiver<FromPlayers>()
+    let inbox = Receiver<ToPlayers>()
+    let r = Registries { synced: [], builtin: builtin_registries() }
+    let facts = Facts.new(r.builtin[r.find_builtin("block")!], r.builtin[r.find_builtin("fluid")!], BlockStates.new([1], [1], 1))!
+    let pipe = "calcite-players-{hex(random_bytes(16))}"
+    net.listen_local(pipe.copy())!
+    var clients: List<Client> = []
+    for name in ["ann", "bob", "eve"] { clients.push(Client { agent: String(name), conn: net.connect_local(pipe.copy())!, codec: Codec.new(), called: 0 }) }
+    let kit = Shared(Kit.new(facts.copy()))
+    var p = Playing { net: net, inbox: inbox, answers: answers.sender(), server: net.waker()!, lang: Shared(Language.empty()), facts: facts, clients: clients }
+    let call = AgentCall { agent: "bob", digest: "", level: AgentLevel.Play, tool: "listen", arguments: Json.Null, number: 7 }
+    assert(not p.turn(1, kit, 0, some(call.copy()), breaks))
+    assert(p.clients.len() == 2 and p.clients[0].agent == "ann" and p.clients[1].agent == "eve")
+    var got = answers
+    let FromPlayers.Answered(n, AgentAnswer.Failed(why)) = got.next()! else panic("no answer")
+    assert(n == 7 and why == FAILED)
+    let FromPlayers.Logged(lines) = got.next()! else panic("nothing for the log")
+    assert(lines[0].contained != none)
+    assert(p.turn(1, kit, 0, some(call), does))
+    let FromPlayers.Answered(_, AgentAnswer.Data(_)) = got.next()! else panic("the next client didn't answer")
 }
 
 @test
