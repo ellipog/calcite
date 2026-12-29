@@ -408,3 +408,23 @@ int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter
 | `filter` | [`handle:filter`](README.md#handles) | フィルター。このプラグインのもの。 |
 
 結果: `bool`. 通るかどうか。
+
+## entity_hurt_animation
+
+呼び出しが成功すると、被ダメージのアニメーションをキューに入れます。ダメージもノックバックも発生しません。対象を追跡中のプレイヤーのほか、明示的に指定すれば本人にも見せられます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 457 | 1.73 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 攻撃を受けたように見せるエンティティ。 |
+| `yaw` | `f32` | 攻撃が来た方向です。正面を 0 度として時計回りに、有限の値で指定します。 |
+| `viewer` | [`handle:player`](README.md#handles) | 表示先のプレイヤー 1 人。本人も指定できます。省略すると、本人を除き、対象を追跡中の全員に表示します。 ヌルハンドルを指定できます。 |
+
+成功時は 0 を返します。

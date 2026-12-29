@@ -1,0 +1,280 @@
+/// Hurt animations show the real entity to its trackers or a single viewer, without dealing damage.
+/// The live probe and the ordinary plugin share a session, replayed on one and four workers.
+module test.plugin_hurt_animation
+
+import plugin.abi_v1.{
+    AbiHandle, CAP_LIVE, CAP_WORLD_WRITE, CtxToken, EntitySnapshot, FEATURES_ALL, FN_ENTITY_HURT_ANIMATION, FN_LIVE_ENTITY_HURT_ANIMATION,
+    HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_WORLD, Invocation, PlayerInfo, SCOPE_LIVE, SCOPE_REGION, SCOPE_SERVER, STATUS_MISSING_CAPABILITY,
+    STATUS_OK, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, check_call,
+}
+import plugin.host.{Bindings, EntityAction, HostBox, OnlinePlayer, collect_effects}
+import server.regions.{Owners}
+import protocol.play.{ClientboundHurtAnimation, ServerboundMovePlayerPos}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, chunks_received, packet, stopped}
+import test.support.live_probe.{joined, lines, probe, step}
+import test.support.plugin_fixture.{
+    build_plugin, case_workers, fixture_runtimes, published, recorded_with_data, replayed_with_data, run_child_on, typed,
+}
+
+// A private order must follow neither a recycled connection slot nor a respawned player.
+fn orders(scope: u32, keep: bool) {
+    let player = AbiHandle.make(HANDLE_PLAYER, 1, 7)
+    let body = AbiHandle.make(HANDLE_ENTITY, 1, 10)
+    let world = AbiHandle.make(HANDLE_WORLD, 0, 1).raw
+    let info = PlayerInfo { player: player.raw, world: world }
+    let person = OnlinePlayer { info: info, name: "Alex", region: 3, snapshot: EntitySnapshot { entity: body.raw } }
+    var b = Bindings.empty(none)
+    b.online = some(Shared([person]))
+    b.owners = some(Shared(Owners()))
+    b.whole = scope == SCOPE_SERVER
+    b.region = 2
+    b.region_world = world
+    var host = HostBox.new(String("flinch"), 1u64 << u64(CAP_WORLD_WRITE), FEATURES_ALL)
+    let state = host.attach(b)
+    let ctx = host.begin(scope, false, [])
+    var calls = host.wasm_host()
+    let old = AbiHandle.make(HANDLE_PLAYER, 1, 6)
+    assert(calls.entity_hurt_animation(ctx, body, 0.0f32, old) == STATUS_STALE_HANDLE)
+    let status = calls.entity_hurt_animation(ctx, body, 20.0f32, player)
+    assert(status == (if scope == SCOPE_SERVER { STATUS_OK } else { STATUS_OUT_OF_REGION }))
+    let effects = collect_effects(state, keep)
+    host.end()
+    if not keep or scope == SCOPE_REGION {
+        assert(effects.entity_orders.is_empty())
+        return
+    }
+    assert(effects.entity_orders.len() == 1)
+    let order = effects.entity_orders[0].copy()
+    let EntityAction.HurtAnimation(yaw, viewer, watching) = order.action else panic("missing animation")
+    assert(order.target == body.raw and viewer == player.raw and watching == body.raw and yaw == 20.0f32)
+}
+
+fn permissions() {
+    for (id, scope, cap) in [
+        (FN_ENTITY_HURT_ANIMATION, SCOPE_REGION, CAP_WORLD_WRITE),
+        (FN_ENTITY_HURT_ANIMATION, SCOPE_SERVER, CAP_WORLD_WRITE),
+        (FN_LIVE_ENTITY_HURT_ANIMATION, SCOPE_LIVE, CAP_LIVE),
+    ] {
+        let token = CtxToken.make(scope, false, 1, 1)
+        let grant = 1u64 << u64(cap)
+        assert(check_call(id, token, Invocation { token: token, granted: 0, features: FEATURES_ALL }) == STATUS_MISSING_CAPABILITY)
+        assert(check_call(id, token, Invocation { token: token, granted: grant, features: FEATURES_ALL }) == STATUS_OK)
+        assert(check_call(id, token, Invocation { token: token, granted: grant, features: FEATURES_ALL, query: true }) == STATUS_WRONG_PHASE)
+    }
+    orders(SCOPE_REGION, true)
+    orders(SCOPE_SERVER, false)
+    orders(SCOPE_SERVER, true)
+}
+
+const ORDINARY: str = #"
+import calcite.{BlockBox, Entity, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text}
+
+@plugin(id: "flinch", api: "1.73")
+pub struct Flinch {
+    show: Show
+}
+
+@command("show")
+pub fn show(ctx: RegionCtx, src: Source, what: String) -> Text ! Text {
+    let player = src.player() else fail Text.plain("player required")
+    let me = ctx.player_entity(player)!
+    let other = ctx.player_by_name(String("Alex"))!
+    match what {
+        "all" => ctx.entity_hurt_animation(me, -25.0f32, none)!,
+        "one" => ctx.entity_hurt_animation(me, 42.0f32, some(other))!,
+        "self" => ctx.entity_hurt_animation(me, -90.0f32, some(player))!,
+        "pig" => {
+            let area = BlockBox { min_x: 6, min_y: -60, min_z: 6, max_x: 7, max_y: -57, max_z: 7 }
+            let nearby = ctx.entities_in_box(ctx.world_by_name(String("minecraft:overworld"))!, area)!
+            if nearby.len() != 1 { fail Text.plain("expected one pig") }
+            ctx.entity_hurt_animation(Entity { raw: nearby[0].entity }, 0.0f32, some(other))!
+        },
+        "invalid" => {
+            for yaw in [f32.NAN, f32.INFINITY, -f32.INFINITY] {
+                let err(e) = ctx.entity_hurt_animation(me, yaw, none) else fail Text.plain("accepted yaw")
+                if e.code != STATUS_BAD_ARGUMENT { fail Text.plain(String(e.name())) }
+            }
+            let err(wrong) = ctx.entity_hurt_animation(me, 0.0f32, some(Player { raw: me.raw })) else fail Text.plain("accepted entity")
+            if wrong.code != STATUS_BAD_HANDLE { fail Text.plain(String(wrong.name())) }
+        },
+        _ => fail Text.plain("unknown"),
+    }
+    return Text.plain("shown")
+}
+"#
+
+const LIVE: str = #"
+struct Probe {
+    viewer: u64 = 0
+    pig: u64 = 0
+}
+
+fn register(_ctx: GlobalCtx) ! AbiError {}
+
+impl Probe {
+    fn other(self, _ctx: LiveCtx, _what: u32, _input: List<u8>) -> bool ! AbiError {
+        _ = self
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        let me = Entity { raw: (try ctx.live_player(player)).entity }
+        if n == 0 {
+            self.viewer = player.raw
+        } else if n == 1 {
+            try ctx.live_entity_hurt_animation(me, 14.0f32, some(Player { raw: self.viewer }))
+        } else if n == 2 {
+            try ctx.live_entity_hurt_animation(me, 0.0f32, none)
+        } else if n == 3 {
+            try ctx.live_entity_hurt_animation(me, 33.0f32, some(player))
+        } else if n == 4 {
+            let at = Location { x: 6.5, y: -60.0, z: 6.5, yaw: 0.0f32, pitch: 0.0f32 }
+            let pig = try ctx.live_entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "pig"), at, nbt("\{NoAI:1b,Silent:1b,NoGravity:1b\}"))
+            self.pig = pig.raw
+            say(ctx, "{(try ctx.live_entity(pig)).id}")
+        } else if n == 5 {
+            let pig = Entity { raw: self.pig }
+            let before = try ctx.live_entity(pig)
+            try ctx.live_entity_hurt_animation(pig, -45.0f32, none)
+            let after = try ctx.live_entity(pig)
+            if before.health != after.health or before.vx != after.vx or before.vy != after.vy or before.vz != after.vz { say(ctx, "the pig changed") }
+        } else if n == 6 {
+            let pig = Entity { raw: self.pig }
+            try ctx.live_entity_remove(pig, LIVE_REMOVE_DISCARD)
+            if let err(e) = ctx.live_entity_hurt_animation(pig, 0.0f32, none) { say(ctx, String(e.name())) }
+            if let err(e) = ctx.live_entity_hurt_animation(me, f32.INFINITY, none) { say(ctx, String(e.name())) }
+        }
+    }
+}
+"#
+
+fn watch(rig: mut Rig, viewers: List<usize>) {
+    for at in viewers { rig.clients[at].play_bytes = some([]) }
+}
+
+// Check the exact target, direction and number of packets, including clients who should see none.
+fn seen(rig: mut Rig, viewers: List<usize>, id: i32, yaw: f32, included: List<usize>) {
+    rig.tick_n(2)
+    for at in viewers {
+        var count = 0
+        for (kind, body) in rig.clients[at].play_bytes.take()! {
+            if kind != ClientboundHurtAnimation.id(State.Play) { continue }
+            var r = Reader.new(body.copy())
+            let hit = ClientboundHurtAnimation.read(mut r)!
+            assert(hit.entity_id == id and hit.yaw == yaw, "viewer {at} saw {hit.entity_id} at {hit.yaw}, expected {id} at {yaw}")
+            count += 1
+        }
+        let want = if included.contains(at) { 1 } else { 0 }
+        assert(count == want, "viewer {at} received {count} animations, expected {want} for {id} at {yaw}")
+    }
+}
+
+fn scene(rig: mut Rig) {
+    rig.console("gamerule spawn_mobs false")
+    let steve = joined(mut rig, "Steve")
+    let alex = joined(mut rig, "Alex")
+    let sam = joined(mut rig, "Sam")
+    let viewers: List<usize> = [steve, alex, sam]
+    for at in viewers {
+        for _ in 0..6 {
+            rig.tick_n(1)
+            rig.send(at, chunks_received())
+        }
+        rig.send(at, packet(ServerboundMovePlayerPos { x: 2.0, y: -60.0, z: 3.125, flags: 1u8 }, State.Play))
+        rig.tick_n(2)
+    }
+    let me = rig.clients[steve].id
+    _ = lines(mut rig)
+    assert(step(mut rig, alex, 0).is_empty())
+    let created = step(mut rig, steve, 4)
+    assert(created.len() == 1, "spawn: {created}")
+    let pig = i32.parse(created[0])!
+    rig.tick_n(4)
+    let ordinary: List<(str, i32, f32, List<usize>)> = [
+        ("all", me, 65.0f32, [alex, sam]),
+        ("one", me, 132.0f32, [alex]),
+        ("self", me, 0.0f32, [steve]),
+        ("pig", pig, 90.0f32, [alex]),
+        ("invalid", me, 0.0f32, []),
+    ]
+    for (what, target, yaw, to) in ordinary {
+        watch(mut rig, viewers)
+        let answer = typed(mut rig, steve, "flinch:show {what}")
+        assert(answer.contains("shown"), "{what}: {answer}")
+        seen(mut rig, viewers, target, yaw, to)
+    }
+    let live: List<(i32, i32, f32, List<usize>)> = [
+        (1, me, 104.0f32, [alex]),
+        (2, me, 90.0f32, [alex, sam]),
+        (3, me, 123.0f32, [steve]),
+        (5, pig, 45.0f32, viewers.copy()),
+    ]
+    for (n, target, yaw, to) in live {
+        watch(mut rig, viewers)
+        let said = step(mut rig, steve, n)
+        assert(said.is_empty(), "live step {n}: {said}")
+        seen(mut rig, viewers, target, yaw, to)
+    }
+    watch(mut rig, viewers)
+    let refused = step(mut rig, steve, 6)
+    assert(refused == ["stale_handle", "bad_argument"], "refused: {refused}")
+    seen(mut rig, viewers, me, 0.0f32, [])
+    rig.console("tp Alex 1024 -60 3")
+    rig.accept_pending(alex)
+    rig.tick_n(6)
+    watch(mut rig, viewers)
+    assert(step(mut rig, steve, 1).is_empty())
+    seen(mut rig, viewers, me, 104.0f32, [])
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_ANIMATION_RECORD") {
+        set_workers(case_workers())
+        let (start, _) = recorded_with_data(dir.copy(), ["probe", "flinch"], join(dir.copy(), "world"), exists("{dir}/plugins/flinch.wasm"))
+        var rig = start
+        rig.server.server_started()
+        scene(mut rig)
+        stopped(mut rig)
+        _ = rig.server.take_logs()
+        write(join(dir, "inputs"), rig.server.take_log())!
+        return
+    }
+    if let dir = variable("CALCITE_ANIMATION_REPLAY") {
+        let workers = case_workers()
+        set_workers(workers)
+        var server = replayed_with_data(dir.copy(), ["probe", "flinch"], join(dir.copy(), "world-{workers}"), exists("{dir}/plugins/flinch.wasm"))
+        server.server_started()
+        let report = server.replay_all()
+        assert(report.same(), report.to_string())
+        return
+    }
+    permissions()
+    let prebuilt = variable("CALCITE_ANIMATION_FIXTURES")
+    let publish = "CALCITE_BUILD_ANIMATION_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["flinch"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            let imports = "AbiError, Entity, LIVE_REMOVE_DISCARD, Location, REGISTRY_ENTITY_TYPE"
+            assert(build_plugin(dir.copy(), "probe", probe(imports, LIVE), "\"live\"", false, "1.73"))
+            assert(build_plugin(dir.copy(), "flinch", String(ORDINARY), "\"commands\", \"world_write\"", runtime == "wasm", "1.73"))
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child_on("plugin_hurt_animation", "CALCITE_ANIMATION_RECORD", dir.copy(), 1, true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_hurt_animation", "CALCITE_ANIMATION_REPLAY", dir.copy(), workers, true)
+        }
+        remove_dir_all(dir)!
+        println("{runtime} hurt animation, live instance and 1 and 4 worker replay")
+    }
+    println("ok")
+}

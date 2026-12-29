@@ -408,3 +408,23 @@ int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter
 | `filter` | [`handle:filter`](README.md#handles) | Filtret, ett av pluginens egna. |
 
 Resultat: `bool`. Om den går igenom.
+
+## entity_hurt_animation
+
+Vid ett lyckat anrop köas en träffanimation. Entiteten tar ingen skada och knuffas inte bort. Bara spelare som följer entiteten ser animationen, samt den träffade spelaren om du väljer den som mottagare.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 457 | 1.73 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten som ska se ut att bli träffad. |
+| `yaw` | `f32` | Riktningen som träffen kommer från, i grader medurs från rakt fram. Värdet måste vara ändligt. |
+| `viewer` | [`handle:player`](README.md#handles) | En mottagare, även den träffade spelaren själv. Utan mottagare visas träffen för alla som följer entiteten utom den träffade spelaren. Kan vara nollhandtaget. |
+
+Returnerar 0 vid framgång.

@@ -408,3 +408,23 @@ int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter
 | `filter` | [`handle:filter`](README.md#handles) | Ein Filter dieses Plugins. |
 
 Ergebnis: `bool`. Ob die Entität dem Filter entspricht.
+
+## entity_hurt_animation
+
+Bei erfolgreichem Aufruf wird eine Trefferanimation vorgemerkt. Die Entität erleidet weder Schaden noch Rückstoß. Nur Spieler, die sie verfolgen, sehen die Animation. Der betroffene Spieler kann sie auch selbst sehen, wenn er ausdrücklich ausgewählt wird.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 457 | 1.73 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Die Entität, die getroffen erscheinen soll. |
+| `yaw` | `f32` | Richtung des Treffers in Grad, von vorn im Uhrzeigersinn gemessen. Der Wert muss endlich sein. |
+| `viewer` | [`handle:player`](README.md#handles) | Ein einzelner Empfänger, auch der betroffene Spieler selbst. Ohne Angabe sehen alle Spieler, die die Entität verfolgen, den Treffer außer dem Betroffenen. Kann das Null-Handle sein. |
+
+Gibt bei Erfolg 0 zurück.

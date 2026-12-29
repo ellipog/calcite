@@ -62,6 +62,7 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 | `entity_teleport(entity, to)` | 传送本区域内的实体。玩家跨区域传送在屏障处交接。 | 位置在世界之外，或角度不是有限值时返回 `bad_argument`。世界句柄有问题时返回 `bad_handle` 或 `stale_handle`。在 `"player_teleport"` 处理函数中返回 `denied`。`out_of_region`。 |
 | `entity_set_velocity(entity, velocity)` | 设置速度，单位为格每游戏刻。 | 某个轴的值不是有限值，或绝对值超过 10 时返回 `bad_argument`。`out_of_region`。 |
 | `entity_damage(entity, amount, source, attacker)` | 按服务器规则造成伤害，与 `/damage` 相同。`source` 是伤害类型，`attacker` 是本区域内的生物，没有攻击者时为空句柄。伤害不归功于任何玩家，但最近 100 个游戏刻内被玩家伤害过的生物仍计为该玩家的击杀。 | 伤害量为负或不是有限值、`source` 不是伤害类型，或攻击者是玩家或有主人的驯服动物时返回 `bad_argument`。`out_of_region`。 |
+| `entity_hurt_animation(entity, yaw, viewer)` | 将受击动画加入队列，不造成伤害或击退。`yaw` 从正前方起顺时针计量，单位为度。每次调用指定一名观看者，或用 `none` 向所有追踪者显示。只有明确指定玩家自己时，该玩家的视角才会倾斜。 | 角度不是有限数值时返回 `bad_argument`。实体或观看者在区域外时返回 `out_of_region`。 |
 | `entity_heal(entity, amount)` | 恢复生命值，不超过上限。 | 数值为负或不是有限值时返回 `bad_argument`。`out_of_region`。 |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | 施加状态效果。`duration` 以游戏刻为单位，-1 表示无限。`flags`：1 环境效果，2 显示粒子，4 显示图标。 | 持续时间为 0 或小于 -1、放大等级不在 0 到 255 之间，或使用其他标志时返回 `bad_argument`。`out_of_region`。 |
 | `entity_remove_effect(entity, effect)` | 移除状态效果。 | 传入的不是状态效果时返回 `bad_argument`。`out_of_region`。 |

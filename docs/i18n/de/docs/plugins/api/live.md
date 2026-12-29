@@ -2456,3 +2456,23 @@ int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, in
 | `simulate` | `bool` | Ob nur gemeldet wird, wie viel bewegt würde. |
 
 Ergebnis: `i64`. Die bewegte Menge oder, mit `simulate`, die Menge, die bewegt würde: Stückzahl der Gegenstände, Droplets einer Flüssigkeit oder Energieeinheiten.
+
+## live_entity_hurt_animation
+
+Zeigt die Trefferanimation sofort an. Für Empfänger und Richtung gilt dasselbe wie bei `entity_hurt_animation`. Die Entität erleidet weder Schaden noch Rückstoß.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 458 | 1.73 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Die Entität, die getroffen erscheinen soll. |
+| `yaw` | `f32` | Richtung des Treffers in Grad, von vorn im Uhrzeigersinn gemessen. Der Wert muss endlich sein. |
+| `viewer` | [`handle:player`](README.md#handles) | Ein einzelner Empfänger, auch der betroffene Spieler selbst. Ohne Angabe sehen alle Spieler, die die Entität verfolgen, den Treffer außer dem Betroffenen. Kann das Null-Handle sein. |
+
+Gibt bei Erfolg 0 zurück.

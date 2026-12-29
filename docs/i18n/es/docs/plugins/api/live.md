@@ -2456,3 +2456,23 @@ int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, in
 | `simulate` | `bool` | Si solo se informa de cuánto se movería. |
 
 Resultado: `i64`. La cantidad movida, o la que se movería con `simulate`: unidades de objetos, droplets de fluido o unidades de energía.
+
+## live_entity_hurt_animation
+
+Muestra la animación de impacto de inmediato, con los mismos destinatarios y dirección que `entity_hurt_animation`. No causa daño ni empuja a la entidad.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 458 | 1.73 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad que parecerá recibir el golpe. |
+| `yaw` | `f32` | Dirección del impacto en grados, en sentido horario desde el frente. Debe ser un valor finito. |
+| `viewer` | [`handle:player`](README.md#handles) | Un destinatario, que puede ser el propio jugador afectado. Si se omite, lo ven todos los jugadores que siguen a la entidad salvo el afectado. Puede ser un identificador nulo. |
+
+Devuelve 0 si la operación se completa correctamente.

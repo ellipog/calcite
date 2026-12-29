@@ -408,3 +408,23 @@ int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter
 | `filter` | [`handle:filter`](README.md#handles) | 过滤器，必须是本插件的。 |
 
 结果： `bool`. 是否通过。
+
+## entity_hurt_animation
+
+调用成功后将受伤动画加入队列，不造成伤害或击退。只有正在追踪该实体的玩家能看到动画，也可指定玩家查看自己的动画。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 457 | 1.73 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 显示受伤动画的实体。 |
+| `yaw` | `f32` | 受击方向，以正前方为零度，顺时针计量。必须为有限数值。 |
+| `viewer` | [`handle:player`](README.md#handles) | 指定一名观看者，可以是玩家自己。省略时，除实体本身外，所有追踪该实体的玩家都能看到。 可以是空句柄。 |
+
+成功时返回 0。

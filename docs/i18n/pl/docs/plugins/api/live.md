@@ -2456,3 +2456,23 @@ int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, in
 | `simulate` | `bool` | Czy tylko podać, ile zostałoby przeniesione. |
 
 Wynik: `i64`. Ilość, która została przeniesiona lub, przy `simulate`, zostałaby przeniesiona: liczba przedmiotów, jednostki droplet płynu lub jednostki energii.
+
+## live_entity_hurt_animation
+
+Od razu wyświetla animację trafienia. Odbiorców i kierunek określa się jak w `entity_hurt_animation`. Byt nie otrzymuje obrażeń ani odrzutu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 458 | 1.73 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt, który ma wyglądać na trafiony. |
+| `yaw` | `f32` | Kierunek trafienia w stopniach, zgodnie z ruchem wskazówek zegara, licząc od przodu. Wartość musi być skończona. |
+| `viewer` | [`handle:player`](README.md#handles) | Jeden odbiorca, także sam trafiony gracz. Po pominięciu tego parametru animację widzą wszyscy gracze śledzący byt z wyjątkiem trafionego. Może to być uchwyt null. |
+
+W razie powodzenia zwraca 0.

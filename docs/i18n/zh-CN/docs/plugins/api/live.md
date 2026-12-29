@@ -2456,3 +2456,23 @@ int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, in
 | `simulate` | `bool` | 是否只报告将会移动的数量。 |
 
 结果： `i64`. 已移动的数量，使用 `simulate` 时为将会移动的数量：物品个数、流体 droplet 数或能量单位。
+
+## live_entity_hurt_animation
+
+立即显示受伤动画。观看者和方向的规则与 `entity_hurt_animation` 相同，不造成伤害或击退。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 458 | 1.73 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 显示受伤动画的实体。 |
+| `yaw` | `f32` | 受击方向，以正前方为零度，顺时针计量。必须为有限数值。 |
+| `viewer` | [`handle:player`](README.md#handles) | 指定一名观看者，可以是玩家自己。省略时，除实体本身外，所有追踪该实体的玩家都能看到。 可以是空句柄。 |
+
+成功时返回 0。

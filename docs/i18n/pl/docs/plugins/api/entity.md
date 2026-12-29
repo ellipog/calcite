@@ -408,3 +408,23 @@ int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter
 | `filter` | [`handle:filter`](README.md#handles) | Filtr należący do tej wtyczki. |
 
 Wynik: `bool`. Czy byt spełnia warunki.
+
+## entity_hurt_animation
+
+Po udanym wywołaniu dodaje animację trafienia do kolejki. Byt nie otrzymuje obrażeń ani odrzutu. Animację widzą gracze śledzący byt oraz sam trafiony gracz, jeśli zostanie wskazany jako odbiorca.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 457 | 1.73 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt, który ma wyglądać na trafiony. |
+| `yaw` | `f32` | Kierunek trafienia w stopniach, zgodnie z ruchem wskazówek zegara, licząc od przodu. Wartość musi być skończona. |
+| `viewer` | [`handle:player`](README.md#handles) | Jeden odbiorca, także sam trafiony gracz. Po pominięciu tego parametru animację widzą wszyscy gracze śledzący byt z wyjątkiem trafionego. Może to być uchwyt null. |
+
+W razie powodzenia zwraca 0.

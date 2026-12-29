@@ -48214,6 +48214,11 @@ impl Network {
                         self.entity_player_handoffs.push((order.player, order.target, to, order.plugin.copy()))
                     }
                 },
+                EntityAction.HurtAnimation(yaw, viewer, watching) => {
+                    if self.connections[slot]!.value!.player.removed { return }
+                    let id = self.connections[slot]!.value!.player.entity_id
+                    _ = self.plugin_hurt_animation(d, id, yaw, viewer, watching)
+                },
                 EntityAction.Modify(op) => self.plugin_player_entity_order(slot, op),
                 _ => {},
             }
@@ -48254,6 +48259,7 @@ impl Network {
         let altered: i32? = match order.action {
             EntityAction.Modify(MobOrder.Navigate(_, _, _, _)) | EntityAction.Modify(MobOrder.Stop) | EntityAction.Modify(MobOrder.LookAt(_, _, _)) => none,
             EntityAction.Modify(MobOrder.Target(_)) | EntityAction.Modify(MobOrder.Goals) => none,
+            EntityAction.HurtAnimation(_, _, _) => none,
             EntityAction.Modify(MobOrder.Attack(hit)) => some(hit),
             _ => some(id),
         }
@@ -48297,6 +48303,7 @@ impl Network {
                 }
                 self.show_outside_tick(d)
             },
+            EntityAction.HurtAnimation(yaw, viewer, watching) => { _ = self.plugin_hurt_animation(d, id, yaw, viewer, watching) },
             EntityAction.Modify(op) => self.plugin_mob_entity_order(d, id, op),
             EntityAction.MergeNbt(patch) => {
                 let at = Accessor.Entity(d, id)
@@ -48308,6 +48315,41 @@ impl Network {
             },
             _ => {},
         }
+    }
+
+    // Only the client sees a hit. The packet measures clockwise from the left, the plugin from the
+    // front. A broadcast follows the tracker, which excludes the player's own camera.
+    fn plugin_hurt_animation(mut self, d: usize, id: i32, yaw: f32, viewer: u64, watching: u64 = 0) -> i32 {
+        let packet = ClientboundHurtAnimation { entity_id: id, yaw: yaw + 90.0f32 }
+        if viewer == 0 {
+            if d < self.entities.len() and self.entities[d] != none {
+                let es = self.take_entities(d)
+                if let tr = es.trackers.find(id) {
+                    if not tr.seen_by.is_empty() { self.send_to_viewers(tr, encode_play(packet)) }
+                }
+                self.put_entities(d, es)
+            }
+            return STATUS_OK
+        }
+        let slot = self.plugin_slot(viewer) else return STATUS_STALE_HANDLE
+        {
+            let connected = self.connections[slot] else return STATUS_STALE_HANDLE
+            let c = connected.value else return STATUS_STALE_HANDLE
+            if c.player.removed or (watching != 0 and c.player.plugin_entity != watching) { return STATUS_STALE_HANDLE }
+            if c.player.dim != d { return STATUS_OK }
+            let pid = c.player.entity_id
+            if pid != id {
+                if d >= self.entities.len() { return STATUS_OK }
+                let held = self.entities[d] else return STATUS_OK
+                let es = held.value else return STATUS_OK
+                let tr = es.trackers.find(id) else return STATUS_OK
+                if not tr.seen_set.contains(pid) { return STATUS_OK }
+            }
+        }
+        var con = self.take_conn(slot) else return STATUS_STALE_HANDLE
+        self.send(mut con, packet, State.Play)
+        self.put_conn(slot, con)
+        return STATUS_OK
     }
 
     // The entity whose turn ticks the entity `id` of the level `d`, an ender dragon's part's dragon,
@@ -191358,6 +191400,13 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_entity_hurt_animation(mut self, ctx: CtxToken, entity: AbiHandle, yaw: f32, viewer: AbiHandle) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_entity_hurt_animation(entity, yaw, viewer)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
     fn live_entity_event(mut self, ctx: CtxToken, entity: AbiHandle, event: u32) -> i32 {
         var n = unsafe { network_at(self.at) }
         let status = n.value.on_live_entity_event(entity, event)
@@ -195358,6 +195407,20 @@ impl Network {
             },
         }
         return STATUS_OK
+    }
+
+    fn on_live_entity_hurt_animation(mut self, entity: AbiHandle, yaw: f32, viewer: AbiHandle) -> i32 {
+        if not yaw.is_finite() { return STATUS_BAD_ARGUMENT }
+        if not viewer.is_null() and not viewer.is(HANDLE_PLAYER) { return STATUS_BAD_HANDLE }
+        let found = self.live_find(entity.raw) else return STATUS_STALE_HANDLE
+        let (d, id) = match found {
+            LiveFound.Player(slot) => {
+                if self.connections[slot]!.value!.player.removed { return STATUS_STALE_HANDLE }
+                self.live_player_at(slot)
+            },
+            LiveFound.Mob(ed, eid) => (ed, eid),
+        }
+        return self.plugin_hurt_animation(d, id, yaw, viewer.raw)
     }
 
     fn on_live_entity_event(mut self, entity: AbiHandle, event: u32) -> i32 {

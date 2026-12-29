@@ -408,3 +408,23 @@ int32_t calcite_v1_entity_matches(uint64_t ctx, uint64_t entity, uint64_t filter
 | `filter` | [`handle:filter`](README.md#handles) | Filteret, et av pluginens egne. |
 
 Resultat: `bool`. Om den slipper gjennom.
+
+## entity_hurt_animation
+
+Når kallet lykkes, legges en treffanimasjon i kø. Entiteten tar ingen skade og blir ikke skjøvet tilbake. Bare spillere som følger entiteten ser animasjonen, samt spilleren som treffes hvis du velger denne spilleren som mottaker.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 457 | 1.73 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten som skal se ut som om den blir truffet. |
+| `yaw` | `f32` | Retningen treffet kommer fra, i grader med klokken fra rett fram. Verdien må være endelig. |
+| `viewer` | [`handle:player`](README.md#handles) | Én mottaker, også spilleren som treffes. Uten mottaker vises treffet for alle som følger entiteten, unntatt spilleren som treffes. Nullhandlet er tillatt. |
+
+Returnerer 0 når kallet lykkes.
