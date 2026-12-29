@@ -103,3 +103,22 @@ int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t*
 | `offset` | `u64` | Första byte att läsa. Varje anrop ger högst 1 MiB. Gå fram med antalet mottagna byte tills resultatet är tomt, med övriga argument oförändrade. Läs allt i ett och samma återanrop, eftersom recepten kan ändras mellan två. |
 
 Resultat: `bytes`. Antal typer och deras register-ID:n som VarInt, följt av antalet recept som VarInt. Varje recept har sin identifierare, serialiserarens register-ID som VarInt och vanillas kodade receptdata.
+
+## data_pack_file
+
+Lägger till en fil i den här pluginens eget datapaket, `plugin/<id>`, som om pluginen hade den med sig. Använd det för filer som beror på pluginens konfiguration. Den går före en fil som pluginen har med sig på samma sökväg, och ett andra anrop för en sökväg ersätter det första. Filerna gäller bara den här starten, så lägg till dem varje gång pluginen laddas. Med `require-trusted-plugins=true` utelämnas de om inte pluginen är betrodd. En plugin som lägger till filer kan inte laddas om medan servern körs.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | global, bara laddningsfasen | `registries` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `path` | `str` | Filens sökväg i paketet, till exempel `data/kettle/recipe/infusion.json`. Varje del har bara små bokstäver, siffror, `_`, `-` och `.`, annars `bad_argument`. |
+| `contents` | `bytes` | Filens byte. |
+
+Returnerar 0 vid framgång.

@@ -565,6 +565,8 @@ pub fn softer_amethyst(ctx: LiveCtx) -> Json ! AbiError {
 
 插件的数据包在世界的数据包之后加载，因此它的文件优先。如果要让世界的数据包能像对待 Fabric 模组那样更改或移除插件自带的内容，请在 `plugins/<id>/` 中或 `.calcite` 插件包的根目录下，在其 `data/` 旁边放一个 `pack.mcmeta`，在 `pack` 旁边写上 `"calcite": {"below_world": true}`。这样该数据包就紧接在原版之后加载。
 
+取决于插件配置的文件可以在插件加载时生成：`data_pack_file(path, contents)` 会在本次启动期间把文件加入插件的数据包，并优先于插件在同一路径自带的文件。请根据 `worldgen_config_offer` 返回的内容生成会改变世界生成的文件。那是世界保留的配置，因此即使之后有人修改设置，新区块也能与旧区块衔接。
+
 配方的 `type` 可以是插件注册的 `recipe_serializer`。服务器只检查文件是否为一个带有已知类型的对象。配方书不会显示该配方，但进度和配方标签可以引用它。插件在自己的 [live 实例](live-instance.md#data-packs)中用 `live_resource` 自行读取该文件。
 
 服务器从不在熔炉或切石机中制作这样的配方。如果序列化器的定义中有 `crafting: 1b`，它会在工作台、玩家自己的合成格和合成器中制作，如同 Java 的 `CustomRecipe`。此时由插件的 live 实例在 live 调用 `craft` 中说明一个合成格会产出什么：

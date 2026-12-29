@@ -565,6 +565,8 @@ Dateien im Ordner `data/` eines Plugins und in anderen Datenpaketen können dess
 
 Das Datenpaket eines Plugins lädt nach den Paketen der Welt und hat damit Vorrang. Sollen die Pakete der Welt die mitgelieferten Inhalte wie bei einer Fabric-Mod ändern oder entfernen können, lege eine `pack.mcmeta` neben `data/` ab, entweder in `plugins/<id>/` oder auf der obersten Ebene des `.calcite`-Pakets. Ergänze neben `pack` den Eintrag `"calcite": {"below_world": true}`. Das Paket lädt dann direkt nach dem Vanilla-Paket.
 
+Eine Datei, die von der Konfiguration des Plugins abhängt, kann beim Laden des Plugins entstehen: `data_pack_file(path, contents)` fügt sie für diesen Start dem Datenpaket des Plugins hinzu, vor einer mitgelieferten Datei unter demselben Pfad. Baue Dateien, die die Weltgenerierung ändern, aus der Rückgabe von `worldgen_config_offer`. Das ist die Konfiguration, die die Welt behält. So passen ihre neuen Chunks auch dann zu den alten, wenn jemand die Einstellungen ändert.
+
 Der `type` eines Rezepts kann ein vom Plugin registrierter `recipe_serializer` sein. Der Server prüft lediglich, ob die Datei ein Objekt mit bekanntem Typ enthält. Das Rezept erscheint in keinem Rezeptbuch, kann aber in Fortschritten und Rezept-Tags verwendet werden. Die [Live-Instanz](live-instance.md#data-packs) des Plugins liest die Datei selbst mit `live_resource`.
 
 Solche Rezepte verwendet der Server nie in Öfen oder Steinsägen. In Werkbänken, im Handwerksfeld des Spielers und in Werkern funktionieren sie, wenn die Serializer-Definition wie bei Javas `CustomRecipe` den Eintrag `crafting: 1b` enthält. Die Live-Instanz des Plugins bestimmt dann über den Live-Aufruf `craft`, was das Handwerksfeld ergibt.

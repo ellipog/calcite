@@ -7,7 +7,7 @@ import plugin.datapacks.{find_packs}
 import plugin.loader.{PluginHost, Settings}
 import server.log.{Entry}
 import std.env.{variable}
-import std.fs.{is_dir, is_file, make_dir_all, read, remove_dir_all, remove_file, temp_dir, write, write_text}
+import std.fs.{copy_dir_all, is_dir, is_file, make_dir_all, read, read_text, remove_dir_all, remove_file, temp_dir, write, write_text}
 import std.path.{join}
 import std.process.{Command, current_exe}
 import std.zip.{Writer, Zip}
@@ -47,10 +47,87 @@ fn build(dir: String) -> List<u8> {
     return read(lib)!
 }
 
+// Adds files to its data pack as it loads, and isn't loaded where a path that can't be one is taken.
+const MAKER: str = #"
+import calcite.{STATUS_BAD_ARGUMENT}
+import calcite.abi
+
+@export_c("calcite_v1_on_load")
+fn on_load(ctx: u64) -> i32 {
+    var n = 100
+    for bad in ["", "data", "data/sample", "sample/recipe/a.json", "data/../a.json", "data/sample/../a.json", "data//a.json", "/data/sample/a.json", "data/Sample/a.json", "data/sample/a b.json", "data\\sample\\a.json", "data/sample/"] {
+        n += 1
+        if abi.data_pack_file(ctx, bad, "no".to_bytes()) != STATUS_BAD_ARGUMENT { return -n }
+    }
+    let first = abi.data_pack_file(ctx, "data/sample/recipe/item.json", "replaced".to_bytes())
+    if first < 0 { return first }
+    let made = abi.data_pack_file(ctx, "data/sample/recipe/item.json", "made".to_bytes())
+    if made < 0 { return made }
+    return abi.data_pack_file(ctx, "data/other/worldgen/density_function/deep/scale.json", "0.5".to_bytes())
+}
+
+@export_c("calcite_v1_on_call")
+fn on_call(ctx: u64, _kind: u32, _target: u64, _len: u32) -> i32 {
+    // Only as it loads.
+    _ = abi.data_pack_file(ctx, "data/sample/recipe/late.json", "late".to_bytes())
+    return 0
+}
+"#
+
+fn build_maker(dir: String) -> List<u8> {
+    copy_dir_all("plugins/sdk", join(dir, "sdk"))!
+    let src = join(dir, "maker")
+    make_dir_all(src)!
+    write_text(join(src, "calx.toml"), "[package]\nname = \"maker\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")!
+    write_text(join(src, "maker.calx"), MAKER)!
+    let lib = join(src, "maker.{native_ext()}")
+    let result = Command.new(test_calx()!).args(["build", "--plugin", "maker.calx", "-o", lib.copy()]).dir(src).env_remove("CALX_CC").env_remove("STACK_REAL_CLANG").env_remove("STACK_HOOK_OBJ").env_remove("STACK_REPORT_DIR").timeout(600000).output()!
+    check(result.status.success(), "{result.text()}{result.error_text()}")
+    return read(lib)!
+}
+
+// The files a plugin adds as it loads are in its data pack, over those it ships, for that start only.
+fn made_as_it_loads(dir: String, plain: List<u8>) {
+    let world = join(dir, "made-datapacks")
+    make_dir_all(world)!
+    let settings = Settings { dir: join(dir, "made-plugins"), cache: join(dir, "made-cache"), reports: join(dir, "reports") }
+    make_dir_all(settings.dir)!
+    let path = join(settings.dir, "sample.calcite")
+    let meta = #"{"pack":{"description":"sample","min_format":129,"max_format":129},"calcite":{"below_world":true}}"#
+    write(path, bundle(build_maker(dir), "shipped", meta))!
+    var host = PluginHost.start(settings.copy(), [])
+    check(host.load_order == [String("sample")], "the plugin that adds files loads: {host.take_notices()}")
+    let found = find_packs(host)
+    let root = join(join(settings.cache, "made-packs"), "sample")
+    check(found.problems.is_empty() and found.packs.len() == 1 and found.packs[0].root == root, "one pack in a folder of its own: {found.problems}")
+    let first = verify(world, found.packs, "made")
+    check(read_text(join(root, "data/other/worldgen/density_function/deep/scale.json"))! == some(String("0.5")), "a new file in a new namespace")
+    check(read_text(join(root, "pack.mcmeta"))! == some(String(meta)), "the shipped pack.mcmeta is kept")
+    // What an earlier start left there goes, and the same files make the same pack.
+    write_text(join(root, "data/sample/recipe/old.json"), "old")!
+    check(verify(world, find_packs(host).packs, "made") == first, "only this start's files are in it")
+
+    // A plugin's folder wins over its bundle, and what it adds wins over that too.
+    let local = join(settings.dir, "sample/data/sample/recipe")
+    make_dir_all(local)!
+    write_text(join(local, "item.json"), "local")!
+    _ = verify(world, find_packs(host).packs, "made")
+    remove_dir_all(join(settings.dir, "sample"))!
+    host.shutdown()
+
+    // The next start without the calls has what's shipped, also with the folder still there.
+    write(path, bundle(plain, "shipped", meta))!
+    var later = PluginHost.start(settings.copy(), [])
+    let packs = find_packs(later).packs
+    check(packs.len() == 1 and packs[0].root != root, "the shipped pack is back")
+    check(verify(world, packs, "shipped") != first, "another pack has another fingerprint")
+    later.shutdown()
+}
+
 // The plugin's bundle, with `meta` as its pack.mcmeta unless that's empty.
 fn bundle(lib: List<u8>, value: String, meta: str = "") -> List<u8> {
     var zip = Writer.new()
-    zip.add("plugin.toml", "id = \"sample\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n".to_bytes())
+    zip.add("plugin.toml", "id = \"sample\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"registries\"]\n".to_bytes())
     zip.add("native/{target()}.{native_ext()}", lib.copy())
     zip.add("data/sample/recipe/item.json", value.to_bytes())
     if not meta.is_empty() { zip.add("pack.mcmeta", String(meta).to_bytes()) }
@@ -131,6 +208,7 @@ fn beside_the_world(dir: String, lib: List<u8>) {
 fn exercise(dir: String) {
     let lib = build(dir)
     beside_the_world(dir, lib)
+    made_as_it_loads(dir, lib)
     let world = join(dir, "datapacks")
     make_dir_all(world)!
     var settings = Settings { dir: join(dir, "plugins"), cache: join(dir, "cache"), reports: join(dir, "reports"), require_trusted: true }

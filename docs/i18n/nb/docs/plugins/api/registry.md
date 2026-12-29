@@ -103,3 +103,22 @@ int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t*
 | `offset` | `u64` | Første byte som leses. Hvert kall gir opptil 1 MiB. Gå frem med antall mottatte byte til resultatet er tomt, med de samme øvrige argumentene. Les alt i ett og samme tilbakekall, siden oppskriftene kan endre seg mellom to. |
 
 Resultat: `bytes`. Antall typer og type-ID-er som VarInt, så antall oppskrifter som VarInt. Hver oppskrift har identifikator, serializerens register-ID som VarInt og data etter vanillas kodek.
+
+## data_pack_file
+
+Legger til en fil i denne pluginens egen datapack, `plugin/<id>`, som om pluginen hadde den med seg. Bruk den til filer som avhenger av pluginens konfigurasjon. Den går foran en fil pluginen har med seg på samme sti, og et nytt kall for en sti erstatter det første. Filene gjelder bare denne oppstarten, så legg dem til hver gang pluginen lastes. Med `require-trusted-plugins=true` utelates de med mindre pluginen er klarert. En plugin som legger til filer, kan ikke lastes på nytt mens serveren kjører.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | global, bare i innlastingsfasen | `registries` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `path` | `str` | Filens sti i pakken, for eksempel `data/kettle/recipe/infusion.json`. Hver del har bare små bokstaver, sifre, `_`, `-` og `.`, ellers `bad_argument`. |
+| `contents` | `bytes` | Filens byte. |
+
+Returnerer 0 når kallet lykkes.

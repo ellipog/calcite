@@ -565,6 +565,8 @@ Los archivos del `data/` de un plugin, y los de cualquier otro paquete de datos,
 
 El paquete de datos de un plugin se carga después de los paquetes del mundo, así que sus archivos ganan a los de ellos. Para que los paquetes de un mundo puedan cambiar o quitar lo que trae el plugin, como con un mod de Fabric, pon junto a su `data/`, en `plugins/<id>/` o en la raíz del paquete `.calcite`, un `pack.mcmeta` con `"calcite": {"below_world": true}` al lado de `pack`. Entonces el paquete se carga justo después del de vanilla.
 
+Un archivo que depende de la configuración del plugin se puede crear mientras el plugin carga: `data_pack_file(path, contents)` lo añade al paquete de datos del plugin para este arranque, por encima de un archivo que el plugin traiga en la misma ruta. Crea los archivos que cambian la generación del mundo a partir de lo que devuelve `worldgen_config_offer`. Es la configuración que el mundo conserva, así que sus chunks nuevos encajan con los antiguos aunque alguien cambie los ajustes.
+
 El `type` de una receta puede ser un `recipe_serializer` registrado por un plugin. El servidor solo comprueba que el archivo es un objeto con un tipo que conoce. Ningún libro de recetas muestra la receta, pero los avances y las etiquetas de recetas pueden nombrarla. El plugin lee el archivo él mismo con `live_resource`, desde su [instancia live](live-instance.md#data-packs).
 
 El servidor nunca hace una receta así en un horno ni en un cortapiedras. La hace en una mesa de trabajo, en la cuadrícula propia de un jugador y en un fabricador si la definición del serializador tiene `crafting: 1b`, como con `CustomRecipe` de Java. La instancia live del plugin dice entonces qué da una cuadrícula, en la llamada live `craft`:

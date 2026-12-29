@@ -565,6 +565,8 @@ Pliki w katalogu `data/` wtyczki oraz w każdej innej paczce danych mogą odwoł
 
 Paczka danych wtyczki ładuje się po paczkach świata, więc jej pliki mają pierwszeństwo. Aby paczki świata mogły zmieniać lub usuwać zawartość dostarczaną przez wtyczkę, tak jak w przypadku moda na platformie Fabric, umieść plik `pack.mcmeta` obok folderu `data/` w katalogu `plugins/<id>/` lub w głównym katalogu pakietu `.calcite`. W pliku obok klucza `pack` dodaj `"calcite": {"below_world": true}`. Paczka wtyczki załaduje się wtedy zaraz po paczce podstawowej gry.
 
+Plik zależny od konfiguracji wtyczki można utworzyć podczas jej ładowania: `data_pack_file(path, contents)` dodaje go do paczki danych wtyczki na czas tego uruchomienia, z pierwszeństwem przed plikiem dostarczanym przez wtyczkę pod tą samą ścieżką. Pliki zmieniające generowanie świata twórz na podstawie tego, co zwraca `worldgen_config_offer`. To konfiguracja, którą świat zachowuje, więc jego nowe chunki pasują do starych także po zmianie ustawień.
+
 Pole `type` receptury może wskazywać `recipe_serializer` zarejestrowany przez wtyczkę. Serwer sprawdza tylko, czy plik zawiera obiekt znanego typu. Receptura nie pojawia się w żadnej książce receptur, ale mogą się do niej odwoływać postępy i tagi receptur. Wtyczka sama odczytuje plik za pomocą `live_resource` ze swojej [instancji live](live-instance.md#data-packs).
 
 Serwer nigdy nie stosuje takiej receptury w piecu ani w przecinarce. Jeśli definicja serializatora zawiera `crafting: 1b`, serwer stosuje ją na stole rzemieślniczym, w siatce wytwarzania gracza i w wytwarzaczu, podobnie jak `CustomRecipe` w Javie. Wtedy instancja live wtyczki określa wynik wytwarzania dla danej siatki w wywołaniu `craft`.

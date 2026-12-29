@@ -103,3 +103,22 @@ int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t*
 | `offset` | `u64` | Pierwszy bajt do odczytania. Każde wywołanie zwraca najwyżej 1 MiB. Zwiększaj wartość o długość wyniku, aż będzie pusty, bez zmiany pozostałych argumentów. Odczytaj całość w jednym wywołaniu funkcji obsługi, bo między wywołaniami receptury mogą się zmienić. |
 
 Wynik: `bytes`. Liczba typów receptur jako VarInt i ich ID w rejestrze jako VarInt, a następnie liczba receptur jako VarInt. Każda receptura ma swój identyfikator, ID serializatora w rejestrze jako VarInt i dane z kodeka strumieniowego vanilli.
+
+## data_pack_file
+
+Dodaje plik do własnej paczki danych tej wtyczki, `plugin/<id>`, tak jakby wtyczka go dostarczała. Służy do plików zależnych od konfiguracji wtyczki. Ma pierwszeństwo przed plikiem dostarczanym przez wtyczkę pod tą samą ścieżką, a drugie wywołanie dla danej ścieżki zastępuje pierwsze. Pliki obowiązują tylko podczas tego uruchomienia, więc dodawaj je przy każdym ładowaniu wtyczki. Przy `require-trusted-plugins=true` są pomijane, chyba że wtyczka jest zaufana. Wtyczki dodającej pliki nie można przeładować w trakcie działania serwera.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.96 | global, tylko w fazie wczytywania | `registries` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `path` | `str` | Ścieżka pliku w paczce, na przykład `data/kettle/recipe/infusion.json`. Każda część zawiera tylko małe litery, cyfry, `_`, `-` i `.`, w przeciwnym razie `bad_argument`. |
+| `contents` | `bytes` | Bajty pliku. |
+
+W razie powodzenia zwraca 0.

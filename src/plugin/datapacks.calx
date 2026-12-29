@@ -1,6 +1,7 @@
 /// Plugins' data packs (CAL-1564): a plugin's `plugins/<id>/data/` or, failing that, a native
 /// bundle's cached `data/` (requiring `trusted-plugins` when `require-trusted-plugins=true`), with
-/// the `pack.mcmeta` beside either, is a data pack, `plugin/<id>`, which loads after the
+/// the `pack.mcmeta` beside either, and the files it adds with `data_pack_file` as it loads over
+/// both, is a data pack, `plugin/<id>`, which loads after the
 /// world's packs through `pack.repository` and is in the boot cache's fingerprint
 /// (`server.boot`), so recipes, loot tables, advancements, tags, functions and worldgen a plugin
 /// ships work as a world's packs do, and a warm boot stays fast until a plugin's data changes.
@@ -11,8 +12,8 @@ import plugin.bundle.{Artifact, ExtractError, Kind as ArtifactKind, PACK_META, e
 import plugin.loader.{PluginHost, Problem, Settings}
 import plugin.manifest.{Manifest, id_problem}
 import plugin.notices.{why}
-import std.fs.{Kind, kind}
-import std.path.{join}
+import std.fs.{FsError, Kind, copy, copy_dir_all, is_dir, is_file, kind, make_dir_all, remove_dir_all, write}
+import std.path.{join, parent_dir}
 import storage.symlinks.{listed, resolve}
 
 /// What `find_packs` found: each plugin's pack, in the order given, and why a plugin's `data/`
@@ -88,13 +89,57 @@ pub fn find_packs(host: PluginHost) -> Found {
     for id in host.load_order {
         let i = host.find(id) else continue
         if not host.plugins[i].enabled { continue }
-        // A plugin that writes the folder itself could make a data pack there for the next start.
-        if not host.plugins[i].manifest.writes_own_folder() and local_pack(mut out, host.settings.dir, id) { continue }
-        if (host.plugins[i].trusted or not host.settings.require_trusted) and host.plugins[i].runtime == "native" {
-            bundle_pack(mut out, id, host.plugins[i].artifact, host.settings)
+        if host.plugins[i].pack_files.is_empty() {
+            shipped_pack(mut out, host, i, id)
+        } else if host.plugins[i].trusted or not host.settings.require_trusted {
+            made_pack(mut out, host, i, id)
+        } else {
+            out.problems.push("plugin {id} isn't trusted, so the data pack files it made are left out")
+            shipped_pack(mut out, host, i, id)
         }
     }
     return out
+}
+
+// The pack a plugin comes with: its folder's or its bundle's.
+fn shipped_pack(out: mut Found, host: PluginHost, i: usize, id: String) {
+    // A plugin that writes the folder itself could make a data pack there for the next start.
+    if not host.plugins[i].manifest.writes_own_folder() and local_pack(mut out, host.settings.dir, id) { return }
+    if (host.plugins[i].trusted or not host.settings.require_trusted) and host.plugins[i].runtime == "native" {
+        bundle_pack(mut out, id, host.plugins[i].artifact, host.settings)
+    }
+}
+
+// The pack a plugin comes with and the files it added as it loaded, which win over it, made anew
+// at each start in a folder of its own. A boot cache made ahead knows only the pack it comes with,
+// and isn't used for another folder.
+fn made_pack(out: mut Found, host: PluginHost, i: usize, id: String) {
+    var shipped = Found { packs: [], problems: [] }
+    shipped_pack(mut shipped, host, i, id)
+    let refused = shipped.packs.is_empty() and not shipped.problems.is_empty()
+    out.problems.extend(shipped.problems)
+    if refused { return }
+    let from: String? = if shipped.packs.is_empty() { none } else { some(shipped.packs[0].root.copy()) }
+    let root = join(join(host.settings.cache, "made-packs"), id)
+    if let err(e) = write_pack(root, from, host.plugins[i].pack_files) {
+        out.problems.push("plugin {id}'s data pack: {e}")
+        return
+    }
+    out.packs.push(PluginPack { plugin: id.copy(), root: root })
+}
+
+fn write_pack(root: String, from: String?, files: Map<String, List<u8>>) ! FsError {
+    if is_dir(root) { try remove_dir_all(root) }
+    try make_dir_all(join(root, "data"))
+    if let shipped = from {
+        try copy_dir_all(join(shipped, "data"), join(root, "data"))
+        if is_file(join(shipped, PACK_META)) { try copy(join(shipped, PACK_META), join(root, PACK_META)) }
+    }
+    for (path, bytes) in files {
+        let file = join(root, path)
+        if let folder = parent_dir(file) { try make_dir_all(folder) }
+        try write(file, bytes)
+    }
 }
 
 /// Candidate packs used only to warm the boot cache. Actual pack selection requires successful

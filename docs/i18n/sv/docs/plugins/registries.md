@@ -565,6 +565,8 @@ Filerna i en plugins `data/`, och i alla andra datapaket, kan ange pluginens blo
 
 En plugins datapaket laddas efter världens paket, så dess filer vinner över deras. För att låta en världs paket ändra eller ta bort det som pluginen har med sig, som med en Fabric-mod, lägg en `pack.mcmeta` bredvid dess `data/`, i `plugins/<id>/` eller överst i `.calcite`-paketet, med `"calcite": {"below_world": true}` bredvid `pack`. Paketet laddas då direkt efter vanillas.
 
+En fil som beror på pluginens konfiguration kan skapas medan pluginen laddas: `data_pack_file(path, contents)` lägger till den i pluginens datapaket för den här starten, före en fil som pluginen har med sig på samma sökväg. Skapa filer som ändrar världsgenereringen utifrån det som `worldgen_config_offer` returnerar. Det är konfigurationen som världen behåller, så dess nya chunkar passar ihop med de gamla även efter att någon ändrat inställningarna.
+
 Ett recepts `type` kan vara en `recipe_serializer` som en plugin har registrerat. Servern kontrollerar bara att filen är ett objekt med en typ som den känner till. Ingen receptbok visar receptet, men framsteg och recepttaggar kan ange det. Pluginen läser själv filen med `live_resource`, från sin [liveinstans](live-instance.md#data-packs).
 
 Servern gör aldrig ett sådant recept i en ugn eller stenskärare. Den gör det i ett tillverkningsbord, en spelares eget rutnät och en tillverkare där serialiserarens definition har `crafting: 1b`, som med Javas `CustomRecipe`. Pluginens liveinstans säger då vad ett rutnät ger, i liveanropet `craft`:
