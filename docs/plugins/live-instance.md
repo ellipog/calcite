@@ -459,6 +459,7 @@ Both need `modded_clients`. It goes out once the call ends. If the call removes 
 | `live_light`, `live_biome` | Light and biome at a position. |
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Sounds, particles, level events and cracks, for the players near. |
 | `live_game_event`, `live_explode` | Tell sculk sensors, set off an explosion. |
+| `live_minecart_explode` | Sets off a TNT minecart. The damage is credited to `igniter`, or with `none` to whoever lit the cart. `speed` is in blocks per tick, or `-1.0` for the cart's own horizontal speed. With `tnt_explodes` off, the call returns false and removes only primed carts. Damage handlers can run, but the call does not fire a nested `explosion` event. |
 | `live_loot` | Rolls a loot table. |
 | `live_portal_exit` | Where a nether portal leads. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Scoreboard objectives. |

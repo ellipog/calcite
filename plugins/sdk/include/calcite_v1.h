@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 82u
-#define CALCITE_V1_ABI_VERSION 0x10052u
-#define CALCITE_V1_FN_COUNT 470u
+#define CALCITE_V1_ABI_MINOR 83u
+#define CALCITE_V1_ABI_VERSION 0x10053u
+#define CALCITE_V1_FN_COUNT 471u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2472,6 +2472,7 @@ typedef struct CalciteHostV1 {
     int32_t (*live_entity_hurt_animation)(void* host, uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
     int32_t (*game_event_info)(void* host, uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap);
     int32_t (*permission_list)(void* host, uint64_t ctx, uint32_t in_namespaces, const uint8_t* after_ptr, size_t after_len, uint32_t limit, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_minecart_explode)(void* host, uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4792,6 +4793,13 @@ CALCITE_V1_IMPORT("game_event_info") int32_t calcite_v1_game_event_info(uint64_t
  * the list has only what has been registered so far. (ID 469)
  */
 CALCITE_V1_IMPORT("permission_list") int32_t calcite_v1_permission_list(uint64_t ctx, uint32_t in_namespaces, const uint8_t* after_ptr, size_t after_len, uint32_t limit, uint8_t* out_ptr, size_t out_cap);
+/* Detonates a TNT minecart immediately. Returns true if it exploded. The cart determines the blast
+ * power. A primed cart spares rails and their supports. With `tnt_explodes` off, only a primed
+ * cart is removed and there is no blast. Gives `conflict` if a guard refuses, the cart is already
+ * going off, another region owns it this tick, or its own motion or power isn't finite. Gives
+ * `not_found` in a chunk that isn't fully loaded. (ID 470)
+ */
+CALCITE_V1_IMPORT("live_minecart_explode") int32_t calcite_v1_live_minecart_explode(uint64_t ctx, uint64_t cart, uint64_t igniter, double speed);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
