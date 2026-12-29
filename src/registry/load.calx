@@ -111,7 +111,7 @@ fn load_inner(resources: Resources, lang: own Language?, logs: mut List<Entry>, 
         if not t.read_ok {
             read_ok = false
         }
-        if t.failed {
+        if t.failed != none {
             return none
         }
     }
@@ -160,7 +160,7 @@ fn load_inner(resources: Resources, lang: own Language?, logs: mut List<Entry>, 
         if not t.read_ok {
             read_ok = false
         }
-        if t.failed {
+        if t.failed != none {
             return none
         }
         synced_unbound.push(t.unbound.copy())
@@ -173,7 +173,7 @@ fn load_inner(resources: Resources, lang: own Language?, logs: mut List<Entry>, 
         if not t.read_ok {
             read_ok = false
         }
-        if t.failed {
+        if t.failed != none {
             return none
         }
         world_unbound.push(t.unbound.copy())
@@ -227,7 +227,7 @@ fn load_inner(resources: Resources, lang: own Language?, logs: mut List<Entry>, 
         return none
     }
     // Then the reloadable registries, with the others frozen and their tags bound.
-    var read = match read_reloadables(mut codecs, registries, resources, mut problems, mut logs, mut read_ok) {
+    var read = match read_reloadables(codecs, registries, resources, mut problems, mut logs, mut read_ok) {
         ok(r) => r,
         err(_) => return none,
     }
@@ -319,7 +319,7 @@ pub fn reload_registries(resources: Resources, old: Registries, lang: own Langua
     codecs.frozen = true
     var problems = List<Problem>()
     var ignored_read_ok = true
-    var read = match read_reloadables(mut codecs, registries, resources, mut problems, mut logs, mut ignored_read_ok) {
+    var read = match read_reloadables(codecs, registries, resources, mut problems, mut logs, mut ignored_read_ok) {
         ok(r) => r,
         err(_) => return none,
     }
@@ -415,7 +415,8 @@ fn world_registries(resources: Resources, logs: mut List<Entry>) -> List<Registr
 // it's read. They're read together, in `RegistryDataLoader.RELOADABLE_REGISTRIES`' order, so an
 // entry of one can name one of another, which is checked once they're all read, as each is
 // frozen (CAL-153), the advancements among them (CAL-164); what's wrong goes in `problems`.
-fn read_reloadables(codecs: mut Codecs, registries: Registries, resources: Resources, problems: mut List<Problem>, logs: mut List<Entry>, read_ok: mut bool) -> List<Registry> ! String {
+fn read_reloadables(codecs_in: own Codecs, registries: Registries, resources: Resources, problems: mut List<Problem>, logs: mut List<Entry>, read_ok: mut bool) -> List<Registry> ! String {
+    var codecs = codecs_in
     let names: List<String> = [String("loot_table"), String("predicate"), String("context_float_provider"), String("context_int_provider"), String("item_modifier"), String("slot_source"), String("advancement"), String("recipe")]
     for n in names {
         codecs.reloading.push("minecraft:{n}")
@@ -424,33 +425,73 @@ fn read_reloadables(codecs: mut Codecs, registries: Registries, resources: Resou
     codecs.share_defs()
     var refs = Refs.new()
     var read = List<Registry>()
-    // Each registry's entries are read before any registry's tags: reading one names the others
-    // only in `refs`, and loading a registry's tags changes only that registry.
+    // Each registry's entries are read before any registry's tags, then tags load in parallel and
+    // logs/problems/errors replay per registry in exact sequential order.
     let lists = list_each(resources, names)
     var got = read_each(codecs, codecs_of, lists, registries, resources)
+    var parsed_ok = List<bool>()
+    parsed_ok.reserve(got.len())
+    for _ in 0..got.len() {
+        parsed_ok.push(false)
+    }
     var at: usize = 0
-    for k in 0..names.len() {
-        var r = try take_listed(names[k], lists[k], mut got, mut at, resources, mut refs, mut problems, mut logs, mut read_ok)
-        r.synced = true
+    for k in 0..lists.len() {
+        if lists[k].failed != none {
+            break
+        }
+        let id = Identifier { namespace: "minecraft", path: names[k].copy() }
+        var r = Registry.new(id, true)
+        let prefix_len = names[k].len() + 1
+        for f in lists[k].files {
+            let j = at
+            at += 1
+            if let bytes = got[j].bytes.take() {
+                let entry = Identifier { namespace: f.id.namespace.copy(), path: f.id.path[prefix_len..f.id.path.len() - 5] }
+                r.add(entry, some(f.pack))
+                r.contents.push(bytes)
+                parsed_ok[j] = true
+            }
+        }
         read.push(r)
     }
+    let tagged = tag_each(resources, mut read)
     var unbound = List<List<Identifier>>()
-    for t in tag_each(resources, mut read) {
-        for e in t.logs {
+    unbound.reserve(read.len())
+    at = 0
+    for k in 0..lists.len() {
+        for e in lists[k].logs {
             logs.push(e.copy())
         }
-        if not t.read_ok {
+        if let e = lists[k].failed {
+            fail e.copy()
+        }
+        let id = Identifier { namespace: "minecraft", path: names[k].copy() }
+        let prefix_len = names[k].len() + 1
+        for f in lists[k].files {
+            let j = at
+            at += 1
+            take_refs(mut refs, mut got[j].refs)
+            if not got[j].read_ok {
+                read_ok = false
+            }
+            if not parsed_ok[j] {
+                let entry = Identifier { namespace: f.id.namespace.copy(), path: f.id.path[prefix_len..f.id.path.len() - 5] }
+                let pack = resources.pack_id(f.pack)
+                add(mut problems, Problem { registry: id.copy(), element: entry.copy(), exception: "java.lang.IllegalStateException: Failed to parse {entry.to_string()} from pack {pack}\nCaused by: {got[j].cause}" })
+            }
+        }
+        for e in tagged[k].logs {
+            logs.push(e.copy())
+        }
+        if not tagged[k].read_ok {
             read_ok = false
         }
-        if t.failed {
-            fail String("tag loading failed")
+        if let e = tagged[k].failed {
+            fail e.copy()
         }
-        unbound.push(t.unbound.copy())
-    }
-    for k in 0..read.len() {
+        unbound.push(tagged[k].unbound.copy())
         read[k].synced = false
     }
-    codecs.reloading.clear()
     freeze_all(read, RELOADING, unbound, refs, mut problems)
     return read
 }
@@ -676,7 +717,7 @@ fn listed_trades(bytes: List<u8>, trades: Registry) -> List<u8> {
 struct Tagged {
     logs: List<Entry>
     unbound: List<Identifier> = List<Identifier>()
-    failed: bool = false
+    failed: String? = none
     read_ok: bool = true
 }
 
@@ -698,7 +739,7 @@ fn tag_one(resources: Resources, r: mut Registry) -> Tagged {
     var t = Tagged { logs: List<Entry>() }
     match load_tags_checked(resources, mut r, mut t.logs, mut t.read_ok) {
         ok(u) => t.unbound = u,
-        err(_) => t.failed = true,
+        err(e) => t.failed = some(e),
     }
     return t
 }
