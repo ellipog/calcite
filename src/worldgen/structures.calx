@@ -512,11 +512,31 @@ impl RingSearch {
     }
 }
 
+/// Shared pre-hashed rings data carried across `Job.Starts` without copying 128 positions per block.
+pub struct RingsData {
+    pub sets: List<usize>
+    pub lists: List<List<(i32, i32)>>
+    pub hashes: List<OpenHashSet<i64>>
+}
+
+impl RingsData {
+    pub fn from_rings(rings: Rings) -> RingsData {
+        var hashes = List<OpenHashSet<i64>>()
+        hashes.reserve(rings.lists.len())
+        for list in rings.lists {
+            hashes.push(build_ring_hash(list))
+        }
+        return RingsData { sets: rings.sets.copy(), lists: rings.lists.copy(), hashes: hashes }
+    }
+}
+
 /// Where the sets placed in rings place: each set, and its positions, as chunks, `UNKNOWN_RING`
 /// for one not yet found.
 pub struct Rings {
     pub sets: List<usize>
     pub lists: List<List<(i32, i32)>>
+    pub shared: Shared<RingsData>? = none
+    pub epoch: u64 = 0u64
 }
 
 /// `ChunkGeneratorStructureState`: the sets a world may place, and where their rings are.
@@ -539,6 +559,8 @@ pub struct StructureState {
     ring_sets: List<usize>
     ring_lists: List<List<(i32, i32)>>
     ring_hashes: List<OpenHashSet<i64>> = List<OpenHashSet<i64>>()
+    rings_shared: Shared<RingsData>? = none
+    rings_epoch: u64 = 0u64
     /// `getDimensionOrigin`: the chunk the generator's `getOrigin` gives, which a
     /// `dimension_origin` placement places at. The chunk at the origin until it's set, as a
     /// flat level's is.
@@ -635,6 +657,17 @@ impl StructureState {
 
     /// Takes the rings, made from `ring_searches`, so they aren't made here.
     pub fn set_rings(mut self, rings: own Rings) {
+        if let sh = rings.shared {
+            if self.rings_made and self.rings_epoch == rings.epoch and rings.epoch != 0u64 {
+                return
+            }
+            self.rings_shared = some(sh.copy())
+            self.rings_epoch = rings.epoch
+            self.rings_made = true
+            return
+        }
+        self.rings_shared = none
+        self.rings_epoch = 0u64
         self.ring_sets = rings.sets
         self.ring_lists = rings.lists
         var hashes = List<OpenHashSet<i64>>()
@@ -650,6 +683,14 @@ impl StructureState {
     /// or has no structure the source's biomes allow.
     pub fn ring_positions(mut self, s: Structures, biomes: mut SourceBiomes, p: Program, set: usize) -> List<(i32, i32)>? ! Thrown {
         try self.make_rings(s, mut biomes, p)
+        if let sh = self.rings_shared {
+            for i in 0..sh.value.sets.len() {
+                if sh.value.sets[i] == set {
+                    return some(sh.value.lists[i].copy())
+                }
+            }
+            return none
+        }
         for i in 0..self.ring_sets.len() {
             if self.ring_sets[i] == set {
                 return some(self.ring_lists[i].copy())
@@ -701,15 +742,23 @@ impl StructureState {
             },
             Placement.Rings { common, .. } => {
                 try self.make_rings(s, mut biomes, p)
-                var ring_i: usize? = none
-                for i in 0..self.ring_sets.len() {
-                    if self.ring_sets[i] == set {
-                        ring_i = some(i)
-                        break
+                var in_ring = false
+                if let sh = self.rings_shared {
+                    for i in 0..sh.value.sets.len() {
+                        if sh.value.sets[i] == set {
+                            in_ring = i < sh.value.hashes.len() and sh.value.hashes[i].contains(ring_key(x, z))
+                            break
+                        }
+                    }
+                } else {
+                    for i in 0..self.ring_sets.len() {
+                        if self.ring_sets[i] == set {
+                            in_ring = i < self.ring_hashes.len() and self.ring_hashes[i].contains(ring_key(x, z))
+                            break
+                        }
                     }
                 }
-                let ri = ring_i else return false
-                if ri >= self.ring_hashes.len() or not self.ring_hashes[ri].contains(ring_key(x, z)) {
+                if not in_ring {
                     return false
                 }
                 return try self.spreading_allows(s, mut biomes, p, common, x, z)
@@ -1067,8 +1116,45 @@ pub fn prepare_block_spread(s: Structures, state: StructureState, x0: i32, z0: i
                 }
             },
             Placement.Rings { .. } => {
-                status.push(0u8)
-                masks.push(0u16)
+                if state.rings_made {
+                    var mask: u16 = 0u16
+                    if let sh = state.rings_shared {
+                        for i in 0..sh.value.sets.len() {
+                            if sh.value.sets[i] == set {
+                                if i < sh.value.hashes.len() and not sh.value.hashes[i].is_empty() {
+                                    for dz in 0..4 {
+                                        for dx in 0..4 {
+                                            if sh.value.hashes[i].contains(ring_key(x0 + dx, z0 + dz)) {
+                                                mask |= u16.wrap(1u32 << u32.wrap((dz << 2) | dx))
+                                            }
+                                        }
+                                    }
+                                }
+                                break
+                            }
+                        }
+                    } else {
+                        for i in 0..state.ring_sets.len() {
+                            if state.ring_sets[i] == set {
+                                if i < state.ring_hashes.len() and not state.ring_hashes[i].is_empty() {
+                                    for dz in 0..4 {
+                                        for dx in 0..4 {
+                                            if state.ring_hashes[i].contains(ring_key(x0 + dx, z0 + dz)) {
+                                                mask |= u16.wrap(1u32 << u32.wrap((dz << 2) | dx))
+                                            }
+                                        }
+                                    }
+                                }
+                                break
+                            }
+                        }
+                    }
+                    status.push(if mask == 0u16 { 1u8 } else { 2u8 })
+                    masks.push(mask)
+                } else {
+                    status.push(0u8)
+                    masks.push(0u16)
+                }
             },
         }
     }
@@ -1147,11 +1233,11 @@ fn create_structures_opt(w: mut StructureWorld, pools: mut Pools, zip: Data, s: 
                     Placement.RandomSpread { common, .. } => {
                         allowed_chunk = try state.spreading_allows(s, mut w.biomes, w.functions.value.program, common, x, z)
                     },
+                    Placement.Rings { common, .. } => {
+                        allowed_chunk = try state.spreading_allows(s, mut w.biomes, w.functions.value.program, common, x, z)
+                    },
                     Placement.DimensionOrigin => {
                         allowed_chunk = true
-                    },
-                    _ => {
-                        allowed_chunk = try state.is_structure_chunk(s, mut w.biomes, w.functions.value.program, set, x, z)
                     },
                 }
             } else {
