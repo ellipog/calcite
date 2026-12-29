@@ -1510,6 +1510,49 @@ impl SectionStates {
     }
 }
 
+fn section_states_to_bytes(states: SectionStates, table: List<u8>, out: mut List<u8>) -> i32 {
+    match states {
+        SectionStates.One(s) => return i32(table[usize(s)]),
+        SectionStates.Kept(c) => {
+            if c.bits() == 0 {
+                return i32(table[usize(c.get_at(0))])
+            }
+            c.map_into(table, mut out)
+            return -1
+        },
+        SectionStates.Each(all) => {
+            let n = all.len()
+            out.clear()
+            if n == 0 {
+                return -1
+            }
+            if out.capacity() < n {
+                out.reserve(n)
+            }
+            unsafe {
+                out.set_len(n)
+                let sp = all.as_ptr()
+                let tp = table.as_ptr()
+                let op = out.as_mut_ptr()
+                let first = tp.add(usize(sp.read())).read()
+                op.write(first)
+                var same = true
+                for i in 1usize..n {
+                    let b = tp.add(usize(sp.add(i).read())).read()
+                    op.add(i).write(b)
+                    if b != first {
+                        same = false
+                    }
+                }
+                if same {
+                    return i32(first)
+                }
+            }
+            return -1
+        },
+    }
+}
+
 /// The states of the section at `section_y` of `chunk`, as `Chunk.block` reads them: air in a
 /// section of only air and outside the chunk's sections, and otherwise the section's own (D244).
 pub fn section_states(chunk: Chunk, section_y: i32) -> SectionStates {
@@ -1559,9 +1602,32 @@ pub interface LightChunks {
                 c.map_into(table, mut out)
             },
             SectionStates.Each(all) => {
+                let n = all.len()
                 out.clear()
-                for s in all {
-                    out.push(table[usize(s)])
+                if n == 0 {
+                    return -1
+                }
+                if out.capacity() < n {
+                    out.reserve(n)
+                }
+                unsafe {
+                    out.set_len(n)
+                    let sp = all.as_ptr()
+                    let tp = table.as_ptr()
+                    let op = out.as_mut_ptr()
+                    let first = tp.add(usize(sp.read())).read()
+                    op.write(first)
+                    var same = true
+                    for i in 1usize..n {
+                        let b = tp.add(usize(sp.add(i).read())).read()
+                        op.add(i).write(b)
+                        if b != first {
+                            same = false
+                        }
+                    }
+                    if same {
+                        return i32(first)
+                    }
                 }
             },
         }
@@ -2317,8 +2383,8 @@ struct Storage {
     section_at: List<i64> = List<i64>()
 }
 
-// Max `Owned` slots kept uncompacted in `Storage.hot_ring` (128 * 2 KiB = 256 KiB).
-const HOT_OWNED_CAP: usize = 128
+// Max `Owned` slots kept uncompacted in `Storage.hot_ring` (1024 * 2 KiB = 2 MiB).
+const HOT_OWNED_CAP: usize = 1024
 
 // Where a section's slot is kept at hand.
 fn cache_place(section: i64) -> usize {
@@ -3340,7 +3406,7 @@ impl RingQueue {
         if self.head == self.tail {
             self.head = 0
             self.tail = 0
-            if self.buf.len() > 4096usize {
+            if self.buf.len() > 65536usize {
                 self.buf = List<i64>()
                 self.mask = 0
             }
@@ -3349,16 +3415,20 @@ impl RingQueue {
 
     fn grow(mut self) {
         let old_cap = self.buf.len()
-        let new_cap = if old_cap == 0 { 256usize } else { old_cap * 2 }
-        var next: List<i64> = [0i64; new_cap]
+        let new_cap = if old_cap == 0 { 512usize } else { old_cap * 2 }
+        var next = List<i64>()
+        next.reserve(new_cap)
         let len = self.tail - self.head
-        if len > 0 {
-            unsafe {
+        unsafe {
+            next.set_len(new_cap)
+            if len > 0 {
+                let start = self.head & self.mask
+                let first = (old_cap - start).min(len)
                 let src = self.buf.as_ptr()
                 let dst = next.as_mut_ptr()
-                let m = self.mask
-                for i in 0..len {
-                    dst.add(i).write(src.add((self.head + i) & m).read())
+                _ = memcpy(dst.addr().to_ptr<u8>(), src.add(start).addr().to_ptr<u8>(), first * 8usize)
+                if len > first {
+                    _ = memcpy(dst.add(first).addr().to_ptr<u8>(), src.addr().to_ptr<u8>(), (len - first) * 8usize)
                 }
             }
         }
@@ -3409,7 +3479,7 @@ impl PairRingQueue {
         if self.head == self.tail {
             self.head = 0
             self.tail = 0
-            if self.nodes.len() > 4096usize {
+            if self.nodes.len() > 65536usize {
                 self.nodes = List<i64>()
                 self.entries = List<i64>()
                 self.mask = 0
@@ -3420,20 +3490,27 @@ impl PairRingQueue {
     fn grow(mut self) {
         let old_cap = self.nodes.len()
         let new_cap = if old_cap == 0 { 512usize } else { old_cap * 2 }
-        var next_nodes: List<i64> = [0i64; new_cap]
-        var next_entries: List<i64> = [0i64; new_cap]
+        var next_nodes = List<i64>()
+        var next_entries = List<i64>()
+        next_nodes.reserve(new_cap)
+        next_entries.reserve(new_cap)
         let len = self.tail - self.head
-        if len > 0 {
-            unsafe {
+        unsafe {
+            next_nodes.set_len(new_cap)
+            next_entries.set_len(new_cap)
+            if len > 0 {
+                let start = self.head & self.mask
+                let first = (old_cap - start).min(len)
                 let sn = self.nodes.as_ptr()
                 let se = self.entries.as_ptr()
                 let dn = next_nodes.as_mut_ptr()
                 let de = next_entries.as_mut_ptr()
-                let m = self.mask
-                for i in 0..len {
-                    let at = (self.head + i) & m
-                    dn.add(i).write(sn.add(at).read())
-                    de.add(i).write(se.add(at).read())
+                _ = memcpy(dn.addr().to_ptr<u8>(), sn.add(start).addr().to_ptr<u8>(), first * 8usize)
+                _ = memcpy(de.addr().to_ptr<u8>(), se.add(start).addr().to_ptr<u8>(), first * 8usize)
+                if len > first {
+                    let rest = len - first
+                    _ = memcpy(dn.add(first).addr().to_ptr<u8>(), sn.addr().to_ptr<u8>(), rest * 8usize)
+                    _ = memcpy(de.add(first).addr().to_ptr<u8>(), se.addr().to_ptr<u8>(), rest * 8usize)
                 }
             }
         }
@@ -3459,6 +3536,7 @@ struct BytesCache {
     bytes_owner: List<u32> = List<u32>()
     bytes_ptrs: List<usize> = List<usize>()
     bytes_all_current: bool = false
+    scratch: List<u8> = List<u8>()
     kept: Map<i64, u32> = Map<i64, u32>()
     kept_cols: OpenHashMap<i64, u32> = OpenHashMap<i64, u32>(64, 0.5)
     spare: List<u32> = List<u32>()
@@ -3466,11 +3544,11 @@ struct BytesCache {
     epoch: u32 = 0
 }
 
-// How many sections' bytes of light properties are kept between runs before clock eviction.
-const BYTES_KEPT: usize = 256
-// Hard cap on pooled byte buffers (never grows past this mid-run; trimmed to `BYTES_KEPT`).
-const BYTES_POOL_CAP: usize = 256
-// In `bytes_of`, a section whose blocks all have the byte it's added to.
+// How many mixed sections' bytes of light properties are kept between runs before trimming.
+const BYTES_KEPT: usize = 1024
+// Hard cap on pooled mixed byte buffers mid-run (trimmed to `BYTES_KEPT` at end of run).
+const BYTES_POOL_CAP: usize = 2048
+// In `bytes_of` and `kept`, a section whose blocks all have the byte it's added to.
 const ONE_BYTE: u32 = 1073741824
 
 impl BytesCache {
@@ -3558,10 +3636,26 @@ impl BytesCache {
     fn forget_bytes(mut self, section: i64) {
         if let at = self.kept.remove(section) {
             self.dec_kept_col(section)
-            self.bytes_ptrs[usize(at)] = 0usize
-            self.bytes_owner[usize(at)] = NO_SLOT
-            self.bytes_read[usize(at)] = 0u32
-            self.spare.push(at)
+            if at < ONE_BYTE {
+                self.bytes_ptrs[usize(at)] = 0usize
+                self.bytes_owner[usize(at)] = NO_SLOT
+                self.bytes_read[usize(at)] = 0u32
+                self.spare.push(at)
+            }
+        }
+    }
+
+    fn patch_byte(mut self, section: i64, index: i32, byte: u8) {
+        let at = self.kept.get(section) else return
+        if at >= ONE_BYTE {
+            if at != ONE_BYTE + u32(byte) {
+                _ = self.kept.remove(section)
+                self.dec_kept_col(section)
+            }
+            return
+        }
+        unsafe {
+            self.bytes[usize(at)].as_mut_ptr().add(usize.wrap(index)).write(byte)
         }
     }
 
@@ -3576,6 +3670,7 @@ impl BytesCache {
         self.bytes_owner = List<u32>()
         self.bytes_ptrs = List<usize>()
         self.bytes_all_current = false
+        self.scratch = List<u8>()
         self.kept = Map<i64, u32>()
         self.kept_cols = OpenHashMap<i64, u32>(64, 0.5)
         self.spare = List<u32>()
@@ -3592,7 +3687,7 @@ impl BytesCache {
         for at in BYTES_KEPT..self.bytes.len() {
             let section = self.bytes_section[at]
             if let kept = self.kept.get(section) {
-                if usize(kept) == at {
+                if kept < ONE_BYTE and usize(kept) == at {
                     _ = self.kept.remove(section)
                     self.dec_kept_col(section)
                 }
@@ -3721,7 +3816,7 @@ impl Engine {
         if of >= ONE_BYTE {
             return i32.wrap(of - ONE_BYTE)
         }
-        return i32(cache.bytes[usize(of)][usize.wrap(index)])
+        return unsafe { i32(cache.bytes_ptrs.as_ptr().add(usize(of)).read().to_ptr<u8>().add(usize.wrap(index)).read()) }
     }
 
     // Reads the light properties of the section in `slot` for this run, as `state_in` reads its
@@ -3733,27 +3828,68 @@ impl Engine {
         }
         let section = self.storage.section_at[slot]
         if let kept = cache.kept.get(section) {
+            if kept >= ONE_BYTE {
+                self.bytes_of[slot] = kept
+                self.bytes_at[slot] = cache.epoch
+                return
+            }
             cache.bytes_read[usize(kept)] = cache.epoch
             cache.bytes_owner[usize(kept)] = u32.wrap(slot)
             self.bytes_of[slot] = kept
             self.bytes_at[slot] = cache.epoch
             return
         }
-        let at = cache.spare_bytes(mut self.bytes_at)
-        let one = chunks.light_bytes(x_of(section), y_of(section), z_of(section), states.data.value.bytes, mut cache.bytes[usize(at)])
+        let has_free = not cache.spare.is_empty() or cache.bytes.len() < BYTES_POOL_CAP
+        var direct_at: u32 = NO_SLOT
+        var one = -1
+        if has_free {
+            direct_at = cache.spare_bytes(mut self.bytes_at)
+            if slot < self.read_at.len() and self.read_at[slot] == self.reads {
+                one = section_states_to_bytes(self.read[usize(self.read_index[slot])], states.data.value.bytes, mut cache.bytes[usize(direct_at)])
+            } else {
+                one = chunks.light_bytes(x_of(section), y_of(section), z_of(section), states.data.value.bytes, mut cache.bytes[usize(direct_at)])
+            }
+        } else {
+            if slot < self.read_at.len() and self.read_at[slot] == self.reads {
+                one = section_states_to_bytes(self.read[usize(self.read_index[slot])], states.data.value.bytes, mut cache.scratch)
+            } else {
+                one = chunks.light_bytes(x_of(section), y_of(section), z_of(section), states.data.value.bytes, mut cache.scratch)
+            }
+        }
         if one == NO_CHUNK {
             self.bytes_of[slot] = ONE_BYTE + u32(states.data.value.bytes[usize(BEDROCK)])
-            cache.bytes_ptrs[usize(at)] = 0usize
-            cache.bytes_read[usize(at)] = 0u32
-            cache.bytes_owner[usize(at)] = NO_SLOT
-            cache.spare.push(at)
+            if direct_at != NO_SLOT {
+                cache.bytes_ptrs[usize(direct_at)] = 0usize
+                cache.bytes_read[usize(direct_at)] = 0u32
+                cache.bytes_owner[usize(direct_at)] = NO_SLOT
+                cache.spare.push(direct_at)
+            }
         } else if one >= 0 {
-            self.bytes_of[slot] = ONE_BYTE + u32.wrap(one)
-            cache.bytes_ptrs[usize(at)] = 0usize
-            cache.bytes_read[usize(at)] = 0u32
-            cache.bytes_owner[usize(at)] = NO_SLOT
-            cache.spare.push(at)
+            let encoded = ONE_BYTE + u32.wrap(one)
+            self.bytes_of[slot] = encoded
+            cache.kept.insert(section, encoded)
+            cache.inc_kept_col(section)
+            if direct_at != NO_SLOT {
+                cache.bytes_ptrs[usize(direct_at)] = 0usize
+                cache.bytes_read[usize(direct_at)] = 0u32
+                cache.bytes_owner[usize(direct_at)] = NO_SLOT
+                cache.spare.push(direct_at)
+            }
         } else {
+            let at = if direct_at != NO_SLOT {
+                direct_at
+            } else {
+                let ev = cache.spare_bytes(mut self.bytes_at)
+                let n = cache.scratch.len()
+                if cache.bytes[usize(ev)].capacity() < n {
+                    cache.bytes[usize(ev)].reserve(n)
+                }
+                unsafe {
+                    cache.bytes[usize(ev)].set_len(n)
+                    _ = memcpy(cache.bytes[usize(ev)].as_mut_ptr(), cache.scratch.as_ptr(), n)
+                }
+                ev
+            }
             self.bytes_of[slot] = at
             cache.bytes_section[usize(at)] = section
             cache.bytes_read[usize(at)] = cache.epoch
@@ -5403,13 +5539,13 @@ impl Light {
     /// vanilla's light thread was handed for it, `updateSectionStatus` and `checkBlock`, one each.
     pub fn block_set(mut self, states: LightStates, chunk: Chunk, sources: mut SkySources, chunk_x: i32, chunk_z: i32, x: i32, y: i32, z: i32, old: u32, new: u32, was_empty: bool) -> i32 {
         var tasks = 0
-        self.forget_section_bytes(chunk_x, y >> 4, chunk_z)
         let empty = chunk.section_only_air(usize.wrap((y - chunk.min_y()) >> 4))
         if empty != was_empty {
             self.update_section_status(chunk_x, y >> 4, chunk_z, empty)
             tasks += 1
         }
         if states.differ(old, new) {
+            self.bytes_cache.patch_byte(section_node(chunk_x, y >> 4, chunk_z), index_in(x, y, z), states.data.value.bytes[usize(new)])
             _ = sources.update(chunk, states, x, y, z)
             self.check_block(chunk_x * 16 + x, y, chunk_z * 16 + z)
             tasks += 1
