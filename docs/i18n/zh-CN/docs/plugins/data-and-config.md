@@ -95,6 +95,31 @@ greeting = "Welcome back"
 
 字段变化时，提高 `version`：`@save(per: Owner.Player, version: 2, migrator: "upgrade")`。以旧版本保存的记录在读取之前会传给 `@migrate` 函数 `upgrade(from: i32, m: mut LinkedMap<String, Tag>) ! String`。重命名的字段可以用 `@was("old")` 继续读取旧名称。以比插件更新的版本保存的记录不会被读取：`of` 会在日志中记录原因，并以 `bad_layout` 失败。
 
+## 按键存取持久化数据 {#persistent-data-by-key}
+
+如果键会在运行时变化，可以使用 `calcite.persistent_data`。`PersistentData.new()` 创建一个空容器。`load(ctx, per)` 和 `save(ctx, per)` 为每个插件和所有者的组合单独保存一条记录，与 `@save` 分开。请传入 `calcite.kit` 中的 `Per`。这些操作需要 `persistence` 权限，每条记录上限为 1 MiB。在全局实例中，`load_player` 和 `save_player` 接受 UUID，也能访问离线玩家的数据。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.kit.{Per}
+import calcite.persistent_data.{PersistentData}
+
+pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError {
+    let profile = try PersistentData.load(ctx, Per.Player(player))
+    let rank = try profile.get_or("craft/rank", 0i32)
+    var data = try PersistentData.from_item(ctx, item)
+    try data.set("made_at_rank", rank)
+    try data.write_item(ctx, mut item)
+}
+```
+
+路径可以写成 `craft/rank`，只允许使用 ASCII 小写字母、数字、`_`、`-`、`.` 和 `/`。对于物品，`write_item` 会替换 `custom_data` 中属于本插件命名空间的有效路径，保留其他键。写入槽位前，先构建[编辑后的物品](inventories.md)。客户端可以看到这些数据，请将用于判定的权威值保存在服务端。
+
+`set` 和 `get<T>` 使用 `Nbt`，支持列表和嵌套容器。字符串使用 `set_string` 和 `get_string`，数组和其他原始标签使用 `set_tag` 和 `tag`。`keys()` 返回当前键的快照。`has` 检查路径是否存在，`has_type` 检查存储的 `DataKind`。路径不存在时，返回 `none` 或传给 `get_or` 的默认值。类型不匹配时会返回 `bad_layout`，即使只是整数位宽不同。
+
+`copy_to(mut target, false)` 会保留已有值。传入 `true` 可覆盖同名键的值。`bytes()` 将数据编码为一个使用相对路径的无名 NBT 复合标签。`read_bytes(bytes)` 替换原有内容，`read_bytes(bytes, false)` 则合并数据，遇到同名键时采用读入的值。容器最多嵌套 64 层，编码后的大小和计入的内存用量各不得超过 2 MiB。导入失败时原有内容保持不变。
+
 ## 数据调用 {#data-calls}
 
 这些调用在区域和全局实例中可用，需要 `persistence`。

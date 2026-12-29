@@ -95,6 +95,31 @@ greeting = "Welcome back"
 
 フィールドを変えたら `version` を上げます：`@save(per: Owner.Player, version: 2, migrator: "upgrade")`。古いバージョンで保存されたレコードは、読み取られる前に `@migrate` 関数 `upgrade(from: i32, m: mut LinkedMap<String, Tag>) ! String` に渡されます。名前を変えたフィールドは、`@was("old")` で古い名前を読み続けられます。プラグインより新しいバージョンで保存されたレコードは読み取られません：`of` は理由をログに出力し、`bad_layout` で失敗します。
 
+## キーごとの永続データ {#persistent-data-by-key}
+
+実行時にキーが変わる場合は `calcite.persistent_data` を使います。`PersistentData.new()` は空のコンテナを作ります。`load(ctx, per)` と `save(ctx, per)` は、プラグインと所有者の組み合わせごとに `@save` とは別のレコードを 1 件使います。`calcite.kit` の `Per` を渡してください。`persistence` 権限が必要で、レコードの上限は 1 MiB です。グローバルインスタンスでは `load_player` と `save_player` に UUID を渡せば、オフラインのプレイヤーのデータも扱えます。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.kit.{Per}
+import calcite.persistent_data.{PersistentData}
+
+pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError {
+    let profile = try PersistentData.load(ctx, Per.Player(player))
+    let rank = try profile.get_or("craft/rank", 0i32)
+    var data = try PersistentData.from_item(ctx, item)
+    try data.set("made_at_rank", rank)
+    try data.write_item(ctx, mut item)
+}
+```
+
+パスには `craft/rank` のように ASCII の英小文字、数字、`_`、`-`、`.`、`/` を使います。アイテムに対して `write_item` を呼ぶと、`custom_data` の自分のプラグインの名前空間にある有効なパスを置き換えます。他のキーはそのまま残ります。スロットに書き込む前に[編集したアイテム](inventories.md)をビルドしてください。クライアントからも見えるデータなので、判定の基準になる値はサーバーに保存してください。
+
+`set` と `get<T>` は `Nbt` を使い、リストや入れ子のコンテナも扱えます。文字列には `set_string` と `get_string`、配列やその他の生のタグには `set_tag` と `tag` を使います。`keys()` はその時点のキーの一覧を返します。`has` はパスの有無を、`has_type` は格納された `DataKind` を調べます。パスがなければ `none` または `get_or` に渡した既定値を返します。整数のビット幅だけが違う場合も、型が合わなければ `bad_layout` になります。
+
+`copy_to(mut target, false)` は既存の値を保持します。同じキーの値を上書きするには `true` を渡します。`bytes()` は相対パスを持つ無名の NBT 複合タグを 1 つエンコードします。`read_bytes(bytes)` は内容を置き換え、`read_bytes(bytes, false)` は同じキーの場合に読み込んだ値を優先してマージします。コンテナの入れ子は 64 段までで、エンコード後のサイズと計上されるメモリの上限はそれぞれ 2 MiB です。読み込みに失敗しても内容は変わりません。
+
 ## データの呼び出し {#data-calls}
 
 これらはリージョンとグローバルインスタンスで使え、`persistence` が必要です。

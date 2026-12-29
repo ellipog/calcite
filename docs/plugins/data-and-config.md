@@ -95,6 +95,31 @@ They're wrappers for the SDK's `load`, `save` and `forget`, which take any type 
 
 When the fields change, raise `version`: `@save(per: Owner.Player, version: 2, migrator: "upgrade")`. A record stored at an older version is passed to the `@migrate` function `upgrade(from: i32, m: mut LinkedMap<String, Tag>) ! String` before it's read. A renamed field can keep reading its old name with `@was("old")`. A record stored at a newer version than the plugin's isn't read: `of` logs why and fails with `bad_layout`.
 
+## Persistent data by key
+
+Use `calcite.persistent_data` when the keys vary at runtime. `PersistentData.new()` starts empty. `load(ctx, per)` and `save(ctx, per)` use one saved record per plugin and owner, separate from `@save`. Pass a `Per` from `calcite.kit`. The `persistence` capability and the 1 MiB record limit apply. In the global instance, `load_player` and `save_player` use a UUID and work offline too.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.kit.{Per}
+import calcite.persistent_data.{PersistentData}
+
+pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError {
+    let profile = try PersistentData.load(ctx, Per.Player(player))
+    let rank = try profile.get_or("craft/rank", 0i32)
+    var data = try PersistentData.from_item(ctx, item)
+    try data.set("made_at_rank", rank)
+    try data.write_item(ctx, mut item)
+}
+```
+
+Use paths like `craft/rank` with lowercase ASCII letters, digits, `_`, `-`, `.` or `/`. On items, `write_item` replaces the valid paths in your plugin’s namespace in `custom_data`. Other keys survive. Build the [edited item](inventories.md) before writing it to a slot. Clients can see this data. Keep authoritative values on the server.
+
+`set` and `get<T>` use `Nbt`, including lists and nested containers. Use `set_string` and `get_string` for strings, `set_tag` and `tag` for arrays and other raw tags. `keys()` returns a snapshot. `has` checks presence and `has_type` checks the stored `DataKind`. A missing path gives `none` or the fallback passed to `get_or`. A wrong type, even a different integer width, gives `bad_layout`.
+
+`copy_to(mut target, false)` keeps existing values. Pass `true` to overwrite matches. `bytes()` encodes one unnamed NBT compound with relative paths. `read_bytes(bytes)` replaces the contents and `read_bytes(bytes, false)` merges, keeping incoming values on conflicts. The limit is 64 nested containers and 2 MiB both encoded and accounted. A failed import leaves the contents unchanged.
+
 ## Data calls
 
 These work in a region and the global instance, and need `persistence`.

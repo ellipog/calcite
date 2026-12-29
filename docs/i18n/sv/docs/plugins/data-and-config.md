@@ -95,6 +95,31 @@ De omsluter SDK:ns `load`, `save` och `forget`, som tar vilken typ som helst som
 
 När fälten ändras, höj `version`: `@save(per: Owner.Player, version: 2, migrator: "upgrade")`. En post som lagrats med en äldre version skickas till `@migrate`-funktionen `upgrade(from: i32, m: mut LinkedMap<String, Tag>) ! String` innan den läses. Ett fält som bytt namn kan fortsätta läsa sitt gamla namn med `@was("old")`. En post som lagrats med en nyare version än pluginens läses inte: `of` loggar varför och misslyckas med `bad_layout`.
 
+## Beständiga data per nyckel {#persistent-data-by-key}
+
+Använd `calcite.persistent_data` när nycklarna varierar under körning. `PersistentData.new()` skapar en tom behållare. `load(ctx, per)` och `save(ctx, per)` använder en sparad post per insticksprogram och ägare, separat från `@save`. Skicka in ett `Per` från `calcite.kit`. Det kräver `persistence` och gränsen är 1 MiB per post. I den globala instansen använder `load_player` och `save_player` ett UUID och fungerar även för frånkopplade spelare.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.kit.{Per}
+import calcite.persistent_data.{PersistentData}
+
+pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError {
+    let profile = try PersistentData.load(ctx, Per.Player(player))
+    let rank = try profile.get_or("craft/rank", 0i32)
+    var data = try PersistentData.from_item(ctx, item)
+    try data.set("made_at_rank", rank)
+    try data.write_item(ctx, mut item)
+}
+```
+
+Använd sökvägar som `craft/rank` med små ASCII-bokstäver, siffror, `_`, `-`, `.` eller `/`. På föremål ersätter `write_item` de giltiga sökvägarna i insticksprogrammets namnrymd i `custom_data`. Övriga nycklar finns kvar. Bygg det [redigerade föremålet](inventories.md) innan du skriver det till en plats. Klienter kan se dessa data. Behåll de värden som styr spelet på servern.
+
+`set` och `get<T>` använder `Nbt`, även för listor och nästlade behållare. Använd `set_string` och `get_string` för strängar, `set_tag` och `tag` för arrayer och andra råa taggar. `keys()` ger en ögonblicksbild. `has` kontrollerar om sökvägen finns och `has_type` kontrollerar lagrad `DataKind`. Om sökvägen saknas får du `none` eller standardvärdet som skickades till `get_or`. Fel typ ger `bad_layout` även om bara heltalsbredden skiljer sig.
+
+`copy_to(mut target, false)` behåller befintliga värden. Skicka in `true` för att skriva över värden med samma nyckel. `bytes()` kodar en namnlös sammansatt NBT-tagg med relativa sökvägar. `read_bytes(bytes)` ersätter innehållet och `read_bytes(bytes, false)` slår ihop data och väljer de inlästa värdena vid konflikter. Gränsen är 64 nästlade behållare och 2 MiB för både kodade data och beräknad minnesanvändning. Om importen misslyckas förblir innehållet oförändrat.
+
 ## Dataanrop {#data-calls}
 
 Dessa fungerar i en region och i den globala instansen, och kräver `persistence`.

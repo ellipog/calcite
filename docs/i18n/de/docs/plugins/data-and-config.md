@@ -95,6 +95,31 @@ Die Methoden rufen die SDK-Funktionen `load`, `save` und `forget` auf. Diese akz
 
 Wenn du Felder änderst, erhöhe `version`, etwa mit `@save(per: Owner.Player, version: 2, migrator: "upgrade")`. Vor dem Lesen eines älteren Datensatzes übergibt ihn der Host an die mit `@migrate` markierte Funktion `upgrade(from: i32, m: mut LinkedMap<String, Tag>) ! String`. Mit `@was("old")` kannst du ein umbenanntes Feld weiterhin unter seinem alten Namen einlesen. Ist die gespeicherte Version neuer als die vom Plugin unterstützte, lässt sich der Datensatz nicht lesen. `of` protokolliert den Grund und schlägt mit `bad_layout` fehl.
 
+## Persistente Daten nach Schlüssel {#persistent-data-by-key}
+
+Wenn die Schlüssel erst zur Laufzeit feststehen, nutze `calcite.persistent_data`. `PersistentData.new()` erzeugt einen leeren Container. `load(ctx, per)` und `save(ctx, per)` verwenden pro Plugin und Besitzer einen eigenen gespeicherten Datensatz, getrennt von `@save`. Übergib ein `Per` aus `calcite.kit`. Dafür brauchst du `persistence`. Ein Datensatz darf höchstens 1 MiB groß sein. In der globalen Instanz funktionieren `load_player` und `save_player` per UUID auch für Spieler, die offline sind.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.kit.{Per}
+import calcite.persistent_data.{PersistentData}
+
+pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError {
+    let profile = try PersistentData.load(ctx, Per.Player(player))
+    let rank = try profile.get_or("craft/rank", 0i32)
+    var data = try PersistentData.from_item(ctx, item)
+    try data.set("made_at_rank", rank)
+    try data.write_item(ctx, mut item)
+}
+```
+
+Verwende Pfade wie `craft/rank` mit ASCII-Kleinbuchstaben, Ziffern, `_`, `-`, `.` oder `/`. Bei Gegenständen ersetzt `write_item` die gültigen Pfade im Namensraum deines Plugins in `custom_data`. Andere Schlüssel bleiben erhalten. Erstelle zuerst den [bearbeiteten Gegenstand](inventories.md), bevor du ihn in einen Slot schreibst. Clients können diese Daten sehen. Bewahre maßgebliche Werte auf dem Server auf.
+
+`set` und `get<T>` verwenden `Nbt`, auch für Listen und verschachtelte Container. Nutze `set_string` und `get_string` für Zeichenketten, `set_tag` und `tag` für Arrays und andere rohe Tags. `keys()` liefert eine Momentaufnahme. `has` prüft, ob der Pfad existiert, und `has_type` prüft den gespeicherten `DataKind`. Fehlt der Pfad, erhältst du `none` oder den an `get_or` übergebenen Ersatzwert. Ein falscher Typ, selbst eine andere Ganzzahlbreite, ergibt `bad_layout`.
+
+`copy_to(mut target, false)` behält vorhandene Werte bei. Mit `true` werden übereinstimmende Schlüssel überschrieben. `bytes()` kodiert ein einzelnes unbenanntes NBT-Compound mit relativen Pfaden. `read_bytes(bytes)` ersetzt den Inhalt. `read_bytes(bytes, false)` führt die Daten zusammen und übernimmt bei Konflikten die eingelesenen Werte. Die Grenzen liegen bei 64 verschachtelten Containern und jeweils 2 MiB für die Kodierung und den angerechneten Speicher. Bei einem fehlgeschlagenen Import bleibt der Inhalt unverändert.
+
 ## Aufrufe für den Datenzugriff {#data-calls}
 
 Diese Aufrufe stehen dir in Regionen und in der globalen Instanz zur Verfügung. Du brauchst dafür `persistence`.

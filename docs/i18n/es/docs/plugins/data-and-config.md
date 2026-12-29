@@ -95,6 +95,31 @@ Envuelven `load`, `save` y `forget` del SDK, que aceptan cualquier tipo que impl
 
 Cuando cambian los campos, sube `version`: `@save(per: Owner.Player, version: 2, migrator: "upgrade")`. Un registro guardado con una versión anterior se pasa a la función `@migrate` `upgrade(from: i32, m: mut LinkedMap<String, Tag>) ! String` antes de leerlo. Un campo renombrado puede seguir leyendo su nombre anterior con `@was("old")`. Un registro guardado con una versión más nueva que la del plugin no se lee: `of` escribe el motivo en el log y falla con `bad_layout`.
 
+## Datos persistentes por clave {#persistent-data-by-key}
+
+Usa `calcite.persistent_data` cuando las claves varíen en tiempo de ejecución. `PersistentData.new()` crea un contenedor vacío. `load(ctx, per)` y `save(ctx, per)` usan un registro guardado por plugin y propietario, independiente de `@save`. Pasa un `Per` de `calcite.kit`. Se requiere la capacidad `persistence` y el límite es de 1 MiB por registro. En la instancia global, `load_player` y `save_player` usan un UUID y también funcionan con jugadores desconectados.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.kit.{Per}
+import calcite.persistent_data.{PersistentData}
+
+pub fn mark_rank(ctx: RegionCtx, player: Player, item: mut ItemEdit) ! AbiError {
+    let profile = try PersistentData.load(ctx, Per.Player(player))
+    let rank = try profile.get_or("craft/rank", 0i32)
+    var data = try PersistentData.from_item(ctx, item)
+    try data.set("made_at_rank", rank)
+    try data.write_item(ctx, mut item)
+}
+```
+
+Usa rutas como `craft/rank` con letras ASCII minúsculas, dígitos, `_`, `-`, `.` o `/`. En los objetos, `write_item` reemplaza las rutas válidas del espacio de nombres de tu plugin en `custom_data`. Las demás claves se conservan. Construye el [objeto editado](inventories.md) antes de escribirlo en una ranura. Los clientes pueden ver estos datos. Conserva los valores de referencia en el servidor.
+
+`set` y `get<T>` usan `Nbt`, que admite listas y contenedores anidados. Usa `set_string` y `get_string` para cadenas, `set_tag` y `tag` para arreglos y otras etiquetas sin procesar. `keys()` devuelve una instantánea. `has` comprueba si existe la ruta y `has_type` comprueba el `DataKind` almacenado. Una ruta ausente devuelve `none` o el valor predeterminado que se pasó a `get_or`. Si el tipo es incorrecto, incluso si solo cambia el ancho de un entero, se obtiene `bad_layout`.
+
+`copy_to(mut target, false)` conserva los valores existentes. Pasa `true` para sobrescribir los que coincidan. `bytes()` codifica un único compuesto NBT sin nombre con rutas relativas. `read_bytes(bytes)` sustituye el contenido y `read_bytes(bytes, false)` lo combina dando prioridad a los valores entrantes en caso de conflicto. El límite es de 64 contenedores anidados y 2 MiB tanto para los datos codificados como para la memoria contabilizada. Si la importación falla, el contenido queda intacto.
+
 ## Llamadas de datos {#data-calls}
 
 Funcionan en una región y en la instancia global, y requieren `persistence`.
