@@ -83,6 +83,21 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `text_parse` | `<green>Hi <bold>{name}` などのマークアップから作った、NBT 形式のテキストコンポーネント。`kit.Text.parse` がこれをラップしています。 | ワールド生成ワーカーでは `unsupported`。 |
 | `text_plain` | コンポーネントのプレーンテキスト。翻訳は、サーバーのログと同じく英語になります。バニラにないキーでは、コンポーネントのフォールバック、またはキーそのものになります。起動時のプラグインの読み込み中は、バニラのテキストがまだ読み込まれていないため、翻訳は常にフォールバックかキーになります。 | バイト列がテキストコンポーネントでなければ `bad_argument`。ワールド生成ワーカーでは `unsupported`。 |
 
+## ベクトルと直方体 {#vectors-and-boxes}
+
+`calcite.geometry` を使うと、サーバーを呼び出さずに `Vec3`、`Location`、`Aabb` の値を使って計算できます。`rotate` の角度はラジアンです。`direction` はヨーとピッチを度単位で読み取ります。ワールドが異なる場合、`location_distance` は `none` を返します。
+
+```calx
+import calcite.{Aabb, Location}
+import calcite.geometry.{RayHit, direction, position, ray_trace}
+
+fn aim(eyes: Location, target: Aabb) -> RayHit? {
+    return ray_trace(target, position(eyes), direction(eyes), 6.0)
+}
+```
+
+`contains` は各座標が最小の面を含み、最大の面を含みません。`ray_trace` は射程内で最初に当たる面を返します。内側から始めると、外に出るときの面を返します。どの面にも当たらない場合や方向がゼロベクトルの場合は `none` を返します。判定の対象は指定した直方体だけです。途中にブロックがあっても光線は止まりません。
+
 ## ワールド全体 {#the-whole-world}
 
 プラグインの呼び出しは 1 つのリージョン内か、リージョンのないグローバルスコープで実行され、サーバーのほかの部分には[メッセージ](tasks-and-messages.md#messages)で届きます。変換した Bukkit プラグインのように、単一スレッドのサーバー向けに書かれたコードは、どの呼び出しからでも任意のプレイヤー、ブロック、エンティティに届く必要があります。その場合は `plugin.toml` で `whole_world` を要求します。

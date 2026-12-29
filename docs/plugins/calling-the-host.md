@@ -83,6 +83,21 @@ Registries are named by `REGISTRY_*` constants. A handle from `id_resolve` stays
 | `text_parse` | A text component, as NBT, from markup such as `<green>Hi <bold>{name}`. `kit.Text.parse` wraps it. | `unsupported` on worldgen workers. |
 | `text_plain` | A component's plain text, with translations in English as the server logs them. A key vanilla doesn't have gives the component's fallback, or the key itself. While plugins load at startup, vanilla's texts aren't read yet, so a translation always gives its fallback or key. | `bad_argument` if the bytes aren't a text component. `unsupported` on worldgen workers. |
 
+## Vectors and boxes
+
+Use `calcite.geometry` on `Vec3`, `Location` and `Aabb` values without calling the server. `rotate` takes radians. `direction` reads yaw and pitch in degrees. `location_distance` returns `none` for different worlds.
+
+```calx
+import calcite.{Aabb, Location}
+import calcite.geometry.{RayHit, direction, position, ray_trace}
+
+fn aim(eyes: Location, target: Aabb) -> RayHit? {
+    return ray_trace(target, position(eyes), direction(eyes), 6.0)
+}
+```
+
+`contains` includes the lower faces and excludes the upper ones. `ray_trace` returns the first face within reach, the exit face when starting inside, or `none` for a miss or a zero direction. It tests only the given box. Blocks in the way do not stop the ray.
+
 ## The whole world
 
 A plugin's calls run in one region, or in the global scope with none, and reach the rest of the server through [messages](tasks-and-messages.md#messages). Code written for a server with one thread, such as a converted Bukkit plugin, needs any player, block or entity from any call. It asks for `whole_world` in `plugin.toml`:

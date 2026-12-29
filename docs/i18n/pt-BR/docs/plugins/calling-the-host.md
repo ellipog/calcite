@@ -83,6 +83,21 @@ Os registros são nomeados por constantes `REGISTRY_*`. Um handle de `id_resolve
 | `text_parse` | Um componente de texto, em NBT, a partir de marcação como `<green>Hi <bold>{name}`. `kit.Text.parse` a envolve. | `unsupported` nas threads de trabalho de worldgen. |
 | `text_plain` | O texto simples de um componente, com as traduções em inglês, como o servidor as escreve no log. Uma chave que o vanilla não tem dá o texto alternativo do componente, ou a própria chave. Enquanto os plugins carregam na inicialização, os textos do vanilla ainda não foram lidos, então uma tradução sempre dá o texto alternativo ou a chave dela. | `bad_argument` se os bytes não forem um componente de texto. `unsupported` nas threads de trabalho de worldgen. |
 
+## Vetores e caixas {#vectors-and-boxes}
+
+Use `calcite.geometry` para fazer cálculos com valores `Vec3`, `Location` e `Aabb` sem chamar o servidor. `rotate` recebe ângulos em radianos. `direction` lê os ângulos de rotação e inclinação em graus. Para mundos diferentes, `location_distance` retorna `none`.
+
+```calx
+import calcite.{Aabb, Location}
+import calcite.geometry.{RayHit, direction, position, ray_trace}
+
+fn aim(eyes: Location, target: Aabb) -> RayHit? {
+    return ray_trace(target, position(eyes), direction(eyes), 6.0)
+}
+```
+
+`contains` inclui as faces de coordenadas mínimas e exclui as de coordenadas máximas. `ray_trace` retorna a primeira face ao alcance ou a face de saída quando o raio parte de dentro da caixa. Se o raio não atingir nenhuma face ou a direção for um vetor nulo, retorna `none`. Só a caixa indicada é testada. Os blocos no caminho não interrompem o raio.
+
 ## O mundo inteiro {#the-whole-world}
 
 As chamadas de um plugin rodam em uma região, ou no escopo global sem nenhuma, e alcançam o resto do servidor por [mensagens](tasks-and-messages.md#messages). Código escrito para um servidor de uma só thread, como um plugin do Bukkit convertido, precisa alcançar qualquer jogador, bloco ou entidade a partir de qualquer chamada. Para isso, ele pede `whole_world` em `plugin.toml`:

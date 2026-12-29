@@ -83,6 +83,21 @@ Register namnges med `REGISTRY_*`-konstanter. Ett handtag från `id_resolve` fö
 | `text_parse` | En textkomponent, som NBT, från markering som `<green>Hi <bold>{name}`. `kit.Text.parse` omsluter den. | `unsupported` på världsgenereringens arbetare. |
 | `text_plain` | En komponents vanliga text, med översättningar på engelska som servern loggar dem. En nyckel som vanilla inte har ger komponentens reservtext, eller själva nyckeln. Medan pluginer laddas vid starten är vanillas texter inte inlästa än, så en översättning ger alltid sin reservtext eller nyckel. | `bad_argument` om bytena inte är en textkomponent. `unsupported` på världsgenereringens arbetare. |
 
+## Vektorer och lådor {#vectors-and-boxes}
+
+Med `calcite.geometry` kan du räkna med `Vec3`, `Location` och `Aabb` utan att anropa servern. `rotate` tar vinklar i radianer. `direction` läser vridning och lutning i grader. `location_distance` ger `none` för olika världar.
+
+```calx
+import calcite.{Aabb, Location}
+import calcite.geometry.{RayHit, direction, position, ray_trace}
+
+fn aim(eyes: Location, target: Aabb) -> RayHit? {
+    return ray_trace(target, position(eyes), direction(eyes), 6.0)
+}
+```
+
+`contains` räknar med sidorna vid de lägsta koordinaterna och utesluter dem vid de högsta. `ray_trace` ger den första sidan inom räckhåll, eller utgångssidan om strålen börjar inne i lådan. Vid en miss eller en nollvektor som riktning blir svaret `none`. Bara den angivna lådan testas. Block i vägen stoppar inte strålen.
+
 ## Hela världen {#the-whole-world}
 
 En plugins anrop körs i en region, eller i det globala omfånget utan region, och når resten av servern genom [meddelanden](tasks-and-messages.md#messages). Kod som är skriven för en server med en enda tråd, som en konverterad Bukkit-plugin, behöver nå alla spelare, block och entiteter från alla anrop. Då begär den `whole_world` i `plugin.toml`:

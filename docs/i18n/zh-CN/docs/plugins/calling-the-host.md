@@ -83,6 +83,21 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `text_parse` | 由标记（如 `<green>Hi <bold>{name}`）生成的文本组件，格式为 NBT。`kit.Text.parse` 对其进行了封装。 | 在世界生成工作线程上返回 `unsupported`。 |
 | `text_plain` | 组件的纯文本，其中的翻译使用英文，与服务器日志中的写法相同。对于原版没有的键，返回组件的后备文本，没有后备文本则返回键本身。服务器启动加载插件时尚未读取原版的文本，因此翻译总是返回其后备文本或键。 | 字节不是文本组件时返回 `bad_argument`。在世界生成工作线程上返回 `unsupported`。 |
 
+## 向量和包围盒 {#vectors-and-boxes}
+
+使用 `calcite.geometry` 可以直接对 `Vec3`、`Location` 和 `Aabb` 进行计算，无需调用服务器。`rotate` 的角度单位是弧度。`direction` 以度为单位读取偏航角和俯仰角。两个位置位于不同世界时，`location_distance` 返回 `none`。
+
+```calx
+import calcite.{Aabb, Location}
+import calcite.geometry.{RayHit, direction, position, ray_trace}
+
+fn aim(eyes: Location, target: Aabb) -> RayHit? {
+    return ray_trace(target, position(eyes), direction(eyes), 6.0)
+}
+```
+
+`contains` 包含各轴坐标最小的面，不包含坐标最大的面。`ray_trace` 返回射程内最先命中的面。如果射线从包围盒内部出发，则返回射线离开时穿过的面。射线未命中或方向为零向量时返回 `none`。此函数只检测指定的包围盒，沿途的方块不会阻挡射线。
+
 ## 整个世界 {#the-whole-world}
 
 插件的调用在一个区域中运行，或在没有区域的全局作用域中运行，并通过[消息](tasks-and-messages.md#messages)访问服务器的其余部分。为单线程服务器编写的代码（例如转换而来的 Bukkit 插件）需要从任何调用中访问任意玩家、方块或实体。这时可在 `plugin.toml` 中请求 `whole_world`：
