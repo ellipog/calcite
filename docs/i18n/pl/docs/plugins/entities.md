@@ -88,9 +88,11 @@ pub fn slow_cloud(ctx: RegionCtx, cloud: Entity) ! AbiError {
 }
 ```
 
-`duration` liczy ticki po zakończeniu oczekiwania. `-1` wyłącza limit czasu. Zmiana zachowuje wiek chmury. Promień musi być liczbą skończoną od 0 do 32. Czas oczekiwania i odstęp między kolejnymi zastosowaniami nie mogą być ujemne. Używaj tylko wbudowanych mikstur i efektów.
+`duration` liczy ticki po zakończeniu oczekiwania. `-1` wyłącza limit czasu. Zmiana zachowuje wiek chmury. Promień musi być liczbą skończoną od 0 do 32. Czas oczekiwania i odstęp między kolejnymi zastosowaniami nie mogą być ujemne. Używaj tylko wbudowanych mikstur i efektów. Kurcząca się chmura o promieniu poniżej `0.5` zniknie w następnym aktywnym ticku.
 
 `put_custom` domyślnie pomija istniejący typ. `replace: true` zastępuje pierwsze dopasowanie. `remove_custom` usuwa wszystkie dopasowania. `CloudEdit.apply` dodaje do kolejki jedno scalanie z uprawnieniem `world_write`. Pominięte pola pozostają bez zmian. `custom_effects` zastępuje całą listę, więc połącz zmiany przed zastosowaniem. Pusta lista usuwa wszystkie własne efekty. Sprawdź wynik w kolejnym wywołaniu zwrotnym.
+
+W `CloudEdit` wartość `none` pozostawia `base` lub `custom_color` bez zmian. Nie można w ten sposób usunąć żadnej z tych wartości. Gdy dwie wtyczki zmienią niezależnie tę samą wyjściową listę efektów, oba wywołania mogą się powieść, a druga lista zastąpi pierwszą.
 
 ## Plotki osadników {#villager-gossip}
 
@@ -249,14 +251,15 @@ pub fn keep_sword(ctx: RegionCtx, mob: Entity) ! AbiError {
     let hand = try gear.item(ctx, Slot.MainHand) else return
     if hand.item_id() != "minecraft:iron_sword" { return }
     try gear.set_drop_chance(Slot.MainHand, 2.0f32)
-    try gear.set_drop_chance(Slot.OffHand, 0.0f32)
     try gear.apply(ctx)
 }
 ```
 
-Przy podstawowej szansie `0` gra pomija zwykłe losowanie wyposażenia. Dla wartości do `1` włącznie zabicie musi zostać przypisane graczowi, a przedmiot może ulec uszkodzeniu. Powyżej `1` udział gracza nie jest wymagany, a przedmiot zachowuje dotychczasowe uszkodzenia. Zaklęcia, klątwa znikania i własne reguły łupów moba nadal mogą wpływać na wynik.
+Przy podstawowej szansie `0` gra pomija zwykłe losowanie wyposażenia. Dla wartości do `1` włącznie zabicie musi zostać przypisane graczowi, a przedmiot może ulec uszkodzeniu. Powyżej `1` udział gracza nie jest wymagany, a przedmiot zachowuje dotychczasowe uszkodzenia. Zaklęcia, klątwa znikania i własne reguły łupów moba nadal mogą wpływać na wynik. Ta szansa decyduje też o tym, czy mob upuści dotychczasowy przedmiot, gdy podniesie lepszy. Przy `0` stary przedmiot ulega zniszczeniu.
 
 Używaj skończonych wartości nieujemnych. `set_drop_chance(slot)` przywraca wartość domyślną `0.085`. Dla każdego miejsca liczy się ostatnia zmiana. `apply(ctx)` dodaje do kolejki jedną operację scalania z uprawnieniem `world_write`, obejmującą tylko zmienione szanse. Odczytaj wynik w późniejszym wywołaniu zwrotnym. Instancja na żywo używa `MobEquipment.live(ctx, mob)` i `apply_live(ctx)` do natychmiastowego wprowadzenia zmian.
+
+Oba wywołania ponownie odczytują dane moba. Jeśli w którymkolwiek edytowanym miejscu zmienił się przedmiot, liczba sztuk lub komponenty, cała operacja kończy się błędem `STATUS_CONFLICT`. W regionie wyposażenie może się jeszcze zmienić między sprawdzeniem a wykonaniem operacji scalania z kolejki.
 
 ## Stojaki na zbroję {#armor-stands}
 

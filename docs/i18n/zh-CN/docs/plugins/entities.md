@@ -88,9 +88,11 @@ pub fn slow_cloud(ctx: RegionCtx, cloud: Entity) ! AbiError {
 }
 ```
 
-`duration` 表示等待结束后的游戏刻数。`-1` 表示不因时间到期而消失。修改它会保留云的年龄。半径必须是 0 到 32 之间的有限值。等待时间和再次施加效果的间隔不能为负数。只使用内置药水和效果。
+`duration` 表示等待结束后的游戏刻数。`-1` 表示不因时间到期而消失。修改它会保留云的年龄。半径必须是 0 到 32 之间的有限值。等待时间和再次施加效果的间隔不能为负数。只使用内置药水和效果。正在缩小且半径小于 `0.5` 的云会在下一个活跃的游戏刻消失。
 
 `put_custom` 默认跳过已有的效果类型。`replace: true` 会替换第一个匹配项，`remove_custom` 会删除所有匹配项。`CloudEdit.apply` 将一次需要 `world_write` 权限的合并操作加入队列。省略的字段保持不变。`custom_effects` 会替换整个列表，因此应先汇总所有修改。传入空列表即可清空自定义效果。在后续回调中重新读取以确认结果。
+
+`CloudEdit` 中的 `none` 会保留 `base` 或 `custom_color` 的当前值，无法用它清除这两个字段。如果两个插件读取同一份效果列表并各自添加一种效果，两次调用都可能成功，但第二份列表会覆盖第一份。
 
 ## 村民的流言 {#villager-gossip}
 
@@ -249,14 +251,15 @@ pub fn keep_sword(ctx: RegionCtx, mob: Entity) ! AbiError {
     let hand = try gear.item(ctx, Slot.MainHand) else return
     if hand.item_id() != "minecraft:iron_sword" { return }
     try gear.set_drop_chance(Slot.MainHand, 2.0f32)
-    try gear.set_drop_chance(Slot.OffHand, 0.0f32)
     try gear.apply(ctx)
 }
 ```
 
-基础概率为 `0` 时跳过常规装备掉落判定。概率不超过 `1` 时，击杀必须归功于玩家，物品可能受到额外损伤。大于 `1` 时无需玩家击杀，物品保留原有损伤。附魔、消失诅咒和生物自身的战利品规则仍会影响实际掉落。
+基础概率为 `0` 时跳过常规装备掉落判定。概率不超过 `1` 时，击杀必须归功于玩家，物品可能受到额外损伤。大于 `1` 时无需玩家击杀，物品保留原有损伤。附魔、消失诅咒和生物自身的战利品规则仍会影响实际掉落。生物捡起更好的物品时，也会按此概率决定是否掉落原来的物品。概率为 `0` 时，原来的物品会被销毁。
 
 概率必须是有限的非负数。`set_drop_chance(slot)` 将概率恢复为默认值 `0.085`。同一槽位以最后一次编辑为准。`apply(ctx)` 通过一次 `world_write` 合并将改动排入队列，只写入编辑过的概率。在之后的回调中重新读取即可查看结果。实时实例使用 `MobEquipment.live(ctx, mob)` 和 `apply_live(ctx)` 立即应用改动。
+
+两种调用都会重新读取生物数据。如果任一编辑过的槽位中的物品类型、数量或组件发生了变化，整个编辑操作都会失败并返回 `STATUS_CONFLICT`。在区域内，从检查结束到执行队列中的合并操作之间，装备仍可能发生变化。
 
 ## 盔甲架 {#armor-stands}
 

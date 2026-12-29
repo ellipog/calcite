@@ -88,9 +88,11 @@ pub fn slow_cloud(ctx: RegionCtx, cloud: Entity) ! AbiError {
 }
 ```
 
-`duration` cuenta los ticks posteriores a la espera. `-1` desactiva la caducidad por tiempo. Al cambiarla se conserva la edad. El radio debe ser finito y estar entre 0 y 32. La espera y el intervalo entre aplicaciones no pueden ser negativos. Usa solo pociones y efectos integrados.
+`duration` cuenta los ticks posteriores a la espera. `-1` desactiva la caducidad por tiempo. Al cambiarla se conserva la edad. El radio debe ser finito y estar entre 0 y 32. La espera y el intervalo entre aplicaciones no pueden ser negativos. Usa solo pociones y efectos integrados. Una nube que se encoge y tiene un radio inferior a `0.5` desaparece en su siguiente tick activo.
 
 `put_custom` omite los tipos existentes de forma predeterminada. `replace: true` sustituye la primera coincidencia. `remove_custom` elimina todas las coincidencias. `CloudEdit.apply` encola una sola combinación con `world_write`. Los campos omitidos se conservan. `custom_effects` sustituye la lista completa, así que reúne los cambios antes de aplicarlos. Una lista vacía la borra. Comprueba el resultado en una llamada posterior.
+
+En `CloudEdit`, `none` conserva el valor actual de `base` o `custom_color`. No se puede borrar ninguno de los dos de esta forma. Si dos plugins modifican la misma lista inicial de efectos, ambas llamadas pueden tener éxito y la segunda lista sustituye a la primera.
 
 ## Rumores de los aldeanos {#villager-gossip}
 
@@ -249,14 +251,15 @@ pub fn keep_sword(ctx: RegionCtx, mob: Entity) ! AbiError {
     let hand = try gear.item(ctx, Slot.MainHand) else return
     if hand.item_id() != "minecraft:iron_sword" { return }
     try gear.set_drop_chance(Slot.MainHand, 2.0f32)
-    try gear.set_drop_chance(Slot.OffHand, 0.0f32)
     try gear.apply(ctx)
 }
 ```
 
-Una probabilidad base de `0` omite la tirada normal de equipo. Hasta `1` inclusive, la muerte debe atribuirse a un jugador y el objeto puede sufrir daños. Por encima de `1` no hace falta que mate un jugador y se conserva el daño original. Los encantamientos, la maldición de desaparición y las reglas de botín de la criatura también influyen en el resultado.
+Una probabilidad base de `0` omite la tirada normal de equipo. Hasta `1` inclusive, la muerte debe atribuirse a un jugador y el objeto puede sufrir daños. Por encima de `1` no hace falta que mate un jugador y se conserva el daño original. Los encantamientos, la maldición de desaparición y las reglas de botín de la criatura también influyen en el resultado. Esta probabilidad también decide si una criatura suelta su objeto anterior al recoger uno mejor. Con `0` el objeto anterior se destruye.
 
 Usa valores finitos y no negativos. `set_drop_chance(slot)` restablece el valor predeterminado de `0.085`. Prevalece la última edición de cada ranura. `apply(ctx)` pone en cola una sola operación de combinación con `world_write` que incluye solo las probabilidades editadas. Vuelve a leerlas en una llamada posterior para ver el resultado. Una instancia en vivo usa `MobEquipment.live(ctx, mob)` y `apply_live(ctx)` para aplicar el cambio de inmediato.
+
+Ambas llamadas vuelven a leer los datos de la criatura. Si ha cambiado el objeto, la cantidad o los componentes de alguna ranura editada, se rechaza toda la edición con `STATUS_CONFLICT`. En una región el equipo aún puede cambiar entre esta comprobación y la ejecución de la operación en cola.
 
 ## Soportes para armaduras {#armor-stands}
 

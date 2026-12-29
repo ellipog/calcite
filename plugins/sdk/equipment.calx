@@ -3,7 +3,7 @@ module equipment
 
 import block_data.{BlockCtx}
 import calcite.{AbiError, EVENT_PLAYER_EQUIPMENT_CHANGED, Entity, LiveCtx, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_STALE_HANDLE}
-import item_nbt.{item_bytes, item_size}
+import item_nbt.{item_bytes, item_size, same_item_tag}
 import items.{ItemEdit, edit_item}
 import kit.{Ctx, Event, one_tag, to_bytes}
 import std.nbt.{Tag}
@@ -127,28 +127,57 @@ impl MobEquipment {
         self.pending.insert(key(slot), Tag.Float(chance))
     }
 
-    fn patch(self, current: (u64, u64, u64)) -> List<u8> ! AbiError {
-        if current != self.identity { fail AbiError { code: STATUS_STALE_HANDLE } }
+    fn patch(self, current: MobEquipment) -> List<u8> ! AbiError {
+        if current.identity != self.identity { fail AbiError { code: STATUS_STALE_HANDLE } }
         if self.pending.is_empty() { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        // A replacement may be a player's item with a guaranteed drop.
+        let changed = AbiError { code: STATUS_CONFLICT }
+        for (slot, _) in self.pending {
+            if let before = self.stacks.find(slot) {
+                let after = current.stacks.find(slot) else fail changed
+                if not same_item_tag(before, after) { fail changed }
+            } else if current.stacks.contains(slot.copy()) { fail changed }
+        }
         var data = LinkedMap<String, Tag>()
         data.insert("drop_chances", Tag.Compound(self.pending.copy()))
         return to_bytes(Tag.Compound(data))
     }
 
-    /// Queue one `world_write` merge. Read again in a later callback to see it.
+    /// Refuse a changed stack in any edited slot with `conflict` before queuing
+    /// one `world_write` merge. Equipment can still change before the merge runs.
     pub fn apply<C: BlockCtx>(self, ctx: C) ! AbiError {
         let region = ctx.blocks_ctx()
-        let seen = try region.entity_snapshot(self.entity)
-        let patch = try self.patch((seen.kind, seen.uuid_most, seen.uuid_least))
+        let patch = try self.patch(try Self.read(region, self.entity))
         try region.entity_nbt_merge(self.entity, patch)
     }
 
-    /// Apply immediately in a live instance.
+    /// Make the same checks and apply immediately in a live instance.
     pub fn apply_live(self, ctx: LiveCtx) ! AbiError {
-        let seen = try ctx.live_entity(self.entity)
-        let patch = try self.patch((seen.kind, seen.uuid_most, seen.uuid_least))
+        let patch = try self.patch(try Self.live(ctx, self.entity))
         try ctx.live_entity_write(self.entity, patch)
     }
+}
+
+@test
+fn drop_chances_follow_the_mob_and_the_edited_stacks() {
+    var gear = MobEquipment { entity: Entity { raw: 1 }, identity: (2, 3, 4) }
+    var stack = LinkedMap<String, Tag>()
+    stack.insert("id", Tag.String("minecraft:gold_ingot"))
+    stack.insert("count", Tag.Int(2))
+    gear.stacks.insert("offhand", Tag.Compound(stack.copy()))
+    gear.set_drop_chance(Slot.OffHand, 0.0f32)!
+    var now = gear.copy()
+    now.identity = (2, 3, 5)
+    let err(stale) = gear.patch(now) else panic("changed another mob")
+    assert(stale.code == STATUS_STALE_HANDLE)
+    now.identity = gear.identity
+    _ = now.stacks.remove("offhand")
+    let err(empty) = gear.patch(now) else panic("item left the slot")
+    assert(empty.code == STATUS_CONFLICT)
+    stack.insert("count", Tag.Int(1))
+    now.stacks.insert("offhand", Tag.Compound(stack))
+    let err(count) = gear.patch(now) else panic("stack size changed")
+    assert(count.code == STATUS_CONFLICT)
 }
 
 fn snapshot(e: Event, previous: bool) -> LinkedMap<String, Tag> ! AbiError {

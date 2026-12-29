@@ -88,9 +88,11 @@ pub fn slow_cloud(ctx: RegionCtx, cloud: Entity) ! AbiError {
 }
 ```
 
-`duration` counts ticks after the wait. `-1` disables expiry by time. Changing it preserves age. The radius must be finite and between 0 and 32. Wait and reapplication times cannot be negative. Use built-in potions and effects only.
+`duration` counts ticks after the wait. `-1` disables expiry by time. Changing it preserves age. The radius must be finite and between 0 and 32. Wait and reapplication times cannot be negative. Use built-in potions and effects only. A shrinking cloud with a radius below `0.5` disappears on its next active tick.
 
 `put_custom` skips an existing type by default. `replace: true` replaces the first match. `remove_custom` removes all matches. `CloudEdit.apply` queues one `world_write` merge. Omitted fields stay unchanged. `custom_effects` replaces the whole list, so combine changes before applying. An empty list clears it. Read again in a later callback to check what took effect.
+
+In `CloudEdit`, `none` keeps the current `base` or `custom_color`. Neither can be cleared this way. If two plugins read the same effects list and each add an effect, both calls can succeed and the second list replaces the first.
 
 ## Villager gossip
 
@@ -249,14 +251,15 @@ pub fn keep_sword(ctx: RegionCtx, mob: Entity) ! AbiError {
     let hand = try gear.item(ctx, Slot.MainHand) else return
     if hand.item_id() != "minecraft:iron_sword" { return }
     try gear.set_drop_chance(Slot.MainHand, 2.0f32)
-    try gear.set_drop_chance(Slot.OffHand, 0.0f32)
     try gear.apply(ctx)
 }
 ```
 
-A base chance of `0` skips the normal equipment roll. Up to and including `1`, a player must get credit for the kill and the item can take damage. A value above `1` removes the player requirement and preserves existing damage. Enchantments, vanishing and the mob's own loot rules can still affect what drops.
+A base chance of `0` skips the normal equipment roll. Up to and including `1`, a player must get credit for the kill and the item can take damage. A value above `1` removes the player requirement and preserves existing damage. Enchantments, vanishing and the mob's own loot rules can still affect what drops. This chance also decides whether a mob drops its old item when it picks up a better one. At `0` the old item is destroyed.
 
 Use finite, nonnegative chances. `set_drop_chance(slot)` restores the default of `0.085`. The last edit to a slot wins. `apply(ctx)` queues a single `world_write` merge of just the edited chances. Read again in a later callback to see the result. A live instance uses `MobEquipment.live(ctx, mob)` and `apply_live(ctx)` for an immediate change.
+
+Both calls reread the mob. If the item, count or components in any edited slot have changed, the entire edit fails with `STATUS_CONFLICT`. In a region the equipment can still change between this check and the queued merge.
 
 ## Armor stands
 

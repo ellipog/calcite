@@ -88,9 +88,11 @@ pub fn slow_cloud(ctx: RegionCtx, cloud: Entity) ! AbiError {
 }
 ```
 
-`duration` zählt die Ticks nach der Wartezeit. `-1` hebt die zeitliche Begrenzung auf. Eine Änderung setzt das Alter nicht zurück. Der Radius muss endlich sein und zwischen 0 und 32 liegen. Wartezeit und Zeit bis zur erneuten Anwendung dürfen nicht negativ sein. Verwende nur integrierte Tränke und Effekte.
+`duration` zählt die Ticks nach der Wartezeit. `-1` hebt die zeitliche Begrenzung auf. Eine Änderung setzt das Alter nicht zurück. Der Radius muss endlich sein und zwischen 0 und 32 liegen. Wartezeit und Zeit bis zur erneuten Anwendung dürfen nicht negativ sein. Verwende nur integrierte Tränke und Effekte. Eine schrumpfende Wolke mit einem Radius unter `0.5` verschwindet beim nächsten aktiven Tick.
 
 `put_custom` überspringt vorhandene Typen. `replace: true` ersetzt den ersten Treffer. `remove_custom` entfernt alle Treffer. `CloudEdit.apply` stellt eine einzige Zusammenführung mit `world_write` in die Warteschlange. Ausgelassene Felder bleiben unverändert. `custom_effects` ersetzt die ganze Liste. Fasse Änderungen vor dem Anwenden zusammen. Eine leere Liste löscht alle eigenen Effekte. Prüfe das Ergebnis in einem späteren Rückruf.
+
+Bei `CloudEdit` behält `none` den bisherigen Wert von `base` oder `custom_color` bei. Beide lassen sich so nicht entfernen. Bearbeiten zwei Plugins dieselbe Ausgangsliste der Effekte, können beide Aufrufe erfolgreich sein. Die zweite Liste ersetzt die erste.
 
 ## Dorfklatsch {#villager-gossip}
 
@@ -249,14 +251,15 @@ pub fn keep_sword(ctx: RegionCtx, mob: Entity) ! AbiError {
     let hand = try gear.item(ctx, Slot.MainHand) else return
     if hand.item_id() != "minecraft:iron_sword" { return }
     try gear.set_drop_chance(Slot.MainHand, 2.0f32)
-    try gear.set_drop_chance(Slot.OffHand, 0.0f32)
     try gear.apply(ctx)
 }
 ```
 
-Bei einer Grundchance von `0` entfällt der normale Ausrüstungswurf. Bis einschließlich `1` muss die Tötung einem Spieler zugerechnet werden und der Gegenstand kann Schaden nehmen. Über `1` entfällt diese Bedingung und der vorhandene Schaden bleibt erhalten. Verzauberungen, der Fluch des Verschwindens und die Beuteregeln der Kreatur können das Ergebnis weiterhin beeinflussen.
+Bei einer Grundchance von `0` entfällt der normale Ausrüstungswurf. Bis einschließlich `1` muss die Tötung einem Spieler zugerechnet werden und der Gegenstand kann Schaden nehmen. Über `1` entfällt diese Bedingung und der vorhandene Schaden bleibt erhalten. Verzauberungen, der Fluch des Verschwindens und die Beuteregeln der Kreatur können das Ergebnis weiterhin beeinflussen. Die Chance entscheidet auch, ob eine Kreatur ihren bisherigen Gegenstand fallen lässt, wenn sie einen besseren aufhebt. Bei `0` wird der alte Gegenstand zerstört.
 
 Verwende endliche, nicht negative Werte. `set_drop_chance(slot)` stellt den Standardwert `0.085` wieder her. Pro Platz gilt die letzte Änderung. `apply(ctx)` reiht mit `world_write` eine einzige Zusammenführung ein, die ausschließlich die geänderten Chancen enthält. Lies das Ergebnis in einem späteren Rückruf aus. Eine Live-Instanz verwendet `MobEquipment.live(ctx, mob)` und `apply_live(ctx)` für eine sofortige Änderung.
+
+Beide Aufrufe lesen die Kreatur erneut aus. Haben sich Gegenstand, Anzahl oder Komponenten in einem bearbeiteten Platz geändert, schlägt die gesamte Änderung mit `STATUS_CONFLICT` fehl. In einer Region kann sich die Ausrüstung zwischen dieser Prüfung und der eingereihten Zusammenführung noch ändern.
 
 ## Rüstungsständer {#armor-stands}
 

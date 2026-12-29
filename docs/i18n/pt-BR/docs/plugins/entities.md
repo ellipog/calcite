@@ -88,9 +88,11 @@ pub fn slow_cloud(ctx: RegionCtx, cloud: Entity) ! AbiError {
 }
 ```
 
-`duration` conta os ticks após a espera. `-1` desativa o limite de tempo. A alteração preserva a idade da nuvem. O raio deve ser finito e estar entre 0 e 32. A espera e o intervalo entre aplicações não podem ser negativos. Use apenas poções e efeitos integrados.
+`duration` conta os ticks após a espera. `-1` desativa o limite de tempo. A alteração preserva a idade da nuvem. O raio deve ser finito e estar entre 0 e 32. A espera e o intervalo entre aplicações não podem ser negativos. Use apenas poções e efeitos integrados. Uma nuvem que está encolhendo e tem raio menor que `0.5` desaparece no próximo tick ativo.
 
 `put_custom` ignora os tipos existentes por padrão. `replace: true` substitui a primeira ocorrência. `remove_custom` remove todas as ocorrências. `CloudEdit.apply` enfileira uma única mesclagem com `world_write`. Os campos omitidos permanecem iguais. `custom_effects` substitui a lista inteira, então reúna as mudanças antes de aplicá-las. Uma lista vazia apaga os efeitos personalizados. Confira o resultado em uma chamada posterior.
+
+Em `CloudEdit`, `none` mantém o valor atual de `base` ou `custom_color`. Não é possível remover nenhum dos dois dessa forma. Se dois plugins lerem a mesma lista de efeitos e cada um adicionar um efeito, ambas as chamadas podem ter sucesso e a segunda lista substitui a primeira.
 
 ## Fofocas dos aldeões {#villager-gossip}
 
@@ -249,14 +251,15 @@ pub fn keep_sword(ctx: RegionCtx, mob: Entity) ! AbiError {
     let hand = try gear.item(ctx, Slot.MainHand) else return
     if hand.item_id() != "minecraft:iron_sword" { return }
     try gear.set_drop_chance(Slot.MainHand, 2.0f32)
-    try gear.set_drop_chance(Slot.OffHand, 0.0f32)
     try gear.apply(ctx)
 }
 ```
 
-Uma chance básica de `0` pula o sorteio normal de equipamento. Até `1` inclusive, a morte precisa ser atribuída a um jogador e o item pode sofrer danos. Acima de `1` não é preciso que um jogador dê o golpe e o dano original é preservado. Encantamentos, a maldição do desaparecimento e as regras de saque da criatura também podem afetar o resultado.
+Uma chance básica de `0` pula o sorteio normal de equipamento. Até `1` inclusive, a morte precisa ser atribuída a um jogador e o item pode sofrer danos. Acima de `1` não é preciso que um jogador dê o golpe e o dano original é preservado. Encantamentos, a maldição do desaparecimento e as regras de saque da criatura também podem afetar o resultado. Essa chance também determina se a criatura solta o item anterior ao pegar um melhor. Com `0`, o item anterior é destruído.
 
 Use valores finitos e não negativos. `set_drop_chance(slot)` restaura o padrão de `0.085`. Vale a última edição de cada espaço. `apply(ctx)` coloca na fila uma única mesclagem com `world_write` apenas para as chances alteradas. Leia novamente em uma chamada posterior para ver o resultado. Em uma instância ao vivo, use `MobEquipment.live(ctx, mob)` e `apply_live(ctx)` para aplicar a alteração imediatamente.
+
+As duas chamadas leem novamente os dados da criatura. Se o item, a quantidade ou os componentes de algum espaço editado tiverem mudado, toda a edição falha com `STATUS_CONFLICT`. Em uma região, o equipamento ainda pode mudar entre essa verificação e a execução da mesclagem na fila.
 
 ## Suportes de armaduras {#armor-stands}
 

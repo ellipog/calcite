@@ -88,9 +88,11 @@ pub fn slow_cloud(ctx: RegionCtx, cloud: Entity) ! AbiError {
 }
 ```
 
-`duration` räknar tick efter väntetiden. `-1` stänger av tidsgränsen. En ändring bevarar molnets ålder. Radien måste vara ändlig och ligga mellan 0 och 32. Väntetiden och tiden mellan appliceringar får inte vara negativa. Använd endast inbyggda drycker och effekter.
+`duration` räknar tick efter väntetiden. `-1` stänger av tidsgränsen. En ändring bevarar molnets ålder. Radien måste vara ändlig och ligga mellan 0 och 32. Väntetiden och tiden mellan appliceringar får inte vara negativa. Använd endast inbyggda drycker och effekter. Ett krympande moln med en radie under `0.5` försvinner vid nästa aktiva tick.
 
 `put_custom` hoppar som standard över en befintlig typ. `replace: true` ersätter den första träffen. `remove_custom` tar bort alla träffar. `CloudEdit.apply` köar en enda sammanslagning med `world_write`. Utelämnade fält förblir oförändrade. `custom_effects` ersätter hela listan, så samla ändringarna innan du tillämpar dem. En tom lista rensar den. Läs igen vid ett senare återanrop för att kontrollera resultatet.
+
+I `CloudEdit` behåller `none` det nuvarande värdet för `base` eller `custom_color`. Inget av värdena går att ta bort på det sättet. Om två pluginer läser samma effektlista och lägger till varsin effekt kan båda anropen lyckas och den andra listan ersätter den första.
 
 ## Bybors skvaller {#villager-gossip}
 
@@ -249,14 +251,15 @@ pub fn keep_sword(ctx: RegionCtx, mob: Entity) ! AbiError {
     let hand = try gear.item(ctx, Slot.MainHand) else return
     if hand.item_id() != "minecraft:iron_sword" { return }
     try gear.set_drop_chance(Slot.MainHand, 2.0f32)
-    try gear.set_drop_chance(Slot.OffHand, 0.0f32)
     try gear.apply(ctx)
 }
 ```
 
-En grundchans på `0` hoppar över den vanliga lottningen av utrustning. Till och med `1` måste en spelare tillgodoräknas dödandet och föremålet kan ta skada. Över `1` försvinner spelarkravet och föremålet behåller sitt befintliga slitage. Förtrollningar, försvinnandets förbannelse och varelsens egna bytesregler kan fortfarande påverka resultatet.
+En grundchans på `0` hoppar över den vanliga lottningen av utrustning. Till och med `1` måste en spelare tillgodoräknas dödandet och föremålet kan ta skada. Över `1` försvinner spelarkravet och föremålet behåller sitt befintliga slitage. Förtrollningar, försvinnandets förbannelse och varelsens egna bytesregler kan fortfarande påverka resultatet. Chansen avgör också om en varelse släpper sitt gamla föremål när den plockar upp ett bättre. Vid `0` förstörs det gamla föremålet.
 
 Använd ändliga, icke-negativa värden. `set_drop_chance(slot)` återställer standardvärdet `0.085`. Den sista ändringen per plats gäller. `apply(ctx)` köar en enda sammanslagning med `world_write` som bara innehåller ändrade chanser. Läs igen i ett senare återanrop för att se resultatet. En liveinstans använder `MobEquipment.live(ctx, mob)` och `apply_live(ctx)` för att göra ändringen direkt.
+
+Båda anropen läser varelsens uppgifter på nytt. Om föremålet, antalet eller komponenterna har ändrats på någon av de redigerade platserna avvisas hela ändringen med `STATUS_CONFLICT`. I en region kan utrustningen fortfarande ändras mellan kontrollen och den köade sammanslagningen.
 
 ## Rustningsställ {#armor-stands}
 
