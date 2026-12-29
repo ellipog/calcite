@@ -378,7 +378,7 @@ impl ChunkTicks {
             for i in 0..n {
                 self.queue.push(unpack_compact(self.cq[i], self.local_cx, self.local_cz))
             }
-            self.cq.clear()
+            self.cq = List<CompactTick>()
         }
     }
 
@@ -419,6 +419,8 @@ impl ChunkTicks {
         return k == 0
     }
 
+    // Floyd bottom-up sift-down: produces the exact same array layout as Java's
+    // `PriorityQueue.siftDownComparable` (including equal elements) while halving comparisons.
     fn cq_sift_down(mut self, start: usize, x: CompactTick) {
         let n = self.cq.len()
         let half = n >> 1
@@ -434,11 +436,17 @@ impl ChunkTicks {
                     c = r
                 }
             }
-            if not compact_lt(c, x) {
-                break
-            }
             self.cq[k] = c
             k = child
+        }
+        while k > start {
+            let parent = (k - 1) >> 1
+            let p = self.cq[parent]
+            if compact_lt(p, x) {
+                break
+            }
+            self.cq[k] = p
+            k = parent
         }
         self.cq[k] = x
     }
@@ -511,9 +519,12 @@ impl ChunkTicks {
             var child = (k << 1) + 1
             var c = self.queue[child]
             let right = child + 1
-            if right < n and tick_lt(self.queue[right], c) {
-                child = right
-                c = self.queue[right]
+            if right < n {
+                let r = self.queue[right]
+                if tick_lt(r, c) {
+                    child = right
+                    c = r
+                }
             }
             if not tick_lt(c, x) {
                 break
@@ -725,6 +736,21 @@ impl ChunkTicks {
         return some(self.queue[0].trigger)
     }
 
+    fn peek_order(self) -> (i64, i32, i64)? {
+        if self.compact {
+            if self.cq.is_empty() {
+                return none
+            }
+            let c = self.cq[0]
+            return some((i64.wrap(c.tp >> 3) - COMPACT_TRIG_BIAS, i32.wrap(c.tp & 7u64) - 3, c.sub))
+        }
+        if self.queue.is_empty() {
+            return none
+        }
+        let t = self.queue[0]
+        return some((t.trigger, t.priority, t.sub))
+    }
+
     fn cleanup_if_empty(mut self) {
         if self.q_is_empty() and self.pending == none {
             if not self.places.is_empty() {
@@ -739,11 +765,24 @@ impl ChunkTicks {
             }
             if not self.compact {
                 self.compact = true
+                self.queue = List<ScheduledTick>()
             }
         }
     }
 
     fn drain_compact_into<T>(mut self, max_tp: u64, max: usize, has_other: bool, o_prio: i32, o_sub: i64, k: i64, run: mut List<T>, emit: Fn(i64, ScheduledTick) -> T) {
+        var check_other = has_other
+        var o_p = 0u64
+        if check_other {
+            if o_prio < -3 {
+                return
+            }
+            if o_prio > 3 {
+                check_other = false
+            } else {
+                o_p = u64.wrap(o_prio + 3)
+            }
+        }
         let cx = self.local_cx
         let cz = self.local_cz
         while run.len() < max and not self.cq.is_empty() {
@@ -751,9 +790,9 @@ impl ChunkTicks {
             if next.tp > max_tp {
                 break
             }
-            if has_other {
-                let np = i32.wrap(next.tp & 7u64) - 3
-                if np > o_prio or (np == o_prio and next.sub > o_sub) {
+            if check_other {
+                let np = next.tp & 7u64
+                if np > o_p or (np == o_p and next.sub > o_sub) {
                     break
                 }
             }
@@ -1399,17 +1438,21 @@ impl LevelTicks {
     }
 
     fn ct_slot(self, chunk: i64) -> usize? {
-        if not self.ct_grid.is_empty() {
-            if let gi = ct_grid_index(chunk) {
-                let v = self.ct_grid[gi]
-                return if v == u32.MAX { none } else { some(usize(v)) }
+        if let gi = ct_grid_index(chunk) {
+            if self.ct_grid.is_empty() {
+                return none
             }
+            let v = self.ct_grid[gi]
+            return if v == u32.MAX { none } else { some(usize(v)) }
         }
         return self.ct_map.get(chunk)
     }
 
     fn ct_slot_xy(self, cx: i32, cz: i32) -> usize? {
-        if not self.ct_grid.is_empty() and cx >= -CT_GRID_HALF and cx < CT_GRID_HALF and cz >= -CT_GRID_HALF and cz < CT_GRID_HALF {
+        if cx >= -CT_GRID_HALF and cx < CT_GRID_HALF and cz >= -CT_GRID_HALF and cz < CT_GRID_HALF {
+            if self.ct_grid.is_empty() {
+                return none
+            }
             let gi = usize.wrap(cz + CT_GRID_HALF) * CT_GRID_SIDE + usize.wrap(cx + CT_GRID_HALF)
             let v = self.ct_grid[gi]
             return if v == u32.MAX { none } else { some(usize(v)) }
@@ -1457,9 +1500,12 @@ impl LevelTicks {
                 var child = (k << 1) + 1
                 var c = self.due_heap[child]
                 let right = child + 1
-                if right < rem and due_chunk_lt(self.due_heap[right], c) {
-                    child = right
-                    c = self.due_heap[right]
+                if right < rem {
+                    let r = self.due_heap[right]
+                    if due_chunk_lt(r, c) {
+                        child = right
+                        c = r
+                    }
                 }
                 if not due_chunk_lt(c, last) {
                     break
@@ -1502,9 +1548,12 @@ impl LevelTicks {
                 var child = (k << 1) + 1
                 var c = self.drain_queue[child]
                 let right = child + 1
-                if right < rem and due_lt(self.drain_queue[right], c) {
-                    child = right
-                    c = self.drain_queue[right]
+                if right < rem {
+                    let r = self.drain_queue[right]
+                    if due_lt(r, c) {
+                        child = right
+                        c = r
+                    }
                 }
                 if not due_lt(c, last) {
                     break
@@ -1615,27 +1664,47 @@ impl LevelTicks {
     }
 
     fn put_raw(mut self, chunk: i64, ticks: own ChunkTicks) {
-        if let existing = self.ct_slot(chunk) {
+        if let gi = ct_grid_index(chunk) {
+            if not self.ct_grid.is_empty() {
+                let existing = self.ct_grid[gi]
+                if existing != u32.MAX {
+                    self.ct_list[usize(existing)] = ticks
+                    return
+                }
+            } else {
+                self.ensure_ct_grid()
+            }
+            let slot = self.ct_list.len()
+            self.ct_list.push(ticks)
+            self.ct_keys.push(chunk)
+            self.ct_grid[gi] = u32.wrap(slot)
+            return
+        }
+        if let existing = self.ct_map.get(chunk) {
             self.ct_list[existing] = ticks
         } else {
             let slot = self.ct_list.len()
             self.ct_list.push(ticks)
             self.ct_keys.push(chunk)
             self.ct_map.insert(chunk, slot)
-            if let gi = ct_grid_index(chunk) {
-                self.ensure_ct_grid()
-                self.ct_grid[gi] = u32.wrap(slot)
-            }
         }
     }
 
     fn take_raw(mut self, chunk: i64) -> ChunkTicks? {
-        let slot = self.ct_slot(chunk) else return none
-        _ = self.ct_map.remove(chunk)
-        if not self.ct_grid.is_empty() {
-            if let gi = ct_grid_index(chunk) {
-                self.ct_grid[gi] = u32.MAX
+        var slot: usize = 0
+        if let gi = ct_grid_index(chunk) {
+            if self.ct_grid.is_empty() {
+                return none
             }
+            let v = self.ct_grid[gi]
+            if v == u32.MAX {
+                return none
+            }
+            slot = usize(v)
+            self.ct_grid[gi] = u32.MAX
+        } else {
+            let existing = self.ct_map.remove(chunk) else return none
+            slot = existing
         }
         let last = self.ct_list.len() - 1usize
         if slot == last {
@@ -1645,11 +1714,10 @@ impl LevelTicks {
         let old_ct = self.ct_list.swap_remove(slot)
         let tail_k = self.ct_keys.pop()!
         self.ct_keys[slot] = tail_k
-        self.ct_map.insert(tail_k, slot)
-        if not self.ct_grid.is_empty() {
-            if let gi = ct_grid_index(tail_k) {
-                self.ct_grid[gi] = u32.wrap(slot)
-            }
+        if let gi = ct_grid_index(tail_k) {
+            self.ct_grid[gi] = u32.wrap(slot)
+        } else {
+            self.ct_map.insert(tail_k, slot)
         }
         return some(old_ct)
     }
@@ -1657,11 +1725,13 @@ impl LevelTicks {
     /// Takes in the ticks of the chunk at `chunk`, packed, as it comes to be full,
     /// `addContainer`.
     pub fn add_container(mut self, chunk: i64, ticks: own ChunkTicks) {
-        self.settle()
-        let first = ticks.peek()
+        if self.sweep_at != none {
+            self.settle()
+        }
+        let first = ticks.peek_trigger()
         self.put_raw(chunk, ticks)
-        if let t = first {
-            self.note_next(chunk, t.trigger)
+        if let trig = first {
+            self.note_next(chunk, trig)
         } else if let at = self.next_tick.get(chunk) {
             self.loosen(at)
         }
@@ -1669,7 +1739,9 @@ impl LevelTicks {
 
     /// Takes out the ticks of the chunk at `chunk`, packed, as it unloads, `removeContainer`.
     pub fn remove_container(mut self, chunk: i64) -> ChunkTicks? {
-        self.settle()
+        if self.sweep_at != none {
+            self.settle()
+        }
         let gone = self.take_raw(chunk)
         _ = self.next_tick.remove(chunk)
         self.unstall(chunk)
@@ -1907,52 +1979,78 @@ impl LevelTicks {
             let cz = self.ct_list[slot].local_cz
             let bx = cx << 4
             let bz = cz << 4
-            let before = some(unpack_compact(self.ct_list[slot].cq[0], cx, cz))
-            // Quick bounds check: if the chunk itself doesn't intersect the box, nothing matches.
-            if max.0 < bx or min.0 > bx + 15 or max.2 < bz or min.2 > bz + 15 {
-                return (false, before)
+            // Quick bounds check: if the chunk or compact Y range doesn't intersect the box, nothing matches.
+            if max.0 < bx or min.0 > bx + 15 or max.2 < bz or min.2 > bz + 15 or max.1 < -2048 or min.1 > 2047 {
+                return (false, none)
             }
-            let lx0 = (min.0 - bx).max(0)
-            let lx1 = (max.0 - bx).min(15)
-            let lz0 = (min.2 - bz).max(0)
-            let lz1 = (max.2 - bz).min(15)
-            let y0 = min.1 + 2048
-            let y1 = max.1 + 2048
+            let lx0 = if min.0 <= bx { 0 } else { min.0 - bx }
+            let lx1 = if max.0 >= bx + 15 { 15 } else { max.0 - bx }
+            let lz0 = if min.2 <= bz { 0 } else { min.2 - bz }
+            let lz1 = if max.2 >= bz + 15 { 15 } else { max.2 - bz }
+            let y0 = if min.1 <= -2048 { 0 } else { min.1 + 2048 }
+            let y1 = if max.1 >= 2047 { 4095 } else { max.1 + 2048 }
+            let single = lx0 == lx1 and lz0 == lz1 and y0 == y1
             // O(1) single-block miss check (hot path for `clear_fluid_ticks`).
-            if lx0 == lx1 and lz0 == lz1 and y0 == y1 and y0 >= 0 and y0 <= 4095 and self.ct_list[slot].local_len == 0 and not self.ct_list[slot].bitsets.is_empty() {
+            if single and self.ct_list[slot].local_len == 0 and not self.ct_list[slot].bitsets.is_empty() {
                 if not self.ct_list[slot].bitsets[0].has_any_at_block(y0, lx0, lz0) {
-                    return (false, before)
+                    return (false, none)
                 }
             }
+            let before_c = self.ct_list[slot].cq[0]
             var first_hit = n
-            for i in 0..n {
-                let pl = self.ct_list[slot].cq[i].place
-                let lx = i32.wrap(pl & 15u64)
-                let lz = i32.wrap((pl >> 4) & 15u64)
-                let yo = i32.wrap((pl >> 8) & 4095u64)
-                if lx >= lx0 and lx <= lx1 and lz >= lz0 and lz <= lz1 and yo >= y0 and yo <= y1 {
-                    first_hit = i
-                    break
+            if single {
+                let target_coords = u64.wrap((y0 << 8) | (lz0 << 4) | lx0)
+                for i in 0..n {
+                    if (self.ct_list[slot].cq[i].place & 0xFFFFFu64) == target_coords {
+                        first_hit = i
+                        break
+                    }
                 }
-            }
-            if first_hit == n {
-                return (false, before)
-            }
-            var write = first_hit
-            for i in first_hit..n {
-                let c = self.ct_list[slot].cq[i]
-                let pl = c.place
-                let lx = i32.wrap(pl & 15u64)
-                let lz = i32.wrap((pl >> 4) & 15u64)
-                let yo = i32.wrap((pl >> 8) & 4095u64)
-                if lx >= lx0 and lx <= lx1 and lz >= lz0 and lz <= lz1 and yo >= y0 and yo <= y1 {
-                    self.ct_list[slot].place_remove_local_key(pl)
-                } else {
-                    self.ct_list[slot].cq[write] = c
-                    write += 1
+                if first_hit == n {
+                    return (false, none)
                 }
+                var write = first_hit
+                for i in first_hit..n {
+                    let c = self.ct_list[slot].cq[i]
+                    if (c.place & 0xFFFFFu64) == target_coords {
+                        self.ct_list[slot].place_remove_local_key(c.place)
+                    } else {
+                        self.ct_list[slot].cq[write] = c
+                        write += 1
+                    }
+                }
+                self.ct_list[slot].cq.truncate(write)
+            } else {
+                for i in 0..n {
+                    let pl = self.ct_list[slot].cq[i].place
+                    let lx = i32.wrap(pl & 15u64)
+                    let lz = i32.wrap((pl >> 4) & 15u64)
+                    let yo = i32.wrap((pl >> 8) & 4095u64)
+                    if lx >= lx0 and lx <= lx1 and lz >= lz0 and lz <= lz1 and yo >= y0 and yo <= y1 {
+                        first_hit = i
+                        break
+                    }
+                }
+                if first_hit == n {
+                    return (false, none)
+                }
+                var write = first_hit
+                for i in first_hit..n {
+                    let c = self.ct_list[slot].cq[i]
+                    let pl = c.place
+                    let lx = i32.wrap(pl & 15u64)
+                    let lz = i32.wrap((pl >> 4) & 15u64)
+                    let yo = i32.wrap((pl >> 8) & 4095u64)
+                    if lx >= lx0 and lx <= lx1 and lz >= lz0 and lz <= lz1 and yo >= y0 and yo <= y1 {
+                        self.ct_list[slot].place_remove_local_key(pl)
+                    } else {
+                        self.ct_list[slot].cq[write] = c
+                        write += 1
+                    }
+                }
+                self.ct_list[slot].cq.truncate(write)
             }
-            self.ct_list[slot].cq.truncate(write)
+            let write = self.ct_list[slot].cq.len()
             var hi = write >> 1
             while hi > 0 {
                 hi -= 1
@@ -1961,8 +2059,14 @@ impl LevelTicks {
             }
             self.ct_list[slot].cleanup_if_empty()
             self.ct_list[slot].trim_saved_queue()
-            let after = self.ct_list[slot].peek()
-            return (after != before, after)
+            if self.ct_list[slot].cq.is_empty() {
+                return (true, none)
+            }
+            let after_c = self.ct_list[slot].cq[0]
+            if after_c.tp == before_c.tp and after_c.sub == before_c.sub and after_c.place == before_c.place {
+                return (false, none)
+            }
+            return (true, some(unpack_compact(after_c, cx, cz)))
         }
         let n = self.ct_list[slot].queue.len()
         if n == 0 {
@@ -2120,8 +2224,8 @@ impl LevelTicks {
                 continue
             }
             let slot = self.ct_slot(k) else continue
-            if let first = self.ct_list[slot].peek() {
-                if first.trigger <= time {
+            if let trig = self.ct_list[slot].peek_trigger() {
+                if trig <= time {
                     out.push(k)
                 }
             }
@@ -2157,8 +2261,8 @@ impl LevelTicks {
                 continue
             }
             let slot = self.ct_slot(e.chunk) else continue
-            if let first = self.ct_list[slot].peek() {
-                if first.trigger <= time {
+            if let trig = self.ct_list[slot].peek_trigger() {
+                if trig <= time {
                     if using_set {
                         if not self.due_seen.contains(e.chunk) {
                             self.due_seen.insert(e.chunk)
@@ -2184,7 +2288,7 @@ impl LevelTicks {
                         }
                     }
                 } else {
-                    self.note_next(e.chunk, first.trigger)
+                    self.note_next(e.chunk, trig)
                 }
             }
         }
@@ -2206,34 +2310,11 @@ impl LevelTicks {
                     }
                     continue
                 }
-                if let first = self.ct_list[slot].peek() {
-                    if first.trigger <= time {
-                        if using_set {
-                            if not self.due_seen.contains(k) {
-                                self.due_seen.insert(k)
-                                out.push(k)
-                            }
-                        } else {
-                            var dup = false
-                            for j in 0..out.len() {
-                                if out[j] == k {
-                                    dup = true
-                                    break
-                                }
-                            }
-                            if not dup {
-                                out.push(k)
-                                if out.len() > 8usize {
-                                    self.due_seen.clear()
-                                    for j in 0..out.len() {
-                                        self.due_seen.insert(out[j])
-                                    }
-                                    using_set = true
-                                }
-                            }
-                        }
+                if let trig = self.ct_list[slot].peek_trigger() {
+                    if trig <= time {
+                        out.push(k)
                     } else {
-                        self.note_next(k, first.trigger)
+                        self.note_next(k, trig)
                     }
                 }
             }
@@ -2301,7 +2382,16 @@ impl LevelTicks {
                 }
             }
             self.ct_list[slot].cleanup_if_empty()
-            if let next = self.ct_list[slot].peek() {
+            if self.ct_list[slot].compact and pack_chunk(self.ct_list[slot].local_cx, self.ct_list[slot].local_cz) == k {
+                if let trig = self.ct_list[slot].peek_trigger() {
+                    self.note_next(k, trig)
+                    if trig > time {
+                        self.ct_list[slot].trim_saved_queue()
+                    }
+                } else {
+                    self.ct_list[slot].trim_saved_queue()
+                }
+            } else if let next = self.ct_list[slot].peek() {
                 self.note_tick_next(k, next)
                 if next.trigger > time {
                     self.ct_list[slot].trim_saved_queue()
@@ -2311,11 +2401,16 @@ impl LevelTicks {
             }
             return run
         }
+        let cap = max.min(4096usize)
         var est: usize = 0
         for i in 0..qlen {
             est += self.ct_list[self.drain_queue[i].slot].q_len()
+            if est >= cap {
+                est = cap
+                break
+            }
         }
-        run.reserve(est.min(max).min(4096usize))
+        run.reserve(est)
         let time_fits = time >= -COMPACT_TRIG_BIAS and time < COMPACT_TRIG_BIAS
         let max_tp = if time_fits { encode_tp(time, 3) } else { u64.MAX }
         // `drainContainers`.
@@ -2348,12 +2443,16 @@ impl LevelTicks {
                 }
             }
             self.ct_list[slot].cleanup_if_empty()
-            if let next = self.ct_list[slot].peek() {
-                if next.trigger <= time and run.len() < max {
-                    self.drain_queue_push(Due { priority: next.priority, sub: next.sub, slot: slot })
+            if let (ntrig, nprio, nsub) = self.ct_list[slot].peek_order() {
+                if ntrig <= time and run.len() < max {
+                    self.drain_queue_push(Due { priority: nprio, sub: nsub, slot: slot })
                 } else {
-                    self.note_tick_next(k, next)
-                    if next.trigger > time {
+                    if self.ct_list[slot].compact and pack_chunk(self.ct_list[slot].local_cx, self.ct_list[slot].local_cz) == k {
+                        self.note_next(k, ntrig)
+                    } else if let next = self.ct_list[slot].peek() {
+                        self.note_tick_next(k, next)
+                    }
+                    if ntrig > time {
                         self.ct_list[slot].trim_saved_queue()
                     }
                 }
@@ -2364,8 +2463,13 @@ impl LevelTicks {
         // `rescheduleLeftoverContainers`, in the queue's order.
         for i in 0..self.drain_queue.len() {
             let due = self.drain_queue[i]
-            if let first = self.ct_list[due.slot].peek() {
-                let k = self.ct_keys[due.slot]
+            let slot = due.slot
+            let k = self.ct_keys[slot]
+            if self.ct_list[slot].compact and pack_chunk(self.ct_list[slot].local_cx, self.ct_list[slot].local_cz) == k {
+                if let trig = self.ct_list[slot].peek_trigger() {
+                    self.note_next(k, trig)
+                }
+            } else if let first = self.ct_list[slot].peek() {
                 self.note_tick_next(k, first)
             }
         }
@@ -2401,12 +2505,12 @@ impl LevelTicks {
                 }
                 var goes: Due? = none
                 if let slot = self.ct_slot(k) {
-                    if let first = self.ct_list[slot].peek() {
-                        if first.trigger > time {
-                            self.note_next(k, first.trigger)
+                    if let (trig, prio, sub) = self.ct_list[slot].peek_order() {
+                        if trig > time {
+                            self.note_next(k, trig)
                             continue
                         }
-                        goes = some(Due { priority: first.priority, sub: first.sub, slot: slot })
+                        goes = some(Due { priority: prio, sub: sub, slot: slot })
                     }
                 }
                 let i = self.sort_keys.len()
@@ -2438,15 +2542,15 @@ impl LevelTicks {
                 if not sweeping and not ticking.contains(k) {
                     // Live non-ticking entries stay untouched in `next_tick`.
                 } else if let slot = self.ct_slot(k) {
-                    if let first = self.ct_list[slot].peek() {
-                        if first.trigger > time {
-                            self.sort_later.push((k, first.trigger))
+                    if let (trig, prio, sub) = self.ct_list[slot].peek_order() {
+                        if trig > time {
+                            self.sort_later.push((k, trig))
                         } else if ticking.contains(k) {
                             let place = if k == 0 { n_slots } else { n_slots - (next - 1) }
                             let idx = self.sort_keys.len()
                             self.sort_places.push((place, idx))
                             self.sort_keys.push(k)
-                            self.sort_queued.push(some(Due { priority: first.priority, sub: first.sub, slot: slot }))
+                            self.sort_queued.push(some(Due { priority: prio, sub: sub, slot: slot }))
                         }
                     } else {
                         let place = if k == 0 { n_slots } else { n_slots - (next - 1) }
@@ -2497,9 +2601,7 @@ impl LevelTicks {
     fn loose_key(self, chunk: i64, at: i64, held: Fn(i64) -> i64?) -> bool {
         var first: i64? = none
         if let slot = self.ct_slot(chunk) {
-            if let t = self.ct_list[slot].peek() {
-                first = some(t.trigger)
-            }
+            first = self.ct_list[slot].peek_trigger()
         } else {
             first = held(chunk)
         }
