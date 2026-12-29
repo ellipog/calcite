@@ -596,6 +596,10 @@ pub interface SpawnLevel {
         _ = (chunk_x, chunk_z, min_y, kinds.len(), mask, slot, seed)
         return none
     }
+    fn spawn_origins_fast(self, chunk_x: i32, chunk_z: i32, min_y: i32, kinds: List<i32>, mask: u32, fast_flags: List<u8>, slot: mut usize, seed: mut i64) -> (i32, i32, i32, bool)? {
+        _ = fast_flags.len()
+        return self.spawn_origins(chunk_x, chunk_z, min_y, kinds, mask, mut slot, mut seed)
+    }
     /// The height of the column in heightmap `kind`, one above the highest block it counts, as
     /// `Level.getHeight` gives it.
     fn surface(self, kind: i32, x: i32, z: i32) -> i32
@@ -3437,8 +3441,38 @@ unsafe fn query_node_ptr(nodes: *const PlayerNode, players: *const ActivePlayer,
 /// Spatial index over non-spectator players for `nearest_player_spawn` (CAL-1845): built once per
 /// tick on `SpawnPlace`, answering exact nearest squared distance (and `d <= 576.0` rejection)
 /// without a linear scan over all players on every pack step.
+struct Clear24Tile {
+    key: i64 = 0
+    bits: u64 = 0u64
+    occ: bool = false
+}
+
+struct PlayerCellSlot {
+    key: i64 = 0
+    start: u32 = 0u32
+    end: u32 = 0u32
+    occ: bool = false
+}
+
+fn tile_pack_2d(tx: i32, tz: i32) -> i64 {
+    return (i64(tz) << 32) | (i64(tx) & 0xFFFFFFFF)
+}
+
+fn tile_hash_2d(k: i64, mask: usize) -> usize {
+    return usize.wrap((u64.wrap(k).wrapping_mul(0x9E3779B97F4A7C15u64)) >> 48u64) & mask
+}
+
+fn next_pow2_usize(n: usize) -> usize {
+    var p = 1usize
+    while p < n {
+        p = p << 1usize
+    }
+    return p
+}
+
 pub struct SpawnPlayerIndex {
     isolated: u64 = 0u64
+    isolated_bits: List<u64> = List<u64>()
     players: List<ActivePlayer> = List<ActivePlayer>()
     alive: List<bool> = List<bool>()
     nodes: List<PlayerNode> = List<PlayerNode>()
@@ -3455,10 +3489,16 @@ pub struct SpawnPlayerIndex {
     grid_offsets: List<usize> = List<usize>()
     grid_players: List<ActivePlayer> = List<ActivePlayer>()
     grid_bvh_idx: List<usize> = List<usize>()
+    sparse_grid_active: bool = false
+    cell_table: List<PlayerCellSlot> = List<PlayerCellSlot>()
+    cell_mask: usize = 0usize
     near24_active: bool = false
     near24_ox: i32 = 0
     near24_oz: i32 = 0
     near24_bits: List<u64> = List<u64>()
+    clear24_tiles_active: bool = false
+    clear24_tiles: List<Clear24Tile> = List<Clear24Tile>()
+    clear24_mask: usize = 0usize
     near24_8_active: bool = false
     near24_8_ox: i32 = 0
     near24_8_oz: i32 = 0
@@ -3475,22 +3515,36 @@ pub struct SpawnPlayerIndex {
 
 // A bit marks a player at least 33 chunks away along x or z from
 // every other player. Compare each pair once, in the tree's final order.
-fn isolated_hints(players: List<ActivePlayer>) -> u64 {
-    if players.len() > 64 { return 0u64 }
-    var xs: [i32; 64] = [0; 64]
-    var zs: [i32; 64] = [0; 64]
-    var mask = 0u64
-    for i in 0..players.len() {
-        xs[i] = i32.saturate(players[i].x.floor()) >> 4
-        zs[i] = i32.saturate(players[i].z.floor()) >> 4
-        mask |= 1u64 << i
+fn isolated_hints_wide(players: List<ActivePlayer>) -> (u64, List<u64>) {
+    let n = players.len()
+    if n == 0usize {
+        return (0u64, List<u64>())
+    }
+    let words = (n + 63usize) >> 6usize
+    var bits = List<u64>()
+    bits.reserve(words)
+    for _ in 0..words {
+        bits.push(0u64)
+    }
+    var xs = List<i32>()
+    var zs = List<i32>()
+    xs.reserve(n)
+    zs.reserve(n)
+    for i in 0..n {
+        let xi = i32.saturate(players[i].x.floor()) >> 4
+        let zi = i32.saturate(players[i].z.floor()) >> 4
+        xs.push(xi)
+        zs.push(zi)
+        bits[i >> 6usize] |= 1u64 << u64(i & 63usize)
         for j in 0..i {
-            if (xs[i] - xs[j]).abs() < 33 and (zs[i] - zs[j]).abs() < 33 {
-                mask &= ~((1u64 << i) | (1u64 << j))
+            if (xi - xs[j]).abs() < 33 and (zi - zs[j]).abs() < 33 {
+                bits[i >> 6usize] &= ~(1u64 << u64(i & 63usize))
+                bits[j >> 6usize] &= ~(1u64 << u64(j & 63usize))
             }
         }
     }
-    return mask
+    let low = bits[0]
+    return (low, bits)
 }
 
 impl SpawnPlayerIndex {
@@ -3544,11 +3598,18 @@ impl SpawnPlayerIndex {
         var grid_offsets = List<usize>()
         var grid_players = List<ActivePlayer>()
         var grid_bvh_idx = List<usize>()
+        var sparse_grid_active = false
+        var cell_table = List<PlayerCellSlot>()
+        var cell_mask = 0usize
         var near24_active = false
         var isolated = 0u64
+        var isolated_bits = List<u64>()
         var near24_ox = 0
         var near24_oz = 0
         var near24_bits = List<u64>()
+        var clear24_tiles_active = false
+        var clear24_tiles = List<Clear24Tile>()
+        var clear24_mask = 0usize
         var near24_8_active = false
         var near24_8_ox = 0
         var near24_8_oz = 0
@@ -3580,7 +3641,9 @@ impl SpawnPlayerIndex {
             let mn_8z = mn_bz >> 3
             let mx_8z = mx_bz >> 3
             if mx_pcx - mn_pcx >= 33 or mx_pcz - mn_pcz >= 33 {
-                isolated = isolated_hints(active)
+                let iso = isolated_hints_wide(active)
+                isolated = iso.0
+                isolated_bits = iso.1
             }
             if mx_pcx - mn_pcx <= 59 and mx_pcz - mn_pcz <= 59 {
                 near24_active = true
@@ -3589,6 +3652,14 @@ impl SpawnPlayerIndex {
                 near24_bits.reserve(64usize)
                 for _ in 0..64usize {
                     near24_bits.push(0u64)
+                }
+            } else {
+                clear24_tiles_active = true
+                let cap = next_pow2_usize((active_len * 8usize).max(64usize))
+                clear24_mask = cap - 1usize
+                clear24_tiles.reserve(cap)
+                for _ in 0..cap {
+                    clear24_tiles.push(Clear24Tile {})
                 }
             }
             if mx_4x - mn_4x <= 115 and mx_4z - mn_4z <= 115 {
@@ -3639,6 +3710,15 @@ impl SpawnPlayerIndex {
                     grid_nonempty.push(0u8)
                     counts.push(0usize)
                 }
+            } else {
+                sparse_grid_active = true
+                grid_shift = gshift
+                let cap = next_pow2_usize((active_len * 4usize).max(64usize))
+                cell_mask = cap - 1usize
+                cell_table.reserve(cap)
+                for _ in 0..cap {
+                    cell_table.push(PlayerCellSlot {})
+                }
             }
             let maybe4_stamp: [u64; 13] = [
                 0x03F8u64, 0x0FFEu64, 0x0FFEu64, 0x1FFFu64, 0x1FFFu64, 0x1FFFu64, 0x1FFFu64,
@@ -3652,7 +3732,7 @@ impl SpawnPlayerIndex {
             var heap_bx = List<i32>()
             var heap_bz = List<i32>()
             let use_stack_b = active_len <= 256usize
-            if not use_stack_b and grid_active {
+            if not use_stack_b and (grid_active or sparse_grid_active) {
                 heap_bx.reserve(active_len)
                 heap_bz.reserve(active_len)
             }
@@ -3660,7 +3740,7 @@ impl SpawnPlayerIndex {
                 let p = active[i]
                 let bx = i32.saturate(p.x.floor())
                 let bz = i32.saturate(p.z.floor())
-                if grid_active {
+                if grid_active or sparse_grid_active {
                     if use_stack_b {
                         stack_bx[i] = bx
                         stack_bz[i] = bz
@@ -3679,6 +3759,51 @@ impl SpawnPlayerIndex {
                     near24_bits[base_z + 2usize] |= row_mask
                     near24_bits[base_z + 3usize] |= row_mask
                     near24_bits[base_z + 4usize] |= row_mask
+                } else if clear24_tiles_active {
+                    let pcx = bx >> 4
+                    let pcz = bz >> 4
+                    let cx0 = pcx - 2
+                    let cx1 = pcx + 2
+                    let cz0 = pcz - 2
+                    let cz1 = pcz + 2
+                    let tx0 = cx0 >> 3
+                    let tx1 = cx1 >> 3
+                    let tz0 = cz0 >> 3
+                    let tz1 = cz1 >> 3
+                    var tz = tz0
+                    while tz <= tz1 {
+                        let rz0 = if tz == tz0 { cz0 & 7 } else { 0 }
+                        let rz1 = if tz == tz1 { cz1 & 7 } else { 7 }
+                        var tx = tx0
+                        while tx <= tx1 {
+                            let rx0 = if tx == tx0 { cx0 & 7 } else { 0 }
+                            let rx1 = if tx == tx1 { cx1 & 7 } else { 7 }
+                            let row_m = ((1u64 << u64.wrap(rx1 - rx0 + 1)) - 1u64) << u64.wrap(rx0)
+                            var bits_m = 0u64
+                            var rz = rz0
+                            while rz <= rz1 {
+                                bits_m = bits_m | (row_m << u64.wrap(rz * 8))
+                                rz += 1
+                            }
+                            let tk = tile_pack_2d(tx, tz)
+                            var h = tile_hash_2d(tk, clear24_mask)
+                            loop {
+                                if not clear24_tiles[h].occ {
+                                    clear24_tiles[h].key = tk
+                                    clear24_tiles[h].bits = bits_m
+                                    clear24_tiles[h].occ = true
+                                    break
+                                }
+                                if clear24_tiles[h].key == tk {
+                                    clear24_tiles[h].bits = clear24_tiles[h].bits | bits_m
+                                    break
+                                }
+                                h = (h + 1usize) & clear24_mask
+                            }
+                            tx += 1
+                        }
+                        tz += 1
+                    }
                 }
                 if near24_4_active {
                     let gx = bx >> 2
@@ -3758,6 +3883,22 @@ impl SpawnPlayerIndex {
                     let slot = usize.wrap((cz - mn_cz) * gw + (cx - mn_cx))
                     counts[slot] += 1usize
                     grid_nonempty[slot] = 1u8
+                } else if sparse_grid_active {
+                    let ck = tile_pack_2d(bx >> gshift, bz >> gshift)
+                    var h = tile_hash_2d(ck, cell_mask)
+                    loop {
+                        if not cell_table[h].occ {
+                            cell_table[h].key = ck
+                            cell_table[h].end = 1u32
+                            cell_table[h].occ = true
+                            break
+                        }
+                        if cell_table[h].key == ck {
+                            cell_table[h].end += 1u32
+                            break
+                        }
+                        h = (h + 1usize) & cell_mask
+                    }
                 }
             }
             if grid_active {
@@ -3786,6 +3927,36 @@ impl SpawnPlayerIndex {
                     grid_bvh_idx[at] = i
                     counts[slot] = at + 1usize
                 }
+            } else if sparse_grid_active {
+                var run = 0u32
+                for ci in 0..cell_table.len() {
+                    if cell_table[ci].occ {
+                        let cnt = cell_table[ci].end
+                        cell_table[ci].start = run
+                        cell_table[ci].end = run
+                        run += cnt
+                    }
+                }
+                grid_players.reserve(active_len)
+                grid_bvh_idx.reserve(active_len)
+                for _ in 0..active_len {
+                    grid_players.push(ActivePlayer { x: 0.0, y: 0.0, z: 0.0 })
+                    grid_bvh_idx.push(0usize)
+                }
+                for i in 0..active_len {
+                    let p = active[i]
+                    let cx = (if use_stack_b { stack_bx[i] } else { heap_bx[i] }) >> gshift
+                    let cz = (if use_stack_b { stack_bz[i] } else { heap_bz[i] }) >> gshift
+                    let ck = tile_pack_2d(cx, cz)
+                    var h = tile_hash_2d(ck, cell_mask)
+                    while cell_table[h].key != ck {
+                        h = (h + 1usize) & cell_mask
+                    }
+                    let at = usize(cell_table[h].end)
+                    grid_players[at] = p
+                    grid_bvh_idx[at] = i
+                    cell_table[h].end += 1u32
+                }
             }
         }
         return SpawnPlayerIndex {
@@ -3804,11 +3975,18 @@ impl SpawnPlayerIndex {
             grid_offsets: grid_offsets,
             grid_players: grid_players,
             grid_bvh_idx: grid_bvh_idx,
+            sparse_grid_active: sparse_grid_active,
+            cell_table: cell_table,
+            cell_mask: cell_mask,
             near24_active: near24_active,
             isolated: isolated,
+            isolated_bits: isolated_bits,
             near24_ox: near24_ox,
             near24_oz: near24_oz,
             near24_bits: near24_bits,
+            clear24_tiles_active: clear24_tiles_active,
+            clear24_tiles: clear24_tiles,
+            clear24_mask: clear24_mask,
             near24_8_active: near24_8_active,
             near24_8_ox: near24_8_ox,
             near24_8_oz: near24_8_oz,
@@ -3927,8 +4105,16 @@ impl SpawnPlayerIndex {
                 }
                 // A gap of 33 chunks leaves more than 512 blocks on one
                 // axis. Within 256 blocks of this player no other can tie.
-                if d < 65536.0 and hint < 64 and (self.isolated & (1u64 << hint)) != 0u64 {
-                    return some(d)
+                if d < 65536.0 {
+                    if hint < 64usize {
+                        if (self.isolated & (1u64 << u64(hint))) != 0u64 {
+                            return some(d)
+                        }
+                    } else if (hint >> 6usize) < self.isolated_bits.len() {
+                        if (self.isolated_bits[hint >> 6usize] & (1u64 << u64(hint & 63usize))) != 0u64 {
+                            return some(d)
+                        }
+                    }
                 }
                 best_d = d
                 best_i = hint
@@ -3946,29 +4132,81 @@ impl SpawnPlayerIndex {
     }
 
     pub fn chunk_box_clear_24(self, chunk_x: i32, chunk_z: i32, pad: i32) -> bool {
-        if self.players.is_empty() or not self.near24_active {
+        if self.players.is_empty() {
             return false
         }
-        let rx0 = chunk_x - pad - self.near24_ox
-        let rx1 = chunk_x + pad - self.near24_ox
-        let rz0 = chunk_z - pad - self.near24_oz
-        let rz1 = chunk_z + pad - self.near24_oz
-        if rx1 < 0 or rx0 >= 64 or rz1 < 0 or rz0 >= 64 {
+        if self.near24_active {
+            let rx0 = chunk_x - pad - self.near24_ox
+            let rx1 = chunk_x + pad - self.near24_ox
+            let rz0 = chunk_z - pad - self.near24_oz
+            let rz1 = chunk_z + pad - self.near24_oz
+            if rx1 < 0 or rx0 >= 64 or rz1 < 0 or rz0 >= 64 {
+                return true
+            }
+            let cx0 = if rx0 < 0 { 0 } else { rx0 }
+            let cx1 = if rx1 > 63 { 63 } else { rx1 }
+            let cz0 = if rz0 < 0 { 0 } else { rz0 }
+            let cz1 = if rz1 > 63 { 63 } else { rz1 }
+            let width = cx1 - cx0 + 1
+            let mask = if width >= 64 { u64.MAX } else { ((1u64 << u64.wrap(width)) - 1u64) << u64.wrap(cx0) }
+            var bits = 0u64
+            var rz = cz0
+            while rz <= cz1 {
+                bits = bits | self.near24_bits[usize.wrap(rz)]
+                rz += 1
+            }
+            return (bits & mask) == 0u64
+        }
+        if self.clear24_tiles_active {
+            let cx0 = chunk_x - pad
+            let cx1 = chunk_x + pad
+            let cz0 = chunk_z - pad
+            let cz1 = chunk_z + pad
+            let tx0 = cx0 >> 3
+            let tx1 = cx1 >> 3
+            let tz0 = cz0 >> 3
+            let tz1 = cz1 >> 3
+            let mask = self.clear24_mask
+            unsafe {
+                let tp = self.clear24_tiles.as_ptr()
+                var tz = tz0
+                while tz <= tz1 {
+                    let rz0 = if tz == tz0 { cz0 & 7 } else { 0 }
+                    let rz1 = if tz == tz1 { cz1 & 7 } else { 7 }
+                    var tx = tx0
+                    while tx <= tx1 {
+                        let tk = tile_pack_2d(tx, tz)
+                        var h = tile_hash_2d(tk, mask)
+                        loop {
+                            let tile = tp.add(h).read()
+                            if not tile.occ {
+                                break
+                            }
+                            if tile.key == tk {
+                                let rx0 = if tx == tx0 { cx0 & 7 } else { 0 }
+                                let rx1 = if tx == tx1 { cx1 & 7 } else { 7 }
+                                let row_m = ((1u64 << u64.wrap(rx1 - rx0 + 1)) - 1u64) << u64.wrap(rx0)
+                                var box_m = 0u64
+                                var rz = rz0
+                                while rz <= rz1 {
+                                    box_m = box_m | (row_m << u64.wrap(rz * 8))
+                                    rz += 1
+                                }
+                                if (tile.bits & box_m) != 0u64 {
+                                    return false
+                                }
+                                break
+                            }
+                            h = (h + 1usize) & mask
+                        }
+                        tx += 1
+                    }
+                    tz += 1
+                }
+            }
             return true
         }
-        let cx0 = if rx0 < 0 { 0 } else { rx0 }
-        let cx1 = if rx1 > 63 { 63 } else { rx1 }
-        let cz0 = if rz0 < 0 { 0 } else { rz0 }
-        let cz1 = if rz1 > 63 { 63 } else { rz1 }
-        let width = cx1 - cx0 + 1
-        let mask = if width >= 64 { u64.MAX } else { ((1u64 << u64.wrap(width)) - 1u64) << u64.wrap(cx0) }
-        var bits = 0u64
-        var rz = cz0
-        while rz <= cz1 {
-            bits = bits | self.near24_bits[usize.wrap(rz)]
-            rz += 1
-        }
-        return (bits & mask) == 0u64
+        return false
     }
 
     /// True if every block center `(bx + 0.5, y, bz + 0.5)` for `bx in [bx0..=bx1]`,
@@ -4155,6 +4393,29 @@ impl SpawnPlayerIndex {
                 if (self.near24_bits.as_ptr().add(usize.wrap(rz_64)).read() & (1u64 << u64.wrap(rx_64))) == 0u64 {
                     return false
                 }
+            } else if self.clear24_tiles_active and ok_y {
+                let pcx = bx >> 4
+                let pcz = bz >> 4
+                let tk = tile_pack_2d(pcx >> 3, pcz >> 3)
+                let mask = self.clear24_mask
+                let tp = self.clear24_tiles.as_ptr()
+                var h = tile_hash_2d(tk, mask)
+                var hit_chunk = false
+                loop {
+                    let tile = tp.add(h).read()
+                    if not tile.occ {
+                        break
+                    }
+                    if tile.key == tk {
+                        let bit = 1u64 << u64.wrap(((pcz & 7) << 3) | (pcx & 7))
+                        hit_chunk = (tile.bits & bit) != 0u64
+                        break
+                    }
+                    h = (h + 1usize) & mask
+                }
+                if not hit_chunk {
+                    return false
+                }
             }
             if self.grid_active and ok_y and player_coord_ok(x) and player_coord_ok(z) {
                 let gshift = self.grid_shift
@@ -4194,6 +4455,50 @@ impl SpawnPlayerIndex {
                                 }
                                 gi += 1
                             }
+                        }
+                        cx += 1
+                    }
+                    cz += 1
+                }
+                return false
+            } else if self.sparse_grid_active and ok_y and player_coord_ok(x) and player_coord_ok(z) {
+                let gshift = self.grid_shift
+                let cx0 = (bx - 24) >> gshift
+                let cx1 = (bx + 25) >> gshift
+                let cz0 = (bz - 24) >> gshift
+                let cz1 = (bz + 25) >> gshift
+                let cmask = self.cell_mask
+                let cp = self.cell_table.as_ptr()
+                let gp_p = self.grid_players.as_ptr()
+                let gi_p = self.grid_bvh_idx.as_ptr()
+                var cz = cz0
+                while cz <= cz1 {
+                    var cx = cx0
+                    while cx <= cx1 {
+                        let ck = tile_pack_2d(cx, cz)
+                        var h = tile_hash_2d(ck, cmask)
+                        loop {
+                            let cell = cp.add(h).read()
+                            if not cell.occ {
+                                break
+                            }
+                            if cell.key == ck {
+                                var gi = usize(cell.start)
+                                let gend = usize(cell.end)
+                                while gi < gend {
+                                    let p = gp_p.add(gi).read()
+                                    let pdx = p.x - x
+                                    let pdy = p.y - fy
+                                    let pdz = p.z - z
+                                    if pdx * pdx + pdy * pdy + pdz * pdz <= 576.0 {
+                                        hint = gi_p.add(gi).read()
+                                        return true
+                                    }
+                                    gi += 1
+                                }
+                                break
+                            }
+                            h = (h + 1usize) & cmask
                         }
                         cx += 1
                     }
@@ -5224,6 +5529,11 @@ pub fn spawn_for_chunk_span<L: SpawnLevel + CollisionBlocks, M: MobMaker + Makin
     // On ordinary terrain most rolls land inside solid blocks. Keep the seed
     // here across those rejections, entering the pack walk only on a clear roll.
     var raw = if flat_surf == none { r.raw_lcg_seed() } else { none }
+    var ord_meta_ready = false
+    var ord_clear_3x3 = false
+    var ord_clear_5x5 = false
+    var ord_check_respawn = true
+    var ord_no_struct_any = false
     var slot = 0usize
     while slot < spawning.len() {
         if state.local_cap_gen() != gen {
@@ -5233,7 +5543,7 @@ pub fn spawn_for_chunk_span<L: SpawnLevel + CollisionBlocks, M: MobMaker + Makin
         }
         var seed = raw ?? 0i64
         let origin = if raw != none and n.known_conductors {
-            level.spawn_origins(chunk_x, chunk_z, place.min_y, spawning, mask, mut slot, mut seed)
+            level.spawn_origins_fast(chunk_x, chunk_z, place.min_y, spawning, mask, n.fast_flags, mut slot, mut seed)
         } else { none }
         if slot == spawning.len() {
             raw = some(seed)
@@ -5271,8 +5581,21 @@ pub fn spawn_for_chunk_span<L: SpawnLevel + CollisionBlocks, M: MobMaker + Makin
             }
             (px, py, pz)
         }
+        if not ord_meta_ready {
+            ord_meta_ready = true
+            ord_no_struct_any = level.has_no_structure_overrides_anywhere()
+            ord_clear_3x3 = if let idx = place.player_index { idx.chunk_box_clear_24(chunk_x, chunk_z, 1) } else { false }
+            ord_clear_5x5 = if ord_clear_3x3 { if let idx = place.player_index { idx.chunk_box_clear_24(chunk_x, chunk_z, 2) } else { false } } else { false }
+            if let (sx, _, sz) = place.respawn {
+                let mid_x = f64(chunk_x * 16) + 8.0
+                let mid_z = f64(chunk_z * 16) + 8.0
+                ord_check_respawn = (f64(sx) + 0.5 - mid_x).abs() <= 53.0 and (f64(sz) + 0.5 - mid_z).abs() <= 53.0
+            } else {
+                ord_check_respawn = false
+            }
+        }
         r.set_raw_lcg_seed(seed)
-        try spawn_category_for_position(n, mobs, place, mut level, mut maker, mut state, chunk_x, chunk_z, c, x, y, z, mut player_hint, mut safe, mut r, mut nb)
+        try spawn_category_for_position(n, mobs, place, mut level, mut maker, mut state, chunk_x, chunk_z, c, x, y, z, mut player_hint, mut safe, mut r, mut nb, none, ord_clear_3x3, ord_clear_5x5, ord_check_respawn, -1, ord_no_struct_any)
         raw = r.raw_lcg_seed()
     }
     if let seed = raw { r.set_raw_lcg_seed(seed) }
@@ -6275,6 +6598,48 @@ pub fn roll_spawn_origins(chunk: Chunk, min_y: i32, kinds: List<i32>, mask: u32,
                 let conducts = chunk.known_conductor(x, y, z)
                 if conducts != some(true) {
                     return some((x, y, z, conducts == some(false)))
+                }
+            }
+        }
+        slot += 1usize
+    }
+    return none
+}
+
+pub fn roll_spawn_origins_fast(chunk: Chunk, min_y: i32, kinds: List<i32>, mask: u32, fast_flags: List<u8>, slot: mut usize, seed: mut i64) -> (i32, i32, i32, bool)? {
+    let ff_len = fast_flags.len()
+    while slot < kinds.len() {
+        let category = kinds[slot]
+        if category >= 0 and category < 32 and mask & (1u32 << u32.wrap(category)) != 0u32 {
+            let first = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+            var next = (first * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+            let x = i32.wrap(first >> 44)
+            let z = i32.wrap(next >> 44)
+            let bound = chunk.height(WORLD_SURFACE, x, z) - min_y + 1
+            if bound <= 0 { return none }
+            let y = lcg_next_int(mut next, bound) + min_y
+            seed = next
+            if y >= min_y + 1 {
+                let conducts = chunk.known_conductor(x, y, z)
+                if conducts == some(false) {
+                    return some((x, y, z, true))
+                }
+                if conducts == none {
+                    let st = chunk.block(x, y, z)
+                    if st == 0u32 {
+                        return some((x, y, z, true))
+                    }
+                    if usize(st) < ff_len {
+                        let ff = unsafe { fast_flags.as_ptr().add(usize(st)).read() }
+                        if (ff & FAST_LIDDED) == 0u8 {
+                            if (ff & FAST_REDSTONE_STATIC) != 0u8 {
+                                slot += 1usize
+                                continue
+                            }
+                            return some((x, y, z, true))
+                        }
+                    }
+                    return some((x, y, z, false))
                 }
             }
         }

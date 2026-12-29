@@ -195,7 +195,7 @@ import world.block_rules.{BlockMakes, BlockRuleCalls, BlockRules, MakeAnswer, Ne
 import world.goals.{Grazed, PluginGoal}
 import world.navigation.{NavLevel, SentBlock, SentLog}
 import world.entity_facts.{AMBIENT, CREATURE, MONSTER}
-import world.natural.{Mobs, SpawnLevel, Spawner, StartAt, StructureSpawns, raw_brightness, roll_spawn_origins}
+import world.natural.{Mobs, SpawnLevel, Spawner, StartAt, StructureSpawns, raw_brightness, roll_spawn_origins, roll_spawn_origins_fast}
 import world.orientation.{Orientation, initial_orientation as initial_orientation_of, with_front_of}
 import server.listener_index.{ENTITY_LISTENER_REACH, ListenerIndex}
 import server.listeners.{Listeners}
@@ -307,7 +307,7 @@ const RTICK_LIVE: u8 = 3
 
 // The most chunks a level works out the `TickBits` of in a tick, so the tick many chunks start to tick
 // in isn't held up by them. The rest are scanned without until their turn comes.
-const TICK_BITS_A_TICK: usize = 64
+const TICK_BITS_A_TICK: usize = 512
 
 // How many waves a region worker scans a chunk's changed sections without their `TickBits` before it
 // works those out. That takes far longer than the scan they save, so in a chunk that changes every few
@@ -380,8 +380,9 @@ struct Columns {
     grid_flags: List<u8> = List<u8>()
     cf_origin_x: i32 = -128
     cf_origin_z: i32 = -128
-    // Direct-mapped 128x128 live_chunks index grid for cx, cz in [-64..64) (-1 = not live).
-    grid_live_idx: List<i32> = List<i32>()
+    // Direct-mapped 4096-entry packed u64 live_chunks index cache covering any chunk coords in
+    // [-2^21..2^21): (cx22 << 42) | (cz22 << 20) | (idx + 1).
+    grid_live_idx: List<u64> = List<u64>()
     non_flat_biomes: bool = false
     has_saved_or_loading: bool = false
     read_ok: bool = false
@@ -1337,38 +1338,58 @@ impl Columns {
         }
     }
 
-    fn live_grid_slot(k: i64) -> usize {
-        let cx = i32.wrap(k)
-        let cz = i32.wrap(k >> 32)
-        if cx >= -64 and cx < 64 and cz >= -64 and cz < 64 {
-            return usize.wrap(((cz + 64) << 7) | (cx + 64))
-        }
-        return 16384usize
+    fn live_direct_slot(k: i64) -> usize {
+        let h = u64.wrap(k).wrapping_mul(0x9E3779B97F4A7C15u64)
+        return usize.wrap(h >> 52u64) & 4095usize
     }
 
     fn live_idx_get(self, k: i64) -> usize? {
-        let gs = Columns.live_grid_slot(k)
-        if gs < 16384usize {
-            if gs < self.grid_live_idx.len() {
-                let v = self.grid_live_idx[gs]
-                return if v >= 0 { some(usize.wrap(v)) } else { none }
+        if self.grid_live_idx.len() == 4096usize {
+            let cx = i32.wrap(k)
+            let cz = i32.wrap(k >> 32)
+            if cx >= -2097152 and cx < 2097152 and cz >= -2097152 and cz < 2097152 {
+                let slot = Columns.live_direct_slot(k)
+                let entry = unsafe { self.grid_live_idx.as_ptr().add(slot).read() }
+                let tag = ((u64.wrap(i64(cx)) & 0x3FFFFFu64) << 42u64) | ((u64.wrap(i64(cz)) & 0x3FFFFFu64) << 20u64)
+                let v = entry & 0xFFFFFu64
+                if v != 0u64 and (entry & ~0xFFFFFu64) == tag {
+                    return some(usize.wrap(v - 1u64))
+                }
             }
-            return none
         }
         return self.live_idx.get(k)
     }
 
     fn live_grid_set(mut self, k: i64, val: i32) {
-        let gs = Columns.live_grid_slot(k)
-        if gs < 16384usize {
-            if self.grid_live_idx.is_empty() {
-                if val < 0 {
-                    return
-                }
-                self.grid_live_idx = [-1; 16384]
-            }
-            self.grid_live_idx[gs] = val
+        let cx = i32.wrap(k)
+        let cz = i32.wrap(k >> 32)
+        if cx < -2097152 or cx >= 2097152 or cz < -2097152 or cz >= 2097152 {
+            return
         }
+        let slot = Columns.live_direct_slot(k)
+        let tag = ((u64.wrap(i64(cx)) & 0x3FFFFFu64) << 42u64) | ((u64.wrap(i64(cz)) & 0x3FFFFFu64) << 20u64)
+        if val < 0 {
+            if self.grid_live_idx.len() == 4096usize {
+                let cur = self.grid_live_idx[slot]
+                if (cur & ~0xFFFFFu64) == tag {
+                    self.grid_live_idx[slot] = 0u64
+                }
+            }
+            return
+        }
+        if val >= 1048575 {
+            if self.grid_live_idx.len() == 4096usize {
+                let cur = self.grid_live_idx[slot]
+                if (cur & ~0xFFFFFu64) == tag {
+                    self.grid_live_idx[slot] = 0u64
+                }
+            }
+            return
+        }
+        if self.grid_live_idx.is_empty() {
+            self.grid_live_idx = [0u64; 4096]
+        }
+        self.grid_live_idx[slot] = tag | u64.wrap(val + 1)
     }
 
     fn has_live(self, k: i64) -> bool {
@@ -1439,7 +1460,7 @@ impl Columns {
             return none
         }
         if let Body.Saved(s) = mut self.slots[k] {
-            if s.tick_bits == none and self.bits_left > 0usize {
+            if s.tick_bits == none and not s.flat_template and s.ticking_mask_cached != 0u64 and self.bits_left > 0usize {
                 self.bits_left -= 1
                 if let bits = s.chunk.value.tick_bits_now(table) {
                     s.tick_bits = some(Shared(bits))
@@ -14630,7 +14651,6 @@ impl Level {
             var hit_live_idx: usize = 0
             var hit_saved: Shared<Chunk>? = none
             var hit_bits: Shared<TickBits>? = none
-            var gives_bits = false
             var hit_mask = 0u64
             var hit_sbiome = -1
             var min_y = 0
@@ -14687,6 +14707,11 @@ impl Level {
                         next_rv = self.columns.live_chunks[idx].advance_random_ticks(cur_sec, cur_roll, speed, block_random.value)
                     }
                 } else if self.columns.rtick_kind == RTICK_SAVED {
+                    if ticks != none and self.columns.rtick_saved_bits == none and self.columns.rtick_mask != 0u64 and self.columns.bits_left > 0usize {
+                        if let shared = env {
+                            self.columns.rtick_saved_bits = self.columns.give_saved_bits(shared.value.facts.table, k)
+                        }
+                    }
                     if let saved = self.columns.rtick_saved {
                         sec_count = self.columns.rtick_sec_count
                         if sec_count > 64usize {
@@ -14696,7 +14721,6 @@ impl Level {
                         found = true
                         if let shared = env {
                             if ticks != none {
-                                gives_bits = self.columns.rtick_saved_bits == none and self.columns.rtick_mask != 0u64 and self.columns.bits_left > 0usize
                                 let res = scan_saved(saved.value, self.columns.rtick_saved_bits, shared.value.facts.table, cur_sec, cur_roll, speed, block_random.value)
                                 next_rv = res.0
                                 hit_sec = res.1
@@ -14793,6 +14817,11 @@ impl Level {
             }
             if not found {
                 var hit_flat_slot = false
+                if ticks != none and self.columns.bits_left > 0usize {
+                    if let shared = env {
+                        _ = self.columns.give_saved_bits(shared.value.facts.table, k)
+                    }
+                }
                 if let slot_body = self.columns.slots.find(k) {
                     match slot_body {
                         Body.Saved(s) => {
@@ -14814,7 +14843,6 @@ impl Level {
                                 hit_kind = RTICK_SAVED
                                 if let shared = env {
                                     if ticks != none {
-                                        gives_bits = s.tick_bits == none and s.ticking_mask_cached != 0u64 and self.columns.bits_left > 0usize
                                         let res = scan_saved(s.chunk.value, s.tick_bits, shared.value.facts.table, cur_sec, cur_roll, speed, block_random.value)
                                         next_rv = res.0
                                         hit_sec = res.1
@@ -14893,14 +14921,6 @@ impl Level {
             }
             if not found {
                 return (cur_sec, cur_roll, false, false)
-            }
-            if gives_bits {
-                if let shared = env {
-                    hit_bits = self.columns.give_saved_bits(shared.value.facts.table, k)
-                    if self.columns.rtick_kind == RTICK_SAVED and self.columns.rtick_key == k {
-                        self.columns.rtick_saved_bits = hit_bits.copy()
-                    }
-                }
             }
             block_random.value = next_rv
             if hit_roll < 0 {
@@ -18176,7 +18196,7 @@ impl Level {
             self.columns.live_chunks = List<Chunk>()
             self.columns.live_keys = List<i64>()
             self.columns.live_idx = OpenHashMap<i64, usize>()
-            self.columns.grid_live_idx = List<i32>()
+            self.columns.grid_live_idx = List<u64>()
         }
         if self.columns.shared_live.is_empty() {
             self.columns.shared_live = OpenHashMap<i64, Shared<Chunk>>()
@@ -37384,6 +37404,20 @@ impl SpawnLevel for Level {
         return none
     }
 
+    fn spawn_origins_fast(self, chunk_x: i32, chunk_z: i32, min_y: i32, kinds: List<i32>, mask: u32, fast_flags: List<u8>, slot: mut usize, seed: mut i64) -> (i32, i32, i32, bool)? {
+        if self.terrain != none or self.columns.rtick_key != pack_chunk(chunk_x, chunk_z) { return none }
+        if (chunk_x << 4) >> 4 != chunk_x or (chunk_z << 4) >> 4 != chunk_z { return none }
+        if self.columns.rtick_kind == RTICK_LIVE {
+            return roll_spawn_origins_fast(self.columns.live_chunks[self.columns.rtick_live_idx], min_y, kinds, mask, fast_flags, mut slot, mut seed)
+        }
+        if self.columns.rtick_kind == RTICK_SAVED {
+            if let saved = self.columns.rtick_saved {
+                return roll_spawn_origins_fast(saved.value, min_y, kinds, mask, fast_flags, mut slot, mut seed)
+            }
+        }
+        return none
+    }
+
     // `Level.getHeight`: the world's bottom where the chunk isn't loaded.
     fn surface(self, kind: i32, x: i32, z: i32) -> i32 {
         let cx = x >> 4
@@ -44243,30 +44277,24 @@ impl Level {
 }
 
 fn popcnt_u8(x: u8) -> usize {
-    var v = x
-    var c: usize = 0
-    while v != 0u8 {
-        v = v & (v - 1u8)
-        c += 1
-    }
-    return c
+    return usize.wrap(u32(x).count_ones())
 }
 
-fn compact_layer_value(mask: List<u8>, layers: List<CompactLayer>, at: i32, x: i32, y: i32, z: i32) -> i32 {
-    let byte_i = usize.wrap(at >> 3)
-    if byte_i >= mask.len() {
-        return 0
+fn mask_to_u64(mask: List<u8>) -> u64 {
+    let n = mask.len()
+    var v = 0u64
+    unsafe {
+        let p = mask.as_ptr()
+        var i = 0usize
+        while i < n {
+            v = v | (u64(p.add(i).read()) << u64(i * 8usize))
+            i += 1
+        }
     }
-    let bit = u8.wrap(1 << (at & 7))
-    if (mask[byte_i] & bit) == 0u8 {
-        return 0
-    }
-    var layer_idx: usize = 0
-    for i in 0..byte_i {
-        layer_idx += popcnt_u8(mask[i])
-    }
-    let low_mask = u8.wrap((1 << (at & 7)) - 1)
-    layer_idx += popcnt_u8(mask[byte_i] & low_mask)
+    return v
+}
+
+fn compact_nibble(layers: List<CompactLayer>, layer_idx: usize, x: i32, y: i32, z: i32) -> i32 {
     if layer_idx >= layers.len() {
         return 0
     }
@@ -44279,11 +44307,39 @@ fn compact_layer_value(mask: List<u8>, layers: List<CompactLayer>, at: i32, x: i
     return if (nib & 1) == 0 { byte & 15 } else { (byte >> 4) & 15 }
 }
 
+fn compact_layer_value(mask: List<u8>, layers: List<CompactLayer>, at: i32, x: i32, y: i32, z: i32) -> i32 {
+    let byte_i = usize.wrap(at >> 3)
+    let n = mask.len()
+    if byte_i >= n {
+        return 0
+    }
+    if n <= 8usize and at >= 0 and at < 64 {
+        let bits = mask_to_u64(mask)
+        let bit = 1u64 << u64.wrap(at)
+        if (bits & bit) == 0u64 {
+            return 0
+        }
+        let layer_idx = usize.wrap((bits & (bit - 1u64)).count_ones())
+        return compact_nibble(layers, layer_idx, x, y, z)
+    }
+    let bit = u8.wrap(1 << (at & 7))
+    if (mask[byte_i] & bit) == 0u8 {
+        return 0
+    }
+    var layer_idx: usize = 0
+    for i in 0..byte_i {
+        layer_idx += popcnt_u8(mask[i])
+    }
+    let low_mask = u8.wrap((1 << (at & 7)) - 1)
+    layer_idx += popcnt_u8(mask[byte_i] & low_mask)
+    return compact_nibble(layers, layer_idx, x, y, z)
+}
+
 fn compact_light_value(data: CompactLight, sky: bool, min_section: i32, sections: i32, x: i32, y: i32, z: i32) -> i32 {
     let count = sections + 2
     var i = (y >> 4) - min_section + 1
     if not sky {
-        if i < 0 or i >= count or not mask_has(data.block_mask, i) {
+        if i < 0 or i >= count {
             return 0
         }
         return compact_layer_value(data.block_mask, data.block, i, x, y, z)
@@ -44292,6 +44348,26 @@ fn compact_light_value(data: CompactLight, sky: bool, min_section: i32, sections
     if i < 0 {
         i = 0
         walked = true
+    }
+    if count <= 64 and data.sky_mask.len() <= 8usize and data.empty_sky_mask.len() <= 8usize {
+        if i >= count {
+            return 15
+        }
+        let sm = mask_to_u64(data.sky_mask)
+        let em = mask_to_u64(data.empty_sky_mask)
+        let top_mask = if count == 64 { ~0u64 } else { (1u64 << u64.wrap(count)) - 1u64 }
+        let above_mask = (~0u64 << u64.wrap(i)) & top_mask
+        let hit = (sm | em) & above_mask
+        if hit == 0u64 {
+            return 15
+        }
+        let first = hit.trailing_zeros()
+        let bit = 1u64 << u64.wrap(first)
+        if (sm & bit) != 0u64 {
+            let layer_idx = usize.wrap((sm & (bit - 1u64)).count_ones())
+            return compact_nibble(data.sky, layer_idx, x, if walked or first != i { 0 } else { y }, z)
+        }
+        return 0
     }
     while i < count {
         if mask_has(data.sky_mask, i) {
