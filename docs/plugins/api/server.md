@@ -185,3 +185,31 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 ```
 
 Result: `str`. The name, such as `world`.
+
+## server_plugins
+
+Lists the enabled plugins in load order. During a load the new version isn't listed until it takes over. A list over 1 MiB returns `budget_exceeded`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 487 | 1.103 | region, global, net, server, live | `messaging` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `str`. One `id version` per line, without build metadata. Skip anything a row has after them, as later versions may add more. Empty if none are enabled.
+
+## server_ticking_worlds
+
+Whether this call runs while the server is in the middle of a world's tick, whichever world that is. A frozen tick counts too. Nested calls see the same phase. Both `tick_start` and `tick_end` run outside it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 499 | 1.121 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
+```
+
+Returns 1 for yes and 0 for no.

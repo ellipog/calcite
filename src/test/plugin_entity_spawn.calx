@@ -56,7 +56,7 @@ import calcite.items.{Change, edit_item, new_item}
 import calcite.kit.{Event, TaskOn, Text, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "spawner", name: "Spawner", version: "1.0.0")
+@plugin(id: "spawner", name: "Spawner", version: "1.0.0", api: "1.98")
 pub struct Spawner {
     wisp: Wisp
     quiet: Quiet
@@ -74,6 +74,7 @@ pub struct Spawner {
     handover: Handover
     died: Died
     nbt: EntityNbt
+    free_item: FreeItem
     displays: DisplayProbe
 }
 
@@ -271,11 +272,41 @@ pub fn handover(ctx: RegionCtx, handle: String) -> Text {
     assert(read.code == STATUS_OUT_OF_REGION)
     let err(merge) = ctx.entity_nbt_merge(remote, to_bytes(Tag.Compound(LinkedMap<String, Tag>()))) else panic("merged an entity in another region")
     assert(merge.code == STATUS_OUT_OF_REGION)
+    let err(remove) = ctx.entity_nbt_remove(remote, "Owner") else panic("edited an entity in another region")
+    assert(remove.code == STATUS_OUT_OF_REGION)
     let at = ctx.player_location(player)!
     ctx.entity_teleport(avatar, Location { world: at.world, x: 4098.5, y: -60.0, z: 4096.5 })!
     let still = ctx.player_location(player)!
     assert(still.x == at.x and still.y == at.y and still.z == at.z)
     return Text.plain("handover queued")
+}
+
+@command("free-item")
+pub fn free_item(ctx: RegionCtx) -> Text {
+    let world = ctx.world_by_name("minecraft:overworld")!
+    let item = ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:item")!
+    let box = BlockBox { min_x: 2, min_y: -62, min_z: 3, max_x: 3, max_y: -58, max_z: 4 }
+    let born = ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:interaction")!
+    var nameless = false
+    for e in ctx.entities_in_box(world, box)! {
+        if e.kind != born.raw { continue }
+        let text = from_bytes(ctx.entity_nbt_read(Entity { raw: e.entity })!)!.to_snbt()
+        assert(text.contains("born") and not text.contains("CustomName"))
+        nameless = true
+    }
+    assert(nameless)
+    for e in ctx.entities_in_box(world, box)! {
+        if e.kind != item.raw { continue }
+        let saved = from_bytes(ctx.entity_nbt_read(Entity { raw: e.entity })!)!
+        let Tag.Compound(fields) = saved else panic("missing drop")
+        assert(not fields.contains("Owner") and not fields.contains("Silent"))
+        assert(fields.contains("Glowing"))
+        assert(fields.contains("Thrower") and fields.contains("Item") and fields.contains("UUID"))
+        let Tag.Short(delay) = fields["PickupDelay"] else panic("missing pickup delay")
+        assert(delay > 1100i16 and delay <= 1200i16)
+        return Text.plain("item released")
+    }
+    return Text.plain("item missing")
 }
 
 @command("entity-nbt")
@@ -290,6 +321,8 @@ pub fn entity_nbt(ctx: RegionCtx, at: Vec3) -> Text {
     assert(swing.code == STATUS_BAD_ARGUMENT)
     ctx.entity_remove(stale)!
     assert(from_bytes(ctx.entity_nbt_read(avatar)!)!.to_snbt().contains("Inventory"))
+    let err(edit) = ctx.entity_nbt_remove(avatar, "Inventory") else panic("removed player NBT")
+    assert(edit.code == STATUS_DENIED)
     let err(denied) = ctx.entity_nbt_merge(avatar, to_bytes(Tag.Compound(LinkedMap<String, Tag>()))) else panic("merged player NBT")
     assert(denied.code == STATUS_DENIED)
     let (x, y, z) = (i32.saturate(at.x.floor()), i32.saturate(at.y.floor()), i32.saturate(at.z.floor()))
@@ -304,6 +337,32 @@ pub fn entity_nbt(ctx: RegionCtx, at: Vec3) -> Text {
             patch.insert(String("Glowing"), Tag.Byte(1i8))
             patch.insert(String("Tags"), Tag.List([Tag.String(String("wisp")), Tag.String(String("nbt_probe"))]))
             ctx.entity_nbt_merge(target, to_bytes(Tag.Compound(patch)))!
+            assert(from_bytes(ctx.entity_nbt_read(target)!)!.to_snbt() == before)
+        } else if e.kind == ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:item")!.raw {
+            for name in ["id", "UUID", "Pos"] {
+                let err(refused) = ctx.entity_nbt_remove(target, name) else panic("removed a required field")
+                assert(refused.code == STATUS_DENIED)
+            }
+            let err(bad) = ctx.entity_nbt_remove(target, "") else panic("removed an empty key")
+            assert(bad.code == STATUS_BAD_ARGUMENT)
+            assert(before.contains("Owner") and before.contains("Thrower"))
+            patch.insert(String("PickupDelay"), Tag.Short(1200i16))
+            patch.insert(String("Silent"), Tag.Byte(1i8))
+            ctx.entity_nbt_merge(target, to_bytes(Tag.Compound(patch)))!
+            ctx.entity_nbt_remove(target, "Owner")!
+            ctx.entity_nbt_remove(target, "Owner")!
+            ctx.entity_nbt_remove(target, "Silent")!
+            ctx.entity_nbt_remove(target, "Item.id")!
+            // Changes keep their order both ways, and an entity born in this call takes them too.
+            ctx.entity_nbt_remove(target, "Glowing")!
+            var glow = LinkedMap<String, Tag>()
+            glow.insert(String("Glowing"), Tag.Byte(1i8))
+            ctx.entity_nbt_merge(target, to_bytes(Tag.Compound(glow)))!
+            var named = LinkedMap<String, Tag>()
+            named.insert(String("CustomName"), Tag.String(String("born")))
+            named.insert(String("Tags"), Tag.List([Tag.String(String("born"))]))
+            let born = ctx.entity_spawn(world, ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:interaction")!, Vec3 { x: at.x + 2.0, y: at.y, z: at.z }, to_bytes(Tag.Compound(named)))!
+            ctx.entity_nbt_remove(born, "CustomName")!
             assert(from_bytes(ctx.entity_nbt_read(target)!)!.to_snbt() == before)
         } else if e.kind == ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:marker")!.raw {
             patch.insert(String("Tags"), Tag.List([Tag.String(String("nbt_probe"))]))
@@ -603,8 +662,10 @@ fn handover_tape(dir: String, runtime: String) {
     let destination = rig.server.chunk_owner_for_test(0, 256, 256)
     assert(origin != GLOBAL and destination != GLOBAL and origin != destination, "Steve and Alex must start in distinct regions")
     rig.console(#"summon spawner:wisp 0.5 -60 3.5 {"spawner:charge":7}"#)
+    rig.console("summon item 2.5 -60 3.5 \{NoGravity:1b,Motion:[0.0d,0.0d,0.0d],PickupDelay:32767s,Owner:[I;1,2,3,4],Thrower:[I;8,7,6,5],Item:\{id:'minecraft:brick',count:1\}\}")
     rig.tick_n(1)
     check(said(mut rig, steve, "entity-nbt 0.5 -60 3.5").contains("entity NBT queued"), "recording did not merge NBT")
+    check(said(mut rig, steve, "free-item").contains("item released"), "recording did not clear only the owner and silent flag")
     let wisp = rig.server.entity_turns(0).find(|row| row.0.kind == "spawner:wisp")!.0.id
     rig.console("summon marker 4096.5 -60 4096.5")
     rig.tick_n(1)
@@ -944,7 +1005,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), plugins.copy())!
         } else {
-            check(build_plugin(dir.copy(), ID, String(SPAWNER), "\"commands\", \"world_write\", \"registries\", \"events\"", runtime == "wasm"), String("building spawner needs calx"))
+            check(build_plugin(dir.copy(), ID, String(SPAWNER), "\"commands\", \"world_write\", \"registries\", \"events\"", runtime == "wasm", "1.98"), String("building spawner needs calx"))
         }
         if let root = variable(publish) {
             make_dir_all(root.copy())!

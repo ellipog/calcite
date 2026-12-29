@@ -541,6 +541,22 @@ Varför en spelare rörde sig. `player_move_block` rapporterar bara `walk` i dag
 | `vehicle` | 2 | Ett fordon som spelaren åker i. |
 | `pushed` | 3 | Knuffad av en entitet, en kolv eller vatten. |
 
+### TeleportRelative
+
+Vilka delar av teleporteringen som är relativa när händelsen börjar. En bitmängd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `x` | 1 | Flytta i förhållande till spelarens nuvarande X-koordinat. |
+| `y` | 2 | Flytta i förhållande till spelarens nuvarande Y-koordinat. |
+| `z` | 4 | Flytta i förhållande till spelarens nuvarande Z-koordinat. |
+| `yaw` | 8 | Vrid i förhållande till spelarens nuvarande blickvinkel i sidled. |
+| `pitch` | 16 | Vrid i förhållande till spelarens nuvarande blickvinkel i höjdled. |
+| `velocity_x` | 32 | Behåll hastigheten längs X-axeln. |
+| `velocity_y` | 64 | Behåll hastigheten längs Y-axeln. |
+| `velocity_z` | 128 | Behåll hastigheten längs Z-axeln. |
+| `rotate_velocity` | 256 | Rotera hastighetsvektorn efter ändringen av blickvinkeln i sidled och höjdled innan hastigheten förs över. |
+
 ### TeleportCause
 
 Varför en spelare teleporteras utanför återuppståndelse.
@@ -649,6 +665,17 @@ Varför en entitet spawnade.
 | `structure` | 7 | En struktur som placeras i världen, till exempel med `/place`. |
 | `conversion` | 8 | En annan entitet som omvandlas, som en zombiebybo som botas. |
 | `other` | 9 | Allt annat, som ett släppt föremål, en projektil, ett fallande block, en golem som byggs eller en räd. |
+
+### OrbSource
+
+Belöningen som skapade ett erfarenhetsklot. Senare versioner kan lägga till fler.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `bottle` | 0 | En erfarenhetsflaska gick sönder. |
+| `trade` | 1 | En handlare gav en belöning för en affär. |
+| `breeding` | 2 | Djur parade sig. |
+| `fishing` | 3 | En spelare drog in en fångst. |
 
 ### WorldgenStage
 
@@ -1085,6 +1112,54 @@ Hur det står till med en angripares räd.
 | `victory` | 2 | Spelarna vann. |
 | `loss` | 3 | Angriparna vann. |
 | `stopped` | 4 | Avbruten. |
+
+### QuitCause
+
+Varför en spelare lämnade servern.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `disconnected` | 0 | Den andra änden stängde anslutningen eller den exakta orsaken är okänd. |
+| `kicked` | 1 | Spelaren blev utsparkad, avstängd eller borttagen från listan över tillåtna spelare. |
+| `timed_out` | 2 | Tidsgränsen för läsning eller svar på ett keep-alive-meddelande gick ut. |
+| `fault` | 3 | Det gick inte att läsa, hantera eller koda ett paket. |
+| `server` | 4 | Servern avslutade sessionen av något annat skäl, till exempel för många meddelanden. |
+| `transferred` | 5 | Porten släppte vidare spelaren till en annan server. |
+| `replaced` | 6 | Samma konto loggade in igen, här eller på en annan server i nätverket. |
+| `idle` | 7 | Spelaren var inaktiv längre än servern tillåter. |
+
+### FishingHookProgress
+
+En förändring medan fiskekroken flyter i vattnet. Senare versioner kan lägga till fler.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `lured` | 0 | En fisk börjar närma sig kroken. |
+| `bite` | 1 | En fisk nappar. Spelaren kan veva in den. |
+| `missed` | 2 | Fisken släppte taget innan spelaren vevade in den. |
+
+### HealSource
+
+Vad som återställer hälsan i `entity_heal`. Senare versioner kan lägga till fler.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `regeneration` | 0 | Regenereringseffekten ger entiteten hälsa tillbaka. |
+| `passive` | 1 | En mobb återfår hälsa på egen hand. |
+| `wither_spawn` | 2 | En wither återfår hälsa när den dyker upp. |
+| `instant_effect` | 3 | En omedelbar effekt återställer hälsan. |
+| `peaceful` | 4 | En spelare återfår hälsa för att svårighetsgraden är inställd på Fridfull. |
+| `food` | 5 | En spelare återfår hälsa genom mat eller mättnad. |
+| `interaction` | 6 | En spelare matar eller reparerar en mobb. |
+| `wither_skull` | 7 | En witherskalle dödar en entitet och ger skytten hälsa tillbaka. |
+
+### LiveExplodeFlag
+
+Det som `flags` i `live_explode_with_source` består av. Senare versioner kan lägga till fler.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `include_source` | 1 | Explosionen kan också skada och knuffa undan källan. Vanliga skyddsregler gäller. |
 
 ## Layouter {#layouts}
 

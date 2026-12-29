@@ -7,7 +7,7 @@
 /// restart, isn't faulted by a slow disk, and is replayed from a recording with the disk untouched.
 module test.plugin_data_folder
 
-import plugin.abi_v1.{CAP_DATA_FOLDER, DATA_FOLDER_KIND_FILE, DATA_FOLDER_KIND_FOLDER, LOG_LEVEL_INFO, LOG_LEVEL_WARN, SCOPE_GLOBAL, SCOPE_NET, SCOPE_REGION, STATUS_BUDGET_EXCEEDED, STATUS_DENIED, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_UNSUPPORTED}
+import plugin.abi_v1.{AbiHandle, CAP_DATA_FOLDER, DATA_FOLDER_KIND_FILE, DATA_FOLDER_KIND_FOLDER, HANDLE_WORLD, LOG_LEVEL_INFO, LOG_LEVEL_WARN, SCOPE_GLOBAL, SCOPE_NET, SCOPE_REGION, STATUS_BUDGET_EXCEEDED, STATUS_DENIED, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_UNSUPPORTED}
 import plugin.bundle.{native_ext, target}
 import plugin.data_folder.{Answer, Ask, DataFolders, LOAD_CALLS, MAX_FILE, MAX_HELD, TICK_BYTES, TICK_CALLS}
 import plugin.datapacks.{find_packs}
@@ -545,9 +545,9 @@ fn taped(dir: String) {
 // answers with a line for each: its status, then what it read or why it failed. `on_load` counts
 // its loads in `loads`, and fails where the folder holds `refuse`.
 const GUEST: str = #"
-import calcite.{AbiError, DataFolderStat, GlobalCtx, LOG_LEVEL_WARN, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_WRONG_PHASE}
+import calcite.{AbiError, BlockPos, DataFolderStat, GlobalCtx, LOG_LEVEL_WARN, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, STATUS_WRONG_PHASE, Vec3}
 import calcite.abi
-import calcite.configuration.{Section, quote}
+import calcite.configuration.{NamedLocation, Section, quote}
 import std.toml.{Moment, Toml}
 
 fn last(ctx: u64) -> String {
@@ -568,8 +568,101 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
     }
 }
 
+// A dimension ID is safe to keep in the file. Resolve it at the point of use.
+fn destination(settings: Section, name: String) -> NamedLocation? ! String {
+    return try settings.get_location("gates.{quote(name)}")
+}
+
+fn check_game_settings(ctx: GlobalCtx) {
+    let defaults = Section.parse("tint = 0x34abde\n[gates.'north.east']\nworld = 'minecraft:overworld'\nx = -2\ny = 80\nz = 0.5\nyaw = 90\n")!
+    var cfg = Section.parse("[gates.'north.east']\ny = 64.25\n")!
+    cfg.set_defaults(defaults)
+    assert(cfg.get_rgb("tint")! == some(0x34abdeu32))
+    assert(cfg.get_vector("missing")! == none and cfg.get_block_pos("missing")! == none)
+    assert(cfg.get_rgb("missing")! == none and destination(cfg, "absent")! == none)
+    let gate = destination(cfg, "north.east")!!
+    assert(gate.position == Vec3 { x: -2.0, y: 64.25, z: 0.5 })
+    assert(gate.yaw == 90.0f32 and gate.pitch == 0.0f32)
+    assert(not cfg.is_set("gates.'north.east'.world")!)
+    let at = gate.resolve(ctx)!
+    assert(at.world == ctx.world_by_name("minecraft:overworld")!.raw)
+    assert(NamedLocation.capture(ctx, at)! == gate)
+    var other = gate.copy()
+    other.world = "example:offline"
+    other.pitch = -30.5f32
+    cfg.set_location("return_to", other)!
+    let err(offline) = cfg.get_location("return_to")!!.resolve(ctx) else panic("loaded a world")
+    assert(offline.code == STATUS_NOT_FOUND)
+    let offset = Vec3 { x: -0.0, y: 0.125, z: -4.5 }
+    let block = BlockPos { x: i32.MIN, y: -8, z: i32.MAX }
+    cfg.set_vector("offset", offset)!
+    cfg.set_block_pos("origin", block)!
+    cfg.set_rgb("tint", 0xffffff)!
+    let saved = cfg.encode()!
+    let round = Section.parse(saved)!
+    assert(round.get_rgb("tint")! == some(0xffffffu32))
+    assert(round.get_location("return_to")!! == other)
+    assert(round.get_block_pos("origin")!! == block)
+    assert(round.get_vector("offset")!! == offset)
+    assert(round.get_vector("offset")!!.x.to_bits() == (-0.0).to_bits())
+    assert(not round.has("gates.'north.east'.world")!)
+    if let ok = cfg.set_rgb("tint", 0x1000000) { panic("wrote a fourth channel") }
+    if let ok = cfg.set_vector("offset", Vec3 { y: f64.NAN }) { panic("wrote a NaN") }
+    other.pitch = f32.INFINITY
+    if let ok = cfg.set_location("return_to", other) { panic("wrote infinite pitch") }
+    if let ok = cfg.set_block_pos("tint.child", block) { panic("changed a scalar into a table") }
+    assert(cfg.encode()! == saved)
+    assert(cfg.remove("tint")! and cfg.get_rgb("tint")! == some(0x34abdeu32))
+    let bad = Section.parse("low = -1\nhigh = 16777216\nwide = \{ x = 2147483648, y = 0, z = 0 \}\npart = \{ x = 1, y = 2 \}\n")!
+    if let ok(_) = bad.get_rgb("low") { panic("negative RGB") }
+    if let ok(_) = bad.get_rgb("high") { panic("oversized RGB") }
+    if let ok(_) = bad.get_block_pos("wide") { panic("wrapped an integer") }
+    if let ok(_) = bad.get_vector("part") { panic("ignored a missing coordinate") }
+    if let ok(_) = round.get_block_pos("offset") { panic("rounded a block coordinate") }
+    if let ok(_) = round.get_location("offset") { panic("ignored a missing world") }
+    if let ok(_) = round.get_vector("tint") { panic("read a color as a vector") }
+    for field in ["world = '  '", "world = 1", "pitch = 1e100", "yaw = nan", "x = inf", "z = '4'"] {
+        var invalid = Section.parse("[gates.'north.east']\n{field}\n")!
+        invalid.set_defaults(defaults)
+        if let ok(_) = destination(invalid, "north.east") { panic("accepted {field}") }
+    }
+}
+
+fn check_layers() {
+    var cfg = Section.parse("[zone]\nweights = [5, -0.25, 5]\nflags = []\n")!
+    assert(cfg.get_bools("missing")! == none and cfg.get_numbers("missing")! == none)
+    var first = Section.parse("limit = 1\n[zone]\nweights = [2]\nflags = [true, false]\n")!
+    first.add_default("zone.freeze", Toml.Bool(false))!
+    cfg.set_defaults(first)
+    var more = Section.parse("limit = 2\n[zone]\nflags = [false]\nfreeze = true\nnight = [false, true]\n")!
+    more.add_default("zone.'a.b'", Toml.Array([Toml.Float(0.75)]))!
+    cfg.fill_defaults(more)
+    assert(more.remove("zone.night")!)
+    let zone = cfg.section("zone")!!
+    assert(zone.get_numbers("weights")!! == [5.0, -0.25, 5.0])
+    assert(zone.get_bools("flags")!!.is_empty())
+    assert(zone.get_bools("night")!! == [false, true])
+    assert(zone.get_numbers("'a.b'")!! == [0.75])
+    assert(zone.get_bool("freeze")! == some(false) and cfg.get_int("limit")! == some(1i64))
+    assert(not cfg.is_set("zone.night")! and not Section.parse(cfg.encode()!)!.has("limit")!)
+    var hidden = zone.get_defaults()
+    assert(hidden.get_bools("flags")!! == [true, false])
+    assert(hidden.get_numbers("weights")!! == [2.0])
+    assert(hidden.remove("weights")! and cfg.remove("zone.weights")!)
+    assert(cfg.get_numbers("zone.weights")!! == [2.0])
+    assert(Section.parse(cfg.encode(true)!)!.get_bools("zone.night")!! == [false, true])
+    cfg.set("wrong", Toml.Array([Toml.Bool(true), Toml.Int(0)]))!
+    if let ok(_) = cfg.get_bools("wrong") { panic("skipped a non-boolean") }
+    cfg.set("wrong", Toml.Array([Toml.Int(1), Toml.Str(String("2"))]))!
+    if let ok(_) = cfg.get_numbers("wrong") { panic("converted a string") }
+    if let ok(_) = cfg.get_numbers("limit") { panic("accepted a scalar") }
+    if let ok(_) = cfg.get_bools("zone") { panic("accepted a table") }
+}
+
 fn check_sections(token: u64) -> String {
+    check_layers()
     let ctx = GlobalCtx { token: token }
+    check_game_settings(ctx)
     var cfg = Section.read(ctx)!
     assert(cfg.get_int("limits.homes", 1, 10)! == some(7i64))
     assert(cfg.get_bool("limits.enabled")! == some(true))
@@ -791,7 +884,9 @@ fn moves_in(dir: String, builds: Builds, library: String, wasm: bool) {
     let started = host.take_notices()
     check(started.contains(Notice.Log("converted", LOG_LEVEL_INFO, "loaded 1 0")), "on_load wrote and read back: {started}")
     host.new_tick()
+    host.bindings.worlds = some(Shared([(AbiHandle.make(HANDLE_WORLD, 0, 1).raw, String("minecraft:overworld"))]))
     answers(mut host, "converted", "config", "sections checked")
+    host.bindings.worlds = none
     answers(mut host, "converted", "region config", "7 true", SCOPE_REGION)
     let said = host.take_notices()
     check(said.contains(Notice.Log("converted", LOG_LEVEL_WARN, "config.toml: `worlds` should be a table")), "the example logs what is wrong: {said}")

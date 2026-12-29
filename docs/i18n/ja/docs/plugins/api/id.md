@@ -118,3 +118,22 @@ int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_pt
 | `event` | [`handle:registry_entry`](README.md#handles) | ゲームイベントレジストリのエントリ。 |
 
 結果: [`layout:GameEventInfo`](types.md#gameeventinfo). イベントの範囲と周波数。
+
+## synced_entry_name
+
+同期対象のデータパックレジストリで名前を 1 件検索します。名前空間を省略した場合や空の場合は `minecraft` になります。プラグインの読み込み中やレジストリの紐付け前は `wrong_phase`、ID の形式が不正または長すぎる場合は `bad_argument`、エントリが見つからない場合や対象外のレジストリでは `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 492 | 1.106 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `registry` | `str` | 同期対象のレジストリ。例は `minecraft:cat_variant`。 |
+| `name` | `str` | 検索するエントリ。例は `black`。 |
+
+結果: `str`. 完全な ID。例は `minecraft:black`。

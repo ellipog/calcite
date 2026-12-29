@@ -541,6 +541,22 @@ Why a player moved. `player_move_block` only reports `walk` today.
 | `vehicle` | 2 | A vehicle they ride. |
 | `pushed` | 3 | Pushed by an entity, a piston or water. |
 
+### TeleportRelative
+
+Which parts of a teleport are relative when the event starts. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `x` | 1 | Move relative to the player's current X coordinate. |
+| `y` | 2 | Move relative to the player's current Y coordinate. |
+| `z` | 4 | Move relative to the player's current Z coordinate. |
+| `yaw` | 8 | Turn relative to the player's current yaw. |
+| `pitch` | 16 | Turn relative to the player's current pitch. |
+| `velocity_x` | 32 | Carry over velocity along X. |
+| `velocity_y` | 64 | Carry over velocity along Y. |
+| `velocity_z` | 128 | Carry over velocity along Z. |
+| `rotate_velocity` | 256 | Rotate the velocity with the change in yaw and pitch before carrying it over. |
+
 ### TeleportCause
 
 Why a player is being teleported outside respawn.
@@ -649,6 +665,17 @@ Why an entity spawned.
 | `structure` | 7 | A structure placed in the world, such as by `/place`. |
 | `conversion` | 8 | Another entity converting, such as a zombie villager curing. |
 | `other` | 9 | Anything else, such as a drop, a projectile, a falling block, a golem that's built or a raid. |
+
+### OrbSource
+
+The award that created an experience orb. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `bottle` | 0 | An experience bottle broke. |
+| `trade` | 1 | A merchant rewarded a trade. |
+| `breeding` | 2 | Animals bred. |
+| `fishing` | 3 | A player reeled in a catch. |
 
 ### WorldgenStage
 
@@ -1085,6 +1112,54 @@ What has become of a raider's raid.
 | `victory` | 2 | The players won. |
 | `loss` | 3 | The raiders won. |
 | `stopped` | 4 | Called off. |
+
+### QuitCause
+
+Why a player left.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `disconnected` | 0 | The connection closed from the other end or no more specific cause is known. |
+| `kicked` | 1 | A kick, ban or removal from the allowed list ended the session. |
+| `timed_out` | 2 | The read or keep-alive deadline expired. |
+| `fault` | 3 | Reading, handling or encoding a packet failed. |
+| `server` | 4 | The server ended the session for another reason, such as too many messages. |
+| `transferred` | 5 | The gate released the player to another server. |
+| `replaced` | 6 | The same account logged in again, here or on another server of the network. |
+| `idle` | 7 | The player did nothing for longer than the server allows. |
+
+### FishingHookProgress
+
+A change while a fishing hook bobs in water. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `lured` | 0 | A fish starts approaching the hook. |
+| `bite` | 1 | A fish bites. The angler can reel it in. |
+| `missed` | 2 | The bite expired before the angler reeled in. |
+
+### HealSource
+
+What restores health in `entity_heal`. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `regeneration` | 0 | The Regeneration effect heals the entity. |
+| `passive` | 1 | A mob recovers health on its own. |
+| `wither_spawn` | 2 | A wither heals as it spawns. |
+| `instant_effect` | 3 | An instant effect restores health. |
+| `peaceful` | 4 | Peaceful difficulty restores a player's health. |
+| `food` | 5 | A player heals from food or saturation. |
+| `interaction` | 6 | A player feeds or repairs a mob. |
+| `wither_skull` | 7 | A wither skull kills an entity and heals its shooter. |
+
+### LiveExplodeFlag
+
+What the `flags` of `live_explode_with_source` are made of. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `include_source` | 1 | The blast can hurt and push its source too. The usual protections apply. |
 
 ## Layouts
 

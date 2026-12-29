@@ -27,8 +27,8 @@ import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU, VISIBILITY_PROFILE_ORDINA
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
 import plugin.abi_v1.{EVENT_ANVIL_PREPARE, EVENT_ENCHANTING_APPLY, EVENT_ENCHANTING_PREPARE, EVENT_GRINDSTONE_PREPARE, EVENT_SMITHING_PREPARE}
 import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_WRITABLE, EVENT_PLAYER_EQUIPMENT_CHANGED, event_mutable_fields}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_ENTITY_LAND, EVENT_ENTITY_SPAWN, EVENT_EXPERIENCE_ORB_RULES, EVENT_ITEM_DROP, EVENT_PLAYER_KICK, EVENT_PLAYER_NATURAL_SPAWNING, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, EVENT_PROJECTILE_LAUNCH, event_field}
-import world.effects.{effect_id as gear_effect_id}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_ENTITY_LAND, EVENT_ENTITY_SPAWN, EVENT_EXPERIENCE_ORB_RULES, EVENT_ITEM_DROP, EVENT_ITEM_PICKUP, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_KICK, EVENT_PLAYER_NATURAL_SPAWNING, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, EVENT_PROJECTILE_LAUNCH, event_field}
+import world.effects.{contents_color, effect_id as gear_effect_id, effect_names, potion_effects}
 import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PLAYER_TELEPORT_RESULT, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_CONSOLE, CAP_WORLD_WRITE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_SIGN_COMMAND, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
 import plugin.abi_v1.{Abilities, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_LIVE, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode, WorldInfo}
@@ -93,6 +93,7 @@ import registry.components.{CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs
 import registry.item_views.{CUSTOM_DATA, has_marker}
 import registry.pending_enchantments.{INACTIVE}
 import plugin.legacy_items.{keep_in_field, keep_levels, older_event, older_stack}
+import registry.registry.{Registry}
 import registry.registries.{Registries, builtin_registries}
 import registry.streams.{Streams}
 import protocol.play.{Abilities as PlayerAbilities}
@@ -123,6 +124,7 @@ import world.inventory.{Inventory}
 import world.menu.{Clicker, add_item, count_of, same_held_components}
 import world.blocks.{STATE_COUNT}
 import world.light_again.{LightAgain, add_light}
+import world.poi.{max_tickets, valid_range}
 import world.pos.{pack_chunk}
 import world.spawn_area.{NATURAL_RADIUS}
 import world.entity_facts.{PEACEFUL, SUMMON, living_type_index, types as type_facts}
@@ -719,6 +721,11 @@ pub interface LentWorlds {
     /// The block state at `x`, `y`, `z` of world `dim`, as `MobBlocks.state` reads it; none where
     /// its chunk isn't full or there's no such world.
     fn state(self, dim: usize, x: i32, y: i32, z: i32) -> u32?
+    /// The current for `state` at `pos` in this world, from its committed neighbors.
+    fn fluid_current(self, dim: usize, pos: BlockPos, state: u32) -> Vec3? {
+        _ = (dim, pos, state)
+        return none
+    }
     /// The block states of `box` in world `dim`, as `MobBlocks.read` reads them.
     fn read(self, dim: usize, box: BlockBox, out: mut List<u8>) -> bool
     /// The height of a column of world `dim`, as `MobBlocks.top` reads it.
@@ -942,16 +949,51 @@ pub const INVENTORY_SERIAL_MASK: u64 = 0x7fffffffffffff
 pub const ENCHANTMENT_STACKS_MINOR: u32 = 56
 
 /// Older plugins could register a game event with any compound as its definition.
-pub const GAME_EVENT_PROFILES_MINOR: u32 = 95
+pub const GAME_EVENT_PROFILES_MINOR: u32 = 122
 
 // A spinning player isn't checked for floating, so a plugin's spin has an end.
 const MAX_SPIN_TICKS: i32 = 1200
+
+/// A connection's temporary allies. A key belongs to one plugin instance. An empty team
+/// is an instruction to remove that key and is never kept in the directory.
+pub struct AllyRule {
+    pub owner: u32
+    pub epoch: u64
+    pub key: String
+    pub team: String
+}
+
+impl AllyRule {
+    fn same_key(self, other: AllyRule) -> bool {
+        return self.owner == other.owner and self.epoch == other.epoch and self.key == other.key
+    }
+
+    // Each player's Allegiance has room for four team serials, across all plugins.
+    fn fits(self, rules: Shared<List<AllyRule>>?) -> bool {
+        let held = rules else return true
+        return self.team.is_empty() or held.value.len() < 4 or held.value.any(|other| self.same_key(other))
+    }
+
+    /// Project and commit one edit, preserving other plugins' keys even across a stale view.
+    pub fn apply(self, rules: mut Shared<List<AllyRule>>?) {
+        var next = if let held = rules { held.value.copy() } else { List<AllyRule>() }
+        if let at = next.position(|other| self.same_key(other)) {
+            if self.team.is_empty() { _ = next.remove(at) }
+            else { next[at] = self.copy() }
+        } else {
+            if self.team.is_empty() or next.len() >= 4 { return }
+            next.push(self.copy())
+        }
+        rules = if next.is_empty() { none } else { some(Shared(next)) }
+    }
+}
 
 pub enum PlayerChange {
     Create(String)
     Remove(String)
     Format(String, i32, String, String)
     Membership(u64, String)
+    Ally(u64, AllyRule)
     Prefix(u64, String)
     Suffix(u64, String)
     PrefixLayer(u64, String)
@@ -997,6 +1039,8 @@ pub enum PlayerChange {
     Mode(u64, GameType)
     // A system message as NBT text, over the hotbar where the flag says so.
     Send(u64, List<u8>, bool)
+    // The same player and connection, with one configuration task from the calling plugin.
+    Reconfigure(u64, AbiHandle, u64)
     // Sent to another server's host and port, as `/transfer` sends them (D2336).
     Transfer(u64, String, i32)
     // Disconnects the player with an NBT text component reason, as `/kick` does.
@@ -1042,7 +1086,7 @@ pub const MAX_TRANSFER_HOST: usize = 32767
 // a VarInt count but no smaller limit. IDs are ASCII, including the namespace.
 const MAX_POST_EFFECTS: usize = 1024
 
-fn post_effect_id(text: String) -> Identifier ! i32 {
+fn bounded_id(text: String) -> Identifier ! i32 {
     if text.len() > usize.wrap(MAX_STRING) { fail STATUS_BAD_ARGUMENT }
     let ok(id) = Identifier.parse(text) else fail STATUS_BAD_ARGUMENT
     if id.namespace.len() + 1 + id.path.len() > usize.wrap(MAX_STRING) { fail STATUS_BAD_ARGUMENT }
@@ -1081,7 +1125,7 @@ fn read_post_effects(bytes: List<u8>) -> PostEffects ! i32 {
     var seen = Set<String>()
     for row in rows {
         let Tag.Str(text) = row else fail STATUS_BAD_ARGUMENT
-        let id = try post_effect_id(text)
+        let id = try bounded_id(text)
         let key = id.to_string()
         if seen.contains(key) { continue }
         seen.insert(key)
@@ -1093,6 +1137,15 @@ fn read_post_effects(bytes: List<u8>) -> PostEffects ! i32 {
 // A level, bar and total a player could have: the bar short of full, as a full one is a level.
 fn valid_experience(s: ExperienceStatus) -> bool {
     return s.level >= 0 and s.level <= MAX_XP_LEVEL and s.progress >= 0.0f32 and s.progress < 1.0f32 and s.total >= 0
+}
+
+// A name `/team add` takes, which can be longer than `player_set_team` allows.
+fn ally_team(name: String) -> bool {
+    if name.is_empty() or name.len() > 128 { return false }
+    for b in name.to_bytes() {
+        if not ((b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'.' or b == b'_' or b == b'-' or b == b'+') { return false }
+    }
+    return true
 }
 
 fn valid_team(name: String) -> bool {
@@ -1471,6 +1524,68 @@ fn kick_checks_player_kind_even_for_the_current_connection() {
 }
 
 @test
+fn synced_entry_names_follow_the_bound_tables() {
+    var native = HostBox.new(String("names-test"), 0, 0)
+    var result = String()
+    let early = native.begin(SCOPE_GLOBAL, false, [])
+    var unbound = native.wasm_host()
+    assert(unbound.synced_entry_name(early, "cat_variant", "black", mut result) == STATUS_WRONG_PHASE)
+    native.end()
+    for (present, absent) in [("pets:night", "pets:mist"), ("pets:mist", "pets:night")] {
+        var cats = Registry.new(Identifier.parse("cat_variant")!, true)
+        cats.add(Identifier.parse("black")!, none)
+        cats.add(Identifier.parse(String(present))!, none)
+        var other = Registry.new(Identifier.parse("painting_variant")!, true)
+        other.add(Identifier.parse("sunset")!, none)
+        other.bind_network_tail([String("pets:canvas")])!
+        other.bind_plugin_entries([String("pets:tag_only")])
+        var items = Registry.new(Identifier.parse("item")!, false)
+        items.add(Identifier.parse("stone")!, none)
+        var structures = Registry.new(Identifier.parse("worldgen/structure")!, false)
+        structures.add(Identifier.parse("fortress")!, none)
+        let regs = Shared(Registries { builtin: [items], synced: [cats, other], world: [structures] })
+        var bindings = Bindings.empty(some(regs))
+        bindings.before_packs = true
+        _ = native.attach(bindings)
+        let before = native.begin(SCOPE_GLOBAL, false, [])
+        var waiting = native.wasm_host()
+        assert(waiting.synced_entry_name(before, "cat_variant", "black", mut result) == STATUS_WRONG_PHASE)
+        native.end()
+        bindings.before_packs = false
+        _ = native.attach(bindings)
+        let loading = native.begin(SCOPE_GLOBAL, true, [])
+        var during = native.wasm_host()
+        assert(during.synced_entry_name(loading, "cat_variant", "black", mut result) == STATUS_WRONG_PHASE)
+        native.end()
+        _ = native.attach(bindings)
+        let ctx = native.begin(SCOPE_GLOBAL, false, [])
+        var host = native.wasm_host()
+        for (registry, entry) in [("cat_variant", "black"), ("minecraft:cat_variant", ":black"), (":cat_variant", "minecraft:black")] {
+            result = String()
+            assert(host.synced_entry_name(ctx, String(registry), String(entry), mut result) == STATUS_OK and result == "minecraft:black")
+        }
+        result = String()
+        assert(host.synced_entry_name(ctx, "cat_variant", String(present), mut result) == STATUS_OK and result == String(present))
+        result = String()
+        assert(host.synced_entry_name(ctx, "painting_variant", "sunset", mut result) == STATUS_OK and result == "minecraft:sunset")
+        result = String()
+        assert(host.synced_entry_name(ctx, "painting_variant", "pets:canvas", mut result) == STATUS_OK and result == "pets:canvas")
+        result = String()
+        assert(host.synced_entry_name(ctx, "painting_variant", "pets:tag_only", mut result) == STATUS_NOT_FOUND)
+        assert(host.synced_entry_name(ctx, "cat_variant", String(absent), mut result) == STATUS_NOT_FOUND)
+        for (registry, entry) in [("cat_variant", "sunset"), ("item", "stone"), ("worldgen/structure", "fortress"), ("missing", "black")] {
+            assert(host.synced_entry_name(ctx, String(registry), String(entry), mut result) == STATUS_NOT_FOUND)
+        }
+        for bad in [String(), String("pets:"), String("X"), String("#black"), "a".repeat(usize.wrap(MAX_STRING)), "a".repeat(usize.wrap(MAX_STRING) + 1)] {
+            assert(host.synced_entry_name(ctx, bad, "black", mut result) == STATUS_BAD_ARGUMENT)
+            assert(host.synced_entry_name(ctx, "cat_variant", bad, mut result) == STATUS_BAD_ARGUMENT)
+        }
+        assert(result.is_empty())
+        native.end()
+    }
+}
+
+@test
 fn registry_tag_length_is_checked_before_lookup() {
     var native = HostBox.new(String("tag-test"), 0, 0)
     let ctx = native.begin(SCOPE_GLOBAL, false, [])
@@ -1526,6 +1641,7 @@ pub enum EntityAction {
     Remove
     Teleport(Location)
     MergeNbt(Tag)
+    RemoveNbt(String)
 }
 
 pub struct EntityOrder {
@@ -2057,7 +2173,7 @@ fn changed_frame(call: EventCall, name: String, value: List<u8>, input: List<u8>
                 let Tag.Int(action) = tag else fail STATUS_BAD_ARGUMENT
                 if u32.wrap(action) > LOOT_ACTION_ROLL { fail STATUS_BAD_ARGUMENT }
             }
-            if call.event == EVENT_INVENTORY_CLICK and name == "loot_approve" {
+            if (call.event == EVENT_INVENTORY_CLICK and name == "loot_approve") or (call.event == EVENT_ITEM_PICKUP and name == "show_pickup") or (call.event == EVENT_PLAYER_INTERACT_ENTITY and name == "drop_leads") {
                 let Tag.Byte(flag) = tag else fail STATUS_BAD_ARGUMENT
                 if flag != 0 and flag != 1 { fail STATUS_BAD_ARGUMENT }
             }
@@ -2270,11 +2386,15 @@ pub struct OnlinePlayer {
     pub prefix: Tag? = none
     pub suffix: Tag? = none
     pub skin: Shared<ProfileProperty>? = none
+    pub ally_rules: Shared<List<AllyRule>>? = none
     pub skin_full: bool = false
     // A removed player can still be connected while awaiting respawn.
     pub removed: bool = false
     // Set as soon as the player dies, before death_time removes the entity.
     pub waiting_for_respawn: bool = false
+    pub reconfiguring: bool = false
+    // What `player_reconfigure` answers where they can't be sent back to configuration now.
+    pub configurable: i32 = STATUS_OK
     // Only the quit callback sees this session. It can still change saved state.
     pub departing: bool = false
     // Whether the server had no saved data of theirs as they joined.
@@ -2555,6 +2675,8 @@ pub struct Bindings {
     /// Whether a level made the call in the middle of its own work, such as unloading chunks, which
     /// loading one would change under it.
     pub in_level: bool = false
+    /// True while the server ticks a level. Nested calls keep it even when their chunk access changes.
+    pub ticking_worlds: bool = false
     /// Whether the call is made in the middle of a live instance's, whose own changes are yet to be
     /// made, so no world is made or opened: both calls' could get one handle (CAL-2676).
     pub midway: bool = false
@@ -2582,7 +2704,7 @@ pub struct Bindings {
     /// Vanilla's block states and the custom blocks', which `block_state_resolve` and
     /// `block_state_name` read once loading is over (CAL-2140).
     pub states: Shared<StateCodec>? = none
-    /// Where the calls keep what those states are like, for `block_info` and `block_shape`.
+    /// Where the calls keep what those states are like, for `block_info`, `block_shape` and `block_poi`.
     pub block_book: BlockBook? = none
     pub custom: Shared<PluginRegistries>
     pub hooks: Shared<Declarations>
@@ -2696,6 +2818,19 @@ pub struct CallAside {
     terrain_held: Shared<Set<TerrainRequest>>?
     voter: dyn PermissionProvider?
     router: dyn ServiceRouter?
+}
+
+@test
+fn nested_calls_keep_the_world_tick_phase_when_chunk_access_changes() {
+    var bindings = Bindings.empty(none)
+    assert(not bindings.ticking_worlds)
+    for ticking in [false, true] {
+        bindings.ticking_worlds = ticking
+        let outer = bindings.put_aside()
+        assert(bindings.in_level and bindings.ticking_worlds == ticking)
+        bindings.take_back(outer)
+        assert(not bindings.in_level and bindings.ticking_worlds == ticking)
+    }
 }
 
 impl Bindings {
@@ -2825,6 +2960,7 @@ impl Bindings {
     // (CAL-2839).
     pub fn project_player(mut self, change: PlayerChange) {
         let raw = match change {
+            PlayerChange.Ally(id, _) => id,
             PlayerChange.Visibility(id, _, _, _, _) => id,
             PlayerChange.Teleport(id, _) => id,
             PlayerChange.Handoff(id, _) => if self.whole { id } else { return },
@@ -2842,6 +2978,10 @@ impl Bindings {
         var players = directory.value.copy()
         for p in mut players {
             if p.info.player != raw { continue }
+            if let PlayerChange.Ally(_, rule) = change {
+                rule.apply(mut p.ally_rules)
+                break
+            }
             if let PlayerChange.Visibility(_, world, owner, revision, ticks) = change {
                 if let v = mut p.visibility {
                     if p.info.world == world and v.lease.permits(owner, revision) {
@@ -3440,7 +3580,7 @@ impl CoreState {
         return (vanilla_states(b.vanilla).with_blocks(blocks), none)
     }
 
-    // What `block_info` and `block_shape` answer from, made here if no call has asked before. The
+    // What `block_info`, `block_shape` and `block_poi` answer from, made here if no call has asked before. The
     // time that takes is kept off the plugin's budgets, as a data folder call's is, a terrain
     // worker's call's too. None for a call without registries, and for one in a lane that has no tables
     // yet, which runs again in its turn. A replay's run in its turn makes them: the recording's found
@@ -4516,6 +4656,29 @@ impl CoreHost {
         return none
     }
 
+    fn ally_owner(self) -> (u32, u64) {
+        let s = unsafe { state_at(self.state) }
+        let owner = (s.value.bindings!.plugin, s.value.reload_epoch)
+        unsafe { _ = s.into_ptr() }
+        return owner
+    }
+
+    fn change_ally_rule(mut self, ctx: CtxToken, player: AbiHandle, key: String, team: String) -> i32 {
+        // The dead have rules too, for when they're back.
+        let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
+        if p.departing { return STATUS_STALE_HANDLE }
+        if key.len() > 128 { return STATUS_BAD_ARGUMENT }
+        let ok(id) = Identifier.parse(key.copy()) else return STATUS_BAD_ARGUMENT
+        if id.path.is_empty() or id.to_string() != key { return STATUS_BAD_ARGUMENT }
+        var plugin = String()
+        _ = self.plugin_id(ctx, mut plugin)
+        if id.namespace != plugin { return STATUS_DENIED }
+        let (owner, epoch) = self.ally_owner()
+        let rule = AllyRule { owner: owner, epoch: epoch, key: key.copy(), team: team.copy() }
+        if not rule.fits(p.ally_rules) { return STATUS_BUDGET_EXCEEDED }
+        return self.queue_player(PlayerChange.Ally(player.raw, rule), key.len() + team.len(), some(player))
+    }
+
     fn queue_player(self, change: own PlayerChange, bytes: usize, target: AbiHandle? = none) -> i32 {
         // A `mob_ai` call changes nothing but its mob (CAL-1568).
         let (mob, _) = self.mob_phase()
@@ -5259,6 +5422,7 @@ impl CoreHost {
         if player != 0 {
             if let EntityAction.Remove = action { return STATUS_DENIED }
             if let EntityAction.MergeNbt(_) = action { return STATUS_DENIED }
+            if let EntityAction.RemoveNbt(_) = action { return STATUS_DENIED }
         }
         var s = unsafe { state_at(self.state) }
         let owners = s.value.bindings!.owners.copy() else {
@@ -6170,6 +6334,28 @@ fn write_status(b: Bindings, world: AbiHandle, box: BlockBox, states: List<u32>,
     return STATUS_UNSUPPORTED
 }
 
+// The server reads the four sides and the blocks just above and below those sides.
+// A corner can belong to another region and the current never reads it. A chunk that's leaving
+// counts as missing, or the current there would come out as none.
+fn fluid_current_at(b: Bindings, world: AbiHandle, pos: BlockPos, state: u32, out: mut Vec3) -> i32 {
+    let (x, y, z) = (pos.x, pos.y, pos.z)
+    if x == i32.MIN or x == i32.MAX or y == i32.MIN or y == i32.MAX or z == i32.MIN or z == i32.MAX { return STATUS_BAD_ARGUMENT }
+    let across = BlockBox { min_x: x - 1, min_y: y, min_z: z, max_x: x + 1, max_y: y, max_z: z }
+    let east_west = write_status(b, world, across, [])
+    if east_west != STATUS_OK { return east_west }
+    // Only at these edges can the north or south neighbor be in another chunk.
+    if (z & 15) == 0 or (z & 15) == 15 {
+        let along = BlockBox { min_x: x, min_y: y, min_z: z - 1, max_x: x, max_y: y, max_z: z + 1 }
+        let north_south = write_status(b, world, along, [])
+        if north_south != STATUS_OK { return north_south }
+    }
+    let dim = world_slot(b.worlds!.value, world)!
+    if state >= b.levels!.states(dim) { return STATUS_BAD_ARGUMENT }
+    let current = b.levels!.fluid_current(dim, pos, state) else return STATUS_UNSUPPORTED
+    out = current
+    return STATUS_OK
+}
+
 fn block_entity_data(b: Bindings, world: AbiHandle, pos: BlockPos, writing: bool = false) -> Tag ! i32 {
     let box = BlockBox { min_x: pos.x, min_y: pos.y, min_z: pos.z, max_x: pos.x, max_y: pos.y, max_z: pos.z }
     let status = write_status(b, world, box, [], writing)
@@ -6578,6 +6764,13 @@ impl HostV1 for CoreHost {
         return STATUS_OK
     }
 
+    fn server_ticking_worlds(mut self, ctx: CtxToken) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        let status = if let b = s.value.bindings { if b.ticking_worlds { 1 } else { 0 } } else { STATUS_UNSUPPORTED }
+        unsafe { _ = s.into_ptr() }
+        return status
+    }
+
     fn server_online_mode(mut self, ctx: CtxToken) -> i32 {
         let facts = match self.server_facts() { ok(f) => f, err(e) => return e }
         return if facts.value.online_mode { 1 } else { 0 }
@@ -6750,6 +6943,14 @@ impl HostV1 for CoreHost {
         unsafe { _ = s.into_ptr() }
         if status != STATUS_OK { return status }
         return self.queue_player(PlayerChange.MerchantPreview(p.info.player, merchant.entity, channel.copy()), channel.len(), some(player))
+    }
+
+    fn server_plugins(mut self, ctx: CtxToken, out: mut String) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.server_plugins(token, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
     }
 
     fn server_players(mut self, ctx: CtxToken, out: mut List<PlayerInfo>) -> i32 {
@@ -7205,6 +7406,35 @@ impl HostV1 for CoreHost {
         return STATUS_OK
     }
 
+    fn item_potion(mut self, ctx: CtxToken, stack: List<u8>, out: mut List<u8>) -> i32 {
+        let codecs = self.item_codecs() else return STATUS_WRONG_PHASE
+        let (status, read) = read_stack(stack, some(codecs.copy()))
+        if status != STATUS_OK { return status }
+        out.clear()
+        let given = read else return STATUS_OK
+        let held = codecs.value.component(given, String("minecraft:potion_contents")) else return STATUS_OK
+        // A plugin item's default is kept as the plugin gave it, maybe in the short form, so the
+        // codec reads it first. Only the base effects are missing then, with the durations they
+        // have before delivery.
+        let ok(contents) = codecs.value.read_component(String("minecraft:potion_contents"), held) else return STATUS_BAD_ARGUMENT
+        var base = List<Tag>()
+        if let Tag.Compound(fields) = contents {
+            if let Tag.Str(name) = fields.find("potion") {
+                let effects = potion_effects(name.copy())
+                if not effects.is_empty() {
+                    let names = effect_names()
+                    for effect in effects { base.push(effect.saved(names)) }
+                }
+            }
+        } else { return STATUS_INTERNAL }
+        var info = JavaHashMap<String, Tag>()
+        info.insert(String("color"), Tag.Int(contents_color(contents)))
+        info.insert(String("base_effects"), Tag.List(base))
+        info.insert(String("contents"), contents)
+        if let err(_) = Tag.Compound(info).write_any(mut out) { return STATUS_INTERNAL }
+        return STATUS_OK
+    }
+
     // `ItemStack.get`: the stack's patch, else its item's default, or empty bytes where neither
     // has it, as for an empty stack.
     fn item_component(mut self, ctx: CtxToken, stack: List<u8>, component: AbiHandle, out: mut List<u8>) -> i32 {
@@ -7254,6 +7484,28 @@ impl HostV1 for CoreHost {
 
     fn player_teleport_cost_points(mut self, ctx: CtxToken, player: AbiHandle, to: Location, points: i32) -> i32 {
         return self.travel(player, to, some(Fare.Points(points)))
+    }
+
+    fn player_reconfigure(mut self, ctx: CtxToken, player: AbiHandle, task: AbiHandle) -> i32 {
+        if self.has_capability(ctx, CAP_MODDED_CLIENTS) == 0 { return STATUS_MISSING_CAPABILITY }
+        let p = match self.local_player(player, require_entity: true) { ok(v) => v, err(e) => return e }
+        if p.departing { return STATUS_STALE_HANDLE }
+        if p.waiting_for_respawn or p.reconfiguring { return STATUS_WRONG_PHASE }
+        let refusal = p.configurable
+        let s = unsafe { state_at(self.state) }
+        let status = if let b = s.value.bindings {
+            let blocked = if let e = b.event { not e.mutable or e.event == EVENT_PLAYER_TRANSFER or e.event == EVENT_PLAYER_KICK } else { false }
+            if blocked or b.net.observe {
+                STATUS_DENIED
+            } else if let owner = b.hooks.value.task_owner(task) {
+                if owner == b.plugin { STATUS_OK } else { STATUS_DENIED }
+            } else { STATUS_BAD_HANDLE }
+        } else { STATUS_WRONG_PHASE }
+        let epoch = s.value.reload_epoch
+        unsafe { _ = s.into_ptr() }
+        if status != STATUS_OK { return status }
+        if refusal != STATUS_OK { return refusal }
+        return self.queue_player(PlayerChange.Reconfigure(player.raw, task, epoch), 0)
     }
 
     // Queued as the other player changes are: once the call's done, `player_transfer` fires as it
@@ -7566,7 +7818,7 @@ impl HostV1 for CoreHost {
     fn player_change_post_effect(mut self, ctx: CtxToken, player: AbiHandle, effect: String, add: bool, out: mut bool) -> i32 {
         let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
         if p.departing { return STATUS_STALE_HANDLE }
-        let id = match post_effect_id(effect) { ok(v) => v, err(e) => return e }
+        let id = match bounded_id(effect) { ok(v) => v, err(e) => return e }
         if post_effect_bytes(p.post_effects) == none { return STATUS_BUDGET_EXCEEDED }
         var next = p.post_effects.copy()
         out = next.change(id, add)
@@ -7656,6 +7908,33 @@ impl HostV1 for CoreHost {
     fn player_set_team(mut self, ctx: CtxToken, player: AbiHandle, team: String) -> i32 {
         if not team.is_empty() and not valid_team(team) { return STATUS_BAD_ARGUMENT }
         return self.queue_player(PlayerChange.Membership(player.raw, team.copy()), team.len(), some(player))
+    }
+
+    fn player_ally_rules(mut self, ctx: CtxToken, player: AbiHandle, out: mut List<u8>) -> i32 {
+        let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
+        if p.departing { return STATUS_STALE_HANDLE }
+        var entries = JavaHashMap<String, Tag>()
+        if let rules = p.ally_rules {
+            let (owner, epoch) = self.ally_owner()
+            for rule in rules.value {
+                if rule.owner == owner and rule.epoch == epoch {
+                    var fields = JavaHashMap<String, Tag>()
+                    fields.insert(String("team"), Tag.Str(rule.team.copy()))
+                    entries.insert(rule.key.copy(), Tag.Compound(fields))
+                }
+            }
+        }
+        if let err(_) = Tag.Compound(entries).write_any(mut out) { return STATUS_INTERNAL }
+        return STATUS_OK
+    }
+
+    fn player_set_ally_rule(mut self, ctx: CtxToken, player: AbiHandle, key: String, team: String) -> i32 {
+        if not ally_team(team) { return STATUS_BAD_ARGUMENT }
+        return self.change_ally_rule(ctx, player, key, team)
+    }
+
+    fn player_remove_ally_rule(mut self, ctx: CtxToken, player: AbiHandle, key: String) -> i32 {
+        return self.change_ally_rule(ctx, player, key, String())
     }
 
     fn player_set_prefix(mut self, ctx: CtxToken, player: AbiHandle, prefix: String) -> i32 {
@@ -8544,6 +8823,12 @@ impl HostV1 for CoreHost {
         return if out.len() > MAX_PAYLOAD { STATUS_BUDGET_EXCEEDED } else { STATUS_OK }
     }
 
+    fn entity_nbt_remove(mut self, ctx: CtxToken, entity: AbiHandle, name: String) -> i32 {
+        if name.is_empty() or name.len() > 65535 { return STATUS_BAD_ARGUMENT }
+        if name == "id" or name == "UUID" or name == "Pos" { return STATUS_DENIED }
+        return self.queue_entity(entity, EntityAction.RemoveNbt(name.copy()), true, name.len())
+    }
+
     fn entity_nbt_merge(mut self, ctx: CtxToken, entity: AbiHandle, nbt: List<u8>) -> i32 {
         if nbt.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
         let patch = match generation_nbt(nbt) { ok(v) => v, err(e) => return e }
@@ -8941,6 +9226,13 @@ impl HostV1 for CoreHost {
                 }
             }
         }
+        unsafe { _ = s.into_ptr() }
+        return status
+    }
+
+    fn block_fluid_current(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, state: u32, out: mut Vec3) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        let status = if let b = s.value.bindings { fluid_current_at(b, world, pos, state, mut out) } else { STATUS_UNSUPPORTED }
         unsafe { _ = s.into_ptr() }
         return status
     }
@@ -9739,6 +10031,24 @@ impl HostV1 for CoreHost {
         out.push_str(name)
         return STATUS_OK
     }
+    // Only names that take part in synchronized registry data. Resolve against this call's
+    // binding, never a file on disk, a per-client mapping or a previous registry snapshot.
+    fn synced_entry_name(mut self, ctx: CtxToken, registry: String, name: String, out: mut String) -> i32 {
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        let kind = match bounded_id(registry) { ok(v) => v, err(e) => return e }
+        let key = match bounded_id(name) { ok(v) => v, err(e) => return e }
+        if kind.path.is_empty() or key.path.is_empty() { return STATUS_BAD_ARGUMENT }
+        let s = unsafe { state_at(self.state) }
+        let view: Shared<Registries>? = if let b = s.value.bindings { if b.before_packs { none } else { b.vanilla.copy() } } else { none }
+        unsafe { _ = s.into_ptr() }
+        let regs = view else return STATUS_WRONG_PHASE
+        let at = regs.value.find(kind.to_string()) else return STATUS_NOT_FOUND
+        if not regs.value.synced[at].synced { return STATUS_NOT_FOUND }
+        if regs.value.synced[at].network_id(key) == none { return STATUS_NOT_FOUND }
+        out.push_str(key.to_string())
+        return STATUS_OK
+    }
+
     fn game_event_info(mut self, ctx: CtxToken, event: AbiHandle, out: mut GameEventInfo) -> i32 {
         let (registry, id) = entry_of(event) else return STATUS_BAD_HANDLE
         if registry != REGISTRY_GAME_EVENT { return STATUS_BAD_HANDLE }
@@ -9787,6 +10097,27 @@ impl HostV1 for CoreHost {
         unsafe { _ = s.into_ptr() }
         let known = tables else return STATUS_WRONG_PHASE
         return if known.value.shape(state, kind, mut out) { STATUS_OK } else { STATUS_BAD_ARGUMENT }
+    }
+
+    fn block_poi(mut self, ctx: CtxToken, state: u32, out: mut List<u8>) -> i32 {
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        var s = unsafe { state_at(self.state) }
+        let tables = s.value.block_tables(ctx)
+        let vanilla = if let b = s.value.bindings { b.vanilla.copy() } else { none }
+        unsafe { _ = s.into_ptr() }
+        let known = tables else return STATUS_WRONG_PHASE
+        let kind = known.value.poi(state) else return STATUS_BAD_ARGUMENT
+        if kind < 0 { return STATUS_NOT_FOUND }
+        let regs = vanilla else return STATUS_WRONG_PHASE
+        let at = regs.value.find_builtin(String("point_of_interest_type")) else return STATUS_INTERNAL
+        let index = usize.wrap(kind)
+        if index >= regs.value.builtin[at].entries.len() { return STATUS_INTERNAL }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("type"), Tag.Str(regs.value.builtin[at].entries[index].to_string()))
+        fields.insert(String("max_tickets"), Tag.Int(max_tickets(kind)))
+        fields.insert(String("valid_range"), Tag.Int(valid_range(kind)))
+        if let err(_) = Tag.Compound(fields).write_any(mut out) { return STATUS_INTERNAL }
+        return STATUS_OK
     }
 
     // Whether `entry` is in the tag `tag` of its registry, as data packs define it now, over
@@ -11383,6 +11714,14 @@ impl HostV1 for CoreHost {
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         var h = unsafe { services_at(at) }
         let status = h.value.service_export(token, name, version, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn plugin_services(mut self, ctx: CtxToken, plugin: String, out: mut String) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.plugin_services(token, plugin, mut out)
         unsafe { _ = h.into_ptr() }
         return status
     }
