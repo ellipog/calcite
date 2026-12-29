@@ -61,6 +61,7 @@ Registrera typen vid laddningen, med behörigheten `registries`. Både native- o
 ```calx
 import calcite.{AbiError, GlobalCtx, RegionCtx}
 import calcite.attrs.{plugin}
+import calcite.combat_items.{AttackRange, BlocksAttacks, DamageReduction}
 import calcite.item_types.{ItemType, register_private_component}
 import calcite.items.{edit_item, new_item}
 import calcite.kit.{Part}
@@ -99,11 +100,24 @@ pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
     try item.set("smith:charges", Tag.Int(n - 1))
     return some(try item.build(ctx))
 }
+
+pub fn parry(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    var reach = (try AttackRange.read(ctx, item)) ?? AttackRange()
+    var guard = (try BlocksAttacks.read(ctx, item)) ?? BlocksAttacks()
+    reach.max_reach = 4.0f32
+    guard.damage_reductions = [DamageReduction { factor: 0.5f32 }]
+    try reach.set(mut item)
+    try guard.set(mut item)
+    return try item.build(ctx)
+}
 ```
 
 I ett regionåteranrop skickar du den aktuella platsen från `inventory_get` till `spend`. Anropa bara `inventory_set` om den returnerar `some`. `build` kontrollerar hela stacken utan att röra inventariet. Skriv aldrig tillbaka en ögonblicksbild från ett tidigare återanrop.
 
 `change` granskar patchen. `component` läser det gällande värdet. `unset` döljer ett standardvärde, `reset` återställer det och `copy_component` för över ett beräknat värde. Använd `set` för varje sparad komponent som dess codec godtar. `Tool`-regler avgör hastighet och drops var för sig i ordning. `modifier` ersätter ett par av attribut och id. `on_consume` lägger till en effekt.
+
+`parry` sätter den vanliga maximala räckvidden till fyra block och halverar skadan från träffar som uppfyller villkoren när spelaren blockerar. Ett föremål utan `attack_range` använder spelarens `entity_interaction_range`. Efter `parry` använder det komponentens värden, med en marginal på 0.3 runt entiteten och en räckvidd på 5 i kreativt läge. `read` tar med ärvda värden och returnerar `none` om komponenten saknas. `set` ersätter bara den komponenten. Alla matchande regler i `damage_reductions` tillämpas i ordning. En tom lista blockerar ingen skada. Använd ett `RegistrySet` med `REGISTRY_DAMAGE_TYPE` för `types` eller `bypassed_by`, `BlockingWear` för slitage på föremålet och `SoundEvent` för ljud.
 
 `put_data` och `put_tag` lagrar klientvisad `custom_data` med namnrymd. Lita aldrig på den för laddningar eller ägarskap. En privat komponent stannar på servern och kan läsas av andra serverpluginer.
 
@@ -189,6 +203,29 @@ pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
     try gains.apply(ctx, e)
 }
 ```
+
+### Fyrverkeristjärnor och raketer {#firework-stars-and-rockets}
+
+`copy_star` lägger till stjärnans effekt sist i raketens effektlista. Båda platserna lämnas orörda. Om någon av komponenterna saknas eller är dold returnerar funktionen `none`.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.fireworks.{FireworkExplosion, Fireworks}
+import calcite.items.{edit_item}
+
+pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? ! AbiError {
+    if star.is_empty() or rocket.is_empty() { return none }
+    let source = try edit_item(ctx, star)
+    var target = try edit_item(ctx, rocket)
+    let effect = try FireworkExplosion.read(ctx, source) else return none
+    var show = try Fireworks.read(ctx, target) else return none
+    show.explosions.push(effect)
+    try show.set(mut target)
+    return some(try target.build(ctx))
+}
+```
+
+Skapa en stjärna med `FireworkExplosion` och välj en form med `FireworkShape`. Listorna `colors` och `fade_colors` behåller heltal med tecken, upprepningar och ordning. Ange `has_trail` och `has_twinkle` oberoende av varandra. En raket kan ha upp till 256 effekter. Värdet för `flight_duration` är mellan 0 och 255. En vanlig raket ärver 1. En tom `Fireworks`-komponent använder 0.
 
 ## Bygga stackar utan SDK:n {#building-stacks-without-the-sdk}
 

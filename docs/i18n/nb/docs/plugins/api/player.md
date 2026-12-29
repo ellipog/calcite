@@ -420,7 +420,7 @@ Returnerer 0 når kallet lykkes.
 
 ## player_entity
 
-Returnerer entiteten til en lokal spiller for `entity_snapshot`. Handlet blir ugyldig når spilleren respawner, bytter verden eller kobler fra. De andre entitetskallene godtar det også, unntatt `entity_remove` og `entity_nbt_merge`, som gir `denied` for en spiller.
+Returnerer entiteten til en lokal spiller for `entity_snapshot`. Handlet blir ugyldig når spilleren respawner, bytter verden eller kobler fra. De andre entitetskallene godtar det også, unntatt `entity_remove`, `entity_nbt_merge` og `entity_nbt_remove`, som gir `denied` for en spiller.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

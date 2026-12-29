@@ -420,7 +420,7 @@ Returns 0 on success.
 
 ## player_entity
 
-Returns a local player's entity for `entity_snapshot`. Respawning, changing worlds or disconnecting invalidates the handle. The other entity calls take it too, except `entity_remove` and `entity_nbt_merge`, which return `denied` for a player.
+Returns a local player's entity for `entity_snapshot`. Respawning, changing worlds or disconnecting invalidates the handle. The other entity calls take it too, except `entity_remove`, `entity_nbt_merge` and `entity_nbt_remove`, which return `denied` for a player.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

@@ -83,7 +83,7 @@ En spiller forlot spillet.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `message` | `text` | ja | Meldingen når spilleren forlater spillet. Utelat feltet for å hoppe over meldingen. Valgfritt. |
-| `cause` | [`enum:QuitCause`](types.md#quitcause) | nei | Hvorfor økten ble avsluttet. Fra 1.92. |
+| `cause` | [`enum:QuitCause`](types.md#quitcause) | nei | Hvorfor økten ble avsluttet. Fra 1.99. |
 
 ## player_kick
 
@@ -128,6 +128,7 @@ En spiller skal teleporteres.
 | `to` | `vec3` | ja | Hvor spilleren skal. |
 | `to_world` | [`handle:world`](README.md#handles) | ja | Verdenen spilleren skal til. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | nei | Hvorfor spilleren teleporteres. |
+| `relatives` | [`enum:TeleportRelative`](types.md#teleportrelative) | nei | De opprinnelige flaggene for relative verdier. Koordinatene i `to` er alltid absolutte. |
 
 ## player_change_world
 
@@ -1677,3 +1678,20 @@ Spilleren har gått lenge uten søvn. Spawneren har funnet et sted for en gruppe
 | `index` | `i32` | nei | Plassen i den opprinnelige gruppen, regnet fra null. |
 | `count` | `i32` | nei | Antall fantomer som ble trukket før eventuelle avbrudd. |
 | `abort_group` | `bool` | ja | Sett til true og avbryt for å hoppe over resten av denne spillerens gruppe. Standardverdien er false. De andre spillerne får fortsatt sin tur. |
+
+## entity_effect_tick
+
+En aktiv effekt er i ferd med å virke. Avbryter du, hopper serveren bare over denne virkningen. Tiden fortsetter å gå.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 106 | 1.95 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Spilleren, skapningen eller rustningsstativet som påvirkes. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nei | Den aktive statuseffekten. |
+| `duration` | `i32` | nei | Antall tick som gjenstår før denne virkningen, eller -1 for en effekt uten tidsgrense. |
+| `amplifier` | `i32` | nei | Effektnivået minus én. |
+| `flags` | `u32` | nei | Legg til 1 for omgivelseseffekt, 2 for partikler og 4 for ikonet. |
+| `player` | [`handle:player`](README.md#handles) | nei | Finnes bare når den berørte entiteten er en spiller. Valgfritt. |

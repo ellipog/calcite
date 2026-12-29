@@ -36,12 +36,13 @@ import world.digging.{can_destroy, correct_for_drops, damage_per_block, mining_s
 import world.states.{StateCodec}
 
 const SMITH: str = #"
-import calcite.{AbiError, DATA_OWNER_GLOBAL, EVENT_PLAYER_EQUIPMENT_CHANGED, LIFETIME_SESSION, GlobalCtx, LOG_LEVEL_INFO, Player, REGISTRY_BLOCK, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_WRONG_PHASE, Uuid}
+import calcite.{AbiError, DATA_OWNER_GLOBAL, EVENT_PLAYER_EQUIPMENT_CHANGED, LIFETIME_SESSION, GlobalCtx, LOG_LEVEL_INFO, Player, REGISTRY_BLOCK, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_WRONG_PHASE, Uuid}
 import calcite.artwork.{
     ArmorTrim, BannerLayer, BannerPattern, BannerPatternRef, DecoratedPotPattern, PaintingVariant,
     TrimMaterial, TrimMaterialRef, TrimPattern, TrimPatternRef, banner_layers, painting_of, pottery_pattern_of,
     set_banner_layers, set_painting, set_pottery_pattern,
 }
+import calcite.combat_items.{AttackRange, BlockingWear, BlocksAttacks, DamageReduction}
 import calcite.equipment.{Bonuses, Piece, Slot, equipped, set_count}
 import calcite.item_cooldowns.{Cooldown, Cooldowns}
 import calcite.item_stats.{Stat, StatOp}
@@ -49,6 +50,7 @@ import calcite.progression.{Track}
 import calcite.item_instances.{acknowledge_instance, advance_instance, instance_of, issue_instance, pending_instance, register_item_instances, retire_instance}
 import calcite.item_models.{Animation, Condition, EquipmentLayer, EquipmentLayers, ModelCase, ModelPack, RangeSource, Selector, Threshold, Tint, composite, condition, model_ref, range_model, select_model}
 import calcite.pack_entries.{pack_path}
+import calcite.registry_sets.{RegistrySet}
 import calcite.sounds.{Instrument, InstrumentRef, JukeboxSong, SoundEvent, set_song, song_of}
 import calcite.sulfur.{Archetype, AttributeEntry, ContactDamage, DamageAmount, ExplosionSettings, Items, KnockbackModifiers, SoundSettings}
 import std.json.{Json, parse as parse_json}
@@ -721,6 +723,140 @@ fn exercise_data(ctx: RegionCtx, stack: List<u8>) ! AbiError {
     assert((try PersistentData.from_item(ctx, item)).is_empty())
 }
 
+fn exercise_combat(ctx: RegionCtx, edge: List<u8>) ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+    var blade = try edit_item(ctx, edge)
+    let reach = AttackRange {
+        min_reach: 1.25f32, max_reach: 6.0f32,
+        min_creative_reach: 2.0f32, max_creative_reach: 64.0f32,
+        hitbox_margin: 1.0f32, mob_factor: 0.0f32,
+    }
+    try reach.set(mut blade)
+    var types = RegistrySet.empty(REGISTRY_DAMAGE_TYPE)
+    _ = try types.add(ctx, "generic")
+    _ = try types.add(ctx, "magic")
+    let projectiles = try RegistrySet.tag(REGISTRY_DAMAGE_TYPE, "is_projectile")
+    let guard = BlocksAttacks {
+        block_delay_seconds: 0.25f32,
+        disable_cooldown_scale: 0.5f32,
+        damage_reductions: [
+            DamageReduction { types: some(types), base: -1.0f32, factor: 0.5f32, horizontal_blocking_angle: 120.0f32 },
+            DamageReduction { types: some(projectiles), factor: 0.75f32 },
+        ],
+        item_damage: BlockingWear { threshold: 2.5f32, base: 1.0f32, factor: 0.25f32 },
+        bypassed_by: some(try RegistrySet.from_nbt(ctx, REGISTRY_DAMAGE_TYPE, Tag.String("thorns"))),
+        block_sound: some(SoundEvent.Named("item.shield.block")),
+        disabled_sound: some(SoundEvent.Inline("smith:clang", some(8.0f32))),
+    }
+    try guard.set(mut blade)
+    let saved = try blade.build(ctx)
+    let copy = try edit_item(ctx, saved)
+    let found = try AttackRange.read(ctx, copy) else fail bad
+    assert(found.min_reach == 1.25f32 and found.max_reach == 6.0f32)
+    assert(found.min_creative_reach == 2.0f32 and found.max_creative_reach == 64.0f32)
+    assert(found.hitbox_margin == 1.0f32 and found.mob_factor == 0.0f32)
+    let block = try BlocksAttacks.read(ctx, copy) else fail bad
+    assert(block.block_delay_seconds == 0.25f32 and block.disable_cooldown_scale == 0.5f32)
+    assert(block.damage_reductions.len() == 2)
+    let first = block.damage_reductions[0].copy()
+    assert(first.horizontal_blocking_angle == 120.0f32 and first.base == -1.0f32 and first.factor == 0.5f32)
+    let direct = first.types else fail bad
+    let names = direct.names() else fail bad
+    assert(names == [String("minecraft:generic"), String("minecraft:magic")])
+    let second = block.damage_reductions[1].copy()
+    let tag = second.types else fail bad
+    assert(second.horizontal_blocking_angle == 90.0f32 and second.factor == 0.75f32)
+    assert(tag.tag_name() == some(String("minecraft:is_projectile")))
+    let skip = block.bypassed_by else fail bad
+    assert(skip.registry() == REGISTRY_DAMAGE_TYPE and skip.to_nbt() == Tag.String("minecraft:thorns"))
+    assert(block.item_damage.threshold == 2.5f32 and block.item_damage.base == 1.0f32 and block.item_damage.factor == 0.25f32)
+    let SoundEvent.Named(hit) = block.block_sound else fail bad
+    let SoundEvent.Inline(sound, range) = block.disabled_sound else fail bad
+    assert(hit == "minecraft:item.shield.block" and sound == "smith:clang" and range == some(8.0f32))
+
+    // Reject a bad field before replacing a working component, including an
+    // error in the last reduction. No registry lookup is needed to reject it.
+    let Change.Value(prior) = try blade.change("blocks_attacks") else fail bad
+    for invalid in [
+        BlocksAttacks { block_delay_seconds: -0.1f32 },
+        BlocksAttacks { disable_cooldown_scale: f32.INFINITY },
+        BlocksAttacks { item_damage: BlockingWear { threshold: -1.0f32 } },
+        BlocksAttacks { item_damage: BlockingWear { base: f32.NAN } },
+        BlocksAttacks { bypassed_by: some(RegistrySet.empty(REGISTRY_BLOCK)) },
+        BlocksAttacks { block_sound: some(SoundEvent.Inline("smith:clang", some(-1.0f32))) },
+        BlocksAttacks { disabled_sound: some(SoundEvent.Named("Bad Name")) },
+        BlocksAttacks { damage_reductions: [DamageReduction { horizontal_blocking_angle: 0.0f32 }] },
+        BlocksAttacks { damage_reductions: [DamageReduction { factor: f32.NAN }] },
+        BlocksAttacks { damage_reductions: [DamageReduction(), DamageReduction { types: some(RegistrySet.empty(REGISTRY_ITEM)) }] },
+    ] {
+        let err(e) = invalid.set(mut blade) else fail bad
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+    let Change.Value(after) = try blade.change("blocks_attacks") else fail bad
+    assert(after == prior)
+    for invalid in [
+        AttackRange { min_reach: f32.from_bits(0x80000000u32) },
+        AttackRange { max_reach: 64.1f32 },
+        AttackRange { min_creative_reach: -1.0f32 },
+        AttackRange { max_creative_reach: f32.INFINITY },
+        AttackRange { hitbox_margin: 1.01f32 },
+        AttackRange { mob_factor: 2.1f32 },
+        AttackRange { mob_factor: f32.NAN },
+    ] {
+        if let ok = invalid.set(mut blade) { fail bad }
+    }
+    let unchanged = try AttackRange.read(ctx, blade) else fail bad
+    assert(unchanged.max_reach == 6.0f32 and unchanged.mob_factor == 0.0f32)
+    try ctx.log(LOG_LEVEL_INFO, "combat {shown(saved)}")
+}
+
+fn combat_defaults(ctx: RegionCtx) ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+    var item = try new_item("stone")
+    if (try AttackRange.read(ctx, item)) != none or (try BlocksAttacks.read(ctx, item)) != none { fail bad }
+    // Empty records inherit all the codec's field defaults.
+    try item.set("attack_range", Tag.Compound(LinkedMap<String, Tag>()))
+    try item.set("blocks_attacks", Tag.Compound(LinkedMap<String, Tag>()))
+    let reach = try AttackRange.read(ctx, item) else fail bad
+    assert(reach.min_reach == 0.0f32 and reach.max_reach == 3.0f32)
+    assert(reach.min_creative_reach == 0.0f32 and reach.max_creative_reach == 5.0f32)
+    assert(reach.hitbox_margin == 0.3f32 and reach.mob_factor == 1.0f32)
+    var guard = try BlocksAttacks.read(ctx, item) else fail bad
+    assert(guard.damage_reductions.len() == 1 and guard.damage_reductions[0].factor == 1.0f32)
+    assert(guard.item_damage.threshold == 1.0f32 and guard.item_damage.factor == 1.0f32)
+    assert(guard.block_delay_seconds == 0.0f32 and guard.disable_cooldown_scale == 1.0f32)
+    guard.damage_reductions.clear()
+    try guard.set(mut item)
+    let empty = try BlocksAttacks.read(ctx, item) else fail bad
+    assert(empty.damage_reductions.is_empty())
+    var shield = try new_item("shield")
+    try shield.unset("blocks_attacks")
+    if (try BlocksAttacks.read(ctx, shield)) != none { fail bad }
+    try shield.reset("blocks_attacks")
+    let inherited = try BlocksAttacks.read(ctx, shield) else fail bad
+    assert(inherited.damage_reductions.len() == 1 and inherited.damage_reductions[0].factor == 1.0f32)
+    // Changing one field of the shield's own component keeps every other one.
+    var slower = try BlocksAttacks.read(ctx, shield) else fail bad
+    slower.disable_cooldown_scale = 2.0f32
+    try slower.set(mut shield)
+    let changed = try BlocksAttacks.read(ctx, shield) else fail bad
+    assert(inherited.disable_cooldown_scale == 1.0f32 and changed.disable_cooldown_scale == 2.0f32)
+    for one in [inherited, changed] {
+        assert(one.block_delay_seconds == 0.25f32 and one.damage_reductions.len() == 1)
+        assert(one.item_damage.threshold == 3.0f32 and one.item_damage.base == 1.0f32 and one.item_damage.factor == 1.0f32)
+        let skip = one.bypassed_by else fail bad
+        assert(skip.tag_name() == some(String("minecraft:bypasses_shield")))
+        let SoundEvent.Named(block) = one.block_sound else fail bad
+        let SoundEvent.Named(broken) = one.disabled_sound else fail bad
+        assert(block == "minecraft:item.shield.block" and broken == "minecraft:item.shield.break")
+    }
+    try item.set("blocks_attacks", try from_bytes(nbt("\{damage_reductions:[\{base:1f\}]\}")))
+    if let ok(_) = BlocksAttacks.read(ctx, item) { fail bad }
+    try item.reset("blocks_attacks")
+    try item.set("attack_range", try from_bytes(nbt("\{max_reach:65f\}")))
+    if let ok(_) = AttackRange.read(ctx, item) { fail bad }
+}
+
 fn exercise_editor(ctx: RegionCtx, edge: List<u8>) ! AbiError {
     let bad = AbiError { code: STATUS_BAD_ARGUMENT }
     var plain = try new_item("stone")
@@ -1060,6 +1196,8 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
     let tool = try find(ctx, REGISTRY_DATA_COMPONENT_TYPE, "minecraft:tool")
     let edge = try ctx.item_make(sword, 1, nbt("\{'minecraft:damage': 5, 'minecraft:custom_name': 'Edge', '!minecraft:tool': \{\}\}"))
     try ctx.log(LOG_LEVEL_INFO, "made {shown(edge.copy())}")
+    try exercise_combat(ctx, edge)
+    try combat_defaults(ctx)
     try exercise_editor(ctx, edge)
     try exercise_sounds(ctx)
     try custom_equipment(ctx)
@@ -1380,6 +1518,18 @@ fn exercise(dir: String, runtime: String) {
     let Tag.Compound(patch) = m["components"] else panic("the made stack has no patch: {made}")
     assert(m["id"] == Tag.Str(String("minecraft:diamond_sword")) and m["count"] == Tag.Int(1), "{runtime}: {made}")
     assert(patch.len() == 3 and patch["minecraft:damage"] == Tag.Int(5) and patch["minecraft:custom_name"] == Tag.Str(String("Edge")) and patch.contains("!minecraft:tool"), "{runtime}: {made}")
+    let combat = parse(line(all.copy(), "combat"))!
+    let Tag.Compound(parts) = combat.copy() else panic("combat item")
+    let Tag.Compound(changes) = parts["components"] else panic("combat components")
+    assert(changes.len() == 5 and parts["id"] == m["id"] and parts["count"] == m["count"])
+    for (key, value) in patch { assert(changes[key] == value) }
+    let Tag.Compound(reach) = changes["minecraft:attack_range"] else panic("no reach")
+    assert(reach["max_reach"] == Tag.Float(6.0f32) and reach["min_creative_reach"] == Tag.Float(2.0f32))
+    let Tag.Compound(guard) = changes["minecraft:blocks_attacks"] else panic("no blocking")
+    assert(guard["bypassed_by"] == Tag.Str(String("minecraft:thorns")))
+    let Tag.List(rules) = guard["damage_reductions"] else panic("no reductions")
+    let Tag.Compound(projectiles) = rules[1] else panic("no projectile rule")
+    assert(projectiles["type"] == Tag.Str(String("#minecraft:is_projectile")))
     let plain = line(all.copy(), "plain")
     assert(plain == "\{count:64,id:\"minecraft:stone\"\}", "{runtime}: a stack with no patch: {plain}")
     // Its own damage, the item's max damage, its name, a component neither has, the tool its
@@ -1504,6 +1654,8 @@ fn exercise(dir: String, runtime: String) {
     let v = load_vanilla_data()
     let back = over_the_wire(v.registries.value, edge.copy(), v.registries.value)
     assert(back == edge, "{runtime}: off the network {back.to_snbt()}, made {made}")
+    let parry = over_the_wire(v.registries.value, combat.copy(), v.registries.value)
+    assert(parry == combat, "{runtime}: combat stack off the network {parry.to_snbt()}, made {combat.to_snbt()}")
 }
 
 fn build(dir: String, wasm: bool) {

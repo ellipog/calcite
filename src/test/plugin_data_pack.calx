@@ -17,6 +17,7 @@ import plugin.notices.{why}
 import protocol.common.{ClientInformation, ServerboundClientInformation, ServerboundCustomPayload}
 import protocol.configuration.{ServerboundSelectKnownPacks}
 import protocol.state.{State}
+import protocol.ids.{DATA_PACK_MAJOR}
 import registry.load.{load_with_plugins}
 import registry.streams.{Streams}
 import resources.identifier.{Identifier}
@@ -25,7 +26,7 @@ import server.i18n.{Locale}
 import server.link.{Link}
 import server.log.{Entry, Level}
 import std.env.{variable}
-import std.fs.{make_dir_all, write_text}
+import std.fs.{make_dir_all, remove_file, write_text}
 import std.net.{Net}
 import std.path.{join}
 import storage.level.{DataPacks, LevelData, VANILLA_FEATURES, feature_ids}
@@ -39,10 +40,62 @@ import world.recipes.{Recipes}
 
 const ID: str = "pottery"
 
-const POTTERY: str = #"
+const POTTERY: str = ###"
 import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, Connection, GlobalCtx, NetCtx, REGISTRY_BLOCK, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM, REGISTRY_RECIPE_SERIALIZER}
+import calcite.pack_entries.{bad_entry}
+import calcite.tag_files.{TagEntry, TagFile}
 import std.bytes.{put_u32_le}
+import std.json.{parse}
 import std.nbt.{encode_any, parse_snbt}
+import std.toml.{parse as toml}
+
+// Check the same two files the operator installed in the plugin pack.
+fn tag_files(ctx: GlobalCtx) ! AbiError {
+    let shelf = TagFile {
+        values: [
+            TagEntry { id: "pottery:rack/bins", tag: true },
+            TagEntry { id: "pottery:jars", tag: true, required: false },
+            TagEntry { id: "minecraft:glass_bottle" },
+            TagEntry { id: "pottery:rack/bins", tag: true },
+            TagEntry { id: "extra:urn", required: false },
+            TagEntry { id: "extra:vases", tag: true, required: false },
+        ],
+    }
+    let bins = TagFile {
+        replace: true,
+        values: [
+            TagEntry { id: "minecraft:copper_ingot", required: false },
+            TagEntry { id: "pottery:rack/shelf", tag: true, required: false },
+        ],
+    }
+    let ok(config) = toml(try ctx.config_read()) else fail bad_entry()
+    for (name, file) in [("shelf", shelf), ("bins", bins)] {
+        let field = config.get(String(name)) else fail bad_entry()
+        let text = field.as_str() else fail bad_entry()
+        let ok(json) = parse(text) else fail bad_entry()
+        if (try file.json()) != json or (try TagFile.read(json)) != file { fail bad_entry() }
+    }
+
+    let ok(source) = parse(##"{"replace":null,"values":[{"id":"stick","required":null},{"id":"#logs","required":true},"stick"]}"##) else fail bad_entry()
+    let ok(compact) = parse(##"{"values":["minecraft:stick","#minecraft:logs","minecraft:stick"]}"##) else fail bad_entry()
+    let defaults = try TagFile.read(source)
+    if (try defaults.json()) != compact { fail bad_entry() }
+    let empty = TagFile { replace: true }
+    if (try TagFile.read(try empty.json())) != empty { fail bad_entry() }
+    for bad in [
+        ##"{}"##, ##"{"values":null}"##, ##"{"values":"stone"}"##, ##"{"values":[],"replace":1}"##,
+        ##"{"values":["stone",false]}"##, ##"{"values":[{"required":false}]}"##,
+        ##"{"values":[{"id":1}]}"##, ##"{"values":[{"id":"stone","required":"false"}]}"##,
+        ##"{"values":["#"]}"##, ##"{"values":["#a#b"]}"##, ##"{"values":[{"id":"Bad","required":false}]}"##,
+    ] {
+        let ok(json) = parse(String(bad)) else fail bad_entry()
+        if let ok(_) = TagFile.read(json) { fail bad_entry() }
+    }
+    for id in ["", "#logs", "../logs", "a:b:c"] {
+        let bad = TagFile { values: [TagEntry { id: String(id), tag: true, required: false }] }
+        if let ok(_) = bad.json() { fail bad_entry() }
+    }
+}
 
 fn nbt(text: String) -> List<u8> {
     var out = List<u8>()
@@ -59,6 +112,7 @@ fn load(token: u64) -> i32 {
 }
 
 fn register(ctx: GlobalCtx) ! AbiError {
+    try tag_files(ctx)
     _ = try ctx.registry_register(REGISTRY_DATA_COMPONENT_TYPE, "glaze", nbt("\{codec:'string'\}"))
     _ = try ctx.registry_register(REGISTRY_DATA_COMPONENT_TYPE, "note", nbt("\{codec:\{type:'record',fields:[\{name:'kind',type:\{type:'enum',values:['empty','written']\}\},\{name:'pages',type:'int'\}]\},predicate:\{id:'pottery:note_kind',field:'kind',default:'empty'\}\}"))
     _ = try ctx.registry_register(REGISTRY_BLOCK, "kiln", nbt("\{template:'minecraft:stone',item:'pottery:kiln',properties:\{lit:['false','true']\}\}"))
@@ -98,7 +152,7 @@ fn number(ctx: NetCtx, task: ConfigTask) ! AbiError {
     }
     try ctx.config_task_finish(current, task, true, [])
 }
-"#
+"###
 
 const FILES: [(str, str); 23] = [
     ("pottery/tags/block/cracked.json", ##"{"values":["pottery:cracked_kiln"]}"##),
@@ -271,16 +325,20 @@ fn goes(rig: mut Rig, steve: usize, x: i32) {
 }
 
 // The IDs in the tag `tag` of `registry` in a client's `n`th `update_tags`.
-fn tagged(rig: Rig, at: usize, n: usize, registry: str, tag: str) -> List<i32> {
-    let kept = rig.clients[at].tag_packets.copy()!
+fn sent_tag(rig: Rig, at: usize, n: usize, registry: str, tag: str) -> List<i32>? {
+    let kept = rig.clients[at].tag_packets else panic("no tag packets")
     check(kept.len() > n, "{rig.clients[at].name} was sent the tags {kept.len()} times")
     for each in kept[n].registries {
         if each.registry.to_string() != "minecraft:{registry}" { continue }
         for t in each.tags {
-            if t.name.to_string() == tag { return t.ids.copy() }
+            if t.name.to_string() == tag { return some(t.ids.copy()) }
         }
     }
-    panic("{tag} isn't among the {registry} tags")
+    return none
+}
+
+fn tagged(rig: Rig, at: usize, n: usize, registry: str, tag: str) -> List<i32> {
+    return sent_tag(rig, at, n, registry, tag) ?? panic("{tag} isn't among the {registry} tags")
 }
 
 // The client `name`, in the world, which said in configuration it knows the channels `knows`.
@@ -302,6 +360,26 @@ fn sent_tags(rig: Rig, at: usize) -> usize {
     return rig.clients[at].tag_packets!.len()
 }
 
+// The world contributes a bottle first. The plugin adds a required nested tag,
+// a known optional tag and missing optional references. Bins replaces the
+// world's broken list, with an optional reference back to the shelf.
+const SHELF: str = ##"{"values":["#pottery:rack/bins",{"id":"#pottery:jars","required":false},"minecraft:glass_bottle","#pottery:rack/bins",{"id":"extra:urn","required":false},{"id":"#extra:vases","required":false}]}"##
+const BINS: str = ##"{"replace":true,"values":[{"id":"minecraft:copper_ingot","required":false},{"id":"#pottery:rack/shelf","required":false}]}"##
+
+fn layer_tags(dir: String, data: String) {
+    let base = join(dir.copy(), "datapacks/clay")
+    let tags = join(base.copy(), "data/pottery/tags/item/rack")
+    make_dir_all(tags.copy())!
+    write_text(join(base, "pack.mcmeta"), "\{\"pack\":\{\"description\":\"Clay\",\"min_format\":{DATA_PACK_MAJOR},\"max_format\":{DATA_PACK_MAJOR}\}\}")!
+    write_text(join(tags.copy(), "shelf.json"), String(##"{"values":["minecraft:glass_bottle"]}"##))!
+    write_text(join(tags, "bins.json"), String(##"{"values":["pottery:jar","pottery:missing","#pottery:absent"]}"##))!
+    let rack = join(data.copy(), "pottery/tags/item/rack")
+    make_dir_all(rack.copy())!
+    write_text(join(rack.copy(), "shelf.json"), String(SHELF))!
+    write_text(join(rack, "bins.json"), String(BINS))!
+    write_text(join(dir.copy(), "plugins/{ID}/config.toml"), "shelf = '{SHELF}'\nbins = '{BINS}'\n")!
+}
+
 fn a_pack_names_its_plugin() {
     if variable("CALCITE_DATA_PACK") == none {
         let built = fixture_dir("CALCITE_DEFINITIONS_FIXTURES", ID, POTTERY, "\"modded_clients\", \"registries\"")
@@ -317,6 +395,7 @@ fn a_pack_names_its_plugin() {
         make_dir_all(join(data.copy(), path[..slash]))!
         write_text(join(data.copy(), path), String(text))!
     }
+    layer_tags(dir, data)
     let (opened, said) = pack_server(dir, [String(ID)])
     check(said.is_empty(), "loading said: {said.join("\n")}")
     var rig = opened
@@ -377,8 +456,26 @@ fn a_pack_names_its_plugin() {
         check(kilns.len() == 1 and cracked == [kilns[0] - 1], "kilns: {kilns}, cracked ones: {cracked}")
         check(tagged(rig, modded, n, "block", "minecraft:mineable/pickaxe").contains(kilns[0]), String("the kiln isn't mined with a pickaxe"))
         check(tagged(rig, modded, n, "item", "pottery:jars") == [bottle, 6000], "jars: {tagged(rig, modded, n, "item", "pottery:jars")}")
+        let bins = tagged(rig, modded, n, "item", "pottery:rack/bins")
+        check(bins.len() == 1 and bins[0] != bottle and bins[0] != 6000, "bins: {bins}")
+        let shelf = tagged(rig, modded, n, "item", "pottery:rack/shelf")
+        check(shelf == [bottle, bins[0], 6000], "shelf: {shelf}")
     }
     goes(mut rig, steve, 6)
+    // Removing the replacement exposes both missing required references.
+    // Neither the broken tag nor the shelf that requires it can still be sent.
+    _ = rig.server.take_logs()
+    remove_file(join(data.copy(), "pottery/tags/item/rack/bins.json"))!
+    rig.console(String("reload"))
+    rig.tick_n(5)
+    let logs = rig.server.take_logs()
+    check(logs.any(|e| e.message.contains("Couldn't load tag pottery:rack/bins ") and e.message.contains("pottery:missing") and e.message.contains("#pottery:absent")), "no missing references for bins")
+    check(logs.any(|e| e.message.contains("Couldn't load tag pottery:rack/shelf ") and e.message.contains("#pottery:rack/bins")), "no missing bins for shelf")
+    check(sent_tags(rig, modded) == 4, "no tags after removing the replacement")
+    check(tagged(rig, modded, 3, "item", "pottery:jars") == [bottle, 6000], "unrelated tag changed")
+    for gone in ["pottery:rack/bins", "pottery:rack/shelf"] {
+        check(sent_tag(rig, modded, 3, "item", gone) == none, "{gone} survived")
+    }
     stopped(mut rig)
     println("ok")
 }

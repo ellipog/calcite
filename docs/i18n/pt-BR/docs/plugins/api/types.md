@@ -541,6 +541,22 @@ Por que um jogador se moveu. Hoje `player_move_block` só informa `walk`.
 | `vehicle` | 2 | Um veículo em que o jogador está montado. |
 | `pushed` | 3 | Empurrado por uma entidade, um pistão ou pela água. |
 
+### TeleportRelative
+
+Quais partes do teletransporte são relativas no início do evento. Um conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `x` | 1 | Mover em relação à coordenada X atual do jogador. |
+| `y` | 2 | Mover em relação à coordenada Y atual do jogador. |
+| `z` | 4 | Mover em relação à coordenada Z atual do jogador. |
+| `yaw` | 8 | Girar em relação à orientação horizontal atual do jogador. |
+| `pitch` | 16 | Girar em relação à inclinação vertical atual do jogador. |
+| `velocity_x` | 32 | Manter a velocidade no eixo X. |
+| `velocity_y` | 64 | Manter a velocidade no eixo Y. |
+| `velocity_z` | 128 | Manter a velocidade no eixo Z. |
+| `rotate_velocity` | 256 | Antes de manter os componentes da velocidade, girar o vetor de acordo com a mudança dos ângulos horizontal e vertical. |
+
 ### TeleportCause
 
 Por que um jogador é teletransportado fora do renascimento.
@@ -996,7 +1012,7 @@ Onde uma entidade tem uma pilha.
 | `head` | 5 | Sua cabeça. |
 | `body` | 6 | Seu corpo, como a armadura de um cavalo. |
 | `saddle` | 7 | Sua sela. |
-| `item` | 8 | A pilha que uma entidade de item é, ou o primeiro `item` no `data` de um dos tipos do plugin. |
+| `item` | 8 | Um item solto, o item de um mostrador ou de uma moldura, a pilha recolhida de uma flecha ou de um tridente, a de uma bola de fogo pequena ou grande ou o primeiro campo `item` de um tipo do plugin. Antes de 1.93, só o item solto e o tipo do plugin: os demais davam `bad_argument`. |
 
 ### LiveActKind
 

@@ -496,4 +496,24 @@ El proveedor 10, operación 0 (`offers`), solo se ejecuta al generar ofertas. Re
 
 Tras el ID `u32` en little-endian viene un compuesto NBT sin nombre con `trader` y `profession` como cadenas y `level` como entero. El comerciante ambulante usa `minecraft:none` y nivel 1. Devuelve una lista NBT sin nombre de ofertas guardadas (`buy`, `sell`, `buyB` opcional y los campos de precio, existencias y XP). Una lista vacía suprime el lote; un fallo o una lista inválida conserva vanilla. La reposición, los precios, el pago y la XP siguen a cargo del servidor.
 
+En un `@override`, pasa `op` e `input` a `TradeDraw.read`. Para una llamada directa usa `TradeDraw.from_input` con el identificador de la operación incluido. Esta función añade un libro a las ofertas de un bibliotecario de nivel 2 a partir de la respuesta de `call_next`.
+
+```calx
+import calcite.{AbiError}
+import calcite.trade_offers.{TradeDraw, TradeItem, TradeOffer, read_offers, write_offers}
+
+fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiError {
+    let draw = try TradeDraw.read(op, input)
+    if draw.profession != "minecraft:librarian" or draw.level != 2 { return delegated.copy() }
+    var offers = try read_offers(delegated)
+    var book = TradeOffer.new(TradeItem.new("minecraft:emerald"), TradeItem.new("minecraft:book"))
+    book.buy_b = some(TradeItem.new("minecraft:leather", 2))
+    book.xp = 3
+    offers.push(book)
+    return try write_offers(offers)
+}
+```
+
+`read_offers` devuelve copias independientes en el orden del sorteo. Cada `TradeItem` admite de 1 a 99 unidades. Los componentes indicados para el pago deben coincidir exactamente. Solo en el resultado puedes eliminar un componente con un compuesto vacío bajo una clave que empiece por `!`. `write_offers` comprueba los valores numéricos guardados y limita a 1 MiB tanto el tamaño codificado como la memoria contabilizada. El servidor valida los nombres de los objetos y componentes y calcula el precio para el cliente.
+
 Referencia (en inglés): [proveedor](../../../../../docs/plugins/api/provider.md), [proveedores](../../../../../docs/plugins/api/providers.md).

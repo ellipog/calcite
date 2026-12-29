@@ -107,6 +107,30 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 
 範囲はサーバーが探すチャンクセクションを決めます。各リスナーも自身との距離を確認します。現在のデータパックのタグは `id_in_tag` で確認できます。周波数 0 は、そのイベントに振動の周波数がないことを示します。プラグイン独自のイベントでは `unsupported` が返ります。
 
+## タグファイル {#tag-files}
+
+`calcite.tag_files` を使ってデータパックにタグを書き込めます。`tools_file` が返す JSON を、戻り値のパス `data/garden/tags/item/tools.json` に保存します。`TagEntry.id` の先頭には `#` を付けません。同じレジストリの別のタグを含めるには `tag: true` を、参照先が存在しない場合にその項目を飛ばすには `required: false` を指定します。
+
+```calx
+import calcite.{AbiError}
+import calcite.pack_entries.{pack_path}
+import calcite.tag_files.{TagEntry, TagFile}
+import std.json.{Json}
+
+pub fn tools_file() -> (String, Json) ! AbiError {
+    let tools = TagFile {
+        values: [
+            TagEntry { id: "minecraft:shears" },
+            TagEntry { id: "minecraft:hoes", tag: true },
+            TagEntry { id: "orchard:pruner", required: false },
+        ],
+    }
+    return (try pack_path("tags/item", "garden:tools"), try tools.json())
+}
+```
+
+`TagFile.read` と `TagFile.json` は、ファイル内の順序と重複した参照を保持します。名前空間を省略すると `minecraft` になります。サーバーはパックを順に結合し、入れ子のタグを展開して、各項目の最初の出現だけを残します。先に読み込んだパックの内容を破棄するには `replace: true` を指定します。現在のメンバーは `live_tag` で取得できます。
+
 ## 登録できるもの {#what-can-be-registered}
 
 | レジストリ | 定義のキー |
@@ -337,6 +361,34 @@ pub fn floats(ctx: LiveCtx) -> bool ! AbiError {
 
 `ExplosionSettings.fuse` は正のティック数です。`SoundSettings.push_sound_cooldown` の単位は秒です。接触ダメージには `DamageAmount` で固定値、一様分布、上下限を設けた正規分布、台形分布のいずれかを指定します。`location_based_effects` は各効果と任意の条件の JSON を保持します。パックの読み込み時にサーバーが内容とレジストリ参照を検証します。
 
+## ダメージタイプ {#damage-types}
+
+`calcite.damage_types` でデータパックを作成できます。`frost_file` が返す JSON を、戻り値のパス `data/bells/damage_type/frost.json` に保存します。サーバーがパックを読み込んだら、`live_entity_hurt` に `bells:frost` を渡せます。`message_id` は死亡メッセージの翻訳キーの末尾に付く文字列です。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.damage_types.{DamageEffect, DamageScaling, DamageType}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn frost_file() -> (String, Json) ! AbiError {
+    let frost = DamageType {
+        message_id: "bells.frost",
+        scaling: DamageScaling.Never,
+        exhaustion: 0.25f32,
+        effects: DamageEffect.Freezing,
+    }
+    return (try pack_path("damage_type", "bells:frost"), try frost.json())
+}
+
+pub fn frost_cost(ctx: LiveCtx) -> f32 ! AbiError {
+    let frost = try DamageType.live(ctx, "bells:frost")
+    return frost.exhaustion
+}
+```
+
+`DamageType.read` は JSON を、`DamageType.live` は選択されたパックのファイルを読み込みます。どちらもレジストリを変更しません。`exhaustion` には `f32` で表せる有限の値を指定します。`DamageType.json` は `effects` と `death_message_type` がそれぞれ既定値の `hurt` と `default` なら、その項目を省略します。ダメージタイプのタグは別ファイルに記述します。
+
 ## クライアント {#clients}
 
 バイオーム、ディメンションの種類、エンチャント、ダメージの種類は同期されるレジストリです：サーバーは各クライアントのコンフィグレーション中にそれらを送り、カスタムエントリは送る内容に追加されます。
@@ -474,6 +526,10 @@ impl Part for Recipes {
 
 どの種類も `minecraft:` で始まります。クラフトの種類では、`"player_only": true` を指定するとプレイヤー専用のレシピになり、クラフターはそのレシピを使いません。誰がクラフトするかによってレシピを変えるには、[`"craft_item"`](events.md#blocks-items-and-inventories) で確認します。クラフトグリッド以外の材料はバニラのアイテムです。完成品には、すでに登録済みで `base` を持つ、プラグイン自身のアイテムも使えます。
 
+定形レシピの `key` の値や `ingredients` の各要素には、`calcite.ingredients` の `GridIngredient` と `IngredientPart` を使えます。`GridIngredient.Item("flint")` または `GridIngredient.Choices(set)` に対して `.json()` を呼び出します。集合にはアイテムを直接指定した空でない `RegistrySet` を渡します。登録時のレシピ読み込みではアイテムタグを参照できません。空気やタグを指定すると `bad_argument` になります。
+
+`std.json` の `Json` を使った `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` は、Notes という名前の本を要求します。ほかに `ItemName`、`Lore`、`ItemModel`、`CustomModelData`、`PotionContents`、`PotionDurationScale` を指定できます。各条件は一度だけ指定してください。指定した各コンポーネントは既定値を含む実効値が一致する必要があります。ほかのコンポーネントが付いていても構いません。`recipe_register` はレシピ全体を検証します。
+
 同じ名前のデータパックのレシピがあれば、そちらが優先されます。既定では、プラグインのリロード時に同じレシピを宣言する必要があります。
 
 `plugin-reload-registry-policy=reconfigure` の場合は、`on_load` ですべてのレシピを宣言します。変更するレシピには同じ名前を使い、追加するレシピには新しい名前を付けます。削除するレシピは宣言から外します。リロードに成功すると、プラグインの順序は変わらず、レシピ本と開いているクラフト画面の出力プレビューが更新されます。サーバーがリロードを拒否した場合は、元のレシピが引き続き使われます。
@@ -506,6 +562,26 @@ pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
 ```
 
 `live` があれば、`JukeboxSong.live` と `Instrument.live` は選択中のパックのうち、そのファイルを含む最優先のパックから読み込みます。ファイルがなければ `not_found` を返します。手元の JSON は `JukeboxSong.read` または `Instrument.read` で読み取ります。`ItemEdit` では `set_song` で曲のキーを指定し、`song_of` で有効なキーを取得します。`InstrumentRef.set` と `InstrumentRef.read` はアイテムに直接定義した `Instrument<Tag>` にも対応します。参照先はアイテムの作成時に検証されます。
+
+## ブロックのサウンドセット {#block-sound-sets}
+
+`BlockSoundSet` では、ブロックの破壊、歩行、設置、打撃、着地の音を個別に指定できます。いずれも省略可能で、`SoundEvent` を名前で参照するか、その場で定義します。`volume`（0.00001～10）と `pitch`（0.00001～2）の既定値はどちらも 1 です。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.sounds.{BlockSoundSet, SoundEvent}
+import std.json.{Json}
+
+pub fn softer_amethyst(ctx: LiveCtx) -> Json ! AbiError {
+    var sounds = try BlockSoundSet.live(ctx, "minecraft:amethyst_block")
+    sounds.volume = 0.75f32
+    sounds.step_sound = some(SoundEvent.Named("minecraft:block.note_block.pling"))
+    sounds.place_sound = some(SoundEvent.Inline("minecraft:block.glass.place", some(12.0f32)))
+    return try sounds.json()
+}
+```
+
+`live` 権限があると、`BlockSoundSet.live` は指定したキーに対して最も優先度の高いファイルを読みます。ファイルがなければ `not_found` を返します。手元の JSON には `BlockSoundSet.read` を使います。この例の出力はデータパックの `data/minecraft/block_sound_set/amethyst_block.json` に保存します。定義を編集しても実行中のワールドは変わりません。キーでファイルを取得するだけでは、ブロックの状態がどのセットを使用するかは分かりません。
 
 ## データパックの中 {#in-a-data-pack}
 

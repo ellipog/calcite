@@ -428,7 +428,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Verdenen. |
-| `particle` | `bytes` | Partikkelen som en binær NBT-compound uten navn: `type` og valgene, slik `/particle` leser dem. |
+| `particle` | `bytes` | Partikkelen som en binær NBT-compound uten navn: `type` og valgene, slik `/particle` leser dem. Fra API 1.97 kan `destination` for en vibrasjon også være en enhet. En eldre server avviser det med `bad_argument`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Midtpunktet. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | Spredningen langs hver akse. |
 | `speed` | `f32` | Farten. |
@@ -2650,3 +2650,24 @@ int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand
 | `hand` | `u32` | Hånden med fiskestanga, 0 for hovedhånden eller 1 for den andre. |
 
 Returnerer antallet. Kostnaden i holdbarhetspoeng.
+
+## live_craft_preview
+
+Forhåndsviser én crafting i oppskriftsrekkefølge uten å endre inventaret. Gir `not_found` hvis det ikke er noe resultat, eller `pending` hvis en tidligere oppskrift venter på svar fra pluginen sin. Ingen tilbakekall utføres. Det er en crafting i rutenettet til en spiller eller i et arbeidsbord, ikke i en crafter.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 481 | 1.92 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen, der oppskrifter for kart finner kartene. |
+| `width` | `u32` | Hvor bredt rutenettet er, 1 til 16. |
+| `height` | `u32` | Hvor høyt det er, 1 til 16. |
+| `grid` | `bytes` | Stablene i det rad for rad, hver med lengden foran som en `u32` i little-endian-format. |
+
+Resultat: `bytes`. Oppskriftens ID i UTF-8, resultatstabelen og én stabel per opprinnelige rute etter crafting. Deretter hvor mange som ikke fikk plass, som en `u32` i little-endian-format, og for hver av dem ruten som en `u32` i little-endian-format og stabelen, i ruterekkefølge. ID-en og hver stabel starter med lengden i byte som en `u32` i little-endian-format. Senere versjoner kan legge til mer på slutten, så ignorer det som følger.
