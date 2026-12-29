@@ -19,7 +19,7 @@
 /// that it's whole.
 module server.moments
 
-import server.i18n.{Locale, cmd_moment_bad_name, cmd_moment_failed, cmd_moment_kept_name, cmd_moment_taken, cmd_moment_too_many, cmd_moment_unknown}
+import server.i18n.{Locale, cmd_moment_bad_name, cmd_moment_busy, cmd_moment_failed, cmd_moment_kept_name, cmd_moment_taken, cmd_moment_too_many, cmd_moment_unknown}
 import std.fs.{FileLock, FsError, Kind, absolute, copy, disk_usage, is_dir, is_file, kind, list, make_dir_all, metadata, open, open_read, read, read_text, remove_dir, remove_dir_all, remove_file, rename_synced, separator, set_mode, temp_dir, try_lock, walk, write, write_text}
 import std.env.{os}
 import std.json.{Json, parse}
@@ -29,7 +29,7 @@ import std.thread.{Task, set_name}
 import std.time.{Timestamp}
 import server.log.{Entry}
 import storage.filefix.{hard_link, sync_dir}
-import storage.rescue.{SAVER, journal_files, remove_journals}
+import storage.rescue.{SAVER, has_journals, journal_files, remove_journals}
 import storage.world.{world_in_use}
 
 /// The folder moments are in.
@@ -118,6 +118,8 @@ pub enum MomentProblem {
     Taken(String)
     Unknown(String)
     TooMany
+    /// Another is being saved, gone back to or kept.
+    Busy
     Disk(String)
 }
 
@@ -129,6 +131,7 @@ impl MomentProblem {
             MomentProblem.Taken(name) => cmd_moment_taken(loc, name),
             MomentProblem.Unknown(name) => cmd_moment_unknown(loc, name),
             MomentProblem.TooMany => cmd_moment_too_many(loc, MOST),
+            MomentProblem.Busy => cmd_moment_busy(loc),
             MomentProblem.Disk(why) => cmd_moment_failed(loc, why),
         }
     }
@@ -336,29 +339,24 @@ fn named_once(names: mut List<String>, name: String) {
     if not names.contains(name.copy()) { names.push(name.copy()) }
 }
 
-// The names of what plugins keep in `plugins`, `/` between them: of each folder there its `files/` and
-// its database, and whole those of `folders`.
+// The names of what plugins may keep in `plugins`, `/` between them: of each folder there its `files/` and
+// its database. `folders` are parts whole.
 fn kept_in(plugins: String, folders: List<String>, names: mut List<String>) {
     let ok(there_now) = list(plugins.copy()) else return
     for d in there_now {
-        let folder = join(plugins.copy(), d.copy())
-        if not is_dir(folder.copy()) { continue }
-        if folders.contains(d.copy()) {
-            named_once(mut names, "plugins/{d}")
-            continue
-        }
-        if is_dir(join(folder.copy(), "files")) { named_once(mut names, "plugins/{d}/files") }
-        for f in DATABASE_FILES {
-            if is_file(join(folder.copy(), f)) { named_once(mut names, "plugins/{d}/{f}") }
-        }
+        if folders.contains(d.copy()) or not is_dir(join(plugins.copy(), d.copy())) { continue }
+        named_once(mut names, "plugins/{d}/files")
+        for f in DATABASE_FILES { named_once(mut names, "plugins/{d}/{f}") }
     }
 }
 
 /// The parts of the server whose world is `world` and whose plugins are in `plugins`, with `folders` for
-/// their `data_folder`s. With `moment`, those that the moment in that folder has too.
+/// their `data_folder`s. With `moment`, those that the moment in that folder has too. Some may not be
+/// there, so that one which a process makes after going back is known too.
 pub fn parts_of(world: String, plugins: String, folders: List<String>, moment: String? = none) -> List<Part> {
     var out: List<Part> = [Part { name: String("world"), live: world.copy() }, Part { name: String("plugins-data"), live: join(parent_dir(world) ?? ".", "plugins-data") }]
     var names: List<String> = []
+    for f in folders { named_once(mut names, "plugins/{f}") }
     kept_in(plugins, folders, mut names)
     if let m = moment { kept_in(join(m, "plugins"), folders, mut names) }
     for n in names { out.push(Part { name: n.copy(), live: under(plugins, n["plugins/".len()..]) }) }
@@ -373,7 +371,7 @@ pub fn databases_in(parts: List<Part>) -> (List<String>, List<Part>) {
     for p in parts {
         let names = p.name.split("/")
         if names.len() == 3 and names[2].starts_with(DATABASE_FILES[0]) {
-            if names[2] == DATABASE_FILES[0] { ids.push(names[1].copy()) }
+            if names[2] == DATABASE_FILES[0] and is_file(p.live.copy()) { ids.push(names[1].copy()) }
         } else {
             rest.push(p.copy())
         }
@@ -448,7 +446,16 @@ pub fn cant_save(store: String, name: String) -> MomentProblem? {
 /// Deletes the moment `name`. It's out of the list at once, also where a file of it can't be removed.
 pub fn delete_moment(store: String, name: String) ! MomentProblem {
     if not moment_name(name) or not is_file(join(join(store.copy(), name.copy()), RECORD)) { fail MomentProblem.Unknown(name.copy()) }
-    if let err(why) = take_out(store, name, OLD) { fail MomentProblem.Disk(why) }
+    match take_store(store.copy()) {
+        ok(some(lock)) => {
+            var stuck: String? = none
+            if let err(why) = take_out(store, name, OLD) { stuck = some(why) }
+            if let err(_) = lock.release() {}
+            if let why = stuck { fail MomentProblem.Disk(why) }
+        },
+        ok(none) => fail MomentProblem.Busy,
+        err(why) => fail MomentProblem.Disk(why),
+    }
 }
 
 fn take_out(store: String, name: String, by: str) ! String {
@@ -706,8 +713,10 @@ pub struct GoingBack {
     pub step: Step = Step.Ready
     /// Whether the game runs on at once, rather than frozen.
     pub run: bool = false
-    // Where the world's rescue journal is.
+    // Where the world's rescue journal is, and what the parts are found by.
     rescue: String
+    plugins: String
+    folders: List<String>
     swaps: List<Swap>
 }
 
@@ -720,26 +729,34 @@ fn work_beside(p: Part) -> String {
 }
 
 impl GoingBack {
-    /// Copies the moment `to` beside the server's files `parts`, as they are named now. `was` says what
-    /// the server is as it's left, and `rescue` where its world's rescue journal is.
-    pub fn stage(store: String, to: Moment, was: Moment, parts: List<Part>, rescue: String) -> GoingBack ! String {
+    /// Copies the moment `to` beside the files of the server whose world is `world` and whose plugins are in
+    /// `plugins`, with `folders` for their `data_folder`s. `was` says what the server is as it's left, and
+    /// `rescue` where its world's rescue journal is.
+    pub fn stage(store: String, to: Moment, was: Moment, world: String, plugins: String, folders: List<String>, rescue: String) -> GoingBack ! String {
         // One that only waits for its files to be kept gets them kept, or this fails: they're a whole server.
         if let left = try GoingBack.read(store.copy()) {
             match left.step {
-                Step.Done => try left.finish(),
-                Step.Ready => {},
+                Step.Done => {
+                    try left.finish()
+                    // What was read of it is of the one before.
+                    if to.name == BEFORE { fail "{BEFORE} was only kept now. Try again" }
+                },
+                Step.Ready => try left.forget(),
                 _ => fail "{join(store, PENDING)} is of a going back that isn't settled. The next start does that",
             }
         }
-        var g = GoingBack { store: store.copy(), to: to.copy(), was: was.copy(), rescue: rescue.copy(), swaps: [] }
-        for p in parts { try g.add(p) }
+        var g = GoingBack { store: store.copy(), to: to.copy(), was: was.copy(), rescue: rescue.copy(), plugins: plugins.copy(), folders: folders.copy(), swaps: [] }
+        for p in g.parts(world) { try g.add(p) }
+        if not g.swaps[0].comes { fail "the moment {to.name} has no world" }
         for s in g.swaps { try remove(s.staged.copy()) }
         if let err(why) = g.copy_in() {
-            if let err(_) = g.clear() {}
+            if let err(_) = g.forget() {}
             fail why
         }
         return g
     }
+
+    fn parts(self, world: String) -> List<Part> { return parts_of(world, self.plugins, self.folders, some(join(self.store.copy(), self.to.name.copy()))) }
 
     fn add(mut self, p: Part) ! String {
         let work = work_beside(p)
@@ -753,19 +770,20 @@ impl GoingBack {
 
     fn copy_in(self) ! String {
         let folder = join(self.store.copy(), self.to.name.copy())
+        // First, so a start finds the copies where this is cut off.
+        try self.write()
         for s in self.swaps {
             if not s.comes { continue }
             try make_synced(parent_dir(s.staged.copy()) ?? String("."))
             try copy_whole(under(folder.copy(), s.name.copy()), s.staged.copy())
             try sync_folder(parent_dir(s.staged.copy()) ?? String("."))
         }
-        try self.write()
     }
 
     /// Adds what of the server's isn't among the parts it began with, as a plugin made it since. Nothing
     /// makes any more once this is called.
-    pub fn add_new(mut self, parts: List<Part>) ! String {
-        for p in parts {
+    pub fn add_new(mut self) ! String {
+        for p in self.parts(self.swaps[0].live.copy()) {
             var known = false
             for s in self.swaps {
                 if s.name == p.name { known = true } else if s.name.starts_with("{p.name}/") or p.name.starts_with("{s.name}/") { fail String("a plugin was loaded or unloaded meanwhile. Try again") }
@@ -782,7 +800,8 @@ impl GoingBack {
         for s in self.swaps {
             swaps.push(parse(#"{"name":#{Json.Str(s.name.copy())},"live":#{Json.Str(s.live.copy())},"staged":#{Json.Str(s.staged.copy())},"aside":#{Json.Str(s.aside.copy())},"comes":#{s.comes},"had":#{s.had}}"#)!)
         }
-        try write_whole(join(self.store.copy(), PENDING), #"{"format":#{FORMAT},"step":"#{self.step.name()}","run":#{self.run},"rescue":#{Json.Str(self.rescue.copy())},"to":#{moment_json(self.to)},"was":#{moment_json(self.was)},"swaps":#{Json.Array(swaps)}}"#)
+        let folders = Json.Array(self.folders.map(|f| Json.Str(f.copy())))
+        try write_whole(join(self.store.copy(), PENDING), #"{"format":#{FORMAT},"step":"#{self.step.name()}","run":#{self.run},"rescue":#{Json.Str(self.rescue.copy())},"plugins":#{Json.Str(self.plugins.copy())},"folders":#{folders},"to":#{moment_json(self.to)},"was":#{moment_json(self.was)},"swaps":#{Json.Array(swaps)}}"#)
     }
 
     /// The going back `store` has under way, none where there isn't one.
@@ -811,7 +830,9 @@ impl GoingBack {
             swaps.push(Swap { name: str_of(s, "name"), live: str_of(s, "live"), staged: str_of(s, "staged"), aside: str_of(s, "aside"), comes: bool_of(s, "comes"), had: bool_of(s, "had") })
         }
         if swaps.is_empty() { fail "{path} names no files" }
-        return some(GoingBack { store: store.copy(), to: moment_of(j.get(String("to")) ?? Json.Null), was: moment_of(j.get(String("was")) ?? Json.Null), step: step, run: bool_of(j, "run"), rescue: str_of(j, "rescue"), swaps: swaps })
+        var folders: List<String> = []
+        for f in items_of(j, "folders") { folders.push(f.as_str() ?? String()) }
+        return some(GoingBack { store: store.copy(), to: moment_of(j.get(String("to")) ?? Json.Null), was: moment_of(j.get(String("was")) ?? Json.Null), step: step, run: bool_of(j, "run"), rescue: str_of(j, "rescue"), plugins: str_of(j, "plugins"), folders: folders, swaps: swaps })
     }
 
     /// Has the next start go back.
@@ -842,8 +863,13 @@ impl GoingBack {
     /// Moves the server's own files aside and the moment's in. After a failure, `undo` it.
     pub fn swap(mut self) ! String {
         for s in mut self.swaps { s.had = try there(s.live.copy()) }
+        let before = self.step
         self.step = Step.Moving
-        try self.write()
+        if let err(why) = self.write() {
+            // Nothing was moved, so there's nothing to move back.
+            self.step = before
+            fail why
+        }
         for s in self.swaps {
             if s.had { try move_to(s.live.copy(), s.aside.copy()) }
             if s.comes { try move_to(s.staged.copy(), s.live.copy()) }
@@ -861,25 +887,28 @@ impl GoingBack {
     /// started. `loc` is for what's said of that in `lines`.
     pub fn undo(mut self, loc: Locale, lines: mut List<Entry>) ! String {
         if self.step == Step.Moving or self.step == Step.Done {
-            // The process that took over may have written that it's done.
+            // The process that took over may have written that it's done. A start undoes the others anyway, so
+            // they need no new file, which a full disk may not take.
+            var written = false
+            if let ok(some(on_disk)) = GoingBack.read(self.store.copy()) { written = on_disk.step == Step.Moving or on_disk.step == Step.Undoing }
             self.step = Step.Undoing
-            try self.write()
+            if not written { try self.write() }
         }
         if self.step == Step.Undoing {
             for i in 0..self.swaps.len() {
                 let s = self.swaps[self.swaps.len() - 1 - i].copy()
                 let aside = try there(s.aside.copy())
-                // The moment's is only in place where the server's own was moved away for it. A copy that's
-                // missing says nothing by itself.
-                if s.comes and (aside or not s.had) and not (try there(s.staged.copy())) and (try there(s.live.copy())) {
+                // What's there is only the moment's, or made since, where the server's own was moved away or
+                // there was none. A copy that's missing says nothing by itself.
+                if (aside or not s.had) and not (try there(s.staged.copy())) and (try there(s.live.copy())) {
                     try move_to(s.live.copy(), s.staged.copy())
                 }
                 if aside { try move_to(s.aside.copy(), s.live.copy()) }
             }
             // The server's own was emptied before anything was moved.
-            if not self.rescue.is_empty() and not journal_files(self.rescue.copy(), String(SAVER)).is_empty() {
+            if not self.rescue.is_empty() and try has_journals(self.rescue.copy()) {
                 remove_journals(self.rescue.copy(), loc, mut lines)
-                if not journal_files(self.rescue.copy(), String(SAVER)).is_empty() { fail "what's in {self.rescue} is of the moment's world and can't be removed" }
+                if try has_journals(self.rescue.copy()) { fail "what's in {self.rescue} is of the moment's world and can't be removed" }
             }
         }
         let was = join(self.store.copy(), WAS)
@@ -1008,6 +1037,9 @@ fn settle(store: String, world: String, loc: Locale) -> AtStart ! String {
     } else if not g.rescue.is_empty() and not journal_files(g.rescue.copy(), String(SAVER)).is_empty() {
         // It has changes that a recovery puts in the world as it was.
         why = some(String("the server didn't stop cleanly"))
+    } else if let err(e) = g.add_new() {
+        // Plugins ran on till the server had stopped.
+        why = some(e)
     } else if let err(e) = g.swap() {
         why = some(e)
     } else if let err(e) = g.done() {
@@ -1065,8 +1097,12 @@ pub enum Prepared {
 /// Copies files for a moment while the server ticks on.
 pub struct MomentWork {
     pub store: String
-    /// What's to be copied, with databases left out where a moment is saved.
-    pub parts: List<Part>
+    /// What's to be copied to save one, without databases.
+    pub parts: List<Part> = []
+    /// Where the world and the plugins are, and the plugins' `data_folder`s, to go back.
+    pub world: String = ""
+    pub plugins: String = ""
+    pub folders: List<String> = []
     /// The moment to go back to and the server as it is, or none to save one.
     pub back: (Moment, Moment)? = none
     /// Where the world's rescue journal is.
@@ -1086,8 +1122,8 @@ impl MomentWork {
             }
         }
         if let (to, was) = self.back {
-            if let why = no_room(parent_dir(self.parts[0].live.copy()) ?? ".", to.bytes) { fail why }
-            return Prepared.Staged(try GoingBack.stage(self.store.copy(), to, was, self.parts, self.rescue))
+            if let why = no_room(parent_dir(self.world.copy()) ?? ".", to.bytes) { fail why }
+            return Prepared.Staged(try GoingBack.stage(self.store.copy(), to, was, self.world, self.plugins, self.folders, self.rescue))
         }
         var c = try Copying.new(self.store.copy())
         if let why = cant_move(self.parts) { fail why }
@@ -1120,13 +1156,11 @@ fn names_of_moments() {
     assert(not moment_name("a".repeat(65)))
 }
 
-fn files_of(dir: String) -> List<Part> {
-    return [
-        Part { name: String("world"), live: join(dir.copy(), "world") },
-        Part { name: String("plugins-data"), live: join(dir.copy(), "plugins-data") },
-        Part { name: String("plugins/shop/plugin.sqlite"), live: under(dir.copy(), "plugins/shop/plugin.sqlite") },
-        Part { name: String("plugins/shop/files"), live: under(dir, "plugins/shop/files") },
-    ]
+fn files_of(dir: String) -> List<Part> { return parts_of(join(dir.copy(), "world"), join(dir, "plugins"), []) }
+
+fn staged(dir: String, to: str, was: str, rescue: String = "") -> GoingBack ! String {
+    let store = join(dir.copy(), STORE)
+    return try GoingBack.stage(store.copy(), find_moment(store, String(to))!, of(was), join(dir.copy(), "world"), join(dir, "plugins"), [String("Kept")], rescue)
 }
 
 const JOURNAL: str = "rescue/journal-1.bin"
@@ -1202,10 +1236,9 @@ fn going_back_can_be_undone_wherever_it_stopped() {
     saved(dir.copy(), "then")
     server_of(dir.copy(), "now")
     put(dir.copy(), "plugins/shop/files/made.txt", "since")
-    let to = find_moment(store.copy(), String("then"))!
     // Each of the three moves aside and the two in, cut off after so many of them.
     for stop in 0..6 {
-        var g = GoingBack.stage(store.copy(), to, of("now"), files_of(dir.copy()), String())!
+        var g = staged(dir.copy(), "then", "now")!
         for s in mut g.swaps { s.had = is_there(s.live.copy()) }
         g.step = Step.Moving
         g.write()!
@@ -1244,7 +1277,7 @@ fn about_to_go_back() -> (String, String, GoingBack) {
     saved(dir.copy(), "then")
     server_of(dir.copy(), "now")
     put(dir.copy(), "plugins/shop/files/made.txt", "since")
-    let g = GoingBack.stage(store.copy(), find_moment(store.copy(), String("then"))!, of("now"), files_of(dir.copy()), join(dir.copy(), "rescue"))!
+    let g = staged(dir.copy(), "then", "now", join(dir.copy(), "rescue"))!
     return (dir, store, g)
 }
 
@@ -1349,7 +1382,7 @@ fn a_start_settles_what_it_finds() {
     assert(has(four.copy(), "world/level.dat") == some(String("then")))
     assert(read(join(join(store.copy(), BEFORE), CARRIED))! == [4, 5])
     // Back to the one before, whose place the next one takes.
-    var again = GoingBack.stage(store.copy(), find_moment(store.copy(), String(BEFORE))!, of("now"), files_of(four.copy()), String())!
+    var again = staged(four.copy(), BEFORE, "now")!
     again.keep_carried([6])!
     again.ask()!
     assert(starts(four.copy()).carried == [4, 5])
@@ -1368,10 +1401,10 @@ fn the_server_from_before_is_never_removed_unkept() {
     let first = starts(dir.copy())
     assert(first.not_kept != none and first.back == none, "a start that can't keep it says so and goes on")
     assert(has(dir.copy(), "world/level.dat") == some(String("then")))
-    if let ok(_) = GoingBack.stage(store.copy(), find_moment(store.copy(), String("then"))!, of("later"), files_of(dir.copy()), String()) { panic("another going back began before it was kept") }
+    if let ok(_) = staged(dir.copy(), "then", "later") { panic("another going back began before it was kept") }
     remove_dir_all(under(store.copy(), "~was/moment.json"))!
     // Now the next going back keeps it first.
-    _ = GoingBack.stage(store.copy(), find_moment(store.copy(), String("then"))!, of("later"), files_of(dir.copy()), String())!
+    _ = staged(dir.copy(), "then", "later")!
     assert(has(join(store, BEFORE), "world/level.dat") == some(String("now")))
     remove_dir_all(dir)!
 }
@@ -1392,17 +1425,100 @@ fn a_part_that_is_there_whole_already_is_not_copied_again() {
 
 @test
 fn what_a_plugin_made_since_is_moved_too() {
+    // By a new process, and by a start.
+    for cold in [false, true] {
+        let (dir, store, going) = about_to_go_back()
+        var g = going
+        if cold { g.ask()! }
+        put(dir.copy(), "plugins/shop/plugin.sqlite-wal", "since")
+        put(dir.copy(), "plugins/late/files/a.txt", "since")
+        put(dir.copy(), "plugins/late/plugin.sqlite", "since")
+        put(dir.copy(), "plugins/Kept/a.txt", "since")
+        if cold {
+            assert(starts(dir.copy()).back != none)
+        } else {
+            g.add_new()!
+            g.swap()!
+            g.done()!
+            g.finish()!
+        }
+        for name in ["plugins/shop/plugin.sqlite-wal", "plugins/late/files/a.txt", "plugins/late/plugin.sqlite", "plugins/Kept/a.txt"] {
+            assert(has(dir.copy(), name) == none, "{name} is beside the moment's, cold {cold}")
+            assert(has(join(store.copy(), BEFORE), name) == some(String("since")), "{name} wasn't kept, cold {cold}")
+        }
+        remove_dir_all(dir)!
+    }
+}
+
+@test
+fn what_the_new_process_made_goes_as_it_is_undone() {
+    let (dir, _, going) = about_to_go_back()
+    var g = going
+    put(dir.copy(), "plugins/Kept/a.txt", "since")
+    g.add_new()!
+    g.swap()!
+    g.done()!
+    // It's in the moment's place where the server had one (`Kept`), and where nobody did.
+    put(dir.copy(), "plugins/Kept/b.txt", "the moment's")
+    put(dir.copy(), "plugins-data/shop.dat", "the moment's")
+    put(dir.copy(), "plugins/shop/plugin.sqlite-wal", "the moment's")
+    var lines = List<Entry>()
+    g.undo(Locale.En, mut lines)!
+    is_as_it_was(dir.copy(), String("after the new process wrote"))
+    assert(has(dir.copy(), "plugins/Kept/a.txt") == some(String("since")))
+    for name in ["plugins/Kept/b.txt", "plugins-data/shop.dat", "plugins/shop/plugin.sqlite-wal"] { assert(has(dir.copy(), name) == none, "{name} was left") }
+    remove_dir_all(dir)!
+}
+
+@test
+fn a_going_back_that_cant_be_noted_moves_nothing() {
+    for asked in [false, true] {
+        let (dir, store, going) = about_to_go_back()
+        var g = going
+        if asked { g.ask()! }
+        // What the steps are written as first can't be: a folder has its name.
+        make_dir_all(join(store, "{PENDING}~"))!
+        if asked {
+            let settled = starts(dir.copy())
+            assert(settled.not_back != none and settled.back == none)
+        } else {
+            if let ok = g.swap() { panic("it was noted") }
+            var lines = List<Entry>()
+            g.undo(Locale.En, mut lines)!
+        }
+        is_as_it_was(dir.copy(), "asked {asked}")
+        remove_dir_all(dir)!
+    }
+    // It was noted, and then no more could be.
     let (dir, store, going) = about_to_go_back()
     var g = going
-    put(dir.copy(), "plugins/shop/plugin.sqlite-wal", "since")
-    var parts = files_of(dir.copy())
-    parts.push(Part { name: String("plugins/shop/plugin.sqlite-wal"), live: under(dir.copy(), "plugins/shop/plugin.sqlite-wal") })
-    g.add_new(parts)!
     g.swap()!
-    assert(has(dir.copy(), "plugins/shop/plugin.sqlite-wal") == none, "the moment's database has a log that isn't its own")
+    make_dir_all(join(store, "{PENDING}~"))!
+    var lines = List<Entry>()
+    g.undo(Locale.En, mut lines)!
+    is_as_it_was(dir.copy(), String("undone without a note"))
+    remove_dir_all(dir)!
+}
+
+@test
+fn a_moment_without_a_world_or_only_now_kept_is_refused() {
+    let (dir, store, going) = about_to_go_back()
+    var g = going
+    g.swap()!
     g.done()!
-    g.finish()!
-    assert(has(join(store, BEFORE), "plugins/shop/plugin.sqlite-wal") == some(String("since")))
+    // `BEFORE` that was read isn't the one that's kept now.
+    saved(dir.copy(), "older")
+    move_to(join(store.copy(), "older"), join(store.copy(), BEFORE))!
+    if let ok(_) = staged(dir.copy(), BEFORE, "later") { panic("it went to a moment that had just been replaced") }
+    assert(has(join(store.copy(), BEFORE), "world/level.dat") == some(String("now")))
+    remove_dir_all(under(store.copy(), "then/world"))!
+    if let ok(_) = staged(dir.copy(), "then", "later") { panic("it went to a moment without a world") }
+    assert(has(dir.copy(), "world/level.dat") == some(String("then")))
+    // None is deleted while someone's at work there.
+    let held = take_store(store.copy())!!
+    if let ok = delete_moment(store.copy(), String(BEFORE)) { panic("a moment was deleted while another was at work") }
+    held.release()!
+    delete_moment(store, String(BEFORE))!
     remove_dir_all(dir)!
 }
 
@@ -1442,7 +1558,7 @@ fn going_back_keeps_the_server_as_it_was() {
     for round in 0..2 {
         server_of(dir.copy(), if round == 0 { "now" } else { "later" })
         put(dir.copy(), "plugins/shop/files/made.txt", "since")
-        var g = GoingBack.stage(store.copy(), find_moment(store.copy(), String("then"))!, of("now"), files_of(dir.copy()), String())!
+        var g = staged(dir.copy(), "then", "now")!
         g.swap()!
         assert(has(dir.copy(), "world/level.dat") == some(String("then")) and has(dir.copy(), "plugins/shop/files/made.txt") == none)
         g.done()!
