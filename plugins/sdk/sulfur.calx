@@ -1,0 +1,345 @@
+/// Sulfur cube archetypes in data packs. An archetype selects the items
+/// whose blocks give a cube these properties when swallowed.
+module sulfur
+
+import calcite.{AbiError, LiveCtx}
+import item_stats.{StatOp}
+import pack_entries.{bad_entry, json_field, json_optional, json_whole, pack_value, resource_key}
+import sounds.{SoundEvent}
+import std.json.{Json}
+
+fn text(value: Json, name: String) -> String ! AbiError {
+    let out = (try json_field(value, name)).as_str() else fail bad_entry()
+    return out
+}
+
+fn id(value: Json, name: String) -> String ! AbiError {
+    return try resource_key(try text(value, name))
+}
+
+fn flag(value: Json, name: String) -> bool ! AbiError {
+    let out = (try json_field(value, name)).as_bool() else fail bad_entry()
+    return out
+}
+
+fn integer(value: Json, name: String) -> i32 ! AbiError {
+    let n = try json_whole(try json_field(value, name))
+    if n < 0 or n > 2147483647 { fail bad_entry() }
+    return i32.wrap(n)
+}
+
+fn number(value: Json, name: String) -> f64 ! AbiError {
+    let n = (try json_field(value, name)).as_f64() else fail bad_entry()
+    if not n.is_finite() { fail bad_entry() }
+    return n
+}
+
+fn power(value: Json, name: String) -> f32 ! AbiError {
+    let n = f32.nearest(try number(value, name))
+    if not n.is_finite() { fail bad_entry() }
+    return n
+}
+
+fn decimal(value: f32) -> Json ! AbiError {
+    if not value.is_finite() { fail bad_entry() }
+    return Json.Float(f64(value))
+}
+
+/// A tag name without the leading # or a list of item IDs.
+pub enum Items {
+    Tag(String)
+    Entries(List<String>)
+}
+
+impl Items {
+    fn json(self) -> Json ! AbiError {
+        match self {
+            Items.Tag(name) => return Json.Str("#{try resource_key(name)}"),
+            Items.Entries(names) => {
+                var entries = List<Json>()
+                for name in names { entries.push(Json.Str(try resource_key(name))) }
+                return Json.Array(entries)
+            },
+        }
+    }
+
+    fn read(value: Json) -> Items ! AbiError {
+        if let Json.Str(name) = value {
+            if name.starts_with("#") { return Items.Tag(try resource_key(name[1..].copy())) }
+            return Items.Entries([try resource_key(name)])
+        }
+        let Json.Array(entries) = value else fail bad_entry()
+        var names = List<String>()
+        for entry in entries {
+            let name = entry.as_str() else fail bad_entry()
+            names.push(try resource_key(name))
+        }
+        return Items.Entries(names)
+    }
+}
+
+pub struct AttributeEntry {
+    pub attribute: String
+    pub id: String
+    pub amount: f64
+    pub operation: StatOp = StatOp.Add
+}
+
+impl AttributeEntry {
+    fn json(self) -> Json ! AbiError {
+        if not self.amount.is_finite() { fail bad_entry() }
+        let operation = match self.operation {
+            StatOp.Add => "add_value",
+            StatOp.MultiplyBase => "add_multiplied_base",
+            StatOp.MultiplyTotal => "add_multiplied_total",
+        }
+        var out = LinkedMap<String, Json>()
+        out.insert("attribute", Json.Str(try resource_key(self.attribute)))
+        out.insert("id", Json.Str(try resource_key(self.id)))
+        out.insert("amount", Json.Float(self.amount))
+        out.insert("operation", Json.Str(String(operation)))
+        return Json.Object(out)
+    }
+
+    fn read(value: Json) -> AttributeEntry ! AbiError {
+        let operation = match try text(value, "operation") {
+            "add_value" => StatOp.Add,
+            "add_multiplied_base" => StatOp.MultiplyBase,
+            "add_multiplied_total" => StatOp.MultiplyTotal,
+            _ => fail bad_entry(),
+        }
+        return AttributeEntry {
+            attribute: try id(value, "attribute"),
+            id: try id(value, "id"),
+            amount: try number(value, "amount"),
+            operation: operation,
+        }
+    }
+}
+
+pub struct ExplosionSettings {
+    pub power: i32
+    pub causes_fire: bool
+    /// Delay in ticks, at least one.
+    pub fuse: i32
+}
+
+impl ExplosionSettings {
+    fn json(self) -> Json ! AbiError {
+        if self.power < 0 or self.fuse < 1 { fail bad_entry() }
+        var out = LinkedMap<String, Json>()
+        out.insert("power", Json.Int(i64(self.power)))
+        out.insert("causes_fire", Json.Bool(self.causes_fire))
+        out.insert("fuse", Json.Int(i64(self.fuse)))
+        return Json.Object(out)
+    }
+
+    fn read(value: Json) -> ExplosionSettings ! AbiError {
+        let fuse = try integer(value, "fuse")
+        if fuse < 1 { fail bad_entry() }
+        return ExplosionSettings { power: try integer(value, "power"), causes_fire: try flag(value, "causes_fire"), fuse: fuse }
+    }
+}
+
+/// The amount sampled each time the cube deals contact damage. Uniform's
+/// upper bound is exclusive. ClampedNormal takes mean, deviation, min and
+/// max. Trapezoid takes min, max and the width of the flat part.
+pub enum DamageAmount {
+    Constant(f32)
+    Uniform(f32, f32)
+    ClampedNormal(f32, f32, f32, f32)
+    Trapezoid(f32, f32, f32)
+}
+
+impl DamageAmount {
+    fn check(self) ! AbiError {
+        match self {
+            DamageAmount.Constant(n) => if not n.is_finite() or n < 0.0f32 { fail bad_entry() },
+            DamageAmount.Uniform(lo, hi) => if lo < 0.0f32 or hi <= lo { fail bad_entry() },
+            DamageAmount.ClampedNormal(_, _, lo, hi) => if lo < 0.0f32 or hi < lo { fail bad_entry() },
+            DamageAmount.Trapezoid(lo, hi, width) => if lo < 0.0f32 or hi < lo or width > hi - lo { fail bad_entry() },
+        }
+    }
+
+    fn json(self) -> Json ! AbiError {
+        try self.check()
+        var out = LinkedMap<String, Json>()
+        match self {
+            DamageAmount.Constant(n) => return try decimal(n),
+            DamageAmount.Uniform(lo, hi) => {
+                out.insert("type", Json.Str("minecraft:uniform"))
+                out.insert("min_inclusive", try decimal(lo))
+                out.insert("max_exclusive", try decimal(hi))
+            },
+            DamageAmount.ClampedNormal(mean, deviation, lo, hi) => {
+                out.insert("type", Json.Str("minecraft:clamped_normal"))
+                out.insert("mean", try decimal(mean))
+                out.insert("deviation", try decimal(deviation))
+                out.insert("min", try decimal(lo))
+                out.insert("max", try decimal(hi))
+            },
+            DamageAmount.Trapezoid(lo, hi, width) => {
+                out.insert("type", Json.Str("minecraft:trapezoid"))
+                out.insert("min", try decimal(lo))
+                out.insert("max", try decimal(hi))
+                out.insert("plateau", try decimal(width))
+            },
+        }
+        return Json.Object(out)
+    }
+
+    fn read(value: Json) -> DamageAmount ! AbiError {
+        let out = if let n = value.as_f64() {
+            DamageAmount.Constant(f32.nearest(n))
+        } else {
+            match try id(value, "type") {
+                "minecraft:constant" => DamageAmount.Constant(try power(value, "value")),
+                "minecraft:uniform" => DamageAmount.Uniform(try power(value, "min_inclusive"), try power(value, "max_exclusive")),
+                "minecraft:clamped_normal" => DamageAmount.ClampedNormal(try power(value, "mean"), try power(value, "deviation"), try power(value, "min"), try power(value, "max")),
+                "minecraft:trapezoid" => DamageAmount.Trapezoid(try power(value, "min"), try power(value, "max"), try power(value, "plateau")),
+                _ => fail bad_entry(),
+            }
+        }
+        try out.check()
+        return out
+    }
+}
+
+pub struct ContactDamage {
+    pub damage_type: String
+    pub amount: DamageAmount
+    pub attribute_to_source: bool = false
+}
+
+impl ContactDamage {
+    fn json(self) -> Json ! AbiError {
+        var out = LinkedMap<String, Json>()
+        out.insert("damage_type", Json.Str(try resource_key(self.damage_type)))
+        out.insert("amount", try self.amount.json())
+        out.insert("attribute_to_source", Json.Bool(self.attribute_to_source))
+        return Json.Object(out)
+    }
+
+    fn read(value: Json) -> ContactDamage ! AbiError {
+        return ContactDamage {
+            damage_type: try id(value, "damage_type"),
+            amount: try DamageAmount.read(try json_field(value, "amount")),
+            attribute_to_source: try flag(value, "attribute_to_source"),
+        }
+    }
+}
+
+pub struct KnockbackModifiers {
+    pub horizontal_power: f32
+    pub vertical_power: f32
+}
+
+impl KnockbackModifiers {
+    fn json(self) -> Json ! AbiError {
+        var out = LinkedMap<String, Json>()
+        out.insert("horizontal_power", try decimal(self.horizontal_power))
+        out.insert("vertical_power", try decimal(self.vertical_power))
+        return Json.Object(out)
+    }
+
+    fn read(value: Json) -> KnockbackModifiers ! AbiError {
+        return KnockbackModifiers { horizontal_power: try power(value, "horizontal_power"), vertical_power: try power(value, "vertical_power") }
+    }
+}
+
+pub struct SoundSettings {
+    pub hit_sound: SoundEvent? = none
+    pub push_sound: SoundEvent? = none
+    pub push_sound_impulse_threshold: f32
+    /// Seconds between push sounds.
+    pub push_sound_cooldown: f32
+}
+
+impl SoundSettings {
+    fn json(self) -> Json ! AbiError {
+        var out = LinkedMap<String, Json>()
+        if let hit = self.hit_sound { out.insert("hit_sound", try hit.json()) }
+        if let push = self.push_sound { out.insert("push_sound", try push.json()) }
+        out.insert("push_sound_impulse_threshold", try decimal(self.push_sound_impulse_threshold))
+        out.insert("push_sound_cooldown", try decimal(self.push_sound_cooldown))
+        return Json.Object(out)
+    }
+
+    fn read(value: Json) -> SoundSettings ! AbiError {
+        var out = SoundSettings {
+            push_sound_impulse_threshold: try power(value, "push_sound_impulse_threshold"),
+            push_sound_cooldown: try power(value, "push_sound_cooldown"),
+        }
+        if let hit = json_optional(value, "hit_sound") { out.hit_sound = some(try SoundEvent.read(hit)) }
+        if let push = json_optional(value, "push_sound") { out.push_sound = some(try SoundEvent.read(push)) }
+        return out
+    }
+}
+
+// Keep the complete effect and its optional condition. The server checks
+// the fields of each kind and the parameters it may use when the pack loads.
+fn check_effect(value: Json) ! AbiError {
+    _ = try id(try json_field(value, "effect"), "type")
+    if let condition = json_optional(value, "requirements") {
+        if let Json.Str(name) = condition { _ = try resource_key(name) } else { _ = try id(condition, "type") }
+    }
+}
+
+pub struct Archetype {
+    pub items: Items
+    pub attribute_modifiers: List<AttributeEntry> = []
+    pub buoyant: bool = false
+    pub explosion: ExplosionSettings? = none
+    pub contact_damage: ContactDamage? = none
+    pub knockback_modifiers: KnockbackModifiers
+    pub sound_settings: SoundSettings
+    pub location_based_effects: List<Json> = []
+}
+
+impl Archetype {
+    /// The contents of data/<namespace>/sulfur_cube_archetype/<path>.json.
+    pub fn json(self) -> Json ! AbiError {
+        var out = LinkedMap<String, Json>()
+        out.insert("items", try self.items.json())
+        var modifiers = List<Json>()
+        for entry in self.attribute_modifiers { modifiers.push(try entry.json()) }
+        out.insert("attribute_modifiers", Json.Array(modifiers))
+        if self.buoyant { out.insert("buoyant", Json.Bool(true)) }
+        if let explosion = self.explosion { out.insert("explosion", try explosion.json()) }
+        if let damage = self.contact_damage { out.insert("contact_damage", try damage.json()) }
+        out.insert("knockback_modifiers", try self.knockback_modifiers.json())
+        out.insert("sound_settings", try self.sound_settings.json())
+        if not self.location_based_effects.is_empty() {
+            for effect in self.location_based_effects { try check_effect(effect) }
+            out.insert("location_based_effects", Json.Array(self.location_based_effects.copy()))
+        }
+        return Json.Object(out)
+    }
+
+    pub fn read(value: Json) -> Archetype ! AbiError {
+        var out = Archetype {
+            items: try Items.read(try json_field(value, "items")),
+            knockback_modifiers: try KnockbackModifiers.read(try json_field(value, "knockback_modifiers")),
+            sound_settings: try SoundSettings.read(try json_field(value, "sound_settings")),
+        }
+        let Json.Array(modifiers) = try json_field(value, "attribute_modifiers") else fail bad_entry()
+        for entry in modifiers { out.attribute_modifiers.push(try AttributeEntry.read(entry)) }
+        if let buoyant = json_optional(value, "buoyant") {
+            let floats = buoyant.as_bool() else fail bad_entry()
+            out.buoyant = floats
+        }
+        if let explosion = json_optional(value, "explosion") { out.explosion = some(try ExplosionSettings.read(explosion)) }
+        if let damage = json_optional(value, "contact_damage") { out.contact_damage = some(try ContactDamage.read(damage)) }
+        if let raw = json_optional(value, "location_based_effects") {
+            let Json.Array(effects) = raw else fail bad_entry()
+            for effect in effects { try check_effect(effect) }
+            out.location_based_effects = effects.copy()
+        }
+        return out
+    }
+
+    /// Read the highest-priority selected pack's source file.
+    pub fn live(ctx: LiveCtx, name: String) -> Archetype ! AbiError {
+        return try Archetype.read(try pack_value(ctx, "sulfur_cube_archetype", name))
+    }
+}

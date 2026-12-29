@@ -19,7 +19,7 @@ import abi
 import calcite.{
     AbiError, AsyncOp, BlockPos, CALL_KIND_COMMAND, Chunk, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL,
     DATA_OWNER_PLAYER, DATA_OWNER_WORLD, Entity, FILE_OP_APPEND, FILE_OP_DELETE, FILE_OP_ENTRIES, FILE_OP_LIST, FILE_OP_READ,
-    FILE_OP_WRITE, Filter, GlobalCtx, LIFETIME_SESSION, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL, MESSAGE_TARGET_PLAYER,
+    FILE_OP_WRITE, Filter, GlobalCtx, LIFETIME_SESSION, LiveCtx as InstanceCtx, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL, MESSAGE_TARGET_PLAYER,
     NetCtx, PACK_SOURCE_BUNDLE, PACK_SOURCE_ENTRIES, PACK_SOURCE_FILE, PACK_SOURCE_FOLDER, PACK_SOURCE_ZIP, Player, RegionCtx, ServerCtx, SOCKET_KIND_TCP, Service, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET,
     STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, VirtualObject,
     TASK_OWNER_CHUNK, TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER, Task, Uuid, Vec3, World, WorldgenCtx,
@@ -91,6 +91,87 @@ impl Particle {
     /// The particle as `particle_show` takes it.
     pub fn bytes(self) -> List<u8> {
         return to_bytes(Tag.Compound(self.options.copy()))
+    }
+}
+
+/// Builds a fake entity, for `virtual_create` with VIRTUAL_KIND_FAKE_ENTITY. For `virtual_update`,
+/// start with `FakeEntity {}` and give it only what's to change.
+pub struct FakeEntity {
+    /// Its fields, named as in the guide on virtual objects.
+    pub fields: LinkedMap<String, Tag> = LinkedMap<String, Tag>()
+}
+
+impl FakeEntity {
+    /// One of the type `kind`, such as `minecraft:villager`.
+    pub fn of(kind: String) -> FakeEntity {
+        var e = FakeEntity {}
+        e.set("type", Tag.String(kind.copy()))
+        return e
+    }
+
+    /// A fake player with `name` above its head, in the default skin.
+    pub fn player(name: String) -> FakeEntity {
+        var e = FakeEntity.of("minecraft:player")
+        e.set("name", Tag.String(name.copy()))
+        return e
+    }
+
+    /// Puts it at a place. A new one needs its `world` too, such as `overworld`.
+    pub fn place(mut self, x: f64, y: f64, z: f64, world: String = "") {
+        self.set("pos", Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
+        if not world.is_empty() { self.set("world", Tag.String(world.copy())) }
+    }
+
+    /// Turns it to face `yaw` and `pitch`, in degrees.
+    pub fn face(mut self, yaw: f32, pitch: f32 = 0.0) {
+        self.set("rotation", Tag.List([Tag.Float(yaw), Tag.Float(pitch)]))
+    }
+
+    /// Has it look at each player within `range` blocks, up to 64, or at no one for 0.
+    pub fn look(mut self, range: i32) {
+        self.set("look_range", Tag.Int(range))
+    }
+
+    /// Gives a fake player a player's skin, `textures` as `player_skin` gives them. Returns
+    /// `bad_layout` if the bytes aren't one NBT compound; creating or updating it returns
+    /// `bad_argument` if the compound isn't a skin.
+    pub fn skin(mut self, textures: List<u8>) ! AbiError {
+        self.set("skin", try stack_tag(textures))
+    }
+
+    /// Gives a fake player the skin of a textures property's `value` and `signature`, an empty one
+    /// for a property without, which clients show the default skin for.
+    pub fn textures(mut self, value: String, signature: String) {
+        var m = LinkedMap<String, Tag>()
+        m.insert("value", Tag.String(value.copy()))
+        if not signature.is_empty() { m.insert("signature", Tag.String(signature.copy())) }
+        self.set("skin", Tag.Compound(m))
+    }
+
+    /// Has it hold or wear a `stack` as `item_make` gives it, in the slot `slot`, such as `mainhand`
+    /// or `chest`. No bytes empty the slot. Returns `bad_layout` if `stack` is no stack.
+    pub fn wear(mut self, slot: String, stack: List<u8>) ! AbiError {
+        let item = if stack.is_empty() { Tag.Compound(LinkedMap<String, Tag>()) } else { try stack_tag(stack) }
+        var worn = LinkedMap<String, Tag>()
+        if let Tag.Compound(m) = self.fields.find("equipment") { worn = m.copy() }
+        worn.insert(slot.copy(), item)
+        self.set("equipment", Tag.Compound(worn))
+    }
+
+    /// Has it do `animation` once, `swing_main_hand`, `swing_off_hand` or `hurt`. Only an update
+    /// may, with no other change than its place and the way it faces.
+    pub fn animate(mut self, animation: String) {
+        self.set("animation", Tag.String(animation.copy()))
+    }
+
+    /// Sets the field `name`.
+    pub fn set(mut self, name: String, value: own Tag) {
+        self.fields.insert(name.copy(), value)
+    }
+
+    /// The spec as `virtual_create` and `virtual_update` take it.
+    pub fn bytes(self) -> List<u8> {
+        return to_bytes(Tag.Compound(self.fields.copy()))
     }
 }
 
@@ -300,6 +381,12 @@ impl Ctx for NetCtx {
     }
 }
 
+impl Ctx for InstanceCtx {
+    fn token_of(self) -> u64 {
+        return self.token
+    }
+}
+
 /// A context in the tick, region, global or server: what stored data, config, tasks, messages,
 /// command replies and async I/O take.
 pub interface TickCtx {
@@ -355,8 +442,8 @@ impl RandomCtx for WorldgenCtx {
     }
 }
 
-/// A context with live players and the tick's wall clock: region, global, server or net, where
-/// permission checks and `server.now()` work.
+/// A context with live players and the tick's wall clock: region, global, server, net or a live
+/// instance's, where permission checks and `server.now()` work.
 pub interface LiveCtx {
     /// The context token the host gave this invocation.
     fn live_token(self) -> u64
@@ -381,6 +468,12 @@ impl LiveCtx for ServerCtx {
 }
 
 impl LiveCtx for NetCtx {
+    fn live_token(self) -> u64 {
+        return self.token
+    }
+}
+
+impl LiveCtx for InstanceCtx {
     fn live_token(self) -> u64 {
         return self.token
     }
@@ -1488,6 +1581,15 @@ pub fn arg_spec(name: str, parser: String, props: LinkedMap<String, Tag>, ask_se
         m.insert(String("suggest"), Tag.String(String("ask_server")))
     }
     return Tag.Compound(m)
+}
+
+/// A bounded pattern for a plugin command, checked by the client and server. The optional
+/// error uses text markup. Read the matched text with `arg_text` or convert it with `arg_parsed`.
+pub fn pattern_arg(name: str, pattern: str, error: Text?, ask_server: bool = false) -> Tag {
+    var props = LinkedMap<String, Tag>()
+    props.insert(String("pattern"), Tag.String(String(pattern)))
+    if let message = error { props.insert(String("error"), Tag.String(message.markup.copy())) }
+    return arg_spec(name, String("pattern"), props, ask_server)
 }
 
 /// The parser and properties an argument of the type named `ty`, as a command's parameter writes

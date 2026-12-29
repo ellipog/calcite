@@ -11,7 +11,7 @@ En plugin registrerer oppføringer når den lastes inn. Nye ID-er legges til sis
 
 ## registry_register
 
-Registrerer en oppføring når pluginen lastes inn. Verdenen lagrer ID-en med navnerom. Med `reconfigure` kan samme plugin deklarere et item på nytt med kompatible endringer i standardverdiene, `swings` eller `breaks_blocks` og beholde handlet.
+Registrerer en oppføring når pluginen lastes inn. Verdenen lagrer ID-en med navnerom. Med `reconfigure` kan samme plugin deklarere et item på nytt med kompatible endringer i standardverdiene, `swings` eller `breaks_blocks` og beholde handlet. For et item med et vanilla-item som grunnlag kan du bruke `reloadable:1b` for å erstatte definisjonen eller `{retired:1b}` for å reservere ID-en for lagrede stabler.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -69,7 +69,7 @@ Returnerer 0 når kallet lykkes.
 
 ## recipe_stream
 
-Koder aktive oppskrifter for moddede klienter. Tar med støttede datapakkeoppskrifter, pluginerklæringer og player_only-oppskrifter. Egne crafting-serialiserere kan oppgi et validert shaped- eller shapeless-eksempel i calcite:example gjennom recipe_register. Ingredienser med komponentkrav og egne matchere uten eksempel utelates. Gir wrong_phase før oppskriftene er klare.
+Koder oppskriftene i den aktive tabellen for moddede klienter. Den tar med oppskrifter fra innlastede datapakker og pluginerklæringer som en støttet vanilla strømkodek kan representere. Egne crafting-serialiserere kan oppgi et validert shaped- eller shapeless-eksempel i `calcite:example`. Oppskrifter kun for spillere tas med. Ingredienser med komponentkrav og egne matchere uten eksempel utelates. Gir `wrong_phase` før oppskriftene er klare.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -88,7 +88,7 @@ Resultat: `bytes`. Antall grupper som VarInt. Hver gruppe har en serializer-ID, 
 
 ## recipe_holders_stream
 
-Koder aktive oppskrifter for moddede klienter. Tar med støttede datapakkeoppskrifter, pluginerklæringer og player_only-oppskrifter. Egne crafting-serialiserere kan oppgi et validert shaped- eller shapeless-eksempel i calcite:example gjennom recipe_register. Ingredienser med komponentkrav og egne matchere uten eksempel utelates. Gir wrong_phase før oppskriftene er klare.
+Koder de aktive oppskriftene som vanillas oppskriftsholdere, inkludert oppskriftstypene som finnes. Egne crafting-serialiserere kan oppgi et validert shaped- eller shapeless-eksempel i `calcite:example`. Oppskrifter kun for spillere tas med. Ingredienser med komponentkrav og egne matchere uten eksempel utelates. Gir `wrong_phase` før oppskriftene er klare.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

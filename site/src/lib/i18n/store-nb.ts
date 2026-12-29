@@ -98,6 +98,7 @@ export const STORE_NB: StoreDict = {
 		capabilities: 'Rettigheter',
 		grant: '(må gis eksplisitt når require-trusted-plugins er på, med mindre pluginen er klarert)',
 		ownerGrant: '(må gis eksplisitt når require-trusted-plugins er på)',
+		alwaysGrant: '(krever alltid uttrykkelig tillatelse fra servereieren)',
 	},
 	capabilities: {
 		events: 'Reagerer på hendelser i spillet',
@@ -128,11 +129,13 @@ export const STORE_NB: StoreDict = {
 		mine_from_origin: 'Fortsetter å mine for en spiller som har gått videre, opptil 16 blokker fra den første om du ikke setter en annen avstand',
 		mining_observer: 'Leser hva spillere miner, og hva anti-xray viser dem i nærheten',
 		visibility_control: 'Gjør anti-xray strengere for en spiller en stund',
+		reserved_loot: 'Reserverer uåpnede kister og tønner etter hvilken loot-tabell de bruker',
 		whole_world: 'Når alle spillere, blokker og entiteter fra alle kall',
 		data_folder: 'Leser og skriver én mappe i plugins, for eksempel den gamle Java-mappen',
 		hold_tick: 'Kan holde serveren igjen i opptil 5 sekunder om gangen',
 		web: 'Legger ut nettsider fra et program på denne maskinen på adressen til serveren',
 		live: 'Leser og endrer verdenen, entitetene og spillerne med en gang, med eget minne',
+		ore_settings: 'Endrer hvordan serveren skjuler malm fra neste oppstart',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

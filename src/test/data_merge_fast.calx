@@ -1,0 +1,98 @@
+/// Focused coverage for single-copy `/data merge` (`CommandStorage.merge` and `merge_compound_changed`).
+module test.data_merge_fast
+
+import std.crypto.{RsaKey}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Rig, answer, load_vanilla_data, one_player, stopped}
+import world.modes.{Difficulty, GameType}
+
+fn check_score(rig: mut Rig, holder: str, want: i32) {
+    let reply = answer(mut rig, "execute if score {holder} res matches {want}")
+    assert(reply.contains("Test passed"), "expected {holder} res == {want}: {reply}")
+}
+
+pub fn main() {
+    var v = load_vanilla_data()
+    v.world.allow = some(AllowList.nothing())
+    let (made, _) = one_player(v, RsaKey.generate(1024), String("data-merge-fast"), String("P0"), true)
+    var rig = made
+    var data = LevelData.new_world(String("dm"), GameType.Creative, Difficulty.Normal, false, DataPacks { enabled: [String("vanilla")], disabled: [] }, VANILLA_FEATURES)
+    data.time = i64(rig.game_time())
+    rig.server.set_level(some(data), String("dm"), String("calcite"))
+    rig.console(String("scoreboard objectives add res dummy"))
+    rig.tick()
+
+    // 1. Storage merge: empty merge on absent storage fails; non-empty creates and advances fast hits.
+    let hits0 = rig.server.data_merge_storage_fast_hits
+    let empty_absent = answer(mut rig, "data merge storage dm:box \{\}")
+    assert(empty_absent.contains("Nothing changed"), "empty merge on absent storage should fail: {empty_absent}")
+
+    let create_reply = answer(mut rig, "data merge storage dm:box \{a:1,nested:\{x:10,y:20\},tag:5\}")
+    assert(create_reply.contains("Modified storage"), "initial merge failed: {create_reply}")
+
+    // No-op flat and nested merges must fail with "Nothing changed".
+    let noop_flat = answer(mut rig, "data merge storage dm:box \{a:1\}")
+    assert(noop_flat.contains("Nothing changed"), "no-op flat merge should fail: {noop_flat}")
+    let noop_nested = answer(mut rig, "data merge storage dm:box \{nested:\{x:10\}\}")
+    assert(noop_nested.contains("Nothing changed"), "no-op nested merge should fail: {noop_nested}")
+    let noop_empty_sub = answer(mut rig, "data merge storage dm:box \{nested:\{\}\}")
+    assert(noop_empty_sub.contains("Nothing changed"), "empty sub-compound merge into existing compound should fail: {noop_empty_sub}")
+
+    // Updating one nested key preserves untouched siblings (`nested.y` and `a`).
+    let upd_nested = answer(mut rig, "data merge storage dm:box \{nested:\{x:42\}\}")
+    assert(upd_nested.contains("Modified storage"), "nested update failed: {upd_nested}")
+    rig.console(String("execute store result score #a res run data get storage dm:box a"))
+    rig.console(String("execute store result score #nx res run data get storage dm:box nested.x"))
+    rig.console(String("execute store result score #ny res run data get storage dm:box nested.y"))
+    check_score(mut rig, "#a", 1)
+    check_score(mut rig, "#nx", 42)
+    check_score(mut rig, "#ny", 20)
+
+    // Replacing a scalar (`tag: 5`) with an empty compound `{}` must count as a change, and
+    // inserting a brand-new empty compound (`fresh: {}`) must also count as a change.
+    let scalar_to_comp = answer(mut rig, "data merge storage dm:box \{tag:\{\}\}")
+    assert(scalar_to_comp.contains("Modified storage"), "scalar->compound merge should succeed: {scalar_to_comp}")
+    let new_empty_comp = answer(mut rig, "data merge storage dm:box \{fresh:\{\}\}")
+    assert(new_empty_comp.contains("Modified storage"), "inserting new empty compound should succeed: {new_empty_comp}")
+
+    // Confirm all 8 storage merge commands entered the in-place fast path.
+    let hits_delta = rig.server.data_merge_storage_fast_hits - hits0
+    assert(hits_delta == 8, "expected 8 storage merge fast-path hits, got {hits_delta}")
+
+    // 2. Entity merge (`merge_tag_changed`): changes NoAI, fails on no-op, rejects player.
+    rig.console(String("summon minecraft:villager 2 -60 2 \{NoAI:0b,Tags:[\"v\"]\}"))
+    rig.tick()
+    let ent_ok = answer(mut rig, "data merge entity @e[tag=v,limit=1] \{NoAI:1b\}")
+    assert(ent_ok.contains("Modified entity data"), "entity merge failed: {ent_ok}")
+    let ent_noop = answer(mut rig, "data merge entity @e[tag=v,limit=1] \{NoAI:1b\}")
+    assert(ent_noop.contains("Nothing changed"), "no-op entity merge should fail: {ent_noop}")
+    let player_err = answer(mut rig, "data merge entity P0 \{OnGround:0b\}")
+    assert(player_err.contains("Unable to modify player data"), "player merge should fail: {player_err}")
+
+    // 3. Block-entity merge (`merge_tag_changed`): updates chest and fails on no-op.
+    rig.console(String("setblock 3 -60 3 minecraft:chest"))
+    rig.tick()
+    let blk_ok = answer(mut rig, "data merge block 3 -60 3 \{Items:[\{Slot:0b,id:\"minecraft:stone\",count:7\}]\}")
+    assert(blk_ok.contains("Modified block data"), "block merge failed: {blk_ok}")
+    let blk_noop = answer(mut rig, "data merge block 3 -60 3 \{Items:[\{Slot:0b,id:\"minecraft:stone\",count:7\}]\}")
+    assert(blk_noop.contains("Nothing changed"), "no-op block merge should fail: {blk_noop}")
+
+    // 4. Shrunk compound key order matches vanilla's `getData().copy().merge(nbt)`.
+    rig.console(String(#"data merge storage h:one {a:1,b:1,c:1,d:1,e:1,f:1,g:1,h:1,i:1,j:1,k:1,l:1,m:1,n:1,o:1,p:1}"#))
+    for k in ["b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o"] {
+        rig.console("data remove storage h:one {k}")
+    }
+    rig.console(String(#"data merge storage h:one {a:2}"#))
+    let shrunk = answer(mut rig, "data get storage h:one")
+    assert(shrunk.contains(#"{p: 1, a: 2}"#), "shrunk compound key order mismatch: {shrunk}")
+
+    // 5. Equal value with different inner key order is replaced when another key changes.
+    rig.console(String(#"data merge storage h:three {L:[{a:1,q:1}]}"#))
+    rig.console(String(#"data merge storage h:three {L:[{q:1,a:1}],n:1}"#))
+    let reordered = answer(mut rig, "data get storage h:three")
+    assert(reordered.contains(#"{L: [{q: 1, a: 1}], n: 1}"#), "reordered list-compound mismatch: {reordered}")
+
+    stopped(mut rig)
+    println("ok")
+}

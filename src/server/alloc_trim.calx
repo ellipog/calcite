@@ -1,12 +1,86 @@
-/// Lazy background allocator trimmer with request coalescing, cooldown, and adaptive backoff
-/// (CAL-2598). Spawns zero threads until the first trim request and never blocks the tick thread.
+/// Releases the pool's own free blocks and runs background allocator trims.
+/// Periodic and packet requests share a cooldown and adaptive backoff (CAL-2598).
 module server.alloc_trim
 
+import std.env.{os}
+import std.memory.{trim}
+import std.pool.{workers}
+import std.process.{processors}
+import std.stacks.{thread_id}
 import std.thread
 import std.thread.{Task}
 import std.time.{Instant}
 
 extern "C" fn cx_alloc_idle()
+
+// A worker can take another worker's turn. All the IDs must be
+// different before the server can be sure each worker ran. Linux's
+// thread number can also be -1 on error, returned as an unsigned number.
+fn all_visited(ids: mut List<u64>) -> bool {
+    ids.sort()
+    var last = 0u64
+    for id in ids {
+        if id == last or id == u64.MAX { return false }
+        last = id
+    }
+    return true
+}
+
+// A short sleep on Windows can cost a full timer interval.
+// Give a small pool one short chance to claim distinct turns first.
+// No worker waits on another. Limit the loop even if the clock stalls.
+fn try_idle_turn(ids: mut List<u64>) -> bool {
+    if ids.len() != 2usize and ids.len() != 4usize { return false }
+    if os() != "windows" or ids.len() > usize(unsafe { processors() }) { return false }
+    parallel for id in mut ids {
+        let start = unsafe { Instant.now() }
+        unsafe { cx_alloc_idle() }
+        id = thread_id()
+        for _ in 0usize..4096usize {
+            if unsafe { Instant.now() }.nanos_since(start) >= 24000u64 { break }
+        }
+    }
+    return all_visited(mut ids)
+}
+
+/// Give each thread of the main pool a chance to release its free blocks.
+/// Only the thread that holds them can do this (CAL-3149).
+pub fn idle_pool() {
+    let count = unsafe { workers() }.max(1usize)
+    if count > 1 {
+        var ids: List<u64> = [0u64; count]
+        if not try_idle_turn(mut ids) {
+            parallel for id in mut ids {
+                unsafe { cx_alloc_idle() }
+                id = thread_id()
+                // Yield long enough for the others to claim their turns.
+                unsafe { thread.sleep(100000) }
+            }
+            if not all_visited(mut ids) {
+                // A busy system may take longer to wake the others. Use the
+                // original two turns per worker, with no barrier between them.
+                parallel for _ in 0usize..(count * 2usize) {
+                    unsafe { cx_alloc_idle() }
+                    unsafe { thread.sleep(1000000) }
+                }
+            }
+        }
+    }
+    // The caller counts as a worker, and may hold the list's storage.
+    unsafe { cx_alloc_idle() }
+}
+
+@test
+fn each_worker_released_its_own_cache() {
+    var all: List<u64> = [5, 4, 8, 7]
+    var twice: List<u64> = [8, 5, 4, 5]
+    var absent: List<u64> = [2, 1, 0, 4]
+    var failed: List<u64> = [2, 1, u64.MAX, 4]
+    assert(all_visited(mut all))
+    assert(not all_visited(mut twice))
+    assert(not all_visited(mut absent))
+    assert(not all_visited(mut failed))
+}
 
 /// Minimum interval between periodic background allocator trims (30 seconds).
 pub const PERIODIC_COOLDOWN_NS: u64 = 30_000_000_000u64
@@ -45,8 +119,14 @@ fn effective_cooldown_ns(backoff_ns: u64, reason_packets: bool) -> u64 {
     return if backoff_ns > base { backoff_ns } else { base }
 }
 
+enum TrimWork {
+    Idle
+    Sweep
+    Stop
+}
+
 struct TrimWorker {
-    rx: Receiver<bool>
+    rx: Receiver<TrimWork>
     done: Sender<u64>
 }
 
@@ -56,29 +136,32 @@ impl Task for TrimWorker {
         var rx = self.rx
         var done = self.done
         while let req = rx.wait() {
-            var keep = req
-            while let more = rx.next() {
-                if not more {
-                    keep = false
-                }
-            }
-            if not keep {
-                break
-            }
             let began = unsafe { Instant.now() }
-            unsafe { cx_alloc_idle() }
+            match req {
+                TrimWork.Stop => break,
+                TrimWork.Idle => {
+                    // Only stop can follow an outstanding request.
+                    if let TrimWork.Stop = rx.next() { break }
+                    unsafe { cx_alloc_idle() }
+                },
+                // The pool and tick threads already gave up their own free blocks.
+                // Finish an accepted sweep even when shutdown immediately follows it.
+                TrimWork.Sweep => trim(),
+            }
             let elapsed = unsafe { Instant.now() }.nanos_since(began)
             done.send(elapsed)
         }
     }
 }
 
-/// Lazy-spawned background `cx_alloc_idle()` runner with cooldown and adaptive backoff.
+/// At most one trim, including the full sweep after a quiet spell.
+@handle
 pub struct BgTrim {
-    tx: Sender<bool>? = none
+    tx: Sender<TrimWork>? = none
     thread: Thread? = none
     done_rx: Receiver<u64>? = none
     in_flight: bool = false
+    sweeping: bool = false
     has_requested: bool = false
     last_request_ns: u64 = 0u64
     backoff_ns: u64 = 0u64
@@ -86,13 +169,20 @@ pub struct BgTrim {
 }
 
 impl BgTrim {
-    /// Creates an idle trimmer that spawns no background thread until `request` dispatches work.
+    fn drop(mut self) { self.stop() }
+
+    /// The first request that dispatches work starts the thread.
     pub fn new() -> BgTrim {
         return BgTrim()
     }
 
     fn record_trim_duration(mut self, duration_ns: u64) {
         self.in_flight = false
+        // The adaptive cooldown is only for the periodic and packet-driven work.
+        if self.sweeping {
+            self.sweeping = false
+            return
+        }
         self.last_duration_ns = duration_ns
         self.backoff_ns = next_backoff_after_trim(self.backoff_ns, duration_ns)
     }
@@ -123,8 +213,30 @@ impl BgTrim {
         if self.has_requested and (now_ns < self.last_request_ns or now_ns - self.last_request_ns < cooldown) {
             return false
         }
+        self.dispatch(TrimWork.Idle)
+        self.has_requested = true
+        self.last_request_ns = now_ns
+        return true
+    }
+
+    /// Whether the last quiet spell's sweep is still running.
+    pub fn sweep_busy(mut self) -> bool {
+        if self.sweeping { self.poll_done() }
+        return self.sweeping
+    }
+
+    /// Called only after the server has gone quiet. Never queue behind a trim.
+    pub fn request_sweep(mut self) -> bool {
+        self.poll_done()
+        if self.in_flight { return false }
+        self.sweeping = true
+        self.dispatch(TrimWork.Sweep)
+        return true
+    }
+
+    fn dispatch(mut self, work: TrimWork) {
         if self.tx == none {
-            let inbox = Receiver<bool>()
+            let inbox = Receiver<TrimWork>()
             let done = Receiver<u64>()
             let done_tx = done.sender()
             self.tx = some(inbox.sender())
@@ -133,26 +245,24 @@ impl BgTrim {
         }
         if let tx = self.tx.take() {
             var s = tx
-            s.send(true)
+            s.send(work)
             self.tx = some(s)
         }
         self.in_flight = true
-        self.has_requested = true
-        self.last_request_ns = now_ns
-        return true
     }
 
     /// Signals the background worker to exit and joins it if it was started.
     pub fn stop(mut self) {
         if let tx = self.tx.take() {
             var s = tx
-            s.send(false)
+            s.send(TrimWork.Stop)
         }
         if let worker = self.thread.take() {
             worker.join()
         }
         self.done_rx = none
         self.in_flight = false
+        self.sweeping = false
     }
 }
 
@@ -232,14 +342,14 @@ fn request_coalesce_and_clean_join() {
 @test
 fn requests_wait_for_the_trim_under_way() {
     // The test is the worker, so a trim is done when it says so (CAL-3226).
-    var inbox = Receiver<bool>()
+    var inbox = Receiver<TrimWork>()
     let done = Receiver<u64>()
     var worker = done.sender()
     var trimmer = BgTrim.new()
     trimmer.tx = some(inbox.sender())
     trimmer.done_rx = some(done)
     assert(trimmer.request(0u64, true))
-    assert(inbox.next() == some(true))
+    assert(inbox.next() == some(TrimWork.Idle))
     // More requests coalesce instead of queueing duplicate trims, the cooldown over or not.
     assert(not trimmer.request(1u64, true))
     assert(not trimmer.request(PERIODIC_COOLDOWN_NS * 2u64, false))
@@ -247,7 +357,49 @@ fn requests_wait_for_the_trim_under_way() {
     // Once it's done, the next one is sent.
     worker.send(FAST_TRIM_NS - 1u64)
     assert(trimmer.request(PERIODIC_COOLDOWN_NS * 2u64, false))
-    assert(inbox.next() == some(true))
+    assert(inbox.next() == some(TrimWork.Idle))
     trimmer.stop()
     assert(not trimmer.in_flight)
+}
+
+@test
+fn quiet_sweep_does_not_queue_or_change_packet_backoff() {
+    var inbox = Receiver<TrimWork>()
+    let done = Receiver<u64>()
+    var worker = done.sender()
+    var trimmer = BgTrim.new()
+    trimmer.tx = some(inbox.sender())
+    trimmer.done_rx = some(done)
+    assert(trimmer.request(0, true))
+    assert(inbox.next() == some(TrimWork.Idle))
+    assert(not trimmer.request_sweep())
+    worker.send(SLOW_TRIM_NS)
+    assert(trimmer.request_sweep() and trimmer.sweep_busy())
+    assert(inbox.next() == some(TrimWork.Sweep))
+    assert(not trimmer.request_sweep())
+    assert(not trimmer.request(BACKOFF_MAX_NS, true))
+    assert(inbox.next() == none)
+    worker.send(1)
+    assert(not trimmer.sweep_busy())
+    assert(trimmer.backoff_ns == BACKOFF_BASE_NS)
+    assert(not trimmer.request(BACKOFF_BASE_NS - 1, true))
+    assert(trimmer.request(BACKOFF_BASE_NS, true))
+    assert(inbox.next() == some(TrimWork.Idle))
+    trimmer.stop()
+    assert(inbox.next() == some(TrimWork.Stop))
+}
+
+@test
+fn quiet_sweep_finishes_before_stop_and_drop() {
+    for stop in [true, false] {
+        var completed = {
+            var trimmer = BgTrim.new()
+            assert(trimmer.request_sweep())
+            let held = if let done = trimmer.done_rx { done.share() } else { panic("no completion channel") }
+            if stop { trimmer.stop() }
+            held
+        }
+        assert(completed.next() != none)
+        assert(completed.next() == none)
+    }
 }

@@ -1,0 +1,224 @@
+/// Times the server's ticks with fake players shown to a crowd: as all of them stand still, as the
+/// crowd walks, and as a plugin moves every fake player each tick. Run it from the repository's
+/// root, on the data read from the server jar at oracle/jars/.
+///
+/// calx --release src/rig/fake_players_bench.calx --viewers 1,25,50,100 --fakes 100
+module rig.fake_players_bench
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ServerboundClientTickEnd, ServerboundMovePlayerPos}
+import protocol.state.{State}
+import server.i18n.{Locale}
+import std.cli.{cli}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe, exit}
+import std.time.{Instant}
+import test.support.hostile.{Rig, chunks_received, load_vanilla_data, open_server, packet, stopped}
+import test.support.plugin_fixture.{build_plugin}
+
+const CROWD: str = #"
+import calcite.{AbiError, GlobalCtx, RegionCtx, VIRTUAL_KIND_FAKE_ENTITY, VirtualObject}
+import calcite.attrs.{command, on, plugin, task}
+import calcite.kit.{Event, TaskOn, Text, to_bytes}
+import std.nbt.{Tag}
+
+const MANY: i32 = MANY_HERE
+const LOOK: i32 = LOOK_HERE
+const SKIN: str = "ewogInRpbWVzdGFtcCI6IDAsCiAicHJvZmlsZU5hbWUiOiAiV2Fsa2VyIiwKICJzaWduYXR1cmVSZXF1aXJlZCI6IHRydWUsCiAidGV4dHVyZXMiOiB7CiAgIlNLSU4iOiB7CiAgICJ1cmwiOiAiaHR0cDovL3RleHR1cmVzLm1pbmVjcmFmdC5uZXQvdGV4dHVyZS9hYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhIgogIH0KIH0KfQ=="
+const SIGNATURE: str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+// The handle of the first object a server makes.
+const FIRST: u64 = 792633538712174593
+
+@plugin(id: "crowd")
+pub struct Crowd {
+    seen: Seen
+    march: March
+    step: Step
+}
+
+fn place(i: i32, t: i64) -> Tag {
+    let along = f64.nearest(t % 40) * 0.1
+    return Tag.List([Tag.Double(f64(i % 20) - 10.0 + along), Tag.Double(-60.0), Tag.Double(f64(i / 20) - 10.0)])
+}
+
+@on("player_join")
+pub fn seen(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    if try ctx.player_name(player) == "B0" {
+        for i in 0..MANY {
+            var skin = LinkedMap<String, Tag>()
+            skin.insert(String("value"), Tag.String(String(SKIN)))
+            skin.insert(String("signature"), Tag.String(String(SIGNATURE)))
+            var m = LinkedMap<String, Tag>()
+            m.insert(String("world"), Tag.String(String("overworld")))
+            m.insert(String("type"), Tag.String(String("player")))
+            m.insert(String("pos"), place(i, 0))
+            m.insert(String("name"), Tag.String("Walker {i}"))
+            m.insert(String("skin"), Tag.Compound(skin))
+            if LOOK > 0 { m.insert(String("look_range"), Tag.Int(LOOK)) }
+            let o = try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, to_bytes(Tag.Compound(m)))
+            assert(o.raw == FIRST + u64.wrap(i))
+        }
+    }
+    for i in 0..MANY { try ctx.virtual_show(VirtualObject { raw: FIRST + u64.wrap(i) }, player) }
+}
+
+@command("march")
+pub fn march(ctx: RegionCtx) -> Text {
+    return match Step.after(ctx, TaskOn.Global, 1, 1, []) { ok(_) => Text.plain("marching"), err(e) => Text.plain("error {e.code}") }
+}
+
+@task
+pub fn step(ctx: GlobalCtx, _captures: List<u8>) ! AbiError {
+    let t = try ctx.server_tick()
+    for i in 0..MANY {
+        var m = LinkedMap<String, Tag>()
+        m.insert(String("pos"), place(i, t))
+        try ctx.virtual_update(VirtualObject { raw: FIRST + u64.wrap(i) }, to_bytes(Tag.Compound(m)))
+    }
+}
+"#
+
+struct Times {
+    ns: List<u64> = []
+}
+
+impl Times {
+    // The time that `percent` of the ticks took no longer than.
+    fn ms(self, percent: usize) -> f64 {
+        var sorted = self.ns.copy()
+        sorted.sort()
+        return f64.nearest(sorted[(sorted.len() - 1) * percent / 100]) / 1000000.0
+    }
+}
+
+// Acknowledges the chunk batches each client was sent, as a client must to be sent more.
+fn acknowledge(rig: mut Rig) {
+    let net = rig.net
+    for c in mut rig.clients {
+        let batches = c.heard.count(|name| name == "chunk_batch_finished")
+        c.heard.clear()
+        for _ in 0..batches { c.send(net, chunks_received()) }
+    }
+    rig.settle()
+}
+
+// Times the server's tick `ticks` times over, each client sending a step before it where they walk.
+fn timed(rig: mut Rig, ticks: i32, walking: bool) -> Times {
+    var out = Times()
+    let net = rig.net
+    for t in 0..ticks {
+        if walking {
+            for i in 0..rig.clients.len() {
+                let (x, z) = place(i)
+                let along = f64(if t % 40 < 20 { t % 40 } else { 40 - t % 40 }) * 0.2
+                rig.clients[i].send(net, packet(ServerboundClientTickEnd {}, State.Play))
+                rig.clients[i].send(net, packet(ServerboundMovePlayerPos { x: x + along, y: -60.0, z: z, flags: 1u8 }, State.Play))
+            }
+            rig.settle()
+        }
+        rig.now += 50000000
+        let from = unsafe { Instant.now() }
+        rig.server.tick(rig.now)
+        out.ns.push(unsafe { Instant.now() }.nanos_since(from))
+        rig.settle()
+    }
+    var lost = List<String>()
+    for e in rig.server.take_logs() {
+        if e.message.contains("lost connection") or e.message.contains("moved") { lost.push(e.message.copy()) }
+    }
+    assert(lost.is_empty() and rig.clients.all(|c| not c.closed), "a client was lost: {lost.join("; ")}")
+    return out
+}
+
+// Where the viewer `i` stands, two blocks from the next, as more than 24 in one place crush each other.
+fn place(i: usize) -> (f64, f64) {
+    return (f64.nearest(i % 16) * 2.0 - 15.5, f64.nearest(i / 16) * 2.0 - 15.5)
+}
+
+fn run(dir: String, viewers: usize, fakes: usize, ticks: i32) {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String("crowd")] }
+    settings.budgets.tick_ms = 5000
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    var vanilla = load_vanilla_data()
+    vanilla.world.settings.command_spam_threshold_seconds = 0
+    vanilla.world.settings.max_players = 1000
+    host.bind_registries(vanilla.registries.copy())
+    let net = Net.new()!
+    var server = open_server(vanilla, net, RsaKey.generate(1024), join(dir, "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.console("gamerule spawn_mobs false")
+    for i in 0..viewers {
+        assert(rig.join("B{i}") == i and not rig.clients[i].closed, "B{i} was refused")
+        let (x, z) = place(i)
+        rig.console("tp B{i} {x} -60 {z}")
+        rig.tick()
+        rig.accept_pending(i)
+    }
+    for c in mut rig.clients { c.listening = true }
+    for _ in 0..40 {
+        rig.tick()
+        acknowledge(mut rig)
+    }
+    for c in mut rig.clients { c.listening = false }
+    let still = timed(mut rig, ticks, false)
+    let walked = timed(mut rig, ticks, true)
+    rig.send(0, packet(ServerboundChatCommand { command: String("crowd:march") }, State.Play))
+    rig.tick_n(5)
+    let marched = timed(mut rig, ticks, false)
+    // That everyone was sent each fake player's step.
+    for c in mut rig.clients { c.listening = true }
+    rig.tick()
+    for c in rig.clients {
+        let steps = c.heard.count(|name| name.starts_with("move_entity") or name == "teleport_entity" or name == "entity_position_sync")
+        assert(steps >= fakes, "{c.name} saw {steps} steps of {fakes}")
+    }
+    println("{viewers},{fakes},{still.ms(50)},{walked.ms(50)},{walked.ms(95)},{marched.ms(50)},{marched.ms(95)}")
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+@cli(name: "fake-players")
+struct Args {
+    /// How many players watch, each count a run of its own.
+    viewers: String = "1,25,50,100"
+    /// Fake players shown to each of them.
+    fakes: i32 = 100
+    /// How many blocks off each looks at a player from, 0 for never.
+    look: i32 = 0
+    /// Ticks timed of each kind.
+    ticks: i32 = 100
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_FAKES_BENCH_DIR") {
+        let spec = variable("CALCITE_FAKES_BENCH_CASE")!.split(",")
+        run(dir, usize.parse(spec[0])!, usize.parse(spec[1])!, i32.parse(spec[2])!)
+        return
+    }
+    let args = Args.parse()
+    let dir = temp_dir()!
+    assert(build_plugin(dir.copy(), "crowd", CROWD.replace("MANY_HERE", "{args.fakes}").replace("LOOK_HERE", "{args.look}"), "\"commands\", \"events\", \"virtual\", \"scheduler\""), "building the plugin needs calx")
+    println("viewers,fake players,standing median ms,viewers walking median ms,p95 ms,fake players walking median ms,p95 ms")
+    for n in args.viewers.split(",") {
+        let child = Command.new(current_exe()).env("CALCITE_FAKES_BENCH_DIR", dir.copy()).env("CALCITE_FAKES_BENCH_CASE", "{n},{args.fakes},{args.ticks}").output()!
+        if not child.status.success() {
+            println("{n} viewers: {child.text()}{child.error_text()}")
+            exit(1)
+        }
+        print(child.text())
+        remove_dir_all(join(dir.copy(), "world"))!
+    }
+    remove_dir_all(dir)!
+}

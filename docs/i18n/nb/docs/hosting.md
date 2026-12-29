@@ -477,6 +477,7 @@ Noen panics stopper bare den ene tingen de skjedde i, og serveren fortsetter. De
 | Tolking av en kommando | Avsenderen får «An unexpected error occurred while trying to execute that command» |
 | Lysberegning for chunker | Lysberegningen for dimensjonen starter på nytt og lyser opp alle innlastede chunker på nytt. Fram til da beholder chunkene lyset de hadde. Chunker som lagres i mellomtiden, lagres uten lys og får lys igjen neste gang de lastes inn. |
 | Spørre plugins om et treff eller en helbredelse under en plugins [live-kall](plugins/live-instance.md) | Treffet eller helbredelsen fortsetter som om ingen plugin var spurt |
+| Å styre spilleren til en KI-agent | Spilleren forlater spillet, og agenten får beskjed. Etter 20 ganger kan ikke agenters spillere bli med før serveren starter på nytt |
 
 Hver av dem skriver en rapport til `crash-reports/contained-<time>-<where>.txt`, eller til `debug/` for en chunk, og logger hvor den ligger. Mer enn 20 av dem på ett minutt på samme sted regnes som et krasj, eller mer enn 3 i lysberegningen. En panic noe annet sted er et krasj.
 
@@ -610,7 +611,7 @@ Før du slår det på:
 
 - **Verdenen står stille.** Ingenting vokser eller beveger seg, akkurat som når serveren står på pause.
 - **Plugins stopper også.** De lastes ut når serveren går i dvale, og lastes inn igjen når den våkner. I mellomtiden gjør de ingenting, og serveren ser ikke etter oppdateringer. Hvis en plugin endrer det serverlisten viser, vises det siste svaret den ga mens ingen var pålogget.
-- **RCON, query og administrasjonsserveren må være av**, for ingenting ville svart dem. Er en av dem på, holder serveren seg våken og sier fra i loggen.
+- **RCON, query, administrasjonsserveren og `agent-tools` må være av**, for ingenting ville svart dem. Er en av dem på, holder serveren seg våken og sier fra i loggen.
 - **Ingen plugin kan ha [nettsider](plugins/web-pages.md)**, for ingenting ville svart for dem. Så lenge en plugin har det, holder serveren seg våken og sier fra i loggen. `plugin-web=false` slår dem av.
 - **Supervisoren må holde tilkoblingene**: Linux eller macOS, med `crash-guard` og `crash-keep-players` på og `record-inputs` av. Ellers holder serveren seg våken og sier fra i loggen.
 - En kommando som skrives mens serveren lagrer for å gå i dvale, går tapt. Det gjør ikke `stop`.

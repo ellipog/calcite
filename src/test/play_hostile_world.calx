@@ -2,9 +2,19 @@
 /// `play_hostile.calx` so the unit suite and stack-depth check run them in parallel.
 module test.play_hostile_world
 
+import auth.profile.{GameProfile}
+import nbt.snbt.{parse as snbt}
+import protocol.ids.{DATA_VERSION}
+import protocol.play.{ServerboundClientTickEnd, ServerboundUseItemOn}
+import protocol.state.{State}
 import protocol.wire.{Writer}
+import resources.identifier.{Identifier}
+import server.log.{Entry}
 import std.crypto.{RsaKey}
-import test.support.hostile.{Rig, Vanilla, answer, answer_fast, check_before, entity_tagged, load_vanilla_data, named, one_player, put_text, stopped, use_item, use_on, vehicle_move}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import storage.world.{WorldFolder}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, answer_fast, check_before, entity_tagged, load_vanilla_data, named, one_player, packet, put_text, stopped, use_item, use_on, vehicle_move}
 import world.pos.{BlockPos}
 
 pub fn main() {
@@ -22,10 +32,36 @@ pub fn main() {
     honey_anvil_slide_before_hurt(v, rsa)
     falling_hurt_gateway_at_landing(v, rsa)
     root_vehicle_steering(v, rsa)
+    silent_bucket_fill(v, rsa)
     book_sign_between_ticks(v, rsa)
+    jukebox_keeps_song(v, rsa)
     stick_rod_components(v, rsa)
     piston_block_event_order(v, rsa)
+    silent_effects(v, rsa)
+    silent_cushion_place(v, rsa)
     println("ok")
+}
+
+// A jukebox loading data with its song's ticks finished or missing keeps the song and ticks it had,
+// as `JukeboxSongPlayer.setSongWithoutPlaying` leaves them: it changes nothing when they have
+// finished.
+fn jukebox_keeps_song(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("jukebox-keeps-song"), String("Listener"))
+    var rig = made
+    rig.console(String("tp Listener 0.5 -60 0.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick()
+    _ = answer_fast(mut rig, #"setblock 1 -60 1 minecraft:jukebox[has_record=true]{RecordItem:{id:"minecraft:music_disc_cat",count:1},ticks_since_song_started:100L}"#)
+    let before = answer_fast(mut rig, String("data get block 1 -60 1 ticks_since_song_started"))
+    assert(before.contains("100"), "the jukebox did not start with 100 ticks: {before}")
+    _ = answer_fast(mut rig, #"data merge block 1 -60 1 {ticks_since_song_started:99999999L}"#)
+    let after = answer_fast(mut rig, String("data get block 1 -60 1 ticks_since_song_started"))
+    assert(after.contains("100"), "finished ticks from the load cleared the song's ticks: {after}")
+    _ = answer_fast(mut rig, String("data remove block 1 -60 1 ticks_since_song_started"))
+    let removed = answer_fast(mut rig, String("data get block 1 -60 1 ticks_since_song_started"))
+    assert(removed.contains("100"), "a load without ticks cleared the song's ticks: {removed}")
+    stopped(mut rig)
+    println("ok jukebox keeps song")
 }
 
 // An enderman's carried block kept as `BlockState.CODEC` writes it back, whichever form it was
@@ -441,6 +477,52 @@ fn root_vehicle_steering(v: Vanilla, rsa: RsaKey) {
     println("ok root vehicle steering")
 }
 
+// A silent player filling a bucket from a source block, `BucketItem.use` -> `Entity.playSound`,
+// fills it without playing the fill sound; a loud player plays it.
+fn silent_bucket_fill(v: Vanilla, rsa: RsaKey) {
+    let folder = String("silent-bucket-fill")
+    let (made, watcher) = one_player(v, rsa, folder.copy(), String("Watcher"), true)
+    var rig = made
+    var lines = List<Entry>()
+    let world = WorldFolder.open(String(WORLDS), folder.copy(), mut lines)!
+    let files = PlayerFiles.open(world)
+    for (name, silence) in [("Loud", 0), ("Quiet", 1)] {
+        let data = snbt("\{DataVersion:{DATA_VERSION},Silent:{silence}b,Dimension:\"minecraft:overworld\",Pos:[2.5d,-60.0d,0.5d]\}")!
+        assert(files.save_checked(GameProfile.offline(String(name)).id, String(name), data, mut lines), "player save")
+    }
+    rig.server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(files))
+    let loud = rig.join(String("Loud"))
+    let quiet = rig.join(String("Quiet"))
+    let sounds = v.registries.value.find_builtin(String("sound_event"))!
+    let fill_id = v.registries.value.builtin[sounds].id_named(String("item.bucket.fill"))!
+    rig.console_fast(String("gamerule spawn_mobs false"))
+    rig.console_fast(String("gamemode survival Watcher"))
+    rig.console_fast(String("tp Watcher 4.5 -60 0.5 0 0"))
+    rig.accept_pending(watcher)
+    rig.tick()
+    for (client, name, silent) in [(loud, "Loud", false), (quiet, "Quiet", true)] {
+        _ = answer_fast(mut rig, String("fill -2 -60 1 2 -60 5 minecraft:air"))
+        _ = answer_fast(mut rig, String("setblock 0 -60 2 minecraft:water"))
+        rig.console_fast("gamemode survival {name}")
+        rig.console_fast("tp {name} 0.5 -60 0.5 0 40")
+        rig.accept_pending(client)
+        rig.tick()
+        rig.console_fast("item replace entity {name} weapon.mainhand with minecraft:bucket 1")
+        rig.tick()
+        rig.clients[watcher].sound_ids = List<i32>()
+        rig.clients[watcher].listening = true
+        rig.send(client, use_item(1, 0.0f32, 40.0f32))
+        rig.send(client, packet(ServerboundClientTickEnd {}, State.Play))
+        rig.tick()
+        rig.clients[watcher].listening = false
+        let held = answer_fast(mut rig, "data get entity {name} SelectedItem.id")
+        assert(held.contains("minecraft:water_bucket"), "bucket wasn't filled, silent={silent}: {held}")
+        assert(rig.clients[watcher].sound_ids.contains(fill_id) == not silent, "bucket fill sound wrong, silent={silent}: {rig.clients[watcher].sound_ids}")
+    }
+    stopped(mut rig)
+    println("ok silent bucket fill")
+}
+
 // `handleEditBook` and `handleSignUpdate` execute between ticks as server tasks, ahead of a chat
 // command sent after them in the same burst (CAL-1421).
 fn book_sign_between_ticks(v: Vanilla, rsa: RsaKey) {
@@ -566,4 +648,89 @@ fn piston_block_event_order(v: Vanilla, rsa: RsaKey) {
     assert(e1 < add and add < e2, "expected piston 1 block_event ({e1}) < torch add_entity ({add}) < piston 2 block_event ({e2}): {heard.join(" ")}")
     stopped(mut rig)
     println("ok piston block event order")
+}
+
+// A silent player eating chorus fruit teleports and shows level event 2017 without its teleport
+// sound, `TeleportRandomlyConsumeEffect.apply`; a falling silent brushable block breaks with 2014
+// rather than 2001, `LevelEvent.playParticlesAndSoundDestroyBlock`.
+fn silent_effects(v: Vanilla, rsa: RsaKey) {
+    let folder = String("silent-effects")
+    let (made, _watcher) = one_player(v, rsa, folder.copy(), String("Watcher"), true)
+    var rig = made
+    var lines = List<Entry>()
+    let world = WorldFolder.open(String(WORLDS), folder.copy(), mut lines)!
+    let files = PlayerFiles.open(world)
+    for (name, silence) in [("Loud", 0), ("Quiet", 1)] {
+        let data = snbt("\{DataVersion:{DATA_VERSION},Silent:{silence}b,Dimension:\"minecraft:overworld\",Pos:[0.5d,-60.0d,0.5d]\}")!
+        assert(files.save_checked(GameProfile.offline(String(name)).id, String(name), data, mut lines), "player save")
+    }
+    rig.server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(files))
+    let loud = rig.join(String("Loud"))
+    let quiet = rig.join(String("Quiet"))
+    let sounds = v.registries.value.find_builtin(String("sound_event"))!
+    let chorus_id = v.registries.value.builtin[sounds].id_named(String("item.chorus_fruit.teleport"))!
+    for (client, name, silent) in [(loud, "Loud", false), (quiet, "Quiet", true)] {
+        rig.console_fast("gamemode survival {name}")
+        rig.console_fast("tp {name} 0.5 -60 0.5 0 0")
+        rig.accept_pending(client)
+        rig.tick()
+        rig.console_fast("item replace entity {name} weapon.mainhand with minecraft:chorus_fruit 4")
+        rig.tick()
+        rig.clients[client].sound_ids = List<i32>()
+        rig.clients[client].level_event_ids = List<i32>()
+        rig.clients[client].listening = true
+        rig.send(client, use_item(1, 0.0f32, 0.0f32))
+        rig.send(client, packet(ServerboundClientTickEnd {}, State.Play))
+        rig.tick_n(40)
+        rig.clients[client].listening = false
+        assert(rig.clients[client].level_event_ids.contains(2017), "player chorus fruit didn't teleport, silent={silent}")
+        assert(rig.clients[client].sound_ids.contains(chorus_id) == not silent, "player chorus fruit teleport sound wrong, silent={silent}")
+        rig.console_fast(String("setblock 4 -60 4 minecraft:stone"))
+        if silent {
+            rig.console_fast(String("summon minecraft:falling_block 4.5 -58.5 4.5 \{BlockState:\"minecraft:suspicious_sand\",Time:1,CancelDrop:1b,Silent:1b\}"))
+        } else {
+            rig.console_fast(String("summon minecraft:falling_block 4.5 -58.5 4.5 \{BlockState:\"minecraft:suspicious_sand\",Time:1,CancelDrop:1b\}"))
+        }
+        rig.clients[client].level_event_ids = List<i32>()
+        rig.clients[client].listening = true
+        rig.tick_n(12)
+        rig.clients[client].listening = false
+        let want = if silent { 2014 } else { 2001 }
+        assert(rig.clients[client].level_event_ids.contains(want), "falling brushable block didn't show level event {want}, silent={silent}")
+    }
+    stopped(mut rig)
+    println("ok silent effects")
+}
+
+// A silent cushion, `CushionItem.useOn`, places without its place sound; a loud one plays it.
+fn silent_cushion_place(v: Vanilla, rsa: RsaKey) {
+    let (made, c) = one_player(v, rsa, String("silent-cushion"), String("Placer"))
+    var rig = made
+    rig.console_fast(String("gamerule spawn_mobs false"))
+    rig.console_fast(String("gamemode survival Placer"))
+    rig.console_fast(String("tp Placer 0.5 -60 0.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick()
+    rig.console_fast(String("setblock 0 -60 2 minecraft:stone"))
+    let sounds = v.registries.value.find_builtin(String("sound_event"))!
+    let place_id = v.registries.value.builtin[sounds].id_named(String("entity.cushion.place"))!
+    cushion_place_case(mut rig, c, place_id, String(#"item replace entity Placer weapon.mainhand with minecraft:white_cushion[minecraft:entity_data={id:"minecraft:cushion",Silent:1b}] 1"#), true)
+    cushion_place_case(mut rig, c, place_id, String("item replace entity Placer weapon.mainhand with minecraft:white_cushion 1"), false)
+    stopped(mut rig)
+    println("ok silent cushion place")
+}
+
+fn cushion_place_case(rig: mut Rig, c: usize, place_id: i32, give: String, silent: bool) {
+    rig.console_fast(String("kill @e[type=minecraft:cushion]"))
+    rig.console_fast(give)
+    rig.tick()
+    rig.clients[c].sound_ids = List<i32>()
+    rig.clients[c].listening = true
+    rig.send(c, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 0, y: -60, z: 2 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 1 }, State.Play))
+    rig.send(c, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.clients[c].listening = false
+    let placed = answer_fast(mut rig, String("execute if entity @e[type=minecraft:cushion,x=0,y=-59,z=2,dx=1,dy=1,dz=1]"))
+    assert(placed.contains("Test passed"), "cushion didn't place, silent={silent}: {placed}")
+    assert(rig.clients[c].sound_ids.contains(place_id) == not silent, "cushion place sound wrong, silent={silent}: {rig.clients[c].sound_ids}")
 }

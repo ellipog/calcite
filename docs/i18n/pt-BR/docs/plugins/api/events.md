@@ -302,6 +302,10 @@ Um jogador clicou em um contêiner aberto ou no próprio inventário, inclusive 
 | `button` | `i32` | não | O botão do mouse ou a tecla da barra rápida. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | não | A ação do clique. |
 | `carried` | `item` | não | A pilha no cursor, omitida se vazia. Opcional. |
+| `reserved_view` | `i64` | não | O número da visualização do menu reservado. Desde a versão 1.62. Opcional. |
+| `reserved_by` | `str` | não | O plugin proprietário desta visualização reservada. Desde a versão 1.62. Opcional. |
+| `loot_prepare` | `bool` | não | Vale `true` na segunda chamada, que só o proprietário recebe após as demais verificações passarem. Desde a versão 1.62. Opcional. |
+| `loot_approve` | `bool` | sim | Somente o proprietário pode aprovar o clique. Ele precisa definir `true` nas duas chamadas e pode retirar a aprovação com `false`. Desde a versão 1.62. Opcional. |
 
 ## container_open
 
@@ -316,6 +320,9 @@ Um jogador está abrindo um contêiner.
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `pos` | `block_pos` | não | O bloco do contêiner. É omitido se não houver bloco, como no contêiner de uma entidade. Opcional. |
 | `inventory` | [`handle:inventory`](README.md#handles) | não | O inventário do contêiner. |
+| `reserved_by` | `str` | não | O plugin que reservou este recipiente ainda fechado. Desde a versão 1.62. Opcional. |
+| `loot_action` | [`enum:LootAction`](types.md#lootaction) | sim | Somente o proprietário pode pedir `roll` (um novo sorteio) ou `resume` (retomar uma visualização salva). O valor `none` retira a solicitação. Desde a versão 1.62. Opcional. |
+| `loot_result` | [`enum:LootAction`](types.md#lootaction) | não | Somente o proprietário recebe o resultado. Com `resume`, o inventário fica vazio. Com `roll`, ele contém os novos itens. Desde a versão 1.62. Opcional. |
 
 ## container_close
 
@@ -1035,9 +1042,9 @@ Antes de usar o item na mão sem direcionar a ação a um bloco ou entidade. O c
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão usada. |
 | `item` | `item` | não | A pilha de itens. |
 | `sneaking` | `bool` | não | Se o jogador está agachado segundo o servidor. |
-| `handled` | `bool` | sim | Defina como true para substituir o uso normal. O tempo de recarga solicitado se aplica ao item original. Sem `after_use`, o item fica na mão. |
+| `handled` | `bool` | sim | Defina como true para substituir o uso normal. O tempo de recarga solicitado se aplica ao item original. O item fica na mão, a menos que `after_use` ou uma transação o altere. |
 | `cooldown_ticks` | `i32` | sim | De 1 a 72000 para iniciar uma recarga com essa duração em ticks no grupo normal do item, com o uso substituído ou não. Ela começa com o uso e substitui a recarga do próprio item. Com 0 nenhuma é iniciada, e um uso normal mantém a do item. |
-| `after_use` | `item` | sim | Pilha proposta. Exige `world_write`. Um composto vazio esvazia a mão. Uma sequência de bytes vazia retira a proposta. Pilhas inválidas ou que não podem ser salvas, aumentos na quantidade e alterações do ID do item ou do `use_cooldown` em vigor resultam em `bad_argument`. A proposta é descartada se `handled` for false quando o manipulador retornar. `Observe` vê a proposta antes da aplicação. Se o uso for cancelado ou o conteúdo da mão mudar, a alteração e a recarga serão descartadas. Opcional. |
+| `after_use` | `item` | sim | Pilha proposta. Exige `world_write`. Um composto vazio esvazia a mão. Uma sequência de bytes vazia retira a proposta. Pilhas inválidas ou que não podem ser salvas, aumentos na quantidade e alterações do ID do item ou do `use_cooldown` em vigor resultam em `bad_argument`. Depois de uma transação no mesmo uso, o resultado é `conflict`. A proposta é descartada se `handled` for false quando o manipulador retornar. `Observe` vê a proposta antes da aplicação. Se o uso for cancelado ou o conteúdo da mão mudar, a alteração e a recarga serão descartadas. Opcional. |
 
 ## player_crafted
 
@@ -1280,6 +1287,7 @@ Este evento ocorre antes que um jogador lance uma flecha, um foguete com uma bes
 | `item` | `str` | não | O ID de registro do item usado como projétil ou da pilha que lhe deu origem, como `minecraft:arrow`. Ausente para anzóis. Opcional. |
 | `pos` | `vec3` | não | A posição de lançamento, em blocos. |
 | `velocity` | `vec3` | sim | A velocidade inicial, em blocos por tick. Cada componente alterado deve ser finito e estar entre -10 e 10, inclusive. |
+| `fishing_max_distance` | `f64` | sim | Somente ao lançar a vara de pesca. O mais longe que o anzol pode ficar de seu dono, em blocos, 32 no início. Um handler pode definir um valor acima de 0 e até 512 e não pode apagá-lo. Opcional. |
 
 ## recipe_book_place
 
@@ -1312,3 +1320,292 @@ Um jogador clicou com o botão esquerdo em um bloco: começa a cavá-lo, ou o qu
 | `face` | [`enum:Face`](types.md#face) | não | A face do bloco em que se clicou. |
 | `state` | `u32` | não | Seu ID de estado de bloco em tempo de execução. |
 | `item` | `item` | não | O item na mão principal, omitido se vazia. Opcional. |
+
+## projectile_prepare
+
+Disparado uma vez antes que o jogador carregue uma besta, dispare uma salva, arremesse um item, lance o anzol, lance um olho do End ou use um foguete. Cancelar preserva a munição, a carga e a durabilidade. Carregar e disparar são usos separados. Recolher a linha e usar Correnteza não disparam o evento. Pular a consulta também impede o uso. O olho do End faz a consulta antes de buscar uma fortaleza.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 86 | 1.59 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que usa o item. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão usada. |
+| `item` | `item` | não | A pilha completa na mão antes do uso, com todos os projéteis carregados. |
+| `ammo` | `item` | não | A pilha de munição escolhida antes da retirada ou o primeiro projétil carregado ao disparar uma besta. Ausente quando não há munição separada. Opcional. |
+| `phase` | [`enum:ProjectilePhase`](types.md#projectilephase) | não | Indica se o jogador está carregando ou disparando. |
+| `power` | `f32` | não | Força do disparo do arco, de 0,1 a 1. Ausente para outros itens. Opcional. |
+
+## projectile_fired
+
+Disparado uma vez por projétil de jogador aceito pelo mundo, incluindo tridentes arremessados, foguetes lançados à mão e olhos do End. Não ocorre se o lançamento for cancelado ou a geração for recusada. Executado antes dos encantamentos de geração. O servidor pode pular a notificação se o orçamento do jogador acabar ou se o evento for grande demais. Não use essas notificações para contar munição.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 87 | 1.59 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que usa o item. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão usada. |
+| `item` | `item` | não | A pilha completa na mão antes do uso, com todos os projéteis carregados. |
+| `ammo` | `item` | não | A flecha ou o foguete que a arma realmente disparou. Ausente quando não há munição separada. Opcional. |
+| `projectile` | [`handle:entity`](README.md#handles) | não | O projétil aceito. Use este identificador para reconhecê-lo em `projectile_hit`. |
+| `shot` | `i64` | não | Número positivo do disparo na conexão atual do jogador. Todos os projéteis de uma salva têm o mesmo número. |
+| `index` | `i32` | não | Posição na salva a partir de 0. Vale 0 para um disparo único. Projéteis cancelados, recusados ou ignorados deixam lacunas. |
+
+## item_damage
+
+Um item que o jogador usa ou veste está prestes a perder durabilidade. Cancelar poupa o item e a ação continua.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 88 | 1.60 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `item` | `item` | não | A pilha antes da alteração. |
+| `slot` | `i32` | não | Espaço original do inventário ou -1 para um item no cursor ou fora do inventário. |
+| `amount` | `i32` | sim | Durabilidade perdida após os encantamentos. Use zero para evitar a perda. |
+| `asked` | `i32` | não | Custo de durabilidade antes dos encantamentos. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade que usa ou veste o item. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo da entidade. |
+| `equipment` | `str` | não | O espaço de equipamento, como mainhand ou chest. |
+| `left` | `i32` | não | Durabilidade restante antes da alteração. |
+| `max` | `i32` | não | Durabilidade máxima. |
+| `can_break` | `bool` | não | Indica se esse uso pode quebrar o item. |
+
+## mob_item_damage
+
+O equipamento de uma criatura está prestes a perder durabilidade. Cancelar evita o desgaste.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 89 | 1.60 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade que usa ou veste o item. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo da entidade. |
+| `equipment` | `str` | não | O espaço de equipamento, como mainhand ou chest. |
+| `item` | `item` | não | A pilha antes da alteração. |
+| `amount` | `i32` | sim | Durabilidade perdida após os encantamentos. Use zero para evitar a perda. |
+| `asked` | `i32` | não | Custo de durabilidade antes dos encantamentos. |
+| `left` | `i32` | não | Durabilidade restante antes da alteração. |
+| `max` | `i32` | não | Durabilidade máxima. |
+
+## item_mend
+
+A experiência vai reparar um item. Cancelar deixa o item como está e dá ao jogador a experiência restante.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 90 | 1.60 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `item` | `item` | não | A pilha antes da alteração. |
+| `slot` | `i32` | não | Espaço original do inventário ou -1 para um item no cursor ou fora do inventário. |
+| `orb` | [`handle:entity`](README.md#handles) | não | A esfera de experiência. Omitida para experiência de mineração. Opcional. |
+| `points` | `i32` | não | Experiência ainda disponível. |
+| `amount` | `i32` | sim | Durabilidade a restaurar. Pode passar de worth até o limite do dano no destino. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo da entidade. |
+| `equipment` | `str` | não | O espaço de equipamento, como mainhand ou chest. |
+| `target` | `i32` | sim | O espaço a reparar. Aceita um índice do inventário de 0 a 40. |
+| `worth` | `i32` | não | Durabilidade que a experiência disponível poderia recuperar. |
+| `left` | `i32` | sim | Experiência a manter, de zero a points. O custo normal é arredondado para baixo e pode ser zero. Opcional. |
+
+## anvil_prepare
+
+Uma bigorna calcula o que suas pilhas produzem depois que uma delas ou o nome muda. Não é disparado com o primeiro espaço vazio. O que os manipuladores deixam é o que o menu mostra, o que se ganha ao pegar o resultado e quanto custa. Se for cancelado, não há nada para pegar. Pegar o resultado esvazia o primeiro espaço, usa `materials` itens do segundo e `cost` níveis, e pode danificar a bigorna. Um jogador no criativo não paga nada e não tem `limit`. Se as pilhas não couberem no evento, o servidor registra um aviso e usa o resultado do jogo base.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 91 | 1.61 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | A bigorna; omitida se foi aberta sem um bloco. Opcional. |
+| `first` | `item` | não | A pilha no primeiro espaço. |
+| `second` | `item` | não | A pilha no segundo espaço; omitida se estiver vazio. Opcional. |
+| `name` | `str` | não | O nome digitado, com no máximo 50 caracteres, vazio se não houver. O cliente envia um a cada tecla. |
+| `result` | `item` | sim | O que é produzido; omitido se não for nada. Está presente mesmo quando é caro demais para ser oferecido. Defina-o para produzir algo que o jogo base não produz. Opcional. |
+| `cost` | `i32` | sim | Os níveis que custa, de 0 a 32767. Com 0, é de graça. |
+| `materials` | `i32` | sim | Quantos itens da segunda pilha são usados, no máximo os que houver. |
+| `limit` | `i32` | sim | O custo a partir do qual é caro demais: 40 no jogo base, no mínimo 1. Só mudar o nome nunca é. O cliente mostra "Muito caro!" a partir de 40, seja qual for este valor, mas o resultado pode ser pego. |
+| `uncapped` | `item` | não | O que seria produzido sem limitar nenhum encantamento ao seu nível máximo; omitido se não houver diferença. Opcional. |
+| `uncapped_cost` | `i32` | não | Quanto `uncapped` custaria. O valor pode passar de 32767. O manipulador pode definir `cost` em no máximo 32767. Opcional. |
+
+## grindstone_prepare
+
+Um rebolo calcula o que suas pilhas produzem depois que uma delas muda. Não é disparado com os dois espaços vazios. O que os manipuladores deixam é o que o menu mostra e o que se ganha ao pegar o resultado. Se for cancelado, não há nada para pegar. Pegar o resultado esvazia os dois espaços. Os dois espaços de entrada continuam aceitando apenas os itens que o jogo base permite, ou seja, itens que podem sofrer desgaste ou que têm encantamentos. Se as pilhas não couberem no evento, o servidor registra um aviso e usa o resultado do jogo base.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 92 | 1.61 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | O rebolo; omitido se foi aberto sem um bloco. Opcional. |
+| `first` | `item` | não | A pilha no espaço de cima; omitida se estiver vazio. Opcional. |
+| `second` | `item` | não | A pilha no espaço de baixo; omitida se estiver vazio. Opcional. |
+| `result` | `item` | sim | O que é produzido; omitido se não for nada. Defina-o para produzir algo que o jogo base não produz. Opcional. |
+| `xp_min` | `i32` | sim | A menor experiência que solta, de 0 a 1000000. |
+| `xp_max` | `i32` | sim | A maior experiência que solta, de 0 a 1000000. A quantidade é sorteada entre as duas quando o resultado é pego. Abaixo de `xp_min`, conta como `xp_min`. |
+
+## enchanting_prepare
+
+Uma mesa de encantamentos calcula suas três ofertas depois que seu item ou seu lápis-lazúli muda. É disparado com qualquer item, e nunca sem um. O que os manipuladores deixam é o que o menu mostra e o que cada botão dá. Se for cancelado, não há ofertas. A semente continua a mesma.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 93 | 1.61 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | A mesa; omitida se foi aberta sem um bloco. Opcional. |
+| `item` | `item` | não | O item. |
+| `enchantable` | `bool` | não | Se o jogo base encanta o item em uma mesa. Ele não cria ofertas para o que não encanta, mas um manipulador pode criar. |
+| `shelves` | `i32` | não | Estantes que alcançam a mesa, de 0 a 32. O jogo base conta no máximo 15. |
+| `lapis` | `i32` | não | Lápis-lazúli na mesa. |
+| `seed` | `i32` | não | A semente com que as ofertas são criadas. |
+| `offers` | `list:nbt` | sim | As três ofertas de cima para baixo, cada uma um composto com `required_level`, o nível que pede, de 0 a 32767, 0 se não houver oferta; `enchantments`, tudo o que ela dá, como níveis de 1 a 255 por ID; e `clue` e `clue_level`, o que é mostrado ao jogador. Sem `clue`, o servidor escolhe um dos que a oferta dá, e com ele vazio nenhum é mostrado. A primeira usa 1 nível e 1 lápis-lazúli, a segunda 2 e a terceira 3. Mudar o que uma oferta dá também leva a dica para algo que ela ainda dá, a menos que a dica seja mudada junto. |
+
+## enchanting_apply
+
+Um jogador está prestes a encantar um item em uma mesa de encantamentos. Ele tem o nível e o lápis-lazúli que a oferta pede, a não ser no criativo. Se for cancelado, nada é gasto, e as ofertas e a semente continuam como estavam. Não é disparado para uma oferta que não dá nada.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 94 | 1.61 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | A mesa; omitida se foi aberta sem um bloco. Opcional. |
+| `button` | `i32` | não | A oferta, de 0 a 2 de cima para baixo. |
+| `item` | `item` | sim | O item antes de ser encantado. Defina-o para encantar outro no lugar. Um livro vira um livro encantado depois. |
+| `enchantments` | `nbt` | sim | O que ele está prestes a receber, como níveis de 1 a 255 por ID. Um encantamento que o item já tenha em um nível maior fica nesse nível. Um composto vazio não adiciona nenhum, mas o resto acontece mesmo assim. |
+| `clue` | `str` | não | O encantamento mostrado ao jogador; omitido se não houver. Opcional. |
+| `clue_level` | `i32` | não | O nível de `clue`. Opcional. |
+| `required_level` | `i32` | não | O nível que a oferta pede. |
+| `levels` | `i32` | sim | Níveis que gasta, de 1 a 3 no jogo base, no mínimo 0. Um jogador no criativo também os paga. Se outro jogador tiver menos, nada acontece. |
+| `lapis` | `i32` | sim | Lápis-lazúli que gasta, de 1 a 3 no jogo base, no mínimo 0. Um jogador no criativo não paga nenhum. Se a mesa tiver menos, nada acontece. |
+
+## smithing_prepare
+
+A bancada de ferraria encontrou um resultado para os itens atuais. Os manipuladores podem alterá-lo e definir quantos moldes e adições consumir. Sempre se gasta um item base. Cancelar deixa o espaço do resultado vazio. Cada novo resultado exige uma decisão, mesmo com itens empilhados. Se as pilhas não couberem no evento, o servidor registra um aviso e usa o resultado do jogo base.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 95 | 1.61 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | A bancada, omitida se foi aberta sem um bloco. Opcional. |
+| `recipe` | `str` | não | O ID da receita encontrada, se houver. Atualmente, o evento só é disparado quando há uma receita correspondente. Opcional. |
+| `template` | `item` | não | A pilha de moldes, se houver. Opcional. |
+| `base` | `item` | não | A pilha base. |
+| `addition` | `item` | não | A pilha de adições, se houver. Opcional. |
+| `result` | `item` | sim | O resultado que o jogador receberá, omitido quando não há resultado. Para removê-lo, defina uma sequência vazia de bytes. Opcional. |
+| `template_cost` | `i32` | sim | Quantos moldes usar, de zero à quantidade no espaço. |
+| `addition_cost` | `i32` | sim | Quantas adições usar, de zero à quantidade no espaço. |
+
+## projectile_enter_liquid
+
+Um projétil entrou na água ou na lava. O servidor registra cada entrada ao longo do trajeto, inclusive em blocos encharcados, e examina até 256 células por trecho. Surgir ou permanecer no líquido não conta como entrada. Não é possível cancelar este evento.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 96 | 1.71 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | não | O projétil. Compare o identificador com o de `projectile_fired` para saber qual item o lançou. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo do projétil. |
+| `pos` | `block_pos` | não | O primeiro bloco do trecho de líquido em que o projétil entrou. |
+| `fluid` | `str` | não | `minecraft:water` ou `minecraft:lava`. |
+| `shooter` | [`handle:entity`](README.md#handles) | não | A entidade viva à qual o projétil pertence, se estiver disponível neste mundo. Opcional. |
+
+## jukebox_playlist_advance
+
+Uma jukebox está prestes a trocar um disco com o recipiente acima dela. Cancelar mantém as duas pilhas no lugar. O cursor fica no espaço escolhido. Se o disco anterior ia tocar de novo, ele toca. Uma jukebox vazia pode tentar novamente no próximo tick.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 97 | 1.73 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | A jukebox. |
+| `playlist` | `block_pos` | não | O recipiente acima dela. |
+| `inventory` | [`handle:inventory`](README.md#handles) | não | Uma cópia da lista de reprodução somente para leitura, válida apenas neste manipulador. Em um baú duplo, só a metade acima da jukebox. |
+| `slot` | `i32` | não | O espaço escolhido na lista, contado a partir de zero. |
+| `next_disc` | `item` | não | O disco nesse espaço. |
+| `current_disc` | `item` | não | O disco na jukebox, omitido quando vazia. Opcional. |
+
+## experience_orb_rules
+
+Define como os orbes de experiência se juntam e são coletados em todos os mundos neste tick. Cada tick começa com os valores padrão do Vanilla.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 98 | 1.75 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `merge_distance` | `f64` | sim | A quantos blocos além de cada lado da sua caixa delimitadora um orbe procura outros para se juntar, de 0 a 8. O padrão é 0,5. |
+| `combine_values` | `bool` | sim | Se orbes de qualquer valor se juntam em um só com o total, até 32.767 pontos de experiência. O padrão é false, e só se juntam os mesmos orbes que no Vanilla. |
+| `pickup_limit` | `i32` | sim | Quantos orbes um jogador coleta de uma vez, de 1 a 1.024. O padrão é 1. Com espera 0, podem vir de várias pilhas. Caso contrário, só da primeira. |
+| `pickup_delay` | `i32` | sim | Ticks até a próxima coleta, de 0 a 20. O padrão é 2. |
+
+## player_client_tick_end
+
+O servidor está processando um pacote `client_tick_end` antes de zerar os indicadores de movimento do jogador. O cliente pode enviar vários em um tick do servidor ou nenhum.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 99 | 1.76 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+
+## player_sign_command
+
+Disparado antes de cada comando do lado clicado de uma placa com comandos habilitados. Cancelar interrompe o comando e o restante das ações do clique. Só um plugin com `console` pode alterar o comando.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 100 | 1.76 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que clicou na placa. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo da placa. |
+| `pos` | `block_pos` | não | A posição do bloco da placa. |
+| `front` | `bool` | não | Verdadeiro para a frente da placa e falso para o verso. |
+| `command` | `str` | sim | O comando sem a primeira `/` inicial, se houver. |
+
+## player_natural_spawning
+
+Chamado no máximo uma vez por tick para cada jogador que não seja espectador, antes da geração natural e somente quando algum tipo de criatura está abaixo do seu limite. Um jogador que está se desconectando não é consultado e conta com o raio padrão. Cancelar exclui a contribuição desse jogador naquele tick. Outro jogador ainda pode permitir o mesmo chunk.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 101 | 1.82 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador, inclusive no modo criativo. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo do jogador. |
+| `radius` | `i32` | sim | O raio em chunks, inicialmente 8. Aceita inteiros de 0 a 8. Zero não contribui com nenhum chunk. Um grupo só pode começar em um chunk válido cuja distância horizontal até o centro em blocos seja menor que 16 vezes o raio. |

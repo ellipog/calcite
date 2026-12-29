@@ -23,7 +23,7 @@ Auf einen Minecraft-Server kommen nur Spieler, die dieselbe Version haben. Ein P
    plugin install refract
    ```
 
-2. Gib `restart` ein. Im Log steht `Loaded plugin refract`.
+2. Gib `restart` ein. Im Log steht `Plugin refract`.
 
 Die Spieler treten über dieselbe Adresse bei wie immer. Es gibt keinen Proxy und keinen zusätzlichen Port.
 

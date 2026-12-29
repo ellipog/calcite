@@ -30,7 +30,7 @@ Wynik: [`handle:subscription`](README.md#handles). Subskrypcja.
 
 ## event_cancel
 
-Anuluje bieżące zdarzenie lub cofa jego anulowanie. Anulowanie pozostaje w mocy, dopóki kolejna funkcja obsługi go nie cofnie. Zwraca `denied` podczas obsługi z priorytetem `observe` lub gdy danego zdarzenia nie można anulować, jak w niektórych przypadkach `block_break`. Zmiany wprowadzone przez funkcję obsługi są zatwierdzane w chwili jej zakończenia niezależnie od tego, czy zdarzenie ostatecznie zostanie anulowane. Sprzeciwu zgłoszonego w `player_break_check` lub `block_break_check` nie można wycofać. Próba wycofania zwraca `denied`.
+Anuluje bieżące zdarzenie lub cofa jego anulowanie. Anulowanie pozostaje w mocy, dopóki kolejna funkcja obsługi go nie cofnie. Zwraca `denied` podczas obsługi z priorytetem `observe` lub gdy danego zdarzenia nie można anulować, jak w niektórych przypadkach `block_break`. Zmiany wprowadzone przez funkcję obsługi są zatwierdzane w chwili jej zakończenia niezależnie od tego, czy zdarzenie ostatecznie zostanie anulowane. Sprzeciwu zgłoszonego w `player_break_check`, `block_break_check` lub `player_sign_command` nie można wycofać. Próba wycofania zwraca `denied`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -152,7 +152,7 @@ Wynik: [`enum:EventFlag`](types.md#eventflag). Bity `EventFlag`.
 
 ## event_subscribe_filtered
 
-Subskrybuje zdarzenie dla bytów spełniających warunki filtra, więc dla pozostałych funkcja obsługi nie jest wywoływana. Działa dla `entity_death`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `projectile_hit` i `portal_use`, a dla innych zdarzeń zwraca `bad_argument`. W przypadku `projectile_hit` filtr dotyczy pocisku, a nie tego, w co pocisk trafia. Wtyczka może subskrybować zdarzenie raz dla każdego priorytetu, z filtrem lub bez niego. Kolejna próba zwraca `conflict`.
+Subskrybuje zdarzenie dla bytów spełniających warunki filtra, więc dla pozostałych funkcja obsługi nie jest wywoływana. Działa dla `entity_death`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `projectile_hit`, `projectile_enter_liquid` i `portal_use`, a dla innych zdarzeń zwraca `bad_argument`. W obu zdarzeniach dotyczących pocisków filtr sprawdza sam pocisk. Wtyczka może subskrybować zdarzenie raz dla każdego priorytetu, z filtrem lub bez niego. Kolejna próba zwraca `conflict`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

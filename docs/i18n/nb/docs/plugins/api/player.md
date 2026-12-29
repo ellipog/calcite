@@ -1290,3 +1290,174 @@ int32_t calcite_v1_player_merchant_preview(uint64_t ctx, uint64_t player, const 
 | `channel` | `str` | Spillkanalen registrert av pluginen. |
 
 Returnerer 0 når kallet lykkes.
+
+## player_enchantment_seed
+
+Leser frøet et trolldomsbord lager tilbudene til en spiller fra. Det endres hver gang spilleren fortryller. Ventende endringer er utelatt.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 447 | 1.61 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_enchantment_seed(uint64_t ctx, uint64_t player, int32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+
+Resultat: `i32`. Seedet.
+
+## player_set_enchantment_seed
+
+Setter frøet et trolldomsbord lager tilbudene til en spiller fra, når kallet lykkes. Et bord spilleren har åpent, lager tilbudene på nytt i neste tick. Samme gjenstand, frø og bokhyller gir alltid de samme tilbudene. Frøet spilleren allerede hadde, endrer ingenting.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 448 | 1.61 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_set_enchantment_seed(uint64_t ctx, uint64_t player, int32_t seed);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+| `seed` | `i32` | Frøet. En spiller som er lagret med 0, får et tilfeldig neste gang vedkommende blir med. |
+
+Returnerer 0 når kallet lykkes.
+
+## player_post_effects
+
+Lister spillerens ettereffekter i rekkefølge, med endringene i dette kallet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 457 | 1.74 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_post_effects(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+
+Resultat: `bytes`. En navnløs NBT-liste med strenger som inneholder hele effekt-ID-ene.
+
+## player_set_post_effects
+
+Erstatter listen når kallet lykkes. Første forekomst av hver ID beholdes. En tom liste fjerner alle effekter.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 458 | 1.74 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_set_post_effects(uint64_t ctx, uint64_t player, const uint8_t* effects_ptr, size_t effects_len, uint32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+| `effects` | `bytes` | En navnløs NBT-liste med opptil 1 024 strenger. Både inndataene og listen med hele ID-er må få plass i 1 MiB hver. |
+
+Resultat: `bool`. Om listen ble endret.
+
+## player_change_post_effect
+
+Legger til en manglende ettereffekt sist eller fjerner det første treffet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 459 | 1.74 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_change_post_effect(uint64_t ctx, uint64_t player, const uint8_t* effect_ptr, size_t effect_len, uint32_t add, uint32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+| `effect` | `str` | En effekt-ID. Uten navnerom brukes `minecraft`. |
+| `add` | `bool` | True for å legge til, false for å fjerne. |
+
+Resultat: `bool`. Om listen ble endret.
+
+## player_resend_post_effects
+
+Sender den gjeldende listen på nytt når kallet lykkes, selv om den er uendret.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 460 | 1.74 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_resend_post_effects(uint64_t ctx, uint64_t player);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+
+Returnerer 0 når kallet lykkes.
+
+## player_chunk_sent
+
+Sjekker om en chunk i spillerens verden er sendt. Laster den aldri. Gir `stale_handle` for en spiller som har gått eller som døde og ikke er i noen verden, `out_of_region` for en i en annen region, `wrong_phase` mens klienten konfigureres på nytt eller spilleren bytter verden, `not_found` mens visningen holdes tilbake ved opptak eller avspilling, og `unsupported` i et kall som ikke når tilkoblingen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 463 | 1.77 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_chunk_sent(uint64_t ctx, uint64_t player, int32_t chunk_x, int32_t chunk_z, uint32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+| `chunk_x` | `i32` | Chunkens X. |
+| `chunk_z` | `i32` | Chunkens Z. |
+
+Resultat: `bool`. Sant fra serveren sender chunken og så lenge den regnes som sendt. Bekrefter ikke mottak.
+
+## player_sent_chunks
+
+Kopierer chunkene som serveren har sendt til spilleren og fortsatt regner som sendt. Kallet må ha tilgang til spilleren. Gir `stale_handle` for en spiller som har gått eller som døde og ikke er i noen verden, `out_of_region` for en i en annen region, `wrong_phase` mens klienten konfigureres på nytt eller spilleren bytter verden, `not_found` mens visningen holdes tilbake ved opptak eller avspilling, og `unsupported` i et kall som ikke når tilkoblingen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 464 | 1.77 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+
+Resultat: `bytes`. Alle verdier er little-endian: størrelsen på hodet som `u32` (nå 32), synsavstanden som `i32`, verdenens handle som `u64`, så sentrum X, sentrum Z og bredden som `i32` og 4 nullbyte. Etter hodet kommer én bit per chunk, den laveste biten i hver byte først, fylt opp til 8 byte: rader etter X og innenfor en rad etter Z, begge fra sentrum minus halve bredden, rundet ned. En satt bit er en sendt chunk. Bredde 0 betyr at det ikke finnes noen visning ennå. En senere versjon kan gjøre hodet lengre, så hopp over så mange byte som det sier. `SentChunks.read` leser dette.
+
+## player_spin_attack
+
+Starter spillerens spinnangrep etter et vellykket kall, eller avslutter det. Treforkens skyv, løft og lyd håndteres separat. Returnerer `denied` for tilskuere og spillere som rir.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 474 | 1.85 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t ticks, float damage, const uint8_t* item_ptr, size_t item_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | En levende spiller i denne regionen. |
+| `ticks` | `i32` | Varighet i tikk, 1 til 1200, eller 0 for å avslutte det pågående angrepet. |
+| `damage` | `f32` | Endelig, ikke-negativ grunnskade før nedkjøling og andre justeringer. |
+| `item` | `bytes` | En NBT-stabel som eget våpen, eller en tom bytesekvens for et ubevæpnet angrep. |
+
+Returnerer 0 når kallet lykkes.

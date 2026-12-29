@@ -302,6 +302,10 @@ A player clicked in an open container or their inventory, a virtual container in
 | `button` | `i32` | no | The mouse button or hotbar key. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | no | What the click does. |
 | `carried` | `item` | no | The stack on the cursor, left out if empty. Optional. |
+| `reserved_view` | `i64` | no | The view number of the reserved menu. Since 1.62. Optional. |
+| `reserved_by` | `str` | no | The plugin that owns this reserved view. Since 1.62. Optional. |
+| `loot_prepare` | `bool` | no | True on the second call, sent only to the owner after the other checks pass. Since 1.62. Optional. |
+| `loot_approve` | `bool` | yes | Only the owner can approve the click. It must set this to `true` on both calls and can withdraw approval by setting it to `false`. Since 1.62. Optional. |
 
 ## container_open
 
@@ -316,6 +320,9 @@ A player is opening a container.
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `pos` | `block_pos` | no | The container's block, left out for one without a block, such as an entity's. Optional. |
 | `inventory` | [`handle:inventory`](README.md#handles) | no | The container's inventory. |
+| `reserved_by` | `str` | no | The plugin that reserved this unopened container. Since 1.62. Optional. |
+| `loot_action` | [`enum:LootAction`](types.md#lootaction) | yes | Only the owner can request a `roll` or `resume` a saved view. Setting this back to `none` withdraws the request. Since 1.62. Optional. |
+| `loot_result` | [`enum:LootAction`](types.md#lootaction) | no | Only the owner receives the result. The inventory is empty for `resume` and holds the new loot for `roll`. Since 1.62. Optional. |
 
 ## container_close
 
@@ -1035,9 +1042,9 @@ Before a player uses a held stack outside a targeted block or entity interaction
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand used. |
 | `item` | `item` | no | The held stack. |
 | `sneaking` | `bool` | no | Whether the server sees the player sneaking. |
-| `handled` | `bool` | yes | Set true to replace normal use. Any requested cooldown applies to the original item. Without `after_use` the item stays in the hand. |
+| `handled` | `bool` | yes | Set true to replace normal use. Any requested cooldown applies to the original item. The item stays in the hand unless `after_use` or a transaction changes it. |
 | `cooldown_ticks` | `i32` | yes | 1 to 72000 to start a cooldown of that many ticks for the stack's normal group, handled or not. It starts with the use and replaces the item's own cooldown. 0 starts none, and a normal use keeps the item's own. |
-| `after_use` | `item` | yes | A proposed stack requires `world_write`. An empty compound empties the hand. Empty bytes withdraw the proposal. Invalid stacks, stacks that cannot be saved, higher counts and changes to the item ID or effective `use_cooldown` give `bad_argument`. The proposal is dropped if `handled` is false when the handler returns. `Observe` sees the proposal before it takes effect. Cancellation or a changed hand discards both the edit and the timer. Optional. |
+| `after_use` | `item` | yes | A proposed stack requires `world_write`. An empty compound empties the hand. Empty bytes withdraw the proposal. Invalid stacks, stacks that cannot be saved, higher counts and changes to the item ID or effective `use_cooldown` give `bad_argument`. After a transaction in the same use it gives `conflict`. The proposal is dropped if `handled` is false when the handler returns. `Observe` sees the proposal before it takes effect. Cancellation or a changed hand discards both the edit and the timer. Optional. |
 
 ## player_crafted
 
@@ -1280,6 +1287,7 @@ This event runs before a player launches an arrow, crossbow rocket, thrown potio
 | `item` | `str` | no | The registry ID of the projectile item or stack it was made from, such as `minecraft:arrow`. Absent for a fishing hook. Optional. |
 | `pos` | `vec3` | no | Where it launches from, in blocks. |
 | `velocity` | `vec3` | yes | Its starting velocity, in blocks per tick. Each edited component must be finite and between -10 and 10 inclusive. |
+| `fishing_max_distance` | `f64` | yes | Only on a rod cast. The farthest the hook may be from its owner, in blocks, 32 at first. A handler can set it above 0 and up to 512, and can't clear it. Optional. |
 
 ## recipe_book_place
 
@@ -1312,3 +1320,292 @@ A player left-clicked a block: they start to dig it, or break it at once in crea
 | `face` | [`enum:Face`](types.md#face) | no | The face clicked. |
 | `state` | `u32` | no | Its runtime block-state ID. |
 | `item` | `item` | no | The item in the main hand, left out if empty. Optional. |
+
+## projectile_prepare
+
+Once before a player loads a crossbow or fires a volley, throws an item, casts a fishing rod, uses an eye of ender or uses a rocket. Cancel to keep the ammunition, charge and durability. A skipped question refuses the use too. Loading and firing are separate uses. An eye asks before searching for a stronghold. Reeling in and Riptide skip this event.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 86 | 1.59 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player using the item. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand used. |
+| `item` | `item` | no | The full held stack before use, including all loaded projectiles. |
+| `ammo` | `item` | no | The selected ammunition stack before drawing, or the first loaded projectile when firing a crossbow. Absent without separate ammunition. Optional. |
+| `phase` | [`enum:ProjectilePhase`](types.md#projectilephase) | no | Whether the player is loading or launching. |
+| `power` | `f32` | no | The bow's draw power from 0.1 to 1. Absent for other items. Optional. |
+
+## projectile_fired
+
+Once per player projectile the level accepts, including thrown tridents, hand-used rockets and eyes of ender. A cancelled launch or rejected spawn has no event. Runs before spawn enchantments. A spent player budget or an oversized event can skip it. Do not count ammunition with it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 87 | 1.59 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player using the item. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand used. |
+| `item` | `item` | no | The full held stack before use, including all loaded projectiles. |
+| `ammo` | `item` | no | The exact arrow or rocket fired from the weapon. Absent without separate ammunition. Optional. |
+| `projectile` | [`handle:entity`](README.md#handles) | no | The accepted projectile. Match this handle in `projectile_hit`. |
+| `shot` | `i64` | no | A positive number for this shot on this player's connection. All projectiles of one volley share it. |
+| `index` | `i32` | no | Zero-based position in the volley, 0 for a single shot. Cancelled, rejected or skipped projectiles leave gaps. |
+
+## item_damage
+
+An item a player uses or wears is about to lose durability. Cancel to spare the item without stopping the action.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 88 | 1.60 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `item` | `item` | no | The stack before the change. |
+| `slot` | `i32` | no | The original inventory slot, or -1 for the cursor or an item outside the inventory. |
+| `amount` | `i32` | yes | Durability lost after enchantments. Set to zero to prevent the loss. |
+| `asked` | `i32` | no | Durability cost before enchantments. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity using or wearing the item. |
+| `world` | [`handle:world`](README.md#handles) | no | The world of the entity. |
+| `equipment` | `str` | no | The equipment slot, such as mainhand or chest. |
+| `left` | `i32` | no | Durability left before the change. |
+| `max` | `i32` | no | Maximum durability. |
+| `can_break` | `bool` | no | Whether this use can break the item. |
+
+## mob_item_damage
+
+A mob's equipment is about to lose durability. Cancel to spare the item.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 89 | 1.60 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity using or wearing the item. |
+| `world` | [`handle:world`](README.md#handles) | no | The world of the entity. |
+| `equipment` | `str` | no | The equipment slot, such as mainhand or chest. |
+| `item` | `item` | no | The stack before the change. |
+| `amount` | `i32` | yes | Durability lost after enchantments. Set to zero to prevent the loss. |
+| `asked` | `i32` | no | Durability cost before enchantments. |
+| `left` | `i32` | no | Durability left before the change. |
+| `max` | `i32` | no | Maximum durability. |
+
+## item_mend
+
+Experience is about to repair an item. Cancel to leave it alone and give the player the remaining experience.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 90 | 1.60 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `item` | `item` | no | The stack before the change. |
+| `slot` | `i32` | no | The original inventory slot, or -1 for the cursor or an item outside the inventory. |
+| `orb` | [`handle:entity`](README.md#handles) | no | The experience orb. Absent for mining experience. Optional. |
+| `points` | `i32` | no | Experience still available. |
+| `amount` | `i32` | yes | Durability to restore. Can exceed worth, up to the damage on the target. |
+| `world` | [`handle:world`](README.md#handles) | no | The world of the entity. |
+| `equipment` | `str` | no | The equipment slot, such as mainhand or chest. |
+| `target` | `i32` | yes | The slot to repair. Set to an inventory index from 0 to 40. |
+| `worth` | `i32` | no | Durability the available experience could restore. |
+| `left` | `i32` | yes | Experience to keep, from zero to points. The usual cost rounds down and can be zero. Optional. |
+
+## anvil_prepare
+
+An anvil works out what its stacks make, after either of them or the name changed. It doesn't fire with an empty first slot. What the handlers leave is what the menu shows, what taking the result gives and what it costs. Cancelling leaves nothing to take. Taking the result empties the first slot, uses `materials` of the second and `cost` levels, and may damage the anvil. A creative player pays nothing and has no `limit`. If the stacks do not fit in the event, the server warns and uses the vanilla result.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 91 | 1.61 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | The anvil, left out for one opened without a block. Optional. |
+| `first` | `item` | no | The stack in the first slot. |
+| `second` | `item` | no | The stack in the second slot, left out if empty. Optional. |
+| `name` | `str` | no | The name typed, at most 50 characters, empty for none. The client sends one for each key pressed. |
+| `result` | `item` | yes | What it makes, left out for nothing. It's here even when it's too expensive to be offered. Set it to make something vanilla doesn't. Optional. |
+| `cost` | `i32` | yes | Levels it costs, 0 to 32767. 0 makes it free. |
+| `materials` | `i32` | yes | How many of the second stack it uses, at most as many as there are. |
+| `limit` | `i32` | yes | The cost from which it's too expensive, 40 in vanilla, at least 1. Renaming alone never is. The client says "Too Expensive!" from 40 on, whatever this is, but the result can be taken. |
+| `uncapped` | `item` | no | What it would make with no enchantment held to its highest level, left out if that's no different. Optional. |
+| `uncapped_cost` | `i32` | no | What `uncapped` would cost. This can exceed 32767. A handler can set `cost` to at most 32767. Optional. |
+
+## grindstone_prepare
+
+A grindstone works out what its stacks make, after either of them changed. It doesn't fire with both slots empty. What the handlers leave is what the menu shows and what taking the result gives. Cancelling leaves nothing to take. Taking the result empties both slots. The slots still accept only items vanilla allows. If the stacks do not fit in the event, the server warns and uses the vanilla result.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 92 | 1.61 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | The grindstone, left out for one opened without a block. Optional. |
+| `first` | `item` | no | The stack in the upper slot, left out if empty. Optional. |
+| `second` | `item` | no | The stack in the lower slot, left out if empty. Optional. |
+| `result` | `item` | yes | What it makes, left out for nothing. Set it to make something vanilla doesn't. Optional. |
+| `xp_min` | `i32` | yes | The least experience it drops, 0 to 1000000. |
+| `xp_max` | `i32` | yes | The most experience it drops, 0 to 1000000. The amount is drawn between the two as the result is taken. Below `xp_min` it counts as `xp_min`. |
+
+## enchanting_prepare
+
+An enchanting table works out its three offers, after its item or its lapis lazuli changed. It fires for any item, and doesn't with none. What the handlers leave is what the menu shows and what each button gives. Cancelling leaves no offers. The seed stays as it is.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 93 | 1.61 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | The table, left out for one opened without a block. Optional. |
+| `item` | `item` | no | The item. |
+| `enchantable` | `bool` | no | Whether vanilla enchants it at a table. It makes no offers for what it doesn't, but a handler can. |
+| `shelves` | `i32` | no | Bookshelves that reach the table, 0 to 32. Vanilla counts at most 15. |
+| `lapis` | `i32` | no | Lapis lazuli in the table. |
+| `seed` | `i32` | no | The seed the offers are made from. |
+| `offers` | `list:nbt` | yes | The three offers from top to bottom, each a compound with `required_level`, the level it asks for from 0 to 32767, 0 for no offer; `enchantments`, everything it gives, as levels from 1 to 255 by ID; and `clue` and `clue_level`, the one the player is shown. Without `clue` the server picks one the offer gives, and with an empty one none is shown. The first takes 1 level and 1 lapis lazuli, the second 2 and the third 3. Changing what an offer gives also moves its clue to something it still gives, unless the clue is changed with it. |
+
+## enchanting_apply
+
+A player is about to enchant an item at an enchanting table. They have the level and the lapis lazuli the offer asks for, unless they're in creative. Cancelling takes nothing and leaves the offers and the seed as they are. It doesn't fire for an offer that gives nothing.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 94 | 1.61 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | The table, left out for one opened without a block. Optional. |
+| `button` | `i32` | no | The offer, 0 to 2 from top to bottom. |
+| `item` | `item` | yes | The item before it's enchanted. Set it to enchant another one in its place. A book becomes an enchanted book afterwards. |
+| `enchantments` | `nbt` | yes | What it's about to get, as levels from 1 to 255 by ID. An enchantment the item has at a higher level stays at that level. An empty compound adds none, but the rest still happens. |
+| `clue` | `str` | no | The enchantment the player was shown, left out for none. Optional. |
+| `clue_level` | `i32` | no | The level of `clue`. Optional. |
+| `required_level` | `i32` | no | The level the offer asks for. |
+| `levels` | `i32` | yes | Levels it takes, 1 to 3 in vanilla, at least 0. A creative player pays them too. If anyone else has fewer, nothing happens. |
+| `lapis` | `i32` | yes | Lapis lazuli it takes, 1 to 3 in vanilla, at least 0. A creative player pays none. If the table holds fewer, nothing happens. |
+
+## smithing_prepare
+
+A smithing table has a result for its current inputs. Handlers can change the result and how much of the template and addition it uses. Taking it always consumes one base item. Cancelling leaves nothing to take. A fresh result needs a fresh decision, even when the inputs are stacked. If the stacks do not fit in the event, the server warns and uses the vanilla result.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 95 | 1.61 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | The table, left out for one opened without a block. Optional. |
+| `recipe` | `str` | no | The ID of the matched recipe, if any. This event currently fires only for a match. Optional. |
+| `template` | `item` | no | The template stack, left out if empty. Optional. |
+| `base` | `item` | no | The base stack. |
+| `addition` | `item` | no | The addition stack, left out if empty. Optional. |
+| `result` | `item` | yes | What taking the result gives, left out for nothing. Set it with empty bytes to clear it. Optional. |
+| `template_cost` | `i32` | yes | How many templates to use, from zero to the number in the slot. |
+| `addition_cost` | `i32` | yes | How many additions to use, from zero to the number in the slot. |
+
+## projectile_enter_liquid
+
+A projectile crossed into water or lava. Reports each entry along its movement, including waterlogged blocks. Starting or staying in liquid is not an entry. The server examines up to 256 cells per movement segment. The event cannot be cancelled.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 96 | 1.71 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | no | The projectile. Match it against projectile_fired to recover the launching item. |
+| `world` | [`handle:world`](README.md#handles) | no | The projectile's world. |
+| `pos` | `block_pos` | no | The first block of this run of liquid. |
+| `fluid` | `str` | no | minecraft:water or minecraft:lava. |
+| `shooter` | [`handle:entity`](README.md#handles) | no | The projectile's living owner, if available in this world. Optional. |
+
+## jukebox_playlist_advance
+
+A jukebox is about to swap discs with the container above it. Cancelling keeps both stacks in place. The cursor stays on the selected slot. A jukebox that was going to replay its old disc does so. An empty one may try again next tick.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 97 | 1.73 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The jukebox. |
+| `playlist` | `block_pos` | no | The container above it. |
+| `inventory` | [`handle:inventory`](README.md#handles) | no | A read-only snapshot of the playlist, valid only in this handler. For a double chest, only the half above the jukebox. |
+| `slot` | `i32` | no | The chosen slot in the playlist, starting at zero. |
+| `next_disc` | `item` | no | The disc in that slot. |
+| `current_disc` | `item` | no | The disc in the jukebox, left out when empty. Optional. |
+
+## experience_orb_rules
+
+Sets experience orb merging and pickup for this tick in all worlds. Each tick starts with the vanilla defaults.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 98 | 1.75 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `merge_distance` | `f64` | yes | How far in blocks an orb looks past each side of its box for others to merge with, from 0 to 8. Defaults to 0.5. |
+| `combine_values` | `bool` | yes | Whether orbs of any value merge into one worth the total, up to 32,767 XP. Defaults to false, where only orbs that vanilla merges do. |
+| `pickup_limit` | `i32` | yes | How many orbs a player collects at once, from 1 to 1,024. Defaults to 1. With a delay of 0 they can come from several stacks, otherwise only from the first. |
+| `pickup_delay` | `i32` | yes | Ticks before the next pickup, from 0 to 20. Defaults to 2. |
+
+## player_client_tick_end
+
+The server is handling a `client_tick_end` packet, before it clears the player's movement flags. A client may send several in one server tick or none.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 99 | 1.76 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+
+## player_sign_command
+
+Before each command on the clicked side of an enabled sign. Cancelling stops this command and the rest of the click. Only a plugin with `console` can change the command.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 100 | 1.76 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player who clicked the sign. |
+| `world` | [`handle:world`](README.md#handles) | no | The sign's world. |
+| `pos` | `block_pos` | no | The sign's block position. |
+| `front` | `bool` | no | True for the front of the sign, false for the back. |
+| `command` | `str` | yes | The command with one leading `/` removed if present. |
+
+## player_natural_spawning
+
+Called at most once a tick for each non-spectator, before natural spawning, and only when a kind of mob is below its cap. A player who is disconnecting isn't asked and counts with the default radius. Cancelling removes this player's contribution for this tick. Another player can still allow the same chunk.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 101 | 1.82 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player, including players in creative mode. |
+| `world` | [`handle:world`](README.md#handles) | no | The player's world. |
+| `radius` | `i32` | yes | The radius in chunks, initially 8. Accepts integers from 0 to 8. Zero contributes no chunks. A pack may start only in an eligible chunk whose center is strictly closer horizontally than 16 times the radius in blocks. |

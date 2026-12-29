@@ -1,0 +1,90 @@
+/// The server hostname of the current handshake, before its query and any client markers.
+/// These helpers use the same protocol pin and raw packet grant as the handshake calls.
+module handshake
+
+import calcite.{AbiError, NetCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT}
+import std.text.ucd.{ALNUM, in_ranges}
+
+const MAX_UNITS: usize = 1024
+
+struct Host {
+    name: String
+    length_at: usize
+    start: usize
+    suffix_bytes: usize
+    suffix_units: usize
+}
+
+// The protocol and intention are VarInts too. Read them to check the framing, but keep
+// their original bytes, including the protocol of a client on a different version.
+fn varint(data: List<u8>, at: mut usize) -> u32 ! AbiError {
+    var value = 0u32
+    for i in 0u32..5u32 {
+        if at >= data.len() { fail AbiError { code: STATUS_BAD_LAYOUT } }
+        let b = data[at]
+        at += 1
+        if i == 4 and b > 15 { fail AbiError { code: STATUS_BAD_LAYOUT } }
+        value |= u32(b & 127) << (i * 7)
+        if b < 128 { return value }
+    }
+    fail AbiError { code: STATUS_BAD_LAYOUT }
+}
+
+fn host(data: List<u8>) -> Host ! AbiError {
+    var at: usize = 0
+    _ = try varint(data, mut at)
+    let length_at = at
+    let size = usize(try varint(data, mut at))
+    let start = at
+    if size > 3 * MAX_UNITS or start + size + 3 > data.len() { fail AbiError { code: STATUS_BAD_LAYOUT } }
+    at += size + 2
+    let intent = try varint(data, mut at)
+    if at != data.len() or intent < 1 or intent > 3 { fail AbiError { code: STATUS_BAD_LAYOUT } }
+    let field = String.from_utf8(data[start..start + size]) else fail AbiError { code: STATUS_BAD_LAYOUT }
+    if field.utf16_len() > MAX_UNITS { fail AbiError { code: STATUS_BAD_LAYOUT } }
+    let query = field.find("?") ?? size
+    let markers = field.find("\u{0}") ?? size
+    let end = if query < markers { query } else { markers }
+    return Host { name: field[..end], length_at: length_at, start: start, suffix_bytes: size - end, suffix_units: field[end..].utf16_len() }
+}
+
+/// The hostname the preceding interceptors left on the handshake. It excludes the port,
+/// connection properties and markers. Case and a dot at the end are as the client sent them.
+/// Behind an SRV record this is the record's target: `connection_info` has the typed name.
+pub fn server_hostname(ctx: NetCtx) -> String ! AbiError {
+    let current = try host(try ctx.handshake_read())
+    return current.name
+}
+
+/// Requests a different virtual host for this handshake. Only letters, numbers, dots,
+/// underscores and hyphens are accepted. The whole field must fit in 1024 UTF-16 units.
+/// It starts from the handshake as this call received it, and the last replacement in a call
+/// counts. The server ignores replacements made by observers.
+pub fn set_server_hostname(ctx: NetCtx, name: String) ! AbiError {
+    let data = try ctx.handshake_read()
+    let current = try host(data)
+    if name.is_empty() or name.len() > 3 * MAX_UNITS or name.utf16_len() + current.suffix_units > MAX_UNITS {
+        fail AbiError { code: STATUS_BAD_ARGUMENT }
+    }
+    for c in name.runes() {
+        if c != '.' and c != '-' and c != '_' and not in_ranges(ALNUM, u32(c)) {
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        }
+    }
+    var out = data[..current.length_at]
+    if name.len() == current.name.len() {
+        out.extend(data[current.length_at..current.start])
+    } else {
+        // The field is at most 3072 bytes, so its byte length takes one or two bytes.
+        let size = name.len() + current.suffix_bytes
+        if size < 128 {
+            out.push(u8.wrap(size))
+        } else {
+            out.push(u8.wrap(size) | 128)
+            out.push(u8.wrap(size >> 7))
+        }
+    }
+    out.extend(name.to_bytes())
+    out.extend(data[current.start + current.name.len()..])
+    try ctx.handshake_replace(out)
+}

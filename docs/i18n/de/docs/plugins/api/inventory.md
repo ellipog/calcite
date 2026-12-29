@@ -48,7 +48,7 @@ Ergebnis: `bytes`. Der Gegenstandsstapel als NBT oder ein leerer Wert bei leerem
 
 ## inventory_set
 
-Legt einen Gegenstandsstapel in einen Slot. Gibt `denied` bei einer schreibgeschützten Momentaufnahme wie `inventory_click` zurück und `conflict` beim Zugriff auf ein Spielerinventar nach `player_grant_items` im selben Aufruf.
+Legt einen Gegenstandsstapel in einen Slot. Gibt `denied` bei einer schreibgeschützten Momentaufnahme wie `inventory_click` zurück und `conflict` beim Zugriff auf ein Spielerinventar nach `player_grant_items` oder `player_item_transaction` im selben Aufruf. Gibt für das Inventar des betroffenen Spielers auch in `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` und `player_advancement_awarded` den Wert `conflict` zurück, auch in darüber aufgerufenen Diensten und eigenen Ereignissen.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -296,5 +296,43 @@ int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, siz
 | `use_max` | `bool` | Legt so viele vollständige Sätze wie möglich hinein. |
 | `reply` | `str` | Ein optionaler Kanal für Nutzdaten im Spiel, den dieses Plugin registriert hat. |
 | `reply_prefix` | `bytes` | Bis zu 128 Bytes vor dem Ergebnisbyte. Leer, wenn es keinen Antwortkanal gibt. |
+
+Gibt bei Erfolg 0 zurück.
+
+## player_item_sequence
+
+Liest die Nummer der letzten abgeschlossenen Gegenstandstransaktion dieses Plugins für den Spieler. Prüfe sie in einem späteren Aufruf. Sie wird mit dem Inventar gespeichert. Ein beschädigter Beleg ergibt bad_layout. Bei 1024 erfassten Plugin-IDs erhält eine neue ID budget_exceeded.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 445 | 1.58 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_item_sequence(uint64_t ctx, uint64_t player, int64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler, auf dessen Inventar der Aufruf zugreifen darf. |
+
+Ergebnis: `i64`. Null vor der ersten Transaktion, danach die Nummer der letzten abgeschlossenen Transaktion.
+
+## player_item_transaction
+
+Bereitet das Ersetzen von Stapeln und die Belohnungen zusammen vor. Das darf der Regionsbefehl des Absenders oder der erste Handler von player_use_item, der handled auf true setzt. Andere Aufrufe ergeben wrong_phase. Fehlt der benutzte Slot, bleibt er unverändert oder ist die Anfrage ungültig, folgt bad_argument. Nur Platzmangel ergibt denied. Ein veralteter Stapel, eine falsche Nummer, ein doppelter Slot oder eine konkurrierende Änderung wie after_use ergibt conflict. Fehlerhaftes NBT oder ein beschädigter Beleg ergibt bad_layout. Bei Überschreitung des Beleg- oder Effektlimits folgt budget_exceeded. Scheitert der Befehl, wird die Verwendung abgebrochen oder schreibt jemand anders ins Inventar, kann der Plan ohne Meldung verfallen. Prüfe später player_item_sequence.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 446 | 1.58 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_t sequence, const uint8_t* request_ptr, size_t request_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Absender des Befehls oder der Spieler, der den Gegenstand benutzt. |
+| `sequence` | `i64` | Die nächste Nummer, beginnend mit eins. Verwende bei einem erneuten Versuch dieselbe Nummer. |
+| `request` | `bytes` | Ein unbenannter NBT-Compound mit höchstens 262144 Bytes einschließlich before und after. Die Liste changes nennt 1 bis 41 verschiedene Slots. Jeder Eintrag hat einen Int namens slot und die optionalen Stapel before und after. Fehlt ein Stapel, ist der Slot leer. Die optionale Liste give fügt nach dem Ersetzen 1 bis 36 Stapel hinzu. Ein Befehl kann nur give senden. |
 
 Gibt bei Erfolg 0 zurück.

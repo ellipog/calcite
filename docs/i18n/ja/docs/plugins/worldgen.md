@@ -75,6 +75,12 @@ continues = ">=1.4, <2"
 
 後からプラグインの設定を変えても、新しいチャンクが合うように、そのワールドは保存済みの設定を使い続け、起動のたびにログで知らせます。上記の方法で一覧を消去すると、新しい設定に切り替わります。サーバーはバイト列を比較するため、同じ設定には同じバイト列を提示してください。プラグインの新しいバージョンには、古いバージョンが提示した設定が渡されます。`continues` には、その設定を読み取れるバージョンだけを指定してください。
 
+木が隣のチャンクにまで伸びると、後でそこに生えるものが変わることがあります。こうした変更を決まった順序で再現するには、`calcite.population` (API 1.46 以降) を使います。`population_config(x, z, width, depth, origins)` を `worldgen_config_offer` に渡します。最初の 4 つの数値で、繰り返すウィンドウのグリッドをチャンク単位で決めます。生成物を配置する各チャンク (起点) は、ウィンドウ内の最小の X と Z からの相対座標で 1 回ずつ指定します。必要なら外周 1 チャンクの起点も含めます。
+
+呼び出しごとに `for_stage(ctx)` でウィンドウを取得し、独自の地形と乱数生成器を持つ新しい `Populator` を `window.run(terrain)` に渡します。保存した順序で起点ごとに、チャンクの絶対座標を使って `populate` が呼ばれます。成功したら要求されたチャンクだけを書き込みます。`worldgen_seed()` はチャンクごとに異なるため、乱数のシードは `worldgen_raw_seed()` とウィンドウの `x` と `z` から作ります。`worldgen_raw_seed()` だけでは、どのウィンドウも同じ見た目になります。要求のたびにウィンドウ全体を処理し直すため、ウィンドウは小さく保ちます。プレイヤーの移動経路は順序に影響しません。
+
+変更は他のウィンドウには伝わらないため、ウィンドウの端をまたぐ生成物はそこで途切れることがあります。外周の起点でも、その起点が属するウィンドウと同じ結果にするには、起点ごとに `worldgen_raw_seed()` とその起点のチャンク座標からシードを作り、ほかの起点が書き込んだ内容に依存しないようにします。
+
 サーバーを起動せずにジェネレーターの地形を描画する方法と、毎回同じチャンクを作るか確認する方法は、[ワールドとジェネレーターの地図](../guide/maps.md)にあります。
 
 ## ワーカーキャッシュ {#worker-cache}
@@ -124,13 +130,13 @@ pub fn pillar(ctx: WorldgenCtx, _op: u32, input: List<u8>) -> List<u8> ! AbiErro
 | `worldgen_raw_seed()` | 元のワールドシード（`i64`）。Vanilla のディメンションはこれを共有し、動的ワールドは `world_create` のシードを使います。 | |
 | `worldgen_config()` | 生成中のワールドに使うプラグインの設定。ワールドが保存している設定か、`worldgen_config_offer` で提示した設定です。 | なければ空です。 |
 | `worldgen_section_read(section_y)` | `ChunkSection`：インデックス `(y * 16 + z) * 16 + x` の 4096 個のブロックステート ID、64 個のバイオーム ID、空気以外のブロック数。`section_y` はセクションのインデックスで、ブロックの Y 座標を 16 で割った値です。 | ワールド外のセクションは `bad_argument`。 |
-| `worldgen_section_write(section_y, section)` | なし。ホストが `non_air` を数え直します。 | ワールド外のセクション、または不明なステート ID やバイオーム ID は `bad_argument`。`states` や `biomes` の長さが誤っている場合、または `reserved` が 0 でない場合は `bad_layout`。 |
-| `worldgen_heightmap_write(heightmap, heights)` | なし。 | 最初の空きブロックの高さを `z * 16 + x` 順に並べた、リトルエンディアンの `i32` 256 個です。範囲は `min_y` 以上 `min_y + height` 以下です。 |
-| `worldgen_add_entity(kind, at, nbt)` | なし。 | 座標はチャンク内に限ります。追加 NBT は空か、乗客を含まない名前なしのコンパウンドです。種類と座標はホストが設定します。 |
-| `worldgen_add_block_entity(pos, nbt)` | なし。 | 既知のブロックエンティティの `id` を持つ名前なしのコンパウンドです。ホストは指定座標を使い、完成した地形のその座標に対応するブロックがある場合だけ保持します。 |
-| `worldgen_density(function, x, y, z)` | ブロック位置での密度。 | ステージ内で `id_resolve` を使い、`REGISTRY_DENSITY_FUNCTION` から関数を解決します。サンプリングは生成中のディメンションのシードとデータパックを使い、ステージの乱数を消費しません。 |
+| `worldgen_section_write(section_y, section)` | なし。ホストが `non_air` を数え直します。 | ワールド外のセクション、または不明なステート ID やバイオーム ID は `bad_argument`。`states` や `biomes` の長さが誤っている場合、または `reserved` が 0 でない場合は `bad_layout`。`initial_mobs` では `wrong_phase`。 |
+| `worldgen_heightmap_write(heightmap, heights)` | なし。 | 最初の空きブロックの高さを `z * 16 + x` 順に並べた、リトルエンディアンの `i32` 256 個です。範囲は `min_y` 以上 `min_y + height` 以下です。存在しない高さマップ、またはその範囲外の高さは `bad_argument`。`heights` が 1024 バイトでない場合は `bad_layout`。`initial_mobs` では `wrong_phase`。 |
+| `worldgen_add_entity(kind, at, nbt)` | なし。 | 座標はチャンク内に限ります。追加 NBT は空か、乗客を含まない名前なしのコンパウンドです。種類と座標はホストが設定します。座標が有限でない場合やワールドの限界を超える場合、空でない NBT が 1 つのコンパウンドでない場合、または NBT に `Passengers` がある場合は `bad_argument`。座標がチャンク外、またはワールドの上や下なら `out_of_region`。ハンドルがエンティティタイプでない場合は `bad_handle`。NBT が壊れている場合は `bad_layout`。 |
+| `worldgen_add_block_entity(pos, nbt)` | なし。 | 既知のブロックエンティティの `id` を持つ名前なしのコンパウンドです。ホストは指定座標を使い、完成した地形のその座標に対応するブロックがある場合だけ保持します。NBT が壊れている場合は `bad_layout`。NBT が 1 つのコンパウンドでない場合、または `id` がない、識別子でない、既知のブロックエンティティを指さない場合は `bad_argument`。座標がチャンク外、またはワールドの上や下なら `out_of_region`。`initial_mobs` では `wrong_phase`。 |
+| `worldgen_density(function, x, y, z)` | ブロック位置での密度。 | ステージ内で `id_resolve` を使い、`REGISTRY_DENSITY_FUNCTION` から関数を解決します。サンプリングは生成中のディメンションのシードとデータパックを使い、ステージの乱数を消費しません。ハンドルが密度関数レジストリのエントリでない場合は `bad_handle`。ステージに密度ソースがない場合は `wrong_phase`。サンプリングに失敗した場合は `bad_argument`。 |
 
-`worldgen_sections_read()` と `worldgen_sections_write(bytes)` でステージ全体を転送できます。バッファーには正確に `height / 16` 個のリトルエンディアンの `ChunkSection` が最下段から順に並びます。変換には `ChunkSection.decode_all` と `ChunkSection.encode_all` を使います。読み取りには保留中の書き込みが含まれ、一括書き込みが拒否されても保留中のセクションは変わりません。
+`worldgen_sections_read()` と `worldgen_sections_write(bytes)` でステージ全体を転送できます。バッファーには正確に `height / 16` 個のリトルエンディアンの `ChunkSection` が最下段から順に並びます。変換には `ChunkSection.decode_all` と `ChunkSection.encode_all` を使います。読み取りには保留中の書き込みが含まれ、一括書き込みが拒否されても保留中のセクションは変わりません。`bytes` が `height / 16` 個のレコードでない場合、またはレコードの `reserved` が 0 でない場合は `bad_layout`。不明なステート ID やバイオーム ID は `bad_argument`。`initial_mobs` では `wrong_phase`。
 
 セクション、高さマップ、エンティティは、呼び出しが成功した場合だけ反映されます。
 
@@ -140,8 +146,8 @@ pub fn pillar(ctx: WorldgenCtx, _op: u32, input: List<u8>) -> List<u8> ! AbiErro
 | --- | --- | --- |
 | `worldgen_random_next(bits)` | 地物の乱数の次の `bits` ビット、`BitRandomSource.next`。 | ビット数が 1 から 32 でなければ `bad_argument`。 |
 | `worldgen_height(heightmap, x, z)` | その列で高さマップが数える最も高いブロックの 1 つ上、`getHeight`。 | 存在しない高さマップには `bad_argument`。装飾中のチャンクを囲む 3×3 チャンクの外では `out_of_region`。 |
-| `worldgen_blocks_read(x0, y0, z0, x1, y1, z1)` | 箱の中のステート。それぞれリトルエンディアンの `u32` で、Y、Z、X の順に並びます。地物が書き込めない場所は最大の `u32` です。 | 1 辺が 33 ブロックを超えると `bad_argument`。 |
-| `worldgen_blocks_write(blocks)` | なし。鉱石と同じようにステートを置きます。高さマップや隣のブロックは変わらず、ブロックエンティティも作られません。 | 1 ブロックにつき 1 行：X、Y、Z、ステート。地物が書き込めない場所では `out_of_region`。 |
+| `worldgen_blocks_read(x0, y0, z0, x1, y1, z1)` | 箱の中のステート。それぞれリトルエンディアンの `u32` で、Y、Z、X の順に並びます。地物が書き込めない場所は最大の `u32` です。 | 角の指定が逆の箱、または 1 辺が 33 ブロックを超える箱は `bad_argument`。 |
+| `worldgen_blocks_write(blocks)` | なし。鉱石と同じようにステートを置きます。高さマップや隣のブロックは変わらず、ブロックエンティティも作られません。 | 1 ブロックにつき 1 行：X、Y、Z、ステート。バイト数が 16 バイトの整数倍でない場合は `bad_layout`。未知のブロックステートを含む行は `bad_argument`。地物が書き込めない場所では `out_of_region`。 |
 
 `world_name` もワールド生成の呼び出し内で使え、`StageInfo` のワールドについて返します。[ブロックの性質](worlds-and-blocks.md#what-a-block-is-like)にある `block_info`、`block_shape` も使えます。ただし `init` と `shutdown` では `wrong_phase` を返します。
 

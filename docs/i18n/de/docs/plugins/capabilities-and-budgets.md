@@ -5,7 +5,7 @@ description: Welche Berechtigungen Plugins anfordern, wie viel Zeit und Speicher
 
 # Berechtigungen und Budgets
 
-In `plugin.toml` fordert ein Plugin die Berechtigungen an, die es braucht. Standardmäßig (`require-trusted-plugins=false`) erhält es alle angeforderten Berechtigungen, die du in `plugins/capabilities.toml` nicht ausdrücklich verweigerst. Mit `require-trusted-plugins=true` musst du erweiterte Berechtigungen ausdrücklich erteilen. Für jeden Plugin-Aufruf gelten Zeit- und Speichergrenzen. Eine Panic oder eine Zeitüberschreitung zählt als Fehler. Treten zu viele Fehler auf, deaktiviert der Server das Plugin bis zum nächsten Neustart.
+In `plugin.toml` fordert ein Plugin die Berechtigungen an, die es braucht. Für jeden Plugin-Aufruf gelten Zeit- und Speichergrenzen. Eine Panic oder eine Zeitüberschreitung zählt als Fehler. Treten zu viele Fehler auf, deaktiviert der Server das Plugin bis zum nächsten Neustart.
 
 ## Plugin-Berechtigungen {#capabilities}
 
@@ -18,9 +18,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-Standardmäßig (`require-trusted-plugins=false`) erhält das Plugin jede bekannte Berechtigung aus `plugin.toml`, sofern sie nicht unter `deny` in `plugins/capabilities.toml` steht. Erteilt Calcite beim Start automatisch Berechtigungen, die über die neun Basisberechtigungen hinausgehen und die du noch nicht selbst erteilt hast, führt es sie im Protokoll auf.
+Standardmäßig (`require-trusted-plugins=false`) erteilt Calcite die bekannten Berechtigungen aus `plugin.toml` mit Ausnahme von [`ore_settings`](data-and-config.md#server-ore-settings) und den Einträgen unter `deny` in `plugins/capabilities.toml`. Der Serverbetreiber muss `ore_settings` auch vertrauenswürdigen Plugins ausdrücklich erteilen. Für diese Berechtigung hat `deny` Vorrang vor `grant`. Erteilt Calcite beim Start automatisch Berechtigungen, die über die neun Basisberechtigungen hinausgehen und die du noch nicht selbst erteilt hast, führt es sie im Protokoll auf.
 
-Mit `require-trusted-plugins=true` in `calcite.properties` aktivierst du den strengen Modus. Dann erhält ein Plugin 9 der 33 Berechtigungen auf Anfrage. Die übrigen 24 musst du in `plugins/capabilities.toml` selbst erteilen. Mit `deny` entziehst du eine Berechtigung.
+Mit `require-trusted-plugins=true` in `calcite.properties` aktivierst du den strengen Modus. Dann erhält ein Plugin 9 der 35 Berechtigungen auf Anfrage. Die übrigen 26 musst du in `plugins/capabilities.toml` selbst erteilen. Mit `deny` entziehst du eine Berechtigung.
 
 ```toml
 [plugins.notes]
@@ -28,9 +28,11 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-Steht die ID eines Plugins in `trusted-plugins`, erhält es auch im strengen Modus alle angeforderten Berechtigungen mit acht Ausnahmen. `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `mine_as_player` und `protect_mining` musst du immer noch ausdrücklich erteilen. Das Berechtigungssystem bietet keine Sandbox für nativen Code. In der [Referenz](api/README.md#capabilities) siehst du, welche Berechtigungen Plugins auf Anfrage erhalten. Bei `require-trusted-plugins=true` kann ein Berechtigungsanbieter einen Minecraft-Befehl nur erlauben, wenn das Plugin selbst `session_op` hat. Verbietet er den Befehl, gilt das immer.
+Steht die ID eines Plugins in `trusted-plugins`, erhält es auch im strengen Modus alle angeforderten Berechtigungen mit zehn Ausnahmen. `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `mine_as_player` und `protect_mining` musst du immer noch ausdrücklich erteilen. Das Berechtigungssystem bietet keine Sandbox für nativen Code. In der [Referenz](api/README.md#capabilities) siehst du, welche Berechtigungen Plugins auf Anfrage erhalten. Bei `require-trusted-plugins=true` kann ein Berechtigungsanbieter einen Minecraft-Befehl nur erlauben, wenn das Plugin selbst `session_op` hat. Verbietet er den Befehl, gilt das immer.
 
 Auch wenn einem Plugin eine angeforderte Berechtigung fehlt, lädt der Server es. In der Konsole siehst du, welche Berechtigungen fehlen. Für sie liefert `has_capability` den Wert false. Jede Funktion, die eine solche Berechtigung braucht, gibt `missing_capability` zurück. Würde die neue Version andere Berechtigungen erhalten, lehnt der Server das [Neuladen](reloading.md) ab. Dann musst du ihn neu starten.
+
+Deaktiviert ein Fehler ein Plugin, gelten dessen `reserved_loot`-Regeln weiter. Fehlt das Plugin oder die Freigabe oder scheitert das Laden, bleiben die Behälter ungeschützt.
 
 ## Zeitbudgets {#budgets}
 
@@ -113,7 +115,7 @@ Bricht der Server eine [Live-Instanz](live-instance.md#faults) ab, verliert sie 
 
 Tritt bei der Verarbeitung eines Frames ein Fehler im Protokollübersetzer auf, nennen Protokolleintrag und Bericht auch das Paket, den Spieler und die Größe der Nutzdaten, etwa `in play/minecraft:container_set_content to Steve, 214312 bytes`. Bei einem Paket von einem älteren Client erscheint die Paketnummer aus dessen Protokoll.
 
-Nach `plugin-fault-limit` Fehlern (standardmäßig 5) innerhalb von `plugin-fault-window-seconds` Sekunden (standardmäßig 60) deaktiviert der Server das Plugin. Er ruft es nicht mehr auf, gibt seinen Heap frei und meldet den Vorfall im Terminal, im Protokoll und den Operatoren im Chat. Das Plugin bleibt bis zum Serverneustart deaktiviert, da `/plugin reload` nur laufende Plugins neu laden kann. Ist die Weltgenerierung des Plugins noch im Gange, wartet der Server damit bis zu ihrem Abschluss. Solange das für Berechtigungen zuständige Plugin deaktiviert ist, haben nur Operatoren der Stufe 4 Plugin-Berechtigungen, es sei denn, du hast `plugin-permission-fallback=true` gesetzt.
+Nach `plugin-fault-limit` Fehlern (standardmäßig 5) innerhalb von `plugin-fault-window-seconds` Sekunden (standardmäßig 60) deaktiviert der Server das Plugin. Er ruft es nicht mehr auf, gibt seinen Heap frei und meldet den Vorfall im Terminal, im Protokoll und den Operatoren im Chat. Das Plugin bleibt bis zum Serverneustart deaktiviert, da `/plugin reload` nur laufende Plugins neu laden kann. Ist die Weltgenerierung des Plugins noch im Gange, wartet der Server damit bis zu ihrem Abschluss. Wird der Berechtigungsanbieter deaktiviert, behalten nur Operatoren der Stufe 4 die sonst verfügbaren Plugin-Rechte, bis der Server neu startet oder ein anderes Plugin übernimmt. Mit `plugin-permission-fallback=true` gilt der Standardwert jeder Berechtigung. Dadurch können Spieler zuvor verweigerte Rechte erhalten. Dasselbe gilt, wenn `permissions` in `plugins/overrides.toml` eine gültige Plugin-ID nennt, aber kein Plugin die Rechteverwaltung übernimmt. Trifft das beim Start zu, schreibt Calcite eine Warnung ins Log. Starte den Server nach der Korrektur der Zuordnung neu. Calcite prüft die Zuordnung beim Start und wenn ein Plugin beim Neuladen diese Aufgabe übernimmt, behält oder abgibt.
 
 Mit `plugin-fault-limit=0` verhinderst du, dass der Server Plugins wegen Fehlern deaktiviert. Das kann etwa für einen Übersetzer sinnvoll sein, auf den alle Spieler mit einer älteren Version angewiesen sind. Für ein einzelnes Plugin kannst du `fault-limit` (0 bis 1000) unter `[plugins.<id>]` in `plugins/capabilities.toml` setzen. Dieser Wert ersetzt für das Plugin das serverweite Limit.
 

@@ -114,6 +114,12 @@ protocol = [779]
 
 プラグインがハンドシェイクを傍受する場合、Calcite は全クライアントを合わせて、ゲームのティックあたり最大 16 件のハンドシェイクに傍受チェーンを実行します。上限に達すると、残りのハンドシェイクとそれに続くパケットは待機します。以降のティックで、待機中のハンドシェイクは接続を受け付けた順に処理されます。ハンドシェイクの傍受がない場合、この上限は適用されません。
 
+仮想ホストを選ぶには、対応するプロトコルバージョンを固定し、`raw_packets` の権限でハンドシェイクを傍受するときに `calcite.handshake` を使います。`server_hostname(ctx)` はクエリまたは最初のマーカーより前の名前を読み取ります。`set_server_hostname(ctx, name)` はその名前だけを変更し、クエリ、マーカー、プロトコル、ポート、接続目的は保持します。接続元アドレス、本人情報、セッションには影響しません。オブザーバーは名前を変更できません。
+
+`server_hostname` は、クライアントが接続したアドレスを返します。ドメインに SRV レコードがある場合はそのレコードの接続先になり、プレイヤーが入力した名前は `connection_info` の `typed_host` で取得できます。名前を変更しても `typed_host` は変わりません。大文字と小文字、末尾のドットはクライアントが送ったままなので、比較するときはどちらも無視してください。`set_server_hostname` は呼び出しが受け取った時点のハンドシェイクを基にし、同じ呼び出し内でそれより前に行った `handshake_replace` を置き換えます。
+
+空でない名前を指定し、Unicode の文字と数字、`.`、`-`、`_` だけを使います。既存の接尾部を含むフィールド全体の上限は UTF-16 で 1024 コード単位です。置換後の名前が無効なら `bad_argument`、ハンドシェイクの形式が不正なら `bad_layout` が返ります。
+
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
 | `packet_intercept(state, direction, packet, priority)` | 読み込み時に、パケットの種類を購読します。購読を返します。 | ログインでは `unsupported`。存在しない状態や方向、その状態でその方向に送られるパケットの範囲を超える ID、`PRIORITY_OBSERVE` を超える優先度は `bad_argument`。上のパケットと、[Calcite が扱うままの](#what-an-interception-may-change)サーバーが送るパケットは `denied`。読み込み後は `wrong_phase`。 |
@@ -179,6 +185,28 @@ net の呼び出しからの場合、呼び出し自身の接続に、接続の�
 | `stale_handle` | net の呼び出しで、ほかの接続。リージョンやグローバルインスタンスからで、現在の接続を表すハンドル、または離れた、もしくは離れようとしているプレイヤー。 |
 | `bad_handle` | `connection` が接続のハンドルでない。 |
 | `budget_exceeded` | 呼び出しのキューに入った変更が 8 MiB を超える。 |
+
+### 地図に描画する {#drawing-on-a-map}
+
+`calcite.maps` で指定した接続に長方形のピクセル領域を送信できます。送信には `raw_packets` とプロトコル 779 が必要です。装飾や保存済みの地図データは変わりません。次のサーバー更新で上書きされることがあります。`filled_map(id)` は既存の ID を使うアイテムを作り、`map_id(ctx, item)` はその ID を読み取ります。縮尺とロック状態はライブインスタンスの `live_map` で取得します。
+
+表示ごとに別の `Canvas` を使います。`Canvas.new()` は透明な状態で始まります。`Canvas.new(base)` には行順に並べた 16,384 バイトを渡します。`put` と `fill` に `none` を渡すと背景が見えます。バイト値 0–3 は透明色で、248–255 は無効です。`draw` は入力全体を検証してから座標 0–127 に切り詰めます。`packed` はブロックの `map_color` と 0–3 の明るさを組み合わせます。`Palette.from_rgb` にはバイト値 4–247 の順に 244 色を渡します。`nearest` は最大 244 色を調べ、アルファ値が 128 未満なら 0 を返します。
+
+```calx
+import calcite.{AbiError, LiveCtx, LiveMap, Player}
+import calcite.maps.{Canvas, HIGH, packed}
+
+pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+    _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
+    let patch = canvas.changes() else return
+    try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
+    canvas.acknowledge(patch)
+}
+```
+
+`snapshot()` は表示全体を返します。背景がある場合も、最初にこれを送信してください。`changes()` は変更箇所の間のピクセルも含む 1 つの長方形を返します。キャンバスは保存済みの地図のピクセルを知らないため、背景がなければその部分は透明になります。その長方形の必要な送信をすべてキューに入れたら `acknowledge(patch)` を呼び出します。`changes()` の後に変わったピクセルは未送信のまま残ります。
+
+キャンバスがメモリに残るのは、ライブインスタンスか Wasm プラグインの `Global` の中だけです。通常のネイティブプラグインのメモリは呼び出しのたびに消去されます。その場合はキャンバスを作り直して `snapshot()` を送信してください。
 
 ## カスタムペイロードのチャンネル {#custom-payload-channels}
 

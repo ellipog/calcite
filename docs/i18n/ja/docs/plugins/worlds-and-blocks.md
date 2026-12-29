@@ -48,7 +48,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
-| `world_create(name, settings)` | プラグインの名前空間にワールドを作成します。その名前で保存済みのワールドがあれば、それを開きます。返されるハンドルは、最初は保留状態です。 | ほかのプラグインの名前空間は `denied`。255 バイトを超える名前、フォルダー名にできない名前、キーが足りないか型の違う `settings` は `bad_argument`。読み込み済みか準備中のワールドは `conflict`。ほかの `storage` と一緒に指定した `source` は `unsupported`。読み込み中、サービスの呼び出しの中、[live 呼び出し](live-instance.md)中に実行されるイベントハンドラーの中では `wrong_phase`。 |
+| `world_create(name, settings)` | プラグインの名前空間にワールドを作成します。その名前で保存済みのワールドがあれば、それを開きます。返されるハンドルは、最初は保留状態です。 | ほかのプラグインの名前空間は `denied`。255 バイトを超える名前、フォルダー名にできない名前、1 つのコンパウンドでない `settings`、キーが足りないか型の違う `settings`、`dimension_type`・`generator`・`seed` と併用した `like` は `bad_argument`。1 つの NBT タグでない `settings` は `bad_layout`。読み込み済みのワールドを指さない `like` は `not_found`。読み込み済みか準備中のワールドは `conflict`。ほかの `storage` と一緒に指定した `source` は `unsupported`。読み込み中、サービスの呼び出しの中、[live 呼び出し](live-instance.md)中に実行されるイベントハンドラーの中では `wrong_phase`。 |
 | `world_open_state(world)` | 直近のティック境界の時点での `WORLD_OPEN_STATE_PENDING`、`WORLD_OPEN_STATE_READY`、`WORLD_OPEN_STATE_FAILED` のいずれか。失敗の理由はサーバーログにあります。準備ができていないワールドは、名前では見つかりません。 | これらのワールドのものでないハンドルと、なくなったワールドは `stale_handle`。 |
 | `world_unload(world, save)` | プラグインが作成したワールドを保存してアンロードします。`save` は true でなければなりません。完了するまでは `pending` で失敗するので、後のティックでもう一度呼び出してください。 | プレイヤーがワールドにいる間、またはチャンクの読み込みか保存がまだ続いている間は `conflict`。サーバーはプレイヤーを移動させないので、外にテレポートしてからもう一度呼び出してください。`save` が false なら `bad_argument`。ほかのプラグインのワールドは `denied`。保存できなかったときは `io_error`。 |
 | `world_snapshot(world)` | ワールドを保存してアンロードし、そのコピーを前回のものと置き換えて保持します。 | `world_unload` と同じ。下の説明も参照してください。 |
@@ -196,6 +196,26 @@ fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
 | `world_set_time(world, ticks)` | ワールドの既定の時計を設定します。以後そのワールドは独自の時刻を持ち、そこで実行した `/time` もその時刻を動かします。 | 負のティック数は `bad_argument`。時計のないワールドは `unsupported`。 |
 | `world_set_weather(world, weather, ticks)` | 0 は晴れ、1 は雨、2 は雷雨で、指定した時間だけ続きます。`"weather_change"` を発火します。 | ほかの数値と、1 未満の時間は `bad_argument`。天候のないワールドは `unsupported`。 |
 
+### 時計とタイムライン {#clocks-and-timelines}
+
+`calcite.clocks` でデータパックのファイルを作れます。最初の JSON 値を `data/market/world_clock/bell.json` に、もう一つを `data/market/timeline/day.json` に保存します。時計のファイルは空のオブジェクトです。経過時間はサーバーが管理します。`add_marker` の最後の引数で `market:open` がコマンドの候補に表示されます。
+
+```calx
+import calcite.{AbiError}
+import calcite.clocks.{Timeline, WorldClock}
+import std.json.{Json}
+
+pub fn market_day() -> (Json, Json) ! AbiError {
+    let clock = WorldClock { id: "market:bell" }
+    var day = Timeline { clock: clock.id.copy(), period_ticks: some(1200) }
+    try day.add_marker("market:open", 100, true)
+    try day.add_marker("market:close", 900)
+    return (try clock.json(), try day.json())
+}
+```
+
+`WorldClock.live` と `Timeline.live` は選択中のパックのファイルを読み込みます。手元の JSON には `Timeline.read` を使います。マーカーのキーは時計ごとに一意にします。マーカーは周期の終点より前に置きますが、トラックの最後のキーフレームは終点にも置けます。繰り返さない場合は `period_ticks` を `none` にします。`occurs_at` と `resolve_to` には対応する時計のティック数を渡します。`WorldState.time` はワールドの既定の時計にのみ使用します。繰り返しマーカーの時刻にいる場合、`resolve_to` は 1 周期先の時刻を返します。
+
 ## テレポートの前に場所を調べる {#looking-at-a-place-before-a-teleport}
 
 `block_get` が読めるのは呼び出し元のリージョンだけです。次の呼び出しは、リージョンからもグローバルインスタンスからも、読み込まれている任意のワールドを調べられます。そのため、プラグインは誰かをテレポートさせる前に安全な場所を探せます：
@@ -222,6 +242,27 @@ fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
 | `block_entity_nbt_read(world, pos)` | `/data get block` で表示されるブロックエンティティの NBT。 | `out_of_region`、`not_found`。 |
 | `block_entity_nbt_merge(world, pos, nbt)` | `/data merge block` と同じように NBT をブロックエンティティにマージし、クライアントに送信します。 | `out_of_region`。ブロックエンティティがなければ `not_found`。1 つの NBT タグでないバイト列は `bad_layout`、コンパウンドでないタグは `bad_argument`。バニラがオペレーターにだけデータの設定を許すブロック（コマンドブロック、書見台、看板、吊り看板、スポナー、トライアルスポナー）は、`console` がなければ `denied`。1 MiB を超えると `budget_exceeded`。 |
 | `container_set_loot_table(world, pos, table, seed)` | `/data merge block` と同様に、このリージョンに読み込まれたコンテナブロックの未生成の戦利品テーブルとシードを設定する。`world_write` が必要。同じ呼び出しの `block_set` の後で使うと、設置したばかりのコンテナに設定できる。シードが 0 なら通常の乱数を使う。 | 無効な ID、または戦利品テーブルを持てないブロックでは `bad_argument`。 |
+
+## ブロックのデータと面 {#block-data-and-faces}
+
+`BlockFace.relative` はブロック単位で位置をずらし、座標が範囲を超えると `none` を返します。`axis()` と `id()` に値があるのはブロックの 6 面だけです。この例では、指定したブロックの真上にあるオークの階段を、形や向きを保ったまま水没させます。
+
+```calx
+import calcite.{AbiError, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_NEIGHBORS, BlockPos, RegionCtx, World}
+import calcite.block_data.{BlockData}
+import calcite.blocks.{BlockFace}
+
+fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
+    let above = BlockFace.Up.relative(at) else return
+    let stairs = try BlockData.at(ctx, world, above)
+    let dry = try BlockData.parse(ctx, "oak_stairs[waterlogged=false]")
+    if not stairs.matches(dry) { return }
+    let wet = try stairs.with_property(ctx, "waterlogged", "true")
+    try wet.place(ctx, world, above, BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_NEIGHBORS)
+}
+```
+
+`BlockData.parse` ではサーバーが既定値を補います。`matches` はパターンに明記したプロパティだけを調べます。`merge` は同じ種類のブロックの文字列から読み取ったパターンを受け取り、明記したプロパティだけを反映します。`text(true)` は省略した既定値を出力しません。ワールドから読み取ったブロックや、編集、`merge`、変換をしたブロックはパターンとして扱われません。完全に同じ状態にだけ一致し、`merge` には渡せません。`transform` は 1 つの状態に `blocks_transform` を適用します。ワールドを書き換えるのは `place` だけで、`block_set` と同じく `world_write` が必要です。
 
 ## ブロックの性質 {#what-a-block-is-like}
 
@@ -455,6 +496,10 @@ API 1.42 以降、`held` を指定すると、額縁、防具立て、チェス�
 `Edit` にブロックを集めて `queue` に渡すと、複数のティックに分けて変更し、必要なチャンクも読み込みます。大きな編集は分割されて並行に進むので、各ブロックは一度だけ設定してください。`read_edit` は進み具合と、終了後は取り消し用の行を返します。`queue_rows` はその行を適用し、その後に変わったブロックは残します。編集が同じブロックを 2 回設定し、取り消しが 1 ページに収まらない場合は、前のページの編集が終わってから次のページをキューに入れてください。そうしないと、そのブロックの一部が元に戻りません。編集はサーバーの停止後には続きません。ほかのプラグインの範囲で保護されたブロックは競合として数えます。API 1.31 以降、`stream: true` のときだけこの競合を `refused` にも数え、それ以外は 0 のままです。`set_line` と `fill` は東へ並ぶ1列ごとに1ブロック分の容量しか使いません。`set_biome` はバイオームを設定し、`add_entity` と `remove_entity` はエンティティを追加・削除します。どれも取り消しで元に戻ります。取り消し用の行を残す編集でブロックエンティティの NBT を書き込めない場合、ブロックをそのまま残し、`failed` に数えます。`stream: true` の場合に限り、取り消し用の行と 64 バイトのページヘッダーの合計が 1 MiB を超えるブロックやエンティティも飛ばし、失敗に数えます。取り除いた壁に付いていた松明や、ドアの残り半分など、編集に伴って壊れたものは、取り消しに含まれません。`flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE` を渡すと、それらはそのまま残ります。
 
 `copy_area` は、近くても遠くても最大 268,435,456 ブロックの範囲を、ブロックエンティティのデータと、指定があればバイオームやエンティティも含めてコピーします。終わったら `read_edit` で行を読み、各ページを `paste` で好きなだけずらして貼り付けます。先に回転や選別をするなら `rows_in` を使います。編集やコピーが進んでいる間、そのワールドの絵画と額縁は壁がなくても落ちないので、壁より先に貼り付けられます。1つのプラグインのコピー、編集、取り消し用の行は、1つのワールドで合計 64 MiB までで、空きがなくなったものは `EDIT_STOPPED` でそこで止まります。`stream: true` の場合、64 バイトのページヘッダーと合わせて 1 MiB を超える行の手前でコピーが止まります。範囲の確認は数がいくら多くても1マイクロ秒を大きく下回り、監視はブロックの変更ごとに少し時間がかかります。どのプラグインも監視していないワールドでは何も記録しません。
+
+`rows_in` が返す各行は、`edit.row(row)` で残すか、読み飛ばせます。`ROW_ADD_ENTITY` を飛ばすと、コピーしたエンティティは配置されません。5 ブロック以上の列で `edit.row(try row.block_span(3, 2))` を使うと、回転前に東へ数えて 4 番目と 5 番目のブロックを残せます。4 番目を置き換えるには `edit.row(try row.block_span(3, 1, some(stone)))` を使います。単一のブロックのオフセットは 0 です。結果には `expect` が残り、状態が変わったときだけブロックエンティティのデータが取り除かれます。チェストの向きを変えて中身を残すには、`data: row.data.copy()` でデータを戻してください。
+
+`calcite.world_tools` の `tree_rows(bytes, origin)` は、空気を含む `live_tree` の既存の結果を順に読み取ります。`origin` に苗木の位置を指定するとワールド座標が、省略すると相対位置が得られます。`live_tree` を呼ぶとワールドの乱数生成器が進みますが、行を読み取るだけでは進みません。行に含まれるのはブロックの状態だけなので、ミツバチの巣は空になります。
 
 ある範囲を生成されたときの状態に戻すには、上の設定の `like` を使う `world_like` で一時的なワールドを開き、同じ範囲に `copy_area` を使います。行を動かさずに元のワールドへ貼り付け、`world_delete` で一時的なワールドを削除します。`dynamic_worlds` の権限が必要です。
 
@@ -843,12 +888,18 @@ pub fn go_on(ctx: GlobalCtx) ! AbiError {
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
-| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | セクション全体のステートとバイオーム。`ChunkSection` として返します。 | `out_of_region`、`not_found`。 |
-| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | セクション全体を置き換え、ライティングを再計算してクライアントに送信します。`world_write` が必要です。 | `out_of_region`、`not_found`。 |
-| `chunk_at(world, chunk_x, chunk_z)` | チャンク座標にあるチャンク。その NBT、[レコード](data-and-config.md#owners-and-lifetimes)、タスクに使います。 | `out_of_region`、`not_found`。サーバーのチャンクハンドルが足りないときは `budget_exceeded`。 |
+| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | セクション全体のステートとバイオーム。`ChunkSection` として返します。 | チャンク座標が -134217728 から 134217727 の範囲外の場合、またはセクションがワールドの上や下にある場合は `bad_argument`。`out_of_region`、`not_found`。 |
+| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | セクション全体を置き換え、ライティングを再計算してクライアントに送信します。`world_write` が必要です。 | チャンク座標が -134217728 から 134217727 の範囲外の場合、セクションがワールドの上や下にある場合、または存在しないブロックステートやバイオームの番号がある場合は `bad_argument`。`states` や `biomes` の長さが誤っている場合、または `reserved` が 0 でない場合は `bad_layout`。`out_of_region`、`not_found`。 |
+| `chunk_at(world, chunk_x, chunk_z)` | チャンク座標にあるチャンク。その NBT、[レコード](data-and-config.md#owners-and-lifetimes)、タスクに使います。 | チャンク座標が -134217728 から 134217727 の範囲外なら `bad_argument`。`out_of_region`、`not_found`。サーバーのチャンクハンドルが足りないときは `budget_exceeded`。 |
 | `chunk_nbt_read(chunk)` | Anvil が保存する形式のチャンクの NBT。`scratch_read` で読むスクラッチバッファに入ります。 | `out_of_region`、`not_found`。無効になったチャンクハンドルは `stale_handle`。スクラッチバッファが多すぎると `budget_exceeded`。 |
 
 ブロックエンティティとチャンクデータの操作には、通常のリージョン呼び出しと、そのリージョン内の完全に読み込まれたチャンクが必要です。書き込みは成功後に反映され、読み取りには確定済みのデータが返ります。`chunk_at` が返すハンドルは呼び出しをまたいで保持できます。チャンクイベントのハンドルはコールバック中のみ有効です。読み取りのたびに、呼び出し元のリージョンにチャンクが完全に読み込まれているか確認します。非圧縮の Anvil NBT は `scratch_read` で読み取り、`scratch_free` で解放します。
+
+リージョンまたは `whole_world` の呼び出しでは、`calcite.chunk_view.ChunkView` で読み込み済みチャンクのコピーを保持できます。1 セクションだけなら `sy = y >> 4` として `ChunkView.section(ctx, world, cx, sy, cz)` を使います。`ChunkView.capture(ctx, world, cx, cz)` は全セクションを順に読み取ります。どちらも地形をロードしません。途中で読み取りに失敗すると取得全体が失敗します。
+
+`state(x, y, z)` と `biome(x, y, z)` は 0 から 15 のローカル X、Z 座標とワールドの Y 座標を取ります。コピーの範囲外なら `none` を返します。`section_non_air(sy)` はセクション内の空気以外のブロック数を返します。`contains_state` と `contains_biome` はコピーを検索します。これらの操作でワールドを再度読み取ることはありません。
+
+列の高さが必要なら `capture` の最後の引数に `some(HEIGHTMAP_WORLD_SURFACE)` を渡します。読み取りが 256 回増えます。`top_y(x, z)` は条件に合う最も高いブロックの 1 つ上の Y 座標を返します。高さマップがない場合やチャンクの範囲外では `none` を返します。
 
 ## 選択範囲の反転と回転 {#mirror-and-rotate-a-selection}
 

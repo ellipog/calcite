@@ -94,7 +94,7 @@ pub fn roll(ctx: GlobalCtx) -> Text ! Text {
 Digite `restart` no console. O log diz:
 
 ```text
-Loaded plugin greeter 0.1.0 (native)
+Plugin greeter 0.1.0 (native)
 ```
 
 Digite `roll` no console, ou `/roll` no jogo:

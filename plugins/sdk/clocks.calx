@@ -1,0 +1,250 @@
+/// Data-pack clocks and timelines. A clock definition names a clock. Its
+/// running state belongs to the server and is never written into the pack.
+module clocks
+
+import calcite.{AbiError, LiveCtx, STATUS_NOT_FOUND}
+import pack_entries.{bad_entry, json_field, json_optional, json_whole, pack_path, pack_value, resource_key}
+import std.json.{Json}
+
+pub struct WorldClock {
+    pub id: String
+}
+
+impl WorldClock {
+    pub fn path(self) -> String ! AbiError {
+        return try pack_path("world_clock", self.id)
+    }
+
+    /// The world_clock file is an empty record.
+    pub fn json(self) -> Json ! AbiError {
+        _ = try resource_key(self.id)
+        return Json.Object(LinkedMap<String, Json>())
+    }
+
+    pub fn read(id: String, value: Json) -> WorldClock ! AbiError {
+        let Json.Object(_) = value else fail bad_entry()
+        return WorldClock { id: try resource_key(id) }
+    }
+
+    pub fn live(ctx: LiveCtx, id: String) -> WorldClock ! AbiError {
+        return try WorldClock.read(id, try pack_value(ctx, "world_clock", id))
+    }
+}
+
+fn ticks_of(value: Json) -> i32 ! AbiError {
+    let n = try json_whole(value)
+    if n < 0 or n > i64(i32.MAX) { fail bad_entry() }
+    return i32.wrap(n)
+}
+
+fn check_period(period: i32?) ! AbiError {
+    if let length = period {
+        if length <= 0 { fail bad_entry() }
+    }
+}
+
+pub struct TimeMarker {
+    pub ticks: i32
+    pub show_in_commands: bool = false
+}
+
+impl TimeMarker {
+    fn check(self, period: i32?) ! AbiError {
+        if self.ticks < 0 { fail bad_entry() }
+        if let length = period {
+            if self.ticks >= length { fail bad_entry() }
+        }
+    }
+
+    fn read(value: Json) -> TimeMarker ! AbiError {
+        if value.as_f64() != none { return TimeMarker { ticks: try ticks_of(value) } }
+        let tick = try ticks_of(try json_field(value, "ticks"))
+        var shown = false
+        if let v = json_optional(value, "show_in_commands") {
+            let flag = v.as_bool() else fail bad_entry()
+            shown = flag
+        }
+        return TimeMarker { ticks: tick, show_in_commands: shown }
+    }
+
+    fn json(self) -> Json {
+        if not self.show_in_commands { return Json.Int(i64(self.ticks)) }
+        var m = LinkedMap<String, Json>()
+        m.insert("ticks", Json.Int(i64(self.ticks)))
+        m.insert("show_in_commands", Json.Bool(true))
+        return Json.Object(m)
+    }
+}
+
+// Keep the original attribute-specific values. The server checks each
+// attribute's modifier, easing and value codec when loading the pack.
+fn check_track(track: Json, period: i32?) ! AbiError {
+    let Json.Array(frames) = try json_field(track, "keyframes") else fail bad_entry()
+    if frames.is_empty() { fail bad_entry() }
+    // A run of equal ticks has at most two repeats, including the
+    // boundary from the last frame back to the first.
+    let last = try ticks_of(try json_field(frames[frames.len() - 1], "ticks"))
+    var previous = -1
+    var repeats = 0
+    for frame in frames {
+        let tick = try ticks_of(try json_field(frame, "ticks"))
+        _ = try json_field(frame, "value")
+        if tick < previous { fail bad_entry() }
+        if let length = period {
+            // A last keyframe at the end of the period is legal.
+            if tick > length { fail bad_entry() }
+        }
+        if tick == previous or (previous == -1 and last == tick) {
+            repeats += 1
+            if repeats > 2 { fail bad_entry() }
+        } else {
+            repeats = 0
+        }
+        previous = tick
+    }
+    if let part = json_optional(track, "modifier") {
+        let name = part.as_str() else fail bad_entry()
+        if name.is_empty() { fail bad_entry() }
+    }
+    if let ease = json_optional(track, "ease") {
+        if let Json.Str(name) = ease {
+            if name.is_empty() { fail bad_entry() }
+        } else {
+            let Json.Array(points) = try json_field(ease, "cubic_bezier") else fail bad_entry()
+            if points.len() != 4 { fail bad_entry() }
+            for i in 0..points.len() {
+                let f = points[i].as_f64() else fail bad_entry()
+                let v = f32.nearest(f)
+                if not v.is_finite() or ((i == 0 or i == 2) and (v < 0.0f32 or v > 1.0f32)) { fail bad_entry() }
+            }
+        }
+    }
+}
+
+fn checked_tracks(tracks: LinkedMap<String, Json>, period: i32?) -> LinkedMap<String, Json> ! AbiError {
+    var out = LinkedMap<String, Json>()
+    for (name, track) in tracks {
+        let id = try resource_key(name)
+        if out.contains(id) { fail bad_entry() }
+        try check_track(track, period)
+        out.insert(id, track.copy())
+    }
+    return out
+}
+
+pub struct Timeline {
+    /// The world_clock key that drives this timeline.
+    pub clock: String
+    /// None for a timeline with no repetition.
+    pub period_ticks: i32? = none
+    /// Environment attribute keys and their original data-pack tracks.
+    pub tracks: LinkedMap<String, Json> = LinkedMap<String, Json>()
+    time_markers: LinkedMap<String, TimeMarker> = LinkedMap<String, TimeMarker>()
+}
+
+impl Timeline {
+    pub fn path(id: String) -> String ! AbiError {
+        return try pack_path("timeline", id)
+    }
+
+    /// Insertion checks the current period and rejects a duplicate key,
+    /// including two spellings of a key in the default namespace.
+    pub fn add_marker(mut self, name: String, ticks: i32, show_in_commands: bool = false) ! AbiError {
+        let id = try resource_key(name)
+        if self.time_markers.contains(id) { fail bad_entry() }
+        let marker = TimeMarker { ticks: ticks, show_in_commands: show_in_commands }
+        try marker.check(self.period_ticks)
+        self.time_markers.insert(id, marker)
+    }
+
+    pub fn remove_marker(mut self, name: String) -> bool ! AbiError {
+        return self.time_markers.remove(try resource_key(name)) != none
+    }
+
+    /// A snapshot in definition order.
+    pub fn markers(self) -> LinkedMap<String, TimeMarker> {
+        return self.time_markers.copy()
+    }
+
+    /// One marker, or none for a key this timeline doesn't define.
+    pub fn marker(self, name: String) -> TimeMarker? ! AbiError {
+        return self.time_markers.get(try resource_key(name))
+    }
+
+    // The tick of a marker this timeline has to have, for the calls that need one.
+    fn marker_tick(self, name: String) -> i64 ! AbiError {
+        let found = (try self.marker(name)) else fail AbiError { code: STATUS_NOT_FOUND }
+        try found.check(self.period_ticks)
+        return i64(found.ticks)
+    }
+
+    /// Pass ticks of this timeline's clock, as in WorldState.time when the
+    /// timeline runs on that world's default clock.
+    pub fn current_ticks(self, total: i64) -> i64 ! AbiError {
+        try check_period(self.period_ticks)
+        let period = self.period_ticks else return total
+        return total % i64(period)
+    }
+
+    /// Whether the timeline is at this marker. A key it doesn't define gives not_found.
+    pub fn occurs_at(self, name: String, total: i64) -> bool ! AbiError {
+        return (try self.marker_tick(name)) == (try self.current_ticks(total))
+    }
+
+    /// The target of time set. Repeating markers advance a full period when
+    /// already reached. A one-time marker always gives its absolute tick. A key
+    /// this timeline doesn't define gives not_found.
+    pub fn resolve_to(self, name: String, total: i64) -> i64 ! AbiError {
+        let tick = try self.marker_tick(name)
+        let period = self.period_ticks else return tick
+        let difference = tick - (try self.current_ticks(total))
+        let advance = if difference > 0 { difference } else { i64(period) + difference }
+        if total > i64.MAX - advance { fail bad_entry() }
+        return total + advance
+    }
+
+    pub fn json(self) -> Json ! AbiError {
+        try check_period(self.period_ticks)
+        var m = LinkedMap<String, Json>()
+        m.insert("clock", Json.Str(try resource_key(self.clock)))
+        if let period = self.period_ticks { m.insert("period_ticks", Json.Int(i64(period))) }
+        if not self.time_markers.is_empty() {
+            var markers = LinkedMap<String, Json>()
+            for (id, marker) in self.time_markers {
+                try marker.check(self.period_ticks)
+                markers.insert(id.copy(), marker.json())
+            }
+            m.insert("time_markers", Json.Object(markers))
+        }
+        if not self.tracks.is_empty() {
+            m.insert("tracks", Json.Object(try checked_tracks(self.tracks, self.period_ticks)))
+        }
+        return Json.Object(m)
+    }
+
+    pub fn read(value: Json) -> Timeline ! AbiError {
+        let clock = (try json_field(value, "clock")).as_str() else fail bad_entry()
+        var out = Timeline { clock: try resource_key(clock) }
+        if let period = json_optional(value, "period_ticks") {
+            out.period_ticks = some(try ticks_of(period))
+            try check_period(out.period_ticks)
+        }
+        if let raw = json_optional(value, "time_markers") {
+            let Json.Object(markers) = raw else fail bad_entry()
+            for (id, item) in markers {
+                let marker = try TimeMarker.read(item)
+                try out.add_marker(id, marker.ticks, marker.show_in_commands)
+            }
+        }
+        if let raw = json_optional(value, "tracks") {
+            let Json.Object(tracks) = raw else fail bad_entry()
+            out.tracks = try checked_tracks(tracks, out.period_ticks)
+        }
+        return out
+    }
+
+    /// Read the source file, including tracks only the server uses.
+    pub fn live(ctx: LiveCtx, id: String) -> Timeline ! AbiError {
+        return try Timeline.read(try pack_value(ctx, "timeline", id))
+    }
+}

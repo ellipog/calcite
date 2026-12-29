@@ -1,0 +1,134 @@
+/// Read the player's history twice, before and after a change of mode and spawn.
+module test.plugin_player_history
+
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, stopped}
+import test.support.plugin_fixture.{
+    build_plugin, case_workers, fixture_runtimes, published, recorded_with_data, replayed_with_data, run_child_on, typed,
+}
+
+const CODE: str = #"
+import calcite.{GAME_MODE_CREATIVE, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text, one_tag}
+import calcite.player_history.{PlayerHistory}
+import std.nbt.{Tag}
+
+@plugin(id: "history", api: "1.72")
+pub struct History {
+    inspect: Inspect
+}
+
+@command("inspect")
+pub fn inspect(ctx: RegionCtx, src: Source, step: String) -> Text ! Text {
+    let me = src.player() else fail Text.plain("player required")
+    let now = try PlayerHistory.read(ctx, me)
+    if step == "fresh" {
+        assert(now.last_death == none and now.respawn == none)
+        assert(now.warnings.level == 0 and now.warnings.cooldown == 0)
+        assert(not now.seen_credits and now.score == 0 and now.sleep_ticks == 0)
+        assert(now.exhaustion >= 0.0f32)
+    } else {
+        assert(now.previous_game_mode == some(GAME_MODE_CREATIVE))
+        let bed = now.respawn else fail Text.plain("missing spawn")
+        assert(bed.block.dimension == "minecraft:overworld")
+        assert(bed.block.pos.x == -5 and bed.block.pos.y == -60 and bed.block.pos.z == 11)
+        assert(bed.yaw == 90.0f32 and bed.pitch == -10.0f32 and bed.forced)
+        let entity = try ctx.player_entity(me)
+        let Tag.Compound(fields) = try one_tag(try ctx.entity_nbt_read(entity)) else fail Text.plain("expected a compound")
+        var data = fields.copy()
+        var last = LinkedMap<String, Tag>()
+        last.insert(String("dimension"), Tag.String("test:sky"))
+        last.insert(String("pos"), Tag.IntArray([9, -37, 14]))
+        data.insert(String("LastDeathLocation"), Tag.Compound(last.copy()))
+        data.insert(String("Score"), Tag.Int(-1))
+        data.insert(String("SleepTimer"), Tag.Short(83))
+        data.insert(String("seenCredits"), Tag.Byte(1))
+        data.insert(String("foodExhaustionLevel"), Tag.Float(1.5f32))
+        var tracker = LinkedMap<String, Tag>()
+        tracker.insert(String("warning_level"), Tag.Int(2))
+        tracker.insert(String("ticks_since_last_warning"), Tag.Int(345))
+        tracker.insert(String("cooldown_ticks"), Tag.Int(67))
+        data.insert(String("warden_spawn_tracker"), Tag.Compound(tracker))
+        _ = data.remove("previousPlayerGameType")
+        var spawn = last.copy()
+        spawn.insert(String("yaw"), Tag.Float(13.5f32))
+        spawn.insert(String("pitch"), Tag.Float(-2.5f32))
+        data.insert(String("respawn"), Tag.Compound(spawn))
+        let ok(saved) = PlayerHistory.from_nbt(Tag.Compound(data.copy())) else fail Text.plain("unreadable snapshot")
+        assert(saved.previous_game_mode == none and saved.seen_credits and saved.score == -1)
+        assert(saved.exhaustion == 1.5f32 and saved.sleep_ticks == 83)
+        assert(saved.warnings.level == 2 and saved.warnings.since_warning == 345 and saved.warnings.cooldown == 67)
+        let place = saved.last_death else fail Text.plain("missing last death")
+        assert(place.dimension == "test:sky" and place.pos.y == -37)
+        let home = saved.respawn else fail Text.plain("missing ordinary spawn")
+        assert(not home.forced and home.pitch == -2.5f32)
+        last.insert(String("pos"), Tag.IntArray([1, 2]))
+        data.insert(String("LastDeathLocation"), Tag.Compound(last))
+        if let ok(_) = PlayerHistory.from_nbt(Tag.Compound(data.copy())) { fail Text.plain("short position") }
+        _ = data.remove("LastDeathLocation")
+        data.insert(String("respawn"), Tag.Int(1))
+        if let ok(_) = PlayerHistory.from_nbt(Tag.Compound(data.copy())) { fail Text.plain("wrong spawn tag") }
+        _ = data.remove("respawn")
+        _ = data.remove("SleepTimer")
+        if let ok(_) = PlayerHistory.from_nbt(Tag.Compound(data)) { fail Text.plain("missing sleep timer") }
+        assert(now.last_death == none and now.score == 0)
+    }
+    return Text.plain("checked {step}")
+}
+"#
+
+fn scene(rig: mut Rig) {
+    let alex = rig.join("Alex")
+    let fresh = typed(mut rig, alex, "history:inspect fresh")
+    assert(fresh.contains("checked fresh"), fresh)
+    rig.console("gamemode creative Alex")
+    rig.console("gamemode survival Alex")
+    let placed = answer(mut rig, "spawnpoint Alex -5 -60 11 90 -10")
+    assert(placed.contains("Alex") and placed.contains("-5"), placed)
+    rig.tick()
+    let later = typed(mut rig, alex, "history:inspect later")
+    assert(later.contains("checked later"), later)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_HISTORY_RECORD") {
+        set_workers(case_workers())
+        let (start, _) = recorded_with_data(dir.copy(), ["history"], join(dir.copy(), "world"), exists("{dir}/plugins/history.wasm"))
+        var rig = start
+        scene(mut rig)
+        stopped(mut rig)
+        _ = rig.server.take_logs()
+        write(join(dir, "inputs"), rig.server.take_log())!
+        return
+    }
+    if let dir = variable("CALCITE_HISTORY_REPLAY") {
+        let workers = case_workers()
+        set_workers(workers)
+        var server = replayed_with_data(dir.copy(), ["history"], join(dir.copy(), "world-{workers}"), exists("{dir}/plugins/history.wasm"))
+        let report = server.replay_all()
+        assert(report.same() and report.compared > 0, report.to_string())
+        return
+    }
+    let prebuilt = variable("CALCITE_HISTORY_FIXTURES")
+    let publish = "CALCITE_BUILD_HISTORY_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["history"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "history", String(CODE), "\"commands\"", runtime == "wasm", "1.72"))
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child_on("plugin_player_history", "CALCITE_HISTORY_RECORD", dir.copy(), 1, true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_player_history", "CALCITE_HISTORY_REPLAY", dir.copy(), workers, true)
+        }
+        remove_dir_all(dir)!
+        println("{runtime} player history and 1 and 4 worker replay")
+    }
+    println("ok")
+}

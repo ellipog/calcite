@@ -1,0 +1,96 @@
+/// An ordered pass over a generator's own terrain, one window of chunks at a time. The world keeps
+/// the order in its generator config, so a retry can rebuild both the neighboring writes and the
+/// random stream. Windows share no writes: a feature that crosses a window's edge can be cut off
+/// there.
+module population
+
+import calcite.{AbiError, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, WorldgenCtx}
+import std.bytes.{i32_le, put_i32_le}
+
+/// One fresh instance per pass. Keep the terrain, random stream and pending work here. Seed the
+/// stream from `worldgen_raw_seed` and the window's `x` and `z`: with the seed alone every window
+/// comes out the same.
+pub interface Populator {
+    fn populate(mut self, x: i32, z: i32) ! AbiError
+}
+
+/// The output rectangle in chunk coordinates. Origins may also lie one chunk outside it.
+pub struct Window {
+    pub x: i32
+    pub z: i32
+    pub width: i32
+    pub depth: i32
+    origins: List<(i32, i32)>
+}
+
+impl Window {
+    /// Run every origin before returning any result. Discard the partial pass on error.
+    pub fn run<P: Populator>(self, terrain: own P) -> P ! AbiError {
+        var state = terrain
+        for (x, z) in self.origins { try state.populate(x, z) }
+        return state
+    }
+}
+
+// Version, grid anchor X and Z as little-endian i32s, width and depth as bytes,
+// then pairs of byte offsets biased by one to include the ring around the window.
+const HEADER: usize = 11
+const LIMIT: usize = 65536
+
+/// Offer these bytes with worldgen_config_offer. Width and depth are 1 to 254 chunks.
+/// Give each origin once relative to the first output chunk, from (-1, -1) through
+/// (width, depth) inclusive. Leave out origins that shouldn't run. There can be up to 32762.
+pub fn population_config(x: i32, z: i32, width: i32, depth: i32, origins: List<(i32, i32)>) -> List<u8> ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+    if width < 1 or width > 254 or depth < 1 or depth > 254 or origins.is_empty() or origins.len() > (LIMIT - HEADER) / 2 { fail bad }
+    var bytes: List<u8> = [1]
+    put_i32_le(mut bytes, x)
+    put_i32_le(mut bytes, z)
+    bytes.push(u8.wrap(width))
+    bytes.push(u8.wrap(depth))
+    for (dx, dz) in origins {
+        if dx < -1 or dx > width or dz < -1 or dz > depth { fail bad }
+        bytes.push(u8.wrap(dx + 1))
+        bytes.push(u8.wrap(dz + 1))
+    }
+    // Apply the same checks to new plans and saved ones, including duplicate origins.
+    if let err(_) = window(bytes, x, z) { fail bad }
+    return bytes
+}
+
+// Floor toward negative infinity even across zero. Check the ring before narrowing.
+fn first(coord: i32, anchor: i32, size: i32) -> i32 ! AbiError {
+    let offset = (i64(coord) - i64(anchor)) % i64(size)
+    let start = i64(coord) - (offset + i64(size)) % i64(size)
+    if start <= -2147483648i64 or start + i64(size) > 2147483647i64 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    return i32.wrap(start)
+}
+
+/// Read the world's order on each call. A different dimension may have kept another one.
+pub fn for_stage(ctx: WorldgenCtx) -> Window ! AbiError {
+    let stage = try ctx.worldgen_stage()
+    return try window(try ctx.worldgen_config(), stage.chunk_x, stage.chunk_z)
+}
+
+/// Decode a plan embedded in a larger config or run it offline. Check the whole pass
+/// before the first origin can touch the terrain.
+pub fn window(bytes: List<u8>, chunk_x: i32, chunk_z: i32) -> Window ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_LAYOUT }
+    if bytes.len() <= HEADER or bytes.len() > LIMIT or (bytes.len() - HEADER) % 2 != 0 or bytes[0] != 1 { fail bad }
+    let width = i32(bytes[9])
+    let depth = i32(bytes[10])
+    if width < 1 or width > 254 or depth < 1 or depth > 254 { fail bad }
+    let x = try first(chunk_x, i32_le(bytes, 1), width)
+    let z = try first(chunk_z, i32_le(bytes, 5), depth)
+    var seen = Set<i32>()
+    var origins = List<(i32, i32)>()
+    for i in 0usize..(bytes.len() - HEADER) / 2 {
+        let dx = bytes[HEADER + 2 * i]
+        let dz = bytes[HEADER + 2 * i + 1]
+        let key = (i32(dx) << 8) | i32(dz)
+        if i32(dx) > width + 1 or i32(dz) > depth + 1 or seen.contains(key) { fail bad }
+        seen.insert(key)
+        origins.push((x + (i32(dx) - 1), z + (i32(dz) - 1)))
+    }
+    return Window { x: x, z: z, width: width, depth: depth, origins: origins }
+}

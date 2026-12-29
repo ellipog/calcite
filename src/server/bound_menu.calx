@@ -1,0 +1,72 @@
+/// Check the server's proposed menu state before committing slots or effects.
+/// The inventory and its cursor stay with the player. Even a personal crafting
+/// grid can consume a stack, so it is outside that boundary.
+module server.bound_menu
+
+import java.uuid.{Uuid}
+import nbt.tag.{Tag}
+import registry.components.{ItemCodecs}
+import world.inventory.{Inventory, MENU_SLOTS, OFFHAND, armor}
+import world.item_binding.{allowed, bound}
+import world.menu.{Clicker, Effect, add_item, count_of, same_held_components}
+
+fn record(delta: mut List<(Tag, i32)>, stack: Tag?, sign: i32, owner: Uuid) -> bool {
+    let held = stack else return true
+    if not bound(held) { return true }
+    if not allowed(held, owner) { return false }
+    let amount = sign * count_of(stack)
+    for i in 0..delta.len() {
+        if same_held_components(delta[i].0, held) {
+            delta[i].1 += amount
+            return true
+        }
+    }
+    delta.push((held.copy(), amount))
+    return true
+}
+
+// Borrow the stack. Inventory.menu_slot would copy even an ordinary shulker.
+fn record_slot(delta: mut List<(Tag, i32)>, inv: Inventory, slot: usize, sign: i32, owner: Uuid) -> bool {
+    if inv.menu_slot_is_empty(slot) { return true }
+    if slot < 9 { return record(mut delta, inv.equipment[armor(slot)], sign, owner) }
+    if slot == 45 { return record(mut delta, inv.equipment[OFFHAND], sign, owner) }
+    let n = if slot < 36 { slot } else { slot - 36 }
+    return record(mut delta, inv.items[n], sign, owner)
+}
+
+pub fn keeps_bound(before: Inventory, after: Inventory, owner: Uuid, fx: List<Effect>, items: ItemCodecs, old_cursor: Tag?, cursor: Tag?, copying: bool = false) -> bool {
+    for e in fx {
+        let drops = match e {
+            Effect.Dropped(stack, _) => bound(stack),
+            Effect.Thrown(stack) => bound(stack),
+            _ => false,
+        }
+        if drops { return false }
+    }
+    var delta = List<(Tag, i32)>()
+    if before.revision != after.revision {
+        for slot in 5usize..MENU_SLOTS {
+            if before.slot_rev(slot) == after.slot_rev(slot) { continue }
+            if not record_slot(mut delta, before, slot, -1, owner) or not record_slot(mut delta, after, slot, 1, owner) {
+                return false
+            }
+        }
+    }
+    if not record(mut delta, old_cursor, -1, owner) or not record(mut delta, cursor, 1, owner) {
+        return false
+    }
+    // A split, merge or equip keeps the count of each distinct bound stack.
+    // Owners can recover a stack in storage, but cannot make creative copies.
+    for (_, change) in delta {
+        if change < 0 or (copying and change > 0) { return false }
+    }
+    if let held = cursor {
+        // Closing the menu must have room to put the cursor back. Check with
+        // finite materials even in creative, where add_item discards overflow.
+        if bound(held) {
+            var returned = after.copy()
+            if add_item(mut returned, held, items, Clicker {}) != none { return false }
+        }
+    }
+    return true
+}
