@@ -47,7 +47,7 @@ int32_t calcite_v1_config_write_default(uint64_t ctx, const uint8_t* toml_ptr, s
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 450 | 1.66 | region, global, server, live | `ore_settings` | `core` | プロトコルバージョンに非依存 |
+| 450 | 1.68 | region, global, server, live | `ore_settings` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_ore_setting(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);

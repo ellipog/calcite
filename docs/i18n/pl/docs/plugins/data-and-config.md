@@ -122,7 +122,7 @@ Host odczytuje plik podczas wczytywania wtyczki i ponownie przy [zmianie jej wer
 
 ## Ustawienia ukrywania rud na serwerze {#server-ore-settings}
 
-Poproś o `commands` i `ore_settings` w `plugin.toml` (`api_version = "1.66"`), a właściciela poproś o [jawne nadanie uprawnienia](../guide/configuration.md#anti-xray). Zezwól na wykonywanie polecenia tylko administratorom. W funkcji obsługi polecenia w zakresie regionu, globalnym lub serwera użyj `try ctx.ore_setting("hide-ores", "true")`. Każdy klucz podaj najwyżej raz w jednym poleceniu.
+Poproś o `commands` i `ore_settings` w `plugin.toml` (`api_version = "1.68"`), a właściciela poproś o [jawne nadanie uprawnienia](../guide/configuration.md#anti-xray). Zezwól na wykonywanie polecenia tylko administratorom. W funkcji obsługi polecenia w zakresie regionu, globalnym lub serwera użyj `try ctx.ore_setting("hide-ores", "true")`. Każdy klucz podaj najwyżej raz w jednym poleceniu.
 
 `hide-ores` i `hide-ores-raycast` przyjmują `true` lub `false`. Dla `hide-ores-decoys` dozwolone są `false`, `veins`, `true` (tak samo jak `veins`) lub `full`. `hide-ores-extra-blocks` przyjmuje do 64 identyfikatorów zarejestrowanych bloków oddzielonych przecinkami, np. `vault,trial_spawner`. Pusty ciąg znaków czyści listę. Limit wynosi 4096 bajtów z przestrzeniami nazw.
 

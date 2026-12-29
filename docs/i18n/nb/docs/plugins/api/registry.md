@@ -11,7 +11,7 @@ En plugin registrerer oppføringer når den lastes inn. Nye ID-er legges til sis
 
 ## registry_register
 
-Registrerer en oppføring når pluginen lastes inn. Verdenen lagrer ID-en med navnerom. Med `reconfigure` kan samme plugin deklarere et item på nytt med kompatible endringer i standardverdiene, `swings` eller `breaks_blocks` og beholde handlet.
+Registrerer en oppføring når pluginen lastes inn. Verdenen lagrer ID-en med navnerom. Med `reconfigure` kan samme plugin deklarere et item på nytt med kompatible endringer i standardverdiene, `swings` eller `breaks_blocks` og beholde handlet. For et item med et vanilla-item som grunnlag kan du bruke `reloadable:1b` for å erstatte definisjonen eller `{retired:1b}` for å reservere ID-en for lagrede stabler.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

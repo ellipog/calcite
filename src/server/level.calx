@@ -135,6 +135,7 @@ import world.furnace.{campfire_tick, furnace_tick}
 import world.hopper.{touch as hopper_changed, reached_may, reached_side, reached_size, reached_slots, set_reached_slot}
 import world.hopper.{Hoppers, cart_pulls, container_size, container_slot, crafter_puts, distribute_to_container, hopper_inside, hopper_tick_eject, hopper_tick_suck, output_of, replace_container_slot, set_container_slot}
 import world.infested.{Infested}
+import world.item_binding.{bound as is_bound}
 import world.inside.{GatewayExit, Gateways, Rain}
 import world.post_process.{post_process}
 import world.upgrade_data.{upgrade_chunk}
@@ -2394,7 +2395,10 @@ pub enum ChunkPacket {
 // chunk data) until it's compressed, and its frame's body once it is, with the threshold it's
 // compressed with. Its version tells it from a packet kept for the chunk before, whose body may
 // come back late. What it sends of the chunk's block entities, written out, `entities`, tells
-// whether it's still the packet the chunk would make (CAL-1350). `view` is the packet as a
+// whether it's still the packet the chunk would make (CAL-1350); `be_dirty` is set whenever any
+// input to `sent_infos` in the chunk may have changed (block-entity mutations mark it, and
+// `live_vib_chunks`/`brushing` are checked directly in `packet_with`) so unchanged hits skip
+// re-serializing `sent_infos`. `view` is the packet as a
 // client sent custom blocks as vanilla ones has it, once one has been sent it, and `view_body` its
 // frame's body once a codec thread translated and compressed it, with `view_threshold`.
 // What a chunk's packets send as another but to a player near it, with anti-xray's `near`
@@ -2500,6 +2504,7 @@ struct Kept {
     threshold: i32
     version: u64
     entities: List<u8>
+    be_dirty: bool = false
     // `packet_made` and `packet_missing` as it was made.
     made: i64 = -1
     missing: u8 = 0
@@ -5450,6 +5455,7 @@ pub struct Level {
     idle_excluded: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
     current_ticker_pos: usize = 0
     furnace_cooking_valid: OpenHashMap<i64, i64> = OpenHashMap<i64, i64>()
+    pub packet_be_fast_hits: u64 = 0
     wire_ok_pos: List<i64> = List<i64>()
     wire_ok_edits: List<u64> = List<u64>()
     wire_ok_rev: List<u64> = List<u64>()
@@ -5723,6 +5729,7 @@ impl Level {
 
     fn flush_hoppers(mut self) {
         for k in self.columns.flush_hoppers() {
+            self.mark_packet_be_dirty(k)
             self.mark_terrain_blocks_only(k)
         }
     }
@@ -6731,8 +6738,17 @@ impl Level {
         }
     }
 
+    fn mark_packet_be_dirty(mut self, k: i64) {
+        if not self.packets.is_empty() {
+            if let kept = mut self.packets.find(k) {
+                kept.be_dirty = true
+            }
+        }
+    }
+
     fn mark_terrain_dirty(mut self, k: i64) {
         self.columns.invalidate_block_entities_chunk(k)
+        self.mark_packet_be_dirty(k)
         self.terrain_revision += 1
         self.mark_weather_chunk(k)
         if not self.columns.terrain_dirty_all {
@@ -6786,6 +6802,7 @@ impl Level {
 
     fn mark_terrain_be_at(mut self, k: i64, pos: BlockPos) {
         self.columns.invalidate_block_entity_at(k, pos)
+        self.mark_packet_be_dirty(k)
         self.mark_terrain_blocks_only(k)
     }
 
@@ -6793,6 +6810,11 @@ impl Level {
         self.terrain_revision += 1
         self.weather_config_revision += 1
         self.columns.clear_shared_block_entities()
+        if not self.packets.is_empty() {
+            for kept in mut self.packets.values() {
+                kept.be_dirty = true
+            }
+        }
         self.columns.terrain_dirty_all = true
         self.columns.terrain_dirty.clear()
         self.columns.terrain_level.clear()
@@ -18597,6 +18619,9 @@ impl Level {
     // inventory mutation on a non-empty hopper does not change its `TransferCooldown`).
     fn note_inventory_mutated_keep_cooldown(mut self, p: i64) {
         if self.changes.data { self.note_data(p) }
+        if not self.packets.is_empty() {
+            self.mark_packet_be_dirty(BlockPos.unpack(p).chunk().pack())
+        }
         self.wake_idle_ticker(p)
         if not self.furnace_cooking_valid.is_empty() {
             _ = self.furnace_cooking_valid.remove(p)
@@ -19645,6 +19670,8 @@ impl Level {
     pub fn replace_loot(mut self, fresh: own Shared<Loot>?) {
         self.flush_hoppers()
         self.clear_hopper_sleep()
+        self.last_max_stack_id = String()
+        self.last_max_stack_limit = 0
         self.cooking_examples.clear()
         self.furnace_cooking_valid.clear()
         self.simple_drop_cache.clear()
@@ -22907,8 +22934,16 @@ impl Level {
         if self.block_entity_ids.is_empty() {
             self.block_entity_ids = block_entity_ids()
         }
-        if self.packets.contains(k) and self.packets[k].entities != infos_bytes(self.sent_infos(k)) {
-            _ = self.packets.remove(k)
+        if self.packets.contains(k) {
+            if self.packets[k].be_dirty or self.live_vib_chunks.contains(k) or not self.brushing.is_empty() {
+                if self.packets[k].entities != infos_bytes(self.sent_infos(k)) {
+                    _ = self.packets.remove(k)
+                } else {
+                    self.packets[k].be_dirty = false
+                }
+            } else {
+                self.packet_be_fast_hits += 1
+            }
         }
         if self.packets.contains(k) {
             // As it was made, however long ago.
@@ -29844,6 +29879,7 @@ impl Level {
     pub fn block_entity_changed(mut self, x: i32, y: i32, z: i32) {
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         self.columns.invalidate_block_entity_at(k, BlockPos { x: x, y: y, z: z })
+        self.mark_packet_be_dirty(k)
         self.touched_blocks_only(k)
     }
 
@@ -40034,7 +40070,7 @@ impl BlockLevel for Level {
     // two brushes fewer, none at least, its `dusted` set with flags 3 where that changes it,
     // `setBlockAndUpdate`, and the next fall back 4 ticks on. Brushed none, its brushing's
     // forgotten; else its tick 2 on.
-    fn brush_reset(mut self, x: i32, y: i32, z: i32) {
+    pub fn brush_reset(mut self, x: i32, y: i32, z: i32) {
         let k = BlockPos { x: x, y: y, z: z }.pack()
         let (count, resets, cool, hit) = self.brushing.get(k) ?? (0, 0i64, 0i64, -1)
         let shared = self.env.copy() else return
@@ -40055,7 +40091,9 @@ impl BlockLevel for Level {
             at = self.game_time + 4
         }
         if n == 0 {
-            _ = self.brushing.remove(k)
+            if self.brushing.remove(k) != none {
+                self.mark_packet_be_dirty(ChunkPos { x: x >> 4, z: z >> 4 }.pack())
+            }
             return
         }
         self.brushing.insert(k, (n, at, cool, hit))
@@ -41675,6 +41713,7 @@ impl BlockLevel for Level {
                         continue
                     }
                     let src_has_comps = src_st.contains("components")
+                    if src_has_comps and is_bound(src_items[si]) { continue }
                     if src_has_comps and has_adventure_components(src_st) {
                         return none
                     }

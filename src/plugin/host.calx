@@ -123,6 +123,7 @@ import world.light_again.{LightAgain, add_light}
 import world.pos.{pack_chunk}
 import world.entity_facts.{PEACEFUL, SUMMON, types as type_facts}
 import world.item.{ItemStack, SentStack}
+import world.item_binding.{allowed as binding_allows, bound as soulbound}
 import world.strict_stack.{strict_error}
 import world.modes.{GameType}
 import world.uuids.{uuid_of}
@@ -1157,7 +1158,21 @@ fn replace_items(entries: List<Tag>, slots: mut List<Tag?>, codecs: Shared<ItemC
     return edited
 }
 
-fn inventory_grant(player: u64, sequence: i64, payload: List<u8>, selected: u32, items: PlayerItems?, codecs: Shared<ItemCodecs>, transaction: bool = false, used: u32? = none) -> InventoryGrant ! i32 {
+// The player has already been resolved in this call's directory. Check the
+// recipient, who need not be the caller, before staging any part of the edit.
+fn can_receive(bindings: Bindings, player: u64, stack: Tag) -> bool {
+    if not soulbound(stack) { return true }
+    let directory = bindings.online else return false
+    for p in directory.value {
+        if p.info.player == player {
+            return binding_allows(stack, ProfileId.new(i64.wrap(p.info.uuid_most), i64.wrap(p.info.uuid_least)))
+        }
+    }
+    return false
+}
+
+fn inventory_grant(player: u64, sequence: i64, payload: List<u8>, selected: u32, items: PlayerItems?, bindings: Bindings, transaction: bool = false, used: u32? = none) -> InventoryGrant ! i32 {
+    let codecs = bindings.items else fail STATUS_WRONG_PHASE
     if payload.is_empty() or payload.len() > 262144 { fail STATUS_BAD_ARGUMENT }
     let ok(tag) = component_tag(payload) else fail STATUS_BAD_LAYOUT
     let held = items else fail STATUS_STALE_HANDLE
@@ -1221,7 +1236,7 @@ fn inventory_grant(player: u64, sequence: i64, payload: List<u8>, selected: u32,
         } else if after == none { continue }
         cost += EFFECT_OVERHEAD
         if let now = after {
-            if strict_error(codecs.value, now) != none { fail STATUS_BAD_ARGUMENT }
+            if not can_receive(bindings, player, now) or strict_error(codecs.value, now) != none { fail STATUS_BAD_ARGUMENT }
             var bytes = List<u8>()
             if let err(_) = now.write_any(mut bytes) { fail STATUS_BAD_ARGUMENT }
             cost += bytes.len()
@@ -1702,7 +1717,7 @@ fn checked_drops(tag: Tag, bindings: Bindings, event: u32) -> Tag ! i32 {
     for item in items {
         let Tag.Compound(_) = item else fail STATUS_BAD_ARGUMENT
         let stack = codecs.value.copied_stack(item) else fail STATUS_BAD_ARGUMENT
-        if event == EVENT_BLOCK_BREAK and broken(stack, codecs.value) { fail STATUS_BAD_ARGUMENT }
+        if soulbound(stack) or (event == EVENT_BLOCK_BREAK and broken(stack, codecs.value)) { fail STATUS_BAD_ARGUMENT }
         // A saved item has one more enclosing compound than the event list.
         if not stack.fits_depth(MAX_DEPTH - ENTITY_ITEM_DEPTH) { fail STATUS_BAD_ARGUMENT }
         drops.push(stack)
@@ -1725,6 +1740,7 @@ fn use_result(before: Tag, proposed: Tag, bindings: Bindings) -> Tag ! i32 {
         if edit.is_empty() { return proposed.copy() }
     }
     let stack = try checked_result(proposed, bindings, PLAYER_STACK_DEPTH)
+    if not can_receive(bindings, bindings.region_player, stack) { fail STATUS_BAD_ARGUMENT }
     if let Tag.Compound(b) = stack {
         if not a.contains("id") or not b.contains("id") or a["id"] != b["id"] { fail STATUS_BAD_ARGUMENT }
     } else { fail STATUS_BAD_ARGUMENT }
@@ -1753,7 +1769,7 @@ fn checked_brew(before: Tag, tag: Tag, bindings: Bindings) -> Tag ! i32 {
         var next = proposed.copy()
         if bindings.legacy_enchantments { keep_levels(previous, mut next) }
         let stack = try checked_result(next, bindings, CONTAINER_STACK_DEPTH)
-        if count_of(some(stack.copy())) != 1 { fail STATUS_BAD_ARGUMENT }
+        if soulbound(stack) or count_of(some(stack.copy())) != 1 { fail STATUS_BAD_ARGUMENT }
         results.insert(slot.copy(), stack)
     }
     return Tag.Compound(results)
@@ -1907,6 +1923,7 @@ fn changed_frame(call: EventCall, name: String, value: List<u8>, input: List<u8>
             // ground, including a partial shift-click's overflow.
             if fields.contains(name) and tag.java_equals(fields[name]) { return (input.copy(), none) }
             let stack = try checked_result(tag, bindings, ENTITY_ITEM_DEPTH)
+            if soulbound(stack) { fail STATUS_BAD_ARGUMENT }
             fields.insert(name.copy(), stack)
         } else if call.event == EVENT_PLAYER_USE_ITEM and name == "after_use" {
             let result = if let before = fields.find("item") { try use_result(before, tag, bindings) } else { fail STATUS_BAD_LAYOUT }
@@ -3198,6 +3215,8 @@ impl CoreState {
                 _ => none,
             }
             if let n = id {
+                // Retired item names still have a codec slot for saved stacks.
+                if b.custom.value.retired(registry, u32.wrap(n)) { return none }
                 return some(u32.wrap(n))
             }
         }
@@ -5882,7 +5901,7 @@ fn state_of(codec: StateCodec, text: String) -> u32? {
 // wouldn't fit in a dropped item (CAL-2537).
 fn plan_stack(codecs: ItemCodecs, stack: Tag) -> Tag? {
     let normal = codecs.copied_stack(stack) else return none
-    if not normal.fits_depth(MAX_DEPTH - ENTITY_ITEM_DEPTH) { return none }
+    if soulbound(normal) or not normal.fits_depth(MAX_DEPTH - ENTITY_ITEM_DEPTH) { return none }
     return some(normal)
 }
 
@@ -6632,6 +6651,9 @@ impl HostV1 for CoreHost {
             if usize(slot) >= slots.value.len() { return STATUS_BAD_ARGUMENT }
             let (read, stack, cost) = self.copied_slot(inventory, slot, item, self.item_codecs())
             if read != STATUS_OK { return read }
+            if let saved = stack {
+                if soulbound(saved) { return STATUS_BAD_ARGUMENT }
+            }
             var s = unsafe { state_at(self.state) }
             if not s.value.reserve(cost + 8) { return exhausted(s) }
             var e = s.value.changes()
@@ -6648,6 +6670,11 @@ impl HostV1 for CoreHost {
             var s = unsafe { state_at(self.state) }
             var e = s.value.changes()
             var status = read
+            if let saved = stack {
+                if let view = e.value.virtual_inventories[index].tracked {
+                    if ((view.put | view.take) & (1u64 << u64(slot))) != 0 and soulbound(saved) { status = STATUS_BAD_ARGUMENT }
+                }
+            }
             if status == STATUS_OK and not s.value.reserve(cost) { status = STATUS_BUDGET_EXCEEDED }
             if status == STATUS_OK {
                 e.value.virtual_inventories[index].slots[usize(slot)] = stack
@@ -6669,6 +6696,9 @@ impl HostV1 for CoreHost {
         let reserved = if let b = s.value.bindings { b.reserved_player == player } else { false }
         let conflict = if let pending = e.value.grant { pending.player == player } else { false }
         if reserved or conflict { return leave(s, e, STATUS_CONFLICT) }
+        if let saved = stack {
+            if not can_receive(s.value.bindings!, player, saved) { return leave(s, e, STATUS_BAD_ARGUMENT) }
+        }
         if not s.value.reserve(cost) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
         e.value.inventory.push(InventoryChange { player: player, slot: slot, stack: stack })
         return leave(s, e, STATUS_OK)
@@ -6737,20 +6767,15 @@ impl HostV1 for CoreHost {
         if e.value.grant != none or e.value.inventory.position(|c| c.player == player.raw) != none {
             return leave(s, e, STATUS_CONFLICT)
         }
-        var held: PlayerItems? = none
-        var bound: Shared<ItemCodecs>? = none
-        if let b = s.value.bindings {
-            held = b.items_of(player.raw)
-            bound = b.items.copy()
-        }
-        let codecs = bound else return leave(s, e, STATUS_WRONG_PHASE)
+        if s.value.bindings == none or s.value.bindings!.items == none { return leave(s, e, STATUS_WRONG_PHASE) }
+        let held = s.value.bindings!.items_of(player.raw)
         let inventory = held else return leave(s, e, STATUS_STALE_HANDLE)
         let last = match item_sequence(inventory.receipts, s.value.id) {
             ok(n) => n,
             err(status) => return leave(s, e, status),
         }
         if sequence - 1 != last { return leave(s, e, STATUS_CONFLICT) }
-        let plan = match inventory_grant(player.raw, sequence, request, selected, held, codecs, true, used) {
+        let plan = match inventory_grant(player.raw, sequence, request, selected, held, s.value.bindings!, true, used) {
             ok(g) => g,
             err(status) => return leave(s, e, status),
         }
@@ -6774,16 +6799,9 @@ impl HostV1 for CoreHost {
         if e.value.grant != none or e.value.inventory.position(|c| c.player == player.raw) != none {
             return leave(s, e, STATUS_CONFLICT)
         }
-        var held: PlayerItems? = none
-        var bound: Shared<ItemCodecs>? = none
-        if let b = s.value.bindings {
-            if b.inventories != none {
-                held = b.items_of(player.raw)
-                bound = b.items.copy()
-            }
-        }
-        let codecs = bound else return leave(s, e, STATUS_WRONG_PHASE)
-        let plan = match inventory_grant(player.raw, sequence, items, selected, held, codecs) {
+        if s.value.bindings == none or s.value.bindings!.inventories == none { return leave(s, e, STATUS_WRONG_PHASE) }
+        let held = s.value.bindings!.items_of(player.raw)
+        let plan = match inventory_grant(player.raw, sequence, items, selected, held, s.value.bindings!) {
             ok(g) => g,
             err(status) => return leave(s, e, status),
         }
@@ -6862,6 +6880,19 @@ impl HostV1 for CoreHost {
             // An anvil's own rules make its result and charge for it.
             if e.value.virtual_inventories[i].menu == "minecraft:anvil" { return leave(s, e, STATUS_UNSUPPORTED) }
             if (put | take) >> u64(e.value.virtual_inventories[i].slots.len()) != 0 { return leave(s, e, STATUS_BAD_ARGUMENT) }
+            // A button can display an owner's item. Turning that slot into
+            // storage must apply the same rule as writing it afterwards.
+            var blocked = false
+            for (slot, value) in e.value.virtual_inventories[i].slots.enumerate() {
+                if ((put | take) & (1u64 << u64(slot))) == 0 { continue }
+                if let stack = value {
+                    if soulbound(stack) {
+                        blocked = true
+                        break
+                    }
+                }
+            }
+            if blocked { return leave(s, e, STATUS_BAD_ARGUMENT) }
             tracked.put = put
             tracked.take = take
             e.value.virtual_inventories[i].tracked = some(tracked)

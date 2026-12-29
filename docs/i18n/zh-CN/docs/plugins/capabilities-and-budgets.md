@@ -46,7 +46,7 @@ deny = ["files"]
 | 原始网络钩子针对服务器发送的数据包的调用 | tick 预算，由插件在该 tick 中针对服务器发送的数据包的调用共享，与其他调用分开（[原始数据包](raw-packets.md#budget)） |
 | 其他插件对它的[服务](services.md#time)的调用，或它对[其他插件的事件](events.md#a-plugins-own-events)的处理函数 | 每次调用一个 tick 预算，与它自己在该 tick 中的调用分开计算，且不超过调用方剩余量减去 1 ms |
 | 上一层把调用交给它的 `"mob_ai"` [层](providers.md#wraps) | 插件 tick 预算的剩余部分，与它在该 tick 中的其他调用一样，且不超过调用方剩余量减去 1 ms。它的时间不计入调用方。 |
-| 带有 [live 实例](live-instance.md#limits)的插件的每次调用，上面两行的调用、世界生成、原始数据包帧、`on_load` 和 `on_unload` 除外 | 每次调用 60 秒，与 tick 预算分开计算 |
+| 带有 [live 实例](live-instance.md#limits)的插件的每次调用，上面两行的调用、世界生成、原始数据包帧、`on_load` 和 `on_unload` 除外 | 除 tick 预算外，每次调用 5 秒，或 `crash-hang-seconds` 或 `max-tick-time` 的五分之一（取较短者）。实例的 `start` 有双倍时间。 |
 | `on_load`、`on_unload`、`on_reload`，以及 `"server_started"` 和 `"server_stopping"` 处理函数 | 5 秒 |
 
 插件在某个 tick 中的调用用完 tick 预算后，它在该 tick 中之后的调用会被跳过，不算故障。消息和只运行一次的任务不会丢失：它们会[等到下一个 tick](tasks-and-messages.md#messages)。
@@ -115,7 +115,7 @@ heap-mb = 512
 
 当协议转换插件在处理某一帧时发生故障，日志行和报告还会说明它当时在处理什么：数据包、玩家以及数据包正文的大小，例如 `in play/minecraft:container_set_content to Steve, 214312 bytes`。来自旧版客户端的数据包以其在该客户端协议中的编号表示。
 
-在 `plugin-fault-window-seconds`（默认 60）之内发生 `plugin-fault-limit` 次故障（默认 5）后，插件会被禁用：它不再被调用，它的堆被释放，终端、日志和聊天中的管理员都会收到通知。由于 `/plugin reload` 只接受正在运行的插件，它会一直处于禁用状态，直到服务器重启。有世界生成正在进行的插件会在其完成后被禁用。负责权限的插件被禁用期间，只有 4 级管理员拥有插件权限，除非设置了 `plugin-permission-fallback=true`。
+在 `plugin-fault-window-seconds`（默认 60）之内发生 `plugin-fault-limit` 次故障（默认 5）后，插件会被禁用：它不再被调用，它的堆被释放，终端、日志和聊天中的管理员都会收到通知。由于 `/plugin reload` 只接受正在运行的插件，它会一直处于禁用状态，直到服务器重启。有世界生成正在进行的插件会在其完成后被禁用。负责权限的插件被停用后，在服务器重启或其他插件接管之前，只有 4 级管理员保留原本开放的插件权限。设为 `plugin-permission-fallback=true` 可改用各项权限的默认值，玩家可能因此获得原本被拒绝的权限。如果 `plugins/overrides.toml` 中的 `permissions` 指定了有效的插件 ID，但没有插件接管权限，也适用这条规则。如果启动时出现这种情况，Calcite 会在日志中记录警告。更正指定的插件 ID 后，请重启服务器。Calcite 在启动时检查此设置，重载的插件接管、继续管理或放弃权限管理时也会检查。
 
 将 `plugin-fault-limit` 设为 `0`，插件就不会因故障而被禁用，例如所有旧版本玩家都依赖的协议转换插件。若只针对一个插件，请在 `plugins/capabilities.toml` 的 `[plugins.<id>]` 下设置 `fault-limit`（0 到 1000）。对该插件而言，它会取代服务器的上限。
 

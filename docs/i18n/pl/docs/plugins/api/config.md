@@ -47,7 +47,7 @@ Zleca zmianę jednego ustawienia przy obsłudze polecenia. Gdy polecenie zakońc
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 450 | 1.66 | region, global, server, live | `ore_settings` | `core` | odporne na zmiany wersji |
+| 450 | 1.68 | region, global, server, live | `ore_settings` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_ore_setting(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);

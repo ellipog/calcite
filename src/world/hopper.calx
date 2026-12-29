@@ -37,6 +37,7 @@ import world.containers.{chest_parts, items_at, set_book}
 import world.drops.{DropLevel, loot_too_deep}
 import world.furnace.{input_set}
 import world.game_events.{post_at_block}
+import world.item_binding.{bound}
 import world.level_writer.{UPDATE_LIMIT}
 import world.loot.{Loot, LootParams}
 import world.collision.{Aabb}
@@ -308,6 +309,9 @@ fn eject<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level
     }
     for slot in 0usize..5 {
         // Its predicates its own first, which the one split off shares (CAL-764).
+        if let held = me.slots[slot] {
+            if bound(held) { continue }
+        }
         let had = count_of(me.slots[slot])
         let stack = level.adventure_marked(me.slots[slot].take()) else continue
         // Stage `removeItem(slot, 1)` locally. A pending destination can still reject its
@@ -422,7 +426,15 @@ fn pull_from<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, l
         }
         if ready {
             let moved = if whole {
-                try add_stack(f, mut level, source.kind == HOPPER, from, mut me, stack.copy(), NO_SIDE, shared.value, hoppers) == none
+                let left = try add_stack(f, mut level, source.kind == HOPPER, from, mut me, stack.copy(), NO_SIDE, shared.value, hoppers)
+                // Books over a limit that a plugin lowered go back where they don't fit.
+                if left != none and count_of(left) < had and shared.value.items.reloadable_stack(stack) {
+                    let p = source.parts[0]
+                    try set_book(f, mut level, source.state, p.x, p.y, p.z, i32.wrap(slot), left)
+                    try touch_store(f, mut level, mut source)
+                    return true
+                }
+                left == none
             } else {
                 try add_item(f, mut level, source.kind == HOPPER, from, mut me, stack, NO_SIDE, shared.value, hoppers)
             }
@@ -434,7 +446,7 @@ fn pull_from<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, l
         // Put back, `setCount`, and where it was the last, `setItem`.
         source.slots[slot] = some(stack.copy())
         try save(f, mut level, source)
-        if had == 1 {
+        if had == 1 or (whole and shared.value.items.reloadable_stack(stack)) {
             try set_item_changed(f, mut level, mut source, slot, none, some(stack.copy()))
         }
         if not ready {
@@ -493,6 +505,7 @@ fn take_item<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, l
         return false
     }
     level.put_hopper_world(w)
+    if bound(stack) { return false }
     let from = me.parts[0]
     let left = try add_stack(f, mut level, false, from, mut me, stack, NO_SIDE, shared.value, hoppers)
     var after = level.take_hopper_world() else return false
@@ -601,6 +614,8 @@ fn move_stack<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, 
         }
         let was_empty = try empty_opening(f, mut level, mut into)
         let placing = into.slots[slot] == none
+        // What is over a limit that a plugin lowered stays with the caller.
+        var over: Tag? = none
         if placing {
             // `setItem`, which makes a crafter's loot to come before it sets the slot and cuts
             // what it stores to the container's and item's limits. A chiseled bookshelf's and a
@@ -610,6 +625,9 @@ fn move_stack<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, 
             if into.kind != BOOKSHELF and into.kind != POT and into.kind != JUKEBOX {
                 let most = min(most_of(into), loot.items.max_stack_size(left.copy() ?? Tag.End))
                 if count_of(left.copy()) > most {
+                    if loot.items.reloadable_stack(put) {
+                        over = with_count(put, count_of(left) - most)
+                    }
                     put = with_count(left.copy() ?? Tag.End, most) ?? put
                 }
             }
@@ -633,6 +651,7 @@ fn move_stack<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, 
         try save(f, mut level, into)
         if placing {
             try set_item_changed(f, mut level, mut into, slot, none, left.take())
+            left = over
         }
         if was_empty and into.kind == HOPPER {
             let p = into.parts[0]
@@ -991,6 +1010,7 @@ fn is_empty(s: Store) -> bool {
 // A pot or jukebox writes a named stack instead of a slotted list. Composters
 // consume the item without saving it.
 fn fits_store(s: Store, stack: Tag, loot: Loot) -> bool {
+    if bound(stack) { return false }
     if s.kind == COMPOSTER_IN or s.kind == COMPOSTER_OUT or s.kind == COMPOSTER_FULL {
         return true
     }
@@ -1477,7 +1497,8 @@ pub fn set_container_slot<L: BlockAccess + BlockLevel + DropLevel + RandomSource
     }
     var put = stack.copy()
     if let st = stack.copy() {
-        let most = min(most_of(s), loot.items.max_stack_size(st))
+        // One over a limit that a plugin lowered is moved or changed whole.
+        let most = if loot.items.reloadable_stack(st) { most_of(s) } else { min(most_of(s), loot.items.max_stack_size(st)) }
         if count_of(stack.copy()) > most {
             put = with_count(st, most)
         }
@@ -1522,6 +1543,10 @@ pub fn reached_may<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Fa
     var s = try reach_store(f, mut level, x, y, z) else return none
     if slot >= s.slots.len() { return none }
     try open_slot(f, mut level, mut s, slot)
+    if let held = s.slots[slot] {
+        if bound(held) { return some(false) }
+    }
+    if take and bound(stack) { return some(false) }
     if let through = side {
         if worldly(s) and not slots_for(s, through).contains(slot) { return some(false) }
     }
@@ -1541,6 +1566,9 @@ pub fn set_reached_slot<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(
     var s = try reach_store(f, mut level, x, y, z) else return none
     if slot >= s.slots.len() { return none }
     if s.parts.is_empty() {
+        if let offered = stack {
+            if bound(offered) { return some(false) }
+        }
         if s.kind == COMPOSTER_OUT and stack != none { return some(false) }
         s.slots[slot] = stack.copy()
         try composter_changed(f, mut level, mut s)

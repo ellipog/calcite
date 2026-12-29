@@ -122,7 +122,7 @@ greeting = "Welcome back"
 
 ## 服务器的矿石隐藏设置 {#server-ore-settings}
 
-在 `plugin.toml` (`api_version = "1.66"`) 中申请 `commands` 和 `ore_settings`，并请服主[显式授权](../guide/configuration.md#anti-xray)。请将命令限制为仅管理员可用。在区域、全局或服务器作用域的命令处理器中调用 `try ctx.ore_setting("hide-ores", "true")`。每条命令对每个键最多设置一次。
+在 `plugin.toml` (`api_version = "1.68"`) 中申请 `commands` 和 `ore_settings`，并请服主[显式授权](../guide/configuration.md#anti-xray)。请将命令限制为仅管理员可用。在区域、全局或服务器作用域的命令处理器中调用 `try ctx.ore_setting("hide-ores", "true")`。每条命令对每个键最多设置一次。
 
 `hide-ores` 和 `hide-ores-raycast` 接受 `true` 或 `false`。`hide-ores-decoys` 接受 `false`、`veins`、`true`（等同于 `veins`）或 `full`。`hide-ores-extra-blocks` 接受最多 64 个已注册的方块 ID，用逗号分隔，例如 `vault,trial_spawner`。空字符串会清空列表。含命名空间在内，列表最多 4096 字节。
 

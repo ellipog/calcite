@@ -122,7 +122,7 @@ Hosten leser filen ved innlasting og på nytt når en [omlasting under drift](re
 
 ## Serverens innstillinger for å skjule malm {#server-ore-settings}
 
-Be om `commands` og `ore_settings` i `plugin.toml` (`api_version = "1.66"`), og be eieren om å [gi rettigheten uttrykkelig](../guide/configuration.md#anti-xray). La bare administratorer bruke kommandoen. Bruk `try ctx.ore_setting("hide-ores", "true")` i en kommandobehandler for en region, den globale instansen eller serveren. Oppgi hver nøkkel høyst én gang per kommando.
+Be om `commands` og `ore_settings` i `plugin.toml` (`api_version = "1.68"`), og be eieren om å [gi rettigheten uttrykkelig](../guide/configuration.md#anti-xray). La bare administratorer bruke kommandoen. Bruk `try ctx.ore_setting("hide-ores", "true")` i en kommandobehandler for en region, den globale instansen eller serveren. Oppgi hver nøkkel høyst én gang per kommando.
 
 `hide-ores` og `hide-ores-raycast` tar `true` eller `false`. `hide-ores-decoys` tar `false`, `veins`, `true` (samme som `veins`) eller `full`. `hide-ores-extra-blocks` tar opptil 64 registrerte blokk-ID-er skilt med komma, som `vault,trial_spawner`. En tom streng tømmer listen. Grensen er 4096 byte med navnerom.
 

@@ -122,7 +122,7 @@ The host reads the file when the plugin loads, and again when a [live reload](re
 
 ## Server ore settings
 
-Request `commands` and `ore_settings` in `plugin.toml` (`api_version = "1.66"`) and ask the owner for the [explicit grant](../guide/configuration.md#anti-xray). Restrict the command to administrators. In a region, global or server command handler, use `try ctx.ore_setting("hide-ores", "true")`. Pass each key at most once per command.
+Request `commands` and `ore_settings` in `plugin.toml` (`api_version = "1.68"`) and ask the owner for the [explicit grant](../guide/configuration.md#anti-xray). Restrict the command to administrators. In a region, global or server command handler, use `try ctx.ore_setting("hide-ores", "true")`. Pass each key at most once per command.
 
 `hide-ores` and `hide-ores-raycast` take `true` or `false`. `hide-ores-decoys` takes `false`, `veins`, `true` (also `veins`) or `full`. `hide-ores-extra-blocks` takes up to 64 registered block IDs separated by commas, such as `vault,trial_spawner`. An empty string clears the list. Keep the list within 4096 bytes including namespaces.
 

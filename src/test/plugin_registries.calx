@@ -11,6 +11,7 @@ import chat.component.{Component}
 import nbt.snbt.{parse, parse_compound}
 import nbt.tag.{Tag}
 import plugin.abi_v1.{CAP_REGISTRIES, FEATURES_ALL, STATUS_BUDGET_EXCEEDED}
+import plugin.crafting.{RecipeReader}
 import plugin.host.{Bindings, HostBox, collect_effects}
 import plugin.abi_v1.{AbiHandle, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_ITEM, REGISTRY_MAP_DECORATION_TYPE, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_RECIPE_SERIALIZER, REGISTRY_RECIPE_TYPE, REGISTRY_SOUND_EVENT, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_OK, STATUS_WRONG_PHASE}
 import plugin.registries.{Def, PluginRegistries, REGISTRY_COUNT, RemapTable, entry_handle, entry_of}
@@ -32,6 +33,7 @@ import world.collision.{CollisionStates}
 import world.digging.{destroy_progress}
 import world.drops.{loot_table_of}
 import world.explosion.{Calculator, resistance}
+import world.inventory.{EnderChest}
 import world.light.{LightStates, light_sources}
 import world.living.{LivingFacts}
 import world.maps.{Maps}
@@ -488,6 +490,74 @@ fn edit_item_defaults(regs: Registries) {
     yes(ItemCodecs.new(updated.copy()).component(stack, model) == some(Tag.Str(String("testmod:new"))), "a codec failure left the previous defaults installed")
 }
 
+// A plugin can adopt a previously fixed item, change it, retire it and
+// bring it back. Neither its stack bytes nor another plugin's slot moves.
+fn reloadable_items(regs: Registries) {
+    let name = String("testmod:token")
+    let stack = parse(#"{id:'testmod:token',count:8}"#)!
+    let fixed = #"{base:'minecraft:stick',max_stack:16,callbacks:['dispense'],block:'testmod:wall',crafting_remainder:'minecraft:bowl'}"#
+    let edited = #"{base:'minecraft:paper',reloadable:1b,max_stack:4,creative:false,callbacks:['use_tick'],use_duration:9,components:{custom_data:{v:2}}}"#
+    var first = PluginRegistries.of(regs, STATE_COUNT)
+    let id = register(mut first, REGISTRY_ITEM, "token", fixed)
+    let (status, neighbour) = first.register(8, "other", REGISTRY_ITEM, "other:tool", def(#"{base:'minecraft:stick',reloadable:1b,block:'testmod:wall'}"#))
+    yes(status == STATUS_OK, "register a second plugin's item")
+    first.freeze()
+    let installed = first.with_items(Shared(regs.copy()))!
+    let old = ItemCodecs.new(installed.copy())
+    yes(old.custom_block_item("testmod:wall") == some(name.copy()) and old.custom_dispensed(stack), "original placement and dispense")
+    var next = first.copy()
+    next.check_reload()
+    yes(status_of(mut next, REGISTRY_ITEM, "token", edited) == STATUS_WRONG_PHASE, "default policy still refuses opt-in")
+    next.check_reload(append: true)
+    for bad in [#"{reloadable:1b}"#, #"{retired:1b,creative:true}"#, #"{base:'minecraft:stick',reloadable:1b,components:{max_damage:4}}"#] {
+        yes(status_of(mut next, REGISTRY_ITEM, "token", bad) == STATUS_BAD_ARGUMENT, "malformed replacement {bad}")
+    }
+    var reader = RecipeReader.new()
+    next.crafting.replace(7)
+    next.bind_recipe_items(mut reader, 7)
+    let recipe = String(#"{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:stick"],"result":{"id":"testmod:token","count":5}}"#)
+    yes(next.crafting.add(reader, 7, "testmod", "stale", recipe.copy(), true) == STATUS_BAD_ARGUMENT, "the old definition cannot supply a recipe")
+    yes(register(mut next, REGISTRY_ITEM, "token", edited) == id, "same ID after opt-in")
+    next.bind_recipe_items(mut reader, 7)
+    yes(next.crafting.add(reader, 7, "testmod", "too_many", recipe.copy(), true) == STATUS_BAD_ARGUMENT, "the new stack limit applies to recipes")
+    yes(next.crafting.add(reader, 7, "testmod", "fits", recipe.replace("5", "4"), true) == STATUS_OK, "rebind a recipe after the edit")
+    yes(next.reload_matches(7) and next.finish_reload(), "full replacement")
+    let changed = next.append_items(installed, first)!
+    let items = ItemCodecs.new(changed.copy())
+    yes(items.max_stack_size(stack) == 4 and old.max_stack_size(stack) == 16, "existing stacks use new defaults, previous snapshot intact")
+    yes(items.holds_uncreative(stack) and not items.custom_dispensed(stack) and items.custom_remainder(name.copy()) == none, "clear old metadata")
+    yes(not items.custom_places(name.copy()) and items.custom_block_item("testmod:wall") == some(String("other:tool")), "next placer takes over")
+    yes(next.items_call_back() != first.items_call_back() and next.caller(REGISTRY_ITEM, id.index()) != none, "update callback mask")
+    let Tag.Compound(data) = parse(#"{EnderItems:[{Slot:0b,id:'testmod:token',count:8},{Slot:1b,id:'minecraft:stick',count:89}]}"#)! else panic("no data")
+    let chest = EnderChest.read(data, items)
+    yes(chest.items[0] == some(stack.copy()) and chest.items[1] == some(parse(#"{id:'minecraft:stick',count:64}"#)!), "preserve only the edited stack over its new limit")
+    var removed = next.copy()
+    removed.check_reload(append: true)
+    removed.crafting.replace(7)
+    yes(removed.reload_matches(7) and removed.finish_reload(), "omission retires the item")
+    let inactive = removed.append_items(changed, next)!
+    yes(removed.resolve(REGISTRY_ITEM, name.copy()) == none and removed.entry(REGISTRY_ITEM, id.index()) == none, "retire both plugin lookups")
+    yes(removed.items_call_back() == 0 and removed.caller(REGISTRY_ITEM, id.index()) == none, "no stale callbacks")
+    yes(removed.is_custom(REGISTRY_ITEM, name.copy()) and ItemCodecs.new(inactive.copy()).saved_stack(stack) == some(stack.copy()), "still readable from saves")
+    let kept = parse(#"{id:'testmod:token',count:8,components:{'!minecraft:custom_data':{},'minecraft:max_stack_size':99}}"#)!
+    yes(ItemCodecs.new(inactive.copy()).saved_stack(kept) == some(kept.copy()), "a retired item's stack keeps its own components")
+    yes(removed.resolve(REGISTRY_ITEM, "other:tool") == some(neighbour.index()), "another plugin's item is unchanged")
+    var back = removed.copy()
+    back.check_reload(append: true)
+    yes(back.register(8, "testmod", REGISTRY_ITEM, "token", def(String(edited))).0 == STATUS_WRONG_PHASE, "a different plugin cannot reuse the slot")
+    let extra = register(mut back, REGISTRY_ITEM, "extra", edited)
+    yes(extra.index() > neighbour.index(), "new entries skip retired slots")
+    yes(register(mut back, REGISTRY_ITEM, "token", edited) == id, "restore in place")
+    yes(back.reload_matches(7) and back.finish_reload(), "restore a retired item")
+    let restored = back.append_items(inactive, removed)!
+    yes(ItemCodecs.new(restored).max_stack_size(stack) == 4 and back.named(REGISTRY_ITEM, name)!.id == id.index(), "restore defaults and name")
+    var restart = PluginRegistries.of(regs, STATE_COUNT)
+    _ = register(mut restart, REGISTRY_ITEM, "token", #"{retired:1b}"#)
+    restart.freeze()
+    let placeholder = ItemCodecs.new(restart.with_items(Shared(regs.copy()))!)
+    yes(placeholder.saved_stack(stack) == some(stack.copy()) and placeholder.holds_uncreative(stack), "the placeholder accepts old saves on startup")
+}
+
 fn shown_movement(regs: Registries) {
     var r = PluginRegistries.of(regs, STATE_COUNT)
     var left = usize.wrap(0xffffffffffffffffu64)
@@ -656,6 +726,7 @@ pub fn main() {
     reload_mobs(regs)
     append_item_registries(regs)
     edit_item_defaults(regs)
+    reloadable_items(regs)
     item_default_components(regs)
     vanilla_item_components(regs)
     synced_item_defaults()
@@ -712,6 +783,7 @@ pub fn main() {
     check("{status_of(mut bases, REGISTRY_ITEM, "nowhere", "\{base: \"minecraft:nope\"\}")}", "{STATUS_BAD_ARGUMENT}", "a base that isn't an item")
     check("{status_of(mut bases, REGISTRY_ITEM, "itself", "\{base: \"testmod:cogwheel\"\}")}", "{STATUS_BAD_ARGUMENT}", "a custom base")
     check("{status_of(mut bases, REGISTRY_ITEM, "marked", "\{base: \"minecraft:stone\", components: \{\"minecraft:custom_data\": \{\"calcite:item\": \"testmod:marked\"\}\}\}")}", "{STATUS_BAD_ARGUMENT}", "the marker in an item's components")
+    check("{status_of(mut bases, REGISTRY_ITEM, "bound", "\{base: \"minecraft:stone\", components: \{\"minecraft:custom_data\": \{\"calcite:soulbound\": [I;0,0,0,1]\}\}\}")}", "{STATUS_BAD_ARGUMENT}", "an inherited owner")
     var vanilla_left = 4000000usize
     let (unmodded, _) = bases.register_budgeted(7, "testmod", REGISTRY_ITEM, String("bare"), def(String("\{\}")), mut vanilla_left, none, false)
     check("{unmodded}", "{STATUS_BAD_ARGUMENT}", "an item with no base without modded_clients")

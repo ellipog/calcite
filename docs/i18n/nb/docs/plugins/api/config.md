@@ -47,7 +47,7 @@ Legger én innstilling i kø fra en kommando. Lykkes kommandoen uten feilsvar, l
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 450 | 1.66 | region, global, server, live | `ore_settings` | `core` | versjonsuavhengig |
+| 450 | 1.68 | region, global, server, live | `ore_settings` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_ore_setting(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);

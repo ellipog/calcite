@@ -122,7 +122,7 @@ Värden läser filen när pluginen laddas, och igen när en [live-omladdning](re
 
 ## Serverns inställningar för att dölja malm {#server-ore-settings}
 
-Begär `commands` och `ore_settings` i `plugin.toml` (`api_version = "1.66"`) och be ägaren [bevilja behörigheten uttryckligen](../guide/configuration.md#anti-xray). Låt bara administratörer använda kommandot. Använd `try ctx.ore_setting("hide-ores", "true")` i en kommandohanterare för en region, den globala instansen eller servern. Ange varje nyckel högst en gång per kommando.
+Begär `commands` och `ore_settings` i `plugin.toml` (`api_version = "1.68"`) och be ägaren [bevilja behörigheten uttryckligen](../guide/configuration.md#anti-xray). Låt bara administratörer använda kommandot. Använd `try ctx.ore_setting("hide-ores", "true")` i en kommandohanterare för en region, den globala instansen eller servern. Ange varje nyckel högst en gång per kommando.
 
 `hide-ores` och `hide-ores-raycast` tar `true` eller `false`. `hide-ores-decoys` tar `false`, `veins`, `true` (samma som `veins`) eller `full`. `hide-ores-extra-blocks` tar upp till 64 registrerade block-id:n avgränsade med kommatecken, som `vault,trial_spawner`. En tom sträng tömmer listan. Gränsen är 4096 byte inklusive namnrymder.
 

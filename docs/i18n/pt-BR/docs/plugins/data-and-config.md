@@ -122,7 +122,7 @@ O host lê o arquivo quando o plugin carrega, e de novo quando um [recarregament
 
 ## Configurações de minérios do servidor {#server-ore-settings}
 
-Peça `commands` e `ore_settings` em `plugin.toml` (`api_version = "1.66"`) e solicite ao proprietário a [permissão explícita](../guide/configuration.md#anti-xray). Restrinja o comando aos administradores. No manipulador de um comando de região, global ou de servidor, use `try ctx.ore_setting("hide-ores", "true")`. Passe cada chave no máximo uma vez por comando.
+Peça `commands` e `ore_settings` em `plugin.toml` (`api_version = "1.68"`) e solicite ao proprietário a [permissão explícita](../guide/configuration.md#anti-xray). Restrinja o comando aos administradores. No manipulador de um comando de região, global ou de servidor, use `try ctx.ore_setting("hide-ores", "true")`. Passe cada chave no máximo uma vez por comando.
 
 `hide-ores` e `hide-ores-raycast` aceitam `true` ou `false`. `hide-ores-decoys` aceita `false`, `veins`, `true` (equivale a `veins`) ou `full`. `hide-ores-extra-blocks` aceita até 64 IDs de blocos registrados separados por vírgulas, como `vault,trial_spawner`. Uma string vazia limpa a lista. O limite é de 4096 bytes incluindo os namespaces.
 

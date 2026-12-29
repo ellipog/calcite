@@ -47,7 +47,7 @@ int32_t calcite_v1_config_write_default(uint64_t ctx, const uint8_t* toml_ptr, s
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 450 | 1.66 | region, global, server, live | `ore_settings` | `core` | 不绑定协议版本 |
+| 450 | 1.68 | region, global, server, live | `ore_settings` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_ore_setting(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);

@@ -122,7 +122,7 @@ greeting = "Welcome back"
 
 ## サーバーの鉱石の非表示設定 {#server-ore-settings}
 
-`plugin.toml` (`api_version = "1.66"`) で `commands` と `ore_settings` を要求し、所有者に[明示的な付与](../guide/configuration.md#anti-xray)を依頼してください。コマンドは管理者だけが実行できるようにします。リージョン、グローバル、サーバーの各スコープのコマンドハンドラーで `try ctx.ore_setting("hide-ores", "true")` を呼び出します。キーごとに 1 コマンドにつき 1 回まで設定できます。
+`plugin.toml` (`api_version = "1.68"`) で `commands` と `ore_settings` を要求し、所有者に[明示的な付与](../guide/configuration.md#anti-xray)を依頼してください。コマンドは管理者だけが実行できるようにします。リージョン、グローバル、サーバーの各スコープのコマンドハンドラーで `try ctx.ore_setting("hide-ores", "true")` を呼び出します。キーごとに 1 コマンドにつき 1 回まで設定できます。
 
 `hide-ores` と `hide-ores-raycast` は `true` または `false` を受け付けます。`hide-ores-decoys` は `false`、`veins`、`true`（`veins` と同じ）、`full` を受け付けます。`hide-ores-extra-blocks` には `vault,trial_spawner` のように、登録済みのブロック ID をカンマ区切りで 64 個まで指定します。空文字列でリストを消去します。名前空間を含めて 4096 バイト以内にしてください。
 

@@ -47,7 +47,7 @@ Queues one setting from a command handler. A successful command with no failure 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 450 | 1.66 | region, global, server, live | `ore_settings` | `core` | version-resilient |
+| 450 | 1.68 | region, global, server, live | `ore_settings` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_ore_setting(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);

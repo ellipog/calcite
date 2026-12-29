@@ -47,7 +47,7 @@ Enfileira uma configuração no manipulador de um comando. Se o comando for bem-
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 450 | 1.66 | region, global, server, live | `ore_settings` | `core` | independente da versão do protocolo |
+| 450 | 1.68 | region, global, server, live | `ore_settings` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_ore_setting(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);

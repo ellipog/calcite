@@ -122,7 +122,7 @@ Der Host liest die Datei beim Laden des Plugins und erneut, wenn er [im laufende
 
 ## Erzeinstellungen des Servers {#server-ore-settings}
 
-Fordere `commands` und `ore_settings` in `plugin.toml` (`api_version = "1.66"`) an und bitte den Betreiber um die [ausdrückliche Freigabe](../guide/configuration.md#anti-xray). Beschränke den Befehl auf Administratoren. Verwende `try ctx.ore_setting("hide-ores", "true")` im Befehlshandler einer Region, der globalen Instanz oder des Servers. Übergib jeden Schlüssel höchstens einmal pro Befehl.
+Fordere `commands` und `ore_settings` in `plugin.toml` (`api_version = "1.68"`) an und bitte den Betreiber um die [ausdrückliche Freigabe](../guide/configuration.md#anti-xray). Beschränke den Befehl auf Administratoren. Verwende `try ctx.ore_setting("hide-ores", "true")` im Befehlshandler einer Region, der globalen Instanz oder des Servers. Übergib jeden Schlüssel höchstens einmal pro Befehl.
 
 `hide-ores` und `hide-ores-raycast` akzeptieren `true` oder `false`. Für `hide-ores-decoys` sind `false`, `veins`, `true` (wie `veins`) oder `full` zulässig. `hide-ores-extra-blocks` akzeptiert bis zu 64 registrierte Block-IDs mit Komma als Trennzeichen, etwa `vault,trial_spawner`. Eine leere Zeichenfolge leert die Liste. Sie darf mit Namensräumen höchstens 4096 Byte lang sein.
 

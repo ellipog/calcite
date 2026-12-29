@@ -47,7 +47,7 @@ Köar en inställning från en kommandohanterare. Lyckas kommandot utan felsvar 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 450 | 1.66 | region, global, server, live | `ore_settings` | `core` | versionstålig |
+| 450 | 1.68 | region, global, server, live | `ore_settings` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_ore_setting(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
