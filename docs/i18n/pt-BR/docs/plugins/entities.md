@@ -170,6 +170,26 @@ O mob cumpre uma ordem uma vez, na próxima vez que pensa. As metas ou o Brain d
 
 Uma ordem é descartada se o mob não pensa no próximo turno dele, como com `NoAI`, ou se o chunk dele não processa entidades. Ela espera enquanto `/tick freeze` está ativo. O que não é um mob retorna `unsupported`, assim como um dragão do End e um manequim. Um mob de outra região retorna `out_of_region`. Os alvos que um mob assume e o que `mob_attack` pode golpear são os mesmos da [IA de mobs](providers.md#mob-ai).
 
+## Suportes de armaduras {#armor-stands}
+
+`ArmorStand.read(ctx, stand)` retorna as seis rotações, incluindo os valores padrão diferentes de zero dos braços e das pernas, e os indicadores `small`, `arms`, `base_plate`, `visible` e `marker`. Use um `RegionCtx` ou um `ServerCtx` com `whole_world`. As alterações exigem `world_write`.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.armor_stands.{StandEdit, StandLock, StandRotation}
+import calcite.equipment.{Slot}
+
+pub fn raise_arm(ctx: RegionCtx, stand: Entity) ! AbiError {
+    var edit = StandEdit { arms: some(true), right_arm: some(StandRotation { x: -75.0 }) }
+    try edit.set_lock(Slot.MainHand, StandLock.RemoveOrReplace, true)
+    try edit.apply(ctx, stand)
+}
+```
+
+Informe valores finitos para os ângulos em graus. Cada parte que você definir receberá os três ângulos. Os eixos omitidos recebem o valor zero. As outras partes e os equipamentos permanecem como estavam. Use `edit.spawn(ctx, world, at)` para criar um suporte. Leia ou edite o suporte em uma chamada posterior. Voltas completas são descartadas, então 405 é lido como 45.
+
+`state.locked(slot, lock)` verifica um bloqueio explícito de um espaço de mão ou armadura. `Disabled` ignora o espaço ao escolher onde colocar um item. `Add` impede o preenchimento de um espaço vazio e `RemoveOrReplace` protege um espaço ocupado. Braços ocultos e o modo de marcador também afetam a interação do jogador. Os comandos ainda podem alterar os equipamentos. Os ejetores verificam só `Disabled`, que não segura um item na mão principal: use `RemoveOrReplace` para isso. Passe `false` para `set_lock` para remover um bloqueio. Agrupe as mudanças de bloqueio em uma só edição porque elas são salvas no mesmo número. Uma segunda edição na mesma chamada parte dos bloqueios antigos e desfaz as mudanças de bloqueio da primeira.
+
 ## Tipos de entidade personalizados {#custom-entity-types}
 
 Um tipo de entidade que um plugin [registra](registries.md) é criado por `entity_spawn`, e por `/summon` quando é `summonable`. A entidade dele tem uma posição, uma rotação, tags e o resto que toda entidade tem, no tamanho do tipo, que pode ser 0 por 0. Ela fica onde está, a menos que o tipo tenha um [callback `physics`](registries.md#callbacks), que a move a cada tick. Ao ser salva, ela mantém cada chave que o servidor não lê, como as do próprio plugin.

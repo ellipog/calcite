@@ -170,6 +170,26 @@ Der Mob befolgt eine Anweisung einmal, bei seinem nächsten KI-Schritt. Seine ei
 
 Eine Anweisung verfällt, wenn der Mob in seinem nächsten Zug keinen KI-Schritt ausführt, etwa mit `NoAI`, oder wenn sein Chunk keine Entitäten tickt. Solange `/tick freeze` aktiv ist, wartet sie. Was kein Mob ist, ergibt `unsupported`, ebenso ein Enderdrache und ein Mannequin. Ein Mob in einer anderen Region ergibt `out_of_region`. Welche Ziele ein Mob annimmt und was `mob_attack` treffen kann, ist wie bei der [Mob-KI](providers.md#mob-ai).
 
+## Rüstungsständer {#armor-stands}
+
+`ArmorStand.read(ctx, stand)` liefert die sechs Drehungen einschließlich der von null abweichenden Standardwerte für Arme und Beine sowie die Merkmale `small`, `arms`, `base_plate`, `visible` und `marker`. Verwende einen `RegionCtx` oder einen `ServerCtx` mit `whole_world`. Änderungen erfordern `world_write`.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.armor_stands.{StandEdit, StandLock, StandRotation}
+import calcite.equipment.{Slot}
+
+pub fn raise_arm(ctx: RegionCtx, stand: Entity) ! AbiError {
+    var edit = StandEdit { arms: some(true), right_arm: some(StandRotation { x: -75.0 }) }
+    try edit.set_lock(Slot.MainHand, StandLock.RemoveOrReplace, true)
+    try edit.apply(ctx, stand)
+}
+```
+
+Gib endliche Winkel in Grad an. Für jedes angegebene Körperteil werden alle drei Winkel gesetzt. Ausgelassene Achsen erhalten den Wert null. Andere Körperteile und die Ausrüstung bleiben unverändert. Mit `edit.spawn(ctx, world, at)` erzeugst du einen neuen Ständer. Lies oder bearbeite ihn in einem späteren Aufruf. Volle Umdrehungen entfallen, 405 wird also als 45 gelesen.
+
+`state.locked(slot, lock)` prüft eine ausdrückliche Sperre für einen Hand- oder Rüstungsplatz. Bei `Disabled` wird der Platz bei der Auswahl übersprungen. `Add` verhindert das Belegen eines leeren Platzes und `RemoveOrReplace` schützt einen belegten Platz. Verborgene Arme und Markierungen beeinflussen ebenfalls die Interaktion. Befehle können die Ausrüstung weiterhin ändern. Werfer beachten nur `Disabled`. Das hält einen Gegenstand in der Haupthand nicht fest, verwende dafür `RemoveOrReplace`. Mit `false` bei `set_lock` hebst du eine Sperre auf. Fasse alle Änderungen an Sperren in einer Bearbeitung zusammen, da sie in derselben Zahl gespeichert werden. Eine zweite Bearbeitung im selben Aufruf geht von den alten Sperren aus und macht die Änderungen der ersten daran rückgängig.
+
 ## Eigene Entitätstypen {#custom-entity-types}
 
 Entitäten eines Typs, den dein Plugin [registriert](registries.md), kannst du mit `entity_spawn` erzeugen. Mit `/summon` geht das ebenfalls, wenn für den Typ `summonable` gesetzt ist. Die Entität hat wie jede andere eine Position, eine Ausrichtung, Tags und weitere Eigenschaften. Ihre Größe legt der Typ fest, auch 0 × 0 ist möglich. Sie bleibt an Ort und Stelle, sofern der Typ keinen [`physics`-Callback](registries.md#callbacks) hat, der sie in jedem Tick bewegt. Beim Speichern bleiben alle Schlüssel erhalten, die der Server selbst nicht ausliest, etwa die deines Plugins.

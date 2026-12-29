@@ -170,6 +170,26 @@ Moben følger en ordre én gang, neste gang den tenker. Målene eller hjernen ti
 
 En ordre faller bort hvis moben ikke tenker når det blir dens tur, som med `NoAI`, eller hvis chunken ikke oppdaterer entiteter. Den venter mens `/tick freeze` er på. Det som ikke er en mob, gir `unsupported`. Det gjelder også en enderdrage og en mannequin. En mob i en annen region gir `out_of_region`. Hvilke angrepsmål en mob velger, og hva `mob_attack` kan treffe, er det samme som for [mob-AI](providers.md#mob-ai).
 
+## Rustningsstativer {#armor-stands}
+
+`ArmorStand.read(ctx, stand)` gir de seks rotasjonene, inkludert standardverdiene som er ulike null for armer og bein, og flaggene `small`, `arms`, `base_plate`, `visible` og `marker`. Bruk en `RegionCtx` eller en `ServerCtx` med `whole_world`. Endringer krever `world_write`.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.armor_stands.{StandEdit, StandLock, StandRotation}
+import calcite.equipment.{Slot}
+
+pub fn raise_arm(ctx: RegionCtx, stand: Entity) ! AbiError {
+    var edit = StandEdit { arms: some(true), right_arm: some(StandRotation { x: -75.0 }) }
+    try edit.set_lock(Slot.MainHand, StandLock.RemoveOrReplace, true)
+    try edit.apply(ctx, stand)
+}
+```
+
+Oppgi endelige vinkelverdier i grader. Hver kroppsdel du angir, får alle tre vinklene. Utelatte akser får verdien null. Andre kroppsdeler og utstyret forblir uendret. Bruk `edit.spawn(ctx, world, at)` til å lage et nytt stativ. Les eller rediger det i et senere kall. Hele omdreininger fjernes, så 405 leses som 45.
+
+`state.locked(slot, lock)` sjekker om det er satt en bestemt lås på en hånd- eller rustningsplass. Med `Disabled` hoppes plassen over når spillet velger hvor en gjenstand skal plasseres. `Add` hindrer at en tom plass fylles, og `RemoveOrReplace` beskytter en opptatt plass. Skjulte armer og markører påvirker også hvordan spillere kan bruke stativet. Kommandoer kan fremdeles endre utstyret. Utskytere sjekker bare `Disabled`, som ikke holder på en gjenstand i hovedhånden: bruk `RemoveOrReplace` til det. Send `false` til `set_lock` for å fjerne en lås. Samle alle låsendringer i én redigering siden de lagres i ett og samme tall. En ny redigering i samme kall tar utgangspunkt i de gamle låsene og opphever låsendringene fra den første.
+
 ## Egendefinerte entitetstyper {#custom-entity-types}
 
 En entitetstype som en plugin [registrerer](registries.md), kan spawnes med `entity_spawn` og med `/summon` hvis typen er `summonable`. Entiteten har posisjon, rotasjon, tagger og alt annet entiteter har. Størrelsen bestemmes av typen og kan være 0 × 0. Entiteten blir stående der den er, med mindre typen har en [`physics`-callback](registries.md#callbacks), som flytter den i hver tick. Ved lagring beholdes alle nøkler serveren ikke leser, for eksempel pluginens egne.
