@@ -47,6 +47,28 @@ Normal region events, player-following tasks and region commands can query local
 
 It fails with `stale_handle` for an entity it can't find, and `out_of_region` for one in another region.
 
+## Dropped items
+
+Use `calcite.dropped_items` with a `minecraft:item` in a region or with `whole_world`. The optional UUIDs have different roles. `owner` limits pickup to one player. `thrower` records who threw the item. `ready_for` checks the owner and delay only. Stack bindings, protection, events and inventory space still matter. Hoppers ignore both the owner and the delay, and mobs ignore the owner.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Uuid}
+import calcite.dropped_items.{DropEdit, DropState}
+
+pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
+    let state = try DropState.read(ctx, item)
+    if state.owner != none or state.pickup_delay != 0 { return }
+    let edit = DropEdit { owner: some(player), pickup_delay: some(20) }
+    try edit.apply(ctx, item)
+}
+```
+
+`DropEdit.apply` queues one `world_write` merge. Omitted fields stay as they are. `clear_owner` and `clear_thrower` remove a UUID. An item spawned in the same call can't be edited yet, so put its fields in the spawn's NBT. A read takes the full entity NBT and a change reloads the stack, so avoid doing either every tick.
+
+`health` sets the dropped item's remaining health from 1 to 32767. It leaves the stack's durability alone.
+
+`age` accepts -32768 to 32767. At 6000 ticks the item despawns. `FROZEN_AGE` stops aging. `pickup_delay` accepts 0 to 32767 ticks. Some mobs also check this delay. `NEVER_PICKUP` keeps the delay from counting down. Either special value prevents merging. Set the corresponding field to 0 to restart the lifetime or end the delay. A live instance can change the timers immediately with `live_set_age` and `live_set_pickup_delay`.
+
 ## Calls
 
 Every call that takes an entity can also fail with `stale_handle` for one that's gone and `bad_handle` for a handle that isn't an entity's. The calls that change something need `world_write`, and an entity a call spawns can be changed later in that same call.
