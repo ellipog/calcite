@@ -320,7 +320,7 @@ fn entity_int(t: Tag, key: str) -> i32 {
 // `Section.upgrade`: a section's legacy blocks read into the chunk, with the sides its blocks
 // that need their neighbours touch put in `sides`. `false` where vanilla throws: blocks it can't
 // read or too few of them, nibbles that aren't 2048 bytes, or a height outside the chunk.
-fn upgrade_section(c: mut Chunk, t: Tables, section: Tag, sides: mut i32) -> bool {
+fn upgrade_section(c: mut Chunk, t: Tables, section: Tag, sides: mut i32, fast_map: mut List<i32>) -> bool {
     var y = 0
     var has_data = false
     var blocks = List<i32>()
@@ -344,21 +344,6 @@ fn upgrade_section(c: mut Chunk, t: Tables, section: Tag, sides: mut i32) -> boo
             }
         }
     }
-    var ids = List<i32>()
-    if has_data {
-        ids.reserve(4096)
-        for idx in 0..4096 {
-            let xx = idx & 15
-            let yy = (idx >> 8) & 15
-            let zz = (idx >> 4) & 15
-            let at = (yy << 8) | (zz << 4) | xx
-            let id = (nibble(add, at) << 12) | ((blocks[usize.wrap(idx)] & 255) << 4) | nibble(data, at)
-            ids.push(id)
-            if is_chunk_virtual(id >> 4) {
-                sides |= side_mask(xx == 0, xx == 15, zz == 0, zz == 15)
-            }
-        }
-    }
     if y < 0 or y > 15 {
         return false
     }
@@ -369,18 +354,44 @@ fn upgrade_section(c: mut Chunk, t: Tables, section: Tag, sides: mut i32) -> boo
     c.sections[sy] = section.copy()
     c.palettes[sy] = List<i32>()
     c.lookup[sy] = OpenHashMap<i32, i32>()
-    for idx in 0usize..4096 {
-        c.buffer[sy * 4096 + idx] = 0
-        c.legacy_ids[sy * 4096 + idx] = -1
-    }
+    let base = sy * 4096
     if not has_data {
+        for idx in 0usize..4096 {
+            c.buffer[base + idx] = 0
+            c.legacy_ids[base + idx] = -1
+        }
         return true
     }
-    set_block(mut c, y << 12, AIR)
+    // AIR is always palette index 0 (`set_block(mut c, y << 12, AIR)`).
+    c.palettes[sy].push(AIR)
+    c.lookup[sy].insert(AIR, 0)
+    let has_add = not add.is_empty()
+    let has_nibble = not data.is_empty()
     for idx in 0..4096 {
-        let id = ids[usize.wrap(idx)]
-        c.legacy_ids[sy * 4096 + usize.wrap(idx)] = id >> 4
-        set_block(mut c, (y << 12) | idx, legacy(t, id))
+        let xx = idx & 15
+        let zz = (idx >> 4) & 15
+        let add_val = if has_add { nibble(add, idx) << 12 } else { 0 }
+        let data_val = if has_nibble { nibble(data, idx) } else { 0 }
+        let id = add_val | ((blocks[usize.wrap(idx)] & 255) << 4) | data_val
+        let legacy_id = id >> 4
+        if is_chunk_virtual(legacy_id) {
+            sides |= side_mask(xx == 0, xx == 15, zz == 0, zz == 15)
+        }
+        c.legacy_ids[base + usize.wrap(idx)] = legacy_id
+        let state = legacy(t, id)
+        var pid = fast_map[usize.wrap(state)]
+        if pid < 0 {
+            pid = i32.wrap(c.palettes[sy].len())
+            c.palettes[sy].push(state)
+            fast_map[usize.wrap(state)] = pid
+        }
+        c.buffer[base + usize.wrap(idx)] = pid
+    }
+    // Populate `c.lookup[sy]` from the small palette (typically 5-50 entries) and reset `fast_map`.
+    for i in 1usize..c.palettes[sy].len() {
+        let st = c.palettes[sy][i]
+        c.lookup[sy].insert(st, i32.wrap(i))
+        fast_map[usize.wrap(st)] = -1
     }
     return true
 }
@@ -598,9 +609,14 @@ pub fn palette_chunk(l: mut JavaHashMap<String, Tag>) -> bool {
         }
     }
     let alpha = bool_or(l, "convertedFromAlphaFormat", false)
+    var fast_map = List<i32>()
+    fast_map.reserve(4096)
+    for _ in 0..4096 {
+        fast_map.push(-1)
+    }
     var sides = 0
     for s in sections {
-        if not upgrade_section(mut c, t, s, mut sides) {
+        if not upgrade_section(mut c, t, s, mut sides, mut fast_map) {
             return false
         }
     }
