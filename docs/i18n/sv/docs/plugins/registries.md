@@ -118,7 +118,7 @@ pub fn black_cat(ctx: RegionCtx, cat: Entity) ! AbiError {
 }
 ```
 
-Utelämnade fält behåller sina värden. Ett lyckat anrop innebär att ändringen står i kö. Läs djuret igen i ett senare återanrop för att bekräfta resultatet.
+Utelämnade fält behåller sina värden. Ett lyckat anrop innebär att ändringen står i kö. Läs djuret igen i ett senare återanrop för att bekräfta resultatet. Ett djur som du har spawnat tidigare i samma anrop kan ännu inte läsas eller ändras och ger `stale_handle`. Ange i stället `variant` i NBT:n till `entity_spawn`.
 
 ## Spelhändelser {#game-events}
 

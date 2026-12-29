@@ -118,7 +118,7 @@ pub fn black_cat(ctx: RegionCtx, cat: Entity) ! AbiError {
 }
 ```
 
-Pominięte pola zachowują wartości. Udane wywołanie oznacza, że zmiana trafiła do kolejki. Aby potwierdzić wynik, odczytaj zwierzę ponownie w późniejszym wywołaniu zwrotnym.
+Pominięte pola zachowują wartości. Udane wywołanie oznacza, że zmiana trafiła do kolejki. Aby potwierdzić wynik, odczytaj zwierzę ponownie w późniejszym wywołaniu zwrotnym. Zwierzęcia przywołanego wcześniej w tym samym wywołaniu nie można jeszcze odczytać ani zmienić, co daje `stale_handle`. Podaj wtedy `variant` w NBT dla `entity_spawn`.
 
 ## Zdarzenia gry {#game-events}
 

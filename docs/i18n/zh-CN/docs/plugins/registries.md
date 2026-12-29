@@ -118,7 +118,7 @@ pub fn black_cat(ctx: RegionCtx, cat: Entity) ! AbiError {
 }
 ```
 
-省略的字段保留原值。调用成功表示修改已加入队列。请在后续回调中再次读取动物以确认结果。
+省略的字段保留原值。调用成功表示修改已加入队列。请在后续回调中再次读取动物以确认结果。同一次调用中刚生成的动物还不能读取或修改，会返回 `stale_handle`。请改为在 `entity_spawn` 的 NBT 中指定 `variant`。
 
 ## 游戏事件 {#game-events}
 

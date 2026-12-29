@@ -118,7 +118,7 @@ pub fn black_cat(ctx: RegionCtx, cat: Entity) ! AbiError {
 }
 ```
 
-Felt du utelater, beholder verdien. Et vellykket kall legger endringen i kø. Les dyret på nytt i et senere tilbakekall for å bekrefte resultatet.
+Felt du utelater, beholder verdien. Et vellykket kall legger endringen i kø. Les dyret på nytt i et senere tilbakekall for å bekrefte resultatet. Et dyr du har spawnet tidligere i samme kall, kan ikke leses eller endres ennå og gir `stale_handle`. Oppgi heller `variant` i NBT-en til `entity_spawn`.
 
 ## Spillhendelser {#game-events}
 

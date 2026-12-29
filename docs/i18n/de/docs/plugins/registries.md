@@ -118,7 +118,7 @@ pub fn black_cat(ctx: RegionCtx, cat: Entity) ! AbiError {
 }
 ```
 
-Ausgelassene Felder behalten ihren Wert. Ein erfolgreicher Aufruf stellt die Änderung in die Warteschlange. Lies das Tier in einem späteren Callback erneut, um das Ergebnis zu prüfen.
+Ausgelassene Felder behalten ihren Wert. Ein erfolgreicher Aufruf stellt die Änderung in die Warteschlange. Lies das Tier in einem späteren Callback erneut, um das Ergebnis zu prüfen. Ein Tier, das du im selben Aufruf gespawnt hast, lässt sich noch nicht lesen oder ändern und führt zu `stale_handle`. Gib die `variant` dann im NBT von `entity_spawn` an.
 
 ## Spielereignisse {#game-events}
 

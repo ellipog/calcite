@@ -118,7 +118,7 @@ pub fn black_cat(ctx: RegionCtx, cat: Entity) ! AbiError {
 }
 ```
 
-Los campos omitidos conservan su valor. Si la llamada tiene éxito, el cambio queda en cola. Vuelve a leer el animal en una llamada posterior para confirmar el resultado.
+Los campos omitidos conservan su valor. Si la llamada tiene éxito, el cambio queda en cola. Vuelve a leer el animal en una llamada posterior para confirmar el resultado. Un animal generado antes en la misma llamada todavía no se puede leer ni cambiar y da `stale_handle`. En ese caso, indica su `variant` en el NBT de `entity_spawn`.
 
 ## Eventos de juego {#game-events}
 

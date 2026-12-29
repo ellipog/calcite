@@ -118,7 +118,7 @@ pub fn black_cat(ctx: RegionCtx, cat: Entity) ! AbiError {
 }
 ```
 
-An omitted field keeps its value. A successful call means the change was queued. Read the animal in a later callback to confirm the result.
+An omitted field keeps its value. A successful call means the change was queued. Read the animal in a later callback to confirm the result. An animal you spawned earlier in the same call can't be read or edited yet and gives `stale_handle`. Give `entity_spawn` its `variant` in the NBT instead.
 
 ## Game events
 
