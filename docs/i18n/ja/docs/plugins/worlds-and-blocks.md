@@ -843,9 +843,9 @@ pub fn go_on(ctx: GlobalCtx) ! AbiError {
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
-| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | セクション全体のステートとバイオーム。`ChunkSection` として返します。 | `out_of_region`、`not_found`。 |
-| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | セクション全体を置き換え、ライティングを再計算してクライアントに送信します。`world_write` が必要です。 | `out_of_region`、`not_found`。 |
-| `chunk_at(world, chunk_x, chunk_z)` | チャンク座標にあるチャンク。その NBT、[レコード](data-and-config.md#owners-and-lifetimes)、タスクに使います。 | `out_of_region`、`not_found`。サーバーのチャンクハンドルが足りないときは `budget_exceeded`。 |
+| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | セクション全体のステートとバイオーム。`ChunkSection` として返します。 | チャンク座標または `section_y` が -134217728 から 134217727 の範囲外なら `bad_argument`。`out_of_region`、`not_found`。 |
+| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | セクション全体を置き換え、ライティングを再計算してクライアントに送信します。`world_write` が必要です。 | チャンク座標または `section_y` が -134217728 から 134217727 の範囲外なら `bad_argument`。`states` や `biomes` の長さが誤っている場合、または `reserved` が 0 でない場合は `bad_layout`。`out_of_region`、`not_found`。 |
+| `chunk_at(world, chunk_x, chunk_z)` | チャンク座標にあるチャンク。その NBT、[レコード](data-and-config.md#owners-and-lifetimes)、タスクに使います。 | チャンク座標が -134217728 から 134217727 の範囲外なら `bad_argument`。`out_of_region`、`not_found`。サーバーのチャンクハンドルが足りないときは `budget_exceeded`。 |
 | `chunk_nbt_read(chunk)` | Anvil が保存する形式のチャンクの NBT。`scratch_read` で読むスクラッチバッファに入ります。 | `out_of_region`、`not_found`。無効になったチャンクハンドルは `stale_handle`。スクラッチバッファが多すぎると `budget_exceeded`。 |
 
 ブロックエンティティとチャンクデータの操作には、通常のリージョン呼び出しと、そのリージョン内の完全に読み込まれたチャンクが必要です。書き込みは成功後に反映され、読み取りには確定済みのデータが返ります。`chunk_at` が返すハンドルは呼び出しをまたいで保持できます。チャンクイベントのハンドルはコールバック中のみ有効です。読み取りのたびに、呼び出し元のリージョンにチャンクが完全に読み込まれているか確認します。非圧縮の Anvil NBT は `scratch_read` で読み取り、`scratch_free` で解放します。

@@ -843,9 +843,9 @@ Pide `commands`, `permissions`, `persistence` y `world_write`.
 
 | Llamada | Hace | Falla con |
 | --- | --- | --- |
-| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | Los estados y biomas de una sección entera, como una `ChunkSection`. | `out_of_region`, `not_found`. |
-| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Reemplaza una sección entera, recalcula su iluminación y la envía a los clientes. Requiere `world_write`. | `out_of_region`, `not_found`. |
-| `chunk_at(world, chunk_x, chunk_z)` | El chunk en unas coordenadas de chunk, para su NBT, sus [registros](data-and-config.md#owners-and-lifetimes) y sus tareas. | `out_of_region`, `not_found`. `budget_exceeded` cuando al servidor no le quedan handles de chunk. |
+| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | Los estados y biomas de una sección entera, como una `ChunkSection`. | `bad_argument` para una coordenada de chunk o `section_y` fuera de -134217728 a 134217727. `out_of_region`, `not_found`. |
+| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Reemplaza una sección entera, recalcula su iluminación y la envía a los clientes. Requiere `world_write`. | `bad_argument` para una coordenada de chunk o `section_y` fuera de -134217728 a 134217727. `bad_layout` si `states` o `biomes` tienen una longitud incorrecta o `reserved` no es 0. `out_of_region`, `not_found`. |
+| `chunk_at(world, chunk_x, chunk_z)` | El chunk en unas coordenadas de chunk, para su NBT, sus [registros](data-and-config.md#owners-and-lifetimes) y sus tareas. | `bad_argument` para una coordenada de chunk fuera de -134217728 a 134217727. `out_of_region`, `not_found`. `budget_exceeded` cuando al servidor no le quedan handles de chunk. |
 | `chunk_nbt_read(chunk)` | El NBT del chunk tal como lo guarda Anvil, en un búfer temporal para `scratch_read`. | `out_of_region`, `not_found`. `stale_handle` para un handle de chunk que ya no sirve. `budget_exceeded` con demasiados búferes temporales. |
 
 Las llamadas de datos de entidades de bloque y chunks requieren una llamada normal de región y un chunk completo en ella. Las escrituras se aplican si la llamada termina bien; las lecturas ven los datos confirmados. El identificador devuelto por `chunk_at` se puede conservar entre llamadas. El de un evento de chunk solo es válido durante su callback. Cada lectura comprueba que el chunk siga completamente cargado en la región de quien llama. Lee el NBT de Anvil sin comprimir con `scratch_read` y libéralo con `scratch_free`.
