@@ -13,7 +13,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useLocale } from '@/components/locale-provider';
 import { surface, type Surface } from '@/lib/dither/canvas';
-import { live } from '@/lib/dither/ink';
+import { live, onTheme } from '@/lib/dither/ink';
 import { clear, cracks, drawSlab, H, mineTime, Slab, Step, type View } from '@/lib/brand/slab';
 import { t } from '@/lib/i18n/client-en';
 import { cn } from '@/lib/cn';
@@ -188,12 +188,15 @@ export function Ground({ className }: { className?: string }) {
 			rid = window.setTimeout(build, 150);
 		});
 		ro.observe(el);
+		// a face is shaded the other way in the other theme
+		const untheme = onTheme(paint);
 		c.addEventListener('pointermove', move);
 		c.addEventListener('pointerdown', down);
 		c.addEventListener('pointerleave', leave);
 		c.addEventListener('pointercancel', leave);
 		window.addEventListener('pointerup', up);
 		return () => {
+			untheme();
 			io.disconnect();
 			ro.disconnect();
 			cancelAnimationFrame(raf);

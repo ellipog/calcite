@@ -58,17 +58,16 @@ test('a change of theme recolours canvases and kept pixels, and tells the listen
 	assert.equal(told, 1);
 });
 
-test('the script before the first paint takes the pick, else the system setting', () => {
-	const run = (stored: string | null | Error, system: boolean) => {
+test('the script before the first paint is light unless dark was picked', () => {
+	const run = (stored: string | null | Error) => {
 		const root = { dataset: {} as Record<string, string> };
 		const storage = { getItem: (key: string) => { assert.equal(key, THEME_KEY); if (stored instanceof Error) throw stored; return stored; } };
-		new Function('document', 'localStorage', 'matchMedia', THEME_SCRIPT)({ documentElement: root }, storage, () => ({ matches: system }));
+		new Function('document', 'localStorage', 'matchMedia', THEME_SCRIPT)({ documentElement: root }, storage, () => ({ matches: true }));
 		return root.dataset.theme;
 	};
-	assert.equal(run(null, true), 'dark');
-	assert.equal(run(null, false), 'light');
-	assert.equal(run('light', true), 'light');
-	assert.equal(run('dark', false), 'dark');
-	assert.equal(run('other', true), 'dark');
-	assert.equal(run(new Error('blocked'), true), 'dark');
+	assert.equal(run(null), 'light');
+	assert.equal(run('light'), 'light');
+	assert.equal(run('dark'), 'dark');
+	assert.equal(run('other'), 'light');
+	assert.equal(run(new Error('blocked')), 'light');
 });

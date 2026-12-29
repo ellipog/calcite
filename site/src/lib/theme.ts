@@ -1,23 +1,20 @@
-// Light or dark: the system's setting, until a reader picks the other one. The pick is kept in
-// this browser, and dropped when it's what the system says anyway.
+// Light, until a reader picks dark, whatever the system's setting. The pick is kept in this browser.
 
 import { useSyncExternalStore } from 'react';
 import { live, onTheme, show, theme, type Theme } from './dither/ink';
 import { DARK_PAPER, INK, PAPER } from './dither/math';
 
 export const THEME_KEY = 'calcite-theme';
-const DARK = '(prefers-color-scheme: dark)';
 
 /** Runs in the head, before anything is painted. */
-export const THEME_SCRIPT = `(function(){var t;try{t=localStorage.getItem('${THEME_KEY}')}catch(e){}document.documentElement.dataset.theme=t==='dark'||t==='light'?t:matchMedia('${DARK}').matches?'dark':'light'})()`;
+export const THEME_SCRIPT = `(function(){var t;try{t=localStorage.getItem('${THEME_KEY}')}catch(e){}document.documentElement.dataset.theme=t==='dark'?'dark':'light'})()`;
 
-const system = (): Theme => (matchMedia(DARK).matches ? 'dark' : 'light');
-function chosen(): Theme | null {
+function chosen(): Theme {
 	try {
-		const t = localStorage.getItem(THEME_KEY);
-		return t === 'dark' || t === 'light' ? t : null;
+		return localStorage.getItem(THEME_KEY) === 'dark' ? 'dark' : 'light';
 	} catch {
-		return null;
+		// no storage: what the page shows already
+		return theme();
 	}
 }
 
@@ -35,26 +32,21 @@ function apply(next: Theme) {
 
 export function pickTheme(next: Theme) {
 	try {
-		if (next === system()) localStorage.removeItem(THEME_KEY);
-		else localStorage.setItem(THEME_KEY, next);
+		if (next === 'dark') localStorage.setItem(THEME_KEY, next);
+		else localStorage.removeItem(THEME_KEY);
 	} catch {
 		// no storage: the pick lasts as long as the page
 	}
 	apply(next);
 }
 
-/** Keeps the page on the right theme as the system or another tab changes it. */
+/** Keeps the page on the right theme as another tab changes it. */
 export function watchTheme() {
-	const sync = () => apply(chosen() ?? system());
+	const sync = () => apply(chosen());
 	const stored = (e: StorageEvent) => (e.key === THEME_KEY || e.key === null) && sync();
-	const mq = matchMedia(DARK);
 	sync();
-	mq.addEventListener('change', sync);
 	addEventListener('storage', stored);
-	return () => {
-		mq.removeEventListener('change', sync);
-		removeEventListener('storage', stored);
-	};
+	return () => removeEventListener('storage', stored);
 }
 
 export const useTheme = (): Theme => useSyncExternalStore(onTheme, theme, () => 'light');
