@@ -12938,10 +12938,12 @@ pub struct ChunkJobs {
     saves: Receiver<Work>
     to_saves: Sender<Work>
     savers: usize = 0
-    // How many of them a full save under way started, `full_save`.
+    // How many of them a full save under way started, `full_save`, or a registry reload for its fence.
     full_savers: usize = 0
     // How many the last full save started, which stays after it.
     full_started: usize = 0
+    // Whether savers were sent a `Work.Retire` that one of them may not have taken yet (CAL-3807).
+    savers_ending: bool = false
     save_tables: SaverTableSource? = none
     worker_fence_id: u64 = 0
     stop_savers: usize = 1
@@ -13041,6 +13043,14 @@ impl ChunkJobs {
         let resume = Receiver<(Shared<ChunkContext>, Sender<bool>)>()
         let release = resume.sender()
         let io = self.storage == none
+        // A saver takes its fence after every `Work.Retire` sent before it. With none left to take one, the
+        // last of those ended could still wait for its own, and take a save after the reload with the old
+        // context. So one more is started, which ends again after the reload (CAL-3807).
+        if io and self.savers == 0 and self.savers_ending {
+            let source = self.ensure_save_tables()
+            self.add_saver(source)
+            self.full_savers += 1
+        }
         let gen = if self.drains() { self.to_gen.copy() } else { none }
         var workers = if io { self.started + self.savers + 1 } else { 0usize }
         var generator: GenFenceCancel? = none
@@ -13084,6 +13094,9 @@ impl ChunkJobs {
                 self.gen = some(Shared(setup.value.registry_tables(t.value)))
             }
         }
+        // Every saver there is took the fence, so those ended before it are gone.
+        self.savers_ending = false
+        self.full_save_done()
         return true
     }
 
@@ -13847,6 +13860,7 @@ impl ChunkJobs {
         if spare == 0 { return }
         self.to_asks.send(Ask.Retire(0, spare))
         self.savers -= spare
+        self.savers_ending = true
         self.notify_gen_saver_count()
     }
 
@@ -14116,6 +14130,7 @@ impl ChunkJobs {
         self.started -= readers
         self.savers -= savers
         self.full_savers = 0
+        if savers > 0 { self.savers_ending = true }
         // A generator's thread not started is told how many there are as it starts.
         if savers > 0 and gen_started {
             self.notify_gen_saver_count()
