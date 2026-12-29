@@ -316,13 +316,28 @@ Po ustawieniu `agent-tools=true` agenci AI, tacy jak Claude Code i Codex, mogą 
 Poziom to `look`, `play` lub `full`. Każdy ma też narzędzia poprzednich poziomów, a `play` nie ma jeszcze własnych.
 
 - **`look`** pokazuje stan serwera i graczy online, czasy ticków, pamięć i obciążenie przez każdą wtyczkę, log i ustawienia oraz bloki, byty i mapę wybranego obszaru. Niczego nie zmienia.
-- **`full`** wykonuje polecenia tak jak konsola, zmienia ustawienia i uruchamia ticki. Daj go tylko agentowi, któremu powierzysz konsolę. Operatorzy widzą, co robią jego polecenia. Agent nie może używać `/agents`. Tak jak przez RCON, może aktualizować Calcite i zmieniać wtyczki tylko z `restart-into-from-rcon=true`.
+- **`full`** wykonuje polecenia tak jak konsola, zmienia ustawienia i uruchamia ticki. Daj go tylko agentowi, któremu powierzysz konsolę. Operatorzy widzą, co robią jego polecenia. Agent nie może używać `/agents`. Tak jak przez RCON, może aktualizować Calcite i zmieniać wtyczki tylko z `restart-into-from-rcon=true`. Może też [zapisać moment](#moments) serwera i do niego wrócić.
 
 - **Kto może się połączyć:** Tylko programy na tym komputerze. Aby dopuścić inne, ustaw `management-server-host` na adres, do którego mają dostęp, a `management-server-tls-keystore` na swój certyfikat. Bez TLS agenci nie połączą się pod tym adresem.
 - **Przy włączonym serwerze zarządzania:** Agenci używają jego adresu i portu. Ustaw `management-server-port`, bo 0 oznacza nowy port przy każdym uruchomieniu.
 - **Log:** Działania każdego agenta są zapisywane w `logs/agents/<name>.log`.
 - **Dane poufne:** Agenci nigdy nie widzą haseł ani kluczy. Tekst napisany przez graczy jest odpowiednio oznaczony, więc agent odróżni go od Twojego. Resztę logu i ustawień widzą, na przykład adresy IP graczy i ziarno świata.
 - **Usuwanie:** `agents remove <name>`. Klucz natychmiast przestaje działać.
+
+### Momenty {#moments}
+
+`/moment save <name>` zapisuje cały serwer w obecnym stanie: wszystkie wymiary, graczy i to, co przechowują wtyczki. `/moment back <name>` przywraca serwer do tego stanu, a gracze pozostają połączeni i widzą ekran ładowania. Służy to do wypróbowania czegoś i cofnięcia zmian. Wymaga uprawnień poziomu 4 lub konsoli.
+
+- **Po powrocie:** Gra jest zamrożona do `/tick unfreeze`. Aby ruszyła od razu, użyj `/moment back <name> run`.
+- **Co zostaje bez zmian:** Calcite, wtyczki i ich `config.toml`, ustawienia, operatorzy, biała lista, bany i agenci.
+- **Cofnięcie powrotu:** Serwer sprzed powrotu zostaje jako moment `before-going-back`. Następny powrót go zastępuje.
+- **Czego nie da się cofnąć:** Tego, co wtyczka zrobiła przez sieć, oraz plików, które natywna wtyczka przechowuje sama. `save_moment` i `list_moments` mówią agentowi, które wtyczki mogły to zrobić.
+- **Co zaczyna się od nowa:** Cel moba, otwarta skrzynia lub do połowy zniszczony blok, tak jak po ponownym uruchomieniu.
+- **Miejsce:** Momenty są w folderze `moments`, najwyżej 10. Niezmienione pliki są między nimi współdzielone, jeśli dysk to umożliwia. Musi zostać 1 GB wolnego miejsca.
+- **Kiedy serwer odmawia:** Świat serwera przechowuje wtyczka magazynu, dane wejściowe są nagrywane albo moment pochodzi z innej wersji Minecrafta.
+- **W systemie Windows:** Serwer zatrzymuje się i uruchamia ponownie, aby wrócić, więc gracze muszą dołączyć jeszcze raz. Z `crash-guard=false` nie jest to możliwe.
+
+Momenty nie są kopiami zapasowymi, bo znajdują się na tym samym dysku co świat.
 
 ### Katalog wtyczek {#the-plugin-directory}
 

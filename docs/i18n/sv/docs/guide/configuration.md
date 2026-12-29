@@ -316,13 +316,28 @@ Med `agent-tools=true` kan AI-agenter som Claude Code och Codex använda servern
 Nivån är `look`, `play` eller `full`. Varje nivå har också verktygen från nivåerna före, och `play` har inga egna än.
 
 - **`look`** visar hur det går för servern och vilka som är inne, ticktider, minne och vad varje plugin kostar, loggen och inställningarna, och blocken, entiteterna och en karta över ett område. Den ändrar ingenting.
-- **`full`** kör kommandon som konsolen gör, ändrar inställningar och kör ticks. Ge den bara till en agent som du skulle låta använda konsolen. Operatörer får veta vad kommandona gör. Agenten kan inte använda `/agents`. Som över RCON kan den bara uppdatera Calcite och ändra plugins med `restart-into-from-rcon=true`.
+- **`full`** kör kommandon som konsolen gör, ändrar inställningar och kör ticks. Ge den bara till en agent som du skulle låta använda konsolen. Operatörer får veta vad kommandona gör. Agenten kan inte använda `/agents`. Som över RCON kan den bara uppdatera Calcite och ändra plugins med `restart-into-from-rcon=true`. Den kan också [spara ett ögonblick](#moments) av servern och gå tillbaka till det.
 
 - **Vilka som kan ansluta:** Bara program på den här datorn. För andra sätter du `management-server-host` till en adress de når och `management-server-tls-keystore` till ditt certifikat. Utan TLS kan agenter inte ansluta där.
 - **Med hanteringsservern på:** Agenterna använder dess adress och port. Sätt `management-server-port`, eftersom 0 väljer en ny vid varje start.
 - **Logg:** Det varje agent gör står i `logs/agents/<name>.log`.
 - **Hemligheter:** Agenter ser aldrig lösenord eller nycklar. Text som spelare har skrivit är märkt som deras, så att en agent kan skilja den från din. Resten av loggen och inställningarna ser de, till exempel spelarnas IP-adresser och världens seed.
 - **Ta bort en:** `agents remove <name>`. Nyckeln slutar fungera direkt.
+
+### Ögonblick {#moments}
+
+`/moment save <name>` sparar hela servern som den är nu: alla dimensioner, spelarna och det plugins sparar. `/moment back <name>` sätter tillbaka servern dit medan spelarna fortfarande är anslutna. De ser en laddningsskärm. Det är för att prova något och ångra det, och kräver behörighetsnivå 4 eller konsolen.
+
+- **Efteråt:** Spelet är fryst tills `/tick unfreeze`. Använd `/moment back <name> run` för att låta det gå direkt.
+- **Det här förblir som det är nu:** Calcite, plugins och deras `config.toml`, inställningarna, operatörer, vitlistan, avstängningar och agenter.
+- **Ångra:** Servern som den var innan behålls som ögonblicket `before-going-back`. Nästa gång du går tillbaka ersätts det.
+- **Det här kan inte ångras:** Det ett plugin gjorde över nätet och filer som ett native plugin har för sig själv. `save_moment` och `list_moments` talar om för en agent vilka plugins som kan ha gjort det.
+- **Det här börjar om:** Vad en mob var ute efter, en öppen kista eller ett halvt förstört block, som efter en omstart.
+- **Utrymme:** Ögonblicken ligger i mappen `moments`, högst 10. Filer som inte ändrats delas mellan dem där disken klarar det. 1 GB måste vara ledigt efteråt.
+- **När det nekas:** Ett lagringsplugin har serverns värld, indata spelas in eller ögonblicket är från en annan Minecraft-version.
+- **På Windows:** Servern stannar och startar igen för att gå tillbaka, så spelarna måste ansluta på nytt. Med `crash-guard=false` kan den inte det.
+
+Ögonblick är inte säkerhetskopior, eftersom de ligger på samma disk som världen.
 
 ### Pluginkatalogen {#the-plugin-directory}
 

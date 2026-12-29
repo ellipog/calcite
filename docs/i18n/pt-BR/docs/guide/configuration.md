@@ -316,13 +316,28 @@ Com `agent-tools=true`, agentes de IA como Claude Code e Codex podem usar o serv
 O nível é `look`, `play` ou `full`. Cada um também tem as ferramentas dos anteriores, e `play` ainda não tem nenhuma própria.
 
 - **`look`** mostra como está o servidor e quem está online, os tempos de tick, a memória e quanto cada plugin custa, o log e as configurações, e os blocos, as entidades e um mapa de uma área. Não muda nada.
-- **`full`** executa comandos como o console, muda configurações e roda ticks. Dê esse nível só a um agente a quem você confiaria o console. Os operadores ficam sabendo o que os comandos dele fazem. Ele não pode usar `/agents`. Como pelo RCON, só pode atualizar o Calcite e mudar plugins com `restart-into-from-rcon=true`.
+- **`full`** executa comandos como o console, muda configurações e roda ticks. Dê esse nível só a um agente a quem você confiaria o console. Os operadores ficam sabendo o que os comandos dele fazem. Ele não pode usar `/agents`. Como pelo RCON, só pode atualizar o Calcite e mudar plugins com `restart-into-from-rcon=true`. Também pode [salvar um momento](#moments) do servidor e voltar a ele.
 
 - **Quem pode se conectar:** Só programas deste computador. Para outros, defina em `management-server-host` um endereço que eles alcancem e em `management-server-tls-keystore` o seu certificado. Sem TLS, os agentes não conseguem se conectar por ali.
 - **Com o servidor de gerenciamento ativado:** Os agentes usam o endereço e a porta dele. Defina `management-server-port`, pois 0 escolhe uma nova a cada início.
 - **Log:** O que cada agente faz fica em `logs/agents/<name>.log`.
 - **Segredos:** Os agentes nunca veem senhas nem chaves. O texto que os jogadores escreveram vem marcado como deles, para o agente não confundir com o seu. Eles veem o resto do log e das configurações, como os endereços IP dos jogadores e a seed do mundo.
 - **Remover um:** `agents remove <name>`. A chave para de funcionar na hora.
+
+### Momentos {#moments}
+
+`/moment save <name>` guarda o servidor inteiro como está agora: todas as dimensões, os jogadores e o que os plugins guardam. `/moment back <name>` leva o servidor de volta a esse ponto com os jogadores conectados, que veem uma tela de carregamento. Serve para testar algo e desfazer, e exige nível de permissão 4 ou o console.
+
+- **Depois de voltar:** O jogo fica congelado até `/tick unfreeze`. Para que ele siga na hora, use `/moment back <name> run`.
+- **O que fica como está:** O Calcite, os plugins e seus `config.toml`, as configurações, os operadores, a lista de permissões, os banimentos e os agentes.
+- **Desfazer:** O servidor de antes fica guardado como o momento `before-going-back`. A próxima volta o substitui.
+- **O que não dá para desfazer:** O que um plugin fez pela rede e os arquivos que um plugin nativo guarda por conta própria. `save_moment` e `list_moments` dizem a um agente quais plugins podem ter feito isso.
+- **O que recomeça:** O que um mob perseguia, um baú aberto ou um bloco meio quebrado, como depois de reiniciar.
+- **Espaço:** Os momentos ficam na pasta `moments`, no máximo 10. Os arquivos que não mudaram são compartilhados entre eles quando o disco permite. É preciso sobrar 1 GB livre.
+- **Quando é recusado:** Um plugin de armazenamento guarda o mundo do servidor, as entradas estão sendo gravadas ou o momento é de outra versão do Minecraft.
+- **No Windows:** O servidor para e inicia de novo para voltar, então os jogadores precisam entrar outra vez. Com `crash-guard=false` ele não consegue.
+
+Momentos não são backups, pois ficam no mesmo disco que o mundo.
 
 ### O diretório de plugins {#the-plugin-directory}
 
