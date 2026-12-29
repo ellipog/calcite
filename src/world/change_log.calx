@@ -455,9 +455,95 @@ pub fn slot_stack(stacks: Map<i32, Tag>, slot: i32) -> Tag? {
     return none
 }
 
-fn copied(stacks: Map<i32, Tag>, slot: i32) -> Tag? {
-    if let stack = stacks.find(slot) { return some(stack.copy()) }
-    return none
+// A saved Slot is a byte. Index rows from one so zero means missing, and as in
+// stacks_by_slot the last valid row for a slot wins.
+fn slot_rows(rows: List<Tag>, at: mut [u8; 256]) -> usize {
+    var end = 0usize
+    for i in 0..rows.len() {
+        let Tag.Compound(fields) = rows[i] else continue
+        let Tag.Byte(slot) = fields.find("Slot") else continue
+        let n = usize(u8.wrap(slot))
+        at[n] = u8.wrap(i + 1)
+        end = end.max(n + 1)
+    }
+    return end
+}
+
+fn stack_bytes(rows: List<Tag>, at: usize) -> List<u8> {
+    if at == 0 { return [] }
+    let Tag.Compound(fields) = rows[at - 1] else return []
+    var stack = fields.copy()
+    _ = stack.remove("Slot")
+    return tag_bytes(some(Tag.Compound(stack)))
+}
+
+// False leaves out untouched so the caller can use the general slot maps.
+fn changed_slots(before: List<Tag>, after: List<Tag>, out: mut List<(u8, i32, List<u8>, List<u8>)>) -> bool {
+    if before.len() > 255 or after.len() > 255 { return false }
+    if before.is_empty() and after.is_empty() { return true }
+    var had = [0u8; 256]
+    var has = [0u8; 256]
+    let end = slot_rows(before, mut had).max(slot_rows(after, mut has))
+    for slot in 0usize..end {
+        let (a, b) = (usize(had[slot]), usize(has[slot]))
+        if a == 0 and b == 0 { continue }
+        // Both rows have the same Slot byte. Compare in place before stripping it for the log.
+        if a != 0 and b != 0 {
+            // Exact matches are common. Java equality also ignores Calcite's hidden marks.
+            if before[a - 1] == after[b - 1] or before[a - 1].java_equals(after[b - 1]) { continue }
+        }
+        out.push((CHANGE_SLOT, i32.wrap(slot), stack_bytes(before, a), stack_bytes(after, b)))
+    }
+    return true
+}
+
+fn compare_items(before: Tag, after: Tag, out: mut List<(u8, i32, List<u8>, List<u8>)>) -> bool {
+    if let Tag.Compound(a) = before {
+        if let Tag.List(rows) = a.find("Items") {
+            if let Tag.Compound(b) = after {
+                if let Tag.List(now) = b.find("Items") { return changed_slots(rows, now, mut out) }
+            }
+            return changed_slots(rows, [], mut out)
+        }
+    }
+    if let Tag.Compound(b) = after {
+        if let Tag.List(now) = b.find("Items") { return changed_slots([], now, mut out) }
+    }
+    return true
+}
+
+fn many_fields(tag: Tag, limit: usize) -> bool {
+    let Tag.Compound(m) = tag else return false
+    return m.len() > limit
+}
+
+// Saved containers usually have only a handful of fields. Check those that
+// are present, including fields added on the other side.
+fn kept_changed(before: Tag, after: Tag) -> bool {
+    let keys = kept_data()
+    // Bound the scan even for unusually large compounds.
+    if many_fields(before, keys.len()) or many_fields(after, keys.len()) {
+        for key in keys {
+            if not same_tag(field_of(before, key), field_of(after, key)) { return true }
+        }
+        return false
+    }
+    if let Tag.Compound(a) = before {
+        for (k, v) in a {
+            if not keys.any(|key| k == key) { continue }
+            let Tag.Compound(b) = after else return true
+            let now = b.find(k) else return true
+            if not v.java_equals(now) { return true }
+        }
+    }
+    if let Tag.Compound(b) = after {
+        for (k, _) in b {
+            if not keys.any(|key| k == key) { continue }
+            let Tag.Compound(a) = before else return true
+            if not a.contains(k) { return true }
+        }
+    }
+    return false
 }
 
 /// What a block entity saved as `was` and now as `now` changed, each as a kind of change, a slot
@@ -470,21 +556,21 @@ pub fn data_changes(was: Tag?, now: Tag?) -> List<(u8, i32, List<u8>, List<u8>)>
         return out
     }
     let after = now else {
-        out.push((CHANGE_DATA, -1, tag_bytes(some(before.copy())), []))
+        out.push((CHANGE_DATA, -1, tag_bytes(was), []))
         return out
     }
-    if not same_tag(field_of(before, "Items"), field_of(after, "Items")) {
+    // A byte can name every slot, but duplicate or malformed rows can make
+    // the list longer than a one-based byte index can address.
+    if not compare_items(before, after, mut out) and not same_tag(field_of(before, "Items"), field_of(after, "Items")) {
         let (had, has) = (stacks_by_slot(before), stacks_by_slot(after))
         for slot in 0..256 {
             if not had.contains(slot) and not has.contains(slot) { continue }
-            let (a, b) = (copied(had, slot), copied(has, slot))
+            let (a, b) = (slot_stack(had, slot), slot_stack(has, slot))
             if not same_tag(a, b) { out.push((CHANGE_SLOT, slot, tag_bytes(a), tag_bytes(b))) }
         }
     }
-    for key in kept_data() {
-        if same_tag(field_of(before, key), field_of(after, key)) { continue }
-        out.push((CHANGE_DATA, -1, tag_bytes(some(before.copy())), tag_bytes(some(after.copy()))))
-        break
+    if kept_changed(before, after) {
+        out.push((CHANGE_DATA, -1, tag_bytes(was), tag_bytes(now)))
     }
     return out
 }
@@ -688,4 +774,40 @@ fn a_slot_is_set_without_the_others() {
     let opened = Tag.Compound(with_slot(sign, -1, none))
     assert(slot_data(opened, -1) == none and same_tag(slot_data(opened, 0), slot_data(now, 0)), "its items stay")
     assert(same_tag(slot_data(Tag.Compound(with_slot(was, -1, locked.copy())), -1), locked), "put back")
+}
+
+@test
+fn changes_use_the_last_byte_slot_and_keep_data_last() {
+    let was = chest([(255, "minecraft:dirt", 1), (2, "minecraft:stone", 1), (255, "minecraft:stone", 3)], 8)
+    var now = chest([(255, "minecraft:stone", 2), (128, "minecraft:dirt", 1)], 7)
+    if let Tag.Compound(m) = mut now {
+        m.insert(String("CustomName"), Tag.Str(String("Stock")))
+        if let Tag.List(rows) = mut m.find("Items") {
+            var bad = JavaHashMap<String, Tag>()
+            bad.insert(String("Slot"), Tag.Int(255))
+            rows.push(Tag.Compound(bad))
+            rows.push(Tag.Int(2))
+        }
+    }
+    let changes = data_changes(some(was.copy()), some(now.copy()))
+    assert(changes.len() == 4)
+    assert(changes[0].1 == 2 and changes[0].3.is_empty())
+    assert(changes[1].1 == 128 and changes[1].2.is_empty())
+    assert(changes[2].1 == 255 and changes[2].2 == tag_bytes(slot_stack(slots_held(was), 255)))
+    assert(changes[2].3 == tag_bytes(slot_stack(slots_held(now), 255)))
+    assert(changes[3] == (CHANGE_DATA, -1, tag_bytes(some(was.copy())), tag_bytes(some(now.copy()))))
+    let absent = some(Tag.Compound(JavaHashMap<String, Tag>()))
+    assert(data_changes(absent, some(was.copy())).len() == 2)
+    assert(data_changes(some(now.copy()), absent).len() == 3)
+}
+
+@test
+fn a_long_inventory_still_uses_the_last_row() {
+    var items = List<(i32, str, i32)>()
+    for i in 0..255 { items.push((i, "minecraft:stone", 1)) }
+    let was = chest(items, 0)
+    items.push((0, "minecraft:dirt", 2))
+    let now = chest(items, 0)
+    let changes = data_changes(some(was.copy()), some(now.copy()))
+    assert(changes == [(CHANGE_SLOT, 0, tag_bytes(slot_stack(slots_held(was), 0)), tag_bytes(slot_stack(slots_held(now), 0)))])
 }

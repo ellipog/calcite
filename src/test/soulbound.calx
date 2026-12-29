@@ -1,0 +1,235 @@
+/// Saved ownership works without a loaded plugin or a listener for drops and pickups.
+module test.soulbound
+
+import auth.profile.{GameProfile}
+import nbt.snbt.{parse}
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand, ServerboundContainerClose, ServerboundInteract, ServerboundPlayerAction, ServerboundPlayerLoaded, ServerboundSetCreativeModeSlot}
+import protocol.state.{State}
+import storage.level.{Spawn}
+import resources.identifier.{Identifier}
+import protocol.wire.{Writer}
+import std.crypto.{RsaKey}
+import std.fs.{make_dir_all}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Rig, WORLDS, answer, click_slot, load_vanilla_data, named, one_player, packet, stopped, use_item, use_on}
+import world.digging.{DROP_ALL_ITEMS, DROP_ITEM}
+import world.item_binding.{allowed, bound}
+import world.menu.{PICKUP, QUICK_MOVE}
+import world.pos.{BlockPos}
+
+fn check(rig: mut Rig, conditions: String) {
+    let result = answer(mut rig, "execute {conditions}")
+    assert(result.contains("Test passed"), "{conditions} gave {result}")
+}
+
+fn binding(name: String) -> String {
+    let id = GameProfile.offline(name).id
+    return "[I;{i32.wrap(id.most >> 32)},{i32.wrap(id.most)},{i32.wrap(id.least >> 32)},{i32.wrap(id.least)}]"
+}
+
+// `use_on` clicks the top. A shelf only takes a click on its front, here the north.
+fn use_front(pos: BlockPos, sequence: i32) -> List<u8> {
+    var w = Writer.new()
+    w.varint(0)
+    w.i64(pos.pack())
+    w.varint(2)
+    w.f32(0.5f32)
+    w.f32(0.5f32)
+    w.f32(0.0f32)
+    w.bool(false)
+    w.bool(false)
+    w.varint(sequence)
+    return named("use_item_on", w)
+}
+
+fn use_summoned(rig: mut Rig, at: usize, summon: String) {
+    rig.console(summon)
+    rig.tick()
+    let id = rig.clients[at].seen[rig.clients[at].seen.len() - 1]
+    rig.send(at, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick()
+}
+
+// What a player can still do with a bound stack in hand, and the places that would keep it.
+fn blocks_and_mobs(rig: mut Rig, at: usize, key: String, held: String) {
+    let spot = BlockPos { x: 0, y: -60, z: 2 }
+    let diamond = "minecraft:diamond[minecraft:custom_data={key}]"
+    let shelf = "minecraft:oak_shelf[facing=north,powered="
+    // Operators can empty a slot that holds one, and an owner's click puts none back.
+    rig.console("setblock 0 -60 2 minecraft:barrel\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:1,components:\{\"minecraft:custom_data\":{key}\}\}]\}")
+    check(mut rig, "if items block 0 -60 2 container.0 minecraft:diamond")
+    rig.console("item replace block 0 -60 2 container.0 with minecraft:air")
+    check(mut rig, "unless items block 0 -60 2 container.0 *")
+    // An unpowered shelf takes what's held, a powered one the end of the hotbar.
+    rig.console("setblock 0 -60 2 {shelf}false]")
+    rig.send(at, use_front(spot, 2))
+    rig.tick()
+    check(mut rig, "{held} unless items block 0 -60 2 container.* *")
+    rig.console("setblock 0 -60 2 {shelf}true]")
+    rig.console("item replace entity Tester hotbar.8 with {diamond}")
+    rig.console("item replace entity Tester hotbar.7 with minecraft:dirt")
+    rig.send(at, use_front(spot, 3))
+    rig.tick()
+    check(mut rig, "if block 0 -60 2 minecraft:oak_shelf[powered=true] if items entity Tester hotbar.8 minecraft:diamond if items entity Tester hotbar.7 minecraft:dirt unless items block 0 -60 2 container.* *")
+    // Without a bound stack among them the same shelf swaps.
+    rig.console("item replace entity Tester hotbar.8 with minecraft:air")
+    rig.send(at, use_front(spot, 4))
+    rig.tick()
+    check(mut rig, "if items block 0 -60 2 container.* minecraft:dirt unless items entity Tester hotbar.7 *")
+    // Another player's stack doesn't come out, not even beside others.
+    let foreign = key.replace(binding("Tester"), binding("Alex"))
+    rig.console("data modify block 0 -60 2 Items append value \{Slot:2b,id:\"minecraft:diamond\",count:1,components:\{\"minecraft:custom_data\":{foreign}\}\}")
+    rig.send(at, use_front(spot, 5))
+    rig.tick()
+    check(mut rig, "if items block 0 -60 2 container.* minecraft:diamond if items block 0 -60 2 container.* minecraft:dirt unless items entity Tester hotbar.7 * unless items entity Tester hotbar.8 *")
+    // A bound block isn't placed, but doesn't keep its owner from a lever.
+    rig.console("item replace entity Tester weapon.mainhand with minecraft:oak_planks[minecraft:custom_data={key}]")
+    rig.console("setblock 0 -60 2 minecraft:lever[face=floor,facing=north,powered=false]")
+    rig.send(at, use_on(spot, 6))
+    rig.tick()
+    check(mut rig, "if block 0 -60 2 minecraft:lever[powered=true] if items entity Tester weapon.mainhand minecraft:oak_planks")
+    rig.console("setblock 0 -60 2 minecraft:stone")
+    rig.send(at, use_on(spot, 7))
+    rig.tick()
+    check(mut rig, "if block 0 -60 1 minecraft:air if block 0 -59 2 minecraft:air if items entity Tester weapon.mainhand minecraft:oak_planks")
+    rig.console("setblock 0 -60 2 minecraft:flower_pot")
+    rig.console("item replace entity Tester weapon.mainhand with minecraft:poppy[minecraft:custom_data={key}]")
+    rig.send(at, use_on(spot, 8))
+    rig.tick()
+    check(mut rig, "if block 0 -60 2 minecraft:flower_pot if items entity Tester weapon.mainhand minecraft:poppy")
+    rig.console("setblock 0 -60 2 minecraft:air")
+    // Nor on water, where one that isn't bound goes.
+    rig.console("setblock 0 -61 2 minecraft:water")
+    rig.console("item replace entity Tester weapon.mainhand with minecraft:lily_pad[minecraft:custom_data={key}]")
+    rig.send(at, use_item(9, 0.0f32, 41.0f32))
+    rig.tick()
+    check(mut rig, "if block 0 -60 2 minecraft:air if items entity Tester weapon.mainhand minecraft:lily_pad")
+    rig.console("item replace entity Tester weapon.mainhand with minecraft:lily_pad")
+    rig.send(at, use_item(10, 0.0f32, 41.0f32))
+    rig.tick()
+    check(mut rig, "if block 0 -60 2 minecraft:lily_pad unless items entity Tester weapon.mainhand *")
+    rig.console("setblock 0 -60 2 minecraft:air")
+    rig.console("setblock 0 -61 2 minecraft:grass_block")
+    // A donkey doesn't get their chest, and a helmet in hand doesn't keep them off a horse.
+    rig.console("item replace entity Tester weapon.mainhand with minecraft:chest[minecraft:custom_data={key}]")
+    use_summoned(mut rig, at, "summon minecraft:donkey 1.5 -60 0.5 \{Tags:[\"donkey\"],Tame:1b,NoAI:1b\}")
+    check(mut rig, "if entity @e[tag=donkey,nbt=\{ChestedHorse:0b\}] if items entity Tester weapon.mainhand minecraft:chest")
+    rig.console("item replace entity Tester weapon.mainhand with minecraft:iron_helmet[minecraft:custom_data={key}]")
+    use_summoned(mut rig, at, "summon minecraft:horse 1.5 -60 1.5 \{Tags:[\"horse\"],Tame:1b,NoAI:1b\}")
+    check(mut rig, "if items entity Tester weapon.mainhand minecraft:iron_helmet as @e[tag=horse] on passengers if entity @s[name=Tester]")
+    rig.console("ride Tester dismount")
+    rig.console("kill @e[type=!player]")
+    rig.console("tp Tester 0.5 -60 0.5")
+    rig.accept_pending(at)
+    // They ride with one in hand, and stands and allays don't get it.
+    rig.console("item replace entity Tester weapon.mainhand with {diamond} 2")
+    use_summoned(mut rig, at, "summon minecraft:armor_stand 1.5 -60 0.5 \{Tags:[\"stand\"],ShowArms:1b,NoGravity:1b\}")
+    check(mut rig, "{held} if entity @e[tag=stand] unless items entity @e[tag=stand] weapon.* *")
+    use_summoned(mut rig, at, "summon minecraft:allay 0.5 -60 1.5 \{Tags:[\"allay\"],NoAI:1b\}")
+    check(mut rig, "{held} if entity @e[tag=allay] unless items entity @e[tag=allay] weapon.* *")
+    use_summoned(mut rig, at, "summon minecraft:minecart 1.5 -60 1.5 \{Tags:[\"cart\"]\}")
+    check(mut rig, "{held} as @e[tag=cart] on passengers if entity @s[name=Tester]")
+    rig.console("ride Tester dismount")
+    rig.console("kill @e[type=!player]")
+    rig.console("tp Tester 0.5 -60 0.5")
+    rig.accept_pending(at)
+}
+
+pub fn main() {
+    let owner = GameProfile.offline("Tester").id
+    let other = GameProfile.offline("Alex").id
+    let id = binding("Tester")
+    let key = "\{\"calcite:soulbound\":{id}\}"
+    let item = "\{id:\"minecraft:diamond\",count:1,components:\{\"minecraft:custom_data\":{key}\}\}"
+    for stack in [
+        item.copy(),
+        "\{components:\{\"minecraft:bundle_contents\":[{item}]\}\}",
+        "\{components:\{\"minecraft:container\":[\{slot:0,item:{item}\}]\}\}",
+        "\{components:\{\"minecraft:charged_projectiles\":[{item}]\}\}",
+        "\{components:\{\"minecraft:use_remainder\":{item}\}\}",
+        "\{components:\{\"minecraft:block_entity_data\":\{Items:[{item}]\}\}\}",
+    ] {
+        let held = parse(stack)!
+        assert(bound(held) and allowed(held, owner) and not allowed(held, other))
+    }
+    let invalid = parse("\{components:\{\"minecraft:custom_data\":\{\"calcite:soulbound\":[I;0]\}\}\}")!
+    assert(bound(invalid) and not allowed(invalid, owner))
+    let ordinary = parse("\{components:\{\"minecraft:custom_data\":\{example:1\}\}\}")!
+    assert(not bound(ordinary) and allowed(ordinary, other))
+
+    let (server, joined) = one_player(load_vanilla_data(), RsaKey.generate(1024), "soulbound", "Tester", true)
+    var rig = server
+    var at = joined
+    // What they carry when they leave has to be saved.
+    let files = PlayerFiles { folder: "{WORLDS}/soulbound/players/data" }
+    make_dir_all(files.folder)!
+    rig.server.set_spawn(Spawn { dimension: Identifier.parse("overworld")!, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(files.copy()))
+    rig.server.open_saving(files.copy(), "{WORLDS}/soulbound")
+    rig.console("gamemode survival Tester")
+    rig.console("tp Tester 0.5 -60 0.5")
+    rig.accept_pending(at)
+    // A loose stack from an old save can only return to its own player.
+    let foreign = item.replace(id, binding("Alex"))
+    rig.console("summon minecraft:item 0.5 -60 0.5 \{Item:{foreign},PickupDelay:0s\}")
+    rig.tick_n(4)
+    check(mut rig, "if entity @e[type=item] unless items entity Tester hotbar.* minecraft:diamond")
+    rig.console("summon minecraft:item 0.5 -60 0.5 \{Item:{item},PickupDelay:0s\}")
+    rig.tick_n(4)
+    check(mut rig, "if entity @e[type=item] if items entity Tester hotbar.* minecraft:diamond[minecraft:custom_data~{key}]")
+    rig.console("kill @e[type=item]")
+    rig.tick()
+    rig.console("item replace entity Tester weapon.mainhand with minecraft:diamond[minecraft:custom_data={key}] 2")
+    let held = "if items entity Tester weapon.mainhand minecraft:diamond[minecraft:custom_data~{key}]"
+    check(mut rig, held.copy())
+    for action in [DROP_ITEM, DROP_ALL_ITEMS] {
+        rig.send(at, packet(ServerboundPlayerAction { action: action, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+        rig.tick()
+        check(mut rig, "{held} unless entity @e[type=item]")
+    }
+    rig.console("setblock 0 -60 2 minecraft:chest")
+    rig.send(at, use_on(BlockPos { x: 0, y: -60, z: 2 }, 1))
+    rig.tick()
+    let menu = rig.clients[at].container
+    assert(menu > 0)
+    let state = rig.clients[at].state_id
+    rig.send(at, click_slot(menu, state, 54i16, 0i8, QUICK_MOVE))
+    rig.send(at, packet(ServerboundContainerClose { container_id: menu }, State.Play))
+    rig.tick()
+    check(mut rig, "{held} unless items block 0 -60 2 container.* minecraft:diamond")
+    blocks_and_mobs(mut rig, at, key, held)
+    // A creative client can't write over one.
+    rig.console("gamemode creative Tester")
+    rig.send(at, packet(ServerboundSetCreativeModeSlot { slot: 36i16, stack: [0u8] }, State.Play))
+    rig.tick()
+    check(mut rig, held.copy())
+    rig.console("gamemode survival Tester")
+    // One on the cursor as they leave is saved for them, and back within a second of their return.
+    let left_with = rig.clients[at].state_id
+    rig.send(at, click_slot(0, left_with, 36i16, 0i8, PICKUP))
+    rig.tick()
+    check(mut rig, "unless items entity Tester weapon.mainhand *")
+    rig.console("item replace entity Tester hotbar.5 with minecraft:dirt")
+    rig.console("kick Tester")
+    rig.tick_n(4)
+    at = rig.join("Tester")
+    rig.console("tp Tester 0.5 -60 0.5")
+    rig.accept_pending(at)
+    rig.send(at, packet(ServerboundPlayerLoaded {}, State.Play))
+    rig.tick_n(22)
+    check(mut rig, "if items entity Tester hotbar.5 minecraft:dirt if items entity Tester container.* minecraft:diamond[minecraft:custom_data~{key}] unless entity @e[type=item]")
+    rig.console("clear Tester")
+    rig.console("item replace entity Tester weapon.mainhand with minecraft:diamond[minecraft:custom_data={key}] 2")
+    // Even a helmet with Curse of Vanishing stays.
+    rig.console("item replace entity Tester armor.head with minecraft:iron_helmet[minecraft:custom_data={key},minecraft:enchantments=\{\"minecraft:vanishing_curse\":1\}]")
+    rig.console("item replace entity Tester weapon.offhand with minecraft:stick")
+    rig.console("kill Tester")
+    rig.tick_n(3)
+    rig.send(at, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    rig.tick_n(4)
+    rig.accept_pending(at)
+    rig.send(at, packet(ServerboundPlayerLoaded {}, State.Play))
+    rig.tick()
+    check(mut rig, "{held} if items entity Tester armor.head minecraft:iron_helmet unless items entity Tester weapon.offhand minecraft:stick")
+    stopped(mut rig)
+    println("ok")
+}

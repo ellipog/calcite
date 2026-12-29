@@ -6,6 +6,7 @@ import { LangSwitcher } from '@/components/site/lang-switcher';
 import { getClientDict } from '@/lib/i18n/client';
 import { COMPARE, getCompareDict } from '@/lib/i18n/compare';
 import { DEFAULT_LOCALE, localePath, type Locale } from '@/lib/i18n/config';
+import { getGithubDict, GITHUB } from '@/lib/i18n/github';
 import { getServerDict } from '@/lib/i18n/server';
 import { getToolsDict } from '@/lib/i18n/tools';
 import { PLUGIN_STORE, SITE, TOOLS } from '@/lib/site';
@@ -20,6 +21,7 @@ export function SiteFooter({ locale = DEFAULT_LOCALE }: { locale?: Locale }) {
 		{ href: localePath(locale, '/docs'), label: c.nav.docs },
 		{ href: localePath(locale, '/benchmarks'), label: c.nav.benchmarks },
 		{ href: localePath(locale, COMPARE), label: getCompareDict(locale).nav },
+		{ href: localePath(locale, GITHUB), label: getGithubDict(locale).nav },
 		{ href: localePath(locale, PLUGIN_STORE), label: c.nav.plugins },
 		{ href: localePath(locale, '/profile'), label: c.nav.profiler },
 		{ href: localePath(locale, TOOLS.motd), label: tools.motd.title },
