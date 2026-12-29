@@ -162,7 +162,7 @@ export const SERVER_ES: ServerDict = {
 		atCommit: ' en el commit {commit}.',
 		steel: {
 			title: 'Calcite y SteelMC',
-			lead: 'Ambos servidores solicitaron los mismos {chunks} chunks alrededor del origen en mundos nuevos con la misma semilla. Alternamos el orden en un equipo con {os} y {cpu}, usando solo la CPU. Los tiempos son las medianas de {passes} pruebas por configuración.',
+			lead: 'Rique realizó estas pruebas en su propio PC con {os} y {cpu}. Ambos servidores solicitaron los mismos {chunks} chunks alrededor del origen en mundos nuevos con la misma semilla. En cada ronda se alternó el orden de arranque. Los tiempos son las medianas de {passes} pruebas por configuración, usando solo la CPU.',
 			server: 'Servidor',
 			workers: 'Hilos de trabajo',
 			task: 'Generación',

@@ -162,7 +162,7 @@ export const SERVER_ZH: ServerDict = {
 		atCommit: '（提交 {commit}）。',
 		steel: {
 			title: 'Calcite 与 SteelMC',
-			lead: '两个服务端使用相同的种子新建世界，请求生成原点周围相同的 {chunks} 个区块。测试在配备 {cpu} 的 {os} 电脑上交替进行，仅使用 CPU。每种设置测试 {passes} 次，耗时取中位数。',
+			lead: 'Rique 在自己的电脑（{os}，{cpu}）上完成了这组测试。两个服务端使用相同的种子新建世界，请求生成原点周围相同的 {chunks} 个区块。每轮交换启动顺序，仅使用 CPU。每种设置测试 {passes} 次，耗时取中位数。',
 			server: '服务端',
 			workers: '工作线程',
 			task: '生成耗时',

@@ -162,7 +162,7 @@ export const SERVER_JA: ServerDict = {
 		atCommit: '（コミット {commit}）。',
 		steel: {
 			title: 'Calcite と SteelMC',
-			lead: '同じシードの新規ワールドで、両サーバーに原点周辺の同じ {chunks} チャンクの生成を指示しました。{cpu} 搭載の {os} マシンで CPU のみを使い、実行順を交互に変えました。時間は設定ごとに {passes} 回計測した中央値です。',
+			lead: 'このテストは Rique が自身の PC（{os}、{cpu}）で実施しました。同じシードの新規ワールドで、両サーバーに原点周辺の同じ {chunks} チャンクの生成を指示しました。CPU のみを使い、実行順を交互に変えました。時間は設定ごとに {passes} 回計測した中央値です。',
 			server: 'サーバー',
 			workers: 'ワーカー数',
 			task: '生成時間',

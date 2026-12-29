@@ -397,7 +397,7 @@ export const SERVER_EN: ServerDict = {
 		atCommit: ' at commit {commit}.',
 		steel: {
 			title: 'Calcite and SteelMC',
-			lead: 'Both servers requested the same {chunks} chunks around the origin in fresh worlds with the same seed. We alternated the order on {os} with a {cpu}. Times are medians of {passes} runs per setting, using the CPU only.',
+			lead: 'Rique ran these tests on his own PC ({os}, {cpu}). Both servers requested the same {chunks} chunks around the origin in fresh worlds with the same seed. The servers took turns going first. Times are medians of {passes} runs per setting, using the CPU only.',
 			server: 'Server',
 			workers: 'Workers',
 			task: 'Generation',

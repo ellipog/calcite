@@ -162,7 +162,7 @@ export const SERVER_SV: ServerDict = {
 		atCommit: ' vid commit {commit}.',
 		steel: {
 			title: 'Calcite och SteelMC',
-			lead: 'Båda servrarna begärde samma {chunks} chunks runt origo i nya världar med samma frö. Vi växlade startordningen på en dator med {os} och {cpu}. Tiderna är medianen av {passes} körningar per inställning, med enbart processorn.',
+			lead: 'Rique körde testerna på sin egen dator med {os} och {cpu}. Båda servrarna begärde samma {chunks} chunks runt origo i nya världar med samma frö. Servrarna turades om att starta först. Tiderna är medianen av {passes} körningar per inställning, med enbart processorn.',
 			server: 'Server',
 			workers: 'Arbetstrådar',
 			task: 'Generering',

@@ -162,7 +162,7 @@ export const SERVER_NB: ServerDict = {
 		atCommit: ' ved commit {commit}.',
 		steel: {
 			title: 'Calcite og SteelMC',
-			lead: 'Begge serverne ba om de samme {chunks} chunkene rundt origo i nye verdener med samme frø. Vi byttet på hvilken server som startet først på en maskin med {os} og {cpu}. Tidene er medianen av {passes} kjøringer per innstilling, bare med CPU.',
+			lead: 'Rique kjørte disse testene på sin egen PC med {os} og {cpu}. Begge serverne ba om de samme {chunks} chunkene rundt origo i nye verdener med samme frø. Serverne byttet på å starte først. Tidene er medianen av {passes} kjøringer per innstilling, bare med CPU.',
 			server: 'Server',
 			workers: 'Arbeidstråder',
 			task: 'Generering',

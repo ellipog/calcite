@@ -183,7 +183,7 @@ export const SERVER_DE: ServerDict = {
 		atCommit: ' bei Commit {commit}.',
 		steel: {
 			title: 'Calcite und SteelMC',
-			lead: 'Beide Server haben in neuen Welten mit demselben Seed dieselben {chunks} Chunks um den Ursprung angefordert. Auf dem Rechner mit {os} und {cpu} wechselte die Reihenfolge der Server. Die Zeiten sind Mediane aus {passes} Läufen je Einstellung, nur mit der CPU.',
+			lead: 'Rique hat diese Tests auf seinem eigenen PC mit {os} und {cpu} durchgeführt. Beide Server forderten in neuen Welten mit demselben Seed dieselben {chunks} Chunks um den Ursprung an. Die Server starteten abwechselnd zuerst. Die Zeiten sind Mediane aus {passes} Läufen je Einstellung, nur mit der CPU.',
 			server: 'Server',
 			workers: 'Worker',
 			task: 'Generierung',

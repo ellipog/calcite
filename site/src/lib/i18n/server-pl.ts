@@ -183,7 +183,7 @@ export const SERVER_PL: ServerDict = {
 		atCommit: ' dla rewizji {commit}.',
 		steel: {
 			title: 'Calcite i SteelMC',
-			lead: 'Oba serwery dostały zadanie wygenerowania tych samych {chunks} chunków wokół początku układu współrzędnych w nowych światach z tym samym ziarnem. Na komputerze z systemem {os} i procesorem {cpu} zmienialiśmy kolejność uruchamiania serwerów. Czasy to mediany z {passes} prób dla każdego ustawienia, bez użycia GPU.',
+			lead: 'Rique przeprowadził te testy na własnym komputerze z systemem {os} i procesorem {cpu}. Oba serwery dostały zadanie wygenerowania tych samych {chunks} chunków wokół początku układu współrzędnych w nowych światach z tym samym ziarnem. Kolejność uruchamiania serwerów zmieniała się co rundę. Czasy to mediany z {passes} prób dla każdego ustawienia, bez użycia GPU.',
 			server: 'Serwer',
 			workers: 'Wątki robocze',
 			task: 'Generowanie',
