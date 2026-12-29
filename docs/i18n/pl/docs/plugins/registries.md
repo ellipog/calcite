@@ -387,8 +387,8 @@ pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
 
 | Folder w paczce danych | Tworzenie JSON | Odczyt JSON | Odczyt przez `live` |
 | --- | --- | --- | --- |
-| `trim_pattern` | `trim_pattern_json` | `read_trim_pattern` | `live_trim_pattern` |
-| `trim_material` | `trim_material_json` | `read_trim_material` | `live_trim_material` |
+| `trim_pattern` | `TrimPattern.json` | `TrimPattern.read` | `TrimPattern.live` |
+| `trim_material` | `TrimMaterial.json` | `TrimMaterial.read` | `TrimMaterial.live` |
 | `banner_pattern` | `BannerPattern.json` | `BannerPattern.read` | `BannerPattern.live` |
 | `decorated_pot_pattern` | `DecoratedPotPattern.json` | `DecoratedPotPattern.read` | `DecoratedPotPattern.live` |
 | `painting_variant` | `PaintingVariant.json` | `PaintingVariant.read` | `PaintingVariant.live` |
@@ -462,7 +462,7 @@ Wywołanie zwraca błąd `bad_argument`, jeśli nie da się odczytać definicji,
 
 ## Instrumenty i utwory szafy grającej {#instruments-and-jukebox-songs}
 
-Za pomocą `calcite.sounds` przygotujesz JSON dla paczki danych. Przed spakowaniem zapisz wynik `song_file()` w pliku `data/bells/jukebox_song/chime.json`. Aby dodać instrument, przekaż `Instrument<Json>` do `instrument_json` i zapisz wynik w `data/bells/instrument/chime.json`. Czas trwania podaje się w sekundach. Z uprawnieniem `registries` funkcja `register_sound` rejestruje zdarzenie dźwiękowe podczas ładowania.
+Za pomocą `calcite.sounds` przygotujesz JSON dla paczki danych. Przed spakowaniem zapisz wynik `song_file()` w pliku `data/bells/jukebox_song/chime.json`. Aby dodać instrument, przekaż `Instrument<Json>` do `Instrument.json` i zapisz wynik w `data/bells/instrument/chime.json`. Czas trwania podaje się w sekundach. Z uprawnieniem `registries` funkcja `register_sound` rejestruje zdarzenie dźwiękowe podczas ładowania.
 
 ```calx
 import calcite.{AbiError, LiveCtx}
@@ -485,7 +485,7 @@ pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
 }
 ```
 
-Z uprawnieniem `live` funkcje `JukeboxSong.live` i `live_instrument` odczytują plik z wybranej paczki o najwyższym priorytecie, która go zawiera. Gdy pliku brakuje, zwracają `not_found`. Do odczytu gotowego JSON użyj `JukeboxSong.read` lub `read_instrument`. Dla `ItemEdit` funkcja `set_song` przyjmuje klucz utworu, a `song_of` odczytuje obowiązujący klucz. `InstrumentRef.set` i `InstrumentRef.read` obsługują też `Instrument<Tag>` zdefiniowany bezpośrednio w przedmiocie. Odwołania są sprawdzane podczas tworzenia przedmiotu.
+Z uprawnieniem `live` funkcje `JukeboxSong.live` i `Instrument.live` odczytują plik z wybranej paczki o najwyższym priorytecie, która go zawiera. Gdy pliku brakuje, zwracają `not_found`. Do odczytu gotowego JSON użyj `JukeboxSong.read` lub `Instrument.read`. Dla `ItemEdit` funkcja `set_song` przyjmuje klucz utworu, a `song_of` odczytuje obowiązujący klucz. `InstrumentRef.set` i `InstrumentRef.read` obsługują też `Instrument<Tag>` zdefiniowany bezpośrednio w przedmiocie. Odwołania są sprawdzane podczas tworzenia przedmiotu.
 
 ## W paczce danych {#in-a-data-pack}
 

@@ -387,8 +387,8 @@ pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
 
 | データパックのフォルダー | JSON の作成 | JSON の読み取り | `live` での読み取り |
 | --- | --- | --- | --- |
-| `trim_pattern` | `trim_pattern_json` | `read_trim_pattern` | `live_trim_pattern` |
-| `trim_material` | `trim_material_json` | `read_trim_material` | `live_trim_material` |
+| `trim_pattern` | `TrimPattern.json` | `TrimPattern.read` | `TrimPattern.live` |
+| `trim_material` | `TrimMaterial.json` | `TrimMaterial.read` | `TrimMaterial.live` |
 | `banner_pattern` | `BannerPattern.json` | `BannerPattern.read` | `BannerPattern.live` |
 | `decorated_pot_pattern` | `DecoratedPotPattern.json` | `DecoratedPotPattern.read` | `DecoratedPotPattern.live` |
 | `painting_variant` | `PaintingVariant.json` | `PaintingVariant.read` | `PaintingVariant.live` |
@@ -462,7 +462,7 @@ impl Part for Recipes {
 
 ## 楽器とジュークボックスの曲 {#instruments-and-jukebox-songs}
 
-`calcite.sounds` でデータパック用の JSON を作れます。パッケージ化する前に `song_file()` の結果を `data/bells/jukebox_song/chime.json` に保存します。楽器の場合は `Instrument<Json>` を `instrument_json` に渡し、`data/bells/instrument/chime.json` に保存します。時間の単位は秒です。`registries` があれば、読み込み時に `register_sound` でサウンドイベントを登録できます。
+`calcite.sounds` でデータパック用の JSON を作れます。パッケージ化する前に `song_file()` の結果を `data/bells/jukebox_song/chime.json` に保存します。楽器の場合は `Instrument<Json>` を `Instrument.json` に渡し、`data/bells/instrument/chime.json` に保存します。時間の単位は秒です。`registries` があれば、読み込み時に `register_sound` でサウンドイベントを登録できます。
 
 ```calx
 import calcite.{AbiError, LiveCtx}
@@ -485,7 +485,7 @@ pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
 }
 ```
 
-`live` があれば、`JukeboxSong.live` と `live_instrument` は選択中のパックのうち、そのファイルを含む最優先のパックから読み込みます。ファイルがなければ `not_found` を返します。手元の JSON は `JukeboxSong.read` または `read_instrument` で読み取ります。`ItemEdit` では `set_song` で曲のキーを指定し、`song_of` で有効なキーを取得します。`InstrumentRef.set` と `InstrumentRef.read` はアイテムに直接定義した `Instrument<Tag>` にも対応します。参照先はアイテムの作成時に検証されます。
+`live` があれば、`JukeboxSong.live` と `Instrument.live` は選択中のパックのうち、そのファイルを含む最優先のパックから読み込みます。ファイルがなければ `not_found` を返します。手元の JSON は `JukeboxSong.read` または `Instrument.read` で読み取ります。`ItemEdit` では `set_song` で曲のキーを指定し、`song_of` で有効なキーを取得します。`InstrumentRef.set` と `InstrumentRef.read` はアイテムに直接定義した `Instrument<Tag>` にも対応します。参照先はアイテムの作成時に検証されます。
 
 ## データパックの中 {#in-a-data-pack}
 

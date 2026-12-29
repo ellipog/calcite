@@ -387,8 +387,8 @@ pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
 
 | Carpeta del paquete de datos | Crear JSON | Leer JSON | Leer con `live` |
 | --- | --- | --- | --- |
-| `trim_pattern` | `trim_pattern_json` | `read_trim_pattern` | `live_trim_pattern` |
-| `trim_material` | `trim_material_json` | `read_trim_material` | `live_trim_material` |
+| `trim_pattern` | `TrimPattern.json` | `TrimPattern.read` | `TrimPattern.live` |
+| `trim_material` | `TrimMaterial.json` | `TrimMaterial.read` | `TrimMaterial.live` |
 | `banner_pattern` | `BannerPattern.json` | `BannerPattern.read` | `BannerPattern.live` |
 | `decorated_pot_pattern` | `DecoratedPotPattern.json` | `DecoratedPotPattern.read` | `DecoratedPotPattern.live` |
 | `painting_variant` | `PaintingVariant.json` | `PaintingVariant.read` | `PaintingVariant.live` |
@@ -462,7 +462,7 @@ Falla con `bad_argument` para una definición que no se puede leer o de más de 
 
 ## Instrumentos y canciones de la caja de música {#instruments-and-jukebox-songs}
 
-Usa `calcite.sounds` para crear el JSON de un paquete de datos. Antes de empaquetarlo, guarda el resultado de `song_file()` en `data/bells/jukebox_song/chime.json`. Para un instrumento, pasa un `Instrument<Json>` a `instrument_json` y usa `data/bells/instrument/chime.json`. Las duraciones se indican en segundos. Con `registries`, `register_sound` registra un evento de sonido durante la carga.
+Usa `calcite.sounds` para crear el JSON de un paquete de datos. Antes de empaquetarlo, guarda el resultado de `song_file()` en `data/bells/jukebox_song/chime.json`. Para un instrumento, pasa un `Instrument<Json>` a `Instrument.json` y usa `data/bells/instrument/chime.json`. Las duraciones se indican en segundos. Con `registries`, `register_sound` registra un evento de sonido durante la carga.
 
 ```calx
 import calcite.{AbiError, LiveCtx}
@@ -485,7 +485,7 @@ pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
 }
 ```
 
-Con `live`, `JukeboxSong.live` y `live_instrument` leen el archivo del paquete seleccionado de mayor prioridad que lo contiene. Si falta, devuelven `not_found`. Usa `JukeboxSong.read` o `read_instrument` si ya tienes el JSON. En un `ItemEdit`, `set_song` acepta la clave de una canción y `song_of` lee la clave efectiva. `InstrumentRef.set` e `InstrumentRef.read` también admiten un `Instrument<Tag>` definido en el objeto. Las referencias se comprueban al construir el objeto.
+Con `live`, `JukeboxSong.live` y `Instrument.live` leen el archivo del paquete seleccionado de mayor prioridad que lo contiene. Si falta, devuelven `not_found`. Usa `JukeboxSong.read` o `Instrument.read` si ya tienes el JSON. En un `ItemEdit`, `set_song` acepta la clave de una canción y `song_of` lee la clave efectiva. `InstrumentRef.set` e `InstrumentRef.read` también admiten un `Instrument<Tag>` definido en el objeto. Las referencias se comprueban al construir el objeto.
 
 ## En un paquete de datos {#in-a-data-pack}
 

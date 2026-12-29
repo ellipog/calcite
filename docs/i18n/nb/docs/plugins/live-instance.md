@@ -502,7 +502,7 @@ pub fn pig_files() -> (Json, Json) ! AbiError {
 }
 ```
 
-Legg til `SpawnRule` i `spawn_conditions` for naturlig gyting. En regel uten vilkår gjelder overalt. Når du lager JSON, brukes verdiene for voksne hvis et påkrevd sett for unger utelates. Et uttrykkelig tomt lydsett for unger forblir tomt. Kyr deler ett lydsett. `SkinVariant.read` og `SoundVariant.read` leser JSON. Metodene `live` leser filen fra den valgte pakken med høyest prioritet som inneholder den. Begge settene må være med ved lesing når formatet krever det.
+Legg til `SpawnRule` i `spawn_conditions` for naturlig spawning. En regel uten vilkår gjelder overalt. Når du lager JSON, brukes verdiene for voksne hvis et påkrevd sett for unger utelates. Et uttrykkelig tomt lydsett for unger forblir tomt. Kyr deler ett lydsett. `SkinVariant.read` og `SoundVariant.read` leser JSON. Metodene `live` leser filen fra den valgte pakken med høyest prioritet som inneholder den. Begge settene må være med ved lesing når formatet krever det.
 
 ## Det vanlige API-et {#the-ordinary-api}
 

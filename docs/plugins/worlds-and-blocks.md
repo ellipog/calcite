@@ -214,7 +214,7 @@ pub fn market_day() -> (Json, Json) ! AbiError {
 }
 ```
 
-`WorldClock.live` and `Timeline.live` read the selected pack files. Use `Timeline.read` for JSON you already have. Keep marker keys unique per clock. Markers must fall before the period ends, while the last keyframe of a track can land on the boundary. Set `period_ticks` to `none` for one-time markers. Pass the driving clock’s ticks to `occurs_at` and `resolve_to`. Use `WorldState.time` only for the world’s default clock. At a repeating marker, `resolve_to` advances a full period.
+`WorldClock.live` and `Timeline.live` read the selected pack files. Use `Timeline.read` for JSON you already have. Keep marker keys unique per clock. Markers must fall before the period ends, while the last keyframe of a track can land on the boundary. Set `period_ticks` to `none` for one-time markers. Pass the driving clock's ticks to `occurs_at` and `resolve_to`. Use `WorldState.time` only for the world's default clock. At a repeating marker, `resolve_to` advances a full period.
 
 ## Looking at a place before a teleport
 

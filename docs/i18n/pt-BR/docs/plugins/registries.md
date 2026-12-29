@@ -387,8 +387,8 @@ pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
 
 | Pasta do pacote de dados | Criar JSON | Ler JSON | Ler com `live` |
 | --- | --- | --- | --- |
-| `trim_pattern` | `trim_pattern_json` | `read_trim_pattern` | `live_trim_pattern` |
-| `trim_material` | `trim_material_json` | `read_trim_material` | `live_trim_material` |
+| `trim_pattern` | `TrimPattern.json` | `TrimPattern.read` | `TrimPattern.live` |
+| `trim_material` | `TrimMaterial.json` | `TrimMaterial.read` | `TrimMaterial.live` |
 | `banner_pattern` | `BannerPattern.json` | `BannerPattern.read` | `BannerPattern.live` |
 | `decorated_pot_pattern` | `DecoratedPotPattern.json` | `DecoratedPotPattern.read` | `DecoratedPotPattern.live` |
 | `painting_variant` | `PaintingVariant.json` | `PaintingVariant.read` | `PaintingVariant.live` |
@@ -462,7 +462,7 @@ A chamada falha com `bad_argument` para uma definição que não pode ser lida o
 
 ## Instrumentos e músicas da jukebox {#instruments-and-jukebox-songs}
 
-Use `calcite.sounds` para criar o JSON de um pacote de dados. Antes de empacotar, salve o resultado de `song_file()` em `data/bells/jukebox_song/chime.json`. Para um instrumento, passe um `Instrument<Json>` a `instrument_json` e use `data/bells/instrument/chime.json`. As durações são em segundos. Com `registries`, `register_sound` registra um evento sonoro durante o carregamento.
+Use `calcite.sounds` para criar o JSON de um pacote de dados. Antes de empacotar, salve o resultado de `song_file()` em `data/bells/jukebox_song/chime.json`. Para um instrumento, passe um `Instrument<Json>` a `Instrument.json` e use `data/bells/instrument/chime.json`. As durações são em segundos. Com `registries`, `register_sound` registra um evento sonoro durante o carregamento.
 
 ```calx
 import calcite.{AbiError, LiveCtx}
@@ -485,7 +485,7 @@ pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
 }
 ```
 
-Com `live`, `JukeboxSong.live` e `live_instrument` leem o arquivo do pacote selecionado de maior prioridade que o contém. Se o arquivo não existir, retornam `not_found`. Use `JukeboxSong.read` ou `read_instrument` se já tiver o JSON. Em um `ItemEdit`, `set_song` recebe a chave da música e `song_of` lê a chave em vigor. `InstrumentRef.set` e `InstrumentRef.read` também aceitam um `Instrument<Tag>` definido no próprio item. As referências são verificadas ao criar o item.
+Com `live`, `JukeboxSong.live` e `Instrument.live` leem o arquivo do pacote selecionado de maior prioridade que o contém. Se o arquivo não existir, retornam `not_found`. Use `JukeboxSong.read` ou `Instrument.read` se já tiver o JSON. Em um `ItemEdit`, `set_song` recebe a chave da música e `song_of` lê a chave em vigor. `InstrumentRef.set` e `InstrumentRef.read` também aceitam um `Instrument<Tag>` definido no próprio item. As referências são verificadas ao criar o item.
 
 ## Em um data pack {#in-a-data-pack}
 

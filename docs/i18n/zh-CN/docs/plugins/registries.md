@@ -387,8 +387,8 @@ pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
 
 | 数据包文件夹 | 生成 JSON | 读取 JSON | 通过 `live` 读取 |
 | --- | --- | --- | --- |
-| `trim_pattern` | `trim_pattern_json` | `read_trim_pattern` | `live_trim_pattern` |
-| `trim_material` | `trim_material_json` | `read_trim_material` | `live_trim_material` |
+| `trim_pattern` | `TrimPattern.json` | `TrimPattern.read` | `TrimPattern.live` |
+| `trim_material` | `TrimMaterial.json` | `TrimMaterial.read` | `TrimMaterial.live` |
 | `banner_pattern` | `BannerPattern.json` | `BannerPattern.read` | `BannerPattern.live` |
 | `decorated_pot_pattern` | `DecoratedPotPattern.json` | `DecoratedPotPattern.read` | `DecoratedPotPattern.live` |
 | `painting_variant` | `PaintingVariant.json` | `PaintingVariant.read` | `PaintingVariant.live` |
@@ -462,7 +462,7 @@ impl Part for Recipes {
 
 ## 乐器和唱片机曲目 {#instruments-and-jukebox-songs}
 
-用 `calcite.sounds` 构建数据包的 JSON。打包前，将 `song_file()` 的结果保存为 `data/bells/jukebox_song/chime.json`。对于乐器，将 `Instrument<Json>` 传给 `instrument_json`，并将结果保存为 `data/bells/instrument/chime.json`。时长以秒为单位。具备 `registries` 权限时，可在加载期间用 `register_sound` 注册声音事件。
+用 `calcite.sounds` 构建数据包的 JSON。打包前，将 `song_file()` 的结果保存为 `data/bells/jukebox_song/chime.json`。对于乐器，将 `Instrument<Json>` 传给 `Instrument.json`，并将结果保存为 `data/bells/instrument/chime.json`。时长以秒为单位。具备 `registries` 权限时，可在加载期间用 `register_sound` 注册声音事件。
 
 ```calx
 import calcite.{AbiError, LiveCtx}
@@ -485,7 +485,7 @@ pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
 }
 ```
 
-具备 `live` 权限时，`JukeboxSong.live` 和 `live_instrument` 会在包含该文件的已选数据包中，读取优先级最高的那个包里的文件。如果文件不存在，则返回 `not_found`。已有 JSON 可以用 `JukeboxSong.read` 或 `read_instrument` 读取。在 `ItemEdit` 上，`set_song` 接受曲目键，`song_of` 读取实际生效的键。`InstrumentRef.set` 和 `InstrumentRef.read` 还支持直接在物品中定义的 `Instrument<Tag>`。构建物品时会检查引用。
+具备 `live` 权限时，`JukeboxSong.live` 和 `Instrument.live` 会在包含该文件的已选数据包中，读取优先级最高的那个包里的文件。如果文件不存在，则返回 `not_found`。已有 JSON 可以用 `JukeboxSong.read` 或 `Instrument.read` 读取。在 `ItemEdit` 上，`set_song` 接受曲目键，`song_of` 读取实际生效的键。`InstrumentRef.set` 和 `InstrumentRef.read` 还支持直接在物品中定义的 `Instrument<Tag>`。构建物品时会检查引用。
 
 ## 在数据包中 {#in-a-data-pack}
 

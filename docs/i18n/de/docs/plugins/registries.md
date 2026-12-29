@@ -387,8 +387,8 @@ pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
 
 | Ordner im Datenpaket | JSON erstellen | JSON lesen | Mit `live` lesen |
 | --- | --- | --- | --- |
-| `trim_pattern` | `trim_pattern_json` | `read_trim_pattern` | `live_trim_pattern` |
-| `trim_material` | `trim_material_json` | `read_trim_material` | `live_trim_material` |
+| `trim_pattern` | `TrimPattern.json` | `TrimPattern.read` | `TrimPattern.live` |
+| `trim_material` | `TrimMaterial.json` | `TrimMaterial.read` | `TrimMaterial.live` |
 | `banner_pattern` | `BannerPattern.json` | `BannerPattern.read` | `BannerPattern.live` |
 | `decorated_pot_pattern` | `DecoratedPotPattern.json` | `DecoratedPotPattern.read` | `DecoratedPotPattern.live` |
 | `painting_variant` | `PaintingVariant.json` | `PaintingVariant.read` | `PaintingVariant.live` |
@@ -462,7 +462,7 @@ Der Aufruf liefert `bad_argument` bei einer unlesbaren oder über 8.192 Byte gro
 
 ## Instrumente und Jukebox-Titel {#instruments-and-jukebox-songs}
 
-Mit `calcite.sounds` erstellst du JSON für ein Datenpaket. Speichere das Ergebnis von `song_file()` vor dem Packen als `data/bells/jukebox_song/chime.json`. Für ein Instrument übergibst du ein `Instrument<Json>` an `instrument_json` und verwendest `data/bells/instrument/chime.json`. Zeiten sind in Sekunden angegeben. Mit `registries` registriert `register_sound` beim Laden ein Klangereignis.
+Mit `calcite.sounds` erstellst du JSON für ein Datenpaket. Speichere das Ergebnis von `song_file()` vor dem Packen als `data/bells/jukebox_song/chime.json`. Für ein Instrument übergibst du ein `Instrument<Json>` an `Instrument.json` und verwendest `data/bells/instrument/chime.json`. Zeiten sind in Sekunden angegeben. Mit `registries` registriert `register_sound` beim Laden ein Klangereignis.
 
 ```calx
 import calcite.{AbiError, LiveCtx}
@@ -485,7 +485,7 @@ pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
 }
 ```
 
-Mit `live` lesen `JukeboxSong.live` und `live_instrument` die Datei aus dem ausgewählten Paket mit der höchsten Priorität, das sie enthält. Fehlt sie, erhältst du `not_found`. Vorhandenes JSON liest du mit `JukeboxSong.read` oder `read_instrument`. Bei einem `ItemEdit` setzt `set_song` den Schlüssel des Titels und `song_of` liest den wirksamen Schlüssel. `InstrumentRef.set` und `InstrumentRef.read` unterstützen auch ein direkt im Gegenstand definiertes `Instrument<Tag>`. Beim Erstellen des Gegenstands werden die Verweise geprüft.
+Mit `live` lesen `JukeboxSong.live` und `Instrument.live` die Datei aus dem ausgewählten Paket mit der höchsten Priorität, das sie enthält. Fehlt sie, erhältst du `not_found`. Vorhandenes JSON liest du mit `JukeboxSong.read` oder `Instrument.read`. Bei einem `ItemEdit` setzt `set_song` den Schlüssel des Titels und `song_of` liest den wirksamen Schlüssel. `InstrumentRef.set` und `InstrumentRef.read` unterstützen auch ein direkt im Gegenstand definiertes `Instrument<Tag>`. Beim Erstellen des Gegenstands werden die Verweise geprüft.
 
 ## In einem Datenpaket {#in-a-data-pack}
 

@@ -289,7 +289,7 @@ A custom block names its block entity type in `block_entity`. With `ticks: 1b` o
 
 ## Sulfur cube archetypes
 
-Use `calcite.sulfur` to describe what a block does when a sulfur cube swallows it. Write the JSON from `cube_file` to the returned path in your data pack. `Archetype.read` takes JSON directly. `Archetype.live` reads the highest-priority selected pack’s file with `live` and returns `not_found` if it is missing.
+Use `calcite.sulfur` to describe what a block does when a sulfur cube swallows it. Write the JSON from `cube_file` to the returned path in your data pack. `Archetype.read` takes JSON directly. `Archetype.live` reads the highest-priority selected pack's file with `live` and returns `not_found` if it is missing.
 
 ```calx
 import calcite.{AbiError, LiveCtx}
@@ -387,8 +387,8 @@ pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
 
 | Data pack folder | Build JSON | Read JSON | Read with `live` |
 | --- | --- | --- | --- |
-| `trim_pattern` | `trim_pattern_json` | `read_trim_pattern` | `live_trim_pattern` |
-| `trim_material` | `trim_material_json` | `read_trim_material` | `live_trim_material` |
+| `trim_pattern` | `TrimPattern.json` | `TrimPattern.read` | `TrimPattern.live` |
+| `trim_material` | `TrimMaterial.json` | `TrimMaterial.read` | `TrimMaterial.live` |
 | `banner_pattern` | `BannerPattern.json` | `BannerPattern.read` | `BannerPattern.live` |
 | `decorated_pot_pattern` | `DecoratedPotPattern.json` | `DecoratedPotPattern.read` | `DecoratedPotPattern.live` |
 | `painting_variant` | `PaintingVariant.json` | `PaintingVariant.read` | `PaintingVariant.live` |
@@ -462,7 +462,7 @@ It fails with `bad_argument` for a definition that doesn't read or is over 8192 
 
 ## Instruments and jukebox songs
 
-Use `calcite.sounds` to build the JSON for a data pack. Save the result of `song_file()` as `data/bells/jukebox_song/chime.json` before packaging. For an instrument, pass an `Instrument<Json>` to `instrument_json` and use `data/bells/instrument/chime.json`. Durations are in seconds. `register_sound` registers a sound event at load with `registries`.
+Use `calcite.sounds` to build the JSON for a data pack. Save the result of `song_file()` as `data/bells/jukebox_song/chime.json` before packaging. For an instrument, pass an `Instrument<Json>` to `Instrument.json` and use `data/bells/instrument/chime.json`. Durations are in seconds. `register_sound` registers a sound event at load with `registries`.
 
 ```calx
 import calcite.{AbiError, LiveCtx}
@@ -485,7 +485,7 @@ pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
 }
 ```
 
-`JukeboxSong.live` and `live_instrument` read the highest-priority selected pack’s file with `live`. A missing file returns `not_found`. Use `JukeboxSong.read` or `read_instrument` for JSON you already have. On an `ItemEdit`, `set_song` takes a song key and `song_of` reads the effective key. `InstrumentRef.set` and `InstrumentRef.read` also support an inline `Instrument<Tag>`. Build the item to check its references.
+`JukeboxSong.live` and `Instrument.live` read the highest-priority selected pack's file with `live`. A missing file returns `not_found`. Use `JukeboxSong.read` or `Instrument.read` for JSON you already have. On an `ItemEdit`, `set_song` takes a song key and `song_of` reads the effective key. `InstrumentRef.set` and `InstrumentRef.read` also support an inline `Instrument<Tag>`. Build the item to check its references.
 
 ## In a data pack
 

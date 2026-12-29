@@ -387,8 +387,8 @@ pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
 
 | Mappe i datapakken | Lag JSON | Les JSON | Les med `live` |
 | --- | --- | --- | --- |
-| `trim_pattern` | `trim_pattern_json` | `read_trim_pattern` | `live_trim_pattern` |
-| `trim_material` | `trim_material_json` | `read_trim_material` | `live_trim_material` |
+| `trim_pattern` | `TrimPattern.json` | `TrimPattern.read` | `TrimPattern.live` |
+| `trim_material` | `TrimMaterial.json` | `TrimMaterial.read` | `TrimMaterial.live` |
 | `banner_pattern` | `BannerPattern.json` | `BannerPattern.read` | `BannerPattern.live` |
 | `decorated_pot_pattern` | `DecoratedPotPattern.json` | `DecoratedPotPattern.read` | `DecoratedPotPattern.live` |
 | `painting_variant` | `PaintingVariant.json` | `PaintingVariant.read` | `PaintingVariant.live` |
@@ -462,7 +462,7 @@ Kallet gir `bad_argument` for en definisjon som ikke kan leses eller er over 8 
 
 ## Instrumenter og jukebokssanger {#instruments-and-jukebox-songs}
 
-Bruk `calcite.sounds` til å lage JSON for en datapakke. Lagre resultatet av `song_file()` som `data/bells/jukebox_song/chime.json` før du pakker den. For et instrument sender du et `Instrument<Json>` til `instrument_json` og bruker `data/bells/instrument/chime.json`. Varighet oppgis i sekunder. Med `registries` registrerer `register_sound` en lydhendelse ved innlasting.
+Bruk `calcite.sounds` til å lage JSON for en datapakke. Lagre resultatet av `song_file()` som `data/bells/jukebox_song/chime.json` før du pakker den. For et instrument sender du et `Instrument<Json>` til `Instrument.json` og bruker `data/bells/instrument/chime.json`. Varighet oppgis i sekunder. Med `registries` registrerer `register_sound` en lydhendelse ved innlasting.
 
 ```calx
 import calcite.{AbiError, LiveCtx}
@@ -485,7 +485,7 @@ pub fn signal(ctx: LiveCtx) -> i32 ! AbiError {
 }
 ```
 
-Med `live` leser `JukeboxSong.live` og `live_instrument` filen fra den valgte pakken med høyest prioritet som inneholder den. Hvis filen mangler, får du `not_found`. Bruk `JukeboxSong.read` eller `read_instrument` for JSON du allerede har. På en `ItemEdit` angir `set_song` nøkkelen til sangen, og `song_of` leser nøkkelen som gjelder. `InstrumentRef.set` og `InstrumentRef.read` støtter også et `Instrument<Tag>` definert direkte i gjenstanden. Referansene sjekkes når du bygger gjenstanden.
+Med `live` leser `JukeboxSong.live` og `Instrument.live` filen fra den valgte pakken med høyest prioritet som inneholder den. Hvis filen mangler, får du `not_found`. Bruk `JukeboxSong.read` eller `Instrument.read` for JSON du allerede har. På en `ItemEdit` angir `set_song` nøkkelen til sangen, og `song_of` leser nøkkelen som gjelder. `InstrumentRef.set` og `InstrumentRef.read` støtter også et `Instrument<Tag>` definert direkte i gjenstanden. Referansene sjekkes når du bygger gjenstanden.
 
 ## I en datapack {#in-a-data-pack}
 
