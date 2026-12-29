@@ -98,6 +98,8 @@ fn aim(eyes: Location, target: Aabb) -> RayHit? {
 
 `contains` tar med flatene ved de laveste koordinatene og utelater dem ved de høyeste. `ray_trace` gir den første flaten innen rekkevidde, eller utgangsflaten hvis strålen starter inne i boksen. Den gir `none` hvis strålen bommer eller retningen er en nullvektor. Bare den angitte boksen testes. Blokker i veien stopper ikke strålen. `player_location` er ved føttene til spilleren, så løft `y` til øynene før du sikter, med 1,62 blokker for en spiller som står.
 
+`block_path(start, end, limit)` går gjennom hele blokker, medregnet blokkene i begge ender. En ugyldig koordinat eller en sti med mer enn `limit` blokker gir `none`. Kall `next()` for hver posisjon og `remaining()` for antallet som er igjen. Treffer linjen flere sider samtidig, går den først langs Z, så Y og til slutt X. Den leser ingen blokker og laster ingen chunks.
+
 ## Hele verdenen {#the-whole-world}
 
 Kallene til en plugin kjører i én region, eller i den globale konteksten uten region, og når resten av serveren med [meldinger](tasks-and-messages.md#messages). Kode skrevet for en server med én tråd, for eksempel en konvertert Bukkit-plugin, må kunne nå alle spillere, blokker og entiteter fra alle kall. Da ber den om `whole_world` i `plugin.toml`:

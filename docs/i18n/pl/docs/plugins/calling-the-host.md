@@ -98,6 +98,8 @@ fn aim(eyes: Location, target: Aabb) -> RayHit? {
 
 `contains` uwzględnia ściany o najmniejszych współrzędnych i pomija ściany o największych współrzędnych. `ray_trace` zwraca pierwszą ścianę w zasięgu, a gdy promień wychodzi ze środka, ścianę wyjściową. Jeśli promień nie trafi lub kierunek jest wektorem zerowym, zwraca `none`. Sprawdzany jest tylko wskazany prostopadłościan. Bloki po drodze nie zatrzymują promienia. `player_location` to pozycja stóp gracza, więc przed celowaniem podnieś `y` do wysokości oczu, o 1,62 bloku dla stojącego gracza.
 
+`block_path(start, end, limit)` przechodzi przez całe bloki, licząc też bloki na obu końcach. Przy nieprawidłowej współrzędnej lub trasie dłuższej niż `limit` bloków zwraca `none`. Wywołaj `next()` dla każdej pozycji, a `remaining()` dla liczby pozostałych pozycji. Przy jednoczesnym przecięciu kilku ścian kolejność osi to Z, Y, X. Przejście nie odczytuje bloków ani nie wczytuje chunków.
+
 ## Dostęp do całego świata {#the-whole-world}
 
 Wywołania wtyczki wykonują się w jednym regionie albo w zakresie globalnym, bez przypisanego regionu. Z resztą serwera wtyczka komunikuje się za pomocą [wiadomości](tasks-and-messages.md#messages). Kod pisany z myślą o jednowątkowym serwerze, na przykład wtyczka przeniesiona z Bukkit, potrzebuje przy każdym wywołaniu dostępu do dowolnego gracza, bloku lub bytu. W tym celu wtyczka prosi o uprawnienie `whole_world` w pliku `plugin.toml`.

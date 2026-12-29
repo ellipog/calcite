@@ -98,6 +98,8 @@ fn aim(eyes: Location, target: Aabb) -> RayHit? {
 
 `contains` includes the lower faces and excludes the upper ones. `ray_trace` returns the first face within reach, the exit face when starting inside, or `none` for a miss or a zero direction. It tests only the given box. Blocks in the way do not stop the ray. `player_location` is at the player's feet, so raise `y` to the eyes before you aim, by 1.62 blocks for a standing player.
 
+`block_path(start, end, limit)` returns a cursor over whole blocks. Both endpoint blocks count. An invalid coordinate or a path longer than `limit` blocks gives `none`. Call `next()` for each position and `remaining()` for the count left. When the line crosses several faces at once, it steps through Z, then Y, then X. The cursor reads no blocks and loads no chunks.
+
 ## The whole world
 
 A plugin's calls run in one region, or in the global scope with none, and reach the rest of the server through [messages](tasks-and-messages.md#messages). Code written for a server with one thread, such as a converted Bukkit plugin, needs any player, block or entity from any call. It asks for `whole_world` in `plugin.toml`:
