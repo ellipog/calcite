@@ -332,9 +332,11 @@ Comandos, estruturas e itens põem NBT em uma entidade de bloco sem perguntar. `
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Adicionam uma, soltam uma pilha, removem uma. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Colocam-na em um lugar, movem-na até onde os blocos deixam, definem a velocidade dela, levam-na para outro mundo. |
 | `live_entity_set` | Define um número dela, por um `LIVE_FIELD_*`: vida em meios corações, fogo em ticks, distância de queda em blocos e assim por diante. |
+| `live_entity_get` | Lê um número dela, por um `LIVE_FIELD_*`. Por enquanto só `LIVE_FIELD_FISHING_MAX_DISTANCE`, o quanto um anzol pode ficar longe de seu dono. `live_entity` e `live_entity_read` dão a maioria dos outros. |
 | `live_entity_read`, `live_entity_write` | Os dados salvos dela, lidos e mesclados como `/data` faz. Mais lentas que as outras. |
 | `live_entity_kept`, `live_entity_keep` | Os dados do próprio plugin em uma entidade, qualquer uma, salvos com ela. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Machucam-na, fazem o que segue um ataque, dão ou tiram um efeito, enviam o evento dela aos clientes, balançam o braço dela. |
+| `live_entity_hurt_animation` | Mostra o impacto imediatamente sem causar dano. Recebe os mesmos argumentos que `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Montar, quem monta, onde quem monta se senta. |
 | `live_entity_stack`, `live_entity_stack_set` | O que ela segura, veste ou é, por um `LIVE_SLOT_*`. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | O que os clientes ficam sabendo dela: valores sincronizados, dados quando começam a vê-la, um pacote de spawn do próprio mod, valores sincronizados em entidades que não são do plugin. |

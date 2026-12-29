@@ -689,7 +689,7 @@ Sett `inventory_events_actor_only = true` i `plugin.toml` bare hvis `container_o
 | `"projectile_fired"` | nei | `player`, `hand`, `item`, `ammo`?, `projectile`, `shot`, `index` |
 | `"projectile_enter_liquid"` | nei | `projectile`, `world`, `pos`, `fluid`, `shooter`? |
 | `"projectile_hit"` | ja | `projectile`, `entity`?, `pos`? |
-| `"projectile_launch"` | ja | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`* |
+| `"projectile_launch"` | ja | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`*, `fishing_max_distance`*? |
 | `"projectile_prepare"` | ja | `player`, `hand`, `item`, `ammo`?, `phase`, `power`? |
 | `"explosion"` | ja | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
 | `"entity_target"` | ja | `entity`, `target`*? |
@@ -742,7 +742,9 @@ Begge hendelsene oppgir hånden i `hand` og hele stabelen før bruk i `item`, in
 
 `"projectile_launch"` utløses før en spiller skyter en pil, avfyrer en rakett med armbrøst, kaster en trylledrikk, en enderperle, en snøball, en iskule, et egg, en erfaringsflaske eller en vindkule, eller kaster ut en fiskekrok. Du kan avbryte hvert skudd for seg. Da dukker ikke prosjektilet opp, og fortryllelsene som ellers ville virket i det øyeblikket, aktiveres ikke. Bruken av itemet teller fortsatt, inkludert forbruk av itemet og slitasje på våpenet.
 
-`shooter` er spillerens entitetshåndtak. Håndtaket `projectile` har ikke noe øyeblikksbilde før entiteten kommer inn i verdenen. En fiskekrok har ikke `item`. Bare `velocity` kan endres, målt i blokker per tick, hver del fra -10 til 10. Kastede treforker, enderøyne, skudd fra mobs, dispensere, raketter brukt for hånd, tilkalling, overføring og innlasting av entiteter utløser ikke hendelsen.
+Når spilleren kaster ut snøret, angir `fishing_max_distance` hvor langt kroken kan være fra eieren, i blokker. Startverdien er 32. En handler kan bare endre den ved utkast, til over 0 og opptil 512, og kan ikke slette den. Ved grensen sitter kroken fortsatt på. Avstanden kontrolleres igjen ved neste tick eller når snøret sveives inn. Klienter viser en krok bare innenfor omtrent 64 blokker fra spilleren, og snøret ryker når chunken kroken er i, lastes ut. For et lengre snøre må den chunken holdes lastet.
+
+`shooter` er spillerens entitetshåndtak. Håndtaket `projectile` har ikke noe øyeblikksbilde før entiteten kommer inn i verdenen. En fiskekrok har ikke `item`. `velocity` kan endres, målt i blokker per tick, hver del fra -10 til 10, og fra og med API 1.78 også `fishing_max_distance`. Kastede treforker, enderøyne, skudd fra mobs, dispensere, raketter brukt for hånd, tilkalling, overføring og innlasting av entiteter utløser ikke hendelsen.
 
 De vanlige tidsbudsjettene for klienter gjelder. Hvis et budsjett er brukt opp og en behandler som kunne avbrutt skuddet, blir hoppet over, kan serveren stoppe skuddet. Bruken av itemet teller fortsatt. Under denne hendelsen returnerer `inventory_set` verdien `STATUS_CONFLICT` for inventaret til spilleren i hendelsen. Planlegg endringer i inventaret til etter at handlingen er fullført.
 

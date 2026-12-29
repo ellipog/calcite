@@ -332,9 +332,11 @@ Commands, structures and items put NBT into a block entity without asking. `bloc
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Add one, drop a stack, take one away. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Put it somewhere, move it as far as blocks let it, set its velocity, take it to another world. |
 | `live_entity_set` | Sets one number of it, by a `LIVE_FIELD_*`: health in half hearts, fire in ticks, fall distance in blocks and so on. |
+| `live_entity_get` | Reads one number of it, by a `LIVE_FIELD_*`. So far that's only `LIVE_FIELD_FISHING_MAX_DISTANCE`, how far a fishing hook may be from its owner. `live_entity` and `live_entity_read` give most of the others. |
 | `live_entity_read`, `live_entity_write` | Its saved data, read and merged as `/data` does. Slower than the others. |
 | `live_entity_kept`, `live_entity_keep` | The plugin's own data on an entity, any entity, saved with it. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Hurt it, do what follows from an attack, give or take an effect, send its event to clients, swing its arm. |
+| `live_entity_hurt_animation` | Shows the hit immediately without damage. Takes the same arguments as `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Riding, who rides, where a rider sits. |
 | `live_entity_stack`, `live_entity_stack_set` | What it holds, wears or is, by a `LIVE_SLOT_*`. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | What clients are told of it: synced values, data as they start to see it, a spawn packet of the mod's own, synced values on entities that aren't the plugin's. |

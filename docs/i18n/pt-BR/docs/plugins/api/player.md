@@ -1402,3 +1402,41 @@ int32_t calcite_v1_player_resend_post_effects(uint64_t ctx, uint64_t player);
 | `player` | [`handle:player`](README.md#handles) | O jogador nesta região. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## player_chunk_sent
+
+Verifica o envio de um chunk no mundo do jogador sem carregá-lo. Devolve `stale_handle` para um jogador que saiu ou que morreu e não está em nenhum mundo, `out_of_region` para um em outra região, `wrong_phase` enquanto o cliente é reconfigurado ou o jogador muda de mundo, `not_found` enquanto a visão fica oculta durante a gravação ou reprodução, e `unsupported` em uma chamada que não alcança a conexão.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 463 | 1.77 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_chunk_sent(uint64_t ctx, uint64_t player, int32_t chunk_x, int32_t chunk_z, uint32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador nesta região. |
+| `chunk_x` | `i32` | X do chunk. |
+| `chunk_z` | `i32` | Z do chunk. |
+
+Resultado: `bool`. Verdadeiro a partir do envio enquanto o servidor considera o chunk enviado. Não confirma o recebimento.
+
+## player_sent_chunks
+
+Copia os chunks que o servidor enviou ao jogador e ainda considera enviados. A chamada precisa ter acesso ao jogador. Devolve `stale_handle` para um jogador que saiu ou que morreu e não está em nenhum mundo, `out_of_region` para um em outra região, `wrong_phase` enquanto o cliente é reconfigurado ou o jogador muda de mundo, `not_found` enquanto a visão fica oculta durante a gravação ou reprodução, e `unsupported` em uma chamada que não alcança a conexão.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 464 | 1.77 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador nesta região. |
+
+Resultado: `bytes`. Todos os valores são little-endian: o tamanho do cabeçalho como `u32` (hoje 32), a distância de visão como `i32`, o handle do mundo como `u64`, depois o centro X, o centro Z e a largura como `i32` e 4 bytes zero. Depois do cabeçalho vem um bit por chunk, primeiro o bit mais baixo de cada byte, com preenchimento até 8 bytes: linhas por X e, em cada linha, por Z, a partir do centro menos metade da largura, arredondada para baixo. Um bit ligado é um chunk enviado. Largura 0 significa que ainda não há visão. Uma versão futura pode aumentar o cabeçalho, então pule tantos bytes quanto ele indicar. `SentChunks.read` lê isso.

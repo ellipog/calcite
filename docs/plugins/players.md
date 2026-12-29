@@ -78,6 +78,24 @@ A handle for a player who is offline but has been seen before works only with `p
 | `player_selected_slot(player)` | The player's selected hotbar slot index, `0` through `8` (matching the hotbar slots of `player_inventory`). | `out_of_region`, `stale_handle`. |
 | `player_merchant(player)` | A `Merchant` for the trading menu the player has open: the merchant's `entity`, a villager's trading `xp` and `level`, and `flags` (1 a villager, not a wandering trader; 2 it has a job site). A wandering trader's `xp` and `level` are 0. | `not_found` when no trading menu is open. `out_of_region`, `stale_handle`. |
 
+For one chunk use `player_chunk_sent(player, chunk_x, chunk_z)`. For several, call `player_sent_chunks(player)` once and use `contains(x, z)`, `contains_key(key)` or `next()`. A chunk waiting for its first batch is absent even if the server already tracks its entities. Neither call loads chunks or waits for the client. The snapshot stays as it was until you take another one. A chunk that has to be sent anew counts as not sent while it waits. In a live instance's `chunk_watch`, the chunks about to go out don't count yet.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.sent_chunks.{SentChunks}
+
+pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
+    var chunks = try SentChunks.read(try ctx.player_sent_chunks(p))
+    var count = 0
+    while let chunk = chunks.next() {
+        if chunk.z < 0 { count += 1 }
+    }
+    return count
+}
+```
+
+Each result of `next()` has a world, X and Z. Its `key()` packs X in the low 32 bits and Z in the high 32. Use `rewind()` to start over. Returns `stale_handle` for a player who has left or who died and isn't in a world, `out_of_region` for one in another region, `wrong_phase` while their client is being reconfigured or they are changing worlds, `not_found` while their view is withheld during recording or replay, and `unsupported` in a call that can't reach their connection.
+
 ## Changing a player
 
 | Call | Does | Fails with |

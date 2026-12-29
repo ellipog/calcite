@@ -689,7 +689,7 @@ Ange `inventory_events_actor_only = true` i `plugin.toml` bara om `container_ope
 | `"projectile_fired"` | nej | `player`, `hand`, `item`, `ammo`?, `projectile`, `shot`, `index` |
 | `"projectile_enter_liquid"` | nej | `projectile`, `world`, `pos`, `fluid`, `shooter`? |
 | `"projectile_hit"` | ja | `projectile`, `entity`?, `pos`? |
-| `"projectile_launch"` | ja | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`* |
+| `"projectile_launch"` | ja | `player`, `projectile`, `shooter`, `item`?, `pos`, `velocity`*, `fishing_max_distance`*? |
 | `"projectile_prepare"` | ja | `player`, `hand`, `item`, `ammo`?, `phase`, `power`? |
 | `"explosion"` | ja | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
 | `"entity_target"` | ja | `entity`, `target`*? |
@@ -742,7 +742,9 @@ Båda händelserna anger handen i `hand` och hela stapeln före användning i `i
 
 `"projectile_launch"` utlöses innan en spelare skjuter en pil, avfyrar en raket med armborst, kastar en dryck, en enderpärla, en snöboll, en isboll, ett ägg, en erfarenhetsflaska eller en vindladdning, eller kastar ut en fiskekrok. Du kan avbryta varje skott för sig. Då skapas ingen projektil i världen och förtrollningseffekterna som annars skulle aktiveras då uteblir. Användningen räknas fortfarande, inklusive förbrukning av föremålet och slitage på vapnet.
 
-`shooter` är spelarens entitetshandtag. Handtaget `projectile` har ingen ögonblicksbild förrän entiteten kommer in i världen. En fiskekrok har inget `item`. Endast `velocity` kan ändras, i block per tick, varje del från -10 till 10. Kastade treuddar, enderögon, skott från varelser, automater, raketer som används för hand, frammaning, överföring och inläsning av entiteter utlöser inte händelsen.
+När spelaren kastar ut linan anger `fishing_max_distance` hur långt från ägaren kroken får vara, i block. Startvärdet är 32. En handler kan bara ändra det vid utkast, till över 0 och upp till 512, och kan inte ta bort det. Vid gränsen sitter kroken kvar. Avståndet kontrolleras igen vid nästa tick eller när linan vevas in. Klienter visar en krok bara inom ungefär 64 block från spelaren, och linan tar slut när chunken som kroken är i laddas ur. För en längre lina måste den chunken hållas inladdad.
+
+`shooter` är spelarens entitetshandtag. Handtaget `projectile` har ingen ögonblicksbild förrän entiteten kommer in i världen. En fiskekrok har inget `item`. `velocity` kan ändras, i block per tick, varje del från -10 till 10, och sedan API 1.78 även `fishing_max_distance`. Kastade treuddar, enderögon, skott från varelser, automater, raketer som används för hand, frammaning, överföring och inläsning av entiteter utlöser inte händelsen.
 
 De vanliga tidsbudgetarna för klienter gäller. Om en budget tar slut och en hanterare som kunde ha avbrutit skottet hoppas över kan servern stoppa skottet. Användningen av föremålet räknas fortfarande. Under den här händelsen returnerar `inventory_set` värdet `STATUS_CONFLICT` för inventariet som tillhör spelaren i händelsen. Schemalägg ändringar i inventariet till efter att åtgärden har slutförts.
 

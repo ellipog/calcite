@@ -2478,3 +2478,43 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 | `to_self` | `bool` | Include the player whose arm swings among those sent the animation. |
 
 Returns 0 on success.
+
+## live_entity_get
+
+Reads one of the numbers of an entity that `live_entity_set` sets. So far that's only `fishing_max_distance`, and any other gives `unsupported`. Returns `bad_argument` for an entity that doesn't have the number and for a number that doesn't exist, and `stale_handle` for an entity that's gone.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 465 | 1.78 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity. |
+| `what` | [`enum:LiveField`](types.md#livefield) | Which. |
+
+Result: `f64`. The number, 0 or 1 for one that's true or false.
+
+## live_entity_hurt_animation
+
+Shows a hurt animation immediately, with the same audience and direction as `entity_hurt_animation`. The entity takes no damage or knockback.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 467 | 1.79 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A player, mob or armor stand to show as hurt. |
+| `yaw` | `f32` | The direction of the hit in degrees clockwise from straight ahead. Must be finite. Only the hit player's own camera uses it. |
+| `viewer` | [`handle:player`](README.md#handles) | One viewer, including the player themselves. Omit for all tracking players except the subject. May be the null handle. |
+| `to_self` | `bool` | Show it to the hit player as well as to the viewer or the tracking players. Ignored for other entities. |
+
+Returns 0 on success.
