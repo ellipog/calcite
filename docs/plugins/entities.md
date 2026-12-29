@@ -92,6 +92,7 @@ Every call that takes an entity can also fail with `stale_handle` for one that's
 | `entity_remove_effect(entity, effect)` | Removes a mob effect. | `bad_argument` for something that isn't a mob effect. `out_of_region`. |
 | `entity_nbt_read(entity)` | The entity's NBT, as `/data get entity` shows it. | `out_of_region`. `budget_exceeded` over 1 MiB. |
 | `entity_nbt_merge(entity, nbt)` | Merges NBT into the entity, as `/data merge entity` does. | `denied` for a player. `bad_layout` for bytes that aren't one NBT tag, `bad_argument` for one that isn't a compound. `out_of_region`. `budget_exceeded` over 1 MiB. |
+| `entity_nbt_remove(entity, name)` | Removes one field when the change runs. `CustomName` takes a name off, for example. Dots are literal. A missing field does nothing. The entity may save a default next time. Removing a dropped item's `Item` deletes it. | `denied` for a player or for `id`, `UUID` or `Pos`. `bad_argument` for an empty name or more than 65535 bytes. `out_of_region`. |
 
 The changes also return `wrong_phase` where a call can't change entities, such as a permission check. In a `"mob_ai"` call, those to an entity that's already there work only on the mob that acts ([Mob AI](providers.md#mob-ai)).
 

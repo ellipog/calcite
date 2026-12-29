@@ -541,6 +541,22 @@ Por que um jogador se moveu. Hoje `player_move_block` só informa `walk`.
 | `vehicle` | 2 | Um veículo em que o jogador está montado. |
 | `pushed` | 3 | Empurrado por uma entidade, um pistão ou pela água. |
 
+### TeleportRelative
+
+Quais partes do teletransporte são relativas no início do evento. Um conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `x` | 1 | Mover em relação à coordenada X atual do jogador. |
+| `y` | 2 | Mover em relação à coordenada Y atual do jogador. |
+| `z` | 4 | Mover em relação à coordenada Z atual do jogador. |
+| `yaw` | 8 | Girar em relação à orientação horizontal atual do jogador. |
+| `pitch` | 16 | Girar em relação à inclinação vertical atual do jogador. |
+| `velocity_x` | 32 | Manter a velocidade no eixo X. |
+| `velocity_y` | 64 | Manter a velocidade no eixo Y. |
+| `velocity_z` | 128 | Manter a velocidade no eixo Z. |
+| `rotate_velocity` | 256 | Antes de manter os componentes da velocidade, girar o vetor de acordo com a mudança dos ângulos horizontal e vertical. |
+
 ### TeleportCause
 
 Por que um jogador é teletransportado fora do renascimento.
@@ -652,7 +668,7 @@ Por que uma entidade foi gerada.
 
 ### OrbSource
 
-A recompensa que criou um orbe de experiência.
+A recompensa que criou um orbe de experiência. Versões futuras podem acrescentar outras.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
@@ -1096,6 +1112,46 @@ A situação da invasão de um invasor.
 | `victory` | 2 | Os jogadores venceram. |
 | `loss` | 3 | Os invasores venceram. |
 | `stopped` | 4 | Cancelada. |
+
+### QuitCause
+
+Por que um jogador saiu.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `disconnected` | 0 | A outra ponta fechou a conexão ou a causa exata é desconhecida. |
+| `kicked` | 1 | Uma expulsão, um banimento ou a remoção da lista de jogadores permitidos encerrou a sessão. |
+| `timed_out` | 2 | O prazo de leitura ou de resposta ao keep-alive expirou. |
+| `fault` | 3 | Houve uma falha ao ler, processar ou codificar um pacote. |
+| `server` | 4 | O servidor encerrou a sessão por outro motivo, como o envio de mensagens demais. |
+| `transferred` | 5 | O gateway liberou o jogador para outro servidor. |
+| `replaced` | 6 | A mesma conta entrou de novo, aqui ou em outro servidor da rede. |
+| `idle` | 7 | O jogador ficou inativo por mais tempo do que o servidor permite. |
+
+### FishingHookProgress
+
+Uma mudança enquanto o anzol boia na água. Versões futuras podem acrescentar outros.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `lured` | 0 | Um peixe começa a se aproximar do anzol. |
+| `bite` | 1 | Um peixe morde a isca. O jogador pode puxá-lo. |
+| `missed` | 2 | O peixe escapou antes que o jogador recolhesse a linha. |
+
+### HealSource
+
+O que restaura a vida em `entity_heal`. Versões futuras podem acrescentar outros.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `regeneration` | 0 | O efeito de regeneração cura a entidade. |
+| `passive` | 1 | Uma criatura recupera vida por conta própria. |
+| `wither_spawn` | 2 | Um wither se cura ao surgir. |
+| `instant_effect` | 3 | Um efeito instantâneo restaura a vida. |
+| `peaceful` | 4 | O jogador recupera vida porque a dificuldade está no modo pacífico. |
+| `food` | 5 | Um jogador recupera vida com a alimentação ou a saturação. |
+| `interaction` | 6 | Um jogador alimenta ou conserta uma criatura. |
+| `wither_skull` | 7 | Um crânio de wither mata uma entidade e cura quem o disparou. |
 
 ## Layouts {#layouts}
 

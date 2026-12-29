@@ -9,7 +9,7 @@ import nbt.snbt.{parse}
 import nbt.tag.{Accounter, Tag, read_any}
 import pack.resources.{Pack, Resources}
 import pack.vanilla.{core, vanilla_jar}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_DROP, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EQUIPMENT_CHANGED, EVENT_PLAYER_ITEM_WEAR, LOG_LEVEL_ERROR, REGISTRY_ENCHANTMENT, STATUS_OK}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_DROP, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EQUIPMENT_CHANGED, EVENT_PLAYER_ITEM_WEAR, LOG_LEVEL_ERROR, REGISTRY_DAMAGE_TYPE, REGISTRY_ENCHANTMENT, STATUS_OK}
 import plugin.legacy_items.{keep_levels, older_event, older_stack}
 import plugin.host.{ENCHANTMENT_STACKS_MINOR}
 import plugin.item_stacks.{checked_stack}
@@ -36,6 +36,7 @@ import server.configuration.{Configuration}
 import server.i18n.{Locale}
 import server.link.{Link}
 import server.log.{Entry}
+import server.play.{damage_types_of}
 import std.env.{variable}
 import std.fs.{copy_dir_all, exists, make_dir_all, read, read_text, remove_dir_all, rename, temp_dir, write, write_text}
 import std.net.{Net}
@@ -810,10 +811,15 @@ fn registry_cases() {
         let (status, _) = plugins.register(1, "runes", REGISTRY_ENCHANTMENT, name, defined("#minecraft:swords", extra))
         assert(status == STATUS_OK, plugins.last_error)
     }
+    var chill = List<u8>()
+    parse("\{message_id:'runes.chill',scaling:'always',exhaustion:1,effects:'freezing',death_message_type:'fall_variants'\}")!.write_any(mut chill)!
+    assert(plugins.register(1, "runes", REGISTRY_DAMAGE_TYPE, "chill", chill).0 == STATUS_OK)
     let custom = some(Shared(plugins.copy()))
     let root = temp_dir()!
     pack_at(root, [
         ("data/minecraft/tags/enchantment/in_enchanting_table.json", "\{\"values\":[\"runes:edge\"]\}"),
+        ("data/runes/damage_type/nip.json", "\{\"message_id\":\"nip\",\"scaling\":\"never\",\"exhaustion\":0.1\}"),
+        ("data/minecraft/tags/damage_type/is_freezing.json", "\{\"values\":[\"runes:chill\"]\}"),
         ("data/minecraft/enchantment/pact.json", "\{\"description\":\"Pact\",\"supported_items\":\"minecraft:stick\",\"weight\":1,\"max_level\":1,\"min_cost\":\{\"base\":1,\"per_level_above_first\":0\},\"max_cost\":\{\"base\":5,\"per_level_above_first\":0\},\"anvil_cost\":1,\"slots\":[\"mainhand\"],\"exclusive_set\":\"runes:tally\"\}"),
     ])
     for packed in [false, true] {
@@ -825,6 +831,30 @@ fn registry_cases() {
         var numbered = plugins.copy()
         numbered.bind_packs(cold)
         assert(numbered.base(REGISTRY_ENCHANTMENT) == u32.wrap(base))
+        let kinds = cold.synced[cold.find("damage_type")!].copy()
+        let offset = boot.registries.value.synced[boot.registries.value.find("damage_type")!].entries.len() + if packed { 1 } else { 0 }
+        assert(numbered.base(REGISTRY_DAMAGE_TYPE) == u32.wrap(offset))
+        assert(kinds.added == 1 and kinds.contents.len() == offset + 1 and kinds.contents[offset] == chill)
+        let damage = damage_types_of(cold)
+        assert(damage.id_named("runes:chill") == i32.wrap(offset))
+        assert(damage.exhaustion[offset] == 1.0f32 and damage.scaling[offset] == 2 and damage.effects[offset] == 5)
+        assert(damage.msg_ids[offset] == "runes.chill" and damage.death_messages[offset] == 1)
+        assert(damage.in_tag(i32.wrap(offset), "minecraft:is_freezing") == some(packed))
+        // 1.0, then an endless one and not a number.
+        for (high, low, cost) in [(0x3fu8, 0x80u8, 1.0f32), (0x7fu8, 0x80u8, 1.0f32 / 0.0f32), (0x7fu8, 0xc0u8, 0.0f32)] {
+            var bytes = List<u8>()
+            parse("\{message_id:'odd',scaling:'always',exhaustion:1f\}")!.write_any(mut bytes)!
+            var at = 0usize
+            while bytes[at] != 0x3fu8 or bytes[at + 1] != 0x80u8 { at += 1 }
+            bytes[at] = high
+            bytes[at + 1] = low
+            var odd = cold.copy()
+            let types = odd.find("damage_type")!
+            odd.synced[types].contents[offset] = bytes
+            assert(damage_types_of(odd).exhaustion[offset] == cost, "exhaustion {cost}")
+        }
+        let again = numbered.with_synced(Shared(cold.copy()))!
+        same(kinds, again.value.synced[again.value.find("damage_type")!], "installed damage types again")
         if not packed {
             assert(r.entries[..base].copy() == vanilla.entries and r.contents[..base].copy() == vanilla.contents and r.tags.len() == vanilla.tags.len())
             saved_items(ItemCodecs.new(Shared(cold.copy())), ItemCodecs.new(boot.registries.copy()))
@@ -833,6 +863,7 @@ fn registry_cases() {
             next.bind_packs(boot.registries.value)
             let added = plugins.append_synced(boot.registries.copy())!
             same(r, enchantments(added.value), "added by a reload")
+            same(kinds, added.value.synced[added.value.find("damage_type")!], "damage type added by a reload")
             same(r, enchantments(plugins.append_synced(added)!.value), "added again")
             same(r, enchantments(plugins.with_synced(Shared(cold.copy()))!.value), "installed again")
         }
@@ -847,6 +878,7 @@ fn registry_cases() {
         assert(r.full.len() == base + 2 and r.full[base].is_empty() and not kept.contains("callbacks"))
     }
     for (path, text, want) in [
+        ("data/runes/damage_type/chill.json", "\{\"message_id\":\"other\",\"scaling\":\"never\",\"exhaustion\":1\}", "duplicate minecraft:damage_type entry runes:chill"),
         ("data/runes/enchantment/edge.json", "\{\"description\":\"Edge\",\"supported_items\":\"minecraft:stick\",\"weight\":1,\"max_level\":1,\"min_cost\":\{\"base\":1,\"per_level_above_first\":0\},\"max_cost\":\{\"base\":5,\"per_level_above_first\":0\},\"anvil_cost\":1,\"slots\":[\"mainhand\"]\}", "duplicate minecraft:enchantment entry runes:edge in selected packs and plugin registry"),
         ("data/minecraft/tags/enchantment/in_enchanting_table.json", "\{\"values\":[\"runes:nothing\"]\}", "Unbound values in registry ResourceKey[minecraft:root / minecraft:enchantment]: [runes:nothing]"),
     ] {

@@ -61,6 +61,7 @@ Registrer typen ved innlasting, med rettigheten `registries`. Både native og Wa
 ```calx
 import calcite.{AbiError, GlobalCtx, RegionCtx}
 import calcite.attrs.{plugin}
+import calcite.combat_items.{AttackRange, BlocksAttacks, DamageReduction}
 import calcite.item_types.{ItemType, register_private_component}
 import calcite.items.{edit_item, new_item}
 import calcite.kit.{Part}
@@ -99,11 +100,24 @@ pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
     try item.set("smith:charges", Tag.Int(n - 1))
     return some(try item.build(ctx))
 }
+
+pub fn parry(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    var reach = (try AttackRange.read(ctx, item)) ?? AttackRange()
+    var guard = (try BlocksAttacks.read(ctx, item)) ?? BlocksAttacks()
+    reach.max_reach = 4.0f32
+    guard.damage_reductions = [DamageReduction { factor: 0.5f32 }]
+    try reach.set(mut item)
+    try guard.set(mut item)
+    return try item.build(ctx)
+}
 ```
 
 Send gjeldende plass fra `inventory_get` til `spend` i samme regionkall. Kall bare `inventory_set` ved `some`. `build` kontrollerer hele stabelen uten å endre beholdningen. Ikke skriv tilbake en kopi fra et tidligere kall.
 
 `change` leser endringen og `component` den gjeldende verdien. `unset` skjuler en standardverdi, `reset` gjenoppretter den, og `copy_component` kopierer én beregnet verdi. Bruk `set` for lagrede komponenter som kodeken godtar. Reglene i `Tool` avgjør fart og utbytte hver for seg i rekkefølge. `modifier` erstatter ett par av attributt og ID. `on_consume` legger til en effekt.
+
+`parry` setter vanlig maksimal rekkevidde til fire blokker og halverer skaden fra treff som oppfyller vilkårene når spilleren blokkerer. En gjenstand uten `attack_range` bruker spillerens `entity_interaction_range`. Etter `parry` bruker den verdiene i komponenten, med en margin på 0.3 rundt entiteten og en rekkevidde på 5 i kreativ modus. `read` tar med arvede verdier og returnerer `none` hvis komponenten mangler. `set` erstatter bare den komponenten. Alle reglene i `damage_reductions` som passer, brukes i rekkefølge. En tom liste blokkerer ingen skade. Bruk et `RegistrySet` med `REGISTRY_DAMAGE_TYPE` for `types` eller `bypassed_by`, `BlockingWear` for slitasje på gjenstanden og `SoundEvent` for lyder.
 
 `put_data` og `put_tag` lagrer `custom_data` med navnerom som klienten kan se. Ikke stol på disse verdiene for ladninger eller eierskap. Andre plugins på serveren kan lese private komponenter. Klienten får dem ikke.
 
@@ -145,7 +159,7 @@ pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-- `cooldown_ticks` (0 til 72 000) viser ventetiden på itemet som i vanilla, og virker bare med `"player_use_item"`. En armsving kan ikke avbrytes, så angrepet går som vanlig selv om du bruker `claim` på den.
+- `cooldown_ticks` (0 til 72 000) viser ventetiden på itemet som i vanilla, og virker bare med `"player_use_item"`. Å ta hånd om et sving beholder animasjonen. Bruk `Event.cancel` for å skjule den for andre spillere. Angrepet behandles separat.
 - For å bruke en ladning når nedkjølingen starter, sett `after_use: some(try item.build(ctx))` i `Ability`-regelen du sender til `claim` i `player_use_item`. Det foreslår en endring. La plassen være urørt til hendelsen er ferdig. Bruk `after_use: some([])` for å tømme hånden. Utelat argumentet for å beholde gjenstanden.
 - Et klikk på en blokk kan også sende en bruk av itemet. Med en `AbilityGate` for hver spiller kjører en evne høyst én gang per tick.
 - Kjenn igjen itemet på ID-en eller en privat komponent, aldri på navnet eller loren. De kan en spiller kopiere.
@@ -219,6 +233,7 @@ Lag en stjerne med `FireworkExplosion` og en `FireworkShape`. Listene `colors` o
 | --- | --- | --- |
 | `item_make(item, count, components)` | Lager en stabel med `count` eksemplarer av `item`, som er registeroppføringen for et item. `components` er en compound med endringer i datakomponenter, slik de står i stabelens `components`. Sett `!` foran en ID for å fjerne komponenten, eller bruk en tom bytesekvens hvis ingenting skal endres. Returnerer stabelen som NBT i formatet `inventory_set` tar imot. Stabelen kontrolleres som når vanilla lager en stabel fra et item-argument i en kommando. Hver komponent sjekkes mot kodeken sin, og antallet må være fra 1 til maksimal stabelstørrelse for itemet. | `bad_handle` når oppføringen ikke er et item. `bad_argument` for luft, et antall utenfor grensene, en ukjent komponenttype, en verdi kodeken avviser, en pluginkomponent som sendes uten å lagres, `custom_data` som setter `"calcite:item"`, en stabel med mer enn 2 MiB NBT eller `components` som ikke er en compound. `bad_layout` hvis `components` ikke er NBT. `wrong_phase` før verdenen har fått registrene sine, som i `on_load`. |
 | `item_component(stack, component)` | Henter én datakomponent fra stabelen som NBT ut fra komponenttypens registeroppføring. Du får stabelens egen verdi hvis den finnes, ellers standardverdien til itemet. Hvis begge mangler eller stabelen er tom, får du en tom bytesekvens. | `bad_handle` for en oppføring som ikke er en komponenttype. `bad_argument` hvis stabelen ikke kan leses som en stabel. `bad_layout` hvis `stack` ikke er NBT. `wrong_phase` før verdenen har fått registrene sine. |
+| `item_potion(stack)` | Leser eliksirinnholdet i en stabel, grunneffektene før bruk og fargen som vises. Ingen effekter påføres. En sammensatt NBT-verdi med lagret `contents`, listen `base_effects` og 32-bits heltallet `color`. Tom bytefølge når komponenten mangler eller stabelen er tom. | `bad_argument`, `bad_layout`, `wrong_phase` |
 | `item_crafting_remainder(item)` | Returnerer itemet som vanligvis blir igjen i arbeidsruten når én enhet av ingrediensen brukes opp. Det blir igjen ett, med standardkomponentene sine. | `not_found` hvis ingenting blir igjen eller hvis itemet som blir igjen er utilgjengelig. `bad_handle` hvis oppføringen er ugyldig, itemet er tatt ut av bruk eller oppføringen tilhører et annet register. `wrong_phase` under innlasting eller før itemregistrene er klare. |
 
 En vannbøtte etterlater en tom bøtte. For egne items kan du sette `ItemType.crafting_remainder` til for eksempel `some(String("minecraft:bowl"))` før registrering. Oppskriften kan selv bestemme hva som blir igjen, som når en bok kopieres. Komponenten `minecraft:use_remainder` gjelder når et item brukes.
@@ -230,6 +245,18 @@ var patch = List<u8>()
 encode_any(parse_snbt("\{'minecraft:damage': 5, 'minecraft:custom_name': 'Edge'\}")!, mut patch)
 let edge = try ctx.item_make(sword, 1, patch)
 let worn = try ctx.item_component(edge, damage)    // 5, as NBT
+```
+
+Hold grunneffektene atskilt når du redigerer en eliksir eller en pil med effekt. I listen over egne effekter ville de gitt dobbel dose. `effects()` viser begge gruppene i rekkefølge før varigheten justeres.
+
+```calx
+import calcite.potions.{potion_of}
+
+if let info = try potion_of(ctx, stack) {
+    var contents = info.contents.copy()
+    contents.custom_color = some(0x3366cc)
+    try contents.apply(mut edit)
+}
 ```
 
 ## Virtuelle beholdere {#virtual-containers}
