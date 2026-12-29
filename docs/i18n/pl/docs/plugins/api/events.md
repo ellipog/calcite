@@ -127,6 +127,7 @@ Gracz ma zostać teleportowany.
 | `to` | `vec3` | tak | Docelowa pozycja gracza. |
 | `to_world` | [`handle:world`](README.md#handles) | tak | Świat docelowy gracza. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | nie | Przyczyna teleportacji gracza. |
+| `relatives` | [`enum:TeleportRelative`](types.md#teleportrelative) | nie | Początkowe flagi wartości względnych. Współrzędne w `to` są zawsze bezwzględne. |
 
 ## player_change_world
 

@@ -247,7 +247,7 @@ En tick utlöser högst 16 `"status_ping"`- och 16 `"pre_auth"`-händelser, så 
 | `"player_move"` | ja | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"player_move_block"` | ja | `player`, `from`, `to`, `cause` |
 | `"tab_complete"` | nej | `player`, `command`, `suggestions`* |
-| `"player_teleport"` | ja | `player`, `from`, `to`*, `to_world`*, `cause` |
+| `"player_teleport"` | ja | `player`, `from`, `to`*, `to_world`*, `cause`, `relatives` |
 | `"player_change_world"` | nej | `player`, `from`, `to` |
 | `"player_respawn"` | nej | `player`, `world`*, `at`* |
 | `"player_death"` | nej | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`? |
@@ -281,6 +281,8 @@ Varje hanterare för `"player_join"`, `"player_kick"`, `"player_quit"`, `"player
 I `net` lägger `player_kick` begäran i kö. Händelsen utlöses när återanropet har avslutats och anslutningen är tillbaka på sin plats. En hanterare för utkastning kan avbryta den och anropa `player_transfer` för att skicka spelaren till en annan server. Båda hanterarna nekar `player_kick`. Bara hanteraren för överföring nekar `player_transfer`.
 
 `"player_move"` utlöses för varje förflyttningspaket som ändrar var spelaren är eller åt vilket håll hen är vänd, när servern har tagit emot förflyttningen, och före `"player_move_block"`, som inte utlöses om den avbryts. `to_yaw` och `to_pitch` är som servern behåller dem, yaw från -180 till 180 och pitch från -90 till 90. Förflyttningar medan spelaren rider eller sover, eller medan servern väntar på svaret på en teleport, utlöser den inte.
+
+Från och med API 1.91 ger `"player_teleport"` de ursprungliga `TeleportRelative`-flaggorna i `e.get<u32>("relatives")`. Till exempel betyder `TELEPORT_RELATIVE_X` att klienten lägger till en förskjutning till sin nuvarande X-koordinat. `player_move_by` sätter alla nio flaggor. Läs och skriv alltid `to` med absoluta koordinater. Om `to_world` efter den sista hanteraren skiljer sig från den begärda världen tar servern bort de tre positionsflaggorna från paketet som skickas. Alla hanterare ser fortfarande de ursprungliga flaggorna.
 
 `"tab_complete"` utlöses när en spelare ber om ett kommandos förslag. En hanterare kan lägga till, ta bort eller ändra ordning på `suggestions`. Ett förslag som fanns där behåller sitt verktygstips; ett nytt har inget. Servern skickar sedan de första 1000, vart och ett ersätter samma del av kommandot.
 

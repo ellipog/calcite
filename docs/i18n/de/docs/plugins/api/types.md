@@ -541,6 +541,22 @@ Grund für die Bewegung eines Spielers. `player_move_block` meldet derzeit nur `
 | `vehicle` | 2 | Ein Fahrzeug, in dem der Spieler mitfährt. |
 | `pushed` | 3 | Durch eine Entität, einen Kolben oder Wasser verschoben. |
 
+### TeleportRelative
+
+Welche Teile der Teleportation zu Beginn des Ereignisses relativ sind. Eine Bitmenge.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `x` | 1 | Die Bewegung bezieht sich auf die aktuelle X-Koordinate des Spielers. |
+| `y` | 2 | Die Bewegung bezieht sich auf die aktuelle Y-Koordinate des Spielers. |
+| `z` | 4 | Die Bewegung bezieht sich auf die aktuelle Z-Koordinate des Spielers. |
+| `yaw` | 8 | Die Drehung bezieht sich auf den aktuellen Gierwinkel des Spielers. |
+| `pitch` | 16 | Die Neigung bezieht sich auf den aktuellen Nickwinkel des Spielers. |
+| `velocity_x` | 32 | Die Geschwindigkeit entlang der X-Achse beibehalten. |
+| `velocity_y` | 64 | Die Geschwindigkeit entlang der Y-Achse beibehalten. |
+| `velocity_z` | 128 | Die Geschwindigkeit entlang der Z-Achse beibehalten. |
+| `rotate_velocity` | 256 | Den Geschwindigkeitsvektor vor der Übernahme entsprechend der Änderung von Gier- und Nickwinkel drehen. |
+
 ### TeleportCause
 
 Grund für eine Teleportation außerhalb des Respawns.

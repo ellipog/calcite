@@ -541,6 +541,22 @@ Varför en spelare rörde sig. `player_move_block` rapporterar bara `walk` i dag
 | `vehicle` | 2 | Ett fordon som spelaren åker i. |
 | `pushed` | 3 | Knuffad av en entitet, en kolv eller vatten. |
 
+### TeleportRelative
+
+Vilka delar av teleporteringen som är relativa när händelsen börjar. En bitmängd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `x` | 1 | Flytta i förhållande till spelarens nuvarande X-koordinat. |
+| `y` | 2 | Flytta i förhållande till spelarens nuvarande Y-koordinat. |
+| `z` | 4 | Flytta i förhållande till spelarens nuvarande Z-koordinat. |
+| `yaw` | 8 | Vrid i förhållande till spelarens nuvarande blickvinkel i sidled. |
+| `pitch` | 16 | Vrid i förhållande till spelarens nuvarande blickvinkel i höjdled. |
+| `velocity_x` | 32 | Behåll hastigheten längs X-axeln. |
+| `velocity_y` | 64 | Behåll hastigheten längs Y-axeln. |
+| `velocity_z` | 128 | Behåll hastigheten längs Z-axeln. |
+| `rotate_velocity` | 256 | Rotera hastighetsvektorn efter ändringen av blickvinkeln i sidled och höjdled innan hastigheten förs över. |
+
 ### TeleportCause
 
 Varför en spelare teleporteras utanför återuppståndelse.

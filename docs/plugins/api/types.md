@@ -541,6 +541,22 @@ Why a player moved. `player_move_block` only reports `walk` today.
 | `vehicle` | 2 | A vehicle they ride. |
 | `pushed` | 3 | Pushed by an entity, a piston or water. |
 
+### TeleportRelative
+
+Which parts of a teleport are relative when the event starts. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `x` | 1 | Move relative to the player's current X coordinate. |
+| `y` | 2 | Move relative to the player's current Y coordinate. |
+| `z` | 4 | Move relative to the player's current Z coordinate. |
+| `yaw` | 8 | Turn relative to the player's current yaw. |
+| `pitch` | 16 | Turn relative to the player's current pitch. |
+| `velocity_x` | 32 | Carry over velocity along X. |
+| `velocity_y` | 64 | Carry over velocity along Y. |
+| `velocity_z` | 128 | Carry over velocity along Z. |
+| `rotate_velocity` | 256 | Rotate the velocity with the change in yaw and pitch before carrying it over. |
+
 ### TeleportCause
 
 Why a player is being teleported outside respawn.

@@ -541,6 +541,22 @@ Por qué se movió un jugador. Hoy `player_move_block` solo informa de `walk`.
 | `vehicle` | 2 | Un vehículo que monta el jugador. |
 | `pushed` | 3 | Por el empuje de una entidad, un pistón o el agua. |
 
+### TeleportRelative
+
+Qué partes del teletransporte son relativas al empezar el evento. Un conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `x` | 1 | Desplazarse con respecto a la coordenada X actual del jugador. |
+| `y` | 2 | Desplazarse con respecto a la coordenada Y actual del jugador. |
+| `z` | 4 | Desplazarse con respecto a la coordenada Z actual del jugador. |
+| `yaw` | 8 | Girar con respecto a la orientación horizontal actual del jugador. |
+| `pitch` | 16 | Girar con respecto a la inclinación vertical actual del jugador. |
+| `velocity_x` | 32 | Conservar la velocidad en el eje X. |
+| `velocity_y` | 64 | Conservar la velocidad en el eje Y. |
+| `velocity_z` | 128 | Conservar la velocidad en el eje Z. |
+| `rotate_velocity` | 256 | Rotar el vector de velocidad según el cambio de orientación horizontal y vertical antes de conservar sus componentes. |
+
 ### TeleportCause
 
 Por qué se teletransporta a un jugador fuera de la reaparición.

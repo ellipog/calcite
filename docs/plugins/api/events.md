@@ -127,6 +127,7 @@ A player is about to teleport.
 | `to` | `vec3` | yes | Where they're going. |
 | `to_world` | [`handle:world`](README.md#handles) | yes | The world they're going to. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | no | Why they're being teleported. |
+| `relatives` | [`enum:TeleportRelative`](types.md#teleportrelative) | no | The original relative flags. The coordinates in `to` are always absolute. |
 
 ## player_change_world
 
