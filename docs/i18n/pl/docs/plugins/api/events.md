@@ -1595,3 +1595,19 @@ Występuje przed każdym poleceniem po klikniętej stronie tabliczki, jeśli mo�
 | `pos` | `block_pos` | nie | Położenie bloku tabliczki. |
 | `front` | `bool` | nie | Prawda dla przedniej strony tabliczki, fałsz dla tylnej. |
 | `command` | `str` | tak | Polecenie po usunięciu jednego początkowego znaku `/`, jeśli występuje. |
+
+## entity_land
+
+Gracz lub żywa istota spadła na blok. Anuluj, aby pominąć reakcję bloku na upadek i obrażenia.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 101 | 1.81 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Istota, która wylądowała. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `pos` | `block_pos` | nie | Blok pod istotą. |
+| `state` | `u32` | nie | Identyfikator stanu bloku w czasie działania. |
+| `distance` | `f64` | tak | Wysokość upadku w blokach, skończona i nieujemna. |

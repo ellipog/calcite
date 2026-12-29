@@ -1595,3 +1595,19 @@ Utløses før hver kommando på den siden spilleren klikket på, hvis skiltet ka
 | `pos` | `block_pos` | nei | Blokkposisjonen til skiltet. |
 | `front` | `bool` | nei | Sann for forsiden av skiltet og usann for baksiden. |
 | `command` | `str` | ja | Kommandoen med den første `/` fjernet hvis den står først. |
+
+## entity_land
+
+En spiller eller levende entitet har falt på en blokk. Avbryt for å hindre blokkens reaksjon på fallet og skaden.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 101 | 1.81 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten som landet. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken under entiteten. |
+| `state` | `u32` | nei | Blokktilstandens ID under kjøring. |
+| `distance` | `f64` | ja | Fallavstanden i blokker, endelig og minst null. |

@@ -1595,3 +1595,19 @@ Se dispara antes de cada comando de la cara pulsada de un cartel con comandos ha
 | `pos` | `block_pos` | no | La posición del bloque del cartel. |
 | `front` | `bool` | no | Verdadero para el anverso del cartel y falso para el reverso. |
 | `command` | `str` | sí | El comando sin la primera `/` inicial, si la hay. |
+
+## entity_land
+
+Un jugador o una entidad viva ha caído sobre un bloque. Cancelar evita la reacción del bloque a la caída y el daño.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 101 | 1.81 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La entidad que aterrizó. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque bajo la entidad. |
+| `state` | `u32` | no | El identificador de ejecución del estado del bloque. |
+| `distance` | `f64` | sí | La distancia de caída en bloques, finita y no negativa. |

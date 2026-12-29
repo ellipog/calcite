@@ -1595,3 +1595,19 @@ Wird vor jedem Befehl auf der angeklickten Seite eines Schilds ausgelöst, wenn 
 | `pos` | `block_pos` | nein | Die Blockposition des Schilds. |
 | `front` | `bool` | nein | Wahr für die Vorderseite des Schilds, falsch für die Rückseite. |
 | `command` | `str` | ja | Der Befehl ohne den ersten führenden `/`, falls vorhanden. |
+
+## entity_land
+
+Ein Spieler oder Lebewesen ist auf einen Block gefallen. Abbrechen unterbindet die Fallreaktion des Blocks und den Schaden.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 101 | 1.81 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Das gelandete Wesen. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block unter dem Wesen. |
+| `state` | `u32` | nein | Die Laufzeit-ID des Blockzustands. |
+| `distance` | `f64` | ja | Die Fallstrecke in Blöcken, endlich und mindestens null. |

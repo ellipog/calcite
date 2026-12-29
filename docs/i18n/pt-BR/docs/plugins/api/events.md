@@ -1595,3 +1595,19 @@ Disparado antes de cada comando do lado clicado de uma placa com comandos habili
 | `pos` | `block_pos` | não | A posição do bloco da placa. |
 | `front` | `bool` | não | Verdadeiro para a frente da placa e falso para o verso. |
 | `command` | `str` | sim | O comando sem a primeira `/` inicial, se houver. |
+
+## entity_land
+
+Um jogador ou entidade viva caiu sobre um bloco. Cancelar impede a reação do bloco à queda e o dano.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 101 | 1.81 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade que pousou. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco sob a entidade. |
+| `state` | `u32` | não | O ID de execução do estado do bloco. |
+| `distance` | `f64` | sim | A distância da queda em blocos, finita e não negativa. |

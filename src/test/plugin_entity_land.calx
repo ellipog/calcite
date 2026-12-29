@@ -1,0 +1,202 @@
+/// Change a fall before damage and trampling. Player movement and mob
+/// turns, including a filtered-out cow, with the normal fall rules.
+module test.plugin_entity_land
+
+import protocol.play.{ServerboundClientTickEnd, ServerboundMovePlayerPos}
+import protocol.state.{State}
+import plugin.loader.{Notice}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, packet, stopped}
+import test.support.plugin_fixture.{
+    build_plugin, case_workers, fixture_runtimes, published, recorded_with_data, replayed_with_data, run_child_on,
+}
+
+const CODE: str = #"
+import calcite.{AbiError, BlockPos, LOG_LEVEL_INFO, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_DENIED}
+import calcite.attrs.{Priority, entity_filter, on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "cushion", api: "1.81")
+pub struct Cushion {
+    walkers: Walkers
+    landed: Landed
+    observe: Observe
+}
+
+@entity_filter(types: "player, pig")
+pub struct Walkers {}
+
+@on("entity_land", filter: "Walkers")
+pub fn landed(ctx: RegionCtx, e: Event) ! AbiError {
+    let at = e.get<BlockPos>("pos")!
+    let entity = e.entity("entity")!
+    let s = try ctx.entity_snapshot(entity)
+    let name = (try ctx.id_name(RegistryEntry { raw: s.kind })).replace("minecraft:", "")
+    assert(name == "pig" or name == "player")
+    assert(e.get<u64>("world")! != 0)
+    let Tag.Double(d) = e.fields["distance"] else fail AbiError { code: -1 }
+    assert(d.is_finite() and d > 0.0)
+    let Tag.Int(state) = e.fields["state"] else fail AbiError { code: -2 }
+    assert(state != 0)
+    if at.z != 4 or d < 3.0 { return }
+    for wrong in [Tag.Double(-1.0), Tag.Double(f64.INFINITY), Tag.Double(f64.NAN), Tag.Int(4)] {
+        let err(bad) = ctx.event_set_field("distance", to_bytes(wrong)) else fail AbiError { code: -3 }
+        assert(bad.code == STATUS_BAD_ARGUMENT)
+    }
+    let err(edit) = ctx.event_set_field("state", to_bytes(Tag.Int(0))) else fail AbiError { code: -4 }
+    assert(edit.code == STATUS_DENIED)
+    try ctx.log(LOG_LEVEL_INFO, "{name} at {at.x}")
+    if at.x == 2 or at.x == 3 {
+        try Event.cancel(ctx, true)
+    } else if at.x == 4 {
+        try ctx.event_set_field("distance", to_bytes(Tag.Double(5.0)))
+    } else if at.x == 5 {
+        try ctx.event_set_field("distance", to_bytes(Tag.Double(0.0)))
+    }
+}
+
+@on("entity_land", priority: Priority.Observe, filter: "Walkers")
+pub fn observe(ctx: RegionCtx, e: Event) ! AbiError {
+    let at = e.get<BlockPos>("pos")!
+    if at.z != 4 or at.x != 4 { return }
+    let Tag.Double(d) = e.fields["distance"] else fail AbiError { code: -5 }
+    if d < 3.0 { return }
+    assert(d == 5.0)
+    let err(read_only) = ctx.event_set_field("distance", to_bytes(Tag.Double(7.0))) else fail AbiError { code: -6 }
+    assert(read_only.code == STATUS_DENIED)
+    try ctx.log(LOG_LEVEL_INFO, "observed")
+}
+"#
+
+fn logs(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugin host")
+    var heard = List<String>()
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => heard.push(text.copy()),
+            Notice.Faulted(f) => panic("{f.handler} failed with {f.message}"),
+            _ => {},
+        }
+    }
+    return heard
+}
+
+fn expect(rig: mut Rig, test: String) {
+    let said = answer(mut rig, "execute {test}")
+    assert(said.contains("Test passed"), "{test} gave {said}")
+}
+
+fn health(rig: mut Rig) -> f64 {
+    let said = answer(mut rig, String("data get entity Faller Health"))
+    let colon = said.find(": ") else {
+        for e in rig.server.take_logs() {
+            println(e.message)
+        }
+        panic("landing: no health in: {said}")
+    }
+    let number = said[colon + 2..said.len()].trim()
+    return f64.parse(number[0..number.len() - 1]) ?? panic("landing: bad health in: {said}")
+}
+
+// The player falls from `top` to `ground` at x, z in one tick, seven eighths of a block a move, and
+// lands: how much it hurt them, healed first, and the last fall's hurt long enough ago to be hurt again.
+fn fall(rig: mut Rig, player: usize, x: f64, z: f64, top: f64, ground: f64) -> f64 {
+    rig.tick_n(20)
+    rig.console("tp Faller {x} {top} {z}")
+    rig.accept_pending(player)
+    rig.tick()
+    rig.console(String("effect give Faller minecraft:instant_health 1 9"))
+    rig.tick()
+    let before = health(mut rig)
+    var y = top
+    while y > ground {
+        y = if y - 0.875 > ground { y - 0.875 } else { ground }
+        rig.send(player, packet(ServerboundMovePlayerPos { x: x, y: y, z: z, flags: if y == ground { 1u8 } else { 0u8 } }, State.Play))
+        rig.send(player, packet(ServerboundClientTickEnd {}, State.Play))
+    }
+    rig.tick()
+    return before - health(mut rig)
+}
+
+fn scene(rig: mut Rig) {
+    rig.console("gamerule spawn_mobs false")
+    let p = rig.join("Faller")
+    rig.console("gamemode survival Faller")
+    rig.console("setblock 3 -61 4 farmland[moisture=7]")
+    rig.console("setblock 7 -61 4 slime_block")
+    rig.tick_n(4)
+    _ = logs(mut rig)
+    for (x, y, want) in [(2, -60.0, 0.0), (3, -60.0625, 0.0), (4, -60.0, 2.0), (5, -60.0, 0.0), (6, -60.0, 6.0), (7, -60.0, 0.0)] {
+        let loss = fall(mut rig, p, f64(x) + 0.5, 4.5, -51.0, y)
+        let heard = logs(mut rig)
+        assert(loss == want, "{x} lost {loss} instead of {want}: {heard}")
+        let expected: List<String> = if x == 4 { ["player at 4", "observed"] } else { ["player at {x}"] }
+        assert(heard == expected, "{x} got {heard}")
+        if x == 3 { expect(mut rig, "if block 3 -61 4 minecraft:farmland") }
+    }
+    rig.console("tp Faller 0.5 -60 0.5")
+    rig.tick()
+    rig.accept_pending(p)
+    for x in [2, 4, 6] {
+        rig.console("summon pig {x}.5 -59.8 4.5 \{Tags:[\"p{x}\"],fall_distance:9.0d,Motion:[0.0d,-0.5d,0.0d]\}")
+        rig.tick_n(4)
+        let expected: List<String> = if x == 4 { ["pig at 4", "observed"] } else { ["pig at {x}"] }
+        let heard = logs(mut rig)
+        assert(heard == expected, "{x} got {heard}")
+        if x == 2 { expect(mut rig, "if entity @e[tag=p2,nbt=\{Health:10.0f\}]") }
+        if x == 4 { expect(mut rig, "if entity @e[tag=p4,nbt=\{Health:8.0f\}]") }
+        if x == 6 {
+            expect(mut rig, "if entity @e[tag=p6]")
+            expect(mut rig, "unless entity @e[tag=p6,nbt=\{Health:10.0f\}]")
+        }
+    }
+    // The other type falls normally and never enters either handler.
+    rig.console("summon cow 2.5 -59.8 4.5 \{fall_distance:9.0d,Motion:[0.0d,-0.5d,0.0d]\}")
+    rig.tick_n(4)
+    expect(mut rig, "if entity @e[type=cow]")
+    expect(mut rig, "unless entity @e[type=cow,nbt=\{Health:10.0f\}]")
+    assert(logs(mut rig).is_empty())
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_LAND_RECORD") {
+        set_workers(case_workers())
+        let (start, _) = recorded_with_data(dir.copy(), ["cushion"], join(dir.copy(), "world"), exists("{dir}/plugins/cushion.wasm"))
+        var rig = start
+        scene(mut rig)
+        stopped(mut rig)
+        _ = rig.server.take_logs()
+        write(join(dir, "inputs"), rig.server.take_log())!
+        return
+    }
+    if let dir = variable("CALCITE_LAND_REPLAY") {
+        let workers = case_workers()
+        set_workers(workers)
+        var server = replayed_with_data(dir.copy(), ["cushion"], join(dir.copy(), "world-{workers}"), exists("{dir}/plugins/cushion.wasm"))
+        let report = server.replay_all()
+        assert(report.same() and report.compared > 0, report.to_string())
+        return
+    }
+    let prebuilt = variable("CALCITE_LAND_FIXTURES")
+    let publish = "CALCITE_BUILD_LAND_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["cushion"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "cushion", String(CODE), "\"events\"", runtime == "wasm", "1.81"))
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child_on("plugin_entity_land", "CALCITE_LAND_RECORD", dir.copy(), 1, true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_entity_land", "CALCITE_LAND_REPLAY", dir.copy(), workers, true)
+        }
+        remove_dir_all(dir)!
+        println("{runtime} landing and 1 and 4 worker replay")
+    }
+    println("ok")
+}

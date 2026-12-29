@@ -1595,3 +1595,19 @@ Before each command on the clicked side of an enabled sign. Cancelling stops thi
 | `pos` | `block_pos` | no | The sign's block position. |
 | `front` | `bool` | no | True for the front of the sign, false for the back. |
 | `command` | `str` | yes | The command with one leading `/` removed if present. |
+
+## entity_land
+
+A player or living entity has fallen onto a block. Cancel to skip the block's fall reaction and damage.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 101 | 1.81 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity that landed. |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block under the entity. |
+| `state` | `u32` | no | The block state's runtime ID. |
+| `distance` | `f64` | yes | How far it fell in blocks, finite and at least zero. |
