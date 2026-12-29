@@ -35,7 +35,6 @@ module world.natural
 import plugin.spawning.{SpawnCaps, SpawnChoice}
 
 import nbt.tag.{Tag}
-import random.legacy.{LegacyRandom}
 import random.source.{RandomSource}
 import resources.identifier.{Identifier}
 import world.guards.{Guards}
@@ -831,6 +830,16 @@ struct SplitSpawnCharges {
     local: SpawnCharges = SpawnCharges()
 }
 
+struct GridCell {
+    slot: usize
+    min_x: f64
+    max_x: f64
+    min_z: f64
+    max_z: f64
+    start: usize
+    end: usize
+}
+
 struct SpawnPlayerGrid {
     active_players: List<(usize, f64, f64)>
     grid_active: bool = false
@@ -846,11 +855,13 @@ struct SpawnPlayerGrid {
     grid_w: i32 = 0
     grid_shift: i32 = 6
     grid_offsets: List<usize> = List<usize>()
+    nonempty_cells: List<GridCell> = List<GridCell>()
     stamp_active: bool = false
     stamp_ox: i32 = 0
     stamp_oz: i32 = 0
     stamp_maybe: List<u64> = List<u64>()
     stamp_sure_all: List<u64> = List<u64>()
+    stamp_player_pos: List<u16> = List<u16>()
     stamp_row_hint: List<usize> = List<usize>()
     stamp_cell_hint: List<usize> = List<usize>()
     grid_map: OpenHashMap<i64, (usize, usize)> = OpenHashMap<i64, (usize, usize)>()
@@ -860,6 +871,7 @@ struct SpawnPlayerGrid {
 struct SpawnStampCats {
     full_mask: u32
     partial_mask: u32
+    cat_slot: [u8; 8]
     sure_cats: List<u64>
     maybe_cats: List<u64>
 }
@@ -906,7 +918,8 @@ pub struct SpawnState {
     cap_gen: u32 = 0u32
     all_counts: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
     all_dirty: bool = false
-    partial_chunks: OpenHashMap<i64, [i32; 8]> = OpenHashMap<i64, [i32; 8]>()
+    partial_chunks: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
+    partial_list: List<(i32, i32, u32, [i32; 8])> = List<(i32, i32, u32, [i32; 8])>()
     scratch_cell_counts: List<i32> = List<i32>()
     scratch_cell_dirty: List<bool> = List<bool>()
     scratch_dirty_cells: List<usize> = List<usize>()
@@ -987,11 +1000,13 @@ impl SpawnState {
         var grid_w = 0
         var grid_shift = 6
         var grid_offsets = List<usize>()
+        var nonempty_cells = List<GridCell>()
         var stamp_active = false
         var stamp_ox = 0
         var stamp_oz = 0
         var stamp_maybe = List<u64>()
         var stamp_sure_all = List<u64>()
+        var stamp_player_pos = List<u16>()
         var stamp_row_hint = List<usize>()
         var stamp_cell_hint = List<usize>()
         var grid_map = OpenHashMap<i64, (usize, usize)>()
@@ -1002,6 +1017,15 @@ impl SpawnState {
             var mx_x = mn_x
             var mn_z = active[0].2
             var mx_z = mn_z
+            var stack_bx: [i32; 256] = [0; 256]
+            var stack_bz: [i32; 256] = [0; 256]
+            var active_bx = List<i32>()
+            var active_bz = List<i32>()
+            let use_stack_b = active_count <= 256usize
+            if not use_stack_b {
+                active_bx.reserve(active_count)
+                active_bz.reserve(active_count)
+            }
             var ai = 0usize
             while ai < active_count {
                 let (_, px, pz) = active[ai]
@@ -1020,6 +1044,13 @@ impl SpawnState {
                 }
                 if pz > mx_z {
                     mx_z = pz
+                }
+                if use_stack_b {
+                    stack_bx[ai] = i32.saturate(px.floor())
+                    stack_bz[ai] = i32.saturate(pz.floor())
+                } else {
+                    active_bx.push(i32.saturate(px.floor()))
+                    active_bz.push(i32.saturate(pz.floor()))
                 }
                 ai += 1
             }
@@ -1044,6 +1075,7 @@ impl SpawnState {
                     stamp_maybe.reserve(64usize)
                     stamp_sure_all.reserve(64usize)
                     stamp_row_hint.reserve(64usize)
+                    stamp_player_pos.reserve(active_count)
                     for _ in 0..64usize {
                         stamp_maybe.push(0u64)
                         stamp_sure_all.push(0u64)
@@ -1061,33 +1093,55 @@ impl SpawnState {
                         0x0FE0u64, 0x3FF8u64, 0x7FFCu64, 0xFFFEu64, 0xFFFEu64, 0x1FFFFu64, 0x1FFFFu64, 0x1FFFFu64, 0x1FFFFu64,
                         0x1FFFFu64, 0x1FFFFu64, 0x1FFFFu64, 0xFFFEu64, 0xFFFEu64, 0x7FFCu64, 0x3FF8u64, 0x0FE0u64,
                     ]
-                    for (p, px, pz) in active {
-                        let pcx = i32.saturate(px.floor()) >> 4
-                        let pcz = i32.saturate(pz.floor()) >> 4
-                        let sx = u64.wrap(pcx - min_pcx)
-                        let sz = usize.wrap(pcz - min_pcz)
-                        for r in 0..17usize {
-                            stamp_maybe[sz + r] |= maybe_stamp[r] << sx
-                            if r >= 1usize and r <= 15usize {
-                                stamp_sure_all[sz + r] |= sure_stamp[r] << sx
+                    var cell_dist: [i32; 256] = [i32.MAX; 256]
+                    unsafe {
+                        let sm_p = stamp_maybe.as_mut_ptr()
+                        let ss_p = stamp_sure_all.as_mut_ptr()
+                        let rh_p = stamp_row_hint.as_mut_ptr()
+                        let ch_p = stamp_cell_hint.as_mut_ptr()
+                        ai = 0usize
+                        while ai < active_count {
+                            let p = active[ai].0
+                            let pcx = (if use_stack_b { stack_bx[ai] } else { active_bx[ai] }) >> 4
+                            let pcz = (if use_stack_b { stack_bz[ai] } else { active_bz[ai] }) >> 4
+                            let sx_i = pcx - min_pcx
+                            let sz_i = pcz - min_pcz
+                            stamp_player_pos.push(u16.wrap((sx_i << 8) | sz_i))
+                            let sx = u64.wrap(sx_i)
+                            let sz = usize.wrap(sz_i)
+                            for r in 0..17usize {
+                                let rz = sz + r
+                                sm_p.add(rz).write(sm_p.add(rz).read() | (maybe_stamp[r] << sx))
+                                if r >= 1usize and r <= 15usize {
+                                    ss_p.add(rz).write(ss_p.add(rz).read() | (sure_stamp[r] << sx))
+                                }
+                                rh_p.add(rz).write(p)
                             }
-                            stamp_row_hint[sz + r] = p
-                        }
-                        let px_rel = pcx - stamp_ox
-                        let pz_rel = pcz - stamp_oz
-                        let cx0 = ((px_rel - 8).max(0)) >> 2
-                        let cx1 = ((px_rel + 8).min(63)) >> 2
-                        let cz0 = ((pz_rel - 8).max(0)) >> 2
-                        let cz1 = ((pz_rel + 8).min(63)) >> 2
-                        var cz_i = cz0
-                        while cz_i <= cz1 {
-                            let crow = usize.wrap(cz_i) * 16usize
-                            var cx_i = cx0
-                            while cx_i <= cx1 {
-                                stamp_cell_hint[crow + usize.wrap(cx_i)] = p
-                                cx_i += 1
+                            let px_rel = pcx - stamp_ox
+                            let pz_rel = pcz - stamp_oz
+                            let cx0 = ((px_rel - 8).max(0)) >> 2
+                            let cx1 = ((px_rel + 8).min(63)) >> 2
+                            let cz0 = ((pz_rel - 8).max(0)) >> 2
+                            let cz1 = ((pz_rel + 8).min(63)) >> 2
+                            var cz_i = cz0
+                            while cz_i <= cz1 {
+                                let dz_c = pz_rel - (cz_i * 4 + 2)
+                                let dz2 = dz_c * dz_c
+                                let crow = usize.wrap(cz_i) * 16usize
+                                var cx_i = cx0
+                                while cx_i <= cx1 {
+                                    let dx_c = px_rel - (cx_i * 4 + 2)
+                                    let d2 = dx_c * dx_c + dz2
+                                    let cidx = crow + usize.wrap(cx_i)
+                                    if d2 < cell_dist[cidx] {
+                                        cell_dist[cidx] = d2
+                                        ch_p.add(cidx).write(p)
+                                    }
+                                    cx_i += 1
+                                }
+                                cz_i += 1
                             }
-                            cz_i += 1
+                            ai += 1
                         }
                     }
                 }
@@ -1114,9 +1168,8 @@ impl SpawnState {
                     }
                     ai = 0usize
                     while ai < active_count {
-                        let (_, px, pz) = active[ai]
-                        let cx = (i32.saturate(px.floor()) >> shift) - c0x
-                        let cz = (i32.saturate(pz.floor()) >> shift) - c0z
+                        let cx = ((if use_stack_b { stack_bx[ai] } else { active_bx[ai] }) >> shift) - c0x
+                        let cz = ((if use_stack_b { stack_bz[ai] } else { active_bz[ai] }) >> shift) - c0z
                         let slot = usize.wrap(cz * grid_w + cx)
                         cell_counts[slot] += 1
                         ai += 1
@@ -1137,21 +1190,41 @@ impl SpawnState {
                     ai = 0usize
                     while ai < active_count {
                         let item = active[ai]
-                        let cx = (i32.saturate(item.1.floor()) >> shift) - c0x
-                        let cz = (i32.saturate(item.2.floor()) >> shift) - c0z
+                        let cx = ((if use_stack_b { stack_bx[ai] } else { active_bx[ai] }) >> shift) - c0x
+                        let cz = ((if use_stack_b { stack_bz[ai] } else { active_bz[ai] }) >> shift) - c0z
                         let slot = usize.wrap(cz * grid_w + cx)
                         let dst = cell_counts[slot]
                         grid_players[dst] = item
                         cell_counts[slot] = dst + 1
                         ai += 1
                     }
+                    for ci in 0..cells {
+                        let st = grid_offsets[ci]
+                        let en = grid_offsets[ci + 1]
+                        if st < en {
+                            var bx0 = grid_players[st].1
+                            var bx1 = bx0
+                            var bz0 = grid_players[st].2
+                            var bz1 = bz0
+                            var gi = st + 1
+                            while gi < en {
+                                let (_, px, pz) = grid_players[gi]
+                                if px < bx0 { bx0 = px }
+                                if px > bx1 { bx1 = px }
+                                if pz < bz0 { bz0 = pz }
+                                if pz > bz1 { bz1 = pz }
+                                gi += 1
+                            }
+                            nonempty_cells.push(GridCell { slot: ci, min_x: bx0, max_x: bx1, min_z: bz0, max_z: bz1, start: st, end: en })
+                        }
+                    }
                 } else {
                     var buckets = OpenHashMap<i64, List<(usize, f64, f64)>>(active_count)
                     ai = 0usize
                     while ai < active_count {
                         let item = active[ai]
-                        let cx = i32.saturate(item.1.floor()) >> 7
-                        let cz = i32.saturate(item.2.floor()) >> 7
+                        let cx = (if use_stack_b { stack_bx[ai] } else { active_bx[ai] }) >> 7
+                        let cz = (if use_stack_b { stack_bz[ai] } else { active_bz[ai] }) >> 7
                         let ck = (i64(cz) << 32) | (i64(cx) & 4294967295)
                         if buckets.contains(ck) {
                             buckets[ck].push(item)
@@ -1188,11 +1261,13 @@ impl SpawnState {
             grid_w: grid_w,
             grid_shift: grid_shift,
             grid_offsets: grid_offsets,
+            nonempty_cells: nonempty_cells,
             stamp_active: stamp_active,
             stamp_ox: stamp_ox,
             stamp_oz: stamp_oz,
             stamp_maybe: stamp_maybe,
             stamp_sure_all: stamp_sure_all,
+            stamp_player_pos: stamp_player_pos,
             stamp_row_hint: stamp_row_hint,
             stamp_cell_hint: stamp_cell_hint,
             grid_map: grid_map,
@@ -1254,12 +1329,16 @@ impl SpawnState {
                     return
                 }
                 let k = (i64(cz) << 32) | (i64(cx) & 4294967295)
-                if let arr = mut self.partial_chunks.find(k) {
-                    arr[c] += 1
+                let cbit = 1u32 << u32.wrap(c)
+                if let idx = self.partial_chunks.get(k) {
+                    self.partial_list[idx].2 |= cbit
+                    self.partial_list[idx].3[c] += 1
                 } else {
                     var fresh: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
                     fresh[c] = 1
-                    self.partial_chunks.insert(k, fresh)
+                    let idx = self.partial_list.len()
+                    self.partial_list.push((cx, cz, cbit, fresh))
+                    self.partial_chunks.insert(k, idx)
                 }
                 return
             }
@@ -1268,12 +1347,17 @@ impl SpawnState {
     }
 
     pub fn finish_count(mut self, active_mask: u32 = 0xFFu32) {
-        if not self.all_dirty and self.partial_chunks.is_empty() {
+        if not self.all_dirty and self.partial_list.is_empty() {
             return
         }
         let stride = self.cat_count
+        let caps: [i32; 8] = [
+            max_per_chunk(0), max_per_chunk(1), max_per_chunk(2), max_per_chunk(3),
+            max_per_chunk(4), max_per_chunk(5), max_per_chunk(6), max_per_chunk(7),
+        ]
         var dirty_cats = 0u32
-        if not self.partial_chunks.is_empty() {
+        var touched_cats = 0u32
+        if not self.partial_list.is_empty() {
             let shift = self.grid.value.grid_shift
             let cells = self.grid.value.grid_offsets.len() - 1
             let need_counts = cells * 8usize
@@ -1290,181 +1374,239 @@ impl SpawnState {
                 }
             }
             self.scratch_dirty_cells.clear()
-            for (k, arr) in self.partial_chunks {
-                var arr_mask: u32 = 0u32
-                var am = active_mask & 0xFFu32
-                while am != 0u32 {
-                    let c = usize.wrap(am.trailing_zeros())
-                    am = am & (am - 1u32)
-                    if arr[c] > 0 {
-                        arr_mask = arr_mask | (1u32 << u32.wrap(c))
+            let stamp_active = self.grid.value.stamp_active
+            let stamp_ox = self.grid.value.stamp_ox
+            let stamp_oz = self.grid.value.stamp_oz
+            let use_compact_cells = self.grid.value.nonempty_cells.len() <= 32usize
+            let ne_len = self.grid.value.nonempty_cells.len()
+            let active_8 = active_mask & 0xFFu32
+            unsafe {
+                let ne_p = self.grid.value.nonempty_cells.as_ptr()
+                let gp_p = self.grid.value.grid_players.as_ptr()
+                let off_p = self.grid.value.grid_offsets.as_ptr()
+                let sm_p = self.grid.value.stamp_maybe.as_ptr()
+                let local_p = self.local.as_mut_ptr()
+                let sc_p = self.scratch_cell_counts.as_mut_ptr()
+                let sd_p = self.scratch_cell_dirty.as_mut_ptr()
+                var pi = 0usize
+                let plen = self.partial_list.len()
+                while pi < plen {
+                    let (chunk_x, chunk_z, raw_mask, arr) = self.partial_list[pi]
+                    pi += 1
+                    let arr_mask = raw_mask & active_8
+                    if arr_mask == 0u32 {
+                        continue
                     }
-                }
-                if arr_mask == 0u32 {
-                    continue
-                }
-                let chunk_x = i32.wrap(k)
-                let chunk_z = i32.wrap(k >> 32)
-                let mid_x = f64(chunk_x * 16 + 8)
-                let mid_z = f64(chunk_z * 16 + 8)
-                if mid_x < self.grid.value.grid_min_x - 128.0 or mid_x > self.grid.value.grid_max_x + 128.0 or mid_z < self.grid.value.grid_min_z - 128.0 or mid_z > self.grid.value.grid_max_z + 128.0 {
-                    continue
-                }
-                var cx0 = (chunk_x * 16 + 8 - 128) >> shift
-                var cx1 = (chunk_x * 16 + 8 + 128) >> shift
-                var cz0 = (chunk_z * 16 + 8 - 128) >> shift
-                var cz1 = (chunk_z * 16 + 8 + 128) >> shift
-                if cx0 < self.grid.value.grid_min_cx { cx0 = self.grid.value.grid_min_cx }
-                if cx1 > self.grid.value.grid_max_cx { cx1 = self.grid.value.grid_max_cx }
-                if cz0 < self.grid.value.grid_min_cz { cz0 = self.grid.value.grid_min_cz }
-                if cz1 > self.grid.value.grid_max_cz { cz1 = self.grid.value.grid_max_cz }
-                var cz = cz0
-                while cz <= cz1 {
-                    let cmin_z = f64(cz << shift)
-                    let cmax_z = f64((cz + 1) << shift)
-                    let cdz = if mid_z < cmin_z { cmin_z - mid_z } else if mid_z > cmax_z { mid_z - cmax_z } else { 0.0 }
-                    let cdz2 = cdz * cdz
-                    if cdz2 < 16384.0 {
-                        let fdz = (mid_z - cmin_z).abs().max((mid_z - cmax_z).abs())
-                        let fdz2 = fdz * fdz
-                        let row = (cz - self.grid.value.grid_min_cz) * self.grid.value.grid_w
-                        var cx = cx0
-                        while cx <= cx1 {
-                            let cslot = usize.wrap(row + (cx - self.grid.value.grid_min_cx))
-                            var gi = self.grid.value.grid_offsets[cslot]
-                            let gend = self.grid.value.grid_offsets[cslot + 1]
-                            if gi < gend {
-                                let cmin_x = f64(cx << shift)
-                                let cmax_x = f64((cx + 1) << shift)
-                                let cdx = if mid_x < cmin_x { cmin_x - mid_x } else if mid_x > cmax_x { mid_x - cmax_x } else { 0.0 }
-                                if cdx * cdx + cdz2 < 16384.0 {
-                                    let fdx = (mid_x - cmin_x).abs().max((mid_x - cmax_x).abs())
-                                    if fdx * fdx + fdz2 < 16384.0 {
-                                        let base = cslot * 8usize
-                                        if not self.scratch_cell_dirty[cslot] {
-                                            self.scratch_cell_dirty[cslot] = true
-                                            self.scratch_dirty_cells.push(cslot)
-                                        }
-                                        if arr_mask == 1u32 {
-                                            self.scratch_cell_counts[base] += arr[0]
-                                        } else {
-                                            var cm = arr_mask
-                                            while cm != 0u32 {
-                                                let c = usize.wrap(cm.trailing_zeros())
-                                                cm = cm & (cm - 1u32)
-                                                self.scratch_cell_counts[base + c] += arr[c]
-                                            }
-                                        }
-                                    } else if arr_mask == 1u32 {
-                                        let add0 = arr[0]
-                                        let cap0 = max_per_chunk(0)
-                                        while gi < gend {
-                                            let (p, px, pz) = self.grid.value.grid_players[gi]
-                                            let dx = mid_x - px
-                                            let dz = mid_z - pz
-                                            if dx * dx + dz * dz < 16384.0 {
-                                                self.local_has[p] = true
-                                                let pbase = p * stride
-                                                let prev = self.local[pbase]
-                                                let next = prev + add0
-                                                self.local[pbase] = next
-                                                if cap0 > 0 and prev < cap0 and next >= cap0 {
-                                                    self.player_under_mask[p] = self.player_under_mask[p] & ~1u32
-                                                    self.under_cap[0] -= 1
-                                                    dirty_cats |= 1u32
-                                                    if self.under_cap[0] == 0usize {
-                                                        self.under_cap_mask = self.under_cap_mask & ~1u32
-                                                    }
-                                                }
-                                            }
-                                            gi += 1
-                                        }
-                                    } else {
-                                        while gi < gend {
-                                            let (p, px, pz) = self.grid.value.grid_players[gi]
-                                            let dx = mid_x - px
-                                            let dz = mid_z - pz
-                                            if dx * dx + dz * dz < 16384.0 {
-                                                self.local_has[p] = true
-                                                let pbase = p * stride
-                                                var cm = arr_mask
-                                                while cm != 0u32 {
-                                                    let c = usize.wrap(cm.trailing_zeros())
-                                                    cm = cm & (cm - 1u32)
-                                                    let add = arr[c]
-                                                    let prev = self.local[pbase + c]
-                                                    let next = prev + add
-                                                    self.local[pbase + c] = next
-                                                    let cap = max_per_chunk(i32.wrap(c))
-                                                    if cap > 0 and prev < cap and next >= cap {
-                                                        let bit = 1u32 << u32.wrap(c)
-                                                        self.player_under_mask[p] = self.player_under_mask[p] & ~bit
-                                                        self.under_cap[c] -= 1
-                                                        dirty_cats |= bit
-                                                        if self.under_cap[c] == 0usize {
-                                                            self.under_cap_mask = self.under_cap_mask & ~bit
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            gi += 1
+                    if stamp_active {
+                        let rx = chunk_x - stamp_ox
+                        let rz = chunk_z - stamp_oz
+                        if rx < 0 or rx >= 64 or rz < 0 or rz >= 64 {
+                            continue
+                        }
+                        if (sm_p.add(usize.wrap(rz)).read() & (1u64 << u64.wrap(rx))) == 0u64 {
+                            continue
+                        }
+                    }
+                    let mid_x = f64(chunk_x * 16 + 8)
+                    let mid_z = f64(chunk_z * 16 + 8)
+                    if not stamp_active and (mid_x < self.grid.value.grid_min_x - 128.0 or mid_x > self.grid.value.grid_max_x + 128.0 or mid_z < self.grid.value.grid_min_z - 128.0 or mid_z > self.grid.value.grid_max_z + 128.0) {
+                        continue
+                    }
+                    touched_cats |= arr_mask
+                    let single_cat = (arr_mask & (arr_mask - 1u32)) == 0u32
+                    let sc = if single_cat { usize.wrap(arr_mask.trailing_zeros()) } else { 0usize }
+                    let sadd = if single_cat { arr[sc] } else { 0 }
+                    if use_compact_cells {
+                        var ni = 0usize
+                        while ni < ne_len {
+                            let cell = ne_p.add(ni).read()
+                            ni += 1
+                            let cdz = if mid_z < cell.min_z { cell.min_z - mid_z } else if mid_z > cell.max_z { mid_z - cell.max_z } else { 0.0 }
+                            let cdz2 = cdz * cdz
+                            if cdz2 >= 16384.0 {
+                                continue
+                            }
+                            let cdx = if mid_x < cell.min_x { cell.min_x - mid_x } else if mid_x > cell.max_x { mid_x - cell.max_x } else { 0.0 }
+                            if cdx * cdx + cdz2 >= 16384.0 {
+                                continue
+                            }
+                            let fdx = (mid_x - cell.min_x).abs().max((mid_x - cell.max_x).abs())
+                            let fdz = (mid_z - cell.min_z).abs().max((mid_z - cell.max_z).abs())
+                            if fdx * fdx + fdz * fdz < 16384.0 {
+                                let cslot = cell.slot
+                                let base = cslot * 8usize
+                                if not sd_p.add(cslot).read() {
+                                    sd_p.add(cslot).write(true)
+                                    self.scratch_dirty_cells.push(cslot)
+                                }
+                                if single_cat {
+                                    let ptr = sc_p.add(base + sc)
+                                    ptr.write(ptr.read() + sadd)
+                                } else {
+                                    var cm = arr_mask
+                                    while cm != 0u32 {
+                                        let c = usize.wrap(cm.trailing_zeros())
+                                        cm = cm & (cm - 1u32)
+                                        let ptr = sc_p.add(base + c)
+                                        ptr.write(ptr.read() + arr[c])
+                                    }
+                                }
+                            } else if single_cat {
+                                var gi = cell.start
+                                let gend = cell.end
+                                while gi < gend {
+                                    let (p, px, pz) = gp_p.add(gi).read()
+                                    gi += 1
+                                    let dx = mid_x - px
+                                    let dz = mid_z - pz
+                                    if dx * dx + dz * dz < 16384.0 {
+                                        let slot_p = local_p.add(p * stride + sc)
+                                        slot_p.write(slot_p.read() + sadd)
+                                    }
+                                }
+                            } else {
+                                var gi = cell.start
+                                let gend = cell.end
+                                while gi < gend {
+                                    let (p, px, pz) = gp_p.add(gi).read()
+                                    gi += 1
+                                    let dx = mid_x - px
+                                    let dz = mid_z - pz
+                                    if dx * dx + dz * dz < 16384.0 {
+                                        let pbase = p * stride
+                                        var cm = arr_mask
+                                        while cm != 0u32 {
+                                            let c = usize.wrap(cm.trailing_zeros())
+                                            cm = cm & (cm - 1u32)
+                                            let slot_p = local_p.add(pbase + c)
+                                            slot_p.write(slot_p.read() + arr[c])
                                         }
                                     }
                                 }
                             }
-                            cx += 1
+                        }
+                    } else {
+                        var cx0 = (chunk_x * 16 + 8 - 128) >> shift
+                        var cx1 = (chunk_x * 16 + 8 + 128) >> shift
+                        var cz0 = (chunk_z * 16 + 8 - 128) >> shift
+                        var cz1 = (chunk_z * 16 + 8 + 128) >> shift
+                        if cx0 < self.grid.value.grid_min_cx { cx0 = self.grid.value.grid_min_cx }
+                        if cx1 > self.grid.value.grid_max_cx { cx1 = self.grid.value.grid_max_cx }
+                        if cz0 < self.grid.value.grid_min_cz { cz0 = self.grid.value.grid_min_cz }
+                        if cz1 > self.grid.value.grid_max_cz { cz1 = self.grid.value.grid_max_cz }
+                        var cz = cz0
+                        while cz <= cz1 {
+                            let cmin_z = f64(cz << shift)
+                            let cmax_z = f64((cz + 1) << shift)
+                            let cdz = if mid_z < cmin_z { cmin_z - mid_z } else if mid_z > cmax_z { mid_z - cmax_z } else { 0.0 }
+                            let cdz2 = cdz * cdz
+                            if cdz2 < 16384.0 {
+                                let fdz = (mid_z - cmin_z).abs().max((mid_z - cmax_z).abs())
+                                let fdz2 = fdz * fdz
+                                let row = (cz - self.grid.value.grid_min_cz) * self.grid.value.grid_w
+                                var cx = cx0
+                                while cx <= cx1 {
+                                    let cslot = usize.wrap(row + (cx - self.grid.value.grid_min_cx))
+                                    var gi = off_p.add(cslot).read()
+                                    let gend = off_p.add(cslot + 1).read()
+                                    if gi < gend {
+                                        let cmin_x = f64(cx << shift)
+                                        let cmax_x = f64((cx + 1) << shift)
+                                        let cdx = if mid_x < cmin_x { cmin_x - mid_x } else if mid_x > cmax_x { mid_x - cmax_x } else { 0.0 }
+                                        if cdx * cdx + cdz2 < 16384.0 {
+                                            let fdx = (mid_x - cmin_x).abs().max((mid_x - cmax_x).abs())
+                                            if fdx * fdx + fdz2 < 16384.0 {
+                                                let base = cslot * 8usize
+                                                if not sd_p.add(cslot).read() {
+                                                    sd_p.add(cslot).write(true)
+                                                    self.scratch_dirty_cells.push(cslot)
+                                                }
+                                                if single_cat {
+                                                    let ptr = sc_p.add(base + sc)
+                                                    ptr.write(ptr.read() + sadd)
+                                                } else {
+                                                    var cm = arr_mask
+                                                    while cm != 0u32 {
+                                                        let c = usize.wrap(cm.trailing_zeros())
+                                                        cm = cm & (cm - 1u32)
+                                                        let ptr = sc_p.add(base + c)
+                                                        ptr.write(ptr.read() + arr[c])
+                                                    }
+                                                }
+                                            } else if single_cat {
+                                                while gi < gend {
+                                                    let (p, px, pz) = gp_p.add(gi).read()
+                                                    gi += 1
+                                                    let dx = mid_x - px
+                                                    let dz = mid_z - pz
+                                                    if dx * dx + dz * dz < 16384.0 {
+                                                        let slot_p = local_p.add(p * stride + sc)
+                                                        slot_p.write(slot_p.read() + sadd)
+                                                    }
+                                                }
+                                            } else {
+                                                while gi < gend {
+                                                    let (p, px, pz) = gp_p.add(gi).read()
+                                                    gi += 1
+                                                    let dx = mid_x - px
+                                                    let dz = mid_z - pz
+                                                    if dx * dx + dz * dz < 16384.0 {
+                                                        let pbase = p * stride
+                                                        var cm = arr_mask
+                                                        while cm != 0u32 {
+                                                            let c = usize.wrap(cm.trailing_zeros())
+                                                            cm = cm & (cm - 1u32)
+                                                            let slot_p = local_p.add(pbase + c)
+                                                            slot_p.write(slot_p.read() + arr[c])
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    cx += 1
+                                }
+                            }
+                            cz += 1
                         }
                     }
-                    cz += 1
                 }
-            }
-            for cslot in self.scratch_dirty_cells {
-                self.scratch_cell_dirty[cslot] = false
-                let base = cslot * 8usize
-                var cell_mask: u32 = 0u32
-                for c in 0..8usize {
-                    if self.scratch_cell_counts[base + c] > 0 {
-                        cell_mask = cell_mask | (1u32 << u32.wrap(c))
+                for cslot in self.scratch_dirty_cells {
+                    sd_p.add(cslot).write(false)
+                    let base = cslot * 8usize
+                    var cell_mask: u32 = 0u32
+                    for c in 0..8usize {
+                        if sc_p.add(base + c).read() > 0 {
+                            cell_mask = cell_mask | (1u32 << u32.wrap(c))
+                        }
                     }
-                }
-                if cell_mask == 0u32 {
-                    continue
-                }
-                var gi = self.grid.value.grid_offsets[cslot]
-                let gend = self.grid.value.grid_offsets[cslot + 1]
-                while gi < gend {
-                    let p = self.grid.value.grid_players[gi].0
-                    self.local_has[p] = true
-                    let pbase = p * stride
+                    if cell_mask == 0u32 {
+                        continue
+                    }
+                    var gi = off_p.add(cslot).read()
+                    let gend = off_p.add(cslot + 1).read()
+                    while gi < gend {
+                        let p = gp_p.add(gi).read().0
+                        gi += 1
+                        let pbase = p * stride
+                        var cm = cell_mask
+                        while cm != 0u32 {
+                            let c = usize.wrap(cm.trailing_zeros())
+                            cm = cm & (cm - 1u32)
+                            let slot_p = local_p.add(pbase + c)
+                            slot_p.write(slot_p.read() + sc_p.add(base + c).read())
+                        }
+                    }
                     var cm = cell_mask
                     while cm != 0u32 {
                         let c = usize.wrap(cm.trailing_zeros())
                         cm = cm & (cm - 1u32)
-                        let add = self.scratch_cell_counts[base + c]
-                        let prev = self.local[pbase + c]
-                        let next = prev + add
-                        self.local[pbase + c] = next
-                        let cap = max_per_chunk(i32.wrap(c))
-                        if cap > 0 and prev < cap and next >= cap {
-                            let bit = 1u32 << u32.wrap(c)
-                            self.player_under_mask[p] = self.player_under_mask[p] & ~bit
-                            self.under_cap[c] -= 1
-                            dirty_cats |= bit
-                            if self.under_cap[c] == 0usize {
-                                self.under_cap_mask = self.under_cap_mask & ~bit
-                            }
-                        }
+                        sc_p.add(base + c).write(0)
                     }
-                    gi += 1
-                }
-                var cm = cell_mask
-                while cm != 0u32 {
-                    let c = usize.wrap(cm.trailing_zeros())
-                    cm = cm & (cm - 1u32)
-                    self.scratch_cell_counts[base + c] = 0
                 }
             }
             self.partial_chunks.clear()
+            self.partial_list.clear()
         }
         if self.all_dirty {
             for c in 0..8usize {
@@ -1473,25 +1615,53 @@ impl SpawnState {
                     continue
                 }
                 self.all_counts[c] = 0
-                let cap = max_per_chunk(i32.wrap(c))
-                let bit = 1u32 << u32.wrap(c)
-                for (p, _, _) in self.grid.value.active_players {
-                    self.local_has[p] = true
-                    let slot = p * stride + c
-                    let prev = self.local[slot]
-                    let next = prev + add
-                    self.local[slot] = next
-                    if cap > 0 and prev < cap and next >= cap {
-                        self.player_under_mask[p] = self.player_under_mask[p] & ~bit
-                        self.under_cap[c] -= 1
-                        dirty_cats |= bit
-                        if self.under_cap[c] == 0usize {
-                            self.under_cap_mask = self.under_cap_mask & ~bit
-                        }
+                touched_cats |= 1u32 << u32.wrap(c)
+                unsafe {
+                    let local_p = self.local.as_mut_ptr()
+                    for (p, _, _) in self.grid.value.active_players {
+                        let slot_p = local_p.add(p * stride + c)
+                        slot_p.write(slot_p.read() + add)
                     }
                 }
             }
             self.all_dirty = false
+        }
+        if touched_cats != 0u32 {
+            unsafe {
+                let local_p = self.local.as_ptr()
+                let local_has_p = self.local_has.as_mut_ptr()
+                let pum_p = self.player_under_mask.as_mut_ptr()
+                for (p, _, _) in self.grid.value.active_players {
+                    let pbase = p * stride
+                    var um = pum_p.add(p).read()
+                    var had = local_has_p.add(p).read()
+                    var cm = touched_cats
+                    while cm != 0u32 {
+                        let c = usize.wrap(cm.trailing_zeros())
+                        cm = cm & (cm - 1u32)
+                        let val = local_p.add(pbase + c).read()
+                        if val > 0 {
+                            had = true
+                            let bit = 1u32 << u32.wrap(c)
+                            if (um & bit) != 0u32 {
+                                let cap = caps[c]
+                                if cap > 0 and val >= cap {
+                                    um &= ~bit
+                                    self.under_cap[c] -= 1
+                                    dirty_cats |= bit
+                                    if self.under_cap[c] == 0usize {
+                                        self.under_cap_mask = self.under_cap_mask & ~bit
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if had {
+                        local_has_p.add(p).write(true)
+                    }
+                    pum_p.add(p).write(um)
+                }
+            }
         }
         if dirty_cats != 0u32 {
             self.cap_gen += 1
@@ -1691,8 +1861,9 @@ impl SpawnState {
     /// refreshes its own when its counts cross a cap. The scratch space for counting the
     /// level's mobs needn't go to every region with the counts.
     pub fn prepare_turns(mut self) {
-        if self.partial_chunks.is_empty() {
-            self.partial_chunks = OpenHashMap<i64, [i32; 8]>()
+        if self.partial_list.is_empty() {
+            self.partial_chunks = OpenHashMap<i64, usize>()
+            self.partial_list = []
             self.scratch_cell_counts = []
             self.scratch_cell_dirty = []
             self.scratch_dirty_cells = []
@@ -1754,38 +1925,55 @@ impl SpawnState {
                 self.stamp_cats = some(Shared(SpawnStampCats {
                     full_mask: full_mask,
                     partial_mask: 0u32,
+                    cat_slot: [255u8; 8],
                     sure_cats: List<u64>(),
                     maybe_cats: List<u64>(),
                 }))
             } else {
+                var cat_slot: [u8; 8] = [255u8; 8]
+                var pcount = 0usize
+                var pm0 = partial_mask
+                while pm0 != 0u32 {
+                    let c = usize.wrap(pm0.trailing_zeros())
+                    pm0 &= pm0 - 1u32
+                    cat_slot[c] = u8.wrap(pcount)
+                    pcount += 1usize
+                }
+                let total_words = pcount * 64usize
                 var sure_cats = List<u64>()
                 var maybe_cats = List<u64>()
+                sure_cats.reserve(total_words)
+                maybe_cats.reserve(total_words)
                 var rebuild_mask = partial_mask
                 if let prev = self.stamp_cats {
-                    if prev.value.sure_cats.len() == 512usize {
-                        sure_cats = prev.value.sure_cats.copy()
-                        maybe_cats = prev.value.maybe_cats.copy()
-                        rebuild_mask = partial_mask & (self.stamp_dirty_cats | ~prev.value.partial_mask)
-                        var cl = rebuild_mask
-                        while cl != 0u32 {
-                            let c = usize.wrap(cl.trailing_zeros())
-                            cl &= cl - 1u32
-                            let base = c * 64usize
-                            for i in 0..64usize {
-                                sure_cats[base + i] = 0u64
-                                maybe_cats[base + i] = 0u64
-                            }
-                        }
-                    }
-                }
-                if sure_cats.is_empty() {
-                    sure_cats.reserve(512usize)
-                    maybe_cats.reserve(512usize)
-                    for _ in 0..512usize {
+                    let keep_mask = partial_mask & prev.value.partial_mask & ~self.stamp_dirty_cats
+                    for _ in 0..total_words {
                         sure_cats.push(0u64)
                         maybe_cats.push(0u64)
                     }
-                    rebuild_mask = partial_mask
+                    if keep_mask != 0u32 {
+                        var km = keep_mask
+                        while km != 0u32 {
+                            let c = usize.wrap(km.trailing_zeros())
+                            km &= km - 1u32
+                            let old_slot = usize(prev.value.cat_slot[c])
+                            let new_slot = usize(cat_slot[c])
+                            if old_slot < 8usize {
+                                let src = old_slot * 64usize
+                                let dst = new_slot * 64usize
+                                for i in 0..64usize {
+                                    sure_cats[dst + i] = prev.value.sure_cats[src + i]
+                                    maybe_cats[dst + i] = prev.value.maybe_cats[src + i]
+                                }
+                                rebuild_mask &= ~(1u32 << u32.wrap(c))
+                            }
+                        }
+                    }
+                } else {
+                    for _ in 0..total_words {
+                        sure_cats.push(0u64)
+                        maybe_cats.push(0u64)
+                    }
                 }
                 if rebuild_mask != 0u32 {
                     let sure_stamp: [u64; 17] = [
@@ -1796,19 +1984,19 @@ impl SpawnState {
                         0x0FE0u64, 0x3FF8u64, 0x7FFCu64, 0xFFFEu64, 0xFFFEu64, 0x1FFFFu64, 0x1FFFFu64, 0x1FFFFu64, 0x1FFFFu64,
                         0x1FFFFu64, 0x1FFFFu64, 0x1FFFFu64, 0xFFFEu64, 0xFFFEu64, 0x7FFCu64, 0x3FF8u64, 0x0FE0u64,
                     ]
-                    let min_pcx = self.grid.value.stamp_ox + 8
-                    let min_pcz = self.grid.value.stamp_oz + 8
-                    for (p, px, pz) in self.grid.value.active_players {
+                    let active_len = self.grid.value.active_players.len()
+                    var ai = 0usize
+                    while ai < active_len {
+                        let p = self.grid.value.active_players[ai].0
                         var u = self.player_under_mask[p] & rebuild_mask
                         if u != 0u32 {
-                            let pcx = i32.saturate(px.floor()) >> 4
-                            let pcz = i32.saturate(pz.floor()) >> 4
-                            let sx = u64.wrap(pcx - min_pcx)
-                            let sz = usize.wrap(pcz - min_pcz)
+                            let packed = u32(self.grid.value.stamp_player_pos[ai])
+                            let sx = u64(packed >> 8u32)
+                            let sz = usize(packed & 0xFFu32)
                             while u != 0u32 {
                                 let c = usize.wrap(u.trailing_zeros())
                                 u &= u - 1u32
-                                let base = c * 64usize + sz
+                                let base = usize(cat_slot[c]) * 64usize + sz
                                 for r in 0..17usize {
                                     maybe_cats[base + r] |= maybe_stamp[r] << sx
                                     if r >= 1usize and r <= 15usize {
@@ -1817,11 +2005,13 @@ impl SpawnState {
                                 }
                             }
                         }
+                        ai += 1
                     }
                 }
                 self.stamp_cats = some(Shared(SpawnStampCats {
                     full_mask: full_mask,
                     partial_mask: partial_mask,
+                    cat_slot: cat_slot,
                     sure_cats: sure_cats,
                     maybe_cats: maybe_cats,
                 }))
@@ -1860,7 +2050,8 @@ impl SpawnState {
                     let c = usize.wrap(pm.trailing_zeros())
                     pm &= pm - 1u32
                     let cbit = 1u32 << u32.wrap(c)
-                    let idx = c * 64usize + rzu
+                    let slot = usize(cats.value.cat_slot[c])
+                    let idx = slot * 64usize + rzu
                     if (cats.value.maybe_cats[idx] & bit) != 0u64 {
                         mm |= cbit
                         if (cats.value.sure_cats[idx] & bit) != 0u64 {
@@ -3271,6 +3462,11 @@ pub struct SpawnPlayerIndex {
     sure24_y_hi: f64 = -1.0
     maybe24_8: List<u64> = List<u64>()
     sure24_8: List<u64> = List<u64>()
+    near24_4_active: bool = false
+    near24_4_ox: i32 = 0
+    near24_4_oz: i32 = 0
+    maybe24_4: List<u64> = List<u64>()
+    sure24_4: List<u64> = List<u64>()
 }
 
 // A bit marks a player at least 33 chunks away along x or z from
@@ -3356,6 +3552,11 @@ impl SpawnPlayerIndex {
         var sure24_y_hi = -1.0
         var maybe24_8 = List<u64>()
         var sure24_8 = List<u64>()
+        var near24_4_active = false
+        var near24_4_ox = 0
+        var near24_4_oz = 0
+        var maybe24_4 = List<u64>()
+        var sure24_4 = List<u64>()
         if all_ok and active_len > PLAYER_BVH_THRESHOLD {
             let root = nodes[0]
             let mn_bx = i32.saturate(root.min_x.floor())
@@ -3366,6 +3567,10 @@ impl SpawnPlayerIndex {
             let mx_pcx = mx_bx >> 4
             let mn_pcz = mn_bz >> 4
             let mx_pcz = mx_bz >> 4
+            let mn_4x = mn_bx >> 2
+            let mx_4x = mx_bx >> 2
+            let mn_4z = mn_bz >> 2
+            let mx_4z = mx_bz >> 2
             let mn_8x = mn_bx >> 3
             let mx_8x = mx_bx >> 3
             let mn_8z = mn_bz >> 3
@@ -3382,7 +3587,19 @@ impl SpawnPlayerIndex {
                     near24_bits.push(0u64)
                 }
             }
-            if mx_8x - mn_8x <= 57 and mx_8z - mn_8z <= 57 {
+            if mx_4x - mn_4x <= 115 and mx_4z - mn_4z <= 115 {
+                near24_4_active = true
+                near24_4_ox = mn_4x - 6
+                near24_4_oz = mn_4z - 6
+                sure24_y_lo = root.max_y - 7.5
+                sure24_y_hi = root.min_y + 7.5
+                maybe24_4.reserve(256usize)
+                sure24_4.reserve(256usize)
+                for _ in 0..256usize {
+                    maybe24_4.push(0u64)
+                    sure24_4.push(0u64)
+                }
+            } else if mx_8x - mn_8x <= 57 and mx_8z - mn_8z <= 57 {
                 near24_8_active = true
                 near24_8_ox = mn_8x - 3
                 near24_8_oz = mn_8z - 3
@@ -3419,10 +3636,35 @@ impl SpawnPlayerIndex {
                     counts.push(0usize)
                 }
             }
+            let maybe4_stamp: [u64; 13] = [
+                0x03F8u64, 0x0FFEu64, 0x0FFEu64, 0x1FFFu64, 0x1FFFu64, 0x1FFFu64, 0x1FFFu64,
+                0x1FFFu64, 0x1FFFu64, 0x1FFFu64, 0x0FFEu64, 0x0FFEu64, 0x03F8u64,
+            ]
+            let sure4_stamp: [u64; 9] = [
+                0x007Cu64, 0x00FEu64, 0x01FFu64, 0x01FFu64, 0x01FFu64, 0x01FFu64, 0x01FFu64, 0x00FEu64, 0x007Cu64,
+            ]
+            var stack_bx: [i32; 256] = [0; 256]
+            var stack_bz: [i32; 256] = [0; 256]
+            var heap_bx = List<i32>()
+            var heap_bz = List<i32>()
+            let use_stack_b = active_len <= 256usize
+            if not use_stack_b and grid_active {
+                heap_bx.reserve(active_len)
+                heap_bz.reserve(active_len)
+            }
             for i in 0..active_len {
                 let p = active[i]
                 let bx = i32.saturate(p.x.floor())
                 let bz = i32.saturate(p.z.floor())
+                if grid_active {
+                    if use_stack_b {
+                        stack_bx[i] = bx
+                        stack_bz[i] = bz
+                    } else {
+                        heap_bx.push(bx)
+                        heap_bz.push(bz)
+                    }
+                }
                 if near24_active {
                     let pcx = bx >> 4
                     let pcz = bz >> 4
@@ -3434,7 +3676,62 @@ impl SpawnPlayerIndex {
                     near24_bits[base_z + 3usize] |= row_mask
                     near24_bits[base_z + 4usize] |= row_mask
                 }
-                if near24_8_active {
+                if near24_4_active {
+                    let gx = bx >> 2
+                    let gz = bz >> 2
+                    let sx = u64.wrap(gx - mn_4x)
+                    let sz = usize.wrap(gz - mn_4z)
+                    unsafe {
+                        let mp = maybe24_4.as_mut_ptr()
+                        if sx < 64u64 {
+                            if sx <= 51u64 {
+                                for r in 0..13usize {
+                                    let idx = (sz + r) * 2usize
+                                    mp.add(idx).write(mp.add(idx).read() | (maybe4_stamp[r] << sx))
+                                }
+                            } else {
+                                let rsh = 64u64 - sx
+                                for r in 0..13usize {
+                                    let idx = (sz + r) * 2usize
+                                    let m = maybe4_stamp[r]
+                                    mp.add(idx).write(mp.add(idx).read() | (m << sx))
+                                    mp.add(idx + 1usize).write(mp.add(idx + 1usize).read() | (m >> rsh))
+                                }
+                            }
+                        } else {
+                            let hsh = sx - 64u64
+                            for r in 0..13usize {
+                                let idx = (sz + r) * 2usize + 1usize
+                                mp.add(idx).write(mp.add(idx).read() | (maybe4_stamp[r] << hsh))
+                            }
+                        }
+                        let sp = sure24_4.as_mut_ptr()
+                        let ssx = sx + 2u64
+                        let ssz = sz + 2usize
+                        if ssx < 64u64 {
+                            if ssx <= 55u64 {
+                                for r in 0..9usize {
+                                    let idx = (ssz + r) * 2usize
+                                    sp.add(idx).write(sp.add(idx).read() | (sure4_stamp[r] << ssx))
+                                }
+                            } else {
+                                let rsh = 64u64 - ssx
+                                for r in 0..9usize {
+                                    let idx = (ssz + r) * 2usize
+                                    let m = sure4_stamp[r]
+                                    sp.add(idx).write(sp.add(idx).read() | (m << ssx))
+                                    sp.add(idx + 1usize).write(sp.add(idx + 1usize).read() | (m >> rsh))
+                                }
+                            }
+                        } else {
+                            let hsh = ssx - 64u64
+                            for r in 0..9usize {
+                                let idx = (ssz + r) * 2usize + 1usize
+                                sp.add(idx).write(sp.add(idx).read() | (sure4_stamp[r] << hsh))
+                            }
+                        }
+                    }
+                } else if near24_8_active {
                     let gx = bx >> 3
                     let gz = bz >> 3
                     let m_mask = 0x7Fu64 << u64.wrap(gx - mn_8x)
@@ -3477,8 +3774,8 @@ impl SpawnPlayerIndex {
                 }
                 for i in 0..active_len {
                     let p = active[i]
-                    let cx = i32.saturate(p.x.floor()) >> gshift
-                    let cz = i32.saturate(p.z.floor()) >> gshift
+                    let cx = (if use_stack_b { stack_bx[i] } else { heap_bx[i] }) >> gshift
+                    let cz = (if use_stack_b { stack_bz[i] } else { heap_bz[i] }) >> gshift
                     let slot = usize.wrap((cz - mn_cz) * gw + (cx - mn_cx))
                     let at = counts[slot]
                     grid_players[at] = p
@@ -3515,6 +3812,11 @@ impl SpawnPlayerIndex {
             sure24_y_hi: sure24_y_hi,
             maybe24_8: maybe24_8,
             sure24_8: sure24_8,
+            near24_4_active: near24_4_active,
+            near24_4_ox: near24_4_ox,
+            near24_4_oz: near24_4_oz,
+            maybe24_4: maybe24_4,
+            sure24_4: sure24_4,
         }
     }
 
@@ -3665,6 +3967,116 @@ impl SpawnPlayerIndex {
         return (bits & mask) == 0u64
     }
 
+    /// True if every block center `(bx + 0.5, y, bz + 0.5)` for `bx in [bx0..=bx1]`,
+    /// `bz in [bz0..=bz1]` is guaranteed to be within 24 blocks (`d <= 576.0`) of some player.
+    pub fn box_sure_24(self, bx0: i32, bx1: i32, y: f64, bz0: i32, bz1: i32) -> bool {
+        if self.players.is_empty() or y < self.sure24_y_lo or y > self.sure24_y_hi {
+            return false
+        }
+        if self.near24_4_active {
+            let gx0 = (bx0 >> 2) - self.near24_4_ox
+            let gx1 = (bx1 >> 2) - self.near24_4_ox
+            let gz0 = (bz0 >> 2) - self.near24_4_oz
+            let gz1 = (bz1 >> 2) - self.near24_4_oz
+            if gx0 < 0 or gx1 >= 128 or gz0 < 0 or gz1 >= 128 {
+                return false
+            }
+            let width = gx1 - gx0 + 1
+            if width <= 0 or width >= 64 {
+                return false
+            }
+            let raw = (1u64 << u64.wrap(width)) - 1u64
+            unsafe {
+                let sp = self.sure24_4.as_ptr()
+                if gx1 < 64 {
+                    let lo_m = raw << u64.wrap(gx0)
+                    var gz = gz0
+                    while gz <= gz1 {
+                        if (sp.add(usize.wrap(gz) * 2usize).read() & lo_m) != lo_m {
+                            return false
+                        }
+                        gz += 1
+                    }
+                    return true
+                }
+                if gx0 >= 64 {
+                    let hi_m = raw << u64.wrap(gx0 - 64)
+                    var gz = gz0
+                    while gz <= gz1 {
+                        if (sp.add(usize.wrap(gz) * 2usize + 1usize).read() & hi_m) != hi_m {
+                            return false
+                        }
+                        gz += 1
+                    }
+                    return true
+                }
+                let sh = u64.wrap(gx0)
+                let lo_m = raw << sh
+                let hi_m = raw >> (64u64 - sh)
+                var gz = gz0
+                while gz <= gz1 {
+                    let base = usize.wrap(gz) * 2usize
+                    if (sp.add(base).read() & lo_m) != lo_m or (sp.add(base + 1usize).read() & hi_m) != hi_m {
+                        return false
+                    }
+                    gz += 1
+                }
+                return true
+            }
+        }
+        if self.near24_8_active {
+            let gx0 = (bx0 >> 3) - self.near24_8_ox
+            let gx1 = (bx1 >> 3) - self.near24_8_ox
+            let gz0 = (bz0 >> 3) - self.near24_8_oz
+            let gz1 = (bz1 >> 3) - self.near24_8_oz
+            if gx0 < 0 or gx1 >= 64 or gz0 < 0 or gz1 >= 64 {
+                return false
+            }
+            let width = gx1 - gx0 + 1
+            if width <= 0 or width >= 64 {
+                return false
+            }
+            let m = ((1u64 << u64.wrap(width)) - 1u64) << u64.wrap(gx0)
+            unsafe {
+                let sp = self.sure24_8.as_ptr()
+                var gz = gz0
+                while gz <= gz1 {
+                    if (sp.add(usize.wrap(gz)).read() & m) != m {
+                        return false
+                    }
+                    gz += 1
+                }
+            }
+            return true
+        }
+        return false
+    }
+
+    pub fn point_sure_24(self, bx: i32, y: f64, bz: i32) -> bool {
+        if self.players.is_empty() or y < self.sure24_y_lo or y > self.sure24_y_hi {
+            return false
+        }
+        if self.near24_4_active {
+            let gx = (bx >> 2) - self.near24_4_ox
+            let gz = (bz >> 2) - self.near24_4_oz
+            if gx < 0 or gx >= 128 or gz < 0 or gz >= 128 {
+                return false
+            }
+            let word = usize.wrap(gz) * 2usize + usize.wrap(gx >> 6)
+            let bit = 1u64 << u64.wrap(gx & 63)
+            return (unsafe { self.sure24_4.as_ptr().add(word).read() } & bit) != 0u64
+        }
+        if self.near24_8_active {
+            let gx = (bx >> 3) - self.near24_8_ox
+            let gz = (bz >> 3) - self.near24_8_oz
+            if gx < 0 or gx >= 64 or gz < 0 or gz >= 64 {
+                return false
+            }
+            return (unsafe { self.sure24_8.as_ptr().add(usize.wrap(gz)).read() } & (1u64 << u64.wrap(gx))) != 0u64
+        }
+        return false
+    }
+
     pub fn any_within_24(self, x: f64, y: f64, z: f64, hint: mut usize) -> bool {
         let n = self.players.len()
         if n == 0 {
@@ -3682,7 +4094,23 @@ impl SpawnPlayerIndex {
                 }
             }
             let ok_coords = player_coord_ok(x) and player_coord_ok(y) and player_coord_ok(z)
-            if self.near24_8_active and ok_coords {
+            if self.near24_4_active and ok_coords {
+                let bx4 = i32.saturate(x.floor())
+                let bz4 = i32.saturate(z.floor())
+                let gx = (bx4 >> 2) - self.near24_4_ox
+                let gz = (bz4 >> 2) - self.near24_4_oz
+                if gx < 0 or gx >= 128 or gz < 0 or gz >= 128 {
+                    return false
+                }
+                let word = usize.wrap(gz) * 2usize + usize.wrap(gx >> 6)
+                let bit4 = 1u64 << u64.wrap(gx & 63)
+                if (self.maybe24_4.as_ptr().add(word).read() & bit4) == 0u64 {
+                    return false
+                }
+                if y >= self.sure24_y_lo and y <= self.sure24_y_hi and (self.sure24_4.as_ptr().add(word).read() & bit4) != 0u64 {
+                    return true
+                }
+            } else if self.near24_8_active and ok_coords {
                 let bx8 = i32.saturate(x.floor())
                 let bz8 = i32.saturate(z.floor())
                 let gx = (bx8 >> 3) - self.near24_8_ox
@@ -3889,6 +4317,16 @@ impl SpawnPlace {
         return some(d)
     }
 
+    fn hint_player_pos(self, hint: usize) -> (bool, f64, f64, f64) {
+        if let idx = self.player_index {
+            if hint < idx.players.len() {
+                let p = unsafe { idx.players.as_ptr().add(hint).read() }
+                return (true, p.x, p.y, p.z)
+            }
+        }
+        return (false, 0.0, 0.0, 0.0)
+    }
+
     fn hint_player_dist_sq(self, hint: usize, x: f64, y: f64, z: f64) -> f64 {
         if let idx = self.player_index {
             return idx.hint_dist_sq(hint, x, y, z)
@@ -3901,6 +4339,20 @@ impl SpawnPlace {
             return idx.any_within_24(x, y, z, mut hint)
         }
         return nearest_player_spawn(self.players, x, y, z) == none
+    }
+
+    fn box_sure_24(self, bx0: i32, bx1: i32, y: f64, bz0: i32, bz1: i32) -> bool {
+        if let idx = self.player_index {
+            return idx.box_sure_24(bx0, bx1, y, bz0, bz1)
+        }
+        return false
+    }
+
+    fn point_sure_24(self, bx: i32, y: f64, bz: i32) -> bool {
+        if let idx = self.player_index {
+            return idx.point_sure_24(bx, y, bz)
+        }
+        return false
     }
 
     // `hasNearbyAlivePlayer`: a player alive and not spectating nearer x, y, z than `range`.
@@ -4342,6 +4794,8 @@ pub fn spawn_for_chunk_span<L: SpawnLevel + CollisionBlocks, M: MobMaker + Makin
                 } else {
                     all_below_conduct = false
                 }
+                var chunk_sure_checked = false
+                var chunk_sure_24 = false
                 var chunk_meta_ready = false
                 var uniform_b = -1
                 var empty_cat_mask: u32 = 0u32
@@ -4373,10 +4827,9 @@ pub fn spawn_for_chunk_span<L: SpawnLevel + CollisionBlocks, M: MobMaker + Makin
                     if c < 0 or c >= 32 or (mask & (1u32 << u32.wrap(c))) == 0u32 {
                         continue
                     }
-                    seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
-                    let rx = i32.wrap(seed >> 44)
-                    seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
-                    let rz = i32.wrap(seed >> 44)
+                    let s_before_xz = seed
+                    seed = (seed * 0xBB20B4600A69 + 0x40942DE6BA) & 0xFFFFFFFFFFFF
+                    let s_after_xz = seed
                     var y_off = 0
                     if span == 5 {
                         loop {
@@ -4417,6 +4870,18 @@ pub fn spawn_for_chunk_span<L: SpawnLevel + CollisionBlocks, M: MobMaker + Makin
                             }
                         }
                     }
+                    if y == fs {
+                        if not chunk_sure_checked {
+                            chunk_sure_checked = true
+                            chunk_sure_24 = place.box_sure_24(base_x - 20, base_x + 35, fy_fs, base_z - 20, base_z + 35)
+                        }
+                        if chunk_sure_24 {
+                            lcg_skip_3_packs(mut seed)
+                            continue
+                        }
+                    }
+                    let rx = i32.wrap(((s_before_xz * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF) >> 44)
+                    let rz = i32.wrap(s_after_xz >> 44)
                     if not chunk_meta_ready {
                         chunk_meta_ready = true
                         uniform_b = level.chunk_uniform_biome(chunk_x, chunk_z)
@@ -4464,8 +4929,17 @@ pub fn spawn_for_chunk_span<L: SpawnLevel + CollisionBlocks, M: MobMaker + Makin
                             var px = x
                             var pz = z
                             seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
-                            let rf = f32.nearest(seed >> 24) * (1.0f32 / 16777216.0f32) * 4.0f32
-                            let size = if rf == 0.0f32 { 0 } else if rf <= 1.0f32 { 1 } else if rf <= 2.0f32 { 2 } else if rf <= 3.0f32 { 3 } else { 4 }
+                            let size = i32.wrap(((seed >> 24) + 4194303) >> 22)
+                            if size == 0 {
+                                continue
+                            }
+                            if not clear_3x3_24 {
+                                let pad = size * 5
+                                if place.box_sure_24(x - pad, x + pad, fy_fs, z - pad, z + pad) {
+                                    lcg_skip_pack_steps(mut seed, size)
+                                    continue
+                                }
+                            }
                             var step = 0
                             while step < size {
                                 let (sdx, sdz) = lcg_next_pack_step(mut seed)
@@ -4486,7 +4960,7 @@ pub fn spawn_for_chunk_span<L: SpawnLevel + CollisionBlocks, M: MobMaker + Makin
                                 if (cx != chunk_x or cz != chunk_z) and not spawns_in(place, level, cx, cz) {
                                     continue
                                 }
-                                let skip_24 = clear_pack_step(step, clear_3x3_24, clear_5x5_24)
+                                let skip_24 = clear_pack_chunk(cx, cz, chunk_x, chunk_z, clear_3x3_24, clear_5x5_24)
                                 if not skip_24 {
                                     var far_from_24 = false
                                     if safe.valid {
@@ -4766,11 +5240,11 @@ fn spawn_category_for_chunk_limited<L: SpawnLevel + CollisionBlocks, M: MobMaker
     try spawn_category_for_position_limited<L, M, T>(n, mobs, place, mut level, mut maker, mut state, chunk_x, chunk_z, category, x, y, z, mut player_hint, mut safe, mut r, remaining, cap)
 }
 
-// A pack starts with at most four steps. The spawner it picks can give it
-// more. Each step moves at most five blocks per axis, so the first three
-// stay in the 3 by 3 chunks and the first six in the 5 by 5.
-fn clear_pack_step(step: i32, clear_3x3: bool, clear_5x5: bool) -> bool {
-    return if step <= 3 { clear_3x3 } else { step <= 6 and clear_5x5 }
+fn clear_pack_chunk(cx: i32, cz: i32, home_cx: i32, home_cz: i32, clear_3x3: bool, clear_5x5: bool) -> bool {
+    if clear_3x3 and (cx - home_cx).abs() <= 1 and (cz - home_cz).abs() <= 1 {
+        return true
+    }
+    return clear_5x5 and (cx - home_cx).abs() <= 2 and (cz - home_cz).abs() <= 2
 }
 
 // `spawnCategoryForPosition`: nothing in a block that conducts redstone, read of the chunk
@@ -4840,9 +5314,14 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
     var chunk_slime_checked = false
     var chunk_is_slime = false
     let uniform_surface_slime = if uniform_b >= 0 { flag_of(mobs.surface_slimes, uniform_b) } else { false }
+    var hp_pos = place.hint_player_pos(player_hint)
+    var hp_ysq = if hp_pos.0 { (hp_pos.2 - fy) * (hp_pos.2 - fy) } else { 0.0 }
     for _ in 0..3 {
         var px = x
         var pz = z
+        var data_picked = false
+        var data_biome_idx: usize = usize(u32.MAX)
+        var data_type_id: i32 = 0
         var data: Spawner? = none
         var data_placement = NO_RESTRICTIONS
         var data_is_bat = false
@@ -4854,17 +5333,27 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
         var group: SpawnGroup? = none
         var pack_biome = -1
         var pack_from_biome = false
-        let rf = if lcg_active {
+        var size = if lcg_active {
             if not lcg_dirty {
                 lcg_seed = r.raw_lcg_seed()!
                 lcg_dirty = true
             }
             lcg_seed = (lcg_seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
-            f32.nearest(lcg_seed >> 24) * (1.0f32 / 16777216.0f32) * 4.0f32
+            i32.wrap(((lcg_seed >> 24) + 4194303) >> 22)
         } else {
-            r.next_float() * 4.0f32
+            let rf = r.next_float() * 4.0f32
+            if rf == 0.0f32 { 0 } else if rf <= 1.0f32 { 1 } else if rf <= 2.0f32 { 2 } else if rf <= 3.0f32 { 3 } else { 4 }
         }
-        var size = if rf == 0.0f32 { 0 } else if rf <= 1.0f32 { 1 } else if rf <= 2.0f32 { 2 } else if rf <= 3.0f32 { 3 } else { 4 }
+        if size == 0 {
+            continue
+        }
+        if lcg_active and lcg_dirty and not clear_3x3_24 {
+            let pad = size * 5
+            if place.box_sure_24(x - pad, x + pad, fy, z - pad, z + pad) {
+                lcg_skip_pack_steps(mut lcg_seed, size)
+                continue
+            }
+        }
         var step = 0
         while step < size {
             if lcg_active {
@@ -4881,19 +5370,27 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
                 pz += sdz
             }
             step += 1
-            if data != none and (no_struct_any or level.has_no_structure_refs(px, pz)) {
+            if data_picked and (no_struct_any or level.has_no_structure_refs(px, pz)) {
                 if data_placement == IN_WATER {
-                    if flat_y_not_water and (px >> 4) == chunk_x and (pz >> 4) == chunk_z {
-                        level.ask_full_read(chunk_x, chunk_z)
-                        continue
+                    if flat_y_not_water {
+                        let scx = px >> 4
+                        let scz = pz >> 4
+                        if (scx == chunk_x and scz == chunk_z) or level.chunk_flat_surface(scx, scz) == some(y) {
+                            level.ask_full_read(scx, scz)
+                            continue
+                        }
                     }
                     if not n.is_water(level.spawn_state(px, y, pz)) {
                         continue
                     }
                 } else if data_placement == IN_LAVA {
-                    if flat_y_not_lava and (px >> 4) == chunk_x and (pz >> 4) == chunk_z {
-                        level.ask_full_read(chunk_x, chunk_z)
-                        continue
+                    if flat_y_not_lava {
+                        let scx = px >> 4
+                        let scz = pz >> 4
+                        if (scx == chunk_x and scz == chunk_z) or level.chunk_flat_surface(scx, scz) == some(y) {
+                            level.ask_full_read(scx, scz)
+                            continue
+                        }
                     }
                     if not n.is_lava(level.spawn_state(px, y, pz)) {
                         continue
@@ -4923,8 +5420,8 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
             if (cx != chunk_x or cz != chunk_z) and not spawns_in(place, level, cx, cz) {
                 continue
             }
-            let skip_24 = height_gap > 576.0 or clear_pack_step(step, clear_3x3_24, clear_5x5_24)
-            if data == none and uniform_cat_empty and (no_struct_any or level.has_no_structure_refs(px, pz)) {
+            let skip_24 = height_gap > 576.0 or clear_pack_chunk(cx, cz, chunk_x, chunk_z, clear_3x3_24, clear_5x5_24)
+            if not data_picked and uniform_cat_empty and (no_struct_any or level.has_no_structure_refs(px, pz)) {
                 if not skip_24 {
                     var far_from_24 = false
                     if safe.valid {
@@ -4954,7 +5451,7 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
                 let mdz = fz - safe.z
                 let move_sq = mdx * mdx + mdy * mdy + mdz * mdz
                 if move_sq < safe.r_sq {
-                    let dh = place.hint_player_dist_sq(player_hint, fx, fy, fz)
+                    let dh = if hp_pos.0 { (hp_pos.1 - fx) * (hp_pos.1 - fx) + (hp_pos.3 - fz) * (hp_pos.3 - fz) + hp_ysq } else { f64.INFINITY }
                     if dh <= cat_far_sq {
                         d = dh
                         got_d = true
@@ -4968,18 +5465,39 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
                 }
             }
             if not got_d {
-                let dh = place.hint_player_dist_sq(player_hint, fx, fy, fz)
+                let dh = if hp_pos.0 { (hp_pos.1 - fx) * (hp_pos.1 - fx) + (hp_pos.3 - fz) * (hp_pos.3 - fz) + hp_ysq } else { f64.INFINITY }
                 if not skip_24 and dh <= 576.0 {
                     continue
                 }
+                if not skip_24 and place.point_sure_24(px, fy, pz) {
+                    continue
+                }
                 if dh <= cat_far_sq and (skip_24 or place.player_index != none) {
-                    if not skip_24 and place.any_player_within_24(fx, fy, fz, mut player_hint) {
-                        continue
+                    if not skip_24 {
+                        let prev_h = player_hint
+                        if place.any_player_within_24(fx, fy, fz, mut player_hint) {
+                            if player_hint != prev_h {
+                                hp_pos = place.hint_player_pos(player_hint)
+                                hp_ysq = if hp_pos.0 { (hp_pos.2 - fy) * (hp_pos.2 - fy) } else { 0.0 }
+                            }
+                            continue
+                        }
                     }
                     d = dh
                     got_d = true
                 } else {
-                    let d_exact = place.nearest_player_dist(fx, fy, fz, mut player_hint) else continue
+                    let prev_h = player_hint
+                    let d_exact = place.nearest_player_dist(fx, fy, fz, mut player_hint) else {
+                        if player_hint != prev_h {
+                            hp_pos = place.hint_player_pos(player_hint)
+                            hp_ysq = if hp_pos.0 { (hp_pos.2 - fy) * (hp_pos.2 - fy) } else { 0.0 }
+                        }
+                        continue
+                    }
+                    if player_hint != prev_h {
+                        hp_pos = place.hint_player_pos(player_hint)
+                        hp_ysq = if hp_pos.0 { (hp_pos.2 - fy) * (hp_pos.2 - fy) } else { 0.0 }
+                    }
                     d = d_exact
                     got_d = true
                     if place.player_index != none {
@@ -4999,9 +5517,8 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
             var just_picked = false
             var picked_biome = -1
             var picked_below: u32? = none
-            if data == none {
-                var picked_res: (Spawner, i32, bool, u32?)? = none
-                var lcg_sampled_size: i32? = none
+            if not data_picked {
+                var picked_fast = false
                 if lcg_active and lcg_dirty and uniform_b >= 0 and (no_struct_any or level.has_no_structure_refs(px, pz)) {
                     level.ask_noise_biome(px >> 2, pz >> 2)
                     var skip_water = false
@@ -5014,12 +5531,48 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
                         if let list = mobs.by_biome[usize.wrap(uniform_b)].lists[cat_u] {
                             let tot = if cat_u < mobs.by_biome[usize.wrap(uniform_b)].totals.len() { mobs.by_biome[usize.wrap(uniform_b)].totals[cat_u] } else { -1 }
                             if let sp_i = pick_spawner_idx_lcg(list, tot, mut lcg_seed) {
-                                lcg_sampled_size = sample_int_lcg(list[sp_i].count, mut lcg_seed)
-                                picked_res = some((list[sp_i].copy(), uniform_b, true, none))
+                                if let sz = sample_int_lcg(list[sp_i].count, mut lcg_seed) {
+                                    size = sz
+                                } else {
+                                    r.set_raw_lcg_seed(lcg_seed)
+                                    lcg_dirty = false
+                                    size = try list[sp_i].count.sample(mut r)
+                                }
+                                data_biome_idx = sp_i
+                                data_type_id = list[sp_i].type_id
+                                let pt = n.types[usize.wrap(data_type_id)]
+                                data_placement = pt.placement ?? NO_RESTRICTIONS
+                                data_rule_tag = if let at = pt.rule {
+                                    match n.rules[usize.wrap(at)] {
+                                        Rule.Monster => 1,
+                                        Rule.SurfaceMonster => 2,
+                                        Rule.Slime => 3,
+                                        Rule.Bat => 4,
+                                        _ => 0,
+                                    }
+                                } else {
+                                    0
+                                }
+                                data_is_bat = data_rule_tag == 4
+                                data_far_flag = (pt.flags & FAR) != 0
+                                let p_far = despawn_distance(pt.category)
+                                data_far_sq = f64(p_far * p_far)
+                                data_type_ok = list[sp_i].category_of(pt) != MISC and (pt.flags & SUMMON) != 0 and pt.category == category
+                                data_picked = true
+                                picked_fast = true
+                                just_picked = true
+                                picked_biome = uniform_b
+                                picked_below = none
+                                pack_biome = uniform_b
+                                pack_from_biome = true
                             }
                         }
                     }
+                    if not picked_fast {
+                        break
+                    }
                 } else {
+                    var picked_res: (Spawner, i32, bool, u32?)? = none
                     if lcg_dirty {
                         r.set_raw_lcg_seed(lcg_seed)
                         lcg_dirty = false
@@ -5039,35 +5592,36 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
                     } else {
                         picked_res = try random_mob_with_biome(n, mobs, mut level, category, px, y, pz, mut r)
                     }
-                }
-                let (picked, b, from_biome, b_below) = picked_res else break
-                if let sz = lcg_sampled_size {
-                    size = sz
-                } else {
-                    if lcg_dirty {
-                        r.set_raw_lcg_seed(lcg_seed)
-                        lcg_dirty = false
-                    }
+                    let (picked, b, from_biome, b_below) = picked_res else break
                     size = try picked.count.sample(mut r)
-                }
-                let pt = n.types[usize.wrap(picked.type_id)]
-                data_placement = pt.placement ?? NO_RESTRICTIONS
-                data_rule_tag = if let at = pt.rule {
-                    match n.rules[usize.wrap(at)] {
-                        Rule.Monster => 1,
-                        Rule.SurfaceMonster => 2,
-                        Rule.Slime => 3,
-                        Rule.Bat => 4,
-                        _ => 0,
+                    data_type_id = picked.type_id
+                    let pt = n.types[usize.wrap(data_type_id)]
+                    data_placement = pt.placement ?? NO_RESTRICTIONS
+                    data_rule_tag = if let at = pt.rule {
+                        match n.rules[usize.wrap(at)] {
+                            Rule.Monster => 1,
+                            Rule.SurfaceMonster => 2,
+                            Rule.Slime => 3,
+                            Rule.Bat => 4,
+                            _ => 0,
+                        }
+                    } else {
+                        0
                     }
-                } else {
-                    0
+                    data_is_bat = data_rule_tag == 4
+                    data_far_flag = (pt.flags & FAR) != 0
+                    let p_far = despawn_distance(pt.category)
+                    data_far_sq = f64(p_far * p_far)
+                    data_type_ok = picked.category_of(pt) != MISC and (pt.flags & SUMMON) != 0 and pt.category == category
+                    data = some(picked)
+                    data_picked = true
+                    just_picked = true
+                    picked_biome = b
+                    picked_below = b_below
+                    pack_biome = b
+                    pack_from_biome = from_biome
                 }
-                data_is_bat = data_rule_tag == 4
-                data_far_flag = (pt.flags & FAR) != 0
-                let p_far = despawn_distance(pt.category)
-                data_far_sq = f64(p_far * p_far)
-                data_type_ok = picked.category_of(pt) != MISC and (pt.flags & SUMMON) != 0 and pt.category == category
+                let pt = n.types[usize.wrap(data_type_id)]
                 // A pack never changes y. Every step fails the type's distance
                 // check here. Keep the movement draws, including any retries.
                 // Stay beyond the widest (128 block) range, including the
@@ -5080,10 +5634,7 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
                         }
                     }
                     if lcg_dirty {
-                        while step < size {
-                            _ = lcg_next_pack_step(mut lcg_seed)
-                            step += 1
-                        }
+                        lcg_skip_pack_steps(mut lcg_seed, size - step)
                         break
                     }
                 }
@@ -5101,18 +5652,16 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
                     }
                     data_flat_ok = flat_ok and n.valid_spawn_at_state(level, flat_below, x, y - 1, z, pt)
                 }
-                data = some(picked)
-                just_picked = true
-                picked_biome = b
-                picked_below = b_below
-                pack_biome = b
-                pack_from_biome = from_biome
             }
-            let spawner = data else continue
-            if just_picked and flat_at_fs and data_type_ok and (data_far_flag or d <= data_far_sq) and cx == chunk_x and cz == chunk_z and place.within(f64(px), f64(pz)) {
+            if not data_picked {
+                continue
+            }
+            if just_picked and flat_at_fs and data_type_ok and (data_far_flag or d <= data_far_sq) and place.within(f64(px), f64(pz)) {
                 if (data_placement == IN_WATER and flat_y_not_water) or (data_placement == IN_LAVA and flat_y_not_lava) {
-                    level.ask_full_read(cx, cz)
-                    continue
+                    if (cx == chunk_x and cz == chunk_z) or level.chunk_flat_surface(cx, cz) == some(y) {
+                        level.ask_full_read(cx, cz)
+                        continue
+                    }
                 }
             }
             var skip_valid_check = false
@@ -5186,7 +5735,7 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
                     }
                     r.set_raw_lcg_seed(lcg_seed)
                     lcg_dirty = false
-                    let t_sl = n.types[usize.wrap(spawner.type_id)]
+                    let t_sl = n.types[usize.wrap(data_type_id)]
                     let half = f64(t_sl.half_width)
                     let b_sl = Aabb { min_x: fx - half, min_y: fy, min_z: fz - half, max_x: fx + half, max_y: fy + f64(t_sl.height), max_z: fz + half }
                     if not (n.collisions.no_collision_without_fluids(n.facts, level, b_sl, n.liquid) and maker.no_entity_collision(b_sl)) {
@@ -5195,6 +5744,12 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
                     skip_valid_check = true
                 }
             }
+            if data == none {
+                if let list = mobs.by_biome[usize.wrap(uniform_b)].lists[usize.wrap(category)] {
+                    data = some(list[data_biome_idx].copy())
+                }
+            }
+            let spawner = data else continue
             if not skip_valid_check {
                 if lcg_dirty {
                     r.set_raw_lcg_seed(lcg_seed)
@@ -5548,6 +6103,9 @@ fn flat_bat_packs<L: SpawnLevel>(place: SpawnPlace, level: L, flags: List<u8>, x
     let fy = f64(y)
     let home_cx = x >> 4
     let home_cz = z >> 4
+    var hp_pos = place.hint_player_pos(hint)
+    var hp_ysq = if hp_pos.0 { (hp_pos.2 - fy) * (hp_pos.2 - fy) } else { 0.0 }
+    let pack_always_near = hp_pos.0 and ((hp_pos.1 - (f64(x) + 0.5)) * (hp_pos.1 - (f64(x) + 0.5)) + (hp_pos.3 - (f64(z) + 0.5)) * (hp_pos.3 - (f64(z) + 0.5)) + hp_ysq) <= 5000.0
     var reads: [(i32, i32, bool, bool); 24] = [(0, 0, false, false); 24]
     var used = 0usize
     for _ in 0..3 {
@@ -5556,6 +6114,16 @@ fn flat_bat_packs<L: SpawnLevel>(place: SpawnPlace, level: L, flags: List<u8>, x
         var picked = false
         seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
         var size = i32.wrap(((seed >> 24) + 4194303) >> 22)
+        if size == 0 {
+            continue
+        }
+        if not clear_3x3 {
+            let pad = size * 5
+            if place.box_sure_24(x - pad, x + pad, fy, z - pad, z + pad) {
+                lcg_skip_pack_steps(mut seed, size)
+                continue
+            }
+        }
         var step = 0
         while step < size {
             let (dx, dz) = lcg_next_pack_step(mut seed)
@@ -5573,46 +6141,72 @@ fn flat_bat_packs<L: SpawnLevel>(place: SpawnPlace, level: L, flags: List<u8>, x
             let cz = pz >> 4
             let home = cx == home_cx and cz == home_cz
             if not home and not spawns_in(place, level, cx, cz) { continue }
-            let skip_24 = clear_pack_step(step, clear_3x3, clear_5x5)
+            let skip_24 = clear_pack_chunk(cx, cz, home_cx, home_cz, clear_3x3, clear_5x5)
             var near = false
-            var got_near = false
-            if local_safe.valid {
-                let mdx = fx - local_safe.x
-                let mdy = fy - local_safe.y
-                let mdz = fz - local_safe.z
-                let move_sq = mdx * mdx + mdy * mdy + mdz * mdz
-                if move_sq < local_safe.r_sq {
-                    if place.hint_player_dist_sq(hint, fx, fy, fz) <= 16384.0 {
-                        near = true
-                        got_near = true
-                    } else if local_safe.d_root > 128.0 + 1.0e-6 {
-                        let r_far = local_safe.d_root - 128.0 - 1.0e-6
-                        if move_sq < r_far * r_far {
-                            near = false
+            if skip_24 and pack_always_near {
+                near = true
+            } else {
+                var got_near = false
+                if local_safe.valid {
+                    let mdx = fx - local_safe.x
+                    let mdy = fy - local_safe.y
+                    let mdz = fz - local_safe.z
+                    let move_sq = mdx * mdx + mdy * mdy + mdz * mdz
+                    if move_sq < local_safe.r_sq {
+                        let dh = if hp_pos.0 { (hp_pos.1 - fx) * (hp_pos.1 - fx) + (hp_pos.3 - fz) * (hp_pos.3 - fz) + hp_ysq } else { f64.INFINITY }
+                        if dh <= 16384.0 {
+                            near = true
                             got_near = true
+                        } else if local_safe.d_root > 128.0 + 1.0e-6 {
+                            let r_far = local_safe.d_root - 128.0 - 1.0e-6
+                            if move_sq < r_far * r_far {
+                                near = false
+                                got_near = true
+                            }
                         }
                     }
                 }
-            }
-            if not got_near {
-                let dh = place.hint_player_dist_sq(hint, fx, fy, fz)
-                if not skip_24 and dh <= 576.0 { continue }
-                if dh <= 16384.0 and (skip_24 or place.player_index != none) {
-                    if not skip_24 and place.any_player_within_24(fx, fy, fz, mut hint) { continue }
-                    near = true
-                } else {
-                    let d = place.nearest_player_dist(fx, fy, fz, mut hint) else continue
-                    near = d <= 16384.0
-                    if place.player_index != none {
-                        let d_root = d.sqrt()
-                        let r_safe = d_root - 24.0 - 1.0e-6
-                        if r_safe > 0.0 {
-                            local_safe.valid = true
-                            local_safe.x = fx
-                            local_safe.y = fy
-                            local_safe.z = fz
-                            local_safe.d_root = d_root
-                            local_safe.r_sq = r_safe * r_safe
+                if not got_near {
+                    let dh = if hp_pos.0 { (hp_pos.1 - fx) * (hp_pos.1 - fx) + (hp_pos.3 - fz) * (hp_pos.3 - fz) + hp_ysq } else { f64.INFINITY }
+                    if not skip_24 and dh <= 576.0 { continue }
+                    if not skip_24 and place.point_sure_24(px, fy, pz) { continue }
+                    if dh <= 16384.0 and (skip_24 or place.player_index != none) {
+                        if not skip_24 {
+                            let prev_h = hint
+                            if place.any_player_within_24(fx, fy, fz, mut hint) {
+                                if hint != prev_h {
+                                    hp_pos = place.hint_player_pos(hint)
+                                    hp_ysq = if hp_pos.0 { (hp_pos.2 - fy) * (hp_pos.2 - fy) } else { 0.0 }
+                                }
+                                continue
+                            }
+                        }
+                        near = true
+                    } else {
+                        let prev_h = hint
+                        let d = place.nearest_player_dist(fx, fy, fz, mut hint) else {
+                            if hint != prev_h {
+                                hp_pos = place.hint_player_pos(hint)
+                                hp_ysq = if hp_pos.0 { (hp_pos.2 - fy) * (hp_pos.2 - fy) } else { 0.0 }
+                            }
+                            continue
+                        }
+                        if hint != prev_h {
+                            hp_pos = place.hint_player_pos(hint)
+                            hp_ysq = if hp_pos.0 { (hp_pos.2 - fy) * (hp_pos.2 - fy) } else { 0.0 }
+                        }
+                        near = d <= 16384.0
+                        if place.player_index != none {
+                            let d_root = d.sqrt()
+                            let r_safe = d_root - 24.0 - 1.0e-6
+                            if r_safe > 0.0 {
+                                local_safe.valid = true
+                                local_safe.x = fx
+                                local_safe.y = fy
+                                local_safe.z = fz
+                                local_safe.d_root = d_root
+                                local_safe.r_sq = r_safe * r_safe
+                            }
                         }
                     }
                 }
@@ -5686,6 +6280,29 @@ fn lcg_next_int(seed: mut i64, bound: i32) -> i32 {
     }
 }
 
+fn lcg_skip_pack_steps(seed: mut i64, steps: i32) {
+    var draws = steps * 4
+    while draws > 0 {
+        loop {
+            seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+            if u32.wrap(seed >> 17) < 2147483646u32 {
+                break
+            }
+        }
+        draws -= 1
+    }
+}
+
+fn lcg_skip_3_packs(seed: mut i64) {
+    for _ in 0..3 {
+        seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+        let size = i32.wrap(((seed >> 24) + 4194303) >> 22)
+        if size > 0 {
+            lcg_skip_pack_steps(mut seed, size)
+        }
+    }
+}
+
 fn lcg_next_pack_step(seed: mut i64) -> (i32, i32) {
     var a = 0
     loop {
@@ -5720,11 +6337,16 @@ impl SpawnChunk {
         var flat_surf: i32? = none
         var flat_span = 0
         var all_below_conduct = false
+        var chunk_sure_checked = false
+        var chunk_sure_24 = false
+        var chunk_meta_ready = false
         var uniform_b = -1
         var empty_cat_mask: u32 = 0u32
+        var bat_checked = false
         var uniform_bat_count = 0
         var uniform_bat_weight = 0
         var uniform_bat_draw_one = false
+        var has_respawn = false
         var resp_x = 0.0
         var resp_ry_sq = 0.0
         var resp_z = 0.0
@@ -5732,12 +6354,18 @@ impl SpawnChunk {
         var clear_3x3_24 = false
         var clear_5x5_24 = false
         var no_struct_any = false
+        var flat_info_checked = false
         var flat_ok = false
         var flat_below = 0u32
         var flat_sky = 0
         var flat_blk = 0
         var flat_raw_light = 0
         var flat_light_test_u8 = false
+        var flat_y_not_water = false
+        var flat_y_not_lava = false
+        var safe = SafeSphere {}
+        let base_x = self.x * 16
+        let base_z = self.z * 16
         loop {
             if let pack = mut self.pack {
                 if let ask = try pack.advance(n, mobs, place, mut level, mut maker, mut state, mut r) {
@@ -5786,90 +6414,6 @@ impl SpawnChunk {
                         } else {
                             all_below_conduct = false
                         }
-                        uniform_b = level.chunk_uniform_biome(self.x, self.z)
-                        if uniform_b >= 0 and usize.wrap(uniform_b) < mobs.by_biome.len() {
-                            let bu = usize.wrap(uniform_b)
-                            let red_w = flag_of(mobs.reduced_water, uniform_b)
-                            if mobs.by_biome[bu].empty_mask_valid {
-                                empty_cat_mask = mobs.by_biome[bu].empty_mask
-                                if red_w {
-                                    empty_cat_mask = empty_cat_mask & ~(1u32 << u32.wrap(WATER_AMBIENT))
-                                }
-                            } else {
-                                let n_lists = mobs.by_biome[bu].lists.len()
-                                for ci in 0usize..n_lists {
-                                    if ci < 32usize and not (i32.wrap(ci) == WATER_AMBIENT and red_w) {
-                                        let is_empty = match mobs.by_biome[bu].lists[ci] {
-                                            some(ls) => ls.is_empty(),
-                                            none => true,
-                                        }
-                                        if is_empty {
-                                            empty_cat_mask = empty_cat_mask | (1u32 << u32.wrap(ci))
-                                        }
-                                    }
-                                }
-                            }
-                            if usize.wrap(AMBIENT) < mobs.by_biome[bu].lists.len() {
-                                if let amb_ls = mobs.by_biome[bu].lists[usize.wrap(AMBIENT)] {
-                                    if amb_ls.len() == 1usize {
-                                        let pt0 = n.types[usize.wrap(amb_ls[0].type_id)]
-                                        let is_bat_rule = if let at0 = pt0.rule {
-                                            match n.rules[usize.wrap(at0)] {
-                                                Rule.Bat => true,
-                                                _ => false,
-                                            }
-                                        } else {
-                                            false
-                                        }
-                                        let bat_pl = pt0.placement ?? NO_RESTRICTIONS
-                                        if is_bat_rule and bat_pl == ON_GROUND and (pt0.flags & (SUMMON | FAR)) == SUMMON and pt0.category == AMBIENT and amb_ls[0].weight > 0 {
-                                            uniform_bat_weight = amb_ls[0].weight
-                                            match amb_ls[0].count {
-                                                IntProvider.Constant(v) => {
-                                                    uniform_bat_count = v
-                                                    uniform_bat_draw_one = false
-                                                },
-                                                IntProvider.Uniform { min, max } => {
-                                                    if min == max {
-                                                        uniform_bat_count = min
-                                                        uniform_bat_draw_one = true
-                                                    }
-                                                },
-                                                _ => {},
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        let fy_fs = f64(fs)
-                        var has_respawn = false
-                        if let (sx, sy, sz) = place.respawn {
-                            has_respawn = true
-                            resp_x = f64(sx) + 0.5
-                            let rdy = f64(sy) + 0.5 - fy_fs
-                            resp_ry_sq = rdy * rdy
-                            resp_z = f64(sz) + 0.5
-                        }
-                        let mid_x = f64(self.x * 16) + 8.0
-                        let mid_z = f64(self.z * 16) + 8.0
-                        check_respawn = has_respawn and (resp_x - mid_x).abs() <= 53.0 and (resp_z - mid_z).abs() <= 53.0
-                        clear_3x3_24 = if let idx = place.player_index { idx.chunk_box_clear_24(self.x, self.z, 1) } else { false }
-                        clear_5x5_24 = if clear_3x3_24 { if let idx = place.player_index { idx.chunk_box_clear_24(self.x, self.z, 2) } else { false } } else { false }
-                        no_struct_any = level.has_no_structure_overrides_anywhere()
-                        if uniform_b >= 0 and no_struct_any {
-                            let (info_ok, below, sky, blk) = level.chunk_flat_spawn_info(self.x, self.z, fs)
-                            flat_ok = info_ok
-                            flat_below = below
-                            flat_sky = sky
-                            flat_blk = blk
-                            let eff_sky = sky - (if place.thundering { 10 } else { place.sky_darken })
-                            flat_raw_light = if blk > eff_sky { blk } else { eff_sky }
-                            flat_light_test_u8 = match place.light_test {
-                                IntProvider.Uniform { min: 0, max: 7 } => true,
-                                _ => false,
-                            }
-                        }
                     }
                 }
             }
@@ -5901,9 +6445,63 @@ impl SpawnChunk {
                                 }
                             }
                         }
-                        let x = self.x * 16 + rx
-                        let z = self.z * 16 + rz
                         let fy_fs = f64(fs)
+                        if y == fs {
+                            if not chunk_sure_checked {
+                                chunk_sure_checked = true
+                                chunk_sure_24 = place.box_sure_24(base_x - 20, base_x + 35, fy_fs, base_z - 20, base_z + 35)
+                            }
+                            if chunk_sure_24 {
+                                lcg_skip_3_packs(mut seed)
+                                r.set_raw_lcg_seed(seed)
+                                continue
+                            }
+                        }
+                        if not chunk_meta_ready {
+                            chunk_meta_ready = true
+                            uniform_b = level.chunk_uniform_biome(self.x, self.z)
+                            no_struct_any = level.has_no_structure_overrides_anywhere()
+                            if uniform_b >= 0 and usize.wrap(uniform_b) < mobs.by_biome.len() {
+                                let bu = usize.wrap(uniform_b)
+                                let red_w = flag_of(mobs.reduced_water, uniform_b)
+                                if mobs.by_biome[bu].empty_mask_valid {
+                                    empty_cat_mask = mobs.by_biome[bu].empty_mask
+                                    if red_w {
+                                        empty_cat_mask = empty_cat_mask & ~(1u32 << u32.wrap(WATER_AMBIENT))
+                                    }
+                                } else {
+                                    let n_lists = mobs.by_biome[bu].lists.len()
+                                    for ci in 0usize..n_lists {
+                                        if ci < 32usize and not (i32.wrap(ci) == WATER_AMBIENT and red_w) {
+                                            let is_empty = match mobs.by_biome[bu].lists[ci] {
+                                                some(ls) => ls.is_empty(),
+                                                none => true,
+                                            }
+                                            if is_empty {
+                                                empty_cat_mask = empty_cat_mask | (1u32 << u32.wrap(ci))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let (sx, sy, sz) = place.respawn {
+                                has_respawn = true
+                                resp_x = f64(sx) + 0.5
+                                let rdy = f64(sy) + 0.5 - fy_fs
+                                resp_ry_sq = rdy * rdy
+                                resp_z = f64(sz) + 0.5
+                                let mid_x = f64(base_x) + 8.0
+                                let mid_z = f64(base_z) + 8.0
+                                check_respawn = (resp_x - mid_x).abs() <= 53.0 and (resp_z - mid_z).abs() <= 53.0
+                            }
+                            clear_3x3_24 = if let idx = place.player_index { idx.chunk_box_clear_24(self.x, self.z, 1) } else { false }
+                            clear_5x5_24 = if clear_3x3_24 { if let idx = place.player_index { idx.chunk_box_clear_24(self.x, self.z, 2) } else { false } } else { false }
+                            let flat_y_st = level.chunk_flat_layer_state(fs)
+                            flat_y_not_water = not n.is_water(flat_y_st)
+                            flat_y_not_lava = not n.is_lava(flat_y_st)
+                        }
+                        let x = base_x + rx
+                        let z = base_z + rz
                         if y == fs and (empty_cat_mask & (1u32 << u32.wrap(c))) != 0u32 and no_struct_any {
                             var handoff: SpawnPack? = none
                             var pending_ask: SpawnRead? = none
@@ -5912,8 +6510,19 @@ impl SpawnChunk {
                                 var px = x
                                 var pz = z
                                 seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
-                                let rf = f32.nearest(seed >> 24) * (1.0f32 / 16777216.0f32) * 4.0f32
-                                let size = if rf == 0.0f32 { 0 } else if rf <= 1.0f32 { 1 } else if rf <= 2.0f32 { 2 } else if rf <= 3.0f32 { 3 } else { 4 }
+                                let size = i32.wrap(((seed >> 24) + 4194303) >> 22)
+                                if size == 0 {
+                                    pack_i += 1
+                                    continue
+                                }
+                                if not clear_3x3_24 {
+                                    let pad = size * 5
+                                    if place.box_sure_24(x - pad, x + pad, fy_fs, z - pad, z + pad) {
+                                        lcg_skip_pack_steps(mut seed, size)
+                                        pack_i += 1
+                                        continue
+                                    }
+                                }
                                 var step = 0
                                 while step < size {
                                     let (sdx, sdz) = lcg_next_pack_step(mut seed)
@@ -5934,9 +6543,20 @@ impl SpawnChunk {
                                     if (cx != self.x or cz != self.z) and not spawns_in(place, level, cx, cz) {
                                         continue
                                     }
-                                    let skip_24 = clear_pack_step(step, clear_3x3_24, clear_5x5_24)
-                                    if not skip_24 and place.any_player_within_24(fx, fy_fs, fz, mut self.hint) {
-                                        continue
+                                    let skip_24 = clear_pack_chunk(cx, cz, self.x, self.z, clear_3x3_24, clear_5x5_24)
+                                    if not skip_24 {
+                                        var far_from_24 = false
+                                        if safe.valid {
+                                            let mdx = fx - safe.x
+                                            let mdy = fy_fs - safe.y
+                                            let mdz = fz - safe.z
+                                            if mdx * mdx + mdy * mdy + mdz * mdz < safe.r_sq {
+                                                far_from_24 = true
+                                            }
+                                        }
+                                        if not far_from_24 and place.any_player_within_24(fx, fy_fs, fz, mut self.hint) {
+                                            continue
+                                        }
                                     }
                                     if level.spawn_biome_pending(px, y, pz) {
                                         let d_exact = place.nearest_player_dist(fx, fy_fs, fz, mut self.hint) else continue
@@ -5959,182 +6579,314 @@ impl SpawnChunk {
                             }
                             continue
                         }
-                        if y == fs and c == AMBIENT and uniform_bat_count > 0 and uniform_bat_count <= 8 and no_struct_any {
-                            var tmp_safe = SafeSphere {}
-                            if not flat_bat_packs(place, level, n.fast_flags, x, y, z, uniform_bat_count, uniform_bat_weight, uniform_bat_draw_one, clear_3x3_24, clear_5x5_24, place.respawn != none, check_respawn, resp_x, resp_ry_sq, resp_z, true, mut seed, mut self.hint, mut tmp_safe) {
-                                self.pack = some(SpawnPack { chunk_x: self.x, chunk_z: self.z, category: c, x: x, y: y, z: z, player_hint: self.hint, flat_bats: true })
+                        if y == fs and c == AMBIENT and no_struct_any and uniform_b >= 0 and usize.wrap(uniform_b) < mobs.by_biome.len() {
+                            if not bat_checked {
+                                bat_checked = true
+                                let bu = usize.wrap(uniform_b)
+                                if usize.wrap(AMBIENT) < mobs.by_biome[bu].lists.len() {
+                                    if let amb_ls = mobs.by_biome[bu].lists[usize.wrap(AMBIENT)] {
+                                        if amb_ls.len() == 1usize {
+                                            let pt0 = n.types[usize.wrap(amb_ls[0].type_id)]
+                                            let is_bat_rule = if let at0 = pt0.rule {
+                                                match n.rules[usize.wrap(at0)] {
+                                                    Rule.Bat => true,
+                                                    _ => false,
+                                                }
+                                            } else {
+                                                false
+                                            }
+                                            let bat_pl = pt0.placement ?? NO_RESTRICTIONS
+                                            if is_bat_rule and bat_pl == ON_GROUND and (pt0.flags & (SUMMON | FAR)) == SUMMON and pt0.category == AMBIENT and amb_ls[0].weight > 0 {
+                                                uniform_bat_weight = amb_ls[0].weight
+                                                match amb_ls[0].count {
+                                                    IntProvider.Constant(v) => {
+                                                        uniform_bat_count = v
+                                                        uniform_bat_draw_one = false
+                                                    },
+                                                    IntProvider.Uniform { min, max } => {
+                                                        if min == max {
+                                                            uniform_bat_count = min
+                                                            uniform_bat_draw_one = true
+                                                        }
+                                                    },
+                                                    _ => {},
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                            r.set_raw_lcg_seed(seed)
-                            continue
+                            if uniform_bat_count > 0 and uniform_bat_count <= 8 {
+                                if not flat_bat_packs(place, level, n.fast_flags, x, y, z, uniform_bat_count, uniform_bat_weight, uniform_bat_draw_one, clear_3x3_24, clear_5x5_24, has_respawn, check_respawn, resp_x, resp_ry_sq, resp_z, true, mut seed, mut self.hint, mut safe) {
+                                    self.pack = some(SpawnPack { chunk_x: self.x, chunk_z: self.z, category: c, x: x, y: y, z: z, player_hint: self.hint, flat_bats: true })
+                                }
+                                r.set_raw_lcg_seed(seed)
+                                continue
+                            }
                         }
-                        if y == fs and uniform_b >= 0 and usize.wrap(uniform_b) < mobs.by_biome.len() and no_struct_any and flat_ok and flat_light_test_u8 and not place.peaceful {
-                            let cat_far = despawn_distance(c)
-                            let cat_far_sq = f64(cat_far * cat_far)
-                            var handoff: SpawnPack? = none
-                            var pending_ask: SpawnRead? = none
-                            var pack_i = 0
-                            while pack_i < 3 {
-                                var px = x
-                                var pz = z
-                                var data: Spawner? = none
-                                var data_rule_tag = 0
-                                var data_flat_ok = false
-                                var data_far_flag = false
-                                var data_far_sq = cat_far_sq
-                                seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
-                                let rf = f32.nearest(seed >> 24) * (1.0f32 / 16777216.0f32) * 4.0f32
-                                var size = if rf == 0.0f32 { 0 } else if rf <= 1.0f32 { 1 } else if rf <= 2.0f32 { 2 } else if rf <= 3.0f32 { 3 } else { 4 }
-                                var step = 0
-                                while step < size {
-                                    let (sdx, sdz) = lcg_next_pack_step(mut seed)
-                                    px += sdx
-                                    pz += sdz
-                                    step += 1
-                                    let fx = f64(px) + 0.5
-                                    let fz = f64(pz) + 0.5
-                                    if check_respawn or (step > 4 and place.respawn != none) {
-                                        let rdx = resp_x - fx
-                                        let rdz = resp_z - fz
-                                        if rdx * rdx + resp_ry_sq + rdz * rdz < 576.0 {
+                        if y == fs and uniform_b >= 0 and usize.wrap(uniform_b) < mobs.by_biome.len() and no_struct_any and not place.peaceful {
+                            if not flat_info_checked {
+                                flat_info_checked = true
+                                let (info_ok, below, sky, blk) = level.chunk_flat_spawn_info(self.x, self.z, fs)
+                                flat_ok = info_ok
+                                flat_below = below
+                                flat_sky = sky
+                                flat_blk = blk
+                                let eff_sky = sky - (if place.thundering { 10 } else { place.sky_darken })
+                                flat_raw_light = if blk > eff_sky { blk } else { eff_sky }
+                                flat_light_test_u8 = match place.light_test {
+                                    IntProvider.Uniform { min: 0, max: 7 } => true,
+                                    _ => false,
+                                }
+                            }
+                            if flat_ok and flat_light_test_u8 {
+                                let cat_far = despawn_distance(c)
+                                let cat_far_sq = f64(cat_far * cat_far)
+                                let cat_u = usize.wrap(c)
+                                let red_w = c == WATER_AMBIENT and flag_of(mobs.reduced_water, uniform_b)
+                                var handoff: SpawnPack? = none
+                                var pending_ask: SpawnRead? = none
+                                var pack_i = 0
+                                while pack_i < 3 {
+                                    var px = x
+                                    var pz = z
+                                    var data_picked = false
+                                    var data_biome_idx: usize = usize(u32.MAX)
+                                    var data_placement = NO_RESTRICTIONS
+                                    var data_rule_tag = 0
+                                    var data_flat_ok = false
+                                    var data_far_flag = false
+                                    var data_far_sq = cat_far_sq
+                                    var data_type_ok = false
+                                    seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                                    var size = i32.wrap(((seed >> 24) + 4194303) >> 22)
+                                    if size == 0 {
+                                        pack_i += 1
+                                        continue
+                                    }
+                                    if not clear_3x3_24 {
+                                        let pad = size * 5
+                                        if place.box_sure_24(x - pad, x + pad, fy_fs, z - pad, z + pad) {
+                                            lcg_skip_pack_steps(mut seed, size)
+                                            pack_i += 1
                                             continue
                                         }
                                     }
-                                    let cx = px >> 4
-                                    let cz = pz >> 4
-                                    if (cx != self.x or cz != self.z) and not spawns_in(place, level, cx, cz) {
-                                        continue
-                                    }
-                                    let skip_24 = clear_pack_step(step, clear_3x3_24, clear_5x5_24)
-                                    var d = 0.0
-                                    var got_exact_d = false
-                                    let dh = place.hint_player_dist_sq(self.hint, fx, fy_fs, fz)
-                                    if not skip_24 and dh <= 576.0 {
-                                        continue
-                                    }
-                                    if dh <= cat_far_sq and (skip_24 or place.player_index != none) {
-                                        if not skip_24 and place.any_player_within_24(fx, fy_fs, fz, mut self.hint) {
+                                    var step = 0
+                                    while step < size {
+                                        let (sdx, sdz) = lcg_next_pack_step(mut seed)
+                                        px += sdx
+                                        pz += sdz
+                                        step += 1
+                                        let fx = f64(px) + 0.5
+                                        let fz = f64(pz) + 0.5
+                                        if has_respawn and (check_respawn or step > 4) {
+                                            let rdx = resp_x - fx
+                                            let rdz = resp_z - fz
+                                            if rdx * rdx + resp_ry_sq + rdz * rdz < 576.0 {
+                                                continue
+                                            }
+                                        }
+                                        let cx = px >> 4
+                                        let cz = pz >> 4
+                                        if (cx != self.x or cz != self.z) and not spawns_in(place, level, cx, cz) {
                                             continue
                                         }
-                                        d = dh
-                                    } else {
-                                        let d_exact = place.nearest_player_dist(fx, fy_fs, fz, mut self.hint) else continue
-                                        d = d_exact
-                                        got_exact_d = true
-                                    }
-                                    if (data == none or not got_exact_d or type_can_spawn(data!, n, d)) and level.spawn_biome_pending(px, y, pz) {
+                                        let skip_24 = clear_pack_chunk(cx, cz, self.x, self.z, clear_3x3_24, clear_5x5_24)
+                                        var d = 0.0
+                                        var got_d = false
+                                        var got_exact_d = false
+                                        if safe.valid {
+                                            let mdx = fx - safe.x
+                                            let mdy = fy_fs - safe.y
+                                            let mdz = fz - safe.z
+                                            let move_sq = mdx * mdx + mdy * mdy + mdz * mdz
+                                            if move_sq < safe.r_sq {
+                                                let dh = place.hint_player_dist_sq(self.hint, fx, fy_fs, fz)
+                                                if dh <= cat_far_sq {
+                                                    d = dh
+                                                    got_d = true
+                                                } else if safe.d_root > 128.0 + 1.0e-6 {
+                                                    let r_far = safe.d_root - 128.0 - 1.0e-6
+                                                    if move_sq < r_far * r_far {
+                                                        d = 16384.0 + 1.0
+                                                        got_d = true
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if not got_d {
+                                            let dh = place.hint_player_dist_sq(self.hint, fx, fy_fs, fz)
+                                            if not skip_24 and dh <= 576.0 {
+                                                continue
+                                            }
+                                            if not skip_24 and place.point_sure_24(px, fy_fs, pz) {
+                                                continue
+                                            }
+                                            if dh <= cat_far_sq and (skip_24 or place.player_index != none) {
+                                                if not skip_24 and place.any_player_within_24(fx, fy_fs, fz, mut self.hint) {
+                                                    continue
+                                                }
+                                                d = dh
+                                            } else {
+                                                let d_exact = place.nearest_player_dist(fx, fy_fs, fz, mut self.hint) else continue
+                                                d = d_exact
+                                                got_exact_d = true
+                                                if place.player_index != none {
+                                                    let d_root = d_exact.sqrt()
+                                                    let r_safe = d_root - 24.0 - 1.0e-6
+                                                    if r_safe > 0.0 {
+                                                        safe.valid = true
+                                                        safe.x = fx
+                                                        safe.y = fy_fs
+                                                        safe.z = fz
+                                                        safe.d_root = d_root
+                                                        safe.r_sq = r_safe * r_safe
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        let maybe_can_spawn = if not data_picked { true } else { data_type_ok and (data_far_flag or d <= data_far_sq or not got_exact_d) }
+                                        if maybe_can_spawn and level.spawn_biome_pending(px, y, pz) {
+                                            if not got_exact_d {
+                                                let d_exact = place.nearest_player_dist(fx, fy_fs, fz, mut self.hint) else continue
+                                                d = d_exact
+                                                got_exact_d = true
+                                            }
+                                            var cur_data: Spawner? = none
+                                            if data_picked {
+                                                if let list = mobs.by_biome[usize.wrap(uniform_b)].lists[cat_u] {
+                                                    cur_data = some(list[data_biome_idx].copy())
+                                                }
+                                            }
+                                            if cur_data == none or type_can_spawn(cur_data!, n, d) {
+                                                handoff = some(SpawnPack { chunk_x: self.x, chunk_z: self.z, category: c, x: x, y: y, z: z, player_hint: self.hint, px: px, pz: pz, distance: d, pack: pack_i, step: step, size: size, data: cur_data, stage: some(PackStage.Candidate) })
+                                                pending_ask = some(SpawnRead.Biome(px, y, pz))
+                                                break
+                                            }
+                                        }
+                                        var just_picked = false
+                                        if not data_picked {
+                                            level.ask_noise_biome(px >> 2, pz >> 2)
+                                            if red_w {
+                                                seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                                                if f32.nearest(seed >> 24) * (1.0f32 / 16777216.0f32) < 0.98f32 {
+                                                    break
+                                                }
+                                            }
+                                            var picked_ok = false
+                                            if let list = mobs.by_biome[usize.wrap(uniform_b)].lists[cat_u] {
+                                                let tot = if cat_u < mobs.by_biome[usize.wrap(uniform_b)].totals.len() { mobs.by_biome[usize.wrap(uniform_b)].totals[cat_u] } else { -1 }
+                                                if let sp_i = pick_spawner_idx_lcg(list, tot, mut seed) {
+                                                    if let sz = sample_int_lcg(list[sp_i].count, mut seed) {
+                                                        size = sz
+                                                    } else {
+                                                        r.set_raw_lcg_seed(seed)
+                                                        size = try list[sp_i].count.sample(mut r)
+                                                        seed = r.raw_lcg_seed()!
+                                                    }
+                                                    data_biome_idx = sp_i
+                                                    let pt = n.types[usize.wrap(list[sp_i].type_id)]
+                                                    data_placement = pt.placement ?? NO_RESTRICTIONS
+                                                    data_rule_tag = if let at = pt.rule {
+                                                        match n.rules[usize.wrap(at)] {
+                                                            Rule.Monster => 1,
+                                                            Rule.SurfaceMonster => 2,
+                                                            Rule.Slime => 3,
+                                                            Rule.Bat => 4,
+                                                            _ => 0,
+                                                        }
+                                                    } else {
+                                                        0
+                                                    }
+                                                    data_far_flag = (pt.flags & FAR) != 0
+                                                    let p_far = despawn_distance(pt.category)
+                                                    data_far_sq = f64(p_far * p_far)
+                                                    data_type_ok = list[sp_i].category_of(pt) != MISC and (pt.flags & SUMMON) != 0 and pt.category == c
+                                                    data_flat_ok = data_placement == ON_GROUND and (pt.flags & SUMMON) != 0 and pt.category == c and n.valid_spawn_at_state(level, flat_below, x, y - 1, z, pt)
+                                                    data_picked = true
+                                                    picked_ok = true
+                                                    just_picked = true
+                                                }
+                                            }
+                                            if not picked_ok {
+                                                break
+                                            }
+                                        }
+                                        if data_type_ok and (data_far_flag or d <= data_far_sq) and place.within(f64(px), f64(pz)) {
+                                            if (data_placement == IN_WATER and flat_y_not_water) or (data_placement == IN_LAVA and flat_y_not_lava) {
+                                                if (cx == self.x and cz == self.z) or level.chunk_flat_surface(cx, cz) == some(y) {
+                                                    if not just_picked {
+                                                        level.ask_noise_biome(px >> 2, pz >> 2)
+                                                    }
+                                                    level.ask_full_read(cx, cz)
+                                                    continue
+                                                }
+                                            }
+                                        }
+                                        if data_flat_ok and (data_far_flag or d <= data_far_sq) and place.within(f64(px), f64(pz)) {
+                                            var step_flat = false
+                                            var step_sky = flat_sky
+                                            var step_blk = flat_blk
+                                            var step_raw_light = flat_raw_light
+                                            if cx == self.x and cz == self.z {
+                                                step_flat = true
+                                            } else {
+                                                let (nb_ok, nb_below, nb_sky, nb_blk) = level.chunk_flat_spawn_info(cx, cz, y)
+                                                if nb_ok and nb_below == flat_below {
+                                                    step_flat = true
+                                                    step_sky = nb_sky
+                                                    step_blk = nb_blk
+                                                    let nb_eff_sky = nb_sky - (if place.thundering { 10 } else { place.sky_darken })
+                                                    step_raw_light = if nb_blk > nb_eff_sky { nb_blk } else { nb_eff_sky }
+                                                }
+                                            }
+                                            if step_flat and (data_rule_tag == 1 or data_rule_tag == 2) and step_raw_light > 7 and px >= -30000000 and pz >= -30000000 and px < 30000000 and pz < 30000000 {
+                                                if not just_picked {
+                                                    level.ask_noise_biome(px >> 2, pz >> 2)
+                                                }
+                                                level.ask_full_read(cx, cz)
+                                                seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                                                let v32 = i32.wrap(seed >> 43)
+                                                if step_sky > v32 {
+                                                    continue
+                                                }
+                                                if place.block_light_limit < 15 and step_blk > place.block_light_limit {
+                                                    continue
+                                                }
+                                                seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                                                continue
+                                            }
+                                        }
                                         if not got_exact_d {
                                             let d_exact = place.nearest_player_dist(fx, fy_fs, fz, mut self.hint) else continue
                                             d = d_exact
-                                            got_exact_d = true
                                         }
-                                        if data == none or type_can_spawn(data!, n, d) {
-                                            handoff = some(SpawnPack { chunk_x: self.x, chunk_z: self.z, category: c, x: x, y: y, z: z, player_hint: self.hint, px: px, pz: pz, distance: d, pack: pack_i, step: step, size: size, data: data, stage: some(PackStage.Candidate) })
-                                            pending_ask = some(SpawnRead.Biome(px, y, pz))
-                                            break
-                                        }
-                                    }
-                                    var just_picked = false
-                                    if data == none {
-                                        level.ask_noise_biome(px >> 2, pz >> 2)
-                                        r.set_raw_lcg_seed(seed)
-                                        let skip_water = c == WATER_AMBIENT and flag_of(mobs.reduced_water, uniform_b) and r.next_float() < 0.98f32
-                                        if skip_water {
-                                            seed = r.raw_lcg_seed()!
-                                            break
-                                        }
-                                        let cat_u = usize.wrap(c)
-                                        var picked_opt: Spawner? = none
-                                        if let list = mobs.by_biome[usize.wrap(uniform_b)].lists[cat_u] {
-                                            let tot = if cat_u < mobs.by_biome[usize.wrap(uniform_b)].totals.len() { mobs.by_biome[usize.wrap(uniform_b)].totals[cat_u] } else { -1 }
-                                            picked_opt = pick_spawner_with_total(list, tot, mut r)
-                                        }
-                                        let picked = picked_opt else {
-                                            seed = r.raw_lcg_seed()!
-                                            break
-                                        }
-                                        size = try picked.count.sample(mut r)
-                                        seed = r.raw_lcg_seed()!
-                                        let pt = n.types[usize.wrap(picked.type_id)]
-                                        let placement = pt.placement ?? NO_RESTRICTIONS
-                                        data_rule_tag = if let at = pt.rule {
-                                            match n.rules[usize.wrap(at)] {
-                                                Rule.Monster => 1,
-                                                Rule.SurfaceMonster => 2,
-                                                Rule.Slime => 3,
-                                                Rule.Bat => 4,
-                                                _ => 0,
-                                            }
-                                        } else {
-                                            0
-                                        }
-                                        data_far_flag = (pt.flags & FAR) != 0
-                                        let p_far = despawn_distance(pt.category)
-                                        data_far_sq = f64(p_far * p_far)
-                                        data_flat_ok = placement == ON_GROUND and (pt.flags & SUMMON) != 0 and pt.category == c and n.valid_spawn_at_state(level, flat_below, x, y - 1, z, pt)
-                                        data = some(picked)
-                                        just_picked = true
-                                    }
-                                    if data_flat_ok and (data_far_flag or d <= data_far_sq) and place.within(f64(px), f64(pz)) {
-                                        var step_flat = false
-                                        var step_sky = flat_sky
-                                        var step_blk = flat_blk
-                                        var step_raw_light = flat_raw_light
-                                        if cx == self.x and cz == self.z {
-                                            step_flat = true
-                                        } else {
-                                            let (nb_ok, nb_below, nb_sky, nb_blk) = level.chunk_flat_spawn_info(cx, cz, y)
-                                            if nb_ok and nb_below == flat_below {
-                                                step_flat = true
-                                                step_sky = nb_sky
-                                                step_blk = nb_blk
-                                                let nb_eff_sky = nb_sky - (if place.thundering { 10 } else { place.sky_darken })
-                                                step_raw_light = if nb_blk > nb_eff_sky { nb_blk } else { nb_eff_sky }
-                                            }
-                                        }
-                                        if step_flat and (data_rule_tag == 1 or data_rule_tag == 2) and step_raw_light > 7 and px >= -30000000 and pz >= -30000000 and px < 30000000 and pz < 30000000 {
-                                            if not just_picked {
-                                                level.ask_noise_biome(px >> 2, pz >> 2)
-                                            }
-                                            level.ask_full_read(cx, cz)
-                                            seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
-                                            let v32 = i32.wrap(seed >> 43)
-                                            if step_sky > v32 {
+                                        let sp_copy = mobs.by_biome[usize.wrap(uniform_b)].lists[cat_u]![data_biome_idx].copy()
+                                        if just_picked {
+                                            if not type_can_spawn(sp_copy, n, d) {
                                                 continue
                                             }
-                                            if place.block_light_limit < 15 and step_blk > place.block_light_limit {
-                                                continue
-                                            }
-                                            seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
-                                            continue
+                                            handoff = some(SpawnPack { chunk_x: self.x, chunk_z: self.z, category: c, x: x, y: y, z: z, player_hint: self.hint, px: px, pz: pz, distance: d, pack: pack_i, step: step, size: size, data: some(sp_copy), stage: some(PackStage.Check(uniform_b)) })
+                                        } else {
+                                            handoff = some(SpawnPack { chunk_x: self.x, chunk_z: self.z, category: c, x: x, y: y, z: z, player_hint: self.hint, px: px, pz: pz, distance: d, pack: pack_i, step: step, size: size, data: some(sp_copy), stage: some(PackStage.Candidate) })
                                         }
+                                        break
                                     }
-                                    if not got_exact_d {
-                                        let d_exact = place.nearest_player_dist(fx, fy_fs, fz, mut self.hint) else continue
-                                        d = d_exact
+                                    if handoff != none {
+                                        break
                                     }
-                                    if just_picked {
-                                        if not type_can_spawn(data!, n, d) {
-                                            continue
-                                        }
-                                        handoff = some(SpawnPack { chunk_x: self.x, chunk_z: self.z, category: c, x: x, y: y, z: z, player_hint: self.hint, px: px, pz: pz, distance: d, pack: pack_i, step: step, size: size, data: data, stage: some(PackStage.Check(uniform_b)) })
-                                    } else {
-                                        handoff = some(SpawnPack { chunk_x: self.x, chunk_z: self.z, category: c, x: x, y: y, z: z, player_hint: self.hint, px: px, pz: pz, distance: d, pack: pack_i, step: step, size: size, data: data, stage: some(PackStage.Candidate) })
-                                    }
-                                    break
+                                    pack_i += 1
                                 }
-                                if handoff != none {
-                                    break
+                                r.set_raw_lcg_seed(seed)
+                                if let pack = handoff {
+                                    self.pack = some(pack)
+                                    if let ask = pending_ask {
+                                        return some(ask)
+                                    }
                                 }
-                                pack_i += 1
+                                continue
                             }
-                            r.set_raw_lcg_seed(seed)
-                            if let pack = handoff {
-                                self.pack = some(pack)
-                                if let ask = pending_ask {
-                                    return some(ask)
-                                }
-                            }
-                            continue
                         }
                         r.set_raw_lcg_seed(seed)
                         self.pack = some(SpawnPack { chunk_x: self.x, chunk_z: self.z, category: c, x: x, y: y, z: z, player_hint: self.hint })
@@ -7710,14 +8462,26 @@ fn no_player_within_5(place: SpawnPlace, x: i32, y: i32, z: i32) -> bool {
         if idx.players.is_empty() {
             return true
         }
-        if idx.near24_8_active and x >= -1000000000 and x <= 1000000000 and z >= -1000000000 and z <= 1000000000 {
-            let gx = (x >> 3) - idx.near24_8_ox
-            let gz = (z >> 3) - idx.near24_8_oz
-            if gx < 0 or gx >= 64 or gz < 0 or gz >= 64 {
-                return true
-            }
-            if (idx.maybe24_8[usize.wrap(gz)] & (1u64 << u64.wrap(gx))) == 0u64 {
-                return true
+        if x >= -1000000000 and x <= 1000000000 and z >= -1000000000 and z <= 1000000000 {
+            if idx.near24_4_active {
+                let gx = (x >> 2) - idx.near24_4_ox
+                let gz = (z >> 2) - idx.near24_4_oz
+                if gx < 0 or gx >= 128 or gz < 0 or gz >= 128 {
+                    return true
+                }
+                let word = usize.wrap(gz) * 2usize + usize.wrap(gx >> 6)
+                if (idx.maybe24_4[word] & (1u64 << u64.wrap(gx & 63))) == 0u64 {
+                    return true
+                }
+            } else if idx.near24_8_active {
+                let gx = (x >> 3) - idx.near24_8_ox
+                let gz = (z >> 3) - idx.near24_8_oz
+                if gx < 0 or gx >= 64 or gz < 0 or gz >= 64 {
+                    return true
+                }
+                if (idx.maybe24_8[usize.wrap(gz)] & (1u64 << u64.wrap(gx))) == 0u64 {
+                    return true
+                }
             }
         }
     }
@@ -7905,6 +8669,12 @@ fn slime_rules_with<L: SpawnLevel, T: RandomSource>(n: Natural, mobs: Mobs, plac
 /// with the world's `seed`: one in ten.
 pub fn slime_chunk(cx: i32, cz: i32, seed: i64) -> bool {
     let s = (seed + i64(cx * cx * 4987142) + i64(cx * 5947611) + i64(cz * cz) * 4392871 + i64(cz * 389711)) ^ 987234911
-    var r = LegacyRandom.new(s)
-    return r.next_int_below(10) == 0
+    var lcg = (s ^ 0x5DEECE66D) & 0xFFFFFFFFFFFF
+    loop {
+        lcg = (lcg * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+        let sm = u32.wrap(lcg >> 17)
+        if sm < 2147483640u32 {
+            return (sm % 10u32) == 0u32
+        }
+    }
 }
