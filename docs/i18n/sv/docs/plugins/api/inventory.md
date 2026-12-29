@@ -413,11 +413,11 @@ int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_p
 | `seed` | `i64` | Fröet till en ny slumptalsgenerator av den äldre typen. |
 | `tag` | `str` | En förtrollningstagg utan `#` eller en tom sträng för alla förtrollningar. |
 
-Resultat: `bytes`. En namnlös NBT-sammansättning med en nivå av typen Int för varje förtrollnings-ID. Den är tom om ingen uppfyller kraven.
+Resultat: `bytes`. En NBT-lista i den ordning förtrollningarna valdes. Varje sammansättning innehåller strängen `id` och fältet `level` av typen Int. Listan är tom om ingen förtrollning uppfyller kraven.
 
 ## item_defaults
 
-Föremålstypens registrerade standardvärden före stackens ändringar och borttagningar.
+Föremålstypens registrerade standardvärden innan stacken ersätter eller tar bort värden. Returnerar `wrong_phase` i `on_load`, även när pluginen läses in på nytt.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

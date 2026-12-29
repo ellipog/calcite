@@ -117,9 +117,9 @@ pub fn parry(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
 
 `change` 检查修改记录，`component` 读取实际生效的值。`unset` 屏蔽默认值，`reset` 恢复默认值，`copy_component` 复制一个解析后的值。`set` 可设置编解码器支持的持久化组件。`Tool` 按顺序分别判断挖掘速度和掉落资格。`modifier` 替换一个属性与 ID 的组合，`on_consume` 追加一个效果。
 
-从 API 1.101 起，`components(ctx)` ([`item_defaults`](api/inventory.md#item_defaults)) 返回所有生效的值，包括继承的默认值。`changed_keys()` 只列出修改过的组件，包括已移除的组件。`overridden` 检查当前值是否与默认值不同。
+从 API 1.101 起，`components(ctx)` ([`item_defaults`](api/inventory.md#item_defaults)) 返回所有生效的值，包括继承的默认值。`item_defaults` 在加载回调中会返回 `wrong_phase`，首次加载或重新加载插件时的 `on_load` 都是如此。`changed_keys()` 只列出修改过的组件，包括已移除的组件。`overridden` 检查当前值是否与默认值不同。
 
-`with_changes` 将选中的修改复制到新的物品堆中，并检查整个结果。筛选函数收到的是完整 ID。`matches_without` 忽略列出的组件，最后一个参数为 `true` 时也忽略数量。仍会比较物品类型和未激活的附魔。
+`with_changes` 将选中的修改复制到新的物品堆中，并检查整个结果。筛选函数收到的是完整 ID。选中 `minecraft:enchantments` 或 `minecraft:stored_enchantments` 时，也会复制对应组件中未激活的附魔。`matches_without` 忽略列出的组件，最后一个参数为 `true` 时也忽略数量。如果排除列表包含未知组件，`matches_without` 会返回 `not_found`。仍会比较物品类型和未激活的附魔。
 
 `parry` 将普通攻击的最大距离设为四格，并在格挡时将符合条件的攻击伤害减半。没有 `attack_range` 的物品使用玩家的 `entity_interaction_range`。经过 `parry` 后改用该组件的值，碰撞箱边距为 0.3，创造模式的攻击距离为 5。`read` 会读取继承的值，若组件不存在则返回 `none`。`set` 只替换该组件。`damage_reductions` 中所有匹配的规则都会依次生效。列表为空时不会减免伤害。`types` 或 `bypassed_by` 使用 `REGISTRY_DAMAGE_TYPE` 的 `RegistrySet`，物品损耗使用 `BlockingWear`，音效使用 `SoundEvent`。
 

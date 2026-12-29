@@ -217,9 +217,9 @@ pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
 
 手持剑试试 `/enchant @s runes:edge 2`。`level_on` 读取生效的等级，`stored_in` 读取存储的等级，`book` 创建附魔书。`Levels.of` 为 `ItemEdit` 选择对应组件。`Levels.set` 以 0 移除魔咒，以 1 至 255 直接设置等级，忽略通常的上限和冲突。构建物品堆叠前调用 `Levels.put`。
 
-加载完成后，用 `calcite.enchantments` 中的 `supports(ctx, id, edit.item_id())` ([`enchantment_supports`](api/inventory.md#enchantment_supports)) 检查物品类型。加上 `primary: true` 可检查按等级选择时该物品是否属于首选。`conflicts(ctx, a, b)` ([`enchantment_conflicts`](api/inventory.md#enchantment_conflicts)) 检查双方的排斥关系，相同的附魔也算冲突。用 `levels.conflicts(ctx, id)` 检查生效或存储的等级。即使已发现冲突，遇到不存在的名称仍会报错。
+加载完成后，用 `supports(ctx, id, edit.item_id())` ([`enchantment_supports`](api/inventory.md#enchantment_supports)) 检查物品类型。此函数位于 `calcite.enchantments` 模块中。加上 `primary: true` 可检查物品是否属于首选。按等级选择附魔时，普通书（`minecraft:book`）会跳过这项检查。`conflicts(ctx, a, b)` ([`enchantment_conflicts`](api/inventory.md#enchantment_conflicts)) 检查双方的排斥关系，相同的附魔也算冲突。用 `levels.conflicts(ctx, id)` 检查生效或存储的等级。即使已发现冲突，遇到不存在的名称仍会报错。
 
-`preview(ctx, edit, 20, 42)` ([`item_enchantment_preview`](api/inventory.md#item_enchantment_preview)) 返回花费 20 级、种子为 42 时的独立 `Levels`。它使用物品堆叠的 `enchantable` 值和 `minecraft:in_enchanting_table`。传入 `tag: ""` 可从所有附魔中选择。标签不存在时会报错。书的预览返回将要存储的等级。合并前请另行检查现有等级。预览不会改变物品、物品栏、经验或玩家的种子。附魔台还会调整书的结果并抽取一条提示。
+`preview(ctx, edit, 20, 42)` ([`item_enchantment_preview`](api/inventory.md#item_enchantment_preview)) 返回独立的 `List`，其中按选取顺序列出花费 20 级、种子为 42 时选中的每一对（完整附魔 ID、等级）。它使用物品堆叠的 `enchantable` 值和 `minecraft:in_enchanting_table`。传入 `tag: ""` 可从所有附魔中选择。标签不存在时会报错。如果没有符合条件的附魔，列表为空。对于普通书，选中的等级是可供存储的候选等级。合并前请另行检查现有等级。预览不会改变物品、物品栏、经验或玩家的种子。预览显示的是附魔台执行最后几步之前的结果。如果为普通书选中了多个附魔，附魔台会随机移除其中一个。如果还有附魔，就会抽取一条提示。
 
 原版客户端在配置时收到条目。要在附魔台提供此魔咒，请用数据包将其 ID 加入 `#minecraft:in_enchanting_table`。重启后请沿用原 ID。如果数据包中的 ID 与之重复，加载就会停止。重载时也不能移除魔咒。
 

@@ -413,11 +413,11 @@ int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_p
 | `seed` | `i64` | Ziarno dla nowego generatora liczb losowych starszego typu. |
 | `tag` | `str` | Tag zaklęć bez `#` lub pusty ciąg znaków dla wszystkich zaklęć. |
 
-Wynik: `bytes`. Nienazwany tag złożony NBT zawierający poziomy typu Int według identyfikatorów zaklęć. Jest pusty, jeśli żadne zaklęcie nie spełnia warunków.
+Wynik: `bytes`. Lista NBT w kolejności wyboru. Każdy tag złożony zawiera ciąg znaków `id` i pole `level` typu Int. Lista jest pusta, jeśli żadne zaklęcie nie spełnia warunków.
 
 ## item_defaults
 
-Domyślne wartości zarejestrowane dla typu przedmiotu przed zastosowaniem zmian i usunięć ze stosu.
+Domyślne wartości zarejestrowane dla typu przedmiotu przed zastosowaniem nadpisań lub usunięć ze stosu. Zwraca `wrong_phase` w `on_load`, także przy ponownym wczytaniu wtyczki.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

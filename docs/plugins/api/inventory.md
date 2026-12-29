@@ -413,11 +413,11 @@ int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_p
 | `seed` | `i64` | The seed for a fresh legacy random source. |
 | `tag` | `str` | An enchantment tag without `#`, or an empty string for all enchantments. |
 
-Result: `bytes`. An unnamed NBT compound of Int levels by enchantment ID, empty when nothing qualifies.
+Result: `bytes`. An NBT list in selection order. Each compound has a string `id` and an Int `level`. The list is empty if nothing qualifies.
 
 ## item_defaults
 
-The registered defaults of an item type, before any stack overrides or removals.
+The registered defaults of an item type, before any stack overrides or removals. Returns `wrong_phase` in `on_load`, including on plugin reload.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

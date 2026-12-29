@@ -413,11 +413,11 @@ int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_p
 | `seed` | `i64` | Der Startwert für einen neuen Zufallszahlengenerator nach dem alten Verfahren. |
 | `tag` | `str` | Ein Verzauberungstag ohne `#` oder eine leere Zeichenfolge für alle Verzauberungen. |
 
-Ergebnis: `bytes`. Ein unbenanntes NBT-Compound mit einer Stufe vom Typ Int pro Verzauberungs-ID. Es bleibt leer, wenn keine Verzauberung infrage kommt.
+Ergebnis: `bytes`. Eine NBT-Liste in der Reihenfolge der Auswahl. Jedes Compound enthält `id` als Zeichenkette und `level` vom Typ Int. Die Liste ist leer, wenn keine Verzauberung infrage kommt.
 
 ## item_defaults
 
-Die registrierten Standardwerte des Gegenstandstyps, bevor der Stapel Werte überschreibt oder entfernt.
+Die registrierten Standardwerte des Gegenstandstyps, bevor der Stapel Werte überschreibt oder entfernt. Der Aufruf liefert `wrong_phase` in `on_load`, auch beim erneuten Laden des Plugins.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

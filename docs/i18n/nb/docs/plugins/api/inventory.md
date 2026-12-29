@@ -413,11 +413,11 @@ int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_p
 | `seed` | `i64` | Frøet til en ny tilfeldig tallgenerator av den gamle typen. |
 | `tag` | `str` | En fortryllelsestagg uten `#` eller en tom streng for alle fortryllelser. |
 
-Resultat: `bytes`. En navnløs NBT-sammensetning med et Int-nivå for hver fortryllelses-ID. Den er tom hvis ingen oppfyller kravene.
+Resultat: `bytes`. En NBT-liste i den rekkefølgen fortryllelsene ble valgt. Hver sammensetning har en streng `id` og et felt `level` av typen Int. Listen er tom hvis ingen oppfyller kravene.
 
 ## item_defaults
 
-De registrerte standardverdiene for gjenstandstypen før endringer og fjerninger i stabelen.
+De registrerte standardverdiene for gjenstandstypen før stabelen overstyrer eller fjerner verdier. Returnerer `wrong_phase` i `on_load`, også når pluginen lastes inn på nytt.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

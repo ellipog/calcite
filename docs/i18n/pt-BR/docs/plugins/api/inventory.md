@@ -413,11 +413,11 @@ int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_p
 | `seed` | `i64` | A semente de um novo gerador de números aleatórios do tipo legado. |
 | `tag` | `str` | Uma tag de encantamentos sem `#` ou uma string vazia para incluir todos. |
 
-Resultado: `bytes`. Um composto NBT sem nome com um nível do tipo Int por ID de encantamento. Fica vazio se nenhum atender aos critérios.
+Resultado: `bytes`. Uma lista NBT na ordem de seleção. Cada composto contém uma string `id` e um campo `level` do tipo Int. A lista fica vazia se nenhum encantamento atender aos critérios.
 
 ## item_defaults
 
-Valores padrão do tipo de item antes das substituições e remoções da pilha.
+Os valores padrão registrados para um tipo de item antes das substituições ou remoções da pilha. Retorna `wrong_phase` em `on_load`, inclusive ao recarregar o plugin.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

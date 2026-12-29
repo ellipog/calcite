@@ -4954,7 +4954,9 @@ CALCITE_V1_IMPORT("enchantment_supports") int32_t calcite_v1_enchantment_support
  * Returns `wrong_phase` during load and `not_found` for a missing tag. (ID 487)
  */
 CALCITE_V1_IMPORT("item_enchantment_preview") int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
-/* The registered defaults of an item type, before any stack overrides or removals. (ID 488) */
+/* The registered defaults of an item type, before any stack overrides or removals. Returns
+ * `wrong_phase` in `on_load`, including on plugin reload. (ID 488)
+ */
 CALCITE_V1_IMPORT("item_defaults") int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
