@@ -16,7 +16,7 @@ module calcite_test
 
 import link.{Link, number_at, quoted, rows_at, text_at, whole_at}
 import runs.{ONE, run_all}
-import server.{Plan, key_for, make_ready, plugin_runs, set_up, start, stop}
+import server.{Plan, ends, key_for, make_ready, plugin_runs, set_up, start}
 import std.env.{args}
 import std.fs.{make_dir_all, read_text, write_text}
 import std.json.{Json}
@@ -27,6 +27,10 @@ import std.process.{Child}
 pub const TICKS: i32 = 100
 // How long what the test did takes to reach a player at most.
 const SEEN_TICKS: i32 = 20
+// How often a walk or a dig is asked for again, which takes up to 30 seconds each time. Digging obsidian by
+// hand takes 250 seconds.
+const WALKS: i32 = 4
+const DIGS: i32 = 10
 /// The most players one server has.
 pub const PLAYERS_MAX: usize = 8
 
@@ -53,8 +57,7 @@ fn run_one(p: Plan, test: fn(mut Game)) {
     if let err(why) = make_ready(p, game.child, mut game.link) { game.link.give_up(why) }
     test(mut game)
     game.link.step("the test's end")
-    if let err(why) = plugin_runs(p, game.link) { game.link.give_up(why) }
-    if let err(why) = stop(game.child) { game.link.give_up(why) }
+    if let err(why) = ends(p, game.child, game.link) { game.link.give_up(why) }
 }
 
 /// The name of a block, item or entity with its namespace.
@@ -142,7 +145,8 @@ impl Game {
     @track_caller
     pub fn runs(mut self, ticks: i32) {
         self.steps += 1
-        _ = self.tool("run_ticks", #"{"ticks":#{ticks},"sprint":true}"#)
+        let ran = whole_at(self.tool("run_ticks", #"{"ticks":#{ticks},"sprint":true}"#), "/ran")
+        if ran < i64(ticks) { self.link.give_up("the server was to run {ticks} ticks, but ran {ran}") }
     }
 
     /// Waits until `check` is true. `what` says what's waited for, for when it never is.
@@ -233,7 +237,7 @@ impl Game {
     @track_caller
     pub fn restarts(mut self) {
         self.step("the server restarts")
-        if let err(why) = stop(self.child) { self.link.give_up(why) }
+        if let err(why) = ends(self.plan, self.child, self.link) { self.link.give_up(why) }
         match start(self.plan, self.link) {
             ok(c) => self.child = c,
             err(why) => self.link.give_up(why),
@@ -254,7 +258,7 @@ impl Game {
             err(why) => self.link.give_up(why),
         }
         self.players.push(name.copy())
-        let theirs = Link { folder: self.link.folder.copy(), port: self.link.port, key: key }
+        let theirs = Link { folder: self.link.folder.copy(), key: key }
         var p = Player { name: "AI-{name}", link: theirs, game: self.link.copy(), heard: [] }
         p.enters()
         return p
@@ -312,8 +316,9 @@ impl Player {
 
     // The same for one that says whether it was done, in `done`.
     @track_caller
-    fn has_to(self, tool: str, arguments: String, done: str) {
+    fn has_to(self, tool: str, arguments: String, done: str, times: i32 = WALKS) {
         var wait = self.game.waits(SEEN_TICKS)
+        var asked: i32 = 0
         loop {
             // What fails was never begun, and what the test did a moment ago may have yet to reach the player.
             let came = match self.asks(tool, arguments) {
@@ -325,8 +330,9 @@ impl Player {
             }
             if came.get(String(done)) == some(Json.Bool(true)) { return }
             let why = text_at(came, "/why")
+            asked += 1
             // A long one, which goes on when it's asked for again.
-            if not why.contains("Ask again") { self.game.give_up("{self.name}: {why}") }
+            if not why.contains("Ask again") or asked == times { self.game.give_up("{self.name}: {why}") }
         }
     }
 
@@ -396,7 +402,9 @@ impl Player {
         loop {
             self.listens()
             if let i = self.heard.position(|h| h.contains(text)) { self.game.give_up("{self.name} wasn't to hear {text}, but heard: {self.heard[i]}") }
-            if not wait.again() { return }
+            if wait.again() { continue }
+            if wait.stood_still { self.game.give_up("{self.name} wasn't to hear {text} for {ticks} ticks, but the game stands still") }
+            return
         }
     }
 
@@ -563,7 +571,7 @@ impl Player {
     @track_caller
     pub fn breaks(mut self, x: i32, y: i32, z: i32) {
         self.step("breaks the block at {x} {y} {z}")
-        self.has_to("break_block", #"{"x":#{x},"y":#{y},"z":#{z}}"#, "broken")
+        self.has_to("break_block", #"{"x":#{x},"y":#{y},"z":#{z}}"#, "broken", times: DIGS)
     }
 
     /// Right-clicks a block within reach with what it holds: opens it, presses it, or places a block

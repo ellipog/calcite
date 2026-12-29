@@ -2,8 +2,8 @@
 module server
 
 import build.{give_vanilla, keep_vanilla}
-import link.{CONSOLE, Link, PID, pause, rows_at, text_at, whole_at}
-import std.fs.{copy, copy_dir_all, is_dir, make_dir_all, read_text, write_text}
+import link.{CONSOLE, Link, PID, PORT, pause, rows_at, text_at, whole_at}
+import std.fs.{copy, copy_dir_all, is_dir, list, make_dir_all, read_text, write_text}
 import std.json.{Json}
 import std.net.{Net}
 import std.path.{join}
@@ -15,6 +15,10 @@ const OWNER: str = "calcite-test"
 // How long the server may print nothing while it starts, also while it downloads vanilla's data.
 const QUIET_S: f64 = 300.0
 const ANSWERS_S: f64 = 60.0
+// How often a start is tried with another port, where a program took the one that was free.
+const PORTS: i32 = 5
+// How long the server has for what the test did last, before it's asked about faults.
+const LAST_TICKS: i32 = 5
 // The world is loaded from here to there both ways from its middle, also with no player on.
 const LOADED: i32 = 48
 // The world stands still but for what the test does.
@@ -60,7 +64,17 @@ pub fn set_up(p: Plan) -> Link {
     let runs = if p.runtime == "wasm" { "wasm-plugins" } else { "trusted-plugins" }
     write_properties(p, "calcite.properties", "", "{runs}={p.id}\nagent-tools=true\nconsole-dashboard=off\ncrash-guard=false\nheartbeat=false\nauto-update=off\n")
     copy(p.bundle.copy(), join(p.folder.copy(), "plugins/{p.id}.calcite"))!
-    return Link { folder: p.folder.copy(), port: port, key: String() }
+    write_text(join(p.folder.copy(), PORT), "{port}")!
+    return Link { folder: p.folder.copy(), key: String() }
+}
+
+// Gives the server another port, as a program took the one it had.
+fn moves(link: Link) {
+    let file = join(link.folder.copy(), "server.properties")
+    let text = read_text(file.copy())! ?? String()
+    let port = free_port()
+    write_text(file, text.replace("management-server-port={link.port()}", "management-server-port={port}"))!
+    write_text(join(link.folder.copy(), PORT), "{port}")!
 }
 
 // The end of what the server printed, for a start that failed.
@@ -71,6 +85,18 @@ fn last_lines(link: Link) -> String {
 
 /// Starts the server in `link`'s folder and waits until it's ready.
 pub fn start(p: Plan, link: Link) -> Child ! String {
+    for _ in 0..PORTS {
+        if let child = try starts(p, link) {
+            keep_vanilla(p.kept, p.folder.copy(), "{child.id()}")
+            return child
+        }
+        moves(link)
+    }
+    fail "Calcite's tools for AI agents didn't open:\n{last_lines(link)}"
+}
+
+// The server once it's ready, or none where its port was taken.
+fn starts(p: Plan, link: Link) -> Child? ! String {
     let command = Command.new(p.server.copy()).dir(p.folder.copy()).stdin(Stdio.Pipe).stdout(Stdio.File(join(p.folder.copy(), CONSOLE))).stderr(Stdio.Stdout).own_group().ends_with_this()
     let child = match command.spawn() {
         ok(c) => c,
@@ -83,8 +109,12 @@ pub fn start(p: Plan, link: Link) -> Child ! String {
         // Asked first, so that what it printed is all it did if it ended.
         let ended = child.try_wait()
         let text = link.console()
-        if text.contains("Done (") and text.contains("AI agents with a key can connect at") { break }
+        if text.contains("Done (") and text.contains("AI agents with a key can connect at") { return some(child) }
         if let how = ended { fail "Calcite {how} as it started:\n{last_lines(link)}" }
+        if text.contains("Done (") and text.contains("AI agents can't connect: ") {
+            try stop(child)
+            return none
+        }
         let now = unsafe { Instant.now() }
         if text.len() != printed {
             printed = text.len()
@@ -93,8 +123,6 @@ pub fn start(p: Plan, link: Link) -> Child ! String {
         if now.secs_since(since) > QUIET_S { fail "Calcite didn't get ready:\n{last_lines(link)}" }
         pause(5)
     }
-    keep_vanilla(p.kept, p.folder.copy(), link.port)
-    return child
 }
 
 /// Gives the agent `name` a key with `level` and waits until it opens the tools.
@@ -147,8 +175,19 @@ pub fn plugin_runs(p: Plan, link: Link) ! String {
     fail "the server didn't load the plugin {p.id}"
 }
 
-/// Has the server save and end, and fails where it doesn't end well.
-pub fn stop(child: Child) ! String {
+/// Has the server handle what the test did last, save and end. Fails where it doesn't end well or the plugin
+/// faulted, also as the server stopped.
+pub fn ends(p: Plan, child: Child, link: Link) ! String {
+    _ = try link.call("run_ticks", #"{"ticks":#{LAST_TICKS},"sprint":true}"#)
+    try plugin_runs(p, link)
+    try stop(child)
+    let ok(reports) = list(join(p.folder.copy(), "crash-reports")) else return
+    for name in reports {
+        if name.starts_with("plugin-") and name.contains("-{p.id}") { fail "the plugin {p.id} faulted, as crash-reports/{name} says" }
+    }
+}
+
+fn stop(child: Child) ! String {
     if let err(e) = child.write_text("stop\n") { fail "the server takes no commands: {e}" }
     let how = child.wait_timeout(60000) else fail "the server didn't stop within a minute"
     if not how.success() { fail "the server {how} as it stopped" }

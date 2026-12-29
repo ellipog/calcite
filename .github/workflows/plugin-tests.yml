@@ -10,55 +10,54 @@ on:
       - plugins/template/**
       - plugins/sdk/**
       - .github/workflows/plugin-tests.yml
-  workflow_run:
-    workflows: [nightly]
-    types: [completed]
+  # nightly.yml starts it with the tag of each nightly from main, as it starts docker.yml.
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Nightly to test (defaults to the newest)
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  group: plugin-tests-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: plugin-tests-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # The nightly workflow runs several times a day and mostly has nothing new to release.
   release:
     name: Pick the nightly
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       tag: ${{ steps.picked.outputs.tag }}
-      run: ${{ steps.picked.outputs.run }}
+      sha: ${{ steps.picked.outputs.sha }}
     steps:
-      - name: Pick the newest nightly
+      - name: Pick the nightly
         id: picked
         env:
           GH_TOKEN: ${{ github.token }}
-          EVENT: ${{ github.event_name }}
-          SINCE: ${{ github.event.workflow_run.run_started_at }}
+          TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" > releases.json
-          read -r tag published < <(jq -r '
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" > releases.json
+          tag=$(jq -r --arg tag "$TAG" '
             [ .[] | select((.draft | not) and (.tag_name | test("^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}(\\.[0-9]+)?$"))
+                and ($tag == "" or .tag_name == $tag)
                 and ((.assets | map(.name)) as $names
                   | ["calcite-linux-x64.tar.gz", "calcite-macos-arm64.tar.gz", "calcite-windows-x64.zip", "SHA256SUMS"]
                   | all(. as $want | $names | index($want) != null)))
-            ] | sort_by(.published_at) | last // {} | "\(.tag_name // "") \(.published_at // "")"' releases.json)
-          [ -n "${published:-}" ] || { echo "::error::no Calcite nightly has all three archives"; exit 1; }
-          run=true
-          if [ "$EVENT" = "workflow_run" ] && [[ "$published" < "$SINCE" ]]; then run=false; fi
-          echo "$tag, published $published, run: $run"
+            ] | sort_by(.published_at) | last // {} | .tag_name // ""' releases.json)
+          [ -n "$tag" ] || { echo "::error::no such Calcite nightly has all three archives"; exit 1; }
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+          echo "$tag, from $sha"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
   tests:
-    name: ${{ matrix.name }}
+    name: Plugin tests (${{ matrix.name }})
     needs: release
-    if: needs.release.outputs.run == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -141,3 +140,36 @@ jobs:
           set -euo pipefail
           calx functions.calx --accept-eula
           calx failures.calx --accept-eula
+
+  # The nightly's workflow starts these runs, so nobody gets a mail about one that failed. An issue says so,
+  # as for the other checks of main.
+  report:
+    name: Report
+    needs: [release, tests]
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.tag != '' && needs.release.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Calx
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 https://calxlang.com/install.sh -o "$RUNNER_TEMP/install-calx.sh"
+          sh "$RUNNER_TEMP/install-calx.sh"
+          echo "$HOME/.calx/bin" >> "$GITHUB_PATH"
+
+      - name: Open, update or close the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUTCOME: ${{ needs.tests.result == 'success' && 'success' || 'failure' }}
+          SHA: ${{ needs.release.outputs.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: calx tools/ci_red_main.calx --family plugin-tests --outcome "$OUTCOME" --repo "$GITHUB_REPOSITORY" --sha "$SHA" --run-id "$GITHUB_RUN_ID" --run-url "$RUN_URL"
