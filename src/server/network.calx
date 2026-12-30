@@ -576,7 +576,7 @@ import world.precipitation.{Precipitation}
 import world.random_ticks.{BlockRandom, RandomTicks}
 import worldgen.temperature.{Temperatures}
 import worldgen.providers.{GenContext, IntProvider}
-import worldgen.facts.{BlockSet, DOWN, EMPTY_FLUID, Facts, LAVA_FLUID, NORTH, SOUTH, UP, WATER_FLUID, direction_name, direction_named, opposite, step_x, step_y, step_z}
+import worldgen.facts.{BlockSet, DOWN, EMPTY_FLUID, EXP_XP_RANGE, EXP_XP_SPECIAL, Facts, LAVA_FLUID, NORTH, SOUTH, UP, WATER_FLUID, direction_name, direction_named, opposite, step_x, step_y, step_z}
 import worldgen.end.{Spike, fight_gateway_at, level_spikes, spike_blocks, spike_tops}
 import worldgen.interval.{Thrown}
 import worldgen.locate.{BiomeAsk, BiomeSteps, Nearest, Reach, Wanted as Sought}
@@ -16731,6 +16731,8 @@ pub struct Network {
     // (CAL-2839). What's in there is in no level's queue.
     holding: HeldBreak? = none
     held_breaks: List<HeldBreak> = List<HeldBreak>()
+    // Whether a player's break of a block is half done.
+    is_breaking: bool = false
     // The plugin that had a player break the block that breaks now, whose listeners have heard of that in its call and hear of the drops only now.
     break_owner: String? = none
     // And what those listeners made of the break, the fields of `block_break` they changed.
@@ -62986,9 +62988,28 @@ impl Network {
     // Where the player at `slot` would respawn by the block their spawn is set by, with none of its
     // charge used, or an empty compound where they'd go to the world's spawn. A block that isn't
     // loaded is taken to be good still, with them on its middle.
+    // How much experience the block of `state` at `pos` gives as the player breaks it: what a trial of the very break gives, as a hit has it for its
+    // event. None where that can't be tried out.
+    fn tried_experience(mut self, con: Connection, d: usize, shared: Shared<Env>, pos: BlockPos, state: u32) -> i32? {
+        let Env { facts: f, .. } = shared.value
+        let held = con.player.inventory.selected(con.player.selected)
+        var correct = false
+        if let items = self.items {
+            let (dug, needs) = f.dug_as(f.block(self.levels[d].counted_at(f, state, pos.x, pos.y, pos.z)))
+            correct = has_correct_tool(held, dug, items, needs)
+        }
+        let target = BreakTarget { pos: pos, state: state, correct: correct, held: held }
+        let Projected { rewards: projected, staged: staged, .. } = self.dry_run(con, pos.x, pos.z, DryTask.Break(target, shared.copy()))
+        self.end_mined(d, staged, false)
+        let rewards = projected else return none
+        return some(rewards.xp)
+    }
+
     // What would keep the player in `slot` from breaking the block at `at`: what they hold in creative mode, `refused`, that only game masters may,
-    // `stays`, or the mode they're in, `barred`.
-    fn break_look(mut self, slot: usize, at: (i32, i32, i32)) -> LiveAnswer {
+    // `stays`, or the mode they're in, `barred`. Where `tries` and nothing does, a trial says how much experience it gives, `xp`, if it can give any
+    // and no step of the server's is half done.
+    fn break_look(mut self, slot: usize, at: (i32, i32, i32), tries: bool) -> LiveAnswer {
+        let is_ready = tries and not self.is_breaking and not self.loading_for_plugin and self.dry == none and self.pass_allowed() and not self.connections.any(|c| if let bx = c { bx.value == none } else { false })
         let con = self.take_conn(slot) else return LiveAnswer.Refused(STATUS_STALE_HANDLE, "gone")
         let (x, y, z) = at
         let d = con.player.dim
@@ -63002,6 +63023,9 @@ impl Network {
                 if refused and con.player.abilities.instabuild { out.insert(String("refused"), Tag.Byte(1)) }
                 if self.stays_for(con, f, state) { out.insert(String("stays"), Tag.Byte(1)) }
                 if self.restricted(con, f, state, x, y, z) { out.insert(String("barred"), Tag.Byte(1)) }
+                if is_ready and out.is_empty() and f.exp_flags(f.block(state)) & (EXP_XP_RANGE | EXP_XP_SPECIAL) != 0 {
+                    if let xp = self.tried_experience(con, d, shared, BlockPos { x: x, y: y, z: z }, state) { out.insert(String("xp"), Tag.Int(xp)) }
+                }
             }
         }
         self.put_conn(slot, con)
@@ -64078,7 +64102,7 @@ impl Network {
             "get_break" => {
                 let Picked.Player(slot) = who else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a player")
                 let Tag.Compound(m) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
-                return self.break_look(slot, block_field(m, "pos"))
+                return self.break_look(slot, block_field(m, "pos"), int_or(m, "xp", 0) != 0)
             },
             "get_client" | "get_respawn" => {
                 let Picked.Player(slot) = who else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a player")
@@ -145550,7 +145574,10 @@ impl Network {
     fn attempt_break(mut self, con: mut Connection, x: i32, y: i32, z: i32, delayed: bool, cancelled: mut bool, attempt: mut MiningAttempt) -> bool {
         var dispatched = false
         let was_left = self.papers_left.take()
+        let was_breaking = self.is_breaking
+        self.is_breaking = true
         let mined = self.mine_target(mut con, x, y, z, delayed, mut dispatched, mut cancelled, mut attempt)
+        self.is_breaking = was_breaking
         self.papers_left = was_left
         if not dispatched { return mined }
         var pending = List<(usize, PlayerChange)>()
