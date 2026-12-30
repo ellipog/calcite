@@ -134,3 +134,4 @@ Diese Seiten beschreiben die ABI 1.140. Der Host implementiert noch nicht alle F
 24. [Berechtigungen und Budgets](../../docs/plugins/capabilities-and-budgets.md)
 25. [Plugins testen](../../docs/plugins/testing.md)
 26. [API des Plugin-Stores](../../docs/plugins/store-api.md)
+27. [Eine Fabric-Mod portieren](../../docs/plugins/porting-fabric.md)

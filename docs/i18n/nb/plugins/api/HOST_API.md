@@ -134,3 +134,4 @@ Sidene beskriver ABI 1.140. Hosten har ennå ikke implementert alle funksjonene 
 24. [Rettigheter og budsjetter](../../docs/plugins/capabilities-and-budgets.md)
 25. [Test en plugin](../../docs/plugins/testing.md)
 26. [API for pluginbutikken](../../docs/plugins/store-api.md)
+27. [Portere en Fabric-mod](../../docs/plugins/porting-fabric.md)

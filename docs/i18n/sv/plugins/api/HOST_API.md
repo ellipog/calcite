@@ -134,3 +134,4 @@ Sidorna beskriver ABI 1.140. Värden implementerar inte varje funktion och utlö
 24. [Behörigheter och budgetar](../../docs/plugins/capabilities-and-budgets.md)
 25. [Testa en plugin](../../docs/plugins/testing.md)
 26. [API för pluginbutiken](../../docs/plugins/store-api.md)
+27. [Porta en Fabric-modd](../../docs/plugins/porting-fabric.md)
