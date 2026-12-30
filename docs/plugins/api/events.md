@@ -5104,7 +5104,7 @@ An entity is about to come into its world. Cancelling keeps it out, and so does 
 | `kind` | `str` | no | Its type, such as `minecraft:zombie`. Hosts from 1.900 on send it. Optional. |
 | `world` | [`handle:world`](README.md#handles) | no | Its world. Hosts from 1.900 on send it. Optional. |
 | `at` | `vec3` | no | Where it comes. Hosts from 1.900 on send it. Optional. |
-| `placer` | [`handle:player`](README.md#handles) | no | The player who puts it down, for what's put down from an item: a painting, a frame, a boat, a minecart, an armor stand, an end crystal or a cushion. Hosts from 1.900 on send it. Optional. |
+| `placer` | [`handle:player`](README.md#handles) | no | The player who puts it down, for what's put down from an item: a painting, a frame, a lead's knot, a boat, a minecart, an armor stand, an end crystal or a cushion. Hosts from 1.900 on send it. Optional. |
 | `on` | `block_pos` | no | The block `placer` puts it down at. Hosts from 1.900 on send it. Optional. |
 | `face` | [`enum:Face`](types.md#face) | no | The side of that block. Hosts from 1.900 on send it. Optional. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand `placer` uses. Hosts from 1.900 on send it. Optional. |

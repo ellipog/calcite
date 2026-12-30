@@ -5104,7 +5104,7 @@ En entitet ska just komma in i sin värld. Att avbryta håller den utanför, och
 | `kind` | `str` | nej | Dess typ, till exempel `minecraft:zombie`. Valfritt. |
 | `world` | [`handle:world`](README.md#handles) | nej | Dess värld. Valfritt. |
 | `at` | `vec3` | nej | Var den kommer. Valfritt. |
-| `placer` | [`handle:player`](README.md#handles) | nej | Spelaren som ställer ner den, för det som ställs ner från ett föremål: en målning, en ram, en båt, en gruvvagn, ett rustningsställ, en enderkristall eller en kudde. Valfritt. |
+| `placer` | [`handle:player`](README.md#handles) | nej | Spelaren som ställer ner den, för det som ställs ner från ett föremål: en målning, en ram, en koppelknut, en båt, en gruvvagn, ett rustningsställ, en enderkristall eller en kudde. Valfritt. |
 | `on` | `block_pos` | nej | Blocket som `placer` ställer ner den vid. Valfritt. |
 | `face` | [`enum:Face`](types.md#face) | nej | Sidan av det blocket. Valfritt. |
 | `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som `placer` använder. Valfritt. |

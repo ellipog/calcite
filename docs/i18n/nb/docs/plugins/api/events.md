@@ -5104,7 +5104,7 @@ En entitet er i ferd med å komme inn i verdenen sin. Avbryter du, slipper den i
 | `kind` | `str` | nei | Typen, for eksempel `minecraft:zombie`. Valgfritt. |
 | `world` | [`handle:world`](README.md#handles) | nei | Verdenen. Valgfritt. |
 | `at` | `vec3` | nei | Hvor den kommer. Valgfritt. |
-| `placer` | [`handle:player`](README.md#handles) | nei | Spilleren som setter den ned, for det som settes ned fra en gjenstand: et maleri, en ramme, en båt, en gruvevogn, et rustningsstativ, en enderkrystall eller en pute. Valgfritt. |
+| `placer` | [`handle:player`](README.md#handles) | nei | Spilleren som setter den ned, for det som settes ned fra en gjenstand: et maleri, en ramme, en knute på et bånd, en båt, en gruvevogn, et rustningsstativ, en enderkrystall eller en pute. Valgfritt. |
 | `on` | `block_pos` | nei | Blokken `placer` setter den ned på. Valgfritt. |
 | `face` | [`enum:Face`](types.md#face) | nei | Siden av den blokken. Valgfritt. |
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden `placer` bruker. Valgfritt. |

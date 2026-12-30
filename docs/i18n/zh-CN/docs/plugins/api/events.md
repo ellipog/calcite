@@ -5104,7 +5104,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `kind` | `str` | 否 | 它的类型，例如 `minecraft:zombie`。 可选。 |
 | `world` | [`handle:world`](README.md#handles) | 否 | 它所在的世界。 可选。 |
 | `at` | `vec3` | 否 | 它出现的位置。 可选。 |
-| `placer` | [`handle:player`](README.md#handles) | 否 | 放置它的玩家，适用于由物品放置的实体：画、物品展示框、船、矿车、盔甲架、末地水晶或坐垫。 可选。 |
+| `placer` | [`handle:player`](README.md#handles) | 否 | 放置它的玩家，适用于由物品放置的实体：画、物品展示框、拴绳结、船、矿车、盔甲架、末地水晶或坐垫。 可选。 |
 | `on` | `block_pos` | 否 | `placer` 放置时所对的方块。 可选。 |
 | `face` | [`enum:Face`](types.md#face) | 否 | 该方块的面。 可选。 |
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | `placer` 使用的手。 可选。 |

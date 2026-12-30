@@ -1,0 +1,186 @@
+/// What a converted plugin hears of leads, and what's left when it refuses (CAL-2839), each as recorded on Paper 26.4.1 (round 166): a cow led,
+/// tied to a fence, taken from there by a click on the knot, let go, and the knot hit.
+module test.plugin_java_leads
+
+import protocol.play.{ServerboundAttack, ServerboundInteract, ServerboundUseItemOn}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.pos.{BlockPos}
+
+const PLUGIN: str = #"
+field String way
+enable
+  way = "looks"
+command does
+  way = Arrays.asList(args).get(0) as String
+on PlayerLeashEntityEvent
+  log "ties", e.getPlayer().getName(), e.getEntity().getType(), e.getLeashHolder().getType(), e.getHand()
+  if way.equals("refuses")
+    e.setCancelled(true)
+  end
+on PlayerUnleashEntityEvent
+  log "unties", e.getPlayer().getName(), e.getEntity().getType(), e.getReason(), e.getHand(), e.isDropLeash()
+  if way.equals("refuses")
+    e.setCancelled(true)
+  end
+on EntityUnleashEvent MONITOR
+  log "off", e.getEntity().getType(), e.getReason(), e.isDropLeash()
+on HangingPlaceEvent
+  log "hangs", e.getPlayer().getName(), e.getEntity().getType(), e.getBlock().getType(), e.getHand()
+on HangingBreakByEntityEvent
+  log "breaks", e.getEntity().getType(), (e.getRemover() as Player).getName(), e.getCause()
+"#
+
+struct Scene {
+    s: Server
+    bob: usize = 0
+}
+
+impl Scene {
+    // The cow by the fence, with nothing else there and Bob with `held`. Gives the number his client knows it by.
+    fn sets(mut self, held: str) -> i32 {
+        self.s.rig.console("does looks")
+        for l in ["kill @e[type=!player]", "setblock 2 100 0 air", "setblock 2 100 0 oak_fence"] { self.s.rig.console(l) }
+        self.s.rig.console("item replace entity Bob weapon.mainhand with {held}")
+        self.s.rig.tick_n(25)
+        self.s.rig.console("kill @e[type=!player]")
+        self.s.rig.tick_n(3)
+        return self.comes("summon cow 1.5 100 1.5 \{NoAI:1b\}")
+    }
+
+    // Runs `line`, and gives the number of what comes into Bob's sight by it.
+    fn comes(mut self, line: String) -> i32 {
+        self.s.rig.clients[self.bob].seen.clear()
+        self.s.rig.console(line)
+        self.s.rig.tick_n(3)
+        return self.newest()
+    }
+
+    fn newest(mut self) -> i32 {
+        let seen = self.s.rig.clients[self.bob].seen.copy()
+        self.s.want(not seen.is_empty(), "Bob is shown nothing")
+        return if seen.is_empty() { 0 } else { seen[seen.len() - 1] }
+    }
+
+    fn clicks(mut self, id: i32) {
+        self.s.rig.send(self.bob, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+        self.s.rig.tick_n(3)
+    }
+
+    fn clicks_fence(mut self) {
+        self.s.rig.send(self.bob, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 2, y: 100, z: 0 }, direction: 4, cursor_x: 0.4f32, cursor_y: 0.5f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 1 }, State.Play))
+        self.s.rig.tick_n(3)
+    }
+
+    // What the plugin logged since the last time.
+    fn told(mut self) -> List<String> {
+        self.s.listen()
+        let all = self.s.log.filter(|l| l.starts_with("[leads] ") or l.starts_with("[Leads] ")).map(|l| l[8..].copy())
+        self.s.log.clear()
+        return all
+    }
+
+    fn hears(mut self, what: String, want: List<String>) {
+        let heard = self.told()
+        self.s.want(heard == want, "{what}: {heard}")
+    }
+
+    // Whether the cow is led by whoever `by` picks, or by nobody where it's empty, and how many knots and leads there are.
+    fn is_left(mut self, what: String, by: str, knots: i32, leads: i32) {
+        let there = answer_fast(mut self.s.rig, "execute as @e[type=cow] on leasher if entity @s[{if by.is_empty() { "tag=!none" } else { by }}]")
+        self.s.want(there.contains("passed") != by.is_empty(), "{what}: the cow isn't held by {if by.is_empty() { "nobody" } else { by }}: {there}")
+        for (kind, n) in [("leash_knot", knots), ("item,nbt=\{Item:\{id:\"minecraft:lead\"\}\}", leads)] {
+            let found = answer_fast(mut self.s.rig, "execute if entity @e[type={kind}]")
+            let fits = if n == 0 { not found.contains("passed") } else { found.contains("Count: {n}") }
+            self.s.want(fits, "{what}: not {n} of {kind}: {found}")
+        }
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Leads.jar")
+    write(jar.copy(), plugin_jar("Leads", PLUGIN))!
+    let made = convert(calx, [jar], join(plugins, "leads.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it"), made)
+    var t = Scene { s: Server.start(dir.copy()) }
+    t.bob = t.s.join("Bob")
+    for l in ["gamerule spawn_mobs false", "gamemode survival Bob", "fill -3 99 -3 8 99 3 stone", "fill -3 100 -3 8 104 3 air", "tp Bob 0.5 100 0.5 -90 20"] { t.s.rig.console(l) }
+    t.s.rig.tick_n(2)
+    t.s.rig.accept_pending(t.bob)
+    t.s.rig.tick_n(2)
+
+    for refuses in [false, true] {
+        let way = if refuses { "refused" } else { "let" }
+        let does = if refuses { "does refuses" } else { "does looks" }
+
+        // A lead on the cow.
+        var cow = t.sets("lead 2")
+        t.s.rig.console(does)
+        _ = t.told()
+        t.clicks(cow)
+        t.hears("leading it, {way}", ["ties Bob COW PLAYER HAND"])
+        t.is_left("leading it, {way}", if refuses { "" } else { "type=player" }, 0, 0)
+        let many = answer_fast(mut t.s.rig, "execute if items entity Bob weapon.mainhand minecraft:lead[count={if refuses { 2 } else { 1 }}]")
+        t.s.want(many.contains("passed"), "leading it, {way}: the leads he has: {many}")
+
+        // It's tied to the fence, with nothing in his hand, so he does it once.
+        cow = t.sets("lead")
+        t.clicks(cow)
+        t.s.rig.console(does)
+        _ = t.told()
+        t.clicks_fence()
+        t.hears("tying it to a fence, {way}", ["hangs Bob LEASH_KNOT OAK_FENCE HAND", "ties Bob COW LEASH_KNOT HAND"])
+        t.is_left("tying it to a fence, {way}", if refuses { "type=player" } else { "type=leash_knot" }, if refuses { 0 } else { 1 }, 0)
+
+        // A click on the knot takes it along again.
+        cow = t.sets("lead")
+        t.clicks(cow)
+        t.s.rig.clients[t.bob].seen.clear()
+        t.clicks_fence()
+        let knot = t.newest()
+        t.s.rig.console(does)
+        _ = t.told()
+        t.clicks(knot)
+        t.hears("taking it from the fence, {way}", ["ties Bob COW PLAYER HAND"])
+        t.is_left("taking it from the fence, {way}", if refuses { "type=leash_knot" } else { "type=player" }, if refuses { 1 } else { 0 }, 0)
+
+        // The cow he leads is let go.
+        cow = t.sets("lead")
+        t.clicks(cow)
+        t.s.rig.console(does)
+        _ = t.told()
+        t.clicks(cow)
+        t.hears("letting it go, {way}", ["unties Bob COW PLAYER_UNLEASH HAND true", "off COW PLAYER_UNLEASH true"])
+        t.is_left("letting it go, {way}", if refuses { "type=player" } else { "" }, 0, if refuses { 0 } else { 1 })
+    }
+
+    // The knot is hit, and a tick later the cow is loose.
+    let last = t.sets("lead")
+    t.clicks(last)
+    t.s.rig.clients[t.bob].seen.clear()
+    t.clicks_fence()
+    let hit = t.newest()
+    _ = t.told()
+    t.s.rig.send(t.bob, packet(ServerboundAttack { entity_id: hit }, State.Play))
+    t.s.rig.tick_n(4)
+    t.hears("a hit on the knot", ["breaks LEASH_KNOT Bob ENTITY", "off COW HOLDER_GONE true"])
+    t.is_left("a hit on the knot", "", 0, 1)
+
+    t.s.stop()
+    t.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

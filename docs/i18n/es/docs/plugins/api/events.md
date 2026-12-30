@@ -5104,7 +5104,7 @@ Una entidad está a punto de entrar en su mundo. Cancelar lo impide, y quitarla 
 | `kind` | `str` | no | Su tipo, como `minecraft:zombie`. Opcional. |
 | `world` | [`handle:world`](README.md#handles) | no | Su mundo. Opcional. |
 | `at` | `vec3` | no | Dónde aparece. Opcional. |
-| `placer` | [`handle:player`](README.md#handles) | no | El jugador que lo coloca, para lo que se coloca desde un objeto: un cuadro, un marco, una barca, una vagoneta, un soporte para armaduras, un cristal del End o un cojín. Opcional. |
+| `placer` | [`handle:player`](README.md#handles) | no | El jugador que lo coloca, para lo que se coloca desde un objeto: un cuadro, un marco, el nudo de una correa, una barca, una vagoneta, un soporte para armaduras, un cristal del End o un cojín. Opcional. |
 | `on` | `block_pos` | no | El bloque en el que `placer` lo coloca. Opcional. |
 | `face` | [`enum:Face`](types.md#face) | no | La cara de ese bloque. Opcional. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | La mano que usa `placer`. Opcional. |

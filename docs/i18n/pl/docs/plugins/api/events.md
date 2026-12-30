@@ -5104,7 +5104,7 @@ Byt ma się pojawić w swoim świecie. Zapobiega temu anulowanie zdarzenia, a ta
 | `kind` | `str` | nie | Typ bytu, np. `minecraft:zombie`. Wysyłane przez hosty od wersji 1.900. Opcjonalne. |
 | `world` | [`handle:world`](README.md#handles) | nie | Świat bytu. Wysyłane przez hosty od wersji 1.900. Opcjonalne. |
 | `at` | `vec3` | nie | Gdzie się pojawia. Wysyłane przez hosty od wersji 1.900. Opcjonalne. |
-| `placer` | [`handle:player`](README.md#handles) | nie | Gracz, który umieszcza byt z przedmiotu: obraz, ramkę, łódź, wagonik, stojak na zbroję, kryształ Endu lub poduszkę. Wysyłane przez hosty od wersji 1.900. Opcjonalne. |
+| `placer` | [`handle:player`](README.md#handles) | nie | Gracz, który umieszcza byt z przedmiotu: obraz, ramkę, węzeł smyczy, łódź, wagonik, stojak na zbroję, kryształ Endu lub poduszkę. Wysyłane przez hosty od wersji 1.900. Opcjonalne. |
 | `on` | `block_pos` | nie | Blok, przy którym umieszcza go `placer`. Wysyłane przez hosty od wersji 1.900. Opcjonalne. |
 | `face` | [`enum:Face`](types.md#face) | nie | Ściana tego bloku. Wysyłane przez hosty od wersji 1.900. Opcjonalne. |
 | `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka, której używa `placer`. Wysyłane przez hosty od wersji 1.900. Opcjonalne. |

@@ -5104,7 +5104,7 @@ Uma entidade está prestes a entrar no seu mundo. Cancelar impede isso, e remov�
 | `kind` | `str` | não | O tipo dela, como `minecraft:zombie`. Opcional. |
 | `world` | [`handle:world`](README.md#handles) | não | O mundo dela. Opcional. |
 | `at` | `vec3` | não | Onde ela surge. Opcional. |
-| `placer` | [`handle:player`](README.md#handles) | não | O jogador que a coloca, para o que é colocado a partir de um item: uma pintura, uma moldura, um barco, um carrinho de mina, um suporte de armaduras, um cristal do End ou uma almofada. Opcional. |
+| `placer` | [`handle:player`](README.md#handles) | não | O jogador que a coloca, para o que é colocado a partir de um item: uma pintura, uma moldura, o nó de um laço, um barco, um carrinho de mina, um suporte de armaduras, um cristal do End ou uma almofada. Opcional. |
 | `on` | `block_pos` | não | O bloco em que `placer` a coloca. Opcional. |
 | `face` | [`enum:Face`](types.md#face) | não | A face desse bloco. Opcional. |
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão que `placer` usa. Opcional. |

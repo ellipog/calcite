@@ -5104,7 +5104,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 | `kind` | `str` | いいえ | その種類（`minecraft:zombie` など）。 省略できます。 |
 | `world` | [`handle:world`](README.md#handles) | いいえ | そのワールド。 省略できます。 |
 | `at` | `vec3` | いいえ | 出現する位置。 省略できます。 |
-| `placer` | [`handle:player`](README.md#handles) | いいえ | アイテムから置かれるもの（絵画、額縁、ボート、トロッコ、防具立て、エンドクリスタル、クッション）の場合、それを置くプレイヤー。 省略できます。 |
+| `placer` | [`handle:player`](README.md#handles) | いいえ | アイテムから置かれるもの（絵画、額縁、リードの結び目、ボート、トロッコ、防具立て、エンドクリスタル、クッション）の場合、それを置くプレイヤー。 省略できます。 |
 | `on` | `block_pos` | いいえ | `placer` が置く先のブロック。 省略できます。 |
 | `face` | [`enum:Face`](types.md#face) | いいえ | そのブロックの面。 省略できます。 |
 | `hand` | [`enum:Hand`](types.md#hand) | いいえ | `placer` が使う手。 省略できます。 |
