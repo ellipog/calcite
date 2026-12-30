@@ -675,6 +675,49 @@ pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiEr
 
 見積もりは計画を変えず、アイテムや空き枠も確保しません。`build` でリクエストのサイズを確認します。同じプレイヤーに対して送信し、後で `player_item_sequence` を確認してください。スロットの中身が変わった場合や報酬が別の人に紐付いている場合は、取引が失敗することがあります。
 
+### インベントリ全体を編集する {#editing-a-whole-inventory}
+
+`calcite.storage_plan` の `InventoryEdit` は、1 つのインベントリの全スロットに対する変更を計画し、`apply` が同じ呼び出しの中で書き込みます。プレイヤーの 41 スロットには `of_player` を、その呼び出しで書き込めるほかのハンドルには `read` を使います。`"container_open"` のハンドルや仮想コンテナのハンドルなどです。`world_write` が必要ですが、コマンドやアイテムの使用は必要ありません。API 1.56 以降を宣言してください。それより古いバージョンでは無効なエンチャントがプラグインに見えず、編集で失われることがあります。
+
+```calx
+import calcite.{AbiError, Inventory, Player, RegionCtx}
+import calcite.items.{new_item}
+import calcite.storage_plan.{InventoryEdit}
+
+/// Takes the whole price or nothing.
+pub fn charge(ctx: RegionCtx, player: Player, price: u32) -> bool ! AbiError {
+    var bag = try InventoryEdit.of_player(ctx, player)
+    if (try bag.take(ctx, try new_item("emerald"), price)) != 0 { return false }
+    _ = try bag.apply(ctx)
+    return true
+}
+
+/// Fills a container with bread. Returns how much didn't fit.
+pub fn restock(ctx: RegionCtx, chest: Inventory) -> u32 ! AbiError {
+    var edit = try InventoryEdit.read(ctx, chest)
+    let left = try edit.add(ctx, try new_item("bread"), 200)
+    _ = try edit.apply(ctx)
+    return left
+}
+```
+
+| メソッド | 動作 |
+| --- | --- |
+| `add(ctx, item, n)` | 一致するスタックに先に入れ、次に空きスロットに入れます。入らなかった個数を返します。 |
+| `take(ctx, item, n)`, `take_anywhere(ctx, item, n)` | 一致するアイテムをスロット順に取り出します。足りなかった個数を返します。防具とオフハンドも調べるのは `take_anywhere` だけです。 |
+| `clear_type(id)`, `clear_exact(ctx, item)` | データに関係なくそのアイテムのスロットを空にするか、個数も含めてスタック全体が等しいスロットだけを空にします。 |
+| `clear()`, `clear_storage()` | 全スロット、または収納スロットをすべて空にします。 |
+| `set(slot, stack)`, `set_contents(stacks)`, `set_storage_contents(stacks)` | 1 つのスロット、全スロット、または収納スロットだけを置き換えます。リストが短ければ残りを空にし、長ければ `bad_argument` で失敗します。 |
+| `stack(slot)`, `contents()`, `storage_contents()`, `stock(ctx, item)` | 計画した変更を含むインベントリを読み取ります。 |
+
+収納スロットとは、プレイヤーの 0 から 35 のスロットと、ほかのインベントリの全スロットです。`add`、`take`、`clear_type`、`clear_exact`、`stock` は収納スロットだけを扱います。一致とスタックの規則は `StoragePlan` と同じです。アイテムの上限を超えるスタックは、そこから取り出すまでそのまま残ります。`of_player` は末尾の 5 スロットを装備用に確保します。`transaction()` が使えるのは `of_player` で作った計画だけです。`read` は既定ですべてのスロットを収納として扱います。開いたホッパーの 41 スロットも同様です。先頭の何スロットを収納とするかは `storage` で、`add` が作るスタックの上限は `maximum` で指定します。
+
+`apply` は変更したスロットをすべて書き込むか、まったく書き込みません。読み取り後に同じ呼び出しでそのスロットが変更されていれば `conflict`、読み取り専用のインベントリには `denied`、そこに入れられない所有者付きアイテムには `bad_argument` で失敗します。以前の呼び出しの編集は `stale_handle` で失敗します。受領記録が必要なら、代わりに `transaction()` を `player_item_transaction` に渡します。
+
+追跡中のメニューへの書き込みに失敗すると、サーバーはその編集を破棄します。そのハンドルに対して `inventory_size` と `inventory_get` は `conflict` を返します。次の呼び出しで新たに編集を始めてください。
+
+`"container_open"` の中でプレイヤーとコンテナの間でアイテムを移さないでください。コンテナが開かなければその変更は破棄されますが、プレイヤーの変更は残ります。画面が先に閉じた仮想コンテナでも同じです。誰も開こうとしていないコンテナには [`Edit.set_slot`](worlds-and-blocks.md#put-items-back-into-a-container) を使います。スロットごとに確認して設定するため、変更の一部だけが反映されることがあります。
+
 ## コマンドでアイテムを投げる {#dropping-items-from-a-command}
 
 `world_write` があれば、通常のプレイヤーコマンドで実行者本人に限り一度だけドロップを予約できます。`drop_selected` は `player_drop_slot` を使い、ホットバーで選択中のスロット（0 から 8）からアイテムを投げます。

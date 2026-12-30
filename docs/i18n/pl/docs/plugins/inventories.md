@@ -675,6 +675,49 @@ pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiEr
 
 Sprawdzenie nie zmienia planu ani niczego nie rezerwuje. Wywołaj `build`, aby sprawdzić rozmiar żądania. Wyślij je dla tego samego gracza i później sprawdź `player_item_sequence`. Wymiana nadal może się nie udać, jeśli zawartość slotu się zmieniła lub nagroda jest przypisana do innego gracza.
 
+### Edycja całego ekwipunku {#editing-a-whole-inventory}
+
+`InventoryEdit` z `calcite.storage_plan` planuje zmiany we wszystkich slotach jednego ekwipunku, a `apply` zapisuje je w tym samym wywołaniu. Użyj `of_player` dla 41 slotów gracza, a `read` dla każdego innego uchwytu, w którym wywołanie może zapisywać, na przykład tego z `"container_open"` lub uchwytu wirtualnego pojemnika. Wymaga `world_write`, ale nie wymaga polecenia ani użycia przedmiotu. Zadeklaruj API 1.56 lub nowsze. Starsza wersja ukrywa przed wtyczką nieaktywne zaklęcia, przez co edycja może spowodować ich utratę.
+
+```calx
+import calcite.{AbiError, Inventory, Player, RegionCtx}
+import calcite.items.{new_item}
+import calcite.storage_plan.{InventoryEdit}
+
+/// Takes the whole price or nothing.
+pub fn charge(ctx: RegionCtx, player: Player, price: u32) -> bool ! AbiError {
+    var bag = try InventoryEdit.of_player(ctx, player)
+    if (try bag.take(ctx, try new_item("emerald"), price)) != 0 { return false }
+    _ = try bag.apply(ctx)
+    return true
+}
+
+/// Fills a container with bread. Returns how much didn't fit.
+pub fn restock(ctx: RegionCtx, chest: Inventory) -> u32 ! AbiError {
+    var edit = try InventoryEdit.read(ctx, chest)
+    let left = try edit.add(ctx, try new_item("bread"), 200)
+    _ = try edit.apply(ctx)
+    return left
+}
+```
+
+| Metoda | Działanie |
+| --- | --- |
+| `add(ctx, item, n)` | Najpierw dokłada przedmioty do pasujących stosów, a potem zajmuje puste sloty. Zwraca liczbę przedmiotów, które się nie zmieściły. |
+| `take(ctx, item, n)`, `take_anywhere(ctx, item, n)` | Zabiera pasujące przedmioty w kolejności slotów. Zwraca liczbę brakujących. Tylko `take_anywhere` sprawdza też zbroję i drugą rękę. |
+| `clear_type(id)`, `clear_exact(ctx, item)` | Czyści sloty z tym przedmiotem niezależnie od jego danych albo tylko te, w których cały stos jest taki sam, łącznie z liczbą. |
+| `clear()`, `clear_storage()` | Czyści wszystkie sloty lub wszystkie sloty magazynowe. |
+| `set(slot, stack)`, `set_contents(stacks)`, `set_storage_contents(stacks)` | Zastępuje jeden slot, wszystkie lub tylko magazynowe. Krótsza lista czyści pozostałe. Dłuższa kończy się błędem `bad_argument`. |
+| `stack(slot)`, `contents()`, `storage_contents()`, `stock(ctx, item)` | Odczytuje ekwipunek z zaplanowanymi zmianami. |
+
+Sloty magazynowe to sloty od 0 do 35 gracza i wszystkie sloty każdego innego ekwipunku. `add`, `take`, `clear_type`, `clear_exact` i `stock` ograniczają się do nich. Przedmioty są porównywane i układane w stosy tak jak w `StoragePlan`. Stos większy, niż pozwala przedmiot, pozostaje bez zmian, dopóki coś z niego nie ubędzie. `of_player` rezerwuje pięć ostatnich slotów na wyposażenie. Tylko plan z `of_player` pozwala użyć `transaction()`. `read` domyślnie uznaje wszystkie sloty za miejsce do przechowywania, nawet 41 slotów otwartego leja. Parametr `storage` określa, ile pierwszych slotów to sloty magazynowe, a `maximum` ogranicza stosy tworzone przez `add`.
+
+`apply` zapisuje wszystkie zmienione sloty albo żadnego. Zwraca błąd `conflict`, jeśli to wywołanie zmieniło któryś z nich od czasu odczytu, `denied` dla ekwipunku tylko do odczytu i `bad_argument` dla przypisanego przedmiotu, który nie może tam trafić. Edycja z wcześniejszego wywołania kończy się błędem `stale_handle`. Jeśli potrzebujesz potwierdzenia, przekaż zamiast tego `transaction()` do `player_item_transaction`.
+
+Jeśli zapis w śledzonym menu się nie powiedzie, serwer odrzuca całą edycję. Dla tego uchwytu `inventory_size` i `inventory_get` zwracają wtedy `conflict`. Rozpocznij nową edycję w kolejnym wywołaniu.
+
+Nie przenoś przedmiotów między graczem a pojemnikiem w `"container_open"`. Jeśli pojemnik się nie otworzy, jego zmiany przepadną, a zmiany gracza nie. To samo dotyczy wirtualnego pojemnika, którego ekran zamknie się wcześniej. Dla pojemnika, którego nikt właśnie nie otwiera, użyj [`Edit.set_slot`](worlds-and-blocks.md#put-items-back-into-a-container). Sprawdza i ustawia każdy slot osobno, więc może zostać wprowadzona tylko część zmiany.
+
 ## Wyrzucanie przedmiotów za pomocą polecenia {#dropping-items-from-a-command}
 
 Z uprawnieniem `world_write` zwykłe polecenie gracza może zlecić jeden wyrzut wyłącznie dla gracza, który je wykonuje. `drop_selected` wywołuje `player_drop_slot` dla wybranego slotu na pasku szybkiego dostępu (od 0 do 8).

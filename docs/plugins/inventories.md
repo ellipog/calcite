@@ -675,6 +675,49 @@ pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiEr
 
 The quote leaves the plan unchanged and reserves nothing. Call `build` to check the request size. Submit for the same player and confirm `player_item_sequence` later. A stale slot or a reward bound to someone else can still prevent the trade.
 
+### Editing a whole inventory
+
+`InventoryEdit` in `calcite.storage_plan` plans changes to every slot of one inventory, and `apply` writes them in the same call. Use `of_player` for a player's 41 slots and `read` for any other handle the call can write, such as the one in `"container_open"` or that of a virtual container. It needs `world_write`, but no command and no item use. Declare API 1.56 or newer: an older version hides inactive enchantments from the plugin, and an edit could lose them.
+
+```calx
+import calcite.{AbiError, Inventory, Player, RegionCtx}
+import calcite.items.{new_item}
+import calcite.storage_plan.{InventoryEdit}
+
+/// Takes the whole price or nothing.
+pub fn charge(ctx: RegionCtx, player: Player, price: u32) -> bool ! AbiError {
+    var bag = try InventoryEdit.of_player(ctx, player)
+    if (try bag.take(ctx, try new_item("emerald"), price)) != 0 { return false }
+    _ = try bag.apply(ctx)
+    return true
+}
+
+/// Fills a container with bread. Returns how much didn't fit.
+pub fn restock(ctx: RegionCtx, chest: Inventory) -> u32 ! AbiError {
+    var edit = try InventoryEdit.read(ctx, chest)
+    let left = try edit.add(ctx, try new_item("bread"), 200)
+    _ = try edit.apply(ctx)
+    return left
+}
+```
+
+| Method | Does |
+| --- | --- |
+| `add(ctx, item, n)` | Puts items on matching stacks first, then in empty slots. Returns how many didn't fit. |
+| `take(ctx, item, n)`, `take_anywhere(ctx, item, n)` | Takes matching items in slot order. Returns how many were missing. Only `take_anywhere` also looks at armor and the off hand. |
+| `clear_type(id)`, `clear_exact(ctx, item)` | Clears the slots with this item, whatever its data, or only those whose whole stack is equal, its count too. |
+| `clear()`, `clear_storage()` | Clears every slot, or every storage slot. |
+| `set(slot, stack)`, `set_contents(stacks)`, `set_storage_contents(stacks)` | Replaces one slot, all of them or only storage. A shorter list clears the rest. A longer one fails with `bad_argument`. |
+| `stack(slot)`, `contents()`, `storage_contents()`, `stock(ctx, item)` | Reads the inventory with the planned changes. |
+
+Storage means slots 0 to 35 of a player and every slot of any other inventory. `add`, `take`, `clear_type`, `clear_exact` and `stock` keep to it. Items match and stack as in `StoragePlan`. A stack that's larger than its item allows stays as it is until something takes from it. `of_player` reserves the last five slots for equipment. Only a plan from `of_player` can be used with `transaction()`. `read` treats every slot as storage by default, even on an open hopper with 41 slots. Pass `storage` to say how many of the first slots are storage, and `maximum` to cap the stacks that `add` makes.
+
+`apply` writes every changed slot or none. It fails with `conflict` if this call has changed one of them since it was read, with `denied` for a read-only inventory and with `bad_argument` for a bound item that can't go there. An edit from an earlier call fails with `stale_handle`. For a receipt, pass `transaction()` to `player_item_transaction` instead.
+
+If a write to a tracked menu fails, the server discards that edit. `inventory_size` and `inventory_get` then return `conflict` for its handle. Start another edit in a later call.
+
+Don't move items between a player and a container in `"container_open"`. If the container doesn't open, its changes are dropped and the player's aren't. The same goes for a virtual container whose screen closes first. For a container nobody is opening, use [`Edit.set_slot`](worlds-and-blocks.md#put-items-back-into-a-container). It checks and sets each slot on its own, so only part of a change may land.
+
 ## Dropping items from a command
 
 With `world_write`, an ordinary player command can queue one drop for the sender only. `drop_selected` uses `player_drop_slot` on the selected hotbar slot (0 to 8).

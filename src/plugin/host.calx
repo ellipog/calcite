@@ -5210,7 +5210,8 @@ impl CoreHost {
             }
             unsafe { _ = s.into_ptr() }
             item
-        } else if let (_, size, item) = self.virtual_inventory(inventory, some(slot)) {
+        } else if let (_, size, item, discarded) = self.virtual_inventory(inventory, some(slot)) {
+            if discarded { fail STATUS_CONFLICT }
             if usize(slot) >= size { fail STATUS_BAD_ARGUMENT }
             item
         } else {
@@ -5395,9 +5396,11 @@ impl CoreHost {
 
     // Inspect just the requested display slot. Filling a chest one slot at a
     // time must not clone all the previously supplied stacks on every write.
-    fn virtual_inventory(self, inventory: AbiHandle, read: u32? = none) -> (usize, usize, Tag?)? {
+    // A failed tracked edit can still take writes for cleanup, but none of them can land.
+    // Refuse reads of that draft so an edit based on it cannot report a successful retry.
+    fn virtual_inventory(self, inventory: AbiHandle, read: u32? = none) -> (usize, usize, Tag?, bool)? {
         var s = unsafe { state_at(self.state) }
-        var found: (usize, usize, Tag?)? = none
+        var found: (usize, usize, Tag?, bool)? = none
         if inventory.raw != 0 and s.value.effects != 0 {
             let e = s.value.changes()
             for n in 0..e.value.virtual_inventories.len() {
@@ -5407,7 +5410,8 @@ impl CoreHost {
                     if let slot = read {
                         if usize(slot) < size { item = e.value.virtual_inventories[n].slots[usize(slot)].copy() }
                     }
-                    found = some((n, size, item))
+                    let discarded = e.value.virtual_inventories[n].failed and e.value.virtual_inventories[n].tracked != none
+                    found = some((n, size, item, discarded))
                     break
                 }
             }
@@ -7859,7 +7863,10 @@ impl HostV1 for CoreHost {
 
     fn inventory_size(mut self, ctx: CtxToken, inventory: AbiHandle) -> i32 {
         if let slots = self.inventory_snapshot(inventory) { return i32.wrap(slots.value.len()) }
-        if let (_, size, _) = self.virtual_inventory(inventory) { return i32.wrap(size) }
+        if let (_, size, _, discarded) = self.virtual_inventory(inventory) {
+            if discarded { return STATUS_CONFLICT }
+            return i32.wrap(size)
+        }
         if let err(e) = self.inventory_player(inventory) { return e }
         return i32.wrap(PLAYER_SLOTS)
     }
@@ -7907,7 +7914,7 @@ impl HostV1 for CoreHost {
             e.value.container_slots.push((usize(slot), stack))
             return leave(s, e, STATUS_OK)
         }
-        if let (index, size, _) = self.virtual_inventory(inventory) {
+        if let (index, size, _, _) = self.virtual_inventory(inventory) {
             let decoded: (i32, Tag?, usize) = if usize(slot) >= size {
                 (STATUS_BAD_ARGUMENT, none, 0)
             } else {
@@ -8096,7 +8103,7 @@ impl HostV1 for CoreHost {
     fn inventory_set_virtual_title(mut self, ctx: CtxToken, inventory: AbiHandle, title: List<u8>) -> i32 {
         let (owner, epoch, _) = self.menu_grant() else return STATUS_DENIED
         if self.inventory_snapshot(inventory) != none { return STATUS_DENIED }
-        let (index, _, _) = self.virtual_inventory(inventory) else return STATUS_STALE_HANDLE
+        let (index, _, _, _) = self.virtual_inventory(inventory) else return STATUS_STALE_HANDLE
         let codecs = self.item_codecs()
         var s = unsafe { state_at(self.state) }
         var e = s.value.changes()

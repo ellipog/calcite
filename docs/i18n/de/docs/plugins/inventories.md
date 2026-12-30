@@ -675,6 +675,49 @@ pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiEr
 
 Die Prüfung lässt den Plan unverändert und reserviert nichts. Prüfe die Größe der Anfrage mit `build`. Sende sie für denselben Spieler und kontrolliere später `player_item_sequence`. Der Tausch kann noch scheitern, wenn sich ein Platz geändert hat oder eine Belohnung an jemand anderen gebunden ist.
 
+### Ein ganzes Inventar bearbeiten {#editing-a-whole-inventory}
+
+`InventoryEdit` in `calcite.storage_plan` plant Änderungen an allen Plätzen eines Inventars, und `apply` schreibt sie im selben Aufruf. Verwende `of_player` für die 41 Plätze eines Spielers und `read` für jedes andere Handle, in das der Aufruf schreiben darf, etwa das aus `"container_open"` oder das eines virtuellen Behälters. Dafür brauchst du `world_write`, aber weder einen Befehl noch eine Gegenstandsnutzung. Gib API 1.56 oder neuer an. Eine ältere Version verbirgt inaktive Verzauberungen vor dem Plugin, sodass sie bei einer Bearbeitung verloren gehen können.
+
+```calx
+import calcite.{AbiError, Inventory, Player, RegionCtx}
+import calcite.items.{new_item}
+import calcite.storage_plan.{InventoryEdit}
+
+/// Takes the whole price or nothing.
+pub fn charge(ctx: RegionCtx, player: Player, price: u32) -> bool ! AbiError {
+    var bag = try InventoryEdit.of_player(ctx, player)
+    if (try bag.take(ctx, try new_item("emerald"), price)) != 0 { return false }
+    _ = try bag.apply(ctx)
+    return true
+}
+
+/// Fills a container with bread. Returns how much didn't fit.
+pub fn restock(ctx: RegionCtx, chest: Inventory) -> u32 ! AbiError {
+    var edit = try InventoryEdit.read(ctx, chest)
+    let left = try edit.add(ctx, try new_item("bread"), 200)
+    _ = try edit.apply(ctx)
+    return left
+}
+```
+
+| Methode | Wirkung |
+| --- | --- |
+| `add(ctx, item, n)` | Legt Gegenstände zuerst auf passende Stapel und dann auf leere Plätze. Gibt zurück, wie viele nicht hineinpassten. |
+| `take(ctx, item, n)`, `take_anywhere(ctx, item, n)` | Entnimmt passende Gegenstände in der Reihenfolge der Plätze. Gibt zurück, wie viele fehlten. Nur `take_anywhere` berücksichtigt auch Rüstung und Nebenhand. |
+| `clear_type(id)`, `clear_exact(ctx, item)` | Leert die Plätze mit diesem Gegenstand, egal mit welchen Daten, oder nur die, deren ganzer Stapel samt Anzahl gleich ist. |
+| `clear()`, `clear_storage()` | Leert alle Plätze oder alle Lagerplätze. |
+| `set(slot, stack)`, `set_contents(stacks)`, `set_storage_contents(stacks)` | Ersetzt einen Platz, alle oder nur die Lagerplätze. Eine kürzere Liste leert den Rest. Eine längere schlägt mit `bad_argument` fehl. |
+| `stack(slot)`, `contents()`, `storage_contents()`, `stock(ctx, item)` | Liest das Inventar mit den geplanten Änderungen. |
+
+Lagerplätze sind die Plätze 0 bis 35 eines Spielers und alle Plätze jedes anderen Inventars. `add`, `take`, `clear_type`, `clear_exact` und `stock` beschränken sich darauf. Gegenstände werden wie in `StoragePlan` verglichen und gestapelt. Ein Stapel, der größer ist, als der Gegenstand erlaubt, bleibt unverändert, bis etwas davon entnommen wird. `of_player` reserviert die letzten fünf Plätze für Ausrüstung. Nur ein Plan aus `of_player` lässt sich mit `transaction()` verwenden. Bei `read` gelten standardmäßig alle Plätze als Lagerplätze, auch bei einem offenen Trichter mit 41 Plätzen. Gib mit `storage` an, wie viele der ersten Plätze Lagerplätze sind, und begrenze mit `maximum` die Stapel, die `add` bildet.
+
+`apply` schreibt alle geänderten Plätze oder keinen. Es schlägt mit `conflict` fehl, wenn dieser Aufruf einen davon seit dem Lesen geändert hat, mit `denied` bei einem schreibgeschützten Inventar und mit `bad_argument` bei einem gebundenen Gegenstand, der dort nicht liegen darf. Eine Bearbeitung aus einem früheren Aufruf schlägt mit `stale_handle` fehl. Für einen Beleg übergib stattdessen `transaction()` an `player_item_transaction`.
+
+Wenn ein Schreibvorgang in einem verfolgten Menü fehlschlägt, verwirft der Server die Bearbeitung. `inventory_size` und `inventory_get` geben dann für diesen Handle `conflict` zurück. Beginne die nächste Bearbeitung in einem späteren Aufruf.
+
+Verschiebe in `"container_open"` keine Gegenstände zwischen einem Spieler und einem Behälter. Öffnet sich der Behälter nicht, werden seine Änderungen verworfen, die des Spielers aber nicht. Dasselbe gilt für einen virtuellen Behälter, dessen Ansicht vorher geschlossen wird. Für einen Behälter, den gerade niemand öffnet, verwende [`Edit.set_slot`](worlds-and-blocks.md#put-items-back-into-a-container). Es prüft und setzt jeden Platz einzeln, daher kommt eine Änderung vielleicht nur zum Teil an.
+
 ## Gegenstände per Befehl werfen {#dropping-items-from-a-command}
 
 Mit `world_write` kann ein gewöhnlicher Spielerbefehl einen einzelnen Wurf für den Spieler vormerken, der ihn ausführt. `drop_selected` verwendet `player_drop_slot` für den ausgewählten Slot der Schnellzugriffsleiste (0 bis 8).

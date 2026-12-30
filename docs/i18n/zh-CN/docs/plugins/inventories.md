@@ -675,6 +675,49 @@ pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiEr
 
 试算不会修改计划，也不会预留物品或空间。调用 `build` 检查请求大小。为同一名玩家提交后，稍后用 `player_item_sequence` 确认结果。如果槽位内容已变或奖励绑定了其他玩家，交易仍可能失败。
 
+### 编辑整个物品栏 {#editing-a-whole-inventory}
+
+`calcite.storage_plan` 中的 `InventoryEdit` 规划对一个物品栏所有槽位的修改，`apply` 在同一次调用中写入。玩家的 41 个槽位用 `of_player`，本次调用可写入的其他句柄用 `read`，例如 `"container_open"` 中的句柄或虚拟容器的句柄。它需要 `world_write`，但不需要命令或使用物品。请声明 API 1.56 或更高版本：更旧的版本会对插件隐藏未激活的附魔，编辑可能导致它们丢失。
+
+```calx
+import calcite.{AbiError, Inventory, Player, RegionCtx}
+import calcite.items.{new_item}
+import calcite.storage_plan.{InventoryEdit}
+
+/// Takes the whole price or nothing.
+pub fn charge(ctx: RegionCtx, player: Player, price: u32) -> bool ! AbiError {
+    var bag = try InventoryEdit.of_player(ctx, player)
+    if (try bag.take(ctx, try new_item("emerald"), price)) != 0 { return false }
+    _ = try bag.apply(ctx)
+    return true
+}
+
+/// Fills a container with bread. Returns how much didn't fit.
+pub fn restock(ctx: RegionCtx, chest: Inventory) -> u32 ! AbiError {
+    var edit = try InventoryEdit.read(ctx, chest)
+    let left = try edit.add(ctx, try new_item("bread"), 200)
+    _ = try edit.apply(ctx)
+    return left
+}
+```
+
+| 方法 | 作用 |
+| --- | --- |
+| `add(ctx, item, n)` | 先放入匹配的物品堆，再放入空槽。返回放不下的数量。 |
+| `take(ctx, item, n)`, `take_anywhere(ctx, item, n)` | 按槽位顺序取出匹配的物品。返回缺少的数量。只有 `take_anywhere` 还会查看盔甲和副手。 |
+| `clear_type(id)`, `clear_exact(ctx, item)` | 清空含有该物品的槽位（不论其数据），或只清空整堆完全相同（包括数量）的槽位。 |
+| `clear()`, `clear_storage()` | 清空所有槽位，或所有存储槽位。 |
+| `set(slot, stack)`, `set_contents(stacks)`, `set_storage_contents(stacks)` | 替换一个槽位、全部槽位或仅存储槽位。列表较短时清空其余槽位，过长时返回 `bad_argument`。 |
+| `stack(slot)`, `contents()`, `storage_contents()`, `stock(ctx, item)` | 读取包含规划修改的物品栏。 |
+
+存储槽位是指玩家的 0 到 35 号槽位，以及其他物品栏的所有槽位。`add`、`take`、`clear_type`、`clear_exact` 和 `stock` 只处理存储槽位。物品的匹配和堆叠方式与 `StoragePlan` 相同。超过物品堆叠上限的物品堆会保持原样，直到有物品从中取出。`of_player` 将最后 5 个槽位留给装备。只有用 `of_player` 创建的方案才能调用 `transaction()`。`read` 默认将所有槽位都视为存储槽位，打开漏斗时显示的 41 个槽位也不例外。用 `storage` 指定前多少个槽位是存储槽位，用 `maximum` 限制 `add` 生成的物品堆大小。
+
+`apply` 要么写入所有已修改的槽位，要么一个也不写入。如果本次调用在读取后修改过其中的槽位，返回 `conflict`；只读物品栏返回 `denied`；不能放在那里的绑定物品返回 `bad_argument`。来自先前调用的编辑返回 `stale_handle`。如需回执，请改为把 `transaction()` 传给 `player_item_transaction`。
+
+向受跟踪的菜单写入数据失败时，服务器会丢弃本次编辑。此后，对该句柄调用 `inventory_size` 和 `inventory_get` 都会返回 `conflict`。请在后续调用中重新开始编辑。
+
+不要在 `"container_open"` 中在玩家和容器之间转移物品。如果容器没有打开，它的修改会被丢弃，而玩家的修改不会。界面先行关闭的虚拟容器也是如此。如果容器并未正在打开，请使用 [`Edit.set_slot`](worlds-and-blocks.md#put-items-back-into-a-container)。它会逐个检查并设置槽位，因此修改可能只有一部分生效。
+
 ## 通过命令丢出物品 {#dropping-items-from-a-command}
 
 有了 `world_write`，普通命令只能为执行该命令的玩家提交一次丢出请求。`drop_selected` 通过 `player_drop_slot` 丢出快捷栏当前选中槽位（0 到 8）中的物品。

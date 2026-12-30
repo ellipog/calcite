@@ -675,6 +675,49 @@ pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiEr
 
 Beräkningen lämnar planen oförändrad och reserverar ingenting. Anropa `build` för att kontrollera begärans storlek. Skicka den för samma spelare och kontrollera `player_item_sequence` senare. Bytet kan fortfarande misslyckas om innehållet på en plats har ändrats eller en belöning är bunden till någon annan.
 
+### Redigera ett helt inventarium {#editing-a-whole-inventory}
+
+`InventoryEdit` i `calcite.storage_plan` planerar ändringar av alla platser i ett inventarium, och `apply` skriver dem i samma anrop. Använd `of_player` för en spelares 41 platser och `read` för andra handtag som anropet kan skriva till, till exempel det i `"container_open"` eller det för en virtuell behållare. Den kräver `world_write`, men varken ett kommando eller att ett föremål används. Ange API 1.56 eller senare. En äldre version döljer inaktiva förtrollningar för pluginen, så de kan gå förlorade vid en redigering.
+
+```calx
+import calcite.{AbiError, Inventory, Player, RegionCtx}
+import calcite.items.{new_item}
+import calcite.storage_plan.{InventoryEdit}
+
+/// Takes the whole price or nothing.
+pub fn charge(ctx: RegionCtx, player: Player, price: u32) -> bool ! AbiError {
+    var bag = try InventoryEdit.of_player(ctx, player)
+    if (try bag.take(ctx, try new_item("emerald"), price)) != 0 { return false }
+    _ = try bag.apply(ctx)
+    return true
+}
+
+/// Fills a container with bread. Returns how much didn't fit.
+pub fn restock(ctx: RegionCtx, chest: Inventory) -> u32 ! AbiError {
+    var edit = try InventoryEdit.read(ctx, chest)
+    let left = try edit.add(ctx, try new_item("bread"), 200)
+    _ = try edit.apply(ctx)
+    return left
+}
+```
+
+| Metod | Vad den gör |
+| --- | --- |
+| `add(ctx, item, n)` | Lägger föremål på matchande staplar först och sedan på tomma platser. Returnerar hur många som inte fick plats. |
+| `take(ctx, item, n)`, `take_anywhere(ctx, item, n)` | Tar matchande föremål i platsordning. Returnerar hur många som saknades. Bara `take_anywhere` tittar också på rustning och den andra handen. |
+| `clear_type(id)`, `clear_exact(ctx, item)` | Tömmer platserna med det här föremålet oavsett data, eller bara dem där hela stapeln är lika, även antalet. |
+| `clear()`, `clear_storage()` | Tömmer alla platser, eller alla förvaringsplatser. |
+| `set(slot, stack)`, `set_contents(stacks)`, `set_storage_contents(stacks)` | Ersätter en plats, alla eller bara förvaringsplatserna. En kortare lista tömmer resten. En längre misslyckas med `bad_argument`. |
+| `stack(slot)`, `contents()`, `storage_contents()`, `stock(ctx, item)` | Läser inventariet med de planerade ändringarna. |
+
+Förvaringsplatser är platserna 0 till 35 hos en spelare och alla platser i andra inventarier. `add`, `take`, `clear_type`, `clear_exact` och `stock` håller sig till dem. Föremål matchas och staplas som i `StoragePlan`. En stapel som är större än föremålet tillåter förblir som den är tills något tas från den. `of_player` reserverar de fem sista platserna för utrustning. Bara en plan från `of_player` kan användas med `transaction()`. Som standard räknar `read` alla platser som förvaringsplatser, även de 41 i en öppen tratt. Skicka med `storage` för att ange hur många av de första platserna som är förvaringsplatser, och `maximum` för att begränsa staplarna som `add` gör.
+
+`apply` skriver alla ändrade platser eller ingen. Den misslyckas med `conflict` om det här anropet har ändrat någon av dem efter läsningen, med `denied` för ett skrivskyddat inventarium och med `bad_argument` för ett bundet föremål som inte får ligga där. En redigering från ett tidigare anrop misslyckas med `stale_handle`. Behöver du ett kvitto skickar du i stället `transaction()` till `player_item_transaction`.
+
+Om en skrivning till en spårad meny misslyckas förkastar servern hela ändringen. Då ger `inventory_size` och `inventory_get` felet `conflict` för det handtaget. Börja om i ett senare anrop.
+
+Flytta inte föremål mellan en spelare och en behållare i `"container_open"`. Om behållaren inte öppnas kastas dess ändringar, men inte spelarens. Detsamma gäller en virtuell behållare vars skärm stängs först. För en behållare som ingen håller på att öppna använder du [`Edit.set_slot`](worlds-and-blocks.md#put-items-back-into-a-container). Den kontrollerar och sätter varje plats för sig, så det kan hända att bara en del av ändringen går igenom.
+
 ## Kasta föremål med ett kommando {#dropping-items-from-a-command}
 
 Med `world_write` kan ett vanligt spelarkommando köa ett enda kast åt den som kör kommandot. `drop_selected` använder `player_drop_slot` på den valda platsen i snabbfältet (0 till 8).

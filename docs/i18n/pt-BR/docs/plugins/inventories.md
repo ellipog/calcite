@@ -675,6 +675,49 @@ pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiEr
 
 A consulta mantém o plano intacto e não reserva nada. Chame `build` para verificar o tamanho da solicitação. Envie para o mesmo jogador e confira `player_item_sequence` depois. A troca ainda pode falhar se um slot tiver mudado ou se uma recompensa estiver vinculada a outra pessoa.
 
+### Editar um inventário inteiro {#editing-a-whole-inventory}
+
+`InventoryEdit`, em `calcite.storage_plan`, planeja mudanças em todos os espaços de um inventário, e `apply` as grava na mesma chamada. Use `of_player` para os 41 espaços de um jogador e `read` para qualquer outro handle em que a chamada possa gravar, como o de `"container_open"` ou o de um contêiner virtual. Ele exige `world_write`, mas nenhum comando nem uso de item. Declare a API 1.56 ou uma mais recente: uma versão anterior oculta do plugin os encantamentos inativos, e eles podem se perder na edição.
+
+```calx
+import calcite.{AbiError, Inventory, Player, RegionCtx}
+import calcite.items.{new_item}
+import calcite.storage_plan.{InventoryEdit}
+
+/// Takes the whole price or nothing.
+pub fn charge(ctx: RegionCtx, player: Player, price: u32) -> bool ! AbiError {
+    var bag = try InventoryEdit.of_player(ctx, player)
+    if (try bag.take(ctx, try new_item("emerald"), price)) != 0 { return false }
+    _ = try bag.apply(ctx)
+    return true
+}
+
+/// Fills a container with bread. Returns how much didn't fit.
+pub fn restock(ctx: RegionCtx, chest: Inventory) -> u32 ! AbiError {
+    var edit = try InventoryEdit.read(ctx, chest)
+    let left = try edit.add(ctx, try new_item("bread"), 200)
+    _ = try edit.apply(ctx)
+    return left
+}
+```
+
+| Método | O que faz |
+| --- | --- |
+| `add(ctx, item, n)` | Coloca os itens primeiro nas pilhas correspondentes e depois em espaços vazios. Devolve quantos não couberam. |
+| `take(ctx, item, n)`, `take_anywhere(ctx, item, n)` | Retira os itens correspondentes na ordem dos espaços. Devolve quantos faltaram. Só `take_anywhere` também olha a armadura e a mão secundária. |
+| `clear_type(id)`, `clear_exact(ctx, item)` | Esvazia os espaços com este item, quaisquer que sejam os dados, ou só aqueles cuja pilha inteira é igual, incluindo a quantidade. |
+| `clear()`, `clear_storage()` | Esvazia todos os espaços ou todos os de armazenamento. |
+| `set(slot, stack)`, `set_contents(stacks)`, `set_storage_contents(stacks)` | Substitui um espaço, todos ou só os de armazenamento. Uma lista mais curta esvazia o resto. Uma mais longa falha com `bad_argument`. |
+| `stack(slot)`, `contents()`, `storage_contents()`, `stock(ctx, item)` | Lê o inventário com as mudanças planejadas. |
+
+O armazenamento são os espaços 0 a 35 de um jogador e todos os espaços de qualquer outro inventário. `add`, `take`, `clear_type`, `clear_exact` e `stock` se limitam a ele. Os itens correspondem e se empilham como em `StoragePlan`. Uma pilha maior do que o item permite fica como está até que algo seja retirado dela. `of_player` reserva os cinco últimos espaços para equipamento. Só um plano de `of_player` pode usar `transaction()`. Por padrão, `read` trata todos os espaços como armazenamento, inclusive os 41 de um funil aberto. Passe `storage` para dizer quantos dos primeiros espaços são de armazenamento e `maximum` para limitar as pilhas que `add` forma.
+
+`apply` grava todos os espaços alterados ou nenhum. Falha com `conflict` se esta chamada mudou algum deles desde a leitura, com `denied` para um inventário somente leitura e com `bad_argument` para um item vinculado que não pode ir para lá. Uma edição de uma chamada anterior falha com `stale_handle`. Se precisar de um recibo, passe `transaction()` para `player_item_transaction`.
+
+Se uma gravação em um menu monitorado falhar, o servidor descarta a edição. Nesse caso, `inventory_size` e `inventory_get` retornam `conflict` para esse identificador. Inicie outra edição em uma chamada posterior.
+
+Não mova itens entre um jogador e um contêiner em `"container_open"`. Se o contêiner não abrir, as mudanças dele são descartadas e as do jogador não. O mesmo vale para um contêiner virtual cuja tela feche antes. Para um contêiner que ninguém está abrindo, use [`Edit.set_slot`](worlds-and-blocks.md#put-items-back-into-a-container). Ele verifica e altera cada espaço separadamente, então pode ser que só parte da mudança seja aplicada.
+
 ## Arremessar itens por comando {#dropping-items-from-a-command}
 
 Com `world_write`, um comando comum de jogador pode colocar na fila um único arremesso para quem o executa. `drop_selected` usa `player_drop_slot` no slot selecionado da hotbar (de 0 a 8).
