@@ -1327,11 +1327,23 @@ impl EntityStore {
     }
 }
 
+// Cache the most recently inserted ID at each slot. Entity IDs keep rising on a
+// running server, but nearby IDs still land in consecutive slots. The live map
+// covers collisions and remains the source for iteration and owner handoff.
+const HANDLE_SLOTS: usize = 8192
+// An unused slot has no live IDs. After removal another ID can still be in the live map.
+const UNUSED_ROW: i32 = -1
+const CHECK_LIVE: i32 = -2
+
+fn handle_slot(id: i32) -> usize {
+    return usize(u32.wrap(id)) & (HANDLE_SLOTS - 1)
+}
+
 // A removal is immediate for the owner and coordinator. Other owners can
 // still follow a reference into the frozen rows until the end of the tick.
 struct Handles {
     live: OpenHashMap<i32, usize> = OpenHashMap<i32, usize>()
-    fast: List<i32> = List<i32>()
+    fast: List<(i32, i32)> = List<(i32, i32)>()
     departed: Map<i32, (usize, usize)> = Map<i32, (usize, usize)>()
     departed_uuid: Map<(i64, i64), (i32, usize)> = Map<(i64, i64), (i32, usize)>()
     reader: usize? = none
@@ -1340,51 +1352,35 @@ struct Handles {
 impl Handles {
     fn put_live(mut self, id: i32, i: usize) {
         self.live.insert(id, i)
-        if id >= 0 {
-            let u = usize.wrap(id)
-            if u < 8192usize {
-                while self.fast.len() <= u {
-                    self.fast.push(-1)
-                }
-                self.fast[u] = i32.wrap(i)
-            }
+        let slot = handle_slot(id)
+        while self.fast.len() <= slot {
+            self.fast.push((0, UNUSED_ROW))
         }
+        let row = if i > usize.wrap(i32.MAX) { CHECK_LIVE } else { i32.wrap(i) }
+        self.fast[slot] = (id, row)
     }
 
     fn remove_live(mut self, id: i32) {
         _ = self.live.remove(id)
-        if id >= 0 {
-            let u = usize.wrap(id)
-            if u < self.fast.len() {
-                self.fast[u] = -1
-            }
+        let slot = handle_slot(id)
+        if slot < self.fast.len() and self.fast[slot].0 == id {
+            self.fast[slot] = (0, CHECK_LIVE)
         }
     }
 
     fn clear_live(mut self) {
         self.live.clear()
-        for i in 0..self.fast.len() {
-            self.fast[i] = -1
-        }
+        self.fast.clear()
     }
 
     fn get(self, id: i32) -> usize? {
-        if id >= 0 {
-            let u = usize.wrap(id)
-            if u < 8192usize {
-                if u < self.fast.len() {
-                    let v = self.fast[u]
-                    if v >= 0 {
-                        return some(usize.wrap(v))
-                    }
-                }
-                let k = self.reader else return none
-                let (owner, i) = self.departed.get(id) else return none
-                return if owner != k { some(i) } else { none }
+        let slot = handle_slot(id)
+        if slot < self.fast.len() {
+            let (key, row) = self.fast[slot]
+            if key == id and row >= 0 { return some(usize.wrap(row)) }
+            if row != UNUSED_ROW {
+                if let i = self.live.get(id) { return some(i) }
             }
-        }
-        if let i = self.live.get(id) {
-            return some(i)
         }
         let k = self.reader else return none
         let (owner, i) = self.departed.get(id) else return none
@@ -2048,6 +2044,159 @@ fn row_reach<B: EntityTicking>(e: Entity, b: Body, moves: f64, lf: LivingFacts, 
     return r
 }
 
+// Equal stacks must land in the same group. A match still needs next_merge
+// to check the full stack, including colors, inactive components and any hash collisions.
+fn merge_key(item: ItemEntity) -> i32 {
+    var key = 0
+    if let (hi, lo) = item.target {
+        let both = hi ^ lo
+        key = i32.wrap(both ^ (both >> 32))
+    }
+    let Tag.Compound(fields) = item.stack else return key
+    if let Tag.Str(id) = fields.find("id") {
+        if id != "minecraft:air" { key = key ^ id.java_hash() }
+    }
+    if let patch = fields.find("components") {
+        key = key.wrapping_add(merge_part(patch, 32))
+    }
+    return key
+}
+
+// Split the budget evenly to bound work on nested containers. Compounds can
+// come in any order, so neither the budget nor the sum depends on that order.
+// Ignore color values since "red" and "#FF5555" can describe the same text.
+fn merge_part(t: Tag, budget: usize) -> i32 {
+    return match t {
+        Tag.Str(s) => s.java_hash(),
+        Tag.Int(i) => i,
+        Tag.Long(n) => i32.wrap(n ^ (n >> 32)),
+        Tag.Byte(b) => i32(b),
+        Tag.Short(v) => i32(v),
+        Tag.Compound(m) => {
+            var sum = i32.wrap(m.len())
+            if not m.is_empty() and m.len() < budget {
+                let share = (budget - 1) / m.len()
+                for (k, v) in m {
+                    let part = if k == "color" { 0 } else { merge_part(v, share) }
+                    sum = sum.wrapping_add(k.java_hash().wrapping_mul(31) ^ part)
+                }
+            }
+            sum
+        },
+        Tag.List(values) => {
+            var h = i32.wrap(values.len())
+            let n = values.len().min(budget - 1)
+            if n > 0 {
+                let share = (budget - 1) / n
+                for j in 0usize..n {
+                    h = h.wrapping_mul(31).wrapping_add(merge_part(values[j], share))
+                }
+            }
+            h
+        },
+        _ => 0,
+    }
+}
+
+struct MergeBox {
+    id: i32
+    bounds: Aabb? = none
+    key: i32 = 0
+    count: i32 = 0
+    next: usize? = none
+}
+
+struct MergeGroup {
+    first: usize
+    last: usize
+    first_small: usize? = none
+    least: i32
+    ties: usize = 1usize
+}
+
+impl MergeGroup {
+    fn include(mut self, count: i32) {
+        if count < self.least {
+            self.least = count
+            self.ties = 1usize
+        } else if count == self.least {
+            self.ties += 1
+        }
+    }
+}
+
+struct MergeSection {
+    owner: usize?
+    boxes: List<MergeBox>
+    groups: Map<i32, MergeGroup> = Map<i32, MergeGroup>()
+}
+
+impl MergeSection {
+    fn link(mut self, pos: usize) {
+        let key = self.boxes[pos].key
+        let count = self.boxes[pos].count
+        if let g = mut self.groups.find(key) {
+            self.boxes[g.last].next = some(pos)
+            g.last = pos
+            if count < 64 and g.first_small == none { g.first_small = some(pos) }
+            g.include(count)
+        } else {
+            let small = if count < 64 { some(pos) } else { none }
+            self.groups.insert(key, MergeGroup { first: pos, last: pos, first_small: small, least: count })
+        }
+    }
+
+    // A partial pickup can lower the minimum. A merge can consume the
+    // last small stack in a pile of otherwise incompatible large ones.
+    fn recount(mut self, pos: usize, count: i32) {
+        let old = self.boxes[pos].count
+        if old == count { return }
+        self.boxes[pos].count = count
+        let group = mut self.groups.find(self.boxes[pos].key) else return
+        // Skip the full stacks and holes left by earlier pairs. A pickup
+        // can make one of those stacks eligible again.
+        if count >= 64 and group.first_small == some(pos) {
+            var next = self.boxes[pos].next
+            while let i = next {
+                if self.boxes[i].count < 64 { break }
+                next = self.boxes[i].next
+            }
+            group.first_small = next
+        } else if count < 64 and pos < (group.first_small ?? self.boxes.len()) {
+            group.first_small = some(pos)
+        }
+        if count < old {
+            group.include(count)
+        } else if old == group.least {
+            group.ties -= 1
+            if group.ties == 0 {
+                group.least = i32.MAX
+                var next = some(group.first)
+                while let i = next {
+                    group.include(self.boxes[i].count)
+                    next = self.boxes[i].next
+                }
+            }
+        }
+    }
+
+    fn stack_changed(mut self, pos: usize, item: ItemEntity) {
+        let key = merge_key(item)
+        if self.boxes[pos].key == key {
+            self.recount(pos, item.count())
+            return
+        }
+        self.boxes[pos].count = item.count()
+        // Replacing a stack in place must preserve its original section order.
+        self.boxes[pos].key = key
+        self.groups.clear()
+        for i in 0usize..self.boxes.len() {
+            self.boxes[i].next = none
+            self.link(i)
+        }
+    }
+}
+
 // The sections a search box takes in, both ends included.
 struct SectionSpan {
     x0: i32
@@ -2390,12 +2539,24 @@ pub fn materialize_deferred_entity_tags(items: List<DeferredEntityItem>) -> List
     return tags
 }
 
-// A mob's row is stable during selection and ordinary velocity pushes. After
-// damage or special contacts the general loop looks it up again by ID.
+// A mob's row is stable during selection and ordinary velocity pushes.
+// After waking a sleeper or a special contact, look it up again by ID.
 enum PushTarget {
     Mob(usize),
     Player(f64, f64),
     Vehicle,
+}
+
+// The fields one minecart needs from the other during a push.
+struct CartPush {
+    x: f64
+    z: f64
+    vx: f64
+    vz: f64
+    y_rot: f32
+    no_physics: bool
+    furnace: bool
+    carries: bool
 }
 
 // Neighbors in one push query often stand in the same block or chunk. These
@@ -2429,39 +2590,202 @@ impl PushBlocks {
 
     // Only a positive hit can replace floor + saturate. Anything outside
     // the exact unit cell uses the original conversion and chunk checks.
-    fn in_air(self, body: Body) -> bool {
+    fn in_clear_block(self, x: f64, y: f64, z: f64) -> bool {
         if self.mixed or self.ticks != some(true) {
             return false
         }
         if let (pos, value) = self.cell {
-            if value == 0 and inside_cell(body, pos) {
+            if value == 0 and inside_cell(x, y, z, pos) {
                 return true
             }
         }
         if let (pos, value) = self.previous {
-            return value == 0 and inside_cell(body, pos)
+            return value == 0 and inside_cell(x, y, z, pos)
         }
         return false
     }
 
-    fn state<B: CollisionBlocks>(mut self, blocks: B, pos: (i32, i32, i32)) -> u32 {
-        if self.mixed {
-            return blocks.collision_state(pos.0, pos.1, pos.2) ?? 0
-        }
-        if let (last, value) = self.cell {
-            if last == pos {
-                return value
+    // Only climbable blocks and open trapdoors need another check.
+    // Treat water like air for ordinary mobs. Keep one answer per
+    // block only while all the reads are in the same chunk.
+    fn climb_state<B: CollisionBlocks>(mut self, blocks: B, pos: (i32, i32, i32), lf: LivingFacts, f: Facts) -> u32 {
+        if not self.mixed {
+            if let (last, value) = self.cell {
+                if last == pos { return value }
+            }
+            if let (last, value) = self.previous {
+                if last == pos { return value }
             }
         }
-        if let (last, value) = self.previous {
-            if last == pos {
-                return value
-            }
+        let block = blocks.collision_state(pos.0, pos.1, pos.2) ?? 0
+        let value = if block != 0 and (f.in_set(block, lf.climbable) or lf.is_open_trapdoor(f, block)) { block } else { 0 }
+        if not self.mixed {
+            self.previous = self.cell
+            self.cell = some((pos, value))
         }
-        let value = blocks.collision_state(pos.0, pos.1, pos.2) ?? 0
-        self.previous = self.cell
-        self.cell = some((pos, value))
         return value
+    }
+}
+
+// With fewer neighbors a linear scan is cheaper. Each group of 64 slots has
+// 32 X masks, 32 Z masks and one for entries we cannot rule out.
+const PUSH_GRID_MIN: usize = 128
+const PUSH_BINS: usize = 32
+const PUSH_MASKS: usize = PUSH_BINS * 2 + 1
+
+// For a crowded section, one bit per slot in section order. A box sets a bit
+// for each half block it spans in X and Z. The intersection can only rule rows
+// out. The remaining rows still go through the exact box and player checks.
+struct PushGrid {
+    stacks: PushStacks = PushStacks()
+    key: i64? = none
+    count: usize = 0
+    words: List<u64> = List<u64>()
+    changed: List<usize> = List<usize>()
+}
+
+fn push_bin(x: f64, start: i32) -> usize {
+    return usize.wrap(i32.saturate((x * 2.0).floor() - f64(start) * 2.0).max(0).min(31))
+}
+
+impl PushGrid {
+    fn reset(mut self) {
+        self.key = none
+        self.changed.clear()
+    }
+
+    fn mark(mut self, pos: usize, sec: List<(i32, u32)>, hot: List<EntityHot>, players: OpenHashSet<i32>, x: i32, z: i32) {
+        let (id, cached) = sec[pos]
+        if id == i32.MIN { return }
+        let i = usize(cached)
+        let word = (pos >> 6) * PUSH_MASKS
+        let bit = 1u64 << (pos & 63)
+        if i < hot.len() and hot[i].valid and hot[i].entity_id == id and hot[i].kind_bit == 8 and hot[i].has_sec and self.key == some(hot[i].sec_key) {
+            let h = hot[i]
+            if h.min_x <= h.max_x and h.min_z <= h.max_z {
+                let x0 = push_bin(h.min_x, x)
+                let x1 = push_bin(h.max_x, x)
+                let z0 = push_bin(h.min_z, z)
+                let z1 = push_bin(h.max_z, z)
+                if self.stacks.possible { self.stacks.change(pos, h, x0 >> 1, x1 >> 1, z0 >> 1, z1 >> 1) }
+                for cell in x0..=x1 {
+                    self.words[word + cell] |= bit
+                }
+                for cell in z0..=z1 {
+                    self.words[word + PUSH_BINS + cell] |= bit
+                }
+                return
+            }
+        }
+        // Players, vehicles and any unknown slot are always candidates.
+        self.words[word + 2 * PUSH_BINS] |= bit
+        if not players.contains(id) and not (i < hot.len() and hot[i].valid and hot[i].entity_id == id and (hot[i].kind_bit == 1 or hot[i].kind_bit == 2)) {
+            self.stacks.possible = false
+        }
+    }
+
+    fn prepare(mut self, key: i64, count_stack: bool, sections: OpenHashMap<i64, List<(i32, u32)>>, hot: List<EntityHot>, players: OpenHashSet<i32>, x: i32, z: i32) {
+        let sec = sections.find(key) else return
+        if sec.len() < PUSH_GRID_MIN { return }
+        if self.key != some(key) or self.count > sec.len() {
+            self.key = some(key)
+            self.count = 0
+            self.changed.clear()
+            self.words.clear()
+            self.stacks.begin(count_stack)
+        }
+        // Each drop or new arrival appends one slot. A section compaction
+        // resets the grid instead, because it renumbers the remaining slots.
+        if self.count < sec.len() {
+            let groups = (sec.len() + 63) >> 6
+            if self.stacks.possible {
+                while self.stacks.members.len() < sec.len() { self.stacks.members.push(NO_PUSH_COLUMN) }
+            }
+            while self.words.len() < groups * PUSH_MASKS { self.words.push(0u64) }
+            for pos in self.count..sec.len() { self.mark(pos, sec, hot, players, x, z) }
+            self.count = sec.len()
+        }
+        // Old bits can only give extra candidates. Rebuild at the next tick.
+        while let pos = self.changed.pop() { self.mark(pos, sec, hot, players, x, z) }
+    }
+}
+
+// Mobs at exactly the same point cannot push each other. They still
+// count for cramming. Keep a count per column so a second pen in the
+// same section does not force the first one to check every pair.
+struct PushColumn {
+    center: (f64, f64, f64)? = none
+    live: usize = 0
+    mixed: bool = false
+}
+
+const NO_PUSH_COLUMN: u16 = 256
+
+fn push_column(x: f64, z: f64) -> usize {
+    return usize.wrap((i32.saturate(x.floor()) & 15) * 16 + (i32.saturate(z.floor()) & 15))
+}
+
+struct PushStacks {
+    possible: bool = false
+    columns: List<PushColumn> = List<PushColumn>()
+    // One column per section slot, so a move or removal can undo its count.
+    members: List<u16> = List<u16>()
+}
+
+impl PushStacks {
+    fn begin(mut self, count_stack: bool) {
+        self.possible = count_stack
+        self.members.clear()
+        self.columns.clear()
+        if count_stack {
+            self.columns.reserve(256)
+            for _ in 0..256 { self.columns.push(PushColumn()) }
+        }
+    }
+
+    fn forget(mut self, pos: usize) {
+        if pos >= self.members.len() { return }
+        let column = self.members[pos]
+        if column != NO_PUSH_COLUMN {
+            self.columns[usize(column)].live -= 1
+            self.members[pos] = NO_PUSH_COLUMN
+        }
+    }
+
+    fn change(mut self, pos: usize, h: EntityHot, x0: usize, x1: usize, z0: usize, z1: usize) {
+        self.forget(pos)
+        if h.dead_for_push { return }
+        let p = (h.x, h.y, h.z)
+        let plain = h.plain_push and h.min_x < h.x and h.max_x > h.x and h.min_z < h.z and h.max_z > h.z and h.min_y <= h.y and h.max_y > h.y
+        // Mark every column the box touches, but count each mob only
+        // where its center is. A mixed column keeps the full search
+        // for the rest of the tick, even if the other mob moves away.
+        for x in x0..=x1 {
+            for z in z0..=z1 {
+                let cell = x * 16 + z
+                if not plain or (self.columns[cell].center != none and self.columns[cell].center != some(p)) {
+                    self.columns[cell].mixed = true
+                } else {
+                    self.columns[cell].center = some(p)
+                }
+            }
+        }
+        let column = push_column(h.x, h.z)
+        if plain and not self.columns[column].mixed and self.columns[column].center == some(p) {
+            self.members[pos] = u16.wrap(column)
+            self.columns[column].live += 1
+        }
+    }
+
+    // A hit can move the pusher. Keep the original targets in section order.
+    fn targets(self, sec: List<(i32, u32)>, except: i32, column: usize, out: mut List<(i32, PushTarget)>) {
+        out.reserve(self.columns[column].live)
+        for pos in 0..self.members.len() {
+            if usize(self.members[pos]) == column {
+                let (id, row) = sec[pos]
+                if id != except { out.push((id, PushTarget.Mob(usize(row)))) }
+            }
+        }
     }
 }
 
@@ -2573,6 +2897,28 @@ struct MobWatch {
     villager: u64 = 0u64
 }
 
+// Only matching values can merge. A wrapped ID difference divisible by
+// 40 must also be divisible by 8, even across the signed integer boundary.
+struct OrbLane {
+    slots: Map<i32, List<usize>> = Map<i32, List<usize>>()
+}
+
+impl OrbLane {
+    fn add(mut self, pos: usize, value: i32?) {
+        let v = value else return
+        if let slots = mut self.slots.find(v) {
+            slots.push(pos)
+        } else {
+            self.slots.insert(v, [pos])
+        }
+    }
+}
+
+struct OrbGroups {
+    owner: usize?
+    lanes: List<OrbLane> = List<OrbLane>()
+}
+
 // The most one orb can be worth: its value is saved as a short.
 const MOST_ORB_VALUE: i64 = 32767
 
@@ -2583,6 +2929,8 @@ fn orb_worth(orb: ExperienceOrb) -> i64 {
 }
 
 pub struct Entities {
+    push_grids: List<PushGrid> = List<PushGrid>()
+    push_sections: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
     /// How far past its box an orb looks for others to merge with, in blocks, and whether those of
     /// any value merge into one worth the total. Vanilla's half a block, and no.
     pub orb_distance: f64 = 0.5
@@ -2713,7 +3061,7 @@ pub struct Entities {
     section_live: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
     // Built only for crowded sections doing item merges this tick. Keep section order:
     // the first stack that fits can change which entity survives (CAL-1652).
-    merge_boxes: Map<i64, List<(i32, Aabb?)>> = Map<i64, List<(i32, Aabb?)>>()
+    merge_boxes: Map<i64, MergeSection> = Map<i64, MergeSection>()
     merge_place: Map<i32, usize> = Map<i32, usize>()
     // Live item entity IDs currently indexed in `sections` for O(1) empty-item short-circuits.
     item_in_section: OpenHashSet<i32> = OpenHashSet<i32>()
@@ -2731,6 +3079,8 @@ pub struct Entities {
     shulker_bullet_ids: List<i32> = List<i32>()
     // Per-handle cached index into `players` for sound upper-bound despawn checks.
     near_hint: List<u16> = List<u16>()
+    // Positions in non_player_sections, in arrival order within each orb ID group.
+    orb_merge_slots: Map<i64, OrbGroups> = Map<i64, OrbGroups>()
     np_section_pos: OpenHashMap<i32, usize> = OpenHashMap<i32, usize>()
     np_section_live: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
     non_player_chunk_sections: OpenHashMap<i64, List<i64>> = OpenHashMap<i64, List<i64>>()
@@ -3596,6 +3946,18 @@ impl Entities {
     }
 
     fn invalidate_hot(mut self, i: usize) {
+        // A push reads the live rows, so remember each box that can
+        // change before the next search. Velocity alone does not move it.
+        if not self.push_sections.is_empty() and i < self.hot.len() {
+            let h = self.hot[i]
+            if h.valid and h.kind_bit == 8 and h.has_sec {
+                if let grid = self.push_sections.get(h.sec_key) {
+                    if let pos = self.section_pos.get(h.entity_id) {
+                        self.push_grids[grid].changed.push(pos)
+                    }
+                }
+            }
+        }
         if i < self.hot.len() {
             self.hot[i].valid = false
         }
@@ -3831,6 +4193,7 @@ impl Entities {
     /// Test-only: makes the hot row of each row that has none (`some(true)`) or takes every one away
     /// (`some(false)`), and gives how many rows have one then (CAL-2768).
     pub fn hot_rows(mut self, made: bool?) -> usize {
+        self.push_sections.clear()
         var known = 0usize
         for i in 0..self.hot.len() {
             if made == some(false) {
@@ -6912,7 +7275,7 @@ impl Entities {
             match e.value! {
                 Entity.Item(i) => {
                     if not i.body.removed {
-                        w.items.push(ReachedItem { id: i.body.id, bounds: i.body.bounding_box(), stack: some(i.stack.copy()), order: self.order_of(i.body.id), empty: i.is_empty() })
+                        w.items.push(self.hopper_item(i, i.body.bounding_box()))
                     }
                 },
                 Entity.Cart(c) => {
@@ -6995,6 +7358,30 @@ impl Entities {
         return self.hopper_world_near_swept(positions, candidates != none and limit <= 8)
     }
 
+    /// When an item enters a hopper, it can only take that item. It can
+    /// still push into a cart or a boat before it does so (CAL-277).
+    pub fn hopper_world_for_item(self, pos: BlockPos, id: i32) -> HopperWorld {
+        return self.hopper_world_near_per_position([pos], self.len(), some(id))
+    }
+
+    fn hopper_contact(self, id: i32, positions: List<BlockPos>) -> ReachedItem? {
+        let key = self.section_of.get(id) else return none
+        if id == -1 or not self.chunk_accessible(section_chunk(key).pack()) { return none }
+        let idx = self.at.get(id) else return none
+        let e = self.stores[self.source(idx)].rows[self.offset[idx]] else return none
+        if let Entity.Item(i) = e.value {
+            let bounds = i.body.bounding_box()
+            if not i.body.removed and intersects_hopper_positions(bounds, positions) {
+                return some(self.hopper_item(i, bounds))
+            }
+        }
+        return none
+    }
+
+    fn hopper_item(self, i: ItemEntity, bounds: Aabb) -> ReachedItem {
+        return ReachedItem { id: i.body.id, bounds: bounds, stack: some(i.stack.copy()), order: self.order_of(i.body.id), empty: i.is_empty() }
+    }
+
     /// `hopper_world_near` without its items, for droppers and crafters, which only ever put things in
     /// a container entity: every shot has it made again, so nothing is looked through where no cart
     /// or boat is within `reach`, the box about what all `positions` reach, `hopper_reach_of`.
@@ -7032,15 +7419,24 @@ impl Entities {
         return self.hopper_world_near_per_position(positions, self.len())
     }
 
-    fn hopper_world_near_per_position(self, positions: List<BlockPos>, limit: usize) -> HopperWorld {
+    fn hopper_world_near_per_position(self, positions: List<BlockPos>, limit: usize, contact: i32? = none) -> HopperWorld {
         var w = HopperWorld()
         w.noting = self.noting
         w.noting_held = self.noting_held
         if positions.is_empty() or limit == 0 {
             return w
         }
+        var kinds = 1 | CARTS | BOATS
+        if let id = contact {
+            // While owners are ticking, the section search decides which
+            // rows are visible. Even then, copy only the drop that entered.
+            if self.hopper_candidate_count() != none and self.thrown_off.is_empty() {
+                if let item = self.hopper_contact(id, positions) { w.items.push(item) }
+                if self.cart_ids.is_empty() and self.collider_ids.is_empty() { return w }
+                kinds = CARTS | BOATS
+            }
+        }
         var seen = OpenHashSet<i32>()
-        let kinds = 1 | CARTS | BOATS
         for p in positions {
             if w.items.len() + w.boxes.len() == limit {
                 break
@@ -7062,8 +7458,8 @@ impl Entities {
                 let e = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
                 match e.value! {
                     Entity.Item(i) => {
-                        if not i.body.removed {
-                            w.items.push(ReachedItem { id: i.body.id, bounds: i.body.bounding_box(), stack: some(i.stack.copy()), order: self.order_of(i.body.id), empty: i.is_empty() })
+                        if not i.body.removed and (contact == none or contact == some(id)) {
+                            w.items.push(self.hopper_item(i, i.body.bounding_box()))
                         }
                     },
                     Entity.Cart(c) => {
@@ -7189,7 +7585,7 @@ impl Entities {
                 match e.value! {
                     Entity.Item(i) => {
                         if not i.body.removed {
-                            w.items.push(ReachedItem { id: i.body.id, bounds: bounds, stack: some(i.stack.copy()), order: self.order_of(i.body.id), empty: i.is_empty() })
+                            w.items.push(self.hopper_item(i, bounds))
                         }
                     },
                     Entity.Cart(c) => {
@@ -7880,10 +8276,8 @@ impl Entities {
     /// Whether the entity `id` is here and a boat or a raft (CAL-315).
     /// Whether the entity `id` is a minecart here (CAL-315).
     pub fn is_cart(self, id: i32) -> bool {
-        if not self.at.contains(id) {
-            return false
-        }
-        let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else return false
+        let i = self.at.get(id) else return false
+        let slot = self.stores[self.source(i)].rows[self.offset[i]] else return false
         return match slot.value! {
             Entity.Cart(_) => true,
             _ => false,
@@ -7943,10 +8337,8 @@ impl Entities {
     }
 
     pub fn is_boat(self, id: i32) -> bool {
-        if not self.at.contains(id) {
-            return false
-        }
-        let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else return false
+        let i = self.at.get(id) else return false
+        let slot = self.stores[self.source(i)].rows[self.offset[i]] else return false
         return match slot.value! {
             Entity.Boat(_) => true,
             _ => false,
@@ -11784,18 +12176,33 @@ impl Entities {
 
     /// Puts back an item `lend` took out, moving it to the section it's in now.
     pub fn give_back(mut self, e: own ItemEntity) {
-        let id = e.body.id
-        if not self.at.contains(id) {
-            return
-        }
-        let i = self.at[id]
-        let key = section_key(e.body.x, e.body.y, e.body.z)
-        let removed = e.body.removed
-        self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Item(e)))
+        let i = self.at.get(e.body.id) else return
+        self.put_item_box(i, box_entity(Entity.Item(e)), false)
+    }
+
+    // A merge only changes counts, age and pickup delay. Reuse the two
+    // boxes and their keys. A stack returned by a caller can be a new item.
+    fn put_item_box(mut self, i: usize, bx: own Box<Entity?>, merged: bool) {
+        let (id, key, removed) = if let Entity.Item(e) = bx.value {
+            let id = e.body.id
+            let key = section_key(e.body.x, e.body.y, e.body.z)
+            let removed = e.body.removed
+            if not removed and not self.merge_place.is_empty() {
+                if let pos = self.merge_place.get(id) {
+                    if self.section_of[id] == key {
+                        if merged {
+                            self.merge_boxes[key].recount(pos, e.count())
+                        } else {
+                            self.merge_boxes[key].stack_changed(pos, e)
+                        }
+                    }
+                }
+            }
+            (id, key, removed)
+        } else { panic("expected an item") }
+        self.stores[self.home[i]].rows[self.offset[i]] = some(bx)
         self.hopper_gen += 1
-        if not removed {
-            self.move_section(id, key)
-        }
+        if not removed { self.move_section(id, key) }
     }
 
     /// Takes the orb `id` out to be worked on, as `lend` takes an item.
@@ -11813,14 +12220,21 @@ impl Entities {
 
     /// Puts back an orb `lend_orb` took out, as `give_back` puts back an item.
     pub fn give_back_orb(mut self, o: own ExperienceOrb) {
-        let id = o.body.id
-        if not self.at.contains(id) {
-            return
+        let i = self.at.get(o.body.id) else return
+        // A caller can replace the value while the orb is out on loan.
+        if not self.orb_merge_slots.is_empty() {
+            if let key = self.section_of.get(o.body.id) {
+                _ = self.orb_merge_slots.remove(key)
+            }
         }
-        let i = self.at[id]
-        let key = section_key(o.body.x, o.body.y, o.body.z)
-        let removed = o.body.removed
-        self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Orb(o)))
+        self.put_orb_box(i, box_entity(Entity.Orb(o)))
+    }
+
+    fn put_orb_box(mut self, i: usize, bx: own Box<Entity?>) {
+        let (id, key, removed) = if let Entity.Orb(o) = bx.value {
+            (o.body.id, section_key(o.body.x, o.body.y, o.body.z), o.body.removed)
+        } else { panic("expected an orb") }
+        self.stores[self.home[i]].rows[self.offset[i]] = some(bx)
         if not removed {
             self.move_section(id, key)
         }
@@ -16704,7 +17118,7 @@ impl Entities {
                 // whether it was taken or not, `Entity.move`'s (CAL-1106).
                 var acted = List<Acted>()
                 var after = List<usize>()
-                for (a, heard) in back.body.take_stepped(f, mut sounds) {
+                for (a, heard) in back.body.take_stepped(f, t.sounds, mut sounds) {
                     acted.push(a.copy())
                     after.push(heard)
                 }
@@ -17935,6 +18349,7 @@ impl Entities {
                 let m = unbox_mob(__mb210)
                 var t = m
                 look_toward(mut t.living, look)
+                t.override_look_control = true
                 Entity.Mob(box_mob(t))
             },
             Entity.Stand(__sb211) => {
@@ -18008,6 +18423,9 @@ impl Entities {
                 let m = unbox_mob(__mb214)
                 var t = m
                 turn_living(mut t.living, turn, look)
+                if turn != none or look != none {
+                    t.override_look_control = true
+                }
                 Entity.Mob(box_mob(t))
             },
             Entity.Stand(__sb215) => {
@@ -19787,6 +20205,10 @@ impl Entities {
     // among the rest, whose box the caller tests (CAL-201).
     /// Zero-allocation check for any local mob, boat, or minecart intersecting `b` (excluding `except`).
     pub fn any_pushable_in(self, b: Aabb, except: i32) -> bool {
+        return self.any_pushable_outside(b, except, none)
+    }
+
+    fn any_pushable_outside(self, b: Aabb, except: i32, skip: i64?) -> bool {
         if self.non_player_sections.is_empty() {
             return false
         }
@@ -19803,6 +20225,7 @@ impl Entities {
             for sx in x0..=x1 {
                 for sz in z0..=z1 {
                     let key = pack(sx, y0, sz)
+                    if skip == some(key) { continue }
                     let sec = self.non_player_sections.find(key) else continue
                     var acc_checked = false
                     var acc_ok = false
@@ -19879,6 +20302,7 @@ impl Entities {
                     if sy < y0 or sy > y1 {
                         continue
                     }
+                    if skip == some(key) { continue }
                     let sec = self.non_player_sections.find(key) else continue
                     for (id, _, cached_idx) in sec {
                         if id == i32.MIN or id == except or (has_thrown and self.thrown_off.contains(id)) {
@@ -20075,7 +20499,7 @@ impl Entities {
         return self.found_in(b, except, kinds, false, merging, filter_player_push)
     }
 
-    fn found_in(self, b: Aabb, except: i32, kinds: i32, remote: bool, merging: bool = false, filter_player_push: bool = false) -> List<i32> {
+    fn found_in(self, b: Aabb, except: i32, kinds: i32, remote: bool, merging: bool = false, filter_player_push: bool = false, orb_value: i32? = none) -> List<i32> {
         var out = List<i32>()
         if not remote and kinds == 1 and self.item_in_section.is_empty() {
             return out
@@ -20108,16 +20532,16 @@ impl Entities {
             columns.sort_by_key(|c| (c.0, c.1 < 0, c.1))
             for (x, z) in columns {
                 if x < x0 or x > x1 or z < z0 or z > z1 { continue }
-                self.found_over(b, x, x, z, z, except, kinds, remote, merging, filter_player_push, mut out)
+                self.found_over(b, x, x, z, z, except, kinds, remote, merging, filter_player_push, orb_value, mut out)
             }
             return out
         }
-        self.found_over(b, x0, x1, z0, z1, except, kinds, remote, merging, filter_player_push, mut out)
+        self.found_over(b, x0, x1, z0, z1, except, kinds, remote, merging, filter_player_push, orb_value, mut out)
         return out
     }
 
     // `found_in` over the chunks from `x0`, `z0` to `x1`, `z1`, added to `out`.
-    fn found_over(self, b: Aabb, x0: i32, x1: i32, z0: i32, z1: i32, except: i32, kinds: i32, remote: bool, merging: bool, filter_player_push: bool, out: mut List<i32>) {
+    fn found_over(self, b: Aabb, x0: i32, x1: i32, z0: i32, z1: i32, except: i32, kinds: i32, remote: bool, merging: bool, filter_player_push: bool, orb_value: i32?, out: mut List<i32>) {
         let y0 = section(b.min_y - 4.0)
         let y1 = section(b.max_y + 0.0)
         let non_player_only = not remote and (kinds & PLAYERS) == 0
@@ -20161,12 +20585,16 @@ impl Entities {
                         if non_player_only {
                             if let sec = self.non_player_sections.find(key) {
                                 if self.chunk_accessible(ck) {
+                                    if let value = orb_value {
+                                        self.scan_merge_orbs(key, sec, b, except, value, has_thrown, plain_source, all_local, mut out)
+                                        continue
+                                    }
                                     self.scan_found_section_np(sec, b, except, kinds, has_thrown, plain_source, all_local, mut out)
                                 }
                             }
                         } else if let sec = self.sections.find(key) {
                             if self.chunk_accessible(ck) {
-                                self.scan_found_section_cached(sec, b, except, kinds, false, has_thrown, has_players, plain_source, all_local, filter_player_push, mut out)
+                                self.scan_found_section_cached(sec, b, except, kinds, false, has_thrown, has_players, plain_source, all_local, filter_player_push, mut out, some(key))
                             }
                         }
                     } else if non_player_only and not merging {
@@ -20186,6 +20614,10 @@ impl Entities {
                                 continue
                             }
                             let sec = self.non_player_sections.find(key) else continue
+                            if let value = orb_value {
+                                self.scan_merge_orbs(key, sec, b, except, value, has_thrown, plain_source, all_local, mut out)
+                                continue
+                            }
                             self.scan_found_section_np(sec, b, except, kinds, has_thrown, plain_source, all_local, mut out)
                         }
                     } else {
@@ -20205,9 +20637,10 @@ impl Entities {
                                 continue
                             }
                             if merging {
-                                if let boxes = self.merge_boxes.find(key) {
-                                    for (id, bounds) in boxes {
-                                        let other = bounds else continue
+                                if let cache = self.merge_boxes.find(key) {
+                                    for row in cache.boxes {
+                                        let id = row.id
+                                        let other = row.bounds else continue
                                         if other.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) and id != except and not (has_thrown and self.thrown_off.contains(id)) {
                                             let idx = self.at.get(id) else continue
                                             if all_local {
@@ -20221,7 +20654,7 @@ impl Entities {
                                 }
                             }
                             let sec = self.sections.find(key) else continue
-                            self.scan_found_section_cached(sec, b, except, kinds, false, has_thrown, has_players, plain_source, all_local, filter_player_push, mut out)
+                            self.scan_found_section_cached(sec, b, except, kinds, false, has_thrown, has_players, plain_source, all_local, filter_player_push, mut out, some(key))
                         }
                     }
                 }
@@ -20335,7 +20768,116 @@ impl Entities {
         return self.at.get(id)
     }
 
-    fn scan_found_section_cached(self, sec: List<(i32, u32)>, b: Aabb, except: i32, kinds: i32, remote: bool, has_thrown: bool, has_players: bool, plain_source: bool, all_local: bool, filter_player_push: bool, out: mut List<i32>) {
+    fn prepare_push_grid(mut self, idx: usize) -> usize? {
+        if self.mob_ids.len() < PUSH_GRID_MIN or self.debug_no_hot_reads or self.shot_cause != none or not self.thrown_off.is_empty() or not self.reads_hot(idx) or not self.hot[idx].valid or not self.hot[idx].has_sec {
+            return none
+        }
+        let key = self.hot[idx].sec_key
+        if (self.section_live.get(key) ?? 0usize) < PUSH_GRID_MIN { return none }
+        let grid = if let have = self.push_sections.get(key) {
+            have
+        } else {
+            let i = self.push_sections.len()
+            if i == self.push_grids.len() { self.push_grids.push(PushGrid()) }
+            self.push_grids[i].reset()
+            self.push_sections.insert(key, i)
+            i
+        }
+        let ck = section_chunk(key)
+        let count_stack = not self.cut_active and self.area_players.is_empty() and self.running == none
+        self.push_grids[grid].prepare(key, count_stack, self.sections, self.hot, self.players_in, ck.x << 4, ck.z << 4)
+        return some(grid)
+    }
+
+    fn same_push_cell<B: CollisionBlocks + EntityTicking>(self, grid: usize, idx: usize, b: Aabb, single: bool, blocks: B, lf: LivingFacts, f: Facts, players: List<Follower>, nearby: mut PushBlocks) -> bool {
+        if not self.push_grids[grid].stacks.possible or not self.team_rules.is_empty() { return false }
+        let me = self.hot[idx]
+        let column = push_column(me.x, me.z)
+        let here_column = self.push_grids[grid].stacks.columns[column]
+        if here_column.mixed or here_column.live < 2 { return false }
+        let (x, y, z) = here_column.center else return false
+        if not self.section_pos.contains(me.entity_id) or me.x != x or me.y != y or me.z != z { return false }
+        if not (b.min_x < x and b.max_x > x and b.min_z < z and b.max_z > z and b.min_y <= y and b.max_y > y) { return false }
+        for p in players {
+            if let pb = p.pushable {
+                if pb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) { return false }
+            }
+        }
+        let here = (i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()))
+        let key = self.push_grids[grid].key else return false
+        if key != pack(here.0 >> 4, here.1 >> 4, here.2 >> 4) { return false }
+        let chunk = section_chunk(key)
+        if not self.chunk_accessible(chunk.pack()) { return false }
+        for cx in (push_bin(b.min_x, chunk.x << 4) >> 1)..=(push_bin(b.max_x, chunk.x << 4) >> 1) {
+            for cz in (push_bin(b.min_z, chunk.z << 4) >> 1)..=(push_bin(b.max_z, chunk.z << 4) >> 1) {
+                let cell = self.push_grids[grid].stacks.columns[cx * 16 + cz]
+                if cell.mixed or (cell.center != none and cell.center != here_column.center) { return false }
+            }
+        }
+        if not nearby.ticking(blocks, here.0, here.2) or nearby.climb_state(blocks, here, lf, f) != 0 { return false }
+        // At an edge the search reaches other sections. The count covers
+        // only this one. A mob or vehicle next door can still push the stack.
+        return single or not self.any_pushable_outside(b, me.entity_id, some(key))
+    }
+
+    fn stack_targets(self, grid: usize, id: i32, column: usize, order: mut List<(i32, PushTarget)>) {
+        let sec = self.sections.find(self.push_grids[grid].key!) else panic("missing push section")
+        self.push_grids[grid].stacks.targets(sec, id, column, mut order)
+    }
+
+    fn scan_push_grid(self, grid: usize, sec: List<(i32, u32)>, b: Aabb, except: i32, x: i32, z: i32, has_players: bool, plain_source: bool, all_local: bool, out: mut List<i32>) {
+        let x0 = push_bin(b.min_x, x)
+        let x1 = push_bin(b.max_x, x)
+        let z0 = push_bin(b.min_z, z)
+        let z1 = push_bin(b.max_z, z)
+        let local_players = has_players and self.area_players.is_empty() and self.places[0].player_idx_ready
+        let start = out.len()
+        let kinds = 8 | PLAYERS | BOATS | CARTS
+        for group in 0..((sec.len() + 63) >> 6) {
+            let word = group * PUSH_MASKS
+            var xs = self.push_grids[grid].words[word + x0]
+            for bin in (x0 + 1)..=x1 { xs |= self.push_grids[grid].words[word + bin] }
+            var zs = self.push_grids[grid].words[word + PUSH_BINS + z0]
+            for bin in (z0 + 1)..=z1 { zs |= self.push_grids[grid].words[word + PUSH_BINS + bin] }
+            var bits = (xs & zs) | self.push_grids[grid].words[word + 2 * PUSH_BINS]
+            while bits != 0 {
+                let pos = (group << 6) | usize.wrap(bits.trailing_zeros())
+                bits &= bits - 1
+                let (id, cached) = sec[pos]
+                if id == i32.MIN or id == except { continue }
+                let i = usize(cached)
+                if self.reads_hot(i) and self.hot[i].valid and self.hot[i].entity_id == id {
+                    let h = self.hot[i]
+                    if h.min_x < b.max_x and h.max_x > b.min_x and h.min_z < b.max_z and h.max_z > b.min_z and h.min_y < b.max_y and h.max_y > b.min_y and (kinds & h.kind_bit) != 0 and (all_local or not self.nonlocal(i)) {
+                        out.push(id)
+                    }
+                } else {
+                    self.scan_found_entry(id, cached, b, kinds, false, has_players, plain_source, all_local, true, local_players, true, mut out)
+                }
+            }
+        }
+        if self.check_entities {
+            var all = List<i32>()
+            self.scan_found_section_cached(sec, b, except, kinds, false, false, has_players, plain_source, all_local, true, mut all)
+            assert(all.len() + start == out.len(), "push grid changed the number of candidates for {except}")
+            for i in 0..all.len() {
+                assert(all[i] == out[start + i], "push grid changed candidate {i} for {except}")
+            }
+        }
+    }
+
+    fn scan_found_section_cached(self, sec: List<(i32, u32)>, b: Aabb, except: i32, kinds: i32, remote: bool, has_thrown: bool, has_players: bool, plain_source: bool, all_local: bool, filter_player_push: bool, out: mut List<i32>, push_grid_key: i64? = none) {
+        if filter_player_push and kinds == (8 | PLAYERS | BOATS | CARTS) and not remote and not has_thrown and not self.debug_no_hot_reads and self.shot_cause == none and (self.commanding or self.at.reader == self.running) {
+            if let key = push_grid_key {
+                if let grid = self.push_sections.get(key) {
+                    if self.push_grids[grid].key == some(key) and self.push_grids[grid].changed.is_empty() and self.push_grids[grid].count == sec.len() {
+                        let ck = section_chunk(key)
+                        self.scan_push_grid(grid, sec, b, except, ck.x << 4, ck.z << 4, has_players, plain_source, all_local, mut out)
+                        return
+                    }
+                }
+            }
+        }
         let want_players = (kinds & PLAYERS) != 0
         let fast_local_player_push = want_players and has_players and not remote and self.area_players.is_empty() and filter_player_push and self.places[0].player_idx_ready
         // Where every row is this thread's own and none is read from the cut, an entity's hot row
@@ -20886,6 +21428,7 @@ impl Entities {
 
     /// Starts a tick of the entities there are now.
     pub fn begin_tick(mut self) {
+        self.push_sections.clear()
         self.tnt_took = 0
         self.tnt_any = false
         self.tnt_over = false
@@ -24204,7 +24747,7 @@ impl Entities {
         let removed = b.body.removed
         let moved_away = b.body.moved_away
         let riders = not b.body.passengers.is_empty()
-        let b_body_after = b.body.copy()
+        let b_body_after = if removed { some(b.body.copy()) } else { none }
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Boat(b)))
         self.hopper_gen += 1
         if removed {
@@ -24228,7 +24771,7 @@ impl Entities {
                 self.shown_after.push(bubbled_after)
             }
             self.heard = sounds.len()
-            self.boat_pushes_removed(id, b_body_after, near, mine_team, departing, lf, f, m, blocks, players)
+            self.boat_pushes_removed(id, b_body_after!, near, mine_team, departing, lf, f, m, blocks, players)
             self.boat_ejected.clear()
             return
         }
@@ -24266,6 +24809,8 @@ impl Entities {
             self.shown_after.push(bubbled_after)
         }
         self.move_section(id, key)
+        // Where it is now, for its own pushes and those of the rest that tick after it.
+        self.refresh_hot_at(i)
         self.boat_pushes(id, near, steered, lf, f, blocks, players)
         self.boat_ejected.clear()
     }
@@ -24427,6 +24972,7 @@ impl Entities {
             if end_key != key {
                 self.move_section(id, end_key)
             }
+            self.refresh_hot_at(i)
             if takes {
                 let bounds = cbb else return
                 self.hopper_cart_takes_known(id, later, cx, cy, cz, bounds, looted, f, blocks, codecs)
@@ -24492,6 +25038,8 @@ impl Entities {
             return
         }
         self.move_section(id, end_key)
+        // Where its tick left it, for the pushes of the rest that tick after it.
+        self.refresh_hot_at(i)
         self.hopper_cart_takes(id, f, blocks, codecs)
     }
 
@@ -24655,6 +25203,8 @@ impl Entities {
         if ticked.push and self.carts_experimental {
             self.cart_pushes_new(id, lf, f, blocks, codecs, players)
         } else if ticked.push {
+            // Where it is now, for its own pushes.
+            self.refresh_hot_at(i)
             self.cart_pushes(id, lf, f, blocks, players)
         }
         self.thrown_off.clear()
@@ -24708,6 +25258,8 @@ impl Entities {
             return
         }
         self.move_section(id, end_key)
+        // Where its tick left it, for the pushes of the rest that tick after it.
+        self.refresh_hot_at(i)
         self.hopper_cart_takes(id, f, blocks, codecs)
     }
 
@@ -24751,7 +25303,6 @@ impl Entities {
             }
             if live_cart {
                 self.ensure_frozen_handle(idx)
-                self.invalidate_hot(idx)
                 if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
                     if let cx_ev = mut slot.value {
                         match mut cx_ev {
@@ -24803,6 +25354,7 @@ impl Entities {
             for o in self.found(about, -1, CARTS | BOATS) {
                 if self.holds_items(o) {
                     container = true
+                    break
                 }
             }
         }
@@ -24889,7 +25441,6 @@ impl Entities {
                 self.ensure_frozen_handle(idx)
                 var edited = false
                 var at: (f64, f64, f64) = (0.0, 0.0, 0.0)
-                self.invalidate_hot(idx)
                 if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
                     if let cx_ev = mut slot.value {
                         match mut cx_ev {
@@ -24999,7 +25550,6 @@ impl Entities {
                 self.ensure_frozen_handle(idx)
                 var edited = false
                 var at: (f64, f64, f64) = (0.0, 0.0, 0.0)
-                self.invalidate_hot(idx)
                 if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
                     if let cx_ev = mut slot.value {
                         match mut cx_ev {
@@ -25211,8 +25761,9 @@ impl Entities {
     // What may be pushed is as the minecart's team's collision rule and the other's have it
     // (CAL-1259).
     fn cart_pushes<B: CollisionBlocks + EntityTicking>(mut self, id: i32, lf: LivingFacts, f: Facts, blocks: B, players: List<Follower>) {
-        let me = self.body_at(id) else return
-        let bb = me.bounding_box()
+        // Only what the search needs of it: a copy of its body for each minecart in a crowd costs
+        // more than all the pushes.
+        let (bb, vx, vz, riders, x, z) = self.read_at(id, |b| (b.bounding_box(), b.vx, b.vz, b.passengers.copy(), b.x, b.z)) else return
         let hit = Aabb { min_x: bb.min_x - f64(0.2f32), min_y: bb.min_y, min_z: bb.min_z - f64(0.2f32), max_x: bb.max_x + f64(0.2f32), max_y: bb.max_y, max_z: bb.max_z + f64(0.2f32) }
         let rideable = match self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] {
             some(eb) => match eb.value! {
@@ -25222,7 +25773,7 @@ impl Entities {
             none => false,
         }
         let mine = self.thing_team(id)
-        if rideable and me.vx * me.vx + me.vz * me.vz >= 0.01 {
+        if rideable and vx * vx + vz * vz >= 0.01 {
             for other in self.found(hit, id, 8 | BOATS | CARTS | PLAYERS) {
                 if self.players_in.contains(other) {
                     for p in players {
@@ -25239,32 +25790,36 @@ impl Entities {
                     }
                     continue
                 }
-                let pushable = if self.is_boat(other) or self.is_cart(other) { self.team_lets_push(mine, self.thing_team(other)) } else { self.mob_pushable(other, mine, lf, f, blocks) }
+                // Another minecart is only ever pushed.
+                if self.is_cart(other) {
+                    if self.team_lets_push(mine, self.thing_team(other)) {
+                        self.cart_pushes_cart(other, id, blocks)
+                    }
+                    continue
+                }
+                let pushable = if self.is_boat(other) { self.team_lets_push(mine, self.thing_team(other)) } else { self.mob_pushable(other, mine, lf, f, blocks) }
                 if not pushable {
                     continue
                 }
                 let golem = self.is_mob(other) and self.mob(other).species == IRON_GOLEM
-                let empty = match self.body_at(id) {
-                    some(b) => b.passengers.is_empty(),
-                    none => false,
-                }
-                if not golem and not self.is_cart(other) and empty and self.vehicle_of(other) == none {
+                let empty = self.read_at(id, |b| b.passengers.is_empty()) ?? false
+                if not golem and empty and self.vehicle_of(other) == none {
                     if self.start_riding(other, id, false) {
                         self.boarded(other, id)
                     }
                 } else {
-                    let ob = self.body_at(other) else continue
-                    self.pushed_off_cart(other, id, ob.x, ob.z, lf, f, blocks)
+                    let (ox, oz) = self.read_at(other, |b| (b.x, b.z)) else continue
+                    self.pushed_off_cart(other, id, ox, oz, lf, f, blocks)
                 }
             }
             return
         }
         for other in self.found(hit, id, CARTS) {
-            if me.passengers.contains(other) {
+            if self.skip_push(other, x, z, true) { continue }
+            if riders.contains(other) {
                 continue
             }
-            let ob = self.body_at(other) else continue
-            self.pushed_off_cart(other, id, ob.x, ob.z, lf, f, blocks)
+            self.cart_pushes_cart(other, id, blocks)
         }
     }
 
@@ -25443,15 +25998,46 @@ impl Entities {
         c.body.push(xdd + xa, 0.0, zdd + za)
     }
 
-    // The minecart `id` slowed to `keep` of its motion across, then pushed by `push`, where another pushes
-    // it, but in a paused chunk. False where it isn't here.
-    fn cart_shoved<B: EntityTicking>(mut self, id: i32, keep: f64, push: (f64, f64)?, blocks: B) -> bool {
-        var c = self.lend_cart(id) else return false
-        if not paused_at(blocks, c.body.x, c.body.z) {
-            c.body.vx = c.body.vx * keep
-            c.body.vz = c.body.vz * keep
-            if let (xa, za) = push { c.body.push(xa, 0.0, za) }
+    // A shove can update velocity in place if this owner still has the cart in its
+    // original section. Otherwise give_back_cart must move or remove the cart.
+    fn stays_put(self, i: usize) -> bool {
+        if self.nonlocal(i) or i >= self.hot.len() or self.debug_no_hot_reads or not self.merge_boxes.is_empty() {
+            return false
         }
+        let h = self.hot[i]
+        return h.valid and not h.removed and h.has_sec and h.sec_key == h.pos_sec_key
+    }
+
+    // Read from the same live or frozen row as body_at, without copying the passengers.
+    fn cart_push_at(self, i: usize, other: i32) -> CartPush? {
+        let e = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        return match e.value! {
+            Entity.Cart(c) => some(CartPush { x: c.body.x, z: c.body.z, vx: c.body.vx, vz: c.body.vz, y_rot: c.body.y_rot, no_physics: c.body.no_physics, furnace: c.is_furnace(), carries: c.body.passengers.contains(other) }),
+            _ => none,
+        }
+    }
+
+    // Apply a push without moving the cart out of its row when possible.
+    fn cart_shoved<B: EntityTicking>(mut self, id: i32, keep: f64, push: (f64, f64)?, blocks: B) -> bool {
+        if let i = self.at.get(id) {
+            if self.stays_put(i) {
+                self.ensure_frozen_handle(i)
+                self.hot_pushed(i)
+                if let bx = mut self.stores[self.home[i]].rows[self.offset[i]] {
+                    if let e = mut bx.value {
+                        if let Entity.Cart(c) = mut e {
+                            c.tnt_explodes = self.tnt_explodes
+                            shove_cart(mut c, keep, push, blocks)
+                            self.place_dirty = true
+                            self.hopper_gen += 1
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        var c = self.lend_cart(id) else return false
+        shove_cart(mut c, keep, push, blocks)
         self.give_back_cart(c)
         return true
     }
@@ -25705,29 +26291,26 @@ impl Entities {
     // riding it that may be pushed pushed away from the other, a player's push kept for the
     // server, `player_pushes`.
     fn pushed_off_cart<B: CollisionBlocks + EntityTicking>(mut self, other: i32, cart: i32, ox: f64, oz: f64, lf: LivingFacts, f: Facts, blocks: B) {
-        let cb = self.body_at(cart) else return
         if self.is_cart(other) {
             self.cart_pushes_cart(other, cart, blocks)
             return
         }
+        let (cx, cz, bottom, no_physics, empty) = self.read_at(cart, |b| (b.x, b.z, b.bounding_box().min_y, b.no_physics, b.passengers.is_empty())) else return
         if self.is_boat(other) {
-            let ob = self.body_at(other) else return
-            if not (cb.bounding_box().min_y <= ob.bounding_box().min_y) {
+            let theirs = self.read_at(other, |b| b.bounding_box().min_y) else return
+            if not (bottom <= theirs) {
                 return
             }
         }
-        if self.root_of(other) == self.root_vehicle(cart) or cb.no_physics {
+        if self.root_of(other) == self.root_vehicle(cart) or no_physics {
             return
         }
         let player = self.players_in.contains(other)
-        if not player {
-            let ob = self.body_at(other) else return
-            if ob.no_physics {
-                return
-            }
+        if not player and (self.read_at(other, |b| b.no_physics) ?? true) {
+            return
         }
         // `Entity.push` with `this` the one pushed off it: `xa` from it to the minecart.
-        let q = push_between(ox, oz, cb.x, cb.z) else return
+        let q = push_between(ox, oz, cx, cz) else return
         let (xa, za) = q
         if player {
             self.player_pushes.push((other, -xa, -za))
@@ -25749,7 +26332,7 @@ impl Entities {
             }
             self.give_back_mob(o)
         }
-        if cb.passengers.is_empty() and not paused_at(blocks, cb.x, cb.z) {
+        if empty and not paused_at(blocks, cx, cz) {
             var c = self.lend_cart(cart) else return
             c.body.push(xa, 0.0, za)
             self.give_back_cart(c)
@@ -25857,19 +26440,44 @@ impl Entities {
     // `cart_pushed` has it, the stand pushed a quarter as far the other way. Nothing pushes it, as
     // it isn't pushable, `isPushable`.
     fn stand_pushes<B: EntityTicking>(mut self, id: i32, blocks: B) {
-        let b = self.body_at(id) else return
-        if b.removed {
+        if self.cart_ids.is_empty() {
             return
         }
-        for other in self.found(b.bounding_box(), id, CARTS) {
+        let (removed, bb, x, y, z) = self.read_at(id, |b| (b.removed, b.bounding_box(), b.x, b.y, b.z)) else return
+        if removed or not self.maybe_cart_in(bb) {
+            return
+        }
+        for other in self.found(bb, id, CARTS) {
             let c = self.lend_cart(other) else continue
             let ridable = c.rideable() and not c.body.removed
-            let (dx, dy, dz) = (b.x - c.body.x, b.y - c.body.y, b.z - c.body.z)
+            let (dx, dy, dz) = (x - c.body.x, y - c.body.y, z - c.body.z)
             self.give_back_cart(c)
             if ridable and dx * dx + dy * dy + dz * dz <= 0.2 {
-                self.cart_pushed(other, id, b.x, b.z, false, blocks)
+                self.cart_pushed(other, id, x, z, false, blocks)
             }
         }
+    }
+
+    // In a crowd of armor stands with few carts, checking each cart is cheaper
+    // than searching the whole section for every stand. A missing row needs the full search.
+    fn maybe_cart_in(self, b: Aabb) -> bool {
+        if self.cart_ids.len() > 16 {
+            return true
+        }
+        for id in self.cart_ids {
+            let i = self.at.get(id) else continue
+            if self.reads_hot(i) and self.hot[i].valid {
+                let h = self.hot[i]
+                if h.min_x < b.max_x and h.max_x > b.min_x and h.min_y < b.max_y and h.max_y > b.min_y and h.min_z < b.max_z and h.max_z > b.min_z {
+                    return true
+                }
+                continue
+            }
+            if self.read_at(id, |o| mob_intersects(o, b)) ?? true {
+                return true
+            }
+        }
+        return false
     }
 
     // `AbstractMinecart.push` of the minecart `cart` by the minecart `me` (CAL-315), as the old
@@ -25879,9 +26487,19 @@ impl Entities {
     // degrees of `me`'s facing, each slowed to a fifth and pushed by half their summed motion,
     // `me` away from `cart` and `cart` away from it.
     fn cart_pushes_cart<B: EntityTicking>(mut self, me: i32, cart: i32, blocks: B) {
-        let a = self.body_at(me) else return
-        let b = self.body_at(cart) else return
-        if a.no_physics or b.no_physics or a.passengers.contains(cart) {
+        let mi = self.at.get(me) else return
+        let ci = self.at.get(cart) else return
+        // Carts stacked on the same rail are too close to push each other.
+        if self.reads_hot(mi) and self.reads_hot(ci) and self.hot[mi].valid and self.hot[ci].valid {
+            let gx = self.hot[ci].x - self.hot[mi].x
+            let gz = self.hot[ci].z - self.hot[mi].z
+            if not (gx * gx + gz * gz >= f64(1.0e-4f32)) {
+                return
+            }
+        }
+        let a = self.cart_push_at(mi, cart) else return
+        let b = self.cart_push_at(ci, me) else return
+        if a.no_physics or b.no_physics or a.carries {
             return
         }
         var xa = b.x - a.x
@@ -25912,15 +26530,13 @@ impl Entities {
         if dot < f64(0.8f32) and not self.carts_experimental {
             return
         }
-        let furnace_me = self.cart_furnace(me)
-        let furnace_other = self.cart_furnace(cart)
-        if furnace_other and not furnace_me {
+        if b.furnace and not a.furnace {
             // Pushed by a furnace minecart: it slowed to a fifth and pushed by the furnace's motion,
             // the furnace slowed a little.
             if self.cart_shoved(me, 0.2, some((b.vx - xa, b.vz - za)), blocks) { _ = self.cart_shoved(cart, 0.95, none, blocks) }
             return
         }
-        if furnace_me and not furnace_other {
+        if a.furnace and not b.furnace {
             if self.cart_shoved(cart, 0.2, some((a.vx + xa, a.vz + za)), blocks) { _ = self.cart_shoved(me, 0.95, none, blocks) }
             return
         }
@@ -25939,7 +26555,11 @@ impl Entities {
     // is as its team's collision rule and the other's have it (CAL-1259).
     fn boat_pushes<B: CollisionBlocks + EntityTicking>(mut self, id: i32, near: Aabb, steered: bool, lf: LivingFacts, f: Facts, blocks: B, players: List<Follower>) {
         let mine = self.thing_team(id)
+        let here = self.read_at(id, |b| (b.x, b.z))
         for other in self.found(near, id, 8 | BOATS | CARTS | PLAYERS) {
+            if let (x, z) = here {
+                if self.skip_push(other, x, z, false) { continue }
+            }
             if self.vehicle_of(id) == some(other) {
                 continue
             }
@@ -25967,10 +26587,10 @@ impl Entities {
                 if not self.team_lets_push(mine, self.thing_team(other)) {
                     continue
                 }
-                let ob = self.body_at(other) else continue
-                let top = self.body_at(id) else return
-                if ob.bounding_box().min_y < top.bounding_box().max_y {
-                    self.boat_push(id, other, ob.bounding_box().min_y, ob.x, ob.z, lf, f, blocks)
+                let (bottom, _, ox, oz) = self.sides_at(other) else continue
+                let (_, top, _, _) = self.sides_at(id) else return
+                if bottom < top {
+                    self.boat_push(id, other, bottom, ox, oz, lf, f, blocks)
                 }
                 continue
             }
@@ -25979,8 +26599,8 @@ impl Entities {
                 if not self.team_lets_push(mine, self.thing_team(other)) {
                     continue
                 }
-                let ob = self.body_at(other) else continue
-                self.boat_push(id, other, ob.bounding_box().min_y, ob.x, ob.z, lf, f, blocks)
+                let (bottom, _, ox, oz) = self.sides_at(other) else continue
+                self.boat_push(id, other, bottom, ox, oz, lf, f, blocks)
                 continue
             }
             if not self.mob_pushable(other, mine, lf, f, blocks) {
@@ -26016,6 +26636,31 @@ impl Entities {
             }
             self.boat_push(id, other, my, mx, mz, lf, f, blocks)
         }
+    }
+
+    // The search still finds every collision. Before checking riders and
+    // teams, skip vehicles that cannot push one another at this distance.
+    fn skip_push(self, other: i32, x: f64, z: f64, cart: bool) -> bool {
+        let i = self.at.get(other) else return false
+        if not self.reads_hot(i) or not self.hot[i].valid { return false }
+        let h = self.hot[i]
+        if h.kind_bit != BOATS and h.kind_bit != CARTS { return false }
+        if not cart { return push_between(x, z, h.x, h.z) == none }
+        let dx = h.x - x
+        let dz = h.z - z
+        return dx * dx + dz * dz < f64(1.0e-4f32)
+    }
+
+    // Bottom, top and horizontal position, using the hot row when visible to this owner.
+    fn sides_at(self, id: i32) -> (f64, f64, f64, f64)? {
+        let i = self.at.get(id) else return none
+        if self.reads_hot(i) and self.hot[i].valid {
+            return some((self.hot[i].min_y, self.hot[i].max_y, self.hot[i].x, self.hot[i].z))
+        }
+        return self.read_at(id, |b| {
+            let bb = b.bounding_box()
+            (bb.min_y, bb.max_y, b.x, b.z)
+        })
     }
 
     // `AbstractBoat.push` of `other` by the boat `id` (CAL-315), its bottom `min_y` and it at `ox`,
@@ -26064,7 +26709,7 @@ impl Entities {
         let (xa, za) = q
         if b_empty and not paused_at(blocks, bx_pos, bz_pos) {
             self.ensure_frozen_handle(bidx)
-            self.invalidate_hot(bidx)
+            self.hot_pushed(bidx)
             if let bx = mut self.stores[self.home[bidx]].rows[self.offset[bidx]] {
                 if let e = mut bx.value {
                     if let Entity.Boat(b) = mut e {
@@ -26077,7 +26722,7 @@ impl Entities {
             self.player_pushes.push((other, xa, za))
         } else if not paused_at(blocks, ox, oz) {
             self.ensure_frozen_handle(oidx)
-            self.invalidate_hot(oidx)
+            self.hot_pushed(oidx)
             if let bx = mut self.stores[self.home[oidx]].rows[self.offset[oidx]] {
                 if let e = mut bx.value {
                     match mut e {
@@ -26288,10 +26933,21 @@ impl Entities {
         let root = self.root_vehicle(id)
         var out = List<Aabb>()
         for other in self.found(area, id, 8 | BOATS | CARTS) {
+            let i = self.at.get(other) else continue
+            // A boat or minecart that rides nothing, by its hot row alone.
+            if self.reads_hot(i) {
+                let h = self.hot[i]
+                if h.valid and not h.has_vehicle and (h.kind_bit == BOATS or h.kind_bit == CARTS) {
+                    if other != root {
+                        push_box(mut out, Aabb { min_x: h.min_x, min_y: h.min_y, min_z: h.min_z, max_x: h.max_x, max_y: h.max_y, max_z: h.max_z }, self.carts_experimental)
+                    }
+                    continue
+                }
+            }
             if self.root_vehicle(other) == root {
                 continue
             }
-            let e = self.stores[self.source(self.at[other])].rows[self.offset[self.at[other]]] else continue
+            let e = self.stores[self.source(i)].rows[self.offset[i]] else continue
             let ob = box_of(e.value!)
             if not ob.intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) {
                 continue
@@ -34169,6 +34825,10 @@ impl Entities {
         }
         var candidates = List<i32>()
         var did_fast_scan = false
+        let prepared = self.prepare_push_grid(idx)
+        var stacked = 0usize
+        var column = 0usize
+        let simple = species != VEX and species != WARDEN and species != IRON_GOLEM and species != SULFUR_CUBE
         if not self.cut_active and self.area_players.is_empty() and self.running == none {
             let x0 = section(b.min_x - 2.0)
             let y0 = section(b.min_y - 4.0)
@@ -34176,7 +34836,21 @@ impl Entities {
             let x1 = section(b.max_x + 2.0)
             let y1 = section(b.max_y)
             let z1 = section(b.max_z + 2.0)
-            if x0 == x1 and y0 == y1 and z0 == z1 {
+            let single = x0 == x1 and y0 == y1 and z0 == z1
+            if let grid = prepared {
+                let small = x1 - x0 <= 1 and y1 - y0 <= 1 and z1 - z0 <= 1
+                if small and simple and not has_push_box and not riding and self.same_push_cell(grid, idx, b, single, blocks, lf, f, players, mut nearby) {
+                    column = push_column(self.hot[idx].x, self.hot[idx].z)
+                    stacked = self.push_grids[grid].stacks.columns[column].live
+                    let pos = self.section_pos[id]
+                    if usize(self.push_grids[grid].stacks.members[pos]) == column { stacked -= 1 }
+                    if not self.check_entities and (self.cramming <= 0 or stacked < usize.wrap(self.cramming)) {
+                        return
+                    }
+                    did_fast_scan = not self.check_entities
+                }
+            }
+            if stacked == 0 and single {
                 if not self.places[0].player_idx_ready {
                     self.ensure_player_push_index(players)
                 }
@@ -34191,7 +34865,14 @@ impl Entities {
                     let has_thrown = not self.thrown_off.is_empty()
                     let has_players = not self.players_in.is_empty()
                     let plain_source = self.commanding or (self.at.reader == none and self.shot_cause == none)
-                    if not self.non_thrown_slots.is_empty() and self.scan_non_thrown(sk, b, id, 8 | PLAYERS | BOATS | CARTS, has_thrown, has_players, plain_source, true, true, mut candidates) {
+                    if let grid = prepared {
+                        if self.push_grids[grid].key != some(sk) {
+                            self.scan_found_section_cached(sec, b, id, 8 | PLAYERS | BOATS | CARTS, false, has_thrown, has_players, plain_source, true, true, mut candidates)
+                        } else {
+                            self.scan_push_grid(grid, sec, b, id, x0 << 4, z0 << 4, has_players, plain_source, true, mut candidates)
+                        }
+                        did_fast_scan = true
+                    } else if not self.non_thrown_slots.is_empty() and self.scan_non_thrown(sk, b, id, 8 | PLAYERS | BOATS | CARTS, has_thrown, has_players, plain_source, true, true, mut candidates) {
                         did_fast_scan = true
                     } else {
                         self.scan_found_section_cached(sec, b, id, 8 | PLAYERS | BOATS | CARTS, false, has_thrown, has_players, plain_source, true, true, mut candidates)
@@ -34206,7 +34887,7 @@ impl Entities {
             self.ensure_player_push_index(players)
             candidates = self.found(b, id, 8 | PLAYERS | BOATS | CARTS, false, true)
         }
-        if candidates.is_empty() {
+        if candidates.is_empty() and stacked == 0 {
             return
         }
         // Each found, in turn: a mob, or a player, where they are and whether they ride; and the
@@ -34222,6 +34903,7 @@ impl Entities {
         // The scan only reads the riding graph. An unmounted mob is its own root.
         let root = if riding { self.root_vehicle(id) } else { id }
         let has_players = not self.players_in.is_empty()
+        let plain_rows = candidates.len() >= 32 and self.team_rules.is_empty()
         for other in candidates {
             if has_players and self.players_in.contains(other) {
                 if let pi = self.places[0].player_idx_by_id.get(other) {
@@ -34242,6 +34924,14 @@ impl Entities {
                 }
             } else {
                 let row = self.at.get(other) else continue
+                if plain_rows and self.reads_hot(row) and self.hot[row].valid {
+                    let h = self.hot[row]
+                    if h.dead_for_push { continue }
+                    if h.plain_push and nearby.in_clear_block(h.x, h.y, h.z) {
+                        order.push((other, PushTarget.Mob(row)))
+                        continue
+                    }
+                }
                 if self.mob_pushable_near(row, mine, lf, f, blocks, mut nearby) {
                     order.push((other, PushTarget.Mob(row)))
                 } else if (self.is_boat(other) or self.is_cart(other)) and self.team_lets_push(mine, self.thing_team(other)) {
@@ -34253,11 +34943,17 @@ impl Entities {
                 }
             }
         }
-        let n = order.len()
+        if self.check_entities and stacked > 0 {
+            var expected = List<(i32, PushTarget)>()
+            self.stack_targets(prepared!, id, column, mut expected)
+            assert(order == expected and order.len() == stacked, "push stack changed targets for {id}")
+            order.clear()
+        }
+        let n = order.len() + stacked
         if n == 0 {
             return
         }
-        var hurt_by_cramming = false
+        var could_wake = false
         if self.cramming > 0 and n > usize.wrap(self.cramming - 1) {
             let midx = self.at.get(id) else return
             let range = self.sensor_range
@@ -34280,8 +34976,11 @@ impl Entities {
             if not drew {
                 return
             }
-            if crams {
+            if crams and stacked > 0 {
+                free = stacked
+            } else if crams {
                 for (_, target) in order {
+                    if free >= usize.wrap(self.cramming) { break }
                     if let PushTarget.Mob(row) = target {
                         if self.mob_on_foot(row) {
                             free += 1
@@ -34290,12 +34989,23 @@ impl Entities {
                 }
             }
             if crams and free > usize.wrap(self.cramming - 1) {
-                hurt_by_cramming = true
                 var hurt = self.lend_mob(id) else return
+                could_wake = hurt.living.sleeping != none
+                nearby.mixed = true
+                // Only waking can change other rows during hurt_self. Keep their
+                // order before that happens. Otherwise we only need them if the
+                // hit moved the pusher, before giving it back changes its section.
+                let before = (hurt.living.body.x, hurt.living.body.z)
+                if stacked > 0 and could_wake {
+                    self.stack_targets(prepared!, id, column, mut order)
+                }
                 // Its ward and its `actuallyHurt` draw from the level's random, lent it (CAL-805).
                 hurt.level_random = self.level_random.take()
                 var wake_ctx = self.take_wake_ctx(leave_bed)
                 hurt.hurt_self(lf, f, m, mut blocks, items, "cramming", 6.0f32, mut sounds, mut self, mut wake_ctx)
+                if stacked > 0 and order.is_empty() and (hurt.living.body.x, hurt.living.body.z) != before {
+                    self.stack_targets(prepared!, id, column, mut order)
+                }
                 self.path_types = some(wake_ctx.cache)
                 self.level_random = hurt.level_random.take()
                 _ = self.keep_shown(id, mut hurt)
@@ -34306,16 +35016,20 @@ impl Entities {
         // In a crowd of mobs, ordinary pushes change only velocity and sync flags.
         // Each target just passed mob_pushable. Check the pusher on its first actual
         // push and reuse that answer only within one chunk.
-        // Damage may wake a sleeper or change blocks. Special contacts have their own
-        // side effects, so keep all their checks in order too.
+        // A hit can move the pusher and change the block cache. Read its
+        // new position below and recheck both sides. Waking and special
+        // contacts may also touch other rows, so use their usual path.
         // mob_pushable treats air as empty. A pack can put air in #climbable.
-        let plain = species != VEX and species != WARDEN and species != IRON_GOLEM and species != SULFUR_CUBE
-        if plain and mobs_only and not hurt_by_cramming and not f.in_set(0, lf.climbable) {
+        if stacked > 0 and order.is_empty() { return }
+        if simple and mobs_only and not could_wake and not f.in_set(0, lf.climbable) {
             var origin = self.push_origin(id) else return
             for (other, target) in order {
                 let PushTarget.Mob(row) = target else continue
                 // Row handles stay valid across a chunk boundary, but block
                 // reads there can change the chunk cache. Recheck both mobs.
+                if self.check_entities {
+                    assert(self.at.get(other) == some(row), "push target row changed for {other}")
+                }
                 if nearby.mixed {
                     origin.may_push = none
                 }
@@ -34724,15 +35438,20 @@ impl Entities {
     // what pushes it isn't pushed back (CAL-695), neither has no physics and they're far enough
     // apart across, each that may be pushed pushed away from the other.
     fn push_pair<B: CollisionBlocks + EntityTicking>(mut self, origin: mut PushOrigin, other: i32, oidx: usize, lf: LivingFacts, f: Facts, blocks: B, checked: bool) {
-        let (ox, oz, o_skip, o_empty, o_rides) = match self.stores[self.source(oidx)].rows[self.offset[oidx]] {
-            some(eb) => match eb.value! {
-                Entity.Mob(__mb420) => {
-                    let o_ref = __mb420.value else panic("empty mob")
-                    (o_ref.living.body.x, o_ref.living.body.z, o_ref.sleeping() or o_ref.species == SHULKER or o_ref.living.body.no_physics, o_ref.living.body.passengers.is_empty(), o_ref.living.body.vehicle != none)
+        let ordinary = self.reads_hot(oidx) and self.hot[oidx].valid and self.hot[oidx].plain_push
+        let (ox, oz, o_skip, o_empty, o_rides) = if ordinary {
+            (self.hot[oidx].x, self.hot[oidx].z, false, true, false)
+        } else {
+            match self.stores[self.source(oidx)].rows[self.offset[oidx]] {
+                some(eb) => match eb.value! {
+                    Entity.Mob(__mb420) => {
+                        let o_ref = __mb420.value else panic("empty mob")
+                        (o_ref.living.body.x, o_ref.living.body.z, o_ref.sleeping() or o_ref.species == SHULKER or o_ref.living.body.no_physics, o_ref.living.body.passengers.is_empty(), o_ref.living.body.vehicle != none)
+                    },
+                    _ => return,
                 },
-                _ => return,
-            },
-            none => return,
+                none => return,
+            }
         }
         if o_skip or (not o_empty and not origin.empty) {
             return
@@ -34746,7 +35465,13 @@ impl Entities {
         let pushed = push_between(ox, oz, origin.x, origin.z) else return
         let (xa, za) = pushed
         // What something rides isn't moved by a push, `!isVehicle()` (D710).
-        if o_empty and not paused_at(blocks, ox, oz) {
+        // An ordinary target passed the tick check in the same chunk.
+        // A previous push from here already ruled out a paused chunk.
+        let active = checked and ordinary and origin.may_push != none
+        if self.check_entities and active {
+            assert(not paused_at(blocks, ox, oz), "push in a paused chunk for {other}")
+        }
+        if o_empty and (active or not paused_at(blocks, ox, oz)) {
             if checked {
                 if not self.push_checked(oidx, -xa, -za) {
                     return
@@ -34755,7 +35480,8 @@ impl Entities {
                 return
             }
         }
-        if origin.empty and not paused_at(blocks, origin.x, origin.z) {
+        // A previous check on this same pusher also ruled out a paused chunk.
+        if origin.empty and (origin.may_push != none or not paused_at(blocks, origin.x, origin.z)) {
             if let may = origin.may_push {
                 if may {
                     _ = self.push_checked(origin.row, xa, za)
@@ -34770,7 +35496,12 @@ impl Entities {
     // apply every impulse separately, in the order the section walk found it.
     fn push_checked(mut self, idx: usize, xa: f64, za: f64) -> bool {
         let range = self.sensor_range
-        self.ensure_frozen_handle(idx)
+        // Follower includes velocity. Near, navigation and listener positions
+        // stay current until the body actually moves. Keep the cut and the
+        // order in which held items are noted.
+        if idx < self.seen_at.len() { self.seen_at[idx] = 0 }
+        if self.noting_held { self.touch_held(idx) }
+        self.ensure_frozen_only(idx)
         self.hot_pushed(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let value = mut slot.value {
@@ -34861,7 +35592,7 @@ impl Entities {
                     if not m_ref.living.alive() {
                         return false
                     }
-                    if not m_ref.living.climber and not m_ref.spider_kind() and nearby.in_air(m_ref.living.body) {
+                    if not m_ref.living.climber and not m_ref.spider_kind() and nearby.in_clear_block(m_ref.living.body.x, m_ref.living.body.y, m_ref.living.body.z) {
                         return true
                     }
                     let pos = m_ref.living.body.block()
@@ -34879,14 +35610,11 @@ impl Entities {
                         if m_ref.living.flying {
                             return true
                         }
-                        let state = nearby.state(blocks, pos)
+                        let state = nearby.climb_state(blocks, pos, lf, f)
                         if state == 0 {
                             return true
                         }
                         if m_ref.living.gliding and f.in_set(state, lf.glide_through) {
-                            return true
-                        }
-                        if not f.in_set(state, lf.climbable) and not lf.is_open_trapdoor(f, state) {
                             return true
                         }
                         read = some(state)
@@ -35860,7 +36588,7 @@ impl Entities {
     fn item_rest<B: CollisionBlocks + EntityTicking + Rain + Gateways, S: StackSizes + Wearing>(mut self, i: usize, id: i32, due: bool, f: Facts, t: BodyFacts, codecs: S, blocks: B, fast_lava: bool, sounds: mut List<EntitySound>) {
         self.heard = sounds.len()
         if due {
-            self.merge_near(i, codecs)
+            self.merge_near(i, id, codecs)
         }
         let idx = self.at.get(id) else return
         var bx = self.take_live_row(idx) else return
@@ -37363,14 +38091,96 @@ impl Entities {
         }
     }
 
+    fn merge_orb_value(self, id: i32, cached: usize) -> i32? {
+        if id == i32.MIN { return none }
+        let i = self.resolve_section_idx(id, u32.wrap(cached)) else return none
+        if self.nonlocal(i) or (self.reads_hot(i) and self.hot[i].valid and self.hot[i].kind_bit != 2) { return none }
+        let bx = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        let Entity.Orb(o) = bx.value else return none
+        return some(o.value)
+    }
+
+    // The moving orb is out on loan. Record its value too, so later turns can
+    // still find it. Removal leaves a hole in the section until compaction.
+    fn prepare_orb_slots(mut self, me: ExperienceOrb) {
+        if self.end == 0 or self.shot_cause != none or self.commanding { return }
+        let key = self.section_of.get(me.body.id) else return
+        if (self.np_section_live.get(key) ?? 0usize) < 128 { return }
+        // A section may still hold rows of a different region until handoff.
+        // Each owner only indexes its own live rows.
+        if let ready = self.orb_merge_slots.find(key) {
+            if ready.owner == self.running { return }
+        }
+        var lanes = List<OrbLane>()
+        for _ in 0..8 { lanes.push(OrbLane {}) }
+        if let sec = self.non_player_sections.find(key) {
+            if sec.len() >= 8192 and unsafe { workers() > 1 } {
+                // Each worker fills its own lists in section order. It only reads
+                // the live rows with the low ID bits assigned to that list.
+                var positions = List<List<usize>>()
+                for _ in 0..8 { positions.push(List<usize>()) }
+                for i in 0usize..sec.len() {
+                    positions[usize.wrap(sec[i].0 & 7)].push(i)
+                }
+                parallel for k in 0usize..8usize {
+                    for i in positions[k] {
+                        let (id, _, cached) = sec[i]
+                        let value = if id == me.body.id { some(me.value) } else { self.merge_orb_value(id, cached) }
+                        lanes[k].add(i, value)
+                    }
+                }
+            } else {
+                for i in 0usize..sec.len() {
+                    let (id, _, cached) = sec[i]
+                    let value = if id == me.body.id { some(me.value) } else { self.merge_orb_value(id, cached) }
+                    lanes[usize.wrap(id & 7)].add(i, value)
+                }
+            }
+        }
+        let groups = OrbGroups { owner: self.running, lanes: lanes }
+        self.orb_merge_slots.insert(key, groups)
+    }
+
+    // When the section is small or another owner built the lists, check the
+    // ID before looking up a row or testing its box. Keep section order either way.
+    fn scan_merge_orbs(self, key: i64, sec: List<(i32, i32, usize)>, b: Aabb, except: i32, value: i32, has_thrown: bool, plain_source: bool, all_local: bool, out: mut List<i32>) {
+        if not self.orb_merge_slots.is_empty() and self.shot_cause == none and not self.commanding {
+            if let groups = self.orb_merge_slots.find(key) {
+                if groups.owner == self.running {
+                    let slots = groups.lanes[usize.wrap(except & 7)].slots.find(value) else return
+                    for pos in slots {
+                        self.scan_merge_orb(sec[pos], b, except, has_thrown, plain_source, all_local, mut out)
+                    }
+                    return
+                }
+            }
+        }
+        for entry in sec {
+            self.scan_merge_orb(entry, b, except, has_thrown, plain_source, all_local, mut out)
+        }
+    }
+
+    fn scan_merge_orb(self, entry: (i32, i32, usize), b: Aabb, except: i32, has_thrown: bool, plain_source: bool, all_local: bool, out: mut List<i32>) {
+        let (id, _, idx) = entry
+        if id.wrapping_sub(except) % 40 != 0 or id == i32.MIN or id == except or (has_thrown and self.thrown_off.contains(id)) { return }
+        self.scan_found_entry(id, u32.wrap(idx), b, 2, false, false, plain_source, all_local, false, false, false, mut out)
+    }
+
     // `scanForMerges` for the orb `id`: each orb it may take in whose box meets its own, half a
     // block bigger each way, found first, then taken in in the order they were found.
-    fn merge_candidates(self, me: ExperienceOrb) -> List<i32>? {
+    fn merge_candidates(mut self, me: ExperienceOrb) -> List<i32>? {
         let id = me.body.id
         let b = me.body.bounding_box()
         let r = self.orb_distance
         let near = Aabb { min_x: b.min_x - r, min_y: b.min_y - r, min_z: b.min_z - r, max_x: b.max_x + r, max_y: b.max_y + r, max_z: b.max_z + r }
-        var found = self.find_orbs(near, id)
+        var found = if self.orb_combine {
+            // Combining different values can change the receiver's group.
+            if not self.orb_merge_slots.is_empty() { self.orb_merge_slots.clear() }
+            self.find_orbs(near, id)
+        } else {
+            self.prepare_orb_slots(me)
+            self.found_in(near, id, 2, false, false, false, some(me.value))
+        }
         if self.orb_combine {
             // Read in place too: in a pile of orbs none of which fit together, each asks every other.
             let mine = orb_worth(me)
@@ -37383,30 +38193,42 @@ impl Entities {
 
     fn merge_orbs(mut self, id: i32, found: List<i32>) {
         for other in found {
-            var into = self.lend_orb(id) else return
-            var from = self.lend_orb(other) else {
-                self.give_back_orb(into)
+            // Keep both boxes. Put them back before removal, which can
+            // observe the receiver or move rows between slots.
+            let (i, a) = self.take_own_row(id) else return
+            let (j, b) = self.take_own_row(other) else {
+                self.put_orb_box(i, a)
                 continue
             }
+            var kept = a
+            var taken = b
+            let merged = if let Entity.Orb(into) = mut kept.value {
+                if let Entity.Orb(from) = mut taken.value {
+                    self.merge_orb_pair(mut into, mut from)
+                } else { panic("expected an orb") }
+            } else { panic("expected an orb") }
+            self.put_orb_box(i, kept)
+            self.put_orb_box(j, taken)
+            if merged { self.remove(other) }
+        }
+    }
+
+    fn merge_orb_pair(self, into: mut ExperienceOrb, from: mut ExperienceOrb) -> bool {
+        if self.orb_combine {
             let (mine, more) = (orb_worth(into), orb_worth(from))
-            if self.orb_combine and mine > 0 and more > 0 and mine + more <= MOST_ORB_VALUE {
+            if mine > 0 and more > 0 and mine + more <= MOST_ORB_VALUE {
                 into.value = i32.wrap(mine + more)
                 into.value_changed = true
                 into.count = 1
                 if from.age < into.age { into.age = from.age }
                 from.body.removed = true
-            } else if not self.orb_combine or into.takes_in(from) {
-                into.take_in(mut from)
-            } else {
-                // It has taken in others since it looked, and there's no room for this one.
-                self.give_back_orb(into)
-                self.give_back_orb(from)
-                continue
+                return true
             }
-            self.give_back_orb(into)
-            self.give_back_orb(from)
-            self.remove(other)
+            // Earlier merges may have changed what it can still take.
+            if not into.takes_in(from) { return false }
         }
+        into.take_in(mut from)
+        return true
     }
 
     /// The `tick` callbacks the turns asked for since they were last taken, in order (CAL-2160).
@@ -37458,6 +38280,7 @@ impl Entities {
 
     /// Ends a tick: the empty places go once there are as many as entities.
     pub fn end_tick(mut self) {
+        self.push_sections.clear()
         if self.width > 1 {
             if self.oracle != none {
                 self.verify_oracle("end_tick")
@@ -37526,6 +38349,7 @@ impl Entities {
         }
         self.merge_boxes.clear()
         self.merge_place.clear()
+        self.orb_merge_slots.clear()
         self.cursor = 0
         self.end = 0
         self.compact_cursor = 0
@@ -37603,7 +38427,7 @@ impl Entities {
             return
         }
         let i = self.at[id]
-        self.merge_near(i, codecs)
+        self.merge_near(i, id, codecs)
     }
 
     fn merge_box(self, id: i32) -> Aabb? {
@@ -37613,45 +38437,127 @@ impl Entities {
         return some(item.body.bounding_box())
     }
 
+    fn merge_row(self, id: i32) -> MergeBox {
+        let index = self.at.get(id) else return MergeBox { id: id }
+        if self.nonlocal(index) { return MergeBox { id: id } }
+        let slot = self.stores[self.source(index)].rows[self.offset[index]] else return MergeBox { id: id }
+        let Entity.Item(item) = slot.value else return MergeBox { id: id }
+        return MergeBox { id: id, bounds: some(item.body.bounding_box()), key: merge_key(item), count: item.count() }
+    }
+
     fn refresh_merge_box(mut self, id: i32, key: i64) {
         let place = self.merge_place.get(id) else return
         let bounds = self.merge_box(id)
-        self.merge_boxes[key][place] = (id, bounds)
+        self.merge_boxes[key].boxes[place].bounds = bounds
     }
 
-    // Thousands of lookups in the same section otherwise chase a map and a boxed
-    // entity for every pair. Scan contiguous bounds and visit only hits in detail.
+    // Read boxes and stack keys independently. Link each group in arrival
+    // order on the tick thread, where pickups, moves and removals happen.
     fn prepare_merge_boxes(mut self, id: i32) {
         if self.end == 0 {
             return
         }
         let key = self.section_of.get(id) else return
-        if self.merge_boxes.contains(key) {
-            return
-        }
-        if (self.section_live.get(key) ?? 0usize) < 128 {
-            return
-        }
-        let ids = self.sections[key].copy()
-        var boxes = List<(i32, Aabb?)>()
-        for (other, _) in ids {
-            if other == i32.MIN or not self.item_ids.contains(other) {
-                continue
+        if (self.section_live.get(key) ?? 0usize) < 32 or self.merge_boxes.contains(key) { return }
+        var boxes = List<MergeBox>()
+        boxes.reserve(self.section_live[key].min(self.item_ids.len()))
+        for (other, _) in self.sections[key] {
+            if other != i32.MIN and self.item_ids.contains(other) {
+                boxes.push(MergeBox { id: other })
             }
-            self.merge_place.insert(other, boxes.len())
-            boxes.push((other, self.merge_box(other)))
         }
-        self.merge_boxes.insert(key, boxes)
+        // Waking workers for small sections costs more than reading the stacks.
+        if boxes.len() >= 2048 and unsafe { workers() > 1 } {
+            parallel for row in mut boxes {
+                row = self.merge_row(row.id)
+            }
+        } else {
+            for row in mut boxes {
+                row = self.merge_row(row.id)
+            }
+        }
+        let owner: usize? = if self.commanding { none } else { self.running }
+        var cache = MergeSection { owner: owner, boxes: boxes }
+        for pos in 0usize..cache.boxes.len() {
+            self.merge_place.insert(cache.boxes[pos].id, pos)
+            cache.link(pos)
+        }
+        self.merge_boxes.insert(key, cache)
     }
 
-    // Fast item-only section scan for `merge_near`: skips sections with zero items via
-    // `item_in_section` and reads `EntityHot` bounds directly from `non_player_sections` in exact
-    // vanilla section/entity order without `at.get` hash lookups or `Box<Entity?>` derefs.
-    fn found_items_for_merge(self, b: Aabb, except: i32) -> List<i32> {
+    fn scan_merge_group<S: StackSizes>(self, key: i64, item: ItemEntity, b: Aabb, codecs: S, out: mut List<i32>) -> bool {
+        let cache = self.merge_boxes.find(key) else return false
+        // Another owner may have seen an older copy of these stacks before
+        // handoff. Keep separate sections fast, and scan shared ones normally.
+        let owner: usize? = if self.commanding { none } else { self.running }
+        if cache.owner != owner { return false }
+        // Reuse the key the worker read when searching the item's own section.
+        let place = self.merge_place.get(item.body.id)
+        let mine = if let pos = place {
+            if pos < cache.boxes.len() and cache.boxes[pos].id == item.body.id and cache.boxes[pos].bounds != none {
+                cache.boxes[pos].key
+            } else { merge_key(item) }
+        } else { merge_key(item) }
+        let group = cache.groups.find(mine) else return true
+        if group.first == group.last and cache.boxes[group.first].id == item.body.id { return true }
+        // An earlier merge might shrink the stack. Only use its initial
+        // capacity until we find the first candidate.
+        let count = item.count()
+        let limit = if out.is_empty() { codecs.matching_stack_limit(item.stack) } else { none }
+        if let cap = limit {
+            if i64(count) + i64(group.least) > i64(cap) { return true }
+        }
+        // Up to 64, a matching pair always transfers the whole smaller stack.
+        // Track how many we would have left, so a full pile doesn't make
+        // each stack collect thousands of neighbours it can't use.
+        let cap = limit ?? i32.MAX
+        var expected = if count > 0 and cap <= 64 and group.least > 0 { count } else { 0 }
+        var following = if cap <= 64 { group.first_small } else { some(group.first) }
+        while let pos = following {
+            let row = cache.boxes[pos]
+            following = row.next
+            let other = row.bounds else continue
+            if expected > 0 {
+                if i64(expected) + i64(row.count) > i64(cap) { continue }
+            } else if out.is_empty() and limit != none and i64(count) + i64(row.count) > i64(cap) { continue }
+            if row.id == item.body.id or not other.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) { continue }
+            if not self.thrown_off.is_empty() and self.thrown_off.contains(row.id) { continue }
+            if owner != none {
+                let idx = self.at.get(row.id) else continue
+                if self.nonlocal(idx) { continue }
+            }
+            out.push(row.id)
+            if expected > 0 {
+                // For a short run let next_merge check the rest once.
+                if row.count < expected and group.ties < usize.wrap(cap) {
+                    expected = 0
+                    continue
+                }
+                var start = out.len() - 1usize
+                if self.next_merge(item.body.id, out, mut start, codecs) == none {
+                    _ = out.pop()
+                    continue
+                }
+                if row.count >= expected { return true }
+                expected += row.count
+                if expected == cap { return true }
+            }
+        }
+        return true
+    }
+
+    // Inflate by half a block horizontally. Both searches keep the same
+    // section and entity order, even across the edge of a crowded section.
+    fn found_items_for_merge<S: StackSizes>(self, i: usize, codecs: S) -> List<i32> {
         var out = List<i32>()
         if self.item_in_section.is_empty() or self.non_player_sections.is_empty() {
             return out
         }
+        let slot = self.stores[self.source(i)].rows[self.offset[i]] else return out
+        let Entity.Item(item) = slot.value else return out
+        let except = item.body.id
+        let bb = item.body.bounding_box()
+        let b = Aabb { min_x: bb.min_x - 0.5, min_y: bb.min_y, min_z: bb.min_z - 0.5, max_x: bb.max_x + 0.5, max_y: bb.max_y, max_z: bb.max_z + 0.5 }
         let x0 = section(b.min_x - 2.0)
         let y0 = section(b.min_y - 4.0)
         let z0 = section(b.min_z - 2.0)
@@ -37680,21 +38586,7 @@ impl Entities {
                         if sy < y0 or sy > y1 {
                             continue
                         }
-                        if let boxes = self.merge_boxes.find(key) {
-                            for (id, bounds) in boxes {
-                                let other = bounds else continue
-                                if other.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) and id != except and not (has_thrown and self.thrown_off.contains(id)) {
-                                    if all_local {
-                                        out.push(id)
-                                    } else if let idx = self.at.get(id) {
-                                        if not self.nonlocal(idx) {
-                                            out.push(id)
-                                        }
-                                    }
-                                }
-                            }
-                            continue
-                        }
+                        if not self.merge_boxes.is_empty() and self.scan_merge_group(key, item, b, codecs, mut out) { continue }
                         let sec = self.non_player_sections.find(key) else continue
                         for (id, _, cached_idx) in sec {
                             if id == i32.MIN or id == except or (has_thrown and self.thrown_off.contains(id)) {
@@ -37721,8 +38613,8 @@ impl Entities {
                             if self.hot[idx].kind_bit != 1 or self.hot[idx].removed {
                                 continue
                             }
-                            if let bb = self.merge_box(id) {
-                                if bb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                            if let other = self.merge_box(id) {
+                                if other.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
                                     out.push(id)
                                 }
                             }
@@ -37736,25 +38628,14 @@ impl Entities {
 
     // `mergeWithNeighbours` for the item at `i`: each mergable item whose box meets its own, 0.5
     // bigger across, in the order they're found, until it's gone.
-    fn merge_near<S: StackSizes>(mut self, i: usize, codecs: S) {
-        let (id, near) = self.near_box(i) else return
+    fn merge_near<S: StackSizes>(mut self, i: usize, id: i32, codecs: S) {
         self.prepare_merge_boxes(id)
-        // Keep section order, but only look up the current stack again after
-        // a merge. It may have grown, shrunk or disappeared.
-        let neighbours = self.found_items_for_merge(near, id)
+        let neighbours = self.found_items_for_merge(i, codecs)
         var next = 0usize
         while next < neighbours.len() {
             let (to, from) = self.next_merge(id, neighbours, mut next, codecs) else break
             self.merge_into(to, from, codecs)
         }
-    }
-
-    // The ID of the item at `i` and its box, 0.5 bigger across, `inflate(0.5, 0, 0.5)`.
-    fn near_box(self, i: usize) -> (i32, Aabb)? {
-        let slot = self.stores[self.source(i)].rows[self.offset[i]] else return none
-        let Entity.Item(e) = slot.value else return none
-        let b = e.body.bounding_box()
-        return some((e.body.id, Aabb { min_x: b.min_x - 0.5, min_y: b.min_y - 0.0, min_z: b.min_z - 0.5, max_x: b.max_x + 0.5, max_y: b.max_y + 0.0, max_z: b.max_z + 0.5 }))
     }
 
     fn mergable<S: StackSizes>(self, id: i32, codecs: S) -> bool {
@@ -37797,11 +38678,35 @@ impl Entities {
     // `merge`: as much of `from`'s stack as fits, to 64, goes to `to`'s, which keeps the longer
     // pickup delay and the younger age; `from` goes if it's none left.
     fn merge_into<S: StackSizes>(mut self, to: i32, from: i32, codecs: S) {
-        var source = self.lend(from) else return
-        var target = self.lend(to) else {
-            self.give_back(source)
+        let (i, a) = self.take_own_row(from) else return
+        let (j, b) = self.take_own_row(to) else {
+            self.put_item_box(i, a, false)
             return
         }
+        var sending = a
+        var receiving = b
+        let (moving, empty) = if let Entity.Item(source) = mut sending.value {
+            if let Entity.Item(target) = mut receiving.value {
+                self.transfer_stack(mut source, mut target, codecs)
+            } else { panic("expected an item") }
+        } else { panic("expected an item") }
+        self.put_item_box(j, receiving, true)
+        self.put_item_box(i, sending, true)
+        // Removal queues the empty source's own chunk; queue root vehicles for both stacks too.
+        if self.journaling and moving > 0 {
+            if let key = self.section_of.get(self.root_vehicle(to)) {
+                self.journal_moved.insert(section_chunk(key).pack())
+            }
+            if let key = self.section_of.get(self.root_vehicle(from)) {
+                self.journal_moved.insert(section_chunk(key).pack())
+            }
+        }
+        if empty {
+            self.remove(from)
+        }
+    }
+
+    fn transfer_stack<S: StackSizes>(mut self, source: mut ItemEntity, target: mut ItemEntity, codecs: S) -> (i32, bool) {
         let most = min(codecs.stack_most(target.stack), 64)
         let (have, offered) = (target.count(), source.count())
         let moving = min(most - have, offered)
@@ -37822,20 +38727,7 @@ impl Entities {
         if empty {
             source.body.removed = true
         }
-        self.give_back(target)
-        self.give_back(source)
-        // Removal queues the empty source's own chunk; queue root vehicles for both stacks too.
-        if self.journaling and moving > 0 {
-            if let key = self.section_of.get(self.root_vehicle(to)) {
-                self.journal_moved.insert(section_chunk(key).pack())
-            }
-            if let key = self.section_of.get(self.root_vehicle(from)) {
-                self.journal_moved.insert(section_chunk(key).pack())
-            }
-        }
-        if empty {
-            self.remove(from)
-        }
+        return (moving, empty)
     }
 
     // Moves the entity `id` to the section `key` if it isn't in it, last there, as `onMove` does;
@@ -37967,6 +38859,14 @@ impl Entities {
                 }
             }
             self.np_section_pos.insert(id, self.non_player_sections[key].len())
+            if not self.orb_merge_slots.is_empty() and self.orb_merge_slots.contains(key) {
+                if self.orb_merge_slots[key].owner == self.running and self.shot_cause == none {
+                    let value = self.merge_orb_value(id, np_idx)
+                    self.orb_merge_slots[key].lanes[usize.wrap(id & 7)].add(self.non_player_sections[key].len(), value)
+                } else {
+                    _ = self.orb_merge_slots.remove(key)
+                }
+            }
             let species = self.section_species(np_idx)
             self.non_player_sections[key].push((id, species, np_idx))
             self.species_into(species, key)
@@ -37988,17 +38888,20 @@ impl Entities {
         if self.is_item(id) {
             self.item_in_section.insert(id)
         }
-        if self.merge_boxes.contains(key) {
-            let bounds = self.merge_box(id)
-            self.merge_place.insert(id, self.merge_boxes[key].len())
-            self.merge_boxes[key].push((id, bounds))
+        if self.merge_boxes.contains(key) and self.item_ids.contains(id) {
+            let row = self.merge_row(id)
+            let place = self.merge_boxes[key].boxes.len()
+            self.merge_place.insert(id, place)
+            self.merge_boxes[key].boxes.push(row)
+            self.merge_boxes[key].link(place)
         }
     }
 
     fn out_of_section(mut self, id: i32, key: i64) {
         self.item_in_section.remove(id)
         if let place = self.merge_place.remove(id) {
-            self.merge_boxes[key][place] = (id, none)
+            self.merge_boxes[key].boxes[place].bounds = none
+            self.merge_boxes[key].recount(place, i32.MAX)
         }
         if not self.sections.contains(key) {
             return
@@ -38026,11 +38929,13 @@ impl Entities {
                 if hi < self.hot.len() and self.hot[hi].kind_bit == 32 {
                     leaving_thrown = true
                 }
+                if let grid = self.push_sections.get(key) { self.push_grids[grid].stacks.forget(index) }
                 self.sections[key][index] = (i32.MIN, u32.MAX)
             }
             let live = (self.section_live.get(key) ?? 1usize) - 1usize
             if live == 0usize {
                 self.save_cut_section(key)
+                if let grid = self.push_sections.get(key) { self.push_grids[grid].reset() }
                 _ = self.sections.remove(key)
                 _ = self.non_thrown_slots.remove(key)
                 _ = self.thrown_in_section.remove(key)
@@ -38078,6 +38983,7 @@ impl Entities {
                             self.index_non_thrown(key, pos, usize(entry.1))
                         }
                     }
+                    if let grid = self.push_sections.get(key) { self.push_grids[grid].reset() }
                     self.sections.insert(key, compacted)
                 }
             }
@@ -38091,6 +38997,7 @@ impl Entities {
                 }
                 let np_live = (self.np_section_live.get(key) ?? 1usize) - 1usize
                 if np_live == 0usize {
+                    _ = self.orb_merge_slots.remove(key)
                     _ = self.non_player_sections.remove(key)
                     _ = self.np_section_live.remove(key)
                     let k = section_chunk(key).pack()
@@ -38119,6 +39026,7 @@ impl Entities {
                                 compacted.push((other, species, oidx))
                             }
                         }
+                        _ = self.orb_merge_slots.remove(key)
                         self.non_player_sections.insert(key, compacted)
                     }
                 }
@@ -38197,6 +39105,7 @@ impl Entities {
 
     // Drops the empty places in place, keeping insertion order and allocated capacity.
     fn compact(mut self) {
+        self.push_sections.clear()
         self.unsee_all()
         var w: usize = 0
         self.at.clear_live()
@@ -38228,6 +39137,7 @@ impl Entities {
     }
 
     fn refresh_non_player_section_indices(mut self) {
+        self.push_sections.clear()
         for sec in mut self.sections.values() {
             for j in 0..sec.len() {
                 let id = sec[j].0
@@ -41597,6 +42507,22 @@ fn box_of(e: Entity) -> Aabb {
     }
 }
 
+fn shove_cart<B: EntityTicking>(c: mut Minecart, keep: f64, push: (f64, f64)?, blocks: B) {
+    if paused_at(blocks, c.body.x, c.body.z) { return }
+    c.body.vx = c.body.vx * keep
+    c.body.vz = c.body.vz * keep
+    if let (xa, za) = push { c.body.push(xa, 0.0, za) }
+}
+
+// Coincident vehicles block the same movement. Experimental minecarts can remove
+// one box at a time in Minecart.takes_near, so keep all their copies.
+fn push_box(out: mut List<Aabb>, b: Aabb, every: bool) {
+    if not every and not out.is_empty() and out[out.len() - 1] == b {
+        return
+    }
+    out.push(b)
+}
+
 // The portal that took `after`, `before` a tick on, as `portal_goes` leaves a tick more of it,
 // none where none did (CAL-2763).
 fn gone_through(before: Body, after: Body) -> PortalDue? {
@@ -42083,6 +43009,8 @@ struct EntityHot {
     iso_pure: bool = false
     iso_wide: bool = false
     has_vehicle: bool = false
+    plain_push: bool = false
+    dead_for_push: bool = false
     // Whether it's a mob whose navigation has a path it hasn't finished.
     navigating: bool = false
     portal_open: bool = true
@@ -42176,7 +43104,17 @@ fn hot_from_body(body: Body, kind_bit: i32, needs_sync: bool, fast_not_slow: boo
     }
 }
 
+// Ordinary targets in a block that cannot be climbed need no further
+// climb check. Also exclude sleepers, riders and vehicles
+// so push_pair can read the same position directly from this row.
+fn refresh_push(h: mut EntityHot, m: Mob) {
+    let ordinary = m.species != BAT and m.species != PARROT and not m.equine() and m.species != CREAKING and m.species != WARDEN
+    h.dead_for_push = ordinary and not m.living.alive()
+    h.plain_push = ordinary and not h.dead_for_push and not m.living.climber and not m.spider_kind() and m.species != SHULKER and not m.sleeping() and not m.living.body.no_physics and m.living.body.vehicle == none and m.living.body.passengers.is_empty()
+}
+
 fn refresh_hot_slime_fast(h: mut EntityHot, m: Mob, pos_sec: i64) {
+    refresh_push(mut h, m)
     h.valid = true
     h.kind_bit = 8
     h.removed = false
@@ -42216,6 +43154,7 @@ fn refresh_hot_slime_fast(h: mut EntityHot, m: Mob, pos_sec: i64) {
 }
 
 fn refresh_hot_mob(h: mut EntityHot, m: Mob, pos_sec: i64, compute_iso: bool) {
+    refresh_push(mut h, m)
     h.valid = true
     h.kind_bit = 8
     h.removed = m.living.body.removed
@@ -42280,6 +43219,7 @@ fn hot_of_entity(e: Entity) -> EntityHot {
                 m.living.body.needs_sync or m.living.effects_dirty,
                 m.living.body.portal_process == none and m.species != CREAKING and not m.ai_claimed and not m.ai_wrapped and equipment_all_none(m.living.equipment),
             )
+            refresh_push(mut h, m)
             h.led = m.leash_holder() != none
             h.navigating = m.navigating()
             h.track_quiet = not h.needs_sync and not m.living.body.sync_position and not m.living.body.sync_velocity and m.living.body.predicted == (0.0, 0.0, 0.0) and m.living.body.passengers.is_empty() and not m.living.data.is_dirty()
@@ -42377,11 +43317,11 @@ fn mob_intersects(body: Body, b: Aabb) -> bool {
     return body.x - half < b.max_x and body.x + half > b.min_x and body.z - half < b.max_z and body.z + half > b.min_z and bottom < b.max_y and bottom + f64(body.height) > b.min_y
 }
 
-fn inside_cell(body: Body, pos: (i32, i32, i32)) -> bool {
+fn inside_cell(bx: f64, by: f64, bz: f64, pos: (i32, i32, i32)) -> bool {
     let x = f64(pos.0)
     let y = f64(pos.1)
     let z = f64(pos.2)
-    return body.z >= z and body.z < z + 1.0 and body.x >= x and body.x < x + 1.0 and body.y >= y and body.y < y + 1.0
+    return bz >= z and bz < z + 1.0 and bx >= x and bx < x + 1.0 and by >= y and by < y + 1.0
 }
 
 /// The kind `Entities.found` gives the players by, in their places among the rest (CAL-190).
@@ -43520,6 +44460,60 @@ fn spans_with_nan_rows_are_never_apart() {
 // Check both directions of a stale index, a player, a tombstone and a
 // row with its hot data unavailable, in a deliberately unsorted section.
 @test
+fn handle_slots_distinguish_new_slots_from_reused_ones() {
+    var at = Handles()
+    let next = i32.wrap(HANDLE_SLOTS)
+    at.put_live(0, 0)
+    at.put_live(2, 1)
+    assert(at.get(1) == none and at.get(next) == none, "an empty slot or a future ID resolved")
+    at.put_live(next, 2)
+    at.remove_live(next)
+    assert(at.get(next) == none and at.get(0) == some(0usize), "removing the cached ID hid the older one")
+    at.put_live(next, 3)
+    at.put_live(0, 4)
+    at.remove_live(0)
+    assert(at.get(next) == some(3usize), "removing the low ID hid the higher one")
+    at.clear_live()
+    at.put_live(2, 0)
+    assert(at.get(next) == none and at.get(1) == none and at.get(2) == some(0usize), "a clear kept an alias")
+    let big = usize.wrap(i32.MAX) + 1usize
+    at.put_live(1, big)
+    assert(at.get(1) == some(big), "a row outside the cache range must use the live map")
+}
+
+@test
+fn handle_collisions_keep_live_and_departed_rows_separate() {
+    var at = Handles()
+    let a = 5000000
+    let b = a + i32.wrap(HANDLE_SLOTS)
+    at.put_live(a, 7)
+    at.put_live(b, 19)
+    assert(at.get(a) == some(7usize) and at.get(b) == some(19usize), "colliding IDs must both be visible")
+    at.put_live(a, 4)
+    assert(at.get(a) == some(4usize) and at.get(b) == some(19usize), "a moved row displaced another ID")
+    at.remove_live(b)
+    at.departed.insert(b, (1, 19))
+    at.reader = some(1)
+    assert(at.get(b) == none and at.get(a) == some(4usize), "the owner still sees a removal")
+    at.reader = some(0)
+    assert(at.get(b) == some(19usize), "a different owner must still see the frozen row")
+    at.remove_live(a)
+    assert(at.get(a) == none and at.get(b) == some(19usize), "removed the wrong row")
+    at.put_live(b, 20)
+    assert(at.get(b) == some(20usize), "a new row must take precedence")
+    at.reader = none
+    at.put_live(0, 0)
+    at.put_live(i32.MIN, 21)
+    at.put_live(-1, 33)
+    at.put_live(i32.MAX, 36)
+    assert(at.get(0) == some(0usize) and at.get(i32.MIN) == some(21usize), "lost row zero")
+    assert(at.get(-1) == some(33usize) and at.get(i32.MAX) == some(36usize), "signed ID collision")
+    assert(at.fast.len() <= HANDLE_SLOTS, "cache grew with the highest ID")
+    at.clear_live()
+    assert(at.get(0) == none and at.get(i32.MIN) == none and at.get(b) == none and at.get(-1) == none and at.get(i32.MAX) == none, "a clear kept old rows")
+}
+
+@test
 fn section_scan_keeps_order_and_exclusions() {
     var list = Entities.new()
     for id in 1..=7 {
@@ -43575,6 +44569,103 @@ fn section_scan_handles_unordered_ends() {
             assert(got == want)
         }
     }
+}
+
+@test
+fn orb_merges_agree_on_both_sides_of_the_section_limit() {
+    var list = Entities.new()
+    let high = i32.MAX - 8
+    let low = high.wrapping_add(40)
+    for id in [high, high - 80, high - 8, low, high - 40] {
+        list.add_orb(ExperienceOrb.new(id, i64(id), 8.0, 8.0, 8.0, 3))
+    }
+    for id in 1..=123 {
+        list.add_orb(ExperienceOrb.new(id, i64(id), 8.0, 8.0, 8.0, 2))
+        if id < 122 { continue }
+        // The first 127 rows use the direct scan. One more builds the lists.
+        list.begin_tick()
+        let first = list.orb(high)
+        assert(list.merge_candidates(first)! == [high - 80, low, high - 40])
+        assert(list.orb_merge_slots.is_empty() == (id == 122))
+        assert(list.find_orbs(first.body.bounding_box(), high).contains(high - 8))
+        list.end_tick()
+    }
+}
+
+// Keep the order of a full search through holes, arrivals and compaction.
+@test
+fn orb_merge_groups_follow_section_order() {
+    var list = Entities.new()
+    for id in 1..=320 {
+        let value = if id == 81 { 2 } else { 3 }
+        let x = if id == 121 { 10.0 } else { 15.875 }
+        list.add_orb(ExperienceOrb.new(id, i64(id), x, 1.0, 8.0, value))
+    }
+    list.begin_tick()
+    let first = list.orb(1)
+    assert(list.merge_candidates(first)! == [41, 161, 201, 241, 281])
+    assert(not list.orb_merge_slots.is_empty())
+    list.remove(201)
+    list.add_orb(ExperienceOrb.new(321, 321, 15.875, 1.0, 8.0, 3))
+    var moved = list.lend_orb(41)!
+    moved.body.x = 16.125
+    list.give_back_orb(moved)
+    assert(list.merge_candidates(first)! == [161, 241, 281, 321, 41])
+    for id in 2..=163 {
+        if id != 41 { list.remove(id) }
+    }
+    assert(list.merge_candidates(first)! == [241, 281, 321, 41])
+    var changed = list.lend_orb(241)!
+    changed.value = 5
+    list.give_back_orb(changed)
+    assert(list.merge_candidates(first)! == [281, 321, 41])
+    // The ID subtraction wraps. Grouping by signed remainders would miss this pair.
+    let high = i32.MAX - 8
+    let low = high.wrapping_add(40)
+    list.add_orb(ExperienceOrb.new(high, 601, 15.875, 1.0, 8.0, 6))
+    list.add_orb(ExperienceOrb.new(low, 602, 15.875, 1.0, 8.0, 6))
+    let before_wrap = list.orb(high)
+    assert(list.merge_candidates(before_wrap)! == [low])
+    list.orb_combine = true
+    let combined = list.merge_candidates(first)!
+    assert(combined.contains(164) and combined.contains(165))
+    list.end_tick()
+}
+
+@test
+fn orb_merge_groups_use_each_owners_live_rows() {
+    var list = Entities.new()
+    list.set_check_entities(true)
+    var homes = Map<i32, usize>()
+    // Exercise both the parallel read and the ownership change.
+    for id in 1..=8192 {
+        let x = if id == 121 { 4.0 } else { 1.0 }
+        let value = if id <= 160 and id != 121 { 5 } else { 7 }
+        list.add_orb(ExperienceOrb.new(id, i64(id), x, 1.0, 1.0, value))
+        homes.insert(id, if id > 80 { 1usize } else { 0usize })
+    }
+    list.migrate(homes, 2)
+    list.begin_tick()
+    // Owner 0 builds the first lists while it still sees the old orb.
+    list.begin_owner(1)
+    list.read_cut(1)
+    var changed = list.lend_orb(121)!
+    changed.body.x = 1.0
+    changed.value = 5
+    list.give_back_orb(changed)
+    list.close_cut()
+    list.end_owner()
+    for k in 0usize..2usize {
+        list.begin_owner(k)
+        list.read_cut(k)
+        let me = list.orb(if k == 0 { 1 } else { 81 })
+        let found = list.merge_candidates(me)!
+        assert(found == [if k == 0 { 41 } else { 121 }])
+        assert(list.orb_merge_slots[list.section_of[me.body.id]].owner == some(k))
+        list.close_cut()
+        list.end_owner()
+    }
+    list.end_tick()
 }
 
 // A search that skips thrown items by `non_thrown_slots` finds what a search through whole sections

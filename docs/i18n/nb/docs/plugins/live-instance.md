@@ -454,7 +454,7 @@ pub fn prepare_spectral_arrow(ctx: LiveCtx, projectile: Entity, target: Entity) 
 
 Bruk `ArrowEdit` på vanlige piler og spektralpiler. Angi minst ett felt. `pickup` tar 0 (aldri), 1 (tillatt) eller 2 (bare i kreativ modus). `critical` er en boolsk verdi, `pierce` går fra 0 til 127 og `base_damage` må være et endelig tall fra og med 0 til og med 2147483647. Bare spektralpiler godtar `glow_ticks`, med minst 0 ticks.
 
-`apply` validerer hele endringen og bevarer bevegelse og kontakthistorikk. Den returnerer true ved endring og false ved like verdier. En senere feil i pluginen gjør ikke om endringen. Et ugyldig håndtak gir `bad_handle`, en entitet som er borte gir `stale_handle` og en ekstern entitet eller en i en annen verden gir `out_of_region`. Feil type eller ugyldig endring gir `bad_argument` og en kontakt på pause gir `conflict`.
+`apply` validerer hele endringen og bevarer bevegelse og kontakthistorikk. Den returnerer true ved endring og false ved like verdier. En senere feil i pluginen gjør ikke om endringen. Et ugyldig handle gir `bad_handle`, en entitet som er borte gir `stale_handle` og en ekstern entitet eller en i en annen verden gir `out_of_region`. Feil type eller ugyldig endring gir `bad_argument` og en kontakt på pause gir `conflict`.
 
 ## Spillere {#players}
 

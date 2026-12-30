@@ -3,7 +3,8 @@
 ///
 /// What a world is kept in is what its pin record (`storage.pin`) says, so nothing the server reads
 /// changes till the end. Each record is copied, then every one is read again from files opened anew and
-/// compared byte for byte with where it came from. Only then is the pin record written, or taken away,
+/// compared with where it came from: bytes for byte, or as NBT for chunks of a plugin that keeps them
+/// by section, whose canonical order can differ. Only then is the pin record written, or taken away,
 /// which is the one step that moves the world. Whatever goes wrong before it leaves the world as it was,
 /// and the next try starts over.
 ///
@@ -24,8 +25,9 @@ import std.pool.{Pool}
 import std.process.{processors}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant}
-import storage.chunk.{join_chunk_sections}
+import storage.chunk.{join_chunk_sections, split_chunk_sections}
 import storage.pin.{FOLDER, Pin, pin_path, pin_read, pin_take_away, pin_write}
+import storage.section_delta.{SectionEntry, SectionState, decode_section_entry, wire_section_revision}
 import storage.region.{Compression, External, encode, unpack}
 import storage.regions.{ChunkRead}
 import storage.store.{DimensionStores, JournalReplay, JournalRevision, JournalWrite, ProviderRevision, RecordKind, RecordStore, RevisionRead, StoreId, StoreOwners, WorldId, kinds}
@@ -83,6 +85,44 @@ impl JournalReplay for NoJournal {
     fn snapshot(self, id: StoreId) -> List<JournalWrite> ! String { return List<JournalWrite>() }
 
     fn takes_mutations(self) -> bool { return true }
+
+    fn sync_sections_batch(mut self, id: StoreId, items: List<(ChunkPos, SectionEntry)>) -> List<JournalWrite> ! String {
+        var out = List<JournalWrite>()
+        out.reserve(items.len())
+        for (pos, entry) in items {
+            let bytes = try entry.encode()
+            let base: [u8; 16]? = if entry.base == 0 { none } else { some(wire_section_revision(entry.base)) }
+            out.push(JournalWrite {
+                id: id.copy(),
+                kind: RecordKind.Chunk,
+                pos: pos,
+                nbt: none,
+                revision: JournalRevision { tick: 0, saver: false, prefix: String(), file: 0, batch: 0, index: 0 },
+                provider: some(ProviderRevision { base: base, next: wire_section_revision(entry.revision) }),
+                section_bytes: some(bytes),
+            })
+        }
+        return out
+    }
+
+    fn sync_sections_encoded_batch(mut self, id: StoreId, items: own List<(ChunkPos, SectionEntry?, List<u8>)>) -> List<JournalWrite> ! String {
+        var out = List<JournalWrite>()
+        out.reserve(items.len())
+        for (pos, given, bytes) in items {
+            let entry = if let e = given { e.copy() } else { try decode_section_entry(bytes.copy(), true) }
+            let base: [u8; 16]? = if entry.base == 0 { none } else { some(wire_section_revision(entry.base)) }
+            out.push(JournalWrite {
+                id: id.copy(),
+                kind: RecordKind.Chunk,
+                pos: pos,
+                nbt: none,
+                revision: JournalRevision { tick: 0, saver: false, prefix: String(), file: 0, batch: 0, index: 0 },
+                provider: some(ProviderRevision { base: base, next: wire_section_revision(entry.revision) }),
+                section_bytes: some(bytes.copy()),
+            })
+        }
+        return out
+    }
 
     fn sync_mutation(mut self, id: StoreId, kind: RecordKind, pos: ChunkPos, nbt: List<u8>?, revision: ProviderRevision) -> JournalWrite ! String {
         return JournalWrite { id: id.copy(), kind: kind, pos: pos, nbt: nbt.copy(), revision: JournalRevision { tick: 0, saver: false, prefix: String(), file: 0, batch: 0, index: 0 }, provider: some(revision) }
@@ -195,7 +235,6 @@ impl Copier {
         for kind in kinds() {
             var source = from.take(kind)!
             var target = to.take(kind)!
-            if target.takes_sections() { fail "the plugin keeps chunks by section, which a conversion can't write yet" }
             var problem: String? = none
             if checking {
                 match self.check(kind, mut source, mut target) {
@@ -221,6 +260,7 @@ impl Copier {
 
     fn copy_kind(mut self, kind: RecordKind, source: mut RecordStore, target: mut RecordStore, pool: Pool) -> u64 ! String {
         let pack = if let Side.Anvil(_) = self.to { self.pack } else { Compression.Stored }
+        let by_section = kind == RecordKind.Chunk and target.takes_sections()
         var n = 0u64
         var since = 0usize
         let regions = match places_of(mut source) {
@@ -241,19 +281,40 @@ impl Copier {
                     err(ReadProblem.Failed(why)) => fail "{self.id} {kind.folder()} {places[i].x}, {places[i].z}: {why}",
                 }
                 if held.len() == BATCH or i + 1 == places.len() {
-                    if pack == Compression.Stored {
+                    if by_section {
+                        var ready = List<Held>()
+                        ready.reserve(held.len())
+                        while let h = held.pop() {
+                            let state = match split_chunk_sections(h.nbt) {
+                                ok(state) => state,
+                                err(why) => {
+                                    self.left_out(kind, h.pos, why)
+                                    continue
+                                },
+                            }
+                            let packed = match state.encode_snapshot() {
+                                ok(bytes) => bytes,
+                                err(why) => fail "{self.id} {kind.folder()} {h.pos.x}, {h.pos.z}: {why}",
+                            }
+                            ready.push(Held { pos: h.pos, nbt: h.nbt, packed: packed })
+                        }
+                        ready.reverse()
+                        held = ready
+                    } else if pack == Compression.Stored {
                         for h in mut held { h.packed = encode(h.nbt, pack) }
                     } else {
                         parallel(pool) for h in mut held { h.packed = encode(h.nbt, pack) }
                     }
-                    var records = List<(ChunkPos, List<u8>?)>()
                     let count = u64(held.len())
-                    while let h = held.pop() { records.push((h.pos, some(h.packed))) }
-                    var lines = List<Entry>()
-                    let result = target.write_owned(records, 0, mut lines)
-                    if not result.all_written() { fail "{self.id} {kind.folder()} {result.failed[0].0.x}, {result.failed[0].0.z}: {result.failed[0].1}" }
-                    n += count
-                    self.out.send(Note.Did(count))
+                    if count > 0 {
+                        var records = List<(ChunkPos, List<u8>?)>()
+                        while let h = held.pop() { records.push((h.pos, some(h.packed))) }
+                        var lines = List<Entry>()
+                        let result = target.write_owned(records, 0, mut lines)
+                        if not result.all_written() { fail "{self.id} {kind.folder()} {result.failed[0].0.x}, {result.failed[0].0.z}: {result.failed[0].1}" }
+                        n += count
+                        self.out.send(Note.Did(count))
+                    }
                 }
             }
             if let why = source.faulted() { fail "{self.id} {kind.folder()}: {why}" }
@@ -276,6 +337,7 @@ impl Copier {
 
     // Reads every record of both and fails at the first that isn't the same.
     fn check(mut self, kind: RecordKind, source: mut RecordStore, target: mut RecordStore) -> u64 ! String {
+        let by_section = kind == RecordKind.Chunk and target.takes_sections()
         var n = 0u64
         let regions = match places_of(mut source) {
             ok(all) => all,
@@ -301,7 +363,23 @@ impl Copier {
                     },
                 }
                 if was == none and source.is_anvil() { fail "{self.id} {kind.folder()} {pos.x}, {pos.z}: {GONE}" }
-                if was != made { fail "{self.id} {kind.folder()} {pos.x}, {pos.z}: the copy isn't the same" }
+                if was == made {
+                    if was != none { n += 1 }
+                    continue
+                }
+                if by_section {
+                    if let bytes = was {
+                        let skipped = match split_chunk_sections(bytes.copy()) {
+                            ok(_) => false,
+                            err(_) => true,
+                        }
+                        if skipped {
+                            if made != none { fail "{self.id} {kind.folder()} {pos.x}, {pos.z}: a record that can't be kept by section was copied" }
+                            continue
+                        }
+                    }
+                }
+                if not same_record(was, made, by_section) { fail "{self.id} {kind.folder()} {pos.x}, {pos.z}: the copy isn't the same" }
                 if was != none { n += 1 }
             }
             if let why = source.faulted() { fail "{self.id} {kind.folder()}: {why}" }
@@ -309,6 +387,46 @@ impl Copier {
         }
         return n
     }
+}
+
+// Whether two records are the same: bytes for byte, or for chunks kept by section, field for field
+// and section for section by raw bytes. A section provider rebuilds a chunk in its canonical field
+// order, so the whole bytes can differ while every field and section is unchanged.
+fn same_record(was: List<u8>?, made: List<u8>?, by_section: bool) -> bool {
+    if let a = was {
+        let b = made else return false
+        if a == b { return true }
+        if not by_section { return false }
+        let left = match split_chunk_sections(a.copy()) {
+            ok(state) => state,
+            err(_) => return false,
+        }
+        let right = match split_chunk_sections(b.copy()) {
+            ok(state) => state,
+            err(_) => return false,
+        }
+        return same_sections(left, right)
+    }
+    return made == none
+}
+
+fn same_sections(left: SectionState, right: SectionState) -> bool {
+    if left.sections.len() != right.sections.len() or left.metadata.len() != right.metadata.len() { return false }
+    for (slot, bytes) in left.sections {
+        if let other = right.sections.find(slot) {
+            if bytes != other { return false }
+        } else {
+            return false
+        }
+    }
+    for (name, bytes) in left.metadata {
+        if let other = right.metadata.find(name) {
+            if bytes != other { return false }
+        } else {
+            return false
+        }
+    }
+    return true
 }
 
 // Why a record that its region file's header had a place for isn't there: only the file can have gone.

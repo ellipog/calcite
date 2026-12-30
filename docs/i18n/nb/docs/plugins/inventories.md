@@ -535,7 +535,7 @@ Planen endrer ingenting i inventaret. Uten endringer returnerer `transaction()` 
 
 ### Sjekk en byttehandel {#checking-a-trade}
 
-Bruk `stock` på den gjeldende planen. For tre passende stabler med 5, 2 og 5 smaragder viser `slots` plassnumre og antall i valgt rekkefølge. Med fem i prøvestabelen inneholder `exact` numrene på den første og tredje plassen. `units` er 12.
+Bruk `stock` på den gjeldende planen. For tre passende stabler med 5, 2 og 5 smaragder viser `slots` plassnumre og antall i valgt rekkefølge. Med et eksemplar på fem inneholder `exact` numrene på den første og tredje plassen. `units` er 12.
 
 Byttet koster sju smaragder og ett eple. `quote` prøver inntil 36 kostnader i rekkefølge før den prøver å plassere inntil 36 belønninger. Hvert par angir et antall. Null hopper over linjen.
 

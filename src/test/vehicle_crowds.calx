@@ -1,0 +1,144 @@
+module test.vehicle_crowds
+
+// Minecarts, boats and rafts in crowds, with armor stands, mobs and items among them, push each other the
+// same whether they're looked at by the hot rows or by the rows themselves, on 1 worker and on 4:
+// everyone ends where they would, riding what they would, and the player is sent the same packets.
+// CALCITE_CHECK_ENTITIES holds each hot row against its live row all the while. Then what a push
+// must come to: those of a stack in one place stay in it, two apart part, a minecart takes in what
+// it runs by, and an armor stand by a minecart pushes it, one with none by does nothing.
+
+import std.crypto.{RsaKey}
+import std.pool.{set_workers, workers}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
+
+// What the player was sent, and where all ended up.
+struct Run {
+    bytes: List<(i32, List<u8>)>
+    state: String
+}
+
+fn started(v: Vanilla, rsa: RsaKey, name: String, hot: bool) -> (Rig, usize) {
+    let (made, at) = one_player(v, rsa, name, String("Hub"), true, some(100))
+    var rig = made
+    rig.server.seed_entities(2917)
+    rig.console(String("time set 18000"))
+    rig.console(String("gamerule advance_time false"))
+    rig.console(String("gamemode spectator Hub"))
+    rig.console(String("tp Hub 0.5 -45 0.5"))
+    rig.tick_n(3)
+    rig.server.check_entities(true)
+    rig.server.set_hot_reads(hot)
+    return (rig, at)
+}
+
+fn kinds() -> List<str> {
+    return ["minecart", "chest_minecart", "hopper_minecart", "furnace_minecart", "tnt_minecart", "oak_boat", "oak_chest_boat", "bamboo_raft", "armor_stand", "cow", "iron_golem", "item"]
+}
+
+fn crowds(v: Vanilla, rsa: RsaKey, threads: usize, hot: bool) -> Run {
+    set_workers(threads)
+    let (made, at) = started(v, rsa, "vehicle-crowds-{threads}-{hot}", hot)
+    var rig = made
+    rig.clients[at].play_bytes = some(List<(i32, List<u8>)>())
+    // A stack of each in one place, one of them on a rail.
+    rig.console(String("setblock 20 -60 20 minecraft:rail"))
+    for _ in 0..24 {
+        rig.console_fast(String("summon minecart 20.5 -60 20.5"))
+        rig.console_fast(String("summon oak_boat -20.5 -60 20.5"))
+        rig.console_fast(String("summon armor_stand 20.5 -60 -20.5"))
+    }
+    // A line of them on rails, a furnace minecart pushing along it.
+    rig.console(String("fill -8 -60 30 8 -60 30 minecraft:rail"))
+    for i in 0..12 {
+        rig.console_fast("summon {if i % 3 == 0 { "hopper_minecart" } else { "minecart" }} {i % 7 - 3}.{i % 10} -60 30.5")
+    }
+    rig.console(String("summon furnace_minecart -6.5 -60 30.5 \{Fuel:4000,PushX:0.2d,PushZ:0d\}"))
+    // All kinds in a pen, on the move, some onto each other.
+    rig.console(String("fill -4 -60 -4 4 -59 4 minecraft:glass outline"))
+    rig.console(String("fill -3 -60 -3 3 -59 3 minecraft:air"))
+    let all = kinds()
+    for i in 0..72 {
+        let kind = all[usize.wrap(i) % all.len()]
+        let x = f64((i * 37) % 48) / 8.0 - 2.9
+        let z = f64((i * 29) % 48) / 8.0 - 2.9
+        let more = if kind == "item" { ",Item:\{id:\"minecraft:stone\",count:3\}" } else { "" }
+        rig.console_fast("summon {kind} {x} -60 {z} \{Motion:[{f64(i % 5 - 2) / 5.0}d,0d,{f64(i % 3 - 1) / 4.0}d]{more}\}")
+    }
+    rig.tick_n(60)
+    var state = String()
+    for kind in kinds() {
+        for path in ["Pos", "Motion", "Rotation", "Passengers"] {
+            state.push_str("{kind} {path}: {answer(mut rig, "execute as @e[type={kind}] run data get entity @s {path}")}\n")
+        }
+    }
+    let bytes = rig.clients[at].play_bytes.take() ?? List<(i32, List<u8>)>()
+    stopped(mut rig)
+    return Run { bytes: bytes, state: state }
+}
+
+fn same(a: Run, b: Run, what: str) {
+    assert(not a.bytes.is_empty(), "{what}: the player was sent nothing")
+    assert(a.state.split("has the following entity data").len() > 300, "{what}: too few of them told where they are:\n{a.state}")
+    assert(a.state == b.state, "{what} left them apart:\n{a.state}\n----\n{b.state}")
+    assert(a.bytes == b.bytes, "{what} sent different packets, {a.bytes.len()} and {b.bytes.len()}")
+}
+
+fn passes(rig: mut Rig, test: String) -> bool {
+    return answer(mut rig, "execute if entity {test}").contains("Test passed")
+}
+
+fn pushes(v: Vanilla, rsa: RsaKey, hot: bool) {
+    set_workers(4)
+    let (made, _) = started(v, rsa, "vehicle-pushes-{hot}", hot)
+    var rig = made
+    for _ in 0..5 {
+        rig.console(String("summon minecart 0.5 -60 0.5 \{Tags:[stack]\}"))
+        rig.console(String("summon oak_boat 20.5 -60 0.5 \{Tags:[boats]\}"))
+    }
+    for (tag, x) in [("left", "0.3"), ("right", "0.8")] {
+        rig.console("summon minecart {x} -60 20.5 \{Tags:[{tag}]\}")
+        rig.console("summon oak_boat {x} -60 40.5 \{Tags:[{tag}_boat]\}")
+    }
+    // Both axes are below 0.01, but the distance is above it. Only the carts push.
+    rig.console(String("summon minecart 10.5 -60 10.5 \{Tags:[diagonal_cart]\}"))
+    rig.console(String("summon minecart 10.509 -60 10.505"))
+    rig.console(String("summon oak_boat 30.5 -60 10.5 \{Tags:[diagonal_boat]\}"))
+    rig.console(String("summon oak_boat 30.509 -60 10.505"))
+    rig.console(String("summon minecart 40.5 -60 0.5 \{Tags:[taker],Motion:[0.35d,0d,0d]\}"))
+    rig.console(String("summon cow 40.8 -60 1.5 \{Tags:[taken],NoAI:1b\}"))
+    rig.console(String("summon minecart 40.5 -60 20.5 \{Tags:[pushed]\}"))
+    rig.console(String("summon armor_stand 40.7 -60 20.5 \{Tags:[pusher]\}"))
+    rig.console(String("summon armor_stand 60.5 -60 20.5 \{Tags:[alone]\}"))
+    rig.console(String("summon armor_stand 60.7 -60 20.5 \{Tags:[alone]\}"))
+    rig.tick_n(30)
+    let by = "read by hot rows: {hot}"
+    assert(passes(mut rig, String("@e[tag=stack,x=0.5,y=-60,z=0.5,distance=..0.001,limit=5]")), "{by}: a stack of minecarts is gone")
+    for (tag, x) in [("stack", "0.5"), ("boats", "20.5")] {
+        assert(not passes(mut rig, "@e[tag={tag},x={x},y=-60,z=0.5,distance=0.001..]"), "{by}: one of a stack, {tag}, was pushed out of it")
+    }
+    for (kind, z) in [("", "20.5"), ("_boat", "40.5")] {
+        assert(passes(mut rig, "@e[tag=left{kind},x=0.3,y=-60,z={z},dx=-9,distance=0.01..]"), "{by}: left{kind} wasn't pushed left")
+        assert(passes(mut rig, "@e[tag=right{kind},x=0.8,y=-60,z={z},distance=0.01..]"), "{by}: right{kind} wasn't pushed right")
+    }
+    assert(passes(mut rig, String("@e[tag=diagonal_cart,x=10.5,y=-60,z=10.5,distance=0.001..]")), "{by}: a diagonal cart push was skipped")
+    assert(passes(mut rig, String("@e[tag=diagonal_boat,x=30.5,y=-60,z=10.5,distance=..0.001]")), "{by}: a boat moved below its push threshold")
+    let riding = answer(mut rig, String("data get entity @e[tag=taker,limit=1] Passengers[0].id"))
+    assert(riding.contains("minecraft:cow"), "{by}: the minecart didn't take in the cow it ran by: {riding}")
+    assert(passes(mut rig, String("@e[tag=pushed,x=40.5,y=-60,z=20.5,distance=0.001..]")), "{by}: an armor stand didn't push the minecart by it")
+    assert(not passes(mut rig, String("@e[tag=alone,x=60.6,y=-60,z=20.5,distance=0.11..]")), "{by}: armor stands pushed each other")
+    stopped(mut rig)
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let before = unsafe { workers() }
+    for hot in [true, false] { pushes(v, rsa, hot) }
+    let four = crowds(v, rsa, 4, true)
+    let one = crowds(v, rsa, 1, true)
+    let rows = crowds(v, rsa, 4, false)
+    set_workers(before)
+    same(four, one, "4 workers and 1")
+    same(four, rows, "the hot rows and the rows themselves")
+    println("ok")
+}

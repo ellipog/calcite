@@ -86,7 +86,7 @@ pub fn enabled_version(ctx: GlobalCtx, id: String) -> String? ! AbiError {
 
 `[soft-dependencies]` ordner kompatible plugins når de finnes. En plugin på listen trenger ikke å tilby noen tjeneste. Les versjonene med `plugin_services`. Hent et handle med `service_lookup` når du skal bruke en tjeneste.
 
-`PluginDescription.lookup` gir et øyeblikksbilde. `reloadable` er innstillingen i manifestet. En avhengighet kan mangle, ha en inkompatibel versjon eller passe. En versjon som passer gir ikke noe tjenestehåndtak. Les beskrivelsen på nytt etter en endring. I `on_load` ser en plugin fortsatt den gamle beskrivelsen sin, eller ingen ved første innlasting. Senere versjoner kan legge til tilstander for avhengigheter. De kommer som `DependencyState.Other`.
+`PluginDescription.lookup` gir et øyeblikksbilde. `reloadable` er innstillingen i manifestet. En avhengighet kan mangle, ha en inkompatibel versjon eller passe. En versjon som passer gir ikke noe tjenestehandle. Les beskrivelsen på nytt etter en endring. I `on_load` ser en plugin fortsatt den gamle beskrivelsen sin, eller ingen ved første innlasting. Senere versjoner kan legge til tilstander for avhengigheter. De kommer som `DependencyState.Other`.
 
 `ServerBuild.read` krever ingen tillatelse. `commit_time` og `base_time` er tidspunktene for endringen bygget kommer fra og den nyeste endringen på main som er med. `pins_match` sjekker oppgitt hovedversjon av API-et og eventuell fastsatt Minecraft-versjon. Sjekk tillatelser og støtte for hvert kall separat. `channel` er `release`, `nightly`, `maintenance`, `custom` eller `dev`, og senere versjoner kan legge til flere. En server bygget fra kildekoden er `dev` og har verken tag, commit eller datoer.
 

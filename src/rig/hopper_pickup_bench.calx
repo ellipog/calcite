@@ -1,0 +1,86 @@
+module rig.hopper_pickup_bench
+
+// Time four hoppers collecting drops and feeding barrels. Full stacks keep
+// the drops from merging before they reach the hoppers.
+//
+//     calx run --release src/rig/hopper_pickup_bench.calx -- --count 256 --workers 4
+
+import nbt.tag.{Tag}
+import server.log.{Entry}
+import std.bytes.{hex}
+import std.cli.{cli}
+import std.crypto.{RsaKey}
+import std.hash.{sha256}
+import std.pool.{set_workers}
+import std.time.{Instant, Timestamp}
+import storage.regions.{RegionStorage}
+import test.support.hostile.{WORLDS, answer_fast, load_vanilla_data, one_player, stopped}
+import world.pos.{ChunkPos}
+
+@cli(name: "hopper-pickup")
+struct Args {
+    /// Stacks to drop across the four hoppers.
+    count: i32 = 256
+    workers: usize = 4
+}
+
+pub fn main() {
+    let a = Args.parse()
+    assert(a.count > 0 and a.workers > 0, "use a positive count and worker count")
+    set_workers(a.workers)
+    let name = String("hopper_pickup_bench")
+    let (made, slot) = one_player(load_vanilla_data(), RsaKey.generate(1024), name.copy(), String("Alex"), true)
+    var rig = made
+    rig.server.set_clock(Timestamp { unix_ms: 1700000000000 })
+    rig.server.seed_entities(84756)
+    rig.server.reseed_levels(0, 84756)
+    rig.console("tp Alex 8.5 -60 3.5")
+    rig.accept_pending(slot)
+    for x in 6..10 {
+        rig.console("setblock {x} -62 8 barrel")
+        rig.console("setblock {x} -61 8 hopper")
+    }
+    rig.tick_n(40)
+    for i in 0..a.count {
+        let reply = answer_fast(mut rig, "summon item {6 + i % 4}.5 -60 8.5 \{Item:\{id:\"minecraft:rotten_flesh\",count:64\},Motion:[0.0d,0.0d,0.0d]\}")
+        assert(reply.contains("Summoned"), reply)
+    }
+    rig.tick_n(4)
+    var total = 0.0
+    var times = List<f64>()
+    var over = 0
+    for _ in 0..80 {
+        rig.now += 50000000
+        let start = unsafe { Instant.now() }
+        rig.server.tick(rig.now)
+        let ms = unsafe { Instant.now() }.secs_since(start) * 1000.0
+        rig.drain()
+        total += ms
+        times.push(ms)
+        if ms > 50.0 { over += 1 }
+    }
+    assert(not rig.clients[slot].closed, "player disconnected")
+    var bytes = List<u8>()
+    for x in 6..10 {
+        for y in -62..=-61 {
+            let items = answer_fast(mut rig, "data get block {x} {y} 8 Items")
+            if x == 6 { assert(items.contains("rotten_flesh"), items) }
+            Tag.Str(items).write_unnamed(mut bytes)
+        }
+    }
+    let reply = answer_fast(mut rig, "save-all flush")
+    assert(reply.contains("Saved the game"), reply)
+    var storage = RegionStorage.new("{WORLDS}/{name}/dim0/entities", false)
+    var log = List<Entry>()
+    var left = 0usize
+    if let chunk = storage.read(ChunkPos { x: 0, z: 0 }, mut log)! {
+        let Tag.Compound(root) = chunk else panic("not an entity chunk")
+        let Tag.List(rows) = root["Entities"] else panic("missing entities")
+        left = rows.len()
+        chunk.write_unnamed(mut bytes)
+    }
+    storage.close()!
+    stopped(mut rig)
+    times.sort_by(|x, y| x.total_cmp(y))
+    println("stacks={a.count} workers={a.workers} mean={total / 80.0:.5} p95={times[75]:.5} worst={times[79]:.5} over={over} left={left} digest={hex(sha256(bytes))}")
+}
