@@ -45,6 +45,7 @@ import server.i18n.{Locale, StoreEvent, StoreLine, log_store_name, log_store_ope
 import server.log.{Entry, Look}
 import std.bytes.{hex, u64_le}
 import std.crypto.{random_bytes}
+import std.fs.{File}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant}
 import std.zstd
@@ -505,12 +506,17 @@ pub const MUTATE_BATCH_MAX: usize = 512
 // The most bytes of payload in one such call, unless its first record alone is larger.
 pub const MUTATE_BATCH_BYTES: usize = 32 * 1024 * 1024
 
+// Section batches are charged for the input snapshots even when the journal only gets a
+// few changes. Let a fast store take a region's worth. Wire calls still have their own caps.
+pub const SECTION_BATCH_MAX: usize = 2048
+pub const SECTION_BATCH_BYTES: usize = 64 * 1024 * 1024
+
 // How many records the next such call holds, where one takes the instance `each` nanoseconds: as
 // many as fit in a hundredth of `bound`, the time a call may take, and for a provider that takes a
 // batch in one call (`call_budget_ns > 0`), half its per-call CPU budget where that's less. So a
 // slow instance gets one record at a time, batches stay within the plugin's own budget, and other
 // kinds' reads don't wait long behind a batch.
-fn next_batch(each: u64, bound: u64, call_budget_ns: u64 = 0) -> usize {
+fn next_batch(each: u64, bound: u64, call_budget_ns: u64 = 0, sections: bool = false) -> usize {
     var target = bound / 100
     if call_budget_ns > 0 {
         let half = call_budget_ns / 2
@@ -518,7 +524,8 @@ fn next_batch(each: u64, bound: u64, call_budget_ns: u64 = 0) -> usize {
     }
     let fits = target / (each + 1)
     if fits <= 1 { return 1 }
-    return if fits >= u64(MUTATE_BATCH_MAX) { MUTATE_BATCH_MAX } else { usize.wrap(fits) }
+    let most = if sections { SECTION_BATCH_MAX } else { MUTATE_BATCH_MAX }
+    return if fits >= u64(most) { most } else { usize.wrap(fits) }
 }
 
 @test
@@ -535,6 +542,10 @@ fn a_batch_grows_only_as_the_instance_answers_in_time() {
     assert(next_batch(4000000, bound, 100000000) == 12)
     assert(next_batch(10000000, bound, 50000000) == 2)
     assert(next_batch(20000000, bound, 30000000) == 1)
+    assert(next_batch(100000, bound, 500000000, true) == SECTION_BATCH_MAX)
+    assert(next_batch(200000, bound, 500000000, true) == 1249)
+    assert(next_batch(500000, bound, 500000000, true) == 499)
+    assert(next_batch(500000000, bound, 0, true) == 1)
 }
 
 /// One section record handed to `JournalReplay.sync_sections_mixed_batch_or_restore`:
@@ -543,6 +554,41 @@ fn a_batch_grows_only_as_the_instance_answers_in_time() {
 pub enum SectionJournalItem {
     Encoded(ChunkPos, SectionEntry?, List<u8>)
     Zstd(ChunkPos, u64, u64, List<u8>)
+}
+
+/// Puts a batch that a journal's file has on the disk, on whatever thread runs it.
+pub struct BatchSync {
+    pub file: File
+    pub fails: bool
+    pub done: Sender<(File?, String?)>
+}
+
+impl BatchSync {
+    fn run(own self) {
+        let file = self.file
+        var why: String? = none
+        if self.fails { why = some(String("failed for a test")) } else if let err(e) = file.sync() { why = some("{e}") }
+        var done = self.done
+        var kept: File? = none
+        if why == none { kept = some(file) } else if let err(_) = file.close() {}
+        done.send((kept, why))
+    }
+}
+
+// Runs a `BatchSync` and tells the store's thread, which may wait for its next call meanwhile.
+struct BatchSyncer {
+    sync: BatchSync
+    to: Sender<Request>
+}
+
+impl Task for BatchSyncer {
+    fn run(own self) {
+        thread_name("Store journal")
+        self.sync.run()
+        var to = self.to
+        let gate = Receiver<bool>()
+        to.send(Request { kind: RecordKind.Chunk, call: Call.Synced, reply: Receiver<Answer>().sender(), gate: gate })
+    }
 }
 
 pub interface JournalReplay {
@@ -634,6 +680,16 @@ pub interface JournalReplay {
         fail "the store requires a synced journal revision"
     }
 
+    // Writes all of `items` in the journal's file as one batch, without waiting for the disk. What syncs it is
+    // for another thread to run, and nothing else asks the journal of these kinds' records till
+    // `end_mutation_batch`. None where it can't be done now, with `items` as they were.
+    fn begin_mutation_batch(mut self, id: StoreId, kind: RecordKind, items: mut List<(ChunkPos, List<u8>?, ProviderRevision)>) -> BatchSync? ! String { return none }
+
+    // Waits for that sync: what's to be given to the provider, or why the journal doesn't have it.
+    fn end_mutation_batch(mut self) -> List<JournalWrite> ! String {
+        fail "the journal began no batch"
+    }
+
     // Syncs all of `items` at once, or none of them.
     fn sync_mutation_batch(mut self, id: StoreId, kind: RecordKind, items: List<(ChunkPos, List<u8>?, ProviderRevision)>) -> List<JournalWrite> ! String {
         fail "the store requires a synced journal revision"
@@ -723,6 +779,19 @@ fn section_bases_evict_oldest_and_charge_empty_slots() {
     assert(bases.take(a) == none and bases.take(c)!.revision == 4 and bases.used == 0)
 }
 
+// How many whole records are worth another thread for their journal's sync.
+const OVERLAP_LEAST: usize = 16
+
+// A save that `Repair.begin_save` has got as far as the journal.
+struct BegunSave {
+    results: List<String?>
+    // Which items the journal has, in the order of `writes`, which are still to come where it's `unsynced`.
+    at: List<usize> = List<usize>()
+    writes: List<JournalWrite> = List<JournalWrite>()
+    unsynced: bool = false
+    each_ns: u64 = 0
+}
+
 @test
 fn section_bases_of_another_revision_are_dropped() {
     var bases = SectionBases()
@@ -792,6 +861,10 @@ struct Repair {
     // What the askers were shown last, and the lines they're to log.
     shown: HeldCount = HeldCount {}
     lines: List<StoreLine> = List<StoreLine>()
+    // Whether the journal is still to let go of what the last flush made durable.
+    letting_go: bool = false
+    // A call that came while a save waited for the disk.
+    next_up: Request? = none
 }
 
 unsafe impl Send for Repair {}
@@ -1046,6 +1119,7 @@ impl Repair {
     // The next call. While none comes, and between those that keep coming, the provider is asked
     // to take the saves it refused, where it's time to.
     fn next_call(mut self, id: StoreId, asks: mut Receiver<Request>, instance: mut InstanceBox, open: mut bool) -> Request? {
+        if let first = self.next_up.take() { return some(first) }
         loop {
             if not open or self.saves.is_ended() { return asks.wait() }
             if not self.saves.waiting() {
@@ -2034,6 +2108,19 @@ impl Repair {
     }
 
     fn save_all(mut self, id: StoreId, kind: RecordKind, items: mut List<(ChunkPos, SaveItem)>, times: List<Instant?>, instance: mut InstanceBox, epoch: u64, pregen: bool = false) -> (List<String?>, usize?) {
+        let begun = self.begin_save(id, kind, mut items, times, mut instance, epoch, pregen, none)
+        return self.finish_save(id, kind, begun, mut items, times, mut instance, epoch)
+    }
+
+    // Whether a batch of `kind` may wait for the disk while another kind's is prepared. The provider may be
+    // replaced or has ended by what a call comes to, which asks the journal that the batch has.
+    fn may_overlap(self, kind: RecordKind, count: usize) -> bool {
+        return kind != RecordKind.Chunk and count >= OVERLAP_LEAST and self.aside_taken.is_empty() and not self.saves.waiting() and not self.saves.is_ended()
+    }
+
+    // `save_all` up to the store's journal, which has the batch by then, or with `to` maybe not yet:
+    // whoever syncs it says so there.
+    fn begin_save(mut self, id: StoreId, kind: RecordKind, items: mut List<(ChunkPos, SaveItem)>, times: List<Instant?>, instance: mut InstanceBox, epoch: u64, pregen: bool, to: Sender<Request>?) -> BegunSave {
         var results = List<String?>()
         results.reserve(items.len())
         for _ in items { results.push(none) }
@@ -2051,7 +2138,7 @@ impl Repair {
             if let why = self.stopped(instance, epoch) {
                 for done in at { results[done] = some(why.copy()) }
                 for j in i..items.len() { results[j] = some(why.copy()) }
-                return (results, none)
+                return BegunSave { results: results }
             }
             match one {
                 Prepared.Write(write) => {
@@ -2067,68 +2154,75 @@ impl Repair {
         }
         if prepared.is_empty() {
             self.hold_what_fits(id, mut instance)
-            return (results, none)
+            return BegunSave { results: results }
         }
         let each_prepared = unsafe { Instant.now() }.nanos_since(began) / u64(items.len())
-        let writes = match self.journal_all_or_restore(id, kind, mut prepared) {
-            ok(given) => given,
+        if let syncer = to {
+            if let sync = self.begin_journal(id, kind, mut prepared) {
+                _ = unsafe { Thread.spawn(BatchSyncer { sync: sync, to: syncer.copy() }) }
+                return BegunSave { results: results, at: at, each_ns: each_prepared, unsynced: true }
+            }
+        }
+        match self.journal_all_or_restore(id, kind, mut prepared) {
+            ok(given) => return BegunSave { results: results, at: at, each_ns: each_prepared, writes: given },
             err(_) => {
-                for k in 0..at.len() {
-                    let i = at[k]
-                    let pos = items[i].0
-                    let contents = match items[i].1 {
-                        SaveItem.Contents(c) => c.copy(),
-                        SaveItem.RawSnapshot(bytes) => {
-                            match read_raw_section_state(if let b = bytes { b.value.copy() } else { prepared[k].section_bytes.copy() ?? List<u8>() }) {
-                                ok(state) => Contents.Sections(state),
-                                err(why) => {
-                                    results[i] = some(why)
-                                    continue
-                                },
-                            }
-                        },
-                        SaveItem.RawZstdSnapshot(bytes) => {
-                            let raw = if let b = bytes {
-                                match decompress_section_snapshot(b) {
-                                    ok(d) => d,
-                                    err(why) => {
-                                        results[i] = some(why)
-                                        continue
-                                    },
-                                }
-                            } else if let pb = prepared[k].section_bytes {
-                                if prepared[k].section_zstd {
-                                    match decompress_section_snapshot(pb) {
-                                        ok(d) => d,
-                                        err(why) => {
-                                            results[i] = some(why)
-                                            continue
-                                        },
-                                    }
-                                } else {
-                                    pb.copy()
-                                }
-                            } else {
-                                List<u8>()
-                            }
-                            match read_raw_section_state(raw) {
-                                ok(state) => Contents.Sections(state),
-                                err(why) => {
-                                    results[i] = some(why)
-                                    continue
-                                },
-                            }
-                        },
-                    }
-                    if self.put_aside(id, kind, pos, contents, Room.All) == Prepared.Dropped {
-                        results[i] = some(String(NO_ROOM))
-                    } else {
-                        self.note_aside(key_of(kind, pos), if times.is_empty() { none } else { times[i] })
-                    }
-                }
-                return (results, none)
+                self.keep_aside(id, kind, at, prepared, items, times, mut results)
+                return BegunSave { results: results }
             },
         }
+    }
+
+    // The call that came while a save waited for the disk, begun where it's one of the chunks' saves. Any other
+    // is the next call.
+    fn begin_beside(mut self, id: StoreId, call: own Request, held: u8, instance: mut InstanceBox) -> (Request, BegunSave)? {
+        var next = call
+        if let Call.Synced = next.call { return none }
+        if next.kind == RecordKind.Chunk and (held & next.kind.bit()) != 0 and self.ready(next.epoch) == none {
+            var begun: BegunSave? = none
+            let epoch = next.epoch
+            if let Call.SaveAll(items, times, pregen) = mut next.call {
+                begun = some(self.begin_save(id, RecordKind.Chunk, mut items, times, mut instance, epoch, pregen, none))
+            }
+            if let save = begun { return some((next, save)) }
+        }
+        self.next_up = some(next)
+        return none
+    }
+
+    // Answers a save, unless its kind gave up on it.
+    fn answer_save(mut self, id: StoreId, epoch: u64, each: own List<String?>, took: usize?, gate: mut Receiver<bool>, reply: mut Sender<Answer>, instance: mut InstanceBox, open: mut bool) {
+        // Another kind may have given up on the instance meanwhile, failing the rest.
+        var answer = Answer.Saved(each, took)
+        if let why = self.ready(epoch) { answer = Answer.Faulted(why) }
+        if let why = instance.inner.instance_fault() {
+            self.note_fault(why)
+            if gate.next() != none { reply.send(Answer.Faulted(why)) }
+            self.after_timeout(id, mut instance, mut open)
+            self.publish()
+            return
+        }
+        self.publish()
+        if gate.next() != none {
+            reply.send(answer)
+            return
+        }
+        self.after_timeout(id, mut instance, mut open)
+        self.publish()
+    }
+
+    // `save_all` from there on: what the journal has is given to the provider.
+    fn finish_save(mut self, id: StoreId, kind: RecordKind, begun: own BegunSave, items: mut List<(ChunkPos, SaveItem)>, times: List<Instant?>, instance: mut InstanceBox, epoch: u64) -> (List<String?>, usize?) {
+        var results = begun.results
+        let at = begun.at
+        var writes = begun.writes
+        if begun.unsynced {
+            match self.journal.end_mutation_batch() {
+                ok(given) => writes = given,
+                err(_) => self.keep_aside(id, kind, at, [], items, times, mut results),
+            }
+        }
+        if writes.is_empty() { return (results, none) }
+        let each_prepared = begun.each_ns
         // The journal has them, whatever comes of giving them.
         for i in at { self.note_taken(key_of(kind, items[i].0), if times.is_empty() { none } else { times[i] }) }
         let began_giving = unsafe { Instant.now() }
@@ -2138,7 +2232,82 @@ impl Repair {
         self.hold_what_fits(id, mut instance)
         let each = each_prepared + unsafe { Instant.now() }.nanos_since(began_giving) / u64(at.len())
         let call_budget = if instance.inner.batches_revisions() { instance.inner.call_budget_ns() } else { 0 }
-        return (results, some(next_batch(each, self.bound, call_budget)))
+        return (results, some(next_batch(each, self.bound, call_budget, writes[0].by_section())))
+    }
+
+    // What the store's journal couldn't be written with is kept in memory alone.
+    fn keep_aside(mut self, id: StoreId, kind: RecordKind, at: List<usize>, prepared: List<JournalWrite>, items: List<(ChunkPos, SaveItem)>, times: List<Instant?>, results: mut List<String?>) {
+        for k in 0..at.len() {
+            let i = at[k]
+            let pos = items[i].0
+            let contents = match items[i].1 {
+                SaveItem.Contents(c) => c.copy(),
+                SaveItem.RawSnapshot(bytes) => {
+                    match read_raw_section_state(if let b = bytes { b.value.copy() } else { prepared[k].section_bytes.copy() ?? List<u8>() }) {
+                        ok(state) => Contents.Sections(state),
+                        err(why) => {
+                            results[i] = some(why)
+                            continue
+                        },
+                    }
+                },
+                SaveItem.RawZstdSnapshot(bytes) => {
+                    let raw = if let b = bytes {
+                        match decompress_section_snapshot(b) {
+                            ok(d) => d,
+                            err(why) => {
+                                results[i] = some(why)
+                                continue
+                            },
+                        }
+                    } else if let pb = prepared[k].section_bytes {
+                        if prepared[k].section_zstd {
+                            match decompress_section_snapshot(pb) {
+                                ok(d) => d,
+                                err(why) => {
+                                    results[i] = some(why)
+                                    continue
+                                },
+                            }
+                        } else {
+                            pb.copy()
+                        }
+                    } else {
+                        List<u8>()
+                    }
+                    match read_raw_section_state(raw) {
+                        ok(state) => Contents.Sections(state),
+                        err(why) => {
+                            results[i] = some(why)
+                            continue
+                        },
+                    }
+                },
+            }
+            if self.put_aside(id, kind, pos, contents, Room.All) == Prepared.Dropped {
+                results[i] = some(String(NO_ROOM))
+            } else {
+                self.note_aside(key_of(kind, pos), if times.is_empty() { none } else { times[i] })
+            }
+        }
+    }
+
+    // Has the journal's file get a batch of whole records without waiting for the disk, where it can. They
+    // stay in `prepared` where it has none of them yet.
+    fn begin_journal(mut self, id: StoreId, kind: RecordKind, prepared: mut List<JournalWrite>) -> BatchSync? {
+        for write in prepared {
+            if write.sections != none or write.section_bytes != none or write.provider == none { return none }
+        }
+        var nbt = List<(ChunkPos, List<u8>?, ProviderRevision)>()
+        nbt.reserve(prepared.len())
+        for write in mut prepared { nbt.push((write.pos, write.nbt.take(), write.provider!)) }
+        match self.journal.begin_mutation_batch(id, kind, mut nbt) {
+            ok(some(sync)) => return some(sync),
+            ok(none) => {},
+            err(_) => {},
+        }
+        for i in 0..nbt.len() { prepared[i].nbt = nbt[i].1.take() }
+        return none
     }
 
     // The journal's last save of the record was taken at `time`. Where that isn't known, what's saved next
@@ -2412,7 +2581,8 @@ impl Repair {
         self.saves.drop_aside(key)
     }
 
-    fn flush(mut self, id: StoreId, instance: mut InstanceBox) -> String? {
+    // With `later` the journal is left to `let_go`.
+    fn flush(mut self, id: StoreId, instance: mut InstanceBox, later: bool = false) -> String? {
         // Only the provider's part is left out. The journal may still have what it couldn't let go of then.
         let why = if self.dirty_since_flush or self.saves.waiting() or self.saves.is_ended() { instance.inner.flush() } else { none }
         if instance.inner.instance_fault() != none { return why }
@@ -2422,12 +2592,22 @@ impl Repair {
         } else {
             self.saves.flushed()
             self.dirty_since_flush = false
-            let stays = not self.unheld and not self.journal.flushed(self.saves.kept().map(|key| place_of(key)))
-            if stays and not self.told_stays { self.tell(id, RecordKind.Chunk, StoreEvent.JournalStays) }
-            self.told_stays = stays
+            self.letting_go = true
+            if not later { self.let_go(id) }
             self.tell_taken(id)
         }
         return why
+    }
+
+    // Has the journal let go of what a flush made durable, if it's still to. That comes before any other call:
+    // the saver's journal lets go of its own after a flush of its, and a start that finds the store past what
+    // this one has takes that for something else's change.
+    fn let_go(mut self, id: StoreId) {
+        if not self.letting_go { return }
+        self.letting_go = false
+        let stays = not self.unheld and not self.journal.flushed(self.saves.kept().map(|key| place_of(key)))
+        if stays and not self.told_stays { self.tell(id, RecordKind.Chunk, StoreEvent.JournalStays) }
+        self.told_stays = stays
     }
 
     // The last flush before the instance is let go of, with one more try of what it refused, in a
@@ -2667,7 +2847,7 @@ fn prepare_sections(id: StoreId, pos: ChunkPos, base: [u8; 16]?, from: own Secti
         ok(e) => e,
         err(why) => return Prepared.Failed(why),
     }
-    if entry.sections.is_empty() and entry.metadata.is_empty() and not entry.snapshot { return Prepared.Same }
+    if entry.is_empty() and not entry.snapshot { return Prepared.Same }
     if entry.encoded_size() > MAX_SECTION_PAYLOAD { return Prepared.Failed(String("section mutation is too large")) }
     return Prepared.Write(section_write(id, pos, entry))
 }
@@ -2841,7 +3021,10 @@ enum Call {
     Revision(ChunkPos)
     Presence(ChunkPos)
     Regions
-    Flush
+    // Whether the journal lets go of what that made durable only once it's answered.
+    Flush(bool)
+    // The store's journal has a batch on the disk that a save waits for.
+    Synced
     // The kind lets go of the instance for a hot restart, until it calls again.
     Drain
     // The kind is done with it.
@@ -2864,10 +3047,10 @@ impl Call {
             Call.SaveAll(items, _, _) => if only_deletes(items) { "delete" } else { "save" },
             Call.Prepare(_, _, _) => "load",
             Call.Give(write, _, _) => if write.nbt == none and not write.by_section() { "delete" } else { "save" },
-            Call.PutAside(_, _, _) | Call.Aside(_) | Call.Retry(_) | Call.Kept | Call.Free => "save",
+            Call.PutAside(_, _, _) | Call.Aside(_) | Call.Retry(_) | Call.Kept | Call.Free | Call.Synced => "save",
             Call.Presence(_) => "presence",
             Call.Regions => "regions",
-            Call.Flush => "flush",
+            Call.Flush(_) => "flush",
             Call.Drain | Call.Release => "close",
         })
     }
@@ -2949,6 +3132,7 @@ impl Task for StoreService {
         loop {
             let next = if let live = mut repair { live.next_call(self.id, mut asks, mut instance, mut open) } else { asks.wait() }
             var req = next else break
+            if let Call.Synced = req.call { continue }
             let kind = req.kind
             var reply = req.reply
             var gate = req.gate
@@ -3083,6 +3267,31 @@ impl Task for StoreService {
                 }
                 continue
             }
+            // Whole records' journal and that of the chunks by section are two files. While one syncs, the
+            // other's batch is prepared, so that a save that has both waits for the disk once.
+            if let live = mut repair {
+                if let Call.SaveAll(items, times, pregen) = mut req.call {
+                    if (held & kind.bit()) != 0 and live.may_overlap(kind, items.len()) {
+                        let begun = live.begin_save(self.id, kind, mut items, times, mut instance, req.epoch, pregen, some(asks.sender()))
+                        var beside: (Request, BegunSave)? = none
+                        if begun.unsynced {
+                            // At the latest once it's synced, which is told as a call.
+                            if let call = asks.wait() { beside = live.begin_beside(self.id, call, held, mut instance) }
+                        }
+                        let (each, took) = live.finish_save(self.id, kind, begun, mut items, times, mut instance, req.epoch)
+                        live.answer_save(self.id, req.epoch, each, took, mut gate, mut reply, mut instance, mut open)
+                        if let (other, other_begun) = beside {
+                            var second = other
+                            if not second.guest { drained &= ALL_KINDS ^ second.kind.bit() }
+                            if let Call.SaveAll(chunks, stamps, _) = mut second.call {
+                                let (all, fits) = live.finish_save(self.id, second.kind, other_begun, mut chunks, stamps, mut instance, second.epoch)
+                                live.answer_save(self.id, second.epoch, all, fits, mut second.gate, mut second.reply, mut instance, mut open)
+                            }
+                        }
+                        continue
+                    }
+                }
+            }
             let answered = match mut req.call {
                 Call.Open => Answer.Done(none),
                 Call.SectionMode => Answer.SectionMode(instance.inner.takes_sections(), instance.inner.takes_zstd_sections()),
@@ -3181,10 +3390,10 @@ impl Task for StoreService {
                         err(why) => Answer.Done(some(why)),
                     }
                 },
-                Call.Flush => Answer.Done(if let live = mut repair { live.flush(self.id, mut instance) } else { instance.inner.flush() }),
+                Call.Flush(later) => Answer.Done(if let live = mut repair { live.flush(self.id, mut instance, later) } else { instance.inner.flush() }),
                 Call.Kept => Answer.Kept([]),
                 Call.Free => Answer.Done(some(String("the store requires a recoverable worker"))),
-                Call.Drain | Call.Release => Answer.Done(none),
+                Call.Drain | Call.Release | Call.Synced => Answer.Done(none),
             }
             if let why = instance.inner.instance_fault() {
                 if let live = mut repair {
@@ -3198,7 +3407,14 @@ impl Task for StoreService {
             if let live = mut repair { live.publish() }
             if answer_gate(mut gate, mut faults, mut faulted, repair != none) {
                 reply.send(answered)
+                if let live = mut repair {
+                    if live.letting_go {
+                        live.let_go(self.id)
+                        live.publish()
+                    }
+                }
             } else if let live = mut repair {
+                live.let_go(self.id)
                 live.after_timeout(self.id, mut instance, mut open)
                 live.publish()
             }
@@ -3294,7 +3510,7 @@ struct InstanceLink {
     // How many records its next call to a recoverable instance saves at once, as `next_batch` says.
     batch: usize = 1
     // The most of them, so another kind's calls and this one's reads get in between.
-    batch_most: usize = MUTATE_BATCH_MAX
+    batch_most: usize = SECTION_BATCH_MAX
     // Why the instance is faulted, once it is.
     faulted: String? = none
     // The line of the call it gave up on, till it's logged.
@@ -3972,17 +4188,20 @@ impl RecordStore {
     }
 
     /// Whether saves in several region files take about as long as in one: each is synced as it's written, all
-    /// at the same time.
+    /// at the same time, or all of them once.
     pub fn syncs_together(self) -> bool {
         return match self.backend {
             Backend.Anvil(storage) => storage.syncs_writes(),
-            Backend.Instance(_) => false,
+            // Its journal is synced once for all that goes in a call.
+            Backend.Instance(link) => link.takes_mutations,
         }
     }
 
     /// Forces what's written to the disk, as `RegionStorage.sync_all` does, or has the instance
     /// make its saves durable: none, or why it couldn't.
-    pub fn sync(mut self) -> String? {
+    /// With `journal_later` an instance's own journal lets go of them only once this is answered, but before
+    /// the store takes any other call.
+    pub fn sync(mut self, journal_later: bool = false) -> String? {
         if let why = self.after_close() {
             return some(why)
         }
@@ -3994,7 +4213,7 @@ impl RecordStore {
                     err(e) => some("{e}"),
                 }
             },
-            Backend.Instance(link) => done_of(link.ask(kind, Call.Flush)),
+            Backend.Instance(link) => done_of(link.ask(kind, Call.Flush(journal_later))),
         }
     }
 
@@ -4294,9 +4513,10 @@ struct SaveBatch {
 
 impl SaveBatch {
     // Whether a record at `pos` of `size` bytes still fits, where a call holds `most`.
-    fn takes(self, pos: ChunkPos, size: usize, most: usize) -> bool {
+    fn takes(self, pos: ChunkPos, size: usize, most: usize, sections: bool) -> bool {
         if self.at.is_empty() { return true }
-        return self.at.len() < most and self.bytes + size <= MUTATE_BATCH_BYTES and not self.keys.contains(pos.pack())
+        let limit = if sections { SECTION_BATCH_BYTES } else { MUTATE_BATCH_BYTES }
+        return self.at.len() < most and self.bytes + size <= limit and not self.keys.contains(pos.pack())
     }
 
     fn add(mut self, i: usize, pos: ChunkPos, what: own SaveItem, size: usize) {
@@ -4305,6 +4525,19 @@ impl SaveBatch {
         self.keys.insert(pos.pack())
         self.bytes += size
     }
+}
+
+@test
+fn section_groups_still_split_before_a_duplicate_or_an_oversized_snapshot() {
+    var batch = SaveBatch {}
+    let a = ChunkPos { x: 0, z: 0 }
+    let b = ChunkPos { x: 1, z: 0 }
+    batch.add(0, a, SaveItem.RawSnapshot(none), MUTATE_BATCH_BYTES)
+    assert(not batch.takes(a, 1, SECTION_BATCH_MAX, true))
+    assert(not batch.takes(b, 1, MUTATE_BATCH_MAX, false))
+    assert(batch.takes(b, SECTION_BATCH_BYTES - MUTATE_BATCH_BYTES, SECTION_BATCH_MAX, true))
+    assert(not batch.takes(b, SECTION_BATCH_BYTES - MUTATE_BATCH_BYTES + 1, SECTION_BATCH_MAX, true))
+    assert(not batch.takes(b, 1, 1, true))
 }
 
 // Writes `records` to a recoverable instance in their order, as sections where `sections`, as many
@@ -4327,7 +4560,7 @@ fn write_mutations(link: mut InstanceLink, kind: RecordKind, sections: bool, giv
         let (pos, bytes) = records[i]
         match contents_of(kind, sections, pos, bytes, id, mut lines) {
             ok((what, size)) => {
-                if not batch.takes(pos, size, link.batch) {
+                if not batch.takes(pos, size, link.batch, sections) {
                     send_batch(mut link, kind, sections, records, batch, id, mut out, time_of, pregen)
                     batch = SaveBatch {}
                 }
@@ -4636,7 +4869,7 @@ impl ProviderCheckpoint {
 
     /// Has the provider make what it took durable: why it couldn't.
     pub fn sync(mut self, lines: mut List<Entry>) -> String? {
-        return done_of(self.ask_again(RecordKind.Chunk, Call.Flush, mut lines))
+        return done_of(self.ask_again(RecordKind.Chunk, Call.Flush(false), mut lines))
     }
 
     /// Saves the record through the store's own journal.
@@ -4655,7 +4888,7 @@ impl ProviderCheckpoint {
         for i in 0..items.len() {
             let (pos, contents) = items[i]
             let size = usize.wrap(contents.size())
-            if not batch.takes(pos, size, self.batches.get(kind.bit()) ?? 1) {
+            if not batch.takes(pos, size, self.batches.get(kind.bit()) ?? 1, self.sections and kind == RecordKind.Chunk) {
                 self.save_batch(kind, items, times, batch, mut lines, mut out)
                 batch = SaveBatch {}
             }
