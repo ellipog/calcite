@@ -324,6 +324,29 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 
 Commands, structures and items put NBT into a block entity without asking. `block_entity_data` says so, with the data after 24 bytes of world, position and state. It comes after `place`, but `/setblock` and `/fill` with `strict` leave `place` out, so take in a block entity you don't know there too.
 
+### Spawners
+
+From API 1.130 on, read a loaded spawner with `LiveSpawner.read` (`live_spawner`) or a loaded spawner minecart with `read_cart` (`live_cart_spawner`). `player_in_range` checks for an eligible player. `spawner_blocks_work` gives the separate game rule. This example raises a short countdown to 200 ticks and leaves a pending reset alone.
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, World}
+import calcite.spawners.{LiveSpawner}
+
+pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    var spawner = try LiveSpawner.read(ctx, world, pos)
+    if spawner.settings.delay >= 0 and spawner.settings.delay < 200 {
+        spawner.settings.delay = 200
+    }
+    return try spawner.edit(ctx, world, pos)
+}
+```
+
+Use `edit` (`live_spawner_edit`) or `edit_cart` (`live_cart_spawner_edit`) on the same target. Both send only changed numbers and return false if nothing changes.
+
+`LiveSpawner.reset` (`live_spawner_reset`) and `reset_cart` (`live_cart_spawner_reset`) set the delay immediately. A reset draws the next spawn if any weight is positive and sends event 1 without trying to spawn. A guard can refuse an edit or reset with `conflict`.
+
+`LiveTrialSpawner.read` (`live_trial_spawner`) is read-only. Both `normal` and `ominous` give the effective `rules`, their `source` and any saved `key`. `TrialSource.Missing` means the fallback rules apply. `can_spawn` checks only difficulty and game rules.
+
 ## Entities
 
 | Function | Does |

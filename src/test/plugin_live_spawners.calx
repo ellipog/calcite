@@ -1,0 +1,267 @@
+/// A live instance inspects and changes a spawner and a spawner minecart.
+/// Check immediate readback, the two reset events and the recorded session.
+module test.plugin_live_spawners
+
+import protocol.play.{ClientboundBlockEvent, ClientboundEntityEvent, ServerboundMovePlayerPos}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import std.env.{variable}
+import std.fs.{read, write}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, chunks_received, packet, stopped}
+import test.support.live_probe.{guard, joined, lines, probe, probe_server, recorded_server, replaying_server, says, step}
+import test.support.plugin_fixture.{case_workers, live_fixture, run_child, run_child_on}
+import world.guards.{GuardBox}
+import world.world_causes.{CAUSE_PLUGIN, cause_bit}
+
+const ID: str = "probe"
+const SEED: i64 = 26121
+const IMPORTS: str = "AbiError, BlockPos, Entity, LIVE_REMOVE_DISCARD, Location, REGISTRY_ENTITY_TYPE"
+
+const CODE: str = #"
+import calcite.spawners.{LiveSpawner, LiveTrialSpawner, TrialSource}
+import std.nbt.{Tag}
+
+struct Probe {
+    cart: u64 = 0
+}
+
+fn register(_ctx: GlobalCtx) ! AbiError {}
+
+fn chosen(view: LiveSpawner) -> String {
+    let next = view.settings.next_spawn else return String("none")
+    let entity = next.get("entity") else return String("no entity")
+    let Tag.String(id) = entity.get("id") else return String("no id")
+    return id.copy()
+}
+
+fn describe(ctx: LiveCtx, what: str, view: LiveSpawner) {
+    say(ctx, "{what} {view.settings.delay} {view.settings.max_nearby_entities} {view.settings.required_player_range} {view.player_in_range} {view.spawner_blocks_work} {chosen(view)} {view.settings.potentials.len()}")
+}
+
+// Send the bytes directly so the SDK can't reject them before the host sees them.
+fn send_both(ctx: LiveCtx, world: World, pos: BlockPos, cart: Entity, bytes: List<u8>) {
+    let a = match ctx.live_spawner_edit(world, pos.x, pos.y, pos.z, bytes) {
+        ok(changed) => "{changed}",
+        err(e) => String(e.name()),
+    }
+    let b = match ctx.live_cart_spawner_edit(cart, bytes) {
+        ok(changed) => "{changed}",
+        err(e) => String(e.name()),
+    }
+    say(ctx, "{a} {b}")
+}
+
+fn refusals(ctx: LiveCtx, world: World, pos: BlockPos, cart: Entity, guarded: bool) ! AbiError {
+    let before = try ctx.live_spawner(world, pos.x, pos.y, pos.z)
+    let mine = try ctx.live_cart_spawner(cart)
+    if guarded {
+        send_both(ctx, world, pos, cart, nbt("\{Delay:2s\}"))
+        let a = match LiveSpawner.reset(ctx, world, pos) { ok => String("reset"), err(e) => String(e.name()) }
+        let b = match LiveSpawner.reset_cart(ctx, cart) { ok => String("reset"), err(e) => String(e.name()) }
+        say(ctx, "{a} {b}")
+    } else {
+        let a = try ctx.live_spawner_edit(world, pos.x, pos.y, pos.z, nbt("\{Delay:53s\}"))
+        let b = try ctx.live_cart_spawner_edit(cart, nbt("\{Delay:70s\}"))
+        say(ctx, "same {a} {b}")
+        for patch in ["\{\}", "\{Delay:1s,SpawnCount:2\}", "\{Delay:1s,SpawnData:\{\}\}", "\{Delay:1s,MaxSpawnDelay:2s\}"] {
+            send_both(ctx, world, pos, cart, nbt(String(patch)))
+        }
+        var trailing = nbt("\{Delay:1s\}")
+        trailing.push(0u8)
+        send_both(ctx, world, pos, cart, trailing)
+        send_both(ctx, world, pos, cart, "x".repeat(513).to_bytes())
+    }
+    let after = try ctx.live_spawner(world, pos.x, pos.y, pos.z)
+    let again = try ctx.live_cart_spawner(cart)
+    say(ctx, "unchanged {before == after} {mine == again}")
+}
+
+fn ranges(ctx: LiveCtx, world: World, pos: BlockPos, cart: Entity, a: i32, b: i32) ! AbiError {
+    var block = try LiveSpawner.read(ctx, world, pos)
+    var mine = try LiveSpawner.read_cart(ctx, cart)
+    block.settings.required_player_range = a
+    mine.settings.required_player_range = b
+    let first = try block.edit(ctx, world, pos)
+    let second = try mine.edit_cart(ctx, cart)
+    let now = try LiveSpawner.read(ctx, world, pos)
+    let on_rails = try LiveSpawner.read_cart(ctx, cart)
+    let wide = now.settings.max_nearby_entities == 40000 and on_rails.settings.max_nearby_entities == 40000
+    say(ctx, "ranges {first} {second} {now.settings.required_player_range} {now.player_in_range} {on_rails.settings.required_player_range} {on_rails.player_in_range} {wide}")
+}
+
+impl Probe {
+    fn other(self, _ctx: LiveCtx, _what: u32, _input: List<u8>) -> bool ! AbiError {
+        _ = self.cart
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, _player: Player) ! AbiError {
+        let pos = BlockPos { x: 7, y: -60, z: 3 }
+        let trial = BlockPos { x: 8, y: -60, z: 2 }
+        if n == 0 {
+            let kind = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "spawner_minecart")
+            // Only the center of the cart's block is within nine blocks of Steve.
+            let at = Location { x: 10.95, y: -60.0, z: 5.5 }
+            let tag = nbt("\{NoGravity:1b,Delay:70s,MinSpawnDelay:31s,MaxSpawnDelay:64s,MaxNearbyEntities:40000,RequiredPlayerRange:9s,SpawnData:\{entity:\{id:'minecraft:pig'\}\},SpawnPotentials:[\{data:\{entity:\{id:'minecraft:cow'\}\},weight:0\}]\}")
+            let made = try ctx.live_entity_spawn(world, kind, at, tag)
+            self.cart = made.raw
+            say(ctx, "{world.raw}")
+            say(ctx, "{(try ctx.live_entity(made)).id}")
+            return
+        }
+        let cart = Entity { raw: self.cart }
+        if n == 1 {
+            describe(ctx, "block", try LiveSpawner.read(ctx, world, pos))
+            describe(ctx, "cart", try LiveSpawner.read_cart(ctx, cart))
+            let t = try LiveTrialSpawner.read(ctx, world, trial)
+            let named = t.normal.source == TrialSource.Named and t.normal.key == some(String("minecraft:trial_chamber/breeze/normal"))
+            let filled = not t.normal.rules.potentials.is_empty()
+            let inline = t.ominous.source == TrialSource.Inline and t.ominous.key == none
+            say(ctx, "trial {named} {filled} {inline} {t.ominous.rules.spawn_range} {t.ominous.rules.rewards.is_empty()} {t.cooldown_length} {t.required_player_range} {t.can_spawn}")
+        } else if n == 2 or n == 7 {
+            try refusals(ctx, world, pos, cart, n == 7)
+        } else if n == 3 {
+            try ranges(ctx, world, pos, cart, 6, 0)
+            try ranges(ctx, world, pos, cart, 0, -1)
+            try ranges(ctx, world, pos, cart, -1, 0)
+            // A delay of -1 waits for activation. Neither spawner can tick yet.
+            var waiting = try LiveSpawner.read(ctx, world, pos)
+            waiting.settings.delay = -1
+            let changed = try waiting.edit(ctx, world, pos)
+            let current = try LiveSpawner.read(ctx, world, pos)
+            say(ctx, "waiting {changed} {current.settings.delay} {chosen(current)}")
+        } else if n == 4 {
+            try LiveSpawner.reset(ctx, world, pos)
+            try LiveSpawner.reset_cart(ctx, cart)
+            let block = try LiveSpawner.read(ctx, world, pos)
+            let mine = try LiveSpawner.read_cart(ctx, cart)
+            let drawn = mine.settings.delay >= 31 and mine.settings.delay < 64
+            say(ctx, "reset {block.settings.delay} {chosen(block)} {drawn} {chosen(mine)}")
+        } else if n == 5 {
+            let block = try LiveSpawner.read(ctx, world, pos)
+            let mine = try LiveSpawner.read_cart(ctx, cart)
+            let t = try LiveTrialSpawner.read(ctx, world, trial)
+            say(ctx, "gates {block.player_in_range} {block.spawner_blocks_work} {mine.player_in_range} {mine.spawner_blocks_work} {t.can_spawn}")
+        } else if n == 6 {
+            let plain = try ctx.live_entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecart"), Location { x: 13.5, y: -60.0, z: 5.5 }, [])
+            if let err(e) = LiveSpawner.read(ctx, world, trial) { say(ctx, "block {e.name()}") }
+            if let err(e) = LiveTrialSpawner.read(ctx, world, pos) { say(ctx, "trial {e.name()}") }
+            if let err(e) = LiveSpawner.read_cart(ctx, plain) { say(ctx, "plain {e.name()}") }
+            try ctx.live_entity_remove(cart, LIVE_REMOVE_DISCARD)
+            if let err(e) = LiveSpawner.read_cart(ctx, cart) { say(ctx, "read {e.name()}") }
+            if let err(e) = ctx.live_cart_spawner_edit(cart, nbt("\{Delay:4s\}")) { say(ctx, "edit {e.name()}") }
+            if let err(e) = LiveSpawner.reset_cart(ctx, cart) { say(ctx, "reset {e.name()}") }
+        }
+    }
+}
+"#
+
+fn start(rig: mut Rig) -> (usize, u64, i32) {
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule spawner_blocks_work false")
+    let steve = joined(mut rig, "Steve")
+    for _ in 0..6 {
+        rig.tick_n(1)
+        rig.send(steve, chunks_received())
+    }
+    rig.send(steve, packet(ServerboundMovePlayerPos { x: 2.0, y: -60.0, z: 3.125, flags: 1u8 }, State.Play))
+    rig.console(#"setblock 7 -60 3 spawner{Delay:53s,MinSpawnDelay:13s,MaxSpawnDelay:13s,MaxNearbyEntities:40000,RequiredPlayerRange:5s,SpawnData:{entity:{id:"minecraft:pig"}},SpawnPotentials:[{data:{entity:{id:"minecraft:pig"}},weight:0},{data:{entity:{id:"minecraft:cow"}},weight:3}]}"#)
+    rig.console(#"setblock 8 -60 2 trial_spawner[trial_spawner_state=cooldown,ominous=true]{normal_config:"minecraft:trial_chamber/breeze/normal",ominous_config:{spawn_range:7,loot_tables_to_eject:[]},cooldown_ends_at:5000000000L,target_cooldown_length:123,required_player_range:20}"#)
+    rig.tick_n(2)
+    _ = lines(mut rig)
+    let created = step(mut rig, steve, 0)
+    assert(created.len() == 2, "{created}")
+    let world = u64.parse(created[0]) else panic("{created}")
+    let id = i32.parse(created[1]) else panic("{created}")
+    rig.tick_n(3)
+    return (steve, world, id)
+}
+
+fn reset_events(rig: mut Rig, steve: usize, id: i32, expected: i32) {
+    rig.tick_n(3)
+    var blocks = 0
+    var carts = 0
+    for (kind, body) in rig.clients[steve].play_bytes.take()! {
+        var r = Reader.new(body.copy())
+        if kind == ClientboundBlockEvent.id(State.Play) {
+            let e = ClientboundBlockEvent.read(mut r)!
+            if e.pos.x == 7 and e.pos.y == -60 and e.pos.z == 3 and e.b0 == 1 and e.b1 == 0 { blocks += 1 }
+        } else if kind == ClientboundEntityEvent.id(State.Play) {
+            let e = ClientboundEntityEvent.read(mut r)!
+            if e.entity_id == id and e.event == 1 { carts += 1 }
+        }
+    }
+    assert(blocks == expected and carts == expected, "reset events for block {blocks}, cart {carts}")
+}
+
+fn recorded(dir: String) {
+    var rig = recorded_server(dir.copy(), ID, [], SEED)
+    let (steve, _, id) = start(mut rig)
+    rig.clients[steve].play_bytes = some(List<(i32, List<u8>)>())
+    says(mut rig, steve, 1, [
+        "block 53 40000 5 false false minecraft:pig 2",
+        "cart 70 40000 9 true false minecraft:pig 1",
+        "trial true true true 7 true 123 20 false",
+    ])
+    says(mut rig, steve, 2, [
+        "same false false",
+        "bad_argument bad_argument", "bad_argument bad_argument", "bad_argument bad_argument",
+        "bad_argument bad_argument", "bad_argument bad_argument", "budget_exceeded budget_exceeded",
+        "unchanged true true",
+    ])
+    says(mut rig, steve, 3, [
+        "ranges true true 6 true 0 false true",
+        "ranges true true 0 false -1 true true",
+        "ranges true true -1 true 0 false true",
+        "waiting true -1 minecraft:pig",
+    ])
+    reset_events(mut rig, steve, id, 0)
+    // The block has one positive weight. The cart's only entry weighs zero.
+    rig.clients[steve].play_bytes = some(List<(i32, List<u8>)>())
+    says(mut rig, steve, 4, ["reset 13 minecraft:cow true minecraft:pig"])
+    reset_events(mut rig, steve, id, 1)
+    rig.console("gamerule spawner_blocks_work true")
+    says(mut rig, steve, 5, ["gates true true false true false"])
+    rig.console("gamerule spawn_mobs true")
+    says(mut rig, steve, 5, ["gates true true false true true"])
+    rig.console("difficulty peaceful")
+    says(mut rig, steve, 5, ["gates true true false true false"])
+    says(mut rig, steve, 6, [
+        "block not_found", "trial not_found", "plain not_found",
+        "read stale_handle", "edit stale_handle", "reset stale_handle",
+    ])
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+}
+
+pub fn main() {
+    set_workers(case_workers())
+    if let dir = variable("CALCITE_LIVE_SPAWNERS_RECORD") {
+        recorded(dir)
+        return
+    }
+    if let dir = variable("CALCITE_LIVE_SPAWNERS_REPLAY") {
+        var replay = replaying_server(dir.copy(), ID, [], SEED, read(join(dir, "inputs"))!)
+        let report = replay.replay_all()
+        assert(report.same(), report.to_string())
+        return
+    }
+    if let dir = variable("CALCITE_LIVE_SPAWNERS_GUARD") {
+        var rig = probe_server(dir, ID)
+        let (steve, world, id) = start(mut rig)
+        guard(mut rig, world, "wards", GuardBox { min_x: 6, min_y: -64, min_z: 1, max_x: 12, max_y: -48, max_z: 7, deny: cause_bit(CAUSE_PLUGIN) })
+        rig.clients[steve].play_bytes = some(List<(i32, List<u8>)>())
+        says(mut rig, steve, 7, ["conflict conflict", "conflict conflict", "unchanged true true"])
+        reset_events(mut rig, steve, id, 0)
+        stopped(mut rig)
+        return
+    }
+    let built = live_fixture("spawners", ID, probe(IMPORTS, CODE), "\"live\"", native: true, api: "1.130") else return
+    run_child_on("plugin_live_spawners", "CALCITE_LIVE_SPAWNERS_RECORD", built, 1, true)
+    for workers in [1usize, 4usize] { run_child_on("plugin_live_spawners", "CALCITE_LIVE_SPAWNERS_REPLAY", built, workers, true) }
+    run_child("plugin_live_spawners", "CALCITE_LIVE_SPAWNERS_GUARD", built)
+    println("ok")
+}

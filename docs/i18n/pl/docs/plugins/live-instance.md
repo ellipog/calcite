@@ -324,6 +324,29 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 
 Polecenia, struktury i przedmioty mogą zapisywać dane NBT w bycie blokowym bez udziału wtyczki. Informuje o tym wywołanie `block_entity_data`, w którym po 24 bajtach opisujących świat, położenie i stan następują dane NBT. Zwykle wywołanie to następuje po `place`, ale polecenia `/setblock` i `/fill` z opcją `strict` pomijają `place`. Dlatego również tutaj obsłuż byt blokowy, którego instancja jeszcze nie zna.
 
+### Generatory mobów {#spawners}
+
+Od wersji API 1.130 możesz odczytać wczytany generator za pomocą `LiveSpawner.read` (`live_spawner`), a wczytany wagonik z generatorem za pomocą `read_cart` (`live_cart_spawner`). `player_in_range` sprawdza, czy jest gracz spełniający warunki. `spawner_blocks_work` osobno podaje wartość reguły gry. Przykład wydłuża krótkie odliczanie do 200 ticków i pozostawia oczekujący reset bez zmian.
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, World}
+import calcite.spawners.{LiveSpawner}
+
+pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    var spawner = try LiveSpawner.read(ctx, world, pos)
+    if spawner.settings.delay >= 0 and spawner.settings.delay < 200 {
+        spawner.settings.delay = 200
+    }
+    return try spawner.edit(ctx, world, pos)
+}
+```
+
+Użyj `edit` (`live_spawner_edit`) lub `edit_cart` (`live_cart_spawner_edit`) dla tego samego celu. Obie metody wysyłają tylko zmienione wartości liczbowe i zwracają false, gdy nic się nie zmienia.
+
+`LiveSpawner.reset` (`live_spawner_reset`) i `reset_cart` (`live_cart_spawner_reset`) od razu ustawiają opóźnienie. Jeśli co najmniej jedna waga jest dodatnia, reset losuje następnego moba. Wysyła zdarzenie 1 bez próby utworzenia moba. Jeśli ochrona nie pozwala na zmianę lub reset, wywołanie zwraca `conflict`.
+
+`LiveTrialSpawner.read` (`live_trial_spawner`) służy tylko do odczytu generatora prób. Zarówno `normal`, jak i `ominous` zawierają obowiązujące reguły w `rules`, ich źródło w `source` i ewentualny zapisany klucz w `key`. `TrialSource.Missing` oznacza użycie reguł zastępczych. `can_spawn` sprawdza tylko poziom trudności i reguły gry.
+
 ## Byty {#entities}
 
 | Funkcja | Działanie |

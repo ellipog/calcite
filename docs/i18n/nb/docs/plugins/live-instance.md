@@ -324,6 +324,29 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 
 Kommandoer, strukturer og items legger NBT i en blokkentitet uten å spørre. `block_entity_data` sier fra om det, med dataene etter 24 byte med verden, posisjon og tilstand. Det kommer etter `place`, men `/setblock` og `/fill` med `strict` utelater `place`, så ta imot en blokkentitet du ikke kjenner, her også.
 
+### Skapningsgeneratorer {#spawners}
+
+Fra API 1.130 kan du lese en innlastet generator med `LiveSpawner.read` (`live_spawner`) eller en innlastet gruvevogn med generator via `read_cart` (`live_cart_spawner`). `player_in_range` sjekker om en spiller oppfyller vilkårene. `spawner_blocks_work` viser spillregelen separat. Eksemplet forlenger en kort nedtelling til 200 ticks og lar en ventende nullstilling stå.
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, World}
+import calcite.spawners.{LiveSpawner}
+
+pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    var spawner = try LiveSpawner.read(ctx, world, pos)
+    if spawner.settings.delay >= 0 and spawner.settings.delay < 200 {
+        spawner.settings.delay = 200
+    }
+    return try spawner.edit(ctx, world, pos)
+}
+```
+
+Bruk `edit` (`live_spawner_edit`) eller `edit_cart` (`live_cart_spawner_edit`) på samme mål. Begge sender bare tallene som er endret, og gir false hvis ingenting endres.
+
+`LiveSpawner.reset` (`live_spawner_reset`) og `reset_cart` (`live_cart_spawner_reset`) setter ventetiden med en gang. Hvis minst én vekt er positiv, trekkes neste skapning ved nullstilling. Nullstillingen sender hendelse 1 uten å prøve å skape noe. Hvis en beskyttelse nekter endringen eller nullstillingen, gir kallet `conflict`.
+
+`LiveTrialSpawner.read` (`live_trial_spawner`) gir bare lesetilgang til prøvegeneratoren. Både `normal` og `ominous` viser gjeldende regler i `rules`, kilden i `source` og en eventuell lagret nøkkel i `key`. `TrialSource.Missing` betyr at reservereglene gjelder. `can_spawn` sjekker bare vanskelighetsgrad og spilleregler.
+
 ## Entiteter {#entities}
 
 | Funksjon | Gjør |

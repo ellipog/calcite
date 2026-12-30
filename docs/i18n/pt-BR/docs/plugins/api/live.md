@@ -2835,3 +2835,143 @@ int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, con
 | `ticks` | `i32` | Ticks a partir de agora, 0 para remover a espera ou -1 para consultar. `bad_argument` se o fim passar do limite do relógio. |
 
 Retorna a quantidade. Os ticks que restavam antes da chamada.
+
+## live_spawner
+
+Lê os valores atuais de um gerador de criaturas comum.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.130 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+
+Resultado: `bytes`. Um composto NBT sem nome de até 1 MiB. Os sete contadores são inteiros. Inclui `SpawnData` e `SpawnPotentials` quando presentes e os bytes `player_in_range` e `spawner_blocks_work`. A leitura não consome números aleatórios.
+
+## live_cart_spawner
+
+Lê os valores atuais de um carrinho com gerador.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 507 | 1.130 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_cart_spawner(uint64_t ctx, uint64_t cart, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | O carrinho com gerador. |
+
+Resultado: `bytes`. Um composto NBT sem nome de até 1 MiB. Os sete contadores são inteiros. Inclui `SpawnData` e `SpawnPotentials` quando presentes e os bytes `player_in_range` e `spawner_blocks_work`. A leitura não consome números aleatórios.
+
+## live_spawner_edit
+
+Edita um gerador de criaturas comum. Retorna true se algo mudou. Uma recusa mantém todos os campos intactos. Se uma proteção impedir a alteração, retorna `conflict`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 508 | 1.130 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_spawner_edit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+| `changes` | `bytes` | Um composto NBT sem nome de até 512 bytes. Informe um ou mais de `Delay`, `MinSpawnDelay`, `MaxSpawnDelay`, `SpawnCount`, `MaxNearbyEntities`, `RequiredPlayerRange` e `SpawnRange` como valores short. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_cart_spawner_edit
+
+Edita um carrinho com gerador. Retorna true se algo mudou. Uma recusa mantém todos os campos intactos. Se uma proteção impedir a alteração, retorna `conflict`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 509 | 1.130 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_cart_spawner_edit(uint64_t ctx, uint64_t cart, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | O carrinho com gerador. |
+| `changes` | `bytes` | Um composto NBT sem nome de até 512 bytes. Informe um ou mais de `Delay`, `MinSpawnDelay`, `MaxSpawnDelay`, `SpawnCount`, `MaxNearbyEntities`, `RequiredPlayerRange` e `SpawnRange` como valores short. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_spawner_reset
+
+Reinicia imediatamente um gerador de criaturas comum. Define a espera, sorteia a próxima criatura se houver opções e envia o evento 1. Não tenta gerar criaturas. Se uma proteção impedir a alteração, retorna `conflict`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.130 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_spawner_reset(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_cart_spawner_reset
+
+Reinicia imediatamente um carrinho com gerador. Define a espera, sorteia a próxima criatura se houver opções e envia o evento 1. Não tenta gerar criaturas. Se uma proteção impedir a alteração, retorna `conflict`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.130 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_cart_spawner_reset(uint64_t ctx, uint64_t cart);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | O carrinho com gerador. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_trial_spawner
+
+Lê os dois conjuntos de regras do gerador de desafios com os pacotes de dados atuais deste mundo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 512 | 1.130 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_trial_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+
+Resultado: `bytes`. Um composto NBT sem nome de até 1 MiB. Cada modo indica as configurações efetivas, a origem e a chave salva, se houver. Também inclui `cooldown_length`, `required_player_range` e `can_spawn`.

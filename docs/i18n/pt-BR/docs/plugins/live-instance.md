@@ -324,6 +324,29 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 
 Comandos, estruturas e itens põem NBT em uma entidade de bloco sem perguntar. `block_entity_data` avisa isso, com os dados depois de 24 bytes de mundo, posição e estado. Ele vem depois de `place`, mas `/setblock` e `/fill` com `strict` deixam `place` de fora, então aceite ali também uma entidade de bloco que você não conhece.
 
+### Geradores de criaturas {#spawners}
+
+A partir da API 1.130, use `LiveSpawner.read` (`live_spawner`) para ler um gerador carregado ou `read_cart` (`live_cart_spawner`) para um carrinho com gerador carregado. `player_in_range` verifica se há um jogador que atende aos requisitos. `spawner_blocks_work` informa a regra de jogo separadamente. O exemplo prolonga uma contagem regressiva curta para 200 ticks e preserva uma reinicialização pendente.
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, World}
+import calcite.spawners.{LiveSpawner}
+
+pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    var spawner = try LiveSpawner.read(ctx, world, pos)
+    if spawner.settings.delay >= 0 and spawner.settings.delay < 200 {
+        spawner.settings.delay = 200
+    }
+    return try spawner.edit(ctx, world, pos)
+}
+```
+
+Use `edit` (`live_spawner_edit`) ou `edit_cart` (`live_cart_spawner_edit`) no mesmo alvo. Ambos enviam apenas os números alterados e retornam false se nada mudar.
+
+`LiveSpawner.reset` (`live_spawner_reset`) e `reset_cart` (`live_cart_spawner_reset`) definem a espera na hora. Se algum peso for positivo, a reinicialização sorteia a próxima criatura. Ela envia o evento 1 sem tentar gerar a criatura. Se uma proteção impedir a edição ou a reinicialização, a chamada retorna `conflict`.
+
+`LiveTrialSpawner.read` (`live_trial_spawner`) só permite ler o gerador de desafios. Tanto `normal` quanto `ominous` fornecem as regras em vigor em `rules`, a origem em `source` e a chave salva em `key`, se houver. `TrialSource.Missing` indica que valem as regras alternativas. `can_spawn` verifica apenas a dificuldade e as regras de jogo.
+
 ## Entidades {#entities}
 
 | Função | O que faz |

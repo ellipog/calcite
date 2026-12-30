@@ -25652,6 +25652,70 @@ impl Level {
         }
     }
 
+    /// A live spawner's saved settings with its running integers overlaid.
+    /// Reading a pending block entity leaves it pending. A worker's terrain
+    /// snapshot doesn't carry the running counts.
+    pub fn spawner_settings(self, x: i32, y: i32, z: i32) -> JavaHashMap<String, Tag>? {
+        if self.terrain != none { return none }
+        let pos = BlockPos { x: x, y: y, z: z }
+        let k = pos.chunk().pack()
+        let saved = self.block_entity_at(k, pos) else return none
+        return self.running_spawner(pos, saved)
+    }
+
+    fn running_spawner(self, pos: BlockPos, saved: own Tag) -> JavaHashMap<String, Tag>? {
+        if kind_of(saved) != some(String("minecraft:mob_spawner")) { return none }
+        let k = pos.chunk().pack()
+        let Tag.Compound(fields) = saved else return none
+        var data = fields
+        if self.waits(k, pos) and self.held_block_entity(k, pos) == none {
+            // Promotion records the counts from the original tag before its
+            // save narrows them. A DUMMY instead gets a fresh spawner.
+            let raw = self.columns.pending[k].find(pos) else return none
+            if kind_of(raw) == some(String("minecraft:mob_spawner")) {
+                let Tag.Compound(held) = raw else return none
+                for (key, value) in wide_spawner_counts(held) { data.insert(key.copy(), value.copy()) }
+            }
+        } else if let wide = self.wide_spawners.find(pos.pack()) {
+            for (key, value) in wide { data.insert(key.copy(), value.copy()) }
+        }
+        return some(data)
+    }
+
+    /// Apply validated short fields in place. Leave the current spawn and its
+    /// link to the potentials alone. The caller sends the update and calls set_changed.
+    pub fn edit_spawner(mut self, x: i32, y: i32, z: i32, changes: JavaHashMap<String, Tag>) -> bool {
+        if self.terrain != none { return false }
+        let pos = BlockPos { x: x, y: y, z: z }
+        let k = pos.chunk().pack()
+        // Check a held tag in place, without copying its spawn potentials.
+        var held = false
+        if let entries = self.columns.block_entities.find(k) {
+            if let tag = entries.find(pos) {
+                if kind_of(tag) != some(String("minecraft:mob_spawner")) { return false }
+                held = true
+            }
+        }
+        if not held {
+            let saved = self.block_entity_at(k, pos) else return false
+            if kind_of(saved) != some(String("minecraft:mob_spawner")) { return false }
+        }
+        // own_block_entity also drops a cached range, even if a new range has
+        // the same low 16 bits as the previous one.
+        self.mark_terrain_be_at(k, pos)
+        self.own_block_entity(k, pos)
+        let Tag.Compound(fields) = mut self.columns.block_entities[k].find(pos) else return false
+        for (key, value) in changes {
+            if let Tag.Short(n) = value { fields.insert(key.copy(), Tag.Short(n)) }
+        }
+        if let wide = mut self.wide_spawners.find(pos.pack()) {
+            for (key, value) in changes {
+                if let Tag.Short(n) = value { wide.insert(key.copy(), Tag.Int(i32(n))) }
+            }
+        }
+        return true
+    }
+
     /// The delay and counts the mob spawner at x, y, z runs on as ints, where any of its counts
     /// doesn't fit the short it saves (CAL-1270).
     pub fn wide_spawner(self, x: i32, y: i32, z: i32) -> JavaHashMap<String, Tag>? {
@@ -37502,6 +37566,76 @@ fn tracking_causes_wakes_only_the_idle_crafters() {
         level.idle_crafter(1, 2, 3)
         assert(level.idle_tickers.contains(crafter))
     }
+}
+
+@test
+fn spawner_settings_keep_unedited_integers_and_the_chosen_spawn() {
+    var level = Level.new(0, 0)
+    level.set_bounds(-64, 384, 0)
+    let pos = BlockPos { x: 1, y: -60, z: 1 }
+    let k = pos.chunk().pack()
+    level.accept(k, Loaded.Generate)
+    let source = parse_compound(#"
+{id:"minecraft:mob_spawner",RequiredPlayerRange:65537,Delay:30s,
+        MaxNearbyEntities:40000,SpawnData:{entity:{id:"minecraft:pig"}}}
+"#)!
+    let Tag.Compound(raw) = source else panic("missing input")
+    var problems = List<String>()
+    let loaded = loaded_reporting_with("minecraft:mob_spawner", raw, none, none, |_: String| true, mut problems)!
+    let saved = made_block_entity("minecraft:mob_spawner", loaded, pos)
+
+    // The pending input still has the original numbers. Projecting the
+    // normalized tag must neither promote it nor record a live range.
+    level.put_block_entity_tag(1, -60, 1, source.copy())
+    assert(level.have_wait_for_test(1, -60, 1))
+    level.forget_unsaved(pos.pack())
+    let pending = level.running_spawner(pos, saved.copy())!
+    assert(pending["RequiredPlayerRange"] == Tag.Int(65537) and pending["MaxNearbyEntities"] == Tag.Int(40000))
+    assert(level.waits(k, pos) and level.wide_spawner(1, -60, 1) == none and level.spawner_ranges.is_empty())
+
+    // A held spawner takes precedence even with pending data at the same place.
+    level.put_block_entity_tag(1, -60, 1, saved.copy())
+    let held = level.spawner_settings(1, -60, 1)!
+    assert(held["RequiredPlayerRange"] == Tag.Short(1))
+    level.note_spawner_read(pos, source)
+    let made = level.block_entity_made_at(1, -60, 1)
+    assert(level.spawner_alias(1, -60, 1) == some(0))
+    assert(level.spawner_range(pos.pack(), pos) == 65537)
+    assert(level.spawner_ranges.get(pos.pack()) == some(65537))
+
+    // Both ranges save as 1. The cached running range must still change.
+    var changes = JavaHashMap<String, Tag>()
+    changes.insert("RequiredPlayerRange", Tag.Short(1))
+    assert(level.edit_spawner(1, -60, 1, changes))
+    assert(level.spawner_ranges.get(pos.pack()) == none and level.spawner_range(pos.pack(), pos) == 1)
+    assert(level.saved_block_entity(1, -60, 1) == some(saved.copy()))
+    var rest = JavaHashMap<String, Tag>()
+    rest.insert("Delay", Tag.Short(-1))
+    rest.insert("SpawnCount", Tag.Short(2))
+    assert(level.edit_spawner(1, -60, 1, rest))
+    let edited = level.spawner_settings(1, -60, 1)!
+    assert(edited["Delay"] == Tag.Int(-1) and edited["SpawnCount"] == Tag.Int(2))
+    assert(edited["MaxNearbyEntities"] == Tag.Int(40000) and edited["RequiredPlayerRange"] == Tag.Int(1))
+    assert(edited["SpawnData"] == loaded["SpawnData"] and edited["SpawnPotentials"] == loaded["SpawnPotentials"])
+    assert(level.spawner_alias(1, -60, 1) == some(0) and level.block_entity_made_at(1, -60, 1) == made)
+    let Tag.Compound(after) = level.saved_block_entity(1, -60, 1) else panic("missing spawner")
+    assert(after["Delay"] == Tag.Short(-1) and after["SpawnCount"] == Tag.Short(2))
+    assert(after["MaxNearbyEntities"] == Tag.Short(i16.wrap(40000)))
+}
+
+@test
+fn editing_a_spawner_never_creates_or_replaces_a_block_entity() {
+    var level = Level.new(0, 0)
+    level.set_bounds(-64, 384, 0)
+    level.accept(ChunkPos { x: 0, z: 0 }.pack(), Loaded.Generate)
+    var changes = JavaHashMap<String, Tag>()
+    changes.insert("Delay", Tag.Short(42))
+    assert(not level.edit_spawner(1, -60, 1, changes))
+    assert(level.saved_block_entity(1, -60, 1) == none)
+    let trial = parse_compound(#"{id:"minecraft:trial_spawner"}"#)!
+    level.put_block_entity_tag(1, -60, 1, trial.copy())
+    assert(level.spawner_settings(1, -60, 1) == none and not level.edit_spawner(1, -60, 1, changes))
+    assert(level.saved_block_entity(1, -60, 1) == some(trial.copy()))
 }
 
 @test

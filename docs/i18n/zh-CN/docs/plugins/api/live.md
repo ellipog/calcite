@@ -2835,3 +2835,143 @@ int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, con
 | `ticks` | `i32` | 从现在起的刻数，0 表示清除，-1 表示只读。如果结束时间超出时钟范围，返回 `bad_argument`。 |
 
 返回数量。 调用前剩余的刻数。
+
+## live_spawner
+
+读取普通刷怪笼的当前值。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.130 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `x` | `i32` | X 坐标。 |
+| `y` | `i32` | Y 坐标。 |
+| `z` | `i32` | Z 坐标。 |
+
+结果： `bytes`. 最大 1 MiB 的未命名 NBT 复合标签。七个计数器均为 int。包含现有的 `SpawnData` 和 `SpawnPotentials`，以及字节 `player_in_range` 和 `spawner_blocks_work`。读取不消耗随机数。
+
+## live_cart_spawner
+
+读取刷怪笼矿车的当前值。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 507 | 1.130 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_cart_spawner(uint64_t ctx, uint64_t cart, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | 刷怪笼矿车。 |
+
+结果： `bytes`. 最大 1 MiB 的未命名 NBT 复合标签。七个计数器均为 int。包含现有的 `SpawnData` 和 `SpawnPotentials`，以及字节 `player_in_range` 和 `spawner_blocks_work`。读取不消耗随机数。
+
+## live_spawner_edit
+
+编辑普通刷怪笼。 有变化时返回 true。编辑被拒绝时保留所有原值。 受保护的更改返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 508 | 1.130 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_spawner_edit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `x` | `i32` | X 坐标。 |
+| `y` | `i32` | Y 坐标。 |
+| `z` | `i32` | Z 坐标。 |
+| `changes` | `bytes` | 最大 512 字节的未命名 NBT 复合标签。以 short 类型提供 `Delay`、`MinSpawnDelay`、`MaxSpawnDelay`、`SpawnCount`、`MaxNearbyEntities`、`RequiredPlayerRange` 和 `SpawnRange` 中的一项或多项。 |
+
+是则返回 1，否则返回 0。
+
+## live_cart_spawner_edit
+
+编辑刷怪笼矿车。 有变化时返回 true。编辑被拒绝时保留所有原值。 受保护的更改返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 509 | 1.130 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_cart_spawner_edit(uint64_t ctx, uint64_t cart, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | 刷怪笼矿车。 |
+| `changes` | `bytes` | 最大 512 字节的未命名 NBT 复合标签。以 short 类型提供 `Delay`、`MinSpawnDelay`、`MaxSpawnDelay`、`SpawnCount`、`MaxNearbyEntities`、`RequiredPlayerRange` 和 `SpawnRange` 中的一项或多项。 |
+
+是则返回 1，否则返回 0。
+
+## live_spawner_reset
+
+立即重置普通刷怪笼。 设置延迟，有候选项时抽取下次生成内容，并发送事件 1。不会尝试生成。 受保护的更改返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.130 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_spawner_reset(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `x` | `i32` | X 坐标。 |
+| `y` | `i32` | Y 坐标。 |
+| `z` | `i32` | Z 坐标。 |
+
+成功时返回 0。
+
+## live_cart_spawner_reset
+
+立即重置刷怪笼矿车。 设置延迟，有候选项时抽取下次生成内容，并发送事件 1。不会尝试生成。 受保护的更改返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.130 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_cart_spawner_reset(uint64_t ctx, uint64_t cart);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | 刷怪笼矿车。 |
+
+成功时返回 0。
+
+## live_trial_spawner
+
+按该世界当前的数据包读取试炼刷怪笼的两套规则。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 512 | 1.130 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_trial_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `x` | `i32` | X 坐标。 |
+| `y` | `i32` | Y 坐标。 |
+| `z` | `i32` | Z 坐标。 |
+
+结果： `bytes`. 最大 1 MiB 的未命名 NBT 复合标签。每种模式给出有效设置、来源和已保存的键（如有）。还包括 `cooldown_length`、`required_player_range` 和 `can_spawn`。

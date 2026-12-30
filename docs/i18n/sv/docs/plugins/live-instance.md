@@ -324,6 +324,29 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 
 Kommandon, strukturer och föremål lägger NBT i en blockentitet utan att fråga. `block_entity_data` säger det, med datan efter 24 byte värld, position och tillstånd. Det kommer efter `place`, men `/setblock` och `/fill` med `strict` utelämnar `place`, så ta emot en blockentitet som du inte känner till där också.
 
+### Monstergeneratorer {#spawners}
+
+Från API 1.130 kan du läsa en inläst generator med `LiveSpawner.read` (`live_spawner`). Använd `read_cart` (`live_cart_spawner`) för en inläst gruvvagn med generator. `player_in_range` kontrollerar om någon spelare uppfyller villkoren. `spawner_blocks_work` visar spelregeln separat. Exemplet förlänger en kort nedräkning till 200 tick och låter en väntande återställning ligga kvar.
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, World}
+import calcite.spawners.{LiveSpawner}
+
+pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    var spawner = try LiveSpawner.read(ctx, world, pos)
+    if spawner.settings.delay >= 0 and spawner.settings.delay < 200 {
+        spawner.settings.delay = 200
+    }
+    return try spawner.edit(ctx, world, pos)
+}
+```
+
+Använd `edit` (`live_spawner_edit`) eller `edit_cart` (`live_cart_spawner_edit`) på samma mål. Båda skickar bara de tal som ändrats och returnerar false om inget ändras.
+
+`LiveSpawner.reset` (`live_spawner_reset`) och `reset_cart` (`live_cart_spawner_reset`) ställer in väntetiden direkt. Om någon vikt är positiv lottas nästa varelse fram vid återställningen. Återställningen skickar händelse 1 utan att försöka skapa varelsen. Om ett skydd hindrar ändringen eller återställningen returneras `conflict`.
+
+`LiveTrialSpawner.read` (`live_trial_spawner`) ger bara läsåtkomst till prövningsgeneratorn. Både `normal` och `ominous` anger gällande regler i `rules`, källan i `source` och en eventuell sparad nyckel i `key`. `TrialSource.Missing` betyder att reservreglerna gäller. `can_spawn` kontrollerar bara svårighetsgrad och spelregler.
+
 ## Entiteter {#entities}
 
 | Funktion | Gör |

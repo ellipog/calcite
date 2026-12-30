@@ -324,6 +324,29 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 
 命令、结构和物品会不经询问就把 NBT 写入方块实体。`block_entity_data` 会告知这一点，数据位于 24 字节的世界、位置和状态之后。它在 `place` 之后到来，但带 `strict` 的 `/setblock` 和 `/fill` 会省去 `place`，因此在这里也要接纳你不认识的方块实体。
 
+### 刷怪笼 {#spawners}
+
+从 API 1.130 起，用 `LiveSpawner.read`（`live_spawner`）读取已加载的刷怪笼，用 `read_cart`（`live_cart_spawner`）读取已加载的刷怪笼矿车。`player_in_range` 检查是否有符合条件的玩家。`spawner_blocks_work` 单独给出游戏规则的值。下面的例子把不足 200 刻的倒计时延长到 200 刻，保留待执行的重置。
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, World}
+import calcite.spawners.{LiveSpawner}
+
+pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    var spawner = try LiveSpawner.read(ctx, world, pos)
+    if spawner.settings.delay >= 0 and spawner.settings.delay < 200 {
+        spawner.settings.delay = 200
+    }
+    return try spawner.edit(ctx, world, pos)
+}
+```
+
+对同一个目标调用 `edit`（`live_spawner_edit`）或 `edit_cart`（`live_cart_spawner_edit`）。两者都只发送改过的数值。没有变化时返回 false。
+
+`LiveSpawner.reset`（`live_spawner_reset`）和 `reset_cart`（`live_cart_spawner_reset`）会立即设置延迟。只要有候选项的权重大于零，重置时就会抽取下次生成的内容。重置会发送事件 1，不会尝试生成生物。如果保护规则拒绝修改或重置，调用会返回 `conflict`。
+
+`LiveTrialSpawner.read`（`live_trial_spawner`）只读取试炼刷怪笼。`normal` 和 `ominous` 分别给出当前生效的规则 `rules`、来源 `source` 和已保存的键 `key`（如有）。`TrialSource.Missing` 表示采用后备规则。`can_spawn` 只检查难度和游戏规则。
+
 ## 实体 {#entities}
 
 | 函数 | 作用 |

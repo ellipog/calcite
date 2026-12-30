@@ -2835,3 +2835,143 @@ int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, con
 | `ticks` | `i32` | Antal tick från nu, 0 för att ta bort nedkylningen eller -1 för att läsa den. `bad_argument` om slutet ligger utanför klockans intervall. |
 
 Returnerar antalet. Tickarna som återstod före anropet.
+
+## live_spawner
+
+Läser de aktuella värdena för en vanlig monstergenerator.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.130 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Resultat: `bytes`. En namnlös NBT-sammansättning på högst 1 MiB. De sju räknarna är heltal. Innehåller `SpawnData` och `SpawnPotentials` när de finns samt bytevärdena `player_in_range` och `spawner_blocks_work`. Läsningen drar inga slumptal.
+
+## live_cart_spawner
+
+Läser de aktuella värdena för en gruvvagn med generator.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 507 | 1.130 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_cart_spawner(uint64_t ctx, uint64_t cart, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | Gruvvagnen med generator. |
+
+Resultat: `bytes`. En namnlös NBT-sammansättning på högst 1 MiB. De sju räknarna är heltal. Innehåller `SpawnData` och `SpawnPotentials` när de finns samt bytevärdena `player_in_range` och `spawner_blocks_work`. Läsningen drar inga slumptal.
+
+## live_spawner_edit
+
+Ändrar en vanlig monstergenerator. Ger true vid ändring. Ett avslag lämnar alla fält orörda. Skyddade ändringar ger `conflict`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 508 | 1.130 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_spawner_edit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `changes` | `bytes` | En namnlös NBT-sammansättning på högst 512 byte. Ange ett eller flera av `Delay`, `MinSpawnDelay`, `MaxSpawnDelay`, `SpawnCount`, `MaxNearbyEntities`, `RequiredPlayerRange` och `SpawnRange` som short-värden. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_cart_spawner_edit
+
+Ändrar en gruvvagn med generator. Ger true vid ändring. Ett avslag lämnar alla fält orörda. Skyddade ändringar ger `conflict`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 509 | 1.130 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_cart_spawner_edit(uint64_t ctx, uint64_t cart, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | Gruvvagnen med generator. |
+| `changes` | `bytes` | En namnlös NBT-sammansättning på högst 512 byte. Ange ett eller flera av `Delay`, `MinSpawnDelay`, `MaxSpawnDelay`, `SpawnCount`, `MaxNearbyEntities`, `RequiredPlayerRange` och `SpawnRange` som short-värden. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_spawner_reset
+
+Återställer en vanlig monstergenerator direkt. Anger väntetiden, drar nästa varelse när det finns alternativ och skickar händelse 1. Försöker inte skapa någon varelse. Skyddade ändringar ger `conflict`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.130 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_spawner_reset(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Returnerar 0 vid framgång.
+
+## live_cart_spawner_reset
+
+Återställer en gruvvagn med generator direkt. Anger väntetiden, drar nästa varelse när det finns alternativ och skickar händelse 1. Försöker inte skapa någon varelse. Skyddade ändringar ger `conflict`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.130 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_cart_spawner_reset(uint64_t ctx, uint64_t cart);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | Gruvvagnen med generator. |
+
+Returnerar 0 vid framgång.
+
+## live_trial_spawner
+
+Läser båda regeluppsättningarna för en prövningsgenerator med världens aktuella datapaket.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 512 | 1.130 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_trial_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Resultat: `bytes`. En namnlös NBT-sammansättning på högst 1 MiB. Varje läge anger gällande inställningar, källa och eventuell sparad nyckel. Innehåller också `cooldown_length`, `required_player_range` och `can_spawn`.

@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 129u
-#define CALCITE_V1_ABI_VERSION 0x10081u
-#define CALCITE_V1_FN_COUNT 506u
+#define CALCITE_V1_ABI_MINOR 130u
+#define CALCITE_V1_ABI_VERSION 0x10082u
+#define CALCITE_V1_FN_COUNT 513u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2581,6 +2581,13 @@ typedef struct CalciteHostV1 {
     int32_t (*live_score_set_triggerable)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable);
     int32_t (*entity_damage_with)(void* host, uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
     int32_t (*live_player_stack_cooldown)(void* host, uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
+    int32_t (*live_spawner)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_cart_spawner)(void* host, uint64_t ctx, uint64_t cart, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_spawner_edit)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* changes_ptr, size_t changes_len);
+    int32_t (*live_cart_spawner_edit)(void* host, uint64_t ctx, uint64_t cart, const uint8_t* changes_ptr, size_t changes_len);
+    int32_t (*live_spawner_reset)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
+    int32_t (*live_cart_spawner_reset)(void* host, uint64_t ctx, uint64_t cart);
+    int32_t (*live_trial_spawner)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5096,6 +5103,28 @@ CALCITE_V1_IMPORT("live_score_set_triggerable") int32_t calcite_v1_live_score_se
 CALCITE_V1_IMPORT("entity_damage_with") int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
 /* Reads or changes the player's cooldown for the group the stack uses. (ID 505) */
 CALCITE_V1_IMPORT("live_player_stack_cooldown") int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
+/* Read the current values of an ordinary mob spawner. (ID 506) */
+CALCITE_V1_IMPORT("live_spawner") int32_t calcite_v1_live_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+/* Read the current values of a spawner minecart. (ID 507) */
+CALCITE_V1_IMPORT("live_cart_spawner") int32_t calcite_v1_live_cart_spawner(uint64_t ctx, uint64_t cart, uint8_t* out_ptr, size_t out_cap);
+/* Edit an ordinary mob spawner. Return true for a change. A rejected edit leaves every field
+ * alone. A guarded change gives `conflict`. (ID 508)
+ */
+CALCITE_V1_IMPORT("live_spawner_edit") int32_t calcite_v1_live_spawner_edit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* changes_ptr, size_t changes_len);
+/* Edit a spawner minecart. Return true for a change. A rejected edit leaves every field alone. A
+ * guarded change gives `conflict`. (ID 509)
+ */
+CALCITE_V1_IMPORT("live_cart_spawner_edit") int32_t calcite_v1_live_cart_spawner_edit(uint64_t ctx, uint64_t cart, const uint8_t* changes_ptr, size_t changes_len);
+/* Reset an ordinary mob spawner now. Set the delay, draw the next spawn where there is a choice
+ * and send event 1. No spawn attempt. A guarded change gives `conflict`. (ID 510)
+ */
+CALCITE_V1_IMPORT("live_spawner_reset") int32_t calcite_v1_live_spawner_reset(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
+/* Reset a spawner minecart now. Set the delay, draw the next spawn where there is a choice and
+ * send event 1. No spawn attempt. A guarded change gives `conflict`. (ID 511)
+ */
+CALCITE_V1_IMPORT("live_cart_spawner_reset") int32_t calcite_v1_live_cart_spawner_reset(uint64_t ctx, uint64_t cart);
+/* Read both sets of trial spawner rules with this world's current data packs. (ID 512) */
+CALCITE_V1_IMPORT("live_trial_spawner") int32_t calcite_v1_live_trial_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

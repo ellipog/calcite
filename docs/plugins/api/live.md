@@ -2835,3 +2835,143 @@ int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, con
 | `ticks` | `i32` | Ticks from now, 0 to clear or -1 to read. `bad_argument` if the end is past the clock's range. |
 
 Returns the count. The ticks left before the call.
+
+## live_spawner
+
+Read the current values of an ordinary mob spawner.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.130 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Result: `bytes`. An unnamed NBT compound up to 1 MiB. The seven counters are ints. Includes `SpawnData` and `SpawnPotentials` when present and the bytes `player_in_range` and `spawner_blocks_work`. Reading makes no random draw.
+
+## live_cart_spawner
+
+Read the current values of a spawner minecart.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 507 | 1.130 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_cart_spawner(uint64_t ctx, uint64_t cart, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | The spawner minecart. |
+
+Result: `bytes`. An unnamed NBT compound up to 1 MiB. The seven counters are ints. Includes `SpawnData` and `SpawnPotentials` when present and the bytes `player_in_range` and `spawner_blocks_work`. Reading makes no random draw.
+
+## live_spawner_edit
+
+Edit an ordinary mob spawner. Return true for a change. A rejected edit leaves every field alone. A guarded change gives `conflict`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 508 | 1.130 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_spawner_edit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `changes` | `bytes` | An unnamed NBT compound up to 512 bytes. Give one or more of `Delay`, `MinSpawnDelay`, `MaxSpawnDelay`, `SpawnCount`, `MaxNearbyEntities`, `RequiredPlayerRange` and `SpawnRange` as shorts. |
+
+Returns 1 for yes and 0 for no.
+
+## live_cart_spawner_edit
+
+Edit a spawner minecart. Return true for a change. A rejected edit leaves every field alone. A guarded change gives `conflict`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 509 | 1.130 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_cart_spawner_edit(uint64_t ctx, uint64_t cart, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | The spawner minecart. |
+| `changes` | `bytes` | An unnamed NBT compound up to 512 bytes. Give one or more of `Delay`, `MinSpawnDelay`, `MaxSpawnDelay`, `SpawnCount`, `MaxNearbyEntities`, `RequiredPlayerRange` and `SpawnRange` as shorts. |
+
+Returns 1 for yes and 0 for no.
+
+## live_spawner_reset
+
+Reset an ordinary mob spawner now. Set the delay, draw the next spawn where there is a choice and send event 1. No spawn attempt. A guarded change gives `conflict`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.130 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_spawner_reset(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Returns 0 on success.
+
+## live_cart_spawner_reset
+
+Reset a spawner minecart now. Set the delay, draw the next spawn where there is a choice and send event 1. No spawn attempt. A guarded change gives `conflict`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.130 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_cart_spawner_reset(uint64_t ctx, uint64_t cart);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | The spawner minecart. |
+
+Returns 0 on success.
+
+## live_trial_spawner
+
+Read both sets of trial spawner rules with this world's current data packs.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 512 | 1.130 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_trial_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Result: `bytes`. An unnamed NBT compound up to 1 MiB. Each mode gives its effective settings, the source and any saved key. Also includes `cooldown_length`, `required_player_range` and `can_spawn`.
