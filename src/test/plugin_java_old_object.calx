@@ -1,0 +1,117 @@
+/// What a converted plugin sees of a player around their leaving, on a live server, as recorded on Paper 26.4.1 (round 172): in the quit
+/// event they have all they had, also a cooldown. As the connection is told to be gone, `getPlayer` finds nobody. A tick later the object has no
+/// attachment and the world's scoreboard, and nobody has it hidden, also once they're back and have a menu open. And where a plugin points the
+/// compass as they join holds only in the event, since Paper's join points it at the world's spawn after that (CAL-2835).
+module test.plugin_java_old_object
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+field Map olds
+field Scoreboard board
+enable
+  olds = new HashMap()
+  board = getServer().getScoreboardManager().getNewScoreboard()
+on PlayerJoinEvent
+  Player p = e.getPlayer()
+  p.setCompassTarget(new Location(p.getWorld(), 5.0, 70.0, 3.0))
+  log "joins", p.getName(), p.getCompassTarget().getBlockX(), p.getCompassTarget().getBlockY()
+command has
+  Player p = Bukkit.getPlayer("Ann")
+  p.addAttachment(this, "old.node", true)
+  p.setScoreboard(board)
+  p.setCooldown(Material.STONE, 10000)
+  Bukkit.getPlayer("Bob").hidePlayer(this, p)
+command point
+  Player p = Bukkit.getPlayer("Ann")
+  p.setCompassTarget(new Location(p.getWorld(), 5.0, 70.0, 3.0))
+command compass
+  Player p = Bukkit.getPlayer("Ann")
+  log "compass", p.getCompassTarget().getBlockX(), p.getCompassTarget().getBlockY()
+command menu
+  Bukkit.getPlayer("Ann").openInventory(getServer().createInventory(null, 9, "Menu"))
+on PlayerQuitEvent
+  Player p = e.getPlayer()
+  olds.put(p.getName(), p)
+  log "quits", p.hasPermission("old.node"), p.isPermissionSet("old.node"), p.getScoreboard().equals(board), p.hasCooldown(Material.STONE), Bukkit.getPlayer("Ann").equals(p)
+on PlayerConnectionCloseEvent
+  log "closes", e.getPlayerName(), Bukkit.getPlayer(e.getPlayerUniqueId()), Bukkit.getPlayerExact("Ann"), Bukkit.getPlayer("An")
+command old
+  Player p = olds.get("Ann") as Player
+  log "old", p.hasPermission("old.node"), p.isPermissionSet("old.node"), p.getScoreboard().equals(board), p.getPlayerTime(), Bukkit.getPlayer("Bob").canSee(p), p.getOpenInventory().getType()
+"#
+
+// What the plugin says from here on, after `line` from the console where there's one, and a few ticks.
+fn says(s: mut Server, line: str) -> List<String> {
+    if not line.is_empty() {
+        s.listen()
+        s.log.clear()
+        s.rig.console(line)
+    }
+    s.rig.tick_n(3)
+    s.listen()
+    return s.log.map(|l| l.trim_prefix("[old] ").copy())
+}
+
+fn wants(s: mut Server, line: str, wanted: List<str>, what: str) {
+    let got = says(mut s, line)
+    s.want(got == wanted.map(|w| String(w)), "{what}: {got}, not {wanted}")
+}
+
+fn comes(s: mut Server) -> usize {
+    s.listen()
+    s.log.clear()
+    let ann = s.join("Ann")
+    wants(mut s, "", ["joins Ann 5 70"], "as Ann joins")
+    s.rig.accept_pending(ann)
+    return ann
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Old.jar")
+    write(jar, plugin_jar("Old", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "old.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    var s = Server.start(dir.copy())
+    for line in ["setworldspawn 8 64 8", "gamerule advance_time false", "time set 1000"] { s.rig.console(line) }
+    _ = s.join("Bob")
+    s.rig.tick_n(3)
+
+    let ann = comes(mut s)
+    wants(mut s, "compass", ["compass 8 64"], "after the join it's the world's spawn")
+    wants(mut s, "point", [], "pointing it later")
+    wants(mut s, "compass", ["compass 5 70"], "which holds")
+    wants(mut s, "has", [], "what they're given")
+
+    s.listen()
+    s.log.clear()
+    s.rig.net.close(s.rig.clients[ann].conn)
+    s.rig.clients[ann].closed = true
+    s.rig.settle()
+    wants(mut s, "", ["quits true true true true true", "closes Ann null null null"], "as Ann leaves")
+    wants(mut s, "old", ["old false false false 1000 true CRAFTING"], "their object after that")
+
+    let again = comes(mut s)
+    s.rig.tick_n(3)
+    wants(mut s, "compass", ["compass 8 64"], "after the second join too")
+    wants(mut s, "menu", [], "a menu")
+    wants(mut s, "old", ["old false false false 1000 true CRAFTING"], "their old object once they're back")
+    _ = s.sent(again)
+
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
