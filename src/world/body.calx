@@ -971,15 +971,36 @@ impl Body {
         let fy1 = i32.wrap((i64(i32.saturate(inner.max_y.ceil())) - 1).max(i64(i32.MIN)))
         let fz1 = i32.saturate(inner.max_z.ceil()) - 1
         let dry_now = not none_seen and not self.in_water and self.water == 0.0 and self.lava == 0.0 and not self.in_swimmable and self.in_own.depth == 0.0 and self.in_own.water == 0.0 and not self.in_own.water_eyes and not self.water_eyes and not self.lava_eyes and not self.swimmable_eyes and not self.touched_water
-        if dry_now and self.dry_env.stamp.edits != 0u64 and self.dry_env.x0 == fx0 and self.dry_env.y0 == fy0 and self.dry_env.z0 == fz0 and self.dry_env.x1 == fx1 and self.dry_env.y1 == fy1 and self.dry_env.z1 == fz1 {
-            let nwg = blocks.env_hit(fx0, fy0, fz0, fx1, fy1, fz1, self.dry_env.stamp, if self.dry_scanned { EnvRead.FluidScan } else { EnvRead.FluidSections })
-            if nwg != 0u64 { self.dry_env.stamp.edits = nwg; return false }
+        if dry_now and self.dry_env.stamp.edits != 0u64 {
+            let env_match = if self.dry_scanned {
+                self.dry_env.x0 == fx0 and self.dry_env.y0 == fy0 and self.dry_env.z0 == fz0 and self.dry_env.x1 == fx1 and self.dry_env.y1 == fy1 and self.dry_env.z1 == fz1
+            } else {
+                fx0 <= fx1 and fy0 <= fy1 and fz0 <= fz1 and fx0 >= self.dry_env.x0 and fx1 <= self.dry_env.x1 and fy0 >= self.dry_env.y0 and fy1 <= self.dry_env.y1 and fz0 >= self.dry_env.z0 and fz1 <= self.dry_env.z1
+            }
+            if env_match {
+                let nwg = blocks.env_hit(fx0, fy0, fz0, fx1, fy1, fz1, self.dry_env.stamp, if self.dry_scanned { EnvRead.FluidScan } else { EnvRead.FluidSections })
+                if nwg != 0u64 { self.dry_env.stamp.edits = nwg; return false }
+            }
         }
         let r = if none_seen { InFluids() } else { fluids_seen_in(f, t.flow, blocks, whole, inner, not pushed, some(eyes)) }
         if r.dry_box and fx0 <= fx1 and fy0 <= fy1 and fz0 <= fz1 {
             let stamp = blocks.env_save(fx0 - 1, fz0 - 1, fx1 + 1, fz1 + 1)
             if stamp.edits != 0u64 {
-                self.dry_env = EnvBox { stamp: stamp, x0: fx0, y0: fy0, z0: fz0, x1: fx1, y1: fy1, z1: fz1 }
+                if not r.scanned {
+                    let cx_lo = (fx0 - 1) >> 4
+                    let cx_hi = (fx1 + 1) >> 4
+                    let cz_lo = (fz0 - 1) >> 4
+                    let cz_hi = (fz1 + 1) >> 4
+                    let sy_lo = fy0 >> 4
+                    let sy_hi = fy1 >> 4
+                    if cx_lo >= -134217720 and cx_hi <= 134217720 and cz_lo >= -134217720 and cz_hi <= 134217720 and sy_lo >= -134217720 and sy_hi <= 134217720 {
+                        self.dry_env = EnvBox { stamp: stamp, x0: cx_lo * 16 + 1, y0: sy_lo * 16, z0: cz_lo * 16 + 1, x1: cx_hi * 16 + 14, y1: sy_hi * 16 + 15, z1: cz_hi * 16 + 14 }
+                    } else {
+                        self.dry_env = EnvBox { stamp: stamp, x0: fx0, y0: fy0, z0: fz0, x1: fx1, y1: fy1, z1: fz1 }
+                    }
+                } else {
+                    self.dry_env = EnvBox { stamp: stamp, x0: fx0, y0: fy0, z0: fz0, x1: fx1, y1: fy1, z1: fz1 }
+                }
                 self.dry_scanned = r.scanned
             }
         }
@@ -2208,12 +2229,18 @@ impl Body {
 
     /// Like `slow_by_block`, reusing an already-read `(effect, effect_state)` from `collide_move`
     /// when `on_pos_state_of` lands on the same block and chunk reads have no side effects.
-    pub fn slow_by_block_known<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, effect_pos: (i32, i32, i32), effect_state: u32) {
-        let factor = self.speed_factor_known(f, m, t, blocks, effect_pos, effect_state)
+    /// Returns the feet block coordinates and block state read during the check.
+    pub fn slow_by_block_known_feet<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, effect_pos: (i32, i32, i32), effect_state: u32) -> ((i32, i32, i32), u32) {
+        let (factor, feet_at, feet_state) = self.speed_factor_known_feet(f, m, t, blocks, effect_pos, effect_state)
         let speed = f64(if self.alive { factor + self.efficiency * (1.0f32 - factor) } else { factor })
         self.vx = self.vx * speed
         self.vy = self.vy * 1.0
         self.vz = self.vz * speed
+        return (feet_at, feet_state)
+    }
+
+    pub fn slow_by_block_known<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, effect_pos: (i32, i32, i32), effect_state: u32) {
+        _ = self.slow_by_block_known_feet(f, m, t, blocks, effect_pos, effect_state)
     }
 
     /// How far the block it's in or on lets it go of what it would, `getBlockSpeedFactor`, a
@@ -2388,18 +2415,18 @@ impl Body {
         return speed_factor_at(f, m, t, blocks, self.support, self.x, self.y, self.z, self.below)
     }
 
-    fn speed_factor_known<B: CollisionBlocks>(self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, effect_pos: (i32, i32, i32), effect_state: u32) -> f32 {
+    fn speed_factor_known_feet<B: CollisionBlocks>(self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, effect_pos: (i32, i32, i32), effect_state: u32) -> (f32, (i32, i32, i32), u32) {
         let fx = i32.saturate(self.x.floor())
         let fy = i32.saturate(self.y.floor())
         let fz = i32.saturate(self.z.floor())
         let here_state = blocks.collision_state(fx, fy, fz) ?? 0
         let here = f.block(here_state)
         if self.cart and f.in_set(here_state, t.rails) {
-            return 1.0f32
+            return (1.0f32, (fx, fy, fz), here_state)
         }
         let speed = m.speed_factor(here)
         if here == t.water or here == t.bubble_column {
-            return speed
+            return (speed, (fx, fy, fz), here_state)
         }
         if f64(speed) == 1.0 {
             let ((bx, by, bz), st, have) = on_pos_state_of(f, t, blocks, self.support, self.x, self.y, self.z, self.below)
@@ -2410,9 +2437,9 @@ impl Body {
             } else {
                 blocks.collision_state(bx, by, bz) ?? 0
             }
-            return m.speed_factor(f.block(under))
+            return (m.speed_factor(f.block(under)), (fx, fy, fz), here_state)
         }
-        return speed
+        return (speed, (fx, fy, fz), here_state)
     }
 
     /// What `saveAsPassenger` saves of it before its type's own, put in the order vanilla puts it
