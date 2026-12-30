@@ -373,6 +373,7 @@ Mit `entity_dismount` kann das Plugin festlegen, wo ein Reiter beim Absteigen la
 | `live_player` | Liefert Position, Reichweite, Spielmodus, ausgewählten Slot, Nahrungspunkte, Erfahrungsstufen und Flags als `LivePlayer`. |
 | `live_player_stack`, `live_player_stacks`, `live_player_stack_set`, `live_player_give` | Greifen auf das Spielerinventar mit den Slots 0 bis 40 zu. |
 | `live_player_cooldown`, `live_player_using` | Betreffen die Abklingzeit eines Gegenstands und das Gedrückthalten der Benutzen-Taste. |
+| `live_player_stack_cooldown` | Die Gruppe des Stapels aus `use_cooldown` oder die ID des Gegenstands, falls die Gruppe fehlt. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Erfüllen ein Fortschrittskriterium, erhöhen eine Statistik oder lesen sie aus. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Prüfen, ob Spawnschutz, Weltgrenze und Schutzregeln anderer Plugins einem Spieler auch offline erlauben, einen Block zu ändern, und ob sein Spielmodus das zulässt. |
 | `live_guarded` | Prüft, ob die Schutzregeln anderer Plugins dem Plugin selbst Änderungen an einer Position erlauben. |

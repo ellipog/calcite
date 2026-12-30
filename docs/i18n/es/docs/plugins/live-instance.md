@@ -373,6 +373,7 @@ Los handles siguen siendo válidos mientras la entidad está en su mundo. Una qu
 | `live_player` | Posición, alcance, modo de juego, ranura elegida, comida, niveles e indicadores, como `LivePlayer`. |
 | `live_player_stack`, `live_player_stacks`, `live_player_stack_set`, `live_player_give` | Su inventario, ranuras de 0 a 40. |
 | `live_player_cooldown`, `live_player_using` | El enfriamiento de un objeto, y mantener pulsado el uso. |
+| `live_player_stack_cooldown` | El grupo de `use_cooldown` de la pila o, si no tiene grupo, el ID del objeto. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Dan un criterio de un avance, suman a una estadística, leen una. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Si la protección del punto de aparición, el borde del mundo y las protecciones de otros plugins les dejan cambiar un bloque, a ellos o a alguien que no está conectado, y si su modo de juego lo permite. |
 | `live_guarded` | Si las protecciones de otros plugins dejan que el propio plugin cambie lo que hay en una posición. |

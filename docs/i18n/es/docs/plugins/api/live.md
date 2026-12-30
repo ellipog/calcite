@@ -1136,7 +1136,7 @@ int32_t calcite_v1_live_player_cooldown(uint64_t ctx, uint64_t player, uint32_t 
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | El jugador. |
 | `item` | `u32` | El ID en ejecución del objeto. |
-| `ticks` | `i32` | Durante cuántos ticks a partir de ahora, o -1 para dejarlo como está. |
+| `ticks` | `i32` | Durante cuántos ticks a partir de ahora, o -1 para dejarlo como está. `bad_argument` si el final queda fuera del rango del reloj. |
 
 Devuelve la cantidad. Los ticks que quedaban antes de la llamada.
 
@@ -2815,3 +2815,23 @@ int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objec
 | `triggerable` | `bool` | Usa true para permitir un uso de `/trigger` o false para bloquear la puntuación. |
 
 Devuelve 1 si se cumple la condición y 0 si no.
+
+## live_player_stack_cooldown
+
+Lee o cambia el tiempo de espera del jugador para el grupo que usa la pila.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 505 | 1.129 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+| `stack` | `bytes` | Una pila no vacía de la instancia en vivo. `bad_argument` si está vacía o no es válida. |
+| `ticks` | `i32` | Ticks desde ahora, 0 para quitar la espera o -1 para consultarla. `bad_argument` si el final queda fuera del rango del reloj. |
+
+Devuelve la cantidad. Los ticks que quedaban antes de la llamada.

@@ -1136,7 +1136,7 @@ int32_t calcite_v1_live_player_cooldown(uint64_t ctx, uint64_t player, uint32_t 
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Spilleren. |
 | `item` | `u32` | Itemets kjøretids-ID. |
-| `ticks` | `i32` | Hvor mange tick fra nå, eller -1 for å la det være som det er. |
+| `ticks` | `i32` | Hvor mange tick fra nå, eller -1 for å la det være som det er. `bad_argument` hvis slutten er utenfor klokkens område. |
 
 Returnerer antallet. Tickene som gjensto før kallet.
 
@@ -2815,3 +2815,23 @@ int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objec
 | `triggerable` | `bool` | Bruk true for å tillate én bruk av `/trigger` eller false for å låse poengsummen. |
 
 Returnerer 1 for ja og 0 for nei.
+
+## live_player_stack_cooldown
+
+Leser eller endrer spillerens nedkjøling for gruppen som stabelen bruker.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 505 | 1.129 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `stack` | `bytes` | En stabel som ikke er tom, fra live-instansen. `bad_argument` hvis den er tom eller ugyldig. |
+| `ticks` | `i32` | Antall tick fra nå, 0 for å fjerne nedkjølingen eller -1 for å lese den. `bad_argument` hvis slutten er utenfor klokkens område. |
+
+Returnerer antallet. Tickene som gjensto før kallet.

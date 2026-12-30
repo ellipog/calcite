@@ -1136,7 +1136,7 @@ int32_t calcite_v1_live_player_cooldown(uint64_t ctx, uint64_t player, uint32_t 
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Der Spieler. |
 | `item` | `u32` | Die Laufzeit-ID des Gegenstands. |
-| `ticks` | `i32` | Anzahl der Ticks ab jetzt oder -1, um die Dauer unverändert zu lassen. |
+| `ticks` | `i32` | Anzahl der Ticks ab jetzt oder -1, um die Dauer unverändert zu lassen. `bad_argument`, wenn das Ende außerhalb des Bereichs der Uhr liegt. |
 
 Gibt die Anzahl zurück. Vor dem Aufruf verbleibende Ticks.
 
@@ -2815,3 +2815,23 @@ int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objec
 | `triggerable` | `bool` | Mit true ist `/trigger` einmal erlaubt, mit false wird der Punktestand gesperrt. |
 
 Gibt 1 für ja und 0 für nein zurück.
+
+## live_player_stack_cooldown
+
+Liest oder ändert die Abklingzeit des Spielers für die vom Stapel verwendete Gruppe.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 505 | 1.129 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler. |
+| `stack` | `bytes` | Ein nicht leerer Stapel aus der Live-Instanz. `bad_argument`, wenn er leer oder ungültig ist. |
+| `ticks` | `i32` | Ticks ab jetzt, 0 zum Aufheben oder -1 zum Lesen. `bad_argument`, wenn das Ende außerhalb des Bereichs der Uhr liegt. |
+
+Gibt die Anzahl zurück. Vor dem Aufruf verbleibende Ticks.

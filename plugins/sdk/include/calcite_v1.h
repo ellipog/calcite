@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 128u
-#define CALCITE_V1_ABI_VERSION 0x10080u
-#define CALCITE_V1_FN_COUNT 505u
+#define CALCITE_V1_ABI_MINOR 129u
+#define CALCITE_V1_ABI_VERSION 0x10081u
+#define CALCITE_V1_FN_COUNT 506u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2580,6 +2580,7 @@ typedef struct CalciteHostV1 {
     int32_t (*live_score_triggerable)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len);
     int32_t (*live_score_set_triggerable)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable);
     int32_t (*entity_damage_with)(void* host, uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
+    int32_t (*live_player_stack_cooldown)(void* host, uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5093,6 +5094,8 @@ CALCITE_V1_IMPORT("live_score_set_triggerable") int32_t calcite_v1_live_score_se
  * (ID 504)
  */
 CALCITE_V1_IMPORT("entity_damage_with") int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
+/* Reads or changes the player's cooldown for the group the stack uses. (ID 505) */
+CALCITE_V1_IMPORT("live_player_stack_cooldown") int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

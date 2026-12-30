@@ -373,6 +373,7 @@ Wywołanie `entity_dismount` pozwala wtyczce wybrać miejsce, w którym znajdzie
 | `live_player` | Zwraca położenie, zasięg, tryb gry, wybrany slot, poziom głodu, poziomy doświadczenia i flagi w postaci struktury `LivePlayer`. |
 | `live_player_stack`, `live_player_stacks`, `live_player_stack_set`, `live_player_give` | Dostęp do ekwipunku gracza, od slotu 0 do 40. |
 | `live_player_cooldown`, `live_player_using` | Czas do ponownego użycia przedmiotu i stan przytrzymania przycisku użycia. |
+| `live_player_stack_cooldown` | Grupa stosu z `use_cooldown` lub identyfikator przedmiotu, jeśli nie ma grupy. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Zaliczanie kryterium postępu, zwiększanie wartości statystyki i jej odczyt. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Sprawdzanie, czy ochrona miejsca odrodzenia, granica świata, zabezpieczenia innych wtyczek i tryb gry pozwalają graczowi zmienić blok. Można też sprawdzić gracza, który jest poza grą. |
 | `live_guarded` | Sprawdza, czy zabezpieczenia innych wtyczek pozwalają samej wtyczce wprowadzać zmiany w danym miejscu. |

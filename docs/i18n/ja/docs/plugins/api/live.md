@@ -1136,7 +1136,7 @@ int32_t calcite_v1_live_player_cooldown(uint64_t ctx, uint64_t player, uint32_t 
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
 | `item` | `u32` | アイテムの実行時 ID。 |
-| `ticks` | `i32` | 今から何ティックか。そのままにするには -1。 |
+| `ticks` | `i32` | 今から何ティックか。そのままにするには -1。終了時点が時計の範囲を超える場合は `bad_argument`。 |
 
 件数を返します。 呼び出し前に残っていたティック数。
 
@@ -2815,3 +2815,23 @@ int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objec
 | `triggerable` | `bool` | true で `/trigger` を 1 回許可し、false でスコアをロックします。 |
 
 該当する場合は 1、そうでなければ 0 を返します。
+
+## live_player_stack_cooldown
+
+スタックが使うグループのクールダウンをプレイヤーごとに読み取るか変更します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 505 | 1.129 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `stack` | `bytes` | 空でないライブスタック。空または無効な場合は `bad_argument`。 |
+| `ticks` | `i32` | 今からのティック数。0 で解除し、-1 で読み取ります。終了時点が時計の範囲を超える場合は `bad_argument`。 |
+
+件数を返します。 呼び出し前に残っていたティック数。

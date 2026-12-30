@@ -1136,7 +1136,7 @@ int32_t calcite_v1_live_player_cooldown(uint64_t ctx, uint64_t player, uint32_t 
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Gracz. |
 | `item` | `u32` | ID przedmiotu nadane w czasie działania serwera. |
-| `ticks` | `i32` | Liczba ticków od teraz lub -1, aby pozostawić czas bez zmian. |
+| `ticks` | `i32` | Liczba ticków od teraz lub -1, aby pozostawić czas bez zmian. `bad_argument`, jeśli koniec wykracza poza zakres zegara. |
 
 Zwraca liczbę elementów. Liczba ticków, które pozostały przed wywołaniem funkcji.
 
@@ -2815,3 +2815,23 @@ int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objec
 | `triggerable` | `bool` | Ustaw true, aby pozwolić na jednorazowe użycie `/trigger`, lub false, aby zablokować wynik. |
 
 Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_player_stack_cooldown
+
+Odczytuje lub zmienia czas odnowienia gracza dla grupy używanej przez stos.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 505 | 1.129 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `stack` | `bytes` | Niepusty stos z aktywnej instancji. `bad_argument`, jeśli jest pusty lub nieprawidłowy. |
+| `ticks` | `i32` | Liczba ticków od teraz, 0 usuwa czas odnowienia, a -1 go odczytuje. `bad_argument`, jeśli koniec wykracza poza zakres zegara. |
+
+Zwraca liczbę elementów. Liczba ticków, które pozostały przed wywołaniem funkcji.

@@ -373,6 +373,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 | `live_player` | 以 `LivePlayer` 给出位置、触及距离、游戏模式、选中的槽位、饱食度、等级和标志。 |
 | `live_player_stack`、`live_player_stacks`、`live_player_stack_set`、`live_player_give` | 其物品栏，槽位 0 到 40。 |
 | `live_player_cooldown`、`live_player_using` | 物品的冷却，以及按住使用。 |
+| `live_player_stack_cooldown` | 使用物品堆的 `use_cooldown` 组。没有组时使用物品 ID。 |
 | `live_player_grant`、`live_player_stat_add`、`live_player_stat_value` | 授予进度的一个条件、增加统计数据、读取统计数据。 |
 | `live_may_build`、`live_may_build_as`、`live_may_use` | 出生点保护、世界边界和其他插件的防护是否允许该玩家（或不在线的某人）更改方块，以及其游戏模式是否允许。 |
 | `live_guarded` | 其他插件的防护是否允许插件自己更改某位置的内容。 |

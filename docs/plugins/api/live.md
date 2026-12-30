@@ -1136,7 +1136,7 @@ int32_t calcite_v1_live_player_cooldown(uint64_t ctx, uint64_t player, uint32_t 
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | The player. |
 | `item` | `u32` | The item's runtime ID. |
-| `ticks` | `i32` | For how many ticks from now, or -1 to leave it as it is. |
+| `ticks` | `i32` | For how many ticks from now, or -1 to leave it as it is. `bad_argument` if the end is past the clock's range. |
 
 Returns the count. The ticks left before the call.
 
@@ -2815,3 +2815,23 @@ int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objec
 | `triggerable` | `bool` | True to allow one use of `/trigger`, false to lock the score. |
 
 Returns 1 for yes and 0 for no.
+
+## live_player_stack_cooldown
+
+Reads or changes the player's cooldown for the group the stack uses.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 505 | 1.129 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `stack` | `bytes` | A nonempty live stack. `bad_argument` if it's empty or invalid. |
+| `ticks` | `i32` | Ticks from now, 0 to clear or -1 to read. `bad_argument` if the end is past the clock's range. |
+
+Returns the count. The ticks left before the call.

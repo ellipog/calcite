@@ -373,6 +373,7 @@ Os handles continuam válidos enquanto a entidade está no mundo dela. Uma que v
 | `live_player` | Posição, alcance, modo de jogo, slot selecionado, comida, níveis e flags, como um `LivePlayer`. |
 | `live_player_stack`, `live_player_stacks`, `live_player_stack_set`, `live_player_give` | O inventário dele, slots de 0 a 40. |
 | `live_player_cooldown`, `live_player_using` | A espera de um item, e manter o uso pressionado. |
+| `live_player_stack_cooldown` | O grupo de `use_cooldown` da pilha ou, na falta de grupo, o ID do item. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Dão um critério de um progresso, somam a uma estatística, leem uma. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Se a proteção do ponto de nascimento, a borda do mundo e as proteções de outros plugins deixam que ele, ou alguém que não está online, mude um bloco, e se o modo de jogo dele deixa. |
 | `live_guarded` | Se as proteções de outros plugins deixam que o próprio plugin mude o que há em uma posição. |

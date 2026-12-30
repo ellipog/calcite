@@ -1136,7 +1136,7 @@ int32_t calcite_v1_live_player_cooldown(uint64_t ctx, uint64_t player, uint32_t 
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 玩家。 |
 | `item` | `u32` | 物品的运行时 ID。 |
-| `ticks` | `i32` | 从现在起多少刻，-1 为保持不变。 |
+| `ticks` | `i32` | 从现在起多少刻，-1 为保持不变。如果结束时间超出时钟范围，返回 `bad_argument`。 |
 
 返回数量。 调用前剩余的刻数。
 
@@ -2815,3 +2815,23 @@ int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objec
 | `triggerable` | `bool` | 设为 true 允许使用一次 `/trigger`，设为 false 锁定该分数。 |
 
 是则返回 1，否则返回 0。
+
+## live_player_stack_cooldown
+
+读取或更改玩家对该物品堆所用组的冷却时间。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 505 | 1.129 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `stack` | `bytes` | 非空的实时物品堆。为空或无效时返回 `bad_argument`。 |
+| `ticks` | `i32` | 从现在起的刻数，0 表示清除，-1 表示只读。如果结束时间超出时钟范围，返回 `bad_argument`。 |
+
+返回数量。 调用前剩余的刻数。

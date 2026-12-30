@@ -4080,4 +4080,12 @@ int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amoun
     return t->entity_damage_with(t->host, ctx, entity, amount, source_ptr, source_len, context_ptr, context_len);
 }
 
+int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 505u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_player_stack_cooldown) + sizeof(t->live_player_stack_cooldown) || t->live_player_stack_cooldown == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_player_stack_cooldown(t->host, ctx, player, stack_ptr, stack_len, ticks);
+}
+
 #endif
