@@ -67,6 +67,52 @@ De flesta anrop fungerar bara på en spelare i den anropande regionen, och missl
 
 Ett handtag för en spelare som är offline men har setts tidigare fungerar bara med `player_name`, `player_uuid` och `player_online`.
 
+## Kontoprofiler {#account-profiles}
+
+Från API 1.160 kan du bara köa uppslag med `player_profile_by_name` eller `player_profile_by_uuid` från `GlobalCtx` eller från `ServerCtx` med `whole_world`. Begär först `events` och `net_http` och prenumerera på `"player_profile_result"`. Namn får innehålla 1 till 16 ASCII-bokstäver, siffror eller understreck.
+
+Uppslag kan inte köas av leverantörer, tjänstehanterare, kod för kommandoförslag eller liveinstanser, vid `server_stopping` eller när pluginen laddas ur. Om ett kommando svarar med ett fel kastar servern de uppslag som kommandot köade.
+
+Varje godkänd begäran ger ett positivt `i64`-värde som motsvarar `request` i händelsen. Servern tar upp till 4 förfrågningar ur kön per tick och skickar högst 1 till kontotjänsterna. Varje begäran räknas mot gränserna på 8 per plugin och 64 för hela servern tills resultatet har levererats. En full kö ger `budget_exceeded`.
+
+Leveransen upphör när pluginen läses in på nytt eller inaktiveras. Pågående tjänsteanrop tar upp plats tills servern har hämtat svaren.
+
+Uppslagen och `/fetchprofile` använder samma profilcache med begränsat utrymme. Ett namnuppslag kan läsa en giltig koppling till ett UUID. Det skapar inga offlineidentiteter och ändrar varken sparade användare eller deras ordning efter senaste användning. Använd `cache_only: true` för att undvika nätverksanrop.
+
+Läs händelsen med `ProfileResult.read(e)`. Vid `ok` innehåller `profile` UUID, namn och egenskaper med eventuella signaturer. Egenskaperna följer ordningen i händelsen, som kan skilja sig från ordningen i tjänstens svar. `cached` gäller även för sparade negativa svar. `not_found` betyder att inget konto stämmer, eller med `cache_only` att cachen saknar det. `io_error` betyder att kontotjänsterna misslyckades, vilket inte säger något om kontot. När de avvisar en förfrågan för att det var för många skickar servern inga uppslag till dem på 60 sekunder, och efter tre fel i rad inga på 30 sekunder. Ett uppslag som behöver dem får `io_error` direkt under den tiden. I händelsen betyder `budget_exceeded` att profilen var för stor för att skickas.
+
+Exemplet behöver även `commands`. Den som kör kommandot får förfrågans nummer. Servern loggar antalet egenskaper eller resultatets status.
+
+```calx
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Text}
+import calcite.profiles.{ProfileResult}
+
+@plugin(id: "profilecheck", api: "1.160")
+pub struct ProfileCheck {
+    lookup: Lookup
+    ready: Ready
+}
+
+@command("cachedprofile")
+pub fn lookup(ctx: GlobalCtx, name: String) -> Text ! Text {
+    let request = try ctx.player_profile_by_name(name, cache_only: true)
+    return Text.plain("Queued request {request}")
+}
+
+@on("player_profile_result")
+pub fn ready(ctx: GlobalCtx, e: Event) ! AbiError {
+    let result = try ProfileResult.read(e)
+    if let profile = result.profile {
+        let count = profile.properties.len()
+        try ctx.log(LOG_LEVEL_INFO, "Request {result.request} returned {count} properties")
+    } else {
+        try ctx.log(LOG_LEVEL_INFO, "Request {result.request} returned status {result.status}")
+    }
+}
+```
+
 ## Läsa en spelare {#reading-a-player}
 
 | Anrop | Returnerar | Misslyckas med |
@@ -271,6 +317,26 @@ Dessa kräver ett manifest för API 1.1 och fungerar på en spelare i den anropa
 | `player_food(player)` | En `FoodStatus`: `food` (0 till 20) och `saturation` (0 upp till `food`), med ändringar som gjorts tidigare i det här anropet. | `out_of_region`, `stale_handle`. |
 | `player_set_food(player, food, saturation)` | Sätter båda och meddelar klienten. Utmattningen ändras inte. Kräver `world_write`. | `bad_argument` utanför de intervallen. |
 | `player_open_book(player, book)` | Öppnar en skriven bok på spelarens skärm utan att ge den till hen. `book` är en NBT-föremålsstack. Klienten säger inte till när en sida vänds eller boken stängs, så använd en [dialog](virtual-objects.md) för att bekräfta något. Kräver `virtual`. | `bad_argument` om stacken inte är en `minecraft:written_book` med `written_book_content`, eller är över 1 MiB. |
+
+Med `WritableBook` och `WrittenBook` från `calcite.books` redigerar du en fristående kopia. Här skapar `.signed` en signerad kopia. Utkastet har fortfarande en sida och spelaren ser två. För att öppna boken krävs `virtual`. Klienten meddelar inte när spelaren bläddrar.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.books.{BookPage, BookText, WritableBook}
+import calcite.kit.{Text}
+
+pub fn show_guide(ctx: RegionCtx, player: Player) ! AbiError {
+    var draft = WritableBook {}
+    try draft.add_page(BookText.plain("Welcome"))
+    var guide = try draft.signed(BookText.plain("Guide"), "Ridge")
+    try guide.add_page(try BookPage.from_text(ctx, Text.parse("<gold>Follow the trail"), none))
+    try ctx.player_open_book(player, try guide.build(ctx))
+}
+```
+
+Båda typerna använder `.read(ctx, item)` för att kopiera bokdata från en `ItemEdit`. `.write(ctx, mut item)` kontrollerar boken innan den ändrar innehållet i redigeraren. `.build(ctx)` skapar en ny bokstapel. Om du vill signera spelarens egen bok och fjäderpenna anropar du `.sign(ctx, mut item)` på `WrittenBook`. Föremålet blir en skriven bok och behåller namnet, beskrivningen och andra data. `.write` på en bok och fjäderpenna ger `bad_argument`. Sidnumren för `.set_page` börjar på 1.
+
+`BookText` innehåller den ursprungliga strängen `raw` och den valfria filtrerade strängen `filtered`. `BookPage` använder NBT-textkomponenter i båda fälten. En osignerad bok kan ha högst 100 sidor med upp till 1024 UTF-16-kodenheter per sida. Titeln på en signerad bok får ha högst 32 kodenheter och `generation` går från 0 till 3. Servern kontrollerar formaterade sidor i signerade böcker.
 
 `player_post_effects` läser den ordnade listan över shaders som klienten använder på världen. `player_set_post_effects` tar en lista med ID:n och `player_change_post_effect` tar ett ID och en flagga. Båda anger om listan ändrades. En tom lista tar bort alla effekter. Ändringar når normalt klienten i slutet av tickningen. `player_resend_post_effects` begär ett nytt paket när anropet lyckas. Ändring eller omsändning kräver `world_write`.
 

@@ -1,0 +1,129 @@
+/// Effect types and the effects of base potions. Both lookups work before an item or entity exists.
+module status_effects
+
+import abi
+import calcite.{AbiError, REGISTRY_MOB_EFFECT, RegistryEntry, STATUS_BAD_LAYOUT}
+import items.{ItemEffect}
+import kit.{Ctx, checked, one_tag}
+import std.nbt.{Tag}
+
+pub enum Category {
+    Beneficial
+    Harmful
+    Neutral
+}
+
+pub struct EffectModifier {
+    pub attribute: String
+    pub id: String
+    pub operation: String
+    /// The amount at the requested amplifier, before other modifiers or attribute limits.
+    pub amount: f64
+}
+
+pub struct EffectParticle {
+    pub id: String
+    pub tinted: bool
+}
+
+pub struct EffectType {
+    pub id: String
+    pub category: Category
+    pub color: i32
+    pub instant: bool
+    pub particle: EffectParticle? = none
+    pub sound: String? = none
+    pub modifiers: List<EffectModifier> = []
+}
+
+fn malformed() -> AbiError {
+    return AbiError { code: STATUS_BAD_LAYOUT }
+}
+
+impl EffectType {
+    /// Amplifier zero is the first level. A custom type has only its declared settings.
+    pub fn read<C: Ctx>(ctx: C, entry: RegistryEntry, amplifier: i32 = 0) -> EffectType ! AbiError {
+        var bytes = List<u8>()
+        _ = try checked(abi.effect_info(ctx.token_of(), entry.raw, amplifier, mut bytes))
+        let Tag.Compound(data) = try one_tag(bytes) else fail malformed()
+        let Tag.String(id) = data.find("id") else fail malformed()
+        let Tag.String(kind) = data.find("category") else fail malformed()
+        let Tag.Int(color) = data.find("color") else fail malformed()
+        let Tag.Byte(instant) = data.find("instant") else fail malformed()
+        let category = match kind {
+            "beneficial" => Category.Beneficial,
+            "harmful" => Category.Harmful,
+            "neutral" => Category.Neutral,
+            _ => fail malformed(),
+        }
+        var result = EffectType { id: id.copy(), category: category, color: color, instant: instant != 0 }
+        if let tag = data.find("particle") {
+            let Tag.String(name) = tag else fail malformed()
+            let Tag.Byte(tinted) = data.find("tinted") else fail malformed()
+            result.particle = some(EffectParticle { id: name.copy(), tinted: tinted != 0 })
+        }
+        if let tag = data.find("sound") {
+            let Tag.String(sound) = tag else fail malformed()
+            result.sound = some(sound.copy())
+        }
+        let Tag.List(modifiers) = data.find("modifiers") else fail malformed()
+        for tag in modifiers {
+            let Tag.Compound(m) = tag else fail malformed()
+            let Tag.String(attribute) = m.find("attribute") else fail malformed()
+            let Tag.String(key) = m.find("id") else fail malformed()
+            let Tag.String(op) = m.find("operation") else fail malformed()
+            let Tag.Double(amount) = m.find("amount") else fail malformed()
+            result.modifiers.push(EffectModifier { attribute: attribute.copy(), id: key.copy(), operation: op.copy(), amount: amount })
+        }
+        return result
+    }
+}
+
+/// Resolve an item effect at its own strength.
+pub fn effect<C: Ctx>(ctx: C, dose: ItemEffect) -> EffectType ! AbiError {
+    var raw = 0u64
+    _ = try checked(abi.id_resolve(ctx.token_of(), REGISTRY_MOB_EFFECT, dose.id, mut raw))
+    return try EffectType.read(ctx, RegistryEntry { raw: raw }, dose.amplifier)
+}
+
+fn flag(fields: LinkedMap<String, Tag>, key: String, fallback: bool) -> bool ! AbiError {
+    let value = fields.find(key) else return fallback
+    let Tag.Byte(b) = value else fail malformed()
+    return b != 0
+}
+
+fn doses(data: Tag) -> List<ItemEffect> ! AbiError {
+    let Tag.List(values) = data else fail malformed()
+    var out = List<ItemEffect>()
+    for value in values {
+        let Tag.Compound(m) = value else fail malformed()
+        let Tag.String(id) = m.find("id") else fail malformed()
+        var ticks = 0
+        if let d = m.find("duration") {
+            let Tag.Int(n) = d else fail malformed()
+            ticks = n
+        }
+        var amplifier = 0
+        if let amp = m.find("amplifier") {
+            let Tag.Byte(n) = amp else fail malformed()
+            amplifier = i32(n) & 255
+        }
+        let particles = try flag(m, "show_particles", true)
+        out.push(ItemEffect {
+            id: id.copy(), ticks, amplifier, particles,
+            icon: try flag(m, "show_icon", particles),
+            ambient: try flag(m, "ambient", false),
+        })
+    }
+    return out
+}
+
+/// Base effects in order, before any custom additions or splash and hit rules.
+/// The scale must be finite and nonnegative. Zero leaves each positive duration at one tick.
+pub fn potion_effects<C: Ctx>(ctx: C, potion: RegistryEntry, scale: f32 = 1.0f32) -> List<ItemEffect> ! AbiError {
+    var bytes = List<u8>()
+    _ = try checked(abi.potion_effects(ctx.token_of(), potion.raw, scale, mut bytes))
+    let Tag.Compound(reply) = try one_tag(bytes) else fail malformed()
+    let rows = reply.find("effects") else fail malformed()
+    return try doses(rows)
+}

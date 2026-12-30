@@ -393,3 +393,81 @@ int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t of
 | `hero` | `i32` | Forsterker for Landsbyens helt fra 0 til 255 eller -1 uten effekt. Bruk -1 for lagret pris. |
 
 Resultat: `i32`. Antall gjenstander i den første kostnaden fra 1 til stabelgrensen.
+
+## enchantment_conflicts
+
+Om fortryllelsene er like eller den ene utelukker den andre. Returnerer `wrong_phase` under innlasting.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 517 | 1.142 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_enchantment_conflicts(uint64_t ctx, uint64_t first, uint64_t second);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `first` | [`handle:registry_entry`](README.md#handles) | Den første fortryllelsen. |
+| `second` | [`handle:registry_entry`](README.md#handles) | Den andre fortryllelsen. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## enchantment_supports
+
+Om fortryllelsen kan brukes på denne gjenstandstypen etter gjeldende regler. Returnerer `wrong_phase` under innlasting.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 518 | 1.142 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_enchantment_supports(uint64_t ctx, uint64_t enchantment, uint64_t item, uint32_t primary);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `enchantment` | [`handle:registry_entry`](README.md#handles) | Fortryllelsen. |
+| `item` | [`handle:registry_entry`](README.md#handles) | Gjenstandstypen. |
+| `primary` | `bool` | Krev også at gjenstanden er blant de primære ved nivåbasert utvalg. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## item_enchantment_preview
+
+Velger fortryllelser uten å bruke dem på gjenstanden eller bruke spillerens frø. Ser bort fra eksisterende nivåer. Returnerer `wrong_phase` under innlasting og `not_found` hvis taggen mangler.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 519 | 1.142 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `stack` | `bytes` | En ikke-tom stabel som NBT, med eventuelle endringer i `enchantable`. |
+| `cost` | `i32` | Kostnaden i nivåer før tilfeldig justering, fra 1 til 238609311. |
+| `seed` | `i64` | Frøet til en ny tilfeldig tallgenerator av den gamle typen. |
+| `tag` | `str` | En fortryllelsestagg uten `#` eller en tom streng for alle fortryllelser. |
+
+Resultat: `bytes`. En NBT-liste i den rekkefølgen fortryllelsene ble valgt. Hver sammensetning har en streng `id` og et felt `level` av typen Int. Listen er tom hvis ingen oppfyller kravene.
+
+## item_defaults
+
+De registrerte standardverdiene for gjenstandstypen før stabelen overstyrer eller fjerner verdier. Returnerer `wrong_phase` i `on_load`, også når pluginen lastes inn på nytt.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 520 | 1.142 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | Gjenstandstypen. |
+
+Resultat: `bytes`. En binær NBT-sammensetning med fullstendige komponent-ID-er som nøkler.

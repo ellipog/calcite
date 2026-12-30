@@ -512,3 +512,59 @@ int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amoun
 | `context` | `bytes` | 最大 4096 バイトのネットワーク NBT 複合タグ。デコードの割り当て上限は 16384 バイトです。空のバイト列は空の複合タグとして扱われます。 |
 
 成功時は 0 を返します。
+
+## entity_weapon
+
+現在の攻撃に使うアイテムスタックを読み取ります。対象外のエンティティは `bad_argument`、参照範囲が制限されている場合は `unsupported` または `wrong_phase`、応答が 1 MiB を超える場合は `budget_exceeded` を返します。別のスレッドがそのエンティティを処理中の場合は `conflict` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 529 | 1.148 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | このリージョンのエンティティ。`whole_world` があれば読み込み済みのすべてのエンティティが対象です。 |
+
+結果: `bytes`. 文字列 `source`（`main_hand`、`off_hand`、`spin`、`arrow`、`spectral_arrow`、`trident`、`snowball`、`ice_ball` のいずれか）と、任意のスタック `item` を持つ無名の NBT 複合タグです。`AttackWeapon.read` がスタックを検証します。
+
+## entities_in_box_filtered
+
+`entities_in_box` と同じ位置を同じ順序で読み取り、登録済みフィルターに一致するエンティティだけを残します。判定にはスナップショット自体を使います。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 539 | 1.154 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint64_t filter, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 対象のワールド。 |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | 両端のブロックを含む範囲。 |
+| `filter` | [`handle:filter`](README.md#handles) | このプラグインが登録したフィルター。 |
+
+結果: [`layouts:EntitySnapshot`](types.md#entitysnapshot). 一致したスナップショットを問い合わせ順で返します。
+
+## entity_active_item
+
+前回の更新時に使用中だったアイテムを読み取ります。コールバックからローカルの対象エンティティにアクセスできる必要があります。保留中のスロット変更は反映されません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 559 | 1.161 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | プレイヤー、生きている Mob、または防具立て。 |
+
+結果: `bytes`. 最大 1 MiB の無名の NBT 複合タグです。使用中でない場合や使えるスタックがない場合は空です。それ以外は `hand`（Int、0 はメインハンド、1 はオフハンド）、`item`（Compound）、`duration` と `remaining`（Int）を含みます。プレイヤーのみ `block_delay`（Int）が入ることがあります。時間は符号付きのティック数で、`remaining` は負になることもあります。

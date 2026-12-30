@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `spec` | `bytes` | Un compuesto NBT: `path`, las palabras literales, la primera de las cuales puede empezar con una `/` propia; `args`, los argumentos con sus analizadores de Brigadier; `optional_from`, el índice del primero opcional; `permission`, el nodo; y `scope`, `region` para jugadores, `global` también para la consola, o `live` para ambos, ejecutado por la instancia live del plugin. Además, `replace` (un bool, para tomar un nombre que tiene vanilla, lo que requiere `whole_world`). |
+| `spec` | `bytes` | Un compuesto NBT: `path`, las palabras literales, la primera de las cuales puede empezar con una `/` propia; `args`, los argumentos con sus analizadores de Brigadier; `optional_from`, el índice del primero opcional; `permission`, el nodo; y `scope`, `region` para jugadores, `global` también para la consola, o `live` para ambos, ejecutado por la instancia live del plugin. Además, `replace` (un bool, para tomar un nombre que tiene vanilla, lo que requiere `whole_world`). También se puede incluir `help`, texto sin formato opcional para `/help`, de hasta ocho líneas y 2048 bytes en UTF-8. El único carácter de control de los grupos C0 y C1 permitido es LF. Se prohíben los tabuladores, DEL y el signo de sección (`U+00A7`) que introduce los códigos de color. `@command` comprueba el texto de ayuda durante la compilación. El servidor lo comprueba al registrar el comando. |
 
 Resultado: [`handle:command`](README.md#handles). El comando.
 

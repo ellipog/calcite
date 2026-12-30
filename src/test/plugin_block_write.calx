@@ -9,7 +9,7 @@
 module test.plugin_block_write
 
 import nbt.tag.{Tag}
-import plugin.abi_v1.{AbiHandle, BlockBox, BlockPos as AbiBlockPos, CAP_WORLD_WRITE, ChunkSection, FEATURES_ALL, HANDLE_WORLD, Location, SCOPE_REGION, SCOPE_SERVER, Uuid}
+import plugin.abi_v1.{AbiHandle, BlockBox, BlockConditions, BlockPos as AbiBlockPos, CAP_WORLD_WRITE, ChunkSection, FEATURES_ALL, HANDLE_WORLD, Location, SCOPE_REGION, SCOPE_SERVER, Uuid}
 import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_NOT_FOUND, STATUS_OK, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE}
 import plugin.bundle.{native_ext}
 import plugin.host.{Bindings, HostBox, LentWorlds, MobCall, MobView, PermissionSubject, collect_effects}
@@ -53,16 +53,18 @@ const BUILDER: str = #"
 import calcite.{AbiError, BlockBox, BlockPos, Chunk, ChunkSection, DATA_OWNER_GLOBAL, HEIGHTMAP_WORLD_SURFACE, HEIGHTMAP_WORLD_SURFACE_WG, LIFETIME_SESSION, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_OUT_OF_REGION, TASK_OWNER_CHUNK, World}
 import calcite.{BLOCK_MIRROR_FRONT_BACK, BLOCK_MIRROR_LEFT_RIGHT, BLOCK_MIRROR_NONE, BLOCK_MIRROR_UPSIDE_DOWN, BLOCK_MIRROR_UPSIDE_DOWN_FRONT_BACK, BLOCK_MIRROR_UPSIDE_DOWN_LEFT_RIGHT, BLOCK_ROTATION_CLOCKWISE_90, BLOCK_ROTATION_COUNTERCLOCKWISE_90, BLOCK_ROTATION_NONE}
 import calcite.attrs.{command, on, plugin, task}
-import calcite.{STATUS_BAD_LAYOUT}
+import calcite.{GlobalCtx, LOG_LEVEL_INFO, STATUS_BAD_LAYOUT, STATUS_NOT_FOUND}
 import calcite.campfires.{Campfire}
+import calcite.machines.{FurnaceKind, Machine}
 import calcite.chunk_view.{ChunkView}
+import calcite.terrain.{TerrainChunk, TerrainResult, TerrainStatus, request, request_area}
 import calcite.kit.{to_bytes}
 import calcite.kit.{Event, Phrase, Source, TaskOn, Text, schedule}
 import calcite.artwork.{BannerLayer, BannerPattern, BannerPatternRef, placed_banner_layers, set_placed_banner_layers}
 import std.bytes.{put_u32_le, u32_le}
 import std.nbt.{Tag, decode_any, decode_named, encode_any, parse_snbt}
 
-@plugin(id: "builder", name: "Builder", version: "1.0.0", api: "1.19")
+@plugin(id: "builder", name: "Builder", version: "1.0.0", api: "1.154")
 pub struct Builder {
     put: Put
     look: Look
@@ -71,7 +73,11 @@ pub struct Builder {
     put_look: PutLook
     top: Top
     terrain: Terrain
+    batch: Batch
+    join_batch: JoinBatch
+    batch_done: BatchDone
     cooking: Cooking
+    inspect_machines: InspectMachines
     scan: Scan
     clipboard: Clipboard
     tiles: Tiles
@@ -398,6 +404,160 @@ fn remote(ctx: RegionCtx, mode: i32, x: i32, y: i32, z: i32) -> String ! AbiErro
 @command("bterrain")
 pub fn terrain(ctx: RegionCtx, mode: i32, x: i32, y: i32, z: i32) -> Text {
     return Text.plain(match remote(ctx, mode, x, y, z) { ok(s) => s, err(e) => "status {e.code}." })
+}
+
+// One shared cold ticket and room for only one more distinct chunk.
+@command("bbatch")
+pub fn batch(ctx: RegionCtx, src: Source) -> Text ! Text {
+    let player = src.player() else fail Text.plain("players only")
+    let world = try overworld(ctx)
+    let cold = TerrainChunk { x: 768, z: -2 }
+    let home = TerrainChunk { x: 0, z: 0 }
+    try ctx.terrain_request(world, cold.x * 16, cold.z * 16)
+    let err(full) = request_area(ctx, world, 1, 0, 2, 0) else fail Text.plain("over the ticket limit")
+    assert(full.code == STATUS_BUDGET_EXCEEDED)
+    let n = try request(ctx, world, [cold, home, home])
+    try ctx.log(LOG_LEVEL_INFO, "terrain {n}")
+    _ = try schedule(ctx, TaskOn.Player(player), 40, 0, JoinBatch.callback(), [])
+    return Text.plain("batch queued.")
+}
+
+@task
+pub fn join_batch(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    _ = captures
+    let world = try overworld(ctx)
+    // The limit is now zero. Only chunks that still have a ticket take a request.
+    let err(full) = request_area(ctx, world, 2, 0, 2, 0) else panic("new ticket after lowering the limit")
+    assert(full.code == STATUS_BUDGET_EXCEEDED)
+    let n = try request_area(ctx, world, 768, -2, 768, -2)
+    try ctx.log(LOG_LEVEL_INFO, "terrain {n}")
+}
+
+@on("terrain_result")
+pub fn batch_done(ctx: GlobalCtx, e: Event) ! AbiError {
+    let result = try TerrainResult.read(e)
+    assert(result.world.raw == (try ctx.world_by_name(String("minecraft:overworld"))).raw)
+    let cold = result.chunks[0].copy()
+    assert(cold.x == 768 and cold.z == -2 and cold.status == TerrainStatus.Expired)
+    if result.chunks.len() == 3 {
+        let home = result.chunks[1].copy()
+        let again = result.chunks[2].copy()
+        assert(home.x == 0 and home.z == 0 and home.status == TerrainStatus.Ready)
+        assert(again.x == 0 and again.z == 0 and again.status == TerrainStatus.Ready)
+        assert(home.tick == again.tick and cold.tick == home.tick + 100)
+    }
+    try ctx.log(LOG_LEVEL_INFO, "terrain {result.request} {result.chunks.len()}")
+    try ctx.log(LOG_LEVEL_INFO, "expiry {cold.tick}")
+}
+
+fn sample_machine(text: String) -> Machine ! AbiError {
+    return try Machine.decode(to_bytes(parse_snbt(text)!))
+}
+
+fn check_machine_data() ! AbiError {
+    let Machine.Furnace(cold) = try sample_machine("\{id:'minecraft:furnace'\}") else panic("wrong furnace")
+    assert(cold.progress.burn_left == 0 and cold.progress.cook_total == 0 and cold.fuel_speed == 1.0f32)
+    assert(cold.recipes_used.is_empty())
+    let Machine.Furnace(hot) = try sample_machine("\{id:'minecraft:blast_furnace',lit_time_remaining:90s,lit_total_time:1600,cooking_time_spent:4.75d,cooking_total_time:100L,speed_multiplier:2.5f,RecipesUsed:\{cod:3s,'old:lost/recipe':0\}\}") else panic("wrong furnace")
+    assert(hot.kind == FurnaceKind.BlastFurnace and hot.fuel_speed == 2.5f32)
+    assert(hot.progress.burn_left == 90 and hot.progress.burn_total == 1600)
+    assert(hot.progress.cook_elapsed == 4 and hot.progress.cook_total == 100)
+    assert(hot.recipes_used["minecraft:cod"] == 3 and hot.recipes_used["old:lost/recipe"] == 0)
+    assert(not hot.recipes_used.contains("minecraft:missing"))
+    let Machine.Furnace(smoker) = try sample_machine("\{id:'minecraft:smoker',cooking_time_spent:-1.5d,RecipesUsed:\{cod:-1.5d\}\}") else panic("wrong smoker")
+    assert(smoker.kind == FurnaceKind.Smoker and smoker.progress.cook_elapsed == -2 and smoker.recipes_used["minecraft:cod"] == -1)
+    let Machine.Hopper(new_hopper) = try sample_machine("\{id:'minecraft:hopper'\}") else panic("wrong hopper")
+    assert(new_hopper.cooldown == -1)
+    let Machine.Hopper(hopper_delay) = try sample_machine("\{id:'minecraft:hopper',TransferCooldown:4294967303L\}") else panic("wrong hopper")
+    assert(hopper_delay.cooldown == 7)
+    let Machine.Crafter(table) = try sample_machine("\{id:'minecraft:crafter',disabled_slots:[I;0,5,8],crafting_ticks_remaining:4,triggered:1b\}") else panic("wrong crafter")
+    assert(table.ticks_left == 4 and table.triggered and table.disabled[0] and table.disabled[5] and table.disabled[8] and not table.disabled[4])
+    let Machine.Crafter(loaded) = try sample_machine("\{id:'minecraft:crafter',disabled_slots:[I;-1,0,4,5,5,8,9],triggered:2,Items:[\{id:'stone'\},\{Slot:4b,id:'stick'\}]\}") else panic("wrong crafter")
+    assert(not loaded.triggered and not loaded.disabled[0] and not loaded.disabled[4] and loaded.disabled[5] and loaded.disabled[8])
+    let Machine.Jukebox(empty_box) = try sample_machine("\{id:'minecraft:jukebox',ticks_since_song_started:3L\}") else panic("wrong jukebox")
+    assert(empty_box.record_id == none and empty_box.elapsed == none)
+    let record = "id:'minecraft:jukebox',RecordItem:\{id:'music_disc_cat'\}"
+    let Machine.Jukebox(quiet) = try sample_machine("\{{record}\}") else panic("wrong jukebox")
+    assert(quiet.record_id == some(String("minecraft:music_disc_cat")) and quiet.elapsed == none and quiet.playlist_position == -1)
+    for elapsed in [0i64, 4294967303i64] {
+        let Machine.Jukebox(song) = try sample_machine("\{{record},ticks_since_song_started:{elapsed}L,playlist_position:2\}") else panic("wrong jukebox")
+        assert(song.elapsed == some(elapsed) and song.playlist_position == 2)
+    }
+    let bee = "\{entity_data:\{id:'bee',HasNectar:1b\},ticks_in_hive:-9,min_ticks_in_hive:2400\}"
+    let Machine.Hive(hive) = try sample_machine("\{id:'minecraft:beehive',bees:[{bee},{bee},{bee},{bee}],flower_pos:[I;-3,70,19]\}") else panic("wrong hive")
+    assert(hive.occupants.len() == 4 and hive.occupants[3].ticks == -9)
+    assert(hive.occupants[0].entity_id == "minecraft:bee" and hive.occupants[0].minimum_ticks == 2400)
+    assert(hive.flower!.x == -3 and hive.flower!.y == 70 and hive.flower!.z == 19)
+    for pos in ["[-3,70,19]", "[-3.5d,70.5d,19.5d]", "[B;-3b,70b,19b]", "[L;-3L,70L,19L]"] {
+        let Machine.Hive(nest) = try sample_machine("\{id:'minecraft:beehive',flower_pos:{pos}\}") else panic("wrong hive")
+        assert(nest.flower!.x == -3 and nest.flower!.y == 70 and nest.flower!.z == 19)
+    }
+
+    for text in [
+        "[]", "\{\}", "\{id:1\}", "\{id:'minecraft:hopper',TransferCooldown:'late'\}",
+        "\{id:'minecraft:furnace',RecipesUsed:[]\}", "\{id:'minecraft:smoker',RecipesUsed:\{cod:'bad'\}\}",
+        "\{id:'minecraft:smoker',RecipesUsed:\{cod:1,'minecraft:cod':2\}\}", "\{id:'minecraft:furnace',speed_multiplier:[]\}",
+        "\{id:'minecraft:crafter',disabled_slots:[0]\}",
+        "\{id:'minecraft:jukebox',RecordItem:\{id:'bad:'\}\}", "\{id:'minecraft:furnace',RecipesUsed:\{'UPPER':1\}\}",
+        "\{id:'minecraft:jukebox',RecordItem:\{\}\}", "\{id:'minecraft:jukebox',RecordItem:\{id:'music_disc_cat'\},ticks_since_song_started:'late'\}",
+        "\{id:'minecraft:beehive',flower_pos:[1,2]\}", "\{id:'minecraft:beehive',flower_pos:['x','y','z']\}",
+        "\{id:'minecraft:beehive',bees:[\{entity_data:\{id:'bee'\}\}]\}", "\{id:'minecraft:beehive',flower_pos:[I;0,1]\}",
+    ] {
+        let err(e) = sample_machine(text) else panic("accepted {text}")
+        assert(e.code == STATUS_BAD_LAYOUT)
+    }
+    let err(empty) = Machine.decode([]) else panic("accepted an empty machine")
+    assert(empty.code == STATUS_BAD_LAYOUT)
+    let err(other) = sample_machine("\{id:'minecraft:brewing_stand'\}") else panic("read an unrelated machine")
+    assert(other.code == STATUS_BAD_ARGUMENT)
+    var bytes = to_bytes(parse_snbt("\{id:'minecraft:hopper'\}")!)
+    let err(short) = Machine.decode(bytes[..bytes.len() - 1].copy()) else panic("accepted a truncated machine")
+    assert(short.code == STATUS_BAD_LAYOUT)
+    bytes.push(0)
+    let err(extra) = Machine.decode(bytes) else panic("accepted trailing bytes")
+    assert(extra.code == STATUS_BAD_LAYOUT)
+    let err(large) = Machine.decode(String("x").repeat(1048577).to_bytes()) else panic("accepted an oversized machine")
+    assert(large.code == STATUS_BUDGET_EXCEEDED)
+}
+
+fn machine_at(ctx: RegionCtx, world: World, x: i32) -> Machine ! AbiError {
+    return try Machine.read(ctx, world, BlockPos { x: x, y: -60, z: 12 })
+}
+
+fn check_machines(ctx: RegionCtx) ! AbiError {
+    let world = try overworld(ctx)
+    let Machine.Furnace(hot) = try machine_at(ctx, world, 1) else panic("no furnace")
+    assert(hot.kind == FurnaceKind.Furnace and hot.progress.burn_left > 0 and hot.progress.burn_left <= hot.progress.burn_total)
+    assert(hot.progress.cook_elapsed > 0 and hot.progress.cook_elapsed < hot.progress.cook_total)
+    let Machine.Furnace(smoker) = try machine_at(ctx, world, 2) else panic("no smoker")
+    assert(smoker.kind == FurnaceKind.Smoker and smoker.recipes_used["minecraft:gold_ingot_from_smelting_raw_gold"] == 3)
+    let Machine.Furnace(blast) = try machine_at(ctx, world, 3) else panic("no blast furnace")
+    assert(blast.kind == FurnaceKind.BlastFurnace and blast.progress.burn_left == 0)
+    let Machine.Hopper(hopper) = try machine_at(ctx, world, 4) else panic("no hopper")
+    assert(hopper.cooldown > 0 and hopper.cooldown < 1200)
+    let Machine.Jukebox(box) = try machine_at(ctx, world, 5) else panic("no jukebox")
+    assert(box.record_id == some(String("minecraft:music_disc_13")) and box.elapsed! > 40)
+    let Machine.Hive(nest) = try machine_at(ctx, world, 6) else panic("no nest")
+    assert(nest.occupants.len() == 1 and nest.occupants[0].ticks > 0 and nest.occupants[0].minimum_ticks == 5000)
+    let Machine.Crafter(table) = try machine_at(ctx, world, 7) else panic("no crafter")
+    assert(table.disabled[0] and table.disabled[8] and not table.disabled[4])
+    let err(wrong) = machine_at(ctx, world, 8) else panic("read a barrel as a machine")
+    assert(wrong.code == STATUS_BAD_ARGUMENT)
+    let err(missing) = machine_at(ctx, world, 20000) else panic("read an absent machine")
+    assert(missing.code == STATUS_NOT_FOUND)
+    let other = try ctx.world_by_name(String("minecraft:the_nether"))
+    let err(foreign) = machine_at(ctx, other, 1) else panic("read a foreign machine")
+    assert(foreign.code == STATUS_OUT_OF_REGION)
+}
+
+@command("bmachine")
+pub fn inspect_machines(ctx: RegionCtx, mode: i32) -> Text {
+    if mode == 0 {
+        if let err(e) = check_machine_data() { return Text.plain("decode {e.code}.") }
+    } else {
+        if let err(e) = check_machines(ctx) { return Text.plain("read {e.code}.") }
+    }
+    return Text.plain("machines checked.")
 }
 
 fn check_campfire(ctx: RegionCtx) ! AbiError {
@@ -882,6 +1042,7 @@ fn statuses() {
     var out = List<u8>()
     var top = 0i32
 
+    var conditions = BlockConditions { state: 87u32 }
     // The call state the effects are kept on, the same for each call.
     let state = h.attach(b.copy())
     var ctx = h.begin(SCOPE_REGION, false, [])
@@ -889,6 +1050,7 @@ fn statuses() {
     check(host.block_set(ctx, overworld, floor, 1u32, 3u32) == STATUS_UNSUPPORTED, String("a write with no world lent"))
     check(host.blocks_transform(ctx, cube, states_of(4096, 1u32), 0u32, 0u32, mut out) == STATUS_WRONG_PHASE and out.is_empty(), String("no registry to transform with"))
     check(host.block_get(ctx, overworld, floor, mut got) == STATUS_UNSUPPORTED, String("a read with no world lent"))
+    check(host.block_conditions(ctx, overworld, floor, mut conditions) == STATUS_UNSUPPORTED, String("no world to sample"))
     h.end()
 
     b.levels = some(StubWorlds {})
@@ -900,6 +1062,14 @@ fn statuses() {
     check(host.chunk_entities_loaded(ctx, overworld, -134217729, 0) == STATUS_BAD_ARGUMENT, String("too far west"))
     check(host.chunk_entities_loaded(ctx, overworld, 0, 134217728) == STATUS_BAD_ARGUMENT, String("too far south"))
     check(host.block_get(ctx, overworld, floor, mut got) == STATUS_OK and got == 1u32, "the floor read {got}")
+    // This world supplies a block state but no biome or climate data.
+    check(host.block_conditions(ctx, overworld, floor, mut conditions) == STATUS_NOT_FOUND and conditions.state == 87u32, String("invented a climate"))
+    check(host.block_conditions(ctx, nether, floor, mut conditions) == STATUS_OUT_OF_REGION, String("sampled the wrong world"))
+    check(host.block_conditions(ctx, overworld, AbiBlockPos { x: 480, y: -61 }, mut conditions) == STATUS_OUT_OF_REGION, String("sampled another region"))
+    check(host.block_conditions(ctx, overworld, AbiBlockPos { x: 48, y: -61 }, mut conditions) == STATUS_NOT_FOUND, String("sampled an unloaded chunk"))
+    for y in [-65, 320] {
+        check(host.block_conditions(ctx, overworld, AbiBlockPos { y: y }, mut conditions) == STATUS_BAD_ARGUMENT, "sampled y={y}")
+    }
     check(host.blocks_read(ctx, overworld, cube, mut out) == STATUS_OK and out.len() == 16384, "the cube read {out.len()} bytes")
     check(host.world_top_y(ctx, overworld, 1, 2, 1, mut top) == STATUS_OK and top == -60, "the top read {top}")
     check(host.block_set(ctx, overworld, floor, 1u32, 3u32) == STATUS_OK, String("a write"))
@@ -910,6 +1080,7 @@ fn statuses() {
     check(host.block_set(ctx, overworld, AbiBlockPos { x: 1, y: 320, z: 2 }, 1u32, 3u32) == STATUS_BAD_ARGUMENT, String("above the world"))
     for stale in [AbiHandle.make(HANDLE_WORLD, 2, 1), AbiHandle.make(HANDLE_WORLD, 1, 2)] {
         check(host.block_set(ctx, stale, floor, 1u32, 3u32) == STATUS_STALE_HANDLE, String("a stale world"))
+        check(host.block_conditions(ctx, stale, floor, mut conditions) == STATUS_STALE_HANDLE, String("sampled a stale world"))
     }
     check(host.block_set(ctx, nether, floor, 1u32, 3u32) == STATUS_OUT_OF_REGION, String("the nether"))
     check(host.block_set(ctx, overworld, AbiBlockPos { x: 480, y: -61, z: 0 }, 1u32, 3u32) == STATUS_OUT_OF_REGION, String("region 2"))
@@ -1041,6 +1212,7 @@ fn statuses() {
         _ = h.attach(m)
         ctx = h.begin(SCOPE_REGION, false, [])
         check(host.block_set(ctx, overworld, floor, 1u32, 3u32) == STATUS_WRONG_PHASE, "a write in mob_ai, acting {acting}")
+        check(host.block_conditions(ctx, overworld, floor, mut conditions) == STATUS_WRONG_PHASE, "conditions in mob_ai, acting {acting}")
         check(host.block_decay_leaves(ctx, overworld, floor, 1u32) == STATUS_WRONG_PHASE, "leaves in mob_ai, acting {acting}")
         check(host.blocks_write(ctx, overworld, cube, states_of(4096, 1u32), 3u32) == STATUS_WRONG_PHASE, "a box in mob_ai, acting {acting}")
         h.end()
@@ -1056,6 +1228,7 @@ fn statuses() {
         check(host.block_set(ctx, overworld, floor, 1u32, 3u32) == STATUS_WRONG_PHASE, "a write in a permission vote, lent {lent}")
         check(host.blocks_write(ctx, overworld, cube, states_of(4096, 1u32), 3u32) == STATUS_WRONG_PHASE, "a box in a permission vote, lent {lent}")
         check(host.block_get(ctx, overworld, floor, mut got) == STATUS_WRONG_PHASE, "a read in a permission vote, lent {lent}")
+        check(host.block_conditions(ctx, overworld, floor, mut conditions) == STATUS_WRONG_PHASE, "conditions in a permission vote, lent {lent}")
         check(host.blocks_read(ctx, overworld, cube, mut out) == STATUS_WRONG_PHASE, "a box read in a permission vote, lent {lent}")
         check(host.blocks_transform(ctx, cube, states_of(4096, 1u32), 0u32, 0u32, mut out) == STATUS_WRONG_PHASE, "a transform in a permission vote, lent {lent}")
         check(host.world_top_y(ctx, overworld, 1, 2, 1, mut top) == STATUS_WRONG_PHASE, "the top in a permission vote, lent {lent}")
@@ -1157,6 +1330,56 @@ fn single_ticket_left(rig: Rig, context: str) -> u64 {
     return tickets[0].left
 }
 
+fn batch_logs(rig: mut Rig) -> List<String> {
+    let driver = mut rig.server.driver.value else panic("no plugins")
+    var heard = List<String>()
+    for n in driver.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => {
+                if text.starts_with("terrain ") or text.starts_with("expiry ") { heard.push(text.copy()) }
+            },
+            Notice.Faulted(f) => panic("{f.handler} failed with {f.message}"),
+            _ => {},
+        }
+    }
+    return heard
+}
+
+fn terrain_batches(rig: mut Rig, steve: usize) {
+    check(not rig.server.chunk_full_for_test(0, 768, -2) and rig.server.chunk_full_for_test(0, 0, 0), String("need one cold and one warm chunk"))
+    if let driver = mut rig.server.driver.value {
+        driver.host.settings.terrain_ticket_limit = 2
+        driver.host.settings.terrain_ready_ticks = 1
+    }
+    rig.clients[steve].command_packets = some([])
+    rig.send(steve, packet(ServerboundChatCommand { command: String("bbatch") }, State.Play))
+    var stall = rig.server.stall_chunk_io_for_test(0) else panic("overworld chunk IO did not start")
+    tick_raw(mut rig)
+    let reply = read_reply(mut rig, steve, String("bbatch"))
+    check(reply.contains("batch queued."), "bbatch: {reply}")
+    if rig.server.driver.value!.host.terrain_tickets.is_empty() { tick_raw(mut rig) }
+    check(rig.server.driver.value!.host.terrain_tickets.len() == 2, String("the refused rectangle or duplicate changed the ticket count"))
+    if let driver = mut rig.server.driver.value { driver.host.settings.terrain_ticket_limit = 0 }
+    for _ in 0..99 { tick_raw(mut rig) }
+    // The warm chunk's own ticket would be gone after a tick. The batch keeps it until the cold one settles.
+    let waiting = rig.server.driver.value!.host.terrain_tickets.copy()
+    check(waiting.len() == 2, "the batch kept {waiting.len()} tickets while it waited")
+    for t in waiting {
+        if t.request.cx == 768 { check(t.left == 1 and t.kept == 0, "joining reset the cold ticket: {t.left}") }
+        else { check(t.request.cx == 0 and t.left == 20, "the warm chunk has {t.left} ticks left") }
+    }
+    let asked = batch_logs(mut rig)
+    check(asked.len() == 2 and asked[0] != asked[1], "expected two requests and no early result: {asked}")
+    tick_raw(mut rig)
+    let settled = rig.server.driver.value!.host.terrain_tickets.copy()
+    check(settled.len() == 1 and settled[0].request.cx == 0 and settled[0].left == 20 and not rig.server.chunk_full_for_test(0, 768, -2), String("the cold ticket did not expire, or the warm one went with it"))
+    stall.send(true)
+    rig.tick_n(2)
+    check(rig.server.driver.value!.host.terrain_tickets.is_empty(), String("the warm ticket stayed after the answer"))
+    let done = batch_logs(mut rig)
+    check(done.len() == 4 and done[0] == "{asked[0]} 3" and done[2] == "{asked[1]} 1" and done[1] == done[3], "wrong rows, order or expiry for {asked}: {done}")
+}
+
 fn terrain_ticket_limits(rig: mut Rig, steve: usize) {
     _ = expect(mut rig, steve, "bterrain 3 14 -61 14", "budget -15.")
     _ = expect(mut rig, steve, "bterrain 1 4096 -61 0", "status -15.")
@@ -1195,6 +1418,8 @@ fn terrain_ticket_limits(rig: mut Rig, steve: usize) {
     if let driver = mut rig.server.driver.value { driver.host.settings.terrain_ready_ticks = 1 }
     rig.tick()
     check(rig.server.driver.value!.host.terrain_tickets.is_empty(), String("ready_ticks = 1 did not release full chunk on the next tick"))
+
+    terrain_batches(mut rig, steve)
 
     // While a requested chunk is not yet full, `terrain_ready_ticks = 1` does not shorten its
     // 100-tick wait; once it becomes full with `left < ready_ticks`, its deadline is not extended.
@@ -1591,6 +1816,22 @@ fn chunk_data_roundtrip(rig: mut Rig, steve: usize, stone: u32) {
     check(rig.server.block_state_for_test(0, 1, 0, 0) == 1u32, String("the chunk-owned task did not run"))
 }
 
+fn machines(rig: mut Rig, steve: usize) {
+    _ = expect(mut rig, steve, "bmachine 0", "machines checked.")
+    rig.console(String(#"setblock 1 -60 12 furnace{Items:[{Slot:0b,id:"minecraft:raw_iron",count:2},{Slot:1b,id:"minecraft:coal",count:1}]}"#))
+    rig.console(String(#"setblock 2 -60 12 smoker{RecipesUsed:{"minecraft:gold_ingot_from_smelting_raw_gold":3}}"#))
+    rig.console(String("setblock 3 -60 12 blast_furnace"))
+    rig.console(String("setblock 4 -60 12 hopper\{TransferCooldown:1200\}"))
+    rig.console(String(#"setblock 5 -60 12 jukebox[has_record=true]{RecordItem:{id:"minecraft:music_disc_13",count:1},ticks_since_song_started:40L}"#))
+    rig.console(String(#"setblock 6 -60 12 bee_nest{bees:[{entity_data:{id:"minecraft:bee"},ticks_in_hive:0,min_ticks_in_hive:5000}]}"#))
+    rig.console(String(#"setblock 7 -60 12 crafter{Items:[{Slot:4b,id:"minecraft:stone",count:1}],disabled_slots:[I;0,4,8]}"#))
+    rig.console(String("setblock 8 -60 12 barrel"))
+    rig.tick_n(4)
+    let before = answer(mut rig, "data get block 2 -60 12 RecipesUsed")
+    _ = expect(mut rig, steve, "bmachine 1", "machines checked.")
+    check(answer(mut rig, "data get block 2 -60 12 RecipesUsed") == before, String("reading recipe counts cleared the smoker"))
+}
+
 fn campfires(rig: mut Rig, steve: usize) {
     _ = expect(mut rig, steve, "bcook 6", "status -9.")
     rig.console(String("setblock 6 -60 11 minecraft:barrel"))
@@ -1807,6 +2048,7 @@ fn exercise(dir: String, runtime: String) {
 
     loot_and_heal(mut rig, steve, runtime)
     terrain_ticket_limits(mut rig, steve)
+    machines(mut rig, steve)
     campfires(mut rig, steve)
     chunk_data_roundtrip(mut rig, steve, s.stone)
     discarded_chunk_data(mut rig, steve, s.stone)
@@ -1862,6 +2104,7 @@ fn recorded(dir: String) {
     }
     chunk_data_roundtrip(mut rig, steve, s.stone)
     discarded_chunk_data(mut rig, steve, s.stone)
+    machines(mut rig, steve)
     campfires(mut rig, steve)
     rig.tick_n(40)
     stopped(mut rig)
@@ -1911,7 +2154,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), plugins.copy())!
         } else {
-            check(build_plugin(dir.copy(), ID, String(BUILDER), CAPABILITIES, runtime == "wasm", "1.19"), String("building builder needs calx"))
+            check(build_plugin(dir.copy(), ID, String(BUILDER), CAPABILITIES, runtime == "wasm", "1.154"), String("building builder needs calx"))
         }
         if let root = variable(publish) {
             make_dir_all(root.copy())!
