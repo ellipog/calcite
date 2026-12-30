@@ -5188,7 +5188,10 @@ CALCITE_V1_IMPORT("event_mend_plan") int32_t calcite_v1_event_mend_plan(uint64_t
  */
 CALCITE_V1_IMPORT("trade_price") int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
 /* Equip a mob or armor stand in one step. The world, UUID, type and all touched slots must still
- * match. A changed slot gives `conflict`. Returns whether anything changed. (ID 516)
+ * match. A changed slot gives `conflict`, and so does a guard that refuses or a region that is
+ * using the entity. Gives `stale_handle` if the entity is gone or isn't the one named, `not_found`
+ * in a chunk that isn't fully loaded, and `bad_argument` for a player, an entity that isn't living
+ * or an item the slot doesn't take. Returns whether anything changed. (ID 516)
  */
 CALCITE_V1_IMPORT("live_equipment_apply") int32_t calcite_v1_live_equipment_apply(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t kind, const uint8_t* changes_ptr, size_t changes_len, uint32_t quiet);
 

@@ -2877,7 +2877,7 @@ Result: `bytes`. A compound with the keys `live_environment` gives.
 
 ## live_equipment_apply
 
-Equip a mob or armor stand in one step. The world, UUID, type and all touched slots must still match. A changed slot gives `conflict`. Returns whether anything changed.
+Equip a mob or armor stand in one step. The world, UUID, type and all touched slots must still match. A changed slot gives `conflict`, and so does a guard that refuses or a region that is using the entity. Gives `stale_handle` if the entity is gone or isn't the one named, `not_found` in a chunk that isn't fully loaded, and `bad_argument` for a player, an entity that isn't living or an item the slot doesn't take. Returns whether anything changed.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2893,7 +2893,7 @@ int32_t calcite_v1_live_equipment_apply(uint64_t ctx, uint64_t entity, uint64_t 
 | `world` | [`handle:world`](README.md#handles) | The world. |
 | `uuid` | [`layout:Uuid`](types.md#uuid) | The UUID. |
 | `kind` | [`handle:registry_entry`](README.md#handles) | The entity type. |
-| `changes` | `bytes` | An NBT list of 1 to 8 compounds, up to 1 MiB. Each has a distinct `slot` (`LiveSlot` as an int) and the saved stacks `before` and `after`, with an empty compound for an empty slot. |
+| `changes` | `bytes` | An NBT list of 1 to 8 compounds, up to 1 MiB as sent and also in memory, and nested at most 64 levels deep. More than that gives `budget_exceeded`. Each has a distinct `slot` (`LiveSlot` as an int) and the saved stacks `before` and `after`, with an empty compound for an empty slot. |
 | `quiet` | `bool` | Skip the sounds of this change. |
 
 Returns 1 for yes and 0 for no.

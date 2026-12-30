@@ -311,7 +311,7 @@ pub fn equip_guard(ctx: LiveCtx, guard: Entity) -> bool ! AbiError {
 
 用 `set` 可以编辑八个槽位中的任意一个。传入 `none` 可清空该槽位。`replace_armor` 接受一个 `ArmorContents`，替换从脚到头的四个槽位。`clear_armor()` 清空这四个槽位，`clear()` 清空全部八个槽位。
 
-`apply`?`live_equipment_apply`? 检查世界、UUID 和类型是否仍然匹配。它只核对本次编辑涉及的槽位中已保存的物品。发生冲突或遇到不支持的物品堆时会报错。所有改动要么立即一起生效，要么全部不生效。有改动时返回 `true`，原本就一致时返回 `false`。
+`apply`（`live_equipment_apply`）检查世界、UUID 和类型是否仍然匹配。它只核对本次编辑涉及的槽位中已保存的物品。发生冲突或遇到不支持的物品堆时会报错。所有改动要么立即一起生效，要么全部不生效。有改动时返回 `true`，原本就一致时返回 `false`。
 
 `quiet` 默认为 `false`。传入 `true` 只会关闭本次编辑新产生的装备音效。各槽位能放什么物品遵循普通命令的规则。生物不一定会使用放入的物品。掉落概率保持不变。
 
