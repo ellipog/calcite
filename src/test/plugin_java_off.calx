@@ -1,0 +1,94 @@
+/// What a converted plugin does as it's disabled, on a live server that stops (CAL-2839): a plugin in another file that's
+/// still on hears of it, as on Paper, where they go off one after the other, the last to load first. One that goes off hears
+/// nothing any more.
+module test.plugin_java_off
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+/// It loads first, so it goes off last.
+const EARLY: str = #"
+on VehicleExitEvent
+  log "exit", e.getExited().getName(), e.getVehicle().getType()
+on EntityDismountEvent
+  log "dismount", e.getEntity().getName(), e.getDismounted().getType()
+on EntityRemoveEvent
+  log "gone", e.getEntity().getType()
+on PlayerGameModeChangeEvent
+  log "mode", e.getPlayer().getName(), e.getNewGameMode()
+disable
+  log "off"
+  Bukkit.getPlayer("Ann").setGameMode(GameMode.ADVENTURE)
+"#
+
+const LATE: str = #"
+on PlayerGameModeChangeEvent
+  log "mode", e.getPlayer().getName(), e.getNewGameMode()
+command same
+  Bukkit.getPlayer("Ann").getVehicle().remove()
+  Bukkit.getPlayer("Ann").setGameMode(GameMode.CREATIVE)
+disable
+  log "off"
+  Bukkit.getPlayer("Ann").getVehicle().remove()
+  Bukkit.getPlayer("Ann").setGameMode(GameMode.CREATIVE)
+"#
+
+fn heard(s: Server, name: str) -> List<String> {
+    let start = "[{name}] "
+    return s.log.filter(|l| l.starts_with(start) and not l.contains("abling ")).map(|l| l.trim_prefix(start).copy())
+}
+
+// Puts Ann in a minecart, in survival, and forgets what was logged.
+fn sits(s: mut Server, ann: usize) {
+    for l in ["gamemode survival Ann", "tp Ann 0.5 -60 0.5", "summon minecraft:minecart 4.5 -60 0.5"] { s.rig.console(l) }
+    s.rig.tick_n(2)
+    s.rig.accept_pending(ann)
+    s.rig.console("ride Ann mount @e[type=minecraft:minecart,limit=1]")
+    s.rig.tick_n(3)
+    let rides = answer_fast(mut s.rig, "execute as Ann on vehicle if entity @s[type=minecraft:minecart]")
+    s.want(rides.contains("passed"), "Ann sits on the cart: {rides}")
+    s.listen()
+    s.log.clear()
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    for (name, lines) in [("Early", EARLY), ("Late", LATE)] {
+        let jar = join(dir.copy(), "{name}.jar")
+        write(jar, plugin_jar(name, lines))!
+        let made = convert(calx.copy(), [jar], join(plugins.copy(), "{name.to_lower_root()}.calcite"))
+        assert(not made.contains("aren't there") and not made.contains("never tells it"), made)
+    }
+    var s = Server.start(dir.copy(), plugins: 2)
+    s.rig.console("gamerule minecraft:spawn_mobs false")
+    let ann = s.join("Ann")
+    s.rig.tick_n(5)
+
+    // The same in a command of the plugin's, for what the other hears of it then.
+    sits(mut s, ann)
+    s.rig.console("same")
+    s.rig.tick_n(3)
+    s.listen()
+    let before = heard(s, "early")
+    s.want(before.len() == 4 and before.contains("mode Ann CREATIVE") and before.filter(|l| not l.starts_with("mode")) == ["exit Ann MINECART", "dismount Ann MINECART", "gone MINECART"], "in a command: {before}")
+
+    sits(mut s, ann)
+    s.stop()
+    let (early, late) = (heard(s, "early"), heard(s, "late"))
+    s.want(early.len() == 5 and early[..4] == before and early[4] == "off", "the one that's still on: {early}, in a command: {before}")
+    s.want(late == ["off"], "the one that goes off first: {late}")
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
