@@ -2933,3 +2933,155 @@ int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* ou
 | `entity` | [`handle:entity`](README.md#handles) | 読み込み済みのいずれかのワールドにいるエンティティ。 |
 
 結果: `bytes`. 複合タグとサイズ制限は `entity_weapon` と同じです。`AttackWeapon.live` で読み取ります。
+
+## live_conversion_state
+
+ローカルのモブについて、指定した種類の変化の状態を読み取ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 531 | 1.150 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_conversion_state(uint64_t ctx, uint64_t entity, uint32_t track, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | ロード済みのチャンクにいる、生きているバニラのモブです。 |
+| `track` | `u32` | 1 は水、2 は粉雪、3 は村人ゾンビの治療、4 はゾンビ化です。 |
+
+結果: [`layout:LiveConversion`](types.md#liveconversion). 現在のタイマー、環境にさらされた時間とフラグです。
+
+## live_conversion_edit
+
+ローカルのモブの変化の状態をその場で更新し、変更があったかを返します。実際に変化するかどうかは通常のティックで決まります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 532 | 1.150 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_conversion_edit(uint64_t ctx, uint64_t entity, uint32_t track, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | ロード済みのチャンクにいる、生きているバニラのモブです。 |
+| `track` | `u32` | 1 は水、2 は粉雪、3 は村人ゾンビの治療、4 はゾンビ化です。 |
+| `patch` | [`layout:LiveConversionEdit`](types.md#liveconversionedit) | 指定した種類に適用する、検証済みの変更です。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_mob_timer
+
+ローカルのモブのタイマーを一つ読み取ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 533 | 1.150 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_mob_timer(uint64_t ctx, uint64_t entity, uint32_t timer, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | ロード済みのチャンクにいる、生きているバニラモブです。 |
+| `timer` | `u32` | 1 はヴェックスの寿命制限、2 はエンダーマイトの生存時間、3 はアレイの複製のクールダウンです。 |
+
+結果: [`layout:LiveMobTimer`](types.md#livemobtimer). タイマーとモブのフラグです。
+
+## live_mob_timer_set
+
+ローカルのモブのタイマーを一つ設定し、値が変わったかどうかを返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 534 | 1.150 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_mob_timer_set(uint64_t ctx, uint64_t entity, uint32_t timer, int32_t ticks);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | ロード済みのチャンクにいる、生きているバニラモブです。 |
+| `timer` | `u32` | 1 はヴェックスの寿命制限、2 はエンダーマイトの生存時間、3 はアレイの複製のクールダウンです。 |
+| `ticks` | `i32` | ゼロ以上のティック数です。エンダーマイトは最大 2400 です。-1 でヴェックスの寿命制限を解除するか、アレイのクールダウンを止めます。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_creeper_fuse
+
+ローカルのクリーパーの導火線を読み取ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 535 | 1.150 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_creeper_fuse(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | ロード済みのチャンクにいる、生きているバニラのクリーパーです。 |
+
+結果: [`layout:LiveCreeperFuse`](types.md#livecreeperfuse). 現在の導火線の状態とフラグです。
+
+## live_creeper_fuse_edit
+
+クリーパーの導火線を変更し、値が変わったかどうかを返します。カウントダウンと爆発の判定は次のティックで行います。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 536 | 1.150 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_creeper_fuse_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | ロード済みのチャンクにいる、生きているバニラのクリーパーです。 |
+| `patch` | [`layout:LiveCreeperEdit`](types.md#livecreeperedit) | 導火線に対して一括で検証する変更です。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_bee_timers
+
+ローカルのミツバチのタイマーを読み取ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 537 | 1.150 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_bee_timers(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | ロード済みのチャンクにいる、生きているバニラのミツバチです。 |
+
+結果: [`layout:LiveBeeTimers`](types.md#livebeetimers). ミツバチの現在のカウンターとフラグです。
+
+## live_bee_timers_edit
+
+ミツバチのタイマーをその場で変更し、何か変わったかどうかを返します。蜜を与えると、蜜を持たずに過ごした時間がリセットされます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 538 | 1.150 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_bee_timers_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | ロード済みのチャンクにいる、生きているバニラのミツバチです。 |
+| `patch` | [`layout:LiveBeeEdit`](types.md#livebeeedit) | ミツバチに対して一括で検証する変更です。 |
+
+該当する場合は 1、そうでなければ 0 を返します。

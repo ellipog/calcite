@@ -133,6 +133,62 @@ pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiE
 
 Eine `Reputation` enthält die ursprünglichen Punktzahlen. `weighted()` gewichtet `major_negative` mit −5, `minor_negative` mit −1, `minor_positive` mit 1, `major_positive` mit 5 und `trading` mit 1. Das Ergebnis ist eine Punktzahl vom Typ `i64`. Handelspreise hängen auch vom Angebot und von weiteren Effekten ab.
 
+## Umwandlung von Kreaturen {#mob-conversions}
+
+Verwende `calcite.conversions` in einem nativen Plugin mit `live`. Das Ziel muss eine lebende, lokale Vanilla-Kreatur in einem vollständig geladenen Chunk sein. `live_conversion_state` liest einen Vorgang aus, ohne den Zähler zu verändern oder eine Zufallszahl zu ziehen. `live_conversion_edit` wendet die Änderung sofort an und gibt nur dann `true` zurück, wenn sich etwas geändert hat. Schutzregeln können die Änderung verhindern. Ist das Ziel gerade belegt, erhältst du `conflict`.
+
+Das Beispiel begrenzt die Restzeit einer laufenden Heilung auf 100 Ticks und behält die UUID des Spielers bei.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.conversions.{Conversion, ConversionTrack}
+
+pub fn adjust_conversion(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+    let cure = try Conversion.read(ctx, entity, ConversionTrack.Cure)
+    let left = cure.remaining else return false
+    if left <= 100 { return false }
+    return try Conversion.retime_cure(ctx, entity, 100)
+}
+```
+
+Bei inaktivem Countdown und bei der Zombifizierung ist `remaining` gleich `none`. Das SDK akzeptiert nur nichtnegative Tickzahlen. Steht ein Countdown auf null, versucht das Spiel die Umwandlung im nächsten Tick, der die Bedingungen erfüllt. Die normalen Spawnregeln gelten weiterhin.
+
+`water` prüft bei `zombie`, `husk` und `frostbite`, ob die Augen unter Wasser sind. `powder_snow` prüft bei `skeleton`, `zombie`, `husk` und `drowned`, ob die Kreatur ohne Kälteschutz in Pulverschnee steckt. Mit `none` stoppst du den Countdown und setzt die Einwirkzeit zurück. Bei abgeschalteter KI pausieren beide Vorgänge. Endet die Einwirkung, setzt der nächste KI-Tick den jeweiligen Fortschritt zurück.
+
+`cure` beginnt die Heilung eines `zombie_villager` oder ändert die Restzeit. Die Heilung läuft auch bei abgeschalteter KI weiter. Nur der Start entfernt Schwäche und verleiht Stärke. Mit `quiet` unterdrückst du den Startton. Stärke hat eine eigene Wirkungsdauer. Wird die Kreatur während der Heilung neu geladen, erhält sie erneut die Effekte vom Beginn der Heilung. Dadurch kann Stärke länger wirken.
+
+`credit` ändert bei laufender Heilung den eingetragenen Spieler. Bei `cure` und `credit` löscht `none` den Eintrag. Auch eine UUID aus lauter Nullen zählt als Angabe. `retime_cure` behält den Spieler bei oder startet die Heilung ohne Spieler. `stop_cure` beendet die Heilung und löscht den Eintrag.
+
+Für `piglin`, `piglin_brute` und `hoglin` setzt `zombification` die verstrichenen Ticks (0 bis 300), die Immunität oder beides. `running` hängt vom Biom an den Füßen der Kreatur, ihrer KI und ihrer Immunität ab. Bei 300 löst der nächste passende Tick die Umwandlung aus. In einem sicheren Biom oder bei Immunität setzt der nächste KI-Tick den Zähler zurück.
+
+## Timer für Kreaturen {#mob-timers}
+
+Für `calcite.mob_timers` gelten dieselben Regeln für `live`-Zugriff und Schutz wie bei Umwandlungen. Alle ausgewählten Felder werden sofort zusammen aktualisiert. Der Aufruf gibt nur bei einer Änderung `true` zurück. Dieses Beispiel löscht eine von Hand gezündete Lunte und setzt die verstrichene Zeit zurück.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.mob_timers.{CreeperFuse, FuseEdit}
+
+pub fn adjust_fuse(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+    let fuse = try CreeperFuse.read(ctx, entity)
+    if not fuse.ignited { return false }
+    let edit = FuseEdit { elapsed: some(0), ignited: some(false) }
+    return try edit.apply(ctx, entity)
+}
+```
+
+Schaltest du nur `ignited` aus, beginnt der Creeper abzuschwellen. Die KI kann ihn erneut zünden. Die Lunte brennt auch bei abgeschalteter KI. Über die Explosion entscheidet der normale Tick. `elapsed` darf die neue `duration` (1 bis 32767 Ticks) nicht überschreiten. Fortschritt und Richtung werden nicht gespeichert. Eine Aufladung verdoppelt den Grundradius (0 bis 64).
+
+Mit `none` in `MobTimer.limit_vex` hebst du das Zeitlimit auf. `age_endermite` setzt die bisherige Lebenszeit einer Endermite in Ticks. Nur Persistenz hält den Zähler an. Bei 2400 entfernt der nächste Tick die Endermite auch dann, wenn sie persistent oder ihre KI abgeschaltet ist. Bei `cooldown_allay` sperrt -1 die Verdopplung und 0 erlaubt sie. `reset_allay` setzt die Wartezeit auf 6000 Ticks.
+
+Für Bienen gibt es `BeeTimers.read` und `BeeEdit`. Setzt du `nectar` auf `true`, wird `without_nectar` auf null gesetzt. Mit Nektar ist ein positiver Wert unzulässig. Setzt du `anger_ticks` auf null, bleibt das Ziel erhalten. Die KI kann die Biene wieder wütend machen. Bei abgeschalteter KI pausieren die Zähler für die Zeit seit dem Stich und die Zeit ohne Nektar. Die Wartezeit am Stock läuft weiter. Bei positiver Wutdauer muss auch der Endzeitpunkt in der Spielzeit positiv sein und in einen `i64` passen.
+
+| SDK-Typ | Lesen | Ändern |
+| --- | --- | --- |
+| `CreeperFuse` | `live_creeper_fuse` | `live_creeper_fuse_edit` |
+| `MobTimer` | `live_mob_timer` | `live_mob_timer_set` |
+| `BeeTimers` | `live_bee_timers` | `live_bee_timers_edit` |
+
 ## Aufrufe {#calls}
 
 Jeder Aufruf, dem du eine Entität übergibst, kann auch mit `stale_handle` fehlschlagen, wenn sie nicht mehr existiert, oder mit `bad_handle`, wenn das Handle zu etwas anderem gehört. Für Änderungen brauchst du `world_write`. Eine neu gespawnte Entität kannst du noch im selben Aufruf ändern.

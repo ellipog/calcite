@@ -133,6 +133,62 @@ pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiE
 
 Varje `Reputation` innehåller de ursprungliga poängen. `weighted()` viktar `major_negative` med −5, `minor_negative` med −1, `minor_positive` med 1, `major_positive` med 5 och `trading` med 1. Summan har typen `i64`. Priserna påverkas även av erbjudandet och andra effekter.
 
+## Omvandling av varelser {#mob-conversions}
+
+Använd `calcite.conversions` i en native plugin med `live`. Målet måste vara en levande, lokal varelse från grundspelet i en helt inläst chunk. `live_conversion_state` läser en typ av omvandling utan att flytta räknaren eller dra slumptal. `live_conversion_edit` tillämpar ändringen direkt och returnerar `true` bara om något ändrades. Skydd kan hindra ändringen. Ett upptaget mål ger `conflict`.
+
+Exemplet begränsar tiden som återstår för att bota en bybo till 100 tick och behåller spelarens UUID.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.conversions.{Conversion, ConversionTrack}
+
+pub fn adjust_conversion(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+    let cure = try Conversion.read(ctx, entity, ConversionTrack.Cure)
+    let left = cure.remaining else return false
+    if left <= 100 { return false }
+    return try Conversion.retime_cure(ctx, entity, 100)
+}
+```
+
+Vid inaktiv nedräkning och zombifiering är `remaining` lika med `none`. Ange bara noll eller fler tick i SDK-anropen. När nedräkningen är på noll försöker spelet genomföra omvandlingen vid nästa tick som uppfyller villkoren. De vanliga reglerna för att skapa varelser gäller fortfarande.
+
+`water` kontrollerar om `zombie`, `husk` eller `frostbite` har ögonen under vatten. `powder_snow` kontrollerar om `skeleton`, `zombie`, `husk` eller `drowned` befinner sig i pudersnö utan utrustning som hindrar frysning. Ange `none` för att stoppa nedräkningen och nollställa exponeringen. När AI är avstängd pausas båda. När exponeringen upphör nollställs förloppet vid nästa AI-tick.
+
+`cure` börjar bota en `zombie_villager` eller justerar tiden som återstår. Botandet fortsätter även med avstängd AI. Bara starten tar bort Svaghet och ger Styrka. Använd `quiet` för att stänga av startljudet. Styrka har en egen varaktighet. Om varelsen läses in igen under kuren får den starteffekterna på nytt och Styrka kan vara längre.
+
+`credit` ändrar vilken spelare som får äran för ett pågående botande. För både `cure` och `credit` tar `none` bort kopplingen till spelaren. Ett UUID med bara nollor räknas som angivet. `retime_cure` behåller spelaren eller börjar bota utan att ange någon. `stop_cure` avbryter botandet och tar också bort kopplingen.
+
+För `piglin`, `piglin_brute` och `hoglin` kan `zombification` ange hur många tick som gått (0 till 300), immunitet eller båda. `running` beror på biomen vid varelsens fötter, AI och immunitet. Vid 300 utlöses omvandlingen vid nästa tick som uppfyller villkoren. En säker biom eller immunitet nollställer räknaren vid nästa AI-tick.
+
+## Tidtagare för varelser {#mob-timers}
+
+`calcite.mob_timers` följer samma regler för `live`-åtkomst och skydd som omvandlingar. Alla valda fält uppdateras direkt i en enda ändring. Anropet returnerar bara `true` om något ändras. Exemplet släcker en stubin som tänts för hand och nollställer tiden som gått.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.mob_timers.{CreeperFuse, FuseEdit}
+
+pub fn adjust_fuse(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+    let fuse = try CreeperFuse.read(ctx, entity)
+    if not fuse.ignited { return false }
+    let edit = FuseEdit { elapsed: some(0), ignited: some(false) }
+    return try edit.apply(ctx, entity)
+}
+```
+
+Om du bara stänger av `ignited` börjar creepern krympa. AI kan få den att svälla igen. Stubinen brinner även med AI avstängd. Explosionen utlöses vid ett vanligt tick. `elapsed` får inte överstiga det nya värdet på `duration` (1 till 32767 tick). Varken förloppet eller riktningen sparas. En laddning fördubblar grundradien (0 till 64).
+
+Ange `none` i `MobTimer.limit_vex` för att ta bort livstidsgränsen. `age_endermite` anger hur många tick en endermite har levt. Bara beständighet pausar räknaren. Vid 2400 tas varelsen bort vid nästa tick även om den är beständig eller har AI avstängd. I `cooldown_allay` hindrar -1 kopiering och 0 tillåter det. `reset_allay` ställer in väntetiden på 6000 tick.
+
+Använd `BeeTimers.read` och `BeeEdit` för bin. Om du sätter `nectar` till `true` nollställs `without_nectar`. Värdet får inte vara positivt om biet har nektar. När du nollställer `anger_ticks` behåller biet sitt mål. AI kan göra biet argt igen. Med AI avstängd pausas räknarna för tid sedan sticket och tid utan nektar. Väntetiden vid kupan fortsätter att minska. Om ilskan varar mer än noll tick måste även sluttiden i spelet vara positiv och få plats i en `i64`.
+
+| SDK-typ | Läs | Ändra |
+| --- | --- | --- |
+| `CreeperFuse` | `live_creeper_fuse` | `live_creeper_fuse_edit` |
+| `MobTimer` | `live_mob_timer` | `live_mob_timer_set` |
+| `BeeTimers` | `live_bee_timers` | `live_bee_timers_edit` |
+
 ## Anrop {#calls}
 
 Varje anrop som tar en entitet kan också misslyckas med `stale_handle` för en som är borta och `bad_handle` för ett handtag som inte är en entitets. Anropen som ändrar något kräver `world_write`, och en entitet som ett anrop spawnar kan ändras senare i samma anrop.

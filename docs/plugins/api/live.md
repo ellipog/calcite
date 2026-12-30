@@ -2933,3 +2933,155 @@ int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* ou
 | `entity` | [`handle:entity`](README.md#handles) | An entity in any loaded world. |
 
 Result: `bytes`. The same compound and size limit as `entity_weapon`. Read it with `AttackWeapon.live`.
+
+## live_conversion_state
+
+Read one conversion track on a local mob.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 531 | 1.150 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_conversion_state(uint64_t ctx, uint64_t entity, uint32_t track, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A living vanilla mob in a loaded chunk. |
+| `track` | `u32` | 1 water, 2 powder snow, 3 zombie villager cure, 4 zombification. |
+
+Result: [`layout:LiveConversion`](types.md#liveconversion). The current timer, exposure and flags.
+
+## live_conversion_edit
+
+Change a local mob's conversion in place. Returns whether it changed. The normal tick still decides if it converts.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 532 | 1.150 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_conversion_edit(uint64_t ctx, uint64_t entity, uint32_t track, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A living vanilla mob in a loaded chunk. |
+| `track` | `u32` | 1 water, 2 powder snow, 3 zombie villager cure, 4 zombification. |
+| `patch` | [`layout:LiveConversionEdit`](types.md#liveconversionedit) | One checked change to that track. |
+
+Returns 1 for yes and 0 for no.
+
+## live_mob_timer
+
+Read one timer on a local mob.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 533 | 1.150 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_mob_timer(uint64_t ctx, uint64_t entity, uint32_t timer, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A living vanilla mob in a loaded chunk. |
+| `timer` | `u32` | 1 vex life limit, 2 endermite lifetime, 3 allay duplication cooldown. |
+
+Result: [`layout:LiveMobTimer`](types.md#livemobtimer). The timer and the mob's flags.
+
+## live_mob_timer_set
+
+Set one timer on a local mob. Returns whether it changed.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 534 | 1.150 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_mob_timer_set(uint64_t ctx, uint64_t entity, uint32_t timer, int32_t ticks);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A living vanilla mob in a loaded chunk. |
+| `timer` | `u32` | 1 vex life limit, 2 endermite lifetime, 3 allay duplication cooldown. |
+| `ticks` | `i32` | Nonnegative ticks. Endermites allow up to 2400. Use -1 to remove a vex's limit or hold an allay's cooldown. |
+
+Returns 1 for yes and 0 for no.
+
+## live_creeper_fuse
+
+Read a local creeper's fuse.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 535 | 1.150 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_creeper_fuse(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A living vanilla creeper in a loaded chunk. |
+
+Result: [`layout:LiveCreeperFuse`](types.md#livecreeperfuse). The current fuse and flags.
+
+## live_creeper_fuse_edit
+
+Change a creeper's fuse. Returns whether it changed. The next tick handles the countdown and any explosion.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 536 | 1.150 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_creeper_fuse_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A living vanilla creeper in a loaded chunk. |
+| `patch` | [`layout:LiveCreeperEdit`](types.md#livecreeperedit) | One checked change to the fuse. |
+
+Returns 1 for yes and 0 for no.
+
+## live_bee_timers
+
+Read a local bee's timers.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 537 | 1.150 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_bee_timers(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A living vanilla bee in a loaded chunk. |
+
+Result: [`layout:LiveBeeTimers`](types.md#livebeetimers). The bee's current counters and flags.
+
+## live_bee_timers_edit
+
+Change a bee's timers in place. Returns whether anything changed. Giving nectar resets the time without it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 538 | 1.150 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_bee_timers_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A living vanilla bee in a loaded chunk. |
+| `patch` | [`layout:LiveBeeEdit`](types.md#livebeeedit) | One checked change to the bee. |
+
+Returns 1 for yes and 0 for no.

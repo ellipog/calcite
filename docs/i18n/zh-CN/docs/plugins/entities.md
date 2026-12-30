@@ -133,6 +133,62 @@ pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiE
 
 每个 `Reputation` 保留原始点数。`weighted()` 对 `major_negative`、`minor_negative`、`minor_positive`、`major_positive` 和 `trading` 分别按 −5、−1、1、5 和 1 加权求和，返回 `i64` 类型的分数。交易价格还受交易内容和其他效果影响。
 
+## 生物转化 {#mob-conversions}
+
+`calcite.conversions` 仅供获得 `live` 权限的原生插件使用。目标必须是完全加载的区块内仍存活的本地原版生物。`live_conversion_state` 读取一种转化的状态，不推进计时，也不抽取随机数。`live_conversion_edit` 立即应用修改，只有状态发生变化时才返回 `true`。保护规则可阻止修改。目标正忙时返回 `conflict`。
+
+下例将正在治疗的僵尸村民的剩余治疗时间限制在 100 刻以内，并保留玩家的 UUID。
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.conversions.{Conversion, ConversionTrack}
+
+pub fn adjust_conversion(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+    let cure = try Conversion.read(ctx, entity, ConversionTrack.Cure)
+    let left = cure.remaining else return false
+    if left <= 100 { return false }
+    return try Conversion.retime_cure(ctx, entity, 100)
+}
+```
+
+未开始倒计时或处于僵尸化过程时，`remaining` 为 `none`。传给 SDK 的刻数不能为负。倒计时为零表示下一个满足条件的游戏刻就会尝试转化。仍须通过正常的生成检查。
+
+`water` 适用于眼睛浸在水中的 `zombie`、`husk` 和 `frostbite`。`powder_snow` 适用于身处细雪中且未穿戴防冻装备的 `skeleton`、`zombie`、`husk` 和 `drowned`。传入 `none` 可停止转化并清除暴露记录。禁用 AI 会暂停这两种转化。脱离相应环境后，下一个 AI 刻会清除该转化的进度。
+
+`cure` 可开始治疗 `zombie_villager` 或调整剩余时间。禁用 AI 后治疗仍会继续。只有开始治疗时才会移除虚弱并施加力量效果。用 `quiet` 可关闭开始治疗的音效。力量效果有独立的持续时间。治疗途中重新加载该生物会再次施加治疗开始时的效果，力量的持续时间可能会延长。
+
+`credit` 可在治疗过程中更改记录的玩家。向 `cure` 或 `credit` 传入 `none` 可清除玩家记录。全为零的 UUID 仍算作已指定玩家。`retime_cure` 保留原玩家，若尚未开始治疗则在不指定玩家的情况下开始。`stop_cure` 停止治疗并清除玩家记录。
+
+对 `piglin`、`piglin_brute` 和 `hoglin`，`zombification` 可设置已经过的刻数（0 到 300）、免疫状态或两者。`running` 取决于生物脚下的生物群系、AI 和免疫状态。达到 300 后，下一个满足条件的游戏刻会触发转化。若生物处于安全的生物群系中或具有免疫力，下一个 AI 刻会将计数归零。
+
+## 生物计时 {#mob-timers}
+
+`calcite.mob_timers` 与生物转化使用相同的 `live` 权限和保护规则。选中的字段会立即同时更新，只有发生变化时才返回 `true`。下例熄灭手动点燃的引信并将进度清零。
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.mob_timers.{CreeperFuse, FuseEdit}
+
+pub fn adjust_fuse(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+    let fuse = try CreeperFuse.read(ctx, entity)
+    if not fuse.ignited { return false }
+    let edit = FuseEdit { elapsed: some(0), ignited: some(false) }
+    return try edit.apply(ctx, entity)
+}
+```
+
+只清除 `ignited` 会让苦力怕开始收缩，AI 可以再次触发膨胀。禁用 AI 后引信仍会计时，爆炸由正常的游戏刻触发。`elapsed` 不能超过修改后的 `duration`（1 到 32767 刻）。进度和方向不会保存。高压状态会使基础半径（0 到 64）翻倍。
+
+向 `MobTimer.limit_vex` 传入 `none` 可取消恼鬼的生存时限。`age_endermite` 设置末影螨已存活的刻数。只有持久保留会暂停计数。达到 2400 后，即使要求持久保留或禁用了 AI，下一刻仍会移除末影螨。`cooldown_allay` 设为 -1 可暂停悦灵复制，设为 0 则允许复制。`reset_allay` 将冷却时间设为 6000 刻。
+
+用 `BeeTimers.read` 和 `BeeEdit` 读取和修改蜜蜂的状态。将 `nectar` 设为 `true` 会把 `without_nectar` 清零。携带花蜜时该值不能为正。将 `anger_ticks` 清零会保留当前目标，AI 仍可让蜜蜂再次发怒。禁用 AI 后，蜇刺后和无花蜜的计时暂停，进巢倒计时仍会继续。当愤怒时间为正数时，结束时刻也必须为正数且在 `i64` 的范围内。
+
+| SDK 类型 | 读取 | 修改 |
+| --- | --- | --- |
+| `CreeperFuse` | `live_creeper_fuse` | `live_creeper_fuse_edit` |
+| `MobTimer` | `live_mob_timer` | `live_mob_timer_set` |
+| `BeeTimers` | `live_bee_timers` | `live_bee_timers_edit` |
+
 ## 调用 {#calls}
 
 每个接受实体的调用在实体已不存在时还可能以 `stale_handle` 失败，在句柄不是实体句柄时还可能以 `bad_handle` 失败。进行更改的调用需要 `world_write`。一次调用中生成的实体，可以在同一次调用的后面部分更改。

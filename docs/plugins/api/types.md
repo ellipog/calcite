@@ -2032,3 +2032,86 @@ Void damage for living entities in one loaded world. 16 bytes, aligned to 8.
 | `offset` | `f64` | 0 | Height relative to the build floor. Negative values put the line below the floor. The default is -64. Damage applies strictly below the line. |
 | `amount` | `f32` | 8 | Damage per hit before ordinary damage rules. Zero skips the hit. |
 | `enabled` | `u32` | 12 | 1 when the rule is enabled, 0 when disabled. |
+
+### LiveConversion
+
+One conversion track on a living mob. A running timer can have zero ticks left. 32 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `player_most` | `u64` | 0 | The high half of the player UUID for the cure, or zero. |
+| `player_least` | `u64` | 8 | The low half of the player UUID for the cure, or zero. |
+| `elapsed` | `i32` | 16 | Exposure ticks for water, powder snow or zombification, and zero for a cure. Exposure can be -1 when clear. |
+| `remaining` | `i32` | 20 | Ticks on the running countdown, or -1 for an idle track or zombification. |
+| `flags` | `u32` | 24 | Bits 1 running, 2 immune to zombification, 4 AI disabled, 8 cure player present, 16 exposed. For zombification, running means the mob qualifies here now. |
+| `reserved` | `u32` | 28 | Zero. |
+
+### LiveConversionEdit
+
+Change selected fields of one conversion track. Unselected fields must be zero. 24 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `player_most` | `u64` | 0 | The high half of the cure player's UUID. |
+| `player_least` | `u64` | 8 | The low half of the cure player's UUID. |
+| `ticks` | `i32` | 16 | Countdown ticks, -1 to stop and clear exposure, or 0 to 300 elapsed ticks for zombification. |
+| `fields` | `u32` | 20 | Bits 1 set ticks, 2 set or clear cure player, 4 player present, 8 set immunity, 16 immune, 32 quiet cure start. A cure needs a running timer to keep a player. |
+
+### LiveMobTimer
+
+One mob timer. The meaning of ticks depends on the kind of timer. 8 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `ticks` | `i32` | 0 | Ticks left on a vex's life limit, ticks lived by an endermite or an allay's duplication cooldown. |
+| `flags` | `u32` | 4 | Bits 1 timer present, 2 persistence required, 4 allay ready to duplicate, 8 AI disabled. A vex with no limit reports zero ticks and clears bit 1. |
+
+### LiveCreeperFuse
+
+A creeper's current fuse, before its next tick. 24 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `elapsed` | `i32` | 0 | Ticks already spent swelling. A fall can leave this negative on a short fuse. |
+| `duration` | `i32` | 4 | Ticks at which the creeper explodes. |
+| `radius` | `i32` | 8 | Base explosion radius, before power doubles it. |
+| `direction` | `i32` | 12 | Current swelling direction. |
+| `flags` | `u32` | 16 | Bits 1 ignited, 2 powered, 4 AI disabled. |
+| `reserved` | `u32` | 20 | Zero. |
+
+### LiveCreeperEdit
+
+Change a creeper's fuse in place. Fields left out must be zero. 16 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `elapsed` | `i32` | 0 | Elapsed ticks from zero through the resulting duration. |
+| `duration` | `i32` | 4 | Fuse duration from 1 to 32767 ticks. |
+| `radius` | `i32` | 8 | Base radius from 0 to 64. |
+| `fields` | `u32` | 12 | Bits 1 set elapsed, 2 set duration, 4 set radius, 8 set ignition, 16 ignited, 32 set power, 64 powered. Clearing ignition also starts defusing. |
+
+### LiveBeeTimers
+
+A bee's counters and flags before its next tick. 24 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `without_nectar` | `i32` | 0 | Ticks without nectar since pollination. |
+| `hive_delay` | `i32` | 4 | Ticks until the bee may enter a hive. |
+| `crops` | `i32` | 8 | Crops grown since pollination. |
+| `since_sting` | `i32` | 12 | Ticks since the bee stung. |
+| `anger_ticks` | `i32` | 16 | Remaining anger in ticks, at most 2147483647. |
+| `flags` | `u32` | 20 | Bits 1 nectar, 2 stung, 4 rolling, 8 pollinating, 16 AI disabled. |
+
+### LiveBeeEdit
+
+Change a bee's counters and flags together. Unselected fields must be zero. 24 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `without_nectar` | `i32` | 0 | Nonnegative ticks without nectar. Use zero if the bee will have nectar. |
+| `hive_delay` | `i32` | 4 | Nonnegative delay before entering a hive. |
+| `crops` | `i32` | 8 | Nonnegative crop count. |
+| `since_sting` | `i32` | 12 | Ticks since stinging from 0 to 1200. |
+| `anger_ticks` | `i32` | 16 | Nonnegative ticks of anger. Zero ends the timer without changing the target. |
+| `fields` | `u32` | 20 | Bits 1 set ticks without nectar, 2 set hive delay, 4 set crops, 8 set sting ticks, 16 set anger, 32 set nectar, 64 nectar present, 128 set stung, 256 stung. |

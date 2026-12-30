@@ -2933,3 +2933,155 @@ int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* ou
 | `entity` | [`handle:entity`](README.md#handles) | En entitet i valfri inläst värld. |
 
 Resultat: `bytes`. Samma sammansatta tagg och storleksgräns som för `entity_weapon`. Läs med `AttackWeapon.live`.
+
+## live_conversion_state
+
+Läser en typ av omvandling hos en lokal varelse.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 531 | 1.150 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_conversion_state(uint64_t ctx, uint64_t entity, uint32_t track, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levande varelse från grundspelet i en inläst chunk. |
+| `track` | `u32` | 1 vatten, 2 pudersnö, 3 botande av en zombiebybo, 4 zombifiering. |
+
+Resultat: [`layout:LiveConversion`](types.md#liveconversion). Aktuell timer, exponering och flaggor.
+
+## live_conversion_edit
+
+Ändrar omvandlingen hos en lokal varelse direkt. Returnerar om något ändrades. Om varelsen omvandlas avgörs fortfarande under en vanlig tick.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 532 | 1.150 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_conversion_edit(uint64_t ctx, uint64_t entity, uint32_t track, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levande varelse från grundspelet i en inläst chunk. |
+| `track` | `u32` | 1 vatten, 2 pudersnö, 3 botande av en zombiebybo, 4 zombifiering. |
+| `patch` | [`layout:LiveConversionEdit`](types.md#liveconversionedit) | En kontrollerad ändring för den här typen av omvandling. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_mob_timer
+
+Läser en tidtagare för en lokal varelse.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 533 | 1.150 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_mob_timer(uint64_t ctx, uint64_t entity, uint32_t timer, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levande varelse från grundspelet i en inläst chunk. |
+| `timer` | `u32` | 1 livstidsgräns för vex, 2 förfluten livstid för endermite, 3 väntetid tills en allay kan skapa en kopia. |
+
+Resultat: [`layout:LiveMobTimer`](types.md#livemobtimer). Tidtagaren och varelsens flaggor.
+
+## live_mob_timer_set
+
+Ställer in en tidtagare för en lokal varelse. Returnerar om den ändrades.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 534 | 1.150 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_mob_timer_set(uint64_t ctx, uint64_t entity, uint32_t timer, int32_t ticks);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levande varelse från grundspelet i en inläst chunk. |
+| `timer` | `u32` | 1 livstidsgräns för vex, 2 förfluten livstid för endermite, 3 väntetid tills en allay kan skapa en kopia. |
+| `ticks` | `i32` | Minst noll tick. En endermite tillåter upp till 2400. Använd -1 för att ta bort gränsen för en vex eller pausa väntetiden för en allay. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_creeper_fuse
+
+Läser stubinen på en lokal creeper.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 535 | 1.150 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_creeper_fuse(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levande creeper från grundspelet i en inläst chunk. |
+
+Resultat: [`layout:LiveCreeperFuse`](types.md#livecreeperfuse). Stubinens aktuella tillstånd och flaggor.
+
+## live_creeper_fuse_edit
+
+Ändrar stubinen på en creeper. Returnerar om något ändrades. Nästa tick hanterar nedräkningen och en eventuell explosion.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 536 | 1.150 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_creeper_fuse_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levande creeper från grundspelet i en inläst chunk. |
+| `patch` | [`layout:LiveCreeperEdit`](types.md#livecreeperedit) | En ändring av stubinen som kontrolleras i sin helhet. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_bee_timers
+
+Läser tidtagarna för ett lokalt bi.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 537 | 1.150 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_bee_timers(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ett levande bi från grundspelet i en inläst chunk. |
+
+Resultat: [`layout:LiveBeeTimers`](types.md#livebeetimers). Biets aktuella räknare och flaggor.
+
+## live_bee_timers_edit
+
+Ändrar biets tidtagare direkt. Returnerar om något ändrades. När biet får nektar nollställs tiden utan nektar.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 538 | 1.150 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_bee_timers_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ett levande bi från grundspelet i en inläst chunk. |
+| `patch` | [`layout:LiveBeeEdit`](types.md#livebeeedit) | En ändring av biet som kontrolleras i sin helhet. |
+
+Returnerar 1 för ja och 0 för nej.

@@ -2933,3 +2933,155 @@ int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* ou
 | `entity` | [`handle:entity`](README.md#handles) | Eine Entität in einer beliebigen geladenen Welt. |
 
 Ergebnis: `bytes`. Derselbe Verbund und dieselbe Größenbegrenzung wie bei `entity_weapon`. Zum Lesen dient `AttackWeapon.live`.
+
+## live_conversion_state
+
+Liest einen Umwandlungsvorgang bei einer lokalen Kreatur.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 531 | 1.150 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_conversion_state(uint64_t ctx, uint64_t entity, uint32_t track, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Eine lebende Vanilla-Kreatur in einem geladenen Chunk. |
+| `track` | `u32` | 1 Wasser, 2 Pulverschnee, 3 Heilung eines Zombiedorfbewohners, 4 Zombifizierung. |
+
+Ergebnis: [`layout:LiveConversion`](types.md#liveconversion). Aktueller Timer, Einwirkzeit und Flags.
+
+## live_conversion_edit
+
+Ändert die Umwandlung einer lokalen Kreatur sofort. Gibt zurück, ob sich etwas geändert hat. Ob die Kreatur sich umwandelt, entscheidet weiterhin der normale Tick.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 532 | 1.150 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_conversion_edit(uint64_t ctx, uint64_t entity, uint32_t track, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Eine lebende Vanilla-Kreatur in einem geladenen Chunk. |
+| `track` | `u32` | 1 Wasser, 2 Pulverschnee, 3 Heilung eines Zombiedorfbewohners, 4 Zombifizierung. |
+| `patch` | [`layout:LiveConversionEdit`](types.md#liveconversionedit) | Eine geprüfte Änderung für diesen Umwandlungsvorgang. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_mob_timer
+
+Liest einen Timer einer lokalen Kreatur.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 533 | 1.150 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_mob_timer(uint64_t ctx, uint64_t entity, uint32_t timer, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Eine lebende Vanilla-Kreatur in einem geladenen Chunk. |
+| `timer` | `u32` | 1 Zeitlimit eines Plagegeists, 2 bisherige Lebenszeit einer Endermite, 3 Wartezeit bis zur Verdopplung eines Hilfsgeists. |
+
+Ergebnis: [`layout:LiveMobTimer`](types.md#livemobtimer). Der Timer und die Flags der Kreatur.
+
+## live_mob_timer_set
+
+Setzt einen Timer einer lokalen Kreatur. Gibt zurück, ob sich der Wert geändert hat.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 534 | 1.150 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_mob_timer_set(uint64_t ctx, uint64_t entity, uint32_t timer, int32_t ticks);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Eine lebende Vanilla-Kreatur in einem geladenen Chunk. |
+| `timer` | `u32` | 1 Zeitlimit eines Plagegeists, 2 bisherige Lebenszeit einer Endermite, 3 Wartezeit bis zur Verdopplung eines Hilfsgeists. |
+| `ticks` | `i32` | Mindestens null Ticks. Endermiten erlauben bis zu 2400. Mit -1 hebst du das Zeitlimit eines Plagegeists auf oder pausierst die Wartezeit eines Hilfsgeists. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_creeper_fuse
+
+Liest den Zündstand eines lokalen Creepers.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 535 | 1.150 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_creeper_fuse(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein lebender Vanilla-Creeper in einem geladenen Chunk. |
+
+Ergebnis: [`layout:LiveCreeperFuse`](types.md#livecreeperfuse). Der aktuelle Zündstand und die Flags.
+
+## live_creeper_fuse_edit
+
+Ändert den Zündstand eines Creepers. Gibt zurück, ob sich etwas geändert hat. Der nächste Tick verarbeitet den Countdown und eine mögliche Explosion.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 536 | 1.150 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_creeper_fuse_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein lebender Vanilla-Creeper in einem geladenen Chunk. |
+| `patch` | [`layout:LiveCreeperEdit`](types.md#livecreeperedit) | Eine zusammenhängende, geprüfte Änderung der Zündung. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_bee_timers
+
+Liest die Timer einer lokalen Biene.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 537 | 1.150 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_bee_timers(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Eine lebende Vanilla-Biene in einem geladenen Chunk. |
+
+Ergebnis: [`layout:LiveBeeTimers`](types.md#livebeetimers). Die aktuellen Zähler und Flags der Biene.
+
+## live_bee_timers_edit
+
+Ändert die Timer einer Biene direkt. Gibt zurück, ob sich etwas geändert hat. Beim Geben von Nektar wird die Zeit ohne Nektar zurückgesetzt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 538 | 1.150 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_bee_timers_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Eine lebende Vanilla-Biene in einem geladenen Chunk. |
+| `patch` | [`layout:LiveBeeEdit`](types.md#livebeeedit) | Eine zusammenhängende, geprüfte Änderung der Biene. |
+
+Gibt 1 für ja und 0 für nein zurück.

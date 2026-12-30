@@ -2032,3 +2032,86 @@ Obrażenia od pustki dla żywych istot we wczytanym świecie. Rozmiar 16 B, wyr�
 | `offset` | `f64` | 0 | Wysokość względem dolnej granicy budowania. Wartości ujemne ustawiają próg obrażeń poniżej tej granicy. Wartość domyślna to -64. Obrażenia dotyczą tylko bytów poniżej progu. |
 | `amount` | `f32` | 8 | Obrażenia na uderzenie przed zastosowaniem zwykłych zasad. Zero pomija uderzenie. |
 | `enabled` | `u32` | 12 | 1 dla włączonej zasady, 0 dla wyłączonej. |
+
+### LiveConversion
+
+Stan jednego rodzaju przemiany żywego moba. Odliczanie może być aktywne nawet wtedy, gdy pozostało zero ticków. Rozmiar 32 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `player_most` | `u64` | 0 | Starsza połowa UUID gracza, któremu przypisano leczenie, lub zero. |
+| `player_least` | `u64` | 8 | Młodsza połowa UUID gracza, któremu przypisano leczenie, lub zero. |
+| `elapsed` | `i32` | 16 | Liczba ticków wystawienia na działanie wody, sypkiego śniegu lub warunków zombifikacji. Przy leczeniu wynosi zero. Po ustaniu ekspozycji może wynosić -1. |
+| `remaining` | `i32` | 20 | Liczba ticków pozostałych do końca odliczania lub -1, gdy odliczanie jest nieaktywne albo chodzi o zombifikację. |
+| `flags` | `u32` | 24 | Bity 1 trwa przemiana, 2 odporność na zombifikację, 4 wyłączona SI, 8 przypisany gracz leczący, 16 wystawienie na działanie otoczenia. Przy zombifikacji bit aktywności oznacza, że mob spełnia warunki w tym miejscu i w tej chwili. |
+| `reserved` | `u32` | 28 | Zero. |
+
+### LiveConversionEdit
+
+Zmienia wybrane pola jednego rodzaju przemiany. Pozostałe pola muszą mieć wartość zero. Rozmiar 24 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `player_most` | `u64` | 0 | Starsza połowa UUID gracza, któremu przypisano leczenie. |
+| `player_least` | `u64` | 8 | Młodsza połowa UUID gracza, któremu przypisano leczenie. |
+| `ticks` | `i32` | 16 | Liczba ticków odliczania. Wartość -1 zatrzymuje odliczanie i zeruje czas ekspozycji. Przy zombifikacji podaj od 0 do 300 ticków, które już upłynęły. |
+| `fields` | `u32` | 20 | Bity 1 ustaw ticki, 2 przypisz lub usuń gracza leczącego, 4 gracz przypisany, 8 ustaw odporność, 16 odporny, 32 rozpocznij leczenie bez dźwięku. Leczenie zachowuje przypisanie gracza tylko podczas aktywnego odliczania. |
+
+### LiveMobTimer
+
+Jeden licznik czasu moba. Znaczenie ticków zależy od rodzaju licznika. Rozmiar 8 B, wyrównanie do 4.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `ticks` | `i32` | 0 | Ticki pozostałe do końca życia dręczyciela, ticki przeżyte przez endermita lub czas oczekiwania na powielenie się otuszka. |
+| `flags` | `u32` | 4 | Bity 1 licznik obecny, 2 wymagana trwałość, 4 otuszek może się powielić, 8 SI wyłączona. Dręczyciel bez limitu życia zwraca zero ticków i zeruje bit 1. |
+
+### LiveCreeperFuse
+
+Stan lontu creepera przed następnym tickiem. Rozmiar 24 B, wyrównanie do 4.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `elapsed` | `i32` | 0 | Liczba ticków, przez które creeper już pęczniał. Przy krótkim loncie po upadku wartość może być ujemna. |
+| `duration` | `i32` | 4 | Liczba ticków, po której creeper wybucha. |
+| `radius` | `i32` | 8 | Podstawowy promień wybuchu przed podwojeniem przez naładowanie. |
+| `direction` | `i32` | 12 | Wskazuje, czy creeper pęcznieje, czy się kurczy. |
+| `flags` | `u32` | 16 | Bity 1 lont zapalony, 2 creeper naładowany, 4 SI wyłączona. |
+| `reserved` | `u32` | 20 | Zero. |
+
+### LiveCreeperEdit
+
+Zmienia stan lontu creepera na miejscu. Pominięte pola muszą mieć wartość zero. Rozmiar 16 B, wyrównanie do 4.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `elapsed` | `i32` | 0 | Liczba ticków, które upłynęły, od zera do nowego czasu palenia włącznie. |
+| `duration` | `i32` | 4 | Czas palenia lontu od 1 do 32767 ticków. |
+| `radius` | `i32` | 8 | Podstawowy promień od 0 do 64. |
+| `fields` | `u32` | 12 | Bity 1 ustaw czas, który upłynął, 2 ustaw czas palenia, 4 ustaw promień, 8 ustaw zapłon, 16 lont zapalony, 32 ustaw naładowanie, 64 creeper naładowany. Po zgaszeniu lontu creeper zaczyna się kurczyć. |
+
+### LiveBeeTimers
+
+Liczniki i flagi pszczoły przed następnym tickiem. Rozmiar 24 B, wyrównanie do 4.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `without_nectar` | `i32` | 0 | Ticki bez nektaru od zapylenia. |
+| `hive_delay` | `i32` | 4 | Ticki, po których pszczoła może wejść do ula. |
+| `crops` | `i32` | 8 | Liczba upraw, których wzrost pszczoła przyspieszyła od zapylenia. |
+| `since_sting` | `i32` | 12 | Ticki od użądlenia. |
+| `anger_ticks` | `i32` | 16 | Pozostały czas gniewu w tickach, najwyżej 2147483647. |
+| `flags` | `u32` | 20 | Bity 1 ma nektar, 2 już użądliła, 4 obraca się, 8 zapyla, 16 SI wyłączona. |
+
+### LiveBeeEdit
+
+Zmienia razem liczniki i flagi pszczoły. Niewybrane pola muszą mieć wartość zero. Rozmiar 24 B, wyrównanie do 4.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `without_nectar` | `i32` | 0 | Nieujemna liczba ticków bez nektaru. Podaj zero, jeśli po zmianie pszczoła będzie miała nektar. |
+| `hive_delay` | `i32` | 4 | Nieujemny czas oczekiwania na wejście do ula. |
+| `crops` | `i32` | 8 | Nieujemna liczba upraw. |
+| `since_sting` | `i32` | 12 | Liczba ticków od użądlenia, od 0 do 1200. |
+| `anger_ticks` | `i32` | 16 | Nieujemna liczba ticków gniewu. Zero kończy odliczanie i zachowuje cel. |
+| `fields` | `u32` | 20 | Bity 1 ustaw ticki bez nektaru, 2 ustaw czas oczekiwania na wejście do ula, 4 ustaw liczbę upraw, 8 ustaw ticki od użądlenia, 16 ustaw gniew, 32 ustaw stan nektaru, 64 ma nektar, 128 ustaw stan użądlenia, 256 już użądliła. |

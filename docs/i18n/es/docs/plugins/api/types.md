@@ -2032,3 +2032,86 @@ Daño del vacío a los seres vivos de un mundo cargado. 16 bytes, con alineació
 | `offset` | `f64` | 0 | Altura relativa al límite inferior de construcción. Los valores negativos sitúan el umbral por debajo de ese límite. El valor predeterminado es -64. Solo se recibe daño por debajo del umbral. |
 | `amount` | `f32` | 8 | Daño por golpe antes de aplicar las reglas habituales. Con cero se omite el golpe. |
 | `enabled` | `u32` | 12 | 1 si la regla está activa, 0 en caso contrario. |
+
+### LiveConversion
+
+Estado de una forma de conversión de una criatura viva. Una cuenta atrás activa puede tener cero ticks pendientes. 32 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `player_most` | `u64` | 0 | Mitad superior del UUID del jugador que cura al aldeano, o cero. |
+| `player_least` | `u64` | 8 | Mitad inferior del UUID del jugador que cura al aldeano, o cero. |
+| `elapsed` | `i32` | 16 | Ticks de exposición al agua, a la nieve en polvo o a la zombificación. Vale cero durante una cura y puede valer -1 al restablecer la exposición. |
+| `remaining` | `i32` | 20 | Ticks restantes de la cuenta atrás, o -1 si está inactiva o se trata de zombificación. |
+| `flags` | `u32` | 24 | Bits 1 en curso, 2 inmune a la zombificación, 4 IA desactivada, 8 jugador de la cura asignado, 16 en exposición. Para la zombificación, en curso indica que la criatura cumple las condiciones aquí y ahora. |
+| `reserved` | `u32` | 28 | Cero. |
+
+### LiveConversionEdit
+
+Cambia los campos seleccionados de una forma de conversión. Los demás deben valer cero. 24 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `player_most` | `u64` | 0 | Mitad superior del UUID del jugador que cura al aldeano. |
+| `player_least` | `u64` | 8 | Mitad inferior del UUID del jugador que cura al aldeano. |
+| `ticks` | `i32` | 16 | Ticks de la cuenta atrás, -1 para detenerla y borrar la exposición, o de 0 a 300 ticks transcurridos para la zombificación. |
+| `fields` | `u32` | 20 | Bits 1 fijar ticks, 2 asignar o quitar el jugador de la cura, 4 jugador asignado, 8 fijar inmunidad, 16 inmune, 32 iniciar la cura en silencio. Solo una cura con la cuenta atrás activa puede conservar al jugador asignado. |
+
+### LiveMobTimer
+
+Un temporizador de una criatura. El significado de los ticks depende del tipo de temporizador. 8 bytes, con alineación de 4.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `ticks` | `i32` | 0 | Ticks de vida que le quedan a un vex, ticks que ha vivido un endermite o tiempo de espera de un allay para duplicarse. |
+| `flags` | `u32` | 4 | Bits 1 hay temporizador, 2 se requiere persistencia, 4 el allay puede duplicarse, 8 IA desactivada. Un vex sin límite devuelve cero ticks y deja el bit 1 a cero. |
+
+### LiveCreeperFuse
+
+Estado de la mecha de un creeper antes del siguiente tick. 24 bytes, con alineación de 4.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `elapsed` | `i32` | 0 | Ticks que el creeper lleva hinchándose. Una caída puede dejar un valor negativo si la mecha es corta. |
+| `duration` | `i32` | 4 | Número de ticks al que explota el creeper. |
+| `radius` | `i32` | 8 | Radio base de la explosión antes de que la carga lo duplique. |
+| `direction` | `i32` | 12 | Sentido en el que cambia la hinchazón. |
+| `flags` | `u32` | 16 | Bits 1 mecha encendida, 2 creeper cargado, 4 IA desactivada. |
+| `reserved` | `u32` | 20 | Cero. |
+
+### LiveCreeperEdit
+
+Modifica la mecha del creeper al instante. Los campos que se omitan deben valer cero. 16 bytes, con alineación de 4.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `elapsed` | `i32` | 0 | Ticks transcurridos, desde cero hasta la duración resultante, ambos incluidos. |
+| `duration` | `i32` | 4 | Duración de la mecha, de 1 a 32767 ticks. |
+| `radius` | `i32` | 8 | Radio base de 0 a 64. |
+| `fields` | `u32` | 12 | Bits 1 fijar tiempo transcurrido, 2 fijar duración, 4 fijar radio, 8 fijar encendido, 16 mecha encendida, 32 fijar carga, 64 cargado. Al apagar la mecha, el creeper empieza a deshincharse. |
+
+### LiveBeeTimers
+
+Contadores e indicadores de una abeja antes del siguiente tick. 24 bytes, con alineación de 4.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `without_nectar` | `i32` | 0 | Ticks sin néctar desde la polinización. |
+| `hive_delay` | `i32` | 4 | Ticks que faltan para que pueda entrar en una colmena. |
+| `crops` | `i32` | 8 | Número de cultivos que ha hecho crecer desde la polinización. |
+| `since_sting` | `i32` | 12 | Ticks desde que picó la abeja. |
+| `anger_ticks` | `i32` | 16 | Ticks de enfado restantes, hasta 2147483647. |
+| `flags` | `u32` | 20 | Bits 1 lleva néctar, 2 ya ha picado, 4 está girando, 8 está polinizando, 16 IA desactivada. |
+
+### LiveBeeEdit
+
+Cambia a la vez los contadores e indicadores de una abeja. Los campos sin seleccionar deben valer cero. 24 bytes, con alineación de 4.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `without_nectar` | `i32` | 0 | Ticks sin néctar, de cero en adelante. Usa cero si la abeja va a llevar néctar. |
+| `hive_delay` | `i32` | 4 | Espera de cero o más ticks antes de entrar en una colmena. |
+| `crops` | `i32` | 8 | Cantidad de cultivos igual o superior a cero. |
+| `since_sting` | `i32` | 12 | Ticks desde la picadura, de 0 a 1200. |
+| `anger_ticks` | `i32` | 16 | Ticks de enfado, de cero en adelante. Cero detiene el temporizador y conserva el objetivo. |
+| `fields` | `u32` | 20 | Bits 1 fijar ticks sin néctar, 2 fijar espera para la colmena, 4 fijar cultivos, 8 fijar ticks desde la picadura, 16 fijar enfado, 32 fijar néctar, 64 lleva néctar, 128 fijar si ha picado, 256 ya ha picado. |

@@ -133,6 +133,62 @@ pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiE
 
 Każda wartość `Reputation` zawiera surowe punkty. `weighted()` przypisuje wagę −5 polu `major_negative`, −1 polu `minor_negative`, 1 polu `minor_positive`, 5 polu `major_positive` i 1 polu `trading`. Wynik ma typ `i64`. Ceny zależą też od oferty i innych efektów.
 
+## Przemiany mobów {#mob-conversions}
+
+Używaj `calcite.conversions` w natywnej wtyczce z uprawnieniem `live`. Celem musi być żywy, lokalny mob z podstawowej wersji gry w całkowicie wczytanym chunku. `live_conversion_state` odczytuje stan jednego rodzaju przemiany bez przesuwania licznika ani losowania liczb. `live_conversion_edit` wprowadza zmianę od razu i zwraca `true` tylko wtedy, gdy coś się zmieniło. Ochrona może zablokować zmianę. Zajęty cel powoduje błąd `conflict`.
+
+Przykład skraca pozostały czas trwającego leczenia do maksymalnie 100 ticków i zachowuje UUID gracza.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.conversions.{Conversion, ConversionTrack}
+
+pub fn adjust_conversion(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+    let cure = try Conversion.read(ctx, entity, ConversionTrack.Cure)
+    let left = cure.remaining else return false
+    if left <= 100 { return false }
+    return try Conversion.retime_cure(ctx, entity, 100)
+}
+```
+
+Gdy odliczanie jest nieaktywne lub chodzi o zombifikację, `remaining` ma wartość `none`. SDK przyjmuje nieujemną liczbę ticków. Gdy licznik wskazuje zero, gra podejmie próbę przemiany w następnym ticku, w którym będą spełnione warunki. Nadal obowiązują zwykłe reguły pojawiania się mobów.
+
+`water` sprawdza, czy `zombie`, `husk` lub `frostbite` ma oczy pod wodą. `powder_snow` sprawdza, czy `skeleton`, `zombie`, `husk` lub `drowned` znajduje się w sypkim śniegu bez wyposażenia chroniącego przed zamarzaniem. Przekaż `none`, aby zatrzymać odliczanie i wyzerować czas ekspozycji. Wyłączenie SI wstrzymuje obie przemiany. Po ustaniu ekspozycji następny tick SI zeruje postęp danej przemiany.
+
+`cure` rozpoczyna leczenie `zombie_villager` lub zmienia pozostały czas. Leczenie trwa nawet przy wyłączonej SI. Tylko rozpoczęcie leczenia usuwa Osłabienie i nadaje Siłę. Użyj `quiet`, aby wyciszyć dźwięk rozpoczęcia. Siła ma własny czas działania. Ponowne wczytanie moba w trakcie leczenia ponownie nakłada efekty początkowe i może przedłużyć działanie Siły.
+
+`credit` pozwala zmienić gracza, któremu przypisano trwające leczenie. W `cure` i `credit` wartość `none` usuwa przypisanie. UUID złożony z samych zer też liczy się jako podany. `retime_cure` zachowuje gracza lub rozpoczyna leczenie bez przypisywania go komukolwiek. `stop_cure` przerywa leczenie i usuwa przypisanie.
+
+Dla `piglin`, `piglin_brute` i `hoglin` metoda `zombification` ustawia liczbę ticków, które upłynęły (od 0 do 300), odporność lub obie wartości. `running` zależy od biomu pod stopami moba, jego SI i odporności. Po osiągnięciu 300 kolejny tick spełniający warunki wyzwala przemianę. W bezpiecznym biomie lub przy odporności następny tick SI zeruje licznik.
+
+## Liczniki czasu mobów {#mob-timers}
+
+W `calcite.mob_timers` obowiązują te same zasady dostępu `live` i ochrony co przy przemianach. Wybrane pola zmieniają się razem i od razu. Wywołanie zwraca `true` tylko wtedy, gdy coś się zmieniło. Przykład gasi ręcznie zapalony lont i zeruje czas palenia.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.mob_timers.{CreeperFuse, FuseEdit}
+
+pub fn adjust_fuse(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+    let fuse = try CreeperFuse.read(ctx, entity)
+    if not fuse.ignited { return false }
+    let edit = FuseEdit { elapsed: some(0), ignited: some(false) }
+    return try edit.apply(ctx, entity)
+}
+```
+
+Wyłączenie samej flagi `ignited` sprawia, że creeper zaczyna się kurczyć. SI może ponownie wywołać pęcznienie. Lont pali się nawet przy wyłączonej SI. O wybuchu decyduje zwykły tick. `elapsed` nie może przekraczać nowej wartości `duration` (od 1 do 32767 ticków). Postęp i kierunek nie są zapisywane. Naładowanie podwaja podstawowy promień (od 0 do 64).
+
+Przekaż `none` do `MobTimer.limit_vex`, aby usunąć limit życia. `age_endermite` ustawia liczbę ticków przeżytych przez endermita. Tylko trwałość wstrzymuje licznik. Po osiągnięciu 2400 następny tick usuwa endermita nawet przy włączonej trwałości lub wyłączonej SI. W `cooldown_allay` wartość -1 wstrzymuje powielanie, a 0 na nie pozwala. `reset_allay` ustawia czas oczekiwania na 6000 ticków.
+
+Dla pszczół użyj `BeeTimers.read` i `BeeEdit`. Ustawienie `nectar` na `true` zeruje `without_nectar`. Jeśli pszczoła ma nektar, wartość dodatnia jest niedozwolona. Wyzerowanie `anger_ticks` pozostawia cel bez zmian. SI może ponownie rozgniewać pszczołę. Po wyłączeniu SI liczniki czasu od użądlenia i czasu bez nektaru zatrzymują się. Czas oczekiwania na wejście do ula nadal maleje. Gdy czas gniewu jest dodatni, czas gry w chwili zakończenia gniewu też musi być dodatni i mieścić się w typie `i64`.
+
+| Typ SDK | Odczyt | Zmiana |
+| --- | --- | --- |
+| `CreeperFuse` | `live_creeper_fuse` | `live_creeper_fuse_edit` |
+| `MobTimer` | `live_mob_timer` | `live_mob_timer_set` |
+| `BeeTimers` | `live_bee_timers` | `live_bee_timers_edit` |
+
 ## Wywołania {#calls}
 
 Każda funkcja, która przyjmuje uchwyt bytu, może też zwrócić `stale_handle`, jeśli byt już nie istnieje, lub `bad_handle`, jeśli uchwyt nie wskazuje na byt. Funkcje wprowadzające zmiany wymagają uprawnienia `world_write`. Przywołany byt możesz modyfikować jeszcze w tym samym wywołaniu wtyczki.
