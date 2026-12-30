@@ -490,6 +490,8 @@ In den folgenden Fällen entfällt die Abfrage.
 - Direkt eingebettete Tabellen und der im Tresor angezeigte Gegenstand.
 - Ziehungen und Tötungen durch eigene Aufrufe einer [Live-Instanz](live-instance.md).
 
+Mit [`loot_table_add`](registries.md#loot-tables) kannst du Tabellen Pools hinzufügen, auch den hier genannten.
+
 Die Registrierung von Vanilla-Tabellen unter `blocks/`, `chests/`, `barrels/`, `dispensers/` oder `pots/` ergibt `unsupported`. Ausnahmen sind die Tresorbelohnungen `minecraft:chests/trial_chambers/reward` und `minecraft:chests/trial_chambers/reward_ominous`. Der Server kann nicht erkennen, wo ein Datenpaket seine eigenen Tabellen auswertet. Eine solche Registrierung wird daher auch geladen, wenn der Server die Tabelle nie abfragt.
 
 ## Handel {#trades}
@@ -517,5 +519,28 @@ fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiErro
 ```
 
 `read_offers` liefert unabhängige Kopien in der Reihenfolge der Ziehung. Die Anzahl pro `TradeItem` liegt zwischen 1 und 99. Bei der Bezahlung müssen die angegebenen Komponenten genau übereinstimmen. Nur beim Ergebnis lässt sich eine Komponente mit einem leeren Verbund unter einem Schlüssel mit dem Präfix `!` entfernen. `write_offers` prüft die gespeicherten Zahlen und begrenzt sowohl die kodierte Größe als auch den angerechneten Speicherbedarf auf je 1 MiB. Der Server prüft die Namen der Gegenstände und Komponenten und berechnet den Preis für den Kunden.
+
+`offer.adjusted_buy(ctx)` liefert die erste Zahlung mit dem gespeicherten Auf- oder Abschlag. `offer.villager_buy(ctx, 10, some(0))` rechnet für einen Kunden mit Ruf 10 und Held des Dorfes I. Ohne Effekt entfällt das letzte Argument. Beide liefern eine Kopie unter Berücksichtigung von Nachfrage und Stapelgrenze. Die zweite Zahlung bleibt gleich. Sie prüfen keinen Vorrat und öffnen kein Menü. Beide rufen `trade_price` mit einem Angebot auf.
+
+Mit `offer.keep_special_price = true` bleibt `special_price` bei Kundenwechsel und Auffüllung erhalten. Ruf und Held des Dorfes bewirken dann weder Aufschläge noch Rabatte. Die Nachfrage kann den Preis weiterhin ändern. Mit einem Multiplikator von null entfällt auch das.
+
+Bevor du dich auf `keep_special_price` oder `trade_price` verlässt, prüfe, ob `ctx.abi_version()` mindestens `0x1008c` (API `1.140`) zurückgibt. Ältere Server akzeptieren eine `api_version` mit derselben Hauptversion. Sie verwerfen das Flag schon beim Ziehen des Angebots. Dadurch kann der nächste Kunde den Sonderpreis unbemerkt ändern. Auch Vanilla ignoriert das Flag.
+
+Für eine Preisabfrage in einer Region übergibst du den `i64`-Wert von `weighted()` direkt an `villager_buy`. Dieses Beispiel geht davon aus, dass der Kunde den Effekt „Held des Dorfes“ nicht hat. Gibt es keinen Dorfklatsch oder keinen Eintrag für den Kunden, ist der Ruf null. Lesefehler werden weitergegeben.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, STATUS_UNSUPPORTED, Uuid}
+import calcite.gossip.{VillagerGossip}
+import calcite.trade_offers.{TradeItem, TradeOffer}
+
+pub fn customer_quote(ctx: RegionCtx, villager: Entity, customer: Uuid, offer: TradeOffer) -> TradeItem ! AbiError {
+    if (try ctx.abi_version()) < 0x1008c { fail AbiError { code: STATUS_UNSUPPORTED } }
+    var reputation: i64 = 0
+    if let saved = try VillagerGossip.read(ctx, villager) {
+        if let points = saved.by_target.get(customer) { reputation = points.weighted() }
+    }
+    return try offer.villager_buy(ctx, reputation)
+}
+```
 
 Weitere Informationen findest du in der Referenz zu [Provider-Funktionen](api/provider.md) und [Providern](api/providers.md).

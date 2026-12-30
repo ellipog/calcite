@@ -380,7 +380,7 @@ What the server calls a live instance for, beside the calls every plugin gets.
 | `map_mark_check` | 46 | A map someone carries in a hand was drawn anew where one of the plugin's marks is, `checkBanners`: the plugin may change it with `live_map_mark` or take it off with `live_map_unmark` where what it stood for isn't there any more. It comes by the column of blocks the mark was put at, soon after that's drawn, for a map that isn't locked and in a dimension without a ceiling. Input: the world's handle as a little-endian `u64`, the map's ID as a little-endian `i32`, the mark's key with its length before it as a little-endian `u32`, then its data. No answer. |
 | `container_fits` | 60 | `container_may` for a stack to put, asked once for every slot: which of those `container_read` gives the stack may go into, by `canPlaceItem` and `canPlaceItemThroughFace`. Input as for `container_read`, then the stack. Answer the byte 1, then the numbers of those slots as little-endian `u32`s in any order, none where it goes into none. Leave out a slot with no room for it now, which nothing would go into anyway: a hopper asks this first, and reads the container only where there's a slot. Where the block is no container at that side, answer the byte 1 alone. A plugin that answers nothing, or 0, is asked `container_may` for each slot instead from then on, till its instance starts anew, so answer it for all of the plugin's containers or for none. |
 | `storage_read` | 61 | Another plugin's live instance reads the resource storage of the plugin's block whose definition has `storage`, with `live_storage_read`. Input: the world's handle as a little-endian `u64`, X, Y and Z as little-endian `i32`s, the block state as a little-endian `u32`, the side as a little-endian `u32` (6 where none is named), and the resource kind as a little-endian `u32` (`StorageKind`). Answer nothing where the block has no storage of that kind at that side, else the byte 1, then each view with its length before it as a little-endian `u32`: its variant's length as a little-endian `u32`, the variant, and its amount and capacity as little-endian `i64`s. A variant is empty for no resource, and always for energy; otherwise it is the resource's runtime ID as a little-endian `u32` followed, where it has components, by a nameless binary NBT compound. Amounts are item counts, fluid droplets (81000 to a bucket), or energy units. Every view, including empty ones, carries its capacity. |
-| `storage_move` | 62 | Another plugin's live instance puts a resource into, or takes it out of, the plugin's block whose definition has `storage`, with `live_storage_move`. Input as for `storage_read`, then the most to move as a little-endian `i64`, 1 to take or 0 to put as a little-endian `u32`, 1 to only report how much would move or 0 to move it as a little-endian `u32`, and the variant: as in `storage_read`, and empty only for energy. Only the same resource and components move. Compare components as NBT and not byte by byte, as their keys come in any order. Without components there's no compound, and an empty one isn't valid. Answer the amount moved, or that would move, as a little-endian `i64`. Change nothing when the simulate flag is 1. Check first and write last: a caller gets `not_found` when this call fails, even if the resource moved before that. |
+| `storage_move` | 62 | Another plugin's live instance puts a resource into, or takes it out of, the plugin's block whose definition has `storage`, with `live_storage_move`. Input as for `storage_read`, then the most to move as a little-endian `i64`, 1 to take or 0 to put as a little-endian `u32`, 1 to only report how much would move or 0 to move it as a little-endian `u32`, and the variant: as in `storage_read`, and empty only for energy. Only the same resource and components move. Compare components as NBT and not byte by byte, as their keys come in any order. Without components there's no compound, and an empty one isn't valid. Answer the amount moved, or that would move, as a little-endian `i64`. Change nothing when the simulate flag is 1. Check first and write last: a caller gets `service_failed` when this call fails, even if the resource moved before that. Answer 0 where nothing moves: no answer to a real move counts as a failure. |
 
 ### LiveWatch
 
@@ -689,6 +689,7 @@ The chunk generation stages a worldgen provider can replace or wrap.
 | `surface_and_carvers` | 3 | Applies the fused surface rules and carves caves and canyons. Value 4 is not a separate stage. |
 | `features` | 5 | Places features and structure pieces. |
 | `initial_mobs` | 6 | Spawns the chunk's first mobs. A wrapper can keep or suppress vanilla spawning and add entities, but cannot inspect or rewrite vanilla's mobs. |
+| `complete` | 9 | Makes one independent chunk on air, including its biomes and features. Only in the fresh worlds of the generator tools with the `complete_worldgen` feature. Calcite computes heightmaps. The tools skip vanilla initial spawning and compare entities supplied by the generator. |
 
 ### PathType
 
@@ -966,7 +967,7 @@ What moves an entity, `MoverType`.
 
 ### LiveField
 
-A number of an entity's that `live_entity_set` sets. One that says whether something is so is 0 or 1. Distances are in blocks.
+A numeric field of an entity. Flags are 0 or 1. Distances are in blocks.
 
 | Value | Number | Means |
 | --- | --- | --- |
@@ -1008,6 +1009,9 @@ A number of an entity's that `live_entity_set` sets. One that says whether somet
 | `damage_cooldown` | 80 | For how many more ticks a living entity takes only the damage past what last hurt it, `damageCooldownTime`: it counts while it's over 10. |
 | `needs_sync` | 81 | Whether its place and motion are sent at its next update, `needsSync`, though it may not be due one. |
 | `fishing_max_distance` | 82 | How far this fishing hook may be from its owner, in blocks, above 0 and up to 512. It starts at 32. The next tick or reel checks the new limit. |
+| `air_drag` | 83 | Read only. The fraction of vertical velocity kept in air, including the current drag modifier for living entities. |
+| `default_gravity` | 84 | Read only. Gravity in blocks per tick squared, whether or not it's turned off. Includes current attribute modifiers and a minecart's lower gravity in water. |
+| `gravity` | 85 | Read only. The same number, or 0 while gravity is turned off. Effects such as slow falling aren't included. |
 
 ### LiveSlot
 
@@ -1169,6 +1173,47 @@ The two special values for `ticks` in `server_pause_hold`.
 | --- | --- | --- |
 | `release` | 0 | Ends this plugin's hold. |
 | `until_released` | 4294967295 | Holds until the plugin releases it. |
+
+### NetPayloadKind
+
+What started a network callback. Later versions can add more cases, but an input that has one of these keeps it.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `task_start` | 1 | A configuration task starts. Its input lists the channels announced by the client, separated by NUL bytes. |
+| `task_reply` | 2 | A configuration task receives a channel as a protocol string followed by its payload. |
+| `login_declined` | 3 | The client declined a login query. The input is empty. |
+| `login_reply` | 4 | The client answered a login query. Its payload may be empty. |
+| `config_payload` | 5 | A channel received a payload in configuration outside its owner's running task. |
+| `play_payload` | 6 | A channel received a payload in play. |
+
+### SoundFlag
+
+What `flags` of `SoundOptions` is made of. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `seed` | 1 | Use `seed`, including zero. |
+| `inline` | 2 | Send the full definition, even for a sound the client knows by an ID. |
+| `range` | 4 | Use `range`. Needs `inline`. |
+
+### StatisticEdit
+
+A direct change to a player's statistic.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `set` | 1 | Replace the count with a nonnegative value. |
+| `increase` | 2 | Add a positive amount. |
+| `decrease` | 3 | Subtract a positive amount. |
+
+### LootAdd
+
+What `flags` of `loot_table_add` is made of. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `data_packs` | 1 | Also add the pools where one of the world's data packs supplies the table. |
 
 ## Layouts
 
@@ -1990,3 +2035,51 @@ A raider's membership in its world's raids. 32 bytes, aligned to 8.
 | `leader` | `u32` | 20 | 1 if it leads this wave. A patrol leader need not lead a wave. |
 | `active` | `u32` | 24 | 1 if its raid is running. It stays 1 for a while after the raid is over, and is 0 while the raid's center isn't loaded. |
 | `can_join` | `u32` | 28 | 1 if the mob allows recruitment. Its health, idle time and position still matter. |
+
+### BlockConditions
+
+The state, biome and climate at one loaded block. 24 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | The resolved biome's registry entry handle at this exact block. |
+| `temperature` | `f32` | 8 | Temperature after the biome's modifier and the height adjustment for this world's sea level. |
+| `downfall` | `f32` | 12 | The same biome's downfall, independent of current weather. |
+| `state` | `u32` | 16 | The runtime block-state ID. |
+| `suffocating` | `u32` | 20 | 1 if the block suffocates here, 0 otherwise. A shulker box must have its lid closed. |
+
+### LiveRayHit
+
+One contact with a block or a fluid along the line. 48 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `x` | `f64` | 0 | The X coordinate of the contact. |
+| `y` | `f64` | 8 | The Y coordinate of the contact. |
+| `z` | `f64` | 16 | The Z coordinate of the contact. |
+| `block_x` | `i32` | 24 | The X coordinate of the cell. |
+| `block_y` | `i32` | 28 | The Y coordinate of the cell. |
+| `block_z` | `i32` | 32 | The Z coordinate of the cell. |
+| `side` | `u32` | 36 | The side it met (0 down, 1 up, 2 north, 3 south, 4 west, 5 east). |
+| `fluid` | `u32` | 40 | 1 for a fluid, 0 for a block. |
+| `inside` | `u32` | 44 | 1 if the point one thousandth along the original line lies inside the shape, otherwise 0. When 1, that point is the reported contact. |
+
+### WorldVoid
+
+Void damage for living entities in one loaded world. 16 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `offset` | `f64` | 0 | Height relative to the build floor. Negative values put the line below the floor. The default is -64. Damage applies strictly below the line. |
+| `amount` | `f32` | 8 | Damage per hit before ordinary damage rules. Zero skips the hit. |
+| `enabled` | `u32` | 12 | 1 when the rule is enabled, 0 when disabled. |
+
+### SoundOptions
+
+Optional control over the sound variant, encoding and hearing distance. Set unused fields to zero. 16 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `seed` | `i64` | 0 | With bit 1, use this seed, including zero, without drawing from the level’s random sequence. |
+| `range` | `f32` | 8 | With bit 4, a finite nonnegative radius in blocks. Requires bit 2. |
+| `flags` | `u32` | 12 | Bits of `SoundFlag`: 1 for a seed, 2 to send the full definition even for a known ID, and 4 for a fixed range. Other bits are invalid. |

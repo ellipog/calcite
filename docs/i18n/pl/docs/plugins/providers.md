@@ -490,6 +490,8 @@ W poniższych przypadkach serwer nie wywołuje dostawcy.
 - Tabela zdefiniowana bezpośrednio w miejscu użycia i przedmiot wyświetlany przez skarbiec.
 - Łupy wylosowane przez [instancję live](live-instance.md) lub pochodzące z bytów, które zabiła w ramach własnych wywołań.
 
+Aby dodać pule do tabeli, także jednej z powyższych, użyj [`loot_table_add`](registries.md#loot-tables).
+
 Próba rejestracji dla tabeli z wersji Vanilla w `blocks/`, `chests/`, `barrels/`, `dispensers/` lub `pots/` zwraca `unsupported`. Wyjątkiem są nagrody ze skarbców `minecraft:chests/trial_chambers/reward` i `minecraft:chests/trial_chambers/reward_ominous`. Serwer nie wie, gdzie paczka danych korzysta z własnych tabel, więc rejestracja dla takiej tabeli powiedzie się, nawet jeśli serwer nigdy nie zapyta o nią dostawcy.
 
 ## Handel {#trades}
@@ -517,5 +519,28 @@ fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiErro
 ```
 
 `read_offers` zwraca niezależne kopie w kolejności losowania. Każdy `TradeItem` obejmuje od 1 do 99 sztuk. Składniki wskazane dla przedmiotów użytych do zapłaty muszą być dokładnie zgodne. Tylko w wyniku można usunąć składnik za pomocą pustego znacznika złożonego pod kluczem rozpoczynającym się od `!`. `write_offers` sprawdza zapisane liczby i stosuje limit 1 MiB osobno dla rozmiaru po zakodowaniu oraz naliczonego zużycia pamięci. Serwer sprawdza nazwy przedmiotów i składników oraz oblicza cenę dla klienta.
+
+`offer.adjusted_buy(ctx)` podaje pierwszy koszt z zapisaną korektą, a `offer.villager_buy(ctx, 10, some(0))` liczy go dla klienta z reputacją 10 i efektem Bohater wioski I. Pomiń ostatni argument, jeśli nie ma efektu. Obie metody zwracają kopię z uwzględnieniem popytu i limitu stosu. Nie zmieniają drugiego kosztu, nie sprawdzają zapasów ani nie otwierają menu. Obie metody wywołują `trade_price` dla jednej oferty.
+
+Ustaw `offer.keep_special_price = true`, aby zachować `special_price` przy zmianie klienta i uzupełnianiu zapasów. Reputacja i efekt Bohater wioski nie dadzą wtedy zniżek ani dopłat. Popyt nadal może zmienić cenę. Ustaw mnożnik na zero, aby go też pominąć.
+
+Zanim użyjesz `keep_special_price` lub `trade_price`, sprawdź, czy `ctx.abi_version()` zwraca co najmniej `0x1008c` (API `1.140`). Starsze serwery akceptują `api_version` z tym samym numerem wersji głównej. Odrzucają flagę już podczas losowania oferty, więc następny klient może zmienić cenę specjalną bez ostrzeżenia. Vanilla również ignoruje tę flagę.
+
+Aby obliczyć cenę w regionie, przekaż wartość `i64` z `weighted()` bezpośrednio do `villager_buy`. Ten przykład zakłada, że klient nie ma efektu Bohater wioski. Jeśli brakuje plotek lub wpisu dla klienta, reputacja wynosi zero. Błędy odczytu są przekazywane dalej.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, STATUS_UNSUPPORTED, Uuid}
+import calcite.gossip.{VillagerGossip}
+import calcite.trade_offers.{TradeItem, TradeOffer}
+
+pub fn customer_quote(ctx: RegionCtx, villager: Entity, customer: Uuid, offer: TradeOffer) -> TradeItem ! AbiError {
+    if (try ctx.abi_version()) < 0x1008c { fail AbiError { code: STATUS_UNSUPPORTED } }
+    var reputation: i64 = 0
+    if let saved = try VillagerGossip.read(ctx, villager) {
+        if let points = saved.by_target.get(customer) { reputation = points.weighted() }
+    }
+    return try offer.villager_buy(ctx, reputation)
+}
+```
 
 Szczegóły znajdziesz w dokumentacji [funkcji dostawców](api/provider.md) i [dostawców](api/providers.md).

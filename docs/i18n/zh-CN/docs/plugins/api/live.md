@@ -774,7 +774,7 @@ int32_t calcite_v1_live_entity_motion(uint64_t ctx, uint64_t entity, const uint8
 
 ## live_entity_set
 
-设置实体的一个数值。
+设置实体的可写数值。写入只读字段会返回 `unsupported`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1301,7 +1301,7 @@ int32_t calcite_v1_live_menu_close(uint64_t ctx, uint64_t player);
 
 ## live_container
 
-某位置方块的容器，例如箱子，大箱子则包含两半。没有容器时返回 `not_found`。也适用于其他插件的、定义中带有 `container` 和 `container_shared` 的方块：由该插件的实例应答，与应答漏斗时相同。给出槽位数量。对本插件自己的容器，以及在本插件自己正应答此类调用时对其他插件的容器，给出 `not_found`。访问其他插件的容器从插件 API 1.64 开始提供；需要兼容旧服务器的调用方应先检查 `abi_version()` 至少为 `0x10040`（即 1.64）。
+某位置方块的容器，例如箱子，大箱子则包含两半。没有容器时返回 `not_found`。也适用于其他插件的、定义中带有 `container` 和 `container_shared` 的方块：由该插件的实例应答，与应答漏斗时相同。给出槽位数量。对本插件自己的容器，以及在本插件自己正应答此类调用时对其他插件的容器，给出 `not_found`。访问其他插件的容器从插件 API 1.64 开始提供；需要兼容旧服务器的调用方应先检查 `abi_version()` 至少为 `0x10040`（即 1.64）。本刻中用于其他插件的时间已用完、因而没有询问对方插件时，此调用和其他容器调用返回 `budget_exceeded`；询问了但对方失败时返回 `service_failed`。`api_version` 低于 1.138 的插件在这两种情况下都得到 `not_found`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ int32_t calcite_v1_live_container_read(uint64_t ctx, uint64_t world, int32_t x, 
 
 ## live_container_set
 
-设置容器的一个槽位，并通知观察它的对象。容器或大型箱子的任一半受其他插件保护时返回 `conflict`。容器所属的插件没能接收物品堆时，也给出 `not_found`，不过它可能在失败前已经存入了物品堆。
+设置容器的一个槽位，并通知观察它的对象。容器或大型箱子的任一半受其他插件保护时返回 `conflict`。容器所属的插件没能接收物品堆时，给出 `service_failed`，不过它可能在失败前已经存入了物品堆。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2409,7 +2409,7 @@ int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_
 
 ## live_storage_read
 
-从某个面读取某位置上其他插件的资源存储，方式与 Fabric 的 Transfer API 读取 `Storage<T>` 相同。只有定义中带有 `storage: 1b` 的方块可以访问，由其实例应答 `storage_read`。以下情况返回 `not_found`：那里没有这种存储，方块的实例没有应答，会访问到第三个插件的存储，资源 ID 未知，或本刻中用于其他插件存储的时间已用完。插件自己的存储和原版方块也返回 `not_found`。从插件 API 1.69 开始提供；需要兼容旧服务器的调用方应先检查 `abi_version()` 至少为 `0x10045`。
+从某个面读取某位置上其他插件的资源存储，方式与 Fabric 的 Transfer API 读取 `Storage<T>` 相同。只有定义中带有 `storage: 1b` 的方块可以访问，由其实例应答 `storage_read`。那里没有这种存储或会访问到第三个插件的存储时返回 `not_found`；本刻中用于其他插件的时间已用完、因而没有询问方块的实例时返回 `budget_exceeded`；询问了但实例失败或给出不可能的应答时返回 `service_failed`。插件自己的存储和原版方块也返回 `not_found`。从插件 API 1.69 开始提供；需要兼容旧服务器的调用方应先检查 `abi_version()` 至少为 `0x10045`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2432,7 +2432,7 @@ int32_t calcite_v1_live_storage_read(uint64_t ctx, uint64_t world, int32_t x, in
 
 ## live_storage_move
 
-向某位置上其他插件的存储放入资源或从中取出资源，与 Fabric 的 Transfer API 的 `Storage.insert` 和 `Storage.extract` 相同。只有定义中带有 `storage: 1b` 的方块可以访问，由其实例应答 `storage_move`。只移动资源和组件都相同的内容。`simulate` 为真时不改变任何内容，只返回将会移动的数量。数量为负、面大于 6、类型或资源未知、变体格式错误，或物品和流体的变体为空时返回 `bad_argument`；要求实际移动而方块受其他插件保护时返回 `conflict`；没有这种存储、方块的实例失败、会访问到第三个插件的存储，或本刻的可用时间已用完时返回 `not_found`。所有者可能在移动资源之后失败，没有事务可以撤销。插件自己的存储和原版方块返回 `not_found`。从插件 API 1.69 开始提供；需要兼容旧服务器的调用方应先检查 `abi_version()` 至少为 `0x10045`。
+向某位置上其他插件的存储放入资源或从中取出资源，与 Fabric 的 Transfer API 的 `Storage.insert` 和 `Storage.extract` 相同。只有定义中带有 `storage: 1b` 的方块可以访问，由其实例应答 `storage_move`。只移动资源和组件都相同的内容。`simulate` 为真时不改变任何内容，只返回将会移动的数量。数量为负、面大于 6、类型或资源未知、变体格式错误，或物品和流体的变体为空时返回 `bad_argument`；要求实际移动而方块受其他插件保护时返回 `conflict`；没有这种存储或会访问到第三个插件的存储时返回 `not_found`；本刻中用于其他插件的时间已用完、因而没有移动任何内容时返回 `budget_exceeded`；询问了方块的实例但它失败时返回 `service_failed`：它可能在失败前已经移动了资源，没有事务可以撤销。在取出了内容的调用之后，接下来两次放入的调用不会因本刻的时间而被拒绝，以便放到别处或放回。插件自己的存储和原版方块返回 `not_found`。从插件 API 1.69 开始提供；需要兼容旧服务器的调用方应先检查 `abi_version()` 至少为 `0x10045`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2481,7 +2481,7 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 
 ## live_entity_get
 
-读取 `live_entity_set` 所设置的一个实体数值。目前只有 `fishing_max_distance`，其他数值返回 `unsupported`。实体没有该数值或数值不存在时返回 `bad_argument`，实体已不在时返回 `stale_handle`。
+读取 `fishing_max_distance`、`air_drag`、`default_gravity` 或 `gravity`。其他已知字段或无法获取的运动值返回 `unsupported`，未知字段或对鱼钩以外的实体查询鱼线长度限制返回 `bad_argument`，实体已不存在时返回 `stale_handle`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2836,13 +2836,249 @@ int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, con
 
 返回数量。 调用前剩余的刻数。
 
+## live_environment
+
+按维度当前的时间和天气读取游戏规则，不含生物群系的覆盖值。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 508 | 1.135 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_environment(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+
+结果： `bytes`. NBT 复合标签。标志为字节，概率为浮点数，`infiniburn` 是可选的方块标签名。两种床的规则分别给出睡眠、设置重生点和损坏条件。标志：`dark`, `can_start_raid`, `water_evaporates`, `respawn_anchor_works`, `nether_portal_spawns_piglin`, `fast_lava`, `increased_fire_burnout`, `piglins_zombify`, `snow_golem_melts`, `creaking_active`, `bees_stay_in_hive`, `monsters_burn`, `can_pillager_patrol_spawn`。概率：`surface_slime_spawn_chance`, `turtle_egg_hatch_chance`, `cat_waking_up_gift_chance`。床规则：`bed_rule`, `straw_bed_rule`，各为一个复合标签，含字符串 `can_sleep`, `can_set_spawn`（`always`, `when_dark`, `never`）和字节 `sleep_now`, `set_spawn_now`, `destroy_on_use`, `destroy_on_leave`。以后的版本可能会增加键和条件，请跳过不认识的内容。
+
+## live_environment_at
+
+读取应用此方块所在生物群系后的规则。若没有完整区块则返回 `not_found`。调用不会加载区块。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 509 | 1.135 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+| `x` | `i32` | X 坐标。 |
+| `y` | `i32` | Y 坐标。 |
+| `z` | `i32` | Z 坐标。 |
+
+结果： `bytes`. 键与 `live_environment` 返回的相同的复合标签。
+
+## live_entity_sounds
+
+即使实体已静音，也能读取其音效。查询不会播放声音、改变状态或消耗随机数。`ambient` 根据当前状态返回环境音效。若播放时需要随机选择，则返回通常使用的音效。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 521 | 1.143 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 实时实体。 |
+| `damage` | `str` | 用于选择玩家受伤音效和检查狼铠的伤害类型。未知类型返回 `not_found`。 |
+
+结果： `bytes`. NBT 复合标签始终包含 `source`（Int，取值来自 `SoundSource`）、`step_from_block`（Byte，0 或 1）和音效 ID `swim`、`splash`、`fast_splash`（String）。可选的 String 类型音效 ID 包括 `small_fall`、`big_fall`、`hurt`、`death`、`step`、`ambient`、`celebrate`、`bucket`。不可用或已禁用的音效会省略。若没有 `step`，1 表示脚步声由脚下的方块决定，0 表示没有常规脚步声。仅生物有 `volume`（Float）和 `ambient_interval`（Int，单位为游戏刻）。假人没有这两个字段。请忽略以后新增的未知键。
+
+## live_clip_hits
+
+按 `live_clip` 的顺序遍历各格，保留原始端点，每个轴最多 4096 格。若线段在同一格内同时命中方块和流体，则返回两个命中，较近的在前。距离完全相等时方块在前。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 523 | 1.144 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `from` | [`layout:Vec3`](types.md#vec3) | 起点。 |
+| `to` | [`layout:Vec3`](types.md#vec3) | 终点。 |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | 采用每个方块的哪种形状。 |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | 哪些流体算数。 |
+
+结果： [`layouts:LiveRayHit`](types.md#liverayhit). 每次命中返回一个 `LiveRayHit`。禁用流体后只保留方块命中。未命中或线段长度为零时返回空列表。
+
+## live_entity_weapon
+
+读取实时调用时攻击使用的物品堆栈，包含之前的实时更改。若该实体由其他线程处理，则返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 530 | 1.148 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 任意已加载世界中的实体。 |
+
+结果： `bytes`. 复合标签和大小限制与 `entity_weapon` 相同。用 `AttackWeapon.live` 读取。
+
+## live_player_stat_edit
+
+立即修改统计值，不加分也不重置计分项。比较时计入待处理的更改。计数不符或键有歧义时返回 `conflict`，统计项未知时返回 `not_found`，更改无效或结果超出 0 到 2147483647 的范围时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 534 | 1.152 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_player_stat_edit(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, uint32_t operation, int32_t amount, int32_t expected);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `kind` | `str` | 统计的类型，例如 `minecraft:custom` 或 `minecraft:used`。 |
+| `name` | `str` | 统计的对象。 |
+| `operation` | [`enum:StatisticEdit`](types.md#statisticedit) | 要执行的更改类型。 |
+| `amount` | `i32` | 新计数，或要增加或减去的数量。 |
+| `expected` | `i32` | 应匹配的计数。传入 -1 可跳过比较。 |
+
+返回数量。 更改后的计数。
+
+## live_team
+
+读取记分板中已有的队伍。找不到队伍时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 542 | 1.156 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_team(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 准确的队名，不能为空。UTF-8 编码超过 128 字节时返回 `budget_exceeded`。 |
+
+结果： `bytes`. 一个不超过 256 KiB 的无名 NBT 复合标签。`name` 是字符串，`serial` 是正整数，`count` 是表示成员数的整数。`title`、`prefix` 和 `suffix` 是文本组件。整数 `color` 取 0 到 15，-1 表示无颜色。`friendly_fire` 和 `see_friendly_invisibles` 是取 0 或 1 的字节。字符串 `name_tag_visibility` 和 `death_message_visibility` 取 `always`、`never`、`hideForOtherTeams` 或 `hideForOwnTeam`，`collision_rule` 取 `always`、`never`、`pushOtherTeams` 或 `pushOwnTeam`。以后的版本可能增加颜色和规则。
+
+## live_team_of
+
+查找记分板条目所属的队伍。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 543 | 1.156 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_team_of(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `holder` | `str` | 准确的条目，不能为空。UTF-8 编码超过 1,024 字节时返回 `budget_exceeded`。 |
+
+结果： `bytes`. 与 `live_team` 相同的快照。条目不属于任何队伍时返回零字节。
+
+## live_team_entry
+
+获取实体在记分板上的条目。句柄失效时返回 `stale_handle`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 544 | 1.156 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_team_entry(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 实体，也可以是玩家。 |
+
+结果： `str`. 玩家的名字，或其他实体的 UUID 文本。末影龙的部位返回末影龙的 UUID。
+
+## live_team_members
+
+按游戏内的顺序读取所有成员。找不到队伍时返回 `not_found`，序列号不符时返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 545 | 1.156 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_team_members(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 准确的队名，不能为空。UTF-8 编码超过 128 字节时返回 `budget_exceeded`。 |
+| `serial` | `i32` | 快照中的正整数序列号，仅在服务器本次运行期间有效。 |
+
+结果： `bytes`. 一个无名 NBT 字符串列表，最多 4,096 项，总大小不超过 1 MiB。超出限制时返回 `budget_exceeded`。
+
+## live_team_edit
+
+立即修改已有队伍，未指定的设置保持原值。仅在值发生变化时返回 true。找不到队伍时返回 `not_found`，序列号不符时返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 546 | 1.156 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_team_edit(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 准确的队名，不能为空。UTF-8 编码超过 128 字节时返回 `budget_exceeded`。 |
+| `serial` | `i32` | 快照中的正整数序列号，仅在服务器本次运行期间有效。 |
+| `changes` | `bytes` | 一个非空的无名 NBT 复合标签，大小不超过 256 KiB。使用 `live_team` 中的设置。`name`、`serial` 和 `count` 为只读字段。字段未知或数据格式有误时返回 `bad_argument`。 |
+
+是则返回 1，否则返回 0。
+
+## live_team_move
+
+移动前先检查两支队伍和所有条目，即使源队伍和目标队伍相同也会检查。找不到队伍时返回 `not_found`，序列号或任一条目的所属队伍不符时返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 547 | 1.156 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_team_move(uint64_t ctx, const uint8_t* source_ptr, size_t source_len, int32_t source_serial, const uint8_t* destination_ptr, size_t destination_len, int32_t destination_serial, const uint8_t* entries_ptr, size_t entries_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `source` | `str` | 准确的源队名。空字符串要求所有条目当前都不属于任何队伍。 |
+| `source_serial` | `i32` | 队伍的正整数序列号，队名为空时填 0。 |
+| `destination` | `str` | 准确的目标队名。传入空字符串表示退出队伍。 |
+| `destination_serial` | `i32` | 队伍的正整数序列号，队名为空时填 0。 |
+| `entries` | `bytes` | 一个无名 NBT 列表，含 1 到 256 个互不相同的非空字符串。每项最多 1,024 个 UTF-8 字节，合计不超过 1 MiB。数据无效时返回 `bad_argument`，超出限制时返回 `budget_exceeded`。如果移动后目标队伍的名称、设置和成员合计超过 1 MiB，也返回 `budget_exceeded`。 |
+
+返回数量。 所属队伍发生变化的条目数。
+
 ## live_spawner
 
 读取普通刷怪笼的当前值。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 506 | 1.130 | live | `live` | `live` | 不绑定协议版本 |
+| 549 | 1.158 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -2863,7 +3099,7 @@ int32_t calcite_v1_live_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 507 | 1.130 | live | `live` | `live` | 不绑定协议版本 |
+| 550 | 1.158 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_cart_spawner(uint64_t ctx, uint64_t cart, uint8_t* out_ptr, size_t out_cap);
@@ -2881,7 +3117,7 @@ int32_t calcite_v1_live_cart_spawner(uint64_t ctx, uint64_t cart, uint8_t* out_p
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 508 | 1.130 | live | `live` | `live` | 不绑定协议版本 |
+| 551 | 1.158 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_spawner_edit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* changes_ptr, size_t changes_len);
@@ -2903,7 +3139,7 @@ int32_t calcite_v1_live_spawner_edit(uint64_t ctx, uint64_t world, int32_t x, in
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 509 | 1.130 | live | `live` | `live` | 不绑定协议版本 |
+| 552 | 1.158 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_cart_spawner_edit(uint64_t ctx, uint64_t cart, const uint8_t* changes_ptr, size_t changes_len);
@@ -2922,7 +3158,7 @@ int32_t calcite_v1_live_cart_spawner_edit(uint64_t ctx, uint64_t cart, const uin
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 510 | 1.130 | live | `live` | `live` | 不绑定协议版本 |
+| 553 | 1.158 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_spawner_reset(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
@@ -2943,7 +3179,7 @@ int32_t calcite_v1_live_spawner_reset(uint64_t ctx, uint64_t world, int32_t x, i
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 511 | 1.130 | live | `live` | `live` | 不绑定协议版本 |
+| 554 | 1.158 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_cart_spawner_reset(uint64_t ctx, uint64_t cart);
@@ -2961,7 +3197,7 @@ int32_t calcite_v1_live_cart_spawner_reset(uint64_t ctx, uint64_t cart);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 512 | 1.130 | live | `live` | `live` | 不绑定协议版本 |
+| 555 | 1.158 | live | `live` | `live` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_live_trial_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);

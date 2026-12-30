@@ -161,6 +161,7 @@ export const STORE_NB: StoreDict = {
 		web: 'Legger ut nettsider fra et program på denne maskinen på adressen til serveren',
 		live: 'Leser og endrer verdenen, entitetene og spillerne med en gang, med eget minne',
 		ore_settings: 'Endrer hvordan serveren skjuler malm fra neste oppstart',
+		broadcast_filter: 'Leser og filtrerer fellesmeldinger fra programtillegg og mottakerne deres',
 		pause_hold: 'Holder serveren i gang uten spillere',
 	},
 	targets: {

@@ -103,3 +103,42 @@ int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t*
 | `offset` | `u64` | Primer byte que se lee. Cada llamada devuelve hasta 1 MiB. Avanza por la longitud recibida hasta obtener un resultado vacío, sin cambiar los demás argumentos. Léelo todo en una sola llamada del plugin, ya que las recetas pueden cambiar entre una y otra. |
 
 Resultado: `bytes`. Cantidad de tipos e identificadores numéricos de tipo en VarInt, seguidos de la cantidad de recetas en VarInt. Cada receta contiene su identificador, el identificador numérico de su serializador en VarInt y el cuerpo del códec vanilla.
+
+## data_pack_file
+
+Añade un archivo al paquete de datos de este plugin, `plugin/<id>`, como si el plugin lo trajera. Úsalo para archivos que dependen de la configuración del plugin. Gana a un archivo que el plugin traiga en la misma ruta, y una segunda llamada para una ruta reemplaza a la primera. Los archivos valen solo para este arranque, así que añádelos cada vez que el plugin carga. Solo para un plugin que se ejecuta de forma nativa, como el `data/` de un paquete. Un plugin WASM recibe `unsupported`. Con `require-trusted-plugins=true` se omiten salvo que el plugin sea de confianza. Un plugin que añade archivos no se puede recargar en vivo.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.134 | global, solo durante la carga | `registries` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `path` | `str` | La ruta del archivo en el paquete, `data/<namespace>/` y más, como `data/kettle/recipe/infusion.json`, de hasta 200 bytes. Cada parte tiene solo letras minúsculas, dígitos, `_`, `-` y `.`, hasta 100, no empieza ni termina con `.` y no es un nombre que Windows abra como dispositivo, como `con`. Cualquier otra cosa devuelve `bad_argument`, igual que un archivo donde otro añadido necesita una carpeta. |
+| `contents` | `bytes` | Los bytes del archivo. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## loot_table_add
+
+Añade grupos a una tabla de botín durante la carga. Se tiran después de los de la tabla, en el orden de carga de los plugins, y se vuelven a añadir cada vez que se cargan los paquetes de datos. No se ejecuta código del plugin al tirar la tabla. El servidor registra una adición que no puede usar y carga la tabla sin ella. De forma predeterminada, los cambios requieren reiniciar el servidor. Con `plugin-reload-registry-policy=reconfigure`, una recarga sustituye toda la lista de este plugin y las tablas cambian en el siguiente `/reload`. Máximo de 256 adiciones por plugin y 1024 en total.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 548 | 1.157 | global, solo durante la carga | `registries` | `custom_registries` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `table` | `str` | El ID de la tabla, como `minecraft:chests/simple_dungeon` o `minecraft:blocks/stone`, de hasta 256 bytes. |
+| `definition` | `str` | JSON de paquete de datos de hasta 8192 bytes: un objeto que solo contiene `pools`, una lista no vacía de grupos de botín. |
+| `flags` | `u32` | Indicadores de `LootAdd`. Con 0 no se toca una tabla que viene de uno de los paquetes de datos del mundo, y con `data_packs` se añaden los grupos también ahí. |
+
+Devuelve 0 si la operación se completa correctamente.

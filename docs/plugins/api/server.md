@@ -53,7 +53,7 @@ Result: [`layouts:PlayerInfo`](types.md#playerinfo). One record per online playe
 
 ## server_broadcast
 
-Sends a system message to every online player, or every one with a permission. It fans out at the barrier, in the same tick.
+Sends a system message to every online player, or every one with a permission. It fans out at the barrier, in the same tick. Returns `denied` during `plugin_broadcast`, including in services called by a handler.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -245,3 +245,49 @@ int32_t calcite_v1_server_paused(uint64_t ctx);
 ```
 
 Returns 1 for yes and 0 for no.
+
+## network_servers
+
+The servers of the network this server is in, itself among them, in the order `network.toml` has them. Empty for a server that isn't in a network.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `bytes`. An unnamed NBT list of compounds, one for each server: `id` and `name` strings, and `entry` and `here` bytes, 1 for the server new players go to and for this one.
+
+## plugin_description
+
+Read an enabled plugin's description and check its dependencies against the enabled versions. During a reload the previous description stays visible until the replacement takes over, so a plugin cannot read its own new one in `on_load`. An invalid ID gives `bad_argument`. A missing or disabled plugin gives `not_found`. The description can include up to 128 dependencies and 512 version comparisons. The server checks up to 64 KiB of text and returns up to 64 KiB of data. Going over a limit gives `budget_exceeded` and leaves `server_plugins` available.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 540 | 1.155 | region, global, net, server, live | `messaging` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_plugin_description(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `plugin` | `str` | The plugin's exact ID. |
+
+Result: `bytes`. An unnamed NBT compound with strings `id`, `name` and `version`, longs `api_major` and `api_minor`, an optional `mc_version` string and a `reloadable` byte. The `dependencies` list contains compounds in ID order. Each has an `id` string, a `soft` byte and a `state` string of `absent`, `mismatch` or `matched`. Later versions can add states. Flags are 0 or 1.
+
+## server_build
+
+Read the running server’s game, protocol and API versions and the public release stamps compiled into it. A local build may have no stamps.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 541 | 1.155 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_server_build(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `bytes`. One unnamed NBT compound. Strings `channel` and `game_version`, the int `protocol`, longs `api_major` and `api_minor`, and optional strings `tag`, `commit`, `commit_time` and `base_time`. `channel` is `release`, `nightly`, `maintenance`, `custom` or `dev`, and later versions can add more. `tag` is a release tag such as `v1.1.0`, `commit` a full commit hash, and the times are UTC, such as `2026-12-25T03:27:28Z`.

@@ -14,7 +14,7 @@ module plugin.service_host
 import chat.component.{Argument, Component, Contents, Translation}
 import chat.language.{Language}
 import java.uuid.{Uuid}
-import nbt.tag.{CompoundScan, DEFAULT_QUOTA, Tag}
+import nbt.tag.{Accounter, CompoundScan, DEFAULT_QUOTA, Tag, read_any}
 import plugin.carry.{MAX_CHUNK_HANDLES}
 import plugin.abi_v1.{
     ABI_VERSION, AbiHandle, CAP_SESSION_OP, CAP_WHOLE_WORLD, CtxToken, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER,
@@ -31,11 +31,12 @@ import std.fs.{is_file, read_part}
 import plugin.commands.{ArgumentParsers, CommandRegistry, VanillaParsers}
 import plugin.config.{PluginConfig}
 import plugin.data_folder.{Answer as FolderAnswer, Ask as FolderAsk, DataFolders}
-import plugin.manifest.{ID_MAX, Version, VersionReq, id_problem}
+import plugin.manifest.{Dependency, ID_MAX, Manifest, Version, VersionReq, id_problem}
 import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache, command_of, default_allows, valid_node}
 import plugin.rpc_methods.{RpcMethod, RpcMethods}
 import plugin.services.{Clock, Delivery, Finder, Firing, Follows, Message, Place, Post, Randoms, Scheduler, Target, TaskBatch}
 import plugin.storage.{DataFiles, DiskFiles, Owner, Pending, RegionalWrites, SetAside, Store}
+import plugin.pause_dialogs.{PauseDialogs}
 import plugin.text.{checked_wire, component_bytes, component_tag, markup as parse_markup, read_component}
 import plugin.virtual.{Draft, Step, VirtualTable, object_handle, object_id, read_spec_given, read_spec_with, read_step}
 import plugin.web.{Asked, Route, RouteTable, valid_page}
@@ -88,22 +89,142 @@ fn text_plain_puts_translations_in_english() {
     }
 }
 
+fn discovery_manifest(id: str, version: str) -> Manifest {
+    return Manifest.parse("id = \"{id}\"\nversion = \"{version}\"\napi_version = \"1.0\"\n")!
+}
+
+fn read_description(host: mut ServiceHost, id: str) -> JavaHashMap<String, Tag> {
+    var bytes = List<u8>()
+    assert(host.plugin_description(CtxToken { raw: 0 }, String(id), mut bytes) == STATUS_OK)
+    var at = 0usize
+    var quota = Accounter.with_quota(DEFAULT_QUOTA)
+    let Tag.Compound(fields) = read_any(bytes, mut at, mut quota)! else panic("missing description")
+    assert(at == bytes.len())
+    return fields.copy()
+}
+
+@test
+fn descriptions_follow_committed_versions_and_keep_the_manifest_private() {
+    var host = ServiceHost.new(String(), String(), 0, false, Snapshot {})
+    let ctx = CtxToken { raw: 0 }
+    var bytes = List<u8>()
+    assert(host.plugin_description(ctx, "bad.id", mut bytes) == STATUS_BAD_ARGUMENT)
+    assert(host.plugin_description(ctx, "shop", mut bytes) == STATUS_NOT_FOUND)
+    let shop = Manifest.parse(#"
+id = "shop"
+name = "Café\nShop"
+version = "v1.2+build"
+api_version = "1.4294967295"
+mc_version = "26.4.1"
+reloadable = false
+main = "shop.calx"
+[dependencies]
+z = "^1.2"
+[soft-dependencies]
+bank = ">=1.0.0-rc.1, <2"
+absent = "*"
+"#)!
+    host.plugin_started(discovery_manifest("z", "1.9"))
+    host.plugin_started(discovery_manifest("bank", "1.0.0-rc.2+test"))
+    host.plugin_started(shop)
+    let first = read_description(mut host, "shop")
+    assert(first.len() == 8 and first["id"] == Tag.Str("shop") and first["name"] == Tag.Str("Café\nShop"))
+    assert(first["version"] == Tag.Str("1.2.0") and first["mc_version"] == Tag.Str("26.4.1"))
+    assert(first["api_major"] == Tag.Long(1) and first["api_minor"] == Tag.Long(4294967295i64))
+    assert(first["reloadable"] == Tag.Byte(0))
+    let Tag.List(rows) = first.find("dependencies") else panic("missing dependencies")
+    assert(rows.len() == 3)
+    for (i, id, soft, state) in [(0usize, "absent", 1i8, "absent"), (1usize, "bank", 1i8, "matched"), (2usize, "z", 0i8, "matched")] {
+        let Tag.Compound(row) = rows[i] else panic("missing dependency")
+        assert(row.len() == 3 and row["id"] == Tag.Str(String(id)))
+        assert(row["soft"] == Tag.Byte(soft) and row["state"] == Tag.Str(String(state)))
+    }
+    let plain = read_description(mut host, "z")
+    assert(plain["name"] == Tag.Str("z") and plain["reloadable"] == Tag.Byte(1))
+    assert(not plain.contains("mc_version") and plain["dependencies"] == Tag.List([]))
+    for state in ["mismatch", "absent"] {
+        if state == "mismatch" { host.plugin_started(discovery_manifest("bank", "2")) } else { host.plugin_stopped("bank") }
+        let now = read_description(mut host, "shop")
+        let Tag.List(updated) = now.find("dependencies") else panic("missing dependencies")
+        let Tag.Compound(bank) = updated[1] else panic("missing bank")
+        assert(bank["state"] == Tag.Str(String(state)))
+    }
+    let Tag.Compound(old) = rows[1] else panic("missing first bank")
+    assert(old["state"] == Tag.Str("matched"))
+    host.plugin_started(discovery_manifest("shop", "1.2.0"))
+    let replaced = read_description(mut host, "shop")
+    assert(replaced["name"] == Tag.Str("shop") and replaced["dependencies"] == Tag.List([]))
+    host.plugin_stopped("shop")
+    assert(host.plugin_description(ctx, "shop", mut bytes) == STATUS_NOT_FOUND)
+}
+
+@test
+fn description_limits_are_independent_of_plugin_discovery() {
+    var host = ServiceHost.new(String(), String(), 0, false, Snapshot {})
+    let ctx = CtxToken { raw: 0 }
+    var subject = discovery_manifest("shop", "1")
+    var out = List<u8>()
+    host.plugin_started(subject)
+    assert(host.plugin_description(ctx, "shop", mut out) == STATUS_OK)
+    subject.name = "a".repeat(MAX_DESCRIPTION_BYTES - out.len() + subject.name.len())
+    host.plugin_started(subject)
+    assert(host.plugin_description(ctx, "shop", mut out) == STATUS_OK and out.len() == MAX_DESCRIPTION_BYTES)
+    subject.name.push_str("b")
+    host.plugin_started(subject)
+    out.clear()
+    assert(host.plugin_description(ctx, "shop", mut out) == STATUS_BUDGET_EXCEEDED and out.is_empty())
+    // The UTF-8 fits but the string's modified UTF-8 alone exceeds 65535 bytes.
+    subject.name = "🌍".repeat(12000)
+    host.plugin_started(subject)
+    assert(host.plugin_description(ctx, "shop", mut out) == STATUS_BUDGET_EXCEEDED and out.is_empty())
+    var enabled_rows = String()
+    assert(host.server_plugins(ctx, mut enabled_rows) == STATUS_OK and enabled_rows == "shop 1.0.0")
+
+    subject.name = "Shop"
+    let bounds = VersionReq.parse(">=1, <2, >=1.0, <2.1")!
+    for i in 0..MAX_DEPENDENCIES {
+        subject.depends.push(Dependency { id: "p{i}", req: bounds.copy(), soft: true })
+    }
+    host.plugin_started(subject)
+    assert(host.plugin_description(ctx, "shop", mut out) == STATUS_OK)
+    // Prereleases can be compared once per bound.
+    var provider = discovery_manifest("p0", "1")
+    provider.version.pre = "a".repeat(MAX_DESCRIPTION_BYTES / 4)
+    host.plugin_started(provider)
+    assert(host.plugin_description(ctx, "shop", mut out) == STATUS_BUDGET_EXCEEDED)
+    // A provider with an oversized description can still satisfy a dependency.
+    provider.version.pre = String()
+    provider.name = "x".repeat(MAX_DESCRIPTION_BYTES + 1)
+    host.plugin_started(provider)
+    assert(host.plugin_description(ctx, "p0", mut out) == STATUS_BUDGET_EXCEEDED)
+    assert(host.plugin_description(ctx, "shop", mut out) == STATUS_OK)
+    subject.depends[0].req = VersionReq.parse(">=1, <2, >=1.0, <2.1, >=1.0.0")!
+    host.plugin_started(subject)
+    assert(host.plugin_description(ctx, "shop", mut out) == STATUS_BUDGET_EXCEEDED)
+    subject.depends[0].req = VersionReq.parse("*")!
+    subject.depends.push(Dependency { id: "extra", req: VersionReq.parse("*")!, soft: true })
+    host.plugin_started(subject)
+    assert(host.plugin_description(ctx, "shop", mut out) == STATUS_BUDGET_EXCEEDED)
+}
+
 @test
 fn server_plugins_keeps_the_order_and_limits_the_whole_reply() {
     var host = ServiceHost.new(String(), String(), 0, false, Snapshot {})
     let ctx = CtxToken { raw: 0 }
     var rows = String()
     assert(host.server_plugins(ctx, mut rows) == STATUS_OK and rows.is_empty())
-    host.plugin_started(String("z"), Version.parse(String("v1.2+build"))!)
-    host.plugin_started(String("a"), Version.parse(String("3.0.1-rc.4"))!)
+    host.plugin_started(discovery_manifest("z", "v1.2+build"))
+    host.plugin_started(discovery_manifest("a", "3.0.1-rc.4"))
     assert(host.server_plugins(ctx, mut rows) == STATUS_OK and rows == "z 1.2.0\na 3.0.1-rc.4")
-    host.plugin_started(String("z"), Version.parse(String("2"))!)
+    host.plugin_started(discovery_manifest("z", "2"))
     assert(host.server_plugins(ctx, mut rows) == STATUS_OK and rows == "z 2.0.0\na 3.0.1-rc.4")
     host.plugin_stopped(String("a"))
     // Exactly the limit, then one more row. Never return part of the list.
-    host.plugin_started(String("z"), Version { major: 1, minor: 0, patch: 0, pre: "x".repeat(MAX_PLUGIN_LIST_BYTES - 8) })
+    var large = discovery_manifest("z", "1")
+    large.version.pre = "x".repeat(MAX_PLUGIN_LIST_BYTES - 8)
+    host.plugin_started(large)
     assert(host.server_plugins(ctx, mut rows) == STATUS_OK and rows.len() == MAX_PLUGIN_LIST_BYTES)
-    host.plugin_started(String("a"), Version.parse(String("1"))!)
+    host.plugin_started(discovery_manifest("a", "1"))
     rows = String()
     assert(host.server_plugins(ctx, mut rows) == STATUS_BUDGET_EXCEEDED and rows.is_empty())
     host.plugin_stopped(String("z"))
@@ -203,6 +324,17 @@ pub struct ServerFacts {
     /// The operators and their levels, online or not.
     pub ops: List<(Uuid, i32)> = []
     pub worlds: List<OwnWorld> = []
+    /// The servers of the network it's in, itself among them, or none (D2760).
+    pub network: List<NetworkServer> = []
+}
+
+/// A server of a network, as `network_servers` gives it (D2760).
+pub struct NetworkServer {
+    pub id: String
+    pub name: String
+    /// Whether it's the one new players go to, and whether it's this one.
+    pub entry: bool = false
+    pub here: bool = false
 }
 
 /// A world as `world_uuid` needs it (CAL-2839).
@@ -346,6 +478,68 @@ const MAX_SERVICES: usize = 256
 // The largest answer to `server_plugins`. Never return a partial list.
 const MAX_PLUGIN_LIST_BYTES: usize = 1024 * 1024
 
+// A description has its own limits. A large one must not hide an enabled
+// plugin from server_plugins or keep another plugin from checking its version.
+const MAX_DESCRIPTION_BYTES: usize = 64 * 1024
+const MAX_DEPENDENCIES: usize = 128
+const MAX_COMPARATORS: usize = 512
+
+struct EnabledPlugin {
+    version: String?
+    number: Version? = none
+    description: PluginDescription? = none
+}
+
+struct PluginDescription {
+    name: String
+    api_major: u32
+    api_minor: u32
+    mc_version: String
+    reloadable: bool
+    dependencies: List<Dependency>
+    // The text budget left for comparing enabled providers' prereleases.
+    remaining: usize
+}
+
+// Check the bounds before copying. Keep the parsed comparisons without
+// the original requirement strings, which can include build metadata.
+fn describe_plugin(m: Manifest, version_bytes: usize) -> PluginDescription? {
+    if m.depends.len() > MAX_DEPENDENCIES { return none }
+    var remaining = MAX_DESCRIPTION_BYTES
+    for size in [m.id.len(), version_bytes, m.name.len(), m.mc_version.len()] {
+        if size > remaining { return none }
+        remaining -= size
+    }
+    var comparisons = MAX_COMPARATORS
+    for d in m.depends {
+        if d.req.all.len() > comparisons or d.id.len() > remaining { return none }
+        comparisons -= d.req.all.len()
+        remaining -= d.id.len()
+        for c in d.req.all {
+            if c.version.pre.len() > remaining { return none }
+            remaining -= c.version.pre.len()
+        }
+    }
+    var dependencies = List<Dependency>()
+    for d in m.depends {
+        let req = VersionReq { all: d.req.all.copy(), text: String() }
+        dependencies.push(Dependency { id: d.id.copy(), req, soft: d.soft })
+    }
+    dependencies.sort_by(|a, b| a.id.cmp(b.id))
+    return some(PluginDescription {
+        name: m.name.copy(), api_major: m.api_major, api_minor: m.api_minor,
+        mc_version: m.mc_version.copy(), reloadable: m.reloadable, dependencies, remaining,
+    })
+}
+
+fn enabled_plugin(m: Manifest) -> EnabledPlugin {
+    if m.version.pre.len() > MAX_PLUGIN_LIST_BYTES { return EnabledPlugin { version: none } }
+    let version = "{m.version}"
+    if version.len() > MAX_DESCRIPTION_BYTES { return EnabledPlugin { version: some(version) } }
+    let description = describe_plugin(m, version.len())
+    return EnabledPlugin { version: some(version), number: some(m.version.copy()), description }
+}
+
 // The most events a plugin defines (CAL-2085).
 const MAX_PLUGIN_EVENTS: usize = 256
 
@@ -382,6 +576,14 @@ struct Caller {
     id: String
     asked: List<VersionReq> = []
     exact: bool = false
+}
+
+fn export_names(services: List<Service>) -> List<(String, String)> {
+    var out = List<(String, String)>()
+    for service in services {
+        if service.pending == none { out.push((service.name.copy(), "{service.version}")) }
+    }
+    return out
 }
 
 impl Caller {
@@ -474,6 +676,7 @@ pub struct ServiceUndo {
 }
 
 pub struct Broadcast {
+    pub plugin: String
     pub text: List<u8>
     pub permission: String
 }
@@ -673,6 +876,8 @@ pub struct Aside {
     rpc: List<RpcMethod> = []
     // The web pages it had routes for (CAL-2732).
     routes: List<Route> = []
+    // The dialog it had in the pause screen (D2761).
+    dialog: Tag? = none
 }
 
 /// The services, behind `HostV1`.
@@ -692,6 +897,8 @@ pub struct ServiceHost {
     pub io: AsyncIo
     /// The plugins' web pages (CAL-2732).
     pub web: RouteTable = RouteTable {}
+    /// The dialogs plugins have in the pause screen (D2761).
+    pub dialogs: PauseDialogs = PauseDialogs {}
     /// Lines plugins logged: the plugin, the level and the line.
     pub logs: List<(String, u32, String)>
     /// The permissions providers whose yes to a command didn't count, each with that command's node, and those
@@ -701,6 +908,8 @@ pub struct ServiceHost {
     /// Commands plugins asked to run as the console, run at the barrier.
     pub console: List<String>
     pub broadcasts: List<Broadcast> = []
+    /// Covers the whole dispatch, including services called by a handler.
+    pub filtering_broadcast: bool = false
     pub player_files: PlayerFileTape = PlayerFileTape {}
     /// The folder of the players' saved data, once the server knows it, and the players known to
     /// have some: those it was asked of, and those who have been here since it started, whose save
@@ -736,9 +945,9 @@ pub struct ServiceHost {
     event_chunk: (AbiHandle, (String, i32, i32))? = none
     provider: dyn PermissionProvider?
     plugins: Map<String, Plugin>
-    // Only committed versions, in load order. The services above can be open for a plugin
+    // Only committed descriptions and versions, in load order. The services above can be open for a plugin
     // still loading, or set aside while a replacement tries to load.
-    enabled_versions: LinkedMap<String, String?> = LinkedMap<String, String?>()
+    enabled_plugins: LinkedMap<String, EnabledPlugin> = LinkedMap<String, EnabledPlugin>()
     // Slot 0 is unused so live call slots start at 1; ended slots are recycled via `free_slots`.
     calls: List<Call?> = [none]
     free_slots: List<u32> = []
@@ -812,11 +1021,13 @@ impl ServiceHost {
         return STATUS_OK
     }
 
-    pub fn stage_broadcast(mut self, token: CtxToken, text: List<u8>, permission: String) {
+    pub fn stage_broadcast(mut self, token: CtxToken, text: List<u8>, permission: String) -> i32 {
+        if self.filtering_broadcast { return STATUS_DENIED }
         if let c = mut self.calls[usize(token.slot())] {
-            c.broadcasts.push(Broadcast { text: text.copy(), permission: permission.copy() })
+            c.broadcasts.push(Broadcast { plugin: c.plugin.copy(), text: text.copy(), permission: permission.copy() })
             c.dirty = true
         }
+        return STATUS_OK
     }
 
     /// Stages call `ctx`'s new packet-only object of `kind`, read from `bytes` with `states`
@@ -1008,20 +1219,20 @@ impl ServiceHost {
         }
     }
 
-    /// A successful load or replacement. A replacement keeps the plugin's place. Keep only
-    /// the normalized version, without the build suffix or any of its other manifest fields.
-    pub fn plugin_started(mut self, id: String, version: Version) {
-        let value: String? = if version.pre.len() > MAX_PLUGIN_LIST_BYTES { none } else { some("{version}") }
-        if let previous = mut self.enabled_versions.find(id) {
+    /// Publish only a successful load. A replacement keeps its predecessor's
+    /// place and changes the version and description together.
+    pub fn plugin_started(mut self, manifest: Manifest) {
+        let value = enabled_plugin(manifest)
+        if let previous = mut self.enabled_plugins.find(manifest.id) {
             previous = value
         } else {
-            self.enabled_versions.insert(id.copy(), value)
+            self.enabled_plugins.insert(manifest.id.copy(), value)
         }
     }
 
     /// Once the plugin has stopped, even if its services haven't been released yet.
     pub fn plugin_stopped(mut self, id: String) {
-        _ = self.enabled_versions.remove(id.copy())
+        _ = self.enabled_plugins.remove(id.copy())
     }
 
     /// Adds plugin `id`, whose folder is `folder` and capabilities `granted`, reading its config:
@@ -1103,6 +1314,7 @@ impl ServiceHost {
         self.io.drop_plugin(id)
         self.folders.drop_plugin(id)
         _ = self.web.take(id)
+        _ = self.dialogs.take(id)
         self.randoms.forget(id)
         self.drop_events(id)
         self.virtuals.drop_plugin(id)
@@ -1180,6 +1392,11 @@ impl ServiceHost {
         return config.reread()
     }
 
+    /// Has the calling plugin's dialog in the pause screen be `dialog`, which is checked, or none.
+    pub fn set_pause_dialog(mut self, ctx: CtxToken, dialog: Tag?) {
+        self.dialogs.set(self.plugin_of(ctx), dialog)
+    }
+
     /// Sets plugin `id`'s registrations aside as a live reload swaps its versions, the old one's
     /// `on_unload` done (CAL-1734): its commands, RPC methods, permission nodes and tasks go, its
     /// configuration is read again, and what the new version starts of async I/O is held. Its
@@ -1204,6 +1421,7 @@ impl ServiceHost {
         aside.looked = self.take_lookups(id)
         aside.rpc = self.rpc.of(id)
         aside.routes = self.web.take(id)
+        aside.dialog = self.dialogs.take(id)
         // Its events stay found by their IDs, but the new version defines them again.
         for k in 0..self.events.len() {
             if self.events[k].owner == id and self.events[k].live {
@@ -1249,6 +1467,7 @@ impl ServiceHost {
         self.store.put_back(id, aside.store)
         self.virtuals.put_back(id)
         self.web.put_back(id, aside.routes)
+        self.dialogs.set(id, aside.dialog)
         let old = self.swapping.remove(id.copy()) ?? List<Service>()
         if let p = mut self.plugins.find(id) {
             if let c = aside.config { p.config = c.copy() }
@@ -1624,6 +1843,26 @@ impl ServiceHost {
     /// Ends a failed invocation without publishing its load result or exports.
     pub fn abort(mut self, token: CtxToken) {
         _ = self.finish(token, false)
+    }
+
+    /// The public names and versions this plugin committed, in export order. While a
+    /// replacement commits, its predecessor's services still live in the swap table.
+    pub fn service_exports(self, id: String, previous: bool) -> List<(String, String)> {
+        if previous {
+            let old = self.swapping.find(id) else return []
+            return export_names(old)
+        }
+        let p = self.plugins.find(id) else return []
+        return export_names(p.services)
+    }
+
+    /// On final shutdown, retire the names and handles before listeners run.
+    /// The plugin's other resources stay alive until shutdown finishes.
+    pub fn retire_exports(mut self, id: String) {
+        let p = mut self.plugins.find(id) else return
+        for service in p.services { _ = self.service_owners.remove(service.handle.raw) }
+        p.services.clear()
+        self.exporting = not self.service_owners.is_empty()
     }
 
     /// The plugin that exports `service` now, if one does (CAL-1760).
@@ -2444,8 +2683,8 @@ impl HostV1 for ServiceHost {
 
     fn server_plugins(mut self, ctx: CtxToken, out: mut String) -> i32 {
         var rows = String()
-        for (id, version) in self.enabled_versions {
-            let text = version else return STATUS_BUDGET_EXCEEDED
+        for (id, active) in self.enabled_plugins {
+            let text = active.version else return STATUS_BUDGET_EXCEEDED
             let separator = if rows.is_empty() { 0usize } else { 1usize }
             if rows.len() + separator + id.len() + 1 + text.len() > MAX_PLUGIN_LIST_BYTES { return STATUS_BUDGET_EXCEEDED }
             if separator != 0 { rows.push_str("\n") }
@@ -2454,6 +2693,47 @@ impl HostV1 for ServiceHost {
             rows.push_str(text)
         }
         out = rows
+        return STATUS_OK
+    }
+
+    fn plugin_description(mut self, ctx: CtxToken, plugin: String, out: mut List<u8>) -> i32 {
+        if plugin.len() > ID_MAX or id_problem(plugin) != none { return STATUS_BAD_ARGUMENT }
+        let active = self.enabled_plugins.find(plugin) else return STATUS_NOT_FOUND
+        let info = active.description else return STATUS_BUDGET_EXCEEDED
+        let version = active.version else return STATUS_BUDGET_EXCEEDED
+        // Check the versions in use now. A provider can have changed without
+        // the plugin that declared it being reloaded.
+        var remaining = info.remaining
+        var dependencies = List<Tag>()
+        for d in info.dependencies {
+            let state = if let provider = self.enabled_plugins.find(d.id) {
+                let v = provider.number else return STATUS_BUDGET_EXCEEDED
+                // Each comparator can inspect the entire prerelease.
+                let times = d.req.all.len().max(1usize)
+                if v.pre.len() > remaining / times { return STATUS_BUDGET_EXCEEDED }
+                remaining -= v.pre.len() * times
+                if d.req.matches(v) { "matched" } else { "mismatch" }
+            } else { "absent" }
+            var row = JavaHashMap<String, Tag>()
+            row.insert("id", Tag.Str(d.id.copy()))
+            row.insert("soft", Tag.Byte(if d.soft { 1i8 } else { 0i8 }))
+            row.insert("state", Tag.Str(String(state)))
+            dependencies.push(Tag.Compound(row))
+        }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert("id", Tag.Str(plugin.copy()))
+        fields.insert("name", Tag.Str(info.name.copy()))
+        fields.insert("version", Tag.Str(version.copy()))
+        fields.insert("api_major", Tag.Long(i64(info.api_major)))
+        fields.insert("api_minor", Tag.Long(i64(info.api_minor)))
+        if not info.mc_version.is_empty() { fields.insert("mc_version", Tag.Str(info.mc_version.copy())) }
+        fields.insert("reloadable", Tag.Byte(if info.reloadable { 1i8 } else { 0i8 }))
+        fields.insert("dependencies", Tag.List(dependencies))
+        // write_any enforces the modified UTF-8 limit for each string.
+        var bytes = List<u8>()
+        if let err(_) = Tag.Compound(fields).write_any(mut bytes) { return STATUS_BUDGET_EXCEEDED }
+        if bytes.len() > MAX_DESCRIPTION_BYTES { return STATUS_BUDGET_EXCEEDED }
+        out = bytes
         return STATUS_OK
     }
 
@@ -2882,7 +3162,7 @@ impl HostV1 for ServiceHost {
 
     fn plugin_services(mut self, ctx: CtxToken, plugin: String, out: mut String) -> i32 {
         if plugin.len() > ID_MAX or id_problem(plugin) != none { return STATUS_BAD_ARGUMENT }
-        if not self.enabled_versions.contains(plugin) { return STATUS_NOT_FOUND }
+        if not self.enabled_plugins.contains(plugin) { return STATUS_NOT_FOUND }
         // Keep showing the committed exports until the replacement takes over. Inspection
         // never records a caller or constrains the versions a reload can install.
         if let old = self.swapping.find(plugin.copy()) {

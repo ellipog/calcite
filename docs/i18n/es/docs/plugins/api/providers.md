@@ -19,7 +19,7 @@ Genera chunks de una dimensión en los hilos de chunks, de forma completa o por 
 
 | Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `stage` | 0 | Ejecuta una etapa `WorldgenStage` para un chunk. | ID de operación. Lee el chunk con `worldgen_stage` y sus secciones con `worldgen_section_read`. | Para `structure_starts`, devuelve con `invocation_output` una lista NBT de compuestos de inicio en el formato de guardado. Un inicio no válido invalida el resultado entero. Las demás etapas no devuelven nada: usa las funciones de generación de mundos para escribir secciones, mapas de altura, entidades y entidades de bloque. |
+| `stage` | 0 | Ejecuta una etapa `WorldgenStage` para un chunk. | ID de operación. Lee el chunk con `worldgen_stage` y sus secciones con `worldgen_section_read`. | Para `structure_starts`, devuelve con `invocation_output` una lista NBT de compuestos de inicio en el formato de guardado. Un inicio no válido invalida el resultado entero. Para `complete`, devuelve 16 IDs de bioma (u32 little-endian, X varía antes que Z) para las secciones de aire omitidas. Las secciones escritas usan 64 IDs propios (X, luego Z, luego Y), uno por cubo de 4 × 4 × 4 bloques. Las demás etapas no devuelven nada: usa las funciones de generación de mundos para escribir secciones, mapas de altura, entidades y entidades de bloque. |
 | `spawn_position` | 1 | Elige el punto de aparición del mundo. | ID de operación, seguido del identificador del mundo como `u64` little-endian. | Un `BlockPos`. |
 | `locate_structure` | 2 | Busca la estructura más cercana para `/locate`. | ID de operación, seguido de un compuesto NBT con `structure` y `from` como posición de bloque. | Un `BlockPos`, o nada si no hay ninguna en el alcance. |
 | `init` | 3 | Opta con `provider_claim_ops`. Se ejecuta la primera vez que la copia del trabajador usa la reclamación. La entrada de etapa añade los bytes de caché tras el ID de operación. | ID de operación, semilla bruta (`i64`), Y mínima y altura (`i32`), todos en orden little-endian, seguidos del ID del mundo en UTF-8. | Hasta 64 KiB de caché inmutable mediante `invocation_output`. |
@@ -161,7 +161,7 @@ Ofertas de aldeanos y comerciantes ambulantes.
 
 | Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `offers` | 0 | Genera un lote cuando el comerciante necesita ofertas nuevas. Si falla, se usa vanilla. | El ID de operación seguido de un compuesto NBT sin campo de nombre: las cadenas `trader` y `profession` y el entero `level`. | Una lista NBT sin campo de nombre de ofertas guardadas. Una lista vacía omite el lote. |
+| `offers` | 0 | Genera un lote cuando el comerciante necesita ofertas nuevas. Si falla, se usa vanilla. | El ID de operación seguido de un compuesto NBT sin campo de nombre: las cadenas `trader` y `profession` y el entero `level`. | Una lista NBT sin campo de nombre de ofertas guardadas. Una lista vacía omite el lote. El byte opcional `calcite:keep_special_price` con valor 1 conserva `specialPrice` cuando el aldeano calcula el precio para un cliente. La demanda sigue contando. |
 
 ## auth
 

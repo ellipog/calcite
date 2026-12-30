@@ -326,7 +326,7 @@ Commands, structures and items put NBT into a block entity without asking. `bloc
 
 ### Spawners
 
-From API 1.130 on, read a loaded spawner with `LiveSpawner.read` (`live_spawner`) or a loaded spawner minecart with `read_cart` (`live_cart_spawner`). `player_in_range` checks for an eligible player. `spawner_blocks_work` gives the separate game rule. This example raises a short countdown to 200 ticks and leaves a pending reset alone.
+From API 1.158 on, read a loaded spawner with `LiveSpawner.read` (`live_spawner`) or a loaded spawner minecart with `read_cart` (`live_cart_spawner`). `player_in_range` checks for an eligible player. `spawner_blocks_work` gives the separate game rule. This example raises a short countdown to 200 ticks and leaves a pending reset alone.
 
 ```calx
 import calcite.{AbiError, BlockPos, LiveCtx, World}
@@ -358,10 +358,11 @@ Use `edit` (`live_spawner_edit`) or `edit_cart` (`live_cart_spawner_edit`) on th
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Add one, drop a stack, take one away. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Put it somewhere, move it as far as blocks let it, set its velocity, take it to another world. |
 | `live_entity_set` | Sets one number of it, by a `LIVE_FIELD_*`: health in half hearts, fire in ticks, fall distance in blocks and so on. |
-| `live_entity_get` | Reads one number of it, by a `LIVE_FIELD_*`. So far that's only `LIVE_FIELD_FISHING_MAX_DISTANCE`, how far a fishing hook may be from its owner. `live_entity` and `live_entity_read` give most of the others. |
+| `live_entity_get` | Reads `LIVE_FIELD_FISHING_MAX_DISTANCE` on a fishing hook or one of the motion fields below. For other values see `live_entity` and `live_entity_read`. |
 | `live_entity_read`, `live_entity_write` | Its saved data, read and merged as `/data` does. Slower than the others. |
 | `live_entity_kept`, `live_entity_keep` | The plugin's own data on an entity, any entity, saved with it. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Hurt it, do what follows from an attack, give or take an effect, send its event to clients, swing its arm. |
+| `live_entity_sounds` | `EntitySounds.read(ctx, who)` in `calcite.sounds` reads the configured sounds even for a silent entity. Pass a damage type as the last argument to check its hurt sound. `fall(5)` chooses the larger fall sound. |
 | `live_entity_hurt_animation` | Shows the hit immediately without damage. Takes the same arguments as `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Riding, who rides, where a rider sits. |
 | `live_raider`, `live_raider_join`, `live_raider_leave` | Check `raid_status` before using the raid ID. Leave one raid before joining another. Pass false to `live_raider_leave` to keep a raid nearby from taking the raider back. A protection rule at the raider or the raid center can refuse the change. |
@@ -370,7 +371,45 @@ Use `edit` (`live_spawner_edit`) or `edit_cart` (`live_cart_spawner_edit`) on th
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Its box, a block it goes through, and what the blocks it's in do to it. |
 | `live_entity_watch` | Asks for `entity_load`, `entity_unload` and `entity_tick` of vanilla's entities of a type, or for `item_come`. |
 | `live_watchers` | The players who see it. |
-| `live_collide`, `live_clip` | How far a box can move, and what a line meets. |
+| `live_collide`, `live_clip`, `live_clip_hits` | How far a box can move, and what a line meets. |
+
+`live_clip` still returns a single `LiveHit`. `live_clip_hits` returns a `LiveRayHit` for each contact, with `fluid` set to 0 for a block or 1 for a fluid. A cell can give both hits, nearer first. The block comes first on an exact tie. Disabling fluids leaves the same block hits as before. The line keeps its endpoints and skips unavailable cells.
+
+`Ray.directed` takes a start, a nonzero direction and a finite reach in blocks. `Ray.first_block` passes each block or fluid contact to your predicate as a `LiveRayHit` and returns the first match as `LiveRayHit?`. The `first_water` example ignores blocks, even walls.
+
+`Ray.first` also tests the boxes returned by `live_entities` with the requested mask. It reads both lists before running either predicate. A start inside an entity box gives the starting point and no face. A zero-length line gives no target. Set `padding` from 0 to 4096 to expand only the entity boxes.
+
+The result can be `RayTarget.Block(LiveRayHit)`, `RayTarget.Fluid(LiveRayHit)` or `RayTarget.Entity`. An entity wins only if it is closer than the accepted block or fluid by more than `1e-7` blocks. When casting from a player’s eyes, exclude that player as `aim` does.
+
+`inside` is 1 when the shape contains the point one thousandth along the original line. That point stays in the result. For ranking only, `Ray.first` counts this contact at distance zero if the start lies in the hit cell. The cell includes its lower bounds and excludes its upper bounds.
+
+```calx
+import calcite.{AbiError, LIVE_CLIP_FLUID_WATER, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_PLAYERS, LiveCtx, LiveRayHit, Player, Vec3, World}
+import calcite.rays.{Ray, RayTarget}
+
+pub fn first_water(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    return try ray.first_block(ctx, world, |hit| hit.fluid == 1)
+}
+
+pub fn aim(ctx: LiveCtx, player: Player, look: Vec3) -> RayTarget? ! AbiError {
+    let me = try ctx.live_player(player)
+    let eye = Vec3 { x: me.x, y: me.eye_y, z: me.z }
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    let kinds = LIVE_ENTITIES_LIVING | LIVE_ENTITIES_PLAYERS
+    return try ray.first(ctx, World { raw: me.world }, kinds, |_| true, |other| other.entity != me.entity)
+}
+```
+
+`source` identifies the `SoundSource` volume control. A zombie has its own `step`. When `step` is absent, check `step_from_block`. For a player it is `true`, so the block underfoot determines the sound. For a bee it is `false`, so there is no usual footstep. Only mobs have `volume` and `ambient_interval`. The interval is in ticks. A mannequin has neither field.
+
+`ambient` follows the entity’s current state. A drowned in water gives `minecraft:entity.drowned.ambient_water`. If playback would choose at random, the query gives the usual call. It changes no state and uses no random numbers. A skeleton horse gives `minecraft:entity.skeleton_horse.swim` for `swim`. A valid dragon part has the basic swim and splash sounds, without the dragon’s own calls.
+
+Since API 1.130, `ctx.live_entity_get(e, LIVE_FIELD_AIR_DRAG)` gives the fraction of vertical speed kept in air. `LIVE_FIELD_DEFAULT_GRAVITY` is in blocks per tick squared and includes current attribute modifiers. A minecart has 0.04, or 0.005 in water, and squids always have 0.08. `LIVE_FIELD_GRAVITY` is the same number, or 0 while gravity is turned off. These read-only values precede effects such as slow falling and cannot predict the next velocity.
+
+The three fields work on mobs, armor stands, dropped items, experience orbs, primed TNT, falling blocks, boats, minecarts, arrows, tridents and ordinary thrown projectiles including llama spit. Other entities, including players, fireballs, rockets, fishing hooks and custom types, return `unsupported`. Check for `stale_handle` after removal.
 
 For a swing of your choice, `live_entity_swing_animation(entity, hand, kind, duration, to_self)` takes the same arguments as `entity_swing` and acts immediately. The first half of a swing blocks another one. An item that disables swinging in a player's hand also blocks it. `live_entity_swing` still uses a six-tick whack.
 
@@ -385,7 +424,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 }
 ```
 
-Handles stay valid while the entity is in its world. One that goes to another world is another entity with another handle there, which `live_entity_level` gives. Players keep theirs. Once an entity is gone, the functions give `not_found` for it. That's no error, just something to check each time.
+Handles stay valid while the entity is in its world. One that goes to another world is another entity with another handle there, which `live_entity_level` gives. Players keep theirs. Once an entity is gone, `live_entity` gives `not_found` and `live_entity_get` gives `stale_handle`. That's no error, just something to check each time.
 
 `entity_dismount` lets the plugin put a rider down: answer a `Vec3`, or nothing for the server's place. `entity_seen` comes only for entities whose `live_entity_spawn_data` asked for it with `when_seen`, and is answered with the payload for that player. Clients are sent an entity of the plugin's types only after its `entity_load`, so what's set there reaches them in time, for one `/summon` added too.
 
@@ -398,6 +437,7 @@ Handles stay valid while the entity is in its world. One that goes to another wo
 | `live_player_cooldown`, `live_player_using` | An item's cooldown, and holding down use. |
 | `live_player_stack_cooldown` | The stack's `use_cooldown` group, or its item ID when it has no group. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Give an advancement's criterion, add to a statistic, read one. |
+| `live_player_stat_edit` | Correct a statistic without changing scores. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Whether spawn protection, the world border and other plugins' guards let them, or someone who isn't online, change a block, and whether their game mode does. |
 | `live_guarded` | Whether other plugins' guards let the plugin itself change what's at a position. |
 
@@ -428,6 +468,20 @@ Use `named` with a short or namespaced ID. For built-in counters use a name only
 
 `award` adds one by default. A zero or negative amount gives `bad_argument`. The server caps the count at `2147483647` and updates matching scoreboard objectives as usual.
 
+Use `set_count`, `increase` or `decrease` to correct a count. Each returns the new value. An optional expected count includes changes already earned this tick. A mismatch gives `conflict`. Adding or subtracting requires a positive amount. A result outside 0 through 2147483647 gives `bad_argument`. Neither failure changes the count.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.statistics.{StatisticKind}
+
+pub fn undo_jump(ctx: LiveCtx, player: Player, displayed: i32) -> i32 ! AbiError {
+    let jumps = StatisticKind.Custom.named("jump")
+    return try jumps.decrease(ctx, player, expected: some(displayed))
+}
+```
+
+`add_objective` creates a scoreboard objective for a built-in statistic. Pass `none` for the default title. An existing objective stays as it is and gives `false`. Awards and resets affect the score. Corrections leave it alone. It may follow another statistic. A new one stays after the plugin is gone, so put the plugin's ID in its name.
+
 ## Containers and stacks
 
 A stack is its item's runtime ID as a little-endian `u32`, the count as a little-endian `i32`, then its components as nameless NBT where it has any. No bytes are an empty stack. An item's runtime ID is the low 32 bits of the handle that `id_resolve(REGISTRY_ITEM, ...)` gives.
@@ -446,29 +500,25 @@ A stack is its item's runtime ID as a little-endian `u32`, the count as a little
 
 For hoppers, droppers and crafters to reach the plugin's own block, its definition has `container: 1b` and the instance answers three calls: `container_read` with the byte 1 and the slots the side reaches, `container_may` with whether a stack may go in or out, and `container_set` takes the slot's new stack. Answer `container_fits` too, with the byte 1 and every slot a stack may go into that has room for it: that's one call for all slots in place of a `container_may` for each, and all a hopper over a full container makes. Another plugin's live instance reaches it too only if the definition also has `container_shared: 1b`; without that key its calls give `not_found` and its instance isn't asked, while hoppers still work.
 
-The live instances of other plugins reach the block through the `live_container` functions as well, and their calls come as a hopper's do, with 6 as the side where they ask through none. An answer can't look into the containers of a third plugin: that gives `not_found`, as does a container of the plugin's own. A `not_found` can also mean the time allowed in the tick for other plugins' containers was used up, so try again in a later tick. Owners should check first and write last: a caller can't take `not_found` from `live_container_set` as proof that the stack wasn't stored, because an owner may store it and then fail. Reaching another plugin's containers is from plugin API 1.64. An older server gives `not_found` there, so a caller that supports one should check first that `ctx.abi_version()` is at least `0x10040`, which is 1.64.
+The live instances of other plugins reach the block through the `live_container` functions as well, and their calls come as a hopper's do, with 6 as the side where they ask through none. An answer can't look into the containers of a third plugin: that gives `not_found`, as does a container of the plugin's own. `budget_exceeded` means the tick's time for other plugins was used up and the owner wasn't asked, so try again in a later tick. `service_failed` means it was asked and failed. A plugin whose `api_version` is below 1.138 gets `not_found` for both. Owners should check first and write last: after `service_failed` from `live_container_set` the stack may have been stored all the same. The allowance to put something after the tick's time is up is for storages only, not for containers. Reaching another plugin's containers is from plugin API 1.64. An older server gives `not_found` there, so a caller that supports one should check first that `ctx.abi_version()` is at least `0x10040`, which is 1.64.
 
 For another plugin's live instance to reach the plugin's resource storage, the block's definition has `storage: 1b` and the instance answers two calls, `storage_read` and `storage_move`, as Fabric's Transfer API reads a `Storage<T>` and inserts or extracts. The kind is a `StorageKind`: item, fluid or energy. A variant is empty for no resource, and always for energy; otherwise it is the resource's runtime ID as a little-endian `u32` followed, where it has components, by a nameless binary NBT compound. A view is its variant with its length before it as a little-endian `u32`, then its amount and capacity as little-endian `i64`s. Amounts are item counts, fluid droplets (81000 to a bucket), or energy units. `storage_read` answers nothing where the block has no storage of that kind at that side, else the byte 1 and each view the side reaches, with its length before it as a little-endian `u32`. `storage_move` takes the kind, the most to move, `take`, `simulate` and the variant, and answers the amount moved, or that would move, as a little-endian `i64`; with `simulate` it changes nothing. A block without `storage` gives `not_found` and isn't asked. Compare components as NBT and not byte by byte, as their keys come in any order. Without components there's no compound, and an empty one isn't valid.
 
-The live instances of other plugins reach the storage through `live_storage_read` and `live_storage_move`, with 6 as the side where they name none and a `StorageKind`. A real move (`simulate` false) on a guarded block gives `conflict` before the owner is asked; reads and simulate don't. An answer can't look into a third plugin's storage: that gives `not_found`, as does a storage of the plugin's own. A `not_found` can also mean the time allowed in the tick for other plugins' storage was used up, so try again in a later tick. Owners should check first and write last: a caller can't take `not_found` from `live_storage_move` as proof that nothing moved, because an owner may move it and then fail; there is no transaction to undo it. Reaching another plugin's storage is from plugin API 1.69; a caller that supports older servers should check first that `abi_version()` is at least `0x10045` (1.69).
+The live instances of other plugins reach the storage through `live_storage_read` and `live_storage_move`, with 6 as the side where they name none and a `StorageKind`. A real move (`simulate` false) on a guarded block gives `conflict` before the owner is asked; reads and simulate don't. An answer can't look into a third plugin's storage: that gives `not_found`, as does a storage of the plugin's own. `budget_exceeded` means the tick's time for other plugins was used up and the owner wasn't asked, so try again in a later tick. `service_failed` means it was asked and failed. Owners should check first and write last: after `service_failed` from a real `live_storage_move` the resource may have moved all the same, and there is no transaction to undo it. Reaching another plugin's storage is from plugin API 1.69; a caller that supports older servers should check first that `abi_version()` is at least `0x10045` (1.69).
 
-A plugin that reaches another plugin's storage can use `calcite.transfer` in place of the bytes. `ItemStorage`, `FluidStorage` and `EnergyStorage` name a block and a side, and `views`, `insert` and `extract` take and give typed values. Compare variants with `same`, as their components come in any order. To move a fluid from one tank to another, simulate both ends first:
+A plugin that reaches another plugin's storage can use `calcite.transfer` in place of the bytes. `ItemStorage`, `FluidStorage` and `EnergyStorage` name a block and a side, and `views`, `insert` and `extract` take and give typed values. Compare variants with `same`, as their components come in any order. To move something from one storage to another, `move_to` tries both ends first and puts back what the other doesn't take:
 
 ```calx
 import calcite.{AbiError, LiveCtx}
 import calcite.transfer.{FluidStorage, FluidVariant}
 
 fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVariant, most: i64) -> i64 ! AbiError {
-    let ready = try tank.extract(ctx, fluid, most, true)
-    let fits = try into.insert(ctx, fluid, ready, true)
-    if fits == 0 { return 0 }
-    if try into.guarded(ctx) { return 0 }
-    let taken = try tank.extract(ctx, fluid, fits, false)
-    return try into.insert(ctx, fluid, taken, false)
+    let moved = try tank.move_to(ctx, into, fluid, most)
+    return moved.amount
 }
 ```
 
-Simulating doesn't check other plugins' guards, so ask `guarded` before you take anything out. If the last `insert` puts in less than was taken out, or fails, the rest is the plugin's to put back or keep. For energy, `calcite.energy` does this: `move(ctx, from, to, most)` gives the `amount` that arrived and how much is `unconfirmed`, which is what neither end answers for. It puts energy back only where it's sure the target didn't store it.
+`amount` is what arrived. `unconfirmed` is what neither end answers for: where the target's plugin fails, it may have stored the resource, so it isn't put back, which could double it. The resource is lost where taking it used up nearly all the time the hang watchdog leaves, since then neither end can be asked again. That's likeliest in `start` or with a low `crash-hang-seconds`. It gives `conflict` where another plugin guards either end, before anything moves. Simulating alone doesn't see a guard, so ask `guarded` where you use `extract` and `insert` yourself. `calcite.energy` does the same for energy in the shape of Team Reborn Energy.
 
 ## Menus
 
@@ -507,6 +557,7 @@ Both need `modded_clients`. It goes out once the call ends. If the call removes 
 | --- | --- |
 | `live_worlds`, `live_world` | The open worlds, and one's time, weather, height, difficulty and flags. |
 | `live_light`, `live_biome` | Light and biome at a position. |
+| `live_environment`, `live_environment_at` | `calcite.environment.dimension(ctx, world)`, `calcite.environment.at(ctx, world, pos)`. Read the rules of a dimension or include the biome at a block. Use the head of a bed. The rules for sleeping and setting spawn can differ. The read makes no rolls and loads no chunks. |
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Sounds, particles, level events and cracks, for the players near. |
 | `live_game_event`, `live_explode` | Tell sculk sensors, set off an explosion. |
 | `live_minecart_explode` | Sets off a TNT minecart. The damage is credited to `igniter`, or with `none` to whoever lit the cart. `speed` is in blocks per tick, or `-1.0` for the cart's own horizontal speed. With `tnt_explodes` off, the call returns false and removes only primed carts. Damage handlers can run, but the call does not fire a nested `explosion` event. |
@@ -515,12 +566,43 @@ Both need `modded_clients`. It goes out once the call ends. If the call removes 
 | `live_portal_exit` | Where a nether portal leads. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Scoreboard objectives. |
 | `live_score_triggerable`, `live_score_set_triggerable` | Check or allow one use of `/trigger`. Unlocking creates a missing score at zero. The value, display name and number format of an existing score stay the same. A successful command locks the score again. |
+| `live_team`, `live_team_of`, `live_team_entry` | Read a team by name or entry, or get an entity's scoreboard entry. |
+| `live_team_members`, `live_team_edit`, `live_team_move` | List members, edit settings or move entries together. |
 | `live_text_resolve` | Fills in the scores, selectors and NBT in a text. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | A map's place and scale, and the plugin's marks on it. |
 
 From API 1.97 on, a vibration from `live_particles` can follow a moving entity. Set `destination` to `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` with its UUID, and give `arrival_in_ticks` a positive integer. It goes to the target's feet. Set `y_offset` in the destination for a point above them, such as 1.62 for a standing player's eyes. The target must be in this world. Only players tracking it and the target player can see the particle, even with `far` or `only`.
 
 `live_portal_exit` may have to load chunks, which can't happen during a call. The first time it gives `conflict`, and the same call gives the answer from the end of that tick on, for 100 ticks. So keep the wish, and ask again next tick.
+
+### Scoreboard teams
+
+The live calls work on existing teams. You can read their changes right away. Ordinary calls to create, remove or format a team or assign a player stay queued.
+
+`LiveTeam.named` looks up the exact name. `LiveTeam.of` gives `none` for an entry without a team. In that case `live_team_of` returns zero bytes. A team's `key` pairs its name with a positive serial. Get a fresh key after a restart or if the team is recreated.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.teams.{LiveTeam, TeamEdit, move_members}
+
+pub fn move_to_team(ctx: LiveCtx, holder: String, name: String) -> i32 ! AbiError {
+    let target = try LiveTeam.named(ctx, name)
+    let current = try LiveTeam.of(ctx, holder)
+    let source = if let team = current { some(team.key.copy()) } else { none }
+    return try move_members(ctx, [holder.copy()], source, some(target.key.copy()))
+}
+
+pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
+    let team = try LiveTeam.named(ctx, name)
+    return try team.key.edit(ctx, TeamEdit { friendly_fire: some(false) })
+}
+```
+
+`key.members(ctx)` reads the whole roster. `key.edit` leaves omitted settings alone and returns true only when something changes.
+
+`move_members` checks all 1 to 256 distinct entries before moving any. Pass `none` as the source for unassigned entries or as the destination to leave. A changed membership or serial gives `conflict`.
+
+Names can use 128 UTF-8 bytes and entries 1,024 each. A snapshot or edit can use 256 KiB. A roster read returns up to 4,096 entries. Each list can use 1 MiB. Going over a limit gives `budget_exceeded`. A larger team can still be edited and take more members, up to 1 MiB for its name, settings and members together.
 
 ### Block effects
 
@@ -603,11 +685,12 @@ Add `SpawnRule` entries to `spawn_conditions` for natural spawning. A rule witho
 
 In a live call, functions of the region and global scope that don't go by a region work too: `log`, `id_resolve`, `player_send`, `data_read` and `data_write`, `task_schedule`, `message_send`, `async_file`, `custom_payload_send` and so on. They work for any player, wherever they are, and need the same capabilities as elsewhere. What they change happens once the call has ended, and not at all if it fails.
 
-These don't work, and have a live function instead:
+These ordinary calls are unavailable in a live callback.
 
 | Instead of | Which gives | Use |
 | --- | --- | --- |
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
+| `block_conditions` | `out_of_region` | Call it in region or server scope. |
 | `entity_spawn` and other calls on a region's entities | `wrong_phase` or `unsupported` | `live_entity_spawn` and the others |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
 | `player_teleport_request` | `wrong_phase` | `live_entity_place` |
@@ -653,7 +736,7 @@ impl Notes {
 | Memory | `plugin-heap-mb`, 256 MiB by default, or the plugin's own `heap-mb` in `plugins/capabilities.toml`, up to 1024. It holds everything the instance keeps, for as long as it runs. |
 | Log | 128 lines or 64 KiB in one call. |
 | `live_blocks_read` | 4,096 blocks. |
-| `live_clip` | 4,096 blocks along each axis. |
+| `live_clip`, `live_clip_hits` | 4,096 blocks along each axis. |
 | `live_collide`, `live_entity_move`, `live_entity_box` | 33,554,432 blocks that the box and its way go over, and a way of 1,000 along each axis. |
 | `live_tick_schedule` | 72,000 ticks. |
 | Positions | 30,000,000 blocks from the middle along x and z, and 20,000,000 along y. |

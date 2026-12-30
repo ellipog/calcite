@@ -12,7 +12,7 @@ import pack.repository.{Setup, discover}
 import pack.resources.{KnownPack}
 import pack.vanilla.{vanilla_jar}
 import plugin.datapacks.{find_packs}
-import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.loader.{Notice, PluginHost, Problem, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
 import protocol.common.{ClientInformation, ServerboundClientInformation, ServerboundCustomPayload}
@@ -30,6 +30,7 @@ import std.env.{variable}
 import std.fs.{make_dir_all, remove_file, write_text}
 import std.net.{Net}
 import std.path.{join}
+import std.time.{Instant}
 import storage.level.{DataPacks, LevelData, VANILLA_FEATURES, feature_ids}
 import storage.symlinks.{AllowList}
 import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, open_server_on, packet, stopped, use_on, with_plugin_blocks_from}
@@ -124,6 +125,14 @@ fn register(ctx: GlobalCtx) ! AbiError {
     _ = try ctx.registry_register(REGISTRY_ITEM, "pot", nbt("\{base:'minecraft:clay_ball'\}"))
     _ = try ctx.registry_register(REGISTRY_ITEM, "shard", nbt("\{base:'minecraft:brick'\}"))
     _ = try ctx.registry_register(REGISTRY_ITEM, "jar", nbt("\{\}"))
+    // One of vanilla's tables, and one the world's pack has written over.
+    let ok(config) = toml(try ctx.config_read()) else fail bad_entry()
+    let field = config.get(String("loot")) else fail bad_entry()
+    let names = field.as_str() else fail bad_entry()
+    let tables: List<String> = names.split(" ")
+    for table in tables {
+        try ctx.loot_table_add(table.copy(), String(##"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"pottery:jar"}]}]}"##), 0)
+    }
     _ = try ctx.config_task_register(String("ids"))
 }
 
@@ -300,6 +309,17 @@ fn goes(rig: mut Rig, steve: usize, x: i32) {
     rig.console("setblock {x} -60 12 pottery:ash")
     check(not answer(mut rig, "loot give Steve mine {x} -60 12 minecraft:iron_pickaxe").contains("obblestone"), "ash drops something")
 
+    // What the plugin added to vanilla's table drops after its own, and not from the world's.
+    rig.console("setblock {x} -60 12 minecraft:dirt")
+    rig.console("loot replace entity Steve hotbar.3 mine {x} -60 12 minecraft:iron_pickaxe")
+    passes(mut rig, "items entity Steve hotbar.3 minecraft:dirt")
+    passes(mut rig, "items entity Steve hotbar.4 pottery:jar")
+    rig.console(String("clear Steve"))
+    rig.console("setblock {x} -60 12 minecraft:sand")
+    rig.console("loot replace entity Steve hotbar.3 mine {x} -60 12 minecraft:iron_pickaxe")
+    passes(mut rig, "items entity Steve hotbar.3 minecraft:gravel")
+    check(answer(mut rig, "execute if items entity Steve container.* pottery:jar").contains("failed"), "the plugin added to the world's table")
+
     // What its block transformer makes of a block has the block's properties.
     rig.console("setblock {x} -60 14 pottery:cracked_kiln[lit=true]")
     rig.console("tp Steve {x}.5 -60 12.5")
@@ -375,11 +395,62 @@ fn layer_tags(dir: String, data: String) {
     write_text(join(base, "pack.mcmeta"), "\{\"pack\":\{\"description\":\"Clay\",\"min_format\":{DATA_PACK_MAJOR},\"max_format\":{DATA_PACK_MAJOR}\}\}")!
     write_text(join(tags.copy(), "shelf.json"), String(##"{"values":["minecraft:glass_bottle"]}"##))!
     write_text(join(tags, "bins.json"), String(##"{"values":["pottery:jar","pottery:missing","#pottery:absent"]}"##))!
+    let sand = join(dir.copy(), "datapacks/clay/data/minecraft/loot_table/blocks")
+    make_dir_all(sand.copy())!
+    write_text(join(sand, "sand.json"), String(##"{"type":"minecraft:block","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:gravel"}]}]}"##))!
     let rack = join(data.copy(), "pottery/tags/item/rack")
     make_dir_all(rack.copy())!
     write_text(join(rack.copy(), "shelf.json"), String(SHELF))!
     write_text(join(rack, "bins.json"), String(BINS))!
-    write_text(join(dir.copy(), "plugins/{ID}/config.toml"), "shelf = '{SHELF}'\nbins = '{BINS}'\n")!
+    configure(dir, "minecraft:blocks/dirt minecraft:blocks/sand")
+}
+
+// The plugin's config, with the tables it adds a jar to.
+fn configure(dir: String, loot: str) {
+    write_text(join(dir.copy(), "plugins/{ID}/config.toml"), "shelf = '{SHELF}'\nbins = '{BINS}'\nloot = '{loot}'\n")!
+}
+
+// Whether mining `block` gives the plugin's jar.
+fn gives_jar(rig: mut Rig, block: str) -> bool {
+    rig.console(String("clear Steve"))
+    rig.console("setblock 9 -60 12 {block}")
+    rig.console(String("loot give Steve mine 9 -60 12 minecraft:iron_pickaxe"))
+    rig.tick_n(1)
+    return answer(mut rig, "execute if items entity Steve container.* pottery:jar").contains("passed")
+}
+
+fn reload_plugin(rig: mut Rig) -> List<Notice> {
+    if let d = mut rig.server.driver.value { _ = d.host.take_notices() }
+    let reply = answer(mut rig, "plugin reload {ID}")
+    check(reply.contains("ready to reload"), reply.copy())
+    let began = unsafe { Instant.now() }
+    while rig.server.driver.value!.host.reloading() {
+        check(unsafe { Instant.now() }.secs_since(began) < 60.0, String("the reload never ended"))
+        rig.tick()
+        rig.wait_step()
+    }
+    rig.tick()
+    rig.settle()
+    if let d = mut rig.server.driver.value { return d.host.take_notices() }
+    return []
+}
+
+// A plugin reload keeps its loot table additions unless the server lets it change them, and then the
+// tables follow at the next `/reload`.
+fn changes_its_loot(rig: mut Rig, dir: String) {
+    configure(dir, "minecraft:blocks/oak_log")
+    let refused = reload_plugin(mut rig)
+    check(refused.any(|n| if let Notice.NotReloaded(_, _, Problem.ReloadRegistries) = n { true } else { false }), "other additions weren't refused: {refused}")
+    rig.console(String("reload"))
+    rig.tick_n(5)
+    check(gives_jar(mut rig, "minecraft:dirt") and not gives_jar(mut rig, "minecraft:oak_log"), "a refused reload changed the tables")
+    rig.server.allow_registry_reload(true)
+    let notices = reload_plugin(mut rig)
+    check(not notices.any(|n| if let Notice.NotReloaded(_, _, _) = n { true } else { false }), "the reload was refused: {notices}")
+    check(gives_jar(mut rig, "minecraft:dirt") and not gives_jar(mut rig, "minecraft:oak_log"), "the tables changed before /reload")
+    rig.console(String("reload"))
+    rig.tick_n(5)
+    check(not gives_jar(mut rig, "minecraft:dirt") and gives_jar(mut rig, "minecraft:oak_log"), "/reload kept the old additions")
 }
 
 fn a_pack_names_its_plugin() {
@@ -478,6 +549,7 @@ fn a_pack_names_its_plugin() {
     for gone in ["pottery:rack/bins", "pottery:rack/shelf"] {
         check(sent_tag(rig, modded, 3, "item", gone) == none, "{gone} survived")
     }
+    changes_its_loot(mut rig, dir)
     stopped(mut rig)
     println("ok")
 }

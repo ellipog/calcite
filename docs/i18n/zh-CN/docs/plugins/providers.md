@@ -490,6 +490,8 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 - 内联写出的表，以及宝库展示的物品。
 - [live 实例](live-instance.md)在自己的调用中进行的抽取，以及它在其中杀死的生物的掉落。
 
+要向战利品表（包括上述各表）添加随机池，请使用 [`loot_table_add`](registries.md#loot-tables)。
+
 声明 `blocks/`、`chests/`、`barrels/`、`dispensers/` 或 `pots/` 下的原版表会以 `unsupported` 失败，但宝库奖励 `minecraft:chests/trial_chambers/reward` 和 `minecraft:chests/trial_chambers/reward_ominous` 除外。服务器无法得知数据包在哪里抽取自己的表，因此即使从不询问，对这类表的声明也能加载。
 
 ## 交易 {#trades}
@@ -517,5 +519,28 @@ fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiErro
 ```
 
 `read_offers` 按抽取顺序返回独立的副本。每个 `TradeItem` 的数量为 1 到 99。用于支付的物品必须与指定的组件值完全匹配。只有交易结果支持删除组件，方法是在以 `!` 开头的键下放置一个空的复合标签。`write_offers` 会检查保存的数值，并将编码后的大小和解码时计入的内存用量分别限制在 1 MiB 以内。服务器会验证物品和组件的名称，并为每位顾客计算价格。
+
+使用 `offer.adjusted_buy(ctx)` 按保存的调整值计算第一项费用。若顾客声望为 10 且拥有村庄英雄 I 效果，使用 `offer.villager_buy(ctx, 10, some(0))`。无效果时省略最后一个参数。两者都返回已考虑需求和堆叠上限的副本，不改变第二项费用，不检查库存，也不打开交易菜单。这两个方法都将一项交易传给 `trade_price`。
+
+将 `offer.keep_special_price = true` 后，更换顾客或补货时会保留 `special_price`，忽略声望和村庄英雄带来的折扣与加价。需求仍会影响价格。将倍率设为零即可同时忽略需求。
+
+使用 `keep_special_price` 或 `trade_price` 前，请检查 `ctx.abi_version()` 的返回值是否至少为 `0x1008c`（API `1.140`）。旧版服务器接受主版本号相同的 `api_version`，但在抽取交易时就会丢弃该标志，因此换到下一位顾客时，特殊价格可能会在没有任何提示的情况下发生变化。原版游戏也会忽略该标志。
+
+在区域内查询价格时，将 `weighted()` 返回的 `i64` 值直接传给 `villager_buy`。此例假设顾客没有村庄英雄效果。如果没有流言或找不到该顾客的记录，声望按零计算。读取错误仍会传给调用方。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, STATUS_UNSUPPORTED, Uuid}
+import calcite.gossip.{VillagerGossip}
+import calcite.trade_offers.{TradeItem, TradeOffer}
+
+pub fn customer_quote(ctx: RegionCtx, villager: Entity, customer: Uuid, offer: TradeOffer) -> TradeItem ! AbiError {
+    if (try ctx.abi_version()) < 0x1008c { fail AbiError { code: STATUS_UNSUPPORTED } }
+    var reputation: i64 = 0
+    if let saved = try VillagerGossip.read(ctx, villager) {
+        if let points = saved.by_target.get(customer) { reputation = points.weighted() }
+    }
+    return try offer.villager_buy(ctx, reputation)
+}
+```
 
 参考文档（英文）：[provider](../../../../../docs/plugins/api/provider.md)、[providers](../../../../../docs/plugins/api/providers.md)。
