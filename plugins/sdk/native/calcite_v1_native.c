@@ -4688,4 +4688,12 @@ int32_t calcite_v1_live_bee_timers_edit(uint64_t ctx, uint64_t entity, const uin
     return t->live_bee_timers_edit(t->host, ctx, entity, patch_ptr, patch_len);
 }
 
+int32_t calcite_v1_live_explode_at(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, const uint8_t* damage_ptr, size_t damage_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 581u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_explode_at) + sizeof(t->live_explode_at) || t->live_explode_at == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_explode_at(t->host, ctx, world, at_ptr, at_len, power, fire, blocks, damage_ptr, damage_len);
+}
+
 #endif

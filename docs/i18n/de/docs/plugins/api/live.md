@@ -3578,3 +3578,26 @@ int32_t calcite_v1_live_bee_timers_edit(uint64_t ctx, uint64_t entity, const uin
 | `patch` | [`layout:LiveBeeEdit`](types.md#livebeeedit) | Eine zusammenhängende, geprüfte Änderung der Biene. |
 
 Gibt 1 für ja und 0 für nein zurück.
+
+## live_explode_at
+
+Löst eine Explosion ohne verursachende Entität aus. Andere Plugins können sie absagen, die Stärke ändern oder Blöcke verschonen. Der Chunk mit dem Mittelpunkt muss geladen sein. Gibt true zurück, wenn es zur Explosion kam, auch wenn sie nichts getroffen hat.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 581 | 1.168 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_explode_at(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, const uint8_t* damage_ptr, size_t damage_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Der Mittelpunkt. |
+| `power` | `f32` | Stärke von 0 bis 128, bei TNT 4. |
+| `fire` | `bool` | Ob die Explosion Feuer entfacht. |
+| `blocks` | [`enum:LiveExplosion`](types.md#liveexplosion) | Die Auswirkung auf Blöcke. |
+| `damage` | `str` | Die ID der Schadensart oder ein leerer Wert für die Standard-Schadensart der Explosion. |
+
+Gibt 1 für ja und 0 für nein zurück.

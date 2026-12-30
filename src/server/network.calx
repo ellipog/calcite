@@ -160,7 +160,7 @@ import plugin.abi_v1.{LIVE_CALL_MAP_MARK_CHECK, LiveMap, REGISTRY_MAP_DECORATION
 import plugin.abi_v1.{LIVE_CALL_CONTAINER_FITS, LIVE_CALL_CRAFT, LIVE_CALL_ENTITY_TICK, LIVE_CALL_ITEM_COME, LIVE_WATCH_COME, LIVE_WATCH_ITEMS, LIVE_WATCH_TICK}
 import plugin.abi_v1.{LIVE_CALL_STORAGE_MOVE, LIVE_CALL_STORAGE_READ, STORAGE_KIND_ENERGY, STORAGE_KIND_FLUID, STORAGE_KIND_ITEM}
 import plugin.abi_v1.{REGISTRY_FLUID}
-import plugin.abi_v1.{LIVE_EXPLODE_FLAG_INCLUDE_SOURCE, LIVE_EXPLOSION_TRIGGER, LIVE_MOVER_SHULKER}
+import plugin.abi_v1.{LIVE_EXPLODE_FLAG_INCLUDE_SOURCE, LIVE_EXPLODE_FLAG_REQUIRE_OWNER, LIVE_EXPLOSION_TRIGGER, LIVE_MOVER_SHULKER}
 import plugin.abi_v1.{LIVE_ACT_KIND_EAT, LIVE_ACT_KIND_USE_BLOCK}
 import plugin.abi_v1.{LIVE_FIELD_BOX_EYES, LIVE_FIELD_BOX_HEIGHT, LIVE_FIELD_BOX_WIDTH, LIVE_FIELD_BREATHES, LIVE_FIELD_DAMAGE_COOLDOWN, LIVE_FIELD_FISHING_MAX_DISTANCE, LIVE_FIELD_HEAVY, LIVE_FIELD_NEEDS_SYNC, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_UNSEEN}
 
@@ -47388,7 +47388,8 @@ impl Network {
     // Those of the chunks `lend`, the first the event's, that no region owns have one for the event,
     // so what it's about can be read there (CAL-2763).
     fn located_region_event(mut self, d: usize, event: u32, fields: own JavaHashMap<String, Tag>, x: i32, z: i32, entity: EntitySnapshot?, client: u64, lend: List<(i32, i32)> = []) -> EventOutcome {
-        let ok(input) = frame_event(fields) else return missed_durability(event) ?? EventOutcome()
+        // A blast too big to tell the handlers about doesn't go off, as one of them could have stopped it.
+        let ok(input) = frame_event(fields) else return missed_durability(event) ?? EventOutcome { cancelled: event == EVENT_EXPLOSION, skipped: event == EVENT_EXPLOSION }
         let frame = self.region_frame()
         return self.framed_region_event(frame, d, event, input, x, z, entity, client, lend)
     }
@@ -88621,7 +88622,7 @@ impl Network {
         return self.levels[d].guarded(laid.kind, mth_floor(x), mth_floor(y), mth_floor(z), laid.from, laid.about)
     }
 
-    // Only `live_explode_with_source` asks in the middle of a live call. As for hurts and
+    // The two live calls that return a result ask about the blast. As for hurts and
     // heals, step out just for the event, skipping the calling plugins and restoring their
     // bindings even if dispatch panics. The caller resumes before any damage is dealt.
     fn ask_blast(mut self, d: usize, fields: own JavaHashMap<String, Tag>, x: i32, z: i32) -> EventOutcome {
@@ -191138,6 +191139,21 @@ fn check_worker_panic_on_wake() {
     assert(not report.panic.trace.is_empty(), "packet encode panic lost its queued trace")
 }
 
+@test
+fn a_blast_too_big_to_ask_about_is_cancelled() {
+    let net = Net.new()!
+    let (network, _) = ticking_server(net)
+    var server = network
+    var places = List<BlockPos>()
+    for i in 0..60_000 { places.push(BlockPos { x: i, y: 64, z: 0 }) }
+    for (event, stopped) in [(EVENT_EXPLOSION, true), (EVENT_ENTITY_HEAL, false)] {
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("blocks"), Tag.List(pos_tags(places)))
+        let outcome = server.located_region_event(0, event, fields, 0, 0, none, 0)
+        assert(outcome.cancelled == stopped and outcome.skipped == stopped)
+    }
+}
+
 fn ticking_server(net: Net) -> (Network, usize) {
     let (server, slot, _) = ticking_pair(net)
     return (server, slot)
@@ -197571,15 +197587,23 @@ impl HostV1 for LentServer {
 
     fn live_explode(mut self, ctx: CtxToken, world: AbiHandle, at: AbiVec3, power: f32, fire: bool, blocks: u32, source: AbiHandle, damage: String) -> i32 {
         var n = unsafe { network_at(self.at) }
-        let status = n.value.on_live_explode(world, at, power, fire, blocks, source, damage, none)
+        let status = n.value.on_live_explode(world, at, power, fire, blocks, source, damage)
         unsafe { _ = n.into_ptr() }
         return status
     }
 
     fn live_explode_with_source(mut self, ctx: CtxToken, world: AbiHandle, at: AbiVec3, power: f32, fire: bool, blocks: u32, source: AbiHandle, damage: String, flags: u32) -> i32 {
-        if flags & ~LIVE_EXPLODE_FLAG_INCLUDE_SOURCE != 0 { return STATUS_BAD_ARGUMENT }
+        if flags & ~(LIVE_EXPLODE_FLAG_INCLUDE_SOURCE | LIVE_EXPLODE_FLAG_REQUIRE_OWNER) != 0 { return STATUS_BAD_ARGUMENT }
+        if source.raw == 0 { return STATUS_BAD_HANDLE }
         var n = unsafe { network_at(self.at) }
-        let status = n.value.on_live_explode(world, at, power, fire, blocks, source, damage, some(flags & LIVE_EXPLODE_FLAG_INCLUDE_SOURCE != 0))
+        let status = n.value.on_live_explode(world, at, power, fire, blocks, source, damage, notify: true, include_source: flags & LIVE_EXPLODE_FLAG_INCLUDE_SOURCE != 0, require_owner: flags & LIVE_EXPLODE_FLAG_REQUIRE_OWNER != 0)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_explode_at(mut self, ctx: CtxToken, world: AbiHandle, at: AbiVec3, power: f32, fire: bool, blocks: u32, damage: String) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_explode(world, at, power, fire, blocks, AbiHandle { raw: 0 }, damage, notify: true)
         unsafe { _ = n.into_ptr() }
         return status
     }
@@ -203034,11 +203058,50 @@ impl Network {
         return if enabled { 1 } else { 0 }
     }
 
-    // `live_explode` passes none for `include_source`. `live_explode_with_source` always names a source
-    // and asks other plugins about the blast, whether or not the source can be hit.
-    fn on_live_explode(mut self, world: AbiHandle, at: AbiVec3, power: f32, fire: bool, blocks: u32, source: AbiHandle, damage: String, include_source: bool?) -> i32 {
+    fn live_blast_credit(self, d: usize, id: i32) -> (i64, i64) ! i32 {
+        let source = self.entities[d] else fail STATUS_STALE_HANDLE
+        let es = source.value else fail STATUS_STALE_HANDLE
+        if es.list.remote_entity(id) { fail STATUS_CONFLICT }
+        if not es.list.alive(id) { fail STATUS_STALE_HANDLE }
+        let (valid, uuid) = if es.list.is_tnt(id) { es.list.effect_owner(id) } else { es.list.projectile_owner(id) }
+        if not valid { fail STATUS_BAD_ARGUMENT }
+        let owner = uuid else fail STATUS_NOT_FOUND
+        return owner
+    }
+
+    // Credit a loaded owner without replacing the entity the explosion came from. This
+    // lookup stays in the source's level and never borrows a player across a callback.
+    fn live_blast_owner(mut self, d: usize, who: Picked) -> Shooter ! i32 {
+        let Picked.Entity(dim, id) = who else fail STATUS_BAD_ARGUMENT
+        if dim != d { fail STATUS_BAD_ARGUMENT }
+        let uuid = try self.live_blast_credit(d, id)
+        if let (active, _) = self.blast_source {
+            if active == id { fail STATUS_CONFLICT }
+        }
+        if self.live_kept(d, id) { fail STATUS_CONFLICT }
+
+        let held = self.take_entities(d)
+        let owner = self.shooter_in(d, held.list, some(uuid))
+        self.put_entities(d, held)
+        let by = owner else fail STATUS_NOT_FOUND
+        if by.id == id { fail STATUS_BAD_ARGUMENT }
+        if let slot = by.slot {
+            let conn = self.connections[slot] else fail STATUS_NOT_FOUND
+            let c = conn.value else fail STATUS_NOT_FOUND
+            if c.closing or c.gone or c.player.dim != d or self.player_health(slot) <= 0.0f32 { fail STATUS_NOT_FOUND }
+        } else {
+            let current = self.entities[d] else fail STATUS_NOT_FOUND
+            let entities = current.value else fail STATUS_NOT_FOUND
+            if entities.list.remote_entity(by.id) { fail STATUS_CONFLICT }
+            if not entities.list.alive(by.id) { fail STATUS_NOT_FOUND }
+        }
+        return by
+    }
+
+    // A live caller that asks for a result lets other plugins cancel the blast.
+    // Whether the blast can hit its source is a separate choice.
+    fn on_live_explode(mut self, world: AbiHandle, at: AbiVec3, power: f32, fire: bool, blocks: u32, source: AbiHandle, damage: String, notify: bool = false, include_source: bool = false, require_owner: bool = false) -> i32 {
         let d = self.live_world(world.raw) else return STATUS_STALE_HANDLE
-        if include_source != none and source.raw == 0 { return STATUS_BAD_HANDLE }
         let (by, by_gone) = self.live_picked_or(source.raw)
         if by_gone { return STATUS_STALE_HANDLE }
         if not near_world(at) or not (power >= 0.0f32 and power <= 128.0f32) or blocks > LIVE_EXPLOSION_TRIGGER { return STATUS_BAD_ARGUMENT }
@@ -203050,10 +203113,16 @@ impl Network {
         var indirect: (i64, i64)? = none
         var dmg = Damage { kind: -1 }
         if let who = by {
-            // `getIndirectSourceEntity`: who's behind a projectile or TNT, else it where it lives.
-            let party = self.damage_party(d, who)
+            let party = if require_owner {
+                match self.live_blast_owner(d, who) {
+                    ok(owner) => owner,
+                    err(code) => return code,
+                }
+            } else {
+                self.damage_party(d, who)
+            }
             id = self.live_entity_id(source.raw) ?? -1
-            if include_source != none and id < 0 { return STATUS_STALE_HANDLE }
+            if notify and id < 0 { return STATUS_STALE_HANDLE }
             dmg.direct = id
             dmg.cause = party.id
             dmg.player = party.player
@@ -203063,6 +203132,7 @@ impl Network {
             dmg.cause_species = party.species
             by_player = party.player != none
             indirect = party.player ?? party.living
+            if require_owner { dmg.cause_uuid = indirect }
             living = indirect != none
             if let pose = self.picked_pose(who) { dmg.at = some((pose.x, pose.y, pose.z)) }
             wet = match who {
@@ -203081,15 +203151,18 @@ impl Network {
             _ => Cause.Nothing,
         }
         let interaction = self.world.explosions.interaction(cause, self.world.mob_griefing)
-        let e = Explosion { x: at.x, y: at.y, z: at.z, radius: power, fire: fire, interaction: interaction, calculator: Calculator.Plain, source: if id >= 0 { some(id) } else { none }, include_source: include_source ?? false, indirect: indirect, by_player: by_player, mob_griefing: self.world.mob_griefing, source_wet: wet }
+        let e = Explosion { x: at.x, y: at.y, z: at.z, radius: power, fire: fire, interaction: interaction, calculator: Calculator.Plain, source: if id >= 0 { some(id) } else { none }, include_source: include_source, indirect: indirect, by_player: by_player, mob_griefing: self.world.mob_griefing, source_wet: wet }
         let lent = self.live_change(d)
+        // This can run while another blast hurts a plugin's entity. That one's source isn't this one's.
+        let outer = self.blast_source.take()
         var fired = false
-        if include_source != none {
+        if notify {
             let ask = if let driver = self.driver_away.value { not self.loading_for_plugin and driver.host.heard_outside(EVENT_EXPLOSION) } else { false }
             fired = self.run_blast(d, e, dmg, plain_look(), false, ask)
         } else {
             self.explode(d, e, dmg, plain_look(), false)
         }
+        self.blast_source = outer
         self.live_changed(d, lent)
         self.make_drops(d)
         return if fired { 1 } else { STATUS_OK }

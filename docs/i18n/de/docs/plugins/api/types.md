@@ -1164,6 +1164,7 @@ Woraus `flags` bei `live_explode_with_source` besteht. Spätere Versionen könne
 | Wert | Zahl | Bedeutung |
 | --- | --- | --- |
 | `include_source` | 1 | Die Explosion kann auch den Verursacher verletzen und wegstoßen. Die üblichen Schutzregeln gelten. |
+| `require_owner` | 2 | Rechnet den Schaden von gezündetem TNT oder einem Geschoss dem in derselben Welt geladenen Besitzer zu. Fehlt der Besitzer, wird die Explosion abgelehnt. |
 
 ### PauseHold
 

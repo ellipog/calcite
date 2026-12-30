@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 167u
-#define CALCITE_V1_ABI_VERSION 0x100a7u
-#define CALCITE_V1_FN_COUNT 581u
+#define CALCITE_V1_ABI_MINOR 168u
+#define CALCITE_V1_ABI_VERSION 0x100a8u
+#define CALCITE_V1_FN_COUNT 582u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -749,6 +749,7 @@ extern "C" {
 #define CALCITE_V1_HEAL_SOURCE_INTERACTION 6u
 #define CALCITE_V1_HEAL_SOURCE_WITHER_SKULL 7u
 #define CALCITE_V1_LIVE_EXPLODE_FLAG_INCLUDE_SOURCE 1u
+#define CALCITE_V1_LIVE_EXPLODE_FLAG_REQUIRE_OWNER 2u
 #define CALCITE_V1_PAUSE_HOLD_RELEASE 0u
 #define CALCITE_V1_PAUSE_HOLD_UNTIL_RELEASED 4294967295u
 #define CALCITE_V1_NET_PAYLOAD_KIND_TASK_START 1u
@@ -2900,6 +2901,7 @@ typedef struct CalciteHostV1 {
     int32_t (*live_creeper_fuse_edit)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
     int32_t (*live_bee_timers)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_bee_timers_edit)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+    int32_t (*live_explode_at)(void* host, uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, const uint8_t* damage_ptr, size_t damage_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5773,6 +5775,11 @@ CALCITE_V1_IMPORT("live_bee_timers") int32_t calcite_v1_live_bee_timers(uint64_t
  * without it. (ID 580)
  */
 CALCITE_V1_IMPORT("live_bee_timers_edit") int32_t calcite_v1_live_bee_timers_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+/* Sets off an explosion without a source entity. Other plugins can cancel it, change its power or
+ * spare blocks. The center chunk must be loaded. Returns true if the blast went off, even if it
+ * hit nothing. (ID 581)
+ */
+CALCITE_V1_IMPORT("live_explode_at") int32_t calcite_v1_live_explode_at(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, const uint8_t* damage_ptr, size_t damage_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

@@ -776,7 +776,7 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 
 `"entity_remove"` 在实体永久消失时触发。被杀死（包括 `/kill`）时 `reason` 为 `killed`，其他情况均为 `discarded`，例如自然消失的生物、被捡起的物品或转化为其他生物的生物。它在该刻所有生物的回合结束后触发，只有它的处理函数还能读取该实体消失时的状态。玩家、随区块或玩家一起卸载的实体，以及穿过传送门的实体都不会触发。
 
-`"explosion"` 在爆炸破坏方块、伤害实体之前触发。从 `blocks` 中移除的方块不会被破坏；添加的会被忽略。更改 `power` 会重新计算方块，此时忽略 `blocks`。取消会阻止整个爆炸，包括声音。`cause` 的编号与 [`world_guards_set`](api/world.md#world_guards_set) 相同，后者无需调用插件即可让某处免受爆炸影响。
+`"explosion"` 在爆炸破坏方块、伤害实体之前触发。从 `blocks` 中移除的方块不会被破坏；添加的会被忽略。更改 `power` 会重新计算方块，此时忽略 `blocks`。取消会阻止整个爆炸，包括声音。如果爆炸破坏的方块太多，事件超出 1 MiB 或 NBT 解码器的 2 MiB 上限，那么只要有插件监听，爆炸就不会发生。`cause` 的编号与 [`world_guards_set`](api/world.md#world_guards_set) 相同，后者无需调用插件即可让某处免受爆炸影响。
 
 `"falling_block_land"` 在下落的方块落定时触发，或在它变成物品时触发，此时 `dropped` 为 true。`state` 是下落的方块。在处理函数中仍可读取下落方块实体。推迟到之后游戏刻的落地，以及下落时间过长的方块，不会触发它。
 

@@ -15,13 +15,13 @@ pub const ABI_NAME: str = "calcite_v1"
 /// The ABI's major version. A plugin built for another major version is refused at load (D35).
 pub const ABI_MAJOR: u32 = 1
 /// The ABI's minor version. Minor versions only append.
-pub const ABI_MINOR: u32 = 167
+pub const ABI_MINOR: u32 = 168
 /// The version as `major << 16 | minor`, as `abi_version` and `calcite_v1_plugin_abi` give it.
-pub const ABI_VERSION: u32 = 0x100a7
+pub const ABI_VERSION: u32 = 0x100a8
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 581
+pub const FN_COUNT: u32 = 582
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 123
 /// How many providers the ABI defines.
@@ -1818,6 +1818,9 @@ pub const HEAL_SOURCE_WITHER_SKULL: u32 = 7
 /// `LiveExplodeFlag.include_source`: The blast can hurt and push its source too. The usual
 /// protections apply.
 pub const LIVE_EXPLODE_FLAG_INCLUDE_SOURCE: u32 = 1
+/// `LiveExplodeFlag.require_owner`: Credit the loaded owner of primed TNT or a projectile in the
+/// same world. Refuse the blast if the owner is missing.
+pub const LIVE_EXPLODE_FLAG_REQUIRE_OWNER: u32 = 2
 /// `PauseHold.release`: Ends this plugin's hold.
 pub const PAUSE_HOLD_RELEASE: u32 = 0
 /// `PauseHold.until_released`: Holds until the plugin releases it.
@@ -3725,6 +3728,8 @@ pub const FN_LIVE_CREEPER_FUSE_EDIT: u32 = 578
 pub const FN_LIVE_BEE_TIMERS: u32 = 579
 /// The `live_bee_timers_edit` function's ID.
 pub const FN_LIVE_BEE_TIMERS_EDIT: u32 = 580
+/// The `live_explode_at` function's ID.
+pub const FN_LIVE_EXPLODE_AT: u32 = 581
 
 /// The size of a `Uuid` record, in bytes.
 pub const UUID_SIZE: usize = 16
@@ -9844,7 +9849,7 @@ pub fn valid_heal_source(v: u64) -> bool {
 
 /// Whether `v` is a `LiveExplodeFlag` value this version defines.
 pub fn valid_live_explode_flag(v: u64) -> bool {
-    return v == 1
+    return v == 1 or v == 2
 }
 
 /// Whether `v` is a `PauseHold` value this version defines.
@@ -10493,6 +10498,7 @@ pub fn fn_info(id: u32) -> FnInfo? {
         578 => some(FnInfo { id: 578, name: "live_creeper_fuse_edit", group: "live", scopes: 64, load_only: false, feature: 14, capability: 31, since_minor: 167, protocol: false, arity: 3, wire: "u64 u64 cptr len" }),
         579 => some(FnInfo { id: 579, name: "live_bee_timers", group: "live", scopes: 64, load_only: false, feature: 14, capability: 31, since_minor: 167, protocol: false, arity: 3, wire: "u64 u64 mptr len" }),
         580 => some(FnInfo { id: 580, name: "live_bee_timers_edit", group: "live", scopes: 64, load_only: false, feature: 14, capability: 31, since_minor: 167, protocol: false, arity: 3, wire: "u64 u64 cptr len" }),
+        581 => some(FnInfo { id: 581, name: "live_explode_at", group: "live", scopes: 64, load_only: false, feature: 14, capability: 31, since_minor: 168, protocol: false, arity: 8, wire: "u64 u64 cptr len f32 u32 u32 cptr len" }),
         _ => none,
     }
 }
@@ -11081,6 +11087,7 @@ pub fn fn_by_name(name: String) -> u32? {
         "live_creeper_fuse_edit" => some(578),
         "live_bee_timers" => some(579),
         "live_bee_timers_edit" => some(580),
+        "live_explode_at" => some(581),
         _ => none,
     }
 }
@@ -16633,6 +16640,13 @@ pub interface HostV1 {
     fn live_bee_timers_edit(mut self, ctx: CtxToken, entity: AbiHandle, patch: LiveBeeEdit) -> i32 {
         return STATUS_UNSUPPORTED
     }
+
+    /// Sets off an explosion without a source entity. Other plugins can cancel it, change its power
+    /// or spare blocks. The center chunk must be loaded. Returns true if the blast went off, even
+    /// if it hit nothing.
+    fn live_explode_at(mut self, ctx: CtxToken, world: AbiHandle, at: Vec3, power: f32, fire: bool, blocks: u32, damage: String) -> i32 {
+        return STATUS_UNSUPPORTED
+    }
 }
 
 fn wire_bool(v: u64) -> bool? {
@@ -17288,6 +17302,7 @@ pub fn dispatch(host: mut dyn HostV1, mem: mut dyn Memory, id: u32, ctx: CtxToke
         578 => call_live_creeper_fuse_edit(mut host, mem, ctx, args),
         579 => call_live_bee_timers(mut host, mut mem, ctx, args),
         580 => call_live_bee_timers_edit(mut host, mem, ctx, args),
+        581 => call_live_explode_at(mut host, mem, ctx, args),
         _ => STATUS_UNSUPPORTED,
     }
 }
@@ -25132,4 +25147,25 @@ fn call_live_bee_timers_edit(host: mut dyn HostV1, mem: dyn Memory, ctx: CtxToke
     let patch_bytes = mem.read(args[1], args[2]) else return STATUS_BAD_ARGUMENT
     let patch = LiveBeeEdit.decode(patch_bytes) else return STATUS_BAD_LAYOUT
     return host.live_bee_timers_edit(ctx, entity, patch)
+}
+
+fn call_live_explode_at(host: mut dyn HostV1, mem: dyn Memory, ctx: CtxToken, args: List<u64>) -> i32 {
+    let world = AbiHandle { raw: args[0] }
+    if not world.is(HANDLE_WORLD) {
+        return STATUS_BAD_HANDLE
+    }
+    if args[2] != u64(VEC3_SIZE) {
+        return STATUS_BAD_LAYOUT
+    }
+    let at_bytes = mem.read(args[1], args[2]) else return STATUS_BAD_ARGUMENT
+    let at = Vec3.decode(at_bytes) else return STATUS_BAD_LAYOUT
+    let power = f32.from_bits(u32.wrap(args[3]))
+    let fire = wire_bool(args[4]) else return STATUS_BAD_ARGUMENT
+    if not valid_live_explosion(args[5]) {
+        return STATUS_BAD_ARGUMENT
+    }
+    let blocks = u32.wrap(args[5])
+    let damage_bytes = mem.read(args[6], args[7]) else return STATUS_BAD_ARGUMENT
+    let damage = String.from_utf8(damage_bytes) else return STATUS_BAD_UTF8
+    return host.live_explode_at(ctx, world, at, power, fire, blocks, damage)
 }

@@ -3578,3 +3578,26 @@ int32_t calcite_v1_live_bee_timers_edit(uint64_t ctx, uint64_t entity, const uin
 | `patch` | [`layout:LiveBeeEdit`](types.md#livebeeedit) | Uma alteração da abelha validada por inteiro. |
 
 Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_explode_at
+
+Provoca uma explosão sem entidade de origem. Outros plugins podem cancelá-la, mudar a potência ou poupar blocos. O chunk do centro precisa estar carregado. Retorna true se houve explosão, mesmo que não tenha atingido nada.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 581 | 1.168 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_explode_at(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, const uint8_t* damage_ptr, size_t damage_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `at` | [`layout:Vec3`](types.md#vec3) | O centro. |
+| `power` | `f32` | Potência de 0 a 128, 4 para TNT. |
+| `fire` | `bool` | Se deixa fogo. |
+| `blocks` | [`enum:LiveExplosion`](types.md#liveexplosion) | O que ela faz com os blocos. |
+| `damage` | `str` | O ID do tipo de dano, ou nada para o próprio de uma explosão. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
