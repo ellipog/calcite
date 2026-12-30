@@ -2401,7 +2401,7 @@ impl PushBlocks {
 
     // Only a positive hit can replace floor + saturate. Anything outside
     // the exact unit cell uses the original conversion and chunk checks.
-    fn in_air(self, x: f64, y: f64, z: f64) -> bool {
+    fn in_clear_block(self, x: f64, y: f64, z: f64) -> bool {
         if self.mixed or self.ticks != some(true) {
             return false
         }
@@ -2416,23 +2416,24 @@ impl PushBlocks {
         return false
     }
 
-    fn state<B: CollisionBlocks>(mut self, blocks: B, pos: (i32, i32, i32)) -> u32 {
-        if self.mixed {
-            return blocks.collision_state(pos.0, pos.1, pos.2) ?? 0
-        }
-        if let (last, value) = self.cell {
-            if last == pos {
-                return value
+    // Only climbable blocks and open trapdoors need another check.
+    // Treat water like air for ordinary mobs. Keep one answer per
+    // block only while all the reads are in the same chunk.
+    fn climb_state<B: CollisionBlocks>(mut self, blocks: B, pos: (i32, i32, i32), lf: LivingFacts, f: Facts) -> u32 {
+        if not self.mixed {
+            if let (last, value) = self.cell {
+                if last == pos { return value }
+            }
+            if let (last, value) = self.previous {
+                if last == pos { return value }
             }
         }
-        if let (last, value) = self.previous {
-            if last == pos {
-                return value
-            }
+        let block = blocks.collision_state(pos.0, pos.1, pos.2) ?? 0
+        let value = if block != 0 and (f.in_set(block, lf.climbable) or lf.is_open_trapdoor(f, block)) { block } else { 0 }
+        if not self.mixed {
+            self.previous = self.cell
+            self.cell = some((pos, value))
         }
-        let value = blocks.collision_state(pos.0, pos.1, pos.2) ?? 0
-        self.previous = self.cell
-        self.cell = some((pos, value))
         return value
     }
 }
@@ -2566,7 +2567,7 @@ impl PushStacks {
         self.forget(pos)
         if h.dead_for_push { return }
         let p = (h.x, h.y, h.z)
-        let plain = h.push_in_air and h.min_x < h.x and h.max_x > h.x and h.min_z < h.z and h.max_z > h.z and h.min_y <= h.y and h.max_y > h.y
+        let plain = h.plain_push and h.min_x < h.x and h.max_x > h.x and h.min_z < h.z and h.max_z > h.z and h.min_y <= h.y and h.max_y > h.y
         // Mark every column the box touches, but count each mob only
         // where its center is. A mixed column keeps the full search
         // for the rest of the tick, even if the other mob moves away.
@@ -20421,7 +20422,7 @@ impl Entities {
         return some(grid)
     }
 
-    fn same_push_cell<B: CollisionBlocks + EntityTicking>(self, grid: usize, idx: usize, b: Aabb, single: bool, blocks: B, players: List<Follower>, nearby: mut PushBlocks) -> bool {
+    fn same_push_cell<B: CollisionBlocks + EntityTicking>(self, grid: usize, idx: usize, b: Aabb, single: bool, blocks: B, lf: LivingFacts, f: Facts, players: List<Follower>, nearby: mut PushBlocks) -> bool {
         if not self.push_grids[grid].stacks.possible or not self.team_rules.is_empty() { return false }
         let me = self.hot[idx]
         let column = push_column(me.x, me.z)
@@ -20446,7 +20447,7 @@ impl Entities {
                 if cell.mixed or (cell.center != none and cell.center != here_column.center) { return false }
             }
         }
-        if not nearby.ticking(blocks, here.0, here.2) or nearby.state(blocks, here) != 0 { return false }
+        if not nearby.ticking(blocks, here.0, here.2) or nearby.climb_state(blocks, here, lf, f) != 0 { return false }
         // At an edge the search reaches other sections. The count covers
         // only this one. A mob or vehicle next door can still push the stack.
         return single or not self.any_pushable_outside(b, me.entity_id, some(key))
@@ -34266,7 +34267,7 @@ impl Entities {
             let single = x0 == x1 and y0 == y1 and z0 == z1
             if let grid = prepared {
                 let small = x1 - x0 <= 1 and y1 - y0 <= 1 and z1 - z0 <= 1
-                if small and simple and not has_push_box and not riding and self.same_push_cell(grid, idx, b, single, blocks, players, mut nearby) {
+                if small and simple and not has_push_box and not riding and self.same_push_cell(grid, idx, b, single, blocks, lf, f, players, mut nearby) {
                     column = push_column(self.hot[idx].x, self.hot[idx].z)
                     stacked = self.push_grids[grid].stacks.columns[column].live
                     let pos = self.section_pos[id]
@@ -34354,7 +34355,7 @@ impl Entities {
                 if plain_rows and self.reads_hot(row) and self.hot[row].valid {
                     let h = self.hot[row]
                     if h.dead_for_push { continue }
-                    if h.push_in_air and nearby.in_air(h.x, h.y, h.z) {
+                    if h.plain_push and nearby.in_clear_block(h.x, h.y, h.z) {
                         order.push((other, PushTarget.Mob(row)))
                         continue
                     }
@@ -34865,7 +34866,8 @@ impl Entities {
     // what pushes it isn't pushed back (CAL-695), neither has no physics and they're far enough
     // apart across, each that may be pushed pushed away from the other.
     fn push_pair<B: CollisionBlocks + EntityTicking>(mut self, origin: mut PushOrigin, other: i32, oidx: usize, lf: LivingFacts, f: Facts, blocks: B, checked: bool) {
-        let (ox, oz, o_skip, o_empty, o_rides) = if self.reads_hot(oidx) and self.hot[oidx].valid and self.hot[oidx].push_in_air {
+        let ordinary = self.reads_hot(oidx) and self.hot[oidx].valid and self.hot[oidx].plain_push
+        let (ox, oz, o_skip, o_empty, o_rides) = if ordinary {
             (self.hot[oidx].x, self.hot[oidx].z, false, true, false)
         } else {
             match self.stores[self.source(oidx)].rows[self.offset[oidx]] {
@@ -34891,7 +34893,13 @@ impl Entities {
         let pushed = push_between(ox, oz, origin.x, origin.z) else return
         let (xa, za) = pushed
         // What something rides isn't moved by a push, `!isVehicle()` (D710).
-        if o_empty and not paused_at(blocks, ox, oz) {
+        // An ordinary target passed the tick check in the same chunk.
+        // A previous push from here already ruled out a paused chunk.
+        let active = checked and ordinary and origin.may_push != none
+        if self.check_entities and active {
+            assert(not paused_at(blocks, ox, oz), "push in a paused chunk for {other}")
+        }
+        if o_empty and (active or not paused_at(blocks, ox, oz)) {
             if checked {
                 if not self.push_checked(oidx, -xa, -za) {
                     return
@@ -35012,7 +35020,7 @@ impl Entities {
                     if not m_ref.living.alive() {
                         return false
                     }
-                    if not m_ref.living.climber and not m_ref.spider_kind() and nearby.in_air(m_ref.living.body.x, m_ref.living.body.y, m_ref.living.body.z) {
+                    if not m_ref.living.climber and not m_ref.spider_kind() and nearby.in_clear_block(m_ref.living.body.x, m_ref.living.body.y, m_ref.living.body.z) {
                         return true
                     }
                     let pos = m_ref.living.body.block()
@@ -35030,14 +35038,11 @@ impl Entities {
                         if m_ref.living.flying {
                             return true
                         }
-                        let state = nearby.state(blocks, pos)
+                        let state = nearby.climb_state(blocks, pos, lf, f)
                         if state == 0 {
                             return true
                         }
                         if m_ref.living.gliding and f.in_set(state, lf.glide_through) {
-                            return true
-                        }
-                        if not f.in_set(state, lf.climbable) and not lf.is_open_trapdoor(f, state) {
                             return true
                         }
                         read = some(state)
@@ -41885,7 +41890,7 @@ struct EntityHot {
     iso_pure: bool = false
     iso_wide: bool = false
     has_vehicle: bool = false
-    push_in_air: bool = false
+    plain_push: bool = false
     dead_for_push: bool = false
     // Whether it's a mob whose navigation has a path it hasn't finished.
     navigating: bool = false
@@ -41980,13 +41985,13 @@ fn hot_from_body(body: Body, kind_bit: i32, needs_sync: bool, fast_not_slow: boo
     }
 }
 
-// What a push can tell from the mob alone. Ordinary targets in known
-// air need no climb check. Also exclude sleepers, riders and vehicles
+// Ordinary targets in a block that cannot be climbed need no further
+// climb check. Also exclude sleepers, riders and vehicles
 // so push_pair can read the same position directly from this row.
 fn refresh_push(h: mut EntityHot, m: Mob) {
     let ordinary = m.species != BAT and m.species != PARROT and not m.equine() and m.species != CREAKING and m.species != WARDEN
     h.dead_for_push = ordinary and not m.living.alive()
-    h.push_in_air = ordinary and not h.dead_for_push and not m.living.climber and not m.spider_kind() and m.species != SHULKER and not m.sleeping() and not m.living.body.no_physics and m.living.body.vehicle == none and m.living.body.passengers.is_empty()
+    h.plain_push = ordinary and not h.dead_for_push and not m.living.climber and not m.spider_kind() and m.species != SHULKER and not m.sleeping() and not m.living.body.no_physics and m.living.body.vehicle == none and m.living.body.passengers.is_empty()
 }
 
 fn refresh_hot_slime_fast(h: mut EntityHot, m: Mob, pos_sec: i64) {
