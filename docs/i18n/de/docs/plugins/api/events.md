@@ -2099,7 +2099,7 @@ Das Ergebnis des vorgemerkten Wurfs. Erfordert `world_write`. Nur die anfragende
 
 ## entity_change_block
 
-Eine Entität ändert gleich einen Block: Ein Enderman nimmt oder setzt einen, ein fallender Block landet, ein Schaf grast, ein Zombie bricht eine Tür auf, ein Mob oder ein Spieler zertrampelt Ackerboden, ein Spieler isst von einem Kuchen, ein brennender Pfeil zündet TNT, ein Verwüster oder Wither zerstört, was im Weg ist, oder ein Boot ein Seerosenblatt. Bei einem Abbruch bleibt der Block. Ein abgelehnter fallender Block verschwindet und lässt nichts fallen.
+Eine Entität ändert gleich einen Block: Ein Enderman nimmt oder setzt einen, ein fallender Block landet, ein Schaf grast, ein Zombie bricht eine Tür auf, ein Mob oder ein Spieler zertrampelt Ackerboden, ein Spieler isst von einem Kuchen, ein brennender Pfeil zündet TNT, eine geworfene Wasserflasche löscht ein Feuer, ein Verwüster oder Wither zerstört, was im Weg ist, oder ein Boot ein Seerosenblatt. Bei einem Abbruch bleibt der Block. Ein abgelehnter fallender Block verschwindet und lässt nichts fallen.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2112,6 +2112,7 @@ Eine Entität ändert gleich einen Block: Ein Enderman nimmt oder setzt einen, e
 | `pos` | `block_pos` | nein | Der Block. |
 | `from` | `u32` | nein | Sein jetziger Zustand. |
 | `state` | `u32` | nein | Der Zustand, den er erhält. |
+| `gone` | `nbt` | nein | Was das Ereignis nennt, aber schon verschwunden ist, etwa ein Schneeball nach dem Treffer oder explodiertes TNT. Eine Liste von Compounds mit den Handles `entity` und `world` sowie `body`, den gespeicherten Daten mit `id` und `UUID`. Optional. |
 
 ## entity_shoot
 

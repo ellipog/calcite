@@ -820,7 +820,7 @@ API 1.62 以降、これらのメニューの `"inventory_click"` では `reserv
 | `"entity_add"` | いいえ | `entity`, `world` |
 | `"entity_shear"` | はい | `player`, `entity`, `item`, `hand`, `items`* |
 | `"entity_shoot"` | はい | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
-| `"entity_change_block"` | はい | `entity`, `world`, `pos`, `from`, `state` |
+| `"entity_change_block"` | はい | `entity`, `world`, `pos`, `from`, `state`, `gone`? |
 | `"phantom_spawn"` | はい | `player`, `world`, `pos`, `index`, `count`, `abort_group`* |
 | `"entity_remove"` | いいえ | `entity`, `reason` |
 | `"entity_left"` | いいえ | `entity`, `reason`, `why`?, `body`?, `world`?, `at`? |

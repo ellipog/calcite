@@ -2099,7 +2099,7 @@ Resultatet av det köade kastet. Kräver `world_write`. Bara den plugininstans s
 
 ## entity_change_block
 
-En entitet ska just ändra ett block: en enderman tar eller ställer ner ett, ett fallande block landar, ett får betar, en zombie slår sönder en dörr, en mobb eller en spelare trampar ner åkerjord, en spelare äter av en tårta, en brinnande pil tänder TNT, en ravager eller en wither krossar det som står i vägen, eller en båt ett näckrosblad. Att avbryta låter blocket vara. Ett fallande block som nekas försvinner och släpper inget.
+En entitet ska just ändra ett block: en enderman tar eller ställer ner ett, ett fallande block landar, ett får betar, en zombie slår sönder en dörr, en mobb eller en spelare trampar ner åkerjord, en spelare äter av en tårta, en brinnande pil tänder TNT, en kastad vattenflaska släcker en eld, en ravager eller en wither krossar det som står i vägen, eller en båt ett näckrosblad. Att avbryta låter blocket vara. Ett fallande block som nekas försvinner och släpper inget.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -2112,6 +2112,7 @@ En entitet ska just ändra ett block: en enderman tar eller ställer ner ett, et
 | `pos` | `block_pos` | nej | Blocket. |
 | `from` | `u32` | nej | Tillståndet det har nu. |
 | `state` | `u32` | nej | Tillståndet det får. |
+| `gone` | `nbt` | nej | Det händelsen nämner som redan är borta, till exempel en snöboll som träffade eller TNT som small. En lista med compounds: handtagen `entity` och `world`, och `body`, dess sparade data med `id` och `UUID`. Valfritt. |
 
 ## entity_shoot
 

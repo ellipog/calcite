@@ -2099,7 +2099,7 @@ Wynik zleconego wyrzutu. Wymaga `world_write`. Otrzymuje go tylko instancja wtyc
 
 ## entity_change_block
 
-Byt ma zmienić blok: enderman zabiera lub stawia blok, spadający blok ląduje, owca skubie trawę, zombie wyłamuje drzwi, mob lub gracz tratuje pole uprawne, gracz zjada kawałek ciasta, płonąca strzała podpala TNT, dewastator lub Wither niszczy to, co stoi mu na drodze, a łódź liść lilii wodnej. Po anulowaniu blok pozostaje. Spadający blok, któremu odmówiono, znika i nic z niego nie wypada.
+Byt ma zmienić blok: enderman zabiera lub stawia blok, spadający blok ląduje, owca skubie trawę, zombie wyłamuje drzwi, mob lub gracz tratuje pole uprawne, gracz zjada kawałek ciasta, płonąca strzała podpala TNT, rzucona butelka wody gasi ogień, dewastator lub Wither niszczy to, co stoi mu na drodze, a łódź liść lilii wodnej. Po anulowaniu blok pozostaje. Spadający blok, któremu odmówiono, znika i nic z niego nie wypada.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
@@ -2112,6 +2112,7 @@ Byt ma zmienić blok: enderman zabiera lub stawia blok, spadający blok ląduje,
 | `pos` | `block_pos` | nie | Blok. |
 | `from` | `u32` | nie | Jego obecny stan. |
 | `state` | `u32` | nie | Stan, który otrzyma. |
+| `gone` | `nbt` | nie | Byty wymienione w zdarzeniu, których już nie ma, na przykład śnieżka, która trafiła w cel, lub TNT, które wybuchło. Lista złożonych tagów z uchwytami `entity` i `world` oraz z `body`, czyli zapisanymi danymi bytu z `id` i `UUID`. Opcjonalne. |
 
 ## entity_shoot
 

@@ -820,7 +820,7 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 | `"entity_add"` | 否 | `entity`, `world` |
 | `"entity_shear"` | 是 | `player`, `entity`, `item`, `hand`, `items`* |
 | `"entity_shoot"` | 是 | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
-| `"entity_change_block"` | 是 | `entity`, `world`, `pos`, `from`, `state` |
+| `"entity_change_block"` | 是 | `entity`, `world`, `pos`, `from`, `state`, `gone`? |
 | `"phantom_spawn"` | 是 | `player`、`world`、`pos`、`index`、`count`、`abort_group`* |
 | `"entity_remove"` | 否 | `entity`、`reason` |
 | `"entity_left"` | 否 | `entity`、`reason`、`why`?、`body`?、`world`?、`at`? |

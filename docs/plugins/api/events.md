@@ -2099,7 +2099,7 @@ The outcome of a staged drop. Requires `world_write`. Only the requesting plugin
 
 ## entity_change_block
 
-An entity is about to change a block: an enderman takes or leaves one, a falling block settles, a sheep grazes, a zombie breaks a door, a mob or a player tramples farmland, a player eats of a cake, a burning arrow lights TNT, a ravager or a wither breaks what's in its way, or a boat a lily pad. Cancelling keeps the block. A falling block that's refused is gone and drops nothing.
+An entity is about to change a block: an enderman takes or leaves one, a falling block settles, a sheep grazes, a zombie breaks a door, a mob or a player tramples farmland, a player eats of a cake, a burning arrow lights TNT, a thrown bottle of water puts a fire out, a ravager or a wither breaks what's in its way, or a boat a lily pad. Cancelling keeps the block. A falling block that's refused is gone and drops nothing.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -2112,6 +2112,7 @@ An entity is about to change a block: an enderman takes or leaves one, a falling
 | `pos` | `block_pos` | no | The block. |
 | `from` | `u32` | no | Its state now. |
 | `state` | `u32` | no | The state it gets. |
+| `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Optional. |
 
 ## entity_shoot
 

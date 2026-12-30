@@ -820,7 +820,7 @@ Serwer wywołuje `"container_close"` raz przy zamknięciu lub zastąpieniu otwar
 | `"entity_add"` | Nie | `entity`, `world` |
 | `"entity_shear"` | Tak | `player`, `entity`, `item`, `hand`, `items`* |
 | `"entity_shoot"` | Tak | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
-| `"entity_change_block"` | Tak | `entity`, `world`, `pos`, `from`, `state` |
+| `"entity_change_block"` | Tak | `entity`, `world`, `pos`, `from`, `state`, `gone`? |
 | `"phantom_spawn"` | Tak | `player`, `world`, `pos`, `index`, `count`, `abort_group`* |
 | `"entity_remove"` | Nie | `entity`, `reason` |
 | `"entity_left"` | Nie | `entity`, `reason`, `why`?, `body`?, `world`?, `at`? |

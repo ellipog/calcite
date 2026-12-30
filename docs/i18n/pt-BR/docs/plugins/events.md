@@ -820,7 +820,7 @@ Ative `inventory_events_actor_only = true` no `plugin.toml` somente se `containe
 | `"entity_add"` | não | `entity`, `world` |
 | `"entity_shear"` | sim | `player`, `entity`, `item`, `hand`, `items`* |
 | `"entity_shoot"` | sim | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
-| `"entity_change_block"` | sim | `entity`, `world`, `pos`, `from`, `state` |
+| `"entity_change_block"` | sim | `entity`, `world`, `pos`, `from`, `state`, `gone`? |
 | `"phantom_spawn"` | sim | `player`, `world`, `pos`, `index`, `count`, `abort_group`* |
 | `"entity_remove"` | não | `entity`, `reason` |
 | `"entity_left"` | não | `entity`, `reason`, `why`?, `body`?, `world`?, `at`? |
