@@ -513,13 +513,51 @@ int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amoun
 
 Gibt bei Erfolg 0 zurück.
 
+## entity_weapon
+
+Liest den aktuellen Stapel für den Angriff. Andere Entitätstypen liefern `bad_argument`. Bei eingeschränkter Sicht kann `unsupported` oder `wrong_phase` auftreten. Antworten über 1 MiB ergeben `budget_exceeded`. Ist die Entität einem anderen Thread zugewiesen, liefert der Aufruf `conflict`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 529 | 1.148 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Eine Entität dieser Region oder mit `whole_world` eine beliebige geladene Entität. |
+
+Ergebnis: `bytes`. Ein namenloser NBT-Verbund mit der Zeichenkette `source` (`main_hand`, `off_hand`, `spin`, `arrow`, `spectral_arrow`, `trident`, `snowball` oder `ice_ball`) und dem optionalen Stapel `item`. `AttackWeapon.read` prüft den Stapel.
+
+## entities_in_box_filtered
+
+Liest dieselben Positionen in derselben Reihenfolge wie `entities_in_box`. Nur Entitäten, die den registrierten Filter erfüllen, bleiben erhalten. Der Filter prüft die Momentaufnahmen selbst.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 539 | 1.154 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint64_t filter, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | Die Blockgrenzen einschließlich der Randblöcke. |
+| `filter` | [`handle:filter`](README.md#handles) | Ein von diesem Plugin registrierter Filter. |
+
+Ergebnis: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Passende Momentaufnahmen in Abfragereihenfolge.
+
 ## entity_active_item
 
 Liest den bei der letzten Aktualisierung verwendeten Gegenstand. Der Callback muss Zugriff auf die lokale Entität haben. Ausstehende Änderungen an Slots beeinflussen die Abfrage nicht.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 510 | 1.136 | region, server, live | keine | `core` | versionsunabhängig |
+| 559 | 1.161 | region, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);

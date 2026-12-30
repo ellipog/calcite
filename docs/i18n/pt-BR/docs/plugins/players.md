@@ -67,6 +67,52 @@ A maioria das chamadas só funciona com um jogador na região que faz a chamada 
 
 O handle de um jogador offline que o servidor já viu antes só funciona com `player_name`, `player_uuid` e `player_online`.
 
+## Perfis de conta {#account-profiles}
+
+A partir da API 1.160, só é possível enfileirar consultas de `player_profile_by_name` ou `player_profile_by_uuid` em `GlobalCtx` ou em `ServerCtx` com `whole_world`. Primeiro, solicite `events` e `net_http` e assine `"player_profile_result"`. Os nomes aceitam de 1 a 16 letras ASCII, dígitos ou sublinhados.
+
+Provedores, manipuladores de serviços, sugestões de comandos e instâncias live não podem enfileirar consultas. Isso também vale em `server_stopping` e durante o descarregamento do plugin. Se um comando responder com erro, o servidor descartará as consultas que ele enfileirou.
+
+Cada solicitação aceita retorna um `i64` positivo que corresponde a `request` no evento. O servidor retira até 4 solicitações da fila por tick e envia no máximo 1 aos serviços de contas. Cada solicitação conta para os limites de 8 por plugin e 64 no servidor inteiro até o fim da entrega. Quando a fila está cheia, a chamada retorna `budget_exceeded`.
+
+Recarregar ou desativar o plugin interrompe a entrega. As chamadas em andamento ocupam suas vagas até o servidor recolher as respostas.
+
+As consultas compartilham um cache de perfis de tamanho limitado com `/fetchprofile`. A busca por nome pode ler um vínculo ainda válido com um UUID. Ela não cria identidades offline nem altera os usuários salvos ou a ordem de uso recente. Use `cache_only: true` para evitar solicitações de rede.
+
+Leia o evento com `ProfileResult.read(e)`. Quando o status é `ok`, `profile` contém o UUID, o nome e as propriedades com assinaturas opcionais. As propriedades seguem a ordem do evento, que pode diferir da ordem na resposta do serviço. `cached` também vale para respostas negativas em cache. `not_found` significa que nenhuma conta corresponde ou, com `cache_only`, que ela não está no cache. `io_error` significa que os serviços de contas falharam, o que não diz nada sobre a conta. Quando eles recusam uma solicitação porque houve muitas, o servidor não envia consultas a eles por 60 segundos e, após três falhas seguidas, por 30 segundos. Nesse período, uma consulta que precise deles recebe `io_error` na hora. No evento, `budget_exceeded` significa que o perfil era grande demais para ser enviado.
+
+Este exemplo também precisa de `commands`. Quem executa o comando recebe o número da solicitação. O servidor registra a quantidade de propriedades ou o status do resultado.
+
+```calx
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Text}
+import calcite.profiles.{ProfileResult}
+
+@plugin(id: "profilecheck", api: "1.160")
+pub struct ProfileCheck {
+    lookup: Lookup
+    ready: Ready
+}
+
+@command("cachedprofile")
+pub fn lookup(ctx: GlobalCtx, name: String) -> Text ! Text {
+    let request = try ctx.player_profile_by_name(name, cache_only: true)
+    return Text.plain("Queued request {request}")
+}
+
+@on("player_profile_result")
+pub fn ready(ctx: GlobalCtx, e: Event) ! AbiError {
+    let result = try ProfileResult.read(e)
+    if let profile = result.profile {
+        let count = profile.properties.len()
+        try ctx.log(LOG_LEVEL_INFO, "Request {result.request} returned {count} properties")
+    } else {
+        try ctx.log(LOG_LEVEL_INFO, "Request {result.request} returned status {result.status}")
+    }
+}
+```
+
 ## Ler um jogador {#reading-a-player}
 
 | Chamada | Retorna | Falha com |
@@ -100,6 +146,24 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 
 Cada resultado de `next()` tem um mundo, X e Z. `key()` grava X nos 32 bits inferiores e Z nos superiores. Use `rewind()` para voltar ao começo. Devolve `stale_handle` para um jogador que saiu ou que morreu e não está em nenhum mundo, `out_of_region` para um em outra região, `wrong_phase` enquanto o cliente é reconfigurado ou o jogador muda de mundo, `not_found` enquanto a visão fica oculta durante a gravação ou reprodução, e `unsupported` em uma chamada que não alcança a conexão.
 
+## Livro de receitas {#recipe-book}
+
+Use `RecipeBook.read(ctx, player)` em uma chamada de região, de servidor ou ao vivo que possa ler a entidade do jogador. A função lê a tag composta inteira de uma vez, com o limite de 1 MiB de `entity_nbt_read`. Se já tiver a tag, use `RecipeBook.from_nbt(tag)`.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.recipe_book.{RecipeBook}
+
+pub fn highlighted(ctx: RegionCtx, player: Player, id: String) -> bool? ! AbiError {
+    let book = (try RecipeBook.read(ctx, player)) else return none
+    return some(book.highlighted.contains(id))
+}
+```
+
+Se `recipeBook` estiver ausente, o resultado será `none`. Um livro vazio tem dois conjuntos vazios. `known` contém as receitas que o jogador aprendeu e `highlighted` as que ainda estão marcadas para exibição. Cada conjunto preserva a ordem salva dos IDs com namespace. Após uma recarga, ambos podem manter IDs de receitas removidas. Conhecer uma receita não significa que o jogador possa fabricar o item.
+
+Em `crafting`, `furnace`, `blast_furnace` e `smoker`, os campos `open` e `filtering` indicam se a aba está aberta e se o jogador selecionou o filtro de receitas que pode fabricar.
+
 ## Alterar um jogador {#changing-a-player}
 
 | Chamada | Faz | Falha com |
@@ -123,6 +187,7 @@ Cada resultado de `next()` tem um mundo, X e Z. `key()` grava X nos 32 bits infe
 | `player_set_abilities(player, abilities)` | Muda as habilidades e as envia ao cliente. Exige `player_admin`. | `bad_argument` para flags acima de 15, a flag voando sem a flag pode voar, ou uma velocidade fora do intervalo de 0 a 1. |
 | `player_kick(player, reason)` | Desconecta um jogador com um motivo, como o `/kick` faz. A desconexão é enfileirada: quando o manipulador ou callback que fez a chamada retorna, `player_kick` é disparado como no `/kick`, e um cancelamento mantém o jogador aqui. Quem chamou vê o resultado em seu próprio manipulador de `player_kick`. Requer `player_admin`. | `bad_argument` ou `bad_layout` se o motivo não for um componente de texto NBT. `denied` em um manipulador de `"player_kick"` ou `"player_transfer"`. `stale_handle` se o jogador estiver saindo. |
 | `player_transfer(player, server, port)` | Envia o jogador para outro servidor, como `/transfer` faz. O envio fica na fila: quando o handler ou callback que fez a chamada retorna, `"player_transfer"` dispara como para `/transfer`, e um cancelamento descarta o envio. Quem chamou vê o resultado no próprio handler de `"player_transfer"`. Precisa de `player_admin`. | `bad_argument` se `server` estiver vazio ou passar de 32767 bytes, ou se a porta não estiver entre 1 e 65535. `denied` dentro de um handler de `"player_transfer"`. `stale_handle` para um jogador que está saindo. |
+| `player_change_server(player, server)` | Envia o jogador para outro servidor da [rede](../guide/network.md), pelo ID no `network.toml`, na conexão que ele já tem. O envio fica na fila: quando o handler ou callback que fez a chamada retorna, `"player_change_server"` dispara, e um cancelamento descarta o envio. O jogador continua jogando aqui até que o outro servidor tenha lugar para ele. Se não houver, ele fica e o chat diz o motivo. Precisa de `player_admin`. | `not_found` para um servidor que não está na rede. `bad_argument` para este servidor. `denied` dentro de um handler de `"player_change_server"` ou `"player_transfer"`. `stale_handle` para um jogador que está saindo. |
 | `player_connection(player)` | A conexão do jogador, para [payloads personalizados e pacotes brutos](raw-packets.md). Nos handlers de `player_login` e `configuration_start`, também a do jogador do evento, que ainda não está online. | `stale_handle` para um jogador que não está online ou está saindo. |
 | `connection_player(connection)` | O inverso, na thread de rede: o jogador na conexão de que trata a chamada atual, como quem enviou um payload personalizado. | `wrong_phase` fora de uma chamada de rede, ou antes de a conexão estar em jogo. |
 
@@ -252,6 +317,26 @@ Estas exigem um manifesto da API 1.1 e funcionam com um jogador na região que f
 | `player_food(player)` | Um `FoodStatus`: `food` (0 a 20) e `saturation` (0 até `food`), com as mudanças feitas antes nesta chamada. | `out_of_region`, `stale_handle`. |
 | `player_set_food(player, food, saturation)` | Define os dois e informa o cliente. A exaustão não muda. Exige `world_write`. | `bad_argument` fora desses intervalos. |
 | `player_open_book(player, book)` | Abre um livro escrito na tela do jogador sem dá-lo a ele. `book` é uma pilha de itens em NBT. O cliente não informa quando uma página é virada ou o livro é fechado, então use um [diálogo](virtual-objects.md) para confirmar algo. Exige `virtual`. | `bad_argument` a menos que a pilha seja um `minecraft:written_book` com `written_book_content`, ou se passar de 1 MiB. |
+
+Com `WritableBook` e `WrittenBook` de `calcite.books`, você edita uma cópia independente. Aqui, `.signed` cria uma cópia assinada. O rascunho mantém uma página e o jogador vê duas. Abrir o livro exige `virtual`. O cliente não avisa quando o jogador vira a página.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.books.{BookPage, BookText, WritableBook}
+import calcite.kit.{Text}
+
+pub fn show_guide(ctx: RegionCtx, player: Player) ! AbiError {
+    var draft = WritableBook {}
+    try draft.add_page(BookText.plain("Welcome"))
+    var guide = try draft.signed(BookText.plain("Guide"), "Ridge")
+    try guide.add_page(try BookPage.from_text(ctx, Text.parse("<gold>Follow the trail"), none))
+    try ctx.player_open_book(player, try guide.build(ctx))
+}
+```
+
+Os dois tipos usam `.read(ctx, item)` para copiar os dados do livro de um `ItemEdit`. `.write(ctx, mut item)` valida o livro antes de alterar o editor. `.build(ctx)` cria uma nova pilha de livros. Para assinar o livro e pena de um jogador, chame `.sign(ctx, mut item)` no `WrittenBook`. O item vira um livro escrito e mantém o nome, a descrição e os outros dados. `.write` em um livro e pena retorna `bad_argument`. A numeração das páginas em `.set_page` começa em 1.
+
+`BookText` contém a string original `raw` e a string filtrada opcional `filtered`. `BookPage` usa componentes de texto NBT para os dois campos. Um livro sem assinatura aceita até 100 páginas, com no máximo 1024 unidades de código UTF-16 por página. O título de um livro assinado aceita até 32 unidades e `generation` vai de 0 a 3. O servidor valida as páginas formatadas dos livros assinados.
 
 `player_post_effects` lê a lista ordenada de shaders que o cliente aplica ao mundo. `player_set_post_effects` recebe uma lista de IDs e `player_change_post_effect` recebe um ID e um indicador. Ambas dizem se a lista mudou. Uma lista vazia remove todos os efeitos. As mudanças normalmente chegam ao cliente no fim do tick. `player_resend_post_effects` solicita outro pacote se a chamada tiver sucesso. Alterar ou reenviar exige `world_write`.
 

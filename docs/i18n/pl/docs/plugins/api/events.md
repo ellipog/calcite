@@ -201,6 +201,8 @@ Gracz użył przedmiotu na bloku lub kliknął blok pustą ręką.
 | `face` | [`enum:Face`](types.md#face) | nie | Kliknięta ściana bloku. |
 | `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka użyta do wykonania akcji. |
 | `item` | `item` | nie | Przedmiot w tej ręce. Pole pomijane, gdy ręka jest pusta. Opcjonalne. |
+| `use_block` | `bool` | tak | Pozwala klikniętemu blokowi zareagować, w tym otworzyć menu. Domyślnie `true`. Jeśli obsługa kliknięcia trwa dalej, aktywna instancja nadal może je obsłużyć i otworzyć własne menu. |
+| `use_item` | `bool` | tak | Pozwala blokowi użyć trzymanego przedmiotu, a przedmiotowi zadziałać lub dać się postawić. Domyślnie `true`. |
 
 ## player_interact_entity
 
@@ -1147,6 +1149,10 @@ Zatwierdzona akcja w grze. To zdarzenie służy do obserwacji i nie pozwala anul
 | `slot` | `str` | nie | Slot wyposażenia z naprawionym przedmiotem. Opcjonalne. |
 | `amount` | `i32` | nie | Liczba punktów wytrzymałości odzyskanych podczas tej naprawy. Opcjonalne. |
 | `block` | `block_pos` | nie | Blok docelowy, jeśli akcja go dotyczy. Opcjonalne. |
+| `mend_slot` | `i32` | nie | Indeks przedmiotu w ekwipunku w chwili naprawy lub -1 poza ekwipunkiem. Tylko przy `mending`. Opcjonalne. |
+| `xp_spent` | `i32` | nie | Doświadczenie zużyte w tym kroku `mending`. Przy darmowej naprawie wynosi zero. Opcjonalne. |
+| `xp_left` | `i32` | nie | Doświadczenie pozostałe tuż po tym kroku `mending`, przed następną naprawą lub zdarzeniem uzyskania doświadczenia. Opcjonalne. |
+| `xp_source` | `str` | nie | Źródło doświadczenia dla `mending`, czyli `orb` lub `mining`. Opcjonalne. |
 
 ## block_placed
 
@@ -1836,3 +1842,109 @@ Smoczy oddech lub smocza kula ognia zaraz utworzy chmurę. Anulowanie zapobiega 
 | `duration` | `i32` | nie | Liczba ticków działania po odczekaniu, o ile chmura nie zniknie wcześniej. |
 | `targets` | [`list:handle:entity`](README.md#handles) | nie | Dla kuli ognia do 1024 kandydatów do wyznaczenia środka w kolejności wyszukiwania. Lista może być pusta. Obecność na niej nie oznacza trafienia. Opcjonalne. |
 | `more` | `bool` | nie | Dla kuli ognia wartość prawdziwa, gdy pominięto któregoś z kandydatów. Opcjonalne. |
+
+## player_change_server
+
+Gracz ma zostać przeniesiony na inny serwer sieci za pomocą `player_change_server`. Po anulowaniu pozostaje tutaj. Zdarzenie nie jest wywoływane, gdy sieć odsyła gracza na serwer wejściowy, na przykład po wyrzuceniu.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 115 | 1.136 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `server` | `str` | tak | ID drugiego serwera. Jeśli nie jest to inny serwer sieci, zostaje poprzednia wartość. |
+
+## mob_block_contact
+
+Mob dotknął bloku, który może na niego zadziałać. Anuluj zdarzenie, aby tym razem pominąć działanie tego bloku. Pozostałe bloki i płyny nadal działają. Filtr wybiera moba.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 116 | 1.139 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Mob. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `pos` | `block_pos` | nie | Blok, którego dotknął mob. |
+| `state` | `u32` | nie | Identyfikator stanu bloku odczytany w chwili kontaktu. |
+
+## structure_placed
+
+Polecenie `/place structure` zakończyło umieszczanie struktury we wszystkich chunkach bez błędów. Zdarzenie występuje raz w regionie podanej pozycji. Nie obejmuje naturalnego generowania ani innych poleceń umieszczania.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 117 | 1.141 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym wykonano polecenie. |
+| `structure` | `str` | nie | Identyfikator struktury z przestrzenią nazw. |
+| `pos` | `block_pos` | nie | Podana pozycja bloku. |
+| `min` | `block_pos` | nie | Najmniejsze współrzędne części po umieszczeniu, włącznie. |
+| `max` | `block_pos` | nie | Największe współrzędne części po umieszczeniu, włącznie. |
+| `piece_count` | `i32` | nie | Liczba części w końcowym początku struktury. |
+
+## plugin_broadcast
+
+Wiadomość systemowa wtyczki czeka na wysłanie przy barierze. Wymaga `broadcast_filter`. Anulowanie zatrzymuje wysyłkę do graczy i konsoli.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 118 | 1.146 | global | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nie | Identyfikator wtyczki, która wysłała ogłoszenie. Wtyczka otrzymuje też własne ogłoszenia. |
+| `message` | `text` | tak | Komponent tekstowy do wysłania. |
+| `permission` | `str` | nie | Pierwotny węzeł uprawnień lub pusty ciąg dla wszystkich. |
+| `players` | [`list:handle:player`](README.md#handles) | nie | Uprawnieni gracze online w kolejności dołączenia. Żadna procedura obsługi nie może dodać gracza. |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | tak | Pomiń tych graczy. Nowa lista zastępuje poprzednie wykluczenia. Nieznane lub powtórzone uchwyty nie mają wpływu. Opcjonalne. |
+| `console` | `bool` | tak | Czy konsola otrzyma kopię. Początkowo prawda. |
+
+## service_change
+
+Inna wtyczka zaczęła lub przestała udostępniać usługę. Wymaga `events` i `messaging`.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 119 | 1.149 | global | nie | `services` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nie | Identyfikator wtyczki udostępniającej usługę. |
+| `name` | `str` | nie | Publiczna nazwa usługi bez przedrostka `live:`. |
+| `version` | `str` | nie | Udostępniana wersja bez metadanych kompilacji. |
+| `reason` | `str` | nie | `export` oznacza rejestrację usługi. Powiadomienia `reload`, `unload`, `faults` i `budget` oznaczają jej wyrejestrowanie. |
+
+## terrain_result
+
+Wysyła wyniki do instancji wtyczki, która o nie poprosiła. Każdy wiersz opisuje wcześniejszą kontrolę. Przed użyciem sprawdź chunk ponownie.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 120 | 1.154 | global | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `request` | `i64` | nie | Dodatni numer zwrócony przez `terrain_request_batch`. |
+| `world` | [`handle:world`](README.md#handles) | nie | Żądany świat. Jego uchwyt mógł wygasnąć. |
+| `chunks` | `nbt` | nie | W kolejności żądania, z powtórzeniami. Każdy znacznik złożony zawiera współrzędne chunka `x` i `z`, `tick` serwera oraz `status` o wartości `ready`, `expired` lub `closed`. `tick` to czas sprawdzenia, taki jaki podaje `server_tick`. Późniejsze wersje mogą dodać kolejne stany. |
+
+## player_profile_result
+
+Wynik dla instancji wtyczki, która wysłała zapytanie. Wymaga `net_http`. Przeładowanie lub wyłączenie wtyczki kończy dostarczanie wyników. Trwające wywołania usług zajmują miejsca do chwili odebrania odpowiedzi przez serwer.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 121 | 1.160 | global | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `request` | `i64` | nie | Dodatni numer zwrócony przez zapytanie. Jeśli polecenie odpowie błędem, serwer odrzuci zapytania dodane przez nie do kolejki. |
+| `cached` | `bool` | nie | Trafienie we wspólnej pamięci podręcznej profili o ograniczonej pojemności. Dotyczy też zapisanych odpowiedzi negatywnych. |
+| `status` | `i32` | nie | `ok` po znalezieniu profilu, `not_found`, gdy żadne konto nie pasuje lub zapytanie tylko do pamięci podręcznej nic nie znalazło, `io_error`, gdy usługi kont zawiodły lub mają przerwę po błędach, `budget_exceeded` przy zbyt dużym profilu. |
+| `profile` | `nbt` | nie | UUID, nazwa i właściwości z opcjonalnymi podpisami. Serwer może grupować właściwości według nazwy podczas tworzenia zdarzenia. Opcjonalne. |

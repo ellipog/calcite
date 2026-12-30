@@ -67,6 +67,52 @@ Większość funkcji działa tylko na graczach w regionie, z którego pochodzi w
 
 Uchwyt gracza, który był już kiedyś na serwerze, ale teraz nie jest połączony, działa tylko z funkcjami `player_name`, `player_uuid` i `player_online`.
 
+## Profile kont {#account-profiles}
+
+Od wersji API 1.160 zapytania przez `player_profile_by_name` lub `player_profile_by_uuid` możesz dodawać do kolejki tylko z `GlobalCtx` lub z `ServerCtx` z uprawnieniem `whole_world`. Najpierw poproś o `events` i `net_http` i zasubskrybuj `"player_profile_result"`. Nazwa może zawierać od 1 do 16 liter ASCII, cyfr lub znaków podkreślenia.
+
+Zapytania są niedostępne w dostawcach, obsłudze usług, podpowiedziach poleceń, instancjach live i `server_stopping` oraz podczas wyładowywania wtyczki. Jeśli polecenie odpowie błędem, serwer odrzuci zapytania dodane przez nie do kolejki.
+
+Każde przyjęte zapytanie zwraca dodatnią wartość `i64` odpowiadającą polu `request` w zdarzeniu. Serwer pobiera z kolejki do 4 zapytań na tick i wysyła najwyżej 1 do usług kont. Każde zapytanie wlicza się do limitu 8 na wtyczkę i 64 na cały serwer aż do zakończenia dostarczania wyniku. Pełna kolejka powoduje zwrócenie `budget_exceeded`.
+
+Przeładowanie lub wyłączenie wtyczki kończy dostarczanie wyników. Trwające wywołania usług zajmują miejsca do chwili odebrania odpowiedzi przez serwer.
+
+Zapytania korzystają z tej samej pamięci podręcznej profili o ograniczonej pojemności co `/fetchprofile`. Wyszukiwanie po nazwie może odczytać ważne powiązanie z UUID. Nie tworzy tożsamości offline ani nie zmienia zapisanych użytkowników czy ich kolejności według ostatniego użycia. Użyj `cache_only: true`, aby uniknąć zapytań sieciowych.
+
+Odczytaj zdarzenie za pomocą `ProfileResult.read(e)`. Przy statusie `ok` pole `profile` zawiera UUID, nazwę i właściwości z opcjonalnymi podpisami. Właściwości mają kolejność ze zdarzenia, która może się różnić od kolejności w odpowiedzi usługi. `cached` obejmuje też zapisane odpowiedzi negatywne. `not_found` oznacza, że żadne konto nie pasuje, a przy `cache_only`, że nie ma go w pamięci podręcznej. `io_error` oznacza, że usługi kont zawiodły, co nic nie mówi o koncie. Gdy odrzucą zapytanie, bo było ich zbyt wiele, serwer przez 60 sekund nie wysyła do nich zapytań, a po trzech błędach z rzędu przez 30 sekund. W tym czasie zapytanie, które ich potrzebuje, od razu otrzymuje `io_error`. W zdarzeniu `budget_exceeded` oznacza, że profil był za duży do wysłania.
+
+Ten przykład wymaga też `commands`. Osoba wykonująca polecenie otrzymuje numer zapytania. Serwer zapisuje w dzienniku liczbę właściwości lub status wyniku.
+
+```calx
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Text}
+import calcite.profiles.{ProfileResult}
+
+@plugin(id: "profilecheck", api: "1.160")
+pub struct ProfileCheck {
+    lookup: Lookup
+    ready: Ready
+}
+
+@command("cachedprofile")
+pub fn lookup(ctx: GlobalCtx, name: String) -> Text ! Text {
+    let request = try ctx.player_profile_by_name(name, cache_only: true)
+    return Text.plain("Queued request {request}")
+}
+
+@on("player_profile_result")
+pub fn ready(ctx: GlobalCtx, e: Event) ! AbiError {
+    let result = try ProfileResult.read(e)
+    if let profile = result.profile {
+        let count = profile.properties.len()
+        try ctx.log(LOG_LEVEL_INFO, "Request {result.request} returned {count} properties")
+    } else {
+        try ctx.log(LOG_LEVEL_INFO, "Request {result.request} returned status {result.status}")
+    }
+}
+```
+
 ## Odczytywanie danych gracza {#reading-a-player}
 
 | Wywołanie | Wynik | Możliwe błędy |
@@ -100,6 +146,24 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 
 Każdy wynik `next()` zawiera świat, X i Z. `key()` zapisuje X w dolnych 32 bitach, a Z w górnych. `rewind()` wraca na początek. Zwraca `stale_handle` dla gracza, który wyszedł albo zginął i nie jest w żadnym świecie, `out_of_region` dla gracza w innym regionie, `wrong_phase`, gdy klient jest ponownie konfigurowany lub gracz zmienia świat, `not_found`, gdy widok jest ukryty podczas zapisu lub odtwarzania, oraz `unsupported` w wywołaniu, które nie ma dostępu do połączenia.
 
+## Książka receptur {#recipe-book}
+
+Użyj `RecipeBook.read(ctx, player)` w wywołaniu regionalnym, serwerowym lub na żywo, które pozwala odczytać encję gracza. Funkcja odczytuje cały tag złożony za jednym razem. Obowiązuje limit 1 MiB z `entity_nbt_read`. Jeśli masz już ten tag, użyj `RecipeBook.from_nbt(tag)`.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.recipe_book.{RecipeBook}
+
+pub fn highlighted(ctx: RegionCtx, player: Player, id: String) -> bool? ! AbiError {
+    let book = (try RecipeBook.read(ctx, player)) else return none
+    return some(book.highlighted.contains(id))
+}
+```
+
+Gdy brakuje `recipeBook`, wynikiem jest `none`. Pusta książka zawiera dwa puste zbiory. `known` zawiera poznane receptury, a `highlighted` te nadal oznaczone do wyświetlenia. Każdy zbiór zachowuje zapisaną kolejność identyfikatorów z przestrzenią nazw. Po ponownym wczytaniu w obu zbiorach mogą pozostać identyfikatory usuniętych receptur. Znajomość receptury nie oznacza, że gracz może wytworzyć przedmiot.
+
+Dla `crafting`, `furnace`, `blast_furnace` i `smoker` pola `open` i `filtering` informują, czy dana karta jest otwarta i czy gracz włączył filtr receptur, z których może teraz skorzystać.
+
 ## Zmiana stanu gracza {#changing-a-player}
 
 | Wywołanie | Działanie | Możliwe błędy |
@@ -123,6 +187,7 @@ Każdy wynik `next()` zawiera świat, X i Z. `key()` zapisuje X w dolnych 32 bit
 | `player_set_abilities(player, abilities)` | Zmienia zdolności gracza i wysyła je do klienta. Wymaga `player_admin`. | `bad_argument`, jeśli wartość flag przekracza 15, włączono lot bez zezwolenia na latanie lub prędkość wykracza poza zakres od 0 do 1. |
 | `player_kick(player, reason)` | Rozłącza gracza i podaje powód, tak jak `/kick`. Żądanie trafia do kolejki. Po zakończeniu procedury obsługi lub funkcji zwrotnej, która je zgłosiła, serwer wywołuje zdarzenie `"player_kick"` tak jak przy `/kick`. Po anulowaniu zdarzenia gracz pozostaje na serwerze. Wtyczka może sprawdzić wynik we własnej funkcji obsługi `"player_kick"`. Wymaga `player_admin`. | `bad_argument` lub `bad_layout`, jeśli powód nie jest komponentem tekstowym NBT. `denied` w funkcji obsługi `"player_kick"` lub `"player_transfer"`. `stale_handle`, jeśli gracz opuszcza serwer. |
 | `player_transfer(player, server, port)` | Przenosi gracza na inny serwer, tak jak `/transfer`. Żądanie trafia do kolejki. Po zakończeniu procedury obsługi lub funkcji zwrotnej, która je zgłosiła, serwer wywołuje zdarzenie `"player_transfer"` tak jak przy `/transfer`. Anulowanie zdarzenia zatrzymuje przenoszenie. Wtyczka może sprawdzić wynik we własnej funkcji obsługi `"player_transfer"`. Wymaga `player_admin`. | `bad_argument`, jeśli `server` jest pusty lub zajmuje ponad 32767 bajtów albo numer portu wykracza poza zakres od 1 do 65535. `denied` podczas obsługi `"player_transfer"`. `stale_handle`, jeśli gracz opuszcza serwer. |
+| `player_change_server(player, server)` | Przenosi gracza na inny serwer [sieci](../guide/network.md), podany przez ID z `network.toml`, w ramach istniejącego połączenia. Żądanie trafia do kolejki. Po zakończeniu procedury obsługi lub funkcji zwrotnej, która je zgłosiła, serwer wywołuje zdarzenie `"player_change_server"`. Anulowanie zatrzymuje przenoszenie. Gracz gra tutaj dalej, dopóki drugi serwer nie ma dla niego miejsca. Jeśli go nie ma, gracz zostaje i dowiaduje się z czatu dlaczego. Wymaga `player_admin`. | `not_found` dla serwera spoza sieci. `bad_argument` dla tego serwera. `denied` podczas obsługi `"player_change_server"` lub `"player_transfer"`. `stale_handle`, jeśli gracz opuszcza serwer. |
 | `player_connection(player)` | Zwraca połączenie gracza na potrzeby [własnych danych i surowych pakietów](raw-packets.md). Podczas obsługi `player_login` i `configuration_start` działa także dla gracza, którego dotyczy zdarzenie, choć nie dołączył on jeszcze do gry. | `stale_handle`, jeśli gracz nie jest połączony lub opuszcza serwer. |
 | `connection_player(connection)` | Wykonuje odwrotną operację w wątku sieciowym. Zwraca gracza korzystającego z połączenia, którego dotyczy bieżące wywołanie, np. nadawcę własnych danych. | `wrong_phase` poza wywołaniem sieciowym lub zanim połączenie przejdzie do fazy gry. |
 
@@ -252,6 +317,26 @@ Te funkcje wymagają manifestu z wersją API 1.1 i działają na graczach w regi
 | `player_food(player)` | Zwraca strukturę `FoodStatus` z poziomem głodu `food` (od 0 do 20) i nasyceniem `saturation` (od 0 do `food`). Uwzględnia wcześniejsze zmiany z tego samego wywołania. | `out_of_region`, `stale_handle`. |
 | `player_set_food(player, food, saturation)` | Ustawia obie wartości i wysyła je do klienta. Poziom wyczerpania pozostaje bez zmian. Wymaga `world_write`. | `bad_argument` dla wartości spoza podanych zakresów. |
 | `player_open_book(player, book)` | Otwiera zapisaną książkę na ekranie gracza bez dodawania jej do ekwipunku. Parametr `book` to stos przedmiotów w formacie NBT. Klient nie zgłasza przewrócenia strony ani zamknięcia książki, więc jeśli potrzebujesz potwierdzenia, użyj [okna dialogowego](virtual-objects.md). Wymaga `virtual`. | `bad_argument`, jeśli stos nie jest przedmiotem `minecraft:written_book` z komponentem `written_book_content` lub zajmuje ponad 1 MiB. |
+
+Za pomocą `WritableBook` i `WrittenBook` z `calcite.books` edytujesz niezależną kopię. Tutaj `.signed` tworzy podpisaną kopię. Szkic nadal ma jedną stronę, a gracz widzi dwie. Otwarcie książki wymaga `virtual`. Klient nie zgłasza przewracania stron.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.books.{BookPage, BookText, WritableBook}
+import calcite.kit.{Text}
+
+pub fn show_guide(ctx: RegionCtx, player: Player) ! AbiError {
+    var draft = WritableBook {}
+    try draft.add_page(BookText.plain("Welcome"))
+    var guide = try draft.signed(BookText.plain("Guide"), "Ridge")
+    try guide.add_page(try BookPage.from_text(ctx, Text.parse("<gold>Follow the trail"), none))
+    try ctx.player_open_book(player, try guide.build(ctx))
+}
+```
+
+W obu typach `.read(ctx, item)` kopiuje dane książki z `ItemEdit`. Metoda `.write(ctx, mut item)` sprawdza książkę przed zmianą danych w edytorze. `.build(ctx)` tworzy nowy stos książek. Aby podpisać książkę z piórem należącą do gracza, wywołaj `.sign(ctx, mut item)` na `WrittenBook`. Przedmiot staje się zapisaną książką i zachowuje nazwę, opis i pozostałe dane. `.write` na książce z piórem zwraca `bad_argument`. Numeracja stron w `.set_page` zaczyna się od 1.
+
+`BookText` zawiera oryginalny ciąg znaków `raw` i opcjonalny przefiltrowany ciąg `filtered`. `BookPage` używa w obu polach komponentów tekstowych NBT. Niepodpisana książka może mieć do 100 stron po maksymalnie 1024 jednostki kodowe UTF-16. Tytuł podpisanej książki może mieć do 32 jednostek, a `generation` przyjmuje wartości od 0 do 3. Serwer sprawdza sformatowane strony podpisanych książek.
 
 `player_post_effects` odczytuje uporządkowaną listę shaderów, które klient stosuje do świata. `player_set_post_effects` przyjmuje listę identyfikatorów, a `player_change_post_effect` jeden identyfikator i flagę. Obie funkcje zwracają informację o zmianie listy. Pusta lista usuwa wszystkie efekty. Zmiany zwykle docierają do klienta na końcu ticka. `player_resend_post_effects` żąda nowego pakietu po udanym wywołaniu. Zmiana lub ponowne wysłanie wymaga `world_write`.
 

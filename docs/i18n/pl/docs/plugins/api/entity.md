@@ -513,13 +513,51 @@ int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amoun
 
 W razie powodzenia zwraca 0.
 
+## entity_weapon
+
+Odczytuje stos przedmiotów używany w bieżącym ataku. Inne typy bytów zwracają `bad_argument`. Przy ograniczonym widoku wywołanie może zwrócić `unsupported` lub `wrong_phase`. Odpowiedź powyżej 1 MiB daje `budget_exceeded`. Jeśli za ten byt odpowiada inny wątek, wywołanie zwraca `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 529 | 1.148 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt w tym regionie lub dowolny wczytany byt z uprawnieniem `whole_world`. |
+
+Wynik: `bytes`. Nienazwany znacznik złożony NBT zawierający ciąg `source` (`main_hand`, `off_hand`, `spin`, `arrow`, `spectral_arrow`, `trident`, `snowball` lub `ice_ball`) i opcjonalny stos `item`. `AttackWeapon.read` sprawdza poprawność stosu.
+
+## entities_in_box_filtered
+
+Odczytuje te same pozycje w tej samej kolejności co `entities_in_box` i zachowuje tylko byty spełniające zarejestrowany filtr. Filtr sprawdza bezpośrednio migawki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 539 | 1.154 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint64_t filter, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | Granice bloków włącznie. |
+| `filter` | [`handle:filter`](README.md#handles) | Filtr zarejestrowany przez tę wtyczkę. |
+
+Wynik: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Pasujące migawki w kolejności zapytania.
+
 ## entity_active_item
 
 Odczytuje przedmiot używany w chwili ostatniej aktualizacji. Funkcja zwrotna musi mieć dostęp do lokalnego bytu. Oczekujące zmiany w slotach nie wpływają na odczyt.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 510 | 1.136 | region, server, live | brak | `core` | odporne na zmiany wersji |
+| 559 | 1.161 | region, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);

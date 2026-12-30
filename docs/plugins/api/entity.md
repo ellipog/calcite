@@ -513,13 +513,51 @@ int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amoun
 
 Returns 0 on success.
 
+## entity_weapon
+
+Reads the current attack stack. Other entity types return `bad_argument`. A restricted view can return `unsupported` or `wrong_phase`. A reply over 1 MiB returns `budget_exceeded`. Returns `conflict` if another worker owns the entity.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 529 | 1.148 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | An entity in this region or a loaded entity with `whole_world`. |
+
+Result: `bytes`. An unnamed NBT compound with a `source` string (`main_hand`, `off_hand`, `spin`, `arrow`, `spectral_arrow`, `trident`, `snowball` or `ice_ball`) and an optional `item` stack. `AttackWeapon.read` checks the stack.
+
+## entities_in_box_filtered
+
+Read the same positions in the same order as `entities_in_box`, keeping only entities that pass a registered filter. This tests the snapshots themselves.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 539 | 1.154 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint64_t filter, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | The inclusive block bounds. |
+| `filter` | [`handle:filter`](README.md#handles) | A filter registered by this plugin. |
+
+Result: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Matching snapshots, in query order.
+
 ## entity_active_item
 
 Reads the item in use at the last update. The callback must have access to the local entity. Pending slot edits have no effect on this read.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 510 | 1.136 | region, server, live | none | `core` | version-resilient |
+| 559 | 1.161 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);

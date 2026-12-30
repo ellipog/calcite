@@ -513,13 +513,51 @@ int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amoun
 
 Devuelve 0 si la operación se completa correctamente.
 
+## entity_weapon
+
+Lee la pila de objetos del ataque actual. Otros tipos de entidad devuelven `bad_argument`. Una vista restringida puede devolver `unsupported` o `wrong_phase`. Si la respuesta supera 1 MiB, devuelve `budget_exceeded`. Si otro hilo se encarga de la entidad, la llamada devuelve `conflict`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 529 | 1.148 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Una entidad de esta región o, con `whole_world`, cualquier entidad cargada. |
+
+Resultado: `bytes`. Un compuesto NBT sin nombre con la cadena `source` (`main_hand`, `off_hand`, `spin`, `arrow`, `spectral_arrow`, `trident`, `snowball` o `ice_ball`) y la pila opcional `item`. `AttackWeapon.read` valida la pila.
+
+## entities_in_box_filtered
+
+Lee las mismas posiciones en el mismo orden que `entities_in_box` y conserva solo las entidades que pasan un filtro registrado. El filtro se aplica a las propias instantáneas.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 539 | 1.154 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint64_t filter, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | Límites de bloques, ambos inclusive. |
+| `filter` | [`handle:filter`](README.md#handles) | Un filtro registrado por este plugin. |
+
+Resultado: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Instantáneas que coinciden, en el orden de la consulta.
+
 ## entity_active_item
 
 Lee el objeto en uso en la última actualización. La función debe tener acceso a la entidad local. Los cambios de ranura pendientes no afectan a la lectura.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 510 | 1.136 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 559 | 1.161 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);

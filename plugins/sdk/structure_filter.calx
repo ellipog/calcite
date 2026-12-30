@@ -1,0 +1,251 @@
+/// Inspect and filter the standalone start list from a worldgen provider's next layer.
+module structure_filter
+
+import calcite.{AbiError, BlockBox, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_WRONG_PHASE, StageInfo, WORLDGEN_STAGE_STRUCTURE_STARTS}
+import pack_entries.{resource_key}
+import std.bytes.{i32_be, set_u32_be, u16_be}
+import std.text.mutf8
+
+/// One piece's type and inclusive box, before placement.
+pub struct StartPiece {
+    pub kind: String
+    pub bounds: BlockBox
+}
+
+/// A structure start in the chunk being generated. Pieces are in provider order.
+pub struct GenerationStart {
+    pub structure: String
+    pub chunk_x: i32
+    pub chunk_z: i32
+    pub references: i32
+    pub pieces: List<StartPiece>
+}
+
+struct Row {
+    start: GenerationStart
+    begin: usize
+    end: usize
+}
+
+/// A validated provider reply. Each retained compound is copied straight from the input,
+/// including fields a newer server or another provider may have added.
+pub struct StructureFilter {
+    source: List<u8>
+    rows: List<Row>
+}
+
+impl StructureFilter {
+    /// Read the result of `call_next` for `structure_starts`. Both the encoded and
+    /// accounted NBT are limited to 2 MiB. The server resolves registry IDs and templates.
+    pub fn read(stage: StageInfo, data: own List<u8>) -> StructureFilter ! AbiError {
+        if stage.stage != WORLDGEN_STAGE_STRUCTURE_STARTS { fail AbiError { code: STATUS_WRONG_PHASE } }
+        if data.len() > LIMIT { fail oversized() }
+        if data.len() < 6 or data[0] != 9 { fail malformed() }
+        var scan = Scan {}
+        let (kind, count) = try scan.list(data)
+        if kind != 10 and (kind != 0 or count != 0) { fail malformed() }
+        var rows = List<Row>()
+        var seen = Set<String>()
+        for _ in 0..count {
+            let begin = scan.at
+            let start = try scan.start(data, stage)
+            if seen.contains(start.structure) { fail malformed() }
+            seen.insert(start.structure.copy())
+            rows.push(Row { start: start, begin: begin, end: scan.at })
+        }
+        if scan.at != data.len() { fail malformed() }
+        return StructureFilter { source: data, rows: rows }
+    }
+
+    pub fn len(self) -> usize { return self.rows.len() }
+
+    /// A copy of the start at zero-based `index`, or none past the last one.
+    pub fn get(self, index: usize) -> GenerationStart? {
+        if index >= self.rows.len() { return none }
+        return some(self.rows[index].start.copy())
+    }
+
+    /// Keep whole starts in order. Keeping everything returns the original bytes.
+    /// Keeping nothing returns an encoded empty NBT list. An empty byte buffer
+    /// would tell the host to use the answer from the next layer.
+    pub fn retain<F: Fn(GenerationStart) -> bool>(self, keep: F) -> List<u8> {
+        var kept = List<usize>()
+        for i in 0..self.rows.len() {
+            if keep(self.rows[i].start) { kept.push(i) }
+        }
+        if kept.len() == self.rows.len() { return self.source.copy() }
+        var out: List<u8> = [9, 0, 0, 0, 0, 0]
+        if kept.is_empty() { return out }
+        out[1] = 10
+        set_u32_be(mut out, 2, u32.wrap(kept.len()))
+        for i in kept { out.extend(self.source[self.rows[i].begin..self.rows[i].end]) }
+        return out
+    }
+}
+
+const LIMIT: usize = 2097152
+
+fn malformed() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
+fn oversized() -> AbiError { return AbiError { code: STATUS_BUDGET_EXCEEDED } }
+
+// Read just the typed fields and find each compound's original extent. Charge the
+// host's NBT sizes before walking a declared list or array. Never allocate from a
+// count in the input. As for other SDK NBT, allow at most 64 nested containers.
+struct Scan {
+    at: usize = 1
+    left: usize = LIMIT
+}
+
+impl Scan {
+    fn take(mut self, data: List<u8>, n: usize) -> usize ! AbiError {
+        if n > data.len() - self.at { fail malformed() }
+        let begin = self.at
+        self.at += n
+        return begin
+    }
+
+    fn charge(mut self, n: usize) ! AbiError {
+        if n > self.left { fail oversized() }
+        self.left -= n
+    }
+
+    fn count(mut self, data: List<u8>) -> usize ! AbiError {
+        let at = try self.take(data, 4)
+        let n = i32_be(data, at)
+        if n < 0 { fail malformed() }
+        return usize.wrap(n)
+    }
+
+    fn text(mut self, data: List<u8>) -> String ! AbiError {
+        let size = try self.take(data, 2)
+        let n = usize(u16_be(data, size))
+        let at = try self.take(data, n)
+        let ok(value) = mutf8.decode(data, at, at + n) else fail malformed()
+        try self.charge(2 * value.utf16_len())
+        return value
+    }
+
+    fn field(mut self, data: List<u8>, seen: mut Set<String>) -> (u8, String)? ! AbiError {
+        let at = try self.take(data, 1)
+        let kind = data[at]
+        if kind == 0 { return none }
+        if kind > 12 { fail malformed() }
+        try self.charge(64)
+        let name = try self.text(data)
+        if seen.contains(name) { fail malformed() }
+        seen.insert(name.copy())
+        return some((kind, name))
+    }
+
+    fn list(mut self, data: List<u8>) -> (u8, usize) ! AbiError {
+        let at = try self.take(data, 1)
+        let kind = data[at]
+        let n = try self.count(data)
+        if kind > 12 or (kind == 0 and n != 0) or n > data.len() - self.at { fail malformed() }
+        try self.charge(36 + 4 * n)
+        return (kind, n)
+    }
+
+    fn skip(mut self, data: List<u8>, kind: u8, depth: usize) ! AbiError {
+        if kind == 9 or kind == 10 {
+            if depth >= 64 { fail oversized() }
+            if kind == 9 {
+                let (entry, n) = try self.list(data)
+                for _ in 0..n { try self.skip(data, entry, depth + 1) }
+            } else {
+                try self.charge(48)
+                var names = Set<String>()
+                while let (entry, _) = try self.field(data, mut names) {
+                    try self.skip(data, entry, depth + 1)
+                }
+            }
+        } else if kind == 8 {
+            try self.charge(36)
+            _ = try self.text(data)
+        } else if kind == 7 or kind == 11 or kind == 12 {
+            let n = try self.count(data)
+            let width: usize = if kind == 7 { 1 } else if kind == 11 { 4 } else { 8 }
+            if n > (data.len() - self.at) / width { fail malformed() }
+            try self.charge(24 + n * width)
+            _ = try self.take(data, n * width)
+        } else {
+            let width: usize = match kind {
+                1 => 1,
+                2 => 2,
+                3 | 5 => 4,
+                4 | 6 => 8,
+                _ => fail malformed(),
+            }
+            try self.charge(8 + width)
+            _ = try self.take(data, width)
+        }
+    }
+
+    fn id(mut self, data: List<u8>, kind: u8) -> String ! AbiError {
+        if kind != 8 { fail malformed() }
+        try self.charge(36)
+        let id = try self.text(data)
+        let ok(key) = resource_key(id) else fail malformed()
+        if id != key { fail malformed() }
+        return id
+    }
+
+    fn integer(mut self, data: List<u8>, kind: u8) -> i32 ! AbiError {
+        if kind != 3 { fail malformed() }
+        try self.charge(12)
+        let at = try self.take(data, 4)
+        return i32_be(data, at)
+    }
+
+    fn piece(mut self, data: List<u8>) -> StartPiece ! AbiError {
+        try self.charge(48)
+        var names = Set<String>()
+        var id = String()
+        var box: BlockBox? = none
+        while let (kind, name) = try self.field(data, mut names) {
+            if name == "id" {
+                id = try self.id(data, kind)
+            } else if name == "BB" {
+                if kind != 11 or (try self.count(data)) != 6 { fail malformed() }
+                try self.charge(48)
+                let at = try self.take(data, 24)
+                let b = BlockBox { min_x: i32_be(data, at), min_y: i32_be(data, at + 4), min_z: i32_be(data, at + 8), max_x: i32_be(data, at + 12), max_y: i32_be(data, at + 16), max_z: i32_be(data, at + 20) }
+                if b.min_x > b.max_x or b.min_y > b.max_y or b.min_z > b.max_z { fail malformed() }
+                box = some(b)
+            } else {
+                try self.skip(data, kind, 4)
+            }
+        }
+        let bounds = box else fail malformed()
+        if id.is_empty() { fail malformed() }
+        return StartPiece { kind: id, bounds: bounds }
+    }
+
+    fn start(mut self, data: List<u8>, stage: StageInfo) -> GenerationStart ! AbiError {
+        try self.charge(48)
+        var names = Set<String>()
+        var id = String()
+        var refs = -1
+        var pieces = List<StartPiece>()
+        while let (kind, name) = try self.field(data, mut names) {
+            if name == "id" {
+                id = try self.id(data, kind)
+            } else if name == "ChunkX" {
+                if (try self.integer(data, kind)) != stage.chunk_x { fail malformed() }
+            } else if name == "ChunkZ" {
+                if (try self.integer(data, kind)) != stage.chunk_z { fail malformed() }
+            } else if name == "references" {
+                refs = try self.integer(data, kind)
+            } else if name == "Children" {
+                if kind != 9 { fail malformed() }
+                let (entry, n) = try self.list(data)
+                if entry != 10 or n == 0 { fail malformed() }
+                for _ in 0..n { pieces.push(try self.piece(data)) }
+            } else {
+                try self.skip(data, kind, 2)
+            }
+        }
+        if id.is_empty() or refs < 0 or pieces.is_empty() or not names.contains("ChunkX") or not names.contains("ChunkZ") { fail malformed() }
+        return GenerationStart { structure: id, chunk_x: stage.chunk_x, chunk_z: stage.chunk_z, references: refs, pieces: pieces }
+    }
+}

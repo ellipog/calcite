@@ -1,8 +1,8 @@
 // What stands in for a server that sleeps, in as little memory as a process can have (D2663,
 // `server.doze`). The supervisor's own is some 11 MB, most of it the program's pages and what the
 // loader wrote into them as it started, which a process can't give back and go on using. So the
-// supervisor puts itself in its own place with `execveat`, and before this new start of it does
-// anything, it unmaps all it has but this file's loop, its stack and two pages, and waits there.
+// supervisor starts itself again and immediately unmaps everything but this file's loop, its stack
+// and two pages, and waits there.
 // It's the same process throughout, with its ID, its standard streams and the server's port. When
 // somebody joins, or anything else wakes it, it puts the whole program in its place again, which
 // takes the port and the connections over and starts the server.
@@ -45,6 +45,8 @@
 #define DOZE __attribute__((section("calcite_doze"), noinline, optnone, no_stack_protector, no_instrument_function)) static
 
 extern char **environ;
+
+static const char SELF[] = "/proc/self/exe";
 
 enum {
     // The connections it has at once. One more takes the place of the oldest.
@@ -91,6 +93,8 @@ typedef struct Doze {
     int32_t poll, signals, input, exe, state, maps;
     // The letter in the environment that says which start of the program this is.
     char *letter;
+    // Empty for execveat, or a copy of SELF, as shed unmaps the program's constants.
+    char path[sizeof SELF];
     char **argv, **envp;
     uintptr_t code, code_end, page;
     int64_t status_at;
@@ -429,9 +433,12 @@ DOZE void wake(Doze *d, int why) {
     call(SYS_rt_sigaction, SIGPIPE, (long)d->u.action, 0, 8, 0, 0);
     // What it's put in place of can't be gone back to, so where there's no memory for it just now it
     // tries for a while.
-    d->look[0] = 0;
     for (uint32_t i = 0; i < 200; i++) {
-        call(SYS_execveat, d->exe, (long)d->look, (long)d->argv, (long)d->envp, AT_EMPTY_PATH, 0);
+        if (d->exe >= 0) {
+            call(SYS_execveat, d->exe, (long)d->path, (long)d->argv, (long)d->envp, AT_EMPTY_PATH, 0);
+        } else {
+            call(SYS_execve, (long)d->path, (long)d->argv, (long)d->envp, 0, 0, 0);
+        }
         rest_ms(d, 100);
     }
     for (;;) call(SYS_exit_group, 1, 0, 0, 0, 0, 0);
@@ -458,7 +465,7 @@ __attribute__((constructor)) static void keep_argv(int argc, char **argv) {
 
 // This process's program, opened by itself, so it's this very build even where another has taken its
 // place on disk since.
-static int open_own(void) { return open("/proc/self/exe", O_PATH | O_CLOEXEC); }
+static int open_own(void) { return open(SELF, O_PATH | O_CLOEXEC); }
 
 static void quiet_signals(sigset_t *set) {
     static const int each[] = {SIGTERM, SIGINT, SIGHUP, SIGUSR1, SIGUSR2, SIGCHLD};
@@ -547,6 +554,12 @@ void calcite_doze_enter(int64_t listener, const uint8_t *status, uint64_t status
     fflush(NULL);
     if (fcntl(state, F_SETFD, 0) == 0 && fcntl(port, F_SETFD, 0) == 0) {
         syscall(SYS_execveat, exe, "", first_argv, envp, AT_EMPTY_PATH);
+        // PRoot can run /proc/self/exe but lacks execveat on a descriptor. Remember
+        // which call worked so the loop can wake the same way after it sheds the runtime.
+        if (errno == ENOSYS) {
+            snprintf(stage, sizeof stage, "%s=p%d", STAGE, state);
+            execve(SELF, first_argv, envp);
+        }
         fcntl(port, F_SETFD, FD_CLOEXEC);
     }
 done:
@@ -555,11 +568,11 @@ done:
     if (state >= 0) close(state);
 }
 
-// The file passed from the start of the program before this one, where the environment says it's in
-// `stage`, or -1.
-static int passed_from(char stage, Passed *p, char **letter) {
+// The file passed by the previous start, or -1. The stage says how to doze ('d' for
+// a descriptor, 'p' for a path), or that the supervisor has just woken ('w').
+static int passed_from(const char *stages, Passed *p, char **letter) {
     char *said = getenv(STAGE);
-    if (!said || said[0] != stage) return -1;
+    if (!said || !*said || !strchr(stages, *said)) return -1;
     char *end;
     long fd = strtol(said + 1, &end, 10);
     if (end == said + 1 || *end || fd < 3 || fd > 0x7FFFFFFF) return -1;
@@ -582,7 +595,7 @@ static void go_on(Doze *d) {
 void calcite_doze_stage(void) {
     Doze *d = doze_new();
     if (!d) return;
-    d->state = passed_from('d', &d->passed, &d->letter);
+    d->state = passed_from("dp", &d->passed, &d->letter);
     if (d->state < 0) {
         munmap(d, sizeof *d);
         return;
@@ -594,13 +607,17 @@ void calcite_doze_stage(void) {
     d->envp = environ;
     d->status_at = (int64_t)sizeof d->passed;
     d->input = 0;
-    d->exe = open_own();
+    if (*d->letter == 'p') {
+        memcpy(d->path, SELF, sizeof SELF);
+    } else {
+        d->exe = open_own();
+    }
     fcntl(d->passed.listener, F_SETFL, fcntl(d->passed.listener, F_GETFL) | O_NONBLOCK);
     sigset_t set;
     quiet_signals(&set);
     sigprocmask(SIG_BLOCK, &set, NULL);
     d->signals = signalfd(-1, &set, SFD_NONBLOCK | SFD_CLOEXEC);
-    if (d->exe < 0 || d->signals < 0 || !doze_watch(d)) {
+    if ((d->exe < 0 && !d->path[0]) || d->signals < 0 || !doze_watch(d)) {
         go_on(d);
         return;
     }
@@ -635,7 +652,7 @@ static int woken_state = -1;
 static Passed woken;
 
 int32_t calcite_doze_woken(int32_t *why, int64_t *listener, int64_t *sockets, uint8_t *listing, uint32_t room, uint32_t *clients, uint64_t *status_len, uint64_t *kept_len) {
-    woken_state = passed_from('w', &woken, NULL);
+    woken_state = passed_from("w", &woken, NULL);
     unsetenv(STAGE);
     if (woken_state < 0) return 0;
     fcntl(woken_state, F_SETFD, FD_CLOEXEC);

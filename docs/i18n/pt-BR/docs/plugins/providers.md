@@ -490,6 +490,8 @@ Ele não pergunta sobre estes sorteios:
 - Uma tabela escrita diretamente no local e o item que um cofre mostra.
 - O que uma [instância live](live-instance.md) sorteia ou mata nas próprias chamadas.
 
+Para adicionar grupos a uma tabela, inclusive estas, use [`loot_table_add`](registries.md#loot-tables).
+
 Reivindicar uma tabela da vanilla em `blocks/`, `chests/`, `barrels/`, `dispensers/` ou `pots/` falha com `unsupported`, exceto as recompensas de cofre `minecraft:chests/trial_chambers/reward` e `minecraft:chests/trial_chambers/reward_ominous`. O servidor não tem como saber onde um pacote de dados sorteia as próprias tabelas, então uma reivindicação sobre uma delas carrega mesmo que o servidor nunca pergunte sobre ela.
 
 ## Comércio {#trades}
@@ -517,5 +519,52 @@ fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiErro
 ```
 
 `read_offers` devolve cópias independentes na ordem do sorteio. Cada `TradeItem` aceita de 1 a 99 unidades. Os componentes indicados para o pagamento precisam coincidir exatamente. Somente o resultado permite remover um componente com uma tag composta vazia em uma chave que começa com `!`. `write_offers` verifica os valores numéricos salvos e limita a 1 MiB tanto o tamanho codificado quanto o uso de memória contabilizado. O servidor valida os nomes dos itens e componentes e calcula o preço para o cliente.
+
+Nesta oferta, o cliente paga quatro esmeraldas por uma bússola com nome personalizado e brilho de encantamento.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.trade_offers.{TradeCosts, TradeItem, TradeOffer}
+
+pub fn custom_trade(ctx: RegionCtx) -> TradeOffer ! AbiError {
+    var compass: ItemEdit = try new_item("minecraft:compass")
+    try compass.named("North Star")
+    try compass.glint(true)
+    let emeralds = try new_item("minecraft:emerald", 4)
+    var costs = TradeCosts.new()
+    try costs.add(try TradeItem.cost(ctx, emeralds))
+    return try costs.offer(try TradeItem.result(ctx, compass))
+}
+```
+
+O custo exige o valor de cada componente que você definiu explicitamente, mesmo que seja o valor padrão do item. Use `reset` para excluir esse componente do preço. Use `item.edit(ctx)` para converter o custo ou o resultado de volta em um `ItemEdit`. Isso falha se a quantidade de um custo passar do limite da pilha. Custos não aceitam remoções de componentes. Depois de `remove_data`, chame também `reset("custom_data")`. As conversões rejeitam `calcite:inactive_enchantments` na raiz e campos extras nos dados salvos.
+
+`TradeCosts.new()` começa com uma lista vazia. Para partir dos custos de uma oferta, use `offer.costs()`. `add` acrescenta um custo ao fim da lista e `replace` substitui a lista. `items()` devolve uma cópia na mesma ordem. `remove(0)` retira o primeiro e o devolve. `costs.offer(sell)` e `offer.with_costs(costs)` precisam de um ou dois custos.
+
+`offer.adjust_item(ctx, item)` copia uma pilha válida e muda apenas a quantidade, de acordo com as condições salvas da oferta e o limite da própria pilha. O estoque e os dados do cliente permanecem iguais. Ele chama `trade_price`, disponível desde a API 1.140.
+
+Use `offer.adjusted_buy(ctx)` para o primeiro custo com o ajuste salvo ou `offer.villager_buy(ctx, 10, some(0))` para um cliente com reputação 10 e Herói da vila I. Omita o último argumento se não houver efeito. Ambos retornam uma cópia com a demanda e o limite da pilha aplicados. Nenhum deles muda o segundo custo, verifica o estoque ou abre um menu. Ambos chamam `trade_price` com uma única oferta.
+
+Com `offer.keep_special_price = true`, o valor de `special_price` se mantém nas trocas de cliente e reposições. A reputação e o efeito Herói da vila deixam de dar descontos ou acréscimos. A demanda ainda pode mudar o preço. Use um multiplicador zero para ignorá-la também.
+
+Antes de usar `keep_special_price` ou `trade_price`, verifique se `ctx.abi_version()` retorna pelo menos `0x1008c` (API `1.140`). Servidores mais antigos aceitam um valor de `api_version` com a mesma versão principal. Eles descartam a marca já no sorteio da oferta, então o próximo cliente pode alterar o preço especial sem aviso. O Minecraft vanilla também ignora essa marca.
+
+Para consultar um preço em uma região, passe o valor `i64` de `weighted()` diretamente para `villager_buy`. Este exemplo pressupõe que o cliente não tenha o efeito Herói da vila. Se faltarem as fofocas ou o registro do cliente, a reputação será zero. Os erros de leitura são propagados.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, STATUS_UNSUPPORTED, Uuid}
+import calcite.gossip.{VillagerGossip}
+import calcite.trade_offers.{TradeItem, TradeOffer}
+
+pub fn customer_quote(ctx: RegionCtx, villager: Entity, customer: Uuid, offer: TradeOffer) -> TradeItem ! AbiError {
+    if (try ctx.abi_version()) < 0x1008c { fail AbiError { code: STATUS_UNSUPPORTED } }
+    var reputation: i64 = 0
+    if let saved = try VillagerGossip.read(ctx, villager) {
+        if let points = saved.by_target.get(customer) { reputation = points.weighted() }
+    }
+    return try offer.villager_buy(ctx, reputation)
+}
+```
 
 Referência (em inglês): [provider](../../../../../docs/plugins/api/provider.md), [providers](../../../../../docs/plugins/api/providers.md).
