@@ -568,7 +568,7 @@ import worldgen.interval.{Thrown}
 import worldgen.locate.{BiomeAsk, BiomeSteps, Nearest, Reach, Wanted as Sought}
 import worldgen.survive.{Env, can_survive, collision_empty_at, facing_of, scaffolding_distance, sturdy_at, suffocating_at}
 import worldgen.portal_shape.{find_any_shape}
-import world.block_use.{Handed, Used, User, cake_after, compost_layers_at, douse_fire, douse_places, put_out, item_counts, item_stack, pot_change, proper_bell_hit, resolves_text, sign_editable, sign_lines_of, styled_line, use_item_on, use_without_item, water_bottle, water_potion}
+import world.block_use.{Handed, Used, User, cake_after, compost_layers_at, douse_fire, douse_places, put_out, with_candle, item_counts, item_stack, pot_change, proper_bell_hit, resolves_text, sign_editable, sign_lines_of, styled_line, use_item_on, use_without_item, water_bottle, water_potion}
 import world.level_writer.{UPDATE_ALL, UPDATE_LIMIT, UPDATE_NEIGHBORS, UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS, UPDATE_SUPPRESS_DROPS}
 import world.pistons.{PistonPlan, base_push, honey_carries, check_if_extend, push_area, push_by, push_step, stuck_area}
 import world.placing.{PlaceFacts, Placement, bucket_stack, can_be_replaced, component_of, placement_state, stack_has_enchantments, stack_is_item, stack_item}
@@ -135504,14 +135504,22 @@ impl Network {
             left.held = some(book)
             return (true, some(left))
         }
-        if kind != "ComposterBlock" or not self.plugins_listen(EVENT_COMPOST) or (f.get_int(state, "level") ?? 0) >= 7 { return (true, none) }
+        let fill = f.get_int(state, "level") ?? 0
+        if kind != "ComposterBlock" or fill >= 7 { return (true, none) }
         let compost = self.stack_component(held, String("minecraft:compostable")) else return (true, none)
-        let layers = compost_layers_at(f, mut self.levels[d], compost, state, x, y, z, who.looted.copy())
-        fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
-        fields.insert(String("levels"), Tag.Int(layers))
-        let outcome = self.client_player_event(mut con, EVENT_COMPOST, fields)
-        if outcome.cancelled { return (false, none) }
-        left.composts = some(if outcome.changed("levels") { (outcome.field("levels") ?? Tag.End).number_int() ?? layers } else { layers })
+        var layers = compost_layers_at(f, mut self.levels[d], compost, state, x, y, z, who.looted.copy())
+        if self.plugins_listen(EVENT_COMPOST) {
+            fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+            fields.insert(String("levels"), Tag.Int(layers))
+            let outcome = self.client_player_event(mut con, EVENT_COMPOST, fields)
+            if outcome.cancelled { return (false, none) }
+            if outcome.changed("levels") { layers = (outcome.field("levels") ?? Tag.End).number_int() ?? layers }
+        }
+        left.composts = some(layers)
+        // Then of the block it makes, recorded on Paper 26.4.1 (round 167).
+        if layers > 0 {
+            if let ok(to) = f.with_int(state, "level", (fill + layers).min(7)) { if not self.player_change_let(mut con, (x, y, z), to) { return (false, none) } }
+        }
         return (true, some(left))
     }
 
@@ -135561,7 +135569,7 @@ impl Network {
             }
         }
         var instead: User? = none
-        if use_item and (self.plugins_listen(EVENT_LECTERN_INSERT) or self.plugins_listen(EVENT_COMPOST)) {
+        if use_item and (self.plugins_listen(EVENT_LECTERN_INSERT) or self.plugins_listen(EVENT_COMPOST) or self.plugins_listen(EVENT_ENTITY_CHANGE_BLOCK)) {
             let (goes, left) = self.put_in_let(mut con, d, f, p, state, x, y, z, who)
             if con.closing or con.gone or con.player.removed or con.player.dim != d { return none }
             let now = self.block_at(d, f, x, y, z) ?? state
@@ -135572,11 +135580,22 @@ impl Network {
             }
             instead = left
         }
+        // A candle a plugin keeps off a cake stays in the hand, and the cake is there to be eaten, as recorded on Paper 26.4.1 (round 167).
+        var is_kept_off = false
+        if use_item and self.plugins_listen(EVENT_ENTITY_CHANGE_BLOCK) {
+            if let items = self.items.copy() {
+                if let to = with_candle(f, p, items, state, who) {
+                    is_kept_off = not self.player_change_let(mut con, (x, y, z), to)
+                    if con.closing or con.gone or con.player.removed or con.player.dim != d or self.block_at(d, f, x, y, z) != some(state) { return none }
+                    if is_kept_off { self.send_inventory(mut con) }
+                }
+            }
+        }
         var missing = List<String>()
         let items = self.items.take() else return some(0)
         let lent_maps = self.maps_acquire(d)
         let navigation = self.begin_block_navigation(d)
-        let used = if let left = instead {
+        let used = if is_kept_off { Used.Empty } else if let left = instead {
             self.used_with_item(d, f, p, items, state, (x, y, z), left, use_item, mut handed, mut missing)
         } else {
             self.used_with_item(d, f, p, items, state, (x, y, z), who, use_item, mut handed, mut missing)
@@ -135597,7 +135616,8 @@ impl Network {
                     }
                 } else if who.hand == 0 {
                     let now = self.block_at(d, f, x, y, z) ?? state
-                    if not self.cake_let(mut con, f, p, now, (x, y, z), who) { return none }
+                    // What they hold is used then, as recorded on Paper 26.4.1 (round 167).
+                    if not self.cake_let(mut con, f, p, now, (x, y, z), who) { return some(0) }
                     let lent_without = self.maps_acquire(d)
                     let navigation_without = self.begin_block_navigation(d)
                     let without = match use_without_item(f, p, mut self.levels[d], now, x, y, z, who, mut handed, mut missing) {
@@ -138219,6 +138239,8 @@ impl Network {
         let state = self.block_at(d, f, x, y, z) ?? f.ids.air_state
         let sweet = f.is_a(f.block(state), "SweetBerryBushBlock")
         let table = if sweet { String("minecraft:harvest/sweet_berry_bush") } else { String("minecraft:harvest/cave_vine") }
+        // Glow berries are asked of as a change of the vines first, sweet ones aren't, as recorded on Paper 26.4.1 (round 167).
+        if not sweet { if let ok(bare) = f.with_bool(state, String("berries"), false) { if not self.player_change_let(mut con, (x, y, z), bare) { return false } } }
         let params = self.block_interact_params(con, d, state, x, y, z, none)
         var batch = self.checked_loot_with(con, d, table, params, 0, ENTITY_ITEM_DEPTH) else return false
         if self.dry == none and self.plugins_listen(EVENT_BLOCK_HARVEST) {
