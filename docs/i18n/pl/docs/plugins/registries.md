@@ -645,6 +645,35 @@ Do przygotowania jednej wartości `key` w recepturze z ustalonym układem lub je
 
 Z użyciem `Json` z `std.json` wyrażenie `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` wymaga książki o nazwie Notes. Można też sprawdzać `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` i `PotionDurationScale`. Każdy warunek podaj najwyżej raz. Wartość każdego wskazanego komponentu musi się zgadzać, także gdy wynika z ustawień domyślnych. Dodatkowe komponenty są dozwolone. `recipe_register` sprawdza całą recepturę.
 
+`calcite.recipes` udostępnia cztery opcjonalne typy pomocnicze. W każdym z nich `.json()` zwraca wartość `Json`. Wywołaj `.register(ctx)` podczas wczytywania, aby zarejestrować recepturę przez `recipe_register`.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.recipes.{Cooker, CookingCategory, CookingRecipe, RecipeResult}
+
+pub fn register_kiln(ctx: GlobalCtx) ! AbiError {
+    let kiln = CookingRecipe {
+        name: "blue_glass",
+        cooker: Cooker.Furnace,
+        input: ["lapis_lazuli"],
+        result: RecipeResult { item: "blue_stained_glass", count: 2 },
+        ticks: 100,
+        experience: 0.25f32,
+        category: CookingCategory.Blocks,
+        group: "colored_glass",
+    }
+    try kiln.register(ctx)
+}
+```
+
+`CookingRecipe` przyjmuje wartość typu `Cooker` (`Furnace`, `BlastFurnace`, `Smoker` lub `Campfire`). Ustaw `ticks` na wartość od 1 do 32 767, a `experience` od 0 do 32 767. Dla ogniska liczba punktów doświadczenia musi wynosić zero.
+
+Użyj `CraftingRecipe` z `CraftingGrid.Shaped(rows, keys)`, `Shapeless(ingredients)` lub `Transmute(input, material, count)`. W recepturach z ustalonym lub dowolnym układem składników `GridIngredient` pozwala sprawdzić tag przedmiotów lub ich komponenty.
+
+Do przecinarki służy `StonecuttingRecipe`. `SmithingRecipe` przyjmuje `SmithingResult.Transform(RecipeResult)` lub `SmithingResult.Trim(pattern)`. Zdobienie zbroi wymaga wszystkich trzech zestawów składników, `template`, `base` i `addition`. Przy gotowaniu, cięciu kamienia, kowalstwie i transmutacji podaj niepuste listy nazw przedmiotów z podstawowej wersji Minecrafta. Te listy nie przyjmują tagów.
+
+`RecipeResult` zawiera `item`, `count` i opcjonalne pole `components` z wartościami typu `IngredientPart`. Serwer nadal sprawdza wpisy w rejestrze, właściciela, limity stosów, wzory i rozmiar receptury. W `Transmute` pole `count` to liczba miejsc na materiał, od 1 do 8. Wynik musi mieć liczbę 1 i nie może mieć komponentów, a wejście, materiał i wynik nie mogą mieć wspólnego przedmiotu. `SmithingResult.Transform` także wymaga liczby 1. Lista nie może zawierać tego samego przedmiotu dwa razy.
+
 Receptura z paczki danych o tej samej nazwie ma pierwszeństwo. Domyślnie podczas przeładowania wtyczka musi zadeklarować te same receptury.
 
 Przy ustawieniu `plugin-reload-registry-policy=reconfigure` zadeklaruj pełną listę w `on_load`. Zachowaj nazwę, aby zmienić recepturę, nadaj nową nazwę, aby dodać recepturę, lub pomiń recepturę, aby ją usunąć. Po udanym przeładowaniu kolejność wtyczek pozostaje bez zmian, a serwer aktualizuje książki receptur i podgląd wyników w otwartych oknach wytwarzania. Jeśli serwer odrzuci przeładowanie, nadal obowiązują dotychczasowe receptury.

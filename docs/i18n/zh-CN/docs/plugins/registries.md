@@ -645,6 +645,35 @@ impl Part for Recipes {
 
 使用 `std.json` 中的 `Json` 时，`try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` 要求使用名为 Notes 的书。还可检查 `ItemName`、`Lore`、`ItemModel`、`CustomModelData`、`PotionContents` 和 `PotionDurationScale`。每项条件最多指定一次。列出的每个组件都按实际生效的值匹配，包括默认值。允许存在其他组件。`recipe_register` 会检查完整配方。
 
+`calcite.recipes` 提供四个可选的配方工具。每个工具的 `.json()` 方法都返回 `Json`。在加载时调用 `.register(ctx)`，通过 `recipe_register` 注册配方。
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.recipes.{Cooker, CookingCategory, CookingRecipe, RecipeResult}
+
+pub fn register_kiln(ctx: GlobalCtx) ! AbiError {
+    let kiln = CookingRecipe {
+        name: "blue_glass",
+        cooker: Cooker.Furnace,
+        input: ["lapis_lazuli"],
+        result: RecipeResult { item: "blue_stained_glass", count: 2 },
+        ticks: 100,
+        experience: 0.25f32,
+        category: CookingCategory.Blocks,
+        group: "colored_glass",
+    }
+    try kiln.register(ctx)
+}
+```
+
+`CookingRecipe` 使用 `Cooker` 指定设备（`Furnace`、`BlastFurnace`、`Smoker` 或 `Campfire`）。`ticks` 的范围是 1 到 32767，`experience` 的范围是 0 到 32767。营火配方的经验值必须为零。
+
+`CraftingRecipe` 可配合 `CraftingGrid.Shaped(rows, keys)`、`Shapeless(ingredients)` 或 `Transmute(input, material, count)` 使用。在有序和无序配方中，`GridIngredient` 可以匹配物品标签或检查组件。
+
+切石机使用 `StonecuttingRecipe`。`SmithingRecipe` 接受 `SmithingResult.Transform(RecipeResult)` 或 `SmithingResult.Trim(pattern)`。纹饰配方必须提供 `template`、`base` 和 `addition` 三组输入。烹饪、切石、锻造和转化配方的原料都要用非空的 Minecraft 原版物品名称列表，不能用标签。
+
+`RecipeResult` 包含 `item`、`count` 和可选的 `components`。组件用 `IngredientPart` 值指定。服务器仍会检查注册表条目、归属、堆叠上限、图案和配方大小。`Transmute` 的 `count` 是材料格的数量，范围是 1 到 8。它的产物数量必须为 1，且不能带组件；输入、材料和产物不能有相同的物品。`SmithingResult.Transform` 的产物数量也必须为 1。同一个列表中不能重复写同一个物品。
+
 数据包中的同名配方优先。默认情况下，插件重载时必须声明与之前相同的配方。
 
 设置 `plugin-reload-registry-policy=reconfigure` 后，请在 `on_load` 中声明完整的配方列表。要修改配方，请保留原名。要新增配方，请使用新名称。要删除配方，请省略该配方。重载成功后，插件顺序保持不变，服务器会更新配方书和已打开的合成界面中的结果预览。如果服务器拒绝重载，原有配方会继续生效。

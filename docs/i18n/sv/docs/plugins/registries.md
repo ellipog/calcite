@@ -645,6 +645,35 @@ Använd `GridIngredient` och `IngredientPart` från `calcite.ingredients` för e
 
 Med `Json` från `std.json` kräver `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` en bok med namnet Notes. Du kan också kontrollera `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` och `PotionDurationScale`. Ange varje villkor högst en gång. Det gällande värdet för varje angiven komponent måste stämma, även när det är ett standardvärde. Ytterligare komponenter är tillåtna. `recipe_register` kontrollerar hela receptet.
 
+`calcite.recipes` har fyra valfria hjälptyper. För varje typ ger `.json()` ett `Json`-värde. Anropa `.register(ctx)` vid inläsning för att registrera receptet med `recipe_register`.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.recipes.{Cooker, CookingCategory, CookingRecipe, RecipeResult}
+
+pub fn register_kiln(ctx: GlobalCtx) ! AbiError {
+    let kiln = CookingRecipe {
+        name: "blue_glass",
+        cooker: Cooker.Furnace,
+        input: ["lapis_lazuli"],
+        result: RecipeResult { item: "blue_stained_glass", count: 2 },
+        ticks: 100,
+        experience: 0.25f32,
+        category: CookingCategory.Blocks,
+        group: "colored_glass",
+    }
+    try kiln.register(ctx)
+}
+```
+
+`CookingRecipe` använder en `Cooker` (`Furnace`, `BlastFurnace`, `Smoker` eller `Campfire`). Sätt `ticks` till 1–32767 och `experience` till 0–32767. För lägereldar måste erfarenhetsvärdet vara noll.
+
+Använd `CraftingRecipe` med `CraftingGrid.Shaped(rows, keys)`, `Shapeless(ingredients)` eller `Transmute(input, material, count)`. I recept med och utan fast form kan `GridIngredient` kontrollera en föremålstagg eller komponenter.
+
+Använd `StonecuttingRecipe` för stenhuggaren. `SmithingRecipe` tar `SmithingResult.Transform(RecipeResult)` eller `SmithingResult.Trim(pattern)`. Rustningsdekorationer kräver alla tre ingrediensgrupperna, `template`, `base` och `addition`. Vid tillagning, stenhuggning, smide och omvandling ska varje lista innehålla minst ett vanligt föremålsnamn från Minecraft. Taggar kan inte användas här.
+
+`RecipeResult` innehåller `item`, `count` och det valfria fältet `components` med värden av typen `IngredientPart`. Servern kontrollerar fortfarande registerposter, ägarskap, stapelgränser, mönster och receptets storlek. I `Transmute` är `count` antalet materialrutor, 1 till 8. Resultatet måste ha antalet 1 och inga komponenter, och indata, material och resultat får inte ha något föremål gemensamt. `SmithingResult.Transform` kräver också antalet 1. En lista får inte nämna samma föremål två gånger.
+
 Ett recept med samma namn i ett datapaket har företräde. Som standard måste en plugin ange samma recept när den laddas om.
 
 Med `plugin-reload-registry-policy=reconfigure` anger du hela listan i `on_load`. Behåll namnet för att ändra ett recept, välj ett nytt namn för att lägga till ett recept eller utelämna receptet för att ta bort det. Vid en lyckad omladdning behålls pluginernas ordning och servern uppdaterar receptböckerna och förhandsvisningarna i öppna tillverkningsfönster. Om servern nekar omladdningen gäller de gamla recepten fortfarande.
