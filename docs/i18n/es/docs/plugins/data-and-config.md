@@ -186,7 +186,61 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `keys()` enumera los nombres de una sección y `paths()`, la ruta de cada clave en todos los niveles. `set_defaults` y `add_default` aportan valores de reserva. `is_set` los ignora y `has` los incluye. `section` devuelve una copia independiente. `set` y `remove` modifican la copia en memoria. `encode()` genera TOML validado sin comentarios ni valores de reserva. Durante la carga, `write_defaults` añade a `config.toml` los valores de la sección que falten en el archivo, incluidos los de reserva.
 
+Conserva un `SectionPath` entre recargas y pasa los ajustes actuales a `read` o `defaults`. Empieza por `SectionPath.root()` o analiza una ruta TOML. `child` añade una clave literal, así que `north.east` nombra un solo grupo en este ejemplo. Usa `parent` para subir un nivel o `relative_to` para obtener la ruta desde una sección superior. `install` pone en la ruta una tabla con una copia de los valores explícitos y reemplaza cualquier valor local que haya allí, aunque no sea una tabla. Conserva los valores predeterminados del destino y deja el archivo intacto.
+
+```calx
+import calcite.configuration.{Section, SectionPath}
+
+fn store_group(settings: mut Section, name: String, values: Section) -> String ! String {
+    let groups = try SectionPath.parse("groups")
+    let target = try groups.child(name)
+    try target.install(mut settings, values)
+    return target.path()
+}
+```
+
 `get_bools` lee un arreglo de booleanos y `get_numbers` uno de enteros o números de coma flotante. Basta un valor del tipo incorrecto para que falle la lectura. `fill_defaults` completa los valores predeterminados que faltan, incluso dentro de las tablas. Conserva intactos los arreglos existentes. Para combinar capas, llama a `set_defaults` con los valores que deben prevalecer y luego a `fill_defaults` con los siguientes. `get_defaults()` devuelve una copia independiente de los valores predeterminados, incluidos los que ocultan los ajustes actuales.
+
+Usa `get_rgb` para leer un color de 24 bits como entero. En una tabla con `x`, `y` y `z`, `get_block_pos` exige enteros de 32 bits con signo y `get_vector` acepta números finitos. `get_location` también exige un nombre de mundo en `world`. Los ángulos `yaw` y `pitch` se expresan en grados y valen cero por defecto. Los valores predeterminados pueden completar campos individuales. Si falta el ajuste, recibes `none`. Un ajuste incompleto o de tipo incorrecto produce un error.
+
+```toml
+tint = 0x34abde
+origin = { x = 2, y = 64, z = -8 }
+offset = { x = -0.5, y = 1, z = 0 }
+reward = '{id:"minecraft:emerald",count:3}'
+
+[gates.'north.east']
+world = "minecraft:overworld"
+x = -2
+y = 64.25
+z = 0.5
+yaw = 90
+```
+
+Guarda el ID completo de la dimensión en `world`. La búsqueda exige una coincidencia exacta. Para el mundo normal usa `minecraft:overworld`. El nombre abreviado `overworld` no se reconoce. Usa `NamedLocation.capture(ctx, at)` para obtenerlo y `resolve(ctx)` para buscar el mundo cargado cuando necesites la ubicación. La búsqueda nunca carga un mundo. En la misma instantánea, `set_rgb`, `set_block_pos`, `set_vector` y `set_location` reemplazan cada uno el ajuste completo en memoria.
+
+```calx
+import calcite.configuration.{NamedLocation, Section, quote}
+
+fn destination(settings: Section, name: String) -> NamedLocation? ! String {
+    return try settings.get_location("gates.{quote(name)}")
+}
+```
+
+Cuando estén disponibles los registros de objetos, `settings.get_item(ctx, "reward")` lee una pila completa de una cadena SNBT. Antes de cambiar la instantánea, `settings.set_item(ctx, "reward", item)` comprueba que la pila se conserve al escribirla y volver a leerla. Ambas llamadas usan las comprobaciones de objetos del servidor y limitan el texto SNBT a 2 MiB. Ninguna modifica el inventario.
+
+Si falta el objeto, la lectura devuelve `none`. Los errores de tipo `String` indican la ruta y el problema de análisis o validación. El límite de 64 niveles de anidamiento de contenedores abarca toda la pila, incluida la raíz y sus componentes.
+
+```calx
+import calcite.{RegionCtx}
+import calcite.configuration.{Section}
+
+fn set_reward_count(ctx: RegionCtx, settings: mut Section, path: String, count: i32) ! String {
+    var item = try settings.get_item(ctx, path) else return
+    item.set_amount(count)
+    try settings.set_item(ctx, path, item)
+}
+```
 
 ## Ajustes de ocultación de minerales del servidor {#server-ore-settings}
 

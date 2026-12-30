@@ -69,6 +69,50 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` admite valores de -32768 a 32767. A los 6000 ticks el objeto desaparece. `FROZEN_AGE` detiene el envejecimiento. `pickup_delay` admite de 0 a 32767 ticks. Algunos mobs también comprueban esta espera. `NEVER_PICKUP` impide que la espera termine. Cualquiera de los dos valores especiales impide combinar las pilas. Pon el campo correspondiente a 0 para reiniciar la vida del objeto o terminar la espera. Una instancia en vivo puede cambiar los tiempos al instante con `live_set_age` y `live_set_pickup_delay`.
 
+## Nubes de efecto de área {#area-effect-clouds}
+
+Usa `CloudState.read` con una `minecraft:area_effect_cloud` existente en una región o con `whole_world`. La llamada lee todo el NBT de la entidad. Aquí solo se puede consultar el UUID del propietario. Las duraciones guardadas aún no tienen aplicado el factor de escala. `custom_color` solo indica un color fijado explícitamente.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.items.{ItemEffect}
+import calcite.potions.{CloudEdit, CloudState}
+
+pub fn slow_cloud(ctx: RegionCtx, cloud: Entity) ! AbiError {
+    let state = try CloudState.read(ctx, cloud)
+    var mix = state.contents.copy()
+    let dose = ItemEffect { id: "slowness", ticks: 80 }
+    if not (try mix.put_custom(dose)) { return }
+    let edit = CloudEdit { radius: some(2.0f32), custom_effects: some(mix.custom_effects.copy()) }
+    try edit.apply(ctx, cloud)
+}
+```
+
+`duration` cuenta los ticks posteriores a la espera. `-1` desactiva la caducidad por tiempo. Al cambiarla se conserva la edad. El radio debe ser finito y estar entre 0 y 32. La espera y el intervalo entre aplicaciones no pueden ser negativos. Usa solo pociones y efectos integrados. Una nube que se encoge y tiene un radio inferior a `0.5` desaparece en su siguiente tick activo.
+
+`put_custom` omite los tipos existentes de forma predeterminada. `replace: true` sustituye la primera coincidencia. `remove_custom` elimina todas las coincidencias. `CloudEdit.apply` encola una sola combinación con `world_write`. Los campos omitidos se conservan. `custom_effects` sustituye la lista completa, así que reúne los cambios antes de aplicarlos. Una lista vacía la borra. Comprueba el resultado en una llamada posterior.
+
+En `CloudEdit`, `none` conserva el valor actual de `base` o `custom_color`. No se puede borrar ninguno de los dos de esta forma. Si dos plugins modifican la misma lista inicial de efectos, ambas llamadas pueden tener éxito y la segunda lista sustituye a la primera.
+
+## Rumores de los aldeanos {#villager-gossip}
+
+Lee los datos de un aldeano o un aldeano zombi en una región o con `whole_world`. Una instancia en vivo puede usar `VillagerGossip.live(ctx, entity)`. Ambas llamadas leen una vez el compuesto NBT completo de la entidad. Guarda el resultado para consultar varios UUID.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Uuid}
+import calcite.gossip.{VillagerGossip}
+
+pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiError {
+    let saved = (try VillagerGossip.read(ctx, villager)) else return 0
+    let points = saved.by_target.get(subject) else return 0
+    return points.weighted()
+}
+```
+
+`VillagerGossip.from_nbt(tag)` acepta un compuesto guardado que ya hayas leído. Si falta el campo `Gossips`, devuelve `none`. Una lista vacía da un mapa `by_target` vacío. Los registros mal formados dan `bad_layout`. Se omiten los tipos de rumor que tu SDK no conoce. Si se supera 1 MiB, las funciones de lectura devuelven `budget_exceeded`.
+
+Cada `Reputation` guarda los puntos originales. `weighted()` multiplica `major_negative` por −5, `minor_negative` por −1, `minor_positive` por 1, `major_positive` por 5 y `trading` por 1. Devuelve la puntuación como `i64`. Los precios también dependen de la oferta y de otros efectos.
+
 ## Llamadas {#calls}
 
 Todas las llamadas que reciben una entidad también pueden fallar con `stale_handle` para una que ya no existe y con `bad_handle` para un handle que no es de una entidad. Las llamadas que cambian algo requieren `world_write`, y una entidad que genera una llamada se puede cambiar más adelante en esa misma llamada.
@@ -86,6 +130,7 @@ Todas las llamadas que reciben una entidad también pueden fallar con `stale_han
 | `entity_swing(entity, hand, kind, duration, to_self)` | Programa el movimiento sin reiniciar la fuerza del ataque. Mano principal 0 y secundaria 1. Tipo 0 sin animación, 1 para un golpe y 2 para una estocada. Duración en ticks. Con `to_self` lo ve también el jugador. La llamada tiene éxito sin movimiento durante la primera mitad de uno anterior, o si el objeto en la mano del jugador no permite moverla. Un movimiento no se puede terminar antes, así que uno largo oculta los demás de la entidad durante la mitad de su duración. | `bad_argument` si la entidad no es un ser vivo, la mano o el tipo se desconocen o la duración es negativa. `out_of_region`. |
 | `projectile_hit_entity(projectile, target, use_point, at)` | Pide que un proyectil golpee a otra entidad. Antes de `projectile_hit`, el servidor vuelve a comprobar ambas entidades, sus chunks, la región y la protección. Al cancelar, el proyectil pasa de largo. No ocurre nada si el proyectil no podría golpear al objetivo en vuelo: un objeto o un marcador, un jugador al que su dueño no puede dañar, una flecha clavada en un bloque o un tridente que ya hizo su daño. El punto indicado fija el lugar del evento de juego de aterrizaje sin mover el proyectil ni hacer avanzar su vuelo. | `bad_argument` si no es un proyectil, si se golpea a sí mismo o si el punto no es válido. `out_of_region` para mundos distintos o un punto fuera de la región. |
 | `entity_damage(entity, amount, source, attacker)` | Daña según las reglas del servidor, como hace `/damage`. `source` es un tipo de daño y `attacker`, un mob de esta región, o el handle nulo si no hay ninguno. No se atribuye a ningún jugador, aunque un mob que un jugador hirió en los últimos 100 ticks sigue contando como muerte suya. | `bad_argument` para una cantidad negativa o que no es finita, un `source` que no es un tipo de daño, o un atacante que es un jugador o un animal domado con dueño. `out_of_region`. |
+| `entity_damage_with(entity, amount, source, context)` | Encola un golpe con `DamageSource`. Usa en `damage_type` el identificador del tipo de daño. Indica la entidad directa en `direct`, el atacante en `attacker` y la posición con el indicador 512. Los demás indicadores y `reserved` deben valer cero. Envía un compuesto NBT de red de hasta 4096 bytes. El golpe se aplica aunque `direct` o `attacker` ya no exista, como una bola de nieve tras su propio impacto. API 1.128. | `bad_argument` si el origen, la cantidad o la longitud no son válidos. `bad_layout` para NBT no válido. `out_of_region`. No se admite en el turno del propio mob. |
 | `entity_hurt_animation(entity, yaw, viewer, to_self)` | Encola un impacto visible sin causar daño ni empujar a la entidad. Elige un destinatario por llamada o usa `none` para todos los jugadores que siguen a la entidad. Un jugador no se sigue a sí mismo, así que activa `to_self` para mostrárselo también al afectado. `yaw` indica de dónde viene el golpe, en grados en sentido horario desde el frente. Inclina la cámara del afectado, y los demás ven la misma animación con cualquier ángulo. | `bad_argument` si la entidad no es un ser vivo o el ángulo no es finito. `stale_handle` para un destinatario que se fue o está muerto. `out_of_region` si la entidad o el destinatario están fuera de la región. |
 | `entity_heal(entity, amount)` | Cura hasta la salud máxima. | `bad_argument` para una cantidad negativa o que no es finita. `out_of_region`. |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | Añade un efecto. `duration` son ticks, o -1 para que no termine. `flags`: 1 ambiente, 2 mostrar partículas, 4 mostrar el icono. | `bad_argument` para una duración de 0 o menor que -1, un amplificador fuera de 0 a 255 u otro flag. `out_of_region`. |
@@ -146,9 +191,9 @@ pub fn pig(ctx: RegionCtx, world: World, at: Vec3) -> Entity ! AbiError {
 }
 ```
 
-Indica la posición al generar la entidad. Las plantillas rechazan `Pos` en la raíz y reservan `UUID`, `UUIDMost`, `UUIDLeast`, `Passengers`, `Riding` y `RootVehicle` a cualquier profundidad, incluso en datos personalizados.
+Indica la posición al generar la entidad. Las plantillas rechazan `Pos`, `leash` y `RaidId` en la raíz y reservan `UUID`, `UUIDMost`, `UUIDLeast`, `Passengers`, `Riding` y `RootVehicle` a cualquier profundidad, incluso en datos personalizados. Otras referencias, como el dueño, el equipo o los recuerdos del cerebro, se copian tal cual.
 
-`spawn` vuelve a resolver el nombre y llama a `entity_spawn` en una llamada de región o de servidor con `world_write`. Si solo das el ID, se usan los valores predeterminados. El análisis no comprueba si se puede invocar ese tipo. Cada solicitud aceptada reserva un identificador nuevo. El mundo aún puede rechazar la generación después de la llamada.
+`spawn` vuelve a resolver el nombre y llama a `entity_spawn` en una región, o en el servidor con `whole_world`. Necesita `world_write`. Si solo das el ID, se usan los valores predeterminados. El análisis no comprueba si se puede invocar ese tipo. Cada solicitud aceptada reserva un identificador nuevo. El mundo aún puede rechazar la generación después de la llamada.
 
 ## Entidades de visualización e interacción {#displays-and-interactions}
 
@@ -211,6 +256,29 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 El mob cumple una orden una vez, la próxima vez que piensa. Sus propias metas o su Brain siguen ejecutándose y pueden cambiar después su ruta o su objetivo, así que repite la orden para que la mantenga. Cuenta la última orden de cada tipo. Si un [proveedor `"mob_ai"`](providers.md#mob-ai) reemplaza o envuelve el tipo, lo que ordena su `act` va antes que una orden del mismo tipo dada aquí.
 
 Una orden se descarta si el mob no piensa en su siguiente turno, como con `NoAI`, o si su chunk no procesa entidades. Espera mientras `/tick freeze` está activo. Lo que no es un mob devuelve `unsupported`, igual que un dragón del End y un maniquí. Un mob de otra región devuelve `out_of_region`. Los objetivos que toma un mob y lo que puede golpear `mob_attack` son los mismos que en la [IA de mobs](providers.md#mob-ai).
+
+## Equipo de criaturas {#mob-equipment}
+
+`MobEquipment.read(ctx, mob)` obtiene una instantánea del equipo guardado de una criatura y las probabilidades base de que lo suelte. Usa `RegionCtx` o `ServerCtx` con `whole_world`. Los datos de la entidad no pueden superar 1 MiB. Esta tirada no se aplica a jugadores, soportes para armaduras ni maniquíes. `occupied()` enumera las ranuras ocupadas en el orden del juego, primero las manos, luego la armadura de los pies a la cabeza, la protección corporal y la montura. `item(ctx, slot)` devuelve una copia independiente del objeto o `none`.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{MobEquipment, Slot}
+
+pub fn keep_sword(ctx: RegionCtx, mob: Entity) ! AbiError {
+    var gear = try MobEquipment.read(ctx, mob)
+    let hand = try gear.item(ctx, Slot.MainHand) else return
+    if hand.item_id() != "minecraft:iron_sword" { return }
+    try gear.set_drop_chance(Slot.MainHand, 2.0f32)
+    try gear.apply(ctx)
+}
+```
+
+Una probabilidad base de `0` omite la tirada normal de equipo. Hasta `1` inclusive, la muerte debe atribuirse a un jugador y el objeto puede sufrir daños. Por encima de `1` no hace falta que mate un jugador y se conserva el daño original. Los encantamientos, la maldición de desaparición y las reglas de botín de la criatura también influyen en el resultado. Esta probabilidad también decide si una criatura suelta su objeto anterior al recoger uno mejor. Con `0` el objeto anterior se destruye.
+
+Usa valores finitos y no negativos. `set_drop_chance(slot)` restablece el valor predeterminado de `0.085`. Prevalece la última edición de cada ranura. `apply(ctx)` pone en cola una sola operación de combinación con `world_write` que incluye solo las probabilidades editadas. Vuelve a leerlas en una llamada posterior para ver el resultado. Una instancia en vivo usa `MobEquipment.live(ctx, mob)` y `apply_live(ctx)` para aplicar el cambio de inmediato.
+
+Ambas llamadas vuelven a leer los datos de la criatura. Si ha cambiado el objeto, la cantidad o los componentes de alguna ranura editada, se rechaza toda la edición con `STATUS_CONFLICT`. En una región el equipo aún puede cambiar entre esta comprobación y la ejecución de la operación en cola.
 
 ## Soportes para armaduras {#armor-stands}
 

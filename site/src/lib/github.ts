@@ -9,6 +9,8 @@ export interface Pull {
 	login: string;
 	id: number;
 	models: string[];
+	/** Empty in a list counted before titles were in it. */
+	title: string;
 }
 
 /** A finished CI run on a pull request. */
@@ -50,7 +52,15 @@ export interface GithubNumbers {
 	hours: number[];
 	/** Each day's pull requests by the model they name, split evenly when they name several. */
 	models: ModelDay[];
+	/** How many pull requests of the last four weeks name each model. One that names several counts for each. */
+	named: Record<string, number>;
 	people: Person[];
+}
+
+/** The newest pull requests made with a model, and how many there are in the last four weeks. */
+export interface ModelPulls {
+	total: number;
+	pulls: Pick<Pull, 'number' | 'title' | 'login' | 'merged'>[];
 }
 
 const DAY = 86400;
@@ -63,10 +73,20 @@ const BUSY_DAY = 20;
 
 const count = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 const isDay = (v: unknown): v is string => typeof v === 'string' && /^\d{4}-\d\d-\d\d$/.test(v) && !Number.isNaN(Date.parse(`${v}T00:00:00Z`));
-const isModel = (v: unknown): v is string => typeof v === 'string' && /^[a-z0-9-]+$/.test(v);
+export const isModel = (v: unknown): v is string => typeof v === 'string' && /^[a-z0-9-]+$/.test(v);
 const isLogin = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9-]+$/.test(v);
 const share = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v > 0;
 const every = (v: unknown, ok: (e: Record<string, unknown>) => boolean) => Array.isArray(v) && v.every((e) => typeof e === 'object' && e !== null && ok(e));
+
+/** One id for a model that pull requests name in several ways: with how hard it was set to think, or with the 4 that Google dropped from Gemini's names. */
+export const sameModel = (id: string) => id.replace(/(?<=.)-(minimal|low|medium|high|xhigh)$/, '').replace(/^gemini-4-(?=[a-z])/, 'gemini-');
+const sameModels = (ids: string[]) => [...new Set(ids.map(sameModel))];
+
+function sameDay({ day, models }: ModelDay): ModelDay {
+	const sums: Record<string, number> = {};
+	for (const [m, n] of Object.entries(models)) sums[sameModel(m)] = (sums[sameModel(m)] ?? 0) + n;
+	return { day, models: sums };
+}
 
 /** The file's pull requests and runs, or null when any part is missing or isn't what it should be. */
 export function readCounted(file: unknown): Counted | null {
@@ -80,15 +100,16 @@ export function readCounted(file: unknown): Counted | null {
 		every(before.models, (d) => isDay(d.day) && typeof d.models === 'object' && d.models !== null && Object.entries(d.models).every(([m, n]) => isModel(m) && share(n))) &&
 		Array.isArray(f.pulls) &&
 		f.pulls.length > 0 &&
-		f.pulls.every((p) => Array.isArray(p) && [0, 1, 2, 4].every((i) => count(p[i])) && (p[3] === '' || isLogin(p[3])) && Array.isArray(p[5]) && p[5].every(isModel)) &&
+		f.pulls.every((p) => Array.isArray(p) && [0, 1, 2, 4].every((i) => count(p[i])) && (p[3] === '' || isLogin(p[3])) && Array.isArray(p[5]) && p[5].every(isModel) && (p[6] === undefined || typeof p[6] === 'string')) &&
 		Array.isArray(f.runs) &&
 		f.runs.every((r) => Array.isArray(r) && r.length === 4 && r.every(count));
 	if (!ok) return null;
+	const sums = before as unknown as Counted['before'];
 	return {
 		counted: f.counted as number,
 		first: f.first as string,
-		before: before as unknown as Counted['before'],
-		pulls: (f.pulls as [number, number, number, string, number, string[]][]).map(([number, opened, merged, login, id, models]) => ({ number, opened, merged, login, id, models })),
+		before: { ...sums, models: sums.models.map(sameDay) },
+		pulls: (f.pulls as [number, number, number, string, number, string[], string?][]).map(([number, opened, merged, login, id, models, title = '']) => ({ number, opened, merged, login, id, models: sameModels(models), title })),
 		runs: (f.runs as number[][]).map(([id, started, passed, minutes]) => ({ id, started, passed: passed === 1, minutes })),
 	};
 }
@@ -123,7 +144,8 @@ export function readPull(v: unknown): Pull | null {
 		merged,
 		login: person ? (user.login as string) : '',
 		id: person ? (user.id as number) : 0,
-		models: modelsIn(typeof p.body === 'string' ? p.body : ''),
+		models: sameModels(modelsIn(typeof p.body === 'string' ? p.body : '')),
+		title: typeof p.title === 'string' ? p.title : '',
 	};
 }
 
@@ -147,25 +169,35 @@ const push = (to: Map<number, number[]>, day: number, n: number) => {
 	else to.set(day, [n]);
 };
 
+const recent = (p: Pull, now: number) => p.merged >= now - SHOWN_DAYS * DAY;
+
+/** The last four weeks' pull requests that name `model`, newest first, at most `limit` of them. */
+export function pullsWith(pulls: Pull[], model: string, limit: number, now: number): ModelPulls {
+	const all = pulls.filter((p) => recent(p, now) && p.models.includes(model)).sort((a, b) => b.merged - a.merged || b.number - a.number);
+	return { total: all.length, pulls: all.slice(0, limit).map(({ number, title, login, merged }) => ({ number, title, login, merged })) };
+}
+
 /** The page's numbers as they are at `now`, in seconds. */
 export function countNumbers(c: Counted, now: number): GithubNumbers {
 	const today = Math.floor(now / DAY), week = now - 7 * DAY;
 	const waits = new Map<number, number[]>(), tests = new Map<number, number[]>(), parts = new Map<number, Record<string, number>>();
 	const people = new Map(c.before.people.map((p) => [p.login, { ...p }]));
 	const hours = Array.from({ length: 168 }, () => 0);
+	const named: Record<string, number> = {};
 	const weekWaits: number[] = [], weekTests: number[] = [];
 	for (const p of c.pulls) {
 		const day = Math.floor(p.merged / DAY), wait = Math.floor((p.merged - p.opened) / 60);
 		push(waits, day, wait);
 		if (p.merged >= week) weekWaits.push(wait);
 		// 1 January 1970 was a Thursday, and the week starts on Monday
-		if (p.merged >= now - SHOWN_DAYS * DAY) hours[((day + 3) % 7) * 24 + (Math.floor(p.merged / 3600) % 24)]++;
+		if (recent(p, now)) hours[((day + 3) % 7) * 24 + (Math.floor(p.merged / 3600) % 24)]++;
 		if (p.login) {
 			const who = people.get(p.login);
 			if (who) who.merged++;
 			else people.set(p.login, { login: p.login, id: p.id, merged: 1 });
 		}
 		if (p.models.length === 0) continue;
+		if (recent(p, now)) for (const m of p.models) named[m] = (named[m] ?? 0) + 1;
 		const had = parts.get(day) ?? {};
 		for (const m of p.models) had[m] = (had[m] ?? 0) + 1 / p.models.length;
 		parts.set(day, had);
@@ -173,12 +205,12 @@ export function countNumbers(c: Counted, now: number): GithubNumbers {
 
 	let passed = 0, failed = 0;
 	for (const r of c.runs) {
-		const recent = r.started >= week;
-		if (recent && r.passed) passed++;
-		if (recent && !r.passed) failed++;
+		const lately = r.started >= week;
+		if (lately && r.passed) passed++;
+		if (lately && !r.passed) failed++;
 		if (!r.passed || r.minutes < SHORTEST_RUN) continue;
 		push(tests, Math.floor(r.started / DAY), r.minutes);
-		if (recent) weekTests.push(r.minutes);
+		if (lately) weekTests.push(r.minutes);
 	}
 
 	const days: GithubNumbers['days'] = [], speed: GithubNumbers['speed'] = [];
@@ -198,12 +230,13 @@ export function countNumbers(c: Counted, now: number): GithubNumbers {
 		speed,
 		hours,
 		models: [...c.before.models, ...[...parts].sort(([a], [b]) => a - b).map(([d, models]) => ({ day: dayOf(d), models }))],
+		named,
 		people: [...people.values()].sort((a, b) => b.merged - a.merged || (a.login < b.login ? -1 : 1)),
 	};
 }
 
 /** How words in a model's id are written, where that isn't just a capital first letter. */
-const WRITTEN: Record<string, string> = { gpt: 'GPT', deepseek: 'DeepSeek' };
+const WRITTEN: Record<string, string> = { gpt: 'GPT', glm: 'GLM', deepseek: 'DeepSeek', minimax: 'MiniMax' };
 
 /** A model's name from its id, so a new model needs no change here: `claude-opus-5-6` is Claude Opus 5.6. */
 export const modelName = (id: string) =>
@@ -215,14 +248,16 @@ export const modelName = (id: string) =>
 
 /**
  * The bands of the models' chart: the most used models from the bottom up, at most `most` of them,
- * and then the rest together as null. Each day's shares add up to 1.
+ * and then the rest together as null. `also` gets a band of its own even when it's one of the rest.
+ * Each day's shares add up to 1.
  */
-export function modelBands(days: GithubNumbers['models'], most: number): { bands: (string | null)[]; shares: number[][] } {
+export function modelBands(days: GithubNumbers['models'], most: number, also: string | null = null): { bands: (string | null)[]; shares: number[][] } {
 	const totals = new Map<string, number>();
 	for (const d of days) for (const [m, n] of Object.entries(d.models)) totals.set(m, (totals.get(m) ?? 0) + n);
 	const ranked = [...totals].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).map(([m]) => m);
 	// one model alone isn't put under "Other", which would take as much room as its name
-	const own = ranked.length > most + 1 ? ranked.slice(0, most) : ranked;
+	const own = ranked.length > most + 1 ? ranked.slice(0, most) : [...ranked];
+	if (also !== null && ranked.includes(also) && !own.includes(also)) own.push(also);
 	const rest = own.length < ranked.length;
 	return {
 		bands: rest ? [...own, null] : own,

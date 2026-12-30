@@ -66,8 +66,23 @@ Funkcja `random_u64` odczytuje wartości ze strumienia, dla którego host wyznac
 | `server_broadcast` | Wysyła wiadomość systemową do konsoli i wszystkich graczy na serwerze albo tylko do graczy z określonym uprawnieniem. Funkcja dostępna wyłącznie w zakresie regionalnym i globalnym. | `bad_argument`, jeśli bajty nie reprezentują komponentu tekstowego, wiadomość przekracza 1 MiB lub podano nieprawidłowy węzeł uprawnień. `budget_exceeded`, gdy wywołanie wyczerpie bajty efektów. |
 | `server_protocol` | Wersja protokołu używanego przez serwer. | |
 | `server_game_version` | Wersja Minecrafta, np. `26.4.1`. | |
+| `server_plugins` | Włączone wtyczki w kolejności ładowania, po jednej parze `id version` w wierszu, bez metadanych kompilacji. Poza generowaniem świata. Wymaga `messaging`. | `budget_exceeded` powyżej 1 MiB. |
 | `random_u64` | 64 bity z własnego strumienia liczb losowych wtyczki w danym regionie, w instancji globalnej lub na danym etapie generowania chunka. Funkcja niedostępna w zakresie sieciowym. | |
 | `random_bytes` | `len` bajtów z tego samego strumienia. Funkcja niedostępna w zakresie sieciowym. | `bad_argument` przy żądaniu więcej niż 65 536 bajtów. |
+
+`PluginList` z `calcite.plugins` odczytuje stan w chwili wywołania. `entries` zachowuje kolejność, `enabled` sprawdza dokładny identyfikator, a `version` zwraca `none`, gdy wtyczki nie ma. W `on_load` własny identyfikator z `plugin_id` nie ma jeszcze wersji lub przy przeładowaniu wskazuje poprzednią. Jeśli wymiana się nie uda, poprzednia wersja pozostaje aktywna. Odczytaj listę ponownie po `plugin_enabled` lub `plugin_disabled`.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.plugins.{PluginList}
+
+pub fn enabled_version(ctx: GlobalCtx, id: String) -> String? ! AbiError {
+    let active = try PluginList.decode(try ctx.server_plugins())
+    return active.version(id)
+}
+```
+
+`[soft-dependencies]` ustala kolejność ładowania obecnych i zgodnych wtyczek. Wtyczka na liście nie musi udostępniać usługi. Sprawdź wersje za pomocą `plugin_services`. Gdy chcesz użyć usługi, pobierz jej uchwyt przez `service_lookup`.
 
 ## Identyfikatory i tekst {#ids-and-text}
 

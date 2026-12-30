@@ -47,6 +47,7 @@ import datafix.fixes.{Upgrade as Fixed}
 import gpu.service.{Card, CardUse, Ticket, start_card}
 import nbt.tag.{Accounter, CompoundScan, Tag, read_payload}
 import pack.data.{Data}
+import pack.vanilla.{data_kept}
 import protocol.ids.{DATA_VERSION}
 import protocol.play.{LightData, LightLayer}
 import server.contain.{Budget, ContainTest, Site, contained_report}
@@ -80,7 +81,7 @@ import world.light.{LightStates, SkySources}
 import world.pos.{BlockPos, ChunkPos}
 import world.spawn.{spawn_in}
 import world.variants.{MobFacts}
-import registry.registries.{Registries}
+import registry.registries.{Registries, builtin_registries}
 import worldgen.biome_manager.{upscale_single_chunk}
 import worldgen.carried.{Carried}
 import worldgen.blending.{OldChunk, chunk_biomes, old_chunk_of}
@@ -98,7 +99,7 @@ import worldgen.references.{ChunkBitset, chunk_key}
 import worldgen.region.{Placing, PoiChange, RegionChunk}
 import worldgen.saved_starts.{SavedStarts}
 import worldgen.scheduler.{Evicted, IdleReferences, Retro, Saved, Scheduler, WholeChunk}
-import worldgen.structures.{Rings, Structures}
+import worldgen.structures.{RingVisit, Rings, Structures}
 import worldgen.template.{Template, TemplateAsk}
 
 /// The thread vanilla's region files log on, `Util.ioPool`'s first.
@@ -8456,6 +8457,11 @@ struct GenState {
     // decorated need, so settling again would only start it again to make the same (CAL-1751).
     idle_renewed: bool = false
     idle_refs: IdleReferences? = none
+    // A dimension has one seed and one setup until its packs or registries
+    // change. Save at most the 128 vanilla positions across full idle shutdown.
+    keep_rings: bool = true
+    check_ring_file: String? = none
+    ring_visits: Map<(usize, usize), RingVisit> = Map<(usize, usize), RingVisit>()
     saved_carried: Map<i64, Carried> = Map<i64, Carried>()
     // `--stage-times`: the file, the nanoseconds the workers have spent on each kind of job, by
     // `write_stages`'s order, when they were last written, and whether they've changed since (D287).
@@ -8677,6 +8683,56 @@ fn card_entry(line: own CardLine) -> Entry {
 }
 
 @test
+fn ring_visits_refresh_at_capacity_and_stop_on_reload() {
+    let io_rx = Receiver<Ask>()
+    var s = GenState { sched: none, to_tasks: none, to_io: io_rx.sender(), workers: 1, began: unsafe { Instant.now() } }
+    var visit = RingVisit { origin: (0, 0), fork: 1, before: 2, after: 3, x: 4, z: 5 }
+    for i in 0..129usize {
+        s.remember_ring(0, i, visit)
+    }
+    assert(s.ring_visits.len() == 128 and not s.ring_visits.contains((0usize, 128usize)))
+    visit.before = 7
+    s.remember_ring(0, 0, visit)
+    assert(s.ring_visits[(0usize, 0usize)].before == 7)
+    s.forget_rings()
+    s.remember_ring(0, 1, visit)
+    assert(s.ring_visits.is_empty())
+}
+
+@test
+fn ring_visits_drop_on_a_reload_or_new_tags() {
+    let net = Net.new()!
+    let visit = RingVisit { origin: (0, 0), fork: 1, before: 2, after: 3, x: 4, z: 5 }
+    for tags in [false, true] {
+        let io = Receiver<Ask>()
+        let done = Receiver<Done>()
+        var out = GenOut { done: done.sender(), waker: net.waker()! }
+        var s = GenState { sched: none, to_tasks: none, to_io: io.sender(), workers: 1, began: unsafe { Instant.now() } }
+        s.remember_ring(0, 0, visit)
+        assert(s.ring_visits.len() == 1)
+        if tags {
+            out.take_in(mut s, GenIn.Retag(Shared(Registries { builtin: builtin_registries(), synced: [] }), none))
+        } else {
+            out.take_in(mut s, GenIn.Reload(Shared(Data.of_stretch("no such file", []))))
+        }
+        assert(s.ring_visits.is_empty(), "answers were kept, new tags: {tags}")
+        // A search already in flight can finish after the change.
+        s.remember_ring(0, 0, visit)
+        assert(s.ring_visits.is_empty(), "a late answer was kept, new tags: {tags}")
+    }
+}
+
+@test
+fn ring_visits_go_when_the_vanilla_file_is_not_there() {
+    let io = Receiver<Ask>()
+    var s = GenState { sched: none, to_tasks: none, to_io: io.sender(), workers: 1, began: unsafe { Instant.now() } }
+    s.remember_ring(0, 0, RingVisit { origin: (0, 0), fork: 1, before: 2, after: 3, x: 4, z: 5 })
+    assert(s.ring_visits.len() == 1)
+    s.check_ring_file = Data.of_stretch("no such file", []).archive_path()
+    assert(not s.can_use_rings() and s.ring_visits.is_empty())
+}
+
+@test
 fn replays_skip_the_cards_lines() {
     let lines = [
         CardLine.Using(String("a card")),
@@ -8691,12 +8747,18 @@ fn replays_skip_the_cards_lines() {
     }
 }
 
-// `job` as it goes to a worker: a terrain job with what the graphics card was asked for its
-// chunk. The card's asked as a chunk's biomes go to be made. In a pregeneration its terrain
+// A ring search takes its previous visit. A terrain job takes the work the graphics card
+// was asked for as its chunk's biomes went to be made. In a pregeneration its terrain
 // follows, but in play biomes are made for chunks nobody may get to, and those mustn't take the
 // room of the ones that are made. So the chunks just past the terrain that's made are asked for
 // with it, and are there when a player moves on.
 fn with_card(s: mut GenState, sched: Scheduler, job: own Job) -> Job {
+    if let Job.Ring(lookup) = job {
+        if s.ring_visits.is_empty() or not s.can_use_rings() { return Job.Ring(lookup) }
+        var search = lookup
+        search.previous = s.ring_visits.get((search.set, search.index))
+        return Job.Ring(search)
+    }
     let pregen = s.pregen == some(true)
     if not card_wanted(s) {
         if let link = s.card {
@@ -9141,7 +9203,7 @@ const STAGES_EVERY: u64 = 1000000000
 // The stage of what a job made, by its place in `write_stages`'s order.
 fn stage_of(made: Made) -> usize {
     return match made {
-        Made.Ring(_, _, _, _, _) => 0,
+        Made.Ring(_, _, _, _, _, _) => 0,
         Made.Starts(_, _, _, _, _) | Made.NoStarts(_, _) => 1,
         Made.Biomes(_, _, _, _) | Made.NoBiomes(_, _) => 2,
         Made.Terrain(_, _, _, _) | Made.Unavailable(_, _) => 3,
@@ -9180,6 +9242,40 @@ fn write_stages(s: mut GenState) {
 }
 
 impl GenState {
+    fn check_ring_source(mut self, zip: Data, setup: GenSetup) {
+        if not self.keep_rings { return }
+        if not zip.is_one_archive() or setup.terrain_hook != none {
+            self.forget_rings()
+            return
+        }
+        self.check_ring_file = zip.archive_path()
+    }
+
+    // A generator can read from a file even with all the packs unchanged.
+    // Check it once, before using a position. With nothing saved the first
+    // search can already be out, so check when its result comes in.
+    fn can_use_rings(mut self) -> bool {
+        if let path = self.check_ring_file.take() {
+            if not data_kept(path) { self.forget_rings() }
+        }
+        return self.keep_rings
+    }
+
+    fn remember_ring(mut self, set: usize, index: usize, visit: RingVisit) {
+        // A different worker can start at another leaf. Replace a stale
+        // answer even when all 128 positions have been visited.
+        let key = (set, index)
+        if self.can_use_rings() and (self.ring_visits.len() < 128 or self.ring_visits.contains(key)) {
+            self.ring_visits.insert(key, visit)
+        }
+    }
+
+    fn forget_rings(mut self) {
+        self.check_ring_file = none
+        self.keep_rings = false
+        self.ring_visits.clear()
+    }
+
     // The IO reply follows every earlier reader result. If handling those results sent more
     // dependency requests, another probe follows those requests in the same IO queue.
     fn probe_registry(mut self) -> GenRegistryFence? {
@@ -9337,6 +9433,7 @@ impl Task for GenThread {
                     s.to_io.send(Ask.FenceWorkers(fence.id, fence.readers, fence.savers, WorkerFence { ready: fence.worker.ready.share(), resume: fence.worker.resume.share() }))
                     if let (refreshed, installed) = fence.worker.fenced() {
                         if let prepared = next_setup {
+                            s.forget_rings()
                             s.saved_setup = some(prepared.copy())
                             release_saved_starts(mut s)
                             saved_setup = prepared
@@ -10227,6 +10324,7 @@ impl GenOut {
             // template held (CAL-826). The service is told how many reloads that makes, as every
             // level's generator tells the server's one of each (CAL-1000).
             GenIn.Reload(data) => {
+                s.forget_rings()
                 let reloads = s.changes.value.reloads + 1
                 if let held = s.to_templates.take() {
                     var templates = held
@@ -10241,6 +10339,7 @@ impl GenOut {
             // after the reload is handed out, as vanilla's chunks read the tags bound once
             // `/reload` is done.
             GenIn.Retag(registries, mob_facts) => {
+                s.forget_rings()
                 if s.changes.value.base == none and s.made == none {
                     ensure_made(mut s)
                 }
@@ -10353,6 +10452,9 @@ impl GenOut {
         var items = batch
         items.reverse()
         while let (made, _) = items.pop() {
+            if let Made.Ring(set, index, _, _, _, some(visit)) = made {
+                s.remember_ring(set, index, visit)
+            }
             sched.take(made)
         }
         // What a decoration changed of a chunk the server holds decorated is to be handed over, and
@@ -11880,6 +11982,7 @@ fn init_gen_state(s: mut GenState, setup: own Shared<GenSetup>, shared_templates
     let center_trace = setup.value.center_trace.copy()
     match setup_shared_data(setup.value, mut s.lines) {
         ok(zip) => {
+            s.check_ring_source(zip.value, setup.value)
             match Worker.new_sharing(zip, setup) {
                 ok(first) => {
                     var made = first
@@ -11894,6 +11997,7 @@ fn init_gen_state(s: mut GenState, setup: own Shared<GenSetup>, shared_templates
                         none => made.serve_templates(),
                     })
                     var sched = Scheduler.new(made.structures(), made.ring_searches())
+                    sched.complete_chunks = made.complete_generator()
                     sched.set_level(made.level())
                     sched.set_blend_tables(made.blend_tables())
                     sched.set_retained(made.retained_biomes())
@@ -11971,6 +12075,7 @@ fn ensure_made(s: mut GenState) {
     let setup = s.saved_setup.copy() else return
     match setup_shared_data(setup.value, mut s.lines) {
         ok(zip) => {
+            s.check_ring_source(zip.value, setup.value)
             match Worker.new_sharing(zip, setup) {
                 ok(first) => {
                     var made = first

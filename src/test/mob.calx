@@ -30,6 +30,7 @@ module test.mob
 
 import nbt.snbt.{parse}
 import nbt.tag.{Accounter, Tag, read_unnamed}
+import plugin.abi_v1.{LIVE_FIELD_AIR_DRAG, LIVE_FIELD_DEFAULT_GRAVITY, LIVE_FIELD_GRAVITY}
 import plugin.value_codec.{Codec, ComponentDef}
 import random.source.{RandomSource}
 import random.legacy.{LegacyRandom}
@@ -52,7 +53,7 @@ import world.effects.{ActiveEffect, OOZING, WEAKNESS, WEAVING, WIND_CHARGED}
 import world.chunk.{BlockStates}
 import world.collision.{Aabb, CollisionBlocks}
 import world.entities.{EntityTicking, Entities, MobClaims, StackSizes, dismounts_underwater}
-import world.entity_data.{AGE_LOCKED, AIR_SUPPLY, BABY, HEALTH, HOOKED_ENTITY, MOB_FLAGS, MOOSHROOM_TYPE, NO_AI_FLAG, POSE_ID, SILENT, SLEEPING, STANDING, TICKS_FROZEN, Value}
+import world.entity_data.{AGE_LOCKED, AIR_SUPPLY, BABY, BITING, HEALTH, HOOKED_ENTITY, MOB_FLAGS, MOOSHROOM_TYPE, NO_AI_FLAG, POSE_ID, SILENT, SLEEPING, STANDING, TICKS_FROZEN, Value}
 import world.entity_facts.{CREATURE, MONSTER, types as entity_types}
 import world.experience_orb.{Follower}
 import world.raids.{RaidView}
@@ -167,6 +168,8 @@ struct World {
     stone: u32
     lit: f32 = 0.0f32
     burn: bool = false
+    raining: bool = false
+    covered: bool = false
     water: u32? = none
     head: u32? = none
     open: bool = false
@@ -229,7 +232,7 @@ impl EntityTicking for World {
 impl Rain for World {
     fn rains_on(self, x: i32, y: i32, z: i32) -> bool {
         _ = x + y + z
-        return false
+        return self.raining
     }
 
     fn precipitates_on(self, x: i32, y: i32, z: i32) -> bool {
@@ -280,7 +283,7 @@ impl MobLight for World {
 
     fn sees_sky(self, x: i32, y: i32, z: i32) -> bool {
         _ = x + y + z
-        return true
+        return not self.covered
     }
 
     fn villager_activities_at(self, x: i32, y: i32, z: i32) -> (i32, i32)? {
@@ -4182,6 +4185,78 @@ fn hook_state_turns(s: Setup) {
     }
 }
 
+// The game chooses the timers and plays the splash with or without a
+// listener. An angler away in another level can keep a hook alive too.
+fn hook_progress_turns(s: Setup) {
+    let stone = f_state(s.f, "minecraft:stone")
+    let water = f_state(s.f, "minecraft:water")
+    let fisher = Follower { id: 50, x: 4.5, y: 1.0, z: 0.5, eyes: 1.62f32, spectator: false, dead: false, object: 9u64, uuid: some((1i64, 2i64)), fishing_rod: true }
+    for (wait, approach, bite, wet, rain, cover, expected) in [
+        (1, 0, 0, true, false, false, "lured"),
+        (0, 1, 0, true, true, false, "bite"),
+        (0, 0, 1, true, false, true, "missed"),
+        (0, 0, 2, true, false, false, ""),
+        (0, 3, 0, true, false, true, ""),
+        (0, 1, 0, false, false, false, ""),
+        (0, 0, 1, false, false, false, ""),
+        (0, 0, 0, true, false, false, ""),
+    ] {
+        let w = World { stone: stone, water: if wet { some(water) } else { none }, raining: rain, covered: cover }
+        var baseline = List<String>()
+        for listens in [false, true] {
+            var store = Entities.new()
+            store.watches_hook_progress = listens
+            store.away = [fisher.copy()]
+            var hook = ThrownItem.hook_cast(7, 155, 0.5, 2.5, 0.5, 0.0f32, 0.0f32, (1i64, 2i64), 0, 300)
+            hook.hook_state = HOOK_BOBBING
+            hook.until_lured = wait
+            hook.until_hooked = approach
+            hook.nibble = bite
+            hook.biting = bite > 0
+            hook.data.set(BITING, Value.Bool(hook.biting))
+            let start = hook.body.tick_count
+            store.add_thrown(hook)
+            store.begin_tick()
+            var sounds = List<EntitySound>()
+            var phases = List<String>()
+            var trace = List<String>()
+            while store.tick_next(u64.MAX, s.f, s.m, s.t, s.lf, Sizes {}, w, -64, false, List<Follower>(), mut sounds) {
+                for shown in store.take_shown() {
+                    if let Shown.HookProgress(comes, biting) = shown {
+                        check(not store.hit_waits(), "reporting a bite stopped the turn")
+                        if biting > 0 {
+                            check(biting >= 20 and biting <= 40 and comes <= 0, "wrong bite counter")
+                            phases.push(String("bite"))
+                        } else if comes > 0 {
+                            check(comes >= 20 and comes <= 80, "wrong approach counter")
+                            phases.push(String("lured"))
+                        } else {
+                            check(biting == 0 and comes == 0, "expired bite kept a timer")
+                            phases.push(String("missed"))
+                        }
+                    }
+                    if let Shown.Spread(p) = shown { trace.push("{p.particle} {p.x} {p.y} {p.z} {p.count}") }
+                }
+            }
+            store.end_tick()
+            if phases.join(",") != (if listens { expected } else { "" }) {
+                panic("progress for {wait}/{approach}/{bite}, wet {wet}, listens {listens}: {phases}")
+            }
+            for sound in sounds { trace.push("{sound.sound} {sound.volume} {sound.pitch}") }
+            var done = store.lend_thrown(7) else panic("missing bobber")
+            check(done.body.tick_count == start + 1 and done.hook_state == HOOK_BOBBING, "a floating hook takes one turn")
+            check(done.biting == (done.nibble > 0) and done.biting == done.data.flag(BITING), "inconsistent bite metadata")
+            trace.push("{done.until_lured} {done.until_hooked} {done.nibble} {done.biting} {done.open_water}")
+            trace.push("{done.body.x} {done.body.y} {done.body.z} {done.body.vy} {done.body.random.next_long()}")
+            if not listens {
+                baseline = trace
+            } else if trace != baseline {
+                panic("watching a fish changed its turn: {trace} vs {baseline}")
+            }
+        }
+    }
+}
+
 // A tick of `store`'s entities in `w` with `players`.
 fn tick_once(s: Setup, store: mut Entities, w: World, players: List<Follower>) {
     store.begin_tick()
@@ -5360,6 +5435,7 @@ pub fn main() {
     job_site_elsewhere(s)
     hook_owner_away(s)
     hook_state_turns(s)
+    hook_progress_turns(s)
     wolf_credit(s)
     named_death(s)
     hurt_awake(s)
@@ -5384,6 +5460,7 @@ pub fn main() {
     camel_pose_tick(s)
     categories_as_vanilla(s)
     goat_horns(s)
+    live_motion_fields(s)
     squid_drag(s)
     warden_hurts(s)
     dragon_targets(s)
@@ -5816,6 +5893,64 @@ fn goat_horns(s: Setup) {
     check(not p.contains("components") and p["id"] == Tag.Str("minecraft:goat_horn"), "an empty tag's horn isn't plain")
     check(s.lf.screaming_goat_horns.len() == 4 and s.lf.screaming_goat_horns[0] == "minecraft:admire_goat_horn", "vanilla's screaming horns")
     println("goat horns: drawn from the tag's instruments, a plain horn from an empty tag")
+}
+
+// A motion read between turns sees the changed attributes without refreshing the body.
+fn live_motion_fields(s: Setup) {
+    var store = Entities.new()
+    var cow = mooshroom(s, 7, 155)
+    cow.living.refresh_body(s.lf)
+    let old = cow.living.body.gravity
+    let drag = cow.living.body.air_drag
+    cow.living.attributes.set_base(s.lf.gravity, 0.125)
+    cow.living.attributes.set_base(s.lf.air_drag_modifier, 0.5)
+    cow.living.body.slow_falling = true
+    store.add_mob(cow)
+    store.add_mob(animal(s, BEE, "bee", 8, 156))
+    var cart = Minecart.placed(9, 157, 2.5, 1.0, 0.5, String("minecraft:minecart"))
+    cart.body.in_water = true
+    store.add_cart(cart)
+    var still = Minecart.placed(15, 163, 6.5, 1.0, 0.5, String("minecraft:minecart"))
+    still.body.in_water = true
+    still.body.no_gravity = true
+    store.add_cart(still)
+    // A squid's gravity doesn't follow its attribute.
+    var squid = animal(s, SQUID, "squid", 16, 164)
+    squid.living.attributes.set_base(s.lf.gravity, 0.2)
+    store.add_mob(squid)
+    let owner = (1i64, 2i64)
+    let ball = parse(#"{id:"minecraft:snowball",count:1}"#)!
+    store.add_thrown(ThrownItem.snowball_thrown(10, 158, 0.5, 2.5, 0.5, owner, ball))
+    store.add_thrown(ThrownItem.rocket_made(11, 159, 4.5, 2.5, 0.5, some(owner), rocket_item(), 1, 0))
+    store.add_thrown(ThrownItem.hook_cast(12, 160, 0.5, 2.5, 0.5, 0.0f32, 0.0f32, owner, 0, 0))
+    var invalid = ThrownItem.snowball_thrown(13, 161, 0.5, 2.5, 0.5, owner, ball)
+    invalid.body.gravity = f64.NAN
+    store.add_thrown(invalid)
+
+    let motion_facts = some(s.lf.copy())
+    var out = 0.0
+    for (id, what, want) in [
+        (7, LIVE_FIELD_DEFAULT_GRAVITY, 0.125), (7, LIVE_FIELD_GRAVITY, 0.125),
+        (7, LIVE_FIELD_AIR_DRAG, f64(modified_friction(0.98f32, 0.5f32))),
+        (8, LIVE_FIELD_AIR_DRAG, f64(0.91f32)),
+        (9, LIVE_FIELD_DEFAULT_GRAVITY, 0.005), (9, LIVE_FIELD_GRAVITY, 0.005),
+        (15, LIVE_FIELD_DEFAULT_GRAVITY, 0.005), (15, LIVE_FIELD_GRAVITY, 0.0),
+        (16, LIVE_FIELD_DEFAULT_GRAVITY, 0.08), (16, LIVE_FIELD_GRAVITY, 0.08),
+        (10, LIVE_FIELD_AIR_DRAG, f64(0.99f32)), (10, LIVE_FIELD_GRAVITY, 0.03),
+    ] {
+        assert(store.live_force(id, motion_facts, what, mut out) == some(true))
+        assert(out == want, "field {what} of {id} gave {out} instead of {want}")
+    }
+    let after = store.mob(7)
+    assert(after.living.body.gravity == old and after.living.body.air_drag == drag)
+    out = -1.0
+    assert(store.live_force(7, none, LIVE_FIELD_GRAVITY, mut out) == some(false))
+    assert(store.live_force(7, motion_facts, 99, mut out) == some(false))
+    for id in [11, 12, 13] {
+        assert(store.live_force(id, none, LIVE_FIELD_GRAVITY, mut out) == some(false))
+    }
+    assert(store.live_force(14, none, LIVE_FIELD_GRAVITY, mut out) == none)
+    assert(out == -1.0)
 }
 
 // A squid's fall out of water is slowed by its air drag, `getAirDrag`, as its attribute

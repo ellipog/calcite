@@ -3,8 +3,12 @@
 module configuration
 
 import abi
-import calcite.{AbiError, GlobalCtx, LOG_LEVEL_WARN, STATUS_BAD_ARGUMENT, STATUS_BAD_UTF8}
-import kit.{TickCtx, checked}
+import calcite.{AbiError, BlockPos, GlobalCtx, LOG_LEVEL_WARN, Location, STATUS_BAD_ARGUMENT, STATUS_BAD_UTF8, Vec3}
+import geometry.{finite}
+import item_nbt.{item_bytes, item_size, same_item_tag}
+import items.{ItemEdit, edit_item}
+import kit.{Ctx, TickCtx, checked, one_tag}
+import std.nbt.{Tag, parse_snbt}
 import std.toml.{Toml, parse as parse_toml, write as write_toml}
 
 // Bound recursion on constructed tables and paths as well as parsed arrays and inline tables.
@@ -13,11 +17,47 @@ const MAX_DEPTH: usize = 512
 // Bytes in a path. The TOML reader recurses once for each part, before the depth is known.
 const MAX_PATH: usize = 4096
 
+// Limit the text before parsing it. The decoded stack has its own item limits.
+const MAX_STACK_TEXT: usize = 2097152
+
 /// One name as a part of a path, quoted if it needs to be. Use it for a name that is only known
 /// at runtime, such as a world's.
 pub fn quote(key: String) -> String {
     if bare(key) { return key.copy() }
     return "{Toml.Str(key.copy())}"
+}
+
+/// A dimension ID and coordinates. Keep the name across reloads and look up a live
+/// handle only when the location is needed. Angles are in degrees.
+pub struct NamedLocation {
+    pub world: String
+    pub position: Vec3
+    pub yaw: f32 = 0.0f32
+    pub pitch: f32 = 0.0f32
+}
+
+impl NamedLocation {
+    fn valid(self) -> bool {
+        return not self.world.trim().is_empty() and finite(self.position) and self.yaw.is_finite() and self.pitch.is_finite()
+    }
+
+    /// Capture the world's name while the handle still belongs to that world.
+    pub fn capture<C: TickCtx>(ctx: C, at: Location) -> NamedLocation ! AbiError {
+        var bytes = List<u8>()
+        _ = try checked(abi.world_name(ctx.tick_token(), at.world, mut bytes))
+        let world = String.from_utf8(bytes) else fail AbiError { code: STATUS_BAD_UTF8 }
+        let place = NamedLocation { world: world, position: Vec3 { x: at.x, y: at.y, z: at.z }, yaw: at.yaw, pitch: at.pitch }
+        if not place.valid() { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        return place
+    }
+
+    /// Look up a loaded world without creating it or loading any chunks.
+    pub fn resolve<C: TickCtx>(self, ctx: C) -> Location ! AbiError {
+        if not self.valid() { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        var world = 0u64
+        _ = try checked(abi.world_by_name(ctx.tick_token(), self.world, mut world))
+        return Location { world: world, x: self.position.x, y: self.position.y, z: self.position.z, yaw: self.yaw, pitch: self.pitch }
+    }
 }
 
 pub struct Section {
@@ -121,6 +161,97 @@ impl Section {
         let v = try self.get(path) else return none
         let n = v.as_f64() else fail "`{path}` should be a number"
         return some(n)
+    }
+
+    /// An integer color in the range 0x000000 through 0xffffff.
+    pub fn get_rgb(self, path: String) -> u32? ! String {
+        let rgb = try self.get_int(path, 0, 0xffffff) else return none
+        return some(u32.wrap(rgb))
+    }
+
+    pub fn set_rgb(mut self, path: String, rgb: u32) ! String {
+        if rgb > 0xffffff { fail "`{path}` should be a 24-bit RGB color" }
+        try self.set(path, Toml.Int(i64(rgb)))
+    }
+
+    /// A table of three finite numbers. Defaults can supply individual coordinates.
+    pub fn get_vector(self, path: String) -> Vec3? ! String {
+        let value = try self.get(path) else return none
+        let Toml.Table(fields) = value else fail "`{path}` should be a table"
+        return some(try vector(fields, path))
+    }
+
+    /// Replace the setting as one value, after checking all three coordinates.
+    pub fn set_vector(mut self, path: String, value: Vec3) ! String {
+        if not finite(value) { fail "`{path}` needs finite coordinates" }
+        try self.set(path, Toml.Table(coordinates(value)))
+    }
+
+    /// A block uses signed 32-bit integers, without rounding or truncation.
+    pub fn get_block_pos(self, path: String) -> BlockPos? ! String {
+        let value = try self.get(path) else return none
+        let Toml.Table(fields) = value else fail "`{path}` should be a table"
+        return some(BlockPos { x: try block_coord(fields, path, "x"), y: try block_coord(fields, path, "y"), z: try block_coord(fields, path, "z") })
+    }
+
+    pub fn set_block_pos(mut self, path: String, value: BlockPos) ! String {
+        var fields = LinkedMap<String, Toml>()
+        fields.insert("x", Toml.Int(i64(value.x)))
+        fields.insert("y", Toml.Int(i64(value.y)))
+        fields.insert("z", Toml.Int(i64(value.z)))
+        try self.set(path, Toml.Table(fields))
+    }
+
+    /// A dimension name, coordinates and optional yaw and pitch. A world can
+    /// be offline while the plugin reads or edits its settings.
+    pub fn get_location(self, path: String) -> NamedLocation? ! String {
+        let value = try self.get(path) else return none
+        let Toml.Table(fields) = value else fail "`{path}` should be a table"
+        let Toml.Str(world) = fields.find("world") else fail "`{path}.world` should be a dimension name"
+        if world.trim().is_empty() { fail "`{path}.world` is empty" }
+        return some(NamedLocation { world: world.copy(), position: try vector(fields, path), yaw: try angle(fields, path, "yaw"), pitch: try angle(fields, path, "pitch") })
+    }
+
+    pub fn set_location(mut self, path: String, value: NamedLocation) ! String {
+        if not value.valid() { fail "`{path}` needs a world name and finite coordinates and angles" }
+        var fields = coordinates(value.position)
+        fields.insert("world", Toml.Str(value.world.copy()))
+        fields.insert("yaw", Toml.Float(f64(value.yaw)))
+        fields.insert("pitch", Toml.Float(f64(value.pitch)))
+        try self.set(path, Toml.Table(fields))
+    }
+
+    /// Read a complete stack from one SNBT string. The host validates the ID,
+    /// count and components against the current registries. No inventory changes.
+    pub fn get_item<C: Ctx>(self, ctx: C, path: String) -> ItemEdit? ! String {
+        let setting = match self.get(path) {
+            ok(v) => v,
+            err(e) => fail "cannot read `{path}` ({e})",
+        }
+        let value = setting else return none
+        let text = value.as_str() else fail "`{path}` should be an SNBT string"
+        let tag = try stack_tag(path, text)
+        let ok(bytes) = item_bytes(tag) else fail "`{path}` exceeds the item size or depth limit"
+        return match edit_item(ctx, bytes) {
+            ok(item) => some(item),
+            err(e) => fail "`{path}` has an invalid item stack ({e.name()})",
+        }
+    }
+
+    /// Store the host-checked stack in the snapshot. Reject an encoding that
+    /// cannot preserve every component, including the numeric tag types.
+    pub fn set_item<C: Ctx>(mut self, ctx: C, path: String, item: ItemEdit) ! String {
+        let bytes = match item.build(ctx) {
+            ok(data) => data,
+            err(e) => fail "cannot build the item at `{path}` ({e.name()})",
+        }
+        let ok(tag) = one_tag(bytes) else fail "malformed item NBT at `{path}`"
+        // Building checks the component patch. The reader checks the whole stack.
+        if let err(_) = item_size(tag) { fail "`{path}` exceeds the item size or depth limit" }
+        let text = tag.to_snbt()
+        let back = try stack_tag(path, text)
+        if not same_item_tag(tag, back) { fail "the item at `{path}` cannot round-trip through SNBT" }
+        if let err(e) = self.set(path, Toml.Str(text)) { fail "cannot set `{path}` ({e})" }
     }
 
     pub fn get_strings(self, path: String) -> List<String>? ! String {
@@ -246,6 +377,124 @@ impl Section {
         let ok(text) = self.encode(true) else fail AbiError { code: STATUS_BAD_ARGUMENT }
         try ctx.config_write_default(text)
     }
+}
+
+/// A TOML path independent of any snapshot. Keep it across reloads and supply the root
+/// to read or replace a section.
+pub struct SectionPath {
+    parts: List<String>
+}
+
+impl SectionPath {
+    pub fn root() -> SectionPath {
+        return SectionPath { parts: [] }
+    }
+
+    /// Parse a nonempty path. Use `root()` for the whole document.
+    pub fn parse(path: String) -> SectionPath ! String {
+        return try checked_path(try path_parts(path))
+    }
+
+    /// Append one literal key, even if it is empty or contains dots.
+    pub fn child(self, key: String) -> SectionPath ! String {
+        if self.parts.len() >= MAX_DEPTH { fail "config path is too deep" }
+        if key.len() > MAX_PATH { fail "config path is too long" }
+        var parts = self.parts.copy()
+        parts.push(key.copy())
+        return try checked_path(parts)
+    }
+
+    /// The last key without quoting. Only the root has no name or parent.
+    pub fn name(self) -> String? {
+        if self.parts.is_empty() { return none }
+        return some(self.parts[self.parts.len() - 1].copy())
+    }
+
+    pub fn parent(self) -> SectionPath? {
+        if self.parts.is_empty() { return none }
+        return some(SectionPath { parts: self.parts[..self.parts.len() - 1].copy() })
+    }
+
+    /// A path for the getters and setters on `Section`, or an empty string at the root.
+    pub fn path(self) -> String {
+        return self.parts.map(|key| quote(key)).join(".")
+    }
+
+    /// The path below `base`, the root for the same path, or `none` outside that subtree.
+    pub fn relative_to(self, base: SectionPath) -> SectionPath? {
+        if base.parts.len() > self.parts.len() { return none }
+        for i in 0..base.parts.len() {
+            if self.parts[i] != base.parts[i] { return none }
+        }
+        return some(SectionPath { parts: self.parts[base.parts.len()..].copy() })
+    }
+
+    /// A detached section with its defaults, as for `Section.section`.
+    pub fn read(self, root: Section) -> Section? ! String {
+        if self.parts.is_empty() { return some(root.copy()) }
+        return try visit(root.fields, root.defaults, self.parts, 0, subsection)
+    }
+
+    /// A separate copy of just the defaults here, even if a local value hides them.
+    pub fn defaults(self, root: Section) -> Section? ! String {
+        if self.parts.is_empty() { return some(root.get_defaults()) }
+        return try visit(root.defaults, LinkedMap<String, Toml>(), self.parts, 0, subsection)
+    }
+
+    /// Put a table with the explicit values of `initial` here. It replaces any local value at
+    /// this path, also one that is not a table. Pass `Section.new()` for an empty table. The
+    /// root's defaults stay in place.
+    pub fn install(self, root: mut Section, initial: Section) ! String {
+        if self.parts.is_empty() { fail "cannot replace the config root" }
+        try root.set(self.path(), Toml.Table(initial.values()))
+    }
+}
+
+// TOML quoting can make even a valid input longer when rendered again.
+fn checked_path(parts: own List<String>) -> SectionPath ! String {
+    let address = SectionPath { parts: parts }
+    if address.path().len() > MAX_PATH { fail "config path is too long" }
+    return address
+}
+
+fn stack_tag(path: String, text: String) -> Tag ! String {
+    if text.len() > MAX_STACK_TEXT { fail "`{path}` exceeds the 2 MiB SNBT text limit" }
+    return match parse_snbt(text) {
+        ok(tag) => tag,
+        err(e) => fail "invalid SNBT at `{path}` ({e})",
+    }
+}
+
+fn block_coord(fields: LinkedMap<String, Toml>, path: String, key: String) -> i32 ! String {
+    let Toml.Int(n) = fields.find(key) else fail "`{path}.{key}` should be an integer"
+    let value = i32.try_from(n) else fail "`{path}.{key}` is outside the 32-bit range"
+    return value
+}
+
+fn coordinate(fields: LinkedMap<String, Toml>, path: String, key: String) -> f64 ! String {
+    let v = fields.find(key) else fail "missing `{path}.{key}`"
+    let n = v.as_f64() else fail "`{path}.{key}` should be a number"
+    if not n.is_finite() { fail "`{path}.{key}` should be finite" }
+    return n
+}
+
+fn vector(fields: LinkedMap<String, Toml>, path: String) -> Vec3 ! String {
+    return Vec3 { x: try coordinate(fields, path, "x"), y: try coordinate(fields, path, "y"), z: try coordinate(fields, path, "z") }
+}
+
+fn angle(fields: LinkedMap<String, Toml>, path: String, key: String) -> f32 ! String {
+    if not fields.contains(key) { return 0.0f32 }
+    let value = f32.nearest(try coordinate(fields, path, key))
+    if not value.is_finite() { fail "`{path}.{key}` is outside the float range" }
+    return value
+}
+
+fn coordinates(v: Vec3) -> LinkedMap<String, Toml> {
+    var fields = LinkedMap<String, Toml>()
+    fields.insert("x", Toml.Float(v.x))
+    fields.insert("y", Toml.Float(v.y))
+    fields.insert("z", Toml.Float(v.z))
+    return fields
 }
 
 // Ordinary dotted paths need no TOML document. For quoted or spaced keys, let the TOML reader
@@ -424,5 +673,72 @@ fn same(a: Toml, b: Toml) -> bool {
             return f.to_bits() == g.to_bits() or (f.is_nan() and g.is_nan())
         },
         _ => return a == b,
+    }
+}
+
+@test
+fn section_paths_compare_whole_keys() {
+    let root = SectionPath.root()
+    assert(root.name() == none and root.parent() == none and root.path().is_empty())
+    let group = root.child("groups")!
+    let place = SectionPath.parse("groups . 'a.b'")!
+    assert(place.parent()!.path() == group.path() and place.name()! == "a.b")
+    assert(place.path() == "groups.\"a.b\"" and place.relative_to(group)!.path() == "\"a.b\"")
+    assert(place.relative_to(place)!.path().is_empty() and group.relative_to(place) == none)
+    assert(place.relative_to(root.child("group")!) == none and place.relative_to(SectionPath.parse("groups.a")!) == none)
+    let empty = root.child("")!
+    assert(empty.name()! == "" and empty.path() == "\"\"" and empty.parent()!.path() == "")
+    for key in ["a.b", "it's", "a\"b", "two\nlines", ""] {
+        let path = group.child(String(key))!
+        assert(SectionPath.parse(path.path())!.name()! == key)
+    }
+}
+
+@test
+fn section_paths_check_quoted_size_and_depth() {
+    if let ok(_) = SectionPath.parse("") { panic("parsed an empty path") }
+    let limit = SectionPath.root().child("a".repeat(MAX_PATH))!
+    if let ok(_) = limit.child("") { panic("ignored the length of the parent") }
+    let quotes = "\"".repeat(MAX_PATH / 2)
+    if let ok(_) = SectionPath.parse("'{quotes}'") { panic("ignored the length after quoting") }
+    if let ok(_) = SectionPath.root().child(quotes) { panic("ignored the length of a quoted key") }
+    let prefix = "a.".repeat(MAX_DEPTH - 1)
+    let deep = SectionPath.parse("{prefix}a")!
+    if let ok(_) = deep.child("b") { panic("exceeded the path depth") }
+    var cfg = Section.new()
+    if let ok = deep.install(mut cfg, Section.parse("b = 1")!) { panic("exceeded the table depth") }
+    assert(cfg.keys().is_empty())
+}
+
+@test
+fn installing_a_section_keeps_defaults_on_the_root() {
+    let path = SectionPath.parse("worlds.'a.b'")!
+    var cfg = Section.parse("worlds.'a.b'.old = 5\nblocked = 1")!
+    cfg.set_defaults(Section.parse("worlds.'a.b'.limit = 8\nblocked.child = 2")!)
+    var detached = SectionPath.root().read(cfg)!!
+    assert(detached.remove("blocked")! and cfg.is_set("blocked")!)
+    assert(SectionPath.root().defaults(cfg)!!.get_int("blocked.child")! == some(2i64))
+    var next = Section.parse("homes = 4")!
+    next.add_default("limit", Toml.Int(7))!
+    path.install(mut cfg, next)!
+    assert(next.remove("homes")!)
+    var copy = path.read(cfg)!!
+    assert(copy.get_int("limit")! == some(8i64) and not copy.is_set("limit")!)
+    assert(not copy.has("old")! and copy.remove("homes")!)
+    assert(path.read(cfg)!!.get_int("homes")! == some(4i64))
+    assert(SectionPath.parse("blocked")!.defaults(cfg)!!.get_int("child")! == some(2i64))
+    let saved = cfg.encode()!
+    if let ok = SectionPath.root().install(mut cfg, next) { panic("replaced the root") }
+    if let ok = SectionPath.parse("blocked.child")!.install(mut cfg, next) { panic("replaced a scalar ancestor") }
+    assert(cfg.encode()! == saved)
+    path.install(mut cfg, Section.new())!
+    assert(path.read(cfg)!!.keys().is_empty() and path.read(cfg)!!.get_int("limit")! == some(8i64))
+    assert(path.read(Section.parse(saved)!)!!.get_int("homes")! == some(4i64))
+    var other = Section.parse("one = 1\n[[list]]\na = 1\n[[list]]\na = 2")!
+    for key in ["one", "list"] {
+        let place = SectionPath.parse(key)!
+        if let ok(_) = place.read(other) { panic("read {key} as a table") }
+        place.install(mut other, next)!
+        assert(place.read(other)!!.get_int("limit")! == none and other.is_set(key)!)
     }
 }

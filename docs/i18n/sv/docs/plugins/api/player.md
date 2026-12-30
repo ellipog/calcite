@@ -1480,3 +1480,79 @@ int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const 
 | `to` | [`layout:Location`](types.md#location) | Det absoluta målet. |
 
 Resultat: `i64`. Ett positivt begäransnummer. Det bekräftar ännu ingen ankomst.
+
+## player_reconfigure
+
+Begär en ny konfiguration för en spelare i spelet. Kräver även `modded_clients`. Vid nästa tickbarriär gäller den första begäran för varje spelare. Efter registersynkroniseringen körs bara den valda uppgiften från detta plugin. Använd `config_task_finish` i uppgiftens nätverksåteranrop för att återuppta spelet eller avvisa klienten. Vid framgång har begäran köats. Returnerar `conflict` för en upptagen spelare, `unsupported` för en översatt eller gatewayansluten klient och under inspelning, `denied` för en annan plugins uppgift och `wrong_phase` för en spelare som är död eller redan konfigureras.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | `player_admin` | `modded_clients` | versionstålig |
+
+```c
+int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `task` | [`handle:config_task`](README.md#handles) | En konfigurationsuppgift registrerad av detta plugin. |
+
+Returnerar 0 vid framgång.
+
+## player_ally_rules
+
+Läser den här pluginens tillfälliga alliansregler för en spelare, inklusive ändringar i anropet.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 493 | 1.112 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+
+Resultat: `bytes`. En sammansatt NBT-tagg i nätverksformat med en sammansatt tagg för varje regelnyckel, som har `team`. Senare versioner kan lägga till fält.
+
+## player_set_ally_rule
+
+Lägger till eller ersätter en regel för en spelare. Så länge laget finns räknas dess varelser och rustningsställ som allierade. Lagtillhörighet och PvP ändras inte. En femte nyckel totalt för alla plugins ger `budget_exceeded`. Senare versioner kan tillåta fler. Reglerna upphör när spelaren kopplar från, pluginen inaktiveras eller läses in på nytt eller servern startas om.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 494 | 1.112 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `key` | `str` | En nyckel i den här pluginens namnrymd på högst 128 byte. |
+| `team` | `str` | Lagets namn på högst 128 byte: ASCII-bokstäver, siffror, punkter, understreck, bindestreck eller plustecken, som i `/team add`. |
+
+Returnerar 0 vid framgång.
+
+## player_remove_ally_rule
+
+Tar bort en av pluginens regler för spelaren. En nyckel som saknas har ingen effekt.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 495 | 1.112 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `key` | `str` | En nyckel i den här pluginens namnrymd på högst 128 byte. |
+
+Returnerar 0 vid framgång.

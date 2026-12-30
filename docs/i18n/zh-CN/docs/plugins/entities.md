@@ -69,6 +69,50 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` 的取值范围为 -32768 到 32767。达到 6000 刻时，掉落物会消失。`FROZEN_AGE` 可以暂停计龄。`pickup_delay` 的取值范围为 0 到 32767 刻。部分生物也会检查这段延迟。`NEVER_PICKUP` 会停止倒计时。这两个特殊值都会阻止物品堆合并。将相应的字段设为 0 可重新计算寿命或结束拾取延迟。实时实例可以通过 `live_set_age` 和 `live_set_pickup_delay` 立即修改计时。
 
+## 区域效果云 {#area-effect-clouds}
+
+在区域内或拥有 `whole_world` 权限时，用 `CloudState.read` 读取已存在的 `minecraft:area_effect_cloud`。调用会读取实体的完整 NBT。此处的所有者 UUID 只读。保存的效果时长尚未乘以时长系数。`custom_color` 仅表示显式指定的颜色。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.items.{ItemEffect}
+import calcite.potions.{CloudEdit, CloudState}
+
+pub fn slow_cloud(ctx: RegionCtx, cloud: Entity) ! AbiError {
+    let state = try CloudState.read(ctx, cloud)
+    var mix = state.contents.copy()
+    let dose = ItemEffect { id: "slowness", ticks: 80 }
+    if not (try mix.put_custom(dose)) { return }
+    let edit = CloudEdit { radius: some(2.0f32), custom_effects: some(mix.custom_effects.copy()) }
+    try edit.apply(ctx, cloud)
+}
+```
+
+`duration` 表示等待结束后的游戏刻数。`-1` 表示不因时间到期而消失。修改它会保留云的年龄。半径必须是 0 到 32 之间的有限值。等待时间和再次施加效果的间隔不能为负数。只使用内置药水和效果。正在缩小且半径小于 `0.5` 的云会在下一个活跃的游戏刻消失。
+
+`put_custom` 默认跳过已有的效果类型。`replace: true` 会替换第一个匹配项，`remove_custom` 会删除所有匹配项。`CloudEdit.apply` 将一次需要 `world_write` 权限的合并操作加入队列。省略的字段保持不变。`custom_effects` 会替换整个列表，因此应先汇总所有修改。传入空列表即可清空自定义效果。在后续回调中重新读取以确认结果。
+
+`CloudEdit` 中的 `none` 会保留 `base` 或 `custom_color` 的当前值，无法用它清除这两个字段。如果两个插件读取同一份效果列表并各自添加一种效果，两次调用都可能成功，但第二份列表会覆盖第一份。
+
+## 村民的流言 {#villager-gossip}
+
+在区域内或使用 `whole_world` 读取村民或僵尸村民的数据。实时实例可调用 `VillagerGossip.live(ctx, entity)`。两种调用都会读取一次实体完整的 NBT 复合标签。需要查询多个 UUID 时，可以复用这份快照。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Uuid}
+import calcite.gossip.{VillagerGossip}
+
+pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiError {
+    let saved = (try VillagerGossip.read(ctx, villager)) else return 0
+    let points = saved.by_target.get(subject) else return 0
+    return points.weighted()
+}
+```
+
+`VillagerGossip.from_nbt(tag)` 接受已读取的存档复合标签。缺少 `Gossips` 字段时返回 `none`。列表为空时，`by_target` 也是空映射。记录格式有误会返回 `bad_layout`。SDK 不认识的流言类型会被跳过。读取的数据超过 1 MiB 时，读取函数返回 `budget_exceeded`。
+
+每个 `Reputation` 保留原始点数。`weighted()` 对 `major_negative`、`minor_negative`、`minor_positive`、`major_positive` 和 `trading` 分别按 −5、−1、1、5 和 1 加权求和，返回 `i64` 类型的分数。交易价格还受交易内容和其他效果影响。
+
 ## 调用 {#calls}
 
 每个接受实体的调用在实体已不存在时还可能以 `stale_handle` 失败，在句柄不是实体句柄时还可能以 `bad_handle` 失败。进行更改的调用需要 `world_write`。一次调用中生成的实体，可以在同一次调用的后面部分更改。
@@ -86,6 +130,7 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 | `entity_swing(entity, hand, kind, duration, to_self)` | 安排挥臂，不重置攻击强度。主手为 0，副手为 1。动作类型 0 表示无动作，1 表示挥击，2 表示刺击。时长以游戏刻为单位。设置 `to_self` 可让玩家本人也看到动作。在上一次挥臂的前半段，或玩家手中的物品禁止挥臂时，调用仍会成功，但不会挥臂。挥臂无法提前结束，因此时长较长的挥臂会在其前半段遮住该实体的其他挥臂。 | 目标不是生物、手或动作类型未知，或时长为负数时返回 `bad_argument`。`out_of_region`。 |
 | `projectile_hit_entity(projectile, target, use_point, at)` | 请求让弹射物命中另一个实体。触发 `projectile_hit` 前，服务器会再次检查两个实体、所在区块、区域及保护规则。取消命中会让弹射物穿过目标。如果弹射物在飞行中本来就无法命中该目标，则不会发生任何事，例如目标是物品或标记实体、其主人不能伤害的玩家，或弹射物是卡在方块中的箭、已造成过伤害的三叉戟。指定的点仅决定落地游戏事件的位置，不会移动弹射物或推进飞行。 | 非弹射物、命中自身或坐标无效时返回 `bad_argument`。世界不同或指定点在区域外时返回 `out_of_region`。 |
 | `entity_damage(entity, amount, source, attacker)` | 按服务器规则造成伤害，与 `/damage` 相同。`source` 是伤害类型，`attacker` 是本区域内的生物，没有攻击者时为空句柄。伤害不归功于任何玩家，但最近 100 个游戏刻内被玩家伤害过的生物仍计为该玩家的击杀。 | 伤害量为负或不是有限值、`source` 不是伤害类型，或攻击者是玩家或有主人的驯服动物时返回 `bad_argument`。`out_of_region`。 |
+| `entity_damage_with(entity, amount, source, context)` | 用 `DamageSource` 将命中加入队列。`damage_type` 是伤害类型句柄，`direct` 是直接造成伤害的实体，`attacker` 是攻击者，标志 512 表示有坐标。其他标志和 `reserved` 必须为零。传入最多 4096 字节的网络 NBT 复合标签。即使届时 `direct` 或 `attacker` 已不存在，命中仍然有效，例如雪球在自身命中之后。 API 1.128. | 来源、数值或长度无效时返回 `bad_argument`。NBT 无效时返回 `bad_layout`。可能返回 `out_of_region`。生物自己的回合内不可用。 |
 | `entity_hurt_animation(entity, yaw, viewer, to_self)` | 将受击动画加入队列，不造成伤害或击退。每次调用指定一名观看者，或用 `none` 向所有追踪该实体的玩家显示。玩家不会追踪自己，因此要让受击玩家本人也看到，请启用 `to_self`。`yaw` 是攻击的来向，从正前方起顺时针计量，单位为度。它只会让受击玩家自己的视角倾斜，其他人在任何角度下看到的动画都相同。 | 实体不是生物或角度不是有限数值时返回 `bad_argument`。观看者已离开或已死亡时返回 `stale_handle`。实体或观看者在区域外时返回 `out_of_region`。 |
 | `entity_heal(entity, amount)` | 恢复生命值，不超过上限。 | 数值为负或不是有限值时返回 `bad_argument`。`out_of_region`。 |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | 施加状态效果。`duration` 以游戏刻为单位，-1 表示无限。`flags`：1 环境效果，2 显示粒子，4 显示图标。 | 持续时间为 0 或小于 -1、放大等级不在 0 到 255 之间，或使用其他标志时返回 `bad_argument`。`out_of_region`。 |
@@ -146,9 +191,9 @@ pub fn pig(ctx: RegionCtx, world: World, at: Vec3) -> Entity ! AbiError {
 }
 ```
 
-位置在生成实体时指定。模板的根标签中不能有 `Pos`。`UUID`、`UUIDMost`、`UUIDLeast`、`Passengers`、`Riding` 和 `RootVehicle` 在所有层级都是保留字段，包括自定义数据内的字段。
+位置在生成实体时指定。模板的根标签中不能有 `Pos`、`leash` 和 `RaidId`。`UUID`、`UUIDMost`、`UUIDLeast`、`Passengers`、`Riding` 和 `RootVehicle` 在所有层级都是保留字段，包括自定义数据内的字段。其他引用（例如主人、队伍或大脑记忆）会原样复制。
 
-`spawn` 会重新查找名称，并在获得 `world_write` 权限的区域或服务器调用中执行 `entity_spawn`。只提供 ID 时会使用通常的生成默认值。解析时不会检查该类型能否被召唤。每个获准的请求都会预留一个新句柄。调用结束后，世界仍可能拒绝生成该实体。
+`spawn` 会重新查找名称，并在区域中，或在拥有 `whole_world` 的服务器调用中执行 `entity_spawn`。它需要 `world_write`。只提供 ID 时会使用通常的生成默认值。解析时不会检查该类型能否被召唤。每个获准的请求都会预留一个新句柄。调用结束后，世界仍可能拒绝生成该实体。
 
 ## 展示实体与交互实体 {#displays-and-interactions}
 
@@ -211,6 +256,29 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 生物会在下一次思考时执行命令一次。它自己的 goal 或 Brain 仍会运行，之后可能改变它的路径或目标，所以要让它一直照做，就再次给出命令。每种命令只有最后一次有效。如果有 [`"mob_ai"` 提供者](providers.md#mob-ai)替换或包装了该类型，其 `act` 给出的命令优先于在这里给出的同种命令。
 
 如果生物在下一回合不思考（例如带有 `NoAI`），或它所在的区块不运算实体，命令会被丢弃。`/tick freeze` 期间命令会等待。不是生物的实体返回 `unsupported`，末影龙和人体模型也是如此。其他区域中的生物返回 `out_of_region`。生物会选定哪些目标、`mob_attack` 能击中什么，都与[生物 AI](providers.md#mob-ai)相同。
+
+## 生物装备 {#mob-equipment}
+
+`MobEquipment.read(ctx, mob)` 获取生物已保存的装备和基础掉落概率快照。使用 `RegionCtx` 或 `ServerCtx`，后者需要 `whole_world` 权限。实体数据不得超过 1 MiB。玩家、盔甲架和假人不使用这种掉落判定。`occupied()` 按游戏顺序列出非空槽位，依次为双手、从脚到头的护甲、身体护甲和鞍。`item(ctx, slot)` 返回独立的物品副本或 `none`。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{MobEquipment, Slot}
+
+pub fn keep_sword(ctx: RegionCtx, mob: Entity) ! AbiError {
+    var gear = try MobEquipment.read(ctx, mob)
+    let hand = try gear.item(ctx, Slot.MainHand) else return
+    if hand.item_id() != "minecraft:iron_sword" { return }
+    try gear.set_drop_chance(Slot.MainHand, 2.0f32)
+    try gear.apply(ctx)
+}
+```
+
+基础概率为 `0` 时跳过常规装备掉落判定。概率不超过 `1` 时，击杀必须归功于玩家，物品可能受到额外损伤。大于 `1` 时无需玩家击杀，物品保留原有损伤。附魔、消失诅咒和生物自身的战利品规则仍会影响实际掉落。生物捡起更好的物品时，也会按此概率决定是否掉落原来的物品。概率为 `0` 时，原来的物品会被销毁。
+
+概率必须是有限的非负数。`set_drop_chance(slot)` 将概率恢复为默认值 `0.085`。同一槽位以最后一次编辑为准。`apply(ctx)` 通过一次 `world_write` 合并将改动排入队列，只写入编辑过的概率。在之后的回调中重新读取即可查看结果。实时实例使用 `MobEquipment.live(ctx, mob)` 和 `apply_live(ctx)` 立即应用改动。
+
+两种调用都会重新读取生物数据。如果任一编辑过的槽位中的物品类型、数量或组件发生了变化，整个编辑操作都会失败并返回 `STATUS_CONFLICT`。在区域内，从检查结束到执行队列中的合并操作之间，装备仍可能发生变化。
 
 ## 盔甲架 {#armor-stands}
 

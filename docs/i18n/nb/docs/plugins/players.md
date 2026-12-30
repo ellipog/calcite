@@ -251,6 +251,12 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
+## Midlertidige allierte {#temporary-allies}
+
+Fra API 1.112 kan en plugin med `world_write` gi en spiller i sin region våpenhvile med et lag på resultattavlen. For eksempel lar `ctx.player_set_ally_rule(player, "camp:visit", "keepers")` en gjest passere vaktene. Lagets skapninger og rustningsstativer regnes som allierte når spillet sjekker dette, blant annet ved valg av mål og sveipeangrep. De fleste mobber som alt er etter spilleren, gir opp. De slår ikke tilbake hvis spilleren skader dem, og spillerens kjæledyr er ikke med i våpenhvilen. Spillerens lag, PvP og reglene for direkte skade forblir uendret. Hvis laget mangler, gjelder regelen først når et lag med det navnet finnes.
+
+Bruk en nøkkel på opptil 128 byte i navnerommet til pluginen. Samme nøkkel erstatter regelen. En spiller kan ha fire regler samtidig, medregnet dem fra andre plugins. En femte gir `budget_exceeded`. Senere versjoner kan tillate flere. `player_ally_rules(player)` gir deg reglene dine som en sammensatt NBT-tagg i nettverksformat, for eksempel `{"camp:visit": {team: "keepers"}}`, inkludert ventende endringer i kallet. Senere versjoner kan legge til felt. `player_remove_ally_rule(player, key)` fjerner én regel. Hvis kallet mislykkes, forkastes endringene. Reglene utløper når spilleren kobler fra, pluginen stoppes eller lastes på nytt, eller serveren starter på nytt.
+
 ## Titler, mat og bøker {#titles-food-and-books}
 
 Disse krever et manifest for API 1.1 og virker på spillere i regionen kallet kommer fra.

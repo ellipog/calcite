@@ -1480,3 +1480,79 @@ int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const 
 | `to` | [`layout:Location`](types.md#location) | O destino absoluto. |
 
 Resultado: `i64`. Um número positivo de solicitação. Ainda não confirma a chegada.
+
+## player_reconfigure
+
+Solicita uma nova configuração para um jogador em jogo. Também requer `modded_clients`. Na próxima barreira do tick, vale a primeira solicitação para cada jogador. Após sincronizar os registros, apenas a tarefa selecionada deste plugin é executada. Use `config_task_finish` no callback de rede da tarefa para retomar o jogo ou recusar o cliente. O sucesso indica que a solicitação entrou na fila. Retorna `conflict` para um jogador ocupado, `unsupported` para um cliente traduzido ou via gateway e durante uma gravação, `denied` para a tarefa de outro plugin e `wrong_phase` para um jogador morto ou já em configuração.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | `player_admin` | `modded_clients` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+| `task` | [`handle:config_task`](README.md#handles) | Uma tarefa de configuração registrada por este plugin. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## player_ally_rules
+
+Lê as regras temporárias de aliança deste plugin para o jogador, incluindo as alterações nesta chamada.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 493 | 1.112 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+
+Resultado: `bytes`. Um composto NBT no formato de rede com um composto para cada chave de regra, que contém o `team` dela. Versões futuras podem acrescentar campos.
+
+## player_set_ally_rule
+
+Adiciona ou substitui uma regra para um jogador. Enquanto o time indicado existir, os testes de aliança incluem as criaturas e os suportes de armadura dele. O time do jogador e o PvP permanecem iguais. Uma quinta chave entre todos os plugins retorna `budget_exceeded`. Versões futuras podem permitir mais. As regras expiram ao desconectar, desativar ou recarregar o plugin ou reiniciar o servidor.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 494 | 1.112 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+| `key` | `str` | Uma chave no espaço de nomes deste plugin, com até 128 bytes. |
+| `team` | `str` | O nome do time, com até 128 bytes: letras ASCII, dígitos, pontos, sublinhados, hífens ou sinais de mais, como em `/team add`. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## player_remove_ally_rule
+
+Remove uma regra deste plugin para o jogador. Uma chave ausente não tem efeito.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 495 | 1.112 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+| `key` | `str` | Uma chave no espaço de nomes deste plugin, com até 128 bytes. |
+
+Retorna 0 se a operação for bem-sucedida.
