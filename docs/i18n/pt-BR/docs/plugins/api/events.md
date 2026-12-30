@@ -4931,3 +4931,18 @@ O servidor escreveu algo no log: linhas próprias, como quem entrou, o que se di
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
 | `lines` | `list:nbt` | não | As linhas, da mais antiga para a mais recente. Cada uma é um compound com `level`, o número de um `LogLevel`, `text`, `thread`, o nome da thread, e `time`, em milissegundos desde 1970. A linha de um plugin também tem `plugin`, o ID dele, e `name`, o que aparece entre colchetes antes do texto no log. Um plugin também recebe as próprias linhas. Cada comando que um jogador executa é uma linha como `Alex issued server command: /home`, que não está no log em si. Um texto com mais de 32.000 bytes é cortado. |
+
+## redstone_switch
+
+A redstone está prestes a ligar ou desligar um bloco, ou a dar a ele outra corrente. O pó tem `redstone_change` no lugar deste. Ele vem para alavancas, botões, placas de pressão, ganchos de armadilha, repetidores, comparadores, observadores, lâmpadas, tochas, trilhos, blocos de comando, alvos, sensores de luz do dia, sinos, portas, alçapões, portões de cerca, blocos musicais, lâmpadas de cobre, prateleiras, cabeças de dragão, baús com armadilha, para-raios, atris e sensores de sculk. Não vem para ejetores, liberadores, funis, pistões, crafters nem toca-discos.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 756 | 1.900 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco. |
+| `old_power` | `i32` | não | A corrente que ele tem agora: 0 ou 15 para um bloco que só fica ligado ou desligado. |
+| `new_power` | `i32` | sim | A corrente que ele vai ter, de 0 a 15. Placas de pressão, alvos, sensores de luz do dia e sensores de sculk aceitam o que for definido aqui. Qualquer outro bloco fica como está assim que esta deixa de ser a corrente que ele teria. Um baú com armadilha dá quantos o têm aberto, seja o que for definido. |

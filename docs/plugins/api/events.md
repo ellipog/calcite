@@ -4931,3 +4931,18 @@ The server has logged something: lines of its own, such as who joined, what's sa
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
 | `lines` | `list:nbt` | no | The lines, oldest first. Each is a compound with `level`, the number of a `LogLevel`, `text`, `thread`, the thread's name, and `time`, in milliseconds since 1970. A plugin's line also has `plugin`, its ID, and `name`, what's in brackets before the text in the log. A plugin gets its own lines too. Each command a player runs is a line such as `Alex issued server command: /home`, which isn't in the log itself. A text longer than 32,000 bytes is cut. |
+
+## redstone_switch
+
+Redstone is about to switch a block or give it another current. Dust has `redstone_change` instead. It comes for levers, buttons, pressure plates, tripwire hooks, repeaters, comparators, observers, lamps, torches, rails, command blocks, targets, daylight detectors, bells, doors, trapdoors, fence gates, note blocks, copper bulbs, shelves, dragon heads, trapped chests, lightning rods, lecterns and sculk sensors. It doesn't come for dispensers, droppers, hoppers, pistons, crafters and jukeboxes.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 756 | 1.900 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block. |
+| `old_power` | `i32` | no | Its current now: 0 or 15 for a block that's only on or off. |
+| `new_power` | `i32` | yes | The current it's to have, from 0 to 15. Pressure plates, targets, daylight detectors and sculk sensors take what's set here. Any other block stays as it is once this isn't the current it was to have. A trapped chest gives how many have it open, whatever's set. |

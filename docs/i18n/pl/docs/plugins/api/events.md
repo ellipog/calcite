@@ -4931,3 +4931,18 @@ Serwer zapisał coś w logu: własne wiersze, na przykład kto dołączył, co n
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
 | `lines` | `list:nbt` | nie | Wiersze, od najstarszego. Każdy to compound z polami `level`, czyli liczbą z `LogLevel`, `text`, `thread`, czyli nazwą wątku, i `time`, w milisekundach od 1970 roku. Wiersz wtyczki ma też `plugin`, czyli jej ID, i `name`, czyli to, co w logu stoi w nawiasach przed tekstem. Wtyczka otrzymuje także własne wiersze. Każde polecenie gracza to wiersz taki jak `Alex issued server command: /home`, którego w samym logu nie ma. Tekst dłuższy niż 32 000 bajtów jest obcinany. |
+
+## redstone_switch
+
+Redstone zaraz przełączy blok albo zmieni jego sygnał. Pył ma zamiast tego `redstone_change`. Zdarzenie pojawia się dla dźwigni, przycisków, płyt naciskowych, haków linki, przekaźników, komparatorów, obserwatorów, lamp, pochodni, torów, bloków poleceń, tarcz, czujników światła dziennego, dzwonów, drzwi, klap, furtek, bloków dźwiękowych, miedzianych żarówek, półek, głów smoka, skrzyń z pułapką, piorunochronów, pulpitów i czujników sculkowych. Nie pojawia się dla dozowników, podajników, lejów, tłoków, wytwarzaczy i szaf grających.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 756 | 1.900 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `pos` | `block_pos` | nie | Blok. |
+| `old_power` | `i32` | nie | Sygnał, który ma teraz: 0 lub 15 dla bloku, który jest tylko włączony albo wyłączony. |
+| `new_power` | `i32` | tak | Sygnał, który ma otrzymać, od 0 do 15. Płyty naciskowe, tarcze, czujniki światła dziennego i czujniki sculkowe przyjmują ustawioną tu wartość. Każdy inny blok pozostaje bez zmian, gdy nie jest to już sygnał, który miał otrzymać. Skrzynia z pułapką podaje, ile osób ma ją otwartą, bez względu na ustawioną wartość. |

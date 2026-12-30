@@ -4931,3 +4931,18 @@ Der Server hat etwas ins Log geschrieben: eigene Zeilen, etwa wer beigetreten is
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
 | `lines` | `list:nbt` | nein | Die Zeilen, die älteste zuerst. Jede ist ein Compound mit `level`, der Zahl eines `LogLevel`, `text`, `thread`, dem Namen des Threads, und `time`, in Millisekunden seit 1970. Die Zeile eines Plugins hat auch `plugin`, die ID des Plugins, und `name`, was im Log in Klammern vor dem Text steht. Ein Plugin bekommt auch seine eigenen Zeilen. Jeder Befehl eines Spielers ist eine Zeile wie `Alex issued server command: /home`, die im Log selbst nicht steht. Ein Text mit mehr als 32.000 Byte wird gekürzt. |
+
+## redstone_switch
+
+Redstone schaltet gleich einen Block oder gibt ihm eine andere Signalstärke. Für Staub gibt es stattdessen `redstone_change`. Das Ereignis kommt für Hebel, Knöpfe, Druckplatten, Stolperdrahthaken, Verstärker, Komparatoren, Beobachter, Lampen, Fackeln, Schienen, Befehlsblöcke, Zielblöcke, Tageslichtsensoren, Glocken, Türen, Falltüren, Zauntore, Notenblöcke, Kupferlampen, Regale, Drachenköpfe, Redstone-Truhen, Blitzableiter, Lesepulte und Sculk-Sensoren. Es kommt nicht für Werfer, Spender, Trichter, Kolben, Crafter und Plattenspieler.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 756 | 1.900 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block. |
+| `old_power` | `i32` | nein | Die jetzige Signalstärke: 0 oder 15 bei einem Block, der nur an oder aus ist. |
+| `new_power` | `i32` | ja | Die Signalstärke, die er bekommen soll, von 0 bis 15. Druckplatten, Zielblöcke, Tageslichtsensoren und Sculk-Sensoren übernehmen, was hier gesetzt wird. Jeder andere Block bleibt, wie er ist, sobald das nicht mehr die vorgesehene Signalstärke ist. Eine Redstone-Truhe gibt an, wie viele sie geöffnet haben, was auch gesetzt wird. |

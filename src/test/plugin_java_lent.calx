@@ -1,0 +1,130 @@
+/// A plugin that leans on a library in another's jar and says so nowhere, as one written in Kotlin does that has no Kotlin itself
+/// (CAL-2839). On Paper the class is found in whichever plugin has it, so `--each` puts the two together, and rather with the plugin
+/// that's only there for the library than with one that has it too. One that carries the library itself stays by itself. So does one whose
+/// code never comes to the class, and one where only a library in its jar does, as that looks first whether it's there.
+module test.plugin_java_lent
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.process.{Command}
+import test.support.java_class.{jar_of}
+import test.support.java_lines.{class_text}
+import test.support.java_server.{Server}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+/// The library that's lent.
+const WORDS: str = #"
+class kit/Words
+method say (I)I public static
+iload_0
+bipush 100
+iadd
+ireturn
+end
+endclass
+"#
+
+/// Another that only one has.
+const LOGGER: str = #"
+class log/Logger
+method level ()I public static
+bipush 7
+ireturn
+end
+endclass
+"#
+
+const READER: str = #"
+known class kit/Words java/lang/Object
+known kit/Words.say(I)I
+command read
+  log "says", Words.say(20)
+"#
+
+const SAYS: str = #"
+enable
+  log "is here"
+"#
+
+/// It has more code of its own than one that only brings a library.
+const MORE: str = #"
+class probe/More
+endclass
+class probe/Most
+endclass
+"#
+
+/// The plugin's own code, that nothing calls.
+const UNUSED: str = #"
+class probe/Unused
+method never ()I public static
+bipush 20
+invokestatic kit/Words.say (I)I
+ireturn
+end
+endclass
+"#
+
+const QUIET: str = #"
+known class front/Front java/lang/Object
+known front/Front.level()I
+command level
+  log "level", Front.level()
+"#
+
+/// A library in a jar that can use another, which isn't there.
+const FRONT: str = #"
+class front/Front
+method level ()I public static
+invokestatic log/Logger.level ()I
+ireturn
+end
+endclass
+"#
+
+fn has(text: String, wanted: str) {
+    assert(text.contains(wanted), "it doesn't say\n{wanted}\nbut\n{text}")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let (jars, out, plugins) = (join(dir.copy(), "jars"), join(dir.copy(), "out"), join(dir.copy(), "plugins"))
+    for d in [jars.copy(), out.copy(), plugins.copy()] { make_dir_all(d)! }
+    let all = [
+        ("a-crowd", "{class_text("Crowd", SAYS)}{WORDS}\n{LOGGER}\n{MORE}"),
+        ("carrier", "{class_text("Carrier", READER)}{WORDS}\n{MORE}"),
+        ("idle", "{class_text("Idle", SAYS)}{UNUSED}"),
+        ("quiet", "{class_text("Quiet", QUIET)}{FRONT}"),
+        ("reader", class_text("Reader", READER)),
+        ("shelf", "{class_text("Shelf", SAYS)}{WORDS}"),
+    ]
+    for (name, text) in all { write(join(jars.copy(), "{name}.jar"), jar_of(text))! }
+
+    // Which go together is said first. Nothing's built where a server takes next to nothing, and this is only about that.
+    let sorted = Command.new(calx.copy()).args(["tools/jar2calcite.calx", jars.copy(), "--each", out]).env("JAR2CALCITE_MOST_MODULE", "1048576").output()!
+    let told = "{sorted.text()}{sorted.error_text()}"
+    has(told, "looking whether Idle and Reader can do without a class that only another plugin has\n")
+    has(told, "6 plugins in 5 bundles:\n  crowd.calcite: Crowd\n  carrier.calcite: Carrier\n  idle.calcite: Idle\n  quiet.calcite: Quiet\n  shelf.calcite: Reader and Shelf\n    Reader uses kit.Words, which Shelf has\n")
+
+    // In one bundle it isn't said to do as well without the other, and there it finds the class.
+    let given = ["idle", "reader", "shelf"].map(|n| join(jars.copy(), "{n}.jar"))
+    let whole = Command.new(calx).args(["tools/jar2calcite.calx", given[0].copy(), given[1].copy(), given[2].copy(), join(plugins, "whole.calcite")]).output()!
+    let said = "{whole.text()}{whole.error_text()}"
+    assert(whole.status.success(), "{whole.status}: {said}")
+    has(said, "these don't need each other: Idle; Reader and Shelf. In one bundle")
+
+    var s = Server.start(dir.copy(), plugins: 1)
+    s.rig.tick_n(2)
+    s.rig.server.command("read")
+    s.rig.tick_n(3)
+    s.logged("[Reader] says 120")
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

@@ -514,7 +514,7 @@ Noen tilkoblinger kan ikke holdes, fordi klienten er midt i noe som ikke kan sta
 
 Hvis serveren krasjer `crash-loop-limit` ganger og blir stående stoppet, får alle som står på vent, `crash-loop-message` og kobles fra. Står en spiller på vent gjennom 3 krasj uten å komme tilbake i spillet, slipper supervisoren taket i spilleren.
 
-Et heng teller også som et krasj. Hengvakten dreper en server som henger, etter `crash-hang-seconds`, 25 som standard. Klientene har ikke hørt noe fra serveren på så lang tid, og de gir opp etter 30 sekunder, så hold verdien under 28.
+Et heng teller også som et krasj. Hengvakten dreper en server som henger, etter `crash-hang-seconds`, 25 som standard. Klientene har ikke hørt noe fra serveren på så lang tid, og de gir opp etter 30 sekunder, så hold verdien under 28. Bare en treg maskin med tunge plugins konvertert fra Paper kan trenge 60, slik at en lang lagring ikke avbrytes av omstarten, men spillere kan miste forbindelsen imens.
 
 Hvis den nye prosessen i en hot restart dør etter at den har tatt over spillerne, holder supervisoren dem på samme måte, og den gamle serveren, som tar over igjen, konfigurerer dem på nytt og logger dem inn. Spillere som får protokollversjonen oversatt av en plugin, kobles fra her også.
 

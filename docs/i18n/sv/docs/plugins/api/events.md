@@ -4931,3 +4931,18 @@ Servern har skrivit något i loggen: egna rader, som vem som kom in, vad som sä
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
 | `lines` | `list:nbt` | nej | Raderna, den äldsta först. Var och en är en compound med `level`, talet för en `LogLevel`, `text`, `thread`, trådens namn, och `time`, i millisekunder sedan 1970. En rad från en plugin har också `plugin`, pluginens ID, och `name`, det som står inom hakparentes före texten i loggen. En plugin får också sina egna rader. Varje kommando en spelare kör är en rad som `Alex issued server command: /home`, som inte står i själva loggen. En text på mer än 32 000 byte kortas av. |
+
+## redstone_switch
+
+Redstone är på väg att slå av eller på ett block, eller ge det en annan ström. Stoft har `redstone_change` i stället. Händelsen kommer för spakar, knappar, tryckplattor, snubbeltrådskrokar, repeterare, jämförare, observatörer, lampor, facklor, räls, kommandoblock, måltavlor, dagsljussensorer, klockor, dörrar, luckor, grindar, notblock, kopparlampor, hyllor, drakhuvuden, fällkistor, åskledare, läspulpeter och sculksensorer. Den kommer inte för utskjutare, droppare, trattar, kolvar, crafterblock och skivspelare.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 756 | 1.900 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket. |
+| `old_power` | `i32` | nej | Strömmen det har nu: 0 eller 15 för ett block som bara är av eller på. |
+| `new_power` | `i32` | ja | Strömmen det ska få, från 0 till 15. Tryckplattor, måltavlor, dagsljussensorer och sculksensorer tar det som sätts här. Alla andra block förblir som de är när detta inte längre är strömmen de skulle få. En fällkista ger hur många som har den öppen, vad som än sätts. |

@@ -514,7 +514,7 @@ Algumas conexões não podem ser seguradas, porque o cliente está no meio de al
 
 Se o servidor der crash `crash-loop-limit` vezes e ficar parado, todos os segurados recebem `crash-loop-message` e são desconectados. Um jogador segurado durante 3 crashes sem voltar ao jogo é solto.
 
-Um travamento também conta como crash. A proteção contra travamento mata um servidor travado depois de `crash-hang-seconds`, 25 por padrão. Os clientes ficam todo esse tempo sem ouvir nada do servidor e desistem depois de 30 segundos, então mantenha esse valor abaixo de 28.
+Um travamento também conta como crash. A proteção contra travamento mata um servidor travado depois de `crash-hang-seconds`, 25 por padrão. Os clientes ficam todo esse tempo sem ouvir nada do servidor e desistem depois de 30 segundos, então mantenha esse valor abaixo de 28. Só uma máquina lenta com plugins pesados convertidos do Paper pode precisar de 60, para que a reinicialização não interrompa um salvamento longo, embora jogadores possam perder a conexão enquanto isso.
 
 Se o novo processo de um reinício sem queda morrer depois de assumir os jogadores, o supervisor os segura do mesmo jeito, e o servidor antigo, que retoma o servidor, os configura de novo e faz o login deles. Os jogadores cuja versão de protocolo um plugin traduz são desconectados também nesse caso.
 

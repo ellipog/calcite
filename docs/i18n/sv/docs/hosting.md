@@ -514,7 +514,7 @@ Vissa anslutningar kan inte hållas, eftersom klienten är mitt i något som int
 
 Om servern kraschar `crash-loop-limit` gånger och lämnas stoppad får alla som hålls `crash-loop-message` och kopplas bort. En spelare som hållits genom 3 krascher utan att komma tillbaka in i spelet släpps.
 
-Ett häng räknas också som en krasch. Hängskyddet dödar en server som hänger sig efter `crash-hang-seconds`, 25 som standard. Klienterna har inte hört något från servern på så lång tid, och ger upp efter 30 sekunder, så håll det under 28.
+Ett häng räknas också som en krasch. Hängskyddet dödar en server som hänger sig efter `crash-hang-seconds`, 25 som standard. Klienterna har inte hört något från servern på så lång tid, och ger upp efter 30 sekunder, så håll det under 28. Bara en långsam maskin med tunga pluginer konverterade från Paper kan behöva 60, så att en lång sparning inte avbryts av omstarten, men spelare kan tappa anslutningen under tiden.
 
 Om en hot restarts nya process dör efter att den tagit över spelarna håller supervisorn dem på samma sätt, och den gamla servern, som tar tillbaka servern, konfigurerar dem igen och loggar in dem. Spelare vars protokollversion en plugin översätter kopplas från även här.
 

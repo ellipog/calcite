@@ -514,7 +514,7 @@ Algunas conexiones no se pueden retener porque el cliente está a mitad de un pr
 
 Si el servidor falla `crash-loop-limit` veces y queda detenido, todos los retenidos reciben `crash-loop-message` y se desconectan. Un jugador retenido durante 3 fallos sin lograr volver a partida es liberado.
 
-Un bloqueo también cuenta como fallo. El detector de bloqueos mata un servidor colgado tras `crash-hang-seconds`, 25 por defecto. Los clientes llevan ese tiempo sin noticias del servidor y se desconectan a los 30 segundos, así que mantenlo por debajo de 28.
+Un bloqueo también cuenta como fallo. El detector de bloqueos mata un servidor colgado tras `crash-hang-seconds`, 25 por defecto. Los clientes llevan ese tiempo sin noticias del servidor y se desconectan a los 30 segundos, así que mantenlo por debajo de 28. Solo una máquina lenta con plugins pesados convertidos de Paper puede necesitar 60, para que el reinicio no corte un guardado largo, aunque mientras tanto los jugadores pueden perder la conexión.
 
 Si el proceso nuevo de un reinicio en caliente muere tras haber tomado el relevo de los jugadores, el supervisor los retiene de la misma forma, y el servidor antiguo, al retomar el servicio, los reconfigura e inicia su sesión. Los jugadores cuya versión del protocolo traduce un plugin se desconectan también en este caso.
 

@@ -514,7 +514,7 @@ Manche Verbindungen kann der Supervisor nicht halten, weil der Client mitten in 
 
 Bleibt der Server nach `crash-loop-limit` Abstürzen gestoppt, erhalten alle wartenden Spieler `crash-loop-message` und die Verbindung wird getrennt. Wer über 3 Abstürze hinweg nicht zurück ins Spiel gelangt, wird ebenfalls getrennt.
 
-Auch ein Hänger zählt als Absturz. Der Schutz vor Hängern beendet einen festgefahrenen Server nach `crash-hang-seconds` Sekunden, standardmäßig 25. So lange haben die Clients keine Nachricht vom Server erhalten. Nach 30 Sekunden geben sie auf. Halte den Wert daher unter 28.
+Auch ein Hänger zählt als Absturz. Der Schutz vor Hängern beendet einen festgefahrenen Server nach `crash-hang-seconds` Sekunden, standardmäßig 25. So lange haben die Clients keine Nachricht vom Server erhalten. Nach 30 Sekunden geben sie auf. Halte den Wert daher unter 28. Nur ein langsamer Rechner mit schweren, von Paper konvertierten Plugins braucht eventuell 60, damit der Neustart kein langes Speichern abbricht. Dabei können Spieler allerdings die Verbindung verlieren.
 
 Stürzt der neue Prozess bei einem Hot Restart nach der Spielerübernahme ab, hält der Supervisor die Verbindungen auf dieselbe Weise offen. Der alte Server übernimmt wieder, konfiguriert die Clients erneut und meldet die Spieler an. Auch hier werden Spieler getrennt, deren Protokollversion ein Plugin übersetzt.
 
