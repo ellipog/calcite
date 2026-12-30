@@ -420,7 +420,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## player_entity
 
-Devuelve la entidad de un jugador local para usarla con `entity_snapshot`. Reaparecer, cambiar de mundo o desconectarse invalida el identificador. Las demás llamadas de entidad también lo aceptan, salvo `entity_remove` y `entity_nbt_merge`, que devuelven `denied` para un jugador.
+Devuelve la entidad de un jugador local para usarla con `entity_snapshot`. Reaparecer, cambiar de mundo o desconectarse invalida el identificador. Las demás llamadas de entidad también lo aceptan, salvo `entity_remove`, `entity_nbt_merge` y `entity_nbt_remove`, que devuelven `denied` para un jugador.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1459,5 +1459,119 @@ int32_t calcite_v1_player_spin_attack(uint64_t ctx, uint64_t player, int32_t tic
 | `ticks` | `i32` | Duración en ticks, de 1 a 1200, o 0 para terminar el giro actual. |
 | `damage` | `f32` | Daño base finito y no negativo, antes del tiempo de recarga y los demás modificadores. |
 | `item` | `bytes` | Una pila NBT como arma independiente o una secuencia vacía de bytes si el jugador gira desarmado. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_teleport_request
+
+Solicita teletransportar al jugador cuando estén listos los chunks de destino. Requiere una suscripción a `player_teleport_result`. Espera a la barrera incluso dentro de una región. Devuelve `wrong_phase` fuera de la llamada propia o sin suscripción y `budget_exceeded` con 8 viajes en espera para este jugador o 256 en el servidor, contando todos los plugins.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 479 | 1.89 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len, int64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador de esta región. |
+| `to` | [`layout:Location`](types.md#location) | El destino absoluto. |
+
+Resultado: `i64`. Un número de solicitud positivo. Todavía no confirma la llegada.
+
+## player_reconfigure
+
+Solicita una nueva configuración para un jugador en partida. También requiere `modded_clients`. En la siguiente barrera del tick se atiende la primera solicitud de cada jugador. Tras sincronizar los registros, solo se ejecuta la tarea elegida de este plugin. Usa `config_task_finish` en su callback de red para reanudar el juego o rechazar al cliente. El éxito indica que la solicitud está en la cola. Devuelve `conflict` si el jugador está ocupado, `unsupported` si el cliente está traducido o pasa por una pasarela y durante una grabación, `denied` si la tarea es de otro plugin y `wrong_phase` si el jugador está muerto o ya se está configurando.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | `player_admin` | `modded_clients` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `task` | [`handle:config_task`](README.md#handles) | Una tarea de configuración registrada por este plugin. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_ally_rules
+
+Lee las reglas temporales de alianza de este plugin para un jugador, incluidos los cambios de esta llamada.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 493 | 1.112 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+
+Resultado: `bytes`. Un compuesto NBT en formato de red con un compuesto por cada clave de regla, que contiene su `team`. Versiones posteriores pueden añadir campos.
+
+## player_set_ally_rule
+
+Añade o sustituye una regla para un jugador. Mientras exista el equipo indicado, las comprobaciones de alianza incluyen a sus criaturas y soportes para armaduras. La pertenencia al equipo y el PvP siguen igual. Una quinta clave entre todos los plugins devuelve `budget_exceeded`. Versiones posteriores pueden permitir más. Las reglas caducan al desconectarse, desactivar o recargar el plugin o reiniciar el servidor.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 494 | 1.112 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `key` | `str` | Una clave del espacio de nombres de este plugin, de hasta 128 bytes. |
+| `team` | `str` | El nombre del equipo, de hasta 128 bytes: letras ASCII, dígitos, puntos, guiones bajos, guiones o signos más, como en `/team add`. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_remove_ally_rule
+
+Elimina una regla de este plugin para el jugador. Si la clave no existe, no cambia nada.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 495 | 1.112 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `key` | `str` | Una clave del espacio de nombres de este plugin, de hasta 128 bytes. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_change_server
+
+Envía a un jugador a otro servidor de la red con la conexión que ya tiene. El envío queda en cola. Cuando retorna el manejador o callback que hizo la llamada, se dispara `player_change_server`, y cancelarlo descarta el envío. El jugador sigue jugando aquí hasta que el otro servidor tenga sitio para él. Si no lo tiene, se queda y el chat le dice por qué. Devuelve `not_found` para un servidor que no está en la red, `bad_argument` para este mismo y `denied` en un manejador de `player_transfer` o `player_change_server`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.136 | region, server, live | `player_admin` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `server` | `str` | El ID del servidor en `network.toml`. |
 
 Devuelve 0 si la operación se completa correctamente.

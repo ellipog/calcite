@@ -5,8 +5,9 @@ module test.plugin_entity_filters
 import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_STALE_HANDLE}
 import plugin.loader.{Notice}
 import plugin.notices.{why}
-import protocol.play.{ServerboundAttack, ServerboundInteract}
+import protocol.play.{ClientboundSetEntityLink, ServerboundAttack, ServerboundClientTickEnd, ServerboundInteract}
 import protocol.state.{State}
+import protocol.wire.{Reader}
 import server.i18n.{Locale}
 import server.link.{Link}
 import std.env.{variable}
@@ -15,17 +16,18 @@ import std.net.{Net}
 import std.time.{Instant}
 import std.path.{join}
 import std.pool.{set_workers}
-import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, packet, stopped}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, packet, stopped, use_on}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, plugin_host, published, recorded_with_data, replayed_with_data, run_child, run_child_on}
+import world.pos.{BlockPos}
 
 // Hears of what its filters take.
 const CENSUS: str = #"
-import calcite.{AbiError, EVENT_CHUNK_LOAD, EVENT_ENTITY_DEATH, EntitySnapshot, Filter, GlobalCtx, LOG_LEVEL_INFO, PRIORITY_NORMAL, RegionCtx, RegistryEntry}
+import calcite.{AbiError, EVENT_CHUNK_LOAD, EVENT_ENTITY_DEATH, EntitySnapshot, Filter, GlobalCtx, LOG_LEVEL_INFO, PRIORITY_NORMAL, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_DENIED}
 import calcite.attrs.{Priority, entity_filter, on, plugin}
 import calcite.kit.{Event, Part, to_bytes}
-import std.nbt.{parse_snbt}
+import std.nbt.{Tag, parse_snbt}
 
-@plugin(id: "census", api: "1.43")
+@plugin(id: "census", api: "1.110")
 pub struct Census {
     farm: Farm
     undead: Undead
@@ -38,7 +40,9 @@ pub struct Census {
     died: Died
     hit: Hit
     hit_player: HitPlayer
+    lead_return: LeadReturn
     used: Used
+    lead_observer: LeadObserver
     shot: Shot
     farm_shot: FarmShot
 }
@@ -156,10 +160,33 @@ pub fn hit_player(ctx: RegionCtx, e: Event) ! AbiError {
     try ctx.log(LOG_LEVEL_INFO, "hit {try kind(ctx, try ctx.entity_snapshot(entity))}")
 }
 
+// Only a main hand click suppresses a return. Offhand clicks use the default.
+@on("player_interact_entity", priority: Priority.Early)
+pub fn lead_return(ctx: RegionCtx, e: Event) ! AbiError {
+    assert(e.fields["drop_leads"] == Tag.Byte(1))
+    if e.fields["hand"] == Tag.Int(0) {
+        for invalid in [Tag.Int(0), Tag.Byte(2)] {
+            let err(problem) = ctx.event_set_field("drop_leads", to_bytes(invalid)) else panic("invalid flag")
+            assert(problem.code == STATUS_BAD_ARGUMENT)
+        }
+        try ctx.event_set_field("drop_leads", to_bytes(Tag.Byte(0)))
+    }
+}
+
 @on("player_interact_entity", filter: "Farm")
 pub fn used(ctx: RegionCtx, e: Event) ! AbiError {
     let entity = e.entity("entity") else fail AbiError { code: -1 }
-    try ctx.log(LOG_LEVEL_INFO, "used {try kind(ctx, try ctx.entity_snapshot(entity))}")
+    let name = try kind(ctx, try ctx.entity_snapshot(entity))
+    let main = e.fields["hand"] == Tag.Int(0)
+    assert(e.fields["drop_leads"] == Tag.Byte(if main { 0i8 } else { 1i8 }))
+    if main and name == "cow" { try ctx.event_cancel(true) }
+    try ctx.log(LOG_LEVEL_INFO, "used {name}")
+}
+
+@on("player_interact_entity", priority: Priority.Observe)
+pub fn lead_observer(ctx: RegionCtx, _e: Event) ! AbiError {
+    let err(problem) = ctx.event_set_field("drop_leads", to_bytes(Tag.Byte(1))) else panic("observer set a flag")
+    assert(problem.code == STATUS_DENIED)
 }
 
 @on("projectile_hit", filter: "Loose")
@@ -242,6 +269,107 @@ fn loaded(rig: mut Rig, trace: mut List<String>) {
     assert(missing.len() == 1, "{told}")
 }
 
+fn lead_click(rig: mut Rig, id: i32, hand: i32, want: List<(i32, i32)>) {
+    rig.clients[0].play_bytes = some([])
+    rig.send(0, packet(ServerboundInteract { entity_id: id, hand: hand, rest: [0u8, 0u8] }, State.Play))
+    rig.send(0, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick_n(2)
+    var links = List<(i32, i32)>()
+    let packets = rig.clients[0].play_bytes.take()!
+    for (kind, bytes) in packets {
+        if kind == ClientboundSetEntityLink.id(State.Play) {
+            var r = Reader.new(bytes.copy())
+            let link = ClientboundSetEntityLink.read(mut r)!
+            links.push((link.source, link.dest))
+        }
+    }
+    assert(links.len() == want.len() and want.all(|link| links.contains(link)), "expected links {want}, got {links}")
+}
+
+fn lead_check(rig: mut Rig, conditions: str) {
+    let got = answer(mut rig, "execute {conditions}")
+    assert(got.contains("Test passed"), "{conditions} gave {got}")
+}
+
+fn one_lead(rig: mut Rig) {
+    let items = answer(mut rig, "execute if entity @e[type=item]")
+    assert(items.trim() == "Test passed. Count: 1", items)
+    lead_check(mut rig, #"if entity @e[type=item,nbt={Item:{id:"minecraft:lead",count:1}}]"#)
+    rig.console("kill @e[type=item]")
+    rig.tick()
+}
+
+fn lead_returns(rig: mut Rig, trace: mut List<String>) {
+    let steve = rig.clients[0].id
+    rig.console("gamemode survival Steve")
+    rig.console("gamerule entity_drops true")
+    rig.console("item replace entity Steve weapon.offhand with lead 3")
+    let pig = summoned(mut rig, "pig", 2.5, 0.5)
+    lead_click(mut rig, pig, 1, [(pig, steve)])
+    lead_click(mut rig, pig, 0, [(pig, 0)])
+    lead_check(mut rig, "unless data entity @e[type=pig,limit=1] leash unless entity @e[type=item]")
+    let held = answer(mut rig, "execute if items entity Steve weapon.offhand minecraft:lead")
+    assert(held.trim() == "Test passed. Count: 2", held)
+
+    // A fresh click has the default again. It can drop only the lead just taken off.
+    lead_click(mut rig, pig, 1, [(pig, steve)])
+    lead_click(mut rig, pig, 1, [(pig, 0)])
+    one_lead(mut rig)
+    expect(mut rig, mut trace, "used pig, used pig, used pig, used pig")
+
+    // Cancelling a cut keeps both the link and the durability.
+    let cow = summoned(mut rig, "cow", -1.5, 1.5)
+    lead_click(mut rig, cow, 1, [(cow, steve)])
+    rig.console("item replace entity Steve weapon.mainhand with shears")
+    lead_click(mut rig, cow, 0, [])
+    lead_check(mut rig, "if data entity @e[type=cow,limit=1] leash if items entity Steve weapon.mainhand minecraft:shears[minecraft:damage=0] unless entity @e[type=item]")
+
+    // One click takes both leads off a knot. It wears the shears once and removes the knot.
+    rig.console("item replace entity Steve weapon.offhand with lead")
+    lead_click(mut rig, pig, 1, [(pig, steve)])
+    rig.console("item replace entity Steve weapon.mainhand with lead")
+    rig.console("setblock 0 -60 2 oak_fence")
+    let before = rig.clients[0].seen.len()
+    rig.send(0, use_on(BlockPos { x: 0, y: -60, z: 2 }, 1))
+    rig.tick_n(2)
+    assert(rig.clients[0].seen.len() == before + 1, "no knot")
+    let knot = rig.clients[0].seen[before]
+    rig.console("item replace entity Steve weapon.mainhand with shears")
+    lead_click(mut rig, knot, 0, [(pig, 0), (cow, 0)])
+    lead_check(mut rig, "unless entity @e[type=leash_knot] unless entity @e[type=item] if items entity Steve weapon.mainhand minecraft:shears[minecraft:damage=1]")
+    expect(mut rig, mut trace, "used cow, used cow, used pig")
+
+    // A boat also drops nothing when asked. Creative removal can't force a return.
+    rig.console("clear Steve")
+    rig.console("item replace entity Steve weapon.offhand with lead")
+    let boat = summoned(mut rig, "oak_boat", 0.5, -1.5, "")
+    lead_click(mut rig, boat, 1, [(boat, steve)])
+    lead_click(mut rig, boat, 0, [(boat, 0)])
+    lead_check(mut rig, "unless items entity Steve weapon.offhand minecraft:lead unless entity @e[type=item]")
+    rig.console("gamemode creative Steve")
+    rig.console("item replace entity Steve weapon.offhand with lead")
+    lead_click(mut rig, boat, 1, [(boat, steve)])
+    lead_click(mut rig, boat, 1, [(boat, 0)])
+    lead_check(mut rig, "if items entity Steve weapon.offhand minecraft:lead unless entity @e[type=item]")
+
+    // A dispenser cutting the player's lead still drops it after a main hand click.
+    rig.console("gamemode survival Steve")
+    rig.console("item replace entity Steve weapon.mainhand with lead")
+    lead_click(mut rig, pig, 0, [(pig, steve)])
+    rig.console(#"setblock -1 -60 0 dispenser[facing=east]{Items:[{Slot:0b,id:"minecraft:shears",count:1}]}"#)
+    rig.console("setblock -2 -60 0 redstone_block")
+    rig.tick_n(6)
+    lead_check(mut rig, "unless data entity @e[type=pig,limit=1] leash")
+    one_lead(mut rig)
+    expect(mut rig, mut trace, "used pig")
+    rig.console("gamerule entity_drops false")
+    rig.console("fill -2 -60 0 0 -60 2 air")
+    rig.console("kill @e[type=!player]")
+    rig.console("clear Steve")
+    rig.console("gamemode creative Steve")
+    rig.tick_n(22)
+}
+
 fn touches(rig: mut Rig, trace: mut List<String>) {
     let pig = summoned(mut rig, "pig", 2.0, 1.5)
     let sheep = summoned(mut rig, "sheep", 0.5, 2.5)
@@ -287,6 +415,7 @@ fn scene(rig: mut Rig) -> List<String> {
     var trace = List<String>()
     prepared(mut rig)
     loaded(mut rig, mut trace)
+    lead_returns(mut rig, mut trace)
     touches(mut rig, mut trace)
     return trace
 }
@@ -381,7 +510,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
-            assert(build_plugin(dir.copy(), "census", String(CENSUS), "\"events\"", runtime == "wasm", "1.43"), "building census needs calx")
+            assert(build_plugin(dir.copy(), "census", String(CENSUS), "\"events\"", runtime == "wasm", "1.110"), "building census needs calx")
         }
         if published(dir.copy(), publish, runtime) { continue }
         let live = temp_dir()!

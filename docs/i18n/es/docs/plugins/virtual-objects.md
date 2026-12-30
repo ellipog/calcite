@@ -121,6 +121,16 @@ form.number("count", "How many", 1.0, 64.0, step: 1.0)
 form.checkbox("gift", "Wrap it")
 ```
 
+### Diálogos en la pantalla de pausa {#pause-screen-dialogs}
+
+`pause_dialog_set(dialog)` pone en la pantalla de Esc de los jugadores un botón que abre un diálogo de tu plugin, y `dialog_show(player, dialog)` le muestra uno a un jugador al momento. Las dos reciben el diálogo como está en un paquete de datos, en NBT, y necesitan `virtual`. El cliente hace por sí solo lo que dicen los botones, como ejecutar un comando en nombre del jugador, así que no se llama a ningún manejador `@on_dialog`.
+
+- `pause_dialog_set` vale para los jugadores que entren a partir de entonces. Llámala en `"server_started"`, antes de que nadie pueda entrar, y en `@on_reload`, ya que una recarga en vivo quita el diálogo. Uno vacío también lo quita.
+- El texto del botón es el `external_title` del diálogo. Su `title` va encima del diálogo.
+- Las dos devuelven `bad_argument` para un diálogo que vanilla no puede leer. `pause_dialog_set` devuelve `wrong_phase` mientras el servidor arranca.
+
+El [ejemplo Servers](../../plugins/samples/README.md#servers) usa las dos.
+
 ## Cámara y borde {#camera-and-border}
 
 La cámara recibe `world`, `pos` (tres doubles) y `rotation` opcional (giro e inclinación, dos floats). Funciona en el mundo del jugador, dentro del alcance y en un chunk ya enviado. El borde admite `center` (dos doubles), `size` (double), `warning_blocks` y `warning_time` (enteros no negativos, tiempo en segundos). Por defecto usa los valores de vanilla. Gana el identificador más alto; al ocultarlo se restaura la vista anterior o la del juego. El borde real no cambia.
@@ -138,6 +148,30 @@ Los textos aceptan cadenas o componentes. Una actualización puede omitir campos
 `mode: sidebar` también admite hasta 15 `entries` en lugar de `lines`. Cada compuesto incluye un `label` de texto, un `score` entero NBT (puede ser negativo) y un `number_format` opcional: `{mode:"blank"}` oculta el número, `{mode:"styled",style:{bold:1b}}` le da estilo y `{mode:"fixed",text:"Points"}` lo sustituye por texto. Sin formato se muestra el entero sin estilo. Una actualización que define `entries` sustituye a `lines`, y viceversa.
 
 `mode: team` también admite `name_tag_visibility` (`always`, `never`, `hideForOtherTeams`, `hideForOwnTeam`), `collision_rule` (`always`, `never`, `pushOtherTeams`, `pushOwnTeam`) y los booleanos de tipo byte NBT `friendly_fire` y `see_friendly_invisibles` (`0b` o `1b`). Los valores predeterminados son `always` para las reglas y `0b` para ambos indicadores. Solo se envían al espectador y no cambian las colisiones ni el combate en el servidor.
+
+Con el permiso `virtual`, usa `calcite.boss_bars` para mostrar una barra de jefe a los jugadores que elijas. Indica el título con `BossBar.named` o asigna un componente de texto a `title`. Por defecto la barra está llena, es rosa y no tiene divisiones ni efectos activos.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, VIRTUAL_KIND_BOSS_BAR, VirtualObject}
+import calcite.boss_bars.{BarColor, BarFlags, BarOverlay, BossBar}
+
+pub fn charge(ctx: RegionCtx, player: Player) -> VirtualObject ! AbiError {
+    var bar = BossBar.named("Charge")
+    bar.color = some(BarColor.Blue)
+    bar.overlay = some(BarOverlay.Notched10)
+    bar.flags = some(BarFlags { darken_screen: true })
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_BOSS_BAR, try bar.spec())
+    try ctx.virtual_show(handle, player)
+    return handle
+}
+
+pub fn halfway(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = BossBar { progress: some(0.5f32) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+```
+
+Al actualizar se conservan los campos omitidos. `progress` debe ser un número finito entre 0 y 1, ambos incluidos. Al indicar `flags` se sustituyen a la vez `darken_screen`, `play_music` y `create_fog`. Usa `some(BarFlags {})` para desactivar los tres efectos. `virtual_hide` oculta la barra a un jugador y `virtual_destroy` la elimina para todos.
 
 Usa `calcite.scoreboards` para crear un marcador. Elige `Sidebar.plain` para líneas sencillas o `SidebarRows.Entries` para dar a cada entrada su propia puntuación y formato numérico. Usa `ScoreView` con `ScoreSlot.PlayerList` o `ScoreSlot.BelowName` para mostrar puntuaciones junto a los nombres de los jugadores.
 

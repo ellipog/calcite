@@ -100,12 +100,31 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 
 `next()` の結果にはワールドと X、Z があります。`key()` は下位 32 ビットに X、上位 32 ビットに Z を格納します。`rewind()` で先頭に戻ります。退出したプレイヤーや、死亡してどのワールドにもいないプレイヤーには `stale_handle`、別のリージョンのプレイヤーには `out_of_region`、クライアントの再設定中やワールドの移動中は `wrong_phase`、記録や再生中に表示が非公開の間は `not_found`、接続を参照できない呼び出しでは `unsupported` を返します。
 
+## レシピブック {#recipe-book}
+
+プレイヤーのエンティティを読み取れるリージョン、サーバー、ライブの各呼び出しで `RecipeBook.read(ctx, player)` を使えます。複合タグ全体を一度に読み取るので、`entity_nbt_read` の上限である 1 MiB が適用されます。すでにタグがある場合は `RecipeBook.from_nbt(tag)` を使います。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.recipe_book.{RecipeBook}
+
+pub fn highlighted(ctx: RegionCtx, player: Player, id: String) -> bool? ! AbiError {
+    let book = (try RecipeBook.read(ctx, player)) else return none
+    return some(book.highlighted.contains(id))
+}
+```
+
+`recipeBook` がなければ `none` が返ります。空のブックには空の集合が 2 つあります。`known` は習得済みのレシピ、`highlighted` はまだ表示対象としてマークされているレシピです。どちらも名前空間付き ID の保存順を保持します。リロードで削除されたレシピの ID がどちらの集合にも残ることがあります。習得済みでもその場でクラフトできるとは限りません。
+
+`crafting`、`furnace`、`blast_furnace`、`smoker` の `open` は各タブが開いているか、`filtering` はプレイヤーがクラフト可能なレシピだけを表示するフィルターを選んだかを示します。
+
 ## プレイヤーの変更 {#changing-a-player}
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
 | `player_send(player, text, overlay)` | システムメッセージを送信します。`overlay` が true の場合はホットバーの上に 1 行表示します。`text` は NBT のテキストコンポーネントで、`Text.component` で作れます。`tell` がこれをラップしています。 | `text` が NBT でなければ `bad_layout`、テキストコンポーネントでないか 1 MiB を超える場合は `bad_argument`。退出中のプレイヤーは `stale_handle`。 |
 | `player_teleport(player, to)` | プレイヤーを `Location` に移動します。リージョン内ならすぐに移動します。それ以外の場合は、移動先のチャンクが読み込まれた後、移動先のリージョンにプレイヤーを引き渡します。`world_write` が必要です。 | 座標、yaw、pitch のいずれかが有限でない場合、X か Z が -30,000,000 以上 30,000,000 未満でない場合、または Y が -20,000,000 以上 20,000,000 未満でない場合は `bad_argument`。`to.world` がワールドでなければ `bad_handle`。読み込まれていないワールド、または死亡中、リスポーン中、退出中のプレイヤーは `stale_handle`。`"player_teleport"` ハンドラーの中では `denied` で、代わりにイベント自身の `to` を変更します。 |
+| `player_teleport_request(player, to)` | 目的地のチャンクが用意できたらプレイヤーをテレポートするよう依頼します。`player_teleport_result` の購読が必要です。同じリージョン内でも同期点まで待ちます。自身の呼び出し以外や未購読の場合は `wrong_phase`、このプレイヤーの保留中の依頼が 8 件、またはサーバー全体 (全プラグインの合計) で 256 件ある場合は `budget_exceeded` を返します。 | プレイヤーと目的地の検査は `player_teleport` と同じです。`world_write` が必要です。 |
 | `player_move_by(player, by)` | `/tp @s ~100 ~ ~` と同じように、プレイヤーを今いるワールドの中で一定の距離だけ移動します。クライアントはその時点の自分の位置に距離を足すので、`player_teleport` と違って、歩行や視点の動きが途切れません。見た目が同じ 2 つの場所の間で使います。`world_write` が必要です。 | `player_teleport` と同じエラー。距離のいずれかの成分が有限でない場合、または移動先が上記の範囲の外になる場合は `bad_argument`。 |
 | `player_teleport_cost(player, to, levels)` | 経験値レベルを `levels` 消費するテレポートをキューに入れます。`world_write` が必要です。ゼロなら `player_teleport` と同じです。有料の場合はレベルを再確認し、到着時のみ消費します。指定したワールド内では座標を変更できます。中止、移動先ワールドの変更、移動先チャンクの未読み込み、移動時のレベル不足では消費しません。 | `player_teleport` のエラーに加え、消費量が負なら `bad_argument`、要求時にレベルが不足していれば `denied`、経験値のスナップショットがなければ `wrong_phase`。 |
 | `player_teleport_cost_points(player, to, points)` | 経験値を `points` ポイント消費するテレポートをキューに入れます。ポイントの価値はどのレベルでも同じです。`total` ではなく、現在のレベルまでのポイントとバーの分を数えます。その他は `player_teleport_cost` と同じで、到着時のみ消費し、`world_write` が必要です。 | `player_teleport_cost` のエラー。要求時にポイントが不足していれば `denied`。 |
@@ -122,6 +141,7 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 | `player_set_abilities(player, abilities)` | 能力を変更し、クライアントに送信します。`player_admin` が必要です。 | 15 を超えるフラグ、飛行可能でない飛行、0 から 1 の範囲外の速度は `bad_argument`。 |
 | `player_kick(player, reason)` | 理由付きでプレイヤーを切断します（`/kick` と同様）。切断はキューに入れられます。呼び出しを行ったハンドラまたはコールバックが戻ると、`player_kick` が `/kick` のときのように発火し、キャンセルされるとプレイヤーはここに残ります。呼び出し元は、自身の `player_kick` ハンドラで結果を確認できます。`player_admin` が必要です。 | 理由が NBT テキストコンポーネントでない場合は `bad_argument` または `bad_layout`。`player_kick` または `player_transfer` ハンドラ内では `denied`。プレイヤーが退出中の場合は `stale_handle`。 |
 | `player_transfer(player, server, port)` | `/transfer` と同じようにプレイヤーを別のサーバーに送ります。送信はキューに入ります。呼び出したハンドラーやコールバックが戻ると `/transfer` と同じように `"player_transfer"` が発火し、キャンセルされると送信は取りやめになります。呼び出した側は結果を自分の `"player_transfer"` ハンドラーで確認します。`player_admin` が必要です。 | `server` が空か 32767 バイトを超える場合、またはポートが 1 から 65535 の範囲外の場合は `bad_argument`。`"player_transfer"` ハンドラーの中では `denied`。退出中のプレイヤーには `stale_handle`。 |
+| `player_change_server(player, server)` | プレイヤーを今の接続のまま、[ネットワーク](../guide/network.md)内の別のサーバーに、`network.toml` での ID で送ります。移動はキューに入ります。呼び出したハンドラーやコールバックが戻ると `"player_change_server"` が発火し、キャンセルされると移動は取りやめになります。移動先に空きができるまで、プレイヤーはここで遊び続けます。空きがなければここに残り、理由がチャットで伝えられます。`player_admin` が必要です。 | ネットワークにないサーバーには `not_found`。このサーバー自身には `bad_argument`。`"player_change_server"` または `"player_transfer"` ハンドラーの中では `denied`。退出中のプレイヤーには `stale_handle`。 |
 | `player_connection(player)` | [カスタムペイロードと生のパケット](raw-packets.md)に使う、プレイヤーの接続。`player_login` と `configuration_start` のハンドラーでは、まだオンラインでない、イベントの対象のプレイヤーにも使えます。 | オンラインでない、または離れようとしているプレイヤーは `stale_handle`。 |
 | `connection_player(connection)` | ネットワークスレッドで使う、逆の呼び出し：カスタムペイロードを送ったプレイヤーなど、現在の呼び出しの対象になっている接続のプレイヤー。 | net の呼び出しの外、または接続がプレイ中になる前は `wrong_phase`。 |
 
@@ -231,6 +251,12 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
     try show(ctx, player)
 }
 ```
+
+## 一時的な同盟 {#temporary-allies}
+
+API 1.112 以降、`world_write` を持つプラグインは、同じリージョンにいるプレイヤーとスコアボードのチームを一時的に同盟関係にできます。たとえば `ctx.player_set_ally_rule(player, "camp:visit", "keepers")` を呼ぶと、警備のモブが訪問者を通します。標的の選択や範囲攻撃などで味方を判定するとき、そのチームのモブと防具立ては味方として扱われます。すでにプレイヤーを追っているモブも、ほとんどが追跡をやめます。プレイヤーに攻撃されても反撃しません。プレイヤーのペットは休戦の対象になりません。プレイヤーの所属チーム、PvP、直接ダメージのルールは変わりません。チームが存在しない場合は、その名前のチームができるまで一致しません。
+
+キーは自分のプラグインの名前空間で 128 バイト以内にします。同じキーはルールを置き換えます。ルールは全プラグイン合わせてプレイヤーごとに 4 個までで、5 個目は `budget_exceeded` になります。今後のバージョンで増えることがあります。`player_ally_rules(player)` は、この呼び出しで保留中の変更を含む自分のルールを、`{"camp:visit": {team: "keepers"}}` のようなネットワーク形式の NBT コンパウンドで返します。今後のバージョンでフィールドが増えることがあります。`player_remove_ally_rule(player, key)` で 1 件削除できます。呼び出しに失敗すると変更は破棄されます。切断、プラグインの停止や再読み込み、サーバーの再起動でルールは失効します。
 
 ## タイトル、満腹度、本 {#titles-food-and-books}
 

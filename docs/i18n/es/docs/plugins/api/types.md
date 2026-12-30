@@ -380,7 +380,7 @@ Para qué llama el servidor a una instancia live, además de las llamadas que re
 | `map_mark_check` | 46 | Se redibujó un mapa que alguien lleva en la mano donde está una de las marcas del plugin, `checkBanners`: el plugin puede cambiarla con `live_map_mark` o quitarla con `live_map_unmark` si ya no está ahí lo que representaba. Llega con la columna de bloques en la que se puso la marca, poco después de que se dibuje, para un mapa que no esté bloqueado y en una dimensión sin techo. Entrada: el identificador del mundo como `u64` little-endian, el ID del mapa como `i32` little-endian, la clave de la marca precedida de su longitud como `u32` little-endian y luego sus datos. Sin respuesta. |
 | `container_fits` | 60 | `container_may` para una pila que se quiere meter, preguntado una sola vez para todas las ranuras: en cuáles de las que da `container_read` puede entrar la pila, según `canPlaceItem` y `canPlaceItemThroughFace`. La entrada es como en `container_read`, seguida de la pila. Responde con el byte 1 y luego los números de esas ranuras como `u32` little-endian en cualquier orden, ninguno si no entra en ninguna. Omite una ranura que ahora no tenga sitio para ella, en la que de todos modos no entraría nada: una tolva pregunta esto primero y solo lee el contenedor si hay alguna ranura. Si el bloque no es un contenedor por ese lado, responde solo con el byte 1. A un plugin que responde con nada o con 0 se le pregunta desde entonces `container_may` por cada ranura, hasta que su instancia empiece de nuevo, así que respóndelo para todos los contenedores del plugin o para ninguno. |
 | `storage_read` | 61 | La instancia de otro plugin lee con `live_storage_read` el almacenamiento de recursos de un bloque del plugin cuya definición tiene `storage`. Entrada: el identificador del mundo como `u64` little-endian, X, Y y Z como `i32` little-endian, el estado del bloque como `u32` little-endian, el lado como `u32` little-endian (6 si no se indica ninguno) y el tipo de recurso como `u32` little-endian (`StorageKind`). No respondas nada si el bloque no tiene almacenamiento de ese tipo en ese lado; si lo tiene, responde el byte 1 y después cada vista precedida de su longitud como `u32` little-endian: la longitud de su variante como `u32` little-endian, la variante, y su cantidad y capacidad como `i64` little-endian. Una variante está vacía si no hay recurso, y siempre para la energía; en los demás casos es el ID en tiempo de ejecución del recurso como `u32` little-endian seguido, si tiene componentes, de un compuesto NBT binario sin nombre. |
-| `storage_move` | 62 | La instancia de otro plugin pone o saca un recurso con `live_storage_move` en un bloque del plugin cuya definición tiene `storage`. Entrada como en `storage_read`, y después la cantidad máxima que se mueve como `i64` little-endian, 1 para sacar o 0 para poner como `u32` little-endian, 1 para solo simular o 0 para mover como `u32` little-endian, y la variante. Solo se mueve el mismo recurso con los mismos componentes. Responde la cantidad movida, o la que se movería, como `i64` little-endian. Al simular no cambies nada. Comprueba primero y escribe al final: quien llama recibe `not_found` si esta llamada falla, aunque el recurso ya se haya movido. Compara los componentes como NBT y no byte a byte, porque sus claves pueden venir en cualquier orden. Sin componentes no hay compuesto, y uno vacío no es válido. |
+| `storage_move` | 62 | La instancia de otro plugin pone o saca un recurso con `live_storage_move` en un bloque del plugin cuya definición tiene `storage`. Entrada como en `storage_read`, y después la cantidad máxima que se mueve como `i64` little-endian, 1 para sacar o 0 para poner como `u32` little-endian, 1 para solo simular o 0 para mover como `u32` little-endian, y la variante. Solo se mueve el mismo recurso con los mismos componentes. Responde la cantidad movida, o la que se movería, como `i64` little-endian. Al simular no cambies nada. Comprueba primero y escribe al final: quien llama recibe `service_failed` si esta llamada falla, aunque el recurso ya se haya movido. Compara los componentes como NBT y no byte a byte, porque sus claves pueden venir en cualquier orden. Sin componentes no hay compuesto, y uno vacío no es válido. Responde 0 si no se mueve nada: no responder a un movimiento real cuenta como fallo. |
 
 ### LiveWatch
 
@@ -541,6 +541,22 @@ Por qué se movió un jugador. Hoy `player_move_block` solo informa de `walk`.
 | `vehicle` | 2 | Un vehículo que monta el jugador. |
 | `pushed` | 3 | Por el empuje de una entidad, un pistón o el agua. |
 
+### TeleportRelative
+
+Qué partes del teletransporte son relativas al empezar el evento. Un conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `x` | 1 | Desplazarse con respecto a la coordenada X actual del jugador. |
+| `y` | 2 | Desplazarse con respecto a la coordenada Y actual del jugador. |
+| `z` | 4 | Desplazarse con respecto a la coordenada Z actual del jugador. |
+| `yaw` | 8 | Girar con respecto a la orientación horizontal actual del jugador. |
+| `pitch` | 16 | Girar con respecto a la inclinación vertical actual del jugador. |
+| `velocity_x` | 32 | Conservar la velocidad en el eje X. |
+| `velocity_y` | 64 | Conservar la velocidad en el eje Y. |
+| `velocity_z` | 128 | Conservar la velocidad en el eje Z. |
+| `rotate_velocity` | 256 | Rotar el vector de velocidad según el cambio de orientación horizontal y vertical antes de conservar sus componentes. |
+
 ### TeleportCause
 
 Por qué se teletransporta a un jugador fuera de la reaparición.
@@ -650,6 +666,17 @@ Por qué apareció una entidad.
 | `conversion` | 8 | La conversión de otra entidad, como al curar a un aldeano zombi. |
 | `other` | 9 | Cualquier otro caso, como un objeto soltado, un proyectil, un bloque que cae, un gólem construido o una invasión. |
 
+### OrbSource
+
+La recompensa que creó un orbe de experiencia. Versiones posteriores pueden añadir más.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `bottle` | 0 | Se rompió una botella de experiencia. |
+| `trade` | 1 | Un comerciante recompensó un intercambio. |
+| `breeding` | 2 | Se reprodujeron animales. |
+| `fishing` | 3 | Un jugador recogió una captura al pescar. |
+
 ### WorldgenStage
 
 Las etapas de generación de chunks que un proveedor de generación del mundo puede reemplazar o envolver.
@@ -662,6 +689,7 @@ Las etapas de generación de chunks que un proveedor de generación del mundo pu
 | `surface_and_carvers` | 3 | Aplica las reglas de superficie combinadas y excava cuevas y cañones. El valor 4 no representa una etapa independiente. |
 | `features` | 5 | Coloca elementos del terreno y piezas de estructuras. |
 | `initial_mobs` | 6 | Genera las primeras criaturas del chunk. Un envoltorio puede conservar o suprimir la aparición de criaturas de vanilla y añadir entidades, pero no puede inspeccionar ni modificar las criaturas de vanilla. |
+| `complete` | 9 | Genera un chunk independiente a partir de aire, con sus biomas y elementos del terreno. Calcite calcula los mapas de altura. Las herramientas omiten la aparición inicial de mobs de vanilla y comparan las entidades que proporciona el generador. Solo en las herramientas del generador. |
 
 ### PathType
 
@@ -939,7 +967,7 @@ Lo que mueve a una entidad, `MoverType`.
 
 ### LiveField
 
-Un número de una entidad que cambia `live_entity_set`. El que indica si algo se cumple es 0 o 1. Las distancias son en bloques.
+Campo numérico de una entidad. Los indicadores valen 0 o 1. Las distancias se miden en bloques.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
@@ -981,6 +1009,9 @@ Un número de una entidad que cambia `live_entity_set`. El que indica si algo se
 | `damage_cooldown` | 80 | Durante cuántos ticks más una entidad viva solo recibe el daño que supere al último, `damageCooldownTime`: cuenta mientras pasa de 10. |
 | `needs_sync` | 81 | Si su lugar y movimiento se envían en su próxima actualización, `needsSync`, aunque no le toque todavía. |
 | `fishing_max_distance` | 82 | Lo lejos que puede estar este anzuelo de quien lo lanzó, en bloques, más de 0 y hasta 512. Empieza en 32. El nuevo límite se comprueba en el siguiente tick o al recoger el sedal. |
+| `air_drag` | 83 | Solo lectura. Fracción de la velocidad vertical que se conserva en el aire, incluido el modificador de resistencia actual de los seres vivos. |
+| `default_gravity` | 84 | Solo lectura. Gravedad en bloques por tick al cuadrado, aunque esté desactivada. Incluye los modificadores actuales de los atributos y la gravedad menor de una vagoneta en el agua. |
+| `gravity` | 85 | Solo lectura. El mismo número, o 0 mientras la gravedad está desactivada. No incluye efectos como la caída lenta. |
 
 ### LiveSlot
 
@@ -996,7 +1027,7 @@ Dónde tiene una pila una entidad.
 | `head` | 5 | Su cabeza. |
 | `body` | 6 | Su cuerpo, como la armadura de un caballo. |
 | `saddle` | 7 | Su silla de montar. |
-| `item` | 8 | La pila que es una entidad de objeto, o el primer `item` de `data` en uno de los tipos del plugin. |
+| `item` | 8 | Un objeto tirado, el de un visualizador o marco, la pila que se recoge de una flecha o un tridente, la de una bola de fuego pequeña o grande o el primer campo `item` de un tipo del plugin. Antes de 1.93, solo el objeto tirado y el tipo del plugin: los demás daban `bad_argument`. |
 
 ### LiveActKind
 
@@ -1064,6 +1095,16 @@ Qué va a hacer el jugador con el objeto.
 | `load` | 0 | Cargar una ballesta. |
 | `launch` | 1 | Disparar una salva o lanzar un solo proyectil. |
 
+### FishingHookState
+
+Lo que hace el anzuelo.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `flying` | 0 | El anzuelo está en vuelo. |
+| `hooked` | 1 | El anzuelo se ha enganchado a una entidad. |
+| `bobbing` | 2 | El anzuelo está flotando. |
+
 ### LiveRaidStatus
 
 En qué ha quedado la incursión de un asaltante.
@@ -1075,6 +1116,63 @@ En qué ha quedado la incursión de un asaltante.
 | `victory` | 2 | Ganaron los jugadores. |
 | `loss` | 3 | Ganaron los asaltantes. |
 | `stopped` | 4 | Se canceló. |
+
+### QuitCause
+
+Por qué se fue un jugador.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `disconnected` | 0 | El otro extremo cerró la conexión o se desconoce la causa exacta. |
+| `kicked` | 1 | Una expulsión, un bloqueo o la exclusión de la lista de admitidos puso fin a la sesión. |
+| `timed_out` | 2 | Se agotó el tiempo de espera de lectura o de respuesta a un keep-alive. |
+| `fault` | 3 | Falló la lectura, el procesamiento o la codificación de un paquete. |
+| `server` | 4 | El servidor terminó la sesión por otro motivo, como el envío de demasiados mensajes. |
+| `transferred` | 5 | La pasarela liberó al jugador para pasar a otro servidor. |
+| `replaced` | 6 | La misma cuenta volvió a iniciar sesión, aquí o en otro servidor de la red. |
+| `idle` | 7 | El jugador estuvo inactivo más tiempo del que permite el servidor. |
+
+### FishingHookProgress
+
+Un cambio mientras el anzuelo flota en el agua. Versiones posteriores pueden añadir más.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `lured` | 0 | Un pez comienza a acercarse al anzuelo. |
+| `bite` | 1 | Un pez pica. El jugador puede recoger el sedal. |
+| `missed` | 2 | El pez escapó antes de que el jugador recogiera el sedal. |
+
+### HealSource
+
+Qué restaura la salud en `entity_heal`. Versiones posteriores pueden añadir más.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `regeneration` | 0 | El efecto de regeneración cura a la entidad. |
+| `passive` | 1 | Una criatura recupera salud por sí sola. |
+| `wither_spawn` | 2 | Un wither se cura al aparecer. |
+| `instant_effect` | 3 | Un efecto instantáneo restaura la salud. |
+| `peaceful` | 4 | Un jugador recupera salud gracias a la dificultad pacífica. |
+| `food` | 5 | Un jugador se cura gracias a la comida o la saturación. |
+| `interaction` | 6 | Un jugador alimenta o repara a una criatura. |
+| `wither_skull` | 7 | Una calavera de wither mata a una entidad y cura a quien la disparó. |
+
+### LiveExplodeFlag
+
+De qué se componen los `flags` de `live_explode_with_source`. Las versiones posteriores pueden añadir más.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `include_source` | 1 | La explosión también puede dañar y empujar a la entidad que la causó. Se aplican las protecciones habituales. |
+
+### PauseHold
+
+Los dos valores especiales de `ticks` en `server_pause_hold`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `release` | 0 | Retira la petición de este plugin. |
+| `until_released` | 4294967295 | Se mantiene hasta que el plugin la retire. |
 
 ## Disposiciones {#layouts}
 
@@ -1876,7 +1974,7 @@ Lo que encontró `data_folder_stat`. 24 bytes, con alineación de 8.
 
 ### GameEventInfo
 
-Cómo avisa el servidor a los receptores de un evento de juego integrado. 8 bytes, con alineación de 4.
+Cómo avisa el servidor a los oyentes de un evento de juego. 8 bytes, con alineación de 4.
 
 | Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |

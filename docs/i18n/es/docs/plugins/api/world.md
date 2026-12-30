@@ -738,3 +738,41 @@ int32_t calcite_v1_world_guards_read(uint64_t ctx, uint64_t world, int64_t from,
 | `from` | `i64` | Cuántos bytes saltar: 0 y después tantos como se hayan leído. Lee todas las páginas en una sola llamada, porque cada una es de las cajas que rigen en ese momento. |
 
 Resultado: `bytes`. En little-endian: el número `i64` de bytes que hay en total y luego hasta 1 MiB de ellos desde `from`, como los toma `world_guards_set`, y ninguno pasado el final.
+
+## chunk_entities_loaded
+
+Indica si el chunk está completamente cargado y sus entidades están listas. Un chunk pausado o vacío también puede estar listo. La consulta no carga el chunk ni inicia una lectura. Sigue siendo falso para un chunk cuyas entidades guardadas no se pueden leer. Las entidades también pueden irse y volver a leerse mientras el chunk sigue cargado, así que comprueba y busca en la misma llamada.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 482 | 1.94 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `chunk_x` | `i32` | La X del chunk. |
+| `chunk_z` | `i32` | La Z del chunk. |
+
+Devuelve 1 si se cumple la condición y 0 si no.
+
+## world_game_features
+
+Enumera las funciones del juego activadas en un mundo cargado.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 507 | 1.135 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+
+Resultado: `bytes`. Una lista NBT de los ID de las funciones como cadenas. El orden puede cambiar.

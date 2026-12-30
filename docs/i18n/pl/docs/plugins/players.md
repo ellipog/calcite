@@ -100,12 +100,31 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 
 Każdy wynik `next()` zawiera świat, X i Z. `key()` zapisuje X w dolnych 32 bitach, a Z w górnych. `rewind()` wraca na początek. Zwraca `stale_handle` dla gracza, który wyszedł albo zginął i nie jest w żadnym świecie, `out_of_region` dla gracza w innym regionie, `wrong_phase`, gdy klient jest ponownie konfigurowany lub gracz zmienia świat, `not_found`, gdy widok jest ukryty podczas zapisu lub odtwarzania, oraz `unsupported` w wywołaniu, które nie ma dostępu do połączenia.
 
+## Książka receptur {#recipe-book}
+
+Użyj `RecipeBook.read(ctx, player)` w wywołaniu regionalnym, serwerowym lub na żywo, które pozwala odczytać encję gracza. Funkcja odczytuje cały tag złożony za jednym razem. Obowiązuje limit 1 MiB z `entity_nbt_read`. Jeśli masz już ten tag, użyj `RecipeBook.from_nbt(tag)`.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.recipe_book.{RecipeBook}
+
+pub fn highlighted(ctx: RegionCtx, player: Player, id: String) -> bool? ! AbiError {
+    let book = (try RecipeBook.read(ctx, player)) else return none
+    return some(book.highlighted.contains(id))
+}
+```
+
+Gdy brakuje `recipeBook`, wynikiem jest `none`. Pusta książka zawiera dwa puste zbiory. `known` zawiera poznane receptury, a `highlighted` te nadal oznaczone do wyświetlenia. Każdy zbiór zachowuje zapisaną kolejność identyfikatorów z przestrzenią nazw. Po ponownym wczytaniu w obu zbiorach mogą pozostać identyfikatory usuniętych receptur. Znajomość receptury nie oznacza, że gracz może wytworzyć przedmiot.
+
+Dla `crafting`, `furnace`, `blast_furnace` i `smoker` pola `open` i `filtering` informują, czy dana karta jest otwarta i czy gracz włączył filtr receptur, z których może teraz skorzystać.
+
 ## Zmiana stanu gracza {#changing-a-player}
 
 | Wywołanie | Działanie | Możliwe błędy |
 | --- | --- | --- |
 | `player_send(player, text, overlay)` | Wysyła wiadomość systemową. Jeśli włączysz opcję `overlay`, wyświetla tekst nad paskiem szybkiego dostępu. Parametr `text` to komponent tekstowy NBT, który tworzy `Text.component`. Funkcja pomocnicza `tell` upraszcza wysyłanie wiadomości. | `bad_layout`, jeśli `text` nie jest w formacie NBT, `bad_argument`, jeśli nie jest komponentem tekstowym lub zajmuje ponad 1 MiB. `stale_handle`, jeśli gracz właśnie opuszcza serwer. |
 | `player_teleport(player, to)` | Przenosi gracza do miejsca określonego przez `Location`. W obrębie regionu teleportacja następuje natychmiast. W przeciwnym razie serwer przekazuje gracza do regionu docelowego po wczytaniu jego chunków. Wymaga `world_write`. | `bad_argument`, jeśli dowolna współrzędna, kąt obrotu lub kąt nachylenia nie jest liczbą skończoną albo współrzędne wykraczają poza dozwolony zakres. Dla X i Z zakres wynosi od -30 000 000 włącznie do 30 000 000 wyłącznie, a dla Y od -20 000 000 włącznie do 20 000 000 wyłącznie. `bad_handle`, jeśli `to.world` nie wskazuje świata. `stale_handle`, jeśli świat nie jest wczytany lub gracz nie żyje, odradza się albo opuszcza serwer. `denied` podczas obsługi `"player_teleport"`. W tej sytuacji zmień pole `to` samego zdarzenia. |
+| `player_teleport_request(player, to)` | Zleca teleportację gracza, gdy docelowe chunki będą gotowe. Wymaga subskrypcji `player_teleport_result`. Żądanie czeka na barierę także w tym samym regionie. Poza własnym wywołaniem lub bez subskrypcji zwraca `wrong_phase`, a przy 8 podróżach oczekujących dla tego gracza lub 256 na serwerze (łącznie dla wszystkich wtyczek) `budget_exceeded`. | Te same kontrole gracza i celu co w `player_teleport`. Wymaga `world_write`. |
 | `player_move_by(player, by)` | Przesuwa gracza o podany wektor w bieżącym świecie, tak jak `/tp @s ~100 ~ ~`. Klient dodaje przesunięcie do aktualnego położenia gracza, więc gracz może dalej iść i się rozglądać. Zwykłe wywołanie `player_teleport` przerywa te czynności. Użyj tej funkcji do przenoszenia gracza między podobnie wyglądającymi miejscami. Wymaga `world_write`. | Te same błędy co w `player_teleport`. Funkcja zwraca `bad_argument`, jeśli któraś ze składowych przesunięcia nie jest liczbą skończoną lub wynik wykracza poza podane granice. |
 | `player_teleport_cost(player, to, levels)` | Dodaje do kolejki żądanie teleportacji za `levels` poziomów doświadczenia. Wymaga `world_write`. Przy koszcie zerowym działa jak `player_teleport`. Przy płatnej teleportacji serwer ponownie sprawdza liczbę poziomów i pobiera opłatę dopiero po dotarciu gracza na miejsce. Można zmienić współrzędne w obrębie wskazanego świata. Serwer nie pobiera opłaty, jeśli teleportację anulowano, przekierowano gracza do innego świata, docelowy chunk nie jest wczytany lub w chwili teleportacji gracz ma za mało poziomów. | Te same błędy co w `player_teleport`, a także `bad_argument` przy ujemnym koszcie, `denied`, jeśli w chwili zgłoszenia gracz ma za mało poziomów, i `wrong_phase`, jeśli migawka doświadczenia jest niedostępna. |
 | `player_teleport_cost_points(player, to, points)` | Dodaje do kolejki żądanie teleportacji za `points` punktów doświadczenia. Każdy punkt ma tę samą wartość niezależnie od poziomu. Liczą się punkty potrzebne do osiągnięcia bieżącego poziomu oraz punkty na pasku. Pole `total` nie jest brane pod uwagę. Poza tym funkcja działa jak `player_teleport_cost`. Pobiera opłatę dopiero po dotarciu na miejsce i wymaga `world_write`. | Te same błędy co w `player_teleport_cost`. Funkcja zwraca `denied`, jeśli w chwili zgłoszenia gracz ma za mało punktów. |
@@ -122,6 +141,7 @@ Każdy wynik `next()` zawiera świat, X i Z. `key()` zapisuje X w dolnych 32 bit
 | `player_set_abilities(player, abilities)` | Zmienia zdolności gracza i wysyła je do klienta. Wymaga `player_admin`. | `bad_argument`, jeśli wartość flag przekracza 15, włączono lot bez zezwolenia na latanie lub prędkość wykracza poza zakres od 0 do 1. |
 | `player_kick(player, reason)` | Rozłącza gracza i podaje powód, tak jak `/kick`. Żądanie trafia do kolejki. Po zakończeniu procedury obsługi lub funkcji zwrotnej, która je zgłosiła, serwer wywołuje zdarzenie `"player_kick"` tak jak przy `/kick`. Po anulowaniu zdarzenia gracz pozostaje na serwerze. Wtyczka może sprawdzić wynik we własnej funkcji obsługi `"player_kick"`. Wymaga `player_admin`. | `bad_argument` lub `bad_layout`, jeśli powód nie jest komponentem tekstowym NBT. `denied` w funkcji obsługi `"player_kick"` lub `"player_transfer"`. `stale_handle`, jeśli gracz opuszcza serwer. |
 | `player_transfer(player, server, port)` | Przenosi gracza na inny serwer, tak jak `/transfer`. Żądanie trafia do kolejki. Po zakończeniu procedury obsługi lub funkcji zwrotnej, która je zgłosiła, serwer wywołuje zdarzenie `"player_transfer"` tak jak przy `/transfer`. Anulowanie zdarzenia zatrzymuje przenoszenie. Wtyczka może sprawdzić wynik we własnej funkcji obsługi `"player_transfer"`. Wymaga `player_admin`. | `bad_argument`, jeśli `server` jest pusty lub zajmuje ponad 32767 bajtów albo numer portu wykracza poza zakres od 1 do 65535. `denied` podczas obsługi `"player_transfer"`. `stale_handle`, jeśli gracz opuszcza serwer. |
+| `player_change_server(player, server)` | Przenosi gracza na inny serwer [sieci](../guide/network.md), podany przez ID z `network.toml`, w ramach istniejącego połączenia. Żądanie trafia do kolejki. Po zakończeniu procedury obsługi lub funkcji zwrotnej, która je zgłosiła, serwer wywołuje zdarzenie `"player_change_server"`. Anulowanie zatrzymuje przenoszenie. Gracz gra tutaj dalej, dopóki drugi serwer nie ma dla niego miejsca. Jeśli go nie ma, gracz zostaje i dowiaduje się z czatu dlaczego. Wymaga `player_admin`. | `not_found` dla serwera spoza sieci. `bad_argument` dla tego serwera. `denied` podczas obsługi `"player_change_server"` lub `"player_transfer"`. `stale_handle`, jeśli gracz opuszcza serwer. |
 | `player_connection(player)` | Zwraca połączenie gracza na potrzeby [własnych danych i surowych pakietów](raw-packets.md). Podczas obsługi `player_login` i `configuration_start` działa także dla gracza, którego dotyczy zdarzenie, choć nie dołączył on jeszcze do gry. | `stale_handle`, jeśli gracz nie jest połączony lub opuszcza serwer. |
 | `connection_player(connection)` | Wykonuje odwrotną operację w wątku sieciowym. Zwraca gracza korzystającego z połączenia, którego dotyczy bieżące wywołanie, np. nadawcę własnych danych. | `wrong_phase` poza wywołaniem sieciowym lub zanim połączenie przejdzie do fazy gry. |
 
@@ -231,6 +251,12 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 Wtyczka otrzymuje uprawnienie `session_op`, jeśli poprosi o nie w manifeście, chyba że operator jej go odmówi. Przy ustawieniu `require-trusted-plugins=true` wymagany jest wpis `grant` w pliku `plugins/capabilities.toml`, nawet jeśli wtyczka jest na liście `trusted-plugins`. Więcej informacji znajdziesz w sekcji [Uprawnienia](capabilities-and-budgets.md#capabilities).
+
+## Tymczasowi sojusznicy {#temporary-allies}
+
+Od API 1.112 wtyczka z uprawnieniem `world_write` może zapewnić graczowi w swoim regionie rozejm z drużyną z tablicy wyników. Na przykład po wywołaniu `ctx.player_set_ally_rule(player, "camp:visit", "keepers")` strażnicy przepuszczą gościa. Moby i stojaki na zbroję z tej drużyny są uznawane za sojuszników, gdy gra to sprawdza, między innymi przy wyborze celu i atakach zamaszystych. Większość mobów, które już ścigają gracza, odpuszcza. Nie oddają, gdy gracz je zrani, a zwierzęta gracza nie są objęte rozejmem. Drużyna gracza, PvP i zasady bezpośrednich obrażeń pozostają bez zmian. Jeśli brakuje drużyny, reguła zadziała dopiero po utworzeniu drużyny o tej nazwie.
+
+Użyj klucza z przestrzeni nazw swojej wtyczki o długości do 128 bajtów. Ten sam klucz zastępuje regułę. Gracz może mieć naraz cztery reguły, licząc ze wszystkich wtyczek. Piąta zwraca `budget_exceeded`. Kolejne wersje mogą pozwolić na więcej. `player_ally_rules(player)` zwraca reguły wtyczki jako tag złożony NBT w formacie sieciowym, na przykład `{"camp:visit": {team: "keepers"}}`, z uwzględnieniem oczekujących zmian z tego wywołania. Kolejne wersje mogą dodać pola. `player_remove_ally_rule(player, key)` usuwa jedną regułę. Nieudane wywołanie odrzuca własne zmiany. Reguły wygasają po rozłączeniu gracza, zatrzymaniu lub przeładowaniu wtyczki albo ponownym uruchomieniu serwera.
 
 ## Tytuły, jedzenie i książki {#titles-food-and-books}
 

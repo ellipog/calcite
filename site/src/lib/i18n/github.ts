@@ -9,13 +9,14 @@ export interface GithubDict {
 	/** The title in a browser's tab and in search results. */
 	full: string;
 	description: string;
-	/** `{date}` is the day it was counted. */
 	lead: string;
 	/** In place of the numbers when they can't be read. */
 	away: string;
 	open: string;
 	/** The page in the footer. */
 	nav: string;
+	/** The current day in the charts, which isn't over. */
+	today: string;
 	merged: string;
 	mergedNote: string;
 	week: string;
@@ -24,7 +25,7 @@ export interface GithubDict {
 	waitNote: string;
 	people: string;
 	peopleNote: string;
-	models: { title: string; lead: string; other: string; none: string };
+	models: { title: string; lead: string; other: string; none: string; merged: string; more: string; search: string; nothing: string };
 	days: { title: string };
 	speed: { title: string; lead: string; ci: string; merge: string; pass: string; passNote: string; typicalNote: string };
 	hours: { title: string; lead: string; less: string; more: string; cell: string };
@@ -35,10 +36,11 @@ const en: GithubDict = {
 	title: 'GitHub',
 	full: 'Calcite on GitHub: pull requests, contributors and AI models',
 	description: "Numbers from Calcite's pull requests: how many are merged a day, how long they take, who made them and which AI models were used.",
-	lead: "Numbers from Calcite's pull requests, counted once a day. Last counted {date}.",
+	lead: "Numbers from Calcite's pull requests, updated as they're merged.",
 	away: "The numbers can't be loaded right now. Try again in a few minutes.",
 	open: 'Open the repository',
 	nav: 'GitHub stats',
+	today: 'Today so far',
 	merged: 'Merged',
 	mergedNote: 'pull requests since {date}',
 	week: 'Last 7 days',
@@ -52,6 +54,10 @@ const en: GithubDict = {
 		lead: 'Every pull request says which AI models were used for it. One that names several counts as an equal part of each.',
 		other: 'Other',
 		none: 'No AI',
+		merged: '{n} merged in the last 28 days',
+		more: 'Show more',
+		search: 'Find a model',
+		nothing: 'No models found',
 	},
 	days: { title: 'Merged per day' },
 	speed: {
@@ -71,10 +77,11 @@ const nb: GithubDict = {
 	title: 'GitHub',
 	full: 'Calcite på GitHub: pull requester, bidragsytere og KI-modeller',
 	description: 'Tall fra Calcites pull requester: hvor mange som flettes per dag, hvor lang tid det tar, hvem som har laget dem og hvilke KI-modeller som ble brukt.',
-	lead: 'Tall fra Calcites pull requester, telt én gang om dagen. Sist telt {date}.',
+	lead: 'Tall fra Calcites pull requester, oppdatert når de flettes.',
 	away: 'Tallene kan ikke lastes akkurat nå. Prøv igjen om noen minutter.',
 	open: 'Åpne repoet',
 	nav: 'GitHub-tall',
+	today: 'Hittil i dag',
 	merged: 'Flettet',
 	mergedNote: 'pull requester siden {date}',
 	week: 'Siste 7 dager',
@@ -88,6 +95,10 @@ const nb: GithubDict = {
 		lead: 'Hver pull request oppgir hvilke KI-modeller som ble brukt. En som nevner flere, teller like mye for hver av dem.',
 		other: 'Andre',
 		none: 'Uten KI',
+		merged: '{n} flettet de siste 28 dagene',
+		more: 'Vis flere',
+		search: 'Finn en modell',
+		nothing: 'Fant ingen modeller',
 	},
 	days: { title: 'Flettet per dag' },
 	speed: {
@@ -107,10 +118,11 @@ const sv: GithubDict = {
 	title: 'GitHub',
 	full: 'Calcite på GitHub: pull requests, bidragsgivare och AI-modeller',
 	description: 'Siffror från Calcites pull requests: hur många som slås ihop per dag, hur lång tid det tar, vilka som har gjort dem och vilka AI-modeller som använts.',
-	lead: 'Siffror från Calcites pull requests, räknade en gång om dagen. Senast räknade {date}.',
+	lead: 'Siffror från Calcites pull requests, uppdaterade när de slås ihop.',
 	away: 'Siffrorna kan inte läsas in just nu. Försök igen om några minuter.',
 	open: 'Öppna repot',
 	nav: 'GitHub-statistik',
+	today: 'Hittills',
 	merged: 'Sammanslagna',
 	mergedNote: 'pull requests sedan {date}',
 	week: 'Senaste 7 dagarna',
@@ -124,6 +136,10 @@ const sv: GithubDict = {
 		lead: 'Varje pull request anger vilka AI-modeller som använts. En som nämner flera räknas lika mycket för var och en.',
 		other: 'Övriga',
 		none: 'Utan AI',
+		merged: '{n} sammanslagna de senaste 28 dagarna',
+		more: 'Visa fler',
+		search: 'Hitta en modell',
+		nothing: 'Inga modeller hittades',
 	},
 	days: { title: 'Sammanslagna per dag' },
 	speed: {
@@ -143,10 +159,11 @@ const de: GithubDict = {
 	title: 'GitHub',
 	full: 'Calcite auf GitHub: Pull Requests, Mitwirkende und KI-Modelle',
 	description: 'Zahlen aus Calcites Pull Requests: wie viele pro Tag gemergt werden, wie lange das dauert, von wem sie stammen und welche KI-Modelle verwendet wurden.',
-	lead: 'Zahlen aus Calcites Pull Requests, einmal am Tag gezählt. Zuletzt gezählt: {date}.',
+	lead: 'Zahlen aus Calcites Pull Requests, aktualisiert bei jedem Merge.',
 	away: 'Die Zahlen können gerade nicht geladen werden. Versuche es in ein paar Minuten noch einmal.',
 	open: 'Repository öffnen',
 	nav: 'GitHub-Statistik',
+	today: 'Heute bisher',
 	merged: 'Gemergt',
 	mergedNote: 'Pull Requests seit {date}',
 	week: 'Letzte 7 Tage',
@@ -160,6 +177,10 @@ const de: GithubDict = {
 		lead: 'Jeder Pull Request gibt an, welche KI-Modelle verwendet wurden. Nennt einer mehrere, zählt er für jedes zu gleichen Teilen.',
 		other: 'Andere',
 		none: 'Ohne KI',
+		merged: '{n} in den letzten 28 Tagen gemergt',
+		more: 'Mehr anzeigen',
+		search: 'Modell suchen',
+		nothing: 'Keine Modelle gefunden',
 	},
 	days: { title: 'Merges pro Tag' },
 	speed: {
@@ -179,10 +200,11 @@ const pl: GithubDict = {
 	title: 'GitHub',
 	full: 'Calcite na GitHubie: pull requesty, współtwórcy i modele AI',
 	description: 'Liczby z pull requestów Calcite: ile jest scalanych dziennie, ile to trwa, kto je przygotował i jakich modeli AI użyto.',
-	lead: 'Liczby z pull requestów Calcite, zliczane raz dziennie. Ostatnio zliczono: {date}.',
+	lead: 'Liczby z pull requestów Calcite, aktualizowane przy każdym scaleniu.',
 	away: 'Nie można teraz wczytać liczb. Spróbuj ponownie za kilka minut.',
 	open: 'Otwórz repozytorium',
 	nav: 'Statystyki GitHub',
+	today: 'Dziś dotąd',
 	merged: 'Scalone',
 	mergedNote: 'pull requesty od {date}',
 	week: 'Ostatnie 7 dni',
@@ -196,6 +218,10 @@ const pl: GithubDict = {
 		lead: 'W każdym pull requeście podano, jakich modeli AI użyto. Jeśli jest ich kilka, każdy liczy się w równej części.',
 		other: 'Inne',
 		none: 'Bez AI',
+		merged: 'Scalone w ostatnich 28 dniach: {n}',
+		more: 'Pokaż więcej',
+		search: 'Znajdź model',
+		nothing: 'Nie znaleziono modeli',
 	},
 	days: { title: 'Scalone dziennie' },
 	speed: {
@@ -215,10 +241,11 @@ const es: GithubDict = {
 	title: 'GitHub',
 	full: 'Calcite en GitHub: pull requests, colaboradores y modelos de IA',
 	description: 'Cifras de los pull requests de Calcite: cuántos se fusionan al día, cuánto tardan, quién los hizo y qué modelos de IA se usaron.',
-	lead: 'Cifras de los pull requests de Calcite, contadas una vez al día. Último recuento: {date}.',
+	lead: 'Cifras de los pull requests de Calcite, actualizadas cada vez que se fusiona uno.',
 	away: 'Ahora mismo no se pueden cargar las cifras. Inténtalo de nuevo en unos minutos.',
 	open: 'Abrir el repositorio',
 	nav: 'Cifras de GitHub',
+	today: 'Hasta ahora',
 	merged: 'Fusionados',
 	mergedNote: 'pull requests desde el {date}',
 	week: 'Últimos 7 días',
@@ -232,6 +259,10 @@ const es: GithubDict = {
 		lead: 'Cada pull request indica qué modelos de IA se usaron. Si nombra varios, cuenta a partes iguales para cada uno.',
 		other: 'Otros',
 		none: 'Sin IA',
+		merged: '{n} fusionados en los últimos 28 días',
+		more: 'Mostrar más',
+		search: 'Buscar un modelo',
+		nothing: 'No se encontraron modelos',
 	},
 	days: { title: 'Fusionados por día' },
 	speed: {
@@ -251,10 +282,11 @@ const pt: GithubDict = {
 	title: 'GitHub',
 	full: 'Calcite no GitHub: pull requests, colaboradores e modelos de IA',
 	description: 'Números dos pull requests do Calcite: quantos são mesclados por dia, quanto tempo levam, quem os fez e quais modelos de IA foram usados.',
-	lead: 'Números dos pull requests do Calcite, contados uma vez por dia. Última contagem: {date}.',
+	lead: 'Números dos pull requests do Calcite, atualizados a cada mesclagem.',
 	away: 'Não foi possível carregar os números agora. Tente de novo em alguns minutos.',
 	open: 'Abrir o repositório',
 	nav: 'Números do GitHub',
+	today: 'Até agora',
 	merged: 'Mesclados',
 	mergedNote: 'pull requests desde {date}',
 	week: 'Últimos 7 dias',
@@ -268,6 +300,10 @@ const pt: GithubDict = {
 		lead: 'Cada pull request informa quais modelos de IA foram usados. Se citar vários, conta em partes iguais para cada um.',
 		other: 'Outros',
 		none: 'Sem IA',
+		merged: '{n} mesclados nos últimos 28 dias',
+		more: 'Mostrar mais',
+		search: 'Buscar um modelo',
+		nothing: 'Nenhum modelo encontrado',
 	},
 	days: { title: 'Mesclados por dia' },
 	speed: {
@@ -287,10 +323,11 @@ const ja: GithubDict = {
 	title: 'GitHub',
 	full: 'GitHub での Calcite：プルリクエスト、貢献者、AI モデル',
 	description: 'Calcite のプルリクエストの統計です。1 日のマージ数、マージまでの時間、作成者、使われた AI モデルがわかります。',
-	lead: 'Calcite のプルリクエストを 1 日 1 回集計しています。最終集計日：{date}。',
+	lead: 'Calcite のプルリクエストの統計です。マージされるたびに更新されます。',
 	away: '現在、統計を読み込めません。数分後にもう一度お試しください。',
 	open: 'リポジトリを開く',
 	nav: 'GitHub の統計',
+	today: '今日（途中）',
 	merged: 'マージ済み',
 	mergedNote: '{date}からのプルリクエスト',
 	week: '過去 7 日間',
@@ -304,6 +341,10 @@ const ja: GithubDict = {
 		lead: 'どのプルリクエストにも、使った AI モデルが書かれています。複数ある場合は、均等に分けて数えます。',
 		other: 'その他',
 		none: 'AI なし',
+		merged: '過去 28 日間に {n} 件マージ',
+		more: 'さらに表示',
+		search: 'モデルを検索',
+		nothing: 'モデルが見つかりません',
 	},
 	days: { title: '1 日のマージ数' },
 	speed: {
@@ -323,10 +364,11 @@ const zh: GithubDict = {
 	title: 'GitHub',
 	full: 'GitHub 上的 Calcite：拉取请求、贡献者和 AI 模型',
 	description: 'Calcite 拉取请求的统计：每天合并多少、需要多久、由谁提交，以及使用了哪些 AI 模型。',
-	lead: 'Calcite 拉取请求的统计，每天更新一次。上次统计：{date}。',
+	lead: 'Calcite 拉取请求的统计，每次合并后更新。',
 	away: '目前无法加载统计数据，请过几分钟再试。',
 	open: '打开仓库',
 	nav: 'GitHub 统计',
+	today: '今天至今',
 	merged: '已合并',
 	mergedNote: '自{date}以来的拉取请求',
 	week: '最近 7 天',
@@ -340,6 +382,10 @@ const zh: GithubDict = {
 		lead: '每个拉取请求都会注明使用了哪些 AI 模型。如果列出多个，则平均计入每个模型。',
 		other: '其他',
 		none: '未使用 AI',
+		merged: '最近 28 天合并 {n} 个',
+		more: '显示更多',
+		search: '查找模型',
+		nothing: '未找到模型',
 	},
 	days: { title: '每日合并数' },
 	speed: {

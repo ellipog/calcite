@@ -121,6 +121,16 @@ form.number("count", "How many", 1.0, 64.0, step: 1.0)
 form.checkbox("gift", "Wrap it")
 ```
 
+### Dialoger på pausskärmen {#pause-screen-dialogs}
+
+`pause_dialog_set(dialog)` lägger en knapp på spelarnas Esc-skärm som öppnar en dialog från din plugin, och `dialog_show(player, dialog)` visar en spelare en dialog direkt. Båda tar dialogen så som den står i ett datapaket, som NBT, och kräver `virtual`. Klienten gör själv det som knapparna säger, som att köra ett kommando som spelaren, så ingen `@on_dialog`-hanterare anropas.
+
+- `pause_dialog_set` gäller spelare som ansluter från och med då. Anropa den i `"server_started"`, innan någon kan ansluta, och i `@on_reload`, eftersom en direkt omladdning tar bort dialogen. Ett tomt värde tar också bort den.
+- Knappens text är dialogens `external_title`. Dess `title` står ovanför dialogen.
+- Båda returnerar `bad_argument` för en dialog som vanilla inte kan läsa. `pause_dialog_set` returnerar `wrong_phase` medan servern startar.
+
+[Exemplet Servers](../../plugins/samples/README.md#servers) använder båda.
+
 ## Kamera och gräns {#camera-and-border}
 
 Kameran tar `world`, `pos` (tre double) och valfri `rotation` (yaw och pitch, två float). Den fungerar i åskådarens värld, inom räckhåll och i en chunk som redan skickats till åskådaren. Gränsen tar valfria `center` (två double), `size` (double), `warning_blocks` och `warning_time` (icke-negativa heltal, tid i sekunder). Utelämnade fält använder vanillas standardvärden. Det högsta handtaget vinner; att dölja det återställer nästa vy eller spelets egen. Den verkliga gränsen ändras inte.
@@ -138,6 +148,30 @@ Textfält tar strängar eller textkomponenter. Uppdateringar kan utelämna oför
 `mode: sidebar` godtar också upp till 15 `entries` i stället för `lines`. Varje compound har en text-`label`, en NBT-int `score` (negativa värden tillåtna) och ett valfritt `number_format`: `{mode:"blank"}` döljer talet, `{mode:"styled",style:{bold:1b}}` stilsätter det, och `{mode:"fixed",text:"Points"}` ersätter det med text. Utan format visas talet som ett vanligt heltal. En uppdatering som sätter `entries` ersätter `lines`, och tvärtom.
 
 `mode: team` godtar också `name_tag_visibility` (`always`, `never`, `hideForOtherTeams`, `hideForOwnTeam`), `collision_rule` (`always`, `never`, `pushOtherTeams`, `pushOwnTeam`), och NBT-bytebooleanerna `friendly_fire` och `see_friendly_invisibles` (`0b` eller `1b`). Standardvärdena är `always`, `always` och `0b` för båda flaggorna. De här inställningarna skickas bara till åskådaren och ändrar inte kollisioner eller strid på serversidan.
+
+Med behörigheten `virtual` kan du använda `calcite.boss_bars` för att visa en bossmätare för utvalda spelare. Ange titeln med `BossBar.named` eller sätt `title` till en textkomponent. Som standard är mätaren full, rosa och utan indelning. Alla effekter är avstängda.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, VIRTUAL_KIND_BOSS_BAR, VirtualObject}
+import calcite.boss_bars.{BarColor, BarFlags, BarOverlay, BossBar}
+
+pub fn charge(ctx: RegionCtx, player: Player) -> VirtualObject ! AbiError {
+    var bar = BossBar.named("Charge")
+    bar.color = some(BarColor.Blue)
+    bar.overlay = some(BarOverlay.Notched10)
+    bar.flags = some(BarFlags { darken_screen: true })
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_BOSS_BAR, try bar.spec())
+    try ctx.virtual_show(handle, player)
+    return handle
+}
+
+pub fn halfway(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = BossBar { progress: some(0.5f32) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+```
+
+Fält som du utelämnar vid en uppdatering behåller sina värden. `progress` måste vara ett ändligt tal från och med 0 till och med 1. Om du anger `flags` ersätts `darken_screen`, `play_music` och `create_fog` samtidigt. Använd `some(BarFlags {})` för att stänga av alla tre. `virtual_hide` döljer mätaren för en spelare och `virtual_destroy` tar bort den för alla.
 
 Bygg en resultattavla med `calcite.scoreboards`. Använd `Sidebar.plain` för enkla rader eller `SidebarRows.Entries` för att ange poäng och talformat för varje rad. Använd `ScoreView` med `ScoreSlot.PlayerList` eller `ScoreSlot.BelowName` för att visa poäng vid spelarnas namn.
 

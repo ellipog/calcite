@@ -163,6 +163,12 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 
 [仮想境界](virtual-objects.md#camera-and-border)とは異なり、実際の境界はプレイヤーを止め、ダメージを与えます。
 
+## ゲームの機能 {#game-features}
+
+`world_game_features(world)` (API 1.135)
+
+読み込んだワールドで有効なゲームの機能を列挙します。 `minecraft:minecart_improvements` などの実験的な機能は `calcite.worlds.game_features(ctx, world)` で確認します。`has_feature` はホストの機能を確認します。 呼び出せるスコープとエラーは `world_state` と同じです。
+
 ## ルール、時刻、天候 {#rules-time-and-weather}
 
 次の呼び出しは、リージョンからもグローバルインスタンスからも、読み込まれている任意のワールドを読み取れます。ケイパビリティは不要で、API 1.23 で加わりました。
@@ -243,6 +249,23 @@ pub fn market_day() -> (Json, Json) ! AbiError {
 | `block_entity_nbt_merge(world, pos, nbt)` | `/data merge block` と同じように NBT をブロックエンティティにマージし、クライアントに送信します。 | `out_of_region`。ブロックエンティティがなければ `not_found`。1 つの NBT タグでないバイト列は `bad_layout`、コンパウンドでないタグは `bad_argument`。バニラがオペレーターにだけデータの設定を許すブロック（コマンドブロック、書見台、看板、吊り看板、スポナー、トライアルスポナー）は、`console` がなければ `denied`。1 MiB を超えると `budget_exceeded`。 |
 | `container_set_loot_table(world, pos, table, seed)` | `/data merge block` と同様に、このリージョンに読み込まれたコンテナブロックの未生成の戦利品テーブルとシードを設定する。`world_write` が必要。同じ呼び出しの `block_set` の後で使うと、設置したばかりのコンテナに設定できる。シードが 0 なら通常の乱数を使う。 | 無効な ID、または戦利品テーブルを持てないブロックでは `bad_argument`。 |
 
+### 設置済みの旗 {#placed-banners}
+
+`placed_banner_layers` は地面や壁に設置した旗の `BannerLayer` のリストを順番に読み取ります。無地の旗では空のリストを返します。`set_placed_banner_layers` には `world_write` が必要で、模様だけを置き換えます。`[]` を渡すと模様を消せます。名前、地の色、向きは変わりません。
+
+リストが空でなければ、SDK は `block_entity_nbt_merge` をキューに入れる前に、アイテムのコーデックでリスト全体を検証します。データパック内の名前付き模様も検証の対象です。インベントリは変わりません。変更後の旗のデータ全体が読み取り上限の 1 MiB に収まる必要があります。リージョン呼び出しが正常に終了するまでは、同じ呼び出し内で読み取れるのは変更前の模様です。後から別の置き換えで上書きされることがあります。`block_set` で置いた旗に模様を付けられるのは、次の呼び出しからです。その位置にブロックエンティティがなければ `not_found`、別の種類なら `bad_argument` になります。書き込みの前に別の旗に置き換わると、その旗に模様が付きます。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{BannerLayer, BannerPatternRef, placed_banner_layers, set_placed_banner_layers}
+
+pub fn add_border(ctx: RegionCtx, world: World, pos: BlockPos) ! AbiError {
+    var layers = try placed_banner_layers(ctx, world, pos)
+    layers.push(BannerLayer { pattern: BannerPatternRef.Named("border"), color: "cyan" })
+    try set_placed_banner_layers(ctx, world, pos, layers)
+}
+```
+
 ## ブロックのデータと面 {#block-data-and-faces}
 
 `BlockFace.relative` はブロック単位で位置をずらし、座標が範囲を超えると `none` を返します。`axis()` と `id()` に値があるのはブロックの 6 面だけです。この例では、指定したブロックの真上にあるオークの階段を、形や向きを保ったまま水没させます。
@@ -263,6 +286,26 @@ fn waterlog(ctx: RegionCtx, world: World, at: BlockPos) ! AbiError {
 ```
 
 `BlockData.parse` ではサーバーが既定値を補います。`matches` はパターンに明記したプロパティだけを調べます。`merge` は同じ種類のブロックの文字列から読み取ったパターンを受け取り、明記したプロパティだけを反映します。`text(true)` は省略した既定値を出力しません。ワールドから読み取ったブロックや、編集、`merge`、変換をしたブロックはパターンとして扱われません。完全に同じ状態にだけ一致し、`merge` には渡せません。`transform` は 1 つの状態に `blocks_transform` を適用します。ワールドを書き換えるのは `place` だけで、`block_set` と同じく `world_write` が必要です。
+
+## ビーコン {#beacons}
+
+`Beacon.read` は現在のリージョンで状態を 1 回読み取ります。サーバーからは `whole_world` が必要です。メニューや支払いには影響しません。`tier` は最後に測定した土台の段数で、0 から 4 までです。読み込み直後は 0 です。光線を遮ると以前の段数が残ることがあります。土台の段数が減っても、`primary` と `secondary` は選択した `BeaconPower` を保持します。ブロックエンティティがなければ `not_found`、別の種類なら `bad_argument` を返します。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.beacons.{Beacon}
+
+pub fn beacon_label(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! AbiError {
+    let beacon = try Beacon.read(ctx, world, pos)
+    var label = "{beacon.tier}"
+    for effect in beacon.pulse_effects() {
+        label.push_str(" {effect.power.id()} {effect.amplifier + 1} ({effect.ticks})")
+    }
+    return label
+}
+```
+
+`pulse_effects()` はパルスが発生した場合の効果を示します。光線が通っているか、誰が効果を受けたかは分かりません。段数が 0 の場合や主効果がない場合は空のリストを返します。2 つ目の選択が有効なのは 4 段のときだけです。主効果を重ねて選ぶと `amplifier` が 0 から 1 になります。別の副効果があれば主効果の後に続きます。各効果の持続時間は `ticks` ゲームティックです。`Beacon.decode(bytes)` は保存済みの `minecraft:beacon` 複合タグ 1 個を最大 1 MiB まで読み取ります。指定がない効果や未対応の効果は `none` です。`Levels` がなければ 0 とし、段数が不正な場合は `bad_layout` を返します。
 
 ## ブロックの性質 {#what-a-block-is-like}
 
@@ -296,6 +339,12 @@ fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError 
 
 これらの呼び出しが最初に行われたとき、サーバーは全ステートの情報を一度だけ計算します。その時間はプラグインの tick 予算に数えません。
 
+### 関心地点 {#points-of-interest}
+
+API 1.120 以降、`calcite.blocks` の `point_of_interest(ctx, state)` は `PointOfInterest` または `none` を返します。赤色のベッドの頭側では `kind` が `minecraft:home` になります。足側やわらのベッドには関心地点がありません。プラグインのブロックには、テンプレートに関心地点があっても今のところ関心地点がありません。今後のバージョンで持てるようになる可能性があります。
+
+鐘の場合、`kind` は `minecraft:meeting`、`max_tickets` は 32、`valid_range` は 6 ブロックです。Mob がチケットを取得しても定員は変わりません。養蜂箱は定員が 0 の関心地点です。この関数は `block_poi(state)` の `not_found` を `none` に変換し、それ以外のエラーはそのまま返します。`block_info` と同様にワールドや権限は不要です。
+
 ### 流体の高さ {#fluid-height}
 
 `FluidState.of(info)` はサーバーを呼び出さずに `BlockInfo` を読み取ります。流体のないブロックでは `entry` は `none`、`amount` は 0 です。流体源（`source`）も落下中の流体も量は 8 です。落下中かどうかは `is_falling()` で確認できます。
@@ -315,6 +364,70 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 }
 ```
 
+### 流体の流れ {#fluid-current}
+
+API 1.119 以降、`block_fluid_current(world, pos, state)` は、ある場所で流体が流れる向き、つまりそこにいるエンティティを押す向きを返します。長さ 1 のベクトルで、流体がない場合や流れがない場合はゼロベクトルです。押す強さは分かりません。現在の流れには `block_get` の結果を渡し、試したいときは別の状態を渡します。段差があると横へ流れ、落下中の水は壁に沿って下へ流れることがあります。
+
+隣のブロックは反映済みの状態だけを使います。サーバースコープでは、その呼び出しで置いたばかりのブロックが `block_get` で見えますが、流れはまだ置く前のものです。
+
+状態や高さが無効なら `bad_argument`、リージョンの境界を越えると `out_of_region`、隣のチャンクが読み込まれていないかアンロード中なら `not_found`、プロバイダーの呼び出しや権限の確認の中では `wrong_phase` を返します。
+
+## 看板を読み取る {#reading-signs}
+
+`Sign.read(ctx, world, pos)` は現在のリージョンに読み込まれた看板や吊り看板を読み取ります。サーバースコープで使うには `whole_world` が必要です。`Sign.decode(ctx, bytes)` は任意の `Ctx` で保存済みの複合タグを 1 つ、最大 1 MiB まで読み取ります。スナップショットには `hanging`、`waxed`、`allow_op_features` が含まれます。表面 `front` と裏面 `back` ごとに、染料の色 `color`、発光状態 `glowing`、4 行の `messages`、任意の `filtered_messages` があり、各行は元のコンポーネント `component` とプレーンテキスト `plain` を保持します。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.kit.{Event}
+import calcite.signs.{SignView}
+
+pub fn filtered_first_line(ctx: RegionCtx, e: Event) -> String? ! AbiError {
+    let side = (try SignView.for_command(ctx, e)) else return none
+    return some(side.filtered_lines[0].copy())
+}
+```
+
+`player_sign_command` で `SignView.for_command` を呼ぶと、各コマンドの実行前にクリックされた面を読み直します。先に実行されたコマンドで看板が変わっている場合があります。看板が取り除かれていると `none` が返りますが、残りのコマンドは引き続き実行できます。このイベントにプレイヤーのフィルター設定は含まれません。保存済みのフラグで権限は付与されず、コマンドの変更には引き続き `console` が必要です。
+
+`Sign.filtered_side(front)` でスナップショットからも同じ表示内容を取得できます。`filtered_lines` は常に 4 行です。`has_filtered_copy` が真になるのは、対象の面に有効な `filtered_messages` リストがある場合だけです。リストがない場合や形式が正しくない場合は、同じ面の `messages` から 4 行すべてを取得します。
+
+## 焚き火 {#campfires}
+
+`Campfire.read` は現在のリージョン内の焚き火または魂の焚き火を 1 回読み取ります。サーバーからは `whole_world` が必要です。各スタックはアイテムのコーデックで検証されます。4 か所をまとめて見るには `slots` を使います。`slot(index)` は添字が 0 から 3 の範囲にあるかを確認します。空の場所では `item == none` ですが、`elapsed` と `total` のティック数が残る場合があります。スナップショット内の `ItemEdit` を編集してもブロックは変化しません。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.campfires.{Campfire}
+
+pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> String? ! AbiError {
+    let fire = try Campfire.read(ctx, world, pos)
+    let part = try fire.slot(index)
+    let stack = part.item else return none
+    return some("{stack.item_id()} {part.elapsed}/{part.total}")
+}
+```
+
+`Campfire.decode(ctx, bytes)` は保存済みの `minecraft:campfire` の複合タグ 1 個を最大 1 MiB まで受け取ります。`Items` は省略でき、空きがあっても構いません。各スタックには 0 から 3 の重複しないバイト値 `Slot` が必要です。`CookingTimes` と `CookingTotalTimes` の欠けた値は 0 とし、各配列の先頭 4 個の整数だけを使います。別の種類のブロックエンティティは `bad_argument`、位置や時間の形式が不正な場合は `bad_layout` になります。ブロックやアイテムのエラーはそのまま返します。
+
+## 醸造台 {#brewing-stands}
+
+`BrewingStand.read(ctx, world, pos)` は現在のリージョン、または `whole_world` を持つサーバーコンテキストでメニューの 4 つの値を一度に読み取ります。下の例の最初の組は残り時間と合計時間をティック単位で示します。次の組は燃料の残り使用回数と前回の補給で得た合計回数です。燃料スロットに未使用のアイテムが残っている場合もあります。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.brewing_stands.{BrewingStand}
+import calcite.kit.{Event}
+
+pub fn brew_status(ctx: RegionCtx, event: Event) -> String ! AbiError {
+    let stand = try BrewingStand.from_event(ctx, event)
+    return "{stand.ticks_left}/{stand.total_ticks} {stand.fuel}/{stand.total_fuel}"
+}
+```
+
+`brew_start` ではすでに燃料を 1 回分消費しています。提案された時間の変更はハンドラーの終了後に反映されます。`brew` では残り 1 ティックで、そのティックの燃料補給や材料の消費はまだ行われていません。
+
+`BrewingStand.decode(bytes)` は保存済みの `minecraft:brewing_stand` の複合タグを 1 つ、最大 1 MiB まで受け取ります。`ticks_left` (`BrewTime`)、`total_ticks` (`total_brew_time`)、`fuel` (`Fuel`)、`total_fuel` に対応する値がない場合、既定値は順に 0、400、0、20 です。新しい醸造台は、最初の醸造と最初の燃料補給まで両方の合計を 0 として保存するため、割り算の前に確認してください。数値以外のカウンターには `bad_layout`、別のブロックエンティティには `bad_argument` を返します。
+
 ## ブロックが設定されるタイミング {#when-blocks-are-set}
 
 呼び出しの書き込みは、呼び出しの実行中には設定されません。ホストは呼び出しが書き込みを行うたびにそれを検査し、呼び出しと一緒に保持します。ブロックを設定するのは成功した呼び出しだけです。エラーを返した呼び出し、障害を起こした呼び出し、時間切れになった呼び出しは何も設定しませんが、同じステップでそれより前の呼び出しは自分のブロックを設定します。
@@ -324,6 +437,53 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 ワールドと接続の処理後に、`tick_end` のハンドラは独立したステップとして実行されます。キューに入った書き込みはグローバルハンドラの終了後にまとめて反映されます。
 
 そのため、呼び出し自身も、同じステップでその後に動くハンドラーも、その書き込みを読み取れません。`block_set` の直後の `block_get` は古いステートを返します。`setBlock` が残す結果は要求したステートと異なる場合があるため、ホストは書き込みを設定前に見せることができません。空中に設定した砂は落ち、下に何もない松明は外れ、ブロックの `onPlace` がブロックを変えることもあります。また、呼び出しが成功した後にだけブロックを設定するので、途中で失敗した呼び出しはワールドを元のままにします。
+
+## トライアルスポナーと宝物庫 {#trial-spawners-and-vaults}
+
+`TrialSpawner.read` と `Vault.read` は、それぞれ現在のリージョンで読み込み済みのブロックと保存されたブロックエンティティを読み取ります。サーバーからは `whole_world` が必要です。`phase` と `ominous` はブロックから取得します。スナップショットに含まれるのはこの 2 つと時間、範囲だけです。プレイヤー一覧や報酬は返しません。
+
+`cooldown_ends_at`、`next_mob_spawns_at`、宝物庫の `state_updating_resumes_at` はゲーム開始から数えた絶対ティックです。0 は未設定です。各時刻の `ticks_until` に同じ `server_tick()` の値を渡してください。すでに過ぎた時刻には 0 を返します。時刻だけではスポーンや報酬の払い出しを予測できません。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.trials.{TrialPhase, TrialSpawner, Vault, ticks_until}
+
+pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) -> (i64, i64) ! AbiError {
+    let trial = try TrialSpawner.read(ctx, world, spawner)
+    let lock = try Vault.read(ctx, world, vault)
+    let now = try ctx.server_tick()
+    let cooldown = if trial.phase == TrialPhase.Cooldown { ticks_until(now, trial.cooldown_ends_at) } else { 0i64 }
+    return (cooldown, ticks_until(now, lock.state_updating_resumes_at))
+}
+```
+
+スポナーの `target_cooldown_length` の既定値は 36,000 ティック、`required_player_range` は 14 ブロック（1～128）です。宝物庫の `activation_range` と `deactivation_range` の既定値は 4 ブロックと 4.5 ブロックです。`decode(state, bytes)` には同じティックの対応する `BlockData` と保存された完全なタグ（最大 1 MiB）を渡します。種類が合わない場合は `bad_argument`、時間や範囲が不正な場合は `bad_layout` を返します。
+
+### スポナーの設定 {#spawner-settings}
+
+`calcite.spawners` でスナップショットを編集できます。`SpawnerSettings.read` は通常のスポナーを読み取ります。`decode(bytes)` には ID が `minecraft:mob_spawner` の完全な保存タグを渡します。遅延が `-1` なら再抽選します。プレイヤーの検出範囲が `0` なら起動せず、負の値なら距離を確認しません。
+
+`TrialSettings.read` は `normal` と `ominous` を個別に保持します。`TrialConfig.Named` はレジストリのキーを、`TrialConfig.Inline` はスポーン条件と重み付き報酬を保持します。`targets(additional_players)` は 2 人目以降の人数を反映してから小数点以下を切り捨てます。この例ではインラインの不吉な設定だけに変更を用意します。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.spawners.{TrialConfig, TrialSettings}
+
+pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! AbiError {
+    var settings = try TrialSettings.read(ctx, world, pos)
+    let TrialConfig.Inline(current) = settings.ominous.copy() else return none
+    var wave = current
+    wave.ticks_between_spawn = 80
+    settings.ominous = TrialConfig.Inline(wave)
+    return some(try settings.patch())
+}
+```
+
+読み取り時には各フィールドの型を確認するので、通常の範囲を外れた保存値も修正できます。`patch()` は最初に読み取った値と異なるフィールドだけを検証して返します。変更がなければ空の複合タグを返します。リストを編集するとリスト全体が置き換わりますが、引き継いだ項目の追加フィールドは保持されます。
+
+同じコールバック内で、読み取ったブロックに対して `block_entity_nbt_merge` を呼ぶと、変更がキューに入ります。`world_write` と `console` の両方が必要です。サーバーがブロックを確認し、保存規則を適用します。マージするたびに、次の編集の前にブロックを読み直してください。
+
+どちらのスポナーでも、`potentials` を変更しても選択済みの Mob は変わりません。マージではキーを削除できません。通常のスポナーで `next_spawn` を置き換えるとルールや装備などのデータが失われる場合、`patch()` は `bad_argument` を返します。代わりに `potentials` を置き換えて `delay = -1` にすると、起動時に再抽選します。`SpawnPotential.of` は ID の書式だけを確認し、Mob が存在するかは調べません。トライアルスポナーのクールダウンとプレイヤーの検出範囲は読み取り専用です。
 
 ## 変更の復元 {#restoring-changes}
 
@@ -418,7 +578,7 @@ API 1.40 以降、範囲の対象を特定のものに絞れます。`types` に
 | `enderpearl` | `ACT_WARP` | `minecraft:ender_pearl` |
 | `chorus-fruit-teleport` | `ACT_WARP` | `minecraft:chorus_fruit` |
 
-範囲で判断するのは、プレイヤーが壊すか置くブロックとその残り半分で、それに伴って起こることではありません。看板、松明、レールを守る範囲でも、それらが付いているブロックは掘ることができ、掘るとそれらはドロップします。背の低い草、雪、水を守る範囲でも、そこにブロックを置けます。下にあるものも指定するか、`"block_break"` と `"block_place"` をキャンセルしてください。ほかのプラグインが `"block_place"` でブロックを別のものに変えても、改めて判断はしません。クリーパーへの着火は、クリーパーに対する `ACT_USE_ENTITY` なので、`lighter` では止められません。
+範囲で判断するのは、プレイヤーが壊すか置くブロックとその残り半分で、それに伴って起こることではありません。看板、松明、レールを守る範囲でも、それらが付いているブロックは掘ることができ、掘るとそれらはドロップします。背の低い草、雪、水を守る範囲でも、そこにブロックを置けます。下にあるものも指定するか、`"block_break"` と `"block_place"` をキャンセルしてください。ほかのプラグインが `"block_place"` でブロックを別のものに変えても、改めて判断はしません。クリーパーへの着火は、クリーパーに対する `ACT_USE_ENTITY` なので、`lighter` では止められません。ゴーレムとウィザーは例外です。パターンのブロックのどれか 1 つの変更、または銅ゴーレムが残すチェストを範囲が拒否すると、何も作られず、すべてのブロックが残ります。
 
 額縁にアイテムを入れることと、そこで回転させることは同じ行動で、モブに乗ることと餌をやることも同じ行動です。`#minecraft:logs` の成長を拒否する範囲では幹のない木ができるので、木全体を止めるには苗木を指定してください。ベッドとリスポーンアンカーは、元になるエンティティなしで爆発するので、`all_but` を付けた範囲か `types` のない範囲でしか止められません。
 
@@ -911,6 +1071,9 @@ pub fn go_on(ctx: GlobalCtx) ! AbiError {
 | `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | セクション全体を置き換え、ライティングを再計算してクライアントに送信します。`world_write` が必要です。 | チャンク座標が -134217728 から 134217727 の範囲外の場合、セクションがワールドの上や下にある場合、または存在しないブロックステートやバイオームの番号がある場合は `bad_argument`。`states` や `biomes` の長さが誤っている場合、または `reserved` が 0 でない場合は `bad_layout`。`out_of_region`、`not_found`。 |
 | `chunk_at(world, chunk_x, chunk_z)` | チャンク座標にあるチャンク。その NBT、[レコード](data-and-config.md#owners-and-lifetimes)、タスクに使います。 | チャンク座標が -134217728 から 134217727 の範囲外なら `bad_argument`。`out_of_region`、`not_found`。サーバーのチャンクハンドルが足りないときは `budget_exceeded`。 |
 | `chunk_nbt_read(chunk)` | Anvil が保存する形式のチャンクの NBT。`scratch_read` で読むスクラッチバッファに入ります。 | `out_of_region`、`not_found`。無効になったチャンクハンドルは `stale_handle`。スクラッチバッファが多すぎると `budget_exceeded`。 |
+| `chunk_structure_starts(chunk)` | このチャンクを起点とするインデックス内の構造物。 | `out_of_region`, `not_found`, `stale_handle`, `budget_exceeded` は 65536 バイトを超えた場合。 |
+
+`ChunkStarts` を `calcite.structure_starts` からインポートします。`chunk_at` または現在の `"chunk_load"` イベントで取得したハンドルを `ChunkStarts.read(try ctx.chunk_structure_starts(chunk))` に渡します。スナップショットにはチャンクの座標 `chunk_x` と `chunk_z`、保存順に並んだ `starts` が入ります。各開始データには構造物 ID の `structure`、参照数の `references`、境界を含む `bounds`、ピースの一覧 `pieces`（`List<StartPiece>`）があります。各ピースの `kind` は種類の指定がなければ空です。`bounds` は両端を含む `BlockBox` です。ボックスのない開始データは省き、チャンクの読み込みや参照先の検索は行いません。ピースが別のチャンクに及ぶこともあります。インデックスだけでは実際に配置されたブロックは分かりません。
 
 ブロックエンティティとチャンクデータの操作には、通常のリージョン呼び出しと、そのリージョン内の完全に読み込まれたチャンクが必要です。書き込みは成功後に反映され、読み取りには確定済みのデータが返ります。`chunk_at` が返すハンドルは呼び出しをまたいで保持できます。チャンクイベントのハンドルはコールバック中のみ有効です。読み取りのたびに、呼び出し元のリージョンにチャンクが完全に読み込まれているか確認します。非圧縮の Anvil NBT は `scratch_read` で読み取り、`scratch_free` で解放します。
 

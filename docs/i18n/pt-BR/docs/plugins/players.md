@@ -100,12 +100,31 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 
 Cada resultado de `next()` tem um mundo, X e Z. `key()` grava X nos 32 bits inferiores e Z nos superiores. Use `rewind()` para voltar ao começo. Devolve `stale_handle` para um jogador que saiu ou que morreu e não está em nenhum mundo, `out_of_region` para um em outra região, `wrong_phase` enquanto o cliente é reconfigurado ou o jogador muda de mundo, `not_found` enquanto a visão fica oculta durante a gravação ou reprodução, e `unsupported` em uma chamada que não alcança a conexão.
 
+## Livro de receitas {#recipe-book}
+
+Use `RecipeBook.read(ctx, player)` em uma chamada de região, de servidor ou ao vivo que possa ler a entidade do jogador. A função lê a tag composta inteira de uma vez, com o limite de 1 MiB de `entity_nbt_read`. Se já tiver a tag, use `RecipeBook.from_nbt(tag)`.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.recipe_book.{RecipeBook}
+
+pub fn highlighted(ctx: RegionCtx, player: Player, id: String) -> bool? ! AbiError {
+    let book = (try RecipeBook.read(ctx, player)) else return none
+    return some(book.highlighted.contains(id))
+}
+```
+
+Se `recipeBook` estiver ausente, o resultado será `none`. Um livro vazio tem dois conjuntos vazios. `known` contém as receitas que o jogador aprendeu e `highlighted` as que ainda estão marcadas para exibição. Cada conjunto preserva a ordem salva dos IDs com namespace. Após uma recarga, ambos podem manter IDs de receitas removidas. Conhecer uma receita não significa que o jogador possa fabricar o item.
+
+Em `crafting`, `furnace`, `blast_furnace` e `smoker`, os campos `open` e `filtering` indicam se a aba está aberta e se o jogador selecionou o filtro de receitas que pode fabricar.
+
 ## Alterar um jogador {#changing-a-player}
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
 | `player_send(player, text, overlay)` | Envia uma mensagem do sistema, ou uma linha acima da hotbar quando `overlay` é true. `text` é um componente de texto em NBT, que `Text.component` cria. `tell` a envolve. | `bad_layout` se `text` não for NBT, `bad_argument` se não for um componente de texto ou passar de 1 MiB. `stale_handle` para um jogador que está saindo. |
 | `player_teleport(player, to)` | Move o jogador para um `Location`. Dentro da região, acontece na hora. Caso contrário, o jogador é passado para a região de destino depois que os chunks dela carregam. Exige `world_write`. | `bad_argument` se uma coordenada, o yaw ou o pitch não for finito, se X ou Z não estiver entre -30.000.000 e 30.000.000 (este excluído), ou se Y não estiver entre -20.000.000 e 20.000.000 (este excluído). `bad_handle` se `to.world` não for um mundo. `stale_handle` para um mundo que não está carregado, ou para um jogador que está morto, renascendo ou saindo. `denied` em um handler de `"player_teleport"`, onde se altera o próprio `to` do evento. |
+| `player_teleport_request(player, to)` | Pede o teletransporte do jogador assim que os chunks do destino estiverem prontos. Exige uma inscrição em `player_teleport_result`. A solicitação espera a barreira mesmo dentro da mesma região. Retorna `wrong_phase` fora da própria chamada ou sem inscrição e `budget_exceeded` com 8 viagens em espera para este jogador ou 256 no servidor, somando todos os plugins. | As mesmas verificações de jogador e destino de `player_teleport`. Exige `world_write`. |
 | `player_move_by(player, by)` | Move o jogador por uma distância no mundo em que ele está, como faz `/tp @s ~100 ~ ~`. O jogo dele soma essa distância ao ponto em que estiver naquele momento, então ele continua andando e olhando ao redor, o que `player_teleport` interrompe. Use entre dois lugares com a mesma aparência. Exige `world_write`. | Os erros de `player_teleport`, com `bad_argument` se alguma parte da distância não for finita ou se ela levar para fora desses limites. |
 | `player_teleport_cost(player, to, levels)` | Enfileira uma viagem por `levels` níveis de experiência. Requer `world_write`. Com custo zero funciona como `player_teleport`. Uma viagem paga verifica novamente o saldo e só cobra na chegada. É possível alterar coordenadas no mundo solicitado. Não há cobrança se a viagem for cancelada, o mundo de destino mudar, o chunk de destino não estiver carregado ou faltarem níveis na hora da viagem. | Os erros de `player_teleport`, além de `bad_argument` para custo negativo, `denied` se faltarem níveis ao pedir a viagem e `wrong_phase` se o retrato da experiência não estiver disponível. |
 | `player_teleport_cost_points(player, to, points)` | Enfileira uma viagem por `points` pontos de experiência, que valem o mesmo em qualquer nível. Contam os pontos até o nível do jogador e os da barra, não `total`. No resto funciona como `player_teleport_cost`: só cobra na chegada e requer `world_write`. | Os erros de `player_teleport_cost`, com `denied` se faltarem pontos ao pedir a viagem. |
@@ -122,6 +141,7 @@ Cada resultado de `next()` tem um mundo, X e Z. `key()` grava X nos 32 bits infe
 | `player_set_abilities(player, abilities)` | Muda as habilidades e as envia ao cliente. Exige `player_admin`. | `bad_argument` para flags acima de 15, a flag voando sem a flag pode voar, ou uma velocidade fora do intervalo de 0 a 1. |
 | `player_kick(player, reason)` | Desconecta um jogador com um motivo, como o `/kick` faz. A desconexão é enfileirada: quando o manipulador ou callback que fez a chamada retorna, `player_kick` é disparado como no `/kick`, e um cancelamento mantém o jogador aqui. Quem chamou vê o resultado em seu próprio manipulador de `player_kick`. Requer `player_admin`. | `bad_argument` ou `bad_layout` se o motivo não for um componente de texto NBT. `denied` em um manipulador de `"player_kick"` ou `"player_transfer"`. `stale_handle` se o jogador estiver saindo. |
 | `player_transfer(player, server, port)` | Envia o jogador para outro servidor, como `/transfer` faz. O envio fica na fila: quando o handler ou callback que fez a chamada retorna, `"player_transfer"` dispara como para `/transfer`, e um cancelamento descarta o envio. Quem chamou vê o resultado no próprio handler de `"player_transfer"`. Precisa de `player_admin`. | `bad_argument` se `server` estiver vazio ou passar de 32767 bytes, ou se a porta não estiver entre 1 e 65535. `denied` dentro de um handler de `"player_transfer"`. `stale_handle` para um jogador que está saindo. |
+| `player_change_server(player, server)` | Envia o jogador para outro servidor da [rede](../guide/network.md), pelo ID no `network.toml`, na conexão que ele já tem. O envio fica na fila: quando o handler ou callback que fez a chamada retorna, `"player_change_server"` dispara, e um cancelamento descarta o envio. O jogador continua jogando aqui até que o outro servidor tenha lugar para ele. Se não houver, ele fica e o chat diz o motivo. Precisa de `player_admin`. | `not_found` para um servidor que não está na rede. `bad_argument` para este servidor. `denied` dentro de um handler de `"player_change_server"` ou `"player_transfer"`. `stale_handle` para um jogador que está saindo. |
 | `player_connection(player)` | A conexão do jogador, para [payloads personalizados e pacotes brutos](raw-packets.md). Nos handlers de `player_login` e `configuration_start`, também a do jogador do evento, que ainda não está online. | `stale_handle` para um jogador que não está online ou está saindo. |
 | `connection_player(connection)` | O inverso, na thread de rede: o jogador na conexão de que trata a chamada atual, como quem enviou um payload personalizado. | `wrong_phase` fora de uma chamada de rede, ou antes de a conexão estar em jogo. |
 
@@ -231,6 +251,12 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
     try show(ctx, player)
 }
 ```
+
+## Aliados temporários {#temporary-allies}
+
+A partir da API 1.112, um plugin com `world_write` pode dar a um jogador da sua região uma trégua com um time do placar. Por exemplo, `ctx.player_set_ally_rule(player, "camp:visit", "keepers")` permite que o visitante passe pelos guardas. As criaturas e os suportes de armadura desse time contam como aliados nas verificações do jogo, inclusive ao escolher alvos e em ataques de varredura. A maioria dos mobs que já perseguem o jogador desiste. Eles não revidam se o jogador os ferir, e os animais de estimação do jogador não participam da trégua. O time do jogador, o PvP e as regras de dano direto continuam iguais. Se o time não existir, a regra só terá efeito quando houver um time com esse nome.
+
+Use uma chave de até 128 bytes no espaço de nomes do plugin. Reutilizar a chave substitui a regra. Um jogador pode ter quatro regras ao mesmo tempo, somando as de todos os plugins. A quinta retorna `budget_exceeded`. Versões futuras podem permitir mais. `player_ally_rules(player)` retorna suas regras em um composto NBT no formato de rede, como `{"camp:visit": {team: "keepers"}}`, incluindo edições pendentes nesta chamada. Versões futuras podem acrescentar campos. `player_remove_ally_rule(player, key)` remove uma regra. Se a chamada falhar, as alterações serão descartadas. As regras expiram quando o jogador se desconecta, o plugin é desativado ou recarregado ou o servidor reinicia.
 
 ## Títulos, alimento e livros {#titles-food-and-books}
 

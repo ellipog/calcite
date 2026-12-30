@@ -3,8 +3,8 @@ import type { CompareDict } from './compare';
 export const COMPARE_SV: CompareDict = {
 	title: 'Programvara för Minecraft-servrar',
 	full: 'Programvara för Minecraft-servrar: jämförelse av Paper, Fabric, Calcite och fler',
-	description: 'Vilken Minecraft-server du bör välja: Vanilla, Paper, Purpur, Folia, Fabric, NeoForge, Pumpkin eller Calcite, och vilka pluginer och moddar var och en kör.',
-	lead: 'Vad som passar dig beror på vad du vill köra: pluginer, moddar eller ren vanilla. Här är åtta servrar för Minecraft: Java Edition. Vi gör en av dem, Calcite.',
+	description: 'Vilken Minecraft-server du bör välja: Vanilla, Paper, Purpur, Folia, Fabric, NeoForge, Pumpkin, Basalt eller Calcite, och vilka pluginer och moddar var och en kör.',
+	lead: 'Vad som passar dig beror på vad du vill köra: pluginer, moddar eller ren vanilla. Här är nio servrar för Minecraft: Java Edition. Vi gör en av dem, Calcite.',
 	checked: 'Kontrollerat {date}',
 	nav: 'Serverprogramvara',
 	picks: {
@@ -38,7 +38,7 @@ export const COMPARE_SV: CompareDict = {
 			{
 				want: 'Du vill ha Java- och Bedrock-spelare på samma server',
 				pick: '[Paper](https://papermc.io/software/paper) eller [Calcite](/plugins/bedrock)',
-				text: 'Båda behöver en plugin. Paper har [Geyser](https://geysermc.org/). Calcite har [Bedrock Bridge](/plugins/bedrock), som kör Geyser inne i servern. Den är en förhandsversion, kräver Java 21, och du måste stänga av omstarterna som håller spelarna anslutna.',
+				text: 'Båda behöver en plugin. Paper har [Geyser](https://geysermc.org/). Calcite har [Bedrock Bridge](/plugins/bedrock), som kör Geyser inne i servern. Den är en förhandsversion, kräver Java 21, och du måste stänga av omstarterna som håller spelarna anslutna. [Basalt](https://basaltmc.org/docs/server/compatibility) har inbyggt stöd för Bedrock men kontrollerar inte Bedrock-spelarnas identitet. `/ban`, `/whitelist` och `max-players` hindrar dem inte från att ansluta.',
 			},
 			{
 				want: 'Du vill ha Paper med fler inställningar',
@@ -63,6 +63,7 @@ export const COMPARE_SV: CompareDict = {
 			['Fabric', 'Nej', 'Fabric', 'Ja, tills en modd ändrar det', 'Ja', 'Java 25', 'Apache-2.0'],
 			['NeoForge', 'Nej', 'NeoForge', 'Beror på moddarna', 'Betaversioner', 'Java 25', 'LGPL-2.1'],
 			['Pumpkin', 'Egna, och vissa Paper-pluginer', 'Nej', 'Inte färdig', 'Ja', 'Nej', 'GPL-3.0'],
+			['Basalt', 'Lua, Wasm, vissa insticksprogram för Bukkit, Spigot och Paper via Shim', 'Fabric, NeoForge, Forge (servermoddar)', 'Inte färdig', 'Ja', 'Nej', 'GPL-3.0'],
 			['Calcite', 'Egna', 'Porterade moddar, som Create', 'Ja', 'Ja', 'Nej', 'MIT'],
 		],
 	},
@@ -82,7 +83,7 @@ export const COMPARE_SV: CompareDict = {
 			},
 			{
 				q: 'Kan en Minecraft-server starta om utan att sparka ut spelarna?',
-				a: 'Calcite kan det, på Linux och macOS. Den nya processen tar över anslutningarna, så spelarna är kvar i världen och märker bara en kort paus. [Det tog 0,14 sekunder](/docs/hosting#how-long-it-takes) med två spelare i en liten värld, och tar längre tid när det finns mer att spara. Med andra servrar kan en proxy som [Velocity](https://papermc.io/software/velocity) flytta spelarna till en annan server medan den ena startar om. Guiden har [stegen för varje sätt](/docs/restart-without-kicking).',
+				a: 'Calcite kan det, på Linux och macOS. Den nya processen tar över anslutningarna, så spelarna är kvar i världen och märker bara en kort paus. [Det tog 0,14 sekunder](/docs/hosting#how-long-it-takes) med två spelare i en liten värld, och tar längre tid när det finns mer att spara. [Basalt 26.4.1.3](https://github.com/BasaltProject/Server/releases/tag/v26.4.1.3) kan också hålla spelarna anslutna under en omstart. En proxy som [Velocity](https://papermc.io/software/velocity) kan flytta spelarna till en annan server medan den ena startar om. Guiden har [stegen för varje sätt](/docs/restart-without-kicking).',
 			},
 			{
 				q: 'Kan en server köra Create och pluginer samtidigt?',
@@ -94,15 +95,15 @@ export const COMPARE_SV: CompareDict = {
 			},
 			{
 				q: 'Vilka Minecraft-servrar körs utan Java?',
-				a: 'Calcite, skriven i Calx, och Pumpkin, skriven i Rust. De sex andra på den här sidan behöver Java 25 för Minecraft 26.1 och senare.',
+				a: 'Calcite (Calx), Pumpkin (Rust) och Basalt (C++). De sex andra på den här sidan behöver Java 25 för Minecraft 26.1 och senare.',
 			},
 			{
 				q: 'Kan en och samma server köra både Paper-pluginer och moddar?',
-				a: 'Paper läser inte in moddar, och Fabric och NeoForge läser inte in Paper-pluginer. [Arclight](https://github.com/IzzelAliz/Arclight) är ett separat projekt som ger mod loaders stöd för Bukkit-pluginer. Kontrollera att det stöder din Minecraft-version.',
+				a: '[Basalt 26.4.1.3](https://github.com/BasaltProject/Server/releases/tag/v26.4.1.3) kan läsa in vissa Paper-pluginer tillsammans med servermoddar för Fabric, NeoForge och Forge. Testa varje plugin och modd innan du byter. Paper läser inte in moddar, och Fabric och NeoForge läser inte in Paper-pluginer. [Arclight](https://github.com/IzzelAliz/Arclight) är ett separat projekt som ger mod loaders stöd för Bukkit-pluginer. Kontrollera att det stöder din Minecraft-version.',
 			},
 			{
 				q: 'Kan Bedrock-spelare vara med?',
-				a: 'Ja, med en plugin: [Geyser](https://geysermc.org/) på Paper och [Bedrock Bridge](/plugins/bedrock) på Calcite. Bedrock Bridge kräver Java 21, och du måste stänga av omstarterna som håller spelarna anslutna. [Pumpkin](https://pumpkinmc.org/) släpper in dem utan plugin, men deras webbplats säger att den inte är färdig.',
+				a: 'Ja, med en plugin: [Geyser](https://geysermc.org/) på Paper och [Bedrock Bridge](/plugins/bedrock) på Calcite. Bedrock Bridge kräver Java 21, och du måste stänga av omstarterna som håller spelarna anslutna. [Pumpkin](https://pumpkinmc.org/) släpper in dem utan plugin, men deras webbplats säger att den inte är färdig. [Basalt](https://basaltmc.org/docs/server/compatibility) har inbyggt stöd för Bedrock men kontrollerar inte Bedrock-spelarnas identitet. `/ban`, `/whitelist` och `max-players` hindrar dem inte från att ansluta.',
 			},
 		],
 	},

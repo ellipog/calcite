@@ -103,7 +103,7 @@ int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_p
 
 ## game_event_info
 
-读取内置游戏事件的范围和振动频率。插件事件返回 `unsupported`。未知条目或其他注册表的条目返回 `bad_handle`。
+读取范围和振动频率。已注册但没有通知设置的事件返回 `unsupported`。条目未知或来自其他注册表时返回 `bad_handle`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -118,3 +118,22 @@ int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_pt
 | `event` | [`handle:registry_entry`](README.md#handles) | 游戏事件注册表中的条目。 |
 
 结果： [`layout:GameEventInfo`](types.md#gameeventinfo). 事件的范围和频率。
+
+## synced_entry_name
+
+在同步的数据包注册表中查询一个名称。命名空间省略或为空时使用 `minecraft`。在插件加载期间或注册表绑定前返回 `wrong_phase`，ID 格式错误或过长时返回 `bad_argument`，条目不存在或注册表不在此范围内时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 492 | 1.106 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `registry` | `str` | 同步的注册表，例如 `minecraft:cat_variant`。 |
+| `name` | `str` | 要查找的条目，例如 `black`。 |
+
+结果： `str`. 完整的 ID，例如 `minecraft:black`。
