@@ -515,7 +515,7 @@ Returns 0 on success.
 
 ## entity_display_update
 
-Change settings on an existing display without reloading its content. Only an explicit start delay restarts interpolation.
+Change settings on an existing display without reloading its content. Only an explicit start delay restarts interpolation. Without one, changing the transformation, billboard, brightness, shadow settings or interpolation duration makes a running animation jump.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

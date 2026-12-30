@@ -5189,7 +5189,8 @@ CALCITE_V1_IMPORT("event_mend_plan") int32_t calcite_v1_event_mend_plan(uint64_t
  */
 CALCITE_V1_IMPORT("trade_price") int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
 /* Change settings on an existing display without reloading its content. Only an explicit start
- * delay restarts interpolation. (ID 516)
+ * delay restarts interpolation. Without one, changing the transformation, billboard, brightness,
+ * shadow settings or interpolation duration makes a running animation jump. (ID 516)
  */
 CALCITE_V1_IMPORT("entity_display_update") int32_t calcite_v1_entity_display_update(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
 /* Read the start delay tracked by a display. (ID 517) */

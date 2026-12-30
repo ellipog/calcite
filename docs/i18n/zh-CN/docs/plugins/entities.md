@@ -240,7 +240,7 @@ pub fn resize_display(ctx: RegionCtx, panel: Entity) -> i32 ! AbiError {
 
 至少指定一项设置。不要传入 `text`、`block`、`style` 或 `item_display`。使用 `matrix` 时按行传入 16 个 `f32` 值，并省略 `transformation`。用 `clear_brightness` 恢复世界光照，将 `glow_color_override` 设为 `some(-1)` 可清除发光颜色设置。
 
-`interpolation_delay` 调用 `entity_display_delay` 读取服务器记录的有符号开始延迟，单位为游戏刻。它无法获知客户端还剩多少时间。省略 `start_interpolation` 时保持当前插值状态。显式指定延迟会重新开始插值，即使再次指定零也一样。设置 `teleport_duration` 后，等一次实体追踪更新再移动展示实体。
+`interpolation_delay` 调用 `entity_display_delay` 读取服务器记录的有符号开始延迟，单位为游戏刻。它无法获知客户端还剩多少时间。省略 `start_interpolation` 时，客户端保留原来的开始时间。此时更改 `width`、`height`、`view_range`、`glow_color_override` 和 `teleport_duration` 不影响正在播放的动画，而更改变换、`billboard`、`brightness`、阴影设置或 `interpolation_duration` 会让动画跳变。要在动画中途更改这些设置，请把延迟设为 `some(0)`，并把 `interpolation_duration` 设为剩余的游戏刻数。`DisplayEdit.update` 也可用于同一次调用中生成的展示实体，或 `entity_spawn` 处理函数收到的展示实体。显式指定延迟会重新开始插值，即使再次指定零也一样。设置 `teleport_duration` 后，等一次实体追踪更新再移动展示实体。
 
 `entity_display_update` 接受一个不超过 4096 字节的无名 NBT 复合标签。使用存档中的字段名，还可传入 int 类型的 `start_interpolation`。`interpolation_duration`、`teleport_duration` 和 `glow_color_override` 为 int。`billboard` 为字符串。`view_range`、`shadow_radius`、`shadow_strength`、`width` 和 `height` 为有限的非负 float。`brightness` 使用含有 `block` 和 `sky` 两个 int 的复合标签，传入字节 `0b` 可清除设置。`transformation` 接受按行排列的 16 个 float 组成的列表，或包含四个 float 列表的复合标签，其中 `translation` 和 `scale` 各有 3 项，`left_rotation` 和 `right_rotation` 各有 4 项。
 

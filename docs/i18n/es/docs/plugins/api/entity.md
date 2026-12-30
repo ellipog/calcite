@@ -515,7 +515,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## entity_display_update
 
-Cambia los ajustes de una entidad de visualización existente sin volver a cargar su contenido. La interpolación solo se reinicia si se indica explícitamente el retardo de inicio.
+Cambia los ajustes de una entidad de visualización existente sin volver a cargar su contenido. La interpolación solo se reinicia si se indica explícitamente el retardo de inicio. Sin él, cambiar la transformación, la orientación, el brillo, los ajustes de sombra o la duración de la interpolación hace que una animación en curso dé un salto.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

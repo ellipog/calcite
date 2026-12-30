@@ -515,7 +515,7 @@ Returnerer 0 når kallet lykkes.
 
 ## entity_display_update
 
-Endre innstillingene for en eksisterende visningsentitet uten å laste innholdet på nytt. Interpolasjonen starter bare på nytt hvis du angir startforsinkelsen uttrykkelig.
+Endre innstillingene for en eksisterende visningsentitet uten å laste innholdet på nytt. Interpolasjonen starter bare på nytt hvis du angir startforsinkelsen uttrykkelig. Uten den hopper en animasjon som er i gang, når du endrer transformasjonen, billboard, lysstyrken, skyggeinnstillingene eller varigheten på interpolasjonen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

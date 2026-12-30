@@ -515,7 +515,7 @@ Returnerar 0 vid framgång.
 
 ## entity_display_update
 
-Ändra inställningarna för en befintlig visningsentitet utan att läsa in innehållet igen. Interpoleringen startar bara om när du uttryckligen anger startfördröjningen.
+Ändra inställningarna för en befintlig visningsentitet utan att läsa in innehållet igen. Interpoleringen startar bara om när du uttryckligen anger startfördröjningen. Utan den hoppar en pågående animation när du ändrar transformationen, billboard, ljusstyrkan, skugginställningarna eller interpoleringens längd.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

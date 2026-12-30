@@ -515,7 +515,7 @@ W razie powodzenia zwraca 0.
 
 ## entity_display_update
 
-Zmienia ustawienia istniejącego bytu wyświetlającego bez ponownego wczytywania zawartości. Interpolacja rozpoczyna się od nowa tylko po jawnym podaniu opóźnienia startu.
+Zmienia ustawienia istniejącego bytu wyświetlającego bez ponownego wczytywania zawartości. Interpolacja rozpoczyna się od nowa tylko po jawnym podaniu opóźnienia startu. Bez niego zmiana transformacji, trybu billboard, jasności, ustawień cienia lub czasu interpolacji powoduje przeskok trwającej animacji.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

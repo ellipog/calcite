@@ -515,7 +515,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## entity_display_update
 
-Ändert die Einstellungen einer vorhandenen Anzeigeentität, ohne ihren Inhalt neu zu laden. Die Interpolation startet nur dann neu, wenn du die Startverzögerung ausdrücklich angibst.
+Ändert die Einstellungen einer vorhandenen Anzeigeentität, ohne ihren Inhalt neu zu laden. Die Interpolation startet nur dann neu, wenn du die Startverzögerung ausdrücklich angibst. Ohne sie springt eine laufende Animation, wenn du die Transformation, die Ausrichtung, die Helligkeit, die Schatteneinstellungen oder die Dauer der Interpolation änderst.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
