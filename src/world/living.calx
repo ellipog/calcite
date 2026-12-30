@@ -1737,7 +1737,6 @@ const FALL_FARMLAND: u8 = 6u8
 const FALL_TURTLE_EGG: u8 = 7u8
 
 const LF_TRAPDOOR: u8 = 1u8
-const LF_INVISIBLE_RENDER: u8 = 2u8
 const SF_OPEN_TRAPDOOR: u8 = 1u8
 const SF_SCULK_INACTIVE: u8 = 2u8
 
@@ -1908,9 +1907,6 @@ impl LivingFacts {
             var bf = 0u8
             if f.is_trapdoor(bid) {
                 bf = bf | LF_TRAPDOOR
-            }
-            if f.is_a_str(bid, "AirBlock") or f.is_a_str(bid, "BarrierBlock") or f.is_a_str(bid, "BubbleColumnBlock") or f.is_a_str(bid, "EndGatewayBlock") or f.is_a_str(bid, "EndPortalBlock") or f.is_a_str(bid, "LightBlock") or f.is_a_str(bid, "LiquidBlock") or f.is_a_str(bid, "MovingPistonBlock") or f.is_a_str(bid, "StructureVoidBlock") {
-                bf = bf | LF_INVISIBLE_RENDER
             }
             block_flags.push(bf)
         }
@@ -2172,14 +2168,6 @@ pub struct Living {
     rest_size: (f32, f32) = (-1.0f32, -1.0f32)
     rest_sup: (i32, i32, i32) = (0, 0, 0)
     rest_step_skip: bool = false
-    pub move_effect_valid: bool = false
-    move_effect_pos: (f64, f64, f64) = (0.0, 0.0, 0.0)
-    move_effect_sup: (i32, i32, i32)? = none
-    move_effect_at: (i32, i32, i32) = (0, 0, 0)
-    move_effect_state: u32 = 0u32
-    move_feet_valid: bool = false
-    move_feet_at: (i32, i32, i32) = (0, 0, 0)
-    move_feet_state: u32 = 0u32
     pub data: EntityData
     /// Its turns as its tick began, `yRotO` and `xRotO`, and its head's and body's, now and then.
     pub y_rot_o: f32 = 0.0f32
@@ -4971,8 +4959,6 @@ impl Living {
     pub fn ai_rest_with<B: CollisionBlocks, const ROUTED: usize>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, fast_lava: bool, effective: bool, sounds: mut List<EntitySound>) {
         self.fall_hurt = none
         self.rest_step_skip = false
-        self.move_effect_valid = false
-        self.move_feet_valid = false
         if self.jumping {
             self.jump(lf, f, m, t, blocks, sounds.len())
         } else {
@@ -5000,8 +4986,6 @@ impl Living {
     /// shrieks for it where it's a player, or for the player controlling it, `Stepped.Shrieker`.
     /// What it's inside follows, `inside_blocks` (D434).
     pub fn step_on_block_fast<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, t: BodyFacts, blocks: B) -> Stepped {
-        let have_move_effect = self.move_effect_valid
-        self.move_effect_valid = false
         if not self.body.affected_by_blocks() or not self.body.on_ground {
             self.rest_step_skip = false
             return Stepped.Nothing
@@ -5014,11 +4998,7 @@ impl Living {
                 return Stepped.Nothing
             }
         }
-        let ((x, y, z), state) = if have_move_effect and (self.body.x, self.body.y, self.body.z) == self.move_effect_pos and self.body.support == self.move_effect_sup and blocks.asks_nothing(self.move_effect_at.0, self.move_effect_at.2, self.move_effect_at.0, self.move_effect_at.2) {
-            (self.move_effect_at, self.move_effect_state)
-        } else {
-            self.body.on_pos_state(f, t, blocks, 0.2f32)
-        }
+        let ((x, y, z), state) = self.body.on_pos_state(f, t, blocks, 0.2f32)
         self.body.ask_block(f, BLOCK_STEP_ON, (x, y, z), state)
         let block = usize(f.block(state))
         let kind = if block < lf.step_kinds.value.len() { lf.step_kinds.value[block] } else { STEP_NONE }
@@ -5736,12 +5716,12 @@ impl Living {
         self.climb_clamp(lf, f, blocks)
         let wanted = (self.body.vx, self.body.vy, self.body.vz)
         let (dx, dy, dz) = if ROUTED == 2 { self.travel_motion(blocks, wanted) } else { wanted }
-        self.move_self(lf, f, m, t, blocks, dx, dy, dz, fast_lava, mut sounds)
+        let moved_feet = self.move_self_feet(lf, f, m, t, blocks, dx, dy, dz, fast_lava, mut sounds)
         let mx = self.body.vx
         var my = self.body.vy
         let mz = self.body.vz
         // Where it climbs, or was in powder snow it walks on, as a rabbit climbs out (CAL-489).
-        if (self.body.horizontal_collision or self.jumping) and (self.on_climbable_known(lf, f, blocks) or (self.body.was_in_powder_snow and self.walks_on_snow())) {
+        if (self.body.horizontal_collision or self.jumping) and (self.on_climbable_known(lf, f, blocks, moved_feet) or (self.body.was_in_powder_snow and self.walks_on_snow())) {
             my = 0.2
         }
         let levitation = if self.effects.is_empty() { -1 } else { self.effect_amplifier(LEVITATION) }
@@ -5989,7 +5969,7 @@ impl Living {
         return climbs
     }
 
-    fn on_climbable_known<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, blocks: B) -> bool {
+    fn on_climbable_known<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, blocks: B, moved_feet: ((i32, i32, i32), u32)?) -> bool {
         if self.never_climbs {
             return false
         }
@@ -6000,10 +5980,15 @@ impl Living {
             return false
         }
         let (bx, by, bz) = self.body.block()
-        let state = if self.move_feet_valid and self.move_feet_at == (bx, by, bz) and blocks.asks_nothing(bx, bz, bx, bz) {
-            self.move_feet_state
-        } else {
-            blocks.collision_state(bx, by, bz) ?? 0
+        let state = match moved_feet {
+            some((at, st)) => {
+                if at == (bx, by, bz) and blocks.asks_nothing(bx, bz, bx, bz) {
+                    st
+                } else {
+                    blocks.collision_state(bx, by, bz) ?? 0
+                }
+            },
+            none => blocks.collision_state(bx, by, bz) ?? 0,
         }
         if self.gliding and f.in_set(state, lf.glide_through) {
             return false
@@ -6074,14 +6059,18 @@ impl Living {
     /// `isPassenger` (CAL-179), or is a player flying or crouched on the ground,
     /// `getMovementEmission` (D421), and the block's slowing. One that ignores its falls, a bee,
     /// has none of `checkFallDamage` (CAL-177).
-    pub fn move_self<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, dx: f64, dy: f64, dz: f64, _fast_lava: bool, sounds: mut List<EntitySound>) {
+    pub fn move_self<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, dx: f64, dy: f64, dz: f64, fast_lava: bool, sounds: mut List<EntitySound>) {
+        _ = self.move_self_feet(lf, f, m, t, blocks, dx, dy, dz, fast_lava, mut sounds)
+    }
+
+    fn move_self_feet<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, dx: f64, dy: f64, dz: f64, _fast_lava: bool, sounds: mut List<EntitySound>) -> ((i32, i32, i32), u32)? {
         self.body.slow_falling = not self.effects.is_empty() and self.has_effect(SLOW_FALLING)
         let (sx, sy, sz) = self.body.unstuck_move(dx, dy, dz)
         // Only its own moves and its player's are backed off an edge, not a piston's, shulker
         // box's, or peeking shulker's push (CAL-445, CAL-1464).
         let (bx, bz) = if self.body.no_physics or self.body.noclip >= 0 or self.body.no_back_off { (sx, sz) } else { self.backed_off(f, m, blocks, sx, sy, sz) }
         let (px, py, pz) = (self.body.x, self.body.y, self.body.z)
-        let went = self.body.collide_move(f, m, t, blocks, bx, sy, bz) else return
+        let went = self.body.collide_move(f, m, t, blocks, bx, sy, bz) else return none
         if self.body.x != px or self.body.y != py or self.body.z != pz {
             // Its waypoint's looked at as `move` sets where it is, `setPosRaw`, before its fall's
             // and its steps' sounds (CAL-490), and before what the rest of `move` shows, such as
@@ -6094,7 +6083,7 @@ impl Living {
         // accumulation and `checkFallDamage` (`fallOn`, dust, `HIT_GROUND`) run inside
         // `Entity.applyEffectsFromBlocks()` after `stepOn` and `checkInsideBlocks` (`Entity.java:962-983`).
         if self.body.removed {
-            return
+            return none
         }
         // Not where a player steers it, whose client moves it, `canSimulateMovement` (CAL-179).
         if self.body.owned or self.body.player {
@@ -6110,16 +6099,9 @@ impl Living {
         // A player who flies or glides isn't slowed by what they're on, `Player.getBlockSpeedFactor`
         // (CAL-1135).
         if not (self.body.player and (self.flying or self.gliding)) {
-            let (feet_at, feet_state) = self.body.slow_by_block_known_feet(f, m, t, blocks, went.effect, went.effect_state)
-            self.move_feet_at = feet_at
-            self.move_feet_state = feet_state
-            self.move_feet_valid = true
+            return some(self.body.slow_by_block_known_feet(f, m, t, blocks, went.effect, went.effect_state))
         }
-        self.move_effect_pos = (self.body.x, self.body.y, self.body.z)
-        self.move_effect_sup = self.body.support
-        self.move_effect_at = went.effect
-        self.move_effect_state = went.effect_state
-        self.move_effect_valid = true
+        return none
     }
 
     /// `Entity.applyEffectsFromBlocks` (`Entity.java:975-983`, 26.4): accumulates `fallDistance`
