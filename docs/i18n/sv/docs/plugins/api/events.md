@@ -1870,3 +1870,22 @@ En mobb rörde vid ett block som kan påverka den. Avbryt för att hoppa över e
 | `world` | [`handle:world`](README.md#handles) | nej | Världen. |
 | `pos` | `block_pos` | nej | Blocket som mobben rörde vid. |
 | `state` | `u32` | nej | Blocktillståndets ID under körning vid kontakten. |
+
+## portal_exit
+
+Utlöses en gång för entiteten som går genom portalen när landningsplatsen och hastigheten är kända, efter `portal_use` och eventuella ändringar i `player_teleport`. Filtret väljer den entiteten. Resan kan fortfarande misslyckas. Det krävs `world_write` för att ange eller ta bort `velocity`, avbryta händelsen eller häva avbrottet. Ett avbrott förkastar ändringarna av hastigheten och låter resan fortsätta.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 117 | 1.141 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten som reser, i världen den ger sig av från. |
+| `from` | [`handle:world`](README.md#handles) | nej | Världen den lämnar. |
+| `to` | [`handle:world`](README.md#handles) | nej | Målvärlden efter eventuella ändringar. |
+| `portal` | `str` | nej | Den ursprungliga vägen, `nether`, `end` eller `gateway`. |
+| `destination` | `vec3` | nej | De slutliga koordinaterna för landningen i `to`. |
+| `before` | `vec3` | nej | Rörelsen som används i beräkningen. För en spelare är det den senaste rörelse som servern känner till. Ett fordon kan använda förarens rörelse. Den kan skilja sig från den lagrade hastigheten. |
+| `proposed` | `vec3` | nej | Den vanliga absoluta hastigheten efter en eventuell vridning eller nollställning, i block per tick. |
+| `velocity` | `vec3` | ja | Absolut hastighet för den här resan. Fältet saknas från början. Varje komponent måste vara ett ändligt tal från och med -10 till och med 10 block per tick. Även värdet i `proposed` ger absolut hastighet när du anger det. Ta bort fältet för att behålla de vanliga relativa flaggorna. Valfritt. |

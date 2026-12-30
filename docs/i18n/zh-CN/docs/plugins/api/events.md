@@ -1870,3 +1870,22 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `world` | [`handle:world`](README.md#handles) | 否 | 所在世界。 |
 | `pos` | `block_pos` | 否 | 生物接触的方块。 |
 | `state` | `u32` | 否 | 接触时方块状态的运行时 ID。 |
+
+## portal_exit
+
+服务器确定落点和速度后，即将穿过传送门的主体实体会触发一次此事件。此时 `portal_use` 已结束，`player_teleport` 的修改也已生效。过滤器筛选该实体。传送仍可能失败。设置或清除 `velocity`、取消事件或撤销取消都需要 `world_write`。取消只会丢弃速度修改，传送仍会继续。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 117 | 1.141 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 出发世界中要传送的实体。 |
+| `from` | [`handle:world`](README.md#handles) | 否 | 实体离开的世界。 |
+| `to` | [`handle:world`](README.md#handles) | 否 | 修改后的目标世界。 |
+| `portal` | `str` | 否 | 最初的传送途径，取值为 `nether`、`end` 或 `gateway`。 |
+| `destination` | `vec3` | 否 | 在 `to` 中的最终落点坐标。 |
+| `before` | `vec3` | 否 | 计算出口速度时使用的运动向量。对玩家使用服务器最后获知的移动量，载具也可能使用驾驶者的移动量。该值可能与存储的速度不同。 |
+| `proposed` | `vec3` | 否 | 经过传送门正常的转向或重置后得到的绝对速度，单位为格每刻。 |
+| `velocity` | `vec3` | 是 | 本次传送的绝对速度，初始时没有此字段。每个分量都必须是 -10 到 10 之间的有限数，含两端，单位为格每刻。即使设为 `proposed`，也会使用绝对速度。清除此字段可保留原有的相对标志。 可选。 |

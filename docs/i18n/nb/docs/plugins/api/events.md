@@ -1870,3 +1870,22 @@ En mobb berørte en blokk som kan påvirke den. Avbryt for å hoppe over virknin
 | `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
 | `pos` | `block_pos` | nei | Blokken som mobben berørte. |
 | `state` | `u32` | nei | Blokktilstandens ID under kjøring da mobben berørte blokken. |
+
+## portal_exit
+
+Utløses én gang for entiteten som går gjennom portalen når landingsstedet og hastigheten er kjent, etter `portal_use` og eventuelle endringer i `player_teleport`. Filteret velger denne entiteten. Reisen kan fortsatt mislykkes. Du trenger `world_write` for å angi eller fjerne `velocity`, avbryte hendelsen eller oppheve avbrytelsen. Ved avbrudd forkastes endringene i hastigheten og reisen fortsetter.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 117 | 1.141 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten som reiser, i verdenen den drar fra. |
+| `from` | [`handle:world`](README.md#handles) | nei | Verdenen den forlater. |
+| `to` | [`handle:world`](README.md#handles) | nei | Målverdenen etter eventuelle endringer. |
+| `portal` | `str` | nei | Den opprinnelige ruten, `nether`, `end` eller `gateway`. |
+| `destination` | `vec3` | nei | De endelige koordinatene for landingen i `to`. |
+| `before` | `vec3` | nei | Bevegelsen som brukes i beregningen. For en spiller er det den siste bevegelsen serveren kjenner til. Et kjøretøy kan bruke førerens bevegelse. Den kan avvike fra den lagrede hastigheten. |
+| `proposed` | `vec3` | nei | Den vanlige absolutte hastigheten etter en eventuell dreining eller nullstilling, i blokker per tick. |
+| `velocity` | `vec3` | ja | Absolutt hastighet for denne reisen. Feltet mangler i utgangspunktet. Hver komponent må være endelig og ligge mellom -10 og 10 blokker per tick, med begge grensene inkludert. Selv verdien i `proposed` gir absolutt hastighet når du angir den. Fjern feltet for å beholde de vanlige relative flaggene. Valgfritt. |

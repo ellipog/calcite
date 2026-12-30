@@ -1870,3 +1870,22 @@ Un mob ha tocado un bloque que puede afectarle. Cancela para omitir el efecto de
 | `world` | [`handle:world`](README.md#handles) | no | El mundo. |
 | `pos` | `block_pos` | no | El bloque que ha tocado el mob. |
 | `state` | `u32` | no | El identificador de ejecución del estado del bloque en el momento del contacto. |
+
+## portal_exit
+
+Se dispara una vez para la entidad que atraviesa el portal cuando ya se conocen el destino y la velocidad, tras `portal_use` y los cambios de `player_teleport`. El filtro selecciona esa entidad. El viaje aún puede fallar. Para fijar o borrar `velocity`, cancelar el evento o deshacer la cancelación hace falta `world_write`. La cancelación descarta los cambios de velocidad y deja que el viaje continúe.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 117 | 1.141 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La entidad que viaja, en el mundo de origen. |
+| `from` | [`handle:world`](README.md#handles) | no | El mundo del que sale. |
+| `to` | [`handle:world`](README.md#handles) | no | El mundo de destino tras los cambios. |
+| `portal` | `str` | no | La ruta original, `nether`, `end` o `gateway`. |
+| `destination` | `vec3` | no | Las coordenadas finales de llegada en `to`. |
+| `before` | `vec3` | no | El movimiento que se usa en el cálculo. Para un jugador es el último que conoce el servidor. Un vehículo puede usar el de quien lo conduce. Puede diferir de la velocidad guardada. |
+| `proposed` | `vec3` | no | La velocidad absoluta predeterminada tras el giro o el reinicio de la velocidad, en bloques por tick. |
+| `velocity` | `vec3` | sí | Velocidad absoluta para este viaje. Al principio se omite. Cada componente debe ser finito y estar entre -10 y 10 bloques por tick, ambos incluidos. Incluso si se fija el valor de `proposed`, la velocidad pasa a ser absoluta. Borra el campo para conservar los indicadores relativos habituales. Opcional. |

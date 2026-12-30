@@ -1870,3 +1870,22 @@ A mob touched a block that can affect it. Cancel to skip this block's effect on 
 | `world` | [`handle:world`](README.md#handles) | no | The world. |
 | `pos` | `block_pos` | no | The block the mob touched. |
 | `state` | `u32` | no | The runtime ID of the block state at contact. |
+
+## portal_exit
+
+Fires once for the root traveler after `portal_use` and any `player_teleport` edits. The landing and motion are known, but the trip can still fail. A filter selects the traveler. You need `world_write` to set or clear `velocity` and to cancel or uncancel the event. Cancellation discards the motion edits and lets the trip proceed.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 117 | 1.141 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The traveler in the source world. |
+| `from` | [`handle:world`](README.md#handles) | no | The world the traveler leaves. |
+| `to` | [`handle:world`](README.md#handles) | no | The destination world after any edits. |
+| `portal` | `str` | no | The original route, `nether`, `end` or `gateway`. |
+| `destination` | `vec3` | no | The final landing coordinates in `to`. |
+| `before` | `vec3` | no | The movement used to calculate the exit. For a player this is the last movement known to the server. A vehicle can use its driver's movement. It can differ from the stored velocity. |
+| `proposed` | `vec3` | no | The default absolute velocity after the portal turns or resets the movement, in blocks per tick. |
+| `velocity` | `vec3` | yes | An absolute velocity for this trip, initially absent. Each component must be finite and between -10 and 10 blocks per tick, inclusive. Even a value equal to `proposed` makes the motion absolute. Clear it to keep the usual relative flags. Optional. |

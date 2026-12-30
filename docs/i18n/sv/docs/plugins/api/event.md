@@ -152,7 +152,7 @@ Resultat: [`enum:EventFlag`](types.md#eventflag). Bitarna i `EventFlag`.
 
 ## event_subscribe_filtered
 
-Prenumererar på en händelse för de entiteter som ett filter släpper igenom, så att hanteraren inte anropas för de andra. Det fungerar för `entity_death`, `entity_land`, `mob_block_contact`, `player_attack_entity`, `player_spin_contact`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `sulfur_launch`, `projectile_hit`, `projectile_enter_liquid` och `portal_use`, och ger `bad_argument` för andra händelser. För båda projektilhändelserna gäller filtret själva projektilen. En plugin kan prenumerera på en händelse en gång per prioritet, med eller utan filter. En andra gång returneras `conflict`.
+Prenumererar på en händelse för de entiteter som ett filter släpper igenom, så att hanteraren inte anropas för de andra. Det fungerar för `entity_death`, `entity_land`, `mob_block_contact`, `player_attack_entity`, `player_spin_contact`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `sulfur_launch`, `projectile_hit`, `projectile_enter_liquid`, `portal_use` och `portal_exit`, och ger `bad_argument` för andra händelser. För båda projektilhändelserna gäller filtret själva projektilen. En plugin kan prenumerera på en händelse en gång per prioritet, med eller utan filter. En andra gång returneras `conflict`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

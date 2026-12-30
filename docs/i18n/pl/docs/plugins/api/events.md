@@ -1870,3 +1870,22 @@ Mob dotknął bloku, który może na niego zadziałać. Anuluj zdarzenie, aby ty
 | `world` | [`handle:world`](README.md#handles) | nie | Świat. |
 | `pos` | `block_pos` | nie | Blok, którego dotknął mob. |
 | `state` | `u32` | nie | Identyfikator stanu bloku odczytany w chwili kontaktu. |
+
+## portal_exit
+
+Zdarzenie występuje raz dla bytu przechodzącego przez portal, gdy znane są już miejsce lądowania i prędkość, po `portal_use` i zmianach w `player_teleport`. Filtr wybiera ten byt. Podróż może się jeszcze nie udać. Ustawienie lub usunięcie `velocity`, anulowanie zdarzenia oraz cofnięcie anulowania wymagają `world_write`. Anulowanie odrzuca zmiany prędkości i pozwala na dalszą podróż.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 117 | 1.141 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Podróżujący byt w świecie początkowym. |
+| `from` | [`handle:world`](README.md#handles) | nie | Świat, który byt opuszcza. |
+| `to` | [`handle:world`](README.md#handles) | nie | Świat docelowy po uwzględnieniu zmian. |
+| `portal` | `str` | nie | Pierwotna droga przez portal, `nether`, `end` lub `gateway`. |
+| `destination` | `vec3` | nie | Ostateczne współrzędne lądowania w `to`. |
+| `before` | `vec3` | nie | Ruch użyty do obliczeń. Dla gracza jest to ostatni ruch znany serwerowi. W przypadku pojazdu może to być ruch kierującego. Może się różnić od zapisanej prędkości. |
+| `proposed` | `vec3` | nie | Domyślna prędkość bezwzględna po ewentualnym obrocie lub wyzerowaniu, w blokach na tick. |
+| `velocity` | `vec3` | tak | Prędkość bezwzględna na tę podróż. Początkowo pole jest nieobecne. Każda składowa musi być liczbą skończoną od -10 do 10 bloków na tick włącznie. Nawet wpisanie wartości z `proposed` ustawia prędkość bezwzględną. Usuń pole, aby zachować zwykłe flagi względne. Opcjonalne. |

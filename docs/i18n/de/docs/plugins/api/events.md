@@ -1870,3 +1870,22 @@ Ein Mob hat einen Block berührt, der ihn beeinflussen kann. Brich das Ereignis 
 | `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
 | `pos` | `block_pos` | nein | Der Block, den der Mob berührt hat. |
 | `state` | `u32` | nein | Die Laufzeit-ID des Blockzustands bei der Berührung. |
+
+## portal_exit
+
+Wird einmal für die Entität ausgelöst, die das Portal durchquert. Nach `portal_use` und etwaigen Änderungen in `player_teleport` stehen Landepunkt und Geschwindigkeit fest. Ein Filter wählt diese Entität aus. Die Reise kann noch scheitern. Für das Setzen und Löschen von `velocity` sowie das Abbrechen und Aufheben des Abbruchs ist `world_write` nötig. Ein Abbruch verwirft die Geschwindigkeitsänderungen und lässt die Reise weiterlaufen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 117 | 1.141 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die reisende Entität in der Ausgangswelt. |
+| `from` | [`handle:world`](README.md#handles) | nein | Die Welt, die sie verlässt. |
+| `to` | [`handle:world`](README.md#handles) | nein | Die Zielwelt nach etwaigen Änderungen. |
+| `portal` | `str` | nein | Der ursprüngliche Weg, `nether`, `end` oder `gateway`. |
+| `destination` | `vec3` | nein | Die endgültigen Landekoordinaten in `to`. |
+| `before` | `vec3` | nein | Die Bewegung, die in die Berechnung eingeht. Bei Spielern ist das die letzte dem Server bekannte Bewegung. Bei einem Fahrzeug kann es die des Fahrers sein. Sie kann von der gespeicherten Geschwindigkeit abweichen. |
+| `proposed` | `vec3` | nein | Die übliche absolute Geschwindigkeit nach einer Drehung oder einem Zurücksetzen, in Blöcken pro Tick. |
+| `velocity` | `vec3` | ja | Absolute Geschwindigkeit für diese Reise. Das Feld fehlt anfangs. Jede Komponente muss endlich sein und zwischen -10 und 10 Blöcken pro Tick liegen, beide Grenzen eingeschlossen. Auch beim Wert von `proposed` gilt die Geschwindigkeit als absolut. Entferne das Feld, um die üblichen relativen Flags beizubehalten. Optional. |

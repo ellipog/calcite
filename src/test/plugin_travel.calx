@@ -6,7 +6,7 @@ import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
-import protocol.play.{ClientboundBlockEvent, ClientboundContainerClose, ClientboundPlayerPosition, ClientboundSetExperience, ClientboundSystemChat, PERFORM_RESPAWN, ServerboundAcceptTeleportation, ServerboundClientCommand}
+import protocol.play.{ClientboundBlockEvent, ClientboundContainerClose, ClientboundPlayerPosition, ClientboundSetExperience, ClientboundSystemChat, PERFORM_RESPAWN, ServerboundAcceptTeleportation, ServerboundClientCommand, ServerboundMovePlayerPos}
 import protocol.state.{State}
 import protocol.wire.{Reader}
 import server.i18n.{Locale}
@@ -22,18 +22,40 @@ import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes
 import world.pos.{BlockPos}
 
 const TRAVEL: str = #"
-import calcite.{AbiError, LOG_LEVEL_INFO, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_PLUGIN, TELEPORT_RELATIVE_X, TELEPORT_RELATIVE_Y, TELEPORT_RELATIVE_Z, TELEPORT_RELATIVE_YAW, TELEPORT_RELATIVE_PITCH, TELEPORT_RELATIVE_VELOCITY_X, TELEPORT_RELATIVE_VELOCITY_Y, TELEPORT_RELATIVE_VELOCITY_Z, TELEPORT_RELATIVE_ROTATE_VELOCITY, Vec3}
-import calcite.attrs.{Priority, command, on, plugin}
+import calcite.{AbiError, EVENT_FLAG_CANCELLABLE, EVENT_FLAG_WRITABLE, LOG_LEVEL_INFO, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_PLUGIN, TELEPORT_RELATIVE_X, TELEPORT_RELATIVE_Y, TELEPORT_RELATIVE_Z, TELEPORT_RELATIVE_YAW, TELEPORT_RELATIVE_PITCH, TELEPORT_RELATIVE_VELOCITY_X, TELEPORT_RELATIVE_VELOCITY_Y, TELEPORT_RELATIVE_VELOCITY_Z, TELEPORT_RELATIVE_ROTATE_VELOCITY, Vec3}
+import calcite.attrs.{Priority, command, entity_filter, on, plugin}
 import calcite.kit.{Event, Source, Text, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "travel", api: "1.96")
+@plugin(id: "travel", api: "1.141")
 pub struct Travel {
     journey: Journey
     reroute: Reroute
     observed: Observed
     on_death: OnDeath
     previous: Previous
+    riders: Riders
+    launch: Launch
+}
+
+@entity_filter(types: "player")
+pub struct Riders {}
+
+@on("portal_exit", filter: "Riders")
+pub fn launch(ctx: RegionCtx, e: Event) ! AbiError {
+    let dest = e.get<Vec3>("destination")!
+    let want = EVENT_FLAG_CANCELLABLE | EVENT_FLAG_WRITABLE
+    assert((try ctx.event_flags()) == want)
+    assert(dest.y == -60.0 and dest.z == 0.5)
+    assert(e.get<u64>("from") == e.get<u64>("to"))
+    var edit = e.copy()
+    let proposed = e.get<Vec3>("proposed")!
+    assert(e.get<Vec3>("before") == some(proposed))
+    let choice = if dest.x == 47.5 { proposed } else { Vec3 { x: 0.25, y: 0.5, z: -0.125 } }
+    try edit.set(ctx, "velocity", choice)
+    if dest.x == 45.5 { try Event.cancel(ctx, true) }
+    if dest.x == 46.5 { try edit.unset(ctx, "velocity") }
+    try ctx.log(LOG_LEVEL_INFO, "launch")
 }
 
 @command("journey")
@@ -207,13 +229,29 @@ pub fn previous(ctx: RegionCtx, src: Source, value: String) -> Text {
 "#
 
 const INSPECTOR: str = #"
-import calcite.{RegionCtx, STATUS_MISSING_CAPABILITY}
-import calcite.attrs.{command, plugin}
-import calcite.kit.{Source, Text}
+import calcite.{AbiError, EVENT_FLAG_CANCELLED, LOG_LEVEL_INFO, RegionCtx, STATUS_MISSING_CAPABILITY, Vec3}
+import calcite.attrs.{Priority, command, on, plugin}
+import calcite.kit.{Event, Source, Text}
 
-@plugin(id: "reader", api: "1.6")
+@plugin(id: "reader", api: "1.141")
 pub struct Reader {
     inspect: Inspect
+    watch: Watch
+}
+
+// Has events and commands but no world_write. Neither setting the choice
+// nor taking another plugin's choice away is allowed.
+@on("portal_exit", priority: Priority.Late)
+pub fn watch(ctx: RegionCtx, e: Event) ! AbiError {
+    let x = e.get<Vec3>("destination")!.x
+    assert((try ctx.event_flags()) == (if x == 45.5 { EVENT_FLAG_CANCELLED } else { 0u32 }))
+    assert(e.fields.contains("velocity") == (x != 46.5))
+    var edit = e.copy()
+    let err(set) = edit.set(ctx, "velocity", Vec3 {}) else fail AbiError { code: -1 }
+    let err(clear) = edit.unset(ctx, "velocity") else fail AbiError { code: -1 }
+    let err(cancel) = Event.cancel(ctx, x != 45.5) else fail AbiError { code: -1 }
+    assert(set.code == STATUS_MISSING_CAPABILITY and clear.code == set.code and cancel.code == set.code)
+    try ctx.log(LOG_LEVEL_INFO, "read exit")
 }
 
 @command("inspect")
@@ -537,6 +575,84 @@ fn relative_moves(rig: mut Rig, steve: usize) {
     }
 }
 
+// A gateway preserves rotation and rotates the movement by zero. An
+// explicit choice wins even if the server would have computed that value.
+fn gateway_motion(rig: mut Rig, steve: usize) {
+    for (x, flags, delta) in [
+        (44, 24, (0.25, 0.5, -0.125)),
+        (45, 504, (0.0, 0.0, 0.0)),
+        (46, 504, (0.0, 0.0, 0.0)),
+        (47, 24, (0.0, 0.0, 0.0)),
+    ] {
+        let at = x - 10
+        rig.console("setblock {at} -60 0 minecraft:end_gateway\{exit_portal:[I;{x},-60,0],ExactTeleport:1b,Age:1000L\}")
+        rig.tick_n(12)
+        rig.console("tp Steve {at}.5 -60 0.5")
+        rig.accept_pending(steve)
+        rig.clients[steve].play_bytes = some([])
+        rig.tick_n(3)
+        for _ in 0..400 {
+            if rig.clients[steve].pending { break }
+            rig.wait_step()
+        }
+        var moves = List<ClientboundPlayerPosition>()
+        for (id, body) in rig.clients[steve].play_bytes.take()! {
+            if id != ClientboundPlayerPosition.id(State.Play) { continue }
+            var r = Reader.new(body.copy())
+            moves.push(ClientboundPlayerPosition.read(mut r)!)
+        }
+        var seen = List<String>()
+        if let d = mut rig.server.driver.value {
+            for n in d.host.take_notices() {
+                match n {
+                    Notice.Log(_, _, text) => seen.push(text.copy()),
+                    Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+                    _ => {},
+                }
+            }
+        }
+        assert(seen == ["launch", "read exit"], "gateway {x}: {seen}")
+        assert(moves.len() == 1, "gateway {x}: {moves}")
+        let p = moves[0]
+        assert(p.x == f64(x) + 0.5 and p.y == -60.0 and p.z == 0.5 and p.relatives == flags, "{p}")
+        assert((p.delta_x, p.delta_y, p.delta_z) == delta, "{p}")
+        assert(rig.server.player_x("Steve") == some(p.x))
+        assert(rig.server.player_awaiting_teleport("Steve") == some(p.teleport_id))
+        if x == 44 {
+            // Miss the first acknowledgement. The correction must not
+            // launch the player or call the exit handlers a second time.
+            rig.clients[steve].play_bytes = some([])
+            rig.tick_n(22)
+            rig.send(steve, packet(ServerboundMovePlayerPos { x: p.x, y: p.y, z: p.z, flags: 0u8 }, State.Play))
+            rig.tick_n(2)
+            rig.accept_pending(steve)
+            var corrections = 0
+            for (id, body) in rig.clients[steve].play_bytes.take()! {
+                if id != ClientboundPlayerPosition.id(State.Play) { continue }
+                var r = Reader.new(body.copy())
+                let q = ClientboundPlayerPosition.read(mut r)!
+                assert(q.teleport_id != p.teleport_id and (q.x, q.y, q.z) == (p.x, p.y, p.z), "{q}")
+                assert(q.relatives == 0 and (q.delta_x, q.delta_y, q.delta_z) == (0.0, 0.0, 0.0), "{q}")
+                corrections += 1
+            }
+            assert(corrections == 1)
+            if let d = mut rig.server.driver.value {
+                for n in d.host.take_notices() {
+                    match n {
+                        Notice.Log(_, _, text) => panic("unexpected second event: {text}"),
+                        Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+                        _ => {},
+                    }
+                }
+            }
+        } else {
+            rig.accept_pending(steve)
+        }
+        rig.tick()
+        assert(rig.server.player_awaiting_teleport("Steve") == none)
+    }
+}
+
 fn exercise(dir: String, runtime: String) {
     var rig = started(dir, runtime)
     let steve = rig.join("Steve")
@@ -556,6 +672,7 @@ fn exercise(dir: String, runtime: String) {
     journeys(mut rig, back, alex)
     lids(mut rig, back, alex)
     relative_moves(mut rig, back)
+    gateway_motion(mut rig, back)
     stopped(mut rig)
     if let d = mut rig.server.driver.value { d.host.shutdown() }
 }
@@ -577,8 +694,8 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), plugins.copy())!
         } else {
-            assert(build_plugin(dir.copy(), "travel", String(TRAVEL), "\"commands\", \"events\", \"world_write\"", runtime == "wasm", "1.96"), "building travel needs calx")
-            assert(build_plugin(dir.copy(), "reader", String(INSPECTOR), "\"commands\"", runtime == "wasm", "1.6"), "building reader needs calx")
+            assert(build_plugin(dir.copy(), "travel", String(TRAVEL), "\"commands\", \"events\", \"world_write\"", runtime == "wasm", "1.141"), "building travel needs calx")
+            assert(build_plugin(dir.copy(), "reader", String(INSPECTOR), "\"commands\", \"events\"", runtime == "wasm", "1.141"), "building reader needs calx")
         }
         if let root = variable(publish) {
             make_dir_all(root.copy())!
