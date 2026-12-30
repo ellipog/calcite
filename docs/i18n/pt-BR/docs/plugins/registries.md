@@ -102,6 +102,24 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
+Em uma instância live de um plugin nativo, `set.snapshot(ctx)` expande uma tag na ordem dos pacotes ou verifica uma lista explícita na ordem de inserção. O `RegistrySnapshot` resultante guarda cada nome uma única vez. Uma tag vazia é válida. Se a tag não existir, o resultado é `not_found`. Tabelas de saque e dimensões retornam `unsupported`. O instantâneo de uma tag ignora os itens desativados e mantém a ordem das outras entradas. Para listas explícitas, `set.explicit_snapshot(ctx)` funciona em qualquer escopo, inclusive no WebAssembly.
+
+Consulte o tamanho com `len()`, percorra `names()` ou procure um nome salvo com `contains_name`. Use `contains(ctx, entry)` para verificar um identificador da chamada atual e `entries(ctx)` para resolver todos os nomes novamente. Se algum falhar, você não recebe uma lista parcial. Um instantâneo salvo na instância live mantém os nomes após `/reload`. Tire outro instantâneo do conjunto original para ver as mudanças. O comando `/plugin reload` substitui a instância live e descarta os instantâneos dela.
+
+`intersection` e `difference` preservam a ordem do conjunto à esquerda. `union` acrescenta os nomes novos na ordem em que aparecem à direita. Misturar registros retorna `bad_argument`, mesmo com instantâneos vazios.
+
+```calx
+import calcite.{AbiError, LiveCtx, REGISTRY_BLOCK}
+import calcite.registry_sets.{RegistrySet}
+
+fn available_logs(ctx: LiveCtx, excluded: RegistrySet) -> List<String> ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "logs")
+    let all = try logs.snapshot(ctx)
+    let skip = try excluded.snapshot(ctx)
+    return (try all.difference(skip)).names()
+}
+```
+
 ## Escolha de variantes de animais {#choosing-animal-variants}
 
 Após o carregamento do plugin, `ctx.synced_entry_name("cat_variant", "black")` retorna `minecraft:black` se a entrada estiver ativa. A busca usa o registro sincronizado vinculado à chamada. A presença de um arquivo no disco não basta para ativar a entrada. Um nome ausente ou um registro fora desse conjunto resulta em `not_found`.
@@ -162,6 +180,38 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 ```
 
 `TagFile.read` e `TagFile.json` preservam a ordem e as referências repetidas em um arquivo. Se você omitir o namespace, o padrão será `minecraft`. O servidor combina os pacotes em ordem, expande as tags aninhadas e mantém a primeira ocorrência de cada entrada. Use `replace: true` para descartar as entradas dos pacotes anteriores e `live_tag` para consultar os membros atuais.
+
+## Listas de diálogos {#dialog-lists}
+
+Use `calcite.dialog_lists` para criar um menu de um pacote de dados. Salve o JSON retornado em `data/garden/dialog/guide.json` e defina a tag em `data/garden/tags/dialog/trails.json`. Para receber a resposta no seu plugin, consulte [diálogos virtuais](virtual-objects.md#dialogs).
+
+```calx
+import calcite.{AbiError}
+import calcite.dialog_lists.{DialogList, DialogRef, Dialogs}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn guide_file() -> (String, Json) ! AbiError {
+    let trails = DialogList { title: Json.Str("Trails"), dialogs: Dialogs.Tag("garden:trails") }
+    let guide = DialogList {
+        title: Json.Str("Guide"),
+        dialogs: Dialogs.Entries([
+            DialogRef.Named("minecraft:server_links"),
+            DialogRef.Inline(try trails.json()),
+        ]),
+        columns: 1,
+    }
+    return (try pack_path("dialog", "garden:guide"), try guide.json())
+}
+```
+
+`Dialogs.Tag` recebe o ID da tag que representa a lista inteira, sem `#`. `Dialogs.Entries` preserva a ordem e as repetições dos diálogos referenciados por nome e dos definidos diretamente. `DialogList.read` também aceita uma lista vazia ou um único destino. `json` grava um destino único fora da lista. Nomes e tags sem namespace usam `minecraft`.
+
+`columns` tem valor padrão 2 e deve ser positivo. `button_width` tem valor padrão 150 e aceita valores de 1 a 1024. Para usar `after_action` com o valor `none`, defina `pause` como false. `DialogList.live` lê pelo ID o arquivo selecionado do pacote. Ao carregar os pacotes, o servidor resolve IDs e tags e valida o texto formatado, as ações, os elementos do corpo e as entradas.
+
+O comando `/reload` lê as tags novamente e mantém as definições de diálogo carregadas na inicialização. Quando você edita um arquivo de diálogo, `DialogList.live` pode ler a nova versão. Os jogadores continuam recebendo a versão anterior até que o servidor seja reiniciado.
+
+Para mostrar uma lista com [`dialog_show`](virtual-objects.md#pause-screen-dialogs) ou abri-la pela tela do Esc, converta o JSON em NBT com `to_bytes(parse_snbt("{json}")!)`. `to_bytes` está em `calcite.kit` e `parse_snbt` em `std.nbt`. As duas chamadas aceitam até 64 níveis de aninhamento. Um arquivo de pacote de dados pode ter mais.
 
 ## O que pode ser registrado {#what-can-be-registered}
 
