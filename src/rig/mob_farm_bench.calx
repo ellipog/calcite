@@ -1,0 +1,109 @@
+module rig.mob_farm_bench
+
+// Time live ticks in a walled pen with a player on the wall. Compare the player's
+// packets and the mobs' next twenty ticks across builds and worker counts.
+//
+//     calx run --release src/rig/mob_farm_bench.calx -- --mob cow --count 192 --width 8 --workers 4
+//     calx run --release src/rig/mob_farm_bench.calx -- --mob zombie --count 96 --width 2 --workers 4
+
+import nbt.tag.{Tag}
+import std.bytes.{hex}
+import std.cli.{cli}
+import std.crypto.{RsaKey}
+import std.hash.{sha256}
+import std.pool.{set_workers}
+import std.time.{Instant, Timestamp}
+import test.support.hostile.{Rig, load_vanilla_data, one_player, stopped}
+
+@cli(name: "mob-farm")
+struct Args {
+    /// Mob to summon, with its usual AI.
+    mob: String = "cow"
+    /// Mobs to put in the pen.
+    count: i32 = 192
+    /// Inside width of the square pen in blocks.
+    width: i32 = 8
+    /// Maximum entity cramming, zero to turn off damage.
+    cramming: i32 = 24
+    /// Worker threads in the pool.
+    workers: i32 = 4
+    /// Ticks to let the mobs settle.
+    warmup: i32 = 20
+    /// Full server ticks to time.
+    ticks: i32 = 120
+}
+
+fn stock(rig: mut Rig, client: usize, args: Args) {
+    let first = 8 - args.width / 2
+    let lo = first - 1
+    let hi = first + args.width
+    for side in [lo, hi] {
+        rig.console("fill {lo} -60 {side} {hi} -58 {side} glass")
+        rig.console("fill {side} -60 {lo} {side} -58 {hi} glass")
+    }
+    rig.console("effect give farmer resistance infinite 255 true")
+    rig.console("tp farmer 8.5 -57 {lo}.5")
+    rig.accept_pending(client)
+    rig.tick_n(40)
+    for i in 0..args.count {
+        let x = first + i % args.width
+        let z = first + i / args.width % args.width
+        rig.server.rcon("summon {args.mob} {x}.5 -60 {z}.5")
+        let reply = rig.server.rcon_reply()
+        assert(reply.contains("Summoned"), "summon failed: {reply}")
+        rig.drain()
+    }
+}
+
+pub fn main() {
+    let args = Args.parse()
+    assert(args.width >= 1 and args.width <= 14, "use a width from 1 to 14")
+    assert(args.count > 0 and args.ticks > 0 and args.workers > 0, "count, ticks and workers must be positive")
+    assert(args.cramming >= 0 and args.warmup >= 0, "cramming and warmup cannot be negative")
+    set_workers(usize.wrap(args.workers))
+    let (made, client) = one_player(load_vanilla_data(), RsaKey.generate(1024), String("mob_farm_bench"), String("farmer"), true)
+    var rig = made
+    rig.server.set_clock(Timestamp { unix_ms: 1700000000000 })
+    rig.server.seed_entities(84756)
+    rig.server.reseed_levels(0, 84756)
+    rig.console("gamerule advance_time false")
+    rig.console("time set 18000")
+    rig.console("gamerule max_entity_cramming {args.cramming}")
+    stock(mut rig, client, args)
+    rig.tick_n(args.warmup)
+    rig.clients[client].play_bytes = some([])
+    var times = List<f64>()
+    var sum = 0.0
+    var over = 0
+    for _ in 0..args.ticks {
+        rig.now += 50000000
+        let start = unsafe { Instant.now() }
+        rig.server.tick(rig.now)
+        let elapsed = f64.nearest(unsafe { Instant.now() }.nanos_since(start)) / 1000000.0
+        if elapsed > 50.0 {
+            over += 1
+        }
+        times.push(elapsed)
+        sum += elapsed
+        rig.drain()
+    }
+    rig.settle()
+    assert(not rig.clients[client].closed, "player disconnected")
+    var wire = List<u8>()
+    if let sent = rig.clients[client].play_bytes {
+        for (id, payload) in sent {
+            Tag.Int(id).write_unnamed(mut wire)
+            Tag.ByteArray(payload.map(|b| i8.wrap(b))).write_unnamed(mut wire)
+        }
+    }
+    let left = rig.server.mob_rows_for_test(0).len()
+    rig.server.trace_entities()
+    rig.server.trace_mob_controls()
+    for _ in 0..20 { rig.tick() }
+    let trace = rig.server.take_trace()
+    stopped(mut rig)
+    times.sort_by(|a, b| a.total_cmp(b))
+    let end = times.len() - 1
+    let p95 = (times.len() * 95 - 1) / 100
+    println("{args.mob} {args.count} width={args.width} cramming={args.cramming} workers={args.workers} mean={sum / f64(args.ticks):.5} p95={times[p95]:.5} worst={times[end]:.5} over={over} left={left} packets={hex(sha256(wire))[0..16]} trace={hex(sha256(trace.to_bytes()))[0..16]}")
+}

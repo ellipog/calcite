@@ -2437,6 +2437,150 @@ impl PushBlocks {
     }
 }
 
+// With fewer neighbors a linear scan is cheaper. Each group of 64 slots has
+// 16 X masks, 16 Z masks and one for entries we cannot rule out.
+const PUSH_GRID_MIN: usize = 256
+const PUSH_MASKS: usize = 33
+
+// For a crowded section, one bit per slot in section order. A box sets a bit
+// for each block it spans in X and in Z. The intersection can only rule rows
+// out. The remaining rows still go through the exact box and player checks.
+struct PushGrid {
+    stack: PushStack = PushStack()
+    key: i64? = none
+    count: usize = 0
+    words: List<u64> = List<u64>()
+    changed: List<usize> = List<usize>()
+}
+
+fn push_bin(x: f64, start: i32) -> usize {
+    return usize.wrap(i32.saturate(x.floor() - f64(start)).max(0).min(15))
+}
+
+impl PushGrid {
+    fn reset(mut self) {
+        self.key = none
+        self.changed.clear()
+    }
+
+    fn mark(mut self, pos: usize, sec: List<(i32, u32)>, hot: List<EntityHot>, stores: List<EntityStore>, home: List<usize>, offset: List<usize>, players: OpenHashSet<i32>, x: i32, z: i32) {
+        let (id, cached) = sec[pos]
+        if id == i32.MIN { return }
+        let i = usize(cached)
+        let word = (pos >> 6) * PUSH_MASKS
+        let bit = 1u64 << (pos & 63)
+        if i < hot.len() and hot[i].valid and hot[i].entity_id == id and hot[i].kind_bit == 8 and hot[i].has_sec and self.key == some(hot[i].sec_key) {
+            let h = hot[i]
+            if self.stack.possible { self.stack.change(pos, h, stores[home[i]], offset[i]) }
+            if h.min_x <= h.max_x and h.min_z <= h.max_z {
+                for cell in push_bin(h.min_x, x)..=push_bin(h.max_x, x) {
+                    self.words[word + cell] |= bit
+                }
+                for cell in push_bin(h.min_z, z)..=push_bin(h.max_z, z) {
+                    self.words[word + 16 + cell] |= bit
+                }
+                return
+            }
+        }
+        // Players, vehicles and any unknown slot are always candidates.
+        self.words[word + 32] |= bit
+        if not players.contains(id) and not (i < hot.len() and hot[i].valid and hot[i].entity_id == id and (hot[i].kind_bit == 1 or hot[i].kind_bit == 2)) {
+            self.stack.possible = false
+        }
+    }
+
+    fn prepare(mut self, key: i64, count_stack: bool, sections: OpenHashMap<i64, List<(i32, u32)>>, hot: List<EntityHot>, stores: List<EntityStore>, home: List<usize>, offset: List<usize>, players: OpenHashSet<i32>, x: i32, z: i32) {
+        let sec = sections.find(key) else return
+        if sec.len() < PUSH_GRID_MIN { return }
+        if self.key != some(key) or self.count > sec.len() {
+            self.key = some(key)
+            self.count = 0
+            self.changed.clear()
+            self.words.clear()
+            self.stack.begin(count_stack)
+        }
+        // Each drop or new arrival appends one slot. A section compaction
+        // resets the grid instead, because it renumbers the remaining slots.
+        if self.count < sec.len() {
+            let groups = (sec.len() + 63) >> 6
+            while self.stack.bits.len() < groups { self.stack.bits.push(0u64) }
+            while self.words.len() < groups * PUSH_MASKS { self.words.push(0u64) }
+            for pos in self.count..sec.len() { self.mark(pos, sec, hot, stores, home, offset, players, x, z) }
+            self.count = sec.len()
+        }
+        // Old bits can only give extra candidates. Rebuild at the next tick.
+        while let pos = self.changed.pop() { self.mark(pos, sec, hot, stores, home, offset, players, x, z) }
+    }
+}
+
+// Avoid repeating the same no-op pushes in a stack. Keep the live slots too:
+// they still count for cramming, and a hit can move the mob before it pushes.
+struct PushStack {
+    possible: bool = true
+    center: (f64, f64, f64)? = none
+    live: usize = 0
+    bits: List<u64> = List<u64>()
+}
+
+impl PushStack {
+    fn begin(mut self, count_stack: bool) {
+        self.possible = count_stack
+        self.center = none
+        self.live = 0
+        self.bits.clear()
+    }
+
+    fn forget(mut self, pos: usize) {
+        let word = pos >> 6
+        let bit = 1u64 << (pos & 63)
+        if word < self.bits.len() and (self.bits[word] & bit) != 0 {
+            self.bits[word] ^= bit
+            self.live -= 1
+        }
+    }
+
+    fn change(mut self, pos: usize, h: EntityHot, store: EntityStore, offset: usize) {
+        self.forget(pos)
+        let p = (h.x, h.y, h.z)
+        if self.center != none and self.center != some(p) {
+            self.possible = false
+            return
+        }
+        if h.has_vehicle or not (h.min_x < h.x and h.max_x > h.x and h.min_z < h.z and h.max_z > h.z and h.min_y <= h.y and h.max_y > h.y) {
+            self.possible = false
+            return
+        }
+        self.center = some(p)
+        if let slot = store.rows[offset] {
+            if let Entity.Mob(bx) = slot.value {
+                let m = bx.value else panic("empty mob")
+                if m.species != BAT and m.species != PARROT and not m.equine() and m.species != CREAKING and m.species != WARDEN {
+                    if not m.living.alive() { return }
+                    if not m.living.climber and not m.spider_kind() and not m.living.never_climbs and not m.living.flying {
+                        self.bits[pos >> 6] |= 1u64 << (pos & 63)
+                        self.live += 1
+                        return
+                    }
+                }
+            }
+        }
+        self.possible = false
+    }
+
+    fn targets(self, sec: List<(i32, u32)>, except: i32, out: mut List<(i32, PushTarget)>) {
+        out.reserve(self.live)
+        for group in 0..self.bits.len() {
+            var mask = self.bits[group]
+            while mask != 0 {
+                let pos = (group << 6) | usize.wrap(mask.trailing_zeros())
+                mask &= mask - 1
+                let (id, row) = sec[pos]
+                if id != except { out.push((id, PushTarget.Mob(usize(row)))) }
+            }
+        }
+    }
+}
+
 struct PushOrigin {
     id: i32
     row: usize
@@ -2555,6 +2699,8 @@ fn orb_worth(orb: ExperienceOrb) -> i64 {
 }
 
 pub struct Entities {
+    push_grids: List<PushGrid> = List<PushGrid>()
+    push_sections: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
     /// How far past its box an orb looks for others to merge with, in blocks, and whether those of
     /// any value merge into one worth the total. Vanilla's half a block, and no.
     pub orb_distance: f64 = 0.5
@@ -3568,6 +3714,18 @@ impl Entities {
     }
 
     fn invalidate_hot(mut self, i: usize) {
+        // A push reads the live rows, so remember each box that can
+        // change before the next search. Velocity alone does not move it.
+        if not self.push_sections.is_empty() and i < self.hot.len() {
+            let h = self.hot[i]
+            if h.valid and h.kind_bit == 8 and h.has_sec {
+                if let grid = self.push_sections.get(h.sec_key) {
+                    if let pos = self.section_pos.get(h.entity_id) {
+                        self.push_grids[grid].changed.push(pos)
+                    }
+                }
+            }
+        }
         if i < self.hot.len() {
             self.hot[i].valid = false
         }
@@ -3803,6 +3961,7 @@ impl Entities {
     /// Test-only: makes the hot row of each row that has none (`some(true)`) or takes every one away
     /// (`some(false)`), and gives how many rows have one then (CAL-2768).
     pub fn hot_rows(mut self, made: bool?) -> usize {
+        self.push_sections.clear()
         var known = 0usize
         for i in 0..self.hot.len() {
             if made == some(false) {
@@ -20048,7 +20207,7 @@ impl Entities {
                             }
                         } else if let sec = self.sections.find(key) {
                             if self.chunk_accessible(ck) {
-                                self.scan_found_section_cached(sec, b, except, kinds, false, has_thrown, has_players, plain_source, all_local, filter_player_push, mut out)
+                                self.scan_found_section_cached(sec, b, except, kinds, false, has_thrown, has_players, plain_source, all_local, filter_player_push, mut out, some(key))
                             }
                         }
                     } else if non_player_only and not merging {
@@ -20103,7 +20262,7 @@ impl Entities {
                                 }
                             }
                             let sec = self.sections.find(key) else continue
-                            self.scan_found_section_cached(sec, b, except, kinds, false, has_thrown, has_players, plain_source, all_local, filter_player_push, mut out)
+                            self.scan_found_section_cached(sec, b, except, kinds, false, has_thrown, has_players, plain_source, all_local, filter_player_push, mut out, some(key))
                         }
                     }
                 }
@@ -20217,7 +20376,100 @@ impl Entities {
         return self.at.get(id)
     }
 
-    fn scan_found_section_cached(self, sec: List<(i32, u32)>, b: Aabb, except: i32, kinds: i32, remote: bool, has_thrown: bool, has_players: bool, plain_source: bool, all_local: bool, filter_player_push: bool, out: mut List<i32>) {
+    fn prepare_push_grid(mut self, idx: usize) -> usize? {
+        if self.mob_ids.len() < PUSH_GRID_MIN or self.debug_no_hot_reads or self.shot_cause != none or not self.thrown_off.is_empty() or not self.reads_hot(idx) or not self.hot[idx].valid or not self.hot[idx].has_sec {
+            return none
+        }
+        let key = self.hot[idx].sec_key
+        if (self.section_live.get(key) ?? 0usize) < PUSH_GRID_MIN { return none }
+        let grid = if let have = self.push_sections.get(key) {
+            have
+        } else {
+            let i = self.push_sections.len()
+            if i == self.push_grids.len() { self.push_grids.push(PushGrid()) }
+            self.push_grids[i].reset()
+            self.push_sections.insert(key, i)
+            i
+        }
+        let ck = section_chunk(key)
+        let count_stack = not self.cut_active and self.area_players.is_empty() and self.running == none
+        self.push_grids[grid].prepare(key, count_stack, self.sections, self.hot, self.stores, self.home, self.offset, self.players_in, ck.x << 4, ck.z << 4)
+        return some(grid)
+    }
+
+    fn same_push_cell<B: CollisionBlocks + EntityTicking>(self, grid: usize, idx: usize, b: Aabb, blocks: B, players: List<Follower>, nearby: mut PushBlocks) -> bool {
+        if not self.push_grids[grid].stack.possible or self.push_grids[grid].stack.live < 2 or not self.team_rules.is_empty() { return false }
+        let (x, y, z) = self.push_grids[grid].stack.center else return false
+        let me = self.hot[idx]
+        if not self.section_pos.contains(me.entity_id) or me.x != x or me.y != y or me.z != z { return false }
+        if not (b.min_x < x and b.max_x > x and b.min_z < z and b.max_z > z and b.min_y <= y and b.max_y > y) { return false }
+        for p in players {
+            if let pb = p.pushable {
+                if pb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) { return false }
+            }
+        }
+        let here = (i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()))
+        return nearby.ticking(blocks, here.0, here.2) and nearby.state(blocks, here) == 0
+    }
+
+    fn stack_targets(self, grid: usize, id: i32, order: mut List<(i32, PushTarget)>) {
+        let sec = self.sections.find(self.push_grids[grid].key!) else panic("missing push section")
+        self.push_grids[grid].stack.targets(sec, id, mut order)
+    }
+
+    fn scan_push_grid(self, grid: usize, sec: List<(i32, u32)>, b: Aabb, except: i32, x: i32, z: i32, has_players: bool, plain_source: bool, all_local: bool, out: mut List<i32>) {
+        let x0 = push_bin(b.min_x, x)
+        let x1 = push_bin(b.max_x, x)
+        let z0 = push_bin(b.min_z, z)
+        let z1 = push_bin(b.max_z, z)
+        let local_players = has_players and self.area_players.is_empty() and self.places[0].player_idx_ready
+        let start = out.len()
+        let kinds = 8 | PLAYERS | BOATS | CARTS
+        for group in 0..((sec.len() + 63) >> 6) {
+            let word = group * PUSH_MASKS
+            var xs = self.push_grids[grid].words[word + x0]
+            for bin in (x0 + 1)..=x1 { xs |= self.push_grids[grid].words[word + bin] }
+            var zs = self.push_grids[grid].words[word + 16 + z0]
+            for bin in (z0 + 1)..=z1 { zs |= self.push_grids[grid].words[word + 16 + bin] }
+            var bits = (xs & zs) | self.push_grids[grid].words[word + 32]
+            while bits != 0 {
+                let pos = (group << 6) | usize.wrap(bits.trailing_zeros())
+                bits &= bits - 1
+                let (id, cached) = sec[pos]
+                if id == i32.MIN or id == except { continue }
+                let i = usize(cached)
+                if self.reads_hot(i) and self.hot[i].valid and self.hot[i].entity_id == id {
+                    let h = self.hot[i]
+                    if h.min_x < b.max_x and h.max_x > b.min_x and h.min_z < b.max_z and h.max_z > b.min_z and h.min_y < b.max_y and h.max_y > b.min_y and (kinds & h.kind_bit) != 0 and (all_local or not self.nonlocal(i)) {
+                        out.push(id)
+                    }
+                } else {
+                    self.scan_found_entry(id, cached, b, kinds, false, has_players, plain_source, all_local, true, local_players, true, mut out)
+                }
+            }
+        }
+        if self.check_entities {
+            var all = List<i32>()
+            self.scan_found_section_cached(sec, b, except, kinds, false, false, has_players, plain_source, all_local, true, mut all)
+            assert(all.len() + start == out.len(), "push grid changed the number of candidates for {except}")
+            for i in 0..all.len() {
+                assert(all[i] == out[start + i], "push grid changed candidate {i} for {except}")
+            }
+        }
+    }
+
+    fn scan_found_section_cached(self, sec: List<(i32, u32)>, b: Aabb, except: i32, kinds: i32, remote: bool, has_thrown: bool, has_players: bool, plain_source: bool, all_local: bool, filter_player_push: bool, out: mut List<i32>, push_grid_key: i64? = none) {
+        if filter_player_push and kinds == (8 | PLAYERS | BOATS | CARTS) and not remote and not has_thrown and not self.debug_no_hot_reads and self.shot_cause == none and (self.commanding or self.at.reader == self.running) {
+            if let key = push_grid_key {
+                if let grid = self.push_sections.get(key) {
+                    if self.push_grids[grid].key == some(key) and self.push_grids[grid].changed.is_empty() and self.push_grids[grid].count == sec.len() {
+                        let ck = section_chunk(key)
+                        self.scan_push_grid(grid, sec, b, except, ck.x << 4, ck.z << 4, has_players, plain_source, all_local, mut out)
+                        return
+                    }
+                }
+            }
+        }
         let want_players = (kinds & PLAYERS) != 0
         let fast_local_player_push = want_players and has_players and not remote and self.area_players.is_empty() and filter_player_push and self.places[0].player_idx_ready
         // Where every row is this thread's own and none is read from the cut, an entity's hot row
@@ -20768,6 +21020,7 @@ impl Entities {
 
     /// Starts a tick of the entities there are now.
     pub fn begin_tick(mut self) {
+        self.push_sections.clear()
         self.tnt_took = 0
         self.tnt_any = false
         self.tnt_over = false
@@ -33959,6 +34212,9 @@ impl Entities {
         }
         var candidates = List<i32>()
         var did_fast_scan = false
+        let prepared = self.prepare_push_grid(idx)
+        var stacked = 0usize
+        let simple = species != VEX and species != WARDEN and species != IRON_GOLEM and species != SULFUR_CUBE
         if not self.cut_active and self.area_players.is_empty() and self.running == none {
             let x0 = section(b.min_x - 2.0)
             let y0 = section(b.min_y - 4.0)
@@ -33981,7 +34237,23 @@ impl Entities {
                     let has_thrown = not self.thrown_off.is_empty()
                     let has_players = not self.players_in.is_empty()
                     let plain_source = self.commanding or (self.at.reader == none and self.shot_cause == none)
-                    if not self.non_thrown_slots.is_empty() and self.scan_non_thrown(sk, b, id, 8 | PLAYERS | BOATS | CARTS, has_thrown, has_players, plain_source, true, true, mut candidates) {
+                    if let grid = prepared {
+                        if self.push_grids[grid].key != some(sk) {
+                            self.scan_found_section_cached(sec, b, id, 8 | PLAYERS | BOATS | CARTS, false, has_thrown, has_players, plain_source, true, true, mut candidates)
+                        } else if simple and not has_push_box and not riding and self.same_push_cell(grid, idx, b, blocks, players, mut nearby) {
+                            stacked = self.push_grids[grid].stack.live
+                            let pos = self.section_pos[id]
+                            if (self.push_grids[grid].stack.bits[pos >> 6] & (1u64 << (pos & 63))) != 0 { stacked -= 1 }
+                            if self.check_entities {
+                                self.scan_found_section_cached(sec, b, id, 8 | PLAYERS | BOATS | CARTS, false, has_thrown, has_players, plain_source, true, true, mut candidates)
+                            } else if self.cramming <= 0 or stacked < usize.wrap(self.cramming) {
+                                return
+                            }
+                        } else {
+                            self.scan_push_grid(grid, sec, b, id, x0 << 4, z0 << 4, has_players, plain_source, true, mut candidates)
+                        }
+                        did_fast_scan = true
+                    } else if not self.non_thrown_slots.is_empty() and self.scan_non_thrown(sk, b, id, 8 | PLAYERS | BOATS | CARTS, has_thrown, has_players, plain_source, true, true, mut candidates) {
                         did_fast_scan = true
                     } else {
                         self.scan_found_section_cached(sec, b, id, 8 | PLAYERS | BOATS | CARTS, false, has_thrown, has_players, plain_source, true, true, mut candidates)
@@ -33996,7 +34268,7 @@ impl Entities {
             self.ensure_player_push_index(players)
             candidates = self.found(b, id, 8 | PLAYERS | BOATS | CARTS, false, true)
         }
-        if candidates.is_empty() {
+        if candidates.is_empty() and stacked == 0 {
             return
         }
         // Each found, in turn: a mob, or a player, where they are and whether they ride; and the
@@ -34043,7 +34315,13 @@ impl Entities {
                 }
             }
         }
-        let n = order.len()
+        if self.check_entities and stacked > 0 {
+            var expected = List<(i32, PushTarget)>()
+            self.stack_targets(prepared!, id, mut expected)
+            assert(order == expected and order.len() == stacked, "push stack changed targets for {id}")
+            order.clear()
+        }
+        let n = order.len() + stacked
         if n == 0 {
             return
         }
@@ -34070,7 +34348,9 @@ impl Entities {
             if not drew {
                 return
             }
-            if crams {
+            if crams and stacked > 0 {
+                free = stacked
+            } else if crams {
                 for (_, target) in order {
                     if let PushTarget.Mob(row) = target {
                         if self.mob_on_foot(row) {
@@ -34082,10 +34362,20 @@ impl Entities {
             if crams and free > usize.wrap(self.cramming - 1) {
                 hurt_by_cramming = true
                 var hurt = self.lend_mob(id) else return
+                // Only waking can change other rows during hurt_self. Keep their
+                // order before that happens. Otherwise we only need them if the
+                // hit moved the pusher, before giving it back changes its section.
+                let before = (hurt.living.body.x, hurt.living.body.z)
+                if stacked > 0 and hurt.living.sleeping != none {
+                    self.stack_targets(prepared!, id, mut order)
+                }
                 // Its ward and its `actuallyHurt` draw from the level's random, lent it (CAL-805).
                 hurt.level_random = self.level_random.take()
                 var wake_ctx = self.take_wake_ctx(leave_bed)
                 hurt.hurt_self(lf, f, m, mut blocks, items, "cramming", 6.0f32, mut sounds, mut self, mut wake_ctx)
+                if stacked > 0 and order.is_empty() and (hurt.living.body.x, hurt.living.body.z) != before {
+                    self.stack_targets(prepared!, id, mut order)
+                }
                 self.path_types = some(wake_ctx.cache)
                 self.level_random = hurt.level_random.take()
                 _ = self.keep_shown(id, mut hurt)
@@ -34099,8 +34389,8 @@ impl Entities {
         // Damage may wake a sleeper or change blocks. Special contacts have their own
         // side effects, so keep all their checks in order too.
         // mob_pushable treats air as empty. A pack can put air in #climbable.
-        let plain = species != VEX and species != WARDEN and species != IRON_GOLEM and species != SULFUR_CUBE
-        if plain and mobs_only and not hurt_by_cramming and not f.in_set(0, lf.climbable) {
+        if stacked > 0 and order.is_empty() { return }
+        if simple and mobs_only and not hurt_by_cramming and not f.in_set(0, lf.climbable) {
             var origin = self.push_origin(id) else return
             for (other, target) in order {
                 let PushTarget.Mob(row) = target else continue
@@ -37248,6 +37538,7 @@ impl Entities {
 
     /// Ends a tick: the empty places go once there are as many as entities.
     pub fn end_tick(mut self) {
+        self.push_sections.clear()
         if self.width > 1 {
             if self.oracle != none {
                 self.verify_oracle("end_tick")
@@ -37816,11 +38107,13 @@ impl Entities {
                 if hi < self.hot.len() and self.hot[hi].kind_bit == 32 {
                     leaving_thrown = true
                 }
+                if let grid = self.push_sections.get(key) { self.push_grids[grid].stack.forget(index) }
                 self.sections[key][index] = (i32.MIN, u32.MAX)
             }
             let live = (self.section_live.get(key) ?? 1usize) - 1usize
             if live == 0usize {
                 self.save_cut_section(key)
+                if let grid = self.push_sections.get(key) { self.push_grids[grid].reset() }
                 _ = self.sections.remove(key)
                 _ = self.non_thrown_slots.remove(key)
                 _ = self.thrown_in_section.remove(key)
@@ -37868,6 +38161,7 @@ impl Entities {
                             self.index_non_thrown(key, pos, usize(entry.1))
                         }
                     }
+                    if let grid = self.push_sections.get(key) { self.push_grids[grid].reset() }
                     self.sections.insert(key, compacted)
                 }
             }
@@ -37987,6 +38281,7 @@ impl Entities {
 
     // Drops the empty places in place, keeping insertion order and allocated capacity.
     fn compact(mut self) {
+        self.push_sections.clear()
         self.unsee_all()
         var w: usize = 0
         self.at.clear_live()
@@ -38018,6 +38313,7 @@ impl Entities {
     }
 
     fn refresh_non_player_section_indices(mut self) {
+        self.push_sections.clear()
         for sec in mut self.sections.values() {
             for j in 0..sec.len() {
                 let id = sec[j].0
