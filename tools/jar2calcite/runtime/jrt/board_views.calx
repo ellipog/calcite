@@ -2,13 +2,15 @@ module jrt.board_views
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.boards.{Board, Goal, Points}
+import jrt.classes.{CRAFT_PLAYER}
 import jrt.chat.{COLOR_NAMES}
+import jrt.entities.{GONE}
 import jrt.game.{in_language, log_thrown, need, said_in, values_of}
 import jrt.legacy.{text_json}
-import jrt.object.{table_get, table_put, table_remove}
+import jrt.object.{table_put, table_remove}
 import jrt.outside.{Uuid}
-import jrt.players.{language_of_all, player_ref, uuid_of}
-import jrt.scoreboards.{MAIN, VIEWED, is_main_board, kept}
+import jrt.players.{OWN_BOARD, language_of_all, player_ref, uuid_of}
+import jrt.scoreboards.{MAIN, SHOWN, is_main_board, kept}
 import jrt.text_tags.{json_tag}
 import jrt.unfinished.{is_unfinished}
 import jrt.vm.{Vm}
@@ -23,13 +25,17 @@ const LINES: usize = 15
 const HOLDERS: usize = 64
 const LONGEST: usize = 40
 
+// The plugin's board somebody sees, or null for the world's. It's on their object, so it ends with their stay: whoever comes
+// back has another one, and sees the world's board until a plugin gives them one again.
+fn seen_by(vm: Vm, player: Ref) -> Ref {
+    return if vm.is_a(player, CRAFT_PLAYER) { vm.peek_r(player, OWN_BOARD) } else { NULL }
+}
+
 //@ org/bukkit/entity/Player.getScoreboard()Lorg/bukkit/scoreboard/Scoreboard;
 pub fn get_scoreboard(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let who = try uuid_of(vm, this)
+    _ = try uuid_of(vm, this)
     let store = kept(mut vm)
-    let seen = vm.peek_r(store, VIEWED)
-    let key = vm.new_text(who.text())
-    let board = try table_get(mut vm, seen, key)
+    let board = seen_by(vm, this)
     return if board == NULL { vm.peek_r(store, MAIN) } else { board }
 }
 
@@ -38,22 +44,22 @@ pub fn set_scoreboard(vm: mut Vm, this: Ref, board: Ref) ! Thrown {
     try need(mut vm, board, "Scoreboard cannot be null")
     let who = try uuid_of(vm, this)
     let had = try get_scoreboard(mut vm, this)
-    if had == board {
+    // One of a stay that's over shows nothing any more, also not to whoever is back.
+    if had == board or not vm.is_a(this, CRAFT_PLAYER) or vm.peek_i(this, GONE) != 0 {
         return
     }
     view(mut vm, had, who, false)
     view(mut vm, board, who, true)
-    let store = kept(mut vm)
-    let seen = vm.peek_r(store, VIEWED)
-    let key = vm.new_text(who.text())
     if is_main_board(vm, board) {
-        _ = try table_remove(mut vm, seen, key)
-        // Nobody has the old one after this, so it's shown its last here.
-        show(mut vm, had)
+        vm.put_r(this, OWN_BOARD, NULL)
     } else {
-        _ = try table_put(mut vm, seen, key, board)
-        show(mut vm, had)
+        vm.put_r(this, OWN_BOARD, board)
+        let store = kept(mut vm)
+        let all = vm.peek_r(store, SHOWN)
+        _ = try table_put(mut vm, all, board, board)
     }
+    // Nobody may have the old one after this, so it's shown its last here.
+    show(mut vm, had)
     vm.boards_changed = true
     if not vm.shows_boards {
         vm.shows_boards = true
@@ -70,9 +76,32 @@ fn view(vm: mut Vm, board: Ref, who: Uuid, on: bool) {
         b.value.viewers.retain(|v| v != who)
         if on {
             b.value.viewers.push(who)
+            b.value.shown_to.retain(|v| v != who)
         }
         b.value.is_changed = true
     }
+}
+
+// Lets go of whoever saw a board and has left since, also if they're back. Whether anybody still sees it.
+fn part_with_leavers(vm: mut Vm, board: Ref) -> bool {
+    var those: List<Uuid> = []
+    if let Board(b) = vm.objects[board.page()].value[board.slot()].data { those = b.value.viewers.copy() }
+    var here: List<Uuid> = []
+    for who in those {
+        if vm.host.is_online(who) {
+            let player = player_ref(mut vm, who)
+            if seen_by(vm, player) == board { here.push(who) }
+        }
+    }
+    let stays = not here.is_empty()
+    if here.len() < those.len() {
+        if let Board(b) = mut vm.objects[board.page()].value[board.slot()].data {
+            b.value.shown_to.retain(|v| here.contains(v))
+            b.value.viewers = here
+            b.value.is_changed = true
+        }
+    }
+    return stays
 }
 
 /// Shows every board that changed to those who see it. Once a tick.
@@ -82,17 +111,16 @@ pub fn show_all(vm: mut Vm) {
     }
     vm.boards_changed = false
     let store = kept(mut vm)
-    var seen: List<Ref> = []
-    for board in values_of(vm, vm.peek_r(store, VIEWED)) {
-        if not seen.contains(board) {
-            seen.push(board)
-        }
-    }
-    for board in seen {
+    let all = vm.peek_r(store, SHOWN)
+    for board in values_of(vm, all) {
         if is_unfinished(mut vm, board) {
             vm.boards_changed = true
-        } else {
-            show(mut vm, board)
+            continue
+        }
+        let stays = part_with_leavers(mut vm, board)
+        show(mut vm, board)
+        if not stays {
+            if let err(why) = table_remove(mut vm, all, board) { log_thrown(mut vm, "ERROR", "Could not let go of a scoreboard", why) }
         }
     }
 }
