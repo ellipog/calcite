@@ -921,3 +921,40 @@ int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* 
 | `settings` | `bytes` | Opcjonalny tag złożony NBT o rozmiarze do 1024 bajtów. `Health`, `Age` i `PickupDelay` to krótkie liczby całkowite, a `Owner` i `Thrower` to identyfikatory UUID. Domyślnie przedmiot można podnieść po dziesięciu tickach. |
 
 Wynik: [`handle:entity`](README.md#handles). Zarezerwowany byt. Jeśli serwer później odmówi utworzenia bytu, uchwyt może utracić ważność.
+
+## world_set_biome_remap
+
+Instaluje pakietową tabelę przemapowania identyfikatorów biomów dla wybranego świata, stosowaną na barierze ticku i rozsyłaną przez `chunks_biomes` do graczy śledzących tam chunki. Nigdy nie modyfikuje chunków zapisanych na dysku i jest automatycznie usuwana po wyładowaniu lub wyłączeniu wtyczki będącej właścicielem. Pusty bufor czyści przemapowanie. Zwraca `bad_argument`, gdy `pairs` nie jest wielokrotnością 8 bajtów lub zawiera ID biomu spoza zakresu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 611 | 1.177 | global, server, live | `virtual` | `virtual` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Załadowany świat. |
+| `pairs` | `bytes` | Spakowane pary little-endian `[u32 from_id, u32 to_id]` uruchomieniowych ID biomów z `id_resolve`. |
+
+W razie powodzenia zwraca 0.
+
+## world_clear_biome_remap
+
+Czyści aktywne pakietowe przemapowanie biomów w wybranym świecie na barierze ticku i przywraca oryginalne biomy graczom śledzącym tam chunki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 612 | 1.177 | global, server, live | `virtual` | `virtual` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Załadowany świat. |
+
+W razie powodzenia zwraca 0.

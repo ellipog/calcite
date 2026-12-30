@@ -921,3 +921,40 @@ int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* 
 | `settings` | `bytes` | An optional NBT compound of up to 1024 bytes. Accepts `Health`, `Age` and `PickupDelay` as shorts and `Owner` and `Thrower` as UUIDs. The pickup delay defaults to ten ticks. |
 
 Result: [`handle:entity`](README.md#handles). The reserved entity. A later refusal can leave this handle stale.
+
+## world_set_biome_remap
+
+Installs a packet-only biome ID remap table for the selected world, applied at the tick barrier and broadcast with `chunks_biomes` to players tracking chunks there. Never mutates saved chunks on disk, and clears automatically when the owning plugin unloads or is disabled. An empty buffer clears the remap. Returns `bad_argument` when `pairs` isn't a multiple of 8 bytes or names an out-of-range biome ID.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 611 | 1.177 | global, server, live | `virtual` | `virtual` | version-resilient |
+
+```c
+int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+| `pairs` | `bytes` | Packed little-endian `[u32 from_id, u32 to_id]` runtime biome ID pairs from `id_resolve`. |
+
+Returns 0 on success.
+
+## world_clear_biome_remap
+
+Clears any active packet-only biome remap on the selected world at the tick barrier and restores unremapped biomes to players tracking chunks there.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 612 | 1.177 | global, server, live | `virtual` | `virtual` | version-resilient |
+
+```c
+int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+
+Returns 0 on success.

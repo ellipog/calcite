@@ -921,3 +921,40 @@ int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* 
 | `settings` | `bytes` | Un compuesto NBT opcional de hasta 1024 bytes. Acepta `Health`, `Age` y `PickupDelay` como enteros cortos y `Owner` y `Thrower` como UUID. La espera predeterminada antes de recoger el objeto es de diez ticks. |
 
 Resultado: [`handle:entity`](README.md#handles). La entidad reservada. Si más tarde se rechaza la creación, el handle puede quedar obsoleto.
+
+## world_set_biome_remap
+
+Instala una tabla de remapeo de ID de biomas solo en paquetes para el mundo seleccionado, aplicada en la barrera de tick y difundida con `chunks_biomes` a los jugadores que siguen chunks allí. Nunca modifica los chunks guardados en disco y se borra automáticamente cuando el plugin propietario se descarga o se deshabilita. Un búfer vacío borra el remapeo. Devuelve `bad_argument` cuando `pairs` no es múltiplo de 8 bytes o indica un ID de bioma fuera de rango.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 611 | 1.177 | global, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+| `pairs` | `bytes` | Pares little-endian empaquetados `[u32 from_id, u32 to_id]` de ID de biomas en tiempo de ejecución de `id_resolve`. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## world_clear_biome_remap
+
+Borra cualquier remapeo de biomas activo solo en paquetes en el mundo seleccionado en la barrera de tick y restaura los biomas originales a los jugadores que siguen chunks allí.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 612 | 1.177 | global, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+
+Devuelve 0 si la operación se completa correctamente.

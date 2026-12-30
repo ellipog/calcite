@@ -1950,6 +1950,8 @@ pub enum WorldChange {
     Difficulty(i32)
     Time(i32)
     Weather(i32, i32)
+    BiomeRemap(String, u64, List<u32>)
+    BiomeRemapClear(String, u64)
 }
 
 impl WorldChange {
@@ -2036,6 +2038,7 @@ pub struct WorldRow {
     pub type_id: u32 = 0
     pub moon_phase: u32 = 0
     pub difficulty: u32 = 0
+    pub biome_count: u32 = 0
     /// Game feature flags of the loaded level, separate from the host's features.
     pub game_features: u32 = 0
     pub flags: u32 = 0
@@ -4842,7 +4845,7 @@ impl CoreHost {
         return row
     }
 
-    fn keep_world_change(self, world: AbiHandle, change: WorldChange) -> i32 {
+    fn keep_world_change(self, world: AbiHandle, change: own WorldChange, extra_bytes: usize = 0) -> i32 {
         if let err(status) = self.border_view(world, true) { return status }
         var s = unsafe { state_at(self.state) }
         let supported = if let b = s.value.bindings {
@@ -4856,7 +4859,11 @@ impl CoreHost {
             unsafe { _ = s.into_ptr() }
             return STATUS_UNSUPPORTED
         }
-        if not s.value.reserve(48) { return exhausted(s) }
+        let cost = match change {
+            WorldChange.BiomeRemap(_, _, table) => 48usize + extra_bytes + table.len() * 4usize,
+            _ => 48usize,
+        }
+        if not s.value.reserve(cost) { return exhausted(s) }
         var e = s.value.changes()
         e.value.world_changes.push((world.raw, change))
         return leave(s, e, STATUS_OK)
@@ -11125,6 +11132,62 @@ impl HostV1 for CoreHost {
         return self.keep_world_change(world, WorldChange.Weather(weather, ticks))
     }
 
+    fn world_set_biome_remap(mut self, ctx: CtxToken, world: AbiHandle, pairs: List<u8>) -> i32 {
+        let row = match self.world_row(ctx, world) {
+            ok(found) => found,
+            err(status) => return status,
+        }
+        if let err(status) = self.border_view(world, true) { return status }
+        if pairs.len() > 65536usize { return STATUS_BAD_ARGUMENT }
+        if (pairs.len() & 7usize) != 0usize { return STATUS_BAD_ARGUMENT }
+        let s = unsafe { state_at(self.state) }
+        let owner = s.value.id.copy()
+        let owner_gen = s.value.reload_epoch
+        unsafe { _ = s.into_ptr() }
+        if pairs.is_empty() {
+            return self.keep_world_change(world, WorldChange.BiomeRemapClear(owner, owner_gen))
+        }
+        let count = row.biome_count
+        if count == 0u32 { return STATUS_BAD_ARGUMENT }
+        let n = pairs.len() >> 3
+        for i in 0usize..n {
+            let off = i << 3
+            let from_id = u32_le(pairs, off)
+            let to_id = u32_le(pairs, off + 4usize)
+            if from_id >= count or to_id >= count { return STATUS_BAD_ARGUMENT }
+        }
+        var remap = List<u32>()
+        remap.reserve(usize(count))
+        for i in 0u32..count { remap.push(i) }
+        for i in 0usize..n {
+            let off = i << 3
+            let from_id = u32_le(pairs, off)
+            let to_id = u32_le(pairs, off + 4usize)
+            remap[usize(from_id)] = to_id
+        }
+        var changed = false
+        for i in 0usize..remap.len() {
+            if remap[i] != u32.wrap(i) {
+                changed = true
+                break
+            }
+        }
+        if not changed {
+            return self.keep_world_change(world, WorldChange.BiomeRemapClear(owner, owner_gen))
+        }
+        return self.keep_world_change(world, WorldChange.BiomeRemap(owner, owner_gen, remap), pairs.len())
+    }
+
+    fn world_clear_biome_remap(mut self, ctx: CtxToken, world: AbiHandle) -> i32 {
+        if let err(status) = self.world_row(ctx, world) { return status }
+        if let err(status) = self.border_view(world, true) { return status }
+        let s = unsafe { state_at(self.state) }
+        let owner = s.value.id.copy()
+        let owner_gen = s.value.reload_epoch
+        unsafe { _ = s.into_ptr() }
+        return self.keep_world_change(world, WorldChange.BiomeRemapClear(owner, owner_gen))
+    }
+
     fn world_by_name(mut self, ctx: CtxToken, name: String, out: mut AbiHandle) -> i32 {
         let worlds = self.worlds() else return STATUS_WRONG_PHASE
         for (handle, key) in worlds.value {
@@ -14286,4 +14349,64 @@ impl HostBox {
     pub fn dispatch(mut self, id: u32, ctx: CtxToken, args: List<u64>) -> i32 {
         return self.ctx.value.call(id, ctx, args)
     }
+}
+
+@test
+fn world_set_biome_remap_validates_input_and_budget() {
+    var native = HostBox.new(String("remap-test"), 0, 0)
+    let world = AbiHandle.make(HANDLE_WORLD, 0, 1)
+    var borders = Map<u64, WorldBorderState>()
+    borders.insert(world.raw, WorldBorderState())
+    var bindings = Bindings.empty(none)
+    bindings.world_borders = some(Shared(borders))
+    bindings.world_rows = some(Shared([WorldRow { world: world.raw, biome_count: 4 }]))
+    _ = native.attach(bindings, 7, 177, 0)
+    let ctx = native.begin(SCOPE_GLOBAL, false, [])
+    var host = native.wasm_host()
+
+    // Misaligned byte length (< 8 or not multiple of 8).
+    assert(host.world_set_biome_remap(ctx, world, [1u8, 2u8, 3u8]) == STATUS_BAD_ARGUMENT)
+
+    // Oversized input (> 65536 bytes).
+    var big = List<u8>()
+    for _ in 0usize..65544usize { big.push(0u8) }
+    assert(host.world_set_biome_remap(ctx, world, big) == STATUS_BAD_ARGUMENT)
+
+    // Out-of-range biome ID (from=4 with biome_count=4).
+    let oob: List<u8> = [4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert(host.world_set_biome_remap(ctx, world, oob) == STATUS_BAD_ARGUMENT)
+
+    // Valid remap (1 -> 2): queues BiomeRemap with owner and reload_epoch=7 and charges pairs.len().
+    let valid: List<u8> = [1u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8]
+    assert(host.world_set_biome_remap(ctx, world, valid) == STATUS_OK)
+
+    // Empty input clears remap.
+    assert(host.world_set_biome_remap(ctx, world, []) == STATUS_OK)
+    let effects = collect_effects(native.state_addr(), true)
+    native.end()
+    assert(effects.world_changes.len() == 2)
+    assert(effects.reserved == (EFFECT_OVERHEAD + 48usize + 8usize + 4usize * 4usize) + (EFFECT_OVERHEAD + 48usize))
+    match effects.world_changes[0].1 {
+        WorldChange.BiomeRemap(owner, owner_gen, table) => {
+            assert(owner == "remap-test" and owner_gen == 7 and table.len() == 4 and table[1] == 2)
+        },
+        _ => panic("expected BiomeRemap"),
+    }
+    match effects.world_changes[1].1 {
+        WorldChange.BiomeRemapClear(owner, owner_gen) => assert(owner == "remap-test" and owner_gen == 7),
+        _ => panic("expected BiomeRemapClear"),
+    }
+
+    // biome_count == 0 rejects non-empty input.
+    var zero_bindings = Bindings.empty(none)
+    var zero_borders = Map<u64, WorldBorderState>()
+    zero_borders.insert(world.raw, WorldBorderState())
+    zero_bindings.world_borders = some(Shared(zero_borders))
+    zero_bindings.world_rows = some(Shared([WorldRow { world: world.raw, biome_count: 0 }]))
+    _ = native.attach(zero_bindings, 8, 177, 0)
+    let ctx2 = native.begin(SCOPE_GLOBAL, false, [])
+    var host2 = native.wasm_host()
+    let pair0: List<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert(host2.world_set_biome_remap(ctx2, world, pair0) == STATUS_BAD_ARGUMENT)
+    native.end()
 }

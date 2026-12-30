@@ -921,3 +921,40 @@ int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* 
 | `settings` | `bytes` | En valgfri NBT-sammensetning på høyst 1024 byte. `Health`, `Age` og `PickupDelay` er korte heltall, mens `Owner` og `Thrower` er UUID-er. Standard ventetid før gjenstanden kan plukkes opp, er ti tikk. |
 
 Resultat: [`handle:entity`](README.md#handles). Den reserverte entiteten. Ved en senere avvisning kan du sitte igjen med et ugyldig handle.
+
+## world_set_biome_remap
+
+Installerer en pakkebasert omordningstabell for biom-ID-er for den valgte verdenen, brukt ved tick-barrieren og sendt med `chunks_biomes` til spillere som sporer chunks der. Endrer aldri lagrede chunks på disk, og fjernes automatisk når eierpluginen lastes ut eller deaktiveres. En tom buffer fjerner omordningen. Returnerer `bad_argument` når `pairs` ikke er et multiplum av 8 byte eller inneholder en biom-ID utenfor gyldig område.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 611 | 1.177 | global, server, live | `virtual` | `virtual` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den lastede verdenen. |
+| `pairs` | `bytes` | Pakkede little-endian `[u32 from_id, u32 to_id]`-par med kjøretids-biom-ID-er fra `id_resolve`. |
+
+Returnerer 0 når kallet lykkes.
+
+## world_clear_biome_remap
+
+Fjerner eventuell aktiv pakkebasert biom-omordning på den valgte verdenen ved tick-barrieren og gjenoppretter opprinnelige biomer for spillere som sporer chunks der.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 612 | 1.177 | global, server, live | `virtual` | `virtual` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den lastede verdenen. |
+
+Returnerer 0 når kallet lykkes.

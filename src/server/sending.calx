@@ -153,11 +153,18 @@ pub struct PendingChunk {
     pub block_entities: List<BlockEntityInfo>
     /// What it hides, where its level hides blocks from x-ray clients (D2490).
     pub hiding: Hiding? = none
+    /// Packet-level biome remap lookup table active when the chunk packet was queued, if any.
+    pub biome_remap: Shared<List<u32>>? = none
 }
 
 /// Serializes a `ClientboundLevelChunkWithLight` packet (ID and fields) from immutable chunk data,
 /// with the blocks `hiding` hides sent as its anti-xray sends them (D2490).
 pub fn encode_chunk_packet(pos: ChunkPos, chunk: Chunk, light: own LightData, block_entities: own List<BlockEntityInfo>, hiding: own Hiding?) -> List<u8> {
+    return encode_chunk_packet_remapped(pos, chunk, light, block_entities, hiding, none)
+}
+
+/// Serializes a `ClientboundLevelChunkWithLight` packet with an optional packet-level biome remap.
+pub fn encode_chunk_packet_remapped(pos: ChunkPos, chunk: Chunk, light: own LightData, block_entities: own List<BlockEntityInfo>, hiding: own Hiding?, biome_remap: own Shared<List<u32>>?) -> List<u8> {
     var hide = HideScratch()
     var open = false
     if let h = hiding {
@@ -165,9 +172,9 @@ pub fn encode_chunk_packet(pos: ChunkPos, chunk: Chunk, light: own LightData, bl
     }
     if open {
         var reveals = List<ChunkReveal>()
-        return encode_pending_on(Shared(PendingChunk { pos: pos, chunk: Shared(chunk.copy()), light: light, block_entities: block_entities, hiding: hiding }), mut hide, mut reveals, List<u8>())
+        return encode_pending_on(Shared(PendingChunk { pos: pos, chunk: Shared(chunk.copy()), light: light, block_entities: block_entities, hiding: hiding, biome_remap: biome_remap }), mut hide, mut reveals, List<u8>())
     }
-    return encode_chunk_packet_on(pos, chunk, light, block_entities, hiding, Sky(), mut hide, List<u8>())
+    return encode_chunk_packet_on(pos, chunk, light, block_entities, hiding, Sky(), mut hide, List<u8>(), biome_remap)
 }
 
 /// The packet of the chunk `pending`, as `encode_chunk_packet`, and what it sends as another but
@@ -185,16 +192,16 @@ fn encode_pending_on(pending: Shared<PendingChunk>, hide: mut HideScratch, revea
         let stamp = if h.xray.value.near > 0 { h.stamp } else { 0u64 }
         let body = if open {
             let sky = PacketSky { pending: pending.copy(), map: sky_map(pending.value.light) }
-            encode_chunk_packet_on(pending.value.pos, pending.value.chunk.value, pending.value.light, pending.value.block_entities, pending.value.hiding, sky, mut hide, pkt_buf)
+            encode_chunk_packet_on(pending.value.pos, pending.value.chunk.value, pending.value.light, pending.value.block_entities, pending.value.hiding, sky, mut hide, pkt_buf, pending.value.biome_remap.copy())
         } else {
-            encode_chunk_packet_on(pending.value.pos, pending.value.chunk.value, pending.value.light, pending.value.block_entities, pending.value.hiding, Sky(), mut hide, pkt_buf)
+            encode_chunk_packet_on(pending.value.pos, pending.value.chunk.value, pending.value.light, pending.value.block_entities, pending.value.hiding, Sky(), mut hide, pkt_buf, pending.value.biome_remap.copy())
         }
         if stamp != 0 {
             reveals.push(reveal_of(pending.value.pos, pending.value.chunk.value, h.xray.value, stamp, hide))
         }
         return body
     }
-    return encode_chunk_packet_on(pending.value.pos, pending.value.chunk.value, pending.value.light, pending.value.block_entities, none, Sky(), mut hide, pkt_buf)
+    return encode_chunk_packet_on(pending.value.pos, pending.value.chunk.value, pending.value.light, pending.value.block_entities, none, Sky(), mut hide, pkt_buf, pending.value.biome_remap.copy())
 }
 
 fn encode_pending_value_on(pending: own PendingChunk, hide: mut HideScratch, reveals: mut List<ChunkReveal>, pkt_buf: own List<u8>) -> List<u8> {
@@ -207,13 +214,13 @@ fn encode_pending_value_on(pending: own PendingChunk, hide: mut HideScratch, rev
     }
     if let h = pending.hiding {
         let stamp = if h.xray.value.near > 0 { h.stamp } else { 0u64 }
-        let body = encode_chunk_packet_on(pending.pos, pending.chunk.value, pending.light, pending.block_entities, pending.hiding, Sky(), mut hide, pkt_buf)
+        let body = encode_chunk_packet_on(pending.pos, pending.chunk.value, pending.light, pending.block_entities, pending.hiding, Sky(), mut hide, pkt_buf, pending.biome_remap.copy())
         if stamp != 0 {
             reveals.push(reveal_of(pending.pos, pending.chunk.value, h.xray.value, stamp, hide))
         }
         return body
     }
-    return encode_chunk_packet_on(pending.pos, pending.chunk.value, pending.light, pending.block_entities, none, Sky(), mut hide, pkt_buf)
+    return encode_chunk_packet_on(pending.pos, pending.chunk.value, pending.light, pending.block_entities, none, Sky(), mut hide, pkt_buf, pending.biome_remap.copy())
 }
 
 /// The sections of the packet of the chunk `pending`, into `out`, as `encode_pending` writes them,
@@ -221,13 +228,21 @@ fn encode_pending_value_on(pending: own PendingChunk, hide: mut HideScratch, rev
 /// asks; the block entities it leaves out (D2490). What the rigs time of a packet's encoding.
 pub fn write_pending_sections(pending: Shared<PendingChunk>, out: mut List<u8>, hide: mut HideScratch, reveals: mut List<ChunkReveal>) -> List<i32> {
     let h = pending.value.hiding.copy() else {
-        pending.value.chunk.value.write_sections(mut out)
+        if let r = pending.value.biome_remap {
+            pending.value.chunk.value.write_sections(mut out, r.value)
+        } else {
+            pending.value.chunk.value.write_sections(mut out)
+        }
         return List<i32>()
     }
     let sky = PacketSky { pending: pending.copy(), map: if h.xray.value.open_too() { sky_map(pending.value.light) } else { List<i32>() } }
     hide.x0 = pending.value.pos.x * 16
     hide.z0 = pending.value.pos.z * 16
-    let left = pending.value.chunk.value.write_sections_hidden(mut out, h.xray.value, h.around, mut hide, sky)
+    let left = if let r = pending.value.biome_remap {
+        pending.value.chunk.value.write_sections_hidden(mut out, h.xray.value, h.around, mut hide, sky, r.value)
+    } else {
+        pending.value.chunk.value.write_sections_hidden(mut out, h.xray.value, h.around, mut hide, sky)
+    }
     if h.stamp != 0 and h.xray.value.near > 0 {
         reveals.push(reveal_of(pending.value.pos, pending.value.chunk.value, h.xray.value, h.stamp, hide))
     }
@@ -434,7 +449,7 @@ pub fn sky_of(light: LightData) -> Sky {
     return sky
 }
 
-fn encode_chunk_packet_on<T: SkyLight>(pos: ChunkPos, chunk: Chunk, light: LightData, block_entities: List<BlockEntityInfo>, hiding: Hiding?, sky: T, hide: mut HideScratch, pkt_buf: own List<u8>) -> List<u8> {
+fn encode_chunk_packet_on<T: SkyLight>(pos: ChunkPos, chunk: Chunk, light: LightData, block_entities: List<BlockEntityInfo>, hiding: Hiding?, sky: T, hide: mut HideScratch, pkt_buf: own List<u8>, biome_remap: own Shared<List<u32>>?) -> List<u8> {
     var raw = pkt_buf
     raw.clear()
     let cap = (light.sky.len() + light.block.len()) * 2060usize + chunk.section_count() * 1024usize + 2048usize
@@ -469,8 +484,14 @@ fn encode_chunk_packet_on<T: SkyLight>(pos: ChunkPos, chunk: Chunk, light: Light
         let start = unsafe { Instant.now() }
         hide.x0 = pos.x * 16
         hide.z0 = pos.z * 16
-        left_out = chunk.write_sections_hidden(mut buf, h.xray.value, h.around, mut hide, sky)
+        left_out = if let r = biome_remap {
+            chunk.write_sections_hidden(mut buf, h.xray.value, h.around, mut hide, sky, r.value)
+        } else {
+            chunk.write_sections_hidden(mut buf, h.xray.value, h.around, mut hide, sky)
+        }
         hide.hide_ns += unsafe { Instant.now() }.nanos_since(start)
+    } else if let r = biome_remap {
+        chunk.write_sections(mut buf, r.value)
     } else {
         chunk.write_sections(mut buf)
     }

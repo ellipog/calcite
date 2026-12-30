@@ -921,3 +921,40 @@ int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* 
 | `settings` | `bytes` | Um composto NBT opcional de até 1024 bytes. Aceita `Health`, `Age` e `PickupDelay` como inteiros curtos e `Owner` e `Thrower` como UUIDs. O tempo de espera padrão para a coleta é de dez ticks. |
 
 Resultado: [`handle:entity`](README.md#handles). A entidade reservada. Se a criação for recusada depois, o handle poderá ficar inválido.
+
+## world_set_biome_remap
+
+Instala uma tabela de remapeamento de IDs de bioma somente em pacotes para o mundo selecionado, aplicada na barreira de tick e transmitida com `chunks_biomes` aos jogadores que acompanham chunks lá. Nunca altera chunks salvos em disco e é limpa automaticamente quando o plugin proprietário é descarregado ou desativado. Um buffer vazio limpa o remapeamento. Retorna `bad_argument` quando `pairs` não é múltiplo de 8 bytes ou contém um ID de bioma fora do intervalo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 611 | 1.177 | global, server, live | `virtual` | `virtual` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo carregado. |
+| `pairs` | `bytes` | Pares little-endian empacotados `[u32 from_id, u32 to_id]` de IDs de bioma em tempo de execução vindos de `id_resolve`. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## world_clear_biome_remap
+
+Limpa qualquer remapeamento de bioma ativo somente em pacotes no mundo selecionado na barreira de tick e restaura os biomas originais aos jogadores que acompanham chunks lá.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 612 | 1.177 | global, server, live | `virtual` | `virtual` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo carregado. |
+
+Retorna 0 se a operação for bem-sucedida.

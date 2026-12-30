@@ -921,3 +921,40 @@ int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* 
 | `settings` | `bytes` | En valfri sammansatt NBT-tagg på högst 1024 byte. `Health`, `Age` och `PickupDelay` är korta heltal och `Owner` och `Thrower` är UUID:n. Väntetiden innan föremålet kan plockas upp är normalt tio tick. |
 
 Resultat: [`handle:entity`](README.md#handles). Den reserverade entiteten. Om den senare nekas kan handtaget bli ogiltigt.
+
+## world_set_biome_remap
+
+Installerar en paketbaserad omordningstabell för biom-ID:n för den valda världen, tillämpad vid tick-barriären och utsänd med `chunks_biomes` till spelare som spårar chunks där. Ändrar aldrig sparade chunks på disk och rensas automatiskt när ägarpluginen laddas ur eller inaktiveras. En tom buffert rensar omordningen. Returnerar `bad_argument` när `pairs` inte är en multipel av 8 byte eller anger ett biom-ID utanför intervallet.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 611 | 1.177 | global, server, live | `virtual` | `virtual` | versionstålig |
+
+```c
+int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den laddade världen. |
+| `pairs` | `bytes` | Packade little-endian `[u32 from_id, u32 to_id]`-par med körtids-biom-ID:n från `id_resolve`. |
+
+Returnerar 0 vid framgång.
+
+## world_clear_biome_remap
+
+Rensar eventuell aktiv paketbaserad biom-omordning på den valda världen vid tick-barriären och återställer ursprungliga biomer för spelare som spårar chunks där.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 612 | 1.177 | global, server, live | `virtual` | `virtual` | versionstålig |
+
+```c
+int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den laddade världen. |
+
+Returnerar 0 vid framgång.

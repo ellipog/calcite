@@ -921,3 +921,40 @@ int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* 
 | `settings` | `bytes` | Ein optionaler NBT-Verbund mit höchstens 1024 Byte. `Health`, `Age` und `PickupDelay` sind kurze Ganzzahlen, `Owner` und `Thrower` sind UUIDs. Die Wartezeit vor dem Aufheben beträgt standardmäßig zehn Ticks. |
 
 Ergebnis: [`handle:entity`](README.md#handles). Die reservierte Entität. Wird das Erzeugen später abgelehnt, kann das Handle ungültig werden.
+
+## world_set_biome_remap
+
+Installiert eine nur auf Pakete begrenzte Biom-ID-Umordnungstabelle für die gewählte Welt, die an der Tick-Barriere angewendet und über `chunks_biomes` an Spieler gesendet wird, die dort Chunks geladen haben. Verändert niemals gespeicherte Chunks auf der Festplatte und wird beim Entladen oder Deaktivieren des besitzenden Plugins automatisch gelöscht. Ein leerer Puffer löscht die Umordnung. Gibt `bad_argument` zurück, wenn `pairs` kein Vielfaches von 8 Bytes ist oder eine ungültige Biom-ID enthält.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 611 | 1.177 | global, server, live | `virtual` | `virtual` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die geladene Welt. |
+| `pairs` | `bytes` | Gepackte Little-Endian-Paare `[u32 from_id, u32 to_id]` von Laufzeit-Biom-IDs aus `id_resolve`. |
+
+Gibt bei Erfolg 0 zurück.
+
+## world_clear_biome_remap
+
+Löscht jede aktive paketbasierte Biom-Umordnung in der gewählten Welt an der Tick-Barriere und stellt die ursprünglichen Biome für Spieler mit geladenen Chunks dort wieder her.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 612 | 1.177 | global, server, live | `virtual` | `virtual` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die geladene Welt. |
+
+Gibt bei Erfolg 0 zurück.

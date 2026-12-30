@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 176u
-#define CALCITE_V1_ABI_VERSION 0x100b0u
-#define CALCITE_V1_FN_COUNT 611u
+#define CALCITE_V1_ABI_MINOR 177u
+#define CALCITE_V1_ABI_VERSION 0x100b1u
+#define CALCITE_V1_FN_COUNT 613u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -3048,6 +3048,8 @@ typedef struct CalciteHostV1 {
     int32_t (*block_check)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t* out);
     int32_t (*item_compost_chance)(void* host, uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t state, double* out);
     int32_t (*id_translation_key)(void* host, uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*world_set_biome_remap)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
+    int32_t (*world_clear_biome_remap)(void* host, uint64_t ctx, uint64_t world);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -6124,6 +6126,17 @@ CALCITE_V1_IMPORT("item_compost_chance") int32_t calcite_v1_item_compost_chance(
  * nothing, and `wrong_phase` during the load. (ID 610)
  */
 CALCITE_V1_IMPORT("id_translation_key") int32_t calcite_v1_id_translation_key(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
+/* Installs a packet-only biome ID remap table for the selected world, applied at the tick barrier
+ * and broadcast with `chunks_biomes` to players tracking chunks there. Never mutates saved chunks
+ * on disk, and clears automatically when the owning plugin unloads or is disabled. An empty buffer
+ * clears the remap. Returns `bad_argument` when `pairs` isn't a multiple of 8 bytes or names an
+ * out-of-range biome ID. (ID 611)
+ */
+CALCITE_V1_IMPORT("world_set_biome_remap") int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
+/* Clears any active packet-only biome remap on the selected world at the tick barrier and restores
+ * unremapped biomes to players tracking chunks there. (ID 612)
+ */
+CALCITE_V1_IMPORT("world_clear_biome_remap") int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
