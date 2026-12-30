@@ -758,3 +758,21 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 | `chunk_z` | `i32` | 区块的 Z。 |
 
 是则返回 1，否则返回 0。
+
+## world_game_features
+
+列出已加载世界中启用的游戏特性。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 507 | 1.135 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+
+结果： `bytes`. NBT 列表，每个特性 ID 是一个字符串。顺序可能变化。

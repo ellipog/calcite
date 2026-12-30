@@ -163,6 +163,12 @@ Estas llamadas se ejecutan en la instancia global sobre cualquier mundo cargado,
 
 A diferencia del [borde virtual](virtual-objects.md#camera-and-border), el real detiene a los jugadores y les hace daño.
 
+## Funciones del juego {#game-features}
+
+`world_game_features(world)` (API 1.135)
+
+Enumera las funciones del juego activadas en un mundo cargado. Usa `calcite.worlds.game_features(ctx, world)` para comprobar si está activo un experimento como `minecraft:minecart_improvements`. `has_feature` consulta las capacidades del host. Los ámbitos y errores son los mismos que los de `world_state`.
+
 ## Reglas, hora y clima {#rules-time-and-weather}
 
 Estas leen cualquier mundo cargado, desde una región o la instancia global, y no requieren ninguna capacidad. Llegaron con la API 1.23.

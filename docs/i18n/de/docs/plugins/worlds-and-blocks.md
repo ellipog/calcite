@@ -163,6 +163,12 @@ Diese Aufrufe laufen in der globalen Instanz. Du kannst jede geladene Welt ausw�
 
 Anders als die [virtuelle Grenze](virtual-objects.md#camera-and-border) hält die tatsächliche Weltgrenze Spieler auf und fügt ihnen Schaden zu.
 
+## Spielfunktionen {#game-features}
+
+`world_game_features(world)` (API 1.135)
+
+Listet die in einer geladenen Welt aktivierten Spielfunktionen auf. Mit `calcite.worlds.game_features(ctx, world)` prüfst du, ob ein Experiment wie `minecraft:minecart_improvements` aktiv ist. `has_feature` prüft die Fähigkeiten des Hosts. Für diesen Aufruf gelten dieselben Gültigkeitsbereiche und Fehler wie für `world_state`.
+
 ## Regeln, Zeit und Wetter {#rules-time-and-weather}
 
 Seit API 1.23 kannst du mit diesen Funktionen aus einer Region oder der globalen Instanz jede geladene Welt abfragen. Dafür brauchst du keine besondere Berechtigung.

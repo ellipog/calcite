@@ -488,6 +488,7 @@ Both need `modded_clients`. It goes out once the call ends. If the call removes 
 | --- | --- |
 | `live_worlds`, `live_world` | The open worlds, and one's time, weather, height, difficulty and flags. |
 | `live_light`, `live_biome` | Light and biome at a position. |
+| `live_environment`, `live_environment_at` | `calcite.environment.dimension(ctx, world)`, `calcite.environment.at(ctx, world, pos)`. Read the rules of a dimension or include the biome at a block. Use the head of a bed. The rules for sleeping and setting spawn can differ. The read makes no rolls and loads no chunks. |
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Sounds, particles, level events and cracks, for the players near. |
 | `live_game_event`, `live_explode` | Tell sculk sensors, set off an explosion. |
 | `live_minecart_explode` | Sets off a TNT minecart. The damage is credited to `igniter`, or with `none` to whoever lit the cart. `speed` is in blocks per tick, or `-1.0` for the cart's own horizontal speed. With `tnt_explodes` off, the call returns false and removes only primed carts. Damage handlers can run, but the call does not fire a nested `explosion` event. |

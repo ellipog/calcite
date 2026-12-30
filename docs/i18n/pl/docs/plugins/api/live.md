@@ -2835,3 +2835,42 @@ int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, con
 | `ticks` | `i32` | Liczba ticków od teraz, 0 usuwa czas odnowienia, a -1 go odczytuje. `bad_argument`, jeśli koniec wykracza poza zakres zegara. |
 
 Zwraca liczbę elementów. Liczba ticków, które pozostały przed wywołaniem funkcji.
+
+## live_environment
+
+Odczytuje zasady wymiaru dla bieżącego czasu i pogody, przed uwzględnieniem biomu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 508 | 1.135 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_environment(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Wczytany świat. |
+
+Wynik: `bytes`. Złożony znacznik NBT z flagami typu byte i prawdopodobieństwami typu float. `infiniburn` to opcjonalna nazwa tagu bloków. Dwie zasady łóżek opisują warunki snu, ustawiania punktu odrodzenia i zniszczenia łóżka. Flagi: `dark`, `can_start_raid`, `water_evaporates`, `respawn_anchor_works`, `nether_portal_spawns_piglin`, `fast_lava`, `increased_fire_burnout`, `piglins_zombify`, `snow_golem_melts`, `creaking_active`, `bees_stay_in_hive`, `monsters_burn`, `can_pillager_patrol_spawn`. Prawdopodobieństwa: `surface_slime_spawn_chance`, `turtle_egg_hatch_chance`, `cat_waking_up_gift_chance`. Zasady łóżek: `bed_rule`, `straw_bed_rule`, każda to złożony znacznik z ciągami znaków `can_sleep`, `can_set_spawn` (`always`, `when_dark`, `never`) i bajtami `sleep_now`, `set_spawn_now`, `destroy_on_use`, `destroy_on_leave`. Późniejsze wersje mogą dodać klucze i warunki, więc pomijaj te, których nie znasz.
+
+## live_environment_at
+
+Uwzględnia biom w miejscu bloku. Bez pełnego chunka zwraca `not_found`. Nie wczytuje chunków.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 509 | 1.135 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Wczytany świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Wynik: `bytes`. Złożony znacznik z tymi samymi kluczami, które daje `live_environment`.

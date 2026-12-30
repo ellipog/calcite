@@ -2835,3 +2835,42 @@ int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, con
 | `ticks` | `i32` | 从现在起的刻数，0 表示清除，-1 表示只读。如果结束时间超出时钟范围，返回 `bad_argument`。 |
 
 返回数量。 调用前剩余的刻数。
+
+## live_environment
+
+按维度当前的时间和天气读取游戏规则，不含生物群系的覆盖值。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 508 | 1.135 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_environment(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+
+结果： `bytes`. NBT 复合标签。标志为字节，概率为浮点数，`infiniburn` 是可选的方块标签名。两种床的规则分别给出睡眠、设置重生点和损坏条件。标志：`dark`, `can_start_raid`, `water_evaporates`, `respawn_anchor_works`, `nether_portal_spawns_piglin`, `fast_lava`, `increased_fire_burnout`, `piglins_zombify`, `snow_golem_melts`, `creaking_active`, `bees_stay_in_hive`, `monsters_burn`, `can_pillager_patrol_spawn`。概率：`surface_slime_spawn_chance`, `turtle_egg_hatch_chance`, `cat_waking_up_gift_chance`。床规则：`bed_rule`, `straw_bed_rule`，各为一个复合标签，含字符串 `can_sleep`, `can_set_spawn`（`always`, `when_dark`, `never`）和字节 `sleep_now`, `set_spawn_now`, `destroy_on_use`, `destroy_on_leave`。以后的版本可能会增加键和条件，请跳过不认识的内容。
+
+## live_environment_at
+
+读取应用此方块所在生物群系后的规则。若没有完整区块则返回 `not_found`。调用不会加载区块。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 509 | 1.135 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+| `x` | `i32` | X 坐标。 |
+| `y` | `i32` | Y 坐标。 |
+| `z` | `i32` | Z 坐标。 |
+
+结果： `bytes`. 键与 `live_environment` 返回的相同的复合标签。

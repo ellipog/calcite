@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 134u
-#define CALCITE_V1_ABI_VERSION 0x10086u
-#define CALCITE_V1_FN_COUNT 507u
+#define CALCITE_V1_ABI_MINOR 135u
+#define CALCITE_V1_ABI_VERSION 0x10087u
+#define CALCITE_V1_FN_COUNT 510u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2591,6 +2591,9 @@ typedef struct CalciteHostV1 {
     int32_t (*entity_damage_with)(void* host, uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
     int32_t (*live_player_stack_cooldown)(void* host, uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
     int32_t (*data_pack_file)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+    int32_t (*world_game_features)(void* host, uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_environment)(void* host, uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_environment_at)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5118,6 +5121,16 @@ CALCITE_V1_IMPORT("live_player_stack_cooldown") int32_t calcite_v1_live_player_s
  * unless the plugin is trusted. A plugin that adds files can't be reloaded live. (ID 506)
  */
 CALCITE_V1_IMPORT("data_pack_file") int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+/* Lists the game features enabled in a loaded world. (ID 507) */
+CALCITE_V1_IMPORT("world_game_features") int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+/* Reads a dimension's gameplay rules at its current time and weather, before biome overrides. (ID
+ * 508)
+ */
+CALCITE_V1_IMPORT("live_environment") int32_t calcite_v1_live_environment(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+/* Reads the same rules with the biome at this block. A missing full chunk gives `not_found`. The
+ * call never loads one. (ID 509)
+ */
+CALCITE_V1_IMPORT("live_environment_at") int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

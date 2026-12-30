@@ -163,6 +163,12 @@ Estas chamadas rodam na instância global em qualquer mundo carregado, e mudam s
 
 Ao contrário da [borda virtual](virtual-objects.md#camera-and-border), a real barra e fere os jogadores.
 
+## Recursos do jogo {#game-features}
+
+`world_game_features(world)` (API 1.135)
+
+Lista os recursos do jogo ativados em um mundo carregado. Use `calcite.worlds.game_features(ctx, world)` para ver se um experimento como `minecraft:minecart_improvements` está ativo. `has_feature` consulta os recursos do host. Os escopos e erros são os mesmos de `world_state`.
+
 ## Regras, tempo e clima {#rules-time-and-weather}
 
 Estas leem qualquer mundo carregado, de uma região ou da instância global, e não exigem nenhuma capacidade. Elas chegaram com a API 1.23.

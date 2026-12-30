@@ -2835,3 +2835,42 @@ int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, con
 | `ticks` | `i32` | Ticks desde ahora, 0 para quitar la espera o -1 para consultarla. `bad_argument` si el final queda fuera del rango del reloj. |
 
 Devuelve la cantidad. Los ticks que quedaban antes de la llamada.
+
+## live_environment
+
+Lee las reglas de la dimensión con su hora y clima actuales, antes de aplicar las del bioma.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 508 | 1.135 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_environment(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+
+Resultado: `bytes`. Un compuesto NBT con indicadores de tipo byte y probabilidades de tipo float. `infiniburn` es el nombre opcional de una etiqueta de bloques. Las dos reglas de cama describen cuándo se puede dormir, fijar la reaparición y destruir la cama. Indicadores: `dark`, `can_start_raid`, `water_evaporates`, `respawn_anchor_works`, `nether_portal_spawns_piglin`, `fast_lava`, `increased_fire_burnout`, `piglins_zombify`, `snow_golem_melts`, `creaking_active`, `bees_stay_in_hive`, `monsters_burn`, `can_pillager_patrol_spawn`. Probabilidades: `surface_slime_spawn_chance`, `turtle_egg_hatch_chance`, `cat_waking_up_gift_chance`. Reglas de cama: `bed_rule`, `straw_bed_rule`, cada una un compuesto con las cadenas `can_sleep`, `can_set_spawn` (`always`, `when_dark`, `never`) y los bytes `sleep_now`, `set_spawn_now`, `destroy_on_use`, `destroy_on_leave`. Las versiones posteriores pueden añadir claves y condiciones, así que omite las que no conozcas.
+
+## live_environment_at
+
+Incluye el bioma de este bloque. Devuelve `not_found` si no hay un chunk completo. No carga chunks.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 509 | 1.135 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+
+Resultado: `bytes`. Un compuesto con las mismas claves que da `live_environment`.

@@ -163,6 +163,12 @@ These run in the global instance on any loaded world, and change that world only
 
 Unlike the [virtual border](virtual-objects.md#camera-and-border), the real one stops and hurts players.
 
+## Game features
+
+`world_game_features(world)` (API 1.135)
+
+Lists the game features enabled in a loaded world. Use `calcite.worlds.game_features(ctx, world)` to check for an experiment such as `minecraft:minecart_improvements`. `has_feature` checks host capabilities. This call has the same scopes and errors as `world_state`.
+
 ## Rules, time and weather
 
 These read any loaded world, from a region or the global instance, and need no capability. They came with API 1.23.

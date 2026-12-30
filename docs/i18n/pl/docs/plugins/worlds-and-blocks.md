@@ -163,6 +163,12 @@ Poniższe funkcje działają w instancji globalnej i dotyczą tylko wskazanego, 
 
 W odróżnieniu od [granicy wirtualnej](virtual-objects.md#camera-and-border) rzeczywista granica świata zatrzymuje graczy i zadaje im obrażenia.
 
+## Funkcje gry {#game-features}
+
+`world_game_features(world)` (API 1.135)
+
+Wylicza funkcje gry włączone we wczytanym świecie. Użyj `calcite.worlds.game_features(ctx, world)`, aby sprawdzić, czy eksperyment taki jak `minecraft:minecart_improvements` jest włączony. `has_feature` sprawdza możliwości hosta. Zakresy wywołania i błędy są takie same jak w `world_state`.
+
 ## Reguły, czas i pogoda {#rules-time-and-weather}
 
 Poniższe funkcje odczytują dane dowolnego wczytanego świata. Możesz je wywołać z regionu lub z instancji globalnej bez dodatkowych uprawnień. Są dostępne od wersji 1.23 API.

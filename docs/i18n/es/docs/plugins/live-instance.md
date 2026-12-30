@@ -488,6 +488,7 @@ Ambas cosas necesitan `modded_clients`. Sale cuando termina la llamada. Si la ll
 | --- | --- |
 | `live_worlds`, `live_world` | Los mundos abiertos, y la hora, el tiempo, la altura, la dificultad y los indicadores de uno. |
 | `live_light`, `live_biome` | La luz y el bioma en una posición. |
+| `live_environment`, `live_environment_at` | `calcite.environment.dimension(ctx, world)`, `calcite.environment.at(ctx, world, pos)`. Lee las reglas de la dimensión o incluye el bioma de un bloque. Para una cama usa la cabecera. Dormir y fijar la reaparición pueden tener condiciones distintas. La consulta no consume números aleatorios ni carga chunks. |
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Sonidos, partículas, eventos de nivel y grietas, para los jugadores cercanos. |
 | `live_game_event`, `live_explode` | Avisan a los sensores de sculk, provocan una explosión. |
 | `live_minecart_explode` | Hace explotar una vagoneta con TNT. El daño se atribuye a `igniter` o, con `none`, a quien encendió la mecha. `speed` se da en bloques por tick, y `-1.0` usa la velocidad horizontal de la propia vagoneta. Con `tnt_explodes` desactivado, devuelve false y solo retira las vagonetas con la mecha encendida. Los controladores de daño pueden ejecutarse, pero no se emite un evento `explosion` anidado. |

@@ -163,6 +163,12 @@ Disse kallene kjører i den globale instansen på en hvilken som helst innlastet
 
 I motsetning til [den virtuelle grensen](virtual-objects.md#camera-and-border) stopper og skader den faktiske grensen spillere.
 
+## Spillfunksjoner {#game-features}
+
+`world_game_features(world)` (API 1.135)
+
+Lister spillfunksjonene som er slått på i en innlastet verden. Bruk `calcite.worlds.game_features(ctx, world)` for å sjekke om et eksperiment som `minecraft:minecart_improvements` er slått på. `has_feature` sjekker hva verten støtter. Kallet har samme virkeområder og feil som `world_state`.
+
 ## Regler, tid og vær {#rules-time-and-weather}
 
 Disse leser en hvilken som helst innlastet verden, fra en region eller den globale instansen, og krever ingen kapabilitet. De kom med API 1.23.
