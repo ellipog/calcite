@@ -77,7 +77,11 @@ Admins can open **Moderation** on a post to lock the thread, hide or delete the 
 
 When `sessionStorage` is available, drafts survive reloads in the same tab and stay separate by account. Posting or choosing **Cancel** clears the draft. Titles allow 110 characters. Messages allow 4,000 characters across 100 lines, with at most two consecutive blank lines. Comments and replies have no title.
 
-For local development, use a separate store and keys. Run `calx src/directory/service.calx directory.toml` from the repository root. With the example listener, start Next from `site/` with `CALCITE_DIRECTORY_URL=http://127.0.0.1:8640 bun run dev`. Next forwards `/api/v1/*` to the directory. The Store, docs and downloads check forum status in the browser with a 750 ms timeout and a ten-second cache. A failed check leaves the links hidden. Thread pages also read the directory on the server to set the page title and return HTTP 404 for missing or inaccessible threads. Use a trusted directory URL and keep these responses out of shared caches.
+For local development, use a separate store and keys. Run `calx src/directory/service.calx directory.toml` from the repository root. With the example listener, start Next from `site/` with `CALCITE_DIRECTORY_URL=http://127.0.0.1:8640 bun run dev`. Next forwards `/api/v1/*` to the directory.
+
+The Store, docs and downloads check forum status in the browser with a four-second timeout and a ten-second cache. Links stay hidden until the first successful check. If a refresh fails, the tab keeps the last known mode so an open editor stays available. A successful `off` response hides discussions. The directory enforces access on every request.
+
+Studio and Admin are prebuilt. Forum routes check status on the server with a 750 ms timeout. Thread pages also read the directory to set the page title and return HTTP 404 for missing or inaccessible threads. Use a trusted directory URL and keep these responses out of shared caches.
 
 To test sign-in, serve both processes behind one origin. Set the directory's `public_url` to that origin with a trailing slash. Route `/auth/callback/directory` to the directory and register its full URL in both `sign_in.redirect_url` and the GitHub OAuth app. See [Store operations](../docs/store-operations.md) for the proxy and admin settings.
 

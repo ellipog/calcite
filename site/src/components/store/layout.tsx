@@ -1,6 +1,5 @@
 import type { Metadata } from 'next';
 import { notFound } from 'next/navigation';
-import { connection } from 'next/server';
 import { StoreProvider } from './context';
 import { StoreBar } from './header';
 import { isLocale } from '@/lib/i18n/config';
@@ -22,7 +21,6 @@ export type StoreLayoutProps = { children: React.ReactNode; params: Promise<{ lo
 export default async function StoreLayout({ children, params, mode }: StoreLayoutProps & { mode?: ForumMode }) {
 	const { locale } = await params;
 	if (!isLocale(locale)) notFound();
-	await connection();
 	return (
 		<div className="store">
 			<StoreProvider d={getStoreDict(locale)} forum={getForumDict(locale)} forumMode={mode} categories={CATEGORIES}>
