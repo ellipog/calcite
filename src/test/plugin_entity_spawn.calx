@@ -48,10 +48,11 @@ const SEEDS: i64 = 7919
 const MAPPED: u32 = 7777
 
 const SPAWNER: str = ##"
-import calcite.{AbiError, BlockBox, Entity, Location, RegionCtx, LOG_LEVEL_INFO, REGISTRY_DAMAGE_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_MOB_EFFECT, STATUS_BAD_ARGUMENT, STATUS_DENIED, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, Vec3}
+import calcite.{AbiError, BlockBox, Entity, Location, RegionCtx, LOG_LEVEL_INFO, REGISTRY_DAMAGE_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_MOB_EFFECT, STATUS_BAD_ARGUMENT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, Vec3}
 import calcite.attrs.{command, entity, on, plugin, task}
 import calcite.block_data.{BlockData}
 import calcite.displays.{Billboard, Brightness, DisplayContent, DisplayEdit, DisplayKind, DisplayState, Interaction, InteractionEdit, TextStyle, Transformation}
+import calcite.entity_templates.{EntityTemplate}
 import calcite.items.{Change, edit_item, new_item}
 import calcite.kit.{Event, TaskOn, Text, from_bytes, to_bytes}
 import std.nbt.{Tag}
@@ -76,6 +77,7 @@ pub struct Spawner {
     nbt: EntityNbt
     free_item: FreeItem
     displays: DisplayProbe
+    templates: TemplateProbe
 }
 
 @entity("spawner:wisp")
@@ -370,6 +372,59 @@ pub fn entity_nbt(ctx: RegionCtx, at: Vec3) -> Text {
         }
     }
     return Text.plain("entity NBT queued")
+}
+
+fn rejected_template(ctx: RegionCtx, text: String, status: i32) {
+    let err(e) = EntityTemplate.parse(ctx, text) else panic("accepted a bad template")
+    assert(e.code == status)
+}
+
+@command("template-probe")
+pub fn template_probe(ctx: RegionCtx, at: Vec3) -> Text {
+    for bad in [
+        #"{id:pig"#, #"[]"#, #"{}"#, #"{id:1}"#, #"{id:''}"#,
+        #"{id:cow,leash:[I;100,64,100]}"#, #"{id:pillager,RaidId:3}"#,
+        #"{id:pig,Pos:[0d,0d,0d]}"#, #"{id:pig,Passengers:[]}"#,
+        #"{id:pig,UUID:[I;0,0,0,1]}"#, #"{id:pig,data:[{nested:{UUID:[I;0,0,0,2]}}]}"#,
+        #"{id:pig,data:{UUIDMost:5L}}"#, #"{id:pig,data:{UUIDLeast:7L}}"#,
+        #"{id:pig,data:[{Passengers:[{id:chicken}]}]}"#, #"{id:pig,Riding:{}}"#, #"{id:pig,RootVehicle:{}}"#,
+    ] {
+        rejected_template(ctx, String(bad), STATUS_BAD_ARGUMENT)
+    }
+    let deep = "{"[".repeat(64)}0{"]".repeat(64)}"
+    rejected_template(ctx, "\{id:pig,data:{deep}\}", STATUS_BAD_ARGUMENT)
+    let padding = " ".repeat(65536)
+    rejected_template(ctx, "\{id:pig\}{padding}", STATUS_BAD_ARGUMENT)
+    rejected_template(ctx, #"{id:'minecraft:diamond_sword'}"#, STATUS_NOT_FOUND)
+
+    let world = ctx.world_by_name("minecraft:overworld")!
+    let marker = EntityTemplate.parse(ctx, #"{id:marker}"#)!
+    assert(marker.id() == "minecraft:marker" and marker.nbt()!.get("id") == some(Tag.String("minecraft:marker")))
+    var large = marker.nbt()!
+    if let Tag.Compound(fields) = mut large { fields.insert("note", Tag.String(padding)) }
+    let err(oversized) = EntityTemplate.from_nbt(ctx, large) else panic("accepted an unencodable string")
+    assert(oversized.code == STATUS_BAD_ARGUMENT)
+    let err(away) = marker.spawn(ctx, world, Vec3 { x: 4096.5, y: at.y, z: 4096.5 }) else panic("spawn outside the region")
+    assert(away.code == STATUS_OUT_OF_REGION)
+    let player = EntityTemplate.parse(ctx, #"{id:player}"#)!
+    let err(denied) = player.spawn(ctx, world, at) else panic("summoned a player")
+    assert(denied.code == STATUS_DENIED)
+
+    let original = EntityTemplate.parse(ctx, #"{id:'spawner:wisp',Tags:['kept'],'spawner:charge':7,note:'[\   '('}"#)!
+    var saved = original.nbt()!
+    let copy = EntityTemplate.from_nbt(ctx, saved)!
+    if let Tag.Compound(fields) = mut saved {
+        fields.insert("id", Tag.String("minecraft:pig"))
+        fields.insert("Tags", Tag.List([]))
+        fields.insert("UUID", Tag.IntArray([0, 0, 0, 1]))
+    }
+    let err(unsafe_tag) = EntityTemplate.from_nbt(ctx, saved) else panic("accepted a UUID")
+    assert(unsafe_tag.code == STATUS_BAD_ARGUMENT)
+    assert(copy.id() == "spawner:wisp" and copy.nbt()! == original.nbt()!)
+    let a = copy.spawn(ctx, world, at)!
+    let b = copy.spawn(ctx, world, Vec3 { x: at.x + 1.0, y: at.y, z: at.z })!
+    assert(a.raw != b.raw)
+    return Text.plain("template pair")
 }
 
 fn check_display_edits(ctx: RegionCtx, panel: Entity, item: Entity, block: Entity, button: Entity) {
@@ -981,6 +1036,19 @@ fn exercise(dir: String, runtime: String) {
         }
     }
     check(mob_swings == [String("true 1 2 9")], "a spawned pig's swing: {mob_swings}")
+    // A second region gives the template a destination this command cannot own.
+    regional.console("forceload add 4096 4096")
+    regional.tick_n(20)
+    let home = regional.server.chunk_owner_for_test(0, 0, 0)
+    let away = regional.server.chunk_owner_for_test(0, 256, 256)
+    check(home != GLOBAL and away != GLOBAL and home != away, "the template needs two regions")
+    let answer = said(mut regional, probe, "template-probe 0.5 -60 3.5")
+    check(answer.contains("template pair"), "template command: {answer}")
+    let pair = regional.server.entity_turns(0).filter(|row| row.0.kind == "spawner:wisp")
+    check(pair.len() == 2 and pair.all(|row| row.0.tags.contains("kept")), "the template lost its tags or type")
+    check(pair[0].0.id != pair[1].0.id and pair[0].0.uuid != pair[1].0.uuid, "reused a template identity")
+    check(pair.any(|row| row.0.x == 0.5) and pair.any(|row| row.0.x == 1.5), "the template overrode a location")
+    check(not faulted(mut regional), "template command faulted")
     stopped(mut regional)
     death_draws(dir.copy(), wasm)
     handover_tape(dir, runtime.copy())

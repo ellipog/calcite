@@ -199,3 +199,63 @@ int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap
 ```
 
 Resultat: `str`. Ett par `id version` per linje, uten byggmetadata. Hopp over det en rad har etter dem, for senere versjoner kan legge til mer. Tom hvis ingen plugins er aktive.
+
+## server_ticking_worlds
+
+Om dette kallet kjører mens serveren er midt i tikket til en verden, uansett hvilken. Et fryst tikk teller også. Nøstede kall ser samme fase. Både `tick_start` og `tick_end` kjører utenfor den.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 499 | 1.121 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
+```
+
+Returnerer 1 for ja og 0 for nei.
+
+## server_pause_hold
+
+Bestemmer om denne pluginen hindrer pause på tom server. Bruk `on_load`, en global kommando eller en global oppgave. Ellers returneres `wrong_phase`, også i en kommando fra en `live`-plugin, som heller kan planlegge en global oppgave. Bare den siste forespørselen i et vellykket kall gjelder. En ukjent kommando eller en kommando som melder feil, endrer ingenting. Forespørselen bortfaller når pluginen deaktiveres eller erstattes.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 500 | 1.123 | global, server, live | `pause_hold` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t ticks);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `ticks` | `u32` | Hvor mange servertikk forespørselen gjelder, eller en verdi fra `PauseHold`. Erstatter det som er igjen av denne pluginens forrige forespørsel, og påvirker ikke andres. |
+
+Returnerer 0 når kallet lykkes.
+
+## server_paused
+
+Viser siste avgjørelse om pause på tom server. Avlesning endrer ikke nedtellingen. En forespørsel gjelder fra neste avgjørelse. Verdien er uavhengig av `/tick freeze`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 501 | 1.123 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_server_paused(uint64_t ctx);
+```
+
+Returnerer 1 for ja og 0 for nei.
+
+## network_servers
+
+Serverne i nettverket denne serveren er med i, den selv medregnet, i samme rekkefølge som i `network.toml`. Tom for en server som ikke er med i et nettverk.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En navnløs NBT-liste med compounds, én for hver server: strengene `id` og `name`, og bytene `entry` og `here`, som er 1 for serveren nye spillere kommer til og for denne.

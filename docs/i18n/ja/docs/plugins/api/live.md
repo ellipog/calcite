@@ -440,7 +440,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 
 ## live_game_event
 
-スカルクセンサーなどのリスナーにゲームイベントを知らせます。
+スカルクセンサーなどのリスナーに、ゲームまたはプラグインのゲームイベントを知らせます。サーバーが知らないイベントや通知の設定がないイベントには `not_found`、ワールドのブロックデータの準備ができる前は `wrong_phase` を返します。チャンクが読み込まれていない場所では成功しますが、誰にも届きません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -774,7 +774,7 @@ int32_t calcite_v1_live_entity_motion(uint64_t ctx, uint64_t entity, const uint8
 
 ## live_entity_set
 
-エンティティの数値を 1 つ設定します。
+エンティティの書き込み可能な数値を設定します。読み取り専用フィールドに書き込むと `unsupported` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1136,7 +1136,7 @@ int32_t calcite_v1_live_player_cooldown(uint64_t ctx, uint64_t player, uint32_t 
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
 | `item` | `u32` | アイテムの実行時 ID。 |
-| `ticks` | `i32` | 今から何ティックか。そのままにするには -1。 |
+| `ticks` | `i32` | 今から何ティックか。そのままにするには -1。終了時点が時計の範囲を超える場合は `bad_argument`。 |
 
 件数を返します。 呼び出し前に残っていたティック数。
 
@@ -1301,7 +1301,7 @@ int32_t calcite_v1_live_menu_close(uint64_t ctx, uint64_t player);
 
 ## live_container
 
-ある位置のブロックのコンテナ。チェストなどで、ラージチェストでは両方を含みます。なければ `not_found` を返します。定義に `container` と `container_shared` があるほかのプラグインのブロックにも使え、ホッパーのときと同じようにそのプラグインのライブインスタンスが応答します。スロットの数を返します。プラグイン自身のコンテナの場合と、このプラグイン自身がそうした呼び出しに応答している間のほかのプラグインのコンテナの場合は、`not_found` を返します。別のプラグインのコンテナに到達できるのはプラグイン API 1.64 からです。古いサーバーに対応する呼び出し側は、先に `abi_version()` が少なくとも `0x10040`（1.64）であることを確認してください。
+ある位置のブロックのコンテナ。チェストなどで、ラージチェストでは両方を含みます。なければ `not_found` を返します。定義に `container` と `container_shared` があるほかのプラグインのブロックにも使え、ホッパーのときと同じようにそのプラグインのライブインスタンスが応答します。スロットの数を返します。プラグイン自身のコンテナの場合と、このプラグイン自身がそうした呼び出しに応答している間のほかのプラグインのコンテナの場合は、`not_found` を返します。別のプラグインのコンテナに到達できるのはプラグイン API 1.64 からです。古いサーバーに対応する呼び出し側は、先に `abi_version()` が少なくとも `0x10040`（1.64）であることを確認してください。この呼び出しとほかのコンテナの呼び出しは、ほかのプラグインに使えるティック内の時間を使い切っていて相手のプラグインに問い合わせなかった場合は `budget_exceeded` を、問い合わせたものの失敗した場合は `service_failed` を返します。`api_version` が 1.138 より前のプラグインには、どちらも `not_found` が返ります。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ int32_t calcite_v1_live_container_read(uint64_t ctx, uint64_t world, int32_t x, 
 
 ## live_container_set
 
-コンテナのスロットを設定し、それを見ているものに知らせます。ほかのプラグインがそれを、またはラージチェストのどちらかの半分を保護していれば `conflict`。コンテナの持ち主のプラグインがスタックを受け取れなかった場合も `not_found` を返しますが、失敗する前にすでにスタックを入れている場合があります。
+コンテナのスロットを設定し、それを見ているものに知らせます。ほかのプラグインがそれを、またはラージチェストのどちらかの半分を保護していれば `conflict`。コンテナの持ち主のプラグインがスタックを受け取れなかった場合は `service_failed` を返しますが、失敗する前にすでにスタックを入れている場合があります。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2409,7 +2409,7 @@ int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_
 
 ## live_storage_read
 
-ある位置にあるほかのプラグインのリソースストレージを、面を通して読み取ります。Fabric の Transfer API が `Storage<T>` を読むのと同じ形です。定義に `storage: 1b` があるブロックだけに届き、そのライブインスタンスが `storage_read` に応答します。その種類のストレージがない、ブロックのインスタンスが応答しない、3 つ目のプラグインのストレージに届いてしまう、リソース ID が不明、またはほかのプラグインのストレージに使えるティック内の時間を使い切った場合は `not_found` を返します。プラグイン自身のストレージとバニラのブロックも `not_found` です。プラグイン API 1.69 から使えます。古いサーバーに対応する呼び出し側は、先に `abi_version()` が少なくとも `0x10045` であることを確認してください。
+ある位置にあるほかのプラグインのリソースストレージを、面を通して読み取ります。Fabric の Transfer API が `Storage<T>` を読むのと同じ形です。定義に `storage: 1b` があるブロックだけに届き、そのライブインスタンスが `storage_read` に応答します。その種類のストレージがない、または 3 つ目のプラグインのストレージに届いてしまう場合は `not_found`、ほかのプラグインに使えるティック内の時間を使い切っていてブロックのインスタンスに問い合わせなかった場合は `budget_exceeded`、問い合わせたものの失敗したか、ありえない応答をした場合は `service_failed` を返します。プラグイン自身のストレージとバニラのブロックも `not_found` です。プラグイン API 1.69 から使えます。古いサーバーに対応する呼び出し側は、先に `abi_version()` が少なくとも `0x10045` であることを確認してください。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2432,7 +2432,7 @@ int32_t calcite_v1_live_storage_read(uint64_t ctx, uint64_t world, int32_t x, in
 
 ## live_storage_move
 
-ある位置にあるほかのプラグインのストレージにリソースを入れるか、そこから取り出します。Fabric の Transfer API の `Storage.insert` と `Storage.extract` と同じです。定義に `storage: 1b` があるブロックだけに届き、そのライブインスタンスが `storage_move` に応答します。リソースとコンポーネントが同じものだけが移動します。`simulate` が true なら何も変更せず、移動するはずの量だけを返します。量が負、面が 6 より大きい、種類やリソースが不明、バリアントの形式が不正、またはアイテムや液体のバリアントが空の場合は `bad_argument`、実際の移動でブロックがほかのプラグインに保護されている場合は `conflict`、そのストレージがない、ブロックのインスタンスが失敗した、3 つ目のプラグインのストレージに届いてしまう、またはティック内で使える時間を使い切った場合は `not_found` を返します。オーナーがリソースを移動してから失敗することがあり、それを取り消すトランザクションはありません。プラグイン自身のストレージとバニラのブロックは `not_found` です。プラグイン API 1.69 から使えます。古いサーバーに対応する呼び出し側は、先に `abi_version()` が少なくとも `0x10045` であることを確認してください。
+ある位置にあるほかのプラグインのストレージにリソースを入れるか、そこから取り出します。Fabric の Transfer API の `Storage.insert` と `Storage.extract` と同じです。定義に `storage: 1b` があるブロックだけに届き、そのライブインスタンスが `storage_move` に応答します。リソースとコンポーネントが同じものだけが移動します。`simulate` が true なら何も変更せず、移動するはずの量だけを返します。量が負、面が 6 より大きい、種類やリソースが不明、バリアントの形式が不正、またはアイテムや液体のバリアントが空の場合は `bad_argument`、実際の移動でブロックがほかのプラグインに保護されている場合は `conflict`、そのストレージがない、または 3 つ目のプラグインのストレージに届いてしまう場合は `not_found`、ほかのプラグインに使えるティック内の時間を使い切っていて何も移動しなかった場合は `budget_exceeded`、ブロックのインスタンスに問い合わせたものの失敗した場合は `service_failed` を返します。失敗する前にリソースを移動していることがあり、それを取り消すトランザクションはありません。何かを取り出した呼び出しの後は、別の場所に入れたり元に戻したりできるように、続く 2 回の入れる呼び出しはティック内の時間を理由に拒否されません。プラグイン自身のストレージとバニラのブロックは `not_found` です。プラグイン API 1.69 から使えます。古いサーバーに対応する呼び出し側は、先に `abi_version()` が少なくとも `0x10045` であることを確認してください。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2481,7 +2481,7 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 
 ## live_entity_get
 
-`live_entity_set` が設定するエンティティの数値を 1 つ読み取ります。現在読み取れるのは `fishing_max_distance` だけで、ほかは `unsupported` を返します。その数値を持たないエンティティや存在しない数値には `bad_argument`、もういないエンティティには `stale_handle` を返します。
+`fishing_max_distance`、`air_drag`、`default_gravity`、`gravity` を読み取ります。その他の既知のフィールドや取得できない運動値には `unsupported`、未知のフィールドや釣り針以外に対する糸の長さの照会には `bad_argument`、存在しないエンティティには `stale_handle` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2708,3 +2708,210 @@ int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid,
 | `fluid` | `u32` | 液体の実行時 ID。 |
 
 結果: `bytes`. 名前のないバイナリ NBT のコンパウンド。`translation_key`（String）はクライアントが名前の翻訳に使うキー、`block` と `bucket`（Long）はブロックとバケツのアイテムの `registry_entry` ハンドルで、なければ省かれます。`tick_rate`（Int）は 1 段ごとのティック数、`spread`（Int）は平地で流れるブロック数、`slope_distance`（Int）は下り口を探す距離、`source_conversion`（Byte、0 か 1）は 2 つの水源が 3 つ目を作るかどうか、`physics`（String）は `none`、`water`、`lava` のいずれか、`fall_distance`（Float）は中で動くたびに残る落下距離の割合です。後のバージョンでキーや `physics` の種類が増えることがあります。
+
+## live_sign_editor
+
+読み込み済みの看板の編集権を持つプレイヤーです。送信されたテキストには引き続きサーバーのチェックが適用されます。編集者がいない場合と看板が読み込まれていない場合は `not_found` です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 490 | 1.105 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 看板のあるワールド。 |
+| `x` | `i32` | ブロックの X 座標。 |
+| `y` | `i32` | ブロックの Y 座標。 |
+| `z` | `i32` | ブロックの Z 座標。 |
+
+結果: [`layout:Uuid`](types.md#uuid). 編集者の UUID。
+
+## live_sign_editor_set
+
+建築できる近くのプレイヤーのために看板を予約するか、予約を解除します。予約には両面が編集可能で、ハニカムで固定されていないことが必要です。保護や他の編集者との競合は `conflict`、拒否は `denied` です。0 を渡すと、だれの予約でも解除されます。先に `live_sign_editor` で自分のプレイヤーの予約か確認してください。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 491 | 1.105 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 看板のあるワールド。 |
+| `x` | `i32` | ブロックの X 座標。 |
+| `y` | `i32` | ブロックの Y 座標。 |
+| `z` | `i32` | ブロックの Z 座標。 |
+| `player` | [`handle:player`](README.md#handles) | このワールドでオンラインのプレイヤー。解除するには 0。 ヌルハンドルを指定できます。 |
+
+成功時は 0 を返します。
+
+## live_explode_with_source
+
+発生元を指定して爆発を起こします。他のプラグインは爆発をキャンセルしたり、威力を変えたり、ブロックを破壊対象から外したりできます。中心のチャンクは読み込み済みである必要があります。爆発した場合は true、爆発しなかった場合（たいていはキャンセルされたとき）は false を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 496 | 1.118 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len, uint32_t flags);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 中心位置。 |
+| `power` | `f32` | 0 から 128 までの威力。TNT は 4 です。 |
+| `fire` | `bool` | 火を残すかどうか。 |
+| `blocks` | [`enum:LiveExplosion`](types.md#liveexplosion) | ブロックに与える影響。 |
+| `source` | [`handle:entity`](README.md#handles) | 爆発を起こしたエンティティ。 |
+| `damage` | `str` | ダメージタイプの ID。空なら爆発自身のもの。 |
+| `flags` | `u32` | `LiveExplodeFlag` のビット。ほかのビットは `bad_argument` になります。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_score_triggerable
+
+スコアの保持者が `/trigger` を使えるか確認します。スコアがない場合、ロック中の場合、基準が異なる場合は false を返します。目的がなければ `not_found`、保持者名が空か、送信または保存できない長さなら `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.124 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_score_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `objective` | `str` | 目的の名前。 |
+| `holder` | `str` | プレイヤー名またはその他のスコア保持者の名前。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_score_set_triggerable
+
+保持者が `/trigger` を使えるかどうかが変わった場合に true を返します。スコアがなければ、解除では 0 で作成し、ロックでは何もしません。基準が `trigger` 以外なら `conflict`、目的がなければ `not_found`、保持者名が空か、送信または保存できない長さなら `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 503 | 1.124 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `objective` | `str` | 目的の名前。 |
+| `holder` | `str` | プレイヤー名またはその他のスコア保持者の名前。 |
+| `triggerable` | `bool` | true で `/trigger` を 1 回許可し、false でスコアをロックします。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_player_stack_cooldown
+
+スタックが使うグループのクールダウンをプレイヤーごとに読み取るか変更します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 505 | 1.129 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `stack` | `bytes` | 空でないライブスタック。空または無効な場合は `bad_argument`。 |
+| `ticks` | `i32` | 今からのティック数。0 で解除し、-1 で読み取ります。終了時点が時計の範囲を超える場合は `bad_argument`。 |
+
+件数を返します。 呼び出し前に残っていたティック数。
+
+## live_environment
+
+現在の時刻と天候で、バイオームの上書き前のディメンションのルールを読みます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 508 | 1.135 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_environment(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ロード済みワールド。 |
+
+結果: `bytes`. NBT コンパウンド。フラグはバイト、確率は浮動小数点数です。`infiniburn` はブロックタグ名で、省略される場合があります。2 種類のベッドのルールは睡眠、リスポーン地点の設定、破壊の条件を示します。フラグ: `dark`, `can_start_raid`, `water_evaporates`, `respawn_anchor_works`, `nether_portal_spawns_piglin`, `fast_lava`, `increased_fire_burnout`, `piglins_zombify`, `snow_golem_melts`, `creaking_active`, `bees_stay_in_hive`, `monsters_burn`, `can_pillager_patrol_spawn`。確率: `surface_slime_spawn_chance`, `turtle_egg_hatch_chance`, `cat_waking_up_gift_chance`。ベッドのルール: `bed_rule`, `straw_bed_rule`。それぞれ、文字列 `can_sleep`, `can_set_spawn`（`always`, `when_dark`, `never`）とバイト `sleep_now`, `set_spawn_now`, `destroy_on_use`, `destroy_on_leave` を持つコンパウンドです。今後のバージョンでキーや条件が追加されることがあるため、知らないものは読み飛ばしてください。
+
+## live_environment_at
+
+このブロックのバイオームも反映します。完全なチャンクがなければ `not_found` を返します。チャンクは読み込みません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 509 | 1.135 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ロード済みワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+
+結果: `bytes`. `live_environment` が返すものと同じキーを持つコンパウンド。
+
+## live_entity_sounds
+
+無音のエンティティでも音を取得できます。音の再生、状態の変更、乱数の消費はありません。`ambient` は現在の状態に応じた鳴き声を返し、ランダムに選ぶ場合は通常の鳴き声を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 521 | 1.143 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | ライブのエンティティ。 |
+| `damage` | `str` | プレイヤーの被ダメージ音の選択とオオカミの鎧の判定に使うダメージの種類。未知の種類では `not_found` を返します。 |
+
+結果: `bytes`. NBT 複合タグには必ず `source`（Int、`SoundSource` の値）、`step_from_block`（Byte、0 または 1）、音の ID `swim`、`splash`、`fast_splash`（String）が入ります。任意の String 型の ID は `small_fall`、`big_fall`、`hurt`、`death`、`step`、`ambient`、`celebrate`、`bucket` です。利用できない音や無効な音は省略します。`step` がない場合、1 なら足元のブロックで足音が決まり、0 なら通常の足音はありません。`volume`（Float）と `ambient_interval`（Int、ティック単位）は Mob のみにあり、マネキンにはどちらもありません。後から追加された未知のキーは無視してください。
+
+## live_clip_hits
+
+元の両端点を使い、各軸で最大 4096 ブロックまで `live_clip` と同じ順序でマスをたどります。同じマスでブロックと液体の両方に当たると、両方の交点を近い順に返します。距離が完全に等しい場合はブロックが先です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 523 | 1.144 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `from` | [`layout:Vec3`](types.md#vec3) | 始点。 |
+| `to` | [`layout:Vec3`](types.md#vec3) | 終点。 |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | 各ブロックのどの形を数えるか。 |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | どの液体を数えるか。 |
+
+結果: [`layouts:LiveRayHit`](types.md#liverayhit). 交点ごとに `LiveRayHit` を 1 件返します。液体を対象外にするとブロックの交点だけになります。交点がない場合や長さ 0 の線分では空のリストを返します。

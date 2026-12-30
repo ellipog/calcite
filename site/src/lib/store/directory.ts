@@ -48,6 +48,7 @@ export const CAPABILITIES = {
 	live: 'trusted',
 	ore_settings: 'owner',
 	broadcast_filter: 'owner',
+	pause_hold: 'owner',
 } as const;
 export type Capability = keyof typeof CAPABILITIES;
 

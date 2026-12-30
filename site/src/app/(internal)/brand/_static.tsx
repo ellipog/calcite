@@ -2,7 +2,7 @@ import { Panel, Rules } from '@/components/ui/text';
 import { Sub } from '@/components/ui/sub';
 import { CodeBlock } from '@/components/ui/overlay';
 import { DATA } from '@/lib/data';
-import { contrast, INK, PAPER } from '@/lib/dither/math';
+import { contrast, DARK_INK, DARK_PAPER, INK, PAPER, rgb } from '@/lib/dither/math';
 import { cn } from '@/lib/cn';
 import { Cap, H3, Section } from './_parts';
 
@@ -49,20 +49,27 @@ const TINT: Record<number, string> = { 6: 'tint-6', 12: 'tint-12', 25: 'tint-25'
 export { TINT };
 
 // The text blues, in globals.css as --text-color-*: solid, for text only, never a fill.
-const TEXT: { name: string; cls: string; hex: string; role: string; sample: string; font: 'display' | 'text' | 'mono' }[] = [
-	{ name: 'cobalt', cls: 'text-ink', hex: '#1838D0', role: 'the mark, the name, headings, links, labels, buttons, numbers; code keywords', sample: 'calcite', font: 'display' },
-	{ name: 'deep', cls: 'text-deep', hex: '#1A2766', role: 'running text: paragraphs, list items, table cells; code', sample: 'World generation runs on worker threads.', font: 'text' },
-	{ name: 'soft', cls: 'text-soft', hex: '#4A5689', role: 'secondary text, captions; code punctuation', sample: 'on our benchmark machine', font: 'text' },
-	{ name: 'faint', cls: 'text-faint', hex: '#5F6A99', role: 'code comments, asides', sample: '// players come first', font: 'mono' },
-	{ name: 'ice', cls: 'text-ice', hex: '#006E7A', role: 'code strings', sample: '"homes.use"', font: 'mono' },
-	{ name: 'sky', cls: 'text-sky', hex: '#0868C8', role: 'code numbers, literals, constants, annotations, flags', sample: '@save 25565 true', font: 'mono' },
-	{ name: 'indigo', cls: 'text-indigo', hex: '#3D3BC9', role: 'code types', sample: 'Player Location', font: 'mono' },
+const TEXT: { name: string; cls: string; hex: string; dark: string; role: string; sample: string; font: 'display' | 'text' | 'mono' }[] = [
+	{ name: 'cobalt', cls: 'text-ink', hex: INK, dark: DARK_INK, role: 'the mark, the name, headings, links, labels, buttons, numbers; code keywords', sample: 'calcite', font: 'display' },
+	{ name: 'deep', cls: 'text-deep', hex: '#1A2766', dark: '#D6DCFA', role: 'running text: paragraphs, list items, table cells; code', sample: 'World generation runs on worker threads.', font: 'text' },
+	{ name: 'soft', cls: 'text-soft', hex: '#4A5689', dark: '#A2ACD9', role: 'secondary text, captions; code punctuation', sample: 'on our benchmark machine', font: 'text' },
+	{ name: 'faint', cls: 'text-faint', hex: '#5F6A99', dark: '#8A94C4', role: 'code comments, asides', sample: '// players come first', font: 'mono' },
+	{ name: 'ice', cls: 'text-ice', hex: '#006E7A', dark: '#6FD6E0', role: 'code strings', sample: '"homes.use"', font: 'mono' },
+	{ name: 'sky', cls: 'text-sky', hex: '#0868C8', dark: '#72B8FF', role: 'code numbers, literals, constants, annotations, flags', sample: '@save 25565 true', font: 'mono' },
+	{ name: 'indigo', cls: 'text-indigo', hex: '#3D3BC9', dark: '#BBABFF', role: 'code types', sample: 'Player Location', font: 'mono' },
 ];
 const SET = {
 	display: 'font-display text-[22px] font-semibold tracking-tight',
 	text: 'text-[17px]',
 	mono: 'font-mono text-[15px]',
 };
+
+const SWATCHES = [
+	{ name: 'Cobalt', bg: INK, on: PAPER, role: 'the one ink' },
+	{ name: 'Paper', bg: PAPER, on: INK, role: 'everything else' },
+	{ name: 'Cobalt, dark', bg: DARK_INK, on: DARK_PAPER, role: 'the ink of the dark theme' },
+	{ name: 'Navy', bg: DARK_PAPER, on: DARK_INK, role: 'the paper of the dark theme' },
+];
 
 // from the homes sample plugin, plugins/samples/homes/homes.calx
 const SAMPLE = `region {
@@ -84,26 +91,18 @@ export function Colour() {
 		<Section id="colour" n={3} name="Colour" title="Cobalt on paper." lead="One ink on paper for everything drawn: every lighter blue in a fill or a picture is one of the densities below. Text alone has a few more blues, solid, so a long page reads easily and code can be told apart.">
 
 			<div className="grid grid-cols-1 rule sm:grid-cols-2">
-				<div className="flex min-h-[220px] flex-col justify-between bg-ink p-[22px] text-paper">
-					<b className="font-display text-[40px] leading-none font-extrabold tracking-title">Cobalt</b>
-					<span className="font-mono text-[13px] leading-[1.7]">
-						#1838D0
-						<br />
-						rgb 24 56 208
-						<br />
-						the one ink
-					</span>
-				</div>
-				<div className="flex min-h-[220px] flex-col justify-between p-[22px]">
-					<b className="font-display text-[40px] leading-none font-extrabold tracking-title">Paper</b>
-					<span className="font-mono text-[13px] leading-[1.7]">
-						#F8F8F5
-						<br />
-						rgb 248 248 245
-						<br />
-						everything else
-					</span>
-				</div>
+				{SWATCHES.map((s) => (
+					<div key={s.name} className="flex min-h-[220px] flex-col justify-between p-[22px]" style={{ background: s.bg, color: s.on }}>
+						<b className="font-display text-[40px] leading-none font-extrabold tracking-title text-current">{s.name}</b>
+						<span className="font-mono text-[13px] leading-[1.7]">
+							{s.bg}
+							<br />
+							rgb {rgb(s.bg).join(' ')}
+							<br />
+							{s.role}
+						</span>
+					</div>
+				))}
 			</div>
 			<Sub>Densities · levels of the 8×8 matrix</Sub>
 			<div className="grid grid-cols-5 rule md:grid-cols-10">
@@ -122,12 +121,12 @@ export function Colour() {
 			<div className="flex flex-wrap items-stretch gap-5">
 				<div className="flex-[1_1_220px] rule px-5 py-[18px]">
 					<span className="note">cobalt on paper</span>
-					<b className="mt-2 mb-1.5 block font-display text-[44px] leading-none font-extrabold tracking-[-0.03em]">{contrast(INK, PAPER).toFixed(1)} : 1</b>
+					<b className="mt-2 mb-1.5 block font-display text-[44px] leading-none font-extrabold tracking-[-0.03em]">{contrast(INK, PAPER).toFixed(1)} : 1 <span className="text-2xl">dark {contrast(DARK_INK, DARK_PAPER).toFixed(1)}</span></b>
 					<span className="note">AAA for text at any size</span>
 				</div>
 				<div className="flex-[1_1_220px] border border-ink bg-ink px-5 py-[18px] text-paper">
 					<span className="note">paper on cobalt</span>
-					<b className="mt-2 mb-1.5 block font-display text-[44px] leading-none font-extrabold tracking-[-0.03em]">{contrast(PAPER, INK).toFixed(1)} : 1</b>
+					<b className="mt-2 mb-1.5 block font-display text-[44px] leading-none font-extrabold tracking-[-0.03em]">{contrast(PAPER, INK).toFixed(1)} : 1 <span className="text-2xl">dark {contrast(DARK_PAPER, DARK_INK).toFixed(1)}</span></b>
 					<span className="note">reversed text and buttons</span>
 				</div>
 				<div className="grid flex-[1_1_220px] content-start justify-items-start gap-2 rule px-5 py-[18px] tint-25">
@@ -143,6 +142,8 @@ export function Colour() {
 						<div className="font-mono text-xs leading-[1.6]">
 							<b className="block font-medium">{t.name}</b>
 							{t.hex} · {contrast(t.hex, PAPER).toFixed(1)} : 1
+							<br />
+							{t.dark} · {contrast(t.dark, DARK_PAPER).toFixed(1)} : 1 dark
 						</div>
 						<div className={cn('min-w-0 leading-tight [overflow-wrap:anywhere]', SET[t.font], t.cls)}>{t.sample}</div>
 						<p className="text-sm leading-normal text-soft">{t.role}</p>

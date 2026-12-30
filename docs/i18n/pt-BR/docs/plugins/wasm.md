@@ -97,7 +97,7 @@ O [guia de configuração](../guide/configuration.md#plugins) explica `trusted-p
 
 ## Capacidades {#capabilities}
 
-Um plugin WASM pede capacidades em `plugin.toml` e as recebe pelas mesmas regras que um nativo (veja [Recursos e capacidades](../../plugins/api/HOST_API.md#features-and-capabilities)). Por padrão, um plugin recebe as capacidades que pede, exceto `ore_settings` e as listadas em `deny` em `plugins/capabilities.toml`. Com `require-trusted-plugins=true`, recebe as concedidas a pedido, mais o que `plugins/capabilities.toml` concede. Nesse modo, um ID em `trusted-plugins` recebe todas as capacidades que pede, exceto `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `broadcast_filter`, `ore_settings`, `mine_as_player` e `protect_mining`, em WASM como de forma nativa.
+Um plugin WASM pede capacidades em `plugin.toml` e as recebe pelas mesmas regras que um nativo (veja [Recursos e capacidades](../../plugins/api/HOST_API.md#features-and-capabilities)). Por padrão, um plugin recebe as capacidades que pede, exceto `ore_settings`, `pause_hold` e as listadas em `deny` em `plugins/capabilities.toml`. Com `require-trusted-plugins=true`, recebe as concedidas a pedido, mais o que `plugins/capabilities.toml` concede. Nesse modo, um ID em `trusted-plugins` recebe todas as capacidades que pede, exceto `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `broadcast_filter`, `ore_settings`, `pause_hold`, `mine_as_player` e `protect_mining`, em WASM como de forma nativa.
 
 ## Wasmtime {#wasmtime}
 
@@ -108,6 +108,6 @@ O servidor abre o Wasmtime, uma biblioteca compartilhada, quando o primeiro plug
 - Acessar o sistema diretamente. Um build `wasm32` recusa na compilação `std.fs`, `std.net`, `std.process`, `std.thread`, `std.http`, `std.sqlite`, `std.c` e os outros módulos de sistema do Calx (veja o [alvo WebAssembly](https://calxlang.com/reference/command/#webassembly-wasm32) do Calx). Use as funções do host no lugar, como [dados e configuração](data-and-config.md) e [E/S assíncrona](async-io.md), com as capacidades delas.
 - Rodar em paralelo. `parallel for` roda suas voltas uma depois da outra.
 - Importar algo que não sejam as funções do host. O servidor recusa um módulo que importe de um módulo diferente de `calcite_v1`, exceto os ganchos que o próprio build do Calx adiciona.
-- Carregar um pacote de dados. A pasta `data/` de um pacote só é carregada para um plugin que roda de forma nativa e, com `require-trusted-plugins=true`, só para um confiável.
+- Carregar um pacote de dados. A pasta `data/` de um pacote só é carregada para um plugin que roda de forma nativa e, com `require-trusted-plugins=true`, só para um confiável. `data_pack_file` retorna `unsupported`.
 
 Ele também roda de forma diferente de um build nativo: `usize` tem 32 bits, `plugin-heap-mb` limita a memória de cada uma das instâncias dele, uma chamada que passa do orçamento de tempo é parada onde estiver, e, quando uma chamada é parada ou entra em pânico, perde-se o que o módulo guardava na memória entre chamadas ([Falhas](capabilities-and-budgets.md#faults)). O [guia de configuração](../guide/configuration.md#plugins) traz os detalhes.

@@ -1,9 +1,10 @@
 /// The request and saved offers of a trades provider.
 module trade_offers
 
+import abi
 import calcite.{AbiError, PROVIDER_TRADES_OP_OFFERS, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT}
 import item_nbt.{item_size_with_limit}
-import kit.{one_tag}
+import kit.{Ctx, checked, one_tag}
 import std.bytes.{u32_be, u32_le}
 import std.nbt.{Tag, encode_any}
 
@@ -64,6 +65,9 @@ pub struct TradeOffer {
     pub max_uses: i32 = 4
     pub reward_exp: bool = true
     pub special_price: i32 = 0
+    /// Keep this adjustment instead of applying reputation and Hero of
+    /// the Village when a villager opens or refreshes a trade. Demand still applies.
+    pub keep_special_price: bool = false
     pub demand: i32 = 0
     pub price_multiplier: f32 = 0.0f32
     pub xp: i32 = 1
@@ -85,6 +89,13 @@ fn number(fields: LinkedMap<String, Tag>, key: str, fallback: i32) -> i32 ! AbiE
     let tag = fields.find(key) else return fallback
     let Tag.Int(value) = tag else fail bad()
     return value
+}
+
+fn flag(fields: LinkedMap<String, Tag>, key: str, fallback: bool) -> bool ! AbiError {
+    let tag = fields.find(key) else return fallback
+    let Tag.Byte(value) = tag else fail bad()
+    if value != 0i8 and value != 1i8 { fail bad() }
+    return value == 1i8
 }
 
 fn key_ok(name: String) -> bool {
@@ -155,6 +166,31 @@ impl TradeOffer {
         return TradeOffer { buy: buy.copy(), sell: sell.copy() }
     }
 
+    /// Copy the first cost with demand, the saved adjustment and the
+    /// effective stack limit applied. No stock or inventory changes.
+    pub fn adjusted_buy<C: Ctx>(self, ctx: C) -> TradeItem ! AbiError {
+        return try self.quote(ctx, false, 0, -1)
+    }
+
+    /// Copy the first cost as a villager would price it for this customer.
+    /// Pass the hero amplifier (0 to 255) or none for no effect.
+    /// Accept the weighted gossip total directly. Villagers use its low 32 bits.
+    pub fn villager_buy<C: Ctx>(self, ctx: C, reputation: i64, hero: i32? = none) -> TradeItem ! AbiError {
+        if let level = hero {
+            if level < 0 or level > 255 { fail invalid() }
+        }
+        return try self.quote(ctx, true, i32.wrap(reputation), hero ?? -1)
+    }
+
+    fn quote<C: Ctx>(self, ctx: C, villager: bool, reputation: i32, hero: i32) -> TradeItem ! AbiError {
+        let bytes = try write_offers([self.copy()])
+        var amount = 0
+        _ = try checked(abi.trade_price(ctx.token_of(), bytes, villager, reputation, hero, mut amount))
+        var cost = self.buy.copy()
+        cost.count = amount
+        return cost
+    }
+
     fn valid(self) -> bool {
         return self.uses >= 0 and self.uses <= 1000000 and self.max_uses > 0 and self.max_uses <= 1000000 and
             self.xp >= 0 and self.xp <= 1000000 and self.special_price >= -1000000 and self.special_price <= 1000000 and
@@ -172,11 +208,8 @@ impl TradeOffer {
         offer.special_price = try number(fields, "specialPrice", offer.special_price)
         offer.demand = try number(fields, "demand", offer.demand)
         offer.xp = try number(fields, "xp", offer.xp)
-        if let tag = fields.find("rewardExp") {
-            let Tag.Byte(value) = tag else fail bad()
-            if value != 0i8 and value != 1i8 { fail bad() }
-            offer.reward_exp = value == 1i8
-        }
+        offer.reward_exp = try flag(fields, "rewardExp", true)
+        offer.keep_special_price = try flag(fields, "calcite:keep_special_price", false)
         if let tag = fields.find("priceMultiplier") {
             let Tag.Float(value) = tag else fail bad()
             offer.price_multiplier = value
@@ -199,6 +232,9 @@ impl TradeOffer {
         if self.uses != 0 or fields.contains("uses") { fields.insert("uses", Tag.Int(self.uses)) }
         if self.max_uses != 4 or fields.contains("maxUses") { fields.insert("maxUses", Tag.Int(self.max_uses)) }
         if not self.reward_exp or fields.contains("rewardExp") { fields.insert("rewardExp", Tag.Byte(if self.reward_exp { 1i8 } else { 0i8 })) }
+        if self.keep_special_price or fields.contains("calcite:keep_special_price") {
+            fields.insert("calcite:keep_special_price", Tag.Byte(if self.keep_special_price { 1i8 } else { 0i8 }))
+        }
         if self.special_price != 0 or fields.contains("specialPrice") { fields.insert("specialPrice", Tag.Int(self.special_price)) }
         if self.demand != 0 or fields.contains("demand") { fields.insert("demand", Tag.Int(self.demand)) }
         if self.price_multiplier != 0.0f32 or fields.contains("priceMultiplier") { fields.insert("priceMultiplier", Tag.Float(self.price_multiplier)) }

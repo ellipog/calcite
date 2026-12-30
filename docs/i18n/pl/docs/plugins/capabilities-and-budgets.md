@@ -18,7 +18,7 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-Domyślnie (`require-trusted-plugins=false`) Calcite przyznaje znane uprawnienia z pliku `plugin.toml` z wyjątkiem [`ore_settings`](data-and-config.md#server-ore-settings) i uprawnień wymienionych w `deny` w pliku `plugins/capabilities.toml`. Właściciel serwera musi jawnie przyznać `ore_settings` nawet zaufanej wtyczce. Dla tego uprawnienia `deny` ma pierwszeństwo przed `grant`. Jeśli wtyczka automatycznie otrzyma rozszerzone uprawnienia, których operator sam jej wcześniej nie przyznał, Calcite wypisze je w dzienniku przy starcie. Są to uprawnienia spoza grupy 9 podstawowych.
+Domyślnie (`require-trusted-plugins=false`) Calcite przyznaje znane uprawnienia z pliku `plugin.toml` z wyjątkiem [`ore_settings`](data-and-config.md#server-ore-settings), `pause_hold` i uprawnień wymienionych w `deny` w pliku `plugins/capabilities.toml`. Właściciel serwera musi jawnie przyznać `ore_settings` i `pause_hold` nawet zaufanej wtyczce. Dla obu uprawnień `deny` ma pierwszeństwo przed `grant`. Jeśli wtyczka automatycznie otrzyma rozszerzone uprawnienia, których operator sam jej wcześniej nie przyznał, Calcite wypisze je w dzienniku przy starcie. Są to uprawnienia spoza grupy 9 podstawowych.
 
 Aby włączyć tryb ścisły, ustaw `require-trusted-plugins=true` w pliku `calcite.properties`. W tym trybie serwer przyznaje na żądanie 9 z 36 uprawnień. Pozostałe 27 musi przyznać operator w pliku `plugins/capabilities.toml`. Wpis na liście `deny` odbiera uprawnienie.
 
@@ -28,11 +28,28 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-W trybie ścisłym wtyczka o identyfikatorze z listy `trusted-plugins` otrzymuje na żądanie wszystkie uprawnienia z dziesięcioma wyjątkami. Uprawnienia `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `broadcast_filter`, `ore_settings`, `mine_as_player` i `protect_mining` nadal trzeba przyznać jawnie. System uprawnień nie izoluje kodu natywnego w piaskownicy. W [dokumentacji API](api/README.md#capabilities) sprawdzisz, które uprawnienia wtyczki otrzymują na żądanie. Przy ustawieniu `require-trusted-plugins=true` serwer uwzględnia zgodę dostawcy uprawnień na wykonanie wbudowanego polecenia Minecrafta tylko wtedy, gdy sama wtyczka ma uprawnienie `session_op`. Odmowa obowiązuje zawsze.
+W trybie ścisłym wtyczka o identyfikatorze z listy `trusted-plugins` otrzymuje na żądanie wszystkie uprawnienia z jedenastoma wyjątkami. Uprawnienia `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `broadcast_filter`, `ore_settings`, `pause_hold`, `mine_as_player` i `protect_mining` nadal trzeba przyznać jawnie. System uprawnień nie izoluje kodu natywnego w piaskownicy. W [dokumentacji API](api/README.md#capabilities) sprawdzisz, które uprawnienia wtyczki otrzymują na żądanie. Przy ustawieniu `require-trusted-plugins=true` serwer uwzględnia zgodę dostawcy uprawnień na wykonanie wbudowanego polecenia Minecrafta tylko wtedy, gdy sama wtyczka ma uprawnienie `session_op`. Odmowa obowiązuje zawsze.
 
 Serwer wczyta wtyczkę, nawet jeśli nie otrzymała wszystkich wymaganych uprawnień. W konsoli zobaczysz, których jej brakuje. Dla każdego z nich `has_capability` zwróci fałsz, a każda funkcja wymagająca tego uprawnienia zwróci `missing_capability`. Jeśli nowa wersja wtyczki miałaby otrzymać inny zestaw uprawnień, serwer odmówi [ponownego wczytania wtyczki](reloading.md). Aby zmiana weszła w życie, trzeba wtedy ponownie uruchomić serwer.
 
 Jeśli błąd wyłączy wtyczkę, jej reguły `reserved_loot` nadal obowiązują. Gdy wtyczki brakuje, nie uda się jej wczytać lub nie ma uprawnienia, pojemniki pozostają bez ochrony.
+
+### Działanie serwera bez graczy {#keeping-an-empty-server-ticking}
+
+Poproś o `pause_hold` i zwróć się do właściciela o przyznanie uprawnienia w `plugins/capabilities.toml`. Aby praca trwała po wyjściu ostatniego gracza, wywołaj `server_pause_hold(PAUSE_HOLD_UNTIL_RELEASED)` w `on_load`, poleceniu globalnym lub zadaniu globalnym. Po zakończeniu wywołaj `server_pause_hold(PAUSE_HOLD_RELEASE)`. Powtórzenie żądania nie zwiększa ich liczby. Wstrzymany serwer wznowi pracę światów od następnego ticka. Gdy wycofano ostatnie żądanie i nikt nie gra, odliczanie `pause-when-empty-seconds` zaczyna się od nowa.
+
+Zamiast `PAUSE_HOLD_UNTIL_RELEASED` możesz podać liczbę ticków serwera. Żądanie wygaśnie wtedy samo. Wtyczka ma tylko jedno żądanie, więc każde wywołanie zastępuje to, co zostało z poprzedniego. Serwer zapisuje w logu początek i koniec. Wszystko to wymaga API 1.123.
+
+Świat bez graczy nadal podlega regule samej gry. Po 300 tickach jego byty i byty blokowe zatrzymują się i nie dostaje on `level_tick`. Jeśli praca ich wymaga, utrzymuj wczytany chunk tego świata poleceniem `/forceload`.
+
+`server_paused()` zwraca ostatnią decyzję o wstrzymaniu pustego serwera. Odczyt nie wpływa na odliczanie. Żądanie działa od następnej decyzji. Ta wartość jest niezależna od `/tick freeze`.
+
+```toml
+[plugins.nightwatch]
+grant = ["pause_hold"]
+```
+
+Wyłączenie wtyczki usuwa jej żądanie. Po udanym przeładowaniu lub ponownym uruchomieniu serwera wtyczka musi ponowić żądanie. Jeśli przeładowanie się nie powiedzie, pozostaje poprzednia wersja. Zmiana uprawnień wymaga ponownego uruchomienia serwera. Żądanie nie anuluje `/tick freeze` ani nie blokuje zamknięcia serwera. Dopóki trwa, serwer nie przechodzi w [głębokie uśpienie](../hosting.md#deep-sleep).
 
 ## Budżety czasu {#budgets}
 
@@ -53,11 +70,12 @@ Gdy wtyczka wyczerpie budżet na dany tick, serwer pomija jej kolejne wywołania
 
 Serwer ma własny limit czasu na zakończenie ticka, niezależny od budżetu wtyczki. Limit ten nie dotyczy poleceń wydanych z konsoli lub przez RCON. Serwer wykonuje je nawet wtedy, gdy tick już się opóźnia. Jeśli limit czasu serwera przerwie wywołanie, zanim wtyczka wyczerpie swój budżet, host odrzuci oczekujące zmiany z tego wywołania. Takie przerwanie nie liczy się jako awaria i nie powoduje wyłączenia wtyczki. Podczas odtwarzania serwer przerwie wywołanie w zarejestrowanym miejscu. Na serwerze, który nie nadąża, wtyczki nadal mają do dyspozycji pierwszą dziesiątą część każdego ticka, czyli 5 ms przy 20 tickach na sekundę. Limit nie dotyczy funkcji obsługi zdarzeń, które mogą anulować. Serwer wywołuje je nawet w spóźnionym ticku, ale nie robi tego z funkcjami `Observe`. Własny budżet wtyczki nadal obowiązuje. Po jego wyczerpaniu serwer pomija jej funkcje obsługi, a to, co mogłyby anulować, dochodzi do skutku, chyba że spowodował to pakiet gracza.
 
-Domyślne budżety operator ustawia za pomocą `plugin-tick-budget-ms` (od 1 do 1000) i `plugin-worldgen-budget-ms` (od 1 do 60000) w pliku `calcite.properties`. Dla poszczególnych wtyczek może je zmienić w pliku `plugins/capabilities.toml`. Tam `tick-budget-ms` może wynosić do 60000, a `worldgen-budget-ms` do 600000.
+Domyślne budżety operator ustawia za pomocą `plugin-tick-budget-ms` (od 1 do 1000), `plugin-call-wait-ms` (od 50 do 10000) i `plugin-worldgen-budget-ms` (od 1 do 60000) w pliku `calcite.properties`. Dla poszczególnych wtyczek może je zmienić w pliku `plugins/capabilities.toml`. Tam `tick-budget-ms` może wynosić do 60000, `wait-ms` od 50 do 10000, a `worldgen-budget-ms` do 600000.
 
 ```toml
 [plugins.notes]
 tick-budget-ms = 20
+wait-ms = 250
 worldgen-budget-ms = 1000
 heap-mb = 512
 ```
@@ -74,7 +92,7 @@ Przy ustawieniu `require-trusted-plugins=true` musisz przyznać uprawnienie `hol
 
 ### Jak serwer mierzy czas {#what-a-budget-measures}
 
-Do budżetu wlicza się czas procesora zużyty przez wątek wtyczki na obsługę wywołania, w tym na wykonanie funkcji hosta. Czas oczekiwania wątku na przydział procesora, np. przy przeciążeniu maszyny lub korzystaniu z pamięci wymiany, nie wlicza się do budżetu. Dodatkowo obowiązuje limit czasu rzeczywistego. Jeśli wywołanie trwa ponad czterokrotność swojego budżetu i jednocześnie co najmniej 50 ms, przekracza budżet bez względu na zużyty czas procesora. Dzięki temu uśpiony wątek lub wątek czekający na zwolnienie blokady albo na operację wejścia lub wyjścia nie może bez końca wstrzymywać ticka. W systemach Linux i Windows od czasu rzeczywistego odejmuje się czas, przez który system nie dopuszczał wątku do procesora, np. gdy wszystkie procesory były zajęte albo kontener wyczerpał swój limit czasu procesora. W systemie Windows opóźnienie to jednak się liczy, jeśli w podobnym czasie wątek również był uśpiony lub na coś czekał. W systemie macOS liczy się zawsze. W tych przypadkach system nie podaje, jak długo trwało opóźnienie. Translator protokołu ma co najmniej 1 sekundę czasu rzeczywistego na ramkę, bo każde przekroczenie budżetu powoduje rozłączenie gracza. Czasu wywołań dotyczących [katalogu danych](data-and-config.md#the-data-folder) nie wlicza się do żadnego z tych dwóch pomiarów.
+Do budżetu wlicza się czas procesora zużyty przez wątek wtyczki na obsługę wywołania, w tym na wykonanie funkcji hosta. Czas oczekiwania wątku na przydział procesora, np. przy przeciążeniu maszyny lub korzystaniu z pamięci wymiany, nie wlicza się do budżetu. Dodatkowo obowiązuje limit czasu rzeczywistego. Jeśli wywołanie trwa ponad czterokrotność swojego budżetu i jednocześnie co najmniej tyle, ile wynosi limit oczekiwania, przekracza budżet bez względu na zużyty czas procesora. Uśpiony wątek lub wątek czekający na zwolnienie blokady albo na operację wejścia lub wyjścia może więc wstrzymywać tick do limitu oczekiwania, ale nie dłużej. Limit oczekiwania wynosi domyślnie jedną sekundę; ustawia go `plugin-call-wait-ms` (od 50 do 10000 ms) w `calcite.properties` oraz `wait-ms` w sekcji `[plugins.<id>]` pliku `plugins/capabilities.toml`. Limit oczekiwania może być dłuższy niż `crash-hang-seconds` lub `max-tick-time`; ponowne uruchomienie po zawieszeniu i tak najpierw zatrzyma serwer. Wtyczki, którym wolno wstrzymywać tick, i instancje live zachowują dłuższy limit półtora raza budżetu. W systemach Linux i Windows od czasu rzeczywistego odejmuje się czas, przez który system nie dopuszczał wątku do procesora, np. gdy wszystkie procesory były zajęte albo kontener wyczerpał swój limit czasu procesora. W systemie Windows opóźnienie to jednak się liczy, jeśli w podobnym czasie wątek również był uśpiony lub na coś czekał. W systemie macOS liczy się zawsze. W tych przypadkach system nie podaje, jak długo trwało opóźnienie. Translator protokołu ma co najmniej 1 sekundę czasu rzeczywistego na ramkę, bo każde przekroczenie budżetu powoduje rozłączenie gracza. Czasu wywołań dotyczących [katalogu danych](data-and-config.md#the-data-folder) nie wlicza się do żadnego z tych dwóch pomiarów.
 
 Wtyczka przechowująca świat ma co najmniej 10 sekund czasu rzeczywistego na każde wywołanie dotyczące tego świata, bo musi czekać na operacje dyskowe. Przez okres określony w `plugin-fault-window-seconds` po awarii tej wtyczki znów obowiązuje limit równy czterokrotności budżetu. Dzięki temu wtyczka, która zawiesza się przy każdym wywołaniu, nie blokuje długo polecenia `save-all flush`.
 

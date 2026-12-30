@@ -21,6 +21,17 @@ Not included:
   screens stop at their connect form. It was a stand-in and is not how the
   directory publishes builds.
 
+## Check the proposed plugin credits
+
+Open [Pillow Ferry](http://127.0.0.1:8460/#/plugins/pillowferry) at desktop and
+phone widths. Thimble Tram should appear first as the publisher, followed by
+Fern Clerk and Kitewharf. Each name and avatar should link to that creator's
+profile. Switching releases should keep all three links and one download count.
+
+Compare [Mothmail](http://127.0.0.1:8460/#/plugins/mothmail), which should still
+show just Thimble Tram. Credits only affect the plugin page. The publisher
+still manages the project in Studio.
+
 ## Licenses
 
 | Files | License |

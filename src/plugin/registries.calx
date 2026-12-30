@@ -26,7 +26,7 @@ import chat.component.{Component}
 import command.reader.{is_unquoted_unit}
 import nbt.snbt.{parse as parse_snbt}
 import nbt.tag.{Accounter, Tag, read_any}
-import plugin.abi_v1.{BLOCK_CALLBACK_TICK, REGISTRY_MAP_DECORATION_TYPE, STATUS_BUDGET_EXCEEDED}
+import plugin.abi_v1.{BLOCK_CALLBACK_TICK, GameEventInfo, REGISTRY_MAP_DECORATION_TYPE, STATUS_BUDGET_EXCEEDED, STATUS_UNSUPPORTED}
 import plugin.crafting.{DeclaredRecipes, RecipeReader}
 import plugin.escape.{clipped, escaped}
 import plugin.manifest.{reserved_namespace}
@@ -40,7 +40,7 @@ import registry.components.{bind_item_views}
 import registry.custom.{EnchantmentReader}
 import registry.item_views.{CUSTOM_DATA, MARKER, has_marker}
 import registry.names.{Names}
-import registry.registries.{ItemExtensions, Registries, SpawnedType, builtin_registries}
+import registry.registries.{GameEventProfile, ItemExtensions, Registries, SpawnedType, builtin_registries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import server.log.{Entry as LogEntry}
@@ -50,7 +50,7 @@ import world.biome_palette.{BIOME_MAX_BITS, ceil_log2}
 import world.callbacks.{BLOCK_CALLBACK_NAMES, BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_HOLDS, BLOCK_SHARED, BLOCK_STORAGE, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, ENTITY_INTERACT, ITEM_DISPENSE, BLOCK_USE, ITEM_CALLBACK_NAMES}
 import world.blocks.{STATE_COUNT, first_states}
 import world.chunk.{BlockStates, OCEAN_FLOOR}
-import world.effects.{SPEED, effect_id}
+import world.effects.{EffectFacts, SPEED, effect_facts, effect_id}
 import world.entity_facts.{FIRE_IMMUNE, TypeFacts, attribute_max, attribute_min, category_names, entity_template as vanilla_entity_template, types as vanilla_types}
 import world.mob.{CHICKEN, COW, CREEPER, DOLPHIN, GHAST, GLOW_SQUID, GUARDIAN, PHANTOM, PIG, SHEEP, SQUID, VEX, WOLF, species_named}
 import world.goals.{TEMPT_CHICKEN, TEMPT_COW, TEMPT_PIG, TEMPT_SHEEP, TEMPT_WOLF_FOOD, tempt_tags}
@@ -62,6 +62,9 @@ import worldgen.facts.{DOOR_IRON, DOOR_TRAPDOOR, DOOR_WOODEN, ExtraBlockFacts, E
 
 /// How many registries `calcite_v1`'s `Registry` enum has.
 pub const REGISTRY_COUNT: u32 = 26
+
+/// Each listener may keep a copy of the event's whole ID until the vibration arrives.
+pub const GAME_EVENT_ID_BYTES: usize = 256
 
 // The most states one custom block can have, as vanilla's state IDs fit in a `VarInt` and its
 // palettes in 31 bits.
@@ -450,6 +453,7 @@ pub enum Def {
     Argument(ArgumentDef)
     Effect(EffectDef)
     Decoration(DecorationDef)
+    GameEvent(GameEventProfile)
     /// An entry Calcite keeps as its definition says, such as a recipe type, an enchantment with
     /// its effects, a biome or a damage type, whose data pack contents are its definition.
     Data
@@ -826,6 +830,8 @@ pub struct PluginRegistries {
     // Vanilla's block states, which custom blocks' go on from, and how many there are now.
     vanilla_states: u32
     states: u32
+    // Built-in mob effects stay in registry order. Copies of the plugin registries share them.
+    pub builtin_effects: Shared<List<EffectFacts>>? = none
     pub crafting: DeclaredRecipes = DeclaredRecipes()
     frozen: bool = false
     /// The IDs every connection's client is sent, `remap` for all.
@@ -939,11 +945,19 @@ impl PluginRegistries {
     /// Lets the tags of the built-in registries name the plugins' entries that aren't kept in
     /// them, such as blocks and entity types, by their runtime IDs (CAL-2676).
     pub fn bind_tags(self, r: mut Registries) {
+        r.custom_game_events = none
         for key in 0..REGISTRY_COUNT {
             let (name, group) = registry_name(key)
             if group != 0 or key == REGISTRY_ITEM or key == REGISTRY_DATA_COMPONENT_TYPE or self.custom_count(key) == 0 { continue }
             let at = r.find_builtin(name) else continue
             r.builtin[at].bind_plugin_entries(self.entries[usize(key)].map(|e| e.name.copy()))
+            if key == REGISTRY_GAME_EVENT {
+                var profiles = Map<String, GameEventProfile>()
+                for e in self.entries[usize(key)] {
+                    if let Def.GameEvent(profile) = e.def { profiles.insert(e.name.copy(), profile) }
+                }
+                if not profiles.is_empty() { r.custom_game_events = some(Shared(profiles)) }
+            }
             if key == REGISTRY_ENTITY_TYPE {
                 var mobs = List<(i32, i32)>()
                 var spawned = Map<String, SpawnedType>()
@@ -996,6 +1010,10 @@ impl PluginRegistries {
             }
             let at = packs.find(name) else fail "missing synchronized registry {name}"
             if key == REGISTRY_ENCHANTMENT { continue }
+            if key == REGISTRY_DAMAGE_TYPE {
+                try self.install_damage_types(mut packs.synced[at])
+                continue
+            }
             var names = List<String>()
             for entry in self.entries[usize(key)] {
                 names.push(entry.name.copy())
@@ -1008,15 +1026,20 @@ impl PluginRegistries {
         }
     }
 
-    /// Names the plugins' enchantments in `r`, where it's the enchantments' registry, after its
-    /// packs' own, so its tags and the packs find them. `install_synced` reads what they are.
-    pub fn name_enchantments(self, r: mut Registry) ! String {
-        let count = usize(self.custom_count(REGISTRY_ENCHANTMENT))
-        if count == 0 or r.name.path != "enchantment" { return }
+    /// Tags need the plugins' names after the packs' entries, before the registry
+    /// freezes. Read the definitions later, once all those names are in place.
+    pub fn name_synced_entries(self, r: mut Registry) ! String {
+        let key = match r.name.path {
+            "enchantment" => REGISTRY_ENCHANTMENT,
+            "damage_type" => REGISTRY_DAMAGE_TYPE,
+            _ => return,
+        }
+        let count = usize(self.custom_count(key))
+        if count == 0 { return }
         let had = r.added
         let first = r.entries.len() - had
         for i in 0..count {
-            let name = self.entries[usize(REGISTRY_ENCHANTMENT)][i].name.copy()
+            let name = self.entries[usize(key)][i].name.copy()
             if i < had {
                 if r.entries[first + i].to_string() != name { fail "{r.name.to_string()} entry {name} would change its ID" }
                 continue
@@ -1029,10 +1052,23 @@ impl PluginRegistries {
         }
     }
 
-    // Reads the enchantments `name_enchantments` named that `packs` has no contents of yet.
+    // Damage, its tags and the client's registry packet all use the same IDs.
+    // Keep the definition as registered, just as on a registry reload.
+    fn install_damage_types(self, r: mut Registry) ! String {
+        try self.name_synced_entries(mut r)
+        let first = r.entries.len() - r.added
+        while r.contents.len() < first { r.contents.push([]) }
+        for i in r.contents.len()..r.entries.len() {
+            var bytes = List<u8>()
+            try self.entries[usize(REGISTRY_DAMAGE_TYPE)][i - first].definition.write_any(mut bytes)
+            r.contents.push(bytes)
+        }
+    }
+
+    // Read the enchantments that `packs` has no contents of yet.
     fn install_enchantments(self, packs: mut Registries, logs: mut List<LogEntry>) ! String {
         let at = packs.find("enchantment") else fail String("missing synchronized registry enchantment")
-        try self.name_enchantments(mut packs.synced[at])
+        try self.name_synced_entries(mut packs.synced[at])
         let first = packs.synced[at].entries.len() - packs.synced[at].added
         while packs.synced[at].contents.len() < first { packs.synced[at].contents.push([]) }
         if packs.synced[at].contents.len() == packs.synced[at].entries.len() { return }
@@ -1209,7 +1245,16 @@ impl PluginRegistries {
             entries.push(List<Entry>())
             by_name.push(Map<String, u32>())
         }
-        return PluginRegistries { bases: b, entries: entries, by_name: by_name, vanilla_states: states, states: states }
+        var out = PluginRegistries { bases: b, entries: entries, by_name: by_name, vanilla_states: states, states: states }
+        out.prepare_effects()
+        return out
+    }
+
+    // A host started without registries gets them later, when the packs are bound.
+    fn prepare_effects(mut self) {
+        if self.builtin_effects == none and self.base(REGISTRY_MOB_EFFECT) > 0 {
+            self.builtin_effects = some(Shared(effect_facts()))
+        }
     }
 
     /// Registries over the server's `registries`, each `Registry` value's vanilla size the size
@@ -1234,6 +1279,7 @@ impl PluginRegistries {
                 }
             }
         }
+        self.prepare_effects()
     }
 
     /// Whether any plugin added an entry.
@@ -1367,13 +1413,19 @@ impl PluginRegistries {
     }
 
     // A reload declares against the frozen IDs, without rebuilding or renumbering any entry.
-    fn redeclare(mut self, plugin: u32, registry: u32, name: String, definition: List<u8>) -> AbiHandle? {
+    fn redeclare(mut self, plugin: u32, registry: u32, name: String, definition: List<u8>, game_event_profiles: bool) -> AbiHandle? {
         let id = self.reserved_id(registry, name) else return none
         if self.appended(registry, id) { return none }
         let index = usize(id - self.base(registry))
         let e = self.entries[usize(registry)][index].copy()
         let ok(tag) = read_definition(definition) else return none
         if e.plugin != plugin or e.definition != tag { return none }
+        // A changed API version alone mustn't silently change a frozen event's meaning.
+        if registry == REGISTRY_GAME_EVENT {
+            let Tag.Compound(m) = tag else return none
+            let active = if let Def.GameEvent(_) = e.def { true } else { false }
+            if active != (game_event_profiles and m.contains("notification")) { return none }
+        }
         let seen = mut self.reload_entries else return none
         if seen.contains((registry, id)) { return none }
         seen.insert((registry, id))
@@ -1547,12 +1599,12 @@ impl PluginRegistries {
     /// and lookups by name take each name to be one entry. With `vanilla`, an enchantment that
     /// the server couldn't read is refused too, except for older plugins which could register
     /// any compound. Their definitions are checked when the packs have supplied all the names.
-    pub fn register_budgeted(mut self, plugin: u32, namespace: String, registry: u32, name: String, definition: List<u8>, left: mut usize, vanilla: Shared<Registries>?, modded: bool = true, legacy_enchantments: bool = false) -> (i32, AbiHandle) {
+    pub fn register_budgeted(mut self, plugin: u32, namespace: String, registry: u32, name: String, definition: List<u8>, left: mut usize, vanilla: Shared<Registries>?, modded: bool = true, legacy_enchantments: bool = false, game_event_profiles: bool = true) -> (i32, AbiHandle) {
         var replacing: u32? = none
         if self.frozen or self.reload_entries != none {
             if self.reload_entries != none {
                 let full = if name.find(":") == none { "{namespace}:{name}" } else { name.copy() }
-                if let h = self.redeclare(plugin, registry, full, definition) { return (STATUS_OK, h) }
+                if let h = self.redeclare(plugin, registry, full, definition, game_event_profiles) { return (STATUS_OK, h) }
                 if self.reload_counts.is_empty() {
                     return self.failed(STATUS_WRONG_PHASE, String("custom entries are added while plugins load"))
                 }
@@ -1597,7 +1649,7 @@ impl PluginRegistries {
             ok(t) => t,
             err(e) => return self.failed(STATUS_BAD_ARGUMENT, "{key}'s definition: {e}"),
         }
-        var def = match read_def(registry, tag, modded) {
+        var def = match read_def(registry, tag, modded, game_event_profiles) {
             ok(d) => d,
             err(e) => return self.failed(STATUS_BAD_ARGUMENT, "{key}'s definition: {e}"),
         }
@@ -1629,7 +1681,14 @@ impl PluginRegistries {
         }
         // Entry is 472 bytes on 64-bit Calx. Allow four slots (initial capacity,
         // then doubling), the name index and both copies of the qualified key.
-        let retained = 2560 + 2 * text_bytes(key) + tag_bytes(tag) + typed_bytes(def)
+        var retained = 2560 + 2 * text_bytes(key) + tag_bytes(tag) + typed_bytes(def)
+        if let Def.GameEvent(_) = def {
+            if key.len() > GAME_EVENT_ID_BYTES {
+                return self.failed(STATUS_BAD_ARGUMENT, "game event ID exceeds {GAME_EVENT_ID_BYTES} bytes")
+            }
+            // The frozen profile map holds a further copy of the name.
+            retained += 256 + text_bytes(key)
+        }
         if retained > left { return (STATUS_BUDGET_EXCEEDED, AbiHandle { raw: 0 }) }
         var remaining = left - retained
         if let Def.Block(b) = mut def {
@@ -1747,6 +1806,16 @@ impl PluginRegistries {
         return some(self.bases[usize(registry)] + index)
     }
 
+    /// Only the fields of a registered effect. Its original definition may contain unrelated data.
+    pub fn declared_effect(self, id: u32) -> (String, EffectDef)? {
+        let base = self.base(REGISTRY_MOB_EFFECT)
+        if id < base { return none }
+        let at = usize(id - base)
+        if at >= self.entries[usize(REGISTRY_MOB_EFFECT)].len() { return none }
+        let Def.Effect(value) = self.entries[usize(REGISTRY_MOB_EFFECT)][at].def else return none
+        return some((self.entries[usize(REGISTRY_MOB_EFFECT)][at].name.copy(), value.copy()))
+    }
+
     /// The custom entry with the runtime ID `id` in the registry, or none for a vanilla ID or
     /// one past the last: `if id < VANILLA_COUNT { vanilla } else { custom }`.
     pub fn entry(self, registry: u32, id: u32) -> Entry? {
@@ -1759,6 +1828,31 @@ impl PluginRegistries {
         }
         let at = usize(id - base)
         return if at < self.entries[usize(registry)].len() { some(self.entries[usize(registry)][at].copy()) } else { none }
+    }
+
+    /// The first game event of each plugin whose `notification` has the two numbers but is only kept
+    /// as data, as the plugin is made for an API before `GAME_EVENT_PROFILES_MINOR`: the plugin's
+    /// number and the event's name.
+    pub fn idle_notifications(self) -> List<(u32, String)> {
+        var out = List<(u32, String)>()
+        for e in self.entries[usize(REGISTRY_GAME_EVENT)] {
+            let Def.Data = e.def else continue
+            let Tag.Compound(m) = e.definition else continue
+            if not m.contains("notification") { continue }
+            let Tag.Compound(n) = m["notification"] else continue
+            if n.len() != 2 or not n.contains("radius") or not n.contains("frequency") or out.any(|o| o.0 == e.plugin) { continue }
+            out.push((e.plugin, e.name.copy()))
+        }
+        return out
+    }
+
+    /// Read the two numbers by runtime ID without copying the entry's name or definition.
+    pub fn game_event_info(self, id: u32, out: mut GameEventInfo) -> i32 {
+        let base = self.base(REGISTRY_GAME_EVENT)
+        if id < base or id - base >= self.custom_count(REGISTRY_GAME_EVENT) { return STATUS_BAD_HANDLE }
+        let Def.GameEvent(profile) = self.entries[usize(REGISTRY_GAME_EVENT)][usize(id - base)].def else return STATUS_UNSUPPORTED
+        out = GameEventInfo { range: profile.radius, frequency: profile.frequency }
+        return STATUS_OK
     }
 
     // Whether the block `name` is a shulker box, vanilla's or a plugin's that behaves as one.
@@ -2540,6 +2634,7 @@ fn typed_bytes(def: Def) -> usize {
         Def.Argument(a) => return text_bytes(a.fallback) + codec_bytes(a.codec),
         Def.Effect(e) => return text_bytes(e.category),
         Def.Decoration(d) => return optional_bytes(d.asset_id),
+        Def.GameEvent(_) => return 0,
         Def.Data => return 0,
     }
 }
@@ -2563,7 +2658,7 @@ pub const ENTITY_CALLBACKS: [str; 5] = ["tick", "physics", "collide", "interact"
 
 // What `tag` defines in the registry, or why it doesn't read. The item and entity branches read
 // only the keys in `ITEM_KEYS` and `ENTITY_KEYS`; a new key goes in those lists too.
-fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
+fn read_def(registry: u32, tag: Tag, modded: bool, game_event_profiles: bool) -> Def ! String {
     let Tag.Compound(m) = tag else fail "not a compound"
     if registry == REGISTRY_BLOCK {
         var b = BlockDef()
@@ -2891,6 +2986,15 @@ fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
         d.show_on_item_frame = try bool_or(m, "show_on_item_frame", d.show_on_item_frame)
         d.track_count = try bool_or(m, "track_count", d.track_count)
         return Def.Decoration(d)
+    } else if registry == REGISTRY_GAME_EVENT and game_event_profiles and m.contains("notification") {
+        let Tag.Compound(n) = m["notification"] else fail "notification isn't a compound"
+        if n.len() != 2 or not n.contains("radius") or not n.contains("frequency") {
+            fail "notification takes a radius and a frequency"
+        }
+        return Def.GameEvent(GameEventProfile {
+            radius: try whole_in(n, "radius", 0, 0, 128),
+            frequency: try whole_in(n, "frequency", 0, 0, 15),
+        })
     }
     return Def.Data
 }
