@@ -63,9 +63,9 @@ pub fn using_player_item(ctx: RegionCtx, player: Player) -> String? ! AbiError {
 
 Odczyt niczego nie zmienia i pomija oczekujące zmiany w slotach. Gdy byt niczego nie używa lub brakuje stosu, którego można użyć, bezimienny znacznik NBT typu Compound jest pusty i wynikiem jest `none`. W pozostałych przypadkach `hand` ma typ Int (`HAND_MAIN` = 0 lub `HAND_OFF` = 1), a `item` to Compound odczytywany jako osobna kopia typu `ItemEdit`. Użyj `item_id()` i `amount()`, aby sprawdzić stos.
 
-`duration`, `remaining` i opcjonalne pole `block_delay` podają czas w tickach jako Int ze znakiem. Tylko `remaining` może być ujemne. `elapsed()` odejmuje `remaining` od `duration` w typie `i64`. Tylko gracze mogą mieć opóźnienie przed rozpoczęciem blokowania. Obliczenia uwzględniają wartości domyślne, nadpisania i usunięcia. `blocking()` zwraca true, gdy opóźnienie jest ustawione i już upłynęło. Nie przewiduje trafienia ani obrażeń.
+`duration`, `remaining` i opcjonalne pole `block_delay` podają czas w tickach jako Int ze znakiem. Tylko `remaining` może być ujemne. `elapsed()` odejmuje `remaining` od `duration` w typie `i64`. Tylko gracze mogą mieć opóźnienie przed rozpoczęciem blokowania. Obliczenia uwzględniają wartości domyślne, nadpisania i usunięcia. `blocking()` zwraca true, gdy opóźnienie jest ustawione i już upłynęło. Nie przewiduje trafienia ani obrażeń. U graczy `duration` to czas ustalony na początku użycia. U mobów jest obliczany ze stosu, którego używają teraz.
 
-Odczyt kończy się błędem, jeśli uchwyt jest nieaktualny, byt nie należy do żywych, brakuje powiązania, region jest niewłaściwy lub odpowiedź przekracza 1 MiB.
+Odczyt kończy się błędem, jeśli uchwyt jest nieaktualny, byt nie należy do żywych, brakuje powiązania, region jest niewłaściwy lub odpowiedź przekracza 1 MiB. W `entity_land` i `mob_item_damage` nie można odczytać moba, którego dotyczy zdarzenie, i odczyt zwraca `wrong_phase`.
 
 ## Sterowanie bytami {#actor-controls}
 

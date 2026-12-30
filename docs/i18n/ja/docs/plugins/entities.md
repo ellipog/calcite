@@ -63,9 +63,9 @@ pub fn using_player_item(ctx: RegionCtx, player: Player) -> String? ! AbiError {
 
 読み取りは状態を変更せず、保留中のスロット変更も反映しません。アイテムを使っていない場合や使用できるスタックがない場合は、空の無名 NBT 複合タグを `none` として返します。それ以外では `hand` は Int（`HAND_MAIN` = 0、`HAND_OFF` = 1）です。`item` は Compound で、独立した `ItemEdit` として読み取れます。スタックの ID と個数は `item_id()` と `amount()` で取得します。
 
-`duration`、`remaining`、省略可能な `block_delay` は符号付き Int のティック数です。負の値を取れるのは `remaining` だけです。`elapsed()` は `i64` で `duration` から `remaining` を引きます。防御開始までの遅延はプレイヤーだけにあり、既定値、上書き、削除を反映します。遅延の値があり、その時間が経過すると `blocking()` が true になります。命中やダメージの予測はできません。
+`duration`、`remaining`、省略可能な `block_delay` は符号付き Int のティック数です。負の値を取れるのは `remaining` だけです。`elapsed()` は `i64` で `duration` から `remaining` を引きます。防御開始までの遅延はプレイヤーだけにあり、既定値、上書き、削除を反映します。遅延の値があり、その時間が経過すると `blocking()` が true になります。命中やダメージの予測はできません。プレイヤーの `duration` は使用を始めたときの長さです。モブの場合は、いま使っているスタックから計算されます。
 
-ハンドルが古い場合、生物以外のエンティティを指定した場合、必要なバインドがない場合、リージョンが違う場合、または応答が 1 MiB を超える場合は読み取りに失敗します。
+ハンドルが古い場合、生物以外のエンティティを指定した場合、必要なバインドがない場合、リージョンが違う場合、または応答が 1 MiB を超える場合は読み取りに失敗します。`entity_land` と `mob_item_damage` では、イベントの対象になっているモブ自身は読み取れず、`wrong_phase` になります。
 
 ## エンティティの操作入力 {#actor-controls}
 

@@ -63,9 +63,9 @@ pub fn using_player_item(ctx: RegionCtx, player: Player) -> String? ! AbiError {
 
 读取不会改变状态，也不会反映尚未生效的槽位改动。未使用物品或没有可用物品堆时，空的无名 NBT 复合标签对应 `none`。否则，`hand` 为 Int（`HAND_MAIN` = 0，`HAND_OFF` = 1），`item` 为 Compound，读为独立的 `ItemEdit` 副本。可用 `item_id()` 和 `amount()` 读取物品 ID 和数量。
 
-`duration`、`remaining` 和可选的 `block_delay` 都是以游戏刻为单位的有符号 Int。只有 `remaining` 可以为负数。`elapsed()` 用 `i64` 计算 `duration` 减去 `remaining` 的差。只有玩家可能有格挡延迟，计算时会考虑默认值、覆盖和移除。存在延迟且已达到该时长时，`blocking()` 返回 true。它无法预测是否命中或造成多少伤害。
+`duration`、`remaining` 和可选的 `block_delay` 都是以游戏刻为单位的有符号 Int。只有 `remaining` 可以为负数。`elapsed()` 用 `i64` 计算 `duration` 减去 `remaining` 的差。只有玩家可能有格挡延迟，计算时会考虑默认值、覆盖和移除。存在延迟且已达到该时长时，`blocking()` 返回 true。它无法预测是否命中或造成多少伤害。玩家的 `duration` 是开始使用时确定的时长。生物的则根据当前使用的物品堆计算。
 
-句柄失效、实体没有生命、回调缺少相应绑定、实体位于其他区域或返回数据超过 1 MiB 时，读取失败。
+句柄失效、实体没有生命、回调缺少相应绑定、实体位于其他区域或返回数据超过 1 MiB 时，读取失败。在 `entity_land` 和 `mob_item_damage` 中，无法读取事件本身的生物，会返回 `wrong_phase`。
 
 ## 实体控制输入 {#actor-controls}
 

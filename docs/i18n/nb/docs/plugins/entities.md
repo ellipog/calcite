@@ -63,9 +63,9 @@ pub fn using_player_item(ctx: RegionCtx, player: Player) -> String? ! AbiError {
 
 Lesingen endrer ingenting og ser bort fra ventende endringer i inventarplassene. Hvis ingen gjenstand er i bruk eller det mangler en brukbar stabel, er den navnløse NBT-sammensetningen tom og resultatet blir `none`. Ellers er `hand` en Int (`HAND_MAIN` = 0 eller `HAND_OFF` = 1) og `item` en Compound som leses som en egen `ItemEdit`. Bruk `item_id()` og `amount()` på stabelen.
 
-`duration`, `remaining` og det valgfrie feltet `block_delay` er antall tikk med fortegn av typen Int. Bare `remaining` kan være negativ. `elapsed()` trekker `remaining` fra `duration` i `i64`. Bare spillere kan ha en forsinkelse før blokkering. Den tar hensyn til standardverdier, overstyringer og fjerning. `blocking()` gir true hvis forsinkelsen finnes og har gått ut. Det sier ingenting om treff eller skade.
+`duration`, `remaining` og det valgfrie feltet `block_delay` er antall tikk med fortegn av typen Int. Bare `remaining` kan være negativ. `elapsed()` trekker `remaining` fra `duration` i `i64`. Bare spillere kan ha en forsinkelse før blokkering. Den tar hensyn til standardverdier, overstyringer og fjerning. `blocking()` gir true hvis forsinkelsen finnes og har gått ut. Det sier ingenting om treff eller skade. For spillere er `duration` varigheten bruken startet med. For mobber regnes den ut fra stabelen de bruker nå.
 
-Lesingen mislykkes hvis håndtaket er utdatert, entiteten ikke er levende, bindingen mangler, regionen er feil eller svaret er større enn 1 MiB.
+Lesingen mislykkes hvis handlet er utdatert, entiteten ikke er levende, bindingen mangler, regionen er feil eller svaret er større enn 1 MiB. I `entity_land` og `mob_item_damage` kan ikke hendelsens egen mob leses, og du får `wrong_phase`.
 
 ## Styring av entiteter {#actor-controls}
 
@@ -73,7 +73,7 @@ I en `LiveCtx` bruker `ActorControls.read(ctx, entity)` fra `calcite.actor_contr
 
 For spillere er `source` en `ControlSource.Player` med siste tastestatus i `PlayerKeys`. Bitene i `input_flags` svarer til `forward()` (1), `backward()` (2), `left()` (4), `right()` (8), `jump()` (16), `sneak()` (32) og `sprint()` (64). Venstre gir positiv verdi på `sideways_axis()` og framover på `forward_axis()`. Motsatte retninger opphever hverandre. Kallet anslår verken spillerens dreievinkel eller styresignal oppover.
 
-For mobber og rustningsstativer inneholder `ControlSource.Mob` en `MobControls` med `body_yaw`, `sideways`, `upward`, `forward` og `jumping`. Kallet måler ingen forflytning og forutsier ingen bevegelse. Det mislykkes hvis håndtaket er utdatert, entiteten er ekstern eller ikke er levende, eller svaret overstiger 1024 byte.
+For mobber og rustningsstativer inneholder `ControlSource.Mob` en `MobControls` med `body_yaw`, `sideways`, `upward`, `forward` og `jumping`. Kallet måler ingen forflytning og forutsier ingen bevegelse. Det mislykkes hvis handlet er utdatert, entiteten er ekstern eller ikke er levende, eller svaret overstiger 1024 byte.
 
 ## Gjenstander på bakken {#dropped-items}
 

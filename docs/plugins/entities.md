@@ -63,9 +63,9 @@ pub fn using_player_item(ctx: RegionCtx, player: Player) -> String? ! AbiError {
 
 The read changes nothing and ignores pending slot edits. An empty unnamed NBT compound gives `none` when idle or without a usable stack. Otherwise `hand` is an Int (`HAND_MAIN` = 0 or `HAND_OFF` = 1) and `item` is a Compound read as a detached `ItemEdit`. Use `item_id()` and `amount()` on the stack.
 
-`duration`, `remaining` and the optional `block_delay` are signed Int ticks. Only `remaining` may be negative. `elapsed()` subtracts `remaining` from `duration` in `i64`. Only players can have a delay. It accounts for defaults, overrides and removals. `blocking()` is true when a delay is present and the elapsed time has reached it. It cannot predict a hit or damage.
+`duration`, `remaining` and the optional `block_delay` are signed Int ticks. Only `remaining` may be negative. `elapsed()` subtracts `remaining` from `duration` in `i64`. Only players can have a delay. It accounts for defaults, overrides and removals. `blocking()` is true when a delay is present and the elapsed time has reached it. It cannot predict a hit or damage. A player's `duration` is the one the use started with. A mob's is worked out from the stack it uses now.
 
-The read fails for a stale handle, a nonliving entity, a missing binding, the wrong region or a reply over 1 MiB.
+The read fails for a stale handle, a nonliving entity, a missing binding, the wrong region or a reply over 1 MiB. In `entity_land` and `mob_item_damage` the event's own mob can't be read and gives `wrong_phase`.
 
 ## Actor controls
 

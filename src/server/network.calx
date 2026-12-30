@@ -3543,8 +3543,9 @@ fn put_active_item(active: own ItemInUse?, delay: i32?, out: mut List<u8>) -> i3
     return STATUS_OK
 }
 
+// A mob that lands or whose body armor wears can't be read while its event runs.
 fn mob_active_item(at: u64, out: mut List<u8>) -> i32 {
-    if at == 0 { return STATUS_UNSUPPORTED }
+    if at == 0 { return STATUS_WRONG_PHASE }
     let mob = unsafe { mob_at(at) }
     let gone = mob.value.living.body.removed
     let active = mob.value.living.item_in_use()
@@ -3554,7 +3555,7 @@ fn mob_active_item(at: u64, out: mut List<u8>) -> i32 {
 }
 
 fn entity_active_now(list: Entities, id: i32, out: mut List<u8>) -> i32 {
-    if list.remote_entity(id) { return STATUS_CONFLICT }
+    if list.remote_entity(id) { return STATUS_OUT_OF_REGION }
     if list.live_place(id) == none { return STATUS_STALE_HANDLE }
     let (gone, active) = list.read_living(id, |l| (l.body.removed, l.item_in_use())) else return STATUS_BAD_ARGUMENT
     if gone { return STATUS_STALE_HANDLE }
@@ -3686,8 +3687,8 @@ impl LentRegionEntities for LentEntities {
         return none
     }
 
+    // The caller has checked the world and the region already, so `world_filter` has no say.
     fn active_item(self, raw: u64, world: u64, out: mut List<u8>) -> i32 {
-        if self.world_filter != 0 and self.world_filter != world { return STATUS_OUT_OF_REGION }
         if let (actor, _, at) = self.striker {
             if raw == actor.snapshot.entity {
                 if world != actor.world { return STATUS_OUT_OF_REGION }
@@ -189808,7 +189809,7 @@ fn actor_controls_keep_living_scope_and_owner() {
     var out = List<u8>()
     let handle = AbiHandle { raw: mob_handle(3) }
     assert(server.on_live_actor(handle, ActorRead.Controls, mut out) == STATUS_OUT_OF_REGION)
-    assert(server.on_live_actor(handle, ActorRead.ActiveItem, mut out) == STATUS_CONFLICT)
+    assert(server.on_live_actor(handle, ActorRead.ActiveItem, mut out) == STATUS_OUT_OF_REGION)
     assert(out.is_empty())
     var back = server.take_entities(0)
     back.list.end_owner()
@@ -189820,6 +189821,12 @@ fn actor_controls_keep_living_scope_and_owner() {
     assert(v["sideways"] == Tag.Float(0.25f32) and v["upward"] == Tag.Float(0.5f32))
     assert(v["forward"] == Tag.Float(-0.75f32) and v["jumping"] == Tag.Byte(1))
     assert(v["climbing"] == Tag.Byte(0) and v["vertical_collision"] == Tag.Byte(1))
+    // A call with the whole server reads a mob of a world its event isn't in.
+    let worlds: List<(u64, String)> = [(11u64, String("minecraft:overworld")), (22u64, String("minecraft:the_nether"))]
+    let lent = server.lend_region_entities(Shared(worlds), none, 22)
+    assert(lent.active_item(mob_handle(3), 11, mut out) == STATUS_OK)
+    assert(tag_of(out, DEFAULT_QUOTA)! == Tag.Compound(JavaHashMap<String, Tag>()))
+    assert(mob_active_item(0, mut out) == STATUS_WRONG_PHASE)
 }
 
 @test
@@ -198584,8 +198591,14 @@ impl Network {
         return STATUS_OK
     }
 
+    // As `readable_actor`, and the player a live call says is leaving can still be read in it.
+    fn live_readable(self, con: Connection, entity: u64) -> i32 {
+        if self.live_leaving != 0 and self.live_leaving == plugin_player(con) and con.player.plugin_entity == entity { return STATUS_OK }
+        return readable_actor(con, entity)
+    }
+
     fn player_controls(self, con: Connection, entity: u64, out: mut List<u8>) -> i32 {
-        let status = readable_actor(con, entity)
+        let status = self.live_readable(con, entity)
         if status != STATUS_OK { return status }
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("input_flags"), Tag.Int(i32(con.player.input_flags & 0x7fu8)))
@@ -198597,7 +198610,7 @@ impl Network {
     }
 
     fn player_active_item(self, con: Connection, entity: u64, out: mut List<u8>) -> i32 {
-        let status = readable_actor(con, entity)
+        let status = self.live_readable(con, entity)
         if status != STATUS_OK { return status }
         if not using_item(con) { return put_active_item(none, none, mut out) }
         let stack = con.player.use_item else return put_active_item(none, none, mut out)
@@ -198617,7 +198630,6 @@ impl Network {
             LiveFound.Player(slot) => {
                 let held = self.connections[slot] else return STATUS_STALE_HANDLE
                 let con = held.value else return STATUS_STALE_HANDLE
-                if self.live_leaving != 0 and self.live_leaving == plugin_player(con) { return STATUS_STALE_HANDLE }
                 if query == ActorRead.Controls { return self.player_controls(con, entity.raw, mut out) }
                 return self.player_active_item(con, entity.raw, mut out)
             },

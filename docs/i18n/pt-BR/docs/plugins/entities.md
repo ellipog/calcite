@@ -63,9 +63,9 @@ pub fn using_player_item(ctx: RegionCtx, player: Player) -> String? ! AbiError {
 
 A leitura não muda nada e ignora alterações de slot pendentes. Se não houver item em uso ou pilha utilizável, o composto NBT sem nome vem vazio e o resultado é `none`. Nos demais casos, `hand` é um Int (`HAND_MAIN` = 0 ou `HAND_OFF` = 1) e `item` é um Compound lido como uma cópia do tipo `ItemEdit`. Consulte a pilha com `item_id()` e `amount()`.
 
-`duration`, `remaining` e o campo opcional `block_delay` são valores Int com sinal em ticks. Só `remaining` pode ser negativo. `elapsed()` subtrai `remaining` de `duration` em `i64`. Só jogadores podem ter um tempo de espera para bloquear. O cálculo considera valores padrão, substituições e remoções. `blocking()` retorna true quando esse tempo existe e já passou. A leitura não prevê acertos nem danos.
+`duration`, `remaining` e o campo opcional `block_delay` são valores Int com sinal em ticks. Só `remaining` pode ser negativo. `elapsed()` subtrai `remaining` de `duration` em `i64`. Só jogadores podem ter um tempo de espera para bloquear. O cálculo considera valores padrão, substituições e remoções. `blocking()` retorna true quando esse tempo existe e já passou. A leitura não prevê acertos nem danos. Nos jogadores, `duration` é a duração com que o uso começou. Nos mobs, ela é calculada a partir da pilha que eles usam agora.
 
-A leitura falha se o identificador estiver desatualizado, a entidade não for viva, faltar o vínculo com a entidade, a região estiver errada ou a resposta passar de 1 MiB.
+A leitura falha se o identificador estiver desatualizado, a entidade não for viva, faltar o vínculo com a entidade, a região estiver errada ou a resposta passar de 1 MiB. Em `entity_land` e `mob_item_damage`, o mob do próprio evento não pode ser lido e o resultado é `wrong_phase`.
 
 ## Controles da entidade {#actor-controls}
 
