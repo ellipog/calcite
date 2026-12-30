@@ -155,7 +155,7 @@ int32_t calcite_v1_effect_info(uint64_t ctx, uint64_t effect, int32_t amplifier,
 | `effect` | [`handle:registry_entry`](README.md#handles) | 組み込みまたはプラグインが登録した `mob_effect` エントリ。 |
 | `amplifier` | `i32` | 0 から 255 までの、0 始まりの増幅値。 |
 
-結果: `bytes`. `id` と `category`（文字列）、`color`（int）、`instant`（byte）、リスト `modifiers` を含む NBT コンパウンドです。各修飾子は `id`、`attribute`、`operation`（文字列）と `amount`（double）を持つコンパウンドです。修飾子がない場合、リストは空です。組み込みの効果には `particle`（文字列）と `tinted`（byte）の組や `sound`（文字列）が含まれることもあります。今後のバージョンでキーが追加されることがあります。
+結果: `bytes`. `id` と `category`（文字列）、`color`（int）、`instant`（byte）、リスト `modifiers` を含む NBT コンパウンドです。各修飾子は `id`、`attribute`、`operation`（文字列）と `amount`（double）を持つコンパウンドです。修飾子がない場合、リストは空です。効果には `particle`（文字列）と `tinted`（byte）の組や `sound`（文字列）が含まれることもあります。今後のバージョンでキーが追加されることがあります。
 
 ## potion_effects
 

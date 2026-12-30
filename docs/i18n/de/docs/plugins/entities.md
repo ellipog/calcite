@@ -47,6 +47,32 @@ In normalen Regionsereignissen, Aufgaben, die einem Spieler folgen, und Regionsb
 
 Findet der Server die Entität nicht, erhältst du `stale_handle`. Liegt sie in einer anderen Region, erhältst du `out_of_region`.
 
+## Chunk-Zugriff und Entitätsabfragen {#chunk-access-and-entity-queries}
+
+Ab API 1.154 prüft `ctx.region_owns_chunks(world, min_x, min_z, max_x, max_z)` alle Chunks zwischen den beiden Ecken einschließlich der Grenzen. Bei vertauschten Grenzen, mehr als 1024 Chunks oder einem Chunk außerhalb des `i32`-Bereichs für Blockkoordinaten erhältst du `bad_argument`. Ein veraltetes Welt-Handle ergibt `stale_handle`.
+
+Eine Region liefert nur dann wahr, wenn sie alle Chunks besitzt. Vorübergehend an diesen Aufruf verliehene Chunks zählen mit. Für einen gültigen Bereich ergibt sie im Serverkontext mit `whole_world` wahr, im globalen und im Live-Kontext falsch. Sie nennt keinen Besitzer und garantiert weder geladene Chunks noch Schreibrechte oder späteren Zugriff.
+
+In `calcite.regions` prüfen `owns_chunk`, `owns_block` und `owns_location` ein Quadrat mit einem Radius von 0 bis 15 Chunks. Der Standardwert ist 0. `owns_entity` gibt bei `out_of_region` falsch zurück und reicht andere Fehler weiter.
+
+`ctx.entities_in_box_filtered(world, box, filter)` verwendet eine `BlockBox` und einen `Filter`, den dieses Plugin beim letzten Laden registriert hat. Positionsprüfung, Momentaufnahme und Reihenfolge entsprechen `entities_in_box`. Der Filter erweitert den Zugriff nicht.
+
+Die SDK-Funktionen `entities` und `nearest` akzeptieren einen optionalen Filter. Sie prüfen die genaue Position in einer `Aabb` einschließlich der unteren und ausschließlich der oberen Grenzen. `nearest` nimmt einen `Vec3`-Punkt und behält bei gleichem Abstand den ersten Treffer. Jede Achse braucht eine positive Länge und der Punkt endliche Koordinaten.
+
+`count_in_block` liefert außerhalb der Region `none` und für einen zugänglichen Block ohne Treffer `some(0)`.
+
+```calx
+import calcite.{AbiError, BlockPos, Filter, RegionCtx, World}
+import calcite.geometry.{block_bounds}
+import calcite.regions.{entities, owns_block}
+
+pub fn count_in_block(ctx: RegionCtx, world: World, at: BlockPos, wanted: Filter) -> usize? ! AbiError {
+    if not (try owns_block(ctx, world, at)) { return none }
+    let matches = try entities(ctx, world, block_bounds(at), filter: some(wanted))
+    return some(matches.len())
+}
+```
+
 ## Angriffswaffen {#attack-weapons}
 
 Verwende `AttackWeapon.read(ctx, entity)` in einer Region oder mit `whole_world`. Für einen Spieler übergib das Ergebnis von `ctx.player_entity(player)`. In einer Live-Instanz verwendest du `AttackWeapon.live(ctx, entity)` (`live_entity_weapon`). Der Aufruf liest den aktuellen Stapel. Vorgemerkte Änderungen werden erst mit ihrer Übernahme wirksam.
@@ -66,6 +92,34 @@ pub fn saved_crossbow(ctx: RegionCtx, arrow: Entity) -> ItemEdit? ! AbiError {
 ```
 
 Pfeile und Spektralpfeile speichern die Waffe getrennt vom aufhebbaren Gegenstand. `saved_launcher()` erkennt Bogen und Armbrust an der gespeicherten ID und behält andere IDs als `SavedLauncher.Other(id)` bei. Ein Befehl kann den Stapel setzen und Treffer können die Waffe verschleißen, bis sie zerbricht. Die ID allein verrät nicht, wie der Pfeil abgeschossen wurde. Dreizack, Schneeball und Eiskugel verwenden jeweils ihren eigenen Stapel. Das SDK behält unbekannte Quellen als `WeaponSource.Other(name)` bei. Feuerwerksraketen haben keinen Waffenplatz.
+
+## Gegenstand in Benutzung {#active-item-use}
+
+`ActiveUse.read(ctx, entity)` liest den Gegenstand, den ein Spieler, ein lebender Mob oder ein Rüstungsständer bei der letzten Aktualisierung benutzt hat. `ActiveUse.player(ctx, player)` ermittelt die Entität über `player_entity`. Beide rufen `entity_active_item` in einem `RegionCtx` oder `ServerCtx` auf. Der Callback braucht Zugriff auf die lokale Entität. Eine weitere Berechtigung ist nicht nötig. In einem `LiveCtx` nutzt `ActiveUse.live(ctx, entity)` den Aufruf `live_entity_active_item` mit der Berechtigung `live`.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.active_items.{ActiveUse}
+
+pub fn using_player_item(ctx: RegionCtx, player: Player) -> String? ! AbiError {
+    let active = try ActiveUse.player(ctx, player) else return none
+    return some("{active.item.item_id()} {active.elapsed()}/{active.duration}")
+}
+```
+
+Die Abfrage ändert nichts und lässt ausstehende Änderungen an Slots außer Acht. Ist kein Gegenstand in Benutzung oder kein nutzbarer Stapel vorhanden, ist das unbenannte NBT-Compound leer und das Ergebnis lautet `none`. Sonst ist `hand` ein Int (`HAND_MAIN` = 0 oder `HAND_OFF` = 1) und `item` ein Compound, das als eigene `ItemEdit`-Kopie gelesen wird. Am Stapel kannst du `item_id()` und `amount()` abfragen.
+
+`duration`, `remaining` und das optionale Feld `block_delay` geben die Zeit in Ticks als Int mit Vorzeichen an. Nur `remaining` darf negativ sein. `elapsed()` berechnet die Differenz von `duration` und `remaining` in `i64`. Nur Spieler können eine Verzögerung vor dem Blocken haben. Die Berechnung berücksichtigt Standardwerte, Überschreibungen und entfernte Komponenten. `blocking()` liefert true, wenn die Verzögerung vorliegt und abgelaufen ist. Treffer oder Schaden lassen sich daraus nicht vorhersagen. Bei Spielern ist `duration` die Dauer vom Beginn der Benutzung. Bei Mobs wird sie aus dem Stapel berechnet, den sie gerade benutzen.
+
+Die Abfrage schlägt fehl, wenn das Handle veraltet ist, die Entität nicht zu den Lebewesen gehört, die Bindung fehlt, die Region falsch ist oder die Antwort 1 MiB überschreitet. In `entity_land` und `mob_item_damage` lässt sich der Mob des Ereignisses selbst nicht abfragen, das ergibt `wrong_phase`.
+
+## Steuerung von Entitäten {#actor-controls}
+
+In einem `LiveCtx` ruft `ActorControls.read(ctx, entity)` aus `calcite.actor_controls` mit der Berechtigung `live` die Funktion `live_actor_controls` auf. Das Ergebnis enthält immer `horizontal_collision` und `vertical_collision`. Fehlen Gelände- oder Blockdaten, ist `climbing` gleich `none`. Die Abfrage fordert keine Chunks an.
+
+Bei Spielern enthält `source` die Variante `ControlSource.Player` mit den zuletzt gemeldeten Tasten in `PlayerKeys`. Die Bits in `input_flags` entsprechen `forward()` (1), `backward()` (2), `left()` (4), `right()` (8), `jump()` (16), `sneak()` (32) und `sprint()` (64). Links zählt bei `sideways_axis()` positiv, vorwärts bei `forward_axis()`. Gegenrichtungen heben sich auf. Die Abfrage leitet für Spieler weder den Drehwinkel noch eine Eingabe nach oben ab.
+
+Bei Mobs und Rüstungsständern liefert `ControlSource.Mob` ein `MobControls` mit `body_yaw`, `sideways`, `upward`, `forward` und `jumping`. Die Abfrage misst keine Wegstrecke und sagt keine Bewegung voraus. Sie schlägt fehl, wenn das Handle veraltet ist, die Entität nicht lokal verfügbar ist oder kein Lebewesen ist oder die Antwort 1024 Byte überschreitet.
 
 ## Fallengelassene Gegenstände {#dropped-items}
 
@@ -295,6 +349,32 @@ pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiE
 
 Das letzte Argument von `DisplayEdit.apply` legt die Startverzögerung der Interpolation in Ticks neu fest. Der Server sendet sie an die Betrachter und speichert sie nicht. `teleport_duration` nimmt 0 bis 59 Ticks an. `Brightness` setzt Blocklicht und Himmelslicht auf jeweils 0 bis 15. `clear_brightness` entfernt die Vorgabe, dann gilt wieder das Licht der Welt. Der Editor lehnt negative Maße und Dauern, nicht endliche Transformationen und Drehquaternionen der Länge null ab.
 
+`DisplayEdit.update` stellt die Einstellungen für eine vorhandene Anzeigeentität über `entity_display_update` in die Warteschlange, ohne den Inhalt neu zu laden. Dafür brauchst du `world_write`. Das Beispiel gibt die bisherige Startverzögerung zurück und ersetzt die Transformation durch eine gleichmäßige Skalierung um den Faktor 2.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayEdit, interpolation_delay}
+
+pub fn resize_display(ctx: RegionCtx, panel: Entity) -> i32 ! AbiError {
+    let previous = try interpolation_delay(ctx, panel)
+    let matrix: [f32; 16] = [
+        2.0, 0.0, 0.0, 0.0,
+        0.0, 2.0, 0.0, 0.0,
+        0.0, 0.0, 2.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    let edit = DisplayEdit { interpolation_duration: some(10) }
+    try edit.update(ctx, panel, some(0), some(matrix))
+    return previous
+}
+```
+
+Gib mindestens eine Einstellung an. Lass `text`, `block`, `style` und `item_display` weg. Für `matrix` übergibst du 16 `f32`-Werte zeilenweise und lässt `transformation` weg. Mit `clear_brightness` gilt wieder das Licht der Welt. Setze `glow_color_override` auf `some(-1)`, um die vorgegebene Leuchtfarbe zu entfernen.
+
+`interpolation_delay` liest über `entity_display_delay` die aktuelle Startverzögerung auf dem Server in Ticks mit Vorzeichen. Wie viel Zeit auf dem Client verbleibt, lässt sich daraus nicht ablesen. Ohne `start_interpolation` behält der Client den Startzeitpunkt. Änderungen an `width`, `height`, `view_range`, `glow_color_override` und `teleport_duration` stören eine laufende Animation dann nicht. Änderungen an der Transformation, an `billboard`, `brightness`, den Schatteneinstellungen oder `interpolation_duration` lassen sie springen. Um diese Werte mittendrin zu ändern, übergib `some(0)` als Verzögerung und setze `interpolation_duration` auf die verbleibenden Ticks. `DisplayEdit.update` funktioniert auch mit einer Anzeigeentität, die derselbe Aufruf erzeugt hat oder die ein Handler für `entity_spawn` erhält. Jede ausdrücklich gesetzte Verzögerung startet sie neu, selbst bei einer erneuten Null. Warte nach dem Setzen von `teleport_duration` eine Aktualisierung der Entitätsverfolgung ab, bevor du die Anzeigeentität bewegst.
+
+`entity_display_update` erwartet ein namenloses NBT-Compound mit höchstens 4096 Bytes. Verwende die Feldnamen der gespeicherten Daten und bei Bedarf das zusätzliche Int-Feld `start_interpolation`. `interpolation_duration`, `teleport_duration` und `glow_color_override` sind Int-Werte. `billboard` ist ein String. `view_range`, `shadow_radius`, `shadow_strength`, `width` und `height` sind endliche, nicht negative Float-Werte. Übergib für `brightness` ein Compound mit den Int-Feldern `block` und `sky` oder zum Zurücksetzen den Byte-Wert `0b`. `transformation` nimmt eine Liste mit 16 zeilenweise angeordneten Float-Werten oder ein Compound mit vier Float-Listen an. `translation` und `scale` haben je 3 Einträge, `left_rotation` und `right_rotation` je 4.
+
 Verwende `DisplayEdit.spawn` mit `DisplayKind.Item(some(stack))` für ein `ItemEdit`. Später lässt sich `item_display` ändern, während der Stapel erhalten bleibt. Das Zusammenführen von Gegenstandskomponenten kann einen Stapel nicht zuverlässig ersetzen. Für eine Blockanzeige gib ein aufgelöstes `BlockData` an.
 
 ## Anweisungen an Mobs {#mob-orders}
@@ -393,6 +473,27 @@ Bei einer Grundchance von `0` entfällt der normale Ausrüstungswurf. Bis einsch
 Verwende endliche, nicht negative Werte. `set_drop_chance(slot)` stellt den Standardwert `0.085` wieder her. Pro Platz gilt die letzte Änderung. `apply(ctx)` reiht mit `world_write` eine einzige Zusammenführung ein, die ausschließlich die geänderten Chancen enthält. Lies das Ergebnis in einem späteren Rückruf aus. Eine Live-Instanz verwendet `MobEquipment.live(ctx, mob)` und `apply_live(ctx)` für eine sofortige Änderung.
 
 Beide Aufrufe lesen die Kreatur erneut aus. Haben sich Gegenstand, Anzahl oder Komponenten in einem bearbeiteten Platz geändert, schlägt die gesamte Änderung mit `STATUS_CONFLICT` fehl. In einer Region kann sich die Ausrüstung zwischen dieser Prüfung und der eingereihten Zusammenführung noch ändern.
+
+`EquipmentEdit.live(ctx, entity)` erfasst Welt, UUID, Typ und gespeicherte Ausrüstung eines Lebewesens außer Spielern. Hier erhält eine Wache in einem Schritt einen Helm und ein Schwert.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.equipment.{EquipmentEdit, Slot}
+import calcite.items.{new_item}
+
+pub fn equip_guard(ctx: LiveCtx, guard: Entity) -> bool ! AbiError {
+    var gear = try EquipmentEdit.live(ctx, guard)
+    gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    gear.set(Slot.MainHand, some(try new_item("minecraft:iron_sword")))
+    return try gear.apply(ctx, true)
+}
+```
+
+Mit `set` bearbeitest du einen beliebigen der acht Plätze. Übergib `none`, um ihn zu leeren. `replace_armor` übernimmt ein `ArmorContents` und ersetzt den Inhalt der vier Plätze von den Füßen bis zum Kopf. `clear_armor()` leert diese vier, `clear()` alle acht.
+
+`apply` (`live_equipment_apply`) prüft, ob Welt, UUID und Typ noch übereinstimmen. Es vergleicht die gespeicherten Gegenstände nur auf den bearbeiteten Plätzen. Ein Konflikt oder ein nicht unterstützter Stapel führt zu einem Fehler. Entweder werden alle Änderungen sofort übernommen oder die gesamte Ausrüstung bleibt unverändert. Du erhältst `true`, wenn sich etwas geändert hat, und `false`, wenn schon alles übereinstimmte.
+
+`quiet` ist standardmäßig `false`. Mit `true` unterdrückst du nur die Geräusche, die beim Anlegen durch diese Änderung entstehen würden. Welche Gegenstände auf die einzelnen Plätze passen, bestimmen die üblichen Befehlsregeln. Die Kreatur benutzt den Gegenstand möglicherweise nicht. Die Chance, dass sie ihn fallen lässt, bleibt gleich.
 
 ## Rüstungsständer {#armor-stands}
 

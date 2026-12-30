@@ -1919,3 +1919,51 @@ Another plugin started or stopped exporting a service. Requires `events` and `me
 | `name` | `str` | no | The public service name, without the `live:` prefix. |
 | `version` | `str` | no | The exported version, without build metadata. |
 | `reason` | `str` | no | An `export` adds a registration. A `reload`, `unload`, `faults` or `budget` notice retires one. |
+
+## terrain_result
+
+Reports a batch to the plugin instance that requested it. Each row describes a past check, so check again before using the chunk.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 120 | 1.154 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `request` | `i64` | no | The positive number returned by `terrain_request_batch`. |
+| `world` | [`handle:world`](README.md#handles) | no | The requested world. Its handle may have expired. |
+| `chunks` | `nbt` | no | In request order, including duplicates. Each compound has chunk `x` and `z`, the `tick` of the check as `server_tick` gives it and a `status` of `ready`, `expired` or `closed`. Later versions can add statuses. |
+
+## player_profile_result
+
+Result for the plugin instance that asked. Requires `net_http`. Reloading or disabling the plugin stops delivery. Pending service calls keep their slots until the server collects the replies.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 121 | 1.160 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `request` | `i64` | no | The positive number returned by the lookup. If a command replies with an error, the server drops the lookups it queued. |
+| `cached` | `bool` | no | True for a hit in the shared, size-limited profile cache, including a cached miss. |
+| `status` | `i32` | no | `ok` for a profile, `not_found` if no account matches or a cache-only lookup found none, `io_error` if the account services failed or are paused after failures, `budget_exceeded` if the profile did not fit. |
+| `profile` | `nbt` | no | UUID, name and properties with optional signatures. The server may group properties by name when preparing the event. Optional. |
+
+## portal_exit
+
+Fires once for the root traveler after `portal_use` and any `player_teleport` edits. The landing and motion are known, but the trip can still fail. A filter selects the traveler. You need `world_write` to set or clear `velocity`. The event can't be cancelled. Cancel `portal_use` to stop a trip.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 122 | 1.164 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The traveler in the source world. For anything but a player, read it with `entity_snapshot`. Its NBT can't be read here, and on the way to another world the other calls return `stale_handle`. |
+| `from` | [`handle:world`](README.md#handles) | no | The world the traveler leaves. |
+| `to` | [`handle:world`](README.md#handles) | no | The destination world after any edits. |
+| `portal` | `str` | no | The original route, `nether`, `end` or `gateway`. |
+| `destination` | `vec3` | no | The final landing coordinates in `to`. |
+| `before` | `vec3` | no | The movement used to calculate the exit. For a player this is the last movement known to the server. A vehicle can use its driver's movement. It can differ from the stored velocity. |
+| `proposed` | `vec3` | no | The default absolute velocity after the portal turns or resets the movement, in blocks per tick. It can be past what `velocity` accepts. |
+| `velocity` | `vec3` | yes | An absolute velocity for this trip, initially absent. Each component must be finite and between -10 and 10 blocks per tick, inclusive. Even a value equal to `proposed` makes the motion absolute. Clear it to keep the usual relative flags. Optional. |

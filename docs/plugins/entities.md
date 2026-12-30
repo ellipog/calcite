@@ -47,6 +47,32 @@ Normal region events, player-following tasks and region commands can query local
 
 It fails with `stale_handle` for an entity it can't find, and `out_of_region` for one in another region.
 
+## Chunk access and entity queries
+
+In API 1.154, `ctx.region_owns_chunks(world, min_x, min_z, max_x, max_z)` checks every chunk between the two corners, including both ends. Reversed bounds, more than 1024 chunks or a chunk outside the `i32` block range give `bad_argument`. A stale world gives `stale_handle`.
+
+In a region, the result is true when the region owns every chunk. Chunks lent to this callback count too. For a valid area, server scope with `whole_world` returns true. Global and live scopes return false. The result doesn't identify the owner or guarantee that chunks are loaded, that you can write or that a later call will have access.
+
+In `calcite.regions`, `owns_chunk`, `owns_block` and `owns_location` check a square with a radius of 0 to 15 chunks. The default is 0. `owns_entity` converts `out_of_region` to false and propagates other errors.
+
+`ctx.entities_in_box_filtered(world, box, filter)` uses a `BlockBox` and a `Filter` registered by this plugin during its current load. It keeps the position test, snapshot and order of `entities_in_box` without extending access.
+
+The SDK helpers `entities` and `nearest` take an optional filter. They test exact positions inside an `Aabb`, including lower bounds and excluding upper bounds. `nearest` takes a `Vec3` point and keeps the first match on a tie. Use a positive span on each axis and a finite point.
+
+`count_in_block` returns `none` outside the region and `some(0)` for an accessible block with no matches.
+
+```calx
+import calcite.{AbiError, BlockPos, Filter, RegionCtx, World}
+import calcite.geometry.{block_bounds}
+import calcite.regions.{entities, owns_block}
+
+pub fn count_in_block(ctx: RegionCtx, world: World, at: BlockPos, wanted: Filter) -> usize? ! AbiError {
+    if not (try owns_block(ctx, world, at)) { return none }
+    let matches = try entities(ctx, world, block_bounds(at), filter: some(wanted))
+    return some(matches.len())
+}
+```
+
 ## Attack weapons
 
 Use `AttackWeapon.read(ctx, entity)` in a region or with `whole_world`. For a player, pass the result of `ctx.player_entity(player)`. A live instance uses `AttackWeapon.live(ctx, entity)` (`live_entity_weapon`). The read sees the current stack. Queued changes take effect after they commit.
@@ -66,6 +92,34 @@ pub fn saved_crossbow(ctx: RegionCtx, arrow: Entity) -> ItemEdit? ! AbiError {
 ```
 
 An arrow or spectral arrow keeps its launcher separately from the pickup item. `saved_launcher()` recognizes a bow or crossbow by the saved ID and preserves any other ID as `SavedLauncher.Other(id)`. A command can supply that stack, and hits can wear it out. The ID alone cannot tell you how the arrow was fired. Tridents, snowballs and ice balls use their own stack. The SDK preserves an unknown source as `WeaponSource.Other(name)`. Firework rockets have no weapon slot.
+
+## Active item use
+
+`ActiveUse.read(ctx, entity)` reads what a player, living mob or armor stand was using at the last update. `ActiveUse.player(ctx, player)` looks up the entity with `player_entity`. Both use `entity_active_item` in a `RegionCtx` or `ServerCtx`. The host must lend the local entity to the callback. No extra grant is needed. In a `LiveCtx`, `ActiveUse.live(ctx, entity)` uses `live_entity_active_item` with the `live` grant.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.active_items.{ActiveUse}
+
+pub fn using_player_item(ctx: RegionCtx, player: Player) -> String? ! AbiError {
+    let active = try ActiveUse.player(ctx, player) else return none
+    return some("{active.item.item_id()} {active.elapsed()}/{active.duration}")
+}
+```
+
+The read changes nothing and ignores pending slot edits. An empty unnamed NBT compound gives `none` when idle or without a usable stack. Otherwise `hand` is an Int (`HAND_MAIN` = 0 or `HAND_OFF` = 1) and `item` is a Compound read as a detached `ItemEdit`. Use `item_id()` and `amount()` on the stack.
+
+`duration`, `remaining` and the optional `block_delay` are signed Int ticks. Only `remaining` may be negative. `elapsed()` subtracts `remaining` from `duration` in `i64`. Only players can have a delay. It accounts for defaults, overrides and removals. `blocking()` is true when a delay is present and the elapsed time has reached it. It cannot predict a hit or damage. A player's `duration` is the one the use started with. A mob's is worked out from the stack it uses now.
+
+The read fails for a stale handle, a nonliving entity, a missing binding, the wrong region or a reply over 1 MiB. In `entity_land` and `mob_item_damage` the event's own mob can't be read and gives `wrong_phase`.
+
+## Actor controls
+
+In a `LiveCtx`, `ActorControls.read(ctx, entity)` from `calcite.actor_controls` calls `live_actor_controls` with the `live` grant. It always reports `horizontal_collision` and `vertical_collision`. If terrain or block data is missing, `climbing` is `none`. The read never requests chunks.
+
+For a player, `source` is `ControlSource.Player` with the last reported `PlayerKeys`. The `input_flags` bits are `forward()` (1), `backward()` (2), `left()` (4), `right()` (8), `jump()` (16), `sneak()` (32) and `sprint()` (64). Left is positive on `sideways_axis()` and forward on `forward_axis()`. Opposite keys cancel. The read infers neither yaw nor upward input for players.
+
+For mobs and armor stands, `ControlSource.Mob` carries `MobControls` with `body_yaw`, `sideways`, `upward`, `forward` and `jumping`. These inputs give no displacement or prediction. The read fails for a stale handle, a remote or nonliving entity, or a reply over 1024 bytes.
 
 ## Dropped items
 
@@ -295,6 +349,32 @@ pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiE
 
 The last argument of `DisplayEdit.apply` starts interpolation with a fresh delay in ticks. The server sends this delay to viewers and leaves it out of the save. `teleport_duration` takes 0 to 59 ticks. `Brightness` sets block and sky light from 0 to 15 each. `clear_brightness` removes the override, so the world lights the display again. The editor rejects negative dimensions and durations, nonfinite transforms and zero-length rotation quaternions.
 
+`DisplayEdit.update` uses `entity_display_update` to queue settings for one existing display without reloading its content. It requires `world_write`. This example returns the previous start delay and replaces the transform with a uniform scale of 2.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayEdit, interpolation_delay}
+
+pub fn resize_display(ctx: RegionCtx, panel: Entity) -> i32 ! AbiError {
+    let previous = try interpolation_delay(ctx, panel)
+    let matrix: [f32; 16] = [
+        2.0, 0.0, 0.0, 0.0,
+        0.0, 2.0, 0.0, 0.0,
+        0.0, 0.0, 2.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    let edit = DisplayEdit { interpolation_duration: some(10) }
+    try edit.update(ctx, panel, some(0), some(matrix))
+    return previous
+}
+```
+
+Supply at least one setting. Leave out `text`, `block`, `style` and `item_display`. For `matrix`, pass 16 `f32` values in row-major order and omit `transformation`. Use `clear_brightness` to restore world lighting and set `glow_color_override` to `some(-1)` to clear the color.
+
+`interpolation_delay` calls `entity_display_delay` to read the signed start delay the server tracks in ticks. The client’s remaining time is unknown. Without `start_interpolation` the client keeps its start time. Changes to `width`, `height`, `view_range`, `glow_color_override` and `teleport_duration` then leave a running animation alone. Changes to the transformation, `billboard`, `brightness`, the shadow settings or `interpolation_duration` make it jump. To change those part way through, pass `some(0)` as the delay and set `interpolation_duration` to the ticks that are left. `DisplayEdit.update` also takes a display the same call spawned, or one an `entity_spawn` handler is told about. Any explicit delay restarts it, even another zero. Allow one tracking update between setting `teleport_duration` and moving the display.
+
+`entity_display_update` takes an unnamed NBT compound up to 4096 bytes. Use the saved field names plus the optional int `start_interpolation`. `interpolation_duration`, `teleport_duration` and `glow_color_override` are ints. `billboard` is a string. `view_range`, `shadow_radius`, `shadow_strength`, `width` and `height` are finite, nonnegative floats. For `brightness`, send a compound with ints `block` and `sky` or the byte `0b` to clear it. `transformation` takes a list of 16 floats in row-major order or a compound with four float lists. `translation` and `scale` take 3 values each, and `left_rotation` and `right_rotation` take 4 each.
+
 Use `DisplayEdit.spawn` with `DisplayKind.Item(some(stack))` for an `ItemEdit`. Later edits can change `item_display` and keep the stack. Merging item components cannot reliably replace a whole stack. For a block display, supply a resolved `BlockData`.
 
 ## Mob orders
@@ -393,6 +473,27 @@ A base chance of `0` skips the normal equipment roll. Up to and including `1`, a
 Use finite, nonnegative chances. `set_drop_chance(slot)` restores the default of `0.085`. The last edit to a slot wins. `apply(ctx)` queues a single `world_write` merge of just the edited chances. Read again in a later callback to see the result. A live instance uses `MobEquipment.live(ctx, mob)` and `apply_live(ctx)` for an immediate change.
 
 Both calls reread the mob. If the item, count or components in any edited slot have changed, the entire edit fails with `STATUS_CONFLICT`. In a region the equipment can still change between this check and the queued merge.
+
+`EquipmentEdit.live(ctx, entity)` records the world, UUID, type and saved equipment of a living entity other than a player. Here a guard gets a helmet and a sword in one edit.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.equipment.{EquipmentEdit, Slot}
+import calcite.items.{new_item}
+
+pub fn equip_guard(ctx: LiveCtx, guard: Entity) -> bool ! AbiError {
+    var gear = try EquipmentEdit.live(ctx, guard)
+    gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    gear.set(Slot.MainHand, some(try new_item("minecraft:iron_sword")))
+    return try gear.apply(ctx, true)
+}
+```
+
+Use `set` for any of the eight slots. Pass `none` to empty one. `replace_armor` takes an `ArmorContents` and replaces the four slots from feet to head. `clear_armor()` empties those four and `clear()` empties all eight.
+
+`apply` (`live_equipment_apply`) checks that the world, UUID and type still match. It compares saved items only in the slots you touched. A conflict or an unsupported stack is an error. It writes all changes immediately or leaves every slot as it was. You get `true` if anything changed and `false` if everything already matched.
+
+`quiet` defaults to `false`. Passing `true` suppresses only the equip sounds this edit would add. The usual command rules decide what fits each slot. The mob may leave an item unused. Drop chances stay the same.
 
 ## Armor stands
 

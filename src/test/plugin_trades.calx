@@ -34,10 +34,11 @@ import calcite.abi
 import calcite.{RegionCtx, CALL_KIND_MESSAGE, MESSAGE_TARGET_PLAYER, PROTOCOL_STATE_PLAY, STATUS_DENIED, CALL_KIND_PROVIDER, LOG_LEVEL_INFO, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_TRADES, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_OK, STATUS_SERVICE_FAILED, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE}
 import calcite.gossip.{Reputation}
 import calcite.item_nbt.{item_size_with_limit}
+import calcite.items.{edit_item, new_item}
 import calcite.kit.{one_tag, to_bytes}
-import calcite.trade_offers.{TradeDraw, TradeItem, TradeOffer, read_offers, write_offers}
+import calcite.trade_offers.{TradeCosts, TradeDraw, TradeItem, TradeOffer, read_offers, write_offers}
 import std.bytes.{put_u64_le, u64_le}
-import std.nbt.{Tag}
+import std.nbt.{Tag, parse_snbt}
 
 fn wrapping(ctx: u64) -> bool {
     var bytes = List<u8>()
@@ -49,6 +50,7 @@ fn wrapping(ctx: u64) -> bool {
 fn load(ctx: u64) -> i32 {
     if not wrapping(ctx) {
         examples()
+        cost_checks()
         var amount = 0
         assert(abi.trade_price(ctx, write_offers([exchange("minecraft:cookie")])!, false, 0, -1, mut amount) == STATUS_WRONG_PHASE)
     }
@@ -81,6 +83,110 @@ fn invalid_bytes(bytes: List<u8>) {
     assert(e.code == STATUS_BAD_LAYOUT)
 }
 
+fn cost_checks() {
+    var costs = TradeCosts.new()
+    let sell = TradeItem.new("minecraft:diamond")
+    let err(empty) = costs.offer(sell) else panic("no payment")
+    assert(empty.code == STATUS_BAD_ARGUMENT)
+    var first = TradeItem.new("minecraft:emerald", 4)
+    first.components.insert("minecraft:custom_name", Tag.String(String("Token")))
+    let second = TradeItem.new("minecraft:leather", 2)
+    costs.add(first)!
+    costs.add(second)!
+    let pair = costs.items()
+    assert(pair == [first.copy(), second.copy()])
+    first.components.insert("minecraft:custom_name", Tag.String(String("Changed")))
+    var exposed = costs.items()
+    exposed[0].count = 99
+    exposed[0].components.insert("minecraft:custom_name", Tag.String(String("Changed")))
+    assert(costs.items()[0].components["minecraft:custom_name"] == Tag.String(String("Token")))
+    assert(costs.items()[0].count == 4)
+    let err(full) = costs.add(first) else panic("third payment")
+    let err(index) = costs.remove(2) else panic("missing slot")
+    assert(full.code == STATUS_BAD_ARGUMENT and index.code == STATUS_BAD_ARGUMENT)
+    var alias = pair[0].copy()
+    alias.components.insert("custom_name", Tag.String(String("Other")))
+    let err(bad) = costs.replace([second.copy(), alias]) else panic("duplicate component")
+    assert(bad.code == STATUS_BAD_ARGUMENT and costs.items() == pair)
+
+    let offer = costs.offer(sell)!
+    assert(offer.buy == pair[0] and offer.buy_b == some(second.copy()))
+    var draft = offer.costs()
+    assert(draft.remove(0)! == pair[0] and draft.items() == [second.copy()])
+    let single = offer.with_costs(draft)!
+    assert(single.buy == second and single.buy_b == none and offer.costs().items() == pair)
+    draft.replace([])!
+    let err(_) = single.with_costs(draft) else panic("cleared both payments")
+    assert(single.buy == second)
+
+    // Each half fits alone. Together they exceed the whole offer's 1 MiB limit.
+    var data = LinkedMap<String, Tag>()
+    data.insert("pad", Tag.ByteArray([0i8; 524288]))
+    first.components.insert("minecraft:custom_data", Tag.Compound(data))
+    var supplied: List<TradeItem> = [first.copy()]
+    draft.replace(supplied)!
+    supplied[0].count = 100
+    assert(draft.offer(sell)!.buy.count == 4)
+    let err(size) = draft.offer(first) else panic("oversized offer")
+    assert(size.code == STATUS_BAD_ARGUMENT and draft.offer(sell)!.buy.count == 4)
+}
+
+fn stack_checks(ctx: RegionCtx, offer: TradeOffer) {
+    var bricks = new_item("brick", 9)!
+    bricks.set("custom_data", parse_snbt("\{ticket:\{id:17\}\}")!)!
+    bricks.set("max_stack_size", Tag.Int(64))!
+    let cost = TradeItem.cost(ctx, bricks)!
+    assert(cost.components.len() == 2 and cost.edit(ctx)! == bricks)
+    var removed = bricks.copy()
+    removed.unset("custom_name")!
+    let err(_) = TradeItem.cost(ctx, removed) else panic("removal of an absent name")
+    bricks.reset("max_stack_size")!
+    bricks.unset("item_name")!
+    let err(removal) = TradeItem.cost(ctx, bricks) else panic("negative payment predicate")
+    assert(removal.code == STATUS_BAD_ARGUMENT)
+    let result = TradeItem.result(ctx, bricks)!
+    assert(result.edit(ctx)! == bricks and result.components.contains("!minecraft:item_name"))
+
+    // Nine bricks plus floor(9 * 0.5) less the saved adjustment of two.
+    var expected = bricks.copy()
+    expected.set_amount(11)
+    assert(offer.adjust_item(ctx, bricks)! == expected and bricks.amount() == 9)
+    bricks.set("max_stack_size", Tag.Int(10))!
+    assert(offer.adjust_item(ctx, bricks)!.amount() == 10)
+    bricks.set_amount(1)
+    bricks.unset("max_stack_size")!
+    var raise_price = offer.copy()
+    raise_price.special_price = 20
+    assert(raise_price.adjust_item(ctx, bricks)! == bricks)
+    bricks.set_amount(0)
+    let err(_) = raise_price.adjust_item(ctx, bricks) else panic("priced an empty stack")
+    assert(bricks.amount() == 0)
+
+    let pending = parse_snbt("\{id:'minecraft:book',count:9,'calcite:inactive_enchantments':\{'minecraft:enchantments':\{'away:ink':2\}\}\}")!
+    let book = edit_item(ctx, to_bytes(pending))!
+    let err(_) = TradeItem.cost(ctx, book) else panic("lost levels on a cost")
+    let err(_) = TradeItem.result(ctx, book) else panic("lost levels on a result")
+    var adjusted = book.copy()
+    adjusted.set_amount(11)
+    assert(offer.adjust_item(ctx, book)! == adjusted)
+
+    let raw = parse_snbt("[\{buy:\{id:'minecraft:emerald',extra:1\},sell:\{id:'minecraft:book'\},future:23\}]")!
+    var saved = read_offers(to_bytes(raw))![0].copy()
+    let err(_) = saved.buy.edit(ctx) else panic("lost an extra field")
+    saved.uses = 2
+    saved.max_uses = 9
+    saved.reward_exp = false
+    saved.xp = 4
+    saved.keep_special_price = true
+    saved.demand = -2
+    saved.special_price = 3
+    saved.price_multiplier = 0.25f32
+    var changed = saved.copy()
+    changed.buy = offer.buy.copy()
+    changed.buy_b = offer.buy_b.copy()
+    assert(saved.with_costs(offer.costs())! == changed)
+}
+
 fn price_checks(ctx: RegionCtx) {
     var offer = exchange("minecraft:diamond")
     offer.buy.count = 10
@@ -90,6 +196,7 @@ fn price_checks(ctx: RegionCtx) {
     offer.price_multiplier = 0.5f32
     offer.special_price = -2
     let original = offer.copy()
+    stack_checks(ctx, offer)
     let quote = offer.adjusted_buy(ctx)!
     assert(quote.count == 13 and quote.id == offer.buy.id and quote.components == offer.buy.components)
     assert(offer.villager_buy(ctx, 0)!.count == 15)
@@ -300,14 +407,16 @@ fn call(ctx: u64, kind: u32, claim: u64, len: u32) -> i32 {
         if abi.provider_call_vanilla(ctx, claim, input, mut second) != STATUS_WRONG_PHASE { return -52 }
         if abi.log(ctx, LOG_LEVEL_INFO, "trade wrapped") != STATUS_OK { return -53 }
     } else if draw.profession == "minecraft:farmer" {
-        price_checks(RegionCtx { token: ctx })
-        var offer = exchange("minecraft:diamond")
-        offer.buy.count = 4
+        let region = RegionCtx { token: ctx }
+        price_checks(region)
+        var costs = TradeCosts.new()
+        costs.add(TradeItem.cost(region, new_item("emerald", 4)!)!)!
+        if draw.level > 1 { costs.add(TradeItem.new("minecraft:leather", 2))! }
+        var offer = costs.offer(TradeItem.result(region, new_item("diamond")!)!)!
         offer.demand = 1
         offer.price_multiplier = 0.5f32
         offer.special_price = -1
         offer.keep_special_price = true
-        if draw.level > 1 { offer.buy_b = some(TradeItem.new("minecraft:leather", 2)) }
         offer.xp = 3
         output = write_offers([offer])!
         if abi.log(ctx, LOG_LEVEL_INFO, "trade replaced") != STATUS_OK { return -54 }

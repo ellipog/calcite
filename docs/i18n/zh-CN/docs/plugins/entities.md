@@ -47,6 +47,32 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 
 找不到实体时，它以 `stale_handle` 失败；实体位于其他区域时，以 `out_of_region` 失败。
 
+## 区块访问与实体查询 {#chunk-access-and-entity-queries}
+
+从 API 1.154 起，`ctx.region_owns_chunks(world, min_x, min_z, max_x, max_z)` 检查两个角之间的所有区块，包含两端。上下界颠倒、超过 1024 个区块，或有区块的方块坐标超出 `i32` 范围时，返回 `bad_argument`。世界句柄已失效时返回 `stale_handle`。
+
+在区域作用域中，只有该区域拥有全部区块时才返回真，临时借给本次回调的区块也算在内。对于有效区域，拥有 `whole_world` 的服务器作用域返回真，全局作用域和实时作用域返回假。结果不指明所有者，也不保证区块已加载、有写入权限或下次调用仍可访问。
+
+`calcite.regions` 中的 `owns_chunk`、`owns_block` 和 `owns_location` 检查半径为 0 到 15 个区块的正方形区域，默认半径为 0。`owns_entity` 遇到 `out_of_region` 时返回假，其他错误照常传递。
+
+`ctx.entities_in_box_filtered(world, box, filter)` 接受一个 `BlockBox` 和本插件在本次加载期间注册的 `Filter`。位置判定、快照和顺序均与 `entities_in_box` 相同，过滤器不会扩大访问范围。
+
+SDK 中的 `entities` 和 `nearest` 都接受可选的过滤器。它们按精确位置判断实体是否在 `Aabb` 内，包含下界，不包含上界。`nearest` 接受一个 `Vec3` 点，距离相同时选取第一个匹配的实体。各轴的跨度必须为正，点的坐标必须是有限值。
+
+`count_in_block` 在区域外返回 `none`，在可访问但没有匹配实体的方块内返回 `some(0)`。
+
+```calx
+import calcite.{AbiError, BlockPos, Filter, RegionCtx, World}
+import calcite.geometry.{block_bounds}
+import calcite.regions.{entities, owns_block}
+
+pub fn count_in_block(ctx: RegionCtx, world: World, at: BlockPos, wanted: Filter) -> usize? ! AbiError {
+    if not (try owns_block(ctx, world, at)) { return none }
+    let matches = try entities(ctx, world, block_bounds(at), filter: some(wanted))
+    return some(matches.len())
+}
+```
+
 ## 攻击武器 {#attack-weapons}
 
 在区域内或拥有 `whole_world` 时使用 `AttackWeapon.read(ctx, entity)`。读取玩家时传入 `ctx.player_entity(player)` 的结果。实时实例使用 `AttackWeapon.live(ctx, entity)`（`live_entity_weapon`）。读取的是当前堆栈，排队的更改提交后才会生效。
@@ -66,6 +92,34 @@ pub fn saved_crossbow(ctx: RegionCtx, arrow: Entity) -> ItemEdit? ! AbiError {
 ```
 
 普通箭和光灵箭分别保存发射武器和拾取物品。`saved_launcher()` 根据保存的 ID 识别弓或弩，其他 ID 则保留为 `SavedLauncher.Other(id)`。命令可以设置该堆栈，命中时武器可能耗尽耐久。仅凭 ID 无法判断箭的实际发射方式。三叉戟、雪球和冰球使用各自的物品堆栈。SDK 会将未知来源保留为 `WeaponSource.Other(name)`。烟花火箭没有武器槽。
+
+## 使用中的物品 {#active-item-use}
+
+`ActiveUse.read(ctx, entity)` 读取玩家、生物或盔甲架在上次更新时正在使用的物品。`ActiveUse.player(ctx, player)` 通过 `player_entity` 查找实体。两者都在 `RegionCtx` 或 `ServerCtx` 中调用 `entity_active_item`。回调必须能访问本地实体，无需额外授权。在 `LiveCtx` 中，`ActiveUse.live(ctx, entity)` 通过 `live` 权限调用 `live_entity_active_item`。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.active_items.{ActiveUse}
+
+pub fn using_player_item(ctx: RegionCtx, player: Player) -> String? ! AbiError {
+    let active = try ActiveUse.player(ctx, player) else return none
+    return some("{active.item.item_id()} {active.elapsed()}/{active.duration}")
+}
+```
+
+读取不会改变状态，也不会反映尚未生效的槽位改动。未使用物品或没有可用物品堆时，空的无名 NBT 复合标签对应 `none`。否则，`hand` 为 Int（`HAND_MAIN` = 0，`HAND_OFF` = 1），`item` 为 Compound，读为独立的 `ItemEdit` 副本。可用 `item_id()` 和 `amount()` 读取物品 ID 和数量。
+
+`duration`、`remaining` 和可选的 `block_delay` 都是以游戏刻为单位的有符号 Int。只有 `remaining` 可以为负数。`elapsed()` 用 `i64` 计算 `duration` 减去 `remaining` 的差。只有玩家可能有格挡延迟，计算时会考虑默认值、覆盖和移除。存在延迟且已达到该时长时，`blocking()` 返回 true。它无法预测是否命中或造成多少伤害。玩家的 `duration` 是开始使用时确定的时长。生物的则根据当前使用的物品堆计算。
+
+句柄失效、实体没有生命、回调缺少相应绑定、实体位于其他区域或返回数据超过 1 MiB 时，读取失败。在 `entity_land` 和 `mob_item_damage` 中，无法读取事件本身的生物，会返回 `wrong_phase`。
+
+## 实体控制输入 {#actor-controls}
+
+在 `LiveCtx` 中，`calcite.actor_controls` 的 `ActorControls.read(ctx, entity)` 通过 `live` 权限调用 `live_actor_controls`。结果始终包含 `horizontal_collision` 和 `vertical_collision`。缺少地形或方块数据时，`climbing` 为 `none`。读取不会请求区块。
+
+对于玩家，`source` 为 `ControlSource.Player`，`PlayerKeys` 表示客户端上次报告的按键状态。`forward()`（1）、`backward()`（2）、`left()`（4）、`right()`（8）、`jump()`（16）、`sneak()`（32）和 `sprint()`（64）分别对应 `input_flags` 的各位。`sideways_axis()` 向左为正，`forward_axis()` 向前为正，相反的按键相互抵消。读取不会推断玩家的偏航角或向上输入。
+
+对于生物和盔甲架，`ControlSource.Mob` 中的 `MobControls` 提供 `body_yaw`、`sideways`、`upward`、`forward` 和 `jumping`。这些输入不表示位移，也不预测移动。句柄失效、实体在远端或不属于生物实体、返回数据超过 1024 字节时，读取失败。
 
 ## 掉落物 {#dropped-items}
 
@@ -295,6 +349,32 @@ pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiE
 
 每次调用 `DisplayEdit.apply` 时，最后一个参数都会重新指定插值开始前的延迟，单位为游戏刻。服务器将此值发送给观察者，但不会保存。`teleport_duration` 接受 0 到 59 游戏刻。`Brightness` 分别设置方块光照和天空光照，取值范围均为 0 到 15。`clear_brightness` 会移除该设置，让展示实体重新使用世界光照。编辑器会拒绝负的尺寸和持续时间、包含非有限值的变换以及长度为零的旋转四元数。
 
+`DisplayEdit.update` 通过 `entity_display_update` 将一个已有展示实体的设置改动加入队列，无需重新加载其内容。此操作需要 `world_write`。这个例子返回原来的开始延迟，并用各轴统一缩放 2 倍的矩阵替换原来的变换。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayEdit, interpolation_delay}
+
+pub fn resize_display(ctx: RegionCtx, panel: Entity) -> i32 ! AbiError {
+    let previous = try interpolation_delay(ctx, panel)
+    let matrix: [f32; 16] = [
+        2.0, 0.0, 0.0, 0.0,
+        0.0, 2.0, 0.0, 0.0,
+        0.0, 0.0, 2.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    let edit = DisplayEdit { interpolation_duration: some(10) }
+    try edit.update(ctx, panel, some(0), some(matrix))
+    return previous
+}
+```
+
+至少指定一项设置。不要传入 `text`、`block`、`style` 或 `item_display`。使用 `matrix` 时按行传入 16 个 `f32` 值，并省略 `transformation`。用 `clear_brightness` 恢复世界光照，将 `glow_color_override` 设为 `some(-1)` 可清除发光颜色设置。
+
+`interpolation_delay` 调用 `entity_display_delay` 读取服务器记录的有符号开始延迟，单位为游戏刻。它无法获知客户端还剩多少时间。省略 `start_interpolation` 时，客户端保留原来的开始时间。此时更改 `width`、`height`、`view_range`、`glow_color_override` 和 `teleport_duration` 不影响正在播放的动画，而更改变换、`billboard`、`brightness`、阴影设置或 `interpolation_duration` 会让动画跳变。要在动画中途更改这些设置，请把延迟设为 `some(0)`，并把 `interpolation_duration` 设为剩余的游戏刻数。`DisplayEdit.update` 也可用于同一次调用中生成的展示实体，或 `entity_spawn` 处理函数收到的展示实体。显式指定延迟会重新开始插值，即使再次指定零也一样。设置 `teleport_duration` 后，等一次实体追踪更新再移动展示实体。
+
+`entity_display_update` 接受一个不超过 4096 字节的无名 NBT 复合标签。使用存档中的字段名，还可传入 int 类型的 `start_interpolation`。`interpolation_duration`、`teleport_duration` 和 `glow_color_override` 为 int。`billboard` 为字符串。`view_range`、`shadow_radius`、`shadow_strength`、`width` 和 `height` 为有限的非负 float。`brightness` 使用含有 `block` 和 `sky` 两个 int 的复合标签，传入字节 `0b` 可清除设置。`transformation` 接受按行排列的 16 个 float 组成的列表，或包含四个 float 列表的复合标签，其中 `translation` 和 `scale` 各有 3 项，`left_rotation` 和 `right_rotation` 各有 4 项。
+
 要使用 `ItemEdit`，请将 `DisplayKind.Item(some(stack))` 传给 `DisplayEdit.spawn`。之后可以修改 `item_display` 并保留物品堆。合并物品组件无法保证完整替换物品堆。展示方块时请传入已解析的 `BlockData`。
 
 ## 给生物的命令 {#mob-orders}
@@ -393,6 +473,27 @@ pub fn keep_sword(ctx: RegionCtx, mob: Entity) ! AbiError {
 概率必须是有限的非负数。`set_drop_chance(slot)` 将概率恢复为默认值 `0.085`。同一槽位以最后一次编辑为准。`apply(ctx)` 通过一次 `world_write` 合并将改动排入队列，只写入编辑过的概率。在之后的回调中重新读取即可查看结果。实时实例使用 `MobEquipment.live(ctx, mob)` 和 `apply_live(ctx)` 立即应用改动。
 
 两种调用都会重新读取生物数据。如果任一编辑过的槽位中的物品类型、数量或组件发生了变化，整个编辑操作都会失败并返回 `STATUS_CONFLICT`。在区域内，从检查结束到执行队列中的合并操作之间，装备仍可能发生变化。
+
+`EquipmentEdit.live(ctx, entity)` 记录玩家以外的生物所在的世界、UUID、类型和已保存的装备。这个例子在一次操作中给守卫戴上头盔并配上剑。
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.equipment.{EquipmentEdit, Slot}
+import calcite.items.{new_item}
+
+pub fn equip_guard(ctx: LiveCtx, guard: Entity) -> bool ! AbiError {
+    var gear = try EquipmentEdit.live(ctx, guard)
+    gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    gear.set(Slot.MainHand, some(try new_item("minecraft:iron_sword")))
+    return try gear.apply(ctx, true)
+}
+```
+
+用 `set` 可以编辑八个槽位中的任意一个。传入 `none` 可清空该槽位。`replace_armor` 接受一个 `ArmorContents`，替换从脚到头的四个槽位。`clear_armor()` 清空这四个槽位，`clear()` 清空全部八个槽位。
+
+`apply`（`live_equipment_apply`）检查世界、UUID 和类型是否仍然匹配。它只核对本次编辑涉及的槽位中已保存的物品。发生冲突或遇到不支持的物品堆时会报错。所有改动要么立即一起生效，要么全部不生效。有改动时返回 `true`，原本就一致时返回 `false`。
+
+`quiet` 默认为 `false`。传入 `true` 只会关闭本次编辑新产生的装备音效。各槽位能放什么物品遵循普通命令的规则。生物不一定会使用放入的物品。掉落概率保持不变。
 
 ## 盔甲架 {#armor-stands}
 

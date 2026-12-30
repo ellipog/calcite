@@ -11,7 +11,7 @@ Subscribing to events, changing and cancelling the current one, and plugin-defin
 
 ## event_subscribe
 
-Subscribes the plugin to an event. The host dispatches only events some plugin subscribed to, so an unused event costs nothing. Some events need a capability besides `events`, and return `missing_capability` without it: `action_audit` for `block_break_check`, `block_break_committed`, `item_pickup_committed` and `world_restore_result`, `protect_mining` for `player_break_check` below `observe`, `mine_as_player` for `player_mined` and `player_break_result`, and `virtual` for `virtual_menu`. `player_teleport_result` also needs `world_write`. `plugin_broadcast` requires `broadcast_filter`. Subscribing to `service_change` also needs `messaging`.
+Subscribes the plugin to an event. The host dispatches only events some plugin subscribed to, so an unused event costs nothing. Some events need a capability besides `events`, and return `missing_capability` without it: `action_audit` for `block_break_check`, `block_break_committed`, `item_pickup_committed` and `world_restore_result`, `protect_mining` for `player_break_check` below `observe`, `mine_as_player` for `player_mined` and `player_break_result`, and `virtual` for `virtual_menu`. `player_teleport_result` and `terrain_result` also need `world_write`. `plugin_broadcast` requires `broadcast_filter`. Subscribing to `service_change` also needs `messaging`. `player_profile_result` also needs `net_http`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -152,7 +152,7 @@ Result: [`enum:EventFlag`](types.md#eventflag). The `EventFlag` bits.
 
 ## event_subscribe_filtered
 
-Subscribes the plugin to an event for the entities a filter takes, so its handler isn't called for the others. It works for `entity_death`, `entity_land`, `mob_block_contact`, `player_attack_entity`, `player_spin_contact`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `sulfur_launch`, `projectile_hit`, `projectile_enter_liquid` and `portal_use`, and returns `bad_argument` for other events. For both projectile events the filter looks at the projectile, not at what it hits. A plugin can subscribe to an event once at each priority, with a filter or without: a second time returns `conflict`.
+Subscribes the plugin to an event for the entities a filter takes, so its handler isn't called for the others. It works for `entity_death`, `entity_land`, `mob_block_contact`, `player_attack_entity`, `player_spin_contact`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `sulfur_launch`, `projectile_hit`, `projectile_enter_liquid`, `portal_use` and `portal_exit`, and returns `bad_argument` for other events. For both projectile events the filter looks at the projectile, not at what it hits. A plugin can subscribe to an event once at each priority, with a filter or without: a second time returns `conflict`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

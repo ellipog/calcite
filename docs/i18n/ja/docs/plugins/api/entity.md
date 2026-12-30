@@ -530,3 +530,78 @@ int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr
 | `entity` | [`handle:entity`](README.md#handles) | このリージョンのエンティティ。`whole_world` があれば読み込み済みのすべてのエンティティが対象です。 |
 
 結果: `bytes`. 文字列 `source`（`main_hand`、`off_hand`、`spin`、`arrow`、`spectral_arrow`、`trident`、`snowball`、`ice_ball` のいずれか）と、任意のスタック `item` を持つ無名の NBT 複合タグです。`AttackWeapon.read` がスタックを検証します。
+
+## entities_in_box_filtered
+
+`entities_in_box` と同じ位置を同じ順序で読み取り、登録済みフィルターに一致するエンティティだけを残します。判定にはスナップショット自体を使います。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 539 | 1.154 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint64_t filter, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 対象のワールド。 |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | 両端のブロックを含む範囲。 |
+| `filter` | [`handle:filter`](README.md#handles) | このプラグインが登録したフィルター。 |
+
+結果: [`layouts:EntitySnapshot`](types.md#entitysnapshot). 一致したスナップショットを問い合わせ順で返します。
+
+## entity_active_item
+
+前回の更新時に使用中だったアイテムを読み取ります。コールバックからローカルの対象エンティティにアクセスできる必要があります。保留中のスロット変更は反映されません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 559 | 1.161 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | プレイヤー、生きている Mob、または防具立て。 |
+
+結果: `bytes`. 最大 1 MiB の無名の NBT 複合タグです。使用中でない場合や使えるスタックがない場合は空です。それ以外は `hand`（Int、0 はメインハンド、1 はオフハンド）、`item`（Compound）、`duration` と `remaining`（Int）を含みます。プレイヤーのみ `block_delay`（Int）が入ることがあります。時間は符号付きのティック数で、`remaining` は負になることもあります。
+
+## entity_display_update
+
+既存の表示エンティティの内容を再読み込みせずに設定を変更します。開始までの遅延を明示した場合だけ、補間を最初からやり直します。明示しないまま変形、ビルボード、明るさ、影の設定、補間時間を変えると、再生中のアニメーションが途中で飛びます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 571 | 1.166 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_display_update(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | このリージョン内のエンティティ。 |
+| `nbt` | `bytes` | 設定を格納した NBT コンパウンド。 |
+
+成功時は 0 を返します。
+
+## entity_display_delay
+
+表示エンティティが保持している開始までの遅延を読み取ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 572 | 1.166 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | このリージョン内のエンティティ。 |
+
+結果: `i32`. 符号付きの遅延値（ティック単位）。

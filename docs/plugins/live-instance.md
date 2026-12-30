@@ -324,6 +324,29 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 
 Commands, structures and items put NBT into a block entity without asking. `block_entity_data` says so, with the data after 24 bytes of world, position and state. It comes after `place`, but `/setblock` and `/fill` with `strict` leave `place` out, so take in a block entity you don't know there too.
 
+### Spawners
+
+From API 1.158 on, read a loaded spawner with `LiveSpawner.read` (`live_spawner`) or a loaded spawner minecart with `read_cart` (`live_cart_spawner`). `player_in_range` checks for an eligible player. `spawner_blocks_work` gives the separate game rule. This example raises a short countdown to 200 ticks and leaves a pending reset alone.
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, World}
+import calcite.spawners.{LiveSpawner}
+
+pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    var spawner = try LiveSpawner.read(ctx, world, pos)
+    if spawner.settings.delay >= 0 and spawner.settings.delay < 200 {
+        spawner.settings.delay = 200
+    }
+    return try spawner.edit(ctx, world, pos)
+}
+```
+
+Use `edit` (`live_spawner_edit`) or `edit_cart` (`live_cart_spawner_edit`) on the same target. Both send only changed numbers and return false if nothing changes. If you changed `next_spawn` or `potentials`, `edit` fails with `bad_argument`.
+
+`LiveSpawner.reset` (`live_spawner_reset`) and `reset_cart` (`live_cart_spawner_reset`) set the delay immediately. A reset draws the next spawn if any weight is positive and sends event 1 without trying to spawn. A guard can refuse an edit or reset with `conflict`. A cart that another region ticks gives `conflict` too, even when you only read it. A target that isn't loaded or isn't a spawner gives `not_found`.
+
+`LiveTrialSpawner.read` (`live_trial_spawner`) is read-only. Both `normal` and `ominous` give the effective `rules`, their `source` and any saved `key`. `TrialSource.Missing` means a reload took the entry away while the block was loaded, so the fallback rules apply. A name that didn't exist when the block loaded reads as `Default`. A later version can add sources, which read as `Other`. `can_spawn` checks only difficulty and game rules. All three reads give `budget_exceeded` for more than 1 MiB of data.
+
 ## Entities
 
 | Function | Does |
@@ -332,6 +355,7 @@ Commands, structures and items put NBT into a block entity without asking. `bloc
 | `live_entity_by_uuid`, `live_entity_numbered` | Find one by UUID, or by the network ID a client's packet names. |
 | `live_player_hook`, `live_hook_pull` | Find the player's hook, then pull on the line without reeling in. A pull with nothing hooked returns false. |
 | `live_hook_retrieve` | Reel in that cast with the rod in hand 0 or 1. This handles the catch and returns the durability cost. Apply any wear yourself. It can never cast another line. It plays no sound. |
+| `live_projectile_state`, `live_arrow_edit`, `live_projectile_can_hit` | Read a projectile, edit an arrow in place or check a possible target. |
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Add one, drop a stack, take one away. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Put it somewhere, move it as far as blocks let it, set its velocity, take it to another world. |
 | `live_entity_set` | Sets one number of it, by a `LIVE_FIELD_*`: health in half hearts, fire in ticks, fall distance in blocks and so on. |
@@ -405,6 +429,33 @@ Handles stay valid while the entity is in its world. One that goes to another wo
 
 `entity_dismount` lets the plugin put a rider down: answer a `Vec3`, or nothing for the server's place. `entity_seen` comes only for entities whose `live_entity_spawn_data` asked for it with `when_seen`, and is answered with the payload for that player. Clients are sent an entity of the plugin's types only after its `entity_load`, so what's set there reaches them in time, for one `/summon` added too.
 
+### Projectiles
+
+Use `calcite.projectiles` in a native instance with `live`. `ProjectileState.read` gives you the family, optional owner UUID and flight flags. A family that a later server adds comes as `Other` with its number. An owner UUID can be all zeros. Fields that do not apply are `none`. Signed counters keep their stored values. On arrows and tridents, `grounded_ticks` counts toward despawning and can reset.
+
+This example raises a spectral arrow’s glow duration to 120 ticks if the target is eligible now. The change stays with the arrow even if it hits something else.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.projectiles.{ArrowEdit, ProjectileState}
+
+pub fn prepare_spectral_arrow(ctx: LiveCtx, projectile: Entity, target: Entity) -> bool ! AbiError {
+    let state = try ProjectileState.read(ctx, projectile)
+    let ticks = state.glow_ticks else return false
+    if ticks >= 120 { return false }
+    let allowed = try ProjectileState.can_hit(ctx, projectile, target)
+    if not allowed { return false }
+    let edit = ArrowEdit { glow_ticks: some(120) }
+    return try edit.apply(ctx, projectile)
+}
+```
+
+`ProjectileState.can_hit` checks the owner, vehicle, team, previous contacts and dragon parts. It triggers no hit or event and grants no permission. Range, protection and damage are separate checks. `projectile_hit_entity` still queues a hit request.
+
+Use `ArrowEdit` on ordinary and spectral arrows. Set at least one field. `pickup` takes 0 (never), 1 (allowed) or 2 (creative only). `critical` is a boolean, `pierce` runs from 0 to 127 and `base_damage` must be finite and between 0 and 2147483647 inclusive. Only spectral arrows accept `glow_ticks`, at least 0.
+
+`apply` validates the whole edit and preserves motion and contact history. It returns true for a change and false for equivalent values. A later plugin error leaves the change in place. An invalid handle gives `bad_handle`, a missing entity `stale_handle`, a remote entity or another world `out_of_region`, a wrong kind or invalid edit `bad_argument` and a paused contact `conflict`.
+
 ## Players
 
 | Function | Does |
@@ -414,6 +465,7 @@ Handles stay valid while the entity is in its world. One that goes to another wo
 | `live_player_cooldown`, `live_player_using` | An item's cooldown, and holding down use. |
 | `live_player_stack_cooldown` | The stack's `use_cooldown` group, or its item ID when it has no group. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Give an advancement's criterion, add to a statistic, read one. |
+| `live_player_stat_edit` | Correct a statistic without changing scores. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Whether spawn protection, the world border and other plugins' guards let them, or someone who isn't online, change a block, and whether their game mode does. |
 | `live_guarded` | Whether other plugins' guards let the plugin itself change what's at a position. |
 
@@ -443,6 +495,20 @@ pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! Ab
 Use `named` with a short or namespaced ID. For built-in counters use a name only, as in `StatisticKind.Custom.named("jump")`. The server checks the name on each read or award. An unknown name gives `not_found`. A known statistic starts at zero.
 
 `award` adds one by default. A zero or negative amount gives `bad_argument`. The server caps the count at `2147483647` and updates matching scoreboard objectives as usual.
+
+Use `set_count`, `increase` or `decrease` to correct a count. Each returns the new value. An optional expected count includes changes already earned this tick. A mismatch gives `conflict`. Adding or subtracting requires a positive amount. A result outside 0 through 2147483647 gives `bad_argument`. Neither failure changes the count.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.statistics.{StatisticKind}
+
+pub fn undo_jump(ctx: LiveCtx, player: Player, displayed: i32) -> i32 ! AbiError {
+    let jumps = StatisticKind.Custom.named("jump")
+    return try jumps.decrease(ctx, player, expected: some(displayed))
+}
+```
+
+`add_objective` creates a scoreboard objective for a built-in statistic. Pass `none` for the default title. An existing objective stays as it is and gives `false`. Awards and resets affect the score. Corrections leave it alone. It may follow another statistic. A new one stays after the plugin is gone, so put the plugin's ID in its name.
 
 ## Containers and stacks
 
@@ -528,12 +594,45 @@ Both need `modded_clients`. It goes out once the call ends. If the call removes 
 | `live_portal_exit` | Where a nether portal leads. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Scoreboard objectives. |
 | `live_score_triggerable`, `live_score_set_triggerable` | Check or allow one use of `/trigger`. Unlocking creates a missing score at zero. The value, display name and number format of an existing score stay the same. A successful command locks the score again. |
+| `live_team`, `live_team_of`, `live_team_entry` | Read a team by name or entry, or get an entity's scoreboard entry. |
+| `live_team_members`, `live_team_edit`, `live_team_move` | List members, edit settings or move entries together. |
+| `live_objective`, `live_objective_edit` | Read or edit one objective on the main scoreboard. |
+| `live_score`, `live_score_edit`, `live_score_reset` | Read, edit or remove one holder’s score. |
 | `live_text_resolve` | Fills in the scores, selectors and NBT in a text. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | A map's place and scale, and the plugin's marks on it. |
 
 From API 1.97 on, a vibration from `live_particles` can follow a moving entity. Set `destination` to `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` with its UUID, and give `arrival_in_ticks` a positive integer. It goes to the target's feet. Set `y_offset` in the destination for a point above them, such as 1.62 for a standing player's eyes. The target must be in this world. Only players tracking it and the target player can see the particle, even with `far` or `only`.
 
 `live_portal_exit` may have to load chunks, which can't happen during a call. The first time it gives `conflict`, and the same call gives the answer from the end of that tick on, for 100 ticks. So keep the wish, and ask again next tick.
+
+### Scoreboard teams
+
+The live calls work on existing teams. You can read their changes right away. Ordinary calls to create, remove or format a team or assign a player stay queued.
+
+`LiveTeam.named` looks up the exact name. `LiveTeam.of` gives `none` for an entry without a team. In that case `live_team_of` returns zero bytes. A team's `key` pairs its name with a positive serial. Get a fresh key after a restart or if the team is recreated.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.teams.{LiveTeam, TeamEdit, move_members}
+
+pub fn move_to_team(ctx: LiveCtx, holder: String, name: String) -> i32 ! AbiError {
+    let target = try LiveTeam.named(ctx, name)
+    let current = try LiveTeam.of(ctx, holder)
+    let source = if let team = current { some(team.key.copy()) } else { none }
+    return try move_members(ctx, [holder.copy()], source, some(target.key.copy()))
+}
+
+pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
+    let team = try LiveTeam.named(ctx, name)
+    return try team.key.edit(ctx, TeamEdit { friendly_fire: some(false) })
+}
+```
+
+`key.members(ctx)` reads the whole roster. `key.edit` leaves omitted settings alone and returns true only when something changes.
+
+`move_members` checks all 1 to 256 distinct entries before moving any. Pass `none` as the source for unassigned entries or as the destination to leave. A changed membership or serial gives `conflict`.
+
+Names can use 128 UTF-8 bytes and entries 1,024 each. A snapshot or edit can use 256 KiB. A roster read returns up to 4,096 entries. Each list can use 1 MiB. Going over a limit gives `budget_exceeded`. A larger team can still be edited and take more members, up to 1 MiB for its name, settings and members together.
 
 ### Block effects
 
@@ -551,6 +650,33 @@ pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! 
 ```
 
 This shows breaking particles to players less than 64 blocks away in the same world, except `player`. Omit `silent` to include the sound. Omit `some(player)` to include everyone nearby. Send `BlockCue.brush_complete(state)` and `BlockCue.bone_meal()` the same way. Both have a sound too. Bone meal's particles depend on the block the client has at `pos`: it must be water or a block that bone meal works on. The packet can represent `pos.y` from -2048 to 2047.
+
+### Objectives and scores
+
+Use `calcite.live_scores` in a native `LiveCtx` with `live` for the persistent main scoreboard. `LiveObjective.named` takes a snapshot, whose `key` reads and changes the objective and its scores. `score` reads just one entry and returns `none` if it is missing. Read again to see changes. The positive `serial` lasts only for this server run. A missing objective gives `not_found` and a replacement under the same name gives `conflict`.
+
+This hides the number on a writable `points` objective. `edit_score` compares the value first and `create_score` requires the score to be absent. If the number is already blank, the example returns false.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.live_scores.{LiveObjective, ScoreEdit}
+import calcite.scoreboards.{ScoreFormat}
+
+pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
+    let points = (try LiveObjective.named(ctx, "points")).key
+    let blank = ScoreEdit { format: some(ScoreFormat.Blank) }
+    if let current = try points.score(ctx, holder) {
+        return try points.edit_score(ctx, holder, current.value, blank)
+    }
+    return try points.create_score(ctx, holder, 0, blank)
+}
+```
+
+`edit` takes an `ObjectiveEdit`. `edit_score` and `create_score` take a `ScoreEdit`. Both validate the whole edit first and return true only for a change. Changes take effect immediately and survive a later error in the same callback. Omitted fields keep their values. Each edit to a tracked objective or score sends at most one update. `reset` removes one score and returns false if absent. Only the value is compared with `expected`. A mismatch or writing a read-only value gives `conflict`. A read-only score can be removed, as `/scoreboard players reset` does. A new score has no label unless you give it one. On an objective with `auto_update`, a command, trigger or criterion that changes the score sets the label to the holder's display name. You can still edit an existing score’s label and number format. New scores start locked. Display edits leave the `/trigger` lock alone.
+
+The raw calls use unnamed NBT compounds. A missing score returns zero bytes. `serial`, `value` and `expected` are `Int` fields. `criterion` is a string. `slots` lists slot names in ID order. `hearts`, `auto_update`, `read_only` and `locked` are `Byte` flags, 0 or 1. `title` and `label` are saved text components. The `type` in `format` is `minecraft:blank`, `minecraft:fixed` with a component in `value`, or `minecraft:styled` with style fields. Later versions can add fields, slots and formats. The SDK gives you a format it doesn't know in `other_format`.
+
+Set `clear_label` or `clear_format` to `Byte` 1 and omit the corresponding field. Empty edits, unknown or repeated keys, contradictory fields and wrong types give `bad_argument`. Objective and holder names must be nonempty and fit both 32,767 UTF-16 units and 65,535 modified UTF-8 bytes each. An NBT reply or edit over 256 KiB or nested more than 64 levels deep gives `budget_exceeded`.
 
 ### Marks on maps
 

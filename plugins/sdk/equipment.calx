@@ -2,8 +2,8 @@
 module equipment
 
 import block_data.{BlockCtx}
-import calcite.{AbiError, EVENT_PLAYER_EQUIPMENT_CHANGED, Entity, Inventory, LiveCtx, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_STALE_HANDLE}
-import item_nbt.{item_bytes, item_size, same_item_tag}
+import calcite.{AbiError, EVENT_PLAYER_EQUIPMENT_CHANGED, Entity, Inventory, LiveCtx, LiveEntity, Player, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_STALE_HANDLE, Uuid, World}
+import item_nbt.{item_bytes, item_size, item_size_with_limit, same_item_tag}
 import item_transactions.{ItemTransaction}
 import items.{Change, ItemEdit, Modifier, edit_item, new_item}
 import kit.{Ctx, Event, one_tag, to_bytes}
@@ -245,6 +245,88 @@ impl WornEquipment {
             head: try self.item(ctx, Slot.Head),
         }
     }
+}
+
+/// Stage a change to a mob, mannequin or armor stand. Keep the original
+/// saved stacks so even an item that no longer fits can be taken off.
+pub struct EquipmentEdit {
+    who: LiveEntity
+    before: WornEquipment
+    changes: LinkedMap<String, ItemEdit?> = LinkedMap<String, ItemEdit?>()
+}
+
+impl EquipmentEdit {
+    pub fn live(ctx: LiveCtx, entity: Entity) -> EquipmentEdit ! AbiError {
+        let who = try ctx.live_entity(entity)
+        try check_living(who.flags)
+        let before = try WornEquipment.decode(try ctx.live_entity_read(entity))
+        return EquipmentEdit { who, before }
+    }
+
+    /// Stage a copy, or none to empty this slot.
+    pub fn set(mut self, slot: Slot, item: ItemEdit?) {
+        self.changes.insert(key(slot), item.copy())
+    }
+
+    /// Replace the four armor slots. Empty fields clear their slots.
+    pub fn replace_armor(mut self, armor: ArmorContents) {
+        self.set(Slot.Feet, armor.feet)
+        self.set(Slot.Legs, armor.legs)
+        self.set(Slot.Chest, armor.chest)
+        self.set(Slot.Head, armor.head)
+    }
+
+    pub fn clear_armor(mut self) { self.replace_armor(ArmorContents {}) }
+
+    /// Clear both hands, armor, body and saddle.
+    pub fn clear(mut self) {
+        for slot in mob_slots() { self.set(slot, none) }
+    }
+
+    /// Check all touched slots and apply the change immediately. A conflict
+    /// writes nothing. Quiet skips these sounds only. A second edit needs
+    /// a fresh snapshot after a successful change.
+    pub fn apply(self, ctx: LiveCtx, quiet: bool = false) -> bool ! AbiError {
+        if self.changes.is_empty() { return false }
+        var rows = List<Tag>()
+        // The order of LiveSlot differs from the declaration order of Slot.
+        let slots = mob_slots()
+        for i in 0..slots.len() {
+            let name = key(slots[i])
+            if not self.changes.contains(name) { continue }
+            var row = LinkedMap<String, Tag>()
+            row.insert("slot", Tag.Int(i32.wrap(i)))
+            let empty = Tag.Compound(LinkedMap<String, Tag>())
+            row.insert("before", if let stack = self.before.stacks.find(name) { stack.copy() } else { empty.copy() })
+            if let item = self.changes[name] {
+                let bytes = try item.build(ctx)
+                if bytes.len() > 1048576 { fail AbiError { code: STATUS_BUDGET_EXCEEDED } }
+                row.insert("after", try one_tag(bytes))
+            } else {
+                row.insert("after", empty)
+            }
+            rows.push(Tag.Compound(row))
+        }
+        let request = Tag.List(rows)
+        _ = try item_size_with_limit(request, 1048576)
+        let uuid = Uuid { most: self.who.uuid_most, least: self.who.uuid_least }
+        return try ctx.live_equipment_apply(Entity { raw: self.who.entity }, World { raw: self.who.world }, uuid, RegistryEntry { raw: self.who.kind }, to_bytes(request), quiet)
+    }
+}
+
+@test
+fn plan_equipment_by_slot() {
+    var edit = EquipmentEdit { who: LiveEntity {}, before: WornEquipment { stacks: LinkedMap<String, Tag>() } }
+    var held = new_item("stick", 4)!
+    edit.set(Slot.MainHand, some(held.copy()))
+    held.set_amount(1)
+    edit.replace_armor(ArmorContents { feet: some(new_item("iron_boots")!) })
+    assert(edit.changes.len() == 5 and edit.changes["feet"] != none)
+    edit.clear_armor()
+    assert(edit.changes["feet"] == none and edit.changes["mainhand"]!.amount() == 4)
+    edit.clear()
+    assert(edit.changes.len() == 8)
+    for slot in mob_slots() { assert(edit.changes[key(slot)] == none) }
 }
 
 fn player_slots(selected: u32) -> List<(Slot, u32)> ! AbiError {

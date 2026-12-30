@@ -243,6 +243,24 @@ pub fn market_day() -> (Json, Json) ! AbiError {
 
 `WorldClock.live` e `Timeline.live` leem os arquivos dos pacotes selecionados. Use `Timeline.read` se já tiver o JSON. As chaves dos marcadores devem ser únicas por relógio. Os marcadores devem vir antes do fim do período, mas o último quadro-chave de uma faixa pode coincidir com esse limite. Para marcadores sem repetição, defina `period_ticks` como `none`. Passe para `occurs_at` e `resolve_to` os ticks do relógio que controla a linha do tempo. Use `WorldState.time` somente para o relógio padrão do mundo. Quando o relógio está em um marcador periódico, `resolve_to` avança um período inteiro.
 
+Depois de carregar o pacote, passe o segundo valor JSON de `market_day()` como `file`. `Timeline.sample` lê `market:bell` neste mundo mesmo que outro relógio seja o padrão. No tick 100, o exemplo retorna 1300, o tick absoluto da próxima abertura. Pausas e mudanças de velocidade afetam quanto tempo falta para a abertura.
+
+```calx
+import calcite.{AbiError, RegionCtx, World}
+import calcite.clocks.{Timeline}
+import std.json.{Json}
+
+pub fn next_market_open(ctx: RegionCtx, world: World, file: Json) -> i64 ! AbiError {
+    let day = try Timeline.read(file)
+    let bell = try day.sample(ctx, world)
+    return try day.resolve_to("market:open", bell.ticks)
+}
+```
+
+Em `RegionCtx`, `ServerCtx`, `GlobalCtx` ou `LiveCtx`, `default_clock(ctx, world)` (ABI `world_clock`) retorna `none` se o mundo não tiver um relógio padrão. `WorldClock.state` e `Timeline.sample` retornam o erro `not_found` se o relógio indicado não existir. `ClockState` contém o nome `name`, os ticks inteiros (`ticks`) e a fração de tick (`fraction`). `is_default` identifica o relógio padrão e `own_clocks` indica se o mundo tem seu próprio conjunto de relógios. `rate` é a velocidade configurada. `shown_rate()` retorna zero quando `paused` é verdadeiro ou `advance_time` é falso.
+
+Use `PlayerSky.read(ctx, player)` (ABI `player_sky`) em `RegionCtx` para um jogador da região, ou em `ServerCtx` ou `LiveCtx`. O resultado inclui as configurações individuais já aplicadas e as alterações que esse callback já colocou na fila. `mode` e `ticks` só podem fixar ou deslocar a hora do relógio padrão. `clock` contém os valores que o servidor enviaria, ou `none` se não houver relógio padrão. O cliente controla a renderização. `weather` indica o clima definido para o jogador (`-1` segue o clima do mundo) e `has_weather` informa se o mundo tem clima.
+
 ## Olhar um lugar antes de um teletransporte {#looking-at-a-place-before-a-teleport}
 
 `block_get` só vê a região que chama. Estas veem qualquer mundo carregado, de uma região ou da instância global, então um plugin pode encontrar um lugar seguro antes de teletransportar alguém:
@@ -250,10 +268,26 @@ pub fn market_day() -> (Json, Json) ! AbiError {
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
 | `terrain_request(world, x, z)` | Pede ao servidor que carregue o chunk com o bloco `x`, `z`, depois que a chamada dá certo. Ninguém se move. Pedir o mesmo chunk de novo não custa nada. Exige `world_write`. | `budget_exceeded` quando os plugins, somados, já seguram `plugin-terrain-tickets` chunks (16 por padrão). `wrong_phase` durante o carregamento ou em uma chamada de serviço. |
+| `terrain_request_batch(world, chunks)` | Pede de 1 a 16 chunks, contando as repetições. O servidor aceita o lote inteiro ou o recusa. O carregamento pode gerar terreno. | `bad_argument` se a quantidade ou alguma coordenada for inválida. `budget_exceeded` se os novos tickets ou o lote ultrapassarem o limite. |
 | `terrain_top_y(world, x, z, heightmap)` | O Y acima do bloco mais alto da coluna. | `pending` até o chunk estar totalmente carregado. `bad_argument` para os dois heightmaps que só um chunk sendo gerado tem. |
 | `terrain_block_get(world, pos)` | O estado de bloco ali. | `pending` até o chunk estar totalmente carregado. `bad_argument` acima ou abaixo do mundo. |
 
 Peça em um tick e leia em um posterior. Nunca espere dentro de uma chamada. O servidor solta um chunk `plugin-terrain-ready-ticks` ticks depois de ele carregar (100 por padrão). As duas configurações ficam em `calcite.properties`. X e Z vão de -30.000.000 até 30.000.000, sem incluir este último.
+
+A partir da API 1.154, declare `world_write` e `events` e assine [`"terrain_result"`](events.md#world) antes de fazer o pedido. Faça o pedido durante um tick em uma chamada de região, global ou de servidor. Use **coordenadas de chunk** de `-1875000` a `1874999`, inclusive, nos dois eixos. Em `calcite.terrain`, `request` recebe uma lista de pares de coordenadas do tipo `TerrainChunk`. `request_area` inclui os dois cantos e percorre cada linha em ordem crescente de X antes de avançar em Z. Assim você pede os nove chunks em torno da origem.
+
+```calx
+import calcite.{AbiError, RegionCtx, World}
+import calcite.terrain.{request_area}
+
+pub fn request_square(ctx: RegionCtx, world: World) -> i64 ! AbiError {
+    return try request_area(ctx, world, -1, -1, 1, 1)
+}
+```
+
+Guarde o número positivo do pedido. Os tickets compartilham o limite com `terrain_request`. Para um ticket novo, o servidor verifica o terreno até 101 vezes. Quando o mundo está pausado, várias verificações podem ter o mesmo número de tick. Pedir o mesmo chunk de novo usa o tempo que resta no ticket. Até 8 lotes por plugin e 256 no servidor inteiro podem aguardar a entrega do resultado. Se o mundo ainda estiver abrindo, a chamada retorna `pending`. Se a abertura falhou, retorna `io_error`. O limite de tickets é do servidor inteiro, então um único plugin pode esgotá-lo. Peça poucos chunks por vez e tente de novo depois de `budget_exceeded`. Um chunk pronto continua carregado até o resultado ser entregue e, normalmente, por mais 20 ticks. Se o plugin for recarregado antes disso, o resultado não chega e é preciso pedir de novo.
+
+Sem a inscrição, durante o carregamento ou o encerramento e em chamadas ao vivo, de provedor, de serviço ou de sugestões, você recebe `wrong_phase`. Se o comando indicar falha, o servidor descarta o lote mesmo que o pedido já tenha retornado um número.
 
 ## Blocos {#blocks}
 
@@ -730,7 +764,7 @@ Leia as páginas com `read_changes` e guarde cada uma antes de continuar a parti
 
 Cada mundo tem seu próprio registro de mudanças, com seus próprios números, e esse registro não é salvo em disco. Um novo começa quando o servidor inicia, inclusive num reinício a quente, quando o mundo é carregado de novo e quando um plugin começa a observar um mundo que nenhum observava. Um `next` de um registro anterior dá uma página a partir da mudança mais antiga guardada, com `missed` igual a `MISSED_UNKNOWN`, mesmo que o plugin tivesse lido tudo. Recarregar um plugin não começa um registro novo. `on_unload` não pode ler o registro, e `"server_stopping"` só pode para um plugin com `whole_world`. Então, se nada pode se perder, leia até o fim em `"tick_end"` e guarde com cada página se o `waiting` dela era 0. Depois de um reinício, isso diz se o plugin estava atrasado. O que mudou depois da última leitura, enquanto os jogadores saíam e o servidor parava, não é guardado para nenhum plugin.
 
-`Edit` reúne blocos para `queue`, que os distribui entre ticks e carrega os chunks necessários. Defina cada bloco uma só vez, pois as partes de uma edição grande andam lado a lado. `read_edit` dá o progresso e, no fim, as linhas que a desfazem. `queue_rows` as aplica e deixa os blocos que mudaram depois. Se uma edição definiu alguns blocos duas vezes e desfazê-la ocupa mais de uma página, ponha cada página na fila quando a edição da anterior terminar, ou alguns desses blocos ficam como estão. Uma edição não sobrevive à parada do servidor. Os blocos protegidos pela caixa de outro plugin contam como conflitos. A partir da API 1.31, `refused` só conta esses conflitos com `stream: true` e fica em zero nos demais casos. `set_line` e `fill` ocupam o mesmo que um bloco para cada fileira a leste, `set_biome` define biomas, e `add_entity` e `remove_entity` adicionam e removem entidades; tudo isso volta ao desfazer. Se a edição guarda linhas de desfazer e não consegue gravar o NBT de uma entidade de bloco, o bloco fica intacto e a edição conta uma falha em `failed`. Só com `stream: true` a edição também pula o bloco ou a entidade e conta uma falha se a linha de desfazer e o cabeçalho de página de 64 bytes juntos passarem de 1 MiB. O que quebra ao lado de uma edição não está no que se desfaz, como uma tocha em uma parede que ela tirou ou a outra metade de uma porta. Passe `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE` e eles ficam como estão.
+`Edit` reúne blocos para `queue`, que os distribui entre ticks e carrega os chunks necessários. Defina cada bloco uma só vez, pois as partes de uma edição grande andam lado a lado. `read_edit` dá o progresso e, no fim, as linhas que a desfazem. `queue_rows` as aplica e deixa os blocos que mudaram depois. Se uma edição definiu alguns blocos duas vezes e desfazê-la ocupa mais de uma página, ponha cada página na fila quando a edição da anterior terminar, ou alguns desses blocos ficam como estão. Uma edição não sobrevive à parada do servidor. Os blocos protegidos pela caixa de outro plugin contam como conflitos. A partir da API 1.31, `refused` só conta esses conflitos com `stream: true` e fica em zero nos demais casos. `set_line` e `fill` ocupam o mesmo que um bloco para cada fileira a leste, `set_biome` define biomas, e `add_entity` e `remove_entity` adicionam e removem entidades; tudo isso volta ao desfazer. Uma célula com vários biomas só recupera o do canto mais baixo. Se a edição guarda linhas de desfazer e não consegue gravar o NBT de uma entidade de bloco, o bloco fica intacto e a edição conta uma falha em `failed`. Só com `stream: true` a edição também pula o bloco ou a entidade e conta uma falha se a linha de desfazer e o cabeçalho de página de 64 bytes juntos passarem de 1 MiB. O que quebra ao lado de uma edição não está no que se desfaz, como uma tocha em uma parede que ela tirou ou a outra metade de uma porta. Passe `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE` e eles ficam como estão.
 
 `copy_area` copia uma caixa de até 268.435.456 blocos, perto ou longe, com os dados das entidades de bloco e, se pedido, os biomas e as entidades. Leia as linhas com `read_edit` quando terminar e cole cada página com `paste`, deslocada o quanto quiser, ou passe por `rows_in` para girá-las ou filtrá-las antes. Enquanto uma edição ou cópia está em andamento num mundo, os quadros e as molduras dele não caem se faltar a parede, então podem ser colados antes dela. As cópias, edições e linhas de desfazer de um plugin ocupam no máximo 64 MiB num mundo, e a que não encontra mais espaço para ali com `EDIT_STOPPED`. Com `stream: true`, a cópia para antes de uma linha que, junto com o cabeçalho de página de 64 bytes, passaria de 1 MiB. Consultar as caixas leva bem menos de um microssegundo, por mais que existam, observar acrescenta um pouco a cada mudança de bloco, e nada é registrado num mundo que nenhum plugin observa.
 
@@ -1132,6 +1166,8 @@ Ele pede `commands`, `permissions`, `persistence` e `world_write`.
 | `chunk_structure_starts(chunk)` | Estruturas indexadas que começam neste chunk. | `out_of_region`, `not_found`, `stale_handle`, `budget_exceeded` acima de 65536 bytes. |
 
 Importe `ChunkStarts` de `calcite.structure_starts`. Passe o identificador de `chunk_at` ou do evento `"chunk_load"` atual para `ChunkStarts.read(try ctx.chunk_structure_starts(chunk))`. A cópia contém as coordenadas `chunk_x` e `chunk_z` do chunk e a lista `starts` na ordem salva. Cada início tem um ID em `structure`, a contagem de referências em `references`, os limites inclusivos em `bounds` e o campo `pieces` do tipo `List<StartPiece>`. Cada peça tem um campo `kind`, vazio se o tipo estiver ausente, e limites inclusivos em `bounds` na forma de uma `BlockBox`. A chamada ignora inícios sem caixas, não carrega chunks nem segue referências. As peças podem se estender a outros chunks. O índice por si só não informa quais blocos foram colocados.
+
+Ao gravar `ChunkSection`, cada bloco usa sua própria entrada de `states`. Cada uma das 64 entradas de `biomes` lê o bioma do canto com os menores valores de X, Y e Z de uma célula de 4×4×4. `/fillbiome` pode mudar um único bloco e deixar vários biomas na mesma célula. Ao gravar uma seção ou aplicar uma edição de biomas da fila, o servidor só preenche a célula inteira se essa amostra mudar. Nas células sem alterações ou protegidas, cada bloco mantém seu bioma. A linha que desfaz a edição da fila só guarda a amostra anterior e não recupera a mistura.
 
 As chamadas de dados de entidades de bloco e chunks exigem uma chamada comum de região e um chunk completo nela. As escritas são aplicadas após uma chamada bem-sucedida; as leituras veem os dados confirmados. O identificador retornado por `chunk_at` pode ser guardado entre chamadas. O de um evento de chunk só é válido durante o callback. Cada leitura verifica se o chunk continua totalmente carregado na região de quem fez a chamada. Leia o NBT do Anvil sem compressão com `scratch_read` e libere com `scratch_free`.
 

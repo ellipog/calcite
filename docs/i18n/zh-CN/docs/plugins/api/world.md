@@ -815,3 +815,88 @@ int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t 
 | `offset` | `f64` | 相对于世界最低建筑高度的偏移量。负值表示伤害阈值位于最低建筑高度下方。默认值为 -64。只有低于阈值才会受伤。 |
 
 成功时返回 0。
+
+## world_sound_with
+
+在 `world_sound` 的基础上指定播放选项。固定范围或插件注册该声音时指定的范围，会取代根据音量计算的半径。只有距离小于该半径的玩家才会收到声音，客户端仍会按音量逐渐减弱声音。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 533 | 1.151 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界，即此区域所在的世界。 |
+| `sound` | `str` | 声音的 ID。 |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | 播放时使用的滑块。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 位置。 |
+| `volume` | `f32` | 音量，1 为正常。大于 1 时传得更远。 |
+| `pitch` | `f32` | 音高，1 为正常。 |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | 可选的声音变体、编码和可听距离设置。未使用的字段设为零。 |
+
+成功时返回 0。
+
+## world_clock
+
+读取此世界中正在运行或暂停的时钟，包括本次调用中已排队的时间更改。键格式错误时返回 `bad_argument`，键不存在时返回 `not_found`。`paused` 表示时钟自身的暂停。`/tick freeze` 使时钟停住时，它仍为假。世界已移除时返回 `stale_handle`，世界仍在打开时返回 `pending`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 535 | 1.153 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_clock(uint64_t ctx, uint64_t world, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 目标世界。 |
+| `name` | `str` | `world_clock` 的键。空字符串表示默认时钟。 |
+
+结果： `bytes`. NBT 复合标签，包含 `name`（字符串）、`ticks`（长整数）、`fraction` 和设置的 `rate`（浮点数），以及字节标志 `paused`、`advance_time`、`is_default` 和 `own_clocks`。未指定时钟且世界没有默认时钟时，返回空复合标签。
+
+## terrain_request_batch
+
+为所有区块一起申请临时加载票。申请失败时不会保留部分请求。加载时可能生成地形。请先订阅 `terrain_result`。加载票上限与 `terrain_request` 共用。该上限由整个服务器共用。已就绪的区块会保持加载，直到结果送达。插件重新加载后不会再收到结果。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 537 | 1.154 | region, global, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t flags, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 目标世界。 |
+| `chunks` | `bytes` | 1 至 16 对区块坐标。每对先写 X，再写 Z，均为小端序 `i32`，取值范围为 -1875000 至 1874999（含两端）。 |
+| `flags` | `u32` | 填 0。设置其他位时返回 `bad_argument`。 |
+
+结果： `i64`. 此请求的正数编号，对应的 `terrain_result` 中也有该编号。
+
+## region_owns_chunks
+
+检查当前调用是否拥有矩形范围内的全部区块，包含两个端点。最小坐标不得大于最大坐标，方块坐标必须在 32 位有符号整数范围内，最多可检查 1,024 个区块。此操作不会加载或预留区块。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 538 | 1.154 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 目标世界。 |
+| `min_x` | `i32` | 区块 X 坐标下限。 |
+| `min_z` | `i32` | 区块 Z 坐标下限。 |
+| `max_x` | `i32` | 区块 X 坐标上限。 |
+| `max_z` | `i32` | 区块 Z 坐标上限。 |
+
+结果： `bool`. 在服务器作用域内，或区域拥有所有区块（包括临时借用的区块）时为真。全局调用和实时调用均返回假。

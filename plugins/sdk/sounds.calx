@@ -2,7 +2,8 @@
 /// distinct from inline definitions, even when they have the same sound ID.
 module sounds
 
-import calcite.{AbiError, Entity, GlobalCtx, LiveCtx, REGISTRY_SOUND_EVENT, RegistryEntry, STATUS_BAD_LAYOUT}
+import block_data.{BlockCtx}
+import calcite.{AbiError, Entity, GlobalCtx, LiveCtx, Player, REGISTRY_SOUND_EVENT, RegistryEntry, SOUND_FLAG_INLINE, SOUND_FLAG_RANGE, SOUND_FLAG_SEED, STATUS_BAD_LAYOUT, SoundOptions, Vec3, World}
 import items.{ItemEdit}
 import kit.{Ctx, one_tag, to_bytes}
 import pack_entries.{bad_entry, json_component, json_field, json_optional, json_whole, pack_value, resource_key, tag_component, tag_field}
@@ -98,6 +99,41 @@ pub enum SoundEvent {
 }
 
 impl SoundEvent {
+    fn playback(self, seed: i64?) -> (String, SoundOptions) ! AbiError {
+        var options = SoundOptions {}
+        if let n = seed {
+            options.flags = SOUND_FLAG_SEED
+            options.seed = n
+        }
+        match self {
+            SoundEvent.Named(id) => return (try resource_key(id), options),
+            SoundEvent.Inline(id, distance) => {
+                options.flags |= SOUND_FLAG_INLINE
+                try check_range(distance)
+                if let r = distance {
+                    options.flags |= SOUND_FLAG_RANGE
+                    options.range = r
+                }
+                return (try resource_key(id), options)
+            },
+        }
+    }
+
+    /// Send one player a positional sound. Supplying a seed, including zero,
+    /// leaves the level's random sequence alone.
+    pub fn play_to<C: BlockCtx>(self, ctx: C, player: Player, category: u32, at: Vec3, volume: f32 = 1.0f32, pitch: f32 = 1.0f32, seed: i64? = none) ! AbiError {
+        let (key, options) = try self.playback(seed)
+        try ctx.blocks_ctx().player_sound_with(player, key, category, at, volume, pitch, options)
+    }
+
+    /// Send the same sound to nearby players. A fixed range on an inline event, or
+    /// the range your plugin registered the sound with, replaces the distance derived
+    /// from volume. The client still fades the sound out by its volume.
+    pub fn play_at<C: BlockCtx>(self, ctx: C, world: World, category: u32, at: Vec3, volume: f32 = 1.0f32, pitch: f32 = 1.0f32, seed: i64? = none) ! AbiError {
+        let (key, options) = try self.playback(seed)
+        try ctx.blocks_ctx().world_sound_with(world, key, category, at, volume, pitch, options)
+    }
+
     pub fn json(self) -> Json ! AbiError {
         match self {
             SoundEvent.Named(id) => return Json.Str(try resource_key(id)),
@@ -356,4 +392,23 @@ impl BlockSoundSet {
     pub fn live(ctx: LiveCtx, name: String) -> BlockSoundSet ! AbiError {
         return try BlockSoundSet.read(try pack_value(ctx, "block_sound_set", name))
     }
+}
+
+@test
+fn playback_keeps_zero_and_omitted_values_distinct() {
+    let name = String("minecraft:block.bell.use")
+    let seeds: List<i64?> = [none, some(0i64), some(i64.MIN), some(i64.MAX)]
+    for seed in seeds {
+        let flag = if seed == none { 0u32 } else { 1u32 }
+        let (key, named) = SoundEvent.Named("block.bell.use").playback(seed)!
+        assert(key == name and named.flags == flag and named.seed == (seed ?? 0i64))
+        let (_, direct) = SoundEvent.Inline(name.copy(), none).playback(seed)!
+        assert(direct.flags == (flag | 2) and direct.range == 0.0f32)
+        for radius in [0.0f32, 16.5f32, f32.MAX] {
+            let (_, fixed) = SoundEvent.Inline(name.copy(), some(radius)).playback(seed)!
+            assert(fixed.flags == (flag | 6) and fixed.seed == named.seed and fixed.range == radius)
+        }
+    }
+    let err(_) = SoundEvent.Inline(name, some(-1.0f32)).playback(none) else panic("negative range")
+    let err(_) = SoundEvent.Named("no space").playback(some(0i64)) else panic("bad key")
 }

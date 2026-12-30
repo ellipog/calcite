@@ -1174,6 +1174,47 @@ The two special values for `ticks` in `server_pause_hold`.
 | `release` | 0 | Ends this plugin's hold. |
 | `until_released` | 4294967295 | Holds until the plugin releases it. |
 
+### NetPayloadKind
+
+What started a network callback. Later versions can add more cases, but an input that has one of these keeps it.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `task_start` | 1 | A configuration task starts. Its input lists the channels announced by the client, separated by NUL bytes. |
+| `task_reply` | 2 | A configuration task receives a channel as a protocol string followed by its payload. |
+| `login_declined` | 3 | The client declined a login query. The input is empty. |
+| `login_reply` | 4 | The client answered a login query. Its payload may be empty. |
+| `config_payload` | 5 | A channel received a payload in configuration outside its owner's running task. |
+| `play_payload` | 6 | A channel received a payload in play. |
+
+### SoundFlag
+
+What `flags` of `SoundOptions` is made of. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `seed` | 1 | Use `seed`, including zero. |
+| `inline` | 2 | Send the full definition, even for a sound the client knows by an ID. |
+| `range` | 4 | Use `range`. Needs `inline`. |
+
+### StatisticEdit
+
+A direct change to a player's statistic.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `set` | 1 | Replace the count with a nonnegative value. |
+| `increase` | 2 | Add a positive amount. |
+| `decrease` | 3 | Subtract a positive amount. |
+
+### LootAdd
+
+What `flags` of `loot_table_add` is made of. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `data_packs` | 1 | Also add the pools where one of the world's data packs supplies the table. |
+
 ## Layouts
 
 Layouts are fixed little-endian records, the same in C, Calx and WASM. Offsets and sizes are in bytes.
@@ -2032,6 +2073,46 @@ Void damage for living entities in one loaded world. 16 bytes, aligned to 8.
 | `offset` | `f64` | 0 | Height relative to the build floor. Negative values put the line below the floor. The default is -64. Damage applies strictly below the line. |
 | `amount` | `f32` | 8 | Damage per hit before ordinary damage rules. Zero skips the hit. |
 | `enabled` | `u32` | 12 | 1 when the rule is enabled, 0 when disabled. |
+
+### SoundOptions
+
+Optional control over the sound variant, encoding and hearing distance. Set unused fields to zero. 16 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `seed` | `i64` | 0 | With bit 1, use this seed, including zero, without drawing from the level’s random sequence. |
+| `range` | `f32` | 8 | With bit 4, a finite nonnegative radius in blocks. Requires bit 2. |
+| `flags` | `u32` | 12 | Bits of `SoundFlag`: 1 for a seed, 2 to send the full definition even for a known ID, and 4 for a fixed range. Other bits are invalid. |
+
+### LiveProjectile
+
+Current projectile state. Unused fields are zero. Signed values are returned as stored, even for unusual counters. 48 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `owner_most` | `u64` | 0 | High 64 bits of the owner UUID. `flags & 1` marks a present owner even for an all-zero UUID. |
+| `owner_least` | `u64` | 8 | Low 64 bits of the owner UUID. |
+| `base_damage` | `f64` | 16 | Base damage for ordinary and spectral arrows. |
+| `grounded_ticks` | `i32` | 24 | Grounded despawn counter for arrows and tridents. It can reset and does not measure age. |
+| `glow_ticks` | `i32` | 28 | How many ticks a spectral arrow makes its target glow. |
+| `family` | `u32` | 32 | 1 arrow, 2 spectral arrow, 3 trident, 4 thrown (including hooks and rockets), 5 fireball (including bullets). Later versions may add families. |
+| `flags` | `u32` | 36 | 1 owner present, 2 left owner, 4 shot, 8 in ground (arrows and tridents), 16 critical (arrows only). |
+| `pickup` | `i32` | 40 | Arrows and tridents use 0 for never, 1 for allowed and 2 for creative only. |
+| `pierce` | `i32` | 44 | Piercing level for ordinary and spectral arrows. |
+
+### LiveArrowEdit
+
+Selected changes to an ordinary or spectral arrow. Unselected values are ignored. 32 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `base_damage` | `f64` | 0 | Finite, from 0 to 2147483647 inclusive. |
+| `fields` | `u32` | 8 | Combine 1 pickup, 2 critical, 4 pierce, 8 base damage and 16 glow ticks. Select at least one field and no other bits. |
+| `pickup` | `i32` | 12 | 0 never, 1 allowed, 2 creative only. |
+| `critical` | `u32` | 16 | 0 off, 1 on. |
+| `pierce` | `i32` | 20 | Piercing level from 0 to 127. |
+| `glow_ticks` | `i32` | 24 | Nonnegative duration in ticks, spectral arrows only. |
+| `reserved` | `u32` | 28 | Must be zero even when other fields are ignored. |
 
 ### LiveConversion
 

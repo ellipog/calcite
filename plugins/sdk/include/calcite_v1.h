@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 150u
-#define CALCITE_V1_ABI_VERSION 0x10096u
-#define CALCITE_V1_FN_COUNT 539u
+#define CALCITE_V1_ABI_MINOR 167u
+#define CALCITE_V1_ABI_VERSION 0x100a7u
+#define CALCITE_V1_FN_COUNT 581u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -751,6 +751,19 @@ extern "C" {
 #define CALCITE_V1_LIVE_EXPLODE_FLAG_INCLUDE_SOURCE 1u
 #define CALCITE_V1_PAUSE_HOLD_RELEASE 0u
 #define CALCITE_V1_PAUSE_HOLD_UNTIL_RELEASED 4294967295u
+#define CALCITE_V1_NET_PAYLOAD_KIND_TASK_START 1u
+#define CALCITE_V1_NET_PAYLOAD_KIND_TASK_REPLY 2u
+#define CALCITE_V1_NET_PAYLOAD_KIND_LOGIN_DECLINED 3u
+#define CALCITE_V1_NET_PAYLOAD_KIND_LOGIN_REPLY 4u
+#define CALCITE_V1_NET_PAYLOAD_KIND_CONFIG_PAYLOAD 5u
+#define CALCITE_V1_NET_PAYLOAD_KIND_PLAY_PAYLOAD 6u
+#define CALCITE_V1_SOUND_FLAG_SEED 1u
+#define CALCITE_V1_SOUND_FLAG_INLINE 2u
+#define CALCITE_V1_SOUND_FLAG_RANGE 4u
+#define CALCITE_V1_STATISTIC_EDIT_SET 1u
+#define CALCITE_V1_STATISTIC_EDIT_INCREASE 2u
+#define CALCITE_V1_STATISTIC_EDIT_DECREASE 3u
+#define CALCITE_V1_LOOT_ADD_DATA_PACKS 1u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -872,6 +885,9 @@ extern "C" {
 #define CALCITE_V1_EVENT_STRUCTURE_PLACED 117u
 #define CALCITE_V1_EVENT_PLUGIN_BROADCAST 118u
 #define CALCITE_V1_EVENT_SERVICE_CHANGE 119u
+#define CALCITE_V1_EVENT_TERRAIN_RESULT 120u
+#define CALCITE_V1_EVENT_PLAYER_PROFILE_RESULT 121u
+#define CALCITE_V1_EVENT_PORTAL_EXIT 122u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -2132,6 +2148,63 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldVoid, offset) == 0, "CalciteV1Wo
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldVoid, amount) == 8, "CalciteV1WorldVoid.amount is at 8");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldVoid, enabled) == 12, "CalciteV1WorldVoid.enabled is at 12");
 
+/* Optional control over the sound variant, encoding and hearing distance. Set unused fields to
+ * zero.
+ */
+typedef struct CalciteV1SoundOptions {
+    int64_t seed;
+    float range;
+    uint32_t flags;
+} CalciteV1SoundOptions;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1SoundOptions) == 16, "CalciteV1SoundOptions is 16 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1SoundOptions, seed) == 0, "CalciteV1SoundOptions.seed is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1SoundOptions, range) == 8, "CalciteV1SoundOptions.range is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1SoundOptions, flags) == 12, "CalciteV1SoundOptions.flags is at 12");
+
+/* Current projectile state. Unused fields are zero. Signed values are returned as stored, even for
+ * unusual counters.
+ */
+typedef struct CalciteV1LiveProjectile {
+    uint64_t owner_most;
+    uint64_t owner_least;
+    double base_damage;
+    int32_t grounded_ticks;
+    int32_t glow_ticks;
+    uint32_t family;
+    uint32_t flags;
+    int32_t pickup;
+    int32_t pierce;
+} CalciteV1LiveProjectile;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1LiveProjectile) == 48, "CalciteV1LiveProjectile is 48 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveProjectile, owner_most) == 0, "CalciteV1LiveProjectile.owner_most is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveProjectile, owner_least) == 8, "CalciteV1LiveProjectile.owner_least is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveProjectile, base_damage) == 16, "CalciteV1LiveProjectile.base_damage is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveProjectile, grounded_ticks) == 24, "CalciteV1LiveProjectile.grounded_ticks is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveProjectile, glow_ticks) == 28, "CalciteV1LiveProjectile.glow_ticks is at 28");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveProjectile, family) == 32, "CalciteV1LiveProjectile.family is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveProjectile, flags) == 36, "CalciteV1LiveProjectile.flags is at 36");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveProjectile, pickup) == 40, "CalciteV1LiveProjectile.pickup is at 40");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveProjectile, pierce) == 44, "CalciteV1LiveProjectile.pierce is at 44");
+
+/* Selected changes to an ordinary or spectral arrow. Unselected values are ignored. */
+typedef struct CalciteV1LiveArrowEdit {
+    double base_damage;
+    uint32_t fields;
+    int32_t pickup;
+    uint32_t critical;
+    int32_t pierce;
+    int32_t glow_ticks;
+    uint32_t reserved;
+} CalciteV1LiveArrowEdit;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1LiveArrowEdit) == 32, "CalciteV1LiveArrowEdit is 32 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveArrowEdit, base_damage) == 0, "CalciteV1LiveArrowEdit.base_damage is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveArrowEdit, fields) == 8, "CalciteV1LiveArrowEdit.fields is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveArrowEdit, pickup) == 12, "CalciteV1LiveArrowEdit.pickup is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveArrowEdit, critical) == 16, "CalciteV1LiveArrowEdit.critical is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveArrowEdit, pierce) == 20, "CalciteV1LiveArrowEdit.pierce is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveArrowEdit, glow_ticks) == 24, "CalciteV1LiveArrowEdit.glow_ticks is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveArrowEdit, reserved) == 28, "CalciteV1LiveArrowEdit.reserved is at 28");
+
 /* One conversion track on a living mob. A running timer can have zero ticks left. */
 typedef struct CalciteV1LiveConversion {
     uint64_t player_most;
@@ -2777,6 +2850,48 @@ typedef struct CalciteHostV1 {
     int32_t (*world_set_void_damage)(void* host, uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);
     int32_t (*entity_weapon)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_entity_weapon)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*net_payload_kind)(void* host, uint64_t ctx, uint32_t* out);
+    int32_t (*player_sound_with)(void* host, uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+    int32_t (*world_sound_with)(void* host, uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+    int32_t (*live_player_stat_edit)(void* host, uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, uint32_t operation, int32_t amount, int32_t expected);
+    int32_t (*world_clock)(void* host, uint64_t ctx, uint64_t world, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_sky)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*terrain_request_batch)(void* host, uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t flags, int64_t* out);
+    int32_t (*region_owns_chunks)(void* host, uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint32_t* out);
+    int32_t (*entities_in_box_filtered)(void* host, uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint64_t filter, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*plugin_description)(void* host, uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*server_build)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_team)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_team_of)(void* host, uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_team_entry)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_team_members)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_team_edit)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+    int32_t (*live_team_move)(void* host, uint64_t ctx, const uint8_t* source_ptr, size_t source_len, int32_t source_serial, const uint8_t* destination_ptr, size_t destination_len, int32_t destination_serial, const uint8_t* entries_ptr, size_t entries_len);
+    int32_t (*loot_table_add)(void* host, uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
+    int32_t (*live_spawner)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_cart_spawner)(void* host, uint64_t ctx, uint64_t cart, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_spawner_edit)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* changes_ptr, size_t changes_len);
+    int32_t (*live_cart_spawner_edit)(void* host, uint64_t ctx, uint64_t cart, const uint8_t* changes_ptr, size_t changes_len);
+    int32_t (*live_spawner_reset)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
+    int32_t (*live_cart_spawner_reset)(void* host, uint64_t ctx, uint64_t cart);
+    int32_t (*live_trial_spawner)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*task_schedule_until_leave)(void* host, uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
+    int32_t (*player_profile_by_name)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t cache_only, int64_t* out);
+    int32_t (*player_profile_by_uuid)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint32_t cache_only, int64_t* out);
+    int32_t (*entity_active_item)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_entity_active_item)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_actor_controls)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_projectile_state)(void* host, uint64_t ctx, uint64_t projectile, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_arrow_edit)(void* host, uint64_t ctx, uint64_t projectile, const uint8_t* patch_ptr, size_t patch_len);
+    int32_t (*live_projectile_can_hit)(void* host, uint64_t ctx, uint64_t projectile, uint64_t target);
+    int32_t (*live_objective)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_objective_edit)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+    int32_t (*live_score)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_score_edit)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, const uint8_t* changes_ptr, size_t changes_len);
+    int32_t (*live_score_reset)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, int32_t expected);
+    int32_t (*live_equipment_apply)(void* host, uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t kind, const uint8_t* changes_ptr, size_t changes_len, uint32_t quiet);
+    int32_t (*entity_display_update)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+    int32_t (*entity_display_delay)(void* host, uint64_t ctx, uint64_t entity, int32_t* out);
     int32_t (*live_conversion_state)(void* host, uint64_t ctx, uint64_t entity, uint32_t track, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_conversion_edit)(void* host, uint64_t ctx, uint64_t entity, uint32_t track, const uint8_t* patch_ptr, size_t patch_len);
     int32_t (*live_mob_timer)(void* host, uint64_t ctx, uint64_t entity, uint32_t timer, uint8_t* out_ptr, size_t out_cap);
@@ -3070,9 +3185,10 @@ CALCITE_V1_IMPORT("item_component") int32_t calcite_v1_item_component(uint64_t c
  * `missing_capability` without it: `action_audit` for `block_break_check`,
  * `block_break_committed`, `item_pickup_committed` and `world_restore_result`, `protect_mining`
  * for `player_break_check` below `observe`, `mine_as_player` for `player_mined` and
- * `player_break_result`, and `virtual` for `virtual_menu`. `player_teleport_result` also needs
- * `world_write`. `plugin_broadcast` requires `broadcast_filter`. Subscribing to `service_change`
- * also needs `messaging`. (ID 74)
+ * `player_break_result`, and `virtual` for `virtual_menu`. `player_teleport_result` and
+ * `terrain_result` also need `world_write`. `plugin_broadcast` requires `broadcast_filter`.
+ * Subscribing to `service_change` also needs `messaging`. `player_profile_result` also needs
+ * `net_http`. (ID 74)
  */
 CALCITE_V1_IMPORT("event_subscribe") int32_t calcite_v1_event_subscribe(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t* out);
 /* Cancels or uncancels the current event. A cancelled event stays cancelled unless a later handler
@@ -4927,10 +5043,10 @@ CALCITE_V1_IMPORT("entity_filter") int32_t calcite_v1_entity_filter(uint64_t ctx
 /* Subscribes the plugin to an event for the entities a filter takes, so its handler isn't called
  * for the others. It works for `entity_death`, `entity_land`, `mob_block_contact`,
  * `player_attack_entity`, `player_spin_contact`, `player_interact_entity`, `effect_apply`,
- * `entity_effect_tick`, `sulfur_launch`, `projectile_hit`, `projectile_enter_liquid` and
- * `portal_use`, and returns `bad_argument` for other events. For both projectile events the filter
- * looks at the projectile, not at what it hits. A plugin can subscribe to an event once at each
- * priority, with a filter or without: a second time returns `conflict`. (ID 439)
+ * `entity_effect_tick`, `sulfur_launch`, `projectile_hit`, `projectile_enter_liquid`, `portal_use`
+ * and `portal_exit`, and returns `bad_argument` for other events. For both projectile events the
+ * filter looks at the projectile, not at what it hits. A plugin can subscribe to an event once at
+ * each priority, with a filter or without: a second time returns `conflict`. (ID 439)
  */
 CALCITE_V1_IMPORT("event_subscribe_filtered") int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
 /* Whether an entity, a player or not, passes a filter. (ID 440) */
@@ -5436,26 +5552,225 @@ CALCITE_V1_IMPORT("entity_weapon") int32_t calcite_v1_entity_weapon(uint64_t ctx
  * Returns `conflict` if another worker owns the entity. (ID 530)
  */
 CALCITE_V1_IMPORT("live_entity_weapon") int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
-/* Read one conversion track on a local mob. (ID 531) */
+/* Identifies the input of the current `config_task` or `message` callback. Leaves the target and
+ * input bytes unchanged. Returns `wrong_phase` outside the plugin's own payload or task callback.
+ * (ID 531)
+ */
+CALCITE_V1_IMPORT("net_payload_kind") int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
+/* Like `player_sound` with optional playback settings. A fixed range travels in the packet. The
+ * server sends it to the target at any distance. (ID 532)
+ */
+CALCITE_V1_IMPORT("player_sound_with") int32_t calcite_v1_player_sound_with(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+/* Like `world_sound` with optional playback settings. A fixed range, or the one a plugin
+ * registered the sound with, replaces the volume-based radius. Only players strictly inside it are
+ * sent the sound, and the client still fades it out by its volume. (ID 533)
+ */
+CALCITE_V1_IMPORT("world_sound_with") int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+/* Change a statistic immediately without awarding points or resetting an objective. Checks the
+ * count including pending changes. Returns `conflict` for a different count or an ambiguous key,
+ * `not_found` for an unknown statistic and `bad_argument` for an invalid change or a result
+ * outside 0 through 2147483647. (ID 534)
+ */
+CALCITE_V1_IMPORT("live_player_stat_edit") int32_t calcite_v1_live_player_stat_edit(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, uint32_t operation, int32_t amount, int32_t expected);
+/* Read a running or paused clock in this world. Includes time changes queued by this call. An
+ * invalid key gives `bad_argument` and an unknown key gives `not_found`. `paused` is the clock's
+ * own pause and stays false while `/tick freeze` holds the clocks. A world that's gone gives
+ * `stale_handle` and one still opening gives `pending`. (ID 535)
+ */
+CALCITE_V1_IMPORT("world_clock") int32_t calcite_v1_world_clock(uint64_t ctx, uint64_t world, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+/* Read the time and weather set for one player, including this call's pending edits. Only the
+ * default clock takes the player's time override. A player of another region gives
+ * `out_of_region`. Later versions may add values for `mode` and `weather`. (ID 536)
+ */
+CALCITE_V1_IMPORT("player_sky") int32_t calcite_v1_player_sky(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+/* Requests temporary loading tickets for all the chunks or none. Loading can generate terrain.
+ * Subscribe to `terrain_result` first. Shares the ticket limit of the whole server with
+ * `terrain_request`. A ready chunk stays loaded until the result is delivered. A reload of the
+ * plugin drops the result. (ID 537)
+ */
+CALCITE_V1_IMPORT("terrain_request_batch") int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t flags, int64_t* out);
+/* Check the current call’s ownership of a rectangle of chunks, including both corners. The
+ * bounds must be ordered, fit in signed 32-bit block coordinates and cover at most 1,024 chunks.
+ * This neither loads chunks nor reserves them. (ID 538)
+ */
+CALCITE_V1_IMPORT("region_owns_chunks") int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint32_t* out);
+/* Read the same positions in the same order as `entities_in_box`, keeping only entities that pass
+ * a registered filter. This tests the snapshots themselves. (ID 539)
+ */
+CALCITE_V1_IMPORT("entities_in_box_filtered") int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint64_t filter, uint8_t* out_ptr, size_t out_cap);
+/* Read an enabled plugin's description and check its dependencies against the enabled versions.
+ * During a reload the previous description stays visible until the replacement takes over, so a
+ * plugin cannot read its own new one in `on_load`. An invalid ID gives `bad_argument`. A missing
+ * or disabled plugin gives `not_found`. The description can include up to 128 dependencies and 512
+ * version comparisons. The server checks up to 64 KiB of text and returns up to 64 KiB of data.
+ * Going over a limit gives `budget_exceeded` and leaves `server_plugins` available. (ID 540)
+ */
+CALCITE_V1_IMPORT("plugin_description") int32_t calcite_v1_plugin_description(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
+/* Read the running server’s game, protocol and API versions and the public release stamps
+ * compiled into it. A local build may have no stamps. (ID 541)
+ */
+CALCITE_V1_IMPORT("server_build") int32_t calcite_v1_server_build(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Read an existing scoreboard team. A missing team gives `not_found`. (ID 542) */
+CALCITE_V1_IMPORT("live_team") int32_t calcite_v1_live_team(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+/* Look up the team of a scoreboard entry. (ID 543) */
+CALCITE_V1_IMPORT("live_team_of") int32_t calcite_v1_live_team_of(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+/* Resolve an entity's scoreboard entry. A stale handle gives `stale_handle`. (ID 544) */
+CALCITE_V1_IMPORT("live_team_entry") int32_t calcite_v1_live_team_entry(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+/* Read all members in game order. A missing team gives `not_found` and a different serial gives
+ * `conflict`. (ID 545)
+ */
+CALCITE_V1_IMPORT("live_team_members") int32_t calcite_v1_live_team_members(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint8_t* out_ptr, size_t out_cap);
+/* Edit an existing team immediately. Omitted settings keep their values. Returns true only if a
+ * value changes. A missing team gives `not_found` and a different serial gives `conflict`. (ID
+ * 546)
+ */
+CALCITE_V1_IMPORT("live_team_edit") int32_t calcite_v1_live_team_edit(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+/* Check both teams and every entry before moving anyone, even if both teams are the same. A
+ * missing team gives `not_found`. A different serial or unexpected membership gives `conflict`.
+ * (ID 547)
+ */
+CALCITE_V1_IMPORT("live_team_move") int32_t calcite_v1_live_team_move(uint64_t ctx, const uint8_t* source_ptr, size_t source_len, int32_t source_serial, const uint8_t* destination_ptr, size_t destination_len, int32_t destination_serial, const uint8_t* entries_ptr, size_t entries_len);
+/* Adds pools to a loot table during load. They roll after the table's own, in the plugins' load
+ * order, and are put in again each time the data packs load. No plugin code runs when the table is
+ * rolled. The server logs an addition it can't use and loads the table without it. Changes require
+ * a restart by default. With `plugin-reload-registry-policy=reconfigure`, a reload replaces this
+ * plugin's whole list, and the tables follow at the next `/reload`. Limits are 256 additions per
+ * plugin and 1024 total. (ID 548)
+ */
+CALCITE_V1_IMPORT("loot_table_add") int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
+/* Read the current values of an ordinary mob spawner. Gives `not_found` if the chunk isn't loaded
+ * or there's no such spawner. A reply over 1 MiB gives `budget_exceeded`. (ID 549)
+ */
+CALCITE_V1_IMPORT("live_spawner") int32_t calcite_v1_live_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+/* Read the current values of a spawner minecart. Gives `not_found` if it isn't a loaded spawner
+ * minecart, and `conflict` while another region ticks it. A reply over 1 MiB gives
+ * `budget_exceeded`. (ID 550)
+ */
+CALCITE_V1_IMPORT("live_cart_spawner") int32_t calcite_v1_live_cart_spawner(uint64_t ctx, uint64_t cart, uint8_t* out_ptr, size_t out_cap);
+/* Edit an ordinary mob spawner. Return true for a change. A rejected edit leaves every field
+ * alone. A guarded change gives `conflict`. `Delay` goes down to -1, `RequiredPlayerRange` can be
+ * negative and the others start at 0. Anything else, or a minimum delay above the maximum, gives
+ * `bad_argument`. More than 512 bytes gives `budget_exceeded`. Gives `not_found` if the chunk
+ * isn't loaded or there's no such spawner. (ID 551)
+ */
+CALCITE_V1_IMPORT("live_spawner_edit") int32_t calcite_v1_live_spawner_edit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* changes_ptr, size_t changes_len);
+/* Edit a spawner minecart. Return true for a change. A rejected edit leaves every field alone. A
+ * guarded change gives `conflict`. `Delay` goes down to -1, `RequiredPlayerRange` can be negative
+ * and the others start at 0. Anything else, or a minimum delay above the maximum, gives
+ * `bad_argument`. More than 512 bytes gives `budget_exceeded`. Gives `not_found` if it isn't a
+ * loaded spawner minecart, and `conflict` while another region ticks it. (ID 552)
+ */
+CALCITE_V1_IMPORT("live_cart_spawner_edit") int32_t calcite_v1_live_cart_spawner_edit(uint64_t ctx, uint64_t cart, const uint8_t* changes_ptr, size_t changes_len);
+/* Reset an ordinary mob spawner now. Set the delay, draw the next spawn where there is a choice
+ * and send event 1. No spawn attempt. A guarded change gives `conflict`. Gives `bad_argument` if
+ * its delays or weights are too large to draw from. Gives `not_found` if the chunk isn't loaded or
+ * there's no such spawner. (ID 553)
+ */
+CALCITE_V1_IMPORT("live_spawner_reset") int32_t calcite_v1_live_spawner_reset(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
+/* Reset a spawner minecart now. Set the delay, draw the next spawn where there is a choice and
+ * send event 1. No spawn attempt. A guarded change gives `conflict`. Gives `bad_argument` if its
+ * delays or weights are too large to draw from. Gives `not_found` if it isn't a loaded spawner
+ * minecart, and `conflict` while another region ticks it. (ID 554)
+ */
+CALCITE_V1_IMPORT("live_cart_spawner_reset") int32_t calcite_v1_live_cart_spawner_reset(uint64_t ctx, uint64_t cart);
+/* Read both sets of trial spawner rules with this world's current data packs. Gives `not_found` if
+ * the chunk isn't loaded or there's no such spawner. A reply over 1 MiB gives `budget_exceeded`.
+ * (ID 555)
+ */
+CALCITE_V1_IMPORT("live_trial_spawner") int32_t calcite_v1_live_trial_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+/* Schedules a one-shot or repeating task for a player, entity or chunk. A regional handle is
+ * provisional until the barrier. If the owner leaves while the task is pending, the task keeps its
+ * handle and is due to run `on_leave` once globally on the next task tick. The usual budget and
+ * cancellation rules apply. A global owner gives `bad_argument`. A provisional entity that never
+ * appears counts as gone after 600 ticks. A one-shot whose chunk isn't fully loaded when it's due
+ * stays pending and runs late, where `task_schedule` drops it. (ID 556)
+ */
+CALCITE_V1_IMPORT("task_schedule_until_leave") int32_t calcite_v1_task_schedule_until_leave(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
+/* Queues a profile lookup by account name. Subscribe to `player_profile_result` first. Providers,
+ * service handlers, command completion handlers and live instances cannot queue lookups. This also
+ * applies during `server_stopping` and unload. (ID 557)
+ */
+CALCITE_V1_IMPORT("player_profile_by_name") int32_t calcite_v1_player_profile_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t cache_only, int64_t* out);
+/* Queues a profile lookup by UUID. Subscribe to `player_profile_result` first. Providers, service
+ * handlers, command completion handlers and live instances cannot queue lookups. This also applies
+ * during `server_stopping` and unload. (ID 558)
+ */
+CALCITE_V1_IMPORT("player_profile_by_uuid") int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint32_t cache_only, int64_t* out);
+/* Reads the item in use at the last update. The callback must have access to the local entity.
+ * Pending slot edits have no effect on this read. (ID 559)
+ */
+CALCITE_V1_IMPORT("entity_active_item") int32_t calcite_v1_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+/* Reads the item in use at the last update in the live instance. Pending slot edits have no effect
+ * on this read. (ID 560)
+ */
+CALCITE_V1_IMPORT("live_entity_active_item") int32_t calcite_v1_live_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+/* Reads current controls and collision flags with the `live` grant. Omits `climbing` when data is
+ * missing. Never requests chunks. (ID 561)
+ */
+CALCITE_V1_IMPORT("live_actor_controls") int32_t calcite_v1_live_actor_controls(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+/* Reads a projectile in the live instance without causing a hit or firing an event. (ID 562) */
+CALCITE_V1_IMPORT("live_projectile_state") int32_t calcite_v1_live_projectile_state(uint64_t ctx, uint64_t projectile, uint8_t* out_ptr, size_t out_cap);
+/* Validates the entire edit before changing the arrow in place. Returns true for a change and
+ * false for an equivalent edit. A later plugin failure cannot undo it. (ID 563)
+ */
+CALCITE_V1_IMPORT("live_arrow_edit") int32_t calcite_v1_live_arrow_edit(uint64_t ctx, uint64_t projectile, const uint8_t* patch_ptr, size_t patch_len);
+/* Checks flight eligibility now, including owner, vehicle, team, previous contacts and dragon
+ * parts. Causes no hit and grants no permission. Range, protection and damage remain separate. (ID
+ * 564)
+ */
+CALCITE_V1_IMPORT("live_projectile_can_hit") int32_t calcite_v1_live_projectile_can_hit(uint64_t ctx, uint64_t projectile, uint64_t target);
+/* Read one objective on the main scoreboard, without listing any scores. A missing objective gives
+ * `not_found`. (ID 565)
+ */
+CALCITE_V1_IMPORT("live_objective") int32_t calcite_v1_live_objective(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
+/* Edit the title, rendering, automatic updates or number format of one objective. Returns true if
+ * it changed. (ID 566)
+ */
+CALCITE_V1_IMPORT("live_objective_edit") int32_t calcite_v1_live_objective_edit(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+/* Read one holder's score. A missing score stays missing. (ID 567) */
+CALCITE_V1_IMPORT("live_score") int32_t calcite_v1_live_score(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+/* Edit one score if its value still matches. Returns true for a change. A different value or
+ * writing a read-only value gives `conflict`. (ID 568)
+ */
+CALCITE_V1_IMPORT("live_score_edit") int32_t calcite_v1_live_score_edit(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, const uint8_t* changes_ptr, size_t changes_len);
+/* Remove one score if its value still matches, a read-only one too. Returns false for a missing
+ * score and gives `conflict` for a different value. (ID 569)
+ */
+CALCITE_V1_IMPORT("live_score_reset") int32_t calcite_v1_live_score_reset(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, int32_t expected);
+/* Equip a mob or armor stand in one step. The world, UUID, type and all touched slots must still
+ * match. A changed slot gives `conflict`, and so does a guard that refuses or a region that is
+ * using the entity. Gives `stale_handle` if the entity is gone or isn't the one named, `not_found`
+ * in a chunk that isn't fully loaded, and `bad_argument` for a player, an entity that isn't living
+ * or an item the slot doesn't take. Returns whether anything changed. (ID 570)
+ */
+CALCITE_V1_IMPORT("live_equipment_apply") int32_t calcite_v1_live_equipment_apply(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t kind, const uint8_t* changes_ptr, size_t changes_len, uint32_t quiet);
+/* Change settings on an existing display without reloading its content. Only an explicit start
+ * delay restarts interpolation. Without one, changing the transformation, billboard, brightness,
+ * shadow settings or interpolation duration makes a running animation jump. (ID 571)
+ */
+CALCITE_V1_IMPORT("entity_display_update") int32_t calcite_v1_entity_display_update(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+/* Read the start delay tracked by a display. (ID 572) */
+CALCITE_V1_IMPORT("entity_display_delay") int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* out);
+/* Read one conversion track on a local mob. (ID 573) */
 CALCITE_V1_IMPORT("live_conversion_state") int32_t calcite_v1_live_conversion_state(uint64_t ctx, uint64_t entity, uint32_t track, uint8_t* out_ptr, size_t out_cap);
 /* Change a local mob's conversion in place. Returns whether it changed. The normal tick still
- * decides if it converts. (ID 532)
+ * decides if it converts. (ID 574)
  */
 CALCITE_V1_IMPORT("live_conversion_edit") int32_t calcite_v1_live_conversion_edit(uint64_t ctx, uint64_t entity, uint32_t track, const uint8_t* patch_ptr, size_t patch_len);
-/* Read one timer on a local mob. (ID 533) */
+/* Read one timer on a local mob. (ID 575) */
 CALCITE_V1_IMPORT("live_mob_timer") int32_t calcite_v1_live_mob_timer(uint64_t ctx, uint64_t entity, uint32_t timer, uint8_t* out_ptr, size_t out_cap);
-/* Set one timer on a local mob. Returns whether it changed. (ID 534) */
+/* Set one timer on a local mob. Returns whether it changed. (ID 576) */
 CALCITE_V1_IMPORT("live_mob_timer_set") int32_t calcite_v1_live_mob_timer_set(uint64_t ctx, uint64_t entity, uint32_t timer, int32_t ticks);
-/* Read a local creeper's fuse. (ID 535) */
+/* Read a local creeper's fuse. (ID 577) */
 CALCITE_V1_IMPORT("live_creeper_fuse") int32_t calcite_v1_live_creeper_fuse(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
 /* Change a creeper's fuse. Returns whether it changed. The next tick handles the countdown and any
- * explosion. (ID 536)
+ * explosion. (ID 578)
  */
 CALCITE_V1_IMPORT("live_creeper_fuse_edit") int32_t calcite_v1_live_creeper_fuse_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
-/* Read a local bee's timers. (ID 537) */
+/* Read a local bee's timers. (ID 579) */
 CALCITE_V1_IMPORT("live_bee_timers") int32_t calcite_v1_live_bee_timers(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
 /* Change a bee's timers in place. Returns whether anything changed. Giving nectar resets the time
- * without it. (ID 538)
+ * without it. (ID 580)
  */
 CALCITE_V1_IMPORT("live_bee_timers_edit") int32_t calcite_v1_live_bee_timers_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
 

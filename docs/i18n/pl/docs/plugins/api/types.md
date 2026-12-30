@@ -1174,6 +1174,47 @@ Dwie specjalne wartości `ticks` w `server_pause_hold`.
 | `release` | 0 | Wycofuje żądanie tej wtyczki. |
 | `until_released` | 4294967295 | Działa, dopóki wtyczka go nie wycofa. |
 
+### NetPayloadKind
+
+Powód wywołania sieciowego. Kolejne wersje mogą dodać więcej przypadków, ale dane, które już mają jeden z nich, go zachowają.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `task_start` | 1 | Rozpoczyna się zadanie konfiguracji. Na wejściu są kanały zgłoszone przez klienta, rozdzielone bajtami NUL. |
+| `task_reply` | 2 | Zadanie konfiguracji otrzymuje kanał w postaci ciągu protokołu, a po nim dane. |
+| `login_declined` | 3 | Klient odrzucił zapytanie przy logowaniu. Wejście jest puste. |
+| `login_reply` | 4 | Klient odpowiedział na zapytanie przy logowaniu. Odpowiedź może być pusta. |
+| `config_payload` | 5 | Kanał otrzymał dane w trakcie konfiguracji poza trwającym zadaniem właściciela. |
+| `play_payload` | 6 | Kanał otrzymał dane w trakcie gry. |
+
+### SoundFlag
+
+Z czego składa się `flags` w `SoundOptions`. Zbiór bitów.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `seed` | 1 | Użyj `seed`, także zera. |
+| `inline` | 2 | Wyślij pełną definicję, nawet jeśli klient zna dźwięk pod identyfikatorem. |
+| `range` | 4 | Użyj `range`. Wymaga `inline`. |
+
+### StatisticEdit
+
+Bezpośrednia zmiana statystyki gracza.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `set` | 1 | Zastępuje licznik wartością nieujemną. |
+| `increase` | 2 | Dodaje wartość dodatnią. |
+| `decrease` | 3 | Odejmuje wartość dodatnią. |
+
+### LootAdd
+
+Z czego składa się `flags` w `loot_table_add`. Zbiór bitów.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `data_packs` | 1 | Dodaj pule także tam, gdzie tabelę dostarcza paczka danych świata. |
+
 ## Układy rekordów {#layouts}
 
 Układy określają rekordy o stałej strukturze w formacie little-endian, identyczne w C, Calx i WASM. Przesunięcia i rozmiary są podane w bajtach.
@@ -2032,6 +2073,46 @@ Obrażenia od pustki dla żywych istot we wczytanym świecie. Rozmiar 16 B, wyr�
 | `offset` | `f64` | 0 | Wysokość względem dolnej granicy budowania. Wartości ujemne ustawiają próg obrażeń poniżej tej granicy. Wartość domyślna to -64. Obrażenia dotyczą tylko bytów poniżej progu. |
 | `amount` | `f32` | 8 | Obrażenia na uderzenie przed zastosowaniem zwykłych zasad. Zero pomija uderzenie. |
 | `enabled` | `u32` | 12 | 1 dla włączonej zasady, 0 dla wyłączonej. |
+
+### SoundOptions
+
+Opcjonalne ustawienia wariantu, kodowania i zasięgu dźwięku. Nieużywane pola ustaw na zero. Rozmiar 16 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `seed` | `i64` | 0 | Z bitem 1 użyj tego ziarna, także zera, bez pobierania liczby losowej ze świata. |
+| `range` | `f32` | 8 | Z bitem 4 skończony, nieujemny promień w blokach. Wymaga bitu 2. |
+| `flags` | `u32` | 12 | Bity `SoundFlag`: 1 dla ziarna, 2 dla pełnej definicji nawet przy znanym identyfikatorze i 4 dla stałego zasięgu. Inne bity są nieprawidłowe. |
+
+### LiveProjectile
+
+Bieżący stan pocisku. Nieużywane pola mają wartość zero. Wartości ze znakiem są zwracane tak, jak je zapisano, nawet przy nietypowych stanach liczników. Rozmiar 48 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `owner_most` | `u64` | 0 | Starsze 64 bity UUID właściciela. `flags & 1` wskazuje obecność właściciela nawet wtedy, gdy cały UUID składa się z zer. |
+| `owner_least` | `u64` | 8 | Młodsze 64 bity UUID właściciela. |
+| `base_damage` | `f64` | 16 | Podstawowe obrażenia strzał zwykłych i widmowych. |
+| `grounded_ticks` | `i32` | 24 | Licznik znikania wbitych strzał i trójzębów. Może się wyzerować i nie mierzy wieku pocisku. |
+| `glow_ticks` | `i32` | 28 | Czas świecenia po trafieniu widmową strzałą, w tickach. |
+| `family` | `u32` | 32 | 1 strzała, 2 widmowa strzała, 3 trójząb, 4 rzucony obiekt (także haczyki i rakiety), 5 kula ognia (także pociski shulkera). Późniejsze wersje mogą dodać rodziny. |
+| `flags` | `u32` | 36 | 1 ma właściciela, 2 opuścił właściciela, 4 wystrzelony, 8 wbity (strzały i trójzęby), 16 krytyczny (tylko strzały). |
+| `pickup` | `i32` | 40 | Podnoszenie strzał i trójzębów. 0 nigdy, 1 dozwolone, 2 tylko w trybie kreatywnym. |
+| `pierce` | `i32` | 44 | Poziom przeszycia strzał zwykłych i widmowych. |
+
+### LiveArrowEdit
+
+Wybrane zmiany zwykłej lub widmowej strzały. Niewybrane wartości są ignorowane. Rozmiar 32 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `base_damage` | `f64` | 0 | Skończona wartość od 0 do 2147483647 włącznie. |
+| `fields` | `u32` | 8 | Połącz 1 podnoszenie, 2 trafienie krytyczne, 4 przeszycie, 8 podstawowe obrażenia i 16 czas świecenia. Wybierz co najmniej jedno pole i nie ustawiaj innych bitów. |
+| `pickup` | `i32` | 12 | 0 nigdy, 1 dozwolone, 2 tylko w trybie kreatywnym. |
+| `critical` | `u32` | 16 | 0 wyłączone, 1 włączone. |
+| `pierce` | `i32` | 20 | Poziom przeszycia od 0 do 127. |
+| `glow_ticks` | `i32` | 24 | Co najmniej 0 ticków, tylko dla widmowych strzał. |
+| `reserved` | `u32` | 28 | Musi wynosić zero nawet wtedy, gdy inne pola są ignorowane. |
 
 ### LiveConversion
 
