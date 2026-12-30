@@ -284,7 +284,8 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `air` | 空気の残量を設定します。先に `"entity_air"` でほかのプラグインに尋ね、変えることも止めることもできます。 | ティック単位の `air`。 |
 | `ride` | 何かに乗せるか、降ろします。できないときは `conflict` を返します。 | `on`。降ろすときは何も入れません。`told` を付けると、先にほかのプラグインに `"entity_mount"` でたずねます。直後に乗るものを `next` で示すと、それについてもたずねます。プレイヤーが降りるときは `leaves` も付けます。`leaves` が乗っているもののハンドルで、同じ呼び出しがそれを取り除く場合、ほかのプラグインに伝わってから消えます。`quiet` を付けると、どのプラグインにも知らされません。`free` を付けると、何にも乗っていないときだけ乗ります。`goes` は、降りた直後にテレポートするプレイヤーに使います。 |
 | `state` | していることを変更します。 | 0 か 1 の `sneaking`、`sprinting`、`gliding`、`swimming`、`jumping`、`glowing`、`invisible`、雷の `visual_only`。ブロックを通り抜けさせる `no_physics` (プレイヤーでは次のティックまで)。`no_damage_ticks`、`last_damage`、`attack_ticks`、`arrows`、`stingers`。3 つの数のリストで表した動きの `velocity` (攻撃のイベントの中で設定すると、攻撃による押し出しがそれに加わります)。そして[状態の語](#states)にある語。 |
-| `swing` | 手を振ります。 | `hand`。 |
+| `swing` | 手を振ります。 | `hand`。`kind` と `duration` は `entity_swing` と同じです。 |
+| `raid` | 襲撃者を襲撃に参加させるか、今の襲撃から離脱させます。今できない場合は `conflict` を返します。 | `raid`（襲撃の番号）。なければ襲撃者は離脱します。 |
 | `sight_range` | その距離から見えるようにします。プレイヤーの視界を超えることはなく、チャンクがアンロードされるまで続きます。`blocks` がなければ種類ごとの距離に戻ります。 | `blocks`。 |
 | `event`、`animate`、`hurt_look` | 見ている人に、エンティティイベント、アニメーション、またはダメージを受けたときの赤い揺れを見せます。 | `event`、`action`、または `yaw`。 |
 | `by_default` | どのプラグインも表示や非表示を決めていないプレイヤーに見えるかどうか。エンティティと一緒に保存されます。見え方が変わったプレイヤーの UUID を、参加した順に `changed` で返します。 | 0 か 1 の `on`。 |
