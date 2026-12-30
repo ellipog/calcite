@@ -199,3 +199,17 @@ int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap
 ```
 
 Wynik: `str`. Jedna para `id version` w każdym wierszu, bez metadanych kompilacji. Pomiń wszystko, co wiersz zawiera dalej, bo późniejsze wersje mogą dodać więcej. Pusty wynik, jeśli nie ma włączonych wtyczek.
+
+## server_ticking_worlds
+
+Czy to wywołanie trwa, gdy serwer jest w trakcie ticku świata, bez względu na to, którego. Zamrożony tick też się liczy. Zagnieżdżone wywołania widzą tę samą fazę. Zarówno `tick_start`, jak i `tick_end` odbywają się poza nią.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 499 | 1.121 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
+```
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.

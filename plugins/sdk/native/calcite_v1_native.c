@@ -4032,4 +4032,12 @@ int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, siz
     return t->block_poi(t->host, ctx, state, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_server_ticking_worlds(uint64_t ctx) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 499u || (size_t)t->struct_size < offsetof(CalciteHostV1, server_ticking_worlds) + sizeof(t->server_ticking_worlds) || t->server_ticking_worlds == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->server_ticking_worlds(t->host, ctx);
+}
+
 #endif

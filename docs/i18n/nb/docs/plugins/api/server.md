@@ -199,3 +199,17 @@ int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap
 ```
 
 Resultat: `str`. Ett par `id version` per linje, uten byggmetadata. Hopp over det en rad har etter dem, for senere versjoner kan legge til mer. Tom hvis ingen plugins er aktive.
+
+## server_ticking_worlds
+
+Om dette kallet kjører mens serveren er midt i tikket til en verden, uansett hvilken. Et fryst tikk teller også. Nøstede kall ser samme fase. Både `tick_start` og `tick_end` kjører utenfor den.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 499 | 1.121 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
+```
+
+Returnerer 1 for ja og 0 for nei.

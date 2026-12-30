@@ -199,3 +199,17 @@ int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap
 ```
 
 Resultado: `str`. Un par `id version` por línea, sin metadatos de compilación. Ignora lo que una fila tenga después, ya que versiones posteriores pueden añadir más. La lista está vacía si no hay plugins activos.
+
+## server_ticking_worlds
+
+Indica si esta llamada se ejecuta mientras el servidor está en medio del tick de un mundo, sea cual sea. Un tick congelado también cuenta. Las llamadas anidadas ven la misma fase. Tanto `tick_start` como `tick_end` se ejecutan fuera de ella.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 499 | 1.121 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
+```
+
+Devuelve 1 si se cumple la condición y 0 si no.

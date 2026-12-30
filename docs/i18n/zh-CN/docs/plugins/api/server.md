@@ -199,3 +199,17 @@ int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap
 ```
 
 结果： `str`. 每行一组 `id version`，不含构建元数据。请跳过一行中在此之后的内容，后续版本可能会增加。没有启用的插件时为空。
+
+## server_ticking_worlds
+
+本次调用是否发生在服务器执行某个世界的世界刻的过程中，不论是哪个世界。冻结的刻也算在内。嵌套调用看到的阶段相同。`tick_start` 和 `tick_end` 都在此阶段之外执行。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 499 | 1.121 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
+```
+
+是则返回 1，否则返回 0。
