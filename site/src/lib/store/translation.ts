@@ -46,7 +46,9 @@ function kept(names: string | string[], commands: string[], from: Locale): RegEx
 	// Keep each identifier separately so the translator can localize the punctuation. Bare
 	// switch values are also common here, but "on" and "off" can be ordinary English prose.
 	const option = String.raw`[A-Za-z][\w-]*`;
-	const options = from === 'zh' || from === 'ja' ? String.raw`|\b(?:toggle|on|off)\b|\b${option}(?=[ \t]*、)|\b(?<=、[ \t]*)${option}` : '';
+	const options = from === 'zh' || from === 'ja'
+		? String.raw`|\b${option}(?:/${option})+|\b(?:toggle|on|off)\b|\b${option}(?=[ \t]*、)|\b(?<=、[ \t]*)${option}`
+		: '';
 	return new RegExp(`${plugin}${commandPattern(commands)}|${KEPT}${options}`, 'gu');
 }
 
@@ -98,6 +100,8 @@ function decode(text: string, parts: Inline[]): Inline[] | null {
 /** A text's translation between the spaces it had around it. */
 async function words(text: string, from: Locale, translate: Translate): Promise<string> {
 	const said = text.trim();
+	// The fallback can leave just a list separator between two protected options.
+	if (said === '、') return translate(text, from);
 	const at = text.indexOf(said);
 	return LETTER.test(said) ? text.slice(0, at) + (await translate(said, from)) + text.slice(at + said.length) : text;
 }
@@ -342,6 +346,7 @@ export const translateTo =
 		const key = keyOf(from, to);
 		const translator = translators.get(key);
 		if (!translator) return Promise.resolve(text);
+		if (text.trim() === '、') return Promise.resolve(to === 'zh' || to === 'ja' ? text : ', ');
 		const id = `${key}\n${text}`;
 		const known = answers.get(id);
 		if (known) return known;

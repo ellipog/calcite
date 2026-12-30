@@ -99,6 +99,8 @@ test('option lists and switch values survive translation of FancyHolograms relea
 	for (const translate of [upper, lost]) {
 		const result = await translateProject(page, 'nb', translate);
 		assert.equal(result.releases[0].notes, notes.replace('支持', 'supports'));
+		const choices = '补全 help、list、create、remove/delete/del、copy 以及 text/item/block。';
+		assert.equal(await translateText(choices, 'zh', '', translate), choices);
 		assert.equal(await translateText('オプションは on、off、toggle です。', 'ja', '', translate), 'オプションは on、off、toggle です。');
 		assert.equal(await translateText('Use /home on Bedrock to toggle it on or off.', 'en', '', translate), 'USE /home ON Bedrock TO TOGGLE IT ON OR OFF.');
 	}
@@ -277,6 +279,9 @@ test('the browser downloads a language after a click, and then translates each t
 			const { create } = api;
 			has = 'downloadable';
 			await look('zh', 'nb');
+			const options = '命令 help、list、remove/delete/del';
+			const lost: Translate = async (t, from) => (await translateTo('nb')(t, from)).replace(/\{\d+\}/g, '');
+			assert.equal(await translateText(options, 'zh', '', translateTo('nb')), options, 'the original keeps its separators');
 			const m = new EventTarget();
 			let signal: AbortSignal | undefined;
 			api.create = (o) => ((signal = o.signal), o.monitor(m), new Promise(() => {}));
@@ -293,6 +298,7 @@ test('the browser downloads a language after a click, and then translates each t
 			api.create = create;
 			await start('zh', 'nb');
 			assert.deepEqual(stateOf('zh', 'nb'), { is: 'ready' }, 'a second click works');
+			assert.equal(await translateText(options, 'zh', '', lost), 'no:命令 help, list, remove/delete/del', 'even when the browser drops the markers');
 			assert.equal(due, undefined, 'nothing is left waiting');
 		} finally {
 			globalThis.setTimeout = later;
