@@ -1768,3 +1768,18 @@ Rzucone jajko w coś trafiło. Po anulowaniu nic się z niego nie wykluje. Nie o
 | `rolled` | `i32` | nie | Ile kurczaków wylosowało jajko, od 0 do 4. Zmiana `count` na to nie wpływa. |
 | `count` | `i32` | tak | Ile mobów serwer spróbuje wykluć, od 0 do 4. Zmiana wymaga `world_write`. |
 | `kind` | [`handle:registry_entry`](README.md#handles) | tak | Typ moba, którego można przywołać, początkowo `minecraft:chicken`. Zmiana wymaga `world_write`. |
+
+## entity_construct
+
+Z gotowego wzoru ma powstać golem lub wither. Anulowanie pozostawia wzór bez zmian.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 111 | 1.131 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Proponowany byt. Jego stan można odczytać podczas tego wywołania. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat zawierający wzór. |
+| `blocks` | `list:block_pos` | nie | Pozycje wzoru w kolejności usuwania, w tym miejsca, w których musi być powietrze. |
+| `states` | `nbt` | nie | Tablica liczb całkowitych z identyfikatorami stanów bloków w czasie działania, w kolejności `blocks`. |

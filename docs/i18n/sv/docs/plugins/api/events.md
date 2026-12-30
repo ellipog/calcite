@@ -1768,3 +1768,18 @@ Ett kastat ägg har träffat något. Om du avbryter kläcks inget ur ägget. Äg
 | `rolled` | `i32` | nej | Hur många kycklingar ägget drog, från 0 till 4. Påverkas inte när `count` ändras. |
 | `count` | `i32` | ja | Antalet mobbar som servern försöker kläcka, från 0 till 4. Ändringar kräver `world_write`. |
 | `kind` | [`handle:registry_entry`](README.md#handles) | ja | Mobtypen som kan framkallas, från början `minecraft:chicken`. Ändringar kräver `world_write`. |
+
+## entity_construct
+
+Ett färdigt mönster håller på att bli en golem eller en wither. Avbryt för att lämna mönstret orört.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 111 | 1.131 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Den föreslagna entiteten. Läs ögonblicksbilden under anropet. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen som innehåller mönstret. |
+| `blocks` | `list:block_pos` | nej | Positionerna i mönstret i den ordning de rensas, inklusive platser som måste vara luft. |
+| `states` | `nbt` | nej | En heltalsvektor med körtids-ID:n för blocktillstånden i samma ordning som `blocks`. |

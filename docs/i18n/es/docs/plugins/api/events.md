@@ -1768,3 +1768,18 @@ Un huevo lanzado ha impactado. Al cancelar, no nace nada de este huevo. No inclu
 | `rolled` | `i32` | no | Cuántos pollos salieron en el sorteo del huevo, de 0 a 4. No cambia al modificar `count`. |
 | `count` | `i32` | sí | Número de mobs que se intentará hacer nacer, de 0 a 4. Cambiarlo requiere `world_write`. |
 | `kind` | [`handle:registry_entry`](README.md#handles) | sí | Tipo de mob que se puede invocar, inicialmente `minecraft:chicken`. Cambiarlo requiere `world_write`. |
+
+## entity_construct
+
+Un patrón completo está a punto de convertirse en un gólem o un wither. Al cancelar, el patrón queda intacto.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 111 | 1.131 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La entidad propuesta. Lee su instantánea durante esta llamada. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo que contiene el patrón. |
+| `blocks` | `list:block_pos` | no | Posiciones del patrón en orden de eliminación, incluidos los espacios que deben ser aire. |
+| `states` | `nbt` | no | Matriz de enteros con los identificadores de estado de bloque en tiempo de ejecución, en el orden de `blocks`. |

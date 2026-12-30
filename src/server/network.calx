@@ -535,7 +535,7 @@ import world.guards.{BLOCKS, ENTITIES, GuardMessage, GuardSet, Guards, ITEMS, Ki
 import world.world_causes.{ACT_ARRIVE, ACT_BREAK, ACT_BUILD, ACT_DROP, ACT_ENTER, ACT_FALL_HURT, ACT_HEAL, ACT_HUNGER, ACT_HURT_ANIMAL, ACT_HURT_MONSTER, ACT_LEAVE, ACT_MOB_HURT, ACT_MOB_SPAWN, ACT_MONSTER_SPAWN, ACT_OPEN, ACT_PICK_UP, ACT_PLACED_HURT, ACT_PLAYER_HURT, ACT_PVP, ACT_STEP, ACT_TRAMPLE, ACT_USE, ACT_USE_ENTITY, ACT_WARP, CAUSE_COMMAND, CAUSE_CREEPER, CAUSE_EXPLOSION, CAUSE_FALLING, CAUSE_FIREBALL, CAUSE_GROWTH, CAUSE_HOPPER, CAUSE_LIGHTNING, CAUSE_MOB, CAUSE_OTHER, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_PORTAL, CAUSE_REDSTONE, CAUSE_TNT, CAUSE_WITHER, What, WhichBoxes}
 import plugin.abi_v1.{EVENT_EXPLOSION}
 import plugin.abi_v1.{ORB_SOURCE_BOTTLE, ORB_SOURCE_BREEDING, ORB_SOURCE_FISHING, ORB_SOURCE_TRADE}
-import plugin.abi_v1.{EVENT_ENTITY_REMOVE, EVENT_ENTITY_SPAWN, EVENT_PHANTOM_SPAWN, SPAWN_REASON_BREEDING, SPAWN_REASON_CHUNK_GENERATION, SPAWN_REASON_COMMAND, SPAWN_REASON_CONVERSION, SPAWN_REASON_NATURAL, SPAWN_REASON_OTHER, SPAWN_REASON_PLUGIN, SPAWN_REASON_SPAWNER, SPAWN_REASON_SPAWN_EGG, SPAWN_REASON_STRUCTURE}
+import plugin.abi_v1.{EVENT_ENTITY_CONSTRUCT, EVENT_ENTITY_REMOVE, EVENT_ENTITY_SPAWN, EVENT_PHANTOM_SPAWN, SPAWN_REASON_BREEDING, SPAWN_REASON_CHUNK_GENERATION, SPAWN_REASON_COMMAND, SPAWN_REASON_CONVERSION, SPAWN_REASON_NATURAL, SPAWN_REASON_OTHER, SPAWN_REASON_PLUGIN, SPAWN_REASON_SPAWNER, SPAWN_REASON_SPAWN_EGG, SPAWN_REASON_STRUCTURE}
 import world.entities.{EntitySight, GoneTold, bearing_of, sight_of_entity, sight_of_mob, sight_of_stand}
 import world.ticks.{ScheduledTick}
 import world.entity_facts.{CREATURE, MISC, MONSTER, PEACEFUL, category_names, entity_template, SUMMON, living_types, types as type_facts}
@@ -4667,10 +4667,30 @@ fn lend_whole_reads(dr: mut Driver, c: RuleCaller, here: u64) {
     dr.host.bindings.whole_reads = some(WholeReads { levels: c.terrain_levels(here), entities: if away { none } else { some(entities) }, inventories: Shared(List<PlayerItems>()) })
 }
 
+// One snapshot of the matched cells, in the same order as their states.
+// A cell across a region boundary gives no extra ownership of its chunk.
+fn construct_fields(entity: u64, world: u64, blocks: List<(BlockPos, u32)>) -> List<u8> ! i32 {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("entity"), Tag.Long(i64.wrap(entity)))
+    fields.insert(String("world"), Tag.Long(i64.wrap(world)))
+    var positions = List<BlockPos>()
+    var states = List<i32>()
+    for (pos, state) in blocks {
+        positions.push(pos)
+        states.push(i32.wrap(state))
+    }
+    fields.insert(String("blocks"), Tag.List(pos_tags(positions)))
+    fields.insert(String("states"), Tag.IntArray(states))
+    return try frame_event(fields)
+}
+
 // `entity_spawn` for what a level is about to make of its block at `at` because of `why`, its ID and
 // seed taken from `draws`, which the handlers' own spawns take theirs from too (CAL-2896).
 fn dispatch_make(dr: mut Driver, c: RuleCaller, here: u64, at: (i32, i32, i32), makes: BlockMakes, why: u32, draws: mut EntityDraws) -> MakeAnswer {
-    if dr.host.bindings.service_ctx != 0 or not dr.host.listens(EVENT_ENTITY_SPAWN) { return MakeAnswer.Unasked }
+    if dr.host.bindings.service_ctx != 0 { return MakeAnswer.Unasked }
+    let spawn = dr.host.listens(EVENT_ENTITY_SPAWN)
+    let construct = if let BlockMakes.Built(_, _, _, blocks) = makes { not blocks.is_empty() and dr.host.listens(EVENT_ENTITY_CONSTRUCT) } else { false }
+    if not spawn and not construct { return MakeAnswer.Unasked }
     let world = c.frame.worlds.value[c.d].0
     if world == 0 { return MakeAnswer.Unasked }
     let (x, y, z) = at
@@ -4679,15 +4699,14 @@ fn dispatch_make(dr: mut Driver, c: RuleCaller, here: u64, at: (i32, i32, i32), 
     let (kind, body) = match makes {
         BlockMakes.Falling(state, _) => (c.frame.made_kinds.value[0], bearing_of(FallingBlock.fall_shared(id, seed, x, y, z, state, Shared(Tag.End)).body)),
         BlockMakes.Tnt(turn, owner, _) => (c.frame.made_kinds.value[1], bearing_of(PrimedTnt.primed(id, seed, f64(x) + 0.5, f64(y), f64(z) + 0.5, turn, owner, 0, Tag.End).body)),
-        BlockMakes.Built(which, (bx, by, bz), yaw) => {
+        BlockMakes.Built(which, (bx, by, bz), yaw, _) => {
             var made = Body.made(id, seed, bx, by, bz, 1.0f32, 1.0f32, 1.0f32, 0.0)
             made.y_rot = yaw
             (c.frame.made_kinds.value[which + 2], bearing_of(made))
         },
     }
-    let health = if let BlockMakes.Built(which, _, _) = makes { some(built_kinds()[which].1) } else { none }
+    let health = if let BlockMakes.Built(which, _, _, _) = makes { some(built_kinds()[which].1) } else { none }
     let entity = entity_snapshot(id, kind, body, health, false, 0)
-    let ok(input) = spawn_fields(entity.entity, why) else return MakeAnswer.Made(id, seed)
     let owners = lent_chunks(c.frame.owners.copy(), c.d, [(x >> 4, z >> 4)])
     let region = if let o = owners { o.value.of(c.d, x >> 4, z >> 4) } else { GLOBAL }
     dr.host.bindings.region = region
@@ -4707,13 +4726,29 @@ fn dispatch_make(dr: mut Driver, c: RuleCaller, here: u64, at: (i32, i32, i32), 
     let client = dr.host.client
     dr.host.client = 0
     let asked = dr.host.asked_so_far()
-    let outcome = dr.host.dispatch_fields(EVENT_ENTITY_SPAWN, SCOPE_REGION, input, some(EventEntity { snapshot: entity, region: region, world: world }))
+    // Both decisions see the same pending entity. A construction veto stops
+    // here. The usual spawn admission is still final, before any block goes.
+    let target = some(EventEntity { snapshot: entity, region: region, world: world })
+    var refused = false
+    if construct {
+        if let BlockMakes.Built(_, _, _, blocks) = makes {
+            refused = match construct_fields(entity.entity, world, blocks) {
+                ok(pattern) => dr.host.dispatch_fields(EVENT_ENTITY_CONSTRUCT, SCOPE_REGION, pattern, target).cancelled,
+                err(_) => true,
+            }
+        }
+    }
+    if spawn and not refused {
+        if let ok(input) = spawn_fields(entity.entity, why) {
+            refused = dr.host.dispatch_fields(EVENT_ENTITY_SPAWN, SCOPE_REGION, input, target).cancelled
+        }
+    }
     dr.host.chain_asked(asked)
     dr.host.client = client
     if not lent { dr.host.bindings.players = none }
     if let left = dr.host.bindings.draws.take() { draws = left }
     unbind_mob_ai(mut dr.host)
-    return if outcome.cancelled { MakeAnswer.Refused } else { MakeAnswer.Made(id, seed) }
+    return if refused { MakeAnswer.Refused } else { MakeAnswer.Made(id, seed) }
 }
 
 // What `entity_spawn` tells of the entity `entity`, spawning because of `why`.
@@ -23878,7 +23913,7 @@ impl Network {
         for d in 0..self.levels.len() { self.levels[d].settle_places() }
         if not self.live_extras.is_empty() { self.live_extras_sent() }
         // What plugins are yet to hear of or asked for where nothing else is queued (CAL-2896).
-        if self.plugins_listen(EVENT_ENTITY_SPAWN) or self.plugins_listen(EVENT_ENTITY_REMOVE) { self.drain_queues() }
+        if self.plugins_listen(EVENT_ENTITY_SPAWN) or self.plugins_listen(EVENT_ENTITY_CONSTRUCT) or self.plugins_listen(EVENT_ENTITY_REMOVE) { self.drain_queues() }
         if not self.spawn_answers.is_empty() { self.spawn_answers.clear() }
         // Nothing holds these past a tick, but a panic that's caught may have left them.
         self.spawn_why = some(SPAWN_REASON_OTHER)
@@ -43234,7 +43269,7 @@ impl Network {
     fn drain_queue(mut self, d: usize) {
         if d >= self.levels.len() { return }
         // What handlers asked for as the level's blocks asked about what they make (CAL-2896).
-        if self.levels[d].spawn_events { self.queue_plugin_writes() }
+        if self.levels[d].spawn_events or self.levels[d].construct_events { self.queue_plugin_writes() }
         if not self.levels[d].queue.waiting() { return }
         // What a live instance's call queues waits till it ends, but what it takes itself.
         if self.driver.value == none { return }
@@ -43905,6 +43940,7 @@ impl Network {
         let wire_power = self.plugins_listen(EVENT_REDSTONE_CHANGE)
         let playlist = self.plugins_listen(EVENT_JUKEBOX_PLAYLIST_ADVANCE)
         let spawns = self.plugins_listen(EVENT_ENTITY_SPAWN)
+        let constructs = self.plugins_listen(EVENT_ENTITY_CONSTRUCT)
         let removals = self.plugins_listen(EVENT_ENTITY_REMOVE)
         self.hear_removals(removals)
         var listed = List<(String, List<List<(usize, AbiHandle)>>)>()
@@ -43935,9 +43971,10 @@ impl Network {
                 }
             }
         }
-        if ops.is_empty() and not physics and not wire_power and not playlist and not spawns {
+        if ops.is_empty() and not physics and not wire_power and not playlist and not spawns and not constructs {
             for d in 0..self.levels.len() {
                 self.levels[d].spawn_events = false
+                self.levels[d].construct_events = false
                 self.levels[d].playlist_events = false
                 if self.levels[d].rule_claims.on { self.levels[d].set_rule_claims(BlockRules {}) }
                 if self.levels[d].physics_events { self.levels[d].set_physics_events(false) }
@@ -43951,6 +43988,7 @@ impl Network {
             self.levels[d].set_physics_events(physics)
             self.levels[d].set_wire_power_events(wire_power)
             self.levels[d].spawn_events = spawns
+            self.levels[d].construct_events = constructs
             self.levels[d].playlist_events = playlist
             if self.levels[d].rule_claims.same(rules) { continue }
             self.levels[d].set_rule_claims(rules.copy())
@@ -44130,7 +44168,7 @@ impl Network {
         let network = unsafe { u64(addr_of(mut self).addr()) }
         let levels = LentLevels.of(self.levels)
         for d in 0..self.levels.len() {
-            if not self.levels[d].rule_claims.on and not self.levels[d].physics_events and not self.levels[d].wire_power_events and not self.levels[d].playlist_events and not self.levels[d].spawn_events { continue }
+            if not self.levels[d].rule_claims.on and not self.levels[d].physics_events and not self.levels[d].wire_power_events and not self.levels[d].playlist_events and not self.levels[d].spawn_events and not self.levels[d].construct_events { continue }
             var framed: RuleFrame? = none
             if let frame = self.rule_frames.find(d) { framed = some(frame.copy()) }
             let frame = framed.take() else continue
@@ -46370,7 +46408,7 @@ impl Network {
 
     // What `entity_spawn` handlers asked for in the level `d` in the step that ends, carried out.
     fn spawns_heard(mut self, d: usize) {
-        if self.levels[d].spawn_events { self.drain_queue(d) }
+        if self.levels[d].spawn_events or self.levels[d].construct_events { self.drain_queue(d) }
     }
 
     // Tells plugins of what went from the level `d` for good, `entity_remove`, in the order it went, once

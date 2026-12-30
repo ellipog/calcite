@@ -1768,3 +1768,18 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `rolled` | `i32` | 否 | 鸡蛋随机得到的鸡的数量，范围为 0 到 4。更改 `count` 不会影响它。 |
 | `count` | `i32` | 是 | 尝试孵出的生物数量，范围为 0 到 4。修改需要 `world_write`。 |
 | `kind` | [`handle:registry_entry`](README.md#handles) | 是 | 可召唤的生物类型，初始为 `minecraft:chicken`。修改需要 `world_write`。 |
+
+## entity_construct
+
+完整的方块图案即将变为傀儡或凋灵。取消后图案会保留。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 111 | 1.131 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 即将生成的实体。可在本次调用中读取其快照。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 图案所在的世界。 |
+| `blocks` | `list:block_pos` | 否 | 按清除顺序排列的匹配位置，包括必须为空气的位置。 |
+| `states` | `nbt` | 否 | 方块状态运行时 ID 的整型数组，顺序与 `blocks` 相同。 |

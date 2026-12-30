@@ -1768,3 +1768,18 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `rolled` | `i32` | いいえ | 卵の抽選で決まったニワトリの数。0 から 4 までで、`count` を変更しても変わりません。 |
 | `count` | `i32` | はい | ふ化を試みるモブの数。0 から 4 までで、変更には `world_write` が必要です。 |
 | `kind` | [`handle:registry_entry`](README.md#handles) | はい | 召喚可能なモブの種類。初期値は `minecraft:chicken` です。変更には `world_write` が必要です。 |
+
+## entity_construct
+
+完成したブロックの配置からゴーレムまたはウィザーが出現する直前です。キャンセルすると配置はそのまま残ります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 111 | 1.131 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 出現予定のエンティティ。この呼び出し中にスナップショットを読み取れます。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | 配置のあるワールド。 |
+| `blocks` | `list:block_pos` | いいえ | 一致した位置を消去順に並べたもの。空気である必要のある位置も含みます。 |
+| `states` | `nbt` | いいえ | ブロック状態のランタイム ID の整数配列。順序は `blocks` と同じです。 |

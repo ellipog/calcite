@@ -1768,3 +1768,18 @@ Ein geworfenes Ei ist aufgetroffen. Bei einem Abbruch schlüpft aus diesem Ei ni
 | `rolled` | `i32` | nein | Wie viele Hühner für das Ei ausgelost wurden, von 0 bis 4. Bleibt gleich, wenn `count` geändert wird. |
 | `count` | `i32` | ja | Wie viele Mobs schlüpfen sollen, von 0 bis 4. Änderungen erfordern `world_write`. |
 | `kind` | [`handle:registry_entry`](README.md#handles) | ja | Der beschwörbare Mob-Typ, anfangs `minecraft:chicken`. Änderungen erfordern `world_write`. |
+
+## entity_construct
+
+Aus einem vollständigen Muster soll ein Golem oder ein Wither entstehen. Ein Abbruch lässt das Muster stehen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 111 | 1.131 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die vorgesehene Entität. Ihr Abbild ist während dieses Aufrufs lesbar. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt, in der das Muster steht. |
+| `blocks` | `list:block_pos` | nein | Positionen des Musters in der Reihenfolge der Entfernung, einschließlich der Stellen, an denen Luft sein muss. |
+| `states` | `nbt` | nein | Ganzzahlarray der Laufzeit-IDs der Blockzustände in derselben Reihenfolge wie `blocks`. |
