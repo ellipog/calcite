@@ -66,7 +66,9 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_broadcast` | Legger en systemmelding i kø til alle påloggede spillere, eventuelt bare dem med en bestemt rettighet. Konsollen får som standard en kopi. Kan brukes i virkeområdene region, global og server. | `bad_argument` hvis bytene ikke utgjør en tekstkomponent, meldingen er over 1 MiB, eller tillatelsen ikke er en gyldig node. `budget_exceeded` når kallet bruker opp effektbyttene. `denied` under `plugin_broadcast`, også i tjenester som behandleren kaller. |
 | `server_protocol` | Protokollversjonen serveren bruker. | |
 | `server_game_version` | Minecraft-versjonen, for eksempel `26.4.1`. | |
+| `server_build` | Les serverens utgivelseskanal, versjoner og eventuelle utgivelsesdata. | |
 | `server_plugins` | Aktive plugins i innlastingsrekkefølge, ett par `id version` per linje uten byggmetadata. Utenom verdensgenerering. Krever `messaging`. | `budget_exceeded` over 1 MiB. |
+| `plugin_description` | Les oppgitt API-versjon, visningsnavn og avhengigheter med `messaging`. | En ugyldig ID gir `bad_argument`. Et manglende eller deaktivert tillegg gir `not_found`. |
 | `random_u64` | 64 bit fra pluginens egen strøm i denne regionen, i den globale instansen eller på dette trinnet av chunkgenereringen. Ikke tilgjengelig i nettverkskonteksten. | |
 | `random_bytes` | `len` byte fra samme strøm. Ikke tilgjengelig i nettverkskonteksten. | `bad_argument` ved mer enn 65 536 byte. |
 
@@ -83,6 +85,25 @@ pub fn enabled_version(ctx: GlobalCtx, id: String) -> String? ! AbiError {
 ```
 
 `[soft-dependencies]` ordner kompatible plugins når de finnes. En plugin på listen trenger ikke å tilby noen tjeneste. Les versjonene med `plugin_services`. Hent et handle med `service_lookup` når du skal bruke en tjeneste.
+
+`PluginDescription.lookup` gir et øyeblikksbilde. `reloadable` er innstillingen i manifestet. En avhengighet kan mangle, ha en inkompatibel versjon eller passe. En versjon som passer gir ikke noe tjenestehåndtak. Les beskrivelsen på nytt etter en endring. I `on_load` ser en plugin fortsatt den gamle beskrivelsen sin, eller ingen ved første innlasting. Senere versjoner kan legge til tilstander for avhengigheter. De kommer som `DependencyState.Other`.
+
+`ServerBuild.read` krever ingen tillatelse. `commit_time` og `base_time` er tidspunktene for endringen bygget kommer fra og den nyeste endringen på main som er med. `pins_match` sjekker oppgitt hovedversjon av API-et og eventuell fastsatt Minecraft-versjon. Sjekk tillatelser og støtte for hvert kall separat. `channel` er `release`, `nightly`, `maintenance`, `custom` eller `dev`, og senere versjoner kan legge til flere. En server bygget fra kildekoden er `dev` og har verken tag, commit eller datoer.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.plugins.{DependencyState, PluginDescription, ServerBuild}
+
+pub fn accepts_shop(ctx: GlobalCtx, id: String) -> bool ! AbiError {
+    let plugin = try PluginDescription.lookup(ctx, id)
+    let server = try ServerBuild.read(ctx)
+    if not plugin.pins_match(server) { return false }
+    let shop = plugin.dependency("shop") else return false
+    return shop.soft and shop.state == DependencyState.Matched
+}
+```
+
+Beskrivelsen kan ha opptil 128 avhengigheter og 512 versjonssammenligninger. Teksten som undersøkes og resultatet har hver sin grense på 64 KiB. Overskridelser gir `budget_exceeded`. `server_plugins` forblir tilgjengelig.
 
 ## ID-er og tekst {#ids-and-text}
 

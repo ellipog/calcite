@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 154u
-#define CALCITE_V1_ABI_VERSION 0x1009au
-#define CALCITE_V1_FN_COUNT 540u
+#define CALCITE_V1_ABI_MINOR 155u
+#define CALCITE_V1_ABI_VERSION 0x1009bu
+#define CALCITE_V1_FN_COUNT 542u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2709,6 +2709,8 @@ typedef struct CalciteHostV1 {
     int32_t (*terrain_request_batch)(void* host, uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t flags, int64_t* out);
     int32_t (*region_owns_chunks)(void* host, uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint32_t* out);
     int32_t (*entities_in_box_filtered)(void* host, uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint64_t filter, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*plugin_description)(void* host, uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*server_build)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5406,6 +5408,18 @@ CALCITE_V1_IMPORT("region_owns_chunks") int32_t calcite_v1_region_owns_chunks(ui
  * a registered filter. This tests the snapshots themselves. (ID 539)
  */
 CALCITE_V1_IMPORT("entities_in_box_filtered") int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint64_t filter, uint8_t* out_ptr, size_t out_cap);
+/* Read an enabled plugin's description and check its dependencies against the enabled versions.
+ * During a reload the previous description stays visible until the replacement takes over, so a
+ * plugin cannot read its own new one in `on_load`. An invalid ID gives `bad_argument`. A missing
+ * or disabled plugin gives `not_found`. The description can include up to 128 dependencies and 512
+ * version comparisons. The server checks up to 64 KiB of text and returns up to 64 KiB of data.
+ * Going over a limit gives `budget_exceeded` and leaves `server_plugins` available. (ID 540)
+ */
+CALCITE_V1_IMPORT("plugin_description") int32_t calcite_v1_plugin_description(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
+/* Read the running server’s game, protocol and API versions and the public release stamps
+ * compiled into it. A local build may have no stamps. (ID 541)
+ */
+CALCITE_V1_IMPORT("server_build") int32_t calcite_v1_server_build(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

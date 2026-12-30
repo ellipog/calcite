@@ -36,7 +36,7 @@ import world.effects.{BENEFICIAL, HARMFUL, contents_color, contents_effects, eff
 import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PLAYER_TELEPORT_RESULT, EVENT_TERRAIN_RESULT, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_BROADCAST_FILTER, CAP_CONSOLE, CAP_WORLD_WRITE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_SIGN_COMMAND, EVENT_PLAYER_TELEPORT, EVENT_PLUGIN_BROADCAST, STATUS_MISSING_CAPABILITY}
 import plugin.abi_v1.{Abilities, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_LIVE, SCOPE_REGION, SCOPE_SERVER, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode, WorldInfo}
-import plugin.abi_v1.{ABI_MINOR, ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_INVOCATION_INPUT, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PARTICLE_FLAG_FORCE, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, REGISTRY_GAME_EVENT, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, TRANSLATE_FLAG_RESUME, check_call, dispatch, event_info, fn_info, status_name}
+import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_INVOCATION_INPUT, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PARTICLE_FLAG_FORCE, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, REGISTRY_GAME_EVENT, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, TRANSLATE_FLAG_RESUME, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_LIVE, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
 import plugin.abi_v1.{WorldBorderState, REGISTRY_DIMENSION_TYPE, WORLD_FLAG_HARDCORE, WORLD_FLAG_HAS_WEATHER, WORLD_FLAG_PVP, WORLD_FLAG_RAINING, WORLD_FLAG_SPAWNING, WORLD_FLAG_THUNDERING, WorldState, WorldVoid}
 import plugin.abi_v1.{PROVIDER_LOOT, PROVIDER_TRADES}
@@ -108,6 +108,7 @@ import random.legacy.{LegacyRandom}
 import registry.builtin.{builtin_entries}
 import resources.identifier.{Identifier}
 import server.access.{Ban, active_entry}
+import server.build_info.{BUILD_BASE, BUILD_CHANNEL, BUILD_COMMIT, BUILD_DATE, BUILD_TAG}
 import server.chat.{is_illegal}
 import server.ore_settings.{validate as validate_ore_setting}
 import world.anti_xray.{KEY_EXTRA_BLOCKS}
@@ -2777,6 +2778,8 @@ fn after_orders(orders: List<EntityOrder>, raw: u64, view: own EventEntity?, spa
 pub struct Bindings {
     /// The calling plugin's declared API version within this major.
     pub api_minor: u32 = ABI_MINOR
+    /// What `server_build` gives: replaying, what the recorded server's gave. None for this build's.
+    pub build: Shared<List<u8>>? = none
     pub visibility_settings: Shared<List<u8>>? = none
     pub visibility_stats: Shared<List<u8>>? = none
     pub menu_owner: (u32, u64)? = none
@@ -6630,6 +6633,46 @@ fn terrain_requests_share_mail_and_keep_single_requests_on_failure() {
     }
 }
 
+/// What `server_build` tells of this server: the public stamps of a release, or only the channel and
+/// the versions of a local build. It never looks at the checkout or the machine.
+pub fn this_build() -> List<u8> {
+    return build_reply(BUILD_CHANNEL, BUILD_TAG, BUILD_COMMIT, BUILD_DATE, BUILD_BASE)
+}
+
+fn build_reply(channel: str, tag: str, commit: str, commit_time: str, base_time: str) -> List<u8> {
+    var info = JavaHashMap<String, Tag>()
+    info.insert("channel", Tag.Str(String(channel)))
+    info.insert("game_version", Tag.Str(game_version()))
+    info.insert("protocol", Tag.Int(PROTOCOL_VERSION))
+    info.insert("api_major", Tag.Long(i64(ABI_MAJOR)))
+    info.insert("api_minor", Tag.Long(i64(ABI_MINOR)))
+    for (key, stamp) in [("tag", tag), ("commit", commit), ("commit_time", commit_time), ("base_time", base_time)] {
+        if not stamp.is_empty() { info.insert(String(key), Tag.Str(String(stamp))) }
+    }
+    var out = List<u8>()
+    let ok = Tag.Compound(info).write_any(mut out) else panic("the build's stamps must fit")
+    return out
+}
+
+@test
+fn a_build_tells_the_stamps_it_has() {
+    let read = |bytes: List<u8>| {
+        var at = 0usize
+        var quota = Accounter.new(65536, 32)
+        let Tag.Compound(fields) = read_any(bytes, mut at, mut quota)! else panic("no compound")
+        assert(at == bytes.len())
+        fields.copy()
+    }
+    let local = read(build_reply("dev", "", "", "", ""))
+    assert(local.len() == 5 and local["channel"] == Tag.Str("dev") and local["game_version"] == Tag.Str(game_version()))
+    assert(local["protocol"] == Tag.Int(PROTOCOL_VERSION) and local["api_major"] == Tag.Long(i64(ABI_MAJOR)) and local["api_minor"] == Tag.Long(i64(ABI_MINOR)))
+    let hash = "0123456789abcdef0123456789abcdef01234567"
+    let release = read(build_reply("release", "v1.1.0", hash, "2026-12-26T12:00:00Z", "2026-12-26T03:27:28Z"))
+    assert(release.len() == 9 and release["channel"] == Tag.Str("release") and release["tag"] == Tag.Str("v1.1.0"))
+    assert(release["commit"] == Tag.Str(String(hash)))
+    assert(release["commit_time"] == Tag.Str("2026-12-26T12:00:00Z") and release["base_time"] == Tag.Str("2026-12-26T03:27:28Z"))
+}
+
 fn terrain_rows(world: u64, chunks: List<u8>) -> List<TerrainRequest> ! i32 {
     if chunks.len() % 8 != 0 { fail STATUS_BAD_LAYOUT }
     if chunks.is_empty() or chunks.len() > 16 * 8 { fail STATUS_BAD_ARGUMENT }
@@ -7256,6 +7299,14 @@ impl HostV1 for CoreHost {
         return STATUS_OK
     }
 
+    fn server_build(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        let kept = if let b = s.value.bindings { b.build.copy() } else { none }
+        unsafe { _ = s.into_ptr() }
+        out = if let recorded = kept { recorded.value.copy() } else { this_build() }
+        return STATUS_OK
+    }
+
     fn server_ticking_worlds(mut self, ctx: CtxToken) -> i32 {
         let s = unsafe { state_at(self.state) }
         let status = if let b = s.value.bindings { if b.ticking_worlds { 1 } else { 0 } } else { STATUS_UNSUPPORTED }
@@ -7480,6 +7531,14 @@ impl HostV1 for CoreHost {
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         var h = unsafe { services_at(at) }
         let status = h.value.server_plugins(token, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn plugin_description(mut self, ctx: CtxToken, plugin: String, out: mut List<u8>) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.plugin_description(token, plugin, mut out)
         unsafe { _ = h.into_ptr() }
         return status
     }

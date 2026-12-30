@@ -66,7 +66,9 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_broadcast` | Queues a system message for online players, optionally restricted by permission. The console gets a copy by default. Available in the region, global and server scopes. | `bad_argument` if the bytes aren't a text component, the message is over 1 MiB, or the permission isn't a valid node. `budget_exceeded` when the call runs out of effect bytes. `denied` during `plugin_broadcast`, including in services called by its handlers. |
 | `server_protocol` | The protocol version the server speaks. | |
 | `server_game_version` | The Minecraft version, such as `26.4.1`. | |
+| `server_build` | Read the server’s release channel, versions and optional stamps. | |
 | `server_plugins` | The enabled plugins in load order, one `id version` per line. The version omits build metadata. Outside worldgen. Needs `messaging`. | `budget_exceeded` over 1 MiB. |
+| `plugin_description` | Read the declared API version, display name and dependencies with `messaging`. | An invalid ID gives `bad_argument`. A missing or disabled plugin gives `not_found`. |
 | `random_u64` | 64 bits from the plugin's own stream in this region, the global instance or this chunk stage. Not in the net scope. | |
 | `random_bytes` | `len` bytes from the same stream. Not in the net scope. | `bad_argument` above 65,536 bytes. |
 
@@ -83,6 +85,25 @@ pub fn enabled_version(ctx: GlobalCtx, id: String) -> String? ! AbiError {
 ```
 
 `[soft-dependencies]` orders compatible plugins when present. A listed plugin needn't export a service. Inspect the versions with `plugin_services`. Call `service_lookup` for a handle when you need to use a service.
+
+`PluginDescription.lookup` returns a snapshot. `reloadable` is the manifest setting. A dependency may be absent, present with an incompatible version or matched. A match gives no service handle. Look up the description again after a plugin changes. In `on_load` a plugin still sees its old description, or none on its first load. Later versions can add dependency states, which come as `DependencyState.Other`.
+
+`ServerBuild.read` needs no grant. `commit_time` and `base_time` give the dates of the build’s commit and the latest commit from main it includes. `pins_match` checks the declared API major and any Minecraft version pin. Check permissions and support for individual calls separately. `channel` is `release`, `nightly`, `maintenance`, `custom` or `dev`, and later versions can add more. A build from source is `dev` and has no tag, commit or dates.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.plugins.{DependencyState, PluginDescription, ServerBuild}
+
+pub fn accepts_shop(ctx: GlobalCtx, id: String) -> bool ! AbiError {
+    let plugin = try PluginDescription.lookup(ctx, id)
+    let server = try ServerBuild.read(ctx)
+    if not plugin.pins_match(server) { return false }
+    let shop = plugin.dependency("shop") else return false
+    return shop.soft and shop.state == DependencyState.Matched
+}
+```
+
+The description can include up to 128 dependencies and 512 version comparisons. The server checks up to 64 KiB of text and returns up to 64 KiB of data. Going over a limit gives `budget_exceeded` and leaves `server_plugins` available.
 
 ## IDs and text
 

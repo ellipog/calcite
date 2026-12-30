@@ -66,7 +66,9 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_broadcast` | オンラインの全プレイヤー、または指定の権限を持つプレイヤー宛てのシステムメッセージをキューに入れます。既定ではコンソールにも送信します。region、global、server スコープで使えます。 | バイト列がテキストコンポーネントでないか、メッセージが 1 MiB を超えるか、パーミッションが有効なノードでなければ `bad_argument`。呼び出しがエフェクトバイトを使い切ると `budget_exceeded`。`plugin_broadcast` の処理中はハンドラーが呼び出したサービス内でも `denied`。 |
 | `server_protocol` | サーバーが使うプロトコルバージョン。 | |
 | `server_game_version` | `26.4.1` などの Minecraft バージョン。 | |
+| `server_build` | サーバーのリリースチャンネル、バージョン、任意のビルド情報を取得します。 | |
 | `server_plugins` | 有効なプラグインを読み込み順に 1 行 1 組の `id version` で返します。ビルドメタデータは省きます。ワールド生成中は使えません。`messaging` が必要です。 | 1 MiB を超えると `budget_exceeded`。 |
+| `plugin_description` | `messaging` で宣言された API バージョン、表示名、依存関係を読みます。 | 無効な ID には `bad_argument`、プラグインが存在しないか無効な場合には `not_found` を返します。 |
 | `random_u64` | このリージョン、グローバルインスタンス、またはこのチャンクステージにおける、プラグイン専用ストリームからの 64 ビット。net スコープでは使えません。 | |
 | `random_bytes` | 同じストリームからの `len` バイト。net スコープでは使えません。 | 65,536 バイトを超えると `bad_argument`。 |
 
@@ -83,6 +85,25 @@ pub fn enabled_version(ctx: GlobalCtx, id: String) -> String? ! AbiError {
 ```
 
 `[soft-dependencies]` は互換性のあるプラグインが存在するときに読み込み順を決めます。一覧にあるプラグインがサービスを提供するとは限りません。バージョンの確認には `plugin_services` を使います。サービスを利用するときは `service_lookup` でハンドルを取得します。
+
+`PluginDescription.lookup` はスナップショットを返します。`reloadable` はマニフェストの設定です。依存先は不在、バージョン不一致、一致のいずれかです。一致してもサービスのハンドルは取得できません。変更後は説明を再度取得します。`on_load` の中では、プラグインにはまだ以前の自分の説明が見え、初回の読み込みでは何も見えません。今後のバージョンで依存関係の状態が増えることがあり、その場合は `DependencyState.Other` として届きます。
+
+`ServerBuild.read` に権限は不要です。`commit_time` はビルド元のコミットの日時、`base_time` は含まれる main の最新コミットの日時です。`pins_match` は宣言された API のメジャーバージョンと、指定があれば Minecraft のバージョンを照合します。権限と各呼び出しの対応状況は個別に確認してください。`channel` は `release`、`nightly`、`maintenance`、`custom`、`dev` のいずれかで、今後のバージョンで増えることがあります。ソースからビルドしたサーバーは `dev` で、タグ、コミット、日時はありません。
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.plugins.{DependencyState, PluginDescription, ServerBuild}
+
+pub fn accepts_shop(ctx: GlobalCtx, id: String) -> bool ! AbiError {
+    let plugin = try PluginDescription.lookup(ctx, id)
+    let server = try ServerBuild.read(ctx)
+    if not plugin.pins_match(server) { return false }
+    let shop = plugin.dependency("shop") else return false
+    return shop.soft and shop.state == DependencyState.Matched
+}
+```
+
+依存関係は 128 件、バージョン比較は 512 回までです。調べるテキストと結果はそれぞれ 64 KiB が上限です。上限を超えると `budget_exceeded` を返します。`server_plugins` は引き続き使えます。
 
 ## ID とテキスト {#ids-and-text}
 

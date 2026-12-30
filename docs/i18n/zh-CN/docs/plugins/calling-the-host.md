@@ -66,7 +66,9 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_broadcast` | 将系统消息加入发送队列，接收者可以是所有在线玩家，也可以仅限拥有指定权限的玩家。默认会向控制台发送副本。可在 region、global 和 server 作用域中使用。 | 字节不是文本组件、消息超过 1 MiB，或权限不是有效节点时返回 `bad_argument`。调用用尽效果字节时返回 `budget_exceeded`。处理 `plugin_broadcast` 时返回 `denied`，包括处理函数调用的服务。 |
 | `server_protocol` | 服务器使用的协议版本。 | |
 | `server_game_version` | Minecraft 版本，如 `26.4.1`。 | |
+| `server_build` | 读取服务器的发布渠道、版本和可选的构建信息。 | |
 | `server_plugins` | 按加载顺序列出已启用的插件，每行一组 `id version`，不含构建元数据。生成世界时不可用。需要 `messaging`。 | 超过 1 MiB 时返回 `budget_exceeded`。 |
+| `plugin_description` | 使用 `messaging` 读取声明的 API 版本、显示名称和依赖项。 | ID 无效时返回 `bad_argument`，插件不存在或未启用时返回 `not_found`。 |
 | `random_u64` | 来自插件在本区域、全局实例或本区块阶段中自己的随机数流的 64 位数据。net 作用域中不可用。 | |
 | `random_bytes` | 从同一随机数流中取出 `len` 个字节。net 作用域中不可用。 | 超过 65,536 字节时返回 `bad_argument`。 |
 
@@ -83,6 +85,25 @@ pub fn enabled_version(ctx: GlobalCtx, id: String) -> String? ! AbiError {
 ```
 
 `[soft-dependencies]` 只在兼容的插件存在时安排加载顺序。列表中的插件不一定提供服务。用 `plugin_services` 查看版本。需要调用服务时，再用 `service_lookup` 获取句柄。
+
+`PluginDescription.lookup` 返回快照。`reloadable` 是清单中的设置。依赖项可能缺失、版本不匹配或匹配。匹配不会提供服务句柄。插件有变动时请重新读取说明。在 `on_load` 中，插件看到的仍是自己的旧说明，首次加载时则没有说明。以后的版本可能增加新的依赖状态，读取时为 `DependencyState.Other`。
+
+`ServerBuild.read` 无需授权。`commit_time` 和 `base_time` 分别是构建所用提交的时间和其中最新的主分支提交时间。`pins_match` 检查声明的 API 主版本和指定的 Minecraft 版本（如有）。请单独检查权限和对各项调用的支持。`channel` 为 `release`、`nightly`、`maintenance`、`custom` 或 `dev`，以后的版本可能增加新的值。从源代码构建的服务器为 `dev`，没有标签、提交和日期。
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.plugins.{DependencyState, PluginDescription, ServerBuild}
+
+pub fn accepts_shop(ctx: GlobalCtx, id: String) -> bool ! AbiError {
+    let plugin = try PluginDescription.lookup(ctx, id)
+    let server = try ServerBuild.read(ctx)
+    if not plugin.pins_match(server) { return false }
+    let shop = plugin.dependency("shop") else return false
+    return shop.soft and shop.state == DependencyState.Matched
+}
+```
+
+最多支持 128 个依赖项和 512 次版本比较。检查的文本和结果各有 64 KiB 的上限。超出限制时返回 `budget_exceeded`，`server_plugins` 仍然可用。
 
 ## ID 与文本 {#ids-and-text}
 

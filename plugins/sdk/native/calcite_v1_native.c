@@ -4360,4 +4360,20 @@ int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const 
     return t->entities_in_box_filtered(t->host, ctx, world, box_ptr, box_len, filter, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_plugin_description(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 540u || (size_t)t->struct_size < offsetof(CalciteHostV1, plugin_description) + sizeof(t->plugin_description) || t->plugin_description == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->plugin_description(t->host, ctx, plugin_ptr, plugin_len, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_server_build(uint64_t ctx, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 541u || (size_t)t->struct_size < offsetof(CalciteHostV1, server_build) + sizeof(t->server_build) || t->server_build == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->server_build(t->host, ctx, out_ptr, out_cap);
+}
+
 #endif
