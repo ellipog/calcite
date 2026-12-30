@@ -147,7 +147,38 @@ pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
 
 Rufe `item.current_tooltip(ctx)` auf und prüfe mit `.hides(name)` am Ergebnis, ob eine Komponente in der Liste der ausgeblendeten Komponenten steht. Die Einstellung `hide_tooltip` spielt dabei keine Rolle. Dieselbe Komponente darf nicht zugleich in `hide` und `show` stehen, auch nicht unter verschiedenen Namen wie `enchantments` und `minecraft:enchantments`.
 
+`hide_groups` und `show_groups` nehmen Werte von `TooltipGroup` an, auch zusammen mit Namen in derselben Änderung. `TooltipGroup.Details` steht für den Inhalt des Gegenstands: 17 Komponenten, darunter `potion_contents`, `banner_patterns`, `map_id` und `written_book_content`. Nicht enthalten sind `jukebox_playable`, `ominous_bottle_amplifier` und `suspicious_stew_effects`, die du über ihren Namen ausblenden kannst. Jede andere Gruppe besteht aus einer Komponente. `components()` listet die IDs auf. Um eine Zeile einer ausgeblendeten Gruppe wieder anzuzeigen, gibst du ihren Namen in einer späteren Änderung bei `show` an. `hides_group(group)` und `hidden_groups()` berücksichtigen eine Gruppe nur, wenn sie vollständig ausgeblendet ist.
+
+Nennt eine Änderung eine unbekannte Komponente oder soll sie dieselbe zugleich aus- und einblenden, bleibt der Gegenstand unverändert. Zeigst du etwas an, das der Gegenstand standardmäßig ausblendet, wird die Änderung am Stapel gespeichert. `item.reset("tooltip_display")` stellt den Standard wieder her. Eine ausgeblendete Zeile fehlt nur im Tooltip. Clients erhalten die Komponente trotzdem. Geheime Daten gehören deshalb in eine private Komponente.
+
 `item.current_model_data(ctx)` liest die wirksamen Modelldaten. Nur die angegebenen Listen werden ersetzt. Mit `[]` leerst du einen Kanal. In allen anderen Kanälen bleiben Werte und Reihenfolge erhalten. Gib neue Farben als 24-Bit-RGB-Werte an. Ändert sich kein Wert, bleiben fehlende, entfernte oder geerbte Komponenten in ihrem bisherigen Zustand.
+
+### Namen, Seltenheit und Beschreibung {#names-rarity-and-lore}
+
+`calcite.item_names` liefert den Namen, den Spieler sehen. Dieses Beispiel sendet den Namen eines Stapels in eckigen Klammern. Beim Darüberfahren erscheint der Tooltip.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_names.{ItemName}
+import calcite.items.{edit_item}
+import calcite.kit.{to_bytes}
+
+pub fn show_name(ctx: RegionCtx, player: Player, stack: List<u8>) ! AbiError {
+    let item = try edit_item(ctx, stack)
+    let name = try ItemName.read(ctx, item)
+    try ctx.player_send(player, to_bytes(name.label()), false)
+}
+```
+
+`text()` ist der benutzerdefinierte Name, sonst der Titel eines signierten Buchs, sonst der Name des Gegenstands selbst. Bei Tränken, getränkten Pfeilen, Spielerköpfen, Kompassen mit `lodestone_tracker` und gefärbten Schilden hängt er davon ab, was am Stapel gespeichert ist. Ein Gegenstand eines Plugins heißt nach seinem `item_name` und ohne diesen nach seiner ID. Ist seine `base` einer dieser Gegenstände, können Clients einen anderen Namen anzeigen, weil sie sich nach den Daten am Stapel richten.
+
+`styled()` ergänzt die Farbe der Seltenheit und bei einem benutzerdefinierten Namen Kursivschrift. `hover` ist nur der Tooltip, für eigene Texte. Komponenten von Plugins und inaktive Verzauberungen fehlen darin, auch die von Stapeln im Gegenstand. `custom_data` bleibt erhalten, denn Clients bekommen es ohnehin mit dem Gegenstand.
+
+Jeder Client zeigt übersetzte Namen in seiner eigenen Sprache an. `translation_key()` liefert den Schlüssel für den Namen des Gegenstands selbst. Für englischen Text, etwa in einem Log, rufst du `ctx.text_plain(to_bytes(name.text()))` auf. Wie `components` benötigt `ItemName.read` API 1.142 und gibt in `on_load` den Fehler `wrong_phase` zurück.
+
+`Rarity.read(ctx, item)` liefert die gespeicherte Seltenheit, `Rarity.Epic.set(mut item)` ändert sie. `name.rarity` berücksichtigt wie die Farbe des Namens auch Verzauberungen, aber keine inaktiven.
+
+Benutzerdefinierte Namen und Beschreibungen sind kursiv, sofern ihr Text nichts anderes festlegt. `upright(ctx, text)` macht aus einem `Text` ein Tag ohne Kursivschrift, für `item.set("custom_name", tag)` oder `item.lore_line`. `shown_lore(ctx, item)` liefert die Beschreibung so gefärbt und kursiv, wie der Tooltip sie zeigt.
 
 ### Individuelle Gegenstandsbeschreibungen {#lore-per-viewer}
 
@@ -156,6 +187,69 @@ Mit `player_item_lore(player, rows)` zeigst du einem Spieler andere Beschreibung
 `key` ist der Pfad eines eigenen Gegenstands deines Plugins, etwa `charm`. Für andere Stapel kannst du mit `viewer_key` einen Schlüssel setzen. Andere Clients können ihn sehen, verwende ihn daher nur zur Anzeige. Ein Schlüssel ohne Zeilen blendet die Beschreibung aus. Spieler im Kreativmodus sehen die gespeicherte Beschreibung.
 
 Bei einem Schlüssel aus einem anderen Namensraum erhältst du `denied`. Der Aufruf schlägt mit `bad_argument` fehl, wenn du eine der Grenzen überschreitest: 32 Schlüssel, 16 Zeilen pro Schlüssel, 256 Byte pro Zeile oder 8192 Byte insgesamt.
+
+### Gegenstände als Text {#items-as-text}
+
+`calcite.item_text` schreibt einen Gegenstand so auf, wie Befehle es tun. So kannst du ihn in einer Konfigurationsdatei ablegen oder einem Admin zeigen, was daran gespeichert ist.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_text.{format_item, parse_item}
+import calcite.items.{edit_item}
+
+// Such as minecraft:iron_sword[minecraft:damage=5,!minecraft:tool].
+pub fn describe(ctx: RegionCtx, stack: List<u8>) -> String ! AbiError {
+    let item = try edit_item(ctx, stack)
+    return try format_item(ctx, item)
+}
+
+pub fn three_of(ctx: RegionCtx, text: String) -> List<u8> ! AbiError {
+    let item = try parse_item(ctx, text, 3)
+    return try item.build(ctx)
+}
+```
+
+Der Text enthält die vollständige ID und die Änderungen am Stapel, aber weder die Anzahl noch die Standardwerte des Gegenstands. Anders als `hover` enthält er die Komponenten von Plugins, auch private. Zeige ihn also keinen Spielern, die sie nicht sehen sollen.
+
+`parse_item` liest dieselbe Schreibweise wie `/give`, etwa `iron_sword[damage=5,!tool]`, und prüft den fertigen Stapel. Bei einem unbekannten Gegenstand gibt die Funktion `not_found` zurück, bei allem anderen, was sie nicht lesen kann, `bad_argument`. `format_item` gibt `unsupported` zurück, wenn der Text nicht wieder denselben Stapel ergeben würde. Das ist bei inaktiven Verzauberungen, bei NaN in den Daten oder bei mehr als 64 KiB an Änderungen der Fall.
+
+### Essen, Getränke und Ausrüstung {#food-drinks-and-equipment}
+
+`calcite.consumables` legt fest, was beim Verbrauchen eines Gegenstands passiert. `tonic` erstellt ein Getränk, das man in einer halben Sekunde austrinkt. Es heilt Vergiftung, macht danach in der Hälfte der Fälle schneller und startet eine Abklingzeit von zehn Sekunden.
+
+```calx
+import calcite.{AbiError, REGISTRY_MOB_EFFECT, RegionCtx}
+import calcite.consumables.{Consumable, ConsumeEffect, Food, UseAnimation, UseCooldown}
+import calcite.items.{ItemEffect, new_item}
+import calcite.registry_sets.{RegistrySet}
+import calcite.sounds.{SoundEvent}
+
+pub fn tonic(ctx: RegionCtx) -> List<u8> ! AbiError {
+    var poison = RegistrySet.empty(REGISTRY_MOB_EFFECT)
+    _ = try poison.add(ctx, "poison")
+    let drink = Consumable {
+        seconds: 0.5f32, animation: UseAnimation.Drink, particles: false,
+        sound: some(SoundEvent.Named("item.honey_bottle.drink")),
+        effects: [
+            ConsumeEffect.Remove(poison),
+            ConsumeEffect.Apply([ItemEffect { id: "speed", ticks: 200 }], 0.5f32),
+        ],
+    }
+    let gain = Food { nutrition: 2, saturation: 0.4f32, can_always_eat: true }
+    let wait = UseCooldown { seconds: 10.0f32 }
+    var item = try new_item("honey_bottle")
+    try drink.set(mut item)
+    try gain.set(mut item)
+    try wait.set(mut item)
+    return try item.build(ctx)
+}
+```
+
+Ein Gegenstand ohne `Consumable` lässt sich weder essen noch trinken. `Food` bestimmt, wie stark er sättigt. Ohne `can_always_eat` können Spieler, die keinen Hunger haben, ihn nur im Kreativmodus zu sich nehmen. Die `effects` treten am Ende der Reihe nach ein. `Apply` entscheidet mit einem einzigen Wurf, ob es alle Dosen oder keine gibt. Die übrigen sind `Remove`, `ClearAll`, `Teleport` und `PlaySound`. Ohne `sound` ist beim Benutzen nichts zu hören.
+
+`Equippable` aus `calcite.equipment` ist die gesamte Komponente `equippable`: der Slot, die Geräusche, die `asset_id`, wer den Gegenstand tragen kann und ob Werfer und Scheren mit ihm funktionieren.
+
+`read` und `set` funktionieren wie bei `AttackRange`. Mit `item.food`, `item.cooldown` und `item.equip` setzt du die üblichen Felder kürzer. Für die Standardwerte eines eigenen Gegenstands fügst du `as_tag()` in `components` ein. Bei einem Effekt mit `hidden_effect` gibt `Consumable.read` den Fehler `unsupported` zurück, weil dieser Teil sonst verloren ginge. Lies einen solchen Stapel mit `item.component`.
 
 ### Fähigkeiten von Gegenständen {#item-abilities}
 
@@ -300,6 +394,30 @@ pub fn packed(ctx: RegionCtx, items: Tag) -> List<u8> ! AbiError {
 Beginne mit `ItemSlots.empty(size)` oder einer gespeicherten Liste. `get(slot)` liefert eine Kopie oder `none`. Beide Leser behalten gespeicherte Stückzahlen von 1 bis 99 bei, auch wenn die aktuelle Stapelgrenze des Gegenstandstyps niedriger ist. Prüfe einen Stapel vor dem Schreiben mit `build(ctx)`. `set(ctx, slot, stack)` prüft den neuen Stapel vor dem Ersetzen. Mit `none` leerst du den Platz. `items(ctx)` und `container(ctx)` prüfen jeden Stapel und geben nur belegte Plätze in aufsteigender Reihenfolge aus, ohne ins Inventar zu schreiben.
 
 `edit.with_type(ctx, "iron_pickaxe")` erstellt eine geprüfte Kopie mit gleicher Anzahl, explizit gesetzten Werten und zur Entfernung markierten Komponenten. Alle anderen Komponenten erben die Standardwerte des neuen Typs. Das Original bleibt selbst dann unverändert, wenn die Anzahl das neue Limit überschreitet.
+
+### Gegenstände in deinen eigenen Daten {#items-in-your-own-data}
+
+`calcite.item_records` wandelt Stapel in Bytes für einen gespeicherten Datensatz oder eine Datei um und wieder zurück. `save_items(ctx, items)` nimmt bis zu 256 Plätze an, leere stehen als `none` darin. `load_items(ctx, bytes)` liefert dieselbe Liste mit ihrer Reihenfolge, Länge und den leeren Plätzen. Für einen einzelnen Stapel gibt es `save_item` und `load_item`. Erhalten bleiben alle Komponenten, auch private, der Inhalt von Behältern und Stückzahlen von 1 bis 99. Das gilt auch für eine Stückzahl über der Grenze des Gegenstands. `build(ctx)` lehnt sie ab, teile den Stapel also auf, bevor du ihn auf einen Platz legst.
+
+```calx
+import calcite.{AbiError, DATA_OWNER_PLAYER, LIFETIME_SAVED, Player, RegionCtx}
+import calcite.item_records.{load_items, save_items}
+import calcite.items.{ItemEdit}
+
+pub fn store_backpack(ctx: RegionCtx, player: Player, items: List<ItemEdit?>) ! AbiError {
+    try ctx.data_write(DATA_OWNER_PLAYER, player.raw, LIFETIME_SAVED, "backpack", try save_items(ctx, items))
+}
+
+pub fn backpack(ctx: RegionCtx, player: Player) -> List<ItemEdit?> ! AbiError {
+    let record = try ctx.data_read(DATA_OWNER_PLAYER, player.raw, LIFETIME_SAVED, "backpack")
+    if record.is_empty() { return [] }
+    return try load_items(ctx, record)
+}
+```
+
+Jeder Aufruf gelingt für alle Stapel oder schlägt fehl, du bekommst also nie nur einen Teil einer Liste. Das Speichern scheitert mit `bad_argument`, wenn ein Stapel ungültig ist oder der Datensatz 2 MiB oder 64 verschachtelte Container überschreiten würde. `data_write` nimmt Datensätze bis 1 MiB an. Das Laden scheitert mit `bad_layout`, wenn die Bytes kein einzelnes NBT-Tag sind, mit `not_found` bei einem nicht registrierten Gegenstand, etwa aus einem fehlenden Plugin, und mit `bad_argument` bei allen anderen Fehlern im Datensatz. Behalte ihn, wenn das Laden scheitert. Beides scheitert mit `wrong_phase`, solange die Register der Welt fehlen, etwa in `on_load`.
+
+Ein Datensatz nennt die Spielversion, die ihn gespeichert hat. In einer anderen scheitert das Laden mit `unsupported`. Nach einem Update kannst du es mit `any_version: true` trotzdem versuchen. Dabei wird nichts umgewandelt, ein Stapel mit geändertem Format kann also scheitern oder anders aussehen. Prüfe das Ergebnis, bevor du den Datensatz ersetzt.
 
 ## Stapel ohne SDK erstellen {#building-stacks-without-the-sdk}
 

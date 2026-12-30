@@ -199,7 +199,40 @@ fn store_group(settings: mut Section, name: String, values: Section) -> String !
 }
 ```
 
+En `SectionPath` virker også direkte på innstillingene dine. `section(settings, path)` finner en del under den og gir ellers `none`. `create` lager en med en kopi av verdiene i en annen del, eller en tom med `Section.new()`. `set` og `remove` endrer en innstilling i delen, og `at` gir hele stien til innstillingen for de andre metodene i `settings`, for eksempel `get_int`, `set_typed` eller `add_default`. Den overordnede delen og alle andre stier ser en endring med en gang. Alle disse kallene mislykkes hvis stien ikke lenger fører til en del. Når `create` erstatter en del, fører eldre stier til den nye.
+
+```calx
+import calcite.configuration.{SavedLocation, Section, SectionPath, quote}
+import std.toml.{Toml}
+
+fn add_arena(settings: mut Section, name: String, exit: SavedLocation) -> SectionPath ! String {
+    let arena = try SectionPath.root().create(mut settings, "arenas.{quote(name)}", try Section.parse("players = 8"))
+    try arena.set(mut settings, "open", Toml.Bool(true))
+    let key = try arena.at(settings, "exit")
+    try settings.set_typed(key, exit)
+    return arena
+}
+```
+
+For stier med et annet skilletegn, for eksempel `groups/north.east` fra en kommando, tar `SectionPath.split(text, '/')` hvert navn slik det står. `join('/')` setter dem sammen igjen og mislykkes hvis et navn inneholder `/`.
+
 `get_bools` leser en liste med boolske verdier og `get_numbers` en liste med heltall eller flyttall. Én verdi av feil type gjør at lesingen mislykkes. `fill_defaults` fyller inn manglende standardverdier, også i tabeller. Eksisterende lister beholdes som de er. For å legge standardverdier i lag kaller du `set_defaults` med dem som skal gjelde først, og så `fill_defaults` med de neste. `get_defaults()` gir en egen kopi av standardverdiene, også dem som innstillingene overstyrer.
+
+Én feil verdi trenger ikke å ødelegge for resten. Angi standardverdiene og kall deretter `drop_mistyped()`. Kallet fjerner hver innstilling som har en annen type enn standardverdien, slik at standardverdien gjelder i stedet, og gir en melding om hver av dem. Et heltall er greit der standardverdien er et flyttall, og en liste må inneholde samme type som standardlisten. Innstillinger uten standardverdi blir stående, og filen endres ikke. En verdi kan ha riktig type og likevel gi feil, for eksempel et tall utenfor intervallet. Fjern den da med `remove` og les på nytt for å få standardverdien.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx}
+import calcite.configuration.{Section}
+
+fn checked_settings(ctx: RegionCtx, defaults: Section) -> Section ! AbiError {
+    var settings = try Section.read(ctx)
+    settings.set_defaults(defaults)
+    for problem in settings.drop_mistyped() {
+        try ctx.log(LOG_LEVEL_WARN, "config.toml: {problem}")
+    }
+    return settings
+}
+```
 
 For en blandet liste velger `array(path)` hele lista fra fila, selv om den er tom. Hvis nøkkelen mangler eller verdien har feil type, brukes standardlista eller `none` hvis det ikke finnes noen. `array_or(path, fallback)` bruker lista du oppgir i stedet for standardverdiene i konfigurasjonen. Utelater du den, brukes `[]`. `is_array(path)` sjekker standardverdiene bare når nøkkelen mangler i fila. Ugyldige stier og stier gjennom skalarer gir fortsatt feil.
 
@@ -246,6 +279,8 @@ fn destination(settings: Section, name: String) -> NamedLocation? ! String {
 }
 ```
 
+`get_argb` leser en farge med dekkevnen først, så `0x80ff0000` er en halvgjennomsiktig rødfarge. `get_uuid` leser en UUID med eller uten bindestreker. `get_timestamp` leser dato og klokkeslett med avvik fra UTC, for eksempel `2027-01-05T18:00:00Z`, og gir millisekunder siden 1970, slik `now_millis` i `calcite.kit` gjør. Uten avviket blir det en feil. Skriv dem med `set_argb`, `set_uuid` og `set_timestamp`.
+
 Når gjenstandsregistrene er tilgjengelige, leser `settings.get_item(ctx, "reward")` en hel stabel fra én SNBT-streng. `settings.set_item(ctx, "reward", item)` sjekker at stabelen er den samme etter skriving og ny lesing før øyeblikksbildet endres. Begge kallene bruker vertens gjenstandskontroller og begrenser SNBT-teksten til 2 MiB. Ingen av dem endrer inventaret.
 
 Mangler innstillingen for gjenstanden, gir lesingen `none`. Feil av typen `String` angir stien og hva som gikk galt under tolkingen eller valideringen. Grensen på 64 nivåer med nøstede beholdere gjelder hele stabelen, inkludert roten og komponentene.
@@ -258,6 +293,113 @@ fn set_reward_count(ctx: RegionCtx, settings: mut Section, path: String, count: 
     var item = try settings.get_item(ctx, path) else return
     item.set_amount(count)
     try settings.set_item(ctx, path, item)
+}
+```
+
+`get_text` leser en tekstkomponent fra én SNBT-streng, skrevet som for `/tellraw`. `set_text` lagrer hele komponenten, også det som skjer når noen klikker på teksten eller holder pekeren over den. I begge tilfeller sjekker verten at det er en komponent, og grensene er de samme som for en stabel. Resultatet er NBT for kall som `player_send`. Ren tekst trenger egne anførselstegn, slik `goodbye` viser. For [formatering](calling-the-host.md#ids-and-text) som `<gold>Hello` leser du en streng og gir den til `Text.parse`.
+
+```toml
+welcome = '{text:"Welcome back",color:"gold",hover_event:{action:"show_text",value:"Type /help"}}'
+goodbye = '"See you soon"'
+starter = ['{id:"minecraft:bread",count:16}', '{id:"minecraft:stone_pickaxe"}']
+```
+
+`get_items` og `get_texts` leser en liste med slike strenger, og `set_items` og `set_texts` skriver en. Én ugyldig verdi gjør at hele kallet mislykkes. Feilen sier hvilken, for eksempel `starter[1]` for den andre. `sections(path)` gir hver tabell i en liste med tabeller som en egen del, og `set_sections` skriver dem tilbake uten standardverdiene.
+
+`copy_to(mut target, replace)` fører verdiene i én del inn i en annen, tabell for tabell. Med `false` beholder målet verdiene sine, og med `true` gjelder de kopierte. Standardverdiene blir ikke med. Vil du gjøre dem eksplisitte, kopierer du delen som `get_defaults()` gir.
+
+For en lagret post eller en melding gir `snapshot()` en `SectionSnapshot` med verdiene som er satt. Kallet mislykkes hvis en verdi ikke ville blitt bevart i TOML, for eksempel 30. februar, og posten blir som den var. `section()` gir verdiene tilbake så du kan lese og endre dem, uten standardverdiene. Her går valgene til hver spiller foran innstillingene i filen.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.attrs.{Owner, save}
+import calcite.configuration.{Section, SectionSnapshot}
+
+@save(per: Owner.Player)
+pub struct Preferences {
+    pub chosen: SectionSnapshot = SectionSnapshot {}
+}
+
+fn preferences(ctx: RegionCtx, player: Player) -> Section ! AbiError {
+    let saved = try Preferences.of(ctx, player)
+    var settings = saved.chosen.section()
+    settings.set_defaults(try Section.read(ctx))
+    return settings
+}
+
+fn choose(ctx: RegionCtx, player: Player, settings: Section) ! AbiError {
+    let ok(chosen) = settings.snapshot() else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    try Preferences { chosen: chosen }.put(ctx, player)
+}
+```
+
+## Innstillinger med type {#typed-settings}
+
+Når en innstilling kan inneholde ulike ting, lagrer du typen sammen med den. `set_typed` skriver en tabell med navnet på typen, og `typed` leser en verdi bare som den typen. Har filen en annen type eller ingenting, får du standardverdien hvis den har riktig type, ellers `none`. `typed_or(path, fallback)` bruker verdien du oppgir, i stedet for standardverdien i konfigurasjonen. En verdi tas alltid i sin helhet, så standardverdier fyller ikke ut enkeltfelt. Det gjør derimot `write_defaults`, som legger til alle nøkler som mangler i filen. Riktig `type` med et ugyldig felt gir en feil.
+
+| Type | `type` i filen | Felt |
+| --- | --- | --- |
+| `SavedLocation` | `location` | `x`, `y` og `z`, og ved behov `world`, `yaw` og `pitch` |
+| `Direction` | `direction` | `yaw` og `pitch` |
+| `Vec3` | `vector` | `x`, `y` og `z` |
+| `Color` | `color` | `argb` |
+| `PlayerRef` | `player` | `uuid` |
+| `SavedItem` | `item` | `snbt` |
+
+```toml
+[arena.exit]
+type = "location"
+world = ""
+x = 0.5
+y = 64
+z = -8.5
+yaw = 90
+
+[arena.owner]
+type = "player"
+uuid = "069a79f4-44e9-4726-a5be-fca90e38aaf5"
+```
+
+`capture(ctx, value)` lager en `SavedLocation`, `PlayerRef` eller `SavedItem`, og `resolve(ctx)` finner originalen igjen: en innlastet verden, en spiller serveren har sett, eller en gjenstand i registrene. Finnes den ikke, mislykkes `resolve`. `Direction.toward(vector)` og `vector()` gjør om mellom vektorer og retninger. En tom `world` betyr ingen verden, så posisjonen over får verden 0. Behold linjen, for `write_defaults` fyller inn en manglende `world` fra standardverdien. Eksempelet plasserer posisjonen i verdenen til arenaen.
+
+```calx
+import calcite.{AbiError, Location, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{SavedLocation, Section}
+
+fn arena_exit(ctx: RegionCtx, settings: Section, arena: Location) -> Location ! AbiError {
+    let ok(saved) = settings.typed<SavedLocation>("arena.exit") else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    let place = saved else return arena
+    var at = try place.resolve(ctx)
+    if at.world == 0 { at.world = arena.world }
+    return at
+}
+```
+
+For en egen type implementerer du `Setting` med et navn som begynner med ID-en til pluginen. `@toml` fra `std.toml` skriver konverteringen. `set_typed` leser tabellen tilbake og mislykkes hvis noe har gått tapt.
+
+```calx
+import calcite.configuration.{Setting}
+import std.toml.{Toml, toml}
+
+@toml
+pub struct Kit {
+    pub cooldown: i64 = 300
+    pub items: List<String> = []
+}
+
+impl Setting for Kit {
+    const TYPE = "kits:kit"
+
+    fn to_setting(self) -> Toml ! String {
+        return self.to_toml()
+    }
+
+    fn from_setting(value: Toml, path: String) -> Kit ! String {
+        return match Kit.from_toml_at(value, path) {
+            ok(kit) => kit,
+            err(e) => fail e.message,
+        }
+    }
 }
 ```
 

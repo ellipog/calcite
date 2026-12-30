@@ -36,13 +36,15 @@ import world.digging.{can_destroy, correct_for_drops, damage_per_block, mining_s
 import world.states.{StateCodec}
 
 const SMITH: str = #"
-import calcite.{AbiError, DATA_OWNER_GLOBAL, EVENT_PLAYER_EQUIPMENT_CHANGED, LIFETIME_SESSION, GlobalCtx, LOG_LEVEL_INFO, Player, REGISTRY_BLOCK, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_WRONG_PHASE, Uuid}
+import calcite.{AbiError, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER, EVENT_PLAYER_EQUIPMENT_CHANGED, LIFETIME_SAVED, LIFETIME_SESSION, GlobalCtx, LOG_LEVEL_INFO, Player, REGISTRY_BLOCK, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_WRONG_PHASE, Uuid}
 import calcite.artwork.{
     ArmorTrim, BannerLayer, BannerPattern, BannerPatternRef, DecoratedPotPattern, PaintingVariant,
     TrimMaterial, TrimMaterialRef, TrimPattern, TrimPatternRef, banner_layers, painting_of, pottery_pattern_of,
     set_banner_layers, set_painting, set_pottery_pattern,
 }
 import calcite.combat_items.{AttackRange, BlockingWear, BlocksAttacks, DamageReduction}
+import calcite.configuration.{PlayerRef, SavedItem, Section, SectionSnapshot}
+import calcite.consumables.{Food, UseCooldown}
 import calcite.equipment.{Bonuses, EquipmentModifier, ItemEquipment, ModifierDisplay, ModifierEdits, Piece, Slot, equipped, set_count}
 import calcite.item_cooldowns.{Cooldown, Cooldowns}
 import calcite.item_stats.{Stat, StatOp}
@@ -57,12 +59,14 @@ import std.json.{Json, parse as parse_json}
 import calcite.attrs.{Owner, on, plugin, save}
 import calcite.item_types.{ItemType, register_private_component, retire_item}
 import calcite.item_nbt.{item_bytes, same_item_tag}
+import calcite.item_records.{load_items, save_items}
 import calcite.item_slots.{ItemSlots}
 import calcite.items.{Change, ItemEdit, ItemEffect, ModelData, ModelDataEdit, Modifier, Tool, ToolRule, TooltipDisplay, TooltipEdit, ViewerLore, edit_item, new_item}
 import calcite.potions.{PotionContents, potion_of}
 import calcite.kit.{Event, Part, Per, decode_record, encode_record, from_bytes, one_tag, to_bytes}
 import calcite.persistent_data.{DataKind, PersistentData}
 import std.nbt.{Tag, decode_any, encode_any, parse_snbt}
+import std.toml.{Moment, Toml}
 
 @plugin(id: "smith", api: "1.142")
 pub struct Smith {
@@ -967,6 +971,62 @@ fn exercise_limits(ctx: RegionCtx) ! AbiError {
     assert(right == flags)
 }
 
+// As in the guide on data and config.
+@save(per: Owner.Player)
+pub struct Preferences {
+    pub chosen: SectionSnapshot = SectionSnapshot {}
+}
+
+fn preferences(ctx: RegionCtx, player: Player) -> Section ! AbiError {
+    let saved = try Preferences.of(ctx, player)
+    var settings = saved.chosen.section()
+    settings.set_defaults(try Section.read(ctx))
+    return settings
+}
+
+fn choose(ctx: RegionCtx, player: Player, settings: Section) ! AbiError {
+    let ok(chosen) = settings.snapshot() else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    try Preferences { chosen: chosen }.put(ctx, player)
+}
+
+// A first visit makes a choice. After a restart it's still there, without the default beside it,
+// and the player it names is found again.
+fn exercise_preferences(ctx: RegionCtx, player: Player, first: bool) ! AbiError {
+    if first {
+        var draft = try preferences(ctx, player)
+        assert(draft.keys().is_empty())
+        draft.set("effects.'a.b'", Toml.Array([Toml.Int(4), Toml.Str(String("quiet"))]))!
+        draft.set_typed("owner", try PlayerRef.capture(ctx, player))!
+        var snack = try new_item("minecraft:bread")
+        try Food { nutrition: 7, saturation: 1.25f32, can_always_eat: true }.set(mut snack)
+        try UseCooldown { seconds: 2.5f32, group: some(String("smith:snacks")) }.set(mut snack)
+        draft.set_typed("effects.snack", SavedItem.capture(ctx, snack)!)!
+        let packed = try save_items(ctx, [none, some(snack.copy()), none])
+        try ctx.data_write(DATA_OWNER_PLAYER, player.raw, LIFETIME_SAVED, "pouch", packed)
+        draft.add_default("effects.radius", Toml.Int(8))!
+        try choose(ctx, player, draft)
+        draft.set("until", Toml.LocalDate(Moment { year: 2026, month: 2, day: 30 }))!
+        let err(refused) = choose(ctx, player, draft) else panic("kept an impossible date")
+        assert(refused.code == STATUS_BAD_ARGUMENT)
+    }
+    let settings = try preferences(ctx, player)
+    assert(settings.keys() == [String("effects"), String("owner")] and not settings.has("effects.radius")!)
+    assert(settings.array("effects.'a.b'")!!.strings() == [String("4"), String("quiet")])
+    let snack = settings.typed<SavedItem>("effects.snack")!!.resolve(ctx)!
+    assert(snack.item_id() == "minecraft:bread")
+    // The stored slot and the typed setting must agree, including after the player rejoins.
+    let pouch = try load_items(ctx, try ctx.data_read(DATA_OWNER_PLAYER, player.raw, LIFETIME_SAVED, "pouch"))
+    assert(pouch.len() == 3 and pouch[0] == none and pouch[2] == none)
+    let saved = pouch[1] else panic("lost the snack")
+    assert(same_item_tag(try one_tag(try saved.build(ctx)), try one_tag(try snack.build(ctx))))
+    assert((try Food.read(ctx, snack)) == some(Food { nutrition: 7, saturation: 1.25f32, can_always_eat: true }))
+    assert((try UseCooldown.read(ctx, snack)) == some(UseCooldown { seconds: 2.5f32, group: some(String("smith:snacks")) }))
+    let owner = settings.typed<PlayerRef>("owner")!!
+    assert(owner.id == (try ctx.player_uuid(player)) and (try owner.resolve(ctx)).raw == player.raw)
+    let err(stranger) = PlayerRef { id: Uuid { most: 71, least: 91 } }.resolve(ctx) else panic("found a player nobody has seen")
+    assert(stranger.code == STATUS_NOT_FOUND)
+}
+
 fn exercise_data(ctx: RegionCtx, stack: List<u8>) ! AbiError {
     let bad = AbiError { code: STATUS_BAD_ARGUMENT }
     var inherited = try new_item("smith:blade")
@@ -1676,6 +1736,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
         assert(saved.is_empty())
         try saved.set_string("station", who)
         try saved.save(ctx, Per.Player(player))
+        try exercise_preferences(ctx, player, true)
         assert(previous.next == some(5i64))
         let gained = try track.change(ctx, player, 0, 13)
         assert(gained.unlocked(1) and gained.unlocked(2) and not gained.unlocked(3))
@@ -1691,6 +1752,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
     } else {
         assert(previous.points == 30 and previous.revision == 3 and previous.highest == 3)
         assert((try saved.get_string("station")) == some(who.copy()))
+        try exercise_preferences(ctx, player, false)
         try ctx.log(LOG_LEVEL_INFO, "progress restored")
     }
     let invalid = Track { key: "bad", thresholds: [2, 2] }

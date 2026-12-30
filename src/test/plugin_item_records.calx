@@ -1,0 +1,286 @@
+/// A native and a Wasm plugin save stacks of vanilla items and of their own with
+/// `calcite.item_records` and read them back through the host's item codecs. The host then reads the
+/// same bytes with its own NBT parser and codecs. Broken, foreign and oversized records are refused
+/// whole.
+module test.plugin_item_records
+
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import plugin.abi_v1.{EVENT_TICK_START, SCOPE_GLOBAL}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
+import protocol.ids.{game_version}
+import registry.components.{ItemCodecs}
+import std.env.{variable}
+import std.fs.{exists, temp_dir, write_text}
+import std.path.{join}
+import test.support.hostile.{load_vanilla_data}
+import test.support.plugin_compiler.{has_wasm_ld}
+import test.support.plugin_fixture.{build_plugin, run_child}
+
+const VAULT: str = #"
+import calcite.{AbiError, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SESSION, LOG_LEVEL_INFO, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_NOT_FOUND, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE}
+import calcite.attrs.{on, plugin}
+import calcite.item_nbt.{same_item_tag}
+import calcite.item_records.{load_item, load_items, save_item, save_items}
+import calcite.item_slots.{ItemSlots, saved_item}
+import calcite.item_types.{ItemType, register_private_component}
+import calcite.items.{Change, ItemEdit, edit_item, new_item}
+import calcite.kit.{Event, Part, one_tag, to_bytes}
+import std.nbt.{Tag, parse_snbt}
+
+@plugin(id: "vault", api: "1.168")
+pub struct Vault {
+    content: Content
+    tick: Tick
+}
+
+pub struct Content {}
+
+impl Part for Content {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try register_private_component(ctx, "charges", Tag.String("int"))
+        var charm = ItemType { base: "minecraft:emerald", max_stack: 1 }
+        charm.components.insert("vault:charges", Tag.Int(7))
+        _ = try charm.register(ctx, "charm")
+        assert(saving_one(ctx, try new_item("stone")) == STATUS_WRONG_PHASE)
+        let record = to_bytes(parse_snbt("\{game_version:'{try ctx.server_game_version()}',size:1,items:[\{slot:0,item:\{id:'minecraft:stone',count:1\}\}]\}")!)
+        assert(loading(ctx, record) == STATUS_WRONG_PHASE)
+    }
+}
+
+fn tag(text: str) -> Tag { return parse_snbt(String(text))! }
+
+fn fields_of(record: List<u8>) -> LinkedMap<String, Tag> {
+    let Tag.Compound(fields) = one_tag(record)! else panic("a record isn't a compound")
+    return fields
+}
+
+// The record with one field replaced.
+fn changed(record: List<u8>, key: str, value: own Tag) -> List<u8> {
+    var fields = fields_of(record)
+    fields.insert(String(key), value)
+    return to_bytes(Tag.Compound(fields))
+}
+
+// A vanilla stack, a plugin's own with a changed private component, both inside a box, a count
+// above the item's limit and enchantments waiting for a plugin that's gone.
+fn stacks(ctx: GlobalCtx) -> List<ItemEdit?> ! AbiError {
+    var sword = try new_item("diamond_sword")
+    try sword.named("Night")
+    try sword.enchant(ctx, "sharpness", 3)
+    try sword.unset("lore")
+    var charm = try new_item("vault:charm")
+    try charm.set("vault:charges", Tag.Int(3))
+    var inside = try ItemSlots.empty(27)
+    try inside.set(ctx, 4, some(sword.copy()))
+    try inside.set(ctx, 26, some(charm.copy()))
+    var box = try new_item("shulker_box")
+    try box.set("container", try inside.container(ctx))
+    let above = try saved_item(ctx, tag("\{id:'minecraft:diamond_sword',count:5\}"))
+    let waiting = try edit_item(ctx, to_bytes(tag("\{id:'minecraft:book',count:1,'calcite:inactive_enchantments':\{'minecraft:enchantments':\{'away:ink':2\}\}\}")))
+    return [none, some(try new_item("stone", 64)), some(sword), none, some(charm), some(box), some(above), some(waiting), none, none]
+}
+
+// Whether two stacks have the same ID, count, components and inactive enchantments.
+fn same(ctx: GlobalCtx, a: ItemEdit, b: ItemEdit) -> bool ! AbiError {
+    if a.amount() != b.amount() { return false }
+    var (one, other) = (a.copy(), b.copy())
+    one.set_amount(1)
+    other.set_amount(1)
+    return same_item_tag(try one_tag(try one.build(ctx)), try one_tag(try other.build(ctx)))
+}
+
+fn same_list(ctx: GlobalCtx, a: List<ItemEdit?>, b: List<ItemEdit?>) ! AbiError {
+    assert(a.len() == b.len(), "{a.len()} slots became {b.len()}")
+    for (i, slot) in a.enumerate() {
+        if let item = slot {
+            let back = b[i].copy() else panic("slot {i} came back empty")
+            assert(try same(ctx, item, back), "slot {i} changed")
+        } else {
+            assert(b[i] == none, "slot {i} was empty")
+        }
+    }
+}
+
+fn round_trips(ctx: GlobalCtx) -> List<u8> ! AbiError {
+    let items = try stacks(ctx)
+    for slot in items {
+        let item = slot else continue
+        let back = try load_item(ctx, try save_item(ctx, item))
+        assert(try same(ctx, item, back))
+    }
+    let record = try save_items(ctx, items)
+    let back = try load_items(ctx, record)
+    try same_list(ctx, items, back)
+    // Saving what was read changes nothing, so it can go on forever.
+    assert(same_item_tag(try one_tag(try save_items(ctx, back)), try one_tag(record)))
+    // The count above the limit is still there, and still not one the host makes.
+    let above = back[6].copy()!
+    assert(above.amount() == 5)
+    let err(refused) = above.build(ctx) else panic("made five swords in one slot")
+    assert(refused.code == STATUS_BAD_ARGUMENT)
+    let Change.Removed = try back[2]!.change("lore") else panic("a removed component came back")
+    assert((try back[4]!.component(ctx, "vault:charges")) == some(Tag.Int(3)))
+    let contents = try back[5]!.component(ctx, "container") else panic("the box is empty")
+    let inside = try ItemSlots.read_container(ctx, 27, contents)
+    assert((try (try inside.get(26))!.component(ctx, "vault:charges")) == some(Tag.Int(3)))
+
+    try same_list(ctx, [], try load_items(ctx, try save_items(ctx, [])))
+    var wide = List<ItemEdit?>()
+    for i in 0..256 { wide.push(if i == 255 { some(try new_item("vault:charm")) } else { none }) }
+    try same_list(ctx, wide, try load_items(ctx, try save_items(ctx, wide)))
+
+    // The host stores a record as it is.
+    try ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "kit", record)
+    try same_list(ctx, items, try load_items(ctx, try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "kit")))
+    return record
+}
+
+// What saving or loading gives, 0 where it works.
+fn saving(ctx: GlobalCtx, items: List<ItemEdit?>) -> i32 {
+    return match save_items(ctx, items) { ok(_) => 0, err(e) => e.code }
+}
+
+fn loading(ctx: GlobalCtx, record: List<u8>) -> i32 {
+    return match load_items(ctx, record) { ok(_) => 0, err(e) => e.code }
+}
+
+fn saving_one(ctx: GlobalCtx, item: ItemEdit) -> i32 {
+    return match save_item(ctx, item) { ok(_) => 0, err(e) => e.code }
+}
+
+fn refusals(ctx: GlobalCtx, record: List<u8>) ! AbiError {
+    let stone = try new_item("stone")
+    for count in [i32.MIN, -1, 0, 65, 100, i32.MAX] {
+        var bad = stone.copy()
+        bad.set_amount(count)
+        // Up to 99 a count is kept, whatever the item allows.
+        let want = if count == 65 { 0 } else { STATUS_BAD_ARGUMENT }
+        assert(saving_one(ctx, bad) == want and saving(ctx, [some(stone.copy()), some(bad)]) == want, "a count of {count}")
+    }
+    let gone = try new_item("away:gone")
+    assert(saving_one(ctx, gone) == STATUS_NOT_FOUND and saving(ctx, [some(stone.copy()), some(gone)]) == STATUS_NOT_FOUND)
+    var many = List<ItemEdit?>()
+    for _ in 0..257 { many.push(none) }
+    assert(saving(ctx, many) == STATUS_BAD_ARGUMENT)
+
+    // One of these fits a record. Two don't.
+    var data = LinkedMap<String, Tag>()
+    for i in 0..12 { data.insert("part{i}", Tag.String("x".repeat(60000))) }
+    var heavy = stone.copy()
+    try heavy.set("custom_data", Tag.Compound(data))
+    assert((try load_item(ctx, try save_item(ctx, heavy))).amount() == 1)
+    assert(saving(ctx, [some(heavy.copy()), some(heavy)]) == STATUS_BAD_ARGUMENT)
+    // A list nests its stacks two levels deeper than a record of one.
+    var deep = Tag.Int(1)
+    for _ in 0..59 { deep = Tag.List([deep]) }
+    var nested = LinkedMap<String, Tag>()
+    nested.insert("deep", deep)
+    var well = stone.copy()
+    try well.set("custom_data", Tag.Compound(nested))
+    assert((try load_item(ctx, try save_item(ctx, well))).amount() == 1 and saving(ctx, [some(well)]) == STATUS_BAD_ARGUMENT)
+
+    let Tag.List(rows) = fields_of(record)["items"].copy() else panic("no rows")
+    // One bad row, whichever it is, refuses the rest too.
+    for (row, want) in [
+        ("\{slot:9,item:\{id:'away:gone',count:1\}\}", STATUS_NOT_FOUND),
+        ("\{slot:9,item:\{id:'stone',count:1,components:\{'away:gone':1\}\}\}", STATUS_BAD_ARGUMENT),
+        ("\{slot:9,item:\{id:'stone',count:1,components:\{damage:'x'\}\}\}", STATUS_BAD_ARGUMENT),
+        ("\{slot:9,item:\{id:'stone',count:0\}\}", STATUS_BAD_ARGUMENT), ("\{slot:9,item:\{id:'stone',count:100\}\}", STATUS_BAD_ARGUMENT),
+        ("\{slot:9,item:\{count:1\}\}", STATUS_BAD_ARGUMENT), ("\{slot:9\}", STATUS_BAD_ARGUMENT),
+        ("\{slot:10,item:\{id:'stone',count:1\}\}", STATUS_BAD_ARGUMENT), ("\{slot:-1,item:\{id:'stone',count:1\}\}", STATUS_BAD_ARGUMENT),
+        ("\{slot:1,item:\{id:'stone',count:1\}\}", STATUS_BAD_ARGUMENT), ("7", STATUS_BAD_ARGUMENT),
+    ] {
+        for first in [false, true] {
+            var list = rows.copy()
+            if first { list.insert(0, tag(row)) } else { list.push(tag(row)) }
+            assert(loading(ctx, changed(record, "items", Tag.List(list))) == want, row)
+        }
+    }
+    // A size that doesn't reach the last stack would lose it.
+    assert(loading(ctx, changed(record, "size", Tag.Int(7))) == STATUS_BAD_ARGUMENT)
+    assert((try load_items(ctx, changed(record, "size", Tag.Int(8)))).len() == 8)
+    assert(loading(ctx, record[..record.len() / 2].copy()) == STATUS_BAD_LAYOUT)
+
+    let single = try save_item(ctx, stone)
+    if let ok(_) = load_item(ctx, record) { panic("read a list as one stack") }
+    assert(loading(ctx, single) == STATUS_BAD_ARGUMENT)
+    let older = changed(record, "game_version", Tag.String("1.21.4"))
+    assert(loading(ctx, older) == STATUS_UNSUPPORTED)
+    try same_list(ctx, try load_items(ctx, record), try load_items(ctx, older, any_version: true))
+}
+
+@on("tick_start")
+pub fn tick(ctx: GlobalCtx, _e: Event) ! AbiError {
+    let record = try round_trips(ctx)
+    try refusals(ctx, record)
+    try ctx.log(LOG_LEVEL_INFO, (try one_tag(record)).to_snbt())
+}
+"#
+
+// The record as the host's own parser and codecs have it.
+fn check_record(record: Tag, codecs: ItemCodecs) {
+    let Tag.Compound(fields) = record.copy() else panic("not a compound")
+    assert(fields.len() == 3 and fields["game_version"] == Tag.Str(game_version()) and fields["size"] == Tag.Int(10), record.to_snbt())
+    let Tag.List(rows) = fields["items"] else panic("no rows")
+    let wanted = [(1, "minecraft:stone", 64), (2, "minecraft:diamond_sword", 1), (4, "vault:charm", 1), (5, "minecraft:shulker_box", 1), (6, "minecraft:diamond_sword", 5), (7, "minecraft:book", 1)]
+    assert(rows.len() == wanted.len(), record.to_snbt())
+    for (i, row) in rows.enumerate() {
+        let (slot, id, count) = wanted[i]
+        let Tag.Compound(pair) = row else panic("row {i} isn't a compound")
+        let Tag.Compound(stack) = pair["item"] else panic("row {i} has no stack")
+        assert(pair.len() == 2 and pair["slot"] == Tag.Int(slot) and stack["id"] == Tag.Str(String(id)) and stack["count"] == Tag.Int(count), row.to_snbt())
+        let read = codecs.copied_stack(pair["item"].copy()) else panic("the host can't read {row.to_snbt()}")
+        assert(read.java_equals(pair["item"]), "{read.to_snbt()} was saved as {row.to_snbt()}")
+    }
+}
+
+fn exercise(dir: String) {
+    let wasm = exists("{dir}/plugins/vault.wasm")
+    let runtime = if wasm { String("wasm") } else { String("native") }
+    var settings = Settings { dir: join(dir.copy(), "plugins"), universe: dir.copy(), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["vault"] }
+    settings.budgets.tick_ms = 5000
+    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.vault]\ngrant = [\"registries\"]\n")!
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    let vanilla = load_vanilla_data().registries.copy()
+    var host = PluginHost.boot(settings, [], some(vanilla.copy()))
+    let startup = host.take_notices()
+    assert(host.load_order == [String("vault")] and host.plugins[0].runtime == runtime, "{runtime}: {startup}")
+    var codecs = ItemCodecs.new(host.bindings.custom.value.with_items(vanilla)!)
+    codecs.bind_defaults()
+    let items = Shared(codecs)
+    host.bindings.items = some(items.copy())
+    host.new_tick()
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("tick"), Tag.Long(1))
+    var input = List<u8>()
+    Tag.Compound(fields).write_any(mut input)!
+    _ = host.dispatch_event(EVENT_TICK_START, SCOPE_GLOBAL, input)
+    var output = List<String>()
+    for notice in host.take_notices() {
+        match notice {
+            Notice.Log(_, _, text) => output.push(text.copy()),
+            Notice.Faulted(f) => panic("{runtime}: {f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    assert(output.len() == 1, "{runtime}: {output}")
+    check_record(parse(output[0].copy())!, items.value)
+    host.shutdown()
+    println("{runtime} ok")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_ITEM_RECORDS_DIR") {
+        exercise(dir)
+        return
+    }
+    for wasm in [false, true] {
+        if wasm and not has_wasm_ld() { continue }
+        let dir = temp_dir()!
+        assert(build_plugin(dir.copy(), "vault", String(VAULT), "\"events\", \"persistence\", \"registries\"", wasm, "1.168"), "building vault needs calx")
+        run_child("plugin_item_records", "CALCITE_ITEM_RECORDS_DIR", dir)
+    }
+    println("ok")
+}
