@@ -4,6 +4,7 @@ import std.env.{args, variable}
 import std.fs.{read_text, write}
 import std.path
 import std.process.{Command, exit}
+import tools.jar2calcite.as_written.{is_of_changed_kind}
 import tools.jar2calcite.classfile.{signature}
 import tools.jar2calcite.jar.{PluginInfo}
 import tools.jar2calcite.library.{Lib, LibFn, VmUse, read_library, word_parts}
@@ -13,7 +14,7 @@ import tools.repo.{root}
 // Holds what a converted plugin gets for the names older versions of the API had against what Paper gave when it was asked.
 
 const HELP: str = #"
-usage: calx tools/jar2calcite/check_old_names.calx OLD-NAMES.tsv LOOKUPS.tsv RUNTIME OUT [MISSING.tsv]
+usage: calx tools/jar2calcite/check_old_names.calx [--paper-plugin] OLD-NAMES.tsv LOOKUPS.tsv RUNTIME OUT [MISSING.tsv]
 
 The two tables are what a running Paper answered, a name a line for each range of `api-version` that answers alike. They
 aren't in the repository. RUNTIME is a folder that `jar2calcite.calx --runtime` has put the library in.
@@ -25,6 +26,8 @@ materials of then. And writes OUT.jar, a plugin that uses each class, method, co
   calx tools/jar2calcite.calx --no-downloads --inspect OUT.jar --table MISSING.tsv
 
 With what that wrote the tool says in a second run which of those are there on one of the two only.
+
+`--paper-plugin` is for the tables of a plugin with a `paper-plugin.yml`, whose code Paper loads as it is written.
 "#
 
 /// What a plugin's use of a name is written as in the table for the program, besides the library's function.
@@ -55,6 +58,8 @@ struct Use { code: String, id: String, classes: List<String>, throws: bool, row:
 
 struct Work {
     lib: Lib
+    /// Whether the plugin has a `paper-plugin.yml`.
+    is_paper: bool
     makers: List<Maker> = []
     found: Map<String, usize> = Map()
     asked: List<Asked> = []
@@ -64,12 +69,16 @@ struct Work {
 }
 
 fn main() {
-    let given = args()
+    var given = args()
+    let is_paper = not given.is_empty() and given[0] == "--paper-plugin"
+    if is_paper {
+        _ = given.remove(0)
+    }
     if given.len() != 4 and given.len() != 5 {
         eprintln(HELP.trim())
         exit(2)
     }
-    if let err(e) = run(given) {
+    if let err(e) = run(given, is_paper) {
         eprintln("check_old_names: {e}")
         exit(1)
     }
@@ -80,9 +89,9 @@ fn text_of(file: String) -> String ! Error {
     return text
 }
 
-fn run(given: List<String>) ! Error {
+fn run(given: List<String>, is_paper: bool) ! Error {
     let library = path.join(root(), "tools/jar2calcite/runtime")
-    var w = Work { lib: try read_library(library.copy()) }
+    var w = Work { lib: try read_library(library.copy()), is_paper: is_paper }
     let table = try text_of(path.join(library, "jrt/old_names.calx"))
     try constants(mut w, try text_of(given[0].copy()), table)
     lookups(mut w, try text_of(given[1].copy()), table)
@@ -100,9 +109,14 @@ fn run(given: List<String>) ! Error {
     println("{w.asked.len()} to look up by {w.makers.len()} functions")
 }
 
-fn info_for(version: String) -> PluginInfo {
+fn info_for(w: Work, version: String) -> PluginInfo {
     let api = if version == "none" { String() } else { version.copy() }
-    return PluginInfo { file: "plugin.yml", name: "Old", version: "1", main: "old.Main", api_version: api, description: "", commands: [], needs: [], likes: [], before: [], provides: [], joins: [], is_early: false, libraries: [], extends_outside: "", differences: [], refused: "" }
+    return PluginInfo { file: if w.is_paper { "paper-plugin.yml" } else { "plugin.yml" }, name: "Old", version: "1", main: "old.Main", api_version: api, description: "", commands: [], needs: [], likes: [], before: [], provides: [], joins: [], is_early: false, libraries: [], extends_outside: "", differences: [], refused: "" }
+}
+
+// What a class is called now for the plugin.
+fn today(w: Work, name: String, version: String) -> String {
+    return if w.is_paper { name.copy() } else { class_now(name, version) }
 }
 
 // The constants and fields a plugin's code names, by what the converter has it name instead, and the methods.
@@ -118,15 +132,23 @@ fn constants(w: mut Work, text: String, table: String) ! Error {
         let row = "{what} {c[1]}.{c[2]} {c[4]} to {c[5]}"
         if what == "constant" or what == "field" {
             if not names.contains(c[4]) {
-                names.insert(c[4].copy(), names_for(table, info_for(c[4])))
+                names.insert(c[4].copy(), names_for(table, info_for(w, c[4])))
             }
             let now = if let newer = names[c[4]].find("{owner}.{c[2]}") { newer.copy() } else { c[2].copy() }
-            let whose = class_now(owner, c[4])
+            let whose = today(w, owner, c[4])
             let kind = if whose == owner { c[3].copy() } else { c[3].replace("L{owner};", "L{whose};") }
             ask_field(mut w, whose, now, kind, c, row)
             continue
         }
-        use_once(mut w, what, class_now(owner, c[4]), c, row)
+        // A call of what was a class then, which the converter settles.
+        if c[11] == "java.lang.IncompatibleClassChangeError" {
+            if not w.is_paper or not is_of_changed_kind(names_for(table, info_for(w, c[4])), owner, false) {
+                w.told.push("ONLY HERE\t{row}\t{c[7]}")
+            }
+            continue
+        }
+        let whose = today(w, owner, c[4])
+        use_once(mut w, what, whose, c, row)
     }
 }
 
@@ -158,7 +180,7 @@ fn popped(kind: String) -> str {
 // those that gave something.
 fn use_once(w: mut Work, what: String, owner: String, c: List<String>, row: String) {
     let throws = c[6] == "throws"
-    let desc = type_now(c[3], c[4])
+    let desc = if w.is_paper { c[3].copy() } else { type_now(c[3], c[4]) }
     var (code, id) = (String(), String())
     if what == "class" {
         code = "ldc class {owner}\npop\n"
@@ -219,7 +241,7 @@ fn plugin(w: mut Work, given: List<String>) ! Error {
         }
         return
     }
-    var out = String("file plugin.yml\nname: OldNames\nversion: 1\nmain: use.Main\napi-version: '26.4'\nendfile\nclass use/Uses extends java/lang/Object\n")
+    var out = "file {if w.is_paper { "paper-plugin.yml" } else { "plugin.yml" }}\nname: OldNames\nversion: 1\nmain: use.Main\napi-version: '26.4'\nendfile\nclass use/Uses extends java/lang/Object\n"
     var calls = String()
     var at: usize = 0
     var n = 0
@@ -319,10 +341,16 @@ fn lookups(w: mut Work, text: String, table: String) {
         let desc = "({takes.replace("*", "L{owner};")}"
         // A plugin's own call of `valueOf` has the name in capitals first where Paper does that, and one from before 1.20.5 has
         // some names mean others.
-        let names = names_for(table, info_for(c[3]))
+        let names = names_for(table, info_for(w, c[3]))
+        if how != "enum" and is_of_changed_kind(names, owner, false) {
+            if c[8] != "java.lang.IncompatibleClassChangeError" {
+                w.told.push("GONE HERE\t{c[0]}.{c[2]} {c[1]}\t{c[6]}")
+            }
+            continue
+        }
         let then = ["DIAGONAL_RIGHT", "RED_MARKER"].any(|old| names.contains("{owner}.{old}"))
         let called = if then { "${method}Then" } else { "${method}" }
-        let first = if how.is_empty() and w.lib.find(owner, called.copy(), desc.copy()) != none { called.copy() } else { String(method) }
+        let first = if not w.is_paper and how != "enum" and w.lib.find(owner, called.copy(), desc.copy()) != none { called.copy() } else { String(method) }
         let row = "{c[0]}.{c[2].replace("(name", "({c[1]}")} {c[3]} to {c[4]}"
         let call = w.lib.find(owner, first, desc) else {
             if how == "enum" {
@@ -508,9 +536,9 @@ fn main() {
                 if c[7] == f.shown { String() } else { "gives {f.called} {f.key}, and Paper {c[4]} {c[3]}" }
             } else if c[3] != "-" and not c[3].starts_with("getKey() threw") and f.key != c[3] {
                 "has the key {f.key}, and on Paper {c[3]}"
-            } else if c[4] != "-" and f.called != c[4] and not c[4].starts_with("§") {
+            } else if c[4] != "-" and f.called != c[4] and not c[4].starts_with("§") and not c[4].starts_with("Found interface ") {
                 "is called {f.called}, and on Paper {c[4]}"
-            } else if c[5] != "-" and f.place != c[5] {
+            } else if c[5] != "-" and f.place != c[5] and not c[5].starts_with("Found interface ") {
                 "has the place {f.place}, and on Paper {c[5]}"
             } else if c[3] == "-" and c[4] == "-" and f.shown != c[7] and not (c[7] == "§" and f.shown == "167") and f.called != c[7] and not c[7].starts_with("CraftRegistry") {
                 "is {f.shown}, and on Paper {c[7]}"
