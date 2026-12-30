@@ -175,3 +175,21 @@ int32_t calcite_v1_potion_effects(uint64_t ctx, uint64_t potion, float scale, ui
 | `scale` | `f32` | Multiplicador de duración. Usa 1 para mantener la duración original. Un valor negativo, NaN o infinito devuelve `bad_argument`. Con 0, cada duración positiva se reduce a un tick. |
 
 Resultado: `bytes`. Un compuesto NBT con la lista `effects`, vacía para el agua. Cada efecto tiene un `id`. Si falta `duration`, en ticks y con -1 para que no termine, o `amplifier`, vale 0. Si falta `ambient`, es false, `show_particles` es true y `show_icon` es igual que `show_particles`. `amplifier` es un byte que se lee sin signo, de 0 a 255. Las versiones posteriores pueden añadir claves.
+
+## id_translation_key
+
+La clave de traducción del nombre de un bloque, un objeto o un tipo de entidad, como `block.minecraft.stone`. Una antorcha, un cartel, una cabeza o un estandarte en una pared tiene la clave del que está de pie. La de un objeto sale del valor predeterminado de `item_name`. La entrada de un plugin tiene una en el espacio de nombres del plugin, que un paquete de recursos puede traducir. Devuelve `not_found` para un objeto cuyo nombre es texto escrito, `unsupported` para otro registro, `bad_handle` para un handle que no nombra nada y `wrong_phase` durante la carga.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 610 | 1.176 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_id_translation_key(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entry` | [`handle:registry_entry`](README.md#handles) | El bloque, el objeto o el tipo de entidad. |
+
+Resultado: `str`. La clave.

@@ -514,3 +514,22 @@ int32_t calcite_v1_player_drop_stack(uint64_t ctx, uint64_t player, int64_t requ
 | `scatter` | `bool` | Med true kastas föremålet i en slumpmässig riktning. Med false kastas det åt det håll spelaren tittar. |
 
 Returnerar 0 vid framgång.
+
+## item_compost_chance
+
+Chansen, från 0 till 1, att ett föremål ur en stack lägger till ett lager i en kompost. Följer stackens komponent `compostable` och de inlästa datapaketen. En kompost med 7 lager eller fler tar inte emot något, så där är chansen 0. Returnerar `not_found` för en tom stack eller ett föremål som komposter inte tar emot, `unsupported` om ett datapaket låter chansen bero på mer än kompostens blocktillstånd, `bad_argument` för en ogiltig stack eller ett ogiltigt tillstånd och `wrong_phase` under inläsningen. Felaktigt formaterad NBT eller extra byte efter NBT-data ger `bad_layout`. Bara tillstånd för komposter är giltiga. Räkneoperationer och regler som kräver fler än 256 leverantörssteg ger också `unsupported`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 609 | 1.176 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_item_compost_chance(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t state, double* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `stack` | `bytes` | Föremålsstacken som NBT. |
+| `state` | `u32` | Kompostens blocktillstånd. I vanilla får en tom alltid det första lagret. |
+
+Resultat: `f64`. Chansen. 0 betyder också ett föremål som komposter tar emot utan att någonsin få ett lager till.

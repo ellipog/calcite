@@ -1301,6 +1301,15 @@ Vad `live_raid_set` ändrar hos en räd.
 | `omen` | 0 | Dess omennivå, 0 till 5. Över 1 har den en bonusvåg, och när den har kommit förblir nivån över 1. |
 | `waves` | 1 | Hur många vågor den har före bonusvågen, 1 till 32767, och inte färre än som har kommit. En våg efter den sjunde har få angripare eller inga, och det gäller även bonusvågen efter den. |
 
+### BlockCheck
+
+Hur ett blocktillstånd skulle klara sig på en position, som bitarna från `block_check`. Testa de bitar du behöver, för senare versioner kan sätta fler. En bitmängd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `survives` | 1 | Det kan stå kvar där, som en fackla ovanpå sten. Att något annat är i vägen räknas inte. |
+| `suffocates` | 2 | Den som har huvudet i det kvävs. En shulkerlåda måste vara stängd. |
+
 ## Layouter {#layouts}
 
 Layouter är fasta little-endian-poster, likadana i C, Calx och WASM. Förskjutningar och storlekar anges i byte.
@@ -2304,3 +2313,14 @@ En räd i en värld. 64 byte, justerat till 8.
 | `started` | `u32` | 52 | 1 när den har börjat skicka vågor. |
 | `active` | `u32` | 56 | 1 så länge dess mitt är inläst. |
 | `bonus` | `u32` | 60 | 1 om den har en bonusvåg. |
+
+### BlockSignals
+
+Redstonesignalerna vid ett block. Varje fält har 4 bitar per sida, 0 till 15: ner i de 4 lägsta, sedan upp, norr, söder, väster och öster. 16 byte, justerat till 4.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `received` | `u32` | 0 | Vad blocket på varje sida ger det här. |
+| `direct` | `u32` | 4 | Vad blocket på varje sida driver det här direkt med, som en repeterare gör med blocket framför sig. |
+| `given` | `u32` | 8 | Vad det här blocket ger blocket på varje sida. |
+| `dust` | `u32` | 12 | Styrkan hos redstonedammet på varje sida, 0 för alla andra block. |

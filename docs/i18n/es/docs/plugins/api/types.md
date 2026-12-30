@@ -1301,6 +1301,15 @@ Qué cambia `live_raid_set` de una incursión.
 | `omen` | 0 | Su nivel de presagio, de 0 a 5. Por encima de 1 tiene una oleada extra y, cuando esta ya ha llegado, el nivel sigue por encima de 1. |
 | `waves` | 1 | Cuántas oleadas tiene antes de la extra, de 1 a 32767 y no menos de las que ya han llegado. Una oleada posterior a la séptima tiene pocos asaltantes o ninguno, igual que la extra que venga después. |
 
+### BlockCheck
+
+Cómo quedaría un estado de bloque en una posición, como los bits de `block_check`. Comprueba solo los bits que necesites, ya que otras versiones pueden añadir más. Un conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `survives` | 1 | Puede quedarse ahí, como una antorcha sobre piedra. No cuenta que haya otra cosa en ese lugar. |
+| `suffocates` | 2 | Quien tenga la cabeza dentro se asfixia. Una caja de shulker tiene que estar cerrada. |
+
 ## Disposiciones {#layouts}
 
 Las disposiciones son registros fijos little-endian, iguales en C, Calx y WASM. Los desplazamientos y tamaños se expresan en bytes.
@@ -2304,3 +2313,14 @@ Una incursión de un mundo. 64 bytes, con alineación de 8.
 | `started` | `u32` | 52 | 1 cuando ya ha empezado a generar oleadas. |
 | `active` | `u32` | 56 | 1 mientras su centro está cargado. |
 | `bonus` | `u32` | 60 | 1 si tiene una oleada extra. |
+
+### BlockSignals
+
+Las señales de redstone en un bloque. Cada campo tiene 4 bits por lado, de 0 a 15: abajo en los 4 más bajos, y luego arriba, norte, sur, oeste y este. 16 bytes, con alineación de 4.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `received` | `u32` | 0 | Lo que el bloque de cada lado le da a este. |
+| `direct` | `u32` | 4 | La energía directa que este recibe del bloque de cada lado, como la que un repetidor da al bloque que tiene delante. |
+| `given` | `u32` | 8 | Lo que este bloque le da al de cada lado. |
+| `dust` | `u32` | 12 | La energía del polvo de redstone de cada lado, 0 para cualquier otro bloque. |

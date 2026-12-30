@@ -407,8 +407,11 @@ Poniższe funkcje opisują stan bloku niezależnie od miejsca, w którym się zn
 | --- | --- | --- |
 | `block_info(state)` | Struktura [`BlockInfo`](api/types.md#blockinfo) opisująca blok, jego twardość i odporność na wybuchy, światło emitowane i pochłaniane, płyn i byt blokowy, palność, ściany dające oparcie, reakcję na tłok, przedmiot, którym stawia się blok, śliskość, kolor na mapie i bity `BLOCK_FLAG_`, które wskazują m.in., czy blok jest stały, można go zastąpić, spada lub wymaga narzędzia. | `bad_argument` dla liczby, która nie jest stanem. `wrong_phase` podczas ładowania. |
 | `block_shape(state, kind)` | Prostopadłościany tworzące kształt kolizji dla `BLOCK_SHAPE_KIND_COLLISION` lub obrys, na który wskazuje gracz, dla `BLOCK_SHAPE_KIND_OUTLINE`. Każdy zajmuje 48 bajtów. Dla pustego kształtu wynik jest pusty. | Jak wyżej, a także `bad_argument` dla innego rodzaju kształtu. |
+| `block_traits(state)` | Od API 1.176: czego blok oczekuje od tłoka, jakie ma dźwięki i które ściany utrzymają latarnię lub tory. | Jak `block_info`, a także `wrong_phase`, dopóki nie zostaną wczytane paczki danych. |
 
 Moduł `calcite.blocks` ułatwia odczytywanie wyników. Funkcje `breakable`, `burns`, `waterlogged`, `pushable`, `has(info, flags)` i `sturdy(info, face)` przyjmują `BlockInfo`. Funkcje `collision(ctx, state)` i `outline(ctx, state)` zwracają listę struktur `ShapeBox`, a `top(boxes)` podaje, jak wysoko sięgają.
+
+Ogień i lawa to osobne pytania. `catches_fire(info)` mówi, czy ogień może przenieść się na blok, a `burns_away(info)`, czy może go zniszczyć. Zalanemu blokowi nie grozi ani jedno, ani drugie. `lit_by_lava(info)` mówi, czy pobliska lawa może go podpalić. Lawa podpala skrzynię, na którą ogień się nie przenosi, ale nie snop siana, choć ten się pali.
 
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx, World}
@@ -427,9 +430,29 @@ fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError 
 }
 ```
 
-Funkcja zwraca kształt samego bloku, bez uwzględniania otoczenia. W świecie kwiaty, bambus, spiczasty naciek i kilka innych bloków stoją nieco poza środkiem, a kształt shulkerowych skrzyń, bloków przesuwanych przez tłok, rusztowania i sypkiego śniegu zależy od ich zawartości lub od tego, kto o niego pyta.
+`BlockTraits.read(ctx, state)` odczytuje razem `block_info` i `block_traits`. `reaction` to reakcja, jakiej blok oczekuje od tłoka, a `info.push` to, co tłok z nim robi. Skrzynia nie oczekuje niczego szczególnego, a mimo to zostaje na miejscu ze względu na swój byt blokowy. `supports(face, support)` mówi, czy ściana utrzyma dźwignię, latarnię lub tory. `sounds` zawiera dźwięki bloku zgodne z wczytanymi paczkami danych.
+
+Funkcja zwraca kształt samego bloku, bez uwzględniania otoczenia. W świecie kwiaty, bambus, spiczasty naciek i kilka innych bloków stoją nieco poza środkiem, a kształt shulkerowych skrzyń, bloków przesuwanych przez tłok, rusztowania i sypkiego śniegu zależy od ich zawartości lub od tego, kto o niego pyta. Kształt w konkretnym miejscu opisuje sekcja [Blok na swoim miejscu](#a-block-where-it-stands).
 
 Przy pierwszym z tych wywołań serwer jednorazowo oblicza dane wszystkich stanów. Ten czas nie obciąża budżetu wtyczki na tick.
+
+### Nazwy bloków {#block-names}
+
+`block_name(ctx, state)` z `calcite.item_names` zwraca nazwę, pod którą gracze znają blok, jako tekst wyświetlany przez każdego klienta w jego języku. Wymaga API 1.176.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_names.{block_name}
+import calcite.kit.{to_bytes}
+
+pub fn show_block(ctx: RegionCtx, player: Player, state: u32) ! AbiError {
+    try ctx.player_send(player, to_bytes(try block_name(ctx, state)), true)
+}
+```
+
+Nie twórz klucza tłumaczenia z ID bloku. Pochodnia, tabliczka, głowa lub sztandar na ścianie ma nazwę stojącego odpowiednika, a dla sztandaru na ścianie klienci nie mają żadnego tekstu. [`id_translation_key`](api/id.md#id_translation_key) zwraca właściwy klucz bloku, przedmiotu lub typu bytu.
+
+Blok wtyczki dostaje klucz w przestrzeni nazw wtyczki, `block.smith.deco.lamp` dla `smith:deco/lamp`, który może przetłumaczyć twoja paczka zasobów. Bez tłumaczenia gracze widzą ścieżkę, w której każde słowo zaczyna się wielką literą, `Deco Lamp`.
 
 ### Punkty zainteresowania {#points-of-interest}
 
@@ -463,6 +486,43 @@ Od API 1.119 `block_fluid_current(world, pos, state)` podaje kierunek, w którym
 Liczą się tylko zastosowane zmiany u sąsiadów. W zakresie serwera `block_get` pokazuje blok, który wywołanie właśnie ustawiło, ale prąd jest jeszcze taki jak wcześniej.
 
 Funkcja zwraca `bad_argument` dla błędnego stanu lub wysokości, `out_of_region` po przekroczeniu granicy regionu, `not_found`, gdy sąsiedni chunk nie jest wczytany lub jest właśnie wyładowywany, oraz `wrong_phase` w wywołaniu dostawcy lub podczas sprawdzania uprawnień.
+
+### Blok na swoim miejscu {#a-block-where-it-stands}
+
+Od API 1.176 te wywołania odczytują blok na jego pozycji, w regionie lub w zakresie serwera. Nigdy nie wczytują chunka ani nie traktują brakującego jak powietrza. Podczas sprawdzania uprawnień i w wywołaniu `mob_ai` zwracają `wrong_phase`.
+
+| Wywołanie | Wynik | Błędy |
+| --- | --- | --- |
+| `block_shape_at(world, pos, state, kind)` | Prostopadłościany, które `state` miałby w tym miejscu, w formacie `block_shape`. Kwiaty stoją poza środkiem, a shulkerowa skrzynia jest otwarta tak jak ta, która tam stoi. | `bad_argument` dla stanu, rodzaju lub wysokości, które nie istnieją. `not_found`, gdy chunk nie jest w pełni wczytany. `out_of_region` poza regionem wywołania. |
+| `block_ray(world, pos, from, to, blocks, fluids)` | Gdzie i z której strony linia trafia w ten jeden blok i jego płyn, od najbliższego trafienia. Bloki po drodze jej nie zatrzymują. | Jak wyżej, a także `conflict` dla bloku, który to wywołanie serwerowe właśnie ustawiło. |
+| `block_signals(world, pos)` | Sygnały redstone po jego sześciu stronach jako [`BlockSignals`](api/types.md#blocksignals). | `not_found` lub `out_of_region` dla dowolnego chunka w odległości do 3 bloków. `conflict`, gdy `block_rules` wtyczki decyduje o mocy w pobliżu. |
+| `block_check(world, pos, state)` | Bity [`BlockCheck`](api/types.md#blockcheck): czy `state` mógłby tam pozostać i czy kogoś by dusił. | `not_found` lub `out_of_region` dla dowolnego chunka w odległości do 1 bloku. |
+
+```calx
+import calcite.{AbiError, BlockPos, LIVE_CLIP_OUTLINE, LiveRayHit, RegionCtx, Vec3, World}
+import calcite.placed_blocks.{Signals, fit, passable}
+import calcite.rays.{Ray}
+
+pub fn has_room(ctx: RegionCtx, world: World, pos: BlockPos, state: u32) -> bool ! AbiError {
+    return (try passable(ctx, world, pos)) and (try fit(ctx, world, pos, state)).survives
+}
+
+pub fn looked_at(ctx: RegionCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 5.0)
+    ray.blocks = LIVE_CLIP_OUTLINE
+    return try ray.first_loaded(ctx, world, |_hit| true)
+}
+
+pub fn would_light(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    return (try Signals.read(ctx, world, pos)).powered()
+}
+```
+
+`passable` kieruje się kolizją, a `bounding_box` obrysem. Otwarta furtka ma prostopadłościan, ale nikogo nie zatrzymuje. `collision_at` i `outline_at` zwracają wszystkie prostopadłościany we współrzędnych świata.
+
+`Signals` podaje dla każdej strony sygnał, który tamtejszy blok daje temu (`received`), moc, którą bezpośrednio go zasila (`direct`), sygnał, który ten blok daje w tę stronę (`given`), oraz moc przewodu redstone po tej stronie (`dust`). `power()` to moc najsilniejszego przewodu, który daje mu sygnał, albo 15, jeśli daje go tylko coś innego. Bloki ustawione wcześniej w tym samym wywołaniu jeszcze się nie liczą, także dla `block_check`.
+
+`Ray.on_block` sprawdza jeden blok. `Ray.first_loaded` przechodzi przez najwyżej `limit` bloków, domyślnie 256, i kończy się błędem na pierwszym, którego nie może odczytać, więc trafienie nigdy nie leży za luką. Instancje live używają zamiast tego `Ray.first_block` i `Signals.live`. W kontekście serwera promień przechodzi przez bloki usunięte w tym wywołaniu. Przy bloku ustawionym na stan inny niż powietrze wyszukiwanie kończy się błędem `conflict`, dopóki zmiana nie zostanie zastosowana.
 
 ## Odczytywanie tabliczek {#reading-signs}
 

@@ -175,3 +175,21 @@ int32_t calcite_v1_potion_effects(uint64_t ctx, uint64_t potion, float scale, ui
 | `scale` | `f32` | Faktor för varaktigheten. Använd 1 för att behålla den ursprungliga varaktigheten. Ett negativt värde, NaN eller oändlighet ger `bad_argument`. Med 0 blir varje positiv varaktighet en tick. |
 
 Resultat: `bytes`. En sammansatt NBT-tagg med listan `effects`, som är tom för vatten. Varje effekt har ett `id`. Saknas `duration`, i tickar och med -1 för utan slut, eller `amplifier` är värdet 0. Saknas `ambient` är den false, `show_particles` är true och `show_icon` är samma som `show_particles`. `amplifier` är en byte som läses utan tecken, från 0 till 255. Senare versioner kan lägga till nycklar.
+
+## id_translation_key
+
+Översättningsnyckeln för namnet på ett block, ett föremål eller en entitetstyp, till exempel `block.minecraft.stone`. En fackla, en skylt, ett huvud eller en fana på en vägg har den ståendes nyckel. Ett föremåls nyckel kommer från standardvärdet för `item_name`. En plugins post har en i pluginens namnrymd, som ett resurspaket kan översätta. Returnerar `not_found` för ett föremål vars namn är utskrivet, `unsupported` för ett annat register, `bad_handle` för ett handtag som inte pekar på något och `wrong_phase` under inläsningen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 610 | 1.176 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_id_translation_key(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entry` | [`handle:registry_entry`](README.md#handles) | Blocket, föremålet eller entitetstypen. |
+
+Resultat: `str`. Nyckeln.

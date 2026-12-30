@@ -180,6 +180,29 @@ Jeder Client zeigt übersetzte Namen in seiner eigenen Sprache an. `translation_
 
 Benutzerdefinierte Namen und Beschreibungen sind kursiv, sofern ihr Text nichts anderes festlegt. `upright(ctx, text)` macht aus einem `Text` ein Tag ohne Kursivschrift, für `item.set("custom_name", tag)` oder `item.lore_line`. `shown_lore(ctx, item)` liefert die Beschreibung so gefärbt und kursiv, wie der Tooltip sie zeigt.
 
+### Kompostieren, Spawn-Eier und Leder {#composting-spawn-eggs-and-leather}
+
+`calcite.item_info` sagt dir, was das Spiel über einen Gegenstand weiß. Dieses Beispiel zeigt, wie gut sich ein Stapel kompostieren lässt.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_info.{compost_chance}
+import calcite.items.{edit_item}
+
+pub fn compost_note(ctx: RegionCtx, stack: List<u8>) -> String ! AbiError {
+    let chance = try compost_chance(ctx, try edit_item(ctx, stack)) else return String("Doesn't compost")
+    return "Adds a layer {i32.saturate(chance * 100.0 + 0.5)}% of the time"
+}
+```
+
+`compost_chance(ctx, item, level)` ist die Wahrscheinlichkeit von 0 bis 1, dass ein einzelner Gegenstand einem Komposter mit `level` Schichten eine Schicht hinzufügt. `none` bedeutet, dass Komposter den Gegenstand nicht annehmen, und 0, dass sie ihn annehmen, ohne je eine Schicht zu gewinnen. Lass `level` weg, um nach einem Komposter mit einer Schicht zu fragen: In Vanilla gewinnt ein leerer immer die erste. Ab 7 Schichten ist die Wahrscheinlichkeit 0.
+
+Die Wahrscheinlichkeit richtet sich nach der Komponente `compostable` des Stapels und den geladenen Datenpaketen, auch nach `/reload`. Der Aufruf schlägt mit `unsupported` fehl, wenn ein Datenpaket sie von mehr als dem Komposter abhängig macht, etwa von einem Punktestand. Er braucht API 1.176. Um einen eigenen Blockzustand zu übergeben, rufst du [`item_compost_chance`](api/inventory.md#item_compost_chance) auf.
+
+`spawn_egg(ctx, "minecraft:pig")` liefert die ID des Spawn-Eis eines Mobs oder `none`, wenn er keines hat. Das Ei eines Plugins wird über seine ID gefunden, `brutes:brute_spawn_egg` für `brutes:brute`, und muss standardmäßig diesen Mob erscheinen lassen. `spawned_type(ctx, item)` liest, was ein Stapel erscheinen lässt.
+
+`shown_color(ctx, item)` liefert die Farbe eines gefärbten Gegenstands als RGB. Für Lederrüstung aus Vanilla ohne Färbung ist das `LEATHER_COLOR`, für jeden anderen ungefärbten Gegenstand `none`.
+
 ### Individuelle Gegenstandsbeschreibungen {#lore-per-viewer}
 
 Mit `player_item_lore(player, rows)` zeigst du einem Spieler andere Beschreibungen an, ohne die Gegenstände selbst zu ändern. Fülle im SDK ein `ViewerLore` mit `put(ctx, key, lines)` und sende es mit `send` aus der Region des Spielers. Jede Übertragung ersetzt alle Beschreibungen, die dein Plugin diesem Spieler bisher angezeigt hat. Eine leere Übertragung entfernt sie alle. Die Anzeige gilt, bis der Spieler die Verbindung trennt oder das Plugin neu geladen wird.

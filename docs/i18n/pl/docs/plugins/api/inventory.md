@@ -514,3 +514,22 @@ int32_t calcite_v1_player_drop_stack(uint64_t ctx, uint64_t player, int64_t requ
 | `scatter` | `bool` | Wartość true oznacza wyrzut w losowym kierunku, a false w kierunku, w którym patrzy gracz. |
 
 W razie powodzenia zwraca 0.
+
+## item_compost_chance
+
+Szansa od 0 do 1, że jedna sztuka przedmiotu ze stosu doda warstwę do kompostownika. Zależy od komponentu `compostable` stosu i wczytanych paczek danych. Kompostownik z 7 lub więcej warstwami niczego nie przyjmuje, więc szansa wynosi 0. Zwraca `not_found` dla pustego stosu lub przedmiotu, którego kompostowniki nie przyjmują, `unsupported`, jeśli paczka danych uzależnia szansę od czegoś więcej niż stan bloku kompostownika, `bad_argument` dla nieprawidłowego stosu lub stanu i `wrong_phase` podczas wczytywania. Błędny format NBT lub dodatkowe bajty po danych NBT powodują błąd `bad_layout`. Prawidłowe są tylko stany kompostownika. Działania arytmetyczne i reguły wymagające ponad 256 kroków dostawców też zwracają `unsupported`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 609 | 1.176 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_item_compost_chance(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t state, double* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `stack` | `bytes` | Stos przedmiotów w formacie NBT. |
+| `state` | `u32` | Stan bloku kompostownika. W vanilli pusty zawsze zyskuje pierwszą warstwę. |
+
+Wynik: `f64`. Szansa. 0 oznacza też przedmiot, który kompostowniki przyjmują, nigdy nie zyskując warstwy.
