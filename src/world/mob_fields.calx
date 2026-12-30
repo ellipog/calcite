@@ -1,0 +1,429 @@
+/// What a mob is doing, as a plugin's live instance reads and changes it (D3030): a fox's and a
+/// panda's flags and counts, how a cat lies, what an allay dances to, who follows whom, a guardian's
+/// laser, an illager's spell and whom a mob is after. A change
+/// goes through what the mob's own AI makes it with, so its counts, speed, size, sounds and synced
+/// values follow. The mob's next tick can change it again.
+module world.mob_fields
+
+import plugin.abi_v1.{LIVE_FIELD_ACTIVE, LIVE_FIELD_AGGRESSIVE, LIVE_FIELD_CAN_EXPLODE, LIVE_FIELD_CELEBRATING, LIVE_FIELD_CHARGING, LIVE_FIELD_CROUCHING, LIVE_FIELD_DANCE_TICKS, LIVE_FIELD_DANCING, LIVE_FIELD_DASHING, LIVE_FIELD_DEFENDING, LIVE_FIELD_DRINKING, LIVE_FIELD_DRINKING_TICKS, LIVE_FIELD_EATING_TICKS, LIVE_FIELD_FACEPLANTED, LIVE_FIELD_GOING_HOME, LIVE_FIELD_GOLEM_STATE, LIVE_FIELD_GONE_IN_PEACEFUL, LIVE_FIELD_HEAD_UP, LIVE_FIELD_INTERESTED, LIVE_FIELD_LASER, LIVE_FIELD_LASER_TICKS, LIVE_FIELD_LAYING_EGG, LIVE_FIELD_LYING, LIVE_FIELD_MAX_SCHOOL_SIZE, LIVE_FIELD_MAX_TEMPER, LIVE_FIELD_MOVING, LIVE_FIELD_ON_BACK, LIVE_FIELD_PLAYING_DEAD, LIVE_FIELD_PORTALS, LIVE_FIELD_POUNCING, LIVE_FIELD_REARING, LIVE_FIELD_RESTING, LIVE_FIELD_ROLLING, LIVE_FIELD_SCHOOL_SIZE, LIVE_FIELD_SCREAMING, LIVE_FIELD_SHEARABLE, LIVE_FIELD_SHIVERING, LIVE_FIELD_SITTING, LIVE_FIELD_SLEEPING, LIVE_FIELD_SNEEZE_TICKS, LIVE_FIELD_SNEEZING, LIVE_FIELD_SNIFFER_STATE, LIVE_FIELD_SPELL, LIVE_FIELD_STARED_AT, LIVE_FIELD_TICKS_OUTSIDE_RAID, LIVE_FIELD_UNHAPPY_TICKS, LIVE_FIELD_WET}
+import plugin.abi_v1.{LIVE_MOB_LINK_CARAVAN_HEAD, LIVE_MOB_LINK_CARAVAN_TAIL, LIVE_MOB_LINK_HEAD_TARGET, LIVE_MOB_LINK_LEFT_HEAD_TARGET, LIVE_MOB_LINK_RIGHT_HEAD_TARGET, LIVE_MOB_LINK_SCHOOL_LEADER, LIVE_MOB_LINK_TARGET, LIVE_MOB_LINK_TONGUE_TARGET, LIVE_MOB_LINK_WOLOLO_TARGET, LIVE_MOB_SPOT_FLIGHT, LIVE_MOB_SPOT_JUKEBOX, LIVE_MOB_SPOT_TREASURE}
+import world.body.{EntitySound}
+import world.entity_data.{Value}
+import world.living.{LivingFacts}
+import world.mob.{ALLAY, AXOLOTL, BAT, BOGGED, CAMEL_DASH, CAT, COPPER_GOLEM, CREAKING, DOLPHIN, ELDER_GUARDIAN, ENDERMAN, EVOKER, FOX, FOX_CROUCHING, FOX_DEFENDING, FOX_FACEPLANTED, FOX_INTERESTED, FOX_POUNCING, FOX_SITTING, FOX_SLEEPING, FROG, GHAST, GUARDIAN, ILLUSIONER, MANNEQUIN, Mob, MONSTER_OWN, MOOSHROOM, OWN, PANDA, PANDA_ON_BACK, PANDA_ROLLING, PANDA_SITTING, PANDA_SNEEZING, PIGLIN, PILLAGER, POLAR_BEAR, SHEEP, SNIFF_RISING, SNIFFER, SNOW_GOLEM, STRIDER, SULFUR_CUBE, TURTLE, VEX, WITCH, WITHER_BOSS, WOLF, camel_kind, llama_kind, nautilus_kind, raider_kind, schooling_kind}
+
+/// The most a count of ticks takes. A panda adds to its own each tick, so it needs room to.
+const MOST_TICKS: i32 = 32767
+
+/// A panda past this many ticks of a sneeze sneezes.
+const SNEEZE_TICKS: i32 = 20
+
+/// The last of a copper golem's states at a chest, `DROPPING_NO_ITEM`.
+const LAST_GOLEM_STATE: i32 = 4
+
+/// The entity event of a sniffer that starts to dig, `onDiggingStart`.
+const DIGGING_EVENT: u32 = 63
+
+/// The last of the spells an illager casts, `BLINDNESS`.
+const LAST_SPELL: i32 = 5
+
+/// The count a guardian's attack starts at, and the one at which it hits, 20 less for an elder's.
+const LASER_START: i32 = -10
+const LASER_HITS: i32 = 80
+
+/// The entity event of a guardian's laser as it comes on, which clients hear it by.
+const LASER_EVENT: u32 = 21
+
+/// One change of what a mob is doing.
+pub enum MobStateEdit {
+    /// A field, and what it's to be.
+    Field((u32, f64))
+    /// A link, and the network ID of the entity it's to, or none.
+    Link((u32, i32?))
+    /// A spot, and its block, or none.
+    Spot((u32, (i32, i32, i32)?))
+}
+
+/// What a change leaves its level to do there and then.
+pub struct StateEffects {
+    pub sounds: List<EntitySound> = []
+    /// An entity event for those who see the mob.
+    pub event: u32? = none
+    /// Whether it refused only for now: a witch that isn't drinking has no ticks to change.
+    pub waiting: bool = false
+}
+
+impl MobStateEdit {
+    /// Whether `m` took it: its kind has that and the value is one it can have. It's unchanged where not.
+    pub fn apply(self, m: mut Mob, lf: LivingFacts, effects: mut StateEffects) -> bool {
+        return match self {
+            MobStateEdit.Field((what, value)) => set_field(mut m, lf, what, value, mut effects),
+            MobStateEdit.Link((link, other)) => set_link(mut m, link, other),
+            MobStateEdit.Spot((spot, at)) => set_spot(mut m, spot, at),
+        }
+    }
+}
+
+/// Whether `what` is a field this module reads and, but for `reads_only`, sets.
+pub fn is_state(what: u32) -> bool {
+    return what >= LIVE_FIELD_INTERESTED and what <= LIVE_FIELD_DRINKING
+}
+
+/// Whether a plugin can only read the field `what`.
+pub fn reads_only(what: u32) -> bool {
+    return (what >= LIVE_FIELD_WET and what <= LIVE_FIELD_CAN_EXPLODE) or (what >= LIVE_FIELD_GONE_IN_PEACEFUL and what <= LIVE_FIELD_DRINKING)
+}
+
+fn fox_bit(what: u32) -> i32? {
+    return match what {
+        LIVE_FIELD_SITTING => some(FOX_SITTING),
+        LIVE_FIELD_CROUCHING => some(FOX_CROUCHING),
+        LIVE_FIELD_INTERESTED => some(FOX_INTERESTED),
+        LIVE_FIELD_POUNCING => some(FOX_POUNCING),
+        LIVE_FIELD_SLEEPING => some(FOX_SLEEPING),
+        LIVE_FIELD_FACEPLANTED => some(FOX_FACEPLANTED),
+        LIVE_FIELD_DEFENDING => some(FOX_DEFENDING),
+        _ => none,
+    }
+}
+
+fn panda_bit(what: u32) -> i32? {
+    return match what {
+        LIVE_FIELD_SITTING => some(PANDA_SITTING),
+        LIVE_FIELD_ROLLING => some(PANDA_ROLLING),
+        LIVE_FIELD_ON_BACK => some(PANDA_ON_BACK),
+        LIVE_FIELD_SNEEZING => some(PANDA_SNEEZING),
+        _ => none,
+    }
+}
+
+// Which synced value a panda's count `what` is.
+fn panda_count(what: u32) -> usize? {
+    return match what {
+        LIVE_FIELD_UNHAPPY_TICKS => some(OWN),
+        LIVE_FIELD_SNEEZE_TICKS => some(OWN + 1),
+        LIVE_FIELD_EATING_TICKS => some(OWN + 2),
+        _ => none,
+    }
+}
+
+// Which synced value the flag `what` is of a kind that sets it with nothing more to do.
+fn plain_flag(species: i32, what: u32) -> usize? {
+    if species == WOLF and what == LIVE_FIELD_INTERESTED { return some(OWN + 2) }
+    if species == CAT and what == LIVE_FIELD_LYING { return some(OWN + 3) }
+    if species == CAT and what == LIVE_FIELD_HEAD_UP { return some(OWN + 4) }
+    if species == POLAR_BEAR and what == LIVE_FIELD_REARING { return some(OWN) }
+    if camel_kind(species) and what == LIVE_FIELD_DASHING { return some(CAMEL_DASH) }
+    if nautilus_kind(species) and what == LIVE_FIELD_DASHING { return some(OWN + 2) }
+    if species == ENDERMAN and what == LIVE_FIELD_SCREAMING { return some(MONSTER_OWN + 1) }
+    if species == ENDERMAN and what == LIVE_FIELD_STARED_AT { return some(MONSTER_OWN + 2) }
+    if species == GHAST and what == LIVE_FIELD_CHARGING { return some(MONSTER_OWN) }
+    if species == PIGLIN and what == LIVE_FIELD_CHARGING { return some(MONSTER_OWN + 2) }
+    if species == PILLAGER and what == LIVE_FIELD_CHARGING { return some(MONSTER_OWN + 1) }
+    if raider_kind(species) and what == LIVE_FIELD_CELEBRATING { return some(MONSTER_OWN) }
+    if (species == GUARDIAN or species == ELDER_GUARDIAN) and what == LIVE_FIELD_MOVING { return some(MONSTER_OWN) }
+    if species == WITCH and what == LIVE_FIELD_DRINKING { return some(MONSTER_OWN + 1) }
+    if species == CREAKING and what == LIVE_FIELD_ACTIVE { return some(MONSTER_OWN + 1) }
+    return none
+}
+
+fn flag(on: bool) -> f64? {
+    return some(if on { 1.0 } else { 0.0 })
+}
+
+/// The field `what` of `m`, or none where its kind hasn't it. A copper golem's `shearable` goes by an
+/// item tag, so its level reads that.
+pub fn mob_field(m: Mob, what: u32) -> f64? {
+    let s = m.species
+    // A mannequin is no mob to the game.
+    if what == LIVE_FIELD_AGGRESSIVE { return if s == MANNEQUIN { none } else { flag(m.aggressive()) } }
+    if what == LIVE_FIELD_GONE_IN_PEACEFUL { return if s == MANNEQUIN { none } else { flag(m.gone_in_peaceful()) } }
+    if let at = plain_flag(s, what) { return flag(m.living.data.flag(at)) }
+    if s == FOX {
+        let bit = fox_bit(what) else return none
+        return flag(m.fox_flag(bit))
+    }
+    if s == PANDA {
+        if let at = panda_count(what) { return some(f64(m.living.data.number(at))) }
+        let bit = panda_bit(what) else return none
+        return flag(m.panda_flag(bit))
+    }
+    return match what {
+        LIVE_FIELD_SITTING => if m.tamable() { flag(m.in_sitting_pose()) } else { none },
+        LIVE_FIELD_REARING => if m.rears() { flag(m.horse_flag(32)) } else { none },
+        LIVE_FIELD_DANCING => if s == ALLAY { flag(m.dancing()) } else if s == PIGLIN { flag(m.living.data.flag(MONSTER_OWN + 3)) } else { none },
+        LIVE_FIELD_DANCE_TICKS => if s == PIGLIN { some(f64(i32.wrap(m.piglin_dance_left().min(i64(i32.MAX))))) } else { none },
+        LIVE_FIELD_CHARGING => if s == VEX { flag(m.vex_charging()) } else { none },
+        LIVE_FIELD_SPELL => if s == EVOKER or s == ILLUSIONER { some(f64(i32(m.living.data.byte(MONSTER_OWN + 1)))) } else { none },
+        LIVE_FIELD_DRINKING_TICKS => if s == WITCH { some(if m.living.data.flag(MONSTER_OWN + 1) { f64(m.using_time.max(0)) } else { 0.0 }) } else { none },
+        LIVE_FIELD_LASER => if m.guardian_kind() { flag(m.living.data.number(MONSTER_OWN + 1) != 0) } else { none },
+        LIVE_FIELD_LASER_TICKS => if m.guardian_kind() { some(f64(m.laser_ticks() ?? LASER_START)) } else { none },
+        LIVE_FIELD_TICKS_OUTSIDE_RAID => if raider_kind(s) { some(f64(m.ticks_outside_raid)) } else { none },
+        LIVE_FIELD_PORTALS => if s == WITHER_BOSS { flag(m.wither.portals) } else { none },
+        LIVE_FIELD_PLAYING_DEAD => if s == AXOLOTL { flag(m.playing_dead()) } else { none },
+        LIVE_FIELD_SHIVERING => if s == STRIDER { flag(m.suffocating()) } else { none },
+        LIVE_FIELD_RESTING => if s == BAT { flag(m.bat_resting()) } else { none },
+        LIVE_FIELD_SNIFFER_STATE => if s == SNIFFER { some(f64(m.sniffer_state())) } else { none },
+        LIVE_FIELD_GOLEM_STATE => if s == COPPER_GOLEM { some(f64(m.living.data.number(MONSTER_OWN + 1))) } else { none },
+        LIVE_FIELD_WET => if s == WOLF { flag(m.wolf.wet) } else { none },
+        LIVE_FIELD_MAX_TEMPER => if m.equine() { some(f64(m.max_temper())) } else { none },
+        LIVE_FIELD_GOING_HOME => if s == TURTLE { flag(m.turtle.going_home) } else { none },
+        LIVE_FIELD_LAYING_EGG => if s == TURTLE { flag(m.turtle_laying()) } else { none },
+        LIVE_FIELD_SCHOOL_SIZE => if schooling_kind(s) { some(f64(m.school_size)) } else { none },
+        LIVE_FIELD_MAX_SCHOOL_SIZE => if schooling_kind(s) { some(f64(m.max_cluster)) } else { none },
+        LIVE_FIELD_SHEARABLE => if s == SHEEP or s == MOOSHROOM or s == BOGGED or s == SNOW_GOLEM or s == SULFUR_CUBE { flag(m.ready_for_shearing()) } else { none },
+        LIVE_FIELD_CAN_EXPLODE => if s == SULFUR_CUBE { flag(m.sulfur_can_explode()) } else { none },
+        _ => none,
+    }
+}
+
+// `value` as a whole number from 0 to `most`.
+fn whole(value: f64, most: i32) -> i32? {
+    if not (value >= 0.0 and value <= f64(most)) or value.floor() != value { return none }
+    return some(i32.saturate(value))
+}
+
+fn set_field(m: mut Mob, lf: LivingFacts, what: u32, value: f64, effects: mut StateEffects) -> bool {
+    let s = m.species
+    if s == PANDA {
+        if let at = panda_count(what) {
+            let ticks = whole(value, if what == LIVE_FIELD_SNEEZE_TICKS { SNEEZE_TICKS } else { MOST_TICKS }) else return false
+            m.living.data.set(at, Value.Number(ticks))
+            return true
+        }
+    }
+    if what == LIVE_FIELD_SNIFFER_STATE {
+        if s != SNIFFER { return false }
+        let state = whole(value, SNIFF_RISING) else return false
+        if state == m.sniffer_state() { return true }
+        let shown = m.living.shown.len()
+        m.sniff_to(state, mut effects.sounds)
+        // Its digging's event goes out with the change, not with its next tick.
+        if m.living.shown.len() > shown {
+            _ = m.living.shown.pop()
+            _ = m.living.shown_after.pop()
+            effects.event = some(DIGGING_EVENT)
+        }
+        return true
+    }
+    if what == LIVE_FIELD_SPELL {
+        if s != EVOKER and s != ILLUSIONER { return false }
+        let spell = whole(value, LAST_SPELL) else return false
+        m.set_spell(spell)
+        return true
+    }
+    if what == LIVE_FIELD_TICKS_OUTSIDE_RAID {
+        if not raider_kind(s) { return false }
+        let ticks = whole(value, MOST_TICKS) else return false
+        m.ticks_outside_raid = ticks
+        return true
+    }
+    if what == LIVE_FIELD_DRINKING_TICKS {
+        if s != WITCH { return false }
+        let ticks = whole(value, MOST_TICKS) else return false
+        effects.waiting = not m.living.data.flag(MONSTER_OWN + 1)
+        if effects.waiting { return false }
+        m.using_time = ticks
+        return true
+    }
+    if what == LIVE_FIELD_DANCE_TICKS {
+        if s != PIGLIN { return false }
+        let ticks = whole(value, i32.MAX) else return false
+        m.piglin_dance(ticks > 0, if ticks == i32.MAX { i64.MAX } else { i64(ticks) })
+        return true
+    }
+    if what == LIVE_FIELD_LASER_TICKS { return m.guardian_kind() and set_laser_ticks(mut m, value, mut effects) }
+    if what == LIVE_FIELD_GOLEM_STATE {
+        if s != COPPER_GOLEM { return false }
+        let state = whole(value, LAST_GOLEM_STATE) else return false
+        m.living.data.set(MONSTER_OWN + 1, Value.Number(state))
+        return true
+    }
+    let on = whole(value, 1) else return false
+    return set_flag(mut m, lf, what, on == 1, mut effects)
+}
+
+// A guardian's count, while it attacks. Its laser is on from 0 on, as its attack has it, so a count
+// that goes past that turns it on here, and one below it off.
+fn set_laser_ticks(m: mut Mob, value: f64, effects: mut StateEffects) -> bool {
+    let most = if m.species == ELDER_GUARDIAN { LASER_HITS - 20 } else { LASER_HITS }
+    let up = whole(value - f64(LASER_START), most - LASER_START) else return false
+    let ticks = up + LASER_START
+    effects.waiting = not m.set_laser_ticks(ticks)
+    if effects.waiting { return false }
+    if ticks < 0 {
+        m.living.data.set(MONSTER_OWN + 1, Value.Number(0))
+    } else if m.living.data.number(MONSTER_OWN + 1) == 0 {
+        if let target = m.target {
+            m.living.data.set(MONSTER_OWN + 1, Value.Number(target))
+            if not m.living.silent() { effects.event = some(LASER_EVENT) }
+        }
+    }
+    return true
+}
+
+fn set_flag(m: mut Mob, lf: LivingFacts, what: u32, on: bool, effects: mut StateEffects) -> bool {
+    let s = m.species
+    if what == LIVE_FIELD_AGGRESSIVE {
+        if s == MANNEQUIN { return false }
+        m.set_aggressive(on)
+        return true
+    }
+    if s == FOX {
+        let bit = fox_bit(what) else return false
+        // As a plugin does it, none is asked about it (CAL-2835).
+        m.put_fox_flag(bit, on)
+        return true
+    }
+    if s == PANDA {
+        let bit = panda_bit(what) else return false
+        // A sneeze that's called off starts over the next time.
+        if bit == PANDA_SNEEZING { m.panda_sneeze(on) } else { m.set_panda_flag(bit, on) }
+        return true
+    }
+    if what == LIVE_FIELD_DASHING {
+        // Either starts its cooldown, by which its dash ends.
+        if camel_kind(s) { m.set_camel_dashing(on) } else if nautilus_kind(s) { m.set_dashing(on) } else { return false }
+        return true
+    }
+    if let at = plain_flag(s, what) {
+        m.living.data.set(at, Value.Bool(on))
+        return true
+    }
+    match what {
+        LIVE_FIELD_REARING => {
+            if not m.rears() { return false }
+            m.rear(on)
+        },
+        LIVE_FIELD_DANCING => {
+            if s == PIGLIN {
+                m.piglin_dance(on, i64.MAX)
+                return true
+            }
+            // It has to be told what to dance to, so only its jukebox starts it.
+            if s != ALLAY or (on and not m.dancing()) { return false }
+            if not on { _ = m.dance_to(none) }
+        },
+        LIVE_FIELD_CHARGING => {
+            if s != VEX { return false }
+            m.set_vex_charging(on)
+        },
+        LIVE_FIELD_LASER => {
+            if not m.guardian_kind() { return false }
+            // It's on whom the guardian's after, so it needs someone.
+            effects.waiting = on and m.target == none
+            if effects.waiting { return false }
+            m.living.data.set(MONSTER_OWN + 1, Value.Number(if on { m.target ?? 0 } else { 0 }))
+        },
+        LIVE_FIELD_PORTALS => {
+            if s != WITHER_BOSS { return false }
+            m.wither.portals = on
+        },
+        LIVE_FIELD_PLAYING_DEAD => {
+            if s != AXOLOTL { return false }
+            m.play_dead(on)
+        },
+        LIVE_FIELD_SHIVERING => {
+            if s != STRIDER { return false }
+            m.set_suffocating(lf, on)
+        },
+        LIVE_FIELD_RESTING => {
+            if s != BAT { return false }
+            m.set_bat_resting(on)
+        },
+        _ => return false,
+    }
+    return true
+}
+
+/// Whether the kind `species` has the link `link`.
+pub fn has_link(species: i32, link: u32) -> bool {
+    return match link {
+        LIVE_MOB_LINK_TONGUE_TARGET => species == FROG,
+        LIVE_MOB_LINK_CARAVAN_HEAD => llama_kind(species),
+        LIVE_MOB_LINK_CARAVAN_TAIL => llama_kind(species),
+        LIVE_MOB_LINK_SCHOOL_LEADER => schooling_kind(species),
+        LIVE_MOB_LINK_TARGET => species != MANNEQUIN,
+        LIVE_MOB_LINK_WOLOLO_TARGET => species == EVOKER,
+        _ => species == WITHER_BOSS and head_of(link) != none,
+    }
+}
+
+/// Whether a plugin can only read the link `link`.
+pub fn link_reads_only(link: u32) -> bool {
+    return link == LIVE_MOB_LINK_CARAVAN_TAIL or link == LIVE_MOB_LINK_SCHOOL_LEADER or link == LIVE_MOB_LINK_TARGET
+}
+
+// Which synced value a wither's head `link` keeps whom it's after in, its middle one first.
+fn head_of(link: u32) -> usize? {
+    return match link {
+        LIVE_MOB_LINK_HEAD_TARGET => some(MONSTER_OWN),
+        LIVE_MOB_LINK_LEFT_HEAD_TARGET => some(MONSTER_OWN + 1),
+        LIVE_MOB_LINK_RIGHT_HEAD_TARGET => some(MONSTER_OWN + 2),
+        _ => none,
+    }
+}
+
+/// The network ID of whom the link `link` of `m` is to.
+pub fn mob_link(m: Mob, link: u32) -> i32? {
+    return match link {
+        LIVE_MOB_LINK_TONGUE_TARGET => m.tongue_target,
+        LIVE_MOB_LINK_CARAVAN_HEAD => m.caravan_head,
+        LIVE_MOB_LINK_CARAVAN_TAIL => m.caravan_tail,
+        LIVE_MOB_LINK_SCHOOL_LEADER => m.leader,
+        LIVE_MOB_LINK_TARGET => m.target_unchecked(),
+        LIVE_MOB_LINK_WOLOLO_TARGET => m.wololo,
+        _ => {
+            let head = head_of(link) else return none
+            let id = m.living.data.number(head)
+            if id > 0 { some(id) } else { none }
+        },
+    }
+}
+
+// One side of a link. Whoever changes a caravan changes both of its llamas.
+fn set_link(m: mut Mob, link: u32, other: i32?) -> bool {
+    if not has_link(m.species, link) { return false }
+    match link {
+        LIVE_MOB_LINK_TONGUE_TARGET => m.set_tongue_target(other),
+        LIVE_MOB_LINK_CARAVAN_HEAD => m.caravan_head = other,
+        LIVE_MOB_LINK_CARAVAN_TAIL => m.caravan_tail = other,
+        LIVE_MOB_LINK_WOLOLO_TARGET => m.wololo = other,
+        _ => {
+            let head = head_of(link) else return false
+            m.living.data.set(head, Value.Number(other ?? 0))
+        },
+    }
+    return true
+}
+
+/// Whether the kind `species` has the spot `spot`.
+pub fn has_spot(species: i32, spot: u32) -> bool {
+    return match spot {
+        LIVE_MOB_SPOT_JUKEBOX => species == ALLAY,
+        LIVE_MOB_SPOT_FLIGHT => species == BAT,
+        LIVE_MOB_SPOT_TREASURE => species == DOLPHIN,
+        _ => false,
+    }
+}
+
+/// The block the spot `spot` of `m` is at.
+pub fn mob_spot(m: Mob, spot: u32) -> (i32, i32, i32)? {
+    return match spot {
+        LIVE_MOB_SPOT_JUKEBOX => m.jukebox(),
+        LIVE_MOB_SPOT_FLIGHT => m.bat_target,
+        LIVE_MOB_SPOT_TREASURE => m.dolphin.treasure,
+        _ => none,
+    }
+}
+
+fn set_spot(m: mut Mob, spot: u32, at: (i32, i32, i32)?) -> bool {
+    if not has_spot(m.species, spot) { return false }
+    match spot {
+        LIVE_MOB_SPOT_JUKEBOX => return m.dance_to(at),
+        LIVE_MOB_SPOT_FLIGHT => m.bat_target = at,
+        LIVE_MOB_SPOT_TREASURE => m.dolphin.treasure = at,
+        _ => return false,
+    }
+    return true
+}

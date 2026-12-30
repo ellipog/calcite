@@ -87,12 +87,13 @@ fn env_file(branch: str) -> String {
     return "STORE_MODE=shared\nSTORE_SITE_HOST=calcite.example.invalid\nSTORE_DOWNLOAD_HOST=plugins.example.invalid\nSTORE_MEDIA_HOST=media.example.net\nSTORE_TLS=public\nSTORE_BUILD=public\nSTORE_PRIVATE=0\nSTORE_BACKUP_RECIPIENT=age1test\nSTORE_BACKUP_TARGET=backup:calcite-store/test\nSTORE_MIN_DISK_MIB=1\nSTORE_DEPLOY_BRANCH={branch}\n"
 }
 
-fn op(l: Lab, name: str, status: str, tags: String, docker_root: String, gate: str = "200", journal: str = "") -> Run {
+fn op(l: Lab, name: str, status: str, tags: String, docker_root: String, gate: str = "200", journal: str = "", open_path: str = "") -> Run {
     let log = "{l.root}/calls.log"
     put(log.copy(), String())
     var c = Command.new(String("unshare")).args([String("-r"), "{l.root}/calcite-store", "{l.root}/src", state(l.copy()), String(name)])
     c = c.env(String("PATH"), "{l.root}/fakebin:/usr/bin:/bin").env(String("FAKE_LOG"), log.copy()).env(String("FAKE_STATUS"), String(status))
     c = c.env(String("FAKE_TAGS"), tags).env(String("FAKE_DOCKER_ROOT"), docker_root).env(String("FAKE_GATE"), String(gate))
+    c = c.env(String("FAKE_OPEN_PATH"), String(open_path))
     // What systemd gives a unit it starts because another failed.
     c = c.env(String("MONITOR_INVOCATION_ID"), String("a1b2")).env(String("MONITOR_SERVICE_RESULT"), String("exit-code")).env(String("FAKE_JOURNAL"), String(journal))
     let out = match c.output() { ok(o) => o, err(e) => panic("run {name}: {e}") }
@@ -202,6 +203,10 @@ pub fn main() {
     var r = op(l.copy(), "deploy", "200", String(), String("/"))
     let recorded = r.code == 0 and is_file("{s}/deployed-env") and r.log.contains("age -r age1test") and (i64.parse(text_of(checked.copy())) ?? 0) >= start
     check(mut t, recorded, "a deploy by hand backs up first and records .env and update-checked", r)
+    let config = "{s}/directory/config/directory.toml"
+    let default_config = text_of(config.copy())
+    let compatible = default_config.contains("[media]") and not default_config.contains("[forum]") and not default_config.contains("@FORUM")
+    check(mut t, r.code == 0 and compatible, "without STORE_FORUM_MODE the settings omit the table unknown to older directories", r)
     let caddy = "{s}/caddy/calcite-store.caddy"
     check(mut t, r.code == 0 and r.log.contains("build STORE_INDEXABLE=0") and not text_of(caddy.copy()).contains("basic_auth"), "a public deploy defaults to no gate and no indexing", r)
     check(mut t, r.code == 0 and not text_of(caddy.copy()).contains("heartbeat"), "without STORE_HEARTBEAT_UPSTREAM there's no heartbeat route", r)
@@ -334,6 +339,21 @@ pub fn main() {
 
     r = op(l.copy(), "health", "200", String(), String("/"))
     check(mut t, r.code == 0 and r.text.split("TLS: ").len() == 4 and not r.text.contains("www."), "health checks three certificates without STORE_WWW_HOST", r)
+    let private = "{env_file("main").replace("STORE_PRIVATE=0", "STORE_PRIVATE=1")}STORE_LEGACY_SITE_HOST=old.example.invalid\n"
+    put("{s}/directory/config/secrets/staging-auth", String("staging $2a$04$abc\n"))
+    for base in [env_file("main"), private.copy()] {
+        for mode in ["on", "read_only", "off"] {
+            put("{s}/.env", "{base}STORE_FORUM_MODE={mode}\n")
+            r = op(l.copy(), "render", "200", String(), String("/"))
+            let text = text_of(config.copy())
+            let expected = if mode == "off" { text == default_config } else { text.contains("[forum]\nmode = \"{mode}\"") }
+            check(mut t, r.code == 0 and expected, "only an enabled forum adds a table to the directory settings", r)
+        }
+    }
+    put("{s}/.env", "{env_file("main")}STORE_FORUM_MODE=read-only\n")
+    r = op(l.copy(), "render", "200", String(), String("/"))
+    let rejected = held(r, String("STORE_FORUM_MODE must be off, read_only or on")) and text_of(config.copy()) == default_config
+    check(mut t, rejected, "an invalid forum mode leaves the previous directory settings untouched", r)
     for (bad, says) in [("www", "invalid STORE_WWW_HOST"), ("www.example.invalid/x", "invalid STORE_WWW_HOST"), ("calcite.example.invalid", "use a distinct STORE_WWW_HOST")] {
         put("{s}/.env", "{env_file("main")}STORE_WWW_HOST={bad}\n")
         r = op(l.copy(), "health", "200", String(), String("/"))
@@ -352,7 +372,6 @@ pub fn main() {
     check(mut t, r.code == 0 and r.text.split("TLS: ").len() == 5 and r.text.contains("TLS: www.calcite.example.invalid"), "health checks its certificate too", r)
 
     pause()
-    let private = "{env_file("main").replace("STORE_PRIVATE=0", "STORE_PRIVATE=1")}STORE_LEGACY_SITE_HOST=old.example.invalid\n"
     for (bad, says) in [
         ("STORE_HEARTBEAT_UPSTREAM=127.0.0.1", "STORE_HEARTBEAT_UPSTREAM must be HOST:PORT"), ("STORE_HEARTBEAT_UPSTREAM=127.0.0.1:0", "STORE_HEARTBEAT_UPSTREAM must be HOST:PORT"),
         ("STORE_HEARTBEAT_UPSTREAM=a b:80", "invalid STORE_HEARTBEAT_UPSTREAM"), ("STORE_ALERT_COMMAND=send", "STORE_ALERT_COMMAND must be a program's absolute path"),
@@ -363,12 +382,13 @@ pub fn main() {
         check(mut t, held(r, String(says)), "a bad STORE_HEARTBEAT_UPSTREAM or STORE_ALERT_COMMAND is refused", r)
     }
     put("{s}/.env", "{private}STORE_HEARTBEAT_UPSTREAM=127.0.0.1:8290\nSTORE_ALERT_COMMAND={root}/fakebin/send\n")
-    put("{s}/directory/config/secrets/staging-auth", String("staging $2a$04$abc\n"))
     r = op(l.copy(), "deploy", "200", String(), String("/"), gate: "308")
     let refused = r.code == 1 and r.text.contains("/plugins answers HTTP 308 without the staging password") and not r.log.contains(" up -d")
     let rendered = text_of(caddy.copy())
-    let gate = rendered.contains("(?i)^/(((en|") and rendered.contains("(plugins|store)|api/v1|auth|_next/data)") and rendered.contains("%(2f|5c)")
+    let gate = rendered.contains("(?i)^/(((en|") and rendered.contains("(plugins|store|forums)|api/v1|auth|_next/data)") and rendered.contains("%(2f|5c)")
     check(mut t, refused and gate, "a private deploy renders the gate, then stops before the new pages start without it", r)
+    let writes = rendered.contains("path /api/v1/forum /api/v1/forum/*") and rendered.contains("max_size 65536") and rendered.contains("reverse_proxy 127.0.0.1:8201 \{\n\t\t\trequest_buffers 65536\n\t\t\timport store_requests 128")
+    check(mut t, writes and not rendered.contains("import store_long 65536"), "forum writes buffer 64 KiB on the short-request pool", r)
     let route = "\troute \{\n\t\thandle /api/heartbeat \{\n\t\t\tlog_skip\n\t\t\treverse_proxy 127.0.0.1:8290 \{\n"
     check(mut t, rendered.contains(route) and not rendered.contains("@HEARTBEAT"), "STORE_HEARTBEAT_UPSTREAM puts the heartbeat route first on the site", r)
 
@@ -378,6 +398,10 @@ pub fn main() {
 
     r = op(l.copy(), "health", "200", String(), String("/"), gate: "401")
     let private_health = r.code == 0 and r.text.contains("Store healthy")
+    for address in ["/forums", "/nb/forums/1", "/ru/forums/1"] {
+        r = op(l.copy(), "health", "200", String(), String("/"), gate: "401", open_path: address)
+        check(mut t, r.code == 1 and r.text.contains("{address} answers HTTP 200 without the staging password"), "health fails if the old gate still leaves a forum page public", r)
+    }
     r = op(l.copy(), "health", "200", String(), String("/"), gate: "200")
     check(mut t, private_health and r.code == 1 and r.text.contains("without the staging password"), "health fails when a private Store is served without the password", r)
 

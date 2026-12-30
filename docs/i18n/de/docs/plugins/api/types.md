@@ -365,14 +365,14 @@ Anlässe für Serveraufrufe an eine Live-Instanz zusätzlich zu den Aufrufen, di
 | `player_join` | 21 | Ein Spieler ist beigetreten und befindet sich in der Welt oder war beim Start der Instanz schon dort. Eingabe ist sein Handle als Little-Endian-`u64`. |
 | `player_leave` | 22 | Ein Spieler verlässt gleich den Server. Vor dem Speichern kannst du seine Daten noch lesen und ändern. Eingabe ist sein Handle als Little-Endian-`u64`. |
 | `payload` | 23 | Ein Client hat eigene Nutzdaten auf einem Kanal mit der Plugin-ID als Namensraum gesendet, unabhängig von der Registrierung des Kanals. Die Eingabe enthält das Spieler-Handle als Little-Endian-`u64`, den Kanal mit vorangestellter Länge als Little-Endian-`u32` und danach die Nutzdaten. |
-| `block_entity_data` | 24 | Der Server hat NBT in eine Blockentität des Plugins geschrieben, etwa durch `/data`, `/setblock`, `/fill`, `/clone`, eine Struktur oder den Gegenstand, aus dem der Block platziert wurde. Der Aufruf erfolgt auch, wenn die Blockentität mit oder ohne NBT ohne `place` des Blocks in die Welt gelangt ist. Das passiert bei `strict` für `/setblock`, `/fill`, `/clone` und `/place template`. Der Aufruf erfolgt am Ende des auslösenden Schritts, gegebenenfalls nach `place` des Blocks. Von Strukturen platzierte Blockentitäten tragen auch in neu generierten Chunks unter `calcite:placed` das Byte 1, bis `live_block_entity_write` andere Daten schreibt. Änderungen durch `live_block_entity_write` lösen keine Benachrichtigung aus. Die Eingabe enthält das Welt-Handle als `u64`, X, Y und Z als `i32` und den Blockzustand als `u32`, jeweils in Little-Endian-Reihenfolge. Danach folgt der aktuelle Inhalt im Format von `live_block_entity_read`. |
+| `block_entity_data` | 24 | Der Server hat NBT in eine Blockentität des Plugins geschrieben, etwa durch `/data`, `/setblock`, `/fill`, `/clone`, eine Struktur oder den Gegenstand, aus dem der Block platziert wurde. Der Aufruf erfolgt auch, wenn die Blockentität mit oder ohne NBT ohne `place` des Blocks in die Welt gelangt ist. Das passiert bei `strict` für `/setblock`, `/fill`, `/clone` und `/place template`. Der Aufruf erfolgt am Ende des auslösenden Schritts, gegebenenfalls nach `place` des Blocks. Von Strukturen platzierte Blockentitäten tragen auch in neu generierten Chunks unter `calcite:placed` das Byte 1, bis `live_block_entity_write` andere Daten schreibt. Änderungen des Plugins selbst durch `live_block_entity_write` lösen keine Benachrichtigung aus, die eines anderen Plugins seit 1.173 schon. Die Eingabe enthält das Welt-Handle als `u64`, X, Y und Z als `i32` und den Blockzustand als `u32`, jeweils in Little-Endian-Reihenfolge. Danach folgt der aktuelle Inhalt im Format von `live_block_entity_read`. |
 | `container_read` | 25 | Ein Trichter, eine Trichterlore, ein Spender oder ein Werker möchte einen Stapel in einen Plugin-Block mit `container` in der Definition legen oder daraus entnehmen, oder die Instanz eines anderen Plugins greift über `live_container` und ähnliche Funktionen zu, was `container_shared` voraussetzt. Die Eingabe enthält das Welt-Handle als `u64`, X, Y und Z als `i32`, den Blockzustand als `u32` und die Zugriffsseite als `u32`, jeweils im Little-Endian-Format. Gib nichts zurück, wenn dort derzeit kein Container ist. Gib sonst das Byte 1 zurück und danach für jeden von dieser Seite erreichbaren Slot der Reihe nach seine Nummer und die Stapellänge als Little-Endian-`u32` sowie den Stapel selbst. Gibt sie keine Seite an, ist die Seite 6 und steht für alle Slots. |
 | `container_may` | 26 | Ob ein Stapel in einen von `container_read` gemeldeten Slot gelegt (`canPlaceItem` und `canPlaceItemThroughFace`) oder daraus entnommen werden darf (`canTakeItem` und `canTakeItemThroughFace`). Eingabe wie bei `container_read`, gefolgt von der Slotnummer und 1 zum Entnehmen oder 0 zum Einlegen, jeweils als Little-Endian-`u32`. Danach folgt der einzulegende Stapel oder der gesamte Slotinhalt. Antworte bei Erlaubnis mit dem Byte 1, sonst mit 0. Beantwortet das Plugin `container_fits`, erfolgt diese Abfrage nur beim Entnehmen. |
 | `container_set` | 27 | Ein von `container_read` gemeldeter Slot enthält jetzt einen anderen Stapel. Eingabe wie bei `container_read`, gefolgt von der Slotnummer als Little-Endian-`u32` und dem Stapel. |
 | `chunk_watch` | 28 | Ein Client erhält gleich einen Chunk mit Blockentitäten des Plugins. Schreibe zwischenzeitliche Änderungen mit `live_block_entity_write`, damit der Client den aktuellen Stand erhält. Die Eingabe beginnt mit dem Spieler-Handle als Little-Endian-`u64`. Der Rest entspricht `chunk_load`. |
 | `block_fit` | 29 | `/setblock` oder `/fill` platziert gleich einen Plugin-Block mit dem Callback `shape`, oder eine Struktur hat ihn gerade platziert (`updateFromNeighbourShapes`). Die Eingabe enthält das Welt-Handle als `u64`, X, Y und Z als `i32` und den Blockzustand als `u32`, jeweils in Little-Endian-Reihenfolge. Gib den an die Nachbarblöcke angepassten Zustand als Little-Endian-`u32` zurück oder nichts, um ihn beizubehalten. Im Befehl angegebene Eigenschaften behalten ihre Werte. |
 | `projectile_hit` | 30 | Ein Projektil hat einen beliebigen Block getroffen. Voraussetzung ist, dass mindestens ein Block des Plugins den Callback `projectile` hat. Der Aufruf erfolgt am Ende des Schritts. Ein geworfener Gegenstand ist dann bereits verschwunden und seine Wirkung eingetreten. Absorbiert der Block ihn laut Definition (`absorbs`), bleibt die Wirkung aus. Die Eingabe enthält die Handles von Welt, Projektil und Besitzer als `u64` (für den Besitzer 0, wenn er hier kein Spieler ist), X, Y und Z des Blocks als `i32`, Zustand und getroffene Seite als `u32`, den Treffpunkt als drei `f64` und den Projektiltyp mit vorangestellter Länge als `u32`. Alle Zahlen sind im Little-Endian-Format kodiert. Bei einem geworfenen Gegenstand oder Pfeil folgt gegebenenfalls der zugehörige Stapel. |
-| `block_entity_read` | 31 | Der Server liest gleich eine Blockentität des Plugins, etwa für `/data`, `/clone`, `/loot` oder `/execute if` oder weil ein Spieler einen Strukturblock speichert, den Block mit seinen Daten auswählt oder mit F3+I kopiert. Schreibe Änderungen mit `live_block_entity_write`. Beim Speichern per Redstone verwendet ein Strukturblock die zuletzt geschriebenen Daten. Eingabe wie bei `block_fit`. Keine Antwort. |
+| `block_entity_read` | 31 | Der Server liest gleich eine Blockentität des Plugins, etwa für `/data`, `/clone`, `/loot` oder `/execute if` oder weil ein Spieler einen Strukturblock speichert, den Block mit seinen Daten auswählt oder mit F3+I kopiert. Schreibe Änderungen mit `live_block_entity_write`. Seit 1.173 erfolgt der Aufruf auch vor `live_block_entity_read` eines anderen Plugins, was mitten in einem Tick geschehen kann. Beim Speichern per Redstone verwendet ein Strukturblock die zuletzt geschriebenen Daten. Eingabe wie bei `block_fit`. Keine Antwort. |
 | `block_mined` | 32 | Ein Spieler hat einen Block abgebaut. Der Aufruf erfolgt direkt nach der Abnutzung des gehaltenen Gegenstands durch `mineBlock`, bevor der Block etwas fallen lässt. Die Eingabe enthält die Handles von Spieler und Welt als `u64`, X, Y und Z als `i32`, den bisherigen Blockzustand als `u32` und 1 als `u32`, wenn `mineBlock` aufgerufen wurde, oder 0 im Kreativmodus. Alle Zahlen sind im Little-Endian-Format kodiert. Danach folgt der aktuelle Stapel in der Haupthand. Keine Antwort. |
 | `entity_hit` | 33 | Ein Spielerangriff oder Speerstoß hat eine lebende Entität getroffen. Unmittelbar vor `hurtEnemy` der Waffe ist der Schaden bereits zugefügt, die Waffe aber noch nicht abgenutzt. Die angegebene Hand hält die Waffe. Rüstungsständer lassen sich während des Aufrufs weder lesen noch ändern. Eingabe ist `EntityInteractCall`. Keine Antwort. |
 | `entity_seen` | 40 | Ein Spieler sieht erstmals eine Entität, für die dieser Aufruf über `live_entity_spawn_data` angefordert wurde. Auf `LiveEntityCall` folgt das Spieler-Handle als Little-Endian-`u64`. Gib die zusätzlichen Nutzdaten für den Spieler zurück oder nichts, wenn er nur die üblichen Entitätspakete erhalten soll. |
@@ -386,6 +386,8 @@ Anlässe für Serveraufrufe an eine Live-Instanz zusätzlich zu den Aufrufen, di
 | `storage_read` | 61 | Die Instanz eines anderen Plugins liest mit `live_storage_read` den Ressourcenspeicher eines Blocks dieses Plugins, dessen Definition `storage` hat. Die Eingabe enthält das Welt-Handle als `u64`, X, Y und Z als `i32`, den Blockzustand als `u32`, die Seite als `u32` (6 ohne Seitenangabe) und die Ressourcenart als `u32` (`StorageKind`), alle in Little-Endian-Reihenfolge. Antworte nichts, wenn der Block auf dieser Seite keinen Speicher dieser Art hat, sonst mit dem Byte 1 und danach jeder Ansicht mit vorangestellter Länge als `u32`: der Länge der Variante als `u32`, der Variante sowie Menge und Kapazität als `i64`. Eine Variante ist ohne Ressource leer, bei Energie immer. Sonst besteht sie aus der Laufzeit-ID der Ressource als `u32`, gefolgt von einem namenlosen binären NBT-Compound, falls sie Komponenten hat. |
 | `storage_move` | 62 | Die Instanz eines anderen Plugins legt mit `live_storage_move` eine Ressource in einen Block dieses Plugins, dessen Definition `storage` hat, oder entnimmt sie. Die Eingabe entspricht der von `storage_read`, danach folgen die Höchstmenge als `i64`, 1 zum Entnehmen oder 0 zum Einlegen als `u32`, 1 zum bloßen Simulieren oder 0 zum Bewegen als `u32` und die Variante, alle Zahlen in Little-Endian-Reihenfolge. Nur dieselbe Ressource mit denselben Komponenten wird bewegt. Antworte mit der bewegten Menge oder der Menge, die bewegt würde, als `i64`. Ändere beim Simulieren nichts. Prüfe zuerst und schreibe zuletzt: Schlägt dieser Aufruf fehl, erhält der Aufrufer `service_failed`, auch wenn die Ressource bereits bewegt wurde. Vergleiche Komponenten als NBT und nicht byteweise, denn ihre Schlüssel können in beliebiger Reihenfolge kommen. Ohne Komponenten folgt kein Compound, und ein leeres ist ungültig. Antworte mit 0, wenn nichts bewegt wird: Keine Antwort auf eine echte Bewegung gilt als Fehlschlag. |
 | `storage_slot_move` | 63 | Die Instanz eines anderen Plugins legt mit `live_storage_slot_move` eine Ressource in einen einzelnen Slot oder Tank eines Blocks dieses Plugins, dessen Definition `storage` hat, oder entnimmt sie daraus. Die Eingabe entspricht der von `storage_move`, mit dem Slot als `u32` in Little-Endian-Reihenfolge vor der Variante. Die Slots werden ab 0 gezählt, in der Reihenfolge der Ansichten, die das Plugin in `storage_read` für dieselbe Seite nennt. Führe deshalb auch leere auf: Ein Slot muss seine Nummer behalten. Antworte nur mit dem Byte 0 und bewege nichts, wenn der Speicher nicht nach Slots erreichbar ist, sonst mit dem Byte 1 und der bewegten Menge oder der Menge, die bewegt würde, als `i64` in Little-Endian-Reihenfolge: 0 für einen Slot, den es nicht gibt. Alles andere gilt wie bei `storage_move`. |
+| `item_storage_read` | 64 | Die Instanz eines anderen Plugins liest mit `live_item_storage_read`, was ein Gegenstand dieses Plugins enthält, dessen Definition `storage` hat. Eingabe: die Art als `u32` (`StorageKind`) in Little-Endian-Reihenfolge, dann ein Stapel aus einem Gegenstand wie in den Live-Aufrufen. Antworte wie bei `storage_read`: nichts, wenn der Gegenstand nichts dieser Art enthält, sonst mit dem Byte 1 und seinen Ansichten. |
+| `item_storage_move` | 65 | Die Instanz eines anderen Plugins fragt mit `live_item_storage_move`, was aus einem Gegenstand dieses Plugins wird, dessen Definition `storage` hat, wenn eine Ressource hineingelegt oder entnommen wird. Eingabe: die Art als `u32` (`StorageKind`), die Höchstmenge als `i64`, 1 zum Entnehmen oder 0 zum Einlegen als `u32`, der Stapel aus einem Gegenstand mit seiner Länge davor als `u32` und die Variante wie bei `storage_move`, alle Zahlen in Little-Endian-Reihenfolge. Antworte nichts, wenn der Gegenstand nichts dieser Art enthält, sonst mit dem Byte 1, der bewegten Menge als `i64` und dem Stapel, wie er dann ist, aus einem Gegenstand oder leer. Ändere sonst nichts: Der Aufrufer darf die Antwort verwerfen, und dann ist nichts geschehen. |
 
 ### LiveWatch
 
@@ -871,6 +873,7 @@ Was auf einen Blockzustand zutrifft, als Bits von `BlockInfo.flags`. Prüfe nur 
 | `random_ticks` | 1024 | Der Block erhält zufällige Ticks, wie Feldfrüchte. |
 | `collides` | 2048 | Etwas kann gegen den Block stoßen, seine Kollisionsform ist also nicht leer. |
 | `falls` | 4096 | Der Block fällt, wenn ihn nichts hält, wie Sand, ein Amboss, ein Gerüst und hängender spitzer Tropfstein. |
+| `held_by_block_entity` | 8192 | Nur seine Blockentität verhindert, dass ein Kolben den Block bewegt. `BlockInfo.push` ist dann `blocked`, obwohl sich der Block selbst bewegen ließe, etwa bei einer Truhe. Was Blöcke samt Daten bewegt, kann ihn mitnehmen, Obsidian oder einen Block mit `immoveable` dagegen nicht. |
 
 ### PushReaction
 
@@ -1024,7 +1027,7 @@ Zahlenwert einer Entität. Schalter haben den Wert 0 oder 1. Entfernungen werden
 | `gliding` | 64 | Ob eine lebende Entität mit oder ohne Elytren gleitet. Kann ein Spieler im nächsten Tick nicht gleiten, beendet der Server den Gleitflug. |
 | `closed` | 65 | Ob Aufsteigen nur über `live_entity_ride` mit `force` oder über `/ride` möglich ist. Für eigene Entitäten des Plugins gilt das immer. Wird nicht gespeichert. |
 | `shaken` | 66 | Lässt ein Boot oder eine Lore wie nach einem Treffer wackeln. Dieser Schadenswert sinkt pro Tick um 1. Steigt er durch den nächsten Treffer über 40, zerbricht das Fahrzeug. |
-| `sitting` | 67 | Ob ein Wolf, eine Katze, ein Papagei oder ein Nautilus sitzt. |
+| `sitting` | 67 | Ob ein Wolf, eine Katze, ein Papagei oder ein Nautilus sitzt. Seit 1.175 auch, ob ein Fuchs oder ein Panda sitzt. |
 | `float_ticks` | 68 | Anzahl der Ticks, die ein Spieler selbst oder mit seinem gesteuerten Fahrzeug in der Luft schwebt. Nach mehr als 80 Ticks trennt der Server die Verbindung. Hält das Plugin den Spieler in der Luft, setze den Wert jeden Tick auf 0. |
 | `furnace_fuel` | 69 | Brennstoffvorrat einer Ofenlore in Ticks. |
 | `step_height` | 70 | Basiswert der Schritthöhe einer lebenden Entität in Blöcken. Wird gespeichert. |
@@ -1043,6 +1046,52 @@ Zahlenwert einer Entität. Schalter haben den Wert 0 oder 1. Entfernungen werden
 | `air_drag` | 83 | Nur lesbar. Anteil der vertikalen Geschwindigkeit, der in der Luft erhalten bleibt, bei Lebewesen einschließlich des aktuellen Widerstandsmodifikators. |
 | `default_gravity` | 84 | Nur lesbar. Schwerkraft in Blöcken pro Tick zum Quadrat, auch wenn sie abgeschaltet ist. Aktuelle Attributmodifikatoren und die geringere Schwerkraft einer Lore im Wasser zählen mit. |
 | `gravity` | 85 | Nur lesbar. Dieselbe Zahl oder 0, solange die Schwerkraft abgeschaltet ist. Effekte wie sanfter Fall zählen nicht mit. |
+| `interested` | 86 | Ob ein Fuchs oder ein Wolf den Kopf schief legt. Ein Fuchs mit KI und ohne lebendes Ziel hört im nächsten Tick damit auf. |
+| `crouching` | 87 | Ob sich ein Fuchs duckt. Mit KI und ohne lebendes Ziel hört er im nächsten Tick damit auf. |
+| `sleeping` | 88 | Ob ein Fuchs schläft. Mit KI wecken ihn Wasser, Gewitter oder ein Ziel. |
+| `pouncing` | 89 | Ob sich ein Fuchs auf Beute stürzt. Das ändert nur seine Haltung und lässt ihn nicht springen. |
+| `faceplanted` | 90 | Ob ein Fuchs mit dem Kopf im Schnee steckt. Mit KI befreit er sich nach etwa 2 Sekunden. |
+| `defending` | 91 | Ob ein Fuchs jemanden verteidigt, dem er vertraut. Das endet, sobald er sein Ziel verliert. |
+| `rolling` | 92 | Ob sich ein Panda rollt. Das dauert 32 Ticks und hört dann auf. |
+| `on_back` | 93 | Ob ein Panda auf dem Rücken liegt. |
+| `sneezing` | 94 | Ob ein Panda gleich niest. Mit 0 brichst du das ab und setzt `sneeze_ticks` auf 0. |
+| `sneeze_ticks` | 95 | Seit wie vielen Ticks ein Panda zum Niesen ansetzt, 0 bis 20. Solange `sneezing` an ist, niest er im Tick nach 20. |
+| `eating_ticks` | 96 | Seit wie vielen Ticks ein Panda frisst, 0 bis 32767, oder 0, wenn er nicht frisst. Sitzt er nicht oder hält er nichts, hört er im nächsten Tick auf. |
+| `unhappy_ticks` | 97 | Wie viele Ticks ein Panda noch den Kopf schüttelt, 0 bis 32767. |
+| `lying` | 98 | Ob eine Katze liegt. |
+| `head_up` | 99 | Ob eine Katze entspannt den Kopf hebt, wie kurz bevor sie sich auf ein Bett legt. |
+| `rearing` | 100 | Ob ein Pferd, ein Esel, ein Maultier, ein untotes Pferd oder ein Eisbär auf den Hinterbeinen steht. Ein Pferd bleibt aufgerichtet, bis du 0 schreibst, jemand aufsteigt oder es sich von selbst aufbäumt. |
+| `dashing` | 101 | Ob ein Kamel oder ein Nautilus losprescht. Mit 1 beginnt die Abklingzeit dafür, einen Schub bekommt das Tier nicht. |
+| `dancing` | 102 | Ob ein Hilfsgeist oder ein Piglin tanzt. Mit 0 hört er auf. Mit 1 tanzt ein Piglin, bis du ihn stoppst. Einen Hilfsgeist bringst du mit `live_mob_spot_set` und einem Plattenspieler zum Tanzen. |
+| `playing_dead` | 103 | Ob sich ein Axolotl tot stellt. Mit KI hält eine 1 für 200 Ticks an, wie nach einem Treffer. |
+| `shivering` | 104 | Ob ein Schreiter zittert und langsamer ist. Mit KI prüft er jeden Tick neu, worin er steht. |
+| `resting` | 105 | Ob eine Fledermaus hängt und ruht. Mit KI fliegt sie los, wenn kein fester Block über ihr ist. |
+| `sniffer_state` | 106 | Was ein Schnüffler tut: 0 nichts, 1 freut sich, 2 wittert, 3 schnüffelt, 4 sucht, 5 wühlt, 6 erhebt sich. Der Wechsel zu 1, 2, 3 oder 6 ist zu hören. Beim Wühlen fällt nach 120 Ticks ein Samen heraus. |
+| `golem_state` | 107 | Was ein Kupfergolem an einer Truhe tut: 0 nichts, 1 nimmt einen Gegenstand heraus, 2 findet keinen, 3 legt einen hinein, 4 hat keinen Platz dafür. |
+| `wet` | 108 | Nur lesbar. Ob ein Wolf nass ist, bis er sich trocken geschüttelt hat. |
+| `max_temper` | 109 | Nur lesbar. Das höchste Temperament, das ein Pferd, Kamel oder Lama dieser Art haben kann. Je näher das Tier diesem Wert ist, desto eher lässt es sich zähmen. |
+| `going_home` | 110 | Nur lesbar. Ob eine Schildkröte auf dem Weg zu ihrem Heimatstrand ist. |
+| `laying_egg` | 111 | Nur lesbar. Ob eine Schildkröte gerade gräbt, um ihre Eier abzulegen. |
+| `school_size` | 112 | Nur lesbar. Wie viele Fische der Schwarm zählt, den dieser Kabeljau, Lachs oder Tropenfisch anführt, ihn selbst eingeschlossen, sonst 1. |
+| `max_school_size` | 113 | Nur lesbar. Wie viele Fische dieser Art ein Schwarm haben kann. |
+| `shearable` | 114 | Nur lesbar. Ob eine Schere gerade etwas bewirken würde, bei Schaf, Mooshroom, Sumpfskelett, Schneegolem, Schwefelwürfel und Kupfergolem. |
+| `can_explode` | 115 | Nur lesbar. Ob ein Schwefelwürfel einen explosiven Block hält und noch nicht gezündet ist. |
+| `aggressive` | 116 | Ob ein Mob aggressiv ist, etwa während er angreift: Ein Zombie hebt die Arme, ein Skelett zielt. Mit KI ändert sein Angriff das wieder. |
+| `screaming` | 117 | Ob ein Enderman das Maul aufreißt und statt seiner üblichen Laute schreit. Mit KI ändert es sich, wenn er ein Ziel findet oder verliert. |
+| `stared_at` | 118 | Ob ein Enderman bemerkt hat, dass ihn ein Spieler anstarrt. Mit KI endet das, wenn er sein Ziel verliert. |
+| `charging` | 119 | Ob ein Plagegeist zustößt, ein Ghast gleich schießt oder ein Piglin oder Plünderer seine Armbrust spannt. Einschalten ändert nur das Aussehen des Mobs und startet keinen Angriff. |
+| `spell` | 120 | Der Zauber, den ein Magier oder ein Illusionist zeigt: 0 keiner, 1 Plagegeister beschwören, 2 Fangzähne, 3 ein Schaf rot färben, 4 verschwinden, 5 blenden. Gezaubert wird dabei nichts. Mit KI setzt ihn das Ende des nächsten Zaubers auf 0. |
+| `celebrating` | 121 | Ob eine Hexe, ein Illager oder ein Verwüster feiert, wie es Angreifer tun, wenn ein Dorf fällt. |
+| `laser` | 122 | Ob der Laser eines Wächters an ist. 1 richtet ihn auf das Ziel des Wächters und ergibt `conflict`, solange er keines hat. |
+| `portals` | 123 | Ob ein Wither durch Portale gehen kann. Das kann er nur, wenn du es einschaltest, und gespeichert wird es nicht. |
+| `drinking_ticks` | 124 | Wie viele Ticks eine Hexe noch an ihrem Trank trinkt, 0 bis 32767, oder 0, wenn sie nicht trinkt. Setzen ergibt `conflict`, solange sie nicht trinkt. |
+| `laser_ticks` | 125 | Seit wie vielen Ticks ein Wächter angreift, beginnend bei -10, und -10, wenn er nicht angreift. Sein Laser geht bei 0 an und trifft bei 80, bei einem Großwächter bei 60. Setzen ergibt `conflict`, solange er nicht angreift. |
+| `dance_ticks` | 126 | Wie viele Ticks ein Piglin noch tanzt. Mit 0 hört er auf, mit 2147483647 tanzt er, bis du ihn stoppst. |
+| `ticks_outside_raid` | 127 | Wie nah ein Angreifer daran ist, seinen Überfall zu verlassen, 0 bis 32767. Der Überfall zählt weiter, solange der Angreifer außerhalb eines Dorfs untätig ist, und lässt ihn bei 30 gehen. |
+| `gone_in_peaceful` | 128 | Nur lesbar. Ob der Schwierigkeitsgrad Friedlich einen Mob dieser Art entfernt. |
+| `moving` | 129 | Nur lesbar. Ob ein Wächter gerade irgendwohin schwimmt. |
+| `active` | 130 | Nur lesbar. Ob ein Knarz aktiv ist. Das wird er, sobald ihn ein Spieler in der Nähe angesehen hat. |
+| `drinking` | 131 | Nur lesbar. Ob eine Hexe einen Trank trinkt, auch im letzten Tick, wenn der Zähler schon auf null steht. |
 
 ### LiveSlot
 
@@ -1194,6 +1243,41 @@ Die zwei besonderen Werte für `ticks` bei `server_pause_hold`.
 | --- | --- | --- |
 | `release` | 0 | Beendet die Anforderung dieses Plugins. |
 | `until_released` | 4294967295 | Gilt, bis das Plugin sie aufhebt. |
+
+### LiveMobLink
+
+Eine andere Entität, an die sich ein Mob hält oder hinter der er her ist, für `live_mob_link`.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `tongue_target` | 0 | Wonach die Zunge eines Froschs schnappt. |
+| `caravan_head` | 1 | Das Lama, dem dieses Lama folgt. |
+| `caravan_tail` | 2 | Nur lesbar. Das Lama, das diesem Lama folgt. |
+| `school_leader` | 3 | Nur lesbar. Der Fisch, dem dieser Kabeljau, Lachs oder Tropenfisch folgt. |
+| `target` | 4 | Nur lesbar. Hinter wem ein Mob her ist. |
+| `wololo_target` | 5 | Das Schaf, das ein Magier mit seinem Zauber rot färbt. |
+| `head_target` | 6 | Hinter wem der mittlere Kopf eines Withers her ist. Mit KI richtet ihn der nächste Tick wieder auf das eigene Ziel des Withers. |
+| `left_head_target` | 7 | Hinter wem der linke Kopf eines Withers her ist. Mit KI schießt der Kopf, solange das Ziel in Sicht und höchstens 30 Blöcke entfernt ist, sonst lässt er ab. |
+| `right_head_target` | 8 | Dasselbe für den rechten Kopf eines Withers. |
+
+### LiveMobSpot
+
+Ein Block, den sich ein Mob merkt, für `live_mob_spot`.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `jukebox` | 0 | Der Plattenspieler, zu dem ein Hilfsgeist tanzt. |
+| `flight` | 1 | Der Block, auf den eine Fledermaus zufliegt. Oft sucht sie sich von selbst einen anderen. |
+| `treasure` | 2 | Der Schatz, zu dem ein Delfin führt. Wird er gefüttert, sucht er beim Aufbruch einen neuen. |
+
+### LiveRaidCount
+
+Was `live_raid_set` an einem Überfall ändert.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `omen` | 0 | Seine Omenstufe, 0 bis 5. Über 1 gibt es eine Bonuswelle, und sobald sie gekommen ist, bleibt die Stufe über 1. |
+| `waves` | 1 | Wie viele Wellen er vor der Bonuswelle hat, 1 bis 32767 und nicht weniger, als schon gekommen sind. Eine Welle nach der siebten hat wenige oder keine Angreifer, ebenso die Bonuswelle danach. |
 
 ### NetPayloadKind
 
@@ -2138,6 +2222,28 @@ Zugehörigkeit eines Angreifers zu einem Überfall in seiner Welt. 32 Byte, ausg
 | `leader` | `u32` | 20 | 1, wenn er diese Welle anführt. Ein Patrouillenführer muss keine Welle anführen. |
 | `active` | `u32` | 24 | 1, solange der Überfall läuft. Nach seinem Ende bleibt der Wert noch eine Weile 1. Ist das Zentrum des Überfalls nicht geladen, ist er 0. |
 | `can_join` | `u32` | 28 | 1, wenn die Kreatur rekrutiert werden darf. Gesundheit, Leerlaufzeit und Position spielen ebenfalls eine Rolle. |
+
+### LiveRaid
+
+Ein Überfall in einer Welt. 64 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `ticks` | `i64` | 0 | Seit wie vielen Ticks er läuft. |
+| `id` | `i32` | 8 | Seine ID in seiner Welt. Auch null ist möglich. |
+| `raid_status` | `u32` | 12 | Ein `LiveRaidStatus`. |
+| `x` | `i32` | 16 | X seines Zentrums. |
+| `y` | `i32` | 20 | Y seines Zentrums. |
+| `z` | `i32` | 24 | Z seines Zentrums. |
+| `omen` | `i32` | 28 | Seine Omenstufe, 0 bis 5. |
+| `waves` | `i32` | 32 | Wie viele Wellen er vor der Bonuswelle hat. |
+| `spawned` | `i32` | 36 | Wie viele Wellen schon gekommen sind, die Bonuswelle eingeschlossen. |
+| `raiders` | `i32` | 40 | Wie viele Angreifer er hat. |
+| `heroes` | `i32` | 44 | Wie viele Spieler `live_raid_heroes` liefert. |
+| `health` | `f32` | 48 | Die Gesundheit seiner geladenen Angreifer zusammen. |
+| `started` | `u32` | 52 | 1, sobald seine ersten Wellen kommen. |
+| `active` | `u32` | 56 | 1, solange sein Zentrum geladen ist. |
+| `bonus` | `u32` | 60 | 1, wenn er eine Bonuswelle hat. |
 
 ### BlockConditions
 

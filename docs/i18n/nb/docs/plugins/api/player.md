@@ -1674,6 +1674,25 @@ int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr,
 
 Resultat: `i64`. Det positive nummeret som oppslaget ga tilbake.
 
+## player_advancement
+
+Leser hvor langt spilleren er kommet i en advancement akkurat nå. I et live-kall teller det kallet selv nettopp har gitt eller tatt tilbake, med. Returnerer `bad_argument` ved ugyldig ID, `not_found` ved ukjent advancement, `budget_exceeded` over 1 MiB og `unsupported` i et kall som ikke når spillerens tilkobling.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 588 | 1.171 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_advancement(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+| `id` | `str` | ID for advancementen. Standard navnerom er `minecraft`. |
+
+Resultat: `bytes`. En sammensatt NBT-tagg uten navn med strengen `id`, byteflagget `done` og listen `criteria`. Hvert kriterium er en sammensatt tagg med strengen `name` og, hvis spilleren har det, long-verdien `obtained` i millisekunder siden 1970 UTC. Spillet lagrer hele sekunder, så millisekundene er borte når framgangen er lastet inn på nytt. Senere versjoner kan legge til felt.
+
 ## players_known
 
 Alle med lagrede data på denne serveren, pålogget eller ikke. Kallet leser navnene på filene, så det er for en liste noen har bedt om, og ikke for hvert tick. En spiller som er her for første gang, er ikke med før vedkommende er lagret.

@@ -143,9 +143,45 @@ int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t
 
 Returnerer 0 når kallet lykkes.
 
+## advancement_list
+
+Lister advancementene serveren har lastet inn, etter at alle datapakker er tatt i bruk. Les alle sidene i ett kall, for listen kan endre seg ved en ny innlasting. Returnerer `bad_argument` ved ugyldig `after`, `not_found` hvis den ikke lenger er lastet inn, og `unsupported` i et kall som ikke når serverens data. Med `whole_world` gir `advancement_ids` alle på én gang i servervirkeområdet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 586 | 1.171 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_advancement_list(uint64_t ctx, const uint8_t* after_ptr, size_t after_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `after` | `str` | Begynn med en tom streng. For neste side oppgir du den siste ID-en du fikk. Lesingen fortsetter etter den. |
+
+Resultat: `str`. Fullstendige ID-er i serverens rekkefølge, én per linje, opptil 1024 av dem og 1 MiB. Tom ved slutten av listen.
+
+## advancement_info
+
+Leser én innlastet advancement, etter at alle datapakker er tatt i bruk. Ingen fil leses. Returnerer `bad_argument` ved ugyldig ID, `not_found` ved ukjent advancement, `budget_exceeded` over 1 MiB og `unsupported` i et kall som ikke når serverens data.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 587 | 1.171 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_advancement_info(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `id` | `str` | ID for advancementen. Standard navnerom er `minecraft`. |
+
+Resultat: `bytes`. En sammensatt NBT-tagg uten navn. `id`, `parent` og `root` er strenger, `children` og `criteria` er lister med strenger, og `requirements` er en liste med slike lister, der ett kriterium fra hver er nok. `name` er tekstkomponenten chatten viser. `display` er en sammensatt tagg med `title`, `description`, `icon`, `frame` (`task`, `goal` eller `challenge`), `background` og byteflaggene `show_toast`, `announce_to_chat` og `hidden`. `parent` mangler for en rot eller hvis den overordnede ikke er lastet inn, `root` hvis en forgjenger ikke er lastet inn, `display` hvis advancementen aldri vises, og `background` hvis det ikke er noen. Senere versjoner kan legge til felt.
+
 ## advancement_ids
 
-Alle advancements som finnes, også de som bare gir oppskrifter.
+Alle advancements som finnes, også de som bare gir oppskrifter, i én liste. `advancement_list` gir de samme ID-ene side for side som tekst, også i et kall i en region.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

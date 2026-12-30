@@ -322,7 +322,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 }
 ```
 
-命令、结构和物品会不经询问就把 NBT 写入方块实体。`block_entity_data` 会告知这一点，数据位于 24 字节的世界、位置和状态之后。它在 `place` 之后到来，但带 `strict` 的 `/setblock` 和 `/fill` 会省去 `place`，因此在这里也要接纳你不认识的方块实体。
+命令、结构和物品会不经询问就把 NBT 写入方块实体。`block_entity_data` 会告知这一点，数据位于 24 字节的世界、位置和状态之后。它在 `place` 之后到来，但带 `strict` 的 `/setblock` 和 `/fill` 会省去 `place`，因此在这里也要接纳你不认识的方块实体。自 API 1.173 起，其他插件的 `live_block_entity_write` 也会这样通知，而它的 `live_block_entity_read` 会先用 `block_entity_read` 询问。因此，移动方块的插件也能带走你保存在内存中的内容。
 
 ### 刷怪笼 {#spawners}
 
@@ -359,7 +359,9 @@ pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiErro
 | `live_entity_spawn`、`live_item_spawn`、`live_entity_remove` | 添加实体、掉落物品堆、移除实体。 |
 | `live_entity_place`、`live_entity_move`、`live_entity_motion`、`live_entity_level` | 把它放到某处、在方块允许的范围内移动它、设置它的速度、把它带到另一个世界。 |
 | `live_entity_set` | 按 `LIVE_FIELD_*` 设置它的一个数值：以半颗心计的生命值、以刻计的着火时间、以方块计的下落距离等。 |
-| `live_entity_get` | 读取鱼钩的 `LIVE_FIELD_FISHING_MAX_DISTANCE` 或下列运动字段之一。其他数值见 `live_entity` 和 `live_entity_read`。 |
+| `live_entity_get` | 读取鱼钩的 `LIVE_FIELD_FISHING_MAX_DISTANCE`、下列运动字段之一，或[生物正在做什么](entities.md#mob-states)。其他数值见 `live_entity` 和 `live_entity_read`。 |
+| `live_mob_link`、`live_mob_link_set` | 与生物相关联或被它追击的实体：青蛙舌头的目标、商队中前后的羊驼、鱼群跟随的鱼、生物的目标、凋灵每个头颅追击的对象。 |
+| `live_mob_spot`、`live_mob_spot_set` | 生物记住的方块：悦灵的唱片机、蝙蝠的飞行目标、海豚的宝藏。对应的类型见[生物状态](entities.md#mob-states)。 |
 | `live_entity_read`、`live_entity_write` | 它的保存数据，像 `/data` 那样读取和合并。比其他函数慢。 |
 | `live_entity_kept`、`live_entity_keep` | 插件保存在任意实体上的自己的数据，随实体一起保存。 |
 | `live_entity_hurt`、`live_entity_attacked`、`live_entity_effect`、`live_entity_event`、`live_entity_swing` | 伤害它、执行攻击之后的动作、给予或移除效果、向客户端发送它的事件、挥动它的手臂。 |
@@ -367,6 +369,7 @@ pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiErro
 | `live_entity_hurt_animation` | 立即显示受击动画，不造成伤害。参数与 `entity_hurt_animation` 相同。 |
 | `live_entity_ride`、`live_entity_riders`、`live_entity_seat`、`live_entity_held` | 骑乘、谁在骑乘、骑乘者坐在哪里。 |
 | `live_raider`、`live_raider_join`、`live_raider_leave` | 使用袭击 ID 前先检查 `raid_status`。加入另一场袭击前需先退出当前袭击。向 `live_raider_leave` 传入 false 可防止附近的袭击重新招募该袭击者。袭击者所在位置或袭击中心的保护规则可拒绝更改。 |
+| `live_raids`、`live_raid_heroes`、`live_raid_set` | 某个世界中的袭击、谁在其中战斗过，以及其袭击之兆等级或波数。`calcite.raids` 中的 `Raids` 可按 ID 或位置查找袭击。袭击中心的保护规则可能会拒绝更改。 |
 | `live_entity_stack`、`live_entity_stack_set` | 按 `LIVE_SLOT_*` 给出它手持、穿戴或本身所是的物品堆。 `LIVE_SLOT_ITEM` 读取或替换整个物品堆，包括其组件。物品展示框和大小火球只取一个物品。清空后，火球恢复为火焰弹，箭和三叉戟恢复默认的拾取物品。物品展示实体保留其他设置。这个槽位不会打开载具的物品栏。1.93 之前只支持掉落物和插件类型。其他实体返回 `bad_argument`，其他投掷物也是如此。飞行中的三叉戟保留投出时的忠诚和光效。 |
 | `live_entity_slot`、`live_entity_client`、`live_entity_spawn_data`、`live_entity_extra` | 告知客户端的内容：同步值、开始看到它时的数据、模组自己的生成数据包、不属于插件的实体上的同步值。 |
 | `live_entity_box`、`live_entity_through`、`live_entity_block_effects` | 它的碰撞箱、它穿过的方块，以及它所在的方块对它的影响。 |
@@ -465,6 +468,7 @@ pub fn prepare_spectral_arrow(ctx: LiveCtx, projectile: Entity, target: Entity) 
 | `live_player_cooldown`、`live_player_using` | 物品的冷却，以及按住使用。 |
 | `live_player_stack_cooldown` | 使用物品堆的 `use_cooldown` 组。没有组时使用物品 ID。 |
 | `live_player_grant`、`live_player_stat_add`、`live_player_stat_value` | 授予进度的一个条件、增加统计数据、读取统计数据。 |
+| `live_player_revoke` | 撤销进度的一项或全部条件。[`calcite.advancements`](players.md#advancements) 可读取这些条件及其时间。 |
 | `live_player_stat_edit` | 修正统计值，不改变分数。 |
 | `live_may_build`、`live_may_build_as`、`live_may_use` | 出生点保护、世界边界和其他插件的防护是否允许该玩家（或不在线的某人）更改方块，以及其游戏模式是否允许。 |
 | `live_guarded` | 其他插件的防护是否允许插件自己更改某位置的内容。 |
@@ -549,6 +553,8 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
 `amount` 是已到达的量。`unconfirmed` 是两端都没有确认的量：目标的插件失败时，它可能已经存入了资源，因此不会放回，否则资源可能翻倍。如果取出资源几乎用完了卡死看门狗留下的时间，资源就会丢失，因为这时两端都无法再被询问。这最可能发生在 `start` 中，或 `crash-hang-seconds` 较低时。任一端受其他插件保护时，会在移动任何内容之前返回 `conflict`。仅模拟不会检查保护，因此自行使用 `extract` 和 `insert` 时请先调用 `guarded`。`calcite.energy` 以 Team Reborn Energy 的形式为能量提供同样的功能。
 
 `slot(n)` 把存储限定为其中一个槽位或储罐，从 0 开始按 `views` 列出的顺序计数：`tank.slot(1).move_to(...)`。不使用 `calcite.transfer` 时，对应的是 `live_storage_slot_move`。为此，所有者还要应答 `storage_slot_move`；如果其存储没有可单独访问的槽位，则应答字节 0，结果就是 `unsupported`。模拟时所有者完全不应答，结果也是 `unsupported`。目标最终没有收下的部分会放回同一个槽位，因此如果该槽位不能放入资源，这部分就计入 `unconfirmed`。
+
+物品也可以装有内容，例如储罐或电池。这时其定义带有 `storage: 1b`，实例应答 `item_storage_read` 和 `item_storage_move`。其他插件对只有一个物品的物品堆使用 `calcite.transfer` 中的 `HeldItems`、`HeldFluids` 或 `HeldEnergy`：`fill_from(ctx, tank, ...)` 从方块的存储向其装入，`empty_into(ctx, tank, ...)` 把其内容倒入方块的存储。它们返回时，方块已经改变，而物品的变化只在 `stack` 中。因此只对插件有权更改的物品使用，并在之后立即把 `stack` 放回槽位，否则移动的内容会翻倍或丢失。这时的 `stack` 可能是另一种物品，也可能为空，因此要确保无论得到什么都有地方放。较大的物品堆要逐个物品处理。从插件 API 1.172 开始提供。
 
 ## 菜单 {#menus}
 
@@ -641,6 +647,8 @@ pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
 
 `move_members` 在移动前检查全部条目。每次提供 1 到 256 个不同的条目。传入 `none` 作为源队伍时，条目必须未加入任何队伍。将其作为目标队伍时，条目会退出原队伍。所属队伍或序列号不符时返回 `conflict`。
 
+使用 API 1.171 时，`LiveTeam.names(ctx)` 列出所有队伍的名称。`LiveTeam.all(ctx)` 读取名称非空且符合 `live_team` 上限（UTF-8 编码下 128 字节）的队伍。`key.add(ctx, holders)` 将任意数量的条目加入该队伍，并使其离开原队伍。如果其中某个条目所在队伍的名称超出上限，则不移动任何条目，并返回 `budget_exceeded`。`key.take_off(ctx, holders)` 移除属于该队伍的条目，其余不受影响。两者都返回移动的条目数。每次最多移动 256 个，因此出错时可能已有部分条目移动。`key.all_members(ctx)` 可读取任意大小的队伍，不受 `members` 的限制。
+
 按 UTF-8 编码计算，队名最多 128 字节，每个条目最多 1,024 字节。快照和修改数据各限 256 KiB。成员列表最多 4,096 项。每个列表最多 1 MiB。超出限制时返回 `budget_exceeded`。成员更多的队伍仍可修改设置，只要名称、设置和成员合计不超过 1 MiB，也能继续加入成员。
 
 ### 方块效果 {#block-effects}
@@ -686,6 +694,26 @@ pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
 底层调用使用未命名的 NBT 复合标签。分数不存在时返回零字节。`serial`、`value` 和 `expected` 的类型为 `Int`。`criterion` 是字符串。`slots` 按 ID 顺序列出显示槽名称。`hearts`、`auto_update`、`read_only` 和 `locked` 是值为 0 或 1 的 `Byte` 标志。`title` 和 `label` 使用存档中的文本组件格式。`format` 的 `type` 可为 `minecraft:blank`、在 `value` 中带有组件的 `minecraft:fixed`，或带有样式字段的 `minecraft:styled`。以后的版本可能新增字段、显示槽和格式。SDK 不认识的格式会放在 `other_format` 中。
 
 将 `clear_label` 或 `clear_format` 设为 `Byte` 1，并省略对应的设置字段。修改内容为空、键未知或重复、字段冲突或类型错误时返回 `bad_argument`。目标和条目名称均不能为空，每个名称最多包含 32,767 个 UTF-16 码元，且以修改版 UTF-8 编码时不得超过 65,535 字节。单次 NBT 回复或修改超过 256 KiB 或嵌套超过 64 层时返回 `budget_exceeded`。
+
+API 1.171 可以列出记分板内容、更改显示位置的内容并移除目标。以下示例只在玩家列表中显示点数、清空侧边栏并移除上一轮的目标：
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.live_scores.{DisplaySlot, LiveObjective, clear_slot}
+
+pub fn end_round(ctx: LiveCtx) ! AbiError {
+    let points = (try LiveObjective.named(ctx, "points")).key
+    _ = try points.show_only(ctx, some(DisplaySlot.PlayerList))
+    _ = try clear_slot(ctx, DisplaySlot.Sidebar)
+    for o in try LiveObjective.all(ctx, some(String("dummy"))) {
+        if o.key.name.starts_with("round.") { try o.key.remove(ctx) }
+    }
+}
+```
+
+`LiveObjective.names` 和 `LiveObjective.all` 涵盖所有目标，或仅涵盖使用某一准则的目标，例如 `Statistic.criterion()` 给出的准则。`shown_in` 查找某个位置上的目标。`show` 用目标替换该位置原有的内容，`show_only` 还会将它从其他位置移除。`DisplaySlot.TeamSidebar(color)` 是该颜色队伍的玩家看到的侧边栏。没有变化时，这些调用返回 false。`remove` 会一并移除目标的分数。游戏允许目标的名称为空，但其他调用无法读取这样的目标，因此只有 `names` 会包含它。
+
+`score_entries` 列出所有条目，`scores_of` 读取一个条目的所有分数，`reset_scores` 将该条目连同所有分数一并移除。最后一个目标被移除后，条目仍会留在列表中，直到被重置。底层调用为 `live_scoreboard_names` 和 `live_team_page`（每页最多 4,096 个名称）、`live_display_slot`、`live_objective_remove` 和 `live_entry_reset`。
 
 ### 地图上的标记 {#marks-on-maps}
 
@@ -836,7 +864,7 @@ impl Notes {
 - **客户端能让插件记住的内容。** 负载可以提到任何位置、玩家或数字。限制为每个玩家保存的数量，并在 `player_leave` 时丢弃。
 - **旧句柄。** 位于另一个世界的实体有另一个句柄。对需要长久保留的内容保存 UUID，并用 `live_entity_by_uuid` 查找。
 - **`craft` 的应答取决于合成格以外的内容。** 服务器会保留每个应答。
-- **使用 `craft` 处理函数的配方。** 两个调用都会使用服务器已保存的答复。`live_craft` 会跳过尚无答复的配方，`live_craft_preview` 遇到第一个这样的配方就会返回 `pending`。正常合成会取得答复，因此在有人尝试该合成格之前，可能一直返回 `pending`。live 调用不能嵌套。出于同样的原因，`entity_save` 和 `block_entity_read` 不会在调用期间到来：`live_entity_read` 给出的是最后保存的内容。
+- **使用 `craft` 处理函数的配方。** 两个调用都会使用服务器已保存的答复。`live_craft` 会跳过尚无答复的配方，`live_craft_preview` 遇到第一个这样的配方就会返回 `pending`。正常合成会取得答复，因此在有人尝试该合成格之前，可能一直返回 `pending`。live 调用不能嵌套。出于同样的原因，`entity_save` 不会在调用期间到来：`live_entity_read` 给出的是最后保存的内容。
 - **正式使用调试构建。** 见[限制](#limits)。
 
 ## 测试 {#testing}

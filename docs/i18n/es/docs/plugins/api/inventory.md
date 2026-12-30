@@ -11,7 +11,7 @@ Inventarios accesibles por identificador, contenedores virtuales y pilas de obje
 
 ## inventory_size
 
-Obtiene el número de ranuras de un inventario.
+Obtiene el número de ranuras de un inventario. Da `conflict` para la edición de un menú con seguimiento después de que falle una escritura en ella, si el plugin declara la API 1.174 o una posterior.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -29,7 +29,7 @@ Devuelve la cantidad. El número de ranuras.
 
 ## inventory_get
 
-La pila de objetos de una ranura.
+La pila de objetos de una ranura. Da `conflict` para la edición de un menú con seguimiento después de que falle una escritura en ella, si el plugin declara la API 1.174 o una posterior.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

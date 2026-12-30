@@ -11,7 +11,7 @@ Inventários acessíveis por identificador, contêineres virtuais e pilhas de it
 
 ## inventory_size
 
-Obtém o número de slots de um inventário.
+Obtém o número de slots de um inventário. Dá `conflict` para a edição de um menu monitorado depois que uma gravação nela falha, se o plugin declarar a API 1.174 ou uma mais recente.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -29,7 +29,7 @@ Retorna a quantidade. O número de slots.
 
 ## inventory_get
 
-A pilha de itens em um slot.
+A pilha de itens em um slot. Dá `conflict` para a edição de um menu monitorado depois que uma gravação nela falha, se o plugin declarar a API 1.174 ou uma mais recente.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

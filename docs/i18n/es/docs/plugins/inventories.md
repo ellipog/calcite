@@ -48,8 +48,8 @@ El inventario de un jugador tiene 41 ranuras: de 0 a 8 la barra rápida, de 9 a 
 | Llamada | Devuelve | Falla con |
 | --- | --- | --- |
 | `player_inventory(player)` | El inventario del jugador. | `out_of_region`, `stale_handle`. |
-| `inventory_size(inventory)` | El número de ranuras, 41. | `stale_handle` para un handle de otra llamada o de un jugador que se ha ido. `out_of_region`. |
-| `inventory_get(inventory, slot)` | El stack de una ranura como NBT, o bytes vacíos para una ranura vacía. | `bad_argument` para una ranura por encima de 40. `stale_handle`, `out_of_region`. |
+| `inventory_size(inventory)` | El número de ranuras, 41. | `stale_handle` para un handle de otra llamada o de un jugador que se ha ido. `out_of_region`. `conflict` para una [edición de menú descartada](#virtual-containers). |
+| `inventory_get(inventory, slot)` | El stack de una ranura como NBT, o bytes vacíos para una ranura vacía. | `bad_argument` para una ranura por encima de 40. `stale_handle`, `out_of_region`. `conflict` como en `inventory_size`. |
 | `inventory_set(inventory, slot, item)` | Pone un stack en una ranura, o la vacía con bytes vacíos. Requiere `world_write`. | `bad_argument` para una ranura por encima de 40, un stack sin un `id` de tipo cadena o componentes que no coinciden con sus codecs. `bad_layout` si `item` no es NBT. `conflict` después de `player_drop_slot`, `player_drop_stack`, `player_grant_items` o `player_item_transaction` en la misma llamada. `stale_handle`, `out_of_region`. |
 
 Estas llamadas también funcionan con otros inventarios: el que recibe un manejador de `"container_open"`, que se puede cambiar; los de solo lectura que dan `"inventory_click"`, `"virtual_menu"` y `"container_close"` (`denied` para `inventory_set`); y un [contenedor virtual](#virtual-containers) mientras se ejecuta la llamada que lo abrió. Tienen sus propios tamaños, así que consulta `inventory_size`. Las instantáneas de `reserved_loot` son de solo lectura.
@@ -488,7 +488,7 @@ Un plugin puede abrir una pantalla de contenedor sin ningún bloque detrás, par
 | `inventory_set_virtual_title(inventory, title)` | Cambia el título con una edición así, sin cerrar la pantalla. | `unsupported` para un yunque o una tolva. `denied` para un inventario que no es una edición. |
 | `inventory_close_virtual(player, view)` | Cierra la pantalla, si sigue siendo la que está abierta. | Como `inventory_edit_virtual`. |
 
-Si falla una escritura en una edición, se descarta la edición entera. En un menú con páginas, cambia las ranuras y el título en la misma edición.
+Si falla una escritura en una edición, se descarta la edición entera. Para un plugin que declara la API 1.174 o una posterior, `inventory_size` e `inventory_get` devuelven entonces `conflict` para ella. En un menú con páginas, cambia las ranuras y el título en la misma edición.
 
 `"virtual_menu"` avisa de cuándo se abrió la pantalla, cuándo hizo clic el jugador y cuándo se cerró. `/menu` abre una fila con una esmeralda en el centro, y al hacer clic en ella se cierra el menú:
 
@@ -675,6 +675,49 @@ pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiEr
 `StorageQuote.Missing` indica cuánto falta para cada cobro, en orden, y omite las recompensas. `StorageQuote.Overflow` indica cuánto sobra de cada recompensa, en orden. Ambos conservan los ceros. `StorageQuote.Fits` incluye los cambios previos y contiene `none` si no hay cambios netos.
 
 La consulta deja el plan intacto y no reserva nada. Llama a `build` para comprobar el tamaño de la solicitud. Envíala para el mismo jugador y comprueba después `player_item_sequence`. El intercambio aún puede fallar si ha cambiado una ranura o una recompensa está vinculada a otra persona.
+
+### Editar un inventario completo {#editing-a-whole-inventory}
+
+`InventoryEdit`, en `calcite.storage_plan`, planifica cambios en todas las ranuras de un inventario, y `apply` los escribe en la misma llamada. Usa `of_player` para las 41 ranuras de un jugador y `read` para cualquier otro identificador en el que la llamada pueda escribir, como el de `"container_open"` o el de un contenedor virtual. Necesita `world_write`, pero ni un comando ni el uso de un objeto. Declara la API 1.56 o una posterior: una versión anterior oculta al plugin los encantamientos inactivos, y podrían perderse al editar. Para editar un menú con seguimiento, declara la API 1.174 o una posterior.
+
+```calx
+import calcite.{AbiError, Inventory, Player, RegionCtx}
+import calcite.items.{new_item}
+import calcite.storage_plan.{InventoryEdit}
+
+/// Takes the whole price or nothing.
+pub fn charge(ctx: RegionCtx, player: Player, price: u32) -> bool ! AbiError {
+    var bag = try InventoryEdit.of_player(ctx, player)
+    if (try bag.take(ctx, try new_item("emerald"), price)) != price { return false }
+    _ = try bag.apply(ctx)
+    return true
+}
+
+/// Puts bread in a container. Returns how much went in.
+pub fn restock(ctx: RegionCtx, chest: Inventory) -> u32 ! AbiError {
+    var edit = try InventoryEdit.read(ctx, chest)
+    let put = try edit.add(ctx, try new_item("bread"), 200)
+    _ = try edit.apply(ctx)
+    return put
+}
+```
+
+| Método | Qué hace |
+| --- | --- |
+| `add(ctx, item, n)` | Coloca los objetos primero en las pilas que coincidan y después en ranuras vacías. Devuelve cuántos ha colocado. |
+| `take(ctx, item, n)`, `take_anywhere(ctx, item, n)` | Retira los objetos que coincidan en el orden de las ranuras. Devuelve cuántos ha retirado. Solo `take_anywhere` mira también la armadura y la mano secundaria. |
+| `clear_type(id)`, `clear_exact(ctx, item)` | Vacía las ranuras con este objeto, sean cuales sean sus datos, o solo aquellas cuya pila entera es igual, incluida la cantidad. |
+| `clear()`, `clear_storage()` | Vacía todas las ranuras o todas las de almacenamiento. |
+| `set(slot, stack)`, `set_contents(stacks)`, `set_storage_contents(stacks)` | Sustituye una ranura, todas o solo las de almacenamiento. Una lista más corta vacía el resto. Una más larga falla con `bad_argument`. |
+| `stack(slot)`, `contents()`, `storage_contents()`, `stock(ctx, item)` | Lee el inventario con los cambios previstos. |
+
+El almacenamiento son las ranuras 0 a 35 de un jugador y todas las de cualquier otro inventario. `add`, `take`, `clear_type`, `clear_exact` y `stock` se limitan a él. Los objetos coinciden y se apilan como en `StoragePlan`. Una pila mayor de lo que permite su objeto se queda como está hasta que se retira algo de ella. `of_player` reserva las cinco últimas ranuras para el equipo. Solo un plan de `of_player` permite usar `transaction()`. Por defecto, `read` trata todas las ranuras como almacenamiento, incluso las 41 de una tolva abierta. Pasa `storage` para indicar cuántas de las primeras ranuras son de almacenamiento y `maximum` para limitar las pilas que forma `add`.
+
+`apply` escribe todas las ranuras modificadas o ninguna. Falla con `conflict` si esta llamada ha cambiado alguna desde que se leyó, con `denied` para un inventario de solo lectura y con `bad_argument` para un objeto vinculado que no puede ir ahí. Una edición de una llamada anterior falla con `stale_handle`. Si el servidor rechaza una escritura en el inventario de un jugador después de haber aceptado otra, `apply` entra en pánico. Eso detiene el manejador, descarta todo lo que cambió y cuenta como un [fallo](capabilities-and-budgets.md#faults) del plugin, así que planifica un objeto vinculado solo para su dueño. Si necesitas un comprobante, pasa `transaction()` a `player_item_transaction`.
+
+Si falla una escritura en un menú con seguimiento, el servidor descarta la edición. `inventory_size` e `inventory_get` devuelven entonces `conflict` para ese identificador si el plugin declara la API 1.174 o una posterior. Un plugin más antiguo sigue leyendo las pilas descartadas. Inicia otra edición en una llamada posterior.
+
+No muevas objetos entre un jugador y un contenedor en `"container_open"`. Si el contenedor no se abre, sus cambios se descartan y los del jugador no. Lo mismo ocurre con un contenedor virtual cuya pantalla se cierra antes. Para un contenedor que nadie está abriendo, usa [`Edit.set_slot`](worlds-and-blocks.md#put-items-back-into-a-container). Comprueba y cambia cada ranura por separado, así que puede aplicarse solo una parte de los cambios.
 
 ## Soltar objetos desde un comando {#dropping-items-from-a-command}
 

@@ -1674,6 +1674,25 @@ int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr,
 
 結果: `i64`. 照会時に返された正の番号です。
 
+## player_advancement
+
+1 つの進捗について、プレイヤーの現在の達成状況を読み取ります。ライブ呼び出しでは、その呼び出しが直前に与えたり取り消したりした分も含みます。ID の形式が正しくない場合は `bad_argument`、進捗が存在しない場合は `not_found`、1 MiB を超える場合は `budget_exceeded`、プレイヤーの接続に届かない呼び出しでは `unsupported` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 588 | 1.171 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_advancement(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `id` | `str` | 進捗の ID。名前空間の既定値は `minecraft` です。 |
+
+結果: `bytes`. 文字列 `id`、バイトのフラグ `done`、リスト `criteria` を持つ、名前のない NBT 複合タグ。各達成基準は文字列 `name` を持つ複合タグで、プレイヤーが満たしていれば long の `obtained` も持ちます。値は 1970 年 UTC からのミリ秒です。ゲームは秒単位で保存するため、達成状況が読み込み直されるとミリ秒は失われます。今後のバージョンでフィールドが追加されることがあります。
+
 ## players_known
 
 オンラインかどうかに関係なく、このサーバーにセーブデータがある全員。ファイル名を読むため、誰かが求めた一覧のためのもので、毎 tick 呼ぶものではありません。初めて来たプレイヤーは、保存されるまで含まれません。

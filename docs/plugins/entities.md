@@ -261,6 +261,73 @@ Use `BeeTimers.read` and `BeeEdit` for bees. Setting `nectar` to `true` resets `
 | `MobTimer` | `live_mob_timer` | `live_mob_timer_set` |
 | `BeeTimers` | `live_bee_timers` | `live_bee_timers_edit` |
 
+## Mob states
+
+Since API 1.175, `calcite.mob_states` reads and changes what mobs are doing. Access and protection work as for [mob timers](#mob-timers). A change acts at once, as if the mob's own AI had made it. With AI on, the next tick can change it again. A mob with `NoAI` keeps its pose, but its counts still run. In this example a panda sits down and sneezes about half a second later.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.mob_states.{PandaEdit, PandaState}
+
+pub fn sneeze_soon(ctx: LiveCtx, panda: Entity) ! AbiError {
+    let now = try PandaState.read(ctx, panda)
+    if now.rolling or now.sneezing { return }
+    let edit = PandaEdit { sitting: some(true), sneezing: some(true), sneeze_ticks: some(10) }
+    try edit.apply(ctx, panda)
+}
+```
+
+`PandaEdit` and `FoxEdit` change only the fields you choose. Pass a `LIVE_FIELD_*` from the table to `MobState`. For example, `MobState.turn(ctx, cat, LIVE_FIELD_LYING, true)` lays a cat down. `is_on` reads whether one is on, and `count` reads a number.
+
+| Mob | Read and change | Read only |
+| --- | --- | --- |
+| Panda | `PandaState`, `PandaEdit` | |
+| Fox | `FoxState`, `FoxEdit` | |
+| Sniffer | `SnifferState` | |
+| Copper golem | `GolemState` | `LIVE_FIELD_SHEARABLE` |
+| Llama | `Caravan` | `LIVE_FIELD_MAX_TEMPER` |
+| Allay | `AllayDance` | |
+| Bat | `bat_flight`, `fly_bat`, `LIVE_FIELD_RESTING` | |
+| Dolphin | `dolphin_treasure`, `lead_dolphin` | |
+| Frog | `frog_tongue`, `aim_frog_tongue` | |
+| Cat | `LIVE_FIELD_LYING`, `LIVE_FIELD_HEAD_UP` | |
+| Wolf | `LIVE_FIELD_INTERESTED` | `LIVE_FIELD_WET` |
+| Horse, donkey, mule, undead horse | `LIVE_FIELD_REARING` | `LIVE_FIELD_MAX_TEMPER` |
+| Polar bear | `LIVE_FIELD_REARING` | |
+| Camel | `LIVE_FIELD_DASHING` | `LIVE_FIELD_MAX_TEMPER` |
+| Nautilus | `LIVE_FIELD_DASHING` | |
+| Axolotl | `LIVE_FIELD_PLAYING_DEAD` | |
+| Strider | `LIVE_FIELD_SHIVERING` | |
+| Turtle | | `LIVE_FIELD_GOING_HOME`, `LIVE_FIELD_LAYING_EGG` |
+| Cod, salmon, tropical fish | | `School` |
+| Sheep, mooshroom, bogged, snow golem | | `LIVE_FIELD_SHEARABLE` |
+| Sulfur cube | | `LIVE_FIELD_SHEARABLE`, `LIVE_FIELD_CAN_EXPLODE` |
+| Any mob | `LIVE_FIELD_AGGRESSIVE` | `mob_target`, `LIVE_FIELD_GONE_IN_PEACEFUL` |
+| Enderman | `LIVE_FIELD_SCREAMING`, `LIVE_FIELD_STARED_AT` | |
+| Guardian | `Laser` | `LIVE_FIELD_MOVING` |
+| Evoker | `Spell`, `wololo_target`, `set_wololo_target` | |
+| Illusioner | `Spell` | |
+| Witch | `LIVE_FIELD_DRINKING_TICKS` | `LIVE_FIELD_DRINKING` |
+| Witch, illagers, ravager | `LIVE_FIELD_CELEBRATING`, `LIVE_FIELD_TICKS_OUTSIDE_RAID` | |
+| Piglin | `dance_piglin`, `stop_piglin`, `LIVE_FIELD_DANCE_TICKS`, `LIVE_FIELD_CHARGING` | |
+| Pillager, vex, ghast | `LIVE_FIELD_CHARGING` | |
+| Wither | `WitherHead`, `LIVE_FIELD_PORTALS` | |
+| Creaking | | `LIVE_FIELD_ACTIVE` |
+
+A panda stops rolling after 32 ticks, and eats only while it sits and holds something. A fox with AI and no living target stops crouching and tilting its head on its next tick. An axolotl with AI plays dead for 200 ticks. A horse stays on its hind legs until you turn `LIVE_FIELD_REARING` off, someone mounts it or it rears by itself. Turning `LIVE_FIELD_DASHING` on starts the cooldown but gives no push. Use `live_entity_motion` for that. `SnifferState.Digging` drops a seed after 120 ticks. `GolemState` only moves a copper golem's arms, not the items.
+
+To dance, an allay needs its AI and a jukebox less than 10 blocks away. The jukebox doesn't have to be playing. `AllayDance.start` gives `bad_argument` for any other block, and `conflict` for an allay without AI or in a panic. The allay stops by itself once the jukebox stops playing, breaks or is too far away.
+
+`Caravan.join` takes a llama out of its caravan and puts it right behind another. It gives `conflict` if there's a llama there already, and `bad_argument` if the caravan would become a ring. If any of the llamas that change is protected, nothing changes. Joining doesn't set a llama walking. One that already follows a caravan goes on behind its new head while the llama at the front is on a lead.
+
+A bat often picks another block by itself, so call `fly_bat` each tick to lead it. `aim_frog_tongue` only points the tongue and eats nothing. A dolphin that's fed looks for a new treasure as it sets out.
+
+A guardian's attack counts from -10. Its laser comes on at 0 and hits at 80, or at 60 for an elder guardian. `Laser.set_ticks` moves the attack on or back, and `Laser.turn` only shows or hides the laser. Without a target, setting the ticks or turning the laser on gives `conflict`. A witch's `LIVE_FIELD_DRINKING_TICKS` can change only while it drinks.
+
+`Spell.show` raises an illager's arms in the spell's color and casts nothing. `set_wololo_target` takes a living sheep and counts only while the evoker casts that spell. A piglin stops dancing early if it finds something to fight. A wither's side heads shoot at whom you aim them at while they're in sight within 30 blocks. Its middle head goes back to the wither's own target on the next tick.
+
+`mob_target` gives none for a target the mob can no longer attack, such as a player who switched to creative mode. A wither goes through portals only once you turn `LIVE_FIELD_PORTALS` on. That isn't saved, so it's off again when the wither comes out on the other side.
+
 ## Calls
 
 Every call that takes an entity can also fail with `stale_handle` for one that's gone and `bad_handle` for a handle that isn't an entity's. The calls that change something need `world_write`, and an entity a call spawns can be changed later in that same call.

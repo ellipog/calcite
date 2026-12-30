@@ -261,6 +261,73 @@ pub fn adjust_fuse(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
 | `MobTimer` | `live_mob_timer` | `live_mob_timer_set` |
 | `BeeTimers` | `live_bee_timers` | `live_bee_timers_edit` |
 
+## 生物状态 {#mob-states}
+
+自 API 1.175 起，`calcite.mob_states` 可以读取和更改生物正在做什么。访问权限和保护规则与[生物计时](#mob-timers)相同。更改立即生效，就像由生物自身的 AI 作出的一样。启用 AI 时，下一刻可能再次改变它。带有 `NoAI` 的生物会保持姿势，但计数仍会继续。下例让熊猫坐下，约半秒后打喷嚏。
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.mob_states.{PandaEdit, PandaState}
+
+pub fn sneeze_soon(ctx: LiveCtx, panda: Entity) ! AbiError {
+    let now = try PandaState.read(ctx, panda)
+    if now.rolling or now.sneezing { return }
+    let edit = PandaEdit { sitting: some(true), sneezing: some(true), sneeze_ticks: some(10) }
+    try edit.apply(ctx, panda)
+}
+```
+
+`PandaEdit` 和 `FoxEdit` 只更改你选择的字段。把表中的 `LIVE_FIELD_*` 传给 `MobState`，例如 `MobState.turn(ctx, cat, LIVE_FIELD_LYING, true)` 会让猫躺下。`is_on` 读取是否开启，`count` 读取数值。
+
+| 生物 | 可读取和更改 | 仅可读取 |
+| --- | --- | --- |
+| 熊猫 | `PandaState`, `PandaEdit` | |
+| 狐狸 | `FoxState`, `FoxEdit` | |
+| 嗅探兽 | `SnifferState` | |
+| 铜傀儡 | `GolemState` | `LIVE_FIELD_SHEARABLE` |
+| 羊驼 | `Caravan` | `LIVE_FIELD_MAX_TEMPER` |
+| 悦灵 | `AllayDance` | |
+| 蝙蝠 | `bat_flight`, `fly_bat`, `LIVE_FIELD_RESTING` | |
+| 海豚 | `dolphin_treasure`, `lead_dolphin` | |
+| 青蛙 | `frog_tongue`, `aim_frog_tongue` | |
+| 猫 | `LIVE_FIELD_LYING`, `LIVE_FIELD_HEAD_UP` | |
+| 狼 | `LIVE_FIELD_INTERESTED` | `LIVE_FIELD_WET` |
+| 马、驴、骡、亡灵马 | `LIVE_FIELD_REARING` | `LIVE_FIELD_MAX_TEMPER` |
+| 北极熊 | `LIVE_FIELD_REARING` | |
+| 骆驼 | `LIVE_FIELD_DASHING` | `LIVE_FIELD_MAX_TEMPER` |
+| 鹦鹉螺 | `LIVE_FIELD_DASHING` | |
+| 美西螈 | `LIVE_FIELD_PLAYING_DEAD` | |
+| 炽足兽 | `LIVE_FIELD_SHIVERING` | |
+| 海龟 | | `LIVE_FIELD_GOING_HOME`, `LIVE_FIELD_LAYING_EGG` |
+| 鳕鱼、鲑鱼、热带鱼 | | `School` |
+| 绵羊、哞菇、沼骸、雪傀儡 | | `LIVE_FIELD_SHEARABLE` |
+| 硫方怪 | | `LIVE_FIELD_SHEARABLE`, `LIVE_FIELD_CAN_EXPLODE` |
+| 任何生物 | `LIVE_FIELD_AGGRESSIVE` | `mob_target`, `LIVE_FIELD_GONE_IN_PEACEFUL` |
+| 末影人 | `LIVE_FIELD_SCREAMING`, `LIVE_FIELD_STARED_AT` | |
+| 守卫者 | `Laser` | `LIVE_FIELD_MOVING` |
+| 唤魔者 | `Spell`, `wololo_target`, `set_wololo_target` | |
+| 幻术师 | `Spell` | |
+| 女巫 | `LIVE_FIELD_DRINKING_TICKS` | `LIVE_FIELD_DRINKING` |
+| 女巫、灾厄村民、劫掠兽 | `LIVE_FIELD_CELEBRATING`, `LIVE_FIELD_TICKS_OUTSIDE_RAID` | |
+| 猪灵 | `dance_piglin`, `stop_piglin`, `LIVE_FIELD_DANCE_TICKS`, `LIVE_FIELD_CHARGING` | |
+| 掠夺者、恼鬼、恶魂 | `LIVE_FIELD_CHARGING` | |
+| 凋灵 | `WitherHead`, `LIVE_FIELD_PORTALS` | |
+| 嘎枝 | | `LIVE_FIELD_ACTIVE` |
+
+熊猫打滚 32 刻后停止，并且只在坐着且拿着东西时进食。启用 AI 且没有存活目标的狐狸会在下一刻停止伏低身子和歪头。启用 AI 的美西螈会装死 200 刻。马会一直用后腿站立，直到你关闭 `LIVE_FIELD_REARING`、有人骑上它或它自行扬起前蹄。开启 `LIVE_FIELD_DASHING` 会开始冷却，但不会推动它。要推动它，请使用 `live_entity_motion`。`SnifferState.Digging` 会在 120 刻后掉落种子。`GolemState` 只会让铜傀儡活动手臂，不会移动物品。
+
+悦灵跳舞需要启用 AI，并且距离不到 10 格处有唱片机。唱片机不必正在播放。`AllayDance.start` 对其他方块返回 `bad_argument`，对禁用 AI 或处于恐慌中的悦灵返回 `conflict`。唱片机停止播放、被破坏或距离过远时，悦灵会自行停下。
+
+`Caravan.join` 让羊驼离开原来的商队，直接排到另一只羊驼后面。如果那里已有羊驼，返回 `conflict`；如果商队会连成一圈，返回 `bad_argument`。只要其中一只会改变的羊驼受到保护，就什么都不会改变。加入商队不会让羊驼开始走动。已经跟着商队行走的羊驼会继续跟在新的前一只后面，前提是最前面的羊驼拴着拴绳。
+
+蝙蝠经常自行选择另一个方块，因此要引导它，请每一刻都调用 `fly_bat`。`aim_frog_tongue` 只会让舌头对准目标，不会吃掉任何东西。被喂食的海豚出发时会寻找新的宝藏。
+
+守卫者的攻击从 -10 开始计数。激光在 0 时开启，在 80 时命中，远古守卫者为 60。`Laser.set_ticks` 会把攻击提前或推后，`Laser.turn` 只会显示或隐藏激光。没有目标时，设置刻数或开启激光会返回 `conflict`。女巫的 `LIVE_FIELD_DRINKING_TICKS` 只能在它喝药水时更改。
+
+`Spell.show` 会让灾厄村民以法术的颜色抬起双臂，不会真正施法。`set_wololo_target` 接受存活的绵羊，只在唤魔者施放该法术期间有效。猪灵找到战斗对象时会提前停止跳舞。凋灵两侧的头颅会向你指定的目标射击，前提是目标在 30 格内且可见。中间的头颅会在下一刻恢复为凋灵自己的目标。
+
+如果生物已不能攻击其目标，例如玩家切换到了创造模式，`mob_target` 会返回 none。只有开启 `LIVE_FIELD_PORTALS` 后，凋灵才会穿过传送门。此设置不会保存，因此凋灵从另一侧出来后会恢复为关闭。
+
 ## 调用 {#calls}
 
 每个接受实体的调用在实体已不存在时还可能以 `stale_handle` 失败，在句柄不是实体句柄时还可能以 `bad_handle` 失败。进行更改的调用需要 `world_write`。一次调用中生成的实体，可以在同一次调用的后面部分更改。

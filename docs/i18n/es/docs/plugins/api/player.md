@@ -1674,6 +1674,25 @@ int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr,
 
 Resultado: `i64`. El número positivo que devuelve la consulta.
 
+## player_advancement
+
+Lee el estado actual del jugador en un progreso. En una llamada en vivo incluye lo que la propia llamada acaba de conceder o retirar. Devuelve `bad_argument` si el ID no es válido, `not_found` si el progreso no existe, `budget_exceeded` si supera 1 MiB y `unsupported` en una llamada sin acceso a la conexión del jugador.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 588 | 1.171 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_advancement(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `id` | `str` | El ID del progreso. El espacio de nombres predeterminado es `minecraft`. |
+
+Resultado: `bytes`. Un compuesto NBT sin nombre con la cadena `id`, el indicador de tipo byte `done` y la lista `criteria`. Cada criterio es un compuesto con la cadena `name` y, si el jugador lo tiene, el long `obtained` en milisegundos desde 1970 UTC. El juego guarda segundos enteros, así que los milisegundos se pierden cuando el estado se vuelve a cargar. Las versiones posteriores pueden añadir campos.
+
 ## players_known
 
 Todos los que tienen datos guardados en este servidor, conectados o no. Lee los nombres de los archivos, así que es para una lista que alguien ha pedido y no para cada tick. Un jugador que está aquí por primera vez no aparece hasta que se guarda.

@@ -123,7 +123,8 @@ pub fn ready(ctx: GlobalCtx, e: Event) ! AbiError {
 | `player_experience(player)` | En `ExperienceStatus` med bekräftad `level`, mätarandel `progress` och lagrad `total` (`XpTotal`) när återanropet började. Väntande ändringar från `player_give_experience` är uteslutna. | `wrong_phase` om ögonblicksbilden inte är tillgänglig. `out_of_region`, `stale_handle`. |
 | `player_enchantment_seed(player)` | Fröet som ett förtrollningsbord gör den här spelarens erbjudanden av, som det var när återanropet började. | `wrong_phase` om ögonblicksbilden inte är tillgänglig. `out_of_region`, `stale_handle`. |
 | `player_advancement_done(player, id)` | Om spelaren har slutfört ett framsteg som `minecraft:story/root`. Bara ett känt, ofullständigt framsteg returnerar `false`. | `bad_argument` för ett ogiltigt id, `not_found` för ett okänt framsteg. `wrong_phase` om ögonblicksbilden inte är tillgänglig. `out_of_region`, `stale_handle`. |
-| `advancement_ids()`, `advancement_read(id)` | Alla framstegs id, och vad ett av dem är: namn, kriterier och krav, var i sitt träd det är och hur det visas. Bara i serveromfånget, med `whole_world`. | `not_found` för ett okänt framsteg, `wrong_phase` i andra omfång. |
+| `player_advancement(player, id)` | Hur långt spelaren har kommit i ett framsteg, med tidpunkten för varje kriterium. `AdvancementProgress.read` tolkar det: se [Framsteg](#advancements). | `bad_argument`, `not_found`, `budget_exceeded`, `unsupported`, `out_of_region`, `stale_handle`. |
+| `advancement_ids()`, `advancement_read(id)` | Alla framstegs id, och vad ett av dem är: namn, kriterier och krav, var i sitt träd det är och hur det visas. Bara i serveromfånget, med `whole_world`. I en region säger `advancement_list` och `advancement_info` samma sak: se [Framsteg](#advancements). | `not_found` för ett okänt framsteg, `wrong_phase` i andra omfång. |
 | `advancement_load(id, json, keep)`, `advancement_remove(id)` | Att lägga till ett framsteg medan servern körs, och att ta bort det ur det som världen behåller. Det finns där genast, så ett anrop kan lägga till det, ge det och ta bort det igen, och spelaren ser aviseringen. Det försvinner vid `/reload` eller en omstart, om inte `keep` lät världen behålla det. Bara i serveromfånget, med `whole_world` och `world_write`. | `conflict` när id:t är upptaget, `bad_argument` när det inte är ett framsteg, `wrong_phase` i andra omfång. |
 | `player_advancement_read(player, id)`, `player_advancement_change(player, id, criterion, grant)` | Hur långt spelaren har kommit med ett framsteg, med när varje kriterium uppnåddes, och att ge eller ta tillbaka ett kriterium. Bara i serveromfånget, med `whole_world`. | `not_found` för ett okänt framsteg, `stale_handle`, `wrong_phase` i andra omfång. |
 | `player_entity(player)` | Spelarens `Entity`, för `entity_snapshot`. Att återuppstå, byta värld eller lämna gör den inaktuell. | `unsupported` innan spelarens entitet finns. `out_of_region`, `stale_handle`. |
@@ -166,6 +167,30 @@ pub fn highlighted(ctx: RegionCtx, player: Player, id: String) -> bool? ! AbiErr
 Om `recipeBook` saknas blir resultatet `none`. En tom bok har två tomma mängder. `known` innehåller recepten som spelaren har lärt sig och `highlighted` de som fortfarande är markerade för visning. Båda bevarar den sparade ordningen på ID:n med namnrymd. Efter en omladdning kan båda innehålla ID:n för borttagna recept. Att spelaren kan ett recept innebär inte att spelaren kan tillverka föremålet.
 
 För `crafting`, `furnace`, `blast_furnace` och `smoker` visar `open` och `filtering` om fliken är öppen och om spelaren har valt att bara visa recept som går att använda nu.
+
+## Framsteg {#advancements}
+
+`calcite.advancements` läser de framsteg som servern har laddat, efter att alla datapaket har tillämpats, och hur långt en spelare har kommit i ett av dem. Använd det i ett region-, server- eller liveanrop med API 1.171.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.advancements.{Advancement, AdvancementProgress}
+
+pub fn to_go(ctx: RegionCtx, player: Player) -> String ! AbiError {
+    let goal = try Advancement.read(ctx, "minecraft:adventure/adventuring_time")
+    let progress = try AdvancementProgress.read(ctx, player, goal.id)
+    if progress.done { return String("Done") }
+    return "{progress.remaining().len()} of {goal.criteria.len()} criteria to go"
+}
+```
+
+`Advancement.ids(ctx)` listar id:t för varje laddat framsteg, även receptens. `Advancement.read` ger framstegets `name` så som chatten visar det, dess `criteria` och dess plats i trädet med `parent`, `root` och direkta `children`. `requirements` har grupper av kriterier, och spelaren behöver ett ur varje. `display` är `none` om framsteget aldrig visas. `root` är `none` om en föregångare inte är laddad.
+
+`AdvancementProgress.read` anger med `done` om spelaren är klar. `awarded()` och `remaining()` delar upp kriterierna, och `obtained(criterion)` ger tidpunkten i millisekunder sedan 1970 UTC. Spelet sparar hela sekunder, så millisekunderna försvinner när spelaren ansluter igen eller datapaketen laddas om. Båda resultaten är kopior. Läs dem igen efter en ändring.
+
+Ett okänt framsteg ger `not_found` och ett felaktigt id ger `bad_argument`. Ett resultat över 1 MiB ger `budget_exceeded`, och ett anrop som inte når serverns data eller spelarens anslutning ger `unsupported`. Anropen bakom detta är `advancement_list`, `advancement_info` och `player_advancement`.
+
+En native plugin kan också ändra läget i sin [liveinstans](live-instance.md#players). Där ger `progress.award(ctx, criterion)` spelaren ett kriterium och `progress.revoke(ctx, criterion)` tar tillbaka det. Båda returnerar om något ändrades. Belöningar finns kvar när ett kriterium tas tillbaka.
 
 ## Ändra en spelare {#changing-a-player}
 

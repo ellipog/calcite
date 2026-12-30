@@ -1,0 +1,170 @@
+/// Rolling limits charged in the transaction that saves a forum change.
+module directory.forum_limits
+
+import directory.live_db.{LiveDb}
+import plugin.directory_handover.{Owner}
+import std.sqlite.{Database, SqliteError, Value}
+
+const HOUR: i64 = 3600
+const DAY: i64 = 86400
+const WEEK: i64 = 7 * DAY
+
+pub struct Retry {
+    pub seconds: i64
+    pub shared: bool
+}
+
+/// Keep the old minute log. Import existing contributors and recent posts only once, so
+/// restarting never charges a post twice or restores an erased account's counters.
+pub fn prepare_limits(db: Database) ! SqliteError {
+    let upgrade = try db.query_one(#"
+        SELECT 1 FROM sqlite_schema WHERE name='forum_posts'
+        AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='forum_contributors')
+        "#) != none
+    let seed = if upgrade {
+        #"
+        INSERT INTO forum_contributors(provider,account,first_post)
+            SELECT provider,account,min(created) FROM forum_posts WHERE account<>'' GROUP BY provider,account;
+        INSERT INTO forum_post_times(provider,account,at)
+            SELECT provider,account,created FROM forum_posts WHERE account<>'' AND created>unixepoch()-86400;
+        "#
+    } else { "" }
+    // Earlier logs didn't record the writer's role. Keep those charges as ordinary posts.
+    let role = if try db.query_one("SELECT 1 FROM pragma_table_info('forum_post_times') WHERE name='admin'") == none {
+        "ALTER TABLE forum_post_times ADD COLUMN admin INTEGER NOT NULL DEFAULT 0;"
+    } else { "" }
+    try db.execute_script(#"
+        SAVEPOINT forum_limits;
+        CREATE TABLE IF NOT EXISTS forum_changes (
+            provider TEXT NOT NULL,
+            account TEXT NOT NULL,
+            at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS forum_changes_by_account ON forum_changes(provider,account,at);
+        CREATE INDEX IF NOT EXISTS forum_changes_by_time ON forum_changes(at);
+        CREATE TABLE IF NOT EXISTS forum_contributors (
+            provider TEXT NOT NULL,
+            account TEXT NOT NULL,
+            first_post INTEGER NOT NULL,
+            PRIMARY KEY(provider,account)
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS forum_post_times (
+            provider TEXT NOT NULL,
+            account TEXT NOT NULL,
+            at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS forum_post_times_by_account ON forum_post_times(provider,account,at);
+        CREATE INDEX IF NOT EXISTS forum_post_times_by_time ON forum_post_times(at);
+        #{role}
+        #{seed}
+        RELEASE forum_limits;
+        "#)
+}
+
+// Of the latest `cap` entries, the oldest must expire before another can be added.
+// The index lookup stops there even if an older version allowed many more posts.
+fn wait_for(db: LiveDb, table: str, who: Owner, now: i64, window: i64, cap: i64) -> i64 ! SqliteError {
+    let row = try db.query_one(#"
+        SELECT at FROM #{table} WHERE provider=? AND account=? AND at>?
+        ORDER BY at DESC LIMIT 1 OFFSET ?
+        "#, [Value.Text(who.provider.copy()), Value.Text(who.account.copy()), Value.Int(now - window), Value.Int(cap - 1)]) else return 0
+    return (row[0].as_int() ?? now) - now + window
+}
+
+// Charge posts according to the author's status when written. Look up blocks at request
+// time so blocking an account immediately frees its slots without losing its personal log.
+fn shared_wait(db: LiveDb, now: i64, window: i64, cap: i64, newcomers: bool) -> i64 ! SqliteError {
+    let filter = if newcomers {
+        "AND p.at < (SELECT first_post FROM forum_contributors c WHERE c.provider=p.provider AND c.account=p.account) + {WEEK}"
+    } else { String() }
+    let row = try db.query_one(#"
+        SELECT p.at FROM forum_post_times p WHERE p.at>? AND p.admin=0
+        AND NOT EXISTS(SELECT 1 FROM forum_blocks b WHERE b.provider=p.provider AND b.account=p.account)
+        #{filter}
+        ORDER BY p.at DESC LIMIT 1 OFFSET ?
+        "#, [Value.Int(now - window), Value.Int(cap - 1)]) else return 0
+    return (row[0].as_int() ?? now) - now + window
+}
+
+// After a quiet period don't make the next writer clear the whole backlog. Old rows don't
+// count even while they wait to be swept. Only constant table names enter these statements.
+fn sweep(db: LiveDb, table: str, cutoff: i64) ! SqliteError {
+    _ = try db.execute("DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE at<=? ORDER BY at LIMIT 64)", [Value.Int(cutoff)])
+}
+
+fn record_change(db: LiveDb, who: Owner, now: i64) ! SqliteError {
+    try sweep(db, "forum_changes", now - 60)
+    try sweep(db, "forum_post_times", now - DAY)
+    _ = try db.execute("INSERT INTO forum_changes(provider,account,at) VALUES(?,?,?)", [Value.Text(who.provider.copy()), Value.Text(who.account.copy()), Value.Int(now)])
+}
+
+/// Seconds to retry a non-post change, or none when charged. The caller skips idempotent
+/// retries and moderation and rolls back the charge if the change fails.
+pub fn charge_change(db: LiveDb, who: Owner, now: i64) -> i64? ! SqliteError {
+    let retry = try wait_for(db, "forum_changes", who, now, 60, 20)
+    if retry > 0 { return some(retry) }
+    try record_change(db, who, now)
+    return none
+}
+
+/// A new thread or reply counts as both a post and a change. Only posts by non-admins
+/// use the forum's shared allowance, of which first-week contributors can use half.
+pub fn charge_post(db: LiveDb, who: Owner, now: i64, admin: bool) -> Retry? ! SqliteError {
+    var personal = try wait_for(db, "forum_changes", who, now, 60, 20)
+    var entry = [Value.Text(who.provider.copy()), Value.Text(who.account.copy())].to_list()
+    var new_for = WEEK
+    if let row = try db.query_one("SELECT first_post FROM forum_contributors WHERE provider=? AND account=?", entry) {
+        new_for = (row[0].as_int() ?? now) - now + WEEK
+        if new_for > 0 {
+            // The lower limits also expire at the end of the first week.
+            personal = personal.max((try wait_for(db, "forum_post_times", who, now, HOUR, 5)).min(new_for))
+            personal = personal.max((try wait_for(db, "forum_post_times", who, now, DAY, 20)).min(new_for))
+        }
+        personal = personal.max(try wait_for(db, "forum_post_times", who, now, HOUR, 30))
+        personal = personal.max(try wait_for(db, "forum_post_times", who, now, DAY, 100))
+    }
+    var retry = personal
+    if not admin {
+        // Count only posts still in the window when the preceding limit lifts. Even
+        // after an upgrade or mass unblock, at most 199 eligible posts then need
+        // a contributor lookup to check the first-week allowance.
+        let minute = try shared_wait(db, now + retry, 60, 20, false)
+        let hour = try shared_wait(db, now + retry, HOUR, 200, false)
+        retry += minute.max(hour)
+        if new_for > retry {
+            let first_minute = try shared_wait(db, now + retry, 60, 10, true)
+            let first_hour = try shared_wait(db, now + retry, HOUR, 100, true)
+            retry = (retry + first_minute.max(first_hour)).min(new_for)
+        }
+    }
+    if retry > 0 { return some(Retry { seconds: retry, shared: retry > personal }) }
+
+    try record_change(db, who, now)
+    entry.push(Value.Int(now))
+    _ = try db.execute("INSERT INTO forum_contributors(provider,account,first_post) VALUES(?,?,?) ON CONFLICT DO NOTHING", entry)
+    entry.push(Value.Int(if admin { 1 } else { 0 }))
+    _ = try db.execute("INSERT INTO forum_post_times(provider,account,at,admin) VALUES(?,?,?,?)", entry)
+    return none
+}
+
+/// Whether removing this account's remaining forum history deleted any limit records.
+pub fn erase_limits(db: LiveDb, who: Owner) -> bool ! SqliteError {
+    var removed: usize = 0
+    for table in ["forum_changes", "forum_post_times", "forum_contributors"] {
+        removed += try db.execute("DELETE FROM {table} WHERE provider=? AND account=?", [Value.Text(who.provider.copy()), Value.Text(who.account.copy())])
+    }
+    return removed > 0
+}
+
+/// Check the text normalized by long_text. Include leading and trailing lines in both
+/// limits, and count Unicode whitespace as blank without changing indentation in code.
+pub fn body_ok(body: String) -> bool {
+    var lines: usize = 0
+    var blanks: usize = 0
+    for line in body.split("\n") {
+        lines += 1
+        blanks = if line.trim().is_empty() { blanks + 1 } else { 0 }
+        if lines > 100 or blanks > 2 { return false }
+    }
+    return lines > blanks
+}

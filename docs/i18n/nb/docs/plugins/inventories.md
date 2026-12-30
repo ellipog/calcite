@@ -48,8 +48,8 @@ Inventaret har 41 plasser. 0 til 8 er hotbaren, 9 til 35 er resten av hovedinven
 | Kall | Resultat | Mulige feil |
 | --- | --- | --- |
 | `player_inventory(player)` | Spillerens inventar. | `out_of_region`, `stale_handle`. |
-| `inventory_size(inventory)` | Antall plasser, 41. | `stale_handle` for et handle fra et annet kall eller en spiller som har logget ut. `out_of_region`. |
-| `inventory_get(inventory, slot)` | Stabelen på plassen som NBT, eller en tom bytesekvens hvis plassen er tom. | `bad_argument` for en plass etter 40. `stale_handle`, `out_of_region`. |
+| `inventory_size(inventory)` | Antall plasser, 41. | `stale_handle` for et handle fra et annet kall eller en spiller som har logget ut. `out_of_region`. `conflict` for en [forkastet menyredigering](#virtual-containers). |
+| `inventory_get(inventory, slot)` | Stabelen på plassen som NBT, eller en tom bytesekvens hvis plassen er tom. | `bad_argument` for en plass etter 40. `stale_handle`, `out_of_region`. `conflict` som i `inventory_size`. |
 | `inventory_set(inventory, slot, item)` | Legger en stabel på plassen eller tømmer den ved en tom bytesekvens. Krever `world_write`. | `bad_argument` for en plass etter 40, en stabel uten `id` som streng eller komponenter som ikke passer med kodekene. `bad_layout` hvis `item` ikke er NBT. `conflict` etter `player_drop_slot`, `player_drop_stack`, `player_grant_items` eller `player_item_transaction` i samme kall. `stale_handle`, `out_of_region`. |
 
 Disse kallene virker også på andre inventarer. Inventaret en håndterer for `"container_open"` får, kan endres. De fra `"inventory_click"`, `"virtual_menu"` og `"container_close"` er skrivebeskyttet, så `inventory_set` gir `denied`. En [virtuell beholder](#virtual-containers) kan brukes så lenge kallet som åpnet den, kjører. Alle disse har egne størrelser, så sjekk med `inventory_size`. Øyeblikksbildene for `reserved_loot` er skrivebeskyttet.
@@ -488,7 +488,7 @@ En plugin kan åpne et beholdervindu uten en blokk bak, for eksempel en meny med
 | `inventory_set_virtual_title(inventory, title)` | Endrer tittelen gjennom en slik redigering, uten å lukke vinduet. | `unsupported` for en ambolt eller en trakt. `denied` for et inventar som ikke er en redigering. |
 | `inventory_close_virtual(player, view)` | Lukker vinduet hvis det fortsatt er det som er åpent. | Som `inventory_edit_virtual`. |
 
-Hvis én skriving til en redigering feiler, forkastes hele redigeringen. I en meny med flere sider endrer du plassene og tittelen i samme redigering.
+Hvis én skriving til en redigering feiler, forkastes hele redigeringen. For en plugin som oppgir API 1.174 eller nyere, gir `inventory_size` og `inventory_get` deretter `conflict` for den. I en meny med flere sider endrer du plassene og tittelen i samme redigering.
 
 `"virtual_menu"` melder fra når vinduet er åpnet, når spilleren klikker, og når det er lukket. `/menu` åpner en rad med en smaragd i midten. Et klikk på den lukker menyen:
 
@@ -675,6 +675,49 @@ pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiEr
 `StorageQuote.Missing` viser hvor mye som mangler for hver kostnad i rekkefølge, og hopper over belønningene. `StorageQuote.Overflow` viser hvor mye som ikke fikk plass, i samme rekkefølge som belønningene. Begge beholder nuller. `StorageQuote.Fits` inkluderer tidligere endringer og inneholder `none` hvis det ikke er noen nettoendring.
 
 Beregningen lar planen stå uendret og reserverer ingenting. Kall `build` for å sjekke størrelsen på forespørselen. Send den for samme spiller og kontroller `player_item_sequence` senere. Byttet kan fortsatt mislykkes hvis innholdet på en plass har endret seg eller en belønning er bundet til en annen spiller.
+
+### Redigere et helt inventar {#editing-a-whole-inventory}
+
+`InventoryEdit` i `calcite.storage_plan` planlegger endringer i alle plassene i ett inventar, og `apply` skriver dem i samme kall. Bruk `of_player` for de 41 plassene til en spiller og `read` for ethvert annet handle som kallet kan skrive til, for eksempel det i `"container_open"` eller det til en virtuell beholder. Den krever `world_write`, men verken en kommando eller bruk av en gjenstand. Oppgi API 1.56 eller nyere. En eldre versjon skjuler inaktive fortryllelser for pluginen, så de kan gå tapt ved en redigering. Oppgi API 1.174 eller nyere for å redigere en sporet meny.
+
+```calx
+import calcite.{AbiError, Inventory, Player, RegionCtx}
+import calcite.items.{new_item}
+import calcite.storage_plan.{InventoryEdit}
+
+/// Takes the whole price or nothing.
+pub fn charge(ctx: RegionCtx, player: Player, price: u32) -> bool ! AbiError {
+    var bag = try InventoryEdit.of_player(ctx, player)
+    if (try bag.take(ctx, try new_item("emerald"), price)) != price { return false }
+    _ = try bag.apply(ctx)
+    return true
+}
+
+/// Puts bread in a container. Returns how much went in.
+pub fn restock(ctx: RegionCtx, chest: Inventory) -> u32 ! AbiError {
+    var edit = try InventoryEdit.read(ctx, chest)
+    let put = try edit.add(ctx, try new_item("bread"), 200)
+    _ = try edit.apply(ctx)
+    return put
+}
+```
+
+| Metode | Hva den gjør |
+| --- | --- |
+| `add(ctx, item, n)` | Legger gjenstander på like stabler først og deretter på tomme plasser. Returnerer hvor mange som ble lagt inn. |
+| `take(ctx, item, n)`, `take_anywhere(ctx, item, n)` | Tar ut like gjenstander i plassrekkefølge. Returnerer hvor mange som ble tatt ut. Bare `take_anywhere` ser også på rustning og den andre hånden. |
+| `clear_type(id)`, `clear_exact(ctx, item)` | Tømmer plassene med denne gjenstanden uansett data, eller bare dem der hele stabelen er lik, også antallet. |
+| `clear()`, `clear_storage()` | Tømmer alle plasser, eller alle lagerplasser. |
+| `set(slot, stack)`, `set_contents(stacks)`, `set_storage_contents(stacks)` | Erstatter én plass, alle eller bare lagerplassene. En kortere liste tømmer resten. En lengre feiler med `bad_argument`. |
+| `stack(slot)`, `contents()`, `storage_contents()`, `stock(ctx, item)` | Leser inventaret med de planlagte endringene. |
+
+Lagerplasser er plassene 0 til 35 hos en spiller og alle plassene i andre inventarer. `add`, `take`, `clear_type`, `clear_exact` og `stock` holder seg til dem. Gjenstander sammenlignes og stables som i `StoragePlan`. En stabel som er større enn gjenstanden tillater, blir som den er til noe tas fra den. `of_player` setter av de fem siste plassene til utstyr. Bare en plan fra `of_player` kan brukes med `transaction()`. Som standard regner `read` alle plasser som lagringsplasser, også de 41 i en åpen trakt. Send med `storage` for å angi hvor mange av de første plassene som er lagerplasser, og `maximum` for å begrense stablene som `add` lager.
+
+`apply` skriver alle endrede plasser eller ingen. Den feiler med `conflict` hvis dette kallet har endret en av dem etter lesingen, med `denied` for et skrivebeskyttet inventar og med `bad_argument` for en bundet gjenstand som ikke kan ligge der. En redigering fra et tidligere kall feiler med `stale_handle`. Hvis serveren avviser en skriving til inventaret til en spiller etter at den har godtatt en tidligere, får `apply` panikk i stedet. Da stoppes behandleren, alt den har endret forkastes, og det teller som en [feil](capabilities-and-budgets.md#faults) i pluginen. Planlegg derfor en bundet gjenstand bare for eieren. Trenger du en kvittering, sender du `transaction()` til `player_item_transaction` i stedet.
+
+Hvis en skriving til en sporet meny mislykkes, forkaster serveren redigeringen. Da gir `inventory_size` og `inventory_get` feilen `conflict` for dette handlet hvis pluginen oppgir API 1.174 eller nyere. En eldre plugin leser fortsatt de forkastede stablene. Start en ny redigering i et senere kall.
+
+Ikke flytt gjenstander mellom en spiller og en beholder i `"container_open"`. Hvis beholderen ikke åpnes, forkastes endringene i den, men ikke spillerens. Det samme gjelder en virtuell beholder der skjermen lukkes først. For en beholder som ingen er i ferd med å åpne, bruker du [`Edit.set_slot`](worlds-and-blocks.md#put-items-back-into-a-container). Den kontrollerer og setter hver plass for seg, så det kan hende at bare en del av endringen trer i kraft.
 
 ## Kaste gjenstander med en kommando {#dropping-items-from-a-command}
 

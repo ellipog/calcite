@@ -1,0 +1,903 @@
+/// The agents' tools that write plugins (CAL-3708, D2780), for the level `full`: a plugin's source
+/// in `agents/plugins/<id>/`, the docs of the running version, a build to WebAssembly with the
+/// owner's own Calx, and putting it in `plugins/`. The management server's thread runs them, so they
+/// take no time from a tick, and a build has a thread of its own. `server.network` has the running
+/// server load what's been put in.
+module server.agent_plugins
+
+import plugin.bundle.{discover}
+import plugin.cache.{cache_directory, remove_cache_tree}
+import plugin.loader.{Notice, made_manifest}
+import plugin.manifest.{Manifest, id_problem}
+import server.agent_kit.{KIT_FOLDERS, KIT_SDK, kit_folder}
+import server.agent_mcp.{AgentAnswer, AgentCall, from_player}
+import server.agents.{AgentLevel}
+import std.bytes.{hex}
+import std.env.{os, variable}
+import std.fs.{FsError, Kind, absolute, copy, is_file, kind, list, make_dir_all, make_link, metadata, read, read_text, real_path, remove_dir_all, remove_file, rename, temp_dir, walk, write, write_text}
+import std.hash.{sha256}
+import std.json.{Json, parse}
+import std.panic.{isolate}
+import std.path.{file_name, file_stem, join, parent_dir}
+import std.process.{Command, Stdio, which}
+import std.thread.{Task, set_name as thread_name}
+import std.time.{Instant}
+
+/// The folder of the agents' plugins, in the server's own.
+pub const SOURCES: str = "agents/plugins"
+// What the server put in `plugins/` for them: a file for each ID, with the module's SHA-256.
+const LOADED: str = "agents/plugins/.loaded"
+// The last good build of each, and where they're built.
+const BUILT: str = "cache/agent-plugins/built"
+const STAGES: str = "cache/agent-plugins/build"
+const TOOLS: str = "cache/agent-plugins/tools"
+
+/// How long a build may take.
+pub const BUILD_MS: u64 = 300000
+const FILE_MAX: usize = 262144
+const FILES_MAX: usize = 200
+const PLUGINS_MAX: usize = 200
+const DEPTH_MAX: usize = 4
+const NAME_MAX: usize = 64
+const ERRORS_MAX: usize = 30
+const TEXT_MAX: usize = 2000
+const HITS_MAX: usize = 40
+const LINES_MAX: i64 = 400
+const READ_MAX: usize = 65536
+// What's kept of each plugin's notices, and of how many plugins.
+const NOTES_MAX: usize = 100
+const NOTED_MAX: usize = 256
+
+/// The tools here.
+pub fn is_plugin_call(tool: String) -> bool {
+    return tool == "create_plugin" or tool == "plugin_files" or tool == "read_plugin_file" or tool == "write_plugin_file" or tool == "delete_plugin_file" or tool == "search_plugin_docs" or tool == "read_plugin_docs" or tool == "build_plugin" or tool == "build_result" or tool == "load_plugin" or tool == "remove_plugin"
+}
+
+/// What the server's thread tells the agent where it can't do its part of `tool`, as `why` says.
+pub fn left_undone(tool: String, why: str) -> AgentAnswer {
+    return AgentAnswer.Failed(match tool {
+        "load_plugin" => "{why}. The build is in place and starts the next time the server does",
+        "remove_plugin" => "{why}. The plugin is removed and is gone the next time the server starts",
+        _ => "{why}, so nothing was done",
+    })
+}
+
+/// What came of a call: its answer, or that the server's thread answers it.
+pub enum PluginStep {
+    Answer(AgentAnswer)
+    Server
+}
+
+/// How a build went.
+pub struct Built {
+    pub plugin: String
+    pub ms: u64
+    pub bytes: usize = 0
+    /// The compiler's errors, and why there's no module where they don't say.
+    pub errors: List<Json> = []
+    pub more: usize = 0
+    pub why: String? = none
+}
+
+impl Built {
+    fn worked(self) -> bool {
+        return self.errors.is_empty() and self.why == none
+    }
+}
+
+/// The agents' plugins of the server in the folder `dir`.
+pub struct PluginDesk {
+    dir: String
+    // The `calx` to build with, and how long a build may take.
+    calx: String
+    build_ms: u64
+    // The plugin being built, since when, and where its result comes.
+    building: String = String()
+    since: Instant? = none
+    coming: Receiver<Built>? = none
+    last: Map<String, Built> = Map<String, Built>()
+}
+
+impl PluginDesk {
+    pub fn new(dir: String, calx: String, build_ms: u64 = BUILD_MS) -> PluginDesk {
+        return PluginDesk { dir: dir.copy(), calx: calx.copy(), build_ms: build_ms }
+    }
+
+    /// Runs `call`, for one of the tools here.
+    pub fn run(mut self, call: AgentCall) -> PluginStep {
+        return match self.step(call) {
+            ok(s) => s,
+            err(why) => PluginStep.Answer(AgentAnswer.Failed(why)),
+        }
+    }
+
+    fn step(mut self, call: AgentCall) -> PluginStep ! String {
+        let asked = call.arguments.copy()
+        if call.tool == "search_plugin_docs" { return PluginStep.Answer(AgentAnswer.Data(try search_docs(try kit_folder(self.dir.copy()), try text_in(asked, "contains")))) }
+        if call.tool == "read_plugin_docs" { return PluginStep.Answer(AgentAnswer.Data(try read_docs(try kit_folder(self.dir.copy()), asked))) }
+        if call.tool == "plugin_files" and asked.get(String("plugin")) == none { return PluginStep.Answer(AgentAnswer.Data(try self.all_plugins())) }
+        let id = try text_in(asked, "plugin")
+        if let why = id_problem(id.copy()) { fail why }
+        // The last two are the owner's own files in `plugins/`, which a manifest would be written over.
+        if id == "minecraft" or id == "calcite" or id == "sdk" or id == "capabilities" or id == "overrides" or bad_name(id.copy()) { fail "A plugin can't have the ID {id}" }
+        if call.tool == "create_plugin" { return PluginStep.Answer(AgentAnswer.Data(try self.create(id))) }
+        // Its source may be gone while what was made of it is still in `plugins/`.
+        if call.tool == "remove_plugin" { return try self.remove(id, asked) }
+        let folder = try self.source(id.copy())
+        return match call.tool {
+            "plugin_files" => PluginStep.Answer(AgentAnswer.Data(files_json(id, try files_of(folder)))),
+            "read_plugin_file" => {
+                let path = try place(folder.copy(), try text_in(asked, "path"))
+                let text = match read_text(path) {
+                    ok(some(t)) => t,
+                    ok(none) => fail String("The file isn't UTF-8"),
+                    err(e) => fail "The file can't be read: {e}",
+                }
+                PluginStep.Answer(AgentAnswer.Data(try lines_json(text, asked)))
+            },
+            "write_plugin_file" => {
+                let name = try text_in(asked, "path")
+                let text = try text_in(asked, "text")
+                try write_file(folder, name.copy(), text)
+                PluginStep.Answer(AgentAnswer.Data(parse(#"{"written":#{Json.Str(name)},"bytes":#{text.len()}}"#)!))
+            },
+            "delete_plugin_file" => {
+                let name = try text_in(asked, "path")
+                if let err(e) = remove_file(try place(folder, name.copy())) { fail "The file can't be deleted: {e}" }
+                PluginStep.Answer(AgentAnswer.Data(parse(#"{"deleted":#{Json.Str(name)}}"#)!))
+            },
+            "build_plugin" => PluginStep.Answer(AgentAnswer.Data(try self.build(id, folder))),
+            "build_result" => PluginStep.Answer(AgentAnswer.Data(try self.result(id))),
+            _ => {
+                try self.put_in(id)
+                PluginStep.Server
+            },
+        }
+    }
+
+    // The folder of plugin `id`'s source, which has to be there and be a folder of its own.
+    fn source(self, id: String) -> String ! String {
+        let folder = join(join(self.dir.copy(), SOURCES), id.copy())
+        return match kind(folder.copy()) {
+            ok(some(Kind.Dir)) => folder,
+            _ => fail "There's no plugin {id} of yours. create_plugin makes one, and plugin_files lists them",
+        }
+    }
+
+    fn all_plugins(self) -> Json ! String {
+        var out: List<Json> = []
+        for id in try names_in(join(self.dir.copy(), SOURCES)) {
+            let built = is_file(join(self.dir.copy(), "{BUILT}/{id}.wasm"))
+            let there = is_file(join(self.dir.copy(), "{LOADED}/{id}"))
+            out.push(parse(#"{"plugin":"#{id}","built":#{built},"in_plugins":#{there}}"#)!)
+        }
+        return parse(#"{"plugins":#{Json.Array(out)}}"#)!
+    }
+
+    fn create(self, id: String) -> Json ! String {
+        let top = join(self.dir.copy(), SOURCES)
+        let folder = join(top.copy(), id.copy())
+        match kind(folder.copy()) {
+            ok(none) => {},
+            ok(_) => fail "{id} is there already",
+            err(e) => fail "{folder}: {e}",
+        }
+        if (try names_in(top)).len() >= PLUGINS_MAX { fail "There are {PLUGINS_MAX} plugins already. Remove one first" }
+
+        if let err(e) = make_dir_all(folder.copy()) { fail "{folder}: {e}" }
+        if let err(e) = write_text(join(folder.copy(), "plugin.toml"), starter_manifest(id.copy())) { fail "{e}" }
+        if let err(e) = write_text(join(folder.copy(), "{id}.calx"), starter_source(id.copy())) { fail "{e}" }
+        return files_json(id, try files_of(folder))
+    }
+
+    // What in `plugins/` has the ID `id` and wasn't put there by these tools, or none.
+    fn other_with(self, id: String) -> String? {
+        let plugins = join(self.dir.copy(), "plugins")
+        let wasm = join(plugins.copy(), "{id}.wasm")
+        let (found, _) = discover(plugins)
+        for a in found {
+            let has = match a.manifest.copy() {
+                some(text) => match Manifest.parse(text) {
+                    ok(m) => m.id.copy(),
+                    err(_) => continue,
+                },
+                none => made_manifest(a.copy()).id.copy(),
+            }
+            if has != id { continue }
+            if a.path != wasm or not self.ours(id.copy(), "wasm") { return file_name(a.path.copy()) }
+        }
+        return if is_file(wasm) and not self.ours(id.copy(), "wasm") { some("{id}.wasm") } else { none }
+    }
+
+    // Whether `plugins/<id>.<ext>` is there and as these tools wrote it.
+    fn ours(self, id: String, ext: str) -> bool {
+        let ok(some(kept)) = read_text(join(self.dir.copy(), "{LOADED}/{id}")) else return false
+        let ok(bytes) = read(join(self.dir.copy(), "plugins/{id}.{ext}")) else return false
+        let digest = hex(sha256(bytes))
+        return kept.lines().any(|l| l == digest)
+    }
+
+    fn build(mut self, id: String, folder: String) -> Json ! String {
+        self.collect()
+        if self.coming != none { fail "{self.building} is being built. Ask for its result first" }
+        let sdk = join(try kit_folder(self.dir.copy()), KIT_SDK)
+        let results = Receiver<Built>()
+        let job = Building { id: id.copy(), folder: folder.copy(), dir: self.dir.copy(), calx: self.calx.copy(), build_ms: self.build_ms, sdk: sdk, out: results.sender() }
+        _ = self.last.remove(id.copy())
+        self.building = id.copy()
+        self.since = some(unsafe { Instant.now() })
+        self.coming = some(results)
+        _ = unsafe { Thread.spawn(job) }
+        return parse(#"{"plugin":"#{id}","state":"building"}"#)!
+    }
+
+    // Takes the result of the build under way, once there's one.
+    fn collect(mut self) {
+        var queue = self.coming.take() else return
+        let done = queue.next() else {
+            self.coming = some(queue)
+            return
+        }
+        self.last.insert(done.plugin.copy(), done)
+        self.building = String()
+        self.since = none
+    }
+
+    fn result(mut self, id: String) -> Json ! String {
+        self.collect()
+        if self.building == id {
+            let ms = if let s = self.since { unsafe { Instant.now() }.nanos_since(s) / 1000000 } else { 0 }
+            return parse(#"{"plugin":"#{id}","state":"building","ms":#{ms}}"#)!
+        }
+        if not self.last.contains(id.copy()) { fail "{id} hasn't been built since the server started. build_plugin builds it" }
+        let b = self.last[id.copy()].copy()
+        if b.worked() { return parse(#"{"plugin":"#{id}","state":"built","ms":#{b.ms},"bytes":#{b.bytes}}"#)! }
+        let why = if let w = b.why.copy() { Json.Str(w) } else { Json.Null }
+        return parse(#"{"plugin":"#{id}","state":"failed","ms":#{b.ms},"errors":#{Json.Array(b.errors.copy())},"more_errors":#{b.more},"why":#{why}}"#)!
+    }
+
+    // Puts plugin `id`'s last good build in `plugins/`, for the server's thread to load.
+    fn put_in(mut self, id: String) ! String {
+        self.collect()
+        if self.building == id { fail "{id} is being built. Ask for its result first" }
+        if let b = self.last.find(id.copy()) {
+            if not b.worked() { fail "{id}'s last build failed, so there's nothing new to load" }
+        }
+        let built = join(self.dir.copy(), "{BUILT}/{id}")
+        let ok(module_bytes) = read("{built}.wasm") else fail "{id} hasn't been built. build_plugin builds it"
+        let ok(manifest) = read("{built}.toml") else fail "{id} hasn't been built. build_plugin builds it"
+        // This reads all of `plugins/`, which the thread's other clients wait for.
+        if let other = self.other_with(id.copy()) { fail "The server has another plugin with the ID {id}, {other}, which is left alone" }
+        let there = join(self.dir.copy(), "plugins/{id}")
+        if is_file("{there}.toml") and not self.ours(id.copy(), "toml") { fail "plugins/{id}.toml is there already, and isn't yours" }
+        let mark = join(self.dir.copy(), "{LOADED}/{id}")
+        if let err(e) = make_dir_all(join(self.dir.copy(), "plugins")) { fail "plugins: {e}" }
+        if let err(e) = make_dir_all(join(self.dir.copy(), LOADED)) { fail "{LOADED}: {e}" }
+        // Noted before they're written, with those there now, so a stop in between leaves none of them
+        // unknown.
+        let digests = "{hex(sha256(module_bytes))}\n{hex(sha256(manifest))}\n"
+        let before = match read_text(mark.copy()) {
+            ok(some(t)) => t,
+            _ => String(),
+        }
+        if let err(e) = replace(mark.copy(), "{before}{digests}".to_bytes()) { fail "{LOADED}/{id}: {e}" }
+        if let err(e) = replace("{there}.toml", manifest) { fail "plugins/{id}.toml: {e}" }
+        if let err(e) = replace("{there}.wasm", module_bytes) { fail "plugins/{id}.wasm: {e}" }
+        if let err(_) = replace(mark, digests.to_bytes()) {}
+    }
+
+    fn remove(mut self, id: String, asked: Json) -> PluginStep ! String {
+        let source = match asked.get(String("source")) {
+            none => false,
+            some(Json.Bool(b)) => b,
+            _ => fail String("source has to be true or false"),
+        }
+        self.collect()
+        if self.building == id { fail "{id} is being built. Ask for its result first" }
+        let loaded = self.ours(id.copy(), "wasm") or self.ours(id.copy(), "toml")
+        let folder = join(join(self.dir.copy(), SOURCES), id.copy())
+        let has = is_folder(folder.copy())
+        if not loaded and not (source and has) { fail "plugins/ has no plugin {id} of yours" }
+        if loaded {
+            for ext in ["wasm", "toml"] {
+                if not self.ours(id.copy(), ext) { continue }
+                if let err(e) = remove_file(join(self.dir.copy(), "plugins/{id}.{ext}")) { fail "plugins/{id}.{ext}: {e}" }
+            }
+            if let err(_) = remove_file(join(self.dir.copy(), "{LOADED}/{id}")) {}
+        }
+        if source and has {
+            if let err(e) = remove_dir_all(folder) { fail "{SOURCES}/{id}: {e}" }
+            for ext in ["wasm", "toml"] {
+                if let err(_) = remove_file(join(self.dir.copy(), "{BUILT}/{id}.{ext}")) {}
+            }
+            _ = self.last.remove(id)
+        }
+        return PluginStep.Server
+    }
+}
+
+fn text_in(asked: Json, name: str) -> String ! String {
+    let text = (asked.get(String(name)) ?? Json.Null).as_str() else fail "{name} has to be text"
+    return text
+}
+
+fn write_file(folder: String, name: String, text: String) ! String {
+    if text.len() > FILE_MAX { fail "A file has at most {FILE_MAX} bytes" }
+    let path = try place(folder.copy(), name)
+    let there = try files_of(folder)
+    if not is_file(path.copy()) and there.len() >= FILES_MAX { fail "A plugin has at most {FILES_MAX} files" }
+    let up = parent_dir(path.copy()) ?? String(".")
+    if let err(e) = make_dir_all(up) { fail "The file can't be written: {e}" }
+    if let err(e) = replace(path, text.to_bytes()) { fail "The file can't be written: {e}" }
+}
+
+// Whether there's a folder at `path` that isn't a link.
+fn is_folder(path: String) -> bool {
+    let ok(some(k)) = kind(path.copy()) else return false
+    return k == Kind.Dir
+}
+
+// Writes `bytes` at `path` through a file beside it, so what's there is never half of them.
+fn replace(path: String, bytes: List<u8>) ! FsError {
+    let part = "{path}.part"
+    try write(part.copy(), bytes)
+    try rename(part, path.copy())
+}
+
+// The agents' plugins in `top`, by their IDs.
+fn names_in(top: String) -> List<String> ! String {
+    let names = match list(top.copy()) {
+        ok(n) => n,
+        err(FsError.NotFound) => return [],
+        err(e) => fail "{top}: {e}",
+    }
+    var out: List<String> = []
+    for name in names {
+        if id_problem(name.copy()) == none and is_folder(join(top.copy(), name.copy())) { out.push(name.copy()) }
+    }
+    out.sort()
+    return out
+}
+
+// Why `name` can't be a file's name on every system, or part of one's path.
+fn bad_name(name: String) -> bool {
+    // One that starts with `-` would be an option to Calx.
+    if name.is_empty() or name.len() > NAME_MAX or name.starts_with(".") or name.starts_with("-") or name.ends_with(".") { return true }
+    for b in name.to_bytes() {
+        let fine = (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'_' or b == b'-' or b == b'.'
+        if not fine { return true }
+    }
+    let stem = name.split(".")[0].to_lower_root()
+    if stem == "con" or stem == "prn" or stem == "aux" or stem == "nul" { return true }
+    return stem.len() == 4 and (stem.starts_with("com") or stem.starts_with("lpt")) and stem.byte_at(3) >= b'0' and stem.byte_at(3) <= b'9'
+}
+
+// Where the file `name` of the plugin in `folder` is, or why it can't be there. Nothing on the way is
+// a link, so it's never outside.
+fn place(folder: String, name: String) -> String ! String {
+    let steps = name.split("/")
+    if steps.len() > DEPTH_MAX { fail "A path has at most {DEPTH_MAX} parts" }
+    var at = folder.copy()
+    for i in 0..steps.len() {
+        let step = steps[i].copy()
+        if bad_name(step.copy()) { fail "{Json.Str(name.copy())} can't be a plugin's file. Each part of a path is letters, digits, _, - and ., and stays in the plugin's folder" }
+        at = join(at, step)
+        match kind(at.copy()) {
+            ok(none) => {},
+            ok(some(Kind.Dir)) => if i + 1 == steps.len() { fail "{name} is a folder" },
+            ok(some(Kind.File)) => if i + 1 < steps.len() { fail "{name}: a file is in the way" },
+            ok(_) => fail "{name} is a link, which isn't followed",
+            err(e) => fail "{name}: {e}",
+        }
+    }
+    let last = steps[steps.len() - 1].to_lower_root()
+    if last == "calx.toml" { fail String("The server writes calx.toml itself, as a plugin can use only the SDK") }
+    for ext in [".calx", ".toml", ".json", ".md", ".txt"] {
+        if last.ends_with(ext) { return at }
+    }
+    fail String("A plugin's files are .calx, .toml, .json, .md and .txt")
+}
+
+// The files in `folder`, by their paths from it with `/`, and their sizes.
+fn files_of(folder: String) -> List<(String, u64)> ! String {
+    let entries = match walk(folder.copy()) {
+        ok(e) => e,
+        err(e) => fail "{folder}: {e}",
+    }
+    var out: List<(String, u64)> = []
+    for e in entries {
+        if e.kind != Kind.File { continue }
+        let ok(m) = metadata(e.path.copy()) else continue
+        out.push((from_folder(folder, e.path), m.size))
+    }
+    return out
+}
+
+fn from_folder(folder: String, path: String) -> String {
+    let rel = path[folder.len()..].replace("\\", "/")
+    return if rel.starts_with("/") { rel[1..].copy() } else { rel }
+}
+
+fn files_json(id: String, files: List<(String, u64)>) -> Json {
+    var rows: List<Json> = []
+    for (path, size) in files { rows.push(parse(#"{"path":#{Json.Str(path.copy())},"bytes":#{size}}"#)!) }
+    return parse(#"{"plugin":"#{id}","files":#{Json.Array(rows)}}"#)!
+}
+
+fn whole_in(asked: Json, name: str, usual: i64) -> i64 ! String {
+    let given = asked.get(String(name)) else return usual
+    let n = given.as_i64() else fail "{name} has to be a whole number"
+    return n
+}
+
+// So many of `text`'s lines from the one asked for, and how many it has.
+fn lines_json(text: String, asked: Json) -> Json ! String {
+    let from = try whole_in(asked, "from_line", 1)
+    let most = try whole_in(asked, "lines", LINES_MAX)
+    if from < 1 or most < 1 or most > LINES_MAX { fail "from_line is from 1, and lines from 1 to {LINES_MAX}" }
+    let all = text.lines()
+    var shown: List<String> = []
+    var bytes: usize = 0
+    var i = from - 1
+    while i < i64.wrap(all.len()) and i64.wrap(shown.len()) < most {
+        let line = all[usize.wrap(i)].copy()
+        bytes += line.len() + 1
+        if bytes > READ_MAX and not shown.is_empty() { break }
+        shown.push(line)
+        i += 1
+    }
+    return parse(#"{"from_line":#{from},"lines":#{shown.len()},"lines_in_file":#{all.len()},"text":#{Json.Str(shown.join("\n"))}}"#)!
+}
+
+// The kit's texts, by their paths, the docs first.
+fn doc_paths(kit: String) -> List<String> ! String {
+    var out: List<String> = []
+    for i in 0..KIT_FOLDERS.len() {
+        let folder = KIT_FOLDERS[KIT_FOLDERS.len() - 1 - i]
+        for (path, _) in try files_of(join(kit.copy(), folder)) {
+            if path.ends_with(".md") or path.ends_with(".calx") or path.ends_with(".toml") { out.push("{folder}/{path}") }
+        }
+    }
+    return out
+}
+
+// `text`, or its start up to a space where it's longer: half a password wouldn't be found and hidden.
+fn cut(text: String, most: usize) -> String {
+    if text.len() <= most { return text.copy() }
+    var end = most
+    while end > 0 and text.byte_at(end) > 32 { end -= 1 }
+    return "{text[..end]}..."
+}
+
+// The lines of the docs that have every word of `contains`, each with the heading it's under.
+fn search_docs(kit: String, contains: String) -> Json ! String {
+    var words: List<String> = []
+    for w in contains.to_lower_root().split(" ") {
+        if not w.is_empty() { words.push(w.copy()) }
+    }
+    if words.is_empty() { fail String("contains has no words") }
+    var hits: List<Json> = []
+    var found = 0
+    for path in try doc_paths(kit.copy()) {
+        let ok(some(text)) = read_text(join(kit.copy(), path.copy())) else continue
+        var heading = String()
+        var n = 0
+        for line in text.lines() {
+            n += 1
+            if path.ends_with(".md") and line.starts_with("#") { heading = line.replace("#", "").trim().copy() }
+            let low = line.to_lower_root()
+            if not words.all(|w| low.contains(w)) { continue }
+            found += 1
+            if hits.len() < HITS_MAX { hits.push(parse(#"{"path":#{Json.Str(path.copy())},"line":#{n},"under":#{Json.Str(heading.copy())},"text":#{Json.Str(cut(line.trim().copy(), 400))}}"#)!) }
+        }
+    }
+    return parse(#"{"found":#{found},"shown":#{hits.len()},"lines":#{Json.Array(hits)}}"#)!
+}
+
+// The docs' paths, or part of the one asked for.
+fn read_docs(kit: String, asked: Json) -> Json ! String {
+    let paths = try doc_paths(kit.copy())
+    if asked.get(String("path")) == none {
+        var rows: List<Json> = []
+        for p in paths { rows.push(Json.Str(p.copy())) }
+        return parse(#"{"paths":#{Json.Array(rows)}}"#)!
+    }
+    let path = try text_in(asked, "path")
+    if not paths.contains(path.copy()) { fail "The docs have no {Json.Str(path)}. Without a path, read_plugin_docs lists them" }
+    let ok(some(text)) = read_text(join(kit, path.copy())) else fail "{path} can't be read"
+    return try lines_json(text, asked)
+}
+
+fn starter_manifest(id: String) -> String {
+    return #"
+id = "#{id}"
+version = "0.1.0"
+api_version = "1.0"
+capabilities = ["commands"]
+"#
+}
+
+// A plugin with the command `/<id>`.
+fn starter_source(id: String) -> String {
+    return #"
+import calcite.{GlobalCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+
+@plugin(id: "#{id}")
+pub struct Main {
+    hello: Hello
+}
+
+@command("#{id}")
+pub fn hello(_ctx: GlobalCtx) -> Text ! Text {
+    return Text.plain("Hello from #{id}!")
+}
+"#
+}
+
+// A build on a thread of its own.
+struct Building {
+    id: String
+    folder: String
+    dir: String
+    calx: String
+    build_ms: u64
+    sdk: String
+    out: Sender<Built>
+}
+
+impl Task for Building {
+    fn run(own self) {
+        thread_name("Plugin build")
+        let began = unsafe { Instant.now() }
+        var out = self.out
+        let given = Making { id: self.id, folder: self.folder, dir: self.dir, calx: self.calx, build_ms: self.build_ms, sdk: self.sdk }
+        // A panic here would end the server.
+        var built = match isolate(|| given.made()) {
+            ok(b) => b,
+            err(p) => Built { plugin: given.id.copy(), ms: 0, why: some(p.message.copy()) },
+        }
+        built.ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
+        out.send(built)
+    }
+}
+
+struct Making {
+    id: String
+    folder: String
+    dir: String
+    calx: String
+    build_ms: u64
+    sdk: String
+}
+
+impl Making {
+    fn made(self) -> Built {
+        return match self.make() {
+            ok(b) => b,
+            err(why) => Built { plugin: self.id.copy(), ms: 0, why: some(why) },
+        }
+    }
+
+    fn make(self) -> Built ! String {
+        let stages = join(self.dir.copy(), STAGES)
+        try cache_directory(stages.copy(), true)
+        let stage = join(stages, self.id.copy())
+        // What a build that was cut off left. One is made at a time and ends with the server, so
+        // nothing's using it.
+        remove_cache_tree(stage.copy())
+        try cache_directory(stage.copy(), true)
+        let built = match self.compiled(stage.copy()) {
+            ok(b) => b,
+            err(why) => Built { plugin: self.id.copy(), ms: 0, why: some(why) },
+        }
+        remove_cache_tree(stage)
+        return built
+    }
+
+    // Builds a copy of the plugin's files in `stage`, and keeps the module and its manifest.
+    fn compiled(self, stage: String) -> Built ! String {
+        let ok(sdk) = absolute(self.sdk.copy()) else fail "The SDK isn't at {self.sdk}"
+        let (main, manifest) = try staged(self.id.copy(), self.folder.copy(), stage.copy(), sdk.copy())
+        let found = which(self.calx.copy()) else fail String("Building plugins needs Calx on the server's computer, and it isn't there. Ask the server's owner to install it from https://calxlang.com")
+        // Sealed, nothing the agent wrote runs or reads a file while it's built. Only the SDK's
+        // attributes run, which open none.
+        var command = Command.new(found.copy()).args([String("build"), String("--json"), String("--target"), String("wasm32"), String("--release"), String("--sealed"), String("--trust-package"), sdk, main, String("-o"), String("plugin.wasm")]).dir(stage.copy()).stdout(Stdio.Pipe).stderr(Stdio.Pipe).own_group().ends_with_this()
+        if variable("CALX_JOBS") == none { command = command.env("CALX_JOBS", "2") }
+        if let tools = try linker_folder(found.copy(), self.dir.copy()) {
+            let rest = variable("PATH") ?? String()
+            command = command.env("PATH", "{tools}{if os() == "windows" { ";" } else { ":" }}{rest}")
+        }
+        var child = match command.spawn() {
+            ok(c) => c,
+            err(e) => fail "Calx didn't run: {e}",
+        }
+        if child.wait_timeout(self.build_ms) == none {
+            // With the compilers and the linker it started.
+            child.kill_tree()
+            _ = child.wait()
+            fail "The build took more than {self.build_ms / 1000} seconds and was stopped"
+        }
+        let o = child.wait()
+        if not o.status.success() {
+            var errors: List<Json> = []
+            var more: usize = 0
+            for line in o.text().lines() {
+                if let e = error_of(line.copy()) {
+                    if errors.len() < ERRORS_MAX { errors.push(e) } else { more += 1 }
+                }
+            }
+            let rest = o.error_text().trim().copy()
+            if errors.is_empty() and too_old(rest) { fail String("The Calx on the server's computer is too old to build agents' plugins safely. Ask the server's owner to run calx update") }
+            let why: String? = if not errors.is_empty() { none } else if rest.is_empty() { some("Calx ended with {o.status} and gave no error") } else { some(cut(rest, TEXT_MAX)) }
+            return Built { plugin: self.id.copy(), ms: 0, errors: errors, more: more, why: why }
+        }
+        let made = match read(join(stage, "plugin.wasm")) {
+            ok(b) => b,
+            err(e) => fail "Calx made no module: {e}",
+        }
+        let to = join(self.dir.copy(), BUILT)
+        if let err(e) = make_dir_all(to.copy()) { fail "{to}: {e}" }
+        if let err(e) = replace(join(to.copy(), "{self.id}.toml"), manifest.to_bytes()) { fail "{to}: {e}" }
+        if let err(e) = replace(join(to.copy(), "{self.id}.wasm"), made) { fail "{to}: {e}" }
+        return Built { plugin: self.id.copy(), ms: 0, bytes: made.len() }
+    }
+}
+
+// Copies the files of plugin `id` in `folder` to `stage` and writes its calx.toml, and gives its main
+// file and its manifest.
+fn staged(id: String, folder: String, stage: String, sdk: String) -> (String, String) ! String {
+    let entries = match walk(folder.copy()) {
+        ok(e) => e,
+        err(e) => fail "{folder}: {e}",
+    }
+    for e in entries {
+        if e.kind == Kind.Dir { continue }
+        let name = from_folder(folder, e.path)
+        // The same check as when it was written, as the owner may have put files there too.
+        let path = try place(folder.copy(), name.copy())
+        let text = match read_text(path) {
+            ok(some(t)) => t,
+            ok(none) => fail "{name} isn't UTF-8",
+            err(why) => fail "{name}: {why}",
+        }
+
+        let to = join(stage.copy(), name.copy())
+        if let err(why) = make_dir_all(parent_dir(to.copy()) ?? stage.copy()) { fail "{name}: {why}" }
+        if let err(why) = write_text(to, text) { fail "{name}: {why}" }
+    }
+    let manifest = match read_text(join(stage.copy(), "plugin.toml")) {
+        ok(some(t)) => t,
+        _ => fail String("The plugin has no plugin.toml"),
+    }
+    let m = match Manifest.parse(manifest.copy()) {
+        ok(m) => m,
+        err(e) => fail "plugin.toml: {e}",
+    }
+    if m.id != id { fail "plugin.toml has the ID {m.id}, and the plugin is {id}" }
+    // Another plugin's old folder would be opened to it, and the server loads neither of two that name one.
+    if not m.data_folders.is_empty() { fail String("A plugin written by an agent can't have a data_folder. The capability persistence keeps its data") }
+    let main = if m.main.is_empty() { "{id}.calx" } else { m.main.copy() }
+    if not is_file(try place(stage.copy(), main.copy())) or not main.ends_with(".calx") { fail "The plugin has no main file {main}" }
+    // The dependency is on one line, as `calxc` takes no other table in a sealed build.
+    let package = #"
+[package]
+name = "#{id}"
+version = "0.1.0"
+
+[dependencies]
+calcite = { path = #{Json.Str(sdk.replace("\\", "/"))} }
+"#
+    if let err(e) = write_text(join(stage, "calx.toml"), package) { fail "calx.toml: {e}" }
+    return (main, manifest)
+}
+
+// Whether Calx, which said `text` as it stopped, is from before `--sealed` (CLX-968).
+fn too_old(text: String) -> bool {
+    return text.contains("unknown option") and text.contains("--sealed")
+}
+
+// One of the compiler's errors, its places counted from 1 as editors show them.
+fn error_of(line: String) -> Json? {
+    let ok(e) = parse(line) else return none
+    if (e.get(String("severity")) ?? Json.Null).as_str() != some(String("error")) { return none }
+    let row = (e.pointer("/range/start/line") ?? Json.Null).as_i64() ?? 0
+    let column = (e.pointer("/range/start/character") ?? Json.Null).as_i64() ?? 0
+    let message = (e.get(String("message")) ?? Json.Null).as_str() ?? String()
+    var notes: List<Json> = []
+    if let Json.Array(all) = e.get(String("notes")) {
+        for n in all {
+            if let m = (n.get(String("message")) ?? Json.Null).as_str() { notes.push(Json.Str(cut(m, TEXT_MAX))) }
+        }
+    }
+    return some(parse(#"{"file":#{e.get(String("file")) ?? Json.Null},"line":#{row + 1},"column":#{column + 1},"message":#{Json.Str(cut(message, TEXT_MAX))},"notes":#{Json.Array(notes)}}"#)!)
+}
+
+/// The linker that came with `calx`, the path of one, under its name ld.lld, or none.
+pub fn bundled_linker(calx: String) -> String? {
+    let ext = if os() == "windows" { ".exe" } else { "" }
+    let ok(real) = real_path(calx) else return none
+    let bin = parent_dir(real) ?? String()
+    let home = parent_dir(bin.copy()) ?? String()
+    for place_of in [join(home, "toolchain/bin/ld.lld{ext}"), join(bin, "ld.lld{ext}")] {
+        if is_file(place_of.copy()) { return some(place_of.copy()) }
+    }
+    return none
+}
+
+// A folder with `wasm-ld` in it, for the start of PATH, or none where there's one on it already: a
+// plain Calx install has the linker under its other name alone (CLX-743).
+fn linker_folder(calx: String, dir: String) -> String? ! String {
+    if which("wasm-ld") != none { return none }
+    let from = bundled_linker(calx) else return none
+    let ok(folder) = absolute(join(dir, TOOLS)) else return none
+    let link = join(folder.copy(), if os() == "windows" { "wasm-ld.exe" } else { "wasm-ld" })
+    if let err(e) = make_dir_all(folder.copy()) { fail "{folder}: {e}" }
+    // Anew each time, as an update of Calx may have moved it.
+    if let err(_) = remove_file(link.copy()) {}
+    // Windows lets few programs make links.
+    if os() == "windows" {
+        if let err(e) = copy(from, link) { fail "{folder}: {e}" }
+    } else if let err(e) = make_link(from, link) { fail "{folder}: {e}" }
+    return some(folder)
+}
+
+/// What the server's log says of one plugin.
+pub struct PluginNote {
+    pub tick: i64
+    pub level: str
+    pub text: String
+}
+
+/// What the running server has said of each plugin, for `plugin_errors`.
+pub struct PluginNotes {
+    by: Map<String, List<PluginNote>> = Map<String, List<PluginNote>>()
+}
+
+impl PluginNotes {
+    pub fn add(mut self, plugin: String, tick: i64, level: str, text: String) {
+        if not self.by.contains(plugin.copy()) and self.by.len() >= NOTED_MAX { return }
+        var kept: List<PluginNote> = self.by.remove(plugin.copy()) ?? List<PluginNote>()
+        if kept.len() >= NOTES_MAX { _ = kept.remove(0) }
+        kept.push(PluginNote { tick: tick, level: level, text: cut(text, TEXT_MAX) })
+        self.by.insert(plugin.copy(), kept)
+    }
+
+    /// Forgets what was said of `plugin`, as a new build of it is loaded.
+    pub fn clear(mut self, plugin: String) {
+        _ = self.by.remove(plugin.copy())
+    }
+
+    /// What was said of `plugin`, which runs or doesn't.
+    pub fn answer(self, plugin: String, state: str) -> AgentAnswer {
+        var rows: List<Json> = []
+        if let kept = self.by.find(plugin.copy()) {
+            // What a plugin logs may be a player's words.
+            for n in kept { rows.push(parse(#"{"tick":#{n.tick},"level":"#{n.level}","text":#{from_player(n.text)}}"#)!) }
+        }
+        return AgentAnswer.Data(parse(#"{"plugin":#{Json.Str(plugin.copy())},"state":"#{state}","log":#{Json.Array(rows)}}"#)!)
+    }
+}
+
+/// The plugin a notice is about, or none where it's about none or several.
+pub fn noted_plugin(n: Notice) -> String? {
+    let id = match n {
+        Notice.Loaded(p, _, _, _) => p.copy(),
+        Notice.Reloaded(p, _, _, _, _) => p.copy(),
+        Notice.NotReloaded(p, _, _) => p.copy(),
+        Notice.Slow(p, _) => p.copy(),
+        Notice.Refused(p, _) => p.copy(),
+        Notice.Denied(p, _, _) => p.copy(),
+        Notice.AutoCapabilities(p, _) => p.copy(),
+        Notice.PermissionConflict(p, _) => p.copy(),
+        Notice.RestoreFailed(p) => p.copy(),
+        Notice.Log(p, _, _) => p.copy(),
+        Notice.Faulted(f) => f.plugin.copy(),
+        Notice.HeldTick(p, _, _, _, _) => p.copy(),
+        Notice.MayStop(p, _) => p.copy(),
+        Notice.MoreFaults(p, _) => p.copy(),
+        Notice.MiningBlocked(p) => p.copy(),
+        Notice.GenerationStopped(p, _) => p.copy(),
+        Notice.PermissionsLost(p, _) => p.copy(),
+        Notice.Unread(p, _) => p.copy(),
+        Notice.Unsent(p, _, _) => p.copy(),
+        Notice.Spent(p) => p.copy(),
+        Notice.OverTotal(p) => p.copy(),
+        _ => return none,
+    }
+    if id_problem(id.copy()) == none { return some(id) }
+    // One that couldn't be read is named by its file.
+    let stem = file_stem(id) else return none
+    return if id_problem(stem.copy()) == none { some(stem) } else { none }
+}
+
+fn call_of(tool: str, arguments: String) -> AgentCall {
+    return AgentCall { agent: String("a"), digest: String(), level: AgentLevel.Full, tool: String(tool), arguments: parse(arguments)! }
+}
+
+fn told(desk: mut PluginDesk, tool: str, arguments: String) -> String {
+    return match desk.run(call_of(tool, arguments)) {
+        PluginStep.Answer(AgentAnswer.Data(d)) => "{d}",
+        PluginStep.Answer(AgentAnswer.Failed(why)) => "failed: {why}",
+        PluginStep.Answer(_) => String("a picture"),
+        PluginStep.Server => String("server"),
+    }
+}
+
+@test
+fn files_stay_in_the_plugins_folder() {
+    let dir = temp_dir()!
+    var desk = PluginDesk.new(dir, "calx")
+    assert(told(mut desk, "create_plugin", #"{"plugin":"mine"}"#).contains("mine.calx"))
+    assert(told(mut desk, "create_plugin", #"{"plugin":"mine"}"#).contains("there already"))
+    assert(told(mut desk, "write_plugin_file", #"{"plugin":"mine","path":"sub/more.calx","text":"// a"}"#).contains("written"))
+    assert(told(mut desk, "read_plugin_file", #"{"plugin":"mine","path":"sub/more.calx"}"#).contains("// a"))
+    for bad in ["../x.txt", "/etc/x.txt", "sub/../../x.txt", "C:/x.txt", "sub\\\\x.txt", ".x.txt", "x.txt.", "nul.txt", "com1.txt", "a//x.txt", "", "x", "x.wasm", "calx.toml", "sub/Calx.toml", "a/b/c/d/e.txt", "sub", "mine.calx/x.txt", "-lx.calx", "sub/-x.calx"] {
+        for tool in ["write_plugin_file", "read_plugin_file", "delete_plugin_file"] {
+            let text = if tool == "write_plugin_file" { #","text":"a""# } else { "" }
+            let got = told(mut desk, tool, #"{"plugin":"mine","path":"#{bad}"#{text}}"#)
+            assert(got.starts_with("failed"), "{tool} took {bad}: {got}")
+        }
+    }
+    for bad in ["..", "../mine", "", "Mine", ".loaded", "minecraft", "other"] {
+        let got = told(mut desk, "read_plugin_file", #"{"plugin":"#{bad}","path":"plugin.toml"}"#)
+        assert(got.starts_with("failed"), "the plugin {bad}: {got}")
+    }
+    for bad in ["capabilities", "overrides", "sdk", "con", "com1"] {
+        for tool in ["create_plugin", "load_plugin", "remove_plugin"] {
+            let got = told(mut desk, tool, #"{"plugin":"#{bad}"}"#)
+            assert(got.contains("can't have the ID"), "{tool} {bad}: {got}")
+        }
+    }
+    if os() != "windows" {
+        write_text(join(dir.copy(), "secret.txt"), "key")!
+        make_link(join(dir.copy(), "secret.txt"), join(dir.copy(), "agents/plugins/mine/link.txt"))!
+        make_link(dir.copy(), join(dir.copy(), "agents/plugins/mine/up"))!
+        for path in ["link.txt", "up/secret.txt"] {
+            let got = told(mut desk, "read_plugin_file", #"{"plugin":"mine","path":"#{path}"}"#)
+            assert(got.contains("is a link"), "{path}: {got}")
+        }
+    }
+    remove_dir_all(dir)!
+}
+
+@test
+fn text_is_cut_at_a_space() {
+    assert(cut(String("one secretword"), 8) == "one...", cut(String("one secretword"), 8))
+    assert(cut(String("secretword"), 4) == "...")
+    assert(cut(String("short"), 5) == "short")
+}
+
+@test
+fn others_plugins_are_left_alone() {
+    let dir = temp_dir()!
+    var desk = PluginDesk.new(dir, "calx")
+    _ = told(mut desk, "create_plugin", #"{"plugin":"mine"}"#)
+    make_dir_all(join(dir.copy(), BUILT))!
+    make_dir_all(join(dir.copy(), "plugins"))!
+    write(join(dir.copy(), "{BUILT}/mine.wasm"), "new".to_bytes())!
+    write_text(join(dir.copy(), "{BUILT}/mine.toml"), starter_manifest(String("mine")))!
+    write(join(dir.copy(), "plugins/mine.wasm"), "theirs".to_bytes())!
+    assert(told(mut desk, "load_plugin", #"{"plugin":"mine"}"#).contains("left alone"))
+    assert(told(mut desk, "remove_plugin", #"{"plugin":"mine"}"#).starts_with("failed"))
+    assert(read(join(dir.copy(), "plugins/mine.wasm"))! == "theirs".to_bytes(), "someone else's plugin was changed")
+    remove_file(join(dir.copy(), "plugins/mine.wasm"))!
+    // One under another name with the same ID.
+    write(join(dir.copy(), "plugins/theirs.wasm"), "theirs".to_bytes())!
+    write_text(join(dir.copy(), "plugins/theirs.toml"), starter_manifest(String("mine")))!
+    assert(told(mut desk, "load_plugin", #"{"plugin":"mine"}"#).contains("theirs.wasm"))
+    remove_file(join(dir.copy(), "plugins/theirs.wasm"))!
+    assert(told(mut desk, "load_plugin", #"{"plugin":"mine"}"#) == "server")
+    assert(read(join(dir.copy(), "plugins/mine.wasm"))! == "new".to_bytes())
+    // A stop after the manifest and before the module.
+    write(join(dir.copy(), "{BUILT}/mine.wasm"), "newer".to_bytes())!
+    remove_file(join(dir.copy(), "plugins/mine.wasm"))!
+    assert(told(mut desk, "load_plugin", #"{"plugin":"mine"}"#) == "server")
+    assert(read(join(dir.copy(), "plugins/mine.wasm"))! == "newer".to_bytes())
+    assert(read_text(join(dir.copy(), "{LOADED}/mine"))!!.lines().len() == 2, "the old digests are still noted")
+    assert(told(mut desk, "remove_plugin", #"{"plugin":"mine"}"#) == "server")
+    assert(not is_file(join(dir.copy(), "plugins/mine.wasm")) and not is_file(join(dir.copy(), "plugins/mine.toml")))
+    assert(told(mut desk, "read_plugin_file", #"{"plugin":"mine","path":"plugin.toml"}"#).contains("api_version"), "its source went too")
+    remove_dir_all(dir)!
+}

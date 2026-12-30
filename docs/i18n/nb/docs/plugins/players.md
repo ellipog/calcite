@@ -123,7 +123,8 @@ pub fn ready(ctx: GlobalCtx, e: Event) ! AbiError {
 | `player_experience(player)` | En `ExperienceStatus` med nivået `level`, andelen av måleren som er fylt `progress` og den lagrede totalsummen `total` (`XpTotal`) ved starten av callbacken. Ventende endringer fra `player_give_experience` er utelatt. | `wrong_phase` hvis øyeblikksbildet mangler. `out_of_region`, `stale_handle`. |
 | `player_enchantment_seed(player)` | Frøet et trolldomsbord lager denne spillerens tilbud fra, slik det var ved starten av callbacken. | `wrong_phase` hvis øyeblikksbildet mangler. `out_of_region`, `stale_handle`. |
 | `player_advancement_done(player, id)` | Om spilleren har fullført en advancement som `minecraft:story/root`. Bare en kjent, ufullført advancement gir `false`. | `bad_argument` ved ugyldig ID og `not_found` ved ukjent advancement. `wrong_phase` hvis øyeblikksbildet mangler. `out_of_region`, `stale_handle`. |
-| `advancement_ids()`, `advancement_read(id)` | ID-en til alle advancements, og hva én av dem er: navn, kriterier og krav, hvor den er i treet sitt og hvordan den vises. Bare i servervirkeområdet, med `whole_world`. | `not_found` ved ukjent advancement, `wrong_phase` i andre virkeområder. |
+| `player_advancement(player, id)` | Hvor langt spilleren er kommet i en advancement, med tidspunktet for hvert kriterium. `AdvancementProgress.read` tolker det: se [Advancements](#advancements). | `bad_argument`, `not_found`, `budget_exceeded`, `unsupported`, `out_of_region`, `stale_handle`. |
+| `advancement_ids()`, `advancement_read(id)` | ID-en til alle advancements, og hva én av dem er: navn, kriterier og krav, hvor den er i treet sitt og hvordan den vises. Bare i servervirkeområdet, med `whole_world`. I en region sier `advancement_list` og `advancement_info` det samme: se [Advancements](#advancements). | `not_found` ved ukjent advancement, `wrong_phase` i andre virkeområder. |
 | `advancement_load(id, json, keep)`, `advancement_remove(id)` | Å legge til en advancement mens serveren kjører, og å ta den ut av det verdenen beholder. Den er der med en gang, så et kall kan legge den til, gi den og ta den ut igjen, og spilleren ser varselet. Den forsvinner ved `/reload` eller en omstart, med mindre `keep` lot verdenen beholde den. Bare i servervirkeområdet, med `whole_world` og `world_write`. | `conflict` når ID-en er i bruk, `bad_argument` når det ikke er en advancement, `wrong_phase` i andre virkeområder. |
 | `player_advancement_read(player, id)`, `player_advancement_change(player, id, criterion, grant)` | Hvor langt spilleren har kommet med en advancement, med når hvert kriterium ble oppnådd, og å gi eller ta tilbake et kriterium. Bare i servervirkeområdet, med `whole_world`. | `not_found` ved ukjent advancement, `stale_handle`, `wrong_phase` i andre virkeområder. |
 | `player_entity(player)` | Spillerens `Entity` til bruk med `entity_snapshot`. Den blir ugyldig når spilleren respawner, bytter verden eller logger ut. | `unsupported` før spillerens entitet finnes. `out_of_region`, `stale_handle`. |
@@ -166,6 +167,30 @@ pub fn highlighted(ctx: RegionCtx, player: Player, id: String) -> bool? ! AbiErr
 Mangler `recipeBook`, får du `none`. En tom bok har to tomme mengder. `known` inneholder oppskriftene spilleren har lært, og `highlighted` inneholder dem som fortsatt er merket for visning. Begge beholder den lagrede rekkefølgen på ID-ene med navnerom. Etter en ny innlasting kan begge fortsatt inneholde ID-er for fjernede oppskrifter. Selv om spilleren kjenner en oppskrift, er det ikke sikkert at spilleren kan lage gjenstanden.
 
 For `crafting`, `furnace`, `blast_furnace` og `smoker` viser `open` og `filtering` om fanen er åpen og om spilleren har valgt å vise bare oppskrifter som kan brukes nå.
+
+## Advancements {#advancements}
+
+`calcite.advancements` leser advancementene serveren har lastet inn, etter at alle datapakker er tatt i bruk, og hvor langt en spiller er kommet i en av dem. Bruk det i et region-, server- eller live-kall med API 1.171.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.advancements.{Advancement, AdvancementProgress}
+
+pub fn to_go(ctx: RegionCtx, player: Player) -> String ! AbiError {
+    let goal = try Advancement.read(ctx, "minecraft:adventure/adventuring_time")
+    let progress = try AdvancementProgress.read(ctx, player, goal.id)
+    if progress.done { return String("Done") }
+    return "{progress.remaining().len()} of {goal.criteria.len()} criteria to go"
+}
+```
+
+`Advancement.ids(ctx)` lister ID-en til hver innlastede advancement, også de som hører til oppskrifter. `Advancement.read` gir en advancements `name` slik chatten viser det, dens `criteria` og plassen i treet med `parent`, `root` og de direkte `children`. `requirements` har grupper med kriterier, og spilleren trenger ett fra hver. `display` er `none` hvis advancementen aldri vises. `root` er `none` hvis en forgjenger ikke er lastet inn.
+
+`AdvancementProgress.read` sier med `done` om spilleren er ferdig. `awarded()` og `remaining()` deler opp kriteriene, og `obtained(criterion)` gir tidspunktet i millisekunder siden 1970 UTC. Spillet lagrer hele sekunder, så millisekundene forsvinner når spilleren kobler til igjen eller datapakkene lastes inn på nytt. Begge resultatene er kopier. Les dem på nytt etter en endring.
+
+En ukjent advancement gir `not_found`, og en ugyldig ID gir `bad_argument`. Et resultat over 1 MiB gir `budget_exceeded`, og et kall som ikke når serverens data eller spillerens tilkobling, gir `unsupported`. Kallene bak dette er `advancement_list`, `advancement_info` og `player_advancement`.
+
+En native plugin kan også endre framgangen i sin [live-instans](live-instance.md#players). Der gir `progress.award(ctx, criterion)` spilleren et kriterium, og `progress.revoke(ctx, criterion)` tar det tilbake. Begge returnerer om noe ble endret. Belønninger blir værende når et kriterium tas tilbake.
 
 ## Endre en spiller {#changing-a-player}
 

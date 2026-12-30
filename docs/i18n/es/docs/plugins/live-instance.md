@@ -322,7 +322,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 }
 ```
 
-Los comandos, las estructuras y los objetos ponen NBT en una entidad de bloque sin preguntar. `block_entity_data` lo comunica, con los datos después de 24 bytes de mundo, posición y estado. Llega después de `place`, pero `/setblock` y `/fill` con `strict` omiten `place`, así que acepta también ahí una entidad de bloque que no conozcas.
+Los comandos, las estructuras y los objetos ponen NBT en una entidad de bloque sin preguntar. `block_entity_data` lo comunica, con los datos después de 24 bytes de mundo, posición y estado. Llega después de `place`, pero `/setblock` y `/fill` con `strict` omiten `place`, así que acepta también ahí una entidad de bloque que no conozcas. Desde la API 1.173 también avisa el `live_block_entity_write` de otro plugin, y su `live_block_entity_read` pregunta antes con `block_entity_read`. Así, un plugin que mueve bloques se lleva también lo que guardas en memoria.
 
 ### Generadores de criaturas {#spawners}
 
@@ -359,7 +359,9 @@ Aplica `edit` (`live_spawner_edit`) o `edit_cart` (`live_cart_spawner_edit`) al 
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Añaden una, sueltan una pila, quitan una. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | La ponen en un sitio, la mueven hasta donde dejan los bloques, fijan su velocidad, la llevan a otro mundo. |
 | `live_entity_set` | Fija un número suyo, según un `LIVE_FIELD_*`: la salud en medios corazones, el fuego en ticks, la distancia de caída en bloques, etc. |
-| `live_entity_get` | Lee `LIVE_FIELD_FISHING_MAX_DISTANCE` de un anzuelo o uno de los siguientes campos de movimiento. Para otros valores, consulta `live_entity` y `live_entity_read`. |
+| `live_entity_get` | Lee `LIVE_FIELD_FISHING_MAX_DISTANCE` de un anzuelo, uno de los siguientes campos de movimiento o [lo que hace un mob](entities.md#mob-states). Para otros valores, consulta `live_entity` y `live_entity_read`. |
+| `live_mob_link`, `live_mob_link_set` | La entidad a la que un mob está unido o a la que persigue: a qué apunta la lengua de una rana, la llama de delante o de detrás en una caravana, el pez al que sigue un banco, el objetivo de un mob, a quién persigue cada cabeza de un wither. |
+| `live_mob_spot`, `live_mob_spot_set` | El bloque que un mob tiene en mente: el tocadiscos de un allay, adónde vuela un murciélago, el tesoro de un delfín. En [Estados de los mobs](entities.md#mob-states) hay tipos para ellos. |
 | `live_entity_read`, `live_entity_write` | Sus datos guardados, leídos y combinados como hace `/data`. Más lentas que las demás. |
 | `live_entity_kept`, `live_entity_keep` | Los datos propios del plugin en una entidad, cualquiera, guardados con ella. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Le hacen daño, hacen lo que sigue a un ataque, le dan o quitan un efecto, envían su evento a los clientes, mueven su brazo. |
@@ -367,6 +369,7 @@ Aplica `edit` (`live_spawner_edit`) o `edit_cart` (`live_cart_spawner_edit`) al 
 | `live_entity_hurt_animation` | Muestra el impacto de inmediato sin causar daño. Recibe los mismos argumentos que `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Montar, quién monta, dónde se sienta. |
 | `live_raider`, `live_raider_join`, `live_raider_leave` | Comprueba `raid_status` antes de usar el ID de incursión. Sal de una incursión antes de unirte a otra. Pasa false a `live_raider_leave` para que una incursión cercana no recupere al asaltante. Una regla de protección en la posición del asaltante o en el centro de la incursión puede impedir el cambio. |
+| `live_raids`, `live_raid_heroes`, `live_raid_set` | Las incursiones de un mundo, quién ha luchado en una, y su nivel de presagio o su número de oleadas. `Raids` en `calcite.raids` encuentra una por ID o por lugar. Una regla de protección en el centro de la incursión puede rechazar un cambio. |
 | `live_entity_stack`, `live_entity_stack_set` | Lo que sostiene, lleva puesto o es, según un `LIVE_SLOT_*`. `LIVE_SLOT_ITEM` lee o sustituye la pila completa con sus componentes. Los marcos y las bolas de fuego pequeñas o grandes toman una unidad. Al vaciar una bola de fuego se restablece la carga ígnea. Al borrar la pila que se recoge de una flecha o tridente se recupera la predeterminada. El visualizador de objetos conserva sus demás ajustes. Esta ranura nunca abre el inventario de un vehículo. Antes de 1.93 solo llegaba a los objetos tirados y a los tipos de plugin. Los demás dan `bad_argument`, también otros objetos lanzados. Un tridente en vuelo conserva la lealtad y el brillo con los que se lanzó. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | Lo que se dice de ella a los clientes: valores sincronizados, datos cuando empiezan a verla, un paquete de aparición propio del mod, valores sincronizados en entidades que no son del plugin. |
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Su caja, un bloque que atraviesa, y lo que le hacen los bloques en los que está. |
@@ -465,6 +468,7 @@ Usa `ArrowEdit` con flechas normales y espectrales. Define al menos un campo. `p
 | `live_player_cooldown`, `live_player_using` | El enfriamiento de un objeto, y mantener pulsado el uso. |
 | `live_player_stack_cooldown` | El grupo de `use_cooldown` de la pila o, si no tiene grupo, el ID del objeto. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Dan un criterio de un avance, suman a una estadística, leen una. |
+| `live_player_revoke` | Retira un criterio de un avance, o todos. [`calcite.advancements`](players.md#advancements) los lee con sus momentos. |
 | `live_player_stat_edit` | Corrige una estadística sin cambiar la puntuación. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Si la protección del punto de aparición, el borde del mundo y las protecciones de otros plugins les dejan cambiar un bloque, a ellos o a alguien que no está conectado, y si su modo de juego lo permite. |
 | `live_guarded` | Si las protecciones de otros plugins dejan que el propio plugin cambie lo que hay en una posición. |
@@ -549,6 +553,8 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
 `amount` es lo que llegó. `unconfirmed` es lo que ningún extremo confirma: si falla el plugin del destino, puede haber guardado el recurso, así que no se devuelve, porque podría duplicarse. El recurso se pierde si sacarlo consumió casi todo el tiempo que deja el watchdog de bloqueos, pues entonces ya no se puede preguntar a ningún extremo. Es más probable en `start` o con un `crash-hang-seconds` bajo. Da `conflict` si otro plugin protege alguno de los extremos, antes de mover nada. La simulación por sí sola no comprueba las protecciones, así que consulta `guarded` si usas `extract` e `insert` directamente. `calcite.energy` ofrece lo mismo para la energía con la forma de Team Reborn Energy.
 
 `slot(n)` limita un almacenamiento a una de sus ranuras o tanques, contando desde 0 como los enumera `views`: `tank.slot(1).move_to(...)`. Sin `calcite.transfer` es `live_storage_slot_move`. Para ello, el propietario responde además `storage_slot_move`, o el byte 0 si su almacenamiento no tiene ranuras a las que llegar. Entonces el resultado es `unsupported`, igual que al simular si el propietario no responde nada. Lo que el destino no acepta al final vuelve a la misma ranura, así que, si en ella no se puede poner nada, queda en `unconfirmed`.
+
+Los objetos también pueden contener algo, como un tanque o una batería. Entonces su definición tiene `storage: 1b` y la instancia responde `item_storage_read` e `item_storage_move`. Otro plugin usa `HeldItems`, `HeldFluids` o `HeldEnergy` de `calcite.transfer` con una pila de uno: `fill_from(ctx, tank, ...)` lo llena desde el almacenamiento de un bloque y `empty_into(ctx, tank, ...)` lo vacía en él. Cuando terminan, el bloque ya ha cambiado, pero el objeto solo en `stack`. Úsalos solo con un objeto que el plugin pueda cambiar y devuelve `stack` a su ranura justo después: si no, lo movido queda duplicado o se pierde. `stack` puede ser entonces otro objeto o estar vacía, así que ten dónde poner lo que vuelva. Los objetos de una pila de varios se tratan uno a uno. Disponible desde la API de plugins 1.172.
 
 ## Menús {#menus}
 
@@ -641,6 +647,8 @@ pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
 
 `move_members` comprueba todas las entradas antes de moverlas. Admite entre 1 y 256 entradas distintas. Pasa `none` como origen para entradas sin equipo o como destino para salir del equipo. Si cambia la pertenencia o el número de serie, devuelve `conflict`.
 
+`LiveTeam.names(ctx)` enumera todos los equipos con la API 1.171. `LiveTeam.all(ctx)` lee los equipos cuyos nombres no están vacíos y respetan el límite de 128 bytes UTF-8 de `live_team`. `key.add(ctx, holders)` pone cualquier número de entradas en el equipo y las saca de los que tenían. Si alguna está en un equipo con un nombre más largo, no mueve ninguna y devuelve `budget_exceeded`. `key.take_off(ctx, holders)` quita las que están en él y no toca las demás. Ambas devuelven cuántas entradas se han movido. Mueven hasta 256 a la vez, así que un error puede dejar algunas ya movidas. `key.all_members(ctx)` lee un equipo de cualquier tamaño, más allá de los límites de `members`.
+
 El nombre admite 128 bytes en UTF-8 y cada entrada 1.024. Una instantánea o modificación admite 256 KiB. La lista de miembros admite hasta 4.096 entradas. Cada lista admite 1 MiB. Superar un límite da `budget_exceeded`. Un equipo mayor se puede seguir modificando y admite más miembros mientras su nombre, sus ajustes y sus miembros no superen 1 MiB en total.
 
 ### Efectos de bloques {#block-effects}
@@ -686,6 +694,26 @@ pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
 Las llamadas directas usan compuestos NBT sin nombre. Si falta la puntuación, se reciben cero bytes. `serial`, `value` y `expected` son campos `Int`. `criterion` es una cadena. `slots` enumera los nombres de las posiciones de visualización por ID. `hearts`, `auto_update`, `read_only` y `locked` son indicadores `Byte` de valor 0 o 1. `title` y `label` son componentes de texto en su formato guardado. El campo `type` de `format` admite `minecraft:blank`, `minecraft:fixed` con un componente en `value` o `minecraft:styled` con campos de estilo. Las versiones posteriores pueden añadir campos, posiciones y formatos. El SDK entrega en `other_format` un formato que no conoce.
 
 Asigna el valor `Byte` 1 a `clear_label` o `clear_format` y omite el campo correspondiente. Las ediciones vacías, las claves desconocidas o repetidas, los campos contradictorios y los tipos incorrectos dan `bad_argument`. Los nombres del objetivo y de la entrada deben tener contenido y respetar ambos límites por nombre, 32.767 unidades UTF-16 y 65.535 bytes en UTF-8 modificado. Una respuesta o edición NBT de más de 256 KiB o con más de 64 niveles de anidamiento da `budget_exceeded`.
+
+La API 1.171 permite enumerar el marcador, cambiar lo que muestran sus ranuras de visualización y eliminar un objetivo. Este ejemplo deja los puntos solo en la lista de jugadores, vacía la barra lateral y elimina los objetivos de la última ronda:
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.live_scores.{DisplaySlot, LiveObjective, clear_slot}
+
+pub fn end_round(ctx: LiveCtx) ! AbiError {
+    let points = (try LiveObjective.named(ctx, "points")).key
+    _ = try points.show_only(ctx, some(DisplaySlot.PlayerList))
+    _ = try clear_slot(ctx, DisplaySlot.Sidebar)
+    for o in try LiveObjective.all(ctx, some(String("dummy"))) {
+        if o.key.name.starts_with("round.") { try o.key.remove(ctx) }
+    }
+}
+```
+
+`LiveObjective.names` y `LiveObjective.all` abarcan todos los objetivos o solo los de un criterio, como el que da `Statistic.criterion()`. `shown_in` busca el objetivo de una ranura. `show` pone un objetivo en una ranura en lugar del que había, y `show_only` además lo quita de las demás. `DisplaySlot.TeamSidebar(color)` es la barra lateral de los jugadores de un equipo de ese color. Estas llamadas devuelven false si nada ha cambiado. `remove` elimina también las puntuaciones del objetivo. El juego permite un objetivo con el nombre vacío, pero ninguna otra llamada puede leerlo, así que solo `names` lo incluye.
+
+`score_entries` enumera todas las entradas, `scores_of` lee todas las puntuaciones de una y `reset_scores` quita la entrada con todas ellas. Una entrada cuyo último objetivo se eliminó sigue en la lista hasta que se restablece. Las llamadas directas son `live_scoreboard_names` y `live_team_page`, con hasta 4.096 nombres por página, `live_display_slot`, `live_objective_remove` y `live_entry_reset`.
 
 ### Marcas en los mapas {#marks-on-maps}
 
@@ -836,7 +864,7 @@ La mayoría de estos salieron al convertir el mod Create en un plugin.
 - **Lo que los clientes pueden hacer que recuerde el plugin.** Una carga útil puede nombrar cualquier posición, jugador o número. Limita cuánto se guarda por cada jugador, y descártalo en `player_leave`.
 - **Un handle antiguo.** Una entidad en otro mundo tiene otro handle. Guarda los UUID para lo que tiene que durar, y búscalos con `live_entity_by_uuid`.
 - **Una respuesta a `craft` que depende de algo más que la cuadrícula.** El servidor guarda cada respuesta.
-- **Recetas con un manejador `craft`.** Ambas llamadas usan las respuestas guardadas por el servidor. `live_craft` omite las recetas sin respuesta. `live_craft_preview` se detiene en la primera y devuelve `pending`. La fabricación normal aporta la respuesta, así que puede seguir en `pending` hasta que alguien pruebe esa cuadrícula. No se pueden anidar llamadas live. Por la misma razón, `entity_save` y `block_entity_read` no llegan durante una llamada: `live_entity_read` da lo último que se conservó.
+- **Recetas con un manejador `craft`.** Ambas llamadas usan las respuestas guardadas por el servidor. `live_craft` omite las recetas sin respuesta. `live_craft_preview` se detiene en la primera y devuelve `pending`. La fabricación normal aporta la respuesta, así que puede seguir en `pending` hasta que alguien pruebe esa cuadrícula. No se pueden anidar llamadas live. Por la misma razón, `entity_save` no llega durante una llamada: `live_entity_read` da lo último que se conservó.
 - **Una compilación de depuración en uso.** Consulta [límites](#limits).
 
 ## Pruebas {#testing}

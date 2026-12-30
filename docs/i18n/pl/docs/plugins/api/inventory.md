@@ -11,7 +11,7 @@ Dostęp do ekwipunków przez uchwyty, wirtualne pojemniki i stosy przedmiotów w
 
 ## inventory_size
 
-Zwraca liczbę slotów w ekwipunku.
+Zwraca liczbę slotów w ekwipunku. Zwraca `conflict` dla edycji śledzonego menu, w której nie powiódł się zapis, jeśli wtyczka deklaruje API 1.174 lub nowsze.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -29,7 +29,7 @@ Zwraca liczbę elementów. Liczba slotów.
 
 ## inventory_get
 
-Stos przedmiotów w slocie.
+Stos przedmiotów w slocie. Zwraca `conflict` dla edycji śledzonego menu, w której nie powiódł się zapis, jeśli wtyczka deklaruje API 1.174 lub nowsze.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

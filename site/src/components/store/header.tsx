@@ -1,28 +1,29 @@
 'use client';
 
-// The bar over every store page: its two lists, the way to publish, and the account.
+// Navigation, publishing and the signed-in account on every store page.
 
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef } from 'react';
 import { stripLocale } from '@/lib/i18n/config';
-import { session, signInTo, type Session } from '@/lib/store/admin';
-import { ADMIN, STORE_BASE, STUDIO, tabPath } from '@/lib/store/config';
+import { signInTo, type Session } from '@/lib/store/admin';
+import { ADMIN, FORUM_BASE, STORE_BASE, STUDIO, tabPath } from '@/lib/store/config';
 import { CREATORS } from '@/lib/store/creators';
 import { Avatar } from './avatar';
-import { useStore } from './context';
+import { useStore, useStoreAccount } from './context';
 import { Icon } from './icons';
 import { browseAll } from './prefs';
 
-export type StoreList = 'plugins' | 'creators';
+export type StoreList = 'plugins' | 'creators' | 'forums';
 
 /** The store's lists. `current` is the one the page is, or with `inside` the one it belongs to. */
 export function StoreTabs({ current, inside = false }: { current?: StoreList; inside?: boolean }) {
-	const { d, href } = useStore();
-	const tabs = [
+	const { d, forum, forumMode, href } = useStore();
+	const tabs: [StoreList, string, string][] = [
 		['plugins', STORE_BASE, d.tabs.plugins],
 		['creators', CREATORS, d.creators.title],
-	] as const;
+	];
+	if (forumMode !== 'off') tabs.push(['forums', FORUM_BASE, forum.title]);
 	return (
 		<nav className="tabs" aria-label={d.tabs.label}>
 			{tabs.map(([key, path, label]) => (
@@ -71,6 +72,7 @@ export function StoreAccountActions({ current }: { current: Session }) {
 export function listAt(path: string): { current?: StoreList; inside: boolean } {
 	const under = (base: string) => path === base || path.startsWith(`${base}/`);
 	if (under(CREATORS)) return { current: 'creators', inside: path !== CREATORS };
+	if (under(FORUM_BASE)) return { current: 'forums', inside: path !== FORUM_BASE };
 	if (under(STUDIO) || under(ADMIN)) return { inside: false };
 	if (under(STORE_BASE)) return { current: 'plugins', inside: path !== STORE_BASE && path !== tabPath('ports') };
 	return { inside: false };
@@ -80,15 +82,7 @@ export function StoreBar() {
 	const { d, href } = useStore();
 	// A page built ahead of time has the locale in its path where the browser's address doesn't.
 	const path = stripLocale(usePathname() ?? '').path.replace(/\/$/, '') || STORE_BASE;
-	const [account, setAccount] = useState<Session | null | undefined>(undefined);
-	useEffect(() => {
-		let live = true;
-		session().then(
-			(value) => { if (live) setAccount(value); },
-			() => { if (live) setAccount(null); },
-		);
-		return () => { live = false; };
-	}, []);
+	const account = useStoreAccount();
 	return (
 		<div className="store-bar">
 			<StoreTabs {...listAt(path)} />

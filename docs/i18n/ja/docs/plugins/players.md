@@ -123,7 +123,8 @@ pub fn ready(ctx: GlobalCtx, e: Event) ! AbiError {
 | `player_experience(player)` | コールバック開始時に確定していたレベル `level`、経験値バーの割合 `progress`、保存済みの合計値 `total`（`XpTotal`）を含む `ExperienceStatus`。`player_give_experience` による保留中の変更は含みません。 | スナップショットがない場合は `wrong_phase`。`out_of_region`、`stale_handle`。 |
 | `player_enchantment_seed(player)` | エンチャントテーブルがこのプレイヤーへの候補を作るときに使うシード。コールバック開始時の値です。 | スナップショットがない場合は `wrong_phase`。`out_of_region`、`stale_handle`。 |
 | `player_advancement_done(player, id)` | `minecraft:story/root` などの進捗をプレイヤーが達成したかどうか。存在する進捗が未達成の場合のみ `false` を返します。 | ID の形式が不正なら `bad_argument`、進捗が存在しない場合は `not_found`。スナップショットがない場合は `wrong_phase`。`out_of_region`、`stale_handle`。 |
-| `advancement_ids()`、`advancement_read(id)` | すべての進捗の ID と、その 1 つの内容（名前、条件と達成要件、ツリーでの位置、表示のしかた）。`whole_world` を持つサーバースコープで使えます。 | 進捗が存在しない場合は `not_found`、ほかのスコープでは `wrong_phase`。 |
+| `player_advancement(player, id)` | 1 つの進捗についてのプレイヤーの達成状況と、各達成基準を満たした時刻。`AdvancementProgress.read` で読み取れます。[進捗](#advancements)を参照してください。 | `bad_argument`、`not_found`、`budget_exceeded`、`unsupported`、`out_of_region`、`stale_handle`。 |
+| `advancement_ids()`、`advancement_read(id)` | すべての進捗の ID と、その 1 つの内容（名前、条件と達成要件、ツリーでの位置、表示のしかた）。`whole_world` を持つサーバースコープで使えます。リージョンでは `advancement_list` と `advancement_info` で同じ内容を取得できます。[進捗](#advancements)を参照してください。 | 進捗が存在しない場合は `not_found`、ほかのスコープでは `wrong_phase`。 |
 | `advancement_load(id, json, keep)`、`advancement_remove(id)` | サーバーの実行中に進捗を追加し、ワールドに残したものを取り除きます。追加した進捗はすぐに使えるので、1 回の呼び出しで追加し、達成させ、取り除くこともでき、プレイヤーには通知が出ます。`keep` でワールドに残さない限り、`/reload` か再起動で消えます。`whole_world` と `world_write` を持つサーバースコープで使えます。 | ID が使われている場合は `conflict`、進捗でない場合は `bad_argument`、ほかのスコープでは `wrong_phase`。 |
 | `player_advancement_read(player, id)`、`player_advancement_change(player, id, criterion, grant)` | プレイヤーが進捗をどこまで進めたかと、各条件を満たした時刻。条件を与えたり取り消したりもできます。`whole_world` を持つサーバースコープで使えます。 | 進捗が存在しない場合は `not_found`。`stale_handle`。ほかのスコープでは `wrong_phase`。 |
 | `player_entity(player)` | プレイヤーの `Entity`。`entity_snapshot` に使います。リスポーン、ワールドの移動、退出で失効します。 | プレイヤーのエンティティが存在する前は `unsupported`。`out_of_region`、`stale_handle`。 |
@@ -166,6 +167,30 @@ pub fn highlighted(ctx: RegionCtx, player: Player, id: String) -> bool? ! AbiErr
 `recipeBook` がなければ `none` が返ります。空のブックには空の集合が 2 つあります。`known` は習得済みのレシピ、`highlighted` はまだ表示対象としてマークされているレシピです。どちらも名前空間付き ID の保存順を保持します。リロードで削除されたレシピの ID がどちらの集合にも残ることがあります。習得済みでもその場でクラフトできるとは限りません。
 
 `crafting`、`furnace`、`blast_furnace`、`smoker` の `open` は各タブが開いているか、`filtering` はプレイヤーがクラフト可能なレシピだけを表示するフィルターを選んだかを示します。
+
+## 進捗 {#advancements}
+
+`calcite.advancements` は、すべてのデータパックを適用した後にサーバーが読み込んでいる進捗と、その 1 つについてのプレイヤーの達成状況を読み取ります。API 1.171 で、リージョン、サーバー、ライブの各呼び出しから使えます。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.advancements.{Advancement, AdvancementProgress}
+
+pub fn to_go(ctx: RegionCtx, player: Player) -> String ! AbiError {
+    let goal = try Advancement.read(ctx, "minecraft:adventure/adventuring_time")
+    let progress = try AdvancementProgress.read(ctx, player, goal.id)
+    if progress.done { return String("Done") }
+    return "{progress.remaining().len()} of {goal.criteria.len()} criteria to go"
+}
+```
+
+`Advancement.ids(ctx)` は、レシピのものも含め、読み込まれているすべての進捗の ID を一覧します。`Advancement.read` は、チャットに表示される形の `name`、`criteria`、そして `parent`、`root`、直接の `children` によるツリー内の位置を返します。`requirements` は達成基準のグループで、プレイヤーは各グループから 1 つを満たす必要があります。表示されない進捗の `display` は `none` です。祖先が読み込まれていない場合、`root` は `none` です。
+
+`AdvancementProgress.read` の `done` は、プレイヤーが達成したかどうかを示します。`awarded()` と `remaining()` は達成基準を分け、`obtained(criterion)` は満たした時刻を 1970 年 UTC からのミリ秒で返します。ゲームは秒単位で保存するため、プレイヤーが入り直すかデータパックが再読み込みされるとミリ秒は失われます。どちらの結果もコピーです。変更後はもう一度読み取ってください。
+
+存在しない進捗には `not_found`、形式が正しくない ID には `bad_argument` を返します。1 MiB を超える結果には `budget_exceeded`、サーバーのデータやプレイヤーの接続に届かない呼び出しには `unsupported` を返します。内部では `advancement_list`、`advancement_info`、`player_advancement` を呼び出します。
+
+ネイティブプラグインは、自身の [live インスタンス](live-instance.md#players)で達成状況を変更することもできます。そこでは `progress.award(ctx, criterion)` がプレイヤーに達成基準を与え、`progress.revoke(ctx, criterion)` が取り消します。どちらも変更があったかどうかを返します。取り消しても報酬は残ります。
 
 ## プレイヤーの変更 {#changing-a-player}
 

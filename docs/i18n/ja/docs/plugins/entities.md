@@ -261,6 +261,73 @@ pub fn adjust_fuse(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
 | `MobTimer` | `live_mob_timer` | `live_mob_timer_set` |
 | `BeeTimers` | `live_bee_timers` | `live_bee_timers_edit` |
 
+## モブの状態 {#mob-states}
+
+API 1.175 から、`calcite.mob_states` でモブが何をしているかを読み取り、変更できます。権限と保護のルールは[モブのタイマー](#mob-timers)と同じです。変更は、モブ自身の AI が行ったかのようにその場で反映されます。AI が有効なら、次のティックで再び変わることがあります。`NoAI` のモブは姿勢を保ちますが、カウントは進みます。次の例では、パンダが座り、約 0.5 秒後にくしゃみをします。
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.mob_states.{PandaEdit, PandaState}
+
+pub fn sneeze_soon(ctx: LiveCtx, panda: Entity) ! AbiError {
+    let now = try PandaState.read(ctx, panda)
+    if now.rolling or now.sneezing { return }
+    let edit = PandaEdit { sitting: some(true), sneezing: some(true), sneeze_ticks: some(10) }
+    try edit.apply(ctx, panda)
+}
+```
+
+`PandaEdit` と `FoxEdit` は、指定したフィールドだけを変更します。表の `LIVE_FIELD_*` は `MobState` に渡します。たとえば `MobState.turn(ctx, cat, LIVE_FIELD_LYING, true)` でネコが寝そべります。`is_on` はオンかどうかを、`count` は数を読み取ります。
+
+| モブ | 読み取りと変更 | 読み取りのみ |
+| --- | --- | --- |
+| パンダ | `PandaState`, `PandaEdit` | |
+| キツネ | `FoxState`, `FoxEdit` | |
+| スニッファー | `SnifferState` | |
+| カッパーゴーレム | `GolemState` | `LIVE_FIELD_SHEARABLE` |
+| ラマ | `Caravan` | `LIVE_FIELD_MAX_TEMPER` |
+| アレイ | `AllayDance` | |
+| コウモリ | `bat_flight`, `fly_bat`, `LIVE_FIELD_RESTING` | |
+| イルカ | `dolphin_treasure`, `lead_dolphin` | |
+| カエル | `frog_tongue`, `aim_frog_tongue` | |
+| ネコ | `LIVE_FIELD_LYING`, `LIVE_FIELD_HEAD_UP` | |
+| オオカミ | `LIVE_FIELD_INTERESTED` | `LIVE_FIELD_WET` |
+| ウマ、ロバ、ラバ、アンデッドのウマ | `LIVE_FIELD_REARING` | `LIVE_FIELD_MAX_TEMPER` |
+| シロクマ | `LIVE_FIELD_REARING` | |
+| ラクダ | `LIVE_FIELD_DASHING` | `LIVE_FIELD_MAX_TEMPER` |
+| オウムガイ | `LIVE_FIELD_DASHING` | |
+| ウーパールーパー | `LIVE_FIELD_PLAYING_DEAD` | |
+| ストライダー | `LIVE_FIELD_SHIVERING` | |
+| カメ | | `LIVE_FIELD_GOING_HOME`, `LIVE_FIELD_LAYING_EGG` |
+| タラ、サケ、熱帯魚 | | `School` |
+| ヒツジ、ムーシュルーム、ボグド、スノウゴーレム | | `LIVE_FIELD_SHEARABLE` |
+| サルファーキューブ | | `LIVE_FIELD_SHEARABLE`, `LIVE_FIELD_CAN_EXPLODE` |
+| すべてのモブ | `LIVE_FIELD_AGGRESSIVE` | `mob_target`, `LIVE_FIELD_GONE_IN_PEACEFUL` |
+| エンダーマン | `LIVE_FIELD_SCREAMING`, `LIVE_FIELD_STARED_AT` | |
+| ガーディアン | `Laser` | `LIVE_FIELD_MOVING` |
+| エヴォーカー | `Spell`, `wololo_target`, `set_wololo_target` | |
+| イリュージョナー | `Spell` | |
+| ウィッチ | `LIVE_FIELD_DRINKING_TICKS` | `LIVE_FIELD_DRINKING` |
+| ウィッチ、邪悪な村人、ラヴェジャー | `LIVE_FIELD_CELEBRATING`, `LIVE_FIELD_TICKS_OUTSIDE_RAID` | |
+| ピグリン | `dance_piglin`, `stop_piglin`, `LIVE_FIELD_DANCE_TICKS`, `LIVE_FIELD_CHARGING` | |
+| ピリジャー、ヴェックス、ガスト | `LIVE_FIELD_CHARGING` | |
+| ウィザー | `WitherHead`, `LIVE_FIELD_PORTALS` | |
+| クリーキング | | `LIVE_FIELD_ACTIVE` |
+
+パンダは 32 ティックで転がるのをやめ、座って何かを持っている間だけ食べます。AI が有効で、生きているターゲットがいないキツネは、次のティックで身をかがめるのも首をかしげるのもやめます。AI が有効なウーパールーパーは、200 ティックの間、死んだふりをします。ウマは、`LIVE_FIELD_REARING` をオフにするか、誰かが乗るか、自分から後ろ足で立つまで、立ったままです。`LIVE_FIELD_DASHING` をオンにするとクールダウンが始まりますが、体は押し出されません。押し出すには `live_entity_motion` を使います。`SnifferState.Digging` では 120 ティック後に種が落ちます。`GolemState` はカッパーゴーレムの腕を動かすだけで、アイテムは移動しません。
+
+アレイが踊るには、AI が有効で、10 ブロック未満の距離にジュークボックスが必要です。曲が流れていなくてもかまいません。`AllayDance.start` は、それ以外のブロックには `bad_argument`、AI が無効なアレイやパニック中のアレイには `conflict` を返します。ジュークボックスの曲が止まるか、壊されるか、遠くなりすぎると、アレイは自分で踊りをやめます。
+
+`Caravan.join` はラマを今のキャラバンから外し、別のラマのすぐ後ろにつけます。そこにすでにラマがいれば `conflict`、キャラバンが輪になる場合は `bad_argument` を返します。変更されるラマのどれかが保護されていれば、何も変わりません。加えただけではラマは歩き出しません。すでにキャラバンについて歩いているラマは、先頭のラマがリードにつながれている間、新しい前のラマの後ろを歩き続けます。
+
+コウモリは自分で別のブロックを選ぶことが多いので、誘導するには毎ティック `fly_bat` を呼び出します。`aim_frog_tongue` は舌を向けるだけで、何も食べません。餌をもらったイルカは、出発するときに新しい宝を探します。
+
+ガーディアンの攻撃は -10 から数えます。レーザーは 0 で出て、80 で当たります。エルダーガーディアンでは 60 です。`Laser.set_ticks` は攻撃を進めたり戻したりし、`Laser.turn` はレーザーを表示するか隠すだけです。ターゲットがいないときにティックを設定したりレーザーをオンにしたりすると、`conflict` を返します。ウィッチの `LIVE_FIELD_DRINKING_TICKS` を変えられるのは、飲んでいる間だけです。
+
+`Spell.show` は邪悪な村人の腕を魔法の色で上げるだけで、何も唱えません。`set_wololo_target` には生きているヒツジを指定し、エヴォーカーがその魔法を唱えている間だけ効果があります。ピグリンは、戦う相手を見つけると早めに踊りをやめます。ウィザーの左右の頭は、向けた相手が見えていて 30 ブロック以内にいる間、その相手を撃ちます。中央の頭は次のティックでウィザー自身のターゲットに戻ります。
+
+クリエイティブモードに切り替えたプレイヤーなど、モブがもう攻撃できないターゲットに対しては、`mob_target` は none を返します。ウィザーは `LIVE_FIELD_PORTALS` をオンにするまでポータルを通りません。この設定は保存されないため、ウィザーが反対側に出るとオフに戻ります。
+
 ## 呼び出し {#calls}
 
 エンティティを受け取る呼び出しはどれも、なくなったエンティティに対しては `stale_handle` で、エンティティのものでないハンドルに対しては `bad_handle` で失敗することがあります。何かを変更する呼び出しには `world_write` が必要です。呼び出し内でスポーンさせたエンティティは、同じ呼び出しの中でその後に変更できます。

@@ -204,7 +204,7 @@ W razie powodzenia zwraca 0.
 
 ## live_block_entity_read
 
-Zapisane dane bytu blokowego na podanej pozycji. Jeśli nie ma tam bytu blokowego, funkcja zwraca `not_found`.
+Zapisane dane bytu blokowego na podanej pozycji. Jeśli nie ma tam bytu blokowego, funkcja zwraca `not_found`. Od wersji 1.173 inna wtyczka jest najpierw pytana przez `block_entity_read`, więc wynik obejmuje także to, co trzymała tylko w pamięci. Wtyczka w trakcie wywołania lub bez działającej instancji nie jest pytana. Żadna nie jest pytana, gdy inna wtyczka właśnie pyta tę: wtedy wynikiem jest to, co zapisano ostatnio. Gdy inne wtyczki zajęły w ticku tyle czasu, na ile pozwala watchdog, funkcja zwraca `budget_exceeded`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -225,7 +225,7 @@ Wynik: `bytes`. Złożony znacznik NBT bez nazwy w formacie binarnym.
 
 ## live_block_entity_write
 
-Ustawia dane bytu blokowego na podanej pozycji. Typ i pozycja bytu pozostają bez zmian. W przypadku bytu blokowego wtyczki parametr `client` określa dane, które klienci otrzymują teraz i wraz z chunkiem. W pozostałych przypadkach decydują zasady podstawowej wersji gry.
+Ustawia dane bytu blokowego na podanej pozycji. Typ i pozycja bytu pozostają bez zmian. W przypadku bytu blokowego wtyczki parametr `client` określa dane, które klienci otrzymują teraz i wraz z chunkiem. W pozostałych przypadkach decydują zasady podstawowej wersji gry. Od wersji 1.173 wtyczka będąca właścicielem cudzego bytu blokowego dowiaduje się o tym przez `block_entity_data`, po `place` bloku. Do tego czasu wywołania pojemnika i magazynu tego bloku zwracają `conflict`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -774,7 +774,7 @@ W razie powodzenia zwraca 0.
 
 ## live_entity_set
 
-Ustawia zapisywalną wartość liczbową bytu. Zapis w polu tylko do odczytu zwraca `unsupported`.
+Ustawia zapisywalną wartość liczbową bytu. Zapis w polu tylko do odczytu zwraca `unsupported`. Pola od `interested` przyjmują 0 lub 1 albo liczbę całkowitą ze swojego zakresu. Działają tak, jak zrobiłaby to SI samego moba, która może je znów zmienić w następnym ticku. Zwracają te same błędy co w `live_entity_get`, a także `conflict`, gdy moba chroni inna wtyczka lub gdy musi on najpierw coś zrobić, na przykład pić.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2481,7 +2481,7 @@ W razie powodzenia zwraca 0.
 
 ## live_entity_get
 
-Odczytuje `fishing_max_distance`, `air_drag`, `default_gravity` lub `gravity`. Inne znane pola i niedostępne wartości ruchu zwracają `unsupported`, nieznane pola i pytanie o długość żyłki dla bytu innego niż haczyk zwracają `bad_argument`, a brak bytu daje `stale_handle`.
+Odczytuje `fishing_max_distance`, `air_drag`, `default_gravity` i `gravity`, a od wersji 1.175 także `sitting` oraz to, co robi mob, czyli `interested` i kolejne pola. Inne pola, niedostępne wartości ruchu oraz `sitting` u tego, co nie może siedzieć, zwracają `unsupported`, nieznane pola i takie, których byt tego rodzaju nie ma, zwracają `bad_argument`, a brak bytu daje `stale_handle`. Odczyt tego, co robi mob, może też dać `not_found`, gdy jego chunk nie jest w pełni wczytany, oraz `conflict` lub `out_of_region`, gdy właśnie używa go region.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3629,3 +3629,297 @@ int32_t calcite_v1_live_storage_slot_move(uint64_t ctx, uint64_t world, int32_t 
 | `simulate` | `bool` | Czy tylko podać, ile zostałoby przeniesione. |
 
 Wynik: `i64`. Ilość, która została przeniesiona lub, przy `simulate`, zostałaby przeniesiona: liczba przedmiotów, jednostki droplet płynu lub jednostki energii.
+
+## live_player_revoke
+
+Cofa graczowi zaliczenie kryterium postępu. Zwraca, czy gracz je miał. To, co dał postęp, pozostaje. Zwraca `bad_argument` dla błędnie sformatowanego identyfikatora i `not_found` dla nieznanego postępu lub kryterium.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 589 | 1.171 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_player_revoke(uint64_t ctx, uint64_t player, const uint8_t* advancement_ptr, size_t advancement_len, const uint8_t* criterion_ptr, size_t criterion_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `advancement` | `str` | ID postępu. |
+| `criterion` | `str` | Kryterium. Pomiń, aby cofnąć wszystkie kryteria. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_scoreboard_names
+
+Podaje nazwy z głównej tablicy wyników w kolejności gry. Odczytaj wszystkie strony w jednym wywołaniu. Nieznany rodzaj powoduje błąd `bad_argument`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 590 | 1.171 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_scoreboard_names(uint64_t ctx, uint32_t kind, uint32_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `kind` | `u32` | 1 cele, 2 drużyny, 3 wpisy, dla których tablica przechowuje wyniki. |
+| `offset` | `u32` | Ile nazw pominąć. Zacznij od 0 i dodawaj długość każdej strony. |
+
+Wynik: `bytes`. Jedna nienazwana lista NBT zawierająca do 4 096 ciągów znaków i zajmująca do 1 MiB. Zero bajtów na końcu.
+
+## live_display_slot
+
+Pokazuje cel w miejscu wyświetlania lub czyści to miejsce. Zwraca true, jeśli miejsce się zmieniło. Nieznane miejsce powoduje błąd `bad_argument`, brak celu `not_found`, a zastąpiony cel `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 591 | 1.171 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_display_slot(uint64_t ctx, const uint8_t* slot_ptr, size_t slot_len, const uint8_t* objective_ptr, size_t objective_len, int32_t serial);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `slot` | `str` | `list`, `sidebar`, `below_name` lub `sidebar.team.` z kolorem drużyny, na przykład `sidebar.team.red`. |
+| `objective` | `str` | Nazwa celu lub pusty ciąg znaków, aby wyczyścić miejsce. |
+| `serial` | `i32` | Numer seryjny z `live_objective` lub 0 dla pustej nazwy. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_objective_remove
+
+Usuwa cel wraz z wynikami i zabiera go ze wszystkich miejsc wyświetlania. Brak celu powoduje błąd `not_found`, a zastąpiony cel `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 592 | 1.171 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_objective_remove(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `objective` | `str` | Nazwa celu. |
+| `serial` | `i32` | Numer seryjny z `live_objective`. |
+
+W razie powodzenia zwraca 0.
+
+## live_team_page
+
+Odczytuje stronę członków drużyny, także takiej, która przekracza limity `live_team_members`. Brak drużyny powoduje błąd `not_found`, a inny numer seryjny `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 593 | 1.171 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_team_page(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint32_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `name` | `str` | Dokładna, niepusta nazwa drużyny. Przekroczenie 128 bajtów w UTF-8 powoduje błąd `budget_exceeded`. |
+| `serial` | `i32` | Dodatni numer seryjny z odczytanego stanu, ważny tylko do ponownego uruchomienia serwera. |
+| `offset` | `u32` | Ile nazw pominąć. Zacznij od 0 i dodawaj długość każdej strony. |
+
+Wynik: `bytes`. Jedna nienazwana lista NBT zawierająca do 4 096 ciągów znaków i zajmująca do 1 MiB. Zero bajtów na końcu.
+
+## live_entry_reset
+
+Usuwa wpis z głównej tablicy wyników wraz ze wszystkimi wynikami, także tylko do odczytu. Zwraca true, jeśli tablica miała ten wpis.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 594 | 1.171 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entry_reset(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `holder` | `str` | Dokładna nazwa wpisu. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_item_storage_read
+
+Zawartość przedmiotu innej wtyczki, np. noszonego zbiornika lub baterii, tak jak odczytują ją `ItemStorage.ITEM` i podobne w Fabricu oraz capabilities przedmiotów w NeoForge i Forge. Definicja przedmiotu ma `storage: 1b`, a instancja jego wtyczki odpowiada na `item_storage_read`. Odpowiedź i błędy są takie jak w `live_storage_read`: `not_found` dla przedmiotów vanilla, przedmiotów własnej wtyczki i takich, które nie mają magazynu tego rodzaju. `bad_argument` dla stosu, który nie składa się z dokładnie jednego przedmiotu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 595 | 1.172 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_item_storage_read(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `stack` | `bytes` | Stos z jednym przedmiotem. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Zawartość magazynu. |
+
+Wynik: `bytes`. Widoki w postaci, w jakiej zwraca je `live_storage_read`.
+
+## live_item_storage_move
+
+Czym stanie się przedmiot innej wtyczki po włożeniu lub wyjęciu zasobu. **Samo wywołanie niczego nie zmienia**: zwraca ilość, która zostałaby przeniesiona, i stos w nowej postaci. Wtyczka umieszcza go w miejscu starego albo odrzuca, a wtedy nic się nie stało. Dlatego nie ma tu `simulate`. Definicja przedmiotu ma `storage: 1b`, a instancja jego wtyczki odpowiada na `item_storage_move`. Błędy są takie jak w `live_storage_move`, ale nigdy `conflict`. Zwraca `not_found`, gdy jego wtyczka nic nie odpowie, oraz `bad_argument` dla stosu, który nie składa się z dokładnie jednego przedmiotu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 596 | 1.172 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_item_storage_move(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `stack` | `bytes` | Stos z jednym przedmiotem. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Zawartość magazynu. |
+| `variant` | `bytes` | Wariant zasobu: pusty dla energii. Dla przedmiotu lub płynu to identyfikator z czasu działania jako `u32` w formacie little-endian, a po nim, jeśli zasób ma komponenty, nienazwany binarny znacznik złożony NBT. |
+| `amount` | `i64` | Największa ilość do przeniesienia: liczba przedmiotów, jednostki droplet płynu lub jednostki energii. |
+| `take` | `bool` | Czy zasób jest wyjmowany. W przeciwnym razie jest wkładany. |
+
+Wynik: `bytes`. Ilość jako `i64` w formacie little-endian, a następnie stos w nowej postaci, nic dla pustego.
+
+## live_mob_link
+
+Odczytuje, z którym bytem powiązany jest mob. Daje `not_found`, gdy takiego nie ma lub już zniknął, a `bad_argument` dla moba, który nie ma takiego powiązania.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 597 | 1.175 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_mob_link(uint64_t ctx, uint64_t entity, uint32_t link, uint64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Żywy mob we wczytanym chunku. |
+| `link` | [`enum:LiveMobLink`](types.md#livemoblink) | Wybór powiązania. |
+
+Wynik: [`handle:entity`](README.md#handles). Drugi byt.
+
+## live_mob_link_set
+
+Zmienia byt, z którym powiązany jest mob. Celem języka żaby może być dowolny inny byt w jej świecie. Lama opuszcza swoją karawanę i staje za inną lamą, za którą nikt jeszcze nie idzie. Daje `conflict`, gdy ktoś już za nią idzie lub gdy inna wtyczka chroni lamę, której dotyczy zmiana, a `bad_argument` dla lamy, która już idzie za tą. Zaklęcie przywoływacza przyjmuje żywą owcę, a głowa withera żywego moba lub gracza. Powiązanie tylko do odczytu daje `unsupported`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 598 | 1.175 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_mob_link_set(uint64_t ctx, uint64_t entity, uint32_t link, uint64_t other);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Żywy mob we wczytanym chunku. |
+| `link` | [`enum:LiveMobLink`](types.md#livemoblink) | Wybór powiązania. |
+| `other` | [`handle:entity`](README.md#handles) | Drugi byt albo 0, jeśli ma nie być żadnego. Może to być uchwyt null. |
+
+W razie powodzenia zwraca 0.
+
+## live_mob_spot
+
+Odczytuje blok, który pamięta mob. Daje `not_found`, gdy mob żadnego nie pamięta, a `bad_argument` dla moba, który nigdy tego nie robi.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 599 | 1.175 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_mob_spot(uint64_t ctx, uint64_t entity, uint32_t spot, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Żywy mob we wczytanym chunku. |
+| `spot` | [`enum:LiveMobSpot`](types.md#livemobspot) | Wybór bloku. |
+
+Wynik: [`layout:BlockPos`](types.md#blockpos). Pozycja bloku.
+
+## live_mob_spot_set
+
+Zmienia blok, który pamięta mob. Otuszek zaczyna tańczyć przy szafie grającej oddalonej o mniej niż 10 bloków. Każdy inny blok daje `bad_argument`, a otuszek z wyłączoną SI lub w panice daje `conflict`. Usunięcie jego szafy grającej przerywa taniec.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 600 | 1.175 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_mob_spot_set(uint64_t ctx, uint64_t entity, uint32_t spot, const uint8_t* pos_ptr, size_t pos_len, uint32_t present);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Żywy mob we wczytanym chunku. |
+| `spot` | [`enum:LiveMobSpot`](types.md#livemobspot) | Wybór bloku. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Blok w świecie moba. |
+| `present` | `bool` | True, aby użyć `pos`, false, aby usunąć blok. |
+
+W razie powodzenia zwraca 0.
+
+## live_raids
+
+Odczytuje najazdy w świecie. Pomija taki, którego własny tick właśnie trwa.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 601 | 1.175 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_raids(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+
+Wynik: [`layouts:LiveRaid`](types.md#liveraid). Najazdy.
+
+## live_raid_heroes
+
+Odczytuje, kto walczył w najeździe i zostanie bohaterem, jeśli gracze wygrają. Daje `not_found` dla najazdu, którego nie zwraca `live_raids`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 602 | 1.175 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_raid_heroes(uint64_t ctx, uint64_t world, int32_t raid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat najazdu. |
+| `raid` | `i32` | Identyfikator najazdu. |
+
+Wynik: [`layouts:Uuid`](types.md#uuid). Gracze.
+
+## live_raid_set
+
+Zmienia poziom omenu najazdu lub liczbę jego fal. Daje `not_found` dla najazdu, którego nie zwraca `live_raids`, `bad_argument` dla liczby, której nie może mieć, a `conflict` dla zakończonego najazdu, dla poziomu omenu poniżej 2, gdy fala dodatkowa już nadeszła, i gdy inna wtyczka chroni jego środek.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 603 | 1.175 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_raid_set(uint64_t ctx, uint64_t world, int32_t raid, uint32_t what, int32_t value);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat najazdu. |
+| `raid` | `i32` | Identyfikator najazdu. |
+| `what` | [`enum:LiveRaidCount`](types.md#liveraidcount) | Wybór wartości. |
+| `value` | `i32` | Nowa wartość. |
+
+W razie powodzenia zwraca 0.

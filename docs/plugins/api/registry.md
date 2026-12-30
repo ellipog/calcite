@@ -143,9 +143,45 @@ int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t
 
 Returns 0 on success.
 
+## advancement_list
+
+Lists the advancements the server has loaded, after every data pack is applied. Read all pages in one call, as a reload can change the list. Returns `bad_argument` for a malformed `after`, `not_found` if it is no longer loaded and `unsupported` in a call that can't reach the server's data. With `whole_world`, `advancement_ids` gives them all at once in the server scope.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 586 | 1.171 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_advancement_list(uint64_t ctx, const uint8_t* after_ptr, size_t after_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `after` | `str` | Start with an empty string. For the next page, pass the last ID returned. It is excluded. |
+
+Result: `str`. Full IDs in the server's order, one per line, up to 1,024 of them and 1 MiB. Empty at the end of the list.
+
+## advancement_info
+
+Reads one loaded advancement, after every data pack is applied. This never reads a file. Returns `bad_argument` for a malformed ID, `not_found` for an unknown advancement, `budget_exceeded` over 1 MiB and `unsupported` in a call that can't reach the server's data.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 587 | 1.171 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_advancement_info(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `id` | `str` | The advancement ID. The namespace defaults to `minecraft`. |
+
+Result: `bytes`. An unnamed NBT compound. `id`, `parent` and `root` are strings, `children` and `criteria` lists of strings, and `requirements` a list of such lists, where one criterion of each is enough. `name` is the text component chat shows. `display` is a compound with `title`, `description`, `icon`, `frame` (`task`, `goal` or `challenge`), `background` and the byte flags `show_toast`, `announce_to_chat` and `hidden`. `parent` is missing for a root or if the parent isn't loaded, `root` if an ancestor isn't loaded, `display` if the advancement is never shown and `background` if there is none. Later versions can add fields.
+
 ## advancement_ids
 
-Every advancement there is, those that only give recipes too.
+Every advancement there is, those that only give recipes too, in one list. `advancement_list` gives the same IDs page by page as text, also in a region's call.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

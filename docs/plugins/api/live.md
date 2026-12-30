@@ -204,7 +204,7 @@ Returns 0 on success.
 
 ## live_block_entity_read
 
-The saved data of the block entity at a position. Gives `not_found` where there's none.
+The saved data of the block entity at a position. Gives `not_found` where there's none. Since 1.173 another plugin's is asked with `block_entity_read` first, so what it kept in memory is in it. One in the middle of a call, or whose instance isn't up, isn't asked, and none is while this plugin is itself being asked by another: that gives what was written last. Gives `budget_exceeded` once other plugins took as long in a tick as the watchdog lets them.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -225,7 +225,7 @@ Result: `bytes`. A nameless binary NBT compound.
 
 ## live_block_entity_write
 
-Sets the data of the block entity at a position. Its type and place stay as they are. For a block entity of the plugin's, `client` is what clients get, now and with the chunk; for any other, vanilla decides.
+Sets the data of the block entity at a position. Its type and place stay as they are. For a block entity of the plugin's, `client` is what clients get, now and with the chunk; for any other, vanilla decides. Since 1.173 the plugin of another's block entity is told with `block_entity_data`, after the block's `place`. Until then, container and storage calls on that block give `conflict`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -774,7 +774,7 @@ Returns 0 on success.
 
 ## live_entity_set
 
-Sets a writable number of an entity. Writing a read-only field returns `unsupported`.
+Sets a writable number of an entity. Writing a read-only field returns `unsupported`. The fields from `interested` on take 0 or 1 or a whole number in their range, and act as the mob's own AI would, which can change them again on its next tick. They give the same errors as in `live_entity_get`, and `conflict` where another plugin guards the mob, or where it first has to do something, such as drink.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2481,7 +2481,7 @@ Returns 0 on success.
 
 ## live_entity_get
 
-Reads `fishing_max_distance`, `air_drag`, `default_gravity` or `gravity`. Returns `unsupported` for other fields or an unavailable motion value, `bad_argument` for an unknown field or a line limit on a non-hook, and `stale_handle` for a missing entity.
+Reads `fishing_max_distance`, `air_drag`, `default_gravity`, `gravity`, and since 1.175 `sitting` and what a mob is doing, `interested` and those after it. Returns `unsupported` for other fields, an unavailable motion value or `sitting` on what can't sit, `bad_argument` for an unknown field or one an entity of its kind doesn't have, and `stale_handle` for a missing entity. What a mob is doing can also give `not_found` where its chunk isn't fully loaded, and `conflict` or `out_of_region` while a region turn has it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3629,3 +3629,297 @@ int32_t calcite_v1_live_storage_slot_move(uint64_t ctx, uint64_t world, int32_t 
 | `simulate` | `bool` | Whether to only report how much would move. |
 
 Result: `i64`. The amount moved, or that would move with `simulate`: item counts, fluid droplets, or energy units.
+
+## live_player_revoke
+
+Takes an advancement's criterion back from a player. Returns whether they had it. What the advancement gave them stays. Returns `bad_argument` for a malformed ID and `not_found` for an unknown advancement or criterion.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 589 | 1.171 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_player_revoke(uint64_t ctx, uint64_t player, const uint8_t* advancement_ptr, size_t advancement_len, const uint8_t* criterion_ptr, size_t criterion_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `advancement` | `str` | The advancement's ID. |
+| `criterion` | `str` | The criterion, or nothing for all of them. |
+
+Returns 1 for yes and 0 for no.
+
+## live_scoreboard_names
+
+Lists names on the main scoreboard in the game's order. Read every page in one call. An unknown kind gives `bad_argument`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 590 | 1.171 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_scoreboard_names(uint64_t ctx, uint32_t kind, uint32_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `kind` | `u32` | 1 the objectives, 2 the teams, 3 the entries the scoreboard keeps scores for. |
+| `offset` | `u32` | How many names to skip. Start at 0 and add the length of each page. |
+
+Result: `bytes`. One unnamed NBT list of strings, up to 4,096 names and 1 MiB. Zero bytes at the end.
+
+## live_display_slot
+
+Shows an objective in a display slot or clears the slot. Returns true if the slot changed. An unknown slot gives `bad_argument`, a missing objective `not_found` and a replaced one `conflict`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 591 | 1.171 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_display_slot(uint64_t ctx, const uint8_t* slot_ptr, size_t slot_len, const uint8_t* objective_ptr, size_t objective_len, int32_t serial);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `slot` | `str` | `list`, `sidebar`, `below_name` or `sidebar.team.` with a team color, such as `sidebar.team.red`. |
+| `objective` | `str` | The objective's name, or an empty string to clear the slot. |
+| `serial` | `i32` | The serial from `live_objective`, or 0 for an empty name. |
+
+Returns 1 for yes and 0 for no.
+
+## live_objective_remove
+
+Removes an objective with its scores and takes it out of every display slot. A missing objective gives `not_found` and a replaced one `conflict`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 592 | 1.171 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_objective_remove(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `objective` | `str` | The objective's name. |
+| `serial` | `i32` | The serial from `live_objective`. |
+
+Returns 0 on success.
+
+## live_team_page
+
+Reads one page of a team's members, also when the team is over the limits of `live_team_members`. A missing team gives `not_found` and a different serial gives `conflict`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 593 | 1.171 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_team_page(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint32_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `name` | `str` | The exact, nonempty team name. More than 128 UTF-8 bytes gives `budget_exceeded`. |
+| `serial` | `i32` | The positive serial from the snapshot, valid only for this server run. |
+| `offset` | `u32` | How many names to skip. Start at 0 and add the length of each page. |
+
+Result: `bytes`. One unnamed NBT list of strings, up to 4,096 names and 1 MiB. Zero bytes at the end.
+
+## live_entry_reset
+
+Drops an entry from the main scoreboard with all its scores, read-only ones too. Returns true if the scoreboard had the entry.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 594 | 1.171 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entry_reset(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `holder` | `str` | The exact holder name. |
+
+Returns 1 for yes and 0 for no.
+
+## live_item_storage_read
+
+What an item of another plugin holds, such as a tank or a battery carried along, as Fabric's `ItemStorage.ITEM` and its like read it and the item capabilities of NeoForge and Forge. The item's definition has `storage: 1b`, and its plugin's live instance answers `item_storage_read`. The answer and its failures are as for `live_storage_read`: `not_found` for vanilla's items, the plugin's own and those without storage of that kind. `bad_argument` for a stack that isn't of exactly one.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 595 | 1.172 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_item_storage_read(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `stack` | `bytes` | The stack, of one. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | What's asked for. |
+
+Result: `bytes`. The views, as `live_storage_read` gives them.
+
+## live_item_storage_move
+
+What an item of another plugin becomes as a resource is put into it or taken out. **It changes nothing by itself**: it gives how much would move and the stack as it is then, and the plugin puts that in the old one's place, or drops it, and then nothing happened. So there's no `simulate`. The item's definition has `storage: 1b`, and its plugin's live instance answers `item_storage_move`. Fails as `live_storage_move` does, but never `conflict`, with `not_found` where its plugin answers nothing and `bad_argument` for a stack that isn't of exactly one.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 596 | 1.172 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_item_storage_move(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `stack` | `bytes` | The stack, of one. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | What the item holds. |
+| `variant` | `bytes` | The resource variant, as for `live_storage_move`. |
+| `amount` | `i64` | The most to move: item counts, fluid droplets, or energy units. |
+| `take` | `bool` | Whether it's taken out, otherwise put in. |
+
+Result: `bytes`. The amount as a little-endian `i64`, then the stack as it is then, nothing for an empty one.
+
+## live_mob_link
+
+Reads which entity a mob keeps to. Gives `not_found` where there's none or it's gone, and `bad_argument` for a mob that has no such link.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 597 | 1.175 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_mob_link(uint64_t ctx, uint64_t entity, uint32_t link, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A living mob in a loaded chunk. |
+| `link` | [`enum:LiveMobLink`](types.md#livemoblink) | Which link. |
+
+Result: [`handle:entity`](README.md#handles). The other entity.
+
+## live_mob_link_set
+
+Changes which entity a mob keeps to. A frog's tongue takes any other entity in its world. A llama leaves its caravan and joins the one of another llama that nobody follows yet. `conflict` where one does, or where another plugin guards a llama that changes. `bad_argument` for a llama that's behind this one already. An evoker's spell takes a living sheep, and a wither's head a living mob or player. Gives `unsupported` for a link you can only read.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 598 | 1.175 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_mob_link_set(uint64_t ctx, uint64_t entity, uint32_t link, uint64_t other);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A living mob in a loaded chunk. |
+| `link` | [`enum:LiveMobLink`](types.md#livemoblink) | Which link. |
+| `other` | [`handle:entity`](README.md#handles) | The other entity, or 0 for none. May be the null handle. |
+
+Returns 0 on success.
+
+## live_mob_spot
+
+Reads a block a mob keeps in mind. Gives `not_found` where it has none, and `bad_argument` for a mob that never does.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 599 | 1.175 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_mob_spot(uint64_t ctx, uint64_t entity, uint32_t spot, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A living mob in a loaded chunk. |
+| `spot` | [`enum:LiveMobSpot`](types.md#livemobspot) | Which one. |
+
+Result: [`layout:BlockPos`](types.md#blockpos). The block's position.
+
+## live_mob_spot_set
+
+Changes a block a mob keeps in mind. An allay starts to dance to a jukebox less than 10 blocks away: `bad_argument` for any other block, and `conflict` for one without AI or in a panic. Clearing its jukebox stops it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 600 | 1.175 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_mob_spot_set(uint64_t ctx, uint64_t entity, uint32_t spot, const uint8_t* pos_ptr, size_t pos_len, uint32_t present);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A living mob in a loaded chunk. |
+| `spot` | [`enum:LiveMobSpot`](types.md#livemobspot) | Which one. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The block, in the mob's world. |
+| `present` | `bool` | True to use `pos`, false to clear it. |
+
+Returns 0 on success.
+
+## live_raids
+
+Reads the raids of a world. One whose own tick is running right now is left out.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 601 | 1.175 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_raids(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+
+Result: [`layouts:LiveRaid`](types.md#liveraid). The raids.
+
+## live_raid_heroes
+
+Reads who fought in a raid and becomes a hero if the players win. `not_found` for a raid `live_raids` doesn't give.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 602 | 1.175 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_raid_heroes(uint64_t ctx, uint64_t world, int32_t raid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The raid's world. |
+| `raid` | `i32` | The raid ID. |
+
+Result: [`layouts:Uuid`](types.md#uuid). The players.
+
+## live_raid_set
+
+Changes a raid's omen level or how many waves it has. `not_found` for a raid `live_raids` doesn't give, `bad_argument` for a number it can't have, and `conflict` for a raid that's over, for an omen level under 2 once the bonus wave has come, and where another plugin guards its center.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 603 | 1.175 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_raid_set(uint64_t ctx, uint64_t world, int32_t raid, uint32_t what, int32_t value);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The raid's world. |
+| `raid` | `i32` | The raid ID. |
+| `what` | [`enum:LiveRaidCount`](types.md#liveraidcount) | Which. |
+| `value` | `i32` | What it's to be. |
+
+Returns 0 on success.

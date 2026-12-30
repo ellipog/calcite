@@ -123,7 +123,8 @@ pub fn ready(ctx: GlobalCtx, e: Event) ! AbiError {
 | `player_experience(player)` | Struktura `ExperienceStatus` ze stanem z początku wywołania funkcji zwrotnej. Zawiera zatwierdzony poziom `level`, stopień wypełnienia paska `progress` i zapisaną sumę punktów `total` (`XpTotal`). Nie uwzględnia oczekujących zmian z `player_give_experience`. | `wrong_phase`, jeśli migawka jest niedostępna. `out_of_region`, `stale_handle`. |
 | `player_enchantment_seed(player)` | Odczytuje ziarno stołu do zaklinania gracza z początku wywołania. | `wrong_phase` przy braku migawki. `out_of_region`, `stale_handle`. |
 | `player_advancement_done(player, id)` | Czy gracz zdobył dany postęp, np. `minecraft:story/root`. Funkcja zwraca `false` tylko dla znanego postępu, którego gracz jeszcze nie zdobył. | `bad_argument` dla nieprawidłowego identyfikatora, `not_found` dla nieznanego postępu. `wrong_phase`, jeśli migawka jest niedostępna. `out_of_region`, `stale_handle`. |
-| `advancement_ids()`, `advancement_read(id)` | ID wszystkich postępów oraz dane jednego z nich: nazwa, kryteria i wymagania, miejsce w drzewie i sposób wyświetlania. Zakres serwera z `whole_world`. | `not_found` dla nieistniejącego postępu, `wrong_phase` w każdym innym zakresie. |
+| `player_advancement(player, id)` | Stan gracza w jednym postępie z czasem zaliczenia każdego kryterium. Interpretuje go `AdvancementProgress.read`: zobacz [Postępy](#advancements). | `bad_argument`, `not_found`, `budget_exceeded`, `unsupported`, `out_of_region`, `stale_handle`. |
+| `advancement_ids()`, `advancement_read(id)` | ID wszystkich postępów oraz dane jednego z nich: nazwa, kryteria i wymagania, miejsce w drzewie i sposób wyświetlania. Zakres serwera z `whole_world`. W regionie to samo podają `advancement_list` i `advancement_info`: zobacz [Postępy](#advancements). | `not_found` dla nieistniejącego postępu, `wrong_phase` w każdym innym zakresie. |
 | `advancement_load(id, json, keep)`, `advancement_remove(id)` | Dodawanie postępu podczas działania serwera i usuwanie go z tego, co zachowuje świat. Jest dostępny od razu, więc jedno wywołanie może go dodać, przyznać i znów usunąć, a gracz zobaczy powiadomienie. Znika po `/reload` lub ponownym uruchomieniu, chyba że `keep` zachowało go w świecie. Zakres serwera z `whole_world` i `world_write`. | `conflict`, jeśli ID jest zajęte, `bad_argument`, jeśli nie jest to postęp, `wrong_phase` w każdym innym zakresie. |
 | `player_advancement_read(player, id)`, `player_advancement_change(player, id, criterion, grant)` | Jak daleko gracz jest z postępem i kiedy spełnił każde kryterium, a także przyznanie lub odebranie kryterium. Zakres serwera z `whole_world`. | `not_found` dla nieistniejącego postępu, `stale_handle`, `wrong_phase` w każdym innym zakresie. |
 | `player_entity(player)` | Uchwyt `Entity` bytu gracza, który można przekazać do `entity_snapshot`. Traci ważność po odrodzeniu gracza, zmianie świata lub opuszczeniu serwera. | `unsupported`, jeśli byt gracza jeszcze nie istnieje. `out_of_region`, `stale_handle`. |
@@ -166,6 +167,30 @@ pub fn highlighted(ctx: RegionCtx, player: Player, id: String) -> bool? ! AbiErr
 Gdy brakuje `recipeBook`, wynikiem jest `none`. Pusta książka zawiera dwa puste zbiory. `known` zawiera poznane receptury, a `highlighted` te nadal oznaczone do wyświetlenia. Każdy zbiór zachowuje zapisaną kolejność identyfikatorów z przestrzenią nazw. Po ponownym wczytaniu w obu zbiorach mogą pozostać identyfikatory usuniętych receptur. Znajomość receptury nie oznacza, że gracz może wytworzyć przedmiot.
 
 Dla `crafting`, `furnace`, `blast_furnace` i `smoker` pola `open` i `filtering` informują, czy dana karta jest otwarta i czy gracz włączył filtr receptur, z których może teraz skorzystać.
+
+## Postępy {#advancements}
+
+`calcite.advancements` odczytuje postępy wczytane przez serwer po zastosowaniu wszystkich paczek danych oraz stan gracza w jednym z nich. Używaj go w wywołaniu regionalnym, serwerowym lub na żywo z API 1.171.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.advancements.{Advancement, AdvancementProgress}
+
+pub fn to_go(ctx: RegionCtx, player: Player) -> String ! AbiError {
+    let goal = try Advancement.read(ctx, "minecraft:adventure/adventuring_time")
+    let progress = try AdvancementProgress.read(ctx, player, goal.id)
+    if progress.done { return String("Done") }
+    return "{progress.remaining().len()} of {goal.criteria.len()} criteria to go"
+}
+```
+
+`Advancement.ids(ctx)` podaje identyfikatory wszystkich wczytanych postępów, także tych od receptur. `Advancement.read` daje `name` postępu w postaci wyświetlanej na czacie, jego `criteria` i miejsce w drzewie: `parent`, `root` i bezpośrednie `children`. `requirements` zawiera grupy kryteriów, a gracz potrzebuje jednego z każdej grupy. `display` ma wartość `none`, jeśli postęp nigdy nie jest wyświetlany. `root` ma wartość `none`, jeśli któryś przodek nie jest wczytany.
+
+`AdvancementProgress.read` podaje w `done`, czy gracz zdobył postęp. `awarded()` i `remaining()` dzielą kryteria, a `obtained(criterion)` podaje czas w milisekundach od 1970 roku UTC. Gra zapisuje pełne sekundy, więc milisekundy znikają, gdy gracz dołączy ponownie lub paczki danych zostaną przeładowane. Oba wyniki są kopiami. Po zmianie odczytaj je ponownie.
+
+Nieznany postęp daje `not_found`, a błędnie sformatowany identyfikator `bad_argument`. Wynik powyżej 1 MiB daje `budget_exceeded`, a wywołanie bez dostępu do danych serwera lub połączenia gracza `unsupported`. Używane są tu wywołania `advancement_list`, `advancement_info` i `player_advancement`.
+
+Natywna wtyczka może też zmieniać stan w swojej [instancji live](live-instance.md#players). `progress.award(ctx, criterion)` zalicza w niej graczowi kryterium, a `progress.revoke(ctx, criterion)` je cofa. Obie funkcje zwracają, czy coś się zmieniło. Po cofnięciu nagrody pozostają.
 
 ## Zmiana stanu gracza {#changing-a-player}
 

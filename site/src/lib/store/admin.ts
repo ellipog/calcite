@@ -3,6 +3,7 @@
 // Everything a publisher or the server wrote stays text: the pages never render it as HTML.
 
 import { INTL_LOCALE, type Locale } from '@/lib/i18n/config';
+import type { ForumDict } from '@/lib/i18n/forum-en';
 import { fill, type StoreDict } from '@/lib/i18n/store-en';
 import { readListings, readPublisher, type Get } from './api';
 import { catalogueOf, type Project } from './catalogue';
@@ -77,11 +78,14 @@ export interface ReleaseDetails {
 /** The longest reason the directory keeps with a revoke or takedown, in bytes. */
 export const REASON_MAX = 1000;
 
-export const EVENT_TYPES = ['project.created', 'project.updated', 'release.created', 'release.updated', 'review.requested', 'review.approved', 'review.rejected'] as const;
-export type EventType = (typeof EVENT_TYPES)[number];
+const PRESELECTED = ['project.created', 'project.updated', 'release.created', 'release.updated', 'review.requested'] as const;
+export const EVENT_TYPES = [...PRESELECTED, 'review.approved', 'review.rejected', 'forum.reported'] as const;
+type WebhookEventType = (typeof EVENT_TYPES)[number];
+/** The store dictionary supplies these labels. The forum supplies its own. */
+export type EventType = Exclude<WebhookEventType, 'forum.reported'>;
 
-/** The events a new webhook starts with: all but the review decisions. */
-export const DEFAULT_EVENTS: readonly EventType[] = EVENT_TYPES.filter((t) => t !== 'review.approved' && t !== 'review.rejected');
+/** New destinations receive review decisions and forum reports only by explicit choice. */
+export const DEFAULT_EVENTS: readonly WebhookEventType[] = PRESELECTED;
 
 export interface Hook {
 	id: number;
@@ -108,7 +112,7 @@ export interface DirectoryEvent {
 	id: string;
 	type: string;
 	created: number;
-	data: { plugin: string; version?: string; sha256?: string; publisher?: string; owner?: string; change?: string };
+	data: { plugin: string; version?: string; sha256?: string; publisher?: string; owner?: string; change?: string; thread?: number; post?: number; count?: number };
 }
 
 export interface Webhooks {
@@ -127,6 +131,7 @@ export class ApiError extends Error {
 		message: string,
 		readonly field = '',
 		readonly reason = '',
+		readonly retryAt?: Date,
 	) {
 		super(message);
 	}
@@ -157,7 +162,9 @@ export async function api<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: st
 	if (!res.ok) {
 		const e = (value ?? {}) as Record<string, unknown>;
 		const text = (key: string) => (typeof e[key] === 'string' ? e[key] : '');
-		throw new ApiError(res.status, text('error'), text('message'), text('field'), text('reason'));
+		const delay = res.status === 429 ? Number(res.headers.get('Retry-After')) : 0;
+		const retryAt = Number.isInteger(delay) && delay > 0 && delay <= 86400 ? new Date(Date.now() + delay * 1000) : undefined;
+		throw new ApiError(res.status, text('error'), text('message'), text('field'), text('reason'), retryAt);
 	}
 	return value as T;
 }
@@ -270,8 +277,10 @@ export const rotateHook = (token: string, id: number) => api<{ secret: string }>
 export const retryDelivery = (token: string, id: number, event: string) => api<{ changed: true }>('POST', `/admin/webhooks/${id}/retry`, token, { event });
 
 /** An event type's label, or the type itself when the dictionary doesn't know it. */
-export function eventLabel(labels: Record<EventType, string>, type: string): string {
-	return (EVENT_TYPES as readonly string[]).includes(type) ? labels[type as EventType] : type;
+export function eventLabel({ d, forum }: { d: StoreDict; forum: ForumDict }, type: string): string {
+	if (type === 'forum.reported') return forum.forumReported;
+	const labels = d.admin.types;
+	return Object.hasOwn(labels, type) ? labels[type as keyof typeof labels] : type;
 }
 
 /** What a delivery's status shows: a failed connection, the HTTP status, or queued. */
