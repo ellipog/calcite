@@ -382,6 +382,7 @@ These print their results, or write them where they're told. None is recorded in
 | [`spawn_terrain_bench.calx`](../src/rig/spawn_terrain_bench.calx) | Server ticks with parallel natural spawning active and two hoppers transferring an item inside a chunk holding 0, 256, or 1,024 full chests |
 | [`data_get_bench.calx`](../src/rig/data_get_bench.calx) | `/data get` inside datapack functions across 200 villagers (`Pos[0]` scaled, `Pos`, whole entity) and 200-entry command storage |
 | [`data_merge_bench.calx`](../src/rig/data_merge_bench.calx) | 200 `/data merge storage` commands updating a top-level or nested key inside a 500-key command storage compound |
+| [`full_pickup_bench.calx`](../src/rig/full_pickup_bench.calx) | The tick as 5 or 20 players with no room left, for blocks or filled shulker boxes, stand on 30 dropped stacks each |
 | [`inv_changed_bench.calx`](../src/rig/inv_changed_bench.calx) | Idle and single-slot-change ticks with 20 players carrying 0, 12, or 35 full shulker boxes |
 | [`crafting_lookup_bench.calx`](../src/rig/crafting_lookup_bench.calx) | Crafting recipe lookups (`world.crafting.find`) across vanilla 26.4.1 recipes for non-matching and shaped grids |
 | [`mob_farm_bench.calx`](../src/rig/mob_farm_bench.calx) | Server tick times, packet and movement digests in a walled pen with a player, live mobs and configurable cramming damage |
