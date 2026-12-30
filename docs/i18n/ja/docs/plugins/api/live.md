@@ -3630,13 +3630,129 @@ int32_t calcite_v1_live_storage_slot_move(uint64_t ctx, uint64_t world, int32_t 
 
 結果: `i64`. 移動した量。`simulate` のときは移動するはずの量。アイテムの個数、液体の droplet 数、またはエネルギー単位。
 
+## live_player_revoke
+
+プレイヤーから進捗の達成基準を取り消します。プレイヤーがそれを満たしていたかどうかを返します。進捗で得たものはそのまま残ります。ID の形式が正しくない場合は `bad_argument`、進捗または達成基準が存在しない場合は `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 589 | 1.171 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_player_revoke(uint64_t ctx, uint64_t player, const uint8_t* advancement_ptr, size_t advancement_len, const uint8_t* criterion_ptr, size_t criterion_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `advancement` | `str` | 進捗の ID。 |
+| `criterion` | `str` | 達成基準。空ならすべて。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_scoreboard_names
+
+メインのスコアボードの名前をゲームの順序で一覧します。すべてのページを 1 回の呼び出しで読み取ってください。不明な種類は `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 590 | 1.171 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_scoreboard_names(uint64_t ctx, uint32_t kind, uint32_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `kind` | `u32` | 1 は目的、2 はチーム、3 はスコアボードがスコアを保持しているエントリー。 |
+| `offset` | `u32` | 読み飛ばす名前の数。0 から始め、各ページの長さを足します。 |
+
+結果: `bytes`. 無名の NBT 文字列リスト。最大 4,096 件、合計 1 MiB までです。終わりでは 0 バイトです。
+
+## live_display_slot
+
+表示スロットに目的を表示するか、スロットを空にします。スロットが変わった場合は true を返します。不明なスロットは `bad_argument`、目的がなければ `not_found`、置き換えられていれば `conflict` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 591 | 1.171 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_display_slot(uint64_t ctx, const uint8_t* slot_ptr, size_t slot_len, const uint8_t* objective_ptr, size_t objective_len, int32_t serial);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `slot` | `str` | `list`、`sidebar`、`below_name`、または `sidebar.team.` にチームの色を付けたもの。`sidebar.team.red` などです。 |
+| `objective` | `str` | 目的の名前。スロットを空にするには空文字列。 |
+| `serial` | `i32` | `live_objective` が返したシリアル番号。名前が空なら 0。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_objective_remove
+
+目的をスコアごと削除し、すべての表示スロットから外します。目的がなければ `not_found`、置き換えられていれば `conflict` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 592 | 1.171 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_objective_remove(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `objective` | `str` | 目的の名前。 |
+| `serial` | `i32` | `live_objective` が返したシリアル番号。 |
+
+成功時は 0 を返します。
+
+## live_team_page
+
+チームのメンバーを 1 ページ分読み取ります。`live_team_members` の上限を超えるチームにも使えます。チームがなければ `not_found`、シリアル番号が異なれば `conflict` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 593 | 1.171 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_team_page(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint32_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `name` | `str` | 空でない正確なチーム名。UTF-8 で 128 バイトを超えると `budget_exceeded` を返します。 |
+| `serial` | `i32` | スナップショットに含まれる正のシリアル番号。サーバーの次回起動時には使えません。 |
+| `offset` | `u32` | 読み飛ばす名前の数。0 から始め、各ページの長さを足します。 |
+
+結果: `bytes`. 無名の NBT 文字列リスト。最大 4,096 件、合計 1 MiB までです。終わりでは 0 バイトです。
+
+## live_entry_reset
+
+メインのスコアボードからエントリーを、読み取り専用のものも含めてすべてのスコアごと削除します。スコアボードにそのエントリーがあった場合は true を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 594 | 1.171 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entry_reset(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `holder` | `str` | スコアを持つエントリーの正確な名前。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
 ## live_item_storage_read
 
 持ち運べるタンクやバッテリーなど、ほかのプラグインのアイテムの中身です。Fabric の `ItemStorage.ITEM` などや、NeoForge と Forge のアイテムのケイパビリティが読むものと同じです。アイテムの定義に `storage: 1b` があり、そのプラグインのライブインスタンスが `item_storage_read` に応答します。応答と失敗は `live_storage_read` と同じです。バニラのアイテム、プラグイン自身のアイテム、その種類のストレージがないアイテムは `not_found`、ちょうど 1 個ではないスタックは `bad_argument` です。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 586 | 1.171 | live | `live` | `live` | プロトコルバージョンに非依存 |
+| 595 | 1.172 | live | `live` | `live` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_live_item_storage_read(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
@@ -3655,7 +3771,7 @@ int32_t calcite_v1_live_item_storage_read(uint64_t ctx, const uint8_t* stack_ptr
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 587 | 1.171 | live | `live` | `live` | プロトコルバージョンに非依存 |
+| 596 | 1.172 | live | `live` | `live` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_live_item_storage_move(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint8_t* out_ptr, size_t out_cap);

@@ -465,6 +465,7 @@ Use `ArrowEdit` em flechas comuns e espectrais. Defina pelo menos um campo. `pic
 | `live_player_cooldown`, `live_player_using` | A espera de um item, e manter o uso pressionado. |
 | `live_player_stack_cooldown` | O grupo de `use_cooldown` da pilha ou, na falta de grupo, o ID do item. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Dão um critério de um progresso, somam a uma estatística, leem uma. |
+| `live_player_revoke` | Retira um critério de um progresso, ou todos. [`calcite.advancements`](players.md#advancements) os lê com seus momentos. |
 | `live_player_stat_edit` | Corrige uma estatística sem alterar a pontuação. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Se a proteção do ponto de nascimento, a borda do mundo e as proteções de outros plugins deixam que ele, ou alguém que não está online, mude um bloco, e se o modo de jogo dele deixa. |
 | `live_guarded` | Se as proteções de outros plugins deixam que o próprio plugin mude o que há em uma posição. |
@@ -550,7 +551,7 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
 
 `slot(n)` restringe um armazenamento a um de seus slots ou tanques, contados a partir de 0 como `views` os lista: `tank.slot(1).move_to(...)`. Sem `calcite.transfer`, é `live_storage_slot_move`. Para isso, o dono também responde `storage_slot_move`, ou o byte 0 se o armazenamento dele não tiver slots para acessar. Nesse caso o resultado é `unsupported`, assim como ao simular quando o dono não responde nada. O que o destino acaba não aceitando volta para o mesmo slot, então, se nada puder ser colocado nele, fica em `unconfirmed`.
 
-Itens também podem conter algo, como um tanque ou uma bateria. A definição deles tem então `storage: 1b`, e a instância responde `item_storage_read` e `item_storage_move`. Outro plugin usa `HeldItems`, `HeldFluids` ou `HeldEnergy` de `calcite.transfer` com uma pilha de um: `fill_from(ctx, tank, ...)` o enche a partir do armazenamento de um bloco, e `empty_into(ctx, tank, ...)` o esvazia nele. Quando retornam, o bloco já mudou, mas o item só em `stack`. Use-os apenas com um item que o plugin possa alterar e devolva `stack` ao slot logo em seguida: senão, o que foi movido fica duplicado ou se perde. Os itens de uma pilha maior são tratados um a um. Disponível a partir da API de plugins 1.171.
+Itens também podem conter algo, como um tanque ou uma bateria. A definição deles tem então `storage: 1b`, e a instância responde `item_storage_read` e `item_storage_move`. Outro plugin usa `HeldItems`, `HeldFluids` ou `HeldEnergy` de `calcite.transfer` com uma pilha de um: `fill_from(ctx, tank, ...)` o enche a partir do armazenamento de um bloco, e `empty_into(ctx, tank, ...)` o esvazia nele. Quando retornam, o bloco já mudou, mas o item só em `stack`. Use-os apenas com um item que o plugin possa alterar e devolva `stack` ao slot logo em seguida: senão, o que foi movido fica duplicado ou se perde. Os itens de uma pilha maior são tratados um a um. Disponível a partir da API de plugins 1.172.
 
 ## Menus {#menus}
 
@@ -643,6 +644,8 @@ pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
 
 `move_members` verifica todas as entradas antes de movê-las. Aceita de 1 a 256 entradas distintas. Passe `none` na origem para entradas sem equipe ou no destino para sair da equipe. Se a equipe atual ou o número de série não corresponder, a chamada retorna `conflict`.
 
+`LiveTeam.names(ctx)` lista todas as equipes com a API 1.171. `LiveTeam.all(ctx)` lê as equipes cujos nomes não estão vazios e respeitam o limite de 128 bytes UTF-8 de `live_team`. `key.add(ctx, holders)` coloca qualquer número de entradas na equipe e as tira das equipes em que estavam. Se alguma estiver em uma equipe com nome mais longo, nenhuma é movida e o resultado é `budget_exceeded`. `key.take_off(ctx, holders)` remove as que estão nela e ignora as demais. As duas retornam quantas entradas mudaram. Elas movem até 256 por vez, então um erro pode deixar algumas já movidas. `key.all_members(ctx)` lê uma equipe de qualquer tamanho, além dos limites de `members`.
+
 O nome aceita até 128 bytes em UTF-8 e cada entrada até 1.024. Um instantâneo ou uma alteração aceita até 256 KiB. A lista de membros aceita até 4.096 entradas. Cada lista tem limite de 1 MiB. Exceder um limite resulta em `budget_exceeded`. Uma equipe maior ainda pode ser alterada e receber membros enquanto o nome, as configurações e os membros somarem até 1 MiB.
 
 ### Efeitos de blocos {#block-effects}
@@ -688,6 +691,26 @@ pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
 As chamadas diretas usam compostos NBT sem nome. Uma pontuação ausente retorna zero bytes. `serial`, `value` e `expected` são campos `Int`. `criterion` é uma string. `slots` lista os nomes das posições de exibição em ordem de ID. `hearts`, `auto_update`, `read_only` e `locked` são indicadores `Byte` com valor 0 ou 1. `title` e `label` são componentes de texto no formato usado para salvá-los. O campo `type` de `format` aceita `minecraft:blank`, `minecraft:fixed` com um componente em `value` ou `minecraft:styled` com campos de estilo. Versões posteriores podem adicionar campos, posições e formatos. O SDK entrega em `other_format` um formato que não conhece.
 
 Defina `clear_label` ou `clear_format` como `Byte` 1 e omita o campo correspondente. Edições vazias, chaves desconhecidas ou repetidas, campos contraditórios e tipos incorretos geram `bad_argument`. Os nomes do objetivo e da entrada precisam ter conteúdo e respeitar os dois limites por nome, 32.767 unidades UTF-16 e 65.535 bytes em UTF-8 modificado. Uma resposta ou edição NBT acima de 256 KiB ou com mais de 64 níveis de aninhamento gera `budget_exceeded`.
+
+A API 1.171 permite listar o placar, mudar o que suas posições de exibição mostram e remover um objetivo. Este exemplo deixa os pontos só na lista de jogadores, esvazia a barra lateral e remove os objetivos da última rodada:
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.live_scores.{DisplaySlot, LiveObjective, clear_slot}
+
+pub fn end_round(ctx: LiveCtx) ! AbiError {
+    let points = (try LiveObjective.named(ctx, "points")).key
+    _ = try points.show_only(ctx, some(DisplaySlot.PlayerList))
+    _ = try clear_slot(ctx, DisplaySlot.Sidebar)
+    for o in try LiveObjective.all(ctx, some(String("dummy"))) {
+        if o.key.name.starts_with("round.") { try o.key.remove(ctx) }
+    }
+}
+```
+
+`LiveObjective.names` e `LiveObjective.all` abrangem todos os objetivos ou só os de um critério, como o que `Statistic.criterion()` fornece. `shown_in` encontra o objetivo de uma posição. `show` coloca um objetivo em uma posição no lugar do que havia, e `show_only` também o tira das outras. `DisplaySlot.TeamSidebar(color)` é a barra lateral dos jogadores de uma equipe dessa cor. Essas chamadas retornam false se nada mudou. `remove` também remove as pontuações do objetivo. O jogo permite um objetivo com nome vazio, mas nenhuma outra chamada consegue lê-lo, então só `names` o inclui.
+
+`score_entries` lista todas as entradas, `scores_of` lê todas as pontuações de uma e `reset_scores` remove a entrada com todas elas. Uma entrada cujo último objetivo foi removido continua na lista até ser redefinida. As chamadas diretas são `live_scoreboard_names` e `live_team_page`, com até 4.096 nomes por página, `live_display_slot`, `live_objective_remove` e `live_entry_reset`.
 
 ### Marcas em mapas {#marks-on-maps}
 

@@ -142,3 +142,39 @@ int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t
 | `flags` | `u32` | Flagi `LootAdd`. 0 nie zmienia tabeli z paczki danych świata, a `data_packs` dodaje pule także tam. |
 
 W razie powodzenia zwraca 0.
+
+## advancement_list
+
+Podaje listę postępów wczytanych przez serwer po zastosowaniu wszystkich paczek danych. Odczytaj wszystkie strony w jednym wywołaniu, bo przeładowanie może zmienić listę. Zwraca `bad_argument` dla błędnie sformatowanego `after`, `not_found`, jeśli nie jest on już wczytany, oraz `unsupported` w wywołaniu bez dostępu do danych serwera.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 586 | 1.171 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_advancement_list(uint64_t ctx, const uint8_t* after_ptr, size_t after_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `after` | `str` | Na początku podaj pusty ciąg znaków. Aby pobrać następną stronę, przekaż ostatni zwrócony identyfikator. Odczyt rozpocznie się tuż po nim. |
+
+Wynik: `str`. Pełne identyfikatory w kolejności serwera, po jednym w wierszu, najwyżej 1024 i 1 MiB. Pusty wynik oznacza koniec listy.
+
+## advancement_info
+
+Odczytuje jeden wczytany postęp po zastosowaniu wszystkich paczek danych. Nigdy nie czyta pliku. Zwraca `bad_argument` dla błędnie sformatowanego identyfikatora, `not_found` dla nieznanego postępu, `budget_exceeded` powyżej 1 MiB oraz `unsupported` w wywołaniu bez dostępu do danych serwera.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 587 | 1.171 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_advancement_info(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `id` | `str` | Identyfikator postępu. Domyślna przestrzeń nazw to `minecraft`. |
+
+Wynik: `bytes`. Nienazwany tag złożony NBT. `id`, `parent` i `root` to ciągi znaków, `children` i `criteria` to listy ciągów znaków, a `requirements` to lista takich list, z których każdej wystarczy jedno kryterium. `name` to komponent tekstowy wyświetlany na czacie. `display` to tag złożony z polami `title`, `description`, `icon`, `frame` (`task`, `goal` lub `challenge`), `background` i flagami bajtowymi `show_toast`, `announce_to_chat` i `hidden`. `parent` nie występuje dla korzenia lub gdy postęp nadrzędny nie jest wczytany, `root`, gdy któryś przodek nie jest wczytany, `display`, gdy postęp nigdy nie jest wyświetlany, a `background`, gdy go nie ma. Późniejsze wersje mogą dodać pola.

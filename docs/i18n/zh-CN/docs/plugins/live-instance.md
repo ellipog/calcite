@@ -465,6 +465,7 @@ pub fn prepare_spectral_arrow(ctx: LiveCtx, projectile: Entity, target: Entity) 
 | `live_player_cooldown`、`live_player_using` | 物品的冷却，以及按住使用。 |
 | `live_player_stack_cooldown` | 使用物品堆的 `use_cooldown` 组。没有组时使用物品 ID。 |
 | `live_player_grant`、`live_player_stat_add`、`live_player_stat_value` | 授予进度的一个条件、增加统计数据、读取统计数据。 |
+| `live_player_revoke` | 撤销进度的一项或全部条件。[`calcite.advancements`](players.md#advancements) 可读取这些条件及其时间。 |
 | `live_player_stat_edit` | 修正统计值，不改变分数。 |
 | `live_may_build`、`live_may_build_as`、`live_may_use` | 出生点保护、世界边界和其他插件的防护是否允许该玩家（或不在线的某人）更改方块，以及其游戏模式是否允许。 |
 | `live_guarded` | 其他插件的防护是否允许插件自己更改某位置的内容。 |
@@ -550,7 +551,7 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
 
 `slot(n)` 把存储限定为其中一个槽位或储罐，从 0 开始按 `views` 列出的顺序计数：`tank.slot(1).move_to(...)`。不使用 `calcite.transfer` 时，对应的是 `live_storage_slot_move`。为此，所有者还要应答 `storage_slot_move`；如果其存储没有可单独访问的槽位，则应答字节 0，结果就是 `unsupported`。模拟时所有者完全不应答，结果也是 `unsupported`。目标最终没有收下的部分会放回同一个槽位，因此如果该槽位不能放入资源，这部分就计入 `unconfirmed`。
 
-物品也可以装有内容，例如储罐或电池。这时其定义带有 `storage: 1b`，实例应答 `item_storage_read` 和 `item_storage_move`。其他插件对只有一个物品的物品堆使用 `calcite.transfer` 中的 `HeldItems`、`HeldFluids` 或 `HeldEnergy`：`fill_from(ctx, tank, ...)` 从方块的存储向其装入，`empty_into(ctx, tank, ...)` 把其内容倒入方块的存储。它们返回时，方块已经改变，而物品的变化只在 `stack` 中。因此只对插件有权更改的物品使用，并在之后立即把 `stack` 放回槽位，否则移动的内容会翻倍或丢失。较大的物品堆要逐个物品处理。从插件 API 1.171 开始提供。
+物品也可以装有内容，例如储罐或电池。这时其定义带有 `storage: 1b`，实例应答 `item_storage_read` 和 `item_storage_move`。其他插件对只有一个物品的物品堆使用 `calcite.transfer` 中的 `HeldItems`、`HeldFluids` 或 `HeldEnergy`：`fill_from(ctx, tank, ...)` 从方块的存储向其装入，`empty_into(ctx, tank, ...)` 把其内容倒入方块的存储。它们返回时，方块已经改变，而物品的变化只在 `stack` 中。因此只对插件有权更改的物品使用，并在之后立即把 `stack` 放回槽位，否则移动的内容会翻倍或丢失。较大的物品堆要逐个物品处理。从插件 API 1.172 开始提供。
 
 ## 菜单 {#menus}
 
@@ -643,6 +644,8 @@ pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
 
 `move_members` 在移动前检查全部条目。每次提供 1 到 256 个不同的条目。传入 `none` 作为源队伍时，条目必须未加入任何队伍。将其作为目标队伍时，条目会退出原队伍。所属队伍或序列号不符时返回 `conflict`。
 
+使用 API 1.171 时，`LiveTeam.names(ctx)` 列出所有队伍的名称。`LiveTeam.all(ctx)` 读取名称非空且符合 `live_team` 上限（UTF-8 编码下 128 字节）的队伍。`key.add(ctx, holders)` 将任意数量的条目加入该队伍，并使其离开原队伍。如果其中某个条目所在队伍的名称超出上限，则不移动任何条目，并返回 `budget_exceeded`。`key.take_off(ctx, holders)` 移除属于该队伍的条目，其余不受影响。两者都返回移动的条目数。每次最多移动 256 个，因此出错时可能已有部分条目移动。`key.all_members(ctx)` 可读取任意大小的队伍，不受 `members` 的限制。
+
 按 UTF-8 编码计算，队名最多 128 字节，每个条目最多 1,024 字节。快照和修改数据各限 256 KiB。成员列表最多 4,096 项。每个列表最多 1 MiB。超出限制时返回 `budget_exceeded`。成员更多的队伍仍可修改设置，只要名称、设置和成员合计不超过 1 MiB，也能继续加入成员。
 
 ### 方块效果 {#block-effects}
@@ -688,6 +691,26 @@ pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
 底层调用使用未命名的 NBT 复合标签。分数不存在时返回零字节。`serial`、`value` 和 `expected` 的类型为 `Int`。`criterion` 是字符串。`slots` 按 ID 顺序列出显示槽名称。`hearts`、`auto_update`、`read_only` 和 `locked` 是值为 0 或 1 的 `Byte` 标志。`title` 和 `label` 使用存档中的文本组件格式。`format` 的 `type` 可为 `minecraft:blank`、在 `value` 中带有组件的 `minecraft:fixed`，或带有样式字段的 `minecraft:styled`。以后的版本可能新增字段、显示槽和格式。SDK 不认识的格式会放在 `other_format` 中。
 
 将 `clear_label` 或 `clear_format` 设为 `Byte` 1，并省略对应的设置字段。修改内容为空、键未知或重复、字段冲突或类型错误时返回 `bad_argument`。目标和条目名称均不能为空，每个名称最多包含 32,767 个 UTF-16 码元，且以修改版 UTF-8 编码时不得超过 65,535 字节。单次 NBT 回复或修改超过 256 KiB 或嵌套超过 64 层时返回 `budget_exceeded`。
+
+API 1.171 可以列出记分板内容、更改显示位置的内容并移除目标。以下示例只在玩家列表中显示点数、清空侧边栏并移除上一轮的目标：
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.live_scores.{DisplaySlot, LiveObjective, clear_slot}
+
+pub fn end_round(ctx: LiveCtx) ! AbiError {
+    let points = (try LiveObjective.named(ctx, "points")).key
+    _ = try points.show_only(ctx, some(DisplaySlot.PlayerList))
+    _ = try clear_slot(ctx, DisplaySlot.Sidebar)
+    for o in try LiveObjective.all(ctx, some(String("dummy"))) {
+        if o.key.name.starts_with("round.") { try o.key.remove(ctx) }
+    }
+}
+```
+
+`LiveObjective.names` 和 `LiveObjective.all` 涵盖所有目标，或仅涵盖使用某一准则的目标，例如 `Statistic.criterion()` 给出的准则。`shown_in` 查找某个位置上的目标。`show` 用目标替换该位置原有的内容，`show_only` 还会将它从其他位置移除。`DisplaySlot.TeamSidebar(color)` 是该颜色队伍的玩家看到的侧边栏。没有变化时，这些调用返回 false。`remove` 会一并移除目标的分数。游戏允许目标的名称为空，但其他调用无法读取这样的目标，因此只有 `names` 会包含它。
+
+`score_entries` 列出所有条目，`scores_of` 读取一个条目的所有分数，`reset_scores` 将该条目连同所有分数一并移除。最后一个目标被移除后，条目仍会留在列表中，直到被重置。底层调用为 `live_scoreboard_names` 和 `live_team_page`（每页最多 4,096 个名称）、`live_display_slot`、`live_objective_remove` 和 `live_entry_reset`。
 
 ### 地图上的标记 {#marks-on-maps}
 

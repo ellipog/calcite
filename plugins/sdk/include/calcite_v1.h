@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 171u
-#define CALCITE_V1_ABI_VERSION 0x100abu
-#define CALCITE_V1_FN_COUNT 588u
+#define CALCITE_V1_ABI_MINOR 172u
+#define CALCITE_V1_ABI_VERSION 0x100acu
+#define CALCITE_V1_FN_COUNT 597u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2910,6 +2910,15 @@ typedef struct CalciteHostV1 {
     int32_t (*player_drop_stack)(void* host, uint64_t ctx, uint64_t player, int64_t request, const uint8_t* stack_ptr, size_t stack_len, uint32_t scatter);
     int32_t (*world_drop_item)(void* host, uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* stack_ptr, size_t stack_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
     int32_t (*live_storage_slot_move)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint32_t slot, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+    int32_t (*advancement_list)(void* host, uint64_t ctx, const uint8_t* after_ptr, size_t after_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*advancement_info)(void* host, uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_advancement)(void* host, uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_player_revoke)(void* host, uint64_t ctx, uint64_t player, const uint8_t* advancement_ptr, size_t advancement_len, const uint8_t* criterion_ptr, size_t criterion_len);
+    int32_t (*live_scoreboard_names)(void* host, uint64_t ctx, uint32_t kind, uint32_t offset, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_display_slot)(void* host, uint64_t ctx, const uint8_t* slot_ptr, size_t slot_len, const uint8_t* objective_ptr, size_t objective_len, int32_t serial);
+    int32_t (*live_objective_remove)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial);
+    int32_t (*live_team_page)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint32_t offset, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_entry_reset)(void* host, uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len);
     int32_t (*live_item_storage_read)(void* host, uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_item_storage_move)(void* host, uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
@@ -5820,12 +5829,56 @@ CALCITE_V1_IMPORT("world_drop_item") int32_t calcite_v1_world_drop_item(uint64_t
  * that isn't answered gives `service_failed`, since it may have happened, so try first. (ID 585)
  */
 CALCITE_V1_IMPORT("live_storage_slot_move") int32_t calcite_v1_live_storage_slot_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint32_t slot, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+/* Lists the advancements the server has loaded, after every data pack is applied. Read all pages
+ * in one call, as a reload can change the list. Returns `bad_argument` for a malformed `after`,
+ * `not_found` if it is no longer loaded and `unsupported` in a call that can't reach the server's
+ * data. (ID 586)
+ */
+CALCITE_V1_IMPORT("advancement_list") int32_t calcite_v1_advancement_list(uint64_t ctx, const uint8_t* after_ptr, size_t after_len, uint8_t* out_ptr, size_t out_cap);
+/* Reads one loaded advancement, after every data pack is applied. This never reads a file. Returns
+ * `bad_argument` for a malformed ID, `not_found` for an unknown advancement, `budget_exceeded`
+ * over 1 MiB and `unsupported` in a call that can't reach the server's data. (ID 587)
+ */
+CALCITE_V1_IMPORT("advancement_info") int32_t calcite_v1_advancement_info(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+/* Reads the player's progress in one advancement as it is now. In a live call that includes what
+ * the call has just granted or taken back. Returns `bad_argument` for a malformed ID, `not_found`
+ * for an unknown advancement, `budget_exceeded` over 1 MiB and `unsupported` in a call that can't
+ * reach their connection. (ID 588)
+ */
+CALCITE_V1_IMPORT("player_advancement") int32_t calcite_v1_player_advancement(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+/* Takes an advancement's criterion back from a player. Returns whether they had it. What the
+ * advancement gave them stays. Returns `bad_argument` for a malformed ID and `not_found` for an
+ * unknown advancement or criterion. (ID 589)
+ */
+CALCITE_V1_IMPORT("live_player_revoke") int32_t calcite_v1_live_player_revoke(uint64_t ctx, uint64_t player, const uint8_t* advancement_ptr, size_t advancement_len, const uint8_t* criterion_ptr, size_t criterion_len);
+/* Lists names on the main scoreboard in the game's order. Read every page in one call. An unknown
+ * kind gives `bad_argument`. (ID 590)
+ */
+CALCITE_V1_IMPORT("live_scoreboard_names") int32_t calcite_v1_live_scoreboard_names(uint64_t ctx, uint32_t kind, uint32_t offset, uint8_t* out_ptr, size_t out_cap);
+/* Shows an objective in a display slot or clears the slot. Returns true if the slot changed. An
+ * unknown slot gives `bad_argument`, a missing objective `not_found` and a replaced one
+ * `conflict`. (ID 591)
+ */
+CALCITE_V1_IMPORT("live_display_slot") int32_t calcite_v1_live_display_slot(uint64_t ctx, const uint8_t* slot_ptr, size_t slot_len, const uint8_t* objective_ptr, size_t objective_len, int32_t serial);
+/* Removes an objective with its scores and takes it out of every display slot. A missing objective
+ * gives `not_found` and a replaced one `conflict`. (ID 592)
+ */
+CALCITE_V1_IMPORT("live_objective_remove") int32_t calcite_v1_live_objective_remove(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial);
+/* Reads one page of a team's members, also when the team is over the limits of
+ * `live_team_members`. A missing team gives `not_found` and a different serial gives `conflict`.
+ * (ID 593)
+ */
+CALCITE_V1_IMPORT("live_team_page") int32_t calcite_v1_live_team_page(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint32_t offset, uint8_t* out_ptr, size_t out_cap);
+/* Drops an entry from the main scoreboard with all its scores, read-only ones too. Returns true if
+ * the scoreboard had the entry. (ID 594)
+ */
+CALCITE_V1_IMPORT("live_entry_reset") int32_t calcite_v1_live_entry_reset(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len);
 /* What an item of another plugin holds, such as a tank or a battery carried along, as Fabric's
  * `ItemStorage.ITEM` and its like read it and the item capabilities of NeoForge and Forge. The
  * item's definition has `storage: 1b`, and its plugin's live instance answers `item_storage_read`.
  * The answer and its failures are as for `live_storage_read`: `not_found` for vanilla's items, the
  * plugin's own and those without storage of that kind. `bad_argument` for a stack that isn't of
- * exactly one. (ID 586)
+ * exactly one. (ID 595)
  */
 CALCITE_V1_IMPORT("live_item_storage_read") int32_t calcite_v1_live_item_storage_read(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
 /* What an item of another plugin becomes as a resource is put into it or taken out. **It changes
@@ -5833,7 +5886,7 @@ CALCITE_V1_IMPORT("live_item_storage_read") int32_t calcite_v1_live_item_storage
  * puts that in the old one's place, or drops it, and then nothing happened. So there's no
  * `simulate`. The item's definition has `storage: 1b`, and its plugin's live instance answers
  * `item_storage_move`. Fails as `live_storage_move` does, but never `conflict`, and `bad_argument`
- * for a stack that isn't of exactly one. (ID 587)
+ * for a stack that isn't of exactly one. (ID 596)
  */
 CALCITE_V1_IMPORT("live_item_storage_move") int32_t calcite_v1_live_item_storage_move(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint8_t* out_ptr, size_t out_cap);
 

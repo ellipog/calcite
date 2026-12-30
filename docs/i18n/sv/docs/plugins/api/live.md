@@ -3630,13 +3630,129 @@ int32_t calcite_v1_live_storage_slot_move(uint64_t ctx, uint64_t world, int32_t 
 
 Resultat: `i64`. Mängden som flyttades, eller skulle flyttas med `simulate`: antal föremål, droplets av en vätska eller energienheter.
 
+## live_player_revoke
+
+Tar tillbaka ett kriterium i ett framsteg från en spelare. Returnerar om spelaren hade det. Det som framsteget gav finns kvar. Returnerar `bad_argument` för ett felaktigt id och `not_found` för ett okänt framsteg eller kriterium.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 589 | 1.171 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_player_revoke(uint64_t ctx, uint64_t player, const uint8_t* advancement_ptr, size_t advancement_len, const uint8_t* criterion_ptr, size_t criterion_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+| `advancement` | `str` | Framstegets id. |
+| `criterion` | `str` | Kriteriet, eller ingenting för alla. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_scoreboard_names
+
+Listar namn på huvudresultattavlan i spelets ordning. Läs alla sidor i ett anrop. En okänd typ ger `bad_argument`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 590 | 1.171 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_scoreboard_names(uint64_t ctx, uint32_t kind, uint32_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `kind` | `u32` | 1 målen, 2 lagen, 3 posterna som resultattavlan håller poäng för. |
+| `offset` | `u32` | Hur många namn som ska hoppas över. Börja på 0 och lägg till längden på varje sida. |
+
+Resultat: `bytes`. En namnlös NBT-lista med högst 4 096 strängar och 1 MiB. Noll byte i slutet.
+
+## live_display_slot
+
+Visar ett mål på en visningsplats eller tömmer platsen. Returnerar true om platsen ändrades. En okänd plats ger `bad_argument`, ett mål som saknas `not_found` och ett ersatt mål `conflict`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 591 | 1.171 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_display_slot(uint64_t ctx, const uint8_t* slot_ptr, size_t slot_len, const uint8_t* objective_ptr, size_t objective_len, int32_t serial);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `slot` | `str` | `list`, `sidebar`, `below_name` eller `sidebar.team.` med en lagfärg, till exempel `sidebar.team.red`. |
+| `objective` | `str` | Målets namn, eller en tom sträng för att tömma platsen. |
+| `serial` | `i32` | Serienumret från `live_objective`, eller 0 för ett tomt namn. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_objective_remove
+
+Tar bort ett mål med dess poäng och tar bort det från alla visningsplatser. Ett mål som saknas ger `not_found` och ett ersatt mål `conflict`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 592 | 1.171 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_objective_remove(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `objective` | `str` | Målets namn. |
+| `serial` | `i32` | Serienumret från `live_objective`. |
+
+Returnerar 0 vid framgång.
+
+## live_team_page
+
+Läser en sida med ett lags medlemmar, även när laget är över gränserna för `live_team_members`. Ett lag som saknas ger `not_found` och ett annat serienummer ger `conflict`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 593 | 1.171 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_team_page(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint32_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `name` | `str` | Lagets exakta namn. Det får inte vara tomt. Mer än 128 byte i UTF-8 ger `budget_exceeded`. |
+| `serial` | `i32` | Det positiva serienumret från ögonblicksbilden. Det gäller bara tills servern startas om. |
+| `offset` | `u32` | Hur många namn som ska hoppas över. Börja på 0 och lägg till längden på varje sida. |
+
+Resultat: `bytes`. En namnlös NBT-lista med högst 4 096 strängar och 1 MiB. Noll byte i slutet.
+
+## live_entry_reset
+
+Tar bort en post från huvudresultattavlan med alla dess poäng, även skrivskyddade. Returnerar true om tavlan hade posten.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 594 | 1.171 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_entry_reset(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `holder` | `str` | Postens exakta namn. |
+
+Returnerar 1 för ja och 0 för nej.
+
 ## live_item_storage_read
 
 Vad ett föremål från en annan plugin innehåller, till exempel en tank eller ett batteri som man bär med sig, så som Fabrics `ItemStorage.ITEM` och liknande samt föremålens capabilities i NeoForge och Forge läser det. Föremålets definition har `storage: 1b`, och dess plugins instans svarar på `item_storage_read`. Svaret och felen är som för `live_storage_read`: `not_found` för vanilla-föremål, pluginens egna och dem utan lager av den typen. `bad_argument` för en stack som inte har exakt ett föremål.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 586 | 1.171 | live | `live` | `live` | versionstålig |
+| 595 | 1.172 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_item_storage_read(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
@@ -3655,7 +3771,7 @@ Vad ett föremål från en annan plugin blir till när en resurs läggs i eller 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 587 | 1.171 | live | `live` | `live` | versionstålig |
+| 596 | 1.172 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_item_storage_move(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint8_t* out_ptr, size_t out_cap);

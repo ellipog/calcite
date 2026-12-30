@@ -142,3 +142,39 @@ int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t
 | `flags` | `u32` | `LootAdd`-Flags. Bei 0 bleibt eine Tabelle aus einem Datenpaket der Welt unverändert, mit `data_packs` wird sie auch dort ergänzt. |
 
 Gibt bei Erfolg 0 zurück.
+
+## advancement_list
+
+Listet die geladenen Fortschritte des Servers auf, nachdem alle Datenpakete angewendet wurden. Lies alle Seiten in einem Aufruf, denn ein Neuladen kann die Liste ändern. Gibt `bad_argument` bei einem ungültig formatierten `after` zurück, `not_found`, wenn es nicht mehr geladen ist, und `unsupported` in einem Aufruf ohne Zugriff auf die Daten des Servers.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 586 | 1.171 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_advancement_list(uint64_t ctx, const uint8_t* after_ptr, size_t after_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `after` | `str` | Beginne mit einer leeren Zeichenkette. Übergib für die nächste Seite die zuletzt zurückgegebene ID. Sie selbst wird dabei ausgelassen. |
+
+Ergebnis: `str`. Vollständige IDs in der Reihenfolge des Servers, eine pro Zeile, höchstens 1.024 IDs und 1 MiB. Leer am Ende der Liste.
+
+## advancement_info
+
+Liest einen geladenen Fortschritt, nachdem alle Datenpakete angewendet wurden. Dabei wird nie eine Datei gelesen. Gibt `bad_argument` bei einer ungültig formatierten ID zurück, `not_found` bei einem unbekannten Fortschritt, `budget_exceeded` bei mehr als 1 MiB und `unsupported` in einem Aufruf ohne Zugriff auf die Daten des Servers.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 587 | 1.171 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_advancement_info(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `id` | `str` | Die ID des Fortschritts. Der Standardnamensraum ist `minecraft`. |
+
+Ergebnis: `bytes`. Ein unbenannter NBT-Verbund. `id`, `parent` und `root` sind Zeichenketten, `children` und `criteria` Listen von Zeichenketten und `requirements` eine Liste solcher Listen, aus denen jeweils ein Kriterium genügt. `name` ist die Textkomponente, die der Chat zeigt. `display` ist ein Verbund mit `title`, `description`, `icon`, `frame` (`task`, `goal` oder `challenge`), `background` und den Byte-Flags `show_toast`, `announce_to_chat` und `hidden`. `parent` fehlt bei einer Wurzel oder wenn der übergeordnete Fortschritt nicht geladen ist, `root`, wenn ein Vorfahre nicht geladen ist, `display`, wenn der Fortschritt nie angezeigt wird, und `background`, wenn es keinen gibt. Spätere Versionen können Felder hinzufügen.

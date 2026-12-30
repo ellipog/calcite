@@ -568,9 +568,11 @@ import world.scheduled.{ScheduledEvents, Scheduled as ScheduledRun, saved_id as 
 import world.game_rule_map.{RULES, game_rules_id, rule_enabled, rule_is_number, rule_range}
 import world.raids.{RaidView, raid_at, LOSS, MAX_OMEN, ONGOING, PRE_RAID_TICKS, Raid, Raids, STOPPED, VICTORY, dist_sqr as raid_dist, raider_types, raid_name, raid_name_remaining, raid_over_name, raids_id, ravager_rider}
 import world.stopwatches.{Watch, stopwatches_id}
-import server.live_scores.{objective_details, objective_edit, score_details, score_edit, score_key}
+import server.advancement_reads.{advancement_details, advancement_id, advancement_page, advancement_progress}
+import server.live_scores.{objective_details, objective_edit, objective_key, score_details, score_edit, score_key}
+import server.name_pages.{board_names, team_page}
 import server.live_teams.{MAX_TEAM_BODY, edited_team, encode_team, team_details, team_entries, team_key, team_members, team_move_status}
-import world.scoreboard.{MAX_TEAM_MOVE_NAME_BYTES, TeamKey}
+import world.scoreboard.{MAX_TEAM_MOVE_NAME_BYTES, TeamKey, slot_of as display_slot_of}
 import world.scoreboard.{ALLY_TAME, Allegiance, Change, Objective, Scoreboard, RULE_ALWAYS, RULE_OTHER_TEAMS, RULE_OWN_TEAM, ScoreSent, Team, collision_name, criteria_named, color_name, color_rgb, format_on_wire, read_only, saved_id as scoreboard_id, slot_name, team_pushes, visibility_name}
 import world.random_ticks.{TickPlace, Viewer}
 import world.advancements.{Advancements, DisplayInfo, Listener, PlayerAdvancements, TimeOffsets, decode_conditions_nbt}
@@ -4275,7 +4277,52 @@ fn sent_chunks_now(network: u64, player: u64, world: u64, pos: (i32, i32)?, out:
     return answer
 }
 
+// A page of the loaded advancements' IDs, for a call in any scope that has the network at `network`.
+fn advancement_list_now(network: u64, after: String, out: mut String) -> i32 {
+    var n = unsafe { network_at(network) }
+    n.value.ensure_advancements()
+    let status = if let a = n.value.world.advancements { advancement_page(a.value, after, mut out) } else { STATUS_UNSUPPORTED }
+    unsafe { _ = n.into_ptr() }
+    return status
+}
+
+fn advancement_info_now(network: u64, name: String, out: mut List<u8>) -> i32 {
+    var n = unsafe { network_at(network) }
+    n.value.ensure_advancements()
+    let status = n.value.advancement_info(name, mut out)
+    unsafe { _ = n.into_ptr() }
+    return status
+}
+
+// Their progress as their connection has it, so a call reads what it granted or took back itself.
+// `unreached` is for a player without one here.
+fn advancement_progress_now(network: u64, player: u64, name: String, leaving: u64?, unreached: i32, out: mut List<u8>) -> i32 {
+    let n = unsafe { network_at(network) }
+    var status = unreached
+    let at = n.value.conn_of(player, leaving)
+    if at != 0 {
+        let con = unsafe { conn_at(at) }
+        status = n.value.write_progress(con.value, name, mut out)
+        unsafe { _ = con.into_ptr() }
+    }
+    unsafe { _ = n.into_ptr() }
+    return status
+}
+
 impl LentPlayers for PlayersNow {
+    fn advancement_list(self, after: String, out: mut String) -> i32 {
+        return advancement_list_now(self.network, after, mut out)
+    }
+
+    fn advancement_info(self, id: String, out: mut List<u8>) -> i32 {
+        return advancement_info_now(self.network, id, mut out)
+    }
+
+    fn advancement_progress(self, player: u64, id: String, out: mut List<u8>) -> i32 {
+        // The host has already found that the player is online.
+        return advancement_progress_now(self.network, player, id, self.leaving, STATUS_UNSUPPORTED, mut out)
+    }
+
     fn player_weapon(self, player: u64, entity: u64, world: u64, out: mut List<u8>) -> i32 {
         let network = unsafe { network_at(self.network) }
         let at = network.value.conn_of(player, self.leaving)
@@ -197236,6 +197283,18 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn advancement_list(mut self, ctx: CtxToken, after: String, out: mut String) -> i32 {
+        return advancement_list_now(self.at, after, mut out)
+    }
+
+    fn advancement_info(mut self, ctx: CtxToken, id: String, out: mut List<u8>) -> i32 {
+        return advancement_info_now(self.at, id, mut out)
+    }
+
+    fn player_advancement(mut self, ctx: CtxToken, player: AbiHandle, id: String, out: mut List<u8>) -> i32 {
+        return advancement_progress_now(self.at, player.raw, id, none, STATUS_STALE_HANDLE, mut out)
+    }
+
     // `NativeCtx.call_live` checks the call against the plugin's own invocation first.
     fn invocation(self, ctx: CtxToken) -> Invocation? {
         return some(Invocation { token: ctx, granted: u64.MAX, features: u64.MAX })
@@ -198353,6 +198412,13 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_player_revoke(mut self, ctx: CtxToken, player: AbiHandle, advancement: String, criterion: String) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_player_revoke(player, advancement, criterion)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
     fn live_player_stack(mut self, ctx: CtxToken, player: AbiHandle, slot: u32, out: mut List<u8>) -> i32 {
         var n = unsafe { network_at(self.at) }
         let status = n.value.on_live_player_stack(player, slot, mut out)
@@ -198530,6 +198596,41 @@ impl HostV1 for LentServer {
     fn live_score_reset(mut self, ctx: CtxToken, objective: String, serial: i32, holder: String, expected: i32) -> i32 {
         var n = unsafe { network_at(self.at) }
         let status = n.value.on_live_score_reset(objective, serial, holder, expected)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_scoreboard_names(mut self, ctx: CtxToken, kind: u32, offset: u32, out: mut List<u8>) -> i32 {
+        let n = unsafe { network_at(self.at) }
+        let status = board_names(n.value.world.scoreboard, kind, offset, mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_display_slot(mut self, ctx: CtxToken, slot: String, objective: String, serial: i32) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_display_slot(slot, objective, serial)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_objective_remove(mut self, ctx: CtxToken, objective: String, serial: i32) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_objective_remove(objective, serial)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_team_page(mut self, ctx: CtxToken, name: String, serial: i32, offset: u32, out: mut List<u8>) -> i32 {
+        let n = unsafe { network_at(self.at) }
+        let status = team_page(n.value.world.scoreboard, name, serial, offset, mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_entry_reset(mut self, ctx: CtxToken, holder: String) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_entry_reset(holder)
         unsafe { _ = n.into_ptr() }
         return status
     }
@@ -203904,6 +204005,41 @@ impl Network {
         return if changed { 1 } else { 0 }
     }
 
+    // Takes back one criterion, or every one obtained where none is named, as `advancement revoke` does.
+    fn on_live_player_revoke(mut self, player: AbiHandle, advancement: String, criterion: String) -> i32 {
+        let slot = self.plugin_slot(player.raw) else return STATUS_STALE_HANDLE
+        let shared = self.world.advancements.copy() else return STATUS_UNSUPPORTED
+        let id = match advancement_id(advancement) { ok(v) => v, err(e) => return e }
+        let at = shared.value.find(id) else return STATUS_NOT_FOUND
+        if not criterion.is_empty() and not shared.value.has_criterion(at, criterion) { return STATUS_NOT_FOUND }
+        var con = self.take_conn(slot) else return STATUS_STALE_HANDLE
+        var changed = false
+        if criterion.is_empty() {
+            for c in con.player.advancements.criteria_where(shared.value, at, true) {
+                if con.player.advancements.revoke(shared.value, at, c) { changed = true }
+            }
+        } else {
+            changed = con.player.advancements.revoke(shared.value, at, criterion)
+        }
+        self.put_conn(slot, con)
+        return if changed { 1 } else { 0 }
+    }
+
+    // The loaded advancement a plugin names, with its name as chat shows it.
+    fn advancement_info(self, name: String, out: mut List<u8>) -> i32 {
+        let id = match advancement_id(name) { ok(v) => v, err(e) => return e }
+        let a = self.world.advancements else return STATUS_UNSUPPORTED
+        let at = a.value.find(id) else return STATUS_NOT_FOUND
+        return advancement_details(a.value, at, advancement_holder_name(a.value, at, self.world.registries), mut out)
+    }
+
+    fn write_progress(self, con: Connection, name: String, out: mut List<u8>) -> i32 {
+        let id = match advancement_id(name) { ok(v) => v, err(e) => return e }
+        let a = self.world.advancements else return STATUS_UNSUPPORTED
+        let at = a.value.find(id) else return STATUS_NOT_FOUND
+        return advancement_progress(a.value, at, con.player.advancements, mut out)
+    }
+
     fn on_live_player_stat_add(mut self, player: AbiHandle, kind: String, name: String, amount: i32) -> i32 {
         let slot = self.plugin_slot(player.raw) else return STATUS_STALE_HANDLE
         let (type_of, counted) = (whole_id(kind), whole_id(name))
@@ -205880,6 +206016,16 @@ impl Network {
         return STATUS_OK
     }
 
+    // An award counts for the objectives there are as it's made, and those of a live call still
+    // wait for the player's next packet or tick.
+    fn count_waiting_stats(mut self) {
+        for i in 0..self.connections.len() {
+            var con = self.take_conn(i) else continue
+            if con.player.stats.has_scored() { self.stat_scores(mut con) }
+            self.put_conn(i, con)
+        }
+    }
+
     fn on_live_objective_add(mut self, name: String, criterion: String, title: List<u8>) -> i32 {
         if name.is_empty() or not self.items_ready() { return STATUS_BAD_ARGUMENT }
         if self.world.scoreboard.objectives.contains(name) { return 0 }
@@ -205892,13 +206038,7 @@ impl Network {
             }
         }
         let criteria = criteria_named(criterion, self.items) else return STATUS_NOT_FOUND
-        // An award counts for the objectives there are as it's made, and those of this call still
-        // wait for the player's next packet or tick.
-        for i in 0..self.connections.len() {
-            var con = self.take_conn(i) else continue
-            if con.player.stats.has_scored() { self.stat_scores(mut con) }
-            self.put_conn(i, con)
-        }
+        self.count_waiting_stats()
         self.world.scoreboard.create(Objective { name: name.copy(), criteria: criteria.copy(), display_name: shown.to_nbt(), hearts: criteria == "health" })
         self.scoring_changed()
         return 1
@@ -205923,6 +206063,41 @@ impl Network {
         let (updates, changed) = self.world.scoreboard.present_objective(next)
         self.tell_scoreboard(updates)
         return if changed { 1 } else { 0 }
+    }
+
+    // As `scoreboard objectives setdisplay` does, without its two failures where nothing changes.
+    fn on_live_display_slot(mut self, slot: String, objective: String, serial: i32) -> i32 {
+        let at = display_slot_of(slot) else return STATUS_BAD_ARGUMENT
+        var shown: String? = none
+        if not objective.is_empty() or serial != 0 {
+            if let err(e) = objective_key(self.world.scoreboard, objective, serial) { return e }
+            shown = some(objective.copy())
+        }
+        let current = if at < self.world.scoreboard.display.len() { self.world.scoreboard.display[at].copy() } else { none }
+        if current == shown { return 0 }
+        let changes = self.world.scoreboard.set_display(at, shown)
+        self.tell_scoreboard(changes)
+        return 1
+    }
+
+    // As `scoreboard objectives remove` does: out of every slot, then gone with its scores.
+    fn on_live_objective_remove(mut self, objective: String, serial: i32) -> i32 {
+        if let err(e) = objective_key(self.world.scoreboard, objective, serial) { return e }
+        let changes = self.world.scoreboard.remove(objective)
+        self.tell_scoreboard(changes)
+        self.scoring_changed()
+        return STATUS_OK
+    }
+
+    // As `scoreboard players reset` does, which drops an entry that has no scores left too.
+    fn on_live_entry_reset(mut self, holder: String) -> i32 {
+        if holder.is_empty() { return STATUS_BAD_ARGUMENT }
+        // Or what the call has awarded would bring the entry back.
+        self.count_waiting_stats()
+        if not self.world.scoreboard.scores.contains(holder) { return 0 }
+        let changes = self.world.scoreboard.reset_all(holder)
+        self.tell_scoreboard(changes)
+        return 1
     }
 
     fn on_live_score_edit(mut self, objective: String, serial: i32, holder: String, changes: List<u8>) -> i32 {

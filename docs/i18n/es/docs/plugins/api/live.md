@@ -3630,13 +3630,129 @@ int32_t calcite_v1_live_storage_slot_move(uint64_t ctx, uint64_t world, int32_t 
 
 Resultado: `i64`. La cantidad movida, o la que se movería con `simulate`: unidades de objetos, droplets de fluido o unidades de energía.
 
+## live_player_revoke
+
+Retira a un jugador un criterio de un avance. Devuelve si lo tenía. Lo que el avance le dio se conserva. Devuelve `bad_argument` si el ID no es válido y `not_found` si el avance o el criterio no existe.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 589 | 1.171 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_player_revoke(uint64_t ctx, uint64_t player, const uint8_t* advancement_ptr, size_t advancement_len, const uint8_t* criterion_ptr, size_t criterion_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+| `advancement` | `str` | El ID del avance. |
+| `criterion` | `str` | El criterio, o nada para todos. |
+
+Devuelve 1 si se cumple la condición y 0 si no.
+
+## live_scoreboard_names
+
+Enumera nombres del marcador principal en el orden del juego. Lee todas las páginas en una sola llamada. Un tipo desconocido devuelve `bad_argument`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 590 | 1.171 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_scoreboard_names(uint64_t ctx, uint32_t kind, uint32_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `kind` | `u32` | 1 los objetivos, 2 los equipos, 3 las entradas cuyas puntuaciones guarda el marcador. |
+| `offset` | `u32` | Cuántos nombres omitir. Empieza en 0 y suma la longitud de cada página. |
+
+Resultado: `bytes`. Una lista NBT sin nombre de hasta 4.096 cadenas y 1 MiB. Cero bytes al final.
+
+## live_display_slot
+
+Muestra un objetivo en una ranura de visualización o vacía la ranura. Devuelve true si la ranura ha cambiado. Una ranura desconocida devuelve `bad_argument`, un objetivo que no existe `not_found` y uno reemplazado `conflict`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 591 | 1.171 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_display_slot(uint64_t ctx, const uint8_t* slot_ptr, size_t slot_len, const uint8_t* objective_ptr, size_t objective_len, int32_t serial);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `slot` | `str` | `list`, `sidebar`, `below_name` o `sidebar.team.` con un color de equipo, como `sidebar.team.red`. |
+| `objective` | `str` | El nombre del objetivo, o una cadena vacía para vaciar la ranura. |
+| `serial` | `i32` | El número de serie de `live_objective`, o 0 si el nombre está vacío. |
+
+Devuelve 1 si se cumple la condición y 0 si no.
+
+## live_objective_remove
+
+Elimina un objetivo con sus puntuaciones y lo quita de todas las ranuras de visualización. Un objetivo que no existe devuelve `not_found` y uno reemplazado `conflict`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 592 | 1.171 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_objective_remove(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `objective` | `str` | El nombre del objetivo. |
+| `serial` | `i32` | El número de serie de `live_objective`. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## live_team_page
+
+Lee una página de los miembros de un equipo, también si supera los límites de `live_team_members`. Un equipo que no existe devuelve `not_found` y un número de serie distinto `conflict`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 593 | 1.171 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_team_page(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint32_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `name` | `str` | El nombre exacto del equipo, no vacío. Si supera los 128 bytes en UTF-8, devuelve `budget_exceeded`. |
+| `serial` | `i32` | El número de serie positivo de la instantánea, válido solo durante esta ejecución del servidor. |
+| `offset` | `u32` | Cuántos nombres omitir. Empieza en 0 y suma la longitud de cada página. |
+
+Resultado: `bytes`. Una lista NBT sin nombre de hasta 4.096 cadenas y 1 MiB. Cero bytes al final.
+
+## live_entry_reset
+
+Quita una entrada del marcador principal con todas sus puntuaciones, también las de solo lectura. Devuelve true si el marcador tenía la entrada.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 594 | 1.171 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_entry_reset(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `holder` | `str` | El nombre exacto de la entrada del marcador. |
+
+Devuelve 1 si se cumple la condición y 0 si no.
+
 ## live_item_storage_read
 
 Lo que contiene un objeto de otro plugin, como un tanque o una batería que se lleva encima, igual que lo leen `ItemStorage.ITEM` y similares en Fabric y las capacidades de objetos de NeoForge y Forge. La definición del objeto tiene `storage: 1b` y la instancia de su plugin responde `item_storage_read`. La respuesta y los fallos son como en `live_storage_read`: `not_found` para los objetos vanilla, los del propio plugin y los que no almacenan nada de ese tipo. `bad_argument` para una pila que no sea exactamente de uno.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 586 | 1.171 | live | `live` | `live` | independiente de la versión del protocolo |
+| 595 | 1.172 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_item_storage_read(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
@@ -3655,7 +3771,7 @@ En qué se convierte un objeto de otro plugin al poner o sacar un recurso. **Por
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 587 | 1.171 | live | `live` | `live` | independiente de la versión del protocolo |
+| 596 | 1.172 | live | `live` | `live` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_live_item_storage_move(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint8_t* out_ptr, size_t out_cap);
