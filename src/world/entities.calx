@@ -2401,17 +2401,17 @@ impl PushBlocks {
 
     // Only a positive hit can replace floor + saturate. Anything outside
     // the exact unit cell uses the original conversion and chunk checks.
-    fn in_air(self, body: Body) -> bool {
+    fn in_air(self, x: f64, y: f64, z: f64) -> bool {
         if self.mixed or self.ticks != some(true) {
             return false
         }
         if let (pos, value) = self.cell {
-            if value == 0 and inside_cell(body, pos) {
+            if value == 0 and inside_cell(x, y, z, pos) {
                 return true
             }
         }
         if let (pos, value) = self.previous {
-            return value == 0 and inside_cell(body, pos)
+            return value == 0 and inside_cell(x, y, z, pos)
         }
         return false
     }
@@ -2463,7 +2463,7 @@ impl PushGrid {
         self.changed.clear()
     }
 
-    fn mark(mut self, pos: usize, sec: List<(i32, u32)>, hot: List<EntityHot>, stores: List<EntityStore>, home: List<usize>, offset: List<usize>, players: OpenHashSet<i32>, x: i32, z: i32) {
+    fn mark(mut self, pos: usize, sec: List<(i32, u32)>, hot: List<EntityHot>, players: OpenHashSet<i32>, x: i32, z: i32) {
         let (id, cached) = sec[pos]
         if id == i32.MIN { return }
         let i = usize(cached)
@@ -2471,7 +2471,7 @@ impl PushGrid {
         let bit = 1u64 << (pos & 63)
         if i < hot.len() and hot[i].valid and hot[i].entity_id == id and hot[i].kind_bit == 8 and hot[i].has_sec and self.key == some(hot[i].sec_key) {
             let h = hot[i]
-            if self.stack.possible { self.stack.change(pos, h, stores[home[i]], offset[i]) }
+            if self.stack.possible { self.stack.change(pos, h) }
             if h.min_x <= h.max_x and h.min_z <= h.max_z {
                 for cell in push_bin(h.min_x, x)..=push_bin(h.max_x, x) {
                     self.words[word + cell] |= bit
@@ -2489,7 +2489,7 @@ impl PushGrid {
         }
     }
 
-    fn prepare(mut self, key: i64, count_stack: bool, sections: OpenHashMap<i64, List<(i32, u32)>>, hot: List<EntityHot>, stores: List<EntityStore>, home: List<usize>, offset: List<usize>, players: OpenHashSet<i32>, x: i32, z: i32) {
+    fn prepare(mut self, key: i64, count_stack: bool, sections: OpenHashMap<i64, List<(i32, u32)>>, hot: List<EntityHot>, players: OpenHashSet<i32>, x: i32, z: i32) {
         let sec = sections.find(key) else return
         if sec.len() < PUSH_GRID_MIN { return }
         if self.key != some(key) or self.count > sec.len() {
@@ -2505,11 +2505,11 @@ impl PushGrid {
             let groups = (sec.len() + 63) >> 6
             while self.stack.bits.len() < groups { self.stack.bits.push(0u64) }
             while self.words.len() < groups * PUSH_MASKS { self.words.push(0u64) }
-            for pos in self.count..sec.len() { self.mark(pos, sec, hot, stores, home, offset, players, x, z) }
+            for pos in self.count..sec.len() { self.mark(pos, sec, hot, players, x, z) }
             self.count = sec.len()
         }
         // Old bits can only give extra candidates. Rebuild at the next tick.
-        while let pos = self.changed.pop() { self.mark(pos, sec, hot, stores, home, offset, players, x, z) }
+        while let pos = self.changed.pop() { self.mark(pos, sec, hot, players, x, z) }
     }
 }
 
@@ -2539,7 +2539,7 @@ impl PushStack {
         }
     }
 
-    fn change(mut self, pos: usize, h: EntityHot, store: EntityStore, offset: usize) {
+    fn change(mut self, pos: usize, h: EntityHot) {
         self.forget(pos)
         let p = (h.x, h.y, h.z)
         if self.center != none and self.center != some(p) {
@@ -2551,20 +2551,13 @@ impl PushStack {
             return
         }
         self.center = some(p)
-        if let slot = store.rows[offset] {
-            if let Entity.Mob(bx) = slot.value {
-                let m = bx.value else panic("empty mob")
-                if m.species != BAT and m.species != PARROT and not m.equine() and m.species != CREAKING and m.species != WARDEN {
-                    if not m.living.alive() { return }
-                    if not m.living.climber and not m.spider_kind() and not m.living.never_climbs and not m.living.flying {
-                        self.bits[pos >> 6] |= 1u64 << (pos & 63)
-                        self.live += 1
-                        return
-                    }
-                }
-            }
+        if h.dead_for_push { return }
+        if not h.push_in_air {
+            self.possible = false
+            return
         }
-        self.possible = false
+        self.bits[pos >> 6] |= 1u64 << (pos & 63)
+        self.live += 1
     }
 
     fn targets(self, sec: List<(i32, u32)>, except: i32, out: mut List<(i32, PushTarget)>) {
@@ -20393,7 +20386,7 @@ impl Entities {
         }
         let ck = section_chunk(key)
         let count_stack = not self.cut_active and self.area_players.is_empty() and self.running == none
-        self.push_grids[grid].prepare(key, count_stack, self.sections, self.hot, self.stores, self.home, self.offset, self.players_in, ck.x << 4, ck.z << 4)
+        self.push_grids[grid].prepare(key, count_stack, self.sections, self.hot, self.players_in, ck.x << 4, ck.z << 4)
         return some(grid)
     }
 
@@ -34284,6 +34277,7 @@ impl Entities {
         // The scan only reads the riding graph. An unmounted mob is its own root.
         let root = if riding { self.root_vehicle(id) } else { id }
         let has_players = not self.players_in.is_empty()
+        let plain_rows = candidates.len() >= 32 and self.team_rules.is_empty()
         for other in candidates {
             if has_players and self.players_in.contains(other) {
                 if let pi = self.places[0].player_idx_by_id.get(other) {
@@ -34304,6 +34298,14 @@ impl Entities {
                 }
             } else {
                 let row = self.at.get(other) else continue
+                if plain_rows and self.reads_hot(row) and self.hot[row].valid {
+                    let h = self.hot[row]
+                    if h.dead_for_push { continue }
+                    if h.push_in_air and nearby.in_air(h.x, h.y, h.z) {
+                        order.push((other, PushTarget.Mob(row)))
+                        continue
+                    }
+                }
                 if self.mob_pushable_near(row, mine, lf, f, blocks, mut nearby) {
                     order.push((other, PushTarget.Mob(row)))
                 } else if (self.is_boat(other) or self.is_cart(other)) and self.team_lets_push(mine, self.thing_team(other)) {
@@ -34804,15 +34806,19 @@ impl Entities {
     // what pushes it isn't pushed back (CAL-695), neither has no physics and they're far enough
     // apart across, each that may be pushed pushed away from the other.
     fn push_pair<B: CollisionBlocks + EntityTicking>(mut self, origin: mut PushOrigin, other: i32, oidx: usize, lf: LivingFacts, f: Facts, blocks: B, checked: bool) {
-        let (ox, oz, o_skip, o_empty, o_rides) = match self.stores[self.source(oidx)].rows[self.offset[oidx]] {
-            some(eb) => match eb.value! {
-                Entity.Mob(__mb420) => {
-                    let o_ref = __mb420.value else panic("empty mob")
-                    (o_ref.living.body.x, o_ref.living.body.z, o_ref.sleeping() or o_ref.species == SHULKER or o_ref.living.body.no_physics, o_ref.living.body.passengers.is_empty(), o_ref.living.body.vehicle != none)
+        let (ox, oz, o_skip, o_empty, o_rides) = if self.reads_hot(oidx) and self.hot[oidx].valid and self.hot[oidx].push_in_air {
+            (self.hot[oidx].x, self.hot[oidx].z, false, true, false)
+        } else {
+            match self.stores[self.source(oidx)].rows[self.offset[oidx]] {
+                some(eb) => match eb.value! {
+                    Entity.Mob(__mb420) => {
+                        let o_ref = __mb420.value else panic("empty mob")
+                        (o_ref.living.body.x, o_ref.living.body.z, o_ref.sleeping() or o_ref.species == SHULKER or o_ref.living.body.no_physics, o_ref.living.body.passengers.is_empty(), o_ref.living.body.vehicle != none)
+                    },
+                    _ => return,
                 },
-                _ => return,
-            },
-            none => return,
+                none => return,
+            }
         }
         if o_skip or (not o_empty and not origin.empty) {
             return
@@ -34835,7 +34841,8 @@ impl Entities {
                 return
             }
         }
-        if origin.empty and not paused_at(blocks, origin.x, origin.z) {
+        // A previous check on this same pusher also ruled out a paused chunk.
+        if origin.empty and (origin.may_push != none or not paused_at(blocks, origin.x, origin.z)) {
             if let may = origin.may_push {
                 if may {
                     _ = self.push_checked(origin.row, xa, za)
@@ -34850,7 +34857,12 @@ impl Entities {
     // apply every impulse separately, in the order the section walk found it.
     fn push_checked(mut self, idx: usize, xa: f64, za: f64) -> bool {
         let range = self.sensor_range
-        self.ensure_frozen_handle(idx)
+        // Follower includes velocity. Near, navigation and listener positions
+        // stay current until the body actually moves. Keep the cut and the
+        // order in which held items are noted.
+        if idx < self.seen_at.len() { self.seen_at[idx] = 0 }
+        if self.noting_held { self.touch_held(idx) }
+        self.ensure_frozen_only(idx)
         self.hot_pushed(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let value = mut slot.value {
@@ -34941,7 +34953,7 @@ impl Entities {
                     if not m_ref.living.alive() {
                         return false
                     }
-                    if not m_ref.living.climber and not m_ref.spider_kind() and nearby.in_air(m_ref.living.body) {
+                    if not m_ref.living.climber and not m_ref.spider_kind() and nearby.in_air(m_ref.living.body.x, m_ref.living.body.y, m_ref.living.body.z) {
                         return true
                     }
                     let pos = m_ref.living.body.block()
@@ -41814,6 +41826,8 @@ struct EntityHot {
     iso_pure: bool = false
     iso_wide: bool = false
     has_vehicle: bool = false
+    push_in_air: bool = false
+    dead_for_push: bool = false
     // Whether it's a mob whose navigation has a path it hasn't finished.
     navigating: bool = false
     portal_open: bool = true
@@ -41907,7 +41921,17 @@ fn hot_from_body(body: Body, kind_bit: i32, needs_sync: bool, fast_not_slow: boo
     }
 }
 
+// What a push can tell from the mob alone. Ordinary targets in known
+// air need no climb check. Also exclude sleepers, riders and vehicles
+// so push_pair can read the same position directly from this row.
+fn refresh_push(h: mut EntityHot, m: Mob) {
+    let ordinary = m.species != BAT and m.species != PARROT and not m.equine() and m.species != CREAKING and m.species != WARDEN
+    h.dead_for_push = ordinary and not m.living.alive()
+    h.push_in_air = ordinary and not h.dead_for_push and not m.living.climber and not m.spider_kind() and m.species != SHULKER and not m.sleeping() and not m.living.body.no_physics and m.living.body.vehicle == none and m.living.body.passengers.is_empty()
+}
+
 fn refresh_hot_slime_fast(h: mut EntityHot, m: Mob, pos_sec: i64) {
+    refresh_push(mut h, m)
     h.valid = true
     h.kind_bit = 8
     h.removed = false
@@ -41947,6 +41971,7 @@ fn refresh_hot_slime_fast(h: mut EntityHot, m: Mob, pos_sec: i64) {
 }
 
 fn refresh_hot_mob(h: mut EntityHot, m: Mob, pos_sec: i64, compute_iso: bool) {
+    refresh_push(mut h, m)
     h.valid = true
     h.kind_bit = 8
     h.removed = m.living.body.removed
@@ -42011,6 +42036,7 @@ fn hot_of_entity(e: Entity) -> EntityHot {
                 m.living.body.needs_sync or m.living.effects_dirty,
                 m.living.body.portal_process == none and m.species != CREAKING and not m.ai_claimed and not m.ai_wrapped and equipment_all_none(m.living.equipment),
             )
+            refresh_push(mut h, m)
             h.led = m.leash_holder() != none
             h.navigating = m.navigating()
             h.track_quiet = not h.needs_sync and not m.living.body.sync_position and not m.living.body.sync_velocity and m.living.body.predicted == (0.0, 0.0, 0.0) and m.living.body.passengers.is_empty() and not m.living.data.is_dirty()
@@ -42108,11 +42134,11 @@ fn mob_intersects(body: Body, b: Aabb) -> bool {
     return body.x - half < b.max_x and body.x + half > b.min_x and body.z - half < b.max_z and body.z + half > b.min_z and bottom < b.max_y and bottom + f64(body.height) > b.min_y
 }
 
-fn inside_cell(body: Body, pos: (i32, i32, i32)) -> bool {
+fn inside_cell(bx: f64, by: f64, bz: f64, pos: (i32, i32, i32)) -> bool {
     let x = f64(pos.0)
     let y = f64(pos.1)
     let z = f64(pos.2)
-    return body.z >= z and body.z < z + 1.0 and body.x >= x and body.x < x + 1.0 and body.y >= y and body.y < y + 1.0
+    return bz >= z and bz < z + 1.0 and bx >= x and bx < x + 1.0 and by >= y and by < y + 1.0
 }
 
 /// The kind `Entities.found` gives the players by, in their places among the rest (CAL-190).
