@@ -1,0 +1,159 @@
+/// The item a living entity is using and the server's tick counters for that use.
+module active_items
+
+import block_data.{BlockCtx}
+import calcite.{AbiError, Entity, HAND_MAIN, HAND_OFF, LiveCtx, Player, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_NOT_FOUND}
+import item_nbt.{item_bytes}
+import items.{ItemEdit, edit_item, new_item}
+import kit.{Ctx, one_tag, to_bytes}
+import std.nbt.{Tag}
+
+pub struct ActiveUse {
+    /// `HAND_MAIN` or `HAND_OFF`.
+    pub hand: u32
+    /// A detached stack. Editing it leaves the entity's hand unchanged.
+    pub item: ItemEdit
+    pub duration: i32
+    /// May be negative while the entity keeps using the item.
+    pub remaining: i32
+    /// The delay in ticks for a player using an item that blocks attacks.
+    pub block_delay: i32?
+}
+
+impl ActiveUse {
+    /// Returns `none` when the entity is idle.
+    pub fn read<C: BlockCtx>(ctx: C, entity: Entity) -> ActiveUse? ! AbiError {
+        let region = ctx.blocks_ctx()
+        return try decode(region, try region.entity_active_item(entity))
+    }
+
+    pub fn player<C: BlockCtx>(ctx: C, player: Player) -> ActiveUse? ! AbiError {
+        let region = ctx.blocks_ctx()
+        return try Self.read(region, try region.player_entity(player))
+    }
+
+    pub fn live(ctx: LiveCtx, entity: Entity) -> ActiveUse? ! AbiError {
+        return try decode(ctx, try ctx.live_entity_active_item(entity))
+    }
+
+    pub fn elapsed(self) -> i64 {
+        return i64(self.duration) - i64(self.remaining)
+    }
+
+    /// Has the player's blocking delay elapsed? A hit can still bypass the block.
+    pub fn blocking(self) -> bool {
+        let delay = self.block_delay else return false
+        return self.elapsed() >= i64(delay)
+    }
+}
+
+fn unpack(bytes: List<u8>) -> (u32, List<u8>, i32, i32, i32?)? ! AbiError {
+    if bytes.len() > 1048576 { fail AbiError { code: STATUS_BUDGET_EXCEEDED } }
+    let bad = AbiError { code: STATUS_BAD_LAYOUT }
+    let Tag.Compound(fields) = try one_tag(bytes) else fail bad
+    if fields.is_empty() { return none }
+    let Tag.Int(raw) = fields.find("hand") else fail bad
+    let hand = u32.wrap(raw)
+    if hand != HAND_MAIN and hand != HAND_OFF { fail bad }
+    let Tag.Int(duration) = fields.find("duration") else fail bad
+    if duration < 0 { fail bad }
+    let Tag.Int(remaining) = fields.find("remaining") else fail bad
+    var delay: i32? = none
+    if let value = fields.find("block_delay") {
+        let Tag.Int(ticks) = value else fail bad
+        if ticks < 0 { fail bad }
+        delay = some(ticks)
+    }
+    let item = fields.find("item") else fail bad
+    let Tag.Compound(parts) = item else fail bad
+    let Tag.String(id) = parts.find("id") else fail bad
+    if id.is_empty() or id == "air" or id == ":air" or id == "minecraft:air" { fail bad }
+    if let count = parts.find("count") {
+        let Tag.Int(n) = count else fail bad
+        if n <= 0 { fail bad }
+    }
+    let ok(stack) = item_bytes(item) else fail AbiError { code: STATUS_BUDGET_EXCEEDED }
+    return some((hand, stack, duration, remaining, delay))
+}
+
+fn decode<C: Ctx>(ctx: C, bytes: List<u8>) -> ActiveUse? ! AbiError {
+    let (hand, stack, duration, remaining, block_delay) = try unpack(bytes) else return none
+    let item = match edit_item(ctx, stack) {
+        ok(v) => v,
+        err(e) => {
+            if e.code == STATUS_BAD_ARGUMENT or e.code == STATUS_NOT_FOUND { fail AbiError { code: STATUS_BAD_LAYOUT } }
+            fail e
+        },
+    }
+    return some(ActiveUse { hand, item, duration, remaining, block_delay })
+}
+
+@test
+fn active_use_counters_and_blocking() {
+    var current = ActiveUse { hand: HAND_MAIN, item: new_item("shield")!, duration: 72000, remaining: 72000, block_delay: none }
+    assert(current.elapsed() == 0 and not current.blocking())
+    current.block_delay = some(0)
+    assert(current.blocking())
+    current.block_delay = some(5)
+    current.remaining = 71996
+    assert(not current.blocking())
+    current.remaining = 71995
+    assert(current.blocking())
+    current.duration = i32.MAX
+    current.remaining = i32.MIN
+    assert(current.elapsed() == 4294967295i64 and current.blocking())
+    current.duration = 0
+    current.remaining = 1
+    assert(current.elapsed() == -1 and not current.blocking())
+}
+
+@test
+fn active_use_reply() {
+    var fields = LinkedMap<String, Tag>()
+    assert(unpack(to_bytes(Tag.Compound(fields.copy())))! == none)
+    var item = LinkedMap<String, Tag>()
+    item.insert("id", Tag.String("minecraft:crossbow"))
+    fields.insert("hand", Tag.Int(1))
+    fields.insert("item", Tag.Compound(item.copy()))
+    fields.insert("duration", Tag.Int(25))
+    fields.insert("remaining", Tag.Int(-1))
+    fields.insert("extra", Tag.String("future"))
+    let (hand, stack, duration, remaining, delay) = unpack(to_bytes(Tag.Compound(fields.copy())))!!
+    assert(hand == HAND_OFF and duration == 25 and remaining == -1 and delay == none)
+    assert(stack == to_bytes(Tag.Compound(item.copy())))
+    fields.insert("hand", Tag.Int(0))
+    fields.insert("block_delay", Tag.Int(0))
+    let (primary, _, _, _, instant) = unpack(to_bytes(Tag.Compound(fields.copy())))!!
+    assert(primary == HAND_MAIN and instant == some(0))
+
+    for key in ["hand", "item", "duration", "remaining"] {
+        var missing = fields.copy()
+        _ = missing.remove(String(key))
+        let err(e) = unpack(to_bytes(Tag.Compound(missing))) else panic("accepted a missing field")
+        assert(e.code == STATUS_BAD_LAYOUT)
+    }
+    item.insert("count", Tag.Int(0))
+    for (key, value) in [
+        ("hand", Tag.Int(-1)), ("hand", Tag.Int(2)), ("hand", Tag.Byte(0i8)),
+        ("duration", Tag.Int(-1)), ("duration", Tag.Short(1i16)), ("remaining", Tag.Long(1i64)),
+        ("block_delay", Tag.Int(-1)), ("block_delay", Tag.String("0")),
+        ("item", Tag.String("shield")), ("item", Tag.Compound(item)),
+    ] {
+        var broken = fields.copy()
+        broken.insert(String(key), value.copy())
+        let err(e) = unpack(to_bytes(Tag.Compound(broken))) else panic("accepted a malformed field")
+        assert(e.code == STATUS_BAD_LAYOUT)
+    }
+}
+
+@test
+fn active_use_wire_limits() {
+    let err(empty) = unpack([]) else panic("accepted a missing compound")
+    assert(empty.code == STATUS_BAD_LAYOUT)
+    let err(trailing) = unpack([10u8, 0u8, 0u8]) else panic("accepted trailing data")
+    assert(trailing.code == STATUS_BAD_LAYOUT)
+    let err(short) = unpack([10u8]) else panic("accepted truncated data")
+    assert(short.code == STATUS_BAD_LAYOUT)
+    let err(large) = unpack([0u8; 1048577]) else panic("accepted an oversized reply")
+    assert(large.code == STATUS_BUDGET_EXCEEDED)
+}

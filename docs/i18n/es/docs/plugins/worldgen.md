@@ -60,6 +60,41 @@ Por ahora, la selección del punto de aparición y la búsqueda de estructuras s
 
 Para `structure_starts`, un reemplazo devuelve mediante `invocation_output` una lista NBT de inicios de estructuras en el formato de guardado. Un inicio inválido descarta el resultado completo y genera una advertencia. Solo se usa vanilla si se solicita explícitamente. La reproducción usa el resultado grabado sin llamar al proveedor, y los inicios se recargan sin cambios desde el mundo guardado.
 
+Para quitar algunos inicios antes de colocar las estructuras, envuelve solo esta etapa con `stages: 1`. El ejemplo pide los inicios a la siguiente capa con `Prune.call_next` y conserva todas las estructuras salvo las minas abandonadas. Un inicio describe lo previsto para este chunk. No confirma que ya se hayan colocado bloques.
+
+`/locate`, los mapas de exploración, los ojos de ender y los delfines ignoran este filtro. Pueden señalar el inicio de una estructura que nunca llega a generarse.
+
+```calx
+import calcite.{AbiError, STATUS_BUDGET_EXCEEDED, WorldgenCtx}
+import calcite.attrs.{override, plugin}
+import calcite.structure_filter.{StructureFilter}
+
+@plugin(id: "cutstarts", api: "1.98")
+pub struct Cutstarts {
+    prune: Prune
+}
+
+@override("worldgen", target: "minecraft:overworld", stages: 1)
+pub fn prune(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    let stage = try ctx.worldgen_stage()
+    let data = try Prune.call_next(ctx, op, input)
+    let starts = match StructureFilter.read(stage, data.copy()) {
+        ok(value) => value,
+        err(e) => {
+            if e.code == STATUS_BUDGET_EXCEEDED { return data }
+            fail e
+        },
+    }
+    return starts.retain(|start| start.structure != "minecraft:mineshaft")
+}
+```
+
+`StructureFilter.read` espera NBT independiente con identificadores que incluyan el espacio de nombres, las coordenadas del chunk actual y una lista no vacía de piezas. Cada pieza debe tener seis coordenadas enteras en orden en el arreglo `BB`. El filtro rechaza entradas incorrectas o duplicadas, más de 64 contenedores anidados y datos que superen los 2 MiB por tamaño codificado o según el cálculo de NBT del servidor. El servidor sigue comprobando las referencias al registro y a las plantillas.
+
+Si el tamaño codificado o el tamaño del NBT calculado por el servidor supera los 2 MiB, el SDK devuelve `STATUS_BUDGET_EXCEEDED`. Se devuelve el mismo estado si se superan los 64 contenedores anidados. El ejemplo omite el filtrado de todo el chunk y devuelve sin cambios los bytes de la siguiente capa. Así se conservan todos los inicios y continúa la generación. Los demás errores siguen haciendo que falle el proveedor.
+
+Con `len` y `get` puedes leer el identificador de la estructura, las coordenadas del chunk, el número de referencias y las piezas con sus identificadores y límites inclusivos. `retain` conserva el orden y todos los bytes de cada inicio que se mantiene, incluidos los campos desconocidos. Si conservas todo, devuelve los bytes originales. Si lo quitas todo, devuelve una lista vacía codificada. Un búfer de bytes vacío reutilizaría el resultado de la siguiente capa.
+
 Las llamadas se ejecutan en varios hilos de trabajo a la vez, así que el proveedor no debe conservar estado entre ellas. Todo lo que necesita un chunk sale de la etapa, la semilla y las propias secciones del chunk. Una llamada que falla o produce un fallo grave cuenta para el límite de fallos del plugin. Su chunk no se envía ni se guarda, y el servidor lo vuelve a pedir. Lo mismo ocurre si una envoltura ignora una llamada fallida que tiene debajo.
 
 Cuando el plugin queda desactivado, no se generan chunks nuevos en las dimensiones en las que genera hasta que el servidor se reinicia con un plugin que funcione. Ni la siguiente reclamación ni vanilla lo sustituyen, porque sus chunks no encajarían con el resto del mundo. Los chunks ya guardados se siguen cargando.

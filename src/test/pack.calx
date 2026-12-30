@@ -19,7 +19,7 @@ import protocol.configuration.{ClientboundRegistryData}
 import protocol.wire.{Reader, Writer}
 import std.zip.{Zip}
 import registry.components.{ItemCodecs}
-import registry.load.{load_registries, load_with_plugins, reload_registries}
+import registry.load.{load_registries, load_with_plugins, reload_registries, reload_with_plugins}
 import registry.loot_tables.{LootCodecs}
 import registry.registries.{Registries}
 import registry.registry.{Registry}
@@ -1292,6 +1292,105 @@ fn loot_validation() {
     check(lines_of(spun), "")
 }
 
+// The items the pools of the table `name` give, one for each, in order.
+fn pool_items(r: Registries, name: str) -> String {
+    let tables = r.reloadable[0].copy()
+    let at = tables.network_id(Identifier.parse(name)!) ?? panic("no table {name}")
+    var pos: usize = 0
+    var quota = Accounter.unlimited()
+    let Tag.Compound(table) = read_any(tables.contents[usize.wrap(at)], mut pos, mut quota)! else panic("{name} isn't a table")
+    let Tag.List(pools) = table["pools"] else panic("{name} has no pools")
+    var out = List<String>()
+    for pool in pools {
+        let Tag.Compound(p) = pool else continue
+        let Tag.List(entries) = p["entries"] else continue
+        let Tag.Compound(e) = entries[0] else continue
+        if let Tag.Str(item) = e.find("name") { out.push(item.replace("minecraft:", "")) } else { out.push(String("?")) }
+    }
+    return out.join(" ")
+}
+
+fn table_of(name: str, item: str) -> File {
+    return File { name: "data/rig/loot_table/{name}.json", text: "\{\"type\":\"minecraft:chest\",\"pools\":[{pool_of(item)}]\}", deflate: true }
+}
+
+fn pool_of(item: str) -> String {
+    return "\{\"rolls\":1,\"entries\":[\{\"type\":\"minecraft:item\",\"name\":\"minecraft:{item}\"\}]\}"
+}
+
+fn declare(to: mut PluginRegistries, plugin: u32, table: str, pools: String, flags: u32) {
+    check("{to.loot.add(plugin, "p{plugin}", String(table), "\{\"pools\":[{pools}]\}", flags, false)}", "0")
+}
+
+// What plugins add to loot tables (`loot_table_add`) goes after the packs' own pools as they load and
+// as they reload, and one that can't be used is left out alone.
+fn loot_additions() {
+    let vanilla = made("vanilla", plus(variants(), [table_of("a", "stick"), table_of("b", "stick")]))
+    let world = made("file/world", [table_of("b", "dirt")])
+    var plugins = PluginRegistries.new([], 0)
+    declare(mut plugins, 1, "rig:a", "{pool_of("stone")},{pool_of("sand")}", 0)
+    declare(mut plugins, 1, "rig:b", pool_of("stone"), 0)
+    declare(mut plugins, 2, "rig:a", pool_of("clay"), 0)
+    declare(mut plugins, 2, "rig:b", pool_of("clay"), 1)
+    let good = plugins.loot.entries.copy()
+    var logs = List<Entry>()
+    var both = opened([vanilla.copy(), world.copy()])
+    let r = load_with_plugins(mut both, none, mut logs, some(Shared(plugins.copy()))) else panic(lines_of(logs))
+    check(lines_of(logs), "")
+    check(pool_items(r, "rig:a"), "stick stone sand clay")
+    // The world's own table has only what asks for those too.
+    check(pool_items(r, "rig:b"), "dirt clay")
+    // A reload starts from the packs' tables again.
+    let again = reload_with_plugins(opened([vanilla.copy()]), r, none, mut logs, good) else panic(lines_of(logs))
+    check(lines_of(logs), "")
+    check("{pool_items(again, "rig:a")}|{pool_items(again, "rig:b")}", "stick stone sand clay|stick stone clay")
+    let bare = reload_registries(opened([vanilla.copy()]), again, none, mut logs) else panic(lines_of(logs))
+    check("{pool_items(bare, "rig:a")}|{pool_items(bare, "rig:b")}", "stick|stick")
+
+    // A table that isn't there, an item and a table that aren't, and pools the codec can't read.
+    declare(mut plugins, 3, "rig:gone", pool_of("stone"), 0)
+    declare(mut plugins, 3, "rig:a", pool_of("no_such_item"), 0)
+    declare(mut plugins, 3, "rig:a", String("\{\"rolls\":1,\"entries\":[\{\"type\":\"minecraft:loot_table\",\"value\":\"rig:missing\"\}]\}"), 0)
+    declare(mut plugins, 3, "rig:a", String("\{\"rolls\":1\}"), 0)
+    declare(mut plugins, 3, "rig:a", pool_of("gravel"), 0)
+    var odd = List<Entry>()
+    let left = reload_with_plugins(opened([vanilla.copy()]), r, none, mut odd, plugins.loot.entries) else panic(lines_of(odd))
+    check(pool_items(left, "rig:a"), "stick stone sand clay gravel")
+    check("{odd.len()}", "4")
+    check(odd[0].message, "Plugin p3 adds to the loot table rig:gone, which doesn't exist")
+    check("{odd[1].message.contains("no_such_item")}", "true")
+    check(odd[2].message, "Couldn't add plugin p3's pools to the loot table rig:a: rig:missing isn't in minecraft:loot_table")
+    check("{odd[3].message.starts_with("Couldn't add plugin p3's pools to the loot table rig:a: ")}", "true")
+
+    // Two tables that reach each other stop a load, so the plugin that made them do so has all of
+    // its additions left out, and the others keep theirs.
+    declare(mut plugins, 4, "rig:b", pool_of("ice"), 0)
+    declare(mut plugins, 4, "rig:a", String("\{\"rolls\":1,\"entries\":[\{\"type\":\"minecraft:loot_table\",\"value\":\"rig:a\"\}]\}"), 0)
+    declare(mut plugins, 5, "rig:b", pool_of("snow"), 0)
+    var fatal = List<Entry>()
+    let kept = reload_with_plugins(opened([vanilla.copy()]), r, none, mut fatal, plugins.loot.entries) else panic(lines_of(fatal))
+    check("{pool_items(kept, "rig:a")}|{pool_items(kept, "rig:b")}", "stick stone sand clay gravel|stick stone clay snow")
+    check("{fatal.len()} {fatal[4].message.starts_with("Left out all of plugin p4's loot table additions: ")}", "5 true")
+
+    // A table can be 512 levels deep. A pool that would take it past that is left out alone, and the
+    // rest of the table stays.
+    var nested = PluginRegistries.new([], 0)
+    declare(mut nested, 1, "rig:a", deep_pool("sand", 505), 0)
+    declare(mut nested, 1, "rig:a", deep_pool("stone", 506), 0)
+    declare(mut nested, 2, "rig:a", pool_of("clay"), 0)
+    var deep = List<Entry>()
+    let fits = reload_with_plugins(opened([vanilla.copy()]), r, none, mut deep, nested.loot.entries) else panic(lines_of(deep))
+    check(pool_items(fits, "rig:a"), "stick sand clay")
+    check(lines_of(deep), "E Plugin p1's pools for the loot table rig:a are nested too deep, so they were left out|")
+}
+
+// A pool with one item whose custom data is `levels` compounds deep. They come after the seven levels the
+// components of its function have in the table.
+fn deep_pool(item: str, levels: usize) -> String {
+    let data = "{String("\{a:").repeat(levels - 1)}\{\}{String("\}").repeat(levels - 1)}"
+    return "\{\"rolls\":1,\"entries\":[\{\"type\":\"item\",\"name\":\"minecraft:{item}\",\"modifier\":\{\"type\":\"set_components\",\"components\":\{\"custom_data\":\"{data}\"\}\}\}]\}"
+}
+
 // The items the table `name` drops, by their IDs.
 fn dropped(loot: Loot, f: Facts, level: ServerLevel, name: str) -> String {
     var random = LegacyRandom.new(5)
@@ -1333,6 +1432,7 @@ pub fn main() {
     reloads()
     loot_holders()
     loot_validation()
+    loot_additions()
     identifiers()
     println("ok")
 }

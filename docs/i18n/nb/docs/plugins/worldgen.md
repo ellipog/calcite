@@ -60,6 +60,41 @@ Foreløpig kan du bare erstatte operasjonene for spawnposisjon og strukturoppsla
 
 For `structure_starts` returnerer en erstatning en NBT-liste med strukturstarter i lagringsformat via `invocation_output`. Er én start ugyldig, avvises hele resultatet med en advarsel. Vanilla brukes bare på uttrykkelig forespørsel. Avspilling bruker resultatet fra opptaket uten å kalle leverandøren. Når verdenen lastes inn igjen, leses startene uendret.
 
+For å fjerne utvalgte starter før plassering kan du legge en funksjon rundt bare dette trinnet med `stages: 1`. Eksemplet ber neste lag om startene med `Prune.call_next` og beholder alle strukturer unntatt gruveganger. En start beskriver planen for denne chunken. Den bekrefter ikke at noen blokker er plassert.
+
+`/locate`, utforskerkart, enderøyne og delfiner ignorerer dette filteret. De kan peke på en strukturstart som aldri blir generert.
+
+```calx
+import calcite.{AbiError, STATUS_BUDGET_EXCEEDED, WorldgenCtx}
+import calcite.attrs.{override, plugin}
+import calcite.structure_filter.{StructureFilter}
+
+@plugin(id: "cutstarts", api: "1.98")
+pub struct Cutstarts {
+    prune: Prune
+}
+
+@override("worldgen", target: "minecraft:overworld", stages: 1)
+pub fn prune(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    let stage = try ctx.worldgen_stage()
+    let data = try Prune.call_next(ctx, op, input)
+    let starts = match StructureFilter.read(stage, data.copy()) {
+        ok(value) => value,
+        err(e) => {
+            if e.code == STATUS_BUDGET_EXCEEDED { return data }
+            fail e
+        },
+    }
+    return starts.retain(|start| start.structure != "minecraft:mineshaft")
+}
+```
+
+`StructureFilter.read` forventer frittstående NBT med ID-er som har navnerom, koordinatene til gjeldende chunk og en liste med minst én del. Hver del må ha seks heltallskoordinater i riktig rekkefølge i `BB`-tabellen. Filteret avviser feilformede og dupliserte oppføringer, mer enn 64 nivåer av nøstede beholdere og data som overstiger 2 MiB enten i kodet form eller etter serverens størrelsesberegning for NBT. Serveren kontrollerer fortsatt referanser til registre og maler.
+
+Hvis den kodede størrelsen eller størrelsen serveren beregner for NBT, overstiger 2 MiB, returnerer SDK-et `STATUS_BUDGET_EXCEEDED`. Samme status gjelder når flere enn 64 beholdere er nøstet i hverandre. Eksempelet hopper da over filtreringen av hele chunken og returnerer bytene fra neste lag uendret. Alle startene beholdes, og genereringen fortsetter. Andre feil gjør fortsatt at kallet til leverandøren mislykkes.
+
+Med `len` og `get` kan du lese strukturens ID, chunkkoordinatene, antall referanser og delene med ID-er og grenser som inkluderer begge endepunkter. `retain` beholder rekkefølgen og hver eneste byte i startene du beholder, også ukjente felt. Beholder du alt, får du de opprinnelige bytene. Fjerner du alt, får du en kodet tom liste. En tom bytebuffer ville ha brukt resultatet fra neste lag på nytt.
+
 Flere arbeidstråder kjører kall samtidig, så leverandøren må ikke beholde tilstand mellom kall. Alt en chunk trenger, kommer fra trinnet, seedet og chunkens egne seksjoner. Mislykkede kall og kjørefeil teller mot pluginens feilgrense. Chunken blir verken sendt eller lagret, og serveren ber om den på nytt. Det gjelder også når en wrapper ser bort fra et mislykket kall under seg.
 
 Slås pluginen av, genereres det ingen nye chunker i dimensjonene den genererer i, før serveren startes på nytt med en plugin som virker. Verken neste registrerte leverandør eller vanilla tar over, for chunkene deres ville ikke passet med resten av verdenen. Chunker som alt er lagret, lastes fortsatt.

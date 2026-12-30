@@ -199,6 +199,67 @@ fn configuring_after_ready() {
     check(s.ready_for_play(4, playing).is_empty() and s.ready_for_play(5, playing) == [(repeat, false)] and s.count("clock") == 1, "the one-shot is done, the repeat keeps its phase")
 }
 
+// The player leaves after the listing but before the barrier. Only the
+// region that wins the last slot can add a call to the next tick.
+fn departure_order() {
+    var s = Scheduler.new(2)
+    let owner = Follows.Player(Uuid.new(1, 2))
+    let (_, first) = s.schedule("clock", owner, 10, 1, 4, 1, [10], none, some(2))
+    let (a, late) = s.schedule("clock", owner, 10, 9, 0, 3, [11], some(7), some(4))
+    let (b, next) = s.schedule("clock", owner, 10, 9, 0, 5, [12], some(2), some(6))
+    check(a == STATUS_OK and b == STATUS_OK, "both regions have provisional tasks")
+    check(s.ready(11) == [(first, false)], "the player has a turn")
+    s.drop_owner(owner, 11)
+    check(s.take_due(11, first) == none and s.ready(11).is_empty(), "the old listing cannot run the last call")
+    check(s.barrier() == [(String("clock"), late)], "the last slot goes to region two")
+    check(s.schedule("clock", Follows.Global, 11, 1, 0, 7, []).0 == STATUS_BAD_ARGUMENT, "last calls keep their slots")
+    check(s.ready(12) == [(first, true), (next, true)], "same handles in committed order")
+    let held = s.take_due(12, first) ?? panic("first call")
+    s.put_back(held)
+    check(s.watches_owner(first), "the tick budget deferred the last call")
+    let hits = s.due(13)
+    check(hits.len() == 2 and hits[0].id == first and hits[1].id == next, "deferral keeps the order")
+    check(hits[0].callback == 2 and hits[0].captures == [10u8] and hits[1].callback == 6 and hits[1].captures == [12u8], "only the accepted callbacks")
+    check(s.count("clock") == 0, "neither call repeats")
+}
+
+fn departure_snapshot() {
+    let player = Follows.Player(Uuid.new(1, 2))
+    let chunk = Follows.Chunk("world", -2, 5)
+    var old = Scheduler.new(4)
+    let (_, last) = old.schedule("clock", player, 4, 9, 2, 1, [21], none, some(2))
+    let (_, watch) = old.schedule("clock", chunk, 4, 3, 0, 3, [22], none, some(4))
+    old.drop_owner(player, 6)
+    let saved = old.snapshot() ?? panic("settled")
+    var bad = saved.copy()
+    bad.tasks[0].1.period = 1
+    check(Scheduler.restore(bad) == none, "a last call cannot repeat")
+    bad = saved.copy()
+    bad.tasks[0].1.callback = 1
+    check(Scheduler.restore(bad) == none, "a last call must use its departure callback")
+    var s = Scheduler.restore(saved) ?? panic("restore watched tasks")
+    check(s.snapshot() == some(saved.copy()), "the owner and both callbacks survive")
+
+    // Matching timers from on_load have no departure callback.
+    var carried = Set<u64>()
+    carried.insert(last)
+    carried.insert(watch)
+    let (_, timer) = s.schedule("clock", Follows.Global, 6, 8, 0, 2, [21])
+    let (_, plain) = s.schedule("clock", chunk, 6, 8, 0, 3, [22])
+    s.fold_reloaded("clock", mut carried)
+    check(carried.len() == 2 and s.ready(7) == [(last, true), (watch, false)], "plain timers cannot replace either task")
+    let done = s.take_due(7, last) ?? panic("last call")
+    check(done.callback == 2 and done.captures == [21u8], "the saved last call runs once")
+    let missed = s.take_due(7, watch) ?? panic("chunk turn")
+    s.put_back(missed)
+    check(s.ready(8) == [(watch, false)], "a missed turn keeps the original owner")
+    s.drop_owner(chunk, 8)
+    check(s.follows(plain) == none and s.ready(8).is_empty(), "only the watched task can run again")
+    let hits = s.due(9)
+    check(hits.len() == 1 and hits[0].id == watch and hits[0].callback == 4 and hits[0].captures == [22u8], "departure after a missed turn")
+    check(s.ready(14) == [(timer, true)], "the ordinary timer kept its due tick")
+}
+
 fn invalid(saved: SchedulerSnapshot) {
     var bad = saved.copy()
     bad.tasks[1].0 = bad.tasks[0].0
@@ -263,6 +324,8 @@ pub fn main() {
     let saved = continuation([0, 7])
     check(saved == continuation([7, 0]), "independent of region submission order")
     invalid(saved)
+    departure_order()
+    departure_snapshot()
     configuring()
     cancel_after_ready()
     held_after_ready()

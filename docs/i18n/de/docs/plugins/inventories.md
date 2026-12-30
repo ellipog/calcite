@@ -117,6 +117,10 @@ pub fn parry(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
 
 Mit `change` prüfst du die Änderungen am Stapel. `component` liest den tatsächlich geltenden Wert aus. `unset` blendet einen Standardwert aus, `reset` stellt ihn wieder her und `copy_component` überträgt einen einzelnen aufgelösten Wert. Mit `set` kannst du jede speicherbare Komponente auf einen Wert setzen, den ihr Codec akzeptiert. Die Regeln von `Tool` bestimmen Abbaugeschwindigkeit und Beute getrennt voneinander in der angegebenen Reihenfolge. `modifier` ersetzt den Eintrag für eine Kombination aus Attribut und ID. `on_consume` hängt einen Effekt an.
 
+Ab API 1.142 liefert `components(ctx)` ([`item_defaults`](api/inventory.md#item_defaults)) alle wirksamen Werte einschließlich der geerbten. `item_defaults` liefert `wrong_phase` in `on_load`, sowohl beim ersten Laden als auch beim erneuten Laden des Plugins. `changed_keys()` listet nur Änderungen auf, auch entfernte Komponenten. `overridden` prüft, ob der Wert vom Standard abweicht.
+
+`with_changes` kopiert die gewählten Änderungen in einen neuen Stapel und prüft das gesamte Ergebnis. Der Filter erhält vollständige IDs. Wählst du `minecraft:enchantments` oder `minecraft:stored_enchantments` aus, werden auch die inaktiven Verzauberungen der jeweiligen Komponente kopiert. `matches_without` ignoriert die aufgeführten Komponenten und bei `true` als letztem Argument auch die Anzahl. Enthält die Liste eine unbekannte Komponente, gibt `matches_without` den Fehler `not_found` zurück. Gegenstandstyp und inaktive Verzauberungen zählen immer.
+
 `parry` setzt die normale maximale Reichweite auf vier Blöcke und halbiert beim Blocken den Schaden von Treffern, die die Bedingungen erfüllen. Ein Gegenstand ohne `attack_range` nutzt die `entity_interaction_range` des Spielers. Nach `parry` gelten die Werte der Komponente, mit einem Rand von 0.3 um die Entität und einer Reichweite von 5 im Kreativmodus. `read` berücksichtigt geerbte Werte und gibt bei einer fehlenden Komponente `none` zurück. `set` ersetzt nur diese Komponente. Alle passenden Regeln in `damage_reductions` gelten der Reihe nach. Eine leere Liste blockt keinen Schaden. Verwende für `types` oder `bypassed_by` ein `RegistrySet` mit `REGISTRY_DAMAGE_TYPE`, für die Abnutzung des Gegenstands `BlockingWear` und für Geräusche `SoundEvent`.
 
 `put_data` und `put_tag` speichern für den Client sichtbare `custom_data` in einem Namensraum. Verlass dich bei Ladungen oder Eigentumsfragen nie auf diese Daten. Private Komponenten bleiben auf dem Server, können aber von anderen Server-Plugins gelesen werden.
@@ -124,6 +128,26 @@ Mit `change` prüfst du die Änderungen am Stapel. `component` liest den tatsäc
 Binde einen einzelnen Stapel mit `edit.bind_to(ctx, owner)` an die UUID des Spielers. Lies die Bindung mit `edit.bound_to(ctx)` oder entferne sie mit `edit.unbind(ctx)`. Speichere den geänderten Stapel. Die UUID ist in `minecraft:custom_data` unter `calcite:soulbound` sichtbar. Ältere Server ohne diese Funktion behandeln sie als gewöhnliche Daten.
 
 Der Besitzer kann den Gegenstand verschieben und anlegen, aber weder wegwerfen noch in eine Truhe legen. Ein gebundener Block lässt sich nicht platzieren. Ein gebundenes Boot, eine Lore, ein Rüstungsständer oder ein Gemälde schon, und beim Abbauen wird daraus ein gewöhnlicher Gegenstand. Er bleibt beim Tod erhalten, auch mit dem Fluch des Verschwindens. Die Einschränkung gilt auch für Bündel und Kisten, die ihn enthalten. Trichter können ihn nicht bewegen. Verbrauch und Verschleiß bleiben möglich. Operatoren und Plugins mit Schreibzugriff können ihn weiterhin ersetzen oder entfernen.
+
+### Tooltips und Modelldaten {#tooltips-and-model-data}
+
+Dieses Beispiel blendet die Verzauberungen im Tooltip aus und ersetzt `strings` durch eine Liste, die nur `reward` enthält. Damit sich das Aussehen des Gegenstands ändert, muss das Ressourcenpaket diesen Wert verwenden. `mark_reward` gibt einen separaten Stapel zurück und lässt das Inventar unverändert.
+
+```calx
+import calcite.{RegionCtx, AbiError}
+import calcite.items.{edit_item, TooltipEdit, ModelDataEdit}
+
+pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    _ = try item.edit_tooltip(ctx, TooltipEdit { hide: [String("enchantments")] })
+    _ = try item.edit_model_data(ctx, ModelDataEdit { strings: some([String("reward")]) })
+    return try item.build(ctx)
+}
+```
+
+Rufe `item.current_tooltip(ctx)` auf und prüfe mit `.hides(name)` am Ergebnis, ob eine Komponente in der Liste der ausgeblendeten Komponenten steht. Die Einstellung `hide_tooltip` spielt dabei keine Rolle. Dieselbe Komponente darf nicht zugleich in `hide` und `show` stehen, auch nicht unter verschiedenen Namen wie `enchantments` und `minecraft:enchantments`.
+
+`item.current_model_data(ctx)` liest die wirksamen Modelldaten. Nur die angegebenen Listen werden ersetzt. Mit `[]` leerst du einen Kanal. In allen anderen Kanälen bleiben Werte und Reihenfolge erhalten. Gib neue Farben als 24-Bit-RGB-Werte an. Ändert sich kein Wert, bleiben fehlende, entfernte oder geerbte Komponenten in ihrem bisherigen Zustand.
 
 ### Individuelle Gegenstandsbeschreibungen {#lore-per-viewer}
 
@@ -255,6 +279,28 @@ pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? 
 
 Erstelle einen Stern mit `FireworkExplosion` und einer `FireworkShape`. `colors` und `fade_colors` bewahren vorzeichenbehaftete Ganzzahlen, Wiederholungen und Reihenfolge. Lege `has_trail` und `has_twinkle` unabhängig voneinander fest. Eine Rakete kann bis zu 256 Effekte haben. Der Wert `flight_duration` liegt zwischen 0 und 255. Eine normale Rakete erbt 1. Eine leere `Fireworks`-Komponente verwendet 0.
 
+## Plätze eines Behälters speichern {#saving-container-slots}
+
+Übergib die `Items`-Liste einer einzelnen Blockentität an `ItemSlots.read_items`. Der Codec wandelt numerische Platzangaben in ganze Zahlen um. Fehlt `Slot`, gilt 0. Nur die unteren 8 Bit zählen, daher steht `-1b` für Platz 255. Für `minecraft:container` benötigt `ItemSlots.read_container` ein numerisches Feld `slot` und ein eingebettetes Feld `item`. Gib jedes Mal die Kapazität (0–256) an, damit leere Plätze am Ende erhalten bleiben. Beide Leser lehnen fehlerhafte Einträge, doppelte Plätze und Indizes außerhalb des Bereichs ab. Die gesamte Liste muss die Grenzen von 2 MiB für Gegenstands-NBT einhalten.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_slots.{ItemSlots}
+import calcite.items.{new_item}
+import std.nbt.{Tag}
+
+pub fn packed(ctx: RegionCtx, items: Tag) -> List<u8> ! AbiError {
+    let slots = try ItemSlots.read_items(ctx, 27, items)
+    var box = try new_item("shulker_box")
+    try box.set("container", try slots.container(ctx))
+    return try box.build(ctx)
+}
+```
+
+Beginne mit `ItemSlots.empty(size)` oder einer gespeicherten Liste. `get(slot)` liefert eine Kopie oder `none`. Beide Leser behalten gespeicherte Stückzahlen von 1 bis 99 bei, auch wenn die aktuelle Stapelgrenze des Gegenstandstyps niedriger ist. Prüfe einen Stapel vor dem Schreiben mit `build(ctx)`. `set(ctx, slot, stack)` prüft den neuen Stapel vor dem Ersetzen. Mit `none` leerst du den Platz. `items(ctx)` und `container(ctx)` prüfen jeden Stapel und geben nur belegte Plätze in aufsteigender Reihenfolge aus, ohne ins Inventar zu schreiben.
+
+`edit.with_type(ctx, "iron_pickaxe")` erstellt eine geprüfte Kopie mit gleicher Anzahl, explizit gesetzten Werten und zur Entfernung markierten Komponenten. Alle anderen Komponenten erben die Standardwerte des neuen Typs. Das Original bleibt selbst dann unverändert, wenn die Anzahl das neue Limit überschreitet.
+
 ## Stapel ohne SDK erstellen {#building-stacks-without-the-sdk}
 
 | Aufruf | Wirkung | Fehler |
@@ -286,6 +332,29 @@ if let info = try potion_of(ctx, stack) {
     try contents.apply(mut edit)
 }
 ```
+
+## Das aktuelle Menü {#the-current-menu}
+
+Bei einem Regions- oder Serveraufruf mit Inventarzugriff liest `current_menu` die übernommenen oberen Plätze in `slots` und den Stapel am Mauszeiger in `carried`. Leere Plätze behalten ihre Position. Ist kein Behälter geöffnet, enthält `inventory` das Herstellungsergebnis auf Platz 0 und die Zutaten auf den Plätzen 1 bis 4. Mit `item` bearbeitest du eine unabhängige Kopie. Ausstehende Änderungen erscheinen nach der Übernahme. Das SDK ruft `player_menu_view` pro Momentaufnahme einmal auf.
+
+`menu` enthält die Menü-ID. Beim Inventar eines Reittiers ist es `mount`, beim eigenen Handwerksfeld des Spielers `inventory`. Beim Werker enthält `slots` nur die neun Eingabefelder. Das Ergebnis fehlt.
+
+```calx
+import calcite.menu_view.{MenuDetails, current_menu}
+
+let screen = try current_menu(ctx, player)
+if let MenuDetails.Choices(rows) = screen.details {
+    if let id = rows.choice() { try ctx.log(LOG_LEVEL_INFO, id) }
+}
+```
+
+`Choices` listet die Rezepte der Steinsäge oder die Muster des Webstuhls in der Reihenfolge der Schaltflächen auf. Ohne passenden Eintrag liefert `choice` den Wert `none`. Beim Handel ist `hint` die angeforderte Zeile und `active` das zur Zahlung passende Angebot oder -1. `Furnace` gibt die verbleibende Brenndauer und die verstrichene Garzeit an. `Brewing` liefert Restzeit und Brennstoff. Prüfe vor dem Teilen den jeweiligen Gesamtwert.
+
+`MenuDetails.Plain` liefert keine zusätzlichen Daten. Das betrifft die Kosten am Zaubertisch und am Amboss, die Seite am Lesepult, die Einstellungen des Leuchtfeuers und die gesperrten Plätze im Werker. Spätere Versionen können weitere Fälle hinzufügen. `Brewing` liefert `ticks_left`, `total_ticks`, `fuel` und `total_fuel`. Ein Händler kann bis zu 4.096 Angebote haben, sofern die Antwort in 1 MiB passt. Die engeren Grenzen des Handelsanbieters für Kosten, Nutzungen und Erfahrung gelten hier nicht.
+
+Der Client kann `window` wiederverwenden und `state` kann überlaufen. Verwende `same_opening` innerhalb eines Serverlaufs. Wurde das Menü ersetzt, schlägt `refresh` mit `conflict` fehl. Nur die zuständige Plugin-Instanz erhält über `Tracked` die Ansichts-ID und die Bearbeitungsrevision. Nicht verfolgte Ansichten und Bildschirme aus Live-Instanzen sind nicht verfügbar.
+
+Versuche es bei `wrong_phase` in einem späteren Regionsaufruf erneut. Das kann während des Zugs einer Kreatur passieren, während der Server einen Klick oder ein Rezept verarbeitet oder solange die Entitäten des Menüs nicht verfügbar sind. Dienste, Anbieter und `mob_ai` können auch eigene verfolgte Ansichten nicht auslesen. Erhält ein geöffneter Behälter eine `LootTable`, liefert der Aufruf `conflict`.
 
 ## Virtuelle Behälter {#virtual-containers}
 

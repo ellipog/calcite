@@ -1,0 +1,177 @@
+/// A sign's saved sides, and the side named by a sign command.
+module signs
+
+import abi
+import block_data.{BlockCtx}
+import calcite.{AbiError, BlockPos, EVENT_PLAYER_SIGN_COMMAND, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, STATUS_BUDGET_EXCEEDED, STATUS_NOT_FOUND, World}
+import kit.{Ctx, Event, checked, one_tag, to_bytes}
+import std.nbt.{Tag}
+
+/// Keep the original component for inspection. The plain text has no click actions.
+pub struct SignLine {
+    pub component: Tag
+    pub plain: String = ""
+}
+
+/// The two sets of four lines as stored, without guessing a viewer's preferences.
+pub struct SignSide {
+    pub color: String = "black"
+    pub glowing: bool = false
+    pub messages: [SignLine; 4]
+    pub filtered_messages: [SignLine; 4]? = none
+}
+
+/// A detached block snapshot. The stored op flag grants no permissions.
+pub struct Sign {
+    pub hanging: bool
+    pub waxed: bool
+    pub allow_op_features: bool
+    pub front: SignSide
+    pub back: SignSide
+}
+
+/// The four lines on one side for a player who filters text. The command event
+/// carries no filtering preference.
+pub struct SignView {
+    pub front: bool
+    pub hanging: bool
+    pub waxed: bool
+    pub color: String
+    pub glowing: bool
+    /// True when this side has a separate, valid set of filtered messages.
+    pub has_filtered_copy: bool
+    /// The filtered messages, or this side's ordinary messages without a valid copy.
+    pub filtered_lines: [String; 4]
+}
+
+fn malformed() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
+
+fn flag(fields: LinkedMap<String, Tag>, key: str) -> bool ! AbiError {
+    let value = fields.find(String(key)) else return false
+    let Tag.Byte(n) = value else fail malformed()
+    if n != 0 and n != 1 { fail malformed() }
+    return n == 1
+}
+
+fn empty_lines() -> [SignLine; 4] {
+    return [SignLine { component: Tag.String("") }; 4]
+}
+
+fn read_lines<C: Ctx>(ctx: C, tag: Tag) -> [SignLine; 4] ! AbiError {
+    let Tag.List(items) = tag else fail malformed()
+    if items.len() != 4 { fail malformed() }
+    var result: [SignLine; 4] = empty_lines()
+    for i in 0..4usize {
+        let plain = if let Tag.String(s) = items[i] {
+            s.copy()
+        } else {
+            var out: List<u8> = []
+            let status = abi.text_plain(ctx.token_of(), to_bytes(items[i]), mut out)
+            if status == STATUS_BAD_ARGUMENT { fail malformed() }
+            _ = try checked(status)
+            let text = String.from_utf8(out) else fail AbiError { code: STATUS_BAD_UTF8 }
+            text
+        }
+        result[i] = SignLine { component: items[i].copy(), plain: plain }
+    }
+    return result
+}
+
+fn read_side<C: Ctx>(ctx: C, data: LinkedMap<String, Tag>, key: str) -> SignSide ! AbiError {
+    let saved = data.find(String(key)) else return SignSide { messages: empty_lines() }
+    let Tag.Compound(fields) = saved else fail malformed()
+    let messages = fields.find("messages") else fail malformed()
+    var out = SignSide { messages: try read_lines(ctx, messages), glowing: try flag(fields, "has_glowing_text") }
+    if let filtered = fields.find("filtered_messages") {
+        // The sign codec drops a malformed optional list as a whole.
+        out.filtered_messages = match read_lines(ctx, filtered) {
+            ok(lines) => some(lines),
+            err(e) => {
+                if e.code != STATUS_BAD_LAYOUT { fail e }
+                none
+            },
+        }
+    }
+    if let value = fields.find("color") {
+        let Tag.String(color) = value else fail malformed()
+        out.color = match color {
+            "white" | "orange" | "magenta" | "light_blue" | "yellow" | "lime" | "pink" | "gray" | "light_gray" | "cyan" | "purple" | "blue" | "brown" | "green" | "red" | "black" => color.copy(),
+            _ => fail malformed(),
+        }
+    }
+    return out
+}
+
+fn decode_sign<C: Ctx>(ctx: C, bytes: List<u8>) -> Sign? ! AbiError {
+    if bytes.len() > 1048576 { fail AbiError { code: STATUS_BUDGET_EXCEEDED } }
+    let Tag.Compound(data) = try one_tag(bytes) else fail malformed()
+    let Tag.String(id) = data.find("id") else fail malformed()
+    if id != "minecraft:sign" and id != "minecraft:hanging_sign" { return none }
+    return some(Sign {
+        hanging: id == "minecraft:hanging_sign",
+        waxed: try flag(data, "is_waxed"),
+        allow_op_features: try flag(data, "allow_op_features"),
+        front: try read_side(ctx, data, "front_text"),
+        back: try read_side(ctx, data, "back_text"),
+    })
+}
+
+impl Sign {
+    /// Read a loaded sign in this region, or on the server with `whole_world`.
+    pub fn read<C: BlockCtx>(ctx: C, world: World, pos: BlockPos) -> Sign ! AbiError {
+        let here = ctx.blocks_ctx()
+        return try Sign.decode(here, try here.block_entity_nbt_read(world, pos))
+    }
+
+    /// Inspect a single saved compound. The host reads rich text with `text_plain`.
+    /// A missing side starts blank. A present side must have exactly four messages.
+    pub fn decode<C: Ctx>(ctx: C, bytes: List<u8>) -> Sign ! AbiError {
+        let sign = (try decode_sign(ctx, bytes)) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+        return sign
+    }
+
+    /// The text a filtering player sees on this side.
+    pub fn filtered_side(self, front: bool) -> SignView {
+        return if front { view(self, self.front, true) } else { view(self, self.back, false) }
+    }
+}
+
+fn plain_lines(rows: [SignLine; 4]) -> [String; 4] {
+    return [rows[0].plain.copy(), rows[1].plain.copy(), rows[2].plain.copy(), rows[3].plain.copy()]
+}
+
+fn view(sign: Sign, side: SignSide, front: bool) -> SignView {
+    let filtered = if let rows = side.filtered_messages { plain_lines(rows) } else { plain_lines(side.messages) }
+    return SignView {
+        front: front,
+        hanging: sign.hanging,
+        waxed: sign.waxed,
+        color: side.color.copy(),
+        glowing: side.glowing,
+        has_filtered_copy: side.filtered_messages != none,
+        filtered_lines: filtered,
+    }
+}
+
+impl SignView {
+    /// Read the sign again before this `player_sign_command` runs. Earlier commands
+    /// may have changed it. Return `none` if no loaded sign remains here.
+    pub fn for_command(ctx: RegionCtx, e: Event) -> SignView? ! AbiError {
+        if e.id != EVENT_PLAYER_SIGN_COMMAND { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        let Tag.Long(_) = e.fields.find("player") else fail malformed()
+        let Tag.String(_) = e.fields.find("command") else fail malformed()
+        let world = e.get<u64>("world") else fail malformed()
+        let pos = e.get<BlockPos>("pos") else fail malformed()
+        let Tag.Byte(face) = e.fields.find("front") else fail malformed()
+        if face != 0 and face != 1 { fail malformed() }
+        let bytes = match ctx.block_entity_nbt_read(World { raw: world }, pos) {
+            ok(data) => data,
+            err(fault) => {
+                if fault.code == STATUS_NOT_FOUND { return none }
+                fail fault
+            },
+        }
+        let sign = (try decode_sign(ctx, bytes)) else return none
+        return some(sign.filtered_side(face == 1))
+    }
+}

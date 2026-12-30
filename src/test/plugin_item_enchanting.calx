@@ -12,8 +12,10 @@ import nbt.snbt.{parse}
 import nbt.tag.{Tag}
 import pack.repository.{Setup, discover}
 import pack.vanilla.{vanilla_jar}
+import plugin.abi_v1.{AbiHandle, FEATURES_ALL, REGISTRY_ENCHANTMENT, REGISTRY_ITEM, SCOPE_GLOBAL, STATUS_NOT_FOUND, STATUS_OK}
 import plugin.bundle.{native_ext}
 import plugin.datapacks.{find_packs}
+import plugin.host.{HostBox}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.wasm.{WasmConfig}
 import protocol.ids.{packet_names}
@@ -41,6 +43,7 @@ import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes
 import world.anvil.{Anvil, anvil_result}
 import world.crafting.{Input, result as craft_result}
 import world.digging.{durability_change, item_damage_changed}
+import world.enchanting.{Enchanting, enchanting_of}
 import world.enchanting_table.{table_offers}
 import world.grindstone.{grind_result}
 import world.loot.{Loot}
@@ -655,9 +658,67 @@ fn write_pack(plugins: String, named: str, mace: str) {
     let tags = join(data.copy(), "minecraft/tags/item/enchantable")
     make_dir_all(tags.copy())!
     make_dir_all(join(data.copy(), "cleave/enchantment"))!
+    make_dir_all(join(data.copy(), "cleave/tags/enchantment"))!
+    let roll = if named == "cleave:charm" { String(#"{"values":["cleave:keen"]}"#) } else { String(#"{"values":[]}"#) }
+    write_text(join(data.copy(), "cleave/tags/enchantment/roll.json"), roll)!
     write_text(join(tags.copy(), "durability.json"), "\{\"values\":[\"{named}\"]\}")!
     write_text(join(tags, "mace.json"), if mace.is_empty() { String("\{\"values\":[]\}") } else { "\{\"replace\":true,\"values\":[\"{mace}\"]\}" })!
     write_text(join(data, "cleave/enchantment/keen.json"), String(#"{"description":"Keen","supported_items":"minecraft:mace","weight":10,"max_level":2,"min_cost":{"base":1,"per_level_above_first":0},"max_cost":{"base":50,"per_level_above_first":0},"anvil_cost":1,"slots":["mainhand"]}"#))!
+}
+
+// A table removes a pick from a book by its position. Compare the complete
+// reply with the game's selection before that draw, including the order.
+fn book_order(rig: Rig, rules: Enchanting) {
+    var h = HostBox.new(String("observer"), 0, FEATURES_ALL)
+    _ = h.attach(rig.server.driver.value!.host.bindings)
+    let ctx = h.begin(SCOPE_GLOBAL, false, [])
+    var host = h.wasm_host()
+    let tag = String("minecraft:in_enchanting_table")
+    let pool = rules.tag_ids(tag)!
+    var book = List<u8>()
+    snbt(String("\{id:'minecraft:book',count:1\}")).write_any(mut book)!
+    var multiple = false
+    for seed in 0..16 {
+        var random = LegacyRandom.new(i64(seed))
+        let selected = rules.select(mut random, "minecraft:book", some(1), 30, pool)
+        if selected.len() > 1 { multiple = true }
+        var picks = List<Tag>()
+        for (id, level) in selected {
+            let key = rules.name(id)
+            picks.push(snbt("\{id:'{key}',level:{level}\}"))
+        }
+        var expected = List<u8>()
+        Tag.List(picks).write_any(mut expected)!
+        var actual = List<u8>()
+        assert(host.item_enchantment_preview(ctx, book, 30, i64(seed), tag, mut actual) == STATUS_OK)
+        assert(actual == expected, "book choices out of order at seed {seed}")
+    }
+    assert(multiple)
+    h.end()
+}
+
+// Ask the bound plugin host after every change, before a player joins. The two tags
+// change together. An existing empty selection is distinct from a missing tag.
+fn check_rules(rig: Rig, charm: bool, when: str) {
+    var h = HostBox.new(String("observer"), 0, FEATURES_ALL)
+    _ = h.attach(rig.server.driver.value!.host.bindings)
+    let ctx = h.begin(SCOPE_GLOBAL, false, [])
+    var host = h.wasm_host()
+    var item = AbiHandle { raw: 0 }
+    var enchantment = AbiHandle { raw: 0 }
+    assert(host.id_resolve(ctx, REGISTRY_ITEM, "cleave:charm", mut item) == STATUS_OK)
+    assert(host.id_resolve(ctx, REGISTRY_ENCHANTMENT, "unbreaking", mut enchantment) == STATUS_OK)
+    let supported = host.enchantment_supports(ctx, enchantment, item, false)
+    assert(supported == (if charm { 1 } else { 0 }), "{when}: Unbreaking on Charm")
+    var sword_bytes = List<u8>()
+    snbt("\{id:'cleave:greatsword',count:1\}").write_any(mut sword_bytes)!
+    var expected = List<u8>()
+    snbt(if charm { String("[\{id:'cleave:keen',level:2\}]") } else { String("[]") }).write_any(mut expected)!
+    var levels = List<u8>()
+    assert(host.item_enchantment_preview(ctx, sword_bytes, 10, 7, "cleave:roll", mut levels) == STATUS_OK, when)
+    assert(levels == expected, "{when}: {levels}")
+    assert(host.item_enchantment_preview(ctx, sword_bytes, 10, 7, "cleave:absent", mut levels) == STATUS_NOT_FOUND)
+    h.end()
 }
 
 // `/enchant` on a mob holding `item`.
@@ -758,6 +819,8 @@ fn packs(dir: String, ext: str) {
     rig.console("summon minecraft:husk 0.5 -60 0.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"holder\"]\}")
 
     let started = "as it started"
+    check_rules(rig, true, started)
+    book_order(rig, enchanting_of(regs.value))
     takes(mut rig, "cleave:charm", "minecraft:unbreaking", true, started)
     takes(mut rig, "cleave:charm", "cleave:keen", false, started)
     takes(mut rig, "cleave:greatsword", "cleave:keen", true, started)
@@ -769,6 +832,7 @@ fn packs(dir: String, ext: str) {
     write_pack(plugins.copy(), "cleave:button", "")
     let tagged = "after /reload"
     reloaded(mut rig, tagged)
+    check_rules(rig, false, tagged)
     takes(mut rig, "cleave:charm", "minecraft:unbreaking", false, tagged)
     takes(mut rig, "cleave:button", "minecraft:unbreaking", true, tagged)
     takes(mut rig, "cleave:button", "minecraft:sharpness", false, tagged)
@@ -779,6 +843,7 @@ fn packs(dir: String, ext: str) {
     write_pack(plugins.copy(), "cleave:charm", "minecraft:stick")
     let moved = "after the mace's tag changed"
     reloaded(mut rig, moved)
+    check_rules(rig, true, moved)
     takes(mut rig, "minecraft:mace", "minecraft:density", false, moved)
     takes(mut rig, "cleave:greatsword", "minecraft:density", false, moved)
     takes(mut rig, "cleave:greatsword", "cleave:keen", true, moved)
@@ -799,6 +864,7 @@ fn packs(dir: String, ext: str) {
     write(library, read(join(plugins, "cleave/later.{ext}"))!)!
     let more = "with one more item"
     plugin_reloaded(mut rig, more)
+    check_rules(rig, true, more)
     takes(mut rig, "cleave:halberd", "minecraft:density", true, more)
     takes(mut rig, "cleave:halberd", "cleave:keen", true, more)
     takes(mut rig, "cleave:halberd", "minecraft:sharpness", false, more)
