@@ -34,8 +34,9 @@ pub struct LampItem {
 | Attributt | Registrerer |
 | --- | --- |
 | `@block(id, template:)` | En blokk som oppfører seg som `template` (standard `minecraft:stone`). Hvert felt er en egenskap. En `bool` har verdiene `false` og `true`. Et heltall har verdiene i `@range(min, max)`, som må få plass i typen og ikke kan telle fra en `i32` forbi 2 147 483 647. En `String` har verdiene i `@values("a", "b")`, skrevet med små bokstaver, sifre og `_`. Hvert felt har en bokstavelig standardverdi. Til sammen utgjør de standardtilstanden. En blokk kan ha opptil 65 536 tilstander. |
-| `@item(id, base:)` | Et item der feltene med standardverdiene utgjør definisjonen. Feltene er `max_stack` (`i32`), `components` (en `String` med SNBT for en sammensatt verdi, for eksempel `#"{'minecraft:rarity': 'rare'}"#`), `block`, `base` og `crafting_remainder` (`String`), `creative`, `swings` og `breaks_blocks` (`bool`), `use_duration` (`i32`), `callbacks` (en `List<String>` med literaler), `reloadable` og `retired` (`bool`). Du kan angi `base` som argument i stedet for som felt. Bygget feiler hvis et felt har feil navn eller type, eller hvis serveren avviser verdien, for eksempel en `max_stack` utenfor intervallet 1–99 eller en ugyldig ID i `block` eller `base`. |
+| `@item(id, base:)` | Et item der feltene med standardverdiene utgjør definisjonen. Feltene er `max_stack` (`i32`), `components` (en `String` med SNBT for en sammensatt verdi, for eksempel `#"{'minecraft:rarity': 'rare'}"#`), `block`, `base` og `crafting_remainder` (`String`), `can_fit_inside_container` (`bool`), `creative`, `swings` og `breaks_blocks` (`bool`), `use_duration` (`i32`), `callbacks` (en `List<String>` med literaler), `reloadable` og `retired` (`bool`). Du kan angi `base` som argument i stedet for som felt. Bygget feiler hvis et felt har feil navn eller type, eller hvis serveren avviser verdien, for eksempel en `max_stack` utenfor intervallet 1–99 eller en ugyldig ID i `block` eller `base`. |
 | `@entity(id)` | En entitetstype på samme måte, med `template` og `display` (`String`), `width`, `height` og `eye_height` (`f32`), `category` (`String`), `tracking_range` og `update_interval` (`i32`), `fire_immune`, `summonable`, `sync_velocity`, `no_gravity`, `no_physics`, `saved`, `solo_rider`, `attached`, `pickable` og `ignore_rider_moves` (`bool`), `pick_item` (`String`), `held` (en `String` med SNBT for en liste med 3 tall), `mob` (en `String` med SNBT for en sammensatt verdi), `data` (en `String` med SNBT for en liste over sammensatte verdier for dataplassene) og `callbacks` (`List<String>`). For hver plass i `data` kontrollerer serveren `codec` og at `default` passer til den når pluginen lastes inn. |
+| `@fluid(id)` | En væske der feltene med standardverdiene utgjør definisjonen: `block` og `bucket` (`String`), `tick_rate`, `spread` og `slope_distance` (`i32`), `source_conversion` (`bool`), `turns_lava` (`List<String>`), `physics` (`String`: `none`, `water` eller `lava`), `fall_distance` (`f32`) og `translation_key` (`String`, nøkkelen klienten oversetter til navnet, som standard blokkens). `REGISTRY_FLUID`-definisjoner tar de samme nøklene. |
 
 Bruk `resistance` for en blokks eksplosjonsmotstand. Denne og andre nøkler du ikke kan angi i felt, som redstone-signalet i bestemte tilstander, angis med `registry_register` og `block_states_register` i en egen del. Her er samme lampe med steinens eksplosjonsmotstand og et redstone-signal på 15 når den lyser.
 
@@ -101,11 +102,60 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
+I en live-instans av en native plugin utvider `set.snapshot(ctx)` en tagg i pakkenes rekkefølge eller kontrollerer en eksplisitt liste i den rekkefølgen navnene ble lagt til. Resultatet er et `RegistrySnapshot` med hvert navn én gang. En tom tagg er gyldig. En manglende tagg gir `not_found`, og byttetabeller og dimensjoner gir `unsupported`. Et øyeblikksbilde av en tagg hopper over deaktiverte items og beholder rekkefølgen på resten av oppføringene. For eksplisitte lister virker `set.explicit_snapshot(ctx)` i alle omfang, også i WebAssembly.
+
+Hent antallet med `len()`, gå gjennom `names()` eller sjekk et lagret navn med `contains_name`. Bruk `contains(ctx, entry)` for å sjekke et håndtak fra gjeldende kall og `entries(ctx)` for å slå opp alle navnene på nytt. Hvis ett oppslag feiler, får du ingen delvis liste. Et øyeblikksbilde lagret i live-instansen beholder navnene sine etter `/reload`. Ta et nytt øyeblikksbilde av den opprinnelige mengden for å se endringene. `/plugin reload` erstatter live-instansen og forkaster øyeblikksbildene i den.
+
+`intersection` og `difference` beholder rekkefølgen fra venstre side. `union` legger til nye navn i rekkefølgen de står i på høyre side. Blander du registre, får du `bad_argument` selv med tomme øyeblikksbilder.
+
+```calx
+import calcite.{AbiError, LiveCtx, REGISTRY_BLOCK}
+import calcite.registry_sets.{RegistrySet}
+
+fn available_logs(ctx: LiveCtx, excluded: RegistrySet) -> List<String> ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "logs")
+    let all = try logs.snapshot(ctx)
+    let skip = try excluded.snapshot(ctx)
+    return (try all.difference(skip)).names()
+}
+```
+
+## Velg dyrevarianter {#choosing-animal-variants}
+
+Når programtillegget er lastet, gir `ctx.synced_entry_name("cat_variant", "black")` svaret `minecraft:black` hvis oppføringen er aktiv. Oppslaget bruker det synkroniserte registeret som er bundet til kallet. En fil på disken er ikke nok til å aktivere en oppføring. Et ukjent navn eller et register utenfor denne gruppen gir `not_found`.
+
+Bruk `calcite.variants` i en region eller med `whole_world` for å velge [registrerte varianter](live-instance.md#animal-variants) for en eksisterende katt, høne, ku, frosk, gris, ulv eller zombienautilus. `AnimalVariants.read` leser alle NBT-dataene til enheten. `VariantEdit` sjekker verdiene du gir for `skin` og `sound` mot arten før den legger én endring i kø med `world_write`. Frosker og zombienautiluser kan bare få endret utseendet.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.variants.{Animal, AnimalVariants, VariantEdit}
+
+pub fn black_cat(ctx: RegionCtx, cat: Entity) ! AbiError {
+    let current = try AnimalVariants.read(ctx, cat)
+    if current.animal != Animal.Cat or current.skin == "minecraft:black" { return }
+    try (VariantEdit { skin: some(String("black")) }).apply(ctx, cat)
+}
+```
+
+Felt du utelater, beholder verdien. Et vellykket kall legger endringen i kø. Les dyret på nytt i et senere tilbakekall for å bekrefte resultatet. Et dyr du har spawnet tidligere i samme kall, kan ikke leses eller endres ennå og gir `stale_handle`. Oppgi heller `variant` i NBT-en til `entity_spawn`.
+
 ## Spillhendelser {#game-events}
 
 Bruk `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` i et hvilket som helst virkefelt for å få håndtaket til et skritt. Send det til `ctx.game_event_info` for å lese rekkevidden (`range`) på 16 blokker og frekvensen (`frequency`) på 1. Dette krever ingen ekstra rettigheter. En live-plugin kan sende hendelsen med `live_game_event`.
 
-Rekkevidden avgjør hvilke chunkseksjoner serveren søker i. Hver lytter sjekker også sin egen avstand. Bruk `id_in_tag` for å sjekke gjeldende tagger fra datapakkene. Frekvens 0 betyr at hendelsen ikke har noen vibrasjonsfrekvens. En plugins egen hendelse gir `unsupported`.
+Rekkevidden avgjør hvilke chunkseksjoner serveren søker i. Hver lytter sjekker også sin egen avstand. Bruk `id_in_tag` for å sjekke gjeldende tagger fra datapakkene. Frekvens 0 betyr at hendelsen ikke har noen vibrasjonsfrekvens.
+
+Fra API 1.122 kan en plugin angi rekkevidde og frekvens for egne hendelser. Ved innlasting sender du registeret `REGISTRY_GAME_EVENT`, navnet `bell` og denne NBT-forbindelsen til `registry_register`.
+
+```snbt
+{notification:{radius:8,frequency:4}}
+```
+
+I navnerommet `camp` blir ID-en `camp:bell`. Legg den til i `data/minecraft/tags/game_event/vibrations.json` i en datapakke slik at sensorene hører bjellen. En live-plugin kan så kalle `live_game_event` med denne ID-en. Etter en ny innlasting gjelder taggene i de nye pakkene.
+
+En `radius` på 16 er nok for alle lyttere i spillet. En sculk-sensor hører opptil 8 blokker unna, og en kalibrert sensor, en warden eller en allay opptil 16. En større gir bare serveren flere chunk-seksjoner å lete i. Hos en plugin laget for et eldre API blir en slik `notification` liggende som rene data, og serveren logger en advarsel.
+
+Tidligere API-versjoner og definisjoner uten `notification` reserverer bare navnet. Lesing av innstillingene gir `unsupported` og sending av hendelsen gir `not_found`.
 
 ## Taggfiler {#tag-files}
 
@@ -131,18 +181,51 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 
 `TagFile.read` og `TagFile.json` bevarer rekkefølgen og gjentatte referanser i én fil. Uten navnerom brukes `minecraft`. Serveren kombinerer pakkene i rekkefølge, utvider nøstede tagger og beholder den første forekomsten av hver oppføring. Bruk `replace: true` for å fjerne bidragene fra tidligere pakker og `live_tag` for å lese de gjeldende medlemmene.
 
+## Dialoglister {#dialog-lists}
+
+Bruk `calcite.dialog_lists` til å lage en meny i en datapakke. Lagre JSON-verdien du får tilbake i `data/garden/dialog/guide.json`, og definer taggen i `data/garden/tags/dialog/trails.json`. Hvis pluginen din skal motta svaret, se [virtuelle dialoger](virtual-objects.md#dialogs).
+
+```calx
+import calcite.{AbiError}
+import calcite.dialog_lists.{DialogList, DialogRef, Dialogs}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn guide_file() -> (String, Json) ! AbiError {
+    let trails = DialogList { title: Json.Str("Trails"), dialogs: Dialogs.Tag("garden:trails") }
+    let guide = DialogList {
+        title: Json.Str("Guide"),
+        dialogs: Dialogs.Entries([
+            DialogRef.Named("minecraft:server_links"),
+            DialogRef.Inline(try trails.json()),
+        ]),
+        columns: 1,
+    }
+    return (try pack_path("dialog", "garden:guide"), try guide.json())
+}
+```
+
+`Dialogs.Tag` tar tagg-ID-en for hele listen uten `#`. `Dialogs.Entries` beholder rekkefølgen og gjentakelsene av dialoger som er angitt med navn eller skrevet direkte i listen. `DialogList.read` godtar også en tom liste eller ett enkelt mål. `json` skriver et enkelt mål uten listen rundt. Navn og tagger uten navnerom får `minecraft`.
+
+`columns` har standardverdien 2 og må være positiv. `button_width` har standardverdien 150 og kan være fra 1 til 1024. Hvis `after_action` skal være `none`, må du sette `pause` til false. `DialogList.live` leser den valgte pakkefilen etter ID. Når serveren laster pakkene, slår den opp ID-er og tagger og kontrollerer formatert tekst, handlinger, innholdselementer og inndatafelt.
+
+`/reload` leser taggene på nytt og beholder dialogdefinisjonene fra oppstarten. Når du endrer en dialogfil, kan `DialogList.live` lese den nye versjonen. Spillerne får fortsatt den gamle versjonen til serveren starter på nytt.
+
+For å vise en liste med [`dialog_show`](virtual-objects.md#pause-screen-dialogs) eller åpne den fra Esc-skjermen gjør du JSON om til NBT med `to_bytes(parse_snbt("{json}")!)`. `to_bytes` ligger i `calcite.kit` og `parse_snbt` i `std.nbt`. Begge kallene godtar opptil 64 nivåer med nesting. En fil i en datapakke kan ha flere.
+
 ## Dette kan du registrere {#what-can-be-registered}
 
 | Register | Nøkler i definisjonen |
 | --- | --- |
 | `REGISTRY_BLOCK` | `template` angir vanilla-blokken som gir blokken oppførselen sin (standard `minecraft:stone`). `shown` er vanilla-tilstanden som vises til vanilla-klienter, for eksempel `minecraft:oak_slab[type=top]`. Andre nøkler er `hardness`, `resistance`, `sound`, `light` og `opacity` (0–15), `collision` og `outline` (lister over bokser `[x0, y0, z0, x1, y1, z1]` i sekstendeler av en blokk), `support` (også bokser: formen som gjelder for det som står på blokken eller henger fra den, standard er kollisjonens), `ignite` og `burn` (0–255, hvor lett ild ved siden av antenner den og brenner den opp, standard er malens), `weak`, `strong` og `conductor` (redstone-signal), `analog` (om en comparator leser den, standard er malens), `loot_table` (det den slipper, standard er den med blokkens egen ID, `<namespace>:blocks/<path>`, hvis datapacken til pluginen eller en verden har den, og ellers malens; `minecraft:empty` gir ingenting) og `tool` (om den bare slipper noe med riktig verktøy), `push` (det et stempel gjør med den: `push_pull`, `push`, `popped`, `immoveable` eller `ignore_entity`), `bounce` (hvor mye av et fall den gir tilbake, 0–1), `replaceable`, `random_ticks`, `solid` (om den hindrer bevegelse, slik at regn stopper på den og mobs regner den som toppen av en kolonne, standard er om den har en `collision`), `suffocates` (om noen med hodet i den kveles), `burns` (om lava setter fyr på den) og `map_color` (nummeret på fargen på kart), alle med malens verdi som standard, `skylight` (om lyset fra himmelen går helt gjennom den), `occludes`, `shape_occludes` og `occlusion` (sidene den dekker, som biter i samme rekkefølge som retningene), som avgjør hvordan den skjuler lys og naboene (standard er malens), `fluid` (væsken i den) og `fluid_level` (0 for en kilde, 1–7 stadig mindre og 8 for fallende), `air`, `fall_damage` (andelen av et fall på den som fortsatt skader, 0–1), `landing_particles` (om det som lander på den, virvler opp støv, standard true), `friction` (hvor glatt den er), `passes_power` (om den sender videre kraften rundt seg der den er en `conductor`, standard true), `wire` (sidene redstone-støv kobler seg til den fra: 1 forskjøvet med retningen fra støvet til blokken (0 ned, 1 opp, 2 nord, 3 sør, 4 vest, 5 øst), og 64 for støv en blokk høyere eller lavere), `pathfindable` (om mobs finner vei gjennom den), `picked` (itemet den plukkes som), `absorbs` (typene kastede items, for eksempel `minecraft:egg`, som forsvinner når de treffer den uten at noe annet skjer), `no_flow` (aksen, `x` eller `z`, som en væske over den ikke renner langs, eller tre steg fra -1 til 1 til blokken den henter `no_flow` fra), `plain_rail` (om den er en skinne som bare gjør det alle skinner gjør, uansett hva malen gjør i tillegg), `door` (om den er en `wooden` dør, en `iron` dør eller en `trapdoor` for mobs, vindladninger og stiger, som går etter `open`, `half`, `facing` og `powered` og lar pluginen åpne den gjennom callbacken `open`), `collision_for` (en sammensatt verdi med kollisjonen for `player`, `item` og `minecart` der den er en annen for dem), `scaffold` (om kollisjonen bare gjelder det som er over den og ikke er på vei ned, som for stillaser, der sniking klatrer ned), `counts_as` (nøkkelen i de lagrede dataene til blokkentiteten for blokktilstanden (`{id, properties}`) den regnes som når det gjelder hvor glatt, hard, høylytt og eksplosjonssikker den er, hva som graver den, hvordan den demper et fall, hva bosser ødelegger og om den styrker et enchanting table), `turned`, `left_right` og `front_back` ([hva tilstandene blir til](#blocks-that-turn) når en struktur snur eller speiler dem), `own_shape` (om pluginen gir enkelte blokker egne bokser med `live_block_boxes`, standard false; der `collision` er tom, er de bare omrisset), `weathers` (blokken den tilfeldig forvitrer til, slik kobber gjør), `age` (hvor forvitret den er, 0–3) og `waxed` (blokken en vokskake gjør den til), `block_entity` og `has_block_entity` (false for tilstander uten blokkentitet), `container` (om hoppere, droppere og craftere legger stabler i den og tar dem ut, slik live-instansen til pluginen svarer på `container_read`), `item` (itemet den er, som en spiller som plukker den får, og som gjør en halvblokk av den dobbel; standard er det første egendefinerte itemet som har den som `block`, og uten et slikt har den ingen) og tilstandene. |
-| `REGISTRY_ITEM` | `max_stack` fra 1 til 99 (standard 64), `components` med datakomponentene hver stabel har med mindre annet er angitt, `block` med blokken itemet plasserer når pluginen ikke tar bruken selv, etter reglene for blokkens `template` (en halvblokk blir dobbel, trapper snur seg, en mur kobler seg til, og en dør får den øvre halvdelen), `base` med vanilla-itemet som vises til vanilla-klienter, `creative` som avgjør om spillere i creative kan lage det (standard true), `use_duration` med hvor mange tick en bruk varer, minst 1 (standard er det komponentene sier), `crafting_remainder` med itemet hvert eksemplar etterlater ved crafting, brygging eller som brensel, `swings` som er false når armen til spilleren som holder det står stille, `breaks_blocks` som er false når en spiller ikke ødelegger blokker med det i hovedhånden, og `callbacks`, en liste med `use_tick`, `finish`, `release`, `stacked_on`, `stacked_on_me` og `dispense`. |
+| `REGISTRY_ITEM` | `max_stack` fra 1 til 99 (standard 64), `components` med datakomponentene hver stabel har med mindre annet er angitt, `block` med blokken itemet plasserer når pluginen ikke tar bruken selv, etter reglene for blokkens `template` (en halvblokk blir dobbel, trapper snur seg, en mur kobler seg til, og en dør får den øvre halvdelen), `base` med vanilla-itemet som vises til vanilla-klienter, `creative` som avgjør om spillere i creative kan lage det (standard true), `use_duration` med hvor mange tick en bruk varer, minst 1 (standard er det komponentene sier), `crafting_remainder` med itemet hvert eksemplar etterlater ved crafting, brygging eller som brensel, `can_fit_inside_container` som sier om det kan legges i en beholderobjekt som en shulker-boks, standard false når blokken er en shulker-boks og true ellers, `swings` som er false når armen til spilleren som holder det står stille, `breaks_blocks` som er false når en spiller ikke ødelegger blokker med det i hovedhånden, og `callbacks`, en liste med `use_tick`, `finish`, `release`, `stacked_on`, `stacked_on_me` og `dispense`. |
 | `REGISTRY_DATA_COMPONENT_TYPE` | `codec`, `persistent`, `synced` og `predicate`, et item-predikat som følger med, for kommandoer og datapacks: `id` er navnet i `minecraft:data_component_predicate_type`, `field` er feltet i kodekens record som sammenlignes med verdien det får, og `default` er verdien til feltet for en stabel uten komponenten. |
 | `REGISTRY_BLOCK_ENTITY_TYPE` | `blocks` med blokkene den kan tilhøre, `ticks` og `sync` som avgjør om endringer sendes til spillerne i chunken. |
 | `REGISTRY_ENTITY_TYPE` | `mob` [gjør den til en mob](entities.md#mobs). `template` angir vanilla-typen som vises til klienter uten den egendefinerte typen. `width` og `height` skal være endelige tall på minst 0 (0 × 0 som `marker` i vanilla). Andre nøkler er `eye_height`, `category`, `tracking_range` i chunker og `update_interval` i tick, `fire_immune`, `summonable`, `sync_velocity` (om bevegelsen sendes når den endres, standard true), `no_gravity`, `no_physics` (om den går gjennom blokker når pluginen flytter den), `held` (`[x, y, z]`, stedet der det den rir på holder den, regnet fra føttene), `saved` (om den lagres med chunken, også det som rir på den, standard true), `solo_rider` (om en spiller som er alene på den, tar den med seg når spilleren går ut, som med en hest, i stedet for å la den bli i chunken, standard true), `attached` (om den henger på en blokk slik et maleri gjør: et stempel, en shulker eller annet som flytter eller dytter den, kaller `hurt` med `minecraft:generic_kill` i stedet for å flytte den, og en eksplosjon som lar blokker være i fred eller kommer fra noe i vann, når den ikke, standard false), `pickable` (om piler og andre prosjektiler, fiskekroker og spyd treffer den, ut fra boksen dens, og kaller `hurt` når de gjør skade, standard false), `ignore_rider_moves` (om det klienten til en spiller som rir på den, sier om hvor den er, ikke har noen virkning, for et kjøretøy som hver klient flytter selv mens pluginen bestemmer hvor det er. Uten den blir en posisjon mer enn en blokk unna logget og den riktige sendt tilbake. Med den teller en annen posisjon enn serverens bare som at spilleren gjør noe, for tidsgrensen for inaktivitet, standard false), `pick_item` (itemet en spiller får ved å plukke den med den midterste museknappen) og `data` med egne synkroniserte dataplasseringer. |
-| `REGISTRY_FLUID` | `block` er væskeblokken, der egenskapen `level` sier hvor mye det er av den, 0 for en kilde, 1–7 stadig mindre og 8 for fallende (uten den renner væsken ikke). `bucket` er bøtta, som spillere og dispensere tømmer og fyller. `tick_rate` er antall tick mellom stegene (standard 5). `spread` er hvor langt den renner på flat mark, 1–8 (standard 4; vanilla-reglene har ingen av avstandene 4–6, så de gir 3; vann har 7). `slope_distance` er hvor langt den leter etter en vei ned, 1–8 (standard 4). `source_conversion` avgjør om to kilder lager en tredje (standard true). `turns_lava` er to blokktilstander, for eksempel `minecraft:oak_log[axis=x]`, som en lavakilde og rennende lava ved siden av blir til. `physics` er hvordan det som er i den beveger seg: `none` som i luft (standard), `water` slik at det svømmer, flyter og drukner som i vann, eller `lava` slik at det bremses som i grunn lava uten å brenne, og items synker. `fall_distance` er andelen av et fall som er igjen etter hver bevegelse i den, 0–1 (standard 0 for `water`, 0.5 for `lava`, 1 for `none`). En annen væske renner bare inn på plassen dens hvis blokken er i blokk-taggen `minecraft:washed_away_by_fluids`, slik vann og lava er. Datapacken til pluginen legger den til der. Det er plass til 29 væsker for alle plugins til sammen. |
+| `REGISTRY_FLUID` | `block` er væskeblokken, der egenskapen `level` sier hvor mye det er av den, 0 for en kilde, 1–7 stadig mindre og 8 for fallende (uten den renner væsken ikke). `bucket` er bøtta, som spillere og dispensere tømmer og fyller. `tick_rate` er antall tick mellom stegene (standard 5). `spread` er hvor langt den renner på flat mark, 1–8 (standard 4; vanilla-reglene har ingen av avstandene 4–6, så de gir 3; vann har 7). `slope_distance` er hvor langt den leter etter en vei ned, 1–8 (standard 4). `source_conversion` avgjør om to kilder lager en tredje (standard true). `turns_lava` er to blokktilstander, for eksempel `minecraft:oak_log[axis=x]`, som en lavakilde og rennende lava ved siden av blir til. `physics` er hvordan det som er i den beveger seg: `none` som i luft (standard), `water` slik at det svømmer, flyter og drukner som i vann, eller `lava` slik at det bremses som i grunn lava uten å brenne, og items synker. `translation_key` er nøkkelen klienten oversetter til navnet (standard blokkens, `block.<namespace>.<path>`). `fall_distance` er andelen av et fall som er igjen etter hver bevegelse i den, 0–1 (standard 0 for `water`, 0.5 for `lava`, 1 for `none`). En annen væske renner bare inn på plassen dens hvis blokken er i blokk-taggen `minecraft:washed_away_by_fluids`, slik vann og lava er. Datapacken til pluginen legger den til der. Det er plass til 29 væsker for alle plugins til sammen. |
 | `REGISTRY_MENU` | `slots`, `screen`. |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`, `codec`. |
+| `REGISTRY_GAME_EVENT` | Valgfri `notification` med nøyaktig to heltall, `radius` fra 0 til 128 og `frequency` fra 0 til 15. Med disse innstillingene kan hele ID-en være opptil 256 byte. |
 | `REGISTRY_SOUND_EVENT` | `range` angir den faste avstanden lyden høres på. |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`. |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec` og `fallback`, en vanilla-argumenttype (standard `brigadier:string`). |
@@ -150,6 +233,8 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id` er spriten i klientens `map_decorations`-atlas (standard er typens egen ID), `show_on_item_frame` avgjør om den tegnes på et kart i en ramme (standard false), og `track_count` avgjør om den teller med mot de 256 dekorasjonene et kart kan ha før det ikke tar imot flere bannere (standard false). Merker av typen settes på kart med [`live_map_mark`](live-instance.md#marks-on-maps). En klient uten typen får dem ikke tilsendt. |
 
 Utelatte nøkler får standardverdier, og ukjente nøkler beholdes. Blokker og entitetstyper godtar også `callbacks` med metodene pluginen håndterer for dem, som beskrevet nedenfor. Biomer og skadetyper beholder definisjonen uendret. Hosten sjekker [enchantments](#enchantments) med samme kodek som for en datapack.
+
+Skadetypene fra programtillegg kommer etter typene fra de valgte pakkene. En pakke kan ta med `frost:chill` i `data/minecraft/tags/damage_type/is_freezing.json`. Kamp bruker taggen og den registrerte definisjonen fra første treff. En pakke og et programtillegg kan ikke definere samme type.
 
 En blokk hvis definisjon har `container`, er også bare tilgjengelig for en annen plugins live-instans når definisjonen har `container_shared: 1b`; uten den gir kallene `not_found` og blokkens instans blir ikke spurt, mens hoppere, droppere og craftere fortsatt når den.
 
@@ -477,6 +562,8 @@ På en `ItemEdit` støtter `ArmorTrim.set` og `ArmorTrim.read` både navngitte o
 
 `recipe_register(name, definition)` legger til en oppskrift mens pluginen lastes inn. `definition` er JSON-tekst i samme format som en oppskrift i en datapack, med hele navnet i `type`. Krever `registries`.
 
+Fra og med API 1.107 kan et felt i en oppskrift med eller uten mønster ta en tagg som `"#minecraft:planks"`. Bruk den alene. Lister og komponentsjekker krever fortsatt gjenstands-ID-er. Når serveren bygger oppskriftstabellen, slår den opp taggene i de valgte pakkene. Hvis en tagg mangler eller er tom, hopper den over hele oppskriften og skriver det i loggen. En tagg kan også inneholde gjenstander fra pluginer. En ny innlasting av pakkene kan endre valgene eller hente tilbake en utelatt oppskrift.
+
 En plugin som synkroniserer oppskrifter til klienter med modifikasjoner, kan kalle `recipe_stream` når oppskriftstabellen er klar. Oppgi serializer-ID-ene klienten har annonsert. Kallet koder aktive oppskrifter, inkludert kompatible plugin-deklarasjoner, med vanillas nettverkskodeker. Pluginen velger tidspunkt og kanal for sending. Bruk `recipe_holders_stream` for vanillas oppskriftsholdere.
 
 Registrer den egne oppskriften og calcite:example-eksemplet med recipe_register etter serialisereren. Egne oppskrifter lest direkte fra datapakker beholder bare typen, så eksemplene må erklæres gjennom dette API-et.
@@ -530,7 +617,7 @@ impl Part for Recipes {
 
 Alle typene begynner med `minecraft:`. I crafting-typene gjør `"player_only": true` at bare spillere kan bruke oppskriften, så crafter-blokker hopper over den. Skal det komme an på hvem som bruker oppskriften, sjekker du det i [`"craft_item"`](events.md#blocks-items-and-inventories). I oppskrifter som ikke bruker craftingrutenettet, er ingrediensene vanilla-items. Resultatet kan være et av pluginens egne items hvis det allerede er registrert og har en `base`.
 
-Bruk `GridIngredient` og `IngredientPart` fra `calcite.ingredients` for én verdi i `key` i en formet oppskrift eller én oppføring i `ingredients`. Kall `.json()` på `GridIngredient.Item("flint")` eller `GridIngredient.Choices(set)` med et `RegistrySet` som inneholder minst én eksplisitt angitt gjenstand. Luft og tagger gir `bad_argument`. Oppskriftsleseren har ikke tilgang til gjenstandstagger under registreringen.
+Bruk `GridIngredient` og `IngredientPart` fra `calcite.ingredients` for én verdi i `key` i en formet oppskrift eller én oppføring i `ingredients`. Kall `.json()` på `GridIngredient.Item("flint")` eller `GridIngredient.Choices(set)` med et `RegistrySet` som ikke er tomt, eller en gjenstandstagg fra `RegistrySet.tag`. Luft gir `bad_argument`. Det gjør også en tagg på en server før API 1.107.
 
 Med `Json` fra `std.json` krever `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` en bok som heter Notes. Du kan også sjekke `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` og `PotionDurationScale`. Oppgi hver høyst én gang. Den gjeldende verdien for hver oppgitt komponent må stemme, også når den kommer fra en standardverdi. Ekstra komponenter er tillatt. `recipe_register` sjekker hele oppskriften.
 
@@ -592,6 +679,10 @@ Med `live` leser `BlockSoundSet.live` filen med høyest prioritet for en nøkkel
 Filene i `data/` til en plugin, og i alle andre datapacks, kan bruke ID-ene til pluginens blokker, items, komponenter, væsker og entitetstyper i oppskrifter, tagger, loot tables, advancements, enchantments og blokktransformatorer.
 
 Datapacken til en plugin lastes etter verdenens datapacks, så filene dens går foran deres. For at verdenens datapacks skal kunne endre eller fjerne det pluginen har med seg, som med en Fabric-mod, legger du en `pack.mcmeta` ved siden av `data/`, i `plugins/<id>/` eller øverst i `.calcite`-pakken, med `"calcite": {"below_world": true}` ved siden av `pack`. Da lastes datapacken rett etter vanilla sin.
+
+En fil som avhenger av pluginens konfigurasjon, kan lages mens pluginen lastes: `data_pack_file(path, contents)` legger den til i pluginens datapack for denne oppstarten, foran en fil pluginen har med seg på samme sti. Lag filer som endrer verdensgenereringen, ut fra det `worldgen_config_offer` returnerer. Det er konfigurasjonen verdenen beholder, så de nye chunkene passer til de gamle også etter at noen endrer innstillingene.
+
+Verdenen beholder en konfigurasjon som er tilbudt for en dimensjon med navnet, for eksempel `minecraft:overworld`, men ikke en for `*`. Pluginen regnes da som en som genererer dimensjonen: Serveren starter ikke med verdenen hvis pluginen mangler, eller hvis en oppdatering ikke nevner den eldre versjonen i [`continues`](worldgen.md). Bare en plugin som kjører native, kan legge til filer. Hvis dens egen pakke har en lenke i seg, eller en mappe der pluginen legger til en fil, står det i loggen, og hele pakken utelates. En verden som beholder en slik konfigurasjon, starter da heller ikke.
 
 En oppskrifts `type` kan være en `recipe_serializer` som en plugin har registrert. Serveren kontrollerer bare at filen er et objekt med en type den kjenner. Ingen oppskriftsbok viser oppskriften, men advancements og oppskriftstagger kan vise til den. Pluginen leser filen selv med `live_resource` fra [live-instansen](live-instance.md#data-packs) sin.
 

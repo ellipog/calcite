@@ -66,8 +66,23 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_broadcast` | Envia uma mensagem do sistema ao console e a todos os jogadores online, ou apenas aos que têm a permissão. Só nos escopos region e global. | `bad_argument` se os bytes não forem um componente de texto, a mensagem tiver mais de 1 MiB ou a permissão não for um nó válido. `budget_exceeded` quando a chamada esgota os bytes de efeito. |
 | `server_protocol` | A versão de protocolo que o servidor usa. | |
 | `server_game_version` | A versão do Minecraft, como `26.4.1`. | |
+| `server_plugins` | Os plugins ativos na ordem de carregamento, um par `id version` por linha, sem metadados de compilação. Fora da geração do mundo. Exige `messaging`. | `budget_exceeded` acima de 1 MiB. |
 | `random_u64` | 64 bits do fluxo do próprio plugin nesta região, na instância global ou neste estágio de chunk. Não disponível no escopo net. | |
 | `random_bytes` | `len` bytes do mesmo fluxo. Não disponível no escopo net. | `bad_argument` acima de 65.536 bytes. |
+
+`PluginList` em `calcite.plugins` lê uma cópia do estado atual. `entries` mantém a ordem, `enabled` verifica um ID exato e `version` retorna `none` para um plugin ausente. Em `on_load`, o próprio ID obtido com `plugin_id` ainda não tem versão ou aponta para a anterior durante uma recarga. Se a troca falhar, a versão anterior continua ativa. Leia de novo após `plugin_enabled` ou `plugin_disabled`.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.plugins.{PluginList}
+
+pub fn enabled_version(ctx: GlobalCtx, id: String) -> String? ! AbiError {
+    let active = try PluginList.decode(try ctx.server_plugins())
+    return active.version(id)
+}
+```
+
+`[soft-dependencies]` define a ordem de carregamento dos plugins compatíveis presentes. Um plugin na lista pode não oferecer um serviço. Consulte as versões com `plugin_services`. Ao usar um serviço, obtenha o handle com `service_lookup`.
 
 ## IDs e texto {#ids-and-text}
 
@@ -148,5 +163,6 @@ Uma chamada vê as próprias mudanças na hora: jogadores e entidades onde ela o
 | `player_sound`, `world_sound` | Tocam um som com o nome usado em `/playsound`, em um controle `SOUND_CATEGORY_*`. Também no escopo de região. | `bad_argument` para um nome que não é um ID ou um controle desconhecido. |
 | `permission_check_default` | `permission_check`, com o padrão de quem chama para um nó que nenhum plugin registrou. Também nos escopos de região e global. | `bad_handle` para um handle que não é de jogador. `stale_handle` para um jogador que o servidor não conhece. `bad_argument` para um padrão acima de 6. `denied` dentro da própria verificação de um provedor de permissões. |
 | `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` e `level-name`. Também nos escopos de região e global. | `wrong_phase` durante o carregamento. |
+| `network_servers` | Os servidores da [rede](../guide/network.md) de que este faz parte, incluindo ele mesmo, como uma lista NBT. `servers(ctx)` do SDK a lê. Vazia para um servidor que não está em uma rede. Também nos escopos de região e global. | `wrong_phase` durante o carregamento. |
 
 Assinaturas, escopos e layouts estão na referência (em inglês): [Núcleo](../../../../../docs/plugins/api/core.md), [Servidor, tempo e aleatoriedade](../../../../../docs/plugins/api/server.md), [IDs com namespace](../../../../../docs/plugins/api/id.md) e [Texto](../../../../../docs/plugins/api/text.md).

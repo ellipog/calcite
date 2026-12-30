@@ -117,7 +117,7 @@ I ett regionåteranrop skickar du den aktuella platsen från `inventory_get` til
 
 `change` granskar patchen. `component` läser det gällande värdet. `unset` döljer ett standardvärde, `reset` återställer det och `copy_component` för över ett beräknat värde. Använd `set` för varje sparad komponent som dess codec godtar. `Tool`-regler avgör hastighet och drops var för sig i ordning. `modifier` ersätter ett par av attribut och id. `on_consume` lägger till en effekt.
 
-Från API 1.101 ger `components(ctx)` ([`item_defaults`](api/inventory.md#item_defaults)) alla gällande värden, även de ärvda. `item_defaults` returnerar `wrong_phase` i `on_load` både när pluginen läses in första gången och när den läses in på nytt. `changed_keys()` listar bara ändringar, även borttagningar. `overridden` kontrollerar om värdet avviker från standardvärdet.
+Från API 1.142 ger `components(ctx)` ([`item_defaults`](api/inventory.md#item_defaults)) alla gällande värden, även de ärvda. `item_defaults` returnerar `wrong_phase` i `on_load` både när pluginen läses in första gången och när den läses in på nytt. `changed_keys()` listar bara ändringar, även borttagningar. `overridden` kontrollerar om värdet avviker från standardvärdet.
 
 `with_changes` kopierar valda ändringar till en ny stack och kontrollerar hela resultatet. Filtret får fullständiga ID:n. Om du väljer `minecraft:enchantments` eller `minecraft:stored_enchantments` kopieras även den komponentens inaktiva förtrollningar. `matches_without` bortser från de angivna komponenterna och från antalet om det sista argumentet är `true`. Om listan innehåller en okänd komponent returnerar `matches_without` felet `not_found`. Föremålstypen och inaktiva förtrollningar räknas alltid.
 
@@ -141,6 +141,14 @@ Anropet misslyckas med `denied` för en nyckel i en annan namnrymd, och med `bad
 
 `calcite.item_abilities` gör ett klick med ett föremål till en enda åtgärd. Prenumerera med `@on` på händelserna som förmågan startar från: `"player_use_item"` (ett högerklick), `"player_interact_block"`, `"player_interact_entity"` eller `"player_swing"`. `ability_input(ctx, e)` läser händelsen, och ger `none` för en tom hand eller ett klick som en annan hanterare redan har tagit. `claim(ctx, rule)` kontrollerar föremålet, handen och om spelaren smyger, tittar på platsen igen och markerar klicket som hanterat, så anropa den innan du gör något annat.
 
+Läs klicket vid `player_interact_block` med `BlockClick.read(e)` från `calcite.item_abilities`. Anropa `set_block(ctx, false)` för att hoppa över blockets åtgärd och låta föremålet försöka, till exempel för att placera ett block mot en tunna. Med `set_item(ctx, false)` kan huvudhanden fortfarande utföra sin vanliga åtgärd, som att öppna tunnan, utan att blocket tar föremålet eller föremålet placeras.
+
+När föremålet är inaktiverat utför blocket standardåtgärden för huvudhanden bara om den ursprungliga stapeln normalt skulle ge `TRY_WITH_EMPTY_HAND`. En andra blomma lämnar en full kruka orörd. En pinne utlöser inte ett laddat återuppståndelseankare om den andra handen håller glödsten. Om ett ljus skulle kunna placeras på en tårta placeras inget ljus och spelaren äter inte heller av tårtan.
+
+Även när blocket är inaktiverat får den aktiva instansen klicket och kan öppna sin egen meny. På äldre servrar använder `BlockClick.read` värdet `true` för varje val som saknas.
+
+Båda valen börjar som `true` för varje hand. En senare hanterare kan ändra dem. De vanliga kontrollerna av smygande, behörighet och nedkylning gäller fortfarande. Ett avbrott stoppar båda åtgärderna. En separat begäran om `player_use_item` får ett eget beslut.
+
 ```calx
 import calcite.{AbiError, RegionCtx}
 import calcite.attrs.{on, plugin}
@@ -163,7 +171,7 @@ pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-- `cooldown_ticks` (0 till 72000) visar vanillas nedkylning på föremålet, och fungerar bara med `"player_use_item"`. Ett slag går inte att avbryta, så attacken sker även om förmågan tar det.
+- `cooldown_ticks` (0 till 72000) visar vanillas nedkylning på föremålet, och fungerar bara med `"player_use_item"`. Att ta hand om en sving behåller animationen. Använd `Event.cancel` för att dölja den för andra spelare. Attacken hanteras separat.
 - För att förbruka en laddning när nedkylningen börjar anger du `after_use: some(try item.build(ctx))` i `Ability`-regeln du skickar till `claim` vid `player_use_item`. Det föreslår en ändring. Låt platsen vara tills händelsen är klar. Använd `after_use: some([])` för att tömma handen. Utelämna argumentet för att behålla föremålet.
 - Ett klick på ett block kan också skicka en användning. `AbilityGate`, som sparas per spelare, låter en förmåga köras högst en gång per tick.
 - Matcha på föremålets id eller en privat komponent, aldrig på dess namn eller beskrivning, som en spelare kan kopiera.
@@ -176,6 +184,26 @@ Andra moduler hjälper till med resten:
 | `calcite.item_triggers` | `first_trigger(ctx, e, rules)` ger indexet för den första regeln som matchar en händelse, efter föremål, hand, block, värld, behörighet och så vidare. Den kör ingenting. |
 | `calcite.item_instances` | Föremål som det bara finns ett av. Varje föremål får ett serienummer och en revision i privata komponenter och en sparad post, och en kopia med en gammal revision nekas. Anropa den bara från den globala instansen. Modulens filhuvud förklarar hur du levererar ett föremål säkert. |
 | `calcite.item_models` | För ett byggverktyg: skapar föremålsdefinitionerna, modellerna, texturerna och utrustningsfilerna i ett resurspaket (`ModelPack`), som läggs i pluginens mapp innan den paketeras. |
+
+### Kontrollera bilderna före paketering {#check-image-files-before-packing}
+
+`TextureAsset.new` kopplar ett ID till en PNG-fil. `identifier()` ger ID:t, `texture_path()` ger resursnyckeln och `file()` ger sökvägen från tilläggets rot. `TextureAsset.from_file` härleder ID:t för en vanlig sökväg. En andra nyckel anger var klienten redan letar efter bilden. Den ändrar inte sökvägen i klienten.
+
+En uttrycklig sökväg måste ange en PNG-fil under `textures/`, till exempel `smith:textures/entity/ash.png`. Ange `none` för animering av djurs utseenden och utrustning som bärs. Animeringsdata gäller bilder i en texturatlas, till exempel block- och föremålstexturer.
+
+```calx
+import calcite.{AbiError}
+import calcite.item_models.{ModelPack, TextureAsset}
+import calcite.variants.{SkinVariant}
+
+pub fn check_skin(pack: mut ModelPack, skin: SkinVariant, png: List<u8>) -> List<String> ! AbiError {
+    let ash = try TextureAsset.new("smith:entity/wolf/ash")
+    try pack.add_texture(ash, png, none)
+    return try pack.missing_textures(try skin.textures())
+}
+```
+
+`SkinVariant.textures()` listar varje bild en gång, med vuxna djur först. `EquipmentLayers.textures()` följer ritordningen. Två kroppsdelar kan använda samma ID med olika filer. `missing_textures` listar varje fil som saknas i den här namnrymden en gång. Sätt `include_external` till `true` för att ta med andra namnrymder. Kontrollen omfattar bara filer som lagts till i det här bygget.
 
 ### Utrustningsset och egenskaper {#equipment-sets-and-stats}
 
@@ -237,6 +265,7 @@ Skapa en stjärna med `FireworkExplosion` och välj en form med `FireworkShape`.
 | --- | --- | --- |
 | `item_make(item, count, components)` | Bygger en stack med `count` av `item`, ett föremåls registerpost, med `components`: ett compound med patchar för datakomponenter, som en stacks `components` håller dem, där `!` före ett id tar bort den komponenten, eller tomma bytes för inga. Returnerar stacken som NBT, som `inventory_set` tar den. Stacken kontrolleras som vanilla kontrollerar en som skapats från ett kommandos föremålsargument: varje komponent mot sin codec, och antalet från 1 till föremålets stackstorlek. | `bad_handle` för en post som inte är ett föremål. `bad_argument` för luft, ett antal utanför 1 till stackstorleken, en komponenttyp som inte finns, ett värde som dess codec inte tar, en pluginkomponent som skickas men aldrig sparas, en `custom_data` som sätter `"calcite:item"`, en stack som blir mer än 2 MiB NBT, eller `components` som inte är ett compound. `bad_layout` om `components` inte är NBT. `wrong_phase` innan världen har sina register, som i `on_load`. |
 | `item_component(stack, component)` | En datakomponent för en stack som NBT, givet komponenttypens registerpost: stackens eget värde, eller annars föremålets standard. Tomma bytes där ingen av dem har den, eller för en tom stack. | `bad_handle` för en post som inte är en komponenttyp. `bad_argument` för en stack som inte går att läsa som en. `bad_layout` om `stack` inte är NBT. `wrong_phase` innan världen har sina register. |
+| `item_potion(stack)` | Läser en stapels brygdinnehåll, grundeffekterna före användning och färgen som visas. Inga effekter tillämpas. En sammansatt NBT-tagg med sparade `contents`, listan `base_effects` och 32-bitarsheltalet `color`. Tom byteföljd om komponenten saknas eller stapeln är tom. | `bad_argument`, `bad_layout`, `wrong_phase` |
 | `item_crafting_remainder(item)` | Returnerar det föremål som normalt blir kvar i tillverkningsrutan när en enhet av ingrediensen förbrukas. Ett blir kvar, med sina standardkomponenter. | `not_found` om inget blir kvar eller om föremålet som blir kvar inte är tillgängligt. `bad_handle` om posten är ogiltig, föremålet har tagits ur bruk eller posten hör till ett annat register. `wrong_phase` under inläsningen eller innan föremålsregistren är klara. |
 
 En vattenhink lämnar en tom hink. För egna föremål kan du sätta `ItemType.crafting_remainder` till exempelvis `some(String("minecraft:bowl"))` före registreringen. Receptet kan ha egna regler för vad som blir kvar, som när en bok kopieras. Komponenten `minecraft:use_remainder` gäller när ett föremål används.
@@ -248,6 +277,18 @@ var patch = List<u8>()
 encode_any(parse_snbt("\{'minecraft:damage': 5, 'minecraft:custom_name': 'Edge'\}")!, mut patch)
 let edge = try ctx.item_make(sword, 1, patch)
 let worn = try ctx.item_component(edge, damage)    // 5, as NBT
+```
+
+Håll grundeffekterna åtskilda när du redigerar en brygd eller en pil med effekt. Att lägga dem i listan över egna effekter skulle ge dubbel dos. `effects()` visar båda grupperna i ordning innan varaktigheten justeras.
+
+```calx
+import calcite.potions.{potion_of}
+
+if let info = try potion_of(ctx, stack) {
+    var contents = info.contents.copy()
+    contents.custom_color = some(0x3366cc)
+    try contents.apply(mut edit)
+}
 ```
 
 ## Virtuella behållare {#virtual-containers}
@@ -380,6 +421,27 @@ Ett lyckat anrop förbereder bara planen. Om kommandot misslyckas, användningen
 
 Börja med `player_item_sequence(player)` plus ett. Ha bara en väntande begäran per insticksprogram och spelare. Kontrollera numret i ett senare anrop och använd samma nummer om du upprepar samma begäran. Servern sparar kvittot med inventariet. En krasch före nästa sparning eller återställning av en säkerhetskopia kan återställa båda till ett tidigare läge. Vanilla tar bort kvittona när spelet sparas. Insticksprogrammets data, kommandon och externa betalningar är separata.
 
+### Spelarutrustning {#player-equipment}
+
+`PlayerEquipment.read` läser den valda platsen i snabbfältet, den andra handen och fyra rustningsplatser. Ändra en plats eller anropa `replace_armor` med `ArmorContents`. Utelämnade delar tas bort. `clear_armor` lämnar båda händerna orörda. `clear_hands_and_armor` kastar alla sex staplarna. Övriga platser påverkas inte. Kontrollera vad som passar före bytet.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.equipment.{PlayerEquipment, Slot}
+import calcite.items.{new_item}
+
+pub fn fit_armor(ctx: RegionCtx, player: Player, sequence: i64) -> bool ! AbiError {
+    var gear = try PlayerEquipment.read(ctx, player)
+    let armor = try gear.armor(ctx)
+    if armor.feet != none or armor.head != none { return false }
+    try gear.set(Slot.Feet, some(try new_item("minecraft:iron_boots")))
+    try gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    return try gear.stage(ctx, sequence)
+}
+```
+
+Anropa `stage` i samma återanrop med `world_write` och ett positivt sekvensnummer. Använd exemplet i spelarens eget kommando. Om du anpassar det för en användning som pluginen tar över måste du sätta `handled` till true och även ändra föremålet i den använda handen i samma transaktion innan du anropar `stage`. Exemplet fyller två tomma platser samtidigt. Utan ändringar får du `false`. Efter godkännande kontrollerar du `player_item_sequence` i ett senare anrop för att bekräfta transaktionen.
+
 ### Planera en del av en överföring {#planning-a-partial-transfer}
 
 Skicka oförändrade ögonblicksbilder från `inventory_get` för en och samma spelare till `StoragePlan.of`. Välj olika platser från 0 till 35 i den ordning de ska användas. Hoppa över reserverade platser. Exemplet försöker få plats med 80 äpplen på bara tre platser.
@@ -405,6 +467,30 @@ pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! 
 `insert` fyller först på matchande staplar och använder sedan tomma platser. Det lägsta värdet av föremålets `max_stack_size` och den valfria gränsen per plats (1 till 99, normalt 99) gäller. `remove` tar matchande föremål i angiven ordning. Båda använder det begärda antalet, bortser från antalet i provet och returnerar antalet som flyttades. Privata data, antal i inneslutna staplar och inaktiva förtrollningar måste stämma. `stack(slot)` läser det planerade resultatet.
 
 Planen ändrar inget i inventariet. Utan ändringar returnerar `transaction()` värdet `none`. Bygg annars begäran och skicka den med `player_item_transaction` för samma spelare. Bara ändrade platser jämförs med ögonblicksbilden. Varje ögonblicksbild får vara högst 262144 byte. Gränsen ovan gäller fortfarande hela begäran.
+
+### Kontrollera ett byte {#checking-a-trade}
+
+Använd `stock` på den aktuella planen. Om tre matchande staplar har 5, 2 och 5 smaragder listar `slots` platsnummer och antal i vald ordning. Med fem i exempelstapeln innehåller `exact` numren på den första och tredje platsen. `units` är 12.
+
+Bytet kostar sju smaragder och ett äpple. `quote` provar upp till 36 kostnader i ordning innan den försöker placera upp till 36 belöningar. Varje par anger antalet. Noll hoppar över raden.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.storage_plan.{Stock, StoragePlan, StorageQuote}
+
+pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiError {
+    let gems = try new_item("emerald", 5)
+    let stock = try plan.stock(ctx, gems)
+    let costs: List<(ItemEdit, u32)> = [(gems, 7u32), (try new_item("apple"), 1u32)]
+    let rewards: List<(ItemEdit, u32)> = [(try new_item("bread"), 4u32), (try new_item("carrot"), 2u32)]
+    return (stock, try plan.quote(ctx, costs, rewards))
+}
+```
+
+`StorageQuote.Missing` anger hur mycket som saknas för varje kostnad i ordning och hoppar över belöningarna. `StorageQuote.Overflow` anger hur mycket som inte fick plats i samma ordning som belöningarna. Båda behåller nollorna. `StorageQuote.Fits` inkluderar tidigare ändringar och innehåller `none` om ingen nettoändring återstår.
+
+Beräkningen lämnar planen oförändrad och reserverar ingenting. Anropa `build` för att kontrollera begärans storlek. Skicka den för samma spelare och kontrollera `player_item_sequence` senare. Bytet kan fortfarande misslyckas om innehållet på en plats har ändrats eller en belöning är bunden till någon annan.
 
 ## Ge ett helt paket {#giving-a-whole-kit}
 

@@ -202,9 +202,12 @@ pub struct RegionStorage {
     kept: LinkedMap<i64, Kept>
     // Why something written may never reach the disk, the first time, with `sync` off.
     lost: FsError? = none
-    // Single shared staging buffer loaned to each region file during a write batch so open
-    // regions do not retain up to KEPT * 2 MiB of idle buffers.
-    staging: List<u8>? = none
+    // Pool of reusable staging buffers (up to `SYNCS_AT_ONCE`) loaned across concurrent region writes.
+    staging_pool: List<List<u8>> = List<List<u8>>()
+    // Folder-wide cache of `.mcc` external chunk presence, scanned once per storage to avoid
+    // repeated `readdir` syscalls when LRU eviction reopens regions.
+    external_scanned: bool = false
+    external_by_region: OpenHashMap<i64, [u64; 16]> = OpenHashMap<i64, [u64; 16]>()
     // What it waits for before it writes, `write_after`.
     first: Receiver<bool>? = none
     // What writes and syncs several files at the same time, as `share_threads` gives it. Without, they go one
@@ -323,12 +326,7 @@ impl RegionStorage {
         let key = region.pack()
         let corner = ChunkPos { x: region.x << 5, z: region.z << 5 }
         let file = try self.find(key, corner, false, mut lines) else return none
-        var bits: List<u64> = [0; 16]
-        for i in 0..1024 {
-            if file.has_chunk(ChunkPos { x: corner.x + (i & 31), z: corner.z + (i >> 5) }) {
-                bits[usize.wrap(i >> 6)] |= 1u64 << u64.wrap(i & 63)
-            }
-        }
+        let bits = file.presence_bits()
         self.kept.insert_first(key, Kept.Open(file))
         return some(bits)
     }
@@ -393,8 +391,23 @@ impl RegionStorage {
     // The regions of `chunks`, in the order they come in, each with which of `chunks` are its own: in groups
     // that are written at the same time, where each is synced, else one by one.
     fn groups_of(self, chunks: List<(ChunkPos, List<u8>?)>) -> List<List<(i64, List<usize>)>> {
+        let n = chunks.len()
+        let first_key = region_of(chunks[0].0).pack()
+        var single = true
+        for i in 1usize..n {
+            if region_of(chunks[i].0).pack() != first_key {
+                single = false
+                break
+            }
+        }
+        if single {
+            var which = List<usize>()
+            which.reserve(n)
+            for i in 0usize..n { which.push(i) }
+            return [[(first_key, which)]]
+        }
         var regions = LinkedMap<i64, List<usize>>()
-        for i in 0..chunks.len() {
+        for i in 0..n {
             let key = region_of(chunks[i].0).pack()
             if regions.contains(key) {
                 regions[key].push(i)
@@ -412,14 +425,84 @@ impl RegionStorage {
         return groups
     }
 
+    fn ensure_folder_externals(mut self) {
+        if self.external_scanned {
+            return
+        }
+        let names = match list(self.folder.copy()) {
+            ok(n) => n,
+            err(_) => return,
+        }
+        self.external_by_region.clear()
+        self.external_scanned = true
+        for name in names {
+            if not name.starts_with("c.") or not name.ends_with(".mcc") {
+                continue
+            }
+            let parts = name.split(".")
+            if parts.len() != 4 {
+                continue
+            }
+            let x = i32.parse(parts[1].copy()) else continue
+            let z = i32.parse(parts[2].copy()) else continue
+            let rkey = ChunkPos { x: x >> 5, z: z >> 5 }.pack()
+            let idx = usize.wrap((x & 31) + ((z & 31) << 5))
+            let w = idx >> 6usize
+            let bit = 1u64 << u64(idx & 63usize)
+            var bits = self.external_by_region.get(rkey) ?? [0u64; 16]
+            bits[w] = bits[w] | bit
+            self.external_by_region.insert(rkey, bits)
+        }
+    }
+
+    fn apply_folder_externals(mut self, key: i64, file: mut RegionFile) {
+        if file.has_external_scanned() {
+            return
+        }
+        self.ensure_folder_externals()
+        if self.external_scanned {
+            file.set_external_files(self.external_by_region.get(key) ?? [0u64; 16])
+        }
+    }
+
+    fn sync_folder_externals(mut self, key: i64, file: mut RegionFile) {
+        if not self.external_scanned {
+            return
+        }
+        if let updated = file.take_external_files_if_changed() {
+            var any = false
+            for w in 0usize..16usize {
+                if updated[w] != 0u64 {
+                    any = true
+                    break
+                }
+            }
+            if any {
+                self.external_by_region.insert(key, updated)
+            } else {
+                _ = self.external_by_region.remove(key)
+            }
+        }
+    }
+
+    fn return_staging(mut self, buf: own List<u8>?) {
+        if let b = buf {
+            if self.staging_pool.len() < SYNCS_AT_ONCE {
+                self.staging_pool.push(b)
+            }
+        }
+    }
+
     // Writes one region's chunks, `items`.
     fn write_one(mut self, key: i64, items: own List<(ChunkPos, List<u8>?)>, now: i32, lines: mut List<Entry>) ! FsError {
         let made = try self.find(key, items[0].0, true, mut lines)
         var file = made else return
-        file.set_staging(self.staging.take())
+        self.apply_folder_externals(key, mut file)
+        file.set_staging(self.staging_pool.pop())
         var failed: FsError? = none
         if let err(e) = write_region_owned(mut file, items, now, self.sync, mut lines) { failed = some(e) }
-        self.staging = file.take_staging()
+        self.sync_folder_externals(key, mut file)
+        self.return_staging(file.take_staging())
         if let e = failed {
             self.gave_up(key, file, mut lines)
             fail e
@@ -446,8 +529,8 @@ impl RegionStorage {
             match self.find(key, chunks[which[0]].0, true, mut lines) {
                 ok(some(f)) => {
                     var file = f
-                    // One buffer goes round. A second region's own is let go of after.
-                    file.set_staging(self.staging.take())
+                    self.apply_folder_externals(key, mut file)
+                    file.set_staging(self.staging_pool.pop())
                     batch.push(FileWork { at: i, key: key, file: some(file), items: some(copied(chunks, which)), now: now })
                 },
                 ok(none) => {},
@@ -459,9 +542,8 @@ impl RegionStorage {
         while let done = batch.pop() {
             let key = done.key
             var file = done.file!
-            if let buffer = file.take_staging() {
-                if self.staging == none { self.staging = some(buffer) }
-            }
+            self.sync_folder_externals(key, mut file)
+            self.return_staging(file.take_staging())
             lines.extend(done.lines)
             if done.failed != none {
                 again.push((done.at, if file.is_pointed() { done.failed } else { none }))
@@ -499,32 +581,37 @@ impl RegionStorage {
     /// at the same time: the first that fails is what fails it, after the rest are synced. It fails too
     /// where something written may never reach the disk, `lost`.
     pub fn sync_all(mut self) ! FsError {
-        // Each goes back to its place among those kept, the one used last first.
-        var rest = self.kept.len()
-        var failed: FsError? = none
-        while rest > 0 {
-            var batch = List<FileWork>()
-            while rest > 0 and batch.len() < SYNCS_AT_ONCE {
-                rest -= 1
-                let (key, kept) = self.kept.pop_first() else break
-                match kept {
-                    Kept.Open(file) => {
-                        if let observer = mut self.sync_observer { observer.send(key) }
-                        batch.push(FileWork { key: key, file: some(file) })
-                    },
-                    Kept.Missing => batch.push(FileWork { key: key, file: none }),
-                }
+        // Submit all open files together so slow fsyncs don't stall idle worker threads,
+        // keeping `Kept.Missing` entries locally while preserving exact LRU order and
+        // first-failure semantics.
+        var order = List<(i64, bool)>()
+        var batch = List<FileWork>()
+        order.reserve(self.kept.len())
+        while let (key, kept) = self.kept.pop_first() {
+            match kept {
+                Kept.Open(file) => {
+                    if let observer = mut self.sync_observer { observer.send(key) }
+                    order.push((key, true))
+                    batch.push(FileWork { key: key, file: some(file) })
+                },
+                Kept.Missing => order.push((key, false)),
             }
+        }
+        if not batch.is_empty() {
             batch = self.run_together(batch)
-            batch.reverse()
-            while let popped = batch.pop() {
-                var done = popped
+        }
+        batch.reverse()
+        var failed: FsError? = none
+        for (key, is_open) in order {
+            if is_open {
+                var done = batch.pop()!
                 if let e = done.failed {
                     self.lose(e)
                     if failed == none { failed = some(e) }
                 }
-                let kept = if let file = done.file.take() { Kept.Open(file) } else { Kept.Missing }
-                self.kept.insert_last(done.key, kept)
+                self.kept.insert_last(key, Kept.Open(done.file.take()!))
+            } else {
+                self.kept.insert_last(key, Kept.Missing)
             }
         }
         if let e = self.lost { fail e }
@@ -773,6 +860,24 @@ fn all_failed(chunks: List<(ChunkPos, List<u8>?)>, why: FsError) -> List<(ChunkP
 
 // Writes one region's chunks in their order, those between clears together.
 fn write_region_owned(file: mut RegionFile, entries: own List<(ChunkPos, List<u8>?)>, now: i32, sync: bool, lines: mut List<Entry>) ! FsError {
+    var any_clear = false
+    for (_, data) in entries {
+        if data == none {
+            any_clear = true
+            break
+        }
+    }
+    if not any_clear {
+        var sent = List<(ChunkPos, List<u8>)>()
+        sent.reserve(entries.len())
+        var pending = entries
+        while let item = pending.pop() {
+            let (pos, data) = item
+            sent.push((pos, data!))
+        }
+        try file.write_owned_reversed(sent, now, sync, mut lines)
+        return
+    }
     var pending = entries
     pending.reverse()
     var batch: List<(ChunkPos, List<u8>)> = []

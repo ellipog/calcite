@@ -355,13 +355,52 @@ int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t
 
 Resultado: [`handle:registry_entry`](README.md#handles). A entrada do item que sobra no registro.
 
+## item_potion
+
+Lê o conteúdo de poção de uma pilha, os efeitos básicos antes do uso e a cor exibida. Não aplica efeitos.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 489 | 1.104 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `stack` | `bytes` | A pilha em NBT. |
+
+Resultado: `bytes`. Um composto NBT com o valor salvo `contents`, a lista `base_effects` e o inteiro de 32 bits `color`. Cada efeito tem um `id`. Sem `duration`, em ticks e com -1 para não terminar, ou sem `amplifier`, o valor é 0. Sem `ambient`, é false, sem `show_particles`, é true, e sem `show_icon`, é igual a `show_particles`. `amplifier` é um byte lido sem sinal, de 0 a 255. Retorna zero bytes se o componente não existir ou a pilha estiver vazia.
+
+## trade_price
+
+Calcula o primeiro custo com as mesmas regras do menu de trocas. Não altera a oferta, o estoque nem o jogador. Retorna `wrong_phase` durante o carregamento ou antes de os registros de itens ficarem prontos e `bad_argument` se a oferta ou o cliente for inválido.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 515 | 1.140 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `offer` | `bytes` | Lista NBT sem nome de um provedor de trocas com uma única oferta, até 1 MiB. |
+| `villager` | `bool` | Recalcula o preço especial para o cliente de um aldeão. Com false usa o valor salvo. |
+| `reputation` | `i32` | Reputação com este aldeão. Use 0 para o preço salvo. |
+| `hero` | `i32` | Amplificador de Herói da vila de 0 a 255 ou -1 sem efeito. Use -1 para o preço salvo. |
+
+Resultado: `i32`. Quantidade de itens do primeiro custo, de 1 até o limite da pilha.
+
 ## enchantment_conflicts
 
 Indica se os encantamentos são iguais ou se um exclui o outro. Durante o carregamento, retorna `wrong_phase`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 485 | 1.101 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 517 | 1.142 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_enchantment_conflicts(uint64_t ctx, uint64_t first, uint64_t second);
@@ -380,7 +419,7 @@ Indica se as regras atuais permitem aplicar o encantamento a este tipo de item. 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 486 | 1.101 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 518 | 1.142 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_enchantment_supports(uint64_t ctx, uint64_t enchantment, uint64_t item, uint32_t primary);
@@ -400,7 +439,7 @@ Seleciona encantamentos sem aplicá-los nem usar a semente do jogador. Ignora os
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 487 | 1.101 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 519 | 1.142 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
@@ -421,7 +460,7 @@ Os valores padrão registrados para um tipo de item antes das substituições ou
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 488 | 1.101 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 520 | 1.142 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap);

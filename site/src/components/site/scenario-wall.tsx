@@ -8,12 +8,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { useLocale } from '@/components/locale-provider';
 import { surface, type Surface } from '@/lib/dither/canvas';
+import { live } from '@/lib/dither/ink';
 import { still } from '@/lib/dither/motion';
 import { cn } from '@/lib/cn';
 
 /** A square and the cell between it and the next, in cells. */
 const CELL = 2, BLOCK = 4, PITCH = BLOCK + 1;
-const INK = 0xffd03818;
 
 export function ScenarioWall({ names, label, className }: { names: string[]; label: string; className?: string }) {
 	const box = useRef<HTMLDivElement>(null), cv = useRef<HTMLCanvasElement>(null);
@@ -37,12 +37,12 @@ export function ScenarioWall({ names, label, className }: { names: string[]; lab
 				const ox = (i % per) * PITCH, oy = Math.floor(i / per) * PITCH;
 				for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) if (ox + x >= 0 && ox + x < cols && oy + y >= 0 && oy + y < rows) u32[(oy + y) * cols + ox + x] = v;
 			};
-			for (let i = 0; i < shown; i++) fill(i, 0, 0, BLOCK, BLOCK, INK);
+			for (let i = 0; i < shown; i++) fill(i, 0, 0, BLOCK, BLOCK, live().ink32);
 			// the one picked out: a frame a cell out from its square, paper inside it and its middle left
 			if (cur >= 0 && cur < shown) {
-				fill(cur, -1, -1, BLOCK + 1, BLOCK + 1, INK);
+				fill(cur, -1, -1, BLOCK + 1, BLOCK + 1, live().ink32);
 				fill(cur, 0, 0, BLOCK, BLOCK, 0);
-				fill(cur, 1, 1, BLOCK - 1, BLOCK - 1, INK);
+				fill(cur, 1, 1, BLOCK - 1, BLOCK - 1, live().ink32);
 			}
 			S.flush();
 		};

@@ -355,13 +355,52 @@ int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t
 
 Resultat: [`handle:registry_entry`](README.md#handles). Registeroppføringen til itemet som blir igjen.
 
+## item_potion
+
+Leser eliksirinnholdet i en stabel, grunneffektene før bruk og fargen som vises. Ingen effekter påføres.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 489 | 1.104 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `stack` | `bytes` | Stabelen som NBT. |
+
+Resultat: `bytes`. En sammensatt NBT-verdi med lagret `contents`, listen `base_effects` og 32-bits heltallet `color`. Hver effekt har en `id`. Mangler `duration`, i ticks og med -1 for uten slutt, eller `amplifier`, er verdien 0. Mangler `ambient`, er den false, `show_particles` er true, og `show_icon` er lik `show_particles`. `amplifier` er en byte som leses uten fortegn, fra 0 til 255. Tom bytefølge når komponenten mangler eller stabelen er tom.
+
+## trade_price
+
+Beregner den første kostnaden etter samme regler som handelsmenyen. Endrer verken tilbudet, lageret eller spilleren. Gir `wrong_phase` under lasting eller før gjenstandsregistrene er klare og `bad_argument` ved ugyldig tilbud eller kunde.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 515 | 1.140 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `offer` | `bytes` | En navnløs NBT-liste fra en handelsleverandør med nøyaktig ett tilbud, opptil 1 MiB. |
+| `villager` | `bool` | Beregn spesialprisen for kunden til en landsbyboer på nytt. Med false brukes den lagrede verdien. |
+| `reputation` | `i32` | Omdømme hos denne landsbyboeren. Bruk 0 for lagret pris. |
+| `hero` | `i32` | Forsterker for Landsbyens helt fra 0 til 255 eller -1 uten effekt. Bruk -1 for lagret pris. |
+
+Resultat: `i32`. Antall gjenstander i den første kostnaden fra 1 til stabelgrensen.
+
 ## enchantment_conflicts
 
 Om fortryllelsene er like eller den ene utelukker den andre. Returnerer `wrong_phase` under innlasting.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 485 | 1.101 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+| 517 | 1.142 | region, global, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_enchantment_conflicts(uint64_t ctx, uint64_t first, uint64_t second);
@@ -380,7 +419,7 @@ Om fortryllelsen kan brukes på denne gjenstandstypen etter gjeldende regler. Re
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 486 | 1.101 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+| 518 | 1.142 | region, global, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_enchantment_supports(uint64_t ctx, uint64_t enchantment, uint64_t item, uint32_t primary);
@@ -400,7 +439,7 @@ Velger fortryllelser uten å bruke dem på gjenstanden eller bruke spillerens fr
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 487 | 1.101 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+| 519 | 1.142 | region, global, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
@@ -421,7 +460,7 @@ De registrerte standardverdiene for gjenstandstypen før stabelen overstyrer ell
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 488 | 1.101 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+| 520 | 1.142 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap);

@@ -355,13 +355,52 @@ int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t
 
 Result: [`handle:registry_entry`](README.md#handles). The remaining item's registry entry.
 
+## item_potion
+
+Read a stack's potion contents, base effects before delivery and displayed color. This applies no effects.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 489 | 1.104 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `stack` | `bytes` | The stack as NBT. |
+
+Result: `bytes`. An NBT compound with the saved `contents`, the list `base_effects` and the 32-bit integer `color`. Each effect has an `id`. A missing `duration`, in ticks with -1 for no end, or `amplifier` is 0, a missing `ambient` is false, `show_particles` true and `show_icon` the same as `show_particles`. `amplifier` is a byte to read as unsigned, from 0 to 255. Empty bytes for a missing component or empty stack.
+
+## trade_price
+
+Quotes the first cost using the same item and price rules as a trading menu. Changes no offer, stock or player. Returns `wrong_phase` during load or before the item registries are ready, and `bad_argument` for an invalid offer or customer.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 515 | 1.140 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `offer` | `bytes` | A trades provider's nameless NBT list with exactly one offer, up to 1 MiB. |
+| `villager` | `bool` | Recalculate the special price for a villager's customer. False uses the saved value. |
+| `reputation` | `i32` | Reputation with this villager. Use 0 for a saved price. |
+| `hero` | `i32` | Hero of the Village amplifier from 0 to 255, or -1 for no effect. Use -1 for a saved price. |
+
+Result: `i32`. Number of items in the first cost, from 1 to the stack limit.
+
 ## enchantment_conflicts
 
 Whether the enchantments are the same or either excludes the other. Returns `wrong_phase` during load.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 485 | 1.101 | region, global, server, live | none | `core` | version-resilient |
+| 517 | 1.142 | region, global, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_enchantment_conflicts(uint64_t ctx, uint64_t first, uint64_t second);
@@ -380,7 +419,7 @@ Whether the enchantment supports this item type under the current rules. Returns
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 486 | 1.101 | region, global, server, live | none | `core` | version-resilient |
+| 518 | 1.142 | region, global, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_enchantment_supports(uint64_t ctx, uint64_t enchantment, uint64_t item, uint32_t primary);
@@ -400,7 +439,7 @@ Selects enchantments without applying them or using a player's seed. Ignores exi
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 487 | 1.101 | region, global, server, live | none | `core` | version-resilient |
+| 519 | 1.142 | region, global, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
@@ -421,7 +460,7 @@ The registered defaults of an item type, before any stack overrides or removals.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 488 | 1.101 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+| 520 | 1.142 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap);
