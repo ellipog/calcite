@@ -1,0 +1,557 @@
+/// How the answers of Calcite's own commands look in a player's chat: a card, which is the words with
+/// an edge down their left side, in the color of how it went. A list or a screen has a bold title
+/// first. The console, RCON, command blocks and AI agents read the same answers as plain lines instead.
+module server.card
+
+import chat.component.{Component, Contents, Style, TextColor}
+import chat.language.{Language}
+import server.log.{Level}
+
+/// How what a card tells went, which colors its edge.
+pub enum Tone {
+    /// Blue: an answer, a setting that was changed, or something that has begun.
+    Info
+    /// Green: a job is done, or there was nothing left to do.
+    Done
+    /// Yellow: it waits for the reader, or went another way than they asked for.
+    Warn
+    /// Red: it wasn't done, and why.
+    Failed
+}
+
+/// One line of a card, longer ones wrapped, and what stands at its right, such as a button.
+pub struct CardRow {
+    pub left: Component
+    pub right: Component? = none
+}
+
+/// What a command answers a player.
+pub struct ChatCard {
+    /// What names a list or a screen. A plain answer has none.
+    pub title: String = String()
+    /// What a click on the title does, where it does anything.
+    pub title_style: Style = Style()
+    /// What stands beside the title, or under it where there's no room.
+    pub note: Component? = none
+    pub tone: Tone = Tone.Info
+    pub rows: List<CardRow> = List<CardRow>()
+}
+
+// How wide chat is in a client whose settings are the default, in the pixels its font is drawn in.
+const CHAT_WIDTH: i32 = 320
+// Where what stands at the right of a row ends.
+const RIGHT_EDGE: i32 = 300
+
+// What stands at least between a row's words and what's at its right.
+const GAP: i32 = 12
+
+// What each line starts with.
+const EDGE: str = "▌"
+
+// Between the parts of a row of numbers, which stand under each other where they're too long for one line.
+const PARTED: str = "  |  "
+
+// The website's colors for a dark page, but the cobalt, a little lighter to stand out on chat.
+const COBALT: i32 = 0x2F50F0
+const INK: i32 = 0x8EA2FF
+const PAPER: i32 = 0xF8F8F5
+const SOFT: i32 = 0xA2ACD9
+const FAINT: i32 = 0x6B76A8
+const MINT: i32 = 0x45F0A0
+const AMBER: i32 = 0xFFCF5C
+const ROSE: i32 = 0xFF6B7A
+
+impl Tone {
+    /// What a line logged at `level` tells.
+    pub fn of(level: Level) -> Tone {
+        return match level {
+            Level.Info => Tone.Info,
+            Level.Warn => Tone.Warn,
+            Level.Error => Tone.Failed,
+        }
+    }
+
+    // What a line the commands color whole tells.
+    fn of_color(style: Style) -> Tone? {
+        let color = style.color else return none
+        return match color.name.copy() ?? String() {
+            "green" => some(Tone.Done),
+            "yellow" => some(Tone.Warn),
+            "red" => some(Tone.Failed),
+            _ => none,
+        }
+    }
+
+    fn color(self) -> i32 {
+        return match self {
+            Tone.Info => COBALT,
+            Tone.Done => MINT,
+            Tone.Warn => AMBER,
+            Tone.Failed => ROSE,
+        }
+    }
+}
+
+// A run of text in one style, a space, the end of a line, or a part the client has its own words for.
+struct Bit {
+    text: String
+    style: Style
+    whole: Component? = none
+    wide: i32 = 0
+    space: bool = false
+    ends: bool = false
+    // Whether it's `PARTED`.
+    parts: bool = false
+    // Whether a line can end before it.
+    free: bool = false
+    // The part of the message it's from, whose bits are put together again.
+    from: usize = 0
+}
+
+// How far `c` moves the pen in the client's default font, its gap included.
+fn advance(c: rune) -> i32 {
+    return match c {
+        '!' | '\'' | ',' | '.' | ':' | ';' | 'i' | '|' | '·' => 2,
+        '`' | 'l' | 'ì' | 'í' | '’' => 3,
+        ' ' | '\u{a0}' | '"' | '(' | ')' | '*' | 'I' | '[' | ']' | 't' | '{' | '}' | 'Í' | 'î' | 'ï' => 4,
+        '<' | '>' | 'f' | 'k' | 'ł' | '“' | '”' | 'º' | 'ª' | '▌' => 5,
+        '@' | '~' | '«' | '»' | '–' => 7,
+        '░' | '…' | '→' => 8,
+        'Æ' | 'æ' | 'Œ' | 'œ' => 10,
+        // Unifont draws the rest, such as Chinese and Japanese.
+        _ => if u32(c) < 0x2000 { 6 } else { 9 },
+    }
+}
+
+/// Whether `words` has nothing to read in it, which gets no edge.
+pub fn blank(words: Component) -> bool {
+    return words.get_string(Language.empty()).trim().is_empty()
+}
+
+/// How wide `text` is in the client's default font.
+pub fn text_width(text: String, bold: bool = false) -> i32 {
+    var out: i32 = 0
+    for c in text.runes() { out += advance(c) + if bold { 1 } else { 0 } }
+    return out
+}
+
+// Whether a line can end on either side of `c`, as in Chinese and Japanese, which have no spaces.
+fn ideograph(c: rune) -> bool {
+    return u32(c) >= 0x2E80
+}
+
+// Whether `c` stays with what's before it.
+fn closes(c: rune) -> bool {
+    return match c {
+        '、' | '。' | '，' | '．' | '：' | '；' | '！' | '？' | '）' | '」' | '』' | '】' | '》' => true,
+        _ => false,
+    }
+}
+
+// The named colors the commands use, for the console too, in Calcite's own.
+fn painted(style: Style) -> Style {
+    var out = style.copy()
+    let color = style.color else return out
+    let name = color.name else return out
+    out.color = some(TextColor.from_rgb(match name {
+        "gray" => SOFT,
+        "dark_gray" => FAINT,
+        "aqua" | "dark_aqua" | "blue" | "light_purple" => INK,
+        "green" => MINT,
+        "yellow" => AMBER,
+        "red" => ROSE,
+        _ => PAPER,
+    }))
+    return out
+}
+
+fn in_color(rgb: i32) -> Style {
+    return Style { color: some(TextColor.from_rgb(rgb)) }
+}
+
+// Starts a line of `out`. The edge's shadow has its own color, which fills the gap between two lines.
+fn put_edge(out: mut Component, tone: Tone) {
+    var style = in_color(tone.color())
+    style.shadow_color = some(tone.color() | i32.wrap(0xFF000000u32))
+    if not out.extra.is_empty() { out.extra.push(Component.literal("\n")) }
+    out.extra.push(Component.literal(EDGE).styled(style))
+    out.extra.push(Component.literal(" "))
+}
+
+// Puts what `c` shows at the end of `out`, in its style over `under`.
+fn take(c: Component, under: Style, lang: Language, out: mut List<Bit>, from: mut usize) {
+    let style = painted(c.style).apply_to(under)
+    let extra = if style.bold == some(true) { 1 } else { 0 }
+    from += 1
+    if let Contents.Text(text) = c.contents {
+        let parts = text.split(PARTED)
+        for i in 0..parts.len() {
+            if i > 0 { out.push(Bit { text: String(PARTED), style: style.copy(), wide: text_width(String(PARTED)), space: true, parts: true, from: from }) }
+            var word = String()
+            var wide: i32 = 0
+            for r in parts[i].runes() {
+                let alone = r == ' ' or r == '\n' or ideograph(r)
+                if alone and not word.is_empty() {
+                    out.push(Bit { text: word, style: style.copy(), wide: wide, from: from })
+                    word = String()
+                    wide = 0
+                }
+                if not alone {
+                    word.push(r)
+                    wide += advance(r) + extra
+                    continue
+                }
+                var one = String()
+                one.push(r)
+                out.push(Bit { text: one, style: style.copy(), wide: if r == '\n' { 0 } else { advance(r) + extra }, space: r == ' ', ends: r == '\n', free: ideograph(r) and not closes(r), from: from })
+            }
+            if not word.is_empty() { out.push(Bit { text: word, style: style.copy(), wide: wide, from: from }) }
+        }
+    } else {
+        let words = Component { contents: c.contents.copy(), extra: List<Component>() }
+        // It's in the client's language, so how wide it is there is a guess.
+        let wide = text_width(words.get_string(lang), style.bold == some(true))
+        out.push(Bit { text: String(), style: style.copy(), whole: some(words), wide: wide, from: from })
+    }
+    for e in c.extra { take(e, style, lang, mut out, mut from) }
+}
+
+fn bits_of(c: Component, color: i32, lang: Language) -> List<Bit> {
+    var out = List<Bit>()
+    var from: usize = 0
+    take(c, in_color(color), lang, mut out, mut from)
+    for i in 0..out.len() {
+        if i == 0 or out[i - 1].space or out[i - 1].ends or out[i - 1].free { out[i].free = true }
+    }
+    return out
+}
+
+fn width_of(bits: List<Bit>) -> i32 {
+    var out: i32 = 0
+    for b in bits { out += b.wide }
+    return out
+}
+
+fn one_line(bits: List<Bit>) -> bool {
+    return not bits.any(|b| b.ends)
+}
+
+// Without the spaces it ends with, which would count where something stands to its right.
+fn trimmed(line: own List<Bit>) -> List<Bit> {
+    var out = line
+    while not out.is_empty() and out[out.len() - 1].space { _ = out.pop() }
+    return out
+}
+
+// `bits` in lines no wider than `room`.
+fn wrapped(bits: List<Bit>, room: i32) -> List<List<Bit>> {
+    var out = List<List<Bit>>()
+    var line = List<Bit>()
+    var used: i32 = 0
+    let long = width_of(bits) > room
+    var i: usize = 0
+    // The commands indent their rows by two spaces for the console, which the edge does here.
+    while i < bits.len().min(2) and bits[i].space and not bits[i].parts { i += 1 }
+    while i < bits.len() {
+        if bits[i].ends or (bits[i].parts and long) {
+            out.push(trimmed(line))
+            line = List<Bit>()
+            used = 0
+            i += 1
+            continue
+        }
+        if bits[i].space {
+            if not line.is_empty() or out.is_empty() {
+                line.push(bits[i].copy())
+                used += bits[i].wide
+            }
+            i += 1
+            continue
+        }
+        // The word that starts here, which can be in more than one style.
+        var to = i + 1
+        var wide = bits[i].wide
+        while to < bits.len() and not bits[to].free and not bits[to].space and not bits[to].ends {
+            wide += bits[to].wide
+            to += 1
+        }
+        if used + wide > room and used > 0 {
+            out.push(trimmed(line))
+            line = List<Bit>()
+            used = 0
+        }
+        for k in i..to {
+            if wide <= room or bits[k].whole != none {
+                line.push(bits[k].copy())
+                used += bits[k].wide
+                continue
+            }
+            // Longer than a line, such as a path: it's cut where the line ends.
+            let extra = if bits[k].style.bold == some(true) { 1 } else { 0 }
+            var piece = bits[k].copy()
+            piece.text = String()
+            piece.wide = 0
+            for r in bits[k].text.runes() {
+                let w = advance(r) + extra
+                if used + w > room {
+                    if not piece.text.is_empty() { line.push(piece.copy()) }
+                    out.push(line)
+                    line = List<Bit>()
+                    used = 0
+                    piece.text = String()
+                    piece.wide = 0
+                }
+                piece.text.push(r)
+                piece.wide += w
+                used += w
+            }
+            if not piece.text.is_empty() { line.push(piece) }
+        }
+        i = to
+    }
+    if not line.is_empty() { out.push(trimmed(line)) }
+    return out
+}
+
+// `line` at the end of `out`, the bits of one part of the message as one component again.
+fn put(out: mut Component, line: List<Bit>) {
+    var i: usize = 0
+    while i < line.len() {
+        if let whole = line[i].whole {
+            out.extra.push(whole.copy().styled(line[i].style.copy()))
+            i += 1
+            continue
+        }
+        var text = line[i].text.copy()
+        var to = i + 1
+        while to < line.len() and line[to].from == line[i].from and line[to].whole == none {
+            text.push_str(line[to].text)
+            to += 1
+        }
+        out.extra.push(Component.literal(text).styled(line[i].style.copy()))
+        i = to
+    }
+}
+
+// Spaces `wide` pixels wide, which is `GAP` or more: 4 each, and 5 in bold.
+fn put_gap(out: mut Component, wide: i32) {
+    let bold = wide % 4
+    let plain = (wide - 5 * bold) / 4
+    if plain > 0 { out.extra.push(Component.literal(" ".repeat(usize.wrap(plain)))) }
+    if bold > 0 { out.extra.push(Component.literal(" ".repeat(usize.wrap(bold))).styled(Style { bold: some(true) })) }
+}
+
+impl ChatCard {
+    /// A card that says `words` alone.
+    pub fn saying(tone: Tone, words: own Component) -> ChatCard {
+        var out = ChatCard { tone: tone }
+        out.row(words)
+        return out
+    }
+
+    pub fn row(mut self, left: own Component) {
+        if not blank(left) { self.rows.push(CardRow { left: left }) }
+    }
+
+    /// A row with `right` in the column at its right.
+    pub fn pair(mut self, left: own Component, right: own Component) {
+        self.rows.push(CardRow { left: left, right: some(right) })
+    }
+
+    /// Whether it says nothing yet.
+    pub fn is_empty(self) -> bool {
+        return self.rows.is_empty() and self.note == none and self.title.is_empty()
+    }
+
+    /// What it says, as text without the card.
+    pub fn words(self) -> Component {
+        var parts = List<Component>()
+        if let note = self.note { parts.push(note.copy()) }
+        for r in self.rows {
+            parts.push(r.left.copy())
+            if let right = r.right { parts.push(right.copy()) }
+        }
+        var out = Component.empty()
+        for i in 0..parts.len() {
+            if i > 0 { out.extra.push(Component.literal("\n")) }
+            out.extra.push(parts[i].copy())
+        }
+        return if parts.len() == 1 { parts[0].copy() } else { out }
+    }
+
+    /// A line a command says, as the console has it too. It's a row, but a first line that starts in
+    /// bold, as the profiler's screens do, is the title and the note beside it. A line that's whole in
+    /// green, yellow or red says how it went, which the card's own color says here.
+    pub fn hear(mut self, line: own Component) {
+        if self.is_empty() and not line.extra.is_empty() and line.extra[0].style.bold == some(true) {
+            if let (Contents.Text(lead), Contents.Text(name)) = (line.contents.copy(), line.extra[0].contents.copy()) {
+                if lead.is_empty() {
+                    self.title = name.trim()
+                    if let tone = Tone.of_color(line.extra[0].style) { self.tone = tone }
+                    var rest = Component.empty()
+                    for i in 1..line.extra.len() { rest.extra.push(line.extra[i].copy()) }
+                    if not rest.extra.is_empty() { self.note = some(rest) }
+                    return
+                }
+            }
+        }
+        var said = line
+        if let tone = Tone.of_color(said.style) { self.tone = tone }
+        // A line in one color needs none of it: it's told by the card's.
+        said.style.color = none
+        self.row(said)
+    }
+
+    /// The card as one message, so no one else's can come between its lines. `lang` is what a part the
+    /// client translates is measured in.
+    pub fn shown(self, lang: Language) -> Component {
+        var out = Component.empty()
+        let room = CHAT_WIDTH - text_width(String(EDGE)) - advance(' ')
+        let right_edge = room - (CHAT_WIDTH - RIGHT_EDGE)
+        var beside = self.note.copy()
+        var rows = self.rows.copy()
+        if not self.title.is_empty() {
+            var title = Component.literal(self.title).styled(self.title_style.copy())
+            title.style.bold = some(true)
+            let lines = wrapped(bits_of(title, PAPER, lang), room)
+            for l in lines {
+                put_edge(mut out, self.tone)
+                put(mut out, l)
+            }
+            // A single thing to say stands beside the title too.
+            if beside == none and rows.len() == 1 and rows[0].right == none { beside = some(rows.remove(0).left) }
+            if let note = beside {
+                var bits = bits_of(note, SOFT, lang)
+                while not bits.is_empty() and bits[0].space { _ = bits.remove(0) }
+                if lines.len() == 1 and one_line(bits) and width_of(lines[0]) + advance(' ') + width_of(bits) <= room {
+                    out.extra.push(Component.literal(" "))
+                    put(mut out, bits)
+                } else {
+                    rows.insert(0, CardRow { left: note })
+                }
+            }
+        } else if let note = beside {
+            rows.insert(0, CardRow { left: note })
+        }
+        for r in rows {
+            var right = List<Bit>()
+            if let c = r.right { right = bits_of(c, INK, lang) }
+            let end = width_of(right)
+            var lines = wrapped(bits_of(r.left, PAPER, lang), room)
+            // Beside the last line, or under it where there's no room.
+            let most = right_edge - end - GAP
+            if not right.is_empty() and (lines.is_empty() or width_of(lines[lines.len() - 1]) > most) { lines.push(List<Bit>()) }
+            for i in 0..lines.len() {
+                put_edge(mut out, self.tone)
+                put(mut out, lines[i])
+                if i + 1 < lines.len() or right.is_empty() { continue }
+                if not lines[i].is_empty() { put_gap(mut out, right_edge - end - width_of(lines[i])) }
+                put(mut out, right)
+            }
+        }
+        return out
+    }
+}
+
+// Each line of `c` as text, and where it ends.
+fn lines_of(c: Component) -> List<(String, i32)> {
+    var out: List<(String, i32)> = [(String(), 0)]
+    for part in c.extra {
+        let Contents.Text(text) = part.contents else continue
+        if text == "\n" {
+            out.push((String(), 0))
+            continue
+        }
+        let at = out.len() - 1
+        let (before, wide) = out[at].copy()
+        out[at] = ("{before}{text}", wide + text_width(text, part.style.bold == some(true)))
+    }
+    return out
+}
+
+// A plain answer is its words beside the edge, and nothing above them.
+@test
+fn a_plain_answer_has_no_title() {
+    let said = lines_of(ChatCard.saying(Tone.Info, Component.literal("Your flying speed is 2.0 times vanilla's")).shown(Language.empty()))
+    assert(said.len() == 1 and said[0].0 == "▌ Your flying speed is 2.0 times vanilla's", "said {said}")
+}
+
+// Words with nothing to read in them are no card, and don't put an edge with nothing beside it in one.
+@test
+fn nothing_to_read_has_no_edge() {
+    for words in ["", "   ", " \n "] {
+        var card = ChatCard.saying(Tone.Info, Component.literal(words))
+        assert(card.is_empty() and card.shown(Language.empty()).extra.is_empty(), "{words.len()} spaces made a card")
+        card.hear(Component.literal("Words"))
+        card.hear(Component.literal(words))
+        assert(lines_of(card.shown(Language.empty())).len() == 1, "{words.len()} spaces made a line")
+    }
+}
+
+// What stands at the right ends in the same column however wide the gap before it is.
+@test
+fn every_gap_ends_in_the_column() {
+    var one_line_rows = 0
+    for dots in 0usize..140 {
+        for thin in ["", "l"] {
+            var card = ChatCard()
+            card.pair(Component.literal("{".".repeat(dots)}a{thin}"), Component.literal("[Install]"))
+            let said = lines_of(card.shown(Language.empty()))
+            if said.len() > 1 { continue }
+            assert(said[0].1 == RIGHT_EDGE, "{dots} dots{thin} end at {said[0].1}")
+            one_line_rows += 1
+        }
+    }
+    assert(one_line_rows > 200, "only {one_line_rows} rows had a gap")
+}
+
+// One thing to say stands beside a title, more of them under it, and what's at the right of a row
+// ends in one column, or stands under the row where that's too long.
+@test
+fn a_title_a_note_and_a_column() {
+    var card = ChatCard { title: "Plugin store", note: some(Component.literal("1 of 2")) }
+    card.pair(Component.literal("Atlas 1.3.0"), Component.literal("[Install]"))
+    card.pair(Component.literal("caledit 1.0.0"), Component.literal("Won't run here"))
+    card.pair(Component.literal("A name so long that there's no room beside it at all 1.0.0"), Component.literal("[Install]"))
+    let said = lines_of(card.shown(Language.empty()))
+    assert(said[0].0 == "▌ Plugin store 1 of 2", "the title: {said}")
+    for i in [1usize, 2] { assert(said[i].1 == RIGHT_EDGE, "row {i} ends at {said[i].1}: {said}") }
+    assert(said[said.len() - 1].0 == "▌ [Install]", "a long row: {said}")
+    var short = ChatCard { title: "Updated", tone: Tone.Done }
+    short.row(Component.literal("nightly-2026-12-30"))
+    assert(lines_of(short.shown(Language.empty())).len() == 1, "one thing to say isn't beside the title")
+}
+
+// Words are wrapped to the width of chat, with the edge on each line, in languages without spaces
+// too, and one longer than a line is cut. The parts of a row of numbers stand under each other.
+@test
+fn long_lines_wrap() {
+    let sentence = "The server restarts and disconnects everyone. "
+    for text in [sentence.repeat(5), "サーバーが再起動します。".repeat(8), "a".repeat(200)] {
+        let said = lines_of(ChatCard.saying(Tone.Warn, Component.literal(text.copy())).shown(Language.empty()))
+        assert(said.len() > 1, "{text} isn't wrapped")
+        for (line, wide) in said {
+            assert(line.starts_with("▌ ") and not line.starts_with("▌ 。") and wide <= CHAT_WIDTH, "{line} is {wide} wide")
+        }
+    }
+    let numbers = "169 chunks and 25 of them ticking{PARTED}20.0 TPS over the last minute"
+    let said = lines_of(ChatCard.saying(Tone.Info, Component.literal(numbers)).shown(Language.empty()))
+    assert(said.len() == 2 and said[1].0 == "▌ 20.0 TPS over the last minute", "said {said}")
+}
+
+// What the commands say line by line, colored for the console, gives the card its title and tone.
+@test
+fn the_commands_lines_make_a_card() {
+    var card = ChatCard()
+    var head = Component.empty()
+    head.extra.push(Component.literal("Server Health").styled(Style { bold: some(true) }).colored("aqua"))
+    head.extra.push(Component.literal(" up 20s"))
+    card.hear(head)
+    card.hear(Component.literal("20.0 TPS"))
+    assert(card.title == "Server Health" and card.rows.len() == 1 and card.tone == Tone.Info, "a screen")
+    for (color, tone) in [("green", Tone.Done), ("yellow", Tone.Warn), ("red", Tone.Failed), ("gray", Tone.Info)] {
+        var one = ChatCard()
+        one.hear(Component.literal("Words").colored(color))
+        assert(one.tone == tone and one.title.is_empty() and one.words().get_string(Language.empty()) == "Words", "a {color} line")
+    }
+}
