@@ -5,7 +5,7 @@ import jrt.base.{NULL, Ref, Thrown}
 import jrt.block_data.{block_table}
 import jrt.block_states.{get_state, number_of, replaced_state, update}
 import jrt.bodies.{merged, tag_at, tag_of, tag_uuid}
-import jrt.classes.{BLOCK_BREAK_EVENT, BLOCK_DROP_ITEM_EVENT, BLOCK_MULTI_PLACE_EVENT, BLOCK_PLACE_EVENT, EVENT_PRIORITY, JAVA_PLUGIN, OBJECT}
+import jrt.classes.{BLOCK_BREAK_EVENT, BLOCK_DROP_ITEM_EVENT, BLOCK_MULTI_PLACE_EVENT, BLOCK_PLACE_EVENT, EVENT_PRIORITY, ITEM_SPAWN_EVENT, JAVA_PLUGIN, OBJECT}
 import jrt.containers.{get_inventory}
 import jrt.entities
 import jrt.entity_parts
@@ -138,6 +138,16 @@ fn on_break_seen(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Throw
     vm.host.done.push(line)
 }
 
+// The second item that comes, the sticks, is kept away.
+fn on_spawn_stick_stopped(vm: mut Vm, executor: Ref, listener: Ref, event: Ref) ! Thrown {
+    if vm.is_a(event, ITEM_SPAWN_EVENT) and vm.host.done[vm.host.done.len() - 1].starts_with("ItemSpawnEvent") { try events.set_cancelled(mut vm, event, true) }
+    try on_break_seen(mut vm, executor, listener, event)
+}
+
+fn on_break_bare(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    if vm.is_a(event, BLOCK_BREAK_EVENT) { vm.put_i(event, 3, 0) } else { vm.host.done.push("never") }
+}
+
 fn on_break_freed(vm: mut Vm, executor: Ref, listener: Ref, event: Ref) ! Thrown {
     try on_break_seen(mut vm, executor, listener, event)
     try events.set_cancelled(mut vm, event, false)
@@ -180,8 +190,8 @@ fn broken() {
     let world = world_ref(mut vm, HERE)
     let stone = new_block(mut vm, world, 3, 70, -4)
     for (kept, frees, gives, asked) in [
-        ("refused", false, false, "break_block Ann pos=[I;3,70,-4] told=1b"), ("refused", true, true, "break_block Ann pos=[I;3,70,-4] told=1b freed=1b"),
-        ("stays", false, false, "break_block Ann pos=[I;3,70,-4] told=1b"), ("barred", true, false, ""), ("", false, true, "break_block Ann pos=[I;3,70,-4] told=1b"),
+        ("refused", false, false, "break_block Ann pos=[I;3,70,-4] told=1b holds=1b"), ("refused", true, true, "break_block Ann pos=[I;3,70,-4] told=1b freed=1b holds=1b"),
+        ("stays", false, false, "break_block Ann pos=[I;3,70,-4] told=1b holds=1b"), ("barred", true, false, ""), ("", false, true, "break_block Ann pos=[I;3,70,-4] told=1b holds=1b"),
     ] {
         vm.hooks.execute_event = if frees { on_break_freed } else { on_break_seen }
         var keeps = LinkedMap<String, Tag>()
@@ -193,6 +203,37 @@ fn broken() {
         if kept != "barred" { heard = ["BlockBreakEvent {int(kept == "refused")}", String(asked)] }
         assert(broke == gives and told == heard, "broken by the plugin, {kept} {frees}: {broke} {told}")
     }
+    // The server holds back what drops in the call, and gets what the listeners left of it, by its number.
+    var held = LinkedMap<String, Tag>()
+    held.insert("broke", Tag.Byte(1))
+    held.insert("held", Tag.Int(7))
+    held.insert("drops", Tag.List([stack("oak_log", 1), stack("stick", 2)]))
+    vm.host.bodies.answers.insert("{who.text()} does break_block", Tag.Compound(held))
+    vm.hooks.execute_event = on_break_seen
+    assert(deeds.break_block(mut vm, ann, stone)!, "broken with drops")
+    let whole = done(mut vm)
+    assert(whole.len() == 4 and whole[1].ends_with("holds=1b") and whole[2] == "BlockDropItemEvent 0" and whole[3].starts_with("drop_held Ann drop_data=[\{") and whole[3].ends_with(" held=7"), "left as they were: {whole}")
+    // Each item's own event comes in the call too, after the block's, and one that's stopped there doesn't fall. The break itself can have none come,
+    // and then nobody hears of any.
+    listen(mut vm, [ITEM_SPAWN_EVENT], on_spawn_stick_stopped)
+    assert(deeds.break_block(mut vm, ann, stone)!, "broken with one kept away")
+    let one = done(mut vm)
+    assert(one.len() == 6 and one[2] == "BlockDropItemEvent 0" and one[3] == "ItemSpawnEvent 0" and one[4] == "ItemSpawnEvent 1" and one[5].starts_with("drop_held Ann drops=[\{") and not one[5].contains("stick"), "one kept away: {one}")
+    vm.hooks.execute_event = on_break_bare
+    assert(deeds.break_block(mut vm, ann, stone)!, "broken with no drops")
+    let bare = done(mut vm)
+    assert(bare.len() == 1 and bare[0].ends_with("told=1b drops=[]"), "no drops: {bare}")
+    vm.hooks.execute_event = on_drop_stopped
+    assert(deeds.break_block(mut vm, ann, stone)!, "broken with none left")
+    let cleared = done(mut vm)
+    assert(cleared.len() == 2 and cleared[1] == "drop_held Ann drops=[] held=7", "all taken: {cleared}")
+    vm.host.bodies.answers.clear()
+    // Where it broke after the call, the bundle has heard of the break and hears only of the drops then.
+    vm.hooks.execute_event = on_break_seen
+    var later = breaking([])
+    later.push(("told", Tag.Byte(1)))
+    assert(ask(mut vm, both, later).cancelled == none, "one it was told of")
+    same(done(mut vm), ["BlockDropItemEvent 0"])
     vm.hooks.execute_event = on_cancel
     // Nobody the server has, and no block.
     let nobody = ask(mut vm, [player_blocks.breaks, player_blocks.drops], [("player", Tag.Long(9)), ("pos", Tag.IntArray([3, 70, -4]))])

@@ -13,11 +13,12 @@ import jrt.happenings.{Happening, Reply}
 import jrt.ids.{random_uuid}
 import jrt.jobs.{after_ticks}
 import jrt.locations.{WORLD}
-import jrt.outside.{Uuid}
+import jrt.outside.{Place, Uuid}
 import jrt.player_events.{tell}
 import jrt.players.{entity_ref, player_ref}
 import jrt.tile_items.{block_name}
 import jrt.vm.{Vm}
+import jrt.world_entities.{tell_item}
 import jrt.worlds.{id_of, new_block, position, world_ref}
 import std.nbt.{Tag}
 
@@ -62,6 +63,8 @@ fn is_solid(vm: Vm, block: Ref) -> bool {
 
 //@on block_break org/bukkit/event/block/BlockExpEvent org/bukkit/event/block/BlockBreakEvent
 pub fn breaks(vm: mut Vm, e: Happening, reply: mut Reply) {
+    // One that this bundle had a player break, whose listeners heard of it in the call, `jrt.breaking`. Now it's about what drops.
+    if e.flag("told") { return }
     let who = e.player(vm, "player") else return
     let block = block_by(mut vm, e, who, "pos") else return
     let player = player_ref(mut vm, who)
@@ -141,6 +144,23 @@ pub fn drops(vm: mut Vm, e: Happening, reply: mut Reply) {
     let gone = table.value.parse(if is_wet or melts { "minecraft:water" } else { "minecraft:air" }) else return
     vm.host.show_block(world, at, gone, none)
     let List(given) = e.tag("drop_data") ?? Tag.List([]) else return
+    for (name, to) in tell_drops(mut vm, who, block, was, (world.copy(), at), stacks, given, false) { reply.set(name, to.copy()) }
+    // The server still has the block, so what they put in its place comes after it's gone.
+    for s in vm.host.take_shown() {
+        if s.is_changed {
+            let later = vm.new_object(LATE_BLOCK)
+            vm.put_r(later, 0, block)
+            vm.put_i(later, 0, s.state)
+            _ = after_ticks(mut vm, later, NULL, 0, 0)
+        }
+    }
+}
+
+/// `BlockDropItemEvent` of `block`, which was `was`, broken by the player `who`: what the server is to be told of the drops as the listeners left
+/// them. `given` is what the plugins of another file gave each of them. Where they fall as this call `goes_on`, each that's left has its
+/// `ItemSpawnEvent` here too, in their order, once all have heard of the block, as recorded on Paper 26.4.1 (round 163).
+pub fn tell_drops(vm: mut Vm, who: Uuid, block: Ref, was: Ref, place: (String, (i32, i32, i32)), stacks: List<Tag>, given: List<Tag>, goes_on: bool) -> List<(str, Tag)> {
+    let (world, at) = place
     let known_data = given.len() == stacks.len()
     var made: List<(Ref, Uuid, Tag, Tag)> = []
     for (i, stack) in stacks.enumerate() {
@@ -156,33 +176,25 @@ pub fn drops(vm: mut Vm, e: Happening, reply: mut Reply) {
     vm.put_r(event, ITEMS, items)
     let is_off = tell(mut vm, event)
     let kept: List<Ref> = if let ok(all) = elements(mut vm, items) { all } else { [] }
+    let spot = Place { world: world.copy(), x: f64(at.0) + 0.5, y: f64(at.1) + 0.5, z: f64(at.2) + 0.5 }
     var left: List<Tag> = []
     var data: List<Tag> = []
     for (item, id, whole, its) in made {
+        let is_let = not is_off and kept.contains(item) and vm.host.unborn.any(|u| u.id == id and not u.is_gone)
+        let comes = is_let and not (goes_on and tell_item(mut vm, id, item, spot))
         let i = vm.host.unborn.position(|u| u.id == id) else continue
         let now = vm.host.unborn.swap_remove(i)
-        if not is_off and not now.is_gone and kept.contains(item) {
+        if comes and not now.is_gone {
             left.push(tag_at(now.tag, "Item") ?? Tag.End)
             data.push(changed_of(now.tag, whole, its, id))
         } else {
             never_came(mut vm, item, id)
         }
     }
-    if left != stacks {
-        reply.set("drops", Tag.List(left))
-    }
-    if not data.is_empty() {
-        reply.set("drop_data", Tag.List(data))
-    }
-    // The server still has the block, so what they put in its place comes after it's gone.
-    for s in vm.host.take_shown() {
-        if s.is_changed {
-            let later = vm.new_object(LATE_BLOCK)
-            vm.put_r(later, 0, block)
-            vm.put_i(later, 0, s.state)
-            _ = after_ticks(mut vm, later, NULL, 0, 0)
-        }
-    }
+    var out: List<(str, Tag)> = []
+    if left != stacks { out.push(("drops", Tag.List(left))) }
+    if not data.is_empty() { out.push(("drop_data", Tag.List(data))) }
+    return out
 }
 
 //@ calcite/LateBlock.run()V

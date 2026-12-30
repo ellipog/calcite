@@ -259,6 +259,7 @@ Un jugador rompió un bloque. Cancelar conserva el bloque. No se puede cancelar 
 | `input_flags` | `i32` | no | Últimos controles de movimiento del cliente en el tick de ejecución de la rotura (incluidas las roturas secundarias): adelante 1, atrás 2, izquierda 4, derecha 8, saltar 16, agacharse 32, esprintar 64. Los bits superiores no definidos se ponen a cero. No indican teclas físicas ni prueban el movimiento. Opcional. |
 | `drop_data` | `list:nbt` | sí | Lo que un plugin dio a las entidades de objeto que caen, un compound por cada elemento de `drops`, en el mismo orden. Cada uno se combina con su objeto cuando aparece, como `nbt` de `item_drop`, y el objeto recibe su `UUID`. Falta hasta que un plugin lo establece. Una lista de longitud distinta a la de `drops` no hace nada. Añadido en Calcite 1.900. Opcional. |
 | `stays` | `bool` | no | Si el bloque se queda pase lo que pase con el evento, como un bloque de comandos con un jugador sin permiso. Solo lo reciben los plugins hechos para Paper; si no, se omite. Desde 1.900. Opcional. |
+| `told` | `bool` | no | Si el propio plugin hizo que el jugador lo rompiera con `break_block` y ya lo sabe, de modo que solo se trata de lo que cae. Si no, se omite. Desde 1.900. Opcional. |
 
 ## block_place
 

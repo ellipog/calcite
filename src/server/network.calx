@@ -2426,6 +2426,17 @@ fn break_snapshot(f: Facts, pos: BlockPos, state: u32, before: own Tag?, op: i64
     return record
 }
 
+// What dropped from a block that a plugin had a player break in its call, held back till the plugin's listeners have heard of it (CAL-2839). `from`
+// is where the break's own begin in the level's queue.
+struct HeldBreak {
+    number: i32
+    plugin: String
+    world: u64
+    pos: BlockPos
+    from: usize
+    drops: List<Dropped> = List<Dropped>()
+}
+
 struct BreakRewards {
     items: List<Tag> = []
     xp: i32 = 0
@@ -2599,6 +2610,29 @@ fn break_rewards(level: Level, from: usize, items: ItemCodecs?) -> BreakRewards?
         }
     }
     return some(rewards)
+}
+
+// What a plugin's listeners made of a break, of the fields in `m`, or none where they left it as it was.
+fn left_of(m: JavaHashMap<String, Tag>) -> EventOutcome? {
+    var left = EventOutcome { fields: some(m.copy()) }
+    for name in ["drops", "drop_data", "xp"] { if m.contains(name) { left.touched.push(String(name)) } }
+    return if left.touched.is_empty() { none } else { some(left) }
+}
+
+// The stacks of `drops` that become items, in their order, as `break_rewards` has them.
+fn held_stacks(drops: List<Dropped>, items: ItemCodecs?) -> List<Tag> {
+    var out = List<Tag>()
+    for drop in drops {
+        match drop {
+            Dropped.Item(_, _, _, t) => { if spawns_item(t, items) { out.push(t.copy()) } },
+            Dropped.Fresh(_, _, _, t) => out.push(t.copy()),
+            Dropped.Lasting(_, _, _, t) => out.push(t.copy()),
+            Dropped.Spilled(_, _, _, t, _, _, _) => out.push(t.copy()),
+            Dropped.Popped(_, _, _, t, _, _, _) => out.push(t.copy()),
+            _ => {},
+        }
+    }
+    return out
 }
 
 // What plugins left a player who died of what they had, for their respawn (CAL-2835): their experience as it
@@ -5716,6 +5750,13 @@ impl LentLive for NowWorld {
         let is_queued = network.value.queued_turn(plugin, number)
         unsafe { _ = network.into_ptr() }
         return is_queued
+    }
+
+    fn let_fall(self, plugin: String) {
+        let cell: [u64; 1] = [self.at]
+        var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+        network.value.let_fall(some(plugin.copy()))
+        unsafe { _ = network.into_ptr() }
     }
 
     fn check(self, ask: LiveCommand) -> LiveRun? {
@@ -16686,6 +16727,17 @@ pub struct Network {
     struck_by: i32 = -1
     // What the plugins made for Paper made of the break that goes on, where they were asked before the others (CAL-2839).
     papers_left: EventOutcome? = none
+    // The break that goes on, where its plugin hears of what drops before it does, and those whose plugins haven't said yet what's left of it
+    // (CAL-2839). What's in there is in no level's queue.
+    holding: HeldBreak? = none
+    held_breaks: List<HeldBreak> = List<HeldBreak>()
+    // The plugin that had a player break the block that breaks now, whose listeners have heard of that in its call and hear of the drops only now.
+    break_owner: String? = none
+    // And what those listeners made of the break, the fields of `block_break` they changed.
+    owner_left: EventOutcome? = none
+    last_held: i32 = 0
+    // Whether a plugin's call waits for the answer of the act that's done now.
+    answers_now: bool = false
     place_refused: bool = false
     turn_refused: bool = false
     // Who throws what's added next, and whether plugins kept that from flying or from using one up; and
@@ -27436,6 +27488,9 @@ impl Network {
     /// (D446). A stop that came in the tick stops the server once it's done (D432).
     pub fn tick(mut self, now: u64, budget: (Instant, u64)? = none) {
         self.profiler.start_tick(now)
+        // No plugin's call runs now, so nothing's held any more, even where one ended in a way that nobody foresaw.
+        if let h = self.holding.take() { self.falls(h) }
+        self.let_fall(none)
         let cutoff = if self.link.replaying() { 0u64 } else if let d = self.driver.value {
             if d.host.plugins.is_empty() { 0u64 } else if let (origin, deadline) = budget {
                 let period = self.tick_nanos()
@@ -52627,9 +52682,24 @@ impl Network {
         _ = self.audit_record(con, d, EVENT_BLOCK_BREAK_COMMITTED, operation, record)
     }
 
+    // `block_break` for everybody who's to hear of it, and then, where a plugin had the player break it and its own listeners heard of that in its
+    // call, for that plugin, `told`, about what's left to drop.
+    fn ask_break(mut self, con: mut Connection, x: i32, y: i32, z: i32, state: u32, rewards: BreakRewards, cancellable: bool, fixed: List<String>) -> EventOutcome {
+        let first = self.break_event(EVENT_BLOCK_BREAK, mut con, x, y, z, state, rewards, cancellable, fixed.copy())
+        let owner = self.break_owner.copy() else return first
+        let at = self.plugin_at(owner) else return first
+        // Nor does it hear of the drops where it has none come.
+        if first.cancelled or (if let o = self.owner_left { o.changed("drops") } else { false }) { return first }
+        let was = self.papers_left.take()
+        self.papers_left = some(first)
+        let second = self.break_event(EVENT_BLOCK_BREAK, mut con, x, y, z, state, rewards, cancellable, fixed.copy(), told: some(at))
+        self.papers_left = was
+        return second
+    }
+
     // With `papers` it's only for the plugins made for Paper: `refused`, cancelled to begin with, or one that `stays` in any case. Once they have
     // been asked, it's only for the others, and gives what both made of it.
-    fn break_event(mut self, event: u32, con: mut Connection, x: i32, y: i32, z: i32, state: u32, rewards: BreakRewards, cancellable: bool, fixed: List<String> = [], op: i64 = 0, origin: i64 = 0, papers: bool = false, refused: bool = false, stays: bool = false) -> EventOutcome {
+    fn break_event(mut self, event: u32, con: mut Connection, x: i32, y: i32, z: i32, state: u32, rewards: BreakRewards, cancellable: bool, fixed: List<String> = [], op: i64 = 0, origin: i64 = 0, papers: bool = false, refused: bool = false, stays: bool = false, told: usize? = none) -> EventOutcome {
         let lent = self.lend_player(con)
         if not lent { return EventOutcome { cancelled: refused or event == EVENT_PLAYER_BREAK_CHECK, check_failed: event == EVENT_PLAYER_BREAK_CHECK } }
         let before = if event == EVENT_BLOCK_BREAK and not papers { self.papers_left.copy() } else { none }
@@ -52663,8 +52733,10 @@ impl Network {
                 if event == EVENT_BLOCK_BREAK {
                     fields.insert(String("drops"), Tag.List(rewards.items.copy()))
                     fields.insert(String("xp"), Tag.Int(rewards.xp))
+                    if let o = self.owner_left { for name in ["drops", "xp"] { if let tag = o.field(name) { if o.changed(name) { fields.insert(String(name), tag) } } } }
                     if let b = before { for name in ["drops", "xp"] { if let tag = b.field(name) { if b.changed(name) { fields.insert(String(name), tag) } } } }
                     if stays { fields.insert(String("stays"), Tag.Byte(1)) }
+                    if told != none { fields.insert(String("told"), Tag.Byte(1)) }
                 } else {
                     fields.insert(String("world"), Tag.Long(i64.wrap(world_handle)))
                     fields.insert(String("op"), Tag.Long(op))
@@ -52689,8 +52761,8 @@ impl Network {
                 d.host.bindings.region_world = p.info.world
                 d.host.client = p.info.player
                 if event == EVENT_BLOCK_BREAK {
-                    if papers or before != none { d.host.among = some((event, papers)) }
-                    outcome = d.host.dispatch_break(fields, cancellable, fixed.copy(), refused)
+                    if papers or (before != none and told == none) { d.host.among = some((event, papers)) }
+                    outcome = d.host.dispatch_break(fields, cancellable, fixed.copy(), refused, told)
                     d.host.among = none
                 } else if let ok(input) = frame_event(fields) {
                     d.host.bindings.secondary_break = origin != 0
@@ -52725,6 +52797,7 @@ impl Network {
         }
         self.take_lent(mut con, lent)
         if let b = before { outcome.after(b) }
+        if event == EVENT_BLOCK_BREAK { if let o = self.owner_left { outcome.after(o) } }
         return outcome
     }
 
@@ -59619,7 +59692,10 @@ impl Network {
             }
             let was = self.levels[d].begin_cause(ChangeCause { kind: CAUSE_PLUGIN, plugin: act.plugin.copy() })
             let is_kept = match who { some(Picked.Entity(_, id)) => self.entity_guarded(d, id), _ => false }
+            let answered = self.answers_now
+            self.answers_now = true
             answer = if is_kept { LiveAnswer.Refused(STATUS_DENIED, "a guard keeps it as it is") } else { self.plugin_act(who, d, act.what, act.with, act.plugin) }
+            self.answers_now = answered
             self.levels[d].end_cause(was)
         }
         self.loading_for_plugin = false
@@ -62244,12 +62320,42 @@ impl Network {
                 let (x, y, z) = block_field(m, "pos")
                 var is_cancelled = false
                 if int_or(m, "told", 0) != 0 { self.unheard_by(EVENT_BLOCK_BREAK, plugin) }
+                // With `holds` the plugin's own listeners hear of what drops before it falls, where it can be told so in its call.
+                let d = con.player.dim
+                // `drops` and `xp` are what they made of the break itself.
+                let holds = int_or(m, "holds", 0) != 0
+                let left = left_of(m)
+                if not self.answers_now {
+                    if holds { self.break_owner = some(plugin.copy()) }
+                    self.owner_left = left.copy()
+                } else if holds or left != none {
+                    self.last_held = self.last_held.wrapping_add(1).max(1)
+                    self.holding = some(HeldBreak { number: self.last_held, plugin: plugin.copy(), world: self.plugin_world_handle(d), pos: BlockPos { x: x, y: y, z: z }, from: self.levels[d].dropped.len() })
+                }
                 let broke = self.destroy_block(mut con, x, y, z, mut is_cancelled, is_freed: int_or(m, "freed", 0) != 0)
                 self.heard_by_all()
+                self.break_owner = none
+                self.owner_left = none
                 var out = JavaHashMap<String, Tag>()
                 out.insert(String("broke"), Tag.Byte(if broke { 1 } else { 0 }))
+                self.hold_dropped()
+                if let done = self.holding.take() {
+                    var h = done
+                    if broke and left != none {
+                        // It holds from here on, whatever comes of the call.
+                        let from = self.levels[d].dropped.len()
+                        self.falls_as_left(h, m)
+                        h.drops = self.levels[d].hold_rewards(from)
+                    }
+                    if broke and holds {
+                        out.insert(String("held"), Tag.Int(h.number))
+                        out.insert(String("drops"), Tag.List(held_stacks(h.drops, self.items)))
+                        self.held_breaks.push(h)
+                    } else { self.falls(h) }
+                }
                 answer = LiveAnswer.Done(Tag.Compound(out))
             },
+            "drop_held" => answer = self.drop_left(m, plugin),
             // How far they're sent chunks, up to the server's own distance, which 0 goes back to.
             "view_distance" => {
                 let n = int_or(m, "chunks", 0)
@@ -78100,6 +78206,7 @@ impl Network {
             _ = self.dry_dropped_more()
             return
         }
+        self.hold_dropped()
         if not self.levels[d].carts_unpacked.is_empty() {
             self.give_carts_loot(d)
         }
@@ -79065,6 +79172,58 @@ impl Network {
 
     // The same, after a packet of `con`'s, who's out of the connections and sees them as the
     // others do.
+    // Before what waits in the levels' queues comes: what the break that goes on dropped so far is held back, where its plugin is to hear of it
+    // first.
+    fn hold_dropped(mut self) {
+        var h = self.holding.take() else return
+        if let d = self.plugin_world_slot(h.world) {
+            let from = h.from.min(self.levels[d].dropped.len())
+            let more = self.levels[d].hold_rewards(from)
+            h.drops.extend(more)
+            // The queue is empty after this.
+            h.from = 0
+        }
+        self.holding = some(h)
+    }
+
+    // Has what's held of a break wait in its level's queue again, to fall as it was. One in a world that's gone went with it.
+    fn falls(mut self, h: HeldBreak) {
+        let d = self.plugin_world_slot(h.world) else return
+        let was = self.levels[d].begin_cause(ChangeCause { kind: CAUSE_PLUGIN, plugin: h.plugin.copy() })
+        self.levels[d].fall_rewards(h.drops.copy())
+        self.levels[d].end_cause(was)
+    }
+
+    // What's still held of the breaks of the plugin `plugin`, or of all of them, falls as it was: its call is over, however it ended.
+    fn let_fall(mut self, plugin: String?) {
+        if self.held_breaks.is_empty() { return }
+        let all = self.held_breaks.copy()
+        self.held_breaks.clear()
+        for h in all { if plugin == none or plugin == some(h.plugin.copy()) { self.falls(h) } else { self.held_breaks.push(h.copy()) } }
+    }
+
+    // What the plugin's listeners left of the drops it was told of, `m`, which come now: those it had, each with what they made of it, or others.
+    fn drop_left(mut self, m: JavaHashMap<String, Tag>, plugin: String) -> LiveAnswer {
+        let number = int_or(m, "held", 0)
+        let at = self.held_breaks.position(|h| h.number == number and h.plugin == plugin) else return LiveAnswer.Refused(STATUS_NOT_FOUND, "nothing is held by that number")
+        let h = self.held_breaks.remove(at)
+        self.falls_as_left(h, m)
+        return LiveAnswer.Done(Tag.End)
+    }
+
+    // `falls`, with what the plugin's listeners made of it, as in `m`: `drops`, `drop_data` and `xp`.
+    fn falls_as_left(mut self, h: HeldBreak, m: JavaHashMap<String, Tag>) {
+        let d = self.plugin_world_slot(h.world) else return
+        let from = self.levels[d].dropped.len()
+        self.falls(h)
+        let left = left_of(m) else return
+        let rewards = break_rewards(self.levels[d], from, self.items) ?? BreakRewards()
+        let edit = self.break_edits(d, left, rewards) else return
+        self.levels[d].omit_mining_rewards(from, edit.items != none, edit.xp != none)
+        if edit.items == none { _ = self.levels[d].shape_rewards(from, edit.was, edit.shapes, 0) }
+        self.emit_break_edits(d, h.pos.x, h.pos.y, h.pos.z, edit)
+    }
+
     fn make_drops_for(mut self, con: mut Connection) {
         _ = self.flush_traced_drops(mut con, none)
     }
@@ -79092,6 +79251,7 @@ impl Network {
             _ = self.dry_dropped_more()
             return receipts
         }
+        self.hold_dropped()
         for d in 0..self.levels.len() {
             if not self.levels[d].carts_unpacked.is_empty() {
                 self.give_carts_loot(d)
@@ -145759,7 +145919,8 @@ impl Network {
             if attempt.origin == 0 { self.reject_break(mut con, f, x, y, z, delayed) }
             return false
         }
-        let listens = self.plugins_listen(EVENT_BLOCK_BREAK) and not f.is_air(state)
+        // Where its plugin hears of the drops in its call, nobody else listens, or it wouldn't break in there.
+        let listens = self.holding == none and self.plugins_listen(EVENT_BLOCK_BREAK) and not f.is_air(state)
         let gate = self.plugins_listen(EVENT_PLAYER_BREAK_CHECK)
         let audit_gate = self.plugins_listen(EVENT_BLOCK_BREAK_CHECK)
         let receipts = self.plugins_listen(EVENT_BLOCK_BREAK_COMMITTED)
@@ -145814,7 +145975,7 @@ impl Network {
             if let rewards = projected {
                 if listens {
                     dispatched = true
-                    let result = self.break_event(EVENT_BLOCK_BREAK, mut con, x, y, z, state, rewards, true)
+                    let result = self.ask_break(mut con, x, y, z, state, rewards, true, [])
                     if result.cancelled {
                         cancelled = true
                         self.end_mined(d, staged, false)
@@ -145972,7 +146133,7 @@ impl Network {
         var fixed = List<String>()
         if not spawned.items.is_empty() { fixed.push(String("drops")) }
         if spawned.xp > 0 { fixed.push(String("xp")) }
-        let result = self.break_event(EVENT_BLOCK_BREAK, mut con, x, y, z, state, rewards, false, fixed)
+        let result = self.ask_break(mut con, x, y, z, state, rewards, false, fixed)
         let edit = self.break_edits(d, result, rewards) else return
         self.levels[d].omit_mining_rewards(from, edit.items != none, edit.xp != none)
         if edit.items == none { _ = self.levels[d].shape_rewards(from, edit.was, edit.shapes, 0) }

@@ -602,7 +602,8 @@ These are for players:
 | `cooldown` | Sets how long an item can't be used. | `group` and `ticks`. |
 | `mend` | Mends what they have on with experience. Answers how much is `left`. | `amount`. |
 | `active` | Counts as something they did, against `player-idle-timeout`. | |
-| `break_block` | Breaks a block with what they hold, as if they had mined it. Answers `broke`. With `told`, the plugin's own handlers of `"block_break"` aren't asked, and where other plugins listen the block breaks as the call ends, without an answer. | `pos`, `told`, 0 or 1, and `freed`, 1 to break it whatever they hold, for one that `get_break` says is `refused`. |
+| `break_block` | Breaks a block with what they hold, as if they had mined it. Answers `broke`. With `told`, the plugin's own handlers of `"block_break"` aren't asked, and where other plugins listen the block breaks as the call ends, without an answer. With `holds`, what drops is held back in the call: the answer has its number, `held`, and the items, `drops`, till `drop_held` or the end of the call. Where the block breaks after the call, the plugin's handlers are asked about the drops then, with the event's `told`. | `pos`, `told`, 0 or 1, `holds`, 0 or 1, and `freed`, 1 to break it whatever they hold, for one that `get_break` says is `refused`. |
+| `drop_held` | Lets what `break_block` held back fall. Whatever is still held as the call ends falls as it was, its experience too. | `held`, the number, and where they're to be others, `drops` and `drop_data` as `"block_break"` has them. |
 | `view_distance` | Sets how many chunks away they're sent, up to what the server sends. | `chunks`, or 0 for as many as the server has it. |
 | `simulation_distance` | Sets how many chunks away from them the world ticks, whatever the server's own distance is. | `chunks`, from 2 to 32, or 0 for as many as the server has it. |
 | `save` | Saves them now. | |

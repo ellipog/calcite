@@ -259,6 +259,7 @@ Gracz zniszczył blok. Po anulowaniu zdarzenia blok pozostaje na miejscu. Nie mo
 | `input_flags` | `i32` | nie | Ostatni stan sterowania ruchem zgłoszony przez klienta w ticku zniszczenia bloku (także przy zniszczeniach wtórnych). Ruch do przodu ma wartość 1, do tyłu 2, w lewo 4, w prawo 8, skok 16, skradanie się 32, sprint 64. Niezdefiniowane starsze bity są zerowane. Te dane wejściowe nie zawierają kodów fizycznych klawiszy ani nie potwierdzają, że gracz się poruszył. Opcjonalne. |
 | `drop_data` | `list:nbt` | tak | To, co plugin nadał wypadającym encjom przedmiotów, po jednym compoundzie na każdy element `drops`, w tej samej kolejności. Każdy jest łączony ze swoim przedmiotem, gdy ten się pojawia, tak jak `nbt` w `item_drop`, a przedmiot dostaje jego `UUID`. Brak, dopóki plugin tego nie ustawi. Lista o innej długości niż `drops` nic nie zmienia. Dodano w Calcite 1.900. Opcjonalne. |
 | `stays` | `bool` | nie | Czy blok zostaje bez względu na to, co stanie się ze zdarzeniem, jak blok poleceń u gracza bez uprawnień. Dowiadują się o tym tylko wtyczki stworzone dla Papera; w innych przypadkach pole jest pomijane. Od wersji 1.900. Opcjonalne. |
+| `told` | `bool` | nie | Czy to sama wtyczka kazała graczowi zniszczyć blok przez `break_block` i już o tym wie, więc chodzi tylko o to, co wypada. W innych przypadkach pole jest pomijane. Od wersji 1.900. Opcjonalne. |
 
 ## block_place
 
