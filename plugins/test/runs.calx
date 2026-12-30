@@ -3,10 +3,11 @@
 module runs
 
 import build.{accepts_eula, build, find_server, has_vanilla, kept, needs_wasmtime}
-import link.{FAILED, STEPS, pause}
+import link.{CONSOLE, FAILED, STEPS, pause}
 import std.cli.{cli}
 import std.env.{script}
 import std.fs.{make_dir_all, read_text, remove_dir, remove_dir_all, temp_dir}
+import std.io.{flush}
 import std.path.{join, normalize, parent_dir}
 import std.process.{Child, Command, Stdio, current_exe, exit, processors}
 import std.signal.{handle, take}
@@ -19,6 +20,8 @@ pub const ONE: str = "--one-test"
 const AT_ONCE_MAX: usize = 8
 // The most lines of the log a failure shows.
 const LOGGED_MAX: usize = 20
+// The most lines of the server's output a test shows that took too long.
+const PRINTED_MAX: usize = 10
 
 /// Runs a plugin's tests, each on a server of its own.
 @cli
@@ -34,6 +37,8 @@ struct Args {
     server: String?
     /// Accept Minecraft's EULA (https://aka.ms/MinecraftEULA), which is needed once.
     accept_eula: bool
+    /// The seconds a test may take before it's ended and fails.
+    limit: u32 = 600
 }
 
 struct Run {
@@ -128,22 +133,29 @@ fn runs(folder: String, files: String, names: List<str>, at: List<usize>, asked:
         while i < running.len() {
             let more = running[i].child.read(0)
             running[i].said.extend(more)
-            if running[i].child.try_wait() == none {
+            let took = unsafe { Instant.now() }.secs_since(running[i].began)
+            let ended = running[i].child.try_wait()
+            let late = ended == none and took > f64(asked.limit)
+            if ended == none and not late {
                 i += 1
                 continue
             }
             var over = running.remove(i)
+            // Its server ends with it.
+            if late { over.child.kill() }
             let end = over.child.wait()
             over.said.extend(end.stdout)
-            let took = unsafe { Instant.now() }.secs_since(over.began)
-            let passed = end.status.success()
+            let passed = not late and end.status.success()
             println("{if passed { "ok    " } else { "FAILED" }} {over.name} ({over.runtime}) {took:.1} s")
             if passed {
                 delete(over.folder)
             } else {
                 failed += 1
-                println(told(over, plugin.id))
+                if late { println("  It took more than {asked.limit} seconds, so it was ended") }
+                println(told(over, plugin.id, late))
             }
+            // Seen as it comes, also where it's written to a file or a CI's log.
+            flush()
             room = servers_at_once()
         }
         pause(5)
@@ -178,8 +190,8 @@ fn plain(name: str) -> String {
 fn name_of(b: u8) -> String { return String.from_utf8([b]) ?? String() }
 
 // What went wrong in a test: what it said as it ended, the step before that, what the plugin logged and
-// where its server is.
-fn told(r: Run, plugin: String) -> String {
+// where its server is. For one that took too long, what the server printed last too.
+fn told(r: Run, plugin: String, late: bool) -> String {
     var out: List<String> = []
     let said = decode_lossy(r.said, 0, r.said.len())
     let steps = lines_of(join(r.folder.copy(), STEPS))
@@ -193,7 +205,7 @@ fn told(r: Run, plugin: String) -> String {
         let line = if let i = from { all[i + 2..].copy() } else { all.copy() }
         if line.starts_with("\tat calcite_test.run_one") { inside = false }
         if line.starts_with("\tat ") and not inside { continue }
-        out.push("  {line.trim_prefix("panic at ").replace("\t", "  ")}")
+        if not line.is_empty() { out.push("  {line.trim_prefix("panic at ").replace("\t", "  ")}") }
     }
     let before = if checked { steps.len() - steps.len().min(3) } else { steps.len() - steps.len().min(1) }
     let last_step: usize = if checked { 2 } else { 1 }
@@ -207,6 +219,11 @@ fn told(r: Run, plugin: String) -> String {
     if not logged.is_empty() {
         out.push(String("  The server logged:"))
         for line in logged[logged.len() - logged.len().min(LOGGED_MAX)..] { out.push("    {line}") }
+    }
+    if late {
+        out.push(String("  The server printed last:"))
+        let printed = lines_of(join(r.folder.copy(), CONSOLE))
+        for line in printed[printed.len() - printed.len().min(PRINTED_MAX)..] { out.push("    {line}") }
     }
     out.push("  Its server: {r.folder}")
     return out.join("\n")
