@@ -288,7 +288,7 @@ pub fn show_guide(ctx: RegionCtx, player: Player) ! AbiError {
 }
 ```
 
-Both types use `.read(ctx, item)` to copy book data from an `ItemEdit`. `.write(ctx, mut item)` validates the book before changing the editor. `.build(ctx)` makes a new book stack. Page numbers for `.set_page` start at 1.
+Both types use `.read(ctx, item)` to copy book data from an `ItemEdit`. `.write(ctx, mut item)` validates the book before changing the editor. `.build(ctx)` makes a new book stack. To sign a player’s own book and quill, call `.sign(ctx, mut item)` on the `WrittenBook`. The item becomes a written book and keeps its name, lore and other data. `.write` on a book and quill returns `bad_argument`. Page numbers for `.set_page` start at 1.
 
 `BookText` holds a `raw` string and an optional `filtered` string. `BookPage` uses NBT text components for both. A writable book allows up to 100 pages, each with at most 1024 UTF-16 code units. A signed book’s title can use up to 32 units and `generation` ranges from 0 to 3. The server validates formatted pages in signed books.
 

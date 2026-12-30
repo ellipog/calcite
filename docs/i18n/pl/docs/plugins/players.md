@@ -288,7 +288,7 @@ pub fn show_guide(ctx: RegionCtx, player: Player) ! AbiError {
 }
 ```
 
-W obu typach `.read(ctx, item)` kopiuje dane książki z `ItemEdit`. Metoda `.write(ctx, mut item)` sprawdza książkę przed zmianą danych w edytorze. `.build(ctx)` tworzy nowy stos książek. Numeracja stron w `.set_page` zaczyna się od 1.
+W obu typach `.read(ctx, item)` kopiuje dane książki z `ItemEdit`. Metoda `.write(ctx, mut item)` sprawdza książkę przed zmianą danych w edytorze. `.build(ctx)` tworzy nowy stos książek. Aby podpisać książkę z piórem należącą do gracza, wywołaj `.sign(ctx, mut item)` na `WrittenBook`. Przedmiot staje się zapisaną książką i zachowuje nazwę, opis i pozostałe dane. `.write` na książce z piórem zwraca `bad_argument`. Numeracja stron w `.set_page` zaczyna się od 1.
 
 `BookText` zawiera oryginalny ciąg znaków `raw` i opcjonalny przefiltrowany ciąg `filtered`. `BookPage` używa w obu polach komponentów tekstowych NBT. Niepodpisana książka może mieć do 100 stron po maksymalnie 1024 jednostki kodowe UTF-16. Tytuł podpisanej książki może mieć do 32 jednostek, a `generation` przyjmuje wartości od 0 do 3. Serwer sprawdza sformatowane strony podpisanych książek.
 

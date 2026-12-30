@@ -288,7 +288,7 @@ pub fn show_guide(ctx: RegionCtx, player: Player) ! AbiError {
 }
 ```
 
-两种类型都用 `.read(ctx, item)` 从 `ItemEdit` 复制书本数据。`.write(ctx, mut item)` 先验证书本，再修改编辑器。`.build(ctx)` 创建新的书本物品堆。`.set_page` 的页码从 1 开始。
+两种类型都用 `.read(ctx, item)` 从 `ItemEdit` 复制书本数据。`.write(ctx, mut item)` 先验证书本，再修改编辑器。`.build(ctx)` 创建新的书本物品堆。要为玩家自己的书与笔签名，请对 `WrittenBook` 调用 `.sign(ctx, mut item)`。物品会变成成书，并保留名称、描述和其他数据。对书与笔调用 `.write` 会返回 `bad_argument`。`.set_page` 的页码从 1 开始。
 
 `BookText` 包含原始字符串 `raw` 和可选的过滤后字符串 `filtered`。`BookPage` 的这两个字段都使用 NBT 文本组件。未签名的书最多有 100 页，每页最多 1024 个 UTF-16 代码单元。成书标题最多 32 个代码单元，`generation` 的范围是 0 到 3。服务器会验证成书中带格式的书页。
 

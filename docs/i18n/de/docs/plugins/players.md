@@ -288,7 +288,7 @@ pub fn show_guide(ctx: RegionCtx, player: Player) ! AbiError {
 }
 ```
 
-Bei beiden Typen kopiert `.read(ctx, item)` die Buchdaten aus einem `ItemEdit`. `.write(ctx, mut item)` prüft das Buch, bevor es den Editor ändert. `.build(ctx)` erstellt einen neuen Bücherstapel. Die Seitenzahlen für `.set_page` beginnen bei 1.
+Bei beiden Typen kopiert `.read(ctx, item)` die Buchdaten aus einem `ItemEdit`. `.write(ctx, mut item)` prüft das Buch, bevor es den Editor ändert. `.build(ctx)` erstellt einen neuen Bücherstapel. Um das Buch mit Feder eines Spielers zu signieren, rufe `.sign(ctx, mut item)` auf dem `WrittenBook` auf. Der Gegenstand wird zu einem beschriebenen Buch und behält Namen, Beschreibung und übrige Daten. `.write` auf ein Buch mit Feder gibt `bad_argument` zurück. Die Seitenzahlen für `.set_page` beginnen bei 1.
 
 `BookText` enthält den ursprünglichen String `raw` und optional den gefilterten String `filtered`. `BookPage` verwendet für beide Felder NBT-Textkomponenten. Ein unsigniertes Buch fasst bis zu 100 Seiten mit jeweils höchstens 1024 UTF-16-Codeeinheiten. Der Titel eines signierten Buchs darf bis zu 32 Codeeinheiten lang sein. `generation` reicht von 0 bis 3. Der Server prüft die formatierten Seiten signierter Bücher.
 

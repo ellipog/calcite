@@ -288,7 +288,7 @@ pub fn show_guide(ctx: RegionCtx, player: Player) ! AbiError {
 }
 ```
 
-どちらの型も `.read(ctx, item)` で `ItemEdit` から本のデータをコピーします。`.write(ctx, mut item)` は本を検証してからエディターを更新します。`.build(ctx)` は本のアイテムスタックを新しく作ります。`.set_page` のページ番号は 1 から始まります。
+どちらの型も `.read(ctx, item)` で `ItemEdit` から本のデータをコピーします。`.write(ctx, mut item)` は本を検証してからエディターを更新します。`.build(ctx)` は本のアイテムスタックを新しく作ります。プレイヤーが持つ本と羽根ペンに署名するときは、`WrittenBook` の `.sign(ctx, mut item)` を呼びます。アイテムは記入済みの本になり、名前、説明文、その他のデータは残ります。本と羽根ペンに `.write` を使うと `bad_argument` が返ります。`.set_page` のページ番号は 1 から始まります。
 
 `BookText` は元の文字列 `raw` と省略可能なフィルター済みの文字列 `filtered` を持ちます。`BookPage` ではどちらも NBT テキストコンポーネントです。署名前の本は最大 100 ページで、各ページは UTF-16 で 1024 コード単位までです。署名済みの本のタイトルは 32 コード単位まで、`generation` は 0～3 です。書式付きのページは署名済みの本を扱う際にサーバーが検証します。
 

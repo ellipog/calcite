@@ -288,7 +288,7 @@ pub fn show_guide(ctx: RegionCtx, player: Player) ! AbiError {
 }
 ```
 
-Begge typene bruker `.read(ctx, item)` for å kopiere bokdata fra en `ItemEdit`. `.write(ctx, mut item)` sjekker boken før den endrer innholdet i redigereren. `.build(ctx)` lager en ny bokstabel. Sidetallene for `.set_page` begynner på 1.
+Begge typene bruker `.read(ctx, item)` for å kopiere bokdata fra en `ItemEdit`. `.write(ctx, mut item)` sjekker boken før den endrer innholdet i redigereren. `.build(ctx)` lager en ny bokstabel. Vil du signere spillerens egen bok og fjærpenn, kaller du `.sign(ctx, mut item)` på `WrittenBook`. Gjenstanden blir en skrevet bok og beholder navnet, beskrivelsen og andre data. `.write` på en bok og fjærpenn gir `bad_argument`. Sidetallene for `.set_page` begynner på 1.
 
 `BookText` har en opprinnelig streng `raw` og en valgfri filtrert streng `filtered`. `BookPage` bruker NBT-tekstkomponenter i begge feltene. En usignert bok kan ha opptil 100 sider med inntil 1024 UTF-16-kodeenheter per side. Tittelen på en signert bok kan ha opptil 32 kodeenheter, og `generation` går fra 0 til 3. Serveren sjekker formaterte sider i signerte bøker.
 

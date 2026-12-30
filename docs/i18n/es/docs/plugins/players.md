@@ -288,7 +288,7 @@ pub fn show_guide(ctx: RegionCtx, player: Player) ! AbiError {
 }
 ```
 
-Ambos tipos usan `.read(ctx, item)` para copiar los datos del libro desde un `ItemEdit`. `.write(ctx, mut item)` valida el libro antes de modificar el editor. `.build(ctx)` crea una pila nueva de libros. La numeración de páginas de `.set_page` empieza en 1.
+Ambos tipos usan `.read(ctx, item)` para copiar los datos del libro desde un `ItemEdit`. `.write(ctx, mut item)` valida el libro antes de modificar el editor. `.build(ctx)` crea una pila nueva de libros. Para firmar el libro y pluma de un jugador, llama a `.sign(ctx, mut item)` en el `WrittenBook`. El objeto pasa a ser un libro escrito y conserva su nombre, su descripción y los demás datos. `.write` sobre un libro y pluma devuelve `bad_argument`. La numeración de páginas de `.set_page` empieza en 1.
 
 `BookText` contiene la cadena original `raw` y la cadena filtrada opcional `filtered`. `BookPage` usa componentes de texto NBT para ambas. Un libro sin firmar admite hasta 100 páginas, con un máximo de 1024 unidades de código UTF-16 por página. El título de un libro firmado admite hasta 32 unidades y `generation` va de 0 a 3. El servidor valida las páginas con formato de los libros firmados.
 
