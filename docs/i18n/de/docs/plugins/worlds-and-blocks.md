@@ -414,8 +414,11 @@ Die folgenden Aufrufe beschreiben einen Blockzustand unabhängig davon, wo er pl
 | --- | --- | --- |
 | `block_info(state)` | Ein [`BlockInfo`](api/types.md#blockinfo) mit dem Block, seiner Härte und seinem Explosionswiderstand, dem abgegebenen und dem geschluckten Licht, seiner Flüssigkeit und Blockentität, seiner Brennbarkeit, seinen tragfähigen Seiten, der Wirkung eines Kolbens, dem Gegenstand zum Platzieren, seiner Rutschigkeit, seiner Farbe auf Karten und `BLOCK_FLAG_`-Bits, etwa für feste, ersetzbare oder fallende Blöcke und solche, die ein Werkzeug erfordern. | `bad_argument` für eine Zahl, die kein Zustand ist. `wrong_phase` während des Ladens. |
 | `block_shape(state, kind)` | Die Quader seiner Kollisionsform bei `BLOCK_SHAPE_KIND_COLLISION` oder des Umrisses, auf den ein Spieler zielt, bei `BLOCK_SHAPE_KIND_OUTLINE`. Jeder Quader belegt 48 Byte. Bei einer leeren Form gibt es keine. | Wie bei `block_info`, außerdem `bad_argument` für eine andere Art. |
+| `block_traits(state)` | Seit API 1.176: was ein Block von einem Kolben verlangt, seine Geräusche und welche Seiten eine Laterne oder eine Schiene tragen. | Wie bei `block_info`, außerdem `wrong_phase`, solange die Datenpakete nicht gelesen sind. |
 
 `calcite.blocks` wertet die Ergebnisse für dich aus. `breakable`, `burns`, `waterlogged`, `pushable`, `has(info, flags)` und `sturdy(info, face)` nehmen ein `BlockInfo` entgegen. `collision(ctx, state)` und `outline(ctx, state)` liefern eine Liste von `ShapeBox`-Werten und `top(boxes)` die Höhe, bis zu der sie reichen.
+
+Feuer und Lava sind getrennte Fragen. `catches_fire(info)` sagt, ob Feuer auf einen Block übergreifen kann, und `burns_away(info)`, ob es ihn zerstören kann. Bei einem gefluteten Block geschieht beides nicht. `lit_by_lava(info)` sagt, ob Lava in der Nähe ihn in Brand setzen kann. Lava entzündet eine Truhe, auf die Feuer nicht übergreift, aber keinen Strohballen, obwohl der brennt.
 
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx, World}
@@ -434,9 +437,29 @@ fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError 
 }
 ```
 
-Die Form ist die des Blocks selbst, ohne Rücksicht auf seine Umgebung. In der Welt stehen Blumen, Bambus, spitzer Tropfstein und einige andere Blöcke etwas außerhalb der Mitte. Bei Shulkerkisten, bewegten Kolben, Gerüsten und Pulverschnee hängt die Form davon ab, was sie enthalten oder wer sie abfragt.
+`BlockTraits.read(ctx, state)` liest `block_info` und `block_traits` zusammen. `reaction` sagt, was der Block von einem Kolben verlangt, und `info.push`, was ein Kolben mit ihm macht. Eine Truhe verlangt nichts Besonderes und bleibt wegen ihrer Blockentität trotzdem stehen. `supports(face, support)` sagt, ob eine Seite einen Hebel, eine Laterne oder eine Schiene trägt. `sounds` enthält die Geräusche des Blocks, wie die geladenen Datenpakete sie festlegen.
+
+Die Form ist die des Blocks selbst, ohne Rücksicht auf seine Umgebung. In der Welt stehen Blumen, Bambus, spitzer Tropfstein und einige andere Blöcke etwas außerhalb der Mitte. Bei Shulkerkisten, bewegten Kolben, Gerüsten und Pulverschnee hängt die Form davon ab, was sie enthalten oder wer sie abfragt. Um die Form in der Welt geht es unter [Ein Block an seinem Platz](#a-block-where-it-stands).
 
 Beim ersten dieser Aufrufe berechnet der Server einmalig alle Zustände. Diese Zeit zählt nicht zum Tick-Budget des Plugins.
+
+### Blocknamen {#block-names}
+
+`block_name(ctx, state)` aus `calcite.item_names` liefert den Namen, unter dem Spieler einen Block kennen, als Text, den jeder Client in seiner eigenen Sprache anzeigt. Dafür ist API 1.176 nötig.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_names.{block_name}
+import calcite.kit.{to_bytes}
+
+pub fn show_block(ctx: RegionCtx, player: Player, state: u32) ! AbiError {
+    try ctx.player_send(player, to_bytes(try block_name(ctx, state)), true)
+}
+```
+
+Leite den Übersetzungsschlüssel nicht aus der ID des Blocks ab. Eine Fackel, ein Schild, ein Kopf oder ein Banner an einer Wand trägt den Namen der stehenden Variante, und für ein Banner an einer Wand haben Clients gar keinen Text. [`id_translation_key`](api/id.md#id_translation_key) liefert den richtigen Schlüssel für einen Block, einen Gegenstand oder einen Entitätstyp.
+
+Der Block eines Plugins bekommt einen Schlüssel im Namensraum des Plugins, `block.smith.deco.lamp` für `smith:deco/lamp`, den dein Ressourcenpaket übersetzen kann. Ohne Übersetzung sehen Spieler den Pfad mit großen Anfangsbuchstaben, `Deco Lamp`.
 
 ### Orte von Interesse {#points-of-interest}
 
@@ -470,6 +493,43 @@ Seit API 1.119 gibt `block_fluid_current(world, pos, state)` an, in welche Richt
 Nur bereits übernommene Nachbarblöcke zählen. Im Server-Bereich zeigt `block_get` einen Block, den der Aufruf gerade gesetzt hat. Die Strömung ist aber noch die von vorher.
 
 Die Funktion gibt `bad_argument` bei ungültigem Zustand oder ungültiger Höhe zurück, `out_of_region` an einer Regionsgrenze, `not_found`, wenn ein benachbarter Chunk nicht geladen ist oder gerade entladen wird, und `wrong_phase` im Aufruf eines Providers oder bei einer Berechtigungsprüfung.
+
+### Ein Block an seinem Platz {#a-block-where-it-stands}
+
+Seit API 1.176 lesen diese Aufrufe einen Block an seiner Position, in einer Region oder im Server-Bereich. Sie laden nie einen Chunk und halten einen fehlenden nie für Luft. In einer Berechtigungsprüfung oder einem `mob_ai`-Aufruf geben sie `wrong_phase` zurück.
+
+| Aufruf | Rückgabewert | Fehler |
+| --- | --- | --- |
+| `block_shape_at(world, pos, state, kind)` | Die Quader, die `state` dort hätte, im Format von `block_shape`. Blumen stehen außerhalb der Mitte, und eine Shulkerkiste ist so weit offen wie die dort. | `bad_argument` für einen Zustand, eine Art oder eine Höhe, die es nicht gibt. `not_found`, wenn der Chunk nicht vollständig ist oder gerade entladen wird. `out_of_region` außerhalb der aufrufenden Region. |
+| `block_ray(world, pos, from, to, blocks, fluids)` | Wo und auf welcher Seite eine Linie diesen einen Block und seine Flüssigkeit trifft, der nähere Treffer zuerst. Blöcke dazwischen halten sie nicht auf. | Ebenso, außerdem `conflict` bei einem Block, den dieser Serveraufruf gerade gesetzt hat. |
+| `block_signals(world, pos)` | Die Redstone-Signale auf seinen sechs Seiten als [`BlockSignals`](api/types.md#blocksignals). | `not_found` oder `out_of_region` für jeden Chunk im Umkreis von 3 Blöcken. `conflict`, wenn `block_rules` eines Plugins die Stärke in der Nähe bestimmt. |
+| `block_check(world, pos, state)` | [`BlockCheck`](api/types.md#blockcheck)-Bits: ob `state` dort bestehen könnte und ob jemand darin ersticken würde. | `not_found` oder `out_of_region` für jeden Chunk im Umkreis von 1 Block. |
+
+```calx
+import calcite.{AbiError, BlockPos, LIVE_CLIP_OUTLINE, LiveRayHit, RegionCtx, Vec3, World}
+import calcite.placed_blocks.{Signals, fit, passable}
+import calcite.rays.{Ray}
+
+pub fn has_room(ctx: RegionCtx, world: World, pos: BlockPos, state: u32) -> bool ! AbiError {
+    return (try passable(ctx, world, pos)) and (try fit(ctx, world, pos, state)).survives
+}
+
+pub fn looked_at(ctx: RegionCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 5.0)
+    ray.blocks = LIVE_CLIP_OUTLINE
+    return try ray.first_loaded(ctx, world, |_hit| true)
+}
+
+pub fn would_light(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    return (try Signals.read(ctx, world, pos)).powered()
+}
+```
+
+`passable` richtet sich nach der Kollision, `bounding_box` nach dem Umriss. Ein offenes Zauntor hat einen Quader, hält aber niemanden auf. `collision_at` und `outline_at` liefern alle Quader in Weltkoordinaten.
+
+`Signals` enthält für jede Seite, was der Block dort diesem gibt (`received`), womit er ihn direkt versorgt (`direct`), was dieser Block dorthin gibt (`given`), und die Stärke des Staubs dort (`dust`). `power()` ist der stärkste Staub, der ihm ein Signal gibt, oder 15, wenn das nur etwas anderes tut. Blöcke, die derselbe Aufruf vorher gesetzt hat, zählen noch nicht, auch nicht für `block_check`.
+
+`Ray.on_block` prüft einen Block. `Ray.first_loaded` geht höchstens `limit` Blöcke durch, standardmäßig 256, und schlägt beim ersten fehl, den es nicht lesen kann. Ein Treffer liegt also nie hinter einer Lücke. Eine Linie durch mehr als `limit` Blöcke schlägt mit `bad_argument` fehl, bevor sie einen liest. Live-Instanzen nutzen stattdessen `Ray.first_block` und `Signals.live`. Im Serverkontext geht der Strahl durch Blöcke, die dieser Aufruf entfernt hat. An einem Block, den der Aufruf auf einen anderen Zustand als Luft gesetzt hat, endet die Suche mit `conflict`, bis die Änderung wirksam wird.
 
 ## Schilder lesen {#reading-signs}
 

@@ -515,6 +515,25 @@ int32_t calcite_v1_player_drop_stack(uint64_t ctx, uint64_t player, int64_t requ
 
 Retorna 0 se a operação for bem-sucedida.
 
+## item_compost_chance
+
+A chance, de 0 a 1, de um item de uma pilha acrescentar uma camada a uma composteira. Segue o componente `compostable` da pilha e os pacotes de dados carregados. Uma composteira com 7 camadas ou mais não aceita nada, então a chance é 0. Retorna `not_found` para uma pilha vazia ou um item que as composteiras não aceitam, `unsupported` se um pacote de dados fizer a chance depender de mais do que o estado de bloco da composteira, `bad_argument` para uma pilha ou um estado inválido e `wrong_phase` durante o carregamento. NBT malformado ou bytes extras depois dele retornam `bad_layout`. Só são válidos os estados da composteira. Operações aritméticas e regras com mais de 256 etapas de provedores também retornam `unsupported`, assim como um predicado nomeado, um `uniform` ou `binomial` cujos limites ou tentativas também são sorteados e um `binomial` cujo `p` não é um número simples.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 609 | 1.176 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_item_compost_chance(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t state, double* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `stack` | `bytes` | A pilha de itens em NBT. |
+| `state` | `u32` | O estado de bloco da composteira. No vanilla, uma vazia sempre ganha a primeira camada. |
+
+Resultado: `f64`. A chance. 0 também indica um item que as composteiras aceitam sem nunca ganhar uma camada.
+
 ## item_parse
 
 Lê um item escrito como em um comando, por exemplo `minecraft:stick[max_stack_size=5]`. O que vem depois não é lido.

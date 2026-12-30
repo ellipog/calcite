@@ -180,6 +180,29 @@ Cada cliente muestra los nombres traducidos en su idioma. `translation_key()` da
 
 Los nombres personalizados y las descripciones van en cursiva salvo que su texto indique otra cosa. `upright(ctx, text)` convierte un `Text` en una etiqueta sin cursiva, para `item.set("custom_name", tag)` o `item.lore_line`. `shown_lore(ctx, item)` da la descripción con el color y la cursiva de la información emergente.
 
+### Compostaje, huevos generadores y cuero {#composting-spawn-eggs-and-leather}
+
+`calcite.item_info` responde lo que el juego sabe de un objeto. Este ejemplo dice lo bien que se composta una pila.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_info.{compost_chance}
+import calcite.items.{edit_item}
+
+pub fn compost_note(ctx: RegionCtx, stack: List<u8>) -> String ! AbiError {
+    let chance = try compost_chance(ctx, try edit_item(ctx, stack)) else return String("Doesn't compost")
+    return "Adds a layer {i32.saturate(chance * 100.0 + 0.5)}% of the time"
+}
+```
+
+`compost_chance(ctx, item, level)` es la probabilidad, de 0 a 1, de que un objeto añada una capa a un compostador con `level` capas. `none` significa que los compostadores no aceptan el objeto, y 0, que lo aceptan sin ganar nunca una capa. Omite `level` para preguntar por un compostador con una capa: en vanilla, uno vacío siempre gana la primera. A partir de 7 capas, la probabilidad es 0.
+
+La probabilidad depende del componente `compostable` de la pila y de los paquetes de datos cargados, también después de `/reload`. La llamada falla con `unsupported` si un paquete de datos la hace depender de algo más que el compostador, como una puntuación. Necesita la API 1.176. Para pasar un estado de bloque propio, llama a [`item_compost_chance`](api/inventory.md#item_compost_chance).
+
+`spawn_egg(ctx, "minecraft:pig")` da el ID del huevo generador de una criatura, o `none` si no tiene. El huevo de un plugin se encuentra por su ID, `brutes:brute_spawn_egg` para `brutes:brute`, y debe generar esa criatura de forma predeterminada. `spawned_type(ctx, item)` lee qué genera una pila.
+
+`shown_color(ctx, item)` da el color de un objeto teñido en RGB. La armadura de cuero de vanilla sin tinte da `LEATHER_COLOR`, y cualquier otro objeto sin tinte da `none`.
+
 ### Descripción por jugador {#lore-per-viewer}
 
 `player_item_lore(player, rows)` muestra a un jugador una descripción distinta en los objetos, sin cambiar los objetos. En el SDK, llena un `ViewerLore` con `put(ctx, key, lines)` y envíalo con `send` desde la región del jugador. Cada envío reemplaza todo lo que el plugin le mostraba antes a ese jugador, y uno vacío lo quita todo. Dura hasta que el jugador se desconecta o el plugin se recarga.

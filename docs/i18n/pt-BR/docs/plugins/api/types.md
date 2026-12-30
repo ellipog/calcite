@@ -1279,6 +1279,15 @@ O que `live_raid_set` muda em uma invasão.
 | `omen` | 0 | O nível de presságio, de 0 a 5. Acima de 1, ela tem uma onda bônus e, depois que essa onda vem, o nível continua acima de 1. |
 | `waves` | 1 | Quantas ondas ela tem antes da bônus, de 1 a 32767 e não menos do que as que já vieram. Uma onda depois da sétima tem poucos invasores ou nenhum, assim como a onda bônus depois dela. |
 
+### BlockCheck
+
+Como um estado de bloco ficaria em uma posição, nos bits de `block_check`. Teste só os bits de que precisa, pois versões futuras podem definir outros. Um conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `survives` | 1 | Ele pode ficar ali, como uma tocha em cima de pedra. Haver outra coisa no lugar não conta. |
+| `suffocates` | 2 | Quem estiver com a cabeça dentro sufoca. Uma caixa de shulker precisa estar fechada. |
+
 ### NetPayloadKind
 
 Origem da chamada de rede. Versões futuras podem incluir mais casos, mas uma entrada que já tem um deles o mantém.
@@ -2244,6 +2253,17 @@ Uma invasão de um mundo. 64 bytes, com alinhamento de 8.
 | `started` | `u32` | 52 | 1 depois que ela começou a gerar ondas. |
 | `active` | `u32` | 56 | 1 enquanto o centro está carregado. |
 | `bonus` | `u32` | 60 | 1 se ela tem uma onda bônus. |
+
+### BlockSignals
+
+Os sinais de redstone em um bloco. Cada campo tem 4 bits por lado, de 0 a 15: baixo nos 4 menores, depois cima, norte, sul, oeste e leste. 16 bytes, com alinhamento de 4.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `received` | `u32` | 0 | O que o bloco de cada lado dá a este. |
+| `direct` | `u32` | 4 | A energia direta que este recebe do bloco de cada lado, como a que um repetidor dá ao bloco à frente dele. |
+| `given` | `u32` | 8 | O que este bloco dá ao bloco de cada lado. |
+| `dust` | `u32` | 12 | A força do pó de redstone de cada lado, 0 para qualquer outro bloco. |
 
 ### BlockConditions
 

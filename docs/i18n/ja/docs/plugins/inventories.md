@@ -180,6 +180,29 @@ pub fn show_name(ctx: RegionCtx, player: Player, stack: List<u8>) ! AbiError {
 
 カスタム名と説明文は、テキスト側で指定しないかぎり斜体になります。`upright(ctx, text)` は `Text` を斜体にならないタグに変換します。`item.set("custom_name", tag)` や `item.lore_line` に使えます。`shown_lore(ctx, item)` は、ツールチップと同じ色と斜体の付いた説明文を返します。
 
+### コンポスト、スポーンエッグ、革 {#composting-spawn-eggs-and-leather}
+
+`calcite.item_info` は、ゲームがアイテムについて持っている情報を返します。次の例は、スタックがどのくらい堆肥になりやすいかを示します。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_info.{compost_chance}
+import calcite.items.{edit_item}
+
+pub fn compost_note(ctx: RegionCtx, stack: List<u8>) -> String ! AbiError {
+    let chance = try compost_chance(ctx, try edit_item(ctx, stack)) else return String("Doesn't compost")
+    return "Adds a layer {i32.saturate(chance * 100.0 + 0.5)}% of the time"
+}
+```
+
+`compost_chance(ctx, item, level)` は、アイテムひとつが `level` 層のコンポスターに層を加える確率を 0 から 1 で返します。`none` はコンポスターがそのアイテムを受け取らないこと、0 は受け取っても層が増えないことを表します。`level` を省略すると、層がひとつあるコンポスターについて調べます。バニラでは、空のコンポスターには必ず最初の層ができるためです。7 層以上では確率は 0 です。
+
+確率は、スタックの `compostable` コンポーネントと、読み込まれているデータパックに従います。`/reload` の後も同じです。データパックがスコアなど、コンポスター以外のものにも確率を依存させている場合、呼び出しは `unsupported` で失敗します。API 1.176 が必要です。任意のブロック状態を渡すには [`item_compost_chance`](api/inventory.md#item_compost_chance) を呼びます。
+
+`spawn_egg(ctx, "minecraft:pig")` はモブのスポーンエッグの ID を返し、なければ `none` を返します。プラグインのエッグは、`brutes:brute` なら `brutes:brute_spawn_egg` のように ID で探します。既定でそのモブを出すエッグでなければなりません。`spawned_type(ctx, item)` は、スタックが何を出すかを読み取ります。
+
+`shown_color(ctx, item)` は、染色されたアイテムの色を RGB で返します。染色していないバニラの革の防具では `LEATHER_COLOR`、それ以外の染色していないアイテムでは `none` です。
+
 ### プレイヤーごとの説明文 {#lore-per-viewer}
 
 `player_item_lore(player, rows)` は、アイテムを変更せずに、1 人のプレイヤーにだけ別の説明文を表示します。SDK では、`put(ctx, key, lines)` で `ViewerLore` に内容を入れ、プレイヤーのリージョンから `send` で送ります。送るたびに、そのプラグインがそのプレイヤーに表示していたものがすべて置き換わり、空のものを送るとすべて消えます。プレイヤーが切断するか、プラグインがリロードされるまで有効です。

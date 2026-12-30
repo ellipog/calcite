@@ -515,6 +515,25 @@ int32_t calcite_v1_player_drop_stack(uint64_t ctx, uint64_t player, int64_t requ
 
 成功時は 0 を返します。
 
+## item_compost_chance
+
+スタック内のアイテムひとつがコンポスターに層を加える確率。範囲は 0 から 1 です。スタックの `compostable` コンポーネントと、読み込まれているデータパックに従います。7 層以上のコンポスターは何も受け取らないため、確率は 0 です。空のスタックやコンポスターが受け取らないアイテムでは `not_found`、データパックが確率をコンポスターのブロック状態以外にも依存させている場合は `unsupported`、スタックや状態が無効な場合は `bad_argument`、ロード中は `wrong_phase` を返します。NBT の形式が不正な場合や末尾に余分なバイトがある場合は `bad_layout` を返します。コンポスターの状態だけが有効です。算術演算やプロバイダーの処理が 256 ステップを超えるルールでも `unsupported` を返します。名前付きの述語、範囲や試行回数がそれ自体抽選で決まる `uniform` や `binomial`、`p` が単純な数値でない `binomial` も同じです。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 609 | 1.176 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_item_compost_chance(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t state, double* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `stack` | `bytes` | NBT 形式のアイテムスタック。 |
+| `state` | `u32` | コンポスターのブロック状態。バニラでは、空のコンポスターには必ず最初の層ができます。 |
+
+結果: `f64`. 確率。コンポスターが受け取っても層が増えないアイテムも 0 です。
+
 ## item_parse
 
 コマンドと同じ書き方のアイテムを読み取ります。例: `minecraft:stick[max_stack_size=5]`。その後ろは読みません。

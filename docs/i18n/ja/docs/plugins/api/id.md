@@ -176,6 +176,24 @@ int32_t calcite_v1_potion_effects(uint64_t ctx, uint64_t potion, float scale, ui
 
 結果: `bytes`. リスト `effects` を含む NBT コンパウンドです。水の場合、リストは空です。各効果には `id` があります。`duration`（ティック単位、-1 は無期限）と `amplifier` がなければ 0、`ambient` がなければ false、`show_particles` がなければ true、`show_icon` がなければ `show_particles` と同じです。`amplifier` は符号なしとして読む 1 バイトで、0 から 255 です。今後のバージョンでキーが追加されることがあります。
 
+## id_translation_key
+
+ブロック、アイテム、エンティティタイプの名前の翻訳キー。`block.minecraft.stone` など。壁に付いた松明、看板、頭、旗のキーは、床に置いたものと同じです。アイテムのキーは `item_name` の既定値から取ります。プラグインのエントリのキーはプラグインの名前空間に入り、リソースパックで翻訳できます。名前が直接書かれているアイテムでは `not_found`、ほかのレジストリでは `unsupported`、何も指さないハンドルでは `bad_handle`、ロード中は `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 610 | 1.176 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_id_translation_key(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entry` | [`handle:registry_entry`](README.md#handles) | ブロック、アイテム、またはエンティティタイプ。 |
+
+結果: `str`. 翻訳キー。
+
 ## registry_names
 
 レジストリにあるID。データパックやプラグインのものも含みます。または、データパックが今定義しているタグのID。サーバーにそのレジストリがなければ`not_found`。レシピには`recipe_names`があります。

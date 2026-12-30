@@ -414,8 +414,11 @@ Estas dicen cómo es un estado de bloque dondequiera que se coloque, tanto para 
 | --- | --- | --- |
 | `block_info(state)` | Un [`BlockInfo`](api/types.md#blockinfo): el bloque, su dureza y su resistencia a explosiones, la luz que emite y la que quita, su fluido y su entidad de bloque, cómo arde, sus caras firmes, qué le hace un pistón, el objeto que lo coloca, cuánto resbala, su color en un mapa y bits `BLOCK_FLAG_` como sólido, reemplazable, que cae o que necesita herramienta. | `bad_argument` para un número que no es un estado. `wrong_phase` durante la carga. |
 | `block_shape(state, kind)` | Las cajas de su colisión, con `BLOCK_SHAPE_KIND_COLLISION`, o del contorno al que apunta un jugador, con `BLOCK_SHAPE_KIND_OUTLINE`. 48 bytes cada una, y ninguna para una forma vacía. | Lo mismo, y `bad_argument` para otro tipo de forma. |
+| `block_traits(state)` | Desde la API 1.176, lo que un bloque le pide a un pistón, sus sonidos y qué caras sostienen un farol o un raíl. | Lo mismo que `block_info`, y `wrong_phase` hasta que se leen los paquetes de datos. |
 
 `calcite.blocks` lee las respuestas por ti. `breakable`, `burns`, `waterlogged`, `pushable`, `has(info, flags)` y `sturdy(info, face)` reciben un `BlockInfo`. `collision(ctx, state)` y `outline(ctx, state)` dan una lista de `ShapeBox`, y `top(boxes)`, hasta qué altura llegan.
+
+El fuego y la lava son preguntas distintas. `catches_fire(info)` dice si el fuego puede propagarse a un bloque, y `burns_away(info)`, si puede destruirlo. A un bloque anegado no le ocurre ninguna de las dos cosas. `lit_by_lava(info)` dice si la lava cercana puede prenderle fuego. La lava prende un cofre, al que el fuego no se propaga, pero no una bala de heno, que sí arde.
 
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx, World}
@@ -434,9 +437,29 @@ fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError 
 }
 ```
 
-La forma es la del propio bloque, sin contar nada de lo que lo rodea. En el mundo, las flores, el bambú, la espeleotema puntiaguda y algunos más quedan algo descentrados, y las cajas de shulker, los pistones en movimiento, los andamios y la nieve polvo cambian de forma según lo que contienen o quién pregunta.
+`BlockTraits.read(ctx, state)` lee `block_info` y `block_traits` a la vez. `reaction` es lo que el bloque le pide a un pistón e `info.push` lo que un pistón hace con él. Un cofre no pide nada especial y aun así no se mueve, por su entidad de bloque. `supports(face, support)` dice si una cara sostiene una palanca, un farol o un raíl. `sounds` tiene los sonidos del bloque según los paquetes de datos cargados.
+
+La forma es la del propio bloque, sin contar nada de lo que lo rodea. En el mundo, las flores, el bambú, la espeleotema puntiaguda y algunos más quedan algo descentrados, y las cajas de shulker, los pistones en movimiento, los andamios y la nieve polvo cambian de forma según lo que contienen o quién pregunta. Para la forma que tiene en su lugar, consulta [Un bloque en su sitio](#a-block-where-it-stands).
 
 La primera de estas llamadas hace que el servidor calcule todos los estados, una sola vez. Ese tiempo no cuenta para el presupuesto de tick de ningún plugin.
+
+### Nombres de bloques {#block-names}
+
+`block_name(ctx, state)`, de `calcite.item_names`, da el nombre con el que los jugadores conocen un bloque, como un texto que cada cliente muestra en su idioma. Necesita la API 1.176.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_names.{block_name}
+import calcite.kit.{to_bytes}
+
+pub fn show_block(ctx: RegionCtx, player: Player, state: u32) ! AbiError {
+    try ctx.player_send(player, to_bytes(try block_name(ctx, state)), true)
+}
+```
+
+No construyas la clave de traducción a partir del ID del bloque. Una antorcha, un cartel, una cabeza o un estandarte en una pared lleva el nombre del que está de pie, y los clientes no tienen ningún texto para un estandarte de pared. [`id_translation_key`](api/id.md#id_translation_key) da la clave correcta de un bloque, un objeto o un tipo de entidad.
+
+El bloque de un plugin recibe una clave en el espacio de nombres del plugin, `block.smith.deco.lamp` para `smith:deco/lamp`, que tu paquete de recursos puede traducir. Sin traducción, los jugadores ven la ruta con mayúsculas iniciales, `Deco Lamp`.
 
 ### Puntos de interés {#points-of-interest}
 
@@ -470,6 +493,43 @@ Desde la API 1.119, `block_fluid_current(world, pos, state)` da la dirección en
 Solo cuentan los vecinos cuyos cambios ya se aplicaron. En el ámbito del servidor, `block_get` muestra un bloque que la llamada acaba de poner, pero la corriente sigue siendo la de antes.
 
 Devuelve `bad_argument` para un estado o una altura no válidos, `out_of_region` si se cruza el límite de una región, `not_found` si un chunk vecino no está cargado o se está descargando, y `wrong_phase` en la llamada de un proveedor o en una comprobación de permisos.
+
+### Un bloque en su sitio {#a-block-where-it-stands}
+
+Desde la API 1.176, estas llamadas leen un bloque en su posición, en una región o en el ámbito del servidor. Nunca cargan un chunk ni toman por aire uno que falta. En una comprobación de permisos o una llamada de `mob_ai` devuelven `wrong_phase`.
+
+| Llamada | Devuelve | Falla con |
+| --- | --- | --- |
+| `block_shape_at(world, pos, state, kind)` | Las cajas que tendría `state` ahí, en el formato de `block_shape`. Las flores quedan descentradas y una caja de shulker está tan abierta como la de ahí. | `bad_argument` para un estado, un tipo o una altura que no existe. `not_found` si el chunk no está completo o se está descargando. `out_of_region` fuera de la región que llama. |
+| `block_ray(world, pos, from, to, blocks, fluids)` | Dónde toca una línea este único bloque y su fluido, primero lo más cercano, y por qué lado. Los bloques que haya en medio no la detienen. | Lo mismo, y `conflict` para un bloque que esta llamada del servidor acaba de poner. |
+| `block_signals(world, pos)` | Las señales de redstone en sus seis lados, como [`BlockSignals`](api/types.md#blocksignals). | `not_found` u `out_of_region` para cualquier chunk a 3 bloques o menos. `conflict` donde las `block_rules` de un plugin deciden la energía cercana. |
+| `block_check(world, pos, state)` | Bits de [`BlockCheck`](api/types.md#blockcheck): si `state` podría mantenerse ahí y si asfixiaría a alguien. | `not_found` u `out_of_region` para cualquier chunk a 1 bloque o menos. |
+
+```calx
+import calcite.{AbiError, BlockPos, LIVE_CLIP_OUTLINE, LiveRayHit, RegionCtx, Vec3, World}
+import calcite.placed_blocks.{Signals, fit, passable}
+import calcite.rays.{Ray}
+
+pub fn has_room(ctx: RegionCtx, world: World, pos: BlockPos, state: u32) -> bool ! AbiError {
+    return (try passable(ctx, world, pos)) and (try fit(ctx, world, pos, state)).survives
+}
+
+pub fn looked_at(ctx: RegionCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 5.0)
+    ray.blocks = LIVE_CLIP_OUTLINE
+    return try ray.first_loaded(ctx, world, |_hit| true)
+}
+
+pub fn would_light(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    return (try Signals.read(ctx, world, pos)).powered()
+}
+```
+
+`passable` se guía por la colisión y `bounding_box` por el contorno. Una puerta de valla abierta tiene caja, pero no detiene a nadie. `collision_at` y `outline_at` dan todas las cajas en coordenadas del mundo.
+
+Para cada lado, `Signals` tiene lo que el bloque de ahí le da a este (`received`), la energía que le da directamente (`direct`), lo que este da hacia ese lado (`given`) y la energía del polvo de ahí (`dust`). `power()` es el polvo más fuerte que le da una señal, o 15 si solo se la da otra cosa. Los bloques puestos antes en la misma llamada aún no cuentan, tampoco para `block_check`.
+
+`Ray.on_block` comprueba un bloque. `Ray.first_loaded` recorre como máximo `limit` bloques, 256 por defecto, y falla en el primero que no puede leer, así que un impacto nunca queda detrás de un hueco. Una línea que cruza más de `limit` bloques falla con `bad_argument` antes de leer ninguno. Las instancias live usan `Ray.first_block` y `Signals.live` en su lugar. En el ámbito del servidor, el rayo atraviesa los bloques que se han quitado en esta llamada. Si la llamada ha puesto un bloque distinto de aire, la búsqueda se detiene en él con `conflict` hasta que se aplique el cambio.
 
 ## Leer carteles {#reading-signs}
 

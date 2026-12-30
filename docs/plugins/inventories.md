@@ -180,6 +180,29 @@ Each client shows translated names in its own language. `translation_key()` give
 
 Custom names and lore are in italics unless their text says otherwise. `upright(ctx, text)` turns a `Text` into a tag without italics, for `item.set("custom_name", tag)` or `item.lore_line`. `shown_lore(ctx, item)` gives the lore in the color and italics of the tooltip.
 
+### Composting, spawn eggs and leather
+
+`calcite.item_info` answers what the game knows about an item. This example says how well a stack composts.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_info.{compost_chance}
+import calcite.items.{edit_item}
+
+pub fn compost_note(ctx: RegionCtx, stack: List<u8>) -> String ! AbiError {
+    let chance = try compost_chance(ctx, try edit_item(ctx, stack)) else return String("Doesn't compost")
+    return "Adds a layer {i32.saturate(chance * 100.0 + 0.5)}% of the time"
+}
+```
+
+`compost_chance(ctx, item, level)` is the chance, from 0 to 1, that one item adds a layer to a composter with `level` layers. `none` means that composters don't take the item, and 0 that they take it without ever gaining a layer. Leave out `level` to ask about a composter with one layer: in vanilla, an empty one always gains the first. From 7 layers on, the chance is 0.
+
+The chance follows the stack's `compostable` component and the loaded data packs, also after `/reload`. The call fails with `unsupported` if a data pack makes it depend on more than the composter, such as a score. It needs API 1.176. To pass a block state of your own, call [`item_compost_chance`](api/inventory.md#item_compost_chance).
+
+`spawn_egg(ctx, "minecraft:pig")` gives the ID of a mob's spawn egg, or `none` if it has none. A plugin's egg is found by its ID, `brutes:brute_spawn_egg` for `brutes:brute`, and has to spawn that mob by default. `spawned_type(ctx, item)` reads what a stack spawns.
+
+`shown_color(ctx, item)` gives the color of a dyed item as RGB. Vanilla's leather armor without a dye gives `LEATHER_COLOR`, and any other item without one gives `none`.
+
 ### Lore per viewer
 
 `player_item_lore(player, rows)` shows one player different lore on items, without changing the items. In the SDK, fill a `ViewerLore` with `put(ctx, key, lines)` and `send` it from the player's region. Each send replaces everything the plugin showed that player before, and an empty one takes it all away. It lasts until the player disconnects or the plugin reloads.

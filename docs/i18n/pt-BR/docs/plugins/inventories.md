@@ -180,6 +180,29 @@ Cada cliente mostra os nomes traduzidos no próprio idioma. `translation_key()` 
 
 Nomes personalizados e lore ficam em itálico, a menos que o texto diga o contrário. `upright(ctx, text)` transforma um `Text` em uma tag sem itálico, para `item.set("custom_name", tag)` ou `item.lore_line`. `shown_lore(ctx, item)` fornece a lore com a cor e o itálico da dica de ferramenta.
 
+### Compostagem, ovos geradores e couro {#composting-spawn-eggs-and-leather}
+
+`calcite.item_info` responde o que o jogo sabe sobre um item. Este exemplo diz como uma pilha se sai na compostagem.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_info.{compost_chance}
+import calcite.items.{edit_item}
+
+pub fn compost_note(ctx: RegionCtx, stack: List<u8>) -> String ! AbiError {
+    let chance = try compost_chance(ctx, try edit_item(ctx, stack)) else return String("Doesn't compost")
+    return "Adds a layer {i32.saturate(chance * 100.0 + 0.5)}% of the time"
+}
+```
+
+`compost_chance(ctx, item, level)` é a chance, de 0 a 1, de um item acrescentar uma camada a uma composteira com `level` camadas. `none` significa que as composteiras não aceitam o item, e 0, que aceitam sem nunca ganhar uma camada. Omita `level` para perguntar sobre uma composteira com uma camada: no vanilla, uma vazia sempre ganha a primeira. A partir de 7 camadas, a chance é 0.
+
+A chance segue o componente `compostable` da pilha e os pacotes de dados carregados, inclusive depois de `/reload`. A chamada falha com `unsupported` se um pacote de dados fizer a chance depender de mais do que a composteira, como uma pontuação. Precisa da API 1.176. Para passar um estado de bloco seu, chame [`item_compost_chance`](api/inventory.md#item_compost_chance).
+
+`spawn_egg(ctx, "minecraft:pig")` dá o ID do ovo gerador de uma criatura, ou `none` se ela não tiver um. O ovo de um plugin é encontrado pelo ID, `brutes:brute_spawn_egg` para `brutes:brute`, e precisa gerar essa criatura por padrão. `spawned_type(ctx, item)` lê o que uma pilha gera.
+
+`shown_color(ctx, item)` dá a cor de um item tingido em RGB. A armadura de couro do vanilla sem tintura dá `LEATHER_COLOR`, e qualquer outro item sem tintura dá `none`.
+
 ### Lore por jogador {#lore-per-viewer}
 
 `player_item_lore(player, rows)` mostra a um jogador uma lore diferente nos itens, sem alterar os itens. No SDK, preencha um `ViewerLore` com `put(ctx, key, lines)` e use `send` na região do jogador. Cada envio substitui tudo o que o plugin mostrava antes a esse jogador, e um envio vazio remove tudo. A lore vale até o jogador desconectar ou o plugin recarregar.

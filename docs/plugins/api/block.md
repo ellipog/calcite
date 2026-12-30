@@ -466,6 +466,107 @@ int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t*
 
 Result: [`layout:BlockConditions`](types.md#blockconditions). The conditions at this block.
 
+## block_traits
+
+What `block_info` leaves out about a block state: its sounds, what else its faces hold up, and what the block tells a piston. Reads no world. The sounds come from the packs loaded at server startup. Returns `bad_argument` for a number that isn't a state and `wrong_phase` where `block_info` does or before the data packs are read. Face support describes the shape alone. Placement rules such as `unstable_bottom_center` still apply.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 604 | 1.176 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_traits(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `state` | `u32` | The runtime block-state ID. |
+
+Result: `bytes`. An unnamed NBT compound. `push` is what the block asks of a piston: `push_pull`, `push`, `popped`, `immoveable` or `ignore_entity`. `BlockInfo.push` is what a piston then does. `occludes` (Byte) is 1 if it can hide the faces of blocks beside it. `center` and `rigid` (Int) have a bit for each face that holds up a lantern or a rail, numbered as in `BlockInfo.sturdy`. `sounds` is its sound set, written as in a data pack. `sound_set` is that set's key, left out for the game's silent one. Later versions can add keys, and reactions you don't know.
+
+## block_shape_at
+
+The boxes of a state's shape as they are at a position, with no entity in mind. Flowers and bamboo are off center, a shulker box is as open as the one there, and a moving piston is where its block entity has it. Any state can be tried, whatever stands there. Never loads a chunk. Returns `bad_argument` for a state, a kind or a height there isn't, `not_found` where the chunk isn't full or is being unloaded, `out_of_region` beyond the calling region and `wrong_phase` in a permission vote or a `mob_ai` call.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 605 | 1.176 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_shape_at(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The position in that world. |
+| `state` | `u32` | The runtime block-state ID, such as the one from `block_get`. |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Which shape. |
+
+Result: `bytes`. Boxes as `block_shape` gives them, in blocks from the block's least corner. Nothing for an empty shape.
+
+## block_ray
+
+What a line meets of the block at one position, wherever else it goes. Blocks in between don't stop it. If it hits both the block and its fluid, gives both, nearer first, and the block first on a tie. Never loads a chunk. Returns `bad_argument` for a point or a height outside the world, `conflict` for a block write of this server call still waiting there, and otherwise what `block_shape_at` does.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 606 | 1.176 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_ray(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The one block to test. |
+| `from` | [`layout:Vec3`](types.md#vec3) | Where the line starts. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Where it ends. |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | Which shape of the block counts. |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Which fluids count. |
+
+Result: [`layouts:LiveRayHit`](types.md#liverayhit). One `LiveRayHit` per contact. A miss or a zero-length line gives an empty list.
+
+## block_signals
+
+The redstone signals at a position. Dust points where the blocks around it let it, so every chunk within 3 blocks has to be full, not on its way out and, in a region call, in the region: `not_found` or `out_of_region` otherwise, never a guess. Writes waiting from the same call don't count yet. Returns `conflict` if a plugin's `block_rules` decides the power of this block or one up to 2 blocks away, `unsupported` for a block whose signal the server doesn't know, `bad_argument` for a height outside the world and `wrong_phase` in a permission vote or a `mob_ai` call.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 607 | 1.176 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_signals(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The position in that world. |
+
+Result: [`layout:BlockSignals`](types.md#blocksignals). The signals on its six sides.
+
+## block_check
+
+Whether a block state could stay at a position, and whether it would suffocate someone there. Places nothing. Every chunk within 1 block has to be full and, in a region call, in the region. Writes waiting from the same call don't count yet. Returns `unsupported` for a block whose rule the server doesn't know, and otherwise what `block_shape_at` does.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 608 | 1.176 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_check(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The position in that world. |
+| `state` | `u32` | The runtime block-state ID to try. |
+
+Result: `u32`. `BlockCheck` bits.
+
 ## block_look
 
 The biome, the light, the redstone signals and the climate of a block, and whether a state could stay there. It's as the world is while the call runs, so what the call did to blocks isn't in it. Returns what `block_get` does where it can't read the block, and above and below the world too.

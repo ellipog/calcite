@@ -180,6 +180,29 @@ Hver klient viser oversatte navn på sitt eget språk. `translation_key()` gir n
 
 Egendefinerte navn og lore står i kursiv med mindre teksten sier noe annet. `upright(ctx, text)` gjør en `Text` om til en tagg uten kursiv, til `item.set("custom_name", tag)` eller `item.lore_line`. `shown_lore(ctx, item)` gir loren med fargen og kursiven fra verktøytipset.
 
+### Kompostering, spawnegg og lær {#composting-spawn-eggs-and-leather}
+
+`calcite.item_info` svarer på hva spillet vet om en gjenstand. Dette eksemplet sier hvor godt en stabel egner seg til kompost.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_info.{compost_chance}
+import calcite.items.{edit_item}
+
+pub fn compost_note(ctx: RegionCtx, stack: List<u8>) -> String ! AbiError {
+    let chance = try compost_chance(ctx, try edit_item(ctx, stack)) else return String("Doesn't compost")
+    return "Adds a layer {i32.saturate(chance * 100.0 + 0.5)}% of the time"
+}
+```
+
+`compost_chance(ctx, item, level)` er sjansen, fra 0 til 1, for at én gjenstand legger et lag til en kompostbinge med `level` lag. `none` betyr at kompostbinger ikke tar gjenstanden, og 0 at de tar den uten noen gang å få et lag til. Utelat `level` for å spørre om en kompostbinge med ett lag: I vanilla får en tom alltid det første. Fra 7 lag er sjansen 0.
+
+Sjansen følger komponenten `compostable` på stabelen og de innlastede datapakkene, også etter `/reload`. Kallet feiler med `unsupported` hvis en datapakke lar den avhenge av mer enn kompostbingen, for eksempel en poengsum. Det krever API 1.176. Kall [`item_compost_chance`](api/inventory.md#item_compost_chance) for å sende inn en egen blokktilstand.
+
+`spawn_egg(ctx, "minecraft:pig")` gir ID-en til spawnegget for en mob, eller `none` hvis den ikke har noe. Egget til en plugin finnes via ID-en, `brutes:brute_spawn_egg` for `brutes:brute`, og må spawne den moben som standard. `spawned_type(ctx, item)` leser hva en stabel spawner.
+
+`shown_color(ctx, item)` gir fargen på en farget gjenstand som RGB. Lærrustning fra vanilla uten farge gir `LEATHER_COLOR`, og alle andre gjenstander uten farge gir `none`.
+
 ### Lore per spiller {#lore-per-viewer}
 
 `player_item_lore(player, rows)` viser én spiller en annen lore på items uten å endre selve itemene. I SDK-et fyller du en `ViewerLore` med `put(ctx, key, lines)` og sender den med `send` fra spillerens region. Hver sending erstatter alt pluginen har vist spilleren fra før, og en tom sending fjerner alt. Loren vises til spilleren kobler fra eller pluginen lastes inn på nytt.

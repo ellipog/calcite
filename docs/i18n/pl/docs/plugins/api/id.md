@@ -176,6 +176,24 @@ int32_t calcite_v1_potion_effects(uint64_t ctx, uint64_t potion, float scale, ui
 
 Wynik: `bytes`. Złożony znacznik NBT z listą `effects`, która dla wody jest pusta. Każdy efekt ma `id`. Brak `duration`, podanego w tickach, gdzie -1 oznacza brak końca, lub `amplifier` oznacza 0. Brak `ambient` oznacza false, brak `show_particles` true, a brak `show_icon` tę samą wartość co `show_particles`. `amplifier` to bajt odczytywany bez znaku, od 0 do 255. W późniejszych wersjach mogą pojawić się nowe klucze.
 
+## id_translation_key
+
+Klucz tłumaczenia nazwy bloku, przedmiotu lub typu bytu, na przykład `block.minecraft.stone`. Pochodnia, tabliczka, głowa lub sztandar na ścianie ma klucz stojącego odpowiednika. Klucz przedmiotu pochodzi z domyślnej wartości `item_name`. Wpis wtyczki ma klucz w przestrzeni nazw wtyczki, który może przetłumaczyć paczka zasobów. Zwraca `not_found` dla przedmiotu z nazwą zapisaną wprost, `unsupported` dla innego rejestru, `bad_handle` dla uchwytu, który niczego nie wskazuje, i `wrong_phase` podczas wczytywania.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 610 | 1.176 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_id_translation_key(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entry` | [`handle:registry_entry`](README.md#handles) | Blok, przedmiot lub typ bytu. |
+
+Wynik: `str`. Klucz.
+
 ## registry_names
 
 ID z rejestru, także te z paczek danych i wtyczek, lub ID jego tagów zgodnie z bieżącymi definicjami z paczek danych. Zwraca `not_found`, jeśli serwer nie ma takiego rejestru. Dla receptur służy `recipe_names`.

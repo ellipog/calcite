@@ -414,8 +414,11 @@ pub fn furnace_progress(ctx: RegionCtx, world: World, pos: BlockPos) -> FurnaceP
 | --- | --- | --- |
 | `block_info(state)` | [`BlockInfo`](api/types.md#blockinfo)。ブロック、硬さと爆発耐性、発する光と遮る光、液体とブロックエンティティ、燃えやすさ、しっかりした面、ピストンの影響、設置するアイテム、滑りやすさ、地図での色、そして固体、置き換え可能、落下する、道具が必要などの `BLOCK_FLAG_` ビットです。 | ステートでない数値には `bad_argument`。ロード中は `wrong_phase`。 |
 | `block_shape(state, kind)` | `BLOCK_SHAPE_KIND_COLLISION` なら当たり判定、`BLOCK_SHAPE_KIND_OUTLINE` ならプレイヤーが狙う輪郭のボックス。1 つ 48 バイトで、形が空なら何も返しません。 | 同上。ほかの種類には `bad_argument`。 |
+| `block_traits(state)` | API 1.176 以降。ブロックがピストンに求める動作、音、ランタンやレールを支えられる面。 | `block_info` と同じ。データパックの読み込み前も `wrong_phase`。 |
 
 `calcite.blocks` を使うと答えを簡単に読めます。`breakable`、`burns`、`waterlogged`、`pushable`、`has(info, flags)`、`sturdy(info, face)` は `BlockInfo` を受け取ります。`collision(ctx, state)` と `outline(ctx, state)` は `ShapeBox` のリストを返し、`top(boxes)` はその高さを返します。
+
+火と溶岩は別々に調べます。`catches_fire(info)` は火がブロックに燃え移るか、`burns_away(info)` は火がブロックを焼失させるかを返します。水没したブロックではどちらも起こりません。`lit_by_lava(info)` は近くの溶岩で火がつくかを返します。チェストは溶岩で火がつきますが、火は燃え移りません。干草の俵は燃えますが、溶岩では火がつきません。
 
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx, World}
@@ -434,9 +437,29 @@ fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError 
 }
 ```
 
-形はブロックそのもののもので、周囲の影響は含みません。ワールドでは、花、竹、鍾乳石などは中心から少しずれて立ち、シュルカーボックス、移動中のピストン、足場、粉雪は、中身や調べる相手によって形が変わります。
+`BlockTraits.read(ctx, state)` は `block_info` と `block_traits` をまとめて読み取ります。`reaction` はブロックがピストンに求める動作、`info.push` はピストンが実際に行う動作です。チェストは特別な動作を求めませんが、ブロックエンティティがあるため動きません。`supports(face, support)` は、面がレバー、ランタン、レールを支えられるかを返します。`sounds` は、読み込まれたデータパックによるブロックの音です。
+
+形はブロックそのもののもので、周囲の影響は含みません。ワールドでは、花、竹、鍾乳石などは中心から少しずれて立ち、シュルカーボックス、移動中のピストン、足場、粉雪は、中身や調べる相手によって形が変わります。置かれた場所での形については、[置かれているブロック](#a-block-where-it-stands)を参照してください。
 
 これらの呼び出しが最初に行われたとき、サーバーは全ステートの情報を一度だけ計算します。その時間はプラグインの tick 予算に数えません。
+
+### ブロックの名前 {#block-names}
+
+`calcite.item_names` の `block_name(ctx, state)` は、プレイヤーが目にするブロックの名前をテキストで返します。各クライアントは自分の言語で表示します。API 1.176 が必要です。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_names.{block_name}
+import calcite.kit.{to_bytes}
+
+pub fn show_block(ctx: RegionCtx, player: Player, state: u32) ! AbiError {
+    try ctx.player_send(player, to_bytes(try block_name(ctx, state)), true)
+}
+```
+
+翻訳キーをブロックの ID から組み立てないでください。壁に付いた松明、看板、頭、旗には、床に置いたものと同じ名前が使われます。壁の旗については、クライアントに対応するテキストがありません。[`id_translation_key`](api/id.md#id_translation_key) は、ブロック、アイテム、エンティティタイプの正しいキーを返します。
+
+プラグインのブロックのキーはプラグインの名前空間に入ります。`smith:deco/lamp` なら `block.smith.deco.lamp` で、リソースパックで翻訳できます。翻訳がなければ、プレイヤーには単語の先頭を大文字にしたパス `Deco Lamp` が表示されます。
 
 ### 関心地点 {#points-of-interest}
 
@@ -470,6 +493,43 @@ API 1.119 以降、`block_fluid_current(world, pos, state)` は、ある場所�
 隣のブロックは反映済みの状態だけを使います。サーバースコープでは、その呼び出しで置いたばかりのブロックが `block_get` で見えますが、流れはまだ置く前のものです。
 
 状態や高さが無効なら `bad_argument`、リージョンの境界を越えると `out_of_region`、隣のチャンクが読み込まれていないかアンロード中なら `not_found`、プロバイダーの呼び出しや権限の確認の中では `wrong_phase` を返します。
+
+### 置かれているブロック {#a-block-where-it-stands}
+
+API 1.176 以降、これらの呼び出しはリージョンやサーバースコープから、ある位置のブロックを読み取ります。チャンクを読み込むことはなく、読み込まれていないチャンクを空気とみなすこともありません。権限の確認や `mob_ai` の呼び出しの中では `wrong_phase` を返します。
+
+| 呼び出し | 戻り値 | 失敗するステータス |
+| --- | --- | --- |
+| `block_shape_at(world, pos, state, kind)` | `state` がそこで持つボックス。形式は `block_shape` と同じです。花は中心からずれ、シュルカーボックスはそこにあるものと同じだけ開きます。 | 存在しない状態、種類、高さには `bad_argument`。チャンクが完全に読み込まれていないかアンロード中なら `not_found`。呼び出し元のリージョン外では `out_of_region`。 |
+| `block_ray(world, pos, from, to, blocks, fluids)` | 線がこのブロックとその流体のどこに、どの面から当たるか。近い順です。途中のブロックには遮られません。 | 同上。このサーバー呼び出しで置いたばかりのブロックには `conflict`。 |
+| `block_signals(world, pos)` | 六つの面のレッドストーン信号。[`BlockSignals`](api/types.md#blocksignals) で返します。 | 3 ブロック以内のどのチャンクについても `not_found` か `out_of_region`。プラグインの `block_rules` が近くの信号を決める場合は `conflict`。 |
+| `block_check(world, pos, state)` | [`BlockCheck`](api/types.md#blockcheck) のビット。`state` がそこに存在できるか、誰かを窒息させるか。 | 1 ブロック以内のどのチャンクについても `not_found` か `out_of_region`。 |
+
+```calx
+import calcite.{AbiError, BlockPos, LIVE_CLIP_OUTLINE, LiveRayHit, RegionCtx, Vec3, World}
+import calcite.placed_blocks.{Signals, fit, passable}
+import calcite.rays.{Ray}
+
+pub fn has_room(ctx: RegionCtx, world: World, pos: BlockPos, state: u32) -> bool ! AbiError {
+    return (try passable(ctx, world, pos)) and (try fit(ctx, world, pos, state)).survives
+}
+
+pub fn looked_at(ctx: RegionCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 5.0)
+    ray.blocks = LIVE_CLIP_OUTLINE
+    return try ray.first_loaded(ctx, world, |_hit| true)
+}
+
+pub fn would_light(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    return (try Signals.read(ctx, world, pos)).powered()
+}
+```
+
+`passable` は当たり判定、`bounding_box` は輪郭を使います。開いたフェンスゲートにはボックスがありますが、誰も止めません。`collision_at` と `outline_at` は、すべてのボックスをワールド座標で返します。
+
+`Signals` は面ごとに、そこのブロックがこのブロックに与える信号（`received`）、直接与える動力（`direct`）、このブロックがその面に与える信号（`given`）、そこのダストの強さ（`dust`）を持ちます。`power()` は信号を与えるダストのうち最も強いものの強さで、ダスト以外だけが信号を与える場合は 15 です。同じ呼び出しで先に置いたブロックは、`block_check` でもまだ数えません。
+
+`Ray.on_block` は一つのブロックを調べます。`Ray.first_loaded` は最大 `limit` ブロック（既定値は 256）をたどり、読み取れないブロックに着いた時点で失敗します。そのため、読み取れない場所の向こう側にある交点を返すことはありません。線が `limit` を超える数のブロックを通る場合は、ブロックを読む前に `bad_argument` で失敗します。live インスタンスでは代わりに `Ray.first_block` と `Signals.live` を使います。サーバースコープでは、この呼び出しで取り除いたブロックを光線が通り抜けます。空気以外に設定したブロックに当たると、変更が反映されるまでは `conflict` で探索が止まります。
 
 ## 看板を読み取る {#reading-signs}
 

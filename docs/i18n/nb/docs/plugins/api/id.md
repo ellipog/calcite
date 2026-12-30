@@ -176,6 +176,24 @@ int32_t calcite_v1_potion_effects(uint64_t ctx, uint64_t potion, float scale, ui
 
 Resultat: `bytes`. En sammensatt NBT-verdi med listen `effects`, som er tom for vann. Hver effekt har en `id`. Mangler `duration`, i ticks og med -1 for uten slutt, eller `amplifier`, er verdien 0. Mangler `ambient`, er den false, `show_particles` er true, og `show_icon` er lik `show_particles`. `amplifier` er en byte som leses uten fortegn, fra 0 til 255. Senere versjoner kan legge til nøkler.
 
+## id_translation_key
+
+Oversettelsesnøkkelen for navnet på en blokk, et item eller en entitetstype, for eksempel `block.minecraft.stone`. En fakkel, et skilt, et hode eller et banner på en vegg har nøkkelen til den som står. Nøkkelen til et item kommer fra standardverdien av `item_name`. Oppføringen til en plugin har en i pluginens navnerom, som en ressurspakke kan oversette. Returnerer `not_found` for et item der navnet er skrevet ut, `unsupported` for et annet register, `bad_handle` for et handle som ikke viser til noe, og `wrong_phase` under innlasting.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 610 | 1.176 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_id_translation_key(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entry` | [`handle:registry_entry`](README.md#handles) | Blokken, itemet eller entitetstypen. |
+
+Resultat: `str`. Nøkkelen.
+
 ## registry_names
 
 ID-ene i et register, også dem fra datapakker og plugins, eller ID-ene til taggene slik datapakkene definerer dem nå. `not_found` hvis serveren ikke har registeret. Oppskrifter har `recipe_names`.

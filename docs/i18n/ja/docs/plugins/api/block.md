@@ -466,6 +466,107 @@ int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t*
 
 結果: [`layout:BlockConditions`](types.md#blockconditions). このブロックの状態と環境。
 
+## block_traits
+
+`block_info` にはないブロック状態の情報。音、各面がほかに支えられるもの、ブロックがピストンに求める動作です。ワールドは読みません。音はサーバー起動時に読み込んだパックで決まります。状態ではない数値には `bad_argument`、`block_info` が使えない場面やデータパックの読み込み前には `wrong_phase` を返します。各面の支持判定は形状だけを見ます。`unstable_bottom_center` などの設置条件も別途適用されます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 604 | 1.176 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_traits(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `state` | `u32` | 実行時のブロック状態 ID。 |
+
+結果: `bytes`. 名前のない NBT compound。`push` はブロックがピストンに求める動作で、`push_pull`、`push`、`popped`、`immoveable`、`ignore_entity` のいずれか。`BlockInfo.push` はピストンが実際に行う動作です。`occludes`（Byte）は、隣のブロックの面を隠せるなら 1。`center` と `rigid`（Int）は、それぞれランタンとレールを支えられる面のビットで、番号は `BlockInfo.sturdy` と同じです。`sounds` は音のセットで、データパックと同じ形式です。`sound_set` はそのセットのキーで、ゲームの無音のセットでは省かれます。後のバージョンでは、キーや未知の反応が増えることがあります。
+
+## block_shape_at
+
+ある位置での、状態の形を構成するボックス。特定のエンティティは想定しません。花や竹は中心からずれ、シュルカーボックスはそこにあるものと同じだけ開き、移動中のピストンはブロックエンティティが示す場所にあります。そこに何があっても、どの状態でも試せます。チャンクは読み込みません。存在しない状態、種類、高さには `bad_argument`、チャンクが完全に読み込まれていないかアンロード中なら `not_found`、呼び出し元のリージョン外では `out_of_region`、権限の確認や `mob_ai` の呼び出しでは `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 605 | 1.176 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_shape_at(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | そのワールド内の位置。 |
+| `state` | `u32` | 実行時のブロック状態 ID。`block_get` の結果など。 |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | どの形か。 |
+
+結果: `bytes`. `block_shape` と同じ形式のボックス。ブロックの最小の角からのブロック単位で表します。形が空なら何も返しません。
+
+## block_ray
+
+線がある位置のブロックのどこに当たるか。線がほかにどこを通っていても構いません。途中のブロックには遮られません。ブロックとその液体の両方に当たると、両方を近い順に返します。距離が等しい場合はブロックが先です。チャンクは読み込みません。ワールドの外の点や高さには `bad_argument`、このサーバー呼び出しによるブロックの変更がそこでまだ反映されていなければ `conflict` を返します。それ以外のエラーは `block_shape_at` と同じです。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 606 | 1.176 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_ray(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 調べるブロック。 |
+| `from` | [`layout:Vec3`](types.md#vec3) | 線の始点。 |
+| `to` | [`layout:Vec3`](types.md#vec3) | 線の終点。 |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | ブロックのどの形を使うか。 |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | どの液体を対象にするか。 |
+
+結果: [`layouts:LiveRayHit`](types.md#liverayhit). 交点ごとに `LiveRayHit` を一つ返します。当たらない場合や、線に長さがない場合は空のリストです。
+
+## block_signals
+
+ある位置のレッドストーン信号。ダストの向きは周りのブロックで決まるため、3 ブロック以内のすべてのチャンクが完全に読み込まれていて、アンロード中でない必要があります。リージョンの呼び出しでは、そのリージョンに属していることも必要です。そうでなければ、推測せずに `not_found` か `out_of_region` を返します。同じ呼び出しによる未反映の変更はまだ含みません。プラグインの `block_rules` がこのブロックか 2 ブロック以内のブロックの信号を決めるなら `conflict`、サーバーが信号を知らないブロックには `unsupported`、ワールドの外の高さには `bad_argument`、権限の確認や `mob_ai` の呼び出しでは `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 607 | 1.176 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_signals(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | そのワールド内の位置。 |
+
+結果: [`layout:BlockSignals`](types.md#blocksignals). 六つの面の信号。
+
+## block_check
+
+ブロック状態がある位置に存在できるか、そこで誰かを窒息させるか。何も置きません。1 ブロック以内のすべてのチャンクが完全に読み込まれている必要があります。リージョンの呼び出しでは、そのリージョンに属していることも必要です。同じ呼び出しによる未反映の変更はまだ含みません。サーバーが条件を知らないブロックには `unsupported` を返します。それ以外のエラーは `block_shape_at` と同じです。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 608 | 1.176 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_check(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | そのワールド内の位置。 |
+| `state` | `u32` | 試すブロック状態の実行時 ID。 |
+
+結果: `u32`. `BlockCheck` のビット。
+
 ## block_look
 
 ブロックのバイオーム、明るさ、レッドストーン信号、気候と、ある状態がそこに置けるかどうか。呼び出し中のワールドの様子なので、その呼び出し自身がブロックに加えた変更は含みません。ブロックを読めないときは `block_get` と同じ値を返し、ワールドの上下の範囲外でも同様です。

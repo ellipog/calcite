@@ -515,6 +515,25 @@ int32_t calcite_v1_player_drop_stack(uint64_t ctx, uint64_t player, int64_t requ
 
 Devuelve 0 si la operación se completa correctamente.
 
+## item_compost_chance
+
+La probabilidad, de 0 a 1, de que un objeto de una pila añada una capa a un compostador. Depende del componente `compostable` de la pila y de los paquetes de datos cargados. Un compostador con 7 capas o más no acepta nada, así que su probabilidad es 0. Devuelve `not_found` para una pila vacía o un objeto que los compostadores no aceptan, `unsupported` si un paquete de datos hace que la probabilidad dependa de algo más que el estado de bloque del compostador, `bad_argument` para una pila o un estado no válidos y `wrong_phase` durante la carga. Si el NBT está mal formado o sobran bytes al final, devuelve `bad_layout`. Solo se admiten estados de compostador. Las operaciones aritméticas y las reglas que requieren más de 256 pasos de proveedores también devuelven `unsupported`, igual que un predicado con nombre, un `uniform` o `binomial` cuyos límites o intentos se sortean a su vez y un `binomial` cuyo `p` no es un simple número.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 609 | 1.176 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_item_compost_chance(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t state, double* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `stack` | `bytes` | La pila de objetos como NBT. |
+| `state` | `u32` | El estado de bloque del compostador. En vanilla, uno vacío siempre gana la primera capa. |
+
+Resultado: `f64`. La probabilidad. 0 también indica un objeto que los compostadores aceptan sin ganar nunca una capa.
+
 ## item_parse
 
 Lee un objeto escrito como en un comando, por ejemplo `minecraft:stick[max_stack_size=5]`. Lo que viene después no se lee.

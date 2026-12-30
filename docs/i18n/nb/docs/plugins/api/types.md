@@ -1279,6 +1279,15 @@ Hva `live_raid_set` endrer ved et raid.
 | `omen` | 0 | Omen-nivået, 0 til 5. Over 1 har det en bonusbølge, og når den har kommet, forblir nivået over 1. |
 | `waves` | 1 | Hvor mange bølger det har før bonusbølgen, 1 til 32767, og ikke færre enn det har kommet. En bølge etter den sjuende har få angripere eller ingen, og det gjelder også bonusbølgen etter den. |
 
+### BlockCheck
+
+Hvordan en blokktilstand ville klart seg på en posisjon, som bitene fra `block_check`. Test bitene du trenger, for senere versjoner kan sette flere. Et sett med bitflagg.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `survives` | 1 | Den kan bli stående der, som en fakkel oppå stein. Det teller ikke om noe annet er i veien. |
+| `suffocates` | 2 | Den som har hodet inni den, kveles. En shulkerboks må være lukket. |
+
 ### NetPayloadKind
 
 Årsaken til nettverkskallet. Senere versjoner kan legge til flere tilfeller, men inndata som allerede har et av dem, beholder det.
@@ -2244,6 +2253,17 @@ Et raid i en verden. 64 byte, justert til 8 byte.
 | `started` | `u32` | 52 | 1 når det har begynt å sende bølger. |
 | `active` | `u32` | 56 | 1 så lenge sentrum er lastet inn. |
 | `bonus` | `u32` | 60 | 1 hvis det har en bonusbølge. |
+
+### BlockSignals
+
+Redstone-signalene ved en blokk. Hvert felt har 4 biter per side, 0 til 15: ned i de 4 laveste, deretter opp, nord, sør, vest og øst. 16 byte, justert til 4 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `received` | `u32` | 0 | Hva blokken på hver side gir denne. |
+| `direct` | `u32` | 4 | Hva blokken på hver side driver denne direkte med, slik en forsterker gjør med blokken foran seg. |
+| `given` | `u32` | 8 | Hva denne blokken gir blokken på hver side. |
+| `dust` | `u32` | 12 | Styrken til redstonepulveret på hver side, 0 for alle andre blokker. |
 
 ### BlockConditions
 

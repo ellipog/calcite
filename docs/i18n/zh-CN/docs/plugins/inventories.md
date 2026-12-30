@@ -180,6 +180,29 @@ pub fn show_name(ctx: RegionCtx, player: Player, stack: List<u8>) ! AbiError {
 
 除非文本另有设置，自定义名称和说明都显示为斜体。`upright(ctx, text)` 将 `Text` 转换为不带斜体的标签，可用于 `item.set("custom_name", tag)` 或 `item.lore_line`。`shown_lore(ctx, item)` 返回带有物品提示颜色和斜体的说明。
 
+### 堆肥、刷怪蛋和皮革 {#composting-spawn-eggs-and-leather}
+
+`calcite.item_info` 返回游戏对物品的了解。下面的示例说明一个物品堆是否适合堆肥。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_info.{compost_chance}
+import calcite.items.{edit_item}
+
+pub fn compost_note(ctx: RegionCtx, stack: List<u8>) -> String ! AbiError {
+    let chance = try compost_chance(ctx, try edit_item(ctx, stack)) else return String("Doesn't compost")
+    return "Adds a layer {i32.saturate(chance * 100.0 + 0.5)}% of the time"
+}
+```
+
+`compost_chance(ctx, item, level)` 是单个物品为已有 `level` 层的堆肥桶增加一层的概率，范围为 0 到 1。`none` 表示堆肥桶不接受该物品，0 表示接受但永远不会增加层数。省略 `level` 时，查询的是已有一层的堆肥桶：在原版中，空堆肥桶总能得到第一层。达到 7 层后，概率为 0。
+
+概率取决于物品堆的 `compostable` 组件和已加载的数据包，执行 `/reload` 后也是如此。如果数据包让概率取决于堆肥桶以外的因素，例如记分板分数，调用会以 `unsupported` 失败。需要 API 1.176。要传入自己的方块状态，请调用 [`item_compost_chance`](api/inventory.md#item_compost_chance)。
+
+`spawn_egg(ctx, "minecraft:pig")` 返回生物的刷怪蛋 ID，没有时返回 `none`。插件的刷怪蛋按 ID 查找，例如 `brutes:brute` 对应 `brutes:brute_spawn_egg`，并且默认必须生成该生物。`spawned_type(ctx, item)` 读取物品堆会生成什么。
+
+`shown_color(ctx, item)` 以 RGB 返回已染色物品的颜色。未染色的原版皮革盔甲返回 `LEATHER_COLOR`，其他未染色的物品返回 `none`。
+
 ### 按查看者显示说明 {#lore-per-viewer}
 
 `player_item_lore(player, rows)` 让某个玩家看到不同的物品说明，而不更改物品本身。使用 SDK 时，用 `put(ctx, key, lines)` 填充一个 `ViewerLore`，再在玩家所在区域调用 `send` 发送。每次发送都会替换插件之前向该玩家显示的全部说明，发送空的则全部清除。它一直有效，直到玩家断开连接或插件重载。

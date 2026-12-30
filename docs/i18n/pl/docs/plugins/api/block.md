@@ -466,6 +466,107 @@ int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t*
 
 Wynik: [`layout:BlockConditions`](types.md#blockconditions). Warunki w miejscu tego bloku.
 
+## block_traits
+
+To, czego `block_info` nie mówi o stanie bloku: jego dźwięki, co jeszcze utrzymają jego ściany i jakiej reakcji blok oczekuje od tłoka. Nie odczytuje żadnego świata. Dźwięki pochodzą z paczek wczytanych przy uruchomieniu serwera. Zwraca `bad_argument` dla liczby, która nie jest stanem, oraz `wrong_phase` wtedy, gdy robi to `block_info`, i zanim zostaną wczytane paczki danych. Podparcie na ścianie wynika tylko z kształtu. Nadal obowiązują reguły umieszczania, takie jak `unstable_bottom_center`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 604 | 1.176 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_block_traits(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `state` | `u32` | ID stanu bloku nadane w czasie działania serwera. |
+
+Wynik: `bytes`. Nienazwany element NBT typu compound. `push` to reakcja, jakiej blok oczekuje od tłoka: `push_pull`, `push`, `popped`, `immoveable` lub `ignore_entity`. `BlockInfo.push` to, co tłok wtedy robi. `occludes` (Byte) ma wartość 1, jeśli blok może zasłaniać ściany sąsiednich bloków. `center` i `rigid` (Int) mają po jednym bicie dla każdej ściany, która utrzyma latarnię lub tory, z numeracją jak w `BlockInfo.sturdy`. `sounds` to jego zestaw dźwięków zapisany tak jak w paczce danych. `sound_set` to klucz tego zestawu, pomijany dla cichego zestawu gry. Późniejsze wersje mogą dodać klucze oraz nieznane ci reakcje.
+
+## block_shape_at
+
+Prostopadłościany kształtu stanu takie, jakie są na danej pozycji, bez uwzględniania żadnego bytu. Kwiaty i bambus stoją poza środkiem, shulkerowa skrzynia jest otwarta tak jak ta, która tam stoi, a blok przesuwany przez tłok jest tam, gdzie wskazuje jego byt blokowy. Można wypróbować dowolny stan bez względu na to, co tam stoi. Nigdy nie wczytuje chunka. Zwraca `bad_argument` dla stanu, rodzaju lub wysokości, które nie istnieją, `not_found`, gdy chunk nie jest w pełni wczytany albo jest właśnie usuwany z pamięci, `out_of_region` poza regionem wywołującym oraz `wrong_phase` podczas sprawdzania uprawnień lub w wywołaniu `mob_ai`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 605 | 1.176 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_block_shape_at(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Pozycja w tym świecie. |
+| `state` | `u32` | ID stanu bloku nadane w czasie działania serwera, np. z `block_get`. |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Rodzaj kształtu. |
+
+Wynik: `bytes`. Prostopadłościany w formacie `block_shape`, w blokach od narożnika bloku o najmniejszych współrzędnych. Dla pustego kształtu wynik jest pusty.
+
+## block_ray
+
+Co linia trafia w bloku na jednej pozycji, dokądkolwiek poza tym prowadzi. Bloki po drodze jej nie zatrzymują. Jeśli trafia w blok i jego płyn, zwraca oba trafienia, od najbliższego, a przy równej odległości najpierw blok. Nigdy nie wczytuje chunka. Zwraca `bad_argument` dla punktu lub wysokości poza światem, `conflict`, gdy czeka tam jeszcze zmiana bloku z tego wywołania serwerowego, a poza tym to samo co `block_shape_at`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 606 | 1.176 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_block_ray(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Jedyny sprawdzany blok. |
+| `from` | [`layout:Vec3`](types.md#vec3) | Początek linii. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Koniec linii. |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | Który kształt bloku się liczy. |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Które płyny się liczą. |
+
+Wynik: [`layouts:LiveRayHit`](types.md#liverayhit). Jeden `LiveRayHit` na trafienie. Gdy linia w nic nie trafi lub nie ma długości, lista jest pusta.
+
+## block_signals
+
+Sygnały redstone na danej pozycji. To, dokąd prowadzi przewód redstone, zależy od otaczających go bloków, więc każdy chunk w odległości do 3 bloków musi być w pełni wczytany i nie może być właśnie usuwany z pamięci, a w wywołaniu regionu musi także do niego należeć. W przeciwnym razie zwraca `not_found` lub `out_of_region`, nigdy domysł. Oczekujące zmiany z tego samego wywołania jeszcze się nie liczą. Zwraca `conflict`, jeśli `block_rules` wtyczki decyduje o mocy tego bloku lub bloku oddalonego o najwyżej 2 bloki, `unsupported` dla bloku, którego sygnału serwer nie zna, `bad_argument` dla wysokości poza światem oraz `wrong_phase` podczas sprawdzania uprawnień lub w wywołaniu `mob_ai`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 607 | 1.176 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_block_signals(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Pozycja w tym świecie. |
+
+Wynik: [`layout:BlockSignals`](types.md#blocksignals). Sygnały po jego sześciu stronach.
+
+## block_check
+
+Czy stan bloku mógłby pozostać na danej pozycji i czy dusiłby tam kogoś. Niczego nie stawia. Każdy chunk w odległości do 1 bloku musi być w pełni wczytany, a w wywołaniu regionu także do niego należeć. Oczekujące zmiany z tego samego wywołania jeszcze się nie liczą. Zwraca `unsupported` dla bloku, którego reguły serwer nie zna, a poza tym to samo co `block_shape_at`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 608 | 1.176 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_block_check(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Pozycja w tym świecie. |
+| `state` | `u32` | ID wypróbowywanego stanu bloku nadane w czasie działania serwera. |
+
+Wynik: `u32`. Bity `BlockCheck`.
+
 ## block_look
 
 Biom, światło, sygnały czerwonego kamienia i klimat bloku oraz to, czy dany stan mógłby się tam utrzymać. Odpowiada stanowi świata w trakcie wywołania, więc nie uwzględnia zmian bloków dokonanych przez to wywołanie. Zwraca to samo co `block_get`, jeśli nie można odczytać bloku, także nad światem i pod nim.

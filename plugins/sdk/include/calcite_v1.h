@@ -831,6 +831,8 @@ extern "C" {
 #define CALCITE_V1_LIVE_MOB_SPOT_TREASURE 2u
 #define CALCITE_V1_LIVE_RAID_COUNT_OMEN 0u
 #define CALCITE_V1_LIVE_RAID_COUNT_WAVES 1u
+#define CALCITE_V1_BLOCK_CHECK_SURVIVES 1u
+#define CALCITE_V1_BLOCK_CHECK_SUFFOCATES 2u
 #define CALCITE_V1_NET_PAYLOAD_KIND_TASK_START 1u
 #define CALCITE_V1_NET_PAYLOAD_KIND_TASK_REPLY 2u
 #define CALCITE_V1_NET_PAYLOAD_KIND_LOGIN_DECLINED 3u
@@ -2473,6 +2475,21 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRaid, started) == 52, "CalciteV1L
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRaid, active) == 56, "CalciteV1LiveRaid.active is at 56");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRaid, bonus) == 60, "CalciteV1LiveRaid.bonus is at 60");
 
+/* The redstone signals at a block. Each field has 4 bits a side, 0 to 15: down in the lowest 4,
+ * then up, north, south, west and east.
+ */
+typedef struct CalciteV1BlockSignals {
+    uint32_t received;
+    uint32_t direct;
+    uint32_t given;
+    uint32_t dust;
+} CalciteV1BlockSignals;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1BlockSignals) == 16, "CalciteV1BlockSignals is 16 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockSignals, received) == 0, "CalciteV1BlockSignals.received is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockSignals, direct) == 4, "CalciteV1BlockSignals.direct is at 4");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockSignals, given) == 8, "CalciteV1BlockSignals.given is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockSignals, dust) == 12, "CalciteV1BlockSignals.dust is at 12");
+
 /* The state, biome and climate at one loaded block. */
 typedef struct CalciteV1BlockConditions {
     uint64_t biome;
@@ -3297,7 +3314,14 @@ typedef struct CalciteHostV1 {
     int32_t (*live_raids)(void* host, uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_raid_heroes)(void* host, uint64_t ctx, uint64_t world, int32_t raid, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_raid_set)(void* host, uint64_t ctx, uint64_t world, int32_t raid, uint32_t what, int32_t value);
-    void* reserved_604[897];
+    int32_t (*block_traits)(void* host, uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*block_shape_at)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*block_ray)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*block_signals)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*block_check)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t* out);
+    int32_t (*item_compost_chance)(void* host, uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t state, double* out);
+    int32_t (*id_translation_key)(void* host, uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_611[890];
     int32_t (*command_add)(void* host, uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
     int32_t (*command_remove)(void* host, uint64_t ctx, uint64_t command);
     int32_t (*player_run_command)(void* host, uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -6486,6 +6510,62 @@ CALCITE_V1_IMPORT("live_raid_heroes") int32_t calcite_v1_live_raid_heroes(uint64
  * center. (ID 603)
  */
 CALCITE_V1_IMPORT("live_raid_set") int32_t calcite_v1_live_raid_set(uint64_t ctx, uint64_t world, int32_t raid, uint32_t what, int32_t value);
+/* What `block_info` leaves out about a block state: its sounds, what else its faces hold up, and
+ * what the block tells a piston. Reads no world. The sounds come from the packs loaded at server
+ * startup. Returns `bad_argument` for a number that isn't a state and `wrong_phase` where
+ * `block_info` does or before the data packs are read. Face support describes the shape alone.
+ * Placement rules such as `unstable_bottom_center` still apply. (ID 604)
+ */
+CALCITE_V1_IMPORT("block_traits") int32_t calcite_v1_block_traits(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+/* The boxes of a state's shape as they are at a position, with no entity in mind. Flowers and
+ * bamboo are off center, a shulker box is as open as the one there, and a moving piston is where
+ * its block entity has it. Any state can be tried, whatever stands there. Never loads a chunk.
+ * Returns `bad_argument` for a state, a kind or a height there isn't, `not_found` where the chunk
+ * isn't full or is being unloaded, `out_of_region` beyond the calling region and `wrong_phase` in
+ * a permission vote or a `mob_ai` call. (ID 605)
+ */
+CALCITE_V1_IMPORT("block_shape_at") int32_t calcite_v1_block_shape_at(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+/* What a line meets of the block at one position, wherever else it goes. Blocks in between don't
+ * stop it. If it hits both the block and its fluid, gives both, nearer first, and the block first
+ * on a tie. Never loads a chunk. Returns `bad_argument` for a point or a height outside the world,
+ * `conflict` for a block write of this server call still waiting there, and otherwise what
+ * `block_shape_at` does. (ID 606)
+ */
+CALCITE_V1_IMPORT("block_ray") int32_t calcite_v1_block_ray(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+/* The redstone signals at a position. Dust points where the blocks around it let it, so every
+ * chunk within 3 blocks has to be full, not on its way out and, in a region call, in the region:
+ * `not_found` or `out_of_region` otherwise, never a guess. Writes waiting from the same call don't
+ * count yet. Returns `conflict` if a plugin's `block_rules` decides the power of this block or one
+ * up to 2 blocks away, `unsupported` for a block whose signal the server doesn't know,
+ * `bad_argument` for a height outside the world and `wrong_phase` in a permission vote or a
+ * `mob_ai` call. (ID 607)
+ */
+CALCITE_V1_IMPORT("block_signals") int32_t calcite_v1_block_signals(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+/* Whether a block state could stay at a position, and whether it would suffocate someone there.
+ * Places nothing. Every chunk within 1 block has to be full and, in a region call, in the region.
+ * Writes waiting from the same call don't count yet. Returns `unsupported` for a block whose rule
+ * the server doesn't know, and otherwise what `block_shape_at` does. (ID 608)
+ */
+CALCITE_V1_IMPORT("block_check") int32_t calcite_v1_block_check(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t* out);
+/* The chance, from 0 to 1, that one item of a stack adds a layer to a composter. Follows the
+ * stack's `compostable` component and the loaded data packs. A composter with 7 or more layers
+ * takes nothing, so its chance is 0. Returns `not_found` for an empty stack or an item that
+ * composters don't take, `unsupported` if a data pack makes the chance depend on more than the
+ * composter's block state, `bad_argument` for an invalid stack or state, and `wrong_phase` during
+ * the load. Malformed NBT or extra bytes after it give `bad_layout`. Only composter states are
+ * valid. Arithmetic and rules that take more than 256 provider steps also return `unsupported`, as
+ * do a named predicate, a `uniform` or `binomial` whose limits or tries are drawn themselves, and
+ * a `binomial` whose `p` isn't a plain number. (ID 609)
+ */
+CALCITE_V1_IMPORT("item_compost_chance") int32_t calcite_v1_item_compost_chance(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t state, double* out);
+/* The translation key for the name of a block, item or entity type, such as
+ * `block.minecraft.stone`. A torch, sign, head or banner on a wall has the key of the standing
+ * one. An item's comes from the default value of `item_name`. A plugin's entry has one in the
+ * plugin's namespace, which a resource pack can translate. Returns `not_found` for an item whose
+ * name is written out, `unsupported` for another registry, `bad_handle` for a handle that names
+ * nothing, and `wrong_phase` during the load. (ID 610)
+ */
+CALCITE_V1_IMPORT("id_translation_key") int32_t calcite_v1_id_translation_key(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
 /* Registers a command, as `command_register` does, once the plugin has loaded. Players have it in
  * the commands they're sent next, by the next tick. If the call faults, it isn't registered. A
  * plugin can have 4096 commands. (ID 1501)
