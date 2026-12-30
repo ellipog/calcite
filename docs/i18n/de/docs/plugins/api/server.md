@@ -213,3 +213,35 @@ int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
 ```
 
 Gibt 1 für ja und 0 für nein zurück.
+
+## server_pause_hold
+
+Legt fest, ob dieses Plugin die Pause bei leerem Server verhindert. Zulässig in `on_load`, in einem globalen Befehl oder einer globalen Aufgabe. Sonst lautet das Ergebnis `wrong_phase`, auch im Befehl eines `live`-Plugins, das stattdessen eine globale Aufgabe planen kann. Nur die letzte Anforderung eines erfolgreichen Aufrufs gilt. Ein unbekannter Befehl oder eine Fehlermeldung des Befehls ändert nichts. Bei Deaktivierung oder Austausch des Plugins entfällt die Anforderung.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 500 | 1.123 | global, server, live | `pause_hold` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t ticks);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `ticks` | `u32` | Für wie viele Server-Ticks die Anforderung gilt, oder ein Wert aus `PauseHold`. Ersetzt den Rest der vorigen Anforderung dieses Plugins und lässt die anderer Plugins unberührt. |
+
+Gibt bei Erfolg 0 zurück.
+
+## server_paused
+
+Liest die letzte Entscheidung zur Pause bei leerem Server. Die Abfrage lässt den Countdown unverändert. Eine Anforderung wirkt bei der nächsten Entscheidung. `/tick freeze` ist davon unabhängig.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 501 | 1.123 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_server_paused(uint64_t ctx);
+```
+
+Gibt 1 für ja und 0 für nein zurück.

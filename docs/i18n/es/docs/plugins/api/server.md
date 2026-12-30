@@ -213,3 +213,35 @@ int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
 ```
 
 Devuelve 1 si se cumple la condición y 0 si no.
+
+## server_pause_hold
+
+Indica si este plugin impide la pausa del servidor vacío. Se admite en `on_load`, un comando global o una tarea global. En otros casos devuelve `wrong_phase`, también en un comando de un plugin `live`, que puede programar una tarea global. Solo se aplica la última petición de una llamada correcta. Un comando desconocido o que notifique un fallo no cambia nada. Al desactivar o reemplazar el plugin se retira su petición.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 500 | 1.123 | global, server, live | `pause_hold` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t ticks);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `ticks` | `u32` | Durante cuántos ticks del servidor se mantiene, o un valor de `PauseHold`. Reemplaza lo que quede de la petición anterior de este plugin y no afecta a las de otros. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## server_paused
+
+Indica la última decisión de pausa por falta de jugadores. La consulta no altera la cuenta atrás. Una solicitud surte efecto en la siguiente decisión. Este valor es independiente de `/tick freeze`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 501 | 1.123 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_server_paused(uint64_t ctx);
+```
+
+Devuelve 1 si se cumple la condición y 0 si no.

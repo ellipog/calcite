@@ -7,7 +7,7 @@ description: Calcite 插件 API 的工作方式：调用约定、版本、能力
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-版本 1.122，来源为 [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)。设计见 [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md)（D2274）。
+版本 1.123，来源为 [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)。设计见 [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md)（D2274）。
 
 Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v1_bind` 的宿主表调用，WASM 插件从 `calcite_v1` 模块导入相同的函数。参数仅为普通 C 和 WASM 值：整数、浮点数、64 位句柄、上下文令牌，以及指向插件自身内存的指针与长度对。
 
@@ -156,7 +156,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 
 ## 能力 {#capabilities}
 
-插件在 `plugin.toml` 中申请能力。默认授予管理员未在 `plugins/capabilities.toml` 中拒绝的能力，但 `ore_settings` 始终需要在该文件中明确授权。设为 `require-trusted-plugins=true` 时，申请即授予的能力不需要其他操作。其余能力需要管理员在该文件中授予，允许通过信任授予的也可以将插件列入 `trusted-plugins`（D15、D2514）。
+插件在 `plugin.toml` 中申请能力。默认授予管理员未在 `plugins/capabilities.toml` 中拒绝的能力，但 `ore_settings` 和 `pause_hold` 始终需要在该文件中明确授权。设为 `require-trusted-plugins=true` 时，申请即授予的能力不需要其他操作。其余能力需要管理员在该文件中授予，允许通过信任授予的也可以将插件列入 `trusted-plugins`（D15、D2514）。
 
 | 能力 | 位 | 申请即授予 | 允许的操作 |
 | --- | --- | --- | --- |
@@ -195,6 +195,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `web` | 32 | 否 | 把来自外部的网页请求转交给本机上的程序，这些程序原本只有本机才能访问。 |
 | `reserved_loot` | 33 | 否 | 按战利品表预留尚未打开的箱子和木桶。严格模式下，受信任的插件也需要显式授权。 |
 | `ore_settings` | 34 | 否 | 修改 `calcite.properties` 中的四项矿石设置，下次启动时生效。即使插件受信任且 `require-trusted-plugins=false`，也必须由服务器所有者明确授权。 |
+| `pause_hold` | 35 | 否 | 允许空服继续处理游戏刻。即使是受信任的插件，也必须由服主显式授权。拒绝优先。 |
 
 ### 按能力划分的导入 {#imports-by-capability}
 
@@ -232,6 +233,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename` |
 | `web` | `web_route`, `web_url` |
 | `ore_settings` | `ore_setting` |
+| `pause_hold` | `server_pause_hold` |
 
 ## 导出 {#exports}
 

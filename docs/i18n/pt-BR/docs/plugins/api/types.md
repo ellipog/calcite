@@ -1161,6 +1161,15 @@ Do que os `flags` de `live_explode_with_source` são feitos. Versões posteriore
 | --- | --- | --- |
 | `include_source` | 1 | A explosão também pode ferir e empurrar a entidade de origem. Valem as proteções habituais. |
 
+### PauseHold
+
+Os dois valores especiais de `ticks` em `server_pause_hold`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `release` | 0 | Retira o pedido deste plugin. |
+| `until_released` | 4294967295 | Vale até o plugin retirar o pedido. |
+
 ## Layouts {#layouts}
 
 Layouts são registros fixos little-endian, iguais em C, Calx e WASM. Deslocamentos e tamanhos são em bytes.

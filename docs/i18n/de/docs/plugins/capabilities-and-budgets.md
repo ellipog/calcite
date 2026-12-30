@@ -18,9 +18,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-Standardmäßig (`require-trusted-plugins=false`) erteilt Calcite die bekannten Berechtigungen aus `plugin.toml` mit Ausnahme von [`ore_settings`](data-and-config.md#server-ore-settings) und den Einträgen unter `deny` in `plugins/capabilities.toml`. Der Serverbetreiber muss `ore_settings` auch vertrauenswürdigen Plugins ausdrücklich erteilen. Für diese Berechtigung hat `deny` Vorrang vor `grant`. Erteilt Calcite beim Start automatisch Berechtigungen, die über die neun Basisberechtigungen hinausgehen und die du noch nicht selbst erteilt hast, führt es sie im Protokoll auf.
+Standardmäßig (`require-trusted-plugins=false`) erteilt Calcite die bekannten Berechtigungen aus `plugin.toml` mit Ausnahme von [`ore_settings`](data-and-config.md#server-ore-settings), `pause_hold` und den Einträgen unter `deny` in `plugins/capabilities.toml`. Der Serverbetreiber muss `ore_settings` und `pause_hold` auch vertrauenswürdigen Plugins ausdrücklich erteilen. Für beide Berechtigungen hat `deny` Vorrang vor `grant`. Erteilt Calcite beim Start automatisch Berechtigungen, die über die neun Basisberechtigungen hinausgehen und die du noch nicht selbst erteilt hast, führt es sie im Protokoll auf.
 
-Mit `require-trusted-plugins=true` in `calcite.properties` aktivierst du den strengen Modus. Dann erhält ein Plugin 9 der 35 Berechtigungen auf Anfrage. Die übrigen 26 musst du in `plugins/capabilities.toml` selbst erteilen. Mit `deny` entziehst du eine Berechtigung.
+Mit `require-trusted-plugins=true` in `calcite.properties` aktivierst du den strengen Modus. Dann erhält ein Plugin 9 der 36 Berechtigungen auf Anfrage. Die übrigen 27 musst du in `plugins/capabilities.toml` selbst erteilen. Mit `deny` entziehst du eine Berechtigung.
 
 ```toml
 [plugins.notes]
@@ -28,11 +28,28 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-Steht die ID eines Plugins in `trusted-plugins`, erhält es auch im strengen Modus alle angeforderten Berechtigungen mit zehn Ausnahmen. `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `mine_as_player` und `protect_mining` musst du immer noch ausdrücklich erteilen. Das Berechtigungssystem bietet keine Sandbox für nativen Code. In der [Referenz](api/README.md#capabilities) siehst du, welche Berechtigungen Plugins auf Anfrage erhalten. Bei `require-trusted-plugins=true` kann ein Berechtigungsanbieter einen Minecraft-Befehl nur erlauben, wenn das Plugin selbst `session_op` hat. Verbietet er den Befehl, gilt das immer.
+Steht die ID eines Plugins in `trusted-plugins`, erhält es auch im strengen Modus alle angeforderten Berechtigungen mit elf Ausnahmen. `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `pause_hold`, `mine_as_player` und `protect_mining` musst du immer noch ausdrücklich erteilen. Das Berechtigungssystem bietet keine Sandbox für nativen Code. In der [Referenz](api/README.md#capabilities) siehst du, welche Berechtigungen Plugins auf Anfrage erhalten. Bei `require-trusted-plugins=true` kann ein Berechtigungsanbieter einen Minecraft-Befehl nur erlauben, wenn das Plugin selbst `session_op` hat. Verbietet er den Befehl, gilt das immer.
 
 Auch wenn einem Plugin eine angeforderte Berechtigung fehlt, lädt der Server es. In der Konsole siehst du, welche Berechtigungen fehlen. Für sie liefert `has_capability` den Wert false. Jede Funktion, die eine solche Berechtigung braucht, gibt `missing_capability` zurück. Würde die neue Version andere Berechtigungen erhalten, lehnt der Server das [Neuladen](reloading.md) ab. Dann musst du ihn neu starten.
 
 Deaktiviert ein Fehler ein Plugin, gelten dessen `reserved_loot`-Regeln weiter. Fehlt das Plugin oder die Freigabe oder scheitert das Laden, bleiben die Behälter ungeschützt.
+
+### Einen leeren Server weiterticken lassen {#keeping-an-empty-server-ticking}
+
+Fordere `pause_hold` an und bitte den Betreiber um die Freigabe in `plugins/capabilities.toml`. Soll ein Auftrag weiterlaufen, nachdem alle Spieler gegangen sind, rufe `server_pause_hold(PAUSE_HOLD_UNTIL_RELEASED)` in `on_load`, einem globalen Befehl oder einer globalen Aufgabe auf. Rufe zum Abschluss `server_pause_hold(PAUSE_HOLD_RELEASE)` auf. Eine Wiederholung zählt nicht doppelt. War der Server bereits pausiert, laufen die Welten ab dem nächsten Tick weiter. Sobald die letzte Anforderung entfällt und niemand spielt, beginnt die Wartezeit aus `pause-when-empty-seconds` von vorn.
+
+Statt `PAUSE_HOLD_UNTIL_RELEASED` kannst du eine Anzahl Server-Ticks angeben. Die Anforderung endet dann von selbst. Ein Plugin hat nur eine Anforderung, jeder Aufruf ersetzt also den Rest der vorigen. Der Server protokolliert Beginn und Ende. All das braucht API 1.123.
+
+Für eine Welt ohne Spieler gilt weiterhin die Regel des Spiels: Nach 300 Ticks stehen ihre Entitäten und Blockentitäten still und `level_tick` bleibt aus. Braucht dein Auftrag sie, halte mit `/forceload` einen Chunk dieser Welt geladen.
+
+`server_paused()` liest die letzte Entscheidung zur Pause bei leerem Server. Die Abfrage lässt den Countdown unverändert. Eine Anforderung wirkt bei der nächsten Entscheidung. `/tick freeze` ist davon unabhängig.
+
+```toml
+[plugins.nightwatch]
+grant = ["pause_hold"]
+```
+
+Wird ein Plugin deaktiviert, entfällt seine Anforderung. Nach erfolgreichem Neuladen oder einem Neustart muss das Plugin sie erneut stellen. Schlägt das Neuladen fehl, bleibt die alte Version aktiv. Änderungen der Freigaben erfordern einen Neustart. Die Anforderung hebt `/tick freeze` nicht auf und verhindert kein Herunterfahren. Solange sie gilt, geht der Server nicht in den [Tiefschlaf](../hosting.md#deep-sleep).
 
 ## Zeitbudgets {#budgets}
 

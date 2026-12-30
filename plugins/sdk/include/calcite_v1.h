@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 122u
-#define CALCITE_V1_ABI_VERSION 0x1007au
-#define CALCITE_V1_FN_COUNT 500u
+#define CALCITE_V1_ABI_MINOR 123u
+#define CALCITE_V1_ABI_VERSION 0x1007bu
+#define CALCITE_V1_FN_COUNT 502u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -163,6 +163,7 @@ extern "C" {
 #define CALCITE_V1_CAP_WEB 32u
 #define CALCITE_V1_CAP_RESERVED_LOOT 33u
 #define CALCITE_V1_CAP_ORE_SETTINGS 34u
+#define CALCITE_V1_CAP_PAUSE_HOLD 35u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
 #define CALCITE_V1_HANDLE_ENTITY 2u
@@ -738,6 +739,8 @@ extern "C" {
 #define CALCITE_V1_HEAL_SOURCE_INTERACTION 6u
 #define CALCITE_V1_HEAL_SOURCE_WITHER_SKULL 7u
 #define CALCITE_V1_LIVE_EXPLODE_FLAG_INCLUDE_SOURCE 1u
+#define CALCITE_V1_PAUSE_HOLD_RELEASE 0u
+#define CALCITE_V1_PAUSE_HOLD_UNTIL_RELEASED 4294967295u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -2570,6 +2573,8 @@ typedef struct CalciteHostV1 {
     int32_t (*block_fluid_current)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
     int32_t (*block_poi)(void* host, uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
     int32_t (*server_ticking_worlds)(void* host, uint64_t ctx);
+    int32_t (*server_pause_hold)(void* host, uint64_t ctx, uint32_t ticks);
+    int32_t (*server_paused)(void* host, uint64_t ctx);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5056,6 +5061,17 @@ CALCITE_V1_IMPORT("block_poi") int32_t calcite_v1_block_poi(uint64_t ctx, uint32
  * run outside it. (ID 499)
  */
 CALCITE_V1_IMPORT("server_ticking_worlds") int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
+/* Sets this plugin’s hold on the empty-server pause. Use `on_load`, a global command or a global
+ * task. Other calls return `wrong_phase`, and so does a command of a `live` plugin, which can
+ * schedule a global task instead. Only the last request in a successful call takes effect. A
+ * command that reports failure or is unknown changes nothing. Disabling or replacing the plugin
+ * drops its hold. (ID 500)
+ */
+CALCITE_V1_IMPORT("server_pause_hold") int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t ticks);
+/* Reports the last empty-server pause decision. Reading this flag leaves the countdown alone. A
+ * hold takes effect at the next decision. This flag is independent of `/tick freeze`. (ID 501)
+ */
+CALCITE_V1_IMPORT("server_paused") int32_t calcite_v1_server_paused(uint64_t ctx);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

@@ -1161,6 +1161,15 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- |
 | `include_source` | 1 | 爆発で発生元にもダメージとノックバックを与えられます。通常の保護が適用されます。 |
 
+### PauseHold
+
+`server_pause_hold` の `ticks` に渡せる 2 つの特別な値です。
+
+| 値 | 数値 | 意味 |
+| --- | --- | --- |
+| `release` | 0 | このプラグインの要求を解除します。 |
+| `until_released` | 4294967295 | プラグインが解除するまで継続します。 |
+
 ## レイアウト {#layouts}
 
 レイアウトは固定のリトルエンディアンレコードで、C、Calx、WASM で共通です。オフセットとサイズの単位はバイトです。

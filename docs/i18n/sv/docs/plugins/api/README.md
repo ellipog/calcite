@@ -7,7 +7,7 @@ description: Så fungerar plugin-API:et i Calcite, med anropskonvention, version
 
 Genererad av tools/gen_plugin_abi.calx från plugins/api/v1/calcite_v1.toml. Redigera inte.
 
-Version 1.122, från [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Designen finns i [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Version 1.123, från [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Designen finns i [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 Det stabila, platta ABI:t mellan Calcite och dess pluginer. Native pluginer når det genom värdtabellen som lämnas till `calcite_v1_bind`; WASM-pluginer importerar samma funktioner från modulen `calcite_v1`. Argument är bara vanliga C- och WASM-värden: heltal, flyttal, 64-bitarshandtag, en kontexttoken och par av pekare och längd in i pluginens eget minne.
 
@@ -156,7 +156,7 @@ Ett handtag är en `u64`: platsens index i bit 0 till 31, platsens generation i 
 
 ## Behörigheter {#capabilities}
 
-Ett insticksprogram begär behörigheter i `plugin.toml`. Som standard får det alla som operatören inte nekat i `plugins/capabilities.toml`, utom `ore_settings` som alltid kräver uttryckligt tillstånd där. Med `require-trusted-plugins=true` räcker det att begära de behörigheter som ges på begäran. Övriga måste operatören ge där eller, om behörigheten tillåter det, lista insticksprogrammet i `trusted-plugins` (D15, D2514).
+Ett insticksprogram begär behörigheter i `plugin.toml`. Som standard får det alla som operatören inte nekat i `plugins/capabilities.toml`, utom `ore_settings` och `pause_hold` som alltid kräver uttryckligt tillstånd där. Med `require-trusted-plugins=true` räcker det att begära de behörigheter som ges på begäran. Övriga måste operatören ge där eller, om behörigheten tillåter det, lista insticksprogrammet i `trusted-plugins` (D15, D2514).
 
 | Behörighet | Bit | Ges på begäran | Tillåter |
 | --- | --- | --- | --- |
@@ -195,6 +195,7 @@ Ett insticksprogram begär behörigheter i `plugin.toml`. Som standard får det 
 | `web` | 32 | nej | Skicka webbförfrågningar utifrån vidare till ett program på den här maskinen, som annars bara kunde nås härifrån. |
 | `reserved_loot` | 33 | nej | Reservera oöppnade kistor och tunnor efter vilken loot-tabell de använder. I strikt läge behöver även betrodda pluginer ett uttryckligt medgivande. |
 | `ore_settings` | 34 | nej | Ändra fyra malminställningar i `calcite.properties` för nästa start. Ägaren måste alltid ge uttryckligt tillstånd, även för betrodda insticksprogram med `require-trusted-plugins=false`. |
+| `pause_hold` | 35 | nej | Låter en tom server fortsätta ticka. Ägaren måste uttryckligen ge behörigheten även till betrodda pluginer. Ett avslag går före. |
 
 ### Importer efter behörighet {#imports-by-capability}
 
@@ -232,6 +233,7 @@ En `plugin.wasm` som importerar någon av de här `calcite_v1`-funktionerna mås
 | `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename` |
 | `web` | `web_route`, `web_url` |
 | `ore_settings` | `ore_setting` |
+| `pause_hold` | `server_pause_hold` |
 
 ## Exporter {#exports}
 

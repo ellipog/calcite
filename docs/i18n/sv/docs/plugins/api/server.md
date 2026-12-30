@@ -213,3 +213,35 @@ int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
 ```
 
 Returnerar 1 för ja och 0 för nej.
+
+## server_pause_hold
+
+Anger om den här pluginen ska hindra paus när servern är tom. Använd `on_load`, ett globalt kommando eller en global uppgift. Annars returneras `wrong_phase`, även i ett kommando från en `live`-plugin, som i stället kan schemalägga en global uppgift. Bara den sista begäran i ett lyckat anrop gäller. Ett okänt kommando eller ett kommando som rapporterar fel ändrar ingenting. Begäran tas bort när pluginen inaktiveras eller ersätts.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 500 | 1.123 | global, server, live | `pause_hold` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t ticks);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `ticks` | `u32` | Hur många servertick begäran gäller, eller ett värde från `PauseHold`. Ersätter det som är kvar av den här pluginens förra begäran och påverkar inte andras. |
+
+Returnerar 0 vid framgång.
+
+## server_paused
+
+Visar det senaste beslutet om paus för en tom server. Avläsningen påverkar inte nedräkningen. En begäran gäller från nästa beslut. Värdet är oberoende av `/tick freeze`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 501 | 1.123 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_server_paused(uint64_t ctx);
+```
+
+Returnerar 1 för ja och 0 för nej.

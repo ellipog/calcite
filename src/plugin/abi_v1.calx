@@ -15,13 +15,13 @@ pub const ABI_NAME: str = "calcite_v1"
 /// The ABI's major version. A plugin built for another major version is refused at load (D35).
 pub const ABI_MAJOR: u32 = 1
 /// The ABI's minor version. Minor versions only append.
-pub const ABI_MINOR: u32 = 122
+pub const ABI_MINOR: u32 = 123
 /// The version as `major << 16 | minor`, as `abi_version` and `calcite_v1_plugin_abi` give it.
-pub const ABI_VERSION: u32 = 0x1007a
+pub const ABI_VERSION: u32 = 0x1007b
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 500
+pub const FN_COUNT: u32 = 502
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 110
 /// How many providers the ABI defines.
@@ -283,6 +283,9 @@ pub const CAP_RESERVED_LOOT: u32 = 33
 /// next start. Only an explicit owner grant enables this, even for trusted plugins with
 /// `require-trusted-plugins=false`.
 pub const CAP_ORE_SETTINGS: u32 = 34
+/// The `pause_hold` capability's bit. Keep an empty server ticking. The owner must explicitly grant
+/// this even to trusted plugins. A denial takes precedence.
+pub const CAP_PAUSE_HOLD: u32 = 35
 /// The capabilities granted on request, without the operator, as a bit set.
 pub const CAPS_GRANTED: u64 = 0x1ff
 
@@ -1790,6 +1793,10 @@ pub const HEAL_SOURCE_WITHER_SKULL: u32 = 7
 /// `LiveExplodeFlag.include_source`: The blast can hurt and push its source too. The usual
 /// protections apply.
 pub const LIVE_EXPLODE_FLAG_INCLUDE_SOURCE: u32 = 1
+/// `PauseHold.release`: Ends this plugin's hold.
+pub const PAUSE_HOLD_RELEASE: u32 = 0
+/// `PauseHold.until_released`: Holds until the plugin releases it.
+pub const PAUSE_HOLD_UNTIL_RELEASED: u32 = 4294967295
 
 /// The `status_ping` event. A client pinged the server list. Changing the fields changes the reply.
 pub const EVENT_STATUS_PING: u32 = 0
@@ -3451,6 +3458,10 @@ pub const FN_BLOCK_FLUID_CURRENT: u32 = 497
 pub const FN_BLOCK_POI: u32 = 498
 /// The `server_ticking_worlds` function's ID.
 pub const FN_SERVER_TICKING_WORLDS: u32 = 499
+/// The `server_pause_hold` function's ID.
+pub const FN_SERVER_PAUSE_HOLD: u32 = 500
+/// The `server_paused` function's ID.
+pub const FN_SERVER_PAUSED: u32 = 501
 
 /// The size of a `Uuid` record, in bytes.
 pub const UUID_SIZE: usize = 16
@@ -8605,6 +8616,11 @@ pub fn valid_live_explode_flag(v: u64) -> bool {
     return v == 1
 }
 
+/// Whether `v` is a `PauseHold` value this version defines.
+pub fn valid_pause_hold(v: u64) -> bool {
+    return v == 0 or v == 4294967295
+}
+
 /// Whether `v` is an event this version defines or a plugin event's ID.
 pub fn valid_event(v: u64) -> bool {
     return v < u64(EVENT_COUNT) or (v >= u64(PLUGIN_EVENT_BASE) and v <= 0xFFFFFFFF)
@@ -9145,6 +9161,8 @@ pub fn fn_info(id: u32) -> FnInfo? {
         497 => some(FnInfo { id: 497, name: "block_fluid_current", group: "block", scopes: 97, load_only: false, feature: 0, capability: -1, since_minor: 119, protocol: false, arity: 6, wire: "u64 u64 cptr len u32 mptr len" }),
         498 => some(FnInfo { id: 498, name: "block_poi", group: "block", scopes: 127, load_only: false, feature: 0, capability: -1, since_minor: 120, protocol: false, arity: 3, wire: "u64 u32 mptr len" }),
         499 => some(FnInfo { id: 499, name: "server_ticking_worlds", group: "server", scopes: 99, load_only: false, feature: 0, capability: -1, since_minor: 121, protocol: false, arity: 0, wire: "u64" }),
+        500 => some(FnInfo { id: 500, name: "server_pause_hold", group: "server", scopes: 98, load_only: false, feature: 0, capability: 35, since_minor: 123, protocol: false, arity: 1, wire: "u64 u32" }),
+        501 => some(FnInfo { id: 501, name: "server_paused", group: "server", scopes: 99, load_only: false, feature: 0, capability: -1, since_minor: 123, protocol: false, arity: 0, wire: "u64" }),
         _ => none,
     }
 }
@@ -9652,6 +9670,8 @@ pub fn fn_by_name(name: String) -> u32? {
         "block_fluid_current" => some(497),
         "block_poi" => some(498),
         "server_ticking_worlds" => some(499),
+        "server_pause_hold" => some(500),
+        "server_paused" => some(501),
         _ => none,
     }
 }
@@ -14503,6 +14523,21 @@ pub interface HostV1 {
     fn server_ticking_worlds(mut self, ctx: CtxToken) -> i32 {
         return STATUS_UNSUPPORTED
     }
+
+    /// Sets this plugin’s hold on the empty-server pause. Use `on_load`, a global command or a
+    /// global task. Other calls return `wrong_phase`, and so does a command of a `live` plugin,
+    /// which can schedule a global task instead. Only the last request in a successful call takes
+    /// effect. A command that reports failure or is unknown changes nothing. Disabling or replacing
+    /// the plugin drops its hold.
+    fn server_pause_hold(mut self, ctx: CtxToken, ticks: u32) -> i32 {
+        return STATUS_UNSUPPORTED
+    }
+
+    /// Reports the last empty-server pause decision. Reading this flag leaves the countdown alone.
+    /// A hold takes effect at the next decision. This flag is independent of `/tick freeze`.
+    fn server_paused(mut self, ctx: CtxToken) -> i32 {
+        return STATUS_UNSUPPORTED
+    }
 }
 
 fn wire_bool(v: u64) -> bool? {
@@ -15077,6 +15112,8 @@ pub fn dispatch(host: mut dyn HostV1, mem: mut dyn Memory, id: u32, ctx: CtxToke
         497 => call_block_fluid_current(mut host, mut mem, ctx, args),
         498 => call_block_poi(mut host, mut mem, ctx, args),
         499 => call_server_ticking_worlds(mut host, ctx),
+        500 => call_server_pause_hold(mut host, ctx, args),
+        501 => call_server_paused(mut host, ctx),
         _ => STATUS_UNSUPPORTED,
     }
 }
@@ -21832,4 +21869,13 @@ fn call_block_poi(host: mut dyn HostV1, mem: mut dyn Memory, ctx: CtxToken, args
 
 fn call_server_ticking_worlds(host: mut dyn HostV1, ctx: CtxToken) -> i32 {
     return host.server_ticking_worlds(ctx)
+}
+
+fn call_server_pause_hold(host: mut dyn HostV1, ctx: CtxToken, args: List<u64>) -> i32 {
+    let ticks = u32.wrap(args[0])
+    return host.server_pause_hold(ctx, ticks)
+}
+
+fn call_server_paused(host: mut dyn HostV1, ctx: CtxToken) -> i32 {
+    return host.server_paused(ctx)
 }

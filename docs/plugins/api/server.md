@@ -213,3 +213,35 @@ int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
 ```
 
 Returns 1 for yes and 0 for no.
+
+## server_pause_hold
+
+Sets this plugin’s hold on the empty-server pause. Use `on_load`, a global command or a global task. Other calls return `wrong_phase`, and so does a command of a `live` plugin, which can schedule a global task instead. Only the last request in a successful call takes effect. A command that reports failure or is unknown changes nothing. Disabling or replacing the plugin drops its hold.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 500 | 1.123 | global, server, live | `pause_hold` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t ticks);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `ticks` | `u32` | For how many server ticks to hold, or a `PauseHold` value. It replaces what's left of this plugin's earlier hold and doesn't touch other plugins'. |
+
+Returns 0 on success.
+
+## server_paused
+
+Reports the last empty-server pause decision. Reading this flag leaves the countdown alone. A hold takes effect at the next decision. This flag is independent of `/tick freeze`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 501 | 1.123 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_server_paused(uint64_t ctx);
+```
+
+Returns 1 for yes and 0 for no.
