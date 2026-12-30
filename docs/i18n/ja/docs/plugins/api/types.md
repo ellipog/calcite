@@ -1164,6 +1164,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
 | `include_source` | 1 | 爆発で発生元にもダメージとノックバックを与えられます。通常の保護が適用されます。 |
+| `require_owner` | 2 | 着火済みの TNT や飛び道具によるダメージを、同じワールドに読み込まれている所有者に帰属させます。所有者が見つからなければ爆発させません。 |
 
 ### PauseHold
 

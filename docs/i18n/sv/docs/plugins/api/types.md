@@ -1164,6 +1164,7 @@ Det som `flags` i `live_explode_with_source` består av. Senare versioner kan l�
 | Värde | Nummer | Betydelse |
 | --- | --- | --- |
 | `include_source` | 1 | Explosionen kan också skada och knuffa undan källan. Vanliga skyddsregler gäller. |
+| `require_owner` | 2 | Skadan från antänd TNT eller en projektil tillskrivs ägaren som är inläst i samma värld. Om ägaren saknas nekas explosionen. |
 
 ### PauseHold
 

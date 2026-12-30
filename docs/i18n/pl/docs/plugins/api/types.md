@@ -1164,6 +1164,7 @@ Z czego składa się `flags` w `live_explode_with_source`. Późniejsze wersje m
 | Wartość | Liczba | Znaczenie |
 | --- | --- | --- |
 | `include_source` | 1 | Eksplozja może zranić i odrzucić również swoje źródło. Obowiązują zwykłe zasady ochrony. |
+| `require_owner` | 2 | Przypisuje obrażenia od zapalonego TNT lub pocisku właścicielowi wczytanemu w tym samym świecie. Brak właściciela uniemożliwia eksplozję. |
 
 ### PauseHold
 

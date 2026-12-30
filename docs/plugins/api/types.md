@@ -1164,6 +1164,7 @@ What the `flags` of `live_explode_with_source` are made of. Later versions may a
 | Value | Number | Means |
 | --- | --- | --- |
 | `include_source` | 1 | The blast can hurt and push its source too. The usual protections apply. |
+| `require_owner` | 2 | Credit the loaded owner of primed TNT or a projectile in the same world. Refuse the blast if the owner is missing. |
 
 ### PauseHold
 
