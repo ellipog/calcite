@@ -372,6 +372,25 @@ API 1.119 以降、`block_fluid_current(world, pos, state)` は、ある場所�
 
 状態や高さが無効なら `bad_argument`、リージョンの境界を越えると `out_of_region`、隣のチャンクが読み込まれていないかアンロード中なら `not_found`、プロバイダーの呼び出しや権限の確認の中では `wrong_phase` を返します。
 
+## 看板を読み取る {#reading-signs}
+
+`Sign.read(ctx, world, pos)` は現在のリージョンに読み込まれた看板や吊り看板を読み取ります。サーバースコープで使うには `whole_world` が必要です。`Sign.decode(ctx, bytes)` は任意の `Ctx` で保存済みの複合タグを 1 つ、最大 1 MiB まで読み取ります。スナップショットには `hanging`、`waxed`、`allow_op_features` が含まれます。表面 `front` と裏面 `back` ごとに、染料の色 `color`、発光状態 `glowing`、4 行の `messages`、任意の `filtered_messages` があり、各行は元のコンポーネント `component` とプレーンテキスト `plain` を保持します。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.kit.{Event}
+import calcite.signs.{SignView}
+
+pub fn filtered_first_line(ctx: RegionCtx, e: Event) -> String? ! AbiError {
+    let side = (try SignView.for_command(ctx, e)) else return none
+    return some(side.filtered_lines[0].copy())
+}
+```
+
+`player_sign_command` で `SignView.for_command` を呼ぶと、各コマンドの実行前にクリックされた面を読み直します。先に実行されたコマンドで看板が変わっている場合があります。看板が取り除かれていると `none` が返りますが、残りのコマンドは引き続き実行できます。このイベントにプレイヤーのフィルター設定は含まれません。保存済みのフラグで権限は付与されず、コマンドの変更には引き続き `console` が必要です。
+
+`Sign.filtered_side(front)` でスナップショットからも同じ表示内容を取得できます。`filtered_lines` は常に 4 行です。`has_filtered_copy` が真になるのは、対象の面に有効な `filtered_messages` リストがある場合だけです。リストがない場合や形式が正しくない場合は、同じ面の `messages` から 4 行すべてを取得します。
+
 ## 焚き火 {#campfires}
 
 `Campfire.read` は現在のリージョン内の焚き火または魂の焚き火を 1 回読み取ります。サーバーからは `whole_world` が必要です。各スタックはアイテムのコーデックで検証されます。4 か所をまとめて見るには `slots` を使います。`slot(index)` は添字が 0 から 3 の範囲にあるかを確認します。空の場所では `item == none` ですが、`elapsed` と `total` のティック数が残る場合があります。スナップショット内の `ItemEdit` を編集してもブロックは変化しません。

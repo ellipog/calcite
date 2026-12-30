@@ -372,6 +372,25 @@ Liczą się tylko zastosowane zmiany u sąsiadów. W zakresie serwera `block_get
 
 Funkcja zwraca `bad_argument` dla błędnego stanu lub wysokości, `out_of_region` po przekroczeniu granicy regionu, `not_found`, gdy sąsiedni chunk nie jest wczytany lub jest właśnie wyładowywany, oraz `wrong_phase` w wywołaniu dostawcy lub podczas sprawdzania uprawnień.
 
+## Odczytywanie tabliczek {#reading-signs}
+
+`Sign.read(ctx, world, pos)` odczytuje wczytaną tabliczkę zwykłą lub wiszącą w bieżącym regionie. W zakresie serwera wymaga `whole_world`. `Sign.decode(ctx, bytes)` odczytuje w dowolnym kontekście `Ctx` pojedynczy zapisany tag złożony o rozmiarze do 1 MiB. Migawka zawiera `hanging`, `waxed` i `allow_op_features`. Zarówno przód `front`, jak i tył `back` mają kolor barwnika `color`, stan świecenia `glowing`, cztery wiersze w `messages` i opcjonalne `filtered_messages`. Każdy wiersz zachowuje oryginalny komponent `component` i zwykły tekst `plain`.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.kit.{Event}
+import calcite.signs.{SignView}
+
+pub fn filtered_first_line(ctx: RegionCtx, e: Event) -> String? ! AbiError {
+    let side = (try SignView.for_command(ctx, e)) else return none
+    return some(side.filtered_lines[0].copy())
+}
+```
+
+W zdarzeniu `player_sign_command` wywołanie `SignView.for_command` ponownie odczytuje klikniętą stronę przed wykonaniem każdego polecenia. Wcześniejsze polecenie mogło zmienić tabliczkę. Jeśli ją usunęło, wywołanie zwraca `none`, a pozostałe polecenia nadal mogą się wykonać. Zdarzenie nie udostępnia ustawień filtrowania gracza. Zapisane flagi nie nadają uprawnień. Zmiana polecenia nadal wymaga `console`.
+
+`Sign.filtered_side(front)` udostępnia ten sam widok z migawki. Pole `filtered_lines` zawsze zawiera cztery wiersze. Pole `has_filtered_copy` ma wartość prawda tylko wtedy, gdy dana strona zawiera poprawną listę `filtered_messages`. Jeśli listy brakuje lub ma ona błędny format, wszystkie cztery wiersze pochodzą z `messages` po tej samej stronie.
+
 ## Ogniska {#campfires}
 
 `Campfire.read` odczytuje zwykłe ognisko lub ognisko dusz jeden raz w bieżącym regionie albo na serwerze z uprawnieniem `whole_world`. Kodek przedmiotów sprawdza każdy stos. Użyj `slots`, aby przejrzeć cztery miejsca, lub `slot(index)`, aby sprawdzić indeks od 0 do 3. Dla pustego miejsca `item == none`, ale `elapsed` i `total` mogą nadal zawierać liczbę ticków. Zmiany w `ItemEdit` w tej migawce pozostawiają blok bez zmian.

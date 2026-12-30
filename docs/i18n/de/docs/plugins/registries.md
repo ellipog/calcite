@@ -558,6 +558,26 @@ Die Live-Aufrufe lesen die Datei aus dem ausgewählten Paket mit der höchsten P
 
 Für ein `ItemEdit` unterstützen `ArmorTrim.set` und `ArmorTrim.read` sowohl benannte als auch direkt eingebettete Einträge. Dasselbe gilt für `set_banner_layers` und `banner_layers`. Eingebettete Beschreibungen von Rüstungsbesätzen verwenden `Tag`. Verwende `TrimMaterialRef.set` für eine Schmiedezutat. `set_painting` und `set_pottery_pattern` erwarten Registrierungsschlüssel. Mit `build` prüfst du die Verweise.
 
+### Platzierte Banner und verzierte Krüge {#placed-banners-and-decorated-pots}
+
+Lies geladene Blöcke in deiner Region oder verwende `whole_world` im Serverkontext. Lies den Block, bevor du Änderungen daran einreihst. `PlacedBanner.read` ermittelt die Grundfarbe aus dem Blockzustand und erhält die Formatierung des Namens und die Reihenfolge der Muster. `DecoratedPot.read` erfasst den Inhalt, ohne den Krug zu öffnen. Beide lesen gespeicherte Daten mit `decode(ctx, state, bytes)`.
+
+Die Seiten `back`, `left`, `right` und `front` richten sich nach der Blickrichtung des Krugs. Jede Seite kann eine `ItemEdit`-Vorlage enthalten. Eine fehlende Angabe bleibt von einem ausdrücklich gesetzten Ziegel unterscheidbar. Mit `pot_decorations(ctx, item)` liest du dieselben Seiten eines Gegenstands. Die Verzierungen behalten inaktive Verzauberungen. Sowohl die Vorlagen der Seiten als auch der Stapel im Krug behalten gespeicherte Stückzahlen von 1 bis 99 bei, selbst wenn die aktuelle Stapelgrenze niedriger ist. Prüfe jeden Stapel vor dem Schreiben mit `build(ctx)`.
+
+`PotContents.Empty` steht für einen leeren Krug, `PotContents.Item` für einen gespeicherten Stapel und `PotContents.Loot` für eine noch nicht ausgewertete Beutetabelle mit ihrem Startwert. Ein numerischer Wert für `LootTableSeed` wird abgerundet. Fehlt er, gilt 0. Ohne `LootTable` wird der Startwert ignoriert.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{DecoratedPot, PlacedBanner}
+
+pub fn describe_pair(ctx: RegionCtx, world: World, flag: BlockPos, vase: BlockPos) -> String ! AbiError {
+    let banner = try PlacedBanner.read(ctx, world, flag)
+    let pot = try DecoratedPot.read(ctx, world, vase)
+    let front = if let side = pot.decorations.front { side.item_id() } else { "-" }
+    return "{banner.base_color} {banner.layers.len()} {front}"
+}
+```
+
 ## Rezepte {#recipes}
 
 Mit `recipe_register(name, definition)` fügst du beim Laden des Plugins ein Rezept hinzu. `definition` enthält JSON-Text im Format eines Datenpaketrezepts mit vollständigem `type`. Dafür brauchst du `registries`.

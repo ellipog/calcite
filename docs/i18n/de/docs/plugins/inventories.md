@@ -259,6 +259,28 @@ pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? 
 
 Erstelle einen Stern mit `FireworkExplosion` und einer `FireworkShape`. `colors` und `fade_colors` bewahren vorzeichenbehaftete Ganzzahlen, Wiederholungen und Reihenfolge. Lege `has_trail` und `has_twinkle` unabhängig voneinander fest. Eine Rakete kann bis zu 256 Effekte haben. Der Wert `flight_duration` liegt zwischen 0 und 255. Eine normale Rakete erbt 1. Eine leere `Fireworks`-Komponente verwendet 0.
 
+## Plätze eines Behälters speichern {#saving-container-slots}
+
+Übergib die `Items`-Liste einer einzelnen Blockentität an `ItemSlots.read_items`. Der Codec wandelt numerische Platzangaben in ganze Zahlen um. Fehlt `Slot`, gilt 0. Nur die unteren 8 Bit zählen, daher steht `-1b` für Platz 255. Für `minecraft:container` benötigt `ItemSlots.read_container` ein numerisches Feld `slot` und ein eingebettetes Feld `item`. Gib jedes Mal die Kapazität (0–256) an, damit leere Plätze am Ende erhalten bleiben. Beide Leser lehnen fehlerhafte Einträge, doppelte Plätze und Indizes außerhalb des Bereichs ab. Die gesamte Liste muss die Grenzen von 2 MiB für Gegenstands-NBT einhalten.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_slots.{ItemSlots}
+import calcite.items.{new_item}
+import std.nbt.{Tag}
+
+pub fn packed(ctx: RegionCtx, items: Tag) -> List<u8> ! AbiError {
+    let slots = try ItemSlots.read_items(ctx, 27, items)
+    var box = try new_item("shulker_box")
+    try box.set("container", try slots.container(ctx))
+    return try box.build(ctx)
+}
+```
+
+Beginne mit `ItemSlots.empty(size)` oder einer gespeicherten Liste. `get(slot)` liefert eine Kopie oder `none`. Beide Leser behalten gespeicherte Stückzahlen von 1 bis 99 bei, auch wenn die aktuelle Stapelgrenze des Gegenstandstyps niedriger ist. Prüfe einen Stapel vor dem Schreiben mit `build(ctx)`. `set(ctx, slot, stack)` prüft den neuen Stapel vor dem Ersetzen. Mit `none` leerst du den Platz. `items(ctx)` und `container(ctx)` prüfen jeden Stapel und geben nur belegte Plätze in aufsteigender Reihenfolge aus, ohne ins Inventar zu schreiben.
+
+`edit.with_type(ctx, "iron_pickaxe")` erstellt eine geprüfte Kopie mit gleicher Anzahl, explizit gesetzten Werten und zur Entfernung markierten Komponenten. Alle anderen Komponenten erben die Standardwerte des neuen Typs. Das Original bleibt selbst dann unverändert, wenn die Anzahl das neue Limit überschreitet.
+
 ## Stapel ohne SDK erstellen {#building-stacks-without-the-sdk}
 
 | Aufruf | Wirkung | Fehler |

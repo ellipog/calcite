@@ -259,6 +259,28 @@ pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? 
 
 Create a star with `FireworkExplosion` and a `FireworkShape`. Its `colors` and `fade_colors` keep signed integers, duplicates and order. Set `has_trail` and `has_twinkle` independently. A rocket accepts up to 256 effects. Its `flight_duration` is a setting from 0 to 255. An ordinary rocket inherits 1. An empty `Fireworks` component uses 0.
 
+## Saving container slots
+
+Pass the `Items` list of one block entity to `ItemSlots.read_items`. The codec converts numeric slot values to integers. A missing `Slot` means 0. Only the low 8 bits count, so `-1b` means slot 255. For `minecraft:container`, `ItemSlots.read_container` requires a numeric `slot` and a nested `item`. Supply the capacity (0–256) each time to keep trailing empty slots. Both readers reject malformed rows, duplicate slots and out-of-range indices. The whole list must fit the 2 MiB item NBT limits.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_slots.{ItemSlots}
+import calcite.items.{new_item}
+import std.nbt.{Tag}
+
+pub fn packed(ctx: RegionCtx, items: Tag) -> List<u8> ! AbiError {
+    let slots = try ItemSlots.read_items(ctx, 27, items)
+    var box = try new_item("shulker_box")
+    try box.set("container", try slots.container(ctx))
+    return try box.build(ctx)
+}
+```
+
+Start with `ItemSlots.empty(size)` or a saved list. `get(slot)` returns a copy or `none`. Both readers preserve saved counts from 1 to 99 even when the item type’s current stack limit is lower. Use `build(ctx)` to check a stack before writing. `set(ctx, slot, stack)` checks the replacement first. Pass `none` to clear it. `items(ctx)` and `container(ctx)` check each stack and emit only occupied slots in ascending order. Neither writes to an inventory.
+
+Use `edit.with_type(ctx, "iron_pickaxe")` for a checked copy with the same count, explicit values and removals. Other components inherit the new type’s defaults. The original stays intact even if the new count limit rejects the copy.
+
 ## Building stacks without the SDK
 
 | Call | Does | Fails with |

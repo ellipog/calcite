@@ -57,9 +57,10 @@ import std.json.{Json, parse as parse_json}
 import calcite.attrs.{Owner, on, plugin, save}
 import calcite.item_types.{ItemType, register_private_component, retire_item}
 import calcite.item_nbt.{item_bytes, same_item_tag}
-import calcite.items.{Change, ItemEffect, ModelData, Modifier, Tool, ToolRule, ViewerLore, edit_item, new_item}
+import calcite.item_slots.{ItemSlots}
+import calcite.items.{Change, ItemEdit, ItemEffect, ModelData, Modifier, Tool, ToolRule, ViewerLore, edit_item, new_item}
 import calcite.potions.{PotionContents, potion_of}
-import calcite.kit.{Event, Part, Per, decode_record, encode_record, from_bytes, to_bytes}
+import calcite.kit.{Event, Part, Per, decode_record, encode_record, from_bytes, one_tag, to_bytes}
 import calcite.persistent_data.{DataKind, PersistentData}
 import std.nbt.{Tag, decode_any, encode_any, parse_snbt}
 
@@ -957,6 +958,122 @@ fn combat_defaults(ctx: RegionCtx) ! AbiError {
     if let ok(_) = AttackRange.read(ctx, item) { fail bad }
 }
 
+fn exercise_slots(ctx: RegionCtx, charm: ItemEdit) ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+    var source = charm.copy()
+    try source.put_data(ctx, "uses", 11i32)
+    try source.unset("tool")
+    let saved = try source.build(ctx)
+    var pick = try source.with_type(ctx, "iron_pickaxe")
+    let iron = try new_item("iron_pickaxe")
+    let Tag.Int(limit) = try iron.component(ctx, "max_damage") else fail bad
+    assert(pick.item_id() == iron.item_id() and pick.amount() == 1)
+    assert((try pick.component(ctx, "max_damage")) == some(Tag.Int(limit)))
+    let Change.Inherit = try pick.change("max_damage") else fail bad
+    let Change.Removed = try pick.change("tool") else fail bad
+    assert((try pick.component(ctx, "tool")) == none)
+    if let ok(_) = source.with_type(ctx, "smith:unknown") { fail bad }
+    if let ok(_) = source.with_type(ctx, "air") { fail bad }
+    let pair = try new_item("stone", 2)
+    if let ok(_) = pair.with_type(ctx, "smith:charm") { fail bad }
+    assert(pair.amount() == 2 and pair.item_id() == "minecraft:stone")
+
+    // Carry a private component and a removal through an actual nested stack.
+    var inner = try ItemSlots.empty(27)
+    try inner.set(ctx, 2, some(pick.copy()))
+    try pick.reset("tool")
+    assert((try pick.component(ctx, "tool")) != none)
+    assert((try source.build(ctx)) == saved)
+    var box = try new_item("shulker_box")
+    try box.set("container", try inner.container(ctx))
+    let waiting = try edit_item(ctx, nbt("\{id:'minecraft:stick',components:\{'minecraft:profile':\{name:'Alex'\}\},'calcite:inactive_enchantments':\{'minecraft:enchantments':\{'away:ink':2\}\}\}"))
+    let head = try waiting.with_type(ctx, "player_head")
+    var outer = try ItemSlots.empty(256)
+    try outer.set(ctx, 255, some(head.copy()))
+    try outer.set(ctx, 128, some(box))
+    try outer.set(ctx, 127, some(pair.copy()))
+    if let ok = outer.set(ctx, 256, none) { fail bad }
+    if let ok(_) = outer.get(256) { fail bad }
+    var broken = pair.copy()
+    broken.set_amount(0)
+    if let ok = outer.set(ctx, 127, some(broken)) { fail bad }
+    let items = try one_tag(try item_bytes(try outer.items(ctx)))
+    let Tag.List(rows) = items else fail bad
+    assert(rows.len() == 3)
+    for (i, n) in [127i8, -128i8, -1i8].enumerate() {
+        let Tag.Compound(fields) = rows[i] else fail bad
+        assert(fields["Slot"] == Tag.Byte(n))
+    }
+    let shuffled = Tag.List([rows[2].copy(), rows[0].copy(), rows[1].copy()])
+    let restored = try ItemSlots.read_items(ctx, 256, shuffled)
+    let component = try restored.container(ctx)
+    let Tag.List(pairs) = component else fail bad
+    for (i, n) in [127, 128, 255].enumerate() {
+        let Tag.Compound(fields) = pairs[i] else fail bad
+        assert(fields["slot"] == Tag.Int(n))
+    }
+    var back = try ItemSlots.read_container(ctx, 256, component.copy())
+    assert(same_item_tag(try back.items(ctx), items))
+    var changed = try back.get(127) else fail bad
+    changed.set_amount(1)
+    let original = try back.get(127) else fail bad
+    assert(original.amount() == 2)
+    let profile = try back.get(255) else fail bad
+    let Tag.Compound(fields) = try one_tag(try profile.build(ctx)) else fail bad
+    assert(fields.contains("calcite:inactive_enchantments"))
+    assert(same_item_tag(Tag.Compound(fields.copy()), try one_tag(try head.build(ctx))))
+    let nested = try back.get(128) else fail bad
+    let contents = try nested.component(ctx, "container") else fail bad
+    let reopened = try ItemSlots.read_container(ctx, 27, contents)
+    assert(reopened.len() == 27 and (try reopened.get(0)) == none and (try reopened.get(26)) == none)
+    let tool = try reopened.get(2) else fail bad
+    let Change.Removed = try tool.change("tool") else fail bad
+    assert((try tool.component(ctx, "smith:charges")) == some(Tag.Int(3)))
+    assert((try tool.data<RegionCtx, i32>(ctx, "uses")) == some(11i32))
+    try back.set(ctx, 128, none)
+    assert((try back.get(128)) == none and (try restored.get(128)) != none)
+
+    let empty = try ItemSlots.empty(0)
+    assert((try empty.items(ctx)) == Tag.List([]))
+    if let ok(_) = ItemSlots.empty(257) { fail bad }
+    if let ok(_) = ItemSlots.read_container(ctx, 255, component) { fail bad }
+    let mixed = try one_tag(nbt("[\{id:'stone',count:2s\},\{Slot:1,id:'diamond_sword',count:5b\},\{Slot:-1.5d,id:'apple'\}]"))
+    var chest = try ItemSlots.read_items(ctx, 256, mixed)
+    assert((try chest.get(0))!.amount() == 2 and (try chest.get(255))!.item_id() == "minecraft:apple")
+    var swords = (try chest.get(1))!
+    assert(swords.item_id() == "minecraft:diamond_sword" and swords.amount() == 5)
+    if let ok(_) = swords.build(ctx) { fail bad }
+    if let ok(_) = chest.items(ctx) { fail bad }
+    swords.set_amount(1)
+    try chest.set(ctx, 1, some(swords))
+    let repaired = try ItemSlots.read_items(ctx, 256, try chest.items(ctx))
+    assert((try repaired.get(1))!.amount() == 1)
+    let boxed = try ItemSlots.read_container(ctx, 2, try one_tag(nbt("[\{slot:1b,item:\{id:'diamond_sword',count:5L\}\}]")))
+    assert((try boxed.get(1))!.amount() == 5)
+    if let ok(_) = boxed.container(ctx) { fail bad }
+    let bare = try ItemSlots.read_container(ctx, 2, try one_tag(nbt("[\{slot:1,item:'stone'\}]")))
+    let stone = try bare.get(1) else fail bad
+    assert(stone.item_id() == "minecraft:stone" and stone.amount() == 1)
+    for invalid_row in [
+        "[\{Slot:0b,id:'stone'\},\{Slot:0b,id:'apple'\}]",
+        "[\{Slot:0b,id:'stone'\},\{Slot:1b,id:'air'\}]",
+        "[\{Slot:0b,id:'stone',extra:1\}]", "[\{Slot:-1b,id:'stone'\}]",
+        "[\{Slot:'bad',id:'stone'\}]", "[\{id:'stone',count:100\}]", "[\{Slot:0b\}]",
+    ] {
+        let ok(tag) = parse_snbt(String(invalid_row)) else fail bad
+        if let ok(_) = ItemSlots.read_items(ctx, 2, tag) { fail bad }
+    }
+    for invalid_row in [
+        "[\{slot:0,item:'apple'\},\{slot:0,item:'stone'\}]",
+        "[\{slot:0,item:\{id:'stone',count:0\}\}]", "[\{slot:0,item:'stone',extra:1\}]",
+        "[\{slot:'bad',item:'stone'\}]", "[\{slot:-1,item:'stone'\}]", "[\{slot:256,item:'stone'\}]",
+        "[\{slot:1\}]", "[\{item:'stone'\}]", "[1]", "\{\}",
+    ] {
+        let ok(tag) = parse_snbt(String(invalid_row)) else fail bad
+        if let ok(_) = ItemSlots.read_container(ctx, 256, tag) { fail bad }
+    }
+}
+
 fn exercise_editor(ctx: RegionCtx, edge: List<u8>) ! AbiError {
     let bad = AbiError { code: STATUS_BAD_ARGUMENT }
     var plain = try new_item("stone")
@@ -970,6 +1087,7 @@ fn exercise_editor(ctx: RegionCtx, edge: List<u8>) ! AbiError {
     let Tag.Int(start) = try charm.component(ctx, "smith:charges") else fail bad
     try charm.set("smith:charges", Tag.Int(3))
     let saved = try charm.build(ctx)
+    try exercise_slots(ctx, charm)
     var copy = try edit_item(ctx, saved)
     let Tag.Int(left) = try copy.component(ctx, "smith:charges") else fail bad
     if start != 7 or left != 3 or copy.item_id() != "smith:charm" { fail bad }

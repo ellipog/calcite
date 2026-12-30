@@ -259,6 +259,28 @@ pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? 
 
 Skapa en stjärna med `FireworkExplosion` och välj en form med `FireworkShape`. Listorna `colors` och `fade_colors` behåller heltal med tecken, upprepningar och ordning. Ange `has_trail` och `has_twinkle` oberoende av varandra. En raket kan ha upp till 256 effekter. Värdet för `flight_duration` är mellan 0 och 255. En vanlig raket ärver 1. En tom `Fireworks`-komponent använder 0.
 
+## Spara platser i en behållare {#saving-container-slots}
+
+Skicka `Items`-listan från en enskild blockentitet till `ItemSlots.read_items`. Kodeken omvandlar numeriska platsnummer till heltal. Om `Slot` saknas används 0. Bara de 8 lägsta bitarna räknas, så `-1b` betyder plats 255. För `minecraft:container` kräver `ItemSlots.read_container` ett numeriskt `slot` och ett nästlat `item`. Ange kapaciteten (0–256) varje gång så att tomma platser i slutet finns kvar. Båda läsarna avvisar felaktiga poster, dubbla platsnummer och index utanför intervallet. Hela listan måste hålla sig inom gränserna på 2 MiB för föremåls-NBT.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_slots.{ItemSlots}
+import calcite.items.{new_item}
+import std.nbt.{Tag}
+
+pub fn packed(ctx: RegionCtx, items: Tag) -> List<u8> ! AbiError {
+    let slots = try ItemSlots.read_items(ctx, 27, items)
+    var box = try new_item("shulker_box")
+    try box.set("container", try slots.container(ctx))
+    return try box.build(ctx)
+}
+```
+
+Börja med `ItemSlots.empty(size)` eller en sparad lista. `get(slot)` ger en kopia eller `none`. Båda läsarna behåller det sparade antalet om det ligger mellan 1 och 99, även om föremålstypens nuvarande stapelgräns är lägre. Kontrollera stapeln med `build(ctx)` innan du skriver den. `set(ctx, slot, stack)` kontrollerar först den nya stacken. Skicka `none` för att tömma platsen. `items(ctx)` och `container(ctx)` kontrollerar varje stapel och ger bara de upptagna platserna i nummerordning, utan att skriva till inventariet.
+
+`edit.with_type(ctx, "iron_pickaxe")` skapar en kontrollerad kopia med samma antal, uttryckligen angivna värden och markeringar för borttagning. Övriga komponenter ärver den nya typens standardvärden. Originalet förblir oförändrat även om antalet överskrider den nya gränsen.
+
 ## Bygga stackar utan SDK:n {#building-stacks-without-the-sdk}
 
 | Anrop | Gör | Misslyckas med |

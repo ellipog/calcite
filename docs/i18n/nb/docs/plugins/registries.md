@@ -558,6 +558,26 @@ Live-kallene leser filen fra den valgte pakken med høyest prioritet og returner
 
 På en `ItemEdit` støtter `ArmorTrim.set` og `ArmorTrim.read` både navngitte og innebygde oppføringer. Det samme gjelder `set_banner_layers` og `banner_layers`. Innebygde beskrivelser av rustningsdekor bruker `Tag`. Bruk `TrimMaterialRef.set` for en smiingrediens. `set_painting` og `set_pottery_pattern` tar registernøkler. Kall `build` for å kontrollere referansene.
 
+### Plasserte bannere og dekorerte krukker {#placed-banners-and-decorated-pots}
+
+Les innlastede blokker i regionen din eller bruk `whole_world` på serveren. Les før du legger endringer for samme blokk i kø. `PlacedBanner.read` henter grunnfargen fra blokktilstanden og beholder formateringen av navnet og rekkefølgen på mønsterlagene. `DecoratedPot.read` tar et øyeblikksbilde uten å åpne krukken. Begge kan lese lagrede data med `decode(ctx, state, bytes)`.
+
+Sidene `back`, `left`, `right` og `front` følger retningen krukken vender i. Hver side kan ha en `ItemEdit`-mal. En side uten verdi skiller seg fra en side med en murstein. Bruk `pot_decorations(ctx, item)` til å lese de samme sidene på en gjenstand. Dekorasjonene beholder inaktive fortryllelser. Både malene for sidene og stabelen i krukken beholder det lagrede antallet hvis det er mellom 1 og 99, selv om den nåværende stabelgrensen er lavere. Kontroller hver stabel med `build(ctx)` før du skriver den.
+
+`PotContents.Empty` betyr at krukken er tom, `PotContents.Item` viser stabelen i krukken, og `PotContents.Loot` gir byttetabellen og frøet før trekningen. Leseren runder tallverdien i `LootTableSeed` ned og bruker 0 hvis den mangler. Den ser bort fra frøet når `LootTable` mangler.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{DecoratedPot, PlacedBanner}
+
+pub fn describe_pair(ctx: RegionCtx, world: World, flag: BlockPos, vase: BlockPos) -> String ! AbiError {
+    let banner = try PlacedBanner.read(ctx, world, flag)
+    let pot = try DecoratedPot.read(ctx, world, vase)
+    let front = if let side = pot.decorations.front { side.item_id() } else { "-" }
+    return "{banner.base_color} {banner.layers.len()} {front}"
+}
+```
+
 ## Oppskrifter {#recipes}
 
 `recipe_register(name, definition)` legger til en oppskrift mens pluginen lastes inn. `definition` er JSON-tekst i samme format som en oppskrift i en datapack, med hele navnet i `type`. Krever `registries`.

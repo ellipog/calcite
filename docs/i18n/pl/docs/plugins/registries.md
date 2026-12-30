@@ -558,6 +558,26 @@ Wywołania na żywo odczytują plik z wybranej paczki o najwyższym priorytecie.
 
 W `ItemEdit` metody `ArmorTrim.set` i `ArmorTrim.read` obsługują wpisy wskazane nazwą i zdefiniowane bezpośrednio w przedmiocie. Tak samo działają `set_banner_layers` i `banner_layers`. Opisy zdobień osadzone w przedmiocie używają typu `Tag`. Do składnika kowalskiego użyj `TrimMaterialRef.set`. Funkcje `set_painting` i `set_pottery_pattern` przyjmują klucze rejestru. Wywołaj `build`, aby sprawdzić odwołania.
 
+### Ustawione sztandary i zdobione garnki {#placed-banners-and-decorated-pots}
+
+Odczytuj wczytane bloki w swoim regionie lub użyj `whole_world` w kontekście serwera. Zrób to przed dodaniem zmian tego samego bloku do kolejki. `PlacedBanner.read` pobiera kolor tła ze stanu bloku i zachowuje formatowanie nazwy oraz kolejność warstw wzoru. `DecoratedPot.read` tworzy migawkę bez otwierania garnka. Obie metody odczytują zapisane dane za pomocą `decode(ctx, state, bytes)`.
+
+Strony `back`, `left`, `right` i `front` zależą od ustawienia garnka. Każda strona może mieć szablon `ItemEdit`. Brak wartości różni się od jawnie podanej cegły. Użyj `pot_decorations(ctx, item)`, aby odczytać te same strony przedmiotu. Dekoracje zachowują nieaktywne zaklęcia. Zarówno szablony poszczególnych stron, jak i stos w garnku zachowują zapisaną liczbę przedmiotów od 1 do 99, nawet jeśli bieżący limit stosu jest niższy. Przed zapisem sprawdź każdy stos za pomocą `build(ctx)`.
+
+`PotContents.Empty` oznacza pusty garnek, `PotContents.Item` przechowywany stos, a `PotContents.Loot` tabelę łupów z ziarnem przed losowaniem. Wartość liczbowa pola `LootTableSeed` jest zaokrąglana w dół. Jeśli brakuje tego pola, przyjmowana jest wartość 0. W przypadku braku `LootTable` ziarno jest pomijane.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{DecoratedPot, PlacedBanner}
+
+pub fn describe_pair(ctx: RegionCtx, world: World, flag: BlockPos, vase: BlockPos) -> String ! AbiError {
+    let banner = try PlacedBanner.read(ctx, world, flag)
+    let pot = try DecoratedPot.read(ctx, world, vase)
+    let front = if let side = pot.decorations.front { side.item_id() } else { "-" }
+    return "{banner.base_color} {banner.layers.len()} {front}"
+}
+```
+
 ## Receptury {#recipes}
 
 Wywołanie `recipe_register(name, definition)` dodaje recepturę podczas ładowania wtyczki. Argument `definition` to tekst JSON w formacie receptury z paczki danych, z pełnym identyfikatorem w polu `type`. Wywołanie wymaga uprawnienia `registries`.

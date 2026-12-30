@@ -259,6 +259,28 @@ pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? 
 
 Crie uma estrela com `FireworkExplosion` e escolha uma forma com `FireworkShape`. As listas `colors` e `fade_colors` preservam os números inteiros com sinal, as repetições e a ordem. Configure `has_trail` e `has_twinkle` separadamente. Um foguete aceita até 256 efeitos. O valor de `flight_duration` vai de 0 a 255. Um foguete comum herda o valor 1. Um componente `Fireworks` vazio usa 0.
 
+## Salvar os slots de um contêiner {#saving-container-slots}
+
+Passe a lista `Items` de uma única entidade de bloco para `ItemSlots.read_items`. O codec converte os valores numéricos dos slots em inteiros. Se `Slot` estiver ausente, o valor será 0. Só contam os 8 bits menos significativos, então `-1b` indica o slot 255. Para `minecraft:container`, `ItemSlots.read_container` exige um campo numérico `slot` e um `item` aninhado. Informe sempre a capacidade (0–256) para preservar os slots vazios no fim. Os dois leitores rejeitam entradas malformadas, slots duplicados e índices fora do intervalo. A lista inteira deve respeitar os limites de 2 MiB do NBT de itens.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_slots.{ItemSlots}
+import calcite.items.{new_item}
+import std.nbt.{Tag}
+
+pub fn packed(ctx: RegionCtx, items: Tag) -> List<u8> ! AbiError {
+    let slots = try ItemSlots.read_items(ctx, 27, items)
+    var box = try new_item("shulker_box")
+    try box.set("container", try slots.container(ctx))
+    return try box.build(ctx)
+}
+```
+
+Comece com `ItemSlots.empty(size)` ou uma lista salva. `get(slot)` retorna uma cópia ou `none`. Os dois leitores preservam as quantidades salvas de 1 a 99 mesmo quando o limite atual da pilha para o tipo de item é menor. Use `build(ctx)` para validar a pilha antes de gravá-la. `set(ctx, slot, stack)` valida a pilha antes da troca. Passe `none` para esvaziar o slot. `items(ctx)` e `container(ctx)` validam cada pilha e retornam apenas os slots ocupados em ordem crescente, sem gravar no inventário.
+
+`edit.with_type(ctx, "iron_pickaxe")` cria uma cópia validada com a mesma quantidade, os valores explícitos e as marcações de remoção. Os outros componentes herdam os valores padrão do novo tipo. O original fica intacto mesmo se a quantidade exceder o novo limite.
+
 ## Montar pilhas sem o SDK {#building-stacks-without-the-sdk}
 
 | Chamada | Faz | Falha com |

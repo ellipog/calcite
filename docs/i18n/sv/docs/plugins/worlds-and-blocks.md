@@ -372,6 +372,25 @@ Bara genomförda ändringar hos grannarna räknas. I serveromfånget visar `bloc
 
 Funktionen ger `bad_argument` för ogiltigt tillstånd eller ogiltig höjd, `out_of_region` över en regiongräns, `not_found` om en grannchunk inte är inläst eller håller på att laddas ur, och `wrong_phase` i anropet till en leverantör eller i en behörighetskontroll.
 
+## Läsa skyltar {#reading-signs}
+
+`Sign.read(ctx, world, pos)` läser en inläst skylt eller hängande skylt i den aktuella regionen. På servernivå krävs `whole_world`. `Sign.decode(ctx, bytes)` läser en enda sparad sammansatt tagg på högst 1 MiB i valfri `Ctx`. Ögonblicksbilden innehåller `hanging`, `waxed` och `allow_op_features`. Både framsidan `front` och baksidan `back` har en färg `color`, en glödinställning `glowing`, fyra rader i `messages` och ibland även `filtered_messages`. Varje rad behåller den ursprungliga komponenten `component` och oformaterad text i `plain`.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.kit.{Event}
+import calcite.signs.{SignView}
+
+pub fn filtered_first_line(ctx: RegionCtx, e: Event) -> String? ! AbiError {
+    let side = (try SignView.for_command(ctx, e)) else return none
+    return some(side.filtered_lines[0].copy())
+}
+```
+
+I `player_sign_command` läser `SignView.for_command` den klickade sidan på nytt före varje kommando. Ett tidigare kommando kan ha ändrat skylten. Om det tog bort skylten returnerar anropet `none` och resten av kommandona kan fortfarande köras. Händelsen innehåller inte spelarens filterinställning. De sparade flaggorna ger inga rättigheter. Det krävs fortfarande `console` för att ändra kommandot.
+
+`Sign.filtered_side(front)` ger samma vy från en ögonblicksbild. `filtered_lines` innehåller alltid fyra rader. `has_filtered_copy` är bara sant när den här sidan har en giltig lista i `filtered_messages`. Om listan saknas eller har fel format hämtas alla fyra raderna från `messages` på samma sida.
+
 ## Lägereldar {#campfires}
 
 `Campfire.read` läser en vanlig lägereld eller en själslägereld en gång i den aktuella regionen eller på servern med `whole_world`. Föremålskodeken kontrollerar varje stapel. Använd `slots` för att se alla fyra platserna eller `slot(index)` för att kontrollera ett index från 0 till 3. En tom plats har `item == none` men kan ha kvar tickvärden i `elapsed` och `total`. Ändringar i en `ItemEdit` i ögonblicksbilden lämnar blocket orört.

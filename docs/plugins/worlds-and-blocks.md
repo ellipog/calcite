@@ -372,6 +372,25 @@ Only committed neighbors count. In the server scope `block_get` shows a block th
 
 It returns `bad_argument` for an invalid state or height, `out_of_region` across a region's edge, `not_found` where a neighboring chunk isn't loaded or is being unloaded, and `wrong_phase` in a provider's call or a permission check.
 
+## Reading signs
+
+`Sign.read(ctx, world, pos)` reads a loaded sign or hanging sign in this region, or on the server with `whole_world`. `Sign.decode(ctx, bytes)` reads one saved compound up to 1 MiB in any `Ctx`. The snapshot includes `hanging`, `waxed` and `allow_op_features`. Both `front` and `back` give the dye `color`, `glowing`, four `messages` and optional `filtered_messages`. Each line keeps the original `component` and its `plain` text.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.kit.{Event}
+import calcite.signs.{SignView}
+
+pub fn filtered_first_line(ctx: RegionCtx, e: Event) -> String? ! AbiError {
+    let side = (try SignView.for_command(ctx, e)) else return none
+    return some(side.filtered_lines[0].copy())
+}
+```
+
+In `player_sign_command`, `SignView.for_command` reads the clicked side again before each command. An earlier command may have changed the sign. If it removed the sign, the call returns `none` and the remaining commands can still run. The event omits the player’s filtering preference. The saved flags grant no rights. Changing the command still requires `console`.
+
+`Sign.filtered_side(front)` gives the same view from a snapshot. `filtered_lines` always has four lines. `has_filtered_copy` is true only when this side has a valid `filtered_messages` list. If the list is missing or malformed, all four lines come from this side’s `messages`.
+
 ## Campfires
 
 `Campfire.read` reads a regular or soul campfire once in the current region, or on the server with `whole_world`. It checks each stack with the item codec. Use `slots` to inspect all four positions, or `slot(index)` for a checked index from 0 to 3. An empty position has `item == none` and can still have `elapsed` and `total` ticks. Editing an `ItemEdit` in the snapshot leaves the block alone.
