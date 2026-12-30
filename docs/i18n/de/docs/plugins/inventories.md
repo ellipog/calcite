@@ -117,6 +117,10 @@ pub fn parry(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
 
 Mit `change` prüfst du die Änderungen am Stapel. `component` liest den tatsächlich geltenden Wert aus. `unset` blendet einen Standardwert aus, `reset` stellt ihn wieder her und `copy_component` überträgt einen einzelnen aufgelösten Wert. Mit `set` kannst du jede speicherbare Komponente auf einen Wert setzen, den ihr Codec akzeptiert. Die Regeln von `Tool` bestimmen Abbaugeschwindigkeit und Beute getrennt voneinander in der angegebenen Reihenfolge. `modifier` ersetzt den Eintrag für eine Kombination aus Attribut und ID. `on_consume` hängt einen Effekt an.
 
+Ab API 1.142 liefert `components(ctx)` ([`item_defaults`](api/inventory.md#item_defaults)) alle wirksamen Werte einschließlich der geerbten. `item_defaults` liefert `wrong_phase` in `on_load`, sowohl beim ersten Laden als auch beim erneuten Laden des Plugins. `changed_keys()` listet nur Änderungen auf, auch entfernte Komponenten. `overridden` prüft, ob der Wert vom Standard abweicht.
+
+`with_changes` kopiert die gewählten Änderungen in einen neuen Stapel und prüft das gesamte Ergebnis. Der Filter erhält vollständige IDs. Wählst du `minecraft:enchantments` oder `minecraft:stored_enchantments` aus, werden auch die inaktiven Verzauberungen der jeweiligen Komponente kopiert. `matches_without` ignoriert die aufgeführten Komponenten und bei `true` als letztem Argument auch die Anzahl. Enthält die Liste eine unbekannte Komponente, gibt `matches_without` den Fehler `not_found` zurück. Gegenstandstyp und inaktive Verzauberungen zählen immer.
+
 `parry` setzt die normale maximale Reichweite auf vier Blöcke und halbiert beim Blocken den Schaden von Treffern, die die Bedingungen erfüllen. Ein Gegenstand ohne `attack_range` nutzt die `entity_interaction_range` des Spielers. Nach `parry` gelten die Werte der Komponente, mit einem Rand von 0.3 um die Entität und einer Reichweite von 5 im Kreativmodus. `read` berücksichtigt geerbte Werte und gibt bei einer fehlenden Komponente `none` zurück. `set` ersetzt nur diese Komponente. Alle passenden Regeln in `damage_reductions` gelten der Reihe nach. Eine leere Liste blockt keinen Schaden. Verwende für `types` oder `bypassed_by` ein `RegistrySet` mit `REGISTRY_DAMAGE_TYPE`, für die Abnutzung des Gegenstands `BlockingWear` und für Geräusche `SoundEvent`.
 
 `put_data` und `put_tag` speichern für den Client sichtbare `custom_data` in einem Namensraum. Verlass dich bei Ladungen oder Eigentumsfragen nie auf diese Daten. Private Komponenten bleiben auf dem Server, können aber von anderen Server-Plugins gelesen werden.
@@ -274,6 +278,28 @@ pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? 
 ```
 
 Erstelle einen Stern mit `FireworkExplosion` und einer `FireworkShape`. `colors` und `fade_colors` bewahren vorzeichenbehaftete Ganzzahlen, Wiederholungen und Reihenfolge. Lege `has_trail` und `has_twinkle` unabhängig voneinander fest. Eine Rakete kann bis zu 256 Effekte haben. Der Wert `flight_duration` liegt zwischen 0 und 255. Eine normale Rakete erbt 1. Eine leere `Fireworks`-Komponente verwendet 0.
+
+## Plätze eines Behälters speichern {#saving-container-slots}
+
+Übergib die `Items`-Liste einer einzelnen Blockentität an `ItemSlots.read_items`. Der Codec wandelt numerische Platzangaben in ganze Zahlen um. Fehlt `Slot`, gilt 0. Nur die unteren 8 Bit zählen, daher steht `-1b` für Platz 255. Für `minecraft:container` benötigt `ItemSlots.read_container` ein numerisches Feld `slot` und ein eingebettetes Feld `item`. Gib jedes Mal die Kapazität (0–256) an, damit leere Plätze am Ende erhalten bleiben. Beide Leser lehnen fehlerhafte Einträge, doppelte Plätze und Indizes außerhalb des Bereichs ab. Die gesamte Liste muss die Grenzen von 2 MiB für Gegenstands-NBT einhalten.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_slots.{ItemSlots}
+import calcite.items.{new_item}
+import std.nbt.{Tag}
+
+pub fn packed(ctx: RegionCtx, items: Tag) -> List<u8> ! AbiError {
+    let slots = try ItemSlots.read_items(ctx, 27, items)
+    var box = try new_item("shulker_box")
+    try box.set("container", try slots.container(ctx))
+    return try box.build(ctx)
+}
+```
+
+Beginne mit `ItemSlots.empty(size)` oder einer gespeicherten Liste. `get(slot)` liefert eine Kopie oder `none`. Beide Leser behalten gespeicherte Stückzahlen von 1 bis 99 bei, auch wenn die aktuelle Stapelgrenze des Gegenstandstyps niedriger ist. Prüfe einen Stapel vor dem Schreiben mit `build(ctx)`. `set(ctx, slot, stack)` prüft den neuen Stapel vor dem Ersetzen. Mit `none` leerst du den Platz. `items(ctx)` und `container(ctx)` prüfen jeden Stapel und geben nur belegte Plätze in aufsteigender Reihenfolge aus, ohne ins Inventar zu schreiben.
+
+`edit.with_type(ctx, "iron_pickaxe")` erstellt eine geprüfte Kopie mit gleicher Anzahl, explizit gesetzten Werten und zur Entfernung markierten Komponenten. Alle anderen Komponenten erben die Standardwerte des neuen Typs. Das Original bleibt selbst dann unverändert, wenn die Anzahl das neue Limit überschreitet.
 
 ## Stapel ohne SDK erstellen {#building-stacks-without-the-sdk}
 

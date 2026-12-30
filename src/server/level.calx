@@ -80,10 +80,10 @@ import server.pregen.{Holds}
 import server.sending.{ChunkReveal, Compressed, Hiding, PendingChunk, SectionReveal, compact_sky, encode_chunk_packet, section_reveal, side_sky}
 import server.entity_io.{EntityDone, EntityFlush, EntityGate, EntityJobs}
 import server.holding.{PASSED}
-import storage.chunk.{Blending, ChunkData, ChunkRest, HeldStart, PackedRest, RestStore, Retrogen, SavedTick, StructureIndex, Upgrade, held_start, packed_block_entities, packed_block_entity_stubs, packed_block_entity_at}
+import storage.chunk.{Blending, ChunkData, ChunkRest, HeldStart, PackedRest, RestStore, Retrogen, SavedTick, StructureIndex, Upgrade, held_start, packed_block_entities, packed_block_entity_stubs, packed_block_entity_at, piece_box}
 import storage.level.{VANILLA_FEATURES}
 import storage.world.{read_gzipped}
-import std.bytes.{put_u32_le}
+import std.bytes.{put_i32_le, put_u32_le}
 import std.crypto.{random_bytes}
 import std.env.{variable}
 import std.fs.{is_file, read as read_file}
@@ -103,7 +103,7 @@ import world.block_flags.{FLUID_RANDOMLY_TICKING, RANDOMLY_TICKING}
 import world.blocks.{STATE_COUNT}
 import world.callbacks.{BLOCK_DATA, BLOCK_FIT, HolderAsk, HolderUse, ITEM_DISPENSED}
 import world.callbacks.{BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_NEIGHBOR, BLOCK_OPEN, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, BLOCK_TICK, BlockAsk, DropAsk, NO_ORIENTATION}
-import plugin.abi_v1.{REGISTRY_BLOCK_ENTITY_TYPE}
+import plugin.abi_v1.{REGISTRY_BLOCK_ENTITY_TYPE, STATUS_BUDGET_EXCEEDED, STATUS_NOT_FOUND}
 import plugin.mining_views.{CAUSE_BLAST as SHOWN_BLAST, CAUSE_PISTON as SHOWN_PISTON, PresentationCause, PresentationEdits, Presentation, VIEW_CONCEALED, VIEW_FAKE, VIEW_REAL}
 import plugin.filters.{KindSet}
 import plugin.registries.{Def as PluginDef, PluginRegistries}
@@ -199,7 +199,7 @@ import world.natural.{Mobs, SpawnLevel, Spawner, StartAt, StructureSpawns, raw_b
 import world.orientation.{Orientation, initial_orientation as initial_orientation_of, with_front_of}
 import server.listener_index.{ENTITY_LISTENER_REACH, ListenerIndex}
 import server.listeners.{Listeners}
-import world.by_place.{ByPlace}
+import world.by_place.{ByPlace, KeptPlaces}
 import world.pos.{BlockPos, ChunkPos, pack_chunk}
 import world.spawn.{respawn_pos_in_cave_live, respawn_pos_live, standing_y_live}
 import world.tickets.{FULL_LEVEL, Holders, REFERENCES_LEVEL, Ticket, TicketStorage, TicketType}
@@ -4062,6 +4062,34 @@ fn check_hopper_unload(recorded: bool) {
     assert(level.hopper_sleep.len() == 1 and level.hopper_sleep.contains(stay.pack()))
 }
 
+// What each kind of block entity keeps unsaved goes with its own chunk, and the next chunk's stays.
+@test
+fn unloaded_block_entities_forget_what_they_kept() {
+    var level = Level.new(0, 0)
+    let gone = BlockPos { x: 15, y: 8, z: 3 }
+    let stay = BlockPos { x: 16, y: 8, z: 3 }
+    for pos in [gone, stay] {
+        level.set_recipe_hint(pos.x, pos.y, pos.z, String("test:stone"))
+        level.set_beacon(pos.x, pos.y, pos.z, BeaconState { last_check_y: 5 })
+        level.set_conduit(pos.x, pos.y, pos.z, ConduitState())
+        level.untracked_outputs.insert(pos.pack(), Tag.Int(1))
+        level.brewing.insert(pos.pack(), BrewingState { hint: some("test:brew") })
+        // As a stand's tick takes it and puts it back.
+        let brewed = level.take_brewing(pos.pack())
+        assert(brewed.hint == some("test:brew") and level.take_brewing(pos.pack()).hint == none)
+        level.brewing.insert(pos.pack(), brewed)
+    }
+    level.drop_tickers(gone.chunk().pack())
+    for (pos, held) in [(gone, false), (stay, true)] {
+        let p = pos.pack()
+        assert(level.recipe_hints.contains(p) == held, "recipe at {pos.x}")
+        assert(level.beacons.contains(p) == held, "beacon at {pos.x}")
+        assert(level.conduits.contains(p) == held, "conduit at {pos.x}")
+        assert(level.untracked_outputs.contains(p) == held, "output at {pos.x}")
+        assert(level.brewing.contains(p) == held, "brew at {pos.x}")
+    }
+}
+
 @test
 fn waking_hoppers_drop_their_other_watch() {
     var level = Level.new(0, 0)
@@ -5850,16 +5878,16 @@ pub struct Level {
     next_openers: u64 = 1
     // What each beacon's block entity keeps unsaved, by its place, packed, which goes with it
     // (D520).
-    beacons: Map<i64, BeaconState> = Map<i64, BeaconState>()
+    beacons: KeptPlaces<BeaconState> = KeptPlaces<BeaconState>()
     // What each conduit's block entity keeps unsaved, by its place, packed, which goes with it
     // (CAL-465).
-    conduits: Map<i64, ConduitState> = Map<i64, ConduitState>()
+    conduits: KeptPlaces<ConduitState> = KeptPlaces<ConduitState>()
     /// The last output of each command block that doesn't track its output, by its place, packed,
     /// which `Searge` sets and `save` leaves out, there for when it tracks it again (CAL-1159).
-    pub untracked_outputs: Map<i64, Tag> = Map<i64, Tag>()
+    pub untracked_outputs: KeptPlaces<Tag> = KeptPlaces<Tag>()
     // What each brewing stand's block entity keeps unsaved, by its place, packed, which goes with
     // it (CAL-337).
-    brewing: Map<i64, BrewingState> = Map<i64, BrewingState>()
+    brewing: KeptPlaces<BrewingState> = KeptPlaces<BrewingState>()
     pub watch_brews: bool = false
     pub brew_policy_epoch: u64 = 0
     pub watch_brew_starts: bool = false
@@ -5876,7 +5904,7 @@ pub struct Level {
     // The recipe each furnace's block entity, and each lit campfire's ticker, last cooked by, by
     // its place, packed, `RecipeManager.CachedCheck`'s `lastRecipe`, unsaved, which goes with the
     // block entity, its chunk's unloading and, a campfire's, any new ticker (CAL-711).
-    recipe_hints: Map<i64, String> = Map<i64, String>()
+    recipe_hints: KeptPlaces<String> = KeptPlaces<String>()
     cooking_book: Shared<Loot>? = none
     cooking_examples: Map<u32, (String, Tag, i64)> = Map<u32, (String, Tag, i64)>()
     tickers: List<Ticker> = List<Ticker>()
@@ -6131,6 +6159,30 @@ pub fn parse_check_terrain(raw: String?) -> bool {
 
 fn terrain_check_env() -> bool {
     return parse_check_terrain(variable("CALCITE_CHECK_TERRAIN"))
+}
+
+// Read kinds on demand so every loaded chunk doesn't have to hold a second
+// list of strings. Match the index's choice and order of children with boxes.
+fn plugin_piece_names(saved: Tag?, id: String, room: usize) -> (List<String>, usize) ! i32 {
+    var names = List<String>()
+    var size = 0usize
+    let data = saved else return (names, size)
+    let Tag.Compound(root) = data else return (names, size)
+    let Tag.Compound(starts) = root.find("starts") else return (names, size)
+    let Tag.Compound(start) = starts.find(id) else return (names, size)
+    let Tag.List(children) = start.find("Children") else return (names, size)
+    for child in children {
+        let Tag.Compound(fields) = child else continue
+        if piece_box(fields) == none { continue }
+        if let Tag.Str(kind) = fields.find("id") {
+            if kind.len() > room - size { fail STATUS_BUDGET_EXCEEDED }
+            size += kind.len()
+            names.push(kind.copy())
+        } else {
+            names.push(String())
+        }
+    }
+    return (names, size)
 }
 
 impl Level {
@@ -21407,8 +21459,7 @@ impl Level {
         if loot.value.epoch != example.2 {
             return none
         }
-        let hint = self.recipe_hints.find(pos.pack()) else return none
-        if hint != example.0 {
+        if not (self.recipe_hints.look(pos.pack(), |hint| hint == example.0) ?? false) {
             return none
         }
         let chunk = self.columns.block_entities.find(pos.chunk().pack()) else return none
@@ -21929,9 +21980,15 @@ impl Level {
         let saved = self.block_entity_tag(pos.x, pos.y, pos.z) else return none
         var hint: String? = none
         if not first {
-            if let previous = self.brewing.find(pos.pack()) { hint = previous.hint.copy() }
+            if let last = self.brewing.look(pos.pack(), |previous| previous.hint.copy()) { hint = last }
         }
         return offer_brew(loot.value, saved, hint, finishing)
+    }
+
+    // What the stand at `p` keeps, to be put back once it has ticked. Its place stays known
+    // meanwhile, so a stand that brews doesn't leave its chunk's places and join them each tick.
+    fn take_brewing(mut self, p: i64) -> BrewingState {
+        return self.brewing.change(p, BrewingState.take) ?? BrewingState()
     }
 
     // A brew callback can queue writes, but they run after this tick,
@@ -21940,13 +21997,16 @@ impl Level {
         let shared = self.env.copy() else return
         let Env { facts: f, .. } = shared.value
         let p = BlockPos { x: x, y: y, z: z }.pack()
-        let brewed = self.brewing.remove(p) ?? BrewingState()
+        let brewed = self.take_brewing(p)
         let first = self.resumed_first
         let had = self.dropped.len()
         let policy = self.brew_policy_epoch
         match brewing_tick(f, mut self, state, x, y, z, brewed, first, true, some(decision), policy) {
             ok((after, _)) => self.brewing.insert(p, after),
-            err(thrown) => self.report(thrown.message),
+            err(thrown) => {
+                _ = self.brewing.remove(p)
+                self.report(thrown.message)
+            },
         }
         self.stopped_for_drops = self.dropped.len() > had
     }
@@ -22547,7 +22607,7 @@ impl Level {
                 }
                 let had = self.dropped.len()
                 // `BrewingStandBlockEntity.serverTick` (CAL-337), apart as a furnace's is.
-                let brewed = self.brewing.remove(p) ?? BrewingState()
+                let brewed = self.take_brewing(p)
                 let watched = self.watch_brews
                 let policy = self.brew_policy_epoch
                 match brewing_tick(f, mut self, state, t.pos.x, t.pos.y, t.pos.z, brewed, t.first, watched, none, policy) {
@@ -22557,7 +22617,10 @@ impl Level {
                         }
                         self.brewing.insert(p, after)
                     },
-                    err(thrown) => self.report(thrown.message),
+                    err(thrown) => {
+                        _ = self.brewing.remove(p)
+                        self.report(thrown.message)
+                    },
                 }
                 // A newly charged stand has computed the actual cook time,
                 // including this fuel's speed and any loot-context draws.
@@ -23272,6 +23335,11 @@ impl Level {
         // cooked by (CAL-711), its beacons', conduits', brewing stands', gateways', signs',
         // brushables', test blocks', hoppers' and command blocks' untracked outputs, as the ones
         // read when it loads again are new (CAL-771, CAL-1159).
+        self.recipe_hints.remove_chunk(k)
+        self.beacons.remove_chunk(k)
+        self.conduits.remove_chunk(k)
+        self.untracked_outputs.remove_chunk(k)
+        self.brewing.remove_chunk(k)
         var kept_by = List<i64>()
         if not self.spawner_aliases.is_empty() {
             for (p, _) in self.spawner_aliases {
@@ -23287,43 +23355,8 @@ impl Level {
                 }
             }
         }
-        if not self.recipe_hints.is_empty() {
-            for (p, _) in self.recipe_hints {
-                if BlockPos.unpack(p).chunk().pack() == k {
-                    kept_by.push(p)
-                }
-            }
-        }
         if not self.hearts.is_empty() {
             for (p, _) in self.hearts {
-                if BlockPos.unpack(p).chunk().pack() == k {
-                    kept_by.push(p)
-                }
-            }
-        }
-        if not self.beacons.is_empty() {
-            for (p, _) in self.beacons {
-                if BlockPos.unpack(p).chunk().pack() == k {
-                    kept_by.push(p)
-                }
-            }
-        }
-        if not self.conduits.is_empty() {
-            for (p, _) in self.conduits {
-                if BlockPos.unpack(p).chunk().pack() == k {
-                    kept_by.push(p)
-                }
-            }
-        }
-        if not self.untracked_outputs.is_empty() {
-            for (p, _) in self.untracked_outputs {
-                if BlockPos.unpack(p).chunk().pack() == k {
-                    kept_by.push(p)
-                }
-            }
-        }
-        if not self.brewing.is_empty() {
-            for (p, _) in self.brewing {
                 if BlockPos.unpack(p).chunk().pack() == k {
                     kept_by.push(p)
                 }
@@ -32805,6 +32838,42 @@ impl Level {
         return self.saved_snapshot(k)
     }
 
+    /// The valid starts owned by this full chunk, in the order of its index. Never follow
+    /// References here. Looking up those other starts can ticket chunks and wait for generation.
+    pub fn plugin_structure_starts(self, pos: ChunkPos) -> List<u8> ! i32 {
+        if not self.full(pos) { fail STATUS_NOT_FOUND }
+        var out = List<u8>()
+        put_i32_le(mut out, pos.x)
+        put_i32_le(mut out, pos.z)
+        let index = self.columns.rests.index.find(pos.pack()) else return out
+        if index.starts.is_empty() { return out }
+        let saved = self.columns.rests.structures(pos.pack())
+        for start in index.starts {
+            let count = start.pieces.value.len() / 6
+            if start.whole == none or count == 0 { continue }
+            let room = 65536usize - out.len()
+            let size = start.structure.len()
+            if room < 16 or size > room - 16 or count > (room - 16 - size) / 32 {
+                fail STATUS_BUDGET_EXCEEDED
+            }
+            let fixed = 16 + size + count * 32
+            let (kinds, total) = try plugin_piece_names(saved, start.structure, room - fixed)
+            put_u32_le(mut out, u32.wrap(fixed - 4 + total))
+            put_u32_le(mut out, u32.wrap(size))
+            put_i32_le(mut out, start.references)
+            put_u32_le(mut out, u32.wrap(count))
+            out.extend(start.structure.to_bytes())
+            for i in 0..count {
+                let bytes = if i < kinds.len() { kinds[i].len() } else { 0usize }
+                put_u32_le(mut out, u32.wrap(28 + bytes))
+                put_u32_le(mut out, u32.wrap(bytes))
+                for j in 0usize..6usize { put_i32_le(mut out, start.pieces.value[i * 6 + j]) }
+                if bytes > 0 { out.extend(kinds[i].to_bytes()) }
+            }
+        }
+        return out
+    }
+
     pub fn plugin_chunk_nbt(self, pos: ChunkPos, unloading: bool = false) -> List<u8>? {
         if not unloading and not self.full(pos) { return none }
         let context = self.context.copy() else return none
@@ -36335,13 +36404,73 @@ fn override_test_rest(refs: own JavaHashMap<String, Tag>, starts: own JavaHashMa
 }
 
 // A saved start of one piece in the box `bb`.
-fn override_test_start(bb: List<i32>) -> Tag {
+fn override_test_start(bb: List<i32>, kind: str = "") -> Tag {
     var piece = JavaHashMap<String, Tag>()
+    if kind != "" { piece.insert("id", Tag.Str(String(kind))) }
     piece.insert("BB", Tag.IntArray(bb.copy()))
     var start = JavaHashMap<String, Tag>()
     start.insert("references", Tag.Int(0))
     start.insert("Children", Tag.List([Tag.Compound(piece)]))
     return Tag.Compound(start)
+}
+
+@test
+fn plugin_starts_read_only_the_full_chunks_own_index() {
+    let pos = ChunkPos { x: -1, z: 2 }
+    let far = ChunkPos { x: 87, z: 98 }
+    var level = held_spawn_lookup_level(pos.pack())
+    let before = level.asked_chunks.slots()
+    let pending = level.reads_waiting()
+    var expected = List<u8>()
+    put_i32_le(mut expected, pos.x)
+    put_i32_le(mut expected, pos.z)
+    assert(level.plugin_structure_starts(pos)! == expected)
+    let id = String("minecraft:swamp_hut")
+    var refs = JavaHashMap<String, Tag>()
+    refs.insert(id.copy(), Tag.LongArray([far.pack()]))
+    var starts = JavaHashMap<String, Tag>()
+    starts.insert("missing:pieces", Tag.Compound(JavaHashMap<String, Tag>()))
+    let kind = String("minecraft:teh")
+    starts.insert(id.copy(), override_test_start([-1, 67, 41, -20, 60, 28], "minecraft:teh"))
+    level.columns.rests.put(pos.pack(), PackedRest.of(override_test_rest(refs, starts)))
+    put_u32_le(mut expected, u32.wrap(44 + id.len() + kind.len()))
+    put_u32_le(mut expected, u32.wrap(id.len()))
+    put_i32_le(mut expected, 0)
+    put_u32_le(mut expected, 1)
+    expected.extend(id.to_bytes())
+    put_u32_le(mut expected, u32.wrap(28 + kind.len()))
+    put_u32_le(mut expected, u32.wrap(kind.len()))
+    for n in [-20, 60, 28, -1, 67, 41] { put_i32_le(mut expected, n) }
+    expected.extend(kind.to_bytes())
+    assert(level.plugin_structure_starts(pos)! == expected)
+    assert(level.plugin_structure_starts(pos)! == expected)
+    let err(missing) = level.plugin_structure_starts(far) else panic("read a missing chunk")
+    assert(missing == STATUS_NOT_FOUND)
+    assert(not level.has_structure_reads() and level.pending_structure_reads.is_empty())
+    assert(level.fetched_starts_read.is_empty() and level.loading_starts.is_empty())
+    assert(level.reads_waiting() == pending and not level.full(far))
+    assert(level.asks.is_empty() and not level.waiting_terrain() and not level.terrain_pending())
+    for i in 0usize..12usize { assert(level.asked_chunks.slots()[i] == before[i]) }
+}
+
+@test
+fn plugin_starts_fit_exactly_or_fail_as_a_whole() {
+    let pos = ChunkPos { x: 0, z: 0 }
+    var level = held_spawn_lookup_level(pos.pack())
+    // Two coordinates, a 16-byte header, an 8-byte ID and 2047 unnamed pieces.
+    var pieces = List<i32>()
+    for _ in 0..2047 { pieces.extend([0, 0, 0, 1, 1, 1]) }
+    var start = HeldStart { structure: String("test:abc"), references: 7, pieces: Shared(pieces), whole: some([0, 0, 0, 1, 1, 1]) }
+    level.columns.rests.index.insert(pos.pack(), StructureIndex { starts: [start.copy()] })
+    assert(level.plugin_structure_starts(pos)!.len() == 65536)
+    start.structure.push_str("6")
+    level.columns.rests.index.insert(pos.pack(), StructureIndex { starts: [start.copy()] })
+    let err(large) = level.plugin_structure_starts(pos) else panic("truncated an oversized start")
+    assert(large == STATUS_BUDGET_EXCEEDED)
+    let small = held_start(String("test:small"), override_test_start([0, 0, 0, 1, 1, 1]))
+    level.columns.rests.index.insert(pos.pack(), StructureIndex { starts: [small, start] })
+    let err(partial) = level.plugin_structure_starts(pos) else panic("returned only the first start")
+    assert(partial == STATUS_BUDGET_EXCEEDED)
 }
 
 @test
@@ -42411,10 +42540,7 @@ impl BlockLevel for Level {
     }
 
     fn recipe_hint(self, x: i32, y: i32, z: i32) -> String? {
-        if let id = self.recipe_hints.find(BlockPos { x: x, y: y, z: z }.pack()) {
-            return some(id.copy())
-        }
-        return none
+        return self.recipe_hints.get(BlockPos { x: x, y: y, z: z }.pack())
     }
 
     fn remember_cooking(mut self, state: u32, recipe: String, items: Tag, epoch: i64) {

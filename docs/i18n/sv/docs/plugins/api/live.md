@@ -2874,3 +2874,22 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Z. |
 
 Resultat: `bytes`. En struktur med samma nycklar som `live_environment` ger.
+
+## live_entity_sounds
+
+Läser ljuden även om entiteten är tyst. Uppslaget spelar inte upp något, ändrar inget tillstånd och förbrukar inga slumptal. `ambient` följer det aktuella tillståndet och ger det vanliga ljudet när valet annars skulle vara slumpmässigt.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 521 | 1.143 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En aktiv entitet. |
+| `damage` | `str` | Skadetypen för spelarens skadeljud och kontrollen av vargens rustning. En okänd typ ger `not_found`. |
+
+Resultat: `bytes`. En sammansatt NBT-tagg innehåller alltid `source` (Int, ett värde från `SoundSource`), `step_from_block` (Byte, 0 eller 1) och ljud-ID:na `swim`, `splash`, `fast_splash` (String). Valfria ID:n av typen String är `small_fall`, `big_fall`, `hurt`, `death`, `step`, `ambient`, `celebrate`, `bucket`. Otillgängliga eller avstängda ljud utelämnas. När `step` saknas betyder 1 att blocket under fötterna avgör ljudet och 0 att det inte finns något vanligt stegljud. Bara mobbar har `volume` (Float) och `ambient_interval` (Int, i tick). En skyltdocka har inget av fälten. Ignorera okända nycklar som läggs till senare.

@@ -117,6 +117,10 @@ In one region callback, pass the current slot from `inventory_get` to `spend`. O
 
 `change` inspects the patch. `component` reads the effective value. `unset` masks a default, `reset` restores it, and `copy_component` transfers one resolved value. Use `set` for any saved component its codec accepts. `Tool` rules resolve speed and drops separately in order. `modifier` replaces one attribute and ID pair. `on_consume` appends an effect.
 
+With API 1.142, `components(ctx)` ([`item_defaults`](api/inventory.md#item_defaults)) returns all effective values, including inherited ones. `item_defaults` returns `wrong_phase` in `on_load`, both on the first load and on plugin reload. `changed_keys()` lists just the edits, including removals. `overridden` checks whether the value differs from the default.
+
+`with_changes` copies selected edits into a new stack and checks the whole result. The filter gets full IDs. Selecting `minecraft:enchantments` or `minecraft:stored_enchantments` also copies the inactive enchantments for that component. `matches_without` ignores the listed components and, with a final `true`, the count. If the list names an unknown component, `matches_without` returns `not_found`. Item type and inactive enchantments still count.
+
 `parry` sets the normal maximum reach to four blocks and halves the damage of eligible hits while blocking. An item without `attack_range` uses the player's `entity_interaction_range`. After `parry` it uses the component's values instead, with a hitbox margin of 0.3 and a creative reach of 5. `read` includes inherited values and returns `none` for an absent component. `set` replaces just that component. All matching rules in `damage_reductions` contribute in order. An empty list blocks no damage. Use a `RegistrySet` of `REGISTRY_DAMAGE_TYPE` for `types` or `bypassed_by`, `BlockingWear` for item wear and `SoundEvent` for sounds.
 
 `put_data` and `put_tag` store namespaced, client-visible `custom_data`. Never trust it for charges or ownership. A private component stays on the server and is readable by other server plugins.
@@ -274,6 +278,28 @@ pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? 
 ```
 
 Create a star with `FireworkExplosion` and a `FireworkShape`. Its `colors` and `fade_colors` keep signed integers, duplicates and order. Set `has_trail` and `has_twinkle` independently. A rocket accepts up to 256 effects. Its `flight_duration` is a setting from 0 to 255. An ordinary rocket inherits 1. An empty `Fireworks` component uses 0.
+
+## Saving container slots
+
+Pass the `Items` list of one block entity to `ItemSlots.read_items`. The codec converts numeric slot values to integers. A missing `Slot` means 0. Only the low 8 bits count, so `-1b` means slot 255. For `minecraft:container`, `ItemSlots.read_container` requires a numeric `slot` and a nested `item`. Supply the capacity (0–256) each time to keep trailing empty slots. Both readers reject malformed rows, duplicate slots and out-of-range indices. The whole list must fit the 2 MiB item NBT limits.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_slots.{ItemSlots}
+import calcite.items.{new_item}
+import std.nbt.{Tag}
+
+pub fn packed(ctx: RegionCtx, items: Tag) -> List<u8> ! AbiError {
+    let slots = try ItemSlots.read_items(ctx, 27, items)
+    var box = try new_item("shulker_box")
+    try box.set("container", try slots.container(ctx))
+    return try box.build(ctx)
+}
+```
+
+Start with `ItemSlots.empty(size)` or a saved list. `get(slot)` returns a copy or `none`. Both readers preserve saved counts from 1 to 99 even when the item type’s current stack limit is lower. Use `build(ctx)` to check a stack before writing. `set(ctx, slot, stack)` checks the replacement first. Pass `none` to clear it. `items(ctx)` and `container(ctx)` check each stack and emit only occupied slots in ascending order. Neither writes to an inventory.
+
+Use `edit.with_type(ctx, "iron_pickaxe")` for a checked copy with the same count, explicit values and removals. Other components inherit the new type’s defaults. The original stays intact even if the new count limit rejects the copy.
 
 ## Building stacks without the SDK
 

@@ -126,6 +126,8 @@ import world.advancements.{Advancements}
 import world.attributes.{broken}
 import world.crafting.{crafting_remainder_item}
 import world.digging.{mend_damage, mend_plan}
+import world.enchanting.{Enchanting, enchanting_of}
+import world.enchanting_table.{enchantable_value}
 import world.inventory.{Inventory}
 import world.menu.{Clicker, add_item, count_of, offer_price, same_held_components}
 import world.blocks.{STATE_COUNT}
@@ -775,6 +777,9 @@ pub interface LentWorlds {
     }
     fn biome_count(self, dim: usize) -> u32 {
         return 0
+    }
+    fn structure_starts(self, dim: usize, cx: i32, cz: i32) -> List<u8> ! i32 {
+        fail STATUS_UNSUPPORTED
     }
     fn chunk_nbt(self, dim: usize, cx: i32, cz: i32) -> List<u8>? {
         return none
@@ -2774,6 +2779,7 @@ pub struct Bindings {
     pub vanilla: Shared<Registries>?
     pub recipe_wire: Shared<RecipeWire>? = none
     text_codecs: Shared<ItemCodecs>? = none
+    enchanting: Shared<Enchanting>? = none
     /// Vanilla's block states and the custom blocks', which `block_state_resolve` and
     /// `block_state_name` read once loading is over (CAL-2140).
     pub states: Shared<StateCodec>? = none
@@ -3163,6 +3169,12 @@ impl Bindings {
     pub fn empty(vanilla: Shared<Registries>?) -> Bindings {
         let custom = if let v = vanilla { PluginRegistries.of(v.value, STATE_COUNT) } else { PluginRegistries.new([], STATE_COUNT) }
         return Bindings { vanilla: vanilla.copy(), custom: Shared(custom), hooks: Shared(Declarations()), plugin: 0 }
+    }
+
+    /// The same enchantment definitions, item sets and exclusions for every tick callback until
+    /// the server commits another set of registries.
+    pub fn prepare_enchantments(mut self) {
+        self.enchanting = if let regs = self.vanilla { some(Shared(enchanting_of(regs.value))) } else { none }
     }
 
     // Share one checking codec across callbacks once pack selection has fixed the registries.
@@ -4558,6 +4570,20 @@ impl CoreHost {
         } else { none }
         unsafe { _ = s.into_ptr() }
         return codecs
+    }
+
+    fn enchantment_rules(self, ctx: CtxToken) -> Shared<Enchanting>? {
+        if ctx.in_load() { return none }
+        let s = unsafe { state_at(self.state) }
+        let rules = if let b = s.value.bindings { b.enchanting.copy() } else { none }
+        unsafe { _ = s.into_ptr() }
+        return rules
+    }
+
+    // A handle made at load time can have a different number once packs have been read.
+    fn enchantment_id(self, rules: Enchanting, entry: AbiHandle) -> i32? {
+        let name = self.entry_name(entry, REGISTRY_ENCHANTMENT) else return none
+        return rules.id_of(name)
     }
 
     // The item codecs, once the world has its registries.
@@ -6488,7 +6514,7 @@ fn full_chunk(b: Bindings, world: AbiHandle, box: BlockBox) -> String ! i32 {
     return b.worlds!.value[dim].1.copy()
 }
 
-fn loaded_chunk_nbt(b: Bindings, world: String, x: i32, z: i32) -> List<u8> ! i32 {
+fn loaded_chunk(b: Bindings, world: String, x: i32, z: i32) -> (dyn LentWorlds, usize) ! i32 {
     if b.mob != none or b.subject != none { fail STATUS_WRONG_PHASE }
     let worlds = b.worlds else fail STATUS_WRONG_PHASE
     let levels = b.levels else fail STATUS_UNSUPPORTED
@@ -6498,10 +6524,15 @@ fn loaded_chunk_nbt(b: Bindings, world: String, x: i32, z: i32) -> List<u8> ! i3
         let box = chunk_box(x, 0, z) else fail STATUS_STALE_HANDLE
         let status = block_status(b, AbiHandle { raw: raw }, box)
         if status != STATUS_OK { fail status }
-        let bytes = levels.chunk_nbt(dim, x, z) else fail STATUS_NOT_FOUND
-        return bytes
+        return (levels.copy(), dim)
     }
     fail STATUS_NOT_FOUND
+}
+
+fn loaded_chunk_nbt(b: Bindings, world: String, x: i32, z: i32) -> List<u8> ! i32 {
+    let (levels, dim) = try loaded_chunk(b, world, x, z)
+    let bytes = levels.chunk_nbt(dim, x, z) else fail STATUS_NOT_FOUND
+    return bytes
 }
 
 fn scratch_slice(data: List<u8>, offset: u64, len: u32, out: mut List<u8>) {
@@ -7565,6 +7596,74 @@ impl HostV1 for CoreHost {
         let value = codecs.value.component(given, name) else return STATUS_OK
         if let err(_) = value.write_any(mut out) { return STATUS_INTERNAL }
         return STATUS_OK
+    }
+
+    fn enchantment_conflicts(mut self, ctx: CtxToken, first: AbiHandle, second: AbiHandle) -> i32 {
+        let rules = self.enchantment_rules(ctx) else return STATUS_WRONG_PHASE
+        let a = self.enchantment_id(rules.value, first) else return STATUS_BAD_HANDLE
+        let b = self.enchantment_id(rules.value, second) else return STATUS_BAD_HANDLE
+        return if rules.value.compatible(a, b) { 0 } else { 1 }
+    }
+
+    fn enchantment_supports(mut self, ctx: CtxToken, enchantment: AbiHandle, item: AbiHandle, primary: bool) -> i32 {
+        let rules = self.enchantment_rules(ctx) else return STATUS_WRONG_PHASE
+        let id = self.enchantment_id(rules.value, enchantment) else return STATUS_BAD_HANDLE
+        let name = self.entry_name(item, REGISTRY_ITEM) else return STATUS_BAD_HANDLE
+        let takes = if primary {
+            rules.value.defs[usize.wrap(id)].primary_for(name)
+        } else {
+            rules.value.defs[usize.wrap(id)].supports(name)
+        }
+        return if takes { 1 } else { 0 }
+    }
+
+    fn item_enchantment_preview(mut self, ctx: CtxToken, stack: List<u8>, cost: i32, seed: i64, tag: String, out: mut List<u8>) -> i32 {
+        let rules = self.enchantment_rules(ctx) else return STATUS_WRONG_PHASE
+        let items = self.item_codecs() else return STATUS_WRONG_PHASE
+        if cost < 1 or cost > MAX_XP_LEVEL or tag.len() > usize.wrap(MAX_STRING) { return STATUS_BAD_ARGUMENT }
+        let (status, read) = read_stack(stack, some(items.copy()))
+        if status != STATUS_OK { return status }
+        let given = read else return STATUS_BAD_ARGUMENT
+        if strict_error(items.value, given) != none { return STATUS_BAD_ARGUMENT }
+        let Tag.Compound(fields) = given else return STATUS_BAD_ARGUMENT
+        let Tag.Str(name) = fields.find("id") else return STATUS_BAD_ARGUMENT
+        let source = if tag.is_empty() {
+            rules.value.all()
+        } else {
+            let ok(key) = Identifier.parse(tag) else return STATUS_BAD_ARGUMENT
+            if key.path.is_empty() { return STATUS_BAD_ARGUMENT }
+            let ids = rules.value.tag_ids(key.to_string()) else return STATUS_NOT_FOUND
+            ids
+        }
+        // Only select. A table would also mix in the button, discard a pick for a book and draw a clue.
+        var random = LegacyRandom.new(seed)
+        let picks = rules.value.select(mut random, name.copy(), enchantable_value(given, items.value), cost, source)
+        var levels = List<Tag>()
+        for (id, level) in picks {
+            var pick = JavaHashMap<String, Tag>()
+            pick.insert("id", Tag.Str(rules.value.name(id)))
+            pick.insert("level", Tag.Int(level))
+            levels.push(Tag.Compound(pick))
+        }
+        out.clear()
+        if let err(_) = Tag.List(levels).write_any(mut out) { return STATUS_INTERNAL }
+        return STATUS_OK
+    }
+
+    fn item_defaults(mut self, ctx: CtxToken, item: AbiHandle, out: mut List<u8>) -> i32 {
+        // The old plugins' codecs can still be bound during a reload.
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        let (registry, _) = entry_of(item) else return STATUS_BAD_HANDLE
+        if registry != REGISTRY_ITEM { return STATUS_BAD_HANDLE }
+        let codecs = self.item_codecs() else return STATUS_WRONG_PHASE
+        var name = String()
+        let status = self.id_name(ctx, item, mut name)
+        if status != STATUS_OK { return status }
+        out.clear()
+        return match Tag.Compound(codecs.value.default_components(name)).write_any(mut out) {
+            ok => STATUS_OK,
+            err(_) => STATUS_INTERNAL,
+        }
     }
 
     fn trade_price(mut self, ctx: CtxToken, offer: List<u8>, villager: bool, reputation: i32, hero: i32, out: mut i32) -> i32 {
@@ -9619,6 +9718,27 @@ impl HostV1 for CoreHost {
         unsafe { _ = h.into_ptr() }
         let found = handle else return STATUS_BUDGET_EXCEEDED
         out = found
+        return STATUS_OK
+    }
+
+    fn chunk_structure_starts(mut self, ctx: CtxToken, chunk: AbiHandle, out: mut List<u8>) -> i32 {
+        let (at, _) = self.services() else return STATUS_UNSUPPORTED
+        let h = unsafe { services_at(at) }
+        let location = h.value.chunk_location(chunk)
+        unsafe { _ = h.into_ptr() }
+        let (world, x, z) = location else return STATUS_STALE_HANDLE
+        let s = unsafe { state_at(self.state) }
+        let bindings = s.value.bindings.copy()
+        unsafe { _ = s.into_ptr() }
+        let b = bindings else return STATUS_UNSUPPORTED
+        let (levels, dim) = match loaded_chunk(b, world, x, z) {
+            ok(found) => found,
+            err(status) => return status,
+        }
+        out = match levels.structure_starts(dim, x, z) {
+            ok(bytes) => bytes,
+            err(status) => return status,
+        }
         return STATUS_OK
     }
 

@@ -1870,3 +1870,20 @@ En mobb rörde vid ett block som kan påverka den. Avbryt för att hoppa över e
 | `world` | [`handle:world`](README.md#handles) | nej | Världen. |
 | `pos` | `block_pos` | nej | Blocket som mobben rörde vid. |
 | `state` | `u32` | nej | Blocktillståndets ID under körning vid kontakten. |
+
+## structure_placed
+
+Ett `/place structure`-kommando slutförde placeringen i alla chunkar utan fel. Händelsen utlöses en gång i regionen för den angivna positionen. Naturlig generering och andra placeringskommandon ingår inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 117 | 1.141 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där kommandot kördes. |
+| `structure` | `str` | nej | Strukturens id med namnrymd. |
+| `pos` | `block_pos` | nej | Den angivna blockpositionen. |
+| `min` | `block_pos` | nej | Delarnas lägsta koordinater efter placeringen, inklusive gränserna. |
+| `max` | `block_pos` | nej | Delarnas högsta koordinater efter placeringen, inklusive gränserna. |
+| `piece_count` | `i32` | nej | Antalet delar i den slutliga strukturstarten. |

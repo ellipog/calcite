@@ -2874,3 +2874,22 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Z. |
 
 Result: `bytes`. A compound with the keys `live_environment` gives.
+
+## live_entity_sounds
+
+Read the sounds even for a silent entity. This plays nothing, changes no state and draws no random numbers. `ambient` follows the current state and gives the usual call when the choice would be random.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 521 | 1.143 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A live entity. |
+| `damage` | `str` | A damage type for the player’s hurt sound and the wolf’s armor check. An unknown type gives `not_found`. |
+
+Result: `bytes`. An NBT compound. Required fields are `source` (Int, a `SoundSource` value), `step_from_block` (Byte, 0 or 1) and the sound IDs `swim`, `splash`, `fast_splash` (String). The optional String IDs are `small_fall`, `big_fall`, `hurt`, `death`, `step`, `ambient`, `celebrate`, `bucket`. Unavailable or disabled sounds are omitted. Without `step`, 1 means the block underfoot supplies the sound and 0 means no usual footstep. Only mobs have `volume` (Float) and `ambient_interval` (Int, ticks). A mannequin has neither. Ignore unknown keys added later.

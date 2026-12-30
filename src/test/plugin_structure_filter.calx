@@ -1,0 +1,257 @@
+/// The start filter runs through the same wrapper and next layer in native and Wasm.
+module test.plugin_structure_filter
+
+import nbt.snbt.{parse}
+import pack.data.{Data}
+import pack.vanilla.{vanilla_jar}
+import server.log.{Entry}
+import plugin.abi_v1.{AbiHandle, HANDLE_WORLD, WORLDGEN_STAGE_FEATURES}
+import plugin.loader.{PluginHost, Settings}
+import plugin.service_host.{LiveInputs, Snapshot}
+import plugin.wasm.{WasmConfig, WasmLimits}
+import rig.registries.{load_vanilla}
+import server.play.{block_states}
+import std.bytes.{put_u32_be}
+import std.env.{variable}
+import std.fs.{copy_dir_all, is_file, temp_dir, write_text}
+import std.path.{join}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes, published, run_child}
+import world.chunk.{Chunk}
+import worldgen.generator.{GenSetup, StartsResult, TerrainHook, Worker, setup_data}
+import worldgen.provider_starts.{encode_starts}
+import worldgen.terrain_tape.{RecordedStarts, ReplayTerrain, TerrainTape, encode_recorded_starts}
+import worldgen.structures.{Rings}
+
+const CODE: str = #"
+import calcite.{AbiError, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_WRONG_PHASE, StageInfo, WORLDGEN_STAGE_FEATURES, WorldgenCtx}
+import calcite.attrs.{override, plugin}
+import calcite.structure_filter.{StructureFilter}
+import std.bytes.{set_u32_be}
+
+@plugin(id: "cutstarts", api: "1.98")
+pub struct Cutstarts {
+    prune: Prune
+}
+
+fn reject(stage: StageInfo, bytes: own List<u8>, expected: i32 = STATUS_BAD_LAYOUT) {
+    let err(e) = StructureFilter.read(stage, bytes) else panic("accepted invalid structure starts")
+    assert(e.code == expected, "start filter returned {e.code}, expected {expected}")
+}
+
+// Offset of a named field's payload in this fixture.
+fn payload(data: List<u8>, key: String) -> usize {
+    for i in 3usize..(data.len() - key.len()) {
+        if data[i - 2] != 0 or usize(data[i - 1]) != key.len() { continue }
+        var same = true
+        for k in 0usize..key.len() {
+            if data[i + k] != key.byte_at(k) { same = false }
+        }
+        if same { return i + key.len() }
+    }
+    panic("missing field {key}")
+}
+
+fn bad_inputs(stage: StageInfo, data: List<u8>) {
+    var wrong = stage
+    wrong.stage = WORLDGEN_STAGE_FEATURES
+    reject(wrong, data.copy(), STATUS_WRONG_PHASE)
+    wrong = stage
+    wrong.chunk_x += 1
+    reject(wrong, data.copy())
+    reject(stage, [])
+    reject(stage, [9, 10, 0, 0, 0])
+    reject(stage, [9, 10, 0, 0, 0, 1, 0])
+    reject(stage, [9, 0, 0, 0, 0, 1, 0])
+    reject(stage, [9, 10, 255, 255, 255, 255])
+    reject(stage, [9, 10, 127, 255, 255, 255])
+    reject(stage, [9, 10, 0, 0, 0, 1, 8, 0, 1, 255, 0, 0, 0])
+    reject(stage, data[..data.len() - 1])
+    reject(stage, data[..payload(data, "BB") + 27])
+    var bad = data.copy()
+    bad.push(0)
+    reject(stage, bad)
+    bad = data.copy()
+    bad[5] = 2
+    bad.extend(data[6..])
+    reject(stage, bad)
+    bad = data[..data.len() - 1]
+    bad.extend([3, 0, 6, 67, 104, 117, 110, 107, 88, 255, 255, 255, 255, 0])
+    reject(stage, bad)
+    bad = data.copy()
+    bad[payload(data, "Children") - 1] = 88
+    reject(stage, bad)
+    bad = data.copy()
+    bad[payload(data, "id") + 2] = 65
+    reject(stage, bad)
+    bad = data.copy()
+    set_u32_be(mut bad, payload(data, "references"), 0xffffffff)
+    reject(stage, bad)
+    bad = data.copy()
+    set_u32_be(mut bad, payload(data, "BB"), 5)
+    reject(stage, bad)
+    bad = data.copy()
+    set_u32_be(mut bad, payload(data, "BB") + 4, 17)
+    reject(stage, bad)
+    bad = data.copy()
+    set_u32_be(mut bad, payload(data, "q") + 1, 0x7fffffff)
+    reject(stage, bad)
+    bad = data[..data.len() - 1]
+    for _ in 0..63 { bad.extend([9, 0, 1, 120, 10, 0, 0, 0, 1]) }
+    for _ in 0..64 { bad.push(0) }
+    reject(stage, bad, STATUS_BUDGET_EXCEEDED)
+    let page: List<u8> = [0u8; 4096]
+    bad = [9, 10, 0, 0, 0, 1, 9, 0, 1, 113, 1, 0, 8, 0, 0]
+    for _ in 0..128 { bad.extend(page) }
+    bad.push(0)
+    reject(stage, bad, STATUS_BUDGET_EXCEEDED)
+    bad = [9]
+    for _ in 0..512 { bad.extend(page) }
+    reject(stage, bad, STATUS_BUDGET_EXCEEDED)
+}
+
+@override("worldgen", target: "minecraft:overworld", stages: 1)
+pub fn prune(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    let stage = try ctx.worldgen_stage()
+    let data = try Prune.call_next(ctx, op, input)
+    let starts = match StructureFilter.read(stage, data.copy()) {
+        ok(value) => value,
+        err(e) => {
+            if e.code == STATUS_BUDGET_EXCEEDED { return data }
+            fail e
+        },
+    }
+    assert(starts.get(starts.len()) == none)
+    if let start = starts.get(0) {
+        if start.structure == "minecraft:buried_treasure" {
+            assert(start.chunk_x == -1 and start.chunk_z == 2 and start.references == 7)
+            assert(start.pieces.len() == 1 and start.pieces[0].kind == "minecraft:btp")
+            let b = start.pieces[0].bounds
+            assert(b.min_x == -20 and b.min_y == -5 and b.min_z == 32)
+            assert(b.max_x == 16 and b.max_y == 60 and b.max_z == 45)
+            if starts.len() == 1 { bad_inputs(stage, data) }
+        }
+    }
+    return starts.retain(|start| start.structure != "minecraft:mineshaft")
+}
+"#
+
+// A saved-format start. The piece has additional fields. The start's extra `q`
+// is an empty list with element type int, which a generic re-encode would lose.
+fn row(id: str) -> List<u8> {
+    let tag = #"{id:"$start",ChunkX:-1,ChunkZ:2,references:7,Children:[{id:"minecraft:btp",BB:[I;-20,-5,32,16,60,45],O:-1,GD:0,extra:{nested:[1L,2L],raw:[B;1b,-2b]}}]}"#
+    var bytes = List<u8>()
+    parse(String(tag).replace("$start", id))!.write_any(mut bytes)!
+    assert(bytes[0] == 10)
+    var body = bytes[1..bytes.len() - 1]
+    body.extend([9, 0, 1, 113, 3, 0, 0, 0, 0, 0])
+    return body
+}
+
+fn wire(rows: List<List<u8>>) -> List<u8> {
+    var bytes: List<u8> = [9, 10]
+    put_u32_be(mut bytes, u32.wrap(rows.len()))
+    for encoded in rows { bytes.extend(encoded) }
+    return bytes
+}
+
+fn run(dir: String) {
+    let loaded = load_vanilla()!
+    let regs = Shared(loaded.registries)
+    let type_id = regs.value.synced[regs.value.find("dimension_type")!].id_named("minecraft:overworld")!
+    let table = block_states(regs.value)!
+    let source = Chunk.new(table, -64, 24, 0)
+    var settings = Settings {
+        dir: "{dir}/plugins", cache: "{dir}/cache", reports: "{dir}/reports", universe: dir.copy(),
+        trusted: ["cutstarts"], live_terrain: true,
+    }
+    settings.budgets.worldgen_ms = 3000
+    if is_file("{dir}/plugins/cutstarts.wasm") {
+        settings.wasm = some(WasmConfig { allow_download: true, limits: WasmLimits { fuel_per_ms: 1000000000000 } })
+    }
+    var host = PluginHost.before_packs(settings)
+    host.bind_registries(regs.copy())
+    var tape = LiveInputs {}
+    host.publish_services(Snapshot { worlds: [(AbiHandle.make(HANDLE_WORLD, 0, 1).raw, "minecraft:overworld")] }, mut tape)
+    if host.load_order != ["cutstarts"] { panic("loading cutstarts failed: {host.take_notices()}") }
+    let hook = host.terrain_hook(0, 1, type_id, -173, -64, 384)!
+    assert(hook.value.claims_starts() and not hook.value.claims_chunk_stage(WORLDGEN_STAGE_FEATURES))
+    let first = row("minecraft:buried_treasure")
+    let middle = row("minecraft:mineshaft")
+    let last = row("minecraft:shipwreck")
+    // The typed empty list must stay typed on a no-op too.
+    for vanilla in [wire([first.copy()]), wire([])] {
+        let StartsResult.Vanilla = hook.value.replace_starts(-1, 2, table, source, vanilla, none, none) else panic("pass-through changed the bytes: {host.take_notices()}")
+    }
+    let mixed = wire([first.copy(), middle.copy(), last.copy()])
+    let StartsResult.Replaced(some_kept) = hook.value.replace_starts(-1, 2, table, source, mixed, none, none) else panic("expected a filtered list: {host.take_notices()}")
+    assert(some_kept.id == "cutstarts" and some_kept.rejected == none)
+    assert(some_kept.bytes == wire([first, last]))
+    let StartsResult.Replaced(no_starts) = hook.value.replace_starts(-1, 2, table, source, wire([middle]), none, none) else panic("expected an encoded empty list: {host.take_notices()}")
+    assert(no_starts.bytes == [9, 0, 0, 0, 0, 0])
+
+    // A deeply nested extension is outside the reader's budget. Let the
+    // server keep its own bytes rather than failing the provider.
+    var deep = mixed[..mixed.len() - 1]
+    for _ in 0..63 { deep.extend([9, 0, 1, 120, 10, 0, 0, 0, 1]) }
+    for _ in 0..64 { deep.push(0) }
+    let StartsResult.Vanilla = hook.value.replace_starts(-1, 2, table, source, deep, none, none) else panic("budget prevented generation")
+
+    // Here a real plains village shares a chunk with a mineshaft. Its third
+    // piece occupies more space at generation time than the template alone.
+    let blocks = regs.value.builtin[regs.value.find_builtin("block")!].copy()
+    var setup = GenSetup {
+        settings: "minecraft:overworld", seed: -173,
+        data: some(Shared(Data.of_zip(vanilla_jar("oracle/jars/server-26.4.1.jar")!))),
+        uncarvable: blocks.tag_values("uncarvable"), blocks: blocks, table: table.copy(),
+        fluids: regs.value.builtin[regs.value.find_builtin("fluid")!].copy(),
+        biomes: regs.value.synced[regs.value.find("worldgen/biome")!].copy(),
+    }
+    var lines = List<Entry>()
+    let zip = setup_data(setup, mut lines)!
+    var plain = Worker.new(zip.copy(), setup.copy())!
+    setup.terrain_hook = some(hook.copy())
+    var pruned = Worker.new(zip.copy(), setup.copy())!
+    let rings = Rings { sets: [], lists: [] }
+    let (x, z) = (-733, -1446)
+    let (before, warnings) = plain.starts_one(x, z, rings.copy(), false)
+    assert(warnings.is_empty() and before.len() == 2)
+    assert(before[0].id == "minecraft:mineshaft" and before[1].id == "minecraft:village_plains")
+    let village = before[1].copy()
+    assert(village.pieces[2].bb.min_y == 76 and village.pieces[2].bb.max_y == 89)
+    let (after, errors) = pruned.starts_one(x, z, rings.copy(), false)
+    assert(errors.is_empty() and after.len() == 1 and after[0].id == village.id)
+    assert(after[0].tag().java_equals(village.tag()), "a retained village changed during filtering")
+
+    let recorded = TerrainTape.new()
+    let bytes = encode_recorded_starts(RecordedStarts { id: "cutstarts", output: encode_starts(after)! })
+    assert(recorded.take_in(x, z, bytes, table, 24, [String("cutstarts")]) == none)
+    setup.terrain_hook = some(TerrainHook.new(ReplayTerrain.new(recorded.copy())))
+    var replay = Worker.new(zip, setup)!
+    recorded.looking(true)
+    let (replayed, issues) = replay.starts_one(x, z, rings, false)
+    recorded.looking(false)
+    assert(issues.is_empty() and replayed.len() == 1 and replayed[0].tag().java_equals(village.tag()))
+    host.shutdown()
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_STRUCTURE_FILTER_CASE") {
+        run(dir.copy())
+        return
+    }
+    let prebuilt = variable("CALCITE_STRUCTURE_FILTER_FIXTURES")
+    let publish = "CALCITE_BUILD_STRUCTURE_FILTER_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["cutstarts"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root.copy(), String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "cutstarts", String(CODE), "\"providers\"", runtime == "wasm", "1.98"), "building cutstarts needs calx")
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        write_text("{dir}/plugins/capabilities.toml", "[plugins.cutstarts]\ngrant = [\"providers\"]\n")!
+        run_child("plugin_structure_filter", "CALCITE_STRUCTURE_FILTER_CASE", dir)
+        println("structure start filter ({runtime}) passed")
+    }
+    println("ok")
+}

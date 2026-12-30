@@ -364,6 +364,7 @@ These print their results, or write them where they're told. None is recorded in
 | [`wide_states.calx`](wide_states.calx) | Vanilla's own worldgen on one build or two, in passes that alternate |
 | [`dispenser_bench.calx`](../src/rig/dispenser_bench.calx) | The tick with dispensers on clocks or 50 to 500 full droppers on one signal, with up to 5,000 mobs elsewhere in the level; `volley` runs only the droppers |
 | [`chest_unload_bench.calx`](../src/rig/chest_unload_bench.calx) | The slowest tick as 16 chunks with up to 16,384 full chests unload, unchanged or with a block changed in each, and as they load again |
+| [`unload_scan_bench.calx`](../src/rig/unload_scan_bench.calx) | The slowest tick as 480 empty chunks unload while up to 2,000 furnaces cook elsewhere in the level |
 | [`entity_save_bench.calx`](../src/rig/entity_save_bench.calx) | Time for `save-all flush` with a crowded chunk and a digest of the entities read back from disk |
 | [`channel_crowd_bench.calx`](../src/rig/channel_crowd_bench.calx) | The tick as a crowd watches cows wander, without a plugin and with one that only opens a network channel |
 | [`golem_chests_bench.calx`](../src/rig/golem_chests_bench.calx) | The tick as 1 or 10 copper golems look for chests among 4,096 full ones, as placed and as loaded from disk |

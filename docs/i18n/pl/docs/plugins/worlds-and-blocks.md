@@ -372,6 +372,25 @@ Liczą się tylko zastosowane zmiany u sąsiadów. W zakresie serwera `block_get
 
 Funkcja zwraca `bad_argument` dla błędnego stanu lub wysokości, `out_of_region` po przekroczeniu granicy regionu, `not_found`, gdy sąsiedni chunk nie jest wczytany lub jest właśnie wyładowywany, oraz `wrong_phase` w wywołaniu dostawcy lub podczas sprawdzania uprawnień.
 
+## Odczytywanie tabliczek {#reading-signs}
+
+`Sign.read(ctx, world, pos)` odczytuje wczytaną tabliczkę zwykłą lub wiszącą w bieżącym regionie. W zakresie serwera wymaga `whole_world`. `Sign.decode(ctx, bytes)` odczytuje w dowolnym kontekście `Ctx` pojedynczy zapisany tag złożony o rozmiarze do 1 MiB. Migawka zawiera `hanging`, `waxed` i `allow_op_features`. Zarówno przód `front`, jak i tył `back` mają kolor barwnika `color`, stan świecenia `glowing`, cztery wiersze w `messages` i opcjonalne `filtered_messages`. Każdy wiersz zachowuje oryginalny komponent `component` i zwykły tekst `plain`.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.kit.{Event}
+import calcite.signs.{SignView}
+
+pub fn filtered_first_line(ctx: RegionCtx, e: Event) -> String? ! AbiError {
+    let side = (try SignView.for_command(ctx, e)) else return none
+    return some(side.filtered_lines[0].copy())
+}
+```
+
+W zdarzeniu `player_sign_command` wywołanie `SignView.for_command` ponownie odczytuje klikniętą stronę przed wykonaniem każdego polecenia. Wcześniejsze polecenie mogło zmienić tabliczkę. Jeśli ją usunęło, wywołanie zwraca `none`, a pozostałe polecenia nadal mogą się wykonać. Zdarzenie nie udostępnia ustawień filtrowania gracza. Zapisane flagi nie nadają uprawnień. Zmiana polecenia nadal wymaga `console`.
+
+`Sign.filtered_side(front)` udostępnia ten sam widok z migawki. Pole `filtered_lines` zawsze zawiera cztery wiersze. Pole `has_filtered_copy` ma wartość prawda tylko wtedy, gdy dana strona zawiera poprawną listę `filtered_messages`. Jeśli listy brakuje lub ma ona błędny format, wszystkie cztery wiersze pochodzą z `messages` po tej samej stronie.
+
 ## Ogniska {#campfires}
 
 `Campfire.read` odczytuje zwykłe ognisko lub ognisko dusz jeden raz w bieżącym regionie albo na serwerze z uprawnieniem `whole_world`. Kodek przedmiotów sprawdza każdy stos. Użyj `slots`, aby przejrzeć cztery miejsca, lub `slot(index)`, aby sprawdzić indeks od 0 do 3. Dla pustego miejsca `item == none`, ale `elapsed` i `total` mogą nadal zawierać liczbę ticków. Zmiany w `ItemEdit` w tej migawce pozostawiają blok bez zmian.
@@ -1052,6 +1071,9 @@ Wtyczka prosi o uprawnienia `commands`, `permissions`, `persistence` i `world_wr
 | `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Zastępuje całą sekcję, ponownie oblicza jej oświetlenie i wysyła ją do klientów. Wymaga uprawnienia `world_write`. | `bad_argument`, jeśli współrzędna chunka wykracza poza zakres od -134217728 do 134217727, sekcja leży nad światem lub pod nim albo numer stanu bloku lub biomu nie istnieje. `bad_layout`, jeśli `states` lub `biomes` ma niewłaściwą długość albo `reserved` jest różne od 0. `out_of_region`, `not_found`. |
 | `chunk_at(world, chunk_x, chunk_z)` | Zwraca uchwyt chunka na podstawie współrzędnych w siatce chunków. Pozwala on uzyskać dostęp do danych NBT, [rekordów](data-and-config.md#owners-and-lifetimes) i zadań chunka. | `bad_argument`, jeśli współrzędna chunka wykracza poza zakres od -134217728 do 134217727. `out_of_region`, `not_found`. `budget_exceeded`, jeśli serwerowi zabrakło wolnych uchwytów chunków. |
 | `chunk_nbt_read(chunk)` | Umieszcza dane NBT chunka w formacie zapisu Anvil w buforze tymczasowym do odczytu przez `scratch_read`. | `out_of_region`, `not_found`. `stale_handle`, jeśli uchwyt chunka stracił ważność. `budget_exceeded`, jeśli jest za dużo buforów tymczasowych. |
+| `chunk_structure_starts(chunk)` | Struktury z indeksu rozpoczynające się w tym chunku. | `out_of_region`, `not_found`, `stale_handle`, `budget_exceeded` po przekroczeniu 65536 bajtów. |
+
+Zaimportuj `ChunkStarts` z `calcite.structure_starts`. Przekaż uchwyt z `chunk_at` lub bieżącego zdarzenia `"chunk_load"` do `ChunkStarts.read(try ctx.chunk_structure_starts(chunk))`. Migawka zawiera współrzędne chunka `chunk_x` i `chunk_z` oraz listę `starts` w kolejności zapisu. Każdy początek ma identyfikator `structure`, liczbę odwołań `references`, granice `bounds` wraz z krawędziami i pole `pieces` typu `List<StartPiece>`. Każda część ma pole `kind`, puste w razie braku typu, oraz granice `bounds` w postaci `BlockBox` obejmującej obie krawędzie. Wywołanie pomija początki bez obwiedni, nie ładuje chunków i nie podąża za odwołaniami. Części mogą sięgać do innych chunków. Sam indeks nie wskazuje, które bloki zostały umieszczone.
 
 Dostęp do danych bytów blokowych i chunków wymaga zwykłego wywołania regionalnego i w pełni wczytanego chunka w danym regionie. Zmiany wchodzą w życie dopiero po pomyślnym zakończeniu wywołania. Odczyty zwracają zatwierdzone dane. Uchwyt zwrócony przez `chunk_at` możesz zachować między wywołaniami. Uchwyt przekazany w zdarzeniu dotyczącym chunka jest ważny tylko w trakcie obsługi tego zdarzenia. Przy każdym odczycie serwer sprawdza, czy chunk jest nadal w pełni wczytany w regionie wywołania. Odczytaj nieskompresowane dane NBT w formacie Anvil za pomocą `scratch_read`, a następnie zwolnij bufor za pomocą `scratch_free`.
 

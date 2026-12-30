@@ -2874,3 +2874,22 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Z 座標。 |
 
 結果: `bytes`. `live_environment` が返すものと同じキーを持つコンパウンド。
+
+## live_entity_sounds
+
+無音のエンティティでも音を取得できます。音の再生、状態の変更、乱数の消費はありません。`ambient` は現在の状態に応じた鳴き声を返し、ランダムに選ぶ場合は通常の鳴き声を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 521 | 1.143 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | ライブのエンティティ。 |
+| `damage` | `str` | プレイヤーの被ダメージ音の選択とオオカミの鎧の判定に使うダメージの種類。未知の種類では `not_found` を返します。 |
+
+結果: `bytes`. NBT 複合タグには必ず `source`（Int、`SoundSource` の値）、`step_from_block`（Byte、0 または 1）、音の ID `swim`、`splash`、`fast_splash`（String）が入ります。任意の String 型の ID は `small_fall`、`big_fall`、`hurt`、`death`、`step`、`ambient`、`celebrate`、`bucket` です。利用できない音や無効な音は省略します。`step` がない場合、1 なら足元のブロックで足音が決まり、0 なら通常の足音はありません。`volume`（Float）と `ambient_interval`（Int、ティック単位）は Mob のみにあり、マネキンにはどちらもありません。後から追加された未知のキーは無視してください。

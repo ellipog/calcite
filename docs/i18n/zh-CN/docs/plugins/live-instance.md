@@ -339,6 +339,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_entity_read`、`live_entity_write` | 它的保存数据，像 `/data` 那样读取和合并。比其他函数慢。 |
 | `live_entity_kept`、`live_entity_keep` | 插件保存在任意实体上的自己的数据，随实体一起保存。 |
 | `live_entity_hurt`、`live_entity_attacked`、`live_entity_effect`、`live_entity_event`、`live_entity_swing` | 伤害它、执行攻击之后的动作、给予或移除效果、向客户端发送它的事件、挥动它的手臂。 |
+| `live_entity_sounds` | `calcite.sounds` 中的 `EntitySounds.read(ctx, who)` 也能读取静音实体的音效配置。最后一个参数可指定伤害类型以查询受伤音效。`fall(5)` 选择较重的摔落音效。 |
 | `live_entity_hurt_animation` | 立即显示受击动画，不造成伤害。参数与 `entity_hurt_animation` 相同。 |
 | `live_entity_ride`、`live_entity_riders`、`live_entity_seat`、`live_entity_held` | 骑乘、谁在骑乘、骑乘者坐在哪里。 |
 | `live_raider`、`live_raider_join`、`live_raider_leave` | 使用袭击 ID 前先检查 `raid_status`。加入另一场袭击前需先退出当前袭击。向 `live_raider_leave` 传入 false 可防止附近的袭击重新招募该袭击者。袭击者所在位置或袭击中心的保护规则可拒绝更改。 |
@@ -348,6 +349,10 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_entity_watch` | 请求某个类型的原版实体的 `entity_load`、`entity_unload` 和 `entity_tick`，或请求 `item_come`。 |
 | `live_watchers` | 能看到它的玩家。 |
 | `live_collide`、`live_clip` | 盒子能移动多远，以及一条线会碰到什么。 |
+
+`source` 指明使用 `SoundSource` 中的哪个音量控制项。僵尸在 `step` 中有自己的脚步声。若没有 `step`，请检查 `step_from_block`。玩家的值为 `true`，脚步声由脚下的方块决定。蜜蜂的值为 `false`，没有常规脚步声。仅生物有 `volume` 和 `ambient_interval`，间隔以游戏刻为单位。假人没有这两个字段。
+
+`ambient` 反映实体的当前状态。水中的溺尸返回 `minecraft:entity.drowned.ambient_water`。如果播放时需要随机选择，查询会返回通常使用的音效。查询不会改变状态或消耗随机数。骷髅马的 `swim` 为 `minecraft:entity.skeleton_horse.swim`。有效的末影龙部位只有基本的游泳声和溅水声，不含末影龙本身的叫声。
 
 从 API 1.130 起，`ctx.live_entity_get(e, LIVE_FIELD_AIR_DRAG)` 返回在空气中保留的竖直速度比例。`LIVE_FIELD_DEFAULT_GRAVITY` 的单位为方块每刻平方，包含当前的属性修饰符。矿车为 0.04，在水中为 0.005，鱿鱼始终为 0.08。`LIVE_FIELD_GRAVITY` 是同一个数，重力关闭时为 0。这些只读值均在缓降等效果生效前取得，仅凭这些值无法预测下一刻的速度。
 

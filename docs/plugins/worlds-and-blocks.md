@@ -372,6 +372,25 @@ Only committed neighbors count. In the server scope `block_get` shows a block th
 
 It returns `bad_argument` for an invalid state or height, `out_of_region` across a region's edge, `not_found` where a neighboring chunk isn't loaded or is being unloaded, and `wrong_phase` in a provider's call or a permission check.
 
+## Reading signs
+
+`Sign.read(ctx, world, pos)` reads a loaded sign or hanging sign in this region, or on the server with `whole_world`. `Sign.decode(ctx, bytes)` reads one saved compound up to 1 MiB in any `Ctx`. The snapshot includes `hanging`, `waxed` and `allow_op_features`. Both `front` and `back` give the dye `color`, `glowing`, four `messages` and optional `filtered_messages`. Each line keeps the original `component` and its `plain` text.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.kit.{Event}
+import calcite.signs.{SignView}
+
+pub fn filtered_first_line(ctx: RegionCtx, e: Event) -> String? ! AbiError {
+    let side = (try SignView.for_command(ctx, e)) else return none
+    return some(side.filtered_lines[0].copy())
+}
+```
+
+In `player_sign_command`, `SignView.for_command` reads the clicked side again before each command. An earlier command may have changed the sign. If it removed the sign, the call returns `none` and the remaining commands can still run. The event omits the player’s filtering preference. The saved flags grant no rights. Changing the command still requires `console`.
+
+`Sign.filtered_side(front)` gives the same view from a snapshot. `filtered_lines` always has four lines. `has_filtered_copy` is true only when this side has a valid `filtered_messages` list. If the list is missing or malformed, all four lines come from this side’s `messages`.
+
 ## Campfires
 
 `Campfire.read` reads a regular or soul campfire once in the current region, or on the server with `whole_world`. It checks each stack with the item codec. Use `slots` to inspect all four positions, or `slot(index)` for a checked index from 0 to 3. An empty position has `item == none` and can still have `elapsed` and `total` ticks. Editing an `ItemEdit` in the snapshot leaves the block alone.
@@ -1052,6 +1071,9 @@ It requests `commands`, `permissions`, `persistence` and `world_write`.
 | `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Replaces a whole section, relights it and sends it to clients. Needs `world_write`. | `bad_argument` for a chunk coordinate outside -134217728 to 134217727, a section above or below the world, or a block state or biome number that doesn't exist. `bad_layout` if `states` or `biomes` has the wrong length or `reserved` isn't 0. `out_of_region`, `not_found`. |
 | `chunk_at(world, chunk_x, chunk_z)` | The chunk at chunk coordinates, for its NBT, its [records](data-and-config.md#owners-and-lifetimes) and its tasks. | `bad_argument` for a chunk coordinate outside -134217728 to 134217727. `out_of_region`, `not_found`. `budget_exceeded` when the server is out of chunk handles. |
 | `chunk_nbt_read(chunk)` | The chunk's NBT as Anvil saves it, in a scratch buffer for `scratch_read`. | `out_of_region`, `not_found`. `stale_handle` for a chunk handle that's no longer good. `budget_exceeded` with too many scratch buffers. |
+| `chunk_structure_starts(chunk)` | Indexed structures that start in this chunk. | `out_of_region`, `not_found`, `stale_handle`, `budget_exceeded` above 65536 bytes. |
+
+Import `ChunkStarts` from `calcite.structure_starts`. Pass the handle from `chunk_at` or the current `"chunk_load"` event to `ChunkStarts.read(try ctx.chunk_structure_starts(chunk))`. The snapshot gives the chunk coordinates `chunk_x` and `chunk_z` and lists `starts` in saved order. Each start has a `structure` ID, a `references` count, inclusive `bounds` and a `pieces` field of type `List<StartPiece>`. Each piece has a `kind`, empty if absent, and inclusive `bounds` as a `BlockBox`. The call skips starts without boxes and never loads chunks or follows references. Pieces can reach into other chunks. The index alone cannot tell you which blocks were placed.
 
 Block entity and chunk data calls require an ordinary region call and a full chunk in that region. Writes take effect only after a successful call; reads see committed data. A handle returned by `chunk_at` can be kept across calls; a handle supplied by a chunk event is valid only during its callback. Each read checks that the chunk is still fully loaded in the caller's region. Read the uncompressed Anvil NBT with `scratch_read` and release it with `scratch_free`.
 

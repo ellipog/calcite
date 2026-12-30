@@ -372,6 +372,25 @@ Só contam as alterações já aplicadas nos vizinhos. No escopo do servidor, `b
 
 Retorna `bad_argument` para estado ou altura inválidos, `out_of_region` ao cruzar o limite de uma região, `not_found` se um chunk vizinho não estiver carregado ou estiver sendo descarregado, e `wrong_phase` na chamada de um provedor ou em uma verificação de permissão.
 
+## Leitura de placas {#reading-signs}
+
+`Sign.read(ctx, world, pos)` lê uma placa comum ou suspensa já carregada nesta região. No escopo do servidor, exige `whole_world`. `Sign.decode(ctx, bytes)` lê uma única tag composta salva de até 1 MiB em qualquer `Ctx`. O registro inclui `hanging`, `waxed` e `allow_op_features`. A frente `front` e o verso `back` guardam a cor do corante `color`, o brilho `glowing`, as quatro linhas de `messages` e, quando presentes, as de `filtered_messages`. Cada linha mantém o componente original `component` e o texto simples `plain`.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.kit.{Event}
+import calcite.signs.{SignView}
+
+pub fn filtered_first_line(ctx: RegionCtx, e: Event) -> String? ! AbiError {
+    let side = (try SignView.for_command(ctx, e)) else return none
+    return some(side.filtered_lines[0].copy())
+}
+```
+
+Em `player_sign_command`, `SignView.for_command` lê novamente o lado clicado antes de cada comando. Um comando anterior pode ter alterado a placa. Se ele a removeu, a chamada retorna `none` e os comandos restantes ainda podem ser executados. O evento não informa a preferência de filtragem do jogador. Os indicadores salvos não concedem permissões. Alterar o comando continua exigindo `console`.
+
+`Sign.filtered_side(front)` fornece a mesma visão a partir de um registro salvo. `filtered_lines` sempre contém quatro linhas. `has_filtered_copy` só é verdadeiro quando esse lado tem uma lista `filtered_messages` válida. Se a lista estiver ausente ou malformada, as quatro linhas vêm de `messages` desse mesmo lado.
+
 ## Fogueiras {#campfires}
 
 `Campfire.read` lê uma única vez uma fogueira comum ou das almas na região atual ou no servidor com `whole_world`. O codec de itens verifica cada pilha. Use `slots` para ver as quatro posições ou `slot(index)` para validar um índice de 0 a 3. Uma posição vazia tem `item == none` e pode conservar os ticks de `elapsed` e `total`. Editar um `ItemEdit` da cópia mantém o bloco intacto.
@@ -1052,6 +1071,9 @@ Ele pede `commands`, `permissions`, `persistence` e `world_write`.
 | `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Substitui uma seção inteira, recalcula a iluminação dela e a envia aos clientes. Exige `world_write`. | `bad_argument` para uma coordenada de chunk fora de -134217728 a 134217727, uma seção acima ou abaixo do mundo, ou um número de estado de bloco ou de bioma que não existe. `bad_layout` se `states` ou `biomes` tiver o tamanho errado ou `reserved` não for 0. `out_of_region`, `not_found`. |
 | `chunk_at(world, chunk_x, chunk_z)` | O chunk nessas coordenadas de chunk, para o NBT, os [registros](data-and-config.md#owners-and-lifetimes) e as tarefas dele. | `bad_argument` para uma coordenada de chunk fora de -134217728 a 134217727. `out_of_region`, `not_found`. `budget_exceeded` quando acabam os handles de chunk do servidor. |
 | `chunk_nbt_read(chunk)` | O NBT do chunk como o Anvil o salva, em um buffer temporário para `scratch_read`. | `out_of_region`, `not_found`. `stale_handle` para um handle de chunk que não vale mais. `budget_exceeded` com buffers temporários demais. |
+| `chunk_structure_starts(chunk)` | Estruturas indexadas que começam neste chunk. | `out_of_region`, `not_found`, `stale_handle`, `budget_exceeded` acima de 65536 bytes. |
+
+Importe `ChunkStarts` de `calcite.structure_starts`. Passe o identificador de `chunk_at` ou do evento `"chunk_load"` atual para `ChunkStarts.read(try ctx.chunk_structure_starts(chunk))`. A cópia contém as coordenadas `chunk_x` e `chunk_z` do chunk e a lista `starts` na ordem salva. Cada início tem um ID em `structure`, a contagem de referências em `references`, os limites inclusivos em `bounds` e o campo `pieces` do tipo `List<StartPiece>`. Cada peça tem um campo `kind`, vazio se o tipo estiver ausente, e limites inclusivos em `bounds` na forma de uma `BlockBox`. A chamada ignora inícios sem caixas, não carrega chunks nem segue referências. As peças podem se estender a outros chunks. O índice por si só não informa quais blocos foram colocados.
 
 As chamadas de dados de entidades de bloco e chunks exigem uma chamada comum de região e um chunk completo nela. As escritas são aplicadas após uma chamada bem-sucedida; as leituras veem os dados confirmados. O identificador retornado por `chunk_at` pode ser guardado entre chamadas. O de um evento de chunk só é válido durante o callback. Cada leitura verifica se o chunk continua totalmente carregado na região de quem fez a chamada. Leia o NBT do Anvil sem compressão com `scratch_read` e libere com `scratch_free`.
 

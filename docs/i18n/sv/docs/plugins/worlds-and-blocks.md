@@ -372,6 +372,25 @@ Bara genomförda ändringar hos grannarna räknas. I serveromfånget visar `bloc
 
 Funktionen ger `bad_argument` för ogiltigt tillstånd eller ogiltig höjd, `out_of_region` över en regiongräns, `not_found` om en grannchunk inte är inläst eller håller på att laddas ur, och `wrong_phase` i anropet till en leverantör eller i en behörighetskontroll.
 
+## Läsa skyltar {#reading-signs}
+
+`Sign.read(ctx, world, pos)` läser en inläst skylt eller hängande skylt i den aktuella regionen. På servernivå krävs `whole_world`. `Sign.decode(ctx, bytes)` läser en enda sparad sammansatt tagg på högst 1 MiB i valfri `Ctx`. Ögonblicksbilden innehåller `hanging`, `waxed` och `allow_op_features`. Både framsidan `front` och baksidan `back` har en färg `color`, en glödinställning `glowing`, fyra rader i `messages` och ibland även `filtered_messages`. Varje rad behåller den ursprungliga komponenten `component` och oformaterad text i `plain`.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.kit.{Event}
+import calcite.signs.{SignView}
+
+pub fn filtered_first_line(ctx: RegionCtx, e: Event) -> String? ! AbiError {
+    let side = (try SignView.for_command(ctx, e)) else return none
+    return some(side.filtered_lines[0].copy())
+}
+```
+
+I `player_sign_command` läser `SignView.for_command` den klickade sidan på nytt före varje kommando. Ett tidigare kommando kan ha ändrat skylten. Om det tog bort skylten returnerar anropet `none` och resten av kommandona kan fortfarande köras. Händelsen innehåller inte spelarens filterinställning. De sparade flaggorna ger inga rättigheter. Det krävs fortfarande `console` för att ändra kommandot.
+
+`Sign.filtered_side(front)` ger samma vy från en ögonblicksbild. `filtered_lines` innehåller alltid fyra rader. `has_filtered_copy` är bara sant när den här sidan har en giltig lista i `filtered_messages`. Om listan saknas eller har fel format hämtas alla fyra raderna från `messages` på samma sida.
+
 ## Lägereldar {#campfires}
 
 `Campfire.read` läser en vanlig lägereld eller en själslägereld en gång i den aktuella regionen eller på servern med `whole_world`. Föremålskodeken kontrollerar varje stapel. Använd `slots` för att se alla fyra platserna eller `slot(index)` för att kontrollera ett index från 0 till 3. En tom plats har `item == none` men kan ha kvar tickvärden i `elapsed` och `total`. Ändringar i en `ItemEdit` i ögonblicksbilden lämnar blocket orört.
@@ -1052,6 +1071,9 @@ Den begär `commands`, `permissions`, `persistence` och `world_write`.
 | `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Ersätter en hel sektion, ljussätter den på nytt och skickar den till klienter. Kräver `world_write`. | `bad_argument` för en chunkkoordinat utanför -134217728 till 134217727, en sektion ovanför eller under världen eller ett nummer på ett blocktillstånd eller en biom som inte finns. `bad_layout` om `states` eller `biomes` har fel längd eller `reserved` inte är 0. `out_of_region`, `not_found`. |
 | `chunk_at(world, chunk_x, chunk_z)` | Chunken på chunkkoordinater, för dess NBT, dess [poster](data-and-config.md#owners-and-lifetimes) och dess uppgifter. | `bad_argument` för en chunkkoordinat utanför -134217728 till 134217727. `out_of_region`, `not_found`. `budget_exceeded` när servern har slut på chunkhandtag. |
 | `chunk_nbt_read(chunk)` | Chunkens NBT som Anvil sparar den, i en kladdbuffert för `scratch_read`. | `out_of_region`, `not_found`. `stale_handle` för ett chunkhandtag som inte gäller längre. `budget_exceeded` med för många kladdbuffertar. |
+| `chunk_structure_starts(chunk)` | Indexerade strukturer som börjar i den här chunken. | `out_of_region`, `not_found`, `stale_handle`, `budget_exceeded` över 65536 byte. |
+
+Importera `ChunkStarts` från `calcite.structure_starts`. Skicka handtaget från `chunk_at` eller den aktuella händelsen `"chunk_load"` till `ChunkStarts.read(try ctx.chunk_structure_starts(chunk))`. Ögonblicksbilden innehåller chunkens koordinater `chunk_x` och `chunk_z` samt `starts` i sparad ordning. Varje start har ett id i `structure`, antalet referenser i `references`, gränserna inräknade i `bounds` och fältet `pieces` av typen `List<StartPiece>`. Varje del har ett fält `kind` som är tomt om typen saknas och ett fält `bounds` av typen `BlockBox` där gränserna ingår. Anropet hoppar över starter utan lådor, läser inte in några chunkar och följer inga referenser. Delarna kan sträcka sig in i andra chunkar. Indexet i sig visar inte vilka block som placerades.
 
 Anrop för blockentitets- och chunkdata kräver ett vanligt regionanrop och en färdig chunk i den regionen. Skrivningar träder i kraft först efter ett lyckat anrop; läsningar ser bekräftad data. Ett handtag som returneras av `chunk_at` kan behållas mellan anrop; ett handtag som ges av en chunkhändelse är giltigt bara under dess återanrop. Varje läsning kontrollerar att chunken fortfarande är helt inläst i anroparens region. Läs den okomprimerade Anvil-NBT:n med `scratch_read` och släpp den med `scratch_free`.
 

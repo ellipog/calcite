@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 140u
-#define CALCITE_V1_ABI_VERSION 0x1008cu
-#define CALCITE_V1_FN_COUNT 516u
+#define CALCITE_V1_ABI_MINOR 143u
+#define CALCITE_V1_ABI_VERSION 0x1008fu
+#define CALCITE_V1_FN_COUNT 522u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -868,6 +868,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_DRAGON_CLOUD 114u
 #define CALCITE_V1_EVENT_PLAYER_CHANGE_SERVER 115u
 #define CALCITE_V1_EVENT_MOB_BLOCK_CONTACT 116u
+#define CALCITE_V1_EVENT_STRUCTURE_PLACED 117u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -2606,6 +2607,12 @@ typedef struct CalciteHostV1 {
     int32_t (*dialog_show)(void* host, uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);
     int32_t (*event_mend_plan)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*trade_price)(void* host, uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+    int32_t (*chunk_structure_starts)(void* host, uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*enchantment_conflicts)(void* host, uint64_t ctx, uint64_t first, uint64_t second);
+    int32_t (*enchantment_supports)(void* host, uint64_t ctx, uint64_t enchantment, uint64_t item, uint32_t primary);
+    int32_t (*item_enchantment_preview)(void* host, uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*item_defaults)(void* host, uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_entity_sounds)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5186,6 +5193,32 @@ CALCITE_V1_IMPORT("event_mend_plan") int32_t calcite_v1_event_mend_plan(uint64_t
  * `bad_argument` for an invalid offer or customer. (ID 515)
  */
 CALCITE_V1_IMPORT("trade_price") int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+/* Copies the indexed starts owned by a full chunk, in saved order. Skips starts without piece
+ * boxes and never follows references or loads chunks. Returns `not_found` if the chunk is no
+ * longer full and `budget_exceeded` above 65536 bytes, with no partial result. (ID 516)
+ */
+CALCITE_V1_IMPORT("chunk_structure_starts") int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+/* Whether the enchantments are the same or either excludes the other. Returns `wrong_phase` during
+ * load. (ID 517)
+ */
+CALCITE_V1_IMPORT("enchantment_conflicts") int32_t calcite_v1_enchantment_conflicts(uint64_t ctx, uint64_t first, uint64_t second);
+/* Whether the enchantment supports this item type under the current rules. Returns `wrong_phase`
+ * during load. (ID 518)
+ */
+CALCITE_V1_IMPORT("enchantment_supports") int32_t calcite_v1_enchantment_supports(uint64_t ctx, uint64_t enchantment, uint64_t item, uint32_t primary);
+/* Selects enchantments without applying them or using a player's seed. Ignores existing levels.
+ * Returns `wrong_phase` during load and `not_found` for a missing tag. (ID 519)
+ */
+CALCITE_V1_IMPORT("item_enchantment_preview") int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+/* The registered defaults of an item type, before any stack overrides or removals. Returns
+ * `wrong_phase` in `on_load`, including on plugin reload. (ID 520)
+ */
+CALCITE_V1_IMPORT("item_defaults") int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap);
+/* Read the sounds even for a silent entity. This plays nothing, changes no state and draws no
+ * random numbers. `ambient` follows the current state and gives the usual call when the choice
+ * would be random. (ID 521)
+ */
+CALCITE_V1_IMPORT("live_entity_sounds") int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

@@ -428,3 +428,21 @@ int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, siz
 | `state` | `u32` | Die Laufzeit-ID des Blockzustands. |
 
 Ergebnis: `bytes`. Ein unbenanntes NBT-Compound mit `type` (Zeichenkette mit Namensraum), `max_tickets` (Int, Kapazität des Typs) und `valid_range` (Int, wie nah ein Mob dem Ort in Blöcken kommen muss). Spätere Versionen können Schlüssel hinzufügen und Typen, die du nicht kennst.
+
+## chunk_structure_starts
+
+Kopiert die indizierten Strukturstarts eines vollständigen Chunks in Speicherreihenfolge. Überspringt Starts ohne Teilbegrenzungen, folgt keinen Verweisen und lädt keine Chunks. Liefert `not_found`, wenn der Chunk nicht mehr vollständig ist, und `budget_exceeded` bei mehr als 65536 Bytes, ohne Teilergebnis.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | Ein Chunk in dieser Region aus `chunk_at` oder dem aktuellen Ereignis `chunk_load`. |
+
+Ergebnis: `bytes`. Chunk-X und -Z als `i32` in Little Endian, danach Strukturstarts bis zum Ende. Jeder Start und jedes Teil beginnen mit der Länge seiner Nutzdaten als `u32`, ohne das Längenfeld selbst. Ein Start enthält die Länge der UTF-8-ID als `u32`, die Verweiszahl als `i32`, die Anzahl der Teile als `u32`, die ID und die Teile in Speicherreihenfolge. Jedes Teil enthält die Länge der UTF-8-Typkennung als `u32`, eine `BlockBox` einschließlich der Ränder und die Typkennung, die bei unbekanntem Typ leer ist. Überspringe alle verbleibenden Bytes am Ende eines Datensatzes.

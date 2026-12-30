@@ -2874,3 +2874,22 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Coordenada Z. |
 
 Resultado: `bytes`. Un compuesto con las mismas claves que da `live_environment`.
+
+## live_entity_sounds
+
+Consulta los sonidos incluso si la entidad está silenciada. La consulta no reproduce nada, no cambia el estado ni consume números aleatorios. `ambient` refleja el estado actual y devuelve el sonido habitual si la elección depende del azar.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 521 | 1.143 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Una entidad activa. |
+| `damage` | `str` | Tipo de daño para elegir el sonido del jugador herido y comprobar la armadura del lobo. Un tipo desconocido devuelve `not_found`. |
+
+Resultado: `bytes`. Un compuesto NBT incluye siempre `source` (Int, un valor de `SoundSource`), `step_from_block` (Byte, 0 o 1) y los ID de sonido `swim`, `splash`, `fast_splash` (String). Los ID opcionales de tipo String son `small_fall`, `big_fall`, `hurt`, `death`, `step`, `ambient`, `celebrate`, `bucket`. Se omiten los sonidos no disponibles o desactivados. Si falta `step`, el valor 1 indica que el bloque bajo los pies determina el sonido y el 0 que no hay sonido de pasos habitual. Solo los mobs tienen `volume` (Float) y `ambient_interval` (Int, en ticks). Un maniquí no tiene ninguno de los dos. Ignora las claves desconocidas que se añadan más adelante.

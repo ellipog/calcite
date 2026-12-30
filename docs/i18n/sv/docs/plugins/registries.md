@@ -102,6 +102,24 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
+I en liveinstans av en native plugin expanderar `set.snapshot(ctx)` en tagg i paketens ordning eller kontrollerar en uttrycklig lista i den ordning namnen lades till. Resultatet är ett `RegistrySnapshot` där varje namn förekommer en gång. En tom tagg är giltig. En saknad tagg ger `not_found`, och bytestabeller och dimensioner ger `unsupported`. En ögonblicksbild av en tagg hoppar över inaktiverade föremål och behåller ordningen på övriga poster. För uttryckliga listor fungerar `set.explicit_snapshot(ctx)` i alla omfång, även i WebAssembly.
+
+Hämta antalet med `len()`, gå igenom `names()` eller kontrollera ett sparat namn med `contains_name`. Använd `contains(ctx, entry)` för att kontrollera ett handtag från det aktuella anropet och `entries(ctx)` för att slå upp alla namn på nytt. Om ett uppslag misslyckas får du ingen ofullständig lista. En ögonblicksbild som sparats i liveinstansen behåller namnen efter `/reload`. Ta en ny ögonblicksbild av den ursprungliga mängden för att se ändringarna. `/plugin reload` ersätter liveinstansen och tar bort dess ögonblicksbilder.
+
+`intersection` och `difference` behåller ordningen på vänster sida. `union` lägger till nya namn i den ordning de förekommer på höger sida. Om du blandar register får du `bad_argument` även för tomma ögonblicksbilder.
+
+```calx
+import calcite.{AbiError, LiveCtx, REGISTRY_BLOCK}
+import calcite.registry_sets.{RegistrySet}
+
+fn available_logs(ctx: LiveCtx, excluded: RegistrySet) -> List<String> ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "logs")
+    let all = try logs.snapshot(ctx)
+    let skip = try excluded.snapshot(ctx)
+    return (try all.difference(skip)).names()
+}
+```
+
 ## Välja djurvarianter {#choosing-animal-variants}
 
 När insticksmodulen har lästs in ger `ctx.synced_entry_name("cat_variant", "black")` svaret `minecraft:black` om posten är aktiv. Uppslaget använder det synkroniserade register som är bundet till anropet. Det räcker inte att filen finns på disken. Ett okänt namn eller ett register utanför den här gruppen ger `not_found`.
@@ -162,6 +180,38 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 ```
 
 `TagFile.read` och `TagFile.json` bevarar ordningen och upprepade referenser i en enskild fil. Utelämnar du namnrymden används `minecraft`. Servern kombinerar paketen i ordning, expanderar nästlade taggar och behåller den första förekomsten av varje post. Använd `replace: true` för att ta bort bidrag från tidigare paket och `live_tag` för att läsa de aktuella medlemmarna.
+
+## Dialoglistor {#dialog-lists}
+
+Använd `calcite.dialog_lists` för att skapa en meny i ett datapaket. Spara det returnerade JSON-värdet i `data/garden/dialog/guide.json` och definiera taggen i `data/garden/tags/dialog/trails.json`. Om din plugin ska ta emot svaret, se [virtuella dialoger](virtual-objects.md#dialogs).
+
+```calx
+import calcite.{AbiError}
+import calcite.dialog_lists.{DialogList, DialogRef, Dialogs}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn guide_file() -> (String, Json) ! AbiError {
+    let trails = DialogList { title: Json.Str("Trails"), dialogs: Dialogs.Tag("garden:trails") }
+    let guide = DialogList {
+        title: Json.Str("Guide"),
+        dialogs: Dialogs.Entries([
+            DialogRef.Named("minecraft:server_links"),
+            DialogRef.Inline(try trails.json()),
+        ]),
+        columns: 1,
+    }
+    return (try pack_path("dialog", "garden:guide"), try guide.json())
+}
+```
+
+`Dialogs.Tag` tar taggens ID för hela listan utan `#`. `Dialogs.Entries` behåller ordning och upprepningar för dialoger som anges med namn eller skrivs direkt i listan. `DialogList.read` godtar även en tom lista eller ett enskilt mål. `json` skriver ett enskilt mål utan omgivande lista. Namn och taggar utan namnrymd får `minecraft`.
+
+`columns` har standardvärdet 2 och måste vara positivt. `button_width` har standardvärdet 150 och kan vara mellan 1 och 1024. Om `after_action` ska vara `none` sätter du `pause` till false. `DialogList.live` läser den valda paketfilen med hjälp av dess ID. När servern läser in paketen slår den upp ID:n och taggar och kontrollerar formaterad text, åtgärder, innehållselement och inmatningsfält.
+
+`/reload` läser in taggarna igen och behåller dialogdefinitionerna från starten. När du ändrar en dialogfil kan `DialogList.live` läsa den nya versionen. Spelarna får fortfarande den gamla versionen tills servern startas om.
+
+Om du vill visa en lista med [`dialog_show`](virtual-objects.md#pause-screen-dialogs) eller öppna den från Esc-skärmen gör du om JSON till NBT med `to_bytes(parse_snbt("{json}")!)`. `to_bytes` finns i `calcite.kit` och `parse_snbt` i `std.nbt`. Båda anropen godtar upp till 64 nivåer av nästling. En fil i ett datapaket kan ha fler.
 
 ## Vad som kan registreras {#what-can-be-registered}
 
@@ -251,6 +301,10 @@ pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 Prova `/enchant @s runes:edge 2` med ett svärd i handen. `level_on` läser aktiva nivåer, `stored_in` läser lagrade nivåer och `book` skapar en förtrollad bok. `Levels.of` väljer komponenten för en `ItemEdit`. Med `Levels.set` tar 0 bort förtrollningen och 1 till 255 anger nivån utan kontroll av vanliga gränser och konflikter. Använd `Levels.put` innan du bygger stapeln.
+
+Efter inläsning kan du kontrollera föremålstypen med `supports(ctx, id, edit.item_id())` ([`enchantment_supports`](api/inventory.md#enchantment_supports)) från `calcite.enchantments`. Lägg till `primary: true` för att kontrollera om föremålet är ett av de primära. Vid nivåbaserat urval hoppas den kontrollen över för en vanlig bok (`minecraft:book`). `conflicts(ctx, a, b)` ([`enchantment_conflicts`](api/inventory.md#enchantment_conflicts)) kontrollerar båda riktningarna och räknar en förtrollning som oförenlig med sig själv. Använd `levels.conflicts(ctx, id)` för aktiva eller lagrade nivåer. Ett okänt namn ger ett fel även om en annan konflikt redan har hittats.
+
+`preview(ctx, edit, 20, 42)` ([`item_enchantment_preview`](api/inventory.md#item_enchantment_preview)) ger en fristående `List` med par (fullständigt förtrollnings-ID, nivå) i den ordning de valdes för kostnaden 20 och fröet 42. Urvalet använder stapelns `enchantable`-värde och `minecraft:in_enchanting_table`. Ange `tag: ""` för alla förtrollningar. En saknad tagg ger ett fel. Listan är tom om ingen förtrollning uppfyller kraven. För en vanlig bok visar urvalet vilka nivåer som kan lagras. Kontrollera befintliga nivåer separat innan du kombinerar dem. Förhandsvisningen lämnar föremålet, inventariet, erfarenheten och spelarens frö oförändrade. Förhandsvisningen slutar före förtrollningsbordets sista steg. Om bordet väljer flera förtrollningar för en vanlig bok tar det slumpmässigt bort en av dem. Om någon återstår väljer det en ledtråd.
 
 Vanilla-klienter får posten vid konfigurationen. Lägg till dess ID i `#minecraft:in_enchanting_table` i ett datapaket för att erbjuda förtrollningen vid bordet. Behåll samma ID efter omstart. Ett dubblerat ID i ett paket stoppar inläsningen, och en omladdning kan inte ta bort en förtrollning.
 
@@ -503,6 +557,26 @@ pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
 Live-anropen läser filen från det valda paketet med högst prioritet och returnerar `not_found` om filen saknas. Beskrivningar av rustningsdekorationer, målningstitlar och konstnärsnamn behåller textformateringen. Om du utelämnar `decal` blir värdet false.
 
 På en `ItemEdit` stöder `ArmorTrim.set` och `ArmorTrim.read` både namngivna och inbäddade poster. Detsamma gäller `set_banner_layers` och `banner_layers`. Inbäddade beskrivningar av rustningsdekorationer använder `Tag`. Använd `TrimMaterialRef.set` för en smidesingrediens. `set_painting` och `set_pottery_pattern` tar registernycklar. Anropa `build` för att kontrollera referenserna.
+
+### Placerade fanor och dekorerade krukor {#placed-banners-and-decorated-pots}
+
+Läs inlästa block i din region eller använd `whole_world` på servern. Läs innan du köar ändringar för samma block. `PlacedBanner.read` hämtar grundfärgen från blockets tillstånd och behåller namnets formatering och mönsterlagrens ordning. `DecoratedPot.read` tar en ögonblicksbild utan att öppna krukan. Båda kan läsa sparade data med `decode(ctx, state, bytes)`.
+
+Sidorna `back`, `left`, `right` och `front` utgår från krukans riktning. Varje sida kan ha en `ItemEdit`-mall. En sida utan värde skiljer sig från en sida med en tegelsten. Använd `pot_decorations(ctx, item)` för att läsa samma sidor på ett föremål. Dekorationerna behåller inaktiva förtrollningar. Både sidornas mallar och stapeln i krukan behåller det sparade antalet om det ligger mellan 1 och 99, även om den nuvarande stapelgränsen är lägre. Kontrollera varje stapel med `build(ctx)` innan du skriver den.
+
+`PotContents.Empty` anger en tom kruka, `PotContents.Item` en lagrad stapel och `PotContents.Loot` en tabell för byte med tillhörande frö innan bytet har lottats fram. Läsaren avrundar det numeriska värdet i `LootTableSeed` nedåt och använder 0 om det saknas. Om `LootTable` saknas ignoreras fröet.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{DecoratedPot, PlacedBanner}
+
+pub fn describe_pair(ctx: RegionCtx, world: World, flag: BlockPos, vase: BlockPos) -> String ! AbiError {
+    let banner = try PlacedBanner.read(ctx, world, flag)
+    let pot = try DecoratedPot.read(ctx, world, vase)
+    let front = if let side = pot.decorations.front { side.item_id() } else { "-" }
+    return "{banner.base_color} {banner.layers.len()} {front}"
+}
+```
 
 ## Recept {#recipes}
 

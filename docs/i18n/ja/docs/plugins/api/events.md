@@ -1870,3 +1870,20 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
 | `pos` | `block_pos` | いいえ | モブが触れたブロック。 |
 | `state` | `u32` | いいえ | 接触時のブロック状態の実行時 ID。 |
+
+## structure_placed
+
+`/place structure` コマンドがすべてのチャンクへの配置をエラーなく完了したとき、指定位置のリージョンで一度だけ発生します。自然生成と他の配置コマンドは対象外です。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 117 | 1.141 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | コマンドを実行したワールド。 |
+| `structure` | `str` | いいえ | 名前空間付きの構造物 ID。 |
+| `pos` | `block_pos` | いいえ | 指定したブロック位置。 |
+| `min` | `block_pos` | いいえ | 配置後の全ピースの最小座標。境界を含みます。 |
+| `max` | `block_pos` | いいえ | 配置後の全ピースの最大座標。境界を含みます。 |
+| `piece_count` | `i32` | いいえ | 最終的な構造物の開始データ内のピース数。 |

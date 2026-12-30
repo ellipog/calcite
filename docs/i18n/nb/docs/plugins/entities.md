@@ -273,6 +273,29 @@ pub fn boot_modifiers(ctx: RegionCtx, entity: Entity) -> usize ! AbiError {
 }
 ```
 
+Bruk `ModifierEdits` for å endre flere modifikatorer i en frittstående `ItemEdit`. Eksemplet fjerner en gammel rustningsbonus hvis den finnes, og legger til ett rustningspoeng på plassen for føttene. Det mislykkes hvis `trail:boots` allerede finnes for `armor`. Skriv gjenstanden tilbake separat for å oppdatere inventaret.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.equipment.{EquipmentModifier, ModifierDisplay, ModifierEdits}
+import calcite.items.{ItemEdit, Modifier}
+
+pub fn upgrade_boot_bonus(ctx: RegionCtx, item: mut ItemEdit) -> bool ! AbiError {
+    let bonus = Modifier { attribute: "armor", id: "trail:boots", amount: 1.0, slot: "feet" }
+    let edits = ModifierEdits {
+        remove: [(String("armor"), String("trail:old_boots"))],
+        insert: [EquipmentModifier { modifier: bonus, display: ModifierDisplay.Default }],
+    }
+    return try edits.apply(ctx, mut item)
+}
+```
+
+Hver oppføring kjennes igjen på paret av attributt og modifikator-ID. Navn uten navnerom og navn som starter med `:`, bruker `minecraft`. Samme ID kan brukes på ulike attributter. `insert` legger til nye oppføringer sist i angitt rekkefølge. `update` krever at paret finnes, og endrer mengde, operasjon og utstyrsplass uten å endre visningen eller plasseringen i lista. `ItemEdit.modifier` kan fortsatt legge til eller oppdatere én oppføring.
+
+`remove` tar imot par. `remove_slots` fjerner hele oppføringen hvis den gjelder minst én av de valgte plassene. `any` dekker alle plasser, `hand` begge hender, og `armor` omfatter kroppen og utelater salen. De andre oppføringene beholder rekkefølgen. Enkeltendringer avvises ved duplikate par, ved oppdatering av en oppføring som fjernes etter plass, eller hvis en ventende oppføring eller visningen av den har et ukjent felt. Bruk `replace` alene for å angi en ordnet liste, rydde opp i duplikater eller fjerne alle modifikatorer med `some([])`. Visningen kan være `Default`, `Hidden` eller `Override(Tag)` for egen tekst med valgfri formatering.
+
+`apply` sjekker hele den redigerte gjenstanden først. Ved feil forblir de opprinnelige endringene urørt. Du får true bare når den gjeldende lista endres. En tom endring, fjerning uten treff eller en likeverdig liste gir false og bevarer arvede verdier og ventende endringer.
+
 `MobEquipment.read(ctx, mob)` gir et øyeblikksbilde av skapningens lagrede utstyr og grunnsjansene for å slippe det. Bruk `RegionCtx` eller `ServerCtx` med `whole_world`. Enhetsdataene må få plass i 1 MiB. Denne trekningen gjelder ikke spillere, rustningsstativer eller utstillingsdukker. `occupied()` viser plassene som er i bruk, i spillets rekkefølge, først hendene, så rustning fra føtter til hode, kroppsrustning og sal. `item(ctx, slot)` gir en frittstående kopi av gjenstanden eller `none`.
 
 ```calx

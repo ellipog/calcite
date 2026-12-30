@@ -117,6 +117,10 @@ Na mesma chamada de região, passe o conteúdo atual do espaço de `inventory_ge
 
 `change` consulta a alteração e `component` o valor efetivo. `unset` oculta o padrão, `reset` o restaura e `copy_component` copia um valor resolvido. Use `set` para qualquer componente persistente aceito pelo codec. As regras de `Tool` determinam velocidade e drops separadamente, em ordem. `modifier` substitui um par de atributo e ID. `on_consume` acrescenta um efeito.
 
+A partir da API 1.142, `components(ctx)` ([`item_defaults`](api/inventory.md#item_defaults)) retorna todos os valores efetivos, inclusive os herdados. `item_defaults` retorna `wrong_phase` em `on_load` tanto na primeira carga quanto ao recarregar o plugin. `changed_keys()` lista apenas as alterações, inclusive as remoções. `overridden` verifica se o valor difere do padrão.
+
+`with_changes` copia as alterações selecionadas para uma nova pilha e valida o resultado inteiro. O filtro recebe IDs completos. Ao selecionar `minecraft:enchantments` ou `minecraft:stored_enchantments`, você também copia os encantamentos inativos daquele componente. `matches_without` ignora os componentes listados e, se o último argumento for `true`, a quantidade. Se a lista contiver um componente desconhecido, `matches_without` retorna `not_found`. Sempre compara o tipo de item e os encantamentos inativos.
+
 `parry` define o alcance máximo normal em quatro blocos e reduz pela metade o dano dos golpes que atendem às condições durante o bloqueio. Um item sem `attack_range` usa o `entity_interaction_range` do jogador. Depois de `parry`, ele usa os valores do componente, com uma margem de 0.3 ao redor da entidade e alcance de 5 no modo criativo. `read` inclui os valores herdados e retorna `none` se o componente estiver ausente. `set` substitui apenas esse componente. Todas as regras aplicáveis em `damage_reductions` são executadas em ordem. Uma lista vazia não bloqueia nenhum dano. Use um `RegistrySet` de `REGISTRY_DAMAGE_TYPE` para `types` ou `bypassed_by`, `BlockingWear` para o desgaste do item e `SoundEvent` para os sons.
 
 `put_data` e `put_tag` salvam `custom_data` com namespace visível ao cliente. Não confie nesses dados para verificar cargas ou propriedade. Componentes privados ficam no servidor e podem ser lidos por outros plugins.
@@ -274,6 +278,28 @@ pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? 
 ```
 
 Crie uma estrela com `FireworkExplosion` e escolha uma forma com `FireworkShape`. As listas `colors` e `fade_colors` preservam os números inteiros com sinal, as repetições e a ordem. Configure `has_trail` e `has_twinkle` separadamente. Um foguete aceita até 256 efeitos. O valor de `flight_duration` vai de 0 a 255. Um foguete comum herda o valor 1. Um componente `Fireworks` vazio usa 0.
+
+## Salvar os slots de um contêiner {#saving-container-slots}
+
+Passe a lista `Items` de uma única entidade de bloco para `ItemSlots.read_items`. O codec converte os valores numéricos dos slots em inteiros. Se `Slot` estiver ausente, o valor será 0. Só contam os 8 bits menos significativos, então `-1b` indica o slot 255. Para `minecraft:container`, `ItemSlots.read_container` exige um campo numérico `slot` e um `item` aninhado. Informe sempre a capacidade (0–256) para preservar os slots vazios no fim. Os dois leitores rejeitam entradas malformadas, slots duplicados e índices fora do intervalo. A lista inteira deve respeitar os limites de 2 MiB do NBT de itens.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_slots.{ItemSlots}
+import calcite.items.{new_item}
+import std.nbt.{Tag}
+
+pub fn packed(ctx: RegionCtx, items: Tag) -> List<u8> ! AbiError {
+    let slots = try ItemSlots.read_items(ctx, 27, items)
+    var box = try new_item("shulker_box")
+    try box.set("container", try slots.container(ctx))
+    return try box.build(ctx)
+}
+```
+
+Comece com `ItemSlots.empty(size)` ou uma lista salva. `get(slot)` retorna uma cópia ou `none`. Os dois leitores preservam as quantidades salvas de 1 a 99 mesmo quando o limite atual da pilha para o tipo de item é menor. Use `build(ctx)` para validar a pilha antes de gravá-la. `set(ctx, slot, stack)` valida a pilha antes da troca. Passe `none` para esvaziar o slot. `items(ctx)` e `container(ctx)` validam cada pilha e retornam apenas os slots ocupados em ordem crescente, sem gravar no inventário.
+
+`edit.with_type(ctx, "iron_pickaxe")` cria uma cópia validada com a mesma quantidade, os valores explícitos e as marcações de remoção. Os outros componentes herdam os valores padrão do novo tipo. O original fica intacto mesmo se a quantidade exceder o novo limite.
 
 ## Montar pilhas sem o SDK {#building-stacks-without-the-sdk}
 

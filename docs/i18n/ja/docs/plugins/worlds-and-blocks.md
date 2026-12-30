@@ -372,6 +372,25 @@ API 1.119 以降、`block_fluid_current(world, pos, state)` は、ある場所�
 
 状態や高さが無効なら `bad_argument`、リージョンの境界を越えると `out_of_region`、隣のチャンクが読み込まれていないかアンロード中なら `not_found`、プロバイダーの呼び出しや権限の確認の中では `wrong_phase` を返します。
 
+## 看板を読み取る {#reading-signs}
+
+`Sign.read(ctx, world, pos)` は現在のリージョンに読み込まれた看板や吊り看板を読み取ります。サーバースコープで使うには `whole_world` が必要です。`Sign.decode(ctx, bytes)` は任意の `Ctx` で保存済みの複合タグを 1 つ、最大 1 MiB まで読み取ります。スナップショットには `hanging`、`waxed`、`allow_op_features` が含まれます。表面 `front` と裏面 `back` ごとに、染料の色 `color`、発光状態 `glowing`、4 行の `messages`、任意の `filtered_messages` があり、各行は元のコンポーネント `component` とプレーンテキスト `plain` を保持します。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.kit.{Event}
+import calcite.signs.{SignView}
+
+pub fn filtered_first_line(ctx: RegionCtx, e: Event) -> String? ! AbiError {
+    let side = (try SignView.for_command(ctx, e)) else return none
+    return some(side.filtered_lines[0].copy())
+}
+```
+
+`player_sign_command` で `SignView.for_command` を呼ぶと、各コマンドの実行前にクリックされた面を読み直します。先に実行されたコマンドで看板が変わっている場合があります。看板が取り除かれていると `none` が返りますが、残りのコマンドは引き続き実行できます。このイベントにプレイヤーのフィルター設定は含まれません。保存済みのフラグで権限は付与されず、コマンドの変更には引き続き `console` が必要です。
+
+`Sign.filtered_side(front)` でスナップショットからも同じ表示内容を取得できます。`filtered_lines` は常に 4 行です。`has_filtered_copy` が真になるのは、対象の面に有効な `filtered_messages` リストがある場合だけです。リストがない場合や形式が正しくない場合は、同じ面の `messages` から 4 行すべてを取得します。
+
 ## 焚き火 {#campfires}
 
 `Campfire.read` は現在のリージョン内の焚き火または魂の焚き火を 1 回読み取ります。サーバーからは `whole_world` が必要です。各スタックはアイテムのコーデックで検証されます。4 か所をまとめて見るには `slots` を使います。`slot(index)` は添字が 0 から 3 の範囲にあるかを確認します。空の場所では `item == none` ですが、`elapsed` と `total` のティック数が残る場合があります。スナップショット内の `ItemEdit` を編集してもブロックは変化しません。
@@ -1052,6 +1071,9 @@ pub fn go_on(ctx: GlobalCtx) ! AbiError {
 | `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | セクション全体を置き換え、ライティングを再計算してクライアントに送信します。`world_write` が必要です。 | チャンク座標が -134217728 から 134217727 の範囲外の場合、セクションがワールドの上や下にある場合、または存在しないブロックステートやバイオームの番号がある場合は `bad_argument`。`states` や `biomes` の長さが誤っている場合、または `reserved` が 0 でない場合は `bad_layout`。`out_of_region`、`not_found`。 |
 | `chunk_at(world, chunk_x, chunk_z)` | チャンク座標にあるチャンク。その NBT、[レコード](data-and-config.md#owners-and-lifetimes)、タスクに使います。 | チャンク座標が -134217728 から 134217727 の範囲外なら `bad_argument`。`out_of_region`、`not_found`。サーバーのチャンクハンドルが足りないときは `budget_exceeded`。 |
 | `chunk_nbt_read(chunk)` | Anvil が保存する形式のチャンクの NBT。`scratch_read` で読むスクラッチバッファに入ります。 | `out_of_region`、`not_found`。無効になったチャンクハンドルは `stale_handle`。スクラッチバッファが多すぎると `budget_exceeded`。 |
+| `chunk_structure_starts(chunk)` | このチャンクを起点とするインデックス内の構造物。 | `out_of_region`, `not_found`, `stale_handle`, `budget_exceeded` は 65536 バイトを超えた場合。 |
+
+`ChunkStarts` を `calcite.structure_starts` からインポートします。`chunk_at` または現在の `"chunk_load"` イベントで取得したハンドルを `ChunkStarts.read(try ctx.chunk_structure_starts(chunk))` に渡します。スナップショットにはチャンクの座標 `chunk_x` と `chunk_z`、保存順に並んだ `starts` が入ります。各開始データには構造物 ID の `structure`、参照数の `references`、境界を含む `bounds`、ピースの一覧 `pieces`（`List<StartPiece>`）があります。各ピースの `kind` は種類の指定がなければ空です。`bounds` は両端を含む `BlockBox` です。ボックスのない開始データは省き、チャンクの読み込みや参照先の検索は行いません。ピースが別のチャンクに及ぶこともあります。インデックスだけでは実際に配置されたブロックは分かりません。
 
 ブロックエンティティとチャンクデータの操作には、通常のリージョン呼び出しと、そのリージョン内の完全に読み込まれたチャンクが必要です。書き込みは成功後に反映され、読み取りには確定済みのデータが返ります。`chunk_at` が返すハンドルは呼び出しをまたいで保持できます。チャンクイベントのハンドルはコールバック中のみ有効です。読み取りのたびに、呼び出し元のリージョンにチャンクが完全に読み込まれているか確認します。非圧縮の Anvil NBT は `scratch_read` で読み取り、`scratch_free` で解放します。
 

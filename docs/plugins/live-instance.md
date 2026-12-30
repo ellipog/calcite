@@ -339,6 +339,7 @@ Commands, structures and items put NBT into a block entity without asking. `bloc
 | `live_entity_read`, `live_entity_write` | Its saved data, read and merged as `/data` does. Slower than the others. |
 | `live_entity_kept`, `live_entity_keep` | The plugin's own data on an entity, any entity, saved with it. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Hurt it, do what follows from an attack, give or take an effect, send its event to clients, swing its arm. |
+| `live_entity_sounds` | `EntitySounds.read(ctx, who)` in `calcite.sounds` reads the configured sounds even for a silent entity. Pass a damage type as the last argument to check its hurt sound. `fall(5)` chooses the larger fall sound. |
 | `live_entity_hurt_animation` | Shows the hit immediately without damage. Takes the same arguments as `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Riding, who rides, where a rider sits. |
 | `live_raider`, `live_raider_join`, `live_raider_leave` | Check `raid_status` before using the raid ID. Leave one raid before joining another. Pass false to `live_raider_leave` to keep a raid nearby from taking the raider back. A protection rule at the raider or the raid center can refuse the change. |
@@ -348,6 +349,10 @@ Commands, structures and items put NBT into a block entity without asking. `bloc
 | `live_entity_watch` | Asks for `entity_load`, `entity_unload` and `entity_tick` of vanilla's entities of a type, or for `item_come`. |
 | `live_watchers` | The players who see it. |
 | `live_collide`, `live_clip` | How far a box can move, and what a line meets. |
+
+`source` identifies the `SoundSource` volume control. A zombie has its own `step`. When `step` is absent, check `step_from_block`. For a player it is `true`, so the block underfoot determines the sound. For a bee it is `false`, so there is no usual footstep. Only mobs have `volume` and `ambient_interval`. The interval is in ticks. A mannequin has neither field.
+
+`ambient` follows the entity’s current state. A drowned in water gives `minecraft:entity.drowned.ambient_water`. If playback would choose at random, the query gives the usual call. It changes no state and uses no random numbers. A skeleton horse gives `minecraft:entity.skeleton_horse.swim` for `swim`. A valid dragon part has the basic swim and splash sounds, without the dragon’s own calls.
 
 Since API 1.130, `ctx.live_entity_get(e, LIVE_FIELD_AIR_DRAG)` gives the fraction of vertical speed kept in air. `LIVE_FIELD_DEFAULT_GRAVITY` is in blocks per tick squared and includes current attribute modifiers. A minecart has 0.04, or 0.005 in water, and squids always have 0.08. `LIVE_FIELD_GRAVITY` is the same number, or 0 while gravity is turned off. These read-only values precede effects such as slow falling and cannot predict the next velocity.
 

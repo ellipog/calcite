@@ -428,3 +428,21 @@ int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, siz
 | `state` | `u32` | El ID del estado de bloque en ejecución. |
 
 Resultado: `bytes`. Un compuesto NBT sin nombre con `type` (cadena con espacio de nombres), `max_tickets` (Int, capacidad del tipo) y `valid_range` (Int, distancia en bloques a la que debe acercarse un mob). Las versiones posteriores pueden añadir claves, y tipos que no conozcas.
+
+## chunk_structure_starts
+
+Copia en el orden guardado los inicios de estructuras indexados que pertenecen a un chunk completo. Omite los inicios sin cajas de piezas, no sigue referencias ni carga chunks. Devuelve `not_found` si el chunk ya no está completo y `budget_exceeded` si supera los 65536 bytes, sin resultados parciales.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | Un chunk de esta región obtenido con `chunk_at` o del evento `chunk_load` actual. |
+
+Resultado: `bytes`. X y Z del chunk como `i32` en little-endian, seguidos de los inicios hasta el final. Cada inicio y cada pieza comienzan con la longitud de sus datos como `u32`, sin contar el propio campo de longitud. Un inicio contiene la longitud del ID en UTF-8 como `u32`, el número de referencias como `i32`, el número de piezas como `u32`, el ID y las piezas en el orden guardado. Cada pieza contiene la longitud del tipo en UTF-8 como `u32`, una `BlockBox` con límites inclusivos y el tipo, vacío si se desconoce. Omite los bytes que sobren al final de cada registro.

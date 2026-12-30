@@ -372,6 +372,25 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 
 状态或高度无效时返回 `bad_argument`，跨越区域边界时返回 `out_of_region`，相邻区块未加载或正在卸载时返回 `not_found`，在提供者的调用或权限检查中返回 `wrong_phase`。
 
+## 读取告示牌 {#reading-signs}
+
+`Sign.read(ctx, world, pos)` 可读取当前区域内已加载的告示牌或悬挂式告示牌。在服务器作用域中需要 `whole_world`。`Sign.decode(ctx, bytes)` 可在任何 `Ctx` 中读取单个已保存的复合标签，大小上限为 1 MiB。快照包含 `hanging`、`waxed` 和 `allow_op_features`。正面 `front` 和背面 `back` 分别提供染料颜色 `color`、发光状态 `glowing`、四行 `messages` 以及可选的 `filtered_messages`。每行都保留原始组件 `component` 和纯文本 `plain`。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.kit.{Event}
+import calcite.signs.{SignView}
+
+pub fn filtered_first_line(ctx: RegionCtx, e: Event) -> String? ! AbiError {
+    let side = (try SignView.for_command(ctx, e)) else return none
+    return some(side.filtered_lines[0].copy())
+}
+```
+
+在 `player_sign_command` 中，`SignView.for_command` 会在执行每条命令前重新读取玩家点击的一面。先前的命令可能已更改告示牌。如果告示牌已被移除，调用会返回 `none`，其余命令仍可继续执行。事件不包含玩家的文本过滤偏好。保存的标志不会授予权限，修改命令仍需 `console`。
+
+`Sign.filtered_side(front)` 可从快照中取得同样的视图。`filtered_lines` 始终包含四行。`has_filtered_copy` 仅在这一面存在有效的 `filtered_messages` 列表时为真。如果列表缺失或格式有误，四行文本都取自这一面的 `messages`。
+
 ## 营火 {#campfires}
 
 `Campfire.read` 在当前区域内一次读取普通营火或灵魂营火的数据。通过服务器上下文读取时需要 `whole_world`。物品编解码器会检查每个物品堆。用 `slots` 查看全部四个位置，或用 `slot(index)` 检查索引是否在 0 到 3 之间。空位的 `item == none`，但 `elapsed` 和 `total` 仍可能保留游戏刻数。编辑快照中的 `ItemEdit` 不会改变方块。
@@ -1052,6 +1071,9 @@ pub fn go_on(ctx: GlobalCtx) ! AbiError {
 | `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | 替换整个区块段，重新计算其光照并发送给客户端。需要 `world_write`。 | 区块坐标超出 -134217728 到 134217727、区块段位于世界上方或下方，或方块状态或生物群系编号不存在时返回 `bad_argument`。`states` 或 `biomes` 长度错误，或 `reserved` 不为 0 时返回 `bad_layout`。`out_of_region`、`not_found`。 |
 | `chunk_at(world, chunk_x, chunk_z)` | 某个区块坐标处的区块，用于访问其 NBT、[记录](data-and-config.md#owners-and-lifetimes)和任务。 | 区块坐标超出 -134217728 到 134217727 时返回 `bad_argument`。`out_of_region`、`not_found`。服务器的区块句柄用尽时返回 `budget_exceeded`。 |
 | `chunk_nbt_read(chunk)` | 区块按 Anvil 格式保存的 NBT，放在临时缓冲区中，供 `scratch_read` 读取。 | `out_of_region`、`not_found`。区块句柄已失效时返回 `stale_handle`。临时缓冲区过多时返回 `budget_exceeded`。 |
+| `chunk_structure_starts(chunk)` | 索引中以此区块为起点的结构。 | `out_of_region`、`not_found`、`stale_handle`、`budget_exceeded` 表示超过 65536 字节。 |
+
+`ChunkStarts` 从 `calcite.structure_starts` 导入。将 `chunk_at` 或当前 `"chunk_load"` 事件提供的句柄传给 `ChunkStarts.read(try ctx.chunk_structure_starts(chunk))`。快照包含区块坐标 `chunk_x` 和 `chunk_z`，以及按保存顺序排列的 `starts`。每个起点都有结构 ID `structure`、引用计数 `references`、包含边界的 `bounds` 和部件列表 `pieces`（类型为 `List<StartPiece>`）。每个部件的 `kind` 在未指定类型时为空。`bounds` 是包含边界的 `BlockBox`。此调用跳过没有包围盒的起点，不加载区块，也不沿引用查找。部件可能延伸到其他区块。仅凭索引无法确定实际放置的方块。
 
 方块实体和区块数据调用需要在普通区域调用中操作该区域内已完整加载的区块。写入仅在调用成功后生效；读取只能看到已提交的数据。`chunk_at` 返回的句柄可以跨调用保留。区块事件提供的句柄仅在回调期间有效。每次读取都会检查区块是否仍在调用方区域内完整加载。用 `scratch_read` 读取未压缩的 Anvil NBT，用 `scratch_free` 释放缓冲区。
 

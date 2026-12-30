@@ -102,6 +102,24 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
+W instancji live natywnej wtyczki `set.snapshot(ctx)` rozwija tag w kolejności pakietów lub sprawdza jawną listę w kolejności dodawania wpisów. Wynikowy `RegistrySnapshot` zawiera każdą nazwę tylko raz. Pusty tag jest prawidłowy. Brak tagu daje `not_found`, a tabele łupów i wymiary zwracają `unsupported`. Migawka tagu pomija wycofane przedmioty i zachowuje kolejność pozostałych wpisów. Dla jawnych list `set.explicit_snapshot(ctx)` działa w każdym zakresie, również w WebAssembly.
+
+Odczytaj liczbę wpisów za pomocą `len()`, przejdź po `names()` lub sprawdź zapisaną nazwę przez `contains_name`. Użyj `contains(ctx, entry)`, aby sprawdzić bieżący uchwyt, i `entries(ctx)`, aby ponownie odszukać wszystkie nazwy. Jeśli choć jednej nie da się znaleźć, nie otrzymasz częściowej listy. Migawka zapisana w instancji live zachowuje nazwy po wykonaniu `/reload`. Aby zobaczyć zmiany, utwórz nową migawkę pierwotnego zbioru. Polecenie `/plugin reload` zastępuje instancję live i usuwa zapisane w niej migawki.
+
+`intersection` i `difference` zachowują kolejność z lewej strony. `union` dopisuje nowe nazwy w kolejności ich występowania po prawej stronie. Łączenie różnych rejestrów daje `bad_argument` nawet przy pustych migawkach.
+
+```calx
+import calcite.{AbiError, LiveCtx, REGISTRY_BLOCK}
+import calcite.registry_sets.{RegistrySet}
+
+fn available_logs(ctx: LiveCtx, excluded: RegistrySet) -> List<String> ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "logs")
+    let all = try logs.snapshot(ctx)
+    let skip = try excluded.snapshot(ctx)
+    return (try all.difference(skip)).names()
+}
+```
+
 ## Wybór wariantów zwierząt {#choosing-animal-variants}
 
 Po załadowaniu wtyczki `ctx.synced_entry_name("cat_variant", "black")` zwraca `minecraft:black`, jeśli wpis jest aktywny. Wyszukiwanie korzysta z synchronizowanego rejestru powiązanego z wywołaniem. Sam plik na dysku nie aktywuje wpisu. Nieznana nazwa lub rejestr spoza tej grupy daje `not_found`.
@@ -162,6 +180,38 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 ```
 
 `TagFile.read` i `TagFile.json` zachowują kolejność i powtórzenia odwołań w jednym pliku. Domyślna przestrzeń nazw to `minecraft`. Serwer łączy paczki po kolei, rozwija zagnieżdżone tagi i zachowuje pierwsze wystąpienie każdego wpisu. Użyj `replace: true`, aby odrzucić wpisy z wcześniejszych paczek, a `live_tag`, aby odczytać aktualną zawartość tagu.
+
+## Listy okien dialogowych {#dialog-lists}
+
+Użyj `calcite.dialog_lists`, aby utworzyć menu w paczce danych. Zapisz zwrócony JSON w `data/garden/dialog/guide.json`, a tag zdefiniuj w `data/garden/tags/dialog/trails.json`. Jeśli odpowiedź ma trafić do wtyczki, zobacz [wirtualne okna dialogowe](virtual-objects.md#dialogs).
+
+```calx
+import calcite.{AbiError}
+import calcite.dialog_lists.{DialogList, DialogRef, Dialogs}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn guide_file() -> (String, Json) ! AbiError {
+    let trails = DialogList { title: Json.Str("Trails"), dialogs: Dialogs.Tag("garden:trails") }
+    let guide = DialogList {
+        title: Json.Str("Guide"),
+        dialogs: Dialogs.Entries([
+            DialogRef.Named("minecraft:server_links"),
+            DialogRef.Inline(try trails.json()),
+        ]),
+        columns: 1,
+    }
+    return (try pack_path("dialog", "garden:guide"), try guide.json())
+}
+```
+
+`Dialogs.Tag` przyjmuje identyfikator tagu dla całej listy bez znaku `#`. `Dialogs.Entries` zachowuje kolejność i powtórzenia okien wskazanych nazwą oraz zdefiniowanych bezpośrednio na liście. `DialogList.read` akceptuje też pustą listę lub pojedynczy cel. `json` zapisuje pojedynczy cel bez otaczającej go listy. Nazwy i tagi bez przestrzeni nazw otrzymują `minecraft`.
+
+`columns` ma domyślną wartość 2 i musi być dodatnie. `button_width` ma domyślną wartość 150 i przyjmuje wartości od 1 do 1024. Aby ustawić `after_action` na `none`, ustaw `pause` na false. `DialogList.live` odczytuje wybrany plik paczki według identyfikatora. Podczas ładowania paczek serwer wyszukuje identyfikatory i tagi oraz sprawdza formatowany tekst, akcje, elementy treści i pola wejściowe.
+
+Polecenie `/reload` ponownie odczytuje tagi i zachowuje definicje okien dialogowych wczytane przy starcie serwera. Po zmianie pliku okna dialogowego `DialogList.live` może odczytać nową wersję. Do ponownego uruchomienia serwera gracze nadal otrzymują starą wersję.
+
+Aby pokazać listę przez [`dialog_show`](virtual-objects.md#pause-screen-dialogs) albo otwierać ją z ekranu Esc, zamień jej JSON na NBT za pomocą `to_bytes(parse_snbt("{json}")!)`. `to_bytes` jest w `calcite.kit`, a `parse_snbt` w `std.nbt`. Oba wywołania przyjmują do 64 poziomów zagnieżdżenia. Plik w paczce danych może mieć ich więcej.
 
 ## Co można zarejestrować {#what-can-be-registered}
 
@@ -251,6 +301,10 @@ pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 Trzymając miecz, wypróbuj `/enchant @s runes:edge 2`. Funkcja `level_on` odczytuje poziomy aktywne, `stored_in` zapisane, a `book` tworzy zaklętą książkę. `Levels.of` wybiera komponent dla `ItemEdit`. W `Levels.set` wartość 0 usuwa zaklęcie, a wartości od 1 do 255 ustawiają poziom bez sprawdzania zwykłych ograniczeń i konfliktów. Wywołaj `Levels.put` przed utworzeniem stosu.
+
+Po wczytaniu sprawdź typ przedmiotu za pomocą `supports(ctx, id, edit.item_id())` ([`enchantment_supports`](api/inventory.md#enchantment_supports)) z modułu `calcite.enchantments`. Dodaj `primary: true`, aby sprawdzić, czy przedmiot należy do podstawowych. Przy wyborze według poziomów ten warunek jest pomijany dla zwykłej książki (`minecraft:book`). `conflicts(ctx, a, b)` ([`enchantment_conflicts`](api/inventory.md#enchantment_conflicts)) sprawdza wykluczenia w obu kierunkach i uznaje dwa takie same zaklęcia za konflikt. Do sprawdzania aktywnych lub zapisanych poziomów służy `levels.conflicts(ctx, id)`. Nieznana nazwa powoduje błąd nawet wtedy, gdy wcześniej wykryto konflikt.
+
+`preview(ctx, edit, 20, 42)` ([`item_enchantment_preview`](api/inventory.md#item_enchantment_preview)) zwraca niezależną listę `List` par (pełny identyfikator zaklęcia, poziom) w kolejności wyboru dla kosztu 20 poziomów i ziarna 42. Przy wyborze używa wartości `enchantable` stosu oraz `minecraft:in_enchanting_table`. Podaj `tag: ""`, aby uwzględnić wszystkie zaklęcia. Brak tagu powoduje błąd. Jeśli żadne zaklęcie nie spełnia warunków, lista jest pusta. W przypadku zwykłej książki podgląd pokazuje poziomy, które można zapisać. Przed połączeniem sprawdź osobno istniejące poziomy. Podgląd pozostawia przedmiot, ekwipunek, doświadczenie i ziarno gracza bez zmian. Podgląd kończy się przed ostatnimi krokami stołu do zaklinania. Jeśli stół wybierze kilka zaklęć dla zwykłej książki, losowo usuwa jedno z nich. Jeśli pozostało jakieś zaklęcie, losuje wskazówkę.
 
 Klient bez modyfikacji dostaje wpis podczas konfiguracji. Dodaj ID do `#minecraft:in_enchanting_table` w paczce danych, aby udostępnić zaklęcie na stole do zaklinania. Zachowaj to samo ID po ponownym uruchomieniu. Powtórzone ID w paczce zatrzymuje ładowanie, a przeładowanie nie może usunąć zaklęcia.
 
@@ -503,6 +557,26 @@ pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
 Wywołania na żywo odczytują plik z wybranej paczki o najwyższym priorytecie. Jeśli go brakuje, zwracają `not_found`. Opisy zdobień zbroi, tytuły obrazów i nazwiska autorów zachowują formatowanie tekstu. Pominięcie `decal` oznacza wartość false.
 
 W `ItemEdit` metody `ArmorTrim.set` i `ArmorTrim.read` obsługują wpisy wskazane nazwą i zdefiniowane bezpośrednio w przedmiocie. Tak samo działają `set_banner_layers` i `banner_layers`. Opisy zdobień osadzone w przedmiocie używają typu `Tag`. Do składnika kowalskiego użyj `TrimMaterialRef.set`. Funkcje `set_painting` i `set_pottery_pattern` przyjmują klucze rejestru. Wywołaj `build`, aby sprawdzić odwołania.
+
+### Ustawione sztandary i zdobione garnki {#placed-banners-and-decorated-pots}
+
+Odczytuj wczytane bloki w swoim regionie lub użyj `whole_world` w kontekście serwera. Zrób to przed dodaniem zmian tego samego bloku do kolejki. `PlacedBanner.read` pobiera kolor tła ze stanu bloku i zachowuje formatowanie nazwy oraz kolejność warstw wzoru. `DecoratedPot.read` tworzy migawkę bez otwierania garnka. Obie metody odczytują zapisane dane za pomocą `decode(ctx, state, bytes)`.
+
+Strony `back`, `left`, `right` i `front` zależą od ustawienia garnka. Każda strona może mieć szablon `ItemEdit`. Brak wartości różni się od jawnie podanej cegły. Użyj `pot_decorations(ctx, item)`, aby odczytać te same strony przedmiotu. Dekoracje zachowują nieaktywne zaklęcia. Zarówno szablony poszczególnych stron, jak i stos w garnku zachowują zapisaną liczbę przedmiotów od 1 do 99, nawet jeśli bieżący limit stosu jest niższy. Przed zapisem sprawdź każdy stos za pomocą `build(ctx)`.
+
+`PotContents.Empty` oznacza pusty garnek, `PotContents.Item` przechowywany stos, a `PotContents.Loot` tabelę łupów z ziarnem przed losowaniem. Wartość liczbowa pola `LootTableSeed` jest zaokrąglana w dół. Jeśli brakuje tego pola, przyjmowana jest wartość 0. W przypadku braku `LootTable` ziarno jest pomijane.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{DecoratedPot, PlacedBanner}
+
+pub fn describe_pair(ctx: RegionCtx, world: World, flag: BlockPos, vase: BlockPos) -> String ! AbiError {
+    let banner = try PlacedBanner.read(ctx, world, flag)
+    let pot = try DecoratedPot.read(ctx, world, vase)
+    let front = if let side = pot.decorations.front { side.item_id() } else { "-" }
+    return "{banner.base_color} {banner.layers.len()} {front}"
+}
+```
 
 ## Receptury {#recipes}
 

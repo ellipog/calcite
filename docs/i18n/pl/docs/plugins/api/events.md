@@ -1870,3 +1870,20 @@ Mob dotknął bloku, który może na niego zadziałać. Anuluj zdarzenie, aby ty
 | `world` | [`handle:world`](README.md#handles) | nie | Świat. |
 | `pos` | `block_pos` | nie | Blok, którego dotknął mob. |
 | `state` | `u32` | nie | Identyfikator stanu bloku odczytany w chwili kontaktu. |
+
+## structure_placed
+
+Polecenie `/place structure` zakończyło umieszczanie struktury we wszystkich chunkach bez błędów. Zdarzenie występuje raz w regionie podanej pozycji. Nie obejmuje naturalnego generowania ani innych poleceń umieszczania.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 117 | 1.141 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym wykonano polecenie. |
+| `structure` | `str` | nie | Identyfikator struktury z przestrzenią nazw. |
+| `pos` | `block_pos` | nie | Podana pozycja bloku. |
+| `min` | `block_pos` | nie | Najmniejsze współrzędne części po umieszczeniu, włącznie. |
+| `max` | `block_pos` | nie | Największe współrzędne części po umieszczeniu, włącznie. |
+| `piece_count` | `i32` | nie | Liczba części w końcowym początku struktury. |

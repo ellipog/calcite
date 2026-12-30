@@ -1,0 +1,144 @@
+/// Detached slots for one block entity's Items or an item's container component.
+module item_slots
+
+import calcite.{AbiError, STATUS_BAD_ARGUMENT}
+import item_nbt.{item_bytes, item_size}
+import items.{ItemEdit, edit_item, new_item}
+import kit.{Ctx, one_tag}
+import std.nbt.{Tag}
+
+fn invalid() -> AbiError {
+    return AbiError { code: STATUS_BAD_ARGUMENT }
+}
+
+/// Neither list stores its capacity. Keep it even when the last slots are empty.
+pub struct ItemSlots {
+    slots: List<ItemEdit?>
+}
+
+impl ItemSlots {
+    pub fn empty(size: usize) -> ItemSlots ! AbiError {
+        if size > 256 { fail invalid() }
+        var slots = List<ItemEdit?>()
+        slots.reserve(size)
+        for _ in 0..size { slots.push(none) }
+        return ItemSlots { slots }
+    }
+
+    pub fn len(self) -> usize { return self.slots.len() }
+
+    /// Return a detached copy. A missing item and an invalid index are distinct.
+    pub fn get(self, slot: usize) -> ItemEdit? ! AbiError {
+        if slot >= self.len() { fail invalid() }
+        return self.slots[slot].copy()
+    }
+
+    /// Replace one slot after checking the stack, or clear it with none.
+    pub fn set<C: Ctx>(mut self, ctx: C, slot: usize, stack: ItemEdit?) ! AbiError {
+        if slot >= self.len() { fail invalid() }
+        if let edit = stack { _ = try edit.build(ctx) }
+        self.slots[slot] = stack.copy()
+    }
+
+    /// Read the Items list of one block entity. Slot is an unsigned byte in NBT.
+    pub fn read_items<C: Ctx>(ctx: C, size: usize, rows: Tag) -> ItemSlots ! AbiError {
+        return try read_slots(ctx, size, rows, false)
+    }
+
+    /// Read minecraft:container, including an item given by ID alone.
+    pub fn read_container<C: Ctx>(ctx: C, size: usize, rows: Tag) -> ItemSlots ! AbiError {
+        return try read_slots(ctx, size, rows, true)
+    }
+
+    /// Write the occupied slots in ascending order, with Slot beside id.
+    pub fn items<C: Ctx>(self, ctx: C) -> Tag ! AbiError {
+        return try self.write(ctx, false)
+    }
+
+    /// Write the occupied slots in ascending order as slot and item pairs.
+    pub fn container<C: Ctx>(self, ctx: C) -> Tag ! AbiError {
+        return try self.write(ctx, true)
+    }
+
+    fn write<C: Ctx>(self, ctx: C, nested: bool) -> Tag ! AbiError {
+        if self.len() > 256 { fail invalid() }
+        var rows = List<Tag>()
+        // Bound the stack bytes during assembly, then check the complete list.
+        var remaining = 2097152usize
+        for (i, slot) in self.slots.enumerate() {
+            let edit = slot else continue
+            let bytes = try edit.build(ctx)
+            if bytes.len() > remaining { fail invalid() }
+            remaining -= bytes.len()
+            let stack = try one_tag(bytes)
+            var row = LinkedMap<String, Tag>()
+            if nested {
+                row.insert("slot", Tag.Int(i32.wrap(i)))
+                row.insert("item", stack)
+            } else {
+                let Tag.Compound(fields) = stack else fail invalid()
+                row.insert("Slot", Tag.Byte(i8.wrap(i32.wrap(i))))
+                for (key, field) in fields { row.insert(key.copy(), field.copy()) }
+            }
+            rows.push(Tag.Compound(row))
+        }
+        let out = Tag.List(rows)
+        _ = try item_size(out)
+        return out
+    }
+}
+
+// Slot and count pass through Number.intValue in the stack codecs.
+fn number(tag: Tag) -> i32 ! AbiError {
+    if let n = tag.as_int() { return i32.wrap(n) }
+    let value = tag.as_float() else fail invalid()
+    return i32.saturate(value)
+}
+
+/// Read a saved item even when its count exceeds the current stack limit.
+/// Check the item and its patch at count one. Build the result before use.
+pub fn saved_item<C: Ctx>(ctx: C, value: Tag) -> ItemEdit ! AbiError {
+    if let Tag.String(id) = value {
+        let edit = try new_item(id.copy())
+        _ = try edit.build(ctx)
+        return edit
+    }
+    let Tag.Compound(fields) = value else fail invalid()
+    let count = if let n = fields.find("count") { try number(n) } else { 1 }
+    if count < 1 or count > 99 { fail invalid() }
+    var single = fields.copy()
+    single.insert("count", Tag.Int(1))
+    var edit = try edit_item(ctx, try item_bytes(Tag.Compound(single)))
+    edit.set_amount(count)
+    return edit
+}
+
+fn read_slots<C: Ctx>(ctx: C, size: usize, rows: Tag, nested: bool) -> ItemSlots ! AbiError {
+    var out = try ItemSlots.empty(size)
+    let Tag.List(entries) = rows else fail invalid()
+    if entries.len() > size { fail invalid() }
+    _ = try item_size(rows)
+    for entry in entries {
+        let Tag.Compound(row) = entry else fail invalid()
+        let slot = if nested {
+            let value = row.find("slot") else fail invalid()
+            let n = try number(value)
+            if n < 0 or row.len() != 2 { fail invalid() }
+            usize.wrap(n)
+        } else {
+            let n = if let value = row.find("Slot") { try number(value) } else { 0 }
+            usize.wrap(n & 255)
+        }
+        if slot >= size or out.slots[slot] != none { fail invalid() }
+        let stack = if nested {
+            let item = row.find("item") else fail invalid()
+            item.copy()
+        } else {
+            var fields = row.copy()
+            _ = fields.remove("Slot")
+            Tag.Compound(fields)
+        }
+        out.slots[slot] = some(try saved_item(ctx, stack))
+    }
+    return out
+}

@@ -1870,3 +1870,20 @@ En mobb berørte en blokk som kan påvirke den. Avbryt for å hoppe over virknin
 | `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
 | `pos` | `block_pos` | nei | Blokken som mobben berørte. |
 | `state` | `u32` | nei | Blokktilstandens ID under kjøring da mobben berørte blokken. |
+
+## structure_placed
+
+En `/place structure`-kommando fullførte plasseringen i alle chunkene uten feil. Hendelsen utløses én gang i regionen til den angitte posisjonen. Naturlig generering og andre plasseringskommandoer er utelatt.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 117 | 1.141 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen til kommandoen. |
+| `structure` | `str` | nei | Strukturens ID med navnerom. |
+| `pos` | `block_pos` | nei | Den angitte blokkposisjonen. |
+| `min` | `block_pos` | nei | De minste koordinatene til delene etter plasseringen, grensene medregnet. |
+| `max` | `block_pos` | nei | De største koordinatene til delene etter plasseringen, grensene medregnet. |
+| `piece_count` | `i32` | nei | Antall deler i den endelige strukturstarten. |

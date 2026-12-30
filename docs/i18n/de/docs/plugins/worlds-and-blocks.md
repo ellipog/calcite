@@ -372,6 +372,25 @@ Nur bereits übernommene Nachbarblöcke zählen. Im Server-Bereich zeigt `block_
 
 Die Funktion gibt `bad_argument` bei ungültigem Zustand oder ungültiger Höhe zurück, `out_of_region` an einer Regionsgrenze, `not_found`, wenn ein benachbarter Chunk nicht geladen ist oder gerade entladen wird, und `wrong_phase` im Aufruf eines Providers oder bei einer Berechtigungsprüfung.
 
+## Schilder lesen {#reading-signs}
+
+`Sign.read(ctx, world, pos)` liest ein geladenes Schild oder Hängeschild in dieser Region. Im Serverkontext ist dafür `whole_world` erforderlich. `Sign.decode(ctx, bytes)` liest in jedem `Ctx` ein einzelnes gespeichertes Compound-Tag bis 1 MiB. Die Momentaufnahme enthält `hanging`, `waxed` und `allow_op_features`. Vorderseite `front` und Rückseite `back` enthalten jeweils die Färbung `color`, den Leuchtstatus `glowing`, vier Zeilen in `messages` und gegebenenfalls `filtered_messages`. Jede Zeile behält die ursprüngliche Komponente `component` und den Klartext `plain`.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.kit.{Event}
+import calcite.signs.{SignView}
+
+pub fn filtered_first_line(ctx: RegionCtx, e: Event) -> String? ! AbiError {
+    let side = (try SignView.for_command(ctx, e)) else return none
+    return some(side.filtered_lines[0].copy())
+}
+```
+
+In `player_sign_command` liest `SignView.for_command` die angeklickte Seite vor jedem Befehl erneut. Ein früherer Befehl kann das Schild geändert haben. Hat er es entfernt, gibt der Aufruf `none` zurück und die übrigen Befehle können weiterhin ausgeführt werden. Das Ereignis enthält keine Filtereinstellung des Spielers. Die gespeicherten Flags erteilen keine Rechte. Für das Ändern des Befehls ist weiterhin `console` erforderlich.
+
+`Sign.filtered_side(front)` liefert dieselbe Ansicht aus einer Momentaufnahme. `filtered_lines` enthält immer vier Zeilen. `has_filtered_copy` ist nur wahr, wenn diese Seite eine gültige Liste `filtered_messages` hat. Fehlt die Liste oder ist sie fehlerhaft, stammen alle vier Zeilen aus `messages` auf dieser Seite.
+
 ## Lagerfeuer {#campfires}
 
 `Campfire.read` liest ein Lagerfeuer oder Seelenlagerfeuer einmal in der aktuellen Region oder auf dem Server mit `whole_world`. Der Gegenstandscodec prüft jeden Stapel. `slots` liefert alle vier Plätze, `slot(index)` prüft den Index von 0 bis 3. Auf einem leeren Platz gilt `item == none`, doch `elapsed` und `total` können noch Tickwerte enthalten. Änderungen an einem `ItemEdit` der Momentaufnahme lassen den Block unverändert.
@@ -1052,6 +1071,9 @@ Das Plugin fordert `commands`, `permissions`, `persistence` und `world_write` an
 | `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Ersetzt einen ganzen Abschnitt, berechnet die Beleuchtung neu und sendet ihn an die Clients. Erfordert `world_write`. | `bad_argument` für eine Chunk-Koordinate außerhalb von -134217728 bis 134217727, einen Abschnitt über oder unter der Welt oder eine Blockzustands- oder Biomnummer, die es nicht gibt. `bad_layout` bei falscher Länge von `states` oder `biomes` oder wenn `reserved` ungleich 0 ist. `out_of_region`, `not_found`. |
 | `chunk_at(world, chunk_x, chunk_z)` | Liefert den Chunk an den angegebenen Chunk-Koordinaten, damit du auf seine NBT-Daten, [Datensätze](data-and-config.md#owners-and-lifetimes) und Aufgaben zugreifen kannst. | `bad_argument` für eine Chunk-Koordinate außerhalb von -134217728 bis 134217727. `out_of_region`, `not_found`. Außerdem `budget_exceeded`, wenn der Server keine freien Chunk-Handles mehr hat. |
 | `chunk_nbt_read(chunk)` | Liefert die NBT-Daten des Chunks im Anvil-Speicherformat in einem temporären Puffer für `scratch_read`. | `out_of_region`, `not_found`. Außerdem `stale_handle` bei einem nicht mehr gültigen Chunk-Handle und `budget_exceeded` bei zu vielen temporären Puffern. |
+| `chunk_structure_starts(chunk)` | Indizierte Strukturen mit Start in diesem Chunk. | `out_of_region`, `not_found`, `stale_handle`, `budget_exceeded` bei mehr als 65536 Bytes. |
+
+Importiere `ChunkStarts` aus `calcite.structure_starts`. Übergib das Handle aus `chunk_at` oder dem aktuellen Ereignis `"chunk_load"` an `ChunkStarts.read(try ctx.chunk_structure_starts(chunk))`. Die Momentaufnahme enthält die Chunkkoordinaten `chunk_x` und `chunk_z` sowie `starts` in Speicherreihenfolge. Jeder Start hat eine ID `structure`, einen Verweiszähler `references`, die Grenzen `bounds` einschließlich der Ränder und ein Feld `pieces` vom Typ `List<StartPiece>`. Jedes Teil hat eine Kennung `kind`, die bei fehlender Angabe leer ist, und ein Feld `bounds` vom Typ `BlockBox`, das die Ränder einschließt. Der Aufruf überspringt Starts ohne Begrenzungsboxen, lädt keine Chunks und folgt keinen Verweisen. Teile können in andere Chunks reichen. Aus dem Index allein geht nicht hervor, welche Blöcke platziert wurden.
 
 Für den Zugriff auf Blockentitäten und Chunk-Daten brauchst du einen gewöhnlichen Regionsaufruf und einen vollständig geladenen Chunk in dieser Region. Schreibzugriffe werden erst nach erfolgreichem Aufruf wirksam. Lesezugriffe liefern die bereits übernommenen Daten. Ein von `chunk_at` zurückgegebenes Handle kannst du über mehrere Aufrufe hinweg behalten. Ein Handle aus einem Chunk-Ereignis gilt nur während des zugehörigen Callbacks. Bei jedem Lesezugriff prüft der Server, ob der Chunk noch vollständig in der aufrufenden Region geladen ist. Lies die unkomprimierten Anvil-NBT-Daten mit `scratch_read` und gib den Puffer mit `scratch_free` frei.
 
