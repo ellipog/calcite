@@ -144,7 +144,7 @@ import server.fake_entities.{FakeEntities, FakeLook, FakeProfile, ShownEntity, i
 import server.shown_mobs.{ShownMob, as_shown, trimmed_entity, trims}
 import server.type_displays.{Anchor as DisplayAnchor, AnchorKey as DisplayKey, Models as DisplayModels, TypeDisplays}
 import std.nbt.{Tag as PluginTag, encode_any as encode_plugin_tag}
-import world.entities.{CompactFalling, DeferredEntityItem, Enchanted, Entity, FALLING, IsoMobLane, MobClaims, MobSight, hopper_reach_of, run_iso_mob_lane, same_places, sight_of}
+import world.entities.{CompactFalling, DeferredEntityItem, Enchanted, Entity, FALLING, IsoMobLane, MobClaims, MobSight, hopper_reach_of, run_iso_mob_lane, same_place, same_places, sight_of}
 import plugin.abi_v1.{EVENT_ITEM_PICKUP, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED}
 import plugin.abi_v1.{Abilities as PluginAbilities, ExperienceStatus as PluginExperienceStatus, FoodStatus as PluginFoodStatus, Merchant as PluginMerchant}
 import plugin.abi_v1.{ADOPTION_KEPT, ADOPTION_RECONFIGURED, ADOPTION_TRANSFERRED, CAPS_GRANTED, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_TICK_END, EVENT_TICK_START, FEATURES_ALL, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_LAYOUT, Uuid as PluginUuid}
@@ -14033,6 +14033,9 @@ pub struct Network {
     tick_followers_illager: bool = false
     tick_followers_any_riding: bool = false
     tick_followers_active: bool = false
+    // The player whose ride was all that changed one in the turn that just ended, so only they are
+    // read again.
+    only_rode: i32? = none
     // The levels a player went to another one from since those of other levels were last read there
     // (D2642).
     left_levels: List<usize> = List<usize>()
@@ -69033,6 +69036,15 @@ impl Network {
                 OwnerTurns.Changed => enchanted = none,
                 OwnerTurns.Before(e) => enchanted = some(e),
             }
+            if let pid = self.only_rode.take() {
+                if self.reread_rider(d, f, pid, mut players, pushed) {
+                    pushed.clear()
+                    if single and enchanted == none and not self.more_of_turn(d, f) {
+                        return players_dirty
+                    }
+                    continue
+                }
+            }
             // The rest find the players as they are now.
             let hurt = if region_players != none { self.owner_followers(d, f, owner) } else { self.tick_followers_again(d, f) }
             var again_bx = self.take_entities_box(d)
@@ -70594,10 +70606,18 @@ impl Network {
         // The players who got off what they rode as it ticked, put where they get off; then a
         // player's ride, after which the players are read again (CAL-179).
         self.players_got_off(d)
+        self.only_rode = none
         if let (vehicle, pid) = ride {
-            invalidate_followers = true
-            self.clear_tick_followers()
+            if invalidate_followers or attacked {
+                self.clear_tick_followers()
+            }
             self.player_ride_tick(d, vehicle, pid)
+            // Whatever in their tick may have changed another player let go of the list.
+            if self.tick_followers_active and self.tick_followers_dim == some(d) {
+                self.only_rode = some(pid)
+                return (true, true)
+            }
+            invalidate_followers = true
             attacked = true
         }
         if invalidate_followers or attacked {
@@ -94110,6 +94130,48 @@ impl Network {
             out.push(fl)
         }
         return out
+    }
+
+    // Has `players`, the list a slice of the level `d` is given, and its entities have the player `pid`
+    // as they are after their ride, where what each rides is now, and the motion of those `pushed`. False
+    // where the whole list has to be read again: something let go of it since, or they no longer ride.
+    fn reread_rider(mut self, d: usize, f: Facts, pid: i32, players: mut List<Follower>, pushed: List<i32>) -> bool {
+        if not self.tick_followers_active or self.tick_followers_dim != some(d) or self.left_levels.contains(d) { return false }
+        let slot = self.slot_of_entity(pid) else return false
+        if self.connections.len() != self.tick_followers_slot_idx.len() or slot >= self.tick_followers_slot_idx.len() { return false }
+        let idx = self.tick_followers_slot_idx[slot]
+        if idx < 0 or usize.wrap(idx) >= players.len() or not self.playing(slot) { return false }
+        let lf = self.living_facts.take() else return false
+        var reread: Follower? = none
+        if let cx_bx = self.connections[slot] {
+            let c = cx_bx.value else panic("empty conn")
+            if c.player.dim == d and not c.player.removed and c.player.vehicle != none {
+                reread = some(self.follower_of_with(c, lf, f, self.tick_followers_illager))
+            }
+        }
+        self.living_facts = some(lf)
+        let rider = reread else return false
+        let ui = usize.wrap(idx)
+        self.tick_followers_any_riding = true
+        // The entities have this list, even where their next slice is still to sync it.
+        let synced = self.tick_followers_es_synced
+        self.tick_followers_es_synced = true
+        self.refresh_riding_hitboxes(d, mut players)
+        if not pushed.is_empty() { self.sync_pushed_tick_followers(d, mut players, pushed) }
+        if not self.tick_followers_es_synced { return false }
+        self.tick_followers_es_synced = synced
+        let moved = not same_place(players[ui], rider)
+        players[ui] = rider.copy()
+        var es_bx = self.take_entities_box(d)
+        if let es = mut es_bx.value {
+            if es.list.has_compact_falling() {
+                self.materialize_compact_falling(d, mut es)
+            }
+            if moved { es.list.invalidate_near_players() }
+            if ui < es.list.players_now.len() { es.list.players_now[ui] = rider }
+        }
+        self.put_entities_box(d, es_bx)
+        return true
     }
 
     // The players as they are after something in a slice changed one, for its other turns and, if
@@ -197700,6 +197762,40 @@ fn after_ride_queued_callback() {
     server.drain_queue(0)
     server.tick_items(0, u64.MAX)
     assert(server.entities[0]!.value!.list.orb(3).followed == none, "the second orb follows a spectator")
+    server.end_items(0)
+}
+
+// The rider read again after a ride takes whoever was pushed before it in the slice along.
+@test
+fn after_ride_pushed_player() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    server.install_plugins(PluginHost.empty())
+    load_live_mob_chunk(mut server)
+    assert(server.living_ready(0))
+    let (second, index) = ticking_server(net)
+    var spare = second
+    var other = spare.take_conn(index)!
+    other.player.entity_id = 4
+    other.player.entered = 4
+    let next = server.connections.len()
+    server.connections.push(some(Box(some(other))))
+    server.set_entity_slot(4, next)
+    server.begin_items(0)
+    let shared = server.levels[0].shared_env()!
+    let f = shared.value.facts.copy()
+    var players = server.take_tick_followers(0, f)
+    server.tick_followers_active = true
+    var con = server.take_conn(slot)!
+    con.player.vehicle = some(9)
+    server.put_conn(slot, con)
+    server.push_player_by(4, 0.5, -0.25)
+    assert(server.reread_rider(0, f, 2, mut players, [4]), "the whole list was let go")
+    let now = server.entities[0]!.value!.list.players_now.copy()
+    assert(players[0].riding and now[0].riding, "the rider wasn't read again")
+    assert(players[1].vx == 0.5 and players[1].vz == -0.25, "the list has no push")
+    assert(now[1].vx == 0.5 and now[1].vz == -0.25, "the entities see no push")
     server.end_items(0)
 }
 
