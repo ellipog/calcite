@@ -774,7 +774,7 @@ Returns 0 on success.
 
 ## live_entity_set
 
-Sets a writable number of an entity. Writing a read-only field returns `unsupported`.
+Sets a writable number of an entity. Writing a read-only field returns `unsupported`. The fields from `interested` on take 0 or 1 or a whole number in their range, and act as the mob's own AI would, which can change them again on its next tick. They give the same errors as in `live_entity_get`, and `conflict` where another plugin guards the mob, or where it first has to do something, such as drink.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2481,7 +2481,7 @@ Returns 0 on success.
 
 ## live_entity_get
 
-Reads `fishing_max_distance`, `air_drag`, `default_gravity` or `gravity`. Returns `unsupported` for other fields or an unavailable motion value, `bad_argument` for an unknown field or a line limit on a non-hook, and `stale_handle` for a missing entity.
+Reads `fishing_max_distance`, `air_drag`, `default_gravity`, `gravity`, and since 1.175 `sitting` and what a mob is doing, `interested` and those after it. Returns `unsupported` for other fields, an unavailable motion value or `sitting` on what can't sit, `bad_argument` for an unknown field or one an entity of its kind doesn't have, and `stale_handle` for a missing entity. What a mob is doing can also give `not_found` where its chunk isn't fully loaded, and `conflict` or `out_of_region` while a region turn has it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3786,3 +3786,140 @@ int32_t calcite_v1_live_item_storage_move(uint64_t ctx, const uint8_t* stack_ptr
 | `take` | `bool` | Whether it's taken out, otherwise put in. |
 
 Result: `bytes`. The amount as a little-endian `i64`, then the stack as it is then, nothing for an empty one.
+
+## live_mob_link
+
+Reads which entity a mob keeps to. Gives `not_found` where there's none or it's gone, and `bad_argument` for a mob that has no such link.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 597 | 1.175 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_mob_link(uint64_t ctx, uint64_t entity, uint32_t link, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A living mob in a loaded chunk. |
+| `link` | [`enum:LiveMobLink`](types.md#livemoblink) | Which link. |
+
+Result: [`handle:entity`](README.md#handles). The other entity.
+
+## live_mob_link_set
+
+Changes which entity a mob keeps to. A frog's tongue takes any other entity in its world. A llama leaves its caravan and joins the one of another llama that nobody follows yet. `conflict` where one does, or where another plugin guards a llama that changes. `bad_argument` for a llama that's behind this one already. An evoker's spell takes a living sheep, and a wither's head a living mob or player. Gives `unsupported` for a link you can only read.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 598 | 1.175 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_mob_link_set(uint64_t ctx, uint64_t entity, uint32_t link, uint64_t other);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A living mob in a loaded chunk. |
+| `link` | [`enum:LiveMobLink`](types.md#livemoblink) | Which link. |
+| `other` | [`handle:entity`](README.md#handles) | The other entity, or 0 for none. May be the null handle. |
+
+Returns 0 on success.
+
+## live_mob_spot
+
+Reads a block a mob keeps in mind. Gives `not_found` where it has none, and `bad_argument` for a mob that never does.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 599 | 1.175 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_mob_spot(uint64_t ctx, uint64_t entity, uint32_t spot, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A living mob in a loaded chunk. |
+| `spot` | [`enum:LiveMobSpot`](types.md#livemobspot) | Which one. |
+
+Result: [`layout:BlockPos`](types.md#blockpos). The block's position.
+
+## live_mob_spot_set
+
+Changes a block a mob keeps in mind. An allay starts to dance to a jukebox less than 10 blocks away: `bad_argument` for any other block, and `conflict` for one without AI or in a panic. Clearing its jukebox stops it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 600 | 1.175 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_mob_spot_set(uint64_t ctx, uint64_t entity, uint32_t spot, const uint8_t* pos_ptr, size_t pos_len, uint32_t present);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A living mob in a loaded chunk. |
+| `spot` | [`enum:LiveMobSpot`](types.md#livemobspot) | Which one. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The block, in the mob's world. |
+| `present` | `bool` | True to use `pos`, false to clear it. |
+
+Returns 0 on success.
+
+## live_raids
+
+Reads the raids of a world. One whose own tick is running right now is left out.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 601 | 1.175 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_raids(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+
+Result: [`layouts:LiveRaid`](types.md#liveraid). The raids.
+
+## live_raid_heroes
+
+Reads who fought in a raid and becomes a hero if the players win. `not_found` for a raid `live_raids` doesn't give.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 602 | 1.175 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_raid_heroes(uint64_t ctx, uint64_t world, int32_t raid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The raid's world. |
+| `raid` | `i32` | The raid ID. |
+
+Result: [`layouts:Uuid`](types.md#uuid). The players.
+
+## live_raid_set
+
+Changes a raid's omen level or how many waves it has. `not_found` for a raid `live_raids` doesn't give, `bad_argument` for a number it can't have, and `conflict` where another plugin guards its center.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 603 | 1.175 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_raid_set(uint64_t ctx, uint64_t world, int32_t raid, uint32_t what, int32_t value);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The raid's world. |
+| `raid` | `i32` | The raid ID. |
+| `what` | [`enum:LiveRaidCount`](types.md#liveraidcount) | Which. |
+| `value` | `i32` | What it's to be. |
+
+Returns 0 on success.

@@ -997,7 +997,7 @@ Pole liczbowe bytu. Flagi mają wartość 0 lub 1. Odległości podaje się w bl
 | `gliding` | 64 | Czy żywy byt szybuje, niezależnie od tego, czy ma założone elytry. Jeśli gracz nie może szybować, serwer przerwie lot w następnym ticku tego gracza. |
 | `closed` | 65 | Czy na ten byt można wsiąść wyłącznie za pomocą `live_entity_ride` z opcją `force` lub komendy `/ride`. Własne byty wtyczki zawsze mają to ograniczenie. Ustawienie nie jest zapisywane. |
 | `shaken` | 66 | Poziom uszkodzeń łódki lub wagonika. Pojazd trzęsie się jak po uderzeniu, a poziom uszkodzeń spada o 1 w każdym ticku. Pojazd rozpada się, gdy kolejne uderzenie zwiększy tę wartość powyżej 40. |
-| `sitting` | 67 | Czy wilk, kot, papuga lub łodzik znajduje się w pozycji siedzącej. |
+| `sitting` | 67 | Czy wilk, kot, papuga lub łodzik znajduje się w pozycji siedzącej. Od wersji 1.175 także to, czy siedzi lis lub panda. |
 | `float_ticks` | 68 | Liczba ticków, przez które gracz unosi się w powietrzu sam lub wraz z pojazdem, którym steruje. Serwer wyrzuca gracza z gry, jeśli trwa to dłużej niż 80 ticków. Jeśli wtyczka utrzymuje gracza w powietrzu, ustawiaj tę wartość na 0 w każdym ticku. |
 | `furnace_fuel` | 69 | Zapas paliwa wagonika z piecem w tickach. |
 | `step_height` | 70 | Bazowa wartość atrybutu określającego wysokość stopnia, na który żywy byt może wejść bez skoku, w blokach. Ta wartość jest zapisywana. |
@@ -1016,6 +1016,52 @@ Pole liczbowe bytu. Flagi mają wartość 0 lub 1. Odległości podaje się w bl
 | `air_drag` | 83 | Tylko do odczytu. Część prędkości pionowej zachowywana w powietrzu, z uwzględnieniem bieżącego modyfikatora oporu u żywych bytów. |
 | `default_gravity` | 84 | Tylko do odczytu. Przyspieszenie grawitacyjne w blokach na tick do kwadratu, także gdy grawitacja jest wyłączona. Obejmuje bieżące modyfikatory atrybutów i mniejszą wartość dla wagonika w wodzie. |
 | `gravity` | 85 | Tylko do odczytu. Ta sama liczba albo 0, gdy grawitacja jest wyłączona. Nie obejmuje efektów takich jak powolne opadanie. |
+| `interested` | 86 | Czy lis lub wilk przekrzywia głowę. Lis z włączoną SI i bez żywego celu przestaje w następnym ticku. |
+| `crouching` | 87 | Czy lis się przyczaja. Z włączoną SI i bez żywego celu przestaje w następnym ticku. |
+| `sleeping` | 88 | Czy lis śpi. Z włączoną SI budzi go woda, burza lub cel. |
+| `pouncing` | 89 | Czy lis rzuca się na zdobycz. Zmienia to tylko jego pozę, a lis nie skacze. |
+| `faceplanted` | 90 | Czy lis ma głowę wbitą w śnieg. Z włączoną SI wydostaje się po około 2 sekundach. |
+| `defending` | 91 | Czy lis broni kogoś, komu ufa. Kończy się to, gdy straci cel. |
+| `rolling` | 92 | Czy panda się turla. Trwa to 32 ticki, po czym się kończy. |
+| `on_back` | 93 | Czy panda leży na plecach. |
+| `sneezing` | 94 | Czy panda zaraz kichnie. Zapis 0 przerywa to i ustawia `sneeze_ticks` na 0. |
+| `sneeze_ticks` | 95 | Od ilu ticków panda zbiera się do kichnięcia, od 0 do 20. Gdy `sneezing` jest włączone, kicha w ticku po 20. |
+| `eating_ticks` | 96 | Od ilu ticków panda je, od 0 do 32767, albo 0, gdy nie je. Jeśli nie siedzi lub niczego nie trzyma, przestaje w następnym ticku. |
+| `unhappy_ticks` | 97 | Przez ile jeszcze ticków panda będzie kręcić głową, od 0 do 32767. |
+| `lying` | 98 | Czy kot leży. |
+| `head_up` | 99 | Czy kot odpoczywa z uniesioną głową, jak tuż przed położeniem się na łóżku. |
+| `rearing` | 100 | Czy koń, osioł, muł, nieumarły koń lub niedźwiedź polarny stoi na tylnych nogach. Koń stoi tak, dopóki nie zapiszesz 0, ktoś go nie dosiądzie albo sam nie stanie dęba. |
+| `dashing` | 101 | Czy wielbłąd lub łodzik wykonuje zryw. Zapis 1 rozpoczyna czas oczekiwania na kolejny zryw, ale nie popycha zwierzęcia. |
+| `dancing` | 102 | Czy otuszek lub piglin tańczy. Zapis 0 przerywa taniec. Po zapisie 1 piglin tańczy, dopóki go nie zatrzymasz. Aby zaczął otuszek, wskaż szafę grającą w `live_mob_spot_set`. |
+| `playing_dead` | 103 | Czy aksolotl udaje martwego. Z włączoną SI zapis 1 działa przez 200 ticków, jak po otrzymaniu ciosu. |
+| `shivering` | 104 | Czy magmołaz drży i jest spowolniony. Z włączoną SI w każdym ticku ponownie sprawdza, w czym stoi. |
+| `resting` | 105 | Czy nietoperz wisi i odpoczywa. Z włączoną SI odlatuje, gdy nie ma nad sobą pełnego bloku. |
+| `sniffer_state` | 106 | Co robi niuchacz: 0 nic, 1 zachwyca się, 2 wącha, 3 niucha, 4 szuka, 5 kopie, 6 wstaje. Przejście do 1, 2, 3 lub 6 słychać. Gdy kopie, po 120 tickach upuszcza nasiono. |
+| `golem_state` | 107 | Co robi miedziany golem przy skrzyni: 0 nic, 1 wyjmuje przedmiot, 2 nie ma czego wyjąć, 3 wkłada przedmiot, 4 nie ma na niego miejsca. |
+| `wet` | 108 | Tylko do odczytu. Czy wilk jest mokry, dopóki się nie otrzepie. |
+| `max_temper` | 109 | Tylko do odczytu. Najwyższy temperament, jaki może mieć koń, wielbłąd lub lama tego rodzaju. Im bliżej tej wartości, tym łatwiej oswoić zwierzę. |
+| `going_home` | 110 | Tylko do odczytu. Czy żółw wraca na swoją rodzimą plażę. |
+| `laying_egg` | 111 | Tylko do odczytu. Czy żółw kopie, aby złożyć jaja. |
+| `school_size` | 112 | Tylko do odczytu. Ile ryb liczy ławica prowadzona przez tego dorsza, łososia lub rybę tropikalną, razem z przewodnikiem, albo 1. |
+| `max_school_size` | 113 | Tylko do odczytu. Ile ryb tego rodzaju może liczyć ławica. |
+| `shearable` | 114 | Tylko do odczytu. Czy nożyce coś by teraz zdziałały w przypadku owcy, mooshrooma, bagniaka, śnieżnego golema, kostki siarki lub miedzianego golema. |
+| `can_explode` | 115 | Tylko do odczytu. Czy kostka siarki ma w sobie blok, który wybucha, i nie jest jeszcze odpalona. |
+| `aggressive` | 116 | Czy mob jest agresywny, jak podczas ataku: zombie podnosi ręce, a szkielet celuje. Z włączoną SI jego atak znów to zmienia. |
+| `screaming` | 117 | Czy enderman ma otwartą paszczę i krzyczy zamiast wydawać zwykłe dźwięki. Z włączoną SI zmienia się to, gdy znajdzie lub straci cel. |
+| `stared_at` | 118 | Czy enderman zauważył, że gracz się w niego wpatruje. Z włączoną SI kończy się to, gdy straci cel. |
+| `charging` | 119 | Czy dręczyciel szarżuje, ghast zaraz strzeli albo piglin lub rozbójnik ładuje kuszę. Włączenie zmienia tylko wygląd moba i nie rozpoczyna ataku. |
+| `spell` | 120 | Zaklęcie, które pokazuje przywoływacz lub iluzjoner: 0 żadne, 1 przywołanie dręczycieli, 2 szczęki, 3 zabarwienie owcy na czerwono, 4 zniknięcie, 5 oślepienie. Niczego to nie rzuca. Z włączoną SI koniec następnego zaklęcia ustawia 0. |
+| `celebrating` | 121 | Czy wiedźma, illager lub dewastator świętuje, jak robią to najeźdźcy po upadku wioski. |
+| `laser` | 122 | Czy laser strażnika jest włączony. Zapis 1 kieruje go na cel strażnika albo daje `conflict`, gdy celu nie ma. |
+| `portals` | 123 | Czy wither może przechodzić przez portale. Nie może, dopóki tego nie włączysz, a ustawienie nie jest zapisywane. |
+| `drinking_ticks` | 124 | Przez ile jeszcze ticków wiedźma pije miksturę, od 0 do 32767, albo 0, gdy nie pije. Zapis daje `conflict`, gdy wiedźma nie pije. |
+| `laser_ticks` | 125 | Od ilu ticków strażnik atakuje, licząc od -10, a -10, gdy nie atakuje. Jego laser włącza się przy 0 i trafia przy 80, a u prastrażnika przy 60. Zapis daje `conflict`, gdy nie atakuje. |
+| `dance_ticks` | 126 | Przez ile jeszcze ticków piglin tańczy. Zapis 0 przerywa taniec, a 2147483647 trwa, dopóki go nie zatrzymasz. |
+| `ticks_outside_raid` | 127 | Licznik najeźdźcy do opuszczenia najazdu, od 0 do 32767. Najazd zwiększa go, gdy najeźdźca jest bezczynny poza wioską, i wypuszcza go przy 30. |
+| `gone_in_peaceful` | 128 | Tylko do odczytu. Czy pokojowy poziom trudności usuwa moba tego rodzaju. |
+| `moving` | 129 | Tylko do odczytu. Czy strażnik dokądś płynie. |
+| `active` | 130 | Tylko do odczytu. Czy trzeszcz jest aktywny, czyli czy spojrzał na niego gracz w pobliżu. |
+| `drinking` | 131 | Tylko do odczytu. Czy wiedźma pije miksturę, także w ostatnim ticku, gdy licznik wskazuje już zero. |
 
 ### LiveSlot
 
@@ -1219,6 +1265,41 @@ Z czego składa się `flags` w `loot_table_add`. Zbiór bitów.
 | Wartość | Liczba | Znaczenie |
 | --- | --- | --- |
 | `data_packs` | 1 | Dodaj pule także tam, gdzie tabelę dostarcza paczka danych świata. |
+
+### LiveMobLink
+
+Inny byt, z którym mob jest powiązany lub za którym goni, dla `live_mob_link`.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `tongue_target` | 0 | Cel języka żaby. |
+| `caravan_head` | 1 | Lama, za którą idzie ta lama. |
+| `caravan_tail` | 2 | Tylko do odczytu. Lama, która idzie za tą lamą. |
+| `school_leader` | 3 | Tylko do odczytu. Ryba, za którą płynie ten dorsz, łosoś lub ryba tropikalna. |
+| `target` | 4 | Tylko do odczytu. Za kim goni mob. |
+| `wololo_target` | 5 | Owca, którą przywoływacz barwi na czerwono swoim zaklęciem. |
+| `head_target` | 6 | Za kim goni środkowa głowa withera. Z włączoną SI następny tick przywraca jej własny cel withera. |
+| `left_head_target` | 7 | Za kim goni lewa głowa withera. Z włączoną SI strzela do celu, dopóki ma go w zasięgu wzroku nie dalej niż 30 bloków, a w przeciwnym razie odpuszcza. |
+| `right_head_target` | 8 | To samo dla prawej głowy withera. |
+
+### LiveMobSpot
+
+Blok, który pamięta mob, dla `live_mob_spot`.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `jukebox` | 0 | Szafa grająca, przy której tańczy otuszek. |
+| `flight` | 1 | Blok, w którego stronę leci nietoperz. Często sam wybiera inny. |
+| `treasure` | 2 | Skarb, do którego prowadzi delfin. Nakarmiony delfin, ruszając w drogę, szuka nowego. |
+
+### LiveRaidCount
+
+Co `live_raid_set` zmienia w najeździe.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `omen` | 0 | Poziom omenu, od 0 do 5. Powyżej 1 najazd ma falę dodatkową. |
+| `waves` | 1 | Ile fal ma przed falą dodatkową, od 1 do 32767 i nie mniej, niż już nadeszło. Fala po siódmej ma tylko kilku najeźdźców. |
 
 ## Układy rekordów {#layouts}
 
@@ -2201,3 +2282,25 @@ Zmienia razem liczniki i flagi pszczoły. Niewybrane pola muszą mieć wartość
 | `since_sting` | `i32` | 12 | Liczba ticków od użądlenia, od 0 do 1200. |
 | `anger_ticks` | `i32` | 16 | Nieujemna liczba ticków gniewu. Zero kończy gniew, a pszczoła z włączoną SI porzuca cel w następnym ticku. |
 | `fields` | `u32` | 20 | Bity 1 ustaw ticki bez nektaru, 2 ustaw czas oczekiwania na wejście do ula, 4 ustaw liczbę upraw, 8 ustaw ticki od użądlenia, 16 ustaw gniew, 32 ustaw stan nektaru, 64 ma nektar, 128 ustaw stan użądlenia, 256 już użądliła. |
+
+### LiveRaid
+
+Najazd w świecie. Rozmiar 64 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `ticks` | `i64` | 0 | Od ilu ticków trwa. |
+| `id` | `i32` | 8 | Jego identyfikator w świecie. Może nim być zero. |
+| `raid_status` | `u32` | 12 | Wartość `LiveRaidStatus`. |
+| `x` | `i32` | 16 | X jego środka. |
+| `y` | `i32` | 20 | Y jego środka. |
+| `z` | `i32` | 24 | Z jego środka. |
+| `omen` | `i32` | 28 | Poziom omenu, od 0 do 5. |
+| `waves` | `i32` | 32 | Ile fal ma przed falą dodatkową. |
+| `spawned` | `i32` | 36 | Ile fal już nadeszło. |
+| `raiders` | `i32` | 40 | Ilu najeźdźców bierze w nim udział. |
+| `heroes` | `i32` | 44 | Ilu graczy zwraca `live_raid_heroes`. |
+| `health` | `f32` | 48 | Łączne zdrowie jego wczytanych najeźdźców. |
+| `started` | `u32` | 52 | 1, gdy zaczął już wysyłać fale. |
+| `active` | `u32` | 56 | 1, dopóki jego środek jest wczytany. |
+| `bonus` | `u32` | 60 | 1, jeśli ma falę dodatkową. |

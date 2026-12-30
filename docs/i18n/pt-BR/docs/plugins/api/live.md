@@ -774,7 +774,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## live_entity_set
 
-Define um valor numérico gravável da entidade. Escrever em um campo somente leitura retorna `unsupported`.
+Define um valor numérico gravável da entidade. Escrever em um campo somente leitura retorna `unsupported`. Os campos a partir de `interested` aceitam 0 ou 1, ou um número inteiro do seu intervalo, e agem como a IA do próprio mob agiria. Ela pode mudá-los de novo no tick seguinte. Os erros são os mesmos de `live_entity_get`, e também `conflict` se outro plugin protege o mob ou se antes ele precisa fazer algo, como beber.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2481,7 +2481,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## live_entity_get
 
-Lê `fishing_max_distance`, `air_drag`, `default_gravity` ou `gravity`. Retorna `unsupported` para outros campos conhecidos ou valores de movimento indisponíveis, `bad_argument` para campos desconhecidos ou o limite da linha em uma entidade que não seja um anzol e `stale_handle` se a entidade não existe mais.
+Lê `fishing_max_distance`, `air_drag`, `default_gravity` e `gravity` e, desde a 1.175, também `sitting` e o que um mob está fazendo, ou seja, `interested` e os campos seguintes. Retorna `unsupported` para outros campos, valores de movimento indisponíveis ou `sitting` no que não pode se sentar, `bad_argument` para campos desconhecidos ou que uma entidade desse tipo não tem e `stale_handle` se a entidade não existe mais. O que um mob está fazendo também pode resultar em `not_found` se o chunk dele não estiver totalmente carregado, e em `conflict` ou `out_of_region` enquanto uma região o estiver usando.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3786,3 +3786,140 @@ int32_t calcite_v1_live_item_storage_move(uint64_t ctx, const uint8_t* stack_ptr
 | `take` | `bool` | Se é retirado; caso contrário, é colocado. |
 
 Resultado: `bytes`. A quantidade como `i64` little-endian e depois a pilha como ela fica, nada para uma vazia.
+
+## live_mob_link
+
+Lê a qual entidade um mob está ligado. Resulta em `not_found` se não houver nenhuma ou se ela não existir mais, e em `bad_argument` para um mob que não tem essa ligação.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 597 | 1.175 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_mob_link(uint64_t ctx, uint64_t entity, uint32_t link, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Um mob vivo em um chunk carregado. |
+| `link` | [`enum:LiveMobLink`](types.md#livemoblink) | Qual ligação. |
+
+Resultado: [`handle:entity`](README.md#handles). A outra entidade.
+
+## live_mob_link_set
+
+Muda a qual entidade um mob está ligado. A língua de um sapo aceita qualquer outra entidade do mundo dele. Uma lhama deixa a sua caravana e fica atrás de outra lhama que nenhuma segue ainda. Resulta em `conflict` se alguma já a segue ou se outro plugin protege uma lhama que muda, e em `bad_argument` para uma lhama que já está atrás desta. O feitiço de um invocador aceita uma ovelha viva, e a cabeça de um wither, um mob ou jogador vivo. Uma ligação somente leitura resulta em `unsupported`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 598 | 1.175 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_mob_link_set(uint64_t ctx, uint64_t entity, uint32_t link, uint64_t other);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Um mob vivo em um chunk carregado. |
+| `link` | [`enum:LiveMobLink`](types.md#livemoblink) | Qual ligação. |
+| `other` | [`handle:entity`](README.md#handles) | A outra entidade, ou 0 para nenhuma. Pode ser um identificador nulo. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_mob_spot
+
+Lê um bloco que um mob tem em mente. Resulta em `not_found` se ele não tiver nenhum, e em `bad_argument` para um mob que nunca tem.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 599 | 1.175 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_mob_spot(uint64_t ctx, uint64_t entity, uint32_t spot, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Um mob vivo em um chunk carregado. |
+| `spot` | [`enum:LiveMobSpot`](types.md#livemobspot) | Qual. |
+
+Resultado: [`layout:BlockPos`](types.md#blockpos). A posição do bloco.
+
+## live_mob_spot_set
+
+Muda um bloco que um mob tem em mente. Um allay começa a dançar ao som de uma jukebox a menos de 10 blocos. Qualquer outro bloco resulta em `bad_argument`, e um allay sem IA ou em pânico resulta em `conflict`. Se você remover a jukebox dele, ele para.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 600 | 1.175 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_mob_spot_set(uint64_t ctx, uint64_t entity, uint32_t spot, const uint8_t* pos_ptr, size_t pos_len, uint32_t present);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Um mob vivo em um chunk carregado. |
+| `spot` | [`enum:LiveMobSpot`](types.md#livemobspot) | Qual. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | O bloco, no mundo do mob. |
+| `present` | `bool` | True para usar `pos`, false para removê-lo. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_raids
+
+Lê as invasões de um mundo. Uma cujo próprio tick está rodando agora fica de fora.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 601 | 1.175 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_raids(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+
+Resultado: [`layouts:LiveRaid`](types.md#liveraid). As invasões.
+
+## live_raid_heroes
+
+Lê quem lutou em uma invasão e vira herói se os jogadores vencerem. Resulta em `not_found` para uma invasão que `live_raids` não retorna.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 602 | 1.175 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_raid_heroes(uint64_t ctx, uint64_t world, int32_t raid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo da invasão. |
+| `raid` | `i32` | O ID da invasão. |
+
+Resultado: [`layouts:Uuid`](types.md#uuid). Os jogadores.
+
+## live_raid_set
+
+Muda o nível de presságio de uma invasão ou quantas ondas ela tem. Resulta em `not_found` para uma invasão que `live_raids` não retorna, em `bad_argument` para um número que ela não pode ter e em `conflict` se outro plugin protege o centro dela.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 603 | 1.175 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_raid_set(uint64_t ctx, uint64_t world, int32_t raid, uint32_t what, int32_t value);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo da invasão. |
+| `raid` | `i32` | O ID da invasão. |
+| `what` | [`enum:LiveRaidCount`](types.md#liveraidcount) | Qual. |
+| `value` | `i32` | O novo valor. |
+
+Retorna 0 se a operação for bem-sucedida.

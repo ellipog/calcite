@@ -997,7 +997,7 @@ Campo numérico de uma entidade. Os indicadores valem 0 ou 1. As distâncias sã
 | `gliding` | 64 | Se uma entidade viva plana, com ou sem élitros. O servidor faz parar no tick seguinte um jogador que não pode planar. |
 | `closed` | 65 | Se nada pode montar nela a não ser por `live_entity_ride` com `force` ou por `/ride`. As entidades do próprio plugin são sempre assim. Não é salvo. |
 | `shaken` | 66 | Um barco ou um carrinho treme como um que foi golpeado, com este dano acumulado, que diminui 1 por tick: ele quebra quando o próximo golpe passa de 40. |
-| `sitting` | 67 | Se um lobo, um gato, um papagaio ou um náutilo está na pose sentada. |
+| `sitting` | 67 | Se um lobo, um gato, um papagaio ou um náutilo está na pose sentada. Desde a 1.175, também se uma raposa ou um panda está sentado. |
 | `float_ticks` | 68 | Por quantos ticks um jogador flutuou no ar, por si mesmo e no que conduz: o servidor expulsa quem flutua por mais de 80. Defina 0 a cada tick para quem é mantido no ar. |
 | `furnace_fuel` | 69 | O combustível de um carrinho com fornalha, em ticks. |
 | `step_height` | 70 | O valor base do atributo de altura do passo de uma entidade viva, em blocos. É salvo. |
@@ -1016,6 +1016,52 @@ Campo numérico de uma entidade. Os indicadores valem 0 ou 1. As distâncias sã
 | `air_drag` | 83 | Somente leitura. Fração da velocidade vertical mantida no ar, incluindo o modificador atual da resistência do ar para seres vivos. |
 | `default_gravity` | 84 | Somente leitura. Gravidade em blocos por tick ao quadrado, mesmo quando está desativada. Inclui os modificadores atuais dos atributos e a gravidade menor de um carrinho na água. |
 | `gravity` | 85 | Somente leitura. O mesmo número, ou 0 enquanto a gravidade está desativada. Não inclui efeitos como queda lenta. |
+| `interested` | 86 | Se uma raposa ou um lobo inclina a cabeça. Uma raposa com IA e sem um alvo vivo para no tick seguinte. |
+| `crouching` | 87 | Se uma raposa está agachada. Com IA e sem um alvo vivo, ela para no tick seguinte. |
+| `sleeping` | 88 | Se uma raposa está dormindo. Com IA, ela acorda com água, tempestade ou um alvo. |
+| `pouncing` | 89 | Se uma raposa está dando o bote. Isso só muda a pose e não a faz saltar. |
+| `faceplanted` | 90 | Se uma raposa está com a cabeça presa na neve. Com IA, ela se solta depois de uns 2 segundos. |
+| `defending` | 91 | Se uma raposa defende alguém em quem confia. Isso acaba quando ela perde o alvo. |
+| `rolling` | 92 | Se um panda está rolando. Dura 32 ticks e depois acaba. |
+| `on_back` | 93 | Se um panda está deitado de costas. |
+| `sneezing` | 94 | Se um panda está prestes a espirrar. Escrever 0 interrompe isso e define `sneeze_ticks` como 0. |
+| `sneeze_ticks` | 95 | Há quantos ticks um panda está prestes a espirrar, de 0 a 20. Enquanto `sneezing` estiver ativo, ele espirra no tick depois do 20. |
+| `eating_ticks` | 96 | Há quantos ticks um panda está comendo, de 0 a 32767, ou 0 se não estiver. Se ele não estiver sentado ou não segurar nada, para no tick seguinte. |
+| `unhappy_ticks` | 97 | Por quantos ticks um panda ainda balança a cabeça, de 0 a 32767. |
+| `lying` | 98 | Se um gato está deitado. |
+| `head_up` | 99 | Se um gato está relaxado com a cabeça erguida, como logo antes de se deitar em uma cama. |
+| `rearing` | 100 | Se um cavalo, um burro, uma mula, um cavalo morto-vivo ou um urso-polar está em pé nas patas traseiras. Um cavalo fica assim até você escrever 0, alguém montar nele ou ele empinar sozinho. |
+| `dashing` | 101 | Se um camelo ou um náutilo está se impulsionando. Escrever 1 inicia a recarga do impulso, mas não empurra o animal. |
+| `dancing` | 102 | Se um allay ou um piglin está dançando. Escrever 0 o faz parar. Com 1, um piglin dança até você o parar. `live_mob_spot_set` com uma jukebox faz um allay começar. |
+| `playing_dead` | 103 | Se um axolote está se fingindo de morto. Com IA, escrever 1 dura 200 ticks, como depois de levar um golpe. |
+| `shivering` | 104 | Se um lavagante está tremendo e mais lento. Com IA, ele verifica de novo a cada tick onde está. |
+| `resting` | 105 | Se um morcego está pendurado descansando. Com IA, ele sai voando se não houver um bloco sólido acima dele. |
+| `sniffer_state` | 106 | O que um farejador faz: 0 nada, 1 fica contente, 2 fareja, 3 cheira, 4 procura, 5 escava, 6 se levanta. Dá para ouvir quando passa para 1, 2, 3 ou 6. Ao escavar, ele solta uma semente depois de 120 ticks. |
+| `golem_state` | 107 | O que um golem de cobre faz em um baú: 0 nada, 1 pega um item, 2 não encontra nenhum, 3 guarda um item, 4 não tem espaço para ele. |
+| `wet` | 108 | Somente leitura. Se um lobo está molhado, até terminar de se sacudir. |
+| `max_temper` | 109 | Somente leitura. O maior temperamento que um cavalo, camelo ou lhama do seu tipo pode ter. Quanto mais perto desse valor, mais fácil é domar o animal. |
+| `going_home` | 110 | Somente leitura. Se uma tartaruga está a caminho da praia onde nasceu. |
+| `laying_egg` | 111 | Somente leitura. Se uma tartaruga está cavando para botar seus ovos. |
+| `school_size` | 112 | Somente leitura. Quantos peixes há no cardume que este bacalhau, salmão ou peixe tropical lidera, contando com ele, ou 1. |
+| `max_school_size` | 113 | Somente leitura. Quantos peixes do seu tipo um cardume pode ter. |
+| `shearable` | 114 | Somente leitura. Se uma tesoura faria algo agora em uma ovelha, mooshroom, pantanoso, golem de neve, cubo de enxofre ou golem de cobre. |
+| `can_explode` | 115 | Somente leitura. Se um cubo de enxofre contém um bloco que explode e ainda não foi aceso. |
+| `aggressive` | 116 | Se um mob está agressivo, como enquanto ataca: um zumbi levanta os braços e um esqueleto mira. Com IA, o ataque dele muda isso de novo. |
+| `screaming` | 117 | Se um enderman está de boca aberta e grita em vez de fazer os sons de sempre. Com IA, isso muda quando ele encontra ou perde um alvo. |
+| `stared_at` | 118 | Se um enderman percebeu o olhar de um jogador. Com IA, isso acaba quando ele perde o alvo. |
+| `charging` | 119 | Se um vex está investindo, um ghast está prestes a atirar, ou um piglin ou um saqueador está carregando a besta. Ligar isso muda a aparência do mob e não inicia nenhum ataque. |
+| `spell` | 120 | O feitiço que um invocador ou um ilusionista mostra: 0 nenhum, 1 invocar vexes, 2 presas, 3 deixar uma ovelha vermelha, 4 desaparecer, 5 cegar. Nada é lançado. Com IA, o fim do próximo feitiço define 0. |
+| `celebrating` | 121 | Se uma bruxa, um illager ou um devastador está comemorando, como os invasores fazem quando uma vila cai. |
+| `laser` | 122 | Se o laser de um guardião está ligado. Escrever 1 o aponta para o alvo do guardião, ou resulta em `conflict` enquanto ele não tiver nenhum. |
+| `portals` | 123 | Se um wither pode atravessar portais. Ele só pode se você ligar isso, e não é salvo. |
+| `drinking_ticks` | 124 | Por quantos ticks uma bruxa ainda bebe a poção, de 0 a 32767, ou 0 enquanto não bebe. Escrever resulta em `conflict` enquanto a bruxa não bebe. |
+| `laser_ticks` | 125 | Há quantos ticks um guardião está atacando, a partir de -10, e -10 enquanto não ataca. O laser liga em 0 e acerta em 80, ou em 60 no caso de um guardião-mestre. Escrever resulta em `conflict` enquanto ele não ataca. |
+| `dance_ticks` | 126 | Por quantos ticks um piglin ainda dança. Escrever 0 o faz parar, e 2147483647 dura até você o parar. |
+| `ticks_outside_raid` | 127 | A contagem de um invasor para deixar a invasão, de 0 a 32767. A invasão a aumenta enquanto o invasor fica parado fora de uma vila, e o libera em 30. |
+| `gone_in_peaceful` | 128 | Somente leitura. Se a dificuldade pacífica remove um mob desse tipo. |
+| `moving` | 129 | Somente leitura. Se um guardião está nadando para algum lugar. |
+| `active` | 130 | Somente leitura. Se um rangente está ativo, como fica depois que um jogador próximo olha para ele. |
+| `drinking` | 131 | Somente leitura. Se uma bruxa está bebendo uma poção, inclusive no último tick, quando a contagem já chegou a zero. |
 
 ### LiveSlot
 
@@ -1219,6 +1265,41 @@ De que se compõe `flags` em `loot_table_add`. Um conjunto de bits.
 | Valor | Número | Significado |
 | --- | --- | --- |
 | `data_packs` | 1 | Adiciona os grupos também onde a tabela vem de um dos pacotes de dados do mundo. |
+
+### LiveMobLink
+
+Outra entidade à qual um mob está ligado ou que ele persegue, para `live_mob_link`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `tongue_target` | 0 | O alvo da língua de um sapo. |
+| `caravan_head` | 1 | A lhama que esta lhama segue. |
+| `caravan_tail` | 2 | Somente leitura. A lhama que segue esta lhama. |
+| `school_leader` | 3 | Somente leitura. O peixe que este bacalhau, salmão ou peixe tropical segue. |
+| `target` | 4 | Somente leitura. Quem um mob persegue. |
+| `wololo_target` | 5 | A ovelha que um invocador deixa vermelha com seu feitiço. |
+| `head_target` | 6 | Quem a cabeça do meio de um wither persegue. Com IA, o tick seguinte a devolve ao alvo do próprio wither. |
+| `left_head_target` | 7 | Quem a cabeça esquerda de um wither persegue. Com IA, a cabeça atira enquanto o alvo estiver à vista a até 30 blocos e, caso contrário, desiste dele. |
+| `right_head_target` | 8 | O mesmo para a cabeça direita de um wither. |
+
+### LiveMobSpot
+
+Um bloco que um mob tem em mente, para `live_mob_spot`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `jukebox` | 0 | A jukebox ao som da qual um allay dança. |
+| `flight` | 1 | O bloco para o qual um morcego voa. Muitas vezes ele escolhe outro sozinho. |
+| `treasure` | 2 | O tesouro ao qual um golfinho leva. Quando é alimentado e parte, ele procura um novo. |
+
+### LiveRaidCount
+
+O que `live_raid_set` muda em uma invasão.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `omen` | 0 | O nível de presságio, de 0 a 5. Acima de 1, ela tem uma onda bônus. |
+| `waves` | 1 | Quantas ondas ela tem antes da bônus, de 1 a 32767 e não menos do que as que já vieram. Uma onda depois da sétima tem só alguns invasores. |
 
 ## Layouts {#layouts}
 
@@ -2201,3 +2282,25 @@ Altera os contadores e indicadores da abelha de uma só vez. Campos não selecio
 | `since_sting` | `i32` | 12 | Ticks desde a picada, de 0 a 1200. |
 | `anger_ticks` | `i32` | 16 | Ticks de raiva, a partir de zero. Zero encerra a raiva, e uma abelha com IA larga o alvo no tick seguinte. |
 | `fields` | `u32` | 20 | Bits 1 definir ticks sem néctar, 2 definir espera para a colmeia, 4 definir plantações, 8 definir ticks desde a picada, 16 definir raiva, 32 definir néctar, 64 tem néctar, 128 definir se já picou, 256 já picou. |
+
+### LiveRaid
+
+Uma invasão de um mundo. 64 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `ticks` | `i64` | 0 | Há quantos ticks ela está acontecendo. |
+| `id` | `i32` | 8 | O ID dela no mundo. Pode ser zero. |
+| `raid_status` | `u32` | 12 | Um `LiveRaidStatus`. |
+| `x` | `i32` | 16 | O x do centro. |
+| `y` | `i32` | 20 | O y do centro. |
+| `z` | `i32` | 24 | O z do centro. |
+| `omen` | `i32` | 28 | O nível de presságio, de 0 a 5. |
+| `waves` | `i32` | 32 | Quantas ondas ela tem antes da bônus. |
+| `spawned` | `i32` | 36 | Quantas ondas já vieram. |
+| `raiders` | `i32` | 40 | Quantos invasores estão nela. |
+| `heroes` | `i32` | 44 | Quantos jogadores `live_raid_heroes` retorna. |
+| `health` | `f32` | 48 | A vida dos invasores carregados, somada. |
+| `started` | `u32` | 52 | 1 depois que ela começou a gerar ondas. |
+| `active` | `u32` | 56 | 1 enquanto o centro está carregado. |
+| `bonus` | `u32` | 60 | 1 se ela tem uma onda bônus. |

@@ -261,6 +261,73 @@ Dla pszczół użyj `BeeTimers.read` i `BeeEdit`. Ustawienie `nectar` na `true` 
 | `MobTimer` | `live_mob_timer` | `live_mob_timer_set` |
 | `BeeTimers` | `live_bee_timers` | `live_bee_timers_edit` |
 
+## Stany mobów {#mob-states}
+
+Od wersji API 1.175 `calcite.mob_states` odczytuje i zmienia to, co robią moby. Dostęp i ochrona działają tak jak przy [licznikach czasu](#mob-timers). Zmiana działa od razu, jakby wprowadziła ją SI samego moba. Przy włączonej SI następny tick może ją znów zmienić. Mob z `NoAI` zachowuje pozę, ale jego liczniki nadal działają. W tym przykładzie panda siada i po około pół sekundy kicha.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.mob_states.{PandaEdit, PandaState}
+
+pub fn sneeze_soon(ctx: LiveCtx, panda: Entity) ! AbiError {
+    let now = try PandaState.read(ctx, panda)
+    if now.rolling or now.sneezing { return }
+    let edit = PandaEdit { sitting: some(true), sneezing: some(true), sneeze_ticks: some(10) }
+    try edit.apply(ctx, panda)
+}
+```
+
+`PandaEdit` i `FoxEdit` zmieniają tylko wybrane pola. Stałą `LIVE_FIELD_*` z tabeli przekaż do `MobState`. Na przykład po `MobState.turn(ctx, cat, LIVE_FIELD_LYING, true)` kot się kładzie. `is_on` odczytuje, czy coś jest włączone, a `count` odczytuje liczbę.
+
+| Mob | Odczyt i zmiana | Tylko odczyt |
+| --- | --- | --- |
+| Panda | `PandaState`, `PandaEdit` | |
+| Lis | `FoxState`, `FoxEdit` | |
+| Niuchacz | `SnifferState` | |
+| Miedziany golem | `GolemState` | `LIVE_FIELD_SHEARABLE` |
+| Lama | `Caravan` | `LIVE_FIELD_MAX_TEMPER` |
+| Otuszek | `AllayDance` | |
+| Nietoperz | `bat_flight`, `fly_bat`, `LIVE_FIELD_RESTING` | |
+| Delfin | `dolphin_treasure`, `lead_dolphin` | |
+| Żaba | `frog_tongue`, `aim_frog_tongue` | |
+| Kot | `LIVE_FIELD_LYING`, `LIVE_FIELD_HEAD_UP` | |
+| Wilk | `LIVE_FIELD_INTERESTED` | `LIVE_FIELD_WET` |
+| Koń, osioł, muł, nieumarły koń | `LIVE_FIELD_REARING` | `LIVE_FIELD_MAX_TEMPER` |
+| Niedźwiedź polarny | `LIVE_FIELD_REARING` | |
+| Wielbłąd | `LIVE_FIELD_DASHING` | `LIVE_FIELD_MAX_TEMPER` |
+| Łodzik | `LIVE_FIELD_DASHING` | |
+| Aksolotl | `LIVE_FIELD_PLAYING_DEAD` | |
+| Magmołaz | `LIVE_FIELD_SHIVERING` | |
+| Żółw | | `LIVE_FIELD_GOING_HOME`, `LIVE_FIELD_LAYING_EGG` |
+| Dorsz, łosoś, ryba tropikalna | | `School` |
+| Owca, mooshroom, bagniak, śnieżny golem | | `LIVE_FIELD_SHEARABLE` |
+| Kostka siarki | | `LIVE_FIELD_SHEARABLE`, `LIVE_FIELD_CAN_EXPLODE` |
+| Każdy mob | `LIVE_FIELD_AGGRESSIVE` | `mob_target`, `LIVE_FIELD_GONE_IN_PEACEFUL` |
+| Enderman | `LIVE_FIELD_SCREAMING`, `LIVE_FIELD_STARED_AT` | |
+| Strażnik | `Laser` | `LIVE_FIELD_MOVING` |
+| Przywoływacz | `Spell`, `wololo_target`, `set_wololo_target` | |
+| Iluzjoner | `Spell` | |
+| Wiedźma | `LIVE_FIELD_DRINKING_TICKS` | `LIVE_FIELD_DRINKING` |
+| Wiedźma, illagerzy, dewastator | `LIVE_FIELD_CELEBRATING`, `LIVE_FIELD_TICKS_OUTSIDE_RAID` | |
+| Piglin | `dance_piglin`, `stop_piglin`, `LIVE_FIELD_DANCE_TICKS`, `LIVE_FIELD_CHARGING` | |
+| Rozbójnik, dręczyciel, ghast | `LIVE_FIELD_CHARGING` | |
+| Wither | `WitherHead`, `LIVE_FIELD_PORTALS` | |
+| Trzeszcz | | `LIVE_FIELD_ACTIVE` |
+
+Panda przestaje się turlać po 32 tickach, a je tylko wtedy, gdy siedzi i coś trzyma. Lis z włączoną SI i bez żywego celu w następnym ticku przestaje się przyczajać i przekrzywiać głowę. Aksolotl z włączoną SI udaje martwego przez 200 ticków. Koń stoi na tylnych nogach, dopóki nie wyłączysz `LIVE_FIELD_REARING`, ktoś go nie dosiądzie albo sam nie stanie dęba. Włączenie `LIVE_FIELD_DASHING` rozpoczyna czas oczekiwania, ale nie nadaje rozpędu. Do tego użyj `live_entity_motion`. Przy `SnifferState.Digging` po 120 tickach wypada nasiono. `GolemState` porusza tylko ramionami miedzianego golema, a nie przedmiotami.
+
+Aby tańczyć, otuszek potrzebuje włączonej SI i szafy grającej oddalonej o mniej niż 10 bloków. Szafa nie musi akurat grać. `AllayDance.start` daje `bad_argument` dla każdego innego bloku, a `conflict` dla otuszka z wyłączoną SI lub w panice. Otuszek sam przestaje, gdy szafa grająca ucichnie, zostanie zniszczona lub znajdzie się za daleko.
+
+`Caravan.join` zabiera lamę z jej karawany i ustawia ją tuż za inną. Daje `conflict`, gdy stoi tam już jakaś lama, a `bad_argument`, gdy karawana utworzyłaby pętlę. Jeśli któraś ze zmienianych lam jest chroniona, nic się nie zmienia. Samo dołączenie nie sprawia, że lama rusza. Lama, która już idzie w karawanie, idzie dalej za nową poprzedniczką, dopóki pierwsza lama jest uwiązana.
+
+Nietoperz często sam wybiera inny blok, więc aby go prowadzić, wywołuj `fly_bat` w każdym ticku. `aim_frog_tongue` tylko kieruje język i niczego nie zjada. Nakarmiony delfin, ruszając w drogę, szuka nowego skarbu.
+
+Atak strażnika liczy się od -10. Jego laser włącza się przy 0 i trafia przy 80, a u prastrażnika przy 60. `Laser.set_ticks` przesuwa atak do przodu lub do tyłu, a `Laser.turn` tylko pokazuje lub ukrywa laser. Bez celu ustawienie ticków lub włączenie lasera daje `conflict`. `LIVE_FIELD_DRINKING_TICKS` wiedźmy można zmienić tylko wtedy, gdy pije.
+
+`Spell.show` unosi ręce illagera w kolorze zaklęcia i niczego nie rzuca. `set_wololo_target` przyjmuje żywą owcę i liczy się tylko wtedy, gdy przywoływacz rzuca to zaklęcie. Piglin przestaje tańczyć wcześniej, jeśli znajdzie coś, z czym może walczyć. Boczne głowy withera strzelają do wskazanego celu, dopóki mają go w zasięgu wzroku nie dalej niż 30 bloków. Środkowa głowa w następnym ticku wraca do własnego celu withera.
+
+`mob_target` daje none dla celu, którego mob nie może już atakować, na przykład gracza, który przełączył się na tryb kreatywny. Wither przechodzi przez portale dopiero po włączeniu `LIVE_FIELD_PORTALS`. To ustawienie nie jest zapisywane, więc po wyjściu withera po drugiej stronie znów jest wyłączone.
+
 ## Wywołania {#calls}
 
 Każda funkcja, która przyjmuje uchwyt bytu, może też zwrócić `stale_handle`, jeśli byt już nie istnieje, lub `bad_handle`, jeśli uchwyt nie wskazuje na byt. Funkcje wprowadzające zmiany wymagają uprawnienia `world_write`. Przywołany byt możesz modyfikować jeszcze w tym samym wywołaniu wtyczki.

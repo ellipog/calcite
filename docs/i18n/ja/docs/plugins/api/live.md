@@ -774,7 +774,7 @@ int32_t calcite_v1_live_entity_motion(uint64_t ctx, uint64_t entity, const uint8
 
 ## live_entity_set
 
-エンティティの書き込み可能な数値を設定します。読み取り専用フィールドに書き込むと `unsupported` を返します。
+エンティティの書き込み可能な数値を設定します。読み取り専用フィールドに書き込むと `unsupported` を返します。`interested` 以降のフィールドには 0 か 1、または範囲内の整数を設定できます。モブ自身の AI が行うのと同じように働くため、次のティックで AI が再び変えることがあります。エラーは `live_entity_get` と同じです。ほかのプラグインがモブを保護している場合や、飲むなど、モブが先に何かをしている必要がある場合は `conflict` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2481,7 +2481,7 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 
 ## live_entity_get
 
-`fishing_max_distance`、`air_drag`、`default_gravity`、`gravity` を読み取ります。その他の既知のフィールドや取得できない運動値には `unsupported`、未知のフィールドや釣り針以外に対する糸の長さの照会には `bad_argument`、存在しないエンティティには `stale_handle` を返します。
+`fishing_max_distance`、`air_drag`、`default_gravity`、`gravity` を読み取ります。1.175 からは `sitting` と、モブが何をしているかを表す `interested` 以降のフィールドも読み取れます。その他のフィールド、取得できない運動値、座れないものの `sitting` には `unsupported`、未知のフィールドやその種類のエンティティにないフィールドには `bad_argument`、存在しないエンティティには `stale_handle` を返します。モブが何をしているかの読み取りでは、チャンクが完全に読み込まれていない場合に `not_found`、リージョンが処理中の場合に `conflict` か `out_of_region` を返すこともあります。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3786,3 +3786,140 @@ int32_t calcite_v1_live_item_storage_move(uint64_t ctx, const uint8_t* stack_ptr
 | `take` | `bool` | 取り出すかどうか。そうでなければ入れます。 |
 
 結果: `bytes`. 量（リトルエンディアンの `i64`）と、その後のスタック。空なら何も続きません。
+
+## live_mob_link
+
+モブが結び付いているエンティティを読み取ります。相手がいないか、すでに消えている場合は `not_found`、そのような結び付きを持たないモブには `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 597 | 1.175 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_mob_link(uint64_t ctx, uint64_t entity, uint32_t link, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | ロード済みのチャンクにいる、生きているモブ。 |
+| `link` | [`enum:LiveMobLink`](types.md#livemoblink) | どの結び付きか。 |
+
+結果: [`handle:entity`](README.md#handles). 相手のエンティティ。
+
+## live_mob_link_set
+
+モブが結び付くエンティティを変えます。カエルの舌の相手には、同じワールドにいる別のエンティティならどれでも指定できます。ラマは今のキャラバンを離れ、まだ誰もついていない別のラマの後ろにつきます。すでに誰かがついている場合や、変更されるラマをほかのプラグインが保護している場合は `conflict`、すでにこのラマの後ろにいるラマには `bad_argument` を返します。エヴォーカーの魔法には生きているヒツジ、ウィザーの頭には生きているモブかプレイヤーを指定します。読み取り専用の結び付きには `unsupported` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 598 | 1.175 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_mob_link_set(uint64_t ctx, uint64_t entity, uint32_t link, uint64_t other);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | ロード済みのチャンクにいる、生きているモブ。 |
+| `link` | [`enum:LiveMobLink`](types.md#livemoblink) | どの結び付きか。 |
+| `other` | [`handle:entity`](README.md#handles) | 相手のエンティティ。なしにするなら 0。 ヌルハンドルを指定できます。 |
+
+成功時は 0 を返します。
+
+## live_mob_spot
+
+モブが覚えているブロックを読み取ります。覚えていなければ `not_found`、そもそも覚えることのないモブには `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 599 | 1.175 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_mob_spot(uint64_t ctx, uint64_t entity, uint32_t spot, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | ロード済みのチャンクにいる、生きているモブ。 |
+| `spot` | [`enum:LiveMobSpot`](types.md#livemobspot) | どのブロックか。 |
+
+結果: [`layout:BlockPos`](types.md#blockpos). ブロックの位置。
+
+## live_mob_spot_set
+
+モブが覚えているブロックを変えます。アレイは、10 ブロック未満の距離にあるジュークボックスに合わせて踊り始めます。それ以外のブロックには `bad_argument`、AI が無効なアレイやパニック中のアレイには `conflict` を返します。ジュークボックスを消すと踊りをやめます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 600 | 1.175 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_mob_spot_set(uint64_t ctx, uint64_t entity, uint32_t spot, const uint8_t* pos_ptr, size_t pos_len, uint32_t present);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | ロード済みのチャンクにいる、生きているモブ。 |
+| `spot` | [`enum:LiveMobSpot`](types.md#livemobspot) | どのブロックか。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | モブのいるワールドのブロック。 |
+| `present` | `bool` | true なら `pos` を使い、false なら消します。 |
+
+成功時は 0 を返します。
+
+## live_raids
+
+ワールドの襲撃を読み取ります。今まさに自身のティックを処理中の襲撃は含まれません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 601 | 1.175 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_raids(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+
+結果: [`layouts:LiveRaid`](types.md#liveraid). 襲撃。
+
+## live_raid_heroes
+
+襲撃で戦い、プレイヤーが勝てば英雄になる人を読み取ります。`live_raids` が返さない襲撃には `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 602 | 1.175 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_raid_heroes(uint64_t ctx, uint64_t world, int32_t raid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 襲撃のあるワールド。 |
+| `raid` | `i32` | 襲撃 ID。 |
+
+結果: [`layouts:Uuid`](types.md#uuid). プレイヤー。
+
+## live_raid_set
+
+襲撃の予感のレベル、またはウェーブの数を変えます。`live_raids` が返さない襲撃には `not_found`、取りえない数には `bad_argument`、ほかのプラグインが中心を保護している場合は `conflict` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 603 | 1.175 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_raid_set(uint64_t ctx, uint64_t world, int32_t raid, uint32_t what, int32_t value);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 襲撃のあるワールド。 |
+| `raid` | `i32` | 襲撃 ID。 |
+| `what` | [`enum:LiveRaidCount`](types.md#liveraidcount) | どちらか。 |
+| `value` | `i32` | 新しい値。 |
+
+成功時は 0 を返します。

@@ -774,7 +774,7 @@ W razie powodzenia zwraca 0.
 
 ## live_entity_set
 
-Ustawia zapisywalną wartość liczbową bytu. Zapis w polu tylko do odczytu zwraca `unsupported`.
+Ustawia zapisywalną wartość liczbową bytu. Zapis w polu tylko do odczytu zwraca `unsupported`. Pola od `interested` przyjmują 0 lub 1 albo liczbę całkowitą ze swojego zakresu. Działają tak, jak zrobiłaby to SI samego moba, która może je znów zmienić w następnym ticku. Zwracają te same błędy co w `live_entity_get`, a także `conflict`, gdy moba chroni inna wtyczka lub gdy musi on najpierw coś zrobić, na przykład pić.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2481,7 +2481,7 @@ W razie powodzenia zwraca 0.
 
 ## live_entity_get
 
-Odczytuje `fishing_max_distance`, `air_drag`, `default_gravity` lub `gravity`. Inne znane pola i niedostępne wartości ruchu zwracają `unsupported`, nieznane pola i pytanie o długość żyłki dla bytu innego niż haczyk zwracają `bad_argument`, a brak bytu daje `stale_handle`.
+Odczytuje `fishing_max_distance`, `air_drag`, `default_gravity` i `gravity`, a od wersji 1.175 także `sitting` oraz to, co robi mob, czyli `interested` i kolejne pola. Inne pola, niedostępne wartości ruchu oraz `sitting` u tego, co nie może siedzieć, zwracają `unsupported`, nieznane pola i takie, których byt tego rodzaju nie ma, zwracają `bad_argument`, a brak bytu daje `stale_handle`. Odczyt tego, co robi mob, może też dać `not_found`, gdy jego chunk nie jest w pełni wczytany, oraz `conflict` lub `out_of_region`, gdy właśnie używa go region.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3786,3 +3786,140 @@ int32_t calcite_v1_live_item_storage_move(uint64_t ctx, const uint8_t* stack_ptr
 | `take` | `bool` | Czy zasób jest wyjmowany. W przeciwnym razie jest wkładany. |
 
 Wynik: `bytes`. Ilość jako `i64` w formacie little-endian, a następnie stos w nowej postaci, nic dla pustego.
+
+## live_mob_link
+
+Odczytuje, z którym bytem powiązany jest mob. Daje `not_found`, gdy takiego nie ma lub już zniknął, a `bad_argument` dla moba, który nie ma takiego powiązania.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 597 | 1.175 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_mob_link(uint64_t ctx, uint64_t entity, uint32_t link, uint64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Żywy mob we wczytanym chunku. |
+| `link` | [`enum:LiveMobLink`](types.md#livemoblink) | Wybór powiązania. |
+
+Wynik: [`handle:entity`](README.md#handles). Drugi byt.
+
+## live_mob_link_set
+
+Zmienia byt, z którym powiązany jest mob. Celem języka żaby może być dowolny inny byt w jej świecie. Lama opuszcza swoją karawanę i staje za inną lamą, za którą nikt jeszcze nie idzie. Daje `conflict`, gdy ktoś już za nią idzie lub gdy inna wtyczka chroni lamę, której dotyczy zmiana, a `bad_argument` dla lamy, która już idzie za tą. Zaklęcie przywoływacza przyjmuje żywą owcę, a głowa withera żywego moba lub gracza. Powiązanie tylko do odczytu daje `unsupported`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 598 | 1.175 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_mob_link_set(uint64_t ctx, uint64_t entity, uint32_t link, uint64_t other);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Żywy mob we wczytanym chunku. |
+| `link` | [`enum:LiveMobLink`](types.md#livemoblink) | Wybór powiązania. |
+| `other` | [`handle:entity`](README.md#handles) | Drugi byt albo 0, jeśli ma nie być żadnego. Może to być uchwyt null. |
+
+W razie powodzenia zwraca 0.
+
+## live_mob_spot
+
+Odczytuje blok, który pamięta mob. Daje `not_found`, gdy mob żadnego nie pamięta, a `bad_argument` dla moba, który nigdy tego nie robi.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 599 | 1.175 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_mob_spot(uint64_t ctx, uint64_t entity, uint32_t spot, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Żywy mob we wczytanym chunku. |
+| `spot` | [`enum:LiveMobSpot`](types.md#livemobspot) | Wybór bloku. |
+
+Wynik: [`layout:BlockPos`](types.md#blockpos). Pozycja bloku.
+
+## live_mob_spot_set
+
+Zmienia blok, który pamięta mob. Otuszek zaczyna tańczyć przy szafie grającej oddalonej o mniej niż 10 bloków. Każdy inny blok daje `bad_argument`, a otuszek z wyłączoną SI lub w panice daje `conflict`. Usunięcie jego szafy grającej przerywa taniec.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 600 | 1.175 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_mob_spot_set(uint64_t ctx, uint64_t entity, uint32_t spot, const uint8_t* pos_ptr, size_t pos_len, uint32_t present);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Żywy mob we wczytanym chunku. |
+| `spot` | [`enum:LiveMobSpot`](types.md#livemobspot) | Wybór bloku. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Blok w świecie moba. |
+| `present` | `bool` | True, aby użyć `pos`, false, aby usunąć blok. |
+
+W razie powodzenia zwraca 0.
+
+## live_raids
+
+Odczytuje najazdy w świecie. Pomija taki, którego własny tick właśnie trwa.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 601 | 1.175 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_raids(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+
+Wynik: [`layouts:LiveRaid`](types.md#liveraid). Najazdy.
+
+## live_raid_heroes
+
+Odczytuje, kto walczył w najeździe i zostanie bohaterem, jeśli gracze wygrają. Daje `not_found` dla najazdu, którego nie zwraca `live_raids`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 602 | 1.175 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_raid_heroes(uint64_t ctx, uint64_t world, int32_t raid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat najazdu. |
+| `raid` | `i32` | Identyfikator najazdu. |
+
+Wynik: [`layouts:Uuid`](types.md#uuid). Gracze.
+
+## live_raid_set
+
+Zmienia poziom omenu najazdu lub liczbę jego fal. Daje `not_found` dla najazdu, którego nie zwraca `live_raids`, `bad_argument` dla liczby, której nie może mieć, a `conflict`, gdy inna wtyczka chroni jego środek.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 603 | 1.175 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_raid_set(uint64_t ctx, uint64_t world, int32_t raid, uint32_t what, int32_t value);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat najazdu. |
+| `raid` | `i32` | Identyfikator najazdu. |
+| `what` | [`enum:LiveRaidCount`](types.md#liveraidcount) | Wybór wartości. |
+| `value` | `i32` | Nowa wartość. |
+
+W razie powodzenia zwraca 0.
