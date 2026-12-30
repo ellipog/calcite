@@ -30,6 +30,7 @@ calx tests/welcome.calx --server /path/to/calcite --accept-eula
 | `--native` | 只测试原生版 |
 | `--wasm` | 只测试 WASM 版 |
 | `--server` | 要使用的 Calcite 服务器。如果省略，则使用变量 `CALCITE` 指定的服务器，或 `PATH` 中的 `calcite` |
+| `--limit` | 测试最多可运行的秒数，超时则终止并视为失败，默认为 600 |
 
 只要有测试失败，命令就以状态 1 结束，因此可以直接用于 CI。
 

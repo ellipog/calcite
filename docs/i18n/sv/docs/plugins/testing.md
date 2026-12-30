@@ -30,6 +30,7 @@ Med `--accept-eula` godkänner du [Minecrafts EULA](https://aka.ms/MinecraftEULA
 | `--native` | Testar bara native-bygget |
 | `--wasm` | Testar bara WASM-bygget |
 | `--server` | Calcite-servern som ska användas. Utan det används servern i variabeln `CALCITE`, eller `calcite` i din `PATH` |
+| `--limit` | Hur många sekunder ett test får ta innan det avslutas och misslyckas, som standard 600 |
 
 Kommandot avslutas med status 1 om ett test misslyckas, så det fungerar direkt i CI.
 

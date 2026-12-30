@@ -30,6 +30,7 @@ Opcja `--accept-eula` oznacza, że akceptujesz [EULA Minecrafta](https://aka.ms/
 | `--native` | Testuje tylko wersję natywną |
 | `--wasm` | Testuje tylko wersję WASM |
 | `--server` | Serwer Calcite używany w testach. Bez tej opcji używany jest serwer ze zmiennej `CALCITE` albo `calcite` ze ścieżki `PATH` |
+| `--limit` | Ile sekund może trwać test, zanim zostanie przerwany i uznany za nieudany, domyślnie 600 |
 
 Jeśli któryś test się nie powiedzie, polecenie kończy się ze statusem 1, więc możesz użyć go w CI bez zmian.
 

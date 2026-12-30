@@ -30,6 +30,7 @@ calx tests/welcome.calx --server /path/to/calcite --accept-eula
 | `--native` | ネイティブ版だけをテストします |
 | `--wasm` | WASM 版だけをテストします |
 | `--server` | 使用する Calcite サーバー。省略すると、変数 `CALCITE` のサーバーか、`PATH` にある `calcite` を使います |
+| `--limit` | テストを打ち切って失敗とするまでの秒数。既定値は 600 |
 
 テストが 1 つでも失敗すると終了ステータスは 1 になるので、そのまま CI で使えます。
 

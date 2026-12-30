@@ -30,6 +30,7 @@ Com `--accept-eula`, você aceita o [EULA do Minecraft](https://aka.ms/Minecraft
 | `--native` | Testa só a versão nativa |
 | `--wasm` | Testa só a versão WASM |
 | `--server` | O servidor Calcite a usar. Sem esta opção, vale o servidor da variável `CALCITE` ou o `calcite` do `PATH` |
+| `--limit` | Quantos segundos um teste pode levar antes de ser encerrado e falhar, 600 por padrão |
 
 O comando termina com status 1 se um teste falhar, então funciona em CI do jeito que está.
 
