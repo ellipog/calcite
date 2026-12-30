@@ -2852,7 +2852,7 @@ int32_t calcite_v1_live_environment(uint64_t ctx, uint64_t world, uint8_t* out_p
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Den inlästa världen. |
 
-Resultat: `bytes`. En NBT-struktur med flaggor som byte och sannolikheter som flyttal. `infiniburn` är namnet på en eventuell blocktagg. De två sängreglerna anger villkor för att sova, välja återfödelseplats och förstöra sängen.
+Resultat: `bytes`. En NBT-struktur med flaggor som byte och sannolikheter som flyttal. `infiniburn` är namnet på en eventuell blocktagg. De två sängreglerna anger villkor för att sova, välja återfödelseplats och förstöra sängen. Flaggor: `dark`, `can_start_raid`, `water_evaporates`, `respawn_anchor_works`, `nether_portal_spawns_piglin`, `fast_lava`, `increased_fire_burnout`, `piglins_zombify`, `snow_golem_melts`, `creaking_active`, `bees_stay_in_hive`, `monsters_burn`, `can_pillager_patrol_spawn`. Sannolikheter: `surface_slime_spawn_chance`, `turtle_egg_hatch_chance`, `cat_waking_up_gift_chance`. Sängregler: `bed_rule`, `straw_bed_rule`, var och en en struktur med strängarna `can_sleep`, `can_set_spawn` (`always`, `when_dark`, `never`) och byten `sleep_now`, `set_spawn_now`, `destroy_on_use`, `destroy_on_leave`. Senare versioner kan lägga till nycklar och villkor, så hoppa över dem du inte känner till.
 
 ## live_environment_at
 
@@ -2873,4 +2873,4 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `y` | `i32` | Y. |
 | `z` | `i32` | Z. |
 
-Resultat: `bytes`. En NBT-struktur med flaggor som byte och sannolikheter som flyttal. `infiniburn` är namnet på en eventuell blocktagg. De två sängreglerna anger villkor för att sova, välja återfödelseplats och förstöra sängen.
+Resultat: `bytes`. En struktur med samma nycklar som `live_environment` ger.

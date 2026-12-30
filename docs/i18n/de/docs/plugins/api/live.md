@@ -2852,7 +2852,7 @@ int32_t calcite_v1_live_environment(uint64_t ctx, uint64_t world, uint8_t* out_p
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Die geladene Welt. |
 
-Ergebnis: `bytes`. Ein NBT-Verbund mit Flags als Bytes und Wahrscheinlichkeiten als Fließkommazahlen. `infiniburn` ist der optionale Name eines Blocktags. Die beiden Bettregeln beschreiben die Bedingungen für Schlaf, Wiedereinstiegspunkt und Zerstörung.
+Ergebnis: `bytes`. Ein NBT-Verbund mit Flags als Bytes und Wahrscheinlichkeiten als Fließkommazahlen. `infiniburn` ist der optionale Name eines Blocktags. Die beiden Bettregeln beschreiben die Bedingungen für Schlaf, Wiedereinstiegspunkt und Zerstörung. Flags: `dark`, `can_start_raid`, `water_evaporates`, `respawn_anchor_works`, `nether_portal_spawns_piglin`, `fast_lava`, `increased_fire_burnout`, `piglins_zombify`, `snow_golem_melts`, `creaking_active`, `bees_stay_in_hive`, `monsters_burn`, `can_pillager_patrol_spawn`. Wahrscheinlichkeiten: `surface_slime_spawn_chance`, `turtle_egg_hatch_chance`, `cat_waking_up_gift_chance`. Bettregeln: `bed_rule`, `straw_bed_rule`, jeweils ein Verbund mit den Zeichenketten `can_sleep`, `can_set_spawn` (`always`, `when_dark`, `never`) und den Bytes `sleep_now`, `set_spawn_now`, `destroy_on_use`, `destroy_on_leave`. Spätere Versionen können Schlüssel und Bedingungen hinzufügen. Überspringe daher alle, die du nicht kennst.
 
 ## live_environment_at
 
@@ -2873,4 +2873,4 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `y` | `i32` | Y. |
 | `z` | `i32` | Z. |
 
-Ergebnis: `bytes`. Ein NBT-Verbund mit Flags als Bytes und Wahrscheinlichkeiten als Fließkommazahlen. `infiniburn` ist der optionale Name eines Blocktags. Die beiden Bettregeln beschreiben die Bedingungen für Schlaf, Wiedereinstiegspunkt und Zerstörung.
+Ergebnis: `bytes`. Ein Verbund mit denselben Schlüsseln wie bei `live_environment`.

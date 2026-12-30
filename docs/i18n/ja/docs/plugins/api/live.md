@@ -2852,7 +2852,7 @@ int32_t calcite_v1_live_environment(uint64_t ctx, uint64_t world, uint8_t* out_p
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | ロード済みワールド。 |
 
-結果: `bytes`. NBT コンパウンド。フラグはバイト、確率は浮動小数点数です。`infiniburn` はブロックタグ名で、省略される場合があります。2 種類のベッドのルールは睡眠、リスポーン地点の設定、破壊の条件を示します。
+結果: `bytes`. NBT コンパウンド。フラグはバイト、確率は浮動小数点数です。`infiniburn` はブロックタグ名で、省略される場合があります。2 種類のベッドのルールは睡眠、リスポーン地点の設定、破壊の条件を示します。フラグ: `dark`, `can_start_raid`, `water_evaporates`, `respawn_anchor_works`, `nether_portal_spawns_piglin`, `fast_lava`, `increased_fire_burnout`, `piglins_zombify`, `snow_golem_melts`, `creaking_active`, `bees_stay_in_hive`, `monsters_burn`, `can_pillager_patrol_spawn`。確率: `surface_slime_spawn_chance`, `turtle_egg_hatch_chance`, `cat_waking_up_gift_chance`。ベッドのルール: `bed_rule`, `straw_bed_rule`。それぞれ、文字列 `can_sleep`, `can_set_spawn`（`always`, `when_dark`, `never`）とバイト `sleep_now`, `set_spawn_now`, `destroy_on_use`, `destroy_on_leave` を持つコンパウンドです。今後のバージョンでキーや条件が追加されることがあるため、知らないものは読み飛ばしてください。
 
 ## live_environment_at
 
@@ -2873,4 +2873,4 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `y` | `i32` | Y 座標。 |
 | `z` | `i32` | Z 座標。 |
 
-結果: `bytes`. NBT コンパウンド。フラグはバイト、確率は浮動小数点数です。`infiniburn` はブロックタグ名で、省略される場合があります。2 種類のベッドのルールは睡眠、リスポーン地点の設定、破壊の条件を示します。
+結果: `bytes`. `live_environment` が返すものと同じキーを持つコンパウンド。

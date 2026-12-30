@@ -2852,7 +2852,7 @@ int32_t calcite_v1_live_environment(uint64_t ctx, uint64_t world, uint8_t* out_p
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | O mundo carregado. |
 
-Resultado: `bytes`. Composto NBT com indicadores em bytes e probabilidades em floats. `infiniburn` é o nome opcional de uma tag de blocos. As duas regras de cama descrevem as condições para dormir, definir o ponto de renascimento e destruir a cama.
+Resultado: `bytes`. Composto NBT com indicadores em bytes e probabilidades em floats. `infiniburn` é o nome opcional de uma tag de blocos. As duas regras de cama descrevem as condições para dormir, definir o ponto de renascimento e destruir a cama. Indicadores: `dark`, `can_start_raid`, `water_evaporates`, `respawn_anchor_works`, `nether_portal_spawns_piglin`, `fast_lava`, `increased_fire_burnout`, `piglins_zombify`, `snow_golem_melts`, `creaking_active`, `bees_stay_in_hive`, `monsters_burn`, `can_pillager_patrol_spawn`. Probabilidades: `surface_slime_spawn_chance`, `turtle_egg_hatch_chance`, `cat_waking_up_gift_chance`. Regras de cama: `bed_rule`, `straw_bed_rule`, cada uma um composto com as strings `can_sleep`, `can_set_spawn` (`always`, `when_dark`, `never`) e os bytes `sleep_now`, `set_spawn_now`, `destroy_on_use`, `destroy_on_leave`. Versões futuras podem adicionar chaves e condições, então ignore as que você não conhece.
 
 ## live_environment_at
 
@@ -2873,4 +2873,4 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `y` | `i32` | Coordenada Y. |
 | `z` | `i32` | Coordenada Z. |
 
-Resultado: `bytes`. Composto NBT com indicadores em bytes e probabilidades em floats. `infiniburn` é o nome opcional de uma tag de blocos. As duas regras de cama descrevem as condições para dormir, definir o ponto de renascimento e destruir a cama.
+Resultado: `bytes`. Um composto com as mesmas chaves que `live_environment` retorna.
