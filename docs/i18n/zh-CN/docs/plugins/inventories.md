@@ -428,7 +428,7 @@ pub fn fit_armor(ctx: RegionCtx, player: Player, sequence: i64) -> bool ! AbiErr
 }
 ```
 
-在同一次回调内用 `world_write` 权限和正序号调用 `stage`。请在玩家本人的命令中使用此示例。若改为处理物品使用操作，请在调用 `stage` 前，在同一事务中修改正在使用的手中的物品。示例一次填入两个空槽。没有改动时返回 `false`。受理后，在后续调用中检查 `player_item_sequence` 以确认事务是否已提交。
+在同一次回调内用 `world_write` 权限和正序号调用 `stage`。请在玩家本人的命令中使用此示例。若改为处理物品使用操作，请先将 `handled` 设为 true，并在调用 `stage` 前，在同一事务中修改正在使用的手中的物品。示例一次填入两个空槽。没有改动时返回 `false`。受理后，在后续调用中检查 `player_item_sequence` 以确认事务是否已提交。
 
 ### 规划部分转移 {#planning-a-partial-transfer}
 

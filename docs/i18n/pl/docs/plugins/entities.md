@@ -241,7 +241,7 @@ Polecenie przepada, jeśli mob w swojej następnej turze nie podejmuje decyzji, 
 
 ## Wyposażenie mobów {#mob-equipment}
 
-`WornEquipment.read` odczytuje wyposażenie żywej istoty innej niż gracz, także stojaka na zbroję lub manekina. W instancji działającej na żywo użyj `live`. Przedmioty są niezależnymi kopiami. `ItemEquipment.read` uwzględnia zmiany stosu. Dla nowego przedmiotu użyj `ItemEquipment.defaults(ctx, id)`. Przy braku preferencji `preferred_slot()` wybiera główną rękę. Przykład zlicza pasujące modyfikatory, także ukryte. Liczba ta nie określa wartości pancerza.
+`WornEquipment.read` odczytuje wyposażenie żywej istoty innej niż gracz, także stojaka na zbroję lub manekina. W instancji live użyj `live`. Przedmioty są niezależnymi kopiami. `ItemEquipment.read` uwzględnia zmiany stosu. Dla nowego przedmiotu użyj `ItemEquipment.defaults(ctx, id)`. Przy braku preferencji `preferred_slot()` wybiera główną rękę. Przykład zlicza pasujące modyfikatory, także ukryte. Liczba ta nie określa wartości pancerza. Lista pokazuje też modyfikatory, które nie zadziałają: późniejszy z tym samym atrybutem i ID zastępuje wcześniejszy, a zepsuty przedmiot nie stosuje żadnego.
 
 ```calx
 import calcite.{AbiError, Entity, RegionCtx}

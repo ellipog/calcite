@@ -241,7 +241,7 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## 生物装备 {#mob-equipment}
 
-`WornEquipment.read` 读取玩家以外的生物装备，也适用于盔甲架和人偶。在实时实例中使用 `live`。每件物品都是独立的副本。`ItemEquipment.read` 会计入对物品堆的编辑。用 `ItemEquipment.defaults(ctx, id)` 查询新物品的默认值。没有指定槽位时，`preferred_slot()` 返回主手。示例统计匹配的修饰符数量，包括隐藏的修饰符。这个数量不代表护甲值。
+`WornEquipment.read` 读取玩家以外的生物装备，也适用于盔甲架和人偶。在 live 实例中使用 `live`。每件物品都是独立的副本。`ItemEquipment.read` 会计入对物品堆的编辑。用 `ItemEquipment.defaults(ctx, id)` 查询新物品的默认值。没有指定槽位时，`preferred_slot()` 返回主手。示例统计匹配的修饰符数量，包括隐藏的修饰符。这个数量不代表护甲值。列表也包含不会生效的修饰符：属性和 ID 都相同时，后面的会取代前面的；已损坏的物品不会应用任何修饰符。
 
 ```calx
 import calcite.{AbiError, Entity, RegionCtx}

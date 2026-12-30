@@ -241,7 +241,7 @@ Uma ordem é descartada se o mob não pensa no próximo turno dele, como com `No
 
 ## Equipamento de criaturas {#mob-equipment}
 
-`WornEquipment.read` lê o equipamento de uma entidade viva que não seja jogador, inclusive suporte de armaduras ou manequim. Use `live` na instância ao vivo. Os itens são cópias independentes. `ItemEquipment.read` inclui as alterações na pilha. Use `ItemEquipment.defaults(ctx, id)` para um item novo. Sem preferência, `preferred_slot()` escolhe a mão principal. O exemplo conta os modificadores correspondentes, inclusive os ocultos. A contagem não indica os pontos de armadura.
+`WornEquipment.read` lê o equipamento de uma entidade viva que não seja jogador, inclusive suporte de armaduras ou manequim. Use `live` na instância live. Os itens são cópias independentes. `ItemEquipment.read` inclui as alterações na pilha. Use `ItemEquipment.defaults(ctx, id)` para um item novo. Sem preferência, `preferred_slot()` escolhe a mão principal. O exemplo conta os modificadores correspondentes, inclusive os ocultos. A contagem não indica os pontos de armadura. A lista também mostra modificadores que não terão efeito: um posterior com o mesmo atributo e ID substitui o anterior, e um item quebrado não aplica nenhum.
 
 ```calx
 import calcite.{AbiError, Entity, RegionCtx}

@@ -428,7 +428,7 @@ pub fn fit_armor(ctx: RegionCtx, player: Player, sequence: i64) -> bool ! AbiErr
 }
 ```
 
-Wywołaj `stage` w tej samej funkcji zwrotnej z `world_write` i dodatnim numerem sekwencji. Użyj tego przykładu w poleceniu gracza. Jeśli dostosujesz go do akcji użycia obsługiwanej przez wtyczkę, przed wywołaniem `stage` zmień też zawartość użytej ręki w tej samej transakcji. Przykład wypełnia dwa puste pola naraz. Bez zmian funkcja zwraca `false`. Po przyjęciu żądania sprawdź `player_item_sequence` w kolejnym wywołaniu, by potwierdzić transakcję.
+Wywołaj `stage` w tej samej funkcji zwrotnej z `world_write` i dodatnim numerem sekwencji. Użyj tego przykładu w poleceniu gracza. Jeśli dostosujesz go do akcji użycia obsługiwanej przez wtyczkę, ustaw `handled` na true, a przed wywołaniem `stage` zmień też zawartość użytej ręki w tej samej transakcji. Przykład wypełnia dwa puste pola naraz. Bez zmian funkcja zwraca `false`. Po przyjęciu żądania sprawdź `player_item_sequence` w kolejnym wywołaniu, by potwierdzić transakcję.
 
 ### Planowanie częściowego przeniesienia {#planning-a-partial-transfer}
 

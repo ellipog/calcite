@@ -428,7 +428,7 @@ pub fn fit_armor(ctx: RegionCtx, player: Player, sequence: i64) -> bool ! AbiErr
 }
 ```
 
-Anropa `stage` i samma återanrop med `world_write` och ett positivt sekvensnummer. Använd exemplet i spelarens eget kommando. Om du anpassar det för en användning som tillägget tar över måste du även ändra föremålet i den använda handen i samma transaktion innan du anropar `stage`. Exemplet fyller två tomma platser samtidigt. Utan ändringar får du `false`. Efter godkännande kontrollerar du `player_item_sequence` i ett senare anrop för att bekräfta transaktionen.
+Anropa `stage` i samma återanrop med `world_write` och ett positivt sekvensnummer. Använd exemplet i spelarens eget kommando. Om du anpassar det för en användning som pluginen tar över måste du sätta `handled` till true och även ändra föremålet i den använda handen i samma transaktion innan du anropar `stage`. Exemplet fyller två tomma platser samtidigt. Utan ändringar får du `false`. Efter godkännande kontrollerar du `player_item_sequence` i ett senare anrop för att bekräfta transaktionen.
 
 ### Planera en del av en överföring {#planning-a-partial-transfer}
 

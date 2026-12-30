@@ -241,7 +241,7 @@ Eine Anweisung verfällt, wenn der Mob in seinem nächsten Zug keinen KI-Schritt
 
 ## Ausrüstung von Kreaturen {#mob-equipment}
 
-`WornEquipment.read` liest die Ausrüstung eines Lebewesens außer Spielern, auch von Rüstungsständern und Schaufensterpuppen. Verwende bei einer Live-Instanz `live`. Die Gegenstände sind Kopien. `ItemEquipment.read` berücksichtigt Änderungen am Stapel. `ItemEquipment.defaults(ctx, id)` liefert die Vorgaben eines neuen Gegenstands. Ohne Vorgabe wählt `preferred_slot()` die Haupthand. Das Beispiel zählt passende Modifikatoren, auch ausgeblendete. Die Anzahl gibt keinen Rüstungswert an.
+`WornEquipment.read` liest die Ausrüstung eines Lebewesens außer Spielern, auch von Rüstungsständern und Schaufensterpuppen. Verwende bei einer Live-Instanz `live`. Die Gegenstände sind Kopien. `ItemEquipment.read` berücksichtigt Änderungen am Stapel. `ItemEquipment.defaults(ctx, id)` liefert die Vorgaben eines neuen Gegenstands. Ohne Vorgabe wählt `preferred_slot()` die Haupthand. Das Beispiel zählt passende Modifikatoren, auch ausgeblendete. Die Anzahl gibt keinen Rüstungswert an. Die Liste zeigt auch Modifikatoren, die nicht wirken: Ein späterer mit demselben Attribut und derselben ID ersetzt einen früheren, und ein zerbrochener Gegenstand wendet keinen an.
 
 ```calx
 import calcite.{AbiError, Entity, RegionCtx}

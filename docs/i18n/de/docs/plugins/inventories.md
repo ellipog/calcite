@@ -428,7 +428,7 @@ pub fn fit_armor(ctx: RegionCtx, player: Player, sequence: i64) -> bool ! AbiErr
 }
 ```
 
-Rufe `stage` im selben Callback mit `world_write` und einer positiven Sequenznummer auf. Verwende das Beispiel im eigenen Befehl des Spielers. Übernimmt das Plugin die Benutzung eines Gegenstands, ändere vor dem Aufruf von `stage` auch den Inhalt der benutzten Hand in derselben Transaktion. Das Beispiel füllt zwei leere Plätze zusammen. Ohne Änderung erhältst du `false`. Prüfe nach der Annahme in einem späteren Aufruf mit `player_item_sequence`, ob die Transaktion ausgeführt wurde.
+Rufe `stage` im selben Callback mit `world_write` und einer positiven Sequenznummer auf. Verwende das Beispiel im eigenen Befehl des Spielers. Übernimmt das Plugin die Benutzung eines Gegenstands, setze `handled` auf true und ändere vor dem Aufruf von `stage` auch den Inhalt der benutzten Hand in derselben Transaktion. Das Beispiel füllt zwei leere Plätze zusammen. Ohne Änderung erhältst du `false`. Prüfe nach der Annahme in einem späteren Aufruf mit `player_item_sequence`, ob die Transaktion ausgeführt wurde.
 
 ### Eine Teilmenge übertragen {#planning-a-partial-transfer}
 

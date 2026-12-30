@@ -241,7 +241,7 @@ En ordre faller bort hvis moben ikke tenker når det blir dens tur, som med `NoA
 
 ## Utstyr på skapninger {#mob-equipment}
 
-`WornEquipment.read` leser utstyret til en levende enhet som ikke er en spiller, også rustningsstativer og utstillingsdukker. Bruk `live` i en aktiv instans. Gjenstandene er egne kopier. `ItemEquipment.read` tar med endringer i stabelen. Bruk `ItemEquipment.defaults(ctx, id)` for en ny gjenstand. Uten en foretrukket plass velger `preferred_slot()` hovedhånden. Eksemplet teller modifikatorer som passer, også skjulte. Antallet angir ingen rustningsverdi.
+`WornEquipment.read` leser utstyret til en levende entitet som ikke er en spiller, også rustningsstativer og utstillingsdukker. Bruk `live` i en live-instans. Gjenstandene er egne kopier. `ItemEquipment.read` tar med endringer i stabelen. Bruk `ItemEquipment.defaults(ctx, id)` for en ny gjenstand. Uten en foretrukket plass velger `preferred_slot()` hovedhånden. Eksemplet teller modifikatorer som passer, også skjulte. Antallet angir ingen rustningsverdi. Listen viser også modifikatorer som ikke får virkning: en senere med samme attributt og ID erstatter en tidligere, og en ødelagt gjenstand gir ingen.
 
 ```calx
 import calcite.{AbiError, Entity, RegionCtx}

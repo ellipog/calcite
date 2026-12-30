@@ -428,7 +428,7 @@ pub fn fit_armor(ctx: RegionCtx, player: Player, sequence: i64) -> bool ! AbiErr
 }
 ```
 
-Call `stage` in the same callback with `world_write` and a positive sequence. Use this example in the sender’s command. To adapt it to a handled item use, change the used hand in the same transaction before calling `stage`. The example fills two empty slots together. No change gives `false`. If accepted, check `player_item_sequence` in a later call to confirm the transaction.
+Call `stage` in the same callback with `world_write` and a positive sequence. Use this example in the sender’s command. To adapt it to a handled item use, set `handled` to true and change the used hand in the same transaction before calling `stage`. The example fills two empty slots together. No change gives `false`. If accepted, check `player_item_sequence` in a later call to confirm the transaction.
 
 ### Planning a partial transfer
 

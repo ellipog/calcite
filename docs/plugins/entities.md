@@ -241,7 +241,7 @@ An order is dropped if the mob doesn't think in its next turn, as with `NoAI`, o
 
 ## Mob equipment
 
-`WornEquipment.read` reads a living entity other than a player, including an armor stand or mannequin. Use `live` on a live instance. Items are separate copies. `ItemEquipment.read` includes edits to the stack. Use `ItemEquipment.defaults(ctx, id)` for a new item. `preferred_slot()` falls back to the main hand. The example counts matching modifiers, including hidden ones. The count is not an armor value.
+`WornEquipment.read` reads a living entity other than a player, including an armor stand or mannequin. Use `live` on a live instance. Items are separate copies. `ItemEquipment.read` includes edits to the stack. Use `ItemEquipment.defaults(ctx, id)` for a new item. `preferred_slot()` falls back to the main hand. The example counts matching modifiers, including hidden ones. The count is not an armor value. The list also shows modifiers that will not take effect: a later one with the same attribute and ID replaces an earlier one, and a broken item applies none.
 
 ```calx
 import calcite.{AbiError, Entity, RegionCtx}

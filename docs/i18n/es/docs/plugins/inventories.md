@@ -428,7 +428,7 @@ pub fn fit_armor(ctx: RegionCtx, player: Player, sequence: i64) -> bool ! AbiErr
 }
 ```
 
-Llama a `stage` en la misma función con `world_write` y una secuencia positiva. Usa este ejemplo en un comando del jugador. Si lo adaptas a una acción de uso que gestiona el complemento, modifica también la mano usada en la misma transacción antes de llamar a `stage`. El ejemplo llena dos ranuras vacías a la vez. Si no hay cambios, devuelve `false`. Si se acepta, comprueba `player_item_sequence` en una llamada posterior para confirmar la transacción.
+Llama a `stage` en la misma función con `world_write` y una secuencia positiva. Usa este ejemplo en un comando del jugador. Si lo adaptas a una acción de uso que gestiona el plugin, pon `handled` en true y modifica también la mano usada en la misma transacción antes de llamar a `stage`. El ejemplo llena dos ranuras vacías a la vez. Si no hay cambios, devuelve `false`. Si se acepta, comprueba `player_item_sequence` en una llamada posterior para confirmar la transacción.
 
 ### Planificar un traslado parcial {#planning-a-partial-transfer}
 
