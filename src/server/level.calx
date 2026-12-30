@@ -48,6 +48,7 @@
 /// sent (CAL-2095). Flat worlds can send missing chunks straight from their flat body (D179).
 module server.level
 
+import world.damage.{VoidRule}
 import world.environment.{Reading as EnvReading, find as find_attribute}
 import registry.codecs.{environment_attributes}
 import world.hopper_reach.{CartSlots, HopperWorld, Shearable, Wearer}
@@ -80,10 +81,10 @@ import server.pregen.{Holds}
 import server.sending.{ChunkReveal, Compressed, Hiding, PendingChunk, SectionReveal, compact_sky, encode_chunk_packet, section_reveal, side_sky}
 import server.entity_io.{EntityDone, EntityFlush, EntityGate, EntityJobs}
 import server.holding.{PASSED}
-import storage.chunk.{Blending, ChunkData, ChunkRest, HeldStart, PackedRest, RestStore, Retrogen, SavedTick, StructureIndex, Upgrade, held_start, packed_block_entities, packed_block_entity_stubs, packed_block_entity_at}
+import storage.chunk.{Blending, ChunkData, ChunkRest, HeldStart, PackedRest, RestStore, Retrogen, SavedTick, StructureIndex, Upgrade, held_start, packed_block_entities, packed_block_entity_stubs, packed_block_entity_at, piece_box}
 import storage.level.{VANILLA_FEATURES}
 import storage.world.{read_gzipped}
-import std.bytes.{put_u32_le}
+import std.bytes.{put_i32_le, put_u32_le}
 import std.crypto.{random_bytes}
 import std.env.{variable}
 import std.fs.{is_file, read as read_file}
@@ -98,12 +99,12 @@ import world.poi.{BEE_HOME_TYPES, LOCATE_RANGE, Occupancy, POI_PROVIDER_READ_FAI
 import world.structure_mobs.{LiveMobs}
 import world.strict_stack.{warning_unmarked}
 import world.be_components.{no_lock}
-import world.portal.{PortalLevel}
+import world.portal.{PortalLevel, replaceable_run}
 import world.block_flags.{FLUID_RANDOMLY_TICKING, RANDOMLY_TICKING}
 import world.blocks.{STATE_COUNT}
 import world.callbacks.{BLOCK_DATA, BLOCK_FIT, HolderAsk, HolderUse, ITEM_DISPENSED}
 import world.callbacks.{BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_NEIGHBOR, BLOCK_OPEN, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, BLOCK_TICK, BlockAsk, DropAsk, NO_ORIENTATION}
-import plugin.abi_v1.{REGISTRY_BLOCK_ENTITY_TYPE}
+import plugin.abi_v1.{REGISTRY_BLOCK_ENTITY_TYPE, STATUS_BUDGET_EXCEEDED, STATUS_NOT_FOUND}
 import plugin.mining_views.{CAUSE_BLAST as SHOWN_BLAST, CAUSE_PISTON as SHOWN_PISTON, PresentationCause, PresentationEdits, Presentation, VIEW_CONCEALED, VIEW_FAKE, VIEW_REAL}
 import plugin.filters.{KindSet}
 import plugin.registries.{Def as PluginDef, PluginRegistries}
@@ -127,7 +128,7 @@ import world.brain.{BrainEdit, BrainTable}
 import world.event_source.{EventSource}
 import world.game_events.{post, post_at_block, received_power}
 import world.sculk_spread.{bloom}
-import world.vibrations.{Carried, EntityListener, GE_TAG_ALLAY, GE_TAG_IGNORE_SNEAKING, GE_TAG_SHRIEKER, GE_TAG_VIBRATIONS, GE_TAG_WARDEN, Hearing, LISTENER_CALIBRATED, LISTENER_SHRIEKER, ListenerEntry, Selector, Vibration, frequency, is_builtin_game_event, listener_kind_of, post_chunk_reads}
+import world.vibrations.{Carried, EntityListener, Hearing, LISTENER_CALIBRATED, LISTENER_SHRIEKER, ListenerEntry, Selector, Vibration, is_builtin_game_event, listener_kind_of, post_chunk_reads}
 import world.warden_tracker.{MOST_WARNINGS}
 import world.flat.{FlatChunk, FlatWorld}
 import world.flowing.{FLUID_VANILLA, FluidRules, VanillaFluidRules, tick_fluid_with}
@@ -137,7 +138,7 @@ import world.hopper.{touch as hopper_changed, reached_may, reached_side, reached
 import world.hopper.{ContainerRead, Hoppers, cart_pulls, container_read_slot, container_size, container_slot, crafter_puts, distribute_to_container, hopper_inside, hopper_slots_full, hopper_tick_eject, hopper_tick_suck, open_container_read, output_of, replace_container_slot, set_container_slot}
 import world.infested.{Infested}
 import world.item_binding.{bound as is_bound}
-import world.inside.{GatewayExit, Gateways, Rain}
+import world.inside.{GatewayExit, GatewayTarget, Gateways, Rain}
 import world.post_process.{post_process}
 import world.upgrade_data.{upgrade_chunk}
 import world.precipitation.{Precipitation}
@@ -156,7 +157,7 @@ import world.digging.{decrease_eggs, interact_ore, java_int, shrunk, wants_mark,
 import world.water_blocks.{brittle_step}
 import world.attributes.{broken, stack_modifiers}
 import resources.identifier.{Identifier}
-import world.dispenser.{dispense_answered, dispense_from, drop_out, worn_by}
+import world.dispenser.{dispense_answered, dispense_from, drop_out, droppers_look, worn_by}
 import world.transformers.{Transformers, transform_at}
 import world.trees.{tree_for}
 import world.uuids.{uuid_of}
@@ -169,7 +170,7 @@ import world.recipes.{Recipes}
 import world.end_portal.{PortalMatch, exit_portal_match}
 import world.combat.{LADDER_FALL, OTHER_CLIMBABLE_FALL, SCAFFOLDING_FALL, TWISTING_VINES_FALL, VINES_FALL, WEEPING_VINES_FALL}
 import world.effects.{ActiveEffect}
-import world.living.{CombatAsks, CombatCalls, Knock, LivingFacts, Reductions, Victim, Wake, Warding, random_teleport_spot}
+import world.living.{CombatAsks, CombatCalls, HealOrigin, Knock, LivingFacts, Reductions, Victim, Wake, Warding, random_teleport_spot}
 import math.mth.{floor as mth_floor}
 import world.explosion.{Calculator, Explosion, Rays, seen_percent, trace_rays}
 import world.movement.{MovementStates, Mover}
@@ -199,7 +200,7 @@ import world.natural.{Mobs, SpawnLevel, Spawner, StartAt, StructureSpawns, raw_b
 import world.orientation.{Orientation, initial_orientation as initial_orientation_of, with_front_of}
 import server.listener_index.{ENTITY_LISTENER_REACH, ListenerIndex}
 import server.listeners.{Listeners}
-import world.by_place.{ByPlace}
+import world.by_place.{ByPlace, KeptPlaces}
 import world.pos.{BlockPos, ChunkPos, pack_chunk}
 import world.spawn.{respawn_pos_in_cave_live, respawn_pos_live, standing_y_live}
 import world.tickets.{FULL_LEVEL, Holders, REFERENCES_LEVEL, Ticket, TicketStorage, TicketType}
@@ -219,7 +220,7 @@ import worldgen.predicates.{PredAccess, Readers}
 import worldgen.biome_manager.{CachedChunkBiomes, corner}
 import worldgen.block_entities.{components_loaded, fresh_of, front_across, kept_next_spawn, loaded_reporting_with, loaded_saved_with, plugins_own, spawn_data_reads, spawns_alone, test_instance_reads, wide_spawner_counts}
 import registry.components.{CONTAINER_STACK_DEPTH, ItemCodecs}
-import registry.registries.{Registries}
+import registry.registries.{GE_TAG_ALLAY, GE_TAG_IGNORE_SNEAKING, GE_TAG_SHRIEKER, GE_TAG_VIBRATIONS, GE_TAG_WARDEN, GameEventProfile, Registries}
 import world.variants.{MobFacts}
 import worldgen.end.{delayed_exit, known_exit, place_end_gateway, place_end_island, place_end_podium, read_end_gateway, read_end_podium}
 import worldgen.facts.{BlockSet, EMPTY_FLUID, EXP_BEEHIVE, EXP_LIQUID, EXP_MOVING_PISTON, FULL as FULL_FACE, Facts, LAVA_FLUID, NEIGH_DIODE, NEIGH_HOPPER, NEIGH_WIRE, SIGNAL_COMPARATOR, SIGNAL_FROM_WORLD, TICK_FALLING, UP, VIB_FLAG_OCCLUDES, horizontal, opposite, step_x, step_y, step_z}
@@ -305,6 +306,24 @@ const RTICK_SAVED: u8 = 1
 const RTICK_FLAT: u8 = 2
 const RTICK_LIVE: u8 = 3
 
+const SAVED_CACHE_CAP: usize = 512usize
+const SAVED_CACHE_MASK: usize = 511usize
+const SAVED_NO_SLOT: usize = 512usize
+
+struct SavedCacheEntry {
+    key: i64 = 0
+    ticking_mask: u64 = 0u64
+    chunk: Shared<Chunk>? = none
+    tick_bits: Shared<TickBits>? = none
+    min_y: i32 = 0
+    single_biome: i32 = -1
+    no_refs_gen: u64 = 0u64
+    sec_count: u8 = 0u8
+    valid: bool = false
+    flat_template: bool = false
+    no_refs: bool = false
+}
+
 // The most chunks a level works out the `TickBits` of in a tick, so the tick many chunks start to tick
 // in isn't held up by them. The rest are scanned without until their turn comes.
 const TICK_BITS_A_TICK: usize = 64
@@ -336,6 +355,8 @@ struct Columns {
     rests: RestStore = RestStore()
     live_chunks: List<Chunk> = List<Chunk>()
     live_keys: List<i64> = List<i64>()
+    live_no_refs: List<u8> = List<u8>()
+    live_no_refs_gen: u64 = 0u64
     live_idx: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
     // The chunks that have their `TickBits`, a live one its own and a saved one in its body, and how many
     // more may have theirs worked out this tick.
@@ -350,8 +371,8 @@ struct Columns {
     rtick_key: i64 = 0
     rtick_kind: u8 = RTICK_NONE
     rtick_live_idx: usize = 0
-    rtick_saved: Shared<Chunk>? = none
-    rtick_saved_bits: Shared<TickBits>? = none
+    rtick_saved_slot: usize = SAVED_NO_SLOT
+    saved_cache: List<SavedCacheEntry> = List<SavedCacheEntry>()
     rtick_min_y: i32 = 0
     rtick_sec_count: usize = 0
     rtick_mask: u64 = 0u64
@@ -505,6 +526,30 @@ enum SlotView {
     Saved(Shared<Chunk>)
 }
 
+// Precomputed 32-bit section masks beside `Shared<CompactLight>` (24 B total) so `light_at`
+// avoids heap-mask byte loops and skips dereferencing `CompactLight` on dark/uniform sections.
+struct FastLight {
+    raw: Shared<CompactLight>
+    sky_bits: u32
+    empty_sky_bits: u32
+    block_bits: u32
+    fast_masks: bool
+}
+
+impl FastLight {
+    fn of(raw: own Shared<CompactLight>) -> FastLight {
+        let fast = raw.value.sky_mask.len() <= 4usize and raw.value.empty_sky_mask.len() <= 4usize and raw.value.block_mask.len() <= 4usize
+        let sb = if fast { u32.wrap(mask_to_u64(raw.value.sky_mask)) } else { 0u32 }
+        let eb = if fast { u32.wrap(mask_to_u64(raw.value.empty_sky_mask)) } else { 0u32 }
+        let bb = if fast { u32.wrap(mask_to_u64(raw.value.block_mask)) } else { 0u32 }
+        return FastLight { raw: raw, sky_bits: sb, empty_sky_bits: eb, block_bits: bb, fast_masks: fast }
+    }
+
+    fn from_compact(light: own CompactLight) -> FastLight {
+        return FastLight.of(Shared(light))
+    }
+}
+
 // Per-chunk immutable terrain snapshot shared across mob waves (CAL-2121, CAL-1748).
 struct ChunkTerrain {
     slot: SlotView? = none
@@ -516,7 +561,7 @@ struct ChunkTerrain {
     listeners_fresh: Shared<List<BlockPos>>? = none
     full: bool = false
     biomes: bool = false
-    light: Shared<CompactLight>? = none
+    light: FastLight? = none
     cf_flat: u8 = 0u8
 }
 
@@ -730,7 +775,10 @@ impl TerrainColumns {
 
     fn light_of(self, k: i64) -> Shared<CompactLight>? {
         let c = self.chunk(k) else return none
-        return c.value.light.copy()
+        if let l = c.value.light {
+            return some(l.raw.copy())
+        }
+        return none
     }
 
     fn listeners_fresh(self, k: i64) -> Shared<List<BlockPos>>? {
@@ -1265,12 +1313,92 @@ fn compact_matches_flat(data: CompactLight, sections: i32, sky_layers: List<u8>,
 }
 
 impl Columns {
+    @inline
     fn cf_get(self, k: i64) -> u8 {
         let gs = cf_grid_slot(k, self.cf_origin_x, self.cf_origin_z)
         if gs < CF_NO_GRID {
             return if gs < self.grid_flags.len() { self.grid_flags[gs] } else { 0u8 }
         }
         return self.chunk_flags.get(k) ?? 0u8
+    }
+
+    @inline
+    fn cf_get_xz(self, cx: i32, cz: i32) -> u8 {
+        let gx = i64(cx) - i64(self.cf_origin_x)
+        let gz = i64(cz) - i64(self.cf_origin_z)
+        if gx >= 0 and gx < 256 and gz >= 0 and gz < 256 {
+            let gs = usize.wrap((gz << 8) | gx)
+            return if gs < self.grid_flags.len() { self.grid_flags[gs] } else { 0u8 }
+        }
+        return self.chunk_flags.get(pack_chunk(cx, cz)) ?? 0u8
+    }
+
+    @inline
+    fn saved_cache_slot(k: i64) -> usize {
+        let h = u64.wrap(k).wrapping_mul(0x9E3779B97F4A7C15u64)
+        return usize.wrap(h >> 55u64) & SAVED_CACHE_MASK
+    }
+
+    fn saved_cache_invalidate(mut self, k: i64) {
+        if self.saved_cache.len() == SAVED_CACHE_CAP {
+            let slot = Columns.saved_cache_slot(k)
+            if self.saved_cache[slot].valid and self.saved_cache[slot].key == k {
+                self.saved_cache[slot].valid = false
+                self.saved_cache[slot].chunk = none
+                self.saved_cache[slot].tick_bits = none
+                if self.rtick_kind == RTICK_SAVED and self.rtick_saved_slot == slot {
+                    self.invalidate_rtick()
+                }
+            }
+        }
+    }
+
+    fn saved_cache_clear(mut self) {
+        if self.rtick_kind == RTICK_SAVED {
+            self.invalidate_rtick()
+        }
+        if not self.saved_cache.is_empty() {
+            self.saved_cache = List<SavedCacheEntry>()
+        }
+    }
+
+    fn saved_cache_put(mut self, k: i64, flat_template: bool, min_y: i32, sec_count: usize, ticking_mask: u64, single_biome: i32, chunk: own Shared<Chunk>, tick_bits: own Shared<TickBits>?, no_refs: bool, no_refs_gen: u64) -> usize {
+        if sec_count > 255usize {
+            if self.rtick_kind == RTICK_SAVED and self.rtick_key == k {
+                self.invalidate_rtick()
+            }
+            return SAVED_NO_SLOT
+        }
+        if self.saved_cache.is_empty() {
+            self.saved_cache = List<SavedCacheEntry>()
+            self.saved_cache.reserve(SAVED_CACHE_CAP)
+            for _ in 0usize..SAVED_CACHE_CAP {
+                self.saved_cache.push(SavedCacheEntry {})
+            }
+        }
+        let slot = Columns.saved_cache_slot(k)
+        if self.rtick_kind == RTICK_SAVED and self.rtick_saved_slot == slot and self.rtick_key != k {
+            self.rtick_kind = RTICK_NONE
+            self.rtick_saved_slot = SAVED_NO_SLOT
+            self.rtick_flat_around = false
+            self.rtick_flat_light = false
+            self.rtick_no_refs = false
+            self.rtick_no_refs_known = false
+        }
+        self.saved_cache[slot] = SavedCacheEntry {
+            key: k,
+            ticking_mask: ticking_mask,
+            chunk: some(chunk),
+            tick_bits: tick_bits,
+            min_y: min_y,
+            single_biome: single_biome,
+            no_refs_gen: no_refs_gen,
+            sec_count: u8.wrap(sec_count),
+            valid: true,
+            flat_template: flat_template,
+            no_refs: no_refs,
+        }
+        return slot
     }
 
     fn recenter_cf_grid(mut self, cx: i32, cz: i32) {
@@ -1400,6 +1528,7 @@ impl Columns {
 
     fn put_live(mut self, k: i64, c: own Chunk) {
         self.invalidate_rtick()
+        self.saved_cache_invalidate(k)
         if not self.non_flat_biomes and (self.flat_single_biome < 0 or c.single_biome() != self.flat_single_biome) {
             self.non_flat_biomes = true
         }
@@ -1414,6 +1543,7 @@ impl Columns {
         let idx = self.live_chunks.len()
         self.live_chunks.push(put)
         self.live_keys.push(k)
+        self.live_no_refs.push(0u8)
         self.live_idx.insert(k, idx)
         self.live_grid_set(k, i32.wrap(idx))
         cf_set(mut self.chunk_flags, mut self.grid_flags, self.cf_origin_x, self.cf_origin_z, k, CF_LIVE)
@@ -1429,6 +1559,7 @@ impl Columns {
         self.invalidate_rtick()
         let gone = self.live_chunks.swap_remove(idx)
         _ = self.live_keys.swap_remove(idx)
+        _ = self.live_no_refs.swap_remove(idx)
         if idx < self.live_keys.len() {
             let moved_k = self.live_keys[idx]
             self.live_idx.insert(moved_k, idx)
@@ -1467,6 +1598,12 @@ impl Columns {
                 if let bits = s.chunk.value.tick_bits_now(table) {
                     s.tick_bits = some(Shared(bits))
                     self.bits_held.insert(k)
+                    if self.saved_cache.len() == SAVED_CACHE_CAP {
+                        let slot = Columns.saved_cache_slot(k)
+                        if self.saved_cache[slot].valid and self.saved_cache[slot].key == k {
+                            self.saved_cache[slot].tick_bits = s.tick_bits.copy()
+                        }
+                    }
                 }
             }
             return s.tick_bits.copy()
@@ -1488,14 +1625,19 @@ impl Columns {
                 s.tick_bits = none
             }
         }
+        if self.saved_cache.len() == SAVED_CACHE_CAP {
+            let slot = Columns.saved_cache_slot(k)
+            if self.saved_cache[slot].valid and self.saved_cache[slot].key == k {
+                self.saved_cache[slot].tick_bits = none
+            }
+        }
     }
 
     fn invalidate_rtick(mut self) {
         self.read_ok = false
         if self.rtick_kind != RTICK_NONE {
             self.rtick_kind = RTICK_NONE
-            self.rtick_saved = none
-            self.rtick_saved_bits = none
+            self.rtick_saved_slot = SAVED_NO_SLOT
             self.rtick_flat_around = false
             self.rtick_flat_light = false
             self.rtick_no_refs = false
@@ -1516,8 +1658,7 @@ impl Columns {
         if self.rtick_kind != RTICK_NONE {
             if self.rtick_key == k {
                 self.rtick_kind = RTICK_NONE
-                self.rtick_saved = none
-                self.rtick_saved_bits = none
+                self.rtick_saved_slot = SAVED_NO_SLOT
                 self.rtick_flat_around = false
                 self.rtick_flat_light = false
                 self.rtick_no_refs = false
@@ -1576,8 +1717,10 @@ impl Columns {
             return AIR_STATE
         }
         if self.rtick_kind == RTICK_SAVED {
-            if let sc = self.rtick_saved {
-                return sc.value.section_block(sec_idx, x & 15, y & 15, z & 15)
+            if self.rtick_saved_slot < SAVED_CACHE_CAP {
+                if let sc = self.saved_cache[self.rtick_saved_slot].chunk {
+                    return sc.value.section_block(sec_idx, x & 15, y & 15, z & 15)
+                }
             }
         } else if self.rtick_kind == RTICK_LIVE {
             return self.live_chunks[self.rtick_live_idx].section_block(sec_idx, x & 15, y & 15, z & 15)
@@ -1598,8 +1741,10 @@ impl Columns {
 
     fn cached_block(self, x: i32, y: i32, z: i32) -> u32 {
         if self.rtick_kind == RTICK_SAVED {
-            if let sc = self.rtick_saved {
-                return sc.value.block(x & 15, y, z & 15)
+            if self.rtick_saved_slot < SAVED_CACHE_CAP {
+                if let sc = self.saved_cache[self.rtick_saved_slot].chunk {
+                    return sc.value.block(x & 15, y, z & 15)
+                }
             }
         } else if self.rtick_kind == RTICK_LIVE {
             return self.live_chunks[self.rtick_live_idx].block(x & 15, y, z & 15)
@@ -1621,8 +1766,10 @@ impl Columns {
     // Whether the block there conducts redstone, where the chunk that's kept to be ticked knows.
     fn cached_conductor(self, x: i32, y: i32, z: i32) -> bool? {
         if self.rtick_kind == RTICK_SAVED {
-            if let sc = self.rtick_saved {
-                return sc.value.known_conductor(x, y, z)
+            if self.rtick_saved_slot < SAVED_CACHE_CAP {
+                if let sc = self.saved_cache[self.rtick_saved_slot].chunk {
+                    return sc.value.known_conductor(x, y, z)
+                }
             }
         } else if self.rtick_kind == RTICK_LIVE {
             return self.live_chunks[self.rtick_live_idx].known_conductor(x, y, z)
@@ -1632,8 +1779,10 @@ impl Columns {
 
     fn cached_air_rows(self, y0: i32, y1: i32, area: (i32, i32, i32, i32)? = none) -> bool {
         if self.rtick_kind == RTICK_SAVED {
-            if let sc = self.rtick_saved {
-                return chunk_air_rows(sc.value, y0, y1, area)
+            if self.rtick_saved_slot < SAVED_CACHE_CAP {
+                if let sc = self.saved_cache[self.rtick_saved_slot].chunk {
+                    return chunk_air_rows(sc.value, y0, y1, area)
+                }
             }
         } else if self.rtick_kind == RTICK_LIVE {
             return chunk_air_rows(self.live_chunks[self.rtick_live_idx], y0, y1, area)
@@ -1658,8 +1807,10 @@ impl Columns {
 
     fn cached_biome_at(self, x: i32, y: i32, z: i32) -> i32 {
         if self.rtick_kind == RTICK_SAVED {
-            if let sc = self.rtick_saved {
-                return i32.wrap(sc.value.biome_at(x & 15, y, z & 15))
+            if self.rtick_saved_slot < SAVED_CACHE_CAP {
+                if let sc = self.saved_cache[self.rtick_saved_slot].chunk {
+                    return i32.wrap(sc.value.biome_at(x & 15, y, z & 15))
+                }
             }
         } else if self.rtick_kind == RTICK_LIVE {
             return i32.wrap(self.live_chunks[self.rtick_live_idx].biome_at(x & 15, y, z & 15))
@@ -1676,8 +1827,10 @@ impl Columns {
 
     fn cached_height_at(self, kind: i32, x: i32, z: i32) -> i32? {
         if self.rtick_kind == RTICK_SAVED {
-            if let sc = self.rtick_saved {
-                return some(sc.value.height(kind, x & 15, z & 15))
+            if self.rtick_saved_slot < SAVED_CACHE_CAP {
+                if let sc = self.saved_cache[self.rtick_saved_slot].chunk {
+                    return some(sc.value.height(kind, x & 15, z & 15))
+                }
             }
         } else if self.rtick_kind == RTICK_LIVE {
             return some(self.live_chunks[self.rtick_live_idx].height(kind, x & 15, z & 15))
@@ -1784,6 +1937,7 @@ impl Columns {
     // the level doesn't hold both (D330). Light's own share goes as it's told of the block set.
     fn let_go_shared(mut self, k: i64) {
         let stand_in = self.stand_in.copy() else return
+        self.saved_cache_invalidate(k)
         let gone = self.slots.remove(k) else return
         match gone {
             Body.Saved(s) => {
@@ -1813,6 +1967,7 @@ impl Columns {
         if not self.upgrading(k) {
             return none
         }
+        self.saved_cache_invalidate(k)
         let gone = self.slots.remove(k) else return none
         match gone {
             Body.Saved(s) => {
@@ -1833,6 +1988,7 @@ impl Columns {
         _ = self.flush_hoppers()
         self.topo_gen += 1u64
         self.invalidate_rtick()
+        self.saved_cache_invalidate(k)
         self.let_go_bits(k)
         _ = self.remove_live(k)
         _ = self.shared_rests.remove(k)
@@ -1962,6 +2118,7 @@ impl Columns {
     // block entities it has now where a block set changed them, and those still waiting as they
     // were saved (CAL-913).
     fn take(mut self, k: i64) -> Body? {
+        self.saved_cache_invalidate(k)
         self.let_go_bits(k)
         let gone = self.slots.remove(k) else return none
         self.topo_gen += 1u64
@@ -2303,7 +2460,7 @@ fn listens(saved: Tag) -> bool {
     return listener_kind_of_tag(saved) != 0u8
 }
 
-fn tag_vibration_has_current(tag: Tag) -> bool {
+fn tag_vibration_has_current(tag: Tag, profiles: Shared<Map<String, GameEventProfile>>?) -> bool {
     let Tag.Compound(fields) = tag else return false
     if not fields.contains("listener") {
         return false
@@ -2316,7 +2473,7 @@ fn tag_vibration_has_current(tag: Tag) -> bool {
     if not sel.contains("tick") or sel["tick"].number_long() == none {
         return false
     }
-    return valid_fast_vibration(l["event"]) or Vibration.from_tag(l["event"]) != none
+    return valid_fast_vibration(l["event"]) or Vibration.from_registered_tag(l["event"], profiles) != none
 }
 
 fn tag_vibration_active(tag: Tag) -> bool {
@@ -2338,7 +2495,7 @@ fn tag_vibration_active(tag: Tag) -> bool {
     return false
 }
 
-fn tag_read_vibration(tag: Tag) -> (u8, Carried) {
+fn tag_read_vibration(tag: Tag, profiles: Shared<Map<String, GameEventProfile>>?) -> (u8, Carried) {
     let Tag.Compound(fields) = tag else return (0u8, Carried {})
     let kind = if fields.contains("id") {
         match fields["id"] {
@@ -2348,7 +2505,7 @@ fn tag_read_vibration(tag: Tag) -> (u8, Carried) {
     } else {
         0u8
     }
-    let carried = if fields.contains("listener") { Carried.from_tag(fields["listener"]) } else { Carried {} }
+    let carried = if fields.contains("listener") { Carried.from_registered_tag(fields["listener"], profiles) } else { Carried {} }
     return (kind, carried)
 }
 
@@ -2947,12 +3104,12 @@ fn weather_level_revisions_follow_chunk_lifecycle() {
     level.watching.insert(k, 1)
     let dark = CompactLight { sky_mask: [], block_mask: [], empty_sky_mask: [], empty_block_mask: [], sky: [], block: [] }
     level.take_in(LightDone { covered: 1, data: [(k, dark)] })
-    assert(level.light_data[k].value.sky_mask.is_empty())
+    assert(level.light_data[k].raw.value.sky_mask.is_empty())
     let unlit = level.weather_revisions()
     let light_revision = level.weather_chunk_revision(k)
     let light = CompactLight { sky_mask: [], block_mask: [], empty_sky_mask: [1u8], empty_block_mask: [], sky: [], block: [] }
     level.take_in(LightDone { covered: 2, data: [(k, light)] })
-    assert(not level.light_data[k].value.empty_sky_mask.is_empty())
+    assert(not level.light_data[k].raw.value.empty_sky_mask.is_empty())
     assert(level.weather_revisions() != unlit)
     assert(level.weather_chunk_revision(k) != light_revision)
     level.columns.put_live(k, Chunk.new(table, 0, 1, 0))
@@ -3906,6 +4063,34 @@ fn check_hopper_unload(recorded: bool) {
     assert(level.hopper_sleep.len() == 1 and level.hopper_sleep.contains(stay.pack()))
 }
 
+// What each kind of block entity keeps unsaved goes with its own chunk, and the next chunk's stays.
+@test
+fn unloaded_block_entities_forget_what_they_kept() {
+    var level = Level.new(0, 0)
+    let gone = BlockPos { x: 15, y: 8, z: 3 }
+    let stay = BlockPos { x: 16, y: 8, z: 3 }
+    for pos in [gone, stay] {
+        level.set_recipe_hint(pos.x, pos.y, pos.z, String("test:stone"))
+        level.set_beacon(pos.x, pos.y, pos.z, BeaconState { last_check_y: 5 })
+        level.set_conduit(pos.x, pos.y, pos.z, ConduitState())
+        level.untracked_outputs.insert(pos.pack(), Tag.Int(1))
+        level.brewing.insert(pos.pack(), BrewingState { hint: some("test:brew") })
+        // As a stand's tick takes it and puts it back.
+        let brewed = level.take_brewing(pos.pack())
+        assert(brewed.hint == some("test:brew") and level.take_brewing(pos.pack()).hint == none)
+        level.brewing.insert(pos.pack(), brewed)
+    }
+    level.drop_tickers(gone.chunk().pack())
+    for (pos, held) in [(gone, false), (stay, true)] {
+        let p = pos.pack()
+        assert(level.recipe_hints.contains(p) == held, "recipe at {pos.x}")
+        assert(level.beacons.contains(p) == held, "beacon at {pos.x}")
+        assert(level.conduits.contains(p) == held, "conduit at {pos.x}")
+        assert(level.untracked_outputs.contains(p) == held, "output at {pos.x}")
+        assert(level.brewing.contains(p) == held, "brew at {pos.x}")
+    }
+}
+
 @test
 fn waking_hoppers_drop_their_other_watch() {
     var level = Level.new(0, 0)
@@ -4510,6 +4695,16 @@ pub struct FlatTickBatch {
     pub precip_noop_mode: u8 = 0u8
     pub seed: i64 = 0i64
     pub seed_held: bool = false
+    pub was_raining: bool = false
+    pub was_darken: i32 = 0
+    pub was_speed: i32 = 0
+    pub was_has_ticks: bool = false
+    pub was_has_precip: bool = false
+    pub was_has_sky: bool = false
+    pub was_sea: i32 = 0
+    pub was_weather_rev: u64 = 0u64
+    pub was_env_addr: usize = 0usize
+    pub was_climate_addr: usize = 0usize
 }
 
 struct ReadySlot {
@@ -4522,6 +4717,8 @@ struct ReadySlot {
 }
 
 pub struct Level {
+    /// Applied at the barrier. Goes away when this level unloads.
+    pub void_rule: VoidRule = VoidRule()
     env_owner: Shared<u8> = Shared(0u8)
     pub custom_block_entities: Shared<PluginRegistries>? = none
     /// The signals plugins' live instances set for their blocks, until each or its chunk goes:
@@ -4877,7 +5074,7 @@ pub struct Level {
     // The chunks whose light is wanted, for their packets, each with the ask that wanted it, from
     // which light gives it; and the light given, stored compactly (uniform 0xFF sky layers = 0 B).
     watching: OpenHashMap<i64, u64> = OpenHashMap<i64, u64>()
-    light_data: OpenHashMap<i64, Shared<CompactLight>> = OpenHashMap<i64, Shared<CompactLight>>()
+    light_data: OpenHashMap<i64, FastLight> = OpenHashMap<i64, FastLight>()
     // The chunks that went to be saved once light gives the light they had, in the order they
     // went, how many each has waiting, and the reads of them that wait for those saves.
     saving: Deque<(i64, Whole)> = Deque<(i64, Whole)>()
@@ -4928,6 +5125,7 @@ pub struct Level {
     // it last was, as `chunksToEagerlySave` and `nextChunkSaveTime` have them (CAL-145).
     eager: OpenHashSet<i64> = OpenHashSet<i64>()
     eager_order: Deque<i64> = Deque<i64>()
+    eager_left: Deque<i64>? = none
     // Those marked since the last eager save, which join `eager_order` as the next starts
     // (CAL-1292).
     eager_soon: List<i64> = List<i64>()
@@ -4972,6 +5170,9 @@ pub struct Level {
     spawn_grid_offs: List<usize> = List<usize>()
     spawn_grid_gx: List<f64> = List<f64>()
     spawn_grid_gz: List<f64> = List<f64>()
+    spawn_grid_pcx: List<i32> = List<i32>()
+    spawn_grid_pcz: List<i32> = List<i32>()
+    spawning_out_hint: usize = 0usize
     // Dropped wherever a chunk gains or loses CF_TICKING, or is paused or resumed.
     wide_spawning: Box<WideSpawning>? = none
     // The test blocks triggered, by place, `TestBlockEntity.triggered`, which isn't saved
@@ -5293,6 +5494,8 @@ pub struct Level {
     /// `isAllowedToEnterPortal`, as the network sets them each tick (D594).
     pub the_end: bool = false
     pub portals_closed: bool = false
+    /// The one trip approved for the entity currently stepping. Never saved.
+    pub gateway_redirect: GatewayRedirect? = none
     /// The world's spawn, its block and its yaw and pitch, where its end portals lead within it,
     /// as an End's do where the world's spawn is in it, `EndPortalBlock.getPortalDestination`'s
     /// `fromEnd`, as the network sets it each tick; none where they lead out (CAL-687).
@@ -5678,16 +5881,16 @@ pub struct Level {
     next_openers: u64 = 1
     // What each beacon's block entity keeps unsaved, by its place, packed, which goes with it
     // (D520).
-    beacons: Map<i64, BeaconState> = Map<i64, BeaconState>()
+    beacons: KeptPlaces<BeaconState> = KeptPlaces<BeaconState>()
     // What each conduit's block entity keeps unsaved, by its place, packed, which goes with it
     // (CAL-465).
-    conduits: Map<i64, ConduitState> = Map<i64, ConduitState>()
+    conduits: KeptPlaces<ConduitState> = KeptPlaces<ConduitState>()
     /// The last output of each command block that doesn't track its output, by its place, packed,
     /// which `Searge` sets and `save` leaves out, there for when it tracks it again (CAL-1159).
-    pub untracked_outputs: Map<i64, Tag> = Map<i64, Tag>()
+    pub untracked_outputs: KeptPlaces<Tag> = KeptPlaces<Tag>()
     // What each brewing stand's block entity keeps unsaved, by its place, packed, which goes with
     // it (CAL-337).
-    brewing: Map<i64, BrewingState> = Map<i64, BrewingState>()
+    brewing: KeptPlaces<BrewingState> = KeptPlaces<BrewingState>()
     pub watch_brews: bool = false
     pub brew_policy_epoch: u64 = 0
     pub watch_brew_starts: bool = false
@@ -5704,7 +5907,8 @@ pub struct Level {
     // The recipe each furnace's block entity, and each lit campfire's ticker, last cooked by, by
     // its place, packed, `RecipeManager.CachedCheck`'s `lastRecipe`, unsaved, which goes with the
     // block entity, its chunk's unloading and, a campfire's, any new ticker (CAL-711).
-    recipe_hints: Map<i64, String> = Map<i64, String>()
+    recipe_hints: KeptPlaces<String> = KeptPlaces<String>()
+    cooking_book: Shared<Loot>? = none
     cooking_examples: Map<u32, (String, Tag, i64)> = Map<u32, (String, Tag, i64)>()
     tickers: List<Ticker> = List<Ticker>()
     pending_tickers: List<Ticker> = List<Ticker>()
@@ -5828,8 +6032,10 @@ pub struct Level {
     pub effect_tick_types: KindSet = KindSet()
     /// The entity types whose landings have a listener.
     pub landing_types: KindSet = KindSet()
+    /// The mob types with a listener for direct block reactions.
+    pub mob_contact_types: KindSet = KindSet()
     /// What plugins are asked about in the middle of a turn here this tick, as the bits
-    /// `HEARS_DAMAGE`, `HEARS_HEAL`, `HEARS_LAND`, `HEARS_EFFECT_TICK` and `HEARS_BODY_WEAR` (CAL-2822).
+    /// `HEARS_DAMAGE`, `HEARS_HEAL`, `HEARS_LAND`, `HEARS_MOB_BLOCK_CONTACT`, `HEARS_EFFECT_TICK` and `HEARS_BODY_WEAR` (CAL-2822).
     /// Mobs that can ask are kept on the server thread.
     pub hears: u32 = 0
     /// What calls plugins' `combat` ops for hurts in it, which the network lends it around what
@@ -5851,6 +6057,7 @@ pub struct Level {
     /// Whether plugins are asked before a block of it falls or its TNT's primed, `entity_spawn`; never
     /// on a worker's or a dry run's view of it (CAL-2896).
     pub spawn_events: bool = false
+    pub construct_events: bool = false
     // The TNT `may_prime` asked about that isn't primed yet, and its block: more than one where taking
     // the first one's block primes another.
     prime_told: List<((i32, i32, i32), Primed)> = []
@@ -5955,6 +6162,30 @@ pub fn parse_check_terrain(raw: String?) -> bool {
 
 fn terrain_check_env() -> bool {
     return parse_check_terrain(variable("CALCITE_CHECK_TERRAIN"))
+}
+
+// Read kinds on demand so every loaded chunk doesn't have to hold a second
+// list of strings. Match the index's choice and order of children with boxes.
+fn plugin_piece_names(saved: Tag?, id: String, room: usize) -> (List<String>, usize) ! i32 {
+    var names = List<String>()
+    var size = 0usize
+    let data = saved else return (names, size)
+    let Tag.Compound(root) = data else return (names, size)
+    let Tag.Compound(starts) = root.find("starts") else return (names, size)
+    let Tag.Compound(start) = starts.find(id) else return (names, size)
+    let Tag.List(children) = start.find("Children") else return (names, size)
+    for child in children {
+        let Tag.Compound(fields) = child else continue
+        if piece_box(fields) == none { continue }
+        if let Tag.Str(kind) = fields.find("id") {
+            if kind.len() > room - size { fail STATUS_BUDGET_EXCEEDED }
+            size += kind.len()
+            names.push(kind.copy())
+        } else {
+            names.push(String())
+        }
+    }
+    return (names, size)
 }
 
 impl Level {
@@ -6415,6 +6646,7 @@ impl Level {
         worker.columns.invalidate_rtick()
         if not was_open or worker.weather_config_revision != self.weather_config_revision or worker.columns.flat_tick_flags_ready != self.columns.flat_tick_flags_ready {
             worker.columns.flat = self.columns.flat.copy()
+            worker.columns.saved_cache_clear()
             worker.columns.shared_flat = self.columns.shared_flat.copy()
             worker.columns.flat_uniform_blocks = self.columns.flat_uniform_blocks
             worker.columns.flat_min_y = self.columns.flat_min_y
@@ -6451,6 +6683,7 @@ impl Level {
                     if unsafe { addr_of(was.chunk.value) == addr_of(now.chunk.value) } { bits = was.tick_bits.copy() }
                 }
             }
+            worker.columns.saved_cache_invalidate(k)
             worker.columns.slots.insert(k, slot_body.copy())
             if let Body.Saved(s) = mut worker.columns.slots[k] {
                 if s.tick_bits == none { s.tick_bits = bits }
@@ -6576,6 +6809,7 @@ impl Level {
         self.columns.bits_held.remove(k)
         _ = self.columns.bits_due.remove(k)
         _ = self.columns.remove_live(k)
+        self.columns.saved_cache_invalidate(k)
         _ = self.columns.slots.remove(k)
         self.columns.topo_gen += 1u64
         _ = self.light_data.remove(k)
@@ -6874,14 +7108,14 @@ impl Level {
     // here, and light, which takes its asks in order, answers by the time it lights the last to
     // come. Only light that lost its engine, or a pregen's shards, one behind another, answer later.
     fn keep_weather_flat_light(mut self, chunk: ChunkPos) {
-        var light: Shared<CompactLight>? = none
+        var light: FastLight? = none
         for x in chunk.x - 1..chunk.x + 2 {
             for z in chunk.z - 1..chunk.z + 2 {
                 let n = ChunkPos { x: x, z: z }.pack()
                 if (self.columns.cf_get(n) & CF_FLAT_AROUND) == 0u8 or self.light_data.contains(n) or self.watching.contains(n) { continue }
                 if light == none {
                     let flat = self.flat_light.copy() else return
-                    light = some(Shared(CompactLight.of(flat)))
+                    light = some(FastLight.from_compact(CompactLight.of(flat)))
                 }
                 if let l = light {
                     self.light_data.insert(n, l.copy())
@@ -7444,7 +7678,7 @@ impl Level {
         }
         let has_slot = slot != none
         let (is_full, is_biomes) = self.terrain_flags(k, has_slot)
-        var light: Shared<CompactLight>? = none
+        var light: FastLight? = none
         if let ld = self.light_data.find(k) {
             light = some(ld.copy())
         }
@@ -7769,7 +8003,7 @@ impl Level {
         }
         for (k, l) in self.light_data {
             let got = t.columns.light_of(k) else panic("mob terrain {how} is missing the light of {unpacked(k)}")
-            if got.value != l.value {
+            if got.value != l.raw.value {
                 panic("mob terrain {how} has the light of {unpacked(k)} as it isn't")
             }
         }
@@ -8616,7 +8850,7 @@ impl Level {
             let side = ChunkPos { x: pos.x + dx, z: pos.z + dz }
             around.push(self.chunk_snapshot(side))
             if near {
-                edges.push(if let l = self.light_data.find(side.pack()) { some(l.copy()) } else { none })
+                edges.push(if let l = self.light_data.find(side.pack()) { some(l.raw.copy()) } else { none })
             }
         }
         // With fake ores, the chunks at the corners too, as the field reaches past them; one not
@@ -9028,12 +9262,12 @@ impl Level {
         for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
             let side = ChunkPos { x: sx + dx, z: sz + dz }
             around.push(self.chunk_snapshot(side))
-            edges.push(if let l = self.light_data.find(side.pack()) { some(l.copy()) } else { none })
+            edges.push(if let l = self.light_data.find(side.pack()) { some(l.raw.copy()) } else { none })
         }
         // Without its own light every block is dark.
         var mine: Shared<CompactLight>? = none
         if not lit {
-            if let l = self.light_data.find(pos.pack()) { mine = some(l.copy()) }
+            if let l = self.light_data.find(pos.pack()) { mine = some(l.raw.copy()) }
         }
         let sky = LevelSky { mine: mine, edges: edges, around: around.copy(), has_sky: self.has_sky }
         return chunk.value.exposed(usize.wrap(sy - self.min_section), xray.value, around, mut self.reveal_scratch, sky)
@@ -9909,7 +10143,7 @@ impl Level {
             var found_l = false
             if let ld = self.light_data.find(k) {
                 found_l = true
-                mf = self.flat_light_uniform and compact_matches_flat(ld.value, self.sections, self.flat_sky_layers, self.flat_block_layers)
+                mf = self.flat_light_uniform and compact_matches_flat(ld.raw.value, self.sections, self.flat_sky_layers, self.flat_block_layers)
             }
             if found_l {
                 let prev = self.columns.cf_get(k)
@@ -10115,7 +10349,7 @@ impl Level {
                 }
             }
             if let ld = ct.value.light {
-                return compact_light_value(ld.value, sky, self.min_section, self.sections, x, y, z)
+                return fast_light_value(ld, sky, self.min_section, self.sections, x, y, z)
             }
             if (cf & CF_FLAT_AROUND) != 0u8 {
                 if let flat = t.value.flat {
@@ -10134,7 +10368,7 @@ impl Level {
             }
         }
         if let ld = self.light_data.find(k) {
-            return compact_light_value(ld.value, sky, self.min_section, self.sections, x, y, z)
+            return fast_light_value(ld, sky, self.min_section, self.sections, x, y, z)
         }
         if (self.columns.cf_get(k) & CF_FLAT_AROUND) != 0u8 {
             if self.flat_light_uniform {
@@ -10164,8 +10398,8 @@ impl Level {
                 }
             }
             if let ld = ct.value.light {
-                let sky = if self.has_sky { compact_light_value(ld.value, true, self.min_section, self.sections, x, y, z) } else { 0 }
-                let blk = compact_light_value(ld.value, false, self.min_section, self.sections, x, y, z)
+                let sky = if self.has_sky { fast_light_value(ld, true, self.min_section, self.sections, x, y, z) } else { 0 }
+                let blk = fast_light_value(ld, false, self.min_section, self.sections, x, y, z)
                 return (sky, blk)
             }
             if (cf & CF_FLAT_AROUND) != 0u8 {
@@ -10189,8 +10423,8 @@ impl Level {
             }
         }
         if let ld = self.light_data.find(k) {
-            let sky = if self.has_sky { compact_light_value(ld.value, true, self.min_section, self.sections, x, y, z) } else { 0 }
-            let blk = compact_light_value(ld.value, false, self.min_section, self.sections, x, y, z)
+            let sky = if self.has_sky { fast_light_value(ld, true, self.min_section, self.sections, x, y, z) } else { 0 }
+            let blk = fast_light_value(ld, false, self.min_section, self.sections, x, y, z)
             return (sky, blk)
         }
         if (self.columns.cf_get(k) & CF_FLAT_AROUND) != 0u8 {
@@ -10231,11 +10465,11 @@ impl Level {
                     }
                 }
                 if let ld = ct.value.light {
-                    let sky = if self.has_sky { compact_light_value(ld.value, true, self.min_section, self.sections, x, y, z) } else { 0 }
+                    let sky = if self.has_sky { fast_light_value(ld, true, self.min_section, self.sections, x, y, z) } else { 0 }
                     if sky - sky_darken >= min {
                         return true
                     }
-                    return compact_light_value(ld.value, false, self.min_section, self.sections, x, y, z) >= min
+                    return fast_light_value(ld, false, self.min_section, self.sections, x, y, z) >= min
                 }
                 if (cf & CF_FLAT_AROUND) != 0u8 {
                     if let flat = t.value.flat {
@@ -10265,11 +10499,11 @@ impl Level {
             }
         }
         if let ld = self.light_data.find(k) {
-            let sky = if self.has_sky { compact_light_value(ld.value, true, self.min_section, self.sections, x, y, z) } else { 0 }
+            let sky = if self.has_sky { fast_light_value(ld, true, self.min_section, self.sections, x, y, z) } else { 0 }
             if sky - sky_darken >= min {
                 return true
             }
-            return compact_light_value(ld.value, false, self.min_section, self.sections, x, y, z) >= min
+            return fast_light_value(ld, false, self.min_section, self.sections, x, y, z) >= min
         }
         if (self.columns.cf_get(k) & CF_FLAT_AROUND) != 0u8 {
             if self.flat_light_uniform {
@@ -10302,6 +10536,7 @@ impl Level {
     /// light once it's opened.
     pub fn ground(mut self, flat: own FlatChunk) {
         self.columns.invalidate_rtick()
+        self.columns.saved_cache_clear()
         self.columns.topo_gen += 1u64
         self.columns.flat_single_biome = flat.chunk.single_biome()
         let y0 = self.min_section * 16
@@ -12756,7 +12991,13 @@ impl Level {
 
     // Vanilla spawns mobs beyond the simulation distance too, so a paused chunk is asked about by itself.
     fn spawns_at(self, pos: ChunkPos) -> bool {
-        return self.sendable(pos) and not self.dm.is_paused(pos.pack())
+        let k = pos.pack()
+        return (self.columns.cf_get(k) & CF_TICKING) != 0u8 and not self.dm.is_paused(k)
+    }
+
+    @inline
+    fn spawns_at_k(self, k: i64) -> bool {
+        return (self.columns.cf_get(k) & CF_TICKING) != 0u8 and not self.dm.is_paused(k)
     }
 
     /// Asks for the chunk at `pos` to stand still, or to go on as far as the plugin `owner` goes,
@@ -13075,12 +13316,19 @@ impl Level {
             self.wide_spawning = none
             return out
         }
+        if self.spawning_out_hint > 0usize {
+            out.reserve(self.spawning_out_hint)
+        }
         if pn > 8usize {
             var all_finite = true
             var min_pcx = i32.MAX
             var max_pcx = i32.MIN
             var min_pcz = i32.MAX
             var max_pcz = i32.MIN
+            self.spawn_grid_pcx.clear()
+            self.spawn_grid_pcz.clear()
+            self.spawn_grid_pcx.reserve(pn)
+            self.spawn_grid_pcz.reserve(pn)
             for i in 0..pn {
                 let (px, pz) = players[i]
                 if px != px or pz != pz or px.abs() > 1.0e8 or pz.abs() > 1.0e8 {
@@ -13089,6 +13337,8 @@ impl Level {
                 }
                 let pcx = i32.saturate(px.floor()) >> 4
                 let pcz = i32.saturate(pz.floor()) >> 4
+                self.spawn_grid_pcx.push(pcx)
+                self.spawn_grid_pcz.push(pcz)
                 if pcx < min_pcx { min_pcx = pcx }
                 if pcx > max_pcx { max_pcx = pcx }
                 if pcz < min_pcz { min_pcz = pcz }
@@ -13120,9 +13370,8 @@ impl Level {
                 self.spawn_grid_counts.reserve(gcells)
                 for _ in 0..gcells { self.spawn_grid_counts.push(0usize) }
                 for i in 0..pn {
-                    let (px, pz) = players[i]
-                    let pcx = i32.saturate(px.floor()) >> 4
-                    let pcz = i32.saturate(pz.floor()) >> 4
+                    let pcx = self.spawn_grid_pcx[i]
+                    let pcz = self.spawn_grid_pcz[i]
                     let sx = u64.wrap(pcx - min_pcx)
                     let sz = usize.wrap(pcz - min_pcz)
                     for r in 0..17usize {
@@ -13151,8 +13400,8 @@ impl Level {
                 }
                 for i in 0..pn {
                     let (px, pz) = players[i]
-                    let pcx = i32.saturate(px.floor()) >> 4
-                    let pcz = i32.saturate(pz.floor()) >> 4
+                    let pcx = self.spawn_grid_pcx[i]
+                    let pcz = self.spawn_grid_pcz[i]
                     let slot = usize.wrap(((pcz >> 2) - gc_min_z) * gw + ((pcx >> 2) - gc_min_x))
                     let at = self.spawn_grid_counts[slot]
                     self.spawn_grid_gx[at] = px
@@ -13169,7 +13418,7 @@ impl Level {
                     }
                     let bit = 1u64 << u64.wrap(rx)
                     if (sure[usize.wrap(rz)] & bit) != 0u64 {
-                        if self.spawns_at(pos) {
+                        if self.spawns_at_k(k) {
                             out.push(pos)
                         }
                         continue
@@ -13177,7 +13426,7 @@ impl Level {
                     if (maybe[usize.wrap(rz)] & bit) == 0u64 {
                         continue
                     }
-                    if not self.spawns_at(pos) {
+                    if not self.spawns_at_k(k) {
                         continue
                     }
                     let mid_x = f64(pos.x * 16 + 8)
@@ -13220,6 +13469,7 @@ impl Level {
                         out.push(pos)
                     }
                 }
+                self.spawning_out_hint = out.len()
                 return out
             }
             // Small groups cost less to check directly than to index.
@@ -13229,12 +13479,13 @@ impl Level {
         var hint: usize = 0
         let candidates = self.dm.spawn_candidates_shared()
         for k in candidates.value {
-            let pos = unpacked(k)
-            if not self.spawns_at(pos) {
+            if not self.spawns_at_k(k) {
                 continue
             }
+            let pos = unpacked(k)
             if spawn_near_player(pos, players, mut hint) { out.push(pos) }
         }
+        self.spawning_out_hint = out.len()
         return out
     }
 
@@ -13563,7 +13814,7 @@ impl Level {
         let x1 = f64(pos.x * 16 + 15)
         let z0 = f64(pos.z * 16)
         let z1 = f64(pos.z * 16 + 15)
-        let inside = x0 >= min_x and x0 < max_x and x1 >= min_x and x1 < max_x and z0 >= min_z and z0 < max_z and z1 >= min_z and z1 < max_z
+        let inside = x0 >= min_x and x1 < max_x and z0 >= min_z and z1 < max_z
         return (inside, more)
     }
 
@@ -13616,8 +13867,7 @@ impl Level {
                     self.move_tick_cache(k)
                     self.columns.rtick_kind = RTICK_LIVE
                     self.columns.rtick_live_idx = idx
-                    self.columns.rtick_saved = none
-                    self.columns.rtick_saved_bits = none
+                    self.columns.rtick_saved_slot = SAVED_NO_SLOT
                     self.columns.rtick_min_y = min_y
                     self.columns.rtick_sec_count = n
                     self.columns.rtick_mask = mask
@@ -13625,9 +13875,32 @@ impl Level {
                 return some((min_y, n, mask))
             }
         }
+        if self.columns.saved_cache.len() == SAVED_CACHE_CAP {
+            let slot = Columns.saved_cache_slot(k)
+            if self.columns.saved_cache[slot].valid and self.columns.saved_cache[slot].key == k {
+                let n = usize(self.columns.saved_cache[slot].sec_count)
+                if n > 64usize {
+                    return none
+                }
+                let min_y = self.columns.saved_cache[slot].min_y
+                let mask = self.columns.saved_cache[slot].ticking_mask
+                if mask == 0u64 {
+                    return some((min_y, n, 0u64))
+                }
+                self.move_tick_cache(k)
+                self.columns.rtick_kind = RTICK_SAVED
+                self.columns.rtick_saved_slot = slot
+                self.columns.rtick_min_y = min_y
+                self.columns.rtick_sec_count = n
+                self.columns.rtick_mask = mask
+                return some((min_y, n, mask))
+            }
+        }
         var found_kind = RTICK_NONE
         var found_saved: Shared<Chunk>? = none
         var found_bits: Shared<TickBits>? = none
+        var found_flat_template = false
+        var found_sbiome = -1
         var min_y = 0
         var n: usize = 0
         var mask = 0u64
@@ -13642,6 +13915,8 @@ impl Level {
                         if mask == 0u64 {
                             return some((min_y, n, 0u64))
                         }
+                        found_flat_template = s.flat_template
+                        found_sbiome = if s.single_biome_cached != -2 { s.single_biome_cached } else { s.chunk.value.single_biome() }
                         found_saved = some(s.chunk.copy())
                         found_bits = s.tick_bits.copy()
                         found_kind = RTICK_SAVED
@@ -13672,8 +13947,23 @@ impl Level {
         }
         self.move_tick_cache(k)
         self.columns.rtick_kind = found_kind
-        self.columns.rtick_saved = found_saved
-        self.columns.rtick_saved_bits = found_bits
+        if found_kind == RTICK_SAVED {
+            if let sc = found_saved {
+                let nr = self.columns.rtick_no_refs
+                let gen = self.columns.rests.index_gen
+                let slot = self.columns.saved_cache_put(k, found_flat_template, min_y, n, mask, found_sbiome, sc, found_bits, nr, gen)
+                if slot == SAVED_NO_SLOT {
+                    self.columns.invalidate_rtick()
+                    return some((min_y, n, mask))
+                }
+                self.columns.rtick_saved_slot = slot
+            } else {
+                self.columns.invalidate_rtick()
+                return some((min_y, n, mask))
+            }
+        } else {
+            self.columns.rtick_saved_slot = SAVED_NO_SLOT
+        }
         self.columns.rtick_min_y = min_y
         self.columns.rtick_sec_count = n
         self.columns.rtick_mask = mask
@@ -14093,7 +14383,7 @@ impl Level {
                 continue
             }
             if watched.contains(k) {
-                out.push(LightChanges { chunk: pos, light: compact_light_part(self.light_data[k].value, bits) })
+                out.push(LightChanges { chunk: pos, light: compact_light_part(self.light_data[k].raw.value, bits) })
             }
         }
         return out
@@ -14118,7 +14408,7 @@ impl Level {
             mask_set(mut bits.block, y - below)
         }
         if let l = self.light_data.find(pos.pack()) {
-            return some(compact_light_part(l.value, bits))
+            return some(compact_light_part(l.raw.value, bits))
         }
         if self.lighting and not self.flat_around(pos) {
             return none
@@ -14308,8 +14598,7 @@ impl Level {
                 self.columns.rtick_key = k
                 self.columns.rtick_kind = RTICK_LIVE
                 self.columns.rtick_live_idx = idx
-                self.columns.rtick_saved = none
-                self.columns.rtick_saved_bits = none
+                self.columns.rtick_saved_slot = SAVED_NO_SLOT
                 self.columns.rtick_min_y = min_y
                 self.columns.rtick_sec_count = n
                 self.columns.rtick_mask = mask
@@ -14318,9 +14607,69 @@ impl Level {
                 self.columns.rtick_cz = i32.wrap(k >> 32)
                 self.columns.rtick_flat_around = false
                 self.columns.rtick_flat_light = false
-                self.columns.rtick_no_refs = self.columns.rests.index.is_empty() or (self.struct_override_gen == self.columns.rests.index_gen and not self.struct_override_any) or not self.columns.rests.index.contains(k)
+                let gen = self.columns.rests.index_gen
+                var no_refs = false
+                if self.columns.live_no_refs_gen != gen {
+                    self.columns.live_no_refs_gen = gen
+                    for li in 0usize..self.columns.live_no_refs.len() {
+                        self.columns.live_no_refs[li] = 0u8
+                    }
+                }
+                let cached_nr = self.columns.live_no_refs[idx]
+                if cached_nr != 0u8 {
+                    no_refs = cached_nr == 2u8
+                } else {
+                    no_refs = self.columns.rests.index.is_empty() or (self.struct_override_gen == gen and not self.struct_override_any) or not self.columns.rests.index.contains(k)
+                    self.columns.live_no_refs[idx] = if no_refs { 2u8 } else { 1u8 }
+                }
+                self.columns.rtick_no_refs = no_refs
                 self.columns.rtick_no_refs_known = true
-                self.columns.rtick_no_refs_gen = self.columns.rests.index_gen
+                self.columns.rtick_no_refs_gen = gen
+                return true
+            }
+        }
+        if self.columns.flat_uniform_blocks and (cf & CF_FLAT) != 0u8 {
+            self.columns.rtick_key = k
+            self.columns.rtick_kind = RTICK_FLAT
+            self.columns.rtick_saved_slot = SAVED_NO_SLOT
+            self.columns.rtick_min_y = self.columns.flat_min_y
+            self.columns.rtick_sec_count = usize.wrap(self.sections)
+            self.columns.rtick_mask = self.columns.flat_tick_mask
+            self.columns.rtick_single_biome = self.columns.flat_single_biome
+            self.columns.rtick_cx = i32.wrap(k)
+            self.columns.rtick_cz = i32.wrap(k >> 32)
+            let flat_around = (cf & CF_FLAT_AROUND) != 0u8
+            self.columns.rtick_flat_around = flat_around
+            self.columns.rtick_flat_light = self.flat_light_uniform and ((cf & CF_LIGHT_MATCHES_FLAT) != 0u8 or (flat_around and (cf & CF_LIGHT_NON_FLAT) == 0u8))
+            self.columns.rtick_no_refs = self.columns.rests.index.is_empty() or (self.struct_override_gen == self.columns.rests.index_gen and not self.struct_override_any) or not self.columns.rests.index.contains(k)
+            self.columns.rtick_no_refs_known = true
+            self.columns.rtick_no_refs_gen = self.columns.rests.index_gen
+            return true
+        }
+        if self.columns.saved_cache.len() == SAVED_CACHE_CAP {
+            let slot = Columns.saved_cache_slot(k)
+            if self.columns.saved_cache[slot].valid and self.columns.saved_cache[slot].key == k {
+                let gen = self.columns.rests.index_gen
+                var no_refs = self.columns.saved_cache[slot].no_refs
+                if self.columns.saved_cache[slot].no_refs_gen != gen {
+                    no_refs = self.columns.rests.index.is_empty() or (self.struct_override_gen == gen and not self.struct_override_any) or not self.columns.rests.index.contains(k)
+                    self.columns.saved_cache[slot].no_refs = no_refs
+                    self.columns.saved_cache[slot].no_refs_gen = gen
+                }
+                self.columns.rtick_key = k
+                self.columns.rtick_kind = RTICK_SAVED
+                self.columns.rtick_saved_slot = slot
+                self.columns.rtick_min_y = self.columns.saved_cache[slot].min_y
+                self.columns.rtick_sec_count = usize(self.columns.saved_cache[slot].sec_count)
+                self.columns.rtick_mask = self.columns.saved_cache[slot].ticking_mask
+                self.columns.rtick_single_biome = self.columns.saved_cache[slot].single_biome
+                self.columns.rtick_cx = i32.wrap(k)
+                self.columns.rtick_cz = i32.wrap(k >> 32)
+                self.columns.rtick_flat_around = false
+                self.columns.rtick_flat_light = self.flat_light_uniform and (cf & CF_LIGHT_MATCHES_FLAT) != 0u8
+                self.columns.rtick_no_refs = no_refs
+                self.columns.rtick_no_refs_known = true
+                self.columns.rtick_no_refs_gen = gen
                 return true
             }
         }
@@ -14331,13 +14680,7 @@ impl Level {
         var n: usize = 0
         var mask = 0u64
         var sbiome = -1
-        if self.columns.flat_uniform_blocks and (cf & CF_FLAT) != 0u8 {
-            min_y = self.columns.flat_min_y
-            n = usize.wrap(self.sections)
-            mask = self.columns.flat_tick_mask
-            sbiome = self.columns.flat_single_biome
-            found_kind = RTICK_FLAT
-        } else if let slot_body = self.columns.slots.find(k) {
+        if let slot_body = self.columns.slots.find(k) {
             match slot_body {
                 Body.Saved(s) => {
                     if s.flat_template {
@@ -14355,7 +14698,7 @@ impl Level {
                         }
                         sbiome = if s.single_biome_cached != -2 { s.single_biome_cached } else { s.chunk.value.single_biome() }
                         found_saved = some(s.chunk.copy())
-                        if want_bits {
+                        if want_bits or s.tick_bits != none {
                             found_bits = s.tick_bits.copy()
                         }
                         found_kind = RTICK_SAVED
@@ -14384,10 +14727,25 @@ impl Level {
         if found_kind == RTICK_NONE {
             return false
         }
+        let gen = self.columns.rests.index_gen
+        let no_refs = self.columns.rests.index.is_empty() or (self.struct_override_gen == gen and not self.struct_override_any) or not self.columns.rests.index.contains(k)
+        if found_kind == RTICK_SAVED {
+            if let sc = found_saved {
+                let slot = self.columns.saved_cache_put(k, false, min_y, n, mask, sbiome, sc, found_bits, no_refs, gen)
+                if slot == SAVED_NO_SLOT {
+                    self.columns.invalidate_rtick()
+                    return false
+                }
+                self.columns.rtick_saved_slot = slot
+            } else {
+                self.columns.invalidate_rtick()
+                return false
+            }
+        } else {
+            self.columns.rtick_saved_slot = SAVED_NO_SLOT
+        }
         self.columns.rtick_key = k
         self.columns.rtick_kind = found_kind
-        self.columns.rtick_saved = found_saved
-        self.columns.rtick_saved_bits = found_bits
         self.columns.rtick_min_y = min_y
         self.columns.rtick_sec_count = n
         self.columns.rtick_mask = mask
@@ -14397,9 +14755,9 @@ impl Level {
         let flat_around = found_kind == RTICK_FLAT and self.columns.flat_uniform_blocks and (cf & CF_FLAT_AROUND) != 0u8
         self.columns.rtick_flat_around = flat_around
         self.columns.rtick_flat_light = self.flat_light_uniform and ((cf & CF_LIGHT_MATCHES_FLAT) != 0u8 or (flat_around and (cf & CF_LIGHT_NON_FLAT) == 0u8))
-        self.columns.rtick_no_refs = self.columns.rests.index.is_empty() or (self.struct_override_gen == self.columns.rests.index_gen and not self.struct_override_any) or not self.columns.rests.index.contains(k)
+        self.columns.rtick_no_refs = no_refs
         self.columns.rtick_no_refs_known = true
-        self.columns.rtick_no_refs_gen = self.columns.rests.index_gen
+        self.columns.rtick_no_refs_gen = gen
         return true
     }
 
@@ -14549,6 +14907,21 @@ impl Level {
                     top = self.columns.live_chunks[idx].height(MOTION_BLOCKING, lx, lz)
                     biome = i32.wrap(self.columns.live_chunks[idx].biome_at(lx, top, lz))
                     found = true
+                }
+            }
+            if not found and self.columns.saved_cache.len() == SAVED_CACHE_CAP {
+                let cslot = Columns.saved_cache_slot(k)
+                if self.columns.saved_cache[cslot].valid and self.columns.saved_cache[cslot].key == k {
+                    if self.columns.saved_cache[cslot].flat_template and self.columns.flat_single_biome >= 0 and usize.wrap(MOTION_BLOCKING) < self.columns.flat_uniform_heights.len() and self.columns.flat_uniform_heights[usize.wrap(MOTION_BLOCKING)] != i32.MIN {
+                        top = self.columns.flat_uniform_heights[usize.wrap(MOTION_BLOCKING)]
+                        biome = self.columns.flat_single_biome
+                        found = true
+                    } else if let sc = self.columns.saved_cache[cslot].chunk {
+                        top = sc.value.height(MOTION_BLOCKING, lx, lz)
+                        let sb = self.columns.saved_cache[cslot].single_biome
+                        biome = if sb >= 0 { sb } else { i32.wrap(sc.value.biome_at(lx, top, lz)) }
+                        found = true
+                    }
                 }
             }
             if not found {
@@ -14795,6 +15168,8 @@ impl Level {
                 }
             }
         }
+        let env_addr = if let shared = env { unsafe { addr_of(shared.value).addr() } } else { 0usize }
+        let climate_addr = if let cl = climate { unsafe { addr_of(cl.value).addr() } } else { 0usize }
         return FlatTickBatch {
             active: true,
             sec_count: sec_count,
@@ -14803,6 +15178,16 @@ impl Level {
             precip_noop_mode: precip_noop_mode,
             seed: raw,
             seed_held: true,
+            was_raining: self.place.raining,
+            was_darken: self.place.darken,
+            was_speed: speed,
+            was_has_ticks: has_ticks,
+            was_has_precip: precipitation != none,
+            was_has_sky: self.has_sky,
+            was_sea: self.sea,
+            was_weather_rev: self.weather_config_revision,
+            was_env_addr: env_addr,
+            was_climate_addr: climate_addr,
         }
     }
 
@@ -14815,6 +15200,15 @@ impl Level {
 
     pub fn reload_flat_tick_batch(mut self, batch: mut FlatTickBatch, speed: i32, env: Shared<Env>?, has_ticks: bool, precipitation: Precipitation?, climate: Shared<Temperatures>?) {
         if batch.active and not batch.seed_held {
+            let env_addr = if let shared = env { unsafe { addr_of(shared.value).addr() } } else { 0usize }
+            let climate_addr = if let cl = climate { unsafe { addr_of(cl.value).addr() } } else { 0usize }
+            if speed > 0 and speed == batch.was_speed and has_ticks == batch.was_has_ticks and (precipitation != none) == batch.was_has_precip and self.has_sky == batch.was_has_sky and self.sea == batch.was_sea and self.weather_config_revision == batch.was_weather_rev and env_addr == batch.was_env_addr and climate_addr == batch.was_climate_addr and self.sections > 0 and usize.wrap(self.sections) == batch.sec_count and self.columns.flat_uniform_blocks and not self.random_slot.is_empty() and self.quarantined.is_empty() and not self.rule_claims.on and self.terrain == none and self.region == none and self.flat_light_uniform and self.columns.flat_tick_flags_ready and batch.was_raining == self.place.raining and batch.was_darken == self.place.darken {
+                if let raw = self.random_slot[0].raw_seed_if_untaped() {
+                    batch.seed = raw
+                    batch.seed_held = true
+                    return
+                }
+            }
             batch = self.begin_flat_tick_batch(speed, env, has_ticks, precipitation, climate)
         }
     }
@@ -15120,34 +15514,37 @@ impl Level {
                         next_rv = self.columns.live_chunks[idx].advance_random_ticks(cur_sec, cur_roll, speed, block_random.value)
                     }
                 } else if self.columns.rtick_kind == RTICK_SAVED {
-                    if ticks != none and self.columns.rtick_saved_bits == none and self.columns.rtick_mask != 0u64 and self.columns.bits_left > 0usize {
-                        if let shared = env {
-                            self.columns.rtick_saved_bits = self.columns.give_saved_bits(shared.value.facts.table, k)
+                    let rslot = self.columns.rtick_saved_slot
+                    if rslot < SAVED_CACHE_CAP {
+                        if ticks != none and self.columns.saved_cache[rslot].tick_bits == none and self.columns.rtick_mask != 0u64 and self.columns.bits_left > 0usize {
+                            if let shared = env {
+                                _ = self.columns.give_saved_bits(shared.value.facts.table, k)
+                            }
                         }
-                    }
-                    if let saved = self.columns.rtick_saved {
-                        sec_count = self.columns.rtick_sec_count
-                        if sec_count > 64usize {
-                            return (0usize, 0, false, true)
-                        }
-                        min_y = self.columns.rtick_min_y
-                        found = true
-                        if let shared = env {
-                            if ticks != none {
-                                let res = scan_saved(saved.value, self.columns.rtick_saved_bits, shared.value.facts.table, cur_sec, cur_roll, speed, block_random.value)
-                                next_rv = res.0
-                                hit_sec = res.1
-                                hit_roll = res.2
-                                lx = res.3
-                                ly = res.4
-                                lz = res.5
-                                state = res.6
-                                flags = res.7
+                        if let saved = self.columns.saved_cache[rslot].chunk {
+                            sec_count = self.columns.rtick_sec_count
+                            if sec_count > 64usize {
+                                return (0usize, 0, false, true)
+                            }
+                            min_y = self.columns.rtick_min_y
+                            found = true
+                            if let shared = env {
+                                if ticks != none {
+                                    let res = scan_saved(saved.value, self.columns.saved_cache[rslot].tick_bits, shared.value.facts.table, cur_sec, cur_roll, speed, block_random.value)
+                                    next_rv = res.0
+                                    hit_sec = res.1
+                                    hit_roll = res.2
+                                    lx = res.3
+                                    ly = res.4
+                                    lz = res.5
+                                    state = res.6
+                                    flags = res.7
+                                } else {
+                                    next_rv = saved.value.advance_random_ticks(cur_sec, cur_roll, speed, block_random.value)
+                                }
                             } else {
                                 next_rv = saved.value.advance_random_ticks(cur_sec, cur_roll, speed, block_random.value)
                             }
-                        } else {
-                            next_rv = saved.value.advance_random_ticks(cur_sec, cur_roll, speed, block_random.value)
                         }
                     }
                 }
@@ -15225,6 +15622,47 @@ impl Level {
                         }
                     } else {
                         next_rv = f.chunk.advance_random_ticks(cur_sec, cur_roll, speed, block_random.value)
+                    }
+                }
+            }
+            if not found and self.columns.saved_cache.len() == SAVED_CACHE_CAP {
+                let cslot = Columns.saved_cache_slot(k)
+                if self.columns.saved_cache[cslot].valid and self.columns.saved_cache[cslot].key == k and not self.columns.saved_cache[cslot].flat_template {
+                    sec_count = usize(self.columns.saved_cache[cslot].sec_count)
+                    if sec_count > 64usize {
+                        return (0usize, 0, false, true)
+                    }
+                    if cur_sec == 0usize and cur_roll == 0 and self.columns.saved_cache[cslot].ticking_mask == 0u64 {
+                        return (sec_count, 0, false, false)
+                    }
+                    if ticks != none and self.columns.saved_cache[cslot].tick_bits == none and self.columns.saved_cache[cslot].ticking_mask != 0u64 and self.columns.bits_left > 0usize {
+                        if let shared = env {
+                            _ = self.columns.give_saved_bits(shared.value.facts.table, k)
+                        }
+                    }
+                    if let saved = self.columns.saved_cache[cslot].chunk {
+                        min_y = self.columns.saved_cache[cslot].min_y
+                        found = true
+                        hit_kind = RTICK_SAVED
+                        hit_mask = self.columns.saved_cache[cslot].ticking_mask
+                        hit_sbiome = self.columns.saved_cache[cslot].single_biome
+                        if let shared = env {
+                            if ticks != none {
+                                let res = scan_saved(saved.value, self.columns.saved_cache[cslot].tick_bits, shared.value.facts.table, cur_sec, cur_roll, speed, block_random.value)
+                                next_rv = res.0
+                                hit_sec = res.1
+                                hit_roll = res.2
+                                lx = res.3
+                                ly = res.4
+                                lz = res.5
+                                state = res.6
+                                flags = res.7
+                            } else {
+                                next_rv = saved.value.advance_random_ticks(cur_sec, cur_roll, speed, block_random.value)
+                            }
+                        } else {
+                            next_rv = saved.value.advance_random_ticks(cur_sec, cur_roll, speed, block_random.value)
+                        }
                     }
                 }
             }
@@ -15369,8 +15807,7 @@ impl Level {
                     let flat_around = self.columns.flat_uniform_blocks and (cf & CF_FLAT_AROUND) != 0u8
                     self.columns.rtick_key = k
                     self.columns.rtick_kind = RTICK_FLAT
-                    self.columns.rtick_saved = none
-                    self.columns.rtick_saved_bits = none
+                    self.columns.rtick_saved_slot = SAVED_NO_SLOT
                     self.columns.rtick_min_y = min_y
                     self.columns.rtick_sec_count = sec_count
                     self.columns.rtick_mask = if sec_count <= 64usize { hit_mask } else { 0u64 }
@@ -15387,8 +15824,7 @@ impl Level {
                     self.columns.rtick_key = k
                     self.columns.rtick_kind = RTICK_LIVE
                     self.columns.rtick_live_idx = hit_live_idx
-                    self.columns.rtick_saved = none
-                    self.columns.rtick_saved_bits = none
+                    self.columns.rtick_saved_slot = SAVED_NO_SLOT
                     self.columns.rtick_min_y = min_y
                     self.columns.rtick_sec_count = sec_count
                     self.columns.rtick_mask = mask
@@ -15400,22 +15836,45 @@ impl Level {
                     self.columns.rtick_no_refs = false
                     self.columns.rtick_no_refs_known = false
                 } else if hit_kind == RTICK_SAVED {
+                    let flat_light = if self.flat_light_uniform { (self.columns.cf_get(k) & CF_LIGHT_MATCHES_FLAT) != 0u8 } else { false }
                     if let sc = hit_saved {
-                        let flat_light = if self.flat_light_uniform { (self.columns.cf_get(k) & CF_LIGHT_MATCHES_FLAT) != 0u8 } else { false }
-                        self.columns.rtick_key = k
-                        self.columns.rtick_kind = RTICK_SAVED
-                        self.columns.rtick_saved = some(sc)
-                        self.columns.rtick_saved_bits = hit_bits
-                        self.columns.rtick_min_y = min_y
-                        self.columns.rtick_sec_count = sec_count
-                        self.columns.rtick_mask = hit_mask
-                        self.columns.rtick_single_biome = hit_sbiome
-                        self.columns.rtick_cx = pos.x
-                        self.columns.rtick_cz = pos.z
-                        self.columns.rtick_flat_around = false
-                        self.columns.rtick_flat_light = flat_light
-                        self.columns.rtick_no_refs = false
-                        self.columns.rtick_no_refs_known = false
+                        let slot = self.columns.saved_cache_put(k, false, min_y, sec_count, hit_mask, hit_sbiome, sc, hit_bits, false, 0u64)
+                        if slot != SAVED_NO_SLOT {
+                            self.columns.rtick_key = k
+                            self.columns.rtick_kind = RTICK_SAVED
+                            self.columns.rtick_saved_slot = slot
+                            self.columns.rtick_min_y = min_y
+                            self.columns.rtick_sec_count = sec_count
+                            self.columns.rtick_mask = hit_mask
+                            self.columns.rtick_single_biome = hit_sbiome
+                            self.columns.rtick_cx = pos.x
+                            self.columns.rtick_cz = pos.z
+                            self.columns.rtick_flat_around = false
+                            self.columns.rtick_flat_light = flat_light
+                            self.columns.rtick_no_refs = false
+                            self.columns.rtick_no_refs_known = false
+                        } else {
+                            self.columns.invalidate_rtick()
+                        }
+                    } else if self.columns.saved_cache.len() == SAVED_CACHE_CAP {
+                        let cslot = Columns.saved_cache_slot(k)
+                        if self.columns.saved_cache[cslot].valid and self.columns.saved_cache[cslot].key == k {
+                            self.columns.rtick_key = k
+                            self.columns.rtick_kind = RTICK_SAVED
+                            self.columns.rtick_saved_slot = cslot
+                            self.columns.rtick_min_y = min_y
+                            self.columns.rtick_sec_count = sec_count
+                            self.columns.rtick_mask = hit_mask
+                            self.columns.rtick_single_biome = hit_sbiome
+                            self.columns.rtick_cx = pos.x
+                            self.columns.rtick_cz = pos.z
+                            self.columns.rtick_flat_around = false
+                            self.columns.rtick_flat_light = flat_light
+                            self.columns.rtick_no_refs = false
+                            self.columns.rtick_no_refs_known = false
+                        } else {
+                            _ = self.cache_rtick_chunk(k)
+                        }
                     } else {
                         _ = self.cache_rtick_chunk(k)
                     }
@@ -15514,6 +15973,26 @@ impl Level {
             let kind = f.tick_class(self.running[i].kind)
             if kind == "DispenserBlock" or kind == "CrafterBlock" {
                 let st = self.running[i]
+                out.push(BlockPos { x: st.x, y: st.y, z: st.z })
+            }
+        }
+        return out
+    }
+
+    /// Those of `dropper_positions` that look for what's in front of them: dispensers, and droppers
+    /// where a data pack has them do more than vanilla's, `droppers_look`.
+    pub fn dispenser_positions(self) -> List<BlockPos> {
+        var out = List<BlockPos>()
+        if self.running_dispensers == 0 {
+            return out
+        }
+        let shared = self.env.copy() else return out
+        let Env { facts: f, .. } = shared.value
+        // By its name, as its tick tells a dropper from a dispenser.
+        let dropper: u32? = if droppers_look(self) { none } else { f.block_named(String("minecraft:dropper")) }
+        for i in self.running_at..self.running.len() {
+            let st = self.running[i]
+            if f.tick_class(st.kind) == "DispenserBlock" and some(st.kind) != dropper {
                 out.push(BlockPos { x: st.x, y: st.y, z: st.z })
             }
         }
@@ -16057,7 +16536,7 @@ impl Level {
         self.weather_config_revision += 1
         self.flush_hoppers()
         self.wake_blocked_furnaces()
-        self.cooking_examples.clear()
+        self.clear_cooking()
         self.columns.occludes_masks.clear()
         self.columns.topo_gen += 1u64
         self.void_air_state = env.facts.ids.void_air_state
@@ -16111,7 +16590,7 @@ impl Level {
         self.weather_config_revision += 1
         self.flush_hoppers()
         self.wake_blocked_furnaces()
-        self.cooking_examples.clear()
+        self.clear_cooking()
         self.columns.occludes_masks.clear()
         var env = held.value.copy()
         env.facts = facts.copy()
@@ -16252,6 +16731,21 @@ impl Level {
             return none
         }
         return some(m)
+    }
+
+    /// The link as stored, before finding a landing or building an exit. A gateway
+    /// without a link can take a traveler only in the End.
+    pub fn gateway_link(self, x: i32, y: i32, z: i32) -> (bool, BlockPos?)? {
+        let data = self.gateway_tag(x, y, z) else return none
+        let at = gateway_exit_of(data)
+        if at == none and not self.the_end { return none }
+        return some((gateway_exact(data), at))
+    }
+
+    /// A redirect may only use a chunk that's still present with its entities.
+    pub fn gateway_ready(self, at: (f64, f64, f64)) -> bool {
+        let pos = ChunkPos { x: i32.saturate(at.0.floor()) >> 4, z: i32.saturate(at.2.floor()) >> 4 }
+        return self.full(pos) and self.entities_are_in(pos.pack())
     }
 
     /// The columns the end gateway at x, y, z reads where it takes what goes into it, as least x
@@ -18609,6 +19103,7 @@ impl Level {
     /// `give_env` restores it before the next chunk ticks.
     pub fn clear_env(mut self) {
         self.wake_blocked_furnaces()
+        self.clear_cooking()
         self.last_max_stack_limit = 0
         self.weather_config_revision += 1
         self.env = none
@@ -18625,11 +19120,13 @@ impl Level {
         self.wide_spawning = none
         self.release_spawn_terrain()
         self.block_ticking_rows = List<u32>()
+        self.columns.saved_cache_clear()
         self.columns.slots = OpenHashMap<i64, Body>()
         self.columns.bits_held = OpenHashSet<i64>()
         if self.columns.live_chunks.is_empty() {
             self.columns.live_chunks = List<Chunk>()
             self.columns.live_keys = List<i64>()
+            self.columns.live_no_refs = List<u8>()
             self.columns.live_idx = OpenHashMap<i64, usize>()
             self.columns.grid_live_idx = List<u64>()
         }
@@ -18640,7 +19137,7 @@ impl Level {
             self.columns.shared_rests = OpenHashMap<i64, SharedRestBlockEntities>()
         }
         if self.light_data.is_empty() {
-            self.light_data = OpenHashMap<i64, Shared<CompactLight>>()
+            self.light_data = OpenHashMap<i64, FastLight>()
         }
         if self.packets.is_empty() {
             self.packets = OpenHashMap<i64, Kept>()
@@ -19883,7 +20380,7 @@ impl Level {
         var found = false
         if let m = self.columns.block_entities.find(k) {
             if let tag = m.find(pos) {
-                let (tk, tc) = tag_read_vibration(tag)
+                let (tk, tc) = tag_read_vibration(tag, self.game_event_profiles())
                 if tk != 0u8 { kind = tk }
                 carried = tc
                 found = true
@@ -19891,12 +20388,12 @@ impl Level {
         }
         if not found {
             if let saved = self.block_entity_at(k, pos) {
-                let (tk, tc) = tag_read_vibration(saved)
+                let (tk, tc) = tag_read_vibration(saved, self.game_event_profiles())
                 if tk != 0u8 { kind = tk }
                 carried = tc
             }
         }
-        let sel_freq = if let c = carried.selector.chosen { frequency(c.event.copy()) } else { 0 }
+        let sel_freq = if let c = carried.selector.chosen { c.signal_frequency() } else { 0 }
         let lv = VibrationLive {
             pos: pos,
             chunk_k: k,
@@ -20311,7 +20808,7 @@ impl Level {
             state
         }
         if f.sculk_phase_id(now) == 0u8 {
-            let frequency_of = frequency(arrived.event.copy())
+            let frequency_of = arrived.signal_frequency()
             if let lv = mut self.live_vib.find(p) {
                 lv.last_freq = frequency_of
                 lv.dirty_freq = true
@@ -20918,8 +21415,7 @@ impl Level {
         self.last_max_stack_id = String()
         self.last_max_stack_limit = 0
         self.wake_blocked_furnaces()
-        self.cooking_examples.clear()
-        self.furnace_cooking_valid.clear()
+        self.clear_cooking()
         self.simple_drop_cache.clear()
         self.simple_drop_ok.clear()
         self.simple_drop_epoch = -1
@@ -20952,16 +21448,21 @@ impl Level {
         return counted
     }
 
+    fn clear_cooking(mut self) {
+        self.cooking_examples.clear()
+        self.furnace_cooking_valid.clear()
+        self.cooking_book = none
+    }
+
     // Reuse a successful canBurn only for the same recipe and identical plain
     // stacks. Read the actual timers every tick, including after /data changes.
-    fn cooking_progress(self, state: u32, pos: BlockPos) -> (i32, i32)? {
+    fn cooking_progress(self, state: u32, pos: BlockPos) -> (i32, i32, i64)? {
         let example = self.cooking_examples.find(state) else return none
         let loot = self.loot else return none
         if loot.value.epoch != example.2 {
             return none
         }
-        let hint = self.recipe_hints.find(pos.pack()) else return none
-        if hint != example.0 {
+        if not (self.recipe_hints.look(pos.pack(), |hint| hint == example.0) ?? false) {
             return none
         }
         let chunk = self.columns.block_entities.find(pos.chunk().pack()) else return none
@@ -20978,7 +21479,7 @@ impl Level {
         if items != example.1 {
             return none
         }
-        return some((lit, timer))
+        return some((lit, timer, example.2))
     }
 
     // A sleeping loader can be the next read after an oven advances.
@@ -21139,9 +21640,17 @@ impl Level {
     }
 
     fn note_furnace_after_tick(mut self, f: Facts, chunk_k: i64, pos: BlockPos, blocked: bool) {
-        if self.profile_be { return }
         let state = self.own_state(chunk_k, pos.x, pos.y, pos.z) else return
-        if f.state_lit(state) { return }
+        if f.state_lit(state) {
+            // Check the stacks after the ordinary timer writes, before another
+            // furnace facing the same way can replace this state's example.
+            // Any later slot or timer write invalidates the position as usual.
+            if let (_, _, epoch) = self.cooking_progress(state, pos) {
+                self.furnace_cooking_valid.insert(pos.pack(), epoch)
+            }
+            return
+        }
+        if self.profile_be { return }
         {
             let chunk = self.columns.block_entities.find(chunk_k) else return
             let Tag.Compound(tags) = chunk.find(pos) else return
@@ -21186,7 +21695,7 @@ impl Level {
     // The ticker already tried advance_cooking_fast before entering the
     // block entity context. Check for a matching recipe example next.
     fn advance_cooking(mut self, state: u32, pos: BlockPos) -> bool {
-        let (lit, timer) = self.cooking_progress(state, pos) else return false
+        let (lit, timer, epoch) = self.cooking_progress(state, pos) else return false
         let k = pos.chunk().pack()
         // Like keep_block_entity_value, timer progress alone does not dirty the chunk
         // and does not change Items or block state, so sleeping hoppers stay asleep.
@@ -21194,7 +21703,6 @@ impl Level {
         if self.columns.prepare_block_entities(k) {
             self.mark_terrain_dirty(k)
         }
-        let cur_epoch = if let loot = self.loot { some(loot.value.epoch) } else { none }
         var updated = false
         if let chunk = mut self.columns.block_entities.find(k) {
             if let Tag.Compound(tags) = mut chunk.find(pos) {
@@ -21207,9 +21715,7 @@ impl Level {
             return false
         }
         self.mark_terrain_dirty(k)
-        if let ep = cur_epoch {
-            self.furnace_cooking_valid.insert(pos.pack(), ep)
-        }
+        self.furnace_cooking_valid.insert(pos.pack(), epoch)
         return true
     }
 
@@ -21477,9 +21983,15 @@ impl Level {
         let saved = self.block_entity_tag(pos.x, pos.y, pos.z) else return none
         var hint: String? = none
         if not first {
-            if let previous = self.brewing.find(pos.pack()) { hint = previous.hint.copy() }
+            if let last = self.brewing.look(pos.pack(), |previous| previous.hint.copy()) { hint = last }
         }
         return offer_brew(loot.value, saved, hint, finishing)
+    }
+
+    // What the stand at `p` keeps, to be put back once it has ticked. Its place stays known
+    // meanwhile, so a stand that brews doesn't leave its chunk's places and join them each tick.
+    fn take_brewing(mut self, p: i64) -> BrewingState {
+        return self.brewing.change(p, BrewingState.take) ?? BrewingState()
     }
 
     // A brew callback can queue writes, but they run after this tick,
@@ -21488,13 +22000,16 @@ impl Level {
         let shared = self.env.copy() else return
         let Env { facts: f, .. } = shared.value
         let p = BlockPos { x: x, y: y, z: z }.pack()
-        let brewed = self.brewing.remove(p) ?? BrewingState()
+        let brewed = self.take_brewing(p)
         let first = self.resumed_first
         let had = self.dropped.len()
         let policy = self.brew_policy_epoch
         match brewing_tick(f, mut self, state, x, y, z, brewed, first, true, some(decision), policy) {
             ok((after, _)) => self.brewing.insert(p, after),
-            err(thrown) => self.report(thrown.message),
+            err(thrown) => {
+                _ = self.brewing.remove(p)
+                self.report(thrown.message)
+            },
         }
         self.stopped_for_drops = self.dropped.len() > had
     }
@@ -21555,6 +22070,8 @@ impl Level {
         }
         // The environment can be replaced between two turns, including
         // across a stop for redstone or drops. Preserve the ticker order.
+        let replaced = if let book = self.cooking_book { not self.cooking_book_is(book) } else { false }
+        if replaced { self.clear_cooking() }
         if not self.blocked_furnaces.is_empty() {
             if self.profile_be or not self.same_cooking_book() { self.wake_blocked_furnaces() }
         }
@@ -22093,7 +22610,7 @@ impl Level {
                 }
                 let had = self.dropped.len()
                 // `BrewingStandBlockEntity.serverTick` (CAL-337), apart as a furnace's is.
-                let brewed = self.brewing.remove(p) ?? BrewingState()
+                let brewed = self.take_brewing(p)
                 let watched = self.watch_brews
                 let policy = self.brew_policy_epoch
                 match brewing_tick(f, mut self, state, t.pos.x, t.pos.y, t.pos.z, brewed, t.first, watched, none, policy) {
@@ -22103,7 +22620,10 @@ impl Level {
                         }
                         self.brewing.insert(p, after)
                     },
-                    err(thrown) => self.report(thrown.message),
+                    err(thrown) => {
+                        _ = self.brewing.remove(p)
+                        self.report(thrown.message)
+                    },
                 }
                 // A newly charged stand has computed the actual cook time,
                 // including this fuel's speed and any loot-context draws.
@@ -22616,15 +23136,12 @@ impl Level {
         self.shapes_revision += 1
         let k = pos.chunk().pack()
         self.own_block_entity(k, pos)
-        if not self.columns.block_entities[k].contains(pos) {
+        // Only progress changes during a push. Keep the saved block state and other tags in place.
+        if let Tag.Compound(tags) = mut self.columns.block_entities[k].find(pos) {
+            tags.insert("progress", Tag.Float(m.progress_o))
+        } else {
             return
         }
-        var tags = match self.columns.block_entities[k][pos] {
-            Tag.Compound(t) => t.copy(),
-            _ => return,
-        }
-        tags.insert("progress", Tag.Float(m.progress_o))
-        self.columns.block_entities[k].insert(pos, Tag.Compound(tags))
         self.touched(k)
     }
 
@@ -22821,6 +23338,11 @@ impl Level {
         // cooked by (CAL-711), its beacons', conduits', brewing stands', gateways', signs',
         // brushables', test blocks', hoppers' and command blocks' untracked outputs, as the ones
         // read when it loads again are new (CAL-771, CAL-1159).
+        self.recipe_hints.remove_chunk(k)
+        self.beacons.remove_chunk(k)
+        self.conduits.remove_chunk(k)
+        self.untracked_outputs.remove_chunk(k)
+        self.brewing.remove_chunk(k)
         var kept_by = List<i64>()
         if not self.spawner_aliases.is_empty() {
             for (p, _) in self.spawner_aliases {
@@ -22836,43 +23358,8 @@ impl Level {
                 }
             }
         }
-        if not self.recipe_hints.is_empty() {
-            for (p, _) in self.recipe_hints {
-                if BlockPos.unpack(p).chunk().pack() == k {
-                    kept_by.push(p)
-                }
-            }
-        }
         if not self.hearts.is_empty() {
             for (p, _) in self.hearts {
-                if BlockPos.unpack(p).chunk().pack() == k {
-                    kept_by.push(p)
-                }
-            }
-        }
-        if not self.beacons.is_empty() {
-            for (p, _) in self.beacons {
-                if BlockPos.unpack(p).chunk().pack() == k {
-                    kept_by.push(p)
-                }
-            }
-        }
-        if not self.conduits.is_empty() {
-            for (p, _) in self.conduits {
-                if BlockPos.unpack(p).chunk().pack() == k {
-                    kept_by.push(p)
-                }
-            }
-        }
-        if not self.untracked_outputs.is_empty() {
-            for (p, _) in self.untracked_outputs {
-                if BlockPos.unpack(p).chunk().pack() == k {
-                    kept_by.push(p)
-                }
-            }
-        }
-        if not self.brewing.is_empty() {
-            for (p, _) in self.brewing {
                 if BlockPos.unpack(p).chunk().pack() == k {
                     kept_by.push(p)
                 }
@@ -25253,7 +25740,7 @@ impl Level {
             self.columns.unread.remove(p)
             return
         }
-        if m.contains("listener") and Carried.from_tag(m["listener"].copy()).reload_particle {
+        if m.contains("listener") and Carried.from_registered_tag(m["listener"], self.game_event_profiles()).reload_particle {
             self.columns.unread.remove(p)
         } else {
             self.columns.unread.insert(p)
@@ -26238,7 +26725,7 @@ impl Level {
         if not self.light_data.contains(k) {
             return none
         }
-        return some(self.light_data[k].value.to_wire())
+        return some(self.light_data[k].raw.value.to_wire())
     }
 
     /// Hands what's to be read to the IO thread, and what light's to be told to its thread.
@@ -27396,8 +27883,8 @@ impl Level {
         }
         let cl = self.light_data.find(k) else return ([], [], false)
         let total = self.sections + 2
-        let sky = decode_compact_layers(cl.value.sky_mask, cl.value.empty_sky_mask, cl.value.sky, total)
-        let block = decode_compact_layers(cl.value.block_mask, cl.value.empty_block_mask, cl.value.block, total)
+        let sky = decode_compact_layers(cl.raw.value.sky_mask, cl.raw.value.empty_sky_mask, cl.raw.value.sky, total)
+        let block = decode_compact_layers(cl.raw.value.block_mask, cl.raw.value.empty_block_mask, cl.raw.value.block, total)
         return (sky, block, true)
     }
 
@@ -28314,7 +28801,7 @@ impl Level {
                     }
                 }
                 if self.light_data.contains(k) {
-                    made.light = some(self.light_data[k].value.to_wire())
+                    made.light = some(self.light_data[k].raw.value.to_wire())
                 } else if self.flat_around(ChunkPos { x: cx + dx, z: cz + dz }) {
                     if let fl = self.flat_light {
                         made.light = some(fl.copy())
@@ -29908,6 +30395,7 @@ impl Level {
             if let Body.Saved(s) = mut self.columns.slots[k] {
                 with_late_saved(mut s, pieces.value)
             }
+            self.columns.saved_cache_invalidate(k)
         }
         if self.far.contains(k) {
             if let Body.Saved(s) = mut self.far[k].body {
@@ -31198,7 +31686,7 @@ impl Level {
                     if let f = self.flat_light.copy() {
                         let cl = CompactLight.of(f)
                         self.note_light_flag(n, cl)
-                        self.light_data.insert(n, Shared(cl))
+                        self.light_data.insert(n, FastLight.from_compact(cl))
                         self.mark_weather_chunk(n)
                         if not self.columns.terrain_dirty_all {
                             self.columns.terrain_dirty.insert(n)
@@ -31982,7 +32470,8 @@ impl Level {
         }
         var saved: usize = 0
         var min_ready: i64 = i64.MAX
-        var left = Deque<i64>()
+        var left = self.eager_left.take() ?? Deque<i64>()
+        left.clear()
         while let k = self.eager_order.pop_first() {
             if not self.eager.contains(k) {
                 continue
@@ -31996,6 +32485,7 @@ impl Level {
                     while let earlier = left.pop_last() {
                         self.eager_order.push_first(earlier)
                     }
+                    self.eager_left = some(left)
                     self.eager_next_ready = -1
                     return
                 }
@@ -32047,16 +32537,27 @@ impl Level {
             saved += 1
         }
         self.eager_order = left
+        self.eager_left = none
         self.eager_next_ready = if self.eager_order.is_empty() or min_ready == i64.MAX { -1 } else { min_ready }
     }
 
     // Drops cached disk-packed block sections from the resident chunk at `k` after its first save
     // so loaded chunks don't keep duplicate block storage in RAM.
     fn drop_packed_at(mut self, k: i64) {
-        self.columns.invalidate_rtick_at(k)
         if let idx = self.columns.live_idx.get(k) {
             self.columns.live_chunks[idx].clear_packed()
         }
+        var needs_slot_drop = false
+        if let slot_b = self.columns.slots.find(k) {
+            if let Body.Saved(s) = slot_b {
+                needs_slot_drop = not s.init_only and s.chunk.value.has_packed()
+            }
+        }
+        if not needs_slot_drop {
+            return
+        }
+        self.columns.invalidate_rtick_at(k)
+        self.columns.saved_cache_invalidate(k)
         if let slot_b = self.columns.slots.remove(k) {
             match slot_b {
                 Body.Saved(s) => {
@@ -32340,12 +32841,48 @@ impl Level {
         return self.saved_snapshot(k)
     }
 
+    /// The valid starts owned by this full chunk, in the order of its index. Never follow
+    /// References here. Looking up those other starts can ticket chunks and wait for generation.
+    pub fn plugin_structure_starts(self, pos: ChunkPos) -> List<u8> ! i32 {
+        if not self.full(pos) { fail STATUS_NOT_FOUND }
+        var out = List<u8>()
+        put_i32_le(mut out, pos.x)
+        put_i32_le(mut out, pos.z)
+        let index = self.columns.rests.index.find(pos.pack()) else return out
+        if index.starts.is_empty() { return out }
+        let saved = self.columns.rests.structures(pos.pack())
+        for start in index.starts {
+            let count = start.pieces.value.len() / 6
+            if start.whole == none or count == 0 { continue }
+            let room = 65536usize - out.len()
+            let size = start.structure.len()
+            if room < 16 or size > room - 16 or count > (room - 16 - size) / 32 {
+                fail STATUS_BUDGET_EXCEEDED
+            }
+            let fixed = 16 + size + count * 32
+            let (kinds, total) = try plugin_piece_names(saved, start.structure, room - fixed)
+            put_u32_le(mut out, u32.wrap(fixed - 4 + total))
+            put_u32_le(mut out, u32.wrap(size))
+            put_i32_le(mut out, start.references)
+            put_u32_le(mut out, u32.wrap(count))
+            out.extend(start.structure.to_bytes())
+            for i in 0..count {
+                let bytes = if i < kinds.len() { kinds[i].len() } else { 0usize }
+                put_u32_le(mut out, u32.wrap(28 + bytes))
+                put_u32_le(mut out, u32.wrap(bytes))
+                for j in 0usize..6usize { put_i32_le(mut out, start.pieces.value[i * 6 + j]) }
+                if bytes > 0 { out.extend(kinds[i].to_bytes()) }
+            }
+        }
+        return out
+    }
+
     pub fn plugin_chunk_nbt(self, pos: ChunkPos, unloading: bool = false) -> List<u8>? {
         if not unloading and not self.full(pos) { return none }
         let context = self.context.copy() else return none
         let k = pos.pack()
         let whole = self.saved_snapshot(k, include_flat: true) else return none
-        let light: LightData? = if let l = self.light_data.find(k) { some(l.value.to_wire()) } else { none }
+        let light: LightData? = if let l = self.light_data.find(k) { some(l.raw.value.to_wire()) } else { none }
         return whole.plugin_nbt(context, pos, light)
     }
 
@@ -33981,13 +34518,13 @@ impl Level {
         }
         if self.light_data.contains(k) {
             if keep or self.is_kept_light(k) or self.told_full.contains(k) or self.lit.contains(k) or self.dm.in_entity_ticking_range(k) or self.ticking.contains(k) {
-                return self.light_data[k].value.to_wire()
+                return self.light_data[k].raw.value.to_wire()
             }
             if let l = self.light_data.remove(k) {
                 self.clear_light_flag(k)
                 if self.spawn_audit and not self.terrain_marked(k) { self.spawn_audit_n[10] += 1 }
                 self.mark_terrain_dirty(k)
-                return l.value.to_wire()
+                return l.raw.value.to_wire()
             }
         }
         // A saved chunk that matches the flat ground can skip watching
@@ -34243,7 +34780,7 @@ impl Level {
             let from = self.watching.get(k) ?? (covered + 1)
             if self.current(k, covered) and from <= covered and (not check_relight or not self.relighting.contains(k)) {
                 self.note_light_flag(k, light)
-                self.light_data.insert(k, Shared(light))
+                self.light_data.insert(k, FastLight.from_compact(light))
                 self.columns.invalidate_rtick_at(k)
                 self.mark_weather_chunk(k)
                 if not self.columns.terrain_dirty_all {
@@ -35870,13 +36407,73 @@ fn override_test_rest(refs: own JavaHashMap<String, Tag>, starts: own JavaHashMa
 }
 
 // A saved start of one piece in the box `bb`.
-fn override_test_start(bb: List<i32>) -> Tag {
+fn override_test_start(bb: List<i32>, kind: str = "") -> Tag {
     var piece = JavaHashMap<String, Tag>()
+    if kind != "" { piece.insert("id", Tag.Str(String(kind))) }
     piece.insert("BB", Tag.IntArray(bb.copy()))
     var start = JavaHashMap<String, Tag>()
     start.insert("references", Tag.Int(0))
     start.insert("Children", Tag.List([Tag.Compound(piece)]))
     return Tag.Compound(start)
+}
+
+@test
+fn plugin_starts_read_only_the_full_chunks_own_index() {
+    let pos = ChunkPos { x: -1, z: 2 }
+    let far = ChunkPos { x: 87, z: 98 }
+    var level = held_spawn_lookup_level(pos.pack())
+    let before = level.asked_chunks.slots()
+    let pending = level.reads_waiting()
+    var expected = List<u8>()
+    put_i32_le(mut expected, pos.x)
+    put_i32_le(mut expected, pos.z)
+    assert(level.plugin_structure_starts(pos)! == expected)
+    let id = String("minecraft:swamp_hut")
+    var refs = JavaHashMap<String, Tag>()
+    refs.insert(id.copy(), Tag.LongArray([far.pack()]))
+    var starts = JavaHashMap<String, Tag>()
+    starts.insert("missing:pieces", Tag.Compound(JavaHashMap<String, Tag>()))
+    let kind = String("minecraft:teh")
+    starts.insert(id.copy(), override_test_start([-1, 67, 41, -20, 60, 28], "minecraft:teh"))
+    level.columns.rests.put(pos.pack(), PackedRest.of(override_test_rest(refs, starts)))
+    put_u32_le(mut expected, u32.wrap(44 + id.len() + kind.len()))
+    put_u32_le(mut expected, u32.wrap(id.len()))
+    put_i32_le(mut expected, 0)
+    put_u32_le(mut expected, 1)
+    expected.extend(id.to_bytes())
+    put_u32_le(mut expected, u32.wrap(28 + kind.len()))
+    put_u32_le(mut expected, u32.wrap(kind.len()))
+    for n in [-20, 60, 28, -1, 67, 41] { put_i32_le(mut expected, n) }
+    expected.extend(kind.to_bytes())
+    assert(level.plugin_structure_starts(pos)! == expected)
+    assert(level.plugin_structure_starts(pos)! == expected)
+    let err(missing) = level.plugin_structure_starts(far) else panic("read a missing chunk")
+    assert(missing == STATUS_NOT_FOUND)
+    assert(not level.has_structure_reads() and level.pending_structure_reads.is_empty())
+    assert(level.fetched_starts_read.is_empty() and level.loading_starts.is_empty())
+    assert(level.reads_waiting() == pending and not level.full(far))
+    assert(level.asks.is_empty() and not level.waiting_terrain() and not level.terrain_pending())
+    for i in 0usize..12usize { assert(level.asked_chunks.slots()[i] == before[i]) }
+}
+
+@test
+fn plugin_starts_fit_exactly_or_fail_as_a_whole() {
+    let pos = ChunkPos { x: 0, z: 0 }
+    var level = held_spawn_lookup_level(pos.pack())
+    // Two coordinates, a 16-byte header, an 8-byte ID and 2047 unnamed pieces.
+    var pieces = List<i32>()
+    for _ in 0..2047 { pieces.extend([0, 0, 0, 1, 1, 1]) }
+    var start = HeldStart { structure: String("test:abc"), references: 7, pieces: Shared(pieces), whole: some([0, 0, 0, 1, 1, 1]) }
+    level.columns.rests.index.insert(pos.pack(), StructureIndex { starts: [start.copy()] })
+    assert(level.plugin_structure_starts(pos)!.len() == 65536)
+    start.structure.push_str("6")
+    level.columns.rests.index.insert(pos.pack(), StructureIndex { starts: [start.copy()] })
+    let err(large) = level.plugin_structure_starts(pos) else panic("truncated an oversized start")
+    assert(large == STATUS_BUDGET_EXCEEDED)
+    let small = held_start(String("test:small"), override_test_start([0, 0, 0, 1, 1, 1]))
+    level.columns.rests.index.insert(pos.pack(), StructureIndex { starts: [small, start] })
+    let err(partial) = level.plugin_structure_starts(pos) else panic("returned only the first start")
+    assert(partial == STATUS_BUDGET_EXCEEDED)
 }
 
 @test
@@ -36277,7 +36874,7 @@ fn a_saved_flat_chunk_sends_light_without_a_watch() {
         var want = flat.light()
         if watched {
             want = LightData { sky_mask: [], block_mask: [], empty_sky_mask: [7u8], empty_block_mask: [7u8], sky: [], block: [] }
-            level.light_data.insert(k, Shared(CompactLight.of(want.copy())))
+            level.light_data.insert(k, FastLight.from_compact(CompactLight.of(want.copy())))
         }
         let ChunkPacket.Plain(bytes) = level.packet(pos, flat, false) else panic("expected a plain packet")
         assert(bytes == chunk_packet(pos, saved, want.copy(), [], none))
@@ -36820,7 +37417,7 @@ fn mob_terrain_level_marks_find_only_flags_again() {
     terrain = level.mob_terrain(some(terrain))
     assert(terrain.value.columns.chunk(other) == none)
     let empty = LightData { sky_mask: [], block_mask: [], empty_sky_mask: [], empty_block_mask: [], sky: [], block: [] }
-    level.light_data.insert(other, Shared(CompactLight.of(empty)))
+    level.light_data.insert(other, FastLight.from_compact(CompactLight.of(empty)))
     level.mark_terrain_level(other)
     terrain = level.mob_terrain(some(terrain))
     assert(terrain.value.columns.light_of(other) != none)
@@ -37704,8 +38301,18 @@ impl SpawnLevel for Level {
             }
         }
         if self.columns.rtick_kind == RTICK_SAVED and self.columns.rtick_key == k {
-            if let sc = self.columns.rtick_saved {
-                return some((sc.value.world_block(x, y - 1, z), sc.value.world_block(x, y, z), sc.value.world_block(x, y + 1, z)))
+            if self.columns.rtick_saved_slot < SAVED_CACHE_CAP {
+                if let sc = self.columns.saved_cache[self.columns.rtick_saved_slot].chunk {
+                    return some((sc.value.world_block(x, y - 1, z), sc.value.world_block(x, y, z), sc.value.world_block(x, y + 1, z)))
+                }
+            }
+        }
+        if self.columns.saved_cache.len() == SAVED_CACHE_CAP {
+            let slot = Columns.saved_cache_slot(k)
+            if self.columns.saved_cache[slot].valid and self.columns.saved_cache[slot].key == k {
+                if let sc = self.columns.saved_cache[slot].chunk {
+                    return some((sc.value.world_block(x, y - 1, z), sc.value.world_block(x, y, z), sc.value.world_block(x, y + 1, z)))
+                }
             }
         }
         if let slot = self.columns.slots.find(k) {
@@ -37956,8 +38563,10 @@ impl SpawnLevel for Level {
             return roll_spawn_origins(self.columns.live_chunks[self.columns.rtick_live_idx], min_y, kinds, mask, mut slot, mut seed)
         }
         if self.columns.rtick_kind == RTICK_SAVED {
-            if let saved = self.columns.rtick_saved {
-                return roll_spawn_origins(saved.value, min_y, kinds, mask, mut slot, mut seed)
+            if self.columns.rtick_saved_slot < SAVED_CACHE_CAP {
+                if let saved = self.columns.saved_cache[self.columns.rtick_saved_slot].chunk {
+                    return roll_spawn_origins(saved.value, min_y, kinds, mask, mut slot, mut seed)
+                }
             }
         }
         return none
@@ -37970,8 +38579,10 @@ impl SpawnLevel for Level {
             return roll_spawn_origins_fast(self.columns.live_chunks[self.columns.rtick_live_idx], min_y, kinds, mask, fast_flags, mut slot, mut seed)
         }
         if self.columns.rtick_kind == RTICK_SAVED {
-            if let saved = self.columns.rtick_saved {
-                return roll_spawn_origins_fast(saved.value, min_y, kinds, mask, fast_flags, mut slot, mut seed)
+            if self.columns.rtick_saved_slot < SAVED_CACHE_CAP {
+                if let saved = self.columns.saved_cache[self.columns.rtick_saved_slot].chunk {
+                    return roll_spawn_origins_fast(saved.value, min_y, kinds, mask, fast_flags, mut slot, mut seed)
+                }
             }
         }
         return none
@@ -39384,6 +39995,9 @@ impl PredAccess for Level {
 // level's loot works it out: its predicates tested with the level's random, `random`, and
 // protection's value effects drawn from the entity's own, `theirs` (CAL-681).
 impl Warding for Level {
+    fn void_hit(self, y: f64, min_y: i32) -> f32 {
+        return self.void_rule.hit(y, min_y)
+    }
     fn protection<R: RandomSource, V: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R, theirs: mut V) -> (f32, List<String>) {
         var missing = List<String>()
         let shared = self.loot.copy() else return (0.0f32, missing)
@@ -39587,9 +40201,9 @@ impl Warding for Level {
     }
 
     // What plugins' `entity_heal` leaves of a heal, as `ask_hurt` (CAL-2822).
-    fn ask_heal(self, mob: u64, victim: Victim, amount: f32, reason: str) -> f32? {
+    fn ask_heal(self, mob: u64, victim: Victim, amount: f32, origin: HealOrigin) -> f32? {
         let calls = self.plugin_combat else return some(amount)
-        return calls.heal(unsafe { u64(addr_of(self).addr()) }, mob, victim, amount, reason)
+        return calls.heal(unsafe { u64(addr_of(self).addr()) }, mob, victim, amount, origin)
     }
 
     fn allow_effect_tick(self, mob: u64, victim: Victim, effect: ActiveEffect) -> bool {
@@ -41932,15 +42546,13 @@ impl BlockLevel for Level {
     }
 
     fn recipe_hint(self, x: i32, y: i32, z: i32) -> String? {
-        if let id = self.recipe_hints.find(BlockPos { x: x, y: y, z: z }.pack()) {
-            return some(id.copy())
-        }
-        return none
+        return self.recipe_hints.get(BlockPos { x: x, y: y, z: z }.pack())
     }
 
     fn remember_cooking(mut self, state: u32, recipe: String, items: Tag, epoch: i64) {
         let Tag.List(stacks) = items else return
         if ordered_slots(stacks, 3) {
+            if self.cooking_book == none { self.cooking_book = self.loot.copy() }
             self.cooking_examples.insert(state, (recipe.copy(), items.copy(), epoch))
         }
     }
@@ -41948,6 +42560,7 @@ impl BlockLevel for Level {
     fn set_recipe_hint(mut self, x: i32, y: i32, z: i32, id: String) {
         let p = BlockPos { x: x, y: y, z: z }.pack()
         if not self.blocked_furnaces.is_empty() and self.blocked_furnaces.contains(p) { self.wake_idle_ticker(p) }
+        if not self.furnace_cooking_valid.is_empty() { _ = self.furnace_cooking_valid.remove(p) }
         self.recipe_hints.insert(p, id.copy())
     }
 
@@ -42428,6 +43041,11 @@ impl BlockLevel for Level {
         return self.debug_views.on(DEBUG_GAME_EVENTS)
     }
 
+    fn game_event_profiles(self) -> Shared<Map<String, GameEventProfile>>? {
+        let shared = self.shared_items else return none
+        return shared.value.item_registries().value.custom_game_events.copy()
+    }
+
     fn game_event_tag_flags(mut self, event: String, idx: i32) -> u8 {
         let shared = self.shared_items.copy() else return 0u8
         if idx >= 0 and idx < 64 {
@@ -42439,6 +43057,10 @@ impl BlockLevel for Level {
             if (shared.value.ge_warden_mask & bit) != 0u64 { flags |= GE_TAG_WARDEN }
             if (shared.value.ge_allay_mask & bit) != 0u64 { flags |= GE_TAG_ALLAY }
             return flags
+        }
+        if let tags = shared.value.ge_custom_flags {
+            let id = shared.value.tagged_builtin_id("game_event", event) else return 0u8
+            return tags.value.get(id) ?? 0u8
         }
         var flags = 0u8
         if shared.value.builtin_in_set("game_event", event.copy(), "#minecraft:vibrations") { flags |= GE_TAG_VIBRATIONS }
@@ -42600,14 +43222,14 @@ impl BlockLevel for Level {
         let pos = BlockPos { x: x, y: y, z: z }
         if let m = self.columns.block_entities.find(k) {
             if let tag = m.find(pos) {
-                return tag_vibration_has_current(tag)
+                return tag_vibration_has_current(tag, self.game_event_profiles())
             }
             if not self.waits(k, pos) {
                 return false
             }
         }
         let saved = self.block_entity_at(k, pos) else return false
-        return tag_vibration_has_current(saved)
+        return tag_vibration_has_current(saved, self.game_event_profiles())
     }
 
     fn vibration_add_candidate_fast(mut self, p: i64, x: i32, y: i32, z: i32, kind: u8, event: String, freq: i32, distance: f32, ox: f64, oy: f64, oz: f64, by: EventSource, now: i64) {
@@ -42628,6 +43250,7 @@ impl BlockLevel for Level {
             }
             lv.selector.chosen = some(Vibration {
                 event: event.copy(),
+                signal: freq,
                 distance: distance,
                 x: ox,
                 y: oy,
@@ -42706,14 +43329,14 @@ impl BlockLevel for Level {
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         if let m = self.columns.block_entities.find(k) {
             if let tag = m.find(pos) {
-                return tag_read_vibration(tag)
+                return tag_read_vibration(tag, self.game_event_profiles())
             }
             if not self.waits(k, pos) {
                 return (0u8, Carried {})
             }
         }
         let saved = self.block_entity_at(k, pos) else return (0u8, Carried {})
-        return tag_read_vibration(saved)
+        return tag_read_vibration(saved, self.game_event_profiles())
     }
 
     fn write_vibration(mut self, x: i32, y: i32, z: i32, value: own Tag) {
@@ -42953,10 +43576,14 @@ impl BlockLevel for Level {
         return true
     }
 
-    fn may_build(mut self, which: usize, x: f64, y: f64, z: f64, yaw: f32) -> bool {
+    fn build_checks(self) -> (bool, bool) {
+        return (self.construct_events, self.guards != none)
+    }
+
+    fn may_build(mut self, which: usize, x: f64, y: f64, z: f64, yaw: f32, blocks: own List<(BlockPos, u32)>) -> bool {
         self.built_told = none
-        if not self.spawn_events { return true }
-        match self.ask_make(i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()), BlockMakes.Built(which, (x, y, z), yaw)) {
+        if not self.spawn_events and not self.construct_events { return true }
+        match self.ask_make(i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()), BlockMakes.Built(which, (x, y, z), yaw, blocks)) {
             MakeAnswer.Refused => return false,
             MakeAnswer.Made(id, seed) => self.built_told = some((id, seed)),
             MakeAnswer.Unasked => {},
@@ -44854,6 +45481,7 @@ fn mask_to_u64(mask: List<u8>) -> u64 {
     return v
 }
 
+@inline
 fn compact_nibble(layers: List<CompactLayer>, layer_idx: usize, x: i32, y: i32, z: i32) -> i32 {
     if layer_idx >= layers.len() {
         return 0
@@ -44865,6 +45493,61 @@ fn compact_nibble(layers: List<CompactLayer>, layer_idx: usize, x: i32, y: i32, 
         CompactLayer.Data(s) => i32(s.value[usize.wrap(nib >> 1)]),
     }
     return if (nib & 1) == 0 { byte & 15 } else { (byte >> 4) & 15 }
+}
+
+@inline
+fn fast_light_value(fl: FastLight, sky: bool, min_section: i32, sections: i32, x: i32, y: i32, z: i32) -> i32 {
+    let count = sections + 2
+    var i = (y >> 4) - min_section + 1
+    if not sky {
+        if i < 0 or i >= count {
+            return 0
+        }
+        if fl.fast_masks and count <= 32 {
+            let bm = fl.block_bits
+            let bit = 1u32 << u32.wrap(i)
+            if (bm & bit) == 0u32 {
+                return 0
+            }
+            let layer_idx = usize.wrap((bm & (bit - 1u32)).count_ones())
+            return compact_nibble(fl.raw.value.block, layer_idx, x, y, z)
+        }
+        return compact_layer_value(fl.raw.value.block_mask, fl.raw.value.block, i, x, y, z)
+    }
+    var walked = false
+    if i < 0 {
+        i = 0
+        walked = true
+    }
+    if fl.fast_masks and count <= 32 {
+        if i >= count {
+            return 15
+        }
+        let sm = fl.sky_bits
+        let bit = 1u32 << u32.wrap(i)
+        if (sm & bit) != 0u32 {
+            let layer_idx = usize.wrap((sm & (bit - 1u32)).count_ones())
+            return compact_nibble(fl.raw.value.sky, layer_idx, x, if walked { 0 } else { y }, z)
+        }
+        let em = fl.empty_sky_bits
+        if (em & bit) != 0u32 {
+            return 0
+        }
+        let top_mask = if count == 32 { ~0u32 } else { (1u32 << u32.wrap(count)) - 1u32 }
+        let above_mask = (~0u32 << u32.wrap(i)) & top_mask
+        let hit = (sm | em) & above_mask
+        if hit == 0u32 {
+            return 15
+        }
+        let first = hit.trailing_zeros()
+        let fbit = 1u32 << u32.wrap(first)
+        if (sm & fbit) != 0u32 {
+            let layer_idx = usize.wrap((sm & (fbit - 1u32)).count_ones())
+            return compact_nibble(fl.raw.value.sky, layer_idx, x, 0, z)
+        }
+        return 0
+    }
+    return compact_light_value(fl.raw.value, true, min_section, sections, x, y, z)
 }
 
 fn compact_layer_value(mask: List<u8>, layers: List<CompactLayer>, at: i32, x: i32, y: i32, z: i32) -> i32 {
@@ -45285,8 +45968,7 @@ impl Level {
                 self.move_tick_cache(k)
                 self.columns.rtick_kind = RTICK_LIVE
                 self.columns.rtick_live_idx = li
-                self.columns.rtick_saved = none
-                self.columns.rtick_saved_bits = none
+                self.columns.rtick_saved_slot = SAVED_NO_SLOT
                 self.columns.rtick_min_y = min_y
                 self.columns.rtick_sec_count = n
                 self.columns.rtick_mask = mask
@@ -45733,11 +46415,11 @@ impl BlockAccess for Level {
     // `getRawBrightness(pos, 0)`: the block's light or the sky's, whichever's more, or the
     // block's alone where there's no sky.
     fn raw_brightness(self, sky_light: bool, x: i32, y: i32, z: i32) -> i32 {
-        let block = self.light_at(false, x, y, z)
         if not sky_light {
-            return block
+            return self.light_at(false, x, y, z)
         }
-        return self.light_at(true, x, y, z).max(block)
+        let (sky, block) = self.light_sky_and_block_at(x, y, z)
+        return sky.max(block)
     }
 
     fn jukebox_song(self, record: Tag) -> JukeboxSong? {
@@ -45934,6 +46616,15 @@ impl FeatureAccess for Level {
     }
 }
 
+/// A single use of a gateway, identified by both the traveler and the source.
+pub struct GatewayRedirect {
+    pub id: i32
+    pub uuid: (i64, i64)
+    pub entry: (i32, i32, i32)
+    pub link: (bool, BlockPos?)
+    pub at: (f64, f64, f64)
+}
+
 impl Gateways for Level {
     // `getBestOwnOrNeighbourSignal`: the best signal of the six about it, and a source's own,
     // `getOwnSignal`, which every block that has one gives as the most it gives a side.
@@ -45983,6 +46674,13 @@ impl Gateways for Level {
         }
         let t = self.tallest_block(BlockPos { x: e.x, y: e.y + 2, z: e.z }, 5)
         return GatewayExit.At((t.x, t.y + 1, t.z))
+    }
+
+    fn gateway_target(self, id: i32, uuid: (i64, i64), x: i32, y: i32, z: i32) -> GatewayTarget {
+        let trip = self.gateway_redirect else return GatewayTarget.Normal
+        if trip.id != id or trip.uuid != uuid or trip.entry != (x, y, z) { return GatewayTarget.Normal }
+        if self.gateway_link(x, y, z) != some(trip.link) or not self.gateway_ready(trip.at) { return GatewayTarget.Stop }
+        return GatewayTarget.At(trip.at)
     }
 
     fn gateways_allowed(self) -> bool {
@@ -46048,6 +46746,15 @@ impl CollisionBlocks for Level {
     fn ask_land(self, subject: LivingView, state: u32, at: (i32, i32, i32), distance: f64) -> f64? {
         let calls = self.plugin_combat else return some(distance)
         return calls.land(unsafe { u64(addr_of(self).addr()) }, subject, state, at, distance)
+    }
+
+    fn asks_mob_contact(self, kind: u32) -> bool {
+        return self.plugin_combat != none and self.mob_contact_types.has(kind)
+    }
+
+    fn allow_mob_contact(self, subject: LivingView, state: u32, at: (i32, i32, i32)) -> bool {
+        let calls = self.plugin_combat else return true
+        return calls.mob_contact(unsafe { u64(addr_of(self).addr()) }, subject, state, at)
     }
 
     fn claims_travel(self, kind: u32) -> bool {
@@ -46409,10 +47116,10 @@ impl CollisionBlocks for Level {
         let cz = z >> 4
         let k = pack_chunk(cx, cz)
         if self.post_center == none and self.terrain == none and self.region == none {
-            // Prefer the held live column even when the random tick also has this key.
-            let held = self.columns.read_ok and self.columns.read_key == k
-            if held or (self.columns.rtick_key == k and (self.columns.rtick_kind == RTICK_LIVE or self.columns.rtick_kind == RTICK_SAVED)) {
-                if y >= self.min_section * 16 and y < (self.min_section + self.sections) * 16 {
+            if y >= self.min_section * 16 and y < (self.min_section + self.sections) * 16 {
+                // Prefer the held live column even when the random tick also has this key.
+                let held = self.columns.read_ok and self.columns.read_key == k
+                if held or (self.columns.rtick_key == k and self.columns.rtick_kind != RTICK_NONE) {
                     if not self.peeking and self.sections != 0 {
                         let hit = if self.region_reads == none { self.asked_chunks.hit(k, READ_FULL, true) } else { self.read_cache_hit(k, READ_FULL, true) }
                         if not hit and in_valid_across(x, z) {
@@ -46423,8 +47130,53 @@ impl CollisionBlocks for Level {
                         let idx = if held { self.columns.read_idx } else { self.columns.rtick_live_idx }
                         return some(self.columns.live_chunks[idx].world_block(x, y, z))
                     }
-                    if let sc = self.columns.rtick_saved {
-                        return some(sc.value.world_block(x, y, z))
+                    if self.columns.rtick_kind == RTICK_SAVED and self.columns.rtick_saved_slot < SAVED_CACHE_CAP {
+                        if let sc = self.columns.saved_cache[self.columns.rtick_saved_slot].chunk {
+                            return some(sc.value.world_block(x, y, z))
+                        }
+                    }
+                    if self.columns.rtick_kind == RTICK_FLAT {
+                        if self.columns.flat_uniform_blocks {
+                            let ly = y - self.columns.flat_min_y
+                            if ly >= 0 and usize.wrap(ly) < self.columns.flat_layer_states.len() {
+                                return some(self.columns.flat_layer_states[usize.wrap(ly)])
+                            }
+                            return some(AIR_STATE)
+                        }
+                        if let f = self.columns.flat {
+                            return some(f.chunk.world_block(x, y, z))
+                        }
+                    }
+                } else if self.opened {
+                    let cf = self.columns.cf_get_xz(cx, cz)
+                    if (cf & CF_FULL) != 0u8 {
+                        if not self.peeking and self.sections != 0 {
+                            let hit = if self.region_reads == none { self.asked_chunks.hit(k, READ_FULL, true) } else { self.read_cache_hit(k, READ_FULL, true) }
+                            if not hit and in_valid_across(x, z) {
+                                self.read_cache_miss(k, READ_FULL, true, true)
+                            }
+                        }
+                        if self.columns.flat_uniform_blocks and (cf & (CF_FLAT | CF_LIVE)) == CF_FLAT {
+                            let ly = y - self.columns.flat_min_y
+                            if ly >= 0 and usize.wrap(ly) < self.columns.flat_layer_states.len() {
+                                return some(self.columns.flat_layer_states[usize.wrap(ly)])
+                            }
+                            return some(AIR_STATE)
+                        }
+                        if (cf & CF_LIVE) != 0u8 {
+                            if let idx = self.columns.live_idx_get(k) {
+                                return some(self.columns.live_chunks[idx].world_block(x, y, z))
+                            }
+                        }
+                        if self.columns.saved_cache.len() == SAVED_CACHE_CAP {
+                            let slot = Columns.saved_cache_slot(k)
+                            if self.columns.saved_cache[slot].valid and self.columns.saved_cache[slot].key == k {
+                                if let sc = self.columns.saved_cache[slot].chunk {
+                                    return some(sc.value.world_block(x, y, z))
+                                }
+                            }
+                        }
+                        return self.columns.state(k, x, y, z)
                     }
                 }
             }
@@ -46492,10 +47244,14 @@ impl CollisionBlocks for Level {
             // A full holder can still be loading. Only return early
             // when its blocks are available to state_here_k.
             if self.opened and self.region == none and self.post_center == none {
-                let cf = self.columns.cf_get(k)
+                let cf = self.columns.cf_get_xz(cx, cz)
                 if (cf & CF_FULL) != 0u8 {
                     if (cf & CF_LIVE) != 0u8 and self.columns.live_idx_get(k) != none { return true }
                     if (cf & CF_FLAT) != 0u8 and self.columns.flat_uniform_blocks { return true }
+                    if self.columns.saved_cache.len() == SAVED_CACHE_CAP {
+                        let slot = Columns.saved_cache_slot(k)
+                        if self.columns.saved_cache[slot].valid and self.columns.saved_cache[slot].key == k { return true }
+                    }
                     if let slot = self.columns.slots.find(k) {
                         if let Body.Saved(_) = slot { return true }
                     }
@@ -46694,24 +47450,34 @@ impl Level {
             return false
         }
         let (cx0, cx1, cz0, cz1) = (x0 >> 4, x1 >> 4, z0 >> 4, z1 >> 4)
+        if cx0 == cx1 and cz0 == cz1 {
+            if self.opened {
+                return (self.columns.cf_get_xz(cx0, cz0) & (CF_FULL | CF_FLAT | CF_LIVE)) == (CF_FULL | CF_FLAT)
+            }
+            let k = pack_chunk(cx0, cz0)
+            return self.full_k(k) and self.columns.is_flat_template_k(k)
+        }
         let (rx, rz) = (self.columns.rtick_cx, self.columns.rtick_cz)
         let around = self.columns.rtick_flat_around and cx0 >= rx - 1 and cx1 <= rx + 1 and cz0 >= rz - 1 and cz1 <= rz + 1
+        let opened = self.opened
         for cz in cz0..=cz1 {
             for cx in cx0..=cx1 {
                 if around and cx == rx and cz == rz {
                     continue
                 }
-                let k = pack_chunk(cx, cz)
-                if around {
-                    if not self.full_k(k) {
+                if opened {
+                    if around {
+                        if (self.columns.cf_get_xz(cx, cz) & CF_FULL) == 0u8 {
+                            return false
+                        }
+                    } else if (self.columns.cf_get_xz(cx, cz) & (CF_FULL | CF_FLAT | CF_LIVE)) != (CF_FULL | CF_FLAT) {
                         return false
                     }
-                } else if self.opened {
-                    if (self.columns.cf_get(k) & (CF_FULL | CF_FLAT | CF_LIVE)) != (CF_FULL | CF_FLAT) {
+                } else {
+                    let k = pack_chunk(cx, cz)
+                    if not self.full_k(k) or (not around and not self.columns.is_flat_template_k(k)) {
                         return false
                     }
-                } else if not self.full_k(k) or not self.columns.is_flat_template_k(k) {
-                    return false
                 }
             }
         }
@@ -47260,9 +48026,18 @@ impl Columns {
         if self.rtick_kind != RTICK_NONE and self.rtick_key == k {
             return self.cached_air_rows(y0, y1, area)
         }
-        if not self.live_chunks.is_empty() {
-            if let idx = self.live_idx.get(k) {
+        let cf = self.cf_get(k)
+        if (cf & CF_LIVE) != 0u8 {
+            if let idx = self.live_idx_get(k) {
                 return chunk_air_rows(self.live_chunks[idx], y0, y1, area)
+            }
+        }
+        if self.saved_cache.len() == SAVED_CACHE_CAP {
+            let slot = Columns.saved_cache_slot(k)
+            if self.saved_cache[slot].valid and self.saved_cache[slot].key == k {
+                if let sc = self.saved_cache[slot].chunk {
+                    return chunk_air_rows(sc.value, y0, y1, area)
+                }
             }
         }
         let slot_body = self.slots.find(k) else return false
@@ -47316,7 +48091,7 @@ impl Columns {
         }
         let cf = self.cf_get(k)
         if (cf & CF_LIVE) != 0u8 {
-            if let idx = self.live_idx.get(k) {
+            if let idx = self.live_idx_get(k) {
                 return some(self.live_chunks[idx].height(kind, x & 15, z & 15))
             }
         }
@@ -47324,6 +48099,20 @@ impl Columns {
             let h = self.flat_uniform_heights[usize.wrap(kind)]
             if h != i32.MIN {
                 return some(h)
+            }
+        }
+        if self.saved_cache.len() == SAVED_CACHE_CAP {
+            let slot = Columns.saved_cache_slot(k)
+            if self.saved_cache[slot].valid and self.saved_cache[slot].key == k {
+                if not is_wg and self.saved_cache[slot].flat_template and kind >= 0 and usize.wrap(kind) < self.flat_uniform_heights.len() {
+                    let h = self.flat_uniform_heights[usize.wrap(kind)]
+                    if h != i32.MIN {
+                        return some(h)
+                    }
+                }
+                if let sc = self.saved_cache[slot].chunk {
+                    return some(sc.value.height(kind, x & 15, z & 15))
+                }
             }
         }
         match self.slots[k] {
@@ -47355,12 +48144,20 @@ impl Columns {
     fn fluids(self, k: i64, y0: i32, y1: i32) -> bool {
         let cf = self.cf_get(k)
         if (cf & CF_LIVE) != 0u8 {
-            if let idx = self.live_idx.get(k) {
+            if let idx = self.live_idx_get(k) {
                 return chunk_fluid_sections(self.live_chunks[idx], y0, y1)
             }
         }
         if not self.flat_has_fluids and (cf & CF_FLAT) != 0u8 {
             return false
+        }
+        if self.saved_cache.len() == SAVED_CACHE_CAP {
+            let slot = Columns.saved_cache_slot(k)
+            if self.saved_cache[slot].valid and self.saved_cache[slot].key == k {
+                if let sc = self.saved_cache[slot].chunk {
+                    return chunk_fluid_sections(sc.value, y0, y1)
+                }
+            }
         }
         let slot = self.slots.find(k) else return false
         match slot {
@@ -47380,14 +48177,31 @@ impl Columns {
             if self.rtick_kind == RTICK_LIVE {
                 return self.live_chunks[self.rtick_live_idx].block_gen
             }
-            if self.rtick_kind == RTICK_SAVED {
-                if let c = self.rtick_saved {
+            if self.rtick_kind == RTICK_SAVED and self.rtick_saved_slot < SAVED_CACHE_CAP {
+                if let c = self.saved_cache[self.rtick_saved_slot].chunk {
                     return c.value.block_gen
                 }
             }
+            if self.rtick_kind == RTICK_FLAT {
+                return 1u64
+            }
         }
-        if let idx = self.live_idx_get(k) {
-            return self.live_chunks[idx].block_gen
+        let cf = self.cf_get(k)
+        if (cf & CF_LIVE) != 0u8 {
+            if let idx = self.live_idx_get(k) {
+                return self.live_chunks[idx].block_gen
+            }
+        }
+        if (cf & CF_FLAT) != 0u8 {
+            return 1u64
+        }
+        if self.saved_cache.len() == SAVED_CACHE_CAP {
+            let slot = Columns.saved_cache_slot(k)
+            if self.saved_cache[slot].valid and self.saved_cache[slot].key == k {
+                if let c = self.saved_cache[slot].chunk {
+                    return c.value.block_gen
+                }
+            }
         }
         let slot = self.slots.find(k) else return 0u64
         return match slot {
@@ -47420,13 +48234,45 @@ impl Columns {
     // `Chunk.sweep` of the chunk at `k`; false where its blocks aren't here (CAL-2849).
     fn sweep(self, k: i64, table: List<u8>, box: mut Swept) -> bool {
         let (cx, cz) = (i32.wrap(k), i32.wrap(k >> 32))
-        if self.rtick_kind == RTICK_LIVE and self.rtick_key == k {
-            self.live_chunks[self.rtick_live_idx].sweep(cx, cz, table, mut box)
-            return true
+        if self.rtick_key == k and self.rtick_kind != RTICK_NONE {
+            if self.rtick_kind == RTICK_LIVE {
+                self.live_chunks[self.rtick_live_idx].sweep(cx, cz, table, mut box)
+                return true
+            }
+            if self.rtick_kind == RTICK_SAVED and self.rtick_saved_slot < SAVED_CACHE_CAP {
+                if let sc = self.saved_cache[self.rtick_saved_slot].chunk {
+                    sc.value.sweep(cx, cz, table, mut box)
+                    return true
+                }
+            }
+            if self.rtick_kind == RTICK_FLAT {
+                if let f = self.flat {
+                    f.chunk.sweep(cx, cz, table, mut box)
+                    return true
+                }
+            }
         }
-        if let i = self.live_idx.get(k) {
-            self.live_chunks[i].sweep(cx, cz, table, mut box)
-            return true
+        let cf = self.cf_get_xz(cx, cz)
+        if (cf & CF_LIVE) != 0u8 {
+            if let i = self.live_idx_get(k) {
+                self.live_chunks[i].sweep(cx, cz, table, mut box)
+                return true
+            }
+        }
+        if (cf & CF_FLAT) != 0u8 {
+            if let f = self.flat {
+                f.chunk.sweep(cx, cz, table, mut box)
+                return true
+            }
+        }
+        if self.saved_cache.len() == SAVED_CACHE_CAP {
+            let slot = Columns.saved_cache_slot(k)
+            if self.saved_cache[slot].valid and self.saved_cache[slot].key == k {
+                if let sc = self.saved_cache[slot].chunk {
+                    sc.value.sweep(cx, cz, table, mut box)
+                    return true
+                }
+            }
         }
         let slot = self.slots.find(k) else return false
         match slot {
@@ -47460,9 +48306,21 @@ impl Columns {
             }
             return true
         }
-        if let i = self.live_idx.get(k) {
-            sweep_blocks(self.live_chunks[i], x0, x1, y, z, mut states)
-            return true
+        let cf = self.cf_get(k)
+        if (cf & CF_LIVE) != 0u8 {
+            if let i = self.live_idx_get(k) {
+                sweep_blocks(self.live_chunks[i], x0, x1, y, z, mut states)
+                return true
+            }
+        }
+        if self.saved_cache.len() == SAVED_CACHE_CAP {
+            let slot = Columns.saved_cache_slot(k)
+            if self.saved_cache[slot].valid and self.saved_cache[slot].key == k {
+                if let sc = self.saved_cache[slot].chunk {
+                    sweep_blocks(sc.value, x0, x1, y, z, mut states)
+                    return true
+                }
+            }
         }
         let slot_body = self.slots.find(k) else return false
         match slot_body {
@@ -47495,6 +48353,21 @@ impl Columns {
                 return some(self.flat_layer_states[usize.wrap(ly)])
             }
             return some(AIR_STATE)
+        }
+        if self.saved_cache.len() == SAVED_CACHE_CAP {
+            let slot = Columns.saved_cache_slot(k)
+            if self.saved_cache[slot].valid and self.saved_cache[slot].key == k {
+                if self.saved_cache[slot].flat_template and self.flat_uniform_blocks {
+                    let ly = y - self.flat_min_y
+                    if ly >= 0 and usize.wrap(ly) < self.flat_layer_states.len() {
+                        return some(self.flat_layer_states[usize.wrap(ly)])
+                    }
+                    return some(AIR_STATE)
+                }
+                if let sc = self.saved_cache[slot].chunk {
+                    return some(sc.value.block(x & 15, y, z & 15))
+                }
+            }
         }
         let slot_body = self.slots.find(k) else return none
         match slot_body {
@@ -47582,6 +48455,24 @@ impl PortalLevel for Level {
             return none
         }
         return some(self.portal_state(x, y, z))
+    }
+
+    fn portal_run(self, f: Facts, x: i32, y: i32, z: i32, min_y: i32, first: u32) -> (i32, i32)? {
+        // The first read has already asked for this chunk. Consecutive hits don't
+        // change its cache slot or tickets. Keep special views on their own state path.
+        let k = pack_chunk(x >> 4, z >> 4)
+        let cached = self.columns.rtick_kind != RTICK_NONE and self.columns.rtick_key == k
+        if self.opened and self.terrain == none and self.region == none and self.post_center == none and not cached and not self.columns.rtick_flat_around and self.in_height(y) {
+            if let i = self.columns.live_idx.get(k) {
+                return replaceable_run(f, y, min_y, first, |at| self.columns.live_chunks[i].world_block(x, at, z))
+            }
+            if let slot = self.columns.slots.find(k) {
+                if let Body.Saved(s) = slot {
+                    return replaceable_run(f, y, min_y, first, |at| s.chunk.value.world_block(x, at, z))
+                }
+            }
+        }
+        return replaceable_run(f, y, min_y, first, |at| self.portal_state(x, at, z))
     }
 }
 
@@ -51523,6 +52414,13 @@ impl MobLight for RoLevel {
 }
 
 impl Warding for RoLevel {
+    fn void_hit(self, y: f64, min_y: i32) -> f32 {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.void_rule.hit(y, min_y)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
     fn protection<R: RandomSource, V: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R, theirs: mut V) -> (f32, List<String>) {
         let cell: [u64; 1] = [self.addr]
         let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
@@ -51778,6 +52676,13 @@ impl Gateways for RoLevel {
         let cell: [u64; 1] = [self.addr]
         let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
         let out = lv.value.gateway_open(x, y, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn gateway_target(self, id: i32, uuid: (i64, i64), x: i32, y: i32, z: i32) -> GatewayTarget {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.gateway_target(id, uuid, x, y, z)
         unsafe { _ = lv.into_ptr() }
         return out
     }

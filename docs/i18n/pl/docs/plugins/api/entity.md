@@ -491,3 +491,42 @@ int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_
 | `name` | `str` | Dosłowna nazwa pola o długości od 1 do 65535 bajtów. |
 
 W razie powodzenia zwraca 0.
+
+## entity_damage_with
+
+Dodaje do kolejki trafienie ze źródłem i danymi wtyczki. Serwer ustala reguły obrażeń. Trafienie zadziała, nawet jeśli `direct` lub `attacker` już nie istnieje, jak śnieżka po własnym trafieniu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 504 | 1.128 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt, który otrzyma obrażenia. |
+| `amount` | `f32` | Skończone, nieujemne obrażenia przed uwzględnieniem pancerza. |
+| `source` | [`layout:DamageSource`](types.md#damagesource) | Dozwolona jest tylko flaga 512 oznaczająca położenie. Atakujący wymaga bezpośredniego źródła. Żaden z nich nie może być graczem ani zwierzęciem z właścicielem. |
+| `context` | `bytes` | Złożony znacznik NBT w formacie sieciowym do 4096 bajtów. Dekoder ma limit 16384 bajtów. Puste bajty oznaczają pusty znacznik złożony. |
+
+W razie powodzenia zwraca 0.
+
+## entity_weapon
+
+Odczytuje stos przedmiotów używany w bieżącym ataku. Inne typy bytów zwracają `bad_argument`. Przy ograniczonym widoku wywołanie może zwrócić `unsupported` lub `wrong_phase`. Odpowiedź powyżej 1 MiB daje `budget_exceeded`. Jeśli za ten byt odpowiada inny wątek, wywołanie zwraca `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 529 | 1.148 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt w tym regionie lub dowolny wczytany byt z uprawnieniem `whole_world`. |
+
+Wynik: `bytes`. Nienazwany znacznik złożony NBT zawierający ciąg `source` (`main_hand`, `off_hand`, `spin`, `arrow`, `spectral_arrow`, `trident`, `snowball` lub `ice_ball`) i opcjonalny stos `item`. `AttackWeapon.read` sprawdza poprawność stosu.

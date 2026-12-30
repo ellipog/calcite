@@ -103,3 +103,22 @@ int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t*
 | `offset` | `u64` | First byte to read. Each call returns up to 1 MiB. Advance by the returned length until empty, keeping the other arguments the same. Read it all in one callback, as recipes can change in between. |
 
 Result: `bytes`. A VarInt count of recipe types followed by their VarInt registry IDs, then a VarInt count of recipe holders followed by each holder's identifier, VarInt serializer registry ID, and vanilla stream codec body.
+
+## data_pack_file
+
+Adds a file to this plugin's own data pack, `plugin/<id>`, as if the plugin had shipped it. Use it for files that depend on the plugin's config. It wins over a file the plugin ships at the same path, and a second call for a path replaces the first. The files are for this start only, so add them each time the plugin loads. Only for a plugin running native, as with a bundle's `data/`. A WASM plugin gets `unsupported`. With `require-trusted-plugins=true` they're left out unless the plugin is trusted. A plugin that adds files can't be reloaded live.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.134 | global, load phase only | `registries` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `path` | `str` | The file's path in the pack, `data/<namespace>/` and more, such as `data/kettle/recipe/infusion.json`, up to 200 bytes. Each part has only lowercase letters, digits, `_`, `-` and `.`, up to 100 of them, doesn't start or end with `.` and isn't a name Windows opens as a device, such as `con`. Anything else returns `bad_argument`, and so does a file where another added one needs a folder. |
+| `contents` | `bytes` | The file's bytes. |
+
+Returns 0 on success.

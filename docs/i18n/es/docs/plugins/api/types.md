@@ -380,7 +380,7 @@ Para qué llama el servidor a una instancia live, además de las llamadas que re
 | `map_mark_check` | 46 | Se redibujó un mapa que alguien lleva en la mano donde está una de las marcas del plugin, `checkBanners`: el plugin puede cambiarla con `live_map_mark` o quitarla con `live_map_unmark` si ya no está ahí lo que representaba. Llega con la columna de bloques en la que se puso la marca, poco después de que se dibuje, para un mapa que no esté bloqueado y en una dimensión sin techo. Entrada: el identificador del mundo como `u64` little-endian, el ID del mapa como `i32` little-endian, la clave de la marca precedida de su longitud como `u32` little-endian y luego sus datos. Sin respuesta. |
 | `container_fits` | 60 | `container_may` para una pila que se quiere meter, preguntado una sola vez para todas las ranuras: en cuáles de las que da `container_read` puede entrar la pila, según `canPlaceItem` y `canPlaceItemThroughFace`. La entrada es como en `container_read`, seguida de la pila. Responde con el byte 1 y luego los números de esas ranuras como `u32` little-endian en cualquier orden, ninguno si no entra en ninguna. Omite una ranura que ahora no tenga sitio para ella, en la que de todos modos no entraría nada: una tolva pregunta esto primero y solo lee el contenedor si hay alguna ranura. Si el bloque no es un contenedor por ese lado, responde solo con el byte 1. A un plugin que responde con nada o con 0 se le pregunta desde entonces `container_may` por cada ranura, hasta que su instancia empiece de nuevo, así que respóndelo para todos los contenedores del plugin o para ninguno. |
 | `storage_read` | 61 | La instancia de otro plugin lee con `live_storage_read` el almacenamiento de recursos de un bloque del plugin cuya definición tiene `storage`. Entrada: el identificador del mundo como `u64` little-endian, X, Y y Z como `i32` little-endian, el estado del bloque como `u32` little-endian, el lado como `u32` little-endian (6 si no se indica ninguno) y el tipo de recurso como `u32` little-endian (`StorageKind`). No respondas nada si el bloque no tiene almacenamiento de ese tipo en ese lado; si lo tiene, responde el byte 1 y después cada vista precedida de su longitud como `u32` little-endian: la longitud de su variante como `u32` little-endian, la variante, y su cantidad y capacidad como `i64` little-endian. Una variante está vacía si no hay recurso, y siempre para la energía; en los demás casos es el ID en tiempo de ejecución del recurso como `u32` little-endian seguido, si tiene componentes, de un compuesto NBT binario sin nombre. |
-| `storage_move` | 62 | La instancia de otro plugin pone o saca un recurso con `live_storage_move` en un bloque del plugin cuya definición tiene `storage`. Entrada como en `storage_read`, y después la cantidad máxima que se mueve como `i64` little-endian, 1 para sacar o 0 para poner como `u32` little-endian, 1 para solo simular o 0 para mover como `u32` little-endian, y la variante. Solo se mueve el mismo recurso con los mismos componentes. Responde la cantidad movida, o la que se movería, como `i64` little-endian. Al simular no cambies nada. Comprueba primero y escribe al final: quien llama recibe `not_found` si esta llamada falla, aunque el recurso ya se haya movido. Compara los componentes como NBT y no byte a byte, porque sus claves pueden venir en cualquier orden. Sin componentes no hay compuesto, y uno vacío no es válido. |
+| `storage_move` | 62 | La instancia de otro plugin pone o saca un recurso con `live_storage_move` en un bloque del plugin cuya definición tiene `storage`. Entrada como en `storage_read`, y después la cantidad máxima que se mueve como `i64` little-endian, 1 para sacar o 0 para poner como `u32` little-endian, 1 para solo simular o 0 para mover como `u32` little-endian, y la variante. Solo se mueve el mismo recurso con los mismos componentes. Responde la cantidad movida, o la que se movería, como `i64` little-endian. Al simular no cambies nada. Comprueba primero y escribe al final: quien llama recibe `service_failed` si esta llamada falla, aunque el recurso ya se haya movido. Compara los componentes como NBT y no byte a byte, porque sus claves pueden venir en cualquier orden. Sin componentes no hay compuesto, y uno vacío no es válido. Responde 0 si no se mueve nada: no responder a un movimiento real cuenta como fallo. |
 
 ### LiveWatch
 
@@ -666,6 +666,17 @@ Por qué apareció una entidad.
 | `conversion` | 8 | La conversión de otra entidad, como al curar a un aldeano zombi. |
 | `other` | 9 | Cualquier otro caso, como un objeto soltado, un proyectil, un bloque que cae, un gólem construido o una invasión. |
 
+### OrbSource
+
+La recompensa que creó un orbe de experiencia. Versiones posteriores pueden añadir más.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `bottle` | 0 | Se rompió una botella de experiencia. |
+| `trade` | 1 | Un comerciante recompensó un intercambio. |
+| `breeding` | 2 | Se reprodujeron animales. |
+| `fishing` | 3 | Un jugador recogió una captura al pescar. |
+
 ### WorldgenStage
 
 Las etapas de generación de chunks que un proveedor de generación del mundo puede reemplazar o envolver.
@@ -678,6 +689,7 @@ Las etapas de generación de chunks que un proveedor de generación del mundo pu
 | `surface_and_carvers` | 3 | Aplica las reglas de superficie combinadas y excava cuevas y cañones. El valor 4 no representa una etapa independiente. |
 | `features` | 5 | Coloca elementos del terreno y piezas de estructuras. |
 | `initial_mobs` | 6 | Genera las primeras criaturas del chunk. Un envoltorio puede conservar o suprimir la aparición de criaturas de vanilla y añadir entidades, pero no puede inspeccionar ni modificar las criaturas de vanilla. |
+| `complete` | 9 | Genera un chunk independiente a partir de aire, con sus biomas y elementos del terreno. Calcite calcula los mapas de altura. Las herramientas omiten la aparición inicial de mobs de vanilla y comparan las entidades que proporciona el generador. Solo en las herramientas del generador. |
 
 ### PathType
 
@@ -955,7 +967,7 @@ Lo que mueve a una entidad, `MoverType`.
 
 ### LiveField
 
-Un número de una entidad que cambia `live_entity_set`. El que indica si algo se cumple es 0 o 1. Las distancias son en bloques.
+Campo numérico de una entidad. Los indicadores valen 0 o 1. Las distancias se miden en bloques.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
@@ -997,6 +1009,9 @@ Un número de una entidad que cambia `live_entity_set`. El que indica si algo se
 | `damage_cooldown` | 80 | Durante cuántos ticks más una entidad viva solo recibe el daño que supere al último, `damageCooldownTime`: cuenta mientras pasa de 10. |
 | `needs_sync` | 81 | Si su lugar y movimiento se envían en su próxima actualización, `needsSync`, aunque no le toque todavía. |
 | `fishing_max_distance` | 82 | Lo lejos que puede estar este anzuelo de quien lo lanzó, en bloques, más de 0 y hasta 512. Empieza en 32. El nuevo límite se comprueba en el siguiente tick o al recoger el sedal. |
+| `air_drag` | 83 | Solo lectura. Fracción de la velocidad vertical que se conserva en el aire, incluido el modificador de resistencia actual de los seres vivos. |
+| `default_gravity` | 84 | Solo lectura. Gravedad en bloques por tick al cuadrado, aunque esté desactivada. Incluye los modificadores actuales de los atributos y la gravedad menor de una vagoneta en el agua. |
+| `gravity` | 85 | Solo lectura. El mismo número, o 0 mientras la gravedad está desactivada. No incluye efectos como la caída lenta. |
 
 ### LiveSlot
 
@@ -1116,6 +1131,48 @@ Por qué se fue un jugador.
 | `transferred` | 5 | La pasarela liberó al jugador para pasar a otro servidor. |
 | `replaced` | 6 | La misma cuenta volvió a iniciar sesión, aquí o en otro servidor de la red. |
 | `idle` | 7 | El jugador estuvo inactivo más tiempo del que permite el servidor. |
+
+### FishingHookProgress
+
+Un cambio mientras el anzuelo flota en el agua. Versiones posteriores pueden añadir más.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `lured` | 0 | Un pez comienza a acercarse al anzuelo. |
+| `bite` | 1 | Un pez pica. El jugador puede recoger el sedal. |
+| `missed` | 2 | El pez escapó antes de que el jugador recogiera el sedal. |
+
+### HealSource
+
+Qué restaura la salud en `entity_heal`. Versiones posteriores pueden añadir más.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `regeneration` | 0 | El efecto de regeneración cura a la entidad. |
+| `passive` | 1 | Una criatura recupera salud por sí sola. |
+| `wither_spawn` | 2 | Un wither se cura al aparecer. |
+| `instant_effect` | 3 | Un efecto instantáneo restaura la salud. |
+| `peaceful` | 4 | Un jugador recupera salud gracias a la dificultad pacífica. |
+| `food` | 5 | Un jugador se cura gracias a la comida o la saturación. |
+| `interaction` | 6 | Un jugador alimenta o repara a una criatura. |
+| `wither_skull` | 7 | Una calavera de wither mata a una entidad y cura a quien la disparó. |
+
+### LiveExplodeFlag
+
+De qué se componen los `flags` de `live_explode_with_source`. Las versiones posteriores pueden añadir más.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `include_source` | 1 | La explosión también puede dañar y empujar a la entidad que la causó. Se aplican las protecciones habituales. |
+
+### PauseHold
+
+Los dos valores especiales de `ticks` en `server_pause_hold`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `release` | 0 | Retira la petición de este plugin. |
+| `until_released` | 4294967295 | Se mantiene hasta que el plugin la retire. |
 
 ## Disposiciones {#layouts}
 
@@ -1917,7 +1974,7 @@ Lo que encontró `data_folder_stat`. 24 bytes, con alineación de 8.
 
 ### GameEventInfo
 
-Cómo avisa el servidor a los receptores de un evento de juego integrado. 8 bytes, con alineación de 4.
+Cómo avisa el servidor a los oyentes de un evento de juego. 8 bytes, con alineación de 4.
 
 | Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
@@ -1937,3 +1994,41 @@ Participación de un asaltante en las incursiones de su mundo. 32 bytes, con ali
 | `leader` | `u32` | 20 | 1 si dirige esta oleada. Un capitán de patrulla no siempre dirige una oleada. |
 | `active` | `u32` | 24 | 1 si su incursión está en marcha. Sigue siendo 1 un rato después de terminar, y es 0 mientras el centro de la incursión no está cargado. |
 | `can_join` | `u32` | 28 | 1 si la criatura admite el reclutamiento. También cuentan la salud, el tiempo de inactividad y la posición. |
+
+### BlockConditions
+
+Estado, bioma y clima de un bloque cargado. 24 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | Identificador de la entrada del registro del bioma determinado para este bloque exacto. |
+| `temperature` | `f32` | 8 | Temperatura tras aplicar el modificador del bioma y el ajuste de altura según el nivel del mar de este mundo. |
+| `downfall` | `f32` | 12 | Precipitación propia del mismo bioma, independiente del tiempo actual. |
+| `state` | `u32` | 16 | El ID del estado del bloque en tiempo de ejecución. |
+| `suffocating` | `u32` | 20 | 1 si el bloque causa asfixia aquí, 0 en caso contrario. Una caja de shulker debe tener la tapa cerrada. |
+
+### LiveRayHit
+
+Un impacto del segmento con un bloque o un fluido. 48 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `x` | `f64` | 0 | Coordenada X del impacto. |
+| `y` | `f64` | 8 | Coordenada Y del impacto. |
+| `z` | `f64` | 16 | Coordenada Z del impacto. |
+| `block_x` | `i32` | 24 | Coordenada X de la celda. |
+| `block_y` | `i32` | 28 | Coordenada Y de la celda. |
+| `block_z` | `i32` | 32 | Coordenada Z de la celda. |
+| `side` | `u32` | 36 | El lado con el que se topó (0 abajo, 1 arriba, 2 norte, 3 sur, 4 oeste, 5 este). |
+| `fluid` | `u32` | 40 | 1 para un fluido, 0 para un bloque. |
+| `inside` | `u32` | 44 | 1 si el punto situado a una milésima del recorrido original está dentro de la forma, y 0 en caso contrario. Con 1, ese punto es el impacto devuelto. |
+
+### WorldVoid
+
+Daño del vacío a los seres vivos de un mundo cargado. 16 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `offset` | `f64` | 0 | Altura relativa al límite inferior de construcción. Los valores negativos sitúan el umbral por debajo de ese límite. El valor predeterminado es -64. Solo se recibe daño por debajo del umbral. |
+| `amount` | `f32` | 8 | Daño por golpe antes de aplicar las reglas habituales. Con cero se omite el golpe. |
+| `enabled` | `u32` | 12 | 1 si la regla está activa, 0 en caso contrario. |

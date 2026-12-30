@@ -26,7 +26,7 @@
 module world.menu
 
 import java.fraction.{Fraction, ZERO}
-import nbt.tag.{Tag}
+import nbt.tag.{PICKED, Tag}
 import protocol.wire.{DecodeError, Reader}
 import registry.codec.{same}
 import registry.components.{CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs, PLAYER_STACK_DEPTH, SHULKER_STACK_DEPTH}
@@ -497,35 +497,67 @@ impl HashedStack {
     // `matches` of `stack` as the client was sent it.
     fn matches_sent(self, stack: Tag?, items: ItemCodecs) -> bool {
         let want = self.item else return stack == none
-        var item = items.builtin_id("item", String("minecraft:air")) ?? 0
-        var count = 0
-        var patch = JavaHashMap<String, Tag>()
-        if let t = stack {
-            let Tag.Compound(m) = t else return false
-            item = match m["id"] {
-                Tag.Str(s) => items.builtin_id("item", s.copy()) ?? -1,
-                _ => -1,
+        let t = stack else {
+            if self.count != 0 {
+                return false
             }
-            count = count_of(stack)
-            if m.contains("components") {
-                match m["components"] {
-                    Tag.Compound(p) => patch = p.copy(),
-                    _ => {},
-                }
+            let air = items.builtin_id("item", String("minecraft:air")) ?? 0
+            if want != air {
+                return false
             }
+            return self.by_item or (self.removed.is_empty() and self.types.is_empty())
         }
-        if self.count != count or want != item {
+        let Tag.Compound(m) = t else return false
+        let t_count = if let Tag.Int(n) = m.find("count") { n } else { 1 }
+        if self.count != t_count {
+            return false
+        }
+        let item = if let Tag.Str(s) = m.find("id") {
+            items.builtin_id("item", s.copy()) ?? -1
+        } else {
+            -1
+        }
+        if want != item {
             return false
         }
         if self.by_item {
+            return true
+        }
+        let Tag.Compound(patch) = m.find("components") else {
+            return self.removed.is_empty() and self.types.is_empty()
+        }
+        if patch.is_empty() {
+            return self.removed.is_empty() and self.types.is_empty()
+        }
+        if patch.len() != self.removed.len() + self.types.len() {
+            return false
+        }
+        if self.removed.is_empty() {
+            for (k, v) in patch {
+                if k.starts_with("!") {
+                    return false
+                }
+                let comp_id = items.builtin_id("data_component_type", k.copy()) else return false
+                var expected: i32? = none
+                for i in 0..self.types.len() {
+                    if self.types[i] == comp_id {
+                        expected = some(self.hashes[i])
+                        break
+                    }
+                }
+                let e = expected else return false
+                if items.component_hash(k.copy(), v) != e {
+                    return false
+                }
+            }
             return true
         }
         var removed: usize = 0
         var added: usize = 0
         for (k, _) in patch {
             if k.starts_with("!") {
-                let t = items.builtin_id("data_component_type", k[1..].copy()) else return false
-                if not has_i32(self.removed, t) {
+                let comp_id = items.builtin_id("data_component_type", k[1..].copy()) else return false
+                if not has_i32(self.removed, comp_id) {
                     return false
                 }
                 removed += 1
@@ -536,15 +568,19 @@ impl HashedStack {
         if removed != self.removed.len() or added != self.types.len() {
             return false
         }
+        if added == 0 {
+            return true
+        }
         for (k, v) in patch {
             if k.starts_with("!") {
                 continue
             }
-            let t = items.builtin_id("data_component_type", k.copy()) else return false
+            let comp_id = items.builtin_id("data_component_type", k.copy()) else return false
             var expected: i32? = none
             for i in 0..self.types.len() {
-                if self.types[i] == t {
+                if self.types[i] == comp_id {
                     expected = some(self.hashes[i])
+                    break
                 }
             }
             let e = expected else return false
@@ -777,6 +813,7 @@ impl Menu {
     pub fn sent_all(mut self, s: Slots) {
         self.invalidate_inv_sync()
         self.remote = List<Remote>()
+        self.remote.reserve(self.size)
         for n in 0..self.size {
             let remote = self.sent_from(s, n)
             self.remote.push(remote)
@@ -916,29 +953,49 @@ impl Menu {
         if self.suppressed or not self.synced {
             return out
         }
-        self.invalidate_inv_sync()
         self.fill_remote()
+        var any_updated = false
         for n in 0..self.size {
+            if slot_is_empty(s, n) {
+                let state = self.knows(self.remote[n], none, items, some(n))
+                if state != YES {
+                    any_updated = true
+                    if state == NO {
+                        self.remote[n] = Remote.Sent(none)
+                        out.push((i32.wrap(n), none))
+                    } else {
+                        self.remote[n] = Remote.Sent(none)
+                    }
+                }
+                continue
+            }
             let current = get(s, n)
             let state = self.knows(self.remote[n], current, items, some(n))
             if state == NO {
+                any_updated = true
                 let remote = self.sent_slot(n, current)
                 self.remote[n] = remote
                 out.push((i32.wrap(n), current))
             } else if state == LEARNED {
+                any_updated = true
                 self.remote[n] = if self.heard(n, current) { Remote.Heard } else { Remote.Sent(current) }
             }
         }
-        let carried = self.carried.copy()
-        let state = match self.remote_carried {
-            some(r) => self.knows(r, carried, items),
+        let c_state = match self.remote_carried {
+            some(r) => self.knows(r, self.carried, items),
             none => NO,
         }
-        if state == NO {
+        if c_state == NO {
+            any_updated = true
+            let carried = self.carried.copy()
             self.remote_carried = some(Remote.Sent(carried.copy()))
             out.push((-1, carried))
-        } else if state == LEARNED {
-            self.remote_carried = some(Remote.Sent(carried))
+        } else if c_state == LEARNED {
+            any_updated = true
+            self.remote_carried = some(Remote.Sent(self.carried.copy()))
+        }
+        if any_updated {
+            self.invalidate_inv_sync()
         }
         return out
     }
@@ -1106,18 +1163,18 @@ impl Menu {
         if self.suppressed or not self.synced {
             return false
         }
-        let carried = self.carried.copy()
         let state = match self.remote_carried {
-            some(r) => self.knows(r, carried, items),
+            some(r) => self.knows(r, self.carried, items),
             none => NO,
         }
+        if state == YES {
+            return false
+        }
         if state == NO {
-            self.remote_carried = some(Remote.Sent(carried.copy()))
+            self.remote_carried = some(Remote.Sent(self.carried.copy()))
             return true
         }
-        if state == LEARNED {
-            self.remote_carried = some(Remote.Sent(carried))
-        }
+        self.remote_carried = some(Remote.Sent(self.carried.copy()))
         return false
     }
 
@@ -1127,9 +1184,11 @@ impl Menu {
     /// changed nothing, or for a bundle's weight that overflows an int, having changed what it had
     /// (CAL-711). `slot` is one `isValidSlotIndex` lets through.
     pub fn click(mut self, s: mut Slots, items: ItemCodecs, who: Clicker, slot: i32, button: i32, input: i32, fx: mut List<Effect>) -> bool {
-        self.mark_picks(mut s)
+        let had_picks = self.mark_picks(mut s) or s.stacked != none
         let done = self.click_marked(mut s, items, who, slot, button, input, mut fx)
-        self.collect_picks(mut s, mut fx)
+        if had_picks or s.stacked != none {
+            self.collect_picks(mut s, mut fx)
+        }
         return done
     }
 
@@ -1140,9 +1199,11 @@ impl Menu {
         assert(s.kind == INVENTORY_MENU or s.kind == CRAFTING_MENU)
         let shown = get(s, 0)
         if let stack = replacement { put(mut s, 0, some(stack.copy())) }
-        self.mark_picks(mut s)
+        let had_picks = self.mark_picks(mut s) or s.stacked != none
         let done = self.click_marked(mut s, items, who, 0, button, input, mut fx, true)
-        self.collect_picks(mut s, mut fx)
+        if had_picks or s.stacked != none {
+            self.collect_picks(mut s, mut fx)
+        }
         let moved = s.quick_clicked.take() != none
         let thrown = s.throw_clicked.take() != none
         return (done, (moved or thrown) and same_item(shown, get(s, 0)))
@@ -1185,15 +1246,18 @@ impl Menu {
                         return self.click_marked(mut s, items, who, i32.wrap(only), kind, PICKUP, mut fx)
                     }
                     let source = self.carried.copy() ?? Tag.End
-                    var remaining = count_of(self.carried)
+                    let src_count = held_count(source)
+                    var remaining = src_count
                     let size = i32.wrap(self.quickcraft_slots.len())
+                    let src_max = items.max_stack_size(source)
+                    let per_slot = place_count(size, self.quickcraft_type, source, items)
                     for n in self.quickcraft_slots.copy() {
-                        if quick_replaces(get(s, n), source, items) and may_place(s, n, source, items) and (self.quickcraft_type == 2 or count_of(self.carried) >= size) {
-                            let carry = count_of(get(s, n))
-                            let max = min(items.max_stack_size(source), max_for(s, n, source, items))
-                            let placed = min(place_count(size, self.quickcraft_type, source, items) + carry, max)
+                        let was = get(s, n)
+                        if quick_replaces(was, source, items) and may_place(s, n, source, items) and (self.quickcraft_type == 2 or src_count >= size) {
+                            let carry = count_of(was)
+                            let max = min(src_max, max_for(s, n, source, items))
+                            let placed = min(per_slot + carry, max)
                             remaining -= placed - carry
-                            let was = get(s, n)
                             set_by_player(mut s, n, with_count(source, placed), was, items, mut fx)
                         }
                     }
@@ -1422,33 +1486,38 @@ impl Menu {
         if input == PICKUP_ALL and slot >= 0 {
             let n = usize.wrap(slot)
             let c0 = self.carried.copy() else return true
-            if get(s, n) != none and may_pickup(s, n, items, who) {
+            if not slot_is_empty(s, n) and may_pickup(s, n, items, who) {
                 return true
             }
             let total = s.count()
             let start = if button == 0 { 0 } else { i32.wrap(total) - 1 }
             let step = if button == 0 { 1 } else { -1 }
             let max = items.max_stack_size(c0)
+            var carried_count = held_count(c0)
             for pass in 0..2 {
                 var i = start
-                while i >= 0 and i < i32.wrap(total) and count_of(self.carried) < max {
+                while i >= 0 and i < i32.wrap(total) and carried_count < max {
                     let m = usize.wrap(i)
-                    let here = get(s, m)
-                    // `canTakeItemForPickAll`: not from a crafting result, nor anywhere in a
-                    // merchant's menu (CAL-160); a furnace's result as any slot (CAL-336), and a
-                    // grindstone's, an anvil's and a loom's, whose menus don't override it
-                    // (CAL-338, CAL-1165), but not a cartography table's result.
-                    let takes = (s.kind == FURNACE_MENU or s.kind == GRINDSTONE_MENU or s.kind == ANVIL_MENU or not is_result(s, m)) and s.kind != MERCHANT_MENU and not (s.kind == CARTOGRAPHY_MENU and m == 2)
-                    if here != none and takes and quick_replaces(here, c0, items) and may_pickup(s, m, items, who) {
-                        let h = here.copy() ?? Tag.End
-                        if pass != 0 or count_of(here) != items.max_stack_size(h) {
-                            let room = max - count_of(self.carried)
-                            // `safeTake`: `tryRemove`, then the slot's `onTake`, which a
-                            // furnace's, a grindstone's, an anvil's and a loom's result each do
-                            // their own with (CAL-336, CAL-338, CAL-1165).
-                            if let taken = try_remove(mut s, m, count_of(here), room, items, who, mut fx) {
-                                self.carried = with_count(c0, count_of(self.carried) + count_of(some(taken.copy())))
-                                on_take(mut s, m, items, who, some(taken), mut fx)
+                    if not slot_is_empty(s, m) {
+                        // `canTakeItemForPickAll`: not from a crafting result, nor anywhere in a
+                        // merchant's menu (CAL-160); a furnace's result as any slot (CAL-336), and a
+                        // grindstone's, an anvil's and a loom's, whose menus don't override it
+                        // (CAL-338, CAL-1165), but not a cartography table's result.
+                        let takes = (s.kind == FURNACE_MENU or s.kind == GRINDSTONE_MENU or s.kind == ANVIL_MENU or not is_result(s, m)) and s.kind != MERCHANT_MENU and not (s.kind == CARTOGRAPHY_MENU and m == 2)
+                        if takes {
+                            let h_count = slot_pickup_all_count(s, m, c0, max)
+                            if h_count >= 0 and may_pickup(s, m, items, who) {
+                                if pass != 0 or h_count != max {
+                                    let room = max - carried_count
+                                    // `safeTake`: `tryRemove`, then the slot's `onTake`, which a
+                                    // furnace's, a grindstone's, an anvil's and a loom's result each do
+                                    // their own with (CAL-336, CAL-338, CAL-1165).
+                                    if let taken = try_remove(mut s, m, h_count, room, items, who, mut fx) {
+                                        carried_count += held_count(taken)
+                                        self.carried = with_count(c0, carried_count)
+                                        on_take(mut s, m, items, who, some(taken), mut fx)
+                                    }
+                                }
                             }
                         }
                     }
@@ -1467,9 +1536,11 @@ impl Menu {
     /// payments, with what that sends in `fx` (CAL-160). A container's `stopOpen` is the
     /// network's, and so's the merchant's trading player let go.
     pub fn close(mut self, s: mut Slots, items: ItemCodecs, who: Clicker, fx: mut List<Effect>) {
-        self.mark_picks(mut s)
+        let had_picks = self.mark_picks(mut s) or s.stacked != none
         self.close_marked(mut s, items, who, mut fx)
-        self.collect_picks(mut s, mut fx)
+        if had_picks or s.stacked != none {
+            self.collect_picks(mut s, mut fx)
+        }
     }
 
     // `close`'s, each bundle's selected item marked on its stack, so what's put back keeps its
@@ -1554,13 +1625,17 @@ impl Menu {
     // Each bundle's selected item, kept beside its stack, put on it as a mark as a click or a
     // close starts, so it goes where the stack goes and is copied where it's copied, as vanilla's
     // is on the stack, `BundleContents.selectedItem` (CAL-748).
-    fn mark_picks(mut self, s: mut Slots) {
-        mark_slot_picks(mut s)
+    fn mark_picks(mut self, s: mut Slots) -> bool {
+        var any = mark_slot_picks(mut s)
         if let (i, stack) = self.carried_pick.take() {
+            any = true
             if self.carried == some(stack.copy()) {
                 self.carried = some(marked_pick(stack, i))
             }
+        } else if tag_has_pick(self.carried) {
+            any = true
         }
+        return any
     }
 
     /// What the cursor carries, taken, marked with the item it has selected, as a stack dropped
@@ -1604,12 +1679,14 @@ impl Menu {
     // it's on now, and off every stack in `fx` (CAL-748).
     fn collect_picks(mut self, s: mut Slots, fx: mut List<Effect>) {
         collect_slot_picks(mut s, mut fx)
-        if let c = self.carried.take() {
-            let (bare, i) = unpicked(c)
-            if i >= 0 {
-                self.carried_pick = some((i, bare.copy()))
+        if tag_has_pick(self.carried) {
+            if let c = self.carried.take() {
+                let (bare, i) = unpicked(c)
+                if i >= 0 {
+                    self.carried_pick = some((i, bare.copy()))
+                }
+                self.carried = some(bare)
             }
-            self.carried = some(bare)
         }
     }
 
@@ -1870,8 +1947,52 @@ pub fn continue_throw(s: mut Slots, n: usize, amount: i32, items: ItemCodecs, wh
 /// they buy, the picked one where it isn't the first, `getRecipeFor`, else the other way
 /// round where none is or it's out of stock, given where it's in stock, `assemble`, else nothing.
 /// Then, but where there was neither, the merchant's told, `notifyTradeUpdated`.
+// Computes `(empty_both, active_after_first, matched_in_stock)` by borrowing merchant slots directly.
+fn find_sell_borrowed(offers: List<Tag>, hint: i32, sa: Tag?, sb: Tag?, items: ItemCodecs) -> (bool, i32, i32) {
+    let has_a = sa != none
+    if not has_a and sb == none {
+        return (true, -1, -1)
+    }
+    if offers.is_empty() {
+        return (false, -1, -1)
+    }
+    if has_a {
+        let o1 = recipe_for_in(offers, hint, sa, sb, items)
+        if o1 >= 0 and not out_of_stock(offers[usize.wrap(o1)]) {
+            return (false, o1, o1)
+        }
+        let o2 = recipe_for_in(offers, hint, sb, sa, items)
+        if o2 >= 0 and not out_of_stock(offers[usize.wrap(o2)]) {
+            return (false, o2, o2)
+        }
+        return (false, o1, -1)
+    }
+    // `sa == none`, `sb != none`: swapped `(a = sb, b = none)`.
+    let o1 = recipe_for_in(offers, hint, sb, none, items)
+    if o1 >= 0 and not out_of_stock(offers[usize.wrap(o1)]) {
+        return (false, o1, o1)
+    }
+    return (false, o1, -1)
+}
+
 pub fn update_sell(s: mut Slots, items: ItemCodecs, fx: mut List<Effect>) {
     s.active = -1
+    if s.kind == MERCHANT_MENU and s.container.len() >= 3 {
+        let (both_empty, active_idx, matched) = find_sell_borrowed(s.offers, s.hint, s.container[0], s.container[1], items)
+        if both_empty {
+            put(mut s, 2, none)
+            return
+        }
+        s.active = active_idx
+        if matched >= 0 {
+            let given = sold(s.offers[usize.wrap(matched)])
+            put(mut s, 2, some(given))
+        } else if not s.offers.is_empty() {
+            put(mut s, 2, none)
+        }
+        fx.push(Effect.TradeUpdated(not slot_is_empty(s, 2)))
+        return
+    }
     var a = get(s, 0)
     var b = get(s, 1)
     if a == none {
@@ -1883,7 +2004,7 @@ pub fn update_sell(s: mut Slots, items: ItemCodecs, fx: mut List<Effect>) {
         return
     }
     if not s.offers.is_empty() {
-        var o = recipe_for(s, a.copy(), b.copy(), items)
+        var o = recipe_for(s, a, b, items)
         if o < 0 or out_of_stock(s.offers[usize.wrap(o)]) {
             s.active = o
             o = recipe_for(s, b, a, items)
@@ -1896,7 +2017,7 @@ pub fn update_sell(s: mut Slots, items: ItemCodecs, fx: mut List<Effect>) {
             put(mut s, 2, none)
         }
     }
-    fx.push(Effect.TradeUpdated(get(s, 2) != none))
+    fx.push(Effect.TradeUpdated(not slot_is_empty(s, 2)))
 }
 
 /// `ServerboundSelectTradePacket` in a merchant's menu, the offer at `index` picked (CAL-160):
@@ -1911,6 +2032,9 @@ pub fn select_trade(s: mut Slots, index: i32, items: ItemCodecs, fx: mut List<Ef
         return
     }
     for slot in 0usize..2 {
+        if slot_is_empty(s, slot) {
+            continue
+        }
         let here = get(s, slot) else continue
         var stack: Tag? = some(here)
         if not move_to(mut s, mut stack, 3, 39, true, items, mut fx) {
@@ -1920,36 +2044,133 @@ pub fn select_trade(s: mut Slots, index: i32, items: ItemCodecs, fx: mut List<Ef
         put(mut s, slot, stack)
         update_sell(mut s, items, mut fx)
     }
-    if get(s, 0) == none and get(s, 1) == none {
-        let offer = compound(s.offers[usize.wrap(index)])
-        fill_payment(mut s, 0, field(offer, "buy"), items, mut fx)
-        if offer.contains("buyB") {
-            fill_payment(mut s, 1, field(offer, "buyB"), items, mut fx)
+    if slot_is_empty(s, 0) and slot_is_empty(s, 1) {
+        var buy = Tag.End
+        var buy_b: Tag? = none
+        if let Tag.Compound(offer) = s.offers[usize.wrap(index)] {
+            if let b = offer.find("buy") {
+                buy = b.copy()
+            }
+            if let bb = offer.find("buyB") {
+                buy_b = some(bb.copy())
+            }
+        }
+        fill_payment(mut s, 0, buy, items, mut fx)
+        if let bb = buy_b {
+            fill_payment(mut s, 1, bb, items, mut fx)
         }
     }
+}
+
+// Borrows merchant inventory slot `i` (menu index `i - 3 + 9`) and payment `slot` in place.
+// Returns `have_count` (>= 1) when slot `i` matches `cost` and `paid`, or `-1` otherwise.
+fn fill_match_count(s: Slots, i: usize, slot: usize, cost: Tag, items: ItemCodecs) -> i32 {
+    let inv_menu = i - s.container.len() + 9
+    let inv_idx = if inv_menu <= 35 { inv_menu } else { inv_menu - 36 }
+    if inv_idx >= s.inv.items.len() {
+        return -1
+    }
+    let have = s.inv.items[inv_idx] else return -1
+    if not cost_takes(cost, have, items) {
+        return -1
+    }
+    if let p = s.container[slot] {
+        if not same_held_components(have, p) {
+            return -1
+        }
+    }
+    return held_count(have)
 }
 
 // `MerchantMenu.moveFromInventoryToPaymentSlot`: each of the player's stacks the cost takes moved
 // onto the payment, where it's empty or the same, as many as it holds, each move set,
 // `setItem`, till it's full.
 fn fill_payment(s: mut Slots, slot: usize, cost: Tag, items: ItemCodecs, fx: mut List<Effect>) {
+    if s.kind == MERCHANT_MENU and s.container.len() == 3 and slot < 3 {
+        var paid_count = count_of(s.container[slot])
+        var paid_max = -1
+        var last_sold = -2
+        for i in 3usize..39 {
+            let have_count = fill_match_count(s, i, slot, cost, items)
+            if have_count < 0 {
+                continue
+            }
+            let inv_menu = i - 3 + 9
+            let inv_idx = if inv_menu <= 35 { inv_menu } else { inv_menu - 36 }
+            var has_count_key = false
+            if let h = s.inv.items[inv_idx] {
+                if paid_max < 0 {
+                    paid_max = items.max_stack_size(h)
+                }
+                if let Tag.Compound(hm) = h {
+                    has_count_key = hm.contains("count")
+                }
+            } else {
+                continue
+            }
+            let moving = min(paid_max - paid_count, have_count)
+            let new_paid_count = paid_count + moving
+            if paid_count == 0 and moving == have_count and has_count_key {
+                let moved_stack = s.inv.items[inv_idx].take()
+                s.inv.set_menu_slot(inv_menu, none)
+                put(mut s, slot, moved_stack)
+            } else {
+                let have = get(s, i) else continue
+                let now = with_count(have, new_paid_count)
+                put(mut s, i, with_count(have, have_count - moving))
+                put(mut s, slot, now)
+            }
+            paid_count = new_paid_count
+            let (both_empty, active_idx, matched) = find_sell_borrowed(s.offers, s.hint, s.container[0], s.container[1], items)
+            if both_empty {
+                s.active = -1
+                put(mut s, 2, none)
+                last_sold = -2
+            } else {
+                s.active = active_idx
+                if matched >= 0 {
+                    if matched != last_sold {
+                        let given = sold(s.offers[usize.wrap(matched)])
+                        put(mut s, 2, some(given))
+                        last_sold = matched
+                    }
+                } else if not s.offers.is_empty() {
+                    put(mut s, 2, none)
+                    last_sold = -1
+                }
+                fx.push(Effect.TradeUpdated(not slot_is_empty(s, 2)))
+            }
+            if paid_count >= paid_max {
+                break
+            }
+        }
+        return
+    }
     for i in 3usize..39 {
+        if slot_is_empty(s, i) {
+            continue
+        }
         let have = get(s, i) else continue
         if not cost_takes(cost, have, items) {
             continue
         }
         let paid = get(s, slot)
-        if paid != none and not same_components(some(have.copy()), paid.copy()) {
-            continue
+        if let p = paid {
+            if not same_held_components(have, p) {
+                continue
+            }
         }
         let max = items.max_stack_size(have)
-        let moving = min(max - count_of(paid), count_of(some(have.copy())))
-        let now = with_count(have, count_of(paid) + moving)
+        let paid_count = count_of(paid)
+        let have_count = held_count(have)
+        let moving = min(max - paid_count, have_count)
+        let new_paid_count = paid_count + moving
+        let now = with_count(have, new_paid_count)
         // `shrink`, which tells no one.
-        put(mut s, i, with_count(have, count_of(some(have.copy())) - moving))
-        put(mut s, slot, now.copy())
+        put(mut s, i, with_count(have, have_count - moving))
+        put(mut s, slot, now)
         update_sell(mut s, items, mut fx)
-        if count_of(now) >= max {
+        if new_paid_count >= max {
             break
         }
     }
@@ -1966,7 +2187,7 @@ fn merchant_take(s: mut Slots, items: ItemCodecs, fx: mut List<Effect>) {
     let at = usize.wrap(s.active)
     let (a, b) = (get(s, 0), get(s, 1))
     var paid: (Tag?, Tag?)? = none
-    if let (x, y) = paid_with(s.offers[at], a.copy(), b.copy(), items) {
+    if let (x, y) = paid_with(s.offers[at], a, b, items) {
         paid = some((x, y))
     } else if let (x, y) = paid_with(s.offers[at], b, a, items) {
         paid = some((y, x))
@@ -1982,77 +2203,146 @@ fn merchant_take(s: mut Slots, items: ItemCodecs, fx: mut List<Effect>) {
 
 // `MerchantOffers.getRecipeFor`: the picked offer, where it isn't the first and is among them,
 // if `a` and `b` buy it; else the first they buy; -1 for none.
-fn recipe_for(s: Slots, a: Tag?, b: Tag?, items: ItemCodecs) -> i32 {
-    if s.hint > 0 and usize.wrap(s.hint) < s.offers.len() {
-        return if satisfied_by(s.offers[usize.wrap(s.hint)], a, b, items) { s.hint } else { -1 }
+fn recipe_for_in(offers: List<Tag>, hint: i32, a: Tag?, b: Tag?, items: ItemCodecs) -> i32 {
+    if a == none {
+        return -1
     }
-    for i in 0..s.offers.len() {
-        if satisfied_by(s.offers[i], a.copy(), b.copy(), items) {
+    if hint > 0 and usize.wrap(hint) < offers.len() {
+        return if satisfied_by(offers[usize.wrap(hint)], a, b, items) { hint } else { -1 }
+    }
+    for i in 0..offers.len() {
+        if satisfied_by(offers[i], a, b, items) {
             return i32.wrap(i)
         }
     }
     return -1
 }
 
+fn recipe_for(s: Slots, a: Tag?, b: Tag?, items: ItemCodecs) -> i32 {
+    return recipe_for_in(s.offers, s.hint, a, b, items)
+}
+
+// Whether `first_count >= offer_price(m, cost, items)`, avoiding `max_stack_size` when `first_count >= total`.
+fn meets_price(m: JavaHashMap<String, Tag>, cost: Tag, first_count: i32, items: ItemCodecs) -> bool {
+    let base = held_count(cost)
+    let demand = num_of(m, "demand", 0)
+    let more = if demand != 0 {
+        let multiplier = if let pm = m.find("priceMultiplier") { pm.number_float() ?? 0.0f32 } else { 0.0f32 }
+        greater(0, i32.saturate(f64(f32.nearest(base.wrapping_mul(demand)) * multiplier).floor()))
+    } else {
+        0
+    }
+    let total = base.wrapping_add(more).wrapping_add(num_of(m, "specialPrice", 0))
+    if total <= 1 {
+        return first_count >= 1
+    }
+    if first_count >= total {
+        return true
+    }
+    return first_count >= greater(1, min(total, items.max_stack_size(cost)))
+}
+
 // `MerchantOffer.satisfiedBy`: `a` the first cost's, as many as its price, and `b` the second
 // cost's, as many as it, or nothing where there's no second.
 fn satisfied_by(offer: Tag, a: Tag?, b: Tag?, items: ItemCodecs) -> bool {
-    let m = compound(offer)
-    let buy = field(m, "buy")
     let first = a else return false
-    if not cost_takes(buy, first, items) or count_of(some(first.copy())) < price(m, buy, items) {
+    let Tag.Compound(m) = offer else {
+        if b != none {
+            return false
+        }
+        if not cost_takes(Tag.End, first, items) {
+            return false
+        }
+        return held_count(first) >= 1
+    }
+    if let other = m.find("buyB") {
+        let second = b else return false
+        if not cost_takes(other, second, items) or held_count(second) < held_count(other) {
+            return false
+        }
+    } else if b != none {
         return false
     }
-    if not m.contains("buyB") {
-        return b == none
+    let first_count = held_count(first)
+    if let buy = m.find("buy") {
+        return cost_takes(buy, first, items) and meets_price(m, buy, first_count, items)
     }
-    let other = field(m, "buyB")
-    let second = b else return false
-    return cost_takes(other, second, items) and count_of(some(second.copy())) >= count_of(some(other))
+    return cost_takes(Tag.End, first, items) and meets_price(m, Tag.End, first_count, items)
 }
 
 // `MerchantOffer.take`: where `a` and `b` buy the offer, each less its cost, the first's price and
 // the second's count.
 fn paid_with(offer: Tag, a: Tag?, b: Tag?, items: ItemCodecs) -> (Tag?, Tag?)? {
-    if not satisfied_by(offer.copy(), a.copy(), b.copy(), items) {
+    let first = a else return none
+    let Tag.Compound(m) = offer else {
+        if b != none or not cost_takes(Tag.End, first, items) or held_count(first) < 1 {
+            return none
+        }
+        return some((with_count(first, held_count(first) - 1), none))
+    }
+    let cost_a = if let buy = m.find("buy") {
+        if not cost_takes(buy, first, items) {
+            return none
+        }
+        offer_price(m, buy, items)
+    } else {
+        if not cost_takes(Tag.End, first, items) {
+            return none
+        }
+        offer_price(m, Tag.End, items)
+    }
+    let first_count = held_count(first)
+    if first_count < cost_a {
         return none
     }
-    let m = compound(offer)
-    let buy = field(m, "buy")
-    let first = a.copy() ?? Tag.End
-    let left_a = with_count(first.copy(), count_of(some(first)) - price(m, buy, items))
-    if not m.contains("buyB") {
-        return some((left_a, b.copy()))
+    if let other = m.find("buyB") {
+        let second = b else return none
+        if not cost_takes(other, second, items) {
+            return none
+        }
+        let second_count = held_count(second)
+        let cost_b = held_count(other)
+        if second_count < cost_b {
+            return none
+        }
+        return some((with_count(first, first_count - cost_a), with_count(second, second_count - cost_b)))
     }
-    let second = b.copy() ?? Tag.End
-    let left_b = with_count(second.copy(), count_of(some(second)) - count_of(some(field(m, "buyB"))))
-    return some((left_a, left_b))
+    if b != none {
+        return none
+    }
+    return some((with_count(first, first_count - cost_a), none))
 }
 
 // `MerchantOffer.getModifiedCostCount` of the offer `m`'s cost `cost`: its count, more by its
 // count times the offer's demand times its multiplier where that's above nought, floored, and by
 // its special price, from 1 to as many as its stack holds.
-fn price(m: JavaHashMap<String, Tag>, cost: Tag, items: ItemCodecs) -> i32 {
-    let base = count_of(some(cost.copy()))
-    let demand = number(m, "demand", 0)
-    let multiplier = if m.contains("priceMultiplier") { m["priceMultiplier"].number_float() ?? 0.0f32 } else { 0.0f32 }
-    let more = greater(0, i32.saturate(f64(f32.nearest(base * demand) * multiplier).floor()))
-    let total = base + more + number(m, "specialPrice", 0)
+// A quote for a particular customer can supply their special price instead.
+pub fn offer_price(m: JavaHashMap<String, Tag>, cost: Tag, items: ItemCodecs, special: i32? = none) -> i32 {
+    let base = held_count(cost)
+    let demand = num_of(m, "demand", 0)
+    let more = if demand != 0 {
+        let multiplier = if let pm = m.find("priceMultiplier") { pm.number_float() ?? 0.0f32 } else { 0.0f32 }
+        greater(0, i32.saturate(f64(f32.nearest(base.wrapping_mul(demand)) * multiplier).floor()))
+    } else {
+        0
+    }
+    let total = base.wrapping_add(more).wrapping_add(special ?? num_of(m, "specialPrice", 0))
+    if total <= 1 {
+        return 1
+    }
     return greater(1, min(total, items.max_stack_size(cost)))
 }
 
 // `ItemCost.test`: the cost's item, with each component it names as it has it.
 fn cost_takes(cost: Tag, stack: Tag, items: ItemCodecs) -> bool {
-    let m = compound(cost)
-    if item_of(some(stack.copy())) != item_of(some(cost.copy())) {
+    if not same_held_item(stack, cost) {
         return false
     }
-    if not m.contains("components") {
-        return true
-    }
-    for (k, v) in compound(m["components"].copy()) {
-        let have = items.component(stack.copy(), k.copy()) else return false
-        if not same_value(have, v.copy()) {
+    let Tag.Compound(m) = cost else return true
+    let Tag.Compound(comps) = m.find("components") else return true
+    for (k, v) in comps {
+        let have = items.component(stack, k.copy()) else return false
+        if not same_value(have, v) {
             return false
         }
     }
@@ -2061,41 +2351,32 @@ fn cost_takes(cost: Tag, stack: Tag, items: ItemCodecs) -> bool {
 
 // `MerchantOffer.isOutOfStock`: its uses at its most or more.
 fn out_of_stock(offer: Tag) -> bool {
-    let m = compound(offer)
-    return number(m, "uses", 0) >= number(m, "maxUses", 4)
+    let Tag.Compound(m) = offer else return false
+    return num_of(m, "uses", 0) >= num_of(m, "maxUses", 4)
 }
 
 // `MerchantOffer.assemble`: what it gives.
 fn sold(offer: Tag) -> Tag {
-    return field(compound(offer), "sell")
+    let Tag.Compound(m) = offer else return Tag.End
+    if let s = m.find("sell") {
+        return s.copy()
+    }
+    return Tag.End
 }
 
 // The offer with its uses up one, `increaseUses`.
 fn used(offer: Tag) -> Tag {
-    var m = compound(offer)
-    let uses = number(m, "uses", 0)
+    var m = if let Tag.Compound(c) = offer { c.copy() } else { JavaHashMap<String, Tag>() }
+    let uses = num_of(m, "uses", 0)
     m.insert(String("uses"), Tag.Int(uses + 1))
     return Tag.Compound(m)
 }
 
-fn compound(t: Tag) -> JavaHashMap<String, Tag> {
-    return match t {
-        Tag.Compound(m) => m.copy(),
-        _ => JavaHashMap<String, Tag>(),
-    }
-}
-
-fn field(m: JavaHashMap<String, Tag>, name: str) -> Tag {
-    return if m.contains(name) { m[name].copy() } else { Tag.End }
-}
-
 // A saved offer's whole number `name`, `default` where it was saved without it, as its codec
 // leaves a default out.
-fn number(m: JavaHashMap<String, Tag>, name: str, default: i32) -> i32 {
-    if not m.contains(name) {
-        return default
-    }
-    return m[name].number_int() ?? default
+fn num_of(m: JavaHashMap<String, Tag>, name: str, default: i32) -> i32 {
+    let val = m.find(name) else return default
+    return val.number_int() ?? default
 }
 
 // `quickMoveStack`, a shift-click on slot `n`, as the menu's kind has it: the stack there, as it
@@ -2148,7 +2429,7 @@ fn quick_move(s: mut Slots, n: usize, items: ItemCodecs, who: Clicker, fx: mut L
         // `SmithingMenu.canMoveIntoInputSlots`: a template, base or addition whose slot's empty.
         var fits = false
         if let here = get(s, n) {
-            fits = (in_property_set(s, "smithing_template", here, items) and get(s, 0) == none) or (in_property_set(s, "smithing_base", here, items) and get(s, 1) == none) or (in_property_set(s, "smithing_addition", here, items) and get(s, 2) == none)
+            fits = (slot_is_empty(s, 0) and in_property_set(s, "smithing_template", here, items)) or (slot_is_empty(s, 1) and in_property_set(s, "smithing_base", here, items)) or (slot_is_empty(s, 2) and in_property_set(s, "smithing_addition", here, items))
         }
         return combiner_quick_move(mut s, n, 3, fits, items, who, mut fx)
     }
@@ -2156,7 +2437,6 @@ fn quick_move(s: mut Slots, n: usize, items: ItemCodecs, who: Clicker, fx: mut L
         return container_quick_move(mut s, n, items, mut fx)
     }
     let original = get(s, n) else return none
-    let worn = equipment_slot_for(original, items)
     var stack: Tag? = some(original.copy())
     var moved = false
     if n == 0 {
@@ -2166,17 +2446,21 @@ fn quick_move(s: mut Slots, n: usize, items: ItemCodecs, who: Clicker, fx: mut L
         moved = move_to(mut s, mut stack, 9, 45, true, items, mut fx)
     } else if n >= 1 and n < 9 {
         moved = move_to(mut s, mut stack, 9, 45, false, items, mut fx)
-    } else if armor_index(worn) >= 0 and get(s, usize.wrap(8 - armor_index(worn))) == none {
-        let pos = usize.wrap(8 - armor_index(worn))
-        moved = move_to(mut s, mut stack, pos, pos + 1, false, items, mut fx)
-    } else if worn == "offhand" and get(s, 45) == none {
-        moved = move_to(mut s, mut stack, 45, 46, false, items, mut fx)
-    } else if n >= 9 and n < 36 {
-        moved = move_to(mut s, mut stack, 36, 45, false, items, mut fx)
-    } else if n >= 36 and n < 45 {
-        moved = move_to(mut s, mut stack, 9, 36, false, items, mut fx)
     } else {
-        moved = move_to(mut s, mut stack, 9, 45, false, items, mut fx)
+        let worn = equipment_slot_for(original, items)
+        let ai = armor_index(worn)
+        if ai >= 0 and slot_is_empty(s, usize.wrap(8 - ai)) {
+            let pos = usize.wrap(8 - ai)
+            moved = move_to(mut s, mut stack, pos, pos + 1, false, items, mut fx)
+        } else if worn == "offhand" and slot_is_empty(s, 45) {
+            moved = move_to(mut s, mut stack, 45, 46, false, items, mut fx)
+        } else if n >= 9 and n < 36 {
+            moved = move_to(mut s, mut stack, 36, 45, false, items, mut fx)
+        } else if n >= 36 and n < 45 {
+            moved = move_to(mut s, mut stack, 9, 36, false, items, mut fx)
+        } else {
+            moved = move_to(mut s, mut stack, 9, 45, false, items, mut fx)
+        }
     }
     if not moved {
         return none
@@ -2190,7 +2474,7 @@ fn quick_move(s: mut Slots, n: usize, items: ItemCodecs, who: Clicker, fx: mut L
         // What's left stays in the slot, shrunk where it is, which tells no one.
         put(mut s, n, stack.copy())
     }
-    if count_of(stack) == count_of(some(original.copy())) {
+    if count_of(stack) == held_count(original) {
         return none
     }
     // The result taken, then what of it didn't fit dropped.
@@ -2244,7 +2528,7 @@ fn registered_cuts(r: Recipes, other: Recipes, input: Tag?, end: i32) -> List<(i
 
 // The places among the stonecutting recipes of those that take a stonecutter's input,
 // `selectByInput`, none for none.
-fn cuts_for(s: Slots) -> List<usize> {
+pub fn cuts_for(s: Slots) -> List<usize> {
     var out = List<usize>()
     let r = s.recipes.copy() else return out
     let input = get(s, 0)
@@ -3052,64 +3336,206 @@ fn beacon_quick_move(s: mut Slots, n: usize, items: ItemCodecs, fx: mut List<Eff
     return some(original)
 }
 
+fn max_for_cached(s: Slots, n: usize, base_bucket: bool, base_max: i32) -> i32 {
+    let bucket = s.kind == FURNACE_MENU and n == 1 and base_bucket
+    let bottle = s.kind == BREWING_MENU and n < 3
+    let lectern = s.kind == LECTERN_MENU and n == 0
+    let slot_max = if (s.kind == INVENTORY_MENU and n >= 5 and n <= 8) or (s.kind == BEACON_MENU and n == 0) or (s.kind == HORSE_MENU and n < 2) or (s.kind == ENCHANTMENT_MENU and n == 0) or bucket or bottle or lectern { 1 } else { 99 }
+    return min(slot_max, base_max)
+}
+
+// Borrows slot `n` directly without copying NBT. Returns its count if it is non-empty,
+// under `slot_lim`, and matches `base` components; otherwise `-1`.
+fn slot_merge_count(s: Slots, n: usize, base: Tag, slot_lim: i32) -> i32 {
+    if s.kind == CRAFTER_MENU and n == s.container.len() + 36 {
+        let t = s.crafted else return -1
+        let c = held_count(t)
+        return if c < slot_lim and same_held_components(base, t) { c } else { -1 }
+    }
+    var inv_n = n
+    if s.kind != INVENTORY_MENU {
+        let size = s.container.len()
+        if n < size {
+            let t = s.container[n] else return -1
+            let c = held_count(t)
+            return if c < slot_lim and same_held_components(base, t) { c } else { -1 }
+        }
+        inv_n = n - size + 9
+    }
+    if inv_n == 0 {
+        let t = s.inv.result else return -1
+        let c = held_count(t)
+        return if c < slot_lim and same_held_components(base, t) { c } else { -1 }
+    }
+    if inv_n <= 4 {
+        let idx = inv_n - 1
+        if idx >= s.inv.crafting.len() { return -1 }
+        let t = s.inv.crafting[idx] else return -1
+        let c = held_count(t)
+        return if c < slot_lim and same_held_components(base, t) { c } else { -1 }
+    }
+    if inv_n <= 8 {
+        let idx = armor_slot(inv_n)
+        if idx >= s.inv.equipment.len() { return -1 }
+        let t = s.inv.equipment[idx] else return -1
+        let c = held_count(t)
+        return if c < slot_lim and same_held_components(base, t) { c } else { -1 }
+    }
+    if inv_n <= 35 {
+        if inv_n >= s.inv.items.len() { return -1 }
+        let t = s.inv.items[inv_n] else return -1
+        let c = held_count(t)
+        return if c < slot_lim and same_held_components(base, t) { c } else { -1 }
+    }
+    if inv_n <= 44 {
+        let idx = inv_n - 36
+        if idx >= s.inv.items.len() { return -1 }
+        let t = s.inv.items[idx] else return -1
+        let c = held_count(t)
+        return if c < slot_lim and same_held_components(base, t) { c } else { -1 }
+    }
+    if inv_n == 45 and OFFHAND < s.inv.equipment.len() {
+        let t = s.inv.equipment[OFFHAND] else return -1
+        let c = held_count(t)
+        return if c < slot_lim and same_held_components(base, t) { c } else { -1 }
+    }
+    return -1
+}
+
+// Borrows slot `n` directly for `PICKUP_ALL`. Returns its count if it matches `c0`
+// and has count `<= max`; otherwise `-1`.
+fn slot_pickup_all_count(s: Slots, n: usize, c0: Tag, max: i32) -> i32 {
+    if s.kind == CRAFTER_MENU and n == s.container.len() + 36 {
+        let h = s.crafted else return -1
+        let c = held_count(h)
+        return if c <= max and same_held_components(c0, h) { c } else { -1 }
+    }
+    var inv_n = n
+    if s.kind != INVENTORY_MENU {
+        let size = s.container.len()
+        if n < size {
+            let h = s.container[n] else return -1
+            let c = held_count(h)
+            return if c <= max and same_held_components(c0, h) { c } else { -1 }
+        }
+        inv_n = n - size + 9
+    }
+    if inv_n == 0 {
+        let h = s.inv.result else return -1
+        let c = held_count(h)
+        return if c <= max and same_held_components(c0, h) { c } else { -1 }
+    }
+    if inv_n <= 4 {
+        let idx = inv_n - 1
+        if idx >= s.inv.crafting.len() { return -1 }
+        let h = s.inv.crafting[idx] else return -1
+        let c = held_count(h)
+        return if c <= max and same_held_components(c0, h) { c } else { -1 }
+    }
+    if inv_n <= 8 {
+        let idx = armor_slot(inv_n)
+        if idx >= s.inv.equipment.len() { return -1 }
+        let h = s.inv.equipment[idx] else return -1
+        let c = held_count(h)
+        return if c <= max and same_held_components(c0, h) { c } else { -1 }
+    }
+    if inv_n <= 35 {
+        if inv_n >= s.inv.items.len() { return -1 }
+        let h = s.inv.items[inv_n] else return -1
+        let c = held_count(h)
+        return if c <= max and same_held_components(c0, h) { c } else { -1 }
+    }
+    if inv_n <= 44 {
+        let idx = inv_n - 36
+        if idx >= s.inv.items.len() { return -1 }
+        let h = s.inv.items[idx] else return -1
+        let c = held_count(h)
+        return if c <= max and same_held_components(c0, h) { c } else { -1 }
+    }
+    if inv_n == 45 and OFFHAND < s.inv.equipment.len() {
+        let h = s.inv.equipment[OFFHAND] else return -1
+        let c = held_count(h)
+        return if c <= max and same_held_components(c0, h) { c } else { -1 }
+    }
+    return -1
+}
+
 // `moveItemStackTo`: `stack` moved into the slots from `start` to before `end`, from the last
 // where `backwards`: onto stacks of it first, where it stacks, then into the first empty slot
 // that takes it. Whether anything moved.
 fn move_to(s: mut Slots, stack: mut Tag?, start: usize, end: usize, backwards: bool, items: ItemCodecs, fx: mut List<Effect>) -> bool {
+    let base = stack.take() else return false
     // Quick moves merge before checking may_place on empty slots.
-    if end <= s.container.len() {
-        if let given = stack {
-            if not s.fits_slot(start, given, items) {
-                return false
-            }
-        }
+    if end <= s.container.len() and not s.fits_slot(start, base, items) {
+        stack = some(base)
+        return false
     }
     var moved = false
+    let orig_count = held_count(base)
+    var s_count = orig_count
     let first = i32.wrap(start)
     let last = i32.wrap(end)
+    let step = if backwards { -1 } else { 1 }
     var dest = if backwards { last - 1 } else { first }
-    if stackable(stack, items) {
-        while stack != none and within(dest, first, last, backwards) {
+    let base_max = items.max_stack_size(base)
+    let base_bucket = s.kind == FURNACE_MENU and held_item_is(base, "minecraft:bucket")
+    if base_max > 1 and not damaged(base, items) {
+        while s_count > 0 and within(dest, first, last, backwards) {
             let d = usize.wrap(dest)
-            let target = get(s, d)
-            // Vanilla doesn't ask `mayPlace` here, but no slot of its own holds what it refuses.
-            if target != none and not s.shut(d, false) and same_components(stack, target) {
-                let t = target.copy() ?? Tag.End
-                let total = count_of(target) + count_of(stack)
-                let max = max_for(s, d, t, items)
-                if total <= max {
-                    stack = none
-                    put(mut s, d, with_count(t, total))
-                    changed(mut s, d, items, mut fx)
-                    moved = true
-                } else if count_of(target) < max {
-                    let given = stack.copy() ?? Tag.End
-                    stack = with_count(given, count_of(stack) - (max - count_of(target)))
-                    put(mut s, d, with_count(t, max))
-                    changed(mut s, d, items, mut fx)
-                    moved = true
+            if not s.shut(d, false) {
+                let slot_lim = max_for_cached(s, d, base_bucket, base_max)
+                let t_count = slot_merge_count(s, d, base, slot_lim)
+                if t_count >= 0 {
+                    if let t = get(s, d) {
+                        let total = t_count + s_count
+                        if total <= slot_lim {
+                            s_count = 0
+                            put(mut s, d, with_count(t, total))
+                            changed(mut s, d, items, mut fx)
+                            moved = true
+                            break
+                        } else {
+                            s_count -= slot_lim - t_count
+                            put(mut s, d, with_count(t, slot_lim))
+                            changed(mut s, d, items, mut fx)
+                            moved = true
+                        }
+                    }
                 }
             }
-            dest += if backwards { -1 } else { 1 }
+            dest += step
         }
     }
-    if stack != none {
+    if s_count > 0 {
         dest = if backwards { last - 1 } else { first }
         while within(dest, first, last, backwards) {
             let d = usize.wrap(dest)
-            let given = stack.copy() ?? Tag.End
-            if get(s, d) == none and may_place(s, d, given, items) {
-                let max = max_for(s, d, given, items)
-                let take = min(count_of(stack), max)
-                let left = count_of(stack) - take
-                stack = with_count(given, left)
-                set_by_player(mut s, d, with_count(given, take), none, items, mut fx)
+            if slot_is_empty(s, d) and may_place(s, d, base, items) {
+                let slot_lim = max_for_cached(s, d, base_bucket, base_max)
+                let take = min(s_count, slot_lim)
+                let left = s_count - take
+                if take == orig_count and left <= 0 {
+                    set_by_player(mut s, d, some(base), none, items, mut fx)
+                    changed(mut s, d, items, mut fx)
+                    stack = none
+                    return true
+                }
+                let placed = if take == orig_count { some(base.copy()) } else { with_count(base, take) }
+                s_count = left
+                set_by_player(mut s, d, placed, none, items, mut fx)
                 changed(mut s, d, items, mut fx)
                 moved = true
                 break
             }
-            dest += if backwards { -1 } else { 1 }
+            dest += step
         }
+    }
+    if s_count <= 0 {
+        stack = none
+    } else if s_count == orig_count {
+        stack = some(base)
+    } else {
+        stack = with_count(base, s_count)
     }
     return moved
 }
@@ -3163,6 +3589,26 @@ fn safe_take(s: mut Slots, n: usize, amount: i32, items: ItemCodecs, who: Clicke
 pub fn can_pick_up(inv: Inventory, stack: Tag, items: ItemCodecs, who: Clicker) -> bool {
     if who.infinite or free_slot(inv) >= 0 { return true }
     return not damaged(stack, items) and room_for(inv, stack, items, who) >= 0
+}
+
+/// The count that would stay on the ground before item_pickup handlers run, or
+/// none when the player cannot pick up any. Use the same insertion rules for
+/// partial stacks, including the selected slot, the offhand and item components.
+pub fn pickup_remaining(inv: Inventory, stack: Tag, items: ItemCodecs, who: Clicker) -> i32? {
+    if not can_pick_up(inv, stack, items, who) { return none }
+    if who.infinite { return some(0) }
+    let count = held_count(stack)
+    if count <= min(99, items.max_stack_size(stack)) {
+        // One item already fits. For a larger stack, a single free inventory
+        // slot is enough. Check without copying the contents of any slot.
+        if count == 1 { return some(0) }
+        for n in 9usize..45 {
+            if inv.menu_slot_is_empty(n) { return some(0) }
+        }
+    }
+    var preview = inv.copy()
+    let (left, _) = pick_up(mut preview, stack, items, who)
+    return some(left)
 }
 
 /// `Inventory.add(stack)`, as a player picking an item up adds it: how many of it are left, and
@@ -3747,11 +4193,39 @@ pub fn add_item(inv: mut Inventory, stack: Tag, items: ItemCodecs, who: Clicker)
 /// `Inventory.contains(stack)`: whether a slot of the inventory, its armor or its offhand holds
 /// the same item with the same components (CAL-142).
 pub fn contains_like(inv: Inventory, stack: Tag) -> bool {
-    let wanted = some(stack.copy())
-    for n in 5usize..46 {
-        let here = inv.menu_slot(n)
-        if here != none and same_item(here, wanted) and same_components(here, wanted) {
-            return true
+    let eq_len = inv.equipment.len()
+    for n in 5usize..9 {
+        let idx = armor_slot(n)
+        if idx < eq_len {
+            if let here = inv.equipment[idx] {
+                if same_held_components(here, stack) {
+                    return true
+                }
+            }
+        }
+    }
+    let items_len = inv.items.len()
+    let main_end = if items_len < 36usize { items_len } else { 36usize }
+    for idx in 9usize..main_end {
+        if let here = inv.items[idx] {
+            if same_held_components(here, stack) {
+                return true
+            }
+        }
+    }
+    let hot_end = if items_len < 9usize { items_len } else { 9usize }
+    for idx in 0usize..hot_end {
+        if let here = inv.items[idx] {
+            if same_held_components(here, stack) {
+                return true
+            }
+        }
+    }
+    if OFFHAND < eq_len {
+        if let here = inv.equipment[OFFHAND] {
+            if same_held_components(here, stack) {
+                return true
+            }
         }
     }
     return false
@@ -3831,15 +4305,18 @@ fn add_resource(inv: mut Inventory, slot: usize, stack: Tag, count: i32, items: 
 // `getSlotWithRemainingSpace`: the inventory's slot, by its own index, with a stack `stack`
 // stacks onto with room: the held one, the offhand's, then the rest in order; else -1.
 fn room_for(inv: Inventory, stack: Tag, items: ItemCodecs, who: Clicker) -> i32 {
-    let given = some(stack.copy())
-    if who.selected >= 0 and who.selected < 9 and has_room(inv.menu_slot(menu_of(usize.wrap(who.selected))), given, items) {
-        return who.selected
+    if who.selected >= 0 and who.selected < 9 {
+        let m = menu_of(usize.wrap(who.selected))
+        if not inv.menu_slot_is_empty(m) and has_room_held(inv.menu_slot(m), stack, items) {
+            return who.selected
+        }
     }
-    if has_room(inv.menu_slot(45), given, items) {
+    if not inv.menu_slot_is_empty(45) and has_room_held(inv.menu_slot(45), stack, items) {
         return 40
     }
     for i in 0..36 {
-        if has_room(inv.menu_slot(menu_of(usize.wrap(i))), given, items) {
+        let m = menu_of(usize.wrap(i))
+        if not inv.menu_slot_is_empty(m) and has_room_held(inv.menu_slot(m), stack, items) {
             return i
         }
     }
@@ -3847,15 +4324,26 @@ fn room_for(inv: Inventory, stack: Tag, items: ItemCodecs, who: Clicker) -> i32 
 }
 
 // `hasRemainingSpaceForItem`.
-fn has_room(here: Tag?, stack: Tag?, items: ItemCodecs) -> bool {
+fn has_room_held(here: Tag?, stack: Tag, items: ItemCodecs) -> bool {
     let h = here else return false
-    return same_components(here, stack) and stackable(here, items) and count_of(here) < min(99, items.max_stack_size(h))
+    if not same_held_item(h, stack) {
+        return false
+    }
+    let count = held_count(h)
+    if count >= 99 {
+        return false
+    }
+    if not same_held_components(h, stack) {
+        return false
+    }
+    let max = items.max_stack_size(h)
+    return max > 1 and count < min(99, max) and not damaged(h, items)
 }
 
 // `getFreeSlot`: the first empty slot of the inventory's 36, or -1.
 fn free_slot(inv: Inventory) -> i32 {
     for i in 0..36 {
-        if inv.menu_slot(menu_of(usize.wrap(i))) == none {
+        if inv.menu_slot_is_empty(menu_of(usize.wrap(i))) {
             return i
         }
     }
@@ -3904,6 +4392,81 @@ pub fn of_inventory(s: Slots, n: usize) -> bool {
         return n >= s.container.len()
     }
     return n >= 5 and n <= 45
+}
+
+fn slot_is_empty(s: Slots, n: usize) -> bool {
+    if s.kind == CRAFTER_MENU and n == s.container.len() + 36 {
+        return s.crafted == none
+    }
+    if s.kind != INVENTORY_MENU {
+        let size = s.container.len()
+        if n < size {
+            return s.container[n] == none
+        }
+        return s.inv.menu_slot_is_empty(n - size + 9)
+    }
+    return s.inv.menu_slot_is_empty(n)
+}
+
+fn tag_has_pick(t: Tag?) -> bool {
+    let Tag.Compound(m) = t else return false
+    return m.contains(PICKED)
+}
+
+fn inv_slot_has_pick(inv: Inventory, n: usize) -> bool {
+    if n == 0 {
+        return tag_has_pick(inv.result)
+    }
+    if n <= 4 {
+        let idx = n - 1
+        return idx < inv.crafting.len() and tag_has_pick(inv.crafting[idx])
+    }
+    if n <= 8 {
+        let idx = armor_slot(n)
+        return idx < inv.equipment.len() and tag_has_pick(inv.equipment[idx])
+    }
+    if n <= 35 {
+        return n < inv.items.len() and tag_has_pick(inv.items[n])
+    }
+    if n <= 44 {
+        let idx = n - 36
+        return idx < inv.items.len() and tag_has_pick(inv.items[idx])
+    }
+    return n == 45 and OFFHAND < inv.equipment.len() and tag_has_pick(inv.equipment[OFFHAND])
+}
+
+fn slot_has_pick(s: Slots, n: usize) -> bool {
+    if s.kind == CRAFTER_MENU and n == s.container.len() + 36 {
+        return tag_has_pick(s.crafted)
+    }
+    if s.kind != INVENTORY_MENU {
+        let size = s.container.len()
+        if n < size {
+            return tag_has_pick(s.container[n])
+        }
+        return inv_slot_has_pick(s.inv, n - size + 9)
+    }
+    return inv_slot_has_pick(s.inv, n)
+}
+
+fn effect_has_pick(e: Effect) -> bool {
+    return match e {
+        Effect.Grid(_, made) => tag_has_pick(made),
+        Effect.Equip(_, old, now) => tag_has_pick(old) or tag_has_pick(now),
+        Effect.Placed(_, now) => tag_has_pick(now),
+        Effect.Crafted(_, grid) => {
+            for t in grid {
+                if tag_has_pick(t) {
+                    return true
+                }
+            }
+            false
+        },
+        Effect.Input(old, now) => tag_has_pick(old) or tag_has_pick(now),
+        Effect.Brewed(stack) => tag_has_pick(stack),
+        Effect.Anviled(_, input) => tag_has_pick(input),
+        _ => false,
+    }
 }
 
 fn get(s: Slots, n: usize) -> Tag? {
@@ -4167,35 +4730,19 @@ fn equippable_in(stack: Tag, worn: str, items: ItemCodecs) -> bool {
 fn equippable_by(stack: Tag, worn: str, entity: String, items: ItemCodecs) -> bool {
     let found = items.component(stack, String("minecraft:equippable")) else return false
     let Tag.Compound(e) = found else return false
-    if not e.contains("slot") {
+    let Tag.Str(slot) = e.find("slot") else return false
+    if slot != worn {
         return false
     }
-    let slot = match e["slot"] {
-        Tag.Str(s) => s.copy(),
-        _ => return false,
-    }
-    if slot != String(worn) {
-        return false
-    }
-    if not e.contains("allowed_entities") {
-        return true
-    }
-    return items.wearer_allowed(e["allowed_entities"], entity)
+    let allowed = e.find("allowed_entities") else return true
+    return items.wearer_allowed(allowed, entity)
 }
 
 // `getEquipmentSlotForItem` for a player: its `equippable`'s slot, else the main hand.
 pub fn equipment_slot_for(stack: Tag, items: ItemCodecs) -> String {
-    if let found = items.component(stack, String("minecraft:equippable")) {
-        match found {
-            Tag.Compound(e) => {
-                if e.contains("slot") {
-                    match e["slot"] {
-                        Tag.Str(s) => return s.copy(),
-                        _ => {},
-                    }
-                }
-            },
-            _ => {},
+    if let Tag.Compound(e) = items.component(stack, String("minecraft:equippable")) {
+        if let Tag.Str(s) = e.find("slot") {
+            return s.copy()
         }
     }
     return String("mainhand")
@@ -4215,7 +4762,7 @@ fn worn_name(n: usize) -> str {
 // slot (D521), a furnace's fuel slot a bucket (CAL-336), the rest 99, and no slot more than the
 // stack stacks to.
 fn max_for(s: Slots, n: usize, stack: Tag, items: ItemCodecs) -> i32 {
-    let bucket = s.kind == FURNACE_MENU and n == 1 and item_of(some(stack.copy())) == "minecraft:bucket"
+    let bucket = s.kind == FURNACE_MENU and n == 1 and held_item_is(stack, "minecraft:bucket")
     // A brewing stand's bottles' slots, `PotionSlot.getMaxStackSize` (CAL-337).
     let bottle = s.kind == BREWING_MENU and n < 3
     // A lectern's, `bookAccess.getMaxStackSize` (CAL-1341).
@@ -4227,18 +4774,14 @@ fn max_for(s: Slots, n: usize, stack: Tag, items: ItemCodecs) -> i32 {
 // `canItemQuickReplace(slot, stack, true)`: an empty slot, or one with the same stack, no more
 // than it stacks to.
 fn quick_replaces(here: Tag?, stack: Tag, items: ItemCodecs) -> bool {
-    if here == none {
-        return true
-    }
-    let given = some(stack.copy())
-    return same_components(given, here) and count_of(here) <= items.max_stack_size(stack)
+    let h = here else return true
+    return same_held_components(stack, h) and held_count(h) <= items.max_stack_size(stack)
 }
 
 // `getQuickCraftPlaceCount`.
 fn place_count(slots: i32, kind: i32, stack: Tag, items: ItemCodecs) -> i32 {
-    let given = some(stack.copy())
     if kind == 0 {
-        return count_of(given) / slots
+        return held_count(stack) / slots
     }
     if kind == 1 {
         return 1
@@ -4246,7 +4789,7 @@ fn place_count(slots: i32, kind: i32, stack: Tag, items: ItemCodecs) -> i32 {
     if kind == 2 {
         return items.max_stack_size(stack)
     }
-    return count_of(given)
+    return held_count(stack)
 }
 
 // `isStackable`: more than one to a stack, and not a damaged one.
@@ -4257,18 +4800,47 @@ fn stackable(stack: Tag?, items: ItemCodecs) -> bool {
 
 // `isDamaged`: damageable, `max_damage` and `damage` and not `unbreakable`, with damage.
 fn damaged(stack: Tag, items: ItemCodecs) -> bool {
-    let max = match items.component(stack, String("minecraft:max_damage")) {
-        some(Tag.Int(n)) => n,
-        _ => return false,
+    let Tag.Compound(m) = stack else return false
+    var damage = 0
+    var has_patch_damage = false
+    if let Tag.Compound(patch) = m.find("components") {
+        if let d = patch.find("minecraft:damage") {
+            let Tag.Int(n) = d else return false
+            if n <= 0 {
+                return false
+            }
+            damage = n
+            has_patch_damage = true
+        } else if not patch.is_empty() and patch.contains("!minecraft:damage") {
+            return false
+        }
     }
-    if items.component(stack, String("minecraft:unbreakable")) != none {
+    if not has_patch_damage {
+        // Every vanilla item default has either no `minecraft:damage` or `0`, so only
+        // plugin default overrides can yield a positive default `minecraft:damage`.
+        let regs = items.item_registries()
+        let ext = regs.value.item_extensions else return false
+        if ext.value.defaults.is_empty() {
+            return false
+        }
+        let Tag.Str(id) = m.find("id") else return false
+        if not ext.value.defaults.contains(id) {
+            return false
+        }
+        let Tag.Int(d) = items.component(stack, String("minecraft:damage")) else return false
+        if d <= 0 {
+            return false
+        }
+        damage = d
+    }
+    if damage <= 0 {
         return false
     }
-    let damage = match items.component(stack, String("minecraft:damage")) {
-        some(Tag.Int(n)) => n,
-        _ => return false,
+    let Tag.Int(max) = items.component(stack, String("minecraft:max_damage")) else return false
+    if max <= 0 {
+        return false
     }
-    return min(greater(damage, 0), max) > 0
+    return items.component(stack, String("minecraft:unbreakable")) == none
 }
 
 /// A stack's count, 0 for nothing, 1 where `ItemStack.CODEC` wrote none.
@@ -4280,13 +4852,10 @@ pub fn count_of(stack: Tag?) -> i32 {
 // `count_of` a stack that's there.
 fn held_count(stack: Tag) -> i32 {
     let Tag.Compound(m) = stack else return 0
-    if not m.contains("count") {
-        return 1
+    if let Tag.Int(n) = m.find("count") {
+        return n
     }
-    return match m["count"] {
-        Tag.Int(n) => n,
-        _ => 1,
-    }
+    return 1
 }
 
 /// `ItemStack.EMPTY` where a stack must be given, as a piglin throws it (CAL-752): a compound
@@ -4297,17 +4866,12 @@ pub fn empty_stack() -> Tag {
 
 /// Whether `stack` is nothing, `ItemStack.isEmpty`: no count, no item, or air (CAL-752).
 pub fn is_empty_stack(stack: Tag) -> bool {
-    if count_of(some(stack.copy())) <= 0 {
+    if held_count(stack) <= 0 {
         return true
     }
     let Tag.Compound(m) = stack else return true
-    if not m.contains("id") {
-        return true
-    }
-    return match m["id"] {
-        Tag.Str(name) => name == "minecraft:air",
-        _ => true,
-    }
+    let Tag.Str(name) = m.find("id") else return true
+    return name == "minecraft:air"
 }
 
 // `copyWithCount`: `stack` with `n` of it, nothing for none.
@@ -4324,13 +4888,20 @@ pub fn with_count(stack: Tag, n: i32) -> Tag? {
 
 fn item_is_air(s: Tag) -> bool {
     let Tag.Compound(m) = s else return true
-    if not m.contains("id") {
-        return true
-    }
-    return match m["id"] {
-        Tag.Str(id) => id == "minecraft:air",
-        _ => true,
-    }
+    let Tag.Str(id) = m.find("id") else return true
+    return id == "minecraft:air"
+}
+
+fn held_item(s: Tag) -> String {
+    let Tag.Compound(m) = s else return String("minecraft:air")
+    let Tag.Str(id) = m.find("id") else return String("minecraft:air")
+    return id.copy()
+}
+
+fn held_item_is(s: Tag, expected: str) -> bool {
+    let Tag.Compound(m) = s else return expected == "minecraft:air"
+    let Tag.Str(id) = m.find("id") else return expected == "minecraft:air"
+    return id == expected
 }
 
 // `ItemStack.isSameItem`: the same item, nothing being air.
@@ -4365,34 +4936,93 @@ pub fn same_components(a: Tag?, b: Tag?) -> bool {
 /// Compare borrowed stacks without copying their NBT into optionals. A missing
 /// stack, like a non-compound tag, is air with an empty component patch.
 pub fn same_held_components(sa: Tag, sb: Tag) -> bool {
-    if not same_held_item(sa, sb) {
+    let Tag.Compound(ma) = sa else {
+        let Tag.Compound(mb) = sb else return true
+        if let Tag.Str(ib) = mb.find("id") {
+            if ib != "minecraft:air" { return false }
+        }
+        if not same_inactive(sa, sb) { return false }
+        if let cb = mb.find("components") {
+            return match cb {
+                Tag.Compound(m) => m.is_empty(),
+                _ => false,
+            }
+        }
+        return true
+    }
+    let Tag.Compound(mb) = sb else {
+        if let Tag.Str(ia) = ma.find("id") {
+            if ia != "minecraft:air" { return false }
+        }
+        if not same_inactive(sa, sb) { return false }
+        if let ca = ma.find("components") {
+            return match ca {
+                Tag.Compound(m) => m.is_empty(),
+                _ => false,
+            }
+        }
+        return true
+    }
+    var seen_a: usize = 0
+    var seen_b: usize = 0
+    if let Tag.Str(ia) = ma.find("id") {
+        seen_a += 1
+        if let Tag.Str(ib) = mb.find("id") {
+            seen_b += 1
+            if ia != ib { return false }
+        } else if ia != "minecraft:air" {
+            return false
+        }
+    } else if let Tag.Str(ib) = mb.find("id") {
+        seen_b += 1
+        if ib != "minecraft:air" { return false }
+    }
+    var comp_ok = true
+    if let ca = ma.find("components") {
+        seen_a += 1
+        if let cb = mb.find("components") {
+            seen_b += 1
+            comp_ok = same_patch(ca, cb)
+        } else {
+            comp_ok = match ca {
+                Tag.Compound(m) => m.is_empty(),
+                _ => false,
+            }
+        }
+    } else if let cb = mb.find("components") {
+        seen_b += 1
+        comp_ok = match cb {
+            Tag.Compound(m) => m.is_empty(),
+            _ => false,
+        }
+    }
+    if not comp_ok {
         return false
     }
-    if not same_inactive(sa, sb) { return false }
-    if let Tag.Compound(ma) = sa {
-        if let ca = ma.find("components") {
-            if let Tag.Compound(mb) = sb {
-                if let cb = mb.find("components") {
-                    return same_patch(ca, cb)
-                }
-            }
-            return same_patch(ca, Tag.Compound(JavaHashMap<String, Tag>()))
-        }
+    if ma.len() > seen_a and ma.contains("count") {
+        seen_a += 1
     }
-    if let Tag.Compound(mb) = sb {
-        if let cb = mb.find("components") {
-            return same_patch(Tag.Compound(JavaHashMap<String, Tag>()), cb)
-        }
+    if mb.len() > seen_b and mb.contains("count") {
+        seen_b += 1
+    }
+    if ma.len() > seen_a or mb.len() > seen_b {
+        return same_inactive(sa, sb)
     }
     return true
 }
 
 /// `ItemStack.matches`: the same item with the same components and count, or nothing for both.
 pub fn same_stack(a: Tag?, b: Tag?) -> bool {
-    if a == none and b == none {
-        return true
+    if let sa = a {
+        if let sb = b {
+            return held_count(sa) == held_count(sb) and same_held_components(sa, sb)
+        }
+        return held_count(sa) == 0 and same_held_components(sa, Tag.End)
     }
-    return count_of(a) == count_of(b) and same_components(a, b)
+    if let sb = b {
+        return held_count(sb) == 0 and same_held_components(Tag.End, sb)
+    }
+    return true
 }
 
 // `same_stack` of `kept` and a stack that's there, `saved`, which may have its `Slot` with it.
@@ -4405,14 +5035,7 @@ fn same_saved(kept: Tag?, saved: Tag) -> bool {
 // throws among them (CAL-752).
 fn item_of(stack: Tag?) -> String {
     let s = stack else return String("minecraft:air")
-    let Tag.Compound(m) = s else return String("minecraft:air")
-    if not m.contains("id") {
-        return String("minecraft:air")
-    }
-    return match m["id"] {
-        Tag.Str(i) => i.copy(),
-        _ => String("minecraft:air"),
-    }
+    return held_item(s)
 }
 
 // A count off the network, as `ByteBufCodecs.readCount` reads it for a hash map or a hash set:
@@ -4503,7 +5126,7 @@ pub fn place_recipe(s: mut Slots, placing: Placing, recipe: usize, fits: bool, u
 }
 
 fn place_marked_recipe(s: mut Slots, placing: Placing, recipe: usize, fits: bool, use_max: bool, allow_drop: bool, items: ItemCodecs, who: Clicker, fx: mut List<Effect>) -> BookPlaced {
-    mark_slot_picks(mut s)
+    let had_picks = mark_slot_picks(mut s) or s.stacked != none
     let table = s.kind == CRAFTING_MENU
     if table {
         s.placing = true
@@ -4514,46 +5137,81 @@ fn place_marked_recipe(s: mut Slots, placing: Placing, recipe: usize, fits: bool
         // `slotChangedCraftingGrid` with the recipe as its hint, whose `matches` throws where
         // it isn't a crafting recipe.
         if not fits {
-            collect_slot_picks(mut s, mut fx)
+            if had_picks or s.stacked != none {
+                collect_slot_picks(mut s, mut fx)
+            }
             return BookPlaced.Threw
         }
         craft_with(mut s, some(recipe), items, mut fx)
     }
-    collect_slot_picks(mut s, mut fx)
+    if had_picks or s.stacked != none {
+        collect_slot_picks(mut s, mut fx)
+    }
     return placed
 }
 
 // Each bundle's selected item marked on its stack across `s`, so moves keep it (CAL-748, CAL-1420).
-fn mark_slot_picks(s: mut Slots) {
-    for n in 0..s.count() {
-        let i = bundle_pick(s, n)
-        if i >= 0 {
-            if let stack = get(s, n) {
-                retag(mut s, n, some(marked_pick(stack, i)))
+fn mark_slot_picks(s: mut Slots) -> bool {
+    var any = false
+    let total = s.count()
+    for n in 0..total {
+        if let k = inventory_slot(s, n) {
+            let i = s.inv.bundle_pick(k)
+            if i >= 0 {
+                any = true
+                if let stack = get(s, n) {
+                    retag(mut s, n, some(marked_pick(stack, i)))
+                }
+            } else if slot_has_pick(s, n) {
+                any = true
+            }
+        } else if slot_has_pick(s, n) {
+            any = true
+            let i = bundle_pick(s, n)
+            if i >= 0 {
+                if let stack = get(s, n) {
+                    retag(mut s, n, some(marked_pick(stack, i)))
+                }
             }
         }
     }
+    return any
 }
 
 // The marks taken off each stack across `s` and `fx`, each kept beside the stack it's on now
 // (CAL-748, CAL-1420).
 fn collect_slot_picks(s: mut Slots, fx: mut List<Effect>) {
-    for n in 0..s.count() {
-        var index = -1
-        if let stack = get(s, n) {
-            let (bare, i) = unpicked(stack)
-            if i >= 0 {
-                retag(mut s, n, some(bare))
-                index = i
+    let total = s.count()
+    for n in 0..total {
+        if slot_has_pick(s, n) {
+            var index = -1
+            if let stack = get(s, n) {
+                let (bare, i) = unpicked(stack)
+                if i >= 0 {
+                    retag(mut s, n, some(bare))
+                    index = i
+                }
             }
+            set_pick(mut s, n, index)
+        } else if let k = inventory_slot(s, n) {
+            s.inv.forget_pick(k)
         }
-        set_pick(mut s, n, index)
     }
-    var plain = List<Effect>()
+    var any_fx_pick = false
     for e in fx {
-        plain.push(unpicked_effect(e.copy()))
+        if effect_has_pick(e) {
+            any_fx_pick = true
+            break
+        }
     }
-    fx = plain
+    if any_fx_pick {
+        var plain = List<Effect>()
+        plain.reserve(fx.len())
+        for e in fx {
+            plain.push(unpicked_effect(e.copy()))
+        }
+        fx = plain
+    }
 }
 
 struct CraftingDemand {
@@ -4605,7 +5263,7 @@ pub fn transfer_crafting(s: mut Slots, moves: List<u8>, use_max: bool, items: It
     if not use_max { sets = 1 }
 
     var trial = s.copy()
-    mark_slot_picks(mut trial)
+    _ = mark_slot_picks(mut trial)
     var result = List<Tag?>()
     for demand in demands {
         if let d = demand {
@@ -4888,7 +5546,7 @@ fn clear_grid(s: mut Slots, items: ItemCodecs, who: Clicker, fx: mut List<Effect
 fn grid_fits_back(s: Slots, inputs: List<usize>, items: ItemCodecs, who: Clicker) -> bool {
     var free: usize = 0
     for i in 0usize..36 {
-        if s.inv.menu_slot(menu_of(i)) == none {
+        if s.inv.menu_slot_is_empty(menu_of(i)) {
             free += 1
         }
     }
@@ -5151,16 +5809,10 @@ fn cartography_quick_move(s: mut Slots, n: usize, items: ItemCodecs, who: Clicke
 
 // The stack's map ID, its `map_id` component, where it has one.
 fn map_number(stack: Tag?) -> i32? {
-    let s = stack.copy() ?? Tag.End
-    let Tag.Compound(m) = s else return none
-    if not m.contains("components") {
-        return none
-    }
-    let Tag.Compound(patch) = m["components"] else return none
-    if not patch.contains("minecraft:map_id") {
-        return none
-    }
-    return patch["minecraft:map_id"].number_int()
+    let Tag.Compound(m) = stack else return none
+    let Tag.Compound(patch) = m.find("components") else return none
+    let id = patch.find("minecraft:map_id") else return none
+    return id.number_int()
 }
 
 // What a bundle holds, `BundleContents.Mutable` (CAL-446): its stacks, the first in front, as
@@ -5390,6 +6042,9 @@ pub fn select_bundle_item(s: mut Slots, slot: i32, index: i32, items: ItemCodecs
 pub fn bundle_pick(s: Slots, n: usize) -> i32 {
     if let k = inventory_slot(s, n) {
         return s.inv.bundle_pick(k)
+    }
+    if not slot_has_pick(s, n) {
+        return -1
     }
     return kept_pick(get(s, n))
 }

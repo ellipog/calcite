@@ -6,12 +6,13 @@ module test.plugin_own_effects
 import nbt.tag.{Tag}
 import plugin.abi_v1.{REGISTRY_MOB_EFFECT}
 import plugin.net_hooks.{ConnHooks, NetHooks}
-import protocol.wire.{Writer}
+import protocol.common.{ClientboundUpdateTags}
+import protocol.wire.{Reader, Writer}
 import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand, ClientboundRemoveMobEffect, ClientboundUpdateMobEffect}
 import protocol.state.{State}
 import resources.identifier.{Identifier}
 import registry.registry.{Tag as RegistryTag}
-import server.client_ids.{client_packet}
+import server.client_ids.{client_packet, filters_packet}
 import server.configuration.{update_tags}
 import std.env.{variable}
 import plugin.loader.{PluginHost}
@@ -118,6 +119,12 @@ fn clients() {
     var modded = ConnHooks()
     assert(modded.remap.set(REGISTRY_MOB_EFFECT, [ours, 0, 0, 0, 90, 0, 0, 0]) == 0)
     assert(told(modded, h, ours) == [90, 90], "a client with the mod wasn't told")
+    // One a plugin built is its own to send: only its ID is the client's.
+    for id in [ClientboundUpdateMobEffect.id(State.Play), ClientboundRemoveMobEffect.id(State.Play)] {
+        let built = packet(id, [5, ours, 0, 20, 7])
+        assert(client_packet(ConnHooks(), h, State.Play, built.copy(), none, none, plugins_own: true)! == built, "a plugin's own packet was left out or changed")
+        assert(client_packet(modded, h, State.Play, built, none, none, plugins_own: true)! == packet(id, [5, 90, 0, 20, 7]), "a plugin's own packet kept the server's ID")
+    }
     // One that has another mod's effects only.
     assert(told(modded, h, ours + 1) == [-1, -1], "an effect past the mapping was told")
     var everyone = NetHooks { own_effects: u32.wrap(first) }
@@ -272,14 +279,28 @@ pub fn main() {
     let change = modifier_id(String("probe:effect.heavy"))
     got.push("changes {changed.modifier_amount(0u32, change) ?? 0.0}, saved {loaded.modifier_amount(0u32, change) != none}")
 
-    // A tag that names one is sent without it.
+    // A tag that names one is sent without it to a client that doesn't know it.
     var tagged = load_vanilla_data().registries.value.copy()
     let at = tagged.find_builtin(String("mob_effect"))!
     tagged.builtin[at].tags.push(RegistryTag { name: Identifier.parse("test:some")!, values: [0, first] })
-    for r in update_tags(tagged).registries {
-        if r.registry.path != "mob_effect" { continue }
-        for s in r.tags {
-            if s.name.path == "some" { got.push("tagged {s.ids}") }
+    let sent = update_tags(tagged)
+    let filtered = NetHooks { own_effects: u32.wrap(first) }
+    var modded = ConnHooks()
+    assert(modded.remap.set(REGISTRY_MOB_EFFECT, [u8.wrap(first), 0, 0, 0, 90, 0, 0, 0]) == 0)
+    for state in [State.Configuration, State.Play] {
+        for c in [ConnHooks(), modded.copy()] {
+            var w = Writer.new()
+            w.varint(ClientboundUpdateTags.id(state))
+            sent.write(mut w)
+            assert(filters_packet(filtered, none, state, ClientboundUpdateTags.id(state)), "the tags pass the filter by")
+            var read = Reader.new(client_packet(c, filtered, state, w.into_bytes(), none, none)!)
+            _ = read.varint()!
+            for r in ClientboundUpdateTags.read(mut read)!.registries {
+                if r.registry.path != "mob_effect" { continue }
+                for s in r.tags {
+                    if s.name.path == "some" { got.push("tagged {s.ids}") }
+                }
+            }
         }
     }
     stopped(mut rig)
@@ -302,5 +323,8 @@ pub fn main() {
         "vanilla's the same true",
         "changes 4.0, saved false",
         "tagged [0]",
+        "tagged [0, 90]",
+        "tagged [0]",
+        "tagged [0, 90]",
     ])
 }

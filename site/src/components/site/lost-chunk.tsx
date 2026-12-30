@@ -14,6 +14,7 @@ import { useEffect, useRef, useState } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import { useLocale } from '@/components/locale-provider';
 import { surface, type Surface } from '@/lib/dither/canvas';
+import { live, onTheme } from '@/lib/dither/ink';
 import { still } from '@/lib/dither/motion';
 import { drawSlab, H, D, Slab, Step, type View } from '@/lib/brand/slab';
 import { t } from '@/lib/i18n/client-en';
@@ -124,7 +125,7 @@ export function LostChunk({ className }: { className?: string }) {
 		let raf = 0, last = -1, shown = -1, was = -1;
 		const paint = () => {
 			drawSlab(w, view, bits, st, pr);
-			const { cols, rows } = view, u = S.u32, ww = Math.min(cols, S.cols), hh = Math.min(rows, S.rows), ink = 0xffd03818;
+			const { cols, rows } = view, u = S.u32, ww = Math.min(cols, S.cols), hh = Math.min(rows, S.rows), ink = live().ink32;
 			for (let y = 0; y < hh; y++) for (let x = 0; x < ww; x++) u[y * S.cols + x] = bits[y * cols + x] ? ink : 0;
 			S.flush();
 		};
@@ -153,7 +154,12 @@ export function LostChunk({ className }: { className?: string }) {
 			else paint();
 		};
 		raf = requestAnimationFrame(frame);
-		return () => cancelAnimationFrame(raf);
+		// a face is shaded the other way in the other theme
+		const untheme = onTheme(paint);
+		return () => {
+			untheme();
+			cancelAnimationFrame(raf);
+		};
 	}, [lay, run]);
 
 	const v = lay?.view, at = place ? `${signed(place.x)}, ${signed(place.z)}` : '';

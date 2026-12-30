@@ -5,20 +5,22 @@ module protocol.compression
 
 import protocol.wire.{DecodeError, Reader}
 import std.memory.{uninit}
-import std.zlib.{Format, Error, adler32, decompress_into}
+import std.zlib.{Format, Error, adler32, crc32, decompress_into}
 
 extern "C" {
     fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
     fn memmove(to: *u8, from: *const u8, n: usize) -> *u8
+    fn memset(to: *u8, val: i32, n: usize) -> *u8
 }
 
 /// The longest a packet can be before compression, in either direction.
 pub const MAX_UNCOMPRESSED: usize = 8388608
+const MAX_DEFLATE_BYTES: usize = 536870912
 
 const DYN_MIN: usize = 2048
 const BLOCK_MAX_BYTES: usize = 131072
 const SEQ_CAP: usize = 32768
-const HASH_SLOTS: usize = 4096
+const HASH_SLOTS: usize = 8192
 
 const REV8: [u8; 256] = [
     0u8, 128u8, 64u8, 192u8, 32u8, 160u8, 96u8, 224u8, 16u8, 144u8, 80u8, 208u8, 48u8, 176u8, 112u8, 240u8,
@@ -213,39 +215,55 @@ const DIST_CODE_LUT: [u8; 512] = [
 /// Reusable per-worker state for fast RFC 1951 deflate compression.
 pub struct DeflateScratch {
     head: List<u32> = List<u32>()
-    base: u32 = 1u32
-    seqs: List<u64> = List<u64>()
+    small_head: List<u32> = List<u32>()
+    epoch: u32 = 0u32
+    small_epoch: u32 = 0u32
+    seqs: List<u32> = List<u32>()
 }
 
 impl DeflateScratch {
     pub fn new() -> DeflateScratch {
-        return DeflateScratch { head: List<u32>(), base: 1u32, seqs: List<u64>() }
+        return DeflateScratch { head: List<u32>(), small_head: List<u32>(), epoch: 0u32, small_epoch: 0u32, seqs: List<u32>() }
     }
 
     pub fn reset(mut self) {
         self.head = List<u32>()
-        self.base = 1u32
-        self.seqs = List<u64>()
+        self.small_head = List<u32>()
+        self.epoch = 0u32
+        self.small_epoch = 0u32
+        self.seqs = List<u32>()
     }
 
-    fn prepare_head(mut self, n: usize) -> u32 {
-        if self.head.len() < HASH_SLOTS {
-            self.head = [0u32; 4096]
-            self.base = 1u32
-            return 1u32
+    fn prepare_small_head(mut self) -> u32 {
+        if self.small_head.len() < 1024usize {
+            self.small_head = [0u32; 1024]
+            self.small_epoch = 1u32
+            return 1u32 << 22
         }
-        let need = u32.wrap(n) + 2u32
-        if self.base > 0xFFFF0000u32 - need {
-            for i in 0usize..HASH_SLOTS {
-                self.head[i] = 0u32
+        self.small_epoch += 1u32
+        if self.small_epoch >= 1024u32 {
+            unsafe {
+                _ = memset(self.small_head.as_mut_ptr().cast<u8>(), 0, 1024usize * 4usize)
             }
-            self.base = 1u32
+            self.small_epoch = 1u32
         }
-        return self.base
+        return self.small_epoch << 22
     }
 
-    fn advance_base(mut self, n: usize) {
-        self.base = self.base.wrapping_add(u32.wrap(n) + 1u32)
+    fn prepare_large_head(mut self) -> u32 {
+        if self.head.len() < HASH_SLOTS {
+            self.head = [0u32; 8192]
+            self.epoch = 1u32
+            return 1u32 << 25
+        }
+        self.epoch += 1u32
+        if self.epoch >= 128u32 {
+            unsafe {
+                _ = memset(self.head.as_mut_ptr().cast<u8>(), 0, HASH_SLOTS * 4usize)
+            }
+            self.epoch = 1u32
+        }
+        return self.epoch << 25
     }
 
     fn ensure_seqs(mut self, want: usize) {
@@ -427,8 +445,8 @@ unsafe fn emit_stored_blocks(ip: *const u8, start: usize, len: usize, is_final: 
     return (bits, nbits, op_off)
 }
 
-/// Mode A (`n < DYN_MIN`): single-pass direct-to-64-bit-bitbuf Fixed Huffman + 1-slot `HBITS=10` LZ77 + SIMD RLE + early incompressible bailout.
-unsafe fn deflate_small_fixed(ip: *const u8, n: usize, head_ptr: *u32, base: u32, op_base: *u8, deflate_start: usize) -> usize {
+/// Mode A (`n < DYN_MIN`): single-pass direct-to-64-bit-bitbuf Fixed Huffman + 1-slot `HBITS=10` epoch+tag LZ77 + SIMD RLE + early incompressible bailout.
+unsafe fn deflate_small_fixed(ip: *const u8, n: usize, head_ptr: *u32, epoch_hi: u32, op_base: *u8, deflate_start: usize) -> usize {
     if n == 0usize {
         unsafe {
             op_base.add(deflate_start).write(0x03u8)
@@ -452,11 +470,13 @@ unsafe fn deflate_small_fixed(ip: *const u8, n: usize, head_ptr: *u32, base: u32
         let fast_end = if n > 4usize { n - 4usize } else { 0usize }
         while pos <= fast_end and n >= 4usize {
             let cur0 = load_u32_le(ip.add(pos))
-            let h = usize((cur0.wrapping_mul(0x9E3779B1u32)) >> 22)
-            let prev = head_ptr.add(h).read().wrapping_sub(base)
-            head_ptr.add(h).write(u32.wrap(pos).wrapping_add(base))
-            if prev < u32.wrap(pos) {
-                let cand = usize(prev)
+            let prod = cur0.wrapping_mul(0x9E3779B1u32)
+            let h = usize(prod >> 22)
+            let key = epoch_hi | (prod & 0x003FF800u32)
+            let hent = head_ptr.add(h).read()
+            head_ptr.add(h).write(key | u32.wrap(pos))
+            if (hent & 0xFFFFF800u32) == key {
+                let cand = usize(hent & 0x7FFu32)
                 if load_u32_le(ip.add(cand)) == cur0 {
                     if cur0 == ((cur0 >> 8) | (cur0 << 24)) {
                         let run_end = scan_rle_end(ip, pos, n, cur0)
@@ -649,16 +669,17 @@ unsafe fn deflate_small_fixed(ip: *const u8, n: usize, head_ptr: *u32, base: u32
     }
 }
 
-/// Fast bottom-up merge-sort + two-queue O(m) Huffman code-length builder with exact Kraft length limiting (`limit` in {7, 15}).
+/// Fast Huffman code-length builder with insertion/counting/merge sort + two-queue O(m) tree + exact Kraft length limiting (`limit` in {7, 15}).
 unsafe fn build_code_lengths(freqs: *const u32, n_syms: usize, limit: u32, lens: *u8) {
     unsafe {
         var buf_a: [u32; 288] = uninit()
-        var buf_b: [u32; 288] = uninit()
         var m = 0usize
+        var max_f = 0u32
+        _ = memset(lens, 0, n_syms)
         for s in 0usize..n_syms {
-            lens.add(s).write(0u8)
             let f = freqs.add(s).read()
             if f > 0u32 {
+                if f > max_f { max_f = f }
                 buf_a[m] = (f << 9) | u32.wrap(s)
                 m += 1usize
             }
@@ -675,52 +696,95 @@ unsafe fn build_code_lengths(freqs: *const u32, n_syms: usize, limit: u32, lens:
             lens.add(s1).write(1u8)
             return
         }
-
-        // Bottom-up merge sort buf_a[0..m] by ascending (freq, sym)
-        var src_is_a = true
-        var width = 1usize
-        while width < m {
-            var i = 0usize
-            while i < m {
-                let mid = if i + width < m { i + width } else { m }
-                let end = if i + (width << 1) < m { i + (width << 1) } else { m }
-                var l = i
-                var r = mid
-                var k = i
-                if src_is_a {
-                    while l < mid and r < end {
-                        if buf_a[l] <= buf_a[r] {
-                            buf_b[k] = buf_a[l]
-                            l += 1usize
-                        } else {
-                            buf_b[k] = buf_a[r]
-                            r += 1usize
-                        }
-                        k += 1usize
-                    }
-                    while l < mid { buf_b[k] = buf_a[l]; l += 1usize; k += 1usize }
-                    while r < end { buf_b[k] = buf_a[r]; r += 1usize; k += 1usize }
-                } else {
-                    while l < mid and r < end {
-                        if buf_b[l] <= buf_b[r] {
-                            buf_a[k] = buf_b[l]
-                            l += 1usize
-                        } else {
-                            buf_a[k] = buf_b[r]
-                            r += 1usize
-                        }
-                        k += 1usize
-                    }
-                    while l < mid { buf_a[k] = buf_b[l]; l += 1usize; k += 1usize }
-                    while r < end { buf_a[k] = buf_b[r]; r += 1usize; k += 1usize }
-                }
-                i = end
-            }
-            src_is_a = not src_is_a
-            width <<= 1
+        if m == 2usize {
+            lens.add(usize(buf_a[0] & 511u32)).write(1u8)
+            lens.add(usize(buf_a[1] & 511u32)).write(1u8)
+            return
         }
-        if not src_is_a {
-            for i in 0usize..m { buf_a[i] = buf_b[i] }
+
+        assert(max_f < (1u32 << 23), "build_code_lengths frequency overflow")
+
+        var buf_b: [u32; 288] = uninit()
+        if m <= 32usize {
+            // Insertion sort for small alphabets (covers all dfreq and clfreq calls)
+            for i in 1usize..m {
+                let key = buf_a[i]
+                var j = i
+                while j > 0usize and buf_a[j - 1usize] > key {
+                    buf_a[j] = buf_a[j - 1usize]
+                    j -= 1usize
+                }
+                buf_a[j] = key
+            }
+        } else if max_f < 256u32 {
+            // O(m + max_f) comparison-free counting sort when all frequencies < 256
+            var cnt: [u16; 256] = uninit()
+            let c_len = usize(max_f) + 1usize
+            _ = memset(cnt.as_mut_ptr().cast<u8>(), 0, c_len * 2usize)
+            for i in 0usize..m {
+                cnt[usize(buf_a[i] >> 9)] += 1u16
+            }
+            var sum = 0u16
+            for f in 1usize..c_len {
+                let c = cnt[f]
+                cnt[f] = sum
+                sum += c
+            }
+            for i in 0usize..m {
+                let v = buf_a[i]
+                let f = usize(v >> 9)
+                let dst = usize(cnt[f])
+                cnt[f] = u16.wrap(dst + 1usize)
+                buf_b[dst] = v
+            }
+            _ = memcpy(buf_a.as_mut_ptr().cast<u8>(), buf_b.as_ptr().cast<u8>(), m * 4usize)
+        } else {
+            // Bottom-up merge sort buf_a[0..m] by ascending (freq, sym)
+            var src_is_a = true
+            var width = 1usize
+            while width < m {
+                var i = 0usize
+                while i < m {
+                    let mid = if i + width < m { i + width } else { m }
+                    let end = if i + (width << 1) < m { i + (width << 1) } else { m }
+                    var l = i
+                    var r = mid
+                    var k = i
+                    if src_is_a {
+                        while l < mid and r < end {
+                            if buf_a[l] <= buf_a[r] {
+                                buf_b[k] = buf_a[l]
+                                l += 1usize
+                            } else {
+                                buf_b[k] = buf_a[r]
+                                r += 1usize
+                            }
+                            k += 1usize
+                        }
+                        while l < mid { buf_b[k] = buf_a[l]; l += 1usize; k += 1usize }
+                        while r < end { buf_b[k] = buf_a[r]; r += 1usize; k += 1usize }
+                    } else {
+                        while l < mid and r < end {
+                            if buf_b[l] <= buf_b[r] {
+                                buf_a[k] = buf_b[l]
+                                l += 1usize
+                            } else {
+                                buf_a[k] = buf_b[r]
+                                r += 1usize
+                            }
+                            k += 1usize
+                        }
+                        while l < mid { buf_a[k] = buf_b[l]; l += 1usize; k += 1usize }
+                        while r < end { buf_a[k] = buf_b[r]; r += 1usize; k += 1usize }
+                    }
+                    i = end
+                }
+                src_is_a = not src_is_a
+                width <<= 1
+            }
+            if not src_is_a {
+                _ = memcpy(buf_a.as_mut_ptr().cast<u8>(), buf_b.as_ptr().cast<u8>(), m * 4usize)
+            }
         }
 
         // Two-queue O(m) Huffman tree construction
@@ -768,24 +832,21 @@ unsafe fn build_code_lengths(freqs: *const u32, n_syms: usize, limit: u32, lens:
         }
 
         var max_d = 0u32
-        var leaf_d: [u8; 288] = uninit()
         for i in 0usize..m {
             let d = u32(depth[usize(parent[i])]) + 1u32
             if d > max_d { max_d = d }
-            leaf_d[i] = u8.wrap(if d > limit { limit } else { d })
+            let clamped = if d > limit { limit } else { d }
+            lens.add(usize(buf_a[i] & 511u32)).write(u8.wrap(clamped))
         }
 
         if max_d <= limit {
-            for i in 0usize..m {
-                lens.add(usize(buf_a[i] & 511u32)).write(leaf_d[i])
-            }
             return
         }
 
         // Length-limited Kraft redistribution; buf_a[0..m] is already sorted by ascending (freq, sym)
         var bl_count: [u32; 16] = [0u32; 16]
         for i in 0usize..m {
-            bl_count[usize(leaf_d[i])] += 1u32
+            bl_count[usize(lens.add(usize(buf_a[i] & 511u32)).read())] += 1u32
         }
         let lim_u = usize(limit)
         let max_kraft = 1u32 << limit
@@ -851,19 +912,41 @@ unsafe fn make_packed_codes(lens: *const u8, n_syms: usize, max_bits: usize, out
                 let c = next_code[usize(l)]
                 next_code[usize(l)] = c + 1u32
                 out_packed.add(i).write((rev_code(c, l) << 4) | l)
-            } else {
-                out_packed.add(i).write(0u32)
             }
         }
     }
 }
 
-/// Mode B (`n >= DYN_MIN`): 1-slot `HBITS=13` LZ77 + SIMD RLE + `(lit_len, match)` sequence buffer + entropy-guarded stored bailout + fast Dynamic/Fixed/Stored emitter.
-unsafe fn deflate_large_dynamic(ip: *const u8, n: usize, head_ptr: *u32, base: u32, seq_ptr: *u64, seq_cap: usize, op_base: *u8, deflate_start: usize) -> usize {
+@inline
+unsafe fn count_lits(ip: *const u8, lfreq_p: *u32, from: usize, to: usize) {
+    var i = from
+    unsafe {
+        while i + 4usize <= to {
+            let b0 = usize(ip.add(i).read())
+            let b1 = usize(ip.add(i + 1usize).read())
+            let b2 = usize(ip.add(i + 2usize).read())
+            let b3 = usize(ip.add(i + 3usize).read())
+            let p0 = lfreq_p.add(b0); p0.write(p0.read() + 1u32)
+            let p1 = lfreq_p.add(b1); p1.write(p1.read() + 1u32)
+            let p2 = lfreq_p.add(b2); p2.write(p2.read() + 1u32)
+            let p3 = lfreq_p.add(b3); p3.write(p3.read() + 1u32)
+            i += 4usize
+        }
+        while i < to {
+            let p0 = lfreq_p.add(usize(ip.add(i).read()))
+            p0.write(p0.read() + 1u32)
+            i += 1usize
+        }
+    }
+}
+
+/// Mode B (`n >= DYN_MIN`): 1-slot `HBITS=13` epoch+tag LZ77 + SIMD RLE + compact `u32` sequence buffer + entropy-guarded stored bailout + fast Dynamic/Fixed/Stored emitter.
+unsafe fn deflate_large_dynamic(ip: *const u8, n: usize, head_ptr: *u32, epoch_hi: u32, seq_ptr: *u32, seq_cap: usize, op_base: *u8, deflate_start: usize) -> usize {
     var bits = 0u64
     var nbits = 0u32
     var op_off = deflate_start
     var pos = 0usize
+    let seq_lim = seq_cap - 1usize
 
     unsafe {
         var lfreq: [u32; 286] = uninit()
@@ -879,14 +962,16 @@ unsafe fn deflate_large_dynamic(ip: *const u8, n: usize, head_ptr: *u32, base: u
         var rle_syms: [u8; 316] = uninit()
         var rle_extra: [u8; 316] = uninit()
         var dyn_len: [u32; 256] = uninit()
+        var dyn_dist_small: [u32; 256] = uninit()
+        var dtable: [u64; 30] = uninit()
         let lfreq_p = lfreq.as_mut_ptr()
         let dfreq_p = dfreq.as_mut_ptr()
         let lcode_p = lcode.as_ptr()
         let dcode_p = dcode.as_ptr()
         let dlen_p = dyn_len.as_ptr()
+        let ddist_p = dyn_dist_small.as_ptr()
+        let dtab_p = dtable.as_ptr()
         let dclut_p = DIST_CODE_LUT.as_ptr()
-        let dbase_p = DIST_BASE.as_ptr()
-        let dextra_p = DIST_EXTRA.as_ptr()
         let len_code_p = LEN_CODE.as_ptr()
         let flit_p = FIXED_LIT.as_ptr()
         let flen_p = FIXED_LEN.as_ptr()
@@ -898,97 +983,125 @@ unsafe fn deflate_large_dynamic(ip: *const u8, n: usize, head_ptr: *u32, base: u
             let block_end_limit = if n - block_start > BLOCK_MAX_BYTES { block_start + BLOCK_MAX_BYTES } else { n }
             let fast_end = if block_end_limit > 4usize { block_end_limit - 4usize } else { block_start }
             var nseq = 0usize
-            var lit_len = 0usize
+            var lit_start = block_start
             var misses = 0u32
             var bailed_all = false
 
-            for i in 0usize..286usize { lfreq_p.add(i).write(0u32) }
-            for i in 0usize..30usize { dfreq_p.add(i).write(0u32) }
+            _ = memset(lfreq_p.cast<u8>(), 0, 286usize * 4usize)
+            _ = memset(dfreq_p.cast<u8>(), 0, 30usize * 4usize)
 
-            // Pass 1: LZ77 sequence collection into seq_ptr[0..nseq] (1-slot HBITS=12, RLE inside match branch!)
-            while pos <= fast_end and nseq < seq_cap {
+            // Pass 1: LZ77 sequence collection into compact u32 seq_ptr[0..nseq] (1-slot HBITS=13 + 7-bit epoch + 9-bit tag filter, deferred literal freq counting)
+            while pos <= fast_end and nseq < seq_lim {
                 let cur0 = load_u32_le(ip.add(pos))
-                let h = usize((cur0.wrapping_mul(0x9E3779B1u32)) >> 20)
-                let prev = head_ptr.add(h).read().wrapping_sub(base)
-                head_ptr.add(h).write(u32.wrap(pos).wrapping_add(base))
-                let p32 = u32.wrap(pos)
-                if prev < p32 and p32 - prev <= 32768u32 {
-                    let cand = usize(prev)
-                    if load_u32_le(ip.add(cand)) == cur0 {
-                        if cur0 == ((cur0 >> 8) | (cur0 << 24)) {
-                            let run_end = scan_rle_end(ip, pos, block_end_limit, cur0)
-                            let b0 = usize(cur0 & 0xFFu32)
-                            let cont = pos > block_start and ip.add(pos - 1usize).read() == u8.wrap(b0)
-                            if not cont {
-                                let lp0 = lfreq_p.add(b0)
-                                lp0.write(lp0.read() + 1u32)
-                                lit_len += 1usize
-                                pos += 1usize
-                            }
-                            var rem = run_end - pos
-                            if rem >= 258usize {
-                                let chunks_raw = rem / 258usize
-                                let avail_seq = seq_cap - nseq
-                                let chunks = if chunks_raw > avail_seq { avail_seq } else { chunks_raw }
-                                if chunks > 0usize {
-                                    seq_ptr.add(nseq).write((u64(lit_len) << 24) | 255u64)
-                                    lit_len = 0usize
-                                    for ci in 1usize..chunks {
-                                        seq_ptr.add(nseq + ci).write(255u64)
-                                    }
-                                    nseq += chunks
-                                    let lp285 = lfreq_p.add(285usize)
-                                    lp285.write(lp285.read() + u32.wrap(chunks))
-                                    dfreq_p.write(dfreq_p.read() + u32.wrap(chunks))
-                                    let step = chunks * 258usize
-                                    pos += step
-                                    rem -= step
+                let prod = cur0.wrapping_mul(0x9E3779B1u32)
+                let h = usize(prod >> 19)
+                let key = epoch_hi | ((prod << 6) & 0x01FF0000u32)
+                let entry = head_ptr.add(h).read()
+                head_ptr.add(h).write(key | (u32.wrap(pos) & 0xFFFFu32))
+                if (entry & 0xFFFF0000u32) == key {
+                    let dist = (u32.wrap(pos) - entry) & 0xFFFFu32
+                    if dist.wrapping_sub(1u32) < 32768u32 {
+                        let cand = pos - usize(dist)
+                        if load_u32_le(ip.add(cand)) == cur0 {
+                            if cur0 == ((cur0 >> 8) | (cur0 << 24)) {
+                                let run_end = scan_rle_end(ip, pos, block_end_limit, cur0)
+                                let b0 = usize(cur0 & 0xFFu32)
+                                let cont = pos > block_start and ip.add(pos - 1usize).read() == u8.wrap(b0)
+                                if not cont {
+                                    pos += 1usize
                                 }
+                                var lit_len = pos - lit_start
+                                if lit_len > 0usize {
+                                    count_lits(ip, lfreq_p, lit_start, pos)
+                                }
+                                var rem = run_end - pos
+                                if rem >= 3usize and lit_len >= 256usize {
+                                    seq_ptr.add(nseq).write(0x80000000u32 | u32.wrap(lit_len))
+                                    nseq += 1usize
+                                    lit_len = 0usize
+                                }
+                                if rem >= 258usize {
+                                    let chunks_raw = rem / 258usize
+                                    let avail_seq = seq_cap - nseq
+                                    let chunks = if chunks_raw > avail_seq { avail_seq } else { chunks_raw }
+                                    if chunks > 0usize {
+                                        seq_ptr.add(nseq).write((u32.wrap(lit_len) << 23) | 255u32)
+                                        lit_len = 0usize
+                                        for ci in 1usize..chunks {
+                                            seq_ptr.add(nseq + ci).write(255u32)
+                                        }
+                                        nseq += chunks
+                                        let lp285 = lfreq_p.add(285usize)
+                                        lp285.write(lp285.read() + u32.wrap(chunks))
+                                        dfreq_p.write(dfreq_p.read() + u32.wrap(chunks))
+                                        let step = chunks * 258usize
+                                        pos += step
+                                        rem -= step
+                                    }
+                                }
+                                if rem >= 3usize and nseq < seq_cap {
+                                    let l3 = rem - 3usize
+                                    seq_ptr.add(nseq).write((u32.wrap(lit_len) << 23) | u32.wrap(l3))
+                                    lit_len = 0usize
+                                    let lsym = 257usize + usize(len_code_p.add(l3).read())
+                                    let lps = lfreq_p.add(lsym)
+                                    lps.write(lps.read() + 1u32)
+                                    dfreq_p.write(dfreq_p.read() + 1u32)
+                                    nseq += 1usize
+                                    pos += rem
+                                }
+                                lit_start = pos - lit_len
+                                misses = 0u32
+                                continue
                             }
-                            if rem >= 3usize and nseq < seq_cap {
-                                let l3 = rem - 3usize
-                                seq_ptr.add(nseq).write((u64(lit_len) << 24) | u64(l3))
-                                lit_len = 0usize
-                                let lsym = 257usize + usize(len_code_p.add(l3).read())
-                                let lps = lfreq_p.add(lsym)
-                                lps.write(lps.read() + 1u32)
-                                dfreq_p.write(dfreq_p.read() + 1u32)
+
+                            let max_len = if block_end_limit - pos > 258usize { 258usize } else { block_end_limit - pos }
+                            let mlen = extend_match(ip, cand, pos, max_len)
+                            let l3 = mlen - 3usize
+                            let dm = dist - 1u32
+                            var lit_len = pos - lit_start
+                            if lit_len > 0usize {
+                                count_lits(ip, lfreq_p, lit_start, pos)
+                            }
+                            if lit_len >= 256usize {
+                                seq_ptr.add(nseq).write(0x80000000u32 | u32.wrap(lit_len))
                                 nseq += 1usize
-                                pos += rem
+                                lit_len = 0usize
                             }
+                            seq_ptr.add(nseq).write((u32.wrap(lit_len) << 23) | (dm << 8) | u32.wrap(l3))
+                            let lsym = 257usize + usize(len_code_p.add(l3).read())
+                            let lps = lfreq_p.add(lsym)
+                            lps.write(lps.read() + 1u32)
+                            let dps = dfreq_p.add(dist_code_fast(dclut_p, dm))
+                            dps.write(dps.read() + 1u32)
+                            nseq += 1usize
+                            let next_pos = pos + mlen
+                            if next_pos <= fast_end + 2usize {
+                                let tail_p = next_pos - 2usize
+                                let w_tail = load_u32_le(ip.add(tail_p))
+                                let tp = w_tail.wrapping_mul(0x9E3779B1u32)
+                                let ht = usize(tp >> 19)
+                                let tk = epoch_hi | ((tp << 6) & 0x01FF0000u32)
+                                head_ptr.add(ht).write(tk | (u32.wrap(tail_p) & 0xFFFFu32))
+                            }
+                            pos = next_pos
+                            lit_start = pos
                             misses = 0u32
                             continue
                         }
-
-                        let max_len = if block_end_limit - pos > 258usize { 258usize } else { block_end_limit - pos }
-                        let mlen = extend_match(ip, cand, pos, max_len)
-                        let l3 = mlen - 3usize
-                        let dm = u32.wrap(pos - cand - 1usize)
-                        seq_ptr.add(nseq).write((u64(lit_len) << 24) | (u64(dm) << 8) | u64(l3))
-                        lit_len = 0usize
-                        let lsym = 257usize + usize(len_code_p.add(l3).read())
-                        let lps = lfreq_p.add(lsym)
-                        lps.write(lps.read() + 1u32)
-                        let dps = dfreq_p.add(dist_code_fast(dclut_p, dm))
-                        dps.write(dps.read() + 1u32)
-                        nseq += 1usize
-                        pos += mlen
-                        misses = 0u32
-                        continue
                     }
                 }
 
-                // Literal
-                let lit = usize(cur0 & 0xFFu32)
-                let lpl = lfreq_p.add(lit)
-                lpl.write(lpl.read() + 1u32)
-                lit_len += 1usize
-                pos += 1usize
+                // Literal with branchless adaptive step + rare entropy-guarded stored bailout
+                let step = 1usize + usize(misses >> 3)
+                pos += if step < 9usize { step } else { 9usize }
                 misses += 1u32
 
-                // Adaptive miss-skip + entropy-guarded stored bailout
-                if misses >= 8u32 {
-                    if misses >= 512u32 and nseq <= ((pos - block_start) >> 7) and pos - block_start >= 512usize {
+                if misses >= 512u32 {
+                    if pos <= fast_end and nseq <= ((pos - block_start) >> 7) and pos - block_start >= 512usize {
+                        if pos > lit_start {
+                            count_lits(ip, lfreq_p, lit_start, pos)
+                        }
                         var distinct = 0u32
                         for i in 0usize..256usize {
                             if lfreq_p.add(i).read() != 0u32 { distinct += 1u32 }
@@ -997,8 +1110,8 @@ unsafe fn deflate_large_dynamic(ip: *const u8, n: usize, head_ptr: *u32, base: u
                             let rem = n - pos
                             var any_hit = false
                             if rem >= 64usize {
-                                let step = rem >> 4
-                                var q = pos + (step >> 1)
+                                let qstep = rem >> 4
+                                var q = pos + (qstep >> 1)
                                 for _ in 0usize..16usize {
                                     if q + 4usize > n { break }
                                     let w = load_u32_le(ip.add(q))
@@ -1006,14 +1119,18 @@ unsafe fn deflate_large_dynamic(ip: *const u8, n: usize, head_ptr: *u32, base: u
                                         any_hit = true
                                         break
                                     }
-                                    let ph = usize((w.wrapping_mul(0x9E3779B1u32)) >> 20)
-                                    let pp = head_ptr.add(ph).read().wrapping_sub(base)
-                                    let q32 = u32.wrap(q)
-                                    if pp < q32 and q32 - pp <= 32768u32 and load_u32_le(ip.add(usize(pp))) == w {
-                                        any_hit = true
-                                        break
+                                    let qp = w.wrapping_mul(0x9E3779B1u32)
+                                    let ph = usize(qp >> 19)
+                                    let pk = epoch_hi | ((qp << 6) & 0x01FF0000u32)
+                                    let pe = head_ptr.add(ph).read()
+                                    if (pe & 0xFFFF0000u32) == pk {
+                                        let pd = (u32.wrap(q) - pe) & 0xFFFFu32
+                                        if pd.wrapping_sub(1u32) < 32768u32 and load_u32_le(ip.add(q - usize(pd))) == w {
+                                            any_hit = true
+                                            break
+                                        }
                                     }
-                                    q += step
+                                    q += qstep
                                 }
                             }
                             if not any_hit {
@@ -1026,19 +1143,13 @@ unsafe fn deflate_large_dynamic(ip: *const u8, n: usize, head_ptr: *u32, base: u
                                 break
                             }
                         }
-                        misses = 64u32
+                        if pos > lit_start {
+                            seq_ptr.add(nseq).write(0x80000000u32 | u32.wrap(pos - lit_start))
+                            nseq += 1usize
+                            lit_start = pos
+                        }
                     }
-
-                    var extra = usize((misses - 8u32) >> 3) + 1usize
-                    if extra > 8usize { extra = 8usize }
-                    let avail_pos = if block_end_limit - pos > 4usize { block_end_limit - pos - 4usize } else { 0usize }
-                    if extra > avail_pos { extra = avail_pos }
-                    for _ in 0usize..extra {
-                        let le = lfreq_p.add(usize(ip.add(pos).read()))
-                        le.write(le.read() + 1u32)
-                        pos += 1usize
-                    }
-                    lit_len += extra
+                    misses = 64u32
                 }
             }
 
@@ -1046,17 +1157,20 @@ unsafe fn deflate_large_dynamic(ip: *const u8, n: usize, head_ptr: *u32, base: u
                 break
             }
 
+            if pos > block_end_limit {
+                pos = block_end_limit
+            }
             // Remaining 0..3 tail bytes at end of block
-            while pos < block_end_limit and nseq < seq_cap {
-                let le = lfreq_p.add(usize(ip.add(pos).read()))
-                le.write(le.read() + 1u32)
-                lit_len += 1usize
+            while pos < block_end_limit and nseq < seq_lim {
                 pos += 1usize
             }
 
             let is_final = pos == n
             let block_bytes = pos - block_start
-            let tail_lits = lit_len
+            let tail_lits = pos - lit_start
+            if tail_lits > 0usize {
+                count_lits(ip, lfreq_p, lit_start, pos)
+            }
             lfreq[256] = 1u32
 
             // Compute stored_bits
@@ -1064,11 +1178,12 @@ unsafe fn deflate_large_dynamic(ip: *const u8, n: usize, head_ptr: *u32, base: u
             let num_stored = if block_bytes == 0usize { 1usize } else { (block_bytes + 65534usize) / 65535usize }
             let stored_bits = u64(3u32 + cur_pad + 32u32) + u64(num_stored - 1usize) * 40u64 + u64(block_bytes) * 8u64
 
-            // Compute fix_bits
-            var fix_bits = 3u64
-            for s in 0usize..144usize { fix_bits += u64(lfreq[s]) * 8u64 }
-            for s in 144usize..256usize { fix_bits += u64(lfreq[s]) * 9u64 }
-            fix_bits += 7u64
+            // Compute fix_bits (hoisted multiplies allow SIMD reduction over lfreq)
+            var sum_lo = 0u32
+            for s in 0usize..144usize { sum_lo += lfreq[s] }
+            var sum_hi = 0u32
+            for s in 144usize..256usize { sum_hi += lfreq[s] }
+            var fix_bits = 10u64 + (u64(sum_lo) << 3) + u64(sum_hi) * 9u64
             for i in 0usize..23usize {
                 let f = lfreq[257usize + i]
                 if f > 0u32 { fix_bits += u64(f) * u64(7u32 + u32(LEN_EXTRA[i])) }
@@ -1199,7 +1314,30 @@ unsafe fn deflate_large_dynamic(ip: *const u8, n: usize, head_ptr: *u32, base: u
                 var lp = block_start
                 for si in 0usize..nseq {
                     let sq = seq_ptr.add(si).read()
-                    var ll = usize.wrap(sq >> 24)
+                    let is_lit_only = (sq & 0x80000000u32) != 0u32
+                    var ll = if is_lit_only { usize(sq & 0x7FFFFFFFu32) } else { usize(sq >> 23) }
+                    while ll >= 4usize {
+                        if nbits >= 28u32 {
+                            store_u64_le(op_base.add(op_off), bits)
+                            op_off += usize(nbits >> 3)
+                            bits >>= nbits & 0x38u32
+                            nbits = nbits & 7u32
+                        }
+                        let f0 = u32(flit_p.add(usize(ip.add(lp).read())).read())
+                        let f1 = u32(flit_p.add(usize(ip.add(lp + 1usize).read())).read())
+                        let f2 = u32(flit_p.add(usize(ip.add(lp + 2usize).read())).read())
+                        let f3 = u32(flit_p.add(usize(ip.add(lp + 3usize).read())).read())
+                        bits = bits | (u64(f0 >> 5) << nbits)
+                        nbits += f0 & 31u32
+                        bits = bits | (u64(f1 >> 5) << nbits)
+                        nbits += f1 & 31u32
+                        bits = bits | (u64(f2 >> 5) << nbits)
+                        nbits += f2 & 31u32
+                        bits = bits | (u64(f3 >> 5) << nbits)
+                        nbits += f3 & 31u32
+                        lp += 4usize
+                        ll -= 4usize
+                    }
                     while ll >= 2usize {
                         if nbits >= 45u32 {
                             store_u64_le(op_base.add(op_off), bits)
@@ -1228,9 +1366,12 @@ unsafe fn deflate_large_dynamic(ip: *const u8, n: usize, head_ptr: *u32, base: u
                         nbits += f0 & 31u32
                         lp += 1usize
                     }
+                    if is_lit_only {
+                        continue
+                    }
 
-                    let l3 = usize.wrap(sq & 0xFFu64)
-                    let dm = u32.wrap((sq >> 8) & 0x7FFFu64)
+                    let l3 = usize(sq & 0xFFu32)
+                    let dm = (sq >> 8) & 0x7FFFu32
                     let entry = flen_p.add(l3).read()
                     var d_val = 0u64
                     var d_nbits = 5u32
@@ -1245,10 +1386,12 @@ unsafe fn deflate_large_dynamic(ip: *const u8, n: usize, head_ptr: *u32, base: u
                         d_val = u64(rev5_p.add(usize(dc)).read()) | (u64(extra) << 5)
                         d_nbits = 5u32 + eb
                     }
-                    store_u64_le(op_base.add(op_off), bits)
-                    op_off += usize(nbits >> 3)
-                    bits >>= nbits & 0x38u32
-                    nbits = nbits & 7u32
+                    if nbits >= 33u32 {
+                        store_u64_le(op_base.add(op_off), bits)
+                        op_off += usize(nbits >> 3)
+                        bits >>= nbits & 0x38u32
+                        nbits = nbits & 7u32
+                    }
                     bits = bits | (u64(entry >> 5) << nbits)
                     nbits += entry & 31u32
                     bits = bits | (d_val << nbits)
@@ -1256,6 +1399,28 @@ unsafe fn deflate_large_dynamic(ip: *const u8, n: usize, head_ptr: *u32, base: u
                     lp += l3 + 3usize
                 }
                 var tl = tail_lits
+                while tl >= 4usize {
+                    if nbits >= 28u32 {
+                        store_u64_le(op_base.add(op_off), bits)
+                        op_off += usize(nbits >> 3)
+                        bits >>= nbits & 0x38u32
+                        nbits = nbits & 7u32
+                    }
+                    let f0 = u32(flit_p.add(usize(ip.add(lp).read())).read())
+                    let f1 = u32(flit_p.add(usize(ip.add(lp + 1usize).read())).read())
+                    let f2 = u32(flit_p.add(usize(ip.add(lp + 2usize).read())).read())
+                    let f3 = u32(flit_p.add(usize(ip.add(lp + 3usize).read())).read())
+                    bits = bits | (u64(f0 >> 5) << nbits)
+                    nbits += f0 & 31u32
+                    bits = bits | (u64(f1 >> 5) << nbits)
+                    nbits += f1 & 31u32
+                    bits = bits | (u64(f2 >> 5) << nbits)
+                    nbits += f2 & 31u32
+                    bits = bits | (u64(f3 >> 5) << nbits)
+                    nbits += f3 & 31u32
+                    lp += 4usize
+                    tl -= 4usize
+                }
                 while tl > 0usize {
                     if nbits >= 48u32 {
                         store_u64_le(op_base.add(op_off), bits)
@@ -1277,12 +1442,19 @@ unsafe fn deflate_large_dynamic(ip: *const u8, n: usize, head_ptr: *u32, base: u
                 }
                 nbits += 7u32
             } else {
-                // Emit Dynamic block from sequences with pre-packed dyn_len[256] and dyn_dist_small[512]
+                // Emit Dynamic block from sequences with pre-packed dyn_len[256], dyn_dist_small[256], and dtable[30]
                 make_packed_codes(llen.as_ptr(), nl, 15usize, lcode.as_mut_ptr())
                 make_packed_codes(dlen.as_ptr(), nd, 15usize, dcode.as_mut_ptr())
                 make_packed_codes(cllen.as_ptr(), 19usize, 7usize, clcode.as_mut_ptr())
 
-                // Build dyn_len[256] only for active length codes
+                var max_lit_bits = 1u32
+                for i in 0usize..256usize {
+                    let ll_b = u32(llen[i])
+                    if ll_b > max_lit_bits { max_lit_bits = ll_b }
+                }
+
+                // Build dyn_len[256] only for active length codes and track max_len_bits
+                var max_len_bits = 1u32
                 let max_lc = if nl > 257usize { (nl - 257usize).min(28usize) } else { 0usize }
                 for lc in 0usize..max_lc {
                     if lfreq_p.add(257usize + lc).read() == 0u32 {
@@ -1293,6 +1465,7 @@ unsafe fn deflate_large_dynamic(ip: *const u8, n: usize, head_ptr: *u32, base: u
                     let nb = lp_c & 15u32
                     let eb = u32(LEN_EXTRA[lc])
                     let tot = nb + eb
+                    if tot > max_len_bits { max_len_bits = tot }
                     let lo = usize(LEN_BASE[lc]) - 3usize
                     let hi = usize(LEN_BASE[lc + 1usize]) - 3usize
                     for l3 in lo..hi {
@@ -1302,8 +1475,35 @@ unsafe fn deflate_large_dynamic(ip: *const u8, n: usize, head_ptr: *u32, base: u
                 }
                 if nl > 285usize and lfreq_p.add(285usize).read() > 0u32 {
                     let lp285 = lcode_p.add(285usize).read()
-                    dyn_len[255] = ((lp285 >> 4) << 5) | (lp285 & 15u32)
+                    let nb = lp285 & 15u32
+                    if nb > max_len_bits { max_len_bits = nb }
+                    dyn_len[255] = ((lp285 >> 4) << 5) | nb
                 }
+
+                // Build dyn_dist_small[256] (dc < 16, dm < 256) and dtable[30] (dc >= 16) only for active distance codes
+                var max_dist_bits = 1u32
+                for dc in 0usize..nd {
+                    if dfreq_p.add(dc).read() == 0u32 {
+                        continue
+                    }
+                    let dp = dcode_p.add(dc).read()
+                    let c_bits = dp >> 4
+                    let nb = dp & 15u32
+                    let eb = u32(DIST_EXTRA[dc])
+                    let tot = nb + eb
+                    if tot > max_dist_bits { max_dist_bits = tot }
+                    let lo = usize(DIST_BASE[dc]) - 1usize
+                    if dc < 16usize {
+                        let hi = usize(DIST_BASE[dc + 1usize]) - 1usize
+                        for dm in lo..hi {
+                            let ex = u32.wrap(dm - lo)
+                            dyn_dist_small[dm] = ((c_bits | (ex << nb)) << 5) | tot
+                        }
+                    } else {
+                        dtable[dc] = u64(c_bits) | (u64(nb) << 15) | (u64(eb) << 19) | (u64(lo) << 23)
+                    }
+                }
+                let match_flush_at = 64u32 - (max_len_bits + max_dist_bits)
 
                 let hdr = (if is_final { 1u64 } else { 0u64 }) | 4u64 | (u64(nl - 257usize) << 3) | (u64(nd - 1usize) << 8) | (u64(ncl - 4usize) << 13)
                 if nbits >= 40u32 {
@@ -1345,11 +1545,37 @@ unsafe fn deflate_large_dynamic(ip: *const u8, n: usize, head_ptr: *u32, base: u
                     }
                 }
 
-                // Pass 2: sequence loop (zero bounds checks, zero literal/match branch misprediction!)
+                // Pass 2: sequence loop with guarded match flushes, 1-lookup dyn_dist_small, and 4x/2x literal unroll
                 var lp = block_start
+                let lit4_flush = if max_lit_bits <= 12u32 { 64u32 - (max_lit_bits << 2) } else { 0u32 }
                 for si in 0usize..nseq {
                     let sq = seq_ptr.add(si).read()
-                    var ll = usize.wrap(sq >> 24)
+                    let is_lit_only = (sq & 0x80000000u32) != 0u32
+                    var ll = if is_lit_only { usize(sq & 0x7FFFFFFFu32) } else { usize(sq >> 23) }
+                    if lit4_flush > 0u32 {
+                        while ll >= 4usize {
+                            if nbits >= lit4_flush {
+                                store_u64_le(op_base.add(op_off), bits)
+                                op_off += usize(nbits >> 3)
+                                bits >>= nbits & 0x38u32
+                                nbits = nbits & 7u32
+                            }
+                            let p0 = lcode_p.add(usize(ip.add(lp).read())).read()
+                            let p1 = lcode_p.add(usize(ip.add(lp + 1usize).read())).read()
+                            let p2 = lcode_p.add(usize(ip.add(lp + 2usize).read())).read()
+                            let p3 = lcode_p.add(usize(ip.add(lp + 3usize).read())).read()
+                            bits = bits | (u64(p0 >> 4) << nbits)
+                            nbits += p0 & 15u32
+                            bits = bits | (u64(p1 >> 4) << nbits)
+                            nbits += p1 & 15u32
+                            bits = bits | (u64(p2 >> 4) << nbits)
+                            nbits += p2 & 15u32
+                            bits = bits | (u64(p3 >> 4) << nbits)
+                            nbits += p3 & 15u32
+                            lp += 4usize
+                            ll -= 4usize
+                        }
+                    }
                     while ll >= 2usize {
                         if nbits >= 34u32 {
                             store_u64_le(op_base.add(op_off), bits)
@@ -1367,7 +1593,7 @@ unsafe fn deflate_large_dynamic(ip: *const u8, n: usize, head_ptr: *u32, base: u
                         ll -= 2usize
                     }
                     if ll == 1usize {
-                        if nbits >= 48u32 {
+                        if nbits >= 49u32 {
                             store_u64_le(op_base.add(op_off), bits)
                             op_off += usize(nbits >> 3)
                             bits >>= nbits & 0x38u32
@@ -1378,31 +1604,67 @@ unsafe fn deflate_large_dynamic(ip: *const u8, n: usize, head_ptr: *u32, base: u
                         nbits += p0 & 15u32
                         lp += 1usize
                     }
+                    if is_lit_only {
+                        continue
+                    }
 
-                    // Unconditional flush before match leaves nbits <= 7; max match is 48 bits (7 + 48 = 55 < 64)
-                    store_u64_le(op_base.add(op_off), bits)
-                    op_off += usize(nbits >> 3)
-                    bits >>= nbits & 0x38u32
-                    nbits = nbits & 7u32
+                    if nbits >= match_flush_at {
+                        store_u64_le(op_base.add(op_off), bits)
+                        op_off += usize(nbits >> 3)
+                        bits >>= nbits & 0x38u32
+                        nbits = nbits & 7u32
+                    }
 
-                    let l3 = usize.wrap(sq & 0xFFu64)
-                    let dm = u32.wrap((sq >> 8) & 0x7FFFu64)
+                    let l3 = usize(sq & 0xFFu32)
+                    let dm = (sq >> 8) & 0x7FFFu32
                     let dl = dlen_p.add(l3).read()
                     bits = bits | (u64(dl >> 5) << nbits)
                     nbits += dl & 31u32
 
-                    let dc = dist_code_fast(dclut_p, dm)
-                    let dp = dcode_p.add(dc).read()
-                    let d_eb = u32(dextra_p.add(dc).read())
-                    let d_ex = u64(dm + 1u32 - u32(dbase_p.add(dc).read()))
-                    bits = bits | (u64(dp >> 4) << nbits)
-                    nbits += dp & 15u32
-                    bits = bits | (d_ex << nbits)
-                    nbits += d_eb
+                    if dm < 256u32 {
+                        let dd = ddist_p.add(usize(dm)).read()
+                        bits = bits | (u64(dd >> 5) << nbits)
+                        nbits += dd & 31u32
+                    } else {
+                        let dc = usize(dclut_p.add(256usize + usize(dm >> 7)).read())
+                        let dt = dtab_p.add(dc).read()
+                        let c_bits = dt & 0x7FFFu64
+                        let d_nb = u32.wrap((dt >> 15) & 15u64)
+                        let d_eb = u32.wrap((dt >> 19) & 15u64)
+                        let d_ex = u64(dm) - (dt >> 23)
+                        bits = bits | (c_bits << nbits)
+                        nbits += d_nb
+                        bits = bits | (d_ex << nbits)
+                        nbits += d_eb
+                    }
                     lp += l3 + 3usize
                 }
 
                 var tl = tail_lits
+                if lit4_flush > 0u32 {
+                    while tl >= 4usize {
+                        if nbits >= lit4_flush {
+                            store_u64_le(op_base.add(op_off), bits)
+                            op_off += usize(nbits >> 3)
+                            bits >>= nbits & 0x38u32
+                            nbits = nbits & 7u32
+                        }
+                        let p0 = lcode_p.add(usize(ip.add(lp).read())).read()
+                        let p1 = lcode_p.add(usize(ip.add(lp + 1usize).read())).read()
+                        let p2 = lcode_p.add(usize(ip.add(lp + 2usize).read())).read()
+                        let p3 = lcode_p.add(usize(ip.add(lp + 3usize).read())).read()
+                        bits = bits | (u64(p0 >> 4) << nbits)
+                        nbits += p0 & 15u32
+                        bits = bits | (u64(p1 >> 4) << nbits)
+                        nbits += p1 & 15u32
+                        bits = bits | (u64(p2 >> 4) << nbits)
+                        nbits += p2 & 15u32
+                        bits = bits | (u64(p3 >> 4) << nbits)
+                        nbits += p3 & 15u32
+                        lp += 4usize
+                        tl -= 4usize
+                    }
+                }
                 while tl >= 2usize {
                     if nbits >= 34u32 {
                         store_u64_le(op_base.add(op_off), bits)
@@ -1420,7 +1682,7 @@ unsafe fn deflate_large_dynamic(ip: *const u8, n: usize, head_ptr: *u32, base: u
                     tl -= 2usize
                 }
                 if tl == 1usize {
-                    if nbits >= 48u32 {
+                    if nbits >= 49u32 {
                         store_u64_le(op_base.add(op_off), bits)
                         op_off += usize(nbits >> 3)
                         bits >>= nbits & 0x38u32
@@ -1433,7 +1695,7 @@ unsafe fn deflate_large_dynamic(ip: *const u8, n: usize, head_ptr: *u32, base: u
 
                 // Dynamic EOB (256)
                 let eob = lcode[256]
-                if nbits >= 48u32 {
+                if nbits >= 49u32 {
                     store_u64_le(op_base.add(op_off), bits)
                     op_off += usize(nbits >> 3)
                     bits >>= nbits & 0x38u32
@@ -1459,33 +1721,72 @@ pub fn deflate_zlib_bound(n: usize) -> usize {
     return 2usize + n + ((n >> 14) + 2usize) * 5usize + 4usize + 64usize
 }
 
+fn deflate_raw_bound(n: usize) -> usize {
+    return n + ((n >> 14) + 2usize) * 5usize + 64usize
+}
+
+/// Small-payload stateless helper kept in its own frame so callers handling `n >= DYN_MIN`
+/// do not reserve 4 KiB of stack for `head` in debug builds.
+fn deflate_small_fixed_stateless(packet: List<u8>, out: mut List<u8>, deflate_start: usize) -> usize {
+    var head: [u32; 1024] = [0u32; 1024]
+    return unsafe { deflate_small_fixed(packet.as_ptr(), packet.len(), head.as_mut_ptr(), 1u32 << 22, out.as_mut_ptr(), deflate_start) }
+}
+
 /// Appends a raw RFC 1951 deflate stream for `packet` onto `out` using reusable `state`.
 fn deflate_raw_with_state(packet: List<u8>, out: mut List<u8>, state: mut DeflateScratch) {
     let n = packet.len()
-    let max_out = n + ((n >> 14) + 2usize) * 5usize + 64usize
+    assert(n <= MAX_DEFLATE_BYTES, "deflate input exceeds MAX_DEFLATE_BYTES")
+    let max_out = deflate_raw_bound(n)
     let start = out.len()
     out.reserve(max_out)
     if n < DYN_MIN {
-        let base = state.prepare_head(n)
-        let end_off = unsafe { deflate_small_fixed(packet.as_ptr(), n, state.head.as_mut_ptr(), base, out.as_mut_ptr(), start) }
-        state.advance_base(n)
+        let ep = state.prepare_small_head()
+        let end_off = unsafe { deflate_small_fixed(packet.as_ptr(), n, state.small_head.as_mut_ptr(), ep, out.as_mut_ptr(), start) }
         unsafe { out.set_len(end_off) }
         return
     }
-    let base = state.prepare_head(n)
-    let want_seq = (n / 3usize) + 16usize
-    state.ensure_seqs(want_seq)
-    let cap = state.seqs.len()
-    let end_off = unsafe { deflate_large_dynamic(packet.as_ptr(), n, state.head.as_mut_ptr(), base, state.seqs.as_mut_ptr(), cap, out.as_mut_ptr(), start) }
-    state.advance_base(n)
+    let ep = state.prepare_large_head()
+    let want_seq = (n / 3usize) + 64usize
+    let cap = if want_seq > SEQ_CAP { SEQ_CAP } else { want_seq }
+    state.ensure_seqs(cap)
+    let end_off = unsafe { deflate_large_dynamic(packet.as_ptr(), n, state.head.as_mut_ptr(), ep, state.seqs.as_mut_ptr(), cap, out.as_mut_ptr(), start) }
     unsafe { out.set_len(end_off) }
+}
+
+/// Appends a raw RFC 1951 deflate stream for `packet` onto reusable scratch buffer `out`, placing
+/// an 8-byte-aligned hash table and sequence workspace at the tail of `out` past
+/// `deflate_raw_bound(n)` so repeated calls perform zero heap allocations.
+fn deflate_raw_in_scratch(packet: List<u8>, out: mut List<u8>, trailer_extra: usize) -> usize {
+    let n = packet.len()
+    assert(n <= MAX_DEFLATE_BYTES, "deflate input exceeds MAX_DEFLATE_BYTES")
+    let start = out.len()
+    let raw_bound = deflate_raw_bound(n)
+    if n < DYN_MIN {
+        out.reserve(raw_bound + trailer_extra)
+        return deflate_small_fixed_stateless(packet, mut out, start)
+    }
+    let want_seq = (n / 3usize) + 64usize
+    let cap = if want_seq > SEQ_CAP { SEQ_CAP } else { want_seq }
+    // Align workspace offset relative to `out`'s 8/16-byte-aligned base pointer so `*u32` casts are strictly aligned.
+    let work_abs = (start + raw_bound + trailer_extra + 7usize) & ~7usize
+    let head_bytes = HASH_SLOTS * 4usize
+    let seq_bytes = cap * 4usize
+    out.reserve((work_abs - start) + head_bytes + seq_bytes)
+    unsafe {
+        let base_ptr = out.as_mut_ptr()
+        let work_ptr = base_ptr.add(work_abs)
+        let head_ptr = work_ptr.cast<u32>()
+        _ = memset(work_ptr, 0, head_bytes)
+        let seq_ptr = work_ptr.add(head_bytes).cast<u32>()
+        return deflate_large_dynamic(packet.as_ptr(), n, head_ptr, 1u32 << 25, seq_ptr, cap, base_ptr, start)
+    }
 }
 
 /// Appends a complete RFC 1950 zlib stream (`0x78 0x9C` header + RFC 1951 deflate + Adler-32 trailer)
 /// for `packet` onto `out`, using reusable `state`.
 pub fn deflate_zlib_into(packet: List<u8>, out: mut List<u8>, state: mut DeflateScratch) {
     let n = packet.len()
-    assert(n <= MAX_UNCOMPRESSED, "deflate input exceeds MAX_UNCOMPRESSED")
+    assert(n <= MAX_DEFLATE_BYTES, "deflate input exceeds MAX_DEFLATE_BYTES")
     let start = out.len()
     out.reserve(deflate_zlib_bound(n))
     unsafe {
@@ -1496,16 +1797,14 @@ pub fn deflate_zlib_into(packet: List<u8>, out: mut List<u8>, state: mut Deflate
     let deflate_start = start + 2usize
     var end_off = deflate_start
     if n < DYN_MIN {
-        let base = state.prepare_head(n)
-        end_off = unsafe { deflate_small_fixed(packet.as_ptr(), n, state.head.as_mut_ptr(), base, out.as_mut_ptr(), deflate_start) }
-        state.advance_base(n)
+        let ep = state.prepare_small_head()
+        end_off = unsafe { deflate_small_fixed(packet.as_ptr(), n, state.small_head.as_mut_ptr(), ep, out.as_mut_ptr(), deflate_start) }
     } else {
-        let base = state.prepare_head(n)
-        let want_seq = (n / 3usize) + 16usize
-        state.ensure_seqs(want_seq)
-        let cap = state.seqs.len()
-        end_off = unsafe { deflate_large_dynamic(packet.as_ptr(), n, state.head.as_mut_ptr(), base, state.seqs.as_mut_ptr(), cap, out.as_mut_ptr(), deflate_start) }
-        state.advance_base(n)
+        let ep = state.prepare_large_head()
+        let want_seq = (n / 3usize) + 64usize
+        let cap = if want_seq > SEQ_CAP { SEQ_CAP } else { want_seq }
+        state.ensure_seqs(cap)
+        end_off = unsafe { deflate_large_dynamic(packet.as_ptr(), n, state.head.as_mut_ptr(), ep, state.seqs.as_mut_ptr(), cap, out.as_mut_ptr(), deflate_start) }
     }
     let check = adler32(packet)
     unsafe {
@@ -1518,10 +1817,129 @@ pub fn deflate_zlib_into(packet: List<u8>, out: mut List<u8>, state: mut Deflate
     }
 }
 
+/// Appends a complete RFC 1950 zlib stream onto a reusable scratch buffer `out` (byte-for-byte
+/// identical to `deflate_zlib_into`), reusing `out`'s tail capacity for the deflate workspace.
+pub fn deflate_zlib_into_in_scratch(packet: List<u8>, out: mut List<u8>) {
+    let n = packet.len()
+    assert(n <= MAX_DEFLATE_BYTES, "deflate input exceeds MAX_DEFLATE_BYTES")
+    let start = out.len()
+    out.reserve(2usize)
+    unsafe {
+        let op = out.as_mut_ptr()
+        op.add(start).write(0x78u8)
+        op.add(start + 1usize).write(0x9Cu8)
+        out.set_len(start + 2usize)
+    }
+    let end_off = deflate_raw_in_scratch(packet, mut out, 4usize)
+    let check = adler32(packet)
+    unsafe {
+        let op = out.as_mut_ptr().add(end_off)
+        op.write(u8.wrap(check >> 24))
+        op.add(1usize).write(u8.wrap(check >> 16))
+        op.add(2usize).write(u8.wrap(check >> 8))
+        op.add(3usize).write(u8.wrap(check))
+        out.set_len(end_off + 4usize)
+    }
+}
+
+/// Appends a complete RFC 1952 gzip stream onto a reusable scratch buffer `out`, reusing `out`'s
+/// tail capacity for the deflate workspace.
+pub fn deflate_gzip_into_in_scratch(packet: List<u8>, out: mut List<u8>) {
+    let n = packet.len()
+    assert(n <= MAX_DEFLATE_BYTES, "deflate input exceeds MAX_DEFLATE_BYTES")
+    let start = out.len()
+    out.reserve(10usize)
+    unsafe {
+        let op = out.as_mut_ptr().add(start)
+        op.write(0x1Fu8)
+        op.add(1usize).write(0x8Bu8)
+        op.add(2usize).write(0x08u8)
+        op.add(3usize).write(0u8)
+        op.add(4usize).write(0u8)
+        op.add(5usize).write(0u8)
+        op.add(6usize).write(0u8)
+        op.add(7usize).write(0u8)
+        op.add(8usize).write(0u8)
+        op.add(9usize).write(0xFFu8)
+        out.set_len(start + 10usize)
+    }
+    let end_off = deflate_raw_in_scratch(packet, mut out, 8usize)
+    let crc = crc32(packet)
+    let isize = u32.wrap(n)
+    unsafe {
+        let op = out.as_mut_ptr().add(end_off)
+        op.write(u8.wrap(crc))
+        op.add(1usize).write(u8.wrap(crc >> 8))
+        op.add(2usize).write(u8.wrap(crc >> 16))
+        op.add(3usize).write(u8.wrap(crc >> 24))
+        op.add(4usize).write(u8.wrap(isize))
+        op.add(5usize).write(u8.wrap(isize >> 8))
+        op.add(6usize).write(u8.wrap(isize >> 16))
+        op.add(7usize).write(u8.wrap(isize >> 24))
+        out.set_len(end_off + 8usize)
+    }
+}
+
+/// Appends a level-0 (uncompressed stored blocks) RFC 1950 zlib stream for `packet` onto `out`.
+pub fn deflate_stored_zlib_into(packet: List<u8>, out: mut List<u8>) {
+    let n = packet.len()
+    assert(n <= MAX_DEFLATE_BYTES, "deflate input exceeds MAX_DEFLATE_BYTES")
+    let start = out.len()
+    out.reserve(deflate_zlib_bound(n))
+    unsafe {
+        let op = out.as_mut_ptr()
+        op.add(start).write(0x78u8)
+        op.add(start + 1usize).write(0x01u8)
+        let (_, _, end_off) = emit_stored_blocks(packet.as_ptr(), 0usize, n, true, 0u64, 0u32, op, start + 2usize)
+        let check = adler32(packet)
+        let tp = op.add(end_off)
+        tp.write(u8.wrap(check >> 24))
+        tp.add(1usize).write(u8.wrap(check >> 16))
+        tp.add(2usize).write(u8.wrap(check >> 8))
+        tp.add(3usize).write(u8.wrap(check))
+        out.set_len(end_off + 4usize)
+    }
+}
+
+/// Appends a level-0 (uncompressed stored blocks) RFC 1952 gzip stream for `packet` onto `out`.
+pub fn deflate_stored_gzip_into(packet: List<u8>, out: mut List<u8>) {
+    let n = packet.len()
+    assert(n <= MAX_DEFLATE_BYTES, "deflate input exceeds MAX_DEFLATE_BYTES")
+    let start = out.len()
+    out.reserve(10usize + deflate_raw_bound(n) + 8usize)
+    unsafe {
+        let op = out.as_mut_ptr()
+        let hp = op.add(start)
+        hp.write(0x1Fu8)
+        hp.add(1usize).write(0x8Bu8)
+        hp.add(2usize).write(0x08u8)
+        hp.add(3usize).write(0u8)
+        hp.add(4usize).write(0u8)
+        hp.add(5usize).write(0u8)
+        hp.add(6usize).write(0u8)
+        hp.add(7usize).write(0u8)
+        hp.add(8usize).write(0u8)
+        hp.add(9usize).write(0xFFu8)
+        let (_, _, end_off) = emit_stored_blocks(packet.as_ptr(), 0usize, n, true, 0u64, 0u32, op, start + 10usize)
+        let crc = crc32(packet)
+        let isize = u32.wrap(n)
+        let tp = op.add(end_off)
+        tp.write(u8.wrap(crc))
+        tp.add(1usize).write(u8.wrap(crc >> 8))
+        tp.add(2usize).write(u8.wrap(crc >> 16))
+        tp.add(3usize).write(u8.wrap(crc >> 24))
+        tp.add(4usize).write(u8.wrap(isize))
+        tp.add(5usize).write(u8.wrap(isize >> 8))
+        tp.add(6usize).write(u8.wrap(isize >> 16))
+        tp.add(7usize).write(u8.wrap(isize >> 24))
+        out.set_len(end_off + 8usize)
+    }
+}
+
 /// Stateless variant of `deflate_zlib_into` (byte-for-byte identical to `deflate_zlib_into`).
 pub fn deflate_zlib_into_stateless(packet: List<u8>, out: mut List<u8>) {
     let n = packet.len()
-    assert(n <= MAX_UNCOMPRESSED, "deflate input exceeds MAX_UNCOMPRESSED")
+    assert(n <= MAX_DEFLATE_BYTES, "deflate input exceeds MAX_DEFLATE_BYTES")
     if n < DYN_MIN {
         let start = out.len()
         out.reserve(deflate_zlib_bound(n))
@@ -1530,8 +1948,7 @@ pub fn deflate_zlib_into_stateless(packet: List<u8>, out: mut List<u8>) {
             op.add(start).write(0x78u8)
             op.add(start + 1usize).write(0x9Cu8)
         }
-        var head: [u32; 1024] = [0u32; 1024]
-        let end_off = unsafe { deflate_small_fixed(packet.as_ptr(), n, head.as_mut_ptr(), 1u32, out.as_mut_ptr(), start + 2usize) }
+        let end_off = deflate_small_fixed_stateless(packet, mut out, start + 2usize)
         let check = adler32(packet)
         unsafe {
             let op = out.as_mut_ptr().add(end_off)
@@ -1555,14 +1972,21 @@ pub struct DeflatedTail {
 }
 
 pub fn deflate_tail(tail: List<u8>) -> DeflatedTail? {
+    let n = tail.len()
     var raw = List<u8>()
-    var state = DeflateScratch.new()
-    deflate_raw_with_state(tail, mut raw, mut state)
+    if n < DYN_MIN {
+        raw.reserve(deflate_raw_bound(n))
+        let end_off = deflate_small_fixed_stateless(tail, mut raw, 0usize)
+        unsafe { raw.set_len(end_off) }
+    } else {
+        var state = DeflateScratch.new()
+        deflate_raw_with_state(tail, mut raw, mut state)
+    }
     if raw.len() < 6 {
         return none
     }
     let header = (0x78u8, 0x9Cu8)
-    return some(DeflatedTail { header: header, raw: raw, adler: adler32(tail), len: tail.len() })
+    return some(DeflatedTail { header: header, raw: raw, adler: adler32(tail), len: n })
 }
 
 pub fn adler32_combine(first: u32, second: u32, second_len: usize) -> u32 {
@@ -1685,7 +2109,7 @@ pub fn compress_with_scratch(packet: List<u8>, threshold: i32, scratch: mut List
     }
     scratch.clear()
     push_varint_u32(mut scratch, u32.wrap(i32.wrap(n)))
-    deflate_zlib_into_stateless(packet, mut scratch)
+    deflate_zlib_into_in_scratch(packet, mut scratch)
     let out_len = scratch.len()
     var out = List<u8>()
     out.reserve(out_len)
@@ -1775,22 +2199,22 @@ pub fn decompress(body: own List<u8>, threshold: i32) -> List<u8> ! DecodeError 
     return out
 }
 
-/// Non-owning variant of `decompress` for shared cached bodies (avoids copying compressed bytes).
-pub fn decompress_borrowed(body: List<u8>, threshold: i32) -> List<u8> ! DecodeError {
-    let total = body.len()
-    if total > 0usize and unsafe { body.as_ptr().read() } == 0u8 {
+/// Non-owning variant of `decompress` over `body[from..to]`, avoiding an intermediate frame copy.
+pub fn decompress_borrowed_range(body: List<u8>, from: usize, to: usize, threshold: i32) -> List<u8> ! DecodeError {
+    assert(from <= to and to <= body.len(), "decompress_borrowed_range out of bounds")
+    let total = to - from
+    if total > 0usize and unsafe { body.as_ptr().add(from).read() } == 0u8 {
         let rest = total - 1usize
         var out = List<u8>()
         if rest > 0usize {
             out.reserve(rest)
             unsafe {
-                _ = memcpy(out.as_mut_ptr(), body.as_ptr().add(1usize), rest)
+                _ = memcpy(out.as_mut_ptr(), body.as_ptr().add(from + 1usize), rest)
                 out.set_len(rest)
             }
         }
         return out
     }
-    // Parse VarInt declared length directly without copying `body`
     var declared: i32 = 0
     var pos: usize = 0
     loop {
@@ -1800,7 +2224,7 @@ pub fn decompress_borrowed(body: List<u8>, threshold: i32) -> List<u8> ! DecodeE
         if pos == 5usize {
             fail DecodeError { message: String("VarInt too big") }
         }
-        let b = unsafe { body.as_ptr().add(pos).read() }
+        let b = unsafe { body.as_ptr().add(from + pos).read() }
         declared |= i32(b & 0x7Fu8) << (i32.wrap(pos) * 7)
         pos += 1usize
         if b < 0x80u8 {
@@ -1813,7 +2237,7 @@ pub fn decompress_borrowed(body: List<u8>, threshold: i32) -> List<u8> ! DecodeE
         if rest > 0usize {
             out.reserve(rest)
             unsafe {
-                _ = memcpy(out.as_mut_ptr(), body.as_ptr().add(pos), rest)
+                _ = memcpy(out.as_mut_ptr(), body.as_ptr().add(from + pos), rest)
                 out.set_len(rest)
             }
         }
@@ -1828,17 +2252,22 @@ pub fn decompress_borrowed(body: List<u8>, threshold: i32) -> List<u8> ! DecodeE
     let want = usize.wrap(declared)
     var out = List<u8>()
     out.reserve(want)
-    match decompress_into(body, pos, total, Format.Zlib, want, mut out) {
+    match decompress_into(body, from + pos, to, Format.Zlib, want, mut out) {
         ok(_) => {},
         err(Error.Truncated) => {},
         err(Error.Dictionary) => {},
         err(Error.Checksum) => fail DecodeError { message: "java.util.zip.DataFormatException: incorrect data check" },
-        err(_) => fail DecodeError { message: "java.util.zip.DataFormatException: {header_problem(body, pos, total)}" },
+        err(_) => fail DecodeError { message: "java.util.zip.DataFormatException: {header_problem(body, from + pos, to)}" },
     }
     if out.len() != want {
         fail DecodeError { message: "Badly compressed packet - actual length of uncompressed payload {out.len()} is does not match declared size {declared}" }
     }
     return out
+}
+
+/// Non-owning variant of `decompress` for shared cached bodies (avoids copying compressed bytes).
+pub fn decompress_borrowed(body: List<u8>, threshold: i32) -> List<u8> ! DecodeError {
+    return try decompress_borrowed_range(body, 0usize, body.len(), threshold)
 }
 
 fn header_problem(data: List<u8>, from: usize, to: usize) -> String {
@@ -1983,5 +2412,53 @@ fn fast_deflate_roundtrip_and_determinism() {
         let t3 = compress_with_deflate(two, 0, mut scratch, mut state)!
         assert(t1 == t3, "two-block skewed+stored determinism failed at pad={pad}")
         assert(decompress_borrowed(t1, 0)! == two, "two-block skewed+stored roundtrip failed at pad={pad}")
+    }
+
+    // Exercise >256-byte literal-only escape, gzip/stored/in-scratch helpers, and epoch wraps (128 large, 1024 small)
+    var esc = List<u8>()
+    esc.reserve(4096usize)
+    for _ in 0usize..600usize {
+        rng = rng.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        esc.push(u8.wrap(rng >> 56))
+    }
+    for _ in 0usize..2000usize {
+        esc.push(0x42u8)
+    }
+    let esc_c1 = compress(esc, 0)!
+    let esc_c2 = compress_with_scratch(esc, 0, mut scratch)!
+    let esc_c3 = compress_with_deflate(esc, 0, mut scratch, mut state)!
+    assert(esc_c1 == esc_c2 and esc_c2 == esc_c3, "literal-escape determinism failed")
+    assert(decompress_borrowed(esc_c1, 0)! == esc, "literal-escape roundtrip failed")
+
+    var gz = List<u8>()
+    deflate_gzip_into_in_scratch(esc, mut gz)
+    var gz_out = List<u8>()
+    assert(decompress_into(gz, 0, gz.len(), Format.Gzip, esc.len(), mut gz_out)!, "gzip in_scratch inflate failed")
+    assert(gz_out == esc, "gzip in_scratch roundtrip mismatch")
+
+    var st_z = List<u8>()
+    deflate_stored_zlib_into(esc, mut st_z)
+    var st_z_out = List<u8>()
+    assert(decompress_into(st_z, 0, st_z.len(), Format.Zlib, esc.len(), mut st_z_out)!, "stored zlib inflate failed")
+    assert(st_z_out == esc, "stored zlib roundtrip mismatch")
+
+    var st_g = List<u8>()
+    deflate_stored_gzip_into(esc, mut st_g)
+    var st_g_out = List<u8>()
+    assert(decompress_into(st_g, 0, st_g.len(), Format.Gzip, esc.len(), mut st_g_out)!, "stored gzip inflate failed")
+    assert(st_g_out == esc, "stored gzip roundtrip mismatch")
+
+    // Epoch wrap stress for both large (128+) and small (1024+) tables
+    let probe_lg: List<u8> = [0x33u8; 2500]
+    let ref_lg = compress(probe_lg, 0)!
+    for _ in 0usize..135usize {
+        let got = compress_with_deflate(probe_lg, 0, mut scratch, mut state)!
+        assert(got == ref_lg, "large epoch wrap determinism failed")
+    }
+    let probe_sm: List<u8> = [0x77u8; 300]
+    let ref_sm = compress(probe_sm, 0)!
+    for _ in 0usize..1035usize {
+        let got = compress_with_deflate(probe_sm, 0, mut scratch, mut state)!
+        assert(got == ref_sm, "small epoch wrap determinism failed")
     }
 }

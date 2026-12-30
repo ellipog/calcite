@@ -1499,3 +1499,97 @@ int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t ta
 | `task` | [`handle:config_task`](README.md#handles) | Uma tarefa de configuração registrada por este plugin. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## player_ally_rules
+
+Lê as regras temporárias de aliança deste plugin para o jogador, incluindo as alterações nesta chamada.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 493 | 1.112 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+
+Resultado: `bytes`. Um composto NBT no formato de rede com um composto para cada chave de regra, que contém o `team` dela. Versões futuras podem acrescentar campos.
+
+## player_set_ally_rule
+
+Adiciona ou substitui uma regra para um jogador. Enquanto o time indicado existir, os testes de aliança incluem as criaturas e os suportes de armadura dele. O time do jogador e o PvP permanecem iguais. Uma quinta chave entre todos os plugins retorna `budget_exceeded`. Versões futuras podem permitir mais. As regras expiram ao desconectar, desativar ou recarregar o plugin ou reiniciar o servidor.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 494 | 1.112 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+| `key` | `str` | Uma chave no espaço de nomes deste plugin, com até 128 bytes. |
+| `team` | `str` | O nome do time, com até 128 bytes: letras ASCII, dígitos, pontos, sublinhados, hífens ou sinais de mais, como em `/team add`. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## player_remove_ally_rule
+
+Remove uma regra deste plugin para o jogador. Uma chave ausente não tem efeito.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 495 | 1.112 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+| `key` | `str` | Uma chave no espaço de nomes deste plugin, com até 128 bytes. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## player_change_server
+
+Envia um jogador a outro servidor da rede pela conexão que ele já tem. O envio fica na fila. Quando o manipulador ou callback que fez a chamada retorna, `player_change_server` é disparado, e um cancelamento descarta o envio. O jogador continua jogando aqui até que o outro servidor tenha lugar para ele. Se não houver, ele fica e o chat diz o motivo. Retorna `not_found` para um servidor que não está na rede, `bad_argument` para este servidor e `denied` em um manipulador de `player_transfer` ou `player_change_server`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.136 | region, server, live | `player_admin` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+| `server` | `str` | O ID do servidor no `network.toml`. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## player_menu_view
+
+Lê o menu confirmado durante uma chamada de região ou servidor com acesso ao inventário. Retorna `wrong_phase` no turno de uma criatura, enquanto um clique ou uma receita ocupa o menu, quando as entidades necessárias estão indisponíveis ou quando um serviço, um provedor ou `mob_ai` lê uma tela rastreada. Retorna `denied` para telas sem rastreamento ou de outro plugin, `conflict` se o contêiner perdeu a validade ou recebeu uma `LootTable`, `unsupported` para telas de instâncias ao vivo e `budget_exceeded` acima de 1 MiB.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 526 | 1.147 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador nesta região. |
+
+Resultado: `bytes`. Um composto NBT sem nome. A pilha opcional `carried` acompanha `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int). O composto `contents` usa índices decimais e omite os espaços vazios. Os campos adicionais dependem do menu. Use `MenuView.read` para decodificar. Os campos adicionais formam um destes grupos (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)). `menu` contém o ID do menu, `mount` para uma montaria ou `inventory` para a grade de fabricação do jogador. O fabricador inclui os nove espaços de entrada e omite o resultado. Versões futuras podem acrescentar campos.

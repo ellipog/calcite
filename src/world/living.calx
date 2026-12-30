@@ -37,6 +37,7 @@ import random.taped.{TapedRandom}
 import resources.identifier.{Identifier}
 import server.log.{Entry}
 import std.java.math.{atan2 as java_atan2, cos as java_cos, pow}
+import world.damage.{VoidRule}
 import world.arrow.{ArrowAttack, ArrowHit, BlockStruck}
 import world.attributes.{ADD_VALUE, Attributes, Modifier, Wearing, attribute_id, equip, operation_names, slot_names, unworn, modifier_id}
 import world.callbacks.{BLOCK_FALL_ON, BLOCK_LAND, BLOCK_STEP_ON, BODY_CALLBACKS}
@@ -48,6 +49,7 @@ import world.placing.{sound_id_of}
 import world.body.{Body, BodyFacts, EntitySound, Moved, PORTAL_DELAY, SavedBody, bool_or, int_or, short_or}
 import world.uuids.{uuid_of, uuid_tag}
 import java.uuid.{Uuid as JavaUuid}
+import registry.registries.{GameEventProfile}
 import world.vibrations.{post_chunk_reads}
 import world.cloud.{Dose}
 import world.collision.{Aabb, CollisionBlocks, EnvBox, EnvRead, EnvStamp, counted_ground, counted_in, sturdy_block}
@@ -65,7 +67,7 @@ import world.goals.{Bred, GoalTable, Grazed, Temptations}
 import world.refs.{EntityRefs}
 import world.sulfur.{Archetype}
 import world.infested.{Infested}
-import world.inside.{Acted, CLEAR_FREEZE, Collector, EXTINGUISH, BlockEffect, bubble_open_above, FIRE_IGNITE, FREEZE, GatewayMove, Gateways, Inside, InsideFacts, LAVA_IGNITE, Movement, PortalProcess, Rain, Told, Touched, Travel, fluid_effects, inside_told, touch_block_with}
+import world.inside.{Acted, CLEAR_FREEZE, Collector, EXTINGUISH, BlockEffect, bubble_open_above, FIRE_IGNITE, FREEZE, GatewayMove, Gateways, Inside, InsideFacts, LAVA_IGNITE, Movement, PortalProcess, Rain, Told, Touched, Travel, fluid_effects, inside_check_cached, touch_block_with}
 import world.plugin_mobs.{PluginMobs}
 import world.pos.{BlockPos}
 import world.lightning.{BoltDue}
@@ -737,6 +739,9 @@ pub enum Shown {
     LiquidEntry((i32, i32, i32), bool)
     /// A fishing hook is changing state. Its tick resumes after this notice.
     HookState(i32, i32)
+    /// A fish approached, bit or escaped. The approach and bite counters
+    /// after the change. Neither is positive once the bite expires.
+    HookProgress(i32, i32)
     /// The block an arrow struck, what it does of it, `onProjectileHit`, which its level deals
     /// before the arrow lands (CAL-159).
     Struck(BlockStruck)
@@ -748,9 +753,9 @@ pub enum Shown {
     Pearled(PearlHit)
     /// What a snowball hit, which its level deals, `onHit`, before its removal's sent (CAL-201).
     Snowballed(PearlHit)
-    /// What an egg hit, as a snowball's, with how many chickens it hatches, its turn and its
-    /// stack, which its level deals, `ThrownEgg.onHit` (CAL-214).
-    Egged((PearlHit, i32, f32, Tag))
+    /// An egg's impact, the number drawn, and the yaw, pitch and shared flags
+    /// of the shot then. The hit already carries the egg stack.
+    Egged((PearlHit, i32, (f32, f32, i32)))
     /// What a bottle o' enchanting hit, as a snowball's, with how much experience it lets out,
     /// the way it's thrown, and whether it's silent, which its level deals,
     /// `ThrownExperienceBottle.onHit` (CAL-214).
@@ -1477,6 +1482,7 @@ pub struct LivingFacts {
     pub path_edits: PathTable = PathTable()
     /// The mob types plugins registered, which each mob of theirs is made by (CAL-3389).
     pub plugin_mobs: PluginMobs = PluginMobs()
+    pub game_event_profiles: Shared<Map<String, GameEventProfile>>? = none
     /// The sulfur cube archetypes, `sulfur_cube_archetype`'s, in its order (CAL-402).
     pub archetypes: List<Archetype>
     /// `#knocks_back_players_even_with_zero_damage` (26.4): items whose zero-damage hits still
@@ -1710,6 +1716,7 @@ pub struct LivingFacts {
     pub step_kinds: Shared<List<u8>>
     pub fall_kinds: Shared<List<u8>>
     pub block_flags: Shared<List<u8>>
+    pub state_flags: Shared<List<u8>>
     pub tag_gen: u64 = 0
 }
 
@@ -1732,6 +1739,8 @@ const FALL_FARMLAND: u8 = 6u8
 const FALL_TURTLE_EGG: u8 = 7u8
 
 const LF_TRAPDOOR: u8 = 1u8
+const SF_OPEN_TRAPDOOR: u8 = 1u8
+const SF_SCULK_INACTIVE: u8 = 2u8
 
 /// What a hurt did, as `hurtServer` has it (D416): whether it hurt, its answer; whether it took
 /// the whole of it, `tookFullDamage`, which its damage event, its sound and its knockback follow;
@@ -1903,6 +1912,20 @@ impl LivingFacts {
             }
             block_flags.push(bf)
         }
+        let n_states = usize(f.table.len())
+        var state_flags: List<u8> = [0u8; n_states]
+        for s in 0usize..n_states {
+            let st = u32.wrap(s)
+            let bid = usize(f.block(st))
+            var sf = 0u8
+            if bid < block_flags.len() and (block_flags[bid] & LF_TRAPDOOR) != 0u8 and f.get_bool(st, String("open")) {
+                sf = sf | SF_OPEN_TRAPDOOR
+            }
+            if bid < step_kinds.len() and step_kinds[bid] == STEP_SCULK_SENSOR and (f.get_name(st, String("sculk_sensor_phase")) ?? String()) == "inactive" {
+                sf = sf | SF_SCULK_INACTIVE
+            }
+            state_flags[s] = sf
+        }
         var frog_land_near_fluids = 0u32
         var axolotl_find_fluids = 0u32
         for fl in 0..32 {
@@ -2029,6 +2052,7 @@ impl LivingFacts {
             step_kinds: Shared(step_kinds),
             fall_kinds: Shared(fall_kinds),
             block_flags: Shared(block_flags),
+            state_flags: Shared(state_flags),
         }
     }
 
@@ -2090,6 +2114,10 @@ impl LivingFacts {
     }
 
     pub fn is_open_trapdoor(self, f: Facts, state: u32) -> bool {
+        let si = usize(state)
+        if si < self.state_flags.value.len() {
+            return (self.state_flags.value[si] & SF_OPEN_TRAPDOOR) != 0u8
+        }
         let block = usize(f.block(state))
         return block < self.block_flags.value.len() and (self.block_flags.value[block] & LF_TRAPDOOR) != 0u8 and f.get_bool(state, String("open"))
     }
@@ -2126,9 +2154,13 @@ pub struct Living {
     pub attrs_version: u64 = 0
     cached_attrs_ver: u64 = u64.MAX
     frost_clean_mod: u64 = u64.MAX
+    frost_applied_ver: u64 = u64.MAX
+    frost_applied_ticks: i32 = -1
     cached_step: f32 = 0.0f32
     cached_gravity: f64 = 0.0
     cached_air_drag_mod: f32 = 0.0f32
+    cached_in_air_drag: f32 = 0.91f32
+    cached_up_drag: f32 = 0.98f32
     cached_efficiency: f32 = 0.0f32
     cached_bounciness: f64 = 0.0
     cached_friction_mod: f32 = 0.0f32
@@ -2138,6 +2170,9 @@ pub struct Living {
     cached_max_health: f32 = 0.0f32
     cached_waypoint_tx_on: bool = false
     eye_env: EnvBox = EnvBox()
+    eye_clear: bool = false
+    eye_pos: (f64, f64, f64) = (0.0, 0.0, 0.0)
+    eye_size: (f32, f32) = (-1.0f32, -1.0f32)
     rest_stamp: EnvStamp = EnvStamp()
     rest_pos: (f64, f64, f64) = (0.0, 0.0, 0.0)
     rest_size: (f32, f32) = (-1.0f32, -1.0f32)
@@ -2723,7 +2758,10 @@ impl Living {
         if ver != self.cached_attrs_ver {
             self.cached_step = f32.nearest(self.attributes.value(lf.step_height))
             self.cached_gravity = self.attributes.value(lf.gravity)
-            self.cached_air_drag_mod = f32.nearest(self.attributes.value(lf.air_drag_modifier))
+            let adm = f32.nearest(self.attributes.value(lf.air_drag_modifier))
+            self.cached_air_drag_mod = adm
+            self.cached_in_air_drag = modified_friction(0.91f32, adm)
+            self.cached_up_drag = modified_friction(0.98f32, adm)
             self.cached_efficiency = f32.nearest(self.attributes.value(lf.movement_efficiency))
             self.cached_bounciness = self.attributes.value(lf.bounciness)
             self.cached_friction_mod = f32.nearest(self.attributes.value(lf.friction_modifier))
@@ -2736,7 +2774,7 @@ impl Living {
         }
         self.body.step = if self.hard_bodied { 0.0f32 } else { self.cached_step }
         self.body.gravity = self.cached_gravity
-        self.body.air_drag = modified_friction(if self.omni_air { 0.91f32 } else { 0.98f32 }, self.cached_air_drag_mod)
+        self.body.air_drag = if self.omni_air { self.cached_in_air_drag } else { self.cached_up_drag }
         self.body.efficiency = self.cached_efficiency
         self.body.bounciness = self.cached_bounciness
     }
@@ -4092,7 +4130,13 @@ impl Living {
     pub fn base_tick_end_alive<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, t: BodyFacts, blocks: B, heard: usize) -> (bool, bool) {
         self.entity_tick_end()
         if self.alive() {
-            _ = self.breathe(f, t, blocks, lf, false, true, heard)
+            let (_, in_water_air) = self.breathe_with_eye(f, t, blocks, lf, false, true, heard)
+            if not self.off_underwater or self.body.vehicle == none or not (self.body.water_eyes or self.body.in_own.water_eyes) {
+                return (true, false)
+            }
+            if self.body.water_eyes {
+                return (true, in_water_air)
+            }
             return (true, self.gets_off_underwater(f, t, blocks))
         }
         return (false, false)
@@ -4200,11 +4244,13 @@ impl Living {
         } else if not self.body.player {
             // `Entity.updateSwimming` (CAL-1106): checks `FluidTags.SWIMMABLE`.
             let riding = self.body.vehicle != none
-            let (bx, by, bz) = self.body.block()
             if self.swimming {
                 self.swimming = self.sprinting and self.body.in_swimmable and not riding
+            } else if self.sprinting and self.body.swimmable_eyes and not riding {
+                let (bx, by, bz) = self.body.block()
+                self.swimming = f.in_swimmable_tag(blocks.collision_state(bx, by, bz) ?? 0)
             } else {
-                self.swimming = self.sprinting and self.body.swimmable_eyes and not riding and f.in_swimmable_tag(blocks.collision_state(bx, by, bz) ?? 0)
+                self.swimming = false
             }
             self.data.set_flag(SHARED_FLAGS, SWIMMING_FLAG, self.swimming)
         }
@@ -4222,13 +4268,10 @@ impl Living {
         if not (vx * vx + vz * vz > f64(2.5000003e-7f32)) or self.body.random.next_int_below(5) != 0 {
             return
         }
-        let (x, y, z) = self.body.on_pos(f, t, blocks, 0.2f32)
-        let state = blocks.collision_state(x, y, z) ?? 0u32
-        let block = f.block(state)
-        for invisible in ["AirBlock", "BarrierBlock", "BubbleColumnBlock", "EndGatewayBlock", "EndPortalBlock", "LightBlock", "LiquidBlock", "MovingPistonBlock", "StructureVoidBlock"] {
-            if f.is_a(block, String(invisible)) {
-                return
-            }
+        let ((x, y, z), state) = self.body.on_pos_state(f, t, blocks, 0.2f32)
+        _ = (x, y, z)
+        if not drawn_block(f, state) {
+            return
         }
         _ = self.body.random.next_double()
         _ = self.body.random.next_double()
@@ -4260,13 +4303,20 @@ impl Living {
         let b = eye_box(self.body.x, self.body.y, self.body.z, self.body.width, self.body.eyes)
         let (bx0, by0, bz0, bx1, by1, bz1) = (floor(b.min_x), floor(b.min_y), floor(b.min_z), floor(b.max_x), floor(b.max_y), floor(b.max_z))
         if self.eye_env.stamp.edits != 0u64 and self.eye_env.x0 == bx0 and self.eye_env.y0 == by0 and self.eye_env.z0 == bz0 and self.eye_env.x1 == bx1 and self.eye_env.y1 == by1 and self.eye_env.z1 == bz1 {
-            let nwg = blocks.env_hit(bx0, by0, bz0, bx1, by1, bz1, self.eye_env.stamp, EnvRead.Blocks)
-            if nwg != 0u64 { self.eye_env.stamp.edits = nwg; return false }
+            if self.eye_clear or (self.eye_pos == (self.body.x, self.body.y, self.body.z) and self.eye_size == (self.body.width, self.body.eyes)) {
+                let nwg = blocks.env_hit(bx0, by0, bz0, bx1, by1, bz1, self.eye_env.stamp, EnvRead.Blocks)
+                if nwg != 0u64 { self.eye_env.stamp.edits = nwg; return false }
+            }
         }
-        let (in_wall, clear) = wall_contact(f, m, lf, blocks, b)
-        if clear {
+        let (in_wall, clear, lidded) = wall_contact(f, m, lf, blocks, b)
+        if not in_wall and (clear or not lidded) {
             let stamp = blocks.env_save(bx0, bz0, bx1, bz1)
-            if stamp.edits != 0u64 { self.eye_env = EnvBox { stamp: stamp, x0: bx0, y0: by0, z0: bz0, x1: bx1, y1: by1, z1: bz1 } }
+            if stamp.edits != 0u64 {
+                self.eye_env = EnvBox { stamp: stamp, x0: bx0, y0: by0, z0: bz0, x1: bx1, y1: by1, z1: bz1 }
+                self.eye_clear = clear
+                self.eye_pos = (self.body.x, self.body.y, self.body.z)
+                self.eye_size = (self.body.width, self.body.eyes)
+            }
         }
         return in_wall
     }
@@ -4301,6 +4351,11 @@ impl Living {
     }
 
     pub fn breathe<B: CollisionBlocks>(mut self, f: Facts, t: BodyFacts, blocks: B, lf: LivingFacts, breathing: bool, refills: bool, heard: usize) -> bool {
+        let (drowns, _) = self.breathe_with_eye(f, t, blocks, lf, breathing, refills, heard)
+        return drowns
+    }
+
+    pub fn breathe_with_eye<B: CollisionBlocks>(mut self, f: Facts, t: BodyFacts, blocks: B, lf: LivingFacts, breathing: bool, refills: bool, heard: usize) -> (bool, bool) {
         var in_water_air = false
         if self.body.water_eyes {
             let eye = self.body.y + f64(self.body.eyes)
@@ -4323,7 +4378,7 @@ impl Living {
                 if self.air() <= -20 {
                     self.set_air(0)
                     self.show(Shown.Event(67i8), heard)
-                    return true
+                    return (true, in_water_air)
                 }
             } else if self.air() < self.max_air and refills {
                 let more = self.more_air()
@@ -4333,7 +4388,7 @@ impl Living {
             let more = self.more_air()
             self.set_air(more)
         }
-        return false
+        return (false, in_water_air)
     }
 
     // `increaseAirSupply`: 4 more, up to its most, or a dolphin's whole at once (CAL-201).
@@ -4663,16 +4718,15 @@ impl Living {
     /// each level, `MAGIC_HURT` or `WITHER_HURT` and the amount, for its kind to deal, as
     /// `hurtServer`.
     pub fn effect_act<B: Warding>(mut self, lf: LivingFacts, i: usize, inverted: bool, blocks: B, mob: u64 = 0) -> (bool, i32, f32) {
-        let e = self.effects[i].copy()
-        if not e.remaining() {
+        if not self.effects[i].remaining() {
             return (false, NO_HURT, 0.0f32)
         }
-        let amp = e.amplifier()
-        let at = usize.wrap(e.id)
-        if not e.due(lf.effects[at], self.body.tick_count) {
+        let amp = self.effects[i].amplifier()
+        let at = usize.wrap(self.effects[i].id)
+        if not self.effects[i].due(lf.effects[at], self.body.tick_count) {
             return (true, NO_HURT, 0.0f32)
         }
-        if blocks.hears_of(HEARS_EFFECT_TICK) and not blocks.allow_effect_tick(mob, self.victim(), e) {
+        if blocks.hears_of(HEARS_EFFECT_TICK) and not blocks.allow_effect_tick(mob, self.victim(), self.effects[i].copy()) {
             return (true, NO_HURT, 0.0f32)
         }
         let kind = lf.effects[at].ticks
@@ -4792,10 +4846,9 @@ impl Living {
     // and its amount as much again for each level, `AttributeTemplate.create`.
     fn modifiers_on(mut self, lf: LivingFacts, id: i32, amplifier: i32) {
         lf.effects[usize.wrap(id)].own_on(mut self.attributes, amplifier)
-        let m = lf.effects[usize.wrap(id)].modifier else return
-        let (a, path, amount, operation) = m
-        self.attributes.take_off(a, modifier_id(path.copy()))
-        self.attributes.add_permanent(a, Modifier.named(path.copy(), amount * f64(amplifier + 1), operation))
+        let (a, modifier) = lf.effects[usize.wrap(id)].modifier_at(amplifier) else return
+        self.attributes.take_off(a, modifier.id)
+        self.attributes.add_permanent(a, modifier)
     }
 
     // `removeAttributeModifiers` of the kind `id`: its modifier off its attribute's instance.
@@ -4924,7 +4977,7 @@ impl Living {
         }
         // Its fall forgotten under slow falling or levitation, `resetFallDistance`, travelling
         // or not (D515).
-        if self.has_effect(SLOW_FALLING) or self.has_effect(LEVITATION) {
+        if not self.effects.is_empty() and (self.has_effect(SLOW_FALLING) or self.has_effect(LEVITATION)) {
             self.body.reset_fall()
         }
         if effective {
@@ -4983,7 +5036,9 @@ impl Living {
             return if careful { Stepped.Nothing } else { Stepped.Egg((x, y, z)) }
         }
         if kind == STEP_SCULK_SENSOR {
-            if (f.get_name(state, String("sculk_sensor_phase")) ?? String()) == "inactive" {
+            let si = usize(state)
+            let inactive = if si < lf.state_flags.value.len() { (lf.state_flags.value[si] & SF_SCULK_INACTIVE) != 0u8 } else { (f.get_name(state, String("sculk_sensor_phase")) ?? String()) == "inactive" }
+            if inactive {
                 return Stepped.Sensor((x, y, z))
             }
             return Stepped.Nothing
@@ -5088,12 +5143,20 @@ impl Living {
             self.data.set(TICKS_FROZEN, Value.Number(thawed))
         }
         if thawed > 0 {
-            let snow = powder_snow_id()
-            let part = f32.nearest(f64(thawed.min(TICKS_TO_FREEZE))) / f32.nearest(f64(TICKS_TO_FREEZE))
-            self.attributes.replace(lf.movement_speed, Modifier { id: snow, amount: f64(-0.05f32 * part), operation: ADD_VALUE })
-            self.frost_clean_mod = u64.MAX
+            let clamped = thawed.min(TICKS_TO_FREEZE)
+            let ver = self.attributes.version()
+            if clamped != self.frost_applied_ticks or ver != self.frost_applied_ver {
+                let snow = powder_snow_id()
+                let part = f32.nearest(f64(clamped)) / f32.nearest(f64(TICKS_TO_FREEZE))
+                self.attributes.replace(lf.movement_speed, Modifier { id: snow, amount: f64(-0.05f32 * part), operation: ADD_VALUE })
+                self.frost_applied_ticks = clamped
+                self.frost_applied_ver = self.attributes.version()
+                self.frost_clean_mod = u64.MAX
+            }
         } else if self.frost_clean_mod != self.attributes.version() {
-            self.attributes.take_off(lf.movement_speed, powder_snow_id())
+            self.attributes.take_off_minecraft(lf.movement_speed, "powder_snow")
+            self.frost_applied_ticks = -1
+            self.frost_applied_ver = u64.MAX
             self.frost_clean_mod = self.attributes.version()
         }
         return self.body.tick_count % 40 == 0 and thawed >= TICKS_TO_FREEZE and can
@@ -5235,7 +5298,7 @@ impl Living {
     /// `LivingEntity.igniteForTicks`'s ticks of fire for `ticks`: as many times its
     /// `burning_time`, rounded up, `Mth.ceil` (CAL-490), as fire protection shortens them.
     pub fn burning(self, ticks: i32) -> i32 {
-        return i32.saturate((f64(ticks) * self.attributes.value(attribute("burning_time"))).ceil())
+        return i32.saturate((f64(ticks) * self.attributes.value(10u32)).ceil())
     }
 
     /// The end of `applyEffectsFromBlocks` (D434), `was` what `fire_before` kept, as its body's
@@ -5449,10 +5512,10 @@ impl Living {
             return
         }
         let was_up = self.body.vy
-        self.body.slow_falling = self.has_effect(SLOW_FALLING)
+        self.body.slow_falling = not self.effects.is_empty() and self.has_effect(SLOW_FALLING)
         // A strider whose block's lava goes through the air, `shouldTravelInFluid`'s
         // `canStandOnFluid` (CAL-392).
-        let on_fluid = self.body.stands_on_lava and f.fluid_in(blocks.collision_state(floor(self.body.x), floor(self.body.y), floor(self.body.z)) ?? 0u32, String("minecraft:lava"))
+        let on_fluid = self.body.stands_on_lava and f.in_lava_tag(blocks.collision_state(floor(self.body.x), floor(self.body.y), floor(self.body.z)) ?? 0u32)
         if self.body.in_liquid() and not self.flying and not on_fluid {
             let falling = self.body.vy <= 0.0
             let old_y = self.body.y
@@ -5476,12 +5539,14 @@ impl Living {
             }
             // `floatInLiquidWhileRidden`: rise of 0.04 while anything rides it and it's deeper in
             // `#entity_floatable` than it jumps from, `#can_float_while_ridden` (CAL-933, CAL-1441).
-            let floats_ridden = match lf.can_float_while_ridden {
-                some(list) => list.contains(self.kind),
-                none => self.floats_ridden,
-            }
-            if floats_ridden and not self.body.passengers.is_empty() and floatable_depth(f, self.body) > self.jump_threshold() {
-                self.body.vy = self.body.vy + f64(0.04f32)
+            if not self.body.passengers.is_empty() {
+                let floats_ridden = match lf.can_float_while_ridden {
+                    some(list) => list.contains(self.kind),
+                    none => self.floats_ridden,
+                }
+                if floats_ridden and floatable_depth(f, self.body) > self.jump_threshold() {
+                    self.body.vy = self.body.vy + f64(0.04f32)
+                }
             }
         } else if self.gliding {
             self.travel_fall_flying<B, ROUTED>(lf, f, m, t, blocks, fast_lava, mut sounds)
@@ -5584,7 +5649,7 @@ impl Living {
         if self.body.no_physics or self.body.snaps_to_block or self.body.own_box != none or self.body.sunk != 0.0 { return false }
         if self.body.stuck != (0.0, 0.0, 0.0) or not self.body.others.is_empty() { return false }
         if self.body.player or not self.body.owned or self.body.removed or self.body.vehicle != none { return false }
-        if self.discards_friction or self.has_effect(LEVITATION) or self.has_effect(SLOW_FALLING) or self.body.was_in_powder_snow { return false }
+        if self.discards_friction or (not self.effects.is_empty() and (self.has_effect(LEVITATION) or self.has_effect(SLOW_FALLING))) or self.body.was_in_powder_snow { return false }
         if not (self.body.width > 0.0f32 and self.body.height > 0.0f32) or self.move_dist > self.next_step { return false }
         if self.body.shift or self.body.bounciness != 0.0 or self.body.bounced_on != none { return false }
         return not self.climber or (i32(self.data.byte(CLIMBER_FLAGS)) & 1 == 0)
@@ -5637,8 +5702,11 @@ impl Living {
                 }
                 if hit {
                     self.body.slow_falling = false; self.body.horizontal_collision = false; self.body.vertical_collision = true; self.body.vertical_below = true; self.body.on_ground = true; self.body.support = some(sup); self.body.no_blocks = false
-                    let drag = if self.cached_attrs_ver == self.attributes.version() { self.cached_air_drag_mod } else { f32.nearest(self.attributes.value(lf.air_drag_modifier)) }
-                    let up = modified_friction(if self.omni_air { 0.91f32 } else { 0.98f32 }, drag)
+                    let up = if self.cached_attrs_ver == self.attributes.version() {
+                        if self.omni_air { self.cached_in_air_drag } else { self.cached_up_drag }
+                    } else {
+                        modified_friction(if self.omni_air { 0.91f32 } else { 0.98f32 }, f32.nearest(self.attributes.value(lf.air_drag_modifier)))
+                    }
                     self.body.vx = 0.0; self.body.vy = (0.0 - self.body.effective_gravity()) * f64(up); self.body.vz = 0.0
                     self.rest_step_skip = true
                     return
@@ -5647,9 +5715,9 @@ impl Living {
         }
         let attrs_cached = self.cached_attrs_ver == self.attributes.version()
         let friction = if self.body.on_ground {
-            let (px, py, pz) = self.body.on_pos(f, t, blocks, 0.500001f32)
+            let ((px, py, pz), ground_st) = self.body.on_pos_state(f, t, blocks, 0.500001f32)
             let fmod = if attrs_cached { self.cached_friction_mod } else { f32.nearest(self.attributes.value(lf.friction_modifier)) }
-            modified_friction(m.friction_of(f, counted_ground(f, blocks, px, py, pz)), fmod)
+            modified_friction(m.friction_of(f, counted_in(f, blocks, ground_st, px, py, pz)), fmod)
         } else {
             1.0f32
         }
@@ -5659,12 +5727,12 @@ impl Living {
         self.climb_clamp(lf, f, blocks)
         let wanted = (self.body.vx, self.body.vy, self.body.vz)
         let (dx, dy, dz) = if ROUTED == 2 { self.travel_motion(blocks, wanted) } else { wanted }
-        self.move_self(lf, f, m, t, blocks, dx, dy, dz, fast_lava, mut sounds)
+        let moved_feet = self.move_self_feet(lf, f, m, t, blocks, dx, dy, dz, fast_lava, mut sounds)
         let mx = self.body.vx
         var my = self.body.vy
         let mz = self.body.vz
         // Where it climbs, or was in powder snow it walks on, as a rabbit climbs out (CAL-489).
-        if (self.body.horizontal_collision or self.jumping) and (self.on_climbable(lf, f, blocks) or (self.body.was_in_powder_snow and self.walks_on_snow())) {
+        if (self.body.horizontal_collision or self.jumping) and (self.on_climbable_known(lf, f, blocks, moved_feet) or (self.body.was_in_powder_snow and self.walks_on_snow())) {
             my = 0.2
         }
         let levitation = if self.effects.is_empty() { -1 } else { self.effect_amplifier(LEVITATION) }
@@ -5679,11 +5747,14 @@ impl Living {
             self.body.vz = mz
             return
         }
-        let drag = if self.cached_attrs_ver == self.attributes.version() { self.cached_air_drag_mod } else { f32.nearest(self.attributes.value(lf.air_drag_modifier)) }
-        let in_air = modified_friction(0.91f32, drag)
+        let (in_air, up) = if self.cached_attrs_ver == self.attributes.version() {
+            (self.cached_in_air_drag, if self.omni_air { self.cached_in_air_drag } else { self.cached_up_drag })
+        } else {
+            let drag = f32.nearest(self.attributes.value(lf.air_drag_modifier))
+            let ia = modified_friction(0.91f32, drag)
+            (ia, if self.omni_air { ia } else { modified_friction(0.98f32, drag) })
+        }
         let across = friction * in_air
-        // Up and down as across where it moves through the air every way alike (CAL-177).
-        let up = if self.omni_air { in_air } else { modified_friction(0.98f32, drag) }
         self.body.vx = mx * f64(across)
         self.body.vy = my * f64(up)
         self.body.vz = mz * f64(across)
@@ -5909,6 +5980,37 @@ impl Living {
         return climbs
     }
 
+    fn on_climbable_known<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, blocks: B, moved_feet: ((i32, i32, i32), u32)?) -> bool {
+        if self.never_climbs {
+            return false
+        }
+        if self.climber {
+            return i32(self.data.byte(CLIMBER_FLAGS)) & 1 != 0
+        }
+        if self.flying or (self.body.player and self.body.no_physics) {
+            return false
+        }
+        let (bx, by, bz) = self.body.block()
+        let state = match moved_feet {
+            some((at, st)) => {
+                if at == (bx, by, bz) and blocks.asks_nothing(bx, bz, bx, bz) {
+                    st
+                } else {
+                    blocks.collision_state(bx, by, bz) ?? 0
+                }
+            },
+            none => blocks.collision_state(bx, by, bz) ?? 0,
+        }
+        if self.gliding and f.in_set(state, lf.glide_through) {
+            return false
+        }
+        let climbs = climbable_read(lf, f, blocks, state, bx, by, bz)
+        if climbs {
+            self.last_climbable = some((bx, by, bz))
+        }
+        return climbs
+    }
+
     /// Read-only equivalent of `on_climbable` without updating `last_climbable` (CAL-589).
     pub fn on_climbable_peek<B: CollisionBlocks>(self, lf: LivingFacts, f: Facts, blocks: B) -> bool {
         if self.never_climbs {
@@ -5968,14 +6070,18 @@ impl Living {
     /// `isPassenger` (CAL-179), or is a player flying or crouched on the ground,
     /// `getMovementEmission` (D421), and the block's slowing. One that ignores its falls, a bee,
     /// has none of `checkFallDamage` (CAL-177).
-    pub fn move_self<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, dx: f64, dy: f64, dz: f64, _fast_lava: bool, sounds: mut List<EntitySound>) {
-        self.body.slow_falling = self.has_effect(SLOW_FALLING)
+    pub fn move_self<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, dx: f64, dy: f64, dz: f64, fast_lava: bool, sounds: mut List<EntitySound>) {
+        _ = self.move_self_feet(lf, f, m, t, blocks, dx, dy, dz, fast_lava, mut sounds)
+    }
+
+    fn move_self_feet<B: CollisionBlocks>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, dx: f64, dy: f64, dz: f64, _fast_lava: bool, sounds: mut List<EntitySound>) -> ((i32, i32, i32), u32)? {
+        self.body.slow_falling = not self.effects.is_empty() and self.has_effect(SLOW_FALLING)
         let (sx, sy, sz) = self.body.unstuck_move(dx, dy, dz)
         // Only its own moves and its player's are backed off an edge, not a piston's, shulker
         // box's, or peeking shulker's push (CAL-445, CAL-1464).
         let (bx, bz) = if self.body.no_physics or self.body.noclip >= 0 or self.body.no_back_off { (sx, sz) } else { self.backed_off(f, m, blocks, sx, sy, sz) }
         let (px, py, pz) = (self.body.x, self.body.y, self.body.z)
-        let went = self.body.collide_move(f, m, t, blocks, bx, sy, bz) else return
+        let went = self.body.collide_move(f, m, t, blocks, bx, sy, bz) else return none
         if self.body.x != px or self.body.y != py or self.body.z != pz {
             // Its waypoint's looked at as `move` sets where it is, `setPosRaw`, before its fall's
             // and its steps' sounds (CAL-490), and before what the rest of `move` shows, such as
@@ -5988,7 +6094,7 @@ impl Living {
         // accumulation and `checkFallDamage` (`fallOn`, dust, `HIT_GROUND`) run inside
         // `Entity.applyEffectsFromBlocks()` after `stepOn` and `checkInsideBlocks` (`Entity.java:962-983`).
         if self.body.removed {
-            return
+            return none
         }
         // Not where a player steers it, whose client moves it, `canSimulateMovement` (CAL-179).
         if self.body.owned or self.body.player {
@@ -6004,8 +6110,9 @@ impl Living {
         // A player who flies or glides isn't slowed by what they're on, `Player.getBlockSpeedFactor`
         // (CAL-1135).
         if not (self.body.player and (self.flying or self.gliding)) {
-            self.body.slow_by_block(f, m, t, blocks)
+            return some(self.body.slow_by_block_known_feet(f, m, t, blocks, went.effect, went.effect_state))
         }
+        return none
     }
 
     /// `Entity.applyEffectsFromBlocks` (`Entity.java:975-983`, 26.4): accumulates `fallDistance`
@@ -6025,10 +6132,28 @@ impl Living {
         if not self.body.owned {
             return
         }
-        let (ex, ey, ez) = self.body.on_pos(f, t, blocks, 0.2f32)
-        // only a landing with fall distance uses the state. preserve the chunk
-        // request and let fall_checks handle striders and mobs that ignore falls.
+        // only a landing with fall distance uses the block position or state. preserve the chunk
+        // request when unloaded chunks might be touched.
         let no_landing = not self.body.on_ground or (self.body.fall == 0.0 and move_dy >= 0.0)
+        if no_landing {
+            let (cx, cz) = match self.body.support {
+                some((sx, _, sz)) => (sx, sz),
+                none => (floor(self.body.x), floor(self.body.z)),
+            }
+            if blocks.asks_nothing(cx, cz, cx, cz) {
+                self.body.accumulate_fall(move_dy)
+                if not self.ignores_falls {
+                    if self.body.stands_on_lava and self.body.in_lava() {
+                        self.body.reset_fall()
+                    } else if self.body.on_ground {
+                        self.body.reset_fall()
+                        self.last_climbable = none
+                    }
+                }
+                return
+            }
+        }
+        let (ex, ey, ez) = self.body.on_pos(f, t, blocks, 0.2f32)
         let effect = if no_landing and blocks.asks_nothing(ex, ez, ex, ez) { 0u32 } else { blocks.collision_state(ex, ey, ez) ?? 0 }
         let went = Moved { mx: 0.0, my: move_dy, mz: 0.0, pos_dy: move_dy, x_hit: false, z_hit: false, vertically: move_dy.abs() > 0.0, effect: (ex, ey, ez), effect_state: effect }
         self.fall_checks(lf, f, m, blocks, went, mut sounds)
@@ -6498,6 +6623,17 @@ impl Living {
         let length = if went.my == 0.0 { across } else { (went.mx * went.mx + went.my * went.my + went.mz * went.mz).sqrt() }
         let gone = f32.nearest(length * f64(0.6f32))
         let gone_across = f32.nearest(across * f64(0.6f32))
+        if went.my == 0.0 and not (self.move_dist + gone > self.next_step) and not self.flapping() {
+            let (cx, cz) = match self.body.support {
+                some((sx, _, sz)) => (sx, sz),
+                none => (floor(self.body.x), floor(self.body.z)),
+            }
+            if blocks.asks_nothing(cx, cz, cx, cz) {
+                self.move_dist = self.move_dist + gone
+                self.fly_dist = self.fly_dist + gone
+                return
+            }
+        }
         let (sx, sy, sz) = self.body.on_pos(f, t, blocks, 1.0e-5f32)
         let same = (sx, sy, sz) == went.effect
         let standing = if same { went.effect_state } else { blocks.collision_state(sx, sy, sz) ?? 0 }
@@ -7376,7 +7512,7 @@ impl ArmorStand {
             self.living.body.eyes = 0.0f32
             return
         }
-        let s = f32.nearest(self.living.attributes.value(attribute_id(String("scale")) ?? 0))
+        let s = f32.nearest(self.living.attributes.value(30u32))
         if self.small() {
             self.living.body.width = 0.5f32 * 0.5f32 * s
             self.living.body.height = 1.975f32 * 0.5f32 * s
@@ -7633,8 +7769,21 @@ impl ArmorStand {
     // end, `after_inside`. What it meets is told as it meets it, `Told`, and nothing once it isn't
     // alive (CAL-613).
     fn inside<B: CollisionBlocks + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, sounds: mut List<EntitySound>) {
-        let moves = self.living.final_moves()
-        self.inside_along(lf, f, m, t, blocks, items, moves, mut sounds)
+        self.living.body.finish_moves()
+        if not self.living.body.affected_by_blocks() {
+            return
+        }
+        var move_dy = 0.0
+        for mv in self.living.body.last_moves {
+            move_dy = move_dy + (mv.to.1 - mv.from.1)
+        }
+        // One that isn't alive goes into none, and no block is read for it (CAL-3051).
+        let (inside, said) = if self.living.alive() {
+            inside_check_cached(f, t.inside, blocks, self.living.body.last_moves, self.living.body.width, self.living.body.height, self.living.body.own_box, self.living.body.fall, blocks.intersections_asked(), mut self.living.body.plain_env)
+        } else {
+            (List<Inside>(), Told())
+        }
+        self.inside_resolved(lf, f, m, t, blocks, items, move_dy, inside, said, mut sounds)
     }
 
     /// What blocks do to it as a piston pushes it from `from`, `moveEntityByPiston` (CAL-1108):
@@ -7665,14 +7814,31 @@ impl ArmorStand {
         if not self.living.body.affected_by_blocks() {
             return
         }
-        let was = self.living.fire_before()
-        var c = Collector()
+        var move_dy = 0.0
+        for mv in moves {
+            move_dy = move_dy + (mv.to.1 - mv.from.1)
+        }
         // One that isn't alive goes into none, and no block is read for it (CAL-3051).
         let (inside, said) = if self.living.alive() {
-            inside_told(f, blocks, moves, self.living.body.width, self.living.body.height, self.living.body.fall, blocks.intersections_asked())
+            inside_check_cached(f, t.inside, blocks, moves, self.living.body.width, self.living.body.height, self.living.body.own_box, self.living.body.fall, blocks.intersections_asked(), mut self.living.body.plain_env)
         } else {
             (List<Inside>(), Told())
         }
+        self.inside_resolved(lf, f, m, t, blocks, items, move_dy, inside, said, mut sounds)
+    }
+
+    fn inside_resolved<B: CollisionBlocks + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, move_dy: f64, inside: List<Inside>, said: own Told, sounds: mut List<EntitySound>) {
+        let was = self.living.fire_before()
+        if not inside.is_empty() or not said.met.is_empty() {
+            self.inside_contacts(lf, f, t, blocks, items, inside, said, sounds)
+        }
+        self.living.check_fall_dy(lf, f, m, t, blocks, move_dy, mut sounds)
+        let rained = self.living.body.doused_by_rain(blocks)
+        self.living.after_inside(was, rained, mut sounds)
+    }
+
+    fn inside_contacts<B: CollisionBlocks + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, t: BodyFacts, blocks: B, items: W, inside: List<Inside>, said: own Told, sounds: List<EntitySound>) {
+        var c = Collector()
         var told = said
         for i in inside {
             self.living.tell_met(told.done(), sounds.len())
@@ -7778,9 +7944,6 @@ impl ArmorStand {
                 },
             }
         }
-        self.living.check_fall_along(lf, f, m, t, blocks, moves, mut sounds)
-        let rained = self.living.body.in_rain(blocks)
-        self.living.after_inside(was, rained, mut sounds)
     }
 
     /// Its tick, as `tickNonPassenger` and `LivingEntity.tick` run it among `blocks`, in a level
@@ -7829,9 +7992,8 @@ impl ArmorStand {
         if self.living.entity_tick_on(f, t, blocks, fast_lava, mut sounds) {
             self.hurt_own(lf, f, blocks, items, "on_fire", sounds.len())
         }
-        // Below the level, hurt by 4 of `out_of_world`, `ArmorStand.onBelowWorld`, which bypasses
-        // its invulnerability and so kills it, `kill`, its `ENTITY_DIE` posted (CAL-1136).
-        if self.living.body.y < f64(min_y - 64) {
+        // A positive void hit still kills an armor stand through its ordinary damage path.
+        if blocks.void_hit(self.living.body.y, min_y) > 0.0f32 {
             self.hurt_own(lf, f, blocks, items, "out_of_world", sounds.len())
         }
         return self.living.base_tick_end_alive(lf, f, t, blocks, sounds.len())
@@ -7994,7 +8156,7 @@ impl ArmorStand {
     // only that hand holds something, else the main hand's.
     fn clicked_slot(self, at_y: f64) -> usize {
         let small = self.small()
-        let scale = f32.nearest(self.living.attributes.value(attribute_id(String("scale")) ?? 0u32))
+        let scale = f32.nearest(self.living.attributes.value(30u32))
         let y = at_y / f64(scale * (if small { 0.5f32 } else { 1.0f32 }))
         let worn = self.living.equipment.copy()
         if y >= 0.1 and y < 0.1 + (if small { 0.8 } else { 0.45 }) and (worn[2] != none) {
@@ -8191,7 +8353,7 @@ pub fn webs_about<B: CollisionBlocks>(f: Facts, blocks: B, random: mut LegacyRan
 /// with `AND`. A shulker box suffocates only with its lid closed, `NOT_CLOSED_SHULKER` (D440). A
 /// block whose chunk isn't loaded full suffocates nothing.
 pub fn in_wall_at<B: CollisionBlocks>(f: Facts, m: MovementStates, lf: LivingFacts, blocks: B, x: f64, y: f64, z: f64, width: f32, eyes: f32) -> bool {
-    let (in_wall, _) = wall_contact(f, m, lf, blocks, eye_box(x, y, z, width, eyes))
+    let (in_wall, _, _) = wall_contact(f, m, lf, blocks, eye_box(x, y, z, width, eyes))
     return in_wall
 }
 
@@ -8202,8 +8364,9 @@ fn eye_box(x: f64, y: f64, z: f64, width: f32, eyes: f32) -> Aabb {
 }
 
 // only a box with no suffocating states stays clear as the eyes move within it
-fn wall_contact<B: CollisionBlocks>(f: Facts, m: MovementStates, lf: LivingFacts, blocks: B, b: Aabb) -> (bool, bool) {
+fn wall_contact<B: CollisionBlocks>(f: Facts, m: MovementStates, lf: LivingFacts, blocks: B, b: Aabb) -> (bool, bool, bool) {
     var clear = true
+    var lidded = false
     let mover = Mover.empty()
     for by in floor(b.min_y)..=floor(b.max_y) {
         for bz in floor(b.min_z)..=floor(b.max_z) {
@@ -8213,18 +8376,21 @@ fn wall_contact<B: CollisionBlocks>(f: Facts, m: MovementStates, lf: LivingFacts
                     continue
                 }
                 clear = false
-                if f.lidded(state) and blocks.shulker_open(bx, by, bz) {
-                    continue
+                if f.lidded(state) {
+                    lidded = true
+                    if blocks.shulker_open(bx, by, bz) {
+                        continue
+                    }
                 }
                 for s in m.state_boxes(f, state, bx, by, bz, mover) {
                     if meets(moved(s, f64(bx), f64(by), f64(bz)), b) {
-                        return (true, false)
+                        return (true, false, lidded)
                     }
                 }
             }
         }
     }
-    return (false, clear)
+    return (false, clear, lidded)
 }
 
 /// `onClimbable`'s look at the block at x, y, z, a player's as well as a living entity's
@@ -8549,7 +8715,7 @@ pub const COMBAT_KNOCKBACK: u32 = 3
 pub const WORKER_COMBAT_OPS: u32 = (1u32 << COMBAT_DAMAGE) | (1u32 << COMBAT_COOLDOWN) | (1u32 << COMBAT_KNOCKBACK)
 
 /// What a level's plugins are asked about in the middle of a living entity's turn, as bits
-/// (CAL-2822). Hurts and heals keep all mobs on the server thread. Effect ticks keep only
+/// (CAL-2822). Hurts and heals keep all mobs on the server thread. Block reactions and effect ticks keep only
 /// the types a listener can hear.
 pub const HEARS_DAMAGE: u32 = 1
 pub const HEARS_HEAL: u32 = 2
@@ -8558,6 +8724,8 @@ pub const HEARS_BODY_WEAR: u32 = 4
 pub const HEARS_LAND: u32 = 8
 /// A plugin can skip the action of a due effect before it hurts, heals or changes the entity.
 pub const HEARS_EFFECT_TICK: u32 = 16
+/// A handler can decline one block's contribution to a mob's movement through it.
+pub const HEARS_MOB_BLOCK_CONTACT: u32 = 32
 
 /// How hard a hurt pushes what it hurts, `dealDefaultKnockback`'s `0.4F` made a double.
 pub const HURT_PUSH: f64 = 0.4000000059604645
@@ -8735,6 +8903,19 @@ pub fn reduced_damage(r: Reductions) -> (f32, f32) {
 /// UUID, place and motion, its turn, its health, and its shared flags.
 pub type Victim = LivingView
 
+/// The action that restores health. Carry it through the combat call so the server
+/// only has to build the event fields when a plugin listens.
+pub enum HealOrigin {
+    Regeneration
+    Passive
+    WitherSpawn
+    InstantEffect
+    Peaceful
+    Food
+    Interaction
+    WitherSkull
+}
+
 /// What calls plugins' `combat` ops for a level's hurts and pushes on the server's thread, as
 /// `Warding`'s `combat_damage`, `combat_cooldown` and `combat_knockback` ask (CAL-2186, CAL-2187):
 /// none where the op's plugins can't answer, for vanilla's own.
@@ -8743,8 +8924,9 @@ pub interface CombatCalls {
     fn cooldown(self, here: u64, victim: Victim, d: Damage, types: DamageTypes, damage: f32, last_hurt: f32, cooldown: i32) -> (u32, i32)?
     fn knockback(self, here: u64, victim: Victim, d: Damage, types: DamageTypes, k: Knock) -> (f64, f64, f64)?
     fn hurt(self, here: u64, mob: u64, victim: Victim, d: Damage, amount: f32, push: f64) -> (f32, f64)?
-    fn heal(self, here: u64, mob: u64, victim: Victim, amount: f32, reason: str) -> f32?
+    fn heal(self, here: u64, mob: u64, victim: Victim, amount: f32, origin: HealOrigin) -> f32?
     fn land(self, here: u64, victim: Victim, state: u32, at: (i32, i32, i32), distance: f64) -> f64?
+    fn mob_contact(self, here: u64, victim: Victim, state: u32, at: (i32, i32, i32)) -> bool
     fn effect_tick(self, here: u64, mob: u64, victim: Victim, effect: ActiveEffect) -> bool
     fn body_wear(self, here: u64, victim: Victim, stack: Tag, amount: i32, change: i32) -> (i32, bool)?
 }
@@ -8785,6 +8967,10 @@ impl CombatAsks {
 /// as `damageContext`'s loot context does, and protection's value effects from the entity's own,
 /// `theirs`, `victim.getRandom()` (CAL-681).
 pub interface Warding {
+    /// Damage to a living entity below the level. An ordinary level uses the game's rule.
+    fn void_hit(self, y: f64, min_y: i32) -> f32 {
+        return VoidRule().hit(y, min_y)
+    }
     fn protection<R: RandomSource, V: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R, theirs: mut V) -> (f32, List<String>)
     fn immune<R: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R) -> (bool, List<String>)
     /// The armor effectiveness of `weapon`'s enchantments against a damage whose context is
@@ -8893,9 +9079,9 @@ pub interface Warding {
     fn ask_hurt(self, mob: u64, victim: Victim, d: Damage, amount: f32, push: f64) -> (f32, f64)? {
         return some((amount, push))
     }
-    /// What plugins' `entity_heal` leaves of a heal of `amount` of `victim`, the mob at the address
-    /// `mob`, `reason` why: none where one cancels it (CAL-2822).
-    fn ask_heal(self, mob: u64, victim: Victim, amount: f32, reason: str) -> f32? {
+    /// What remains of this mob's recovery after `entity_heal`, or none if a handler
+    /// cancels it (CAL-2822).
+    fn ask_heal(self, mob: u64, victim: Victim, amount: f32, origin: HealOrigin) -> f32? {
         return some(amount)
     }
     /// Whether the due action of an active effect may run. The timer advances either way.
@@ -9078,10 +9264,8 @@ pub fn drawn_block(f: Facts, state: u32) -> bool {
         return false
     }
     let block = f.block(state)
-    for name in ["LiquidBlock", "BarrierBlock", "LightBlock", "StructureVoidBlock", "EndPortalBlock", "EndGatewayBlock", "BubbleColumnBlock", "MovingPistonBlock"] {
-        if f.is_a(block, String(name)) {
-            return false
-        }
+    if f.is_a_str(block, "LiquidBlock") or f.is_a_str(block, "BarrierBlock") or f.is_a_str(block, "LightBlock") or f.is_a_str(block, "StructureVoidBlock") or f.is_a_str(block, "EndPortalBlock") or f.is_a_str(block, "EndGatewayBlock") or f.is_a_str(block, "BubbleColumnBlock") or f.is_a_str(block, "MovingPistonBlock") {
+        return false
     }
     return true
 }

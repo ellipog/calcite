@@ -33,6 +33,7 @@ import world.block_palette.{BlockContainer}
 import pack.vanilla.{data_path, vanilla_data}
 import plugin.block_info.{BlockBook}
 import plugin.registries.{PluginRegistries}
+import plugin.worldgen.{CompleteChunk}
 import random.any.{AnyPositional, AnyRandom}
 import random.legacy.{LegacyRandom}
 import random.taped.{TapedRandom}
@@ -86,7 +87,7 @@ import worldgen.sampler.{Context, CornerFaces, SharedCornerFaces, SharedQuart2D,
 import worldgen.secret.{Keyed}
 import worldgen.structure_world.{DEBUG_GEN_DEPTH, DEBUG_GEN_MIN_Y, DEBUG_GEN_SEA_LEVEL, FLAT_GEN_DEPTH, FLAT_GEN_MIN_Y, FLAT_GEN_SEA_LEVEL, StructureWorld}
 import worldgen.debug_gen.{place_debug}
-import worldgen.structures.{BlockSpreadCache, Config as StructureConfig, RingSearch, Rings, StructureState, Structures, create_structures, create_structures_in_block, generate, monument_again, prepare_block_spread, ring_search, start_tag_at}
+import worldgen.structures.{BlockSpreadCache, Config as StructureConfig, RingSearch, RingVisit, Rings, StructureState, Structures, create_structures, create_structures_in_block, generate, monument_again, prepare_block_spread, ring_search, start_tag_at}
 import worldgen.survive.{Env}
 import worldgen.template.{Bounds, Processor, Settings, Template, TemplateAsk, TemplateService, Templates, place_in_world}
 import worldgen.noise.{Volume}
@@ -443,6 +444,15 @@ pub struct StartOutput {
 }
 
 pub interface TerrainProvider {
+    fn complete(self) -> bool { return false }
+    fn make_complete(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, registries: TerrainRegistries?, density: own DensitySource) -> CompleteChunk? {
+        _ = (x, z)
+        _ = states
+        _ = chunk
+        _ = registries
+        _ = density
+        return none
+    }
     fn worker_cache(self) -> bool { return false }
     fn batch(self, opening: bool)
     fn queue(self, joining: bool)
@@ -516,6 +526,7 @@ pub struct TerrainHook {
 unsafe impl Send for TerrainHook {}
 
 impl TerrainHook {
+    pub fn complete(self) -> bool { return self.provider.complete() }
     pub fn worker_cache(self) -> bool { return self.provider.worker_cache() }
     pub fn claims_starts(self) -> bool { return self.provider.claims_starts() }
 
@@ -843,6 +854,7 @@ pub struct FinishJob {
     pub biomes: Shared<List<i32>>
     pub refs: List<Refs>
     pub starts: List<Start>
+    pub shared_starts: Shared<List<Start>>? = none
     /// The `blending_data` it keeps, where it's old (CAL-502).
     pub blending: Blending? = none
     /// Whether to retain packed disk representations on the finished `Chunk` to avoid re-packing
@@ -936,7 +948,7 @@ impl Job {
 /// wrong, as Calcite has no crash for it to be.
 pub enum Made {
     /// A ring search's set, its place in the set's list, and the chunk it found.
-    Ring(usize, usize, i32, i32, List<Entry>)
+    Ring(usize, usize, i32, i32, List<Entry>, RingVisit?)
     /// The block's chunks' starts, `z` outer, `x` inner, and the starts its chunks saved, given
     /// their boxes, by `chunk_key` (CAL-1213).
     Starts(i32, i32, List<List<Start>>, List<Entry>, List<(i64, List<Start>)>)
@@ -1057,7 +1069,7 @@ impl Worker {
         let warn: List<Entry> = [Entry.warn("Couldn't make {kind.describe()}, as it panicked: {message}")]
         let quarts = usize.wrap(self.w.level_height >> 2) * 16
         return match kind {
-            JobKind.Ring(set, index) => Made.Ring(set, index, 0, 0, warn),
+            JobKind.Ring(set, index) => Made.Ring(set, index, 0, 0, warn, none),
             JobKind.Starts(bx, bz) => {
                 var lists = List<List<Start>>()
                 for _ in 0..(1 << (BLOCK_SHIFT * 2)) {
@@ -1072,7 +1084,11 @@ impl Worker {
                 }
                 Made.Biomes(bx, bz, lists, warn)
             },
-            JobKind.Terrain(x, z) => Made.Terrain(x, z, RegionChunk.of(self.g.env.facts, air_filled(self.w.level_min, self.w.level_height)), warn),
+            JobKind.Terrain(x, z) => {
+                // There is no separate biome job to finish a substitute chunk with.
+                if self.complete_generator() { return Made.Unavailable(x, z) }
+                Made.Terrain(x, z, RegionChunk.of(self.g.env.facts, air_filled(self.w.level_min, self.w.level_height)), warn)
+            },
             JobKind.Decorate(x, z) => {
                 var chunks = List<RegionChunk>()
                 for _ in 0..9 {
@@ -1203,8 +1219,10 @@ impl Terrain {
         let z = job.z
         var upscaled = try CachedChunkBiomes.upscale_chunk_scratch(x, z, self.min_y, self.height, job.biomes, self.biomes.seed, self.table.biome_count(), mut self.upscale_nb, mut self.upscale_vals)
         var unavailable = false
-        let density = DensitySource { functions: self.functions.copy(), data: data.copy() }
-        let replacement = if let hook = job.hook { hook.value.fill(job, self.table, self.min_y, mut upscaled, mut unavailable, self.registries, density) } else { none }
+        let density_opt: DensitySource? = if job.hook != none { some(DensitySource { functions: self.functions.copy(), data: data.copy() }) } else { none }
+        let replacement = if let hook = job.hook {
+            hook.value.fill(job, self.table, self.min_y, mut upscaled, mut unavailable, self.registries, density_opt!.copy())
+        } else { none }
         if unavailable { return none }
         self.ctx.reset()
         self.ctx.beard = job.beard
@@ -1268,7 +1286,7 @@ impl Terrain {
                 let source = stage_chunk(self.table, air_filled(self.min_y, self.height), upscaled, quarts)
                 var result = stage_chunk(self.table, f, upscaled, quarts)
                 var vanilla = true
-                match hook.value.replace_chunk_stage(WORLDGEN_STAGE_TERRAIN, x, z, self.table, source, mut result, mut vanilla, if let tables = self.registries { some(tables.value.copy()) } else { none }, some(density.copy())) {
+                match hook.value.replace_chunk_stage(WORLDGEN_STAGE_TERRAIN, x, z, self.table, source, mut result, mut vanilla, if let tables = self.registries { some(tables.value.copy()) } else { none }, density_opt.copy()) {
                     TerrainResult.Vanilla => {},
                     TerrainResult.Unavailable => return none,
                     TerrainResult.Replaced(_) => {
@@ -1293,9 +1311,15 @@ impl Terrain {
         if noise_height > 0 {
             let cd_opt: CarvingData? = some(try generate_carving_mask_program(self.functions.value.program, self.mat.value, self.ctx, mut self.biomes, mut self.corners, self.carvers.value, self.seed, x, z, self.min_y, self.height, false))
             var err_out: Thrown? = none
+            if not blended {
+                self.ctx.faces = self.faces.take()
+            }
             match build_surface_fused_program(mut f, self.functions.value.program, self.shape, self.mat.value, self.rules.value, self.table, mut self.ctx, mut chunk_biomes, mut aquifer, cd_opt, x, z) {
                 ok => {},
                 err(t) => err_out = some(t),
+            }
+            if not blended {
+                self.faces = self.ctx.faces.take()
             }
             if let cd = cd_opt {
                 recycle_carving_mask(mut self.corners, cd)
@@ -1313,7 +1337,7 @@ impl Terrain {
             let source = before!
             var result = stage_chunk(self.table, f, chunk_biomes.sections, job.biomes[4].value)
             var vanilla = true
-            match hook.value.replace_chunk_stage(WORLDGEN_STAGE_SURFACE_AND_CARVERS, x, z, self.table, source, mut result, mut vanilla, if let tables = self.registries { some(tables.value.copy()) } else { none }, some(density.copy())) {
+            match hook.value.replace_chunk_stage(WORLDGEN_STAGE_SURFACE_AND_CARVERS, x, z, self.table, source, mut result, mut vanilla, if let tables = self.registries { some(tables.value.copy()) } else { none }, density_opt.copy()) {
                 TerrainResult.Vanilla => {},
                 TerrainResult.Unavailable => return none,
                 TerrainResult.Replaced(_) => {
@@ -1887,12 +1911,31 @@ impl Worker {
             Job.Ring(r) => {
                 let set = r.set
                 let index = r.index
+                let before = self.w.biomes.last
+                let origin = r.origin()
+                let fork = r.fork_seed()
+                // The volume path has private scratch space and the search has its
+                // own fork of the random. Never skip the point sampler's writes.
+                let batched = self.w.biomes.source.samples_runs(self.w.functions.value.program, self.w.biomes.climate)
+                // A tie can depend on what this worker just sampled. Leave the job
+                // in its turn and carry the last leaf forward even on a hit.
+                if let visit = r.previous {
+                    if batched and visit.origin == origin and visit.before == before and visit.fork == fork {
+                        self.w.biomes.last = visit.after
+                        return Made.Ring(set, index, visit.x, visit.z, [], none)
+                    }
+                }
                 match ring_search(mut self.w.biomes, self.w.functions.value.program, r) {
                     ok(c) => {
                         let (cx, cz) = c
-                        Made.Ring(set, index, cx, cz, List<Entry>())
+                        let visit = if batched {
+                            some(RingVisit { origin: origin, fork: fork, before: before, after: self.w.biomes.last, x: cx, z: cz })
+                        } else {
+                            none
+                        }
+                        Made.Ring(set, index, cx, cz, [], visit)
                     },
-                    err(t) => Made.Ring(set, index, 0, 0, [Entry.warn("Couldn't place a stronghold ring position: {t.exception}: {t.message}")]),
+                    err(t) => Made.Ring(set, index, 0, 0, [Entry.warn("Couldn't place a stronghold ring position: {t.exception}: {t.message}")], none),
                 }
             },
             Job.Starts(bx, bz, rings, adjusted, saved) => {
@@ -1918,9 +1961,15 @@ impl Worker {
                 let unmade: FinishJob? = if let hook = self.setup.value.terrain_hook {
                     if hook.value.claims_chunk_stage(WORLDGEN_STAGE_INITIAL_MOBS) { some(f.copy()) } else { none }
                 } else { none }
-                let FinishJob { x: x, z: z, made: made, biomes: biomes, refs: refs, starts: starts, blending: blending, cache_disk: cache_disk } = f
+                let FinishJob { x: x, z: z, made: made, biomes: biomes, refs: refs, starts: starts, shared_starts: shared_starts, blending: blending, cache_disk: cache_disk } = f
                 var lines = List<Entry>()
-                let st_tag = if starts.is_empty() and refs.is_empty() {
+                let st_tag = if let sh = shared_starts {
+                    if sh.value.is_empty() and refs.is_empty() {
+                        self.empty_structures.copy()
+                    } else {
+                        structures_tag(self.placer.structures.value, refs, sh.value, x, z)
+                    }
+                } else if starts.is_empty() and refs.is_empty() {
                     self.empty_structures.copy()
                 } else {
                     structures_tag(self.placer.structures.value, refs, starts, x, z)
@@ -2132,7 +2181,10 @@ impl Worker {
                     return List<Start>()
                 }
                 let known = self.placer.structures.value.structure_ids.copy()
-                let starts = match decode_starts(record.bytes, ChunkPos { x: x, z: z }, known, mut self) {
+                // Replay never calls the plugin. Recreate the originals for the
+                // same retained-start check used when the answer was recorded.
+                let originals = self.vanilla_starts_opt(x, z, block_cache, mut problems)
+                let starts = match decode_starts(record.bytes, ChunkPos { x: x, z: z }, known, mut self, originals) {
                     ok(got) => got,
                     err(reason) => {
                         let problem = "Couldn't replay the structure starts of chunk [{x}, {z}]: {reason}"
@@ -2170,7 +2222,7 @@ impl Worker {
                         return List<Start>()
                     }
                     let known = self.placer.structures.value.structure_ids.copy()
-                    let starts = match decode_starts(result.bytes, ChunkPos { x: x, z: z }, known, mut self) {
+                    let starts = match decode_starts(result.bytes, ChunkPos { x: x, z: z }, known, mut self, out) {
                         ok(starts) => {
                             hook.value.record_starts(x, z, result)
                             starts
@@ -2291,6 +2343,50 @@ impl Worker {
         return Made.Biomes(bx, bz, lists, problems)
     }
 
+    pub fn complete_generator(self) -> bool {
+        let hook = self.setup.value.terrain_hook else return false
+        return hook.value.complete()
+    }
+
+    // The generator tools start from air. Only a successful call with a valid biome
+    // plane gets here, so no partly written chunk can reach the scheduler.
+    fn complete_terrain(self, hook: TerrainHook, x: i32, z: i32) -> Made {
+        let table = self.g.env.facts.table.copy()
+        let low = self.w.level_min
+        let height = self.w.level_height
+        let source = Chunk.new(table, low, height >> 4, u32.wrap(self.terrain.plains.max(0)))
+        var complete = hook.provider.make_complete(x, z, table, source, self.stage_registries(), self.density_source()) else return Made.Unavailable(x, z)
+        var filled = air_filled(low, height)
+        var quarts = List<i32>()
+        var upscaled = List<BiomeContainer>()
+        quarts.reserve(source.section_count() * 64)
+        for i in 0..source.section_count() {
+            let section = complete.take_section(i)
+            if let data = section {
+                for j in 0..4096usize { filled.set_state(i * 4096 + j, data.states[j]) }
+            }
+            // The wire order is Y,Z,X. The generator's quart grid is X,Y,Z.
+            for qx in 0..4usize {
+                for qy in 0..4usize {
+                    for qz in 0..4usize {
+                        let col = qz * 4 + qx
+                        let id = if let data = section { data.biomes[qy * 16 + col] } else { complete.columns[col] }
+                        quarts.push(i32.wrap(id))
+                    }
+                }
+            }
+            upscaled.push(biome_container_from_quarts(quarts, i * 64, table.biome_count()))
+        }
+        filled.provider_materials = true
+        filled.provider_biomes = some(Shared(quarts))
+        filled.terrain_edits = some(Shared(complete.edits.terrain.copy()))
+        reprime_wg_heightmaps(mut filled, table)
+        var region = RegionChunk.of(self.g.env.facts, filled)
+        region.upscaled_biomes = upscaled
+        region.custom_upscaled_biomes = true
+        return Made.Terrain(x, z, region, [])
+    }
+
     // The chunk's terrain, its beardifier given its kernel here, or what was saved of it.
     fn make_terrain(mut self, job: own TerrainJob) -> Made {
         let x = job.x
@@ -2368,6 +2464,9 @@ impl Worker {
                 },
                 other => return other,
             }
+        }
+        if let hook = j.hook {
+            if hook.value.complete() { return self.complete_terrain(hook.value, x, z) }
         }
         if self.debug or self.flat_layers != none {
             let table = self.g.env.facts.table.copy()
@@ -3658,6 +3757,10 @@ fn to_chunk_view(table: BlockStates, f: Filled, non_air: List<i32>, upscaled: mu
         lut = [255u8; 65536]
     }
     var row = List<u32>()
+    var scratch_entries = List<u32>()
+    var scratch_counts = List<i32>()
+    scratch_entries.reserve(16usize)
+    scratch_counts.reserve(16usize)
     var sections = List<Section?>()
     var empty_biomes = List<u32>()
     sections.reserve(count)
@@ -3719,15 +3822,13 @@ fn to_chunk_view(table: BlockStates, f: Filled, non_air: List<i32>, upscaled: mu
         let overflow = pack_res < 0
         let plen: usize = if overflow { 0usize } else { usize.wrap(pack_res) }
         if not overflow {
-            var entries = List<u32>()
-            var counts = List<i32>()
-            entries.reserve(plen)
-            counts.reserve(plen)
+            scratch_entries.clear()
+            scratch_counts.clear()
             for p in 0..plen {
-                entries.push(u32(pal[p]))
-                counts.push(pcnt[p])
+                scratch_entries.push(u32(pal[p]))
+                scratch_counts.push(pcnt[p])
             }
-            let (ne, tk, fl, tfl, li, po, comparators) = table.count_palette(entries, counts)
+            let (ne, tk, fl, tfl, li, po, comparators) = table.count_palette(scratch_entries, scratch_counts)
             if not cache_disk {
                 if let bc = BlockContainer.try_generated_rows(pal, plen, longs_buf, strategy) {
                     sections.push(some(Section.from_counted_container(strategy, bc, b, ne, tk, fl, tfl, li, po, comparators)))
@@ -3750,7 +3851,7 @@ fn to_chunk_view(table: BlockStates, f: Filled, non_air: List<i32>, upscaled: mu
                         }
                         disk_longs.set_len(256usize)
                     }
-                    packed_list.push(some(Shared(Packed { palette: entries, data: some(disk_longs) })))
+                    packed_list.push(some(Shared(Packed { palette: scratch_entries.copy(), data: some(disk_longs) })))
                     hashes_list.push(hash_u16_section(f.states, base))
                 }
                 continue
@@ -3769,9 +3870,9 @@ fn to_chunk_view(table: BlockStates, f: Filled, non_air: List<i32>, upscaled: mu
                 ok(storage) => {
                     var cached_disk: Shared<Packed>? = none
                     if cache_disk {
-                        cached_disk = some(Shared(Packed { palette: entries.copy(), data: some(storage.longs()) }))
+                        cached_disk = some(Shared(Packed { palette: scratch_entries.copy(), data: some(storage.longs()) }))
                     }
-                    let bc = BlockContainer.from_packed_direct(entries, storage)
+                    let bc = BlockContainer.from_packed_direct(scratch_entries.copy(), storage)
                     sections.push(some(Section.from_counted_container(strategy, bc, b, ne, tk, fl, tfl, li, po, comparators)))
                     empty_biomes.push(0u32)
                     if cache_disk {

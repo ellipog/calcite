@@ -201,6 +201,8 @@ En spiller brukte et item på en blokk eller klikket på den med tom hånd.
 | `face` | [`enum:Face`](types.md#face) | nei | Siden spilleren klikket på. |
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden spilleren brukte. |
 | `item` | `item` | nei | Itemet i den hånden. Utelates hvis hånden er tom. Valgfritt. |
+| `use_block` | `bool` | ja | Lar blokken spilleren klikket på, reagere, for eksempel ved å åpne en meny. Standardverdien er `true`. Hvis klikket fortsetter, kan en aktiv instans fortsatt behandle det og åpne sin egen meny. |
+| `use_item` | `bool` | ja | Lar blokken bruke gjenstanden i hånden og gjenstanden virke eller bli plassert. Standardverdien er `true`. |
 
 ## player_interact_entity
 
@@ -215,6 +217,7 @@ En spiller brukte et item på en entitet eller klikket på den med tom hånd.
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden spilleren brukte. |
+| `drop_leads` | `bool` | ja | Om bånd som løsnes med dette klikket, faller som gjenstander. Standardverdien er `true`. Bruk `false` for å hindre at båndene faller uten å avbryte klikket. Fra 1.110. |
 
 ## block_break
 
@@ -274,6 +277,8 @@ En spiller er i ferd med å plukke opp en itementitet.
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Itementiteten. |
 | `item` | `item` | nei | Stabelen til entiteten. |
+| `remaining` | `i32` | nei | Hvor mange gjenstander som ville blitt liggende på bakken med inventaret slik det var før hendelsen ble behandlet. Fra 1.108. |
+| `show_pickup` | `bool` | ja | Om alle som følger gjenstanden skal få animasjonen når hele stabelen plukkes opp. Starter som true. Klienter spiller lyden av at den plukkes opp, sammen med animasjonen. Fra 1.108. |
 
 ## item_consumed
 
@@ -371,6 +376,7 @@ En entitet er på vei inn i en verden, uansett hva den kommer av. Avbryter du, k
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nei | Hvorfor entiteten spawner. |
 | `parent` | [`handle:entity`](README.md#handles) | nei | Satt når en shulker deler seg: den opprinnelige shulkeren, som allerede har teleportert seg. Hvis du avbryter, blir kopien borte og originalen blir på målstedet. Senere versjoner kan ta det med for andre entiteter også, så sjekk typen til entiteten. Valgfritt. |
+| `orb_source` | [`enum:OrbSource`](types.md#orbsource) | nei | Hva som ga den nye erfaringskulen, hvis det er kjent. Fra 1.114. Senere versjoner kan sette det for andre kuler, så regn et manglende felt som ukjent. Valgfritt. |
 
 ## entity_remove
 
@@ -400,6 +406,8 @@ En spiller eller en mob er i ferd med å bli skadet. Avbryter du, er det som om 
 | `attacker` | [`handle:entity`](README.md#handles) | nei | Entiteten som angriper, hvis det er en. Valgfritt. |
 | `amount` | `f32` | ja | Skaden før skjold og rustning. I ventetiden mellom skader er det bare det som overstiger forrige treff. Et endelig tall på minst 0. |
 | `knockback` | `f64` | ja | Styrken på skyvet som følger med skaden. Et endelig tall på minst 0. |
+| `context_owner` | `str` | nei | ID-en til pluginen som ga konteksten. Valgfritt. |
+| `context` | `nbt` | nei | Den sammensatte taggen pluginen ga for dette treffet. Valgfritt. |
 
 ## entity_death
 
@@ -433,6 +441,7 @@ En spiller eller en mob er i ferd med å få tilbake helse.
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `amount` | `f32` | ja | Helsepoeng, endelig og minst 0. |
 | `reason` | `str` | nei | Årsaken: `eating`, `peaceful`, `regen`, `magic` eller `wither`. |
+| `source` | [`enum:HealSource`](types.md#healsource) | nei | Det som gir helse tilbake. Siden 1.111. Eldre verter oppgir årsaken bare i `reason`. Valgfritt. |
 
 ## effect_apply
 
@@ -518,6 +527,10 @@ En spiller eller en annen entitet er på vei gjennom en portal, før utgangen by
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `from` | [`handle:world`](README.md#handles) | nei | Verdenen den forlater. |
 | `to` | [`handle:world`](README.md#handles) | nei | Verdenen den skal til. |
+| `entry` | `block_pos` | nei | Portalblokken i `from` som startet reisen. For en tilskuer er det blokken de klikket på. Fra 1.115. |
+| `gateway_exact` | `bool` | nei | Bare for en End-port. Angir om porten bruker den nøyaktige blokken den er knyttet til. Valgfritt. |
+| `gateway_link` | `block_pos` | nei | Den lagrede utgangsblokken, hvis den finnes. Søket kan velge et annet landingssted. Valgfritt. |
+| `gateway_destination` | `vec3` | ja | Nøyaktig landingssted for denne reisen i samme verden. Krever `world_write`. Valgfritt. |
 
 ## chunk_load
 
@@ -806,11 +819,11 @@ En spiller døde. Hendelsen skjer etter at items med Curse of Vanishing er borte
 
 ## player_swing
 
-En klient ba om et slag. Hendelsen skjer før serveren behandler det. Pakken angir ingen hånd, så serveren bruker hovedhånden.
+Klienten ba om et sving med hovedhånden. Avbryter du det, ser ikke andre spillere svinget. Angrepsstyrken nullstilles likevel. Kan avbrytes fra 1.113.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 54 | 1.1 | region | nei | `core` |
+| 54 | 1.1 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1136,6 +1149,10 @@ Fullført spillerhandling som ikke kan avbrytes. Valgfrie felt gjelder bare denn
 | `slot` | `str` | nei | Utstyrsplassen til det reparerte itemet. Valgfritt. |
 | `amount` | `i32` | nei | Antall gjenopprettede holdbarhetspoeng. Valgfritt. |
 | `block` | `block_pos` | nei | Målblokken, hvis handlingen har en. Valgfritt. |
+| `mend_slot` | `i32` | nei | Gjenstandens plass i inventaret da den ble reparert, eller -1 utenfor inventaret. Bare for `mending`. Valgfritt. |
+| `xp_spent` | `i32` | nei | Erfaring brukt i dette trinnet av `mending`. En gratis reparasjon gir null her. Valgfritt. |
+| `xp_left` | `i32` | nei | Erfaringen som var igjen rett etter dette trinnet av `mending`, før en ny reparasjon eller hendelsen for mottak av erfaring. Valgfritt. |
+| `xp_source` | `str` | nei | Kilden til erfaringen brukt til `mending`, enten `orb` eller `mining`. Valgfritt. |
 
 ## block_placed
 
@@ -1695,3 +1712,210 @@ En aktiv effekt er i ferd med å virke. Avbryter du, hopper serveren bare over d
 | `amplifier` | `i32` | nei | Effektnivået minus én. |
 | `flags` | `u32` | nei | Legg til 1 for omgivelseseffekt, 2 for partikler og 4 for ikonet. |
 | `player` | [`handle:player`](README.md#handles) | nei | Finnes bare når den berørte entiteten er en spiller. Valgfritt. |
+
+## fishing_hook_progress
+
+En fisk har nærmet seg, bitt på eller sluppet taket. Varselet kan ikke avbrytes.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 107 | 1.109 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | nei | Fiskekroken. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen kroken er i. |
+| `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | nei | Det som nettopp skjedde ved kroken. |
+| `ticks` | `i32` | nei | Den nye telleren for tilnærmingen eller bittet, null hvis fisken slapp taket. Regn og tak påvirker hvor fort fisken nærmer seg. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som fisker, hvis spilleren fortsatt er i denne verdenen. Valgfritt. |
+
+## player_block_contact
+
+En spiller berører en av de innebygde blokkene som står i hendelsesguiden, for eksempel ild eller spindelvev. Senere versjoner kan legge til flere. Avbryt for å hoppe over bare denne blokkens reaksjon på denne kontakten. Samme blokk kan spørre igjen neste tikk.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 108 | 1.116 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken spilleren berørte. |
+| `state` | `u32` | nei | Blokktilstandens ID under kjøring. |
+
+## player_spin_contact
+
+Før en spiller i spinn treffer en annen spiller, en skapning eller et rustningsstativ. Avbryt for å hoppe over dette målet. Spinnet kan treffe neste mål i samme tikk. Et tillatt treff avslutter spinnet og snur bevegelsen som vanlig. Klienten kan fortsatt forutsi et tilbakesprett.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 109 | 1.117 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten, som også kan være en spiller. |
+
+## thrown_egg_hatch
+
+Et kastet egg har truffet noe. Avbryter du, klekkes ingenting fra egget. Egg som klekkes som blokker, som skilpaddeegg, er ikke med.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 110 | 1.127 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | nei | Egget ved treffet. Du kan lese øyeblikksbildet under dette kallet. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen der egget traff noe. |
+| `item` | `item` | nei | Gjenstandsstabelen egget hadde med seg. |
+| `shooter` | [`handle:entity`](README.md#handles) | nei | Den levende entiteten som kastet egget, hvis den fortsatt er tilgjengelig i denne verdenen. Valgfritt. |
+| `rolled` | `i32` | nei | Hvor mange kyllinger egget trakk, fra 0 til 4. Endres ikke når du endrer `count`. |
+| `count` | `i32` | ja | Antall mobs serveren forsøker å klekke, fra 0 til 4. Endringer krever `world_write`. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | ja | Mobtypen som kan tilkalles, opprinnelig `minecraft:chicken`. Endringer krever `world_write`. |
+
+## entity_construct
+
+Et ferdig mønster er i ferd med å bli til en golem eller en wither. Avbryt for å la mønsteret stå.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 111 | 1.131 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Den foreslåtte entiteten. Les øyeblikksbildet i dette kallet. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verden som inneholder mønsteret. |
+| `blocks` | `list:block_pos` | nei | Posisjonene i mønsteret i fjerningsrekkefølge, inkludert steder som må være luft. |
+| `states` | `nbt` | nei | En heltallstabell med kjøretids-ID-er for blokktilstander i samme rekkefølge som `blocks`. |
+
+## sulfur_cube_swallow
+
+En svovelkube har godtatt en blokk fra hånden til en spiller. Avbryt for å la begge stablene ligge. Å endre den foreslåtte gjenstanden krever `world_write` og lar spillerens stabel være urørt.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 112 | 1.133 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Svovelkuben. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden spilleren brukte. |
+| `old` | `item` | nei | Blokken kuben ville spyttet ut, hvis den har en. Valgfritt. |
+| `item` | `item` | ja | Én blokk å svelge. Den endelige blokken må kunne svelges og ha en annen type enn den forrige. |
+
+## sulfur_launch
+
+En geysir fra kraftig svovel har gitt en entitet fart oppover. Hver påført impuls blir rapportert, også for spillere. Filteret velger entiteten som ble skutt opp. Kallet hoppes over hvis plugins ikke har mer tid igjen i den ticken.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 113 | 1.133 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken med kraftig svovel. |
+| `source` | `block_pos` | nei | Stedet der geysiren bryter frem over vannet. |
+| `velocity` | `vec3` | nei | Hastigheten som impulsen la til, i blokker per tick. |
+| `motion` | `vec3` | nei | Hastigheten rett etter impulsen, i blokker per tick. |
+
+## dragon_cloud
+
+Pusten til en drage eller en ildkule fra en drage er i ferd med å danne en sky. Avbryter du, uteblir skyen og, for en ildkule, partikkeleffekten ved treff. Etterpå kan `entity_spawn` fortsatt avvise skyen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 114 | 1.133 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Skyen før den dannes. Les av midtpunktet med `entity_snapshot`. |
+| `source` | [`handle:entity`](README.md#handles) | nei | Dragen eller ildkulen. Sammenlign ildkulen med `projectile` i `projectile_hit` selv om den allerede er borte. |
+| `cause` | `str` | nei | `breath` for pusten til en sittende drage, `fireball` når en ildkule treffer. |
+| `radius` | `f32` | nei | Startradius i blokker. |
+| `wait_ticks` | `i32` | nei | Antall tikk før skyen begynner å gi effekter. |
+| `duration` | `i32` | nei | Antall aktive tikk etter ventetiden, med mindre skyen fjernes tidligere. |
+| `targets` | [`list:handle:entity`](README.md#handles) | nei | For en ildkule, opptil 1024 kandidater til midtpunktet i søkerekkefølge. Listen kan være tom. Kandidatene blir ikke nødvendigvis truffet. Valgfritt. |
+| `more` | `bool` | nei | For en ildkule, sann hvis noen kandidater ble utelatt. Valgfritt. |
+
+## player_change_server
+
+En spiller skal sendes til en annen server i nettverket med `player_change_server`. Avbryter du, blir spilleren her. Hendelsen utløses ikke når nettverket sender en spiller tilbake til inngangsserveren, for eksempel etter en utkastelse.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 115 | 1.136 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `server` | `str` | ja | Den andre serverens ID. Er det ikke en annen server i nettverket, beholdes forrige verdi. |
+
+## mob_block_contact
+
+En mobb berørte en blokk som kan påvirke den. Avbryt for å hoppe over virkningen av denne blokken denne gangen. Andre blokker og væsker virker fortsatt. Filteret velger mobben.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 116 | 1.139 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Mobben. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken som mobben berørte. |
+| `state` | `u32` | nei | Blokktilstandens ID under kjøring da mobben berørte blokken. |
+
+## structure_placed
+
+En `/place structure`-kommando fullførte plasseringen i alle chunkene uten feil. Hendelsen utløses én gang i regionen til den angitte posisjonen. Naturlig generering og andre plasseringskommandoer er utelatt.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 117 | 1.141 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen til kommandoen. |
+| `structure` | `str` | nei | Strukturens ID med navnerom. |
+| `pos` | `block_pos` | nei | Den angitte blokkposisjonen. |
+| `min` | `block_pos` | nei | De minste koordinatene til delene etter plasseringen, grensene medregnet. |
+| `max` | `block_pos` | nei | De største koordinatene til delene etter plasseringen, grensene medregnet. |
+| `piece_count` | `i32` | nei | Antall deler i den endelige strukturstarten. |
+
+## plugin_broadcast
+
+En systemmelding fra et programtillegg er klar ved barrieren. Krever `broadcast_filter`. Ved avbrudd mottar verken spillerne eller konsollen meldingen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 118 | 1.146 | global | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nei | ID-en til tillegget som sendte kunngjøringen. Tillegget mottar også sine egne kunngjøringer. |
+| `message` | `text` | ja | Tekstkomponenten som skal sendes. |
+| `permission` | `str` | nei | Den opprinnelige rettighetsnoden, eller en tom streng for alle. |
+| `players` | [`list:handle:player`](README.md#handles) | nei | Tilkoblede spillere med rettigheten, i rekkefølgen de ble med. Ingen behandler kan legge til spillere. |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | ja | Hopp over disse spillerne. Den nye listen erstatter tidligere unntak. Ukjente og gjentatte håndtak har ingen virkning. Valgfritt. |
+| `console` | `bool` | ja | Om konsollen skal få en kopi. Starter som sann. |
+
+## service_change
+
+En annen plugin begynte eller sluttet å eksportere en tjeneste. Krever `events` og `messaging`.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 119 | 1.149 | global | nei | `services` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nei | ID-en til pluginen som eksporterer tjenesten. |
+| `name` | `str` | nei | Tjenestens offentlige navn uten prefikset `live:`. |
+| `version` | `str` | nei | Den eksporterte versjonen uten byggmetadata. |
+| `reason` | `str` | nei | `export` legger til en registrering. Varslene `reload`, `unload`, `faults` og `budget` fjerner en registrering. |

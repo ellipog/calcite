@@ -440,7 +440,7 @@ W razie powodzenia zwraca 0.
 
 ## live_game_event
 
-Powiadamia skalkowe czujniki i innych odbiorców o zdarzeniu w grze.
+Powiadamia skalkowe czujniki i innych odbiorców o zdarzeniu gry lub wtyczki. Zwraca `not_found` dla zdarzenia, którego serwer nie zna lub które nie ma ustawień powiadamiania, oraz `wrong_phase`, zanim dane bloków świata będą gotowe. Gdy chunk nie jest wczytany, wywołanie się udaje, ale nikt tego nie słyszy.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -774,7 +774,7 @@ W razie powodzenia zwraca 0.
 
 ## live_entity_set
 
-Ustawia jedną z właściwości liczbowych bytu.
+Ustawia zapisywalną wartość liczbową bytu. Zapis w polu tylko do odczytu zwraca `unsupported`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1136,7 +1136,7 @@ int32_t calcite_v1_live_player_cooldown(uint64_t ctx, uint64_t player, uint32_t 
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Gracz. |
 | `item` | `u32` | ID przedmiotu nadane w czasie działania serwera. |
-| `ticks` | `i32` | Liczba ticków od teraz lub -1, aby pozostawić czas bez zmian. |
+| `ticks` | `i32` | Liczba ticków od teraz lub -1, aby pozostawić czas bez zmian. `bad_argument`, jeśli koniec wykracza poza zakres zegara. |
 
 Zwraca liczbę elementów. Liczba ticków, które pozostały przed wywołaniem funkcji.
 
@@ -1301,7 +1301,7 @@ W razie powodzenia zwraca 0.
 
 ## live_container
 
-Pojemnik powiązany z blokiem na podanej pozycji, np. skrzynia. W przypadku podwójnej skrzyni obejmuje obie połowy. Jeśli nie ma tam pojemnika, funkcja zwraca `not_found`. Działa też dla bloku innej wtyczki z polami `container` i `container_shared` w definicji: odpowiada instancja tamtej wtyczki, tak jak lejowi. Zwraca liczbę slotów. Dla pojemnika należącego do tej samej wtyczki, a także dla pojemnika innej wtyczki w czasie, gdy ta wtyczka sama odpowiada na takie wywołanie, zwraca `not_found`. Dotarcie do pojemników innej wtyczki jest dostępne od API wtyczek 1.64; wywołujący, który obsługuje starsze serwery, powinien najpierw sprawdzić, że `abi_version()` wynosi co najmniej `0x10040` (1.64).
+Pojemnik powiązany z blokiem na podanej pozycji, np. skrzynia. W przypadku podwójnej skrzyni obejmuje obie połowy. Jeśli nie ma tam pojemnika, funkcja zwraca `not_found`. Działa też dla bloku innej wtyczki z polami `container` i `container_shared` w definicji: odpowiada instancja tamtej wtyczki, tak jak lejowi. Zwraca liczbę slotów. Dla pojemnika należącego do tej samej wtyczki, a także dla pojemnika innej wtyczki w czasie, gdy ta wtyczka sama odpowiada na takie wywołanie, zwraca `not_found`. Dotarcie do pojemników innej wtyczki jest dostępne od API wtyczek 1.64; wywołujący, który obsługuje starsze serwery, powinien najpierw sprawdzić, że `abi_version()` wynosi co najmniej `0x10040` (1.64). To i pozostałe wywołania dotyczące pojemników zwracają `budget_exceeded`, gdy wyczerpał się czas w ticku na inne wtyczki i dlatego tamta nie została zapytana, oraz `service_failed`, gdy została zapytana i zawiodła. Wtyczka z `api_version` poniżej 1.138 w obu przypadkach otrzymuje `not_found`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ Wynik: `bytes`. Dla każdego zajętego slotu kolejno jego numer i długość sto
 
 ## live_container_set
 
-Ustawia zawartość slotu pojemnika i powiadamia obserwatorów. Funkcja zwraca `conflict`, jeśli inna wtyczka chroni pojemnik lub dowolną połowę podwójnej skrzyni. Zwraca `not_found` także wtedy, gdy wtyczka, do której należy pojemnik, nie zdołała przyjąć stosu, choć mogła go najpierw zapisać.
+Ustawia zawartość slotu pojemnika i powiadamia obserwatorów. Funkcja zwraca `conflict`, jeśli inna wtyczka chroni pojemnik lub dowolną połowę podwójnej skrzyni. Zwraca `service_failed`, gdy wtyczka, do której należy pojemnik, nie zdołała przyjąć stosu, choć mogła go najpierw zapisać.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2409,7 +2409,7 @@ W razie powodzenia zwraca 0.
 
 ## live_storage_read
 
-Odczytuje przez podaną stronę magazyn zasobów innych wtyczek we wskazanym miejscu, tak jak Transfer API Fabrica odczytuje `Storage<T>`. Dostępny jest tylko blok, którego definicja ma `storage: 1b`, a jego instancja odpowiada na `storage_read`. Zwraca `not_found`, gdy nie ma tam magazynu tego rodzaju, instancja bloku nie odpowiada, wywołanie sięgnęłoby do magazynu trzeciej wtyczki, identyfikatory zasobów są nieznane lub wyczerpał się czas w ticku na magazyny innych wtyczek. Własny magazyn wtyczki i bloki vanilla również dają `not_found`. Dostępne od API wtyczek 1.69. Wywołujący, który obsługuje starsze serwery, powinien najpierw sprawdzić, czy `abi_version()` wynosi co najmniej `0x10045`.
+Odczytuje przez podaną stronę magazyn zasobów innych wtyczek we wskazanym miejscu, tak jak Transfer API Fabrica odczytuje `Storage<T>`. Dostępny jest tylko blok, którego definicja ma `storage: 1b`, a jego instancja odpowiada na `storage_read`. Zwraca `not_found`, gdy nie ma tam magazynu tego rodzaju lub wywołanie sięgnęłoby do magazynu trzeciej wtyczki, `budget_exceeded`, gdy wyczerpał się czas w ticku na inne wtyczki i dlatego instancja bloku nie została zapytana, oraz `service_failed`, gdy została zapytana i zawiodła lub odpowiedziała czymś niemożliwym. Własny magazyn wtyczki i bloki vanilla również dają `not_found`. Dostępne od API wtyczek 1.69. Wywołujący, który obsługuje starsze serwery, powinien najpierw sprawdzić, czy `abi_version()` wynosi co najmniej `0x10045`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2432,7 +2432,7 @@ Wynik: `bytes`. Kolejne widoki dostępne przez tę stronę: długość widoku ja
 
 ## live_storage_move
 
-Wkłada zasób do magazynu innych wtyczek we wskazanym miejscu lub go z niego wyjmuje, tak jak `Storage.insert` i `Storage.extract` w Transfer API Fabrica. Dostępny jest tylko blok, którego definicja ma `storage: 1b`, a jego instancja odpowiada na `storage_move`. Przenoszony jest tylko ten sam zasób z tymi samymi komponentami. Gdy `simulate` ma wartość true, nic się nie zmienia, a odpowiedź podaje tylko, ile zostałoby przeniesione. Zwraca `bad_argument` przy ujemnej ilości, stronie powyżej 6, nieznanym rodzaju lub zasobie, błędnym wariancie albo pustym wariancie przedmiotu lub płynu, `conflict`, gdy zażądano rzeczywistego przeniesienia, a blok chroni inna wtyczka, oraz `not_found`, gdy nie ma takiego magazynu, instancja bloku zawiedzie, wywołanie sięgnęłoby do magazynu trzeciej wtyczki lub wyczerpał się czas w ticku. Właściciel może przenieść zasób, a potem zawieść, i żadna transakcja tego nie cofnie. Własny magazyn wtyczki i bloki vanilla dają `not_found`. Dostępne od API wtyczek 1.69. Wywołujący, który obsługuje starsze serwery, powinien najpierw sprawdzić, czy `abi_version()` wynosi co najmniej `0x10045`.
+Wkłada zasób do magazynu innych wtyczek we wskazanym miejscu lub go z niego wyjmuje, tak jak `Storage.insert` i `Storage.extract` w Transfer API Fabrica. Dostępny jest tylko blok, którego definicja ma `storage: 1b`, a jego instancja odpowiada na `storage_move`. Przenoszony jest tylko ten sam zasób z tymi samymi komponentami. Gdy `simulate` ma wartość true, nic się nie zmienia, a odpowiedź podaje tylko, ile zostałoby przeniesione. Zwraca `bad_argument` przy ujemnej ilości, stronie powyżej 6, nieznanym rodzaju lub zasobie, błędnym wariancie albo pustym wariancie przedmiotu lub płynu, `conflict`, gdy zażądano rzeczywistego przeniesienia, a blok chroni inna wtyczka, `not_found`, gdy nie ma takiego magazynu lub wywołanie sięgnęłoby do magazynu trzeciej wtyczki, `budget_exceeded`, gdy wyczerpał się czas w ticku na inne wtyczki i dlatego nic nie zostało przeniesione, oraz `service_failed`, gdy instancja bloku została zapytana i zawiodła: mogła wcześniej przenieść zasób i żadna transakcja tego nie cofnie. Po wywołaniu, które coś wyjęło, dwa następne, które coś wkładają, nie są odrzucane z powodu czasu w ticku, aby można to było włożyć gdzie indziej lub z powrotem. Własny magazyn wtyczki i bloki vanilla dają `not_found`. Dostępne od API wtyczek 1.69. Wywołujący, który obsługuje starsze serwery, powinien najpierw sprawdzić, czy `abi_version()` wynosi co najmniej `0x10045`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2481,7 +2481,7 @@ W razie powodzenia zwraca 0.
 
 ## live_entity_get
 
-Odczytuje jedną z właściwości liczbowych bytu, które ustawia `live_entity_set`. Na razie jest to tylko `fishing_max_distance`, a każda inna zwraca `unsupported`. Zwraca `bad_argument` dla bytu bez tej właściwości i dla właściwości, która nie istnieje, oraz `stale_handle` dla bytu, którego już nie ma.
+Odczytuje `fishing_max_distance`, `air_drag`, `default_gravity` lub `gravity`. Inne znane pola i niedostępne wartości ruchu zwracają `unsupported`, nieznane pola i pytanie o długość żyłki dla bytu innego niż haczyk zwracają `bad_argument`, a brak bytu daje `stale_handle`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2751,3 +2751,185 @@ int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x,
 | `player` | [`handle:player`](README.md#handles) | Gracz online w tym świecie lub 0, aby zwolnić tabliczkę. Może to być uchwyt null. |
 
 W razie powodzenia zwraca 0.
+
+## live_explode_with_source
+
+Wywołuje eksplozję ze wskazanym źródłem. Inne wtyczki mogą ją anulować, zmienić jej siłę lub oszczędzić bloki. Chunk ze środkiem eksplozji musi być wczytany. Zwraca true, jeśli doszło do eksplozji, lub false, jeśli nie doszło, zwykle dlatego, że ją anulowano.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 496 | 1.118 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len, uint32_t flags);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Środek. |
+| `power` | `f32` | Siła od 0 do 128, dla TNT 4. |
+| `fire` | `bool` | Czy po eksplozji ma pozostać ogień. |
+| `blocks` | [`enum:LiveExplosion`](types.md#liveexplosion) | Wpływ eksplozji na bloki. |
+| `source` | [`handle:entity`](README.md#handles) | Byt, który wywołał eksplozję. |
+| `damage` | `str` | ID typu obrażeń. Pomiń, aby użyć domyślnego typu obrażeń od eksplozji. |
+| `flags` | `u32` | Bity z `LiveExplodeFlag`. Każdy inny bit daje `bad_argument`. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_score_triggerable
+
+Sprawdza, czy właściciel wyniku może użyć `/trigger`. Zwraca false, gdy wynik nie istnieje, jest zablokowany lub kryterium jest inne. Zwraca `not_found`, gdy brakuje celu, oraz `bad_argument`, gdy nazwa właściciela jest pusta albo za długa, by ją wysłać lub zapisać.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.124 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_score_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `objective` | `str` | Nazwa celu. |
+| `holder` | `str` | Nazwa gracza lub innego właściciela wyniku. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_score_set_triggerable
+
+Zwraca true, jeśli zmieniło się to, czy właściciel może użyć `/trigger`. Gdy wyniku brakuje, odblokowanie tworzy go z wartością 0, a zablokowanie nic nie robi. Zwraca `conflict`, jeśli kryterium jest inne niż `trigger`, `not_found`, gdy brakuje celu, oraz `bad_argument`, gdy nazwa właściciela jest pusta albo za długa, by ją wysłać lub zapisać.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 503 | 1.124 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `objective` | `str` | Nazwa celu. |
+| `holder` | `str` | Nazwa gracza lub innego właściciela wyniku. |
+| `triggerable` | `bool` | Ustaw true, aby pozwolić na jednorazowe użycie `/trigger`, lub false, aby zablokować wynik. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_player_stack_cooldown
+
+Odczytuje lub zmienia czas odnowienia gracza dla grupy używanej przez stos.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 505 | 1.129 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `stack` | `bytes` | Niepusty stos z aktywnej instancji. `bad_argument`, jeśli jest pusty lub nieprawidłowy. |
+| `ticks` | `i32` | Liczba ticków od teraz, 0 usuwa czas odnowienia, a -1 go odczytuje. `bad_argument`, jeśli koniec wykracza poza zakres zegara. |
+
+Zwraca liczbę elementów. Liczba ticków, które pozostały przed wywołaniem funkcji.
+
+## live_environment
+
+Odczytuje zasady wymiaru dla bieżącego czasu i pogody, przed uwzględnieniem biomu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 508 | 1.135 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_environment(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Wczytany świat. |
+
+Wynik: `bytes`. Złożony znacznik NBT z flagami typu byte i prawdopodobieństwami typu float. `infiniburn` to opcjonalna nazwa tagu bloków. Dwie zasady łóżek opisują warunki snu, ustawiania punktu odrodzenia i zniszczenia łóżka. Flagi: `dark`, `can_start_raid`, `water_evaporates`, `respawn_anchor_works`, `nether_portal_spawns_piglin`, `fast_lava`, `increased_fire_burnout`, `piglins_zombify`, `snow_golem_melts`, `creaking_active`, `bees_stay_in_hive`, `monsters_burn`, `can_pillager_patrol_spawn`. Prawdopodobieństwa: `surface_slime_spawn_chance`, `turtle_egg_hatch_chance`, `cat_waking_up_gift_chance`. Zasady łóżek: `bed_rule`, `straw_bed_rule`, każda to złożony znacznik z ciągami znaków `can_sleep`, `can_set_spawn` (`always`, `when_dark`, `never`) i bajtami `sleep_now`, `set_spawn_now`, `destroy_on_use`, `destroy_on_leave`. Późniejsze wersje mogą dodać klucze i warunki, więc pomijaj te, których nie znasz.
+
+## live_environment_at
+
+Uwzględnia biom w miejscu bloku. Bez pełnego chunka zwraca `not_found`. Nie wczytuje chunków.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 509 | 1.135 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Wczytany świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Wynik: `bytes`. Złożony znacznik z tymi samymi kluczami, które daje `live_environment`.
+
+## live_entity_sounds
+
+Odczytuje dźwięki nawet dla wyciszonego bytu. Odczyt niczego nie odtwarza, nie zmienia stanu ani nie zużywa liczb losowych. `ambient` zależy od bieżącego stanu i zwraca zwykły odgłos, gdy wybór byłby losowy.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 521 | 1.143 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Aktywny byt. |
+| `damage` | `str` | Typ obrażeń służący do wyboru dźwięku zranienia gracza i sprawdzenia zbroi wilka. Nieznany typ zwraca `not_found`. |
+
+Wynik: `bytes`. Złożony znacznik NBT zawsze zawiera `source` (Int, wartość z `SoundSource`), `step_from_block` (Byte, 0 lub 1) i identyfikatory dźwięków `swim`, `splash`, `fast_splash` (String). Opcjonalne identyfikatory typu String to `small_fall`, `big_fall`, `hurt`, `death`, `step`, `ambient`, `celebrate`, `bucket`. Niedostępne lub wyłączone dźwięki są pomijane. Gdy brakuje `step`, wartość 1 oznacza, że dźwięk zależy od bloku pod stopami, a 0 oznacza brak zwykłego odgłosu kroków. Tylko moby mają `volume` (Float) i `ambient_interval` (Int, w tickach). Manekin nie ma żadnego z tych pól. Ignoruj nieznane klucze dodane w przyszłości.
+
+## live_clip_hits
+
+Odwiedza komórki w kolejności `live_clip`, zachowując końce odcinka, do 4096 bloków na każdej osi. Jeśli odcinek przecina blok i płyn w tej samej komórce, zwraca oba trafienia od najbliższego. Przy dokładnie równych odległościach pierwsze jest trafienie bloku.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 523 | 1.144 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `from` | [`layout:Vec3`](types.md#vec3) | Początek odcinka. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Koniec odcinka. |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | Który kształt każdego bloku uwzględnić. |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Które płyny uwzględnić. |
+
+Wynik: [`layouts:LiveRayHit`](types.md#liverayhit). Jeden `LiveRayHit` na trafienie. Po wyłączeniu płynów pozostają tylko trafienia bloków. Brak trafień lub odcinek o zerowej długości daje pustą listę.
+
+## live_entity_weapon
+
+Odczytuje stos używany do ataku w chwili wywołania na żywo, z uwzględnieniem wcześniejszych zmian na żywo. Jeśli za ten byt odpowiada inny wątek, wywołanie zwraca `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 530 | 1.148 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt w dowolnym wczytanym świecie. |
+
+Wynik: `bytes`. Taki sam znacznik złożony i limit rozmiaru jak w `entity_weapon`. Do odczytu służy `AttackWeapon.live`.

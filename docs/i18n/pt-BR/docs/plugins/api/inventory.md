@@ -372,3 +372,102 @@ int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t st
 | `stack` | `bytes` | A pilha em NBT. |
 
 Resultado: `bytes`. Um composto NBT com o valor salvo `contents`, a lista `base_effects` e o inteiro de 32 bits `color`. Cada efeito tem um `id`. Sem `duration`, em ticks e com -1 para não terminar, ou sem `amplifier`, o valor é 0. Sem `ambient`, é false, sem `show_particles`, é true, e sem `show_icon`, é igual a `show_particles`. `amplifier` é um byte lido sem sinal, de 0 a 255. Retorna zero bytes se o componente não existir ou a pilha estiver vazia.
+
+## trade_price
+
+Calcula o primeiro custo com as mesmas regras do menu de trocas. Não altera a oferta, o estoque nem o jogador. Retorna `wrong_phase` durante o carregamento ou antes de os registros de itens ficarem prontos e `bad_argument` se a oferta ou o cliente for inválido.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 515 | 1.140 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `offer` | `bytes` | Lista NBT sem nome de um provedor de trocas com uma única oferta, até 1 MiB. |
+| `villager` | `bool` | Recalcula o preço especial para o cliente de um aldeão. Com false usa o valor salvo. |
+| `reputation` | `i32` | Reputação com este aldeão. Use 0 para o preço salvo. |
+| `hero` | `i32` | Amplificador de Herói da vila de 0 a 255 ou -1 sem efeito. Use -1 para o preço salvo. |
+
+Resultado: `i32`. Quantidade de itens do primeiro custo, de 1 até o limite da pilha.
+
+## enchantment_conflicts
+
+Indica se os encantamentos são iguais ou se um exclui o outro. Durante o carregamento, retorna `wrong_phase`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 517 | 1.142 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_enchantment_conflicts(uint64_t ctx, uint64_t first, uint64_t second);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `first` | [`handle:registry_entry`](README.md#handles) | O primeiro encantamento. |
+| `second` | [`handle:registry_entry`](README.md#handles) | O segundo encantamento. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## enchantment_supports
+
+Indica se as regras atuais permitem aplicar o encantamento a este tipo de item. Durante o carregamento, retorna `wrong_phase`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 518 | 1.142 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_enchantment_supports(uint64_t ctx, uint64_t enchantment, uint64_t item, uint32_t primary);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `enchantment` | [`handle:registry_entry`](README.md#handles) | O encantamento. |
+| `item` | [`handle:registry_entry`](README.md#handles) | O tipo de item. |
+| `primary` | `bool` | Também exige que o item seja primário na seleção por níveis. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## item_enchantment_preview
+
+Seleciona encantamentos sem aplicá-los nem usar a semente do jogador. Ignora os níveis existentes. Retorna `wrong_phase` durante o carregamento e `not_found` se a tag não existir.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 519 | 1.142 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `stack` | `bytes` | Uma pilha de itens não vazia em NBT, com as alterações em `enchantable`. |
+| `cost` | `i32` | O custo em níveis antes do ajuste aleatório, de 1 a 238609311. |
+| `seed` | `i64` | A semente de um novo gerador de números aleatórios do tipo legado. |
+| `tag` | `str` | Uma tag de encantamentos sem `#` ou uma string vazia para incluir todos. |
+
+Resultado: `bytes`. Uma lista NBT na ordem de seleção. Cada composto contém uma string `id` e um campo `level` do tipo Int. A lista fica vazia se nenhum encantamento atender aos critérios.
+
+## item_defaults
+
+Os valores padrão registrados para um tipo de item antes das substituições ou remoções da pilha. Retorna `wrong_phase` em `on_load`, inclusive ao recarregar o plugin.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 520 | 1.142 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | O tipo de item. |
+
+Resultado: `bytes`. Um composto NBT binário com o ID completo de cada componente como chave.

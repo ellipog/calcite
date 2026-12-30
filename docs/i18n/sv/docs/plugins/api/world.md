@@ -758,3 +758,60 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 | `chunk_z` | `i32` | Chunkens Z. |
 
 Returnerar 1 för ja och 0 för nej.
+
+## world_game_features
+
+Listar spelfunktionerna som är aktiverade i en inläst värld.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 507 | 1.135 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den inlästa världen. |
+
+Resultat: `bytes`. En NBT-lista med funktions-ID:n som strängar. Ordningen kan ändras.
+
+## world_void_damage
+
+Läser regeln med ändringar som köats i det här anropet.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 527 | 1.148 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den inlästa världen. |
+
+Resultat: [`layout:WorldVoid`](types.md#worldvoid). Skada från tomrummet för levande varelser i en inläst värld.
+
+## world_set_void_damage
+
+Köar regeln till tickgränsen. Den gäller tills världen läses ur. Negativ skada och icke-ändliga värden ger `bad_argument`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 528 | 1.148 | global, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den inlästa världen. |
+| `enabled` | `bool` | Om tomrummet ska orsaka skada. |
+| `amount` | `f32` | Skada per träff före vanliga skaderegler. Noll hoppar över träffen. |
+| `offset` | `f64` | Höjd i förhållande till den nedre bygggränsen. Negativa värden placerar skadegränsen under bygggränsen. Standardvärdet är -64. Skada uppstår först under skadegränsen. |
+
+Returnerar 0 vid framgång.

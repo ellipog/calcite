@@ -1,0 +1,67 @@
+/// The four counters a brewing stand saves for its menu.
+module brewing_stands
+
+import block_data.{BlockCtx}
+import calcite.{AbiError, BlockPos, EVENT_BREW, EVENT_BREW_START, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, World}
+import kit.{Event, one_tag}
+import std.nbt.{Tag}
+
+// Earlier saves use a byte for fuel and a short for time. The ticker writes ints.
+// Read other numeric tags with the same narrowing and rounding as the stand.
+fn counter(fields: LinkedMap<String, Tag>, key: str, fallback: i32) -> i32 ! AbiError {
+    let field = fields.find(String(key)) else return fallback
+    return match field {
+        Tag.Byte(n) => i32(n),
+        Tag.Short(n) => i32(n),
+        Tag.Int(n) => n,
+        Tag.Long(n) => i32.wrap(n),
+        Tag.Float(n) => i32.saturate(f64(n).floor()),
+        Tag.Double(n) => i32.saturate(n.floor()),
+        _ => fail AbiError { code: STATUS_BAD_LAYOUT },
+    }
+}
+
+/// A detached snapshot. The totals can outlast a batch or a fuel charge.
+pub struct BrewingStand {
+    /// Ticks still to run in the current batch.
+    pub ticks_left: i32
+    /// The full duration saved for the batch, 0 until a new stand's first one.
+    pub total_ticks: i32
+    /// Charges left for future batches, excluding any item still in the fuel slot.
+    pub fuel: i32
+    /// How many charges the last refuel supplied, 0 until a new stand's first one.
+    pub total_fuel: i32
+}
+
+impl BrewingStand {
+    /// Read once in this region, or on the server with `whole_world`.
+    pub fn read<C: BlockCtx>(ctx: C, world: World, pos: BlockPos) -> BrewingStand ! AbiError {
+        return try BrewingStand.decode(try ctx.blocks_ctx().block_entity_nbt_read(world, pos))
+    }
+
+    /// Read the stand during `brew_start` or `brew`. The start has spent a charge.
+    /// The last tick has yet to refuel or consume the ingredient. Edits to the
+    /// proposed duration or results do not change the saved counters mid-call.
+    pub fn from_event(ctx: RegionCtx, e: Event) -> BrewingStand ! AbiError {
+        if e.id != EVENT_BREW_START and e.id != EVENT_BREW { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        let raw = e.get<u64>("world") else fail AbiError { code: STATUS_BAD_LAYOUT }
+        let pos = e.get<BlockPos>("pos") else fail AbiError { code: STATUS_BAD_LAYOUT }
+        return try BrewingStand.read(ctx, World { raw: raw }, pos)
+    }
+
+    /// Decode a complete block entity without reading a world. Absent counters use
+    /// the menu defaults. A present counter must be numeric.
+    pub fn decode(bytes: List<u8>) -> BrewingStand ! AbiError {
+        if bytes.len() > 1048576 { fail AbiError { code: STATUS_BUDGET_EXCEEDED } }
+        let bad = AbiError { code: STATUS_BAD_LAYOUT }
+        let Tag.Compound(fields) = try one_tag(bytes) else fail bad
+        let Tag.String(id) = fields.find("id") else fail bad
+        if id != "minecraft:brewing_stand" { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        return BrewingStand {
+            ticks_left: try counter(fields, "BrewTime", 0),
+            total_ticks: try counter(fields, "total_brew_time", 400),
+            fuel: try counter(fields, "Fuel", 0),
+            total_fuel: try counter(fields, "total_fuel", 20),
+        }
+    }
+}

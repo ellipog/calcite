@@ -75,7 +75,7 @@ import directory.public_blobs.{PublicBlobs}
 import directory.admin_mcp
 import directory.mcp
 import directory.remote_blobs.{Credentials, RemoteBlobs}
-import directory.routes.{FIND_BYTES_MAX, FOUND_MAX, FORM_TOKEN_HEADER, LONG_BODY_MAX, PROJECT_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, account_json, activity_days, activity_json, answer, asking_for_all, bearer, blob, blob_head, blob_headers, body_json, body_problem, decision_in, details_json, document, empty_profile, event_in, featured_refusal, field_refusal, focus_in, forced_in, found_json, handover_page_of, handovers_json, held_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, named, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, release_json, repositories_in, review_json, route, search_of, same_site, seen_in, too_busy, taken_out_json, upload_json, view_source, wrapped}
+import directory.routes.{FIND_BYTES_MAX, FOUND_MAX, FORM_TOKEN_HEADER, LONG_BODY_MAX, PROJECT_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, account_json, activity_days, activity_json, answer, asking_for_all, bearer, blob, blob_head, blob_headers, body_json, body_problem, credit_login, decision_in, details_json, document, empty_profile, event_in, featured_refusal, field_refusal, focus_in, forced_in, found_json, handover_page_of, handovers_json, held_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, named, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, release_json, repositories_in, review_json, route, search_of, same_site, seen_in, too_busy, taken_out_json, upload_json, view_source, wrapped}
 import directory.sessions.{AdminKey, CreatorKey, SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, Session, SweepClock, cookie, set_cookie}
 import directory.settings.{Account, Backend, CiSettings, MediaSettings, Settings, read_credentials, read_settings}
 import directory.sign_timer.{CHANGE_RETRY_SECONDS, SignTimer}
@@ -88,7 +88,7 @@ import plugin.directory_listing.{field_problem}
 import plugin.directory_members.{Creator}
 import plugin.directory_mcp.{Result as McpResult, Tool, field, projects, take_member, valid_said}
 import plugin.directory_review.{Decision, Review}
-import plugin.directory_store.{CiSource, DECIDED_MAX, DayCounts, DirectoryStore, FEEDBACK_MAX, FeaturedSet, HandoverPage, HeldPlugin, LISTINGS_MAX, Listed, MediaRow, MediaStaged, PAGE_MAX, ReviewDetails, Source, Staged, StoreError, UploadDraft, feedback_problem, unix_day, Withdrawn}
+import plugin.directory_store.{CiSource, Credit, CreditResult, DECIDED_MAX, DayCounts, DirectoryStore, FEEDBACK_MAX, FeaturedSet, HandoverPage, HeldPlugin, LISTINGS_MAX, Listed, MediaRow, MediaStaged, PAGE_MAX, ReviewDetails, Source, Staged, StoreError, UploadDraft, feedback_problem, unix_day, Withdrawn}
 import plugin.escape.{escaped}
 import server.i18n.{Locale, directory_admins_only, directory_log_admin_mcp, directory_bad_request, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_feedback, directory_listening, directory_log_ci_key_skipped, directory_log_ci_keys, directory_log_error, directory_log_index_reset, directory_log_sign_in, directory_log_sweep_clock_behind, directory_login_shared, directory_login_unknown, directory_media_blocked, directory_media_full, directory_media_off, directory_media_other_kind, directory_media_owner, directory_not_found, directory_owner_changed, directory_project_exists, directory_release_approved, directory_release_decided, directory_release_restaged, directory_release_withdrawn, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_revision_conflict, directory_unchanged, directory_wrong_method}
 import std.bytes.{from_base64, hex}
@@ -242,7 +242,7 @@ fn taken_out_answers(store: DirectoryStore, signer: OnlineKey, lifetime: i64, t:
 
 // What the creator pages ask of the store (CAL-2248): the publisher's draft listings without
 // their long texts, one whole, one saved, a new one at revision 0, or removed with its uploads in
-// review, an upload withdrawn, and their profile, or a new one at a time.
+// review, an upload withdrawn, their profile, or a co-creator invitation.
 enum StudioAsk {
     Projects(Owner)
     Project(Owner, String)
@@ -254,6 +254,10 @@ enum StudioAsk {
     TakeOut(Owner, String, String?, i64?)
     Profile(Owner)
     SetProfile(Owner, Json, i64)
+    Credits(Owner, String)
+    InviteCredit(Owner, String, Owner?)
+    AcceptCredit(Owner, i64)
+    RemoveCredit(Owner, i64)
 }
 
 // The draft listing `id`, whole.
@@ -278,6 +282,11 @@ fn studio_answers(store: DirectoryStore, t: u64, ask: own StudioAsk) -> List<Sto
     match ask {
         StudioAsk.Remove(owner, id) => return removed_answers(store, t, owner, id),
         StudioAsk.Withdraw(owner, digest) => return withdrawn_answers(store, t, owner, digest),
+        StudioAsk.Credits(asker, id) => return match store.credits(asker, id) {
+            ok(some(rows)) => [StoreAnswer.Credits(t, rows)],
+            ok(none) => [StoreAnswer.Mcp(t, McpResult.Error("not_owner"))],
+            err(e) => [failed(t, e)],
+        },
         _ => {},
     }
     return match studio_store(store, ask) {
@@ -286,12 +295,27 @@ fn studio_answers(store: DirectoryStore, t: u64, ask: own StudioAsk) -> List<Sto
     }
 }
 
+fn credit_change(result: CreditResult) -> McpResult {
+    return match result {
+        CreditResult.Changed => McpResult.Data(Json.Bool(true)),
+        CreditResult.NotOwner => McpResult.Error("not_owner"),
+        CreditResult.Missing => McpResult.Error("not_found"),
+        CreditResult.UnknownLogin => McpResult.Error("unknown_login"),
+        CreditResult.Conflict => McpResult.Error("credit_conflict"),
+        CreditResult.Limit => McpResult.Error("credit_limit"),
+        CreditResult.SelfInvite => McpResult.Error("self_invite"),
+    }
+}
+
 fn studio_store(store: DirectoryStore, ask: own StudioAsk) -> McpResult ! StoreError {
     match ask {
         StudioAsk.Projects(owner) => return McpResult.Data(Json.Array(try store.creator_project_list(owner))),
         StudioAsk.Project(owner, id) => return try whole_project(store, owner, id),
         StudioAsk.Save(owner, id, revision, fields) => return try save_project(store, owner, id, revision, fields),
-        StudioAsk.Remove(_, _) | StudioAsk.Withdraw(_, _) | StudioAsk.TakeOut(_, _, _, _) => return McpResult.Error("unknown_ask"),
+        StudioAsk.Remove(_, _) | StudioAsk.Withdraw(_, _) | StudioAsk.TakeOut(_, _, _, _) | StudioAsk.Credits(_, _) => return McpResult.Error("unknown_ask"),
+        StudioAsk.InviteCredit(asker, id, creator) => return credit_change(try store.invite_credit(asker, id, creator)),
+        StudioAsk.AcceptCredit(asker, credit) => return credit_change(try store.accept_credit(asker, credit)),
+        StudioAsk.RemoveCredit(asker, credit) => return credit_change(try store.remove_credit(asker, credit)),
         StudioAsk.Profile(owner) => return McpResult.Data(try store.creator_profile(owner) ?? empty_profile()),
         StudioAsk.SetProfile(owner, profile, now) => {
             try store.set_creator_profile(owner, profile.copy(), now)
@@ -309,6 +333,11 @@ fn studio_answer(key: str, value: own McpResult, loc: Locale) -> Response {
         McpResult.Error("revision_conflict") => refusal(409, "revision_conflict", directory_revision_conflict(loc)),
         McpResult.Error("release_decided") => refusal(409, "decided", directory_release_decided(loc)),
         McpResult.Error("release_approved") => refusal(409, "approved", directory_release_approved(loc)),
+        McpResult.Error("not_owner") => refusal(403, "not_owner", directory_unchanged(loc)),
+        McpResult.Error("unknown_login") => refusal(404, "unknown_login", directory_not_found(loc)),
+        McpResult.Error("credit_conflict") => refusal(409, "credit_conflict", directory_unchanged(loc)),
+        McpResult.Error("credit_limit") => refusal(409, "credit_limit", directory_unchanged(loc)),
+        McpResult.Error("self_invite") => refusal(409, "self_invite", directory_unchanged(loc)),
         McpResult.Error(_) => refusal(404, "not_found", directory_not_found(loc)),
     }
 }
@@ -414,6 +443,8 @@ enum StoreAnswer {
     BlobHead(u64, (i64, String, String)?)
     Staged(u64, Staged)
     Mcp(u64, McpResult)
+    // Only the service thread knows the logins for these accounts.
+    Credits(u64, List<Credit>)
     // The review asked for, or none when there's none the asker may see, with the feedback its
     // decision came with.
     Review(u64, Review?, String?)
@@ -474,6 +505,7 @@ impl StoreAnswer {
             StoreAnswer.BlobHead(t, _) => t,
             StoreAnswer.Staged(t, _) => t,
             StoreAnswer.Mcp(t, _) => t,
+            StoreAnswer.Credits(t, _) => t,
             StoreAnswer.Review(t, _, _) => t,
             StoreAnswer.Details(t, _) => t,
             StoreAnswer.Changed(t, _) => t,
@@ -2035,7 +2067,7 @@ impl Loop {
         return named(details, String(key), self.login_of(owner), self.verified(who))
     }
 
-    // `owner` as an admin sees an account on its own: `ACCOUNT` with `login`, null when the
+    // `owner` as shown to admins and the parties to a credit: `ACCOUNT` with `login`, null when the
     // directory has none, and `verified`.
     fn account_shown(self, owner: Owner) -> Json {
         let Json.Object(m) = account_json(owner) else return Json.Null
@@ -2043,6 +2075,15 @@ impl Loop {
         out.insert(String("login"), if let l = self.login_of(owner) { Json.Str(l) } else { Json.Null })
         out.insert(String("verified"), Json.Bool(self.verified(Account { provider: owner.provider.copy(), account: owner.account.copy() })))
         return Json.Object(out)
+    }
+
+    // The same account appears on every invitation in a list. Look up each login and
+    // verification just once per response.
+    fn credit_account(self, owner: Owner, shown: mut Map<Owner, Json>) -> Json {
+        if let account = shown.find(owner) { return account.copy() }
+        let account = self.account_shown(owner)
+        shown.insert(owner.copy(), account.copy())
+        return account
     }
 
     fn login_of(self, owner: Owner) -> String? {
@@ -2457,6 +2498,8 @@ impl Loop {
             StudioAsk.Remove(_, _) => "removed",
             StudioAsk.Withdraw(_, _) => "withdrawn",
             StudioAsk.TakeOut(_, _, _, _) => "removal",
+            StudioAsk.Credits(_, _) => "credits",
+            StudioAsk.InviteCredit(_, _, _) | StudioAsk.AcceptCredit(_, _) | StudioAsk.RemoveCredit(_, _) => "changed",
             _ => "profile",
         }
         let t = self.ticket()
@@ -2843,6 +2886,27 @@ impl Loop {
                 self.studio(at, StudioAsk.Save(owner_of(session.account), id.copy(), revision, fields))
             },
             Route.RemoveProject(id) => self.studio(at, StudioAsk.Remove(owner_of(session.account), id.copy())),
+            Route.Credits(id) => self.studio(at, StudioAsk.Credits(owner_of(session.account), id.copy())),
+            Route.InviteCredit(id) => {
+                let login = credit_login(body_json(at.req.body) ?? Json.Null) else {
+                    self.bad_request(at)
+                    return
+                }
+                let accounts = match self.db.accounts_of(login) {
+                    ok(found) => found,
+                    err(e) => {
+                        self.note("{e}")
+                        self.unavailable(at)
+                        return
+                    },
+                }
+                // A login can change hands. Never disclose the possible matches, or even
+                // whether there was one, until the store has checked who owns the plugin.
+                let creator: Owner? = if accounts.len() == 1 { some(owner_of(accounts[0])) } else { none }
+                self.studio(at, StudioAsk.InviteCredit(owner_of(session.account), id.copy(), creator))
+            },
+            Route.AcceptCredit(credit) => self.studio(at, StudioAsk.AcceptCredit(owner_of(session.account), credit)),
+            Route.RemoveCredit(credit) => self.studio(at, StudioAsk.RemoveCredit(owner_of(session.account), credit)),
             Route.Profile => self.studio(at, StudioAsk.Profile(owner_of(session.account))),
             Route.SetProfile => {
                 let profile = match profile_in(body_json(at.req.body) ?? Json.Null) {
@@ -3958,6 +4022,20 @@ impl Loop {
                     Then.Studio(key) => self.send(at, studio_answer(key, value, loc)),
                     _ => self.unavailable(at),
                 }
+            },
+            StoreAnswer.Credits(_, rows) => {
+                var credits: List<Json> = []
+                var shown = Map<Owner, Json>()
+                for row in rows {
+                    var item = LinkedMap<String, Json>()
+                    item.insert(String("credit"), Json.Int(row.credit))
+                    item.insert(String("id"), Json.Str(row.id.copy()))
+                    item.insert(String("publisher"), self.credit_account(row.publisher, mut shown))
+                    item.insert(String("creator"), self.credit_account(row.creator, mut shown))
+                    item.insert(String("accepted"), Json.Bool(row.accepted))
+                    credits.push(Json.Object(item))
+                }
+                self.send(at, answer(200, wrapped("credits", Json.Array(credits))))
             },
             StoreAnswer.Blob(_, some((release, from))) => {
                 match from {

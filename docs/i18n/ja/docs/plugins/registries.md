@@ -102,6 +102,24 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
+ネイティブプラグインのライブインスタンスでは、`set.snapshot(ctx)` がタグをパックの順序で展開し、明示的なリストは追加順に検証します。得られた `RegistrySnapshot` には各名前が一度だけ入ります。空のタグは読み取れます。存在しないタグは `not_found`、ルートテーブルとディメンションは `unsupported` を返します。タグのスナップショットでは無効化されたアイテムを飛ばし、残りのエントリの順序を保ちます。明示的なリストには WebAssembly を含むすべてのスコープで `set.explicit_snapshot(ctx)` を使えます。
+
+`len()` で件数を取得し、`names()` で名前を順にたどれます。保存した名前は `contains_name`、現在のハンドルは `contains(ctx, entry)` で確認します。`entries(ctx)` はすべての名前を解決し直します。一つでも失敗すると途中までのリストは返しません。ライブインスタンスに保存したスナップショットの名前は `/reload` 後も変わりません。変更を確認するには元の集合のスナップショットを取り直してください。`/plugin reload` はライブインスタンスを置き換え、保存していたスナップショットを破棄します。
+
+`intersection` と `difference` は左側の順序を保ちます。`union` は右側で初めて現れる名前をその順に追加します。異なるレジストリを組み合わせると、空のスナップショットでも `bad_argument` になります。
+
+```calx
+import calcite.{AbiError, LiveCtx, REGISTRY_BLOCK}
+import calcite.registry_sets.{RegistrySet}
+
+fn available_logs(ctx: LiveCtx, excluded: RegistrySet) -> List<String> ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "logs")
+    let all = try logs.snapshot(ctx)
+    let skip = try excluded.snapshot(ctx)
+    return (try all.difference(skip)).names()
+}
+```
+
 ## 動物のバリエーションを選ぶ {#choosing-animal-variants}
 
 プラグインの読み込み後、エントリが有効なら `ctx.synced_entry_name("cat_variant", "black")` は `minecraft:black` を返します。検索には呼び出しに紐付いた同期対象のレジストリを使います。ディスクにファイルがあるだけではエントリは有効になりません。名前が見つからない場合や、対象外のレジストリを指定した場合は `not_found` になります。
@@ -125,7 +143,23 @@ pub fn black_cat(ctx: RegionCtx, cat: Entity) ! AbiError {
 
 どのスコープでも `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` で足音のハンドルを取得できます。これを `ctx.game_event_info` に渡すと、範囲（`range`）は 16 ブロック、周波数（`frequency`）は 1 と分かります。読み取りに追加の権限は不要です。ライブプラグインは `live_game_event` でイベントを送信できます。
 
-範囲はサーバーが探すチャンクセクションを決めます。各リスナーも自身との距離を確認します。現在のデータパックのタグは `id_in_tag` で確認できます。周波数 0 は、そのイベントに振動の周波数がないことを示します。プラグイン独自のイベントでは `unsupported` が返ります。
+範囲はサーバーが探すチャンクセクションを決めます。各リスナーも自身との距離を確認します。現在のデータパックのタグは `id_in_tag` で確認できます。周波数 0 は、そのイベントに振動の周波数がないことを示します。
+
+API 1.122 から、プラグイン独自のイベントに範囲と周波数を指定できます。ロード時に `registry_register` にレジストリ `REGISTRY_GAME_EVENT`、名前 `bell`、次の NBT コンパウンドを渡します。
+
+```snbt
+{notification:{radius:8,frequency:4}}
+```
+
+名前空間が `camp` なら ID は `camp:bell` です。スカルクセンサーがベルを感知できるよう、データパックの `data/minecraft/tags/game_event/vibrations.json` にこの ID を追加します。ライブプラグインはこの ID で `live_game_event` を呼び出せます。パックを再読み込みすると、新しいパックに含まれるタグが使われます。
+
+ゲーム内のどのリスナーにも `radius` は 16 で足ります。スカルクセンサーは 8 ブロック先まで、調律されたスカルクセンサー、ウォーデン、アレイは 16 ブロック先まで感知します。これより大きくしても、サーバーが調べるチャンクセクションが増えるだけです。古い API 用のプラグインでは、このような `notification` はただのデータとして保持され、サーバーが警告をログに出します。
+
+以前の API や `notification` のない定義は名前だけを保持します。設定を読むと `unsupported`、送信すると `not_found` を返します。
+
+## 効果とポーション {#effects-and-potions}
+
+`calcite.status_effects` はどのスコープでも使えます。`EffectType.read(ctx, speed, 1)` (`effect_info`) で移動速度上昇 II の色と分類が得られます。`modifiers` のリストで移動速度の変化量を確認できます。`potion_effects(ctx, potion, 0.5f32)` は持続時間を半分にした `List<ItemEffect>` を返します。端数は切り捨て、最短は 1 ティックです。`effect(ctx, dose)` でその強さに応じた効果の定義を読み取れます。どちらもレジストリのハンドルを使い、効果を付与せず、瓶に追加された独自の効果を含みません。
 
 ## タグファイル {#tag-files}
 
@@ -151,6 +185,38 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 
 `TagFile.read` と `TagFile.json` は、ファイル内の順序と重複した参照を保持します。名前空間を省略すると `minecraft` になります。サーバーはパックを順に結合し、入れ子のタグを展開して、各項目の最初の出現だけを残します。先に読み込んだパックの内容を破棄するには `replace: true` を指定します。現在のメンバーは `live_tag` で取得できます。
 
+## ダイアログの一覧 {#dialog-lists}
+
+`calcite.dialog_lists` でデータパックのメニューを作れます。返された JSON を `data/garden/dialog/guide.json` に保存し、タグを `data/garden/tags/dialog/trails.json` に定義します。回答をプラグインで受け取るには[仮想ダイアログ](virtual-objects.md#dialogs)を参照してください。
+
+```calx
+import calcite.{AbiError}
+import calcite.dialog_lists.{DialogList, DialogRef, Dialogs}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn guide_file() -> (String, Json) ! AbiError {
+    let trails = DialogList { title: Json.Str("Trails"), dialogs: Dialogs.Tag("garden:trails") }
+    let guide = DialogList {
+        title: Json.Str("Guide"),
+        dialogs: Dialogs.Entries([
+            DialogRef.Named("minecraft:server_links"),
+            DialogRef.Inline(try trails.json()),
+        ]),
+        columns: 1,
+    }
+    return (try pack_path("dialog", "garden:guide"), try guide.json())
+}
+```
+
+`Dialogs.Tag` には一覧全体を表すタグ ID を `#` なしで渡します。`Dialogs.Entries` は名前で参照したダイアログとインラインのダイアログの順序や重複を保ちます。`DialogList.read` は空の一覧や単独の項目も受け付けます。項目が一つだけなら `json` はその項目を直接書き出します。名前とタグで名前空間を省略すると `minecraft` になります。
+
+`columns` の既定値は 2 で、正の値が必要です。`button_width` の既定値は 150 で、範囲は 1～1024 です。`after_action` を `none` にするには `pause` を false にします。`DialogList.live` は ID で選択されたパックのファイルを読みます。サーバーはパックの読み込み時に ID とタグを解決し、リッチテキスト、アクション、本文の要素、入力欄を検証します。
+
+`/reload` はタグを読み直しますが、ダイアログには起動時に読み込んだ定義を使い続けます。ダイアログファイルを編集すると `DialogList.live` で新版を読めても、サーバーを再起動するまでプレイヤーには旧版が送られます。
+
+一覧を [`dialog_show`](virtual-objects.md#pause-screen-dialogs) で表示する場合や Esc 画面から開く場合は、`to_bytes(parse_snbt("{json}")!)` で JSON を NBT に変換します。`to_bytes` は `calcite.kit`、`parse_snbt` は `std.nbt` にあります。どちらの呼び出しも入れ子は 64 段までです。データパックのファイルではさらに深くできます。
+
 ## 登録できるもの {#what-can-be-registered}
 
 | レジストリ | 定義のキー |
@@ -163,6 +229,7 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 | `REGISTRY_FLUID` | `block`（液体ブロック。その `level` プロパティが量を表し、水源は 0、1 から 7 は順に少なく、8 は落下中です。このプロパティがなければ流れません）、`bucket`（バケツのアイテム。プレイヤーとディスペンサーが空にしたり満たしたりします）、`tick_rate`（1 段ごとのティック数、既定値 5）、`spread`（平地で流れる距離、1 から 8、既定値 4。バニラの規則には 4 から 6 の距離がないので、3 になります。水は 7）、`slope_distance`（下り口を探す距離、1 から 8、既定値 4）、`source_conversion`（2 つの水源が 3 つ目を作るかどうか、既定値 true）、`turns_lava`（隣の溶岩源と流れる溶岩がそれぞれ変わる 2 つのブロックステート。例：`minecraft:oak_log[axis=x]`）、`physics`（中にいるものの動き方。`none` は空気中と同じ（既定値）、`water` は水中のように泳ぎ、浮き、溺れます。`lava` は浅い溶岩のように遅くなりますが燃えず、アイテムは沈みます）、`translation_key`（クライアントが名前の翻訳に使うキー、既定値はブロックの `block.<namespace>.<path>`）、`fall_distance`（中で動くたびに残る落下距離の割合、0 から 1。既定値は `water` で 0、`lava` で 0.5、`none` で 1）。ほかの液体がこの液体の場所に流れ込むのは、水や溶岩と同じく、そのブロックがブロックタグ `minecraft:washed_away_by_fluids` に入っているときだけです。タグにはプラグインのデータパックが追加します。液体は、全プラグイン合わせて 29 種類まで登録できます。 |
 | `REGISTRY_MENU` | `slots`、`screen`。 |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`、`codec`。 |
+| `REGISTRY_GAME_EVENT` | 省略可能な `notification` には、0 から 128 の `radius` と 0 から 15 の `frequency` の 2 つの整数だけを指定します。設定がある場合、名前空間を含む ID は最大 256 バイトです。 |
 | `REGISTRY_SOUND_EVENT` | `range`（聞こえる固定の距離）。 |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`。 |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec`、`fallback`（バニラの引数の種類、既定値 `brigadier:string`）。 |
@@ -170,6 +237,8 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`（クライアントの `map_decorations` アトラスにあるスプライト、既定値は自分の ID）、`show_on_item_frame`（額縁の中の地図にも描くかどうか、既定値 false）、`track_count`（256 個の装飾の上限に数えるかどうか。超えると地図は旗を受け付けません。既定値 false）。この種類の印は [`live_map_mark`](live-instance.md#marks-on-maps) で地図に付けます。この種類を持たないクライアントには送られません。 |
 
 エントリにないキーは既定値になり、ホストが知らないキーは保持されます。ブロックとエンティティの種類は `callbacks` も受け取ります。これはプラグインが代わりに処理するメソッドで、下で説明します。バイオームとダメージの種類の定義はそのまま保持されます。[エンチャント](#enchantments)はデータパックと同じコーデックで検証されます。
+
+プラグインのダメージタイプは選択したデータパックのものに続きます。データパックでは `data/minecraft/tags/damage_type/is_freezing.json` に `frost:chill` を含められます。最初の攻撃からタグと登録済みの定義が使われます。データパックとプラグインで同じタイプを重複して定義することはできません。
 
 定義に `container` があるブロックも、定義に `container_shared: 1b` がある場合だけ別のプラグインのライブインスタンスから到達できます。なければその呼び出しは `not_found` になり、ブロックのインスタンスには問い合わせず、ホッパー、ドロッパー、クラフターは引き続き到達します。
 
@@ -236,6 +305,10 @@ pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 剣を持って `/enchant @s runes:edge 2` を試してください。`level_on` は有効なレベルを、`stored_in` は保存されたレベルを読み、`book` はエンチャントの本を作ります。`Levels.of` は `ItemEdit` に合うコンポーネントを選びます。`Levels.set` の 0 は削除、1～255 は通常の上限や競合を無視したレベル指定です。スタックを作る前に `Levels.put` を呼びます。
+
+ロード後は `supports(ctx, id, edit.item_id())` ([`enchantment_supports`](api/inventory.md#enchantment_supports)) でアイテムの種類を確認できます。この関数は `calcite.enchantments` にあります。`primary: true` を付けると、アイテムが優先対象かどうかを確認できます。レベルに応じた抽選では、通常の本（`minecraft:book`）に対してこの確認を省略します。`conflicts(ctx, a, b)` ([`enchantment_conflicts`](api/inventory.md#enchantment_conflicts)) は双方の排他条件を調べ、同じエンチャントも競合と判定します。有効なレベルや保存されたレベルには `levels.conflicts(ctx, id)` を使います。競合がすでにあっても、存在しない名前があればエラーになります。
+
+`preview(ctx, edit, 20, 42)` ([`item_enchantment_preview`](api/inventory.md#item_enchantment_preview)) はコスト 20、シード 42 で選んだ組（エンチャントの完全な ID、レベル）を抽選順に並べた独立した `List` を返します。スタックの `enchantable` の値と `minecraft:in_enchanting_table` を使います。`tag: ""` を指定するとすべてのエンチャントが対象です。存在しないタグはエラーになります。該当するものがなければリストは空です。通常の本では、選ばれたレベルが保存の候補になります。組み合わせる前に既存のレベルを別途確認してください。プレビューはアイテム、インベントリ、経験値、プレイヤーのシードを変更しません。プレビューはエンチャントテーブルの最後の処理の前までを示します。通常の本に複数のエンチャントが選ばれた場合、テーブルはその中から無作為に 1 つを取り除きます。候補が残っていればヒントを抽選します。
 
 バニラクライアントには設定時に項目が届きます。エンチャントテーブルに出すにはデータパックで ID を `#minecraft:in_enchanting_table` に追加します。再起動後も同じ ID を使ってください。パック内の ID と重複すると読み込みが止まります。再読み込み時にエンチャントを削除することもできません。
 
@@ -489,6 +562,26 @@ pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
 
 `ItemEdit` の `ArmorTrim.set` と `ArmorTrim.read` は、名前による参照とインライン定義の両方に対応しています。`set_banner_layers` と `banner_layers` も同様です。インラインの装飾の説明には `Tag` を使います。鍛冶の材料には `TrimMaterialRef.set` を使ってください。`set_painting` と `set_pottery_pattern` はレジストリキーを受け取ります。`build` を呼び出すと参照を検証できます。
 
+### 設置した旗と飾り壺 {#placed-banners-and-decorated-pots}
+
+自分のリージョン内で読み込み済みのブロックを参照できます。サーバースコープでは `whole_world` を使います。同じブロックの変更をキューに入れる前に読み取ってください。`PlacedBanner.read` はブロック状態から地色を取得し、名前の書式と模様の重なり順を保持します。`DecoratedPot.read` は壺を開かずにスナップショットを取得します。どちらも `decode(ctx, state, bytes)` で保存済みデータを読み取れます。
+
+`back`、`left`、`right`、`front` は壺の向きを基準にします。各面には省略可能な `ItemEdit` テンプレートがあり、未指定の面とレンガを指定した面は区別されます。アイテムから同じ四面を読み取るには `pot_decorations(ctx, item)` を使います。装飾には無効になっているエンチャントも残ります。各面のテンプレートと壺の中のスタックは、現在のスタック上限が低くても、保存済みの数量が 1～99 個ならそのまま保持します。書き込む前に `build(ctx)` で各スタックを検証してください。
+
+`PotContents.Empty` は空の壺、`PotContents.Item` は中のスタック、`PotContents.Loot` は抽選前のルートテーブルとそのシードを表します。`LootTableSeed` の数値は小数点以下を切り下げ、省略時は 0 とします。`LootTable` がなければシードは無視されます。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{DecoratedPot, PlacedBanner}
+
+pub fn describe_pair(ctx: RegionCtx, world: World, flag: BlockPos, vase: BlockPos) -> String ! AbiError {
+    let banner = try PlacedBanner.read(ctx, world, flag)
+    let pot = try DecoratedPot.read(ctx, world, vase)
+    let front = if let side = pot.decorations.front { side.item_id() } else { "-" }
+    return "{banner.base_color} {banner.layers.len()} {front}"
+}
+```
+
 ## レシピ {#recipes}
 
 `recipe_register(name, definition)` は、プラグインの読み込み中にレシピを追加します。`definition` はデータパックのレシピと同じ形式の JSON テキストで、`type` は省略せずに書きます。`registries` が必要です。
@@ -610,6 +703,10 @@ pub fn softer_amethyst(ctx: LiveCtx) -> Json ! AbiError {
 プラグインの `data/` やほかのデータパックのファイルは、レシピ、タグ、ルートテーブル、進捗、エンチャント、ブロック変換で、プラグインのブロック、アイテム、コンポーネント、液体、エンティティの種類を ID で指定できます。
 
 プラグインのデータパックはワールドのパックより後に読み込まれるので、プラグインのファイルが優先されます。Fabric の MOD のように、プラグインに含まれるものをワールドのパックが変えたり外したりできるようにするには、`plugins/<id>/` か `.calcite` バンドルのルートで、`data/` の隣に、`pack` と並べて `"calcite": {"below_world": true}` を書いた `pack.mcmeta` を置きます。すると、パックはバニラのすぐ後に読み込まれます。
+
+プラグインの設定によって内容が変わるファイルは、プラグインの読み込み中に作れます。`data_pack_file(path, contents)` は、今回の起動の間だけ、ファイルをプラグインのデータパックに追加します。同じパスにプラグインが同梱するファイルがあれば、追加したファイルが優先されます。ワールド生成を変えるファイルは、`worldgen_config_offer` が返す設定から作ってください。これはワールドが保持している設定なので、後で誰かが設定を変えても、新しいチャンクが古いチャンクとつながります。
+
+ワールドは、`minecraft:overworld` のようにディメンションの名前で提示された設定を保持しますが、`*` で提示された設定は保持しません。そのプラグインは、そのディメンションを生成するものとして扱われます。プラグインがない場合や、更新版が古いバージョンを [`continues`](worldgen.md) に挙げていない場合、サーバーはそのワールドで起動しません。ファイルを追加できるのはネイティブで実行されるプラグインだけです。プラグイン自身のパックにリンクがある場合や、ファイルを追加する場所にフォルダーがある場合は、ログに記録され、パック全体が除かれます。その場合、このような設定を保持しているワールドも起動しません。
 
 レシピの `type` には、プラグインが登録した `recipe_serializer` を指定できます。サーバーが確認するのは、ファイルが知っている種類を持つオブジェクトであることだけです。このレシピはレシピブックには出ませんが、進捗やレシピタグでは指定できます。ファイルは、プラグインが自分の [live インスタンス](live-instance.md#data-packs)から `live_resource` で読み取ります。
 

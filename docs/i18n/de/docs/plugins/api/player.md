@@ -1499,3 +1499,97 @@ int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t ta
 | `task` | [`handle:config_task`](README.md#handles) | Eine von diesem Plugin registrierte Konfigurationsaufgabe. |
 
 Gibt bei Erfolg 0 zurück.
+
+## player_ally_rules
+
+Liest die vorübergehenden Bündnisregeln dieses Plugins für einen Spieler einschließlich der Änderungen im aktuellen Aufruf.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 493 | 1.112 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+
+Ergebnis: `bytes`. Ein NBT-Compound im Netzwerkformat mit einem Compound für jeden Regelschlüssel, das `team` enthält. Spätere Versionen können Felder ergänzen.
+
+## player_set_ally_rule
+
+Fügt eine Regel für einen Spieler hinzu oder ersetzt sie. Solange das genannte Team existiert, zählen dessen Kreaturen und Rüstungsständer als Verbündete. Teammitgliedschaft und PvP bleiben unverändert. Ein fünfter Schlüssel über alle Plugins hinweg ergibt `budget_exceeded`. Spätere Versionen können mehr erlauben. Die Regeln verfallen beim Verlassen des Servers, beim Deaktivieren oder Neuladen des Plugins und beim Serverneustart.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 494 | 1.112 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+| `key` | `str` | Ein Schlüssel im Namensraum dieses Plugins mit höchstens 128 Byte. |
+| `team` | `str` | Teamname mit höchstens 128 Byte: ASCII-Buchstaben, Ziffern, Punkte, Unterstriche, Bindestriche oder Pluszeichen, wie bei `/team add`. |
+
+Gibt bei Erfolg 0 zurück.
+
+## player_remove_ally_rule
+
+Entfernt eine Regel dieses Plugins für den Spieler. Ein fehlender Schlüssel hat keine Wirkung.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 495 | 1.112 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+| `key` | `str` | Ein Schlüssel im Namensraum dieses Plugins mit höchstens 128 Byte. |
+
+Gibt bei Erfolg 0 zurück.
+
+## player_change_server
+
+Schickt einen Spieler über seine bestehende Verbindung auf einen anderen Server des Netzwerks. Der Wechsel wird vorgemerkt: Sobald der aufrufende Handler oder Callback zurückkehrt, wird `player_change_server` ausgelöst, und ein Abbruch verwirft den Wechsel. Der Spieler spielt hier weiter, bis der andere Server einen Platz für ihn hat. Hat er keinen, bleibt der Spieler und erfährt den Grund im Chat. Gibt `not_found` für einen Server zurück, der nicht zum Netzwerk gehört, `bad_argument` für diesen Server und `denied` in einem Handler von `player_transfer` oder `player_change_server`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.136 | region, server, live | `player_admin` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+| `server` | `str` | Die ID des Servers in `network.toml`. |
+
+Gibt bei Erfolg 0 zurück.
+
+## player_menu_view
+
+Liest das zuletzt übernommene Menü in einem Regions- oder Serveraufruf mit Inventarzugriff. `wrong_phase` gilt während des Zugs einer Kreatur, solange ein Klick oder die Rezeptauswahl das Menü belegt, wenn benötigte Entitäten fehlen oder ein Dienst, ein Anbieter oder `mob_ai` eine verfolgte Ansicht abfragt. Für nicht verfolgte oder fremde Ansichten gilt `denied`, für ungültige Behälter oder solche mit nachträglich gesetzter `LootTable` gilt `conflict`, für Ansichten einer Live-Instanz `unsupported` und bei mehr als 1 MiB `budget_exceeded`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 526 | 1.147 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+
+Ergebnis: `bytes`. Ein unbenannter NBT-Verbund. Neben dem optionalen Stapel `carried` enthält er `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int). Der Verbund `contents` verwendet Dezimalindizes und lässt leere Plätze aus. Die weiteren Felder hängen vom Menü ab. Zum Lesen dient `MenuView.read`. Zusätzliche Felder bilden eine der folgenden Gruppen (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)). `menu` enthält eine Menü-ID, bei einem Reittier `mount` und für das eigene Handwerksfeld des Spielers `inventory`. Beim Werker sind die neun Eingabefelder enthalten, das Ergebnis fehlt. Spätere Versionen können weitere Felder hinzufügen.

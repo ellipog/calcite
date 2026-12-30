@@ -67,22 +67,13 @@ pub fn fix_stats(given: own Json, from: i32, to: i32) -> Json? ! String {
 
 // What a group's names are: 0 a block, 1 an item, 2 an entity, 3 a custom statistic.
 fn group_kind(name: String) -> i32 {
-    if name == "minecraft:mined" {
-        return 0
+    return match name {
+        "minecraft:mined" => 0,
+        "minecraft:crafted" | "minecraft:used" | "minecraft:broken" | "minecraft:picked_up" | "minecraft:dropped" => 1,
+        "minecraft:killed" | "minecraft:killed_by" => 2,
+        "minecraft:custom" => 3,
+        _ => -1,
     }
-    let items: List<str> = ["minecraft:crafted", "minecraft:used", "minecraft:broken", "minecraft:picked_up", "minecraft:dropped"]
-    for i in items {
-        if name == i {
-            return 1
-        }
-    }
-    if name == "minecraft:killed" or name == "minecraft:killed_by" {
-        return 2
-    }
-    if name == "minecraft:custom" {
-        return 3
-    }
-    return -1
 }
 
 // A group, as the schema types it if it's one it knows and reads: each name renamed by the fixes
@@ -102,14 +93,22 @@ fn stat_group(legacy: Renames, name: String, value: Json, from: i32, to: i32) ->
     }
     var keys = List<String>()
     var values = List<i32>()
+    var key_idx = Map<String, usize>()
+    keys.reserve(entries.len())
+    values.reserve(entries.len())
+    let after = if from * 10 > STATS_COUNTER { from * 10 } else { STATS_COUNTER }
+    let kind_name = match kind {
+        0 => "block",
+        1 => "item",
+        2 => "entity",
+        _ => "stat",
+    }
     for e in entries {
         let Json.Number(text) = e.value else return some(value.copy())
         let v = int_value(text) else return none
         var key = namespaced(e.key)
         // The renames before 2700, from the counter fix on.
-        let after = if from * 10 > STATS_COUNTER { from * 10 } else { STATS_COUNTER }
-        let kinds: List<str> = ["block", "item", "entity", "stat"]
-        key = legacy.apply(kinds[usize.wrap(kind)], key, after, to * 10)
+        key = legacy.apply(kind_name, key, after, to * 10)
         if kind == 0 {
             key = rename_block_between(key, from * 10, to * 10)
         } else if kind == 1 {
@@ -123,25 +122,20 @@ fn stat_group(legacy: Renames, name: String, value: Json, from: i32, to: i32) ->
                 key = String("minecraft:play_time")
             }
         }
-        put(mut keys, mut values, key, v)
+        if let i = key_idx.get(key) {
+            values[i] = v
+        } else {
+            key_idx.insert(key.copy(), keys.len())
+            keys.push(key)
+            values.push(v)
+        }
     }
     var out = List<Member>()
+    out.reserve(keys.len())
     for i in 0..keys.len() {
         out.push(Member { key: keys[i].copy(), value: Json.Number("{values[i]}") })
     }
     return some(Json.Object(out))
-}
-
-// `key` given `v`, where it first came if it's there already, as a JSON object takes a key again.
-fn put(keys: mut List<String>, values: mut List<i32>, key: own String, v: i32) {
-    for i in 0..keys.len() {
-        if keys[i] == key {
-            values[i] = v
-            return
-        }
-    }
-    keys.push(key)
-    values.push(v)
 }
 
 /// An advancements file's JSON, without its `DataVersion`, as `DataFixTypes.wrapCodec` takes it
@@ -210,6 +204,9 @@ fn typed_criteria(legacy: Renames, value: Json, biomes: bool, from: i32, to: i32
         let Json.Object(criteria) = f.value.copy() else continue
         var keys = List<String>()
         var values = List<Json>()
+        var key_idx = Map<String, usize>()
+        keys.reserve(criteria.len())
+        values.reserve(criteria.len())
         for c in criteria {
             var key = namespaced(c.key)
             key = legacy.apply(if biomes { "biome" } else { "entity" }, key, from * 10, to * 10)
@@ -220,19 +217,16 @@ fn typed_criteria(legacy: Renames, value: Json, biomes: bool, from: i32, to: i32
                     }
                 }
             }
-            var found = false
-            for i in 0..keys.len() {
-                if keys[i] == key {
-                    values[i] = c.value.copy()
-                    found = true
-                }
-            }
-            if not found {
+            if let i = key_idx.get(key) {
+                values[i] = c.value.copy()
+            } else {
+                key_idx.insert(key.copy(), keys.len())
                 keys.push(key)
                 values.push(c.value.copy())
             }
         }
         var fixed = List<Member>()
+        fixed.reserve(keys.len())
         for i in 0..keys.len() {
             fixed.push(Member { key: keys[i].copy(), value: values[i].copy() })
         }
@@ -251,6 +245,8 @@ fn typed_advancement(key: String) -> bool {
 // two become one.
 fn renamed_advancements(legacy: Renames, all: List<Member>, key: i32) -> List<Member>? {
     var out = List<Member>()
+    out.reserve(all.len())
+    var seen_untyped = Set<String>()
     for m in all {
         if typed_advancement(m.key) {
             out.push(Member { key: m.key.copy(), value: m.value.copy() })
@@ -266,10 +262,11 @@ fn renamed_advancements(legacy: Renames, all: List<Member>, key: i32) -> List<Me
                 name = renamed
             }
         }
-        for o in out {
-            if o.key == name and not typed_advancement(o.key) {
-                return none
-            }
+        if seen_untyped.contains(name) {
+            return none
+        }
+        if not typed_advancement(name) {
+            seen_untyped.insert(name.copy())
         }
         out.push(Member { key: name, value: m.value.copy() })
     }
@@ -278,39 +275,42 @@ fn renamed_advancements(legacy: Renames, all: List<Member>, key: i32) -> List<Me
 
 // The renames of advancements at `key`.
 fn advancement_rename(key: i32, id: String) -> String {
-    var renames = List<(str, str)>()
-    if key == 28460 {
-        renames = [("minecraft:husbandry/play_jukebox_in_meadows", "minecraft:adventure/play_jukebox_in_meadows"), ("minecraft:adventure/caves_and_cliff", "minecraft:adventure/fall_from_world_height"), ("minecraft:adventure/ride_strider_in_overworld_lava", "minecraft:nether/ride_strider_in_overworld_lava")]
-    } else if key == 43110 {
-        renames = [("minecraft:nether/use_lodestone", "minecraft:adventure/use_lodestone")]
-    } else if key == 47690 {
-        renames = [
-            ("minecraft:recipes/building_blocks/chiseled_stone_bricks_stone_from_stonecutting", "minecraft:recipes/building_blocks/chiseled_stone_bricks_from_stone_stonecutting"),
-            ("minecraft:recipes/building_blocks/end_stone_brick_slab_from_end_stone_brick_stonecutting", "minecraft:recipes/building_blocks/end_stone_brick_slab_from_end_stone_bricks_stonecutting"),
-            ("minecraft:recipes/building_blocks/end_stone_brick_stairs_from_end_stone_brick_stonecutting", "minecraft:recipes/building_blocks/end_stone_brick_stairs_from_end_stone_bricks_stonecutting"),
-            ("minecraft:recipes/decorations/end_stone_brick_wall_from_end_stone_brick_stonecutting", "minecraft:recipes/decorations/end_stone_brick_wall_from_end_stone_bricks_stonecutting"),
-            ("minecraft:recipes/building_blocks/mossy_stone_brick_slab_from_mossy_stone_brick_stonecutting", "minecraft:recipes/building_blocks/mossy_stone_brick_slab_from_mossy_stone_bricks_stonecutting"),
-            ("minecraft:recipes/building_blocks/mossy_stone_brick_stairs_from_mossy_stone_brick_stonecutting", "minecraft:recipes/building_blocks/mossy_stone_brick_stairs_from_mossy_stone_bricks_stonecutting"),
-            ("minecraft:recipes/building_blocks/mossy_stone_brick_wall_from_mossy_stone_brick_stonecutting", "minecraft:recipes/decorations/mossy_stone_brick_wall_from_mossy_stone_bricks_stonecutting"),
-            ("minecraft:recipes/building_blocks/prismarine_brick_slab_from_prismarine_stonecutting", "minecraft:recipes/building_blocks/prismarine_brick_slab_from_prismarine_bricks_stonecutting"),
-            ("minecraft:recipes/building_blocks/prismarine_brick_stairs_from_prismarine_stonecutting", "minecraft:recipes/building_blocks/prismarine_brick_stairs_from_prismarine_bricks_stonecutting"),
-            ("minecraft:recipes/building_blocks/quartz_slab_from_stonecutting", "minecraft:recipes/building_blocks/quartz_slab_from_quartz_block_stonecutting"),
-            ("minecraft:recipes/decorations/stone_brick_walls_from_stone_stonecutting", "minecraft:recipes/decorations/stone_brick_wall_from_stone_stonecutting"),
-        ]
+    if key != 28460 and key != 43110 and key != 47690 {
+        return id.copy()
     }
     // `createRenamer`: the namespaced ID looked up, the ID as it was if it isn't renamed.
     let full = namespaced(id)
-    for (a, b) in renames {
-        if full == a {
-            return String(b)
+    if key == 28460 {
+        return match full {
+            "minecraft:husbandry/play_jukebox_in_meadows" => String("minecraft:adventure/play_jukebox_in_meadows"),
+            "minecraft:adventure/caves_and_cliff" => String("minecraft:adventure/fall_from_world_height"),
+            "minecraft:adventure/ride_strider_in_overworld_lava" => String("minecraft:nether/ride_strider_in_overworld_lava"),
+            _ => id.copy(),
         }
     }
-    return id.copy()
+    if key == 43110 {
+        return if full == "minecraft:nether/use_lodestone" { String("minecraft:adventure/use_lodestone") } else { id.copy() }
+    }
+    return match full {
+        "minecraft:recipes/building_blocks/chiseled_stone_bricks_stone_from_stonecutting" => String("minecraft:recipes/building_blocks/chiseled_stone_bricks_from_stone_stonecutting"),
+        "minecraft:recipes/building_blocks/end_stone_brick_slab_from_end_stone_brick_stonecutting" => String("minecraft:recipes/building_blocks/end_stone_brick_slab_from_end_stone_bricks_stonecutting"),
+        "minecraft:recipes/building_blocks/end_stone_brick_stairs_from_end_stone_brick_stonecutting" => String("minecraft:recipes/building_blocks/end_stone_brick_stairs_from_end_stone_bricks_stonecutting"),
+        "minecraft:recipes/decorations/end_stone_brick_wall_from_end_stone_brick_stonecutting" => String("minecraft:recipes/decorations/end_stone_brick_wall_from_end_stone_bricks_stonecutting"),
+        "minecraft:recipes/building_blocks/mossy_stone_brick_slab_from_mossy_stone_brick_stonecutting" => String("minecraft:recipes/building_blocks/mossy_stone_brick_slab_from_mossy_stone_bricks_stonecutting"),
+        "minecraft:recipes/building_blocks/mossy_stone_brick_stairs_from_mossy_stone_brick_stonecutting" => String("minecraft:recipes/building_blocks/mossy_stone_brick_stairs_from_mossy_stone_bricks_stonecutting"),
+        "minecraft:recipes/building_blocks/mossy_stone_brick_wall_from_mossy_stone_brick_stonecutting" => String("minecraft:recipes/decorations/mossy_stone_brick_wall_from_mossy_stone_bricks_stonecutting"),
+        "minecraft:recipes/building_blocks/prismarine_brick_slab_from_prismarine_stonecutting" => String("minecraft:recipes/building_blocks/prismarine_brick_slab_from_prismarine_bricks_stonecutting"),
+        "minecraft:recipes/building_blocks/prismarine_brick_stairs_from_prismarine_stonecutting" => String("minecraft:recipes/building_blocks/prismarine_brick_stairs_from_prismarine_bricks_stonecutting"),
+        "minecraft:recipes/building_blocks/quartz_slab_from_stonecutting" => String("minecraft:recipes/building_blocks/quartz_slab_from_quartz_block_stonecutting"),
+        "minecraft:recipes/decorations/stone_brick_walls_from_stone_stonecutting" => String("minecraft:recipes/decorations/stone_brick_wall_from_stone_stonecutting"),
+        _ => id.copy(),
+    }
 }
 
 // `CriteriaRenameFix` at `key`, on the cat catalogue's criteria: `none` where two become one.
 fn catalogue(all: List<Member>, key: i32) -> List<Member>? {
     var out = List<Member>()
+    out.reserve(all.len())
     for m in all {
         if m.key != "minecraft:husbandry/complete_catalogue" {
             out.push(Member { key: m.key.copy(), value: m.value.copy() })
@@ -331,13 +331,14 @@ fn catalogue(all: List<Member>, key: i32) -> List<Member>? {
                 continue
             }
             var renamed = List<Member>()
+            renamed.reserve(criteria.len())
+            var seen = Set<String>()
             for c in criteria {
                 let name = cat_rename(key, c.key)
-                for r in renamed {
-                    if r.key == name {
-                        return none
-                    }
+                if seen.contains(name) {
+                    return none
                 }
+                seen.insert(name.copy())
                 renamed.push(Member { key: name, value: c.value.copy() })
             }
             fixed_fields.push(Member { key: f.key.copy(), value: Json.Object(renamed) })
@@ -349,11 +350,19 @@ fn catalogue(all: List<Member>, key: i32) -> List<Member>? {
 
 fn cat_rename(key: i32, name: String) -> String {
     if key == 30860 {
-        let cats: List<(str, str)> = [("tabby", "tabby"), ("black", "black"), ("red", "red"), ("siamese", "siamese"), ("british_shorthair", "british"), ("calico", "calico"), ("persian", "persian"), ("ragdoll", "ragdoll"), ("white", "white"), ("jellie", "jellie"), ("all_black", "all_black")]
-        for (texture, id) in cats {
-            if name == "textures/entity/cat/{texture}.png" {
-                return "minecraft:{id}"
-            }
+        return match name {
+            "textures/entity/cat/tabby.png" => String("minecraft:tabby"),
+            "textures/entity/cat/black.png" => String("minecraft:black"),
+            "textures/entity/cat/red.png" => String("minecraft:red"),
+            "textures/entity/cat/siamese.png" => String("minecraft:siamese"),
+            "textures/entity/cat/british_shorthair.png" => String("minecraft:british"),
+            "textures/entity/cat/calico.png" => String("minecraft:calico"),
+            "textures/entity/cat/persian.png" => String("minecraft:persian"),
+            "textures/entity/cat/ragdoll.png" => String("minecraft:ragdoll"),
+            "textures/entity/cat/white.png" => String("minecraft:white"),
+            "textures/entity/cat/jellie.png" => String("minecraft:jellie"),
+            "textures/entity/cat/all_black.png" => String("minecraft:all_black"),
+            _ => name.copy(),
         }
     } else if key == 30970 and name == "minecraft:british" {
         return String("minecraft:british_shorthair")

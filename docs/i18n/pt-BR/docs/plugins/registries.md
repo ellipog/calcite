@@ -102,6 +102,24 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
+Em uma instância live de um plugin nativo, `set.snapshot(ctx)` expande uma tag na ordem dos pacotes ou verifica uma lista explícita na ordem de inserção. O `RegistrySnapshot` resultante guarda cada nome uma única vez. Uma tag vazia é válida. Se a tag não existir, o resultado é `not_found`. Tabelas de saque e dimensões retornam `unsupported`. O instantâneo de uma tag ignora os itens desativados e mantém a ordem das outras entradas. Para listas explícitas, `set.explicit_snapshot(ctx)` funciona em qualquer escopo, inclusive no WebAssembly.
+
+Consulte o tamanho com `len()`, percorra `names()` ou procure um nome salvo com `contains_name`. Use `contains(ctx, entry)` para verificar um identificador da chamada atual e `entries(ctx)` para resolver todos os nomes novamente. Se algum falhar, você não recebe uma lista parcial. Um instantâneo salvo na instância live mantém os nomes após `/reload`. Tire outro instantâneo do conjunto original para ver as mudanças. O comando `/plugin reload` substitui a instância live e descarta os instantâneos dela.
+
+`intersection` e `difference` preservam a ordem do conjunto à esquerda. `union` acrescenta os nomes novos na ordem em que aparecem à direita. Misturar registros retorna `bad_argument`, mesmo com instantâneos vazios.
+
+```calx
+import calcite.{AbiError, LiveCtx, REGISTRY_BLOCK}
+import calcite.registry_sets.{RegistrySet}
+
+fn available_logs(ctx: LiveCtx, excluded: RegistrySet) -> List<String> ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "logs")
+    let all = try logs.snapshot(ctx)
+    let skip = try excluded.snapshot(ctx)
+    return (try all.difference(skip)).names()
+}
+```
+
 ## Escolha de variantes de animais {#choosing-animal-variants}
 
 Após o carregamento do plugin, `ctx.synced_entry_name("cat_variant", "black")` retorna `minecraft:black` se a entrada estiver ativa. A busca usa o registro sincronizado vinculado à chamada. A presença de um arquivo no disco não basta para ativar a entrada. Um nome ausente ou um registro fora desse conjunto resulta em `not_found`.
@@ -125,7 +143,23 @@ Os campos omitidos mantêm seus valores. Se a chamada tiver êxito, a alteraçã
 
 Em qualquer escopo, use `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` para obter o identificador de um passo. Passe esse identificador para `ctx.game_event_info` para ler o alcance (`range`) de 16 blocos e a frequência (`frequency`) de 1. A leitura dispensa permissões adicionais. Um plugin com instância ao vivo pode enviar o evento com `live_game_event`.
 
-O alcance determina quais seções de chunk o servidor pesquisa. Cada ouvinte também verifica a própria distância. Use `id_in_tag` para conferir as tags atuais dos pacotes de dados. Uma frequência de 0 significa que o evento não tem frequência de vibração. Eventos próprios de plugins retornam `unsupported`.
+O alcance determina quais seções de chunk o servidor pesquisa. Cada ouvinte também verifica a própria distância. Use `id_in_tag` para conferir as tags atuais dos pacotes de dados. Uma frequência de 0 significa que o evento não tem frequência de vibração.
+
+A partir da API 1.122 o plugin pode definir o alcance e a frequência dos próprios eventos. Ao carregar, passe a `registry_register` o registro `REGISTRY_GAME_EVENT`, o nome `bell` e este composto NBT.
+
+```snbt
+{notification:{radius:8,frequency:4}}
+```
+
+No espaço de nomes `camp` o ID é `camp:bell`. Para que os sensores ouçam o sino, inclua esse ID em `data/minecraft/tags/game_event/vibrations.json` de um pacote de dados. Um plugin em modo live pode chamar `live_game_event` com esse ID. Ao recarregar os pacotes, valem as tags dos novos pacotes.
+
+Um `radius` de 16 basta para todos os ouvintes do jogo. Um sensor de sculk ouve a até 8 blocos de distância, e um sensor calibrado, um warden ou um allay a até 16. Um valor maior só dá ao servidor mais seções de chunk para percorrer. Em um plugin feito para uma API mais antiga, esse `notification` fica como dados comuns e o servidor registra um aviso.
+
+Versões anteriores da API e definições sem `notification` reservam apenas o nome. A leitura das configurações retorna `unsupported` e o envio do evento retorna `not_found`.
+
+## Efeitos e poções {#effects-and-potions}
+
+Use `calcite.status_effects` em qualquer escopo. `EffectType.read(ctx, speed, 1)` (`effect_info`) retorna a cor e a categoria de Velocidade II. A lista `modifiers` indica quanto a velocidade de movimento muda. `potion_effects(ctx, potion, 0.5f32)` retorna uma `List<ItemEffect>` com as durações reduzidas à metade e arredondadas para baixo, com o mínimo de um tick. Use `effect(ctx, dose)` para consultar a definição do efeito na intensidade daquela dose. As chamadas usam identificadores do registro. Elas não aplicam efeitos nem incluem os efeitos personalizados do frasco.
 
 ## Arquivos de tags {#tag-files}
 
@@ -151,6 +185,38 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 
 `TagFile.read` e `TagFile.json` preservam a ordem e as referências repetidas em um arquivo. Se você omitir o namespace, o padrão será `minecraft`. O servidor combina os pacotes em ordem, expande as tags aninhadas e mantém a primeira ocorrência de cada entrada. Use `replace: true` para descartar as entradas dos pacotes anteriores e `live_tag` para consultar os membros atuais.
 
+## Listas de diálogos {#dialog-lists}
+
+Use `calcite.dialog_lists` para criar um menu de um pacote de dados. Salve o JSON retornado em `data/garden/dialog/guide.json` e defina a tag em `data/garden/tags/dialog/trails.json`. Para receber a resposta no seu plugin, consulte [diálogos virtuais](virtual-objects.md#dialogs).
+
+```calx
+import calcite.{AbiError}
+import calcite.dialog_lists.{DialogList, DialogRef, Dialogs}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn guide_file() -> (String, Json) ! AbiError {
+    let trails = DialogList { title: Json.Str("Trails"), dialogs: Dialogs.Tag("garden:trails") }
+    let guide = DialogList {
+        title: Json.Str("Guide"),
+        dialogs: Dialogs.Entries([
+            DialogRef.Named("minecraft:server_links"),
+            DialogRef.Inline(try trails.json()),
+        ]),
+        columns: 1,
+    }
+    return (try pack_path("dialog", "garden:guide"), try guide.json())
+}
+```
+
+`Dialogs.Tag` recebe o ID da tag que representa a lista inteira, sem `#`. `Dialogs.Entries` preserva a ordem e as repetições dos diálogos referenciados por nome e dos definidos diretamente. `DialogList.read` também aceita uma lista vazia ou um único destino. `json` grava um destino único fora da lista. Nomes e tags sem namespace usam `minecraft`.
+
+`columns` tem valor padrão 2 e deve ser positivo. `button_width` tem valor padrão 150 e aceita valores de 1 a 1024. Para usar `after_action` com o valor `none`, defina `pause` como false. `DialogList.live` lê pelo ID o arquivo selecionado do pacote. Ao carregar os pacotes, o servidor resolve IDs e tags e valida o texto formatado, as ações, os elementos do corpo e as entradas.
+
+O comando `/reload` lê as tags novamente e mantém as definições de diálogo carregadas na inicialização. Quando você edita um arquivo de diálogo, `DialogList.live` pode ler a nova versão. Os jogadores continuam recebendo a versão anterior até que o servidor seja reiniciado.
+
+Para mostrar uma lista com [`dialog_show`](virtual-objects.md#pause-screen-dialogs) ou abri-la pela tela do Esc, converta o JSON em NBT com `to_bytes(parse_snbt("{json}")!)`. `to_bytes` está em `calcite.kit` e `parse_snbt` em `std.nbt`. As duas chamadas aceitam até 64 níveis de aninhamento. Um arquivo de pacote de dados pode ter mais.
+
 ## O que pode ser registrado {#what-can-be-registered}
 
 | Registro | Chaves da definição |
@@ -163,6 +229,7 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 | `REGISTRY_FLUID` | `block`, seu bloco de fluido, cuja propriedade `level` diz quanto dele há, 0 para uma fonte, de 1 a 7 cada vez menos e 8 para o que cai (sem ela, ele não corre); `bucket`, seu balde, que jogadores e ejetores esvaziam e enchem; `tick_rate`, os ticks entre os passos dele (padrão 5); `spread`, até onde ele corre em terreno plano, de 1 a 8 (padrão 4; as regras do vanilla não têm nenhuma das distâncias de 4 a 6, então elas dão 3; a da água é 7); `slope_distance`, até onde ele procura uma descida, de 1 a 8 (padrão 4); `source_conversion`, se duas fontes formam uma terceira (padrão true); `turns_lava`, dois estados de bloco, como `minecraft:oak_log[axis=x]`, em que uma fonte de lava e a lava corrente ao lado dele se transformam; `physics`, como se move o que está nele: `none`, como no ar (padrão), `water`, para que nade, flutue e se afogue como na água, ou `lava`, para que fique lento como em lava rasa e não queime, e os itens afundem; `translation_key`, a chave que o cliente traduz para o nome dele (padrão a do bloco, `block.<namespace>.<path>`); e `fall_distance`, a parte de uma queda que resta depois de cada movimento nele, de 0 a 1 (padrão 0 para `water`, 0.5 para `lava`, 1 para `none`). Outro fluido só toma o lugar dele se o bloco dele está na tag de blocos `minecraft:washed_away_by_fluids`, como a água e a lava, que o data pack do plugin adiciona. Há espaço para 29 fluidos, somando todos os plugins. |
 | `REGISTRY_MENU` | `slots`, `screen`. |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`, `codec`. |
+| `REGISTRY_GAME_EVENT` | O composto opcional `notification` aceita somente dois inteiros, `radius` de 0 a 128 e `frequency` de 0 a 15. Com essas configurações o ID completo pode ter até 256 bytes. |
 | `REGISTRY_SOUND_EVENT` | `range`, a distância fixa em que é ouvido. |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`. |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec`; `fallback`, um tipo de argumento do vanilla (padrão `brigadier:string`). |
@@ -170,6 +237,8 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`, o sprite dele no atlas `map_decorations` do cliente (padrão: o próprio ID); `show_on_item_frame`, se ele é desenhado em um mapa numa moldura (padrão false); `track_count`, se ele conta para as 256 decorações acima das quais um mapa não aceita mais estandartes (padrão false). As marcas dele são colocadas nos mapas com [`live_map_mark`](live-instance.md#marks-on-maps). Um cliente sem ele não as recebe. |
 
 As chaves que uma entrada não tem ficam com o padrão, e as chaves que o host não conhece são mantidas. Blocos e tipos de entidade também aceitam `callbacks`, os métodos que o plugin trata por eles, abaixo. Biomas e tipos de dano mantêm a definição recebida. O host verifica os [encantamentos](#enchantments) com o mesmo codec de um data pack.
+
+Os tipos de dano dos plugins vêm depois dos tipos dos pacotes selecionados. Um pacote pode incluir `frost:chill` em `data/minecraft/tags/damage_type/is_freezing.json`. O combate usa a tag e a definição registrada desde o primeiro golpe. Um pacote e um plugin não podem definir o mesmo tipo.
 
 Um bloco cuja definição tem `container` também só é alcançável pela instância live de outro plugin quando a definição tem `container_shared: 1b`; sem isso, essas chamadas dão `not_found` e a instância do bloco não é consultada, enquanto funis, liberadores e fabricadores continuam alcançando-o.
 
@@ -236,6 +305,10 @@ pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 Teste `/enchant @s runes:edge 2` com uma espada na mão. `level_on` lê os níveis ativos, `stored_in` lê os armazenados e `book` cria um livro encantado. `Levels.of` escolhe o componente de um `ItemEdit`. Em `Levels.set`, 0 remove o encantamento e de 1 a 255 define o nível sem verificar os limites normais nem os conflitos. Use `Levels.put` antes de montar a pilha.
+
+Depois do carregamento, use `supports(ctx, id, edit.item_id())` ([`enchantment_supports`](api/inventory.md#enchantment_supports)) de `calcite.enchantments` para verificar o tipo de item. Adicione `primary: true` para verificar se o item é primário. A seleção por níveis pula essa verificação para um livro comum (`minecraft:book`). `conflicts(ctx, a, b)` ([`enchantment_conflicts`](api/inventory.md#enchantment_conflicts)) verifica as exclusões nos dois sentidos e considera que um encantamento entra em conflito consigo mesmo. Use `levels.conflicts(ctx, id)` para níveis ativos ou armazenados. Um nome desconhecido gera um erro mesmo que já exista outro conflito.
+
+`preview(ctx, edit, 20, 42)` ([`item_enchantment_preview`](api/inventory.md#item_enchantment_preview)) retorna uma `List` independente de pares (ID completo do encantamento, nível) na ordem de seleção para o custo 20 e a semente 42. Usa o valor `enchantable` da pilha e `minecraft:in_enchanting_table`. Passe `tag: ""` para incluir todos os encantamentos. Uma tag inexistente gera um erro. A lista fica vazia se nenhum encantamento atender aos critérios. Para um livro comum, a prévia mostra os níveis que podem ser armazenados. Verifique os níveis existentes separadamente antes de combiná-los. A prévia mantém intactos o item, o inventário, a experiência e a semente do jogador. A prévia termina antes das etapas finais da mesa de encantamentos. Se a mesa selecionar vários encantamentos para um livro comum, ela descarta um deles aleatoriamente. Se restar algum, a mesa sorteia uma pista.
 
 O cliente vanilla recebe a entrada na configuração. Inclua o ID em `#minecraft:in_enchanting_table` num data pack para oferecer o encantamento na mesa. Mantenha o mesmo ID ao reiniciar. Um ID duplicado em um pacote impede o carregamento, e uma recarga não pode remover um encantamento.
 
@@ -489,6 +562,26 @@ As chamadas em tempo real leem o arquivo do pacote selecionado de maior priorida
 
 Em um `ItemEdit`, `ArmorTrim.set` e `ArmorTrim.read` aceitam entradas por nome ou definidas no próprio item, assim como `set_banner_layers` e `banner_layers`. As descrições de adornos incorporadas ao item usam `Tag`. Use `TrimMaterialRef.set` para um ingrediente de ferraria. `set_painting` e `set_pottery_pattern` recebem chaves de registro. Chame `build` para verificar as referências.
 
+### Estandartes e vasos decorados no mundo {#placed-banners-and-decorated-pots}
+
+Leia os blocos carregados na sua região ou use `whole_world` no servidor. Faça isso antes de enfileirar alterações para o mesmo bloco. `PlacedBanner.read` obtém a cor de fundo do estado do bloco e mantém a formatação do nome e a ordem das camadas. `DecoratedPot.read` cria uma cópia dos dados sem abrir o vaso. Ambos aceitam dados salvos por meio de `decode(ctx, state, bytes)`.
+
+Os lados `back`, `left`, `right` e `front` seguem a orientação do vaso. Cada lado aceita um modelo `ItemEdit` opcional. Um lado sem valor é diferente de um lado com um tijolo. Use `pot_decorations(ctx, item)` para ler os mesmos lados em um item. As decorações preservam os encantamentos inativos. Tanto os modelos dos lados quanto a pilha dentro do vaso mantêm as quantidades salvas de 1 a 99 mesmo quando o limite atual da pilha é menor. Valide cada pilha com `build(ctx)` antes de gravá-la.
+
+`PotContents.Empty` indica um vaso vazio, `PotContents.Item` uma pilha guardada e `PotContents.Loot` uma tabela de saque ainda não sorteada com a respectiva semente. O leitor arredonda o valor numérico de `LootTableSeed` para baixo e usa 0 se o campo estiver ausente. Sem `LootTable`, ele ignora a semente.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{DecoratedPot, PlacedBanner}
+
+pub fn describe_pair(ctx: RegionCtx, world: World, flag: BlockPos, vase: BlockPos) -> String ! AbiError {
+    let banner = try PlacedBanner.read(ctx, world, flag)
+    let pot = try DecoratedPot.read(ctx, world, vase)
+    let front = if let side = pot.decorations.front { side.item_id() } else { "-" }
+    return "{banner.base_color} {banner.layers.len()} {front}"
+}
+```
+
 ## Receitas {#recipes}
 
 `recipe_register(name, definition)` adiciona uma receita enquanto o plugin carrega. `definition` é um texto JSON na forma que uma receita de data pack tem, com um `type` completo. A chamada exige `registries`.
@@ -610,6 +703,10 @@ Com `live`, `BlockSoundSet.live` lê o arquivo de maior prioridade para uma chav
 Os arquivos no `data/` de um plugin, e em qualquer outro data pack, podem citar pelo ID os blocos, itens, componentes, fluidos e tipos de entidade do plugin, em receitas, tags, tabelas de saque, progressos, encantamentos e transformadores de blocos.
 
 O data pack de um plugin carrega depois dos packs do mundo, então os arquivos dele vencem os deles. Para deixar os packs de um mundo mudarem ou removerem o que o plugin traz, como com um mod do Fabric, coloque ao lado do `data/` dele, em `plugins/<id>/` ou na raiz do pacote `.calcite`, um `pack.mcmeta` com `"calcite": {"below_world": true}` junto de `pack`. O pack então carrega logo depois do do vanilla.
+
+Um arquivo que depende da configuração do plugin pode ser criado enquanto o plugin carrega: `data_pack_file(path, contents)` o adiciona ao data pack do plugin nesta inicialização, acima de um arquivo que o plugin traga no mesmo caminho. Crie os arquivos que mudam a geração do mundo a partir do que `worldgen_config_offer` retorna. Essa é a configuração que o mundo mantém, então os chunks novos combinam com os antigos mesmo depois que alguém muda as configurações.
+
+O mundo mantém uma configuração oferecida para uma dimensão pelo nome, como `minecraft:overworld`, mas não uma oferecida para `*`. O plugin conta então como um que gera essa dimensão: o servidor não inicia com o mundo se o plugin faltar ou se uma atualização não citar a versão anterior em [`continues`](worldgen.md). Só um plugin que roda de forma nativa pode adicionar arquivos. Se o próprio pacote dele tiver um link, ou uma pasta onde o plugin adiciona um arquivo, o log avisa e o pacote inteiro é deixado de fora. Um mundo que mantém uma configuração dessas também não inicia nesse caso.
 
 O `type` de uma receita pode ser um `recipe_serializer` que um plugin registrou. O servidor só verifica se o arquivo é um objeto com um tipo que ele conhece. Nenhum livro de receitas mostra a receita, mas progressos e tags de receitas podem citá-la. O próprio plugin lê o arquivo com `live_resource`, na [instância live](live-instance.md#data-packs) dele.
 
