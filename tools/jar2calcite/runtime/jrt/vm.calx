@@ -62,8 +62,11 @@ pub struct ClassInfo {
     /// For one that `jrt.byte_buddy` made, the class it extends, whose code its objects' methods are where it
     /// says nothing else. -1 for any other.
     pub behind: i32 = -1
-    /// A bit for each class it is.
-    above: List<u64>
+    /// Where what it is begins in `Vm.above`, and how many of those are its. A bit of `kinds` is for every 64th class: with none, it's none
+    /// of those.
+    above_at: usize = 0
+    above_many: usize = 0
+    kinds: u64 = 0
 }
 
 /// Methods the library calls on whatever class an object has. The generated code fills them in, for
@@ -2275,6 +2278,9 @@ pub struct Vm {
     static_refs: List<Ref> = []
     static_prims: List<i64> = []
     started: List<Setup> = []
+    /// What each class is, 32 classes by a number: which 32 in the high half, and a bit for each in the low one. A class's are side by side
+    /// and in order.
+    above: List<u64> = []
     class_objects: Map<i32, Ref> = Map()
     pub singles: Map<i32, Ref> = Map()
     /// The constants of each of the plugin's enums something has looked for by name, so the next look
@@ -2955,31 +2961,12 @@ struct Made {
 }
 
 impl Vm {
-    /// An empty machine. Each line of `classes` has a class's name, how many references and numbers
-    /// its objects have, the numbers of the classes it is, the number of the one it extends or -1, and
-    /// `interface`, `unknown` or `elsewhere` if it's that.
+    /// An empty machine with these classes, as `read_classes` says.
     pub fn new(classes: str, static_refs: usize, static_prims: usize, hooks: own Hooks) -> Vm {
         var vm = Vm { classes: [], pausable: hooks, hooks: hooks, read_kept: nothing_kept, write_kept: nowhere_kept, old_item: no_old_item, set_up: has_no_enums, call_member: has_no_members, pausable_member: has_no_members, pausable_handler: none_waits, pausable_world: no_world, pausable_world_whole: no_worlds, method_of: is_not_followed, host: Host.new() }
         // The place for null.
         _ = vm.add(Obj { class: 0, fields: NO_FIELDS, data: Data.Nothing })
-        for line in classes.lines() {
-            let parts = line.split_whitespace()
-            if parts.len() < 4 {
-                continue
-            }
-            var above: List<u64> = []
-            for a in parts[3].split(",") {
-                let bit = usize.parse(a) ?? 0
-                while above.len() <= bit / 64 {
-                    above.push(0)
-                }
-                above[bit / 64] |= 1u64 << u32.wrap(bit % 64)
-            }
-            let parent = if parts.len() > 4 { i32.parse(parts[4]) ?? -1 } else { -1 }
-            let mark = if parts.len() > 5 { parts[5].copy() } else { String() }
-            vm.classes.push(ClassInfo { name: parts[0].copy(), refs: usize.parse(parts[1]) ?? 0, prims: usize.parse(parts[2]) ?? 0, is_known: mark != "unknown", is_elsewhere: mark == "elsewhere", is_interface: mark == "interface", is_abstract: mark == "abstract", parent: parent, above: above })
-            vm.started.push(Setup.Unused)
-        }
+        vm.read_classes(classes)
         for _ in 0..static_refs {
             vm.static_refs.push(NULL)
         }
@@ -2987,6 +2974,42 @@ impl Vm {
             vm.static_prims.push(0)
         }
         return vm
+    }
+
+    // Reads the table of classes that the converter writes. A line has how many bytes of its name are those of the one before
+    // it, a letter for what it is, the rest of the name, how many references and numbers its objects have, and its parent, and
+    // then what else it is but itself, its parent and an `Object`: `34iStatus 1 1 1203 1197,1201`.
+    fn read_classes(mut self, table: str) {
+        var at: usize = 0
+        var name = String()
+        while at < table.len() {
+            let shared = read_number(table, mut at)
+            let kind = table.byte_at(at)
+            let from = at + 1
+            while table.byte_at(at) != b' ' { at += 1 }
+            name = "{name[..shared]}{table[from..at]}"
+            at += 1
+            let refs = read_number(table, mut at)
+            at += 1
+            let prims = read_number(table, mut at)
+            at += 1
+            // Only `Object` has none, which is a `-`.
+            let id = self.classes.len()
+            let has_parent = table.byte_at(at) != b'-'
+            let parent = if has_parent { read_number(table, mut at) } else { 0 }
+            if not has_parent { at += 1 }
+            self.classes.push(ClassInfo { name: name.copy(), refs: refs, prims: prims, is_known: kind != b'u', is_elsewhere: kind == b'e', is_interface: kind == b'i', is_abstract: kind == b'a', parent: if has_parent { i32.wrap(parent) } else { -1 } })
+            self.started.push(Setup.Unused)
+            self.put_above(id, id)
+            self.put_above(id, usize.wrap(OBJECT))
+            if has_parent { self.put_above(id, parent) }
+            while at < table.len() and table.byte_at(at) != b'\n' {
+                at += 1
+                let above = read_number(table, mut at)
+                self.put_above(id, above)
+            }
+            at += 1
+        }
     }
 
     /// Does nothing. Generated code calls it so every method uses its machine.
@@ -3643,10 +3666,16 @@ impl Vm {
 
     /// Whether every `class` is an `above`.
     pub fn extends(self, class: i32, above: i32) -> bool {
-        let bit = usize.wrap(above)
-        let word = bit / 64
         let c = usize.wrap(class)
-        return word < self.classes[c].above.len() and (self.classes[c].above[word] >> u32.wrap(bit % 64)) & 1 == 1
+        if (self.classes[c].kinds >> u32.wrap(above & 63)) & 1 == 0 { return false }
+        if class == above { return true }
+        let block = u64.wrap(above) >> 5
+        let from = self.classes[c].above_at
+        for i in from..from + self.classes[c].above_many {
+            let one = self.above[i]
+            if one >> 32 >= block { return one >> 32 == block and (one >> u32.wrap(above & 31)) & 1 == 1 }
+        }
+        return false
     }
 
     pub fn is_a(self, o: Ref, class: i32) -> bool {
@@ -4266,7 +4295,7 @@ impl Vm {
         let id = self.classes.len()
         // Only an array comes to be as the plugin runs. Any other class nothing else has is one a type
         // names that isn't here.
-        self.classes.push(ClassInfo { name: name.copy(), refs: 0, prims: 0, is_known: name.starts_with("["), is_interface: false, parent: OBJECT, above: [] })
+        self.classes.push(ClassInfo { name: name.copy(), refs: 0, prims: 0, is_known: name.starts_with("["), is_interface: false, parent: OBJECT })
         self.started.push(Setup.Used)
         self.class_ids.insert(name.copy(), i32.wrap(id))
         self.put_above(id, usize.wrap(OBJECT))
@@ -4313,11 +4342,7 @@ impl Vm {
         if not self.classes[usize.wrap(up)].is_interface {
             self.classes[at].parent = up
         }
-        for above in 0..self.classes.len() {
-            if self.extends(up, i32.wrap(above)) {
-                self.put_above(at, above)
-            }
-        }
+        self.put_all_above(at, usize.wrap(up))
         return class
     }
 
@@ -4327,13 +4352,7 @@ impl Vm {
         self.classes[id].refs = refs
         self.classes[id].prims = 1
         self.classes[id].is_dynamic = true
-        for up in ups {
-            for above in 0..self.classes.len() {
-                if self.extends(up, i32.wrap(above)) {
-                    self.put_above(id, above)
-                }
-            }
-        }
+        for up in ups { self.put_all_above(id, usize.wrap(up)) }
         return i32.wrap(id)
     }
 
@@ -4350,10 +4369,44 @@ impl Vm {
 
     /// Has `class` extend `above`, too.
     pub fn put_above(mut self, class: usize, above: usize) {
-        while self.classes[class].above.len() <= above / 64 {
-            self.classes[class].above.push(0)
+        self.put_block(class, (u64(above) >> 5 << 32) | (1u64 << u32.wrap(above % 32)))
+    }
+
+    // Has `class` be all that `up` is.
+    fn put_all_above(mut self, class: usize, up: usize) {
+        self.put_above(class, up)
+        for i in 0..self.classes[up].above_many {
+            let one = self.above[self.classes[up].above_at + i]
+            self.put_block(class, one)
         }
-        self.classes[class].above[above / 64] |= 1u64 << u32.wrap(above % 64)
+    }
+
+    fn put_block(mut self, class: usize, block: u64) {
+        let from = self.classes[class].above_at
+        let many = self.classes[class].above_many
+        self.classes[class].kinds |= (block & 0xffffffff) << u32.wrap((block >> 32 & 1) * 32)
+        for i in from..from + many {
+            if self.above[i] >> 32 == block >> 32 {
+                self.above[i] |= block
+                return
+            }
+        }
+        // They stand side by side, so all of them move to the end if others came after them.
+        if from + many != self.above.len() {
+            self.classes[class].above_at = self.above.len()
+            for i in from..from + many {
+                let one = self.above[i]
+                self.above.push(one)
+            }
+        }
+        self.above.push(block)
+        self.classes[class].above_many += 1
+        var at = self.above.len() - 1
+        while at > self.classes[class].above_at and self.above[at - 1] > block {
+            self.above[at] = self.above[at - 1]
+            at -= 1
+        }
+        self.above[at] = block
     }
 
     // Whether the array class `a` is a `b`, which its elements decide: an `Integer[]` is a
@@ -5370,4 +5423,14 @@ pub fn wrong_kind<T>(vm: mut Vm, what: str) -> T ! Thrown {
 /// Something the runtime doesn't have, thrown when the plugin gets to it.
 pub fn absent<T>(vm: mut Vm, what: str) -> T ! Thrown {
     fail vm.raise(NO_SUCH_METHOD_ERROR, what)
+}
+
+// The number that begins at `at` in the table of classes, and `at` where it ends.
+fn read_number(table: str, at: mut usize) -> usize {
+    var n: usize = 0
+    while at < table.len() and table.byte_at(at) >= b'0' and table.byte_at(at) <= b'9' {
+        n = n * 10 + usize(table.byte_at(at) - b'0')
+        at += 1
+    }
+    return n
 }
