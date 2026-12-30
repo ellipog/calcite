@@ -142,6 +142,7 @@ pub struct BodyFacts {
     pub crystal: BlockSet
     pub inside: InsideFacts
     body_flags: Shared<List<u16>>
+    sculk_inactive: Shared<List<u8>>
     /// The types that never freeze, `#freeze_immune_entity_types` as the world's tags have it, by
     /// name, `Entity.canFreeze`: none from the level's facts alone, those the server's living
     /// facts read for what isn't alive (CAL-1354).
@@ -195,6 +196,17 @@ impl BodyFacts {
             }
             flags[usize(b)] = bits
         }
+        let n_states = usize(f.table.len())
+        var sculk_inactive: List<u8> = [0u8; n_states]
+        for s in 0usize..n_states {
+            let st = u32.wrap(s)
+            let bid = usize(f.block(st))
+            if bid < flags.len() and (flags[bid] & BF_SCULK_SENSOR) != 0u16 {
+                if (f.get_name(st, String("sculk_sensor_phase")) ?? String()) == "inactive" {
+                    sculk_inactive[s] = 1u8
+                }
+            }
+        }
         return BodyFacts {
             water: water,
             bubble_column: column,
@@ -211,6 +223,7 @@ impl BodyFacts {
             crystal: f.tag_or_empty(String("minecraft:crystal_sound_blocks")),
             inside: InsideFacts.new(f),
             body_flags: Shared(flags),
+            sculk_inactive: Shared(sculk_inactive),
         }
     }
 
@@ -1391,6 +1404,16 @@ impl Body {
         return out
     }
 
+    /// Like `take_stepped`, using a precomputed `crystal` `BlockSet` from `BodyFacts`.
+    pub fn take_stepped_with(mut self, f: Facts, crystal: BlockSet, sounds: mut List<EntitySound>) -> List<(Acted, usize)> {
+        var out = List<(Acted, usize)>()
+        if self.stepped.is_empty() {
+            return out
+        }
+        self.stepped_acts(f, crystal, mut out, mut sounds)
+        return out
+    }
+
     // A look along a move of a block or more while falling (D422): its fall reset where what resets
     // one, or water, is on the line from where it is along the move, 8 blocks at most. 26.4's
     // `Entity.move` has it no more. It stands in for water and what else resets a fall that something
@@ -1742,8 +1765,12 @@ impl Body {
         if flags & BF_REDSTONE_ORE != 0u16 {
             return some(Acted.Lit((x, y, z)))
         }
-        if flags & BF_SCULK_SENSOR != 0u16 and (f.get_name(state, String("sculk_sensor_phase")) ?? String()) == "inactive" {
-            return some(Acted.SensorStep(((x, y, z), (self.x, self.y, self.z), EventSource { id: self.id, uuid: some(self.uuid), dampens: self.dampens })))
+        if flags & BF_SCULK_SENSOR != 0u16 {
+            let si = usize(state)
+            let inactive = if si < t.sculk_inactive.value.len() { t.sculk_inactive.value[si] != 0u8 } else { (f.get_name(state, String("sculk_sensor_phase")) ?? String()) == "inactive" }
+            if inactive {
+                return some(Acted.SensorStep(((x, y, z), (self.x, self.y, self.z), EventSource { id: self.id, uuid: some(self.uuid), dampens: self.dampens })))
+            }
         }
         if flags & BF_SCULK_SHRIEKER != 0u16 {
             if let owner = thrown {
@@ -1797,6 +1824,7 @@ impl Body {
                 none => false,
             }
             let try_support = not self.snaps_to_block and self.own_box == none and self.sunk == 0.0 and self.width >= 0.0f32 and self.height >= 0.0f32
+            var near_keep = List<Aabb>()
             let (cx, cy, cz) = if near.is_empty() and not has_border {
                 let dm = m.collide_move_direct_support(f, blocks, b, area, dx, dy, dz, self.mover(), self.x, self.y, self.z, f64(self.width / 2.0f32), self.no_blocks, try_support)
                 fused_support_known = dm.support_known
@@ -1804,12 +1832,14 @@ impl Body {
                 (dm.mx, dm.my, dm.mz)
             } else {
                 let border = border_shape(raw_border, self.x, self.z, area)
-                let near_for_c = if near.is_empty() { List<Aabb>() } else { near.copy() }
-                let c = m.colliders(f, blocks, area, self.mover()).after_entities_and_border(near_for_c, border)
+                if self.step > 0.0f32 and not near.is_empty() {
+                    near_keep = near.copy()
+                }
+                let c = m.colliders(f, blocks, area, self.mover()).after_entities_and_border(near, border)
                 collide_with(c, b, dx, dy, dz)
             }
             if self.step > 0.0f32 and (dx != cx or dz != cz) and (self.on_ground or (dy != cy and dy < 0.0)) {
-                let (sx, sy, sz) = self.step_up(f, m, blocks, b, dx, dy, dz, cx, cy, cz, near)
+                let (sx, sy, sz) = self.step_up(f, m, blocks, b, dx, dy, dz, cx, cy, cz, near_keep)
                 if sx != cx or sy != cy or sz != cz {
                     fused_support_known = false
                 }
@@ -2176,6 +2206,16 @@ impl Body {
         self.vz = self.vz * speed
     }
 
+    /// Like `slow_by_block`, reusing an already-read `(effect, effect_state)` from `collide_move`
+    /// when `on_pos_state_of` lands on the same block and chunk reads have no side effects.
+    pub fn slow_by_block_known<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, effect_pos: (i32, i32, i32), effect_state: u32) {
+        let factor = self.speed_factor_known(f, m, t, blocks, effect_pos, effect_state)
+        let speed = f64(if self.alive { factor + self.efficiency * (1.0f32 - factor) } else { factor })
+        self.vx = self.vx * speed
+        self.vy = self.vy * 1.0
+        self.vz = self.vz * speed
+    }
+
     /// How far the block it's in or on lets it go of what it would, `getBlockSpeedFactor`, a
     /// living entity as far again as it's efficient, `LivingEntity.getBlockSpeedFactor`.
     pub fn block_speed_factor<B: CollisionBlocks>(self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B) -> f32 {
@@ -2346,6 +2386,33 @@ impl Body {
             }
         }
         return speed_factor_at(f, m, t, blocks, self.support, self.x, self.y, self.z, self.below)
+    }
+
+    fn speed_factor_known<B: CollisionBlocks>(self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, effect_pos: (i32, i32, i32), effect_state: u32) -> f32 {
+        let fx = i32.saturate(self.x.floor())
+        let fy = i32.saturate(self.y.floor())
+        let fz = i32.saturate(self.z.floor())
+        let here_state = blocks.collision_state(fx, fy, fz) ?? 0
+        let here = f.block(here_state)
+        if self.cart and f.in_set(here_state, t.rails) {
+            return 1.0f32
+        }
+        let speed = m.speed_factor(here)
+        if here == t.water or here == t.bubble_column {
+            return speed
+        }
+        if f64(speed) == 1.0 {
+            let ((bx, by, bz), st, have) = on_pos_state_of(f, t, blocks, self.support, self.x, self.y, self.z, self.below)
+            let under = if have {
+                st
+            } else if (bx, by, bz) == effect_pos and blocks.asks_nothing(bx, bz, bx, bz) {
+                effect_state
+            } else {
+                blocks.collision_state(bx, by, bz) ?? 0
+            }
+            return m.speed_factor(f.block(under))
+        }
+        return speed
     }
 
     /// What `saveAsPassenger` saves of it before its type's own, put in the order vanilla puts it
