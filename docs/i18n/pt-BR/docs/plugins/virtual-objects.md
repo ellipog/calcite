@@ -121,6 +121,16 @@ form.number("count", "How many", 1.0, 64.0, step: 1.0)
 form.checkbox("gift", "Wrap it")
 ```
 
+### Diálogos na tela de pausa {#pause-screen-dialogs}
+
+`pause_dialog_set(dialog)` coloca na tela do Esc dos jogadores um botão que abre um diálogo do seu plugin, e `dialog_show(player, dialog)` mostra um a um jogador na hora. As duas recebem o diálogo como ele fica em um pacote de dados, em NBT, e precisam de `virtual`. O cliente faz sozinho o que os botões dizem, como executar um comando como o jogador, então nenhum handler `@on_dialog` é chamado.
+
+- `pause_dialog_set` vale para jogadores que entrarem dali em diante. Chame-a em `"server_started"`, antes que alguém possa entrar, e em `@on_reload`, já que uma recarga ao vivo remove o diálogo. Um valor vazio também o remove.
+- O texto do botão é o `external_title` do diálogo. O `title` fica sobre o diálogo.
+- As duas retornam `bad_argument` para um diálogo que o vanilla não consegue ler. `pause_dialog_set` retorna `wrong_phase` enquanto o servidor inicia.
+
+O [exemplo Servers](../../plugins/samples/README.md#servers) usa as duas.
+
 ## Câmera e borda {#camera-and-border}
 
 A câmera recebe `world`, `pos` (três doubles) e `rotation` (guinada e inclinação, dois floats), opcional. Funciona no mesmo mundo, ao alcance e em um chunk já enviado ao jogador. A borda aceita `center` (dois doubles), `size` (double), `warning_blocks` e `warning_time` (inteiros não negativos, tempo em segundos). Os padrões são os do vanilla. Vence o maior identificador; ao ocultá-lo, volta a próxima visualização ou a do jogo. A borda real não muda.
@@ -133,7 +143,7 @@ Os textos aceitam strings ou componentes. Campos inalterados podem ser omitidos,
 
 - `VIRTUAL_KIND_BOSS_BAR`: `title` é obrigatório. `progress` é um ponto flutuante de 0 a 1 (padrão 1). Os inteiros `color`, `overlay` e `flags` valem 0 por padrão e aceitam de 0 a 6, de 0 a 4 e de 0 a 7, respectivamente.
 - `VIRTUAL_KIND_SCOREBOARD`: `mode: sidebar` (padrão) aceita `title` e até 15 `lines`. `mode: team` aceita `title`, `prefix` e `suffix` opcionais, `color` inteiro (-1 para nenhuma cor, ou de 0 a 15) e até 64 nomes distintos em `members` (40 bytes cada). `mode: list` e `mode: below_name` aceitam `title` e um composto `scores` com até 64 nomes (até 40 bytes cada) associados a inteiros NBT. O maior identificador prevalece em cada posição de exibição. Ao removê-lo, volta a próxima sobreposição ou o objetivo atual do mundo.
-- Ao criar uma entrada (`mode: entry`) de `VIRTUAL_KIND_TAB_LIST`, o campo `label` é obrigatório. Os inteiros `latency` (milissegundos) e `order` são não negativos e valem 0 por padrão. `mode: header_footer` aceita `header` e `footer`. O maior identificador prevalece. Ao removê-lo, volta a próxima sobreposição ou ambos os campos são limpos.
+- Ao criar uma entrada (`mode: entry`) de `VIRTUAL_KIND_TAB_LIST`, o campo `label` é obrigatório. Os inteiros `latency` (milissegundos) e `order` são não negativos e valem 0 por padrão. Entradas com `order` maior vêm primeiro. `mode: header_footer` aceita `header` e `footer`. O maior identificador prevalece. Ao removê-lo, volta a próxima sobreposição ou ambos os campos são limpos.
 
 `mode: sidebar` também aceita até 15 `entries` no lugar de `lines`. Cada composto tem um `label` de texto, um `score` inteiro NBT (que pode ser negativo) e um `number_format` opcional: `{mode:"blank"}` oculta o número, `{mode:"styled",style:{bold:1b}}` aplica um estilo e `{mode:"fixed",text:"Pontos"}` substitui o número por texto. Sem formato, o inteiro aparece sem estilo. Uma atualização que define `entries` substitui `lines`, e vice-versa.
 

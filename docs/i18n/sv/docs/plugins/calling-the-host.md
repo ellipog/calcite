@@ -63,7 +63,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_tick` | Tickar sedan världen skapades, vanillas speltid. | `unsupported` på världsgenereringens arbetare. |
 | `server_now_millis` | Millisekunder sedan Unix-epoken, läst en gång i början av ticken och inspelad, så att varje anropare i ticken ser samma tid. Inte i världsgenereringen. | |
 | `server_players` | En `PlayerInfo` för varje inloggad spelare som vid tickens start, i en fast ordning. Inte i världsgenereringen. | `wrong_phase` där värden inte har någon spelarkatalog, som under laddningen. |
-| `server_broadcast` | Skickar ett systemmeddelande till konsolen och varje inloggad spelare, eller bara till spelare med en behörighet. Bara i region- och globalomfången. | `bad_argument` om bytena inte är en textkomponent, meddelandet är över 1 MiB eller behörigheten inte är en giltig nod. `budget_exceeded` när anropet använder upp effektbytena. |
+| `server_broadcast` | Köar ett systemmeddelande till alla inloggade spelare eller bara dem med en viss behörighet. Konsolen får normalt en kopia. Kan användas i omfången region, global och server. | `bad_argument` om bytena inte är en textkomponent, meddelandet är över 1 MiB eller behörigheten inte är en giltig nod. `budget_exceeded` när anropet använder upp effektbytena. `denied` under `plugin_broadcast`, även i tjänster som hanteraren anropar. |
 | `server_protocol` | Protokollversionen som servern talar. | |
 | `server_game_version` | Minecraft-versionen, som `26.4.1`. | |
 | `server_plugins` | Aktiva pluginer i inläsningsordning, ett par `id version` per rad utan byggmetadata. Utanför världsgenereringen. Kräver `messaging`. | `budget_exceeded` över 1 MiB. |
@@ -164,10 +164,11 @@ Ett anrop ser sina egna ändringar direkt: spelare och entiteter där det flytta
 | `player_sound_with`, `world_sound_with` | Lägger till `SoundOptions` sist i motsvarande ljudanrop. Tillgängliga i `RegionCtx`, `ServerCtx` och `LiveCtx`. | `bad_argument` för ogiltiga flaggor, ogiltig räckvidd eller fel värden i oanvända fält. |
 | `permission_check_default` | `permission_check`, med anroparens standard för en nod som inget plugin har registrerat. Finns även i region- och global-omfånget. | `bad_handle` för ett handtag som inte är en spelares. `stale_handle` för en spelare som servern inte känner till. `bad_argument` för ett standardvärde över 6. `denied` inne i en behörighetsleverantörs egen kontroll. |
 | `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` och `level-name`. Finns även i region- och global-omfånget. | `wrong_phase` under laddningen. |
+| `network_servers` | Servrarna i [nätverket](../guide/network.md) som den här ingår i, den själv inräknad, som en NBT-lista. SDK:ns `servers(ctx)` läser den. Tom för en server utan nätverk. Finns även i region- och global-omfånget. | `wrong_phase` under laddningen. |
 
 ## Positionsbundna ljud {#positional-sounds}
 
-Använd `calcite.sounds.SoundEvent` i `RegionCtx` eller `ServerCtx`. `play_to` låter en spelare förhandslyssna utan att servern kontrollerar avståndet. Positionen `at` avser spelarens värld. `play_at` skickar klockljudet till spelare i `world` som är mindre än 24 block bort. Klienten styr uppspelningen.
+Använd `calcite.sounds.SoundEvent` i `RegionCtx` eller `ServerCtx`. `play_to` låter en spelare förhandslyssna utan att servern kontrollerar avståndet. Positionen `at` avser spelarens värld. `play_at` skickar klockljudet till spelare i `world` som är mindre än 24 block bort. Räckvidden avgör vilka som får ljudet. Klienten tonar sedan ut det över `16 × max(1, volume)` block, om inte paketet anger en annan `attenuation_distance`. Därför har klockan volymen 1,5, så att den hörs så långt bort.
 
 ```calx
 import calcite.{AbiError, Player, RegionCtx, SOUND_CATEGORY_BLOCK, Vec3, World}
@@ -178,13 +179,13 @@ pub fn ring_bell(ctx: RegionCtx, world: World, at: Vec3, preview: Player? = none
     if let player = preview {
         try bell.play_to(ctx, player, SOUND_CATEGORY_BLOCK, at, seed: some(0i64))
     } else {
-        try bell.play_at(ctx, world, SOUND_CATEGORY_BLOCK, at, seed: some(0i64))
+        try bell.play_at(ctx, world, SOUND_CATEGORY_BLOCK, at, 1.5f32, seed: some(0i64))
     }
 }
 ```
 
-Standardradien för `SoundEvent.Named` och direktdefinierade ljud utan fast räckvidd är `16 × max(1, volume)` block. `SoundEvent.Inline` kan du ange en fast radie även för ett inbyggt ljud. Volym och tonhöjd har standardvärdet 1. Ett angivet slumpfrö av typen `i64`, även noll, låter klienten upprepa en variant utan att förbruka slumptal från världen. Om du utelämnar fröet drar servern ett slumptal per ljud.
+Standardradien för `SoundEvent.Named` och direktdefinierade ljud utan fast räckvidd är `16 × max(1, volume)` block. Ett ljud som pluginen har registrerat med en räckvidd använder den. Med `SoundEvent.Inline` kan du ange en fast radie även för ett inbyggt ljud. Volym och tonhöjd har standardvärdet 1. Ett angivet slumpfrö av typen `i64`, även noll, låter klienten upprepa en variant utan att förbruka slumptal från världen. Om du utelämnar fröet drar servern ett slumptal per ljud.
 
-Vid direkta anrop kombinerar du bitarna i `SoundOptions.flags` (`u32`). Ange `1` för ett uttryckligt `seed`, `2` för ett direktdefinierat ljud och `4` för en fast räckvidd `range` i block (ett ändligt, icke-negativt `f32`-värde). Bit `4` kräver `2`. Låt oanvända fält och bitar vara noll.
+Vid direkta anrop kombinerar du bitarna från `SoundFlag` i `SoundOptions.flags` (`u32`). Ange `1` för ett uttryckligt `seed`, `2` för ett direktdefinierat ljud och `4` för en fast räckvidd `range` i block (ett ändligt, icke-negativt `f32`-värde). Bit `4` kräver `2`. Låt oanvända fält och bitar vara noll.
 
 Signaturer, omfång och layouter finns i referensen: [Kärna](api/core.md), [Server, tid och slump](api/server.md), [Id:n med namnrymd](api/id.md) och [Text](api/text.md).

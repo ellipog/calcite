@@ -228,7 +228,7 @@ function detail(p) {
 		<button class="link" data-edit>Edit preview</button></div>
 		<div class="identity">${art(p)}
 			<div><h1 ${p.name.length > 32 ? 'class="long-name"' : ''}>${esc(p.name)}</h1><div class="byline">
-				${storefront ? Creators.byline(p.publisher) : `by ${p.publisher.name}`} ${p.source ? link(p.source, 'Source') : ''} ${port ? `<strong>${status(p)}</strong>` : p.license}
+				${storefront ? Creators.projectByline(p) : `by ${p.publisher.name}`} ${p.source ? link(p.source, 'Source') : ''} ${port ? `<strong>${status(p)}</strong>` : p.license}
 				${storefront ? `<span>${count(downloads[p.id])} downloads</span>` : ''}</div></div>
 			${storefront ? `<div class="project-actions">${Storefront.saveButton(p, true)}</div>
 				<div class="project-summary"><p>${esc(data.summary)}</p>${Storefront.labels(p)}</div>` : ''}

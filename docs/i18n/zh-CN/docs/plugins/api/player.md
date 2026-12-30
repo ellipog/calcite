@@ -1557,13 +1557,50 @@ int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const 
 
 成功时返回 0。
 
+## player_change_server
+
+通过玩家现有的连接，将其送往群组服中的另一台服务器。请求会进入队列：发出调用的处理程序或回调返回后，触发 `player_change_server`，取消则放弃此次传送。在另一台服务器有位置之前，玩家继续在此处游戏。若没有位置，玩家会留下，并在聊天中得知原因。若服务器不在群组服中，返回 `not_found`；若为此服务器，返回 `bad_argument`；在 `player_transfer` 或 `player_change_server` 的处理程序中返回 `denied`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.136 | region, server, live | `player_admin` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `server` | `str` | 服务器在 `network.toml` 中的 ID。 |
+
+成功时返回 0。
+
+## player_menu_view
+
+在可访问物品栏的区域或服务器调用中读取已提交的菜单。在生物回合中、处理点击或配方而暂时移出菜单时、所需实体不可用时，以及从服务、提供程序或 `mob_ai` 调用中读取已跟踪的界面时，返回 `wrong_phase`。未跟踪或属于其他插件的界面返回 `denied`，容器失效或被新增 `LootTable` 时返回 `conflict`，实时实例的界面返回 `unsupported`，超过 1 MiB 返回 `budget_exceeded`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 526 | 1.147 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+
+结果： `bytes`. 无名 NBT 复合标签。除可选的光标物品 `carried` 外，还包含 `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int)。稀疏复合标签 `contents` 使用十进制索引。其他字段取决于菜单类型。用 `MenuView.read` 解码。 可选字段按以下方式分组 (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)).`menu` 为菜单 ID，坐骑的物品栏用 `mount`，玩家自己的合成栏用 `inventory`。合成器只包含九个输入槽，不含输出槽。后续版本可能会添加字段。
+
 ## player_sound_with
 
 在 `player_sound` 的基础上指定播放选项。固定范围随数据包发送。无论距离多远，服务器都会将数据包发送给目标玩家。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 496 | 1.118 | region, server, live | 无 | `core` | 不绑定协议版本 |
+| 532 | 1.151 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_sound_with(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);

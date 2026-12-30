@@ -121,6 +121,16 @@ form.number("count", "How many", 1.0, 64.0, step: 1.0)
 form.checkbox("gift", "Wrap it")
 ```
 
+### Dialoger på pauseskjermen {#pause-screen-dialogs}
+
+`pause_dialog_set(dialog)` legger en knapp på Esc-skjermen til spillerne som åpner en dialog fra pluginen din, og `dialog_show(player, dialog)` viser en spiller en dialog med en gang. Begge tar dialogen slik den står i en datapakke, som NBT, og krever `virtual`. Klienten gjør selv det knappene sier, som å kjøre en kommando som spilleren, så ingen `@on_dialog`-håndterer blir kalt.
+
+- `pause_dialog_set` gjelder spillere som blir med fra da av. Kall den i `"server_started"`, før noen kan bli med, og i `@on_reload`, siden en direkte omlasting fjerner dialogen. En tom verdi fjerner den også.
+- Teksten på knappen er dialogens `external_title`. `title` står over dialogen.
+- Begge returnerer `bad_argument` for en dialog vanilla ikke kan lese. `pause_dialog_set` returnerer `wrong_phase` mens serveren starter.
+
+[Eksempelet Servers](../../plugins/samples/README.md#servers) bruker begge.
+
 ## Kamera og grense {#camera-and-border}
 
 Kameraet tar `world`, `pos` (tre double-verdier) og valgfritt `rotation` (horisontal og vertikal vinkel som to float-verdier). Det fungerer i spillerens verden innenfor rekkevidde og i en chunk som allerede er sendt til spilleren. Grensen har de valgfrie feltene `center` (to double-verdier), `size` (double), `warning_blocks` og `warning_time` (ikke-negative heltall, tid i sekunder). Utelatte felt får standardverdiene fra vanilla. Det høyeste handlet har forrang. Når objektet skjules, gjenopprettes neste visning eller spillets egen. Den faktiske grensen endres ikke.
@@ -133,7 +143,7 @@ Tekstfelt godtar strenger eller tekstkomponenter. Ved oppdateringer kan uendrede
 
 - `VIRTUAL_KIND_BOSS_BAR` krever `title`. `progress` er et flyttall fra 0 til 1 (standard 1). Heltallene `color`, `overlay` og `flags` har standardverdi 0 og godtar henholdsvis 0–6, 0–4 og 0–7.
 - `VIRTUAL_KIND_SCOREBOARD` bruker som standard `mode: sidebar` med `title` og opptil 15 tekstlinjer i `lines`. `mode: team` tar `title`, valgfrie `prefix` og `suffix`, heltallet `color` (−1 for ingen eller 0–15) og opptil 64 unike navn på poenginnehavere i `members` (40 byte hver). `mode: list` og `mode: below_name` tar `title` og en sammensatt verdi `scores` som knytter opptil 64 navn på poenginnehavere (høyst 40 byte hver) til NBT-heltall. Høyeste handle har forrang for hver enkelt visningsplass. Når objektet fjernes, gjenopprettes neste visning eller verdenens gjeldende mål.
-- For `VIRTUAL_KIND_TAB_LIST` kreves `label` når du oppretter en oppføring (`mode: entry`). Heltallene `latency` (millisekunder) og `order` er ikke-negative med standardverdi 0. `mode: header_footer` tar `header` og `footer`. Høyeste handle har forrang. Når objektet fjernes, gjenopprettes neste visning eller begge feltene tømmes.
+- For `VIRTUAL_KIND_TAB_LIST` kreves `label` når du oppretter en oppføring (`mode: entry`). Heltallene `latency` (millisekunder) og `order` er ikke-negative med standardverdi 0. Oppføringer med høyere `order` kommer først. `mode: header_footer` tar `header` og `footer`. Høyeste handle har forrang. Når objektet fjernes, gjenopprettes neste visning eller begge feltene tømmes.
 
 `mode: sidebar` godtar også opptil 15 oppføringer i `entries` i stedet for `lines`. Hver sammensatte verdi har tekstfeltet `label`, NBT-heltallet `score` (kan være negativt) og valgfritt `number_format`. `{mode:"blank"}` skjuler tallet, `{mode:"styled",style:{bold:1b}}` formaterer det og `{mode:"fixed",text:"Points"}` erstatter det med tekst. Uten formatering vises tallet som et vanlig heltall. En oppdatering som angir `entries`, erstatter `lines` og omvendt.
 

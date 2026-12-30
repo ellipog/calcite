@@ -9,12 +9,12 @@ module test.plugin_registries
 
 import chat.component.{Component}
 import nbt.snbt.{parse, parse_compound}
-import nbt.tag.{Tag}
-import plugin.abi_v1.{CAP_REGISTRIES, FEATURES_ALL, GameEventInfo, REGISTRY_GAME_EVENT, SCOPE_GLOBAL, STATUS_BUDGET_EXCEEDED, STATUS_NOT_FOUND, STATUS_UNSUPPORTED}
+import nbt.tag.{Accounter, Tag, read_any}
+import plugin.abi_v1.{CAP_REGISTRIES, FEATURES_ALL, GameEventInfo, REGISTRY_GAME_EVENT, REGISTRY_POTION, SCOPE_GLOBAL, STATUS_BUDGET_EXCEEDED, STATUS_NOT_FOUND, STATUS_UNSUPPORTED}
 import plugin.crafting.{RecipeReader}
-import plugin.host.{Bindings, HostBox, collect_effects}
+import plugin.host.{Bindings, GAME_EVENT_PROFILES_MINOR, HostBox, collect_effects}
 import plugin.abi_v1.{AbiHandle, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_ITEM, REGISTRY_MAP_DECORATION_TYPE, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_RECIPE_SERIALIZER, REGISTRY_RECIPE_TYPE, REGISTRY_SOUND_EVENT, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_OK, STATUS_WRONG_PHASE}
-import plugin.registries.{Def, PluginRegistries, REGISTRY_COUNT, RemapTable, entry_handle, entry_of}
+import plugin.registries.{Def, GAME_EVENT_ID_BYTES, PluginRegistries, REGISTRY_COUNT, RemapTable, entry_handle, entry_of}
 import plugin.value_codec.{Codec}
 import protocol.wire.{Reader, Writer}
 import registry.components.{ItemCodecs}
@@ -33,6 +33,7 @@ import world.collision.{CollisionStates}
 import world.crafting.{crafting_remainder}
 import world.digging.{destroy_progress}
 import world.drops.{loot_table_of}
+import world.effects.{effect_names, potion_effects}
 import world.explosion.{Calculator, resistance}
 import world.inventory.{EnderChest}
 import world.light.{LightStates, light_sources}
@@ -64,6 +65,16 @@ fn registries() -> Registries {
     biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
     biomes.add(Identifier { namespace: "minecraft", path: "desert" }, some(0))
     return Registries { synced: [biomes], builtin: builtin_registries() }
+}
+
+// One of a plugin's effect's changes as `effect_info` gives it, for the effect testmod:speed.
+fn custom_change(attribute: str, amount: f64, operation: str) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("attribute"), Tag.Str(String(attribute)))
+    m.insert(String("id"), Tag.Str(String("testmod:effect.speed")))
+    m.insert(String("amount"), Tag.Double(amount))
+    m.insert(String("operation"), Tag.Str(String(operation)))
+    return Tag.Compound(m)
 }
 
 fn builtin(r: Registries, name: str) -> Registry {
@@ -352,11 +363,98 @@ fn vanilla_names(regs: Registries) {
     yes(effects.load!.custom.custom_count(REGISTRY_ENCHANTMENT) == 1, "only the new name is registered")
 }
 
+fn registry_result(bytes: List<u8>) -> Tag {
+    var at: usize = 0
+    var acc = Accounter.with_quota(4096)
+    let tag = read_any(bytes, mut at, mut acc)!
+    yes(at == bytes.len(), "only one tag")
+    return tag
+}
+
+fn status_effects(regs: Registries) {
+    var h = HostBox.new(String("testmod"), 1u64 << u64(CAP_REGISTRIES), FEATURES_ALL)
+    let state = h.attach(Bindings.empty(some(Shared(regs.copy()))))
+    let ctx = h.begin_load()
+    var host = h.wasm_host()
+    var out = List<u8>()
+    var effect = AbiHandle { raw: 0 }
+    var potion = AbiHandle { raw: 0 }
+    let types = builtin(regs, "mob_effect")
+    for i in 0..types.entries.len() {
+        let key = types.entries[i].to_string()
+        yes(host.id_resolve(ctx, REGISTRY_MOB_EFFECT, key, mut effect) == STATUS_OK, "resolve {key}")
+        yes(host.effect_info(ctx, effect, 255, mut out) == STATUS_OK, "read {key}")
+        let Tag.Compound(data) = registry_result(out) else panic("expected an effect")
+        let Tag.Str(name) = data["id"] else panic("missing id")
+        yes(name == key and data.contains("particle"), "the definition of {key}")
+        let Tag.List(modifiers) = data["modifiers"] else panic("missing modifiers")
+        if key == "minecraft:strength" {
+            yes(modifiers.len() == 1, "one strength modifier")
+            let Tag.Compound(modifier) = modifiers[0] else panic("missing modifier")
+            let Tag.Double(amount) = modifier["amount"] else panic("missing amount")
+            yes(amount == 768.0, "the largest amplifier gives 256 levels")
+        }
+    }
+    let potions = builtin(regs, "potion")
+    let names = effect_names()
+    for i in 0..potions.entries.len() {
+        let key = potions.entries[i].to_string()
+        yes(host.id_resolve(ctx, REGISTRY_POTION, key, mut potion) == STATUS_OK, "resolve {key}")
+        yes(host.potion_effects(ctx, potion, 1.0f32, mut out) == STATUS_OK, "read {key}")
+        let Tag.Compound(info) = registry_result(out) else panic("expected a potion")
+        let Tag.List(doses) = info["effects"] else panic("missing effects")
+        let expected = potion_effects(key.copy())
+        yes(doses.len() == expected.len(), "base effects for {key}")
+        for j in 0..expected.len() {
+            yes(doses[j] == expected[j].saved(names), "same dose as an item for {key} at {j}")
+        }
+    }
+    for bad in [-1, 256] {
+        yes(host.effect_info(ctx, effect, bad, mut out) == STATUS_BAD_ARGUMENT, "invalid amplifier")
+    }
+    for bad in [-0.5f32, f32.NAN, f32.INFINITY] {
+        yes(host.potion_effects(ctx, potion, bad, mut out) == STATUS_BAD_ARGUMENT, "invalid multiplier")
+    }
+    yes(host.effect_info(ctx, potion, 0, mut out) == STATUS_BAD_HANDLE, "a potion is not an effect")
+    yes(host.potion_effects(ctx, effect, 1.0f32, mut out) == STATUS_BAD_HANDLE, "an effect is not a potion")
+    let custom = entry_handle(REGISTRY_MOB_EFFECT, u32.wrap(types.entries.len()))
+    let other = entry_handle(REGISTRY_POTION, u32.wrap(potions.entries.len()))
+    yes(host.effect_info(ctx, custom, 0, mut out) == STATUS_BAD_HANDLE, "unregistered effect")
+    yes(host.potion_effects(ctx, other, 1.0f32, mut out) == STATUS_BAD_HANDLE, "unregistered potion")
+    yes(host.registry_register(ctx, REGISTRY_MOB_EFFECT, "speed", def("\{category:'harmful',color:17,instant:1b,modifiers:[\{attribute:'armor',amount:1.5d\},\{attribute:'minecraft:movement_speed',amount:-0.25d,operation:'add_multiplied_total'\}]\}"), mut effect) == STATUS_OK, "custom speed")
+    yes(host.effect_info(ctx, effect, 1, mut out) == STATUS_OK, "read the plugin's speed during load")
+    let Tag.Compound(data) = registry_result(out) else panic("missing speed")
+    let Tag.Str(key) = data["id"] else panic("missing key")
+    let Tag.Str(category) = data["category"] else panic("missing category")
+    let Tag.Int(color) = data["color"] else panic("missing color")
+    let Tag.Byte(instant) = data["instant"] else panic("missing instant")
+    let Tag.List(modifiers) = data["modifiers"] else panic("missing custom modifiers")
+    yes(key == "testmod:speed" and category == "harmful" and color == 17 and instant == 1, "custom definition")
+    yes(modifiers == [custom_change("minecraft:armor", 3.0, "add_value"), custom_change("minecraft:movement_speed", -0.5, "add_multiplied_total")], "custom changes at the second level: {modifiers}")
+    yes(data["particle"] == Tag.Str(String("minecraft:entity_effect")) and data["tinted"] == Tag.Byte(1i8) and not data.contains("sound"), "a custom effect's particle in its colour")
+    yes(host.registry_register(ctx, REGISTRY_POTION, "water", def("\{\}"), mut potion) == STATUS_OK, "custom potion")
+    yes(host.potion_effects(ctx, potion, 1.0f32, mut out) == STATUS_UNSUPPORTED, "a registered name alone has no effects defined")
+    let changes = collect_effects(state, true)
+    h.end(true)
+
+    var published = changes.load!.custom.copy()
+    published.freeze()
+    var bindings = Bindings.empty(some(Shared(regs.copy())))
+    bindings.custom = Shared(published)
+    let running = h.attach(bindings)
+    let global = h.begin(SCOPE_GLOBAL, false, [])
+    yes(host.id_resolve(global, REGISTRY_MOB_EFFECT, "testmod:speed", mut effect) == STATUS_OK, "resolve custom speed after load")
+    yes(host.effect_info(global, effect, 1, mut out) == STATUS_OK, "read custom speed after load")
+    yes(registry_result(out) == Tag.Compound(data.copy()), "the published effect keeps its own definition")
+    _ = collect_effects(running, true)
+    h.end()
+}
+
 // A game event's metadata is available at load, including where another
 // registry has a valid entry with the same numeric ID.
 fn game_events(regs: Registries) {
     var h = HostBox.new(String("testmod"), 1u64 << u64(CAP_REGISTRIES), FEATURES_ALL)
-    let state = h.attach(Bindings.empty(some(Shared(regs.copy()))))
+    let state = h.attach(Bindings.empty(some(Shared(regs.copy()))), api_minor: GAME_EVENT_PROFILES_MINOR)
     let ctx = h.begin_load()
     var host = h.wasm_host()
     var out = GameEventInfo()
@@ -375,8 +473,103 @@ fn game_events(regs: Registries) {
     yes(host.registry_register(ctx, REGISTRY_GAME_EVENT, "bell", def("\{\}"), mut event) == STATUS_OK, "a plugin's game event")
     yes(event.raw == next.raw, "the next registry entry")
     yes(host.game_event_info(ctx, event, mut out) == STATUS_UNSUPPORTED, "a plugin's event has no built-in settings")
-    _ = collect_effects(state, true)
+    for bad in [
+        "1", "\{\}", "\{radius:1\}", "\{frequency:4\}", "\{radius:1,frequency:4,extra:0\}",
+        "\{radius:-1,frequency:4\}", "\{radius:129,frequency:4\}", "\{radius:1.5d,frequency:4\}",
+        "\{radius:1,frequency:-1\}", "\{radius:1,frequency:16\}", "\{radius:1,frequency:4.5f\}",
+        "\{radius:'1',frequency:4\}", "\{radius:1,frequency:[4]\}",
+    ] {
+        yes(host.registry_register(ctx, REGISTRY_GAME_EVENT, "pulse", def("\{notification:{bad}\}"), mut event) == STATUS_BAD_ARGUMENT, "invalid settings {bad}")
+    }
+    let pulse = def("\{notification:\{radius:1,frequency:4\}\}")
+    yes(host.registry_register(ctx, REGISTRY_GAME_EVENT, "pulse", pulse, mut event) == STATUS_OK, "retry after invalid settings")
+    yes(event.index() == next.index() + 1, "invalid definitions consumed no IDs")
+    yes(host.game_event_info(ctx, event, mut out) == STATUS_OK and out.range == 1 and out.frequency == 4, "settings during load")
+    yes(host.registry_register(ctx, REGISTRY_GAME_EVENT, "quiet", def("\{notification:\{radius:0,frequency:0\}\}"), mut event) == STATUS_OK, "zero settings")
+    yes(host.game_event_info(ctx, event, mut out) == STATUS_OK and out.range == 0 and out.frequency == 0, "zero is distinct from absent")
+
+    var name = String("testmod:")
+    while name.len() < GAME_EVENT_ID_BYTES { name.push_str("a") }
+    let loud = def("\{notification:\{radius:128,frequency:15\}\}")
+    yes(host.registry_register(ctx, REGISTRY_GAME_EVENT, "{name}a", loud, mut event) == STATUS_BAD_ARGUMENT, "whole ID one byte too long")
+    yes(host.registry_register(ctx, REGISTRY_GAME_EVENT, name, loud, mut event) == STATUS_OK, "maximum whole ID and settings")
+    yes(event.index() >= 64 and host.game_event_info(ctx, event, mut out) == STATUS_OK and out.range == 128 and out.frequency == 15, "settings beyond the built-in masks")
+    let far = event
+    yes(host.registry_register(ctx, REGISTRY_GAME_EVENT, "{name}a", def("\{\}"), mut event) == STATUS_OK, "opaque events keep the usual ID limit")
+    let effects = collect_effects(state, true)
     h.end()
+
+    var custom = effects.load!.custom.copy()
+    custom.freeze()
+    var bound = regs.copy()
+    custom.bind_tags(mut bound)
+    let snapshot = bound.copy()
+    let profiles = snapshot.custom_game_events else panic("missing game event settings")
+    yes(profiles.value.len() == 3 and not profiles.value.contains("testmod:bell"), "only events with settings in the map")
+    let profile = profiles.value.get(name) else panic("missing long name")
+    yes(profile.radius == 128 and profile.frequency == 15, "settings on the copied registry")
+    var bindings = Bindings.empty(some(Shared(bound)))
+    bindings.custom = Shared(custom)
+    let ready = h.attach(bindings)
+    let call = h.begin(SCOPE_GLOBAL, false, [])
+    var loaded = h.wasm_host()
+    yes(loaded.id_resolve(call, REGISTRY_GAME_EVENT, name, mut event) == STATUS_OK and event == far, "the frozen event ID")
+    yes(loaded.game_event_info(call, event, mut out) == STATUS_OK and out.range == 128 and out.frequency == 15, "settings after load")
+    yes(loaded.game_event_info(call, next, mut out) == STATUS_UNSUPPORTED, "still opaque after load")
+    _ = collect_effects(ready, true)
+    h.end()
+}
+
+// The same compound was opaque on older versions. Switching versions on a
+// reload must not activate or deactivate an existing entry behind its owner's back.
+fn game_event_versions(regs: Registries) {
+    let data = def("\{notification:\{radius:16,frequency:2\}\}")
+    // The same entry as plain data fits a smaller budget than its indexed profile.
+    var opaque = PluginRegistries.of(regs, STATE_COUNT)
+    var left = 65536usize
+    yes(opaque.register_budgeted(0, "testmod", REGISTRY_GAME_EVENT, "signal", data, mut left, none, game_event_profiles: false).0 == STATUS_OK, "budget for opaque data")
+    var profiled = PluginRegistries.of(regs, STATE_COUNT)
+    var budget = 65536usize - left
+    yes(profiled.register_budgeted(0, "testmod", REGISTRY_GAME_EVENT, "signal", data, mut budget, none).0 == STATUS_BUDGET_EXCEEDED, "charge the profile map")
+    yes(profiled.custom_count(REGISTRY_GAME_EVENT) == 0 and budget == 65536usize - left, "budget failure leaves no entry or charge")
+
+    for minor in [GAME_EVENT_PROFILES_MINOR - 1, GAME_EVENT_PROFILES_MINOR] {
+        let old = minor < GAME_EVENT_PROFILES_MINOR
+        var h = HostBox.new(String("testmod"), 1u64 << u64(CAP_REGISTRIES), FEATURES_ALL)
+        var bindings = Bindings.empty(some(Shared(regs.copy())))
+        let state = h.attach(bindings, api_minor: minor)
+        let ctx = h.begin_load()
+        var host = h.wasm_host()
+        var event = AbiHandle { raw: 0 }
+        var out = GameEventInfo()
+        yes(host.registry_register(ctx, REGISTRY_GAME_EVENT, "signal", data, mut event) == STATUS_OK, "declared on minor {minor}")
+        let expected = if old { STATUS_UNSUPPORTED } else { STATUS_OK }
+        yes(host.game_event_info(ctx, event, mut out) == expected, "metadata on minor {minor}")
+        if old {
+            yes(host.registry_register(ctx, REGISTRY_GAME_EVENT, "odd", def("\{notification:7\}"), mut event) == STATUS_OK, "older definitions can contain any notification")
+        }
+        let effects = collect_effects(state, true)
+        h.end()
+        var custom = effects.load!.custom.copy()
+        custom.freeze()
+        var bound = regs.copy()
+        custom.bind_tags(mut bound)
+        yes((bound.custom_game_events == none) == old, "only a new declaration installs settings")
+        yes(custom.idle_notifications() == (if old { [(0u32, String("testmod:signal"))] } else { [] }), "an older plugin's settings do nothing: {custom.idle_notifications()}")
+        var same = custom.copy()
+        same.check_reload()
+        var remaining = 0usize
+        yes(same.register_budgeted(0, "testmod", REGISTRY_GAME_EVENT, "signal", data, mut remaining, none, game_event_profiles: not old).0 == STATUS_OK, "same definition and API on reload")
+        bindings.custom = Shared(custom)
+        bindings.check_reload = true
+        let changed = if old { GAME_EVENT_PROFILES_MINOR } else { GAME_EVENT_PROFILES_MINOR - 1 }
+        let checking = h.attach(bindings, api_minor: changed)
+        let load = h.begin_load()
+        var reload = h.wasm_host()
+        yes(reload.registry_register(load, REGISTRY_GAME_EVENT, "signal", data, mut event) == STATUS_WRONG_PHASE, "changing the meaning requires a restart")
+        _ = collect_effects(checking, false)
+        h.end()
+    }
 }
 
 fn append_reload(regs: Registries) {
@@ -788,6 +981,8 @@ pub fn main() {
     vanilla_names(regs)
     vanilla_paths(regs)
     game_events(regs)
+    status_effects(regs)
+    game_event_versions(regs)
     append_reload(regs)
     reload_mobs(regs)
     append_item_registries(regs)
@@ -839,6 +1034,10 @@ pub fn main() {
     check("{status_of(mut r, REGISTRY_BLOCK, "lopsided", "\{default: \{side: \"x\"\}\}")}", "{STATUS_BAD_ARGUMENT}", "a default with no properties")
     yes(r.resolve(REGISTRY_BLOCK, String("testmod:hollow")) == none, "a block whose states don't read isn't kept")
     check("{status_of(mut r, REGISTRY_MOB_EFFECT, "odd", "\{category: \"weird\"\}")}", "{STATUS_BAD_ARGUMENT}", "an effect's category")
+    check("{status_of(mut r, REGISTRY_MOB_EFFECT, "odd", "\{modifiers:[\{attribute:\"nothing\",amount:1d\}]\}")}", "{STATUS_BAD_ARGUMENT}", "an unknown attribute")
+    check("{status_of(mut r, REGISTRY_MOB_EFFECT, "odd", "\{modifiers:[\{attribute:\"minecraft:armor\"\}]\}")}", "{STATUS_BAD_ARGUMENT}", "an attribute without an amount")
+    check("{status_of(mut r, REGISTRY_MOB_EFFECT, "odd", "\{modifiers:[\{attribute:\"minecraft:armor\",amount:1d,operation:\"times\"\}]\}")}", "{STATUS_BAD_ARGUMENT}", "an unknown operation")
+    check("{status_of(mut r, REGISTRY_MOB_EFFECT, "odd", "\{modifiers:[\{attribute:\"minecraft:armor\",amount:1d\},\{attribute:\"armor\",amount:2d\}]\}")}", "{STATUS_BAD_ARGUMENT}", "one attribute twice")
     let (not_nbt, _) = r.register(7, "testmod", REGISTRY_ITEM, String("broken"), [10u8, 1, 0])
     check("{not_nbt}", "{STATUS_BAD_ARGUMENT}", "a definition that doesn't read")
     // An item's base is a vanilla item other than air, and the marker in `custom_data` is the

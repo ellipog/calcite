@@ -201,6 +201,8 @@ Um jogador usou um item em um bloco ou clicou nele com a mão vazia.
 | `face` | [`enum:Face`](types.md#face) | não | A face do bloco em que se clicou. |
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão usada. |
 | `item` | `item` | não | O item nessa mão. É omitido se a mão estiver vazia. Opcional. |
+| `use_block` | `bool` | sim | Permite que o bloco clicado responda, inclusive abrindo um menu. O padrão é `true`. Se o clique prosseguir, uma instância ativa ainda poderá tratá-lo e abrir o próprio menu. |
+| `use_item` | `bool` | sim | Permite que o bloco use o item na mão e que o item aja ou seja colocado. O padrão é `true`. |
 
 ## player_interact_entity
 
@@ -404,6 +406,8 @@ Um jogador ou uma criatura está prestes a sofrer dano. Se você cancelar, é co
 | `attacker` | [`handle:entity`](README.md#handles) | não | A entidade atacante, se houver. Opcional. |
 | `amount` | `f32` | sim | O dano antes do escudo e da armadura. Durante o cooldown de dano, é só o que passa do golpe anterior. Finito e no mínimo 0. |
 | `knockback` | `f64` | sim | A intensidade do empurrão que acompanha o dano. Finita e no mínimo 0. |
+| `context_owner` | `str` | não | ID do plugin que forneceu o contexto. Opcional. |
+| `context` | `nbt` | não | O composto que o plugin forneceu para este golpe. Opcional. |
 
 ## entity_death
 
@@ -524,6 +528,9 @@ Um jogador ou outra entidade vai atravessar um portal, antes de a saída ser con
 | `from` | [`handle:world`](README.md#handles) | não | O mundo de onde a entidade sai. |
 | `to` | [`handle:world`](README.md#handles) | não | O mundo para o qual ele vai. |
 | `entry` | `block_pos` | não | O bloco do portal em `from` que iniciou a viagem. Para um espectador, é o bloco em que ele clicou. Desde a versão 1.115. |
+| `gateway_exact` | `bool` | não | Apenas nas passagens do End. Indica se a passagem usa o bloco exato do vínculo. Opcional. |
+| `gateway_link` | `block_pos` | não | O bloco de saída salvo, se houver. A busca pode escolher outro ponto de chegada. Opcional. |
+| `gateway_destination` | `vec3` | sim | Chegada exata no mesmo mundo para esta viagem. Requer `world_write`. Opcional. |
 
 ## chunk_load
 
@@ -1142,6 +1149,10 @@ Ação já realizada pelo jogador. Não pode ser cancelada. Os dados opcionais d
 | `slot` | `str` | não | Espaço do item reparado. Opcional. |
 | `amount` | `i32` | não | Pontos de durabilidade restaurados. Opcional. |
 | `block` | `block_pos` | não | O bloco alvo, quando a ação tem um. Opcional. |
+| `mend_slot` | `i32` | não | Índice do item no inventário no momento do reparo, ou -1 fora do inventário. Apenas para `mending`. Opcional. |
+| `xp_spent` | `i32` | não | Experiência gasta nesta etapa de `mending`. Um reparo gratuito indica zero. Opcional. |
+| `xp_left` | `i32` | não | Experiência restante logo após esta etapa de `mending`, antes de outro reparo ou do evento de ganho de experiência. Opcional. |
+| `xp_source` | `str` | não | Origem da experiência de `mending`, que pode ser `orb` ou `mining`. Opcional. |
 
 ## block_placed
 
@@ -1745,3 +1756,166 @@ Antes que um jogador em rotação atinja outro jogador, uma criatura ou um supor
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade, que pode ser um jogador. |
+
+## thrown_egg_hatch
+
+Um ovo arremessado atingiu algo. O cancelamento impede que qualquer mob nasça desse ovo. Ovos que chocam como blocos, como os de tartaruga, não fazem parte.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 110 | 1.127 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | não | O ovo no impacto. Consulte seu estado durante esta chamada. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo onde ocorreu o impacto. |
+| `item` | `item` | não | A pilha de itens que o ovo carregava. |
+| `shooter` | [`handle:entity`](README.md#handles) | não | A entidade viva que o lançou, se ainda estiver disponível neste mundo. Opcional. |
+| `rolled` | `i32` | não | Quantas galinhas o ovo sorteou, de 0 a 4. Não muda quando `count` é alterado. |
+| `count` | `i32` | sim | Quantidade de mobs que o servidor tentará fazer nascer, de 0 a 4. Alterações exigem `world_write`. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | sim | O tipo de mob que pode ser invocado, inicialmente `minecraft:chicken`. Alterações exigem `world_write`. |
+
+## entity_construct
+
+Um padrão completo está prestes a se transformar em um golem ou Wither. Cancelar mantém o padrão intacto.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 111 | 1.131 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade proposta. Leia seu estado durante esta chamada. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo que contém o padrão. |
+| `blocks` | `list:block_pos` | não | Posições do padrão na ordem de remoção, incluindo os espaços que precisam ser ar. |
+| `states` | `nbt` | não | Vetor de inteiros com os IDs de estado de bloco em tempo de execução, na ordem de `blocks`. |
+
+## sulfur_cube_swallow
+
+Um cubo de enxofre aceitou um bloco da mão de um jogador. Cancele para manter as duas pilhas no lugar. Alterar o item proposto requer `world_write` e mantém intacta a pilha do jogador.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 112 | 1.133 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `entity` | [`handle:entity`](README.md#handles) | não | O cubo de enxofre. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão usada. |
+| `old` | `item` | não | O bloco que o cubo expeliria, se houver. Opcional. |
+| `item` | `item` | sim | Um bloco para engolir. O bloco final precisa ser aceito e de um tipo diferente do anterior. |
+
+## sulfur_launch
+
+Um gêiser de enxofre potente impulsionou uma entidade para cima. Cada impulso aplicado é informado, inclusive em jogadores. O filtro seleciona a entidade lançada. A chamada é pulada se os plugins não tiverem mais tempo nesse tick.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 113 | 1.133 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco de enxofre potente. |
+| `source` | `block_pos` | não | O ponto onde o gêiser emerge acima da água. |
+| `velocity` | `vec3` | não | Velocidade adicionada pelo impulso em blocos por tick. |
+| `motion` | `vec3` | não | Velocidade logo após o impulso em blocos por tick. |
+
+## dragon_cloud
+
+O bafo do dragão ou uma bola de fogo do dragão está prestes a formar uma nuvem. Cancelar impede a nuvem e, no caso da bola de fogo, o efeito visual do impacto. O evento `entity_spawn` ainda pode impedir a criação da nuvem depois.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 114 | 1.133 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A nuvem antes de surgir. Leia o centro com `entity_snapshot`. |
+| `source` | [`handle:entity`](README.md#handles) | não | O dragão ou a bola de fogo. Mesmo se ela já tiver sumido, compare este valor com `projectile` em `projectile_hit`. |
+| `cause` | `str` | não | `breath` para o bafo do dragão pousado, `fireball` para o impacto de uma bola de fogo. |
+| `radius` | `f32` | não | Raio inicial em blocos. |
+| `wait_ticks` | `i32` | não | Espera em ticks até a nuvem começar a aplicar efeitos. |
+| `duration` | `i32` | não | Duração em ticks após a espera, a menos que a nuvem seja removida antes. |
+| `targets` | [`list:handle:entity`](README.md#handles) | não | Para uma bola de fogo, até 1024 candidatos ao centro, na ordem da busca. A lista pode estar vazia. Nem todos os candidatos serão necessariamente atingidos. Opcional. |
+| `more` | `bool` | não | Para uma bola de fogo, verdadeiro se algum candidato foi omitido. Opcional. |
+
+## player_change_server
+
+Um jogador vai ser enviado a outro servidor da rede por `player_change_server`. Cancelar faz com que ele fique aqui. Não é disparado quando a rede manda um jogador de volta para o servidor de entrada, por exemplo depois de uma expulsão.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 115 | 1.136 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `server` | `str` | sim | O ID do outro servidor. Se não for outro servidor da rede, mantém o valor anterior. |
+
+## mob_block_contact
+
+Um mob tocou um bloco que pode afetá-lo. Cancele para ignorar o efeito desse bloco nesta passagem. Os outros blocos e os fluidos continuam agindo. O filtro seleciona o mob.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 116 | 1.139 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | O mob. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco que o mob tocou. |
+| `state` | `u32` | não | O ID de execução do estado do bloco no momento do contato. |
+
+## structure_placed
+
+Um comando `/place structure` concluiu a colocação em todos os chunks sem erros. O evento ocorre uma vez na região da posição solicitada. A geração natural e outros comandos de colocação ficam de fora.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 117 | 1.141 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo do comando. |
+| `structure` | `str` | não | O ID da estrutura com o namespace. |
+| `pos` | `block_pos` | não | A posição de bloco solicitada. |
+| `min` | `block_pos` | não | As menores coordenadas das peças após a colocação, inclusive. |
+| `max` | `block_pos` | não | As maiores coordenadas das peças após a colocação, inclusive. |
+| `piece_count` | `i32` | não | A quantidade de peças no início de estrutura final. |
+
+## plugin_broadcast
+
+Uma mensagem do sistema de um plugin está pronta na barreira. Requer `broadcast_filter`. O cancelamento impede o envio aos jogadores e ao console.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 118 | 1.146 | global | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `plugin` | `str` | não | ID do plugin que enviou o anúncio. O plugin também recebe os próprios anúncios. |
+| `message` | `text` | sim | O componente de texto a enviar. |
+| `permission` | `str` | não | O nó de permissão original ou uma string vazia para todos. |
+| `players` | [`list:handle:player`](README.md#handles) | não | Jogadores online com permissão, na ordem em que entraram. Nenhum manipulador pode adicionar jogadores. |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | sim | Ignora esses jogadores. A nova lista substitui as exclusões anteriores. Identificadores desconhecidos ou repetidos não têm efeito. Opcional. |
+| `console` | `bool` | sim | Se o console recebe uma cópia. Começa como verdadeiro. |
+
+## service_change
+
+Outro plugin começou ou deixou de exportar um serviço. Requer `events` e `messaging`.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 119 | 1.149 | global | não | `services` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `plugin` | `str` | não | O ID do plugin que exporta o serviço. |
+| `name` | `str` | não | O nome público do serviço, sem o prefixo `live:`. |
+| `version` | `str` | não | A versão exportada, sem metadados de compilação. |
+| `reason` | `str` | não | `export` adiciona um registro. Os avisos `reload`, `unload`, `faults` e `budget` removem um registro. |

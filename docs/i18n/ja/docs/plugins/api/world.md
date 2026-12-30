@@ -759,13 +759,70 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 
 該当する場合は 1、そうでなければ 0 を返します。
 
-## world_sound_with
+## world_game_features
 
-`world_sound` に再生オプションを追加します。固定距離を指定すると音量に基づく半径を置き換え、距離がその半径未満のプレイヤーにだけ送信します。
+読み込んだワールドで有効なゲームの機能を列挙します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 497 | 1.118 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 507 | 1.135 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ロード済みワールド。 |
+
+結果: `bytes`. 機能 ID の文字列を格納した NBT リスト。順序は変わることがあります。
+
+## world_void_damage
+
+この呼び出しで予約した変更を含めて設定を読み取ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 527 | 1.148 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 読み込まれているワールド。 |
+
+結果: [`layout:WorldVoid`](types.md#worldvoid). 読み込まれているワールドで生物が受ける奈落のダメージ。
+
+## world_set_void_damage
+
+ティック境界で設定を適用し、ワールドをアンロードするまで保持します。負のダメージや有限でない値には `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 528 | 1.148 | global, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 読み込まれているワールド。 |
+| `enabled` | `bool` | 奈落でダメージを与えるかどうか。 |
+| `amount` | `f32` | 通常のダメージ計算を行う前の 1 回分のダメージ。0 なら攻撃を省きます。 |
+| `offset` | `f64` | 建築できる最低高度からの差です。負の値でその高度より下に境界を設定します。既定値は -64 です。境界を下回ったときだけダメージを受けます。 |
+
+成功時は 0 を返します。
+
+## world_sound_with
+
+`world_sound` に再生オプションを追加します。固定距離、またはプラグインが音の登録時に指定した範囲が、音量に基づく半径の代わりになります。距離がその半径未満のプレイヤーにだけ送信します。クライアントは引き続き音量に応じて音を小さくします。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 533 | 1.151 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);

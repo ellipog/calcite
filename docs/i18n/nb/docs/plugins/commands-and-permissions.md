@@ -61,6 +61,8 @@ Sett `@command("name")` på en funksjon for å registrere den som `/name` når p
 - Deretter kan du ta med `src: Source` for å se hvem som kjørte kommandoen. Verdien er `Source.Player(p)`, `Source.Console` eller `Source.Rcon`. `src.player()` gir deg spilleren hvis det var en spiller.
 - Resten er kommandoens argumenter i rekkefølge. Argumenter med valgfri type (`Player?`) eller standardverdi kan utelates. Alle etterfølgende argumenter må også være valgfrie.
 - `requires: "node"` angir hvilken tillatelsesnode som kreves, og `aliases: "a, b"` registrerer samme kommando under flere navn.
+- Et navn eller alias kan ha opptil åtte ord. `@command("trip show", aliases: "journey show, routes", help: "Show a trip.")` registrerer tre stier med samme funksjon, argumenter, forslag og tillatelse. `/help trip show` viser teksten bare hvis avsenderen kan kjøre kommandoen.
+- `@command` sjekker hjelpeteksten når pluginen bygges. Verten sjekker den når kommandoen registreres.
 
 Funksjonen returnerer ingenting eller en `Text` som avsenderen får som svar. Ved feil gir den en `Text` som avsenderen ser i rødt. Sender du en feil fra et host-kall videre med `try`, vises «the server refused it» sammen med navnet på statusen.
 
@@ -97,13 +99,13 @@ En egendefinert type implementerer `Argument`. Den angir `READS` (`"word"`, `"ph
 | `need(value, name)` | Verdien eller feilen «missing argument» hvis et obligatorisk argument mangler. |
 | `reply(ctx, text, failure)` | Sender `text` til avsenderen, i rødt når `failure` er true. |
 | `suggest(ctx, options)` | Svarer på en forespørsel om fullføring. De første 256 forslagene sendes og erstatter hele argumentet. For å fullføre et senere ord i et `greedy`-argument setter du resultatet til en compound med `options` og `from`, antallet UTF-16-enheter før det ordet. |
-| `command_spec(path, args, optional_from, permission, scope, replace)` | Bygger spesifikasjonen som `command_register` tar imot; `replace` er valgfri og tar, når den er true, `/<name>` fra vanilla, som nøkkelen lenger ned. `arg_spec` bygger hvert argument. |
+| `command_spec(path, args, optional_from, permission, scope, replace, help)` | Bygger spesifikasjonen som `command_register` tar imot; `replace` er valgfri og tar, når den er true, `/<name>` fra vanilla, som nøkkelen lenger ned. `arg_spec` bygger hvert argument. |
 
 Hjelpefunksjonene med prefikset `arg_` gir `none` for et utelatt argument og en feil av typen `Text` hvis argumentet ikke kan leses som den angitte typen.
 
 ### Spesifikasjonen {#the-spec}
 
-En spesifikasjon kan mer enn `@command`, for eksempel en sti på flere ord eller et tall med grenser. Den er en sammensatt NBT-tagg:
+Bruk en sammensatt NBT-tagg for mer presise regler for argumenter, for eksempel tallgrenser.
 
 | Nøkkel | Innhold |
 | --- | --- |
@@ -113,6 +115,7 @@ En spesifikasjon kan mer enn `@command`, for eksempel en sti på flere ord eller
 | `permission` | Noden kommandoen krever, eller en tom streng. |
 | `scope` | `"region"` hvis bare spillere skal kunne kjøre kommandoen, i regionen de er i. `"global"` hvis den skal kjøre i den globale instansen, også fra konsollen og RCON. `"live"` for det samme i pluginens [live-instans](live-instance.md#the-calls-it-gets). |
 | `replace` | En bool for en plugin med `whole_world`: ta `/<name>` selv om vanilla har navnet, slik kommandoen til en Bukkit-plugin gjør. Vanillas heter da `/minecraft:<name>`, og funksjoner beholder den som før. Calcites egne navn kan ikke tas. |
+| `help` | Valgfri ren tekst for `/help` på opptil åtte linjer og 2048 byte i UTF-8. Av kontrolltegnene i C0 og C1 er bare linjeskiftet LF tillatt. Tabulatortegn, DEL og paragraftegnet (`U+00A7`) som innleder fargekoder, er forbudt. |
 
 Et kommandokall som returnerer `COMMAND_ANSWER_UNKNOWN`, sier at kommandoen ikke finnes for avsenderen, som får serverens eget svar på en ukjent kommando.
 

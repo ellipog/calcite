@@ -759,13 +759,70 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 
 Returns 1 for yes and 0 for no.
 
-## world_sound_with
+## world_game_features
 
-Like `world_sound` with optional playback settings. A fixed range replaces the volume-based radius. Only players strictly inside it hear the sound.
+Lists the game features enabled in a loaded world.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 497 | 1.118 | region, server, live | none | `core` | version-resilient |
+| 507 | 1.135 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+
+Result: `bytes`. An NBT list of feature IDs as strings. The order can change.
+
+## world_void_damage
+
+Reads the rule with any changes queued by this call.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 527 | 1.148 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+
+Result: [`layout:WorldVoid`](types.md#worldvoid). Void damage for living entities in one loaded world.
+
+## world_set_void_damage
+
+Queues the rule at the tick barrier until this world unloads. Rejects negative damage and nonfinite values with `bad_argument`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 528 | 1.148 | global, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+| `enabled` | `bool` | Whether to apply void damage. |
+| `amount` | `f32` | Damage per hit before ordinary damage rules. Zero skips the hit. |
+| `offset` | `f64` | Height relative to the build floor. Negative values put the line below the floor. The default is -64. Damage applies strictly below the line. |
+
+Returns 0 on success.
+
+## world_sound_with
+
+Like `world_sound` with optional playback settings. A fixed range, or the one a plugin registered the sound with, replaces the volume-based radius. Only players strictly inside it are sent the sound, and the client still fades it out by its volume.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 533 | 1.151 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);

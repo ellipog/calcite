@@ -121,6 +121,16 @@ form.number("count", "How many", 1.0, 64.0, step: 1.0)
 form.checkbox("gift", "Wrap it")
 ```
 
+### Okna dialogowe na ekranie pauzy {#pause-screen-dialogs}
+
+`pause_dialog_set(dialog)` dodaje na ekranie Esc graczy przycisk, który otwiera okno dialogowe twojej wtyczki, a `dialog_show(player, dialog)` od razu pokazuje graczowi okno. Obie przyjmują okno w takiej postaci, jaką ma w paczce danych, jako NBT, i wymagają `virtual`. Klient sam wykonuje to, co zapisano w przyciskach, na przykład polecenie jako gracz, więc żadna procedura `@on_dialog` nie jest wywoływana.
+
+- `pause_dialog_set` działa dla graczy, którzy dołączą od tej chwili. Wywołaj ją w `"server_started"`, zanim ktokolwiek może dołączyć, oraz w `@on_reload`, ponieważ przeładowanie na żywo usuwa okno. Pusta wartość też je usuwa.
+- Tekst przycisku to `external_title` okna. Jego `title` widnieje nad oknem.
+- Obie zwracają `bad_argument` dla okna, którego vanilla nie potrafi odczytać. `pause_dialog_set` zwraca `wrong_phase` podczas uruchamiania serwera.
+
+[Przykład Servers](../../plugins/samples/README.md#servers) używa obu.
+
 ## Kamera i granica świata {#camera-and-border}
 
 Dla kamery podaj `world`, `pos` (trzy liczby typu Double) i opcjonalnie `rotation` (obrót w poziomie i w pionie, dwie liczby typu Float). Kamera musi się znajdować w świecie gracza, w jego zasięgu i w chunku, który klient już otrzymał. Dla granicy świata możesz podać `center` (dwie liczby typu Double), `size` (Double), `warning_blocks` i `warning_time` (nieujemne liczby całkowite, czas w sekundach). Pominięte pola przyjmują domyślne wartości z podstawowej wersji gry. Pierwszeństwo ma obiekt o najwyższym uchwycie. Po jego ukryciu serwer przywraca widok z kolejnego obiektu lub domyślny widok gry. Rzeczywista granica świata pozostaje bez zmian.
@@ -133,7 +143,7 @@ Pola tekstowe przyjmują ciągi znaków lub komponenty tekstowe. Przy aktualizac
 
 - `VIRTUAL_KIND_BOSS_BAR` wymaga pola `title`. Pole `progress` przyjmuje liczbę typu Float od 0 do 1 (domyślnie 1). Pola całkowitoliczbowe `color`, `overlay` i `flags` mają domyślnie wartość 0 i przyjmują odpowiednio wartości od 0 do 6, od 0 do 4 i od 0 do 7.
 - `VIRTUAL_KIND_SCOREBOARD` w domyślnym trybie `mode: sidebar` przyjmuje `title` i do 15 wierszy tekstu w `lines`. W trybie `mode: team` podaj `title`, opcjonalne `prefix` i `suffix`, liczbę całkowitą `color` (-1 oznacza brak koloru, pozostałe dopuszczalne wartości to od 0 do 15) oraz w `members` do 64 różnych nazw uczestników tablicy wyników (do 40 bajtów każda). Tryby `mode: list` i `mode: below_name` przyjmują `title` i tag złożony `scores`, który przypisuje maksymalnie 64 nazwom uczestników (do 40 bajtów każda) liczby całkowite typu Int w NBT. Serwer wybiera obiekt o najwyższym uchwycie osobno dla każdego miejsca wyświetlania. Jego usunięcie przywraca obiekt o kolejnym najwyższym uchwycie lub aktualny cel tablicy wyników świata.
-- Przy tworzeniu wpisu (`mode: entry`) typu `VIRTUAL_KIND_TAB_LIST` wymagane jest pole `label`. Pola `latency` (w milisekundach) i `order` przyjmują nieujemne liczby całkowite, domyślnie 0. Tryb `mode: header_footer` przyjmuje `header` i `footer`. Pierwszeństwo ma obiekt o najwyższym uchwycie. Jego usunięcie przywraca obiekt o kolejnym najwyższym uchwycie lub czyści oba pola.
+- Przy tworzeniu wpisu (`mode: entry`) typu `VIRTUAL_KIND_TAB_LIST` wymagane jest pole `label`. Pola `latency` (w milisekundach) i `order` przyjmują nieujemne liczby całkowite, domyślnie 0. Wpisy z wyższym `order` są wyżej na liście. Tryb `mode: header_footer` przyjmuje `header` i `footer`. Pierwszeństwo ma obiekt o najwyższym uchwycie. Jego usunięcie przywraca obiekt o kolejnym najwyższym uchwycie lub czyści oba pola.
 
 W trybie `mode: sidebar` możesz też podać do 15 wpisów w `entries` zamiast `lines`. Każdy tag złożony zawiera etykietę tekstową `label`, wynik `score` typu Int w NBT (może być ujemny) i opcjonalne pole `number_format`. Wartość `{mode:"blank"}` ukrywa liczbę, `{mode:"styled",style:{bold:1b}}` nadaje jej styl, a `{mode:"fixed",text:"Points"}` zastępuje ją tekstem. Bez określonego formatu wynik jest wyświetlany jako zwykła liczba całkowita. Ustawienie `entries` przy aktualizacji zastępuje `lines` i na odwrót.
 

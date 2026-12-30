@@ -121,6 +121,16 @@ form.number("count", "How many", 1.0, 64.0, step: 1.0)
 form.checkbox("gift", "Wrap it")
 ```
 
+### 暂停界面中的对话框 {#pause-screen-dialogs}
+
+`pause_dialog_set(dialog)` 在玩家的 Esc 界面上放置一个按钮，用于打开你的插件的对话框；`dialog_show(player, dialog)` 立即向一名玩家显示对话框。两者都接受与数据包中形式相同的对话框（NBT），并需要 `virtual`。按钮所写的操作由客户端自行执行，例如以玩家身份运行命令，因此不会调用 `@on_dialog` 处理函数。
+
+- `pause_dialog_set` 对此后加入的玩家生效。请在 `"server_started"` 中调用，此时还没有人能加入；实时重载会移除对话框，因此还要在 `@on_reload` 中调用。传入空值也会将其移除。
+- 按钮的文字是对话框的 `external_title`。它的 `title` 显示在对话框上方。
+- 对于原版无法读取的对话框，两者都返回 `bad_argument`。服务器启动期间，`pause_dialog_set` 返回 `wrong_phase`。
+
+[Servers 示例](../../plugins/samples/README.md#servers)同时使用了两者。
+
 ## 相机和边界 {#camera-and-border}
 
 相机接受 `world`、`pos`（三个 double）和可选的 `rotation`（偏航和俯仰，两个 float）。它必须和玩家处于同一世界，位于玩家已加载的区块且在范围内。边界接受 `center`（两个 double）、`size`（double）、`warning_blocks` 和 `warning_time`（非负整数，时间以秒计），未指定时使用原版默认值。使用句柄最大的对象；隐藏后恢复下一层视图或游戏原有视图。真实边界不变。
@@ -133,7 +143,7 @@ form.checkbox("gift", "Wrap it")
 
 - `VIRTUAL_KIND_BOSS_BAR`: `title` 为必填项；`progress` 是 0 到 1 的浮点数（默认 1）。整数 `color`、`overlay`、`flags` 默认为 0，范围分别为 0 到 6、0 到 4、0 到 7。
 - `VIRTUAL_KIND_SCOREBOARD`: `mode: sidebar`（默认）接受 `title` 和最多 15 行 `lines`。`mode: team` 接受 `title`、可选的 `prefix`、`suffix`、整数 `color`（-1 表示无颜色，或 0 到 15）及 `members` 中最多 64 个不重复的名称（每个最多 40 字节）。 `mode: list` 和 `mode: below_name` 接受 `title` 以及 `scores` 复合标签，其中最多包含 64 个名称（每个最多 40 字节）及其对应的 NBT 整数分数。每个显示位置单独选择最大句柄。移除后恢复下一个叠加层或当前世界的计分项。
-- 用 `VIRTUAL_KIND_TAB_LIST` 创建条目（`mode: entry`）时，`label` 为必填项。整数 `latency`（毫秒）和 `order` 均为非负数，默认为 0。 `mode: header_footer` 接受 `header` 和 `footer`。最大句柄优先，移除后恢复下一个叠加层或清空两项。
+- 用 `VIRTUAL_KIND_TAB_LIST` 创建条目（`mode: entry`）时，`label` 为必填项。整数 `latency`（毫秒）和 `order` 均为非负数，默认为 0。 `order` 较大的条目排在前面。`mode: header_footer` 接受 `header` 和 `footer`。最大句柄优先，移除后恢复下一个叠加层或清空两项。
 
 `mode: sidebar` 也可用最多 15 个 `entries` 代替 `lines`。每个复合标签包含文本 `label`、NBT 整数 `score`（可以为负数）和可选的 `number_format`：`{mode:"blank"}` 隐藏数字，`{mode:"styled",style:{bold:1b}}` 为数字设置样式，`{mode:"fixed",text:"Points"}` 则用文本替代数字。省略格式时直接显示整数。更新时设置 `entries` 会替换 `lines`，反之亦然。
 

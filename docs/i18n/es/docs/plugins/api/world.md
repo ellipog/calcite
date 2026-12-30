@@ -759,13 +759,70 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 
 Devuelve 1 si se cumple la condición y 0 si no.
 
-## world_sound_with
+## world_game_features
 
-Como `world_sound` con ajustes opcionales. El alcance fijo sustituye al radio basado en el volumen. Solo los jugadores a una distancia menor que ese radio oyen el sonido.
+Enumera las funciones del juego activadas en un mundo cargado.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 497 | 1.118 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 507 | 1.135 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+
+Resultado: `bytes`. Una lista NBT de los ID de las funciones como cadenas. El orden puede cambiar.
+
+## world_void_damage
+
+Lee la regla con los cambios encolados durante esta llamada.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 527 | 1.148 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+
+Resultado: [`layout:WorldVoid`](types.md#worldvoid). Daño del vacío a los seres vivos de un mundo cargado.
+
+## world_set_void_damage
+
+Encola la regla para la barrera del tick. Dura hasta que se descarga el mundo. El daño negativo y los valores no finitos dan `bad_argument`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 528 | 1.148 | global, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+| `enabled` | `bool` | Si se aplica el daño del vacío. |
+| `amount` | `f32` | Daño por golpe antes de aplicar las reglas habituales. Con cero se omite el golpe. |
+| `offset` | `f64` | Altura relativa al límite inferior de construcción. Los valores negativos sitúan el umbral por debajo de ese límite. El valor predeterminado es -64. Solo se recibe daño por debajo del umbral. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## world_sound_with
+
+Como `world_sound` con ajustes opcionales. Un alcance fijo, o el que registró el plugin para ese sonido, sustituye al radio basado en el volumen. Solo los jugadores a una distancia menor que ese radio reciben el sonido, y el cliente lo sigue atenuando según el volumen.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 533 | 1.151 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
