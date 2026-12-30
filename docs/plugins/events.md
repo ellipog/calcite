@@ -1249,7 +1249,7 @@ The `"piston_move"` event runs in the piston's region before an extension or ret
 | `"server_started"` | no | `game_port`? |
 | `"server_stopping"` | no | |
 | `"restart_handoff"` | no | |
-| `"autosave"` | no | |
+| `"autosave"` | no | `world`? |
 | `"whitelist_toggled"` | no | `on` |
 | `"whitelist_change"` | yes | `name`, `uuid`, `add` |
 | `"query"` | no | `address`, `full`, `motd`*, `game_version`*, `map`*, `online`*, `max_players`*, `port`*, `host`*, `server_version`*, `players`*, `plugins`* |
@@ -1273,7 +1273,7 @@ Since API 1.121, `ctx.server_ticking_worlds()` returns `true` while the server i
 
 Chunks loaded before the first ownership layout, including saved force-loads, do not fire `chunk_load`. The event's `chunk` handle is valid only during its callback; handles returned by `chunk_at` remain valid across calls. During `chunk_unload`, the departing chunk can be inspected, but writes to it return `not_found`.
 
-`"autosave"` fires before a scheduled save and when the server pauses because it is empty. It does not fire for a manual save or shutdown. Saved records written with the `persistence` capability are included in that save. `"datapack_reload"` fires after a successful `/reload` or pack selection change. Both are global notifications with an empty payload. They can look up worlds and players, share the current tick budget and cannot be cancelled.
+`"autosave"` fires before a scheduled save and when the server pauses because it is empty. It does not fire for a manual save or shutdown. A plugin with `follows = "paper"` also gets it for `/save-all`, and with `world` for one world that another such plugin saves. Saved records written with the `persistence` capability are included in that save. `"datapack_reload"` fires after a successful `/reload` or pack selection change. Both are global notifications. They can look up worlds and players, share the current tick budget and cannot be cancelled.
 
 `"whitelist_toggled"` and `"whitelist_change"` fire only where something changes: not for a player who's on the whitelist already, and not when it's turned on twice.
 

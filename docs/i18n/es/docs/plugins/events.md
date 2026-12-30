@@ -1249,7 +1249,7 @@ El evento `"piston_move"` se ejecuta en la región del pistón antes de que se e
 | `"server_started"` | no | `game_port`? |
 | `"server_stopping"` | no | |
 | `"restart_handoff"` | no | |
-| `"autosave"` | no | |
+| `"autosave"` | no | `world`? |
 | `"whitelist_toggled"` | no | `on` |
 | `"whitelist_change"` | sí | `name`, `uuid`, `add` |
 | `"query"` | no | `address`, `full`, `motd`*, `game_version`*, `map`*, `online`*, `max_players`*, `port`*, `host`*, `server_version`*, `players`*, `plugins`* |
@@ -1273,7 +1273,7 @@ Desde la API 1.121, `ctx.server_ticking_worlds()` devuelve `true` mientras el se
 
 Los chunks cargados antes de la primera asignación de regiones, incluidos los de carga forzada guardados, no disparan `chunk_load`. El handle `chunk` del evento solo es válido durante la llamada; los que devuelve `chunk_at` siguen siendo válidos entre llamadas. Durante `chunk_unload` se puede consultar el chunk que se descarga, pero las escrituras en él devuelven `not_found`.
 
-`"autosave"` se dispara antes de un guardado programado y cuando el servidor se pausa por estar vacío. No se dispara al guardar manualmente ni al apagar el servidor. Los registros persistentes escritos con la capacidad `persistence` se incluyen en ese guardado. `"datapack_reload"` se dispara tras un `/reload` o un cambio de selección de paquetes que se haya completado correctamente. Son notificaciones globales sin campos. Permiten consultar mundos y jugadores, comparten el presupuesto del tick actual y no se pueden cancelar.
+`"autosave"` se dispara antes de un guardado programado y cuando el servidor se pausa por estar vacío. No se dispara al guardar manualmente ni al apagar el servidor. Un plugin con `follows = "paper"` también lo recibe con `/save-all`, y con `world` para un solo mundo que guarda otro plugin de ese tipo. Los registros persistentes escritos con la capacidad `persistence` se incluyen en ese guardado. `"datapack_reload"` se dispara tras un `/reload` o un cambio de selección de paquetes que se haya completado correctamente. Son notificaciones globales. Permiten consultar mundos y jugadores, comparten el presupuesto del tick actual y no se pueden cancelar.
 
 `"whitelist_toggled"` y `"whitelist_change"` solo se disparan cuando algo cambia: no por un jugador que ya está en la lista blanca, ni cuando se activa dos veces.
 

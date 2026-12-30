@@ -1249,7 +1249,7 @@ Begge kjører i den globale instansen ved neste plugin-barriere, i den rekkeføl
 | `"server_started"` | nei | `game_port`? |
 | `"server_stopping"` | nei | |
 | `"restart_handoff"` | nei | |
-| `"autosave"` | nei | |
+| `"autosave"` | nei | `world`? |
 | `"whitelist_toggled"` | nei | `on` |
 | `"whitelist_change"` | ja | `name`, `uuid`, `add` |
 | `"query"` | nei | `address`, `full`, `motd`*, `game_version`*, `map`*, `online`*, `max_players`*, `port`*, `host`*, `server_version`*, `players`*, `plugins`* |
@@ -1273,7 +1273,7 @@ Siden API 1.121 gir `ctx.server_ticking_worlds()` `true` mens serveren er midt i
 
 Chunker som lastes før den første fordelingen av regioneierskap, inkludert lagrede tvangslastede chunker, utløser ikke `chunk_load`. Hendelsens `chunk`-handle gjelder bare under callbacken. Handles fra `chunk_at` gjelder på tvers av kall. Under `chunk_unload` kan chunken inspiseres, men skriving til den gir `not_found`.
 
-`"autosave"` utløses før en planlagt lagring og når serveren settes på pause fordi den er tom. Det utløses ikke ved manuell lagring eller avslutning. Data skrevet med `persistence` for varig lagring tas med i denne lagringen. `"datapack_reload"` utløses etter en vellykket `/reload` eller endring av valgte pakker. Begge er globale varsler uten felt. De kan slå opp verdener og spillere, deler budsjettet for gjeldende tick og kan ikke avbrytes.
+`"autosave"` utløses før en planlagt lagring og når serveren settes på pause fordi den er tom. Det utløses ikke ved manuell lagring eller avslutning. En plugin med `follows = "paper"` får den også ved `/save-all`, og med `world` for én verden som en annen slik plugin lagrer. Data skrevet med `persistence` for varig lagring tas med i denne lagringen. `"datapack_reload"` utløses etter en vellykket `/reload` eller endring av valgte pakker. Begge er globale varsler. De kan slå opp verdener og spillere, deler budsjettet for gjeldende tick og kan ikke avbrytes.
 
 `"whitelist_toggled"` og `"whitelist_change"` utløses bare når noe endres: ikke for en spiller som allerede står på hvitelisten, og ikke når den slås på to ganger.
 

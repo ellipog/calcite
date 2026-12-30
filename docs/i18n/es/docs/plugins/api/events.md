@@ -754,6 +754,10 @@ Comienza un guardado automático. Los datos de los plugins se guardan junto con 
 | --- | --- | --- | --- | --- |
 | 44 | 1.0 | global | no | `core` |
 
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo, cuando un plugin hecho para Paper hizo guardar solo este. Solo se avisa a otros plugins con `follows = "paper"`. Se omite cuando son todos los mundos. Opcional. |
+
 ## plugin_enabled
 
 Otro plugin terminó de cargarse.

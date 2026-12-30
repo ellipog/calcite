@@ -1249,7 +1249,7 @@ Zdarzenie `"piston_move"` występuje w regionie tłoka przed jego wysunięciem l
 | `"server_started"` | Nie | `game_port`? |
 | `"server_stopping"` | Nie | |
 | `"restart_handoff"` | Nie | |
-| `"autosave"` | Nie | |
+| `"autosave"` | Nie | `world`? |
 | `"whitelist_toggled"` | Nie | `on` |
 | `"whitelist_change"` | Tak | `name`, `uuid`, `add` |
 | `"query"` | Nie | `address`, `full`, `motd`*, `game_version`*, `map`*, `online`*, `max_players`*, `port`*, `host`*, `server_version`*, `players`*, `plugins`* |
@@ -1273,7 +1273,7 @@ Serwer wywołuje `"chunk_load"`, gdy chunk przypisany do regionu po raz pierwszy
 
 Chunki załadowane przed pierwszym przypisaniem do regionów nie wywołują `chunk_load`. Dotyczy to również chunków z zapisanym wymuszeniem ładowania. Uchwyt `chunk` ze zdarzenia jest ważny tylko podczas danego wywołania zwrotnego. Uchwyty zwrócone przez `chunk_at` zachowują ważność między wywołaniami. Podczas `chunk_unload` nadal możesz odczytać dane wyładowywanego chunka, ale próba zapisu zwróci `not_found`.
 
-Serwer wywołuje `"autosave"` przed zaplanowanym zapisem oraz wtedy, gdy wstrzymuje pracę z powodu braku graczy. Ręczny zapis i zatrzymanie serwera nie wywołują tego zdarzenia. Rekordy zapisane z uprawnieniem `persistence` zostaną uwzględnione w tym samym zapisie. Zdarzenie `"datapack_reload"` następuje po udanym wykonaniu `/reload` lub pomyślnej zmianie wyboru paczek danych. Oba zdarzenia są globalnymi powiadomieniami bez danych. Ich funkcje obsługi mogą wyszukiwać światy i graczy oraz korzystają ze wspólnego budżetu bieżącego ticka. Żadnego z tych zdarzeń nie możesz anulować.
+Serwer wywołuje `"autosave"` przed zaplanowanym zapisem oraz wtedy, gdy wstrzymuje pracę z powodu braku graczy. Ręczny zapis i zatrzymanie serwera nie wywołują tego zdarzenia. Wtyczka z `follows = "paper"` otrzymuje je także przy `/save-all`, a z polem `world` dla pojedynczego świata, który zapisuje inna taka wtyczka. Rekordy zapisane z uprawnieniem `persistence` zostaną uwzględnione w tym samym zapisie. Zdarzenie `"datapack_reload"` następuje po udanym wykonaniu `/reload` lub pomyślnej zmianie wyboru paczek danych. Oba zdarzenia są globalnymi powiadomieniami. Ich funkcje obsługi mogą wyszukiwać światy i graczy oraz korzystają ze wspólnego budżetu bieżącego ticka. Żadnego z tych zdarzeń nie możesz anulować.
 
 `"whitelist_toggled"` i `"whitelist_change"` występują tylko wtedy, gdy coś się zmienia: nie dla gracza, który jest już na białej liście, i nie wtedy, gdy włącza się ją drugi raz.
 

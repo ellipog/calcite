@@ -1249,7 +1249,7 @@ API 1.23 では `"world_state_change"` と `"game_rule_change"` が加わりま�
 | `"server_started"` | いいえ | `game_port`? |
 | `"server_stopping"` | いいえ | |
 | `"restart_handoff"` | いいえ | |
-| `"autosave"` | いいえ | |
+| `"autosave"` | いいえ | `world`? |
 | `"whitelist_toggled"` | いいえ | `on` |
 | `"whitelist_change"` | はい | `name`, `uuid`, `add` |
 | `"query"` | いいえ | `address`, `full`, `motd`*, `game_version`*, `map`*, `online`*, `max_players`*, `port`*, `host`*, `server_version`*, `players`*, `plugins`* |
@@ -1273,7 +1273,7 @@ API 1.121 以降、`ctx.server_ticking_worlds()` は、サーバーがいずれ�
 
 保存された強制読み込みなど、最初のリージョン割り当てより前に読み込まれたチャンクでは `chunk_load` は発火しません。イベントの `chunk` ハンドルはコールバック中のみ有効です。`chunk_at` のハンドルは呼び出し後も有効です。`chunk_unload` では対象チャンクを参照できますが、書き込みは `not_found` を返します。
 
-`"autosave"` は定期保存の直前と、プレイヤーがいないためサーバーが一時停止するときに発火します。手動保存や終了時には発火しません。`persistence` 権限で書き込んだ永続レコードはその保存に含まれます。`"datapack_reload"` は `/reload` またはパックの選択変更に成功した後に発火します。どちらもフィールドのないグローバル通知で、ワールドとプレイヤーを検索できます。現在のティックの予算を共有し、キャンセルはできません。
+`"autosave"` は定期保存の直前と、プレイヤーがいないためサーバーが一時停止するときに発火します。手動保存や終了時には発火しません。`follows = "paper"` のプラグインは `/save-all` でも受け取り、同種の別のプラグインが 1 つのワールドだけを保存したときは `world` 付きで受け取ります。`persistence` 権限で書き込んだ永続レコードはその保存に含まれます。`"datapack_reload"` は `/reload` またはパックの選択変更に成功した後に発火します。どちらもグローバル通知で、ワールドとプレイヤーを検索できます。現在のティックの予算を共有し、キャンセルはできません。
 
 `"whitelist_toggled"` と `"whitelist_change"` は、何かが変わるときだけ発火します。すでにホワイトリストにいるプレイヤーや、2 回続けて有効にした場合には発火しません。
 

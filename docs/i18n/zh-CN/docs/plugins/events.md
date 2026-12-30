@@ -1249,7 +1249,7 @@ API 1.23 新增了 `"world_state_change"` 和 `"game_rule_change"`，它们告�
 | `"server_started"` | 否 | `game_port`? |
 | `"server_stopping"` | 否 | |
 | `"restart_handoff"` | 否 | |
-| `"autosave"` | 否 | |
+| `"autosave"` | 否 | `world`? |
 | `"whitelist_toggled"` | 否 | `on` |
 | `"whitelist_change"` | 是 | `name`、`uuid`、`add` |
 | `"query"` | 否 | `address`、`full`、`motd`*、`game_version`*、`map`*、`online`*、`max_players`*、`port`*、`host`*、`server_version`*、`players`*、`plugins`* |
@@ -1273,7 +1273,7 @@ API 1.23 新增了 `"world_state_change"` 和 `"game_rule_change"`，它们告�
 
 首次划分区域归属前加载的区块（包括存档中的强制加载区块）不会触发 `chunk_load`。事件提供的 `chunk` 句柄仅在本次回调内有效；`chunk_at` 返回的句柄可跨调用保留。`chunk_unload` 期间可读取即将卸载的区块，但写入会返回 `not_found`。
 
-`"autosave"` 在定时保存前以及服务器因无人在线而暂停时触发。手动保存和关服不会触发此事件。使用 `persistence` 权限写入的持久记录会纳入本次保存。`"datapack_reload"` 在 `/reload` 或更改数据包选择成功后触发。两者都是不含字段的全局通知，允许查询世界和玩家，共享当前刻的预算，且不能取消。
+`"autosave"` 在定时保存前以及服务器因无人在线而暂停时触发。手动保存和关服不会触发此事件。带有 `follows = "paper"` 的插件在 `/save-all` 时也会收到它；另一个此类插件只保存某个世界时，会附带 `world` 收到它。使用 `persistence` 权限写入的持久记录会纳入本次保存。`"datapack_reload"` 在 `/reload` 或更改数据包选择成功后触发。两者都是全局通知，允许查询世界和玩家，共享当前刻的预算，且不能取消。
 
 `"whitelist_toggled"` 和 `"whitelist_change"` 只在确有变化时触发：对已在白名单中的玩家不触发，重复开启时也不触发。
 

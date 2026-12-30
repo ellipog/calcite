@@ -754,6 +754,10 @@ An autosave is starting. Plugin data is saved with it.
 | --- | --- | --- | --- | --- |
 | 44 | 1.0 | global | no | `core` |
 
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world, where a plugin made for Paper had only this one saved. Only other plugins with `follows = "paper"` are told of that. Left out for all worlds. Optional. |
+
 ## plugin_enabled
 
 Another plugin finished loading.

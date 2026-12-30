@@ -1249,7 +1249,7 @@ O evento `"piston_move"` roda na região do pistão antes de ele estender ou ret
 | `"server_started"` | não | `game_port`? |
 | `"server_stopping"` | não | |
 | `"restart_handoff"` | não | |
-| `"autosave"` | não | |
+| `"autosave"` | não | `world`? |
 | `"whitelist_toggled"` | não | `on` |
 | `"whitelist_change"` | sim | `name`, `uuid`, `add` |
 | `"query"` | não | `address`, `full`, `motd`*, `game_version`*, `map`*, `online`*, `max_players`*, `port`*, `host`*, `server_version`*, `players`*, `plugins`* |
@@ -1273,7 +1273,7 @@ Desde a API 1.121, `ctx.server_ticking_worlds()` retorna `true` enquanto o servi
 
 Chunks carregados antes da primeira atribuição de regiões, incluindo carregamentos forçados salvos, não disparam `chunk_load`. O handle `chunk` do evento só vale durante a chamada; os retornados por `chunk_at` continuam válidos entre chamadas. Durante `chunk_unload`, é possível consultar o chunk que será descarregado, mas escritas nele retornam `not_found`.
 
-`"autosave"` é disparado antes de um salvamento programado e quando o servidor pausa por estar vazio. Não ocorre no salvamento manual nem no desligamento. Registros persistentes gravados com a capacidade `persistence` entram nesse salvamento. `"datapack_reload"` ocorre após um `/reload` ou uma mudança de seleção de pacotes bem-sucedida. São notificações globais sem campos. Permitem consultar mundos e jogadores, compartilham o orçamento do tick atual e não podem ser canceladas.
+`"autosave"` é disparado antes de um salvamento programado e quando o servidor pausa por estar vazio. Não ocorre no salvamento manual nem no desligamento. Um plugin com `follows = "paper"` também o recebe com `/save-all`, e com `world` para um único mundo que outro plugin desse tipo salva. Registros persistentes gravados com a capacidade `persistence` entram nesse salvamento. `"datapack_reload"` ocorre após um `/reload` ou uma mudança de seleção de pacotes bem-sucedida. São notificações globais. Permitem consultar mundos e jogadores, compartilham o orçamento do tick atual e não podem ser canceladas.
 
 `"whitelist_toggled"` e `"whitelist_change"` só disparam quando algo muda: não por um jogador que já está na lista de permissões, nem quando ela é ativada duas vezes.
 

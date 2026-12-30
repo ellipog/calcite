@@ -754,6 +754,10 @@ Ein automatischer Speichervorgang beginnt. Die Plugin-Daten werden mitgespeicher
 | --- | --- | --- | --- | --- |
 | 44 | 1.0 | global | nein | `core` |
 
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt, wenn ein für Paper gemachtes Plugin nur diese speichern ließ. Davon erfahren nur andere Plugins mit `follows = "paper"`. Fehlt, wenn es alle Welten sind. Optional. |
+
 ## plugin_enabled
 
 Ein anderes Plugin wurde vollständig geladen.
