@@ -332,6 +332,7 @@ Polecenia, struktury i przedmioty mogą zapisywać dane NBT w bycie blokowym bez
 | `live_entity_by_uuid`, `live_entity_numbered` | Wyszukiwanie bytu po UUID lub po identyfikatorze sieciowym z pakietu klienta. |
 | `live_player_hook`, `live_hook_pull` | Znajdź haczyk gracza i pociągnij żyłkę bez jej zwijania. Pusty haczyk daje false. |
 | `live_hook_retrieve` | Zwiń żyłkę wędką w ręce 0 lub 1. Wywołanie obsługuje zdobycz i zwraca koszt wytrzymałości. Samodzielnie zastosuj ewentualne zużycie. Wywołanie nigdy nie zarzuca wędki ponownie. Nie odtwarza dźwięku. |
+| `live_projectile_state`, `live_arrow_edit`, `live_projectile_can_hit` | Odczytaj pocisk, zmień strzałę bezpośrednio lub sprawdź możliwy cel. |
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Dodawanie bytu, upuszczanie stosu przedmiotów i usuwanie bytu. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Umieszczanie bytu we wskazanym miejscu, przesuwanie go na tyle, na ile pozwalają bloki, ustawianie jego prędkości i przenoszenie go do innego świata. |
 | `live_entity_set` | Ustawia jedną właściwość liczbową wskazaną przez `LIVE_FIELD_*`, na przykład zdrowie w połówkach serca, czas palenia się w tickach lub odległość upadku w blokach. |
@@ -369,6 +370,33 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 Uchwyt jest ważny, dopóki byt pozostaje w swoim świecie. Po przeniesieniu do innego świata powstaje tam nowy byt z nowym uchwytem, który zwraca `live_entity_level`. Gracze zachowują swoje uchwyty. Gdy byt zniknie, `live_entity` zwraca `not_found`, a `live_entity_get` zwraca `stale_handle`. To normalna sytuacja, którą trzeba uwzględnić przy każdym wywołaniu.
 
 Wywołanie `entity_dismount` pozwala wtyczce wybrać miejsce, w którym znajdzie się zsiadający pasażer. Zwróć `Vec3` lub pozostaw wybór serwerowi, nie zwracając niczego. Wywołanie `entity_seen` dotyczy tylko bytów, dla których w `live_entity_spawn_data` ustawiono opcję `when_seen`. W odpowiedzi zwróć dane przeznaczone dla danego gracza. Serwer wysyła klientom byt typu zdefiniowanego przez wtyczkę dopiero po jego `entity_load`. Dzięki temu klienci otrzymają na czas wszystko, co tam ustawisz, również dla bytu przywołanego poleceniem `/summon`.
+
+### Pociski {#projectiles}
+
+Użyj `calcite.projectiles` w natywnej instancji z uprawnieniem `live`. `ProjectileState.read` zwraca rodzinę, opcjonalny UUID właściciela i flagi lotu. UUID właściciela może składać się z samych zer. Pola, które nie dotyczą pocisku, mają wartość `none`. Liczniki ze znakiem zachowują zapisane wartości. Dla strzał i trójzębów `grounded_ticks` zlicza ticki do zniknięcia i może się wyzerować.
+
+Ten przykład wydłuża czas świecenia po trafieniu widmową strzałą do 120 ticków, jeżeli strzała może teraz trafić w cel. Zmiana pozostaje przypisana do strzały, nawet jeśli trafi ona w inny cel.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.projectiles.{ArrowEdit, ProjectileState}
+
+pub fn prepare_spectral_arrow(ctx: LiveCtx, projectile: Entity, target: Entity) -> bool ! AbiError {
+    let state = try ProjectileState.read(ctx, projectile)
+    let ticks = state.glow_ticks else return false
+    if ticks >= 120 { return false }
+    let allowed = try ProjectileState.can_hit(ctx, projectile, target)
+    if not allowed { return false }
+    let edit = ArrowEdit { glow_ticks: some(120) }
+    return try edit.apply(ctx, projectile)
+}
+```
+
+`ProjectileState.can_hit` sprawdza właściciela, pojazd, drużynę, wcześniejsze kontakty i części smoka. Nie powoduje trafienia, nie wywołuje zdarzenia ani nie nadaje uprawnień. Zasięg, ochrona i obrażenia podlegają osobnej ocenie. `projectile_hit_entity` nadal umieszcza żądanie trafienia w kolejce.
+
+Użyj `ArrowEdit` dla strzał zwykłych i widmowych. Ustaw co najmniej jedno pole. `pickup` przyjmuje 0 (nigdy), 1 (dozwolone) lub 2 (tylko w trybie kreatywnym). `critical` to wartość logiczna, `pierce` mieści się w zakresie od 0 do 127, a `base_damage` musi być liczbą skończoną od 0 do 2147483647 włącznie. Tylko widmowe strzały przyjmują `glow_ticks` o wartości co najmniej 0.
+
+`apply` sprawdza całą zmianę i zachowuje ruch oraz historię kontaktów. Zwraca true po zmianie, a false przy równoważnych wartościach. Późniejszy błąd wtyczki nie cofa zmiany. Nieprawidłowy uchwyt daje `bad_handle`, brak bytu `stale_handle`, a byt zdalny lub w innym świecie `out_of_region`. Zły typ lub nieprawidłowa zmiana daje `bad_argument`, a wstrzymana obsługa kontaktu `conflict`.
 
 ## Gracze {#players}
 

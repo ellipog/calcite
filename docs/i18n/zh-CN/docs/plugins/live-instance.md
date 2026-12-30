@@ -332,6 +332,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_entity_by_uuid`、`live_entity_numbered` | 用 UUID 或客户端数据包中的网络 ID 查找实体。 |
 | `live_player_hook`, `live_hook_pull` | 查找玩家的浮漂并拉动钓线，但不收竿。未钩住实体时返回 false。 |
 | `live_hook_retrieve` | 用手 0 或 1 中的钓鱼竿收回本次抛出的浮漂。调用会处理渔获并返回耐久度消耗值。如需磨损，请自行扣除耐久度。此调用不会再次抛竿。此调用不会播放声音。 |
+| `live_projectile_state`, `live_arrow_edit`, `live_projectile_can_hit` | 读取弹射物，直接修改箭，或检查候选目标。 |
 | `live_entity_spawn`、`live_item_spawn`、`live_entity_remove` | 添加实体、掉落物品堆、移除实体。 |
 | `live_entity_place`、`live_entity_move`、`live_entity_motion`、`live_entity_level` | 把它放到某处、在方块允许的范围内移动它、设置它的速度、把它带到另一个世界。 |
 | `live_entity_set` | 按 `LIVE_FIELD_*` 设置它的一个数值：以半颗心计的生命值、以刻计的着火时间、以方块计的下落距离等。 |
@@ -369,6 +370,33 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 实体在其世界中时，句柄一直有效。前往另一个世界的实体在那里是另一个实体，有另一个句柄，由 `live_entity_level` 给出。玩家的句柄不变。实体移除后，`live_entity` 返回 `not_found`，`live_entity_get` 返回 `stale_handle`。这不是错误，只是每次都要检查的情况。
 
 `entity_dismount` 让插件决定把骑乘者放在哪里：用 `Vec3` 应答，或不应答而使用服务器的位置。`entity_seen` 只对其 `live_entity_spawn_data` 用 `when_seen` 请求过的实体到来，用发给该玩家的负载应答。插件类型的实体只在其 `entity_load` 之后才发送给客户端，因此在那里设置的内容能及时到达客户端，用 `/summon` 添加的实体也是如此。
+
+### 弹射物 {#projectiles}
+
+在拥有 `live` 权限的原生实例中使用 `calcite.projectiles`。`ProjectileState.read` 返回类别、可选的所有者 UUID 和飞行标志。所有者 UUID 可以全为零。不适用的字段为 `none`。有符号计数器保留原值。箭和三叉戟的 `grounded_ticks` 用于计算何时消失，可以重置。
+
+如果当前可以命中目标，这个示例会将光灵箭的发光时长提高到 120 游戏刻。即使最终命中其他目标，修改依然有效。
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.projectiles.{ArrowEdit, ProjectileState}
+
+pub fn prepare_spectral_arrow(ctx: LiveCtx, projectile: Entity, target: Entity) -> bool ! AbiError {
+    let state = try ProjectileState.read(ctx, projectile)
+    let ticks = state.glow_ticks else return false
+    if ticks >= 120 { return false }
+    let allowed = try ProjectileState.can_hit(ctx, projectile, target)
+    if not allowed { return false }
+    let edit = ArrowEdit { glow_ticks: some(120) }
+    return try edit.apply(ctx, projectile)
+}
+```
+
+`ProjectileState.can_hit` 会检查所有者、载具、队伍、接触记录和龙的身体部位。它不会造成命中、触发事件或授予权限。距离、保护和伤害另行判断。`projectile_hit_entity` 仍会将命中请求加入队列。
+
+`ArrowEdit` 适用于普通箭和光灵箭。至少设置一个字段。`pickup` 可取 0（禁止）、1（允许）或 2（仅创造模式）。`critical` 为布尔值，`pierce` 为 0 到 127，`base_damage` 必须为 0 到 2147483647 之间的有限数，包含两端。只有光灵箭可以设置 `glow_ticks`，最小值为 0。
+
+`apply` 会先验证全部修改，保留运动状态和接触记录。发生变化时返回 true，值相同时返回 false。插件随后出错也不会撤销修改。句柄无效时返回 `bad_handle`，实体已不存在时返回 `stale_handle`，实体在远端或其他世界时返回 `out_of_region`，类型错误或修改无效时返回 `bad_argument`，接触处理暂停时返回 `conflict`。
 
 ## 玩家 {#players}
 

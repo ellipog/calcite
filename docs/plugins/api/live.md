@@ -2874,3 +2874,59 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Z. |
 
 Result: `bytes`. A compound with the keys `live_environment` gives.
+
+## live_projectile_state
+
+Reads a projectile in the live instance without causing a hit or firing an event.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_projectile_state(uint64_t ctx, uint64_t projectile, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | The local projectile. |
+
+Result: [`layout:LiveProjectile`](types.md#liveprojectile). A snapshot of its family, owner, flags and applicable fields.
+
+## live_arrow_edit
+
+Validates the entire edit before changing the arrow in place. Returns true for a change and false for an equivalent edit. A later plugin failure cannot undo it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.136 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_arrow_edit(uint64_t ctx, uint64_t projectile, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | A local ordinary or spectral arrow. |
+| `patch` | [`layout:LiveArrowEdit`](types.md#livearrowedit) | The fields to change. A paused contact gives `conflict`. |
+
+Returns 1 for yes and 0 for no.
+
+## live_projectile_can_hit
+
+Checks flight eligibility now, including owner, vehicle, team, previous contacts and dragon parts. Causes no hit and grants no permission. Range, protection and damage remain separate.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 512 | 1.136 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_projectile_can_hit(uint64_t ctx, uint64_t projectile, uint64_t target);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | The local projectile. |
+| `target` | [`handle:entity`](README.md#handles) | The candidate entity in the same world. |
+
+Returns 1 for yes and 0 for no.

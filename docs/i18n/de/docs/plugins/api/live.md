@@ -2874,3 +2874,59 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Z. |
 
 Ergebnis: `bytes`. Ein Verbund mit denselben Schlüsseln wie bei `live_environment`.
+
+## live_projectile_state
+
+Liest ein Projektil in der Live-Instanz, ohne einen Treffer oder ein Ereignis auszulösen.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_projectile_state(uint64_t ctx, uint64_t projectile, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | Das lokale Projektil. |
+
+Ergebnis: [`layout:LiveProjectile`](types.md#liveprojectile). Eine Momentaufnahme von Familie, Besitzer, Flags und zutreffenden Feldern.
+
+## live_arrow_edit
+
+Prüft alle Änderungen, bevor der Pfeil direkt aktualisiert wird. Gibt bei Änderungen true und bei gleichwertigen Werten false zurück. Ein späterer Pluginfehler macht die Änderung nicht rückgängig.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.136 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_arrow_edit(uint64_t ctx, uint64_t projectile, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | Ein lokaler normaler Pfeil oder Spektralpfeil. |
+| `patch` | [`layout:LiveArrowEdit`](types.md#livearrowedit) | Die zu ändernden Felder. Bei pausierter Kontaktverarbeitung wird `conflict` gemeldet. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_projectile_can_hit
+
+Prüft unter Berücksichtigung von Besitzer, Fahrzeug, Team, bisherigen Kontakten und Drachenteilen, ob das fliegende Projektil jetzt treffen kann. Löst keinen Treffer aus und erteilt keine Berechtigung. Reichweite, Schutz und Schaden werden gesondert geprüft.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 512 | 1.136 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_projectile_can_hit(uint64_t ctx, uint64_t projectile, uint64_t target);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | Das lokale Projektil. |
+| `target` | [`handle:entity`](README.md#handles) | Die mögliche Zielentität in derselben Welt. |
+
+Gibt 1 für ja und 0 für nein zurück.

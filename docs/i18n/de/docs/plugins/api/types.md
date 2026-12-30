@@ -1994,3 +1994,33 @@ Zugehörigkeit eines Angreifers zu einem Überfall in seiner Welt. 32 Byte, ausg
 | `leader` | `u32` | 20 | 1, wenn er diese Welle anführt. Ein Patrouillenführer muss keine Welle anführen. |
 | `active` | `u32` | 24 | 1, solange der Überfall läuft. Nach seinem Ende bleibt der Wert noch eine Weile 1. Ist das Zentrum des Überfalls nicht geladen, ist er 0. |
 | `can_join` | `u32` | 28 | 1, wenn die Kreatur rekrutiert werden darf. Gesundheit, Leerlaufzeit und Position spielen ebenfalls eine Rolle. |
+
+### LiveProjectile
+
+Aktueller Zustand des Projektils. Unbenutzte Felder sind null. Werte mit Vorzeichen werden wie gespeichert zurückgegeben, auch bei ungewöhnlichen Zählerständen. 48 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `owner_most` | `u64` | 0 | Die oberen 64 Bit der Besitzer-UUID. `flags & 1` zeigt einen Besitzer auch bei einer UUID aus lauter Nullen an. |
+| `owner_least` | `u64` | 8 | Die unteren 64 Bit der Besitzer-UUID. |
+| `base_damage` | `f64` | 16 | Grundschaden von normalen Pfeilen und Spektralpfeilen. |
+| `grounded_ticks` | `i32` | 24 | Zähler für das Verschwinden feststeckender Pfeile und Dreizacke. Er kann zurückgesetzt werden und misst kein Alter. |
+| `glow_ticks` | `i32` | 28 | Dauer des Leuchtens in Ticks nach einem Treffer mit einem Spektralpfeil. |
+| `family` | `u32` | 32 | 1 Pfeil, 2 Spektralpfeil, 3 Dreizack, 4 Wurfgeschoss (auch Angelhaken und Raketen), 5 Feuerkugel (auch Shulker-Geschosse). |
+| `flags` | `u32` | 36 | 1 Besitzer vorhanden, 2 Besitzer verlassen, 4 abgeschossen, 8 steckt fest (Pfeile und Dreizacke), 16 kritisch (nur Pfeile). |
+| `pickup` | `i32` | 40 | Aufheben von Pfeilen und Dreizacken. 0 nie, 1 erlaubt, 2 nur im Kreativmodus. |
+| `pierce` | `i32` | 44 | Durchschlagsstufe von normalen Pfeilen und Spektralpfeilen. |
+
+### LiveArrowEdit
+
+Ausgewählte Änderungen an einem normalen Pfeil oder Spektralpfeil. Nicht ausgewählte Werte werden ignoriert. 32 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `base_damage` | `f64` | 0 | Endlicher Wert von 0 bis einschließlich 2147483647. |
+| `fields` | `u32` | 8 | Kombiniere 1 Aufheben, 2 kritisch, 4 Durchschlag, 8 Grundschaden und 16 Leuchtdauer. Wähle mindestens ein Feld und setze keine weiteren Bits. |
+| `pickup` | `i32` | 12 | 0 nie, 1 erlaubt, 2 nur im Kreativmodus. |
+| `critical` | `u32` | 16 | 0 aus, 1 ein. |
+| `pierce` | `i32` | 20 | Durchschlagsstufe von 0 bis 127. |
+| `glow_ticks` | `i32` | 24 | Mindestens 0 Ticks, nur für Spektralpfeile. |
+| `reserved` | `u32` | 28 | Muss auch dann null sein, wenn andere Felder ignoriert werden. |

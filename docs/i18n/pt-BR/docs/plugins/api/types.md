@@ -1994,3 +1994,33 @@ Participação de um invasor nas invasões do mundo dele. 32 bytes, com alinhame
 | `leader` | `u32` | 20 | 1 se liderar esta onda. Um líder de patrulha nem sempre lidera uma onda. |
 | `active` | `u32` | 24 | 1 se a invasão estiver em andamento. Continua 1 por um tempo depois que ela termina e é 0 enquanto o centro da invasão não está carregado. |
 | `can_join` | `u32` | 28 | 1 se a criatura permitir o recrutamento. A vida, o tempo de inatividade e a posição também contam. |
+
+### LiveProjectile
+
+Estado atual do projétil. Campos sem uso valem zero. Valores com sinal são retornados como foram armazenados, mesmo em contadores incomuns. 48 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `owner_most` | `u64` | 0 | 64 bits mais significativos do UUID do dono. `flags & 1` indica que há um dono mesmo se o UUID for todo zero. |
+| `owner_least` | `u64` | 8 | 64 bits menos significativos do UUID do dono. |
+| `base_damage` | `f64` | 16 | Dano base de flechas comuns e espectrais. |
+| `grounded_ticks` | `i32` | 24 | Contador de desaparecimento de flechas e tridentes fincados. Pode ser reiniciado e não mede a idade. |
+| `glow_ticks` | `i32` | 28 | Duração do brilho de uma flecha espectral em ticks. |
+| `family` | `u32` | 32 | 1 flecha, 2 flecha espectral, 3 tridente, 4 objeto arremessado (inclui anzóis e foguetes), 5 bola de fogo (inclui balas). |
+| `flags` | `u32` | 36 | 1 tem dono, 2 se afastou do dono, 4 disparado, 8 fincado (flechas e tridentes), 16 crítico (só flechas). |
+| `pickup` | `i32` | 40 | Coleta de flechas e tridentes. 0 nunca, 1 permitida, 2 só no criativo. |
+| `pierce` | `i32` | 44 | Nível de perfuração de flechas comuns e espectrais. |
+
+### LiveArrowEdit
+
+Alterações selecionadas em uma flecha comum ou espectral. Os valores não selecionados são ignorados. 32 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `base_damage` | `f64` | 0 | Valor finito de 0 a 2147483647, inclusive. |
+| `fields` | `u32` | 8 | Combine 1 coleta, 2 crítico, 4 perfuração, 8 dano base e 16 duração do brilho. Selecione ao menos um campo e não ative outros bits. |
+| `pickup` | `i32` | 12 | 0 nunca, 1 permitida, 2 só no criativo. |
+| `critical` | `u32` | 16 | 0 desativado, 1 ativado. |
+| `pierce` | `i32` | 20 | Nível de perfuração de 0 a 127. |
+| `glow_ticks` | `i32` | 24 | Duração em ticks maior ou igual a zero, só para flechas espectrais. |
+| `reserved` | `u32` | 28 | Deve ser zero mesmo quando outros campos são ignorados. |

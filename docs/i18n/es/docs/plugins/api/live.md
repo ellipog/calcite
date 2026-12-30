@@ -2874,3 +2874,59 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Coordenada Z. |
 
 Resultado: `bytes`. Un compuesto con las mismas claves que da `live_environment`.
+
+## live_projectile_state
+
+Lee un proyectil en la instancia en vivo sin provocar impactos ni eventos.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_projectile_state(uint64_t ctx, uint64_t projectile, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | El proyectil local. |
+
+Resultado: [`layout:LiveProjectile`](types.md#liveprojectile). Una instantánea de la familia, el dueño, los indicadores y los campos aplicables.
+
+## live_arrow_edit
+
+Valida todos los cambios antes de actualizar la flecha directamente. Devuelve true si algo cambia y false si los valores son equivalentes. Un fallo posterior del plugin no revierte los cambios.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.136 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_arrow_edit(uint64_t ctx, uint64_t projectile, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | Una flecha local normal o espectral. |
+| `patch` | [`layout:LiveArrowEdit`](types.md#livearrowedit) | Los campos que se van a cambiar. Si el contacto está en pausa, devuelve `conflict`. |
+
+Devuelve 1 si se cumple la condición y 0 si no.
+
+## live_projectile_can_hit
+
+Comprueba si el proyectil en vuelo puede impactar ahora según el dueño, el vehículo, el equipo, los contactos anteriores y las partes del dragón. No provoca impactos ni concede permisos. El alcance, la protección y el daño se evalúan aparte.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 512 | 1.136 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_projectile_can_hit(uint64_t ctx, uint64_t projectile, uint64_t target);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | El proyectil local. |
+| `target` | [`handle:entity`](README.md#handles) | La entidad candidata en el mismo mundo. |
+
+Devuelve 1 si se cumple la condición y 0 si no.

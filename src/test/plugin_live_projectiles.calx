@@ -1,0 +1,206 @@
+/// The live instance sees a loaded arrow before it flies and after it pierces a cow.
+/// Changing its pickup rule then must not let it hit the same cow again.
+module test.plugin_live_projectiles
+
+import plugin.loader.{Notice}
+import std.env.{variable}
+import std.fs.{read, write}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{stopped}
+import test.support.live_probe.{joined, probe, recorded_server, replaying_server, step, went}
+import test.support.plugin_fixture.{case_workers, live_fixture, run_child_on}
+
+const ID: str = "probe"
+const SEED: i64 = 27421
+const IMPORTS: str = "AbiError, Entity, LIVE_REMOVE_DISCARD, Location, REGISTRY_ENTITY_TYPE"
+
+const CODE: str = #"
+import calcite.projectiles.{ArrowEdit, ProjectileFamily, ProjectileState}
+
+struct Probe {
+    arrow: u64 = 0
+    spectral: u64 = 0
+    owner: u64 = 0
+    cart: u64 = 0
+    cow: u64 = 0
+}
+
+fn register(_ctx: GlobalCtx) ! AbiError {}
+
+fn put(ctx: LiveCtx, world: World, kind: str, x: f64, y: f64, z: f64, data: str) -> Entity ! AbiError {
+    let id = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, String(kind))
+    return try ctx.live_entity_spawn(world, id, Location { x: x, y: y, z: z }, nbt(data))
+}
+
+fn prepare(ctx: LiveCtx, arrow: Entity, pig: Entity, cart: Entity, cow: Entity) ! AbiError {
+    let before = try ctx.live_entity(arrow)
+    let shooter = try ctx.live_entity(pig)
+    let state = try ProjectileState.read(ctx, arrow)
+    let owner = state.owner else panic("missing shooter")
+    assert(owner.most == shooter.uuid_most and owner.least == shooter.uuid_least and shooter.vehicle == cart.raw)
+    assert(state.family == ProjectileFamily.Arrow and not state.left_owner and not state.shot)
+    assert(state.in_ground == some(false) and state.grounded_ticks == some(0) and state.pickup == some(1))
+    assert(state.critical == some(true) and state.pierce == some(1) and state.base_damage == some(3.5))
+    assert(state.glow_ticks == none and before.vx == 2.0)
+
+    // The first two changes are valid, but this arrow can't glow.
+    let mixed = ArrowEdit { pickup: some(0), base_damage: some(7.0), glow_ticks: some(40) }
+    let err(rejected) = mixed.apply(ctx, arrow) else panic("accepted an ordinary arrow's glow")
+    assert(rejected.name() == "bad_argument")
+    let unchanged = try ProjectileState.read(ctx, arrow)
+    assert(unchanged.pickup == state.pickup and unchanged.base_damage == state.base_damage)
+
+    let edit = ArrowEdit { critical: some(false), pierce: some(2), base_damage: some(2.0) }
+    assert(try edit.apply(ctx, arrow))
+    assert(not (try edit.apply(ctx, arrow)))
+    let now = try ProjectileState.read(ctx, arrow)
+    assert(now.critical == some(false) and now.pierce == some(2) and now.base_damage == some(2.0))
+    assert(now.pickup == state.pickup and now.glow_ticks == none)
+    assert(not (try ProjectileState.can_hit(ctx, arrow, pig)))
+    assert(not (try ProjectileState.can_hit(ctx, arrow, cart)))
+    assert(try ProjectileState.can_hit(ctx, arrow, cow))
+    assert((try ctx.live_entity(cow)).health == 10.0f32)
+    assert(try ProjectileState.can_hit(ctx, arrow, cow))
+    let after = try ctx.live_entity(arrow)
+    assert(after.uuid_most == before.uuid_most and after.uuid_least == before.uuid_least)
+    assert(after.x == before.x and after.vx == before.vx and after.age == before.age)
+    assert((try ctx.live_entity(cow)).health == 10.0f32)
+}
+
+fn grounded(ctx: LiveCtx, spectral: Entity, cow: Entity) ! AbiError {
+    let state = try ProjectileState.read(ctx, spectral)
+    assert(state.family == ProjectileFamily.Spectral and state.owner == none and state.shot and state.left_owner)
+    assert(state.in_ground == some(true) and state.grounded_ticks == some(23))
+    assert(state.glow_ticks == some(61) and state.pickup == some(2))
+    assert(not (try ProjectileState.can_hit(ctx, spectral, cow)))
+    let edit = ArrowEdit { glow_ticks: some(87), pickup: some(0) }
+    assert(try edit.apply(ctx, spectral))
+    assert(not (try edit.apply(ctx, spectral)))
+    let now = try ProjectileState.read(ctx, spectral)
+    assert(now.glow_ticks == some(87) and now.pickup == some(0))
+    assert(now.in_ground == state.in_ground and now.grounded_ticks == state.grounded_ticks)
+    assert(now.pierce == state.pierce and now.base_damage == state.base_damage and now.critical == state.critical)
+}
+
+impl Probe {
+    fn other(self, _ctx: LiveCtx, _what: u32, _input: List<u8>) -> bool ! AbiError {
+        _ = self
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        if n == 0 {
+            let cart = try put(ctx, world, "minecart", 4.5, -60.0, 12.5, "\{\}")
+            let pig = try put(ctx, world, "pig", 4.5, -60.0, 12.5, "\{UUID:[I;201,202,203,204],NoAI:1b,Silent:1b\}")
+            assert(try ctx.live_entity_ride(pig, some(cart), true))
+            let cow = try put(ctx, world, "cow", 6.0, -60.0, 8.5, "\{NoAI:1b,Silent:1b,Health:10f\}")
+            let arrow = try put(ctx, world, "arrow", 4.5, -59.5, 8.5,
+                "\{Owner:[I;201,202,203,204],Motion:[2.0d,0.0d,0.0d],NoGravity:1b,damage:3.5d,crit:1b,pickup:1b,PierceLevel:1b\}")
+            let spectral = try put(ctx, world, "spectral_arrow", 8.5, -59.5, 10.5,
+                "\{inGround:1b,inBlockState:\{Name:'minecraft:stone'\},life:23s,LeftOwner:1b,HasBeenShot:1b,Duration:61,pickup:2b\}")
+            try prepare(ctx, arrow, pig, cart, cow)
+            try grounded(ctx, spectral, cow)
+            let err(empty) = ProjectileState.read(ctx, Entity { raw: 0 }) else panic("accepted no projectile")
+            let err(wrong) = ProjectileState.read(ctx, Entity { raw: player.raw }) else panic("accepted a player handle")
+            let err(animal) = ProjectileState.read(ctx, pig) else panic("a pig was a projectile")
+            let err(aim) = ProjectileState.can_hit(ctx, pig, cow) else panic("a pig could shoot")
+            let err(write) = ArrowEdit { pickup: some(1) }.apply(ctx, pig) else panic("edited a pig")
+            assert(empty.name() == "bad_handle" and wrong.name() == "bad_handle")
+            assert(animal.name() == "bad_argument")
+            assert(aim.name() == "bad_argument" and write.name() == "bad_argument")
+            self.arrow = arrow.raw
+            self.spectral = spectral.raw
+            self.owner = pig.raw
+            self.cart = cart.raw
+            self.cow = cow.raw
+            say(ctx, "ready, cow unharmed")
+            return
+        }
+
+        let arrow = Entity { raw: self.arrow }
+        let spectral = Entity { raw: self.spectral }
+        let pig = Entity { raw: self.owner }
+        let cart = Entity { raw: self.cart }
+        let cow = Entity { raw: self.cow }
+        let shot = try ProjectileState.read(ctx, arrow)
+        assert(shot.shot and shot.left_owner and shot.in_ground == some(false))
+        assert((try ctx.live_entity(arrow)).x > 6.0)
+        // Speed two with two points per block and no critical bonus.
+        let health = (try ctx.live_entity(cow)).health
+        assert(health == 6.0f32)
+        assert(try ProjectileState.can_hit(ctx, arrow, pig))
+        assert(try ProjectileState.can_hit(ctx, arrow, cart))
+        assert(not (try ProjectileState.can_hit(ctx, arrow, cow)))
+        let pickup = ArrowEdit { pickup: some(2) }
+        assert(try pickup.apply(ctx, arrow))
+        assert(not (try ProjectileState.can_hit(ctx, arrow, cow)))
+        let changed = try ProjectileState.read(ctx, arrow)
+        assert(changed.pickup == some(2) and changed.pierce == some(2) and changed.left_owner and changed.shot)
+        let stuck = try ProjectileState.read(ctx, spectral)
+        assert(stuck.in_ground == some(true) and (stuck.grounded_ticks ?? 0) > 23 and stuck.glow_ticks == some(87))
+        assert(not (try ProjectileState.can_hit(ctx, spectral, cow)))
+        say(ctx, "pierced once, cow {health}")
+
+        let shooter = try ctx.live_entity(pig)
+        try ctx.live_entity_remove(pig, LIVE_REMOVE_DISCARD)
+        let stored = (try ProjectileState.read(ctx, arrow)).owner else panic("lost the owner's UUID")
+        assert(stored.most == shooter.uuid_most and stored.least == shooter.uuid_least)
+        let err(target) = ProjectileState.can_hit(ctx, arrow, pig) else panic("accepted a gone target")
+        try ctx.live_entity_remove(arrow, LIVE_REMOVE_DISCARD)
+        let err(read) = ProjectileState.read(ctx, arrow) else panic("read a gone arrow")
+        let err(edit) = pickup.apply(ctx, arrow) else panic("edited a gone arrow")
+        let err(hit) = ProjectileState.can_hit(ctx, arrow, cow) else panic("aimed a gone arrow")
+        assert(target.name() == "stale_handle" and read.name() == "stale_handle")
+        assert(edit.name() == "stale_handle" and hit.name() == "stale_handle")
+        assert((try ctx.live_entity(cow)).health == health)
+        say(ctx, "owner remembered, handles gone")
+    }
+}
+"#
+
+fn check(said: List<String>) {
+    went(said, ["ready, cow unharmed", "pierced once, cow 6.0", "owner remembered, handles gone"])
+}
+
+fn recorded(dir: String) {
+    var rig = recorded_server(dir.copy(), ID, [], SEED)
+    rig.console("gamerule spawn_mobs false")
+    let steve = joined(mut rig, "Steve")
+    rig.console("setblock 8 -60 10 stone")
+    rig.tick()
+    var said = step(mut rig, steve, 0)
+    rig.tick_n(2)
+    said.extend(step(mut rig, steve, 1))
+    check(said)
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+}
+
+pub fn main() {
+    set_workers(case_workers())
+    if let dir = variable("CALCITE_LIVE_PROJECTILES_RECORD") {
+        recorded(dir)
+        return
+    }
+    if let dir = variable("CALCITE_LIVE_PROJECTILES_REPLAY") {
+        var replay = replaying_server(dir.copy(), ID, [], SEED, read(join(dir, "inputs"))!)
+        let report = replay.replay_all()
+        assert(report.same() and report.compared > 0, report.to_string())
+        let d = mut replay.driver.value else panic("no plugins")
+        var said = List<String>()
+        for n in d.host.take_notices() {
+            if let Notice.Faulted(f) = n { panic("fault in {f.handler}: {f.message}") }
+            if let Notice.Log(_, _, line) = n { said.push(line.copy()) }
+        }
+        check(said)
+        return
+    }
+    let built = live_fixture("projectiles", ID, probe(IMPORTS, CODE), "\"live\"", api: "1.136") else return
+    run_child_on("plugin_live_projectiles", "CALCITE_LIVE_PROJECTILES_RECORD", built, 1, true)
+    for workers in [1usize, 4usize] {
+        run_child_on("plugin_live_projectiles", "CALCITE_LIVE_PROJECTILES_REPLAY", built, workers, workers == 1)
+    }
+    println("ok")
+}

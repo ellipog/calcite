@@ -2874,3 +2874,59 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Z 座標。 |
 
 結果: `bytes`. `live_environment` が返すものと同じキーを持つコンパウンド。
+
+## live_projectile_state
+
+ライブインスタンスの飛び道具を読み取ります。命中やイベントは発生しません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_projectile_state(uint64_t ctx, uint64_t projectile, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | ローカルの飛び道具です。 |
+
+結果: [`layout:LiveProjectile`](types.md#liveprojectile). 種類、所有者、フラグ、該当する各フィールドのスナップショットです。
+
+## live_arrow_edit
+
+すべての変更を検証してから矢を直接更新します。変更があれば true、同じ値なら false を返します。その後にプラグインが失敗しても変更は残ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.136 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_arrow_edit(uint64_t ctx, uint64_t projectile, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | ローカルの通常の矢または光の矢です。 |
+| `patch` | [`layout:LiveArrowEdit`](types.md#livearrowedit) | 変更するフィールドです。接触処理の中断中は `conflict` を返します。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_projectile_can_hit
+
+所有者、乗り物、チーム、接触履歴、ドラゴンの部位を考慮して、現在の飛行中に命中できるか確認します。命中も権限の付与も行いません。距離、保護、ダメージは別に判定します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 512 | 1.136 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_projectile_can_hit(uint64_t ctx, uint64_t projectile, uint64_t target);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | ローカルの飛び道具です。 |
+| `target` | [`handle:entity`](README.md#handles) | 同じワールドにいる対象候補のエンティティです。 |
+
+該当する場合は 1、そうでなければ 0 を返します。

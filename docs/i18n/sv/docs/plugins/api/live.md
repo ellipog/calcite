@@ -2874,3 +2874,59 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Z. |
 
 Resultat: `bytes`. En struktur med samma nycklar som `live_environment` ger.
+
+## live_projectile_state
+
+Läser en projektil i liveinstansen utan att orsaka träffar eller utlösa händelser.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_projectile_state(uint64_t ctx, uint64_t projectile, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | Den lokala projektilen. |
+
+Resultat: [`layout:LiveProjectile`](types.md#liveprojectile). En ögonblicksbild av familj, ägare, flaggor och tillämpliga fält.
+
+## live_arrow_edit
+
+Validerar hela ändringen innan pilen uppdateras direkt. Returnerar true vid ändring och false vid likvärdiga värden. Ett senare fel i insticksprogrammet ångrar inte ändringen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.136 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_arrow_edit(uint64_t ctx, uint64_t projectile, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | En lokal vanlig pil eller spektralpil. |
+| `patch` | [`layout:LiveArrowEdit`](types.md#livearrowedit) | Fälten som ska ändras. En pausad kontakt ger `conflict`. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_projectile_can_hit
+
+Kontrollerar om projektilen kan träffa nu under flykten. Hänsyn tas till ägare, fordon, lag, tidigare kontakter och drakdelar. Anropet orsakar ingen träff och ger ingen behörighet. Räckvidd, skydd och skada bedöms separat.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 512 | 1.136 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_projectile_can_hit(uint64_t ctx, uint64_t projectile, uint64_t target);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | Den lokala projektilen. |
+| `target` | [`handle:entity`](README.md#handles) | Den tilltänkta målentiteten i samma värld. |
+
+Returnerar 1 för ja och 0 för nej.

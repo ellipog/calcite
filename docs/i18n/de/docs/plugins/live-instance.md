@@ -332,6 +332,7 @@ Befehle, Strukturen und Gegenstände können ohne Rückfrage NBT-Daten in eine B
 | `live_entity_by_uuid`, `live_entity_numbered` | Suchen eine Entität anhand ihrer UUID oder der Netzwerk-ID aus einem Clientpaket. |
 | `live_player_hook`, `live_hook_pull` | Suche den Haken des Spielers und ziehe an der Leine, ohne sie einzuholen. Ohne Fang ergibt das false. |
 | `live_hook_retrieve` | Hole diesen Wurf mit der Angel in Hand 0 oder 1 ein. Der Aufruf verarbeitet den Fang und gibt den Haltbarkeitsverlust zurück. Wende die Abnutzung bei Bedarf selbst an. Es wird nie neu ausgeworfen. Dabei wird kein Geräusch abgespielt. |
+| `live_projectile_state`, `live_arrow_edit`, `live_projectile_can_hit` | Lies ein Projektil aus, ändere einen Pfeil direkt oder prüfe ein mögliches Ziel. |
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Erzeugen eine Entität, lassen einen Stapel fallen oder entfernen eine Entität. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Platzieren eine Entität, bewegen sie so weit, wie Blöcke es zulassen, setzen ihre Geschwindigkeit oder bringen sie in eine andere Welt. |
 | `live_entity_set` | Setzt über `LIVE_FIELD_*` einen Zahlenwert der Entität, etwa Lebenspunkte in halben Herzen, Brenndauer in Ticks oder Fallstrecke in Blöcken. |
@@ -369,6 +370,33 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 Handles bleiben gültig, solange die Entität in ihrer Welt bleibt. Wechselt sie die Welt, entsteht dort eine neue Entität mit einem neuen Handle, das `live_entity_level` zurückgibt. Spieler behalten ihr Handle. Sobald eine Entität verschwunden ist, liefert `live_entity` den Status `not_found` und `live_entity_get` den Status `stale_handle`. Das ist normal. Prüfe bei jedem Zugriff, ob sie noch existiert.
 
 Mit `entity_dismount` kann das Plugin festlegen, wo ein Reiter beim Absteigen landet. Antworte mit einem `Vec3` oder lass die Antwort leer, um dem Server die Wahl zu überlassen. `entity_seen` erhältst du nur für Entitäten, für die du bei `live_entity_spawn_data` die Option `when_seen` angegeben hast. Antworte mit den Nutzdaten für den jeweiligen Spieler. Der Server sendet Entitäten eines Plugin-Typs erst nach `entity_load` an die Clients. So kommen alle dort gesetzten Werte rechtzeitig an, auch bei einer mit `/summon` erzeugten Entität.
+
+### Projektile {#projectiles}
+
+Verwende `calcite.projectiles` in einer nativen Instanz mit der Berechtigung `live`. `ProjectileState.read` liefert die Familie, die optionale Besitzer-UUID und die Flugflags. Die Besitzer-UUID kann aus lauter Nullen bestehen. Nicht anwendbare Felder liefern `none`. Zähler mit Vorzeichen behalten den gespeicherten Wert. Bei Pfeilen und Dreizacken zählt `grounded_ticks` die Ticks bis zum Verschwinden. Der Zähler kann zurückgesetzt werden.
+
+Dieses Beispiel erhöht die Leuchtdauer eines Spektralpfeils auf 120 Ticks, wenn er das Ziel jetzt treffen kann. Die Änderung bleibt am Pfeil, auch wenn er später ein anderes Ziel trifft.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.projectiles.{ArrowEdit, ProjectileState}
+
+pub fn prepare_spectral_arrow(ctx: LiveCtx, projectile: Entity, target: Entity) -> bool ! AbiError {
+    let state = try ProjectileState.read(ctx, projectile)
+    let ticks = state.glow_ticks else return false
+    if ticks >= 120 { return false }
+    let allowed = try ProjectileState.can_hit(ctx, projectile, target)
+    if not allowed { return false }
+    let edit = ArrowEdit { glow_ticks: some(120) }
+    return try edit.apply(ctx, projectile)
+}
+```
+
+`ProjectileState.can_hit` prüft Besitzer, Fahrzeug, Team, bisherige Kontakte und Drachenteile. Der Aufruf löst weder einen Treffer noch ein Ereignis aus und erteilt keine Berechtigung. Reichweite, Schutz und Schaden werden separat geprüft. `projectile_hit_entity` stellt weiterhin eine Trefferanfrage in die Warteschlange.
+
+Verwende `ArrowEdit` für normale Pfeile und Spektralpfeile. Setze mindestens ein Feld. `pickup` akzeptiert 0 (nie), 1 (erlaubt) oder 2 (nur im Kreativmodus). `critical` ist ein Wahrheitswert, `pierce` liegt zwischen 0 und 127 und `base_damage` muss eine endliche Zahl von 0 bis einschließlich 2147483647 sein. Nur Spektralpfeile akzeptieren `glow_ticks` mit einem Mindestwert von 0.
+
+`apply` prüft die gesamte Änderung und bewahrt Bewegung und bisherige Kontakte. Die Methode gibt bei Änderungen true und bei gleichwertigen Werten false zurück. Ein späterer Pluginfehler macht die Änderung nicht rückgängig. Ein ungültiges Handle ergibt `bad_handle`, eine verschwundene Entität `stale_handle` und eine nicht lokale Entität oder eine in einer anderen Welt `out_of_region`. Ein falscher Typ oder eine ungültige Änderung ergibt `bad_argument`, eine pausierte Kontaktverarbeitung `conflict`.
 
 ## Spieler {#players}
 
