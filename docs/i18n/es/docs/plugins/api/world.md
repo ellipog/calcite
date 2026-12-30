@@ -922,6 +922,43 @@ int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* 
 
 Resultado: [`handle:entity`](README.md#handles). La entidad reservada. Si más tarde se rechaza la creación, el handle puede quedar obsoleto.
 
+## world_set_biome_remap
+
+Muestra a los jugadores otros biomas en el mundo seleccionado, cambiando los ID de biomas solo en los paquetes. La tabla se aplica en la barrera de tick y se envía con `chunks_biomes` a los jugadores que tienen chunks allí. Todos los pares se aplican a la vez, así que se pueden intercambiar dos biomas. Si un `from_id` aparece varias veces, cuenta el último. Cada mundo tiene una sola tabla: una nueva sustituye a la anterior, también a la de otro plugin, que no recibe ningún aviso y cuya tabla no vuelve. Los chunks guardados nunca cambian, y la tabla se borra cuando su plugin se descarga o se desactiva. Un búfer vacío, o uno que no cambia nada, borra la tabla de este plugin. Cada cambio envía a cada jugador de allí los biomas de todos sus chunks, así que no lo hagas en cada tick. Los chunks a más de 33 chunks del jugador pueden conservar los biomas con los que se enviaron hasta que se envíen de nuevo. Devuelve `bad_argument` cuando `pairs` supera los 65 536 bytes, no es múltiplo de 8 bytes o indica un ID de bioma fuera de rango.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 611 | 1.178 | global, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+| `pairs` | `bytes` | Pares little-endian empaquetados `[u32 from_id, u32 to_id]` de ID de biomas en tiempo de ejecución, 8192 como máximo. Un ID son los 32 bits bajos del handle que da `id_resolve`. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## world_clear_biome_remap
+
+Borra en la barrera de tick la tabla de biomas que este plugin puso con `world_set_biome_remap` en el mundo seleccionado y vuelve a enviar los biomas reales a los jugadores que tienen chunks allí. La tabla de otro plugin se queda.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 612 | 1.178 | global, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+
+Devuelve 0 si la operación se completa correctamente.
+
 ## world_look
 
 Lee una parte de un mundo cargado, contando lo que esta llamada y las anteriores le hicieron. `time` tiene `clock`, el reloj por el que se rige, si lo hay, `time`, los ticks de ese reloj, o 0 si no lo hay, `paused` si está parado, `rate`, lo rápido que va, `game_time`, `fixed` donde el día no avanza, y `bright` donde el cielo tiene tanta luz que nadie puede dormir. `weather` tiene `raining`, `thundering` y cuántos ticks duran aún el buen tiempo, `clear`, la lluvia, `rain`, y la tormenta, `thunder`. `rules` tiene las reglas de juego del servidor, con las de sí o no como byte. `settings` tiene `dimension_type`, `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat`, `autosave`, `view_distance`, `simulation_distance`, `structures`, que es 1 donde se generan estructuras, `weather`, que es 1 donde puede llover, y `made` y `without` tal como los recibió `world_open`, o 0. `spawning` tiene `monsters` y `animals`, 1 si aparecen solos, y `limits` y `every`, cuántos puede haber por jugador y cada cuántos ticks salen más, para `monster`, `creature`, `ambient`, `axolotls`, `underground_water_creature`, `water_creature` y `water_ambient`, en ese orden. `ticks` tiene el `rate` de ticks del servidor, si está `frozen` o `sprinting`, cuántos `steps` y cuánto `sprint` le quedan, cuánto tardaron los últimos ticks, `times`, y su media, `average`, en nanosegundos. `raids` tiene `raids`, cada una con su número `raid`, `started`, su `status`, que es `ongoing`, `victory`, `loss` o `stopped`, `ticks`, `omen`, cuántas de sus oleadas, `waves`, han salido, `spawned`, `pos`, los UUID de sus `heroes`, los handles de sus `raiders` y la vida de todos juntos, `health`. `battle` tiene, en un mundo con una pelea contra el dragón, `killed`, `previously_killed`, el UUID del `dragon`, dónde está su portal de salida, `portal`, la fase de su regreso, `stage`, de 0 a 4, cuántos `gateways` quedan por salir y los UUID de los `crystals` que lo traen de vuelta. Los dos tienen `bar`, la barra de jefe en las pantallas de los jugadores: su `title`, su `color` y su `style`, un número cada uno, `flags`, 1 para oscurecer el cielo, 2 para la música y 4 para la niebla, sumados, `visible`, `progress` y los UUID de los `players` que la ven. `border` tiene `damage` por cada bloque más allá de `buffer`, `warning_distance` y `warning_time` en ticks. `spawn` tiene `pos`, `yaw` y `pitch`, o solo `height`, la Y donde lo pondría su generador, si no se le dio ninguno al mundo. `spawn` dice además con `first` si los jugadores llegan primero a este mundo. `generator` tiene `stem`, el `type` y el `generator` del mundo como los tiene una dimensión en un paquete de datos, `seed`, `structures` y `server`, que es 1 para un mundo que el servidor crea por sí mismo. `chunks` tiene los chunks cargados, `loaded`, y los que se mantienen cargados, `forced`, empaquetados como `x & 0xFFFFFFFF | z << 32`. Devuelve `bad_argument` para otra parte.

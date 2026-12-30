@@ -505,6 +505,118 @@ fn test_read_sections_pack_the_same() {
     }
 }
 
+fn test_write_remapped() {
+    var identity: List<u32> = []
+    for i in 0u32..300u32 { identity.push(i) }
+    var remap = identity.copy()
+    remap[0] = 5
+    remap[1] = 5
+    remap[2] = 17
+    remap[7] = 200
+    remap[259] = 12
+
+    // 0-bit single-value: empty, identity, remapped (multi-byte VarInt), and out-of-bounds fallback.
+    let c0 = BiomeContainer.new(7, 67)
+    var w0_plain = List<u8>()
+    var w0_empty = List<u8>()
+    var w0_ident = List<u8>()
+    var w0_map = List<u8>()
+    var w0_oob = List<u8>()
+    c0.write(mut w0_plain)
+    c0.write_remapped(mut w0_empty, [])
+    c0.write_remapped(mut w0_ident, identity)
+    c0.write_remapped(mut w0_map, remap)
+    c0.write_remapped(mut w0_oob, [42u32])
+    check(w0_empty == w0_plain, "0-bit empty remap matches write")
+    check(w0_ident == w0_plain, "0-bit identity remap matches write")
+    check(w0_oob == w0_plain, "0-bit out-of-bounds id falls back to original")
+    var pos = 0usize
+    let d0 = BiomeContainer.read(300, w0_map, mut pos)!
+    check_eq_usize(pos, w0_map.len(), "0-bit remapped consumed all bytes")
+    check_eq_u32(d0.get_at(0), 200, "0-bit single value remapped to 200")
+    check_eq_u32(c0.get_at(0), 7, "0-bit source container untouched")
+
+    // 2-bit linear indirect palette: collapsing 0 and 1 onto 5 preserves packed longs verbatim.
+    var c2 = BiomeContainer.new(0, 67)
+    for k in 1u32..4 { c2.set_at(usize(k), k) }
+    var w2_plain = List<u8>()
+    var w2_empty = List<u8>()
+    var w2_ident = List<u8>()
+    var w2_map = List<u8>()
+    c2.write(mut w2_plain)
+    c2.write_remapped(mut w2_empty, [])
+    c2.write_remapped(mut w2_ident, identity)
+    c2.write_remapped(mut w2_map, remap)
+    check(w2_empty == w2_plain, "2-bit empty remap matches write")
+    check(w2_ident == w2_plain, "2-bit identity remap matches write")
+    pos = 0
+    let d2 = BiomeContainer.read(300, w2_map, mut pos)!
+    check_eq_usize(pos, w2_map.len(), "2-bit remapped consumed all bytes")
+    check_eq_i32(d2.bits(), 2, "2-bit indirect keeps bit width")
+    for i in 0usize..BIOME_ENTRIES {
+        check_eq_u32(d2.get_at(i), remap[usize(c2.get_at(i))], "2-bit remapped entry")
+    }
+    // Tail longs start right after [bits, pal_len, pal_entries...]; packed longs are copied verbatim.
+    check(w2_plain[6..] == w2_map[6..], "2-bit indirect packed longs copied verbatim")
+
+    // 5-bit hashmap indirect palette.
+    var c5 = BiomeContainer.new(0, 67)
+    for k in 1u32..17 { c5.set_at(usize(k), k) }
+    var w5_map = List<u8>()
+    c5.write_remapped(mut w5_map, remap)
+    pos = 0
+    let d5 = BiomeContainer.read(300, w5_map, mut pos)!
+    check_eq_usize(pos, w5_map.len(), "5-bit remapped consumed all bytes")
+    check_eq_i32(d5.bits(), 5, "5-bit indirect keeps bit width")
+    for i in 0usize..BIOME_ENTRIES {
+        check_eq_u32(d5.get_at(i), remap[usize(c5.get_at(i))], "5-bit remapped entry")
+    }
+
+    // 9-bit global/direct palette: every one of 4,096 entries is remapped.
+    var c9 = BiomeContainer.new(0, 300)
+    for k in 1u32..260 { c9.set_at(usize(k), k) }
+    var w9_plain = List<u8>()
+    var w9_ident = List<u8>()
+    var w9_map = List<u8>()
+    c9.write(mut w9_plain)
+    c9.write_remapped(mut w9_ident, identity)
+    c9.write_remapped(mut w9_map, remap)
+    check(w9_ident == w9_plain, "9-bit global identity matches write")
+    pos = 0
+    let d9 = BiomeContainer.read(300, w9_map, mut pos)!
+    check_eq_usize(pos, w9_map.len(), "9-bit remapped consumed all bytes")
+    check_eq_i32(d9.bits(), 9, "9-bit global keeps bit width")
+    for i in 0usize..BIOME_ENTRIES {
+        check_eq_u32(d9.get_at(i), remap[usize(c9.get_at(i))], "9-bit global remapped entry")
+    }
+
+    // Section.send and Chunk.biome_bytes remap on wire without mutating Section.write or chunk data.
+    let table = BlockStates.new([1], [1], 300)
+    let chunk = Chunk.new(table, 0, 2, 7)
+    let orig_biomes = chunk.biome_bytes()
+    let mapped_biomes = chunk.biome_bytes(remap)
+    check(mapped_biomes != orig_biomes, "Chunk.biome_bytes remaps")
+    var bp = 0usize
+    let sb0 = BiomeContainer.read(300, mapped_biomes, mut bp)!
+    let sb1 = BiomeContainer.read(300, mapped_biomes, mut bp)!
+    check_eq_usize(bp, mapped_biomes.len(), "Chunk.biome_bytes consumed")
+    check(sb0.get_at(0) == 200 and sb1.get_at(0) == 200, "both sections remapped")
+    check_eq_u32(chunk.biome_at(0, 0, 0), 7, "chunk biome_at untouched")
+    check(chunk.biome_bytes() == orig_biomes, "unremapped Chunk.biome_bytes untouched")
+    var sec_plain = List<u8>()
+    var sec_wire_plain = List<u8>()
+    var sec_wire_mapped = List<u8>()
+    let sec = Section.new(table, 7)
+    sec.write(mut sec_plain)
+    sec.send(mut sec_wire_plain)
+    sec.send(mut sec_wire_mapped, remap)
+    check(sec_wire_plain == sec_plain, "Section.send without remap matches Section.write")
+    check(sec_wire_mapped != sec_wire_plain, "Section.send with remap changes wire biome")
+    var sec_after = List<u8>()
+    sec.write(mut sec_after)
+    check(sec_after == sec_plain, "Section.write untouched after remapped send")
+}
+
 pub fn main() {
     // A 5-bit palette has 32 entries at most. The 65th used to probe a full hash table forever.
     var malformed: List<u8> = [5, 65]
@@ -522,5 +634,6 @@ pub fn main() {
     test_chunk_per_block_fillbiome_and_noise_biomes()
     test_append_biome_to_loaded_chunk()
     test_read_sections_pack_the_same()
+    test_write_remapped()
     println("ok")
 }

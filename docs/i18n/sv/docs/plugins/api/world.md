@@ -922,6 +922,43 @@ int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* 
 
 Resultat: [`handle:entity`](README.md#handles). Den reserverade entiteten. Om den senare nekas kan handtaget bli ogiltigt.
 
+## world_set_biome_remap
+
+Visar spelare andra biomer i den valda världen genom att byta ut biom-ID:n bara i paketen. Tabellen gäller från tick-barriären och skickas med `chunks_biomes` till spelare som har chunks där. Alla par gäller samtidigt, så två biomer kan byta plats. Om ett `from_id` finns flera gånger gäller det sista. En värld har bara en tabell: en ny ersätter den gamla, även en annan plugins, som inte får veta det och inte får tillbaka sin tabell. Sparade chunks ändras aldrig, och tabellen tas bort när pluginen som äger den laddas ur eller inaktiveras. En tom buffert, eller en som inte ändrar något, tar bort den här pluginens tabell. Varje ändring skickar varje spelare där biomerna i alla chunks de har, så gör det inte varje tick. Chunks mer än 33 chunks från spelaren kan behålla biomerna de skickades med tills de skickas igen. Returnerar `bad_argument` när `pairs` är över 65 536 byte, inte är en multipel av 8 byte eller innehåller ett biom-ID utanför intervallet.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 611 | 1.178 | global, server, live | `virtual` | `virtual` | versionstålig |
+
+```c
+int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den laddade världen. |
+| `pairs` | `bytes` | Packade little-endian `[u32 from_id, u32 to_id]`-par med körtids-biom-ID:n, högst 8192. Ett ID är de lägsta 32 bitarna av handtaget från `id_resolve`. |
+
+Returnerar 0 vid framgång.
+
+## world_clear_biome_remap
+
+Tar vid tick-barriären bort biomtabellen som den här pluginen har satt med `world_set_biome_remap` i den valda världen och skickar de riktiga biomerna till spelare som har chunks där. En annan plugins tabell ligger kvar.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 612 | 1.178 | global, server, live | `virtual` | `virtual` | versionstålig |
+
+```c
+int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den laddade världen. |
+
+Returnerar 0 vid framgång.
+
 ## world_look
 
 Läser en del av en inläst värld, med det som det här anropet och de före det gjort med den medräknat. `time` har `clock`, klockan den går efter, där den har en, `time`, den klockans tick, eller 0 utan klocka, `paused` där den står still, `rate`, hur fort den går, `game_time`, `fixed` där dagen står still, och `bright` där himlen är så ljus att ingen kan sova. `weather` har `raining`, `thundering` och hur många tick det klara vädret, `clear`, regnet, `rain`, och åskan, `thunder`, varar till. `rules` har serverns spelregler, där av/på-regler är en byte. `settings` har `dimension_type`, `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat`, `autosave`, `view_distance`, `simulation_distance`, `structures`, som är 1 där strukturer skapas, `weather`, som är 1 där det kan regna, och `made` och `without` så som `world_open` fick dem, eller 0. `spawning` har `monsters` och `animals`, 1 där de dyker upp av sig själva, och `limits` och `every`, hur många det kan finnas per spelare och hur många tick det går mellan varje gång det kommer fler, för `monster`, `creature`, `ambient`, `axolotls`, `underground_water_creature`, `water_creature` och `water_ambient` i tur och ordning. `ticks` har serverns tickhastighet, `rate`, om den är frusen, `frozen`, eller spurtar, `sprinting`, hur många `steps` och hur mycket av en `sprint` som återstår, hur lång tid de senaste ticken tog, `times`, och snittet, `average`, i nanosekunder. `raids` har `raids`, var och en med sitt nummer, `raid`, `started`, `status`, som är `ongoing`, `victory`, `loss` eller `stopped`, `ticks`, `omen`, hur många av vågorna, `waves`, som har kommit, `spawned`, `pos`, hjältarnas UUID:n, `heroes`, angriparnas handtag, `raiders`, och deras hälsa tillsammans, `health`. `battle` har, i en värld med en drakstrid, `killed`, `previously_killed`, drakens UUID, `dragon`, var utgångsportalen är, `portal`, hur långt den har kommit med att återvända, `stage`, 0 till 4, hur många `gateways` som återstår, och UUID:n för kristallerna som hämtar tillbaka den, `crystals`. Båda har en `bar`, bossmätaren på spelarnas skärmar: `title`, `color` och `style`, var och en ett tal, `flags`, 1 för mörk himmel, 2 för musik och 4 för dimma, sammanlagt, `visible`, `progress` och UUID:n för spelarna som ser den, `players`. `border` har `damage` för varje block förbi `buffer`, `warning_distance` och `warning_time` i tick. `spawn` har `pos`, `yaw` och `pitch`, eller bara `height`, det Y som generatorn skulle ha den på, där världen inte fått någon. `spawn` säger också med `first` om spelare kommer till den här världen först. `generator` har `stem`, som är världens `type` och `generator` så som en dimension i ett datapaket har dem, `seed`, `structures` och `server`, som är 1 för en värld som servern gör själv. `chunks` har de chunkar som är inlästa, `loaded`, och de som hålls inlästa, `forced`, packade som `x & 0xFFFFFFFF | z << 32`. Returnerar `bad_argument` för en annan del.

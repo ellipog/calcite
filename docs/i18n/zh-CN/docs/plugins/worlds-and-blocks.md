@@ -208,6 +208,8 @@ fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
 | `world_set_difficulty(world, difficulty)` | 0 为和平，1 为简单，2 为普通，3 为困难。 | 其他数字返回 `bad_argument`。 |
 | `world_set_time(world, ticks)` | 设置该世界的默认时钟。此后该世界有自己的时间，在其中运行的 `/time` 也会改变它。 | 刻数为负时返回 `bad_argument`。世界没有时钟时返回 `unsupported`。 |
 | `world_set_weather(world, weather, ticks)` | 0 为晴天，1 为下雨，2 为雷暴，持续指定的时长。会触发 `"weather_change"`。 | 其他数字，或时长小于 1 时返回 `bad_argument`。世界没有天气时返回 `unsupported`。 |
+| `world_set_biome_remap(world, pairs)` | 自 API 1.178 起，让玩家看到其他群系，而不修改保存的区块。`pairs` 是小端 `u32` 对：群系 ID 和要显示的 ID，最多 65,536 字节。新表会取代该世界的旧表，包括其他插件的表。需要 `virtual`，不需要 `world_write`。 | 长度不对、字节过多或 ID 越界时返回 `bad_argument`。 |
+| `world_clear_biome_remap(world)` | 自 API 1.178 起，如果表是由本插件设置的，则恢复真实群系。需要 `virtual`，不需要 `world_write`。 | |
 
 ### 虚空伤害 {#void-damage}
 

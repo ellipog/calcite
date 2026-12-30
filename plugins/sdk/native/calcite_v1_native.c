@@ -4928,6 +4928,22 @@ int32_t calcite_v1_id_translation_key(uint64_t ctx, uint64_t entry, uint8_t* out
     return t->id_translation_key(t->host, ctx, entry, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 611u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_set_biome_remap) + sizeof(t->world_set_biome_remap) || t->world_set_biome_remap == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_set_biome_remap(t->host, ctx, world, pairs_ptr, pairs_len);
+}
+
+int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 612u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_clear_biome_remap) + sizeof(t->world_clear_biome_remap) || t->world_clear_biome_remap == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_clear_biome_remap(t->host, ctx, world);
+}
+
 int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out) {
     const CalciteHostV1* t = calcite_v1_table;
     if (t == NULL || t->fn_count <= 1501u || (size_t)t->struct_size < offsetof(CalciteHostV1, command_add) + sizeof(t->command_add) || t->command_add == NULL) {

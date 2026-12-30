@@ -922,6 +922,43 @@ int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* 
 
 結果: [`handle:entity`](README.md#handles). 予約したエンティティです。後で出現が拒否されると、このハンドルは無効になることがあります。
 
+## world_set_biome_remap
+
+選択したワールドで、パケット内のバイオームIDだけを置き換え、プレイヤーに別のバイオームを見せます。表はティックバリアで適用され、そこのチャンクを持つプレイヤーに `chunks_biomes` で送信されます。すべてのペアは同時に適用されるため、2つのバイオームを入れ替えられます。同じ `from_id` が複数ある場合は最後のものが有効です。表はワールドごとに1つだけです。新しい表は、別のプラグインのものも含めて前の表を置き換えます。置き換えられたプラグインには通知されず、その表は戻りません。保存されたチャンクは変更されず、表は所有プラグインのアンロードまたは無効化時に解除されます。空のバッファ、または何も変えないバッファは、このプラグインの表を解除します。変更のたびに、そこにいる各プレイヤーへ持っているすべてのチャンクのバイオームを送信するため、毎ティック変更しないでください。プレイヤーから33チャンクより遠いチャンクは、再送されるまで以前のバイオームのままになることがあります。`pairs` が 65,536 バイトを超える場合、8 バイトの倍数でない場合、範囲外のバイオームIDを含む場合は `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 611 | 1.178 | global, server, live | `virtual` | `virtual` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 読み込み済みのワールド。 |
+| `pairs` | `bytes` | ランタイムバイオームIDのリトルエンディアン `[u32 from_id, u32 to_id]` ペア列。最大 8,192 ペアです。IDは `id_resolve` が返すハンドルの下位 32 ビットです。 |
+
+成功時は 0 を返します。
+
+## world_clear_biome_remap
+
+このプラグインが `world_set_biome_remap` で選択したワールドに設定したバイオームの表をティックバリアで解除し、そこのチャンクを持つプレイヤーに本来のバイオームを送り直します。別のプラグインの表は残ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 612 | 1.178 | global, server, live | `virtual` | `virtual` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 読み込み済みのワールド。 |
+
+成功時は 0 を返します。
+
 ## world_look
 
 ロード済みワールドの一部分を読み取ります。この呼び出しとそれ以前の呼び出しがしたことも含みます。`time` には、従っている時計があればその名前の `clock`、その時計のティック数 `time`（時計がなければ 0）、止まっているなら `paused`、進む速さの `rate`、`game_time`、昼夜が動かない場合の `fixed`、空が明るくて眠れない場合の `bright` があります。`weather` には `raining`、`thundering` と、晴れ `clear`、雨 `rain`、雷 `thunder` が続く残りのティック数があります。`rules` にはサーバーのゲームルールがあり、オンとオフのものは byte です。`settings` には `dimension_type`、`seed`、`difficulty`、`hardcore`、`pvp`、`spawning`、`sea_level`、`logical_height`、`scale`、`ambient_light`、`sky_light`、`ceiling`、`flat`、構造物が生成される場合に 1 になる `autosave`、`view_distance`、`simulation_distance`、`structures`、雨が降りうる場合に 1 になる `weather`、`world_open` に渡された `made` と `without`（なければ 0）があります。`spawning` には、自然にスポーンするなら 1 になる `monsters` と `animals`、プレイヤー1人あたりの上限 `limits` と、何ティックごとに増えるかの `every` があり、`monster`、`creature`、`ambient`、`axolotls`、`underground_water_creature`、`water_creature`、`water_ambient` の順に並びます。`ticks` には、サーバーのティックの速さ `rate`、`frozen` か `sprinting` か、残りの `steps` と `sprint`、最近のティックにかかった時間 `times` とその平均 `average`（ナノ秒）があります。`raids` には `raids` があり、それぞれ番号 `raid`、`started`、`ongoing`、`victory`、`loss`、`stopped` のどれかの `status`、`ticks`、`omen`、`waves` のうち出てきた数 `spawned`、`pos`、`heroes` の UUID、`raiders` のハンドル、その体力の合計 `health` を持ちます。`battle` には、ドラゴン戦のあるワールドなら、`killed`、`previously_killed`、`dragon` の UUID、出口のポータルの場所 `portal`、復活の段階 `stage`（0 から 4）、まだ出ていない `gateways` の数、復活させる `crystals` の UUID があります。どちらにもプレイヤーの画面に出るボスバー `bar` があり、その `title`、番号の `color` と `style`、`flags`（空を暗くする 1、音楽の 2、霧の 4 の合計）、`visible`、`progress`、見ている `players` の UUID を持ちます。`border` には `buffer` を超えた 1 ブロックごとの `damage`、`warning_distance`、ティック単位の `warning_time` があります。`spawn` には `pos`、`yaw`、`pitch` があり、ワールドに設定されていなければ、生成器が置く Y である `height` だけがあります。`spawn` の `first` は、プレイヤーが最初に来るワールドかどうかです。`generator` には、データパックのディメンションと同じ形でワールドの `type` と `generator` を持つ `stem`、`seed`、`structures`、サーバー自身が作るワールドなら 1 の `server` が入ります。`chunks` にはロード済みのチャンク `loaded` と、ロードしたままにするチャンク `forced` が `x & 0xFFFFFFFF | z << 32` の形で入ります。ほかの部分には `bad_argument` を返します。

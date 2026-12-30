@@ -49,6 +49,7 @@
 module server.level
 
 import world.damage.{VoidRule}
+import world.biome_palette.{BiomeContainer}
 import world.environment.{Reading as EnvReading, find as find_attribute}
 import registry.codecs.{environment_attributes}
 import world.hopper_reach.{CartSlots, HopperWorld, Shearable, Wearer}
@@ -79,7 +80,7 @@ import server.i18n.{Locale, Searcher}
 import server.search_wait.{SearchLog}
 import server.pool_use.{TickWaits, WAIT_GENERATOR, WAIT_LIGHT, WAIT_READ, WAIT_REGION_SYNC, WaitTimes}
 import server.pregen.{Holds}
-import server.sending.{ChunkReveal, Compressed, Hiding, PendingChunk, SectionReveal, compact_sky, encode_chunk_packet, section_reveal, side_sky}
+import server.sending.{ChunkReveal, Compressed, Hiding, PendingChunk, SectionReveal, compact_sky, encode_chunk_packet_remapped, section_reveal, side_sky}
 import server.entity_io.{EntityDone, EntityFlush, EntityGate, EntityJobs}
 import server.holding.{PASSED}
 import storage.chunk.{Blending, ChunkData, ChunkRest, HeldStart, PackedRest, RestStore, Retrogen, SavedTick, StructureIndex, Upgrade, held_start, packed_block_entities, packed_block_entity_stubs, packed_block_entity_at, piece_box}
@@ -2744,7 +2745,7 @@ impl Kept {
             if defer_encode {
                 return ChunkPacket.PendingShared { pending: pend.copy(), key: k, version: self.version }
             }
-            let bytes = encode_chunk_packet(pend.value.pos, pend.value.chunk.value, pend.value.light.copy(), pend.value.block_entities.copy(), pend.value.hiding.copy())
+            let bytes = encode_chunk_packet_remapped(pend.value.pos, pend.value.chunk.value, pend.value.light.copy(), pend.value.block_entities.copy(), pend.value.hiding.copy(), pend.value.biome_remap.copy())
             return ChunkPacket.Shared { packet: bytes, key: k, version: self.version }
         }
         return ChunkPacket.Plain(List<u8>())
@@ -2766,7 +2767,7 @@ impl Kept {
             if defer_encode {
                 return ChunkPacket.PendingRef(pend)
             }
-            let bytes = encode_chunk_packet(pend.value.pos, pend.value.chunk.value, pend.value.light.copy(), pend.value.block_entities.copy(), pend.value.hiding.copy())
+            let bytes = encode_chunk_packet_remapped(pend.value.pos, pend.value.chunk.value, pend.value.light.copy(), pend.value.block_entities.copy(), pend.value.hiding.copy(), pend.value.biome_remap.copy())
             return ChunkPacket.Plain(bytes)
         }
         return ChunkPacket.Plain(List<u8>())
@@ -4754,9 +4755,21 @@ struct ReadySlot {
     chunks: List<i64> = List<i64>()
 }
 
+// How many far chunks' biomes are kept before those no player has any more are looked for.
+const FAR_BIOMES: usize = 2048
+
 pub struct Level {
     /// Applied at the barrier. Goes away when this level unloads.
     pub void_rule: VoidRule = VoidRule()
+    /// Packet-only biome ID remap table owned by a plugin (`none` when inactive). Never mutates chunks or disk saves.
+    pub biome_remap: Shared<List<u32>>? = none
+    /// ID of the plugin that currently owns `biome_remap`.
+    pub biome_remap_owner: String = String()
+    /// Generation (`reload_epoch`) of the plugin instance that currently owns `biome_remap`.
+    pub biome_remap_owner_gen: u64 = 0
+    /// Lightweight biome containers retained for saved far chunks whose bodies were released on send.
+    far_biomes: Map<i64, List<BiomeContainer>> = Map<i64, List<BiomeContainer>>()
+    far_biomes_limit: usize = FAR_BIOMES
     env_owner: Shared<u8> = Shared(0u8)
     pub custom_block_entities: Shared<PluginRegistries>? = none
     /// The signals plugins' live instances set for their blocks, until each or its chunk goes:
@@ -25617,9 +25630,9 @@ impl Level {
                     if defer_encode {
                         self.columns.live_chunks[idx].share()
                         let snap = Shared(self.columns.live_chunks[idx].copy_to_read())
-                        pending_made = some(PendingChunk { pos: pos, chunk: snap, light: light, block_entities: infos, hiding: hiding })
+                        pending_made = some(PendingChunk { pos: pos, chunk: snap, light: light, block_entities: infos, hiding: hiding, biome_remap: self.biome_remap.copy() })
                     } else {
-                        made = some(chunk_packet(pos, self.columns.live_chunks[idx], light, infos, hiding))
+                        made = some(chunk_packet(pos, self.columns.live_chunks[idx], light, infos, hiding, self.biome_remap.copy()))
                     }
                 } else {
                     let hiding = if let Body.Saved(_) = self.columns.slots[k] { self.hiding_for(pos) } else { none }
@@ -25628,25 +25641,26 @@ impl Level {
                     match self.columns.slots[k] {
                         Body.Saved(s) => {
                             if defer_encode {
-                                pending_made = some(PendingChunk { pos: pos, chunk: s.chunk.copy(), light: light, block_entities: infos, hiding: hiding })
+                                pending_made = some(PendingChunk { pos: pos, chunk: s.chunk.copy(), light: light, block_entities: infos, hiding: hiding, biome_remap: self.biome_remap.copy() })
                             } else {
-                                made = some(chunk_packet(pos, s.chunk.value, light, infos, hiding))
+                                made = some(chunk_packet(pos, s.chunk.value, light, infos, hiding, self.biome_remap.copy()))
                             }
                         },
                         Body.Flat => {
                             if let (chunk, hides) = flat_hidden {
                                 let lit = if self.flat_around(pos) { flat.light() } else { light }
                                 if defer_encode {
-                                    pending_made = some(PendingChunk { pos: pos, chunk: chunk, light: lit, block_entities: [], hiding: some(hides) })
+                                    pending_made = some(PendingChunk { pos: pos, chunk: chunk, light: lit, block_entities: [], hiding: some(hides), biome_remap: self.biome_remap.copy() })
                                 } else {
-                                    made = some(chunk_packet(pos, chunk.value, lit, [], some(hides)))
+                                    made = some(chunk_packet(pos, chunk.value, lit, [], some(hides), self.biome_remap.copy()))
                                 }
-                            } else if not self.flat_around(pos) {
+                            } else if not self.flat_around(pos) or self.biome_remap != none {
                                 if let f = self.columns.flat {
+                                    let lit = if self.flat_around(pos) { flat.light() } else { light }
                                     if defer_encode {
-                                        pending_made = some(PendingChunk { pos: pos, chunk: Shared(f.chunk.copy()), light: light, block_entities: [] })
+                                        pending_made = some(PendingChunk { pos: pos, chunk: Shared(f.chunk.copy()), light: lit, block_entities: [], biome_remap: self.biome_remap.copy() })
                                     } else {
-                                        made = some(chunk_packet(pos, f.chunk, light, [], none))
+                                        made = some(chunk_packet(pos, f.chunk, lit, [], none, self.biome_remap.copy()))
                                     }
                                 }
                             }
@@ -25674,6 +25688,14 @@ impl Level {
                 self.release(k)
                 return ChunkPacket.Plain(p)
             }
+            if self.biome_remap != none {
+                if let f = self.columns.flat {
+                    if defer_encode {
+                        return ChunkPacket.Pending(PendingChunk { pos: pos, chunk: Shared(f.chunk.copy()), light: flat.light(), block_entities: [], biome_remap: self.biome_remap.copy() })
+                    }
+                    return ChunkPacket.Plain(chunk_packet(pos, f.chunk, flat.light(), [], none, self.biome_remap.copy()))
+                }
+            }
             return ChunkPacket.Plain(flat.chunk_packet(pos.x, pos.z))
         }
         if self.far.contains(k) {
@@ -25681,17 +25703,24 @@ impl Level {
             var pending_far: PendingChunk? = none
             let hiding = if let Body.Saved(_) = self.far[k].body { self.hiding_for(pos) } else { none }
             self.packet_hidden(hiding != none)
+            var saved_biomes: List<BiomeContainer>? = none
             match self.far[k].body {
                 Body.Saved(s) => {
+                    if self.biome_remap != none {
+                        saved_biomes = some(s.chunk.value.biome_containers())
+                    }
                     let saved = if let r = s.rest { r.block_entities() } else { List<Tag>() }
                     let infos = self.infos(ordered_block_entity_map(saved, s.map_order.copy()), s.chunk.value)
                     if defer_encode {
-                        pending_far = some(PendingChunk { pos: pos, chunk: s.chunk.copy(), light: s.saved_light(), block_entities: infos, hiding: hiding })
+                        pending_far = some(PendingChunk { pos: pos, chunk: s.chunk.copy(), light: s.saved_light(), block_entities: infos, hiding: hiding, biome_remap: self.biome_remap.copy() })
                     } else {
-                        packet = some(chunk_packet(pos, s.chunk.value, s.saved_light(), infos, hiding))
+                        packet = some(chunk_packet(pos, s.chunk.value, s.saved_light(), infos, hiding, self.biome_remap.copy()))
                     }
                 },
                 _ => {},
+            }
+            if let sb = saved_biomes {
+                self.far_biomes.insert(k, sb)
             }
             self.free_far(k)
             if let pend = pending_far {
@@ -25707,9 +25736,17 @@ impl Level {
             _ = self.edges_owed.remove(k)
             _ = self.reveals.remove(k)
             if defer_encode {
-                return ChunkPacket.Pending(PendingChunk { pos: pos, chunk: chunk, light: flat.light(), block_entities: [], hiding: some(hides) })
+                return ChunkPacket.Pending(PendingChunk { pos: pos, chunk: chunk, light: flat.light(), block_entities: [], hiding: some(hides), biome_remap: self.biome_remap.copy() })
             }
-            return ChunkPacket.Plain(chunk_packet(pos, chunk.value, flat.light(), [], some(hides)))
+            return ChunkPacket.Plain(chunk_packet(pos, chunk.value, flat.light(), [], some(hides), self.biome_remap.copy()))
+        }
+        if self.biome_remap != none {
+            if let f = self.columns.flat {
+                if defer_encode {
+                    return ChunkPacket.Pending(PendingChunk { pos: pos, chunk: Shared(f.chunk.copy()), light: flat.light(), block_entities: [], biome_remap: self.biome_remap.copy() })
+                }
+                return ChunkPacket.Plain(chunk_packet(pos, f.chunk, flat.light(), [], none, self.biome_remap.copy()))
+            }
         }
         return ChunkPacket.Plain(flat.chunk_packet(pos.x, pos.z))
     }
@@ -32714,21 +32751,120 @@ impl Level {
         self.block_ticks.schedule_moved(ticks.filter(|t| not self.change_guarded(t.x + dx, t.y + dy, t.z + dz)), dx, dy, dz)
     }
 
+    /// Installs a packet-level biome ID remap table owned by `owner` at `owner_gen` and invalidates
+    /// cached chunk packets so subsequent sends (and codec-worker dedup lookups) encode with the new map.
+    pub fn set_biome_remap(mut self, owner: own String, owner_gen: u64, remap: own List<u32>) {
+        self.biome_remap_owner = owner
+        self.biome_remap_owner_gen = owner_gen
+        if let now = self.biome_remap {
+            if now.value == remap { return }
+        }
+        self.biome_remap = some(Shared(remap))
+        self.clear_packets()
+    }
+
+    /// Clears the active packet-level biome remap, invalidating cached chunk packets. Returns
+    /// true when a remap was active and cleared.
+    pub fn clear_biome_remap(mut self) -> bool {
+        if self.biome_remap == none {
+            return false
+        }
+        self.biome_remap = none
+        self.biome_remap_owner = String()
+        self.biome_remap_owner_gen = 0
+        self.clear_packets()
+        return true
+    }
+
+    /// Clears the active biome remap only when owned by `owner`. Returns true when cleared.
+    pub fn clear_biome_remap_owned_by(mut self, owner: String) -> bool {
+        if self.biome_remap == none or self.biome_remap_owner != owner {
+            return false
+        }
+        return self.clear_biome_remap()
+    }
+
+    /// Clears all retained far chunk biome containers.
+    pub fn clear_far_biomes(mut self) {
+        self.far_biomes.clear()
+        self.far_biomes_limit = FAR_BIOMES
+    }
+
+    /// Whether so many far chunks' biomes are kept that those no player has any more should go.
+    pub fn far_biomes_due(self) -> bool {
+        return self.far_biomes.len() > self.far_biomes_limit
+    }
+
+    /// Number of retained far chunk biome container entries.
+    pub fn far_biomes_len(self) -> usize {
+        return self.far_biomes.len()
+    }
+
+    /// Drops retained biome containers for far chunks that are no longer tracked by any player or
+    /// have since been promoted into `columns.slots`.
+    pub fn retain_far_biomes(mut self, tracked: Set<i64>) {
+        if self.far_biomes.is_empty() { return }
+        var stale = List<i64>()
+        for (k, _) in self.far_biomes {
+            if not tracked.contains(k) or self.columns.slots.contains(k) {
+                stale.push(k)
+            }
+        }
+        for k in stale {
+            _ = self.far_biomes.remove(k)
+        }
+        // Looked through again only once twice as many are kept, not at each barrier.
+        self.far_biomes_limit = (self.far_biomes.len() * 2usize).max(FAR_BIOMES)
+    }
+
+    pub fn flat_biome_bytes(self) -> List<u8>? {
+        return match self.columns.flat {
+            some(f) => some(f.chunk.biome_bytes()),
+            none => none,
+        }
+    }
+
+    pub fn has_far(self, pos: ChunkPos) -> bool {
+        return self.far.contains(pos.pack())
+    }
+
+    pub fn insert_far_saved_for_test(mut self, pos: ChunkPos, saved: own SavedChunk) {
+        self.far.insert(pos.pack(), Far { owner: 0, body: Body.Saved(saved) })
+    }
+
     /// The chunk at `pos`'s biomes as `ClientboundChunksBiomesPacket.ChunkBiomeData` sends them:
-    /// each section's, from the bottom, as `PalettedContainer.write` writes them (CAL-165).
+    /// each section's, from the bottom, as `PalettedContainer.write` writes them (CAL-165), with
+    /// any active packet-level biome remap applied.
     pub fn biome_bytes(self, pos: ChunkPos) -> List<u8>? {
         let k = pos.pack()
         if let idx = self.columns.live_idx.get(k) {
-            return some(self.columns.live_chunks[idx].biome_bytes())
+            return some(if let r = self.biome_remap { self.columns.live_chunks[idx].biome_bytes(r.value) } else { self.columns.live_chunks[idx].biome_bytes() })
         }
-        return match self.columns.slots[k] {
-            Body.Saved(s) => some(s.chunk.value.biome_bytes()),
-            Body.Flat => match self.columns.flat {
-                some(f) => some(f.chunk.biome_bytes()),
-                none => none,
-            },
-            Body.Loading => none,
+        if self.columns.slots.contains(k) {
+            return match self.columns.slots[k] {
+                Body.Saved(s) => some(if let r = self.biome_remap { s.chunk.value.biome_bytes(r.value) } else { s.chunk.value.biome_bytes() }),
+                Body.Flat => match self.columns.flat {
+                    some(f) => some(if let r = self.biome_remap { f.chunk.biome_bytes(r.value) } else { f.chunk.biome_bytes() }),
+                    none => none,
+                },
+                Body.Loading => none,
+            }
         }
+        if self.far.contains(k) {
+            return match self.far[k].body {
+                Body.Saved(s) => some(if let r = self.biome_remap { s.chunk.value.biome_bytes(r.value) } else { s.chunk.value.biome_bytes() }),
+                _ => none,
+            }
+        }
+        if let containers = self.far_biomes.find(k) {
+            var out = List<u8>()
+            let remap = if let r = self.biome_remap { r.value.copy() } else { List<u32>() }
+            for c in containers {
+                c.write_remapped(mut out, remap)
+            }
+            return some(out)
+        }
+        return none
     }
 
     pub fn plugin_biome_count(self) -> u32 {
@@ -36551,6 +36687,7 @@ impl Level {
     // it brought, if it's back, isn't saved, as the level's copy is.
     fn drop_far(mut self, k: i64) {
         let f = self.far.remove(k) else return
+        _ = self.far_biomes.remove(k)
         self.columns.note_arrived(k)
         match f.body {
             Body.Loading => self.far_loads.insert(f.owner, (self.far_loads.get(f.owner) ?? 1) - 1),
@@ -37778,7 +37915,7 @@ fn a_saved_flat_chunk_sends_light_without_a_watch() {
             level.light_data.insert(k, FastLight.from_compact(CompactLight.of(want.copy())))
         }
         let ChunkPacket.Plain(bytes) = level.packet(pos, flat, false) else panic("expected a plain packet")
-        assert(bytes == chunk_packet(pos, saved, want.copy(), [], none))
+        assert(bytes == chunk_packet(pos, saved, want.copy(), [], none, none))
         let ChunkPacket.Pending(p) = level.packet_deferred(pos, flat, false) else panic("expected a deferred packet")
         assert(p.light == want and p.chunk.value.biome_at(0, -64, 0) == 1)
     }
@@ -50368,8 +50505,8 @@ fn uncover_offsets() -> List<(i32, i32, i32)> {
     return out
 }
 
-fn chunk_packet(pos: ChunkPos, chunk: Chunk, light: own LightData, block_entities: own List<BlockEntityInfo>, hiding: own Hiding?) -> List<u8> {
-    return encode_chunk_packet(pos, chunk, light, block_entities, hiding)
+fn chunk_packet(pos: ChunkPos, chunk: Chunk, light: own LightData, block_entities: own List<BlockEntityInfo>, hiding: own Hiding?, biome_remap: own Shared<List<u32>>?) -> List<u8> {
+    return encode_chunk_packet_remapped(pos, chunk, light, block_entities, hiding, biome_remap)
 }
 
 // Every state of each block `names` names that `codec` has, in order; a name it hasn't is

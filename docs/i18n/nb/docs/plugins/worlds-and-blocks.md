@@ -208,6 +208,8 @@ Kallene som endrer dem, kjører i den globale instansen på en hvilken som helst
 | `world_set_difficulty(world, difficulty)` | 0 for fredelig, 1 for lett, 2 for normal eller 3 for vanskelig. | `bad_argument` for et annet tall. |
 | `world_set_time(world, ticks)` | Stiller standardklokken til verdenen. Fra da av har verdenen sin egen tid, som `/time` kjørt i den også flytter. | `bad_argument` for et negativt antall tick. `unsupported` for en verden uten klokke. |
 | `world_set_weather(world, weather, ticks)` | 0 for klart vær, 1 for regn eller 2 for torden, så lenge som `ticks` angir. Utløser `"weather_change"`. | `bad_argument` for et annet tall eller en varighet under 1. `unsupported` for en verden uten vær. |
+| `world_set_biome_remap(world, pairs)` | Siden API 1.178: viser spillere andre biomer uten å endre lagrede chunks. `pairs` er little-endian `u32`-par, ID-en til en biom og den som vises i stedet, opptil 65 536 byte. En ny tabell erstatter den gamle i verdenen, også en annen plugins. Krever `virtual`, ikke `world_write`. | `bad_argument` for feil lengde, for mange byte eller en ID utenfor gyldig område. |
+| `world_clear_biome_remap(world)` | Siden API 1.178: viser de ekte biomene igjen hvis det var denne pluginen som satte tabellen. Krever `virtual`, ikke `world_write`. | |
 
 ### Skade fra tomrommet {#void-damage}
 

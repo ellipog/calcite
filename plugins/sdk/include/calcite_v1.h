@@ -3321,7 +3321,9 @@ typedef struct CalciteHostV1 {
     int32_t (*block_check)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t* out);
     int32_t (*item_compost_chance)(void* host, uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t state, double* out);
     int32_t (*id_translation_key)(void* host, uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_611[890];
+    int32_t (*world_set_biome_remap)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
+    int32_t (*world_clear_biome_remap)(void* host, uint64_t ctx, uint64_t world);
+    void* reserved_613[888];
     int32_t (*command_add)(void* host, uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
     int32_t (*command_remove)(void* host, uint64_t ctx, uint64_t command);
     int32_t (*player_run_command)(void* host, uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -6566,6 +6568,24 @@ CALCITE_V1_IMPORT("item_compost_chance") int32_t calcite_v1_item_compost_chance(
  * nothing, and `wrong_phase` during the load. (ID 610)
  */
 CALCITE_V1_IMPORT("id_translation_key") int32_t calcite_v1_id_translation_key(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
+/* Shows players other biomes in the selected world by replacing biome IDs in packets only. The
+ * table applies from the tick barrier and is sent with `chunks_biomes` to players who have chunks
+ * there. All pairs apply at once, so two biomes can be swapped. Where a `from_id` is given more
+ * than once, the last one counts. A world has one table: a new one replaces the old one, even
+ * another plugin's, which isn't told and doesn't get its table back. Saved chunks never change,
+ * and the table goes when its plugin unloads or is disabled. An empty buffer, or one that changes
+ * nothing, clears this plugin's table. Each change sends every player there the biomes of all the
+ * chunks they have, so don't make one every tick. Chunks more than 33 chunks from the player can
+ * keep the biomes they were sent with until they are sent again. Returns `bad_argument` when
+ * `pairs` is over 65,536 bytes, isn't a multiple of 8 bytes or names an out-of-range biome ID. (ID
+ * 611)
+ */
+CALCITE_V1_IMPORT("world_set_biome_remap") int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
+/* Clears the biome table this plugin set with `world_set_biome_remap` on the selected world at the
+ * tick barrier, and sends the real biomes to players who have chunks there. Another plugin's table
+ * stays. (ID 612)
+ */
+CALCITE_V1_IMPORT("world_clear_biome_remap") int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
 /* Registers a command, as `command_register` does, once the plugin has loaded. Players have it in
  * the commands they're sent next, by the next tick. If the call faults, it isn't registered. A
  * plugin can have 4096 commands. (ID 1501)
