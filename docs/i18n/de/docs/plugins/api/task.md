@@ -112,7 +112,7 @@ Ergebnis: `u32`. Die Anzahl abgebrochener Aufgaben.
 
 ## task_schedule_until_leave
 
-Plant eine einmalige oder wiederkehrende Aufgabe für einen Spieler, eine Entität oder einen Chunk. Ein regionales Handle ist bis zur Barriere vorläufig. Verschwindet der Besitzer bei ausstehender Aufgabe, ist unter demselben Handle ein einmaliger globaler Aufruf von `on_leave` für den nächsten Aufgabentick vorgesehen. Es gelten die üblichen Regeln für Zeitbudget und Abbruch. Ein globaler Besitzer führt zu `bad_argument`. Erscheint eine vorläufige Entität nie, gilt sie nach 600 Ticks als verschwunden.
+Plant eine einmalige oder wiederkehrende Aufgabe für einen Spieler, eine Entität oder einen Chunk. Ein regionales Handle ist bis zur Barriere vorläufig. Verschwindet der Besitzer bei ausstehender Aufgabe, ist unter demselben Handle ein einmaliger globaler Aufruf von `on_leave` für den nächsten Aufgabentick vorgesehen. Es gelten die üblichen Regeln für Zeitbudget und Abbruch. Ein globaler Besitzer führt zu `bad_argument`. Erscheint eine vorläufige Entität nie, gilt sie nach 600 Ticks als verschwunden. Ist der Chunk einer einmaligen Aufgabe zum Ausführungszeitpunkt noch nicht vollständig geladen, bleibt sie ausstehend und läuft später. Bei `task_schedule` entfällt sie.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

@@ -5508,7 +5508,8 @@ CALCITE_V1_IMPORT("live_trial_spawner") int32_t calcite_v1_live_trial_spawner(ui
  * provisional until the barrier. If the owner leaves while the task is pending, the task keeps its
  * handle and is due to run `on_leave` once globally on the next task tick. The usual budget and
  * cancellation rules apply. A global owner gives `bad_argument`. A provisional entity that never
- * appears counts as gone after 600 ticks. (ID 556)
+ * appears counts as gone after 600 ticks. A one-shot whose chunk isn't fully loaded when it's due
+ * stays pending and runs late, where `task_schedule` drops it. (ID 556)
  */
 CALCITE_V1_IMPORT("task_schedule_until_leave") int32_t calcite_v1_task_schedule_until_leave(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
 

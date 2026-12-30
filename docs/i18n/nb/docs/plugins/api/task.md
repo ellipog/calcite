@@ -112,7 +112,7 @@ Resultat: `u32`. Antall avbrutte oppgaver.
 
 ## task_schedule_until_leave
 
-Planlegger en engangsoppgave eller en gjentakende oppgave for en spiller, en entitet eller en chunk. Et regionalt handle er foreløpig fram til barrieren. Hvis eieren forsvinner mens oppgaven venter, beholder den handlet og skal kjøre `on_leave` én gang globalt i neste oppgavetick. De vanlige reglene for tidsbudsjett og avbrudd gjelder. En global eier gir `bad_argument`. En foreløpig entitet som aldri dukker opp, regnes som borte etter 600 tick.
+Planlegger en engangsoppgave eller en gjentakende oppgave for en spiller, en entitet eller en chunk. Et regionalt handle er foreløpig fram til barrieren. Hvis eieren forsvinner mens oppgaven venter, beholder den handlet og skal kjøre `on_leave` én gang globalt i neste oppgavetick. De vanlige reglene for tidsbudsjett og avbrudd gjelder. En global eier gir `bad_argument`. En foreløpig entitet som aldri dukker opp, regnes som borte etter 600 tick. Hvis chunken til en engangsoppgave ikke er helt lastet inn når den skal kjøre, blir oppgaven stående og kjører senere. Med `task_schedule` faller den bort.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

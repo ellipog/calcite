@@ -112,7 +112,7 @@ Wynik: `u32`. Liczba anulowanych zadań.
 
 ## task_schedule_until_leave
 
-Planuje zadanie jednorazowe lub cykliczne dla gracza, bytu lub chunka. Uchwyt regionalny jest tymczasowy do chwili zatwierdzenia na barierze. Gdy właściciel zniknie w trakcie oczekiwania, zadanie zachowuje uchwyt, a serwer planuje jedno globalne wywołanie `on_leave` na następny tick zadań. Obowiązują zwykłe zasady dotyczące limitu czasu i anulowania. Właściciel globalny powoduje błąd `bad_argument`. Jeśli tymczasowy byt w ogóle się nie pojawi, po 600 tickach jest uznawany za utracony.
+Planuje zadanie jednorazowe lub cykliczne dla gracza, bytu lub chunka. Uchwyt regionalny jest tymczasowy do chwili zatwierdzenia na barierze. Gdy właściciel zniknie w trakcie oczekiwania, zadanie zachowuje uchwyt, a serwer planuje jedno globalne wywołanie `on_leave` na następny tick zadań. Obowiązują zwykłe zasady dotyczące limitu czasu i anulowania. Właściciel globalny powoduje błąd `bad_argument`. Jeśli tymczasowy byt w ogóle się nie pojawi, po 600 tickach jest uznawany za utracony. Jeśli chunk zadania jednorazowego nie jest w pełni wczytany w chwili wykonania, zadanie czeka i wykona się później, a `task_schedule` je odrzuca.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

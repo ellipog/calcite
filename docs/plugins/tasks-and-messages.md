@@ -58,9 +58,11 @@ A plugin can have up to 65,536 tasks. A task scheduled in a region is committed 
 
 In API `1.159` and later, use `calcite.kit.schedule_until_leave` to get a callback when a player logs out, an entity disappears or unloads, or a chunk unloads. With two `@task` parts, `schedule_until_leave(ctx, TaskOn.Player(p), 20, 0, Ready.callback(), Left.callback(), captures)` schedules `Ready` to run after 20 ticks with a `RegionCtx`. You can also dispatch the callback numbers yourself in `on_call`.
 
-If the owner leaves while a committed task is waiting for its first or next run, the task becomes a global one-shot with the same handle. Cleanup runs no plugin code. `on_leave` (`Left` here) is due on the next task tick with the original `captures` and a `GlobalCtx` without region access. The usual tick budget applies. You can still cancel the task.
+If the owner leaves while a committed task is waiting for its first or next run, the task becomes a global one-shot with the same handle. Cleanup runs no plugin code. `on_leave` (`Left` here) is due on the next task tick with the original `captures` and a `GlobalCtx` without region access. The usual tick budget applies. You can still cancel the task. The player's session records are gone by then, a player handle you kept gives `stale_handle`, and the same player may already be back. Put what you need in `captures`, with a token for each reservation and not only the UUID.
 
-The host gives a newly attached owner 600 ticks to appear. If a provisional entity never appears, its committed task then treats it as gone. Moving between regions, temporarily having no region and pausing for client configuration do not count as leaving. The host never calls `on_leave` if scheduling fails, a one-shot finishes normally, the task is cancelled, the call rolls back, the barrier rejects the task or the plugin is unloaded or replaced.
+The host gives a newly attached owner 600 ticks to appear. If a provisional entity never appears, its committed task then treats it as gone. Moving between regions, temporarily having no region and pausing for client configuration do not count as leaving. The host never calls `on_leave` if scheduling fails, a one-shot finishes normally, the task is cancelled, the call rolls back, the barrier rejects the task or the plugin is unloaded or replaced. A server stop runs neither callback, so clean up what you saved in `on_unload` or at the next load. A hot restart keeps the task.
+
+A one-shot that's due while its chunk isn't fully loaded stays pending and runs late. With `task_schedule` it's lost.
 
 | Call | Does | Fails with |
 | --- | --- | --- |

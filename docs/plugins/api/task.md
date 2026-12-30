@@ -112,7 +112,7 @@ Result: `u32`. How many tasks were canceled.
 
 ## task_schedule_until_leave
 
-Schedules a one-shot or repeating task for a player, entity or chunk. A regional handle is provisional until the barrier. If the owner leaves while the task is pending, the task keeps its handle and is due to run `on_leave` once globally on the next task tick. The usual budget and cancellation rules apply. A global owner gives `bad_argument`. A provisional entity that never appears counts as gone after 600 ticks.
+Schedules a one-shot or repeating task for a player, entity or chunk. A regional handle is provisional until the barrier. If the owner leaves while the task is pending, the task keeps its handle and is due to run `on_leave` once globally on the next task tick. The usual budget and cancellation rules apply. A global owner gives `bad_argument`. A provisional entity that never appears counts as gone after 600 ticks. A one-shot whose chunk isn't fully loaded when it's due stays pending and runs late, where `task_schedule` drops it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

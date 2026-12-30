@@ -112,7 +112,7 @@ Resultat: `u32`. Antalet avbrutna uppgifter.
 
 ## task_schedule_until_leave
 
-Schemalägger en engångsuppgift eller en återkommande uppgift för en spelare, en entitet eller en chunk. Ett regionalt handtag är preliminärt fram till barriären. Om ägaren försvinner medan uppgiften väntar behåller den handtaget och ska köra `on_leave` en gång globalt vid nästa uppgiftstick. Vanliga regler för tidsbudget och avbrott gäller. En global ägare ger `bad_argument`. En preliminär entitet som aldrig dyker upp räknas som försvunnen efter 600 tickar.
+Schemalägger en engångsuppgift eller en återkommande uppgift för en spelare, en entitet eller en chunk. Ett regionalt handtag är preliminärt fram till barriären. Om ägaren försvinner medan uppgiften väntar behåller den handtaget och ska köra `on_leave` en gång globalt vid nästa uppgiftstick. Vanliga regler för tidsbudget och avbrott gäller. En global ägare ger `bad_argument`. En preliminär entitet som aldrig dyker upp räknas som försvunnen efter 600 tickar. Om chunken för en engångsuppgift inte är helt inläst när den ska köras ligger uppgiften kvar och körs senare. Med `task_schedule` försvinner den.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

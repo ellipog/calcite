@@ -112,7 +112,7 @@ Resultado: `u32`. Cuántas tareas se cancelaron.
 
 ## task_schedule_until_leave
 
-Programa una tarea de una sola ejecución o periódica para un jugador, una entidad o un chunk. El identificador regional es provisional hasta la barrera. Si el propietario se va mientras la tarea está pendiente, esta conserva su identificador y programa una única llamada global a `on_leave` para el siguiente tick de tareas. Se aplican las reglas habituales de presupuesto y cancelación. Un propietario global da `bad_argument`. Una entidad provisional que no llega a aparecer se da por desaparecida al cabo de 600 ticks.
+Programa una tarea de una sola ejecución o periódica para un jugador, una entidad o un chunk. El identificador regional es provisional hasta la barrera. Si el propietario se va mientras la tarea está pendiente, esta conserva su identificador y programa una única llamada global a `on_leave` para el siguiente tick de tareas. Se aplican las reglas habituales de presupuesto y cancelación. Un propietario global da `bad_argument`. Una entidad provisional que no llega a aparecer se da por desaparecida al cabo de 600 ticks. Si el chunk de una tarea de una sola ejecución no está cargado del todo cuando le toca, la tarea queda pendiente y se ejecuta más tarde, mientras que `task_schedule` la descarta.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

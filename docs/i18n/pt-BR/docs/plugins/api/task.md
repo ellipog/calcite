@@ -112,7 +112,7 @@ Resultado: `u32`. Quantas tarefas foram canceladas.
 
 ## task_schedule_until_leave
 
-Agenda uma tarefa única ou periódica para um jogador, uma entidade ou um chunk. O identificador regional é provisório até a barreira. Se o dono sair enquanto a tarefa estiver pendente, ela mantém o identificador e agenda uma única chamada global a `on_leave` para o próximo tick de tarefas. Valem as regras normais de orçamento e cancelamento. Um dono global resulta em `bad_argument`. Uma entidade provisória que nunca aparece é considerada ausente após 600 ticks.
+Agenda uma tarefa única ou periódica para um jogador, uma entidade ou um chunk. O identificador regional é provisório até a barreira. Se o dono sair enquanto a tarefa estiver pendente, ela mantém o identificador e agenda uma única chamada global a `on_leave` para o próximo tick de tarefas. Valem as regras normais de orçamento e cancelamento. Um dono global resulta em `bad_argument`. Uma entidade provisória que nunca aparece é considerada ausente após 600 ticks. Se o chunk de uma tarefa única não estiver totalmente carregado na hora, ela fica pendente e roda mais tarde, enquanto `task_schedule` a descarta.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
