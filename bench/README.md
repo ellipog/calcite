@@ -386,7 +386,7 @@ These print their results, or write them where they're told. None is recorded in
 | [`crafting_lookup_bench.calx`](../src/rig/crafting_lookup_bench.calx) | Crafting recipe lookups (`world.crafting.find`) across vanilla 26.4.1 recipes for non-matching and shaped grids |
 | [`mob_farm_bench.calx`](../src/rig/mob_farm_bench.calx) | Server tick times, packet and movement digests in a walled pen with a player, live mobs and configurable cramming damage |
 | [`mob_ai_bench.calx`](../src/rig/mob_ai_bench.calx) | The tick with a field of mobs, without a plugin and with one running their AI |
-| [`mob_pen_bench.calx`](../src/rig/mob_pen_bench.calx) | The tick with 100 to 300 cows, piglins, zombified piglins, villagers, axolotls or hoglins crowded in a small pen |
+| [`mob_pen_bench.calx`](../src/rig/mob_pen_bench.calx) | The tick with 100 to 300 cows, piglins, zombified piglins, villagers, baby villagers, axolotls or hoglins crowded in a small pen |
 | [`player_move_bench.calx`](../src/rig/player_move_bench.calx) | Time per move with no plugin, an idle listener, a handler that reads the mover or one that lists all players, with empty or full inventories |
 | [`slot_event_bench.calx`](../src/rig/slot_event_bench.calx) | Time per `player_slot_change` event with an idle listener across 10 to 200 online players |
 | [`entity_data_bench.calx`](../src/rig/entity_data_bench.calx) | The tick as 25 players in a crowd of 50 to 150 start or stop sneaking, without a plugin and with one that has a custom item |
