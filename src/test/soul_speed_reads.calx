@@ -1,0 +1,114 @@
+module test.soul_speed_reads
+
+// What a player's Soul Speed boots ask each tick, and at each block they come to, reads no other
+// player but those who ride with them. Three players in the boots walk on and off soul soil, then
+// two share a boat. Every packet is the same as when every player of the level is read.
+
+import protocol.ids.{packet_names}
+import protocol.play.{ServerboundClientTickEnd, ServerboundMovePlayerPos}
+import protocol.state.{Bound, State}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, Vanilla, answer, hex, load_vanilla_data, one_player, packet, stopped}
+
+const NAMES: [str; 3] = ["West", "Near", "East"]
+
+struct Part {
+    sent: List<String>
+    read: u64
+}
+
+struct Run {
+    rig: Rig
+    names: List<String>
+    read0: u64 = 0
+}
+
+impl Run {
+    fn part(mut self) -> Part {
+        var sent = List<String>()
+        for c in 0..NAMES.len() {
+            for (id, body) in self.rig.clients[c].play_bytes.replace(List<(i32, List<u8>)>()) ?? List<(i32, List<u8>)>() {
+                let name = self.names[usize.wrap(id)].copy()
+                // Chunks come as the workers have them ready, in no fixed order.
+                if name != "keep_alive" and name != "level_chunk_with_light" {
+                    sent.push("{NAMES[c]} {name} {hex(body)}")
+                }
+            }
+        }
+        let read = self.rig.server.copy_players_read
+        let out = Part { sent: sent, read: read - self.read0 }
+        self.read0 = read
+        return out
+    }
+
+    fn told(mut self, command: String, want: str) {
+        let said = answer(mut self.rig, command.copy())
+        assert(said.contains(want), "{command}: {said}")
+    }
+}
+
+fn ran(v: Vanilla, rsa: RsaKey, everyone: bool) -> List<Part> {
+    var made = one_player(v, rsa, "soul-speed-reads-{everyone}", String(NAMES[0]), true, some(100)).0
+    made.server.copy_reads_all = everyone
+    for i in 1..NAMES.len() {
+        _ = made.join(String(NAMES[i]), some(100 + i32.wrap(i) * 60))
+    }
+    var r = Run { rig: made, names: packet_names(State.Play, Bound.Clientbound) }
+    for line in ["gamerule random_tick_speed 0", "gamerule advance_time false", "gamerule advance_weather false", "gamerule spawn_mobs false", "gamemode survival @a", "fill 2 -61 -8 6 -61 8 soul_soil", "item replace entity @a armor.feet with diamond_boots[enchantments=\{soul_speed:3,frost_walker:2\}]"] {
+        r.rig.console(String(line))
+    }
+    for c in 0..NAMES.len() {
+        r.rig.console("tp {NAMES[c]} 0.5 -60 {c * 3}.5")
+        r.rig.tick()
+        r.rig.accept_pending(c)
+    }
+    r.rig.tick_n(3)
+    for c in 0..NAMES.len() {
+        r.rig.clients[c].play_bytes = some(List<(i32, List<u8>)>())
+    }
+    r.read0 = r.rig.server.copy_players_read
+    var parts = List<Part>()
+
+    // On to the soul soil and off it again.
+    for step in 1..41 {
+        let x = 0.5 + f64(if step <= 20 { step } else { 40 - step }) * 0.2
+        for c in 0..NAMES.len() {
+            r.rig.send(c, packet(ServerboundMovePlayerPos { x: x, y: -60.0, z: f64.nearest(c * 3) + 0.5, flags: 1u8 }, State.Play))
+            r.rig.send(c, packet(ServerboundClientTickEnd {}, State.Play))
+        }
+        r.rig.tick()
+    }
+    parts.push(r.part())
+
+    r.rig.console(String("summon oak_boat 4.5 -60 12.5 \{Tags:[\"boat\"]\}"))
+    r.told(String("ride West mount @e[tag=boat,limit=1]"), "started riding")
+    r.told(String("ride Near mount @e[tag=boat,limit=1]"), "started riding")
+    r.rig.tick_n(8)
+    parts.push(r.part())
+    for c in 0..NAMES.len() {
+        assert(not r.rig.clients[c].closed, "{NAMES[c]} was disconnected")
+    }
+    stopped(mut r.rig)
+    return parts
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let few = ran(v, rsa, false)
+    let every = ran(v, rsa, true)
+    for i in 0..few.len() {
+        for k in 0..few[i].sent.len().max(every[i].sent.len()) {
+            let a = if k < few[i].sent.len() { few[i].sent[k].copy() } else { String("nothing") }
+            let b = if k < every[i].sent.len() { every[i].sent[k].copy() } else { String("nothing") }
+            assert(a == b, "part {i}, packet {k}:\n{a}\n{b}")
+        }
+    }
+    let particles = few[0].sent.filter(|s| s.contains("level_particles")).len()
+    assert(particles > 0, "nobody's boots threw up particles")
+    assert(few[0].sent.any(|s| s.contains("update_attributes")), "nobody's boots changed their speed")
+    assert(few[0].read == 0, "{few[0].read} players read with nobody riding")
+    assert(every[0].read > 0, "nobody read with every player asked for")
+    assert(few[1].read > 0 and few[1].read < every[1].read, "{few[1].read} players read of {every[1].read} with two in a boat")
+    println("ok")
+}
