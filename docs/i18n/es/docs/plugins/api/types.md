@@ -1174,6 +1174,47 @@ Los dos valores especiales de `ticks` en `server_pause_hold`.
 | `release` | 0 | Retira la petición de este plugin. |
 | `until_released` | 4294967295 | Se mantiene hasta que el plugin la retire. |
 
+### NetPayloadKind
+
+Motivo de la llamada de red. Las versiones posteriores pueden añadir más casos, pero una entrada que ya tiene uno de ellos lo conserva.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `task_start` | 1 | Empieza una tarea de configuración. La entrada enumera los canales anunciados por el cliente, separados por bytes NUL. |
+| `task_reply` | 2 | Una tarea de configuración recibe el canal como cadena del protocolo seguida de los datos. |
+| `login_declined` | 3 | El cliente rechazó una consulta de inicio de sesión. La entrada está vacía. |
+| `login_reply` | 4 | El cliente respondió a una consulta de inicio de sesión. La respuesta puede estar vacía. |
+| `config_payload` | 5 | Un canal recibió datos durante la configuración fuera de la tarea en curso de su propietario. |
+| `play_payload` | 6 | Un canal recibió datos durante el juego. |
+
+### SoundFlag
+
+De qué se compone `flags` de `SoundOptions`. Un conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `seed` | 1 | Usa `seed`, incluido el cero. |
+| `inline` | 2 | Envía la definición completa, incluso si el cliente conoce el sonido por un ID. |
+| `range` | 4 | Usa `range`. Requiere `inline`. |
+
+### StatisticEdit
+
+Cambio directo de una estadística de un jugador.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `set` | 1 | Sustituye el contador por un valor no negativo. |
+| `increase` | 2 | Suma una cantidad positiva. |
+| `decrease` | 3 | Resta una cantidad positiva. |
+
+### LootAdd
+
+De qué se compone `flags` en `loot_table_add`. Un conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `data_packs` | 1 | Añade los grupos también donde la tabla viene de uno de los paquetes de datos del mundo. |
+
 ## Disposiciones {#layouts}
 
 Las disposiciones son registros fijos little-endian, iguales en C, Calx y WASM. Los desplazamientos y tamaños se expresan en bytes.
@@ -1994,3 +2035,81 @@ Participación de un asaltante en las incursiones de su mundo. 32 bytes, con ali
 | `leader` | `u32` | 20 | 1 si dirige esta oleada. Un capitán de patrulla no siempre dirige una oleada. |
 | `active` | `u32` | 24 | 1 si su incursión está en marcha. Sigue siendo 1 un rato después de terminar, y es 0 mientras el centro de la incursión no está cargado. |
 | `can_join` | `u32` | 28 | 1 si la criatura admite el reclutamiento. También cuentan la salud, el tiempo de inactividad y la posición. |
+
+### BlockConditions
+
+Estado, bioma y clima de un bloque cargado. 24 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | Identificador de la entrada del registro del bioma determinado para este bloque exacto. |
+| `temperature` | `f32` | 8 | Temperatura tras aplicar el modificador del bioma y el ajuste de altura según el nivel del mar de este mundo. |
+| `downfall` | `f32` | 12 | Precipitación propia del mismo bioma, independiente del tiempo actual. |
+| `state` | `u32` | 16 | El ID del estado del bloque en tiempo de ejecución. |
+| `suffocating` | `u32` | 20 | 1 si el bloque causa asfixia aquí, 0 en caso contrario. Una caja de shulker debe tener la tapa cerrada. |
+
+### LiveRayHit
+
+Un impacto del segmento con un bloque o un fluido. 48 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `x` | `f64` | 0 | Coordenada X del impacto. |
+| `y` | `f64` | 8 | Coordenada Y del impacto. |
+| `z` | `f64` | 16 | Coordenada Z del impacto. |
+| `block_x` | `i32` | 24 | Coordenada X de la celda. |
+| `block_y` | `i32` | 28 | Coordenada Y de la celda. |
+| `block_z` | `i32` | 32 | Coordenada Z de la celda. |
+| `side` | `u32` | 36 | El lado con el que se topó (0 abajo, 1 arriba, 2 norte, 3 sur, 4 oeste, 5 este). |
+| `fluid` | `u32` | 40 | 1 para un fluido, 0 para un bloque. |
+| `inside` | `u32` | 44 | 1 si el punto situado a una milésima del recorrido original está dentro de la forma, y 0 en caso contrario. Con 1, ese punto es el impacto devuelto. |
+
+### WorldVoid
+
+Daño del vacío a los seres vivos de un mundo cargado. 16 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `offset` | `f64` | 0 | Altura relativa al límite inferior de construcción. Los valores negativos sitúan el umbral por debajo de ese límite. El valor predeterminado es -64. Solo se recibe daño por debajo del umbral. |
+| `amount` | `f32` | 8 | Daño por golpe antes de aplicar las reglas habituales. Con cero se omite el golpe. |
+| `enabled` | `u32` | 12 | 1 si la regla está activa, 0 en caso contrario. |
+
+### SoundOptions
+
+Ajustes opcionales de variante, codificación y alcance del sonido. Deja en cero los campos que no uses. 16 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `seed` | `i64` | 0 | Con el bit 1, usa esta semilla, incluso si vale cero, sin consumir la secuencia aleatoria del mundo. |
+| `range` | `f32` | 8 | Con el bit 4, radio finito y no negativo en bloques. Requiere el bit 2. |
+| `flags` | `u32` | 12 | Bits de `SoundFlag`: 1 para la semilla, 2 para enviar la definición completa incluso con un ID conocido y 4 para un alcance fijo. Los demás bits no son válidos. |
+
+### LiveProjectile
+
+Estado actual del proyectil. Los campos sin uso valen cero. Los valores con signo se devuelven tal como están guardados, incluso los contadores inusuales. 48 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `owner_most` | `u64` | 0 | 64 bits superiores del UUID del dueño. `flags & 1` indica que hay dueño incluso si el UUID es todo ceros. |
+| `owner_least` | `u64` | 8 | 64 bits inferiores del UUID del dueño. |
+| `base_damage` | `f64` | 16 | Daño base de flechas normales y espectrales. |
+| `grounded_ticks` | `i32` | 24 | Contador de desaparición de las flechas y los tridentes clavados. Puede reiniciarse y no mide la edad. |
+| `glow_ticks` | `i32` | 28 | Duración del brillo de una flecha espectral en ticks. |
+| `family` | `u32` | 32 | 1 flecha, 2 flecha espectral, 3 tridente, 4 objeto lanzado (incluidos anzuelos y cohetes), 5 bola de fuego (incluidas balas). Las versiones posteriores pueden añadir familias. |
+| `flags` | `u32` | 36 | 1 tiene dueño, 2 se alejó del dueño, 4 disparado, 8 clavado (flechas y tridentes), 16 crítico (solo flechas). |
+| `pickup` | `i32` | 40 | Recogida de flechas y tridentes. 0 nunca, 1 permitida, 2 solo en creativo. |
+| `pierce` | `i32` | 44 | Nivel de perforación de flechas normales y espectrales. |
+
+### LiveArrowEdit
+
+Cambios seleccionados en una flecha normal o espectral. Los valores sin seleccionar se ignoran. 32 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `base_damage` | `f64` | 0 | Valor finito entre 0 y 2147483647, ambos incluidos. |
+| `fields` | `u32` | 8 | Combina 1 recogida, 2 crítico, 4 perforación, 8 daño base y 16 duración del brillo. Selecciona al menos uno y no actives otros bits. |
+| `pickup` | `i32` | 12 | 0 nunca, 1 permitida, 2 solo en creativo. |
+| `critical` | `u32` | 16 | 0 desactivado, 1 activado. |
+| `pierce` | `i32` | 20 | Nivel de perforación de 0 a 127. |
+| `glow_ticks` | `i32` | 24 | Duración en ticks mayor o igual que cero, solo en flechas espectrales. |
+| `reserved` | `u32` | 28 | Debe valer cero aunque se ignoren otros campos. |

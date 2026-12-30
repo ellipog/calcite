@@ -201,6 +201,25 @@ fn store_group(settings: mut Section, name: String, values: Section) -> String !
 
 `get_bools` lê um vetor de booleanos e `get_numbers` um de inteiros ou números de ponto flutuante. Um único valor do tipo errado faz a leitura falhar. `fill_defaults` completa os valores padrão que faltam, inclusive dentro das tabelas. Os vetores existentes ficam intactos. Para combinar camadas, chame `set_defaults` com os valores que devem prevalecer e depois `fill_defaults` com os seguintes. `get_defaults()` devolve uma cópia independente dos valores padrão, inclusive os ocultos pelas configurações em uso.
 
+Em um vetor misto, `array(path)` escolhe o vetor inteiro do arquivo, mesmo que esteja vazio. Se a chave não existir ou o valor for de outro tipo, usa o vetor padrão ou retorna `none` se não houver um. `array_or(path, fallback)` usa a lista indicada no lugar dos padrões da configuração. Se você omitir a lista, usa `[]`. `is_array(path)` só consulta os padrões se a chave não existir no arquivo. Caminhos inválidos ou que passam por um escalar continuam gerando erro.
+
+Este exemplo mantém os tamanhos de onda de 1 a 64. Com `waves.sizes = [4, "8", false, 0, 4]`, retorna `[4, 8, 4]`.
+
+```calx
+import calcite.configuration.{Section}
+
+fn wave_sizes(settings: Section) -> List<i64> ! String {
+    let values = try settings.array("waves.sizes") else return []
+    return values.i64s().filter(|n| n >= 1 and n <= 64)
+}
+```
+
+Os métodos de `ConfigArray` pulam entradas incompatíveis, mantêm a ordem e as repetições e não tentam usar os padrões de novo. `strings()` aceita strings, números e booleanos. `bools()` aceita booleanos e as strings exatas `"true"` e `"false"`. `sections()` seleciona apenas tabelas.
+
+`i8s()`, `i16s()`, `i32s()` e `i64s()` verificam o intervalo do texto decimal, inclusive com dígitos do plano multilíngue básico (BMP). Reduzir a largura de um inteiro preserva os bits menos significativos. Em `i8s()`, 128 vira −128 e `"128"` é ignorado. Números de ponto flutuante são truncados em direção a zero e limitados aos extremos do intervalo. NaN vira zero. Para obter 8 ou 16 bits, a conversão de ponto flutuante passa por `i32` e mantém os bits menos significativos. `f32s()` e `f64s()` aceitam texto numérico, NaN e infinitos. Verifique se os valores são finitos quando necessário.
+
+`utf16_units()` aceita strings de uma única unidade UTF-16 e extrai os 16 bits menos significativos dos números convertidos para `i32`. O resultado contém valores `u16`. Edite a lista independente `items` e grave-a no instantâneo com `settings.set(path, Toml.Array(values.items))`.
+
 Use `get_rgb` para ler uma cor de 24 bits como inteiro. Em uma tabela com `x`, `y` e `z`, `get_block_pos` exige inteiros de 32 bits com sinal e `get_vector` aceita números finitos. `get_location` também exige o nome do mundo em `world`. Os ângulos `yaw` e `pitch` são dados em graus e valem zero por padrão. Os valores padrão podem preencher campos individuais. Um ajuste ausente retorna `none`. Um ajuste incompleto ou de tipo incorreto gera um erro.
 
 ```toml
