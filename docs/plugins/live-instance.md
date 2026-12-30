@@ -359,7 +359,9 @@ Use `edit` (`live_spawner_edit`) or `edit_cart` (`live_cart_spawner_edit`) on th
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Add one, drop a stack, take one away. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Put it somewhere, move it as far as blocks let it, set its velocity, take it to another world. |
 | `live_entity_set` | Sets one number of it, by a `LIVE_FIELD_*`: health in half hearts, fire in ticks, fall distance in blocks and so on. |
-| `live_entity_get` | Reads `LIVE_FIELD_FISHING_MAX_DISTANCE` on a fishing hook or one of the motion fields below. For other values see `live_entity` and `live_entity_read`. |
+| `live_entity_get` | Reads `LIVE_FIELD_FISHING_MAX_DISTANCE` on a fishing hook, one of the motion fields below or [what a mob is doing](entities.md#mob-states). For other values see `live_entity` and `live_entity_read`. |
+| `live_mob_link`, `live_mob_link_set` | The entity a mob keeps to or is after: what a frog's tongue goes for, the llama ahead or behind in a caravan, the fish a school follows, a mob's target, whom each of a wither's heads is after. |
+| `live_mob_spot`, `live_mob_spot_set` | The block a mob keeps in mind: an allay's jukebox, where a bat flies, a dolphin's treasure. [Mob states](entities.md#mob-states) has types for these. |
 | `live_entity_read`, `live_entity_write` | Its saved data, read and merged as `/data` does. Slower than the others. |
 | `live_entity_kept`, `live_entity_keep` | The plugin's own data on an entity, any entity, saved with it. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Hurt it, do what follows from an attack, give or take an effect, send its event to clients, swing its arm. |
@@ -367,6 +369,7 @@ Use `edit` (`live_spawner_edit`) or `edit_cart` (`live_cart_spawner_edit`) on th
 | `live_entity_hurt_animation` | Shows the hit immediately without damage. Takes the same arguments as `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Riding, who rides, where a rider sits. |
 | `live_raider`, `live_raider_join`, `live_raider_leave` | Check `raid_status` before using the raid ID. Leave one raid before joining another. Pass false to `live_raider_leave` to keep a raid nearby from taking the raider back. A protection rule at the raider or the raid center can refuse the change. |
+| `live_raids`, `live_raid_heroes`, `live_raid_set` | The raids of a world, who fought in one, and its omen level or number of waves. `Raids` in `calcite.raids` finds one by ID or by place. A protection rule at the raid center can refuse a change. |
 | `live_entity_stack`, `live_entity_stack_set` | What it holds, wears or is, by a `LIVE_SLOT_*`. `LIVE_SLOT_ITEM` reads or replaces the whole stack, including its components. A frame or a small or large fireball takes one item. Clearing a fireball restores a fire charge. Clearing the pickup stack of an arrow or trident restores its default. An item display keeps its other settings. This slot never opens a vehicle inventory. Before 1.93 it reached only dropped items and plugin types. Others give `bad_argument`, and so do other thrown items. A trident in flight keeps the loyalty and glint it was thrown with. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | What clients are told of it: synced values, data as they start to see it, a spawn packet of the mod's own, synced values on entities that aren't the plugin's. |
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Its box, a block it goes through, and what the blocks it's in do to it. |

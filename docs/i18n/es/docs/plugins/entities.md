@@ -261,6 +261,73 @@ Usa `BeeTimers.read` y `BeeEdit` con las abejas. Asignar `true` a `nectar` pone 
 | `MobTimer` | `live_mob_timer` | `live_mob_timer_set` |
 | `BeeTimers` | `live_bee_timers` | `live_bee_timers_edit` |
 
+## Estados de los mobs {#mob-states}
+
+Desde la API 1.175, `calcite.mob_states` lee y cambia lo que hacen los mobs. El acceso y la protección funcionan como en los [temporizadores de criaturas](#mob-timers). Un cambio actúa al instante, como si lo hiciera la propia IA del mob. Con la IA activada, el siguiente tick puede volver a cambiarlo. Un mob con `NoAI` mantiene su postura, pero sus contadores siguen corriendo. En este ejemplo, un panda se sienta y estornuda más o menos medio segundo después.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.mob_states.{PandaEdit, PandaState}
+
+pub fn sneeze_soon(ctx: LiveCtx, panda: Entity) ! AbiError {
+    let now = try PandaState.read(ctx, panda)
+    if now.rolling or now.sneezing { return }
+    let edit = PandaEdit { sitting: some(true), sneezing: some(true), sneeze_ticks: some(10) }
+    try edit.apply(ctx, panda)
+}
+```
+
+`PandaEdit` y `FoxEdit` solo cambian los campos que elijas. Pasa a `MobState` un `LIVE_FIELD_*` de la tabla. Por ejemplo, `MobState.turn(ctx, cat, LIVE_FIELD_LYING, true)` hace que un gato se tumbe. `is_on` lee si algo está activado y `count` lee un número.
+
+| Mob | Leer y cambiar | Solo leer |
+| --- | --- | --- |
+| Panda | `PandaState`, `PandaEdit` | |
+| Zorro | `FoxState`, `FoxEdit` | |
+| Sniffer | `SnifferState` | |
+| Gólem de cobre | `GolemState` | `LIVE_FIELD_SHEARABLE` |
+| Llama | `Caravan` | `LIVE_FIELD_MAX_TEMPER` |
+| Allay | `AllayDance` | |
+| Murciélago | `bat_flight`, `fly_bat`, `LIVE_FIELD_RESTING` | |
+| Delfín | `dolphin_treasure`, `lead_dolphin` | |
+| Rana | `frog_tongue`, `aim_frog_tongue` | |
+| Gato | `LIVE_FIELD_LYING`, `LIVE_FIELD_HEAD_UP` | |
+| Lobo | `LIVE_FIELD_INTERESTED` | `LIVE_FIELD_WET` |
+| Caballo, burro, mula, caballo no muerto | `LIVE_FIELD_REARING` | `LIVE_FIELD_MAX_TEMPER` |
+| Oso polar | `LIVE_FIELD_REARING` | |
+| Camello | `LIVE_FIELD_DASHING` | `LIVE_FIELD_MAX_TEMPER` |
+| Nautilo | `LIVE_FIELD_DASHING` | |
+| Ajolote | `LIVE_FIELD_PLAYING_DEAD` | |
+| Lavagante | `LIVE_FIELD_SHIVERING` | |
+| Tortuga | | `LIVE_FIELD_GOING_HOME`, `LIVE_FIELD_LAYING_EGG` |
+| Bacalao, salmón, pez tropical | | `School` |
+| Oveja, mooshroom, ciénago, gólem de nieve | | `LIVE_FIELD_SHEARABLE` |
+| Cubo de azufre | | `LIVE_FIELD_SHEARABLE`, `LIVE_FIELD_CAN_EXPLODE` |
+| Cualquier mob | `LIVE_FIELD_AGGRESSIVE` | `mob_target`, `LIVE_FIELD_GONE_IN_PEACEFUL` |
+| Enderman | `LIVE_FIELD_SCREAMING`, `LIVE_FIELD_STARED_AT` | |
+| Guardián | `Laser` | `LIVE_FIELD_MOVING` |
+| Evocador | `Spell`, `wololo_target`, `set_wololo_target` | |
+| Ilusionista | `Spell` | |
+| Bruja | `LIVE_FIELD_DRINKING_TICKS` | `LIVE_FIELD_DRINKING` |
+| Bruja, illagers, devastador | `LIVE_FIELD_CELEBRATING`, `LIVE_FIELD_TICKS_OUTSIDE_RAID` | |
+| Piglin | `dance_piglin`, `stop_piglin`, `LIVE_FIELD_DANCE_TICKS`, `LIVE_FIELD_CHARGING` | |
+| Saqueador, vex, ghast | `LIVE_FIELD_CHARGING` | |
+| Wither | `WitherHead`, `LIVE_FIELD_PORTALS` | |
+| Crepitante | | `LIVE_FIELD_ACTIVE` |
+
+Un panda deja de rodar a los 32 ticks y solo come mientras está sentado y sostiene algo. Un zorro con IA y sin un objetivo vivo deja de agazaparse y de ladear la cabeza en su siguiente tick. Un ajolote con IA se hace el muerto durante 200 ticks. Un caballo sigue sobre las patas traseras hasta que desactivas `LIVE_FIELD_REARING`, alguien lo monta o se encabrita por sí solo. Activar `LIVE_FIELD_DASHING` inicia el tiempo de espera, pero no da impulso. Para eso usa `live_entity_motion`. `SnifferState.Digging` suelta una semilla a los 120 ticks. `GolemState` solo mueve los brazos de un gólem de cobre, no los objetos.
+
+Para bailar, un allay necesita su IA y un tocadiscos a menos de 10 bloques. No hace falta que el tocadiscos esté sonando. `AllayDance.start` da `bad_argument` para cualquier otro bloque y `conflict` para un allay sin IA o en pánico. El allay para por sí solo cuando el tocadiscos deja de sonar, se rompe o queda demasiado lejos.
+
+`Caravan.join` saca a una llama de su caravana y la pone justo detrás de otra. Da `conflict` si ya hay una llama ahí y `bad_argument` si la caravana formaría un círculo. Si alguna de las llamas que cambian está protegida, no cambia nada. Unirse no pone a una llama en marcha. La que ya sigue a una caravana continúa detrás de la nueva mientras la primera llama lleve rienda.
+
+Un murciélago suele elegir otro bloque por sí solo, así que llama a `fly_bat` en cada tick para guiarlo. `aim_frog_tongue` solo apunta la lengua y no come nada. Un delfín al que dan de comer busca otro tesoro cuando se pone en marcha.
+
+El ataque de un guardián cuenta desde -10. Su láser se enciende en 0 y golpea en 80, o en 60 si es un guardián anciano. `Laser.set_ticks` adelanta o atrasa el ataque, y `Laser.turn` solo muestra u oculta el láser. Sin un objetivo, fijar los ticks o encender el láser da `conflict`. `LIVE_FIELD_DRINKING_TICKS` de una bruja solo puede cambiar mientras bebe.
+
+`Spell.show` levanta los brazos de un illager con el color del hechizo y no lanza nada. `set_wololo_target` admite una oveja viva y solo cuenta mientras el evocador lanza ese hechizo. Un piglin deja de bailar antes si encuentra algo contra lo que luchar. Las cabezas laterales de un wither disparan a quien les indiques mientras esté a la vista y a 30 bloques como máximo. La cabeza central vuelve al objetivo propio del wither en el siguiente tick.
+
+`mob_target` da none para un objetivo que el mob ya no puede atacar, como un jugador que ha pasado al modo creativo. Un wither solo atraviesa portales cuando activas `LIVE_FIELD_PORTALS`. No se guarda, así que vuelve a estar desactivado cuando el wither sale al otro lado.
+
 ## Llamadas {#calls}
 
 Todas las llamadas que reciben una entidad también pueden fallar con `stale_handle` para una que ya no existe y con `bad_handle` para un handle que no es de una entidad. Las llamadas que cambian algo requieren `world_write`, y una entidad que genera una llamada se puede cambiar más adelante en esa misma llamada.

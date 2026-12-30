@@ -997,7 +997,7 @@ Zahlenwert einer Entität. Schalter haben den Wert 0 oder 1. Entfernungen werden
 | `gliding` | 64 | Ob eine lebende Entität mit oder ohne Elytren gleitet. Kann ein Spieler im nächsten Tick nicht gleiten, beendet der Server den Gleitflug. |
 | `closed` | 65 | Ob Aufsteigen nur über `live_entity_ride` mit `force` oder über `/ride` möglich ist. Für eigene Entitäten des Plugins gilt das immer. Wird nicht gespeichert. |
 | `shaken` | 66 | Lässt ein Boot oder eine Lore wie nach einem Treffer wackeln. Dieser Schadenswert sinkt pro Tick um 1. Steigt er durch den nächsten Treffer über 40, zerbricht das Fahrzeug. |
-| `sitting` | 67 | Ob ein Wolf, eine Katze, ein Papagei oder ein Nautilus sitzt. |
+| `sitting` | 67 | Ob ein Wolf, eine Katze, ein Papagei oder ein Nautilus sitzt. Seit 1.175 auch, ob ein Fuchs oder ein Panda sitzt. |
 | `float_ticks` | 68 | Anzahl der Ticks, die ein Spieler selbst oder mit seinem gesteuerten Fahrzeug in der Luft schwebt. Nach mehr als 80 Ticks trennt der Server die Verbindung. Hält das Plugin den Spieler in der Luft, setze den Wert jeden Tick auf 0. |
 | `furnace_fuel` | 69 | Brennstoffvorrat einer Ofenlore in Ticks. |
 | `step_height` | 70 | Basiswert der Schritthöhe einer lebenden Entität in Blöcken. Wird gespeichert. |
@@ -1016,6 +1016,52 @@ Zahlenwert einer Entität. Schalter haben den Wert 0 oder 1. Entfernungen werden
 | `air_drag` | 83 | Nur lesbar. Anteil der vertikalen Geschwindigkeit, der in der Luft erhalten bleibt, bei Lebewesen einschließlich des aktuellen Widerstandsmodifikators. |
 | `default_gravity` | 84 | Nur lesbar. Schwerkraft in Blöcken pro Tick zum Quadrat, auch wenn sie abgeschaltet ist. Aktuelle Attributmodifikatoren und die geringere Schwerkraft einer Lore im Wasser zählen mit. |
 | `gravity` | 85 | Nur lesbar. Dieselbe Zahl oder 0, solange die Schwerkraft abgeschaltet ist. Effekte wie sanfter Fall zählen nicht mit. |
+| `interested` | 86 | Ob ein Fuchs oder ein Wolf den Kopf schief legt. Ein Fuchs mit KI und ohne lebendes Ziel hört im nächsten Tick damit auf. |
+| `crouching` | 87 | Ob sich ein Fuchs duckt. Mit KI und ohne lebendes Ziel hört er im nächsten Tick damit auf. |
+| `sleeping` | 88 | Ob ein Fuchs schläft. Mit KI wecken ihn Wasser, Gewitter oder ein Ziel. |
+| `pouncing` | 89 | Ob sich ein Fuchs auf Beute stürzt. Das ändert nur seine Haltung und lässt ihn nicht springen. |
+| `faceplanted` | 90 | Ob ein Fuchs mit dem Kopf im Schnee steckt. Mit KI befreit er sich nach etwa 2 Sekunden. |
+| `defending` | 91 | Ob ein Fuchs jemanden verteidigt, dem er vertraut. Das endet, sobald er sein Ziel verliert. |
+| `rolling` | 92 | Ob sich ein Panda rollt. Das dauert 32 Ticks und hört dann auf. |
+| `on_back` | 93 | Ob ein Panda auf dem Rücken liegt. |
+| `sneezing` | 94 | Ob ein Panda gleich niest. Mit 0 brichst du das ab und setzt `sneeze_ticks` auf 0. |
+| `sneeze_ticks` | 95 | Seit wie vielen Ticks ein Panda zum Niesen ansetzt, 0 bis 20. Solange `sneezing` an ist, niest er im Tick nach 20. |
+| `eating_ticks` | 96 | Seit wie vielen Ticks ein Panda frisst, 0 bis 32767, oder 0, wenn er nicht frisst. Sitzt er nicht oder hält er nichts, hört er im nächsten Tick auf. |
+| `unhappy_ticks` | 97 | Wie viele Ticks ein Panda noch den Kopf schüttelt, 0 bis 32767. |
+| `lying` | 98 | Ob eine Katze liegt. |
+| `head_up` | 99 | Ob eine Katze entspannt den Kopf hebt, wie kurz bevor sie sich auf ein Bett legt. |
+| `rearing` | 100 | Ob ein Pferd, ein Esel, ein Maultier, ein untotes Pferd oder ein Eisbär auf den Hinterbeinen steht. Ein Pferd bleibt aufgerichtet, bis du 0 schreibst, jemand aufsteigt oder es sich von selbst aufbäumt. |
+| `dashing` | 101 | Ob ein Kamel oder ein Nautilus losprescht. Mit 1 beginnt die Abklingzeit dafür, einen Schub bekommt das Tier nicht. |
+| `dancing` | 102 | Ob ein Hilfsgeist oder ein Piglin tanzt. Mit 0 hört er auf. Mit 1 tanzt ein Piglin, bis du ihn stoppst. Einen Hilfsgeist bringst du mit `live_mob_spot_set` und einem Plattenspieler zum Tanzen. |
+| `playing_dead` | 103 | Ob sich ein Axolotl tot stellt. Mit KI hält eine 1 für 200 Ticks an, wie nach einem Treffer. |
+| `shivering` | 104 | Ob ein Schreiter zittert und langsamer ist. Mit KI prüft er jeden Tick neu, worin er steht. |
+| `resting` | 105 | Ob eine Fledermaus hängt und ruht. Mit KI fliegt sie los, wenn kein fester Block über ihr ist. |
+| `sniffer_state` | 106 | Was ein Schnüffler tut: 0 nichts, 1 freut sich, 2 wittert, 3 schnüffelt, 4 sucht, 5 wühlt, 6 erhebt sich. Der Wechsel zu 1, 2, 3 oder 6 ist zu hören. Beim Wühlen fällt nach 120 Ticks ein Samen heraus. |
+| `golem_state` | 107 | Was ein Kupfergolem an einer Truhe tut: 0 nichts, 1 nimmt einen Gegenstand heraus, 2 findet keinen, 3 legt einen hinein, 4 hat keinen Platz dafür. |
+| `wet` | 108 | Nur lesbar. Ob ein Wolf nass ist, bis er sich trocken geschüttelt hat. |
+| `max_temper` | 109 | Nur lesbar. Das höchste Temperament, das ein Pferd, Kamel oder Lama dieser Art haben kann. Je näher das Tier diesem Wert ist, desto eher lässt es sich zähmen. |
+| `going_home` | 110 | Nur lesbar. Ob eine Schildkröte auf dem Weg zu ihrem Heimatstrand ist. |
+| `laying_egg` | 111 | Nur lesbar. Ob eine Schildkröte gerade gräbt, um ihre Eier abzulegen. |
+| `school_size` | 112 | Nur lesbar. Wie viele Fische der Schwarm zählt, den dieser Kabeljau, Lachs oder Tropenfisch anführt, ihn selbst eingeschlossen, sonst 1. |
+| `max_school_size` | 113 | Nur lesbar. Wie viele Fische dieser Art ein Schwarm haben kann. |
+| `shearable` | 114 | Nur lesbar. Ob eine Schere gerade etwas bewirken würde, bei Schaf, Mooshroom, Sumpfskelett, Schneegolem, Schwefelwürfel und Kupfergolem. |
+| `can_explode` | 115 | Nur lesbar. Ob ein Schwefelwürfel einen explosiven Block hält und noch nicht gezündet ist. |
+| `aggressive` | 116 | Ob ein Mob aggressiv ist, etwa während er angreift: Ein Zombie hebt die Arme, ein Skelett zielt. Mit KI ändert sein Angriff das wieder. |
+| `screaming` | 117 | Ob ein Enderman das Maul aufreißt und statt seiner üblichen Laute schreit. Mit KI ändert es sich, wenn er ein Ziel findet oder verliert. |
+| `stared_at` | 118 | Ob ein Enderman bemerkt hat, dass ihn ein Spieler anstarrt. Mit KI endet das, wenn er sein Ziel verliert. |
+| `charging` | 119 | Ob ein Plagegeist zustößt, ein Ghast gleich schießt oder ein Piglin oder Plünderer seine Armbrust spannt. Einschalten ändert nur das Aussehen des Mobs und startet keinen Angriff. |
+| `spell` | 120 | Der Zauber, den ein Magier oder ein Illusionist zeigt: 0 keiner, 1 Plagegeister beschwören, 2 Fangzähne, 3 ein Schaf rot färben, 4 verschwinden, 5 blenden. Gezaubert wird dabei nichts. Mit KI setzt ihn das Ende des nächsten Zaubers auf 0. |
+| `celebrating` | 121 | Ob eine Hexe, ein Illager oder ein Verwüster feiert, wie es Angreifer tun, wenn ein Dorf fällt. |
+| `laser` | 122 | Ob der Laser eines Wächters an ist. 1 richtet ihn auf das Ziel des Wächters und ergibt `conflict`, solange er keines hat. |
+| `portals` | 123 | Ob ein Wither durch Portale gehen kann. Das kann er nur, wenn du es einschaltest, und gespeichert wird es nicht. |
+| `drinking_ticks` | 124 | Wie viele Ticks eine Hexe noch an ihrem Trank trinkt, 0 bis 32767, oder 0, wenn sie nicht trinkt. Setzen ergibt `conflict`, solange sie nicht trinkt. |
+| `laser_ticks` | 125 | Seit wie vielen Ticks ein Wächter angreift, beginnend bei -10, und -10, wenn er nicht angreift. Sein Laser geht bei 0 an und trifft bei 80, bei einem Großwächter bei 60. Setzen ergibt `conflict`, solange er nicht angreift. |
+| `dance_ticks` | 126 | Wie viele Ticks ein Piglin noch tanzt. Mit 0 hört er auf, mit 2147483647 tanzt er, bis du ihn stoppst. |
+| `ticks_outside_raid` | 127 | Wie nah ein Angreifer daran ist, seinen Überfall zu verlassen, 0 bis 32767. Der Überfall zählt weiter, solange der Angreifer außerhalb eines Dorfs untätig ist, und lässt ihn bei 30 gehen. |
+| `gone_in_peaceful` | 128 | Nur lesbar. Ob der Schwierigkeitsgrad Friedlich einen Mob dieser Art entfernt. |
+| `moving` | 129 | Nur lesbar. Ob ein Wächter gerade irgendwohin schwimmt. |
+| `active` | 130 | Nur lesbar. Ob ein Knarz aktiv ist. Das wird er, sobald ihn ein Spieler in der Nähe angesehen hat. |
+| `drinking` | 131 | Nur lesbar. Ob eine Hexe einen Trank trinkt, auch im letzten Tick, wenn der Zähler schon auf null steht. |
 
 ### LiveSlot
 
@@ -1219,6 +1265,41 @@ Woraus `flags` von `loot_table_add` besteht. Eine Bitmenge.
 | Wert | Zahl | Bedeutung |
 | --- | --- | --- |
 | `data_packs` | 1 | Fügt die Pools auch dort hinzu, wo ein Datenpaket der Welt die Tabelle liefert. |
+
+### LiveMobLink
+
+Eine andere Entität, an die sich ein Mob hält oder hinter der er her ist, für `live_mob_link`.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `tongue_target` | 0 | Wonach die Zunge eines Froschs schnappt. |
+| `caravan_head` | 1 | Das Lama, dem dieses Lama folgt. |
+| `caravan_tail` | 2 | Nur lesbar. Das Lama, das diesem Lama folgt. |
+| `school_leader` | 3 | Nur lesbar. Der Fisch, dem dieser Kabeljau, Lachs oder Tropenfisch folgt. |
+| `target` | 4 | Nur lesbar. Hinter wem ein Mob her ist. |
+| `wololo_target` | 5 | Das Schaf, das ein Magier mit seinem Zauber rot färbt. |
+| `head_target` | 6 | Hinter wem der mittlere Kopf eines Withers her ist. Mit KI richtet ihn der nächste Tick wieder auf das eigene Ziel des Withers. |
+| `left_head_target` | 7 | Hinter wem der linke Kopf eines Withers her ist. Mit KI schießt der Kopf, solange das Ziel in Sicht und höchstens 30 Blöcke entfernt ist, sonst lässt er ab. |
+| `right_head_target` | 8 | Dasselbe für den rechten Kopf eines Withers. |
+
+### LiveMobSpot
+
+Ein Block, den sich ein Mob merkt, für `live_mob_spot`.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `jukebox` | 0 | Der Plattenspieler, zu dem ein Hilfsgeist tanzt. |
+| `flight` | 1 | Der Block, auf den eine Fledermaus zufliegt. Oft sucht sie sich von selbst einen anderen. |
+| `treasure` | 2 | Der Schatz, zu dem ein Delfin führt. Wird er gefüttert, sucht er beim Aufbruch einen neuen. |
+
+### LiveRaidCount
+
+Was `live_raid_set` an einem Überfall ändert.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `omen` | 0 | Seine Omenstufe, 0 bis 5. Über 1 gibt es eine Bonuswelle, und sobald sie gekommen ist, bleibt die Stufe über 1. |
+| `waves` | 1 | Wie viele Wellen er vor der Bonuswelle hat, 1 bis 32767 und nicht weniger, als schon gekommen sind. Eine Welle nach der siebten hat wenige oder keine Angreifer, ebenso die Bonuswelle danach. |
 
 ## Layouts {#layouts}
 
@@ -2201,3 +2282,25 @@ Zähler und Flags einer Biene vor dem nächsten Tick. 24 Byte, ausgerichtet auf 
 | `since_sting` | `i32` | 12 | Ticks seit dem Stich, von 0 bis 1200. |
 | `anger_ticks` | `i32` | 16 | Dauer der Wut in Ticks, mindestens null. Null beendet die Wut, und eine Biene mit KI gibt ihr Ziel im nächsten Tick auf. |
 | `fields` | `u32` | 20 | Bits 1 Ticks ohne Nektar setzen, 2 Wartezeit am Stock setzen, 4 Anzahl der Nutzpflanzen setzen, 8 Ticks seit dem Stich setzen, 16 Wut setzen, 32 Nektarstatus setzen, 64 trägt Nektar, 128 Stichstatus setzen, 256 hat gestochen. |
+
+### LiveRaid
+
+Ein Überfall in einer Welt. 64 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `ticks` | `i64` | 0 | Seit wie vielen Ticks er läuft. |
+| `id` | `i32` | 8 | Seine ID in seiner Welt. Auch null ist möglich. |
+| `raid_status` | `u32` | 12 | Ein `LiveRaidStatus`. |
+| `x` | `i32` | 16 | X seines Zentrums. |
+| `y` | `i32` | 20 | Y seines Zentrums. |
+| `z` | `i32` | 24 | Z seines Zentrums. |
+| `omen` | `i32` | 28 | Seine Omenstufe, 0 bis 5. |
+| `waves` | `i32` | 32 | Wie viele Wellen er vor der Bonuswelle hat. |
+| `spawned` | `i32` | 36 | Wie viele Wellen schon gekommen sind, die Bonuswelle eingeschlossen. |
+| `raiders` | `i32` | 40 | Wie viele Angreifer er hat. |
+| `heroes` | `i32` | 44 | Wie viele Spieler `live_raid_heroes` liefert. |
+| `health` | `f32` | 48 | Die Gesundheit seiner geladenen Angreifer zusammen. |
+| `started` | `u32` | 52 | 1, sobald seine ersten Wellen kommen. |
+| `active` | `u32` | 56 | 1, solange sein Zentrum geladen ist. |
+| `bonus` | `u32` | 60 | 1, wenn er eine Bonuswelle hat. |

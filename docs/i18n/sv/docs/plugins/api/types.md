@@ -997,7 +997,7 @@ Ett talfält för en entitet. Flaggor är 0 eller 1. Avstånd anges i block.
 | `gliding` | 64 | Om en levande entitet glider, med eller utan elytra. Servern stoppar en spelare som inte kan glida vid spelarens nästa tick. |
 | `closed` | 65 | Om ingenting kan sätta sig på den utom genom `live_entity_ride` med `force` eller `/ride`. Pluginens egna entiteter är alltid så. Sparas inte. |
 | `shaken` | 66 | En båt eller en minecart skakar som en som träffas gör, med den här skadan, som sjunker med 1 per tick: den går sönder när nästa träff tar skadan över 40. |
-| `sitting` | 67 | Om en varg, katt, papegoja eller nautilus är i sin sittande ställning. |
+| `sitting` | 67 | Om en varg, katt, papegoja eller nautilus är i sin sittande ställning. Sedan 1.175 även om en räv eller panda sitter. |
 | `float_ticks` | 68 | Hur många tickar en spelare har svävat i luften, ensam och på det som spelaren styr: servern kastar ut den som svävar längre än 80. Sätt 0 varje tick för en som hålls uppe. |
 | `furnace_fuel` | 69 | En ugn-minecarts bränsle, i tickar. |
 | `step_height` | 70 | Grundvärdet för en levande entitets attribut step height, i block. Sparas. |
@@ -1016,6 +1016,52 @@ Ett talfält för en entitet. Flaggor är 0 eller 1. Avstånd anges i block.
 | `air_drag` | 83 | Skrivskyddat. Andelen av den lodräta hastigheten som behålls i luften, inklusive den aktuella justeringen av luftmotstånd för levande varelser. |
 | `default_gravity` | 84 | Skrivskyddat. Tyngdaccelerationen i block per tick i kvadrat, även när tyngdkraften är avstängd. Aktuella attributmodifierare och det lägre värdet för en gruvvagn i vatten räknas med. |
 | `gravity` | 85 | Skrivskyddat. Samma tal, eller 0 så länge tyngdkraften är avstängd. Effekter som långsamt fall räknas inte med. |
+| `interested` | 86 | Om en räv eller varg lägger huvudet på sned. En räv med AI och utan ett levande mål slutar vid nästa tick. |
+| `crouching` | 87 | Om en räv hukar sig. Med AI och utan ett levande mål slutar den vid nästa tick. |
+| `sleeping` | 88 | Om en räv sover. Med AI väcks den av vatten, åskväder eller ett mål. |
+| `pouncing` | 89 | Om en räv kastar sig över ett byte. Det ändrar bara dess ställning och får den inte att hoppa. |
+| `faceplanted` | 90 | Om en räv sitter fast med huvudet i snön. Med AI kommer den loss efter ungefär 2 sekunder. |
+| `defending` | 91 | Om en räv försvarar någon den litar på. Det upphör när den förlorar sitt mål. |
+| `rolling` | 92 | Om en panda rullar. Det pågår i 32 tickar och tar sedan slut. |
+| `on_back` | 93 | Om en panda ligger på rygg. |
+| `sneezing` | 94 | Om en panda är på väg att nysa. Skriver du 0 avbryts det, och `sneeze_ticks` blir 0. |
+| `sneeze_ticks` | 95 | Hur många tickar en panda har varit på väg att nysa, 0 till 20. Medan `sneezing` är på nyser den vid ticken efter 20. |
+| `eating_ticks` | 96 | Hur många tickar en panda har ätit, 0 till 32767, eller 0 när den inte äter. Om den inte sitter, eller inte håller i något, slutar den vid nästa tick. |
+| `unhappy_ticks` | 97 | Hur många tickar till en panda skakar på huvudet, 0 till 32767. |
+| `lying` | 98 | Om en katt ligger ner. |
+| `head_up` | 99 | Om en katt kopplar av med höjt huvud, som precis innan den lägger sig på en säng. |
+| `rearing` | 100 | Om en häst, en åsna, en mula, en odöd häst eller en isbjörn står på bakbenen. En häst står kvar så tills du skriver 0, någon sätter sig på den eller den stegrar sig av sig själv. |
+| `dashing` | 101 | Om en kamel eller nautilus rusar framåt. Skriver du 1 börjar väntetiden till nästa rusning, men djuret får ingen knuff framåt. |
+| `dancing` | 102 | Om en allay eller piglin dansar. Skriver du 0 slutar den. Skriver du 1 dansar en piglin tills du stoppar den. `live_mob_spot_set` med en jukebox får en allay att börja. |
+| `playing_dead` | 103 | Om en axolotl spelar död. Skriver du 1 för en med AI pågår det i 200 tickar, som efter ett slag. |
+| `shivering` | 104 | Om en strider huttrar och går långsammare. Med AI kontrollerar den på nytt varje tick vad den står i. |
+| `resting` | 105 | Om en fladdermus hänger och vilar. Med AI flyger den iväg när det inte finns ett fast block ovanför den. |
+| `sniffer_state` | 106 | Vad en sniffer gör: 0 ingenting, 1 glädjer sig, 2 sniffar, 3 vädrar, 4 söker, 5 gräver, 6 reser sig upp. Det hörs när den övergår till 1, 2, 3 eller 6. När den gräver släpper den ett frö efter 120 tickar. |
+| `golem_state` | 107 | Vad en koppargolem gör vid en kista: 0 ingenting, 1 tar ut ett föremål, 2 hittar inget att ta, 3 lägger in ett föremål, 4 har inte plats för det. |
+| `wet` | 108 | Skrivskyddat. Om en varg är våt, tills den har skakat sig torr. |
+| `max_temper` | 109 | Skrivskyddat. Det högsta temperament som en häst, kamel eller lama av den sorten kan ha. Ju närmare det värdet, desto lättare låter djuret sig tämjas. |
+| `going_home` | 110 | Skrivskyddat. Om en sköldpadda är på väg till sin hemstrand. |
+| `laying_egg` | 111 | Skrivskyddat. Om en sköldpadda gräver för att lägga sina ägg. |
+| `school_size` | 112 | Skrivskyddat. Hur många fiskar det finns i stimmet som den här torsken, laxen eller tropiska fisken leder, den själv medräknad, eller 1. |
+| `max_school_size` | 113 | Skrivskyddat. Hur många fiskar av den sorten ett stim kan ha. |
+| `shearable` | 114 | Skrivskyddat. Om en sax skulle göra något nu, för ett får, en mooshroom, en bogged, en snögolem, en svavelkub eller en koppargolem. |
+| `can_explode` | 115 | Skrivskyddat. Om en svavelkub har ett block som exploderar och inte är antänd än. |
+| `aggressive` | 116 | Om en mobb är aggressiv, som när den anfaller: en zombie höjer armarna och ett skelett siktar. Med AI ändrar dess anfall det igen. |
+| `screaming` | 117 | Om en enderman gapar och skriker i stället för att ge ifrån sig sina vanliga ljud. Med AI ändras det när den hittar eller förlorar ett mål. |
+| `stared_at` | 118 | Om en enderman har märkt att en spelare stirrar på den. Med AI upphör det när den förlorar sitt mål. |
+| `charging` | 119 | Om en vex rusar fram, en ghast är på väg att skjuta, eller en piglin eller pillager laddar sitt armborst. När du slår på det ändras bara hur mobben ser ut, och inget anfall startar. |
+| `spell` | 120 | Trollformeln som en evoker eller illusioner visar: 0 ingen, 1 frammana vexar, 2 huggtänder, 3 färga ett får rött, 4 försvinna, 5 blända. Ingenting kastas. Med AI sätter slutet på nästa trollformel den till 0. |
+| `celebrating` | 121 | Om en häxa, illager eller ravager firar, som angripare gör när en by faller. |
+| `laser` | 122 | Om en guardians laser är på. Skriver du 1 riktas den mot guardianens mål, eller så får du `conflict` så länge den inte har något. |
+| `portals` | 123 | Om en wither kan gå genom portaler. Det kan den bara om du slår på det, och det sparas inte. |
+| `drinking_ticks` | 124 | Hur många tickar till en häxa dricker sin brygd, 0 till 32767, eller 0 när den inte dricker. Skrivning ger `conflict` så länge häxan inte dricker. |
+| `laser_ticks` | 125 | Hur många tickar en guardian har anfallit, med början vid -10, och -10 när den inte anfaller. Lasern slås på vid 0 och träffar vid 80, eller vid 60 för en elder guardian. Skrivning ger `conflict` så länge den inte anfaller. |
+| `dance_ticks` | 126 | Hur många tickar till en piglin dansar. Skriver du 0 slutar den, och med 2147483647 dansar den tills du stoppar den. |
+| `ticks_outside_raid` | 127 | Hur nära en angripare är att lämna sin räd, 0 till 32767. Räden räknar upp medan angriparen är overksam utanför en by, och släpper den vid 30. |
+| `gone_in_peaceful` | 128 | Skrivskyddat. Om svårighetsgraden fredlig tar bort en mobb av den här sorten. |
+| `moving` | 129 | Skrivskyddat. Om en guardian simmar någonstans. |
+| `active` | 130 | Skrivskyddat. Om en creaking är aktiv, som den blir när en spelare i närheten har tittat på den. |
+| `drinking` | 131 | Skrivskyddat. Om en häxa dricker en brygd, även under den sista tick då räknaren står på noll. |
 
 ### LiveSlot
 
@@ -1219,6 +1265,41 @@ Vad `flags` i `loot_table_add` består av. En bitmängd.
 | Värde | Nummer | Betydelse |
 | --- | --- | --- |
 | `data_packs` | 1 | Lägg till poolerna även där ett av världens datapaket har tabellen. |
+
+### LiveMobLink
+
+En annan entitet som en mobb håller sig till eller är ute efter, för `live_mob_link`.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `tongue_target` | 0 | Det en groda siktar på med tungan. |
+| `caravan_head` | 1 | Laman som den här laman följer. |
+| `caravan_tail` | 2 | Skrivskyddat. Laman som följer den här laman. |
+| `school_leader` | 3 | Skrivskyddat. Fisken som den här torsken, laxen eller tropiska fisken följer. |
+| `target` | 4 | Skrivskyddat. Vem en mobb är ute efter. |
+| `wololo_target` | 5 | Fåret som en evoker färgar rött med sin trollformel. |
+| `head_target` | 6 | Vem det mittersta huvudet på en wither är ute efter. Med AI sätter nästa tick tillbaka det på witherns eget mål. |
+| `left_head_target` | 7 | Vem det vänstra huvudet på en wither är ute efter. Med AI skjuter huvudet så länge målet syns inom 30 block, och släpper det annars. |
+| `right_head_target` | 8 | Detsamma för det högra huvudet på en wither. |
+
+### LiveMobSpot
+
+Ett block som en mobb har i minnet, för `live_mob_spot`.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `jukebox` | 0 | Jukeboxen som en allay dansar till. |
+| `flight` | 1 | Blocket som en fladdermus flyger mot. Den väljer ofta ett annat av sig själv. |
+| `treasure` | 2 | Skatten som en delfin visar vägen till. När den får mat och ger sig av letar den efter en ny. |
+
+### LiveRaidCount
+
+Vad `live_raid_set` ändrar hos en räd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `omen` | 0 | Dess omennivå, 0 till 5. Över 1 har den en bonusvåg, och när den har kommit förblir nivån över 1. |
+| `waves` | 1 | Hur många vågor den har före bonusvågen, 1 till 32767, och inte färre än som har kommit. En våg efter den sjunde har få angripare eller inga, och det gäller även bonusvågen efter den. |
 
 ## Layouter {#layouts}
 
@@ -2201,3 +2282,25 @@ Räknare och flaggor för ett bi före nästa tick. 24 byte, justerat till 4.
 | `since_sting` | `i32` | 12 | Tick sedan sticket, från 0 till 1200. |
 | `anger_ticks` | `i32` | 16 | Tick av ilska, minst noll. Noll avslutar ilskan, och ett bi med AI släpper sitt mål vid nästa tick. |
 | `fields` | `u32` | 20 | Bitarna 1 ange tick utan nektar, 2 ange väntetid vid kupan, 4 ange antal grödor, 8 ange tick sedan sticket, 16 ange ilska, 32 ange nektar, 64 har nektar, 128 ange om biet har stuckit, 256 har stuckit. |
+
+### LiveRaid
+
+En räd i en värld. 64 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `ticks` | `i64` | 0 | Hur många tickar den har pågått. |
+| `id` | `i32` | 8 | Dess id i sin värld. Det kan vara noll. |
+| `raid_status` | `u32` | 12 | En `LiveRaidStatus`. |
+| `x` | `i32` | 16 | X för dess mitt. |
+| `y` | `i32` | 20 | Y för dess mitt. |
+| `z` | `i32` | 24 | Z för dess mitt. |
+| `omen` | `i32` | 28 | Dess omennivå, 0 till 5. |
+| `waves` | `i32` | 32 | Hur många vågor den har före bonusvågen. |
+| `spawned` | `i32` | 36 | Hur många vågor som har kommit, bonusvågen inräknad. |
+| `raiders` | `i32` | 40 | Hur många angripare som är med. |
+| `heroes` | `i32` | 44 | Hur många spelare `live_raid_heroes` ger. |
+| `health` | `f32` | 48 | Hälsan hos dess inlästa angripare sammanlagt. |
+| `started` | `u32` | 52 | 1 när den har börjat skicka vågor. |
+| `active` | `u32` | 56 | 1 så länge dess mitt är inläst. |
+| `bonus` | `u32` | 60 | 1 om den har en bonusvåg. |

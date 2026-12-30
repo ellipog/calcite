@@ -359,7 +359,9 @@ pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiErro
 | `live_entity_spawn`、`live_item_spawn`、`live_entity_remove` | エンティティを加える、スタックを落とす、エンティティを取り除く。 |
 | `live_entity_place`、`live_entity_move`、`live_entity_motion`、`live_entity_level` | ある場所に置く、ブロックが許すところまで動かす、速度を設定する、別のワールドに移す。 |
 | `live_entity_set` | `LIVE_FIELD_*` の数値を 1 つ設定します。ハート半分単位の体力、ティック単位の炎、ブロック単位の落下距離など。 |
-| `live_entity_get` | 釣り針の `LIVE_FIELD_FISHING_MAX_DISTANCE` または以下の運動フィールドのいずれかを読み取ります。その他の値は `live_entity` と `live_entity_read` を参照してください。 |
+| `live_entity_get` | 釣り針の `LIVE_FIELD_FISHING_MAX_DISTANCE`、以下の運動フィールドのいずれか、または[モブが何をしているか](entities.md#mob-states)を読み取ります。その他の値は `live_entity` と `live_entity_read` を参照してください。 |
+| `live_mob_link`、`live_mob_link_set` | モブが結び付いている、または狙っているエンティティです。カエルの舌が狙う相手、キャラバンで前後にいるラマ、群れがついていく魚、モブのターゲット、ウィザーのそれぞれの頭が狙う相手などがあります。 |
+| `live_mob_spot`、`live_mob_spot_set` | モブが覚えているブロックです。アレイのジュークボックス、コウモリの行き先、イルカの宝などがあります。対応する型は[モブの状態](entities.md#mob-states)にあります。 |
 | `live_entity_read`、`live_entity_write` | 保存データを、`/data` と同じように読み取り、マージします。ほかの関数より遅くなります。 |
 | `live_entity_kept`、`live_entity_keep` | どのエンティティにも持たせられる、プラグイン自身のデータ。エンティティと一緒に保存されます。 |
 | `live_entity_hurt`、`live_entity_attacked`、`live_entity_effect`、`live_entity_event`、`live_entity_swing` | ダメージを与える、攻撃の後に起きることをする、効果を与える・取り除く、イベントをクライアントに送る、腕を振らせる。 |
@@ -367,6 +369,7 @@ pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiErro
 | `live_entity_hurt_animation` | ダメージを与えずに被弾の演出をすぐに表示します。引数は `entity_hurt_animation` と同じです。 |
 | `live_entity_ride`、`live_entity_riders`、`live_entity_seat`、`live_entity_held` | 乗ること、乗っているもの、乗り手が座る位置。 |
 | `live_raider`、`live_raider_join`、`live_raider_leave` | 襲撃 ID を使う前に `raid_status` を確認してください。別の襲撃に参加するには先に離脱してください。近くの襲撃に再び参加させないようにするには、`live_raider_leave` に false を渡します。襲撃者の位置か襲撃の中心の保護ルールで変更が拒否されることがあります。 |
+| `live_raids`、`live_raid_heroes`、`live_raid_set` | ワールドの襲撃、そこで戦った人、襲撃の予感のレベルやウェーブの数を扱います。`calcite.raids` の `Raids` は ID や場所で襲撃を探します。襲撃の中心の保護ルールが変更を拒否することがあります。 |
 | `live_entity_stack`、`live_entity_stack_set` | 手に持つもの、身に着けているもの、またはそれ自体のスタック。`LIVE_SLOT_*` で指定します。 `LIVE_SLOT_ITEM` はコンポーネントを含むスタック全体を読み取るか置き換えます。額縁と大小の火の玉は 1 個だけ受け取ります。空にすると、火の玉はファイヤーチャージに、矢やトライデントを拾うときのスタックは既定値に戻ります。アイテムディスプレイの他の設定は変わりません。このスロットから乗り物のインベントリを開くことはできません。1.93 より前は、ドロップしたアイテムとプラグインの型だけが対象でした。それ以外は、他の投げたアイテムも含めて `bad_argument` を返します。飛んでいるトライデントの忠誠と輝きは、投げたときのままです。 |
 | `live_entity_slot`、`live_entity_client`、`live_entity_spawn_data`、`live_entity_extra` | クライアントに伝えること：同期される値、見え始めたときのデータ、MOD 独自のスポーンパケット、プラグインのものではないエンティティの同期値。 |
 | `live_entity_box`、`live_entity_through`、`live_entity_block_effects` | 当たり判定、通り抜けるブロック、中にいるブロックがそのエンティティにすること。 |

@@ -261,6 +261,73 @@ Für Bienen gibt es `BeeTimers.read` und `BeeEdit`. Setzt du `nectar` auf `true`
 | `MobTimer` | `live_mob_timer` | `live_mob_timer_set` |
 | `BeeTimers` | `live_bee_timers` | `live_bee_timers_edit` |
 
+## Mob-Zustände {#mob-states}
+
+Seit API 1.175 liest und ändert `calcite.mob_states`, was Mobs gerade tun. Zugriff und Schutz funktionieren wie bei den [Timern für Kreaturen](#mob-timers). Eine Änderung wirkt sofort, als käme sie von der KI des Mobs selbst. Bei eingeschalteter KI kann der nächste Tick sie wieder ändern. Ein Mob mit `NoAI` behält seine Haltung, seine Zähler laufen aber weiter. In diesem Beispiel setzt sich ein Panda hin und niest etwa eine halbe Sekunde später.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.mob_states.{PandaEdit, PandaState}
+
+pub fn sneeze_soon(ctx: LiveCtx, panda: Entity) ! AbiError {
+    let now = try PandaState.read(ctx, panda)
+    if now.rolling or now.sneezing { return }
+    let edit = PandaEdit { sitting: some(true), sneezing: some(true), sneeze_ticks: some(10) }
+    try edit.apply(ctx, panda)
+}
+```
+
+`PandaEdit` und `FoxEdit` ändern nur die Felder, die du angibst. Ein `LIVE_FIELD_*` aus der Tabelle übergibst du an `MobState`. Mit `MobState.turn(ctx, cat, LIVE_FIELD_LYING, true)` legt sich zum Beispiel eine Katze hin. `is_on` liest, ob etwas eingeschaltet ist, und `count` liest eine Zahl.
+
+| Mob | Lesen und ändern | Nur lesen |
+| --- | --- | --- |
+| Panda | `PandaState`, `PandaEdit` | |
+| Fuchs | `FoxState`, `FoxEdit` | |
+| Schnüffler | `SnifferState` | |
+| Kupfergolem | `GolemState` | `LIVE_FIELD_SHEARABLE` |
+| Lama | `Caravan` | `LIVE_FIELD_MAX_TEMPER` |
+| Hilfsgeist | `AllayDance` | |
+| Fledermaus | `bat_flight`, `fly_bat`, `LIVE_FIELD_RESTING` | |
+| Delfin | `dolphin_treasure`, `lead_dolphin` | |
+| Frosch | `frog_tongue`, `aim_frog_tongue` | |
+| Katze | `LIVE_FIELD_LYING`, `LIVE_FIELD_HEAD_UP` | |
+| Wolf | `LIVE_FIELD_INTERESTED` | `LIVE_FIELD_WET` |
+| Pferd, Esel, Maultier, untotes Pferd | `LIVE_FIELD_REARING` | `LIVE_FIELD_MAX_TEMPER` |
+| Eisbär | `LIVE_FIELD_REARING` | |
+| Kamel | `LIVE_FIELD_DASHING` | `LIVE_FIELD_MAX_TEMPER` |
+| Nautilus | `LIVE_FIELD_DASHING` | |
+| Axolotl | `LIVE_FIELD_PLAYING_DEAD` | |
+| Schreiter | `LIVE_FIELD_SHIVERING` | |
+| Schildkröte | | `LIVE_FIELD_GOING_HOME`, `LIVE_FIELD_LAYING_EGG` |
+| Kabeljau, Lachs, Tropenfisch | | `School` |
+| Schaf, Mooshroom, Sumpfskelett, Schneegolem | | `LIVE_FIELD_SHEARABLE` |
+| Schwefelwürfel | | `LIVE_FIELD_SHEARABLE`, `LIVE_FIELD_CAN_EXPLODE` |
+| Jeder Mob | `LIVE_FIELD_AGGRESSIVE` | `mob_target`, `LIVE_FIELD_GONE_IN_PEACEFUL` |
+| Enderman | `LIVE_FIELD_SCREAMING`, `LIVE_FIELD_STARED_AT` | |
+| Wächter | `Laser` | `LIVE_FIELD_MOVING` |
+| Magier | `Spell`, `wololo_target`, `set_wololo_target` | |
+| Illusionist | `Spell` | |
+| Hexe | `LIVE_FIELD_DRINKING_TICKS` | `LIVE_FIELD_DRINKING` |
+| Hexe, Illager, Verwüster | `LIVE_FIELD_CELEBRATING`, `LIVE_FIELD_TICKS_OUTSIDE_RAID` | |
+| Piglin | `dance_piglin`, `stop_piglin`, `LIVE_FIELD_DANCE_TICKS`, `LIVE_FIELD_CHARGING` | |
+| Plünderer, Plagegeist, Ghast | `LIVE_FIELD_CHARGING` | |
+| Wither | `WitherHead`, `LIVE_FIELD_PORTALS` | |
+| Knarz | | `LIVE_FIELD_ACTIVE` |
+
+Ein Panda hört nach 32 Ticks auf zu rollen und frisst nur, solange er sitzt und etwas hält. Ein Fuchs mit KI und ohne lebendes Ziel hört im nächsten Tick auf, sich zu ducken und den Kopf schief zu legen. Ein Axolotl mit KI stellt sich 200 Ticks lang tot. Ein Pferd bleibt auf den Hinterbeinen, bis du `LIVE_FIELD_REARING` ausschaltest, jemand aufsteigt oder es sich von selbst aufbäumt. Schaltest du `LIVE_FIELD_DASHING` ein, beginnt die Abklingzeit, aber es gibt keinen Schub. Den gibst du mit `live_entity_motion`. Bei `SnifferState.Digging` fällt nach 120 Ticks ein Samen heraus. `GolemState` bewegt nur die Arme eines Kupfergolems, keine Gegenstände.
+
+Zum Tanzen braucht ein Hilfsgeist seine KI und einen Plattenspieler, der weniger als 10 Blöcke entfernt ist. Der Plattenspieler muss dafür nicht spielen. `AllayDance.start` ergibt bei jedem anderen Block `bad_argument` und bei einem Hilfsgeist ohne KI oder in Panik `conflict`. Er hört von selbst auf, wenn der Plattenspieler verstummt, zerstört wird oder zu weit weg ist.
+
+`Caravan.join` nimmt ein Lama aus seiner Karawane und stellt es direkt hinter ein anderes. Steht dort schon eines, kommt `conflict` zurück, und `bad_argument`, wenn die Karawane dadurch zum Ring würde. Ist eines der betroffenen Lamas geschützt, ändert sich nichts. Vom Anschließen allein läuft ein Lama nicht los. Eines, das schon einer Karawane folgt, läuft hinter dem neuen Vorgänger weiter, solange das vorderste Lama an der Leine ist.
+
+Eine Fledermaus sucht sich oft von selbst einen anderen Block. Rufe `fly_bat` daher in jedem Tick auf, wenn du sie lenken willst. `aim_frog_tongue` richtet nur die Zunge aus und frisst nichts. Ein gefütterter Delfin sucht beim Aufbruch einen neuen Schatz.
+
+Der Angriff eines Wächters zählt ab -10. Sein Laser geht bei 0 an und trifft bei 80, bei einem Großwächter bei 60. `Laser.set_ticks` rückt den Angriff vor oder zurück, `Laser.turn` zeigt oder verbirgt nur den Laser. Ohne Ziel ergibt es `conflict`, die Ticks zu setzen oder den Laser einzuschalten. `LIVE_FIELD_DRINKING_TICKS` einer Hexe lässt sich nur ändern, während sie trinkt.
+
+`Spell.show` hebt die Arme eines Illagers in der Farbe des Zaubers und zaubert nichts. `set_wololo_target` nimmt ein lebendes Schaf und zählt nur, während der Magier diesen Zauber wirkt. Ein Piglin hört früher auf zu tanzen, wenn er etwas zum Kämpfen findet. Die seitlichen Köpfe eines Withers schießen auf das Ziel, auf das du sie richtest, solange es in Sicht und höchstens 30 Blöcke entfernt ist. Der mittlere Kopf kehrt im nächsten Tick zum eigenen Ziel des Withers zurück.
+
+`mob_target` ergibt none bei einem Ziel, das der Mob nicht mehr angreifen kann, etwa einem Spieler, der in den Kreativmodus gewechselt ist. Ein Wither geht erst durch Portale, wenn du `LIVE_FIELD_PORTALS` einschaltest. Das wird nicht gespeichert und ist daher wieder aus, wenn der Wither auf der anderen Seite herauskommt.
+
 ## Aufrufe {#calls}
 
 Jeder Aufruf, dem du eine Entität übergibst, kann auch mit `stale_handle` fehlschlagen, wenn sie nicht mehr existiert, oder mit `bad_handle`, wenn das Handle zu etwas anderem gehört. Für Änderungen brauchst du `world_write`. Eine neu gespawnte Entität kannst du noch im selben Aufruf ändern.

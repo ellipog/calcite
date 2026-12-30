@@ -997,7 +997,7 @@ Et tallfelt for en entitet. Flagg er 0 eller 1. Avstander måles i blokker.
 | `gliding` | 64 | Om en levende entitet glir, med eller uten elytra. Serveren stopper en spiller som ikke kan gli, i spillerens neste tick. |
 | `closed` | 65 | Om ingenting kan sette seg på den uten `live_entity_ride` med `force` eller `/ride`. Slik er pluginens egne entiteter alltid. Lagres ikke. |
 | `shaken` | 66 | En båt eller en minecart rister som når den blir truffet, med denne skaden, som synker med 1 per tick: den går i stykker når neste treff tar skaden over 40. |
-| `sitting` | 67 | Om en ulv, katt, papegøye eller nautilus er i sittestillingen. |
+| `sitting` | 67 | Om en ulv, katt, papegøye eller nautilus er i sittestillingen. Siden 1.175 også om en rev eller panda sitter. |
 | `float_ticks` | 68 | Hvor mange tick en spiller har svevd i luften, alene og på det spilleren styrer: serveren kicker den som svever i mer enn 80. Sett 0 hver tick for en som holdes oppe. |
 | `furnace_fuel` | 69 | Drivstoffet til en ovn-minecart, i tick. |
 | `step_height` | 70 | Grunnverdien for attributtet step height på en levende entitet, i blokker. Lagres. |
@@ -1016,6 +1016,52 @@ Et tallfelt for en entitet. Flagg er 0 eller 1. Avstander måles i blokker.
 | `air_drag` | 83 | Skrivebeskyttet. Andelen av den loddrette farten som beholdes i lufta, med gjeldende justering av luftmotstanden for levende vesener. |
 | `default_gravity` | 84 | Skrivebeskyttet. Tyngdeakselerasjonen i blokker per tick i andre, også når tyngdekraften er slått av. Gjeldende attributtjusteringer og den lavere verdien for en gruvevogn i vann er med. |
 | `gravity` | 85 | Skrivebeskyttet. Det samme tallet, eller 0 så lenge tyngdekraften er slått av. Effekter som sakte fall er ikke med. |
+| `interested` | 86 | Om en rev eller ulv legger hodet på skakke. En rev med KI og uten et levende mål slutter i neste tick. |
+| `crouching` | 87 | Om en rev huker seg ned. Med KI og uten et levende mål slutter den i neste tick. |
+| `sleeping` | 88 | Om en rev sover. Med KI våkner den av vann, tordenvær eller et mål. |
+| `pouncing` | 89 | Om en rev kaster seg over et bytte. Det endrer bare stillingen og får den ikke til å hoppe. |
+| `faceplanted` | 90 | Om en rev sitter fast med hodet i snøen. Med KI kommer den løs etter rundt 2 sekunder. |
+| `defending` | 91 | Om en rev forsvarer noen den stoler på. Det tar slutt når den mister målet sitt. |
+| `rolling` | 92 | Om en panda ruller. Det varer i 32 tick og tar så slutt. |
+| `on_back` | 93 | Om en panda ligger på ryggen. |
+| `sneezing` | 94 | Om en panda er i ferd med å nyse. Skriver du 0, stopper det, og `sneeze_ticks` blir 0. |
+| `sneeze_ticks` | 95 | Hvor mange tick en panda har vært i ferd med å nyse, 0 til 20. Så lenge `sneezing` er på, nyser den i ticken etter 20. |
+| `eating_ticks` | 96 | Hvor mange tick en panda har spist, 0 til 32767, eller 0 når den ikke spiser. Sitter den ikke, eller holder den ikke noe, slutter den i neste tick. |
+| `unhappy_ticks` | 97 | Hvor mange tick til en panda rister på hodet, 0 til 32767. |
+| `lying` | 98 | Om en katt ligger. |
+| `head_up` | 99 | Om en katt slapper av med hodet hevet, slik den gjør rett før den legger seg på en seng. |
+| `rearing` | 100 | Om en hest, et esel, et muldyr, en udød hest eller en isbjørn står på bakbeina. En hest blir stående til du skriver 0, noen setter seg på den eller den steiler av seg selv. |
+| `dashing` | 101 | Om en kamel eller nautilus spurter fram. Skriver du 1, begynner ventetiden til neste spurt, men dyret får ikke noe dytt framover. |
+| `dancing` | 102 | Om en allay eller piglin danser. Skriver du 0, slutter den. Skriver du 1, danser en piglin til du stopper den. `live_mob_spot_set` med en platespiller får en allay til å begynne. |
+| `playing_dead` | 103 | Om en axolotl spiller død. Skriver du 1 for en med KI, varer det i 200 tick, som etter et slag. |
+| `shivering` | 104 | Om en strider skjelver og går saktere. Med KI sjekker den på nytt hver tick hva den står i. |
+| `resting` | 105 | Om en flaggermus henger og hviler. Med KI flyr den av gårde når det ikke er en solid blokk over den. |
+| `sniffer_state` | 106 | Hva en sniffer gjør: 0 ingenting, 1 er fornøyd, 2 værer, 3 snuser, 4 leter, 5 graver, 6 reiser seg. Det høres når den går over til 1, 2, 3 eller 6. Når den graver, slipper den et frø etter 120 tick. |
+| `golem_state` | 107 | Hva en kobbergolem gjør ved en kiste: 0 ingenting, 1 tar ut et item, 2 finner ingen å ta, 3 legger inn et item, 4 har ikke plass til det. |
+| `wet` | 108 | Skrivebeskyttet. Om en ulv er våt, fram til den har ristet seg tørr. |
+| `max_temper` | 109 | Skrivebeskyttet. Det høyeste temperamentet en hest, kamel eller lama av den typen kan ha. Jo nærmere dette temperamentet er, desto lettere lar dyret seg temme. |
+| `going_home` | 110 | Skrivebeskyttet. Om en skilpadde er på vei til hjemstranden sin. |
+| `laying_egg` | 111 | Skrivebeskyttet. Om en skilpadde graver for å legge eggene sine. |
+| `school_size` | 112 | Skrivebeskyttet. Hvor mange fisk det er i stimen denne torsken, laksen eller tropiske fisken leder, medregnet den selv, eller 1. |
+| `max_school_size` | 113 | Skrivebeskyttet. Hvor mange fisk av den typen en stim kan ha. |
+| `shearable` | 114 | Skrivebeskyttet. Om en saks ville gjort noe nå, for en sau, mooshroom, bogged, snøgolem, svovelkube eller kobbergolem. |
+| `can_explode` | 115 | Skrivebeskyttet. Om en svovelkube har en blokk som eksploderer, og ikke er tent ennå. |
+| `aggressive` | 116 | Om en mob er aggressiv, som når den angriper: En zombie løfter armene, og et skjelett sikter. Med KI endrer angrepet det igjen. |
+| `screaming` | 117 | Om en enderman gaper og skriker i stedet for å lage de vanlige lydene sine. Med KI endres det når den finner eller mister et mål. |
+| `stared_at` | 118 | Om en enderman har merket at en spiller stirrer på den. Med KI tar det slutt når den mister målet sitt. |
+| `charging` | 119 | Om en vex stormer fram, en ghast er i ferd med å skyte, eller en piglin eller pillager lader armbrøsten. Slår du det på, endres bare utseendet til moben, og ingen angrep starter. |
+| `spell` | 120 | Trylleformelen en evoker eller illusioner viser: 0 ingen, 1 tilkalle vex, 2 hoggtenner, 3 farge en sau rød, 4 forsvinne, 5 blende. Den kaster ingenting. Med KI blir den satt til 0 når den neste trylleformelen er ferdig. |
+| `celebrating` | 121 | Om en heks, illager eller ravager feirer, slik angripere gjør når en landsby faller. |
+| `laser` | 122 | Om laseren til en guardian er på. Skriver du 1, rettes den mot målet til guardianen, eller du får `conflict` så lenge den ikke har noe. |
+| `portals` | 123 | Om en wither kan gå gjennom portaler. Det kan den bare hvis du slår det på, og det lagres ikke. |
+| `drinking_ticks` | 124 | Hvor mange tick til en heks drikker av drikken sin, 0 til 32767, eller 0 når den ikke drikker. Skriving gir `conflict` så lenge heksen ikke drikker. |
+| `laser_ticks` | 125 | Hvor mange tick en guardian har angrepet, fra og med -10, og -10 når den ikke angriper. Laseren slår seg på ved 0 og treffer ved 80, eller ved 60 for en elder guardian. Skriving gir `conflict` så lenge den ikke angriper. |
+| `dance_ticks` | 126 | Hvor mange tick til en piglin danser. Skriver du 0, slutter den, og med 2147483647 danser den til du stopper den. |
+| `ticks_outside_raid` | 127 | Hvor nær en angriper er å forlate raidet sitt, 0 til 32767. Raidet teller opp mens angriperen er uvirksom utenfor en landsby, og slipper den ved 30. |
+| `gone_in_peaceful` | 128 | Skrivebeskyttet. Om vanskelighetsgraden peaceful fjerner en mob av denne typen. |
+| `moving` | 129 | Skrivebeskyttet. Om en guardian svømmer et sted. |
+| `active` | 130 | Skrivebeskyttet. Om en creaking er aktiv, som den blir når en spiller i nærheten har sett på den. |
+| `drinking` | 131 | Skrivebeskyttet. Om en heks drikker en trylledrikk, også i siste tikk når telleren står på null. |
 
 ### LiveSlot
 
@@ -1219,6 +1265,41 @@ Det `flags` i `loot_table_add` består av. Et sett med bitflagg.
 | Virkning | Verdi | Betydning |
 | --- | --- | --- |
 | `data_packs` | 1 | Legg til puljene også der en av verdenens datapakker leverer tabellen. |
+
+### LiveMobLink
+
+En annen entitet en mob holder seg til eller er ute etter, for `live_mob_link`.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `tongue_target` | 0 | Det en frosk sikter på med tungen. |
+| `caravan_head` | 1 | Lamaen denne lamaen følger. |
+| `caravan_tail` | 2 | Skrivebeskyttet. Lamaen som følger denne lamaen. |
+| `school_leader` | 3 | Skrivebeskyttet. Fisken denne torsken, laksen eller tropiske fisken følger. |
+| `target` | 4 | Skrivebeskyttet. Hvem en mob er ute etter. |
+| `wololo_target` | 5 | Sauen en evoker farger rød med trylleformelen sin. |
+| `head_target` | 6 | Hvem det midterste hodet på en wither er ute etter. Med KI setter neste tick det tilbake på witherens eget mål. |
+| `left_head_target` | 7 | Hvem det venstre hodet på en wither er ute etter. Med KI skyter hodet så lenge målet er synlig innen 30 blokker, og ellers slipper det målet. |
+| `right_head_target` | 8 | Det samme for det høyre hodet på en wither. |
+
+### LiveMobSpot
+
+En blokk en mob husker på, for `live_mob_spot`.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `jukebox` | 0 | Platespilleren en allay danser til. |
+| `flight` | 1 | Blokken en flaggermus flyr mot. Den velger ofte en annen av seg selv. |
+| `treasure` | 2 | Skatten en delfin viser vei til. Når den får mat og legger i vei, leter den etter en ny. |
+
+### LiveRaidCount
+
+Hva `live_raid_set` endrer ved et raid.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `omen` | 0 | Omen-nivået, 0 til 5. Over 1 har det en bonusbølge, og når den har kommet, forblir nivået over 1. |
+| `waves` | 1 | Hvor mange bølger det har før bonusbølgen, 1 til 32767, og ikke færre enn det har kommet. En bølge etter den sjuende har få angripere eller ingen, og det gjelder også bonusbølgen etter den. |
 
 ## Minneoppsett {#layouts}
 
@@ -2201,3 +2282,25 @@ Endrer biens tellere og flagg samlet. Felt som ikke er valgt, må være null. 24
 | `since_sting` | `i32` | 12 | Tikk siden stikket, fra 0 til 1200. |
 | `anger_ticks` | `i32` | 16 | Tikk med sinne, minst null. Null avslutter sinnet, og en bie med KI gir opp målet ved neste tikk. |
 | `fields` | `u32` | 20 | Bitene 1 angi tikk uten nektar, 2 angi ventetid ved kuben, 4 angi antall planter, 8 angi tikk siden stikket, 16 angi sinne, 32 angi nektar, 64 har nektar, 128 angi om bien har stukket, 256 har stukket. |
+
+### LiveRaid
+
+Et raid i en verden. 64 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `ticks` | `i64` | 0 | Hvor mange tick det har pågått. |
+| `id` | `i32` | 8 | ID-en i verdenen sin. Den kan være null. |
+| `raid_status` | `u32` | 12 | En `LiveRaidStatus`. |
+| `x` | `i32` | 16 | X for sentrum. |
+| `y` | `i32` | 20 | Y for sentrum. |
+| `z` | `i32` | 24 | Z for sentrum. |
+| `omen` | `i32` | 28 | Omen-nivået, 0 til 5. |
+| `waves` | `i32` | 32 | Hvor mange bølger det har før bonusbølgen. |
+| `spawned` | `i32` | 36 | Hvor mange bølger som har kommet, bonusbølgen medregnet. |
+| `raiders` | `i32` | 40 | Hvor mange angripere som er med. |
+| `heroes` | `i32` | 44 | Hvor mange spillere `live_raid_heroes` gir. |
+| `health` | `f32` | 48 | Helsen til de innlastede angriperne til sammen. |
+| `started` | `u32` | 52 | 1 når det har begynt å sende bølger. |
+| `active` | `u32` | 56 | 1 så lenge sentrum er lastet inn. |
+| `bonus` | `u32` | 60 | 1 hvis det har en bonusbølge. |

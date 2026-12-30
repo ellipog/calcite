@@ -1,0 +1,352 @@
+/// A live plugin reads and changes what hostile mobs are doing (D3030): whether they're aggressive, a
+/// guardian's laser, an illager's spell, a witch's drink, a piglin's dance and whom a wither's heads are
+/// after. An attack it moves on hits when it says, a guard keeps them as they are, a replay goes the
+/// same way and a plugin in the sandbox can't do any of it.
+module test.plugin_live_foes
+
+import plugin.abi_v1.{CAP_LIVE, CtxToken, FEATURES_ALL, FN_LIVE_ENTITY_SET, FN_LIVE_MOB_LINK, FN_LIVE_RAIDS, FN_LIVE_RAID_HEROES, FN_LIVE_RAID_SET, Invocation, SCOPE_LIVE, SCOPE_SERVER, STATUS_MISSING_CAPABILITY, STATUS_OK, STATUS_WRONG_SCOPE, check_call}
+
+import plugin.wasm.{WasmConfig}
+import std.env.{variable}
+import std.fs.{read, write}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{answer, stopped}
+import test.support.live_probe.{guard, holds, joined, probe, probe_server, probe_settings, recorded_server, replaying_server, says, server_on, shown, step, there}
+import test.support.plugin_compiler.{has_wasm_ld}
+import test.support.plugin_fixture.{case_workers, live_fixture, run_child, run_child_on}
+import world.guards.{GuardBox}
+import world.world_causes.{CAUSE_PLUGIN, cause_bit}
+
+const ID: str = "probe"
+const SEED: i64 = 29022
+
+const IMPORTS: str = "AbiError, Entity, LIVE_CALL_TICK_END, Location, REGISTRY_ENTITY_TYPE, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_NOT_FOUND, STATUS_UNSUPPORTED"
+
+const CODE: str = #"
+import calcite.{LIVE_FIELD_ACTIVE, LIVE_FIELD_AGGRESSIVE, LIVE_FIELD_CELEBRATING, LIVE_FIELD_CHARGING, LIVE_FIELD_DANCE_TICKS, LIVE_FIELD_DANCING, LIVE_FIELD_DRINKING, LIVE_FIELD_DRINKING_TICKS, LIVE_FIELD_GONE_IN_PEACEFUL, LIVE_FIELD_LASER, LIVE_FIELD_LASER_TICKS, LIVE_FIELD_PORTALS, LIVE_FIELD_SCREAMING, LIVE_FIELD_SITTING, LIVE_FIELD_SPELL, LIVE_FIELD_STARED_AT, LIVE_FIELD_TICKS_OUTSIDE_RAID}
+import calcite.mob_states.{Laser, MobState, Spell, WitherHead, dance_piglin, mob_target, set_wololo_target, stop_piglin, wololo_target}
+import calcite.raids.{Raids}
+
+const STILL: str = "NoAI:1b,Silent:1b,Invulnerable:1b"
+// It thinks but goes nowhere.
+const ROOTED: str = "attributes:[\{id:movement_speed,base:0.0\}]"
+
+struct Probe {
+    mobs: List<(String, u64)> = []
+    /// How far a guardian's attack and a witch's drink have come: seen, then over.
+    attack: i32 = 0
+    drink: i32 = 0
+}
+
+fn register(_ctx: GlobalCtx) ! AbiError {}
+
+fn refuses(ctx: LiveCtx, mob: Entity, what: u32, value: f64, code: i32) {
+    let err(e) = ctx.live_entity_set(mob, what, value) else panic("field {what} took {value}")
+    assert(e.code == code, "field {what} at {value}: {e.name()}")
+}
+
+fn same(a: Entity?, b: Entity) -> bool {
+    let first = a else return false
+    return first.raw == b.raw
+}
+
+impl Probe {
+    fn mob(self, name: str) -> Entity {
+        for (who, raw) in self.mobs {
+            if who == name { return Entity { raw: raw } }
+        }
+        panic("no {name}")
+    }
+
+    fn spawn(mut self, ctx: LiveCtx, world: World) ! AbiError {
+        for (name, kind, x, y, z, more) in [
+            ("zombie", "zombie", 6.5, -60.0, 6.5, String(STILL)), ("enderman", "enderman", 9.5, -60.0, 6.5, String(STILL)), ("vex", "vex", 12.5, -60.0, 6.5, String(STILL)),
+            ("pillager", "pillager", 15.5, -60.0, 6.5, String(STILL)), ("evoker", "evoker", 18.5, -60.0, 6.5, String(STILL)), ("sheep", "sheep", 6.5, -60.0, 10.5, String(STILL)),
+            ("wither", "wither", 10.5, -60.0, 11.5, String(STILL)), ("creaking", "creaking", 15.5, -60.0, 10.5, String(STILL)), ("idle", "guardian", 19.5, -60.0, 10.5, String(STILL)),
+            ("ghast", "ghast", 9.5, -60.0, 18.5, String(STILL)),
+            // Far enough from the wither, which it would go for.
+            ("still", "piglin", 26.5, -60.0, 28.5, "{STILL},IsImmuneToZombification:1b"),
+            ("piglin", "piglin", 28.5, -60.0, 28.5, "Silent:1b,Invulnerable:1b,IsImmuneToZombification:1b,{ROOTED}"),
+            // The rest are where no guard is, as each tick's end changes them.
+            ("witch", "witch", 12.5, -60.0, 2.5, "Silent:1b,Invulnerable:1b,Fire:2000s,{ROOTED}"),
+            // In the air, neither flops about. What can't be hurt is no target.
+            ("guardian", "guardian", 22.5, -58.0, 2.5, "NoGravity:1b,Invulnerable:1b,{ROOTED}"), ("squid", "squid", 28.5, -58.0, 2.5, String("NoAI:1b,NoGravity:1b,Silent:1b")),
+        ] {
+            let at = Location { x: x, y: y, z: z, yaw: 0.0f32, pitch: 0.0f32 }
+            let e = try ctx.live_entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, String(kind)), at, nbt("\{PersistenceRequired:1b,{more}\}"))
+            self.mobs.push((String(name), e.raw))
+        }
+        say(ctx, "{world.raw}")
+        for name in ["enderman", "evoker", "guardian"] { say(ctx, "{(try ctx.live_entity(self.mob(name))).id}") }
+    }
+
+    fn change(self, ctx: LiveCtx, world: World, player: Player) ! AbiError {
+        for (name, what) in [
+            ("zombie", LIVE_FIELD_AGGRESSIVE), ("enderman", LIVE_FIELD_SCREAMING), ("enderman", LIVE_FIELD_STARED_AT), ("vex", LIVE_FIELD_CHARGING),
+            ("ghast", LIVE_FIELD_CHARGING), ("pillager", LIVE_FIELD_CHARGING), ("pillager", LIVE_FIELD_CELEBRATING), ("wither", LIVE_FIELD_PORTALS),
+        ] {
+            assert(not (try MobState.is_on(ctx, self.mob(name), what)), "{name} {what}")
+            try MobState.turn(ctx, self.mob(name), what, true)
+            assert(try MobState.is_on(ctx, self.mob(name), what), "{name} {what}")
+        }
+        let evoker = self.mob("evoker")
+        try Spell.Fangs.show(ctx, evoker)
+        if let Spell.Fangs = try Spell.read(ctx, evoker) {} else { panic("spell") }
+        try ctx.live_entity_set(self.mob("pillager"), LIVE_FIELD_TICKS_OUTSIDE_RAID, 29.0)
+        assert((try MobState.count(ctx, self.mob("pillager"), LIVE_FIELD_TICKS_OUTSIDE_RAID)) == 29)
+        try dance_piglin(ctx, self.mob("still"), some(5))
+        assert((try MobState.count(ctx, self.mob("still"), LIVE_FIELD_DANCE_TICKS)) == 5)
+        try dance_piglin(ctx, self.mob("piglin"), some(30))
+        assert(try MobState.is_on(ctx, self.mob("piglin"), LIVE_FIELD_DANCING))
+        assert((try MobState.count(ctx, self.mob("piglin"), LIVE_FIELD_DANCE_TICKS)) == 30)
+
+        // Whom each is after. A head takes anyone alive, and a spell only a sheep.
+        let (wither, sheep) = (self.mob("wither"), self.mob("sheep"))
+        let me = Entity { raw: (try ctx.live_player(player)).entity }
+        for head in [WitherHead.Middle, WitherHead.Left, WitherHead.Right] {
+            assert((try head.target(ctx, wither)) == none)
+            for at in [sheep, me] {
+                try head.aim(ctx, wither, some(at))
+                assert(same(try head.target(ctx, wither), at))
+            }
+        }
+        try WitherHead.Middle.aim(ctx, wither, none)
+        assert((try WitherHead.Middle.target(ctx, wither)) == none and same(try WitherHead.Left.target(ctx, wither), me))
+        try set_wololo_target(ctx, evoker, some(sheep))
+        assert(same(try wololo_target(ctx, evoker), sheep) and (try mob_target(ctx, self.mob("zombie"))) == none)
+        let err(red) = set_wololo_target(ctx, evoker, some(self.mob("zombie"))) else panic("a red zombie")
+        assert(red.code == STATUS_BAD_ARGUMENT)
+
+        refuses(ctx, self.mob("zombie"), LIVE_FIELD_SCREAMING, 1.0, STATUS_BAD_ARGUMENT)
+        refuses(ctx, evoker, LIVE_FIELD_SPELL, 6.0, STATUS_BAD_ARGUMENT)
+        refuses(ctx, wither, LIVE_FIELD_GONE_IN_PEACEFUL, 0.0, STATUS_UNSUPPORTED)
+        refuses(ctx, self.mob("idle"), LIVE_FIELD_LASER, 1.0, STATUS_CONFLICT)
+        refuses(ctx, self.mob("idle"), LIVE_FIELD_LASER_TICKS, 0.0, STATUS_CONFLICT)
+        assert(try MobState.is_on(ctx, wither, LIVE_FIELD_GONE_IN_PEACEFUL))
+        assert(not (try MobState.is_on(ctx, sheep, LIVE_FIELD_GONE_IN_PEACEFUL)) and not (try MobState.is_on(ctx, self.mob("creaking"), LIVE_FIELD_ACTIVE)))
+        // What can't sit still has no such field to read.
+        let err(sits) = ctx.live_entity_get(self.mob("zombie"), LIVE_FIELD_SITTING) else panic("a zombie sits")
+        assert(sits.code == STATUS_UNSUPPORTED, sits.name())
+
+        assert((try Raids.all(ctx, world)).is_empty() and (try Raids.find(ctx, world, 1)) == none)
+        let err(raid) = Raids.set_omen(ctx, world, 1, 2) else panic("no raid")
+        let err(heroes) = Raids.heroes(ctx, world, 1) else panic("no heroes")
+        assert(raid.code == STATUS_NOT_FOUND and heroes.code == STATUS_NOT_FOUND)
+        say(ctx, "changed")
+    }
+
+    // Some ticks after. A mob without AI keeps what it was told.
+    fn later(self, ctx: LiveCtx) ! AbiError {
+        for (name, what) in [("zombie", LIVE_FIELD_AGGRESSIVE), ("enderman", LIVE_FIELD_SCREAMING), ("vex", LIVE_FIELD_CHARGING), ("ghast", LIVE_FIELD_CHARGING), ("pillager", LIVE_FIELD_CELEBRATING), ("wither", LIVE_FIELD_PORTALS)] {
+            assert(try MobState.is_on(ctx, self.mob(name), what), "{name} {what}")
+            try MobState.turn(ctx, self.mob(name), what, false)
+            assert(not (try MobState.is_on(ctx, self.mob(name), what)), "{name} {what}")
+        }
+        if let Spell.Fangs = try Spell.read(ctx, self.mob("evoker")) {} else { panic("spell") }
+        assert(same(try wololo_target(ctx, self.mob("evoker")), self.mob("sheep")))
+        assert(not (try MobState.is_on(ctx, self.mob("still"), LIVE_FIELD_DANCING)))
+        assert((try MobState.count(ctx, self.mob("still"), LIVE_FIELD_DANCE_TICKS)) == 0)
+        let left = try MobState.count(ctx, self.mob("piglin"), LIVE_FIELD_DANCE_TICKS)
+        assert(left > 0 and left < 30 and (try MobState.is_on(ctx, self.mob("piglin"), LIVE_FIELD_DANCING)), "{left}")
+        say(ctx, "later")
+    }
+
+    // A guard over them all.
+    fn guarded(self, ctx: LiveCtx) ! AbiError {
+        refuses(ctx, self.mob("zombie"), LIVE_FIELD_AGGRESSIVE, 1.0, STATUS_CONFLICT)
+        refuses(ctx, self.mob("wither"), LIVE_FIELD_PORTALS, 1.0, STATUS_CONFLICT)
+        let err(head) = WitherHead.Left.aim(ctx, self.mob("wither"), some(self.mob("sheep"))) else panic("head")
+        let err(red) = set_wololo_target(ctx, self.mob("evoker"), some(self.mob("sheep"))) else panic("wololo")
+        let err(dance) = dance_piglin(ctx, self.mob("piglin")) else panic("dance")
+        for e in [head, red, dance] { assert(e.code == STATUS_CONFLICT, "{e.name()}") }
+        assert(not (try MobState.is_on(ctx, self.mob("zombie"), LIVE_FIELD_AGGRESSIVE)) and (try WitherHead.Left.target(ctx, self.mob("wither"))) == none)
+        assert(not (try MobState.is_on(ctx, self.mob("piglin"), LIVE_FIELD_DANCING)))
+        say(ctx, "kept")
+    }
+
+    // Each tick's end looks for the attack and the drink, which begin when the mobs like.
+    fn other(mut self, ctx: LiveCtx, what: u32, _input: List<u8>) -> bool ! AbiError {
+        if what != LIVE_CALL_TICK_END or self.mobs.is_empty() { return false }
+        let guardian = self.mob("guardian")
+        if self.attack == 0 {
+            let laser = try Laser.read(ctx, guardian)
+            if laser.ticks > -10 and laser.ticks < 0 {
+                assert(not laser.on and same(try mob_target(ctx, guardian), self.mob("squid")), "{laser.ticks}")
+                // Past the tick its laser would come on, so it does now. Two more and it hits.
+                try Laser.set_ticks(ctx, guardian, 78)
+                let moved = try Laser.read(ctx, guardian)
+                assert(moved.on and moved.ticks == 78)
+                self.attack = 1
+            }
+        } else if self.attack < 6 {
+            self.attack += 1
+            // The guardian can pick the same squid again. Check the hit itself, before another
+            // attack can have finished.
+            if self.attack == 2 {
+                let next = try Laser.read(ctx, guardian)
+                assert(next.on and next.ticks == 79, "the tick before the hit: {next.on} {next.ticks}")
+            }
+            if self.attack == 3 {
+                let health = (try ctx.live_entity(self.mob("squid"))).health
+                assert(health < 10.0f32, "the hit after two ticks: {health}")
+            }
+        }
+        let witch = self.mob("witch")
+        let left = try MobState.count(ctx, witch, LIVE_FIELD_DRINKING_TICKS)
+        if self.drink == 0 and left > 0 {
+            try ctx.live_entity_set(witch, LIVE_FIELD_DRINKING_TICKS, 3.0)
+            self.drink = 1
+        } else if self.drink > 0 and self.drink < 5 {
+            // Each tick takes one, and the one after the last is its last gulp.
+            assert(left == (3 - self.drink).max(0), "{self.drink}: {left}")
+            assert((try MobState.is_on(ctx, witch, LIVE_FIELD_DRINKING)) == (self.drink < 4), "the last gulp: {self.drink} {left}")
+            self.drink += 1
+            if self.drink == 5 { refuses(ctx, witch, LIVE_FIELD_DRINKING_TICKS, 9.0, STATUS_CONFLICT) }
+        }
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        if n == 0 {
+            try self.spawn(ctx, world)
+        } else if n == 1 {
+            try self.change(ctx, world, player)
+        } else if n == 2 {
+            try self.later(ctx)
+        } else if n == 3 {
+            let piglin = self.mob("piglin")
+            assert(not (try MobState.is_on(ctx, piglin, LIVE_FIELD_DANCING)) and (try MobState.count(ctx, piglin, LIVE_FIELD_DANCE_TICKS)) == 0)
+            try dance_piglin(ctx, piglin)
+            say(ctx, "again {try MobState.count(ctx, piglin, LIVE_FIELD_DANCE_TICKS)}")
+        } else if n == 4 {
+            let piglin = self.mob("piglin")
+            let before = try MobState.is_on(ctx, piglin, LIVE_FIELD_DANCING)
+            try stop_piglin(ctx, piglin)
+            say(ctx, "danced {before} {try MobState.is_on(ctx, piglin, LIVE_FIELD_DANCING)} attack {self.attack} drink {self.drink}")
+        } else if n == 9 {
+            try self.guarded(ctx)
+        }
+    }
+}
+"#
+
+const GUEST: str = #"
+import calcite.{BlockBox, Entity, LIVE_FIELD_AGGRESSIVE, LIVE_MOB_LINK_TARGET, LIVE_RAID_COUNT_OMEN, LiveCtx, ServerCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+
+@plugin(id: "guest", api: "1.20")
+pub struct Guest {
+    poke: Poke
+}
+
+/// Tries each call on the zombie near the middle and on the world's raids.
+@command("poke")
+pub fn poke(ctx: ServerCtx) -> Text ! Text {
+    let w = try ctx.world_by_name("minecraft:overworld")
+    let near = try ctx.entities_in_box(w, BlockBox { min_x: 6, min_y: -64, min_z: 6, max_x: 12, max_y: -50, max_z: 12 })
+    if near.len() != 1 { fail Text.plain("{near.len()} there") }
+    let zombie = Entity { raw: near[0].entity }
+    let live = LiveCtx { token: ctx.token }
+    var out = List<String>()
+    out.push(match live.live_entity_set(zombie, LIVE_FIELD_AGGRESSIVE, 1.0) { ok => String("set"), err(e) => String(e.name()) })
+    out.push(match live.live_mob_link(zombie, LIVE_MOB_LINK_TARGET) { ok(_) => String("read"), err(e) => String(e.name()) })
+    out.push(match live.live_raids(w) { ok(_) => String("read"), err(e) => String(e.name()) })
+    out.push(match live.live_raid_heroes(w, 1) { ok(_) => String("read"), err(e) => String(e.name()) })
+    out.push(match live.live_raid_set(w, 1, LIVE_RAID_COUNT_OMEN, 1) { ok => String("set"), err(e) => String(e.name()) })
+    return Text.plain(out.join(" "))
+}
+"#
+
+fn recorded(dir: String) {
+    var rig = recorded_server(dir.copy(), ID, [], SEED)
+    rig.console("gamerule spawn_mobs false")
+    let steve = joined(mut rig, "Steve")
+    let made = step(mut rig, steve, 0)
+    assert(made.len() == 4, "{made}")
+    let ids = made[1..].map(|n| i32.parse(n) ?? -1)
+    rig.tick_n(3)
+
+    rig.clients[steve].play_bytes = some(List<(i32, List<u8>)>())
+    says(mut rig, steve, 1, ["changed"])
+    rig.tick_n(2)
+    // An enderman with its mouth open that was stared at, and an evoker's fangs, as they're synced.
+    let sent = rig.clients[steve].play_bytes.take()!
+    let (enderman, _) = shown(sent, ids[0])
+    let (evoker, _) = shown(sent, ids[1])
+    assert(holds(enderman, [17, 8, 1]) and holds(enderman, [18, 8, 1]) and holds(evoker, [17, 0, 2]), "{enderman} {evoker}")
+
+    rig.clients[steve].play_bytes = some(List<(i32, List<u8>)>())
+    rig.tick_n(8)
+    says(mut rig, steve, 2, ["later"])
+    rig.tick_n(25)
+    says(mut rig, steve, 3, ["again 2147483647"])
+    assert(there(mut rig, "@e[type=squid]"), "it lives till then")
+    rig.tick_n(160)
+    says(mut rig, steve, 4, ["danced true false attack 6 drink 5"])
+    assert(not there(mut rig, "@e[type=squid,nbt=\{Health:10.0f\}]"), "the laser hit it")
+    let (_, heard) = shown(rig.clients[steve].play_bytes.take()!, ids[2])
+    assert(heard.contains(21), "what a client hears a laser by: {heard}")
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+}
+
+// Even with a grant a server command cannot borrow a live instance.
+fn live_only() {
+    let server = CtxToken.make(SCOPE_SERVER, false, 1, 1)
+    let live = CtxToken.make(SCOPE_LIVE, false, 1, 1)
+    let grant = 1u64 << u64(CAP_LIVE)
+    for call in [FN_LIVE_ENTITY_SET, FN_LIVE_MOB_LINK, FN_LIVE_RAIDS, FN_LIVE_RAID_HEROES, FN_LIVE_RAID_SET] {
+        assert(check_call(call, server, Invocation { token: server, granted: grant, features: FEATURES_ALL }) == STATUS_WRONG_SCOPE)
+        assert(check_call(call, live, Invocation { token: live, granted: 0, features: FEATURES_ALL }) == STATUS_MISSING_CAPABILITY)
+        assert(check_call(call, live, Invocation { token: live, granted: grant, features: FEATURES_ALL }) == STATUS_OK)
+    }
+}
+
+pub fn main() {
+    live_only()
+    set_workers(case_workers())
+    if let dir = variable("CALCITE_LIVE_FOES_RECORD") {
+        recorded(dir)
+        return
+    }
+    if let dir = variable("CALCITE_LIVE_FOES_REPLAY") {
+        var replay = replaying_server(dir.copy(), ID, [], SEED, read(join(dir, "inputs"))!)
+        let report = replay.replay_all()
+        assert(report.same(), report.to_string())
+        return
+    }
+    if let dir = variable("CALCITE_LIVE_FOES_GUARD") {
+        var rig = probe_server(dir, ID)
+        let steve = joined(mut rig, "Steve")
+        let world = u64.parse(step(mut rig, steve, 0)[0])!
+        guard(mut rig, world, "wards", GuardBox { min_x: 4, min_y: -64, min_z: 4, max_x: 31, max_y: 0, max_z: 31, deny: cause_bit(CAUSE_PLUGIN) })
+        says(mut rig, steve, 9, ["kept"])
+        stopped(mut rig)
+        return
+    }
+    if let dir = variable("CALCITE_LIVE_FOES_GUEST") {
+        var settings = probe_settings(dir, ID, false, ["guest"])
+        settings.wasm = some(WasmConfig { allow_download: true })
+        var rig = server_on(settings, ID, ["guest"])
+        rig.console("summon zombie 8.5 -60 8.5 \{NoAI:1b,Invulnerable:1b\}")
+        rig.tick_n(2)
+        let said = answer(mut rig, "guest:poke")
+        // The sandbox checks the grant before it dispatches a command's imports.
+        assert(said == "missing_capability missing_capability missing_capability missing_capability missing_capability", said)
+        stopped(mut rig)
+        return
+    }
+    let code = probe(IMPORTS, CODE)
+    let foes = live_fixture("foes", ID, code.copy(), "\"live\"", api: "1.175")
+    let sandbox = variable("CALCITE_LIVE_INSTANCE_FIXTURES") != none or has_wasm_ld()
+    let beside = if sandbox { live_fixture("foe_guest", ID, code, "\"live\"", [("guest", String(GUEST), "\"commands\", \"whole_world\"")], api: "1.175") } else { none }
+    let built = foes else return
+    run_child_on("plugin_live_foes", "CALCITE_LIVE_FOES_RECORD", built, 1, true)
+    for workers in [1usize, 4usize] { run_child_on("plugin_live_foes", "CALCITE_LIVE_FOES_REPLAY", built, workers, true) }
+    run_child("plugin_live_foes", "CALCITE_LIVE_FOES_GUARD", built)
+    if let dir = beside { run_child("plugin_live_foes", "CALCITE_LIVE_FOES_GUEST", dir) }
+    println("ok")
+}
