@@ -139322,10 +139322,17 @@ impl Network {
         let mud = f.block_named(String("minecraft:mud")) else return false
         let what = What { block: i32.wrap(f.block(state)), after: i32.wrap(mud), item: self.item_number(stack_item(some(held.copy()))) }
         if self.barred(mut con, ACT_BUILD, x, y, z, what) { return false }
+        // Asked twice, as a tool that changes a block (rounds 173 and 173b).
+        if not self.player_change_let(mut con, (x, y, z), f.default_state(mud)) { return false }
+        let left = self.use_place_let(mut con, hand, c, (x, y, z), f.default_state(mud))
         self.levels[d].play_sound(x, y, z, String("entity.generic.splash"), 1.0f32, 1.0f32)
-        if not con.player.abilities.instabuild {
-            set_held(mut con, hand, shrunk(held.copy(), 1))
+        let made = left else {
+            self.levels[d].play_sound(x, y, z, String("item.bottle.empty"), 1.0f32, 1.0f32)
+            self.send_level_events_with(d, mut con)
+            return false
         }
+        // What a plugin put in their hand meanwhile stays.
+        if not con.player.abilities.instabuild and still_held(con, hand, held.copy()) != none { consume_held(mut con, hand) }
         for _ in 0..5 {
             let px = f64(x) + self.levels[d].next_double()
             let pz = f64(z) + self.levels[d].next_double()
@@ -139337,7 +139344,7 @@ impl Network {
             err(thrown) => self.levels[d].unimplemented(thrown.message),
         }
         let lent_maps = self.maps_acquire(d)
-        _ = self.write_block(d, x, y, z, f.default_state(mud), 3)
+        _ = self.write_block(d, x, y, z, made, 3)
         self.maps_release(d, lent_maps)
         self.make_drops_for(mut con)
         self.send_level_events_with(d, mut con)
@@ -139539,13 +139546,28 @@ impl Network {
         }
         let before = brush_stage(count)
         let n = count + 1
+        let after = brush_stage(n)
+        let next = if n >= 10 { brushed_into(f, state) } else if before != after {
+            match f.with_int(state, String("dusted"), after) {
+                ok(dusted) => some(dusted),
+                err(_) => none,
+            }
+        } else { none }
+        if let to = next {
+            // A stroke that a plugin keeps from the block doesn't count, so they're asked again with the next, as recorded on Paper 26.4.1
+            // (round 173).
+            if not self.player_change_let(mut con, (x, y, z), to) {
+                self.levels[d].brushing.insert(k, (count, resets, now + 10, hit))
+                self.levels[d].schedule_block_tick(f.block(state), x, y, z, 2, 0)
+                return false
+            }
+        }
         self.levels[d].brushing.insert(k, (n, resets, now + 10, hit))
         if n >= 10 {
             self.brushing_completed(mut con, d, f, state, x, y, z, hit)
             return true
         }
         self.levels[d].schedule_block_tick(f.block(state), x, y, z, 2, 0)
-        let after = brush_stage(n)
         if before != after {
             match f.with_int(state, String("dusted"), after) {
                 ok(dusted) => {
@@ -139642,11 +139664,9 @@ impl Network {
         }
         self.levels[d].level_event(3008, x, y, z, i32.wrap(state))
         self.send_level_events_with(d, mut con)
-        let name = f.codec.blocks.name(f.block(state)).copy()
-        let into = if name == "minecraft:suspicious_gravel" { "minecraft:gravel" } else if name == "minecraft:suspicious_sand" { "minecraft:sand" } else { "minecraft:air" }
-        let block = f.block_named(String(into)) else return
+        let into = brushed_into(f, state) else return
         let lent_maps = self.maps_acquire(d)
-        let changed = self.write_block(d, x, y, z, f.default_state(block), 3)
+        let changed = self.write_block(d, x, y, z, into, 3)
         self.maps_release(d, lent_maps)
         if changed { self.record_player_action(mut con, "brush_complete", item: "minecraft:brush", at: some((x, y, z))) }
     }
@@ -139679,14 +139699,16 @@ impl Network {
         let source = event_source_of(con)
         self.levels[d].play_sound_from(me, x, y, z, String("block.growing_plant.crop"), 1.0f32, 1.0f32)
         self.send_level_events_with(d, mut con)
+        // The only event of it on Paper 26.4.1 (rounds 173 and 173b).
+        let made = self.use_place_let(mut con, hand, c, (x, y, z), grown) else return false
         let lent_maps = self.maps_acquire(d)
-        _ = self.write_block(d, x, y, z, grown, 3)
+        _ = self.write_block(d, x, y, z, made, 3)
         self.maps_release(d, lent_maps)
-        self.post_change(d, f, x, y, z, source, grown)
+        self.post_change(d, f, x, y, z, source, made)
         // Flush synchronous neighbor drops and events before `hurtAndBreak` (CAL-1466).
         self.make_drops_for(mut con)
         self.send_level_events_with(d, mut con)
-        self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, 1)
+        if still_held(con, hand, held.copy()) != none { self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, 1) }
         self.send_level_events_with(d, mut con)
         con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
         return true
@@ -207191,6 +207213,14 @@ fn set_live_stack(con: mut Connection, slot: usize, stack: own Tag?) {
     if slot < MENU_SLOTS {
         set_slot_keeping_pick(mut con, slot, stack)
     }
+}
+
+// What the brushable block `state` is once it's brushed, sand or gravel.
+fn brushed_into(f: Facts, state: u32) -> u32? {
+    let name = f.codec.blocks.name(f.block(state)).copy()
+    let into = if name == "minecraft:suspicious_gravel" { "minecraft:gravel" } else if name == "minecraft:suspicious_sand" { "minecraft:sand" } else { "minecraft:air" }
+    let block = f.block_named(String(into)) else return none
+    return some(f.default_state(block))
 }
 
 // What the player's hand `hand` holds, 0 for the main and 1 for the off (CAL-139).

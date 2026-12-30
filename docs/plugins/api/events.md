@@ -2099,7 +2099,7 @@ The outcome of a staged drop. Requires `world_write`. Only the requesting plugin
 
 ## entity_change_block
 
-An entity is about to change a block: an enderman takes or leaves one, a falling block settles, a sheep grazes, a zombie breaks a door, a mob or a player tramples farmland, a player eats of a cake, puts a candle on one, fills a composter, hoes, strips or scrapes a block, waxes copper, puts an eye of ender in a frame, picks glow berries, lights up redstone ore, melts powder snow or tilts a big dripleaf, a burning arrow lights TNT, a thrown bottle of water puts a fire out, a ravager or a wither breaks what's in its way, or a boat a lily pad. Cancelling keeps the block. A falling block that's refused is gone and drops nothing.
+An entity is about to change a block: an enderman takes or leaves one, a falling block settles, a sheep grazes, a zombie breaks a door, a mob or a player tramples farmland, a player eats of a cake, puts a candle on one, fills a composter, hoes, strips or scrapes a block, waxes copper, puts an eye of ender in a frame, pours water on dirt, brushes suspicious sand or gravel, picks glow berries, lights up redstone ore, melts powder snow or tilts a big dripleaf, a burning arrow lights TNT, a thrown bottle of water puts a fire out, a ravager or a wither breaks what's in its way, or a boat a lily pad. Cancelling keeps the block. A falling block that's refused is gone and drops nothing.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |

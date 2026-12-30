@@ -2099,7 +2099,7 @@ Resultado do arremesso solicitado. Requer `world_write`. Só a instância do plu
 
 ## entity_change_block
 
-Uma entidade está prestes a mudar um bloco: um enderman pega ou deixa um, um bloco em queda se assenta, uma ovelha pasta, um zumbi quebra uma porta, uma criatura ou um jogador pisoteia terra arada, um jogador come um pedaço de bolo, põe uma vela nele, enche uma composteira, trabalha um bloco com enxada, pá ou machado, encera cobre, põe um olho de ender em uma moldura, colhe bagas brilhantes, ilumina minério de redstone, derrete neve fofa ou inclina uma gotejafolha grande, uma flecha em chamas acende TNT, uma garrafa de água arremessada apaga um fogo, um devastador ou um wither quebra o que está no caminho, ou um barco uma vitória-régia. Cancelar mantém o bloco. Um bloco em queda recusado some e não solta nada.
+Uma entidade está prestes a mudar um bloco: um enderman pega ou deixa um, um bloco em queda se assenta, uma ovelha pasta, um zumbi quebra uma porta, uma criatura ou um jogador pisoteia terra arada, um jogador come um pedaço de bolo, põe uma vela nele, enche uma composteira, trabalha um bloco com enxada, pá ou machado, encera cobre, põe um olho de ender em uma moldura, derrama água na terra, escova areia ou cascalho suspeito, colhe bagas brilhantes, ilumina minério de redstone, derrete neve fofa ou inclina uma gotejafolha grande, uma flecha em chamas acende TNT, uma garrafa de água arremessada apaga um fogo, um devastador ou um wither quebra o que está no caminho, ou um barco uma vitória-régia. Cancelar mantém o bloco. Um bloco em queda recusado some e não solta nada.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
