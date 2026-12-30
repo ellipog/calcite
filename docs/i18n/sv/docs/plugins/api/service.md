@@ -67,3 +67,21 @@ int32_t calcite_v1_service_call(uint64_t ctx, uint64_t service, uint32_t functio
 | `input` | `bytes` | Argumenten, som tjänsten definierar dem. |
 
 Resultat: `bytes`. Resultatet, som tjänsten definierar det.
+
+## plugin_services
+
+Visar en aktiv plugins tjänster i exportordning. Läsningen hämtar inget handtag och registrerar inga versionskrav. Vid omladdning visas de gamla tjänsterna tills den nya versionen tar över. `bad_argument` vid ogiltigt ID, `not_found` om pluginen inte är aktiv.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 488 | 1.103 | region, global, net, server, live | `messaging` | `services` | versionstålig |
+
+```c
+int32_t calcite_v1_plugin_services(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `plugin` | `str` | ID för pluginen som exporterar tjänsterna. |
+
+Resultat: `str`. Ett par `name version` per rad, utan byggmetadata. Hoppa över det en rad har efter dem, eftersom senare versioner kan lägga till mer. Tomt om pluginen inte exporterar några tjänster.

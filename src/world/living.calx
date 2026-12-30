@@ -48,6 +48,7 @@ import world.placing.{sound_id_of}
 import world.body.{Body, BodyFacts, EntitySound, Moved, PORTAL_DELAY, SavedBody, bool_or, int_or, short_or}
 import world.uuids.{uuid_of, uuid_tag}
 import java.uuid.{Uuid as JavaUuid}
+import registry.registries.{GameEventProfile}
 import world.vibrations.{post_chunk_reads}
 import world.cloud.{Dose}
 import world.collision.{Aabb, CollisionBlocks, EnvBox, EnvRead, EnvStamp, counted_ground, counted_in, sturdy_block}
@@ -737,6 +738,9 @@ pub enum Shown {
     LiquidEntry((i32, i32, i32), bool)
     /// A fishing hook is changing state. Its tick resumes after this notice.
     HookState(i32, i32)
+    /// A fish approached, bit or escaped. The approach and bite counters
+    /// after the change. Neither is positive once the bite expires.
+    HookProgress(i32, i32)
     /// The block an arrow struck, what it does of it, `onProjectileHit`, which its level deals
     /// before the arrow lands (CAL-159).
     Struck(BlockStruck)
@@ -748,9 +752,9 @@ pub enum Shown {
     Pearled(PearlHit)
     /// What a snowball hit, which its level deals, `onHit`, before its removal's sent (CAL-201).
     Snowballed(PearlHit)
-    /// What an egg hit, as a snowball's, with how many chickens it hatches, its turn and its
-    /// stack, which its level deals, `ThrownEgg.onHit` (CAL-214).
-    Egged((PearlHit, i32, f32, Tag))
+    /// An egg's impact, the number drawn, and the yaw, pitch and shared flags
+    /// of the shot then. The hit already carries the egg stack.
+    Egged((PearlHit, i32, (f32, f32, i32)))
     /// What a bottle o' enchanting hit, as a snowball's, with how much experience it lets out,
     /// the way it's thrown, and whether it's silent, which its level deals,
     /// `ThrownExperienceBottle.onHit` (CAL-214).
@@ -1477,6 +1481,7 @@ pub struct LivingFacts {
     pub path_edits: PathTable = PathTable()
     /// The mob types plugins registered, which each mob of theirs is made by (CAL-3389).
     pub plugin_mobs: PluginMobs = PluginMobs()
+    pub game_event_profiles: Shared<Map<String, GameEventProfile>>? = none
     /// The sulfur cube archetypes, `sulfur_cube_archetype`'s, in its order (CAL-402).
     pub archetypes: List<Archetype>
     /// `#knocks_back_players_even_with_zero_damage` (26.4): items whose zero-damage hits still
@@ -8527,7 +8532,7 @@ pub const COMBAT_KNOCKBACK: u32 = 3
 pub const WORKER_COMBAT_OPS: u32 = (1u32 << COMBAT_DAMAGE) | (1u32 << COMBAT_COOLDOWN) | (1u32 << COMBAT_KNOCKBACK)
 
 /// What a level's plugins are asked about in the middle of a living entity's turn, as bits
-/// (CAL-2822). Hurts and heals keep all mobs on the server thread. Effect ticks keep only
+/// (CAL-2822). Hurts and heals keep all mobs on the server thread. Block reactions and effect ticks keep only
 /// the types a listener can hear.
 pub const HEARS_DAMAGE: u32 = 1
 pub const HEARS_HEAL: u32 = 2
@@ -8536,6 +8541,8 @@ pub const HEARS_BODY_WEAR: u32 = 4
 pub const HEARS_LAND: u32 = 8
 /// A plugin can skip the action of a due effect before it hurts, heals or changes the entity.
 pub const HEARS_EFFECT_TICK: u32 = 16
+/// A handler can decline one block's contribution to a mob's movement through it.
+pub const HEARS_MOB_BLOCK_CONTACT: u32 = 32
 
 /// How hard a hurt pushes what it hurts, `dealDefaultKnockback`'s `0.4F` made a double.
 pub const HURT_PUSH: f64 = 0.4000000059604645
@@ -8713,6 +8720,19 @@ pub fn reduced_damage(r: Reductions) -> (f32, f32) {
 /// UUID, place and motion, its turn, its health, and its shared flags.
 pub type Victim = LivingView
 
+/// The action that restores health. Carry it through the combat call so the server
+/// only has to build the event fields when a plugin listens.
+pub enum HealOrigin {
+    Regeneration
+    Passive
+    WitherSpawn
+    InstantEffect
+    Peaceful
+    Food
+    Interaction
+    WitherSkull
+}
+
 /// What calls plugins' `combat` ops for a level's hurts and pushes on the server's thread, as
 /// `Warding`'s `combat_damage`, `combat_cooldown` and `combat_knockback` ask (CAL-2186, CAL-2187):
 /// none where the op's plugins can't answer, for vanilla's own.
@@ -8721,8 +8741,9 @@ pub interface CombatCalls {
     fn cooldown(self, here: u64, victim: Victim, d: Damage, types: DamageTypes, damage: f32, last_hurt: f32, cooldown: i32) -> (u32, i32)?
     fn knockback(self, here: u64, victim: Victim, d: Damage, types: DamageTypes, k: Knock) -> (f64, f64, f64)?
     fn hurt(self, here: u64, mob: u64, victim: Victim, d: Damage, amount: f32, push: f64) -> (f32, f64)?
-    fn heal(self, here: u64, mob: u64, victim: Victim, amount: f32, reason: str) -> f32?
+    fn heal(self, here: u64, mob: u64, victim: Victim, amount: f32, origin: HealOrigin) -> f32?
     fn land(self, here: u64, victim: Victim, state: u32, at: (i32, i32, i32), distance: f64) -> f64?
+    fn mob_contact(self, here: u64, victim: Victim, state: u32, at: (i32, i32, i32)) -> bool
     fn effect_tick(self, here: u64, mob: u64, victim: Victim, effect: ActiveEffect) -> bool
     fn body_wear(self, here: u64, victim: Victim, stack: Tag, amount: i32, change: i32) -> (i32, bool)?
 }
@@ -8871,9 +8892,9 @@ pub interface Warding {
     fn ask_hurt(self, mob: u64, victim: Victim, d: Damage, amount: f32, push: f64) -> (f32, f64)? {
         return some((amount, push))
     }
-    /// What plugins' `entity_heal` leaves of a heal of `amount` of `victim`, the mob at the address
-    /// `mob`, `reason` why: none where one cancels it (CAL-2822).
-    fn ask_heal(self, mob: u64, victim: Victim, amount: f32, reason: str) -> f32? {
+    /// What remains of this mob's recovery after `entity_heal`, or none if a handler
+    /// cancels it (CAL-2822).
+    fn ask_heal(self, mob: u64, victim: Victim, amount: f32, origin: HealOrigin) -> f32? {
         return some(amount)
     }
     /// Whether the due action of an active effect may run. The timer advances either way.

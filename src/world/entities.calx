@@ -70,7 +70,7 @@ import world.entity_data.{AIR_SUPPLY, CROUCHING_FLAG, EntityData, FALL_FLYING_FL
 import plugin.filters.{KindSet}
 import plugin.abi_v1.{LIVE_ENTITIES_ITEMS, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_OTHERS, LIVE_ENTITIES_OWN, LIVE_MOVER_PISTON, LIVE_MOVER_SHULKER_BOX, LiveEntity}
 import plugin.abi_v1.{LIVE_FIELD_CLOSED, LIVE_FIELD_DAMAGE_COOLDOWN, LIVE_FIELD_FISHING_MAX_DISTANCE, LIVE_FIELD_FURNACE_FUEL, LIVE_FIELD_GLIDING, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_SHAKEN, LIVE_FIELD_SITTING, LIVE_FIELD_STEP_HEIGHT, LIVE_FIELD_XXA, LIVE_FIELD_ZZA}
-import plugin.abi_v1.{LIVE_FIELD_AIR, LIVE_FIELD_BODY_YAW, LIVE_FIELD_FALL_DISTANCE, LIVE_FIELD_FIRE_IMMUNE, LIVE_FIELD_FIRE_TICKS, LIVE_FIELD_GLOWING, LIVE_FIELD_HEAD_YAW, LIVE_FIELD_HEALTH, LIVE_FIELD_INVISIBLE, LIVE_FIELD_INVULNERABLE, LIVE_FIELD_ITEM_AGE, LIVE_FIELD_NEEDS_SYNC, LIVE_FIELD_NO_GRAVITY, LIVE_FIELD_NO_PHYSICS, LIVE_FIELD_ON_GROUND, LIVE_FIELD_PICKUP_DELAY, LIVE_FIELD_PORTAL_COOLDOWN, LIVE_FIELD_SILENT, LIVE_FIELD_SNEAKING}
+import plugin.abi_v1.{LIVE_FIELD_AIR, LIVE_FIELD_AIR_DRAG, LIVE_FIELD_BODY_YAW, LIVE_FIELD_DEFAULT_GRAVITY, LIVE_FIELD_FALL_DISTANCE, LIVE_FIELD_FIRE_IMMUNE, LIVE_FIELD_FIRE_TICKS, LIVE_FIELD_GLOWING, LIVE_FIELD_GRAVITY, LIVE_FIELD_HEAD_YAW, LIVE_FIELD_HEALTH, LIVE_FIELD_INVISIBLE, LIVE_FIELD_INVULNERABLE, LIVE_FIELD_ITEM_AGE, LIVE_FIELD_NEEDS_SYNC, LIVE_FIELD_NO_GRAVITY, LIVE_FIELD_NO_PHYSICS, LIVE_FIELD_ON_GROUND, LIVE_FIELD_PICKUP_DELAY, LIVE_FIELD_PORTAL_COOLDOWN, LIVE_FIELD_SILENT, LIVE_FIELD_SNEAKING}
 import world.refs.{EntityRefs}
 import world.scoreboard.{Allegiance, RULE_ALWAYS, same_team, team_pushes}
 import world.effects.{ActiveEffect, Details, HERO_OF_THE_VILLAGE, SPEED, effect_id}
@@ -687,6 +687,17 @@ pub struct NearTnt {
     pub idx: u32
     pub id: i32
 }
+
+// Only a launch that changed motion has an observer record. The coordinator
+// delivers these once the level and all connections are back in place.
+pub struct GeyserLaunch {
+    pub id: i32
+    pub x: f64
+    pub z: f64
+    pub motion: (f64, f64, f64)
+}
+
+pub const GEYSER_LIFT: f32 = 0.2f32
 
 // Connections stay with the coordinator. Keep the same cut for section
 // queries and area effects, even if a player moves before the source ticks.
@@ -2491,8 +2502,18 @@ pub struct Enchanted {
 // What mobs keep of a list of players: where those who are no spectators stand, in order of x, and
 // about them all; where in the list each is by ID, and their boxes that may be pushed; and what a
 // villager reads of each. `same_place` compares what goes into it.
+fn pack_cell32(x: f64, z: f64) -> i64 {
+    let cx = i32.saturate(x.floor()) >> 5
+    let cz = i32.saturate(z.floor()) >> 5
+    return (i64(cx) << 32) | i64(u32.wrap(cz))
+}
+
 struct PlayerPlaces {
     near_players: Shared<PlayerOrder>? = none
+    near_xyz: List<(f64, f64, f64)> = List<(f64, f64, f64)>()
+    near_32_cells: OpenHashSet<i64> = OpenHashSet<i64>()
+    near_32_valid: bool = false
+    near_span_wide: bool = false
     near_min_x: f64 = 0.0
     near_max_x: f64 = 0.0
     near_min_y: f64 = 0.0
@@ -2512,6 +2533,12 @@ struct PlayerPlaces {
 impl PlayerPlaces {
     fn forget(mut self) {
         self.near_players = none
+        self.near_xyz.clear()
+        if not self.near_32_cells.is_empty() {
+            self.near_32_cells.clear()
+        }
+        self.near_32_valid = false
+        self.near_span_wide = false
         self.player_idx_ready = false
         self.villager_player_nears_ready = false
         if not self.gossip_snapshots.is_empty() {
@@ -2682,6 +2709,11 @@ pub struct Entities {
     non_player_sections: OpenHashMap<i64, List<(i32, i32, usize)>> = OpenHashMap<i64, List<(i32, i32, usize)>>()
     // Positions in sections excluding thrown items, in the same hit order.
     non_thrown_slots: OpenHashMap<i64, List<usize>> = OpenHashMap<i64, List<usize>>()
+    thrown_in_section: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
+    removed_since_prune: bool = false
+    shulker_bullet_ids: List<i32> = List<i32>()
+    // Per-handle cached index into `players` for sound upper-bound despawn checks.
+    near_hint: List<u16> = List<u16>()
     np_section_pos: OpenHashMap<i32, usize> = OpenHashMap<i32, usize>()
     np_section_live: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
     non_player_chunk_sections: OpenHashMap<i64, List<i64>> = OpenHashMap<i64, List<i64>>()
@@ -2952,8 +2984,8 @@ pub struct Entities {
     /// server's thread, where the claims are called. Set by the server before each tick
     /// (CAL-2186).
     pub combat_claims: CombatAsks = CombatAsks()
-    /// Only mobs of these types can call a landing handler in their turn.
-    pub landing_types: KindSet = KindSet()
+    /// Mobs of these types can ask a landing or block contact handler during their turn.
+    pub block_turn_types: KindSet = KindSet()
     /// Only these types may have a callback when an effect acts.
     pub effect_tick_types: KindSet = KindSet()
     /// Whether plugins hear of hurts or heals this tick, which they're asked about in the middle of a
@@ -3114,6 +3146,8 @@ pub struct Entities {
     paused_hook: usize? = none
     /// Listen for changes of a fishing hook's state, as set by the level each tick.
     pub watches_hook_states: bool = false
+    /// Whether to report a fish approaching, biting or escaping.
+    pub watches_hook_progress: bool = false
     // The hook and its next state while its level tells plugins of the change.
     hook_state_due: (i32, i32)? = none
     /// Whether plugins are to be asked about what projectiles hit, `projectile_hit`, as its level
@@ -3422,6 +3456,15 @@ impl Entities {
 
     fn ensure_frozen_handle(mut self, i: usize) {
         self.unsee(i)
+        if self.cut_active {
+            let k = self.home[i]
+            let off = self.offset[i]
+            self.ensure_frozen_slot(k, off)
+        }
+    }
+
+    @inline
+    fn ensure_frozen_only(mut self, i: usize) {
         if self.cut_active {
             let k = self.home[i]
             let off = self.offset[i]
@@ -4337,7 +4380,7 @@ impl Entities {
     fn hot_pushed(mut self, i: usize) {
         if i < self.hot.len() {
             self.hot[i].needs_sync = true
-            self.hot[i].falling_clean = false
+            self.hot[i].track_quiet = false
         }
     }
 
@@ -4362,11 +4405,13 @@ impl Entities {
             if had.needs_sync {
                 had.needs_sync = now.needs_sync
             }
-            if not had.falling_clean {
-                had.falling_clean = now.falling_clean
+            if not had.track_quiet {
+                had.track_quiet = now.track_quiet
             }
-            had.iso_pure = now.iso_pure
-            had.iso_wide = now.iso_wide
+            if self.width > 1 {
+                had.iso_pure = now.iso_pure
+                had.iso_wide = now.iso_wide
+            }
             let at = self.section_of.get(now.entity_id)
             now.has_sec = at != none
             now.sec_key = at ?? had.sec_key
@@ -4964,6 +5009,9 @@ impl Entities {
             self.offset[w] = next[k].rows.len()
             if w < self.hot.len() and i < self.hot.len() {
                 self.hot[w] = self.hot[i]
+                if self.width > 1 and size == 1 {
+                    self.hot[w].valid = false
+                }
             }
             self.nav_place[w] = self.nav_place[i]
             if i != w {
@@ -4976,6 +5024,7 @@ impl Entities {
         self.offset.truncate(w)
         self.hot.truncate(w)
         self.nav_place.truncate(w)
+        self.near_hint.clear()
         self.empty = 0
         self.stores = next
         self.width = size
@@ -5072,9 +5121,9 @@ impl Entities {
 
     // Whether plugins may be asked something in the middle of the turn of a mob of the type `kind`,
     // which only the server's thread does: they've a claim on its combat, or hear of hurts,
-    // heals or effect ticks.
+    // heals, block reactions or effect ticks.
     fn asks_in_turn(self, kind: u32) -> bool {
-        return self.plugins_hear or self.landing_types.has(kind) or self.effect_tick_types.has(kind) or self.combat_claims.asks_any(kind, WORKER_COMBAT_OPS)
+        return self.plugins_hear or self.block_turn_types.has(kind) or self.effect_tick_types.has(kind) or self.combat_claims.asks_any(kind, WORKER_COMBAT_OPS)
     }
 
     /// Combined single-lookup head inspection for an owner queue:
@@ -5123,7 +5172,7 @@ impl Entities {
         }
         if let Entity.Mob(__mb13) = mut row.value {
             let a = mut __mb13.value else panic("empty mob")
-            if self.prepare_mob(mut a, true, false, lf, f, blocks, items, players, true) != none {
+            if self.prepare_mob(mut a, true, false, lf, f, blocks, items, players, true, some(i)) != none {
                 panic("unready mob turn")
             }
         } else {
@@ -5181,9 +5230,6 @@ impl Entities {
             ctx.plugin_targets.clear()
         }
         var effect = ctx.stores[0].yielded.take()!
-        if settled(effect.value.pause) {
-            self.refresh_hot_at(i)
-        }
         effect.value.at = i
         if let info = sample {
             effect.value.sample = some((info, elapsed))
@@ -5611,7 +5657,7 @@ impl Entities {
             self.now_carries(id)
         }
         var hot_entry = hot_from_body(p.body, FALLING, p.body.needs_sync, p.body.portal_process == none)
-        hot_entry.falling_clean = not p.body.needs_sync and not p.body.sync_position and not p.body.sync_velocity and p.body.passengers.is_empty() and not p.data.is_dirty()
+        hot_entry.track_quiet = not p.body.needs_sync and not p.body.sync_position and not p.body.sync_velocity and p.body.predicted == (0.0, 0.0, 0.0) and p.body.passengers.is_empty() and not p.data.is_dirty()
         self.at.put_live(id, place)
         let k = self.running ?? 0
         self.home.push(k)
@@ -6932,6 +6978,39 @@ impl Entities {
         return self.hopper_world_near_swept(positions, candidates != none and limit <= 8)
     }
 
+    /// `hopper_world_near` without its items, for droppers and crafters, which only ever put things in
+    /// a container entity: every shot has it made again, so nothing is looked through where no cart
+    /// or boat is within `reach`, the box about what all `positions` reach, `hopper_reach_of`.
+    pub fn container_world_near(self, positions: List<BlockPos>, reach: Aabb?) -> HopperWorld {
+        if self.hopper_candidate_count() != none {
+            var any = false
+            if let area = reach {
+                for id in self.cart_ids {
+                    any = any or self.holds_within(self.at.get(id), area)
+                }
+                for id in self.collider_ids {
+                    any = any or self.holds_within(self.at.get(id), area)
+                }
+            }
+            if not any {
+                var w = HopperWorld()
+                w.noting = self.noting
+                w.noting_held = self.noting_held
+                return w
+            }
+        }
+        var w = self.hopper_world_near(positions)
+        w.items.clear()
+        return w
+    }
+
+    // Whether the row at `row` is a cart or boat with a container that meets `area`.
+    fn holds_within(self, row: usize?, area: Aabb) -> bool {
+        var bounds: Aabb? = none
+        self.include_hopper_row(row, mut bounds)
+        return if let b = bounds { b.intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) } else { false }
+    }
+
     pub fn hopper_world_near_reference(self, positions: List<BlockPos>) -> HopperWorld {
         return self.hopper_world_near_per_position(positions, self.len())
     }
@@ -7857,12 +7936,11 @@ impl Entities {
         var out = List<(i32, i32, f64, f64, f64, i32)>()
         for row in 0..self.home.len() {
             if self.reads_hot(row) {
-                let h = self.hot[row]
-                if h.valid {
-                    if h.counted_mob {
-                        let is_hidden = if h.has_sec { not self.chunk_accessible(section_chunk(h.sec_key).pack()) } else { self.hidden(h.entity_id) }
+                if self.hot[row].valid {
+                    if self.hot[row].counted_mob {
+                        let is_hidden = if self.hot[row].has_sec { not self.chunk_accessible(section_chunk(self.hot[row].sec_key).pack()) } else { self.hidden(self.hot[row].entity_id) }
                         if not is_hidden {
-                            out.push((h.category, h.kind_id, h.x, h.y, h.z, h.entity_id))
+                            out.push((self.hot[row].category, self.hot[row].kind_id, self.hot[row].x, self.hot[row].y, self.hot[row].z, self.hot[row].entity_id))
                         }
                     }
                     continue
@@ -9834,7 +9912,7 @@ impl Entities {
             self.now_carries(id)
         }
         var hot_entry = hot_from_body(p.body, FALLING, p.body.needs_sync, p.body.portal_process == none)
-        hot_entry.falling_clean = not p.body.needs_sync and not p.body.sync_position and not p.body.sync_velocity and p.body.passengers.is_empty() and not p.data.is_dirty()
+        hot_entry.track_quiet = not p.body.needs_sync and not p.body.sync_position and not p.body.sync_velocity and p.body.predicted == (0.0, 0.0, 0.0) and p.body.passengers.is_empty() and not p.data.is_dirty()
         self.at.put_live(id, place)
         let k = self.running ?? 0
         self.home.push(k)
@@ -10781,6 +10859,11 @@ impl Entities {
         if is_shooter_hint and not self.shooter_hint_ids.contains(id) {
             self.shooter_hint_ids.push(id)
         }
+        if let Entity.Fireball(b) = e {
+            if b.kind == SHULKER_BULLET and not self.shulker_bullet_ids.contains(id) {
+                self.shulker_bullet_ids.push(id)
+            }
+        }
         let watched_kind = if let w = self.watched_coming { w.value.kind_of(e) } else { none }
         if let kind = watched_kind { self.customs_told.push(CustomTold { id: id, kind: kind, came: true }) }
         let new_body = body_of(e)
@@ -11182,6 +11265,7 @@ impl Entities {
             self.stores[k].rows[off] = none
         }
         self.at.remove_live(id)
+        self.removed_since_prune = true
         if not self.plugin_goal_ids.is_empty() {
             self.plugin_goal_ids.remove(id)
         }
@@ -11266,6 +11350,7 @@ impl Entities {
             }
         }
         self.at.remove_live(id)
+        self.removed_since_prune = true
         _ = self.arrival.remove(id)
         self.empty += 1
         self.out_of_tick_list(id)
@@ -11752,7 +11837,7 @@ impl Entities {
             if let e = bx.value {
                 if let Entity.Mob(__mb107) = e {
                     let m = __mb107.value else panic("empty mob")
-                    refresh_hot_mob(mut self.hot[i], m, key)
+                    refresh_hot_mob(mut self.hot[i], m, key, not self.cut_active)
                 }
             }
         }
@@ -12906,7 +12991,7 @@ impl Entities {
     /// Returns `(idle, handled, kind, packed_dirty, attrs_dirty)`.
     pub fn track_non_player_send(mut self, id: i32, tr: mut ItemTracker, lf: LivingFacts?, ticking: bool, tr_sec_changed: bool, has_players: bool, out: mut List<Sent>) -> (bool, bool, u8, List<u8>?, List<Snapshot>) {
         let idx = self.at.get(id) else return (true, false, 0u8, none, List<Snapshot>())
-        let has_hot = idx < self.hot.len() and self.hot[idx].valid
+        let has_hot = self.reads_hot(idx) and self.hot[idx].valid
         if not tr_sec_changed and not ticking {
             if has_hot {
                 if not self.hot[idx].needs_sync {
@@ -12950,13 +13035,48 @@ impl Entities {
                 }
             }
         }
-        let kind = self.entity_kind_idx(idx)
-        if kind == 3u8 or kind == 4u8 {
+        let kind = if has_hot {
+            let kb = self.hot[idx].kind_bit
+            if kb == 8 {
+                4u8
+            } else {
+                match kb {
+                    1 => 1u8,
+                    4 => 3u8,
+                    2 => 2u8,
+                    16 => 5u8,
+                    32 => 6u8,
+                    64 => 7u8,
+                    128 => 8u8,
+                    256 => 9u8,
+                    512 => 10u8,
+                    1024 => 11u8,
+                    FALLING => 12u8,
+                    BOATS => 13u8,
+                    CARTS => 14u8,
+                    2048 => 15u8,
+                    HANGING => 16u8,
+                    8192 => 17u8,
+                    32768 => 18u8,
+                    OMENS => 19u8,
+                    _ => self.entity_kind_idx(idx),
+                }
+            }
+        } else {
+            self.entity_kind_idx(idx)
+        }
+        if kind == 4u8 or kind == 3u8 {
+            if has_hot and out.is_empty() and not tr_sec_changed and not tr.section_changed and ticking and self.hot[idx].track_quiet and tr.interval > 0 and tr.runs() % tr.interval != 0 {
+                tr.send_living_state(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0f32, 0.0f32, 0.0f32, false, false, false, none, List<i32>(), mut out)
+                return (false, true, kind, none, List<Snapshot>())
+            }
             var handled = false
             var packed: List<u8>? = none
             var attrs = List<Snapshot>()
             var new_sync = false
-            self.ensure_frozen_handle(idx)
+            var new_quiet = false
+            var did_effects = false
+            self.ensure_frozen_only(idx)
             if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
                 if let cx_ev = mut slot.value {
                     match mut cx_ev {
@@ -12966,6 +13086,7 @@ impl Entities {
                             if mb.living.effects_dirty {
                                 if let facts = lf {
                                     mb.living.update_dirty_effects(facts)
+                                    did_effects = true
                                 }
                             }
                             if tr.section_changed or mb.living.body.needs_sync or ticking {
@@ -12973,22 +13094,32 @@ impl Entities {
                                 let head = mb.living.y_head_rot
                                 tr.send_living_changes(mut mb.living.body, dirty, head, mut out)
                                 tr.section_changed = false
-                                var has_dirty = false
-                                for s in out {
-                                    if let Sent.Dirty = s {
-                                        has_dirty = true
-                                        break
+                                if not out.is_empty() {
+                                    let has_attrs = mb.living.attributes.has_synced()
+                                    if dirty or has_attrs {
+                                        var has_dirty = false
+                                        for s in out {
+                                            if let Sent.Dirty = s {
+                                                has_dirty = true
+                                                break
+                                            }
+                                        }
+                                        if has_dirty {
+                                            if dirty {
+                                                if let p = mb.living.data.pack_dirty() {
+                                                    tr.values = mb.living.data.pack_non_default()
+                                                    packed = some(p)
+                                                }
+                                            }
+                                            if has_attrs {
+                                                attrs = mb.living.attributes.take_synced()
+                                            }
+                                        }
                                     }
-                                }
-                                if has_dirty {
-                                    if let p = mb.living.data.pack_dirty() {
-                                        tr.values = mb.living.data.pack_non_default()
-                                        packed = some(p)
-                                    }
-                                    attrs = mb.living.attributes.take_synced()
                                 }
                             }
                             new_sync = mb.living.body.needs_sync or mb.living.effects_dirty
+                            new_quiet = not new_sync and not mb.living.body.sync_position and not mb.living.body.sync_velocity and mb.living.body.predicted == (0.0, 0.0, 0.0) and mb.living.body.passengers.is_empty() and not mb.living.data.is_dirty()
                         },
                         Entity.Stand(__sb128) => {
                             let a = mut __sb128.value else panic("empty stand")
@@ -12996,6 +13127,7 @@ impl Entities {
                             if a.living.effects_dirty {
                                 if let facts = lf {
                                     a.living.update_dirty_effects(facts)
+                                    did_effects = true
                                 }
                             }
                             if tr.section_changed or a.living.body.needs_sync or ticking {
@@ -13003,52 +13135,79 @@ impl Entities {
                                 let head = a.living.y_head_rot
                                 tr.send_living_changes(mut a.living.body, dirty, head, mut out)
                                 tr.section_changed = false
-                                var has_dirty = false
-                                for s in out {
-                                    if let Sent.Dirty = s {
-                                        has_dirty = true
-                                        break
+                                if not out.is_empty() {
+                                    let has_attrs = a.living.attributes.has_synced()
+                                    if dirty or has_attrs {
+                                        var has_dirty = false
+                                        for s in out {
+                                            if let Sent.Dirty = s {
+                                                has_dirty = true
+                                                break
+                                            }
+                                        }
+                                        if has_dirty {
+                                            if dirty {
+                                                if let p = a.living.data.pack_dirty() {
+                                                    tr.values = a.living.data.pack_non_default()
+                                                    packed = some(p)
+                                                }
+                                            }
+                                            if has_attrs {
+                                                attrs = a.living.attributes.take_synced()
+                                            }
+                                        }
                                     }
-                                }
-                                if has_dirty {
-                                    if let p = a.living.data.pack_dirty() {
-                                        tr.values = a.living.data.pack_non_default()
-                                        packed = some(p)
-                                    }
-                                    attrs = a.living.attributes.take_synced()
                                 }
                             }
                             new_sync = a.living.body.needs_sync or a.living.effects_dirty
+                            new_quiet = not new_sync and not a.living.body.sync_position and not a.living.body.sync_velocity and a.living.body.predicted == (0.0, 0.0, 0.0) and a.living.body.passengers.is_empty() and not a.living.data.is_dirty()
                         },
                         _ => {},
                     }
                 }
             }
+            if did_effects {
+                self.unsee(idx)
+            }
             if handled and has_hot {
-                self.hot[idx].needs_sync = new_sync
+                if self.hot[idx].needs_sync != new_sync {
+                    self.hot[idx].needs_sync = new_sync
+                }
+                if self.hot[idx].track_quiet != new_quiet {
+                    self.hot[idx].track_quiet = new_quiet
+                }
             }
             return (false, handled, kind, packed, attrs)
         }
         if kind == 1u8 {
-            let handled = self.track_item_send(id, mut tr, ticking, mut out)
+            if has_hot and self.hot[idx].track_quiet and not tr.no_gravity and not tr_sec_changed and ticking and tr.try_skip_clean_thrown() {
+                return (false, true, kind, none, List<Snapshot>())
+            }
+            let handled = self.track_item_send_at(idx, mut tr, ticking, mut out)
             return (false, handled, kind, none, List<Snapshot>())
         }
         if kind == 11u8 {
-            let (handled, pk) = self.track_tnt_send(id, mut tr, ticking, has_players, mut out)
+            let (handled, pk) = self.track_tnt_send_at(idx, mut tr, ticking, has_players, mut out)
             return (false, handled, kind, pk, List<Snapshot>())
         }
         if kind == 12u8 {
-            let (handled, pk) = self.track_falling_send(id, mut tr, ticking, has_players, mut out)
+            if has_hot and self.hot[idx].track_quiet and not tr_sec_changed and ticking and not tr.values_stale and tr.try_skip_clean_thrown() {
+                return (false, true, kind, none, List<Snapshot>())
+            }
+            let (handled, pk) = self.track_falling_send_at(idx, mut tr, ticking, has_players, mut out)
             return (false, handled, kind, pk, List<Snapshot>())
         }
         if kind == 14u8 {
-            let (handled, pk) = self.track_cart_send(id, mut tr, ticking, mut out)
+            let (handled, pk) = self.track_cart_send_at(idx, mut tr, ticking, mut out)
             return (false, handled, kind, pk, List<Snapshot>())
         }
         // Dirty values still need the type-specific metadata codecs in Network.
         // Fireballs also bundle projectile power with motion, even with clean data.
         if not self.nonlocal(idx) and kind != 10u8 and kind != 16u8 and kind != 21u8 {
-            self.ensure_frozen_handle(idx)
+            if has_hot and self.hot[idx].track_quiet and (kind != 2u8 or not tr.no_gravity) and not tr_sec_changed and ticking and tr.try_skip_clean_thrown() {
+                return (false, true, kind, none, List<Snapshot>())
+            }
+            self.ensure_frozen_only(idx)
             if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
                 if let entity = mut slot.value {
                     let sync = match mut entity {
@@ -13088,11 +13247,15 @@ impl Entities {
                     }
                     if let needs_sync = sync {
                         // The tracker marks the metadata position even if nothing changed.
-                        out.retain(|s| match s {
-                            Sent.Dirty => false,
-                            _ => true,
-                        })
-                        if has_hot { self.hot[idx].needs_sync = needs_sync }
+                        if not out.is_empty() {
+                            out.retain(|s| match s {
+                                Sent.Dirty => false,
+                                _ => true,
+                            })
+                        }
+                        if has_hot and self.hot[idx].needs_sync != needs_sync {
+                            self.hot[idx].needs_sync = needs_sync
+                        }
                         return (false, true, kind, none, List<Snapshot>())
                     }
                 }
@@ -13214,9 +13377,14 @@ impl Entities {
     /// `lend` / `give_back` (CAL-589).
     pub fn track_item_send(mut self, id: i32, tr: mut ItemTracker, ticking: bool, out: mut List<Sent>) -> bool {
         let idx = self.at.get(id) else return false
+        return self.track_item_send_at(idx, mut tr, ticking, mut out)
+    }
+
+    fn track_item_send_at(mut self, idx: usize, tr: mut ItemTracker, ticking: bool, out: mut List<Sent>) -> bool {
         var handled = false
         var new_sync = false
-        self.ensure_frozen_handle(idx)
+        var new_quiet = false
+        self.ensure_frozen_only(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
                 match mut cx_ev {
@@ -13229,28 +13397,43 @@ impl Entities {
                             let frozen: i32? = if e.frozen_changed { some(e.body.frozen()) } else { none }
                             e.frozen_changed = false
                             e.flags_changed = false
-                            let named = (e.named.dirty_entries(), e.named.non_default_entries())
+                            let named = if e.named.is_dirty() {
+                                let nd = e.named.dirty_entries()
+                                if nd.is_empty() { (nd, List<u8>()) } else { (nd, e.named.non_default_entries()) }
+                            } else {
+                                (List<u8>(), List<u8>())
+                            }
                             tr.send_changes(mut e.body, flags, named, frozen, changed, mut out)
                             tr.section_changed = false
                         }
                         new_sync = e.body.needs_sync
+                        new_quiet = not e.stack_changed and not e.flags_changed and not e.frozen_changed and not e.named.is_dirty() and not e.body.no_gravity and not e.body.needs_sync and not e.body.sync_position and not e.body.sync_velocity and e.body.predicted == (0.0, 0.0, 0.0) and e.body.passengers.is_empty()
                     },
                     _ => {},
                 }
             }
         }
         if handled and idx < self.hot.len() and self.hot[idx].valid {
-            self.hot[idx].needs_sync = new_sync
+            if self.hot[idx].needs_sync != new_sync {
+                self.hot[idx].needs_sync = new_sync
+            }
+            if self.hot[idx].track_quiet != new_quiet {
+                self.hot[idx].track_quiet = new_quiet
+            }
         }
         return handled
     }
 
     pub fn track_tnt_send(mut self, id: i32, tr: mut ItemTracker, ticking: bool, has_players: bool, out: mut List<Sent>) -> (bool, List<u8>?) {
         let idx = self.at.get(id) else return (false, none)
+        return self.track_tnt_send_at(idx, mut tr, ticking, has_players, mut out)
+    }
+
+    fn track_tnt_send_at(mut self, idx: usize, tr: mut ItemTracker, ticking: bool, has_players: bool, out: mut List<Sent>) -> (bool, List<u8>?) {
         var handled = false
         var packed: List<u8>? = none
         var new_sync = false
-        self.ensure_frozen_handle(idx)
+        self.ensure_frozen_only(idx)
         let still = self.tnt_shown_still or self.tnt_waited
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
@@ -13272,29 +13455,31 @@ impl Entities {
                                 tr.section_changed = false
                                 packed = tr.stand_still(p, mut out)
                                 p.data.clear_dirty()
-                                if idx < self.hot.len() and self.hot[idx].valid {
+                                if idx < self.hot.len() and self.hot[idx].valid and self.hot[idx].needs_sync != p.body.needs_sync {
                                     self.hot[idx].needs_sync = p.body.needs_sync
                                 }
                                 return (true, packed)
                             }
                             tr.send_thrown_changes(mut p.body, dirty, mut out)
                             tr.section_changed = false
-                            var has_dirty = false
-                            for s in out {
-                                if let Sent.Dirty = s {
-                                    has_dirty = true
-                                    break
+                            if dirty {
+                                var has_dirty = false
+                                for s in out {
+                                    if let Sent.Dirty = s {
+                                        has_dirty = true
+                                        break
+                                    }
                                 }
-                            }
-                            if has_dirty {
-                                if not has_players and p.data.only_tnt_fuse_non_default() {
-                                    p.data.clear_dirty()
-                                    tr.values_stale = true
-                                    tr.stale_tnt_fuse = p.fuse()
-                                } else if let pk = p.data.pack_dirty() {
-                                    tr.values = p.data.pack_non_default()
-                                    tr.values_stale = false
-                                    packed = some(pk)
+                                if has_dirty {
+                                    if not has_players and p.data.only_tnt_fuse_non_default() {
+                                        p.data.clear_dirty()
+                                        tr.values_stale = true
+                                        tr.stale_tnt_fuse = p.fuse()
+                                    } else if let pk = p.data.pack_dirty() {
+                                        tr.values = p.data.pack_non_default()
+                                        tr.values_stale = false
+                                        packed = some(pk)
+                                    }
                                 }
                             }
                         }
@@ -13304,7 +13489,7 @@ impl Entities {
                 }
             }
         }
-        if handled and idx < self.hot.len() and self.hot[idx].valid {
+        if handled and idx < self.hot.len() and self.hot[idx].valid and self.hot[idx].needs_sync != new_sync {
             self.hot[idx].needs_sync = new_sync
         }
         return (handled, packed)
@@ -13315,7 +13500,7 @@ impl Entities {
         var packed: List<u8>? = none
         var new_sync = false
         var new_clean = false
-        self.ensure_frozen_handle(idx)
+        self.ensure_frozen_only(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
                 match mut cx_ev {
@@ -13328,10 +13513,12 @@ impl Entities {
                                 has_dirty = tr.send_thrown_changes_silent(mut p.body, dirty)
                             } else {
                                 tr.send_thrown_changes(mut p.body, dirty, mut out)
-                                for s in out {
-                                    if let Sent.Dirty = s {
-                                        has_dirty = true
-                                        break
+                                if dirty {
+                                    for s in out {
+                                        if let Sent.Dirty = s {
+                                            has_dirty = true
+                                            break
+                                        }
                                     }
                                 }
                             }
@@ -13351,15 +13538,15 @@ impl Entities {
                             }
                         }
                         new_sync = p.body.needs_sync
-                        new_clean = not p.body.needs_sync and not p.body.sync_position and not p.body.sync_velocity and p.body.passengers.is_empty() and not p.data.is_dirty()
+                        new_clean = not p.body.needs_sync and not p.body.sync_position and not p.body.sync_velocity and p.body.predicted == (0.0, 0.0, 0.0) and p.body.passengers.is_empty() and not p.data.is_dirty()
                     },
                     _ => {},
                 }
             }
         }
         if handled and idx < self.hot.len() and self.hot[idx].valid {
-            self.hot[idx].needs_sync = new_sync
-            self.hot[idx].falling_clean = new_clean
+            if self.hot[idx].needs_sync != new_sync { self.hot[idx].needs_sync = new_sync }
+            if self.hot[idx].track_quiet != new_clean { self.hot[idx].track_quiet = new_clean }
         }
         return (handled, packed)
     }
@@ -13400,19 +13587,23 @@ impl Entities {
             }
             let idx = self.at.get(id) else continue
             let tr_sec_changed = tr.section_changed
-            if self.reads_hot(idx) {
-                let h = self.hot[idx]
-                if h.valid {
-                    if not tr_sec_changed and not ticking and not h.needs_sync {
+            if self.reads_hot(idx) and self.hot[idx].valid {
+                if not tr_sec_changed and not ticking and not self.hot[idx].needs_sync {
+                    continue
+                }
+                let kb = self.hot[idx].kind_bit
+                if kb == 8 {
+                    if self.hot[idx].track_quiet and not tr_sec_changed and not tr.section_changed and ticking and tr.interval > 0 and tr.runs() % tr.interval != 0 {
+                        out.clear()
+                        tr.send_living_state(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0f32, 0.0f32, 0.0f32, false, false, false, none, List<i32>(), mut out)
                         continue
                     }
-                    if h.kind_bit == FALLING and h.falling_clean and not tr_sec_changed and ticking and tr.try_skip_clean_thrown() {
+                } else if kb == FALLING {
+                    if self.hot[idx].track_quiet and not tr_sec_changed and ticking and tr.try_skip_clean_thrown() {
                         continue
                     }
-                    if h.kind_bit == FALLING {
-                        _ = self.track_falling_send_at(idx, mut tr, ticking, false, mut out)
-                        continue
-                    }
+                    _ = self.track_falling_send_at(idx, mut tr, ticking, false, mut out)
+                    continue
                 }
             }
             out.clear()
@@ -13426,69 +13617,59 @@ impl Entities {
 
     pub fn track_cart_send(mut self, id: i32, tr: mut ItemTracker, ticking: bool, out: mut List<Sent>) -> (bool, List<u8>?) {
         let idx = self.at.get(id) else return (false, none)
-        let live_cart = {
-            let source_slot = self.stores[self.source(idx)].rows[self.offset[idx]] else return (false, none)
-            if let entity = source_slot.value {
-                if let Entity.Cart(cart) = entity {
-                    not cart.body.removed
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        }
-        if not live_cart {
+        return self.track_cart_send_at(idx, mut tr, ticking, mut out)
+    }
+
+    fn track_cart_send_at(mut self, idx: usize, tr: mut ItemTracker, ticking: bool, out: mut List<Sent>) -> (bool, List<u8>?) {
+        if self.nonlocal(idx) {
             return (false, none)
         }
-
         var handled = false
         var packed: List<u8>? = none
-        var key: i64 = 0
-        self.ensure_frozen_handle(idx)
-        self.invalidate_hot(idx)
+        var new_sync = false
+        self.ensure_frozen_only(idx)
         if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
             if let cx_ev = mut slot.value {
                 match mut cx_ev {
                     Entity.Cart(c) => {
-                        handled = true
-                        c.tnt_explodes = self.tnt_explodes
-                        key = section_key(c.body.x, c.body.y, c.body.z)
-                        if tr.section_changed or c.body.needs_sync or ticking {
-                            let dirty = c.data.is_dirty()
-                            if c.experimental {
-                                if tr.send_new_cart_changes(mut c.body, dirty, c.lerp_steps.copy(), mut out) {
-                                    c.lerp_steps.clear()
+                        if not c.body.removed {
+                            handled = true
+                            c.tnt_explodes = self.tnt_explodes
+                            if tr.section_changed or c.body.needs_sync or ticking {
+                                let dirty = c.data.is_dirty()
+                                if c.experimental {
+                                    if tr.send_new_cart_changes(mut c.body, dirty, c.lerp_steps.copy(), mut out) {
+                                        c.lerp_steps.clear()
+                                    }
+                                } else {
+                                    tr.send_thrown_changes(mut c.body, dirty, mut out)
                                 }
-                            } else {
-                                tr.send_thrown_changes(mut c.body, dirty, mut out)
-                            }
-                            tr.section_changed = false
-                            var has_dirty = false
-                            for sent in out {
-                                if let Sent.Dirty = sent {
-                                    has_dirty = true
-                                    break
+                                tr.section_changed = false
+                                var has_dirty = false
+                                for sent in out {
+                                    if let Sent.Dirty = sent {
+                                        has_dirty = true
+                                        break
+                                    }
+                                }
+                                if has_dirty {
+                                    tr.dirty_values_replay_check = c.dirty_output_replay_check()
+                                    if let pk = c.data.pack_dirty() {
+                                        tr.values = c.data.pack_non_default()
+                                        tr.values_replay_check = c.output_replay_check
+                                        packed = some(pk)
+                                    }
                                 }
                             }
-                            if has_dirty {
-                                tr.dirty_values_replay_check = c.dirty_output_replay_check()
-                                if let pk = c.data.pack_dirty() {
-                                    tr.values = c.data.pack_non_default()
-                                    tr.values_replay_check = c.output_replay_check
-                                    packed = some(pk)
-                                }
-                            }
+                            new_sync = c.body.needs_sync
                         }
                     },
                     _ => {},
                 }
             }
         }
-        if handled {
-            self.place_dirty = true
-            self.hopper_gen += 1
-            self.move_section(id, key)
+        if handled and idx < self.hot.len() and self.hot[idx].valid and self.hot[idx].needs_sync != new_sync {
+            self.hot[idx].needs_sync = new_sync
         }
         return (handled, packed)
     }
@@ -18807,7 +18988,7 @@ impl Entities {
     /// the network keeps, `sulfur_launch` launches (CAL-1159).
     /// `carried` are the players whose client moves nothing they steer, `server_steers`, so the
     /// server does.
-    pub fn geyser_launch(mut self, b: Aabb, below: f64, steerers: List<(i32, bool, bool)>, carried: List<i32>, not_affected: List<String>?) {
+    pub fn geyser_launch(mut self, b: Aabb, below: f64, steerers: List<(i32, bool, bool)>, carried: List<i32>, not_affected: List<String>?, lifted: mut List<GeyserLaunch>?) {
         for id in self.in_box_order(b) {
             if self.players_in.contains(id) or not self.at.contains(id) {
                 continue
@@ -18859,7 +19040,10 @@ impl Entities {
                 body.fall = 1.0
             }
             if not steered and vehicle == none and not geyser_immune and not body.still and body.vy < below {
-                body.vy = body.vy + f64(0.2f32)
+                body.vy = body.vy + f64(GEYSER_LIFT)
+                if let rows = mut lifted {
+                    rows.push(GeyserLaunch { id: id, x: body.x, z: body.z, motion: (body.vx, body.vy, body.vz) })
+                }
             }
             self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(with_body(e, body)))
         }
@@ -19921,6 +20105,9 @@ impl Entities {
                         }
                         for key in secs {
                             let sy = i32.wrap((key << 44) >> 44)
+                            if sy < 0 and y0 >= 0 {
+                                break
+                            }
                             if sy < y0 or sy > y1 {
                                 continue
                             }
@@ -19937,6 +20124,9 @@ impl Entities {
                         }
                         for key in secs {
                             let sy = i32.wrap((key << 44) >> 44)
+                            if sy < 0 and y0 >= 0 {
+                                break
+                            }
                             if sy < y0 or sy > y1 {
                                 continue
                             }
@@ -20018,9 +20208,8 @@ impl Entities {
                 continue
             }
             if self.reads_hot(idx) {
-                let h = self.hot[idx]
-                if h.valid {
-                    if (kinds & h.kind_bit) != 0 and h.min_x < b.max_x and h.max_x > b.min_x and h.min_z < b.max_z and h.max_z > b.min_z and h.min_y < b.max_y and h.max_y > b.min_y {
+                if self.hot[idx].valid {
+                    if (kinds & self.hot[idx].kind_bit) != 0 and self.hot[idx].min_x < b.max_x and self.hot[idx].max_x > b.min_x and self.hot[idx].min_z < b.max_z and self.hot[idx].max_z > b.min_z and self.hot[idx].min_y < b.max_y and self.hot[idx].max_y > b.min_y {
                         out.push(id)
                     }
                     continue
@@ -20081,19 +20270,20 @@ impl Entities {
         // Where every row is this thread's own and none is read from the cut, an entity's hot row
         // says all this asks. A player has none.
         let hot_only = all_local and not remote and not self.cut_active and not self.debug_no_hot_reads
+        let hot_len = self.hot.len()
         for (id, cached_idx) in sec {
-            if hot_only and usize(cached_idx) < self.hot.len() {
-                let h = self.hot[usize(cached_idx)]
-                if h.valid and h.entity_id == id {
+            let ci = usize(cached_idx)
+            if hot_only and ci < hot_len {
+                if self.hot[ci].valid and self.hot[ci].entity_id == id {
                     // Most rows miss in X or Z. Test the four ends together so we need
                     // only one branch for those misses. Touching an end still misses.
-                    let left = if h.min_x < b.max_x { 1 } else { 0 }
-                    let right = if h.max_x > b.min_x { 1 } else { 0 }
-                    let front = if h.min_z < b.max_z { 1 } else { 0 }
-                    let back = if h.max_z > b.min_z { 1 } else { 0 }
+                    let left = if self.hot[ci].min_x < b.max_x { 1 } else { 0 }
+                    let right = if self.hot[ci].max_x > b.min_x { 1 } else { 0 }
+                    let front = if self.hot[ci].min_z < b.max_z { 1 } else { 0 }
+                    let back = if self.hot[ci].max_z > b.min_z { 1 } else { 0 }
                     // A miss never needs the ID exclusions. Check them only on
                     // hits, or below before looking up a player or a stale row.
-                    if (left & right & front & back) != 0 and h.min_y < b.max_y and h.max_y > b.min_y and (kinds & h.kind_bit) != 0 {
+                    if (left & right & front & back) != 0 and self.hot[ci].min_y < b.max_y and self.hot[ci].max_y > b.min_y and (kinds & self.hot[ci].kind_bit) != 0 {
                         if id == i32.MIN or id == except or (has_thrown and self.thrown_off.contains(id)) { continue }
                         out.push(id)
                     }
@@ -20667,7 +20857,6 @@ impl Entities {
         }
         self.check_hot("begin_tick")
         if self.width > 1 {
-            self.unsee_all()
             self.cut_active = true
             self.cut_chunks_saved.clear()
             self.cut_sections_saved.clear()
@@ -20781,6 +20970,10 @@ impl Entities {
             }
         }
         self.collider_ids.truncate(w)
+        if not self.removed_since_prune {
+            return
+        }
+        self.removed_since_prune = false
         var wc: usize = 0
         for i in 0..self.cat_ids.len() {
             let cid = self.cat_ids[i]
@@ -20896,6 +21089,17 @@ impl Entities {
             }
         }
         self.shooter_hint_ids.truncate(wsh)
+        if not self.shulker_bullet_ids.is_empty() {
+            var wsb: usize = 0
+            for i in 0..self.shulker_bullet_ids.len() {
+                let cid = self.shulker_bullet_ids[i]
+                if self.at.contains(cid) {
+                    self.shulker_bullet_ids[wsb] = cid
+                    wsb += 1
+                }
+            }
+            self.shulker_bullet_ids.truncate(wsb)
+        }
     }
 
     /// The boxes of what's collided with by nothing in particular, `CAN_BE_COLLIDED_WITH`, which
@@ -21213,6 +21417,7 @@ impl Entities {
             let ci = self.at[cand_id]
             var can_skip = false
             var stop_now = false
+            var hint_save = u16.MAX
             if let e_ref = self.stores[self.source(ci)].rows[self.offset[ci]] {
                 if entered_of(e_ref.value!) >= before {
                     stop_now = true
@@ -21234,7 +21439,9 @@ impl Entities {
                                 let holds = m_ref.living.equipment.len() > 1 and (m_ref.living.equipment[0] != none or m_ref.living.equipment[1] != none)
                                 let needs_tp_boxes = self.any_boats and (m_ref.species == ENDERMAN or m_ref.species == CAT or m_ref.species == FOX or holds)
                                 if not taping and m_ref.living.body.others.is_empty() and m_ref.living.teleport_boxes.is_empty() and not needs_tp_boxes and m_ref.owner_found == none and self.owner_found_for(m_ref, players) == none {
-                                    if m_ref.check_despawn_noop(self.peaceful, self.nearest_for_despawn_cached(m_ref, players)) {
+                                    let (nd, pidx) = self.nearest_for_despawn_cached_at_idx(ci, m_ref, players)
+                                    hint_save = pidx
+                                    if m_ref.check_despawn_noop(self.peaceful, nd) {
                                         can_skip = true
                                     }
                                 }
@@ -21242,6 +21449,12 @@ impl Entities {
                         }
                     }
                 }
+            }
+            if hint_save != u16.MAX {
+                while self.near_hint.len() <= ci {
+                    self.near_hint.push(u16.MAX)
+                }
+                self.near_hint[ci] = hint_save
             }
             if not stop_now and not can_skip and self.tnt_limit != none {
                 can_skip = self.waits_turn(ci)
@@ -21624,7 +21837,7 @@ impl Entities {
                         if fk == 1u8 {
                             new_y = p.body.y
                             new_key = section_key(p.body.x, new_y, p.body.z)
-                            new_clean = not p.body.needs_sync and not p.body.sync_position and not p.body.sync_velocity and p.body.passengers.is_empty() and not p.data.is_dirty()
+                            new_clean = not p.body.needs_sync and not p.body.sync_position and not p.body.sync_velocity and p.body.predicted == (0.0, 0.0, 0.0) and p.body.passengers.is_empty() and not p.data.is_dirty()
                             if let fell = p.fell.take() {
                                 self.shown.push(Shown.Fell(fell))
                                 self.shown_by.push(cand_id)
@@ -21706,7 +21919,7 @@ impl Entities {
             self.hot[ci].min_y = new_y
             self.hot[ci].max_y = new_y + f64(0.98f32)
             self.hot[ci].pos_sec_key = new_key
-            self.hot[ci].falling_clean = new_clean
+            self.hot[ci].track_quiet = new_clean
             if not self.hot[ci].has_sec or self.hot[ci].sec_key != new_key {
                 self.move_section(cand_id, new_key)
             }
@@ -21799,6 +22012,7 @@ impl Entities {
                 }
             }
             if not hot_handled {
+                var hint_save2 = u16.MAX
                 if let e_ref = self.stores[self.source(ci)].rows[self.offset[ci]] {
                     if entered_of(e_ref.value!) >= before {
                         stop_now = true
@@ -21832,7 +22046,9 @@ impl Entities {
                                     let holds = m_ref.living.equipment.len() > 1 and (m_ref.living.equipment[0] != none or m_ref.living.equipment[1] != none)
                                     let needs_tp_boxes = self.any_boats and (m_ref.species == ENDERMAN or m_ref.species == CAT or m_ref.species == FOX or holds)
                                     if not taping and m_ref.living.body.others.is_empty() and m_ref.living.teleport_boxes.is_empty() and not needs_tp_boxes and m_ref.owner_found == none and self.owner_found_for(m_ref, players) == none {
-                                        if m_ref.check_despawn_noop(self.peaceful, self.nearest_for_despawn_cached(m_ref, players)) {
+                                        let (nd, pidx) = self.nearest_for_despawn_cached_at_idx(ci, m_ref, players)
+                                        hint_save2 = pidx
+                                        if m_ref.check_despawn_noop(self.peaceful, nd) {
                                             can_skip = true
                                         }
                                     }
@@ -21843,8 +22059,7 @@ impl Entities {
                             var slow = false
                             var slow_done = false
                             if self.reads_hot(ci) {
-                                let h = self.hot[ci]
-                                if h.valid and h.fast_not_slow {
+                                if self.hot[ci].valid and self.hot[ci].fast_not_slow {
                                     slow_done = true
                                 }
                             }
@@ -21855,6 +22070,12 @@ impl Entities {
                             found_res = some((cand_id, slow, ekind, ccx, ccz, ci))
                         }
                     }
+                }
+                if hint_save2 != u16.MAX {
+                    while self.near_hint.len() <= ci {
+                        self.near_hint.push(u16.MAX)
+                    }
+                    self.near_hint[ci] = hint_save2
                 }
             }
             if stop_now {
@@ -22260,7 +22481,7 @@ impl Entities {
                         if let ev = bx.value {
                             if let Entity.Mob(__mb267) = ev {
                                 let mh = __mb267.value else panic("empty mob")
-                                refresh_hot_mob(mut self.hot[row], mh, job.key)
+                                refresh_hot_mob(mut self.hot[row], mh, job.key, not self.cut_active)
                             }
                         }
                     }
@@ -22526,6 +22747,7 @@ impl Entities {
         if not need_open and self.cut_active and not self.debug_eager_cut {
             var skip_tick = false
             var mark_ticking: i32? = none
+            var hint_save_tick = u16.MAX
             if let ref_e = self.stores[self.home[i]].rows[self.offset[i]] {
                 let (rcx, rcz) = if let chunk = mob_chunk {
                     chunk
@@ -22559,12 +22781,20 @@ impl Entities {
                         let holds = mob_view.living.equipment.len() > 1 and (mob_view.living.equipment[0] != none or mob_view.living.equipment[1] != none)
                         let needs_tp_boxes = self.any_boats and (mob_view.species == ENDERMAN or mob_view.species == CAT or mob_view.species == FOX or holds)
                         if not taping and mob_view.living.body.others.is_empty() and mob_view.living.teleport_boxes.is_empty() and not needs_tp_boxes and mob_view.owner_found == none and self.owner_found_for(mob_view, players) == none {
-                            if mob_view.check_despawn_readonly(self.peaceful, self.nearest_for_despawn_cached(mob_view, players)) == 0 {
+                            let (nd, pidx) = self.nearest_for_despawn_cached_at_idx(i, mob_view, players)
+                            hint_save_tick = pidx
+                            if mob_view.check_despawn_readonly(self.peaceful, nd) == 0 {
                                 skip_tick = true
                             }
                         }
                     }
                 }
+            }
+            if hint_save_tick != u16.MAX {
+                while self.near_hint.len() <= i {
+                    self.near_hint.push(u16.MAX)
+                }
+                self.near_hint[i] = hint_save_tick
             }
             if skip_tick {
                 if let tid = mark_ticking {
@@ -22811,7 +23041,7 @@ impl Entities {
         match held {
             Entity.Boat(b) => {
                 var on = b
-                on.holding = if on.tether != none { self.holding_of(on.tether.copy(), players) } else { none }
+                on.holding = if on.tether != none { self.holding_of(on.tether, players) } else { none }
                 self.boat_on(at, on, f, m, t, lf, blocks, players, mut sounds)
             },
             other => self.stores[self.home[at]].rows[self.offset[at]] = some(box_entity(other)),
@@ -23834,7 +24064,7 @@ impl Entities {
         // What holds its leash, and how it's known to move, for its leash's tick (CAL-315).
         b.known = boat_known(b, players)
         b.body.steerer_known = b.known
-        b.holding = if b.tether != none { self.holding_of(b.tether.copy(), players) } else { none }
+        b.holding = if b.tether != none { self.holding_of(b.tether, players) } else { none }
         b.oars = none
         if steered {
             for p in players {
@@ -26090,7 +26320,7 @@ impl Entities {
                 new_y = p.body.y
                 new_z = p.body.z
                 new_sync = p.body.needs_sync
-                new_clean = not p.body.needs_sync and not p.body.sync_position and not p.body.sync_velocity and p.body.passengers.is_empty() and not p.data.is_dirty()
+                new_clean = not p.body.needs_sync and not p.body.sync_position and not p.body.sync_velocity and p.body.predicted == (0.0, 0.0, 0.0) and p.body.passengers.is_empty() and not p.data.is_dirty()
                 new_fast = p.body.portal_process == none
                 new_veh = p.body.vehicle != none
                 new_has_own_box = p.body.own_box != none
@@ -26118,7 +26348,7 @@ impl Entities {
                     self.hot[i].kind_bit = FALLING
                     self.hot[i].removed = false
                     self.hot[i].needs_sync = new_sync
-                    self.hot[i].falling_clean = new_clean
+                    self.hot[i].track_quiet = new_clean
                     self.hot[i].fast_not_slow = new_fast
                     self.hot[i].has_vehicle = new_veh
                     self.hot[i].portal_open = new_portal
@@ -26568,8 +26798,12 @@ impl Entities {
     /// other levels, `far_homing` (CAL-1202).
     pub fn homing_wanted(mut self, players: List<Follower>) -> List<(i64, i64)> {
         var out = List<(i64, i64)>()
-        self.dependency_rows += self.home.len()
-        for row in 0..self.home.len() {
+        if self.shulker_bullet_ids.is_empty() {
+            return out
+        }
+        self.dependency_rows += self.shulker_bullet_ids.len()
+        for id in self.shulker_bullet_ids {
+            let row = self.at.get(id) else continue
             let src = self.scan_source(row) else continue
             let e = self.stores[src].rows[self.offset[row]] else continue
             let Entity.Fireball(b) = e.value else continue
@@ -26993,6 +27227,7 @@ impl Entities {
                 hooked = self.hooked_view(h, players)
             }
             let before = p.hook_state
+            let (approach, nibble) = (p.until_hooked, p.nibble)
             let look = p.hook_start(f, m, t, blocks, min_y, fast_lava, owner, keeps, sky, self.game_time, border, hooked, mut sounds)
             if self.watches_hook_states and p.hook_state != before and not p.body.removed {
                 // hook_start has already decided the change. Publish the hook with its old
@@ -27024,6 +27259,14 @@ impl Entities {
                 self.hook_moves(mut p, f, m, t, blocks, mut sounds)
             }
             self.spray_shown(mut p)
+            // While bobbing, only catching changes these counters. A stalled
+            // approach and each tick of the same bite stay quiet.
+            if self.watches_hook_progress and before == HOOK_BOBBING and not p.body.removed and
+                ((approach <= 0 and p.until_hooked > 0) or (nibble > 0) != (p.nibble > 0)) {
+                self.shown.push(Shown.HookProgress(p.until_hooked, p.nibble))
+                self.shown_by.push(p.body.id)
+                self.shown_after.push(sounds.len())
+            }
         } else if not p.body.removed {
             let owner = self.owner_of(p.owner, players)
             let border = self.border ?? widest_border()
@@ -27490,7 +27733,7 @@ impl Entities {
                 let count = p.hatched()
                 var h = landed
                 h.land = land
-                shown = some(Shown.Egged((h, count, p.body.y_rot, p.item.copy())))
+                shown = some(Shown.Egged((h, count, (p.body.y_rot, p.body.x_rot, i32(p.data.byte(SHARED_FLAGS))))))
             }
         } else if p.xp_bottle {
             // A bottle o' enchanting's (CAL-214): what it hit as a snowball's, then the experience
@@ -28176,8 +28419,7 @@ impl Entities {
         var has_thrown = false
         for row in 0..self.home.len() {
             if self.reads_hot(row) {
-                let h = self.hot[row]
-                if h.valid and not h.begin_scan_interesting {
+                if self.hot[row].valid and not self.hot[row].begin_scan_interesting {
                     continue
                 }
             }
@@ -28221,8 +28463,7 @@ impl Entities {
         self.dependency_rows += self.home.len()
         for row in 0..self.home.len() {
             if self.reads_hot(row) {
-                let h = self.hot[row]
-                if h.valid and not h.has_target {
+                if self.hot[row].valid and not self.hot[row].has_target {
                     continue
                 }
             }
@@ -28255,8 +28496,7 @@ impl Entities {
         self.dependency_rows += self.home.len()
         for row in 0..self.home.len() {
             if self.reads_hot(row) {
-                let h = self.hot[row]
-                if h.valid and not h.owner_away_maybe {
+                if self.hot[row].valid and not self.hot[row].owner_away_maybe {
                     continue
                 }
             }
@@ -28975,6 +29215,68 @@ impl Entities {
                 }
             }
         }
+        // The mobs too far from every block whose shape changed left out once, not for each block.
+        // Only a mob told of a block finds its path again, and it's told where a block's middle is
+        // within its path's reach: one whose reach doesn't meet the box about them all is told of
+        // none, so its path, and with it its reach, stays as it is for the whole batch.
+        if i < total and total - i > 2 and not going.is_empty() {
+            var min_bx = i32.MAX
+            var max_bx = i32.MIN
+            var min_by = i32.MAX
+            var max_by = i32.MIN
+            var min_bz = i32.MAX
+            var max_bz = i32.MIN
+            var any_shape = false
+            var j = i
+            while j < total {
+                let b = blocks.sent_at(j)
+                j += 1
+                if m.same_shape(f, b.old, b.now, b.x, b.z) {
+                    continue
+                }
+                any_shape = true
+                if b.x < min_bx { min_bx = b.x }
+                if b.x > max_bx { max_bx = b.x }
+                if b.y < min_by { min_by = b.y }
+                if b.y > max_by { max_by = b.y }
+                if b.z < min_bz { min_bz = b.z }
+                if b.z > max_bz { max_bz = b.z }
+            }
+            if not any_shape {
+                going.clear()
+            } else {
+                var near_going = List<i32>()
+                let lo_x = f64(min_bx) + 0.5
+                let hi_x = f64(max_bx) + 0.5
+                let lo_y = f64(min_by) + 0.5
+                let hi_y = f64(max_by) + 0.5
+                let lo_z = f64(min_bz) + 0.5
+                let hi_z = f64(max_bz) + 0.5
+                for id in going {
+                    if active_id == some(id) {
+                        near_going.push(id)
+                        continue
+                    }
+                    let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else continue
+                    let Entity.Mob(__mb_nr) = slot.value else continue
+                    let mob = __mb_nr.value else panic("empty mob")
+                    if let (mx, my, mz, r_sq) = mob.nav_recompute_sphere() {
+                        let cx = if mx < lo_x { lo_x } else if mx > hi_x { hi_x } else { mx }
+                        let cy = if my < lo_y { lo_y } else if my > hi_y { hi_y } else { my }
+                        let cz = if mz < lo_z { lo_z } else if mz > hi_z { hi_z } else { mz }
+                        let dx = mx - cx
+                        let dy = my - cy
+                        let dz = mz - cz
+                        if dx * dx + dy * dy + dz * dz <= r_sq {
+                            near_going.push(id)
+                        }
+                    } else {
+                        near_going.push(id)
+                    }
+                }
+                going = near_going
+            }
+        }
         while i < total {
             let b = blocks.sent_at(i)
             let count = i
@@ -29166,13 +29468,24 @@ impl Entities {
     fn tick_mob_box<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, i: usize, taken: own Box<Entity?>, start_stage: MobStage, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: mut B, items: W, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>, leave_bed: WakeBedWriter<B, Entities>?) {
         var bx = taken
         var stage = start_stage
+        let is_worker = self.stores[self.home[i]].worker
+        var prime_cx = i32.MIN
+        var prime_cz = i32.MIN
         loop {
             // The row is already out of the store. Keep the mob in its box
             // across the tick stage and put the same row back before yielding.
             let paused = match mut bx.value {
                 some(Entity.Mob(__mb_tick)) => {
                     let a = mut __mb_tick.value else panic("empty mob")
-                    blocks.prime_chunk(i32.saturate(a.living.body.x.floor()) >> 4, i32.saturate(a.living.body.z.floor()) >> 4)
+                    if stage != MobStage.Apply {
+                        let cx = i32.saturate(a.living.body.x.floor()) >> 4
+                        let cz = i32.saturate(a.living.body.z.floor()) >> 4
+                        if cx != prime_cx or cz != prime_cz {
+                            blocks.prime_chunk(cx, cz)
+                            prime_cx = cx
+                            prime_cz = cz
+                        }
+                    }
                     if a.species == CAT {
                         self.place_dirty = true
                     }
@@ -29181,8 +29494,8 @@ impl Entities {
                         MobStage.Apply => self.apply_turn(i, mut sounds),
                         MobStage.AfterRest((entered, bred, stopped)) => self.after_rest(mut a, entered, bred, false, stopped, lf, f, m, blocks, min_y, players, sounds),
                         MobStage.Prepared => self.tick_prepared(mut a, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed),
-                        MobStage.Start(ticks) => self.tick_mob_start_in(mut a, ticks, false, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed),
-                        MobStage.StartAfterDespawn => self.tick_mob_start_in(mut a, true, true, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed),
+                        MobStage.Start(ticks) => self.tick_mob_start_in(mut a, i, ticks, false, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed),
+                        MobStage.StartAfterDespawn => self.tick_mob_start_in(mut a, i, true, true, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed),
                         MobStage.Used(bred) => self.tick_mob_used_in(mut a, bred, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed),
                         MobStage.AfterUnderwater((was_alive, bred)) => self.tick_mob_after_underwater_in(mut a, was_alive, bred, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed),
                         MobStage.AfterBase(bred) => self.tick_mob_after_base_in(mut a, bred, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed),
@@ -29202,6 +29515,25 @@ impl Entities {
                     some(stage_pause)
                 },
                 _ => none,
+            }
+            if not is_worker {
+                if let res_fast = paused {
+                    match res_fast {
+                        MobPause.AfterRest(info) => {
+                            stage = MobStage.AfterRest(info)
+                            continue
+                        },
+                        MobPause.NeedsBase(bred) => {
+                            stage = MobStage.AfterBase(bred)
+                            continue
+                        },
+                        MobPause.NeedsLevel(bred) => {
+                            stage = MobStage.Thinking(bred)
+                            continue
+                        },
+                        _ => {},
+                    }
+                }
             }
             if i < self.hot.len() {
                 if let MobPause.FastSlime((_, fkey, _)) = paused {
@@ -29226,7 +29558,7 @@ impl Entities {
                                     none
                                 }
                                 let pos = done ?? section_key(mh.living.body.x, mh.living.body.y, mh.living.body.z)
-                                refresh_hot_mob(mut self.hot[i], mh, pos)
+                                refresh_hot_mob(mut self.hot[i], mh, pos, not self.cut_active)
                             }
                         }
                     }
@@ -29373,9 +29705,11 @@ impl Entities {
                 },
                 MobPause.FastSlime((id, key, need_push)) => {
                     self.heard = sounds.len()
-                    self.move_section(id, key)
+                    if not self.merge_boxes.is_empty() or not self.reads_hot(i) or not self.hot[i].valid or self.hot[i].entity_id != id or not self.hot[i].has_sec or self.hot[i].sec_key != key {
+                        self.move_section(id, key)
+                    }
                     if need_push {
-                        self.push_entities(id, lf, f, m, mut blocks, items, players, mut sounds, leave_bed)
+                        self.push_entities_at(id, i, lf, f, m, mut blocks, items, players, mut sounds, leave_bed)
                     }
                     return
                 },
@@ -29383,14 +29717,14 @@ impl Entities {
                     self.heard = sounds.len()
                     // into_section and out_of_section maintain the membership on the
                     // hot row. Moving within the same section only refreshes merge boxes.
-                    if self.cut_active or stage == MobStage.Apply or not self.merge_boxes.is_empty() or not self.reads_hot(i) or not self.hot[i].valid or self.hot[i].entity_id != id or not self.hot[i].has_sec or self.hot[i].sec_key != key {
+                    if not self.merge_boxes.is_empty() or not self.reads_hot(i) or not self.hot[i].valid or self.hot[i].entity_id != id or not self.hot[i].has_sec or self.hot[i].sec_key != key {
                         self.move_section(id, key)
                     }
                     if bred {
                         self.push_after = some(id)
                     } else {
                         if not pushed {
-                            self.push_entities(id, lf, f, m, mut blocks, items, players, mut sounds, leave_bed)
+                            self.push_entities_at(id, i, lf, f, m, mut blocks, items, players, mut sounds, leave_bed)
                         }
                         if species == PANDA or nautilus_kind(species) {
                             self.panda_rolls(id)
@@ -29579,7 +29913,7 @@ impl Entities {
     }
 
     // Stage 1: `checkDespawn`, environment/sensor setup, and `tick_start` in place on `a: mut Mob`.
-    fn tick_mob_start_in<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, a: mut Mob, ticks: bool, after_despawn: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: mut B, items: W, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>, leave_bed: WakeBedWriter<B, Entities>?) -> MobPause {
+    fn tick_mob_start_in<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, a: mut Mob, row_idx: usize, ticks: bool, after_despawn: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: mut B, items: W, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>, leave_bed: WakeBedWriter<B, Entities>?) -> MobPause {
         if self.fast_slime_enabled and a.species == SLIME and ticks and not after_despawn and not self.any_boats and not self.tracing and not self.cut_active and self.mob_claims.is_empty() and not blocks.claims_travel(a.living.kind) and not blocks.intersections_asked() {
             var is_taping = false
             if let r = self.level_random {
@@ -29587,13 +29921,13 @@ impl Entities {
             }
             if not is_taping {
                 let id = a.living.body.id
-                let nearest = self.nearest_for_despawn(a, players)
+                let nearest = self.nearest_for_despawn_at(some(row_idx), a, players, false)
                 if a.check_despawn(self.peaceful, nearest) {
                     a.living.body.removed = true
                     if not a.living.body.passengers.is_empty() {
                         return MobPause.DespawnRiders((id, a.living.body.passengers.copy()))
                     }
-                    return self.tick_mob_start_in(mut a, ticks, true, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed)
+                    return self.tick_mob_start_in(mut a, row_idx, ticks, true, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed)
                 }
                 let ax = a.living.body.x
                 let ay = a.living.body.y
@@ -29674,10 +30008,10 @@ impl Entities {
                         }
                     }
                 }
-                return self.tick_mob_start_in(mut a, ticks, true, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed)
+                return self.tick_mob_start_in(mut a, row_idx, ticks, true, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed)
             }
         }
-        if let pause = self.prepare_mob(mut a, ticks, after_despawn, lf, f, blocks, items, players) {
+        if let pause = self.prepare_mob(mut a, ticks, after_despawn, lf, f, blocks, items, players, false, some(row_idx)) {
             return pause
         }
         return self.tick_prepared(mut a, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed)
@@ -29778,8 +30112,36 @@ impl Entities {
     fn ensure_near_players_cache(mut self, players: List<Follower>) {
         if self.places[0].near_players != none { return }
         let order = PlayerOrder.build(players)
+        self.places[0].near_xyz.clear()
+        self.places[0].near_xyz.reserve(players.len())
+        for p in players {
+            if p.spectator {
+                self.places[0].near_xyz.push((f64.NAN, f64.NAN, f64.NAN))
+            } else {
+                self.places[0].near_xyz.push((p.x, p.y, p.z))
+            }
+        }
+        if not self.places[0].near_32_cells.is_empty() {
+            self.places[0].near_32_cells.clear()
+        }
+        var cells_valid = true
         var first = true
         for (px, py, pz, _) in order.rows {
+            if cells_valid {
+                if px.abs() < 1.0e9 and pz.abs() < 1.0e9 {
+                    let cx_lo = (i32.saturate((px - 1.0).floor()) >> 5) - 1
+                    let cx_hi = (i32.saturate((px + 1.0).floor()) >> 5) + 1
+                    let cz_lo = (i32.saturate((pz - 1.0).floor()) >> 5) - 1
+                    let cz_hi = (i32.saturate((pz + 1.0).floor()) >> 5) + 1
+                    for cx in cx_lo..=cx_hi {
+                        for cz in cz_lo..=cz_hi {
+                            self.places[0].near_32_cells.insert((i64(cx) << 32) | i64(u32.wrap(cz)))
+                        }
+                    }
+                } else {
+                    cells_valid = false
+                }
+            }
             if first {
                 self.places[0].near_min_x = px
                 self.places[0].near_max_x = px
@@ -29797,28 +30159,57 @@ impl Entities {
                 if pz > self.places[0].near_max_z { self.places[0].near_max_z = pz }
             }
         }
+        self.places[0].near_32_valid = cells_valid
+        self.places[0].near_span_wide = (self.places[0].near_max_x - self.places[0].near_min_x) >= 64.0 or (self.places[0].near_max_y - self.places[0].near_min_y) >= 64.0 or (self.places[0].near_max_z - self.places[0].near_min_z) >= 64.0
         self.places[0].near_players = some(Shared(order))
     }
 
-    fn nearest_for_despawn(mut self, a: Mob, players: List<Follower>) -> f64? {
-        if let e = self.enchanted {
-            if e.id == a.living.body.id {
-                return e.nearest
+    fn nearest_for_despawn_hint_ok(self, row_idx: usize, a: Mob) -> f64? {
+        if row_idx < self.near_hint.len() {
+            let hint = usize(self.near_hint[row_idx])
+            if hint < self.places[0].near_xyz.len() {
+                let (px, py, pz) = self.places[0].near_xyz[hint]
+                let ax = a.living.body.x
+                let az = a.living.body.z
+                let dx = ax - px
+                let dy = a.living.body.y - py
+                let dz = az - pz
+                let d = dx * dx + dy * dy + dz * dz
+                if d < 1024.0 {
+                    return some(d)
+                }
+                let far = despawn_distance(a.category)
+                if d <= f64(far * far) {
+                    if a.no_action_time == 0 {
+                        return some(d)
+                    }
+                    // Each player marks all 32x32 cells within 1 cell of [p - 1, p + 1], so
+                    // absence guarantees |ax - px| >= 33 - ulp, strictly proving true_min_d > 1024.0.
+                    if self.places[0].near_32_valid and ax.abs() < 1.0e9 and az.abs() < 1.0e9 and not self.places[0].near_32_cells.contains(pack_cell32(ax, az)) {
+                        return some(d)
+                    }
+                }
             }
         }
-        if players.len() <= 12 {
-            return nearest_to(a, players)
-        }
-        self.ensure_near_players_cache(players)
-        return self.nearest_for_despawn_cached(a, players)
+        return none
     }
 
-    fn nearest_for_despawn_cached(self, a: Mob, players: List<Follower>) -> f64? {
+    fn nearest_for_despawn_cached_at_idx(self, row_idx: usize, a: Mob, players: List<Follower>) -> (f64?, u16) {
+        let sp = a.species
+        if sp == ENDER_DRAGON or sp == MANNEQUIN or sp == WITHER_BOSS or (self.peaceful and not a.peaceful_ok) {
+            return (none, u16.MAX)
+        }
+        if a.no_action_time == 0 and (a.persistence_required or a.custom_persistence()) {
+            return (none, u16.MAX)
+        }
         if players.len() <= 12 or self.places[0].near_players == none {
-            return nearest_to(a, players)
+            return (nearest_to(a, players), u16.MAX)
         }
         if self.places[0].near_players!.value.rows.is_empty() {
-            return none
+            return (none, u16.MAX)
+        }
+        if let d = self.nearest_for_despawn_hint_ok(row_idx, a) {
+            return (some(d), u16.MAX)
         }
         let ax = a.living.body.x
         let ay = a.living.body.y
@@ -29827,36 +30218,105 @@ impl Entities {
         let dy_lo = if ay < self.places[0].near_min_y { self.places[0].near_min_y - ay } else if ay > self.places[0].near_max_y { ay - self.places[0].near_max_y } else { 0.0 }
         let dz_lo = if az < self.places[0].near_min_z { self.places[0].near_min_z - az } else if az > self.places[0].near_max_z { az - self.places[0].near_max_z } else { 0.0 }
         let lb = dx_lo * dx_lo + dy_lo * dy_lo + dz_lo * dz_lo
-        let far = despawn_distance(a.category)
-        let far2 = f64(far * far)
-        let raider_cut = if far2 < 16384.0 { 16384.0 } else { far2 }
-        if lb > raider_cut and lb > 1024.0 {
-            return some(lb)
+        if lb != 0.0 or not self.places[0].near_span_wide {
+            let far = despawn_distance(a.category)
+            let far2 = f64(far * far)
+            let raider_cut = if far2 < 16384.0 { 16384.0 } else { far2 }
+            if lb > raider_cut and lb > 1024.0 {
+                return (some(lb), u16.MAX)
+            }
+            if not self.places[0].near_span_wide {
+                let dx_hi = (ax - self.places[0].near_min_x).abs().max((ax - self.places[0].near_max_x).abs())
+                let dy_hi = (ay - self.places[0].near_min_y).abs().max((ay - self.places[0].near_max_y).abs())
+                let dz_hi = (az - self.places[0].near_min_z).abs().max((az - self.places[0].near_max_z).abs())
+                let ub = dx_hi * dx_hi + dy_hi * dy_hi + dz_hi * dz_hi
+                if ub < 1024.0 {
+                    return (some(lb), u16.MAX)
+                }
+                if lb > 1024.0 and ub <= far2 and (ub <= 16384.0 or lb > 16384.0) {
+                    return (some(lb), u16.MAX)
+                }
+            }
         }
-        let dx_hi = (ax - self.places[0].near_min_x).abs().max((ax - self.places[0].near_max_x).abs())
-        let dy_hi = (ay - self.places[0].near_min_y).abs().max((ay - self.places[0].near_max_y).abs())
-        let dz_hi = (az - self.places[0].near_min_z).abs().max((az - self.places[0].near_max_z).abs())
-        let ub = dx_hi * dx_hi + dy_hi * dy_hi + dz_hi * dz_hi
-        if ub < 1024.0 {
-            // Every player is near enough for checkDespawn. A flat-world slime also uses the
-            // answer to rule out targets, so it must not exceed the nearest player's distance.
-            return some(lb)
+        if let (d, pidx) = nearest_player_sq_idx(ax, ay, az, self.places[0].near_players!) {
+            return (some(d), pidx)
         }
-        if lb > 1024.0 and ub <= far2 and (ub <= 16384.0 or lb > 16384.0) {
-            return some(lb)
-        }
-        return self.nearest_to_mob_cached(a, players)
+        return (none, u16.MAX)
     }
 
-    fn nearest_to_mob_cached(self, a: Mob, players: List<Follower>) -> f64? {
-        return self.nearest_xyz_cached(a.living.body.x, a.living.body.y, a.living.body.z, players)
+    fn nearest_for_despawn_at(mut self, row_idx: usize?, a: Mob, players: List<Follower>, for_despawn_only: bool = true) -> f64? {
+        if let e = self.enchanted {
+            if e.id == a.living.body.id {
+                return e.nearest
+            }
+        }
+        let sp = a.species
+        if sp == ENDER_DRAGON or sp == MANNEQUIN or sp == WITHER_BOSS or (self.peaceful and not a.peaceful_ok) {
+            return none
+        }
+        if for_despawn_only and a.no_action_time == 0 and (a.persistence_required or a.custom_persistence()) {
+            return none
+        }
+        if players.len() <= 12 {
+            return nearest_to(a, players)
+        }
+        self.ensure_near_players_cache(players)
+        if self.places[0].near_players!.value.rows.is_empty() {
+            return none
+        }
+        let ridx = row_idx ?? self.at.get(a.living.body.id)
+        if for_despawn_only {
+            if let ri = ridx {
+                if let d = self.nearest_for_despawn_hint_ok(ri, a) {
+                    return some(d)
+                }
+            }
+        }
+        let ax = a.living.body.x
+        let ay = a.living.body.y
+        let az = a.living.body.z
+        let dx_lo = if ax < self.places[0].near_min_x { self.places[0].near_min_x - ax } else if ax > self.places[0].near_max_x { ax - self.places[0].near_max_x } else { 0.0 }
+        let dy_lo = if ay < self.places[0].near_min_y { self.places[0].near_min_y - ay } else if ay > self.places[0].near_max_y { ay - self.places[0].near_max_y } else { 0.0 }
+        let dz_lo = if az < self.places[0].near_min_z { self.places[0].near_min_z - az } else if az > self.places[0].near_max_z { az - self.places[0].near_max_z } else { 0.0 }
+        let lb = dx_lo * dx_lo + dy_lo * dy_lo + dz_lo * dz_lo
+        if lb != 0.0 or not self.places[0].near_span_wide {
+            let far = despawn_distance(a.category)
+            let far2 = f64(far * far)
+            let raider_cut = if far2 < 16384.0 { 16384.0 } else { far2 }
+            if lb > raider_cut and lb > 1024.0 {
+                return some(lb)
+            }
+            if not self.places[0].near_span_wide {
+                let dx_hi = (ax - self.places[0].near_min_x).abs().max((ax - self.places[0].near_max_x).abs())
+                let dy_hi = (ay - self.places[0].near_min_y).abs().max((ay - self.places[0].near_max_y).abs())
+                let dz_hi = (az - self.places[0].near_min_z).abs().max((az - self.places[0].near_max_z).abs())
+                let ub = dx_hi * dx_hi + dy_hi * dy_hi + dz_hi * dz_hi
+                if ub < 1024.0 {
+                    return some(lb)
+                }
+                if lb > 1024.0 and ub <= far2 and (ub <= 16384.0 or lb > 16384.0) {
+                    return some(lb)
+                }
+            }
+        }
+        let got = nearest_player_sq_idx(ax, ay, az, self.places[0].near_players!)
+        if let (d, pidx) = got {
+            if let ri = ridx {
+                while self.near_hint.len() <= ri {
+                    self.near_hint.push(u16.MAX)
+                }
+                self.near_hint[ri] = pidx
+            }
+            return some(d)
+        }
+        return none
     }
 
     fn nearest_xyz_cached(self, ax: f64, ay: f64, az: f64, players: List<Follower>) -> f64? {
         return nearest_player_sq(ax, ay, az, self.places[0].near_players, players)
     }
 
-    fn prepare_mob<B: EntityTicking + MobLight, W: Wearing>(mut self, a: mut Mob, ticks: bool, after_despawn: bool, lf: LivingFacts, f: Facts, blocks: B, items: W, players: List<Follower>, on_worker: bool = false) -> MobPause? {
+    fn prepare_mob<B: EntityTicking + MobLight, W: Wearing>(mut self, a: mut Mob, ticks: bool, after_despawn: bool, lf: LivingFacts, f: Facts, blocks: B, items: W, players: List<Follower>, on_worker: bool = false, row_idx: usize? = none) -> MobPause? {
         let id = a.living.body.id
         if not after_despawn {
             var is_taping = false
@@ -29870,7 +30330,7 @@ impl Entities {
                     self.level_random = some(r)
                 }
             }
-            let nearest = self.nearest_for_despawn(a, players)
+            let nearest = self.nearest_for_despawn_at(row_idx, a, players)
             if a.check_despawn(self.peaceful, nearest) {
                 a.living.body.removed = true
                 if not ticks {
@@ -29917,7 +30377,10 @@ impl Entities {
             }
             return some(MobPause.PutBack((id, false)))
         }
-        if not self.any_boats and a.living.body.vehicle == none and a.living.body.passengers.is_empty() and a.vex_owner == none and (not a.has_brain() or (a.no_ai() and a.species != WARDEN and not a.brain_held())) and not a.tamable() and not a.ai_claimed and not a.ai_wrapped and a.ai_orders == none and (not a.wants_kin() or (a.kin_may_wait() and not self.prey_early)) and a.species != HAPPY_GHAST and a.species != WITHER_BOSS {
+        let is_brain = a.has_brain()
+        let wants_kin = a.wants_kin()
+        let kin_wait = wants_kin and a.kin_may_wait()
+        if not self.any_boats and a.living.body.vehicle == none and a.living.body.passengers.is_empty() and a.vex_owner == none and (not is_brain or (a.no_ai() and a.species != WARDEN and not a.brain_held())) and not a.tamable() and not a.ai_claimed and not a.ai_wrapped and a.ai_orders == none and (not wants_kin or (kin_wait and not self.prey_early)) and a.species != HAPPY_GHAST and a.species != WITHER_BOSS {
             if not a.living.body.others.is_empty() {
                 a.living.body.others.clear()
             }
@@ -29941,13 +30404,17 @@ impl Entities {
             a.living.body.steered_motion = none
             a.living.body.steerer_known = none
             a.owner_target = none
-            self.start_kin(mut a, on_worker)
+            if wants_kin {
+                self.start_kin(mut a, on_worker)
+            } else {
+                a.forget_kin()
+            }
             self.start_prey(mut a, lf, players, on_worker)
             a.mob_griefing = self.mob_griefing
             a.ominous_layers = self.ominous_layers
             a.tnt_explodes = self.tnt_explodes
             a.forget_ghosts()
-            if a.has_brain() {
+            if is_brain {
                 if not a.near.is_empty() {
                     a.near.clear()
                 }
@@ -29974,12 +30441,12 @@ impl Entities {
             a.mob_drops = self.mob_drops
             a.entity_drops = self.entity_drops
             if a.leash != none {
-                a.holding = self.holding_of(a.leash.copy(), players)
+                a.holding = self.holding_of(a.leash, players)
             }
             a.universal_anger = self.universal_anger
             a.forgive_dead_players = self.forgive_dead_players
             a.pvp = self.pvp
-            a.root_charge = self.root_charge_of(a.species, a.living.body.vehicle)
+            a.root_charge = charge_speed_modifier(a.species)
             a.border = self.border
             a.logical_top = self.logical_top
             a.max_y = self.max_y
@@ -30000,14 +30467,20 @@ impl Entities {
             if a.species == ENDER_DRAGON {
                 self.fight_for(mut a)
             }
-            a.living.hurt_by_found = self.hurter_alive(a.living)
-            a.living.hurt_by_mob_live = a.living.hurt_by_found != none or match a.living.hurt_by_mob {
-                some(who) => players.any(|p| p.uuid == some(who)),
-                none => false,
+            if a.living.hurt_by_mob != none {
+                a.living.hurt_by_found = self.hurter_alive(a.living)
+                a.living.hurt_by_mob_live = a.living.hurt_by_found != none or match a.living.hurt_by_mob {
+                    some(who) => players.any(|p| p.uuid == some(who)),
+                    none => false,
+                }
+            } else {
+                a.living.hurt_by_found = none
+                a.living.hurt_by_mob_live = false
             }
-            a.living.hurt_by_player_live = match a.living.hurt_by_player {
-                some(who) => players.any(|p| p.uuid == some(who)) or self.online_players.contains(who),
-                none => false,
+            a.living.hurt_by_player_live = if let who = a.living.hurt_by_player {
+                players.any(|p| p.uuid == some(who)) or self.online_players.contains(who)
+            } else {
+                false
             }
             a.read_saddle(items)
             return none
@@ -31852,11 +32325,14 @@ impl Entities {
             var obx = self.lend_mob_box(other) else continue
             if let Entity.Mob(__mb368) = mut obx.value {
                 let o = mut __mb368.value else panic("empty mob")
-                for seen in [hunted, hurter.copy()] {
-                    if let h = seen {
-                        if not o.prey.any(|p| p.value.id == h.id) {
-                            o.prey.push(Shared(h.copy()))
-                        }
+                if let h = hunted {
+                    if not o.prey.any(|p| p.value.id == h.id) {
+                        o.prey.push(Shared(h.copy()))
+                    }
+                }
+                if let h = hurter {
+                    if not o.prey.any(|p| p.value.id == h.id) {
+                        o.prey.push(Shared(h.copy()))
                     }
                 }
                 o.alerted_to(target, players)
@@ -32034,26 +32510,29 @@ impl Entities {
         if with_me and not a.needs_school() {
             return out
         }
+        let me_alive = a.living.alive()
         for id in self.found(wide, if with_me { -1 } else { me }, if with_me { 8 | LENT } else { 8 }) {
             if id == me {
                 if with_me {
-                    out.push(self.kin_of_mob(id, a, me, a.living.alive()))
+                    out.push(self.kin_of_mob(id, a, me, me_alive))
                 }
                 continue
             }
-            let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else continue
+            let row = self.at.get(id) else continue
+            let slot = self.stores[self.source(row)].rows[self.offset[row]] else continue
             let Entity.Mob(__mb375) = slot.value else continue
             let o = __mb375.value else panic("empty mob")
-            out.push(self.kin_of_mob(id, o, me, a.living.alive()))
+            out.push(self.kin_of_mob(id, o, me, me_alive))
         }
         for id in a.kin_held() {
-            if not self.at.contains(id) or out.any(|k| k.id == id) {
+            let row = self.at.get(id) else continue
+            if out.any(|k| k.id == id) {
                 continue
             }
-            let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else continue
+            let slot = self.stores[self.source(row)].rows[self.offset[row]] else continue
             let Entity.Mob(held) = slot.value else continue
             let o = held.value else panic("empty mob")
-            out.push(self.kin_of_mob(id, o, me, a.living.alive()))
+            out.push(self.kin_of_mob(id, o, me, me_alive))
         }
         return out
     }
@@ -32065,9 +32544,23 @@ impl Entities {
         if let l = o.leader {
             follower = if l == me { me_alive } else { self.mob_alive(l) }
         }
+        let sp = o.species
+        let eq = o.equine()
+        let is_llama = llama_kind(sp)
+        let horse_parent = if eq {
+            let most = f32.nearest(o.living.attributes.value(23u32))
+            o.living.body.passengers.is_empty() and o.living.body.vehicle == none and o.horse_flag(2) and not o.baby() and o.living.health() >= most and o.in_love > 0
+        } else {
+            false
+        }
+        let bases = if eq {
+            (o.living.attributes.base(23u32), o.living.attributes.base(19u32), o.living.attributes.base(26u32))
+        } else {
+            (0.0, 0.0, 0.0)
+        }
         return Kin {
             id: id,
-            species: o.species,
+            species: sp,
             key: o.kind_key(),
             x: o.living.body.x,
             y: o.living.body.y,
@@ -32083,16 +32576,16 @@ impl Entities {
             follower: follower,
             tame: o.is_tame(),
             sitting: o.in_sitting_pose(),
-            collar: o.collar_color(),
-            relaxing: o.cat_relaxing(),
-            love_cause: o.love_cause(),
-            joins_patrol: raider_kind(o.species) and not self.in_active_raid(o),
-            horse_parent: o.equine() and o.horse_parent(),
-            bases: if o.equine() { o.horse_bases() } else { (0.0, 0.0, 0.0) },
-            horse_variant: if llama_kind(o.species) { o.llama_variant() } else if o.species == HORSE { o.horse_variant() } else { 0 },
-            strength: if llama_kind(o.species) { o.llama_strength() } else { 0 },
-            equine: o.equine(),
-            bred: o.equine() and o.horse_flag(8),
+            collar: if sp == WOLF or sp == CAT { o.collar_color() } else { -1 },
+            relaxing: if sp == CAT { o.cat_relaxing() } else { false },
+            love_cause: if not o.kept.is_empty() { o.love_cause() } else { none },
+            joins_patrol: raider_kind(sp) and not self.in_active_raid(o),
+            horse_parent: horse_parent,
+            bases: bases,
+            horse_variant: if is_llama { o.llama_variant() } else if sp == HORSE { o.horse_variant() } else { 0 },
+            strength: if is_llama { o.llama_strength() } else { 0 },
+            equine: eq,
+            bred: eq and o.horse_flag(8),
             visibility: o.visibility(),
         }
     }
@@ -32110,10 +32603,8 @@ impl Entities {
 
     // Whether the mob `id` is in the level and alive, `isAlive`: none gone is (CAL-178).
     fn mob_alive(self, id: i32) -> bool {
-        if not self.at.contains(id) {
-            return false
-        }
-        let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else return false
+        let row = self.at.get(id) else return false
+        let slot = self.stores[self.source(row)].rows[self.offset[row]] else return false
         let Entity.Mob(__mb376) = slot.value else return false
         let o = __mb376.value else panic("empty mob")
         return o.living.alive() and not o.living.body.removed
@@ -32121,10 +32612,8 @@ impl Entities {
 
     // How high the eyes of the mob `id` are now, `getEyeHeight`; none where it's gone.
     fn mob_eyes(self, id: i32) -> f32? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else return none
+        let row = self.at.get(id) else return none
+        let slot = self.stores[self.source(row)].rows[self.offset[row]] else return none
         let Entity.Mob(__mb377) = slot.value else return none
         let o = __mb377.value else panic("empty mob")
         return some(o.living.body.eyes)
@@ -32132,10 +32621,8 @@ impl Entities {
 
     // Where the mob `id` is now, and its box there (CAL-1053).
     fn mob_place(self, id: i32) -> (f64, f64, f64, Aabb)? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else return none
+        let row = self.at.get(id) else return none
+        let slot = self.stores[self.source(row)].rows[self.offset[row]] else return none
         let Entity.Mob(__mb378) = slot.value else return none
         let o = __mb378.value else panic("empty mob")
         return some((o.living.body.x, o.living.body.y, o.living.body.z, o.living.body.bounding_box()))
@@ -32176,6 +32663,15 @@ impl Entities {
             return
         }
         a.prey_waits = not self.prey_early and a.prey_may_wait() and not (on_worker and a.goals_start_next())
+        if a.prey_waits and a.target == none and a.owner_target == none and a.wololo == none and a.offered_to == none and a.living.hurt_by_mob == none and a.ai_orders == none and (a.species != TRADER_LLAMA or a.leash == none) and not a.has_pinned_prey() and a.ranged_target() == none and a.defended() == none {
+            if not a.prey.is_empty() {
+                a.prey.clear()
+            }
+            if self.check_entities {
+                a.prey_first = some((a.living.body.bounding_box(), self.prey_found(a, lf, players, false).map(|p| p.value.id)))
+            }
+            return
+        }
         // As far as `Enderman.teleport`, `Shulker.teleportSomewhere` and a fox's chorus fruit take them.
         let jump = if a.prey_waits { 0.0 } else if a.species == ENDERMAN { 32.0 } else if a.species == SHULKER or a.species == FOX { 8.0 } else { 0.0 }
         a.prey = self.prey_found(a, lf, players, a.prey_waits, jump)
@@ -32193,15 +32689,25 @@ impl Entities {
         // A tame one's owner's foes are looked for with the rest, seen as those are.
         if not held {
             if let o = a.owner_in(players) {
-                for foe in [o.hurt_by, o.hurt_mob] {
-                    let wanted = foe else continue
-                    if wanted == id or not self.at.contains(wanted) or prey.any(|p| p.value.id == wanted) {
-                        continue
+                if let wanted = o.hurt_by {
+                    if wanted != id and self.at.contains(wanted) and not prey.any(|p| p.value.id == wanted) {
+                        if let slot = self.stores[self.source(self.at[wanted])].rows[self.offset[self.at[wanted]]] {
+                            if let Entity.Mob(__mb351) = slot.value {
+                                let m2 = __mb351.value else panic("empty mob")
+                                prey.push(Shared(self.mob_follower(m2)))
+                            }
+                        }
                     }
-                    let slot = self.stores[self.source(self.at[wanted])].rows[self.offset[self.at[wanted]]] else continue
-                    let Entity.Mob(__mb351) = slot.value else continue
-                    let m2 = __mb351.value else panic("empty mob")
-                    prey.push(Shared(self.mob_follower(m2)))
+                }
+                if let wanted = o.hurt_mob {
+                    if wanted != id and self.at.contains(wanted) and not prey.any(|p| p.value.id == wanted) {
+                        if let slot = self.stores[self.source(self.at[wanted])].rows[self.offset[self.at[wanted]]] {
+                            if let Entity.Mob(__mb351b) = slot.value {
+                                let m2 = __mb351b.value else panic("empty mob")
+                                prey.push(Shared(self.mob_follower(m2)))
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -32245,11 +32751,9 @@ impl Entities {
         let hurt_uuid = a.living.hurt_by_mob
         // Those kept whatever their species, where they're in reach.
         var kept = if a.has_pinned_prey() { a.pinned_prey() } else { List<i32>() }
-        for other in [a.owner_target, a.wololo, a.offered_to] {
-            if let id = other {
-                kept.push(id)
-            }
-        }
+        if let id = a.owner_target { kept.push(id) }
+        if let id = a.wololo { kept.push(id) }
+        if let id = a.offered_to { kept.push(id) }
         var trader_holder: i32? = none
         if a.species == TRADER_LLAMA {
             if let h = a.leash_holder() {
@@ -32271,18 +32775,29 @@ impl Entities {
             }
         }
         // Those a plugin's `mob_ai` told it to target or attack this tick (CAL-1799).
-        for t in a.ordered_prey() {
-            if t != me and self.at.contains(t) and not ids.contains(t) {
-                ids.push(t)
+        if a.ai_orders != none {
+            for t in a.ordered_prey() {
+                if t != me and self.at.contains(t) and not ids.contains(t) {
+                    ids.push(t)
+                }
             }
         }
         // An iron golem's `offered_to`, the one it offers a flower to, is `OfferFlowerGoal`'s
         // `entity` (CAL-1257).
-        for other in [a.ranged_target(), a.owner_target, a.wololo, trader_holder, a.offered_to] {
-            let id = other else continue
-            if id != me and self.at.contains(id) and not ids.contains(id) {
-                ids.push(id)
-            }
+        if let id = a.ranged_target() {
+            if id != me and self.at.contains(id) and not ids.contains(id) { ids.push(id) }
+        }
+        if let id = a.owner_target {
+            if id != me and self.at.contains(id) and not ids.contains(id) { ids.push(id) }
+        }
+        if let id = a.wololo {
+            if id != me and self.at.contains(id) and not ids.contains(id) { ids.push(id) }
+        }
+        if let id = trader_holder {
+            if id != me and self.at.contains(id) and not ids.contains(id) { ids.push(id) }
+        }
+        if let id = a.offered_to {
+            if id != me and self.at.contains(id) and not ids.contains(id) { ids.push(id) }
         }
         if let id = hurter {
             if id != me and not ids.contains(id) {
@@ -32905,12 +33420,12 @@ impl Entities {
         }
     }
 
-    // What a brain reads of the mob or armor stand `o` in the row `idx`, `near_now`, kept as
-    // `seen_as` keeps what targeting reads (CAL-2665): for all that look for it till its row
-    // changes, `unsee`, or the tick ends, but one that rides something and one read as a split
-    // tick's cut held it made anew. It's made as from a job site in this level, and in plain sight; what hangs
-    // on who looks, its job site for one whose own is in another dimension and how visible it is
-    // where it's invisible or wears something, `getVisibilityPercent` (CAL-1197), is put on a copy.
+    // Brains share what they read of this mob or armor stand until its row changes (`unsee`)
+    // or the tick ends (CAL-2665). Read a split tick's cut anew, and a rider too if its seat
+    // changed its hitbox. The shared record assumes a job site in this level and plain sight.
+    // Recheck job sites for observers whose own is in another dimension. Where invisibility
+    // or equipment affects how well this mob sees the other, apply `getVisibilityPercent`
+    // (CAL-1197) to a copy.
     fn near_as(mut self, o: i32, idx: usize, site_dimension: String, kind: i32, lf: LivingFacts) -> Shared<Near>? {
         var p = self.near_kept(o, idx, lf) else return none
         if p.value.job_site != none and site_dimension != self.dimension {
@@ -32937,7 +33452,7 @@ impl Entities {
             self.seen_time = self.game_time
             self.unsee_all()
         }
-        if idx < self.nears_at.len() and self.nears_at[idx] == self.seen_tick {
+        if idx < self.nears_at.len() and self.nears_at[idx] == self.seen_tick and self.near_seat_matches(idx, self.nears[idx]!.value) {
             if self.check_entities {
                 self.records_held += 1u64
                 let now = self.near_now(o, idx, self.dimension, lf) else panic("CALCITE_CHECK_ENTITIES (near_as): {o} is kept but gone")
@@ -32949,15 +33464,22 @@ impl Entities {
             return self.nears[idx].copy()
         }
         let p = self.near_now(o, idx, self.dimension, lf) else return none
-        if not p.value.passenger {
-            while self.nears_at.len() <= idx {
-                self.nears.push(none)
-                self.nears_at.push(0)
-            }
-            self.nears[idx] = some(p.copy())
-            self.nears_at[idx] = self.seen_tick
+        while self.nears_at.len() <= idx {
+            self.nears.push(none)
+            self.nears_at.push(0)
         }
+        self.nears[idx] = some(p.copy())
+        self.nears_at[idx] = self.seen_tick
         return some(p)
+    }
+
+    // The rider's row is still current, but its vehicle can move or be lent out without
+    // touching that row. Only the melee hitbox depends on where the vehicle seats it now.
+    fn near_seat_matches(self, idx: usize, kept: Near) -> bool {
+        if not kept.passenger { return true }
+        let row = self.stores[self.home[idx]].rows[self.offset[idx]] else return false
+        let (_, vehicle, _) = riding_of(row.value!)
+        return vehicle != none and self.riding_hitbox(kept.id, vehicle, kept.bounds) == kept.hitbox
     }
 
     // What a brain reads of the mob or armor stand `o` in the row `idx` now, in plain sight, by a
@@ -33390,9 +33912,13 @@ impl Entities {
     // `cramming`, what it showed kept (CAL-189); then each in turn pushes and is pushed,
     // `doPush`, a player's push kept for the server, `player_pushes` (CAL-174).
     fn push_entities<B: CollisionBlocks + EntityTicking + Warding, W: Wearing>(mut self, id: i32, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, sounds: mut List<EntitySound>, leave_bed: WakeBedWriter<B, Entities>?) {
+        let idx = self.at.get(id) else return
+        self.push_entities_at(id, idx, lf, f, m, mut blocks, items, players, mut sounds, leave_bed)
+    }
+
+    fn push_entities_at<B: CollisionBlocks + EntityTicking + Warding, W: Wearing>(mut self, id: i32, idx: usize, lf: LivingFacts, f: Facts, m: MovementStates, blocks: mut B, items: W, players: List<Follower>, sounds: mut List<EntitySound>, leave_bed: WakeBedWriter<B, Entities>?) {
         // An enderman that water hurt and teleported after its pushes in vanilla's `aiStep`
         // pushes from where it was, `push_place`, and is put back where it went (CAL-982).
-        let idx = self.at.get(id) else return
         var has_push_place = false
         if let cx_eb = self.stores[self.source(idx)].rows[self.offset[idx]] {
             if let Entity.Mob(__mb399) = cx_eb.value {
@@ -33478,6 +34004,8 @@ impl Entities {
         if species == BAT {
             return
         }
+        var candidates = List<i32>()
+        var did_fast_scan = false
         if not self.cut_active and self.area_players.is_empty() and self.running == none {
             let x0 = section(b.min_x - 2.0)
             let y0 = section(b.min_y - 4.0)
@@ -33486,17 +34014,35 @@ impl Entities {
             let y1 = section(b.max_y)
             let z1 = section(b.max_z + 2.0)
             if x0 == x1 and y0 == y1 and z0 == z1 {
-                if let sec = self.sections.find(pack(x0, y0, z0)) {
+                if not self.places[0].player_idx_ready {
+                    self.ensure_player_push_index(players)
+                }
+                let sk = pack(x0, y0, z0)
+                if let sec = self.sections.find(sk) {
                     if sec.len() == 1usize and sec[0].0 == id {
                         return
+                    }
+                    if not self.chunk_accessible(ChunkPos { x: x0, z: z0 }.pack()) {
+                        return
+                    }
+                    let has_thrown = not self.thrown_off.is_empty()
+                    let has_players = not self.players_in.is_empty()
+                    let plain_source = self.commanding or (self.at.reader == none and self.shot_cause == none)
+                    if not self.non_thrown_slots.is_empty() and self.scan_non_thrown(sk, b, id, 8 | PLAYERS | BOATS | CARTS, has_thrown, has_players, plain_source, true, true, mut candidates) {
+                        did_fast_scan = true
+                    } else {
+                        self.scan_found_section_cached(sec, b, id, 8 | PLAYERS | BOATS | CARTS, false, has_thrown, has_players, plain_source, true, true, mut candidates)
+                        did_fast_scan = true
                     }
                 } else {
                     return
                 }
             }
         }
-        self.ensure_player_push_index(players)
-        let candidates = self.found(b, id, 8 | PLAYERS | BOATS | CARTS, false, true)
+        if not did_fast_scan {
+            self.ensure_player_push_index(players)
+            candidates = self.found(b, id, 8 | PLAYERS | BOATS | CARTS, false, true)
+        }
         if candidates.is_empty() {
             return
         }
@@ -35038,6 +35584,7 @@ impl Entities {
         var fast_z = 0.0
         var fast_old_key: i64 = 0
         var fast_sync = false
+        var fast_quiet = false
         var fast_removed = false
         var fast_no_portal = false
         var fast_veh = false
@@ -35083,6 +35630,7 @@ impl Entities {
                     fast_y = e.body.y
                     fast_z = e.body.z
                     fast_sync = e.body.needs_sync
+                    fast_quiet = not e.stack_changed and not e.flags_changed and not e.frozen_changed and not e.named.is_dirty() and not e.body.no_gravity and not e.body.needs_sync and not e.body.sync_position and not e.body.sync_velocity and e.body.predicted == (0.0, 0.0, 0.0) and e.body.passengers.is_empty()
                     fast_removed = e.body.removed
                     fast_no_portal = e.body.portal_process == none
                     fast_veh = e.body.vehicle != none
@@ -35115,6 +35663,7 @@ impl Entities {
                     self.hot[i].max_z = fast_z + half
                     self.hot[i].pos_sec_key = key
                     self.hot[i].needs_sync = fast_sync
+                    self.hot[i].track_quiet = fast_quiet
                     self.hot[i].fast_not_slow = fast_no_portal
                     self.hot[i].has_vehicle = fast_veh
                     self.hot[i].portal_open = fast_portal
@@ -37308,7 +37857,12 @@ impl Entities {
             if self.cut_active {
                 self.left_section.insert(id)
             }
+            var leaving_thrown = false
             if index < self.sections[key].len() and self.sections[key][index].0 == id {
+                let hi = usize(self.sections[key][index].1)
+                if hi < self.hot.len() and self.hot[hi].kind_bit == 32 {
+                    leaving_thrown = true
+                }
                 self.sections[key][index] = (i32.MIN, u32.MAX)
             }
             let live = (self.section_live.get(key) ?? 1usize) - 1usize
@@ -37316,6 +37870,7 @@ impl Entities {
                 self.save_cut_section(key)
                 _ = self.sections.remove(key)
                 _ = self.non_thrown_slots.remove(key)
+                _ = self.thrown_in_section.remove(key)
                 _ = self.section_live.remove(key)
                 let k = section_chunk(key).pack()
                 if self.chunk_sections.contains(k) {
@@ -37334,6 +37889,16 @@ impl Entities {
                 }
             } else {
                 self.section_live.insert(key, live)
+                if leaving_thrown {
+                    if let tc = self.thrown_in_section.get(key) {
+                        if tc <= 1usize {
+                            _ = self.thrown_in_section.remove(key)
+                            _ = self.non_thrown_slots.remove(key)
+                        } else {
+                            self.thrown_in_section.insert(key, tc - 1usize)
+                        }
+                    }
+                }
                 let slen = self.sections[key].len()
                 if slen >= 64usize and slen >= live * 2usize {
                     var compacted = List<(i32, u32)>()
@@ -37345,6 +37910,7 @@ impl Entities {
                         }
                     }
                     if self.non_thrown_slots.remove(key) != none {
+                        _ = self.thrown_in_section.remove(key)
                         for (pos, entry) in compacted.enumerate() {
                             self.index_non_thrown(key, pos, usize(entry.1))
                         }
@@ -37400,6 +37966,7 @@ impl Entities {
     // Start the index on the first thrown item. Removed slots stay tombstones until compaction.
     fn index_non_thrown(mut self, key: i64, pos: usize, row: usize) {
         if row < self.hot.len() and self.hot[row].kind_bit == 32 {
+            self.thrown_in_section.insert(key, (self.thrown_in_section.get(key) ?? 0usize) + 1usize)
             if not self.non_thrown_slots.contains(key) {
                 var slots = List<usize>()
                 for j in 0..pos { slots.push(j) }
@@ -37492,6 +38059,7 @@ impl Entities {
         self.offset.truncate(w)
         self.hot.truncate(w)
         self.nav_place.truncate(w)
+        self.near_hint.clear()
         self.empty = 0
         self.refresh_non_player_section_indices()
     }
@@ -39946,6 +40514,47 @@ impl Entities {
         return some(result)
     }
 
+    /// One of the read-only motion fields. None if gone, false where there is no such number.
+    pub fn live_force(self, id: i32, lf: LivingFacts?, what: u32, out: mut f64) -> bool? {
+        let i = self.at.get(id) else return none
+        let slot = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        let e = slot.value else return none
+        if removed_of(e) { return none }
+        if not live_force_field(what) { return some(false) }
+        let value = match e {
+            Entity.Mob(held) => {
+                let m = held.value else return none
+                let facts = lf else return some(false)
+                // `Squid.getDefaultGravity` leaves out the attribute.
+                if squid_kind(m.species) and what != LIVE_FIELD_AIR_DRAG {
+                    if what == LIVE_FIELD_GRAVITY and m.living.body.no_gravity { 0.0 } else { 0.08 }
+                } else {
+                    living_force(m.living, facts, what)
+                }
+            },
+            Entity.Stand(held) => {
+                let a = held.value else return none
+                let facts = lf else return some(false)
+                living_force(a.living, facts, what)
+            },
+            Entity.Item(t) => body_force(t.body, what),
+            Entity.Orb(t) => body_force(t.body, what),
+            Entity.Tnt(t) => body_force(t.body, what),
+            Entity.Falling(t) => body_force(t.body, what),
+            Entity.Boat(t) => body_force(t.body, what),
+            Entity.Cart(t) => if what == LIVE_FIELD_GRAVITY { t.gravity() } else if what == LIVE_FIELD_DEFAULT_GRAVITY { t.default_gravity() } else { body_force(t.body, what) },
+            Entity.Arrow(t) => body_force(t.body, what),
+            Entity.Thrown(t) => {
+                if t.bobber or t.rocket { return some(false) }
+                body_force(t.body, what)
+            },
+            _ => return some(false),
+        }
+        if not value.is_finite() { return some(false) }
+        out = value
+        return some(true)
+    }
+
     /// The entity `id` as a live instance reads it, written to `out` but for its handles, and what's
     /// left to write; none where it isn't here or is gone.
     pub fn live_look<B: CollisionBlocks>(self, id: i32, lf: LivingFacts?, f: Facts, blocks: B, out: mut LiveEntity) -> LiveSeen? {
@@ -40102,6 +40711,23 @@ impl Entities {
         self.move_section(id, now)
         return some(done)
     }
+}
+
+/// Whether a live field selects a read-only motion value.
+pub fn live_force_field(what: u32) -> bool {
+    return what == LIVE_FIELD_AIR_DRAG or what == LIVE_FIELD_DEFAULT_GRAVITY or what == LIVE_FIELD_GRAVITY
+}
+
+fn body_force(b: Body, what: u32) -> f64 {
+    if what == LIVE_FIELD_AIR_DRAG { return f64(b.air_drag) }
+    return if what == LIVE_FIELD_GRAVITY { b.gravity_now() } else { b.gravity }
+}
+
+// Changes since the last body refresh already count. Reading must leave the cache alone.
+fn living_force(l: Living, lf: LivingFacts, what: u32) -> f64 {
+    if what == LIVE_FIELD_AIR_DRAG { return f64(l.air_drag(lf)) }
+    if what == LIVE_FIELD_GRAVITY and l.body.no_gravity { return 0.0 }
+    return l.attributes.value(lf.gravity)
 }
 
 // What a live instance reads of any entity's body, `shared` its shared flags. The flags its own
@@ -41045,50 +41671,51 @@ const HOT_BLOCKING: i32 = 8 | 128 | 1024 | FALLING | BOATS | CARTS
 // Body.bounding_box().intersects for a section scan. Ordinary dimensions already
 // give ordered endpoints, and most neighbours miss on the horizontal axes.
 struct EntityHot {
-    valid: bool = false
-    // Whether it's primed TNT that carries nothing and rides nothing, and its `turn`.
-    lone: bool = false
-    turn: i64 = 0
+    // First 64 bytes (Cache Line 0): every field read by section scans, tracker fast paths, and full-world scans.
+    min_x: f64 = 0.0
+    max_x: f64 = 0.0
+    min_z: f64 = 0.0
+    max_z: f64 = 0.0
+    min_y: f64 = 0.0
+    max_y: f64 = 0.0
+    entity_id: i32 = 0
     kind_bit: i32 = 0
-    // Whether it's led by another, `getLeashHolder`, as a mob or a boat may be (CAL-2768).
-    led: bool = false
-    removed: bool = false
+    valid: bool = false
     needs_sync: bool = false
-    falling_clean: bool = false
+    track_quiet: bool = false
+    removed: bool = false
     counted_mob: bool = false
-    fast_not_slow: bool = false
     has_target: bool = false
     owner_away_maybe: bool = false
     begin_scan_interesting: bool = false
+    // Whether it's primed TNT that carries nothing and rides nothing, and its `turn`.
+    lone: bool = false
+    // Whether it's led by another, `getLeashHolder`, as a mob or a boat may be (CAL-2768).
+    led: bool = false
+    fast_not_slow: bool = false
     can_player_touch: bool = false
     has_sec: bool = false
-    sec_key: i64 = 0
-    pos_sec_key: i64 = 0
-    category: i32 = 0
-    kind_id: i32 = 0
-    species: i32 = -1
     iso_pure: bool = false
     iso_wide: bool = false
     has_vehicle: bool = false
     // Whether it's a mob whose navigation has a path it hasn't finished.
     navigating: bool = false
-    // Its body's `tag_bits`.
-    tag_bits: u64 = 0
     portal_open: bool = true
     end_open: bool = true
+    turn: i64 = 0
+    sec_key: i64 = 0
+    pos_sec_key: i64 = 0
+    category: i32 = 0
+    kind_id: i32 = 0
+    species: i32 = -1
+    // Its body's `tag_bits`.
+    tag_bits: u64 = 0
     entered: u64 = 0u64
     uuid_most: i64 = 0
     uuid_least: i64 = 0
-    entity_id: i32 = 0
     x: f64 = 0.0
     y: f64 = 0.0
     z: f64 = 0.0
-    min_x: f64 = 0.0
-    min_y: f64 = 0.0
-    min_z: f64 = 0.0
-    max_x: f64 = 0.0
-    max_y: f64 = 0.0
-    max_z: f64 = 0.0
 }
 
 fn live_section_copy(ids: List<(i32, u32)>) -> List<i32> {
@@ -41169,6 +41796,7 @@ fn refresh_hot_slime_fast(h: mut EntityHot, m: Mob, pos_sec: i64) {
     h.kind_bit = 8
     h.removed = false
     h.needs_sync = m.living.body.needs_sync
+    h.track_quiet = not m.living.effects_dirty and not m.living.body.needs_sync and not m.living.body.sync_position and not m.living.body.sync_velocity and m.living.body.predicted == (0.0, 0.0, 0.0) and m.living.body.passengers.is_empty() and not m.living.data.is_dirty()
     h.fast_not_slow = true
     h.has_vehicle = false
     h.tag_bits = m.living.body.tag_bits
@@ -41202,11 +41830,12 @@ fn refresh_hot_slime_fast(h: mut EntityHot, m: Mob, pos_sec: i64) {
     h.species = SLIME
 }
 
-fn refresh_hot_mob(h: mut EntityHot, m: Mob, pos_sec: i64) {
+fn refresh_hot_mob(h: mut EntityHot, m: Mob, pos_sec: i64, compute_iso: bool) {
     h.valid = true
     h.kind_bit = 8
     h.removed = m.living.body.removed
     h.needs_sync = m.living.body.needs_sync or m.living.effects_dirty
+    h.track_quiet = not h.needs_sync and not m.living.body.sync_position and not m.living.body.sync_velocity and m.living.body.predicted == (0.0, 0.0, 0.0) and m.living.body.passengers.is_empty() and not m.living.data.is_dirty()
     h.fast_not_slow = m.living.body.portal_process == none and m.species != CREAKING and not m.ai_claimed and not m.ai_wrapped and equipment_all_none(m.living.equipment)
     h.has_vehicle = m.living.body.vehicle != none
     h.tag_bits = m.living.body.tag_bits
@@ -41250,8 +41879,10 @@ fn refresh_hot_mob(h: mut EntityHot, m: Mob, pos_sec: i64) {
     h.kind_id = i32.wrap(m.living.kind)
     let sp = m.species
     h.species = sp
-    h.iso_pure = not m.lists_goals() and (sp == SLIME or sp == PIG or sp == COW or sp == CHICKEN or sp == HORSE or sp == DONKEY or sp == MULE or sp == RABBIT) and not m.living.body.removed and m.living.alive() and m.living.sleeping == none and m.living.body.vehicle == none and m.living.body.passengers.is_empty() and m.leash == none and m.living.body.portal_process == none and m.living.body.fire <= 0 and m.living.effects.is_empty() and m.living.hurt_by_mob == none and m.living.hurt_by_player == none and m.last_hurt_mob == none and m.living.hurt_time == 0 and m.free_of_plugins() and not m.no_ai() and m.in_love <= 0 and m.age >= 0 and m.living.body.fall <= 2.5 and m.living.body.vy >= -1.2 and not m.living.body.in_water and (sp != CHICKEN or m.egg_time > 1) and h.fast_not_slow and m.living.shown.is_empty() and m.told.is_empty()
-    h.iso_wide = m.has_brain() or sp == IRON_GOLEM or sp == WOLF or sp == CAT or sp == WITHER_BOSS or sp == ENDER_DRAGON
+    if compute_iso {
+        h.iso_pure = not m.lists_goals() and (sp == SLIME or sp == PIG or sp == COW or sp == CHICKEN or sp == HORSE or sp == DONKEY or sp == MULE or sp == RABBIT) and not m.living.body.removed and m.living.alive() and m.living.sleeping == none and m.living.body.vehicle == none and m.living.body.passengers.is_empty() and m.leash == none and m.living.body.portal_process == none and m.living.body.fire <= 0 and m.living.effects.is_empty() and m.living.hurt_by_mob == none and m.living.hurt_by_player == none and m.last_hurt_mob == none and m.living.hurt_time == 0 and m.free_of_plugins() and not m.no_ai() and m.in_love <= 0 and m.age >= 0 and m.living.body.fall <= 2.5 and m.living.body.vy >= -1.2 and not m.living.body.in_water and (sp != CHICKEN or m.egg_time > 1) and h.fast_not_slow and m.living.shown.is_empty() and m.told.is_empty()
+        h.iso_wide = m.has_brain() or sp == IRON_GOLEM or sp == WOLF or sp == CAT or sp == WITHER_BOSS or sp == ENDER_DRAGON
+    }
 }
 
 fn hot_of_entity(e: Entity) -> EntityHot {
@@ -41266,6 +41897,7 @@ fn hot_of_entity(e: Entity) -> EntityHot {
             )
             h.led = m.leash_holder() != none
             h.navigating = m.navigating()
+            h.track_quiet = not h.needs_sync and not m.living.body.sync_position and not m.living.body.sync_velocity and m.living.body.predicted == (0.0, 0.0, 0.0) and m.living.body.passengers.is_empty() and not m.living.data.is_dirty()
             h.counted_mob = not m.persistence_required and not m.custom_persistence() and not m.living.body.removed
             h.has_target = m.target != none or m.species == IRON_GOLEM
             h.owner_away_maybe = m.tamable() or m.orders_ask_owner() or m.species == WARDEN
@@ -41279,28 +41911,43 @@ fn hot_of_entity(e: Entity) -> EntityHot {
             h.iso_wide = m.has_brain() or sp == IRON_GOLEM or sp == WOLF or sp == CAT or sp == WITHER_BOSS or sp == ENDER_DRAGON
             h
         },
-        Entity.Item(i) => hot_from_body(i.body, 1, i.body.needs_sync, i.body.portal_process == none),
-        Entity.Orb(o) => hot_from_body(o.body, 2, o.body.needs_sync, o.body.portal_process == none),
+        Entity.Item(i) => {
+            var h = hot_from_body(i.body, 1, i.body.needs_sync, i.body.portal_process == none)
+            h.track_quiet = not i.stack_changed and not i.flags_changed and not i.frozen_changed and not i.named.is_dirty() and not i.body.no_gravity and not i.body.needs_sync and not i.body.sync_position and not i.body.sync_velocity and i.body.predicted == (0.0, 0.0, 0.0) and i.body.passengers.is_empty()
+            h
+        },
+        Entity.Orb(o) => {
+            var h = hot_from_body(o.body, 2, o.body.needs_sync, o.body.portal_process == none)
+            h.track_quiet = not o.value_changed and not o.flags_changed and not o.frozen_changed and not o.named.is_dirty() and not o.body.no_gravity and not o.body.needs_sync and not o.body.sync_position and not o.body.sync_velocity and o.body.predicted == (0.0, 0.0, 0.0) and o.body.passengers.is_empty()
+            h
+        },
         Entity.Stand(__sb510) => {
             let a = __sb510.value else panic("empty stand")
             var h = hot_from_body(a.living.body, 4, a.living.body.needs_sync or a.living.effects_dirty, a.living.body.portal_process == none and equipment_all_none(a.living.equipment))
+            h.track_quiet = not h.needs_sync and not a.living.body.sync_position and not a.living.body.sync_velocity and a.living.body.predicted == (0.0, 0.0, 0.0) and a.living.body.passengers.is_empty() and not a.living.data.is_dirty()
             h.begin_scan_interesting = a.living.hurt_by_mob != none
             h
         },
         Entity.Arrow(a) => {
             var h = hot_from_body(a.body, 16, a.body.needs_sync, false)
+            h.track_quiet = not a.data.is_dirty() and not a.body.needs_sync and not a.body.sync_position and not a.body.sync_velocity and a.body.predicted == (0.0, 0.0, 0.0) and a.body.passengers.is_empty()
             h.owner_away_maybe = a.owner != none
             h
         },
         Entity.Thrown(p) => {
             var h = hot_from_body(p.body, 32, p.body.needs_sync, false)
+            h.track_quiet = not p.item_dirty and not p.data.is_dirty() and not p.body.needs_sync and not p.body.sync_position and not p.body.sync_velocity and p.body.predicted == (0.0, 0.0, 0.0) and p.body.passengers.is_empty()
             h.owner_away_maybe = p.owner != none
             h.begin_scan_interesting = true
             h
         },
         Entity.Cloud(c) => hot_from_body(c.body, 64, c.body.needs_sync, c.body.portal_process == none),
         Entity.Crystal(c) => hot_from_body(c.body, 128, c.body.needs_sync, c.body.portal_process == none),
-        Entity.Eye(eye) => hot_from_body(eye.body, 256, eye.body.needs_sync, eye.body.portal_process == none),
+        Entity.Eye(eye) => {
+            var h = hot_from_body(eye.body, 256, eye.body.needs_sync, eye.body.portal_process == none)
+            h.track_quiet = not eye.item_dirty and not eye.data.is_dirty() and not eye.body.needs_sync and not eye.body.sync_position and not eye.body.sync_velocity and eye.body.predicted == (0.0, 0.0, 0.0) and eye.body.passengers.is_empty()
+            h
+        },
         Entity.Fireball(b) => {
             var h = hot_from_body(b.body, 512, b.body.needs_sync, false)
             h.owner_away_maybe = b.owner != none
@@ -41316,11 +41963,12 @@ fn hot_of_entity(e: Entity) -> EntityHot {
         },
         Entity.Falling(p) => {
             var h = hot_from_body(p.body, FALLING, p.body.needs_sync, p.body.portal_process == none)
-            h.falling_clean = not p.body.needs_sync and not p.body.sync_position and not p.body.sync_velocity and p.body.passengers.is_empty() and not p.data.is_dirty()
+            h.track_quiet = not p.body.needs_sync and not p.body.sync_position and not p.body.sync_velocity and p.body.predicted == (0.0, 0.0, 0.0) and p.body.passengers.is_empty() and not p.data.is_dirty()
             h
         },
         Entity.Boat(p) => {
             var h = hot_from_body(p.body, BOATS, p.body.needs_sync, p.body.portal_process == none)
+            h.track_quiet = not p.data.is_dirty() and not p.body.needs_sync and not p.body.sync_position and not p.body.sync_velocity and p.body.predicted == (0.0, 0.0, 0.0) and p.body.passengers.is_empty()
             h.led = p.leash_holder() != none
             h
         },
@@ -41431,6 +42079,18 @@ fn section_key(x: f64, y: f64, z: f64) -> i64 {
 
 fn hopper_column_key(x: i32, z: i32) -> i64 {
     return (i64(x) << 32) | (i64(z) & 4294967295i64)
+}
+
+/// The box about all that hoppers, droppers or crafters at `positions` reach, as
+/// `Entities.hopper_world_near` looks for it; none for none.
+pub fn hopper_reach_of(positions: List<BlockPos>) -> Aabb? {
+    var out: Aabb? = none
+    for p in positions {
+        let (x, y, z) = (f64(p.x), f64(p.y), f64(p.z))
+        let box = Aabb { min_x: x - 2.0, min_y: y - 2.0, min_z: z - 2.0, max_x: x + 3.0, max_y: y + 3.0, max_z: z + 3.0 }
+        out = some((out ?? box).minmax(box))
+    }
+    return out
 }
 
 /// Where the dispensers about to tick are, for `Entities.dispenser_finds` and for the server to pass
@@ -42153,17 +42813,34 @@ fn nearest_player_sq_ro(mx: f64, my: f64, mz: f64, players: List<Follower>) -> f
     return if found { some(best) } else { none }
 }
 
-fn nearest_player_sq(mx: f64, my: f64, mz: f64, order: Shared<PlayerOrder>?, players: List<Follower>) -> f64? {
-    if let sorted = order {
-        let n = sorted.value.rows.len()
-        let lo = sorted.value.first(mx)
-        var best = 1.0e300
-        var has_best = false
-        var r = lo
-        while r < n {
+fn nearest_player_sq_idx(mx: f64, my: f64, mz: f64, sorted: Shared<PlayerOrder>) -> (f64, u16)? {
+    let n = sorted.value.rows.len()
+    if n == 0usize {
+        return none
+    }
+    let lo = sorted.value.first(mx)
+    var best = 1.0e300
+    var best_idx = u16.MAX
+    var has_best = false
+    var l = lo
+    var r = lo
+    // Expand outward from `lo` (ping-pong) so `best` tightens immediately on both sides of `mx`.
+    loop {
+        let has_l = l > 0usize
+        let has_r = r < n
+        if not has_l and not has_r {
+            break
+        }
+        let go_right = if has_r and has_l {
+            (sorted.value.rows[r].0 - mx) <= (mx - sorted.value.rows[l - 1usize].0)
+        } else {
+            has_r
+        }
+        if go_right {
             let dx = sorted.value.rows[r].0 - mx
             let dx2 = dx * dx
             if has_best and dx2 >= best {
+                // Both sides are now >= best because right <= left.
                 break
             }
             let dy = sorted.value.rows[r].1 - my
@@ -42171,13 +42848,13 @@ fn nearest_player_sq(mx: f64, my: f64, mz: f64, order: Shared<PlayerOrder>?, pla
             let d = dx2 + dy * dy + dz * dz
             if not has_best or d < best {
                 best = d
+                let pi = sorted.value.rows[r].3
+                best_idx = if pi < 65535usize { u16.wrap(pi) } else { u16.MAX }
                 has_best = true
             }
-            r += 1
-        }
-        var l = lo
-        while l > 0 {
-            l -= 1
+            r += 1usize
+        } else {
+            l -= 1usize
             let dx = mx - sorted.value.rows[l].0
             let dx2 = dx * dx
             if has_best and dx2 >= best {
@@ -42188,10 +42865,21 @@ fn nearest_player_sq(mx: f64, my: f64, mz: f64, order: Shared<PlayerOrder>?, pla
             let d = dx2 + dy * dy + dz * dz
             if not has_best or d < best {
                 best = d
+                let pi = sorted.value.rows[l].3
+                best_idx = if pi < 65535usize { u16.wrap(pi) } else { u16.MAX }
                 has_best = true
             }
         }
-        return if has_best { some(best) } else { none }
+    }
+    return if has_best { some((best, best_idx)) } else { none }
+}
+
+fn nearest_player_sq(mx: f64, my: f64, mz: f64, order: Shared<PlayerOrder>?, players: List<Follower>) -> f64? {
+    if let sorted = order {
+        if let (d, _) = nearest_player_sq_idx(mx, my, mz, sorted) {
+            return some(d)
+        }
+        return none
     }
     return nearest_player_sq_ro(mx, my, mz, players)
 }

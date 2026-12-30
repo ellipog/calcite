@@ -24,7 +24,7 @@ import protocol.ids.{game_version}
 import server.build_info.{BUILD_BASE, BUILD_CHANNEL, BUILD_COMMIT, BUILD_TAG, build_name, current_target, is_legacy_target, is_release_build, short_commit, tag_version}
 import server.config.{with_setting}
 import server.i18n.{
-    Locale, log_generators_unusable, upgrade_forced_plugins, upgrade_plugin_incompatible, upgrade_plugin_unchecked, upgrade_reason_api, upgrade_reason_mc,
+    Locale, RestartWait, log_generators_unusable, upgrade_forced_plugins, upgrade_plugin_incompatible, upgrade_plugin_unchecked, upgrade_reason_api, upgrade_reason_mc,
     upgrade_reason_protocol, upgrade_reason_unknown_api, upgrade_reason_unknown_mc, upgrade_reason_unknown_protocol,
     upgrade_refused_plugins, upgrade_rejoin, updater_already_latest_build, updater_already_newest_mc, updater_available,
     updater_available_upgrades, updater_backing_up, updater_backup_failed, updater_backup_saved, updater_channel_now, updater_channel_set,
@@ -32,7 +32,7 @@ import server.i18n.{
     updater_dev_build, updater_downloading, updater_downloading_upgrade, updater_invalid_tag, updater_library_kept,
     updater_library_staged, updater_newer_mc, updater_no_builds_for_mc, updater_no_legacy_archive, updater_no_release_for_mc,
     updater_no_target_archive, updater_no_upgrade_releases, updater_plugin_not_ready, updater_plugin_skip, updater_plugin_taken_out, updater_plugin_withdrawn,
-    StoreButton, store_also_installing, store_asks_for, store_asks_for_more, store_data_waits, store_everything_new, store_install_failed, store_installed, store_needed_by,
+    StoreButton, store_also_installing, store_asks_for, store_asks_for_more, store_data_waits, store_download_progress, store_downloaded, store_downloading, store_everything_new, store_install_failed, store_installed, store_needed_by,
     store_needs_grant, store_needs_trust, store_no_rollback, store_not_installed, store_remove_failed, store_removed, store_removed_data,
     store_removed_with_data, store_restart_to_start, store_rollback_asks, store_rollback_build, store_rollback_waiting, store_runs_on, store_unchecked,
     store_updated, updater_plugin_official_required,
@@ -62,7 +62,7 @@ import std.process.{Command, current_exe}
 import std.tar.{Kind as TarKind, Tar}
 import std.thread
 import std.thread.{Task}
-import std.time.{Timestamp}
+import std.time.{Instant, Timestamp}
 import std.zip.{Zip}
 
 /// Rate-limit-free release manifest endpoint (tag discovery only; never supplies download URLs).
@@ -82,6 +82,8 @@ pub const MAX_ARCHIVE_BYTES: usize = 134217728
 
 /// Maximum `releases.json` or `SHA256SUMS` response size (2 MiB).
 const MAX_META_BYTES: usize = 2097152
+// How often a player sees above their hotbar how far a plugin's download is.
+const BAR_NS: u64 = 1000000000
 /// The name a Windows release's program looks for its PDB by.
 const PROGRAM_PDB: str = "calcite.pdb"
 
@@ -1800,8 +1802,9 @@ pub enum UpdateMsg {
     RememberStaged { tag: String, commit: String }
     SetLocale(Locale)
     /// Sent just before the message a player asked for from chat, with `plugin_player`'s handle
-    /// for them: what that message logs comes back as `PluginLog` for them, so they're told too.
-    ReplyTo(u64)
+    /// for them and their language: what that message logs comes back as `PluginLog` for them, so
+    /// they're told too.
+    ReplyTo(u64, Locale)
     Stop
 }
 
@@ -1814,6 +1817,8 @@ pub enum UpdateEvent {
     /// What `/plugin` said, for the player whose handle it carries, or 0, and the console: the
     /// console alone where it asked, and both where `logged`, as what changes the plugins is.
     PluginLines { lines: List<StoreLine>, client: u64, logged: bool }
+    /// How far a download is, for the player whose handle it carries to see above their hotbar.
+    PluginBar(String, u64)
     /// What `/plugin` completes now, from the index just checked.
     PluginNames(StoreNames)
     /// New versions of these plugins, by ID, are in `plugins/`, to be reloaded if they run.
@@ -1859,6 +1864,8 @@ pub struct UpdaterSetup {
     /// Whether a server runs beside it that may have the plugins' databases open, and makes the
     /// copies of them that `Updater.next_copy` gives.
     pub copies_databases: bool = false
+    /// How often the console is told how far a plugin's download is.
+    pub download_log_ms: u64 = 10000
     /// Wakes that server's loop once there's something for it, as it may sleep long while nobody's on.
     pub waker: Waker? = none
 }
@@ -1893,10 +1900,16 @@ struct UpdaterWorker {
     release: Sender<bool>
     // Told 1 as a check of its own begins, and -1 as anything's done, after what came of it was sent.
     work: Sender<i32>
+    // Told what a restart waits for while this holds the permit.
+    holds: Sender<RestartWait?>
+    // Told once the server stops, which ends a plugin's download, and told again by the download it
+    // ended, for those of the commands after it.
+    halt: Receiver<bool>
+    halt_again: Sender<bool>
     staged_tag: String = String()
     staged_commit: String = String()
     plugin_client: u64 = 0
-    // The language of the player who asked, where one did from `/plugin`.
+    // The language of the player who asked, where one did.
     client_locale: Locale? = none
     // The plugins `/plugin` put in or updated since this server started: those that don't run
     // start at the next restart.
@@ -1911,6 +1924,8 @@ struct PluginDownloads {
     files: List<VerifiedFile> = []
     // The release each file is, in the same order.
     steps: List<Step> = []
+    // Whether it took long enough that the console heard how far it was.
+    slow: bool = false
 }
 
 impl PluginDownloads {
@@ -1920,6 +1935,54 @@ impl PluginDownloads {
             self.dir = String()
         }
     }
+}
+
+// How far a plan's downloads are: `before` bytes of `total` in the bundles that are here already.
+struct Meter {
+    out: Sender<UpdateEvent>
+    waker: Waker?
+    halt: Receiver<bool>
+    halt_again: Sender<bool>
+    // The console's language, and the asker's.
+    loc: Locale
+    theirs: Locale
+    client: u64
+    total: u64
+    before: u64 = 0
+    log_ns: u64
+    // When the console was last told and how many bytes had come then, and the same for the player.
+    logged: (Instant, u64)
+    shown: (Instant, u64)
+    slow: bool = false
+}
+
+impl Meter {
+    // Tells how far it is with `at` bytes of this bundle here, where it's time to; whether to go on.
+    fn came(mut self, at: u64) -> bool {
+        let bytes = self.before + at
+        let now = unsafe { Instant.now() }
+        var told = false
+        if now.nanos_since(self.logged.0) >= self.log_ns {
+            self.out.send(UpdateEvent.Log(Level.Info, store_download_progress(self.loc, bytes, self.total, speed(self.logged, now, bytes))))
+            self.logged = (now, bytes)
+            self.slow = true
+            told = true
+        }
+        if self.client != 0 and now.nanos_since(self.shown.0) >= BAR_NS {
+            self.out.send(UpdateEvent.PluginBar(store_download_progress(self.theirs, bytes, self.total, speed(self.shown, now, bytes)), self.client))
+            self.shown = (now, bytes)
+            told = true
+        }
+        if told { if let w = self.waker { w.wake() } }
+        if self.halt.next() == none { return true }
+        self.halt_again.send(true)
+        return false
+    }
+}
+
+// Bytes a second from `since` to `now`.
+fn speed(since: (Instant, u64), now: Instant, bytes: u64) -> u64 {
+    return (bytes - since.1) * 1000 / (now.nanos_since(since.0) / 1000000).max(1)
 }
 
 // What generates one world: its folder's name, and each plugin with a version its chunks are from.
@@ -2121,7 +2184,7 @@ impl UpdaterWorker {
         var without = List<String>()
         var out = List<PlanProblem>()
         loop {
-            let downloads = try fetched(source, index, wanted)
+            let downloads = try self.fetched(source, index, wanted)
             var unfit = false
             for i in 0..wanted.len() {
                 let s = wanted[i].copy()
@@ -2169,6 +2232,45 @@ impl UpdaterWorker {
         }
         var o = self.out.copy()
         o.send(UpdateEvent.PluginLines { lines: lines, client: self.plugin_client, logged: logged })
+    }
+
+    // Downloads the release of each of `steps` into a temporary folder, each checked against the
+    // signed index, and says so first, and how far it is while it takes long (CAL-3914). Where one can't
+    // be had, all of them are dropped.
+    fn fetched(self, source: Source, index: Index, steps: List<Step>) -> PluginDownloads ! FetchProblem {
+        var downloads = PluginDownloads { steps: steps.copy() }
+        downloads.dir = match temp_dir() {
+            ok(dir) => dir,
+            err(e) => fail FetchProblem.Unreachable(String("temp"), "{e}"),
+        }
+        let names = step_names(steps)
+        var total: u64 = 0
+        for s in steps { total += u64.wrap(s.release.size.max(0)) }
+        var holds = self.holds.copy()
+        holds.send(some(RestartWait.Plugins(names.copy())))
+        self.say(true, |loc| [plain_line(store_downloading(loc, names.copy(), total))])
+        self.wake()
+        let start = unsafe { Instant.now() }
+        var meter = Meter {
+            out: self.out.copy(),
+            waker: self.setup.waker,
+            halt: self.halt.share(),
+            halt_again: self.halt_again.copy(),
+            loc: self.setup.locale,
+            theirs: self.client_locale ?? self.setup.locale,
+            client: self.plugin_client,
+            total: total,
+            log_ns: self.setup.download_log_ms * 1000000,
+            logged: (start, 0),
+            shown: (start, 0),
+        }
+        for s in steps {
+            let part = path.join(downloads.dir.copy(), "{s.release.sha256}.part")
+            downloads.files.push(try stage_plugin_release(source, index, s.release.copy(), part, |at| meter.came(at)))
+            meter.before += u64.wrap(s.release.size)
+        }
+        downloads.slow = meter.slow
+        return downloads
     }
 
     // Sends what `/plugin` completes, with the plugins put in since the last time.
@@ -2416,6 +2518,10 @@ impl UpdaterWorker {
     // Otherwise the new ones wait for a restart, and the server reloads those that run.
     fn apply_plugins(mut self, blobs: PluginDownloads, with_binary: bool, restart: bool, new_only: bool = false) -> bool {
         let paths = self.paths()
+        if blobs.slow {
+            self.say(true, |loc| [plain_line(store_downloaded(loc))])
+            self.wake()
+        }
         match install_verified(paths, self.setup.backups_dir.copy(), blobs.files.copy(), not with_binary, new_only: new_only) {
             ok(installed) => {
                 if restart {
@@ -2551,6 +2657,7 @@ impl UpdaterWorker {
     // that waits for its restart starts with them. Without one nothing restarts.
     fn apply_plugins_only(mut self, blobs: PluginDownloads) {
         let with_binary = not self.staged_tag.is_empty()
+        self.holds.send(some(RestartWait.Plugins(step_names(blobs.steps))))
         if self.apply_plugins(blobs, with_binary, with_binary) and with_binary {
             self.out.send(UpdateEvent.ReadyColdPluginUpdate { tag: self.staged_tag.copy(), commit: self.staged_commit.copy(), with_binary: true, client: self.plugin_client })
         }
@@ -2688,6 +2795,7 @@ impl UpdaterWorker {
                     return
                 },
             }
+            self.holds.send(some(RestartWait.Calcite))
         }
         if self.setup.target.is_empty() {
             if blobs.files.is_empty() {
@@ -3072,6 +3180,11 @@ impl UpdaterWorker {
             if not auto { self.log(Level.Warn, updater_restart_busy(self.setup.locale)) }
             return
         }
+        let plugins = match msg {
+            UpdateMsg.Plugins(_, _, _) => true,
+            _ => false,
+        }
+        self.holds.send(some(if plugins { RestartWait.Plugins(String()) } else { RestartWait.Calcite }))
         if let err(e) = note_newer_build(self.setup.backups_dir.copy(), self.setup.exe_path.copy()) {
             self.log(Level.Warn, e.describe(self.setup.locale))
         }
@@ -3082,6 +3195,7 @@ impl UpdaterWorker {
             UpdateMsg.Rollback => self.handle_rollback(),
             _ => {},
         }
+        self.holds.send(none)
         self.release.send(true)
     }
 
@@ -3092,6 +3206,11 @@ impl UpdaterWorker {
             self.handle_check_update(true)
         }
     }
+}
+
+// The plugins of `steps`, each with its version.
+fn step_names(steps: List<Step>) -> String {
+    return steps.map(|s| "{release_name(s.release)} {shown(s.release.version.copy())}").join(", ")
 }
 
 // Why `steps` didn't go in: an install, named by the plugin that was asked for, or an update.
@@ -3115,21 +3234,6 @@ fn other_world(worlds: List<WorldPins>, s: Step, file: String) -> PlanProblem? {
         }
     }
     return none
-}
-
-// Downloads the release of each of `steps` into a temporary folder, each checked against the
-// signed index. Where one can't be had, all of them are dropped.
-fn fetched(source: Source, index: Index, steps: List<Step>) -> PluginDownloads ! FetchProblem {
-    var downloads = PluginDownloads { steps: steps.copy() }
-    downloads.dir = match temp_dir() {
-        ok(dir) => dir,
-        err(e) => fail FetchProblem.Unreachable(String("temp"), "{e}"),
-    }
-    for s in steps {
-        let part = path.join(downloads.dir.copy(), "{s.release.sha256}.part")
-        downloads.files.push(try stage_plugin_release(source, index, s.release.copy(), part))
-    }
-    return downloads
 }
 
 impl Task for UpdaterWorker {
@@ -3167,12 +3271,14 @@ impl Task for UpdaterWorker {
             match m {
                 // The message it's for was sent with it, so it's there now, and no auto tick
                 // comes between: only what that message logs goes to the player who asked.
-                UpdateMsg.ReplyTo(client) => {
+                UpdateMsg.ReplyTo(client, theirs) => {
                     me.work.send(-1)
                     let asked = me.inbox.wait() else return
                     me.plugin_client = client
+                    me.client_locale = some(theirs)
                     let go_on = me.serve(asked)
                     me.plugin_client = 0
+                    me.client_locale = none
                     me.work.send(-1)
                     if not go_on {
                         return
@@ -3216,7 +3322,7 @@ impl UpdaterWorker {
                 self.staged_tag = tag
                 self.staged_commit = commit
             },
-            UpdateMsg.ReplyTo(_) => {},
+            UpdateMsg.ReplyTo(_, _) => {},
             _ => self.change(m, false),
         }
         return true
@@ -3236,6 +3342,9 @@ pub struct Updater {
     // What it was asked and what it began by itself, less what's done.
     work: Receiver<i32>
     working: i32 = 0
+    holds: Receiver<RestartWait?>
+    held: RestartWait? = none
+    halt: Sender<bool>
 }
 
 impl Updater {
@@ -3283,8 +3392,11 @@ impl Updater {
         var release = permit.sender()
         if not restarting { release.send(true) }
         let work = Receiver<i32>()
-        let worker = unsafe { Thread.spawn(UpdaterWorker { setup: setup, inbox: inbox, out: out, copies: copier, permit: permit.share(), release: release.share(), work: work.sender() }) }
-        return Updater { to: to, from: from, copies: copies, worker: worker, permit: permit, release: release, restarting: restarting, work: work }
+        let holds = Receiver<RestartWait?>()
+        let halt = Receiver<bool>()
+        let halt_end = halt.sender()
+        let worker = unsafe { Thread.spawn(UpdaterWorker { setup: setup, inbox: inbox, out: out, copies: copier, permit: permit.share(), release: release.share(), work: work.sender(), holds: holds.sender(), halt: halt, halt_again: halt_end.copy() }) }
+        return Updater { to: to, from: from, copies: copies, worker: worker, permit: permit, release: release, restarting: restarting, work: work, holds: holds, halt: halt_end }
     }
 
     /// Holds the swap permit until the child is done starting or the server takes back.
@@ -3298,6 +3410,12 @@ impl Updater {
         }
         self.restarting = true
         return true
+    }
+
+    /// What a restart waits for now, where `begin_restart` said it can't begin.
+    pub fn restart_wait(mut self) -> RestartWait? {
+        while let w = self.holds.next() { self.held = w }
+        return self.held.copy()
     }
 
     pub fn end_restart(mut self) {
@@ -3340,10 +3458,11 @@ impl Updater {
     }
 
     /// Signals the background worker to exit and joins it cleanly. A backup that waits for a copy
-    /// fails.
+    /// fails, and a plugin's download ends within about a second.
     pub fn stop(own self) {
         var me = self
         me.copies.close()
+        me.halt.send(true)
         me.to.send(UpdateMsg.Stop)
         me.to.close()
         me.worker.join()

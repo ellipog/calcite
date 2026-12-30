@@ -121,6 +121,16 @@ form.number("count", "How many", 1.0, 64.0, step: 1.0)
 form.checkbox("gift", "Wrap it")
 ```
 
+### Dialoge im Pausenmenü {#pause-screen-dialogs}
+
+`pause_dialog_set(dialog)` fügt dem Esc-Menü der Spieler eine Schaltfläche hinzu, die einen Dialog deines Plugins öffnet, und `dialog_show(player, dialog)` zeigt einem Spieler sofort einen. Beide nehmen den Dialog so, wie er in einem Datenpaket steht, als NBT, und brauchen `virtual`. Der Client führt selbst aus, was die Schaltflächen sagen, etwa einen Befehl als der Spieler. Deshalb wird kein `@on_dialog`-Handler aufgerufen.
+
+- `pause_dialog_set` gilt für Spieler, die ab dann beitreten. Rufe es in `"server_started"` auf, bevor jemand beitreten kann, und in `@on_reload`, da ein Live-Reload den Dialog entfernt. Ein leerer Wert entfernt ihn ebenfalls.
+- Der Text der Schaltfläche ist der `external_title` des Dialogs. Sein `title` steht über dem Dialog.
+- Beide geben `bad_argument` für einen Dialog zurück, den Vanilla nicht lesen kann. `pause_dialog_set` gibt `wrong_phase` zurück, während der Server startet.
+
+Das [Beispiel Servers](../../plugins/samples/README.md#servers) verwendet beide.
+
 ## Kamera und Weltgrenze {#camera-and-border}
 
 Für die Kamera gibst du `world`, `pos` (drei Double-Werte) und optional `rotation` (Drehung und Neigung als zwei Float-Werte) an. Die Kamera muss sich in der Welt und in Reichweite des Spielers befinden, und der Client muss den Chunk bereits erhalten haben. Für die Weltgrenze sind alle Angaben optional. Dazu gehören `center` (zwei Double-Werte), `size` (Double), `warning_blocks` und `warning_time` (nicht negative Ganzzahlen, Zeit in Sekunden). Für ausgelassene Felder gelten die Vanilla-Standardwerte. Das Objekt mit dem höchsten Handle hat Vorrang. Blendest du es aus, erscheint wieder die nächste Ansicht oder die des Spiels. Die tatsächliche Weltgrenze bleibt unverändert.

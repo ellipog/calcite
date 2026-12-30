@@ -186,7 +186,61 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `keys()` lista os nomes de uma seção, e `paths()`, o caminho de cada chave em todos os níveis. `set_defaults` e `add_default` fornecem valores alternativos. `is_set` os ignora e `has` os inclui. `section` retorna uma cópia independente. `set` e `remove` editam a cópia na memória. `encode()` gera TOML validado sem comentários nem valores alternativos. Durante o carregamento, `write_defaults` acrescenta ao `config.toml` os valores da seção que faltam no arquivo, inclusive os alternativos.
 
+Guarde um `SectionPath` entre recargas e passe as configurações atuais a `read` ou `defaults`. Comece com `SectionPath.root()` ou analise um caminho TOML. `child` acrescenta uma chave literal. Assim, `north.east` identifica um único grupo no exemplo. Use `parent` para subir um nível ou `relative_to` para obter o caminho a partir de uma seção superior. `install` coloca no caminho uma tabela com uma cópia dos valores explícitos e substitui qualquer valor local que esteja ali, mesmo que não seja uma tabela. Os padrões do destino e o arquivo permanecem intactos.
+
+```calx
+import calcite.configuration.{Section, SectionPath}
+
+fn store_group(settings: mut Section, name: String, values: Section) -> String ! String {
+    let groups = try SectionPath.parse("groups")
+    let target = try groups.child(name)
+    try target.install(mut settings, values)
+    return target.path()
+}
+```
+
 `get_bools` lê um vetor de booleanos e `get_numbers` um de inteiros ou números de ponto flutuante. Um único valor do tipo errado faz a leitura falhar. `fill_defaults` completa os valores padrão que faltam, inclusive dentro das tabelas. Os vetores existentes ficam intactos. Para combinar camadas, chame `set_defaults` com os valores que devem prevalecer e depois `fill_defaults` com os seguintes. `get_defaults()` devolve uma cópia independente dos valores padrão, inclusive os ocultos pelas configurações em uso.
+
+Use `get_rgb` para ler uma cor de 24 bits como inteiro. Em uma tabela com `x`, `y` e `z`, `get_block_pos` exige inteiros de 32 bits com sinal e `get_vector` aceita números finitos. `get_location` também exige o nome do mundo em `world`. Os ângulos `yaw` e `pitch` são dados em graus e valem zero por padrão. Os valores padrão podem preencher campos individuais. Um ajuste ausente retorna `none`. Um ajuste incompleto ou de tipo incorreto gera um erro.
+
+```toml
+tint = 0x34abde
+origin = { x = 2, y = 64, z = -8 }
+offset = { x = -0.5, y = 1, z = 0 }
+reward = '{id:"minecraft:emerald",count:3}'
+
+[gates.'north.east']
+world = "minecraft:overworld"
+x = -2
+y = 64.25
+z = 0.5
+yaw = 90
+```
+
+Guarde o ID completo da dimensão em `world`. A busca exige uma correspondência exata. Para o mundo normal, use `minecraft:overworld`. O nome abreviado `overworld` não será reconhecido. Use `NamedLocation.capture(ctx, at)` para obtê-lo e `resolve(ctx)` para encontrar o mundo carregado quando precisar da localização. A busca nunca carrega um mundo. Na mesma captura, `set_rgb`, `set_block_pos`, `set_vector` e `set_location` substituem por inteiro o ajuste correspondente na memória.
+
+```calx
+import calcite.configuration.{NamedLocation, Section, quote}
+
+fn destination(settings: Section, name: String) -> NamedLocation? ! String {
+    return try settings.get_location("gates.{quote(name)}")
+}
+```
+
+Quando os registros de itens estiverem disponíveis, `settings.get_item(ctx, "reward")` lê uma pilha completa de uma string SNBT. Antes de alterar a captura, `settings.set_item(ctx, "reward", item)` verifica se a pilha é preservada ao gravá-la e lê-la novamente. As duas chamadas usam as verificações de itens do servidor e limitam o texto SNBT a 2 MiB. Nenhuma altera o inventário.
+
+Se o item não estiver configurado, a leitura retorna `none`. Os erros do tipo `String` indicam o caminho e o problema de análise ou validação. O limite de 64 níveis de aninhamento de contêineres vale para a pilha inteira, incluindo a raiz e os componentes.
+
+```calx
+import calcite.{RegionCtx}
+import calcite.configuration.{Section}
+
+fn set_reward_count(ctx: RegionCtx, settings: mut Section, path: String, count: i32) ! String {
+    var item = try settings.get_item(ctx, path) else return
+    item.set_amount(count)
+    try settings.set_item(ctx, path, item)
+}
+```
 
 ## Configurações de minérios do servidor {#server-ore-settings}
 
