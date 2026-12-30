@@ -11,7 +11,7 @@ Zugriff auf Inventare per Handle, virtuelle Container und Gegenstandsstapel im N
 
 ## inventory_size
 
-Wie viele Slots ein Inventar hat.
+Wie viele Slots ein Inventar hat. Liefert `conflict` für die Bearbeitung eines verfolgten Menüs, nachdem ein Schreibvorgang darin fehlgeschlagen ist, wenn das Plugin API 1.174 oder neuer angibt.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -29,7 +29,7 @@ Gibt die Anzahl zurück. Die Anzahl der Slots.
 
 ## inventory_get
 
-Der Gegenstandsstapel in einem Slot.
+Der Gegenstandsstapel in einem Slot. Liefert `conflict` für die Bearbeitung eines verfolgten Menüs, nachdem ein Schreibvorgang darin fehlgeschlagen ist, wenn das Plugin API 1.174 oder neuer angibt.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
