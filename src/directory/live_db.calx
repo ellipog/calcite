@@ -13,6 +13,8 @@ pub struct LiveDb {
     path: String
     // Whether a symlink to the file is refused.
     no_follow: bool
+    // A failed rollback on a reader must never reopen it with write permissions.
+    read_only: bool = false
     // The settings SQLite keeps for a connection rather than in the file, run on each one.
     settings: str
     // The one connection, in a list so another can take its place.
@@ -41,6 +43,15 @@ impl LiveDb {
             }
         }
         return LiveDb.of(db, path, no_follow, settings)
+    }
+
+    /// Open the existing catalog without write access, following the catalog's symlink
+    /// policy. Replacing a failed connection keeps those permissions.
+    pub fn open_read(path: String) -> LiveDb ! SqliteError {
+        let conn = try Database.open_read(path)
+        var reader = LiveDb.of(conn, path, false, "")
+        reader.read_only = true
+        return reader
     }
 
     /// `db`, which the caller opened at `path` and ran `settings` on.
@@ -80,6 +91,24 @@ impl LiveDb {
     pub fn query(self, sql: String, params: List<Value> = []) -> List<List<Value>> ! SqliteError {
         try self.usable()
         return try self.conn[0].query(sql, params)
+    }
+
+    /// A read that may scan user content on a shared connection. None when SQLite interrupted
+    /// it. Never leave its deadline on the next request, which might be a write.
+    pub fn bounded_query(self, sql: String, params: List<Value>, timeout_ms: u32) -> List<List<Value>>? ! SqliteError {
+        try self.usable()
+        _ = try self.conn[0].set_progress(timeout_ms: timeout_ms)
+        match self.conn[0].query(sql, params) {
+            ok(rows) => {
+                self.conn[0].clear_progress()
+                return some(rows)
+            },
+            err(e) => {
+                self.conn[0].clear_progress()
+                if e.code == 9 { return none }
+                fail e
+            },
+        }
     }
 
     pub fn query_one(self, sql: String, params: List<Value> = []) -> List<Value>? ! SqliteError {
@@ -136,13 +165,18 @@ impl LiveDb {
         }
     }
 
+    fn reopen(self) -> Database ! SqliteError {
+        if self.read_only { return try Database.open_read(self.path, self.no_follow) }
+        return try Database.open(self.path, self.no_follow)
+    }
+
     /// Gets a new connection if a rollback failed and there's none yet. Call it with no
     /// transaction of the caller's own open.
     pub fn mend(mut self) {
         if not self.retired() {
             return
         }
-        match Database.open(self.path, self.no_follow) {
+        match self.reopen() {
             ok(db) => self.conn.push(db),
             err(e) => {
                 self.stuck = some(e)
@@ -172,6 +206,19 @@ impl LiveDb {
 // before it does anything.
 fn interrupt_next(db: LiveDb) {
     _ = db.conn[0].set_progress(instructions: 1)!
+}
+
+@test
+fn a_slow_read_does_not_interrupt_the_next_request() {
+    let db = LiveDb.open(":memory:", "", "CREATE TABLE t (x INTEGER);")!
+    let slow = String("WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<10000000) SELECT sum(n) FROM numbers")
+    assert(db.bounded_query(slow, [], 1)! == none)
+    _ = db.execute("INSERT INTO t VALUES(4)")!
+    assert(db.bounded_query("SELECT x FROM t", [], 1000)! == some([[Value.Int(4)]]))
+    assert(match db.bounded_query("SELECT x FROM missing", [], 1000) { ok(_) => false, err(e) => e.code != 9 })
+    _ = db.execute("INSERT INTO t VALUES(5)")!
+    assert(db.query("SELECT sum(x) FROM t")! == [[Value.Int(9)]])
+    db.close()!
 }
 
 // Whether every kind of call fails.
@@ -208,6 +255,23 @@ fn a_failed_rollback_gets_a_new_connection() {
     let again = LiveDb.open(path, "", "")!
     assert(again.query("SELECT x FROM t ORDER BY x")! == [[Value.Int(2)], [Value.Int(4)]])
     again.close()!
+    remove_dir_all(dir)!
+}
+
+@test
+fn a_read_only_connection_stays_read_only_after_recovery() {
+    let dir = temp_dir()!
+    let file = "{dir}/catalog.sqlite"
+    let writer = LiveDb.open(file.copy(), "", "CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);")!
+    var reader = LiveDb.open_read(file)!
+    for _ in 0..2 {
+        assert(reader.query("SELECT x FROM t")! == [[Value.Int(1)]])
+        assert(match reader.execute("DELETE FROM t") { ok(_) => false, err(e) => e.code == 8 })
+        reader.jam("PRAGMA query_only = ON")!
+        reader.mend()
+    }
+    reader.close()!
+    writer.close()!
     remove_dir_all(dir)!
 }
 

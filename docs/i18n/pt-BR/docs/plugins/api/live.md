@@ -204,7 +204,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## live_block_entity_read
 
-Os dados salvos da entidade de bloco de uma posição. Dá `not_found` se não há nenhuma.
+Os dados salvos da entidade de bloco de uma posição. Dá `not_found` se não há nenhuma. Desde a 1.173, se ela é de outro plugin, ele é perguntado antes com `block_entity_read`, então o que só tinha na memória vem junto. Um que está no meio de uma chamada, ou cuja instância não está ativa, não é perguntado, e nenhum é enquanto outro plugin pergunta a este: nesse caso vem o que foi gravado por último. Dá `budget_exceeded` quando outros plugins já ocuparam em um tick todo o tempo que o watchdog permite.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -225,7 +225,7 @@ Resultado: `bytes`. Um composto NBT binário sem nome.
 
 ## live_block_entity_write
 
-Define os dados da entidade de bloco de uma posição. Seu tipo e seu lugar ficam como estão. Para uma entidade de bloco do plugin, `client` é o que os clientes recebem, agora e com o chunk; para qualquer outra, o vanilla decide.
+Define os dados da entidade de bloco de uma posição. Seu tipo e seu lugar ficam como estão. Para uma entidade de bloco do plugin, `client` é o que os clientes recebem, agora e com o chunk; para qualquer outra, o vanilla decide. Desde a 1.173, o plugin de uma entidade de bloco alheia é avisado com `block_entity_data`, depois do `place` do bloco. Até lá, chamadas de contêiner e de armazenamento nesse bloco dão `conflict`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3745,3 +3745,44 @@ int32_t calcite_v1_live_entry_reset(uint64_t ctx, const uint8_t* holder_ptr, siz
 | `holder` | `str` | O nome exato da entrada do placar. |
 
 Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_item_storage_read
+
+O que contém um item de outro plugin, como um tanque ou uma bateria que se carrega, do modo como `ItemStorage.ITEM` e similares do Fabric e as capabilities de itens do NeoForge e do Forge o leem. A definição do item tem `storage: 1b`, e a instância do plugin dele responde `item_storage_read`. A resposta e as falhas são como em `live_storage_read`: `not_found` para itens vanilla, os do próprio plugin e os que não armazenam nada desse tipo. `bad_argument` para uma pilha que não seja de exatamente um.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 595 | 1.172 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_item_storage_read(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `stack` | `bytes` | A pilha, de um. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | O que o armazenamento contém. |
+
+Resultado: `bytes`. As visualizações, como `live_storage_read` as dá.
+
+## live_item_storage_move
+
+Em que se transforma um item de outro plugin quando um recurso é colocado ou retirado. **A chamada em si não altera nada**: ela dá quanto seria movido e a pilha como ela fica, e o plugin a coloca no lugar da antiga ou a descarta, e então nada aconteceu. Por isso não há `simulate`. A definição do item tem `storage: 1b`, e a instância do plugin dele responde `item_storage_move`. Falha como `live_storage_move`, mas nunca com `conflict`; dá `not_found` quando o plugin dele não responde nada e `bad_argument` para uma pilha que não seja de exatamente um.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 596 | 1.172 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_item_storage_move(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `stack` | `bytes` | A pilha, de um. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | O que o armazenamento contém. |
+| `variant` | `bytes` | A variante do recurso: vazia para energia; para um item ou fluido, o ID em tempo de execução como `u32` little-endian e, se houver componentes, um composto NBT binário sem nome. |
+| `amount` | `i64` | A quantidade máxima a mover: unidades de itens, droplets de fluido ou unidades de energia. |
+| `take` | `bool` | Se é retirado; caso contrário, é colocado. |
+
+Resultado: `bytes`. A quantidade como `i64` little-endian e depois a pilha como ela fica, nada para uma vazia.

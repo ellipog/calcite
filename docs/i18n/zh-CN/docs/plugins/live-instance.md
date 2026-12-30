@@ -322,7 +322,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 }
 ```
 
-命令、结构和物品会不经询问就把 NBT 写入方块实体。`block_entity_data` 会告知这一点，数据位于 24 字节的世界、位置和状态之后。它在 `place` 之后到来，但带 `strict` 的 `/setblock` 和 `/fill` 会省去 `place`，因此在这里也要接纳你不认识的方块实体。
+命令、结构和物品会不经询问就把 NBT 写入方块实体。`block_entity_data` 会告知这一点，数据位于 24 字节的世界、位置和状态之后。它在 `place` 之后到来，但带 `strict` 的 `/setblock` 和 `/fill` 会省去 `place`，因此在这里也要接纳你不认识的方块实体。自 API 1.173 起，其他插件的 `live_block_entity_write` 也会这样通知，而它的 `live_block_entity_read` 会先用 `block_entity_read` 询问。因此，移动方块的插件也能带走你保存在内存中的内容。
 
 ### 刷怪笼 {#spawners}
 
@@ -550,6 +550,8 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
 `amount` 是已到达的量。`unconfirmed` 是两端都没有确认的量：目标的插件失败时，它可能已经存入了资源，因此不会放回，否则资源可能翻倍。如果取出资源几乎用完了卡死看门狗留下的时间，资源就会丢失，因为这时两端都无法再被询问。这最可能发生在 `start` 中，或 `crash-hang-seconds` 较低时。任一端受其他插件保护时，会在移动任何内容之前返回 `conflict`。仅模拟不会检查保护，因此自行使用 `extract` 和 `insert` 时请先调用 `guarded`。`calcite.energy` 以 Team Reborn Energy 的形式为能量提供同样的功能。
 
 `slot(n)` 把存储限定为其中一个槽位或储罐，从 0 开始按 `views` 列出的顺序计数：`tank.slot(1).move_to(...)`。不使用 `calcite.transfer` 时，对应的是 `live_storage_slot_move`。为此，所有者还要应答 `storage_slot_move`；如果其存储没有可单独访问的槽位，则应答字节 0，结果就是 `unsupported`。模拟时所有者完全不应答，结果也是 `unsupported`。目标最终没有收下的部分会放回同一个槽位，因此如果该槽位不能放入资源，这部分就计入 `unconfirmed`。
+
+物品也可以装有内容，例如储罐或电池。这时其定义带有 `storage: 1b`，实例应答 `item_storage_read` 和 `item_storage_move`。其他插件对只有一个物品的物品堆使用 `calcite.transfer` 中的 `HeldItems`、`HeldFluids` 或 `HeldEnergy`：`fill_from(ctx, tank, ...)` 从方块的存储向其装入，`empty_into(ctx, tank, ...)` 把其内容倒入方块的存储。它们返回时，方块已经改变，而物品的变化只在 `stack` 中。因此只对插件有权更改的物品使用，并在之后立即把 `stack` 放回槽位，否则移动的内容会翻倍或丢失。这时的 `stack` 可能是另一种物品，也可能为空，因此要确保无论得到什么都有地方放。较大的物品堆要逐个物品处理。从插件 API 1.172 开始提供。
 
 ## 菜单 {#menus}
 
@@ -859,7 +861,7 @@ impl Notes {
 - **客户端能让插件记住的内容。** 负载可以提到任何位置、玩家或数字。限制为每个玩家保存的数量，并在 `player_leave` 时丢弃。
 - **旧句柄。** 位于另一个世界的实体有另一个句柄。对需要长久保留的内容保存 UUID，并用 `live_entity_by_uuid` 查找。
 - **`craft` 的应答取决于合成格以外的内容。** 服务器会保留每个应答。
-- **使用 `craft` 处理函数的配方。** 两个调用都会使用服务器已保存的答复。`live_craft` 会跳过尚无答复的配方，`live_craft_preview` 遇到第一个这样的配方就会返回 `pending`。正常合成会取得答复，因此在有人尝试该合成格之前，可能一直返回 `pending`。live 调用不能嵌套。出于同样的原因，`entity_save` 和 `block_entity_read` 不会在调用期间到来：`live_entity_read` 给出的是最后保存的内容。
+- **使用 `craft` 处理函数的配方。** 两个调用都会使用服务器已保存的答复。`live_craft` 会跳过尚无答复的配方，`live_craft_preview` 遇到第一个这样的配方就会返回 `pending`。正常合成会取得答复，因此在有人尝试该合成格之前，可能一直返回 `pending`。live 调用不能嵌套。出于同样的原因，`entity_save` 不会在调用期间到来：`live_entity_read` 给出的是最后保存的内容。
 - **正式使用调试构建。** 见[限制](#limits)。
 
 ## 测试 {#testing}

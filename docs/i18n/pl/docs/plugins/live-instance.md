@@ -322,7 +322,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 }
 ```
 
-Polecenia, struktury i przedmioty mogą zapisywać dane NBT w bycie blokowym bez udziału wtyczki. Informuje o tym wywołanie `block_entity_data`, w którym po 24 bajtach opisujących świat, położenie i stan następują dane NBT. Zwykle wywołanie to następuje po `place`, ale polecenia `/setblock` i `/fill` z opcją `strict` pomijają `place`. Dlatego również tutaj obsłuż byt blokowy, którego instancja jeszcze nie zna.
+Polecenia, struktury i przedmioty mogą zapisywać dane NBT w bycie blokowym bez udziału wtyczki. Informuje o tym wywołanie `block_entity_data`, w którym po 24 bajtach opisujących świat, położenie i stan następują dane NBT. Zwykle wywołanie to następuje po `place`, ale polecenia `/setblock` i `/fill` z opcją `strict` pomijają `place`. Dlatego również tutaj obsłuż byt blokowy, którego instancja jeszcze nie zna. Od API 1.173 dotyczy to też `live_block_entity_write` innej wtyczki, a jej `live_block_entity_read` najpierw pyta przez `block_entity_read`. Dzięki temu wtyczka przenosząca bloki zabiera też to, co trzymasz w pamięci.
 
 ### Generatory mobów {#spawners}
 
@@ -550,6 +550,8 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
 `amount` to ilość, która dotarła. `unconfirmed` to ilość, której żaden koniec nie potwierdza: gdy zawiedzie wtyczka celu, mogła już zapisać zasób, więc nie jest on oddawany, bo mógłby się podwoić. Zasób przepada, gdy samo pobranie zużyło prawie cały czas, jaki zostawia watchdog zawieszeń, bo wtedy nie można już zapytać żadnego końca. Najłatwiej o to w `start` albo przy niskim `crash-hang-seconds`. Gdy inna wtyczka chroni któryś z końców, wynikiem jest `conflict`, zanim cokolwiek zostanie przeniesione. Sama symulacja nie sprawdza ochrony, więc zapytaj o `guarded`, jeśli samodzielnie używasz `extract` i `insert`. `calcite.energy` robi to samo dla energii w formie znanej z Team Reborn Energy.
 
 `slot(n)` zawęża magazyn do jednego z jego slotów lub zbiorników, liczonych od 0 tak, jak podaje je `views`: `tank.slot(1).move_to(...)`. Bez `calcite.transfer` służy do tego `live_storage_slot_move`. Właściciel odpowiada wtedy także na `storage_slot_move`, a jeśli jego magazyn nie ma osobno dostępnych slotów, zwraca bajt 0. Wynikiem jest wtedy `unsupported`, tak samo jak przy symulacji, gdy właściciel w ogóle nie odpowiada. To, czego cel ostatecznie nie przyjmie, wraca do tego samego slotu, więc jeśli nic nie można do niego włożyć, pozostaje w `unconfirmed`.
+
+Przedmioty też mogą coś zawierać, np. zbiornik lub bateria. Ich definicja ma wtedy `storage: 1b`, a instancja odpowiada na `item_storage_read` i `item_storage_move`. Inna wtyczka używa `HeldItems`, `HeldFluids` lub `HeldEnergy` z `calcite.transfer` ze stosem z jednym przedmiotem: `fill_from(ctx, tank, ...)` napełnia go z magazynu bloku, a `empty_into(ctx, tank, ...)` opróżnia go do niego. Gdy się kończą, blok jest już zmieniony, a przedmiot tylko w `stack`. Używaj ich więc tylko z przedmiotem, który wtyczka może zmienić, i zaraz potem odłóż `stack` do slotu. Inaczej to, co przeniesiono, będzie podwojone albo przepadnie. `stack` może być wtedy innym przedmiotem albo być pusty, więc zadbaj o miejsce na to, co wróci. Przedmioty z większego stosu są obsługiwane pojedynczo. Dostępne od API wtyczek 1.172.
 
 ## Menu {#menus}
 
@@ -859,7 +861,7 @@ Większość tych problemów pojawiła się podczas przenoszenia moda Create do 
 - **Dane, które klient może kazać wtyczce zapamiętać.** Wysłany przez klienta komunikat może wskazywać dowolną pozycję, gracza lub liczbę. Ogranicz ilość danych przechowywanych dla każdego gracza i usuń je przy `player_leave`.
 - **Nieaktualny uchwyt.** Po przeniesieniu do innego świata byt ma inny uchwyt. Jeśli odwołanie ma pozostać ważne, zachowaj UUID i wyszukuj byt za pomocą `live_entity_by_uuid`.
 - **Odpowiedź na `craft` zależy od danych spoza siatki wytwarzania.** Serwer zapamiętuje każdą odpowiedź.
-- **Receptury z procedurą `craft`.** Oba wywołania korzystają z odpowiedzi zachowanych przez serwer. `live_craft` pomija receptury bez odpowiedzi. `live_craft_preview` zatrzymuje się na pierwszej z nich i zwraca `pending`. Zwykłe wytwarzanie dostarcza odpowiedzi, więc `pending` może trwać, dopóki ktoś nie wypróbuje tej siatki. Wywołań live nie można zagnieżdżać. Z tego samego powodu w trakcie wywołania nie pojawiają się `entity_save` ani `block_entity_read`, a `live_entity_read` zwraca ostatnio zachowane dane.
+- **Receptury z procedurą `craft`.** Oba wywołania korzystają z odpowiedzi zachowanych przez serwer. `live_craft` pomija receptury bez odpowiedzi. `live_craft_preview` zatrzymuje się na pierwszej z nich i zwraca `pending`. Zwykłe wytwarzanie dostarcza odpowiedzi, więc `pending` może trwać, dopóki ktoś nie wypróbuje tej siatki. Wywołań live nie można zagnieżdżać. Z tego samego powodu w trakcie wywołania nie pojawia się `entity_save`, a `live_entity_read` zwraca ostatnio zachowane dane.
 - **Wtyczka działa w wersji do debugowania.** Zobacz [Limity](#limits).
 
 ## Testowanie {#testing}

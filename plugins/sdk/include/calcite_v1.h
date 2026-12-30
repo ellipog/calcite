@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 171u
-#define CALCITE_V1_ABI_VERSION 0x100abu
-#define CALCITE_V1_FN_COUNT 595u
+#define CALCITE_V1_ABI_MINOR 173u
+#define CALCITE_V1_ABI_VERSION 0x100adu
+#define CALCITE_V1_FN_COUNT 597u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -380,6 +380,8 @@ extern "C" {
 #define CALCITE_V1_LIVE_CALL_STORAGE_READ 61u
 #define CALCITE_V1_LIVE_CALL_STORAGE_MOVE 62u
 #define CALCITE_V1_LIVE_CALL_STORAGE_SLOT_MOVE 63u
+#define CALCITE_V1_LIVE_CALL_ITEM_STORAGE_READ 64u
+#define CALCITE_V1_LIVE_CALL_ITEM_STORAGE_MOVE 65u
 #define CALCITE_V1_LIVE_WATCH_COME 1u
 #define CALCITE_V1_LIVE_WATCH_TICK 2u
 #define CALCITE_V1_LIVE_WATCH_ITEMS 4u
@@ -594,6 +596,7 @@ extern "C" {
 #define CALCITE_V1_BLOCK_FLAG_RANDOM_TICKS 1024u
 #define CALCITE_V1_BLOCK_FLAG_COLLIDES 2048u
 #define CALCITE_V1_BLOCK_FLAG_FALLS 4096u
+#define CALCITE_V1_BLOCK_FLAG_HELD_BY_BLOCK_ENTITY 8192u
 #define CALCITE_V1_PUSH_REACTION_MOVES 0u
 #define CALCITE_V1_PUSH_REACTION_PUSHES 1u
 #define CALCITE_V1_PUSH_REACTION_BREAKS 2u
@@ -2917,6 +2920,8 @@ typedef struct CalciteHostV1 {
     int32_t (*live_objective_remove)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial);
     int32_t (*live_team_page)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint32_t offset, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_entry_reset)(void* host, uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len);
+    int32_t (*live_item_storage_read)(void* host, uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_item_storage_move)(void* host, uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4454,11 +4459,18 @@ CALCITE_V1_IMPORT("live_signal_set") int32_t calcite_v1_live_signal_set(uint64_t
  * the plugin's own. (ID 309)
  */
 CALCITE_V1_IMPORT("live_tick_schedule") int32_t calcite_v1_live_tick_schedule(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t delay, int32_t priority);
-/* The saved data of the block entity at a position. Gives `not_found` where there's none. (ID 310) */
+/* The saved data of the block entity at a position. Gives `not_found` where there's none. Since
+ * 1.173 another plugin's is asked with `block_entity_read` first, so what it kept in memory is in
+ * it. One in the middle of a call, or whose instance isn't up, isn't asked, and none is while this
+ * plugin is itself being asked by another: that gives what was written last. Gives
+ * `budget_exceeded` once other plugins took as long in a tick as the watchdog lets them. (ID 310)
+ */
 CALCITE_V1_IMPORT("live_block_entity_read") int32_t calcite_v1_live_block_entity_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
 /* Sets the data of the block entity at a position. Its type and place stay as they are. For a
  * block entity of the plugin's, `client` is what clients get, now and with the chunk; for any
- * other, vanilla decides. (ID 311)
+ * other, vanilla decides. Since 1.173 the plugin of another's block entity is told with
+ * `block_entity_data`, after the block's `place`. Until then, container and storage calls on that
+ * block give `conflict`. (ID 311)
  */
 CALCITE_V1_IMPORT("live_block_entity_write") int32_t calcite_v1_live_block_entity_write(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* saved_ptr, size_t saved_len, const uint8_t* client_ptr, size_t client_len, uint32_t send);
 /* How far a chunk is loaded. Bits: 1 fully loaded, 2 its blocks tick, 4 its entities tick, 8 any
@@ -5869,6 +5881,23 @@ CALCITE_V1_IMPORT("live_team_page") int32_t calcite_v1_live_team_page(uint64_t c
  * the scoreboard had the entry. (ID 594)
  */
 CALCITE_V1_IMPORT("live_entry_reset") int32_t calcite_v1_live_entry_reset(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len);
+/* What an item of another plugin holds, such as a tank or a battery carried along, as Fabric's
+ * `ItemStorage.ITEM` and its like read it and the item capabilities of NeoForge and Forge. The
+ * item's definition has `storage: 1b`, and its plugin's live instance answers `item_storage_read`.
+ * The answer and its failures are as for `live_storage_read`: `not_found` for vanilla's items, the
+ * plugin's own and those without storage of that kind. `bad_argument` for a stack that isn't of
+ * exactly one. (ID 595)
+ */
+CALCITE_V1_IMPORT("live_item_storage_read") int32_t calcite_v1_live_item_storage_read(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+/* What an item of another plugin becomes as a resource is put into it or taken out. **It changes
+ * nothing by itself**: it gives how much would move and the stack as it is then, and the plugin
+ * puts that in the old one's place, or drops it, and then nothing happened. So there's no
+ * `simulate`. The item's definition has `storage: 1b`, and its plugin's live instance answers
+ * `item_storage_move`. Fails as `live_storage_move` does, but never `conflict`, with `not_found`
+ * where its plugin answers nothing and `bad_argument` for a stack that isn't of exactly one. (ID
+ * 596)
+ */
+CALCITE_V1_IMPORT("live_item_storage_move") int32_t calcite_v1_live_item_storage_move(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

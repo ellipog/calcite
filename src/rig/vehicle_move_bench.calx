@@ -1,0 +1,87 @@
+module rig.vehicle_move_bench
+
+// Times server ticks with players standing, and riding horses and boats that move or stay still,
+// by how many there are and whether they wear and hold enchanted equipment.
+//
+//     calx run --release src/rig/vehicle_move_bench.calx
+
+import protocol.play.{ServerboundClientTickEnd, ServerboundMoveVehicle}
+import protocol.state.{State}
+import resources.identifier.{Identifier}
+import std.crypto.{RsaKey}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.time.{Instant}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, packet, stopped}
+import world.pos.{BlockPos}
+
+fn run(spec: str, equipped: bool, players: usize, rounds: i32) {
+    let still = spec.ends_with("-still")
+    let case = if spec.starts_with("horse") { "horse" } else { "oak_boat" }
+    let dir = temp_dir()!
+    let world = join(dir.copy(), "world")
+    let files = PlayerFiles { folder: "{world}/players/data" }
+    make_dir_all(files.folder.copy())!
+    let net = Net.new()!
+    var data = load_vanilla_data()
+    data.world.settings.max_players = 1000
+    data.world.settings.command_spam_threshold_seconds = 0
+    var srv = open_server(data, net, RsaKey.generate(1024), world.copy(), true)
+    srv.set_spawn(Spawn { dimension: Identifier.parse("overworld")!, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(files.copy()))
+    srv.open_saving(files, world.copy())
+    let port = srv.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+    rig.console("gamerule spawn_mobs false")
+    let place = |i: usize| (f64.nearest(i % 10) * 4.0 + 0.5, f64.nearest(i / 10) * 4.0 + 0.5)
+    for i in 0..players {
+        assert(rig.join("Rider{i}") == i, "refused")
+        let (x, z) = place(i)
+        rig.console("tp Rider{i} {x} -60 {z}")
+        rig.tick()
+        rig.accept_pending(i)
+        if spec == "standing" { continue }
+        let what = if case == "horse" { "horse {x} -60 {z} \{Tame:1b,NoAI:0b,Tags:[\"r{i}\"],equipment:\{saddle:\{id:\"minecraft:saddle\",count:1\}\}\}" } else { "oak_boat {x} -60 {z} \{Tags:[\"r{i}\"]\}" }
+        rig.console("summon {what}")
+        let said = answer(mut rig, "ride Rider{i} mount @e[tag=r{i},limit=1]")
+        assert(said.contains("started riding"), said)
+    }
+    if equipped {
+        let enchanted = #"[enchantments={"minecraft:unbreaking":3,"minecraft:mending":1}]"#
+        for (slot, item) in [("head", "helmet"), ("chest", "chestplate"), ("legs", "leggings"), ("feet", "boots")] {
+            rig.console("item replace entity @a armor.{slot} with netherite_{item}{enchanted}")
+        }
+        rig.console("item replace entity @a weapon.mainhand with netherite_sword{enchanted}")
+    }
+    rig.tick_n(25)
+    var taken = List<f64>()
+    for round in 0..rounds {
+        for i in 0..players {
+            if still or spec == "standing" { break }
+            let (at, z) = place(i)
+            let x = at + (if round % 2 == 0 { 0.05 } else { 0.0 })
+            rig.clients[i].send(rig.net, packet(ServerboundMoveVehicle { x: x, y: -60.0, z: z, y_rot: 0.0f32, x_rot: 0.0f32, on_ground: true }, State.Play))
+            rig.clients[i].send(rig.net, packet(ServerboundClientTickEnd {}, State.Play))
+        }
+        let began = unsafe { Instant.now() }
+        rig.settle()
+        rig.tick_step()
+        if round >= 5 { taken.push(unsafe { Instant.now() }.secs_since(began) * 1000000.0 / f64.nearest(players)) }
+        rig.settle()
+    }
+    taken.sort_by(|a, b| a.total_cmp(b))
+    println("{spec},{equipped},{players},{taken[taken.len() / 2]:.1},{taken[0]:.1}")
+    stopped(mut rig)
+    remove_dir_all(dir)!
+}
+
+pub fn main() {
+    println("vehicle,equipped,players,median us per player,best")
+    for case in ["standing", "horse", "horse-still", "oak_boat", "oak_boat-still"] {
+        for players in [10usize, 50] {
+            for equipped in [false, true] { run(case, equipped, players, 125) }
+        }
+    }
+}
