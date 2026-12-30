@@ -204,7 +204,7 @@ Returnerar 0 vid framgång.
 
 ## live_block_entity_read
 
-Sparade data för blockentiteten på en position. Ger `not_found` när det inte finns någon.
+Sparade data för blockentiteten på en position. Ger `not_found` när det inte finns någon. Sedan 1.171 tillfrågas en annan plugin först med `block_entity_read`, så det som den bara hade i minnet är med. En plugin som är mitt i ett anrop, eller vars instans inte är igång, tillfrågas inte. Ger `budget_exceeded` när andra plugins har tagit så lång tid i ett tick som watchdogen tillåter.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -225,7 +225,7 @@ Resultat: `bytes`. Ett binärt NBT-compound utan namn.
 
 ## live_block_entity_write
 
-Sätter data för blockentiteten på en position. Typen och platsen förblir som de är. För en av pluginens blockentiteter är `client` det som klienter får, nu och med chunken. För alla andra bestämmer vanilla.
+Sätter data för blockentiteten på en position. Typen och platsen förblir som de är. För en av pluginens blockentiteter är `client` det som klienter får, nu och med chunken. För alla andra bestämmer vanilla. Sedan 1.171 får pluginen som äger en annans blockentitet veta det med `block_entity_data`, efter blockets `place`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

@@ -44956,9 +44956,17 @@ impl Network {
     // still that state as the answer comes.
     fn block_callback(mut self, d: usize, ask: BlockAsk, generation: u32) {
         if ask.bit == BLOCK_DATA {
+            var given: Tag? = none
+            if ask.other != 0 {
+                given = self.levels[d].take_others_data(ask)
+                if given == none { return }
+            } else if self.levels[d].others_data_waits(ask.x, ask.y, ask.z) {
+                // What another plugin put there since is told in its turn.
+                return
+            }
             let outer = self.levels[d].queue.generation
             self.levels[d].queue.generation = generation + 1
-            self.live_block_data(d, ask)
+            self.live_block_data(d, ask, given)
             self.levels[d].queue.generation = outer
             return
         }
@@ -45535,9 +45543,9 @@ impl Network {
 
     // Steps out of the live call under way, where one is, so the plugins but its own can be asked
     // about something as if it weren't, till `step_back` (CAL-2676).
-    fn step_out(mut self, accounted: bool = false, owner: u32? = none, owed: bool = false) -> bool {
+    fn step_out(mut self, accounted: bool = false, owner: u32? = none, owed: bool = false, reads: bool = false) -> bool {
         if self.driver.value != none { return false }
-        let out = if let d = mut self.driver_away.value { d.host.step_out(accounted, owner, owed) } else { false }
+        let out = if let d = mut self.driver_away.value { d.host.step_out(accounted, owner, owed, reads) } else { false }
         if out { self.swap_driver() }
         return out
     }
@@ -197165,6 +197173,8 @@ const NO_SIDE: u32 = 6
 // What a live instance's call wants of another plugin's container, and what that one's said.
 enum OthersAsk {
     Read
+    /// Its block entity's data is about to be read.
+    Data
     May(u32, Tag, bool)
     Set(u32, Tag?)
     StorageRead(u32)
@@ -197416,11 +197426,19 @@ impl HostV1 for LentServer {
 
     fn live_block_entity_read(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, out: mut List<u8>) -> i32 {
         if off_world(x, y, z) { return STATUS_BAD_ARGUMENT }
-        let n = unsafe { network_at(self.at) }
+        var n = unsafe { network_at(self.at) }
         var status = STATUS_STALE_HANDLE
         if let d = n.value.live_world(world.raw) {
             status = STATUS_NOT_FOUND
-            if let saved = n.value.levels[d].saved_block_entity(x, y, z) {
+            // Another plugin may hold what changed in memory, except what it's still to be told of. Where
+            // it fails it starts anew from what was written last, which is right then.
+            var late = false
+            if n.value.levels[d].saved_block_entity(x, y, z) != none and not n.value.levels[d].others_data_waits(x, y, z) {
+                late = n.value.others_ask(d, x, y, z, 6, 0, OthersAsk.Data) == none and n.value.others_none == STATUS_BUDGET_EXCEEDED
+            }
+            if late {
+                status = STATUS_BUDGET_EXCEEDED
+            } else if let saved = n.value.levels[d].others_data_waiting(x, y, z) ?? n.value.levels[d].saved_block_entity(x, y, z) {
                 status = match block_data_order(saved).write_any(mut out) {
                     ok => STATUS_OK,
                     err(_) => STATUS_INTERNAL,
@@ -199495,11 +199513,12 @@ impl Network {
         return dr.host.bindings.custom.value.plugin_of_block(state)
     }
 
-    // Tells the live instance whose block entity is where `ask` says that NBT was put into it.
-    fn live_block_data(mut self, d: usize, ask: BlockAsk) {
-        let state = self.levels[d].read_block(ask.x, ask.y, ask.z) else return
+    // Tells the live instance whose block entity is where `ask` says that NBT was put into it, or that
+    // another plugin put `given` into the one there was then.
+    fn live_block_data(mut self, d: usize, ask: BlockAsk, given: own Tag?) {
+        let state = if given != none { ask.state } else if let now = self.levels[d].read_block(ask.x, ask.y, ask.z) { now } else { return }
         let plugin = self.block_plugin(state) else return
-        let saved = self.levels[d].saved_block_entity(ask.x, ask.y, ask.z) else return
+        let saved = given ?? self.levels[d].saved_block_entity(ask.x, ask.y, ask.z) else return
         // One that starts only now is told of its chunks, with what they hold.
         if not self.live_on.contains(plugin) or not self.live_ready(plugin) { return }
         var input = List<u8>()
@@ -199973,7 +199992,13 @@ impl Network {
             if let custom = self.live_custom { mine = custom.value.plugin_of_block(state) == some(self.live_plugin) }
         }
         if not mine and self.live_kept_at(d, f64(x), f64(y), f64(z)) { return STATUS_CONFLICT }
+        if not mine and not self.levels[d].full(ChunkPos { x: x >> 4, z: z >> 4 }) { return STATUS_NOT_FOUND }
+        let wrote = fields != none
         if self.levels[d].put_custom_block_entity(x, y, z, fields, shown) {
+            // Its plugin hears of it once its block's `place` came.
+            if not mine and wrote {
+                if let state = self.levels[d].held_block(x, y, z) { self.levels[d].others_data_given(x, y, z, state) }
+            }
             if send { self.levels[d].block_updated(x, y, z) }
             return STATUS_OK
         }
@@ -199981,10 +200006,10 @@ impl Network {
         if self.live_kept_block(d, x, y, z) { return STATUS_CONFLICT }
         if let given = fields {
             let was = self.levels[d].begin_cause(ChangeCause { kind: CAUSE_PLUGIN, plugin: self.live_name.copy() })
-            var wrote = true
-            if let err(_) = self.data_write(Accessor.Block(d, x, y, z), Tag.Compound(given)) { wrote = false }
+            var taken = true
+            if let err(_) = self.data_write(Accessor.Block(d, x, y, z), Tag.Compound(given)) { taken = false }
             self.levels[d].end_cause(was)
-            if not wrote { return STATUS_BAD_ARGUMENT }
+            if not taken { return STATUS_BAD_ARGUMENT }
         }
         if send { self.levels[d].block_updated(x, y, z) }
         return STATUS_OK
@@ -202187,14 +202212,24 @@ impl Network {
         self.others_none = STATUS_NOT_FOUND
         let state = self.levels[d].read_block(x, y, z) else return none
         let custom = self.live_custom.copy() else return none
-        let (plugin, _, callbacks) = custom.value.caller(REGISTRY_BLOCK, state) else return none
-        if callbacks & required != required or plugin == self.live_plugin or not self.live_on.contains(plugin) { return none }
+        let plugin = custom.value.plugin_of_block(state) else return none
+        if required != 0 {
+            let (_, _, callbacks) = custom.value.caller(REGISTRY_BLOCK, state) else return none
+            if callbacks & required != required { return none }
+        }
+        if plugin == self.live_plugin or not self.live_on.contains(plugin) { return none }
         let (takes, puts) = match ask {
             OthersAsk.StorageMove(_, _, _, tk, simulate, _) => (tk and not simulate, not tk and not simulate),
             _ => (false, false),
         }
+        // What's read may be about to be moved elsewhere, so stale data would lose or double things: it's
+        // let through though the tick's time for others is used up.
+        let reads = match ask {
+            OthersAsk.Data => true,
+            _ => false,
+        }
         var owes = self.live_owed
-        if not self.step_out(true, some(plugin), puts and owes > 0) {
+        if not self.step_out(true, some(plugin), puts and owes > 0, reads) {
             let late = if let dr = self.driver_away.value { dr.host.others_out_of_time } else { false }
             if late { self.others_none = STATUS_BUDGET_EXCEEDED }
             return none
@@ -202206,7 +202241,7 @@ impl Network {
         put_u32_le(mut head, u32.wrap(y))
         put_u32_le(mut head, u32.wrap(z))
         put_u32_le(mut head, state)
-        put_u32_le(mut head, side)
+        if not reads { put_u32_le(mut head, side) }
         var op: u32 = 0
         var slot: u32 = 0
         var given: Tag? = none
@@ -202217,6 +202252,7 @@ impl Network {
         var by_slot = false
         match ask {
             OthersAsk.Read => op = 1,
+            OthersAsk.Data => op = 6,
             OthersAsk.May(s, st, tk) => {
                 op = 2
                 slot = s
@@ -202290,6 +202326,8 @@ impl Network {
                         some(moved) => some(OthersSaid.Moved(moved)),
                         none => none,
                     }
+                } else if op == 6 {
+                    if net.value.live_call(plugin, CALL_KIND_LIVE, u64(LIVE_CALL_BLOCK_ENTITY_READ), head) == none { none } else { some(OthersSaid.Done) }
                 } else { none }
                 _ = net.into_ptr()
                 out

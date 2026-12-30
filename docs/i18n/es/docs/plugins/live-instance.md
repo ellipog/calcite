@@ -322,7 +322,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 }
 ```
 
-Los comandos, las estructuras y los objetos ponen NBT en una entidad de bloque sin preguntar. `block_entity_data` lo comunica, con los datos después de 24 bytes de mundo, posición y estado. Llega después de `place`, pero `/setblock` y `/fill` con `strict` omiten `place`, así que acepta también ahí una entidad de bloque que no conozcas.
+Los comandos, las estructuras y los objetos ponen NBT en una entidad de bloque sin preguntar. `block_entity_data` lo comunica, con los datos después de 24 bytes de mundo, posición y estado. Llega después de `place`, pero `/setblock` y `/fill` con `strict` omiten `place`, así que acepta también ahí una entidad de bloque que no conozcas. Desde la API 1.171 también avisa el `live_block_entity_write` de otro plugin, y su `live_block_entity_read` pregunta antes con `block_entity_read`. Así, un plugin que mueve bloques se lleva también lo que guardas en memoria.
 
 ### Generadores de criaturas {#spawners}
 

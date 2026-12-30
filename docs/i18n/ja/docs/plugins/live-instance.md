@@ -322,7 +322,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 }
 ```
 
-コマンド、構造物、アイテムは、確認なしにブロックエンティティに NBT を入れます。`block_entity_data` がそれを知らせ、ワールド、位置、ステートの 24 バイトの後にデータが続きます。これは `place` の後に届きますが、`strict` 付きの `/setblock` と `/fill` は `place` を省くので、知らないブロックエンティティはここでも受け入れてください。
+コマンド、構造物、アイテムは、確認なしにブロックエンティティに NBT を入れます。`block_entity_data` がそれを知らせ、ワールド、位置、ステートの 24 バイトの後にデータが続きます。これは `place` の後に届きますが、`strict` 付きの `/setblock` と `/fill` は `place` を省くので、知らないブロックエンティティはここでも受け入れてください。API 1.171 からは、別のプラグインの `live_block_entity_write` も同じように知らされ、その `live_block_entity_read` は先に `block_entity_read` で尋ねます。そのため、ブロックを動かすプラグインは、メモリに保持している内容も一緒に運べます。
 
 ### スポナー {#spawners}
 

@@ -1,0 +1,181 @@
+/// Checks that a live instance can move another plugin's block with what its owner keeps in memory: the
+/// owner writes it down before it's read, and hears of it where it's put, after the block's `place`. Its
+/// own reads and writes ask and tell nobody. A state's turns and mirrors are known to a live instance too.
+module test.plugin_moved_blocks
+
+import std.env.{variable}
+import test.support.live_probe.{joined, lines, probe, probe_settings, server_on, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+
+const ID: str = "probe"
+
+const IMPORTS: str = "AbiError, BLOCK_FLAG_HELD_BY_BLOCK_ENTITY, BlockBox, REGISTRY_BLOCK"
+
+const CODE: str = #"
+struct Probe {
+    steps: i32 = 0
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "arrow", nbt("\{template:'minecraft:stone',properties:\{facing:['north','east','south','west']\},turned:[I;1,2,3,0],left_right:[I;2,1,0,3],front_back:[I;0,3,2,1]\}"))
+}
+
+fn turned(ctx: LiveCtx, name: str, mirror: u32, rotation: u32) -> String {
+    let state = match ctx.block_state_resolve(String(name)) { ok(s) => s, err(e) => return String(e.name()) }
+    var states = List<u8>()
+    put_u32_le(mut states, state)
+    let out = match ctx.blocks_transform(BlockBox {}, states, mirror, rotation) { ok(b) => b, err(e) => return String(e.name()) }
+    return match ctx.block_state_name(u32_le(out, 0)) { ok(after) => after, err(e) => String(e.name()) }
+}
+
+impl Probe {
+    fn other(self, _ctx: LiveCtx, _what: u32, _input: List<u8>) -> bool ! AbiError { return self.steps < 0 }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, _player: Player) ! AbiError {
+        self.steps += 1
+        if n == 0 {
+            // From x = 6 to x = 9 in one call, as a contraption that's taken apart at once would.
+            let state = try ctx.live_block_get(world, 6, -60, 6)
+            let data = try ctx.live_block_entity_read(world, 6, -60, 6)
+            say(ctx, "took {text(data.copy())}")
+            _ = try ctx.live_block_set(world, 6, -60, 6, 0, 2 | 256)
+            _ = try ctx.live_block_set(world, 9, -60, 6, state, 3)
+            try ctx.live_block_entity_write(world, 9, -60, 6, data, [], true)
+            // Its plugin doesn't know yet, so asking it would bring back a new crate's count.
+            say(ctx, "at once {text(try ctx.live_block_entity_read(world, 9, -60, 6))}")
+        } else if n == 5 {
+            // Taken away again before its plugin heard of it, which it still does, in order. Of two for one
+            // only the last is told.
+            let crate = try ctx.block_state_resolve(String("store:crate"))
+            let fixed = try ctx.block_state_resolve(String("store:fixed"))
+            _ = try ctx.live_block_set(world, 12, -60, 6, crate, 3)
+            try ctx.live_block_entity_write(world, 12, -60, 6, nbt("\{count:1\}"), [], true)
+            _ = try ctx.live_block_set(world, 12, -60, 6, fixed, 3)
+            _ = try ctx.live_block_set(world, 12, -60, 6, crate, 3)
+            try ctx.live_block_entity_write(world, 12, -60, 6, nbt("\{count:2\}"), [], true)
+            try ctx.live_block_entity_write(world, 12, -60, 6, nbt("\{count:3\}"), [], true)
+        } else if n == 8 {
+            // Put there without its `place`, which is told as data too: once is enough.
+            _ = try ctx.live_block_set(world, 14, -60, 6, try ctx.block_state_resolve(String("store:crate")), 3 | 512)
+            try ctx.live_block_entity_write(world, 14, -60, 6, nbt("\{count:4\}"), [], true)
+        } else if n == 6 {
+            say(ctx, "last {text(try ctx.live_block_entity_read(world, 12, -60, 6))}")
+        } else if n == 7 {
+            // The tick's time for others is used up by the first, and the rest are asked all the same.
+            for _ in 0..3 { say(ctx, "again {text(try ctx.live_block_entity_read(world, 12, -60, 6)).contains("count:3")}") }
+            say(ctx, "no crate {match ctx.live_block_entity_read(world, 0, -61, 0) { ok(_) => String("data"), err(e) => String(e.name()) }}")
+        } else if n == 1 {
+            say(ctx, "holds {text(try ctx.live_block_entity_read(world, 9, -60, 6))}")
+        } else if n == 2 {
+            say(ctx, "turned {turned(ctx, "probe:arrow[facing=north]", 0, 1)} {turned(ctx, "probe:arrow[facing=east]", 2, 0)} {turned(ctx, "minecraft:oak_log[axis=x]", 0, 3)} {turned(ctx, "store:crate", 0, 2)}")
+        } else if n == 4 {
+            var held = List<bool>()
+            for name in ["store:crate", "minecraft:chest", "minecraft:stone", "minecraft:obsidian", "minecraft:spawner", "store:fixed"] {
+                held.push((try ctx.block_info(try ctx.block_state_resolve(String(name)))).flags & BLOCK_FLAG_HELD_BY_BLOCK_ENTITY != 0)
+            }
+            say(ctx, "held {held}")
+        } else if n == 3 {
+            // Nothing for either leaves it as it is, so there's nothing to tell.
+            try ctx.live_block_entity_write(world, 9, -60, 6, [], [], true)
+        }
+    }
+}
+"#
+
+const OWNER_IMPORTS: str = "AbiError, BLOCK_CALLBACK_PLACE, BLOCK_CALLBACK_REMOVE, BlockPlaceCall, LIVE_CALL_BLOCK_ENTITY_DATA, LIVE_CALL_BLOCK_ENTITY_READ, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE"
+
+// Loaded after the probe, which has to hear of the clicks first. Counts for each crate in memory only, from its x on, and writes one down when it's asked to.
+const OWNER: str = #"
+struct Probe {
+    counts: Map<i32, i32> = Map()
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_BLOCK_ENTITY_TYPE, "crate", nbt("\{blocks:['store:crate','store:fixed']\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "crate", nbt("\{template:'minecraft:stone',block_entity:'store:crate',callbacks:['place','remove']\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "fixed", nbt("\{template:'minecraft:stone',block_entity:'store:crate',push:'immoveable'\}"))
+}
+
+impl Probe {
+    fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        if what == 1000 {
+            let bit = u32_le(input, 0)
+            let b = BlockPlaceCall.read(input, 4)
+            if bit == BLOCK_CALLBACK_REMOVE {
+                say(ctx, "store gone {b.x} had {self.counts.get(b.x) ?? -1}")
+                _ = self.counts.remove(b.x)
+            } else if bit == BLOCK_CALLBACK_PLACE {
+                self.counts.insert(b.x, 100 + b.x)
+                // It writes a new one down at once, not knowing that it's another's that was moved here.
+                try ctx.live_block_entity_write(World { raw: b.world }, b.x, -60, 6, nbt("\{count:{100 + b.x}\}"), [], false)
+                say(ctx, "store placed {b.x}")
+                if b.x == 12 {
+                    say(ctx, "store reads {text(try ctx.live_block_entity_read(World { raw: b.world }, 12, -60, 6))}")
+                    // What came after the data has to wait for it.
+                    say(ctx, "store drains {(try ctx.live_event()).len()}")
+                }
+            }
+            return false
+        }
+        if what != LIVE_CALL_BLOCK_ENTITY_READ and what != LIVE_CALL_BLOCK_ENTITY_DATA { return false }
+        let world = World { raw: u64(u32_le(input, 0)) | (u64(u32_le(input, 4)) << 32) }
+        let x = i32.wrap(u32_le(input, 8))
+        if what == LIVE_CALL_BLOCK_ENTITY_READ {
+            say(ctx, "store asked {x}")
+            try ctx.live_block_entity_write(world, x, -60, 6, nbt("\{count:{self.counts.get(x) ?? -1}\}"), [], false)
+            // Its own is read as it is: asking itself would never end.
+            _ = try ctx.live_block_entity_read(world, x, -60, 6)
+        } else {
+            var at: usize = 24
+            let held = decode_any(input, mut at)!
+            let count = if let n = held.get("count") { i32.wrap(n.as_int() ?? -1) } else { -1 }
+            self.counts.insert(x, count)
+            say(ctx, "store told {x} {count}")
+        }
+        return false
+    }
+
+    fn step(mut self, _ctx: LiveCtx, _n: i32, _world: World, _player: Player) ! AbiError { self.counts.insert(-1, 0) }
+}
+"#
+
+pub fn main() {
+    if variable("CALCITE_MOVED_BLOCKS") == none {
+        let built = live_fixture("moved_blocks", ID, probe(IMPORTS, CODE), "\"live\", \"registries\", \"modded_clients\"", [("store", probe(OWNER_IMPORTS, OWNER), "\"live\", \"registries\", \"modded_clients\"")], native: true) else return
+        run_child("plugin_moved_blocks", "CALCITE_MOVED_BLOCKS", built)
+        println("ok")
+        return
+    }
+    var rig = server_on(probe_settings(variable("CALCITE_MOVED_BLOCKS")!, ID, true, ["store"]), ID, ["store"])
+    let alex = joined(mut rig, "Alex")
+    rig.console(String("setblock 6 -60 6 store:crate"))
+    rig.tick_n(1)
+    _ = lines(mut rig)
+    var got = List<String>()
+    got.push(step(mut rig, alex, 0).join("; "))
+    rig.tick_n(1)
+    got.push(lines(mut rig).join("; "))
+    got.push(step(mut rig, alex, 1).join("; "))
+    got.push(step(mut rig, alex, 2).join("; "))
+    got.push(step(mut rig, alex, 3).join("; "))
+    got.push(step(mut rig, alex, 4).join("; "))
+    got.push(step(mut rig, alex, 5).join("; "))
+    got.push(step(mut rig, alex, 6).join("; "))
+    got.push(step(mut rig, alex, 8).join("; "))
+    if let d = mut rig.server.driver.value { d.host.stepped_for_test_ns = 3000000000 }
+    got.push(step(mut rig, alex, 7).join("; "))
+    if let d = mut rig.server.driver.value { d.host.stepped_for_test_ns = 0 }
+    let holds = "holds \{count:106,id:\"store:crate\",x:9,y:-60,z:6\}"
+    went(got.map(|l| l.replace(holds, "holds 106")), [
+        "store asked 6; took \{count:106,id:\"store:crate\",x:6,y:-60,z:6\}; at once \{count:106,id:\"store:crate\",x:9,y:-60,z:6\}; store gone 6 had 106; store placed 9; store told 9 106",
+        "",
+        "store asked 9; holds 106",
+        "turned probe:arrow[facing=east] probe:arrow[facing=west] minecraft:oak_log[axis=z] store:crate",
+        "",
+        "held [true, true, false, false, true, false]",
+        "store placed 12; store reads \{count:3,id:\"store:crate\",x:12,y:-60,z:6\}; store drains 0; store told 12 1; store gone 12 had 1; store placed 12; store reads \{count:3,id:\"store:crate\",x:12,y:-60,z:6\}; store drains 0; store told 12 3",
+        "store asked 12; last \{count:3,id:\"store:crate\",x:12,y:-60,z:6\}",
+        "store told 14 4",
+        "store asked 12; store asked 12; store asked 12; again true; again true; again true; no crate not_found",
+    ])
+}

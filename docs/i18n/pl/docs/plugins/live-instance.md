@@ -322,7 +322,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 }
 ```
 
-Polecenia, struktury i przedmioty mogą zapisywać dane NBT w bycie blokowym bez udziału wtyczki. Informuje o tym wywołanie `block_entity_data`, w którym po 24 bajtach opisujących świat, położenie i stan następują dane NBT. Zwykle wywołanie to następuje po `place`, ale polecenia `/setblock` i `/fill` z opcją `strict` pomijają `place`. Dlatego również tutaj obsłuż byt blokowy, którego instancja jeszcze nie zna.
+Polecenia, struktury i przedmioty mogą zapisywać dane NBT w bycie blokowym bez udziału wtyczki. Informuje o tym wywołanie `block_entity_data`, w którym po 24 bajtach opisujących świat, położenie i stan następują dane NBT. Zwykle wywołanie to następuje po `place`, ale polecenia `/setblock` i `/fill` z opcją `strict` pomijają `place`. Dlatego również tutaj obsłuż byt blokowy, którego instancja jeszcze nie zna. Od API 1.171 dotyczy to też `live_block_entity_write` innej wtyczki, a jej `live_block_entity_read` najpierw pyta przez `block_entity_read`. Dzięki temu wtyczka przenosząca bloki zabiera też to, co trzymasz w pamięci.
 
 ### Generatory mobów {#spawners}
 

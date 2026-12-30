@@ -204,7 +204,7 @@ int32_t calcite_v1_live_tick_schedule(uint64_t ctx, uint64_t world, int32_t x, i
 
 ## live_block_entity_read
 
-某位置方块实体的存档数据。没有方块实体时返回 `not_found`。
+某位置方块实体的存档数据。没有方块实体时返回 `not_found`。自 1.171 起，若属于其他插件，会先用 `block_entity_read` 询问它，因此结果包含它只保存在内存中的内容。正处于调用中途或实例未运行的插件不会被询问。当其他插件在一个刻中占用的时间达到看门狗允许的上限时，返回 `budget_exceeded`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -225,7 +225,7 @@ int32_t calcite_v1_live_block_entity_read(uint64_t ctx, uint64_t world, int32_t 
 
 ## live_block_entity_write
 
-设置某位置方块实体的数据。其类型和位置保持不变。对插件的方块实体，`client` 是客户端现在以及随区块收到的内容；对其他方块实体则由原版决定。
+设置某位置方块实体的数据。其类型和位置保持不变。对插件的方块实体，`client` 是客户端现在以及随区块收到的内容；对其他方块实体则由原版决定。自 1.171 起，若方块实体属于其他插件，该插件会在方块的 `place` 之后通过 `block_entity_data` 得知。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

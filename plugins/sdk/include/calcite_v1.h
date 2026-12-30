@@ -32,8 +32,8 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 170u
-#define CALCITE_V1_ABI_VERSION 0x100aau
+#define CALCITE_V1_ABI_MINOR 171u
+#define CALCITE_V1_ABI_VERSION 0x100abu
 #define CALCITE_V1_FN_COUNT 586u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
@@ -594,6 +594,7 @@ extern "C" {
 #define CALCITE_V1_BLOCK_FLAG_RANDOM_TICKS 1024u
 #define CALCITE_V1_BLOCK_FLAG_COLLIDES 2048u
 #define CALCITE_V1_BLOCK_FLAG_FALLS 4096u
+#define CALCITE_V1_BLOCK_FLAG_HELD_BY_BLOCK_ENTITY 8192u
 #define CALCITE_V1_PUSH_REACTION_MOVES 0u
 #define CALCITE_V1_PUSH_REACTION_PUSHES 1u
 #define CALCITE_V1_PUSH_REACTION_BREAKS 2u
@@ -4445,11 +4446,16 @@ CALCITE_V1_IMPORT("live_signal_set") int32_t calcite_v1_live_signal_set(uint64_t
  * the plugin's own. (ID 309)
  */
 CALCITE_V1_IMPORT("live_tick_schedule") int32_t calcite_v1_live_tick_schedule(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t delay, int32_t priority);
-/* The saved data of the block entity at a position. Gives `not_found` where there's none. (ID 310) */
+/* The saved data of the block entity at a position. Gives `not_found` where there's none. Since
+ * 1.171 another plugin's is asked with `block_entity_read` first, so what it kept in memory is in
+ * it. One in the middle of a call, or whose instance isn't up, isn't asked. Gives
+ * `budget_exceeded` once other plugins took as long in a tick as the watchdog lets them. (ID 310)
+ */
 CALCITE_V1_IMPORT("live_block_entity_read") int32_t calcite_v1_live_block_entity_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
 /* Sets the data of the block entity at a position. Its type and place stay as they are. For a
  * block entity of the plugin's, `client` is what clients get, now and with the chunk; for any
- * other, vanilla decides. (ID 311)
+ * other, vanilla decides. Since 1.171 the plugin of another's block entity is told with
+ * `block_entity_data`, after the block's `place`. (ID 311)
  */
 CALCITE_V1_IMPORT("live_block_entity_write") int32_t calcite_v1_live_block_entity_write(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* saved_ptr, size_t saved_len, const uint8_t* client_ptr, size_t client_len, uint32_t send);
 /* How far a chunk is loaded. Bits: 1 fully loaded, 2 its blocks tick, 4 its entities tick, 8 any

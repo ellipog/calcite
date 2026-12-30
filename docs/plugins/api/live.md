@@ -204,7 +204,7 @@ Returns 0 on success.
 
 ## live_block_entity_read
 
-The saved data of the block entity at a position. Gives `not_found` where there's none.
+The saved data of the block entity at a position. Gives `not_found` where there's none. Since 1.171 another plugin's is asked with `block_entity_read` first, so what it kept in memory is in it. One in the middle of a call, or whose instance isn't up, isn't asked. Gives `budget_exceeded` once other plugins took as long in a tick as the watchdog lets them.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -225,7 +225,7 @@ Result: `bytes`. A nameless binary NBT compound.
 
 ## live_block_entity_write
 
-Sets the data of the block entity at a position. Its type and place stay as they are. For a block entity of the plugin's, `client` is what clients get, now and with the chunk; for any other, vanilla decides.
+Sets the data of the block entity at a position. Its type and place stay as they are. For a block entity of the plugin's, `client` is what clients get, now and with the chunk; for any other, vanilla decides. Since 1.171 the plugin of another's block entity is told with `block_entity_data`, after the block's `place`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

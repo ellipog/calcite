@@ -361,14 +361,14 @@ description: 插件 API 中的所有枚举和记录布局，包括它们的值�
 | `player_join` | 21 | 玩家已加入并进入世界，或在实例启动时已在其中。输入：玩家句柄（小端序 `u64`）。 |
 | `player_leave` | 22 | 玩家即将离开，尚未保存：仍可读取和更改。输入：玩家句柄（小端序 `u64`）。 |
 | `payload` | 23 | 玩家的客户端在命名空间为插件 ID 的频道上发送了自定义载荷，无论频道是否已注册。输入：玩家句柄（小端序 `u64`），频道，前面加上其长度（小端序 `u32`），然后是载荷数据。 |
-| `block_entity_data` | 24 | 服务器把 NBT 写入了插件的一个方块实体：来自 `/data`、`/setblock`、`/fill` 和 `/clone`、结构，或放置它所用的物品；或者它来到世界时没有经过方块的 `place`，因为 `/setblock`、`/fill`、`/clone` 和 `/place template` 的 `strict` 会省去它，无论是否带有 NBT。若有方块的 `place`，则在它之后、引发它的步骤结束时到来。结构放置的内容含有 `calcite:placed`，一个值为 1 的字节，在生成的区块中也是如此，直到 `live_block_entity_write` 写入其他内容为止。`live_block_entity_write` 写入的内容不会通知。输入：世界句柄（小端序 `u64`），X、Y 和 Z（小端序 `i32`），方块状态（小端序 `u32`），然后是它现在的内容，格式与 `live_block_entity_read` 给出的相同。 |
+| `block_entity_data` | 24 | 服务器把 NBT 写入了插件的一个方块实体：来自 `/data`、`/setblock`、`/fill` 和 `/clone`、结构，或放置它所用的物品；或者它来到世界时没有经过方块的 `place`，因为 `/setblock`、`/fill`、`/clone` 和 `/place template` 的 `strict` 会省去它，无论是否带有 NBT。若有方块的 `place`，则在它之后、引发它的步骤结束时到来。结构放置的内容含有 `calcite:placed`，一个值为 1 的字节，在生成的区块中也是如此，直到 `live_block_entity_write` 写入其他内容为止。插件自己用 `live_block_entity_write` 写入的内容不会通知；自 1.171 起，其他插件写入的内容会通知。输入：世界句柄（小端序 `u64`），X、Y 和 Z（小端序 `i32`），方块状态（小端序 `u32`），然后是它现在的内容，格式与 `live_block_entity_read` 给出的相同。 |
 | `container_read` | 25 | 漏斗、漏斗矿车、投掷器或合成器想把物品堆放入插件的一个定义中带有 `container` 的方块，或从中取出。输入：世界句柄（小端序 `u64`），X、Y 和 Z（小端序 `i32`），方块状态（小端序 `u32`），以及从哪一面访问（小端序 `u32`）。现在没有容器则不返回内容；否则回答字节 1，然后按顺序对该面可及的每个槽位给出其编号和物品堆长度（均为小端序 `u32`）以及物品堆。其他插件的实例用 `live_container` 等函数访问该方块时也会收到此调用，但这需要 `container_shared`；不指定面时，面为 6，表示所有槽位。 |
 | `container_may` | 26 | 物品堆能否放入 `container_read` 给出的某个槽位，`canPlaceItem` 和 `canPlaceItemThroughFace`，或能否从中取出，`canTakeItem` 和 `canTakeItemThroughFace`。输入与 `container_read` 相同，其后是槽位和取出时为 1、放入时为 0 的值（均为小端序 `u32`），以及物品堆：放入时为要放入的物品堆，取出时为槽位中的全部。可以则回答字节 1，否则回答 0。回答 `container_fits` 的插件只会在取出物品堆时被问到此项。 |
 | `container_set` | 27 | `container_read` 给出的一个槽位现在放着另一个物品堆。输入与 `container_read` 相同，其后是槽位（小端序 `u32`）和物品堆。 |
 | `chunk_watch` | 28 | 玩家的客户端即将收到含有插件方块实体的区块：请用 `live_block_entity_write` 写入其间改变的内容，客户端收到的就是这些。输入：玩家句柄（小端序 `u64`），其后与 `chunk_load` 相同。 |
 | `block_fit` | 29 | `/setblock` 或 `/fill` 即将放下插件的一个方块，其定义带有 `shape` 回调；或结构刚刚放下了它，`updateFromNeighbourShapes`。输入：世界句柄（小端序 `u64`），X、Y 和 Z（小端序 `i32`），方块状态（小端序 `u32`）。回答它在周围方块之间应有的状态（小端序 `u32`），不返回内容则保持不变。命令中写明的属性保留其值。 |
 | `projectile_hit` | 30 | 弹射物击中了方块，可以是任何方块，前提是插件有方块带有 `projectile` 回调。在引发它的步骤结束时到来：投掷物届时已不存在，其效果也已产生，但若方块的定义以 `absorbs` 吸收它，则不会产生效果。输入：世界、弹射物及其所有者的句柄（小端序 `u64`），所有者不是在场玩家时为 0，方块的 X、Y 和 Z（小端序 `i32`），其状态和被击中的面（小端序 `u32`），击中位置（三个小端序 `f64`），弹射物类型，前面加上其长度（小端序 `u32`），最后是投掷物或箭所对应的物品堆（如有）。 |
-| `block_entity_read` | 31 | 服务器即将读取插件的一个方块实体：`/data`、`/clone`、`/loot`、`/execute if`，或玩家保存结构方块、连同数据选取该方块、用 F3+I 复制它。请用 `live_block_entity_write` 写入其中改变的内容。由红石触发保存的结构方块读到的是最后写入的内容。输入与 `block_fit` 相同。无回答。 |
+| `block_entity_read` | 31 | 服务器即将读取插件的一个方块实体：`/data`、`/clone`、`/loot`、`/execute if`，或玩家保存结构方块、连同数据选取该方块、用 F3+I 复制它。请用 `live_block_entity_write` 写入其中改变的内容。自 1.171 起，其他插件调用 `live_block_entity_read` 之前也会触发，可能发生在一个刻的中途。由红石触发保存的结构方块读到的是最后写入的内容。输入与 `block_fit` 相同。无回答。 |
 | `block_mined` | 32 | 玩家破坏了方块，紧接在 `mineBlock` 磨损其手持物品之后、方块掉落任何东西之前。输入：玩家和世界的句柄（小端序 `u64`），X、Y 和 Z（小端序 `i32`），方块原来的状态（小端序 `u32`），调用了 `mineBlock` 时为 1、创造模式下为 0（小端序 `u32`），然后是玩家主手中现在的物品堆。无回答。 |
 | `entity_hit` | 33 | 玩家的攻击或长矛的突刺击中了活体实体，紧接在武器的 `hurtEnemy` 之前：伤害已造成，武器尚未磨损。其中的手是持武器的手。调用期间无法读取或更改盔甲架。输入为 `EntityInteractCall`。无回答。 |
 | `entity_seen` | 40 | 玩家开始看到某个由 `live_entity_spawn_data` 请求了此调用的实体。输入为 `LiveEntityCall`，其后是玩家句柄（小端序 `u64`）。回答玩家随之收到的载荷；若玩家只收到任何实体都有的数据包，则不返回内容。 |
@@ -841,6 +841,7 @@ description: 插件 API 中的所有枚举和记录布局，包括它们的值�
 | `random_ticks` | 1024 | 会接收随机刻，例如农作物。 |
 | `collides` | 2048 | 会与其他东西碰撞：碰撞箱不为空。 |
 | `falls` | 4096 | 失去支撑时会下落，例如沙子、铁砧、脚手架和倒挂的滴水石锥。 |
+| `held_by_block_entity` | 8192 | 仅因其方块实体而无法被活塞推动，因此 `BlockInfo.push` 为 `blocked`，但方块本身可以移动，例如箱子。连同数据移动方块的机制可以带走它；黑曜石或声明为 `immoveable` 的方块则不行。 |
 
 ### PushReaction
 

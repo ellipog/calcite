@@ -204,7 +204,7 @@ Returnerer 0 når kallet lykkes.
 
 ## live_block_entity_read
 
-De lagrede dataene til blokkentiteten på en posisjon. Gir `not_found` når det ikke er noen der.
+De lagrede dataene til blokkentiteten på en posisjon. Gir `not_found` når det ikke er noen der. Fra og med 1.171 blir en annen plugin først spurt med `block_entity_read`, så det den bare hadde i minnet, er med. En plugin som er midt i et kall, eller som ikke har en kjørende instans, blir ikke spurt. Gir `budget_exceeded` når andre plugins har brukt så lang tid i et tick som vakthunden tillater.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -225,7 +225,7 @@ Resultat: `bytes`. En binær NBT-compound uten navn.
 
 ## live_block_entity_write
 
-Setter dataene til blokkentiteten på en posisjon. Typen og plasseringen blir som de er. For en av pluginens blokkentiteter er `client` det klientene får, nå og sammen med chunken. For alle andre bestemmer vanilla.
+Setter dataene til blokkentiteten på en posisjon. Typen og plasseringen blir som de er. For en av pluginens blokkentiteter er `client` det klientene får, nå og sammen med chunken. For alle andre bestemmer vanilla. Fra og med 1.171 får pluginen som eier en annens blokkentitet, vite om det med `block_entity_data`, etter blokkens `place`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
