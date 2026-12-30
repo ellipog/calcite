@@ -5,12 +5,16 @@
 /// unless a log is to replay its calls (D2992). In strict mode it takes a grant
 /// or trust, and the operator is told what it means to leave it out. It may have 512 MiB of memory where
 /// another has 256, and each is told what it has.
+///
+/// One made for Paper has half of `crash-hang-seconds` for a call, and all of them end before the hang restart comes, however much of the
+/// tick was gone by then. The log says who the server waits for meanwhile. With several plugins in it, it has more memory.
 module test.plugin_hold_tick
 
 import plugin.abi_v1.{CAP_HOLD_TICK}
-import plugin.capabilities.{Budgets, DEFAULT_HEAP_MB, HOLD_HEAP_MB, Policy, WASM_STACK, capability_bit}
+import plugin.capabilities.{Budgets, DEFAULT_HEAP_MB, HOLD_HEAP_MB, MORE_HEAP_MB, MOST_HOLD_HEAP_MB, Policy, WASM_STACK, capability_bit}
 import plugin.data_folder.{TICK_WAIT_NS}
-import plugin.isolation.{Budget, FRAME_BACKSTOP_NS, Guard, HOLD_ALL_NS, HOLD_START_NS, HOLD_TICK_MS, backstop_ns, hang_limit, hold_all_ns, hold_start_ns, hold_tick_ms, tick_wait_ns}
+import plugin.isolation.{Budget, FRAME_BACKSTOP_NS, Guard, HOLD_ALL_NS, HOLD_START_NS, HOLD_TICK_MS, PAPER_CALL_MS, PAPER_END_NS, SLOW_CALL_NS, backstop_ns, hang_limit, hold_all_ns, hold_start_ns, hold_tick_ms, paper_call_ms, paper_end_ns, tick_wait_ns}
+import plugin.load_watch.{LoadWatch}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{entries, why}
 import plugin.service_host.{LiveInputs}
@@ -19,12 +23,15 @@ import protocol.chat.{ServerboundChatCommand}
 import protocol.play.{ClientboundSystemChat}
 import protocol.state.{State}
 import protocol.wire.{Reader}
+import server.dashboard.{ToConsole}
 import server.i18n.{Locale}
+import server.log.{Log}
 import std.crypto.{RsaKey}
 import std.env.{variable}
-import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, read_text, temp_dir, write_text}
 import std.net.{Net}
 import std.path.{join}
+import std.thread.{sleep}
 import std.time.{Instant}
 import test.support.hostile.{Rig, load_vanilla_data, open_server, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes, run_child}
@@ -299,6 +306,61 @@ fn exercise(dir: String, runtime: String) {
     println("{runtime} waits for a slow plugin, and stops an endless one")
 }
 
+// The same plugin made for Paper, with short limits: an endless call is stopped by its own time, or by the end of what plugins have of the
+// tick where that comes first, and the log names it before.
+fn paper(dir: String) {
+    let manifest = join(dir.copy(), "plugins/slow.toml")
+    let text = (read_text(manifest.copy())!)!
+    write_text(manifest, "{text}follows = \"paper\"\n")!
+    for (own_ms, end_ms) in [(900, 60000u64), (30000, 1200)] {
+        var log = Log.console()
+        var lines = Receiver<ToConsole>()
+        log.console_to(lines.sender())
+        var settings = settings_in(dir, "wasm")
+        settings.hold_ms = 500
+        settings.paper_ms = own_ms
+        settings.paper_end_ns = end_ms * 1000000
+        settings.slow_call_ns = 300000000
+        settings.load_watch = some(Shared(LoadWatch.start(log.share(), Locale.En)))
+        var rig = serving(dir, "wasm", PluginHost.start(settings, []))
+        rig.tick_n(2)
+        _ = heard(mut rig)
+        while let _ = lines.next() {}
+        // Past the time that one made for Calcite has, without a fault.
+        var millions: i64 = 60
+        var took = 0.0
+        while took < 0.55 {
+            rig.tick()
+            let since = unsafe { Instant.now() }
+            let said = typed(mut rig, "slow:spin {millions}")
+            took = unsafe { Instant.now() }.secs_since(since)
+            if took > 0.8 and not said.contains("spun") { break }
+            assert(said.contains("spun true at true"), "after {took} s: {said}, {heard(mut rig).faults}")
+            millions = if took < 0.1 { millions * 3 } else { millions * 5 / 4 }
+        }
+        rig.tick()
+        _ = heard(mut rig)
+        while let _ = lines.next() {}
+        let start = unsafe { Instant.now() }
+        _ = typed(mut rig, "slow:forever")
+        let ended = unsafe { Instant.now() }.secs_since(start)
+        let endless = heard(mut rig).faults
+        let is_own = own_ms == 900
+        let words = if is_own { "its 900 ms budget" } else { " ms, which is all that plugins had left of the tick" }
+        assert(endless.len() == 1 and (endless[0].contains(words) or (is_own and endless[0].contains(" ms on the wall clock / 1350 ms"))), "{own_ms} ms, or the tick's {end_ms}: {endless}")
+        assert(ended >= (if is_own { 0.85 } else { 1.1 }) and ended < 15.0, "it was stopped after {ended} s")
+        unsafe { sleep(100000000) }
+        var said = List<String>()
+        while let line = lines.next() {
+            if let ToConsole.Line(shown) = line { if shown.contains("waiting for") { said.push(shown.copy()) } }
+        }
+        assert(said.len() == 1 and said[0].contains("The server is waiting for plugin slow: its command has taken "), "once: {said}")
+        stopped(mut rig)
+        if let d = mut rig.server.driver.value { d.host.shutdown() }
+    }
+    println("wasm waits longer for a plugin made for Paper, says so, and ends it before the hang restart")
+}
+
 // What the operator's settings and strict mode make of it.
 fn policy() {
     assert(capability_bit("hold_tick") == some(CAP_HOLD_TICK))
@@ -323,6 +385,32 @@ fn policy() {
     assert(strict.decide("other", ["hold_tick"]).denied == ["hold_tick"], "and nobody else")
     let told = entries(Notice.MayStop("other", 10), Locale.En, 60)
     assert(told[0].message.contains("other may stop working") and told[0].message.contains("over 10 ms") and told[0].message.contains("grant hold_tick"), told[0].message)
+
+    // One made for Paper: a longer call, unless the operator said how long, and memory for each plugin in it. What it may wait for stays.
+    let made = usual.budgets_with("homes", bit, 5000, 1, PAPER_CALL_MS)
+    assert(made.tick_ms == PAPER_CALL_MS and made.wait_ms == 5000 and made.live_ms == 5000 and made.heap_mb == HOLD_HEAP_MB and b.wait_ms == 5000)
+    assert(usual.budgets_with("named", bit, 5000, 1, PAPER_CALL_MS).tick_ms == 40 and usual.budgets_with("homes", 0, 5000, 1, PAPER_CALL_MS).tick_ms == 10)
+    for (plugins, mb) in [(0usize, HOLD_HEAP_MB), (2, HOLD_HEAP_MB + MORE_HEAP_MB), (4, 1280), (7, MOST_HOLD_HEAP_MB), (90, MOST_HOLD_HEAP_MB)] {
+        assert(usual.budgets_with("homes", bit, 5000, plugins, PAPER_CALL_MS).heap_mb == mb, "{plugins} plugins in one")
+        assert(usual.budgets_with("homes", bit, 5000, plugins).heap_mb == HOLD_HEAP_MB, "one that wasn't made for Paper")
+    }
+    assert(sized.budgets_with("homes", bit, 5000, 4, PAPER_CALL_MS).heap_mb == 256, "its own heap-mb counts")
+    assert(Policy.parse("[plugins.homes]\nheap-mb = 2048", [], Budgets {})!.budgets_with("homes", bit, 5000).heap_mb == 2048)
+    assert(paper_call_ms(25) == PAPER_CALL_MS and paper_end_ns(25) == PAPER_END_NS and paper_call_ms(60) == 30000 and paper_call_ms(0) == 60000 and paper_end_ns(0) == 0)
+    for seconds in 3..=120 {
+        // The last call to start still has as long on the real clock as one of a plugin that wasn't made for Paper, and a call that has all of
+        // its time ends before the hang restart.
+        assert(paper_end_ns(seconds) >= hold_all_ns(seconds) + u64.wrap(hold_tick_ms(seconds)) * 1500000, "crash-hang-seconds = {seconds}")
+        assert(paper_end_ns(seconds) * 100 <= u64.wrap(seconds) * 1000000000 * 95 and u64.wrap(paper_call_ms(seconds)) * 1000000 < paper_end_ns(seconds))
+    }
+    var papers = Guard.new("papers", made, 5, 60, native: false)!
+    assert(not papers.ends_with_tick(Budget.Tick) and papers.slow_call_ns == SLOW_CALL_NS)
+    for (left, ns) in [(PAPER_END_NS, 18750000000u64), (8500000000, 8500000000)] {
+        papers.tick_left_ns = left
+        let from = unsafe { cx_clock_ns() }
+        let end = papers.real_end_ns(Budget.Client)
+        assert(papers.ends_with_tick(Budget.Tick) and not papers.ends_with_tick(Budget.Load) and end >= from + ns and end < from + ns + 1000000000, "{left}: {end - from}")
+    }
 
     // Below the hang restart, whatever it's set to: the time, half as long again on a busy machine,
     // and what the files of the data folder may take.
@@ -437,6 +525,7 @@ pub fn main() {
             exercise(dir.copy(), String(runtime))
             memory(dir.copy())
             fuel(dir.copy())
+            paper(dir.copy())
             remove_dir_all(dir)!
         }
     }

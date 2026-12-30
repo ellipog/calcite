@@ -4,7 +4,7 @@ import java.regex.{Pattern}
 import jrt.bags.{Keeper}
 import jrt.boot_data.{BootData}
 import jrt.base.{NULL, Ref, Thrown, taken}
-import jrt.classes.{ARITHMETIC_EXCEPTION, ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, ARRAY_LIST, CLASS, CLASS_CAST_EXCEPTION, CLASS_NOT_FOUND_EXCEPTION, CLONEABLE, CRAFT_ITEM_STACK, ERROR, EXCEPTION_IN_INITIALIZER_ERROR, FIRST_PLUGIN_CLASS, ILLEGAL_STATE_EXCEPTION, INCOMPATIBLE_CLASS_CHANGE_ERROR, ITEM_STACK, NEGATIVE_ARRAY_SIZE_EXCEPTION, NO_CLASS_DEF_FOUND_ERROR, NO_SUCH_FIELD_ERROR, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION, OBJECT, OUT_OF_MEMORY_ERROR, SERIALIZABLE, SOFT_REFERENCE, STACK_OVERFLOW_ERROR, STRING}
+import jrt.classes.{ARITHMETIC_EXCEPTION, ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, ARRAY_LIST, CLASS, CLASS_CAST_EXCEPTION, CLASS_NOT_FOUND_EXCEPTION, CLONEABLE, CRAFT_ITEM_STACK, ERROR, EXCEPTION_IN_INITIALIZER_ERROR, FIRST_PLUGIN_CLASS, ILLEGAL_STATE_EXCEPTION, INCOMPATIBLE_CLASS_CHANGE_ERROR, INTERNAL_ERROR, ITEM_STACK, NEGATIVE_ARRAY_SIZE_EXCEPTION, NO_CLASS_DEF_FOUND_ERROR, NO_SUCH_FIELD_ERROR, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION, OBJECT, OUT_OF_MEMORY_ERROR, SERIALIZABLE, SOFT_REFERENCE, STACK_OVERFLOW_ERROR, STRING}
 import jrt.data.{Data, Items, Str}
 import jrt.host.{CAREFUL, Host}
 import jrt.disk.{Disk}
@@ -2305,6 +2305,8 @@ pub struct Vm {
     /// What was made before `made_bytes` began again, and more each time memory gets short. With
     /// `made_bytes`, it's what a loop compares with what it was as its method began.
     counted: u64 = 0
+    /// How many of the server's marks in its high half it has answered: see `turn`.
+    marks_seen: u64 = 0
     /// The bytes of what was made up to the last collection.
     made_before: u64 = 0
     /// What a collection works with, kept from one to the next. They're large, and the allocator would
@@ -2326,6 +2328,8 @@ pub struct Vm {
     gaps: List<usize> = []
     /// Whether it has as much memory as it may, and how many bytes it can take all the same.
     is_out: bool = false
+    /// Whether it has said that little is left, till there's more again.
+    is_tight: bool = false
     left: usize = 0
     /// How much of the stack the methods running have, by their own guess, and how much they may.
     depth: u32 = 0
@@ -3732,6 +3736,7 @@ impl Vm {
             NegativeSize(n) => self.new_throwable(NEGATIVE_ARRAY_SIZE_EXCEPTION, "{n}"),
             OutOfMemory => self.new_throwable(OUT_OF_MEMORY_ERROR, "Java heap space"),
             TooDeep => self.new_object(STACK_OVERFLOW_ERROR),
+            TooLate => self.new_throwable(INTERNAL_ERROR, "The server waited for this for as long as it may, so it was ended here"),
             BadCast(from, to) => {
                 let is = self.class_name(from)
                 if to < 0 {
@@ -4462,6 +4467,22 @@ impl Vm {
         self.earlier = none
         self.drop_spares()
         self.collected()
+        self.say_tight()
+    }
+
+    // Says once that little memory is left with all gone that can go, so whoever runs the server hears of it before it runs out.
+    fn say_tight(mut self) {
+        let used = self.settled_bytes + BASE_BYTES
+        if used < self.memory_limit / 5 * 4 {
+            if used < self.memory_limit / 5 * 3 { self.is_tight = false }
+            return
+        }
+        if self.is_tight { return }
+        self.is_tight = true
+        let has = (self.memory_limit + SPARE_BYTES) / MIB
+        let who = if self.host.folders.len() > 1 { "The plugins in this file use" } else { "The plugin uses" }
+        let more = if has < MOST_MIB { "Give it more with heap-mb in plugins/capabilities.toml and restart the server." } else { "That's the most there is, so convert some of its plugins into a file of their own." }
+        self.host.log("WARN", "{who} {used / MIB} of {has} MiB of memory. Once it's used up, what needs more fails with an OutOfMemoryError. {more}")
     }
 
     // Starts counting again after a collection.
@@ -4512,6 +4533,25 @@ impl Vm {
         self.clean(from, held)
         from.full = self.counted + u64(self.collect_at)
         from.looked = self.counted
+    }
+
+    /// `clear` for a loop of a plugin's own. It's also how the server ends a call that takes too long: it adds `LATE_STEP` to the high half of
+    /// `counted`, more than there ever is to count, so every loop that's going gets here at its next pass, and the first one ends with an
+    /// error that Java's `catch (Exception)` lets through. Nothing else needs a look at the time. A loop that began after the mark ends at
+    /// the next one, and one that catches the error too.
+    @cold
+    pub fn turn(mut self, from: mut Began, held: List<Ref>) ! Thrown {
+        self.clear(mut from, held)
+        let marks = self.counted >> LATE_BITS
+        if marks > self.marks_seen {
+            self.marks_seen = marks
+            fail Thrown.TooLate
+        }
+    }
+
+    /// Where the server makes its marks: the high half of `counted`, as WebAssembly has the low one first.
+    pub fn mark_at(self) -> u64 {
+        return unsafe { u64(addr_of(self.counted).addr()) } + 4
     }
 
     /// For the end of a library loop. What it leaves is older than any loop after it in the same call, so none of those
@@ -5038,6 +5078,14 @@ const LEAST_ROOM: usize = 2097152
 
 /// About what a program takes before it has any objects: its stack and its constants.
 const BASE_BYTES: usize = 2097152
+
+const MIB: usize = 1048576
+/// The most MiB that `heap-mb` can be.
+const MOST_MIB: usize = 2048
+
+/// What the server adds to the high half of `Vm.counted` for a mark, and from which bit of the whole those are counted.
+pub const LATE_STEP: u32 = 1048576
+const LATE_BITS: u64 = 52
 
 /// What `Vm.memory_limit` leaves of the memory a plugin may have.
 pub const SPARE_BYTES: usize = 16777216

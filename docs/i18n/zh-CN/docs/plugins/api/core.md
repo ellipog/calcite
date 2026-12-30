@@ -258,3 +258,22 @@ int32_t calcite_v1_guards_logins(uint64_t ctx, const uint8_t* name_ptr, size_t n
 | `on` | `bool` | 是否检查。 |
 
 成功时返回 0。
+
+## late_mark
+
+让插件自行结束自己的缓慢调用，就像从 Java 转换来的插件用只有该次调用能看到的错误来结束那样。当一次调用用完时间后，服务器会把 `step` 加到插件内存中 `at` 处的 32 位数上，并在调用继续期间不时重复。插件的代码查看这个数并结束正在做的事。如果调用一直持续到插件不能再拖住该刻，它仍会被彻底终止。在插件加载时请求一次。适用于为 Paper 制作且拥有 `hold_tick` 的 WebAssembly 插件，其他插件得到 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 1707 | 1.900 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_late_mark(uint64_t ctx, uint64_t at, uint32_t step);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `at` | `u64` | 该数在插件内存中的地址。 |
+| `step` | `u32` | 每次加上的值。 |
+
+成功时返回 0。

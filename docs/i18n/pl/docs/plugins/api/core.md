@@ -258,3 +258,22 @@ int32_t calcite_v1_guards_logins(uint64_t ctx, const uint8_t* name_ptr, size_t n
 | `on` | `bool` | Czy je sprawdza. |
 
 W razie powodzenia zwraca 0.
+
+## late_mark
+
+Pozwala wtyczce samej kończyć swoje powolne wywołania, tak jak wtyczka przekonwertowana z Javy robi to błędem, który widzi tylko to wywołanie. Gdy wywołanie zużyje swój czas, serwer dodaje `step` do 32-bitowej liczby pod adresem `at` w pamięci wtyczki i powtarza to co jakiś czas, dopóki wywołanie trwa. Kod wtyczki sprawdza tę liczbę i kończy to, co robi. Wywołanie, które trwa do chwili, gdy wtyczki nie mogą już dłużej wstrzymywać ticku, nadal jest zatrzymywane na dobre. Wywoływane raz, przy ładowaniu wtyczki. Dla wtyczki WebAssembly napisanej dla Paper z uprawnieniem `hold_tick`. `unsupported` dla każdej innej.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 1707 | 1.900 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_late_mark(uint64_t ctx, uint64_t at, uint32_t step);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `at` | `u64` | Adres liczby w pamięci wtyczki. |
+| `step` | `u32` | Wartość dodawana za każdym razem. |
+
+W razie powodzenia zwraca 0.

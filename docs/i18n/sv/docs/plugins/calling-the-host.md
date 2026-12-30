@@ -47,6 +47,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `has_feature` | Om värden erbjuder en feature, som `FEATURE_ASYNC_IO`. | |
 | `has_capability` | Om pluginen har beviljats en behörighet, som `CAP_FILES`. | |
 | `plugin_limits` | Hur mycket minne pluginen får ha och hur mycket av stacken ett anrop får använda, båda i byte. Stacken är 0 för en native plugin. | |
+| `late_mark` | Får servern att markera ett tal i pluginets minne när ett anrop har använt upp sin tid, så att pluginet kan avsluta anropet självt. För WebAssembly-plugins gjorda för Paper med `hold_tick`. | `unsupported` för alla andra plugins. |
 | `last_error` | Varför det senaste misslyckade anropet i den här hanteraren misslyckades, i ord, eller en tom sträng. | |
 | `log` | Skriver en rad till serverloggen under pluginens id, på en `LOG_LEVEL_*`. | `budget_exceeded` efter 128 rader eller 64 KiB i en hanterare. |
 | `console_send` | Skriver ett meddelande till konsolen som det är, med färger och utan pluginens id. Loggfilen får texten. Använd `command_reply` för att svara på ett kommando. | Som `log`, och `bad_argument` om det inte är en textkomponent. |

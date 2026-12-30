@@ -5120,4 +5120,12 @@ int32_t calcite_v1_data_folder_read_part(uint64_t ctx, const uint8_t* path_ptr, 
     return t->data_folder_read_part(t->host, ctx, path_ptr, path_len, from, length, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_late_mark(uint64_t ctx, uint64_t at, uint32_t step) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 1707u || (size_t)t->struct_size < offsetof(CalciteHostV1, late_mark) + sizeof(t->late_mark) || t->late_mark == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->late_mark(t->host, ctx, at, step);
+}
+
 #endif

@@ -1,12 +1,14 @@
 /// A converted plugin that fires one of Paper's events itself to ask another, as one that fells trees asks one that protects
-/// land (CAL-2839). In one file the other hears it and can refuse. In files of their own it doesn't: the converter says so as it
-/// makes the first, and the server as it starts, once and only where one that listens is there.
+/// land (CAL-2839). `--each` puts the two into one bundle, where the other hears it and can refuse. With `--apart` they get bundles of
+/// their own and it doesn't: the converter says so, and the server as it starts. One that only looks on stays by itself, and so does one
+/// that would only refuse what nobody has to guard, which is said. Menus aren't even that.
 module test.plugin_java_apart
 
-import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.fs.{list, make_dir_all, read, remove_dir_all, temp_dir, write}
 import std.path.{join}
+import std.process.{Command}
 import test.support.java_lines.{plugin_jar}
-import test.support.java_server.{Server, convert}
+import test.support.java_server.{Server}
 import test.support.plugin_compiler.{has_wasm_ld, test_calx}
 
 const FELLER: str = #"
@@ -14,6 +16,8 @@ command fell
   BlockBreakEvent asked = new BlockBreakEvent(Bukkit.getWorld("world").getBlockAt(0, -61, 0), Bukkit.getPlayer("Ann"))
   Bukkit.getPluginManager().callEvent(asked)
   log "refused", asked.isCancelled()
+  Bukkit.getPluginManager().callEvent(new PlayerToggleFlightEvent(Bukkit.getPlayer("Ann"), true))
+  Bukkit.getPluginManager().callEvent(new InventoryOpenEvent(Bukkit.getPlayer("Ann").getOpenInventory()))
 "#
 
 const CLAIMS: str = #"
@@ -28,10 +32,14 @@ on BlockBreakEvent MONITOR
   log "counts", e.getBlock().getType()
 "#
 
-/// It has nothing to do with the others.
+/// It guards nothing, though it has a say in how somebody flies and which menus open.
 const GREETER: str = #"
 on PlayerJoinEvent
   log "hello", e.getPlayer().getName()
+on PlayerToggleFlightEvent
+  e.setCancelled(true)
+on InventoryOpenEvent
+  e.setCancelled(true)
 "#
 
 // What the plugins log as Ann has the trees felled, and what the server says of events as it starts.
@@ -51,6 +59,22 @@ fn plays(dir: String, plugins: i32) -> (List<String>, List<String>) {
     return (heard, said)
 }
 
+// What the converter says of the folder `jars`, sorted into `out` with these options, and the bundles it makes.
+fn sorts(calx: String, jars: String, out: String, more: List<str>) -> (String, List<String>) {
+    var given: List<String> = ["tools/jar2calcite.calx", jars.copy(), "--each", join(out.copy(), "plugins")]
+    for m in more { given.push(String(m)) }
+    let ran = Command.new(calx.copy()).args(given).output()!
+    let said = "{ran.text()}{ran.error_text()}"
+    assert(ran.status.success(), said)
+    var made = list(join(out.copy(), "plugins"))!
+    made.sort()
+    return (said, made)
+}
+
+fn has(text: String, wanted: str) {
+    assert(text.contains(wanted), "it doesn't say\n{wanted}\nbut\n{text}")
+}
+
 pub fn main() {
     let calx = test_calx() ?? String()
     if calx.is_empty() or not has_wasm_ld() {
@@ -58,28 +82,40 @@ pub fn main() {
         return
     }
     let dir = temp_dir()!
-    let (apart, together) = (join(dir.copy(), "apart"), join(dir.copy(), "together"))
-    for d in [apart.copy(), together.copy()] { make_dir_all(join(d, "plugins"))! }
-    var jars: List<String> = []
+    let (jars, apart, together) = (join(dir.copy(), "jars"), join(dir.copy(), "apart"), join(dir.copy(), "together"))
+    for d in [jars.copy(), join(apart.copy(), "plugins"), join(together.copy(), "plugins")] { make_dir_all(d)! }
     for (name, lines) in [("Feller", FELLER), ("Claims", CLAIMS), ("Counter", COUNTER), ("Greeter", GREETER)] {
-        let jar = join(dir.copy(), "{name}.jar")
-        write(jar, plugin_jar(name, lines))!
-        jars.push(jar.copy())
-        let made = convert(calx.copy(), [jar], join(apart.copy(), "plugins/{name.to_lower_root()}.calcite"))
-        let says = made.contains("it asks other plugins before it does some things itself (BlockBreakEvent)") and made.contains("convert its jar together with this one")
-        assert(says == (name == "Feller"), "of {name}: {made}")
+        write(join(jars.copy(), "{name}.jar"), plugin_jar(name, lines))!
     }
-    let made = convert(calx.copy(), jars, join(together.copy(), "plugins/all.calcite"))
-    assert(made.contains("its plugins ask other plugins before they do some things themselves (BlockBreakEvent)"), "of all four: {made}")
-    // The one that asks and the one that's asked are better off together, so nothing says to have them apart.
-    assert(not made.contains("don't need each other"), "of having them apart: {made}")
 
+    // Apart, as it's asked for: it says at the end who isn't asked, and so does the server.
+    let (told, alone) = sorts(calx.copy(), jars.copy(), apart.copy(), ["--apart"])
+    assert(alone == ["claims.calcite", "counter.calcite", "feller.calcite", "greeter.calcite"], "with --apart: {alone}")
+    has(told, "feller.calcite asks other plugins before it does some things itself (BlockBreakEvent and PlayerToggleFlightEvent). On Calcite only plugins in the same bundle are asked, so these aren't: claims.calcite and greeter.calcite. If one of them protects land,")
     let (heard, said) = plays(apart, 4)
-    assert(heard == ["[feller] refused false"], "in files of their own: {heard}")
-    assert(said == ["feller asks apart from claims: BlockBreakEvent"], "what the server says: {said}")
-    let (both, quiet) = plays(together, 1)
-    assert(both.len() == 2 and both[0].ends_with("asked GRASS_BLOCK") and both[1].ends_with("refused true"), "in one file: {both}")
-    assert(quiet.is_empty(), "what the server says of one file: {quiet}")
+    assert(heard == ["[feller] refused false"], "in bundles of their own: {heard}")
+    assert(said == ["feller asks apart from claims, greeter: BlockBreakEvent, PlayerToggleFlightEvent"], "what the server says: {said}")
+
+    // Without that the one that asks goes with the one that's asked, and not with one that only looks on.
+    let (why, sorted) = sorts(calx.copy(), jars.copy(), together.copy(), [])
+    assert(sorted == ["claims.calcite", "counter.calcite", "greeter.calcite"], "sorted: {sorted}")
+    has(why, "claims.calcite: Claims and Feller")
+    has(why, "Feller asks other plugins before it does some things itself (BlockBreakEvent). Put into one bundle with Claims, so that it asks it")
+    has(why, "Counter only looks on (BlockBreakEvent) and never refuses anything of that, so it's in another bundle than Feller and doesn't hear of what that one does itself.")
+    has(why, "to update a plugin that's in a bundle with others, put its new jar in the place of the old one and run this again.")
+    has(why, "claims.calcite asks other plugins before it does some things itself (PlayerToggleFlightEvent). On Calcite only plugins in the same bundle are asked, so these aren't: greeter.calcite. If they should be, convert their jars together")
+    let (both, quiet) = plays(together, 3)
+    assert(both.len() == 2 and both[0].ends_with("asked GRASS_BLOCK") and both[1].ends_with("refused true"), "in one bundle: {both}")
+    assert(quiet == ["claims asks apart from greeter: PlayerToggleFlightEvent"], "what the server says then: {quiet}")
+
+    // One of the two by itself doesn't take the bundle's place, as the other would be gone.
+    let bundle = join(together.copy(), "plugins/claims.calcite")
+    let before = read(bundle.copy())!
+    let alone_again = Command.new(calx.copy()).args(["tools/jar2calcite.calx", join(jars.copy(), "Feller.jar"), bundle.copy()]).output()!
+    let refused = "{alone_again.text()}{alone_again.error_text()}"
+    assert(alone_again.status.code == some(1) and read(bundle)! == before, "the bundle is as it was: {refused}")
+    has(refused, "has Claims in it too")
+    has(refused, "Claims.jar and Feller.jar, or newer ones")
     remove_dir_all(dir)!
     println("ok")
 }

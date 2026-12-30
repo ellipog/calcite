@@ -102,7 +102,7 @@ import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, Plug
 import world.brain.{BrainEdit, BrainTable}
 import world.paths.{PathTable}
 import world.states.{StateCodec}
-import plugin.isolation.{Budget, CLOCK_CELLS, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, FaultReport, FrameAbout, FrameCall, Guard, LIVE_ROOT, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, clock_past, fault_cpu_clock, own_ns, real_wait_clock, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop, HELD_UP_NS, HOLD_ALL_NS, HOLD_RELOAD_MS, HOLD_START_NS, HOLD_TICK_MS}
+import plugin.isolation.{Budget, CLOCK_CELLS, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, FaultReport, FrameAbout, FrameCall, Guard, LIVE_ROOT, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, clock_past, fault_cpu_clock, own_ns, real_wait_clock, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop, HELD_UP_NS, HOLD_ALL_NS, HOLD_RELOAD_MS, HOLD_START_NS, HOLD_TICK_MS, PAPER_CALL_MS, PAPER_END_NS, SLOW_CALL_NS}
 import plugin.data_folder.{TICK_WAIT_NS}
 import plugin.data_folder.{hold_deadlines_times}
 import plugin.db_copy.{CopyAsk, CopyEnd}
@@ -220,6 +220,12 @@ pub struct Settings {
     /// How many milliseconds a plugin with `hold_tick` has in a tick, `isolation.hold_tick_ms` of
     /// `crash-hang-seconds` (CAL-2839).
     pub hold_ms: i32 = HOLD_TICK_MS
+    /// How many one made for Paper has for each call, and after how long the tick ends it anyway: `isolation.paper_call_ms`
+    /// and `paper_end_ns` of the same.
+    pub paper_ms: i32 = PAPER_CALL_MS
+    pub paper_end_ns: u64 = PAPER_END_NS
+    /// After how long the log says that the server waits for such a call.
+    pub slow_call_ns: u64 = SLOW_CALL_NS
     /// How long such plugins may have held a tick up before what comes again by itself waits for the next,
     /// and how long a tick may wait for plugins' files and chunks: `isolation.hold_start_ns` and
     /// `tick_wait_ns` of the same.
@@ -315,7 +321,7 @@ impl Settings {
     // The budgets of the plugin `m` with the capabilities `granted`. One converted from Java has a data folder for each
     // plugin that's in it.
     fn budgets_of(self, policy: Policy, m: Manifest, granted: u64) -> Budgets {
-        var budgets = policy.budgets_with(m.id.copy(), granted, self.hold_ms, m.data_folders.len())
+        var budgets = policy.budgets_with(m.id.copy(), granted, self.hold_ms, m.data_folders.len(), if m.follows_paper { self.paper_ms } else { 0 })
         budgets.keeps_state = m.capabilities.contains("hold_tick")
         return budgets
     }
@@ -5491,7 +5497,7 @@ impl PluginHost {
                 if c.manifest.follows_paper { s.value.randoms.guard(id, tape.tape_pass(random_bytes(32))) }
                 if not c.manifest.data_folders.is_empty() { s.value.folders.open(id, c.manifest.data_folders, c.manifest.names_folders) }
                 s.value.folders.may_read_worlds(id, c.granted & (1u64 << CAP_WORLD_FILES) != 0)
-                if p.guard.budgets.holds { s.value.may_hold(id, p.guard.budgets.tick_ms) }
+                if p.guard.budgets.holds { s.value.may_hold(id, p.guard.budgets.wait_ms) }
                 s.value.io.set_listen(id, policy.listen(id.copy()))
                 s.value.io.set_certificates(id, policy.certificates(id.copy()))
                 if c.manifest.between_ticks {
@@ -5507,10 +5513,12 @@ impl PluginHost {
         self.bindings.local_identity_allowed = p.trusted and not self.settings.local_identity_provider.is_empty() and p.manifest.id == self.settings.local_identity_provider
         p.guard.load_ms = self.loading_begins(id, budgets, false)
         self.bindings.worldgen_kept = some(Shared(self.kept_configs(id)))
+        self.bindings.follows_paper = p.manifest.follows_paper
         var out = invoke(mut p, mut self.runtimes, self.bindings, String("on_load"), SLOT_LOAD, Entry.Load, SCOPE_GLOBAL, true, Budget.Load, 0, 0, [])
         self.loading_ends(out)
         self.bindings.local_identity_allowed = false
         self.bindings.worldgen_kept = none
+        self.bindings.follows_paper = false
         self.end_service_call(token, mut out)
         p.load_micros = out.micros
         self.drain_logs(mut p)
@@ -5769,7 +5777,7 @@ impl PluginHost {
         // A fast machine burns several times the usual fuel in a millisecond, so a plugin that may be
         // slow has enough for its time to run out first, where it counts any (CAL-2839).
         if budgets.holds { rate = rate.saturating_mul(HOLD_FUEL) }
-        return WasmLimits { tick_ms: u32.wrap(budgets.tick_ms), worldgen_ms: u32.wrap(budgets.worldgen_ms), load_ms: u32.wrap(budgets.load_ms), memory_bytes: u64.wrap(budgets.heap_mb) * 1048576, fuel_per_ms: rate, counts_fuel: self.settings.meters(budgets), cpu_floor: wall_floor(self.settings.wall_clock), renews: not self.settings.stay_broken and not budgets.keeps_state }
+        return WasmLimits { tick_ms: u32.wrap(budgets.tick_ms), worldgen_ms: u32.wrap(budgets.worldgen_ms), load_ms: u32.wrap(budgets.load_ms), memory_bytes: u64.wrap(budgets.heap_mb) * 1048576, fuel_per_ms: rate, counts_fuel: self.settings.meters(budgets), cpu_floor: wall_floor(self.settings.wall_clock), renews: not self.settings.stay_broken and not budgets.keeps_state, watch: self.settings.load_watch.copy() }
     }
 
     /// The plugin with ID `id`, by its place, or none.
@@ -7544,6 +7552,7 @@ impl PluginHost {
         if holds {
             self.plugins[i].guard.again = again or slot == SLOT_SUGGEST or (kind == CALL_KIND_EVENT and comes_again(u32.wrap(subject)))
             self.plugins[i].guard.over = self.held_for() >= self.settings.hold_all_ns
+            self.begin_paper_call(i)
         }
         var live_clock: [u64; CLOCK_CELLS] = [0; CLOCK_CELLS]
         let previous_clock = self.bindings.service_clock
@@ -7588,6 +7597,7 @@ impl PluginHost {
             self.note_held(i, handler, wall, held)
         }
         if let start = real_since { self.note_real(start, beside) }
+        if holds { self.end_paper_call(i) }
         if holds and kind != CALL_KIND_TASK and self.plugins[i].guard.over and self.out_of_time(i, out) and not self.plugins[i].guard.again { self.note_missed(id, handler) }
         if not tick_limited { _ = self.plugins[i].guard.swap_tick_cutoff(saved_cutoff) }
         if kind == CALL_KIND_RPC or kind == CALL_KIND_CALLBACK or kind == CALL_KIND_LIVE or (kind == CALL_KIND_PROVIDER and scope == SCOPE_WORLDGEN) {
@@ -9650,6 +9660,20 @@ impl PluginHost {
     fn real_stamp(self) -> (u64, u64) {
         let now = if self.call_clock.is_set() { self.call_clock.now() } else { unsafe { cx_clock_ns() } }
         return (now, if let s = self.services { s.value.folders.waited_so_far() } else { 0 })
+    }
+
+    // A call of the plugin `i`, made for Paper, ends before the hang restart comes, and so does what it waits for.
+    fn begin_paper_call(mut self, i: usize) {
+        if self.settings.paper_end_ns == 0 or not self.plugins[i].manifest.follows_paper or self.call_clock.is_set() { return }
+        let left = self.settings.paper_end_ns.saturating_sub(self.held_for()).max(1)
+        self.plugins[i].guard.tick_left_ns = left
+        self.plugins[i].guard.slow_call_ns = self.settings.slow_call_ns
+        if let s = mut self.services { s.value.folders.ends_ns = unsafe { cx_clock_ns() } + left }
+    }
+
+    fn end_paper_call(mut self, i: usize) {
+        self.plugins[i].guard.tick_left_ns = 0
+        if let s = mut self.services { s.value.folders.ends_ns = 0 }
     }
 
     // Counts a call that began at `start`, without what it waited, which is counted already. `beside` is one
@@ -12079,6 +12103,10 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             // A set clock's time means nothing to the store's.
             wasm.limits.began_ns = if p.guard.call_clock_is_set() { 0 } else { start.wall }
             wasm.limits.real_end_ns = p.guard.real_end_ns(budget)
+            wasm.limits.ends_with_tick = p.guard.ends_with_tick(budget)
+            wasm.limits.host_state = state
+            wasm.limits.real_start_ns = if p.guard.ends_with_tick(budget) { unsafe { cx_clock_ns() } } else { 0 }
+            wasm.limits.notice_ns = if p.guard.ends_with_tick(budget) { wasm.limits.real_start_ns + p.guard.slow_call_ns } else { 0 }
             wasm.limits.tick_ms = u32.wrap(ms)
             if budget == Budget.Load { wasm.limits.load_ms = u32.wrap(ms) }
             wasm.limits.clock = clock
@@ -12122,6 +12150,9 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             wasm.limits.began_ns = 0
             wasm.limits.backstop_ns = 0
             wasm.limits.real_end_ns = 0
+            wasm.limits.ends_with_tick = false
+            wasm.limits.notice_ns = 0
+            wasm.limits.host_state = 0
             wasm.limits.tick_cutoff_ns = 0
             wasm.limits.folder_clock = 0
             wasm.limits.replay_import = -1
@@ -12944,6 +12975,7 @@ impl PluginHost {
         var checking = self.bindings.copy()
         checking.check_reload = true
         checking.append_reload = registries.allowed()
+        checking.follows_paper = self.plugins[i].manifest.follows_paper
         let given = self.plugins[i].guard.budgets
         self.plugins[i].guard.load_ms = self.loading_begins(id, given, false)
         var out = invoke(mut self.plugins[i], mut self.runtimes, checking, String("on_load"), SLOT_LOAD, Entry.Load, SCOPE_GLOBAL, true, Budget.Load, 0, 0, [])

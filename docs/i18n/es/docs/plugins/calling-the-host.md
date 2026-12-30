@@ -47,6 +47,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `has_feature` | Si el host ofrece una característica, como `FEATURE_ASYNC_IO`. | |
 | `has_capability` | Si al plugin se le concedió una capacidad, como `CAP_FILES`. | |
 | `plugin_limits` | Cuánta memoria puede tener el plugin y cuánta pila puede usar una llamada, ambas en bytes. La pila es 0 para un plugin nativo. | |
+| `late_mark` | Hace que el servidor marque un número en la memoria del plugin cuando una llamada ha agotado su tiempo, para que el plugin pueda terminarla por sí mismo. Para plugins WebAssembly hechos para Paper con `hold_tick`. | `unsupported` para cualquier otro plugin. |
 | `last_error` | Por qué falló la última llamada fallida de este manejador, en palabras, o una cadena vacía. | |
 | `log` | Escribe una línea en el registro del servidor con el ID del plugin, a un nivel `LOG_LEVEL_*`. | `budget_exceeded` al pasar de 128 líneas o 64 KiB en un manejador. |
 | `console_send` | Escribe un mensaje en la consola tal cual, con sus colores y sin el ID del plugin. El archivo de registro tiene su texto. Para responder a un comando, usa `command_reply`. | Como `log`, y `bad_argument` si no es un componente de texto. |

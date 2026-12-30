@@ -47,6 +47,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `has_feature` | 宿主是否提供某项功能，如 `FEATURE_ASYNC_IO`。 | |
 | `has_capability` | 插件是否获授予某项能力，如 `CAP_FILES`。 | |
 | `plugin_limits` | 插件可以拥有多少内存，以及一次调用可以使用多少栈，均以字节计。原生插件的栈为 0。 | |
+| `late_mark` | 让服务器在一次调用用完时间后标记插件内存中的一个数，使插件可以自行结束该次调用。适用于为 Paper 制作且拥有 `hold_tick` 的 WebAssembly 插件。 | 其他插件得到 `unsupported`。 |
 | `last_error` | 本处理函数中上一次失败调用的原因（文字），或空字符串。 | |
 | `log` | 以某个 `LOG_LEVEL_*` 级别，在插件 ID 下向服务器日志写入一行。 | 单个处理函数中超过 128 行或 64 KiB 时返回 `budget_exceeded`。 |
 | `console_send` | 把一条消息原样写到控制台，包括颜色，前面没有插件 ID。日志文件只有其文本。回答命令请用 `command_reply`。 | 与 `log` 相同；不是文本组件时返回 `bad_argument`。 |

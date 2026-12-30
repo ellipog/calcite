@@ -47,6 +47,7 @@ Funkcja `random_u64` odczytuje wartości ze strumienia, dla którego host wyznac
 | `has_feature` | Czy host oferuje daną możliwość, np. `FEATURE_ASYNC_IO`. | |
 | `has_capability` | Czy wtyczka otrzymała dane uprawnienie, np. `CAP_FILES`. | |
 | `plugin_limits` | Ile pamięci może zająć wtyczka i jaką część stosu może wykorzystać jedno wywołanie. Obie wartości są wyrażone w bajtach. Dla wtyczki natywnej wartość dotycząca stosu wynosi 0. | |
+| `late_mark` | Sprawia, że serwer oznacza liczbę w pamięci wtyczki, gdy wywołanie zużyje swój czas, aby wtyczka mogła sama je zakończyć. Dla wtyczek WebAssembly napisanych dla Paper z uprawnieniem `hold_tick`. | `unsupported` dla każdej innej wtyczki. |
 | `last_error` | Opis przyczyny ostatniego nieudanego wywołania w tej procedurze obsługi lub pusty ciąg znaków. | |
 | `log` | Zapisuje w dzienniku serwera wiersz z identyfikatorem wtyczki na poziomie określonym przez `LOG_LEVEL_*`. | `budget_exceeded` po przekroczeniu 128 wierszy lub 64 KiB w jednej procedurze obsługi. |
 | `console_send` | Zapisuje wiadomość w konsoli bez zmian, razem z kolorami i bez identyfikatora wtyczki. Plik dziennika zawiera jej tekst. Aby odpowiedzieć na polecenie, użyj `command_reply`. | Tak jak `log` oraz `bad_argument`, jeśli nie jest to komponent tekstowy. |

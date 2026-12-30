@@ -258,3 +258,22 @@ int32_t calcite_v1_guards_logins(uint64_t ctx, const uint8_t* name_ptr, size_t n
 | `on` | `bool` | Si los comprueba. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## late_mark
+
+Permite que el plugin termine sus propias llamadas lentas, como hace uno convertido de Java con un error que solo ve esa llamada. Cuando una llamada ha agotado su tiempo, el servidor suma `step` al número de 32 bits que hay en `at` en la memoria del plugin, y lo repite cada cierto tiempo mientras la llamada sigue. El código del plugin mira ese número y termina lo que hace. Una llamada que sigue hasta que los plugins ya no pueden detener más el tick se detiene igualmente para siempre. Se pide una vez, al cargar el plugin. Para un plugin WebAssembly hecho para Paper con `hold_tick`. `unsupported` para cualquier otro.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 1707 | 1.900 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_late_mark(uint64_t ctx, uint64_t at, uint32_t step);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `at` | `u64` | La dirección del número en la memoria del plugin. |
+| `step` | `u32` | Lo que se suma cada vez. |
+
+Devuelve 0 si la operación se completa correctamente.
