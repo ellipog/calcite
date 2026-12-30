@@ -100,6 +100,24 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 
 Jedes Ergebnis von `next()` hat eine Welt, X und Z. `key()` speichert X in den unteren und Z in den oberen 32 Bits. `rewind()` beginnt von vorn. Liefert `stale_handle` für einen Spieler, der gegangen ist oder nach seinem Tod in keiner Welt ist, `out_of_region` für einen in einer anderen Region, `wrong_phase`, solange der Client neu konfiguriert wird oder der Spieler die Welt wechselt, `not_found`, solange die Ansicht während der Aufzeichnung oder Wiedergabe zurückgehalten wird, und `unsupported` in einem Aufruf, der die Verbindung nicht erreicht.
 
+## Rezeptbuch {#recipe-book}
+
+Verwende `RecipeBook.read(ctx, player)` in einem Regions-, Server- oder Live-Aufruf mit Lesezugriff auf die Entität des Spielers. Der Aufruf liest einmal den gesamten Verbund. Dabei gilt die Grenze von 1 MiB für `entity_nbt_read`. Liegt der Verbund schon vor, verwende `RecipeBook.from_nbt(tag)`.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.recipe_book.{RecipeBook}
+
+pub fn highlighted(ctx: RegionCtx, player: Player, id: String) -> bool? ! AbiError {
+    let book = (try RecipeBook.read(ctx, player)) else return none
+    return some(book.highlighted.contains(id))
+}
+```
+
+Fehlt `recipeBook`, ist das Ergebnis `none`. Ein leeres Buch enthält zwei leere Mengen. `known` enthält die erlernten Rezepte und `highlighted` die noch zur Anzeige markierten. Beide behalten die gespeicherte Reihenfolge der IDs mit Namensraum bei. Nach dem Neuladen können in beiden Mengen IDs entfernter Rezepte verbleiben. Ein bekanntes Rezept ist nicht unbedingt herstellbar.
+
+Bei `crafting`, `furnace`, `blast_furnace` und `smoker` geben `open` und `filtering` an, ob der jeweilige Reiter geöffnet ist und ob der Spieler den Filter für herstellbare Rezepte ausgewählt hat.
+
 ## Spielerzustand ändern und Aktionen auslösen {#changing-a-player}
 
 | Aufruf | Wirkung | Fehler |
@@ -123,6 +141,7 @@ Jedes Ergebnis von `next()` hat eine Welt, X und Z. `key()` speichert X in den u
 | `player_set_abilities(player, abilities)` | Ändert die Fähigkeiten und sendet sie an den Client. Benötigt `player_admin`. | `bad_argument` bei einem Flagwert über 15, bei aktivem Flug ohne Flugerlaubnis oder einer Geschwindigkeit außerhalb von 0 bis 1. |
 | `player_kick(player, reason)` | Trennt die Verbindung des Spielers wie `/kick` unter Angabe eines Grundes. Die Trennung wird vorgemerkt. Sobald der aufrufende Handler oder Callback zurückkehrt, wird wie bei `/kick` das Ereignis `"player_kick"` ausgelöst. Bei einem Abbruch bleibt der Spieler hier. Das Ergebnis erfährst du im eigenen `"player_kick"`-Handler. Benötigt `player_admin`. | `bad_argument` oder `bad_layout`, wenn der Grund keine NBT-Textkomponente ist. `denied` in einem Handler für `"player_kick"` oder `"player_transfer"`. `stale_handle`, wenn der Spieler gerade den Server verlässt. |
 | `player_transfer(player, server, port)` | Leitet den Spieler wie `/transfer` an einen anderen Server weiter. Die Weiterleitung wird vorgemerkt. Sobald der aufrufende Handler oder Callback zurückkehrt, wird wie bei `/transfer` das Ereignis `"player_transfer"` ausgelöst. Ein Abbruch verhindert die Weiterleitung. Das Ergebnis erfährst du im eigenen `"player_transfer"`-Handler. Benötigt `player_admin`. | `bad_argument`, wenn `server` leer oder länger als 32767 Byte ist oder der Port außerhalb von 1 bis 65535 liegt. `denied` in einem `"player_transfer"`-Handler. `stale_handle`, wenn der Spieler gerade den Server verlässt. |
+| `player_change_server(player, server)` | Schickt den Spieler über seine bestehende Verbindung auf einen anderen Server des [Netzwerks](../guide/network.md), angegeben mit dessen ID aus `network.toml`. Der Wechsel wird vorgemerkt. Sobald der aufrufende Handler oder Callback zurückkehrt, wird `"player_change_server"` ausgelöst. Ein Abbruch verhindert den Wechsel. Der Spieler spielt hier weiter, bis der andere Server einen Platz für ihn hat. Hat er keinen, bleibt der Spieler und erfährt den Grund im Chat. Benötigt `player_admin`. | `not_found` für einen Server, der nicht zum Netzwerk gehört. `bad_argument` für diesen Server. `denied` in einem `"player_change_server"`- oder `"player_transfer"`-Handler. `stale_handle`, wenn der Spieler gerade den Server verlässt. |
 | `player_connection(player)` | Liefert die Verbindung des Spielers für [eigene Nutzdaten und Rohpakete](raw-packets.md). In Handlern für `player_login` und `configuration_start` funktioniert das auch für den Spieler des Ereignisses, der noch nicht online ist. | `stale_handle`, wenn der Spieler offline ist oder gerade den Server verlässt. |
 | `connection_player(connection)` | Liefert im Netzwerk-Thread umgekehrt den Spieler zur Verbindung des aktuellen Aufrufs, etwa den Absender eigener Nutzdaten. | `wrong_phase` außerhalb eines Netzwerkaufrufs oder bevor die Verbindung die Spielphase erreicht hat. |
 
@@ -232,6 +251,12 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 Fordert das Manifest `session_op` an, erhält das Plugin diese Berechtigung, sofern der Serverbetreiber sie nicht verweigert. Bei `require-trusted-plugins=true` ist ein ausdrücklicher `grant`-Eintrag in `plugins/capabilities.toml` erforderlich, auch für Plugins aus `trusted-plugins`. Siehe [Berechtigungen](capabilities-and-budgets.md#capabilities).
+
+## Vorübergehende Verbündete {#temporary-allies}
+
+Ab API 1.112 kann ein Plugin mit `world_write` für einen Spieler in seiner Region einen Waffenstillstand mit einem Team der Anzeigetafel einrichten. Mit `ctx.player_set_ally_rule(player, "camp:visit", "keepers")` lassen etwa die Wachen einen Gast passieren. Kreaturen und Rüstungsständer des Teams gelten bei Bündnisprüfungen als Verbündete, etwa bei der Zielwahl und bei Schwungangriffen. Die meisten Mobs, die den Spieler schon verfolgen, geben auf. Sie schlagen nicht zurück, wenn der Spieler sie verletzt, und die Haustiere des Spielers sind nicht Teil des Waffenstillstands. Das Team des Spielers, PvP und die Regeln für direkten Schaden bleiben unverändert. Fehlt das Team, greift die Regel erst, wenn ein Team mit diesem Namen existiert.
+
+Verwende einen Schlüssel im Namensraum deines Plugins mit höchstens 128 Byte. Derselbe Schlüssel ersetzt die Regel. Ein Spieler kann vier Regeln gleichzeitig haben, die aller Plugins zusammengezählt. Eine fünfte ergibt `budget_exceeded`. Spätere Versionen können mehr erlauben. `player_ally_rules(player)` liefert deine Regeln als NBT-Compound im Netzwerkformat, zum Beispiel `{"camp:visit": {team: "keepers"}}`, einschließlich ausstehender Änderungen dieses Aufrufs. Spätere Versionen können Felder ergänzen. `player_remove_ally_rule(player, key)` entfernt eine Regel. Scheitert der Aufruf, werden seine Änderungen verworfen. Die Regeln verfallen, wenn der Spieler die Verbindung trennt, das Plugin gestoppt oder neu geladen wird oder der Server neu startet.
 
 ## Titel, Nahrung und Bücher {#titles-food-and-books}
 

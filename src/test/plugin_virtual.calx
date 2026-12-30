@@ -22,7 +22,8 @@ import nbt.tag.{Tag as WireTag}
 import protocol.common.{ClickPayload, ClientboundClearDialog, ClientboundShowDialog, ServerboundCustomClickAction}
 import registry.builtin.{builtin_entries, builtin_names}
 import resources.identifier.{Identifier}
-import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY}
+import plugin.isolation.{Budget}
+import plugin.abi_v1.{CALL_KIND_TASK, SCOPE_GLOBAL, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY}
 import plugin.carry.{Carried}
 import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings}
 import plugin.notices.{why}
@@ -75,8 +76,8 @@ import calcite.{PARTICLE_FLAG_FORCE, REGISTRY_ITEM, REGISTRY_PARTICLE_TYPE, REGI
 import calcite.{GlobalCtx, LOG_LEVEL_INFO}
 import calcite.boss_bars.{BarColor, BarFlags, BarOverlay, BossBar}
 import calcite.items.{edit_item}
-import calcite.maps.{Canvas, Palette, filled_map, map_id, packed, unpack}
-import calcite.attrs.{command, on, on_dialog, plugin}
+import calcite.maps.{Canvas, ColorMatch, Marker, MarkerKind, Palette, Patch, filled_map, map_id, marker_names, packed, send_markers, unpack}
+import calcite.attrs.{command, on, on_dialog, plugin, task}
 import calcite.kit.{Dialog, DialogAnswer, Event, FakeEntity, Particle, Source, Text, from_bytes, log, to_bytes}
 import calcite.scoreboards.{CollisionRule, NameTagVisibility, ScoreFormat, ScoreSlot, ScoreView, Sidebar, SidebarEntry, SidebarRows, TeamView}
 import calcite.dialog_lists.{DialogList, DialogRef, Dialogs}
@@ -105,6 +106,8 @@ pub struct Mirage {
     act: Act
     destroy: Destroy
     paint: Paint
+    detailed: DetailedMap
+    marks: Marks
     clash: Clash
     view: View
     fx: Fx
@@ -761,6 +764,29 @@ pub fn destroy(ctx: RegionCtx, h: String) -> Text {
     }
 }
 
+// Distinct opaque colors across the whole 128 by 128 canvas. The odd stride
+// permutes the 24-bit space, so the per-image cache cannot help here.
+@task
+pub fn detailed_map(ctx: GlobalCtx, rows: List<u8>) ! AbiError {
+    let first = usize(rows[0]) * 128
+    let n = usize(rows[1]) * 128
+    var colors = List<u32>()
+    for i in 0..244 { colors.push((u32.wrap(i) * 0xa3f5d) & 0xffffff) }
+    let palette = try Palette.from_rgb(colors)
+    var pixels = List<u32>()
+    pixels.reserve(n)
+    for i in first..first + n {
+        pixels.push(0xff000000 | (u32.wrap(u64(i) * 0x9e3779) & 0xffffff))
+    }
+    let result = try palette.pack_argb(pixels)
+    assert(result.len() == n)
+    var sum = 0u64
+    for (at, color) in result.enumerate() {
+        sum += u64(first + at + 1) * u64(color)
+    }
+    try log(ctx, LOG_LEVEL_INFO, "map {sum}")
+}
+
 fn map_colors() ! AbiError {
     let bad = AbiError { code: STATUS_BAD_ARGUMENT }
     for byte in 0..248 {
@@ -786,6 +812,101 @@ fn map_colors() ! AbiError {
     assert((try palette.nearest(0xffffff, 127)) == 0)
     assert((try palette.nearest(0xfdfdfd, 128)) == 247)
     assert((try palette.nearest(0x010101)) == 4)
+}
+
+fn map_shades() ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+    var bases = List<u32>()
+    bases.push(0x123456u32)
+    for _ in 0..59 { bases.push(0u32) }
+    let err(short) = Palette.from_bases(bases) else fail bad
+    bases.push(0xffffffu32)
+    let palette = try Palette.from_bases(bases)
+    bases[60] = 0x1000000
+    let err(invalid) = Palette.from_bases(bases) else fail bad
+    bases[60] = 0
+    bases.push(0u32)
+    let err(long) = Palette.from_bases(bases) else fail bad
+    assert(short.code == bad.code and invalid.code == bad.code and long.code == bad.code)
+    for i in 0..4 { assert((try palette.argb(u8.wrap(i))) == 0) }
+    for i in 248..256 {
+        let err(unused) = palette.argb(u8.wrap(i)) else fail bad
+        assert(unused.code == bad.code)
+    }
+    assert((try palette.argb(4)) == 0xff0c243cu32)
+    assert((try palette.argb(5)) == 0xff0f2c4au32)
+    assert((try palette.argb(6)) == 0xff123456u32)
+    assert((try palette.argb(7)) == 0xff091b2du32)
+    assert((try palette.argb(244)) == 0xffb4b4b4u32)
+    assert((try palette.argb(245)) == 0xffdcdcdcu32)
+    assert((try palette.argb(246)) == 0xffffffffu32)
+    assert((try palette.argb(247)) == 0xff878787u32)
+}
+
+fn map_pixels(ctx: RegionCtx, p: Player, canvas: mut Canvas) ! AbiError {
+    try map_shades()
+    let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+    var colors = List<u32>()
+    for _ in 0..244 { colors.push(0u32) }
+    colors[1] = 2
+    let dark = try Palette.from_rgb(colors)
+    // Two distinct colors at the same distance, then a match beyond the
+    // largest possible distance with the fixed weights.
+    assert(dark.nearest_argb(0xff000001, ColorMatch.RedMean) == 4)
+    assert(dark.nearest_argb(0xffffffff, ColorMatch.RedMean) == 5)
+    colors[0] = 0x2020d0
+    colors[1] = 0x1010a0
+    colors[243] = 0xffffff
+    let palette = try Palette.from_rgb(colors)
+    let mode = ColorMatch.RedMean
+    assert((try palette.nearest(0x0000e0)) == 5)
+    assert(palette.nearest_argb(0xff0000e0) == 5)
+    assert(palette.nearest_argb(0xff0000e0, mode) == 4)
+    assert(palette.nearest_argb(0x80000000, mode) == 6)
+    let pixels: List<u32> = [0xff0000e0u32, 0x7fffffff, 0x80ffffff, 0x800000e0, 0x000000e0]
+    assert((try palette.pack_argb(pixels)) == [5u8, 0, 247, 5, 0])
+    assert((try palette.pack_argb(pixels, mode)) == [4u8, 0, 247, 4, 0])
+    let err(huge) = canvas.draw_argb(0, 0, i32.MAX, i32.MAX, [0u32], palette) else fail bad
+    let err(empty) = canvas.draw_argb(0, 0, 0, 1, [], palette) else fail bad
+    let err(short) = canvas.draw_argb(-1, -1, 3, 2, pixels, palette) else fail bad
+    assert(huge.code == bad.code and empty.code == bad.code and short.code == bad.code)
+    assert(not (try canvas.draw_argb(i32.MIN, i32.MAX, 5, 1, pixels, palette)))
+    assert(not (try canvas.draw_argb(i32.MAX, i32.MIN, 1, 5, pixels, palette)))
+    var strip_pixels = List<u32>()
+    strip_pixels.reserve(16385)
+    for _ in 0..16383 { strip_pixels.push(0u32) }
+    strip_pixels.push(0xff0000e0u32)
+    assert(not (try canvas.draw_argb(-16383, 127, 16384, 1, strip_pixels, palette)))
+    assert(canvas.layer_pixel(0, 127) == some(5u8))
+    strip_pixels.push(0u32)
+    let err(many) = canvas.draw_argb(-16383, 127, 16385, 1, strip_pixels, palette) else fail bad
+    let err(over) = palette.pack_argb(strip_pixels) else fail bad
+    assert(many.code == bad.code and over.code == bad.code and canvas.changes() == none)
+    let image: List<u32> = [0u32, 0, 0, 0, 0xff0000e0, 0x7fffffff, 0, 0x80ffffff, 0xff1010a0]
+    assert(try canvas.draw_argb(-1, -1, 3, 3, image, palette, mode))
+    assert(not (try canvas.draw_argb(-1, -1, 3, 3, image, palette, mode)))
+    assert(canvas.base_pixel(1, 0) == some(5u8) and canvas.pixel(1, 0) == some(0u8))
+    let patch = canvas.changes() else fail bad
+    assert(patch.x == 0 and patch.y == 0 and patch.width == 2 and patch.height == 2)
+    assert(patch.colors == [4u8, 0, 247, 5])
+    let exported = try patch.argb(palette)
+    assert(exported == [0xff2020d0u32, 0, 0xffffffff, 0xff1010a0])
+    assert((try palette.pack_argb(exported, mode)) == patch.colors)
+    var wrong = patch.copy()
+    wrong.x = 127
+    let err(bounds) = wrong.argb(palette) else fail bad
+    wrong.x = 0
+    wrong.width = 1
+    let err(size) = wrong.argb(palette) else fail bad
+    wrong.width = 2
+    wrong.colors[3] = 248
+    let err(color) = wrong.argb(palette) else fail bad
+    assert(bounds.code == bad.code and size.code == bad.code and color.code == bad.code)
+    try patch.send(ctx, try ctx.player_connection(p), 300, 4, true)
+    canvas.acknowledge(patch)
+    assert(canvas.changes() == none)
+    assert(try canvas.put(1, 0, none))
+    assert(canvas.pixel(1, 0) == some(5u8))
 }
 
 fn draw_map(ctx: RegionCtx, p: Player) ! AbiError {
@@ -857,6 +978,68 @@ fn draw_map(ctx: RegionCtx, p: Player) ! AbiError {
     assert(canvas.changes() == some(later.copy()))
     canvas.acknowledge(later)
     assert(not (try canvas.put(2, 1, some(247u8))) and canvas.changes() == none)
+    try map_pixels(ctx, p, mut canvas)
+}
+
+fn send_view(ctx: RegionCtx, player: Player, part: String) ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+    let connection = try ctx.player_connection(player)
+    let cross = try MarkerKind.named("minecraft:red_x")
+    let spot = Marker { kind: cross, x: -128, y: 127, rotation: 15, label: some(String("A\u{0}\u{1f9ed}")) }
+    let patch = Patch { x: 125, y: 127, width: 2, height: 1, colors: [4u8, 247] }
+    if part == "route" {
+        let north = Marker { kind: try MarkerKind.named("minecraft:player"), x: 127, y: -128 }
+        try send_markers(ctx, connection, -1, 0, false, [spot, north])
+        try send_markers(ctx, connection, -1, 0, false, [])
+        let ruin = Marker { kind: try MarkerKind.named("minecraft:ocean_ruin_warm"), x: -1, y: 2, label: some(String()) }
+        try patch.send_with_markers(ctx, connection, 300, 4, true, markers: [ruin])
+        try patch.send_with_markers(ctx, connection, 300, 4, true, markers: List<Marker>())
+        try patch.send(ctx, connection, 300, 4, true)
+    } else if part == "types" {
+        var all = List<Marker>()
+        for name in marker_names() {
+            all.push(Marker { kind: try MarkerKind.named(name.copy()), x: 0, y: 0, label: some(name.copy()) })
+        }
+        try send_markers(ctx, connection, 300, 4, true, all)
+    } else if part == "limits" {
+        var full = List<Marker>()
+        let line = "a".repeat(255)
+        for _ in 0..255 { full.push(Marker { kind: cross, x: 0, y: 0, label: some(line.copy()) }) }
+        // 255 * 255 + 508 + 2 = 65535. A zero takes two bytes on the wire.
+        full.push(Marker { kind: cross, x: 0, y: 0, label: some("{"b".repeat(508)}\u{0}") })
+        try send_markers(ctx, connection, 300, 4, true, full)
+        full[255].label = some("{"b".repeat(509)}\u{0}")
+        let err(bytes) = patch.send_with_markers(ctx, connection, 300, 4, true, markers: full.copy()) else fail bad
+        assert(bytes.code == bad.code)
+        full[255].label = none
+        full.push(spot)
+        let err(count) = send_markers(ctx, connection, 300, 4, true, full) else fail bad
+        assert(count.code == bad.code)
+    } else {
+        for name in ["other:player", "minecraft:unknown", "player", ""] {
+            let err(kind) = MarkerKind.named(String(name)) else fail bad
+            assert(kind.code == bad.code)
+        }
+        for (x, y, rotation) in [(-129, 0, 0), (128, 0, 0), (0, -129, 0), (0, 128, 0), (0, 0, -1), (0, 0, 16)] {
+            let wrong = Marker { kind: cross, x: x, y: y, rotation: rotation }
+            let err(position) = send_markers(ctx, connection, 300, 4, true, [spot.copy(), wrong]) else fail bad
+            assert(position.code == bad.code)
+        }
+        let err(scale) = send_markers(ctx, connection, 300, 5, false, []) else fail bad
+        var broken = patch.copy()
+        broken.colors[1] = 248
+        let err(color) = broken.send_with_markers(ctx, connection, 300, 4, true, markers: [spot]) else fail bad
+        assert(scale.code == bad.code and color.code == bad.code)
+    }
+}
+
+@command("vmarks")
+pub fn marks(ctx: RegionCtx, src: Source, part: String) -> Text {
+    let player = src.player() else return Text.plain("no player")
+    return match send_view(ctx, player, part) {
+        ok => Text.plain("done"),
+        err(e) => Text.plain("error {e.code}"),
+    }
 }
 
 @command("vpaint")
@@ -1001,7 +1184,7 @@ pub fn crash(ctx: RegionCtx) {
 
 const WITNESS: str = #"
 import calcite.{AbiError, RegionCtx, STATUS_MISSING_CAPABILITY}
-import calcite.maps.{Patch}
+import calcite.maps.{Patch, send_markers}
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event}
 
@@ -1017,6 +1200,8 @@ pub fn denied(ctx: RegionCtx, e: Event) ! AbiError {
     let patch = Patch { x: 0, y: 0, width: 1, height: 1, colors: [4u8] }
     let err(reason) = patch.send(ctx, connection, 300, 0, false) else panic("map update without raw_packets")
     assert(reason.code == STATUS_MISSING_CAPABILITY)
+    let err(clear) = send_markers(ctx, connection, 300, 0, false, []) else panic("markers without raw_packets")
+    assert(clear.code == STATUS_MISSING_CAPABILITY)
 }
 
 @on("virtual_interact")
@@ -1034,11 +1219,11 @@ fn check(okay: bool, reason: String) {
 }
 
 // The server, its plugins in `dir`, on a world of its own, Wasmtime on where `wasm`.
-fn host_for(dir: String, wasm: bool, carried: own Carried?, replays: bool = false) -> PluginHost {
+fn host_for(dir: String, wasm: bool, carried: own Carried?, replays: bool = false, ordinary_budget: bool = false) -> PluginHost {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String(ID), String("witness")], fault_limit: 1 }
     settings.carried = carried
     settings.replays = replays
-    settings.budgets.tick_ms = 5000
+    if not ordinary_budget { settings.budgets.tick_ms = 5000 }
     if wasm {
         settings.wasm = some(WasmConfig { allow_download: true })
     }
@@ -1513,6 +1698,82 @@ fn wasmtime() -> bool {
     }
 }
 
+fn marker_packets(rig: mut Rig, viewer: usize, other: usize, part: str) -> List<List<u8>> {
+    let (start, unseen) = (mark(rig, viewer), mark(rig, other))
+    done(mut rig, viewer, "mirage:vmarks {part}")
+    rig.tick_n(2)
+    let packet_id = ClientboundMapItemData.id(State.Play)
+    check(not ids_since(rig, other, unseen).contains(packet_id), "map markers leaked to the other viewer")
+    var out = List<List<u8>>()
+    let messages = rig.clients[viewer].play_bytes.copy()!
+    for i in start..messages.len() {
+        let (id, body) = messages[i]
+        if id == packet_id { out.push(body.copy()) }
+    }
+    return out
+}
+
+fn read_map(body: List<u8>) -> ClientboundMapItemData {
+    var r = Reader.new(body.copy())
+    let msg = ClientboundMapItemData.read(mut r)!
+    check(r.left() == 0, "trailing bytes in the map update")
+    return msg
+}
+
+fn marker_views(rig: mut Rig, steve: usize, alex: usize) {
+    let packets = marker_packets(mut rig, steve, alex, "route")
+    check(packets.len() == 5, "wrong number of map updates")
+    // Signed map ID, both coordinate limits, a literal component containing
+    // a zero and a surrogate pair, a second marker without a name, no pixels.
+    let expected: List<u8> = [
+        255, 255, 255, 255, 15, 0, 0, 1, 2, 26, 128, 127, 15, 1, 8, 0, 9,
+        65, 192, 128, 237, 160, 190, 237, 183, 173, 0, 127, 128, 0, 0, 0,
+    ]
+    check(packets[0] == expected, "wrong marker bytes")
+    let first = read_map(packets[0])
+    check(first.map == -1 and first.scale == 0 and not first.locked and first.patch.width == 0, "markers changed pixels")
+    let pair = first.decorations.shown else panic("no decorations")
+    check(pair.len() == 2 and pair[0].kind == 26 and pair[0].x == -128 and pair[0].y == 127 and pair[0].rot == 15, "first marker")
+    check(pair[0].name!.to_nbt() == WireTag.Str(String("A\u{0}\u{1f9ed}")), "marker label")
+    check(pair[1].kind == 0 and pair[1].x == 127 and pair[1].y == -128 and pair[1].name == none, "unnamed marker")
+    let cleared = read_map(packets[1])
+    check(packets[1].len() == 10 and cleared.decorations.shown!.is_empty() and cleared.patch.width == 0, "clear markers alone")
+    for i in 2usize..5 {
+        let msg = read_map(packets[i])
+        check(msg.map == 300 and msg.scale == 4 and msg.locked, "header with markers")
+        let patch = msg.patch
+        check(patch.x == 125 and patch.y == 127 and patch.width == 2 and patch.height == 1 and patch.colors == [4u8, 247], "pixels with markers")
+        if i == 2 {
+            let marks = msg.decorations.shown else panic("missing marker on patch")
+            check(marks.len() == 1 and marks[0].kind == 39 and marks[0].x == -1 and marks[0].y == 2 and marks[0].rot == 0, "combined marker")
+            check(marks[0].name!.to_nbt() == WireTag.Str(String()), "empty label omitted")
+        } else if i == 3 {
+            check(msg.decorations.shown!.is_empty(), "patch did not clear markers")
+        } else {
+            check(msg.decorations.shown == none, "default patch did not preserve markers")
+        }
+    }
+
+    let all = marker_packets(mut rig, alex, steve, "types")
+    check(all.len() == 1, "expected one marker registry packet")
+    let markers = read_map(all[0]).decorations.shown else panic("missing marker types")
+    var names = List<String>()
+    for (i, registry) in builtin_names().enumerate() {
+        if registry == "map_decoration_type" { names = builtin_entries(i) }
+    }
+    check(markers.len() == 40 and markers.len() == names.len(), "marker registry size")
+    for (i, marker) in markers.enumerate() {
+        check(marker.kind == i32.wrap(i) and marker.name!.to_nbt() == WireTag.Str("minecraft:{names[i]}"), "wrong marker at {i}")
+    }
+    check(marker_packets(mut rig, alex, steve, "bad").is_empty(), "invalid markers queued a packet")
+    let limits = marker_packets(mut rig, steve, alex, "limits")
+    check(limits.len() == 1 and limits[0].len() == 67591, "marker count or byte limit")
+    let full = read_map(limits[0])
+    let shown = full.decorations.shown else panic("missing full marker list")
+    check(shown.len() == 256 and full.patch.width == 0, "maximum marker count")
+    check(shown[255].name!.to_nbt() == WireTag.Str("{"b".repeat(508)}\u{0}"), "marker label truncated")
+}
+
 fn map_view(rig: mut Rig, steve: usize, alex: usize) {
     let (a, b) = (mark(rig, steve), mark(rig, alex))
     done(mut rig, steve, String("mirage:vpaint"))
@@ -1535,12 +1796,14 @@ fn map_view(rig: mut Rig, steve: usize, alex: usize) {
             check(patch.x == 0 and patch.y == 0, "full map origin")
             check(patch.width == 128 and patch.height == 128 and patch.colors.len() == 16384, "missing full map")
             check(patch.colors[0] == 5 and patch.colors[16381] == 5 and patch.colors[16382] == 3 and patch.colors[16383] == 3, "clipped bottom row")
-        } else {
+        } else if updates == 2 {
             check(patch.x == 0 and patch.y == 0 and patch.width == 3 and patch.height == 2 and patch.colors == [9u8, 10, 5, 11, 5, 247], "the changed map rectangle")
+        } else {
+            check(patch.x == 0 and patch.y == 0 and patch.width == 2 and patch.height == 2 and patch.colors == [4u8, 0, 247, 5], "the clipped ARGB map rectangle")
         }
         updates += 1
     }
-    check(updates == 3, "expected the corner, a full map and one patch, got {updates}")
+    check(updates == 4, "expected the corner, a full map and two patches, got {updates}")
 }
 
 fn virtual_view(rig: mut Rig, steve: usize, alex: usize) {
@@ -1915,6 +2178,35 @@ fn dialog_logs(rig: mut Rig) -> List<String> {
     return out
 }
 
+// Check the whole image at the default Wasm tick budget. Count the color
+// at every position, including the boundary between successive strips.
+fn detailed_image(dir: String) {
+    var host = host_for(dir.copy(), true, none, ordinary_budget: true)
+    let at = host.find(ID) else panic("missing mirage")
+    let callback = 1287536887u64 // @task detailed_map
+    var sum = 0u64
+    for strip in 0..32 {
+        host.new_tick()
+        let call = host.call(at, "task", SCOPE_GLOBAL, Budget.Tick, CALL_KIND_TASK, callback, [u8.wrap(strip * 4), 4])
+        assert(call.fault == none and call.status == some(0), "failed to draw strip {strip}")
+        var found = false
+        for notice in host.take_notices() {
+            if let Notice.Log(id, _, line) = notice {
+                if id == ID and line.starts_with("map ") {
+                    assert(not found)
+                    let parts = line.split(" ")
+                    sum += u64.parse(parts[1].copy())!
+                    found = true
+                }
+            }
+        }
+        assert(found)
+    }
+    host.shutdown()
+    // Reference result from checking every swatch in order for every pixel.
+    assert(sum == 16827241889u64)
+}
+
 fn exercise(dir: String, runtime: String) {
     let wasm = runtime == "wasm"
     if wasm and not wasmtime() {
@@ -1923,6 +2215,7 @@ fn exercise(dir: String, runtime: String) {
     }
     let workers = case_workers()
     set_workers(workers)
+    if wasm and workers == 1 { detailed_image(dir.copy()) }
     var rig = started(dir.copy(), "world-{runtime}-{workers}", wasm)
     check(rig.server.driver.value!.host.plugins[0].runtime == runtime, "mirage isn't on {runtime}")
     let witness = rig.server.driver.value!.host.find("witness") else panic("the other subscriber didn't load")
@@ -1932,6 +2225,7 @@ fn exercise(dir: String, runtime: String) {
     let steve = joined(mut rig, "Steve")
     let alex = joined(mut rig, "Alex")
     map_view(mut rig, steve, alex)
+    marker_views(mut rig, steve, alex)
     virtual_view(mut rig, steve, alex)
     particles(mut rig, steve, alex)
     _ = shows(mut rig, steve, alex)

@@ -121,6 +121,16 @@ form.number("count", "How many", 1.0, 64.0, step: 1.0)
 form.checkbox("gift", "Wrap it")
 ```
 
+### Okna dialogowe na ekranie pauzy {#pause-screen-dialogs}
+
+`pause_dialog_set(dialog)` dodaje na ekranie Esc graczy przycisk, który otwiera okno dialogowe twojej wtyczki, a `dialog_show(player, dialog)` od razu pokazuje graczowi okno. Obie przyjmują okno w takiej postaci, jaką ma w paczce danych, jako NBT, i wymagają `virtual`. Klient sam wykonuje to, co zapisano w przyciskach, na przykład polecenie jako gracz, więc żadna procedura `@on_dialog` nie jest wywoływana.
+
+- `pause_dialog_set` działa dla graczy, którzy dołączą od tej chwili. Wywołaj ją w `"server_started"`, zanim ktokolwiek może dołączyć, oraz w `@on_reload`, ponieważ przeładowanie na żywo usuwa okno. Pusta wartość też je usuwa.
+- Tekst przycisku to `external_title` okna. Jego `title` widnieje nad oknem.
+- Obie zwracają `bad_argument` dla okna, którego vanilla nie potrafi odczytać. `pause_dialog_set` zwraca `wrong_phase` podczas uruchamiania serwera.
+
+[Przykład Servers](../../plugins/samples/README.md#servers) używa obu.
+
 ## Kamera i granica świata {#camera-and-border}
 
 Dla kamery podaj `world`, `pos` (trzy liczby typu Double) i opcjonalnie `rotation` (obrót w poziomie i w pionie, dwie liczby typu Float). Kamera musi się znajdować w świecie gracza, w jego zasięgu i w chunku, który klient już otrzymał. Dla granicy świata możesz podać `center` (dwie liczby typu Double), `size` (Double), `warning_blocks` i `warning_time` (nieujemne liczby całkowite, czas w sekundach). Pominięte pola przyjmują domyślne wartości z podstawowej wersji gry. Pierwszeństwo ma obiekt o najwyższym uchwycie. Po jego ukryciu serwer przywraca widok z kolejnego obiektu lub domyślny widok gry. Rzeczywista granica świata pozostaje bez zmian.

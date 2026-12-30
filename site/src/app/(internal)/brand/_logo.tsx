@@ -7,7 +7,9 @@ import { Sub } from '@/components/ui/sub';
 import { bayerFor, ordered, rank, toBits } from '@/lib/dither/bayer';
 import { canvasOf, painter, surface } from '@/lib/dither/canvas';
 import { cellsFor, leafTones, MARK, markBits, markLeaves, treeTo } from '@/lib/dither/mark';
-import { clamp01, INK, PAPER, smoothstep } from '@/lib/dither/math';
+import { live, theme } from '@/lib/dither/ink';
+import { clamp01, smoothstep } from '@/lib/dither/math';
+import { useTheme } from '@/lib/theme';
 import { useSized, useSteps } from '@/lib/dither/motion';
 import { wordMask } from '@/lib/brand/files';
 import { Cap, Section, Wm } from './_parts';
@@ -163,16 +165,16 @@ function Construction() {
 		c.width = c.height = D * n + 1;
 		c.style.width = c.style.height = (D * n + 1) / dpr + 'px';
 		const g = c.getContext('2d')!;
-		g.fillStyle = PAPER;
+		g.fillStyle = live().paper;
 		g.fillRect(0, 0, c.width, c.height);
-		g.fillStyle = INK;
+		g.fillStyle = live().ink;
 		for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) if (b[y * n + x]) g.fillRect(x * D + 1, y * D + 1, D - 1, D - 1);
 		for (let i = 0; i <= n; i += 8)
 			for (let j = 0; j <= D * n; j += 3) {
 				g.fillRect(i * D, j, 1, 1);
 				g.fillRect(j, i * D, 1, 1);
 			}
-		g.strokeStyle = INK;
+		g.strokeStyle = live().ink;
 		g.lineWidth = Math.max(1, Math.round(dpr));
 		g.setLineDash([4 * dpr, 4 * dpr]);
 		g.strokeRect(ml.p * D + 0.5, ml.p * D + 0.5, ml.S * D, ml.S * D);
@@ -181,10 +183,10 @@ function Construction() {
 		g.arc(ml.cx * D, ml.cy * D, ml.r * D, 0, Math.PI * 2);
 		g.stroke();
 		const q = Math.round(2.5 * D);
-		g.fillStyle = PAPER;
+		g.fillStyle = live().paper;
 		g.fillRect(ml.cx * D - q / 2, ml.cy * D - q / 2, q, q);
 		g.strokeRect(Math.round(ml.cx * D - q / 2) + 0.5, Math.round(ml.cy * D - q / 2) + 0.5, q, q);
-	});
+	}, [useTheme()]);
 	const key: [string, string, string][] = [
 		['tint-100', 'in view', 'Solid. The square is wholly inside the circle.'],
 		['tint-50', 'edge', '32 / 64. The circle still crosses it at the smallest size.'],
@@ -232,7 +234,7 @@ function Dissolve() {
 const R8 = rank(8);
 function patternOf(g: CanvasRenderingContext2D, p: number) {
 	const c = canvasOf(8, 8), t = c.getContext('2d')!, k = Math.round((p * 64) / 100);
-	t.fillStyle = INK;
+	t.fillStyle = live().ink;
 	for (let i = 0; i < 64; i++) if (R8[i] < k) t.fillRect(i % 8, i >> 3, 1, 1);
 	return g.createPattern(c, 'repeat')!;
 }
@@ -244,7 +246,7 @@ function LeafCanvas({ fill }: { fill: (g: CanvasRenderingContext2D, x: number, y
 		const g = c.getContext('2d')!;
 		g.setTransform(dpr, 0, 0, dpr, 0, 0);
 		for (const l of ml.leaves) fill(g, (l.x + ml.gap) * k, (l.y + ml.gap) * k, (l.s - ml.gap) * k, l.zone);
-	});
+	}, [useTheme()]);
 	return <canvas ref={ref} style={{ width: 96, height: 96 }} />;
 }
 function Circle() {
@@ -252,11 +254,11 @@ function Circle() {
 	useSized(ref, () => {
 		const c = ref.current!, g = c.getContext('2d')!;
 		c.width = c.height = 192;
-		g.fillStyle = INK;
+		g.fillStyle = live().ink;
 		g.beginPath();
 		g.arc(86, 88, 74, 0, Math.PI * 2);
 		g.fill();
-	});
+	}, [useTheme()]);
 	return <canvas ref={ref} style={{ width: 96, height: 96 }} />;
 }
 function Misuse() {
@@ -268,7 +270,7 @@ function Misuse() {
 			<LeafCanvas
 				key="3"
 				fill={(g, x, y, s, z) => {
-					g.fillStyle = z === 'in' ? INK : patternOf(g, z === 'edge' ? 50 : 12);
+					g.fillStyle = z === 'in' ? live().ink : patternOf(g, z === 'edge' ? 50 : 12);
 					g.beginPath();
 					g.roundRect(x, y, s, s, Math.min(4, s / 3));
 					g.fill();
@@ -280,7 +282,7 @@ function Misuse() {
 			<LeafCanvas
 				key="4"
 				fill={(g, x, y, s, z) => {
-					g.fillStyle = z === 'in' ? INK : z === 'edge' ? '#8C9CE8' : '#DDE2F8';
+					g.fillStyle = z === 'in' ? live().ink : z === 'edge' ? (theme() === 'dark' ? '#4D598D' : '#8C9CE8') : theme() === 'dark' ? '#1B2245' : '#DDE2F8';
 					g.fillRect(x, y, s, s);
 				}}
 			/>,

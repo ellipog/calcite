@@ -380,7 +380,7 @@ What the server calls a live instance for, beside the calls every plugin gets.
 | `map_mark_check` | 46 | A map someone carries in a hand was drawn anew where one of the plugin's marks is, `checkBanners`: the plugin may change it with `live_map_mark` or take it off with `live_map_unmark` where what it stood for isn't there any more. It comes by the column of blocks the mark was put at, soon after that's drawn, for a map that isn't locked and in a dimension without a ceiling. Input: the world's handle as a little-endian `u64`, the map's ID as a little-endian `i32`, the mark's key with its length before it as a little-endian `u32`, then its data. No answer. |
 | `container_fits` | 60 | `container_may` for a stack to put, asked once for every slot: which of those `container_read` gives the stack may go into, by `canPlaceItem` and `canPlaceItemThroughFace`. Input as for `container_read`, then the stack. Answer the byte 1, then the numbers of those slots as little-endian `u32`s in any order, none where it goes into none. Leave out a slot with no room for it now, which nothing would go into anyway: a hopper asks this first, and reads the container only where there's a slot. Where the block is no container at that side, answer the byte 1 alone. A plugin that answers nothing, or 0, is asked `container_may` for each slot instead from then on, till its instance starts anew, so answer it for all of the plugin's containers or for none. |
 | `storage_read` | 61 | Another plugin's live instance reads the resource storage of the plugin's block whose definition has `storage`, with `live_storage_read`. Input: the world's handle as a little-endian `u64`, X, Y and Z as little-endian `i32`s, the block state as a little-endian `u32`, the side as a little-endian `u32` (6 where none is named), and the resource kind as a little-endian `u32` (`StorageKind`). Answer nothing where the block has no storage of that kind at that side, else the byte 1, then each view with its length before it as a little-endian `u32`: its variant's length as a little-endian `u32`, the variant, and its amount and capacity as little-endian `i64`s. A variant is empty for no resource, and always for energy; otherwise it is the resource's runtime ID as a little-endian `u32` followed, where it has components, by a nameless binary NBT compound. Amounts are item counts, fluid droplets (81000 to a bucket), or energy units. Every view, including empty ones, carries its capacity. |
-| `storage_move` | 62 | Another plugin's live instance puts a resource into, or takes it out of, the plugin's block whose definition has `storage`, with `live_storage_move`. Input as for `storage_read`, then the most to move as a little-endian `i64`, 1 to take or 0 to put as a little-endian `u32`, 1 to only report how much would move or 0 to move it as a little-endian `u32`, and the variant: as in `storage_read`, and empty only for energy. Only the same resource and components move. Compare components as NBT and not byte by byte, as their keys come in any order. Without components there's no compound, and an empty one isn't valid. Answer the amount moved, or that would move, as a little-endian `i64`. Change nothing when the simulate flag is 1. Check first and write last: a caller gets `not_found` when this call fails, even if the resource moved before that. |
+| `storage_move` | 62 | Another plugin's live instance puts a resource into, or takes it out of, the plugin's block whose definition has `storage`, with `live_storage_move`. Input as for `storage_read`, then the most to move as a little-endian `i64`, 1 to take or 0 to put as a little-endian `u32`, 1 to only report how much would move or 0 to move it as a little-endian `u32`, and the variant: as in `storage_read`, and empty only for energy. Only the same resource and components move. Compare components as NBT and not byte by byte, as their keys come in any order. Without components there's no compound, and an empty one isn't valid. Answer the amount moved, or that would move, as a little-endian `i64`. Change nothing when the simulate flag is 1. Check first and write last: a caller gets `service_failed` when this call fails, even if the resource moved before that. Answer 0 where nothing moves: no answer to a real move counts as a failure. |
 
 ### LiveWatch
 
@@ -666,6 +666,17 @@ Why an entity spawned.
 | `conversion` | 8 | Another entity converting, such as a zombie villager curing. |
 | `other` | 9 | Anything else, such as a drop, a projectile, a falling block, a golem that's built or a raid. |
 
+### OrbSource
+
+The award that created an experience orb. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `bottle` | 0 | An experience bottle broke. |
+| `trade` | 1 | A merchant rewarded a trade. |
+| `breeding` | 2 | Animals bred. |
+| `fishing` | 3 | A player reeled in a catch. |
+
 ### WorldgenStage
 
 The chunk generation stages a worldgen provider can replace or wrap.
@@ -678,6 +689,7 @@ The chunk generation stages a worldgen provider can replace or wrap.
 | `surface_and_carvers` | 3 | Applies the fused surface rules and carves caves and canyons. Value 4 is not a separate stage. |
 | `features` | 5 | Places features and structure pieces. |
 | `initial_mobs` | 6 | Spawns the chunk's first mobs. A wrapper can keep or suppress vanilla spawning and add entities, but cannot inspect or rewrite vanilla's mobs. |
+| `complete` | 9 | Makes one independent chunk on air, including its biomes and features. Only in the fresh worlds of the generator tools with the `complete_worldgen` feature. Calcite computes heightmaps. The tools skip vanilla initial spawning and compare entities supplied by the generator. |
 
 ### PathType
 
@@ -955,7 +967,7 @@ What moves an entity, `MoverType`.
 
 ### LiveField
 
-A number of an entity's that `live_entity_set` sets. One that says whether something is so is 0 or 1. Distances are in blocks.
+A numeric field of an entity. Flags are 0 or 1. Distances are in blocks.
 
 | Value | Number | Means |
 | --- | --- | --- |
@@ -997,6 +1009,9 @@ A number of an entity's that `live_entity_set` sets. One that says whether somet
 | `damage_cooldown` | 80 | For how many more ticks a living entity takes only the damage past what last hurt it, `damageCooldownTime`: it counts while it's over 10. |
 | `needs_sync` | 81 | Whether its place and motion are sent at its next update, `needsSync`, though it may not be due one. |
 | `fishing_max_distance` | 82 | How far this fishing hook may be from its owner, in blocks, above 0 and up to 512. It starts at 32. The next tick or reel checks the new limit. |
+| `air_drag` | 83 | Read only. The fraction of vertical velocity kept in air, including the current drag modifier for living entities. |
+| `default_gravity` | 84 | Read only. Gravity in blocks per tick squared, whether or not it's turned off. Includes current attribute modifiers and a minecart's lower gravity in water. |
+| `gravity` | 85 | Read only. The same number, or 0 while gravity is turned off. Effects such as slow falling aren't included. |
 
 ### LiveSlot
 
@@ -1101,6 +1116,63 @@ What has become of a raider's raid.
 | `victory` | 2 | The players won. |
 | `loss` | 3 | The raiders won. |
 | `stopped` | 4 | Called off. |
+
+### QuitCause
+
+Why a player left.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `disconnected` | 0 | The connection closed from the other end or no more specific cause is known. |
+| `kicked` | 1 | A kick, ban or removal from the allowed list ended the session. |
+| `timed_out` | 2 | The read or keep-alive deadline expired. |
+| `fault` | 3 | Reading, handling or encoding a packet failed. |
+| `server` | 4 | The server ended the session for another reason, such as too many messages. |
+| `transferred` | 5 | The gate released the player to another server. |
+| `replaced` | 6 | The same account logged in again, here or on another server of the network. |
+| `idle` | 7 | The player did nothing for longer than the server allows. |
+
+### FishingHookProgress
+
+A change while a fishing hook bobs in water. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `lured` | 0 | A fish starts approaching the hook. |
+| `bite` | 1 | A fish bites. The angler can reel it in. |
+| `missed` | 2 | The bite expired before the angler reeled in. |
+
+### HealSource
+
+What restores health in `entity_heal`. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `regeneration` | 0 | The Regeneration effect heals the entity. |
+| `passive` | 1 | A mob recovers health on its own. |
+| `wither_spawn` | 2 | A wither heals as it spawns. |
+| `instant_effect` | 3 | An instant effect restores health. |
+| `peaceful` | 4 | Peaceful difficulty restores a player's health. |
+| `food` | 5 | A player heals from food or saturation. |
+| `interaction` | 6 | A player feeds or repairs a mob. |
+| `wither_skull` | 7 | A wither skull kills an entity and heals its shooter. |
+
+### LiveExplodeFlag
+
+What the `flags` of `live_explode_with_source` are made of. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `include_source` | 1 | The blast can hurt and push its source too. The usual protections apply. |
+
+### PauseHold
+
+The two special values for `ticks` in `server_pause_hold`.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `release` | 0 | Ends this plugin's hold. |
+| `until_released` | 4294967295 | Holds until the plugin releases it. |
 
 ## Layouts
 
@@ -1902,7 +1974,7 @@ What `data_folder_stat` found. 24 bytes, aligned to 8.
 
 ### GameEventInfo
 
-How the server notifies listeners of a built-in game event. 8 bytes, aligned to 4.
+How the server notifies listeners of a game event. 8 bytes, aligned to 4.
 
 | Field | Type | Offset | Means |
 | --- | --- | --- | --- |
