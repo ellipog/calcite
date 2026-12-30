@@ -261,7 +261,7 @@ Un jugador rompió un bloque. Cancelar conserva el bloque. No se puede cancelar 
 
 ## block_place
 
-Un jugador está colocando un bloque. Se dispara antes de que el servidor escriba el bloque o gaste el objeto, así que cancelar deja sin cambios el mundo y la pila que tiene en la mano.
+Un jugador está colocando un bloque. Se dispara antes de que el servidor escriba el bloque o gaste el objeto, así que cancelar deja sin cambios el mundo y la pila que tiene en la mano. Un plugin con `follows = "paper"` también lo recibe cuando un jugador cambia un bloque al usar un objeto en él, como al encender una vela. Ningún otro plugin lo recibe entonces.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |

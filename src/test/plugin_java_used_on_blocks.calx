@@ -1,0 +1,170 @@
+/// What a converted plugin hears as a player lights something by hand, on a live server beside one of Calcite's own (CAL-2839). On Paper two
+/// events ask for the same thing: one before it's done, and `BlockPlaceEvent` once it's been heard, with the block as it is by then. A plugin that
+/// guards a claim may listen to only one of them, as GriefPrevention does to the second for a fire charge. Each is refused by itself here, as
+/// recorded on Paper 26.4.1 (rounds 165, 167 and 173). Calcite's own never hears of `block_place` there.
+module test.plugin_java_used_on_blocks
+
+import protocol.play.{ON_GROUND, ServerboundMovePlayerRot, ServerboundUseItemOn}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import test.support.plugin_fixture.{build_plugin}
+import world.pos.{BlockPos}
+
+const USED: str = #"
+field String way
+enable
+  way = "looks"
+command does
+  way = Arrays.asList(args).get(0) as String
+on BlockIgniteEvent
+  log "lights", e.getPlayer().getName(), e.getBlock().getType()
+  if way.equals("first")
+    e.setCancelled(true)
+  end
+on BlockPlaceEvent
+  log "places", e.getPlayer().getName(), e.getBlock().getType(), "against", e.getBlockAgainst().getType(), "was", e.getBlockReplacedState().getType(), e.getItemInHand().getType(), e.getItemInHand().getAmount(), e.getHand(), e.canBuild()
+  if way.equals("second")
+    e.setCancelled(true)
+  end
+  if way.equals("meddles")
+    e.getPlayer().getWorld().getBlockAt(6, -60, 0).setType(Material.STONE)
+    (e.getPlayer().getInventory() as PlayerInventory).setItemInMainHand(new ItemStack(Material.STICK, 7))
+  end
+"#
+
+const NATIVE: str = ##"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "native", api: "1.900")
+pub struct NativeOne {
+    placed: Placed
+}
+
+@on("block_place")
+pub fn placed(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
+    try ctx.log(LOG_LEVEL_INFO, "places {pos[0]} {pos[1]} {pos[2]}")
+}
+"##
+
+struct Scene {
+    s: Server
+    ann: usize = 0
+    ben: usize = 0
+}
+
+impl Scene {
+    // Ann stands before `block` at 2 -60 0 with `held` in her hand, and `way` is what the plugin does.
+    fn begins(mut self, way: str, block: str, held: String) {
+        self.s.rig.console("does {way}")
+        for l in ["kill @e[type=!player]", "clear Ann", "fill 0 -60 -2 8 -56 4 air", "fill 0 -61 -2 8 -61 4 stone", "tp Ann 0.5 -60 0.5 -90 40", "tp Ben 0.5 -60 3.5 -90 40"] { self.s.rig.console(l) }
+        self.s.rig.console("setblock 2 -60 0 {block}")
+        self.s.rig.console("item replace entity Ann weapon.mainhand with {held}")
+        self.s.rig.tick_n(2)
+        for one in [self.ann, self.ben] { self.s.rig.accept_pending(one) }
+        self.s.rig.send(self.ann, packet(ServerboundMovePlayerRot { y_rot: -90.0f32, x_rot: 40.0f32, flags: ON_GROUND }, State.Play))
+        self.s.rig.tick_n(2)
+        self.s.listen()
+        self.s.log.clear()
+        _ = self.s.sent(self.ben)
+    }
+
+    // Clicks the top of the block. Gives what the plugin logged, what Calcite's own did, and whether Ben heard it.
+    fn uses(mut self) -> (List<String>, List<String>, bool) {
+        self.s.rig.send(self.ann, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 2, y: -60, z: 0 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 1 }, State.Play))
+        self.s.rig.tick_n(2)
+        self.s.listen()
+        let is_heard = self.s.sent(self.ben).any(|p| p.0 == "sound")
+        return (self.by("used"), self.by("native"), is_heard)
+    }
+
+    fn by(self, name: str) -> List<String> {
+        let start = "[{name}] "
+        return self.s.log.filter(|l| l.starts_with(start)).map(|l| l.trim_prefix(start).copy())
+    }
+
+    fn is_so(mut self, what: String, asked: String) {
+        let said = answer_fast(mut self.s.rig, "execute if {asked}")
+        self.s.want(said.contains("passed"), "{what}: not so that {asked}: {said}")
+    }
+
+    // Ann sets a fire, and lights a candle, a candle on a cake and a campfire.
+    fn lights(mut self) {
+        for block in ["netherrack", "candle", "candle_cake", "campfire[lit=false]"] {
+            let name = block.split("[")[0].copy()
+            let kind = name.to_upper_root()
+            // Where it's to burn, what's there first, what comes of it, and what the second event has: the block's own for one that's lit.
+            let (y, was, lit, second) = if name == "netherrack" { (-59, String("air"), String("fire"), String("FIRE against NETHERRACK was AIR")) } else { (-60, "{name}[lit=false]", "{name}[lit=true]", "{kind} against {kind} was {kind}") }
+            for tool in ["fire_charge", "flint_and_steel"] {
+                let count = if tool == "fire_charge" { 3 } else { 1 }
+                for way in ["looks", "first", "second"] {
+                    let what = "{name} by {tool}, refused: {way}"
+                    self.begins(way, block, "{tool} {count}")
+                    let (heard, native, is_heard) = self.uses()
+                    var want: List<String> = ["lights Ann {if name == "netherrack" { String("AIR") } else { kind.copy() }}"]
+                    if way != "first" { want.push("places Ann {second} {tool.to_upper_root()} {count} HAND true") }
+                    self.s.want(heard == want, "{what}: {heard}, not {want}")
+                    self.s.want(native.is_empty(), "{what}: Calcite's own plugin heard {native}")
+                    self.is_so(what, "block 2 {y} 0 {if way == "looks" { lit.copy() } else { was.copy() }}")
+                    // Nothing's used up or worn where it stays unlit.
+                    let left = if tool == "fire_charge" { "fire_charge[count={if way == "looks" { 2 } else { 3 }}]" } else { "flint_and_steel[damage={if way == "looks" { 1 } else { 0 }}]" }
+                    self.is_so(what, "items entity Ann weapon.mainhand {left}")
+                    // The first keeps it from being heard, the second doesn't.
+                    if tool == "fire_charge" { self.s.want(is_heard == (way != "first"), "{what}: whether Ben heard it: {is_heard}") }
+                }
+            }
+        }
+    }
+
+    // What the plugin does in the second event stays, and it isn't asked about the same fire again for having written another block.
+    fn meddles(mut self) {
+        self.begins("meddles", "netherrack", String("fire_charge 3"))
+        let (heard, native, _) = self.uses()
+        self.s.want(heard == [String("lights Ann AIR"), String("places Ann FIRE against NETHERRACK was AIR FIRE_CHARGE 3 HAND true")] and native.is_empty(), "a plugin that meddles: {heard}, {native}")
+        for asked in ["block 2 -59 0 fire", "block 6 -60 0 stone", "items entity Ann weapon.mainhand stick[count=7]"] { self.is_so(String("a plugin that meddles"), String(asked)) }
+    }
+
+    // A block that's set down is for everybody, as ever.
+    fn sets_down(mut self) {
+        self.begins("looks", "stone", String("oak_planks 3"))
+        let (heard, native, _) = self.uses()
+        self.s.want(heard == [String("places Ann OAK_PLANKS against STONE was AIR OAK_PLANKS 3 HAND true")] and native == [String("places 2 -59 0")], "a block that's set down: {heard}, {native}")
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Used.jar")
+    write(jar.copy(), plugin_jar("Used", USED))!
+    let made = convert(calx, [jar], join(plugins, "used.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it"), made)
+    assert(build_plugin(dir.copy(), "native", String(NATIVE), "\"events\"", true, "1.900"), "building native needs calx")
+    var t = Scene { s: Server.start(dir.copy(), plugins: 2) }
+    for l in ["gamerule minecraft:spawn_mobs false", "gamerule minecraft:random_tick_speed 0"] { t.s.rig.console(l) }
+    t.ann = t.s.join("Ann")
+    t.ben = t.s.join("Ben")
+    for one in [t.ann, t.ben] { t.s.rig.accept_pending(one) }
+    t.s.rig.console("gamemode survival @a")
+
+    t.sets_down()
+    t.lights()
+    t.meddles()
+    t.s.stop()
+    t.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

@@ -119173,6 +119173,44 @@ impl Network {
         return not outcome.cancelled and not con.closing and not con.gone and player_alive(con) and con.player.dim == d and self.levels[d].read_block(x, y, z) == some(from)
     }
 
+    // Whether the server follows Paper and a plugin made for it listens to `event`.
+    fn papers_hear(self, event: u32) -> bool {
+        if not self.follows_paper() { return false }
+        let d = self.driver.value else return false
+        return d.host.papers_listen(event)
+    }
+
+    // `block_place` of what the player makes of the block at `at` by using what's in their hand `hand` on the block that `c` clicked, as they light
+    // it. Only plugins made for Paper hear of it, whose `BlockPlaceEvent` comes there too, as recorded on Paper 26.4.1 (rounds 167 and 173), as for
+    // Calcite's own it's always been a block that's set down (CAL-2839). The state it gets, or none where it stays as it was.
+    fn use_place_let(mut self, con: mut Connection, hand: i32, c: Placement, at: (i32, i32, i32), state: u32) -> u32? {
+        if self.dry != none or not self.papers_hear(EVENT_BLOCK_PLACE) { return some(state) }
+        let d = con.player.dim
+        let (x, y, z) = at
+        let was = self.levels[d].read_block(x, y, z) else return some(state)
+        if not self.lend_player(con) { return none }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
+        fields.insert(String("pos"), Tag.IntArray([x, y, z]))
+        fields.insert(String("state"), Tag.Int(i32.wrap(state)))
+        fields.insert(String("against"), Tag.IntArray([c.clicked_x, c.clicked_y, c.clicked_z]))
+        fields.insert(String("hand"), Tag.Int(hand))
+        let by = self.levels[d].take_let()
+        if let h = mut self.driver.value { h.host.among = some((EVENT_BLOCK_PLACE, true)) }
+        let outcome = self.slot_event(con.conn.slot(), EVENT_BLOCK_PLACE, fields, sent: true)
+        if let h = mut self.driver.value { h.host.among = none }
+        self.take_lent(mut con, true)
+        if con.closing or con.gone or not player_alive(con) or con.player.dim != d { return none }
+        if outcome.cancelled or self.levels[d].read_block(x, y, z) != some(was) {
+            self.send_inventory(mut con)
+            if let shared = self.levels[d].shared_env() { self.send_block_in(mut con, d, shared.value.facts, x, y, z) }
+            return none
+        }
+        self.levels[d].give_let(by)
+        let now = if let Tag.Int(n) = outcome.field("state") ?? Tag.End { n } else { i32.wrap(state) }
+        return some(self.levels[d].known_state(now, state))
+    }
+
     // `change_let` with the level's entities in.
     fn change_let_here(mut self, d: usize, id: i32, at: (i32, i32, i32), to: u32) -> bool {
         if not self.plugins_listen(EVENT_ENTITY_CHANGE_BLOCK) { return true }
@@ -138630,6 +138668,9 @@ impl Network {
             self.levels[d].play_sound_from_source(String("item.flintandsteel.use"), f64(px) + 0.5, f64(py) + 0.5, f64(pz) + 0.5, 7, 1.0f32, pitch)
             self.send_level_events_with(d, mut con)
         }
+        // A plugin that has it stay unlit here does so once it's been heard, as recorded on Paper 26.4.1 (round 165).
+        let left = self.use_place_let(mut con, hand, c, (px, py, pz), placed) else return false
+        placed = left
         let lent_maps = self.maps_acquire(d)
         _ = self.write_block(d, px, py, pz, placed, if charge { 3 } else { 11 })
         self.maps_release(d, lent_maps)
@@ -138644,8 +138685,9 @@ impl Network {
         self.make_drops_for(mut con)
         self.send_level_events_with(d, mut con)
         if charge {
-            if not con.player.abilities.instabuild {
-                set_held(mut con, hand, shrunk(held.copy(), 1))
+            // What a plugin put in their hand meanwhile stays.
+            if not con.player.abilities.instabuild and still_held(con, hand, held.copy()) != none {
+                consume_held(mut con, hand)
             }
         } else {
             if not lit {

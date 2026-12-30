@@ -261,7 +261,7 @@ Ein Spieler hat einen Block abgebaut. Bei Abbruch bleibt der Block erhalten. Der
 
 ## block_place
 
-Ein Spieler platziert einen Block. Das Ereignis tritt ein, bevor der Server den Block setzt oder den Gegenstand verbraucht. Bei Abbruch bleiben die Welt und der gehaltene Stapel unverändert.
+Ein Spieler platziert einen Block. Das Ereignis tritt ein, bevor der Server den Block setzt oder den Gegenstand verbraucht. Bei Abbruch bleiben die Welt und der gehaltene Stapel unverändert. Ein Plugin mit `follows = "paper"` erhält es auch, wenn ein Spieler einen Block verändert, indem er einen Gegenstand auf ihn anwendet, etwa eine Kerze anzündet. Andere Plugins erhalten es dann nicht.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |

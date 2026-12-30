@@ -261,7 +261,7 @@ En spiller ødela en blokk. Avbryter du, blir blokken stående. Du kan ikke avbr
 
 ## block_place
 
-En spiller er i ferd med å plassere en blokk. Hendelsen utløses før serveren setter blokken eller bruker itemet. Avbryter du, er verdenen og stabelen i hånden uendret.
+En spiller er i ferd med å plassere en blokk. Hendelsen utløses før serveren setter blokken eller bruker itemet. Avbryter du, er verdenen og stabelen i hånden uendret. En plugin med `follows = "paper"` får den også når en spiller endrer en blokk ved å bruke et item på den, som når et lys tennes. Ingen andre plugins får den da.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |

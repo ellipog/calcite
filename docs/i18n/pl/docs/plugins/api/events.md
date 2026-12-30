@@ -261,7 +261,7 @@ Gracz zniszczył blok. Po anulowaniu zdarzenia blok pozostaje na miejscu. Nie mo
 
 ## block_place
 
-Gracz stawia blok. Zdarzenie występuje, zanim serwer zapisze blok lub użyje przedmiotu, więc po anulowaniu świat i trzymany stos pozostają bez zmian.
+Gracz stawia blok. Zdarzenie występuje, zanim serwer zapisze blok lub użyje przedmiotu, więc po anulowaniu świat i trzymany stos pozostają bez zmian. Wtyczka z `follows = "paper"` otrzymuje je także wtedy, gdy gracz zmienia blok, używając na nim przedmiotu, na przykład zapalając świecę. Inne wtyczki wtedy go nie otrzymują.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |

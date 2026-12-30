@@ -261,7 +261,7 @@ A player broke a block. Cancelling keeps the block. A break that updates a block
 
 ## block_place
 
-A player is placing a block. It fires before the server writes the block or uses the item, so cancelling leaves the world and the held stack unchanged.
+A player is placing a block. It fires before the server writes the block or uses the item, so cancelling leaves the world and the held stack unchanged. A plugin with `follows = "paper"` also gets it when a player changes a block by using an item on it, such as lighting a candle. No other plugin does.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |

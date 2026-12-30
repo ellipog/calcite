@@ -261,7 +261,7 @@ En spelare bröt ett block. Att avbryta behåller blocket. Ett brytande som uppd
 
 ## block_place
 
-En spelare håller på att placera ett block. Händelsen utlöses innan servern skriver blocket eller använder föremålet, så att avbryta lämnar världen och den hållna stacken oförändrade.
+En spelare håller på att placera ett block. Händelsen utlöses innan servern skriver blocket eller använder föremålet, så att avbryta lämnar världen och den hållna stacken oförändrade. Ett plugin med `follows = "paper"` får den också när en spelare ändrar ett block genom att använda ett föremål på det, som när ett ljus tänds. Inga andra plugin får den då.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |

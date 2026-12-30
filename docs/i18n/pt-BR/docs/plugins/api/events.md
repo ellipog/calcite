@@ -261,7 +261,7 @@ Um jogador quebrou um bloco. Cancelar mantém o bloco. Não é possível cancela
 
 ## block_place
 
-Um jogador está colocando um bloco. Dispara antes de o servidor gravar o bloco ou usar o item, então cancelar deixa o mundo e a pilha na mão como estavam.
+Um jogador está colocando um bloco. Dispara antes de o servidor gravar o bloco ou usar o item, então cancelar deixa o mundo e a pilha na mão como estavam. Um plugin com `follows = "paper"` também o recebe quando um jogador muda um bloco ao usar um item nele, como ao acender uma vela. Nenhum outro plugin o recebe nesse caso.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
