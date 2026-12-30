@@ -199,7 +199,40 @@ fn store_group(settings: mut Section, name: String, values: Section) -> String !
 }
 ```
 
+`SectionPath` 也可以直接操作你的设置。`section(settings, path)` 查找其下的分节，找不到时返回 `none`。`create` 用另一个分节的值的副本创建分节，传入 `Section.new()` 则创建空分节。`set` 和 `remove` 更改其中的设置，`at` 返回该设置的完整路径，供 `settings` 的其他方法使用，例如 `get_int`、`set_typed` 或 `add_default`。上级分节和所有其他路径会立即看到更改。如果路径不再指向分节，这些调用都会失败。`create` 替换分节后，旧路径指向新的分节。
+
+```calx
+import calcite.configuration.{SavedLocation, Section, SectionPath, quote}
+import std.toml.{Toml}
+
+fn add_arena(settings: mut Section, name: String, exit: SavedLocation) -> SectionPath ! String {
+    let arena = try SectionPath.root().create(mut settings, "arenas.{quote(name)}", try Section.parse("players = 8"))
+    try arena.set(mut settings, "open", Toml.Bool(true))
+    let key = try arena.at(settings, "exit")
+    try settings.set_typed(key, exit)
+    return arena
+}
+```
+
+对于使用其他分隔符的路径，例如命令中的 `groups/north.east`，`SectionPath.split(text, '/')` 按原样读取每个名称。`join('/')` 将它们重新连接，如果名称中含有 `/` 则失败。
+
 `get_bools` 读取布尔值数组，`get_numbers` 读取整数或浮点数数组。只要有一个值类型错误，读取就会失败。`fill_defaults` 补齐现有默认值中缺少的项，包括表内的项，并完整保留已有数组。要叠加多层默认值，请先用优先的一层调用 `set_defaults`，再用下一层调用 `fill_defaults`。`get_defaults()` 返回默认值的独立副本，其中也包括被当前设置覆盖的值。
+
+一个错误的值不必影响其他设置。先设置默认值，再调用 `drop_mistyped()`。它会移除类型与默认值不同的每个设置，使默认值生效，并为每个设置返回一条消息。默认值为浮点数时，也可以使用整数。数组元素的类型必须与默认数组相同。`set_vector` 和 `set_location` 写入浮点数，因此它们的默认值要带小数点，例如 `y = 64.0`。[带类型的设置](#typed-settings)不受检查。没有默认值的设置会保留，文件也不会更改。有些值类型正确但仍会报错，例如超出范围的数字。这时用 `remove` 移除它，再重新读取，即可得到默认值。
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx}
+import calcite.configuration.{Section}
+
+fn checked_settings(ctx: RegionCtx, defaults: Section) -> Section ! AbiError {
+    var settings = try Section.read(ctx)
+    settings.set_defaults(defaults)
+    for problem in settings.drop_mistyped() {
+        try ctx.log(LOG_LEVEL_WARN, "config.toml: {problem}")
+    }
+    return settings
+}
+```
 
 读取混合数组时，`array(path)` 优先选取文件中的整个数组，空数组也一样。键缺失或值的类型不符时，选取默认数组。没有默认数组则返回 `none`。`array_or(path, fallback)` 使用传入的列表代替配置中的默认值，省略时使用 `[]`。`is_array(path)` 检查文件中的值，只有键缺失时才检查默认值。路径无效或穿过标量时仍会报错。
 
@@ -246,6 +279,8 @@ fn destination(settings: Section, name: String) -> NamedLocation? ! String {
 }
 ```
 
+`get_argb` 读取不透明度在前的颜色，因此 `0x80ff0000` 是半透明的红色。`get_uuid` 读取带或不带连字符的 UUID。`get_timestamp` 读取带有 UTC 偏移量的日期和时间，例如 `2027-01-05T18:00:00Z`，并像 `calcite.kit` 中的 `now_millis` 一样返回自 1970 年以来的毫秒数。缺少偏移量时会报错。写入时使用 `set_argb`、`set_uuid` 和 `set_timestamp`。
+
 物品注册表可用后，`settings.get_item(ctx, "reward")` 从一个 SNBT 字符串中读取完整的物品堆。`settings.set_item(ctx, "reward", item)` 会先确认写出并重新读取后物品堆仍保持原样，再修改快照。两者均使用宿主的物品检查，SNBT 文本上限为 2 MiB，且不会更改物品栏。
 
 物品设置缺失时返回 `none`。发生错误时，`String` 类型的错误信息会指出设置路径以及解析或校验失败的原因。容器最多可嵌套 64 层，计数包括整个物品堆的根标签和组件。
@@ -258,6 +293,113 @@ fn set_reward_count(ctx: RegionCtx, settings: mut Section, path: String, count: 
     var item = try settings.get_item(ctx, path) else return
     item.set_amount(count)
     try settings.set_item(ctx, path, item)
+}
+```
+
+`get_text` 从一个 SNBT 字符串中读取文本组件，写法与 `/tellraw` 相同。`set_text` 保存组件的全部内容，包括点击和悬停操作。两者都会由宿主检查内容是否为文本组件，上限与物品堆相同。结果是 NBT，可传给 `player_send` 等调用。纯文本需要自带引号，如 `goodbye` 所示。对于 `<gold>Hello` 这样的[标记](calling-the-host.md#ids-and-text)，请读取字符串并传给 `Text.parse`。
+
+```toml
+welcome = '{text:"Welcome back",color:"gold",hover_event:{action:"show_text",value:"Type /help"}}'
+goodbye = '"See you soon"'
+starter = ['{id:"minecraft:bread",count:16}', '{id:"minecraft:stone_pickaxe"}']
+```
+
+`get_items` 和 `get_texts` 读取由这类字符串组成的数组，`set_items` 和 `set_texts` 写入这样的数组。只要有一个元素无效，整个调用就会失败。错误信息会指出是哪一个，例如第二个元素为 `starter[1]`。`sections(path)` 将表数组中的每个表作为一个分节返回，`set_sections` 则将它们写回，不包含各自的默认值。
+
+`copy_to(mut target, replace)` 将一个分节的值逐表合并到另一个分节。传入 `false` 时保留目标已有的值，传入 `true` 时以复制的值为准。带类型的设置总是整体保留或替换。默认值不会被复制。要将默认值变为显式值，请复制 `get_defaults()` 返回的分节。
+
+对于已保存的记录或消息，`snapshot()` 返回一个包含已设置值的 `SectionSnapshot`。如果某个值无法保留在 TOML 中，例如 2 月 30 日，它会失败，记录保持不变。`section()` 返回这些值以供读取和编辑，不包含默认值。在下面的示例中，每名玩家自己的选择优先于文件中的设置。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.attrs.{Owner, save}
+import calcite.configuration.{Section, SectionSnapshot}
+
+@save(per: Owner.Player)
+pub struct Preferences {
+    pub chosen: SectionSnapshot = SectionSnapshot {}
+}
+
+fn preferences(ctx: RegionCtx, player: Player) -> Section ! AbiError {
+    let saved = try Preferences.of(ctx, player)
+    var settings = saved.chosen.section()
+    settings.set_defaults(try Section.read(ctx))
+    return settings
+}
+
+fn choose(ctx: RegionCtx, player: Player, settings: Section) ! AbiError {
+    let ok(chosen) = settings.snapshot() else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    try Preferences { chosen: chosen }.put(ctx, player)
+}
+```
+
+## 带类型的设置 {#typed-settings}
+
+如果一个设置可能存放不同种类的值，就把类型一起保存。`set_typed` 写入一个带有类型名称的表，`typed` 只按该类型读取值。如果文件中是其他类型或没有值，则在默认值的类型相符时返回默认值，否则返回 `none`。`typed_or(path, fallback)` 使用传入的值代替配置中的默认值。值总是作为整体使用，默认值不会补全其中的单个字段。但 `write_defaults` 会补全，因为它会添加文件中缺少的每个键。`type` 正确但字段无效时会报错。
+
+| 类型 | 文件中的 `type` | 字段 |
+| --- | --- | --- |
+| `SavedLocation` | `location` | `x`、`y` 和 `z`，需要时还有 `world`、`yaw` 和 `pitch` |
+| `Direction` | `direction` | `yaw` 和 `pitch` |
+| `Vec3` | `vector` | `x`、`y` 和 `z` |
+| `Color` | `color` | `argb` |
+| `PlayerRef` | `player` | `uuid` |
+| `SavedItem` | `item` | `snbt` |
+
+```toml
+[arena.exit]
+type = "location"
+world = ""
+x = 0.5
+y = 64
+z = -8.5
+yaw = 90
+
+[arena.owner]
+type = "player"
+uuid = "069a79f4-44e9-4726-a5be-fca90e38aaf5"
+```
+
+`capture(ctx, value)` 创建 `SavedLocation`、`PlayerRef` 或 `SavedItem`，`resolve(ctx)` 则找回原来的对象：已加载的世界、服务器见过的玩家或注册表中的物品。找不到时 `resolve` 会失败。`Direction.toward(vector)` 和 `vector()` 在向量与方向之间转换。空的 `world` 表示没有世界，因此上面的位置解析后世界为 0。请保留这一行，因为缺少 `world` 时 `write_defaults` 会用默认值补上。下面的示例将它放到竞技场所在的世界。
+
+```calx
+import calcite.{AbiError, Location, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{SavedLocation, Section}
+
+fn arena_exit(ctx: RegionCtx, settings: Section, arena: Location) -> Location ! AbiError {
+    let ok(saved) = settings.typed<SavedLocation>("arena.exit") else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    let place = saved else return arena
+    var at = try place.resolve(ctx)
+    if at.world == 0 { at.world = arena.world }
+    return at
+}
+```
+
+要保存自己的类型，请实现 `Setting`，名称以插件 ID 开头。`std.toml` 的 `@toml` 会生成转换代码。`set_typed` 会重新读取该表，如有内容丢失则失败。
+
+```calx
+import calcite.configuration.{Setting}
+import std.toml.{Toml, toml}
+
+@toml
+pub struct Kit {
+    pub cooldown: i64 = 300
+    pub items: List<String> = []
+}
+
+impl Setting for Kit {
+    const TYPE = "kits:kit"
+
+    fn to_setting(self) -> Toml ! String {
+        return self.to_toml()
+    }
+
+    fn from_setting(value: Toml, path: String) -> Kit ! String {
+        return match Kit.from_toml_at(value, path) {
+            ok(kit) => kit,
+            err(e) => fail e.message,
+        }
+    }
 }
 ```
 

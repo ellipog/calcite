@@ -1,0 +1,182 @@
+/// Items as bytes for a plugin's own storage, with the version of the game that saved them.
+///
+/// `save_item` and `load_item` take one stack. `save_items` and `load_items` take a list and keep
+/// its order, length and empty slots. A record is one unnamed NBT compound of up to 2 MiB, so
+/// `data_write` and files take it as it is. The stacks in it are written as `ItemEdit.build` and
+/// `ItemSlots.container` write them.
+///
+/// A call works for everything it's given or fails. It never leaves a stack out, and it never
+/// changes an inventory. Before the world has its registries, as in `on_load`, each call fails with
+/// `wrong_phase`.
+module item_records
+
+import abi
+import calcite.{AbiError, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, STATUS_UNSUPPORTED}
+import item_nbt.{item_bytes}
+import item_slots.{ItemSlots, saved_item}
+import items.{ItemEdit}
+import kit.{Ctx, checked, one_tag, to_bytes}
+import std.nbt.{Tag, parse_snbt}
+
+const LIMIT: usize = 2097152
+const SLOTS: usize = 256
+
+fn invalid() -> AbiError { return AbiError { code: STATUS_BAD_ARGUMENT } }
+
+fn game_version<C: Ctx>(ctx: C) -> String ! AbiError {
+    var name = List<u8>()
+    _ = try checked(abi.server_game_version(ctx.token_of(), mut name))
+    let version = String.from_utf8(name) else fail AbiError { code: STATUS_BAD_UTF8 }
+    return version
+}
+
+// Has the host check one of the item, as `saved_item` does, and keeps a count above its limit.
+// `room` is what's left of the record, so a long list stops before it holds much more.
+fn saved_stack<C: Ctx>(ctx: C, item: ItemEdit, room: mut usize) -> Tag ! AbiError {
+    let count = item.amount()
+    if count < 1 or count > 99 { fail invalid() }
+    var one = item.copy()
+    one.set_amount(1)
+    let bytes = try one.build(ctx)
+    if bytes.len() > room { fail invalid() }
+    room -= bytes.len()
+    let Tag.Compound(made) = try one_tag(bytes) else fail invalid()
+    var fields = made.copy()
+    fields.insert("count", Tag.Int(count))
+    return Tag.Compound(fields)
+}
+
+/// Saves one stack with all its components, also a plugin's own, and its count from 1 to 99, even
+/// above the item's own limit. Fails with `bad_argument` for another count, a stack the host
+/// refuses, or one that's too large or nested too deep for a record.
+pub fn save_item<C: Ctx>(ctx: C, item: ItemEdit) -> List<u8> ! AbiError {
+    var room = LIMIT
+    var fields = LinkedMap<String, Tag>()
+    fields.insert("game_version", Tag.String(try game_version(ctx)))
+    fields.insert("item", try saved_stack(ctx, item, mut room))
+    return try item_bytes(Tag.Compound(fields))
+}
+
+/// Saves up to 256 slots in order, where `none` is an empty one. The list keeps its length, even if
+/// it ends in empty slots. Fails as `save_item` does if any of the stacks would.
+pub fn save_items<C: Ctx>(ctx: C, items: List<ItemEdit?>) -> List<u8> ! AbiError {
+    if items.len() > SLOTS { fail invalid() }
+    var room = LIMIT
+    var rows = List<Tag>()
+    for (i, slot) in items.enumerate() {
+        let item = slot else continue
+        var row = LinkedMap<String, Tag>()
+        row.insert("slot", Tag.Int(i32.wrap(i)))
+        row.insert("item", try saved_stack(ctx, item, mut room))
+        rows.push(Tag.Compound(row))
+    }
+    var fields = LinkedMap<String, Tag>()
+    fields.insert("game_version", Tag.String(try game_version(ctx)))
+    fields.insert("size", Tag.Int(i32.wrap(items.len())))
+    fields.insert("items", Tag.List(rows))
+    return try item_bytes(Tag.Compound(fields))
+}
+
+/// Reads what `save_item` wrote. The host checks the stack again, but a count above the item's
+/// limit stays, so `build` can still refuse it.
+///
+/// Fails with `unsupported` for a record from another version of the game. With `any_version` it's
+/// read by this version's rules instead. Nothing in it is converted, so a stack whose format has
+/// changed since can fail or come out different. Also fails with `unsupported`, even with
+/// `any_version`, for a record with fields a later SDK added. Fails with `bad_layout` where the bytes aren't
+/// one NBT tag, `not_found` where the item isn't registered, and `bad_argument` where they aren't
+/// such a record or the host refuses the stack, as with a component that isn't registered.
+pub fn load_item<C: Ctx>(ctx: C, bytes: List<u8>, any_version: bool = false) -> ItemEdit ! AbiError {
+    return try saved_item(ctx, try item_in(bytes, try game_version(ctx), any_version))
+}
+
+/// Reads what `save_items` wrote, as many slots as were saved. Fails as `load_item` does, also if
+/// only one of the stacks doesn't read or a slot is out of range or there twice.
+pub fn load_items<C: Ctx>(ctx: C, bytes: List<u8>, any_version: bool = false) -> List<ItemEdit?> ! AbiError {
+    let (size, rows) = try slots_in(bytes, try game_version(ctx), any_version)
+    let slots = try ItemSlots.read_container(ctx, size, rows)
+    var items = List<ItemEdit?>()
+    items.reserve(size)
+    for i in 0..size { items.push(try slots.get(i)) }
+    return items
+}
+
+// The fields of a record, which has `names` besides its version. One with more of them is a later
+// SDK's, and reading only the part known here could lose the rest.
+fn opened(bytes: List<u8>, version: String, any_version: bool, names: List<str>) -> LinkedMap<String, Tag> ! AbiError {
+    if bytes.is_empty() or bytes.len() > LIMIT { fail invalid() }
+    let Tag.Compound(fields) = try one_tag(bytes) else fail invalid()
+    let Tag.String(saved) = fields.find("game_version") else fail invalid()
+    if saved != version and not any_version { fail AbiError { code: STATUS_UNSUPPORTED } }
+    for name in names {
+        if not fields.contains(name) { fail invalid() }
+    }
+    if fields.len() > names.len() + 1 { fail AbiError { code: STATUS_UNSUPPORTED } }
+    return fields.copy()
+}
+
+fn item_in(bytes: List<u8>, version: String, any_version: bool) -> Tag ! AbiError {
+    let fields = try opened(bytes, version, any_version, ["item"])
+    let item = fields.find("item") else fail invalid()
+    return item.copy()
+}
+
+fn slots_in(bytes: List<u8>, version: String, any_version: bool) -> (usize, Tag) ! AbiError {
+    let fields = try opened(bytes, version, any_version, ["size", "items"])
+    let Tag.Int(size) = fields.find("size") else fail invalid()
+    let rows = fields.find("items") else fail invalid()
+    if size < 0 or usize.wrap(size) > SLOTS { fail invalid() }
+    return (usize.wrap(size), rows.copy())
+}
+
+fn record(text: String) -> List<u8> { return to_bytes(parse_snbt(text)!) }
+
+@test
+fn a_record_is_read_only_by_the_version_that_saved_it() {
+    let one = record("\{game_version:'26.4.1',item:\{id:'minecraft:stone',count:2\}\}")
+    let list = record("\{game_version:'26.4.1',size:3,items:[\{slot:1,item:\{id:'minecraft:stone',count:2\}\}]\}")
+    assert(item_in(one, "26.4.1", false)! == parse_snbt("\{id:'minecraft:stone',count:2\}")!)
+    let (size, rows) = slots_in(list, "26.4.1", false)!
+    assert(size == 3 and rows == parse_snbt("[\{slot:1,item:\{id:'minecraft:stone',count:2\}\}]")!)
+    for other in ["26.4", "26.5", ""] {
+        let err(a) = item_in(one, other, false) else panic("read one stack from another version")
+        let err(b) = slots_in(list, other, false) else panic("read a list from another version")
+        assert(a.code == STATUS_UNSUPPORTED and b.code == STATUS_UNSUPPORTED)
+        assert(slots_in(list, other, true)!.0 == 3)
+    }
+    // A later version may write more fields, which isn't a broken record.
+    let err(later) = slots_in(record("\{game_version:'27.1',size:1,items:[],extra:1\}"), "26.4.1", false) else panic("read a later record")
+    assert(later.code == STATUS_UNSUPPORTED)
+    // Nor is one with more fields from this version of the game.
+    for any in [false, true] {
+        let err(a) = slots_in(record("\{game_version:'26.4.1',size:1,items:[],extra:1\}"), "26.4.1", any) else panic("read a newer list")
+        let err(b) = item_in(record("\{game_version:'26.4.1',item:\{\},extra:1\}"), "26.4.1", any) else panic("read a newer stack")
+        assert(a.code == STATUS_UNSUPPORTED and b.code == STATUS_UNSUPPORTED)
+    }
+}
+
+@test
+fn a_broken_record_is_refused() {
+    let refused = |bytes: List<u8>, code: i32| {
+        let one = match item_in(bytes, "1", true) { ok(_) => false, err(e) => e.code == code }
+        let list = match slots_in(bytes, "1", true) { ok(_) => false, err(e) => e.code == code }
+        one and list
+    }
+    let whole = record("\{game_version:'1',size:2,items:[]\}")
+    var longer = whole.copy()
+    longer.push(0)
+    for bytes in [longer, whole[..whole.len() - 1].copy(), [10u8], [99u8, 1]] { assert(refused(bytes, STATUS_BAD_LAYOUT)) }
+    assert(refused([], STATUS_BAD_ARGUMENT) and refused([0u8; LIMIT + 1], STATUS_BAD_ARGUMENT))
+    for text in [
+        "[]", "\{\}", "\{size:2,items:[]\}", "\{game_version:1,size:2,items:[]\}", "\{game_version:'1'\}",
+        "\{game_version:'1',size:2,extra:1\}", "\{game_version:'1',size:2,rows:[]\}",
+        "\{game_version:'1',size:-1,items:[]\}", "\{game_version:'1',size:257,items:[]\}",
+        "\{game_version:'1',size:2b,items:[]\}", "\{game_version:'1',size:'2',items:[]\}",
+    ] {
+        assert(refused(record(text), STATUS_BAD_ARGUMENT), text)
+    }
+    // Neither kind reads as the other.
+    assert(slots_in(whole, "1", false)!.0 == 2 and slots_in(record("\{game_version:'1',size:256,items:[]\}"), "1", false)!.0 == 256)
+    if let ok(_) = item_in(whole, "1", false) { panic("read a list as one stack") }
+    if let ok(_) = slots_in(record("\{game_version:'1',item:\{\}\}"), "1", false) { panic("read one stack as a list") }
+}

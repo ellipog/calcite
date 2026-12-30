@@ -147,7 +147,38 @@ pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
 
 Wywołaj `item.current_tooltip(ctx)` i na wyniku użyj `.hides(name)`, aby sprawdzić, czy komponent jest na liście ukrytych komponentów. Wynik nie zależy od ustawienia `hide_tooltip`. Ten sam komponent nie może występować jednocześnie w `hide` i `show`, nawet pod różnymi nazwami, takimi jak `enchantments` i `minecraft:enchantments`.
 
+`hide_groups` i `show_groups` przyjmują wartości `TooltipGroup`, także razem z nazwami w tej samej zmianie. `TooltipGroup.Details` oznacza zawartość przedmiotu: 17 komponentów, między innymi `potion_contents`, `banner_patterns`, `map_id` i `written_book_content`. Nie obejmuje `jukebox_playable`, `ominous_bottle_amplifier` ani `suspicious_stew_effects`, które możesz ukryć, podając ich nazwy. Każda z pozostałych grup to jeden komponent, a `components()` podaje identyfikatory. Aby przywrócić jeden wiersz ukrytej grupy, podaj jego nazwę w `show` w późniejszej zmianie. `hides_group(group)` i `hidden_groups()` uwzględniają grupę tylko wtedy, gdy jest ukryta w całości.
+
+Jeśli zmiana zawiera nieznany komponent albo ma ten sam komponent jednocześnie ukryć i pokazać, przedmiot pozostaje bez zmian. Gdy pokażesz coś, co przedmiot domyślnie ukrywa, zmiana zostanie zapisana w stosie. `item.reset("tooltip_display")` przywraca wartość domyślną. Ukryty wiersz znika tylko z podpowiedzi. Klienci nadal otrzymują komponent, więc tajne dane trzymaj w komponencie prywatnym.
+
 `item.current_model_data(ctx)` odczytuje obowiązujące dane modelu. Zastępowane są tylko podane listy. Użyj `[]`, aby opróżnić jeden kanał. Pozostałe kanały zachowują wartości i ich kolejność. Nowe kolory podawaj w formacie 24-bitowego RGB. Jeśli żadna wartość się nie zmieni, brakujące, usunięte i odziedziczone komponenty zachowają dotychczasowy stan.
+
+### Nazwy, rzadkość i opisy {#names-rarity-and-lore}
+
+Moduł `calcite.item_names` podaje nazwę, którą widzą gracze. Ten przykład wysyła nazwę stosu w nawiasach kwadratowych. Po najechaniu na nią kursorem pojawia się podpowiedź.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_names.{ItemName}
+import calcite.items.{edit_item}
+import calcite.kit.{to_bytes}
+
+pub fn show_name(ctx: RegionCtx, player: Player, stack: List<u8>) ! AbiError {
+    let item = try edit_item(ctx, stack)
+    let name = try ItemName.read(ctx, item)
+    try ctx.player_send(player, to_bytes(name.label()), false)
+}
+```
+
+`text()` to własna nazwa, a gdy jej nie ma, tytuł podpisanej książki. Jeśli i jego brakuje, jest to nazwa samego przedmiotu. W przypadku mikstur, strzał z efektem, głów graczy, kompasów z `lodestone_tracker` i barwionych tarcz zależy ona od danych w stosie. Przedmiot wtyczki bierze nazwę z `item_name`, a gdy go nie ma, z identyfikatora. Jeśli jego `base` to jeden z wymienionych przedmiotów, klienci mogą pokazać inną nazwę, bo kierują się danymi w stosie.
+
+`styled()` dodaje kolor rzadkości, a własną nazwę zapisuje kursywą. `hover` to sama podpowiedź, do użycia we własnym tekście. Pomija komponenty wtyczek i nieaktywne zaklęcia, także ze stosów wewnątrz przedmiotu. Dane `custom_data` pozostają, ponieważ klienci i tak otrzymują je razem z przedmiotem.
+
+Każdy klient wyświetla tłumaczone nazwy w swoim języku. `translation_key()` podaje klucz nazwy samego przedmiotu. Aby uzyskać tekst po angielsku, na przykład do dziennika, wywołaj `ctx.text_plain(to_bytes(name.text()))`. Podobnie jak `components`, `ItemName.read` wymaga API 1.142 i zwraca `wrong_phase` w `on_load`.
+
+`Rarity.read(ctx, item)` podaje zapisaną rzadkość, a `Rarity.Epic.set(mut item)` ją zmienia. `name.rarity`, podobnie jak kolor nazwy, uwzględnia też zaklęcia, ale nie te nieaktywne.
+
+Własne nazwy i opisy są wyświetlane kursywą, chyba że ich tekst stanowi inaczej. `upright(ctx, text)` zamienia `Text` na tag bez kursywy, do użycia w `item.set("custom_name", tag)` lub `item.lore_line`. `shown_lore(ctx, item)` podaje opis w takim kolorze i z taką kursywą jak w podpowiedzi.
 
 ### Indywidualne opisy przedmiotów {#lore-per-viewer}
 
@@ -156,6 +187,69 @@ Funkcja `player_item_lore(player, rows)` pozwala wyświetlić wybranemu graczowi
 Parametr `key` to ścieżka jednego z własnych przedmiotów wtyczki, np. `charm`. Aby dodać wiersz opisu do innego stosu, przypisz mu klucz za pomocą `viewer_key`. Inni klienci widzą ten klucz, więc używaj go wyłącznie do wyświetlania opisów. Klucz bez wierszy ukrywa opis przedmiotu. Gracze w trybie kreatywnym widzą zapisany opis.
 
 Dla klucza z innej przestrzeni nazw funkcja zwraca `denied`. Błąd `bad_argument` występuje, gdy podasz więcej niż 32 klucze, 16 wierszy na klucz, 256 bajtów na wiersz lub 8192 bajty łącznie.
+
+### Przedmioty jako tekst {#items-as-text}
+
+Moduł `calcite.item_text` zapisuje przedmiot tak, jak robią to polecenia. Możesz trzymać go w pliku konfiguracyjnym albo pokazać administratorowi, co jest w nim zapisane.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_text.{format_item, parse_item}
+import calcite.items.{edit_item}
+
+// Such as minecraft:iron_sword[minecraft:damage=5,!minecraft:tool].
+pub fn describe(ctx: RegionCtx, stack: List<u8>) -> String ! AbiError {
+    let item = try edit_item(ctx, stack)
+    return try format_item(ctx, item)
+}
+
+pub fn three_of(ctx: RegionCtx, text: String) -> List<u8> ! AbiError {
+    let item = try parse_item(ctx, text, 3)
+    return try item.build(ctx)
+}
+```
+
+Tekst zawiera pełny identyfikator i własne zmiany stosu, bez liczby sztuk i wartości domyślnych przedmiotu. W przeciwieństwie do `hover` zawiera komponenty wtyczek, także prywatne, więc nie pokazuj go graczom, którzy nie powinni ich widzieć.
+
+`parse_item` odczytuje to samo co `/give`, na przykład `iron_sword[damage=5,!tool]`, i sprawdza gotowy stos. Zwraca `not_found` dla nieznanego przedmiotu i `bad_argument` dla wszystkiego innego, czego nie może odczytać. `format_item` zwraca `unsupported`, jeśli z tekstu nie dałoby się odtworzyć tego samego stosu. Dzieje się tak przy nieaktywnych zaklęciach, wartości NaN w danych lub ponad 64 KiB zmian.
+
+### Jedzenie, napoje i wyposażenie {#food-drinks-and-equipment}
+
+Moduł `calcite.consumables` określa, co się dzieje, gdy przedmiot zostanie zużyty. Funkcja `tonic` tworzy napój, którego wypicie trwa pół sekundy. Leczy on zatrucie, następnie w połowie przypadków daje szybkość i rozpoczyna czas odnowienia trwający dziesięć sekund.
+
+```calx
+import calcite.{AbiError, REGISTRY_MOB_EFFECT, RegionCtx}
+import calcite.consumables.{Consumable, ConsumeEffect, Food, UseAnimation, UseCooldown}
+import calcite.items.{ItemEffect, new_item}
+import calcite.registry_sets.{RegistrySet}
+import calcite.sounds.{SoundEvent}
+
+pub fn tonic(ctx: RegionCtx) -> List<u8> ! AbiError {
+    var poison = RegistrySet.empty(REGISTRY_MOB_EFFECT)
+    _ = try poison.add(ctx, "poison")
+    let drink = Consumable {
+        seconds: 0.5f32, animation: UseAnimation.Drink, particles: false,
+        sound: some(SoundEvent.Named("item.honey_bottle.drink")),
+        effects: [
+            ConsumeEffect.Remove(poison),
+            ConsumeEffect.Apply([ItemEffect { id: "speed", ticks: 200 }], 0.5f32),
+        ],
+    }
+    let gain = Food { nutrition: 2, saturation: 0.4f32, can_always_eat: true }
+    let wait = UseCooldown { seconds: 10.0f32 }
+    var item = try new_item("honey_bottle")
+    try drink.set(mut item)
+    try gain.set(mut item)
+    try wait.set(mut item)
+    return try item.build(ctx)
+}
+```
+
+Przedmiotu bez `Consumable` nie można zjeść ani wypić. `Food` określa, jak bardzo syci. Bez `can_always_eat` gracze, którzy nie są głodni, mogą go użyć tylko w trybie kreatywnym. Efekty z listy `effects` działają po kolei po zakończeniu użycia. `Apply` jednym losowaniem rozstrzyga, czy dać wszystkie dawki, czy żadnej. Pozostałe rodzaje to `Remove`, `ClearAll`, `Teleport` i `PlaySound`. Bez `sound` użycie przedmiotu nie wydaje dźwięku.
+
+`Equippable` z modułu `calcite.equipment` to cały komponent `equippable`: slot, dźwięki, `asset_id`, a także to, kto może nosić przedmiot i czy działają na niego dozowniki oraz nożyce.
+
+`read` i `set` działają tak samo jak w `AttackRange`. `item.food`, `item.cooldown` i `item.equip` pozwalają krócej ustawić najczęściej używane pola. Aby ustawić wartości domyślne własnego przedmiotu, wstaw `as_tag()` do `components`. `Consumable.read` zwraca `unsupported` dla efektu z polem `hidden_effect`, ponieważ nie może go zachować. Taki stos odczytaj za pomocą `item.component`.
 
 ### Zdolności przedmiotów {#item-abilities}
 
@@ -300,6 +394,30 @@ pub fn packed(ctx: RegionCtx, items: Tag) -> List<u8> ! AbiError {
 Zacznij od `ItemSlots.empty(size)` lub zapisanej listy. `get(slot)` zwraca kopię albo `none`. Obie funkcje zachowują zapisaną liczbę przedmiotów od 1 do 99, nawet jeśli bieżący limit stosu dla tego typu przedmiotu jest niższy. Przed zapisem sprawdź stos za pomocą `build(ctx)`. `set(ctx, slot, stack)` sprawdza nowy stos przed zastąpieniem starego. Przekaż `none`, aby opróżnić miejsce. `items(ctx)` i `container(ctx)` sprawdzają każdy stos i zwracają tylko zajęte miejsca w kolejności rosnącej, bez zapisu do ekwipunku.
 
 `edit.with_type(ctx, "iron_pickaxe")` tworzy sprawdzoną kopię z tą samą liczbą przedmiotów, jawnie ustawionymi wartościami i oznaczeniami usunięcia. Pozostałe komponenty dziedziczą wartości domyślne nowego typu. Oryginał pozostaje bez zmian, nawet jeśli liczba przedmiotów przekracza nowy limit.
+
+### Przedmioty we własnych danych {#items-in-your-own-data}
+
+`calcite.item_records` zamienia stosy na bajty do zapisanego rekordu lub pliku i z powrotem. `save_items(ctx, items)` przyjmuje do 256 miejsc, a puste oznacza jako `none`. `load_items(ctx, bytes)` zwraca tę samą listę z zachowaną kolejnością, długością i pustymi miejscami. `save_item` i `load_item` robią to samo z jednym stosem. Zachowują wszystkie komponenty, także prywatne, zawartość pojemników oraz liczby od 1 do 99. Dotyczy to też liczby ponad limit przedmiotu. `build(ctx)` ją odrzuca, więc podziel stos, zanim umieścisz go w miejscu.
+
+```calx
+import calcite.{AbiError, DATA_OWNER_PLAYER, LIFETIME_SAVED, Player, RegionCtx}
+import calcite.item_records.{load_items, save_items}
+import calcite.items.{ItemEdit}
+
+pub fn store_backpack(ctx: RegionCtx, player: Player, items: List<ItemEdit?>) ! AbiError {
+    try ctx.data_write(DATA_OWNER_PLAYER, player.raw, LIFETIME_SAVED, "backpack", try save_items(ctx, items))
+}
+
+pub fn backpack(ctx: RegionCtx, player: Player) -> List<ItemEdit?> ! AbiError {
+    let record = try ctx.data_read(DATA_OWNER_PLAYER, player.raw, LIFETIME_SAVED, "backpack")
+    if record.is_empty() { return [] }
+    return try load_items(ctx, record)
+}
+```
+
+Każde wywołanie udaje się dla wszystkich stosów albo kończy się błędem, więc nigdy nie otrzymasz części listy. Zapis kończy się błędem `bad_argument`, jeśli stos jest nieprawidłowy lub rekord przekroczyłby 2 MiB albo 64 zagnieżdżone kontenery. `data_write` przyjmuje rekordy do 1 MiB. Odczyt kończy się błędem `bad_layout`, jeśli bajty nie są jednym znacznikiem NBT, `not_found` dla niezarejestrowanego przedmiotu, na przykład z brakującej wtyczki, i `bad_argument` przy każdym innym problemie z rekordem. Zachowaj go, jeśli odczyt się nie uda. Zapis i odczyt kończą się błędem `wrong_phase`, jeśli rejestry świata nie są jeszcze dostępne, np. w `on_load`.
+
+Rekord podaje wersję gry, która go zapisała, a odczyt w innej kończy się błędem `unsupported`. Po aktualizacji przekaż `any_version: true`, aby mimo to spróbować. Nic nie jest konwertowane, więc stos o zmienionym formacie może się nie odczytać lub wyjść inny. Rekord z polami dodanymi przez późniejszą wersję SDK zawsze kończy się błędem `unsupported`. Sprawdź wynik, zanim zastąpisz rekord.
 
 ## Tworzenie stosów bez SDK {#building-stacks-without-the-sdk}
 

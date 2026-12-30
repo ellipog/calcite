@@ -147,7 +147,38 @@ pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
 
 Llama a `item.current_tooltip(ctx)` y usa `.hides(name)` en el resultado para ver si un componente figura en la lista de ocultos, independientemente de `hide_tooltip`. No puedes incluir el mismo componente en `hide` y `show`, ni siquiera con nombres distintos como `enchantments` y `minecraft:enchantments`.
 
+`hide_groups` y `show_groups` aceptan valores de `TooltipGroup`, también junto a nombres en la misma edición. `TooltipGroup.Details` es lo que contiene el objeto: 17 componentes, como `potion_contents`, `banner_patterns`, `map_id` y `written_book_content`. No incluye `jukebox_playable`, `ominous_bottle_amplifier` ni `suspicious_stew_effects`, que puedes ocultar por su nombre. Cada uno de los demás grupos es un solo componente, y `components()` enumera los identificadores. Para recuperar una línea de un grupo oculto, indica su nombre en `show` en una edición posterior. `hides_group(group)` y `hidden_groups()` solo cuentan un grupo cuando está oculto por completo.
+
+Si una edición nombra un componente desconocido o pide ocultar y mostrar el mismo, el objeto queda como estaba. Al mostrar algo que el objeto oculta de forma predeterminada, el cambio se guarda en la pila. `item.reset("tooltip_display")` vuelve al valor predeterminado. Una línea oculta solo desaparece de la información emergente. Los clientes siguen recibiendo el componente, así que guarda los datos secretos en uno privado.
+
 `item.current_model_data(ctx)` lee los datos efectivos del modelo. Solo se sustituyen las listas que indiques. Usa `[]` para vaciar un canal. Los demás conservan sus valores y su orden. Indica los colores nuevos en RGB de 24 bits. Si la edición no cambia ningún valor, los componentes ausentes, eliminados o heredados se mantienen como estaban.
+
+### Nombres, rareza y descripción {#names-rarity-and-lore}
+
+`calcite.item_names` da el nombre que ven los jugadores. Este ejemplo envía el nombre de una pila entre corchetes, con su información emergente al pasar el cursor.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_names.{ItemName}
+import calcite.items.{edit_item}
+import calcite.kit.{to_bytes}
+
+pub fn show_name(ctx: RegionCtx, player: Player, stack: List<u8>) ! AbiError {
+    let item = try edit_item(ctx, stack)
+    let name = try ItemName.read(ctx, item)
+    try ctx.player_send(player, to_bytes(name.label()), false)
+}
+```
+
+`text()` es el nombre personalizado; si no hay, el título de un libro firmado, y si tampoco, el nombre propio del objeto. En las pociones, las flechas con efecto, las cabezas de jugador, las brújulas con `lodestone_tracker` y los escudos teñidos, ese nombre depende de lo que lleve la pila. Un objeto de un plugin usa su `item_name` o, si no tiene, su identificador. Si su `base` es uno de los anteriores, los clientes pueden mostrar otro nombre, ya que se guían por lo que lleva la pila.
+
+`styled()` añade el color de la rareza y pone en cursiva los nombres personalizados. `hover` es solo la información emergente, para tus propios textos. No incluye los componentes de los plugins ni los encantamientos inactivos, tampoco los de las pilas que contiene el objeto. `custom_data` se mantiene, porque los clientes ya lo reciben con el objeto.
+
+Cada cliente muestra los nombres traducidos en su idioma. `translation_key()` da la clave del nombre propio del objeto. Para un texto en inglés, por ejemplo en un registro, llama a `ctx.text_plain(to_bytes(name.text()))`. Igual que `components`, `ItemName.read` necesita la API 1.142 y devuelve `wrong_phase` en `on_load`.
+
+`Rarity.read(ctx, item)` da la rareza guardada y `Rarity.Epic.set(mut item)` la cambia. `name.rarity` también tiene en cuenta los encantamientos, como el color del nombre, pero no los inactivos.
+
+Los nombres personalizados y las descripciones van en cursiva salvo que su texto indique otra cosa. `upright(ctx, text)` convierte un `Text` en una etiqueta sin cursiva, para `item.set("custom_name", tag)` o `item.lore_line`. `shown_lore(ctx, item)` da la descripción con el color y la cursiva de la información emergente.
 
 ### Descripción por jugador {#lore-per-viewer}
 
@@ -156,6 +187,69 @@ Llama a `item.current_tooltip(ctx)` y usa `.hides(name)` en el resultado para ve
 `key` es la ruta de uno de los objetos personalizados del plugin, como `charm`. Para dar una línea a cualquier otro stack, ponle una clave con `viewer_key`. Los demás clientes pueden verla, así que úsala solo para presentación. Una clave sin líneas oculta la descripción del objeto. Los jugadores en modo creativo ven la descripción guardada.
 
 Falla con `denied` para una clave de otro espacio de nombres, y con `bad_argument` al pasar de 32 claves, 16 líneas por clave, 256 bytes por línea u 8192 bytes en total.
+
+### Objetos como texto {#items-as-text}
+
+`calcite.item_text` escribe un objeto como lo hacen los comandos, para guardarlo en un archivo de configuración o mostrar a un administrador lo que lleva.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_text.{format_item, parse_item}
+import calcite.items.{edit_item}
+
+// Such as minecraft:iron_sword[minecraft:damage=5,!minecraft:tool].
+pub fn describe(ctx: RegionCtx, stack: List<u8>) -> String ! AbiError {
+    let item = try edit_item(ctx, stack)
+    return try format_item(ctx, item)
+}
+
+pub fn three_of(ctx: RegionCtx, text: String) -> List<u8> ! AbiError {
+    let item = try parse_item(ctx, text, 3)
+    return try item.build(ctx)
+}
+```
+
+El texto contiene el identificador completo y los cambios propios de la pila, sin la cantidad ni los valores predeterminados del objeto. A diferencia de `hover`, incluye los componentes de los plugins, también los privados, así que no lo muestres a jugadores que no deban verlos.
+
+`parse_item` lee lo mismo que `/give`, por ejemplo `iron_sword[damage=5,!tool]`, y comprueba la pila terminada. Devuelve `not_found` si no conoce el objeto y `bad_argument` para cualquier otra cosa que no pueda leer. `format_item` devuelve `unsupported` si a partir del texto no se podría recuperar la misma pila. Ocurre con encantamientos inactivos, con un NaN en los datos o con más de 64 KiB de cambios.
+
+### Comida, bebidas y equipo {#food-drinks-and-equipment}
+
+`calcite.consumables` define lo que ocurre al consumir un objeto. `tonic` crea una bebida que se toma en medio segundo. Cura el veneno, luego da velocidad la mitad de las veces e inicia un tiempo de reutilización de diez segundos.
+
+```calx
+import calcite.{AbiError, REGISTRY_MOB_EFFECT, RegionCtx}
+import calcite.consumables.{Consumable, ConsumeEffect, Food, UseAnimation, UseCooldown}
+import calcite.items.{ItemEffect, new_item}
+import calcite.registry_sets.{RegistrySet}
+import calcite.sounds.{SoundEvent}
+
+pub fn tonic(ctx: RegionCtx) -> List<u8> ! AbiError {
+    var poison = RegistrySet.empty(REGISTRY_MOB_EFFECT)
+    _ = try poison.add(ctx, "poison")
+    let drink = Consumable {
+        seconds: 0.5f32, animation: UseAnimation.Drink, particles: false,
+        sound: some(SoundEvent.Named("item.honey_bottle.drink")),
+        effects: [
+            ConsumeEffect.Remove(poison),
+            ConsumeEffect.Apply([ItemEffect { id: "speed", ticks: 200 }], 0.5f32),
+        ],
+    }
+    let gain = Food { nutrition: 2, saturation: 0.4f32, can_always_eat: true }
+    let wait = UseCooldown { seconds: 10.0f32 }
+    var item = try new_item("honey_bottle")
+    try drink.set(mut item)
+    try gain.set(mut item)
+    try wait.set(mut item)
+    return try item.build(ctx)
+}
+```
+
+Un objeto sin `Consumable` no se puede comer ni beber. `Food` indica cuánto alimenta. Sin `can_always_eat`, los jugadores que no tienen hambre solo pueden tomarlo en modo creativo. Los `effects` se aplican en orden al terminar. `Apply` da todas sus dosis o ninguna con una sola tirada, y los demás son `Remove`, `ClearAll`, `Teleport` y `PlaySound`. Sin `sound`, usar el objeto no hace ruido.
+
+`Equippable`, en `calcite.equipment`, es el componente `equippable` completo: la ranura, los sonidos, el `asset_id`, quién puede llevar el objeto y si los dispensadores y las tijeras funcionan con él.
+
+`read` y `set` funcionan igual que en `AttackRange`. `item.food`, `item.cooldown` e `item.equip` son formas más breves de fijar los campos habituales. Para los valores predeterminados de un objeto personalizado, inserta `as_tag()` en `components`. `Consumable.read` devuelve `unsupported` si un efecto tiene `hidden_effect`, porque no puede conservarlo. Lee una pila así con `item.component`.
 
 ### Habilidades de objetos {#item-abilities}
 
@@ -300,6 +394,30 @@ pub fn packed(ctx: RegionCtx, items: Tag) -> List<u8> ! AbiError {
 Empieza con `ItemSlots.empty(size)` o una lista guardada. `get(slot)` devuelve una copia o `none`. Ambos lectores conservan las cantidades guardadas de 1 a 99 aunque el límite de pila actual del tipo de objeto sea menor. Comprueba la pila con `build(ctx)` antes de escribirla. `set(ctx, slot, stack)` valida el reemplazo antes de aplicarlo. Pasa `none` para vaciar la ranura. `items(ctx)` y `container(ctx)` validan cada pila y devuelven solo las ranuras ocupadas en orden ascendente, sin escribir en el inventario.
 
 `edit.with_type(ctx, "iron_pickaxe")` crea una copia validada con la misma cantidad, los valores explícitos y las marcas de eliminación. Los demás componentes heredan los valores predeterminados del nuevo tipo. El original queda intacto aunque la cantidad supere el nuevo límite.
+
+### Objetos en tus propios datos {#items-in-your-own-data}
+
+`calcite.item_records` convierte pilas en bytes para un registro guardado o un archivo, y al revés. `save_items(ctx, items)` admite hasta 256 ranuras, con `none` para las vacías. `load_items(ctx, bytes)` devuelve la misma lista, con su orden, su longitud y sus ranuras vacías. `save_item` y `load_item` hacen lo mismo con una sola pila. Conservan todos los componentes, también los privados, lo que hay dentro de los contenedores y las cantidades de 1 a 99. Eso incluye una cantidad por encima del límite del objeto, que `build(ctx)` rechaza, así que divídela antes de ponerla en una ranura.
+
+```calx
+import calcite.{AbiError, DATA_OWNER_PLAYER, LIFETIME_SAVED, Player, RegionCtx}
+import calcite.item_records.{load_items, save_items}
+import calcite.items.{ItemEdit}
+
+pub fn store_backpack(ctx: RegionCtx, player: Player, items: List<ItemEdit?>) ! AbiError {
+    try ctx.data_write(DATA_OWNER_PLAYER, player.raw, LIFETIME_SAVED, "backpack", try save_items(ctx, items))
+}
+
+pub fn backpack(ctx: RegionCtx, player: Player) -> List<ItemEdit?> ! AbiError {
+    let record = try ctx.data_read(DATA_OWNER_PLAYER, player.raw, LIFETIME_SAVED, "backpack")
+    if record.is_empty() { return [] }
+    return try load_items(ctx, record)
+}
+```
+
+Cada llamada funciona para todas las pilas o falla, así que nunca recibes una lista a medias. Guardar falla con `bad_argument` si una pila no es válida o si el registro superaría los 2 MiB o los 64 contenedores anidados. `data_write` admite registros de hasta 1 MiB. Cargar falla con `bad_layout` si los bytes no son una sola etiqueta NBT, con `not_found` si un objeto no está registrado, por ejemplo el de un plugin que falta, y con `bad_argument` ante cualquier otro problema del registro. Consérvalo si la carga falla. Ambas operaciones fallan con `wrong_phase` antes de que el mundo tenga sus registros, como en `on_load`.
+
+Un registro indica la versión del juego que lo guardó, y cargarlo en otra falla con `unsupported`. Tras una actualización, pasa `any_version: true` para intentarlo de todos modos. No se convierte nada, así que una pila cuyo formato haya cambiado puede fallar o salir distinta. Un registro con campos añadidos por una versión posterior del SDK siempre falla con `unsupported`. Comprueba el resultado antes de reemplazar el registro.
 
 ## Crear stacks sin el SDK {#building-stacks-without-the-sdk}
 

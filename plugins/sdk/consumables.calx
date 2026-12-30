@@ -1,0 +1,386 @@
+/// What using an item up does: the food it gives, how long it takes, its sound and effects, and the
+/// wait before the next use. For one stack or an item definition.
+module consumables
+
+import calcite.{AbiError, REGISTRY_MOB_EFFECT, STATUS_UNSUPPORTED}
+import items.{ItemEdit, ItemEffect}
+import kit.{Ctx}
+import pack_entries.{bad_entry, resource_key, tag_field}
+import registry_sets.{RegistrySet}
+import sounds.{SoundEvent}
+import std.nbt.{Tag, parse_snbt}
+
+// A plugin's item default keeps the kind of number it was given, so these take any. A field without
+// a usual value has to be there.
+fn decimal(value: Tag, name: str, usual: f32? = none) -> f32 ! AbiError {
+    if let part = value.get(name) {
+        let wide = part.as_float() else fail bad_entry()
+        let n = f32.nearest(wide)
+        if not n.is_finite() { fail bad_entry() }
+        return n
+    }
+    let n = usual else fail bad_entry()
+    return n
+}
+
+fn whole(value: Tag, name: str, usual: i32? = none) -> i32 ! AbiError {
+    if let part = value.get(name) {
+        let wide = part.as_int() else fail bad_entry()
+        let n = i32.try_from(wide) else fail bad_entry()
+        return n
+    }
+    let n = usual else fail bad_entry()
+    return n
+}
+
+fn flag(value: Tag, name: str, usual: bool) -> bool ! AbiError {
+    let part = value.get(name) else return usual
+    let on = part.as_bool() else fail bad_entry()
+    return on
+}
+
+// The host compares in float order, where -0.0 is below 0.0.
+fn within(n: f32, high: f32) ! AbiError {
+    if n.total_cmp(0.0f32) == Ordering.Less or n.total_cmp(high) == Ordering.Greater { fail bad_entry() }
+}
+
+/// The `food` component by itself. An item needs a `Consumable` too before anyone can eat it.
+pub struct Food {
+    pub nutrition: i32 = 0
+    pub saturation: f32 = 0.0f32
+    /// Whether a player who isn't hungry can eat it.
+    pub can_always_eat: bool = false
+}
+
+impl Food {
+    pub fn as_tag(self) -> Tag ! AbiError {
+        if self.nutrition < 0 or not self.saturation.is_finite() { fail bad_entry() }
+        var m = LinkedMap<String, Tag>()
+        m.insert("nutrition", Tag.Int(self.nutrition))
+        m.insert("saturation", Tag.Float(self.saturation))
+        if self.can_always_eat { m.insert("can_always_eat", Tag.Byte(1i8)) }
+        return Tag.Compound(m)
+    }
+
+    fn from_tag(value: Tag) -> Food ! AbiError {
+        let nutrition = try whole(value, "nutrition")
+        if nutrition < 0 { fail bad_entry() }
+        return Food { nutrition: nutrition, saturation: try decimal(value, "saturation"), can_always_eat: try flag(value, "can_always_eat", false) }
+    }
+
+    /// Replace just this component. `consumable` stays as it was.
+    pub fn set(self, item: mut ItemEdit) ! AbiError {
+        try item.set("food", try self.as_tag())
+    }
+
+    /// The resolved component, including an inherited value, or none if absent.
+    pub fn read<C: Ctx>(ctx: C, item: ItemEdit) -> Food? ! AbiError {
+        let value = try item.component(ctx, "food") else return none
+        return some(try Food.from_tag(value))
+    }
+}
+
+/// The wait after each use. Items with the same `group` wait together. Without one, all items of
+/// the stack's type do.
+pub struct UseCooldown {
+    pub seconds: f32
+    pub group: String? = none
+}
+
+impl UseCooldown {
+    pub fn as_tag(self) -> Tag ! AbiError {
+        if not self.seconds.is_finite() or self.seconds <= 0.0f32 { fail bad_entry() }
+        var m = LinkedMap<String, Tag>()
+        m.insert("seconds", Tag.Float(self.seconds))
+        if let id = self.group { m.insert("cooldown_group", Tag.String(try resource_key(id))) }
+        return Tag.Compound(m)
+    }
+
+    fn from_tag(value: Tag) -> UseCooldown ! AbiError {
+        var out = UseCooldown { seconds: try decimal(value, "seconds") }
+        if out.seconds <= 0.0f32 { fail bad_entry() }
+        if let part = value.get("cooldown_group") {
+            let id = part.as_str() else fail bad_entry()
+            out.group = some(try resource_key(id))
+        }
+        return out
+    }
+
+    /// Replace the whole component. Leaving `group` out clears it.
+    pub fn set(self, item: mut ItemEdit) ! AbiError {
+        try item.set("use_cooldown", try self.as_tag())
+    }
+
+    /// The setting on the stack, not how long any player still has to wait. None if absent.
+    pub fn read<C: Ctx>(ctx: C, item: ItemEdit) -> UseCooldown? ! AbiError {
+        let value = try item.component(ctx, "use_cooldown") else return none
+        return some(try UseCooldown.from_tag(value))
+    }
+}
+
+/// The animation of the use. `Drink` also gives the sound a drink's volume and pitch.
+pub enum UseAnimation {
+    None
+    Eat
+    Drink
+    Block
+    Bow
+    Trident
+    Crossbow
+    Spyglass
+    TootHorn
+    Brush
+    Bundle
+    Spear
+}
+
+impl UseAnimation {
+    pub fn all() -> List<UseAnimation> {
+        return [
+            UseAnimation.None, UseAnimation.Eat, UseAnimation.Drink, UseAnimation.Block, UseAnimation.Bow, UseAnimation.Trident,
+            UseAnimation.Crossbow, UseAnimation.Spyglass, UseAnimation.TootHorn, UseAnimation.Brush, UseAnimation.Bundle, UseAnimation.Spear,
+        ]
+    }
+
+    /// As the component has it.
+    pub fn id(self) -> str {
+        return match self {
+            UseAnimation.None => "none",
+            UseAnimation.Eat => "eat",
+            UseAnimation.Drink => "drink",
+            UseAnimation.Block => "block",
+            UseAnimation.Bow => "bow",
+            UseAnimation.Trident => "trident",
+            UseAnimation.Crossbow => "crossbow",
+            UseAnimation.Spyglass => "spyglass",
+            UseAnimation.TootHorn => "toot_horn",
+            UseAnimation.Brush => "brush",
+            UseAnimation.Bundle => "bundle",
+            UseAnimation.Spear => "spear",
+        }
+    }
+
+    fn from_id(name: String) -> UseAnimation ! AbiError {
+        for animation in UseAnimation.all() {
+            if animation.id() == name { return animation }
+        }
+        fail bad_entry()
+    }
+}
+
+/// One thing that happens when the item is used up.
+pub enum ConsumeEffect {
+    /// Give every dose or none of them, by one roll with this chance from 0 to 1.
+    Apply(List<ItemEffect>, f32)
+    /// Take these effects away. Make the set with `REGISTRY_MOB_EFFECT`.
+    Remove(RegistrySet)
+    ClearAll
+    /// Teleport at random, up to half this diameter along each axis. The flag is
+    /// `directional_particles`.
+    Teleport(f32, bool)
+    PlaySound(SoundEvent)
+}
+
+fn doses(value: Tag) -> List<ItemEffect> ! AbiError {
+    let Tag.List(rows) = value else fail bad_entry()
+    var out = List<ItemEffect>()
+    for row in rows {
+        let Tag.String(id) = try tag_field(row, "id") else fail bad_entry()
+        // Writing the dose back would lose the effect it hides.
+        if row.get("hidden_effect") != none { fail AbiError { code: STATUS_UNSUPPORTED } }
+        let particles = try flag(row, "show_particles", true)
+        out.push(ItemEffect {
+            id: try resource_key(id), ticks: try whole(row, "duration", some(0)),
+            // The game saves this as one signed byte.
+            amplifier: (try whole(row, "amplifier", some(0))) & 255,
+            particles: particles, icon: try flag(row, "show_icon", particles), ambient: try flag(row, "ambient", false),
+        })
+    }
+    return out
+}
+
+impl ConsumeEffect {
+    /// An entry of `on_consume_effects`. The `death_effects` of `death_protection` have the same form.
+    pub fn as_tag(self) -> Tag ! AbiError {
+        var m = LinkedMap<String, Tag>()
+        match self {
+            ConsumeEffect.Apply(given, chance) => {
+                try within(chance, 1.0f32)
+                var rows = List<Tag>()
+                for dose in given { rows.push(try dose.saved()) }
+                m.insert("type", Tag.String("minecraft:apply_effects"))
+                m.insert("effects", Tag.List(rows))
+                m.insert("probability", Tag.Float(chance))
+            },
+            ConsumeEffect.Remove(kinds) => {
+                if kinds.registry() != REGISTRY_MOB_EFFECT { fail bad_entry() }
+                m.insert("type", Tag.String("minecraft:remove_effects"))
+                m.insert("effects", kinds.to_nbt())
+            },
+            ConsumeEffect.ClearAll => m.insert("type", Tag.String("minecraft:clear_all_effects")),
+            ConsumeEffect.Teleport(diameter, directional) => {
+                if not diameter.is_finite() or diameter <= 0.0f32 { fail bad_entry() }
+                m.insert("type", Tag.String("minecraft:teleport_randomly"))
+                m.insert("diameter", Tag.Float(diameter))
+                m.insert("directional_particles", Tag.Byte(if directional { 1 } else { 0 }))
+            },
+            ConsumeEffect.PlaySound(sound) => {
+                m.insert("type", Tag.String("minecraft:play_sound"))
+                m.insert("sound", try sound.as_tag())
+            },
+        }
+        return Tag.Compound(m)
+    }
+
+    /// Fails with `unsupported` for a dose with a `hidden_effect`, which `ItemEffect` can't hold.
+    pub fn from_tag<C: Ctx>(ctx: C, value: Tag) -> ConsumeEffect ! AbiError {
+        let Tag.String(kind) = try tag_field(value, "type") else fail bad_entry()
+        return match try resource_key(kind) {
+            "minecraft:apply_effects" => ConsumeEffect.Apply(try doses(try tag_field(value, "effects")), try decimal(value, "probability", some(1.0f32))),
+            "minecraft:remove_effects" => ConsumeEffect.Remove(try RegistrySet.from_nbt(ctx, REGISTRY_MOB_EFFECT, try tag_field(value, "effects"))),
+            "minecraft:clear_all_effects" => ConsumeEffect.ClearAll,
+            "minecraft:teleport_randomly" => ConsumeEffect.Teleport(try decimal(value, "diameter", some(16.0f32)), try flag(value, "directional_particles", true)),
+            "minecraft:play_sound" => ConsumeEffect.PlaySound(try SoundEvent.from_tag(try tag_field(value, "sound"))),
+            _ => fail bad_entry(),
+        }
+    }
+}
+
+/// How an item is used up, with the game's own defaults. If the item also has `Food`, a player who
+/// isn't hungry can only start on it in creative mode or with `can_always_eat`.
+pub struct Consumable {
+    /// How long it takes. Anything under one tick, 0.05, uses it up at once.
+    pub seconds: f32 = 1.6f32
+    pub animation: UseAnimation = UseAnimation.Eat
+    /// Using it is silent without one. The game's food names `minecraft:entity.generic.eat`.
+    pub sound: SoundEvent? = none
+    /// The `has_consume_particles` field.
+    pub particles: bool = true
+    /// What happens at the end, in order.
+    pub effects: List<ConsumeEffect> = []
+}
+
+impl Consumable {
+    pub fn as_tag(self) -> Tag ! AbiError {
+        try within(self.seconds, f32.MAX)
+        var m = LinkedMap<String, Tag>()
+        m.insert("consume_seconds", Tag.Float(self.seconds))
+        m.insert("animation", Tag.String(String(self.animation.id())))
+        if let sound = self.sound { m.insert("sound", try sound.as_tag()) }
+        m.insert("has_consume_particles", Tag.Byte(if self.particles { 1 } else { 0 }))
+        var rows = List<Tag>()
+        for effect in self.effects { rows.push(try effect.as_tag()) }
+        m.insert("on_consume_effects", Tag.List(rows))
+        return Tag.Compound(m)
+    }
+
+    /// Replace the whole component after checking its numbers, IDs and sounds.
+    pub fn set(self, item: mut ItemEdit) ! AbiError {
+        try item.set("consumable", try self.as_tag())
+    }
+
+    /// The resolved component, including an inherited value, or none if absent. Fails like
+    /// `ConsumeEffect.from_tag`.
+    pub fn read<C: Ctx>(ctx: C, item: ItemEdit) -> Consumable? ! AbiError {
+        let value = try item.component(ctx, "consumable") else return none
+        var out = Consumable { seconds: try decimal(value, "consume_seconds", some(1.6f32)), particles: try flag(value, "has_consume_particles", true) }
+        if let part = value.get("animation") {
+            let name = part.as_str() else fail bad_entry()
+            out.animation = try UseAnimation.from_id(name)
+        }
+        if let part = value.get("sound") { out.sound = some(try SoundEvent.from_tag(part)) }
+        if let part = value.get("on_consume_effects") {
+            let Tag.List(rows) = part else fail bad_entry()
+            for row in rows { out.effects.push(try ConsumeEffect.from_tag(ctx, row)) }
+        }
+        return some(out)
+    }
+}
+
+@test
+fn food_keeps_each_field_and_leaves_out_the_usual_one() {
+    let plain = Food().as_tag()!
+    assert(plain == parse_snbt("\{nutrition:0,saturation:0f\}")! and Food.from_tag(plain)! == Food())
+    let snack = Food { nutrition: 4, saturation: -1.5f32, can_always_eat: true }
+    assert(Food.from_tag(snack.as_tag()!)! == snack)
+    assert(Food.from_tag(parse_snbt("\{nutrition:3b,saturation:2,can_always_eat:0b\}")!)! == Food { nutrition: 3, saturation: 2.0f32 })
+    for bad in ["\{saturation:1f\}", "\{nutrition:1\}", "\{nutrition:-1,saturation:1f\}", "\{nutrition:'4',saturation:1f\}",
+        "\{nutrition:4294967296L,saturation:1f\}", "\{nutrition:1,saturation:1e300d\}", "\{nutrition:1,saturation:1f,can_always_eat:'yes'\}", "3"] {
+        if let ok(_) = Food.from_tag(parse_snbt(String(bad))!) { panic("accepted {bad}") }
+    }
+    for wrong in [Food { nutrition: -1 }, Food { saturation: f32.NAN }, Food { saturation: f32.INFINITY }] {
+        if let ok(_) = wrong.as_tag() { panic("accepted {wrong}") }
+    }
+}
+
+@test
+fn a_cooldown_needs_some_time_and_names_its_group_in_full() {
+    let tag = UseCooldown { seconds: 0.5f32, group: some(String("tonics")) }.as_tag()!
+    assert(UseCooldown.from_tag(tag)! == UseCooldown { seconds: 0.5f32, group: some(String("minecraft:tonics")) })
+    let alone = UseCooldown { seconds: 2.0f32 }
+    assert(UseCooldown.from_tag(alone.as_tag()!)! == alone)
+    for wrong in [UseCooldown { seconds: 0.0f32 }, UseCooldown { seconds: -1.0f32 }, UseCooldown { seconds: f32.NAN }, UseCooldown { seconds: 1.0f32, group: some(String("no spaces")) }] {
+        if let ok(_) = wrong.as_tag() { panic("accepted {wrong}") }
+    }
+    for bad in ["\{\}", "\{seconds:0f\}", "\{seconds:1f,cooldown_group:4\}"] {
+        if let ok(_) = UseCooldown.from_tag(parse_snbt(String(bad))!) { panic("accepted {bad}") }
+    }
+}
+
+@test
+fn every_animation_reads_back_from_its_id() {
+    let all = UseAnimation.all()
+    assert(all.len() == 12)
+    for animation in all { assert(UseAnimation.from_id(String(animation.id()))! == animation) }
+    for wrong in ["", "Eat", "minecraft:eat", "sip"] {
+        if let ok(_) = UseAnimation.from_id(String(wrong)) { panic("read {wrong}") }
+    }
+}
+
+@test
+fn a_consumable_writes_all_five_kinds_of_effect_in_order() {
+    let brew = Consumable {
+        seconds: 0.0f32, animation: UseAnimation.TootHorn, sound: some(SoundEvent.Inline("smith:gulp", some(6.0f32))), particles: false,
+        effects: [
+            ConsumeEffect.Apply([ItemEffect { id: "speed", ticks: -1, amplifier: 255 }, ItemEffect { id: "smith:haze", ticks: 40, particles: false, icon: false, ambient: true }], 0.25f32),
+            ConsumeEffect.Remove(RegistrySet.tag(REGISTRY_MOB_EFFECT, "smith:curable")!), ConsumeEffect.ClearAll,
+            ConsumeEffect.Teleport(8.0f32, false), ConsumeEffect.PlaySound(SoundEvent.Named("item.honey_bottle.drink")),
+        ],
+    }
+    let want = parse_snbt(#"
+        {consume_seconds:0f,animation:toot_horn,sound:{sound_id:'smith:gulp',range:6f},has_consume_particles:0b,on_consume_effects:[
+        {type:'minecraft:apply_effects',probability:0.25f,effects:[
+        {id:'minecraft:speed',duration:-1,amplifier:255,show_particles:1b,show_icon:1b},
+        {id:'smith:haze',duration:40,amplifier:0,ambient:1b,show_particles:0b,show_icon:0b}]},
+        {type:'minecraft:remove_effects',effects:'#smith:curable'},{type:'minecraft:clear_all_effects'},
+        {type:'minecraft:teleport_randomly',diameter:8f,directional_particles:0b},
+        {type:'minecraft:play_sound',sound:'minecraft:item.honey_bottle.drink'}]}
+        "#)!
+    assert(brew.as_tag()! == want)
+    for (label, wrong) in [
+        ("negative time", Consumable { seconds: -0.1f32 }), ("negative zero", Consumable { seconds: -0.0f32 }), ("endless", Consumable { seconds: f32.INFINITY }),
+        ("no time", Consumable { seconds: f32.NAN }), ("chance over 1", Consumable { effects: [ConsumeEffect.Apply([], 1.01f32)] }),
+        ("chance below 0", Consumable { effects: [ConsumeEffect.Apply([], -0.0f32)] }), ("no chance", Consumable { effects: [ConsumeEffect.Apply([], f32.NAN)] }),
+        ("level", Consumable { effects: [ConsumeEffect.Apply([ItemEffect { id: "speed", ticks: 1, amplifier: 256 }], 1.0f32)] }),
+        ("another registry", Consumable { effects: [ConsumeEffect.Remove(RegistrySet.empty(REGISTRY_MOB_EFFECT + 1))] }),
+        ("nowhere", Consumable { effects: [ConsumeEffect.Teleport(0.0f32, true)] }),
+        ("last of two", Consumable { effects: [ConsumeEffect.ClearAll, ConsumeEffect.PlaySound(SoundEvent.Named("No Sound"))] }),
+    ] {
+        if let ok(_) = wrong.as_tag() { panic("accepted {label}") }
+    }
+}
+
+@test
+fn doses_keep_what_they_leave_out_and_refuse_a_hidden_effect() {
+    let given = doses(parse_snbt("[\{id:'speed'\},\{id:'smith:haze',duration:9b,amplifier:-1b,show_particles:0b,ambient:1b\},\{id:'slowness',show_particles:0b,show_icon:1b\}]")!)!
+    assert(given == [
+        ItemEffect { id: "minecraft:speed", ticks: 0 },
+        ItemEffect { id: "smith:haze", ticks: 9, amplifier: 255, particles: false, icon: false, ambient: true },
+        ItemEffect { id: "minecraft:slowness", ticks: 0, particles: false },
+    ])
+    let err(e) = doses(parse_snbt("[\{id:'speed',duration:20,hidden_effect:\{duration:90\}\}]")!) else panic("lost a hidden effect")
+    assert(e.code == STATUS_UNSUPPORTED)
+    for bad in ["\{\}", "[3]", "[\{duration:1\}]", "[\{id:4\}]", "[\{id:'speed',duration:'long'\}]", "[\{id:'speed',ambient:'no'\}]"] {
+        if let ok(_) = doses(parse_snbt(String(bad))!) { panic("accepted {bad}") }
+    }
+}

@@ -2,12 +2,14 @@
 module equipment
 
 import block_data.{BlockCtx}
-import calcite.{AbiError, EVENT_PLAYER_EQUIPMENT_CHANGED, Entity, Inventory, LiveCtx, LiveEntity, Player, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_STALE_HANDLE, Uuid, World}
+import calcite.{AbiError, EVENT_PLAYER_EQUIPMENT_CHANGED, Entity, Inventory, LiveCtx, LiveEntity, Player, REGISTRY_ENTITY_TYPE, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_STALE_HANDLE, Uuid, World}
 import item_nbt.{item_bytes, item_size, item_size_with_limit, same_item_tag}
 import item_transactions.{ItemTransaction}
 import items.{Change, ItemEdit, Modifier, edit_item, new_item}
 import kit.{Ctx, Event, one_tag, to_bytes}
-import pack_entries.{resource_key, tag_component}
+import pack_entries.{bad_entry, resource_key, tag_component, tag_field}
+import registry_sets.{RegistrySet}
+import sounds.{SoundEvent}
 import std.nbt.{Tag, parse_snbt}
 
 pub enum Slot {
@@ -602,6 +604,116 @@ impl Bonuses {
         let player = e.player("player") else fail bad
         let revision = e.get<i64>("revision") else fail bad
         try ctx.player_equipment_effects(player, revision, to_bytes(Tag.Compound(self.entries.copy())))
+    }
+}
+
+/// The whole `equippable` component. `ItemEdit.equip` changes just the slot and the asset.
+pub struct Equippable {
+    pub slot: Slot
+    /// Without one, putting the item on is silent.
+    pub equip_sound: SoundEvent? = none
+    /// An equipment ID, such as one from `ModelPack.equipment`.
+    pub asset_id: String? = none
+    /// A texture ID. A carved pumpkin has `minecraft:misc/pumpkinblur`.
+    pub camera_overlay: String? = none
+    /// Without a set, anything with the slot can wear it.
+    pub allowed_entities: RegistrySet? = none
+    /// Whether a dispenser can put it on someone.
+    pub dispensable: bool = true
+    /// Whether using it swaps it with what's worn in the slot.
+    pub swappable: bool = true
+    /// Whether it wears out when its wearer is hurt.
+    pub damage_on_hurt: bool = true
+    /// Whether using it on a mob puts it on the mob.
+    pub equip_on_interact: bool = false
+    /// Whether shears take it off a mob, with `shearing_sound` if there is one.
+    pub can_be_sheared: bool = false
+    pub shearing_sound: SoundEvent? = none
+}
+
+fn equip_flag(value: Tag, name: str, usual: bool) -> bool ! AbiError {
+    let part = value.get(name) else return usual
+    let on = part.as_bool() else fail bad_entry()
+    return on
+}
+
+fn equip_id(value: Tag, name: str) -> String? ! AbiError {
+    let part = value.get(name) else return none
+    let id = part.as_str() else fail bad_entry()
+    return some(try resource_key(id))
+}
+
+fn equip_cue(value: Tag, name: str) -> SoundEvent? ! AbiError {
+    let part = value.get(name) else return none
+    return some(try SoundEvent.from_tag(part))
+}
+
+impl Equippable {
+    pub fn as_tag(self) -> Tag ! AbiError {
+        var m = LinkedMap<String, Tag>()
+        m.insert("slot", Tag.String(key(self.slot)))
+        if let sound = self.equip_sound { m.insert("equip_sound", try sound.as_tag()) }
+        if let id = self.asset_id { m.insert("asset_id", Tag.String(try resource_key(id))) }
+        if let id = self.camera_overlay { m.insert("camera_overlay", Tag.String(try resource_key(id))) }
+        if let types = self.allowed_entities {
+            if types.registry() != REGISTRY_ENTITY_TYPE { fail bad_entry() }
+            m.insert("allowed_entities", types.to_nbt())
+        }
+        // The codec leaves out a flag at its usual value.
+        for (name, on, usual) in [
+            ("dispensable", self.dispensable, true), ("swappable", self.swappable, true), ("damage_on_hurt", self.damage_on_hurt, true),
+            ("equip_on_interact", self.equip_on_interact, false), ("can_be_sheared", self.can_be_sheared, false),
+        ] {
+            if on != usual { m.insert(String(name), Tag.Byte(if on { 1 } else { 0 })) }
+        }
+        if let sound = self.shearing_sound { m.insert("shearing_sound", try sound.as_tag()) }
+        return Tag.Compound(m)
+    }
+
+    /// Replace the component after checking its IDs and sounds. A field left at none is cleared.
+    pub fn set(self, item: mut ItemEdit) ! AbiError {
+        try item.set("equippable", try self.as_tag())
+    }
+
+    /// The resolved component, including an inherited value, or none if absent. A tag in
+    /// `allowed_entities` stays a reference.
+    pub fn read<C: Ctx>(ctx: C, item: ItemEdit) -> Equippable? ! AbiError {
+        let value = try item.component(ctx, "equippable") else return none
+        let Tag.String(name) = try tag_field(value, "slot") else fail bad_entry()
+        var out = Equippable { slot: try declared_slot(name) }
+        out.equip_sound = try equip_cue(value, "equip_sound")
+        out.asset_id = try equip_id(value, "asset_id")
+        out.camera_overlay = try equip_id(value, "camera_overlay")
+        if let types = value.get("allowed_entities") { out.allowed_entities = some(try RegistrySet.from_nbt(ctx, REGISTRY_ENTITY_TYPE, types)) }
+        out.dispensable = try equip_flag(value, "dispensable", true)
+        out.swappable = try equip_flag(value, "swappable", true)
+        out.damage_on_hurt = try equip_flag(value, "damage_on_hurt", true)
+        out.equip_on_interact = try equip_flag(value, "equip_on_interact", false)
+        out.can_be_sheared = try equip_flag(value, "can_be_sheared", false)
+        out.shearing_sound = try equip_cue(value, "shearing_sound")
+        return some(out)
+    }
+}
+
+@test
+fn equippable_writes_only_what_differs_from_the_usual() {
+    let plain = Equippable { slot: Slot.Head }
+    assert(plain.as_tag()! == parse_snbt("\{slot:head\}")!)
+    let full = Equippable {
+        slot: Slot.Body, equip_sound: some(SoundEvent.Named("item.armor.equip_wolf")), asset_id: some(String("pets:vest")),
+        camera_overlay: some(String("misc/fog")), allowed_entities: some(RegistrySet.tag(REGISTRY_ENTITY_TYPE, "pets:wearers")!),
+        dispensable: false, swappable: false, damage_on_hurt: false, equip_on_interact: true, can_be_sheared: true,
+        shearing_sound: some(SoundEvent.Inline("pets:rip", some(8.0f32))),
+    }
+    let want = parse_snbt(#"{slot:body,equip_sound:'minecraft:item.armor.equip_wolf',asset_id:'pets:vest',camera_overlay:'minecraft:misc/fog',allowed_entities:'#pets:wearers',dispensable:0b,swappable:0b,damage_on_hurt:0b,equip_on_interact:1b,can_be_sheared:1b,shearing_sound:{sound_id:'pets:rip',range:8f}}"#)!
+    assert(full.as_tag()! == want)
+    for wrong in [
+        Equippable { slot: Slot.Feet, asset_id: some(String("Bad Asset")) },
+        Equippable { slot: Slot.Feet, camera_overlay: some(String("pets:")) },
+        Equippable { slot: Slot.Feet, equip_sound: some(SoundEvent.Inline("pets:step", some(-1.0f32))) },
+        Equippable { slot: Slot.Feet, allowed_entities: some(RegistrySet.empty(REGISTRY_ENTITY_TYPE + 1)) },
+    ] {
+        if let ok(_) = wrong.as_tag() { panic("accepted a bad field") }
     }
 }
 
