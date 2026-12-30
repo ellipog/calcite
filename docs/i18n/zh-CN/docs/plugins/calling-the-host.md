@@ -63,7 +63,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_tick` | 自世界创建以来的游戏刻数，即原版的游戏时间。 | 在世界生成工作线程上返回 `unsupported`。 |
 | `server_now_millis` | 自 Unix 纪元以来的毫秒数，在游戏刻开始时读取一次并录制，因此同一游戏刻内的所有调用方看到相同的时间。世界生成中不可用。 | |
 | `server_players` | 游戏刻开始时每名在线玩家的 `PlayerInfo`，顺序固定。世界生成中不可用。 | 在宿主没有玩家目录的地方（如加载期间）返回 `wrong_phase`。 |
-| `server_broadcast` | 向控制台和所有在线玩家发送系统消息，也可只向拥有指定权限的玩家发送。仅在 region 和 global 作用域中可用。 | 字节不是文本组件、消息超过 1 MiB，或权限不是有效节点时返回 `bad_argument`。调用用尽效果字节时返回 `budget_exceeded`。 |
+| `server_broadcast` | 将系统消息加入发送队列，接收者可以是所有在线玩家，也可以仅限拥有指定权限的玩家。默认会向控制台发送副本。可在 region、global 和 server 作用域中使用。 | 字节不是文本组件、消息超过 1 MiB，或权限不是有效节点时返回 `bad_argument`。调用用尽效果字节时返回 `budget_exceeded`。处理 `plugin_broadcast` 时返回 `denied`，包括处理函数调用的服务。 |
 | `server_protocol` | 服务器使用的协议版本。 | |
 | `server_game_version` | Minecraft 版本，如 `26.4.1`。 | |
 | `server_plugins` | 按加载顺序列出已启用的插件，每行一组 `id version`，不含构建元数据。生成世界时不可用。需要 `messaging`。 | 超过 1 MiB 时返回 `budget_exceeded`。 |
@@ -163,5 +163,6 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `player_sound`、`world_sound` | 播放声音，名称写法与 `/playsound` 相同，使用某个 `SOUND_CATEGORY_*` 滑块。在区域作用域中也可用。 | 名称不是 ID 或滑块未知时返回 `bad_argument`。 |
 | `permission_check_default` | 与 `permission_check` 相同，但对没有插件注册的节点使用调用者的默认值。在区域和全局作用域中也可用。 | 句柄不是玩家的句柄时返回 `bad_handle`。服务器不认识该玩家时返回 `stale_handle`。默认值大于 6 时返回 `bad_argument`。在权限提供者自己的检查中调用时返回 `denied`。 |
 | `server_online_mode`、`server_max_players`、`server_level_name` | `online-mode`、`max-players` 和 `level-name`。在区域和全局作用域中也可用。 | 加载期间返回 `wrong_phase`。 |
+| `network_servers` | 此服务器所在[群组服](../guide/network.md)的各台服务器（包括其自身），以 NBT 列表给出。SDK 的 `servers(ctx)` 可读取它。不属于群组服的服务器返回空列表。在区域和全局作用域中也可用。 | 加载期间返回 `wrong_phase`。 |
 
 签名、作用域和数据布局见参考文档（英文）：[核心](../../../../../docs/plugins/api/core.md)、[服务器、时间与随机数](../../../../../docs/plugins/api/server.md)、[命名空间 ID](../../../../../docs/plugins/api/id.md) 和[文本](../../../../../docs/plugins/api/text.md)。

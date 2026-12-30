@@ -61,6 +61,8 @@ Oznacz funkcję atrybutem `@command("name")`, aby podczas wczytywania wtyczki za
 - Opcjonalny drugi parametr `src: Source` wskazuje, kto wydał polecenie. Może to być `Source.Player(p)`, `Source.Console` lub `Source.Rcon`. Jeśli polecenie wydał gracz, `src.player()` zwraca jego uchwyt.
 - Pozostałe parametry to kolejne argumenty polecenia. Argument typu opcjonalnego (`Player?`) lub z wartością domyślną można pominąć. Wszystkie następne argumenty też muszą być opcjonalne.
 - Parametr `requires: "node"` wskazuje wymagany węzeł uprawnień, a `aliases: "a, b"` rejestruje to samo polecenie pod dodatkowymi nazwami.
+- Nazwa lub alias może zawierać do ośmiu słów. `@command("trip show", aliases: "journey show, routes", help: "Show a trip.")` rejestruje trzy ścieżki z tą samą funkcją, argumentami, podpowiedziami i uprawnieniem. `/help trip show` wyświetla tekst tylko wtedy, gdy nadawca może wykonać polecenie.
+- `@command` sprawdza tekst pomocy podczas kompilacji. Serwer sprawdza go przy rejestracji polecenia.
 
 Funkcja może nie zwracać żadnej wartości lub zwrócić `Text`, który nadawca zobaczy jako odpowiedź. W razie błędu funkcja zwraca `Text` wyświetlany na czerwono. Jeśli wywołanie funkcji hosta się nie powiedzie i przekażesz błąd dalej za pomocą `try`, nadawca zobaczy komunikat „the server refused it” wraz z nazwą statusu.
 
@@ -97,13 +99,13 @@ Atrybut `@command` generuje kod odczytujący argumenty. Jeśli wtyczka sama reje
 | `need(value, name)` | Zwraca wartość lub błąd „missing argument”, jeśli brakuje wymaganego argumentu. |
 | `reply(ctx, text, failure)` | Wysyła `text` do nadawcy. Jeśli flaga `failure` jest ustawiona, tekst jest czerwony. |
 | `suggest(ctx, options)` | Odpowiada na prośbę o podpowiedzi. Wysyła pierwsze 256 propozycji. Wybrana propozycja zastępuje cały argument. Aby uzupełnić kolejne słowo argumentu typu `greedy`, zwróć znacznik złożony z polami `options` i `from`. W drugim polu podaj liczbę jednostek kodowych UTF-16 przed tym słowem. |
-| `command_spec(path, args, optional_from, permission, scope, replace)` | Tworzy specyfikację dla funkcji `command_register`. Parametr `replace` jest opcjonalny i po ustawieniu na true przejmuje `/<name>` od Vanilla, jak klucz specyfikacji poniżej. Do tworzenia poszczególnych argumentów służy `arg_spec`. |
+| `command_spec(path, args, optional_from, permission, scope, replace, help)` | Tworzy specyfikację dla funkcji `command_register`. Parametr `replace` jest opcjonalny i po ustawieniu na true przejmuje `/<name>` od Vanilla, jak klucz specyfikacji poniżej. Do tworzenia poszczególnych argumentów służy `arg_spec`. |
 
 Jeśli pominięto argument, funkcje pomocnicze z prefiksem `arg_` zwracają `none`. Jeśli nie da się odczytać argumentu jako wartości oczekiwanego typu, zgłaszają błąd typu `Text`.
 
 ### Specyfikacja polecenia {#the-spec}
 
-Specyfikacja daje więcej możliwości niż atrybut `@command`. Pozwala na przykład zdefiniować ścieżkę złożoną z kilku słów lub określić zakres dopuszczalnych wartości liczbowych. Ma postać znacznika złożonego NBT.
+Użyj złożonego znacznika NBT, aby precyzyjnie określić reguły argumentów, takie jak zakres liczb.
 
 | Klucz | Zawartość |
 | --- | --- |
@@ -113,6 +115,7 @@ Specyfikacja daje więcej możliwości niż atrybut `@command`. Pozwala na przyk
 | `permission` | Wymagany węzeł uprawnień lub pusty ciąg znaków. |
 | `scope` | Przy `"region"` polecenie mogą wykonać tylko gracze, każdy w swoim regionie. Przy `"global"` polecenie wykonuje się w instancji globalnej i jest dostępne także z konsoli i przez RCON. Przy `"live"` obowiązują te same zasady, ale polecenie wykonuje się w [instancji live](live-instance.md#the-calls-it-gets) wtyczki. |
 | `replace` | Wartość logiczna. Wtyczka z uprawnieniem `whole_world` może przejąć nazwę `/<name>` zajętą przez wbudowane polecenie gry, tak jak wtyczka Bukkit. Wbudowane polecenie jest wtedy dostępne jako `/minecraft:<name>`, a w funkcjach nadal działa pod dotychczasową nazwą. Nazw poleceń Calcite nie można przejąć. |
+| `help` | Opcjonalny zwykły tekst dla `/help`, do ośmiu wierszy i 2048 bajtów w UTF-8. Spośród znaków sterujących C0 i C1 dozwolony jest tylko znak nowego wiersza LF. Znaki tabulacji, DEL i znak paragrafu (`U+00A7`) rozpoczynający kody kolorów są niedozwolone. |
 
 Jeśli wywołanie polecenia zwróci `COMMAND_ANSWER_UNKNOWN`, oznacza to, że dla nadawcy takie polecenie nie istnieje. Otrzyma on standardową odpowiedź serwera na nieznane polecenie.
 

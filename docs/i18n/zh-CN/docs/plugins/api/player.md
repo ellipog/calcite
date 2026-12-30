@@ -1500,13 +1500,89 @@ int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t ta
 
 成功时返回 0。
 
+## player_ally_rules
+
+读取本插件为该玩家设置的临时盟友规则，包括本次调用内的更改。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 493 | 1.112 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+
+结果： `bytes`. 网络格式的 NBT 复合标签。每条规则的键对应一个包含 `team` 的复合标签。以后的版本可能会增加字段。
+
+## player_set_ally_rule
+
+为玩家添加或替换一条规则。指定的队伍存在时，盟友判定会包含该队伍的生物和盔甲架。队伍归属和 PvP 不变。所有插件合计添加第五个键时会返回 `budget_exceeded`。以后的版本可能会放宽。玩家断开连接、插件禁用或重载、服务器重启时规则失效。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 494 | 1.112 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `key` | `str` | 本插件命名空间内的键，最多 128 字节。 |
+| `team` | `str` | 队伍名称，最长 128 字节。与 `/team add` 相同，可用 ASCII 字母、数字、点、下划线、连字符和加号。 |
+
+成功时返回 0。
+
+## player_remove_ally_rule
+
+移除本插件为该玩家设置的一条规则。键不存在时无效果。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 495 | 1.112 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `key` | `str` | 本插件命名空间内的键，最多 128 字节。 |
+
+成功时返回 0。
+
+## player_change_server
+
+通过玩家现有的连接，将其送往群组服中的另一台服务器。请求会进入队列：发出调用的处理程序或回调返回后，触发 `player_change_server`，取消则放弃此次传送。在另一台服务器有位置之前，玩家继续在此处游戏。若没有位置，玩家会留下，并在聊天中得知原因。若服务器不在群组服中，返回 `not_found`；若为此服务器，返回 `bad_argument`；在 `player_transfer` 或 `player_change_server` 的处理程序中返回 `denied`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.136 | region, server, live | `player_admin` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `server` | `str` | 服务器在 `network.toml` 中的 ID。 |
+
+成功时返回 0。
+
 ## player_menu_view
 
 在可访问物品栏的区域或服务器调用中读取已提交的菜单。在生物回合中、处理点击或配方而暂时移出菜单时、所需实体不可用时，以及从服务、提供程序或 `mob_ai` 调用中读取已跟踪的界面时，返回 `wrong_phase`。未跟踪或属于其他插件的界面返回 `denied`，容器失效或被新增 `LootTable` 时返回 `conflict`，实时实例的界面返回 `unsupported`，超过 1 MiB 返回 `budget_exceeded`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 490 | 1.105 | region, server, live | 无 | `core` | 不绑定协议版本 |
+| 526 | 1.147 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);

@@ -1,0 +1,103 @@
+/// The starts a full chunk owns and the result of a structure command.
+module structure_starts
+
+import calcite.{AbiError, BlockBox, BlockPos, EVENT_STRUCTURE_PLACED, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, World}
+import kit.{Event, str_required}
+import structure_filter.{StartPiece}
+import std.bytes.{i32_le, u32_le}
+
+/// A saved start and the inclusive block boxes of its pieces, in saved order.
+/// The box around all the pieces can also contain gaps between them.
+pub struct StructureStart {
+    pub structure: String
+    pub references: i32
+    pub bounds: BlockBox
+    pub pieces: List<StartPiece>
+}
+
+/// A snapshot of one chunk. Its starts can reach beyond the chunk.
+pub struct ChunkStarts {
+    pub chunk_x: i32
+    pub chunk_z: i32
+    pub starts: List<StructureStart>
+}
+
+fn valid(b: BlockBox) -> bool {
+    return b.min_x <= b.max_x and b.min_y <= b.max_y and b.min_z <= b.max_z
+}
+
+impl ChunkStarts {
+    /// Read the result of `chunk_structure_starts`. An empty chunk has just the two coordinates.
+    pub fn read(data: List<u8>) -> ChunkStarts ! AbiError {
+        let bad = AbiError { code: STATUS_BAD_LAYOUT }
+        if data.len() < 8 or data.len() > 65536 { fail bad }
+        var starts = List<StructureStart>()
+        var at: usize = 8
+        while at < data.len() {
+            if data.len() - at < 4 { fail bad }
+            let length = usize(u32_le(data, at))
+            at += 4
+            if length < 12 or length > data.len() - at { fail bad }
+            let end = at + length
+            let size = usize(u32_le(data, at))
+            let references = i32_le(data, at + 4)
+            let count = usize(u32_le(data, at + 8))
+            at += 12
+            if size > end - at { fail bad }
+            let id = String.from_utf8(data[at..at + size]) else fail AbiError { code: STATUS_BAD_UTF8 }
+            at += size
+            if count == 0 or count > (end - at) / 32 { fail bad }
+            var bounds = BlockBox.read(data, at + 8)
+            var pieces = List<StartPiece>()
+            for _ in 0..count {
+                if end - at < 4 { fail bad }
+                let bytes = usize(u32_le(data, at))
+                at += 4
+                if bytes < 28 or bytes > end - at { fail bad }
+                let kind_size = usize(u32_le(data, at))
+                if kind_size > bytes - 28 { fail bad }
+                let kind = String.from_utf8(data[at + 28..at + 28 + kind_size]) else fail AbiError { code: STATUS_BAD_UTF8 }
+                let box = BlockBox.read(data, at + 4)
+                if not valid(box) { fail bad }
+                bounds.min_x = bounds.min_x.min(box.min_x)
+                bounds.min_y = bounds.min_y.min(box.min_y)
+                bounds.min_z = bounds.min_z.min(box.min_z)
+                bounds.max_x = bounds.max_x.max(box.max_x)
+                bounds.max_y = bounds.max_y.max(box.max_y)
+                bounds.max_z = bounds.max_z.max(box.max_z)
+                pieces.push(StartPiece { kind: kind, bounds: box })
+                // Future versions can append fields to pieces and starts.
+                at += bytes
+            }
+            at = end
+            starts.push(StructureStart { structure: id, references: references, bounds: bounds, pieces: pieces })
+        }
+        return ChunkStarts { chunk_x: i32_le(data, 0), chunk_z: i32_le(data, 4), starts: starts }
+    }
+}
+
+/// One completed `/place structure`. The requested position can be outside the final piece bounds.
+pub struct StructurePlacement {
+    pub world: World
+    pub structure: String
+    pub pos: BlockPos
+    pub bounds: BlockBox
+    pub piece_count: i32
+}
+
+impl StructurePlacement {
+    /// Read `structure_placed` after the command has placed all its chunks.
+    pub fn read(e: Event) -> StructurePlacement ! AbiError {
+        if e.id != EVENT_STRUCTURE_PLACED { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        let bad = AbiError { code: STATUS_BAD_LAYOUT }
+        let raw = e.get<u64>("world") else fail bad
+        let ok(id) = str_required(e.fields, ["structure"]) else fail bad
+        let pos = e.get<BlockPos>("pos") else fail bad
+        let lo = e.get<BlockPos>("min") else fail bad
+        let hi = e.get<BlockPos>("max") else fail bad
+        let count = e.get<i32>("piece_count") else fail bad
+        let bounds = BlockBox { min_x: lo.x, min_y: lo.y, min_z: lo.z, max_x: hi.x, max_y: hi.y, max_z: hi.z }
+        if raw == 0 or id.is_empty() or count < 1 or not valid(bounds) { fail bad }
+        return StructurePlacement { world: World { raw: raw }, structure: id, pos: pos, bounds: bounds, piece_count: count }
+    }
+}

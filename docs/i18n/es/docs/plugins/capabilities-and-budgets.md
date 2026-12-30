@@ -18,9 +18,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-Por defecto (`require-trusted-plugins=false`), Calcite concede las capacidades conocidas de `plugin.toml` salvo [`ore_settings`](data-and-config.md#server-ore-settings) y las que figuran en `deny` de `plugins/capabilities.toml`. El propietario debe conceder `ore_settings` de forma explícita incluso a los plugins de confianza. Para esta capacidad, `deny` prevalece sobre `grant`. Cuando un plugin recibe automáticamente capacidades elevadas (fuera de las 9 básicas y sin concesión explícita), Calcite las registra al arrancar.
+Por defecto (`require-trusted-plugins=false`), Calcite concede las capacidades conocidas de `plugin.toml` salvo [`ore_settings`](data-and-config.md#server-ore-settings), `pause_hold` y las que figuran en `deny` de `plugins/capabilities.toml`. El propietario debe conceder `ore_settings` y `pause_hold` de forma explícita incluso a los plugins de confianza. Para ambas capacidades, `deny` prevalece sobre `grant`. Cuando un plugin recibe automáticamente capacidades elevadas (fuera de las 9 básicas y sin concesión explícita), Calcite las registra al arrancar.
 
-Configura `require-trusted-plugins=true` en `calcite.properties` para el modo estricto. En modo estricto, 9 de las 35 capacidades se conceden solo con pedirlas, y las otras 26 requieren que el operador las conceda en `plugins/capabilities.toml`, donde `deny` revoca una capacidad:
+Configura `require-trusted-plugins=true` en `calcite.properties` para el modo estricto. En modo estricto, 9 de las 37 capacidades se conceden solo con pedirlas, y las otras 28 requieren que el operador las conceda en `plugins/capabilities.toml`, donde `deny` revoca una capacidad:
 
 ```toml
 [plugins.notes]
@@ -28,11 +28,28 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-En modo estricto, un plugin cuyo ID figura en `trusted-plugins` recibe todas las capacidades que pide salvo `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `mine_as_player` y `protect_mining`, que siguen requiriendo `grant`. Estas concesiones no aíslan el código nativo. La [referencia](../../../../../docs/plugins/api/README.md#capabilities) indica qué capacidades se conceden al pedirlas. Con `require-trusted-plugins=true`, el sí de un proveedor de permisos a un comando de Minecraft solo cuenta si el plugin también tiene `session_op`, y su no cuenta siempre.
+En modo estricto, un plugin cuyo ID figura en `trusted-plugins` recibe todas las capacidades que pide salvo `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `broadcast_filter`, `ore_settings`, `pause_hold`, `mine_as_player` y `protect_mining`, que siguen requiriendo `grant`. Estas concesiones no aíslan el código nativo. La [referencia](../../../../../docs/plugins/api/README.md#capabilities) indica qué capacidades se conceden al pedirlas. Con `require-trusted-plugins=true`, el sí de un proveedor de permisos a un comando de Minecraft solo cuenta si el plugin también tiene `session_op`, y su no cuenta siempre.
 
 Un plugin que pide una capacidad que no se le concede se carga igualmente. La consola nombra lo que no se le concedió, `has_capability` devuelve false para ello, y cada función que lo necesita devuelve `missing_capability`. Se rechaza una [recarga](reloading.md) cuya nueva versión recibiría otras capacidades, así que el cambio requiere reiniciar.
 
 Si un fallo desactiva un plugin, sus reglas de `reserved_loot` siguen vigentes. Si el plugin no está instalado, no se carga o carece de permiso, sus contenedores quedan sin protección.
+
+### Mantener los ticks sin jugadores {#keeping-an-empty-server-ticking}
+
+Solicita `pause_hold` y pide al propietario que la conceda en `plugins/capabilities.toml`. Para que un trabajo continúe cuando se vaya el último jugador, llama a `server_pause_hold(PAUSE_HOLD_UNTIL_RELEASED)` en `on_load`, un comando global o una tarea global. Al terminar llama a `server_pause_hold(PAUSE_HOLD_RELEASE)`. Repetir la petición no la duplica. Si el servidor ya estaba en pausa, los mundos se reanudan en el siguiente tick. Cuando se retira la última petición y no hay jugadores, se reinicia la cuenta de `pause-when-empty-seconds`.
+
+En lugar de `PAUSE_HOLD_UNTIL_RELEASED` puedes indicar un número de ticks del servidor. La petición termina entonces por sí sola. Cada plugin tiene una sola petición, así que cada llamada reemplaza lo que quede de la anterior. El servidor registra cuándo empieza y cuándo termina. Todo esto requiere la API 1.123.
+
+Un mundo sin jugadores sigue la regla del propio juego: tras 300 ticks, sus entidades y entidades de bloque se detienen y deja de recibir `level_tick`. Si tu trabajo las necesita, mantén cargado un chunk de ese mundo con `/forceload`.
+
+`server_paused()` indica la última decisión de pausa por falta de jugadores. La consulta no altera la cuenta atrás. Una solicitud surte efecto en la siguiente decisión. Este valor es independiente de `/tick freeze`.
+
+```toml
+[plugins.nightwatch]
+grant = ["pause_hold"]
+```
+
+Al desactivar un plugin se retira su petición. Tras una recarga correcta o un reinicio, el plugin debe volver a pedirlo. Si falla, se mantiene la versión anterior. Reinicia para aplicar cambios de permisos. La petición no anula `/tick freeze` ni impide el apagado. Mientras dura, el servidor no entra en [suspensión profunda](../hosting.md#deep-sleep).
 
 ## Presupuestos {#budgets}
 
@@ -53,11 +70,12 @@ Cuando las llamadas de un plugin en un tick han gastado su presupuesto de tick, 
 
 El plazo del tick del servidor es independiente del presupuesto del plugin. No se aplica a un comando dado en la consola o por RCON, que se ejecuta incluso en un tick retrasado. Si el plazo interrumpe una llamada antes de que el plugin agote su presupuesto, el servidor descarta los efectos pendientes de la llamada. La interrupción no cuenta como fallo ni desactiva el plugin, y la reproducción detiene la llamada en el punto registrado. En un servidor que no da abasto, los plugins siguen teniendo la primera décima parte de cada tick, 5 ms a 20 ticks por segundo. El plazo no se aplica a un manejador de un evento que puede cancelar, al que se llama también en un tick retrasado, pero sí a uno `Observe`. El presupuesto del propio plugin sigue contando: una vez gastado, sus manejadores se omiten y lo que habrían podido cancelar ocurre, salvo que lo haya causado un paquete de un jugador.
 
-El operador fija los valores por defecto con `plugin-tick-budget-ms` (de 1 a 1000) y `plugin-worldgen-budget-ms` (de 1 a 60000) en `calcite.properties`, y los de un plugin en `plugins/capabilities.toml`, donde `tick-budget-ms` llega hasta 60000 y `worldgen-budget-ms` hasta 600000:
+El operador fija los valores por defecto con `plugin-tick-budget-ms` (de 1 a 1000), `plugin-call-wait-ms` (de 50 a 10000) y `plugin-worldgen-budget-ms` (de 1 a 60000) en `calcite.properties`, y los de un plugin en `plugins/capabilities.toml`, donde `tick-budget-ms` llega hasta 60000, `wait-ms` va de 50 a 10000 y `worldgen-budget-ms` hasta 600000:
 
 ```toml
 [plugins.notes]
 tick-budget-ms = 20
+wait-ms = 250
 worldgen-budget-ms = 1000
 heap-mb = 512
 ```
@@ -74,7 +92,7 @@ Con `require-trusted-plugins=true`, `hold_tick` necesita tu concesión o un plug
 
 ### Qué mide un presupuesto {#what-a-budget-measures}
 
-Un presupuesto cuenta el tiempo de CPU que el hilo del plugin dedica a la llamada, incluidas las funciones del host a las que llama. El tiempo que el hilo pasa esperando para ejecutarse, como cuando la máquina está sobrecargada o usando swap, no cuenta. Una llamada que tarda más del cuádruple de su presupuesto en tiempo real, y al menos 50 ms, supera su presupuesto sea cual sea su tiempo de CPU, así que una que duerme o espera un bloqueo o E/S tampoco puede retener el tick. En Linux y Windows, ese tiempo real no incluye el tiempo que la máquina retuvo el hilo, como cuando todos los procesadores están ocupados o se ha agotado el límite de CPU de un contenedor. En Windows sí cuenta si el hilo también durmió o esperó algo más o menos en ese momento, y en macOS cuenta siempre, porque no dicen cuánto fue. Una trama de un traductor tiene al menos 1 segundo de tiempo real, porque cada una que supera su presupuesto desconecta a un jugador. El tiempo de las llamadas de la [carpeta de datos](data-and-config.md#the-data-folder) no cuenta para ninguno de los dos límites.
+Un presupuesto cuenta el tiempo de CPU que el hilo del plugin dedica a la llamada, incluidas las funciones del host a las que llama. El tiempo que el hilo pasa esperando para ejecutarse, como cuando la máquina está sobrecargada o usando swap, no cuenta. Una llamada que tarda más del cuádruple de su presupuesto en tiempo real, y al menos su margen de espera, supera su presupuesto sea cual sea su tiempo de CPU. Así que una que duerme o espera un bloqueo o E/S puede retener el tick hasta su margen de espera, pero no más. El margen de espera es de un segundo por defecto: `plugin-call-wait-ms` (de 50 a 10000 ms) en `calcite.properties` y `wait-ms` bajo `[plugins.<id>]` en `plugins/capabilities.toml` lo fijan. El margen de espera puede ser mayor que `crash-hang-seconds` o `max-tick-time`; el reinicio por cuelgue igualmente detiene el servidor primero. Los plugins que pueden retener el tick y las instancias vivas conservan su margen mayor de una vez y media el presupuesto. En Linux y Windows, ese tiempo real no incluye el tiempo que la máquina retuvo el hilo, como cuando todos los procesadores están ocupados o se ha agotado el límite de CPU de un contenedor. En Windows sí cuenta si el hilo también durmió o esperó algo más o menos en ese momento, y en macOS cuenta siempre, porque no dicen cuánto fue. Una trama de un traductor tiene al menos 1 segundo de tiempo real, porque cada una que supera su presupuesto desconecta a un jugador. El tiempo de las llamadas de la [carpeta de datos](data-and-config.md#the-data-folder) no cuenta para ninguno de los dos límites.
 
 La llamada a un plugin de almacenamiento por el mundo que guarda tiene al menos 10 segundos de tiempo real, porque espera al disco. Durante los `plugin-fault-window-seconds` segundos siguientes a un fallo del plugin, el límite vuelve a ser el cuádruple del presupuesto, así que uno que se cuelga cada vez no retiene `save-all flush` mucho tiempo.
 

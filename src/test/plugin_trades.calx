@@ -31,7 +31,8 @@ const MAP_WAIT_S: f64 = 240.0
 
 pub const TRADE_FIXTURE: str = #"
 import calcite.abi
-import calcite.{CALL_KIND_MESSAGE, MESSAGE_TARGET_PLAYER, PROTOCOL_STATE_PLAY, STATUS_DENIED, CALL_KIND_PROVIDER, LOG_LEVEL_INFO, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_TRADES, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_OK, STATUS_SERVICE_FAILED, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE}
+import calcite.{RegionCtx, CALL_KIND_MESSAGE, MESSAGE_TARGET_PLAYER, PROTOCOL_STATE_PLAY, STATUS_DENIED, CALL_KIND_PROVIDER, LOG_LEVEL_INFO, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_TRADES, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_OK, STATUS_SERVICE_FAILED, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE}
+import calcite.gossip.{Reputation}
 import calcite.item_nbt.{item_size_with_limit}
 import calcite.kit.{one_tag, to_bytes}
 import calcite.trade_offers.{TradeDraw, TradeItem, TradeOffer, read_offers, write_offers}
@@ -46,7 +47,11 @@ fn wrapping(ctx: u64) -> bool {
 
 @export_c("calcite_v1_on_load")
 fn load(ctx: u64) -> i32 {
-    if not wrapping(ctx) { examples() }
+    if not wrapping(ctx) {
+        examples()
+        var amount = 0
+        assert(abi.trade_price(ctx, write_offers([exchange("minecraft:cookie")])!, false, 0, -1, mut amount) == STATUS_WRONG_PHASE)
+    }
     let channel = if wrapping(ctx) { "trade_wrap:other" } else { "trade_test:preview" }
     let registered = abi.channel_register(ctx, String(channel), 1u32 << PROTOCOL_STATE_PLAY)
     if registered != STATUS_OK { return registered }
@@ -74,6 +79,60 @@ fn invalid_offer(offer: TradeOffer) {
 fn invalid_bytes(bytes: List<u8>) {
     let err(e) = read_offers(bytes) else panic("accepted invalid trade data")
     assert(e.code == STATUS_BAD_LAYOUT)
+}
+
+fn price_checks(ctx: RegionCtx) {
+    var offer = exchange("minecraft:diamond")
+    offer.buy.count = 10
+    offer.buy_b = some(TradeItem.new("minecraft:leather", 3))
+    offer.buy.components.insert("minecraft:custom_name", Tag.String(String("Token")))
+    offer.demand = 1
+    offer.price_multiplier = 0.5f32
+    offer.special_price = -2
+    let original = offer.copy()
+    let quote = offer.adjusted_buy(ctx)!
+    assert(quote.count == 13 and quote.id == offer.buy.id and quote.components == offer.buy.components)
+    assert(offer.villager_buy(ctx, 0)!.count == 15)
+    assert(offer.villager_buy(ctx, 8, some(0))!.count == 8)
+    assert(offer.villager_buy(ctx, -3)!.count == 17)
+    assert(offer == original)
+    // A reputation of MIN negates to itself at a multiplier of one. The
+    // same low bits can also come from a weighted sum above i32.MAX.
+    var extreme = offer.copy()
+    extreme.price_multiplier = 1.0f32
+    assert(extreme.villager_buy(ctx, -2147483648i64)!.count == 1)
+    let gossip = Reputation { major_positive: 429496729, trading: 3 }
+    assert(gossip.weighted() == 2147483648i64)
+    assert(extreme.villager_buy(ctx, gossip.weighted())!.count == 1)
+    assert(extreme.villager_buy(ctx, 4294967295i64)!.count == 21)
+    offer.keep_special_price = true
+    assert(offer.villager_buy(ctx, 8, some(0))!.count == 13)
+    assert(offer.villager_buy(ctx, -3)!.count == 13)
+    offer.demand = -5
+    assert(offer.adjusted_buy(ctx)!.count == 8)
+    offer.special_price = -100
+    assert(offer.adjusted_buy(ctx)!.count == 1)
+    offer.special_price = 1000
+    assert(offer.adjusted_buy(ctx)!.count == 64)
+    offer.buy.components.insert("minecraft:max_stack_size", Tag.Int(7))
+    assert(offer.adjusted_buy(ctx)!.count == 7)
+    offer.buy = TradeItem.new("minecraft:diamond_sword")
+    assert(offer.adjusted_buy(ctx)!.count == 1)
+    let err(low) = offer.villager_buy(ctx, 0, some(-1)) else panic("negative amplifier")
+    let err(high) = offer.villager_buy(ctx, 0, some(256)) else panic("high amplifier")
+    assert(low.code == STATUS_BAD_ARGUMENT and high.code == STATUS_BAD_ARGUMENT)
+    var amount = 0
+    let one = write_offers([offer.copy()])!
+    let two = write_offers([offer.copy(), offer.copy()])!
+    for bad in [write_offers([])!, two, [9u8, 10, 0, 0, 0, 1, 255].to_list()] {
+        assert(abi.trade_price(ctx.token, bad, false, 0, -1, mut amount) == STATUS_BAD_ARGUMENT)
+    }
+    assert(abi.trade_price(ctx.token, one, false, 1, -1, mut amount) == STATUS_BAD_ARGUMENT)
+    assert(abi.trade_price(ctx.token, one, false, 0, 0, mut amount) == STATUS_BAD_ARGUMENT)
+    assert(abi.trade_price(ctx.token, one, true, 0, 256, mut amount) == STATUS_BAD_ARGUMENT)
+    offer.buy.id = "minecraft:missing_trade_cost"
+    let err(unknown) = offer.adjusted_buy(ctx) else panic("unknown item")
+    assert(unknown.code == STATUS_BAD_ARGUMENT)
 }
 
 fn examples() {
@@ -123,6 +182,19 @@ fn examples() {
     for reward in [Tag.Byte(2i8), Tag.Int(1)] {
         extra.insert("rewardExp", reward.copy())
         invalid_bytes(to_bytes(Tag.List([Tag.Compound(extra.copy())])))
+    }
+    for value in [Tag.Byte(-1i8), Tag.Byte(2i8), Tag.Int(1)] {
+        var wrong = row.copy()
+        wrong.insert("calcite:keep_special_price", value.copy())
+        invalid_bytes(to_bytes(Tag.List([Tag.Compound(wrong)])))
+    }
+    for value in [Tag.Byte(0i8), Tag.Byte(1i8)] {
+        var fields = row.copy()
+        fields.insert("calcite:keep_special_price", value.copy())
+        let listed = to_bytes(Tag.List([Tag.Compound(fields)]))
+        let decoded = read_offers(listed)!
+        assert(decoded[0].keep_special_price == (value == Tag.Byte(1i8)))
+        assert(write_offers(decoded)! == listed)
     }
     extra.insert("rewardExp", Tag.Byte(0i8))
     extra.insert("buyB", Tag.Int(1))
@@ -220,13 +292,21 @@ fn call(ctx: u64, kind: u32, claim: u64, len: u32) -> i32 {
         if s < 0 { return s }
         let batch = read_offers(output)!
         if draw.profession == "minecraft:farmer" {
+            assert(batch[0].keep_special_price and batch[0].special_price == -1)
+            assert(batch[0].villager_buy(RegionCtx { token: ctx }, 10, some(1))!.count == 5)
             assert(batch.len() == 1 and batch[0].xp == 3 and (batch[0].buy_b != none) == (draw.level > 1))
         }
         var second = List<u8>()
         if abi.provider_call_vanilla(ctx, claim, input, mut second) != STATUS_WRONG_PHASE { return -52 }
         if abi.log(ctx, LOG_LEVEL_INFO, "trade wrapped") != STATUS_OK { return -53 }
     } else if draw.profession == "minecraft:farmer" {
+        price_checks(RegionCtx { token: ctx })
         var offer = exchange("minecraft:diamond")
+        offer.buy.count = 4
+        offer.demand = 1
+        offer.price_multiplier = 0.5f32
+        offer.special_price = -1
+        offer.keep_special_price = true
         if draw.level > 1 { offer.buy_b = some(TradeItem.new("minecraft:leather", 2)) }
         offer.xp = 3
         output = write_offers([offer])!
@@ -264,7 +344,7 @@ fn fixtures(dir: String, calx: String, wasm: bool) {
     let ext = if wasm { "wasm" } else { native_ext() }
     copy(join(dest.copy(), "trade_test.{ext}"), join(dest.copy(), "trade_wrap.{ext}"))!
     for id in ["trade_test", "trade_wrap"] {
-        write_text(join(dest.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.38\"\nprotocol = [779]\ncapabilities = [\"providers\", \"modded_clients\", \"world_write\"]\n")!
+        write_text(join(dest.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.140\"\nprotocol = [779]\ncapabilities = [\"providers\", \"modded_clients\", \"world_write\"]\n")!
     }
 }
 
@@ -490,8 +570,12 @@ fn scene(v: Vanilla, dir: String, mode: str, record: bool) -> (List<String>, Lis
                 let d = mut rig.server.driver.value else panic("missing trades host")
                 panic("the replacement was not installed: {offer}; {traces(d.host.take_notices())}")
             }
+            let price = answer(mut rig, String("data get entity @e[tag=trade_fixture,limit=1] Offers.Recipes[0].specialPrice"))
+            assert(price.ends_with(": -1"), "wrong special price: {price}")
             preview(mut rig, a)
-            rig.console(String("give Trader minecraft:emerald"))
+            // Pay exactly the five items quoted by the wrapper, four plus
+            // two for demand less the one from the provider.
+            rig.console(String("give Trader minecraft:emerald 5"))
             rig.send(a, packet(ServerboundSelectTrade { item: 0 }, State.Play))
             rig.tick()
             let menu = rig.clients[a].container

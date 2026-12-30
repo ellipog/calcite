@@ -1500,13 +1500,89 @@ int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t ta
 
 Returnerar 0 vid framgång.
 
+## player_ally_rules
+
+Läser den här pluginens tillfälliga alliansregler för en spelare, inklusive ändringar i anropet.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 493 | 1.112 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+
+Resultat: `bytes`. En sammansatt NBT-tagg i nätverksformat med en sammansatt tagg för varje regelnyckel, som har `team`. Senare versioner kan lägga till fält.
+
+## player_set_ally_rule
+
+Lägger till eller ersätter en regel för en spelare. Så länge laget finns räknas dess varelser och rustningsställ som allierade. Lagtillhörighet och PvP ändras inte. En femte nyckel totalt för alla plugins ger `budget_exceeded`. Senare versioner kan tillåta fler. Reglerna upphör när spelaren kopplar från, pluginen inaktiveras eller läses in på nytt eller servern startas om.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 494 | 1.112 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `key` | `str` | En nyckel i den här pluginens namnrymd på högst 128 byte. |
+| `team` | `str` | Lagets namn på högst 128 byte: ASCII-bokstäver, siffror, punkter, understreck, bindestreck eller plustecken, som i `/team add`. |
+
+Returnerar 0 vid framgång.
+
+## player_remove_ally_rule
+
+Tar bort en av pluginens regler för spelaren. En nyckel som saknas har ingen effekt.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 495 | 1.112 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `key` | `str` | En nyckel i den här pluginens namnrymd på högst 128 byte. |
+
+Returnerar 0 vid framgång.
+
+## player_change_server
+
+Skickar en spelare till en annan server i nätverket på anslutningen spelaren redan har. Flytten ställs i kö: när hanteraren eller återanropet som gjorde anropet returnerar utlöses `player_change_server`, och ett avbrott släpper flytten. Spelaren spelar vidare här tills den andra servern har plats. Har den inte det stannar spelaren och får veta varför i chatten. Returnerar `not_found` för en server som inte ingår i nätverket, `bad_argument` för den här servern och `denied` i en hanterare för `player_transfer` eller `player_change_server`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.136 | region, server, live | `player_admin` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `server` | `str` | Serverns ID i `network.toml`. |
+
+Returnerar 0 vid framgång.
+
 ## player_menu_view
 
 Läser den aktuella menyn i ett region- eller serveranrop med åtkomst till inventariet. Ger `wrong_phase` under en varelses tur, när ett klick eller recept tillfälligt tar menyn i anspråk, när nödvändiga entiteter är otillgängliga eller när en tjänst, en leverantör eller `mob_ai` läser en spårad vy. Ger `denied` för en vy utan spårning eller en annan insticksmoduls vy, `conflict` för en ogiltig behållare eller en som har fått en `LootTable`, `unsupported` för en vy från en liveinstans och `budget_exceeded` över 1 MiB.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 490 | 1.105 | region, server, live | ingen | `core` | versionstålig |
+| 526 | 1.147 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
