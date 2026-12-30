@@ -78,12 +78,12 @@ När en spelare kör ett av Calcites kommandon står svaret bredvid en färgad k
 
 | Kant | Betydelse | Exempel |
 | --- | --- | --- |
-| Blå | Ett svar, en inställning du ändrade eller något som har börjat | `tps`, `gmc` eller en sida i pluginbutiken |
-| Grön | Det är klart, eller så fanns det inget kvar att göra | En uppdatering är installerad, eller så har du redan den senaste versionen |
-| Gul | Det väntar på dig, eller så gick det på ett annat sätt än du bad om | En plugin som startar vid nästa omstart |
+| Blå | Ett svar, en inställning du ändrade eller något som har börjat | `tps`, `flyspeed` eller en sida i pluginbutiken |
+| Grön | Det är klart, eller så fanns det inget kvar att göra | En säkerhetskopia är sparad, eller så har du redan den senaste versionen |
+| Gul | Det väntar på dig, eller så gick det på ett annat sätt än du bad om | En ny version eller en plugin som väntar på en omstart |
 | Röd | Det blev inte gjort, och varför | En nedladdning som misslyckades |
 
-Medan servern kontrollerar eller laddar ner något står det ovanför snabbfältet. Håll pekaren över namnet på en plugin eller en förkortad text för att se resten, och klicka på orden inom hakparentes, till exempel `[Installera]`, för att gå vidare. Konsolen, RCON och kommandoblock får samma svar som vanlig text.
+Medan servern kontrollerar eller laddar ner något står det ovanför snabbfältet. När den börjar ladda ner en ny version eller göra en säkerhetskopia står det i chatten också. Håll pekaren över namnet på en plugin eller en förkortad text för att se resten, och klicka på orden inom hakparentes, till exempel `[Installera]`, för att gå vidare. Konsolen, RCON och kommandoblock får samma svar som vanlig text.
 
 ## Loggar {#logs}
 

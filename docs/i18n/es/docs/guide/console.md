@@ -78,12 +78,12 @@ Cuando un jugador usa uno de los comandos de Calcite, la respuesta aparece junto
 
 | Borde | Significado | Ejemplo |
 | --- | --- | --- |
-| Azul | Una respuesta, un ajuste que cambiaste o algo que ha empezado | `tps`, `gmc` o una página de la tienda de plugins |
-| Verde | Está hecho, o no quedaba nada por hacer | Se instaló una actualización, o ya tienes la compilación más reciente |
-| Amarillo | Espera algo de ti, o salió de otra forma de la que pediste | Un plugin que arranca en el próximo reinicio |
+| Azul | Una respuesta, un ajuste que cambiaste o algo que ha empezado | `tps`, `flyspeed` o una página de la tienda de plugins |
+| Verde | Está hecho, o no quedaba nada por hacer | Se guardó una copia de seguridad, o ya tienes la compilación más reciente |
+| Amarillo | Espera algo de ti, o salió de otra forma de la que pediste | Una compilación nueva o un plugin que espera un reinicio |
 | Rojo | No se hizo, y por qué | Una descarga que falló |
 
-Mientras el servidor comprueba o descarga algo, lo indica encima de la barra de acceso rápido. Pasa el ratón sobre el nombre de un plugin o un texto recortado para ver el resto, y haz clic en las palabras entre corchetes, como `[Instalar]`, para continuar. La consola, RCON y los bloques de comandos reciben las mismas respuestas como texto simple.
+Mientras el servidor comprueba o descarga algo, lo indica encima de la barra de acceso rápido. Cuando empieza a descargar una compilación nueva o a hacer una copia de seguridad, también lo dice en el chat. Pasa el ratón sobre el nombre de un plugin o un texto recortado para ver el resto, y haz clic en las palabras entre corchetes, como `[Instalar]`, para continuar. La consola, RCON y los bloques de comandos reciben las mismas respuestas como texto simple.
 
 ## Registros {#logs}
 

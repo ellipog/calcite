@@ -78,12 +78,12 @@ A player who runs one of Calcite's commands reads the answer beside a colored ed
 
 | Edge | Meaning | Example |
 | --- | --- | --- |
-| Blue | An answer, a setting you changed, or something that has begun | `tps`, `gmc` or a page of the plugin store |
-| Green | It's done, or there was nothing left to do | An update is installed, or you already have the newest build |
-| Yellow | It waits for you, or went another way than you asked for | A plugin that starts at the next restart |
+| Blue | An answer, a setting you changed, or something that has begun | `tps`, `flyspeed` or a page of the plugin store |
+| Green | It's done, or there was nothing left to do | A backup is saved, or you already have the newest build |
+| Yellow | It waits for you, or went another way than you asked for | A new build or a plugin that waits for a restart |
 | Red | It wasn't done, and why | A download that failed |
 
-While the server checks or downloads something, it says so above the hotbar. Point at a plugin's name or a shortened text for the rest of it, and click the words in brackets, such as `[Install]`, to go on. The console, RCON and command blocks get the same answers as plain text.
+While the server checks or downloads something, it says so above the hotbar. When it starts to download a new build or make a backup, it says so in chat too. Point at a plugin's name or a shortened text for the rest of it, and click the words in brackets, such as `[Install]`, to go on. The console, RCON and command blocks get the same answers as plain text.
 
 ## Logs
 

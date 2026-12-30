@@ -50,6 +50,7 @@ import server.card.{ChatCard, Tone}
 import server.commands.{PluginAsk}
 import server.i18n.{CardTitle, card_changes, card_dev_build, card_title}
 import chat.component.{Component, HoverEvent, Style}
+import chat.language.{Language}
 import server.plugin_store.{begun_line, command_button, done_line}
 import server.i18n.{store_button}
 import server.plugin_store.{HostPlugin, InstalledPlugin, Installation, PlanProblem, PluginState, Row, Shelf, Step, StoreLine, StoreNames, browse_lines, changed_since, files_of, held_back, host_plugin, info_lines, installed_plugins, list_lines, names_row, plain_line, plan_install, plan_update, release_asks_for, release_name, search_lines, shown, slot, standing, update_lines}
@@ -2023,12 +2024,14 @@ impl StoreProblem {
 // release's, with all of them as the mouse is on it.
 fn brief(words: String) -> Component {
     if words.len() <= BRIEF_MAX { return Component.literal(words) }
-    var cut = String()
-    for w in words.split(" ") {
-        if not cut.is_empty() and cut.len() + w.len() >= BRIEF_MAX { break }
-        if not cut.is_empty() { cut.push(' ') }
-        cut.push_str(w)
-    }
+    let bytes = words.to_bytes()
+    var end = BRIEF_MAX
+    while end > 0 and bytes[end] & 0xC0 == 0x80 { end -= 1 }
+    // At a space where one's near. Chinese and Japanese have none.
+    var space = end
+    while space > BRIEF_MAX / 2 and bytes[space] != 32 { space -= 1 }
+    if bytes[space] == 32 { end = space }
+    let cut = words[..end].copy()
     return Component.literal("{cut}…").styled(Style { hover_event: some(HoverEvent.ShowText(Box(Component.literal(words)))) })
 }
 
@@ -2052,9 +2055,20 @@ impl UpdaterWorker {
         self.log_card(Level.Info, msg, some(ChatCard.saying(Tone.Done, Component.literal(msg))))
     }
 
-    // `msg`, that something begins which takes a while: above the hotbar of the player who asked.
+    // `msg`, that another build is in, which the server still has to restart into.
+    fn log_waits(self, msg: String) {
+        self.log_card(Level.Info, msg, some(ChatCard.saying(Tone.Warn, Component.literal(msg))))
+    }
+
+    // `log_waits`, with a card that says which build it is alone, `name`.
+    fn log_staged(self, msg: String, name: String) {
+        self.log_card(Level.Info, msg, some(ChatCard { title: card_title(self.setup.locale, CardTitle.Updated), note: some(Component.literal(name)), tone: Tone.Warn }))
+    }
+
+    // `msg`, that something begins which takes a while: in the chat of the player who asked, and above
+    // their hotbar while it goes on.
     fn log_begun(self, msg: String) {
-        self.log_card(Level.Info, msg, none)
+        self.log(Level.Info, msg)
         if self.plugin_client != 0 {
             var o = self.out.copy()
             o.send(UpdateEvent.PluginBar(msg.copy(), self.plugin_client))
@@ -2580,7 +2594,12 @@ impl UpdaterWorker {
     fn apply_plugins(mut self, blobs: PluginDownloads, with_binary: bool, restart: bool, new_only: bool = false) -> bool {
         let paths = self.paths()
         if blobs.slow {
-            self.say(true, |loc| [begun_line(store_downloaded(loc))])
+            // It has a backup to make, whose size isn't known.
+            self.say(true, |loc| {
+                var line = begun_line(store_downloaded(loc))
+                line.long = true
+                [line]
+            })
             self.wake()
         }
         match install_verified(paths, self.setup.backups_dir.copy(), blobs.files.copy(), not with_binary, new_only: new_only) {
@@ -2992,7 +3011,7 @@ impl UpdaterWorker {
                         ok(why) => {
                             self.staged_tag = String()
                             self.staged_commit = String()
-                            self.log_done(updater_rollback_ok(loc))
+                            self.log_waits(updater_rollback_ok(loc))
                             if let detail = why {
                                 self.log(Level.Warn, updater_swap_unsettled(loc, self.setup.exe_path.copy(), detail))
                             }
@@ -3004,7 +3023,7 @@ impl UpdaterWorker {
                 self.staged_tag = chosen_tag.copy()
                 self.staged_commit = chosen_commit.copy()
                 if not plugins { self.build_alone() }
-                self.log_card(Level.Info, updater_staged(loc, build_name(chosen_tag.copy()), swapped.prev.copy()), some(ChatCard { title: card_title(loc, CardTitle.Updated), note: some(Component.literal(build_name(chosen_tag.copy()))), tone: Tone.Done }))
+                self.log_staged(updater_staged(loc, build_name(chosen_tag.copy()), swapped.prev.copy()), build_name(chosen_tag.copy()))
                 self.log_library(chosen_tag.copy(), swapped.library, swapped.unsettled.copy())
                 if plugins {
                     self.out.send(UpdateEvent.ReadyColdPluginUpdate { tag: chosen_tag, commit: chosen_commit, with_binary: true, client: self.plugin_client })
@@ -3154,7 +3173,7 @@ impl UpdaterWorker {
         match finish_upgrade(verified.take(), self.setup.release_base.copy(), line.tag.copy(), self.setup.target.copy(), self.setup.exe_path.copy()) {
             ok(swapped) => {
                 self.build_alone()
-                self.log_card(Level.Info, updater_staged_upgrade(loc, line.version.copy(), build_name(line.tag.copy()), swapped.prev.copy()), some(ChatCard { title: card_title(loc, CardTitle.Updated), note: some(Component.literal("Minecraft {line.version}")), tone: Tone.Done }))
+                self.log_staged(updater_staged_upgrade(loc, line.version.copy(), build_name(line.tag.copy()), swapped.prev.copy()), "Minecraft {line.version}")
                 self.log_library(line.tag.copy(), swapped.library, swapped.unsettled.copy())
                 let reason = upgrade_rejoin(loc, line.version.copy())
                 self.out.send(UpdateEvent.ReadyColdUpgrade { target_version: line.version, tag: line.tag, reason: reason })
@@ -3227,7 +3246,7 @@ impl UpdaterWorker {
             self.log(Level.Info, updater_plugins_rollback_marked(loc, from))
         }
         if has_prev or plugins_from == none {
-            self.log_done(updater_rollback_ok(loc))
+            self.log_waits(updater_rollback_ok(loc))
             if let why = unsettled {
                 self.log(Level.Warn, updater_swap_unsettled(loc, self.setup.exe_path.copy(), why))
             }
@@ -3558,4 +3577,19 @@ pub fn current_build_summary() -> String {
         return "{game_version()} ({BUILD_TAG}, {short_commit()}, {BUILD_CHANNEL})"
     }
     return "{game_version()} (dev)"
+}
+
+// What went wrong is cut in chat at a space, or in the middle of words that have none, as in Chinese,
+// and all of it is shown as the mouse is on it.
+@test
+fn a_long_reason_is_cut_in_chat() {
+    let words = "the download from the release page isn't what it says ".repeat(4)
+    for reason in [words, "下载的文件与发布页面上的校验和不一致。".repeat(4), "a".repeat(300)] {
+        let said = brief(reason.copy())
+        let text = said.get_string(Language.empty())
+        assert(text.len() <= BRIEF_MAX + 3 and text.ends_with("…") and reason.starts_with(text[..text.len() - 3]), "cut to {text}")
+        assert(text.len() > BRIEF_MAX / 2, "too little is left: {text}")
+        assert(said.to_json().contains(reason), "the rest of it can't be read")
+    }
+    assert(brief(String("no route to host")).get_string(Language.empty()) == "no route to host", "a short reason is cut")
 }

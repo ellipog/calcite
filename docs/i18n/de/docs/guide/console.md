@@ -78,12 +78,12 @@ Führt ein Spieler einen der Calcite-Befehle aus, steht die Antwort neben einem 
 
 | Rand | Bedeutung | Beispiel |
 | --- | --- | --- |
-| Blau | Eine Antwort, eine geänderte Einstellung oder etwas, das gerade begonnen hat | `tps`, `gmc` oder eine Seite des Plugin-Stores |
-| Grün | Es ist erledigt, oder es gab nichts mehr zu tun | Ein Update ist installiert, oder du hast schon den neuesten Build |
-| Gelb | Es wartet auf dich, oder es lief anders als gewünscht | Ein Plugin, das beim nächsten Neustart startet |
+| Blau | Eine Antwort, eine geänderte Einstellung oder etwas, das gerade begonnen hat | `tps`, `flyspeed` oder eine Seite des Plugin-Stores |
+| Grün | Es ist erledigt, oder es gab nichts mehr zu tun | Ein Backup ist gespeichert, oder du hast schon den neuesten Build |
+| Gelb | Es wartet auf dich, oder es lief anders als gewünscht | Ein neuer Build oder ein Plugin, das auf einen Neustart wartet |
 | Rot | Es wurde nicht ausgeführt, mit dem Grund | Ein fehlgeschlagener Download |
 
-Während der Server etwas prüft oder herunterlädt, steht das über der Schnellzugriffsleiste. Zeige mit der Maus auf den Namen eines Plugins oder einen gekürzten Text, um den Rest zu sehen. Mit einem Klick auf die Wörter in Klammern, etwa `[Installieren]`, geht es weiter. Konsole, RCON und Befehlsblöcke erhalten dieselben Antworten als reinen Text.
+Während der Server etwas prüft oder herunterlädt, steht das über der Schnellzugriffsleiste. Beginnt er, einen neuen Build herunterzuladen oder ein Backup zu erstellen, steht es auch im Chat. Zeige mit der Maus auf den Namen eines Plugins oder einen gekürzten Text, um den Rest zu sehen. Mit einem Klick auf die Wörter in Klammern, etwa `[Installieren]`, geht es weiter. Konsole, RCON und Befehlsblöcke erhalten dieselben Antworten als reinen Text.
 
 ## Logs {#logs}
 

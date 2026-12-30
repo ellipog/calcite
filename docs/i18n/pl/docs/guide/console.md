@@ -78,12 +78,12 @@ Gdy gracz użyje jednego z poleceń Calcite, odpowiedź pojawia się obok koloro
 
 | Krawędź | Znaczenie | Przykład |
 | --- | --- | --- |
-| Niebieska | Odpowiedź, zmienione ustawienie albo coś, co się właśnie zaczęło | `tps`, `gmc` albo strona sklepu z wtyczkami |
-| Zielona | Gotowe albo nie było już nic do zrobienia | Aktualizacja jest zainstalowana albo masz już najnowszą kompilację |
-| Żółta | Coś czeka na ciebie albo wynik jest inny niż w poleceniu | Wtyczka, która uruchomi się po następnym restarcie |
+| Niebieska | Odpowiedź, zmienione ustawienie albo coś, co się właśnie zaczęło | `tps`, `flyspeed` albo strona sklepu z wtyczkami |
+| Zielona | Gotowe albo nie było już nic do zrobienia | Kopia zapasowa jest zapisana albo masz już najnowszą kompilację |
+| Żółta | Coś czeka na ciebie albo wynik jest inny niż w poleceniu | Nowa kompilacja albo wtyczka, która czeka na restart |
 | Czerwona | Nie udało się, wraz z powodem | Nieudane pobieranie |
 
-Gdy serwer coś sprawdza lub pobiera, informuje o tym nad paskiem szybkiego dostępu. Wskaż nazwę wtyczki lub skrócony tekst, aby zobaczyć resztę, i kliknij słowa w nawiasach, na przykład `[Zainstaluj]`, aby przejść dalej. Konsola, RCON i bloki poleceń dostają te same odpowiedzi jako zwykły tekst.
+Gdy serwer coś sprawdza lub pobiera, informuje o tym nad paskiem szybkiego dostępu. Gdy zaczyna pobierać nową kompilację lub tworzyć kopię zapasową, pisze o tym także na czacie. Wskaż nazwę wtyczki lub skrócony tekst, aby zobaczyć resztę, i kliknij słowa w nawiasach, na przykład `[Zainstaluj]`, aby przejść dalej. Konsola, RCON i bloki poleceń dostają te same odpowiedzi jako zwykły tekst.
 
 ## Dzienniki {#logs}
 

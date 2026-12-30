@@ -78,12 +78,12 @@ Quando um jogador usa um dos comandos do Calcite, a resposta aparece ao lado de 
 
 | Borda | Significado | Exemplo |
 | --- | --- | --- |
-| Azul | Uma resposta, uma configuração que você mudou ou algo que começou | `tps`, `gmc` ou uma página da loja de plugins |
-| Verde | Está feito, ou não havia mais nada a fazer | Uma atualização foi instalada, ou você já tem a build mais recente |
-| Amarelo | Está esperando você, ou saiu diferente do que você pediu | Um plugin que inicia na próxima reinicialização |
+| Azul | Uma resposta, uma configuração que você mudou ou algo que começou | `tps`, `flyspeed` ou uma página da loja de plugins |
+| Verde | Está feito, ou não havia mais nada a fazer | Um backup foi salvo, ou você já tem a build mais recente |
+| Amarelo | Está esperando você, ou saiu diferente do que você pediu | Uma build nova ou um plugin que espera uma reinicialização |
 | Vermelho | Não foi feito, e por quê | Um download que falhou |
 
-Enquanto o servidor verifica ou baixa algo, ele avisa acima da hotbar. Passe o mouse sobre o nome de um plugin ou um texto cortado para ver o resto, e clique nas palavras entre colchetes, como `[Instalar]`, para continuar. O console, o RCON e os blocos de comando recebem as mesmas respostas como texto simples.
+Enquanto o servidor verifica ou baixa algo, ele avisa acima da hotbar. Quando começa a baixar uma build nova ou a fazer um backup, ele avisa no chat também. Passe o mouse sobre o nome de um plugin ou um texto cortado para ver o resto, e clique nas palavras entre colchetes, como `[Instalar]`, para continuar. O console, o RCON e os blocos de comando recebem as mesmas respostas como texto simples.
 
 ## Logs {#logs}
 
