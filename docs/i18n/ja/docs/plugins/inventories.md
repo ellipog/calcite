@@ -147,7 +147,38 @@ pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
 
 `item.current_tooltip(ctx)` の戻り値で `.hides(name)` を呼ぶと、指定したコンポーネントが非表示の一覧にあるかを `hide_tooltip` の設定に関係なく確認できます。`enchantments` と `minecraft:enchantments` のように表記を変えても、同じコンポーネントを `hide` と `show` の両方には指定できません。
 
+`hide_groups` と `show_groups` には `TooltipGroup` の値を指定します。名前と同じ編集で一緒に使えます。`TooltipGroup.Details` はアイテムの中身を表し、`potion_contents`、`banner_patterns`、`map_id`、`written_book_content` など 17 個のコンポーネントを含みます。`jukebox_playable`、`ominous_bottle_amplifier`、`suspicious_stew_effects` は含まれませんが、名前を指定すれば隠せます。ほかのグループはどれもコンポーネント 1 個で、`components()` で ID を取得できます。隠したグループのうち 1 行だけを再び表示するには、あとの編集でその名前を `show` に指定します。`hides_group(group)` と `hidden_groups()` は、全体が隠れているグループだけを数えます。
+
+未知のコンポーネントを指定した場合や、同じものを隠しながら表示しようとした場合、アイテムは元のままです。アイテムが既定で隠しているものを表示すると、その変更はスタックに保存されます。`item.reset("tooltip_display")` で既定値に戻ります。隠した行が消えるのはツールチップからだけです。コンポーネントはクライアントに送られるので、秘密のデータは非公開コンポーネントに入れてください。
+
 `item.current_model_data(ctx)` は実際に適用されるモデルデータを読み取ります。指定したリストだけが置き換わります。`[]` を渡すとそのチャンネルが空になり、ほかのチャンネルの値と順序は変わりません。新しい色は 24 ビット RGB で指定します。値が変わらなければ、コンポーネントが未指定、削除済み、継承のいずれであっても、その状態を保ちます。
+
+### 名前、レア度、説明文 {#names-rarity-and-lore}
+
+`calcite.item_names` は、プレイヤーに見える名前を返します。この例では、スタックの名前を角括弧で囲んで送ります。カーソルを合わせるとツールチップが表示されます。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_names.{ItemName}
+import calcite.items.{edit_item}
+import calcite.kit.{to_bytes}
+
+pub fn show_name(ctx: RegionCtx, player: Player, stack: List<u8>) ! AbiError {
+    let item = try edit_item(ctx, stack)
+    let name = try ItemName.read(ctx, item)
+    try ctx.player_send(player, to_bytes(name.label()), false)
+}
+```
+
+`text()` はカスタム名を返します。なければ署名済みの本の題名、それもなければアイテム自体の名前です。ポーション、効果付きの矢、プレイヤーの頭、`lodestone_tracker` を持つコンパス、染色した盾の名前は、スタックの内容によって変わります。プラグインのアイテムの名前は `item_name`、なければ ID から決まります。`base` がこれらのアイテムの場合、クライアントはスタックの内容から名前を決めるため、別の名前が表示されることがあります。
+
+`styled()` はレア度の色を付け、カスタム名を斜体にします。`hover` はツールチップだけで、独自のテキストに使えます。プラグインのコンポーネントと無効なエンチャントは、アイテムの中にあるスタックのものも含めて除かれます。`custom_data` はアイテムと一緒にクライアントへ送られるものなので、そのまま残ります。
+
+翻訳される名前は、各クライアントの言語で表示されます。`translation_key()` はアイテム自体の名前の翻訳キーを返します。ログなどで英語のテキストが必要なら、`ctx.text_plain(to_bytes(name.text()))` を呼びます。`components` と同じく、`ItemName.read` には API 1.142 が必要で、`on_load` では `wrong_phase` を返します。
+
+`Rarity.read(ctx, item)` は保存されているレア度を返し、`Rarity.Epic.set(mut item)` で変更できます。`name.rarity` は名前の色と同じくエンチャントも考慮しますが、無効なエンチャントは考慮しません。
+
+カスタム名と説明文は、テキスト側で指定しないかぎり斜体になります。`upright(ctx, text)` は `Text` を斜体にならないタグに変換します。`item.set("custom_name", tag)` や `item.lore_line` に使えます。`shown_lore(ctx, item)` は、ツールチップと同じ色と斜体の付いた説明文を返します。
 
 ### プレイヤーごとの説明文 {#lore-per-viewer}
 
@@ -156,6 +187,69 @@ pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
 `key` は、`charm` のような、プラグインのカスタムアイテムのパスです。それ以外のスタックに説明文を付けるには、`viewer_key` でスタックにキーを付けます。このキーはほかのクライアントからも見えるので、表示にだけ使ってください。行のないキーは、アイテムの説明文を隠します。クリエイティブモードのプレイヤーには、保存済みの説明文が表示されます。
 
 別の名前空間のキーは `denied`、キー 32 個、1 キーあたり 16 行、1 行あたり 256 バイト、合計 8192 バイトのいずれかを超えると `bad_argument` で失敗します。
+
+### アイテムのテキスト表現 {#items-as-text}
+
+`calcite.item_text` は、コマンドと同じ書き方でアイテムをテキストにします。設定ファイルに保存したり、管理者に内容を見せたりするときに使えます。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_text.{format_item, parse_item}
+import calcite.items.{edit_item}
+
+// Such as minecraft:iron_sword[minecraft:damage=5,!minecraft:tool].
+pub fn describe(ctx: RegionCtx, stack: List<u8>) -> String ! AbiError {
+    let item = try edit_item(ctx, stack)
+    return try format_item(ctx, item)
+}
+
+pub fn three_of(ctx: RegionCtx, text: String) -> List<u8> ! AbiError {
+    let item = try parse_item(ctx, text, 3)
+    return try item.build(ctx)
+}
+```
+
+テキストには完全な ID とスタック独自の変更が入り、個数とアイテムの既定値は入りません。`hover` とは違い、非公開のものも含めてプラグインのコンポーネントが入るので、見せてはいけないプレイヤーには表示しないでください。
+
+`parse_item` は `iron_sword[damage=5,!tool]` のような `/give` と同じ書き方を読み取り、できあがったスタックを検証します。未知のアイテムには `not_found`、そのほかの読み取れないものには `bad_argument` を返します。テキストから同じスタックに戻せない場合、`format_item` は `unsupported` を返します。無効なエンチャントがある場合、データに NaN がある場合、変更が 64 KiB を超える場合です。
+
+### 食べ物、飲み物、装備 {#food-drinks-and-equipment}
+
+`calcite.consumables` では、アイテムを消費したときの動作を設定します。`tonic` は 0.5 秒で飲める飲み物を作ります。毒を治したあと、2 回に 1 回の割合で移動速度を上げ、10 秒のクールダウンを始めます。
+
+```calx
+import calcite.{AbiError, REGISTRY_MOB_EFFECT, RegionCtx}
+import calcite.consumables.{Consumable, ConsumeEffect, Food, UseAnimation, UseCooldown}
+import calcite.items.{ItemEffect, new_item}
+import calcite.registry_sets.{RegistrySet}
+import calcite.sounds.{SoundEvent}
+
+pub fn tonic(ctx: RegionCtx) -> List<u8> ! AbiError {
+    var poison = RegistrySet.empty(REGISTRY_MOB_EFFECT)
+    _ = try poison.add(ctx, "poison")
+    let drink = Consumable {
+        seconds: 0.5f32, animation: UseAnimation.Drink, particles: false,
+        sound: some(SoundEvent.Named("item.honey_bottle.drink")),
+        effects: [
+            ConsumeEffect.Remove(poison),
+            ConsumeEffect.Apply([ItemEffect { id: "speed", ticks: 200 }], 0.5f32),
+        ],
+    }
+    let gain = Food { nutrition: 2, saturation: 0.4f32, can_always_eat: true }
+    let wait = UseCooldown { seconds: 10.0f32 }
+    var item = try new_item("honey_bottle")
+    try drink.set(mut item)
+    try gain.set(mut item)
+    try wait.set(mut item)
+    return try item.build(ctx)
+}
+```
+
+`Consumable` のないアイテムは、食べることも飲むこともできません。`Food` は回復する満腹度を決めます。`can_always_eat` がない場合、空腹でないプレイヤーが使えるのはクリエイティブモードのときだけです。`effects` は使い終えたときに順番に実行されます。`Apply` は 1 回の抽選で、すべての効果を付けるか、まったく付けないかを決めます。ほかに `Remove`、`ClearAll`、`Teleport`、`PlaySound` があります。`sound` がなければ、使っても音は鳴りません。
+
+`calcite.equipment` の `Equippable` は `equippable` コンポーネント全体を表します。スロット、効果音、`asset_id`、着用できる相手、ディスペンサーやハサミが使えるかどうかを設定できます。
+
+`read` と `set` の使い方は `AttackRange` と同じです。よく使う項目だけなら `item.food`、`item.cooldown`、`item.equip` で手短に設定できます。カスタムアイテムの既定値にするには、`as_tag()` を `components` に入れます。`hidden_effect` を持つ効果は保持できないため、`Consumable.read` は `unsupported` を返します。そのようなスタックは `item.component` で読み取ってください。
 
 ### アイテムのアビリティ {#item-abilities}
 
@@ -300,6 +394,30 @@ pub fn packed(ctx: RegionCtx, items: Tag) -> List<u8> ! AbiError {
 `ItemSlots.empty(size)` か保存済みのリストから始めます。`get(slot)` はコピーまたは `none` を返します。どちらの方法でも、保存済みの数量が 1～99 個なら、そのアイテムの現在のスタック上限を超えていてもそのまま読み取ります。書き込む前に `build(ctx)` でスタックを検証してください。`set(ctx, slot, stack)` は置き換える前にスタックを検証します。空にするには `none` を渡します。`items(ctx)` と `container(ctx)` は各スタックを検証してから、中身のあるスロットだけを番号順に出力します。インベントリには書き込みません。
 
 `edit.with_type(ctx, "iron_pickaxe")` は個数、明示した値、削除指定を保った検証済みのコピーを作ります。他のコンポーネントは新しい種類の既定値を継承します。個数が新しい上限を超えて失敗しても、元のスタックは変わりません。
+
+### 自分のデータにアイテムを保存する {#items-in-your-own-data}
+
+`calcite.item_records` は、スタックを保存レコードやファイル用のバイト列に変換し、元に戻します。`save_items(ctx, items)` は 256 スロットまで受け取り、空きスロットは `none` で表します。`load_items(ctx, bytes)` は、順序、長さ、空きスロットもそのままの同じリストを返します。1 つのスタックには `save_item` と `load_item` を使います。非公開のものを含むすべてのコンポーネント、コンテナの中身、1～99 個の数量を保持します。アイテムの上限を超える数量も残りますが、`build(ctx)` はそれを拒否するため、スロットに入れる前に分けてください。
+
+```calx
+import calcite.{AbiError, DATA_OWNER_PLAYER, LIFETIME_SAVED, Player, RegionCtx}
+import calcite.item_records.{load_items, save_items}
+import calcite.items.{ItemEdit}
+
+pub fn store_backpack(ctx: RegionCtx, player: Player, items: List<ItemEdit?>) ! AbiError {
+    try ctx.data_write(DATA_OWNER_PLAYER, player.raw, LIFETIME_SAVED, "backpack", try save_items(ctx, items))
+}
+
+pub fn backpack(ctx: RegionCtx, player: Player) -> List<ItemEdit?> ! AbiError {
+    let record = try ctx.data_read(DATA_OWNER_PLAYER, player.raw, LIFETIME_SAVED, "backpack")
+    if record.is_empty() { return [] }
+    return try load_items(ctx, record)
+}
+```
+
+どの呼び出しも、すべてのスタックを処理できなければ失敗するため、リストの一部だけが返ることはありません。スタックが無効な場合や、レコードが 2 MiB または 64 段の入れ子を超える場合、保存は `bad_argument` で失敗します。`data_write` が受け取るレコードは 1 MiB までです。読み込みは、バイト列が 1 つの NBT タグでなければ `bad_layout`、見つからないプラグインのものなど、未登録のアイテムがあれば `not_found`、レコードにそのほかの問題があれば `bad_argument` で失敗します。読み込みに失敗したときは、レコードを残しておいてください。ワールドのレジストリが揃う前（`on_load` の中など）は、保存も読み込みも `wrong_phase` で失敗します。
+
+レコードには保存したゲームのバージョンが記録され、別のバージョンで読み込むと `unsupported` で失敗します。アップデート後にそれでも試すには、`any_version: true` を渡します。変換は行われないため、形式が変わったスタックは失敗したり、異なる内容になったりすることがあります。新しいバージョンの SDK で追加されたフィールドを含むレコードは、常に `unsupported` で失敗します。レコードを置き換える前に結果を確認してください。
 
 ## SDK を使わずにスタックを作る {#building-stacks-without-the-sdk}
 

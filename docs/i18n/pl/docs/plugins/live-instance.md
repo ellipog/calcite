@@ -864,7 +864,7 @@ Większość tych problemów pojawiła się podczas przenoszenia moda Create do 
 
 ## Testowanie {#testing}
 
-Instancja live potrzebuje serwera z otwartymi światami, więc [test samego hosta](testing.md) nie wystarczy. Uruchom serwer testowy z osobnym katalogiem świata. Nigdy nie używaj do tego świata, na którym ci zależy. Sprawdź działanie wtyczki poleceniami `/setblock`, `/data get block`, `/execute if block`, `/tick step` i `/forceload`. Polecenie `data get block` pokazuje dane, które zostaną zapisane, więc sprawdza też działanie `block_entity_read`.
+Instancja live potrzebuje serwera z otwartymi światami, więc [test samego hosta](testing.md#test-the-host-alone) nie wystarczy. Uruchom serwer testowy z osobnym katalogiem świata. Nigdy nie używaj do tego świata, na którym ci zależy. Sprawdź działanie wtyczki poleceniami `/setblock`, `/data get block`, `/execute if block`, `/tick step` i `/forceload`. Polecenie `data get block` pokazuje dane, które zostaną zapisane, więc sprawdza też działanie `block_entity_read`.
 
 Dla każdego bytu blokowego warto wykonać następujące testy.
 

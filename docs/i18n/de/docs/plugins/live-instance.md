@@ -864,7 +864,7 @@ Die meisten dieser Probleme traten bei der Umsetzung der Create-Mod als Plugin a
 
 ## Tests {#testing}
 
-Eine Live-Instanz braucht einen Server mit Welten. Ein [Test nur mit dem Host](testing.md) reicht daher nicht aus. Starte einen Testserver mit einem eigenen Weltordner. Verwende dafür niemals eine Welt, die dir wichtig ist. Prüfe das Verhalten mit `/setblock`, `/data get block`, `/execute if block`, `/tick step` und `/forceload`. Was `data get block` anzeigt, wird auch gespeichert. Damit testest du zugleich `block_entity_read`.
+Eine Live-Instanz braucht einen Server mit Welten. Ein [Test nur mit dem Host](testing.md#test-the-host-alone) reicht daher nicht aus. Starte einen Testserver mit einem eigenen Weltordner. Verwende dafür niemals eine Welt, die dir wichtig ist. Prüfe das Verhalten mit `/setblock`, `/data get block`, `/execute if block`, `/tick step` und `/forceload`. Was `data get block` anzeigt, wird auch gespeichert. Damit testest du zugleich `block_entity_read`.
 
 Für jede Blockentität lohnen sich die folgenden Tests.
 

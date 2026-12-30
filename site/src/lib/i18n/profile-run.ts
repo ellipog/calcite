@@ -141,6 +141,52 @@ const PL: RunText = {
 	wait_save_writers: 'Zapis danych graczy i innych plików',
 };
 
+const RU: RunText = {
+	build: 'Сборка',
+	release: 'релизная',
+	debug: 'отладочная',
+	branch: 'Ветка',
+	localChanges: '{branch}, с локальными изменениями',
+	processor: 'Процессор',
+	container: 'Контейнер',
+	yes: 'да',
+	packs: 'Датапаки',
+	otherPacks: 'ещё {count}',
+	threads: 'Потоки',
+	pool: 'Пул',
+	count: 'Максимум потоков',
+	perDimension: 'по {count} на измерение',
+	settings: 'Настройки',
+	setting: 'Настройка',
+	rules: 'Игровые правила',
+	rule: 'Игровое правило',
+	value: 'Значение',
+	tick_work: 'Параллельные задачи в тике',
+	generators: 'Генерация мира',
+	chunk_readers: 'Чтение чанков',
+	chunk_savers: 'Сохранение чанков',
+	packets: 'Кодирование пакетов',
+	rays: 'Проверка видимости скрытых руд',
+	save_writers: 'Запись данных игроков и других файлов',
+	region_files: 'Чтение и запись файлов регионов',
+	light: 'Освещение',
+	generator_lead: 'Распределение задач генерации мира',
+	other: 'Прочее',
+	busy: 'Занятость',
+	inLine: 'В ожидании процессора',
+	queue: 'Задачи в работе, среднее / максимум',
+	chunksAway: 'Запрошенные, но ещё не готовые чанки, среднее / максимум',
+	waits: 'Чего ждал поток тиков',
+	waitedFor: 'Ожидание: {what}',
+	times: 'Число ожиданий',
+	wait_chunk: 'Срочная загрузка чанка',
+	wait_light: 'Расчёт освещения',
+	wait_generator: 'Поиск или размещение структуры или биома',
+	wait_region_read: 'Чтение из файла региона',
+	wait_region_sync: 'Запись файлов регионов на диск',
+	wait_save_writers: 'Запись данных игроков и других файлов',
+};
+
 const DE: RunText = {
 	build: 'Build',
 	release: 'Release',
@@ -417,7 +463,7 @@ const ZH: RunText = {
 	wait_save_writers: '写入玩家数据等文件',
 };
 
-const TEXT: Record<Locale, RunText> = { en: EN, zh: ZH, ja: JA, es: ES, pt: PT, nb: NB, sv: SV, de: DE, pl: PL };
+const TEXT: Record<Locale, RunText> = { en: EN, zh: ZH, ja: JA, es: ES, pt: PT, nb: NB, sv: SV, de: DE, pl: PL, ru: RU };
 
 export function runText(locale: Locale): RunText {
 	return TEXT[locale];

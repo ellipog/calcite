@@ -79,7 +79,7 @@ export function TickTimeline({
 	onClearFocus?: () => void;
 }) {
 	const { locale } = useLocale();
-	const { label, number, percent, axis } = profileCharts(locale);
+	const { label, number, percent, axis, milli } = profileCharts(locale);
 	const phases = profilePhases(locale);
 	const budgetMs = 1000 / Math.max(1, tickRate || 20);
 	const [range, setRange] = useState<[number, number] | null>(null);
@@ -259,9 +259,9 @@ export function TickTimeline({
 						{(
 							[
 								[label.ticks, `#${number(ticks[startIdx].t)}–${number(ticks[endIdx - 1].t)}`],
-								[label.mean, `${number(stats.meanMs, 2)} ms`],
-								['p95', `${number(stats.p95Ms, 2)} ms`],
-								[label.max, `${number(stats.maxMs, 2)} ms`],
+								[label.mean, `${number(stats.meanMs, 2)} ${milli}`],
+								['p95', `${number(stats.p95Ms, 2)} ${milli}`],
+								[label.max, `${number(stats.maxMs, 2)} ${milli}`],
 								[label.overBudget, number(stats.over)],
 							] as const
 						).map(([k, v]) => (
@@ -352,7 +352,7 @@ export function TickTimeline({
 				</span>
 				{yTicks.map((v, k) => (
 					<span key={v} className="pointer-events-none absolute -translate-y-1/2 pr-2 text-right font-mono text-[11px] leading-none tabular-nums" style={{ right: `calc(100% - ${ML}px)`, top: yOf(v) }}>
-						{k === yTicks.length - 1 ? `${axis(v)} ms` : axis(v)}
+						{k === yTicks.length - 1 ? `${axis(v)} ${milli}` : axis(v)}
 					</span>
 				))}
 				{!solo && budgetMs <= yMax && (
@@ -360,7 +360,7 @@ export function TickTimeline({
 						className="pointer-events-none absolute -translate-y-1/2 bg-ink px-1 py-0.5 font-mono text-[11px] leading-none text-paper tabular-nums"
 						style={{ right: `calc(100% - ${ML - 6}px)`, top: yOf(budgetMs) }}
 					>
-						{number(budgetMs)} ms
+						{number(budgetMs)} {milli}
 					</span>
 				)}
 				{xLabels.map((i, k) => (
@@ -388,7 +388,7 @@ export function TickTimeline({
 					</div>
 					<div className="mb-2 flex items-baseline gap-2 rule-b pb-2 whitespace-nowrap">
 						<b className="font-display text-[22px] leading-none font-extrabold tracking-[-0.03em] tabular-nums">{number(hb.maxNs / 1e6, 2)}</b>
-						<span>{hb.count > 1 ? label.msSlowest : 'ms'}</span>
+						<span>{hb.count > 1 ? label.msSlowest : milli}</span>
 						<span className="ml-auto tabular-nums">{tpl(label.ofBudget, { pct: percent((hb.maxNs / 1e6 / budgetMs) * 100, 0) })}</span>
 					</div>
 					<div className="grid gap-1">
@@ -397,9 +397,9 @@ export function TickTimeline({
 							.sort((a, b) => b.v - a.v)
 							.slice(0, 5)
 							.map((x) => (
-								<TipRow key={x.id} strong={x.id === solo} k={<><Swatch fill={fills[x.id]} />{phases[x.id].label}</>} v={`${number(x.v, 2)} ms`} />
+								<TipRow key={x.id} strong={x.id === solo} k={<><Swatch fill={fills[x.id]} />{phases[x.id].label}</>} v={`${number(x.v, 2)} ${milli}`} />
 							))}
-						{hb.count > 1 && <TipRow k={label.meanOfThese} v={`${number(hb.avgNs / 1e6, 2)} ms`} />}
+						{hb.count > 1 && <TipRow k={label.meanOfThese} v={`${number(hb.avgNs / 1e6, 2)} ${milli}`} />}
 					</div>
 					{(hb.flags & (FLAG_SPIKE | FLAG_AUTOSAVE | FLAG_JOURNAL)) !== 0 && (
 						<div className="mt-2 flex gap-1.5">

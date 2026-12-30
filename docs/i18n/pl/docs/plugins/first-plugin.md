@@ -104,3 +104,5 @@ Wykonaj polecenie w katalogu tymczasowym. Sprawdź, czy pojawiły się oba wiers
 hello: Hello from Calx!
 Loaded hello 0.1.0
 ```
+
+Aby przetestować wtyczkę na prawdziwym serwerze, zacznij od `plugins/samples/template` i poradnika [Testowanie wtyczki](testing.md).

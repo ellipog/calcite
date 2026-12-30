@@ -199,7 +199,40 @@ fn store_group(settings: mut Section, name: String, values: Section) -> String !
 }
 ```
 
+Um `SectionPath` também trabalha diretamente nas suas configurações. `section(settings, path)` encontra uma seção abaixo dele ou retorna `none`. `create` cria uma com uma cópia dos valores de outra, ou uma vazia com `Section.new()`. `set` e `remove` alteram uma configuração da seção, e `at` dá o caminho completo da configuração para os outros métodos de `settings`, como `get_int`, `set_typed` ou `add_default`. A seção superior e todos os outros caminhos veem a mudança na hora. Todas essas chamadas falham se o caminho não levar mais a uma seção. Quando `create` substitui uma, os caminhos antigos levam à nova.
+
+```calx
+import calcite.configuration.{SavedLocation, Section, SectionPath, quote}
+import std.toml.{Toml}
+
+fn add_arena(settings: mut Section, name: String, exit: SavedLocation) -> SectionPath ! String {
+    let arena = try SectionPath.root().create(mut settings, "arenas.{quote(name)}", try Section.parse("players = 8"))
+    try arena.set(mut settings, "open", Toml.Bool(true))
+    let key = try arena.at(settings, "exit")
+    try settings.set_typed(key, exit)
+    return arena
+}
+```
+
+Para caminhos com outro separador, como `groups/north.east` de um comando, `SectionPath.split(text, '/')` usa cada nome como está escrito. `join('/')` junta os nomes de novo e falha se um deles contiver `/`.
+
 `get_bools` lê um vetor de booleanos e `get_numbers` um de inteiros ou números de ponto flutuante. Um único valor do tipo errado faz a leitura falhar. `fill_defaults` completa os valores padrão que faltam, inclusive dentro das tabelas. Os vetores existentes ficam intactos. Para combinar camadas, chame `set_defaults` com os valores que devem prevalecer e depois `fill_defaults` com os seguintes. `get_defaults()` devolve uma cópia independente dos valores padrão, inclusive os ocultos pelas configurações em uso.
+
+Um valor errado não precisa comprometer os outros. Defina os valores padrão e depois chame `drop_mistyped()`. A função remove cada configuração cujo tipo difere do tipo do valor padrão, para que o padrão passe a valer, e retorna uma mensagem sobre cada uma. Um inteiro serve onde o padrão é um número de ponto flutuante, e um vetor precisa conter o mesmo tipo que o vetor padrão. `set_vector` e `set_location` gravam números de ponto flutuante, então use um ponto decimal nos valores padrão deles, como em `y = 64.0`. As [configurações com tipo](#typed-settings) não são verificadas. Configurações sem valor padrão são mantidas, e o arquivo não muda. Um valor pode ter o tipo certo e ainda assim gerar erro, como um número fora do intervalo. Nesse caso, remova-o com `remove` e leia de novo para obter o padrão.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx}
+import calcite.configuration.{Section}
+
+fn checked_settings(ctx: RegionCtx, defaults: Section) -> Section ! AbiError {
+    var settings = try Section.read(ctx)
+    settings.set_defaults(defaults)
+    for problem in settings.drop_mistyped() {
+        try ctx.log(LOG_LEVEL_WARN, "config.toml: {problem}")
+    }
+    return settings
+}
+```
 
 Em um vetor misto, `array(path)` escolhe o vetor inteiro do arquivo, mesmo que esteja vazio. Se a chave não existir ou o valor for de outro tipo, usa o vetor padrão ou retorna `none` se não houver um. `array_or(path, fallback)` usa a lista indicada no lugar dos padrões da configuração. Se você omitir a lista, usa `[]`. `is_array(path)` só consulta os padrões se a chave não existir no arquivo. Caminhos inválidos ou que passam por um escalar continuam gerando erro.
 
@@ -246,6 +279,8 @@ fn destination(settings: Section, name: String) -> NamedLocation? ! String {
 }
 ```
 
+`get_argb` lê uma cor com a opacidade no início, então `0x80ff0000` é um vermelho semitransparente. `get_uuid` lê um UUID com ou sem hifens. `get_timestamp` lê uma data e hora com deslocamento em relação ao UTC, como `2027-01-05T18:00:00Z`, e retorna os milissegundos desde 1970, como `now_millis` em `calcite.kit`. Sem o deslocamento, ocorre um erro. Para gravar, use `set_argb`, `set_uuid` e `set_timestamp`.
+
 Quando os registros de itens estiverem disponíveis, `settings.get_item(ctx, "reward")` lê uma pilha completa de uma string SNBT. Antes de alterar a captura, `settings.set_item(ctx, "reward", item)` verifica se a pilha é preservada ao gravá-la e lê-la novamente. As duas chamadas usam as verificações de itens do servidor e limitam o texto SNBT a 2 MiB. Nenhuma altera o inventário.
 
 Se o item não estiver configurado, a leitura retorna `none`. Os erros do tipo `String` indicam o caminho e o problema de análise ou validação. O limite de 64 níveis de aninhamento de contêineres vale para a pilha inteira, incluindo a raiz e os componentes.
@@ -258,6 +293,113 @@ fn set_reward_count(ctx: RegionCtx, settings: mut Section, path: String, count: 
     var item = try settings.get_item(ctx, path) else return
     item.set_amount(count)
     try settings.set_item(ctx, path, item)
+}
+```
+
+`get_text` lê um componente de texto de uma string SNBT, escrita como em `/tellraw`. `set_text` guarda o componente inteiro, com as ações ao clicar ou passar o cursor. Nos dois casos, o servidor verifica se é um componente, e os limites são os mesmos de uma pilha. O resultado é NBT para chamadas como `player_send`. Texto simples precisa das próprias aspas, como mostra `goodbye`. Para texto com [marcação](calling-the-host.md#ids-and-text), como `<gold>Hello`, leia uma string e passe-a para `Text.parse`.
+
+```toml
+welcome = '{text:"Welcome back",color:"gold",hover_event:{action:"show_text",value:"Type /help"}}'
+goodbye = '"See you soon"'
+starter = ['{id:"minecraft:bread",count:16}', '{id:"minecraft:stone_pickaxe"}']
+```
+
+`get_items` e `get_texts` leem um vetor dessas strings, e `set_items` e `set_texts` gravam um. Uma única entrada inválida faz a chamada inteira falhar. O erro indica qual é, como `starter[1]` para a segunda. `sections(path)` retorna cada tabela de um vetor de tabelas como uma seção, e `set_sections` as grava de volta sem os valores padrão.
+
+`copy_to(mut target, replace)` mescla os valores de uma seção em outra, tabela por tabela. Com `false`, o destino mantém os próprios valores e, com `true`, os copiados prevalecem. Uma configuração com tipo é sempre mantida ou substituída por inteiro. Os valores padrão não são copiados. Para torná-los explícitos, copie a seção que `get_defaults()` devolve.
+
+Para um registro salvo ou uma mensagem, `snapshot()` retorna um `SectionSnapshot` com os valores definidos. A chamada falha se algum deles não fosse preservado em TOML, como 30 de fevereiro, e o registro fica como estava. `section()` devolve os valores para leitura e edição, sem os padrões. Aqui, as escolhas de cada jogador têm prioridade sobre as configurações do arquivo.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.attrs.{Owner, save}
+import calcite.configuration.{Section, SectionSnapshot}
+
+@save(per: Owner.Player)
+pub struct Preferences {
+    pub chosen: SectionSnapshot = SectionSnapshot {}
+}
+
+fn preferences(ctx: RegionCtx, player: Player) -> Section ! AbiError {
+    let saved = try Preferences.of(ctx, player)
+    var settings = saved.chosen.section()
+    settings.set_defaults(try Section.read(ctx))
+    return settings
+}
+
+fn choose(ctx: RegionCtx, player: Player, settings: Section) ! AbiError {
+    let ok(chosen) = settings.snapshot() else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    try Preferences { chosen: chosen }.put(ctx, player)
+}
+```
+
+## Configurações com tipo {#typed-settings}
+
+Quando uma configuração pode conter coisas diferentes, guarde o tipo com ela. `set_typed` grava uma tabela com o nome do tipo, e `typed` lê um valor apenas como esse tipo. Se o arquivo tiver outro tipo ou nada, você recebe o valor padrão, se ele for do tipo certo, ou `none`. `typed_or(path, fallback)` usa o valor indicado no lugar do padrão da configuração. Um valor é sempre usado inteiro, então os padrões não preenchem campos isolados. Já `write_defaults` faz isso, pois acrescenta cada chave que falta no arquivo. Um `type` correto com um campo inválido gera um erro.
+
+| Tipo | `type` no arquivo | Campos |
+| --- | --- | --- |
+| `SavedLocation` | `location` | `x`, `y` e `z` e, se necessário, `world`, `yaw` e `pitch` |
+| `Direction` | `direction` | `yaw` e `pitch` |
+| `Vec3` | `vector` | `x`, `y` e `z` |
+| `Color` | `color` | `argb` |
+| `PlayerRef` | `player` | `uuid` |
+| `SavedItem` | `item` | `snbt` |
+
+```toml
+[arena.exit]
+type = "location"
+world = ""
+x = 0.5
+y = 64
+z = -8.5
+yaw = 90
+
+[arena.owner]
+type = "player"
+uuid = "069a79f4-44e9-4726-a5be-fca90e38aaf5"
+```
+
+`capture(ctx, value)` cria um `SavedLocation`, `PlayerRef` ou `SavedItem`, e `resolve(ctx)` reencontra o original: um mundo carregado, um jogador que o servidor já viu ou um item dos registros. Se ele não existir, `resolve` falha. `Direction.toward(vector)` e `vector()` convertem vetores em direções e vice-versa. Um `world` vazio significa nenhum mundo, então a localização acima é resolvida com o mundo 0. Mantenha a linha, pois `write_defaults` preenche um `world` ausente com o valor padrão. O exemplo coloca a localização no mundo da arena.
+
+```calx
+import calcite.{AbiError, Location, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{SavedLocation, Section}
+
+fn arena_exit(ctx: RegionCtx, settings: Section, arena: Location) -> Location ! AbiError {
+    let ok(saved) = settings.typed<SavedLocation>("arena.exit") else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    let place = saved else return arena
+    var at = try place.resolve(ctx)
+    if at.world == 0 { at.world = arena.world }
+    return at
+}
+```
+
+Para um tipo próprio, implemente `Setting` com um nome que comece com o ID do seu plugin. `@toml`, de `std.toml`, escreve a conversão. `set_typed` lê a tabela de volta e falha se algo se perdeu.
+
+```calx
+import calcite.configuration.{Setting}
+import std.toml.{Toml, toml}
+
+@toml
+pub struct Kit {
+    pub cooldown: i64 = 300
+    pub items: List<String> = []
+}
+
+impl Setting for Kit {
+    const TYPE = "kits:kit"
+
+    fn to_setting(self) -> Toml ! String {
+        return self.to_toml()
+    }
+
+    fn from_setting(value: Toml, path: String) -> Kit ! String {
+        return match Kit.from_toml_at(value, path) {
+            ok(kit) => kit,
+            err(e) => fail e.message,
+        }
+    }
 }
 ```
 

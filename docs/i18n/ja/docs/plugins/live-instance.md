@@ -864,7 +864,7 @@ impl Notes {
 
 ## テスト {#testing}
 
-live インスタンスにはワールドのあるサーバーが必要なので、[ホストだけのテスト](testing.md)では足りません。大切なワールドではなく、専用のワールドフォルダーでテストサーバーを起動し、`/setblock`、`/data get block`、`/execute if block`、`/tick step`、`/forceload` といったコマンドで確認してください。`data get block` が表示するのは保存される内容なので、`block_entity_read` のテストにもなります。
+live インスタンスにはワールドのあるサーバーが必要なので、[ホストだけのテスト](testing.md#test-the-host-alone)では足りません。大切なワールドではなく、専用のワールドフォルダーでテストサーバーを起動し、`/setblock`、`/data get block`、`/execute if block`、`/tick step`、`/forceload` といったコマンドで確認してください。`data get block` が表示するのは保存される内容なので、`block_entity_read` のテストにもなります。
 
 ブロックエンティティごとに用意したいテスト：
 

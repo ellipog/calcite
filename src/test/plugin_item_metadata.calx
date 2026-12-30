@@ -1,0 +1,570 @@
+/// A native or Wasm plugin edits groups of tooltip lines, reads what items are called, changes what
+/// using and wearing them does, and writes items as text, all through the host's codecs. Every
+/// vanilla default has to survive being read and written back. The names have to be the ones the
+/// server itself sends in chat, and `/give` has to read the same items from the same text.
+module test.plugin_item_metadata
+
+import chat.component.{Component}
+import command.dispatcher.{entity_types}
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import plugin.abi_v1.{EVENT_TICK_START, SCOPE_GLOBAL}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
+import registry.components.{ItemCodecs}
+import registry.streams.{WirePart}
+import server.commands.{Parsed, full_tree, parse_in}
+import server.network.{shown_stack}
+import std.env.{variable}
+import std.fs.{exists, temp_dir, write_text}
+import std.path.{join}
+import test.support.hostile.{load_vanilla_data}
+import test.support.plugin_compiler.{has_wasm_ld}
+import test.support.plugin_fixture.{build_plugin, run_child}
+
+const LABELS: str = ##"
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_MOB_EFFECT, STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, STATUS_UNSUPPORTED}
+import calcite.attrs.{on, plugin}
+import calcite.consumables.{Consumable, ConsumeEffect, Food, UseAnimation, UseCooldown}
+import calcite.equipment.{Equippable, Slot}
+import calcite.item_names.{ItemName, Rarity, shown_lore, upright}
+import calcite.item_text.{format_item, parse_item}
+import calcite.item_types.{ItemType, register_private_component}
+import calcite.items.{Change, ItemEffect, TooltipEdit, TooltipGroup, edit_item, new_item}
+import calcite.kit.{Event, Part, Text, one_tag, to_bytes}
+import calcite.registry_sets.{RegistrySet}
+import calcite.sounds.{SoundEvent}
+import std.nbt.{Tag, parse_snbt}
+
+@plugin(id: "labels", api: "1.142")
+pub struct Labels {
+    content: Content
+    tick: Tick
+}
+
+pub struct Content {}
+
+impl Part for Content {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try register_private_component(ctx, "charges", Tag.String("int"))
+        var relic = ItemType { base: "minecraft:name_tag", creative: false }
+        relic.components.insert("labels:charges", Tag.Int(9))
+        relic.components.insert("minecraft:tooltip_display", parse_snbt(#"{split_lines:0b,hidden_components:['minecraft:enchantments','labels:charges','minecraft:dyed_color']}"#)!)
+        // Whole numbers and short IDs, as a plugin can write them.
+        relic.components.insert("minecraft:food", parse_snbt("\{nutrition:2,saturation:1\}")!)
+        relic.components.insert("minecraft:consumable", parse_snbt("\{consume_seconds:1,animation:drink,on_consume_effects:[\{type:clear_all_effects\},\{type:apply_effects,effects:[\{id:haste,duration:30b,amplifier:200\}]\}]\}")!)
+        relic.components.insert("minecraft:use_cooldown", try UseCooldown { seconds: 3.0f32, group: some(String("labels:relics")) }.as_tag())
+        _ = try relic.register(ctx, "blue_relic")
+        var lamp = ItemType { base: "minecraft:stick" }
+        lamp.components.insert("minecraft:item_name", parse_snbt(#"{text:'Lamp',color:'gold'}"#)!)
+        _ = try lamp.register(ctx, "lamp")
+    }
+}
+
+fn check_groups(ctx: GlobalCtx) ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+    var relic = try new_item("labels:blue_relic", 3)
+    try relic.named("Found")
+    try relic.set("labels:charges", Tag.Int(4))
+    try relic.put_tag(ctx, "found_by", Tag.String("Lee"))
+    let before = try relic.build(ctx)
+    assert((try (try relic.current_tooltip(ctx)).hidden_groups()) == [TooltipGroup.Enchantments, TooltipGroup.Dye])
+
+    // With nothing to change, the stack keeps inheriting its type's settings.
+    let same = TooltipEdit { hide_groups: [TooltipGroup.Dye, TooltipGroup.Enchantments], show_groups: [TooltipGroup.Trim, TooltipGroup.Details] }
+    assert(not (try relic.edit_tooltip(ctx, same)))
+    let Change.Inherit = try relic.change("tooltip_display") else fail bad
+
+    // One conflict or unknown name refuses the groups beside it too.
+    for (edit, code) in [
+        (TooltipEdit { hide_groups: [TooltipGroup.Details], show: ["map_id"] }, STATUS_BAD_ARGUMENT),
+        (TooltipEdit { hide_groups: [TooltipGroup.Attributes], show_groups: [TooltipGroup.Attributes] }, STATUS_BAD_ARGUMENT),
+        (TooltipEdit { hide_tooltip: some(true), hide_groups: [TooltipGroup.Details], hide: ["labels:missing"] }, STATUS_NOT_FOUND),
+        (TooltipEdit { show_groups: TooltipGroup.all(), show: ["not an id"] }, STATUS_NOT_FOUND),
+        (TooltipEdit { hide_groups: [TooltipGroup.Dye], hide: [""] }, STATUS_BAD_ARGUMENT),
+    ] {
+        let err(e) = relic.edit_tooltip(ctx, edit) else fail bad
+        assert(e.code == code and (try relic.build(ctx)) == before)
+    }
+
+    // The registry has to know every component of every group. New ones go after the type's own.
+    assert(try relic.edit_tooltip(ctx, TooltipEdit { split_lines: some(true), hide_groups: TooltipGroup.all() }))
+    let hidden = try (try edit_item(ctx, try relic.build(ctx))).current_tooltip(ctx)
+    assert(hidden.split_lines and not hidden.hide_tooltip and (try hidden.hidden_groups()) == TooltipGroup.all())
+    assert(hidden.hidden_components.len() == 26 and hidden.hidden_components[1] == "labels:charges")
+
+    // Showing them all needs an override, or the type's list would come back.
+    assert(try relic.edit_tooltip(ctx, TooltipEdit { show_groups: TooltipGroup.all() }))
+    let left = try relic.current_tooltip(ctx)
+    assert(left.hidden_components == [String("labels:charges")] and (try left.hidden_groups()).is_empty())
+    assert(try relic.edit_tooltip(ctx, TooltipEdit { show: ["labels:charges"] }))
+    var saved = try edit_item(ctx, try relic.build(ctx))
+    let Change.Value(empty) = try saved.change("tooltip_display") else fail bad
+    assert(empty == Tag.Compound(LinkedMap<String, Tag>()))
+    assert(saved.amount() == 3 and (try saved.component(ctx, "labels:charges")) == some(Tag.Int(4)))
+    assert((try saved.data_tag(ctx, "found_by")) == some(Tag.String("Lee")))
+    try saved.reset("tooltip_display")
+    assert((try saved.build(ctx)) == before)
+}
+
+// `typed` has the IDs of the game's items with each component. A stack keeps no change for a value
+// equal to its item's, so reading one and writing it back has to leave the stack without any.
+fn check_defaults(ctx: GlobalCtx, typed: LinkedMap<String, Tag>) ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+    assert(typed.len() == 4)
+    for (kind, names) in typed {
+        let Tag.List(ids) = names else fail bad
+        for id in ids {
+            let Tag.String(name) = id else fail bad
+            var item = try new_item(name)
+            match kind {
+                "consumable" => {
+                    let part = try Consumable.read(ctx, item) else fail bad
+                    try part.set(mut item)
+                },
+                "food" => {
+                    let part = try Food.read(ctx, item) else fail bad
+                    try part.set(mut item)
+                },
+                "use_cooldown" => {
+                    let part = try UseCooldown.read(ctx, item) else fail bad
+                    try part.set(mut item)
+                },
+                _ => {
+                    let part = try Equippable.read(ctx, item) else fail bad
+                    try part.set(mut item)
+                },
+            }
+            assert(item.changed_keys() == ["minecraft:{kind}"])
+            let saved = try edit_item(ctx, try item.build(ctx))
+            assert(saved.changed_keys().is_empty(), "{name} {kind}")
+        }
+    }
+}
+
+fn check_consumables(ctx: GlobalCtx) ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+    assert((try Consumable.read(ctx, try new_item("stone"))) == none)
+    let honey = try Consumable.read(ctx, try new_item("honey_bottle")) else fail bad
+    assert(honey.seconds == 2.0f32 and honey.animation == UseAnimation.Drink and not honey.particles)
+    assert(honey.sound == some(SoundEvent.Named("minecraft:item.honey_bottle.drink")) and honey.effects.len() == 1)
+    let ConsumeEffect.Remove(cured) = honey.effects[0] else fail bad
+    assert(cured.names() == some([String("minecraft:poison")]))
+    let apple = try Consumable.read(ctx, try new_item("golden_apple")) else fail bad
+    assert(apple.effects == [ConsumeEffect.Apply([
+        ItemEffect { id: "minecraft:regeneration", ticks: 100, amplifier: 1 }, ItemEffect { id: "minecraft:absorption", ticks: 2400 },
+    ], 1.0f32)])
+    let fruit = try Consumable.read(ctx, try new_item("chorus_fruit")) else fail bad
+    assert(fruit.seconds == 1.6f32 and fruit.particles and fruit.effects == [ConsumeEffect.Teleport(16.0f32, true)])
+    assert((try Consumable.read(ctx, try new_item("labels:blue_relic"))) == some(Consumable {
+        seconds: 1.0f32, animation: UseAnimation.Drink,
+        effects: [ConsumeEffect.ClearAll, ConsumeEffect.Apply([ItemEffect { id: "minecraft:haste", ticks: 30, amplifier: 200 }], 1.0f32)],
+    }))
+
+    // What a totem does as it saves its holder is a list of the same effects.
+    var totem = try new_item("totem_of_undying")
+    let Tag.Compound(saving) = try totem.component(ctx, "death_protection") else fail bad
+    let Tag.List(steps) = saving["death_effects"] else fail bad
+    var again = List<Tag>()
+    for step in steps { again.push(try (try ConsumeEffect.from_tag(ctx, step)).as_tag()) }
+    var protection = LinkedMap<String, Tag>()
+    protection.insert("death_effects", Tag.List(again))
+    try totem.set("death_protection", Tag.Compound(protection))
+    assert(steps.len() == 2 and (try edit_item(ctx, try totem.build(ctx))).changed_keys().is_empty())
+
+    // Every kind of effect survives a save, beside the rest of the stack.
+    var cures = RegistrySet.empty(REGISTRY_MOB_EFFECT)
+    _ = try cures.add(ctx, "poison")
+    _ = try cures.add(ctx, "wither")
+    let brew = Consumable {
+        seconds: 0.25f32, animation: UseAnimation.Bow, sound: some(SoundEvent.Inline("labels:gulp", some(4.0f32))), particles: false,
+        effects: [
+            ConsumeEffect.Remove(cures), ConsumeEffect.Apply([ItemEffect { id: "minecraft:speed", ticks: -1, particles: false, ambient: true }], 0.5f32),
+            ConsumeEffect.Teleport(3.0f32, false), ConsumeEffect.PlaySound(SoundEvent.Named("minecraft:block.note_block.bell")), ConsumeEffect.ClearAll,
+        ],
+    }
+    var flask = try new_item("apple", 2)
+    try flask.named("Brew")
+    try flask.put_tag(ctx, "batch", Tag.Int(7))
+    try flask.set("labels:charges", Tag.Int(3))
+    try brew.set(mut flask)
+    let kept = try flask.build(ctx)
+    var saved = try edit_item(ctx, kept)
+    assert((try Consumable.read(ctx, saved)) == some(brew))
+    assert(saved.amount() == 2 and (try saved.component(ctx, "labels:charges")) == some(Tag.Int(3)) and (try saved.data_tag(ctx, "batch")) == some(Tag.Int(7)))
+    assert((try Food.read(ctx, saved)) == some(Food { nutrition: 4, saturation: 2.4f32 }))
+
+    // One bad part refuses the whole component. The host refuses an effect nobody registered.
+    for wrong in [Consumable { seconds: -1.0f32 }, Consumable { effects: [ConsumeEffect.ClearAll, ConsumeEffect.Teleport(0.0f32, true)] }] {
+        let err(e) = wrong.set(mut saved) else fail bad
+        assert(e.code == STATUS_BAD_ARGUMENT and (try saved.build(ctx)) == kept)
+    }
+    let odd = Consumable { effects: [ConsumeEffect.Apply([ItemEffect { id: "labels:nothing", ticks: 1 }], 1.0f32)] }
+    try odd.set(mut saved)
+    let err(refused) = saved.build(ctx) else fail bad
+    assert(refused.code == STATUS_BAD_ARGUMENT)
+
+    // The shorter methods edit the same component.
+    var snack = try new_item("bread")
+    try snack.food(ctx, 1, 0.5f32, 0.8f32, true)
+    try snack.on_consume(ctx, ItemEffect { id: "minecraft:luck", ticks: 40 }, 0.25f32)
+    let quick = try Consumable.read(ctx, snack) else fail bad
+    assert(quick.seconds == 0.8f32 and quick.sound == some(SoundEvent.Named("minecraft:entity.generic.eat")))
+    assert(quick.effects == [ConsumeEffect.Apply([ItemEffect { id: "minecraft:luck", ticks: 40 }], 0.25f32)])
+    assert((try Food.read(ctx, snack)) == some(Food { nutrition: 1, saturation: 0.5f32, can_always_eat: true }))
+
+    // An effect under another one has no typed form. Reading it says so and leaves the stack alone.
+    try snack.set("consumable", parse_snbt("\{on_consume_effects:[\{type:apply_effects,effects:[\{id:speed,duration:20,amplifier:3,hidden_effect:\{duration:90\}\}]\}]\}")!)
+    let layered = try snack.build(ctx)
+    let err(hidden) = Consumable.read(ctx, try edit_item(ctx, layered)) else fail bad
+    assert(hidden.code == STATUS_UNSUPPORTED and (try snack.build(ctx)) == layered)
+}
+
+fn check_settings(ctx: GlobalCtx) ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+    var stone = try new_item("stone")
+    assert((try Food.read(ctx, stone)) == none and (try UseCooldown.read(ctx, stone)) == none)
+    assert((try Equippable.read(ctx, stone)) == none and (try Rarity.read(ctx, stone)) == Rarity.Common)
+    assert((try UseCooldown.read(ctx, try new_item("wind_charge"))) == some(UseCooldown { seconds: 0.5f32 }))
+    let relic = try new_item("labels:blue_relic")
+    assert((try Food.read(ctx, relic)) == some(Food { nutrition: 2, saturation: 1.0f32 }))
+    assert((try UseCooldown.read(ctx, relic)) == some(UseCooldown { seconds: 3.0f32, group: some(String("labels:relics")) }))
+
+    // New food values leave the way the fruit is eaten and what it does alone.
+    var fruit = try new_item("chorus_fruit")
+    assert((try Food.read(ctx, fruit)) == some(Food { nutrition: 4, saturation: 2.4f32, can_always_eat: true }))
+    let eating = try fruit.component(ctx, "consumable")
+    let snack = Food { nutrition: 1 }
+    let slow = UseCooldown { seconds: 2.5f32, group: some(String("tonics")) }
+    try snack.set(mut fruit)
+    try slow.set(mut fruit)
+    let kept = try fruit.build(ctx)
+    let changed = try edit_item(ctx, kept)
+    assert(eating != none and (try changed.component(ctx, "consumable")) == eating)
+    assert((try Food.read(ctx, changed)) == some(snack))
+    assert((try UseCooldown.read(ctx, changed)) == some(UseCooldown { seconds: 2.5f32, group: some(String("minecraft:tonics")) }))
+    let poison = Food { nutrition: -1 }
+    let instant = UseCooldown { seconds: 0.0f32 }
+    if let ok = poison.set(mut fruit) { fail bad }
+    if let ok = instant.set(mut fruit) { fail bad }
+    assert((try fruit.build(ctx)) == kept)
+
+    let pumpkin = try Equippable.read(ctx, try new_item("carved_pumpkin")) else fail bad
+    assert(pumpkin.slot == Slot.Head and pumpkin.camera_overlay == some(String("minecraft:misc/pumpkinblur")))
+    assert(pumpkin.asset_id == none and pumpkin.dispensable and not pumpkin.swappable and pumpkin.damage_on_hurt)
+    let saddle = try Equippable.read(ctx, try new_item("saddle")) else fail bad
+    let riders = saddle.allowed_entities else fail bad
+    assert(saddle.slot == Slot.Saddle and saddle.equip_on_interact and saddle.can_be_sheared)
+    assert(riders.tag_name() == some(String("minecraft:can_equip_saddle")))
+    assert(saddle.equip_sound == some(SoundEvent.Named("minecraft:entity.horse.saddle")))
+
+    // Changing one field keeps the others, and none clears one.
+    var carpet = try new_item("white_carpet")
+    var worn = try Equippable.read(ctx, carpet) else fail bad
+    worn.asset_id = some(String("labels:vest"))
+    worn.shearing_sound = none
+    worn.dispensable = false
+    try worn.set(mut carpet)
+    let vest = try Equippable.read(ctx, try edit_item(ctx, try carpet.build(ctx))) else fail bad
+    let llamas = vest.allowed_entities else fail bad
+    assert(llamas.names() == some([String("minecraft:llama"), String("minecraft:trader_llama")]))
+    assert(vest.asset_id == some(String("labels:vest")) and vest.shearing_sound == none and vest.equip_sound != none)
+    assert(vest.slot == Slot.Body and vest.can_be_sheared and not vest.dispensable)
+
+    assert((try Rarity.read(ctx, try new_item("beacon"))) == Rarity.Rare)
+    try Rarity.Epic.set(mut stone)
+    assert((try Rarity.read(ctx, stone)) == Rarity.Epic)
+    try stone.unset("rarity")
+    assert((try Rarity.read(ctx, stone)) == Rarity.Common)
+}
+
+// Stacks to compare with the server's own name for each.
+fn stacks() -> List<str> {
+    return [
+        #"{id:'minecraft:stone'}"#,
+        #"{id:'minecraft:stone',count:12}"#,
+        #"{id:'minecraft:diamond_sword',components:{'minecraft:custom_name':{text:'Edge',color:'red',italic:0b},'minecraft:enchantments':{'minecraft:sharpness':3}}}"#,
+        #"{id:'minecraft:diamond_sword',components:{'minecraft:custom_name':['Long ',{text:'name',bold:1b}]}}"#,
+        #"{id:'minecraft:conduit'}"#,
+        #"{id:'minecraft:beacon'}"#,
+        #"{id:'minecraft:beacon',components:{'minecraft:enchantments':{'minecraft:unbreaking':1}}}"#,
+        #"{id:'minecraft:dragon_egg',components:{'minecraft:enchantments':{'minecraft:unbreaking':1}}}"#,
+        #"{id:'minecraft:beacon',components:{'!minecraft:rarity':{}}}"#,
+        #"{id:'minecraft:potion'}"#,
+        #"{id:'minecraft:potion',components:{'minecraft:potion_contents':{potion:'minecraft:long_swiftness'}}}"#,
+        #"{id:'minecraft:splash_potion',components:{'minecraft:potion_contents':{potion:'minecraft:strong_healing'}}}"#,
+        #"{id:'minecraft:lingering_potion',components:{'minecraft:potion_contents':{potion:'minecraft:water',custom_name:'mist'}}}"#,
+        #"{id:'minecraft:tipped_arrow',count:3,components:{'minecraft:potion_contents':{potion:'minecraft:luck'}}}"#,
+        #"{id:'minecraft:potion',components:{'!minecraft:potion_contents':{}}}"#,
+        #"{id:'minecraft:stone',components:{'minecraft:potion_contents':{potion:'minecraft:luck'}}}"#,
+        #"{id:'minecraft:player_head'}"#,
+        #"{id:'minecraft:player_head',components:{'minecraft:profile':{name:'Alex'}}}"#,
+        #"{id:'minecraft:player_head',components:{'minecraft:profile':{id:[I;1,2,3,4]}}}"#,
+        #"{id:'minecraft:compass'}"#,
+        #"{id:'minecraft:compass',components:{'minecraft:lodestone_tracker':{target:{dimension:'minecraft:overworld',pos:[I;1,2,3]}}}}"#,
+        #"{id:'minecraft:shield'}"#,
+        #"{id:'minecraft:shield',components:{'minecraft:base_color':'light_blue'}}"#,
+        #"{id:'minecraft:written_book',components:{'minecraft:written_book_content':{title:'Journal',author:'Lee',pages:['One']}}}"#,
+        #"{id:'minecraft:written_book',components:{'minecraft:written_book_content':{title:'  ',author:'Lee'}}}"#,
+        #"{id:'minecraft:written_book',components:{'minecraft:written_book_content':{title:'\u001c\u001f\u00a0',author:'Lee'}}}"#,
+        #"{id:'minecraft:written_book',components:{'minecraft:written_book_content':{title:'\u0085',author:'Lee'}}}"#,
+        #"{id:'minecraft:feather',components:{'minecraft:written_book_content':{title:{raw:'Raw',filtered:'Clean'},author:'Lee'}}}"#,
+        #"{id:'minecraft:written_book',components:{'minecraft:custom_name':'Mine','minecraft:written_book_content':{title:'Journal',author:'Lee'}}}"#,
+        #"{id:'minecraft:stone',components:{'minecraft:item_name':{text:'Pebble',color:'green'}}}"#,
+        #"{id:'minecraft:stone',components:{'!minecraft:item_name':{}}}"#,
+        #"{id:'minecraft:stone',components:{'labels:charges':1}}"#,
+        #"{id:'minecraft:book','calcite:inactive_enchantments':{'minecraft:enchantments':{'away:ink':2}}}"#,
+        #"{id:'labels:blue_relic',count:2}"#,
+        #"{id:'labels:blue_relic',components:{'labels:charges':4,'minecraft:enchantments':{'minecraft:unbreaking':1}}}"#,
+        #"{id:'labels:blue_relic',components:{'!labels:charges':{},'minecraft:custom_name':'Mine','minecraft:rarity':'epic'}}"#,
+        #"{id:'labels:lamp'}"#,
+        #"{id:'labels:lamp',components:{'!minecraft:item_name':{}}}"#,
+    ]
+}
+
+fn check_names(ctx: GlobalCtx) ! AbiError {
+    var rows = List<Tag>()
+    for source in stacks() {
+        let item = try edit_item(ctx, to_bytes(parse_snbt(String(source))!))
+        var row = LinkedMap<String, Tag>()
+        row.insert("stack", try one_tag(try item.build(ctx)))
+        row.insert("label", (try ItemName.read(ctx, item)).label())
+        rows.push(Tag.Compound(row))
+    }
+    let all = Tag.List(rows)
+    try ctx.log(LOG_LEVEL_INFO, "names {all.to_snbt()}")
+
+    let drink = try ItemName.read(ctx, try parse_item(ctx, "splash_potion[potion_contents=strong_healing]"))
+    assert(drink.translation_key() == some(String("item.minecraft.splash_potion.effect.healing")))
+    var sword = try new_item("diamond_sword")
+    let plain = try ItemName.read(ctx, sword)
+    try sword.named("Edge")
+    try sword.enchant(ctx, "sharpness", 1)
+    let edge = try ItemName.read(ctx, sword)
+    assert(plain.custom == none and plain.rarity == Rarity.Common and edge.rarity == Rarity.Rare)
+    assert(edge.text() == Tag.String("Edge") and edge.translation_key() == some(String("item.minecraft.diamond_sword")))
+    assert(edge.styled() == parse_snbt(#"{text:'',extra:['Edge'],color:'aqua',italic:1b}"#)!)
+    assert(edge.hover.get("id") == some(Tag.String("minecraft:diamond_sword")) and edge.hover.get("count") == none)
+}
+
+// A label can go to anyone, so it has nothing of a plugin's own, not even from a stack inside.
+fn check_private(ctx: GlobalCtx) ! AbiError {
+    let source = parse_snbt(#"{id:'minecraft:bundle',components:{'labels:charges':7,'minecraft:bundle_contents':[{id:'minecraft:book',count:1,components:{'labels:charges':8},'calcite:inactive_enchantments':{'minecraft:enchantments':{'away:ink':2}}}]},'calcite:inactive_enchantments':{'minecraft:enchantments':{'away:ink':3}}}"#)!
+    let item = try edit_item(ctx, to_bytes(source))
+    let saved = try item.build(ctx)
+    let whole = (try one_tag(saved)).to_snbt()
+    assert(whole.contains("labels:charges\":7") and whole.contains("labels:charges\":8") and whole.contains("ink\":2") and whole.contains("ink\":3"), whole)
+    let name = try ItemName.read(ctx, item)
+    let label = name.label().to_snbt()
+    assert(label.contains("minecraft:book") and not label.contains("labels:") and not label.contains("away:"), label)
+    // An enchantment nobody has loaded doesn't raise the rarity.
+    assert(name.rarity == Rarity.Common and (try item.build(ctx)) == saved)
+}
+
+fn check_lore(ctx: GlobalCtx) ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+    var note = try new_item("feather")
+    assert((try shown_lore(ctx, note)).is_empty())
+    try note.set("lore", parse_snbt(#"['One',{text:'Two',color:'gold',italic:0b}]"#)!)
+    let lines = try shown_lore(ctx, note)
+    assert(lines.len() == 2 and lines[0] == parse_snbt(#"{text:'',extra:['One'],color:'dark_purple',italic:1b}"#)!)
+    let Tag.List(inner) = lines[1].get("extra") else fail bad
+    assert(inner[0].get("color") == some(Tag.String("gold")) and inner[0].get("italic") == some(Tag.Byte(0i8)))
+    try note.set("custom_name", try upright(ctx, Text.parse("<gold>Dawn <italic>blade")))
+    let dawn = (try ItemName.read(ctx, try edit_item(ctx, try note.build(ctx)))).text()
+    assert(dawn.get("italic") == some(Tag.Byte(0i8)) and (try ctx.text_plain(to_bytes(dawn))) == "Dawn blade")
+}
+
+// Text for the plugin and the server's own `/give` to agree on, and whether it reads.
+fn texts() -> List<(str, bool)> {
+    return [
+        ("stone", true), (":stone", true), ("minecraft:stone[]", true), ("stone[max_stack_size=5]", true),
+        ("stone[ rarity = epic , max_stack_size=2 ]", true), ("stone[rarity=epic,]", true), ("stone[rarity=epic, ]", true),
+        ("stone[!lore]", true), ("stone[custom_name='a, ]b']", true), (#"stone[custom_name="a\ ",b"]"#, true),
+        (#"stone[lore=['a',{text:'b'}],custom_data={a:1b,b:[1,"x",{c:2.5f}]}]"#, true),
+        ("diamond_sword[damage=5,!tool,enchantments=\{sharpness:3\}]", true), ("labels:blue_relic[labels:charges=3]", true),
+        ("apple[consumable=\{consume_seconds:0.5f,animation:spear,on_consume_effects:[\{type:teleport_randomly,diameter:3f\}]\},!food]", true),
+        ("", false), ("Stone", false), ("nothing_here", false), ("stone[ ]", false), ("stone[,]", false), ("stone[rarity]", false),
+        ("stone[rarity=epic,,max_stack_size=2]", false), ("stone[rarity=]", false), ("stone[! lore]", false), ("stone[nope=1]", false),
+        ("stone[creative_slot_lock=\{\}]", false), ("stone[max_stack_size=200]", false), ("stone[rarity=epic", false),
+        ("stone[rarity=epic]]", false), ("stone[custom_name='x]", false), ("stone[rarity=epic,minecraft:rarity=rare]", false),
+        ("stone[rarity=epic,!rarity]", false), ("apple[consumable=\{animation:sip\}]", false), ("apple[consumable=\{consume_seconds:-1f\}]", false),
+        ("apple[consumable=\{on_consume_effects:[\{type:nap\}]\}]", false),
+    ]
+}
+
+fn check_text(ctx: GlobalCtx) ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+    var rows = List<Tag>()
+    for (source, reads) in texts() {
+        var row = LinkedMap<String, Tag>()
+        row.insert("text", Tag.String(String(source)))
+        match parse_item(ctx, String(source)) {
+            ok(item) => {
+                assert(reads, source)
+                let saved = try item.build(ctx)
+                row.insert("stack", try one_tag(saved))
+                let line = try format_item(ctx, item)
+                let again = try parse_item(ctx, line)
+                assert((try again.build(ctx)) == saved and (try format_item(ctx, again)) == line, line)
+            },
+            err(_) => assert(not reads, source),
+        }
+        rows.push(Tag.Compound(row))
+    }
+    let all = Tag.List(rows)
+    try ctx.log(LOG_LEVEL_INFO, "texts {all.to_snbt()}")
+
+    let sword = try parse_item(ctx, #"diamond_sword[damage=5,custom_name='Edge, "first"',!tool]"#)
+    let Change.Removed = try sword.change("tool") else fail bad
+    assert(sword.amount() == 1 and (try sword.component(ctx, "custom_name")) == some(Tag.String("Edge, \"first\"")))
+    let pile = try parse_item(ctx, "stone[max_stack_size=64]", 5)
+    assert(pile.amount() == 5 and (try format_item(ctx, pile)) == "minecraft:stone")
+    var relic = try new_item("labels:blue_relic")
+    try relic.set("labels:charges", Tag.Int(4))
+    assert((try format_item(ctx, relic)) == "labels:blue_relic[labels:charges=4]")
+    for (source, count, code) in [
+        ("labels:nothing", 1, STATUS_NOT_FOUND), ("stone[nope=1]", 1, STATUS_BAD_ARGUMENT), ("stone[damage='x']", 1, STATUS_BAD_ARGUMENT),
+        ("air", 1, STATUS_BAD_ARGUMENT), ("stone", 0, STATUS_BAD_ARGUMENT), ("stone", 65, STATUS_BAD_ARGUMENT), ("diamond_sword", 2, STATUS_BAD_ARGUMENT),
+    ] {
+        let err(e) = parse_item(ctx, String(source), count) else fail bad
+        assert(e.code == code, source)
+    }
+
+    // What the text can't say is refused rather than left out.
+    let faded = try edit_item(ctx, to_bytes(parse_snbt(#"{id:'minecraft:book','calcite:inactive_enchantments':{'minecraft:enchantments':{'away:ink':2}}}"#)!))
+    var gauge = try new_item("feather")
+    try gauge.put_tag(ctx, "reading", Tag.Float(f32.NAN))
+    for item in [faded, gauge] {
+        let err(e) = format_item(ctx, item) else fail bad
+        assert(e.code == STATUS_UNSUPPORTED)
+    }
+}
+
+@on("tick_start")
+pub fn tick(ctx: GlobalCtx, e: Event) ! AbiError {
+    let Tag.Compound(typed) = e.fields.find("typed") else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    try check_groups(ctx)
+    try check_defaults(ctx, typed)
+    try check_consumables(ctx)
+    try check_settings(ctx)
+    try check_names(ctx)
+    try check_private(ctx)
+    try check_lore(ctx)
+    try check_text(ctx)
+}
+"##
+
+// The game's items that have each component the plugin reads into a type of its own.
+fn typed_items(items: ItemCodecs) -> Tag {
+    var typed = JavaHashMap<String, Tag>()
+    for kind in ["consumable", "food", "use_cooldown", "equippable"] {
+        var names = List<Tag>()
+        var n = 0
+        while let name = items.builtin_name("item", n) {
+            n += 1
+            if name.starts_with("labels:") { continue }
+            if items.component(parse("\{id:'{name}',count:1\}")!, "minecraft:{kind}") != none { names.push(Tag.Str(name)) }
+        }
+        assert(not names.is_empty(), kind)
+        typed.insert(String(kind), Tag.List(names))
+    }
+    return Tag.Compound(typed)
+}
+
+// The list the plugin logged after `head`.
+fn logged(output: List<String>, head: str) -> List<Tag> {
+    for text in output {
+        if not text.starts_with("{head} ") { continue }
+        let Tag.List(rows) = parse(text[head.len() + 1..].copy())! else panic(text)
+        assert(not rows.is_empty(), text)
+        return rows
+    }
+    panic("no {head} in {output}")
+}
+
+fn same_names(rows: List<Tag>, items: ItemCodecs) {
+    for entry in rows {
+        let Tag.Compound(row) = entry else panic(entry.to_snbt())
+        // As it's sent, with a plugin's item as what clients are shown.
+        var label = row["label"].copy()
+        _ = items.filter_update(mut label, WirePart.Text)
+        let got = Component.from_nbt(label)!.to_nbt()
+        let want = shown_stack(items, row["stack"].copy()).to_nbt()
+        assert(got.java_equals(want), "{row["stack"].to_snbt()}: got {got.to_snbt()}, want {want.to_snbt()}")
+    }
+}
+
+fn same_items(rows: List<Tag>, items: ItemCodecs) {
+    var tree = full_tree()
+    tree.items = some(Shared(items.copy()))
+    let types = entity_types()
+    for entry in rows {
+        let Tag.Compound(row) = entry else panic(entry.to_snbt())
+        let Tag.Str(text) = row["text"] else panic(entry.to_snbt())
+        let given = match parse_in(tree, "give @s {text}", 2, types) {
+            ok(Parsed.Give(_, input, _)) => some(input.copy()),
+            _ => none,
+        }
+        let Tag.Compound(stack) = row.find("stack") else {
+            assert(given == none, "/give reads {text}")
+            continue
+        }
+        let input = given else panic("/give refuses {text}")
+        var patch = JavaHashMap<String, Tag>()
+        for (name, value) in input.patch { patch.insert(name.copy(), value.copy()) }
+        let changes = if let part = stack.find("components") { part.copy() } else { Tag.Compound(JavaHashMap<String, Tag>()) }
+        assert(stack["id"] == Tag.Str(input.item.copy()) and changes.java_equals(Tag.Compound(patch)), "{text}: {entry.to_snbt()}")
+    }
+}
+
+fn exercise(dir: String) {
+    let wasm = exists("{dir}/plugins/labels.wasm")
+    let runtime = if wasm { String("wasm") } else { String("native") }
+    var settings = Settings { dir: join(dir.copy(), "plugins"), universe: dir.copy(), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports") }
+    settings.budgets.tick_ms = 5000
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    else { settings.trusted = ["labels"] }
+    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.labels]\ngrant = [\"registries\"]\n")!
+    let regs = load_vanilla_data().registries.copy()
+    var host = PluginHost.boot(settings, [], some(regs.copy()))
+    let startup = host.take_notices()
+    assert(host.load_order == [String("labels")] and host.plugins[0].runtime == runtime, "{runtime}: {startup}")
+    // The plugin's own items are among the server's, as they are once the world has its registries.
+    let extended = host.bindings.custom.value.with_items(regs.copy())!
+    var items = ItemCodecs.new(extended.copy())
+    items.bind_defaults()
+    host.bindings.items = some(Shared(items.copy()))
+    host.new_tick()
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("tick"), Tag.Long(1))
+    fields.insert(String("typed"), typed_items(items))
+    var input = List<u8>()
+    Tag.Compound(fields).write_any(mut input)!
+    _ = host.dispatch_event(EVENT_TICK_START, SCOPE_GLOBAL, input)
+    var output = List<String>()
+    for notice in host.take_notices() {
+        match notice {
+            Notice.Log(_, _, text) => output.push(text.copy()),
+            Notice.Faulted(f) => panic("{runtime}: {f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    same_names(logged(output, "names"), items)
+    same_items(logged(output, "texts"), items)
+    host.shutdown()
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_ITEM_METADATA_DIR") {
+        exercise(dir)
+        return
+    }
+    for wasm in [false, true] {
+        if wasm and not has_wasm_ld() { continue }
+        let dir = temp_dir()!
+        assert(build_plugin(dir.copy(), "labels", String(LABELS), "\"events\", \"registries\"", wasm, "1.142"), "building labels needs calx")
+        run_child("plugin_item_metadata", "CALCITE_ITEM_METADATA_DIR", dir)
+    }
+    println("ok")
+}

@@ -89,7 +89,7 @@ export function DocPage({ doc, locale = DEFAULT_LOCALE }: { doc: Doc; locale?: L
 					{prev ? (
 						<Link href={docHref(prev, locale)} className="group grid gap-1.5 rule p-4">
 							<span className="font-mono text-xs">{dp.prev}</span>
-							<span className="font-display text-lg font-bold group-hover:underline group-hover:decoration-2 group-hover:underline-offset-4">{prev.title}</span>
+							<span lang={prev.sourcePath === prev.path ? 'en' : undefined} className="font-display text-lg font-bold group-hover:underline group-hover:decoration-2 group-hover:underline-offset-4">{prev.title}</span>
 						</Link>
 					) : (
 						<span />
@@ -97,7 +97,7 @@ export function DocPage({ doc, locale = DEFAULT_LOCALE }: { doc: Doc; locale?: L
 					{next && (
 						<Link href={docHref(next, locale)} className="group grid gap-1.5 rule p-4 text-right">
 							<span className="font-mono text-xs">{dp.next}</span>
-							<span className="font-display text-lg font-bold group-hover:underline group-hover:decoration-2 group-hover:underline-offset-4">{next.title}</span>
+							<span lang={next.sourcePath === next.path ? 'en' : undefined} className="font-display text-lg font-bold group-hover:underline group-hover:decoration-2 group-hover:underline-offset-4">{next.title}</span>
 						</Link>
 					)}
 				</nav>

@@ -3,14 +3,16 @@
 module configuration
 
 import abi
-import calcite.{AbiError, BlockPos, GlobalCtx, LOG_LEVEL_WARN, Location, STATUS_BAD_ARGUMENT, STATUS_BAD_UTF8, Vec3}
-import geometry.{finite}
+import calcite.{AbiError, BlockPos, GlobalCtx, LOG_LEVEL_WARN, Location, Player, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, Uuid, Vec3}
+import geometry.{direction, facing, finite}
 import item_nbt.{item_bytes, item_size, same_item_tag}
 import items.{ItemEdit, edit_item}
-import kit.{Ctx, TickCtx, checked, one_tag}
+import kit.{Ctx, Nbt, TickCtx, bytes_of, checked, one_tag, signed}
 import std.nbt.{Tag, parse_snbt}
 import std.text.ucd.{DIGIT, range_start}
-import std.toml.{Toml, parse as parse_toml, write as write_toml}
+import std.time.{Timestamp}
+import std.toml.{Moment, Toml, parse as parse_toml, write as write_toml}
+import std.uuid.{Uuid as TextUuid}
 
 // Bound recursion on constructed tables and paths as well as parsed arrays and inline tables.
 const MAX_DEPTH: usize = 512
@@ -18,8 +20,15 @@ const MAX_DEPTH: usize = 512
 // Bytes in a path. The TOML reader recurses once for each part, before the depth is known.
 const MAX_PATH: usize = 4096
 
-// Limit the text before parsing it. The decoded stack has its own item limits.
-const MAX_STACK_TEXT: usize = 2097152
+// Limit the text before parsing it. The decoded tag has the limits of an item.
+const MAX_SNBT: usize = 2097152
+
+// The first and last milliseconds of the years TOML can write, 0 through 9999.
+const FIRST_MILLIS: i64 = -62167219200000
+const LAST_MILLIS: i64 = 253402300799999
+
+// Where a typed value has the name of its type.
+const TYPE_KEY: str = "type"
 
 /// One name as a part of a path, quoted if it needs to be. Use it for a name that is only known
 /// at runtime, such as a world's.
@@ -58,6 +67,250 @@ impl NamedLocation {
         var world = 0u64
         _ = try checked(abi.world_by_name(ctx.tick_token(), self.world, mut world))
         return Location { world: world, x: self.position.x, y: self.position.y, z: self.position.z, yaw: self.yaw, pitch: self.pitch }
+    }
+}
+
+/// A value stored with the name of its type, so that it's never read as another. Implement it
+/// for a type of your own to use that with `Section.typed` and `Section.set_typed`.
+pub interface Setting {
+    /// The name in the file. Start your own with the plugin's ID, as in `shop:offer`.
+    const TYPE: str
+
+    /// This as a table. The section adds the type.
+    fn to_setting(self) -> Toml ! String
+
+    /// The value a table holds. `path` is where the table is, for errors.
+    fn from_setting(value: Toml, path: String) -> Self ! String
+}
+
+/// A location with or without a world, stored as a `location`. Leave the world out for a place
+/// that's the same in several, such as an exit in each copy of an arena. Angles are in degrees.
+pub struct SavedLocation {
+    pub world: String? = none
+    pub position: Vec3 = Vec3 {}
+    pub yaw: f32 = 0.0f32
+    pub pitch: f32 = 0.0f32
+}
+
+impl SavedLocation {
+    fn valid(self) -> bool {
+        if let name = self.world { if name.trim().is_empty() { return false } }
+        return finite(self.position) and self.yaw.is_finite() and self.pitch.is_finite()
+    }
+
+    /// Keep the world's name. A location whose world is 0 has none.
+    pub fn capture<C: TickCtx>(ctx: C, at: Location) -> SavedLocation ! AbiError {
+        var place = SavedLocation { position: Vec3 { x: at.x, y: at.y, z: at.z }, yaw: at.yaw, pitch: at.pitch }
+        if not place.valid() { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        if at.world != 0 {
+            let named = try NamedLocation.capture(ctx, at)
+            place.world = some(named.world)
+        }
+        return place
+    }
+
+    /// Look up the world as `NamedLocation` does. Without one, the location's world is 0.
+    pub fn resolve<C: TickCtx>(self, ctx: C) -> Location ! AbiError {
+        if let name = self.world {
+            return try NamedLocation { world: name.copy(), position: self.position, yaw: self.yaw, pitch: self.pitch }.resolve(ctx)
+        }
+        if not self.valid() { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        return Location { x: self.position.x, y: self.position.y, z: self.position.z, yaw: self.yaw, pitch: self.pitch }
+    }
+}
+
+impl Setting for SavedLocation {
+    const TYPE = "location"
+
+    fn to_setting(self) -> Toml ! String {
+        if not self.valid() { fail "a location needs finite coordinates and angles, and any world needs a name" }
+        var fields = coordinates(self.position)
+        // An empty name says there is no world, where a merge with defaults could add one.
+        fields.insert("world", Toml.Str(if let name = self.world { name.copy() } else { String() }))
+        fields.insert("yaw", Toml.Float(f64(self.yaw)))
+        fields.insert("pitch", Toml.Float(f64(self.pitch)))
+        return Toml.Table(fields)
+    }
+
+    fn from_setting(value: Toml, path: String) -> SavedLocation ! String {
+        let Toml.Table(fields) = value else fail "`{path}` should be a table"
+        var place = SavedLocation { position: try vector(fields, path), yaw: try angle(fields, path, "yaw"), pitch: try angle(fields, path, "pitch") }
+        if let world = fields.find("world") {
+            let Toml.Str(name) = world else fail "`{path}.world` should be a dimension name"
+            if not name.is_empty() { place.world = some(name.copy()) }
+        }
+        if not place.valid() { fail "`{path}.world` is blank" }
+        return place
+    }
+}
+
+/// Which way something looks, in degrees, stored as a `direction`. Zero yaw is south, and a
+/// positive pitch looks down.
+pub struct Direction {
+    pub yaw: f32 = 0.0f32
+    pub pitch: f32 = 0.0f32
+}
+
+impl Direction {
+    /// The way a vector points, or none for zero or a nonfinite one. Straight up and straight
+    /// down have a yaw of zero.
+    pub fn toward(v: Vec3) -> Direction? {
+        let at = facing(Location {}, v) else return none
+        return some(Direction { yaw: at.yaw, pitch: at.pitch })
+    }
+
+    /// A unit vector.
+    pub fn vector(self) -> Vec3 {
+        return direction(Location { yaw: self.yaw, pitch: self.pitch })
+    }
+}
+
+impl Setting for Direction {
+    const TYPE = "direction"
+
+    fn to_setting(self) -> Toml ! String {
+        if not self.yaw.is_finite() or not self.pitch.is_finite() { fail "a direction needs finite angles" }
+        var fields = LinkedMap<String, Toml>()
+        fields.insert("yaw", Toml.Float(f64(self.yaw)))
+        fields.insert("pitch", Toml.Float(f64(self.pitch)))
+        return Toml.Table(fields)
+    }
+
+    fn from_setting(value: Toml, path: String) -> Direction ! String {
+        let Toml.Table(fields) = value else fail "`{path}` should be a table"
+        for key in ["yaw", "pitch"] { if not fields.contains(String(key)) { fail "missing `{path}.{key}`" } }
+        return Direction { yaw: try angle(fields, path, "yaw"), pitch: try angle(fields, path, "pitch") }
+    }
+}
+
+/// Three finite numbers, stored as a `vector`.
+impl Setting for Vec3 {
+    const TYPE = "vector"
+
+    fn to_setting(self) -> Toml ! String {
+        if not finite(self) { fail "a vector needs finite coordinates" }
+        return Toml.Table(coordinates(self))
+    }
+
+    fn from_setting(value: Toml, path: String) -> Vec3 ! String {
+        let Toml.Table(fields) = value else fail "`{path}` should be a table"
+        return try vector(fields, path)
+    }
+}
+
+/// A color with its opacity in the high byte, 0xaarrggbb, stored as a `color`.
+pub struct Color {
+    pub argb: u32
+}
+
+impl Setting for Color {
+    const TYPE = "color"
+
+    fn to_setting(self) -> Toml ! String {
+        var fields = LinkedMap<String, Toml>()
+        fields.insert("argb", Toml.Int(i64(self.argb)))
+        return Toml.Table(fields)
+    }
+
+    fn from_setting(value: Toml, path: String) -> Color ! String {
+        let Toml.Int(argb) = value.get("argb") else fail "`{path}.argb` should be an integer"
+        if argb < 0 or argb > 0xffffffff { fail "`{path}.argb` should be from 0 to 0xffffffff" }
+        return Color { argb: u32.wrap(argb) }
+    }
+}
+
+/// A player by UUID, online or not, stored as a `player`.
+pub struct PlayerRef {
+    pub id: Uuid
+}
+
+impl PlayerRef {
+    pub fn capture<C: TickCtx>(ctx: C, player: Player) -> PlayerRef ! AbiError {
+        var bytes = List<u8>()
+        _ = try checked(abi.player_uuid(ctx.tick_token(), player.raw, mut bytes))
+        let id = Uuid.decode(bytes) else fail AbiError { code: STATUS_BAD_LAYOUT }
+        return PlayerRef { id: id }
+    }
+
+    /// The online player, or else one the server has seen. Fails with `not_found` for any other.
+    pub fn resolve<C: TickCtx>(self, ctx: C) -> Player ! AbiError {
+        var raw = 0u64
+        _ = try checked(abi.player_by_uuid(ctx.tick_token(), self.id.encode(), mut raw))
+        return Player { raw: raw }
+    }
+}
+
+impl Setting for PlayerRef {
+    const TYPE = "player"
+
+    fn to_setting(self) -> Toml ! String {
+        var fields = LinkedMap<String, Toml>()
+        fields.insert("uuid", Toml.Str(uuid_text(self.id)))
+        return Toml.Table(fields)
+    }
+
+    fn from_setting(value: Toml, path: String) -> PlayerRef ! String {
+        let Toml.Str(text) = value.get("uuid") else fail "`{path}.uuid` should be a string"
+        return PlayerRef { id: try read_uuid("{path}.uuid", text) }
+    }
+}
+
+/// An item stack as the file has it, stored as an `item`. Its SNBT is checked when it's read, and
+/// its ID and components against the server's registries when it's resolved.
+pub struct SavedItem {
+    snbt: String
+}
+
+impl SavedItem {
+    /// Check and keep a stack, under the rules of `Section.set_item`.
+    pub fn capture<C: Ctx>(ctx: C, item: ItemEdit) -> SavedItem ! String {
+        return SavedItem { snbt: try stack_snbt(ctx, "item", item) }
+    }
+
+    pub fn resolve<C: Ctx>(self, ctx: C) -> ItemEdit ! String {
+        return try read_stack(ctx, "item", Toml.Str(self.snbt.copy()))
+    }
+}
+
+impl Setting for SavedItem {
+    const TYPE = "item"
+
+    fn to_setting(self) -> Toml ! String {
+        var fields = LinkedMap<String, Toml>()
+        fields.insert("snbt", Toml.Str(self.snbt.copy()))
+        return Toml.Table(fields)
+    }
+
+    fn from_setting(value: Toml, path: String) -> SavedItem ! String {
+        let Toml.Str(text) = value.get("snbt") else fail "`{path}.snbt` should be an SNBT string"
+        let Tag.Compound(_) = try snbt_tag("{path}.snbt", text) else fail "`{path}.snbt` should be a compound"
+        return SavedItem { snbt: text }
+    }
+}
+
+/// The explicit values of a section, checked and fixed, for a field in a saved record or a
+/// message. `Section.snapshot` makes one, and `SectionSnapshot {}` is empty.
+pub struct SectionSnapshot {
+    fields: LinkedMap<String, Toml> = LinkedMap<String, Toml>()
+}
+
+impl SectionSnapshot {
+    /// A section of its own to read and edit. It has no defaults until they're set again.
+    pub fn section(self) -> Section {
+        return Section { fields: self.fields.copy(), defaults: LinkedMap<String, Toml>() }
+    }
+}
+
+// TOML in a byte array. An NBT string couldn't hold more than 65,535 bytes.
+impl Nbt for SectionSnapshot {
+    fn to_nbt(self) -> Tag {
+        return Tag.ByteArray(signed(write_toml(Toml.Table(self.fields.copy())).to_bytes()))
+    }
+
+    fn from_nbt(tag: Tag) -> SectionSnapshot ! String {
+        let text = String.from_utf8(try bytes_of(tag)) else fail "settings that aren't UTF-8"
+        let settings = try Section.parse(text)
+        return SectionSnapshot { fields: settings.fields }
     }
 }
 
@@ -118,6 +371,24 @@ impl Section {
         try assign(mut self.defaults, parts, 0, value)
     }
 
+    /// Remove each local value of another type than its default, so that the default shows.
+    /// Gives a message with the path of each. An integer fits a default with a fraction, and an
+    /// array has to hold what its default holds. A value without a default stays. So does a table
+    /// that `typed` reads, as it checks the fields itself. `set_vector` and `set_location` write
+    /// floats, so write their defaults that way too, such as `y = 64.0`.
+    pub fn drop_mistyped(mut self) -> List<String> {
+        var problems = List<String>()
+        prune(mut self.fields, self.defaults, String(), mut problems)
+        return problems
+    }
+
+    /// Merge the explicit values into another section's, table by table. The target keeps the
+    /// values it has unless `replace` is true. A table that `typed` reads stays or goes as a whole.
+    /// Neither section's defaults take part.
+    pub fn copy_to(self, target: mut Section, replace: bool) {
+        merge(mut target.fields, self.fields, replace)
+    }
+
     /// A key in this section itself, ignoring defaults.
     pub fn is_set(self, path: String) -> bool ! String {
         return try visit(self.fields, LinkedMap<String, Toml>(), try path_parts(path), 0, present)
@@ -175,6 +446,43 @@ impl Section {
         try self.set(path, Toml.Int(i64(rgb)))
     }
 
+    /// An integer color with its opacity in the high byte, 0xaarrggbb. Without one it's
+    /// transparent, so 0xff34abde is the solid color `get_rgb` reads from 0x34abde.
+    pub fn get_argb(self, path: String) -> u32? ! String {
+        let argb = try self.get_int(path, 0, 0xffffffff) else return none
+        return some(u32.wrap(argb))
+    }
+
+    pub fn set_argb(mut self, path: String, argb: u32) ! String {
+        try self.set(path, Toml.Int(i64(argb)))
+    }
+
+    /// A UUID as a string of 32 hex digits in either case, with or without hyphens.
+    pub fn get_uuid(self, path: String) -> Uuid? ! String {
+        let text = try self.get_string(path) else return none
+        return some(try read_uuid(path, text))
+    }
+
+    /// Write it in lowercase with hyphens.
+    pub fn set_uuid(mut self, path: String, id: Uuid) ! String {
+        try self.set(path, Toml.Str(uuid_text(id)))
+    }
+
+    /// A date and time with an offset, as milliseconds since 1970 like `now_millis`. A local
+    /// one doesn't say which moment it is.
+    pub fn get_timestamp(self, path: String) -> i64? ! String {
+        let value = try self.get(path) else return none
+        let Toml.OffsetDateTime(at) = value else fail "`{path}` should be a date and time with an offset, such as 2027-01-05T18:00:00Z"
+        return some(at.timestamp().unix_ms)
+    }
+
+    /// Write the moment in UTC, in the years 0 through 9999.
+    pub fn set_timestamp(mut self, path: String, millis: i64) ! String {
+        if millis < FIRST_MILLIS or millis > LAST_MILLIS { fail "`{path}` is outside the years 0 through 9999" }
+        let at = Timestamp { unix_ms: millis }.date_time(0)
+        try self.set(path, Toml.OffsetDateTime(Moment { year: at.year, month: at.month, day: at.day, hour: at.hour, minute: at.minute, second: at.second, nano: at.milli * 1_000_000 }))
+    }
+
     /// A table of three finite numbers. Defaults can supply individual coordinates.
     pub fn get_vector(self, path: String) -> Vec3? ! String {
         let value = try self.get(path) else return none
@@ -225,34 +533,108 @@ impl Section {
     /// Read a complete stack from one SNBT string. The host validates the ID,
     /// count and components against the current registries. No inventory changes.
     pub fn get_item<C: Ctx>(self, ctx: C, path: String) -> ItemEdit? ! String {
-        let setting = match self.get(path) {
-            ok(v) => v,
-            err(e) => fail "cannot read `{path}` ({e})",
-        }
-        let value = setting else return none
-        let text = value.as_str() else fail "`{path}` should be an SNBT string"
-        let tag = try stack_tag(path, text)
-        let ok(bytes) = item_bytes(tag) else fail "`{path}` exceeds the item size or depth limit"
-        return match edit_item(ctx, bytes) {
-            ok(item) => some(item),
-            err(e) => fail "`{path}` has an invalid item stack ({e.name()})",
-        }
+        let value = try self.setting(path) else return none
+        return some(try read_stack(ctx, path, value))
     }
 
     /// Store the host-checked stack in the snapshot. Reject an encoding that
     /// cannot preserve every component, including the numeric tag types.
     pub fn set_item<C: Ctx>(mut self, ctx: C, path: String, item: ItemEdit) ! String {
-        let bytes = match item.build(ctx) {
-            ok(data) => data,
-            err(e) => fail "cannot build the item at `{path}` ({e.name()})",
+        try self.store(path, Toml.Str(try stack_snbt(ctx, path, item)))
+    }
+
+    /// Each stack in an array of SNBT strings, in order. One bad entry fails the read, and the
+    /// error gives its place, `path[0]` for the first.
+    pub fn get_items<C: Ctx>(self, ctx: C, path: String) -> List<ItemEdit>? ! String {
+        let entries = try self.entries(path) else return none
+        var out = List<ItemEdit>()
+        for (i, entry) in entries.enumerate() { out.push(try read_stack(ctx, "{path}[{i}]", entry)) }
+        return some(out)
+    }
+
+    /// Replace the whole array, once every stack has passed the checks of `set_item`.
+    pub fn set_items<C: Ctx>(mut self, ctx: C, path: String, stacks: List<ItemEdit>) ! String {
+        var out = List<Toml>()
+        for (i, item) in stacks.enumerate() { out.push(Toml.Str(try stack_snbt(ctx, "{path}[{i}]", item))) }
+        try self.store(path, Toml.Array(out))
+    }
+
+    /// Read a text component from one SNBT string, with its events, translations and fonts.
+    /// Gives the NBT that `player_send` and `text_plain` take. The host checks an item or a dialog
+    /// in an event later, when the text is used.
+    pub fn get_text<C: Ctx>(self, ctx: C, path: String) -> List<u8>? ! String {
+        let value = try self.setting(path) else return none
+        return some(try read_text(ctx, path, value))
+    }
+
+    /// Store a component, such as `Text.component` gives, without losing any of it. The keys of
+    /// its compounds can come back in another order.
+    pub fn set_text<C: Ctx>(mut self, ctx: C, path: String, component: List<u8>) ! String {
+        try self.store(path, Toml.Str(try component_snbt(ctx, path, component)))
+    }
+
+    /// Each component in an array of SNBT strings, as `get_items` reads stacks.
+    pub fn get_texts<C: Ctx>(self, ctx: C, path: String) -> List<List<u8>>? ! String {
+        let entries = try self.entries(path) else return none
+        var out = List<List<u8>>()
+        for (i, entry) in entries.enumerate() { out.push(try read_text(ctx, "{path}[{i}]", entry)) }
+        return some(out)
+    }
+
+    pub fn set_texts<C: Ctx>(mut self, ctx: C, path: String, components: List<List<u8>>) ! String {
+        var out = List<Toml>()
+        for (i, component) in components.enumerate() { out.push(Toml.Str(try component_snbt(ctx, "{path}[{i}]", component))) }
+        try self.store(path, Toml.Array(out))
+    }
+
+    /// The value stored as a `T`, from the file or else from the defaults. A value of another
+    /// type counts as missing. One that says it's a `T` and can't be read is an error. Values are
+    /// taken whole, so a default never fills in part of one.
+    pub fn typed<T: Setting>(self, path: String) -> T? ! String {
+        let (local, other) = try visit(self.fields, self.defaults, try path_parts(path), 0, layers)
+        if let found = try as_typed<T>(local, path) { return some(found) }
+        return try as_typed<T>(other, path)
+    }
+
+    /// The file's value stored as a `T`, or `fallback`. Ignore configured defaults, as `array_or`
+    /// does.
+    pub fn typed_or<T: Setting>(self, path: String, fallback: own T) -> T ! String {
+        let local = try visit(self.fields, LinkedMap<String, Toml>(), try path_parts(path), 0, copied)
+        let found = try as_typed<T>(local, path) else return fallback
+        return found
+    }
+
+    /// Replace the setting with a table that names its type. Fail, and change nothing, unless the
+    /// value reads back as it was.
+    pub fn set_typed<T: Setting>(mut self, path: String, value: T) ! String {
+        let plain = try value.to_setting()
+        let Toml.Table(fields) = plain else fail "a `{T.TYPE}` should be a table"
+        if fields.contains(TYPE_KEY) { fail "a `{T.TYPE}` can't have a `{TYPE_KEY}` of its own" }
+        var named = LinkedMap<String, Toml>()
+        named.insert(TYPE_KEY, Toml.Str(String(T.TYPE)))
+        for (key, field) in fields { named.insert(key.copy(), field.copy()) }
+        let setting = Toml.Table(named)
+        let back = try T.from_setting(setting, path)
+        if not same(plain, try back.to_setting()) { fail "the `{T.TYPE}` at `{path}` doesn't read back as it was" }
+        try self.store(path, setting)
+    }
+
+    // Errors name the whole path, not just the part that stopped the lookup.
+    fn setting(self, path: String) -> Toml? ! String {
+        return match self.get(path) {
+            ok(v) => v,
+            err(e) => fail "cannot read `{path}` ({e})",
         }
-        let ok(tag) = one_tag(bytes) else fail "malformed item NBT at `{path}`"
-        // Building checks the component patch. The reader checks the whole stack.
-        if let err(_) = item_size(tag) { fail "`{path}` exceeds the item size or depth limit" }
-        let text = tag.to_snbt()
-        let back = try stack_tag(path, text)
-        if not same_item_tag(tag, back) { fail "the item at `{path}` cannot round-trip through SNBT" }
-        if let err(e) = self.set(path, Toml.Str(text)) { fail "cannot set `{path}` ({e})" }
+    }
+
+    fn entries(self, path: String) -> List<Toml>? ! String {
+        let value = try self.setting(path) else return none
+        let Toml.Array(items) = value else fail "`{path}` should be an array"
+        return some(items)
+    }
+
+    fn store(mut self, path: String, value: own Toml) ! String {
+        if let err(e) = self.set(path, value) { fail "cannot set `{path}` ({e})" }
     }
 
     /// Whether the value visible at the path is an array. A scalar in the file
@@ -332,6 +714,11 @@ impl Section {
         return some(out)
     }
 
+    /// Replace the whole array with the explicit values of each section, in order.
+    pub fn set_sections(mut self, path: String, rows: List<Section>) ! String {
+        try self.set(path, Toml.Array(rows.map(|row| Toml.Table(row.values()))))
+    }
+
     /// The names in this section itself, in document order. A name isn't a path: give it to
     /// `quote` before using it in one. Missing defaults come last if requested.
     pub fn keys(self, include_defaults: bool = false) -> List<String> {
@@ -391,6 +778,13 @@ impl Section {
         return text
     }
 
+    /// The explicit values for a saved record or a message. Fails where `encode` does, such as for
+    /// a date that isn't on the calendar.
+    pub fn snapshot(self) -> SectionSnapshot ! String {
+        _ = try self.encode()
+        return SectionSnapshot { fields: self.fields.copy() }
+    }
+
     /// Only during load. Add this section's values and defaults to config.toml where the file
     /// lacks them. Existing keys keep their values, so this can't save an edit over the
     /// operator's choice.
@@ -401,7 +795,8 @@ impl Section {
 }
 
 /// A TOML path independent of any snapshot. Keep it across reloads and supply the root
-/// to read or replace a section.
+/// to read or replace a section. It goes with the place, not with the values there, so
+/// `section`, `create`, `at`, `set` and `remove` first check that the root has a section here.
 pub struct SectionPath {
     parts: List<String>
 }
@@ -414,6 +809,24 @@ impl SectionPath {
     /// Parse a nonempty path. Use `root()` for the whole document.
     pub fn parse(path: String) -> SectionPath ! String {
         return try checked_path(try path_parts(path))
+    }
+
+    /// The names in a path with a separator of its own, such as `/` in `groups/north.east`. They
+    /// are taken as written, without quoting. Empty text is the root.
+    pub fn split(text: String, separator: rune) -> SectionPath ! String {
+        if text.is_empty() { return SectionPath.root() }
+        if text.len() > MAX_PATH { fail "config path is too long" }
+        let parts = text.split("{separator}")
+        if parts.len() > MAX_DEPTH { fail "config path is too deep" }
+        return try checked_path(parts)
+    }
+
+    /// The names with a separator between them. Fails if `split` would read them as another path,
+    /// as for a name that holds the separator.
+    pub fn join(self, separator: rune) -> String ! String {
+        let text = self.parts.join("{separator}")
+        if (try SectionPath.split(text, separator)) != self { fail "`{self.path()}` can't be written with `{separator}` between its names" }
+        return text
     }
 
     /// Append one literal key, even if it is empty or contains dots.
@@ -468,6 +881,57 @@ impl SectionPath {
     pub fn install(self, root: mut Section, initial: Section) ! String {
         if self.parts.is_empty() { fail "cannot replace the config root" }
         try root.set(self.path(), Toml.Table(initial.values()))
+    }
+
+    /// The section at `path` below this one, or none if it's missing. One that just the defaults
+    /// have counts. Another kind of value there is an error.
+    pub fn section(self, root: Section, path: String) -> SectionPath? ! String {
+        try self.check(root)
+        let place = try self.below(path)
+        return if try place.found(root) { some(place) } else { none }
+    }
+
+    /// Make a section at `path` below this one, as `install` does, and go to it. Paths to what it
+    /// replaces lead to the new one.
+    pub fn create(self, root: mut Section, path: String, initial: Section) -> SectionPath ! String {
+        try self.check(root)
+        let place = try self.below(path)
+        try place.install(mut root, initial)
+        return place
+    }
+
+    /// The whole path of a setting in this section, for the getters and setters of `root`.
+    pub fn at(self, root: Section, path: String) -> String ! String {
+        try self.check(root)
+        return (try self.below(path)).path()
+    }
+
+    /// Set one value in this section of `root`, under the rules of `Section.set`.
+    pub fn set(self, root: mut Section, path: String, value: own Toml) ! String {
+        let key = try self.at(root, path)
+        try root.set(key, value)
+    }
+
+    /// Remove an explicit value or section from this section of `root`. Defaults stay.
+    pub fn remove(self, root: mut Section, path: String) -> bool ! String {
+        let key = try self.at(root, path)
+        return try root.remove(key)
+    }
+
+    fn below(self, path: String) -> SectionPath ! String {
+        var parts = self.parts.copy()
+        parts.extend(try path_parts(path))
+        if parts.len() > MAX_DEPTH { fail "config path is too deep" }
+        return try checked_path(parts)
+    }
+
+    fn found(self, root: Section) -> bool ! String {
+        return self.parts.is_empty() or try visit(root.fields, root.defaults, self.parts, 0, tabled)
+    }
+
+    // Without this, `set` on a path to a removed section would bring part of it back.
+    fn check(self, root: Section) ! String {
+        if not (try self.found(root)) { fail "there is no section at `{self.path()}`" }
     }
 }
 
@@ -659,11 +1123,80 @@ fn checked_path(parts: own List<String>) -> SectionPath ! String {
     return address
 }
 
-fn stack_tag(path: String, text: String) -> Tag ! String {
-    if text.len() > MAX_STACK_TEXT { fail "`{path}` exceeds the 2 MiB SNBT text limit" }
+fn read_uuid(place: String, text: String) -> Uuid ! String {
+    let id = TextUuid.parse(text) else fail "`{place}` should be a UUID"
+    return Uuid { most: id.high, least: id.low }
+}
+
+fn uuid_text(id: Uuid) -> String {
+    return "{TextUuid.new(id.most, id.least)}"
+}
+
+// A value is a `T` if it says so. One that says so and can't be read is an error, never a miss.
+fn as_typed<T: Setting>(layer: Toml?, path: String) -> T? ! String {
+    let value = layer else return none
+    if value.get(TYPE_KEY) != some(Toml.Str(String(T.TYPE))) { return none }
+    return some(try T.from_setting(value, path))
+}
+
+fn snbt_tag(place: String, text: String) -> Tag ! String {
+    if text.len() > MAX_SNBT { fail "`{place}` exceeds the 2 MiB SNBT text limit" }
     return match parse_snbt(text) {
         ok(tag) => tag,
-        err(e) => fail "invalid SNBT at `{path}` ({e})",
+        err(e) => fail "invalid SNBT at `{place}` ({e})",
+    }
+}
+
+// SNBT that reads back as the same tag. A NaN, for one, comes back as a string.
+fn snbt_text(place: String, what: str, tag: Tag) -> String ! String {
+    let text = tag.to_snbt()
+    let back = try snbt_tag(place, text)
+    if not same_item_tag(tag, back) { fail "the {what} at `{place}` cannot round-trip through SNBT" }
+    return text
+}
+
+fn read_stack<C: Ctx>(ctx: C, place: String, value: Toml) -> ItemEdit ! String {
+    let text = value.as_str() else fail "`{place}` should be an SNBT string"
+    let tag = try snbt_tag(place, text)
+    let ok(bytes) = item_bytes(tag) else fail "`{place}` exceeds the item size or depth limit"
+    return match edit_item(ctx, bytes) {
+        ok(item) => item,
+        err(e) => fail "`{place}` has an invalid item stack ({e.name()})",
+    }
+}
+
+fn stack_snbt<C: Ctx>(ctx: C, place: String, item: ItemEdit) -> String ! String {
+    let bytes = match item.build(ctx) {
+        ok(data) => data,
+        err(e) => fail "cannot build the item at `{place}` ({e.name()})",
+    }
+    let ok(tag) = one_tag(bytes) else fail "malformed item NBT at `{place}`"
+    // Building checks the component patch. The reader checks the whole stack.
+    if let err(_) = item_size(tag) { fail "`{place}` exceeds the item size or depth limit" }
+    return try snbt_text(place, "item", tag)
+}
+
+fn read_text<C: Ctx>(ctx: C, place: String, value: Toml) -> List<u8> ! String {
+    let text = value.as_str() else fail "`{place}` should be an SNBT string"
+    let tag = try snbt_tag(place, text)
+    let ok(bytes) = item_bytes(tag) else fail "`{place}` exceeds the text size or depth limit"
+    try check_text(ctx, place, bytes)
+    return bytes
+}
+
+fn component_snbt<C: Ctx>(ctx: C, place: String, component: List<u8>) -> String ! String {
+    try check_text(ctx, place, component)
+    let ok(tag) = one_tag(component) else fail "malformed text NBT at `{place}`"
+    if let err(_) = item_size(tag) { fail "`{place}` exceeds the text size or depth limit" }
+    return try snbt_text(place, "text", tag)
+}
+
+// The host decodes a whole component to give its plain text.
+fn check_text<C: Ctx>(ctx: C, place: String, component: List<u8>) ! String {
+    var plain = List<u8>()
+    if let err(e) = checked(abi.text_plain(ctx.token_of(), component, mut plain)) {
+        if e.code == STATUS_BAD_ARGUMENT { fail "`{place}` isn't a text component" }
+        fail "cannot check the text at `{place}` ({e.name()})"
     }
 }
 
@@ -783,6 +1316,22 @@ fn copied(fields: LinkedMap<String, Toml>, defaults: LinkedMap<String, Toml>, ke
     return some(other.copy())
 }
 
+fn tabled(fields: LinkedMap<String, Toml>, defaults: LinkedMap<String, Toml>, key: String) -> bool ! String {
+    if let Toml.Table(_) = fields.find(key) { return true }
+    if not fields.contains(key) {
+        if let Toml.Table(_) = defaults.find(key) { return true }
+        if not defaults.contains(key) { return false }
+    }
+    fail "`{key}` should be a table"
+}
+
+// The local value and the default, apart and whole.
+fn layers(fields: LinkedMap<String, Toml>, defaults: LinkedMap<String, Toml>, key: String) -> (Toml?, Toml?) ! String {
+    let local = if let value = fields.find(key) { some(value.copy()) } else { none }
+    let other = if let value = defaults.find(key) { some(value.copy()) } else { none }
+    return (local, other)
+}
+
 fn subsection(fields: LinkedMap<String, Toml>, defaults: LinkedMap<String, Toml>, key: String) -> Section? ! String {
     var out = Section.new()
     if let value = fields.find(key) {
@@ -807,6 +1356,69 @@ fn fill(fields: mut LinkedMap<String, Toml>, defaults: LinkedMap<String, Toml>) 
             if let Toml.Table(child) = mut fields[key] { fill(mut child, more) }
         }
     }
+}
+
+// As `fill`, but a typed value is never mixed with another. With `replace` what comes in wins.
+fn merge(fields: mut LinkedMap<String, Toml>, more: LinkedMap<String, Toml>, replace: bool) {
+    for (key, value) in more {
+        if fields.contains(key) {
+            if let Toml.Table(child) = value {
+                if let Toml.Table(here) = mut fields[key] {
+                    if not is_typed(here) and not is_typed(child) {
+                        merge(mut here, child, replace)
+                        continue
+                    }
+                }
+            }
+            if not replace { continue }
+        }
+        fields.insert(key.copy(), value.copy())
+    }
+}
+
+// Whether a table is a `Setting`: one of those here, or a plugin's own with its ID in the name.
+// A section can have a `type` of another kind, such as `type = "sand"`.
+fn is_typed(fields: LinkedMap<String, Toml>) -> bool {
+    let Toml.Str(name) = fields.find(TYPE_KEY) else return false
+    if name.contains(":") { return true }
+    let known: List<str> = [SavedLocation.TYPE, Direction.TYPE, Vec3.TYPE, Color.TYPE, PlayerRef.TYPE, SavedItem.TYPE]
+    return known.any(|one| name == one)
+}
+
+fn prune(fields: mut LinkedMap<String, Toml>, defaults: LinkedMap<String, Toml>, prefix: String, problems: mut List<String>) {
+    for (key, sample) in defaults {
+        if not fields.contains(key) { continue }
+        let path = "{prefix}{quote(key)}"
+        if let Toml.Table(more) = sample {
+            if let Toml.Table(child) = mut fields[key] {
+                if not is_typed(child) and not is_typed(more) { prune(mut child, more, "{path}.", mut problems) }
+                continue
+            }
+        }
+        let why = misfit(fields[key], sample) else continue
+        problems.push("`{path}` has {why}")
+        _ = fields.remove(key.copy())
+    }
+}
+
+// What keeps `value` from standing in for its default, `sample`. An empty array doesn't say what
+// belongs in it, and neither does one with entries of several types.
+fn misfit(value: Toml, sample: Toml) -> String? {
+    if let Toml.Array(samples) = sample {
+        if let Toml.Array(items) = value {
+            for one in samples {
+                if samples.any(|other| misfit(other, one) != none) { continue }
+                for item in items {
+                    if let why = misfit(item, one) { return some(why) }
+                }
+                return none
+            }
+            return none
+        }
+    }
+    let number = if let Toml.Float(_) = sample { value.as_f64() != none } else { false }
+    if number or value.kind() == sample.kind() { return none }
+    return some("{value.kind()} where {sample.kind()} should be")
 }
 
 fn assign(fields: mut LinkedMap<String, Toml>, parts: List<String>, at: usize, value: own Toml) ! String {
@@ -946,6 +1558,96 @@ fn installing_a_section_keeps_defaults_on_the_root() {
 }
 
 @test
+fn a_section_path_edits_the_settings_it_is_given() {
+    var cfg = Section.parse("top = 1\n[arenas.north]\nplayers = 4\n")!
+    let root = SectionPath.root()
+    let arenas = root.section(cfg, "arenas")!!
+    let north = arenas.section(cfg, "north")!!
+    let same_place = SectionPath.parse("arenas . 'north'")!
+    north.set(mut cfg, "players", Toml.Int(6))!
+    same_place.set(mut cfg, "spawn.y", Toml.Int(70))!
+    assert(cfg.get_int("arenas.north.players")! == some(6i64) and arenas.read(cfg)!!.get_int("north.spawn.y")! == some(70i64))
+    assert(north == same_place and north.parent()! == arenas and arenas.parent()! == root)
+    var copy = north.read(cfg)!!
+    copy.set("players", Toml.Int(1))!
+    assert(cfg.get_int(north.at(cfg, "players")!)! == some(6i64))
+
+    var seed = Section.parse("players = 8\nrules.pvp = false\n")!
+    seed.add_default("spare", Toml.Int(1))!
+    let east = arenas.create(mut cfg, "'north.east'", seed)!
+    seed.set("players", Toml.Int(9))!
+    let rules = east.section(cfg, "rules")!!
+    rules.set(mut cfg, "pvp", Toml.Bool(true))!
+    let deep = rules.create(mut cfg, "a.b", Section.new())!
+    assert(deep.path() == "arenas.\"north.east\".rules.a.b" and deep.read(cfg)!!.keys().is_empty())
+    assert(cfg.get_int("arenas.'north.east'.players")! == some(8i64) and cfg.get_bool("arenas.'north.east'.rules.pvp")! == some(true))
+    assert(not cfg.has("arenas.'north.east'.spare")! and east.section(cfg, "none")! == none)
+
+    // A new section takes the place of the old one, or of a number, for every path that leads there.
+    assert(arenas.create(mut cfg, "north", Section.parse("open = true")!)! == north)
+    assert(same_place.read(cfg)!!.keys() == [String("open")])
+    assert(root.create(mut cfg, "top", Section.new())!.read(cfg)!!.keys().is_empty())
+
+    // Nothing comes back through a path to what is gone, or in settings that never had it.
+    assert(arenas.remove(mut cfg, "'north.east'")! and not arenas.remove(mut cfg, "'north.east'")!)
+    let before = cfg.encode()!
+    let err(gone) = rules.set(mut cfg, "pvp", Toml.Bool(false)) else panic("wrote to a removed section")
+    assert(gone.contains("no section at `arenas.\"north.east\".rules`"), gone)
+    if let ok(_) = rules.create(mut cfg, "a", Section.new()) { panic("created in a removed section") }
+    if let ok(_) = rules.remove(mut cfg, "pvp") { panic("removed from a removed section") }
+    if let ok(_) = rules.section(cfg, "a") { panic("looked in a removed section") }
+    if let ok(_) = rules.at(cfg, "pvp") { panic("gave a path into a removed section") }
+    assert(cfg.encode()! == before)
+    var other = Section.new()
+    if let ok = north.set(mut other, "open", Toml.Bool(true)) { panic("made a section in other settings") }
+    assert(other.keys().is_empty())
+}
+
+@test
+fn a_section_path_stops_at_wrong_turns_and_keeps_defaults() {
+    var cfg = Section.parse("top = 1\nlist = [1]\n[arenas]\nopen = true\n")!
+    cfg.set_defaults(Section.parse("number = 5\n[top.x]\ny = 1\n[arenas.south]\nplayers = 2\n[kits]\nlimit = 3\n")!)
+    let root = SectionPath.root()
+    let before = cfg.encode()!
+    for path in ["", ".arenas", "arenas.", "arenas..south", "arenas = 1", "arenas #", "top.x", "list.x", "number.x", "arenas.open.x"] {
+        if let ok(_) = root.section(cfg, String(path)) { panic("found {path}") }
+        if let ok(_) = root.create(mut cfg, String(path), Section.new()) { panic("created {path}") }
+    }
+    for path in ["top", "list", "number", "arenas.open"] {
+        if let ok(_) = root.section(cfg, String(path)) { panic("took {path} for a section") }
+        if let ok(_) = SectionPath.parse(String(path))!.at(cfg, "x") { panic("gave a path into {path}") }
+    }
+    let arenas = root.section(cfg, "arenas")!!
+    if let ok(_) = arenas.create(mut cfg, "{"a.".repeat(MAX_DEPTH - 1)}a", Section.new()) { panic("went too deep") }
+    if let ok(_) = arenas.at(cfg, "a".repeat(MAX_PATH)) { panic("made a path too long") }
+    assert(cfg.encode()! == before)
+
+    // A section can be just in the defaults. Writing to it leaves them there.
+    let south = arenas.section(cfg, "south")!!
+    assert(not cfg.is_set("arenas.south")! and cfg.get_int(south.at(cfg, "players")!)! == some(2i64))
+    south.set(mut cfg, "open", Toml.Bool(false))!
+    assert(cfg.is_set("arenas.south.open")! and not cfg.is_set("arenas.south.players")!)
+    let players = south.at(cfg, "players")!
+    cfg.add_default(players, Toml.Int(3))!
+    assert(south.defaults(cfg)!!.get_int("players")! == some(3i64) and south.read(cfg)!!.get_int("players")! == some(3i64))
+    let kits = root.create(mut cfg, "kits", Section.new())!
+    assert(cfg.is_set("kits")! and cfg.get_int(kits.at(cfg, "limit")!)! == some(3i64))
+}
+
+@test
+fn a_path_can_have_a_separator_of_its_own() {
+    let place = SectionPath.split("groups/north.east", '/')!
+    assert(place.path() == "groups.\"north.east\"" and place.join('/')! == "groups/north.east" and place.parent()!.join('/')! == "groups")
+    assert(SectionPath.split("'a/b'", '/')!.path() == "\"'a\".\"b'\"" and SectionPath.split("a//b/", '/')!.join('/')! == "a//b/")
+    assert(SectionPath.split("", '/')! == SectionPath.root() and SectionPath.root().join('/')!.is_empty())
+    let err(e) = place.join('.') else panic("joined a name that holds the separator")
+    assert(e.contains("groups.\"north.east\""), e)
+    if let ok(_) = SectionPath.root().child("")!.join('/') { panic("wrote an empty name as the root") }
+    if let ok(_) = SectionPath.split("/".repeat(MAX_DEPTH), '/') { panic("split too many names") }
+    if let ok(_) = SectionPath.split("a".repeat(MAX_PATH + 1), '/') { panic("split a path too long") }
+}
+
+@test
 fn integer_lists_keep_low_bits_but_check_the_range_of_text() {
     let bytes = Section.parse("a = [128, '128', -129, '-129', '+127', '-128', ' 3', '4 ', '1.0', '0x10', '1_0', '', '+', '−8', '−', '９1', '1٢', '-१२', '𝟙', 'Ⅲ', '①']")!.array("a")!!
     assert(bytes.i8s() == [-128i8, 127i8, 127i8, -128i8, 91i8, 12i8, -12i8])
@@ -996,4 +1698,304 @@ fn arrays_respect_path_limits_and_do_not_convert_strict_reads() {
     if let ok(_) = cfg.array(long) { panic("accepted a long path") }
     if let ok(_) = cfg.array_or(long) { panic("accepted a long path") }
     if let ok(_) = cfg.is_array(long) { panic("accepted a long path") }
+}
+
+@test
+fn mistyped_values_give_way_to_their_defaults() {
+    var cfg = Section.parse("homes = 'five'\nrate = 2\nnames = ['a', 3]\nweights = [1, 2.5]\nblank = []\nmask = 1\nextra = true\n[limits.deep]\nx = 1\n[zones]\nnorth = 4\n[zones.'a.b']\nsize = 1.5\nkeep = 7\n")!
+    cfg.set_defaults(Section.parse("homes = 5\nrate = 0.5\nnames = ['z']\nweights = [1.5]\nblank = [1]\nlimits = 9\nspare = 1\n[mask.inner]\nx = 2\n[zones.north]\nsize = 8\n[zones.'a.b']\nsize = 3\n")!)
+    let expected: List<String> = [
+        "`homes` has a string where an integer should be", "`names` has an integer where a string should be",
+        "`limits` has a table where an integer should be", "`mask` has an integer where a table should be",
+        "`zones.north` has an integer where a table should be", "`zones.\"a.b\".size` has a float where an integer should be",
+    ]
+    assert(cfg.drop_mistyped() == expected)
+    assert(cfg.drop_mistyped().is_empty())
+    assert(cfg.get_int("homes")! == some(5i64) and cfg.get_number("rate")! == some(2.0))
+    assert(cfg.get_strings("names")!! == [String("z")] and cfg.get_numbers("weights")!! == [1.0, 2.5])
+    assert(cfg.get_ints("blank")!!.is_empty() and cfg.get_int("limits")! == some(9i64))
+    assert(cfg.get_int("mask.inner.x")! == some(2i64) and cfg.get_int("zones.north.size")! == some(8i64))
+    assert(cfg.get_int("zones.'a.b'.size")! == some(3i64) and cfg.get_int("zones.'a.b'.keep")! == some(7i64))
+    assert(cfg.get_bool("extra")! == some(true) and not cfg.is_set("homes")! and not cfg.is_set("spare")!)
+}
+
+@test
+fn typed_values_are_checked_and_copied_whole() {
+    let old = "[exit]\ntype = 'location'\nworld = 'w'\nx = 0\ny = 64\nz = -8\nyaw = 90\n"
+    let place = SavedLocation { position: Vec3 { x: 10.5, y: 70.25, z: 3.5 }, yaw: 12.5f32 }
+    let tint = Color { argb: 7 }
+    var cfg = Section.new()
+    cfg.set_typed("exit", place)!
+    cfg.set_defaults(Section.parse(old)!)
+    assert(cfg.drop_mistyped().is_empty() and cfg.typed<SavedLocation>("exit")!! == place)
+    // Nor is a value of another type, or one of a plugin's own.
+    for name in ["color", "shop:offer"] {
+        var other = Section.parse("[exit]\ntype = '{name}'\ny = 1.5\n")!
+        other.set_defaults(Section.parse(old)!)
+        assert(other.drop_mistyped().is_empty() and other.typed<SavedLocation>("exit")!!.yaw == 90.0f32, name)
+    }
+    // A section's own `type` doesn't make it one.
+    var pit = Section.parse("[pit]\ntype = 'sand'\ndepth = 1.5\n")!
+    pit.set_defaults(Section.parse("[pit]\ntype = 'clay'\ndepth = 3\n")!)
+    assert(pit.drop_mistyped().len() == 1 and pit.get_int("pit.depth")! == some(3i64))
+
+    let source = Section.parse("[exit]\ntype = 'location'\nx = 7\ny = 8\nz = 9\n[pit]\ntype = 'sand'\n")!
+    let there = "[exit]\ntype = 'location'\nworld = 'w'\nx = 0\ny = 64\nz = -8\nyaw = 90\n[pit]\ndepth = 3\n"
+    for replace in [false, true] {
+        var target = Section.parse(String(there))!
+        source.copy_to(mut target, replace)
+        let want = if replace { source.copy() } else { Section.parse(String(there))! }
+        assert(target.typed<SavedLocation>("exit")!! == want.typed<SavedLocation>("exit")!!, "{replace}")
+        assert(target.get_int("pit.depth")! == some(3i64) and target.get_string("pit.type")! == some(String("sand")))
+        target.set_typed("exit", tint)!
+        source.copy_to(mut target, replace)
+        assert(target.typed<Color>("exit")! == (if replace { none } else { some(tint) }), "{replace}")
+    }
+}
+
+@test
+fn a_default_array_settles_only_what_its_entries_share() {
+    for (value, sample, why) in [
+        ("[1, 'b']", "[]", ""), ("[true, 2026-01-01]", "['a', 1]", ""), ("[1, 2.5]", "[1, 0.5]", ""), ("[]", "['a']", ""),
+        ("[1, 'x']", "[1, 0.5]", "a string where a float should be"), ("[[1], ['x']]", "[[2]]", "a string where an integer should be"),
+        ("[\{ a = 1 \}, 2]", "[\{ b = 'x' \}]", "an integer where a table should be"), ("1", "[1]", "an integer where an array should be"),
+        ("1.0", "1", "a float where an integer should be"), ("2026-01-01", "2026-01-01T00:00:00Z", "a date where a date-time should be"),
+    ] {
+        var cfg = Section.parse("v = {value}\n")!
+        cfg.set_defaults(Section.parse("v = {sample}\n")!)
+        let problems = cfg.drop_mistyped()
+        if why.is_empty() {
+            assert(problems.is_empty() and cfg.is_set("v")!, "{value} for {sample}: {problems}")
+        } else {
+            assert(problems == ["`v` has {why}"] and not cfg.is_set("v")!, "{value} for {sample}: {problems}")
+        }
+    }
+}
+
+@test
+fn snapshots_keep_explicit_values_exactly() {
+    var cfg = Section.parse("name = \"\\u00c6 '\\\"\\\\\"\nlow = -9223372036854775808\nzero = -0.0\nodd = nan\non = true\nday = 2024-02-29\nclock = 23:59:59.123456789\nlocal = 2026-02-28T01:02:03\nat = 2026-02-28T01:02:03.5-08:30\nmixed = [1, 'a', \{ b = [] \}]\n[empty]\n[worlds.'a.b']\nhomes = 3\n[[kits]]\nid = 'x'\n[[kits]]\n")!
+    cfg.set_defaults(Section.parse("low = 1\nspare = 2\n")!)
+    let kept = cfg.snapshot()!
+    let back = SectionSnapshot.from_nbt(one_tag(item_bytes(kept.to_nbt())!)!)!.section()
+    assert(same(Toml.Table(back.values()), Toml.Table(cfg.values())))
+    assert(back.get_defaults().keys().is_empty() and not back.has("spare")!)
+    cfg.set("low", Toml.Int(0))!
+    assert(kept.section().get_int("low")! == some(i64.MIN))
+    let blank = SectionSnapshot {}
+    assert(blank.section().keys().is_empty() and SectionSnapshot.from_nbt(blank.to_nbt())!.section().keys().is_empty())
+
+    // Longer than an NBT string and deeper than an item.
+    var big = Section.new()
+    let deep = "{"a.".repeat(199)}a"
+    big.set("text", Toml.Str("x".repeat(70_000)))!
+    big.set(deep, Toml.Int(1))!
+    let again = SectionSnapshot.from_nbt(one_tag(item_bytes(big.snapshot()!.to_nbt())!)!)!.section()
+    assert(again.get_string("text")!!.len() == 70_000 and again.get_int(deep)! == some(1i64))
+
+    for tag in [Tag.String("a = 1"), Tag.ByteArray([-1]), Tag.ByteArray(signed("a = ".to_bytes())), Tag.Compound(LinkedMap<String, Tag>())] {
+        if let ok(_) = SectionSnapshot.from_nbt(tag) { panic("read {tag} as a snapshot") }
+    }
+}
+
+@test
+fn an_impossible_date_can_be_set_but_not_kept() {
+    var cfg = Section.parse("day = 2024-02-29\n")!
+    for bad in [
+        Toml.LocalDate(Moment { year: 2026, month: 2, day: 30 }), Toml.LocalDate(Moment { year: 2026, month: 2, day: 1, hour: 4 }),
+        Toml.LocalDate(Moment { year: 10_000, month: 1, day: 1 }), Toml.LocalDate(Moment { year: -1, month: 1, day: 1 }),
+        Toml.LocalTime(Moment { hour: 24 }), Toml.LocalTime(Moment { day: 1, hour: 2 }),
+        Toml.LocalTime(Moment { nano: 1_000_000_000 }), Toml.LocalTime(Moment { nano: -5 }),
+        Toml.LocalDateTime(Moment { year: 2026, month: 1, day: 1, offset: 60 }), Toml.OffsetDateTime(Moment { month: 1, day: 1, second: 60 }),
+    ] {
+        cfg.set("at", bad.copy())!
+        if let ok(_) = cfg.encode() { panic("encoded {bad}") }
+        if let ok(_) = cfg.snapshot() { panic("kept {bad}") }
+    }
+    cfg.set("rows", Toml.Array([Toml.Int(1), Toml.LocalTime(Moment { hour: 24 })]))!
+    assert(cfg.remove("at")!)
+    if let ok(_) = cfg.snapshot() { panic("kept an impossible time in an array") }
+    assert(cfg.remove("rows")!)
+    cfg.add_default("later", Toml.LocalDate(Moment { year: 2026, month: 2, day: 30 }))!
+    assert(cfg.snapshot()!.section().encode()! == "day = 2024-02-29\n")
+}
+
+@test
+fn typed_values_fall_back_whole_and_by_type() {
+    var cfg = Section.parse("spawn = 5\n[exit]\ntype = 'location'\nx = 1\ny = 2\nz = 3\n[tint]\ntype = 'color'\nargb = 0x80ff0000\n[plain]\nworld = 'w'\nx = 1\ny = 2\nz = 3\n")!
+    cfg.set_defaults(Section.parse("[spawn]\ntype = 'location'\nworld = 'w'\nx = 4\ny = 5\nz = 6\nyaw = 90\n[exit]\ntype = 'location'\nworld = 'w'\nx = 0\ny = 0\nz = 0\nyaw = 45\n[tint]\ntype = 'vector'\nx = 1\ny = 0\nz = -1\n")!)
+    let spawn = SavedLocation { world: some(String("w")), position: Vec3 { x: 4.0, y: 5.0, z: 6.0 }, yaw: 90.0f32 }
+    let way_out = SavedLocation { position: Vec3 { x: 1.0, y: 2.0, z: 3.0 } }
+    assert(cfg.typed<SavedLocation>("spawn")!! == spawn and cfg.typed<SavedLocation>("exit")!! == way_out)
+    assert(cfg.typed<Color>("tint")!! == Color { argb: 0x80ff0000 } and cfg.typed<Vec3>("tint")!! == Vec3 { x: 1.0, z: -1.0 })
+    assert(cfg.typed<Direction>("tint")! == none and cfg.typed<Color>("missing")! == none)
+    assert(cfg.typed_or("spawn", way_out.copy())! == way_out and cfg.typed_or("exit", spawn.copy())! == way_out)
+    assert(cfg.typed_or("tint", Vec3 { y: 1.0 })! == Vec3 { y: 1.0 } and cfg.typed_or("missing", Color { argb: 1 })! == Color { argb: 1 })
+    let who = PlayerRef { id: Uuid { most: 1, least: 2 } }
+    assert(cfg.typed<PlayerRef>("tint")! == none and cfg.typed_or("tint", who)! == who and cfg.typed_or("missing", who)! == who)
+
+    // A table that doesn't name its type is only read by the plain getters.
+    assert(cfg.typed<SavedLocation>("plain")! == none and cfg.get_location("plain")!!.world == "w")
+    for path in ["spawn.child", "exit..x"] {
+        if let ok(_) = cfg.typed<Color>(String(path)) { panic("looked through {path}") }
+        if let ok(_) = cfg.typed_or(String(path), Color { argb: 1 }) { panic("hid {path} behind a fallback") }
+    }
+}
+
+@test
+fn typed_values_keep_their_name_and_every_field() {
+    let far = SavedLocation { world: some(String("example:offline")), position: Vec3 { x: -0.0, y: 64.25, z: 1.0e300 }, yaw: -30.5f32, pitch: 90.0f32 }
+    let anywhere = SavedLocation { position: Vec3 { y: 3.0 }, yaw: 0.1f32 }
+    let look = Direction { yaw: 179.5f32, pitch: -90.0f32 }
+    let push = Vec3 { x: 0.1, y: -0.0, z: 1.0e-300 }
+    let who = PlayerRef { id: Uuid { most: 1, least: u64.MAX } }
+    var cfg = Section.new()
+    cfg.set_typed("far", far)!
+    cfg.set_typed("a.'b.c'", anywhere)!
+    cfg.set_typed("look", look)!
+    cfg.set_typed("push", push)!
+    cfg.set_typed("tint", Color { argb: u32.MAX })!
+    cfg.set_typed("who", who)!
+    let round = Section.parse(cfg.encode()!)!
+    assert(round.typed<SavedLocation>("far")!! == far and round.typed<SavedLocation>("a.'b.c'")!! == anywhere)
+    assert(round.typed<SavedLocation>("far")!!.position.x.to_bits() == (-0.0).to_bits())
+    assert(round.typed<Direction>("look")!! == look and round.typed<Vec3>("push")!! == push)
+    assert(round.typed<Color>("tint")!! == Color { argb: u32.MAX } and round.typed<PlayerRef>("who")!! == who)
+    assert(round.get_string("far.type")! == some(String("location")) and round.get_string("who.uuid")! == some(String("00000000-0000-0001-ffff-ffffffffffff")))
+
+    // A merge can't give a place without a world the one its default has.
+    var merged = round.copy()
+    var other = Section.new()
+    other.set_typed("a.'b.c'", far)!
+    merged.set_defaults(other)
+    assert(Section.parse(merged.encode(true)!)!.typed<SavedLocation>("a.'b.c'")!! == anywhere)
+
+    // Another type replaces every field.
+    cfg.set_typed("far", Color { argb: 0 })!
+    assert(cfg.typed<Color>("far")!! == Color { argb: 0 } and cfg.typed<SavedLocation>("far")! == none and not cfg.has("far.world")!)
+}
+
+// A value of this type with some fields, over a default that has good ones.
+fn typed_sample(kind: str, fields: str, good: str) -> Section {
+    var cfg = Section.parse("[v]\ntype = '{kind}'\n{fields}\n")!
+    cfg.set_defaults(Section.parse("[v]\ntype = '{kind}'\n{good}\n")!)
+    return cfg
+}
+
+@test
+fn a_malformed_typed_value_is_an_error() {
+    let at = "x = 1\ny = 1\nz = 1"
+    for fields in ["y = 1\nz = 1", "x = '1'\ny = 1\nz = 1", "x = inf\ny = 1\nz = 1", "x = 1\ny = 1\nz = 1\nworld = 5", "x = 1\ny = 1\nz = 1\nworld = '  '", "x = 1\ny = 1\nz = 1\nyaw = nan", "x = 1\ny = 1\nz = 1\npitch = 1e100"] {
+        let cfg = typed_sample("location", fields, at)
+        let err(e) = cfg.typed<SavedLocation>("v") else panic("read a location from {fields}")
+        assert(e.contains("`v."), e)
+        if let ok(_) = cfg.typed_or("v", SavedLocation {}) { panic("replaced {fields}") }
+    }
+    for fields in ["yaw = 1", "pitch = 1", "yaw = 'a'\npitch = 1", "yaw = 1\npitch = inf"] {
+        if let ok(_) = typed_sample("direction", fields, "yaw = 1\npitch = 1").typed<Direction>("v") { panic("read a direction from {fields}") }
+    }
+    for fields in ["x = 1\ny = 1", "x = 1\ny = nan\nz = 1"] {
+        if let ok(_) = typed_sample("vector", fields, at).typed<Vec3>("v") { panic("read a vector from {fields}") }
+    }
+    for fields in ["", "argb = -1", "argb = 0x100000000", "argb = 1.0", "argb = '#ffffffff'"] {
+        if let ok(_) = typed_sample("color", fields, "argb = 1").typed<Color>("v") { panic("read a color from {fields}") }
+    }
+    for fields in ["", "uuid = 5", "uuid = '069a79f4'"] {
+        if let ok(_) = typed_sample("player", fields, "uuid = '069a79f444e94726a5befca90e38aaf5'").typed<PlayerRef>("v") { panic("read a player from {fields}") }
+    }
+    for fields in ["", "snbt = 5", "snbt = '\{'", "snbt = '[]'"] {
+        if let ok(_) = typed_sample("item", fields, "snbt = '\{id:stone\}'").typed<SavedItem>("v") { panic("read an item from {fields}") }
+    }
+    var cfg = Section.parse("v = 1\n")!
+    for bad in [Vec3 { x: f64.NAN }, Vec3 { z: f64.INFINITY }] {
+        if let ok = cfg.set_typed("v", bad) { panic("stored {bad}") }
+    }
+    if let ok = cfg.set_typed("v", Direction { pitch: f32.NAN }) { panic("stored a pitch of NaN") }
+    if let ok = cfg.set_typed("v", SavedLocation { world: some(String(" ")) }) { panic("stored a blank world") }
+    if let ok = cfg.set_typed("v.child", Color { argb: 1 }) { panic("wrote through a number") }
+    assert(cfg.encode()! == "v = 1\n")
+}
+
+@test
+fn directions_follow_vectors() {
+    assert(Direction.toward(Vec3 { z: 2.0 })! == Direction {} and Direction.toward(Vec3 { x: 0.5 })! == Direction { yaw: -90.0f32 })
+    assert(Direction.toward(Vec3 { y: 3.0 })! == Direction { pitch: -90.0f32 })
+    assert(Direction.toward(Vec3 {}) == none and Direction.toward(Vec3 { x: f64.INFINITY }) == none)
+    let back = Direction.toward(Direction { yaw: 90.0f32, pitch: 30.0f32 }.vector())!
+    assert((back.yaw - 90.0f32).abs() < 0.001f32 and (back.pitch - 30.0f32).abs() < 0.001f32)
+}
+
+@test
+fn copying_merges_tables_and_leaves_defaults_out() {
+    var source = Section.parse("a = 1\nlist = [1]\n[t]\nx = 1\ny = 2\n[t.deep]\nk = true\n[only]\n")!
+    source.add_default("spare", Toml.Int(1))!
+    var before = Section.parse("a = 9\nonly = 7\nlist = []\n[t]\ny = 3\nz = 4\ndeep = 5\n")!
+    before.add_default("kept", Toml.Int(2))!
+    for (replace, want) in [
+        (false, "a = 9\nonly = 7\nlist = []\n[t]\ny = 3\nz = 4\ndeep = 5\nx = 1\n"),
+        (true, "a = 1\nlist = [1]\n[only]\n[t]\nx = 1\ny = 2\nz = 4\n[t.deep]\nk = true\n"),
+    ] {
+        var target = before.copy()
+        source.copy_to(mut target, replace)
+        assert(same(Toml.Table(target.values()), Toml.Table(Section.parse(String(want))!.values())), "{replace}: {target.encode()!}")
+        assert(target.get_defaults().keys() == [String("kept")] and not target.has("spare")!)
+    }
+
+    // Defaults made explicit are in a snapshot too.
+    var settings = Section.parse("[limits]\nhomes = 7\n")!
+    settings.set_defaults(Section.parse("motd = 'hi'\n[limits]\nhomes = 2\nradius = 9\n")!)
+    let defaults = settings.get_defaults()
+    defaults.copy_to(mut settings, false)
+    let kept = settings.snapshot()!.section()
+    assert(kept.get_int("limits.homes")! == some(7i64) and kept.get_int("limits.radius")! == some(9i64) and kept.is_set("motd")!)
+}
+
+@test
+fn uuids_colors_and_times_read_strictly() {
+    var cfg = Section.parse("owner = '069A79F4-44E9-4726-A5BE-FCA90E38AAF5'\nplain = '069a79f444e94726a5befca90e38aaf5'\nveil = 0x80ff0000\nstart = 2027-01-05T19:00:00.25+01:00\n")!
+    let owner = cfg.get_uuid("owner")!!
+    assert(owner == Uuid { most: 0x069a79f444e94726, least: 0xa5befca90e38aaf5 } and cfg.get_uuid("plain")!! == owner)
+    assert(cfg.get_argb("veil")! == some(0x80ff0000u32) and cfg.get_timestamp("start")! == some(1799172000250i64))
+    cfg.set_uuid("copy", owner)!
+    assert(cfg.get_string("copy")! == some(String("069a79f4-44e9-4726-a5be-fca90e38aaf5")))
+    for argb in [0u32, 0x34abde, u32.MAX] {
+        cfg.set_argb("veil", argb)!
+        assert(Section.parse(cfg.encode()!)!.get_argb("veil")! == some(argb), "{argb}")
+    }
+    for millis in [FIRST_MILLIS, -1, 0, 1799172000250, LAST_MILLIS] {
+        cfg.set_timestamp("start", millis)!
+        assert(Section.parse(cfg.encode()!)!.get_timestamp("start")! == some(millis), "{millis}")
+    }
+    let before = cfg.encode()!
+    for millis in [i64.MIN, FIRST_MILLIS - 1, LAST_MILLIS + 1, i64.MAX] {
+        if let ok = cfg.set_timestamp("start", millis) { panic("set {millis}") }
+    }
+    assert(cfg.encode()! == before)
+
+    var bad = Section.parse("short = '069a79f4-44e9-4726-a5be-fca90e38aaf'\nnumber = 5\nlow = -1\nhigh = 0x100000000\nlocal = 2027-01-05T18:00:00\nday = 2027-01-05\ntext = '2027-01-05T18:00:00Z'\n")!
+    // A default doesn't hide a bad value.
+    bad.set_defaults(Section.parse("short = '069a79f444e94726a5befca90e38aaf5'\nhigh = 1\nlocal = 2027-01-05T18:00:00Z\n")!)
+    for key in ["short", "number"] { if let ok(_) = bad.get_uuid(String(key)) { panic("read {key} as a UUID") } }
+    for key in ["low", "high", "text"] { if let ok(_) = bad.get_argb(String(key)) { panic("read {key} as a color") } }
+    for key in ["number", "local", "day", "text"] { if let ok(_) = bad.get_timestamp(String(key)) { panic("read {key} as a time") } }
+    assert(bad.get_uuid("none")! == none and bad.get_argb("none")! == none and bad.get_timestamp("none")! == none)
+    assert(bad.remove("short")! and bad.get_uuid("short")!! == owner)
+}
+
+@test
+fn rewriting_an_array_of_tables_leaves_defaults_out() {
+    var cfg = Section.parse("kits = 1\n[[rows]]\nid = 'a'\nuses = 1\n[[rows]]\nid = 'b'\n")!
+    var rows = cfg.sections("rows")!!
+    rows[0].set("uses", Toml.Int(2))!
+    rows[1].add_default("uses", Toml.Int(9))!
+    rows.push(Section.new())
+    cfg.set_sections("rows", rows)!
+    let again = Section.parse(cfg.encode()!)!.sections("rows")!!
+    assert(again.len() == 3 and again[0].get_int("uses")! == some(2i64) and again[2].keys().is_empty())
+    assert(again[1].get_string("id")! == some(String("b")) and not again[1].has("uses")!)
+    let before = cfg.encode()!
+    if let ok = cfg.set_sections("kits.rows", rows) { panic("replaced a scalar ancestor") }
+    assert(cfg.encode()! == before)
+    cfg.set_sections("rows", [])!
+    assert(cfg.sections("rows")!!.is_empty())
 }

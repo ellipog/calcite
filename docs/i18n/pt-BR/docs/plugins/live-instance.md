@@ -864,7 +864,7 @@ A maioria destas apareceu enquanto o mod Create era transformado em plugin.
 
 ## Testes {#testing}
 
-Uma instância live precisa de um servidor com mundos, então [um teste só do host](testing.md) não basta. Inicie um servidor de teste em uma pasta de mundo própria, nunca em uma que importa para você, e verifique com comandos: `/setblock`, `/data get block`, `/execute if block`, `/tick step` e `/forceload`. O que `data get block` mostra é o que é salvo, então ele também testa `block_entity_read`.
+Uma instância live precisa de um servidor com mundos, então [um teste só do host](testing.md#test-the-host-alone) não basta. Inicie um servidor de teste em uma pasta de mundo própria, nunca em uma que importa para você, e verifique com comandos: `/setblock`, `/data get block`, `/execute if block`, `/tick step` e `/forceload`. O que `data get block` mostra é o que é salvo, então ele também testa `block_entity_read`.
 
 Testes que valem a pena para cada entidade de bloco:
 

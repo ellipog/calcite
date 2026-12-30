@@ -283,6 +283,58 @@ impl ViewerLore {
     }
 }
 
+/// Tooltip lines to hide or show together. Each group is one component except `Details`.
+pub enum TooltipGroup {
+    Enchantments
+    StoredEnchantments
+    Attributes
+    Unbreakable
+    CanBreak
+    CanPlaceOn
+    Dye
+    Trim
+    /// What the item holds, such as a potion's effects, a banner's patterns or a map's number.
+    /// These are the 17 components the game picks from when it updates an old stack that has
+    /// `hide_additional_tooltip`.
+    Details
+}
+
+const DETAILS: [str; 17] = [
+    "banner_patterns", "bees", "block_entity_data", "block_state", "bundle_contents", "charged_projectiles",
+    "container", "container_loot", "firework_explosion", "fireworks", "instrument", "map_id",
+    "painting/variant", "pot_decorations", "potion_contents", "tropical_fish/pattern", "written_book_content",
+]
+
+impl TooltipGroup {
+    pub fn all() -> List<TooltipGroup> {
+        return [
+            TooltipGroup.Enchantments, TooltipGroup.StoredEnchantments, TooltipGroup.Attributes,
+            TooltipGroup.Unbreakable, TooltipGroup.CanBreak, TooltipGroup.CanPlaceOn,
+            TooltipGroup.Dye, TooltipGroup.Trim, TooltipGroup.Details,
+        ]
+    }
+
+    /// The full IDs of its components.
+    pub fn components(self) -> List<String> {
+        let only = match self {
+            TooltipGroup.Enchantments => "enchantments",
+            TooltipGroup.StoredEnchantments => "stored_enchantments",
+            TooltipGroup.Attributes => "attribute_modifiers",
+            TooltipGroup.Unbreakable => "unbreakable",
+            TooltipGroup.CanBreak => "can_break",
+            TooltipGroup.CanPlaceOn => "can_place_on",
+            TooltipGroup.Dye => "dyed_color",
+            TooltipGroup.Trim => "trim",
+            TooltipGroup.Details => {
+                var ids = List<String>()
+                for name in DETAILS { ids.push("minecraft:{name}") }
+                return ids
+            },
+        }
+        return ["minecraft:{only}"]
+    }
+}
+
 /// Effective settings on the saved stack. A client can omit private component types.
 pub struct TooltipDisplay {
     pub split_lines: bool = true
@@ -298,6 +350,24 @@ impl TooltipDisplay {
             if (try qualified(id)) == key { return true }
         }
         return false
+    }
+
+    /// Whether every component in the group is listed, on the item or not. An old stack the game
+    /// updated lists only the details it had, so ask `hides` about those one at a time.
+    pub fn hides_group(self, group: TooltipGroup) -> bool ! AbiError {
+        for id in group.components() {
+            if not (try self.hides(id)) { return false }
+        }
+        return true
+    }
+
+    /// The groups hidden in full.
+    pub fn hidden_groups(self) -> List<TooltipGroup> ! AbiError {
+        var groups = List<TooltipGroup>()
+        for group in TooltipGroup.all() {
+            if try self.hides_group(group) { groups.push(group) }
+        }
+        return groups
     }
 
     fn read(fields: LinkedMap<String, Tag>) -> TooltipDisplay ! AbiError {
@@ -329,6 +399,9 @@ pub struct TooltipEdit {
     pub hide_tooltip: bool? = none
     pub hide: List<String> = []
     pub show: List<String> = []
+    /// Every component in these groups, along with the names above.
+    pub hide_groups: List<TooltipGroup> = []
+    pub show_groups: List<TooltipGroup> = []
 }
 
 impl TooltipEdit {
@@ -339,10 +412,19 @@ impl TooltipEdit {
             let key = try qualified(name)
             if not out.contains(key) { out.insert(key, true) }
         }
+        for group in self.hide_groups {
+            for id in group.components() { out.insert(id.copy(), true) }
+        }
         for name in self.show {
             let key = try qualified(name)
             if out.get(key) == some(true) { fail invalid() }
             out.insert(key, false)
+        }
+        for group in self.show_groups {
+            for id in group.components() {
+                if out.get(id) == some(true) { fail invalid() }
+                out.insert(id.copy(), false)
+            }
         }
         return out
     }
@@ -973,6 +1055,47 @@ fn tooltip_requests_reject_conflicts_and_bad_records() {
     fields.insert("hidden_components", Tag.List([Tag.Int(4)]))
     let err(bad) = edit.apply(mut fields, edit.requests()!) else panic("accepted a malformed component list")
     assert(bad.code == STATUS_BAD_ARGUMENT and not fields.contains("hide_tooltip"))
+}
+
+@test
+fn tooltip_groups_join_the_names_in_one_edit() {
+    for group in TooltipGroup.all() {
+        let ids = group.components()
+        assert(ids.len() == (if group == TooltipGroup.Details { 17usize } else { 1usize }))
+        for id in ids { assert(id.starts_with("minecraft:")) }
+    }
+    var fields = LinkedMap<String, Tag>()
+    let hide = TooltipEdit { hide: ["lore", ":trim"], hide_groups: [TooltipGroup.Trim, TooltipGroup.Details, TooltipGroup.Trim] }
+    let asked = hide.requests()!
+    assert(asked.len() == 19)
+    assert(hide.apply(mut fields, asked)!)
+    let hidden = TooltipDisplay.read(fields)!
+    assert(hidden.hidden_components[0] == "minecraft:lore" and hidden.hidden_components[1] == "minecraft:trim")
+    assert(hidden.hidden_groups()! == [TooltipGroup.Trim, TooltipGroup.Details])
+    assert(hidden.hides("potion_contents")! and not hidden.hides_group(TooltipGroup.Dye)!)
+
+    // One line shown again leaves the rest of its group hidden.
+    let one = TooltipEdit { show: ["map_id"] }
+    assert(one.apply(mut fields, one.requests()!)!)
+    let partly = TooltipDisplay.read(fields)!
+    assert(not partly.hides_group(TooltipGroup.Details)! and partly.hides("fireworks")!)
+    assert(partly.hidden_groups()! == [TooltipGroup.Trim])
+    let show = TooltipEdit { show: ["lore"], show_groups: [TooltipGroup.Details, TooltipGroup.Trim, TooltipGroup.Dye] }
+    assert(show.apply(mut fields, show.requests()!)!)
+    assert(fields.is_empty())
+    assert(not show.apply(mut fields, show.requests()!)!)
+}
+
+@test
+fn tooltip_groups_reject_a_component_asked_for_both_ways() {
+    for both in [
+        TooltipEdit { hide_groups: [TooltipGroup.Details], show: [":map_id"] },
+        TooltipEdit { hide: ["minecraft:dyed_color"], show_groups: [TooltipGroup.Dye] },
+        TooltipEdit { hide_groups: [TooltipGroup.Trim], show_groups: [TooltipGroup.CanBreak, TooltipGroup.Trim] },
+    ] {
+        let err(conflict) = both.requests() else panic("accepted conflicting groups")
+        assert(conflict.code == STATUS_BAD_ARGUMENT)
+    }
 }
 
 @test

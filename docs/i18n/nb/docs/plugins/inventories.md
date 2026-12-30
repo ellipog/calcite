@@ -147,7 +147,38 @@ pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
 
 Kall `item.current_tooltip(ctx)` og bruk `.hides(name)` på resultatet for å sjekke om en komponent står på listen over skjulte komponenter, uavhengig av `hide_tooltip`. Du kan ikke legge samme komponent i både `hide` og `show`, selv om du bruker ulike navn som `enchantments` og `minecraft:enchantments`.
 
+`hide_groups` og `show_groups` tar verdier fra `TooltipGroup` og kan stå i samme endring som navn. `TooltipGroup.Details` er det gjenstanden inneholder: 17 komponenter, blant annet `potion_contents`, `banner_patterns`, `map_id` og `written_book_content`. Den utelater `jukebox_playable`, `ominous_bottle_amplifier` og `suspicious_stew_effects`, som du kan skjule ved navn. Hver av de andre gruppene er én komponent, og `components()` lister opp ID-ene. Vil du vise én linje fra en skjult gruppe igjen, oppgir du navnet i `show` i en senere endring. `hides_group(group)` og `hidden_groups()` teller bare en gruppe når hele gruppen er skjult.
+
+Hvis en endring nevner en ukjent komponent eller ber om å både skjule og vise den samme, forblir gjenstanden som den var. Viser du noe gjenstanden skjuler som standard, lagres endringen på stabelen. `item.reset("tooltip_display")` går tilbake til standarden. En skjult linje forsvinner bare fra verktøytipset. Klienten får fortsatt komponenten, så legg hemmelige data i en privat komponent.
+
 `item.current_model_data(ctx)` leser modelldataene som gjelder. Bare listene du oppgir, blir erstattet. Bruk `[]` for å tømme én kanal. De andre kanalene beholder verdiene i samme rekkefølge. Oppgi nye farger som 24-biters RGB. Hvis ingen verdier endres, beholder manglende, fjernede og arvede komponenter sin opprinnelige tilstand.
+
+### Navn, sjeldenhet og lore {#names-rarity-and-lore}
+
+`calcite.item_names` gir navnet spillerne ser. Eksempelet sender navnet på en stabel i hakeparenteser, med verktøytipset når pekeren holdes over.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_names.{ItemName}
+import calcite.items.{edit_item}
+import calcite.kit.{to_bytes}
+
+pub fn show_name(ctx: RegionCtx, player: Player, stack: List<u8>) ! AbiError {
+    let item = try edit_item(ctx, stack)
+    let name = try ItemName.read(ctx, item)
+    try ctx.player_send(player, to_bytes(name.label()), false)
+}
+```
+
+`text()` er det egendefinerte navnet, ellers tittelen på en signert bok, ellers gjenstandens eget navn. For eliksirer, piler med effekt, spillerhoder, kompasser med `lodestone_tracker` og fargede skjold avhenger det av hva som ligger på stabelen. En gjenstand fra en plugin går etter sitt `item_name`, eller etter ID-en hvis den ikke har noe. Hvis `base` er en av disse, kan klienten vise et annet navn, fordi den går etter det som ligger på stabelen.
+
+`styled()` legger til fargen for sjeldenheten, og kursiv for et egendefinert navn. `hover` er bare verktøytipset, til din egen tekst. Det utelater komponenter fra plugins og inaktive fortryllelser, også fra stabler inni gjenstanden. `custom_data` blir med, siden klienten uansett får det sammen med gjenstanden.
+
+Hver klient viser oversatte navn på sitt eget språk. `translation_key()` gir nøkkelen til gjenstandens eget navn. For engelsk tekst, for eksempel i en logg, kaller du `ctx.text_plain(to_bytes(name.text()))`. I likhet med `components` krever `ItemName.read` API 1.142 og returnerer `wrong_phase` i `on_load`.
+
+`Rarity.read(ctx, item)` gir den lagrede sjeldenheten, og `Rarity.Epic.set(mut item)` endrer den. `name.rarity` regner også med fortryllelser, slik fargen på navnet gjør, men ikke inaktive.
+
+Egendefinerte navn og lore står i kursiv med mindre teksten sier noe annet. `upright(ctx, text)` gjør en `Text` om til en tagg uten kursiv, til `item.set("custom_name", tag)` eller `item.lore_line`. `shown_lore(ctx, item)` gir loren med fargen og kursiven fra verktøytipset.
 
 ### Lore per spiller {#lore-per-viewer}
 
@@ -156,6 +187,69 @@ Kall `item.current_tooltip(ctx)` og bruk `.hides(name)` på resultatet for å sj
 `key` er stien til et av pluginens egne items, for eksempel `charm`. Vil du gi en linje til en annen stabel, setter du en nøkkel på den med `viewer_key`. Andre klienter kan se nøkkelen, så bruk den bare til visning. En nøkkel uten linjer skjuler loren til itemet. Spillere i creative ser den lagrede loren.
 
 Kallet gir `denied` for en nøkkel i et annet navnerom, og `bad_argument` ved mer enn 32 nøkler, 16 linjer per nøkkel, 256 byte per linje eller 8 192 byte til sammen.
+
+### Gjenstander som tekst {#items-as-text}
+
+`calcite.item_text` skriver en gjenstand slik kommandoer gjør, så du kan ha den i en konfigurasjonsfil eller vise en administrator hva som ligger på den.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_text.{format_item, parse_item}
+import calcite.items.{edit_item}
+
+// Such as minecraft:iron_sword[minecraft:damage=5,!minecraft:tool].
+pub fn describe(ctx: RegionCtx, stack: List<u8>) -> String ! AbiError {
+    let item = try edit_item(ctx, stack)
+    return try format_item(ctx, item)
+}
+
+pub fn three_of(ctx: RegionCtx, text: String) -> List<u8> ! AbiError {
+    let item = try parse_item(ctx, text, 3)
+    return try item.build(ctx)
+}
+```
+
+Teksten har hele ID-en og stabelens egne endringer, uten antallet og gjenstandens standardverdier. I motsetning til `hover` har den med komponenter fra plugins, også private, så ikke vis den til spillere som ikke skal se dem.
+
+`parse_item` leser det samme som `/give`, for eksempel `iron_sword[damage=5,!tool]`, og kontrollerer den ferdige stabelen. Den returnerer `not_found` for en ukjent gjenstand og `bad_argument` for alt annet den ikke kan lese. `format_item` returnerer `unsupported` hvis teksten ikke kunne ha gitt samme stabel tilbake. Det skjer med inaktive fortryllelser, NaN i dataene eller mer enn 64 KiB med endringer.
+
+### Mat, drikke og utstyr {#food-drinks-and-equipment}
+
+`calcite.consumables` bestemmer hva som skjer når en gjenstand brukes opp. `tonic` lager en drikk som tar et halvt sekund å drikke. Den kurerer gift, gir deretter økt fart halvparten av gangene og starter en nedkjøling på ti sekunder.
+
+```calx
+import calcite.{AbiError, REGISTRY_MOB_EFFECT, RegionCtx}
+import calcite.consumables.{Consumable, ConsumeEffect, Food, UseAnimation, UseCooldown}
+import calcite.items.{ItemEffect, new_item}
+import calcite.registry_sets.{RegistrySet}
+import calcite.sounds.{SoundEvent}
+
+pub fn tonic(ctx: RegionCtx) -> List<u8> ! AbiError {
+    var poison = RegistrySet.empty(REGISTRY_MOB_EFFECT)
+    _ = try poison.add(ctx, "poison")
+    let drink = Consumable {
+        seconds: 0.5f32, animation: UseAnimation.Drink, particles: false,
+        sound: some(SoundEvent.Named("item.honey_bottle.drink")),
+        effects: [
+            ConsumeEffect.Remove(poison),
+            ConsumeEffect.Apply([ItemEffect { id: "speed", ticks: 200 }], 0.5f32),
+        ],
+    }
+    let gain = Food { nutrition: 2, saturation: 0.4f32, can_always_eat: true }
+    let wait = UseCooldown { seconds: 10.0f32 }
+    var item = try new_item("honey_bottle")
+    try drink.set(mut item)
+    try gain.set(mut item)
+    try wait.set(mut item)
+    return try item.build(ctx)
+}
+```
+
+En gjenstand uten `Consumable` kan verken spises eller drikkes. `Food` bestemmer hvor mye den metter. Uten `can_always_eat` kan spillere som ikke er sultne, bare bruke den i kreativ modus. Alt i `effects` skjer i rekkefølge til slutt. `Apply` gir alle dosene eller ingen med én enkelt trekning, og de andre er `Remove`, `ClearAll`, `Teleport` og `PlaySound`. Uten `sound` lager bruken ingen lyd.
+
+`Equippable` i `calcite.equipment` er hele komponenten `equippable`: plassen, lydene, `asset_id`, hvem som kan ha på seg gjenstanden, og om utskytere og sakser virker på den.
+
+`read` og `set` virker som for `AttackRange`. `item.food`, `item.cooldown` og `item.equip` er kortere måter å sette de vanligste feltene på. For standardverdiene til en egen gjenstand setter du `as_tag()` inn i `components`. `Consumable.read` returnerer `unsupported` for en effekt med `hidden_effect`, fordi den ikke kan bevares. Les en slik stabel med `item.component`.
 
 ### Evner på items {#item-abilities}
 
@@ -300,6 +394,30 @@ pub fn packed(ctx: RegionCtx, items: Tag) -> List<u8> ! AbiError {
 Begynn med `ItemSlots.empty(size)` eller en lagret liste. `get(slot)` gir en kopi eller `none`. Begge leserne beholder det lagrede antallet hvis det er mellom 1 og 99, selv når gjenstandstypen nå har en lavere stabelgrense. Kontroller stabelen med `build(ctx)` før du skriver den. `set(ctx, slot, stack)` sjekker den nye stabelen først. Send `none` for å tømme plassen. `items(ctx)` og `container(ctx)` kontrollerer hver stabel og gir bare de opptatte plassene i nummerrekkefølge, uten å skrive til inventaret.
 
 `edit.with_type(ctx, "iron_pickaxe")` lager en kontrollert kopi med samme antall, uttrykkelig angitte verdier og markeringer for fjerning. Andre komponenter arver standardverdiene fra den nye typen. Originalen forblir uendret selv om antallet overskrider den nye grensen.
+
+### Gjenstander i dine egne data {#items-in-your-own-data}
+
+`calcite.item_records` gjør stabler om til byte for en lagret post eller en fil, og tilbake igjen. `save_items(ctx, items)` tar opptil 256 plasser, med `none` for tomme. `load_items(ctx, bytes)` gir tilbake den samme listen, med rekkefølge, lengde og tomme plasser. `save_item` og `load_item` gjør det samme med én stabel. De beholder alle komponenter, også private, det som ligger i beholdere, og antall fra 1 til 99. Det gjelder også et antall over gjenstandens grense. `build(ctx)` avviser det, så del stabelen før du legger den på en plass.
+
+```calx
+import calcite.{AbiError, DATA_OWNER_PLAYER, LIFETIME_SAVED, Player, RegionCtx}
+import calcite.item_records.{load_items, save_items}
+import calcite.items.{ItemEdit}
+
+pub fn store_backpack(ctx: RegionCtx, player: Player, items: List<ItemEdit?>) ! AbiError {
+    try ctx.data_write(DATA_OWNER_PLAYER, player.raw, LIFETIME_SAVED, "backpack", try save_items(ctx, items))
+}
+
+pub fn backpack(ctx: RegionCtx, player: Player) -> List<ItemEdit?> ! AbiError {
+    let record = try ctx.data_read(DATA_OWNER_PLAYER, player.raw, LIFETIME_SAVED, "backpack")
+    if record.is_empty() { return [] }
+    return try load_items(ctx, record)
+}
+```
+
+Hvert kall virker for alle stablene eller mislykkes, så du får aldri bare en del av en liste. Lagring mislykkes med `bad_argument` hvis en stabel er ugyldig, eller hvis posten ville blitt større enn 2 MiB eller hatt over 64 nøstede beholdere. `data_write` tar poster på opptil 1 MiB. Lasting mislykkes med `bad_layout` hvis bytene ikke er én NBT-tagg, `not_found` for en gjenstand som ikke er registrert, for eksempel fra en plugin som mangler, og `bad_argument` for alt annet som er galt med posten. Behold den hvis lastingen mislykkes. Begge deler mislykkes med `wrong_phase` før verdenen har fått registrene sine, som i `on_load`.
+
+En post oppgir spillversjonen som lagret den, og å laste den i en annen mislykkes med `unsupported`. Etter en oppdatering kan du sende `any_version: true` for å prøve likevel. Ingenting blir konvertert, så en stabel der formatet er endret, kan mislykkes eller bli annerledes. En post med felter som en senere versjon av SDK-en har lagt til, mislykkes alltid med `unsupported`. Kontroller resultatet før du erstatter posten.
 
 ## Lag stabler uten SDK-et {#building-stacks-without-the-sdk}
 
