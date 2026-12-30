@@ -70,11 +70,12 @@ Once a plugin's calls in a tick have spent its tick budget, its later calls in t
 
 The server's tick deadline is separate from a plugin's budget. A command given to the console or over RCON isn't held to it, and runs even in a late tick. If it stops a call before the plugin runs out of budget, the host discards the call's pending effects. The stop does not count as a fault or disable the plugin, and replay stops the call at the recorded point. On a server that can't keep up, plugins still have the first tenth of each tick, 5 ms at 20 ticks a second. A handler of an event it can cancel isn't held to the deadline and is asked in a late tick too, but an `Observe` handler isn't. The plugin's own budget still counts: once it's spent, its handlers are skipped, and what they could have cancelled happens, unless a player's packet caused it.
 
-The operator sets the defaults with `plugin-tick-budget-ms` (1 to 1000) and `plugin-worldgen-budget-ms` (1 to 60000) in `calcite.properties`, and a plugin's own in `plugins/capabilities.toml`, where `tick-budget-ms` goes up to 60000 and `worldgen-budget-ms` up to 600000:
+The operator sets the defaults with `plugin-tick-budget-ms` (1 to 1000), `plugin-call-wait-ms` (50 to 10000) and `plugin-worldgen-budget-ms` (1 to 60000) in `calcite.properties`, and a plugin's own in `plugins/capabilities.toml`, where `tick-budget-ms` goes up to 60000, `wait-ms` goes from 50 to 10000 and `worldgen-budget-ms` up to 600000:
 
 ```toml
 [plugins.notes]
 tick-budget-ms = 20
+wait-ms = 250
 worldgen-budget-ms = 1000
 heap-mb = 512
 ```
@@ -91,7 +92,7 @@ With `require-trusted-plugins=true`, `hold_tick` needs your grant or a trusted p
 
 ### What a budget measures
 
-A budget counts the CPU time the plugin's thread spends on the call, the host functions it calls included. Time the thread spends waiting to run, as when the machine is overloaded or swapping, doesn't count. A call that takes more than four times its budget in real time, and at least 50 ms, is over budget whatever its CPU time, so one that sleeps or waits on a lock or I/O still can't hold the tick up. On Linux and Windows, that real time leaves out how long the machine held the thread back, as when every processor is busy or a container's CPU limit is used up. On Windows it counts if the thread also slept or waited on something at about that time, and on macOS it always counts, as they don't say how long it was. A translator frame has at least 1 second of real time, since each one over budget disconnects a player. Time spent in the [data folder](data-and-config.md#the-data-folder)'s calls counts toward neither.
+A budget counts the CPU time the plugin's thread spends on the call, the host functions it calls included. Time the thread spends waiting to run, as when the machine is overloaded or swapping, doesn't count. A call that takes more than four times its budget in real time, and at least its wait allowance, is over budget whatever its CPU time. So one that sleeps or waits on a lock or I/O can hold the tick up for up to its wait allowance, and no longer. The wait allowance is one second by default: the server sets it with `plugin-call-wait-ms` (50 to 10000 ms) and `wait-ms` under `[plugins.<id>]` in `plugins/capabilities.toml` sets it for one plugin. The wait allowance can be longer than `crash-hang-seconds` or `max-tick-time`; the hang restart still stops the server first. A plugin that may hold the tick up, and a live instance, keep their longer allowance of one and a half times the budget. On Linux and Windows, that real time leaves out how long the machine held the thread back, as when every processor is busy or a container's CPU limit is used up. On Windows it counts if the thread also slept or waited on something at about that time, and on macOS it always counts, as they don't say how long it was. A translator frame has at least 1 second of real time, since each one over budget disconnects a player. Time spent in the [data folder](data-and-config.md#the-data-folder)'s calls counts toward neither.
 
 A storage plugin's call for the world it keeps has at least 10 seconds of real time, since it waits for the disk. For `plugin-fault-window-seconds` after a fault of the plugin that's four times the budget again, so one that hangs each time doesn't hold up `save-all flush` for long.
 
