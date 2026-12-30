@@ -116,6 +116,10 @@ fn answer(ctx: u64, input: List<u8>) -> List<u8>? {
         put_u64_at(mut snap, 0, 0u64)
         put_u64_at(mut snap, 8, u64_le(next, 0))
         if x == 5 and z == 5 { snap[snap.len() - 1] ^= 1 }
+        if x == 6 and z == 6 {
+            // Flip a byte inside the first section's payload.
+            if snap.len() > 41 and u32_le(snap, 16) > 0u32 and u32_le(snap, 24) > 13u32 { snap[41] ^= 1 }
+        }
         var record = next.copy()
         put_u32_le(mut record, u32.wrap(snap.len()))
         record.extend(snap)
@@ -296,6 +300,20 @@ fn put_v_field(out: mut List<u8>) {
     out.extend([6, 0, 1, 118, 0, 0, 0, 0, 0, 0, 0, 0])
 }
 
+fn layout_entry(value: u8) -> List<u8> {
+    var out: List<u8> = [1, 0, 14]
+    out.extend([99, 97, 108, 99, 105, 116, 101, 58, 108, 97, 121, 111, 117, 116, value])
+    return out
+}
+
+fn with_root_field(chunk: List<u8>, field: List<u8>) -> List<u8> {
+    var out = chunk.copy()
+    _ = out.pop()
+    out.extend(field)
+    out.push(0)
+    return out
+}
+
 fn put_section_element(out: mut List<u8>, pos: ChunkPos, slot: usize) {
     out.extend([1, 0, 1, 89, u8.wrap(u32.wrap(slot))])
     out.extend([7, 0, 1, 98])
@@ -354,6 +372,7 @@ fn level_nbt(pos: ChunkPos) -> List<u8> {
 }
 
 const SMALL: ChunkPos = ChunkPos { x: 12, z: 12 }
+const BIG: ChunkPos = ChunkPos { x: 13, z: 13 }
 const BAD_EXTRA: ChunkPos = ChunkPos { x: 20, z: 20 }
 const BAD_EMPTY: ChunkPos = ChunkPos { x: 21, z: 20 }
 const BAD_UTF8: ChunkPos = ChunkPos { x: 22, z: 20 }
@@ -387,6 +406,21 @@ fn malformed_nbt(pos: ChunkPos) -> List<u8> {
     return [10, 0, 0, 1, 0, 1, 120, 0, 1, 0, 1, 120, 0, 0]
 }
 
+// A healthy chunk whose metadata alone is too large for a section snapshot.
+fn big_section_nbt(pos: ChunkPos) -> List<u8> {
+    var out: List<u8> = [10, 0, 0]
+    put_xpos_field(mut out, pos)
+    put_sections_field(mut out, pos)
+    put_status_field(mut out)
+    put_b_field(mut out, pos)
+    put_v_field(mut out)
+    out.extend([7, 0, 3, 112, 97, 100])
+    put_i32_be(mut out, 16777000)
+    out.extend("\u{0}".repeat(16777000).to_bytes())
+    out.push(0)
+    return out
+}
+
 fn fill_sections(dimension: String, name: str, at: List<ChunkPos>) {
     var owners = StoreOwners.new()
     var stores = owners.open_anvil(StoreId { world: dimension.copy(), dimension: String(name) }, dimension.copy(), false)!
@@ -399,6 +433,8 @@ fn fill_sections(dimension: String, name: str, at: List<ChunkPos>) {
                     scrambled_section_nbt(pos)
                 } else if pos.x == LEVEL.x and pos.z == LEVEL.z {
                     level_nbt(pos)
+                } else if pos.x == BIG.x and pos.z == BIG.z {
+                    big_section_nbt(pos)
                 } else {
                     section_nbt(pos)
                 }
@@ -426,7 +462,13 @@ fn whole_sections(dimension: String, name: str, at: List<ChunkPos>) {
             var lines = List<Entry>()
             let ChunkRead.Stored(stored) = store.read_chunk(pos, mut lines) else panic("{name} {kind.folder()} {pos.x}, {pos.z} is gone: {lines}")
             let want = if kind == RecordKind.Chunk {
-                if pos.x == LEVEL.x and pos.z == LEVEL.z { level_nbt(pos) } else { section_nbt(pos) }
+                if pos.x == LEVEL.x and pos.z == LEVEL.z {
+                    level_nbt(pos)
+                } else if pos.x == BIG.x and pos.z == BIG.z {
+                    big_section_nbt(pos)
+                } else {
+                    section_nbt(pos)
+                }
             } else {
                 nbt(kind, pos)
             }
@@ -451,11 +493,17 @@ fn split_round() {
         err(why) => panic("split_chunk_sections: {why}"),
     }
     assert(state.sections.len() == 2 and state.metadata.len() == 4, "split lost fields: {state.sections.len()} sections, {state.metadata.len()} metadata")
+    assert(not state.metadata.contains(String("calcite:layout")), "a non-empty sections list got a layout marker")
     assert(join_chunk_sections(state) == section_nbt(EXTRA), "split and join didn't give the canonical chunk back")
     let old = level_nbt(LEVEL)
     let old_state = match split_chunk_sections(old.copy()) {
         ok(found) => found,
         err(why) => panic("split_chunk_sections on Level: {why}"),
+    }
+    if let marker = old_state.metadata.find(String("calcite:layout")) {
+        assert(marker == layout_entry(0), "a Level chunk's marker isn't the complete byte field for 0")
+    } else {
+        panic("a Level chunk has no layout marker")
     }
     assert(join_chunk_sections(old_state) == old, "a Level chunk got a root sections list")
     for bad in malformed_positions() {
@@ -464,11 +512,36 @@ fn split_round() {
     var empty = List<u8>()
     empty.extend([10, 0, 0, 9, 0, 8, 115, 101, 99, 116, 105, 111, 110, 115, 10, 0, 0, 0, 0, 0])
     let empty_state = split_chunk_sections(empty.copy())!
+    if let marker = empty_state.metadata.find(String("calcite:layout")) {
+        assert(marker == layout_entry(11), "an empty compound sections list's marker isn't the byte field for 11")
+    } else {
+        panic("an empty compound sections list has no layout marker")
+    }
     assert(join_chunk_sections(empty_state) == empty, "an empty sections list lost its element type")
     var empty0 = List<u8>()
     empty0.extend([10, 0, 0, 9, 0, 8, 115, 101, 99, 116, 105, 111, 110, 115, 0, 0, 0, 0, 0, 0])
     let empty0_state = split_chunk_sections(empty0.copy())!
+    if let marker = empty0_state.metadata.find(String("calcite:layout")) {
+        assert(marker == layout_entry(1), "an empty list of type 0's marker isn't the byte field for 1")
+    } else {
+        panic("an empty list of type 0 has no layout marker")
+    }
     assert(join_chunk_sections(empty0_state) == empty0, "an empty sections list lost its element type")
+    // An older server that doesn't know the marker appends it as a field. It's a complete byte
+    // entry, so the chunk still reads and keeps its layout and data.
+    let appended_level = with_root_field(level_nbt(LEVEL), layout_entry(0))
+    let appended_level_state = match split_chunk_sections(appended_level.copy()) {
+        ok(found) => found,
+        err(why) => panic("split_chunk_sections on an older server's Level chunk: {why}"),
+    }
+    assert(join_chunk_sections(appended_level_state) == level_nbt(LEVEL), "a marker field appended to a Level chunk broke it")
+    let appended_section = with_root_field(section_nbt(EXTRA), layout_entry(1))
+    let appended_section_state = split_chunk_sections(appended_section.copy())!
+    assert(join_chunk_sections(appended_section_state) == section_nbt(EXTRA), "a marker field appended to a section chunk broke it")
+    // Marker 0 is trusted only for an empty sections list.
+    var mixed = split_chunk_sections(section_nbt(EXTRA).copy())!
+    mixed.metadata.insert(String("calcite:layout"), layout_entry(0))
+    assert(join_chunk_sections(mixed) == section_nbt(EXTRA), "marker 0 dropped sections that exist")
 }
 
 fn fill(dimension: String, name: str, at: List<ChunkPos>) {
@@ -808,9 +881,27 @@ fn exercise() {
     assert(small_wrong.contains("12, 12: the copy isn't the same"), small_wrong)
     assert(pin_read(small_fail.copy())! == none and not exists(join(small_dim.copy(), "storage/boxsections")))
     whole_sections(small_dim.copy(), "minecraft:overworld", [SMALL])
+    // Flipping a byte inside a section payload is caught too.
+    let section_byte = join(dir.copy(), "sectionbyte")
+    let byte_dim = join(section_byte.copy(), "dimensions/minecraft/overworld")
+    make_dir_all(byte_dim.copy())!
+    fill_sections(byte_dim.copy(), "minecraft:overworld", [ChunkPos { x: 6, z: 6 }])
+    let err(byte_wrong) = move_world(section_byte.copy(), none, some(section_factory.copy()), mut section_told) else panic("a changed section byte was taken for the same chunk")
+    assert(byte_wrong.contains("6, 6: the copy isn't the same"), byte_wrong)
+    assert(pin_read(section_byte.copy())! == none and not exists(join(byte_dim.copy(), "storage/boxsections")))
+    whole_sections(byte_dim.copy(), "minecraft:overworld", [ChunkPos { x: 6, z: 6 }])
+    // A healthy chunk too large for a section snapshot stops the conversion.
+    let big_fail = join(dir.copy(), "bigfail")
+    let big_dim = join(big_fail.copy(), "dimensions/minecraft/overworld")
+    make_dir_all(big_dim.copy())!
+    fill_sections(big_dim.copy(), "minecraft:overworld", [BIG])
+    let err(big_wrong) = move_world(big_fail.copy(), none, some(section_factory.copy()), mut section_told) else panic("a chunk too large for a section snapshot was converted")
+    assert(big_wrong.contains("13, 13: section snapshot is too large"), big_wrong)
+    assert(pin_read(big_fail.copy())! == none and not exists(join(big_dim.copy(), "storage/boxsections")) and not exists(join(big_fail.copy(), "storage/converting.txt")))
+    whole_sections(big_dim.copy(), "minecraft:overworld", [BIG])
     host.shutdown()
     // Nothing of a world is still open, which Windows wouldn't remove. It keeps the plugin's own file.
-    for name in ["retry", "own", "world", "away", "stuck7", "stuck9", "other", "sections", "sectionsfail", "smallfail"] { remove_dir_all(join(dir.copy(), name))! }
+    for name in ["retry", "own", "world", "away", "stuck7", "stuck9", "other", "sections", "sectionsfail", "smallfail", "sectionbyte", "bigfail"] { remove_dir_all(join(dir.copy(), name))! }
     if let err(e) = remove_dir_all(dir) { assert(os() == "windows", "{e}") }
 }
 
