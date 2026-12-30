@@ -21,17 +21,17 @@ function Confirm({ post, label, question, act }: { post: Post; label: string; qu
 		<button className="danger" onClick={() => setOpen(true)}>{label}</button>
 		{open && <Prompt title={question} keep={d.cancel} act={d.confirm} onKeep={() => setOpen(false)}
 			onAct={() => { setOpen(false); act(); }}>
-			{!post.deleted && <p className="forum-excerpt" dir="auto">
+			{(!post.deleted || post.reported) && <p className="forum-excerpt" dir="auto">
 				<strong>{post.author.login || d.anonymous} · #{post.author.account_id}</strong><br />
-				{previewText(post.body)}
+				{previewText(post.deleted ? post.reports?.[0]?.body ?? '' : post.body)}
 			</p>}
 		</Prompt>}
 	</>;
 }
 
-export function DeletePost({ post, change }: Action) {
+export function DeletePost({ post, change, admin }: Action & { admin: boolean }) {
 	const { forum: d } = useStore();
-	return <Confirm post={post} label={d.deletePost} question={d.confirmDelete} act={() => change({ action: 'delete', post: post.id })} />;
+	return <Confirm post={post} label={d.deletePost} question={admin ? d.confirmDelete : d.confirmAuthorDelete} act={() => change({ action: 'delete', post: post.id })} />;
 }
 
 export function ReportForm({ post, pending, cancel, change }: Action & { pending: boolean; cancel: () => void }) {
@@ -81,12 +81,12 @@ export function Moderation({ thread, post, mine, pending, change }: Action & { t
 			{thread.id === id && (thread.locked
 				? <button onClick={() => change({ action: 'lock', enabled: false })}>{d.unlock}</button>
 				: <Confirm post={post} label={d.lock} question={d.confirmLock} act={() => change({ action: 'lock', enabled: true })} />)}
-			{post.hidden
+			{(!post.deleted || thread.id === id) && (post.hidden
 				? <button onClick={() => change({ action: 'moderate', post: id, enabled: false })}>{d.restore}</button>
-				: <Confirm post={post} label={d.hide} question={d.confirmHide} act={() => change({ action: 'moderate', post: id, enabled: true })} />}
+				: <Confirm post={post} label={d.hide} question={d.confirmHide} act={() => change({ action: 'moderate', post: id, enabled: true })} />)}
 			{post.reported && <button onClick={() => change({ action: 'dismiss', post: id })}>{d.dismiss}</button>}
-			{!post.deleted && <>
-				{!mine && <DeletePost post={post} change={change} />}
+			{(!post.deleted || post.reported) && <>
+				{!mine && !post.deleted && <DeletePost post={post} change={change} admin />}
 				{!mine && !post.protected && <>
 					{post.blocked
 						? <button onClick={() => change({ action: 'block', post: id, enabled: false })}>{d.unblock}</button>

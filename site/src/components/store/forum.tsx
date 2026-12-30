@@ -75,45 +75,53 @@ function ThreadList({ query, compact, plugins, reset, onBlocked }: Viewer & {
 
 type BlockedAccount = NonNullable<Listing['blocked_accounts']>[number];
 
-// A reader may only have submitted votes or reports, with no surviving post to act on.
-function EraseAccount({ account }: { account: Session }) {
+// A reader may have submitted votes or reports but have no surviving post.
+export function ModerateAccount({ account, reload }: { account: Session; reload: () => void }) {
 	const { forum: d } = useStore();
 	const [id, setId] = useState('');
-	const [confirm, setConfirm] = useState('');
+	const [action, setAction] = useState<'block' | 'erase_account'>();
 	const [pending, setPending] = useState(false);
 	const [status, setStatus] = useState('');
 	const [error, setError] = useState<unknown>();
 	const valid = isAccount('github', id) && id !== account.account.account_id;
-	const erase = async () => {
-		if (pending || !confirm || confirm !== id || !valid) return;
-		setConfirm('');
+	const submit = async () => {
+		if (pending || !action || !valid) return;
+		setAction(undefined);
 		setPending(true);
 		setError(undefined);
 		setStatus('');
 		try {
 			const result = await api<{ changed: boolean }>('POST', '/forum', account.form_token,
-				{ action: 'erase_account', provider: 'github', account_id: id });
+				{ action, provider: 'github', account_id: id });
 			if (typeof result?.changed !== 'boolean') throw new Error();
-			setStatus(result.changed ? d.erased : d.nothingToErase);
+			if (action === 'block') {
+				setStatus(result.changed ? d.blockedDone : d.alreadyBlocked);
+				reload();
+			} else setStatus(result.changed ? d.erased : d.nothingToErase);
 			setId('');
 		} catch (e) { setError(e); }
 		finally { setPending(false); }
 	};
 	return <details className="forum-erase">
-		<summary>{d.eraseAccount}</summary>
-		<form className="forum-editor" onSubmit={(event) => { event.preventDefault(); if (valid) setConfirm(id); }}>
+		<summary>{d.manageAccount}</summary>
+		<div className="forum-editor">
 			<fieldset disabled={pending}>
 				<label>{d.accountId}
 					<input inputMode="numeric" required maxLength={20} value={id} aria-invalid={!!id && !valid}
 						onChange={(event) => { setId(event.target.value.trim()); setError(undefined); setStatus(''); }} />
 				</label>
-				<button className="btn" disabled={!valid}>{pending ? d.loading : d.eraseAccount}</button>
+				{valid && <div className="forum-controls">
+					<button className="btn" onClick={() => setAction('block')}>{d.block}</button>
+					<button className="btn" onClick={() => setAction('erase_account')}>{d.eraseAccount}</button>
+				</div>}
 			</fieldset>
 			{error != null && <p role="alert">{forumError(d, error)}</p>}
+			{pending && <p role="status">{d.loading}</p>}
 			{status && <p role="status">{status}</p>}
-		</form>
-		{confirm && <Prompt title={d.confirmErase} keep={d.cancel} act={d.confirm} onKeep={() => setConfirm('')} onAct={erase}>
-			<p>{d.accountId} <strong>#{confirm}</strong></p>
+		</div>
+		{action && <Prompt title={action === 'block' ? d.confirmBlock : d.confirmErase}
+			keep={d.cancel} act={d.confirm} onKeep={() => setAction(undefined)} onAct={submit}>
+			<p>{d.accountId} <strong>#{id}</strong></p>
 		</Prompt>}
 	</details>;
 }
@@ -156,7 +164,10 @@ function BlockedAccounts({ account, onBlocked }: Viewer & { account: Session }) 
 			{error != null && <p role="alert">{forumError(d, error)} {error instanceof ApiError && error.status === 401 && <SignIn path={FORUM_BASE + '?filter=blocked'} />}</p>}
 			<ReadStatus {...read} />
 			{next && <button className="btn" disabled={!!pending || read.busy} onClick={() => setPage({ previous: accounts, after: next })}>{d.loadMore}</button>}
-			{writable && read.data && <EraseAccount account={account} />}
+			{writable && <ModerateAccount account={account} reload={() => {
+				setPage({ previous: [], after: '' });
+				read.reload();
+			}} />}
 		</div>
 	);
 }

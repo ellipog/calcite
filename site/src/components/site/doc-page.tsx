@@ -87,8 +87,10 @@ export function DocPage({ doc, locale = DEFAULT_LOCALE }: { doc: Doc; locale?: L
 					sectionLinkAria={dp.sectionLinkAria}
 					directives={{ 'calcite.properties': <Settings locale={locale} />, differences: <Differences locale={locale} /> }}
 				/>
-				<ForumLink locale={locale} area="guide">{getForumDict(locale).guideLink} →</ForumLink>
-				<nav lang={HTML_LANG[locale]} aria-label={dp.morePagesAria} className="mt-6 grid grid-cols-1 gap-4 rule-t pt-6 sm:grid-cols-2">
+				<div className="peer empty:hidden">
+					<ForumLink locale={locale} area="guide">{getForumDict(locale).guideLink} →</ForumLink>
+				</div>
+				<nav lang={HTML_LANG[locale]} aria-label={dp.morePagesAria} className="mt-6 grid grid-cols-1 gap-4 rule-t pt-6 peer-empty:mt-16 sm:grid-cols-2">
 					{prev ? (
 						<Link href={docHref(prev, locale)} className="group grid gap-1.5 rule p-4">
 							<span className="font-mono text-xs">{dp.prev}</span>

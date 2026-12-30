@@ -37,7 +37,7 @@ function Destination({ hook, secret, reload, onSecret }: { hook: Hook; secret: s
 			<b>{hook.name}</b>
 			{hook.paused && <small className="paused">{a.paused}</small>}
 			<code>{hook.url}</code>
-			<small>{hook.events.map((t) => eventLabel(store, t)).join(', ')}</small>
+			{hook.events.length > 0 && <small>{hook.events.map((t) => eventLabel(store, t)).join(', ')}</small>}
 			<div className="row-actions">
 				<button
 					type="button"
@@ -94,12 +94,12 @@ function Destination({ hook, secret, reload, onSecret }: { hook: Hook; secret: s
 	);
 }
 
-export function WebhookActivity({ event }: { event: DirectoryEvent }) {
+function WebhookActivity({ event }: { event: DirectoryEvent }) {
 	const store = useStore();
 	const { thread, post, count, plugin, version } = event.data;
 	const report = event.type === 'forum.reported';
 	const label = eventLabel(store, event.type) + (report && post ? ` #${post}` : '');
-	const link = report && thread && post && store.forumMode !== 'off' ? store.href(postPath(thread, post)) : null;
+	const link = report && thread && post ? store.href(postPath(thread, post)) : null;
 	return (
 		<div className="activity-row">
 			{link ? <Link className="link" href={link} prefetch={false}>{label}</Link> : <b>{label}</b>}{' '}
@@ -110,11 +110,8 @@ export function WebhookActivity({ event }: { event: DirectoryEvent }) {
 }
 
 export function Webhooks() {
-	const store = useStore();
-	const { token, run, version, fail } = useAdmin();
+	const { version, fail } = useAdmin();
 	const [data, setData] = useState<Data | null>(null);
-	const [secret, setSecret] = useState<{ hook: number; value: string } | null>(null);
-	const a = store.d.admin;
 
 	useEffect(() => {
 		let live = true;
@@ -128,6 +125,17 @@ export function Webhooks() {
 	}, [version, fail]);
 
 	const reload = async () => setData(await loadWebhooks());
+	return data && <WebhookSettings data={data} reload={reload} />;
+}
+
+export function WebhookSettings({ data, reload }: { data: Data; reload: () => Promise<void> }) {
+	const store = useStore();
+	const { token, run } = useAdmin();
+	const [secret, setSecret] = useState<{ hook: number; value: string } | null>(null);
+	const a = store.d.admin;
+	const visible = (type: string) => type !== 'forum.reported' || store.forumMode !== 'off';
+	const deliveries = data.deliveries.filter((x) => visible(x.type));
+	const activity = data.events.filter((e) => visible(e.type));
 
 	const add = (e: FormEvent<HTMLFormElement>) => {
 		e.preventDefault();
@@ -144,7 +152,6 @@ export function Webhooks() {
 		});
 	};
 
-	if (!data) return null;
 	return (
 		<div className="work-columns">
 			<div>
@@ -154,7 +161,7 @@ export function Webhooks() {
 					{data.hooks.map((h) => (
 						<Destination
 							key={h.id}
-							hook={h}
+							hook={{ ...h, events: h.events.filter(visible) }}
 							secret={secret?.hook === h.id ? secret.value : null}
 							reload={reload}
 							onSecret={(value) => setSecret({ hook: h.id, value })}
@@ -175,7 +182,7 @@ export function Webhooks() {
 								<legend>
 									{a.events} <Requirement required />
 								</legend>
-								{EVENT_TYPES.map((t) => (
+								{EVENT_TYPES.filter(visible).map((t) => (
 									<label key={t}>
 										<input name="events" type="checkbox" value={t} defaultChecked={DEFAULT_EVENTS.includes(t)} /> {eventLabel(store, t)}
 									</label>
@@ -187,8 +194,8 @@ export function Webhooks() {
 				</section>
 				<section>
 					<h2>{a.deliveries}</h2>
-					{data.deliveries.length === 0 && <small>{a.noDeliveries}</small>}
-					{data.deliveries.map((x) => (
+					{deliveries.length === 0 && <small>{a.noDeliveries}</small>}
+					{deliveries.map((x) => (
 						<div className="activity-row" key={`${x.hook}/${x.event}`}>
 							<b>{x.hook_name}</b> {eventLabel(store, x.type)}
 							{x.retry && (
@@ -215,8 +222,8 @@ export function Webhooks() {
 			</div>
 			<section>
 				<h2>{a.activity}</h2>
-				{data.events.length === 0 && <small>{a.noEvents}</small>}
-				{data.events.map((e) => <WebhookActivity key={e.id} event={e} />)}
+				{activity.length === 0 && <small>{a.noEvents}</small>}
+				{activity.map((e) => <WebhookActivity key={e.id} event={e} />)}
 			</section>
 		</div>
 	);

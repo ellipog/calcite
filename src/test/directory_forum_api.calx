@@ -4,12 +4,14 @@ module test.directory_forum_api
 import directory.routes.{LONG_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, forum_query, route}
 import directory.settings.{Account, ForumMode}
 import directory.sign_in.{store_return}
-import server.i18n.{Locale, directory_forum_forbidden}
+import plugin.directory_store.{DirectoryStore}
+import server.i18n.{Locale, directory_forum_forbidden, directory_forum_full, directory_forum_limited}
 import std.fs.{remove_dir_all, temp_dir}
 import std.http
 import std.http.{Header, Response}
 import std.json
 import std.json.{Json}
+import std.sqlite.{Database}
 import test.support.directory_uploads.{upload}
 import test.support.directory_web.{ADMIN, ANSWER_MS, DISK_BLOBS, answer as reply_to, h, header, json_of, refused, send, service_settings, sign_in_callback, signed_in, started, write_headers}
 import test.support.fake_github.{FakeGitHub}
@@ -115,6 +117,7 @@ fn guard(port: u16, author: List<Header>) {
         refused(post(port, "/21", author, #"{"action":"#{action}"}"#), 403, "admins_only", "restricted moderation")
     }
     refused(post(port, "", author, #"{"action":"unblock"}"#), 403, "admins_only", "unblock an account")
+    refused(post(port, "", author, #"{"action":"block","provider":"github","account_id":"88"}"#), 403, "admins_only", "block by account ID")
     refused(post(port, "/21", author, #"{"action":"dismiss","post":21}"#), 403, "admins_only", "dismiss a report")
     refused(post(port, "/21", author, #"{"action":"moderate","post":21,"enabled":true}"#), 403, "admins_only", "hide a thread")
     refused(post(port, "", author, " ".repeat(LONG_BODY_MAX + 1)), 413, "body_too_large", "an oversized post")
@@ -244,19 +247,80 @@ fn erasure(port: u16, author: List<Header>, admin: List<Header>) {
     let reply = created(post(port, path, other, #"{"action":"reply","nonce":"erase-post","body":"My reply"}"#))
     let remove = #"{"action":"delete","post":#{id}}"#
     refused(post(port, path, other, remove), 403, "forbidden", "delete someone else's post")
+    changed(post(port, path, other, #"{"action":"report","post":#{id},"reason":"Personal details"}"#))
     changed(post(port, path, author, remove))
     let kept = accepted(get(port, path))
     assert(kept.pointer(String("/thread/deleted")) == some(Json.Bool(true)))
     assert(kept.pointer(String("/thread/author/account_id")) == some(Json.Str(String())))
     assert(kept.pointer(String("/replies/0/id")) == some(Json.Int(reply)))
-    assert(not "{kept}".contains("Private data") and not "{kept}".contains("Remove my post"))
+    assert(not "{kept}".contains("Private data") and not "{kept}".contains("Remove my post") and not "{kept}".contains("Personal details"))
+    assert(accepted(get(port, path, admin)).pointer(String("/thread/reports/0/title")) == some(Json.Str(String("Remove my post"))))
+    changed(post(port, path, admin, remove))
+    let erased = accepted(get(port, path, admin))
+    assert(erased.pointer(String("/thread/author/account_id")) == some(Json.Str(String())))
+    assert(erased.pointer(String("/thread/reports/0")) == none)
     changed(post(port, path, admin, #"{"action":"hide_all","post":#{reply}}"#))
     refused(get(port, path), 404, "not_found", "no visible replies to deleted thread")
     changed(post(port, path, admin, #"{"action":"erase_account","post":#{reply}}"#))
     refused(get(port, path, admin), 404, "not_found", "no posts left")
 }
 
-fn limits(port: u16) {
+// Even if the author removes every post in the thread, an admin can open the report,
+// block the account and resolve each report independently.
+fn deleted_reports(port: u16, reporter: List<Header>, admin: List<Header>) {
+    let author = browser(port, "92")
+    let id = created(post(port, "", author, #"{"kind":"discussion","title":"Giveaway","body":"Dubious link","nonce":"giveaway-1"}"#))
+    let path = "/{id}"
+    let reply = created(post(port, path, author, #"{"action":"reply","body":"Follow this link","nonce":"giveaway-2"}"#))
+    let before = accepted(get(port, path))
+    for target in [reply, id] {
+        changed(post(port, path, reporter, #"{"action":"report","post":#{target},"reason":"Spam"}"#))
+        changed(post(port, path, author, #"{"action":"delete","post":#{target}}"#))
+        if target == reply {
+            let visible = accepted(get(port, path, reporter))
+            assert(visible.pointer(String("/replies/0")) == none and visible.pointer(String("/thread/replies")) == some(Json.Int(0)))
+        }
+    }
+    refused(get(port, path), 404, "not_found", "deleted discussion")
+    refused(get(port, path, author), 404, "not_found", "the author cannot see the reports")
+    assert(accepted(get(port, "?q=giveaway")).pointer(String("/threads/0")) == none)
+    let queue = accepted(get(port, "?filter=reported", admin))
+    assert(queue.pointer(String("/threads/0/id")) == some(Json.Int(id)))
+    let review = accepted(get(port, path, admin))
+    for (key, body) in [("thread", "Dubious link"), ("replies/0", "Follow this link")] {
+        assert(review.pointer("/{key}/deleted") == some(Json.Bool(true)))
+        assert(review.pointer("/{key}/reported") == some(Json.Bool(true)))
+        assert(review.pointer("/{key}/author/account_id") == some(Json.Str(String("92"))))
+        assert(review.pointer("/{key}/author") == before.pointer("/{key}/author"))
+        assert(review.pointer("/{key}/reports/0/body") == some(Json.Str(String(body))))
+        assert(review.pointer("/{key}/reports/0/reason") == some(Json.Str(String("Spam"))))
+    }
+    let block = String(#"{"action":"block","provider":"github","account_id":"92"}"#)
+    refused(post(port, "", admin, block.replace("92", "092")), 400, "bad_request", "invalid account ID")
+    changed(post(port, "", admin, block))
+    assert(accepted(post(port, "", admin, block)).get(String("changed")) == some(Json.Bool(false)))
+    assert(accepted(get(port, path, admin)).pointer(String("/thread/blocked")) == some(Json.Bool(true)))
+    refused(post(port, "", author, #"{"kind":"discussion","title":"Again","body":"Spam","nonce":"giveaway-3"}"#), 403, "forbidden", "post after a block by ID")
+    changed(post(port, path, admin, #"{"action":"dismiss","post":#{id}}"#))
+    let remaining = accepted(get(port, "?filter=reported", admin))
+    assert(remaining.pointer(String("/threads/0/moderation_post")) == some(Json.Int(reply)))
+    assert(remaining.pointer(String("/threads/0/author/account_id")) == some(Json.Str(String())))
+    assert(remaining.pointer(String("/threads/0/reports/0")) == none)
+    changed(post(port, "", admin, #"{"action":"erase_account","provider":"github","account_id":"92"}"#))
+    assert(accepted(get(port, "?filter=reported", admin)).pointer(String("/threads/0")) == none)
+    refused(get(port, path, admin), 404, "not_found", "account erasure removes the remaining evidence")
+}
+
+@track_caller
+fn limited(r: Response, code: str, hourly: bool, what: str) {
+    refused(r, 429, code, what)
+    let message = if code == "forum_full" { directory_forum_full(Locale.En) } else { directory_forum_limited(Locale.En) }
+    assert(json_of(r).get(String("message")) == some(Json.Str(message)))
+    let wait = i64.parse(header(r.headers, "Retry-After") ?? String()) ?? 0
+    assert(wait > 0 and wait <= 3600 and (wait > 60) == hourly, "{what}: Retry-After {wait}")
+}
+
+fn personal_limit(port: u16) {
     let user = browser(port, "55")
     for n in 1..6 {
         let doc = #"{"kind":"discussion","area":"guide","plugin":"","version":"","title":"Guide #{n}","body":"Notes","nonce":"guide-post-#{n}"}"#
@@ -264,14 +328,61 @@ fn limits(port: u16) {
     }
     _ = created(post(port, "", user, #"{"kind":"discussion","area":"guide","plugin":"","version":"","title":"Guide 1","body":"Notes","nonce":"guide-post-1"}"#))
     let refused_post = post(port, "", user, #"{"kind":"discussion","area":"guide","plugin":"","version":"","title":"New","body":"Notes","nonce":"guide-post-6"}"#)
-    refused(refused_post, 429, "rate_limited", "a new account's sixth post in an hour")
-    let wait = i64.parse(header(refused_post.headers, "Retry-After") ?? String()) ?? 0
-    assert(wait > 0 and wait <= 3600)
+    limited(refused_post, "rate_limited", true, "a new account's sixth post in an hour")
     let first = accepted(get(port, "?area=guide&limit=1"))
     let next = first.get(String("next"))?.as_str() ?? panic("expected a second page")
     let second = accepted(get(port, "?area=guide&limit=1&after={next}"))
     assert(first.pointer(String("/threads/0/title")) == some(Json.Str(String("Guide 5"))))
     assert(second.pointer(String("/threads/0/title")) == some(Json.Str(String("Guide 4"))))
+}
+
+fn shared_limits(gh: FakeGitHub, hourly: bool) {
+    let dir = temp_dir()!
+    var settings = service_settings(dir.copy(), gh, false, String(DISK_BLOBS))
+    settings.forum_mode = ForumMode.On
+    // For the hour case, start with nine earlier minutes of ten new and ten established
+    // contributors each. Both cases then have the same twenty slots left to fill over HTTP.
+    let store = DirectoryStore.open("{dir}/store")!
+    store.close()!
+    let db = Database.open("{dir}/store/catalog.sqlite")!
+    if hourly {
+        db.execute_script(#"
+            WITH RECURSIVE writers(id) AS (VALUES(1000) UNION ALL SELECT id+1 FROM writers WHERE id<1179)
+            INSERT INTO forum_contributors(provider,account,first_post)
+                SELECT 'github',id,unixepoch()-86400*CASE WHEN id%2=0 THEN 1 ELSE 8 END FROM writers;
+            INSERT INTO forum_post_times(provider,account,at)
+                SELECT provider,account,unixepoch()-120-60*((account-1000)/20) FROM forum_contributors;
+            "#)!
+    }
+    db.execute_script("INSERT INTO forum_contributors(provider,account,first_post) VALUES('github','57',unixepoch()-8*86400);")!
+    db.close()!
+    let svc = started(settings)
+    let port = svc.port
+    let admin = browser(port, ADMIN)
+    let newcomer = browser(port, "56")
+    let regular = browser(port, "57")
+    let waiting = browser(port, "58")
+    let id = created(post(port, "", admin, #"{"kind":"discussion","title":"News","body":"Update","nonce":"news-post"}"#))
+    let path = "/{id}"
+    personal_limit(port)
+    for n in 1..6 {
+        _ = created(post(port, path, newcomer, #"{"action":"reply","body":"New","nonce":"new-post-#{n}"}"#))
+    }
+    let reply = String(#"{"action":"reply","body":"Hello","nonce":"reply-to-news"}"#)
+    limited(post(port, path, waiting, reply), "forum_full", hourly, "new contributors have used half of the shared limit")
+    for n in 1..11 {
+        _ = created(post(port, path, regular, #"{"action":"reply","body":"Regular","nonce":"regular-#{n}"}"#))
+    }
+    limited(post(port, path, regular, reply), "forum_full", hourly, "the forum is full")
+    for n in 1..5 {
+        _ = created(post(port, path, admin, #"{"action":"reply","body":"Update","nonce":"admin-post-#{n}"}"#))
+    }
+    limited(post(port, path, admin, reply), "rate_limited", true, "admins still have a personal limit")
+    changed(post(port, "", admin, #"{"action":"block","provider":"github","account_id":"56"}"#))
+    _ = created(post(port, path, waiting, reply))
+    _ = created(post(port, path, regular, reply))
+    svc.stop()
+    remove_dir_all(dir)!
 }
 
 pub fn main() {
@@ -297,7 +408,7 @@ pub fn main() {
     comment(svc.port, author)
     let path = discussion(svc.port, author, developer, admin)
     erasure(svc.port, author, admin)
-    limits(svc.port)
+    deleted_reports(svc.port, author, admin)
     svc.stop()
 
     settings.forum_mode = ForumMode.ReadOnly
@@ -315,11 +426,16 @@ pub fn main() {
     assert(page.pointer(String("/replies/0/protected")) == some(Json.Bool(true)))
     let reply = page.pointer(String("/replies/0/id"))?.as_i64() ?? panic("no reply")
     refused(post(again.port, path, admin, #"{"action":"block","post":#{reply},"enabled":true}"#), 403, "forbidden", "block another admin")
+    for account in [ADMIN, "88"] {
+        refused(post(again.port, "", admin, #"{"action":"block","provider":"github","account_id":"#{account}"}"#), 403, "forbidden", "block an admin by ID")
+    }
     assert(accepted(get(again.port, path, developer)).pointer(String("/thread/following")) == some(Json.Bool(true)))
     changed(send("POST", again.port, "/api/v1/admin/revoke/{digest}", admin, []))
     refused(get(again.port, path), 404, "not_found", "the plugin is no longer listed")
     assert(accepted(get(again.port, path, admin)).pointer(String("/thread/archived")) == some(Json.Bool(true)))
     again.stop()
+    shared_limits(gh, false)
+    shared_limits(gh, true)
     gh.stop()
     remove_dir_all(dir)!
     println("ok")

@@ -134,3 +134,12 @@ test('a posting limit gives the local retry date and time, with a fallback for a
 	delay = 'NaN';
 	assert.equal(forumError(FORUM_NB, await api('POST', '/forum').catch((e) => e)), FORUM_NB.tooFast);
 });
+
+test('the shared posting limit does not blame an individual contributor', () => {
+	const d = FORUM_NB;
+	const failure = new ApiError(429, 'forum_full', '');
+	assert.equal(forumError(d, failure), d.forumFull);
+	assert.notEqual(forumError(d, failure), d.tooFast);
+	const retry = new ApiError(429, 'forum_full', '', '', '', new Date(1735900000000));
+	assert.ok(forumError(d, retry, false, 'nb-NO').startsWith(d.forumFull + ' '));
+});

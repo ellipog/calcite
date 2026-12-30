@@ -11,10 +11,11 @@ import { LocaleProvider } from '@/components/locale-provider';
 import { StoreProvider } from '@/components/store/context';
 import { Release } from '@/components/store/admin/reviews';
 import { AdminContext } from '@/components/store/admin/shell';
-import { WebhookActivity } from '@/components/store/admin/webhooks';
+import { WebhookSettings } from '@/components/store/admin/webhooks';
 import { INDEX } from '@/lib/store/fixtures/index';
 import { AS_OF, NEWEST } from '@/lib/store/fixtures/listings';
-import { api, ApiError, decide, decideMedia, DEFAULT_EVENTS, deliveryStatus, EVENT_TYPES, eventFaults, eventLabel, findListed, listed, moveTo, pendingMedia, placeOf, revoke, saveFeatured, shelfFaults, signInTo, takeDown, formatTimestamp, type ReleaseDetails } from './admin';
+import { api, ApiError, decide, decideMedia, DEFAULT_EVENTS, deliveryStatus, EVENT_TYPES, eventFaults, eventLabel, findListed, listed, moveTo, pendingMedia, placeOf, revoke, saveFeatured, shelfFaults, signInTo, takeDown, formatTimestamp, type ReleaseDetails, type Webhooks } from './admin';
+import type { ForumMode } from './forum-status';
 import type { Shelf, StoreEvent } from './listing';
 
 test('sign-in carries the localized Studio path', () => {
@@ -86,17 +87,47 @@ test('every dictionary labels every event type', () => {
 	}
 });
 
-test('webhook activity shows the count and links to the reported post while the forum is available', () => {
+test('webhooks hide report controls and history while off without changing saved subscriptions', () => {
+	const d = getStoreDict('nb');
 	const forum = getForumDict('nb');
-	const event = { id: 'evt_1', type: 'forum.reported', created: 1, data: { plugin: 'sample', thread: 42, post: 85, count: 3 } };
-	for (const forumMode of ['on', 'read_only', 'off'] as const) {
-		const store = createElement(StoreProvider, { d: getStoreDict('nb'), forum, forumMode, categories: [] }, createElement(WebhookActivity, { event }));
+	const admin = { token: 'tok', version: 0, pending: [], reloadPending: async () => {}, run: async () => true, fail: () => {}, busy: false };
+	const mixed = { id: 1, name: 'Mixed', url: 'https://example.org/mixed', events: ['project.created', 'forum.reported'], paused: false, created_at: 1 };
+	const hooks = [mixed, { ...mixed, id: 2, name: 'Reports', url: 'https://example.org/reports', events: ['forum.reported'], paused: true }];
+	const report = { id: 'evt_1', type: 'forum.reported', created: 1, data: { plugin: 'sample', thread: 42, post: 85, count: 3 } };
+	const failed = { hook: mixed.id, hook_name: mixed.name, event: report.id, type: report.type, attempts: 1, status: 503, due: null, last_at: 1, retry: true };
+	const data = { hooks, deliveries: [failed], events: [report] };
+	const saved = structuredClone(data);
+	const render = (forumMode: ForumMode, webhooks: Webhooks = data) => {
+		const settings = createElement(WebhookSettings, { data: webhooks, reload: async () => {} });
+		const store = createElement(StoreProvider, { d, forum, forumMode, categories: [] }, createElement(AdminContext.Provider, { value: admin }, settings));
 		const norwegian = { locale: 'nb' as const, dict: CLIENT_NB, children: store };
-		const html = renderToStaticMarkup(createElement(LocaleProvider, norwegian));
-		assert.equal(html.includes('href="/nb/forums/42?post=85#post-85"'), forumMode !== 'off');
+		return renderToStaticMarkup(createElement(LocaleProvider, norwegian));
+	};
+
+	for (const forumMode of ['off', 'on', 'read_only'] as const) {
+		const html = render(forumMode);
+		const inputs = [...html.matchAll(/<input [^>]*name="events"[^>]*value="([^"]+)"/g)];
+		assert.deepEqual(inputs.map((m) => m[1]), forumMode === 'off' ? EVENT_TYPES.filter((t) => t !== 'forum.reported') : EVENT_TYPES);
+		assert.deepEqual(inputs.filter((m) => m[0].includes('checked')).map((m) => m[1]), DEFAULT_EVENTS);
+		assert.ok(html.includes('https://example.org/reports') && html.includes(d.admin.resume));
+		if (forumMode === 'off') {
+			assert.ok(html.includes('<small>' + d.admin.types['project.created'] + '</small>'));
+			assert.ok(html.includes(d.admin.noDeliveries) && html.includes(d.admin.noEvents));
+			assert.ok(!html.includes(forum.forumReported) && !html.includes('sample') && !html.includes(d.admin.retry));
+			continue;
+		}
+		assert.ok(html.includes(d.admin.types['project.created'] + ', ' + forum.forumReported));
+		assert.ok(html.includes('<b>Mixed</b> ' + forum.forumReported) && html.includes(d.admin.retry));
+		assert.ok(html.includes('href="/nb/forums/42?post=85#post-85"'));
 		assert.ok(html.includes(forum.forumReported + ' #85'));
 		assert.ok(html.includes('sample · ' + forum.reportCount + ' 3'));
 	}
+
+	const release = { id: 'evt_2', type: 'release.created', created: 2, data: { plugin: 'example', version: '1.3' } };
+	const history = render('off', { hooks, deliveries: [failed, { ...failed, event: release.id, type: release.type }], events: [report, release] });
+	assert.ok(history.includes('<b>Mixed</b> ' + d.admin.types['release.created']) && history.includes(d.admin.retry));
+	assert.ok(history.includes('example v1.3') && !history.includes(forum.forumReported));
+	assert.deepEqual(data, saved);
 });
 
 test('a delivery reads as a failed connection, its status, or queued', () => {

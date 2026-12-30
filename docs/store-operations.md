@@ -61,25 +61,31 @@ Render into a separate checkout/state pair first: rendering also writes the dire
 
 ## Forum
 
-Set `STORE_FORUM_MODE` in the state directory's `.env` and run the bootstrap again in the same deployment mode. It writes `directory/config/directory.toml` and restarts the directory. A service restart alone reuses the last rendered file. Both `render` and `deploy` overwrite manual edits to that file.
+**Deploy the new directory with the forum off first.** Leave `STORE_FORUM_MODE` unset or set it to `off` in the state directory's `.env`. This omits the entire `[forum]` table from `directory/config/directory.toml`. The old directory rejects that table, even with `mode = "off"`. A backup can restart the old service after the settings are rendered and before the new binary is in place.
 
-If you run the directory without the installer, set `mode` under `[forum]` in `directory.toml`, for example `mode = "read_only"`. Restart the directory after changing it.
+Once the new directory is running and `GET /api/v1/forum/status` returns `{"mode":"off"}`, set `STORE_FORUM_MODE` to `read_only` or `on` and run the bootstrap again in the same deployment mode. It regenerates the settings and restarts the directory. A service restart alone reuses the last rendered file. Both `render` and `deploy` overwrite manual edits to that file. Before rolling back to a directory that predates the forum, render with the forum off again.
 
-- `off` is the default, including on upgrades. It removes forum links and plugin discussions from the site and returns HTTP 404 for forum requests. Existing data stays in the directory.
+If you run the directory without the installer, omit `[forum]` until the new version is running. Then set `mode` under `[forum]` in `directory.toml`, for example `mode = "read_only"`. Restart the directory after changing it.
+
+- `off` is the default, including on upgrades. It removes forum links, plugin discussions and report webhook choices from the site. Forum pages, their share images and API routes other than status return HTTP 404. Existing data stays in the directory.
 - `read_only` allows reading and searching. All changes, including moderation and reports, return HTTP 403.
 - `on` allows signed-in users to contribute and accounts in `STORE_ADMINS` to moderate.
 
 Check the active mode with `GET /api/v1/forum/status` on the site hostname. It works in every mode, behind the usual password gate on a private Store. For the gateway and publish smoke tests, set `STORE_FORUM_MODE=on` on the disposable test Store before deploying it.
 
-The directory limits each account to 20 changes per minute. For seven days after the first post, an account can post up to 5 times an hour and 20 times a day. After that the limits are 30 an hour and 100 a day. The entire forum accepts up to 20 posts per minute and 200 per hour across accounts. These rolling limits count new threads, comments and replies. The directory returns HTTP 429 with `Retry-After` when a limit is reached. The limits do not require IP addresses.
+The directory limits each account to 20 changes per minute. For seven days after the first post, an account can post up to 5 times an hour and 20 times a day. After that the limits are 30 an hour and 100 a day. These rolling limits count new threads, comments and replies.
+
+The shared allowance is 20 posts per minute and 200 per hour. First-week contributors can use up to 10 per minute and 100 per hour between them, leaving room for established contributors. Admins retain their personal limits but do not use the shared allowance. Blocking an account frees its shared capacity immediately. Unblocking it counts any recent posts again. The directory returns HTTP 429 with `Retry-After` and distinguishes `forum_full` from a personal `rate_limited` response. These checks do not require IP addresses.
 
 Forum reads run on a separate thread with a read-only catalog connection and a bounded queue. Searches need at least three characters. If the queue fills or a query exceeds its execution budget, retry after the interval in the HTTP 503 response.
 
-To stop abuse, block the account or lock the thread against replies and edits. Hiding one post or all posts by an account keeps the text and reports for review. Admins can restore hidden posts individually.
+To stop abuse, block the account or lock the thread against replies and edits. Hiding a post keeps its text and reports for review. Hiding all posts from an account also hides other people’s replies in threads it started. Admins can restore hidden posts individually.
 
-Authors and admins can permanently delete a post, removing its text and report evidence from the live forum. A placeholder keeps replies in context. Admins can also erase an account's entire forum history, including posts, votes, saved threads and reports. For accounts without a remaining post, open **Blocked accounts** and enter the GitHub account ID in the erasure form. A block stays in effect until an admin lifts it under **Blocked accounts**. While blocked, the account ID is retained to enforce that decision.
+When the author deletes a post, it disappears from public views and search immediately. A placeholder keeps surviving replies in context. If the post was reported, only admins can still see the report, its snapshot and the author's account. Dismissing the report removes that evidence and its link to the author. An admin deleting a post also erases its reports.
 
-To receive reports, select **Forum post reported** (`forum.reported`) when adding a destination on the Webhooks tab in Store admin. It is off by default. The event carries the thread and post IDs, report count and plugin ID where applicable. It omits account details, post text and reasons. Sign in as an admin and open **Reports** in the forum to review the reasons and the text as it was reported.
+Admins can erase an account's forum history, including posts, votes, saved threads and reports. Even if no posts remain, open **Blocked accounts** and choose **Moderate by GitHub account ID** to block or erase an account. A block stays in effect until an admin lifts it under **Blocked accounts**. While blocked, the account ID is retained to enforce that decision.
+
+With the forum enabled, select **Forum post reported** (`forum.reported`) when adding a destination on the Webhooks tab in Store admin. It is off by default. The event carries the thread and post IDs, report count and plugin ID where applicable. It omits account details, post text and reasons. Sign in as an admin and open **Reports** in the forum to review the reasons and the text as it was reported.
 
 ## Update and rollback
 

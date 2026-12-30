@@ -336,6 +336,106 @@ fn erase_by_id(dir: String) {
     store.close()!
 }
 
+fn pending_reports(dir: String) {
+    let author = account("88012")
+    let reader = account("318")
+    let store = DirectoryStore.open(dir.copy())!
+    let text = String(#"{"kind":"question","title":"review-only-title","body":"review-only-body","nonce":"reported-1"}"#)
+    let topic = id(post(store, author, 0, text))
+    let report = #"{"action":"report","post":#{topic},"reason":"review-only-reason"}"#
+    reported(post(store, reader, topic, report), 1)
+    _ = data(post(store, author, topic, #"{"action":"edit","post":#{topic},"original":"review-only-body","body":"later-edit"}"#))
+    let remove = #"{"action":"delete","post":#{topic}}"#
+    _ = data(post(store, author, topic, remove))
+    check(store.forum(ForumRequest { thread: topic })! == ForumResult.Missing and count(store, ForumQuery {}) == 0, "sole deleted opener disappears immediately")
+    check(post(store, author, topic, remove) == ForumResult.Missing and post(store, reader, topic, String(REPLY)) == ForumResult.Missing, "no public writes into a removed thread")
+    check(post(store, author, 0, text) == ForumResult.Conflict, "a replay cannot replace the report")
+    store.close()!
+
+    let again = DirectoryStore.open(dir.copy())!
+    let queue = ForumQuery { filter: String("reported") }
+    let listing = read(again, 0, queue, some(admin()))
+    check(at(listing, "/threads/0/moderation_post") == Json.Int(topic) and at(listing, "/threads/0/author/account_id") == Json.Str(author.account.copy()), "admin can find the author after restart")
+    let view = read(again, topic, ForumQuery {}, some(admin()))
+    check(at(view, "/thread/deleted") == Json.Bool(true) and at(view, "/thread/body") == Json.Str(String()) and not "{view}".contains("later-edit"), "only the reported version survives")
+    check(at(view, "/thread/reports/0/body") == Json.Str(String("review-only-body")) and at(view, "/thread/reports/0/title") == Json.Str(String("review-only-title")), "original report snapshots survive deletion")
+    _ = data(post(again, admin(), topic, #"{"action":"block","post":#{topic},"enabled":true}"#))
+    check(post(again, author, 0, String(COMMENT)) == ForumResult.Forbidden, "block the retained author")
+    _ = data(post(again, admin(), topic, #"{"action":"dismiss","post":#{topic}}"#))
+    check(again.forum(ForumRequest { thread: topic, actor: some(admin()), admin: true })! == ForumResult.Missing, "dismissal closes an otherwise empty thread")
+    check(at(read(again, 0, queue, some(admin())), "/threads").len() == 0, "dismissal clears the report queue")
+    _ = data(post(again, admin(), 0, #"{"action":"unblock","provider":"github","account_id":"88012"}"#))
+
+    let open = id(post(again, author, 0, text.replace("reported-1", "reported-2")))
+    let reply = id(post(again, reader, open, String(REPLY)))
+    reported(post(again, reader, open, #"{"action":"report","post":#{open},"reason":"review-only-reason"}"#), 1)
+    _ = data(post(again, author, open, #"{"action":"delete","post":#{open}}"#))
+    let public = read(again, open, ForumQuery {}, some(reader.copy()))
+    check(at(public, "/thread/author/account_id") == Json.Str(String()) and not "{public}".contains("88012") and not "{public}".contains("review-only"), "public placeholder never reveals a retained identity or evidence")
+    check(count(again, ForumQuery { q: String("review-only") }) == 0, "no retained text in search")
+    _ = data(post(again, admin(), open, #"{"action":"dismiss","post":#{open}}"#))
+    let cleared = read(again, open, ForumQuery {}, some(admin()))
+    check(at(cleared, "/thread/author/account_id") == Json.Str(String()) and at(cleared, "/thread/report_count") == Json.Int(0) and at(cleared, "/replies/0/id") == Json.Int(reply), "dismissal anonymizes the admin placeholder too")
+    check(post(again, admin(), open, #"{"action":"block","post":#{open},"enabled":true}"#) == ForumResult.Missing, "no action can target an anonymous placeholder")
+    again.close()!
+    let bytes = file_bytes(catalog_path(dir.copy()))!
+    check(find(bytes, "review-only".to_bytes()) == none and find(bytes, "later-edit".to_bytes()) == none, "no retained report or edit text after dismissal")
+}
+
+fn pending_replies(dir: String) {
+    let store = DirectoryStore.open(dir.copy())!
+    let writer = account("5151")
+    let reader = account("4242")
+    let topic = id(post(store, reader, 0, String(COMMENT)))
+    let answer = id(post(store, writer, topic, String(REPLY)))
+    let other = id(post(store, account("3131"), topic, REPLY.replace("Kjør /home", "Visible")))
+    reported(post(store, reader, topic, #"{"action":"report","post":#{answer},"reason":"Review this reply"}"#), 1)
+    let remove = #"{"action":"delete","post":#{answer}}"#
+    _ = data(post(store, writer, topic, remove))
+    _ = data(post(store, reader, topic, #"{"action":"delete","post":#{topic}}"#))
+    let public = read(store, topic, ForumQuery {}, none)
+    check(at(public, "/thread/replies") == Json.Int(1) and at(public, "/replies/0/id") == Json.Int(other) and not "{public}".contains("5151"), "the reply and its author are absent publicly")
+    _ = data(post(store, admin(), topic, #"{"action":"delete","post":#{other}}"#))
+    check(store.forum(ForumRequest { thread: topic })! == ForumResult.Missing, "only moderation evidence remains")
+    let queue = read(store, 0, ForumQuery { filter: String("reported") }, some(admin()))
+    check(at(queue, "/threads/0/moderation_post") == Json.Int(answer), "queue still targets the deleted reply")
+    let view = read(store, topic, ForumQuery { after: "{topic}", limit: 1 }, some(admin()))
+    check(at(view, "/thread/replies") == Json.Int(1) and at(view, "/replies/0/author/account_id") == Json.Str(writer.account.copy()) and at(view, "/replies/0/reports/0/body") == Json.Str(String("Kjør /home")), "moderation pagination counts pending deleted replies")
+    _ = data(post(store, admin(), topic, #"{"action":"block","post":#{answer},"enabled":true}"#))
+    check(post(store, writer, 0, String(COMMENT)) == ForumResult.Forbidden, "a deleted reply identifies its author for blocking")
+    _ = data(post(store, admin(), topic, remove))
+    check(store.forum(ForumRequest { thread: topic, actor: some(admin()), admin: true })! == ForumResult.Missing, "admin deletion purges the last pending reply")
+
+    let opener = id(post(store, reader, 0, COMMENT.replace("comment-1", "comment-2")))
+    reported(post(store, account("7373"), opener, #"{"action":"report","post":#{opener},"reason":"Another report"}"#), 1)
+    _ = data(post(store, reader, opener, #"{"action":"delete","post":#{opener}}"#))
+    _ = data(post(store, admin(), 0, #"{"action":"erase_account","provider":"github","account_id":"4242"}"#))
+    check(at(read(store, 0, ForumQuery { filter: String("reported") }, some(admin())), "/threads").len() == 0, "erasure by ID clears evidence retained for previously deleted posts")
+    store.close()!
+}
+
+fn direct_block(dir: String) {
+    let store = DirectoryStore.open(dir.copy())!
+    let target = account("71")
+    let block = String(#"{"action":"block","provider":"github","account_id":"71"}"#)
+    check(post(store, target, 0, block) == ForumResult.Forbidden, "only admins can block by ID")
+    check(post(store, admin(), 0, block.replace("71", "1")) == ForumResult.Forbidden, "no self-block by ID")
+    check(store.forum(ForumRequest { actor: some(admin()), admin: true, admins: [target.copy()], body: some(json.parse(block.copy())!) })! == ForumResult.Forbidden, "protected admin by ID")
+    check(post(store, admin(), 0, block.replace("71", "")) == ForumResult.Invalid, "no empty block target")
+    for who in [target.copy(), account("72")] {
+        for n in 0..5 {
+            _ = id(post(store, who, 0, COMMENT.replace("comment-1", "comment-{n}")))
+        }
+    }
+    let newcomer = account("73")
+    check(post(store, newcomer, 0, String(COMMENT)) == ForumResult.Full(60), "distinguish a full shared budget from the reader's own limit")
+    _ = id(post(store, admin(), 0, String(COMMENT)))
+    check(at(data(post(store, admin(), 0, block)), "/changed") == Json.Bool(true) and at(data(post(store, admin(), 0, block)), "/changed") == Json.Bool(false), "block by ID is idempotent")
+    check(post(store, target, 0, String(COMMENT)) == ForumResult.Forbidden, "the account is stopped")
+    _ = id(post(store, newcomer, 0, String(COMMENT)))
+    store.close()!
+}
+
 fn migration() {
     let db = Database.open(":memory:")!
     db.execute_script(#"
@@ -392,6 +492,9 @@ pub fn main() {
     moderation("{dir}/moderation")
     erasure("{dir}/erasure")
     erase_by_id("{dir}/by-id")
+    pending_reports("{dir}/deleted-openers")
+    pending_replies("{dir}/deleted-replies")
+    direct_block("{dir}/direct-block")
     migration()
     search_pages("{dir}/search")
     remove_dir_all(dir)!

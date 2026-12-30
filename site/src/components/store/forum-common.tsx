@@ -57,7 +57,13 @@ export function Stamp({ time }: { time: number }) {
 
 export function Author({ post }: { post: Post }) {
 	const { forum: d, href } = useStore();
-	if (post.deleted) return <div className="forum-author">{d.deleted} <Stamp time={post.created_at} /> {post.hidden && <b className="danger">{d.hidden}</b>}</div>;
+	if (post.deleted) return (
+		<div className="forum-author">
+			{d.deleted} <Stamp time={post.created_at} />{' '}
+			{post.hidden && <b className="danger">{d.hidden}</b>}{' '}
+			{post.reported && <><b className="danger">{d.reportedBadge}</b> <strong>{post.author.login} #{post.author.account_id}</strong></>}
+		</div>
+	);
 	const label = post.author.login || d.anonymous;
 	return (
 		<div className="forum-author">

@@ -75,6 +75,11 @@ function Message({ thread, post, writable, refresh }: { thread: Thread; post: Po
 				setSent(true);
 				if (!admin) return;
 			}
+			if (body.action === 'dismiss' && post.deleted) {
+				// The report may be the only reason the thread is still visible to an admin.
+				router.replace(href(FORUM_BASE + '?filter=reported'));
+				return;
+			}
 			if (body.action === 'delete' || body.action === 'erase_account') {
 				setEditing(false);
 				if (mine) {
@@ -117,7 +122,7 @@ function Message({ thread, post, writable, refresh }: { thread: Thread; post: Po
 				<Copy path={postPath(thread.id, post.id)} />
 				{writable && visible && account && !mine && <button disabled={sent} aria-expanded={reporting}
 					onClick={() => setReporting(!reporting)}>{sent ? d.reportSent : d.report}</button>}
-				{writable && mine && (visible || admin) && <DeletePost post={post} change={change} />}
+				{writable && mine && !post.deleted && (visible || admin) && <DeletePost post={post} change={change} admin={!!admin} />}
 			</fieldset>
 			{reporting && writable && visible && <ReportForm post={post} pending={pending} cancel={() => setReporting(false)} change={change} />}
 			{admin && <Moderation thread={thread} post={post} mine={mine} pending={pending} change={change} />}

@@ -1,9 +1,10 @@
-import { liveDirectory } from './api';
-import { readForumMode, type ForumMode } from './forum-status';
+import { cache } from 'react';
+import { requestForumMode, type ForumMode } from './forum-status';
 
 export type { ForumMode } from './forum-status';
 
-/** liveDirectory uses React cache within a render and disables caching between requests. */
-export async function forumMode(): Promise<ForumMode> {
-	return readForumMode(liveDirectory());
-}
+/** Forum routes and their metadata share a single check within each server render. */
+export const forumMode = cache(async (): Promise<ForumMode> => {
+	const root = process.env.CALCITE_DIRECTORY_URL?.trim().replace(/\/+$/, '');
+	return root ? requestForumMode(root) : 'off';
+});

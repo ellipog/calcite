@@ -8,7 +8,7 @@ import { STORE_EN, type StoreDict } from '@/lib/i18n/store-en';
 import { session, type Session } from '@/lib/store/admin';
 import type { ForumMode } from '@/lib/store/forum-mode';
 import type { Category } from '@/lib/store/listing';
-import { ForumModeContext } from './forum-visibility';
+import { ForumModeContext, useForumMode } from './forum-visibility';
 
 interface StoreData {
 	d: StoreDict;
@@ -28,7 +28,8 @@ export const useStoreAccount = () => useContext(AccountContext);
 
 type StoreProviderProps = Pick<StoreData, 'd' | 'categories'> & Partial<StoreData> & { forumMode?: ForumMode; children?: ReactNode };
 
-export function StoreProvider({ children, asOf = '1970-01-01', names = {}, forum = FORUM_EN, forumMode = 'off', ...value }: StoreProviderProps) {
+export function StoreProvider({ children, asOf = '1970-01-01', names = {}, forum = FORUM_EN, forumMode, ...value }: StoreProviderProps) {
+	const mode = useForumMode(forumMode);
 	const [account, setAccount] = useState<Session | null | undefined>(undefined);
 	useEffect(() => {
 		let live = true;
@@ -40,7 +41,7 @@ export function StoreProvider({ children, asOf = '1970-01-01', names = {}, forum
 	}, []);
 	return (
 		<StoreContext.Provider value={{ ...value, forum, asOf, names }}>
-			<ForumModeContext.Provider value={forumMode}>
+			<ForumModeContext.Provider value={mode}>
 				<AccountContext.Provider value={account}>{children}</AccountContext.Provider>
 			</ForumModeContext.Provider>
 		</StoreContext.Provider>

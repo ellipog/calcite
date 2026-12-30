@@ -84,9 +84,10 @@ export function forumError(d: ForumDict, error: unknown, reading = false, intl?:
 			case 403: return d.forbidden;
 			case 404: return d.missing;
 			case 409: return d.changed;
-			case 429: return error.retryAt
-				? d.tooFast + ' ' + error.retryAt.toLocaleString(intl, { dateStyle: 'short', timeStyle: 'medium' })
-				: d.tooFast;
+			case 429: {
+				const message = error.code === 'forum_full' ? d.forumFull : d.tooFast;
+				return error.retryAt ? message + ' ' + error.retryAt.toLocaleString(intl, { dateStyle: 'short', timeStyle: 'medium' }) : message;
+			}
 		}
 	}
 	return reading ? d.unavailable : d.failed;

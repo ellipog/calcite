@@ -3,7 +3,7 @@
 /// the service supplies accounts, administrator privileges and the time.
 module directory.forum
 
-import directory.forum_limits.{body_ok, charge, erase_limits, prepare_limits}
+import directory.forum_limits.{body_ok, charge_change, charge_post, erase_limits, prepare_limits}
 import directory.live_db.{LiveDb}
 import directory.logins.{Logins}
 import plugin.directory_canonical.{SAFE_INTEGER}
@@ -47,6 +47,7 @@ pub enum ForumResult {
     Forbidden
     Conflict
     Limited(i64)
+    Full(i64)
     Busy
 }
 
@@ -100,6 +101,8 @@ pub fn prepare_forum(db: Database) ! SqliteError {
             post INTEGER NOT NULL REFERENCES forum_posts(id),
             provider TEXT NOT NULL,
             account TEXT NOT NULL,
+            deleted_provider TEXT,
+            deleted_account TEXT,
             at INTEGER NOT NULL,
             reason TEXT NOT NULL,
             body TEXT NOT NULL,
@@ -128,6 +131,15 @@ pub fn prepare_forum(db: Database) ! SqliteError {
             INSERT INTO forum_search(forum_search) VALUES('rebuild');
             "#)
     }
+    // Only an unresolved report needs the identity of a post's former author. Keeping it on
+    // the evidence itself lets dismissal or erasure remove both in the same statement.
+    if try db.query_one("SELECT 1 FROM pragma_table_info('forum_reports') WHERE name='deleted_provider'") == none {
+        try db.execute_script(#"
+            ALTER TABLE forum_reports ADD COLUMN deleted_provider TEXT;
+            ALTER TABLE forum_reports ADD COLUMN deleted_account TEXT;
+            "#)
+    }
+    try db.execute_script("CREATE INDEX IF NOT EXISTS forum_reports_deleted ON forum_reports(deleted_provider,deleted_account) WHERE deleted_account IS NOT NULL;")
     // Remove old trigrams at update/delete time as well as erasing the underlying table cells.
     try db.execute_script("INSERT INTO forum_search(forum_search,rank) VALUES('secure-delete',1); COMMIT;")
     try prepare_limits(db)
@@ -186,6 +198,19 @@ fn valid_target(plugin: String, version: String, area: String) -> bool {
 // The same test as the catalog's listing, including on reads of a thread by ID.
 const LISTED: str = "(t.plugin='' OR EXISTS(SELECT 1 FROM reviews r WHERE r.id=t.plugin AND r.published=1 AND r.revoked_at IS NULL AND (t.version='' OR r.release=t.version)))"
 
+// Leave a deleted opener in view only for surviving replies. Moderators must also be able to
+// reach an open report when the last remaining post in a thread has been deleted.
+fn thread_present(moderating: bool) -> str {
+    if moderating {
+        return #"
+            (p.deleted=0 OR EXISTS(SELECT 1 FROM forum_reports WHERE post=t.id)
+             OR EXISTS(SELECT 1 FROM forum_posts f WHERE f.thread=t.id AND
+                (f.deleted=0 OR EXISTS(SELECT 1 FROM forum_reports WHERE post=f.id))))
+            "#
+    }
+    return "(p.deleted=0 OR EXISTS(SELECT 1 FROM forum_posts WHERE thread=t.id AND deleted=0 AND hidden=0))"
+}
+
 // The first nine columns of either a reply or a thread.
 const POST: str = #"
     p.id,p.provider,p.account,p.body,p.created,p.edited,p.hidden,
@@ -195,7 +220,8 @@ const POST: str = #"
 const THREAD: str = #"
     t.area,t.plugin,t.version,t.kind,t.title,t.activity,accepted.id,
     (SELECT created FROM forum_posts WHERE id=t.activity),
-    (SELECT count(*) FROM forum_posts WHERE thread=t.id AND deleted=0 AND (hidden=0 OR ?3)),
+    (SELECT count(*) FROM forum_posts f WHERE f.thread=t.id AND (f.hidden=0 OR ?3)
+        AND (f.deleted=0 OR (?3 AND EXISTS(SELECT 1 FROM forum_reports WHERE post=f.id)))),
     (SELECT count(*) FROM forum_marks WHERE thread=t.id AND mark='vote'),
     EXISTS(SELECT 1 FROM forum_marks WHERE thread=t.id AND mark='vote' AND provider=?1 AND account=?2),
     EXISTS(SELECT 1 FROM forum_marks WHERE thread=t.id AND mark='follow' AND provider=?1 AND account=?2),
@@ -253,8 +279,19 @@ fn evidence(db: LiveDb, post: Value, out: mut LinkedMap<String, Json>) ! SqliteE
     out.insert(String("reports"), Json.Array(reports))
 }
 
+// Called only for moderation. The public post itself no longer names anyone.
+fn deleted_author(db: LiveDb, post: Value) -> Owner? ! SqliteError {
+    let row = try db.query_one("SELECT deleted_provider,deleted_account FROM forum_reports WHERE post=? LIMIT 1", [post.copy()]) else return none
+    let provider = row[0].as_text() else return none
+    let account = row[1].as_text() else return none
+    return some(Owner { provider: provider, account: account })
+}
+
 fn post_json(db: LiveDb, row: List<Value>, logins: Logins?, request: ForumRequest, thread: bool) -> Json ! SqliteError {
-    let author = Owner { provider: row[1].as_text() ?? String(), account: row[2].as_text() ?? String() }
+    var author = Owner { provider: row[1].as_text() ?? String(), account: row[2].as_text() ?? String() }
+    if request.admin and row[8].as_int() == some(1) {
+        if let retained = try deleted_author(db, row[0]) { author = retained.copy() }
+    }
     var out = LinkedMap<String, Json>()
     out.insert(String("id"), number(row[0]))
     out.insert(String("author"), try account_json(author, logins))
@@ -362,7 +399,7 @@ fn read_page(db: LiveDb, logins: Logins?, request: ForumRequest) -> ForumResult 
         "hidden" => "CASE WHEN p.hidden=1 THEN t.id ELSE (SELECT min(id) FROM forum_posts WHERE thread=t.id AND hidden=1) END",
         _ => "NULL",
     }
-    let select = "SELECT {POST},{THREAD},{archive},{focus} FROM forum_threads t {index} JOIN forum_posts p ON p.id=t.id LEFT JOIN owners o ON o.id=t.plugin LEFT JOIN forum_posts accepted ON accepted.id=t.solution AND accepted.hidden=0 AND accepted.deleted=0 WHERE (p.hidden=0 OR ?3) AND {visibility} AND (p.deleted=0 OR EXISTS(SELECT 1 FROM forum_posts WHERE thread=t.id AND deleted=0 AND (hidden=0 OR ?3)))"
+    let select = "SELECT {POST},{THREAD},{archive},{focus} FROM forum_threads t {index} JOIN forum_posts p ON p.id=t.id LEFT JOIN owners o ON o.id=t.plugin LEFT JOIN forum_posts accepted ON accepted.id=t.solution AND accepted.hidden=0 AND accepted.deleted=0 WHERE (p.hidden=0 OR ?3) AND {visibility} AND {thread_present(request.admin)}"
     var sql = String()
     if not list {
         if not q.plugin.is_empty() or not q.kind.is_empty() or not q.area.is_empty() or not q.filter.is_empty() or not q.q.is_empty() {
@@ -372,7 +409,7 @@ fn read_page(db: LiveDb, logins: Logins?, request: ForumRequest) -> ForumResult 
         let rows = try db.bounded_query("{select} AND t.id=?4", args.copy(), READ_MS) else return ForumResult.Busy
         if rows.is_empty() { return ForumResult.Missing }
         out.insert(String("thread"), try post_json(db, rows[0], logins, request, true))
-        sql = "SELECT {POST} FROM forum_posts p JOIN forum_threads t ON t.id=p.thread LEFT JOIN owners o ON o.id=t.plugin WHERE p.thread=?4 AND p.id>?5 AND p.deleted=0 AND (p.hidden=0 OR ?3) ORDER BY p.id"
+        sql = "SELECT {POST} FROM forum_posts p JOIN forum_threads t ON t.id=p.thread LEFT JOIN owners o ON o.id=t.plugin WHERE p.thread=?4 AND p.id>?5 AND (p.deleted=0 OR (?3 AND EXISTS(SELECT 1 FROM forum_reports WHERE post=p.id))) AND (p.hidden=0 OR ?3) ORDER BY p.id"
         args.push(Value.Int(after))
     } else {
         sql = "{select} AND t.activity < ?4"
@@ -456,7 +493,7 @@ fn answer(name: str, value: own Json) -> ForumResult {
 // the account has reached its limit.
 fn finish(db: LiveDb, who: Owner, now: i64, changed: bool) -> ForumResult ! SqliteError {
     if changed {
-        if let retry = try charge(db, who, now, false) { return ForumResult.Limited(retry) }
+        if let retry = try charge_change(db, who, now) { return ForumResult.Limited(retry) }
     }
     return answer("changed", Json.Bool(changed))
 }
@@ -504,7 +541,9 @@ fn create(db: LiveDb, request: ForumRequest, who: Owner, doc: Json) -> ForumResu
     if try db.query_one("SELECT 1 FROM forum_posts WHERE provider='' AND account='' AND nonce=?", [Value.Text(erased_nonce(who, nonce))]) != none {
         return ForumResult.Conflict
     }
-    if let retry = try charge(db, who, request.now, true) { return ForumResult.Limited(retry) }
+    if let retry = try charge_post(db, who, request.now, request.admin) {
+        return if retry.shared { ForumResult.Full(retry.seconds) } else { ForumResult.Limited(retry.seconds) }
+    }
     let parent = if root { Value.Null } else { Value.Int(request.thread) }
     _ = try db.execute("INSERT INTO forum_posts(thread,provider,account,nonce,digest,body,created) VALUES(?,?,?,?,?,?,?)",
         [parent, Value.Text(who.provider.copy()), Value.Text(who.account.copy()), Value.Text(nonce), Value.Text(digest), Value.Text(body.copy()), Value.Int(request.now)])
@@ -543,9 +582,9 @@ fn hide_all(db: LiveDb, author: Owner) -> ForumResult ! SqliteError {
     return answer("changed", Json.Bool(changed > 0))
 }
 
-// Keep the position of a deleted opener for surviving replies. A reply has no children, so a
-// deleted one is never shown. Remove its copies in report snapshots and the full-text index.
-fn erase(db: LiveDb, author: Owner, post: i64, all: bool) -> ForumResult ! SqliteError {
+// Always redact the post and remove it from search. Authors cannot dismiss their own reports.
+// Moderators can erase the snapshots too, even if the public post has already gone.
+fn erase(db: LiveDb, author: Owner, post: i64, all: bool, keep_reports: bool = false) -> ForumResult ! SqliteError {
     var args = identity(author)
     var clause = String()
     if not all {
@@ -559,7 +598,12 @@ fn erase(db: LiveDb, author: Owner, post: i64, all: bool) -> ForumResult ! Sqlit
         let thread = row[1].as_int() ?? id
         let nonce = row[2].as_text() else fail SqliteError { code: 11, message: String("missing forum post nonce") }
         _ = try db.execute("DELETE FROM forum_search WHERE rowid=?", [Value.Int(id)])
-        _ = try db.execute("DELETE FROM forum_reports WHERE post=?", [Value.Int(id)])
+        if keep_reports {
+            _ = try db.execute("UPDATE forum_reports SET deleted_provider=?,deleted_account=? WHERE post=?",
+                [Value.Text(author.provider.copy()), Value.Text(author.account.copy()), Value.Int(id)])
+        } else {
+            _ = try db.execute("DELETE FROM forum_reports WHERE post=?", [Value.Int(id)])
+        }
         _ = try db.execute(#"
             UPDATE forum_posts SET provider='',account='',nonce=?,digest='',body='',edited=NULL,
                 hidden=CASE WHEN thread IS NULL THEN hidden ELSE 0 END,deleted=1 WHERE id=?
@@ -582,7 +626,7 @@ fn erase(db: LiveDb, author: Owner, post: i64, all: bool) -> ForumResult ! Sqlit
     var changed = not rows.is_empty()
     if all {
         let marks = try db.execute("DELETE FROM forum_marks WHERE provider=? AND account=?", identity(author))
-        let reports = try db.execute("DELETE FROM forum_reports WHERE provider=? AND account=?", identity(author))
+        let reports = try db.execute("DELETE FROM forum_reports WHERE (provider=?1 AND account=?2) OR (deleted_provider=?1 AND deleted_account=?2)", identity(author))
         // A moderation block is independent of content. Erasure must not silently unblock
         // a spammer. Only an explicit unblock removes that record from the admin queue.
         let limits = try erase_limits(db, author)
@@ -609,7 +653,7 @@ fn report(db: LiveDb, request: ForumRequest, who: Owner, post: i64, reason: Stri
         LEFT JOIN forum_threads t ON t.id=p.id WHERE p.id=? ON CONFLICT DO NOTHING
         "#, [Value.Text(who.provider.copy()), Value.Text(who.account.copy()), Value.Int(request.now), Value.Text(why), Value.Int(post)])
     if added == 0 { return answer("changed", Json.Bool(false)) }
-    if let retry = try charge(db, who, request.now, false) { return ForumResult.Limited(retry) }
+    if let retry = try charge_change(db, who, request.now) { return ForumResult.Limited(retry) }
     let row = try db.query_one("SELECT count(*) FROM forum_reports WHERE post=?", [Value.Int(post)]) else fail SqliteError { code: 11, message: String("missing forum report count") }
     var event = LinkedMap<String, Json>()
     event.insert(String("thread"), Json.Int(request.thread))
@@ -623,7 +667,7 @@ fn write(db: LiveDb, request: ForumRequest, who: Owner, doc: Json) -> ForumResul
     if try blocked(db, who) { return ForumResult.Forbidden }
     let action = field(doc, "action") else return ForumResult.Invalid
     if request.thread == 0 {
-        if action != "unblock" and action != "erase_account" { return try create(db, request, who, doc) }
+        if action != "block" and action != "unblock" and action != "erase_account" { return try create(db, request, who, doc) }
         if not request.admin { return ForumResult.Forbidden }
         if not only(doc, ["action", "provider", "account_id"]) { return ForumResult.Invalid }
         let provider = field(doc, "provider") else return ForumResult.Invalid
@@ -634,7 +678,7 @@ fn write(db: LiveDb, request: ForumRequest, who: Owner, doc: Json) -> ForumResul
             if protected_account(request, target) { return ForumResult.Forbidden }
             return try erase(db, target, 0, true)
         }
-        return try block(db, request, target, false)
+        return try block(db, request, target, action == "block")
     }
     let admin_only = action == "moderate" or action == "dismiss" or action == "block" or action == "hide_all" or action == "lock" or action == "erase_account"
     if admin_only and not request.admin { return ForumResult.Forbidden }
@@ -642,8 +686,8 @@ fn write(db: LiveDb, request: ForumRequest, who: Owner, doc: Json) -> ForumResul
     let thread = try db.query_one(#"
         SELECT p.provider,p.account,p.hidden,t.kind,t.plugin,t.version,t.title,t.locked,#{LISTED}
         FROM forum_threads t JOIN forum_posts p ON p.id=t.id
-        WHERE t.id=?1 AND (p.deleted=0 OR EXISTS(SELECT 1 FROM forum_posts WHERE thread=t.id AND deleted=0 AND (hidden=0 OR ?2)))
-        "#, [Value.Int(request.thread), Value.Int(if moderating { 1 } else { 0 })]) else return ForumResult.Missing
+        WHERE t.id=? AND #{thread_present(moderating)}
+        "#, [Value.Int(request.thread)]) else return ForumResult.Missing
     if not moderating and (thread[2].as_int() != some(0) or thread[8].as_int() != some(1)) { return ForumResult.Missing }
     if (action == "reply" or action == "edit") and thread[7].as_int() == some(1) { return ForumResult.Forbidden }
     if action == "reply" { return try create(db, request, who, doc) }
@@ -665,8 +709,16 @@ fn write(db: LiveDb, request: ForumRequest, who: Owner, doc: Json) -> ForumResul
     if post < 1 or post > SAFE_INTEGER { return ForumResult.Invalid }
     let row = try db.query_one("SELECT provider,account,hidden,body,deleted FROM forum_posts WHERE id=? AND COALESCE(thread,id)=?", [Value.Int(post), Value.Int(request.thread)]) else return ForumResult.Missing
     if not moderating and row[2].as_int() != some(0) { return ForumResult.Missing }
-    if row[4].as_int() != some(0) and (action != "moderate" or post != request.thread) { return ForumResult.Missing }
-    let author = Owner { provider: row[0].as_text() ?? String(), account: row[1].as_text() ?? String() }
+    var author = Owner { provider: row[0].as_text() ?? String(), account: row[1].as_text() ?? String() }
+    if row[4].as_int() != some(0) {
+        if not moderating { return ForumResult.Missing }
+        if action == "moderate" {
+            if post != request.thread { return ForumResult.Missing }
+        } else {
+            let retained = try deleted_author(db, Value.Int(post)) else return ForumResult.Missing
+            author = retained.copy()
+        }
+    }
     if (action == "hide_all" or action == "erase_account") and protected_account(request, author) { return ForumResult.Forbidden }
     let own_post = author == who
     var changed: usize = 0
@@ -684,9 +736,13 @@ fn write(db: LiveDb, request: ForumRequest, who: Owner, doc: Json) -> ForumResul
             if not only(doc, ["action", "post"]) { return ForumResult.Invalid }
             if not request.admin {
                 if not own_post { return ForumResult.Forbidden }
-                if let retry = try charge(db, who, request.now, false) { return ForumResult.Limited(retry) }
+                if let retry = try charge_change(db, who, request.now) { return ForumResult.Limited(retry) }
             }
-            return try erase(db, author, post, action == "erase_account")
+            if action == "delete" and row[4].as_int() == some(1) {
+                let removed = try db.execute("DELETE FROM forum_reports WHERE post=?", [Value.Int(post)])
+                return answer("changed", Json.Bool(removed > 0))
+            }
+            return try erase(db, author, post, action == "erase_account", keep_reports: not request.admin)
         },
         "edit" => {
             if not only(doc, ["action", "post", "original", "body"]) { return ForumResult.Invalid }
@@ -698,7 +754,7 @@ fn write(db: LiveDb, request: ForumRequest, who: Owner, doc: Json) -> ForumResul
             let prior = row[3].as_text() ?? String()
             if prior == body { return answer("changed", Json.Bool(false)) }
             if original != prior { return ForumResult.Conflict }
-            if let retry = try charge(db, who, request.now, false) { return ForumResult.Limited(retry) }
+            if let retry = try charge_change(db, who, request.now) { return ForumResult.Limited(retry) }
             _ = try db.execute("UPDATE forum_posts SET body=?,edited=? WHERE id=?", [Value.Text(body.copy()), Value.Int(request.now), Value.Int(post)])
             let prefix = if request.thread == post { "{thread[4].as_text() ?? String()}\n{thread[5].as_text() ?? String()}\n{thread[6].as_text() ?? String()}\n" } else { String() }
             try index_post(db, post, "{prefix}{body}")

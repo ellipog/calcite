@@ -5,7 +5,7 @@ import { SearchParamsContext } from 'next/dist/shared/lib/hooks-client-context.s
 import type { ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { StoreProvider } from '@/components/store/context';
-import { Forum, PluginDiscussions, ThreadRow } from '@/components/store/forum';
+import { Forum, ModerateAccount, PluginDiscussions, ThreadRow } from '@/components/store/forum';
 import { Evidence, Moderation, ReportForm } from '@/components/store/forum-moderation';
 import { Editor } from '@/components/store/forum-editor';
 import { FORUM_EN as d } from '@/lib/i18n/forum-en';
@@ -122,4 +122,21 @@ test('deleted openers keep thread controls, protected authors have no account ac
 	}
 	assert.ok(!menu({ deleted: true }).includes(d.deletePost));
 	assert.ok(menu({ blocked: true }).includes(d.unblock));
+});
+
+test('a reported deletion identifies the author to admins until the report is dismissed', () => {
+	const post = { ...thread, deleted: true, reported: true, report_count: 1 };
+	const row = render(<ThreadRow thread={post} />);
+	assert.ok(row.includes(d.deleted) && row.includes(d.reportedBadge) && row.includes('author #5'));
+	const controls = render(<Moderation post={post} thread={post} mine={false} pending={false} change={() => {}} />);
+	for (const label of [d.dismiss, d.block, d.hideAll, d.eraseAccount]) assert.ok(controls.includes(label));
+	const anonymous = render(<ThreadRow thread={{ ...post, reported: false }} />);
+	assert.ok(!anonymous.includes('author #5'));
+	assert.ok(!anonymous.includes(d.reportedBadge));
+});
+
+test('the ID form asks which account to moderate before offering actions', () => {
+	const html = render(<ModerateAccount account={{ ...account, admin: true }} reload={() => {}} />);
+	assert.ok(html.includes(d.manageAccount) && html.includes(d.accountId));
+	assert.ok(!html.includes(d.eraseAccount) && !html.includes(d.block));
 });

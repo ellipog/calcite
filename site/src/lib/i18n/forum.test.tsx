@@ -34,6 +34,11 @@ test('forum translations preserve posting limits and distinguish replies, drafts
 		assert.notEqual(d.reportedBadge, d.reported, locale);
 		assert.notEqual(d.confirmHide, d.confirmHideAll, locale);
 		assert.notEqual(d.confirmDelete, d.confirmErase, locale);
+		assert.notEqual(d.confirmDelete, d.confirmAuthorDelete, locale);
+		assert.match(d.manageAccount, /GitHub/, locale);
+		assert.notEqual(d.manageAccount, d.eraseAccount, locale);
+		assert.notEqual(d.blockedDone, d.alreadyBlocked, locale);
+		assert.notEqual(d.forumFull, d.tooFast, locale);
 		assert.notEqual(d.block, d.unblock, locale);
 		assert.notEqual(d.lock, d.unlock, locale);
 	}
