@@ -1307,6 +1307,73 @@ fn patched_sections(dir: String) {
     }
 }
 
+// A section as a chunk's save has it: a byte for its blocks, sky light if it has any, and its biomes and
+// height.
+fn real_section(y: u8, block: u8, light: u8?) -> List<u8> {
+    var out: List<u8> = [1, 0, 12]
+    out.extend("block_states".to_bytes())
+    out.push(block)
+    if let value = light {
+        out.extend([7u8, 0, 8])
+        out.extend("SkyLight".to_bytes())
+        out.extend([0u8, 0, 8, 0])
+        for _ in 0..2048 { out.push(value) }
+    }
+    out.extend([1u8, 0, 6])
+    out.extend("biomes".to_bytes())
+    out.extend([1u8, 1, 0, 1])
+    out.extend("Y".to_bytes())
+    out.extend([y, 0])
+    return out
+}
+
+// A chunk of two sections, each with its block and light, saved with its light on or without any.
+fn real_chunk(values: List<(u8, u8)>, lit: bool) -> SectionState {
+    var state = SectionState()
+    for (i, (block, light)) in values.enumerate() {
+        state.sections.insert(u32.wrap(i), real_section(u8.wrap(i), block, if lit { some(light) } else { none }))
+    }
+    if lit {
+        var on: List<u8> = [1, 0, 9]
+        on.extend("isLightOn".to_bytes())
+        on.push(1)
+        state.metadata.insert("isLightOn", on)
+    }
+    return state
+}
+
+// The save without a chunk's light has only its changed section to give, and so has the one with it that
+// comes next. What's read in between has no light, also after a crash.
+fn old_light_is_kept_but_not_read(dir: String) {
+    var w = open_world(dir, "old-light", by_section: true)
+    var chunks = w.stores.take(RecordKind.Chunk)!
+    var direct = w.stores.checkpoint()!
+    var lines = List<Entry>()
+    let times = moments(4)
+    let saves = [
+        real_chunk([(1, 5), (2, 6)], true),
+        real_chunk([(1, 5), (3, 6)], true),
+        real_chunk([(1, 5), (4, 6)], false),
+        real_chunk([(1, 5), (4, 7)], true),
+    ]
+    for (i, save) in saves.enumerate() {
+        check(direct.write_batch(RecordKind.Chunk, [(at(3), Contents.Sections(save.copy()))], mut lines, [some(times[i])]) == [Checkpointed.Saved], "save {i} of the chunk failed: {lines}")
+        let journal = w.source.snapshot(w.id)!
+        check(journal.len() == i + 1, "the journal has {journal.len()} saves after save {i}")
+        let entry = journal[i].sections.copy()!
+        if i > 0 { check(not entry.snapshot and entry.sections.len() == 1 and entry.sections[0].0 == 1, "save {i} has {entry.sections.len()} sections") }
+        if i == 2 {
+            let kept = w.provider.sections_of(3)!
+            check(kept.metadata.contains("calcite:old_light") and not kept.metadata.contains("isLightOn"), "the old light isn't marked")
+            check(kept.sections[1] == real_section(1, 4, some(6)), "the changed section lost its old light")
+        }
+        let got = chunks.read(at(3), mut lines)!!
+        check("{got}".contains("SkyLight") == (i != 2), "after save {i} the chunk reads as {got}")
+    }
+    holds_chunk(w.provider, 3, saves[3].copy(), "the last save")
+    check(chunks.close() == none and w.close() == none, "the store didn't close")
+}
+
 // A store let go of for a hot restart that's taken back asks again: the new process may have saved.
 fn asks_again_after_a_drain(dir: String) {
     var w = open_world(dir, "drained", by_section: true)
@@ -4818,6 +4885,7 @@ pub fn main() {
     duplicate_entity_save(dir)
     edited_sections_without_a_read(dir)
     patched_sections(dir)
+    old_light_is_kept_but_not_read(dir)
     changed_since_it_was_known(dir)
     first_saves_without_a_read(dir)
     first_saves_by_region(dir)

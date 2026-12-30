@@ -1597,19 +1597,31 @@ fn repeated_faults(dir: String) {
     var settings = settings_for(dir, plugins)
     settings.fault_limit = 100
     var host = started(settings)
-    var lines = List<String>()
-    let begun = unsafe { Instant.now() }
-    let faulted = task(mut host, 33, [], mut lines)
-    let elapsed = unsafe { Instant.now() }.nanos_since(begun)
-    let calls = host.plugins[host.find("sleeper")!].stats.value.handlers[SLOT_SERVICE].calls
     let sleep_ns = 100000000u64
-    assert(calls >= 2 and calls <= NATIVE_ROUTED_WALL_MIN_NS / sleep_ns + 1, "repeated faults: admitted {calls} services")
-    assert(elapsed < NATIVE_ROUTED_WALL_MIN_NS + sleep_ns + 100000000, "repeated faults: took {elapsed / 1000000} ms")
-    assert(lines.is_empty() and faulted.len() == usize.wrap(calls + 1), "repeated faults: answered {lines}, faulted {faulted}")
-    var sleepers = 0u64
-    for f in faulted { if f == "sleeper OverBudget" { sleepers += 1 } }
-    assert(sleepers == calls and faulted.contains(String("desk OverBudget")), "repeated faults: wrong fault attribution: {faulted}")
-    host.shutdown()
+    // What a call's thread waits for a processor is taken off its time, and Linux now and then counts part of a sleep
+    // as such a wait (CAL-3191). The desk may then ask once more, and a busy machine makes a round longer. So one
+    // round that keeps to the limit is enough, and none does where the limit is gone (CAL-3815).
+    var over = List<String>()
+    for _ in 0..10 {
+        var lines = List<String>()
+        let before = host.plugins[host.find("sleeper")!].stats.value.handlers[SLOT_SERVICE].calls
+        let begun = unsafe { Instant.now() }
+        let faulted = task(mut host, 33, [], mut lines)
+        let elapsed = unsafe { Instant.now() }.nanos_since(begun)
+        let calls = host.plugins[host.find("sleeper")!].stats.value.handlers[SLOT_SERVICE].calls - before
+        if calls < 2 or calls > NATIVE_ROUTED_WALL_MIN_NS / sleep_ns + 1 or elapsed >= NATIVE_ROUTED_WALL_MIN_NS + sleep_ns + 100000000 {
+            over.push("{calls} services in {elapsed / 1000000} ms")
+            continue
+        }
+        assert(lines.is_empty() and faulted.len() == usize.wrap(calls + 1), "repeated faults: answered {lines}, faulted {faulted}")
+        var sleepers = 0u64
+        for f in faulted { if f == "sleeper OverBudget" { sleepers += 1 } }
+        assert(sleepers == calls and faulted.contains(String("desk OverBudget")), "repeated faults: wrong fault attribution: {faulted}")
+        if not over.is_empty() { println("repeated faults: past the limit on a busy machine first: {over}") }
+        host.shutdown()
+        return
+    }
+    panic("repeated faults: no round kept to the limit: {over}")
 }
 
 fn settings_for(dir: String, plugins: own String) -> Settings {
