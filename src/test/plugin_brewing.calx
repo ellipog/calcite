@@ -24,15 +24,16 @@ import world.menu.{count_of}
 import world.modes.{Difficulty, GameType}
 
 const KETTLE: str = #"
-import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED, World}
-import calcite.{REGISTRY_MOB_EFFECT, REGISTRY_POTION, STATUS_BAD_HANDLE}
+import calcite.{AbiError, BlockPos, LOG_LEVEL_INFO, REGISTRY_MOB_EFFECT, REGISTRY_POTION, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_DENIED, STATUS_OUT_OF_REGION, World}
 import calcite.attrs.{Priority, on, plugin}
-import calcite.items.{ItemEffect}
-import calcite.status_effects.{Category, EffectType, effect, potion_effects}
+import calcite.brewing_stands.{BrewingStand}
+import calcite.items.{ItemEffect, new_item}
 import calcite.kit.{Event, to_bytes}
+import calcite.potions.{PotionContents, potion_of}
+import calcite.status_effects.{Category, EffectType, effect, potion_effects}
 import std.nbt.{Tag}
 
-@plugin(id: "kettle", api: "1.103")
+@plugin(id: "kettle", api: "1.145")
 pub struct Kettle {
     heat: Heat
     batch: Batch
@@ -92,12 +93,113 @@ fn read_effects(ctx: RegionCtx) ! AbiError {
     assert(bad.code == STATUS_BAD_HANDLE and large.code == STATUS_BAD_ARGUMENT and negative.code == STATUS_BAD_ARGUMENT)
 }
 
+fn reject_stand(bytes: List<u8>, code: i32) {
+    let err(problem) = BrewingStand.decode(bytes) else panic("accepted bad stand")
+    assert(problem.code == code)
+}
+
+fn stand_checks(ctx: RegionCtx, e: Event) ! AbiError {
+    var tags = LinkedMap<String, Tag>()
+    reject_stand(to_bytes(Tag.Compound(tags.copy())), STATUS_BAD_LAYOUT)
+    tags.insert(String("id"), Tag.String(String("minecraft:chest")))
+    reject_stand(to_bytes(Tag.Compound(tags.copy())), STATUS_BAD_ARGUMENT)
+    tags.insert(String("id"), Tag.String(String("minecraft:brewing_stand")))
+    tags.insert(String("future"), Tag.IntArray([1, 2]))
+    let empty = try BrewingStand.decode(to_bytes(Tag.Compound(tags.copy())))
+    assert(empty.ticks_left == 0 and empty.total_ticks == 400 and empty.fuel == 0 and empty.total_fuel == 20)
+
+    tags.insert(String("BrewTime"), Tag.Short(71))
+    tags.insert(String("Fuel"), Tag.Byte(4))
+    tags.insert(String("total_brew_time"), Tag.Int(120))
+    tags.insert(String("total_fuel"), Tag.Long(4294967307i64))
+    let saved = try BrewingStand.decode(to_bytes(Tag.Compound(tags.copy())))
+    assert(saved.ticks_left == 71 and saved.total_ticks == 120 and saved.fuel == 4 and saved.total_fuel == 11)
+    tags.insert(String("BrewTime"), Tag.Float(9.75f32))
+    tags.insert(String("Fuel"), Tag.Double(-0.5))
+    var bytes = to_bytes(Tag.Compound(tags.copy()))
+    let rounded = try BrewingStand.decode(bytes)
+    assert(rounded.ticks_left == 9 and rounded.fuel == -1)
+    bytes.push(0)
+    reject_stand(bytes, STATUS_BAD_LAYOUT)
+    tags.insert(String("Fuel"), Tag.String(String("4")))
+    reject_stand(to_bytes(Tag.Compound(tags)), STATUS_BAD_LAYOUT)
+    reject_stand(String("x").repeat(1048577).to_bytes(), STATUS_BUDGET_EXCEEDED)
+
+    let other = Event { id: 0, fields: e.fields.copy() }
+    let err(unrelated) = BrewingStand.from_event(ctx, other) else panic("read an unrelated event")
+    assert(unrelated.code == STATUS_BAD_ARGUMENT)
+    let missing = Event { id: e.id, fields: LinkedMap<String, Tag>() }
+    let err(absent) = BrewingStand.from_event(ctx, missing) else panic("accepted a missing world")
+    assert(absent.code == STATUS_BAD_LAYOUT)
+    var fields = e.fields.copy()
+    fields.insert(String("pos"), Tag.IntArray([0, 1]))
+    let err(short) = BrewingStand.from_event(ctx, Event { id: e.id, fields }) else panic("accepted a short position")
+    assert(short.code == STATUS_BAD_LAYOUT)
+    let nether = try ctx.world_by_name(String("minecraft:the_nether"))
+    let err(foreign) = BrewingStand.read(ctx, nether, BlockPos { y: 64 }) else panic("read another dimension")
+    assert(foreign.code == STATUS_OUT_OF_REGION)
+}
+
+fn check_doses(ctx: RegionCtx) ! AbiError {
+    let bad = AbiError { code: -1 }
+    assert((try potion_of(ctx, [])) == none)
+    let stick = try new_item("stick")
+    assert((try potion_of(ctx, try stick.build(ctx))) == none)
+    let err(malformed) = ctx.item_potion([10u8]) else fail bad
+    assert(malformed.code == STATUS_BAD_LAYOUT)
+    let err(wrong) = ctx.item_potion(to_bytes(Tag.Int(0))) else fail bad
+    assert(wrong.code == STATUS_BAD_ARGUMENT)
+
+    let water = try potion_of(ctx, to_bytes(bottle("water"))) else fail bad
+    assert(water.contents.base == some(String("minecraft:water")) and water.effects().is_empty())
+    assert(water.color == -13083194 and water.contents.custom_color == none)
+    var arrow = try new_item("tipped_arrow")
+    try PotionContents {}.apply(mut arrow)
+    let empty = try potion_of(ctx, try arrow.build(ctx)) else fail bad
+    assert(empty.contents.base == none and empty.effects().is_empty() and empty.color == water.color)
+    var recipe = PotionContents {
+        base: some(String("minecraft:turtle_master")),
+        custom_name: some(String("still")),
+        custom_effects: [
+            ItemEffect { id: "slowness", ticks: -1, amplifier: 255, particles: false, ambient: true },
+            ItemEffect { id: "poison", ticks: 0, particles: false, icon: false },
+        ],
+    }
+    try recipe.apply(mut arrow)
+    try arrow.set("potion_duration_scale", Tag.Float(0.25f32))
+    let saved = try arrow.build(ctx)
+    let info = try potion_of(ctx, saved) else fail bad
+    assert(info.color == -7503130 and info.contents.custom_name == some(String("still")))
+    assert(info.base_effects.len() == 2 and info.contents.custom_effects.len() == 2)
+    let all = info.effects()
+    assert(all.len() == 4 and all[0].id == "minecraft:slowness" and all[0].amplifier == 3)
+    assert(all[1].id == "minecraft:resistance" and all[1].ticks == 400 and all[1].particles)
+    assert(all[2].id == all[0].id and all[2].ticks == -1 and all[2].amplifier == 255)
+    assert(all[2].ambient and not all[2].particles and all[2].icon)
+    assert(all[3].id == "minecraft:poison" and all[3].ticks == 0 and not all[3].icon)
+    var changed = info.contents.copy()
+    changed.custom_color = some(0x12345678)
+    try changed.apply(mut arrow)
+    let painted = try potion_of(ctx, try arrow.build(ctx)) else fail bad
+    assert(painted.color == 0x12345678 and painted.contents.custom_color == some(painted.color))
+    assert(painted.effects().len() == 4 and painted.contents.custom_effects[0].ambient)
+    assert(info.contents.custom_color == none and info.color == -7503130)
+    try arrow.unset("potion_contents")
+    assert((try potion_of(ctx, try arrow.build(ctx))) == none)
+    recipe.custom_effects[0].amplifier = 256
+    let err(invalid) = recipe.apply(mut arrow) else fail bad
+    assert(invalid.code == STATUS_BAD_ARGUMENT and (try potion_of(ctx, try arrow.build(ctx))) == none)
+}
+
 @on("brew_start")
 pub fn heat(ctx: RegionCtx, e: Event) ! AbiError {
     try read_effects(ctx)
     let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
     let Tag.Int(ticks) = e.fields["ticks"] else fail AbiError { code: -1 }
     let Tag.Compound(recipes) = e.fields["recipes"] else fail AbiError { code: -1 }
+    let stand = try BrewingStand.from_event(ctx, e)
+    assert(stand.ticks_left == ticks and stand.total_ticks == ticks)
+    assert(stand.total_fuel == 20 and (stand.fuel == 8 or (pos[0] == 6 and stand.fuel == 7)))
     if let Tag.String(recipe) = recipes.find("0") {
         if recipe == "kettle:infusion" {
             assert((pos[0] == 6 or pos[0] == 14) and ticks == 1 and recipes.len() == 1)
@@ -107,10 +209,15 @@ pub fn heat(ctx: RegionCtx, e: Event) ! AbiError {
     }
     assert(not e.fields.contains("results") and recipes.len() == 2)
     if pos[0] == 12 {
+        try stand_checks(ctx, e)
+        try check_doses(ctx)
         assert(ticks == 4)
         try reject(ctx, "ticks", Tag.Int(0), STATUS_BAD_ARGUMENT)
         try reject(ctx, "ticks", Tag.Int(-1), STATUS_BAD_ARGUMENT)
         try ctx.event_set_field("ticks", to_bytes(Tag.Int(3)))
+        // The saved duration changes only when the start handlers return.
+        let during = try BrewingStand.from_event(ctx, e)
+        assert(during.ticks_left == 4 and during.total_ticks == 4 and during.fuel == 8)
         try reject(ctx, "ticks", Tag.Int(32768), STATUS_BAD_ARGUMENT)
     } else {
         assert(pos[0] == 6 and ticks == 1)
@@ -129,15 +236,24 @@ pub fn batch(ctx: RegionCtx, e: Event) ! AbiError {
     let Tag.Compound(recipes) = e.fields["recipes"] else fail AbiError { code: -1 }
     let Tag.Compound(results) = e.fields["results"] else fail AbiError { code: -1 }
     assert(ticks > 0 and pos[1] == -59 and pos[2] == 0)
+    let stand = try BrewingStand.from_event(ctx, e)
+    assert(stand.ticks_left == 1 and stand.total_ticks == ticks)
     if let Tag.String(recipe) = recipes.find("0") {
         if recipe == "kettle:infusion" {
             assert(ingredient["id"] == Tag.String(String("minecraft:amethyst_shard")))
+            assert(stand.total_fuel == 20)
             assert(inputs.len() == 1 and recipes.len() == 1 and results.len() == 1)
             let Tag.Compound(product) = results["0"] else fail AbiError { code: -1 }
             let Tag.Compound(parts) = product["components"] else fail AbiError { code: -1 }
             let Tag.Compound(contents) = parts["minecraft:potion_contents"] else fail AbiError { code: -1 }
             let Tag.String(base) = contents["potion"] else fail AbiError { code: -1 }
+            // The original saved batch resumes with nine charges. A plugin reload
+            // restarts a refused batch, and the pack reload can restart it again.
+            let fuel = if ticks != 1 { 9 } else if base == "minecraft:swiftness" { 7 } else { 8 }
+            assert(stand.fuel == fuel)
             if base == "minecraft:healing" {
+                let actual = try potion_of(ctx, to_bytes(results["0"])) else fail AbiError { code: -1 }
+                assert(actual.base_effects.len() == 1 and actual.base_effects[0].id == "minecraft:instant_health")
                 if pos[0] == 4 {
                     var edits = results.copy()
                     edits.insert(String("0"), bottle("strong_healing"))
@@ -161,6 +277,14 @@ pub fn batch(ctx: RegionCtx, e: Event) ! AbiError {
     assert(ingredient["id"] == Tag.String(String("minecraft:dragon_breath")))
     try reject(ctx, "ingredient", e.fields["ingredient"], STATUS_DENIED)
     let x = pos[0]
+    let amount = if let Tag.Int(n) = ingredient.find("count") { n } else { 1 }
+    if x == 8 {
+        // The powder is still in its slot. This tick has yet to refill the stand.
+        assert(stand.fuel == 0 and stand.total_fuel == 13)
+    } else {
+        let paid = x == 12 or (x == 6 and amount == 2)
+        assert(stand.fuel == (if paid { 8 } else { 9 }) and stand.total_fuel == 20)
+    }
     let expected = if x == 4 { 3usize } else { 2usize }
     assert(results.len() == expected and recipes.len() == expected)
     for (slot, result) in results {
@@ -194,7 +318,6 @@ pub fn batch(ctx: RegionCtx, e: Event) ! AbiError {
     try reject(ctx, "results", Tag.Compound(extra), STATUS_BAD_ARGUMENT)
     _ = changed.remove("2")
     try reject(ctx, "results", Tag.Compound(changed), STATUS_BAD_ARGUMENT)
-    let amount = if let Tag.Int(n) = ingredient.find("count") { n } else { 1 }
     if x == 6 and amount != 2 {
         var tentative = results.copy()
         tentative.insert(String("2"), bottle("healing"))
@@ -237,7 +360,7 @@ fn check(rig: mut Rig, conditions: String) {
     assert(result.contains("Test passed"), "{conditions} gave {result}")
 }
 
-fn stand(rig: mut Rig, x: i32, ticks: i32, amount: i32, middle: str) {
+fn stand(rig: mut Rig, x: i32, ticks: i32, amount: i32, middle: str, refill: bool = false) {
     let potion = String("id:\"minecraft:splash_potion\",count:1,components:\{\"minecraft:potion_contents\":\{potion:\"minecraft:awkward\"\}\}")
     let other = if middle == "empty" {
         String()
@@ -247,7 +370,9 @@ fn stand(rig: mut Rig, x: i32, ticks: i32, amount: i32, middle: str) {
         "\{Slot:1b,{potion}\},"
     }
     let speed = if x == 12 { 100 } else { 400 }
-    rig.console("setblock {x} -59 0 minecraft:brewing_stand\{BrewTime:{ticks}s,Fuel:9b,speed_multiplier:{speed}.0f,Items:[\{Slot:0b,{potion}\},{other}\{Slot:2b,{potion}\},\{Slot:3b,id:\"minecraft:dragon_breath\",count:{amount}\}]\}")
+    let fuel = if refill { "total_fuel:13" } else { "Fuel:9b" }
+    let powder = if refill { ",\{Slot:4b,id:'minecraft:blaze_powder',count:1\}" } else { "" }
+    rig.console("setblock {x} -59 0 minecraft:brewing_stand\{BrewTime:{ticks}s,{fuel},speed_multiplier:{speed}.0f,Items:[\{Slot:0b,{potion}\},{other}\{Slot:2b,{potion}\},\{Slot:3b,id:\"minecraft:dragon_breath\",count:{amount}\}{powder}]\}")
 }
 
 fn saved(rig: mut Rig, x: i32, time: i32, fuel: i32) -> List<Tag?> {
@@ -341,10 +466,12 @@ fn scene(rig: mut Rig, active: bool) -> List<String> {
 
     // Occupied, unmatched slots are also immutable. With a single reagent
     // the glass bottle stays in slot 3 instead of spawning a drop.
-    stand(mut rig, 8, 1, 1, "glass")
+    // The last tick also refuels an empty stand, after the decision.
+    stand(mut rig, 8, 1, 1, "glass", refill: true)
     rig.tick()
     watch(mut rig, active, mut trace, ["stand 8 outputs 2"])
-    let third = saved(mut rig, 8, 0, 9)
+    let third = saved(mut rig, 8, 0, 20)
+    assert(third[4] == none)
     for i in [0usize, 2usize] { stack(third, i, "lingering_potion", 1, "awkward") }
     stack(third, 1, "glass_bottle")
     stack(third, 3, "glass_bottle")
@@ -575,7 +702,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
-            assert(build_plugin(dir.copy(), "kettle", String(KETTLE), "\"events\"", runtime == "wasm", "1.103"))
+            assert(build_plugin(dir.copy(), "kettle", String(KETTLE), "\"events\"", runtime == "wasm", "1.145"))
         }
         if not published(dir.copy(), publish, runtime) {
             run_child("plugin_brewing", "CALCITE_BREWING_CONTROL", dir.copy(), true)

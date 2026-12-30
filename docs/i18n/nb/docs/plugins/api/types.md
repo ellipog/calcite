@@ -380,7 +380,7 @@ Det serveren kaller en live-instans for, ved siden av kallene alle plugins får.
 | `map_mark_check` | 46 | Et kart noen har i hånden, ble tegnet på nytt der et av pluginens merker er, `checkBanners`. Pluginen kan endre merket med `live_map_mark` eller fjerne det med `live_map_unmark` når det merket sto for, ikke er der lenger. Kallet følger kolonnen av blokker merket ble satt på, og kommer like etter at den er tegnet, for et kart som ikke er låst, i en dimensjon uten tak. Inndata: verdenens handle som en `u64` i little-endian-format, kartets ID som en `i32` i little-endian-format, merkets nøkkel med lengden foran som en `u32` i little-endian-format, og deretter dataene. Ingen svar. |
 | `container_fits` | 60 | `container_may` for en stabel som skal legges inn, spurt én gang for alle plassene: hvilke av dem `container_read` gir, kan stabelen legges i, etter `canPlaceItem` og `canPlaceItemThroughFace`. Inndata er som for `container_read`, og deretter stabelen. Svar med byten 1, og deretter numrene på de plassene som `u32` i little-endian-format i valgfri rekkefølge, eller ingen hvis den ikke kan legges noe sted. Utelat en plass som ikke har rom for den nå, siden ingenting ville gått dit uansett. En hopper spør om dette først, og leser bare beholderen når det finnes en plass. Der blokken ikke er en beholder på den siden, svarer du bare med byten 1. En plugin som svarer med ingenting eller 0, blir fra da av spurt med `container_may` for hver plass i stedet, til instansen starter på nytt. Svar derfor for alle beholderne til pluginen eller for ingen av dem. |
 | `storage_read` | 61 | Instansen til en annen plugin leser ressurslageret til en av pluginens blokker, der definisjonen har `storage`, med `live_storage_read`. Inndata: verdenens handle som `u64`, X, Y og Z som `i32`, blokktilstanden som `u32`, siden som `u32` (6 når ingen er oppgitt) og ressurstypen som `u32` (`StorageKind`), alle i little-endian-format. Svar ingenting når blokken ikke har et lager av den typen på den siden, ellers byten 1 og deretter hver visning med lengden foran som `u32`: lengden på varianten som `u32`, varianten, og mengden og kapasiteten som `i64`. En variant er tom når det ikke er noen ressurs, og alltid for energi. Ellers er den ressursens kjøretids-ID som `u32`, etterfulgt av et navnløst binært NBT-compound hvis den har komponenter. |
-| `storage_move` | 62 | Instansen til en annen plugin legger en ressurs i, eller tar den ut av, en av pluginens blokker der definisjonen har `storage`, med `live_storage_move`. Inndata som for `storage_read`, deretter det meste som skal flyttes som `i64`, 1 for å ta ut eller 0 for å legge inn som `u32`, 1 for bare å simulere eller 0 for å flytte som `u32`, og varianten, alle tall i little-endian-format. Bare samme ressurs med samme komponenter flyttes. Svar mengden som ble flyttet, eller ville blitt flyttet, som `i64`. Endre ingenting når det simuleres. Sjekk først og skriv sist: Kalleren får `not_found` når dette kallet feiler, selv om ressursen alt er flyttet. Sammenlign komponenter som NBT, ikke byte for byte, fordi nøklene kan komme i hvilken som helst rekkefølge. Uten komponenter er det ikke noe compound, og et tomt compound er ugyldig. |
+| `storage_move` | 62 | Instansen til en annen plugin legger en ressurs i, eller tar den ut av, en av pluginens blokker der definisjonen har `storage`, med `live_storage_move`. Inndata som for `storage_read`, deretter det meste som skal flyttes som `i64`, 1 for å ta ut eller 0 for å legge inn som `u32`, 1 for bare å simulere eller 0 for å flytte som `u32`, og varianten, alle tall i little-endian-format. Bare samme ressurs med samme komponenter flyttes. Svar mengden som ble flyttet, eller ville blitt flyttet, som `i64`. Endre ingenting når det simuleres. Sjekk først og skriv sist: Kalleren får `service_failed` når dette kallet feiler, selv om ressursen alt er flyttet. Sammenlign komponenter som NBT, ikke byte for byte, fordi nøklene kan komme i hvilken som helst rekkefølge. Uten komponenter er det ikke noe compound, og et tomt compound er ugyldig. Svar 0 når ingenting flyttes: Manglende svar på en ekte flytting regnes som en feil. |
 
 ### LiveWatch
 
@@ -666,6 +666,17 @@ Hvorfor en entitet spawnet.
 | `conversion` | 8 | En annen entitet forvandles, for eksempel når en zombielandsbyboer kureres. |
 | `other` | 9 | Andre årsaker, for eksempel en gjenstand som slippes, et prosjektil, en fallende blokk, en golem som bygges, eller et raid. |
 
+### OrbSource
+
+Belønningen som skapte en erfaringskule. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `bottle` | 0 | En erfaringsflaske knuste. |
+| `trade` | 1 | En kjøpmann ga en belønning for en handel. |
+| `breeding` | 2 | Dyr paret seg. |
+| `fishing` | 3 | En spiller dro inn en fangst. |
+
 ### WorldgenStage
 
 Trinn i chunkgenereringen som en leverandør for verdensgenerering kan erstatte eller pakke inn.
@@ -678,6 +689,7 @@ Trinn i chunkgenereringen som en leverandør for verdensgenerering kan erstatte 
 | `surface_and_carvers` | 3 | Bruker de sammenslåtte overflatereglene og graver ut huler og raviner. Verdien 4 er ikke et eget trinn. |
 | `features` | 5 | Plasserer features og strukturdeler. |
 | `initial_mobs` | 6 | Spawner de første mobene i chunken. Et lag kan beholde eller stanse vanillas spawning og legge til entiteter, men kan verken lese eller endre mobene fra vanilla. |
+| `complete` | 9 | Lager en uavhengig chunk fra luft, med biomer og terrengdetaljer. Calcite beregner høydekart. Verktøyene hopper over den første spawningen i vanilla og sammenligner entitetene fra generatoren. Bare i generatorverktøyene. |
 
 ### PathType
 
@@ -955,7 +967,7 @@ Det som flytter en entitet, `MoverType`.
 
 ### LiveField
 
-Et tall på en entitet som `live_entity_set` setter. Et som sier om noe stemmer, er 0 eller 1. Avstander er i blokker.
+Et tallfelt for en entitet. Flagg er 0 eller 1. Avstander måles i blokker.
 
 | Virkning | Verdi | Betydning |
 | --- | --- | --- |
@@ -997,6 +1009,9 @@ Et tall på en entitet som `live_entity_set` setter. Et som sier om noe stemmer,
 | `damage_cooldown` | 80 | Hvor mange tick til en levende entitet bare tar den skaden som overstiger den forrige, `damageCooldownTime`: det gjelder så lenge tallet er over 10. |
 | `needs_sync` | 81 | Om stedet og farten sendes ved neste oppdatering, `needsSync`, selv om det ikke er tid for det ennå. |
 | `fishing_max_distance` | 82 | Hvor langt denne fiskekroken kan være fra fiskeren, i blokker, over 0 og opptil 512. Den starter på 32. Den nye grensen sjekkes neste tick eller når snøret sveives inn. |
+| `air_drag` | 83 | Skrivebeskyttet. Andelen av den loddrette farten som beholdes i lufta, med gjeldende justering av luftmotstanden for levende vesener. |
+| `default_gravity` | 84 | Skrivebeskyttet. Tyngdeakselerasjonen i blokker per tick i andre, også når tyngdekraften er slått av. Gjeldende attributtjusteringer og den lavere verdien for en gruvevogn i vann er med. |
+| `gravity` | 85 | Skrivebeskyttet. Det samme tallet, eller 0 så lenge tyngdekraften er slått av. Effekter som sakte fall er ikke med. |
 
 ### LiveSlot
 
@@ -1116,6 +1131,48 @@ Hvorfor en spiller forlot serveren.
 | `transferred` | 5 | Porten slapp spilleren videre til en annen server. |
 | `replaced` | 6 | Den samme kontoen logget inn igjen, her eller på en annen server i nettverket. |
 | `idle` | 7 | Spilleren var inaktiv lenger enn serveren tillater. |
+
+### FishingHookProgress
+
+En endring mens fiskekroken flyter i vannet. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `lured` | 0 | En fisk begynner å nærme seg kroken. |
+| `bite` | 1 | En fisk biter på. Spilleren kan sveive den inn. |
+| `missed` | 2 | Fisken slapp taket før spilleren sveivet inn. |
+
+### HealSource
+
+Hva som gir helse tilbake i `entity_heal`. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `regeneration` | 0 | Regenereringseffekten gir entiteten helse tilbake. |
+| `passive` | 1 | En mob får helse tilbake av seg selv. |
+| `wither_spawn` | 2 | En wither får helse tilbake mens den dukker opp. |
+| `instant_effect` | 3 | En øyeblikkelig effekt gir helse tilbake. |
+| `peaceful` | 4 | Spilleren får helse tilbake fordi vanskelighetsgraden er Fredelig. |
+| `food` | 5 | En spiller får helse tilbake fra mat eller metthet. |
+| `interaction` | 6 | En spiller mater eller reparerer en mob. |
+| `wither_skull` | 7 | En witherskalle dreper en entitet og gir skytteren helse tilbake. |
+
+### LiveExplodeFlag
+
+Det `flags` i `live_explode_with_source` består av. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `include_source` | 1 | Eksplosjonen kan også skade og skyve bort kilden. Vanlige vern gjelder. |
+
+### PauseHold
+
+De to spesielle verdiene for `ticks` i `server_pause_hold`.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `release` | 0 | Trekker tilbake denne pluginens forespørsel. |
+| `until_released` | 4294967295 | Gjelder til pluginen trekker den tilbake. |
 
 ## Minneoppsett {#layouts}
 
@@ -1917,7 +1974,7 @@ Det `data_folder_stat` fant. 24 byte, justert til 8 byte.
 
 ### GameEventInfo
 
-Hvordan serveren varsler lyttere om en innebygd spillhendelse. 8 byte, justert til 4 byte.
+Hvordan serveren varsler lyttere om en spillhendelse. 8 byte, justert til 4 byte.
 
 | Felt | Type | Forskyvning | Betydning |
 | --- | --- | --- | --- |
@@ -1937,3 +1994,31 @@ En angripers deltakelse i raid i sin verden. 32 byte, justert til 8 byte.
 | `leader` | `u32` | 20 | 1 hvis angriperen leder denne bølgen. En patruljeleder trenger ikke lede en bølge. |
 | `active` | `u32` | 24 | 1 hvis raidet er i gang. Verdien er 1 en stund etter at raidet er over, og 0 mens sentrum av raidet ikke er lastet inn. |
 | `can_join` | `u32` | 28 | 1 hvis skapningen kan rekrutteres. Helse, tid uten aktivitet og posisjon spiller også inn. |
+
+### BlockConditions
+
+Tilstand, biom og klima for én innlastet blokk. 24 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | Håndtaket til registeroppføringen for biomet som er fastsatt akkurat ved denne blokken. |
+| `temperature` | `f32` | 8 | Temperaturen etter biomets justering og høydejusteringen ut fra havnivået i denne verdenen. |
+| `downfall` | `f32` | 12 | Nedbørsverdien for samme biom, uavhengig av været nå. |
+| `state` | `u32` | 16 | Blokktilstandens ID ved kjøring. |
+| `suffocating` | `u32` | 20 | 1 hvis blokken fører til kvelning her, ellers 0. En shulkerboks må ha lukket lokk. |
+
+### LiveRayHit
+
+Ett treff på en blokk eller en væske langs linjen. 48 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `x` | `f64` | 0 | X-koordinaten til treffpunktet. |
+| `y` | `f64` | 8 | Y-koordinaten til treffpunktet. |
+| `z` | `f64` | 16 | Z-koordinaten til treffpunktet. |
+| `block_x` | `i32` | 24 | X-koordinaten til cellen. |
+| `block_y` | `i32` | 28 | Y-koordinaten til cellen. |
+| `block_z` | `i32` | 32 | Z-koordinaten til cellen. |
+| `side` | `u32` | 36 | Siden den møtte (0 ned, 1 opp, 2 nord, 3 sør, 4 vest, 5 øst). |
+| `fluid` | `u32` | 40 | 1 for en væske, 0 for en blokk. |
+| `inside` | `u32` | 44 | 1 hvis punktet en tusendel langs den opprinnelige linjen ligger inne i formen, ellers 0. Ved 1 er dette punktet treffpunktet som returneres. |

@@ -103,7 +103,7 @@ Result: `str`. The state, such as `minecraft:chest[facing=north,type=single,wate
 
 ## game_event_info
 
-Reads the range and vibration frequency of a built-in game event. A plugin's event returns `unsupported`. An unknown entry or one from another registry returns `bad_handle`.
+Reads the range and vibration frequency. A registered event without notification settings returns `unsupported`. An unknown entry or one from another registry returns `bad_handle`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -119,13 +119,32 @@ int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_pt
 
 Result: [`layout:GameEventInfo`](types.md#gameeventinfo). The event's range and frequency.
 
+## synced_entry_name
+
+Looks up one name in a synchronized data pack registry. An omitted or empty namespace means `minecraft`. Returns `wrong_phase` during plugin load or before the registries are bound, `bad_argument` for a malformed or oversized ID and `not_found` for an unknown entry or a registry outside that set.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 492 | 1.106 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `registry` | `str` | The synchronized registry, such as `minecraft:cat_variant`. |
+| `name` | `str` | The entry to look up, such as `black`. |
+
+Result: `str`. The full ID, such as `minecraft:black`.
+
 ## effect_info
 
 Read the effect definition and its attribute modifiers at the given strength. An unknown entry returns `bad_handle`. An amplifier outside 0 to 255 returns `bad_argument`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 487 | 1.103 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+| 524 | 1.145 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_effect_info(uint64_t ctx, uint64_t effect, int32_t amplifier, uint8_t* out_ptr, size_t out_cap);
@@ -144,7 +163,7 @@ Read the effects of a base potion in order. An unknown entry returns `bad_handle
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 488 | 1.103 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+| 525 | 1.145 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_potion_effects(uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap);

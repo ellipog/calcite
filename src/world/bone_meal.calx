@@ -5,8 +5,9 @@
 module world.bone_meal
 
 import nbt.tag.{Tag}
-import random.source.{RandomSource, shuffle}
+import random.source.{RandomSource}
 import world.block_flags.{PROPAGATES_SKYLIGHT_DOWN}
+import world.blocks.{STATE_COUNT}
 import world.block_level.{BlockLevel, remove_block}
 import world.block_use.{item_stack}
 import world.drops.{DropLevel, pop_resource}
@@ -40,52 +41,227 @@ pub enum Meal {
 pub fn grow_crop<L: SpawnLevel + LevelWriter + RandomSource + BlockAccess + BlockLevel + DropLevel + PushUps + FeatureAccess>(e: Env, ticks: RandomTicks, level: mut L, x: i32, y: i32, z: i32) -> Meal ! Thrown {
     let Env { facts: f, .. } = e
     let state = try level.state(f, x, y, z)
+    if f.is_air(state) {
+        return Meal.No
+    }
     let block = f.block(state)
-    let name = f.codec.blocks.name(block)
-    if f.is_a(block, String("CropBlock")) {
+    // Fast-path common non-bonemealable blocks before any class/name lookup.
+    if block == f.ids.stone or block == f.ids.dirt or block == f.ids.water or block == f.ids.lava or block == f.ids.bedrock or block == f.ids.sand or block == f.ids.gravel or block == f.ids.cobblestone or block == f.ids.obsidian or block == f.ids.farmland {
+        return Meal.No
+    }
+    // Fast-path common bonemealable blocks known by ID in `f.ids`.
+    if block == f.ids.grass_block {
+        return try grow_grass_block(e, ticks, mut level, block, x, y, z)
+    }
+    if block == f.ids.seagrass {
+        if not try seagrass_grows(f, level, x, y, z) {
+            return Meal.No
+        }
+        let tall = f.default_state(f.ids.tall_seagrass)
+        _ = level.set_block(x, y, z, try f.double_plant_lower(tall), 2)
+        _ = level.set_block(x, y + 1, z, try f.double_plant_upper(tall), 2)
+        return Meal.Used
+    }
+    if block == f.ids.bamboo {
+        return try grow_bamboo(f, mut level, block, x, y, z)
+    }
+    if block == f.ids.sea_pickle {
+        return try grow_pickles(f, mut level, state, x, y, z)
+    }
+    if block == f.ids.kelp {
+        return try grow_head_known(f, mut level, state, true, 1, x, y, z)
+    }
+    if block == f.ids.kelp_plant {
+        var hy = y
+        var at = state
+        while f.block(at) == block {
+            hy += 1
+            at = try level.state(f, x, hy, z)
+        }
+        if f.block(at) != f.ids.kelp {
+            return Meal.No
+        }
+        return try grow_head_known(f, mut level, at, true, 1, x, hy, z)
+    }
+    if block == f.ids.big_dripleaf {
+        if not try dripleaf_fits(f, level, x, y + 1, z) {
+            return Meal.No
+        }
+        let facing = f.get_name(state, String("facing")) ?? String("north")
+        try place_dripleaf_id(f, mut level, f.ids.big_dripleaf_stem, x, y, z, facing.copy())
+        try place_dripleaf_id(f, mut level, f.ids.big_dripleaf, x, y + 1, z, facing)
+        return Meal.Used
+    }
+    if block == f.ids.big_dripleaf_stem {
+        var ty = y + 1
+        while f.block(try level.state(f, x, ty, z)) == block {
+            ty += 1
+        }
+        let leaf = try level.state(f, x, ty, z)
+        if f.block(leaf) != f.ids.big_dripleaf or not try dripleaf_fits(f, level, x, ty + 1, z) {
+            return Meal.No
+        }
+        let facing = f.get_name(state, String("facing")) ?? String("north")
+        try place_dripleaf_id(f, mut level, f.ids.big_dripleaf_stem, x, ty, z, facing.copy())
+        try place_dripleaf_id(f, mut level, f.ids.big_dripleaf, x, ty + 1, z, facing)
+        return Meal.Used
+    }
+    if block == f.ids.red_mushroom or block == f.ids.brown_mushroom {
+        let red = block == f.ids.red_mushroom
+        let feat = if red { "minecraft:huge_red_mushroom" } else { "minecraft:huge_brown_mushroom" }
+        let height = level.mushroom_height(String(feat)) else return Meal.No
+        if not level.in_height(y + height) {
+            return Meal.No
+        }
+        if level.next_float() < 0.4f32 {
+            _ = try remove_block(f, mut level, x, y, z)
+            if not try level.grow_feature(String(feat), x, y, z) {
+                _ = level.set_block(x, y, z, state, UPDATE_ALL)
+            }
+        }
+        return Meal.Used
+    }
+    if block == f.ids.moss_block {
+        if not f.is_air(try level.state(f, x, y + 1, z)) {
+            return Meal.No
+        }
+        _ = try level.grow_feature(String("minecraft:moss_patch_bonemeal"), x, y + 1, z)
+        return Meal.Used
+    }
+    // For vanilla full-cube collision blocks, only NyliumBlock, BonemealableFeaturePlacerBlock,
+    // mangrove_leaves, rooted_dirt, and netherrack can be bonemealed. Skip all 20+ plant walks.
+    if state < STATE_COUNT and f.collision_full_block(state) {
+        if f.is_a_str(block, "NyliumBlock") {
+            if not f.is_air(try level.state(f, x, y + 1, z)) or not level.in_height(y + 1) {
+                return Meal.No
+            }
+            _ = try level.grow_feature(String("minecraft:nylium_bonemeal"), x, y + 1, z)
+            return Meal.Used
+        }
+        if f.is_a_str(block, "BonemealableFeaturePlacerBlock") {
+            if not f.is_air(try level.state(f, x, y + 1, z)) {
+                return Meal.No
+            }
+            let name = f.codec.blocks.name(block)
+            _ = try level.grow_feature(String(if name == "minecraft:pale_moss_block" { "minecraft:pale_moss_patch_bonemeal" } else { "minecraft:moss_patch_bonemeal" }), x, y + 1, z)
+            return Meal.Used
+        }
+        let name = f.codec.blocks.name(block)
+        if name == "minecraft:netherrack" {
+            return try grow_netherrack(f, mut level, x, y, z)
+        }
+        if name == "minecraft:mangrove_leaves" {
+            if not f.is_air(try level.state(f, x, y - 1, z)) {
+                return Meal.No
+            }
+            let propagule = f.default_state(try f.named_block(String("mangrove_propagule")))
+            _ = level.set_block(x, y - 1, z, try f.with_int(try f.with_bool(propagule, String("hanging"), true), String("age"), 0), 2)
+            return Meal.Used
+        }
+        if name == "minecraft:rooted_dirt" {
+            if not f.is_air(try level.state(f, x, y - 1, z)) or not level.in_height(y - 1) {
+                return Meal.No
+            }
+            _ = level.set_block(x, y - 1, z, f.default_state(try f.named_block(String("hanging_roots"))), UPDATE_ALL)
+            return Meal.Used
+        }
+        return Meal.No
+    }
+
+    if f.is_a_str(block, "CropBlock") {
         // `CropBlock`: not at its most; 2 to 5 years more, a third of that for beetroot and 1,
         // drawing nothing, for a torchflower crop, at most its most, `growCrops`, flags 2; a
         // torchflower crop at 2 a torchflower, `getStateForAge`.
-        let age = f.get_int(state, String("age")) ?? 0
-        let most = f.crop_max_age(block)
+        let torch = f.is_a_str(block, "TorchflowerCropBlock")
+        let beet = not torch and f.is_a_str(block, "BeetrootBlock")
+        let most = if torch { 2 } else if beet { 3 } else { 7 }
+        let age_p = f.codec.prop(block, String("age"))
+        let age = if let p = age_p {
+            if let low = f.codec.int_start(p) { low + i32.wrap(p.get(state)) } else { 0 }
+        } else {
+            0
+        }
         if age >= most {
             return Meal.No
         }
-        let torch = f.is_a(block, String("TorchflowerCropBlock"))
         var more = if torch { 1 } else { 2 + level.next_int_below(4) }
-        if f.is_a(block, String("BeetrootBlock")) {
+        if beet {
             more = more / 3
         }
         let grown = (age + more).min(most)
-        let to = if torch and grown == 2 { f.default_state(try f.named_block(String("torchflower"))) } else { try f.with_int(f.default_state(block), String("age"), grown) }
+        let to = if torch and grown == 2 {
+            f.default_state(try f.named_block(String("torchflower")))
+        } else if let p = age_p {
+            if let low = f.codec.int_start(p) {
+                let idx = grown - low
+                if idx >= 0 and u32.wrap(idx) < p.count {
+                    p.set(f.default_state(block), u32.wrap(idx))
+                } else {
+                    try f.with_int(f.default_state(block), String("age"), grown)
+                }
+            } else {
+                try f.with_int(f.default_state(block), String("age"), grown)
+            }
+        } else {
+            try f.with_int(f.default_state(block), String("age"), grown)
+        }
         _ = level.set_block(x, y, z, to, 2)
         return Meal.Used
     }
-    if f.is_a(block, String("StemBlock")) {
+    if f.is_a_str(block, "StemBlock") {
         // `StemBlock`: under 7; 2 to 5 more, at most 7, flags 2, and at 7 its random tick, which
         // may grow its fruit.
-        let age = f.get_int(state, String("age")) ?? 0
+        let age_p = f.codec.prop(block, String("age"))
+        let age = if let p = age_p {
+            if let low = f.codec.int_start(p) { low + i32.wrap(p.get(state)) } else { 0 }
+        } else {
+            0
+        }
         if age == 7 {
             return Meal.No
         }
         let grown = (age + 2 + level.next_int_below(4)).min(7)
-        let to = try f.with_int(state, String("age"), grown)
+        let to = if let p = age_p {
+            if let low = f.codec.int_start(p) {
+                let idx = grown - low
+                if idx >= 0 and u32.wrap(idx) < p.count { p.set(state, u32.wrap(idx)) } else { try f.with_int(state, String("age"), grown) }
+            } else {
+                try f.with_int(state, String("age"), grown)
+            }
+        } else {
+            try f.with_int(state, String("age"), grown)
+        }
         _ = level.set_block(x, y, z, to, 2)
         if grown == 7 {
             try ticks.tick(e, mut level, to, x, y, z)
         }
         return Meal.Used
     }
-    if f.is_a(block, String("SweetBerryBushBlock")) {
+    if f.is_a_str(block, "SweetBerryBushBlock") {
         // Under 3, a year more, flags 2.
-        let age = f.get_int(state, String("age")) ?? 0
+        let age_p = f.codec.prop(block, String("age"))
+        let age = if let p = age_p {
+            if let low = f.codec.int_start(p) { low + i32.wrap(p.get(state)) } else { 0 }
+        } else {
+            0
+        }
         if age >= 3 {
             return Meal.No
         }
-        _ = level.set_block(x, y, z, try f.with_int(state, String("age"), age + 1), 2)
+        let to = if let p = age_p {
+            if let low = f.codec.int_start(p) {
+                let idx = age + 1 - low
+                if idx >= 0 and u32.wrap(idx) < p.count { p.set(state, u32.wrap(idx)) } else { try f.with_int(state, String("age"), age + 1) }
+            } else {
+                try f.with_int(state, String("age"), age + 1)
+            }
+        } else {
+            try f.with_int(state, String("age"), age + 1)
+        }
+        _ = level.set_block(x, y, z, to, 2)
         return Meal.Used
     }
-    if f.is_a(block, String("CocoaBlock")) {
+    if f.is_a_str(block, "CocoaBlock") {
         // Under 2, a year more, flags 2.
         let age = f.get_int(state, String("age")) ?? 0
         if age >= 2 {
@@ -94,20 +270,13 @@ pub fn grow_crop<L: SpawnLevel + LevelWriter + RandomSource + BlockAccess + Bloc
         _ = level.set_block(x, y, z, try f.with_int(state, String("age"), age + 1), 2)
         return Meal.Used
     }
-    if name == "minecraft:cave_vines" or name == "minecraft:cave_vines_plant" {
-        // `CaveVinesBlock` and `CaveVinesPlantBlock`: without berries, berries, flags 2.
-        if f.get_bool(state, String("berries")) {
-            return Meal.No
-        }
-        _ = level.set_block(x, y, z, try f.with_bool(state, String("berries"), true), 2)
-        return Meal.Used
-    }
-    if f.is_a(block, String("GrowingPlantHeadBlock")) {
+    if f.is_a_str(block, "GrowingPlantHeadBlock") {
         return try grow_head(f, mut level, state, x, y, z)
     }
-    if f.is_a(block, String("GrowingPlantBodyBlock")) {
+    if f.is_a_str(block, "GrowingPlantBodyBlock") {
         // `GrowingPlantBodyBlock`: its head, past its body along its growth, `getTopConnectedBlock`,
         // grows as a head does.
+        let name = f.codec.blocks.name(block)
         let (head, step) = heads(name) else return Meal.No
         var hy = y
         var at = state
@@ -120,21 +289,11 @@ pub fn grow_crop<L: SpawnLevel + LevelWriter + RandomSource + BlockAccess + Bloc
         }
         return try grow_head(f, mut level, at, x, hy, z)
     }
-    if name == "minecraft:seagrass" {
-        // `SeagrassBlock`: with water above, tall seagrass, its lower half then its upper,
-        // flags 2.
-        if not try seagrass_grows(f, level, x, y, z) {
-            return Meal.No
-        }
-        let tall = f.default_state(try f.named_block(String("tall_seagrass")))
-        _ = level.set_block(x, y, z, try f.with_name(tall, String("half"), String("lower")), 2)
-        _ = level.set_block(x, y + 1, z, try f.with_name(tall, String("half"), String("upper")), 2)
-        return Meal.Used
-    }
-    if f.is_a(block, String("TallGrassBlock")) {
+    if f.is_a_str(block, "TallGrassBlock") {
         // `TallGrassBlock`: short grass's tall grass, a fern's large fern, where it can stay, with
         // air above in the world; `DoublePlantBlock.placeAt`, flags 2, each half waterlogged where
         // there's water.
+        let name = f.codec.blocks.name(block)
         let grown = f.default_state(try f.named_block(String(if name == "minecraft:fern" { "large_fern" } else { "tall_grass" })))
         if not try can_survive(e, level, grown, x, y, z) or not f.is_air(try level.state(f, x, y + 1, z)) or not level.in_height(y + 1) {
             return Meal.No
@@ -142,44 +301,37 @@ pub fn grow_crop<L: SpawnLevel + LevelWriter + RandomSource + BlockAccess + Bloc
         try place_double(f, mut level, grown, x, y, z)
         return Meal.Used
     }
-    if f.is_a(block, String("TallFlowerBlock")) {
+    if f.is_a_str(block, "TallFlowerBlock") {
         // `TallFlowerBlock`: one of it dropped, `popResource`.
-        pop_resource(mut level, x, y, z, some(item_of(name)))
+        pop_resource(mut level, x, y, z, some(item_of(f.codec.blocks.name(block))))
         return Meal.Used
     }
-    if f.is_a(block, String("FlowerBedBlock")) {
+    if f.is_a_str(block, "FlowerBedBlock") {
         // `FlowerBedBlock`: under 4 flowers, one more, flags 2; else one of it dropped.
         let amount = f.get_int(state, String("flower_amount")) ?? 1
         if amount < 4 {
             _ = level.set_block(x, y, z, try f.with_int(state, String("flower_amount"), amount + 1), 2)
         } else {
-            pop_resource(mut level, x, y, z, some(item_of(name)))
+            pop_resource(mut level, x, y, z, some(item_of(f.codec.blocks.name(block))))
         }
         return Meal.Used
     }
-    if name == "minecraft:mangrove_propagule" {
-        // `MangrovePropaguleBlock`, a `SaplingBlock` whose `isValidBonemealTarget` is its own, so
-        // before the sapling's, which draws its tree (CAL-579): hanging and not yet 4, a year more,
-        // flags 2; else, with nothing drawn to see that it can grow, as a sapling's, a draw under
-        // 0.45 and `advanceTree`, the draw compared as a double, as vanilla's literal is one, so
-        // the one at 0.45 as a float is under it (CAL-1324).
-        if f.get_bool(state, String("hanging")) {
-            let age = f.get_int(state, String("age")) ?? 0
-            if age >= 4 {
-                return Meal.No
+    if f.is_a_str(block, "SaplingBlock") {
+        let name = f.codec.blocks.name(block)
+        if name == "minecraft:mangrove_propagule" {
+            if f.get_bool(state, String("hanging")) {
+                let age = f.get_int(state, String("age")) ?? 0
+                if age >= 4 {
+                    return Meal.No
+                }
+                _ = level.set_block(x, y, z, try f.with_int(state, String("age"), age + 1), 2)
+                return Meal.Used
             }
-            _ = level.set_block(x, y, z, try f.with_int(state, String("age"), age + 1), 2)
+            if tree_meal_success(level.next_float()) {
+                try advance_tree(f, mut level, state, x, y, z)
+            }
             return Meal.Used
         }
-        if tree_meal_success(level.next_float()) {
-            try advance_tree(f, mut level, state, x, y, z)
-        }
-        return Meal.Used
-    }
-    if f.is_a(block, String("SaplingBlock")) {
-        // `SaplingBlock`: where it can grow, `sapling_can_grow`; a draw under 0.45 as a double
-        // (CAL-1324), then `advanceTree`: at stage 0, stage 1, flags 260; else its tree,
-        // `TreeGrower.growTree`.
         if not try sapling_can_grow(f, mut level, state, x, y, z) {
             return Meal.No
         }
@@ -188,11 +340,7 @@ pub fn grow_crop<L: SpawnLevel + LevelWriter + RandomSource + BlockAccess + Bloc
         }
         return Meal.Used
     }
-    if f.is_a(block, String("AzaleaBlock")) {
-        // `AzaleaBlock`: where its tree's least height, its trunk's base read from its feature as
-        // the level registers it, `TreeGrower.AZALEA.getMinimumHeight`, 0 where that feature's
-        // missing or isn't a tree's, and 2 more above it are in the world, with no fluid above it
-        // (CAL-1324); a draw under 0.45 as a double, then its tree, `TreeGrower.AZALEA`.
+    if f.is_a_str(block, "AzaleaBlock") {
         let least = level.tree_height(String("minecraft:azalea_tree")) ?? 0
         if not level.in_height(y + least + 2) or f.fluid(try level.state(f, x, y + 1, z)) != EMPTY_FLUID {
             return Meal.No
@@ -202,55 +350,42 @@ pub fn grow_crop<L: SpawnLevel + LevelWriter + RandomSource + BlockAccess + Bloc
         }
         return Meal.Used
     }
-    if name == "minecraft:mangrove_leaves" {
-        // `MangroveLeavesBlock`: with air below, a new hanging propagule there, flags 2.
-        if not f.is_air(try level.state(f, x, y - 1, z)) {
+    if f.is_a_str(block, "BushBlock") or f.is_a_str(block, "FireflyBushBlock") or f.is_a_str(block, "TallDryGrassBlock") {
+        let spread = if f.is_a_str(block, "TallDryGrassBlock") { f.default_state(try f.named_block(String("short_dry_grass"))) } else { f.default_state(block) }
+        var can_spread: [bool; 4] = [false, false, false, false]
+        can_spread[0] = try spreads_to(e, level, spread, x, y, z - 1)
+        can_spread[1] = try spreads_to(e, level, spread, x + 1, y, z)
+        can_spread[2] = try spreads_to(e, level, spread, x, y, z + 1)
+        can_spread[3] = try spreads_to(e, level, spread, x - 1, y, z)
+        if not (can_spread[0] or can_spread[1] or can_spread[2] or can_spread[3]) {
             return Meal.No
         }
-        let propagule = f.default_state(try f.named_block(String("mangrove_propagule")))
-        _ = level.set_block(x, y - 1, z, try f.with_int(try f.with_bool(propagule, String("hanging"), true), String("age"), 0), 2)
-        return Meal.Used
-    }
-    if name == "minecraft:rooted_dirt" {
-        // `RootedDirtBlock`: with air below in the world, hanging roots there, flags 3.
-        if not f.is_air(try level.state(f, x, y - 1, z)) or not level.in_height(y - 1) {
-            return Meal.No
+        // Exact Fisher-Yates shuffle matching `random.source.shuffle` on `[NORTH, EAST, SOUTH, WEST]`.
+        var idx: [usize; 4] = [0usize, 1usize, 2usize, 3usize]
+        var i: usize = 4usize
+        while i > 1usize {
+            let j = usize.wrap(level.next_int_below(i32.wrap(i)))
+            let tmp = idx[i - 1usize]
+            idx[i - 1usize] = idx[j]
+            idx[j] = tmp
+            i -= 1usize
         }
-        _ = level.set_block(x, y - 1, z, f.default_state(try f.named_block(String("hanging_roots"))), UPDATE_ALL)
-        return Meal.Used
-    }
-    if f.is_a(block, String("BushBlock")) or f.is_a(block, String("FireflyBushBlock")) or f.is_a(block, String("TallDryGrassBlock")) {
-        // `BushBlock`, `FireflyBushBlock` and `TallDryGrassBlock`: where it, or short dry grass
-        // for tall dry grass, can stay in air beside it, the sides drawn in a shuffled order,
-        // `findSpreadableNeighbourPos`, it there, flags 3.
-        let spread = if f.is_a(block, String("TallDryGrassBlock")) { f.default_state(try f.named_block(String("short_dry_grass"))) } else { f.default_state(block) }
-        var any = false
-        for d in [NORTH, EAST, SOUTH, WEST] {
-            if try spreads_to(e, level, spread, x + step_x(d), y, z + step_z(d)) {
-                any = true
-            }
-        }
-        if not any {
-            return Meal.No
-        }
-        var ways: List<i32> = [NORTH, EAST, SOUTH, WEST]
-        shuffle(mut ways, mut level)
-        for d in ways {
-            if try spreads_to(e, level, spread, x + step_x(d), y, z + step_z(d)) {
+        let dirs: [i32; 4] = [NORTH, EAST, SOUTH, WEST]
+        for k in 0usize..4usize {
+            let slot = idx[k]
+            if can_spread[slot] {
+                let d = dirs[slot]
                 _ = level.set_block(x + step_x(d), y, z + step_z(d), spread, UPDATE_ALL)
                 break
             }
         }
         return Meal.Used
     }
-    if f.is_a(block, String("ShortDryGrassBlock")) {
-        // `ShortDryGrassBlock`: tall dry grass, flags 3.
+    if f.is_a_str(block, "ShortDryGrassBlock") {
         _ = level.set_block(x, y, z, f.default_state(try f.named_block(String("tall_dry_grass"))), UPDATE_ALL)
         return Meal.Used
     }
-    if f.is_a(block, String("HangingMossBlock")) {
-        // `HangingMossBlock`: below its tip, past its own blocks, air in the world, its tip there,
-        // flags 3.
+    if f.is_a_str(block, "HangingMossBlock") {
         var ty = y - 1
         while f.block(try level.state(f, x, ty, z)) == block {
             ty -= 1
@@ -261,8 +396,7 @@ pub fn grow_crop<L: SpawnLevel + LevelWriter + RandomSource + BlockAccess + Bloc
         _ = level.set_block(x, ty, z, try f.with_bool(state, String("tip"), true), UPDATE_ALL)
         return Meal.Used
     }
-    if f.is_a(block, String("ShelfMushroomBlock")) {
-        // `ShelfMushroomBlock`: under 1, a year more, flags 2.
+    if f.is_a_str(block, "ShelfMushroomBlock") {
         let age = f.get_int(state, String("age")) ?? 0
         if age >= 1 {
             return Meal.No
@@ -270,36 +404,31 @@ pub fn grow_crop<L: SpawnLevel + LevelWriter + RandomSource + BlockAccess + Bloc
         _ = level.set_block(x, y, z, try f.with_int(state, String("age"), age + 1), 2)
         return Meal.Used
     }
-    if f.is_a(block, String("NyliumBlock")) {
-        // `NyliumBlock`: with air above in the world, `nylium_bonemeal` placed above.
+    if f.is_a_str(block, "NyliumBlock") {
         if not f.is_air(try level.state(f, x, y + 1, z)) or not level.in_height(y + 1) {
             return Meal.No
         }
         _ = try level.grow_feature(String("minecraft:nylium_bonemeal"), x, y + 1, z)
         return Meal.Used
     }
-    if f.is_a(block, String("MushroomBlock")) {
-        // `MushroomBlock`: where its huge mushroom's least height, 4 and its cap's radius, read
-        // from its feature as the level registers it, is in the world above it, and none where
-        // that feature's missing or isn't a huge mushroom's (CAL-1309); a draw under 0.4, then
-        // `growMushroom`: it's taken away, flags 3, and its huge mushroom placed, it put back,
-        // flags 3, where that doesn't place.
+    if f.is_a_str(block, "MushroomBlock") {
+        let name = f.codec.blocks.name(block)
         let red = name == "minecraft:red_mushroom"
-        let height = level.mushroom_height(String(if red { "minecraft:huge_red_mushroom" } else { "minecraft:huge_brown_mushroom" })) else return Meal.No
+        let feat = if red { "minecraft:huge_red_mushroom" } else { "minecraft:huge_brown_mushroom" }
+        let height = level.mushroom_height(String(feat)) else return Meal.No
         if not level.in_height(y + height) {
             return Meal.No
         }
         if level.next_float() < 0.4f32 {
             _ = try remove_block(f, mut level, x, y, z)
-            if not try level.grow_feature(String(if red { "minecraft:huge_red_mushroom" } else { "minecraft:huge_brown_mushroom" }), x, y, z) {
+            if not try level.grow_feature(String(feat), x, y, z) {
                 _ = level.set_block(x, y, z, state, UPDATE_ALL)
             }
         }
         return Meal.Used
     }
-    if f.is_a(block, String("NetherFungusBlock")) {
-        // `NetherFungusBlock`: on its nylium with the block above in the world; a draw under 0.4,
-        // then its planted fungus placed.
+    if f.is_a_str(block, "NetherFungusBlock") {
+        let name = f.codec.blocks.name(block)
         let crimson = name == "minecraft:crimson_fungus"
         let nylium = try f.named_block(String(if crimson { "crimson_nylium" } else { "warped_nylium" }))
         if f.block(try level.state(f, x, y - 1, z)) != nylium or not level.in_height(y + 1) {
@@ -310,18 +439,69 @@ pub fn grow_crop<L: SpawnLevel + LevelWriter + RandomSource + BlockAccess + Bloc
         }
         return Meal.Used
     }
-    if f.is_a(block, String("BonemealableFeaturePlacerBlock")) {
-        // `BonemealableFeaturePlacerBlock`, moss and pale moss: with air above, its patch placed
-        // there.
+    if f.is_a_str(block, "BonemealableFeaturePlacerBlock") {
         if not f.is_air(try level.state(f, x, y + 1, z)) {
             return Meal.No
         }
+        let name = f.codec.blocks.name(block)
         _ = try level.grow_feature(String(if name == "minecraft:pale_moss_block" { "minecraft:pale_moss_patch_bonemeal" } else { "minecraft:moss_patch_bonemeal" }), x, y + 1, z)
         return Meal.Used
     }
+    if f.is_a_str(block, "GlowLichenBlock") {
+        var any = false
+        for from in 0..6 {
+            if try can_spread_any(f, level, block, state, x, y, z, from) {
+                any = true
+                break
+            }
+        }
+        if not any {
+            return Meal.No
+        }
+        _ = try spread_from_random_face(f, mut level, block, state, x, y, z)
+        return Meal.Used
+    }
+    if f.is_a_str(block, "MossyCarpetBlock") {
+        if not f.get_bool(state, String("bottom")) {
+            return Meal.No
+        }
+        let previous = try level.state(f, x, y + 1, z)
+        let on = f.block(previous) == block
+        if (on and f.get_bool(previous, String("bottom"))) or not (on or f.replaceable(previous)) {
+            return Meal.No
+        }
+        let topper = try mossy_updated(f, level, block, try f.with_bool(f.default_state(block), String("bottom"), false), x, y + 1, z, true)
+        if not mossy_has_faces(f, topper) or topper == previous {
+            return Meal.No
+        }
+        _ = level.set_block(x, y + 1, z, topper, UPDATE_ALL)
+        return Meal.Used
+    }
+    // Name-matched specials (lazy `name` lookup only reached for remaining blocks).
+    let name = f.codec.blocks.name(block)
+    if name == "minecraft:cave_vines" or name == "minecraft:cave_vines_plant" {
+        if f.get_bool(state, String("berries")) {
+            return Meal.No
+        }
+        _ = level.set_block(x, y, z, try f.with_bool(state, String("berries"), true), 2)
+        return Meal.Used
+    }
+    if name == "minecraft:mangrove_leaves" {
+        if not f.is_air(try level.state(f, x, y - 1, z)) {
+            return Meal.No
+        }
+        let propagule = f.default_state(try f.named_block(String("mangrove_propagule")))
+        _ = level.set_block(x, y - 1, z, try f.with_int(try f.with_bool(propagule, String("hanging"), true), String("age"), 0), 2)
+        return Meal.Used
+    }
+    if name == "minecraft:rooted_dirt" {
+        if not f.is_air(try level.state(f, x, y - 1, z)) or not level.in_height(y - 1) {
+            return Meal.No
+        }
+        _ = level.set_block(x, y - 1, z, f.default_state(try f.named_block(String("hanging_roots"))), UPDATE_ALL)
+        return Meal.Used
+    }
     if name == "minecraft:small_dripleaf" {
-        // `SmallDripleafBlock`: check `hasOtherHalf` first, then from its lower half set upper to
-        // its fluid's block (flags 18) and grow a big dripleaf of 2 to 5 drawn.
         let is_lower = (f.get_name(state, String("half")) ?? String()) == "lower"
         let low = if is_lower { y } else { y - 1 }
         let lower = try level.state(f, x, low, z)
@@ -341,85 +521,20 @@ pub fn grow_crop<L: SpawnLevel + LevelWriter + RandomSource + BlockAccess + Bloc
         let leaf_y = low + height - 1
         var at = low
         while at < leaf_y {
-            try place_dripleaf(f, mut level, "big_dripleaf_stem", x, at, z, facing.copy())
+            try place_dripleaf_id(f, mut level, f.ids.big_dripleaf_stem, x, at, z, facing.copy())
             at += 1
         }
-        try place_dripleaf(f, mut level, "big_dripleaf", x, at, z, facing)
-        return Meal.Used
-    }
-    if name == "minecraft:big_dripleaf" {
-        // `BigDripleafBlock`: where the leaf can grow into the block above, `canGrowInto`, its
-        // stem here and the leaf above, each waterlogged where there's water's source, flags 3.
-        if not try dripleaf_fits(f, level, x, y + 1, z) {
-            return Meal.No
-        }
-        let facing = f.get_name(state, String("facing")) ?? String("north")
-        try place_dripleaf(f, mut level, "big_dripleaf_stem", x, y, z, facing.copy())
-        try place_dripleaf(f, mut level, "big_dripleaf", x, y + 1, z, facing)
-        return Meal.Used
-    }
-    if name == "minecraft:big_dripleaf_stem" {
-        // `BigDripleafStemBlock`: its leaf, past its stem up, `getTopConnectedBlock`, where it can
-        // grow above, grown as a leaf is.
-        var ty = y + 1
-        while f.block(try level.state(f, x, ty, z)) == block {
-            ty += 1
-        }
-        let leaf = try level.state(f, x, ty, z)
-        if f.codec.blocks.name(f.block(leaf)) != "minecraft:big_dripleaf" or not try dripleaf_fits(f, level, x, ty + 1, z) {
-            return Meal.No
-        }
-        let facing = f.get_name(state, String("facing")) ?? String("north")
-        try place_dripleaf(f, mut level, "big_dripleaf_stem", x, ty, z, facing.copy())
-        try place_dripleaf(f, mut level, "big_dripleaf", x, ty + 1, z, facing)
+        try place_dripleaf_id(f, mut level, f.ids.big_dripleaf, x, at, z, facing)
         return Meal.Used
     }
     if name == "minecraft:bamboo_sapling" {
-        // `BambooSaplingBlock`: with air above, in the world's height (CAL-1324), bamboo with
-        // small leaves there, flags 3, `growBamboo`.
         if not f.is_air(try level.state(f, x, y + 1, z)) or not level.in_height(y + 1) {
             return Meal.No
         }
-        let bamboo = try f.named_block(String("bamboo"))
-        _ = level.set_block(x, y + 1, z, try f.with_name(f.default_state(bamboo), String("leaves"), String("small")), UPDATE_ALL)
-        return Meal.Used
-    }
-    if name == "minecraft:bamboo" {
-        // `BambooStalkBlock`: with its bamboo, above and below up to 16 each, less than 16 high,
-        // its top still growing and air in the world's height above that top (CAL-1015); one or
-        // two drawn, each grown at the top while that holds, `growBamboo`.
-        var above = 0
-        while above < 16 and f.block(try level.state(f, x, y + above + 1, z)) == block {
-            above += 1
-        }
-        var below = 0
-        while below < 16 and f.block(try level.state(f, x, y - below - 1, z)) == block {
-            below += 1
-        }
-        var total = above + below + 1
-        let top = try level.state(f, x, y + above, z)
-        let grows_to = y + above + 1
-        if total >= 16 or f.get_int(top, String("stage")) == some(1) or not level.in_height(grows_to) or not f.is_air(try level.state(f, x, grows_to, z)) {
-            return Meal.No
-        }
-        let more = 1 + level.next_int_below(2)
-        for _ in 0..more {
-            let ty = y + above
-            let t = try level.state(f, x, ty, z)
-            if total >= 16 or f.get_int(t, String("stage")) == some(1) or not level.in_height(ty + 1) or not f.is_air(try level.state(f, x, ty + 1, z)) {
-                return Meal.Used
-            }
-            try bamboo_grows(f, mut level, t, x, ty, z, total)
-            above += 1
-            total += 1
-        }
+        _ = level.set_block(x, y + 1, z, try f.with_name(f.default_state(f.ids.bamboo), String("leaves"), String("small")), UPDATE_ALL)
         return Meal.Used
     }
     if name == "minecraft:pitcher_crop" {
-        // `PitcherCropBlock`: its lower half, a year older, where it isn't 4, is in a light of 8,
-        // has the block above in the world and, from 3, air or pitcher crop above; flags 2, and
-        // from 3 its upper half above, flags 3. Where a plugin's guard keeps either half as it is, the
-        // other stays as it is too.
         let low = if (f.get_name(state, String("half")) ?? String()) == "lower" { y } else { y - 1 }
         let lower = try level.state(f, x, low, z)
         if f.block(lower) != block or (f.get_name(lower, String("half")) ?? String()) != "lower" {
@@ -437,87 +552,91 @@ pub fn grow_crop<L: SpawnLevel + LevelWriter + RandomSource + BlockAccess + Bloc
             }
         }
         let grown = try f.with_int(lower, String("age"), age)
-        let upper = try f.with_name(grown, String("half"), String("upper"))
+        let upper = try f.double_plant_upper(grown)
         if age >= 3 and level.change_refused(x, low + 1, z, upper) { return Meal.Used }
         if level.set_block(x, low, z, grown, 2) and age >= 3 { _ = level.set_block(x, low + 1, z, upper, UPDATE_ALL) }
-        return Meal.Used
-    }
-    if f.is_a(block, String("GlowLichenBlock")) {
-        // `GlowLichenBlock`: where it can spread from one of its faces toward any direction,
-        // `canSpreadInAnyDirection`; spread from a random face toward a random direction,
-        // `spreadFromRandomFaceTowardRandomDirection`.
-        var any = false
-        for from in 0..6 {
-            if try can_spread_any(f, level, block, state, x, y, z, from) {
-                any = true
-                break
-            }
-        }
-        if not any {
-            return Meal.No
-        }
-        _ = try spread_from_random_face(f, mut level, block, state, x, y, z)
-        return Meal.Used
-    }
-    if f.is_a(block, String("MossyCarpetBlock")) {
-        // `MossyCarpetBlock`: a carpet's base with a topper above, `createTopperWithSideChance`
-        // with every side kept; it set there, flags 3.
-        if not f.get_bool(state, String("bottom")) {
-            return Meal.No
-        }
-        let previous = try level.state(f, x, y + 1, z)
-        let on = f.block(previous) == block
-        if (on and f.get_bool(previous, String("bottom"))) or not (on or f.replaceable(previous)) {
-            return Meal.No
-        }
-        let topper = try mossy_updated(f, level, block, try f.with_bool(f.default_state(block), String("bottom"), false), x, y + 1, z, true)
-        if not mossy_has_faces(f, topper) or topper == previous {
-            return Meal.No
-        }
-        _ = level.set_block(x, y + 1, z, topper, UPDATE_ALL)
-        return Meal.Used
-    }
-    if name == "minecraft:grass_block" {
-        // `GrassBlock`: with air above in the world; 128 tries from above it, each walking a
-        // sixteenth of its number of steps, each step at most 1 each way, drawn x, then y, then a
-        // draw of 3 it's multiplied by and halved, then z, given up off grass below or into a
-        // block whose collision is full, `stopBonemealSpread`; `placeBonemealEffect` where it
-        // ends.
-        if not f.is_air(try level.state(f, x, y + 1, z)) or not level.in_height(y + 1) {
-            return Meal.No
-        }
-        for attempt in 0..128 {
-            var tx = x
-            var ty = y + 1
-            var tz = z
-            var stopped = false
-            let steps = attempt / 16
-            for _ in 0..steps {
-                let dx = level.next_int_below(3) - 1
-                let up = level.next_int_below(3) - 1
-                let dy = up * level.next_int_below(3) / 2
-                let dz = level.next_int_below(3) - 1
-                tx += dx
-                ty += dy
-                tz += dz
-                if f.block(try level.state(f, tx, ty - 1, tz)) != block or collision_full_at(f, level, try level.state(f, tx, ty, tz), tx, ty, tz) {
-                    stopped = true
-                    break
-                }
-            }
-            if not stopped {
-                try meal_effect(e, ticks, mut level, tx, ty, tz)
-            }
-        }
         return Meal.Used
     }
     if name == "minecraft:netherrack" {
         return try grow_netherrack(f, mut level, x, y, z)
     }
-    if name == "minecraft:sea_pickle" {
-        return try grow_pickles(f, mut level, state, x, y, z)
-    }
     return Meal.No
+}
+
+fn grow_bamboo<L: SpawnLevel + LevelWriter + RandomSource + BlockAccess + BlockLevel>(f: Facts, level: mut L, block: u32, x: i32, y: i32, z: i32) -> Meal ! Thrown {
+    var above = 0
+    while above < 16 and f.block(try level.state(f, x, y + above + 1, z)) == block {
+        above += 1
+    }
+    var below = 0
+    while below < 16 and f.block(try level.state(f, x, y - below - 1, z)) == block {
+        below += 1
+    }
+    var total = above + below + 1
+    let stage_p = f.codec.prop(block, String("stage"))
+    let top = try level.state(f, x, y + above, z)
+    let grows_to = y + above + 1
+    let top_stage = if let p = stage_p { i32.wrap(p.get(top)) } else { f.get_int(top, String("stage")) ?? 0 }
+    if total >= 16 or top_stage == 1 or not level.in_height(grows_to) or not f.is_air(try level.state(f, x, grows_to, z)) {
+        return Meal.No
+    }
+    let more = 1 + level.next_int_below(2)
+    for step in 0..more {
+        let ty = y + above
+        let t = if step == 0 { top } else { try level.state(f, x, ty, z) }
+        if step > 0 {
+            let stg = if let p = stage_p { i32.wrap(p.get(t)) } else { f.get_int(t, String("stage")) ?? 0 }
+            if total >= 16 or stg == 1 or not level.in_height(ty + 1) or not f.is_air(try level.state(f, x, ty + 1, z)) {
+                return Meal.Used
+            }
+        }
+        try bamboo_grows(f, mut level, t, x, ty, z, total)
+        above += 1
+        total += 1
+    }
+    return Meal.Used
+}
+
+fn grow_grass_block<L: SpawnLevel + LevelWriter + RandomSource + BlockAccess + BlockLevel + DropLevel + PushUps + FeatureAccess>(e: Env, ticks: RandomTicks, level: mut L, block: u32, x: i32, y: i32, z: i32) -> Meal ! Thrown {
+    let Env { facts: f, .. } = e
+    let above = try level.state(f, x, y + 1, z)
+    if not f.is_air(above) or not level.in_height(y + 1) {
+        return Meal.No
+    }
+    let short_grass_id = f.block_named(String("minecraft:short_grass"))
+    for attempt in 0..128 {
+        var tx = x
+        var ty = y + 1
+        var tz = z
+        var stopped = false
+        var has_cur = attempt == 0
+        var cur_state = above
+        let steps = attempt / 16
+        for _ in 0..steps {
+            let dx = level.next_int_below(3) - 1
+            let up = level.next_int_below(3) - 1
+            let dy = up * level.next_int_below(3) / 2
+            let dz = level.next_int_below(3) - 1
+            tx += dx
+            ty += dy
+            tz += dz
+            if f.block(try level.state(f, tx, ty - 1, tz)) != block {
+                stopped = true
+                break
+            }
+            cur_state = try level.state(f, tx, ty, tz)
+            if collision_full_at(f, level, cur_state, tx, ty, tz) {
+                stopped = true
+                break
+            }
+            has_cur = true
+        }
+        if not stopped {
+            let s = if has_cur { cur_state } else { try level.state(f, tx, ty, tz) }
+            try meal_effect_with(e, ticks, mut level, short_grass_id, s, tx, ty, tz)
+        }
+    }
+    return Meal.Used
 }
 
 // The head block of the growing plant body `name` and the way it grows, up 1 or down -1.
@@ -540,13 +659,23 @@ fn heads(name: String) -> (str, i32)? {
 // many came before, `NetherVines.getBlocksToGrowWhenBonemealed`, while what's there is what it
 // grows into in the world, each a year older than the last, at most 25, flags 3.
 fn grow_head<L: SpawnLevel + LevelWriter + RandomSource + BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32) -> Meal ! Thrown {
-    let name = f.codec.blocks.name(f.block(state))
-    let kelp = name == "minecraft:kelp"
-    let step = if kelp or name == "minecraft:twisting_vines" { 1 } else { -1 }
+    let block = f.block(state)
+    let kelp = block == f.ids.kelp
+    let step = if kelp or f.codec.blocks.name(block) == "minecraft:twisting_vines" { 1 } else { -1 }
+    return try grow_head_known(f, mut level, state, kelp, step, x, y, z)
+}
+
+fn grow_head_known<L: SpawnLevel + LevelWriter + RandomSource + BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, kelp: bool, step: i32, x: i32, y: i32, z: i32) -> Meal ! Thrown {
     if not grows_into(f, kelp, try level.state(f, x, y + step, z)) or not level.in_height(y + step) {
         return Meal.No
     }
-    var age = ((f.get_int(state, String("age")) ?? 0) + 1).min(25)
+    let block = f.block(state)
+    let age_p = f.codec.prop(block, String("age"))
+    var age = ((if let p = age_p {
+        if let low = f.codec.int_start(p) { low + i32.wrap(p.get(state)) } else { 0 }
+    } else {
+        f.get_int(state, String("age")) ?? 0
+    }) + 1).min(25)
     var count = 1
     if not kelp {
         count = 0
@@ -561,7 +690,17 @@ fn grow_head<L: SpawnLevel + LevelWriter + RandomSource + BlockAccess + BlockLev
         if not grows_into(f, kelp, try level.state(f, x, at, z)) or not level.in_height(at) {
             break
         }
-        _ = level.set_block(x, at, z, try f.with_int(state, String("age"), age), UPDATE_ALL)
+        let next = if let p = age_p {
+            if let low = f.codec.int_start(p) {
+                let idx = age - low
+                if idx >= 0 and u32.wrap(idx) < p.count { p.set(state, u32.wrap(idx)) } else { try f.with_int(state, String("age"), age) }
+            } else {
+                try f.with_int(state, String("age"), age)
+            }
+        } else {
+            try f.with_int(state, String("age"), age)
+        }
+        _ = level.set_block(x, at, z, next, UPDATE_ALL)
         at += step
         age = (age + 1).min(25)
     }
@@ -576,13 +715,16 @@ fn grows_into(f: Facts, kelp: bool, state: u32) -> bool {
 // `DoublePlantBlock.placeAt` of `plant` at x, y, z with flags 2: its lower half there and its
 // upper above, each waterlogged where it can be as there's water, `copyWaterloggedFrom`.
 fn place_double<L: BlockAccess + LevelWriter>(f: Facts, level: mut L, plant: u32, x: i32, y: i32, z: i32) ! Thrown {
-    for (dy, half) in [(0, "lower"), (1, "upper")] {
-        var s = try f.with_name(plant, String("half"), String(half))
-        if f.get_name(s, String("waterlogged")) != none {
-            s = try f.with_bool(s, String("waterlogged"), f.fluid_in(try level.state(f, x, y + dy, z), "minecraft:water"))
-        }
-        _ = level.set_block(x, y + dy, z, s, 2)
+    var lower = try f.double_plant_lower(plant)
+    if let wl = f.with_waterlogged(lower, f.in_water_tag(try level.state(f, x, y, z))) {
+        lower = wl
     }
+    _ = level.set_block(x, y, z, lower, 2)
+    var upper = try f.double_plant_upper(plant)
+    if let wl = f.with_waterlogged(upper, f.in_water_tag(try level.state(f, x, y + 1, z))) {
+        upper = wl
+    }
+    _ = level.set_block(x, y + 1, z, upper, 2)
 }
 
 // `NetherrackBlock`: where what's above lets skylight down and nylium is in the 3 by 3 by 3 about
@@ -591,7 +733,6 @@ fn grow_netherrack<L: SpawnLevel + LevelWriter + RandomSource + BlockAccess + Bl
     if f.flags(try level.state(f, x, y + 1, z)) & PROPAGATES_SKYLIGHT_DOWN == 0 {
         return Meal.No
     }
-    let nylium = f.tag(String("minecraft:nylium"))
     let warped = try f.named_block(String("warped_nylium"))
     let crimson = try f.named_block(String("crimson_nylium"))
     var red = false
@@ -601,16 +742,26 @@ fn grow_netherrack<L: SpawnLevel + LevelWriter + RandomSource + BlockAccess + Bl
         for dy in -1..2 {
             for dz in -1..2 {
                 let s = try level.state(f, x + dx, y + dy, z + dz)
-                if f.in_set(s, nylium) {
-                    any = true
-                    if f.block(s) == warped {
+                let b = f.block(s)
+                if not blue and b == warped {
+                    if f.in_tag(s, "minecraft:nylium") {
+                        any = true
                         blue = true
-                    } else if f.block(s) == crimson {
-                        red = true
+                        if red { break }
                     }
+                } else if not red and b == crimson {
+                    if f.in_tag(s, "minecraft:nylium") {
+                        any = true
+                        red = true
+                        if blue { break }
+                    }
+                } else if not any and not f.is_air(s) and f.in_tag(s, "minecraft:nylium") {
+                    any = true
                 }
             }
+            if blue and red { break }
         }
+        if blue and red { break }
     }
     if not any {
         return Meal.No
@@ -630,11 +781,13 @@ fn grow_netherrack<L: SpawnLevel + LevelWriter + RandomSource + BlockAccess + Bl
 // and back, the two blocks from here down, each but this one one time in 6 drawn and in water,
 // sea pickles on a coral block, 1 to 4 drawn, flags 3; then this one 4, flags 2.
 fn grow_pickles<L: SpawnLevel + LevelWriter + RandomSource + BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32) -> Meal ! Thrown {
-    if not f.get_bool(state, String("waterlogged")) or not f.in_tag(try level.state(f, x, y - 1, z), "minecraft:coral_blocks") {
+    if not f.state_waterlogged(state) or not f.in_tag(try level.state(f, x, y - 1, z), "minecraft:coral_blocks") {
         return Meal.No
     }
-    let corals = f.tag(String("minecraft:coral_blocks"))
     let pickle = f.block(state)
+    let def_pickle = f.default_state(pickle)
+    let pickles_p = f.codec.prop(pickle, String("pickles"))
+    let low = if let p = pickles_p { f.codec.int_start(p) ?? 1 } else { 1 }
     var span = 1
     var back = 0
     for dx in 0..5 {
@@ -643,9 +796,15 @@ fn grow_pickles<L: SpawnLevel + LevelWriter + RandomSource + BlockAccess + Block
                 let px = x - 2 + dx
                 let pz = z - back + dz
                 if (px != x or py != y or pz != z) and level.next_int_below(6) == 0 and f.block(try level.state(f, px, py, pz)) == f.ids.water {
-                    if f.in_set(try level.state(f, px, py - 1, pz), corals) {
+                    if f.in_tag(try level.state(f, px, py - 1, pz), "minecraft:coral_blocks") {
                         let n = level.next_int_below(4) + 1
-                        _ = level.set_block(px, py, pz, try f.with_int(f.default_state(pickle), String("pickles"), n), UPDATE_ALL)
+                        let placed = if let p = pickles_p {
+                            let idx = n - low
+                            if idx >= 0 and u32.wrap(idx) < p.count { p.set(def_pickle, u32.wrap(idx)) } else { try f.with_int(def_pickle, String("pickles"), n) }
+                        } else {
+                            try f.with_int(def_pickle, String("pickles"), n)
+                        }
+                        _ = level.set_block(px, py, pz, placed, UPDATE_ALL)
                     }
                 }
             }
@@ -658,7 +817,13 @@ fn grow_pickles<L: SpawnLevel + LevelWriter + RandomSource + BlockAccess + Block
             back -= 1
         }
     }
-    _ = level.set_block(x, y, z, try f.with_int(state, String("pickles"), 4), 2)
+    let grown = if let p = pickles_p {
+        let idx = 4 - low
+        if idx >= 0 and u32.wrap(idx) < p.count { p.set(state, u32.wrap(idx)) } else { try f.with_int(state, String("pickles"), 4) }
+    } else {
+        try f.with_int(state, String("pickles"), 4)
+    }
+    _ = level.set_block(x, y, z, grown, 2)
     return Meal.Used
 }
 
@@ -689,23 +854,20 @@ fn dripleaf_fits<L: BlockAccess + BlockLevel>(f: Facts, level: L, x: i32, y: i32
     return f.is_air(s) or f.block(s) == f.ids.water or f.codec.blocks.name(f.block(s)) == "minecraft:small_dripleaf"
 }
 
-// `BigDripleafBlock.place` or `BigDripleafStemBlock.place` of `name` at x, y, z facing `facing`,
-// waterlogged where there's water's source, flags 3.
-fn place_dripleaf<L: BlockAccess + LevelWriter>(f: Facts, level: mut L, name: str, x: i32, y: i32, z: i32, facing: String) ! Thrown {
+// `BigDripleafBlock.place` or `BigDripleafStemBlock.place` of `block_id` at x, y, z facing
+// `facing`, waterlogged where there's water's source, flags 3.
+fn place_dripleaf_id<L: BlockAccess + LevelWriter>(f: Facts, level: mut L, block_id: u32, x: i32, y: i32, z: i32, facing: String) ! Thrown {
     let wet = f.is_source_of(try level.state(f, x, y, z), WATER_FLUID)
-    var s = f.default_state(try f.named_block(String(name)))
-    s = try f.with_bool(s, String("waterlogged"), wet)
+    var s = f.default_state(block_id)
+    s = f.with_waterlogged(s, wet) ?? try f.with_bool(s, String("waterlogged"), wet)
     s = try f.with_name(s, String("facing"), facing)
     _ = level.set_block(x, y, z, s, UPDATE_ALL)
 }
 
-// `GrassBlock.placeBonemealEffect` at x, y, z: short grass there given bone meal one time in 10,
-// by a float drawn, where it can be; then where there was air in the world, one time in 8 by a
-// float drawn one of the biome's bone-meal features, else `grass_bonemeal`, placed there.
-fn meal_effect<L: SpawnLevel + LevelWriter + RandomSource + BlockAccess + BlockLevel + DropLevel + PushUps + FeatureAccess>(e: Env, ticks: RandomTicks, level: mut L, x: i32, y: i32, z: i32) ! Thrown {
+// `GrassBlock.placeBonemealEffect` at x, y, z with pre-read state `s` and hoisted `short_grass_id`.
+fn meal_effect_with<L: SpawnLevel + LevelWriter + RandomSource + BlockAccess + BlockLevel + DropLevel + PushUps + FeatureAccess>(e: Env, ticks: RandomTicks, level: mut L, short_grass_id: u32?, s: u32, x: i32, y: i32, z: i32) ! Thrown {
     let Env { facts: f, .. } = e
-    let s = try level.state(f, x, y, z)
-    if f.codec.blocks.name(f.block(s)) == "minecraft:short_grass" and level.next_float() < 0.1f32 {
+    if short_grass_id == some(f.block(s)) and level.next_float() < 0.1f32 {
         _ = try grow_crop(e, ticks, mut level, x, y, z)
     }
     if f.is_air(s) and level.in_height(y) {
@@ -731,13 +893,19 @@ pub fn grow_water_plant<L: SpawnLevel + LevelWriter + RandomSource + BlockAccess
     if f.block(here) != f.ids.water or f.fluid_amount(here) != 8 {
         return false
     }
-    let seagrass = f.default_state(try f.named_block(String("seagrass")))
-    let walls = f.tag(String("minecraft:wall_corals"))
+    let seagrass_id = f.ids.seagrass
+    let seagrass = f.default_state(seagrass_id)
+    var wall_blocks_loaded = false
+    var wall_blocks = List<u32>()
+    var underwater_loaded = false
+    var underwater_blocks = List<u32>()
     for attempt in 0..128 {
         var tx = x
         var ty = y
         var tz = z
         var stopped = false
+        var has_cur = attempt == 0
+        var cur_state = here
         let steps = attempt / 16
         for _ in 0..steps {
             let dx = level.next_int_below(3) - 1
@@ -747,54 +915,64 @@ pub fn grow_water_plant<L: SpawnLevel + LevelWriter + RandomSource + BlockAccess
             tx += dx
             ty += dy
             tz += dz
-            if collision_full_at(f, level, try level.state(f, tx, ty, tz), tx, ty, tz) {
+            cur_state = try level.state(f, tx, ty, tz)
+            if collision_full_at(f, level, cur_state, tx, ty, tz) {
                 stopped = true
                 break
             }
+            has_cur = true
         }
         if stopped {
             continue
         }
         var grow = seagrass
+        var maybe_wall = false
         if level.coral_biome(tx, ty, tz) {
             if attempt == 0 and face != none and face != some(UP) and face != some(DOWN) {
-                if let s = random_of(f, mut level, "minecraft:wall_corals") {
+                if not wall_blocks_loaded {
+                    wall_blocks = f.tag_blocks(String("minecraft:wall_corals"))
+                    wall_blocks_loaded = true
+                }
+                if not wall_blocks.is_empty() {
+                    let s = f.default_state(wall_blocks[usize.wrap(level.next_int_below(i32.wrap(wall_blocks.len())))])
                     grow = f.try_name(s, String("facing"), direction_name(face ?? NORTH))
+                    maybe_wall = true
                 }
             } else if level.next_int_below(4) == 0 {
-                if let s = random_of(f, mut level, "minecraft:underwater_bonemeals") {
-                    grow = s
+                if not underwater_loaded {
+                    underwater_blocks = f.tag_blocks(String("minecraft:underwater_bonemeals"))
+                    underwater_loaded = true
+                }
+                if not underwater_blocks.is_empty() {
+                    grow = f.default_state(underwater_blocks[usize.wrap(level.next_int_below(i32.wrap(underwater_blocks.len())))])
+                    maybe_wall = true
                 }
             }
         }
-        if f.in_set(grow, walls) and f.has(grow, String("facing")) {
+        var survived = false
+        if maybe_wall and f.in_tag(grow, "minecraft:wall_corals") and f.has(grow, String("facing")) {
             var turns = 0
-            while turns < 4 and not try can_survive(e, level, grow, tx, ty, tz) {
+            while turns < 4 {
+                if try can_survive(e, level, grow, tx, ty, tz) {
+                    survived = true
+                    break
+                }
                 grow = f.try_name(grow, String("facing"), direction_name(horizontal(level.next_int_below(4))))
                 turns += 1
             }
         }
-        if not try can_survive(e, level, grow, tx, ty, tz) {
+        if not survived and not try can_survive(e, level, grow, tx, ty, tz) {
             continue
         }
-        let there = try level.state(f, tx, ty, tz)
-        if f.block(there) == f.ids.water and f.fluid_amount(there) == 8 {
+        let there = if has_cur { cur_state } else { try level.state(f, tx, ty, tz) }
+        let there_b = f.block(there)
+        if there_b == f.ids.water and f.fluid_amount(there) == 8 {
             _ = level.set_block(tx, ty, tz, grow, UPDATE_ALL)
-        } else if f.block(there) == f.block(seagrass) and try seagrass_grows(f, level, tx, ty, tz) and level.next_int_below(10) == 0 {
+        } else if there_b == seagrass_id and try seagrass_grows(f, level, tx, ty, tz) and level.next_int_below(10) == 0 {
             _ = try grow_crop(e, ticks, mut level, tx, ty, tz)
         }
     }
     return true
-}
-
-// `getRandomElementOf`: one of the blocks of the block tag `name` drawn, in the tag's own order,
-// `HolderSet.getRandomElement` (CAL-711); none from an empty one, without a draw.
-fn random_of<R: RandomSource>(f: Facts, random: mut R, name: str) -> u32? {
-    let blocks = f.tag_blocks(String(name))
-    if blocks.is_empty() {
-        return none
-    }
-    return some(f.default_state(blocks[usize.wrap(random.next_int_below(i32.wrap(blocks.len())))]))
 }
 
 // `SeagrassBlock.isValidBonemealTarget`: water above.

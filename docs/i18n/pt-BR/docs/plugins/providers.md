@@ -426,7 +426,7 @@ Cada provedor indica o recurso de que precisa. Um plugin pode verificar um recur
 | `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | As ops antigas de armazenamento de chunks inteiros, que não podem ser reivindicadas. Em vez disso, um plugin oferece o armazenamento de um mundo com `storage_claim`. Os arquivos do armazenamento aceitam `storage_file_read_at`, `storage_file_write_at` e `storage_file_size`. `storage_current_handle` retorna o identificador do armazenamento em qualquer chamada de armazenamento. Veja [armazenamento de chunks](../../../../../docs/plugins/STORAGE.md). |
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | A IA de um tipo de mob, em uma fase somente leitura e uma fase de alteração, e as metas que os plugins adicionam. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Buscas de caminho e custos de nós para mobs. |
-| `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | Spawners naturais e especiais. |
+| `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave`, 6 `spawner_minecart` | Spawners naturais e especiais. |
 | `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability`, 3 `knockback`, 4 `shield`, 5 `sweep` | Dano, armadura, encantamentos, knockback, ataques de varredura, escudos e o cooldown de dano. Veja [Combate](#combat). |
 | `"physics"` | `providers` | 0 `move` | Deslocamento antes da colisão das criaturas controladas pelo servidor e reivindicadas pelo provedor. |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | O comportamento dos blocos, personalizados e do vanilla. Veja [Regras de blocos](#block-rules). |
@@ -443,7 +443,9 @@ A [referência de provedores](../../../../../docs/plugins/api/providers.md) most
 
 Roteados hoje: `"auth"`, `"block_rules"`, `"combat"`, `"feature"`, `"fluid_rules"`, `"loot"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Reivindicar qualquer outro provedor falha com `unsupported`, então um plugin com um `@override` para ele não carrega. Todas as ops desses provedores são chamadas. Uma reivindicação de `"worldgen"` feita sem `stages:` cobre só o estágio `terrain`.
 
-Reivindique uma categoria como `minecraft:monster` para `natural`, ou `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` ou `minecraft:wandering_trader` para `special`. Ambas as operações retornam uma lista NBT binária (vazia para suprimir) ou o byte `0` para vanilla. Use `provider_claim_ops` para ativar `caps` e alterar os limites globais, regionais ou locais de uma categoria. Reivindique `minecraft:spawner` ou `minecraft:trial_spawner` para delegar, pular ou substituir SpawnData em um ciclo ou tentativa. Carrinhos e a geração inicial de criaturas de chunks ficam de fora.
+Reivindique uma categoria como `minecraft:monster` para `natural`, ou `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` ou `minecraft:wandering_trader` para `special`. Ambas as operações retornam uma lista NBT binária (vazia para suprimir) ou o byte `0` para vanilla. Use `provider_claim_ops` para ativar `caps` e alterar os limites globais, regionais ou locais de uma categoria. Reivindique `minecraft:spawner` ou `minecraft:trial_spawner` para delegar, pular ou substituir SpawnData em um ciclo ou tentativa. A geração inicial de criaturas de chunks fica de fora.
+
+Reivindique `minecraft:spawner_minecart` separadamente para `spawner_minecart` (operação 6, API 1.126). O servidor consulta uma vez antes das tentativas de `SpawnCount` de cada ciclo. Use `cart` para distinguir os carrinhos durante a chamada, mesmo que ocupem o mesmo bloco. O identificador não dá acesso à entidade. Não o armazene. `world` indica a dimensão e `pos` o bloco onde está o carrinho. Retorne o byte `0` para usar `spawn_data`, o byte `1` para pular todas as tentativas sem reiniciar a espera ou um composto SpawnData substituto apenas para este ciclo. Se a resposta for inválida, o tipo for desconhecido ou a entidade for um jogador, o servidor usará os dados originais.
 
 Reivindique `minecraft:raid` para `raid_wave`. A chamada ocorre uma vez após a escolha do bloco e antes do sorteio da composição. Delegar retorna o marcador do vanilla, não as criaturas. Pular conta uma onda e mantém a contagem regressiva. O servidor valida a lista inteira pelos máximos por tipo, dificuldade, onda e bônus, incluindo os cavaleiros que adiciona e monta. As posições ficam dentro do bloco na altura do vanilla. O servidor mantém o estado, a barra, o presságio, os capitães e o controle dos invasores e ondas.
 
@@ -515,5 +517,28 @@ fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiErro
 ```
 
 `read_offers` devolve cópias independentes na ordem do sorteio. Cada `TradeItem` aceita de 1 a 99 unidades. Os componentes indicados para o pagamento precisam coincidir exatamente. Somente o resultado permite remover um componente com uma tag composta vazia em uma chave que começa com `!`. `write_offers` verifica os valores numéricos salvos e limita a 1 MiB tanto o tamanho codificado quanto o uso de memória contabilizado. O servidor valida os nomes dos itens e componentes e calcula o preço para o cliente.
+
+Use `offer.adjusted_buy(ctx)` para o primeiro custo com o ajuste salvo ou `offer.villager_buy(ctx, 10, some(0))` para um cliente com reputação 10 e Herói da vila I. Omita o último argumento se não houver efeito. Ambos retornam uma cópia com a demanda e o limite da pilha aplicados. Nenhum deles muda o segundo custo, verifica o estoque ou abre um menu. Ambos chamam `trade_price` com uma única oferta.
+
+Com `offer.keep_special_price = true`, o valor de `special_price` se mantém nas trocas de cliente e reposições. A reputação e o efeito Herói da vila deixam de dar descontos ou acréscimos. A demanda ainda pode mudar o preço. Use um multiplicador zero para ignorá-la também.
+
+Antes de usar `keep_special_price` ou `trade_price`, verifique se `ctx.abi_version()` retorna pelo menos `0x1008c` (API `1.140`). Servidores mais antigos aceitam um valor de `api_version` com a mesma versão principal. Eles descartam a marca já no sorteio da oferta, então o próximo cliente pode alterar o preço especial sem aviso. O Minecraft vanilla também ignora essa marca.
+
+Para consultar um preço em uma região, passe o valor `i64` de `weighted()` diretamente para `villager_buy`. Este exemplo pressupõe que o cliente não tenha o efeito Herói da vila. Se faltarem as fofocas ou o registro do cliente, a reputação será zero. Os erros de leitura são propagados.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, STATUS_UNSUPPORTED, Uuid}
+import calcite.gossip.{VillagerGossip}
+import calcite.trade_offers.{TradeItem, TradeOffer}
+
+pub fn customer_quote(ctx: RegionCtx, villager: Entity, customer: Uuid, offer: TradeOffer) -> TradeItem ! AbiError {
+    if (try ctx.abi_version()) < 0x1008c { fail AbiError { code: STATUS_UNSUPPORTED } }
+    var reputation: i64 = 0
+    if let saved = try VillagerGossip.read(ctx, villager) {
+        if let points = saved.by_target.get(customer) { reputation = points.weighted() }
+    }
+    return try offer.villager_buy(ctx, reputation)
+}
+```
 
 Referência (em inglês): [provider](../../../../../docs/plugins/api/provider.md), [providers](../../../../../docs/plugins/api/providers.md).

@@ -117,6 +117,10 @@ pub fn parry(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
 
 `change` は変更内容、`component` は実際の値を返します。`unset` は既定値を無効化し、`reset` は既定値に戻し、`copy_component` は解決済みの値を一つコピーします。`set` にはコーデックが受け付ける永続コンポーネントを指定できます。`Tool` のルールは速度とドロップを個別に順番に判定します。`modifier` は属性と ID の組を一つ置き換え、`on_consume` は効果を追加します。
 
+API 1.142 以降では `components(ctx)` ([`item_defaults`](api/inventory.md#item_defaults)) で継承した既定値を含むすべての有効な値を取得できます。`item_defaults` はロードのコールバック内で呼び出すと `wrong_phase` を返します。初回ロード時もプラグインの再ロード時も `on_load` では同じです。`changed_keys()` は削除を含む編集済みの ID だけを列挙します。`overridden` は既定値との差を調べます。
+
+`with_changes` は選択した変更を新しいスタックにコピーし、結果全体を検証します。フィルターは完全な ID を受け取ります。`minecraft:enchantments` または `minecraft:stored_enchantments` を選ぶと、そのコンポーネントに対応する無効なエンチャントもコピーされます。`matches_without` は指定したコンポーネントを無視し、最後の引数が `true` なら個数も無視します。除外リストに未知のコンポーネントがある場合、`matches_without` は `not_found` を返します。アイテムの種類と無効なエンチャントは常に比較します。
+
 `parry` は通常の最大リーチを 4 ブロックに設定し、ガード中に条件を満たす攻撃のダメージを半減させます。`attack_range` のないアイテムはプレイヤーの `entity_interaction_range` を使います。`parry` のあとはコンポーネントの値に切り替わり、当たり判定の余白は 0.3、クリエイティブのリーチは 5 になります。`read` は継承した値も読み取り、コンポーネントがなければ `none` を返します。`set` が置き換えるのはそのコンポーネントだけです。`damage_reductions` では一致するすべてのルールが順番に適用されます。空のリストではダメージを軽減しません。`types` と `bypassed_by` には `REGISTRY_DAMAGE_TYPE` の `RegistrySet`、アイテムの消耗には `BlockingWear`、効果音には `SoundEvent` を使います。
 
 `put_data` と `put_tag` はクライアントから見える名前空間付きの `custom_data` を保存します。残り回数や所有者の判定には使わないでください。非公開コンポーネントはサーバー内に留まり、他のサーバープラグインからも読み取れます。
@@ -124,6 +128,26 @@ pub fn parry(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
 `edit.bind_to(ctx, owner)` で個別のスタックをプレイヤーの UUID に紐付けます。`edit.bound_to(ctx)` で確認し、`edit.unbind(ctx)` で解除できます。編集したスタックを保存してください。UUID は `minecraft:custom_data` の `calcite:soulbound` に表示されます。未対応の古いサーバーでは通常のデータとして扱われます。
 
 所有者はアイテムを移動したり装備したりできますが、捨てたりチェストに預けたりはできません。バインドしたブロックは設置できません。ボート、トロッコ、防具立て、絵画はバインドしていても設置でき、壊すと普通のアイテムになります。消滅の呪いがあっても死亡時に保持されます。中に入れたバンドルや箱にも制限がかかり、ホッパーでも移動できません。消費や耐久値の減少は防ぎません。管理者や書き込み権限のあるプラグインは交換や削除が可能です。
+
+### ツールチップとモデルデータ {#tooltips-and-model-data}
+
+この例ではツールチップのエンチャント表示を隠し、`strings` を `reward` だけのリストに置き換えます。アイテムの見た目を変えるには、リソースパック側でこの値を使う必要があります。`mark_reward` は別のスタックを返し、インベントリは変更しません。
+
+```calx
+import calcite.{RegionCtx, AbiError}
+import calcite.items.{edit_item, TooltipEdit, ModelDataEdit}
+
+pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    _ = try item.edit_tooltip(ctx, TooltipEdit { hide: [String("enchantments")] })
+    _ = try item.edit_model_data(ctx, ModelDataEdit { strings: some([String("reward")]) })
+    return try item.build(ctx)
+}
+```
+
+`item.current_tooltip(ctx)` の戻り値で `.hides(name)` を呼ぶと、指定したコンポーネントが非表示の一覧にあるかを `hide_tooltip` の設定に関係なく確認できます。`enchantments` と `minecraft:enchantments` のように表記を変えても、同じコンポーネントを `hide` と `show` の両方には指定できません。
+
+`item.current_model_data(ctx)` は実際に適用されるモデルデータを読み取ります。指定したリストだけが置き換わります。`[]` を渡すとそのチャンネルが空になり、ほかのチャンネルの値と順序は変わりません。新しい色は 24 ビット RGB で指定します。値が変わらなければ、コンポーネントが未指定、削除済み、継承のいずれであっても、その状態を保ちます。
 
 ### プレイヤーごとの説明文 {#lore-per-viewer}
 
@@ -136,6 +160,14 @@ pub fn parry(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
 ### アイテムのアビリティ {#item-abilities}
 
 `calcite.item_abilities` は、アイテムを使ったクリックを 1 つのアクションに変えます。アビリティのきっかけになるイベントを `@on` で購読します：`"player_use_item"`（右クリック）、`"player_interact_block"`、`"player_interact_entity"`、`"player_swing"` です。`ability_input(ctx, e)` はイベントを読み取り、手が空の場合や、ほかのハンドラーがすでに処理したクリックの場合は `none` を返します。`claim(ctx, rule)` はアイテム、手、スニークを確かめ、スロットをもう一度調べてから、クリックを処理済みにします。そのため、何かをする前に呼び出してください。
+
+`player_interact_block` では `calcite.item_abilities` の `BlockClick.read(e)` でクリックを読み取ります。`set_block(ctx, false)` を呼ぶとブロックの操作を飛ばし、樽に接する位置にブロックを置くなど、アイテムの使用を試みます。`set_item(ctx, false)` を呼ぶと、樽を開くなどのメインハンドの通常操作は残しつつ、ブロックへのアイテムの受け渡しと設置を防ぎます。
+
+アイテムを無効にした場合、元のスタックで通常 `TRY_WITH_EMPTY_HAND` が返るときだけ、ブロックのメインハンドの既定動作に進みます。花が入った植木鉢を別の花でクリックしてもそのままです。オフハンドにグロウストーンを持っていれば、棒でチャージ済みのリスポーンアンカーをクリックしても爆発しません。ケーキにろうそくを置ける場合は、設置も食べる動作も行いません。
+
+ブロックを無効にしてもライブインスタンスはクリックを受け取り、独自のメニューを開けます。古いサーバーで `BlockClick.read` は省略された各設定を `true` として扱います。
+
+両方の初期値は手ごとに `true` で、後続のハンドラーが個別に変更できます。スニーク、権限、クールダウンは通常どおり判定します。キャンセルすると両方の操作が止まります。別の `player_use_item` リクエストは個別に判定します。
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -159,7 +191,7 @@ pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-- `cooldown_ticks`（0 から 72000）は、アイテムにバニラのクールダウンを表示します。使えるのは `"player_use_item"` だけです。腕の振りはキャンセルできないので、`claim` しても攻撃は止まりません。
+- `cooldown_ticks`（0 から 72000）は、アイテムにバニラのクールダウンを表示します。使えるのは `"player_use_item"` だけです。腕振りを取得してもアニメーションは残ります。他のプレイヤーから隠すには `Event.cancel` を使います。攻撃は別に処理されます。
 - クールダウンの開始と同時に残りの使用回数を 1 回減らすには、`player_use_item` で `claim` に渡す `Ability` の `after_use: some(try item.build(ctx))` を指定します。この時点では変更の予約だけです。イベントが終わるまでスロットは変更しないでください。手を空にするには `after_use: some([])` を指定します。アイテムを残すにはこの引数を省略します。
 - ブロックへのクリックでは、使用のイベントも送られることがあります。プレイヤーごとに `AbilityGate` を持たせると、1 つのアビリティの実行は 1 ティックに 1 回までになります。
 - 判定にはアイテムの ID か非公開コンポーネントを使い、名前や説明文は使わないでください。名前や説明文はプレイヤーが真似できます。
@@ -172,6 +204,26 @@ pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
 | `calcite.item_triggers` | `first_trigger(ctx, e, rules)` は、アイテム、手、ブロック、ワールド、パーミッションなどを基に、イベントに一致する最初のルールのインデックスを返します。何かを実行することはありません。 |
 | `calcite.item_instances` | 一点物のアイテム。それぞれが、非公開コンポーネントと保存されるレコードにシリアル番号とリビジョンを持ち、古いリビジョンのコピーは拒否されます。グローバルインスタンスからのみ呼び出してください。アイテムを安全に渡す方法は、モジュールの冒頭のコメントで説明しています。 |
 | `calcite.item_models` | ビルドツール向け：リソースパックのアイテム定義、モデル、テクスチャ、装備のファイルを作ります（`ModelPack`）。これらはパッケージ化する前にプラグインのフォルダーに入れます。 |
+
+### パックを作る前に画像を確認する {#check-image-files-before-packing}
+
+`TextureAsset.new` は ID と PNG を対応付けます。`identifier()` は ID、`texture_path()` はリソースキー、`file()` はプラグインのルートからの相対パスを返します。`TextureAsset.from_file` は通常のパスから ID を推定します。第 2 引数で指定するキーはクライアントが画像を探す場所を表し、参照先は変更できません。
+
+パスを指定する場合は `smith:textures/entity/ash.png` のように `textures/` 配下の PNG を指定します。動物のスキンや着用中の装備のアニメーションには `none` を渡します。アニメーションのメタデータは、ブロックやアイテムのテクスチャなど、アトラス内のスプライトに適用されます。
+
+```calx
+import calcite.{AbiError}
+import calcite.item_models.{ModelPack, TextureAsset}
+import calcite.variants.{SkinVariant}
+
+pub fn check_skin(pack: mut ModelPack, skin: SkinVariant, png: List<u8>) -> List<String> ! AbiError {
+    let ash = try TextureAsset.new("smith:entity/wolf/ash")
+    try pack.add_texture(ash, png, none)
+    return try pack.missing_textures(try skin.textures())
+}
+```
+
+`SkinVariant.textures()` は成体の画像から順に重複を除いて列挙します。`EquipmentLayers.textures()` は描画順を保ちます。同じ ID でも部位によってファイルが異なることがあります。`missing_textures` はこの名前空間で不足するファイルを 1 回ずつ列挙します。`include_external` を `true` にすると他の名前空間も含めます。確認できるのはこのビルドに追加したファイルだけです。
 
 ### 装備セットとステータス {#equipment-sets-and-stats}
 
@@ -227,12 +279,35 @@ pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? 
 
 花火の星は `FireworkExplosion` と `FireworkShape` で作ります。`colors` と `fade_colors` は符号付き整数の値、重複、順序を保持します。`has_trail` と `has_twinkle` は個別に設定できます。ロケット花火には最大 256 個の効果を設定できます。`flight_duration` の設定範囲は 0 から 255 です。通常のロケット花火は 1 を継承します。空の `Fireworks` コンポーネントでは 0 になります。
 
+## コンテナのスロットを保存する {#saving-container-slots}
+
+1 つのブロックエンティティの `Items` リストを `ItemSlots.read_items` に渡します。コーデックはスロット番号の数値を整数に変換します。`Slot` を省略すると 0 になります。下位 8 ビットだけを使うため、`-1b` はスロット 255 を表します。`minecraft:container` を `ItemSlots.read_container` で読み取るには、数値の `slot` と入れ子の `item` が必要です。末尾の空きスロットを残すには、毎回容量（0～256）を指定します。どちらも不正な行、スロットの重複、範囲外の番号を拒否します。リスト全体がアイテム NBT の 2 MiB 制限に収まる必要があります。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_slots.{ItemSlots}
+import calcite.items.{new_item}
+import std.nbt.{Tag}
+
+pub fn packed(ctx: RegionCtx, items: Tag) -> List<u8> ! AbiError {
+    let slots = try ItemSlots.read_items(ctx, 27, items)
+    var box = try new_item("shulker_box")
+    try box.set("container", try slots.container(ctx))
+    return try box.build(ctx)
+}
+```
+
+`ItemSlots.empty(size)` か保存済みのリストから始めます。`get(slot)` はコピーまたは `none` を返します。どちらの方法でも、保存済みの数量が 1～99 個なら、そのアイテムの現在のスタック上限を超えていてもそのまま読み取ります。書き込む前に `build(ctx)` でスタックを検証してください。`set(ctx, slot, stack)` は置き換える前にスタックを検証します。空にするには `none` を渡します。`items(ctx)` と `container(ctx)` は各スタックを検証してから、中身のあるスロットだけを番号順に出力します。インベントリには書き込みません。
+
+`edit.with_type(ctx, "iron_pickaxe")` は個数、明示した値、削除指定を保った検証済みのコピーを作ります。他のコンポーネントは新しい種類の既定値を継承します。個数が新しい上限を超えて失敗しても、元のスタックは変わりません。
+
 ## SDK を使わずにスタックを作る {#building-stacks-without-the-sdk}
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
 | `item_make(item, count, components)` | アイテムのレジストリエントリ `item` から、個数 `count` のスタックを `components` 付きで作ります。`components` はデータコンポーネントのパッチの複合タグで、スタックの `components` と同じ形です。ID の前の `!` はそのコンポーネントを取り除きます。パッチがなければ空のバイト列を渡します。スタックを `inventory_set` が受け取る NBT で返します。スタックはバニラがコマンドのアイテム引数から作るスタックと同じように検証されます：各コンポーネントをコーデックで、個数を 1 からアイテムの最大スタック数までで。 | アイテムでないエントリは `bad_handle`。空気、1 から最大スタック数の外の個数、存在しないコンポーネントの種類、コーデックが受け付けない値、送信だけで保存されないプラグインのコンポーネント、`"calcite:item"` を設定する `custom_data`、NBT で 2 MiB を超えるスタック、複合タグでない `components` は `bad_argument`。`components` が NBT でなければ `bad_layout`。ワールドのレジストリが揃う前（`on_load` の中など）は `wrong_phase`。 |
 | `item_component(stack, component)` | コンポーネントの種類のレジストリエントリから、スタックのデータコンポーネントの 1 つを NBT で返します。スタック自身の値、なければアイテムの既定値です。どちらにもない場合と空のスタックでは空のバイト列。 | コンポーネントの種類でないエントリは `bad_handle`。スタックとして読めないスタックは `bad_argument`。`stack` が NBT でなければ `bad_layout`。ワールドのレジストリが揃う前は `wrong_phase`。 |
+| `item_potion(stack)` | スタックのポーションの内容、適用前の基本効果と表示色を読み取ります。効果は付与しません。 保存された `contents`、リスト `base_effects`、32 ビット整数 `color` を含む NBT コンパウンド。コンポーネントがない場合やスタックが空の場合は 0 バイトです。 | `bad_argument`, `bad_layout`, `wrong_phase` |
 | `item_crafting_remainder(item)` | 材料を 1 個使うと通常クラフト欄に残るアイテムを返します。残るのは 1 個で、コンポーネントは既定のままです。 | 何も残らない場合や残るアイテムが利用できない場合は `not_found`、エントリが無効、廃止済み、または別のレジストリに属する場合は `bad_handle`、ロード中やアイテムレジストリの準備が整う前は `wrong_phase`。 |
 
 水入りバケツを使うと空のバケツが残ります。カスタムアイテムの場合は、登録前に `ItemType.crafting_remainder` に `some(String("minecraft:bowl"))` などの値を設定します。本の複製のように、何が残るかをレシピ側で決める場合もあります。`minecraft:use_remainder` コンポーネントはアイテムを使用したときに適用されます。
@@ -244,6 +319,18 @@ var patch = List<u8>()
 encode_any(parse_snbt("\{'minecraft:damage': 5, 'minecraft:custom_name': 'Edge'\}")!, mut patch)
 let edge = try ctx.item_make(sword, 1, patch)
 let worn = try ctx.item_component(edge, damage)    // 5, as NBT
+```
+
+ポーションや効果付きの矢を編集するときは基本効果を分けておきます。カスタム効果のリストに加えると二重に適用されます。`effects()` は持続時間を調整する前の両方の効果を順番に返します。
+
+```calx
+import calcite.potions.{potion_of}
+
+if let info = try potion_of(ctx, stack) {
+    var contents = info.contents.copy()
+    contents.custom_color = some(0x3366cc)
+    try contents.apply(mut edit)
+}
 ```
 
 ## 仮想コンテナ {#virtual-containers}
@@ -376,6 +463,27 @@ pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
 
 `player_item_sequence(player)` に 1 を足した番号から始めます。プラグインとプレイヤーの組み合わせごとに未確定のリクエストは 1 件だけにしてください。後の呼び出しで番号を確認し、同じリクエストを再試行するときは同じ番号を使います。サーバーは取引記録をインベントリと一緒に保存します。保存前のクラッシュやバックアップの復元で両方が元に戻ることがあります。バニラは保存時に取引記録を破棄します。プラグインのデータ、コマンド、外部決済は別扱いです。
 
+### プレイヤーの装備 {#player-equipment}
+
+`PlayerEquipment.read` は選択中のホットバーのスロット、オフハンド、防具の4スロットを読み取ります。1か所を変更するか、`ArmorContents` を `replace_armor` に渡します。省略した部位は空になります。`clear_armor` は両手のアイテムを残します。`clear_hands_and_armor` は6個のスタックをすべて削除します。他の所持品は変わりません。交換前にその部位に装備できるかを確認してください。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.equipment.{PlayerEquipment, Slot}
+import calcite.items.{new_item}
+
+pub fn fit_armor(ctx: RegionCtx, player: Player, sequence: i64) -> bool ! AbiError {
+    var gear = try PlayerEquipment.read(ctx, player)
+    let armor = try gear.armor(ctx)
+    if armor.feet != none or armor.head != none { return false }
+    try gear.set(Slot.Feet, some(try new_item("minecraft:iron_boots")))
+    try gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    return try gear.stage(ctx, sequence)
+}
+```
+
+同じコールバック内で `world_write` を使い、正の通し番号を指定して `stage` を呼びます。この例は本人が実行するコマンドで使います。アイテムの使用を引き受ける場合は、`handled` を true にし、`stage` を呼ぶ前に同じトランザクション内で使用した手のアイテムも変更します。例では空きスロット2か所を同時に埋めます。変更がなければ `false` を返します。受理されたら後の呼び出しで `player_item_sequence` を確認し、取引が確定したかを調べます。
+
 ### 一部だけ移す計画を立てる {#planning-a-partial-transfer}
 
 同じプレイヤーの `inventory_get` の結果をそのまま `StoragePlan.of` に渡します。0 から 35 のスロットから使う順に重複なく選び、予約したスロットは除きます。次の例では 3 スロットだけにリンゴを 80 個入れようとします。
@@ -401,6 +509,30 @@ pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! 
 `insert` は一致するスタックを先に埋めてから空きスロットを使います。アイテムの `max_stack_size` と任意のスロット上限（1 から 99、既定値 99）の小さい方が上限です。`remove` は指定した順に一致するアイテムを取り出します。どちらも見本の個数は無視し、指定した個数のうち移せた数を返します。非公開データ、入れ子のアイテムの個数、無効なエンチャントも一致する必要があります。`stack(slot)` で計画後の状態を読めます。
 
 計画を立てても所持品は変わりません。変更がなければ `transaction()` は `none` を返します。変更があればリクエストを組み立て、同じプレイヤーについて `player_item_transaction` に渡します。変更のあるスロットだけがスナップショットと照合されます。各スナップショットの上限は 262144 バイトです。リクエスト全体にも前述の上限が適用されます。
+
+### 取引の確認 {#checking-a-trade}
+
+現在の計画を `stock` で調べます。条件に合うエメラルドが 5 個、2 個、5 個の 3 スタックなら、`slots` には選択順にスロット番号と個数が並びます。見本が 5 個なら、`exact` に入るのは 1 番目と 3 番目のスロット番号です。`units` は 12 です。
+
+この取引ではエメラルド 7 個とリンゴ 1 個を支払います。`quote` は最大 36 件の支払いを順番に試してから、最大 36 件の報酬が入るか調べます。各組で数量を指定し、0 の項目は飛ばします。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.storage_plan.{Stock, StoragePlan, StorageQuote}
+
+pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiError {
+    let gems = try new_item("emerald", 5)
+    let stock = try plan.stock(ctx, gems)
+    let costs: List<(ItemEdit, u32)> = [(gems, 7u32), (try new_item("apple"), 1u32)]
+    let rewards: List<(ItemEdit, u32)> = [(try new_item("bread"), 4u32), (try new_item("carrot"), 2u32)]
+    return (stock, try plan.quote(ctx, costs, rewards))
+}
+```
+
+`StorageQuote.Missing` は支払い順に不足数を返し、報酬の確認を省きます。`StorageQuote.Overflow` は報酬順に入らない個数を返します。どちらも 0 を残します。`StorageQuote.Fits` には計画済みの変更も含まれ、差し引きで変更がなければ `none` になります。
+
+見積もりは計画を変えず、アイテムや空き枠も確保しません。`build` でリクエストのサイズを確認します。同じプレイヤーに対して送信し、後で `player_item_sequence` を確認してください。スロットの中身が変わった場合や報酬が別の人に紐付いている場合は、取引が失敗することがあります。
 
 ## キットをまとめて渡す {#giving-a-whole-kit}
 

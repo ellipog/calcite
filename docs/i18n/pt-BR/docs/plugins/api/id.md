@@ -103,7 +103,7 @@ Resultado: `str`. O estado, por exemplo `minecraft:chest[facing=north,type=singl
 
 ## game_event_info
 
-Consulta o alcance e a frequência de vibração de um evento de jogo integrado. Um evento de um plugin retorna `unsupported`. Uma entrada desconhecida ou de outro registro retorna `bad_handle`.
+Lê o alcance e a frequência de vibração. Um evento registrado sem configurações de notificação retorna `unsupported`. Uma entrada desconhecida ou de outro registro retorna `bad_handle`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -119,13 +119,32 @@ int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_pt
 
 Resultado: [`layout:GameEventInfo`](types.md#gameeventinfo). Alcance e frequência do evento.
 
+## synced_entry_name
+
+Busca um nome em um registro sincronizado de pacotes de dados. Se o namespace for omitido ou estiver vazio, usa `minecraft`. Retorna `wrong_phase` durante o carregamento do plugin ou antes de vincular os registros, `bad_argument` para um ID inválido ou longo demais e `not_found` para uma entrada desconhecida ou um registro fora desse conjunto.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 492 | 1.106 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `registry` | `str` | O registro sincronizado, por exemplo `minecraft:cat_variant`. |
+| `name` | `str` | A entrada a procurar, por exemplo `black`. |
+
+Resultado: `str`. O ID completo, por exemplo `minecraft:black`.
+
 ## effect_info
 
 Consulta a definição do efeito e os modificadores de atributos na intensidade indicada. Uma entrada desconhecida retorna `bad_handle`. Um amplificador fora do intervalo de 0 a 255 retorna `bad_argument`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 487 | 1.103 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 524 | 1.145 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_effect_info(uint64_t ctx, uint64_t effect, int32_t amplifier, uint8_t* out_ptr, size_t out_cap);
@@ -144,7 +163,7 @@ Consulta em ordem os efeitos de uma poção base. Uma entrada desconhecida retor
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 488 | 1.103 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 525 | 1.145 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_potion_effects(uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap);

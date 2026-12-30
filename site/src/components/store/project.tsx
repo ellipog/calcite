@@ -12,6 +12,7 @@ import { INSTALL_COMMAND, STORE_BASE, tabPath } from '@/lib/store/config';
 import { creatorPath, displayName, type Publisher } from '@/lib/store/creators';
 import { CAPABILITIES, listedCapabilities, loadedBadges, mcVersions, runsOn, type ClientMod, type Entry } from '@/lib/store/directory';
 import { date, downloadCount, size } from '@/lib/store/format';
+import type { Account } from '@/lib/store/listing';
 import { hostOf, httpsUrl } from '@/lib/store/safe';
 import { tagsOf } from '@/lib/store/search';
 import { pageSources, translateProject, type ProjectText } from '@/lib/store/translation';
@@ -267,7 +268,7 @@ function Capabilities({ entry }: { entry: Entry }) {
 			<h2>{d.page.capabilities}</h2>{' '}
 			<ul className="capabilities">
 				{listed.map((c) => {
-					const note = c === 'ore_settings' ? d.page.alwaysGrant : notes[CAPABILITIES[c]];
+					const note = c === 'ore_settings' || c === 'pause_hold' ? d.page.alwaysGrant : notes[CAPABILITIES[c]];
 					return (
 						<li key={c}>
 							{d.capabilities[c] ?? <code>{c}</code>}
@@ -280,7 +281,12 @@ function Capabilities({ entry }: { entry: Entry }) {
 	);
 }
 
-export function ProjectPage({ project: written, publisher, description }: { project: ProjectText; publisher: Publisher | null; description: ReactNode }) {
+export function ProjectPage({ project: written, publisher, coCreators = [], description }: {
+	project: ProjectText;
+	publisher: Publisher | null;
+	coCreators?: Publisher[];
+	description: ReactNode;
+}) {
 	const { d, locale, intl, href } = useStore();
 	const sources = pageSources(written, locale);
 	const [project, translation] = useTranslated(written, sources, translateProject);
@@ -296,6 +302,12 @@ export function ProjectPage({ project: written, publisher, description }: { proj
 	const release = project.releases.find((r) => r.version === version) ?? project.releases[0];
 	const { listing } = project;
 	const { directory } = listing;
+	const creatorLink = (account: Account, profile: Publisher | null) => (
+		<Link className="creator" href={href(creatorPath(account))}>
+			<Avatar account={account} /> <span><CreatorName name={displayName(d, profile)} verified={profile?.verified} /></span>
+		</Link>
+	);
+	const publisherLink = creatorLink(listing.publisher, publisher);
 	const port = release.entry.port;
 	const host = hostOf(port?.project_page);
 	const credit = (mod: ReactNode, authors: string) => d.page.originalBy.split(/(\{\w+\})/).map((s, i) => <Fragment key={i}>{s === '{name}' ? mod : s === '{authors}' ? authors : s}</Fragment>);
@@ -325,9 +337,8 @@ export function ProjectPage({ project: written, publisher, description }: { proj
 					<p>{directory.summary}</p>
 				</div>{' '}
 				<div className="byline">
-					<Link className="creator" href={href(creatorPath(listing.publisher))}>
-						<Avatar account={listing.publisher} /> <span><CreatorName name={displayName(d, publisher)} verified={publisher?.verified} /></span>
-					</Link>{' '}
+					{coCreators.length ? <span className="publisher">{publisherLink} ({d.credits.publisher})</span> : publisherLink}{' '}
+					{coCreators.map((c) => <Fragment key={creatorPath(c.account)}>{creatorLink(c.account, c)}{' '}</Fragment>)}
 					<span>{downloadCount(d, intl, project.downloads)}</span>{' '}
 					{port && (
 						<>

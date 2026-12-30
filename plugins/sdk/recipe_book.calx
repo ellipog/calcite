@@ -1,0 +1,88 @@
+/// The recipe book in a player's current or saved entity data.
+module recipe_book
+
+import calcite.{AbiError, Player, STATUS_BAD_LAYOUT}
+import kit.{field, one_tag}
+import player_history.{HistoryCtx}
+import std.nbt.{Tag}
+
+/// The player's view settings for one recipe book tab.
+pub struct RecipeTab {
+    pub open: bool
+    /// Whether the player has selected the filter for craftable recipes.
+    pub filtering: bool
+}
+
+/// The two sets keep their saved order. A reload can leave an ID in either set after
+/// its recipe has gone. Membership alone says nothing about what the player can craft.
+pub struct RecipeBook {
+    pub known: LinkedSet<String>
+    pub highlighted: LinkedSet<String>
+    pub crafting: RecipeTab
+    pub furnace: RecipeTab
+    pub blast_furnace: RecipeTab
+    pub smoker: RecipeTab
+}
+
+// Read the names as saved. They are identifiers, including any retained by a reload.
+// Resolving against the current recipes or interpreting the path as a file would lose some.
+fn saved_id(id: String) -> bool {
+    let colon = id.find(":") else return false
+    if colon == 0 or id.starts_with("..:") { return false }
+    for i in 0..id.len() {
+        if i == colon { continue }
+        let c = id.byte_at(i)
+        if (c >= b'a' and c <= b'z') or (c >= b'0' and c <= b'9') or c == b'_' or c == b'-' or c == b'.' { continue }
+        if c == b'/' and i > colon { continue }
+        return false
+    }
+    return true
+}
+
+fn ids(data: LinkedMap<String, Tag>, key: str) -> LinkedSet<String> ! String {
+    let Tag.List(values) = data.find(String(key)) else fail "expected a list in {key}"
+    var out = LinkedSet<String>()
+    for entry in values {
+        let Tag.String(name) = entry else fail "expected a recipe ID in {key}"
+        if not saved_id(name) { fail "invalid recipe ID in {key}" }
+        out.insert(name.copy())
+    }
+    return out
+}
+
+fn tab(data: LinkedMap<String, Tag>, opened: str, filter: str) -> RecipeTab ! String {
+    let open = (try field<bool>(data, [opened])) ?? false
+    let filtering = (try field<bool>(data, [filter])) ?? false
+    return RecipeTab { open, filtering }
+}
+
+impl RecipeBook {
+    /// Read the full entity compound once in a region, server or live call. The same
+    /// player access and payload limits apply as for `entity_nbt_read`.
+    pub fn read<C: HistoryCtx>(ctx: C, player: Player) -> RecipeBook? ! AbiError {
+        let here = ctx.history_ctx()
+        let entity = try here.player_entity(player)
+        let saved = try one_tag(try here.entity_nbt_read(entity))
+        return match RecipeBook.from_nbt(saved) {
+            ok(book) => book,
+            err(_) => fail AbiError { code: STATUS_BAD_LAYOUT },
+        }
+    }
+
+    /// Read a player compound as the server writes it. A missing `recipeBook` gives
+    /// `none`. A present book needs both lists of namespaced IDs, even when empty.
+    /// Omitted tab flags are false. A flag of any type other than byte is an error.
+    pub fn from_nbt(tag: Tag) -> RecipeBook? ! String {
+        let Tag.Compound(player) = tag else fail String("expected a player compound")
+        let saved = player.find("recipeBook") else return none
+        let Tag.Compound(data) = saved else fail String("expected a recipe book compound")
+        return some(RecipeBook {
+            known: try ids(data, "recipes"),
+            highlighted: try ids(data, "toBeDisplayed"),
+            crafting: try tab(data, "isGuiOpen", "isFilteringCraftable"),
+            furnace: try tab(data, "isFurnaceGuiOpen", "isFurnaceFilteringCraftable"),
+            blast_furnace: try tab(data, "isBlastingFurnaceGuiOpen", "isBlastingFurnaceFilteringCraftable"),
+            smoker: try tab(data, "isSmokerGuiOpen", "isSmokerFilteringCraftable"),
+        })
+    }
+}

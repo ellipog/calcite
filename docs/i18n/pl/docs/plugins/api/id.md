@@ -103,7 +103,7 @@ Wynik: `str`. Stan, np. `minecraft:chest[facing=north,type=single,waterlogged=fa
 
 ## game_event_info
 
-Odczytuje zasięg i częstotliwość wibracji wbudowanego zdarzenia gry. Zdarzenie z wtyczki zwraca `unsupported`. Nieznany wpis lub wpis z innego rejestru zwraca `bad_handle`.
+Odczytuje zasięg i częstotliwość wibracji. Zarejestrowane zdarzenie bez ustawień powiadomień zwraca `unsupported`. Nieznany wpis lub wpis z innego rejestru zwraca `bad_handle`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -119,13 +119,32 @@ int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_pt
 
 Wynik: [`layout:GameEventInfo`](types.md#gameeventinfo). Zasięg i częstotliwość zdarzenia.
 
+## synced_entry_name
+
+Wyszukuje jedną nazwę w synchronizowanym rejestrze pakietu danych. Pominięta lub pusta przestrzeń nazw oznacza `minecraft`. Zwraca `wrong_phase` podczas ładowania wtyczki lub przed powiązaniem rejestrów, `bad_argument` dla błędnego lub zbyt długiego identyfikatora i `not_found` dla nieznanego wpisu lub rejestru spoza tej grupy.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 492 | 1.106 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `registry` | `str` | Synchronizowany rejestr, na przykład `minecraft:cat_variant`. |
+| `name` | `str` | Szukany wpis, na przykład `black`. |
+
+Wynik: `str`. Pełny identyfikator, na przykład `minecraft:black`.
+
 ## effect_info
 
 Odczytuje definicję efektu i modyfikatory atrybutów dla podanej siły. Nieznany wpis zwraca `bad_handle`. Wzmocnienie spoza zakresu od 0 do 255 zwraca `bad_argument`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 487 | 1.103 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+| 524 | 1.145 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_effect_info(uint64_t ctx, uint64_t effect, int32_t amplifier, uint8_t* out_ptr, size_t out_cap);
@@ -144,7 +163,7 @@ Odczytuje kolejne efekty bazowej mikstury. Nieznany wpis zwraca `bad_handle`. Za
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 488 | 1.103 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+| 525 | 1.145 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_potion_effects(uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap);

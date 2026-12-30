@@ -76,7 +76,7 @@ W razie powodzenia zwraca 0.
 
 ## worldgen_heightmap_write
 
-Zastępuje jedną z map wysokości chunka. Przydaje się generatorom, które znają już wysokości terenu.
+Zastępuje jedną z map wysokości chunka. Przydaje się generatorom, które znają już wysokości terenu. W etapach `complete` i `initial_mobs` zwraca `wrong_phase`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -187,7 +187,7 @@ W razie powodzenia zwraca 0.
 
 ## worldgen_claim
 
-Pozwala opakować lub zastąpić wybrane etapy generowania chunka w danym wymiarze. Ustalanie punktu startowego i wyszukiwanie struktur można tylko zastąpić. Jeśli maska opakowania zawiera którąkolwiek z tych operacji, funkcja zwraca `bad_argument`. Aby objąć cały generator we wszystkich wymiarach, użyj tej samej maski i pozostaw cel pusty lub podaj `*`. Zgłoszenie obsługi generowania świata w starszym formacie obejmuje tylko teren.
+Pozwala opakować lub zastąpić wybrane etapy generowania chunka w danym wymiarze. Ustalanie punktu startowego i wyszukiwanie struktur można tylko zastąpić. Jeśli maska opakowania zawiera którąkolwiek z tych operacji, funkcja zwraca `bad_argument`. Aby objąć cały generator we wszystkich wymiarach, użyj tej samej maski i pozostaw cel pusty lub podaj `*`. Zgłoszenie obsługi generowania świata w starszym formacie obejmuje tylko teren. `complete` wymaga `complete_worldgen`, trybu zastępowania, konkretnego wymiaru i maski 512 bez innych bitów. Zgłoszenia innych etapów chunka dla tego wymiaru, w tym z `*`, oraz typów elementów terenu powodują `conflict`. Miejsce odradzania (128) i wyszukiwanie struktur (256) można zgłosić obok, każde osobnym zgłoszeniem.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
