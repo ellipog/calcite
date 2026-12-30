@@ -536,11 +536,11 @@ pub fn custom_trade(ctx: RegionCtx) -> TradeOffer ! AbiError {
 }
 ```
 
-支付物品必须匹配每个显式设置的组件值，即使该值与物品的默认值相同。用 `reset` 可将该组件从支付条件中去掉。用 `item.edit(ctx)` 可将支付物品或交易结果转回 `ItemEdit`。支付物品不能移除组件。转换时不接受根标签中的 `calcite:inactive_enchantments` 或额外的存档字段。
+支付物品必须匹配每个显式设置的组件值，即使该值与物品的默认值相同。用 `reset` 可将该组件从支付条件中去掉。用 `item.edit(ctx)` 可将支付物品或交易结果转回 `ItemEdit`。支付物品的数量超过堆叠上限时会失败。支付物品不能移除组件。调用 `remove_data` 后，还要调用 `reset("custom_data")`。转换时不接受根标签中的 `calcite:inactive_enchantments` 或额外的存档字段。
 
-`TradeCosts.new()` 创建空列表。要从已有交易的费用开始，用 `offer.costs()`。`add` 追加一项费用，`set` 替换整个列表。`items()` 返回保留原顺序的列表副本。`remove(0)` 移除并返回第一项。`costs.offer(sell)` 和 `offer.with_costs(costs)` 都需要一项或两项费用。
+`TradeCosts.new()` 创建空列表。要从已有交易的费用开始，用 `offer.costs()`。`add` 追加一项费用，`replace` 替换整个列表。`items()` 返回保留原顺序的列表副本。`remove(0)` 移除并返回第一项。`costs.offer(sell)` 和 `offer.with_costs(costs)` 都需要一项或两项费用。
 
-`offer.adjust_item(ctx, item)` 复制一个有效的物品堆，按交易中保存的条件和该物品堆自身的堆叠上限调整数量。只改副本的数量，库存和顾客数据保持不变。
+`offer.adjust_item(ctx, item)` 复制一个有效的物品堆，按交易中保存的条件和该物品堆自身的堆叠上限调整数量。只改副本的数量，库存和顾客数据保持不变。它会调用 API 1.140 起提供的 `trade_price`。
 
 使用 `offer.adjusted_buy(ctx)` 按保存的调整值计算第一项费用。若顾客声望为 10 且拥有村庄英雄 I 效果，使用 `offer.villager_buy(ctx, 10, some(0))`。无效果时省略最后一个参数。两者都返回已考虑需求和堆叠上限的副本，不改变第二项费用，不检查库存，也不打开交易菜单。这两个方法都将一项交易传给 `trade_price`。
 

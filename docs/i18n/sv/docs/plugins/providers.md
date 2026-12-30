@@ -536,11 +536,11 @@ pub fn custom_trade(ctx: RegionCtx) -> TradeOffer ! AbiError {
 }
 ```
 
-Betalningen måste matcha varje komponent som du har angett uttryckligen, även om värdet är detsamma som föremålets standardvärde. Använd `reset` för att utelämna komponenten ur priset. Använd `item.edit(ctx)` för att få tillbaka betalningen eller resultatet som en `ItemEdit`. En kostnad kan inte ta bort komponenter. Konverteringarna avvisar `calcite:inactive_enchantments` på rotnivå och extra fält i sparade data.
+Betalningen måste matcha varje komponent som du har angett uttryckligen, även om värdet är detsamma som föremålets standardvärde. Använd `reset` för att utelämna komponenten ur priset. Använd `item.edit(ctx)` för att få tillbaka betalningen eller resultatet som en `ItemEdit`. Det misslyckas för en kostnad med ett antal över stapelgränsen. En kostnad kan inte ta bort komponenter. Efter `remove_data` anropar du också `reset("custom_data")`. Konverteringarna avvisar `calcite:inactive_enchantments` på rotnivå och extra fält i sparade data.
 
-`TradeCosts.new()` börjar med en tom lista. `offer.costs()` hämtar kostnaderna från ett erbjudande. `add` lägger till en kostnad sist och `set` ersätter listan. `items()` ger en kopia i samma ordning. `remove(0)` tar bort den första kostnaden och returnerar den. `costs.offer(sell)` och `offer.with_costs(costs)` kräver en eller två kostnader.
+`TradeCosts.new()` börjar med en tom lista. `offer.costs()` hämtar kostnaderna från ett erbjudande. `add` lägger till en kostnad sist och `replace` ersätter listan. `items()` ger en kopia i samma ordning. `remove(0)` tar bort den första kostnaden och returnerar den. `costs.offer(sell)` och `offer.with_costs(costs)` kräver en eller två kostnader.
 
-`offer.adjust_item(ctx, item)` kopierar en giltig stapel och ändrar bara antalet utifrån erbjudandets sparade villkor och stapelns egen gräns. Lager och kunduppgifter förblir oförändrade.
+`offer.adjust_item(ctx, item)` kopierar en giltig stapel och ändrar bara antalet utifrån erbjudandets sparade villkor och stapelns egen gräns. Lager och kunduppgifter förblir oförändrade. Anropet använder `trade_price` från API 1.140.
 
 Använd `offer.adjusted_buy(ctx)` för den första kostnaden med den sparade justeringen eller `offer.villager_buy(ctx, 10, some(0))` för en kund med anseende 10 och Byns hjälte I. Utelämna det sista argumentet om kunden saknar effekten. Båda ger en kopia som tar hänsyn till efterfrågan och stapelgränsen. De ändrar inte den andra kostnaden, kontrollerar inte lagret och öppnar ingen meny. Båda anropar `trade_price` med ett erbjudande.
 

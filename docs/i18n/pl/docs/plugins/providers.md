@@ -536,11 +536,11 @@ pub fn custom_trade(ctx: RegionCtx) -> TradeOffer ! AbiError {
 }
 ```
 
-Przy zapłacie musi się zgadzać wartość każdego jawnie ustawionego składnika, nawet jeśli jest to domyślna wartość przedmiotu. Użyj `reset`, aby pominąć ten składnik w cenie. Użyj `item.edit(ctx)`, aby zamienić przedmiot użyty do zapłaty lub wynik z powrotem w `ItemEdit`. Koszt nie może usuwać składników. Konwersja odrzuca `calcite:inactive_enchantments` na najwyższym poziomie oraz dodatkowe pola zapisanych danych.
+Przy zapłacie musi się zgadzać wartość każdego jawnie ustawionego składnika, nawet jeśli jest to domyślna wartość przedmiotu. Użyj `reset`, aby pominąć ten składnik w cenie. Użyj `item.edit(ctx)`, aby zamienić przedmiot użyty do zapłaty lub wynik z powrotem w `ItemEdit`. Nie uda się to dla kosztu, którego liczba przekracza limit stosu. Koszt nie może usuwać składników. Po `remove_data` wywołaj też `reset("custom_data")`. Konwersja odrzuca `calcite:inactive_enchantments` na najwyższym poziomie oraz dodatkowe pola zapisanych danych.
 
-`TradeCosts.new()` zaczyna od pustej listy. `offer.costs()` pobiera koszty z oferty. `add` dopisuje koszt na końcu, a `set` zastępuje listę. `items()` zwraca kopię w tej samej kolejności. `remove(0)` usuwa pierwszy koszt i go zwraca. `costs.offer(sell)` i `offer.with_costs(costs)` wymagają jednego lub dwóch kosztów.
+`TradeCosts.new()` zaczyna od pustej listy. `offer.costs()` pobiera koszty z oferty. `add` dopisuje koszt na końcu, a `replace` zastępuje listę. `items()` zwraca kopię w tej samej kolejności. `remove(0)` usuwa pierwszy koszt i go zwraca. `costs.offer(sell)` i `offer.with_costs(costs)` wymagają jednego lub dwóch kosztów.
 
-`offer.adjust_item(ctx, item)` kopiuje prawidłowy stos i zmienia tylko liczbę przedmiotów zgodnie z zapisanymi warunkami oferty i limitem tego stosu. Zapasy i dane klienta pozostają bez zmian.
+`offer.adjust_item(ctx, item)` kopiuje prawidłowy stos i zmienia tylko liczbę przedmiotów zgodnie z zapisanymi warunkami oferty i limitem tego stosu. Zapasy i dane klienta pozostają bez zmian. Wywołuje `trade_price`, dostępne od API 1.140.
 
 `offer.adjusted_buy(ctx)` podaje pierwszy koszt z zapisaną korektą, a `offer.villager_buy(ctx, 10, some(0))` liczy go dla klienta z reputacją 10 i efektem Bohater wioski I. Pomiń ostatni argument, jeśli nie ma efektu. Obie metody zwracają kopię z uwzględnieniem popytu i limitu stosu. Nie zmieniają drugiego kosztu, nie sprawdzają zapasów ani nie otwierają menu. Obie metody wywołują `trade_price` dla jednej oferty.
 

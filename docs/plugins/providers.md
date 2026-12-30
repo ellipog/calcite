@@ -536,11 +536,11 @@ pub fn custom_trade(ctx: RegionCtx) -> TradeOffer ! AbiError {
 }
 ```
 
-A cost requires each component set explicitly, even a value equal to the item’s default. Use `reset` to leave that component out of the price. Use `item.edit(ctx)` to turn a cost or result back into an `ItemEdit`. Costs can't remove components. The conversions reject `calcite:inactive_enchantments` at the root and extra saved fields.
+A cost requires each component set explicitly, even a value equal to the item’s default. Use `reset` to leave that component out of the price. Use `item.edit(ctx)` to turn a cost or result back into an `ItemEdit`. It fails for a cost with a count above the stack limit. Costs can't remove components. After `remove_data`, call `reset("custom_data")` too. The conversions reject `calcite:inactive_enchantments` at the root and extra saved fields.
 
-Start with an empty draft from `TradeCosts.new()` or copy the costs with `offer.costs()`. Use `add` to append a cost and `set` to replace the list. `items()` returns a copy in order. `remove(0)` removes and returns the first cost. `costs.offer(sell)` and `offer.with_costs(costs)` require one or two costs.
+Start with an empty draft from `TradeCosts.new()` or copy the costs with `offer.costs()`. Use `add` to append a cost and `replace` to replace the list. `items()` returns a copy in order. `remove(0)` removes and returns the first cost. `costs.offer(sell)` and `offer.with_costs(costs)` require one or two costs.
 
-`offer.adjust_item(ctx, item)` copies a valid stack and changes only the count, using the offer's saved terms and that stack's own limit. Stock and customer data stay the same.
+`offer.adjust_item(ctx, item)` copies a valid stack and changes only the count, using the offer's saved terms and that stack's own limit. Stock and customer data stay the same. It calls `trade_price`, from API 1.140.
 
 Use `offer.adjusted_buy(ctx)` for the first cost with its saved adjustment, or `offer.villager_buy(ctx, 10, some(0))` for a customer with reputation 10 and Hero of the Village I. Omit the last argument for no effect. Both return a copy with demand and the stack limit applied. Neither changes the second cost, checks stock or opens a menu. Both call `trade_price` with one offer.
 

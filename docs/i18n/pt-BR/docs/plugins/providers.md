@@ -536,11 +536,11 @@ pub fn custom_trade(ctx: RegionCtx) -> TradeOffer ! AbiError {
 }
 ```
 
-O custo exige o valor de cada componente que você definiu explicitamente, mesmo que seja o valor padrão do item. Use `reset` para excluir esse componente do preço. Use `item.edit(ctx)` para converter o custo ou o resultado de volta em um `ItemEdit`. Custos não aceitam remoções de componentes. As conversões rejeitam `calcite:inactive_enchantments` na raiz e campos extras nos dados salvos.
+O custo exige o valor de cada componente que você definiu explicitamente, mesmo que seja o valor padrão do item. Use `reset` para excluir esse componente do preço. Use `item.edit(ctx)` para converter o custo ou o resultado de volta em um `ItemEdit`. Isso falha se a quantidade de um custo passar do limite da pilha. Custos não aceitam remoções de componentes. Depois de `remove_data`, chame também `reset("custom_data")`. As conversões rejeitam `calcite:inactive_enchantments` na raiz e campos extras nos dados salvos.
 
-`TradeCosts.new()` começa com uma lista vazia. Para partir dos custos de uma oferta, use `offer.costs()`. `add` acrescenta um custo ao fim da lista e `set` substitui a lista. `items()` devolve uma cópia na mesma ordem. `remove(0)` retira o primeiro e o devolve. `costs.offer(sell)` e `offer.with_costs(costs)` precisam de um ou dois custos.
+`TradeCosts.new()` começa com uma lista vazia. Para partir dos custos de uma oferta, use `offer.costs()`. `add` acrescenta um custo ao fim da lista e `replace` substitui a lista. `items()` devolve uma cópia na mesma ordem. `remove(0)` retira o primeiro e o devolve. `costs.offer(sell)` e `offer.with_costs(costs)` precisam de um ou dois custos.
 
-`offer.adjust_item(ctx, item)` copia uma pilha válida e muda apenas a quantidade, de acordo com as condições salvas da oferta e o limite da própria pilha. O estoque e os dados do cliente permanecem iguais.
+`offer.adjust_item(ctx, item)` copia uma pilha válida e muda apenas a quantidade, de acordo com as condições salvas da oferta e o limite da própria pilha. O estoque e os dados do cliente permanecem iguais. Ele chama `trade_price`, disponível desde a API 1.140.
 
 Use `offer.adjusted_buy(ctx)` para o primeiro custo com o ajuste salvo ou `offer.villager_buy(ctx, 10, some(0))` para um cliente com reputação 10 e Herói da vila I. Omita o último argumento se não houver efeito. Ambos retornam uma cópia com a demanda e o limite da pilha aplicados. Nenhum deles muda o segundo custo, verifica o estoque ou abre um menu. Ambos chamam `trade_price` com uma única oferta.
 

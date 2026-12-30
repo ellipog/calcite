@@ -536,11 +536,11 @@ pub fn custom_trade(ctx: RegionCtx) -> TradeOffer ! AbiError {
 }
 ```
 
-Bei der Zahlung muss jede ausdrücklich gesetzte Komponente übereinstimmen, auch wenn ihr Wert dem Standardwert des Gegenstands entspricht. Mit `reset` nimmst du diese Komponente aus den Zahlungsbedingungen heraus. Mit `item.edit(ctx)` wandelst du die Zahlung oder das Ergebnis wieder in ein `ItemEdit` um. Eine Zahlung darf keine Komponenten entfernen. Die Umwandlung lehnt `calcite:inactive_enchantments` auf der obersten Ebene und zusätzliche gespeicherte Felder ab.
+Bei der Zahlung muss jede ausdrücklich gesetzte Komponente übereinstimmen, auch wenn ihr Wert dem Standardwert des Gegenstands entspricht. Mit `reset` nimmst du diese Komponente aus den Zahlungsbedingungen heraus. Mit `item.edit(ctx)` wandelst du die Zahlung oder das Ergebnis wieder in ein `ItemEdit` um. Bei einer Zahlung über der Stapelgrenze schlägt das fehl. Eine Zahlung darf keine Komponenten entfernen. Rufe nach `remove_data` auch `reset("custom_data")` auf. Die Umwandlung lehnt `calcite:inactive_enchantments` auf der obersten Ebene und zusätzliche gespeicherte Felder ab.
 
-`TradeCosts.new()` beginnt mit einer leeren Liste. `offer.costs()` übernimmt die Zahlungen eines Angebots. `add` hängt eine Zahlung an und `set` ersetzt die Liste. `items()` liefert eine Kopie in derselben Reihenfolge. `remove(0)` entfernt die erste Zahlung und gibt sie zurück. `costs.offer(sell)` und `offer.with_costs(costs)` benötigen eine oder zwei Zahlungen.
+`TradeCosts.new()` beginnt mit einer leeren Liste. `offer.costs()` übernimmt die Zahlungen eines Angebots. `add` hängt eine Zahlung an und `replace` ersetzt die Liste. `items()` liefert eine Kopie in derselben Reihenfolge. `remove(0)` entfernt die erste Zahlung und gibt sie zurück. `costs.offer(sell)` und `offer.with_costs(costs)` benötigen eine oder zwei Zahlungen.
 
-`offer.adjust_item(ctx, item)` kopiert einen gültigen Stapel und ändert nur die Anzahl. Dafür gelten die gespeicherten Konditionen des Angebots und die Obergrenze dieses Stapels. Vorrat und Kundendaten bleiben unverändert.
+`offer.adjust_item(ctx, item)` kopiert einen gültigen Stapel und ändert nur die Anzahl. Dafür gelten die gespeicherten Konditionen des Angebots und die Obergrenze dieses Stapels. Vorrat und Kundendaten bleiben unverändert. Der Aufruf nutzt `trade_price` ab API 1.140.
 
 `offer.adjusted_buy(ctx)` liefert die erste Zahlung mit dem gespeicherten Auf- oder Abschlag. `offer.villager_buy(ctx, 10, some(0))` rechnet für einen Kunden mit Ruf 10 und Held des Dorfes I. Ohne Effekt entfällt das letzte Argument. Beide liefern eine Kopie unter Berücksichtigung von Nachfrage und Stapelgrenze. Die zweite Zahlung bleibt gleich. Sie prüfen keinen Vorrat und öffnen kein Menü. Beide rufen `trade_price` mit einem Angebot auf.
 

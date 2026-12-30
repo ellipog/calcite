@@ -536,11 +536,11 @@ pub fn custom_trade(ctx: RegionCtx) -> TradeOffer ! AbiError {
 }
 ```
 
-El coste exige que coincida el valor de cada componente que hayas fijado explícitamente, aunque sea el valor predeterminado del objeto. Usa `reset` para excluir ese componente del precio. Usa `item.edit(ctx)` para volver a obtener un `ItemEdit` del coste o del resultado. Los costes no admiten eliminaciones de componentes. Las conversiones rechazan `calcite:inactive_enchantments` en la raíz y los campos guardados adicionales.
+El coste exige que coincida el valor de cada componente que hayas fijado explícitamente, aunque sea el valor predeterminado del objeto. Usa `reset` para excluir ese componente del precio. Usa `item.edit(ctx)` para volver a obtener un `ItemEdit` del coste o del resultado. Falla si la cantidad de un coste supera el límite de la pila. Los costes no admiten eliminaciones de componentes. Después de `remove_data`, llama también a `reset("custom_data")`. Las conversiones rechazan `calcite:inactive_enchantments` en la raíz y los campos guardados adicionales.
 
-`TradeCosts.new()` empieza con una lista vacía. Usa `offer.costs()` para partir de los costes de una oferta. `add` añade un coste al final y `set` sustituye la lista. `items()` devuelve una copia en el mismo orden. `remove(0)` quita el primero y lo devuelve. `costs.offer(sell)` y `offer.with_costs(costs)` necesitan uno o dos costes.
+`TradeCosts.new()` empieza con una lista vacía. Usa `offer.costs()` para partir de los costes de una oferta. `add` añade un coste al final y `replace` sustituye la lista. `items()` devuelve una copia en el mismo orden. `remove(0)` quita el primero y lo devuelve. `costs.offer(sell)` y `offer.with_costs(costs)` necesitan uno o dos costes.
 
-`offer.adjust_item(ctx, item)` copia una pila válida y solo cambia la cantidad según las condiciones guardadas de la oferta y el límite de esa pila. Las existencias y los datos del cliente quedan intactos.
+`offer.adjust_item(ctx, item)` copia una pila válida y solo cambia la cantidad según las condiciones guardadas de la oferta y el límite de esa pila. Las existencias y los datos del cliente quedan intactos. Llama a `trade_price`, disponible desde la API 1.140.
 
 Usa `offer.adjusted_buy(ctx)` para el primer coste con el ajuste guardado o `offer.villager_buy(ctx, 10, some(0))` para un cliente con reputación 10 y Héroe de la aldea I. Omite el último argumento si no hay efecto. Ambos devuelven una copia con la demanda y el límite de la pila aplicados. No cambian el segundo coste, comprueban las existencias ni abren un menú. Ambos llaman a `trade_price` con una sola oferta.
 
