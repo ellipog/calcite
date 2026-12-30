@@ -402,6 +402,24 @@ impl Sub4Blocks {
         return usize.wrap((u64.wrap(self.words[w]) >> shift) & 7u64)
     }
 
+    @inline
+    fn get_at_unchecked(self, i: usize) -> u32 {
+        // get_index bounds i to 4096 cells. each allocated word holds 64, 32 or 21 cells
+        let idx = unsafe {
+            let wp = self.words.as_ptr()
+            if self.bits == 1u8 {
+                usize.wrap((u64.wrap(wp.read_at(i >> 6)) >> (i & 63usize)) & 1u64)
+            } else if self.bits == 2u8 {
+                usize.wrap((u64.wrap(wp.read_at(i >> 5)) >> ((i & 31usize) << 1)) & 3u64)
+            } else {
+                let w = (i * 3121usize) >> 16
+                let shift = (i - w * 21usize) * 3usize
+                usize.wrap((u64.wrap(wp.read_at(w)) >> shift) & 7u64)
+            }
+        }
+        return self.palette[idx]
+    }
+
     fn set_index(mut self, i: usize, idx: u64) {
         if self.bits == 1u8 {
             let w = i >> 6
@@ -700,16 +718,27 @@ impl Sub4Blocks {
 }
 
 /// Directly constructed >= 4-bit indexed block container retaining `compact` status so disk
-/// saves stream `palette` and `storage` without repacking or running `PalettedContainer.unpack`.
+/// saves stream `palette` and `words` without repacking or running `PalettedContainer.unpack`.
 pub struct FullPacked {
-    storage: BitStorage
+    // Keep the width and both slice headers together for random block reads.
+    bits: u8
+    words: List<i64>
+    palette: List<u32>
     // The four-bit palette stays beside the packed words. Entries only append.
     fast_pal: [u32; 16]
-    palette: List<u32>
     slots: List<u16>
     shift: i32
     compact: bool
     strategy: Strategy?
+}
+
+fn full_packed_longs_for(bits: i32) -> usize {
+    if bits == 4 { return 256usize }
+    if bits == 5 { return 342usize }
+    if bits == 6 { return 410usize }
+    if bits == 7 { return 456usize }
+    if bits == 8 { return 512usize }
+    return 0usize
 }
 
 impl FullPacked {
@@ -760,7 +789,7 @@ impl FullPacked {
     }
 
     fn ensure_slots(mut self) {
-        let bits = self.storage.bits()
+        let bits = i32(self.bits)
         if bits <= 4 or not self.slots.is_empty() {
             return
         }
@@ -783,7 +812,7 @@ impl FullPacked {
     fn add_palette(mut self, v: u32) -> u32 {
         let j = self.palette.len()
         self.palette.push(v)
-        if self.storage.bits() == 4 {
+        if self.bits == 4u8 {
             self.fast_pal[j] = v
         }
         if not self.slots.is_empty() {
@@ -797,20 +826,50 @@ impl FullPacked {
         return u32.wrap(j)
     }
 
+    fn set_word_at(mut self, i: usize, v: u32) {
+        let b = self.bits
+        var w: usize = 0
+        var shift: usize = 0
+        var mask: u64 = 0u64
+        if b == 4u8 {
+            w = i >> 4
+            shift = (i & 15usize) << 2
+            mask = 15u64
+        } else if b == 5u8 {
+            w = (i * 5462usize) >> 16
+            shift = (i - w * 12usize) * 5usize
+            mask = 31u64
+        } else if b == 6u8 {
+            w = (i * 6554usize) >> 16
+            shift = (i - w * 10usize) * 6usize
+            mask = 63u64
+        } else if b == 7u8 {
+            w = (i * 7282usize) >> 16
+            shift = (i - w * 9usize) * 7usize
+            mask = 127u64
+        } else {
+            w = i >> 3
+            shift = (i & 7usize) << 3
+            mask = 255u64
+        }
+        let cur = u64.wrap(self.words[w])
+        self.words[w] = i64.wrap((cur & ~(mask << shift)) | ((u64(v) & mask) << shift))
+    }
+
     fn to_paletted(self) -> PalettedContainer {
         return self.to_paletted_for(0u32)
     }
 
     fn to_paletted_for(self, extra: u32) -> PalettedContainer {
         let strat = self.resolved_strategy(extra)
-        if self.storage.bits() == 0 {
+        if self.bits == 0u8 {
             return PalettedContainer.new(self.palette[0], strat)
         }
-        return PalettedContainer.unpack(strat, Packed { palette: self.palette.copy(), data: some(self.storage.longs()) })!
+        return PalettedContainer.unpack(strat, Packed { palette: self.palette.copy(), data: some(self.words.copy()) })!
     }
 
     fn write_longs_be(self, out: mut List<u8>) {
-        let nlongs = self.storage.longs_len()
+        let nlongs = self.words.len()
         if nlongs == 0usize {
             return
         }
@@ -818,7 +877,7 @@ impl FullPacked {
         let nbytes = nlongs * 8usize
         out.reserve(nbytes)
         unsafe {
-            let src = self.storage.longs_ptr()
+            let src = self.words.as_ptr()
             let dst = out.as_mut_ptr().add(start)
             for k in 0usize..nlongs {
                 write_be_u64(dst.add(k * 8usize), u64.wrap(src.read_at(k)))
@@ -828,8 +887,8 @@ impl FullPacked {
     }
 
     fn write_wire(self, out: mut List<u8>) {
-        let bits = self.storage.bits()
-        out.push(u8.wrap(bits))
+        let bits = i32(self.bits)
+        out.push(self.bits)
         if bits == 0 {
             write_varint(mut out, self.palette[0])
             return
@@ -842,7 +901,7 @@ impl FullPacked {
     }
 
     fn write_aligned(self, out: mut List<u8>) {
-        let bits = self.storage.bits()
+        let bits = i32(self.bits)
         if bits <= 4 or bits >= 8 {
             self.write_wire(mut out)
             return
@@ -854,11 +913,11 @@ impl FullPacked {
         }
         let per = usize.wrap(64 / bits)
         let mask = (1i64 << bits) - 1i64
-        let nlongs = self.storage.longs_len()
+        let nlongs = self.words.len()
         let start = out.len()
         out.reserve(ENTRIES)
         unsafe {
-            let dp = self.storage.longs_ptr()
+            let dp = self.words.as_ptr()
             let to = out.as_mut_ptr().add(start)
             var k: usize = 0
             for li in 0usize..nlongs {
@@ -877,17 +936,17 @@ impl FullPacked {
     }
 
     fn counts(self) -> List<(u32, usize)> {
-        if self.storage.bits() == 0 {
+        if self.bits == 0u8 {
             return [(self.palette[0], ENTRIES)]
         }
         var per: List<usize> = [0usize; self.palette.len()]
-        let width = self.storage.bits()
+        let width = i32(self.bits)
         let each = usize.wrap(64 / width)
         let mask = (1i64 << width) - 1i64
-        let nlongs = self.storage.longs_len()
+        let nlongs = self.words.len()
         var i: usize = 0
         unsafe {
-            let dp = self.storage.longs_ptr()
+            let dp = self.words.as_ptr()
             for k in 0usize..nlongs {
                 var x = dp.read_at(k)
                 let end = (i + each).min(ENTRIES)
@@ -910,7 +969,7 @@ impl FullPacked {
     fn map_into(self, table: List<u8>, out: mut List<u8>) {
         out.clear()
         out.reserve(ENTRIES)
-        let width = self.storage.bits()
+        let width = i32(self.bits)
         if width == 0 {
             let b = table[usize(self.palette[0])]
             unsafe {
@@ -928,7 +987,7 @@ impl FullPacked {
         for j in 0usize..size {
             mapped.push(if j < self.palette.len() { table[usize(self.palette[j])] } else { 0u8 })
         }
-        let nlongs = self.storage.longs_len()
+        let nlongs = self.words.len()
         if width == 4 and nlongs == 256usize {
             var pairs = List<u8>()
             pairs.reserve(512usize)
@@ -937,7 +996,7 @@ impl FullPacked {
                 pairs.push(mapped[j >> 4])
             }
             unsafe {
-                let dp = self.storage.longs_ptr()
+                let dp = self.words.as_ptr()
                 let to = out.as_mut_ptr()
                 let from = pairs.as_ptr()
                 var i: usize = 0
@@ -958,7 +1017,7 @@ impl FullPacked {
         let per = usize.wrap(64 / width)
         let mask = (1i64 << width) - 1i64
         unsafe {
-            let dp = self.storage.longs_ptr()
+            let dp = self.words.as_ptr()
             let to = out.as_mut_ptr()
             let from = mapped.as_ptr()
             var i: usize = 0
@@ -978,7 +1037,7 @@ impl FullPacked {
     fn values_into(self, out: mut List<u32>) {
         out.clear()
         out.reserve(ENTRIES)
-        let width = self.storage.bits()
+        let width = i32(self.bits)
         if width == 0 {
             let v = self.palette[0]
             unsafe {
@@ -992,9 +1051,9 @@ impl FullPacked {
         }
         let per = usize.wrap(64 / width)
         let mask = (1i64 << width) - 1i64
-        let nlongs = self.storage.longs_len()
+        let nlongs = self.words.len()
         unsafe {
-            let dp = self.storage.longs_ptr()
+            let dp = self.words.as_ptr()
             let pp = self.palette.as_ptr()
             let op = out.as_mut_ptr()
             if width == 4 and nlongs == 256usize {
@@ -1024,27 +1083,69 @@ impl FullPacked {
     }
 
     pub fn is_single(self) -> bool {
-        return self.storage.bits() == 0
+        return self.bits == 0u8
+    }
+
+    // callers bound i to the section. constructors check the word count for its width
+    // for i < 4096, multiplying by ceil(65536 / cells_per_word) gives the exact
+    // word index after shifting by 16 for 12, 10 and 9 cells per word
+    @inline
+    fn get_at_4bit(self, i: usize) -> u32 {
+        let word = u64.wrap(unsafe { self.words.as_ptr().read_at(i >> 4) })
+        let idx = usize.wrap((word >> ((i & 15usize) << 2)) & 15u64)
+        return self.fast_pal[idx]
+    }
+
+    @inline
+    fn get_at_5bit(self, i: usize) -> u32 {
+        let w = (i * 5462usize) >> 16
+        let shift = (i - w * 12usize) * 5usize
+        let word = u64.wrap(unsafe { self.words.as_ptr().read_at(w) })
+        let idx = usize.wrap((word >> shift) & 31u64)
+        return self.palette[idx]
     }
 
     @inline
     pub fn get_at(self, i: usize) -> u32 {
-        // A 4096-entry palette uses exactly 256 words only at four bits per entry.
-        if self.storage.longs_len() == 256usize and i < ENTRIES {
-            let word = u64.wrap(unsafe { self.storage.longs_ptr().read_at(i >> 4) })
-            let idx = usize.wrap((word >> ((i & 15usize) << 2)) & 15u64)
-            if idx < self.palette.len() {
-                return self.fast_pal[idx]
-            }
+        if i < ENTRIES {
+            return self.get_at_unchecked(i)
         }
-        if self.storage.bits() == 0 {
-            return self.palette[0]
+        panic("block index {i} out of bounds")
+    }
+
+    @inline
+    fn get_at_unchecked(self, i: usize) -> u32 {
+        let b = self.bits
+        if b == 4u8 {
+            return self.get_at_4bit(i)
         }
-        return self.palette[usize(self.storage.get(i))]
+        if b == 5u8 {
+            return self.get_at_5bit(i)
+        }
+        if b == 6u8 {
+            let w = (i * 6554usize) >> 16
+            let shift = (i - w * 10usize) * 6usize
+            let word = u64.wrap(unsafe { self.words.as_ptr().read_at(w) })
+            let idx = usize.wrap((word >> shift) & 63u64)
+            return self.palette[idx]
+        }
+        if b == 7u8 {
+            let w = (i * 7282usize) >> 16
+            let shift = (i - w * 9usize) * 7usize
+            let word = u64.wrap(unsafe { self.words.as_ptr().read_at(w) })
+            let idx = usize.wrap((word >> shift) & 127u64)
+            return self.palette[idx]
+        }
+        if b == 8u8 {
+            let word = u64.wrap(unsafe { self.words.as_ptr().read_at(i >> 3) })
+            let idx = usize.wrap((word >> ((i & 7usize) << 3)) & 255u64)
+            return self.palette[idx]
+        }
+        return self.palette[0]
     }
 
     fn matches_y_layers(self, layers: List<u32>, base_y: usize) -> bool {
-        if self.storage.bits() == 0 {
+        if self.bits == 0u8 {
             let v = self.palette[0]
             for ly in 0usize..16usize {
                 if layers[base_y + ly] != v {
@@ -1176,8 +1277,11 @@ impl RowPalette {
             for j in 0usize..8usize {
                 if self.palette[j] == state { return self.writable() }
             }
-            let packed = Packed { palette: self.entries(), data: some(self.longs()) }
-            return BlockContainer.Full(Box(PalettedContainer.unpack(self.strategy!, packed)!))
+            let storage = BitStorage.from_longs(4, ENTRIES, self.longs())!
+            var result = BlockContainer.from_packed_direct(self.entries(), storage)
+            if let BlockContainer.FullPacked(fp) = mut result { fp.value.compact = not self.edited }
+            if let s = self.strategy { result.set_strategy(s) }
+            return result
         }
         return self.writable()
     }
@@ -1411,43 +1515,76 @@ impl BlockContainer {
     }
 
     pub fn from_paletted(states: own PalettedContainer, strategy: Strategy) -> BlockContainer {
+        // only disk loads pay to repack the wider palettes
+        if states.bits() > 4 {
+            return BlockContainer.Full(Box(states))
+        }
+        return BlockContainer.from_paletted_packed(states, strategy)
+    }
+
+    /// Packs a loaded indirect `PalettedContainer` (4..=8 bits) into `Single`, `Sub4`, or
+    /// `FullPacked` so hot reads avoid `PalettedContainer` indirection.
+    pub fn from_paletted_packed(states: own PalettedContainer, strategy: Strategy) -> BlockContainer {
         let bits0 = states.bits()
         if bits0 == 0 {
             return BlockContainer.Single { value: states.get_at(0), strategy: strategy }
         }
-        if bits0 != 4 {
+        if bits0 < 4 or bits0 > 8 or (bits0 > 4 and strategy.registry_size() <= 256u32) {
             return BlockContainer.Full(Box(states))
         }
-        let packed = states.pack()
-        let pal_len = packed.palette.len()
+        let Packed { palette: pal_entries, data: packed_data } = states.pack()
+        let pal_len = pal_entries.len()
         if pal_len == 1usize {
-            return BlockContainer.Single { value: packed.palette[0], strategy: strategy }
+            return BlockContainer.Single { value: pal_entries[0], strategy: strategy }
         }
-        if pal_len < 2usize or pal_len > 8usize {
+        if pal_len < 2usize or pal_len > 256usize {
             return BlockContainer.Full(Box(states))
         }
-        let longs4 = packed.data else return BlockContainer.Full(Box(states))
-        if longs4.len() != 256usize {
+        let longs = packed_data else return BlockContainer.Full(Box(states))
+        if pal_len <= 8usize {
+            if longs.len() != 256usize {
+                return BlockContainer.Full(Box(states))
+            }
+            var pal: [u32; 8] = [0u32; 8]
+            for j in 0usize..pal_len {
+                pal[j] = pal_entries[j]
+            }
+            let bits = sub4_bits_for(pal_len)
+            let word_count = sub4_longs_for(bits)
+            var words = List<i64>()
+            words.reserve(word_count)
+            // the 256 source words cover every cell, and sub4_longs_for includes the last partial word
+            unsafe {
+                narrow_4bit_to_sub4(bits, longs.as_ptr(), words.as_mut_ptr())
+                words.set_len(word_count)
+            }
+            return BlockContainer.Sub4(Box(Sub4Blocks {
+                palette: pal,
+                len: u8.wrap(pal_len),
+                bits: bits,
+                words: words,
+                strategy: strategy,
+            }))
+        }
+        let pbits = if pal_len <= 16usize { 4 } else if pal_len <= 32usize { 5 } else if pal_len <= 64usize { 6 } else if pal_len <= 128usize { 7 } else { 8 }
+        if strategy.registry_size() <= 256u32 or longs.len() != full_packed_longs_for(pbits) {
             return BlockContainer.Full(Box(states))
         }
-        var pal: [u32; 8] = [0u32; 8]
-        for j in 0usize..pal_len {
-            pal[j] = packed.palette[j]
+        var fast_pal: [u32; 16] = [0u32; 16]
+        if pbits == 4 {
+            for j in 0usize..pal_len {
+                fast_pal[j] = pal_entries[j]
+            }
         }
-        let bits = sub4_bits_for(pal_len)
-        let word_count = sub4_longs_for(bits)
-        var words = List<i64>()
-        words.reserve(word_count)
-        unsafe {
-            narrow_4bit_to_sub4(bits, longs4.as_ptr(), words.as_mut_ptr())
-            words.set_len(word_count)
-        }
-        return BlockContainer.Sub4(Box(Sub4Blocks {
-            palette: pal,
-            len: u8.wrap(pal_len),
-            bits: bits,
-            words: words,
-            strategy: strategy,
+        return BlockContainer.FullPacked(Box(FullPacked {
+            words: longs,
+            fast_pal: fast_pal,
+            palette: pal_entries,
+            slots: [],
+            shift: 0,
+            compact: false,
+            bits: u8.wrap(pbits),
+            strategy: some(strategy),
         }))
     }
 
@@ -1490,12 +1627,13 @@ impl BlockContainer {
             }
         }
         return BlockContainer.FullPacked(Box(FullPacked {
-            storage: storage,
+            words: storage.longs(),
             fast_pal: fast_pal,
             palette: entries,
             slots: [],
             shift: 0,
             compact: true,
+            bits: u8.wrap(bits),
             strategy: none,
         }))
     }
@@ -1515,7 +1653,7 @@ impl BlockContainer {
         return match self {
             BlockContainer.Rows(p) => not p.value.edited,
             BlockContainer.Sub4(s) => s.value.compact,
-            BlockContainer.FullPacked(fp) => fp.value.compact and fp.value.storage.bits() > 0,
+            BlockContainer.FullPacked(fp) => fp.value.compact and fp.value.bits > 0u8,
             _ => false,
         }
     }
@@ -1545,7 +1683,7 @@ impl BlockContainer {
         return match self {
             BlockContainer.Rows(_) => 256usize,
             BlockContainer.Sub4(_) => 256usize,
-            BlockContainer.FullPacked(fp) => fp.value.storage.longs_len(),
+            BlockContainer.FullPacked(fp) => fp.value.words.len(),
             _ => 0usize,
         }
     }
@@ -1577,14 +1715,15 @@ impl BlockContainer {
             } else {
                 none
             },
-            BlockContainer.FullPacked(fp) => if fp.value.compact and fp.value.storage.bits() > 0 {
+            BlockContainer.FullPacked(fp) => if fp.value.compact and fp.value.bits > 0u8 {
                 some(BlockContainer.FullPacked(Box(FullPacked {
-                    storage: fp.value.storage.copy(),
+                    words: fp.value.words.copy(),
                     fast_pal: fp.value.fast_pal,
                     palette: fp.value.palette.copy(),
                     slots: [],
                     shift: 0,
                     compact: true,
+                    bits: fp.value.bits,
                     strategy: fp.value.strategy,
                 })))
             } else {
@@ -1616,10 +1755,10 @@ impl BlockContainer {
                 s.value.to_paletted().pack()
             },
             BlockContainer.FullPacked(fp) => if fp.value.compact {
-                if fp.value.storage.bits() == 0 {
+                if fp.value.bits == 0u8 {
                     Packed { palette: [fp.value.palette[0]], data: none }
                 } else {
-                    Packed { palette: fp.value.palette.copy(), data: some(fp.value.storage.longs()) }
+                    Packed { palette: fp.value.palette.copy(), data: some(fp.value.words.copy()) }
                 }
             } else {
                 fp.value.to_paletted().pack()
@@ -1638,7 +1777,7 @@ impl BlockContainer {
             BlockContainer.Rows(p) => if p.value.len > 8u8 { 4 } else { i32(sub4_bits_for(usize(p.value.len))) },
             BlockContainer.Single { .. } => 0,
             BlockContainer.Sub4(s) => i32(s.value.bits),
-            BlockContainer.FullPacked(fp) => fp.value.storage.bits(),
+            BlockContainer.FullPacked(fp) => i32(fp.value.bits),
             BlockContainer.Full(c) => c.value.bits(),
         }
     }
@@ -1671,7 +1810,7 @@ impl BlockContainer {
                 }
             },
             BlockContainer.FullPacked(fp) => {
-                let single = fp.value.storage.bits() == 0
+                let single = fp.value.bits == 0u8
                 for x in lo..=hi {
                     states[x] = fp.value.get_at(if single { 0usize } else { base + x })
                 }
@@ -1689,8 +1828,13 @@ impl BlockContainer {
     @inline
     pub fn get_index(self, i: usize) -> u32 {
         if i < ENTRIES {
-            if let BlockContainer.Rows(p) = self { return p.value.get_at(i) }
-            if let BlockContainer.FullPacked(fp) = self { return fp.value.get_at(i) }
+            match self {
+                BlockContainer.Single { value, .. } => return value,
+                BlockContainer.Sub4(s) => return s.value.get_at_unchecked(i),
+                BlockContainer.FullPacked(fp) => return fp.value.get_at_unchecked(i),
+                BlockContainer.Rows(p) => return p.value.get_at(i),
+                BlockContainer.Full(_) => {},
+            }
         }
         return self.other_index(i)
     }
@@ -1763,7 +1907,7 @@ impl BlockContainer {
             BlockContainer.Single { value, .. } => if value != 0u32 { (ly_hi, value) } else { (i32.MIN, 0u32) },
             BlockContainer.Sub4(s) => s.value.column_first_non_air(lx, lz, ly_hi, ly_lo),
             BlockContainer.FullPacked(fp) => {
-                if fp.value.storage.bits() == 0 {
+                if fp.value.bits == 0u8 {
                     let s = fp.value.palette[0]
                     return if s != 0u32 { (ly_hi, s) } else { (i32.MIN, 0u32) }
                 }
@@ -1848,7 +1992,7 @@ impl BlockContainer {
             if state >= reg {
                 panic("{state} is past the end of a registry of {reg}")
             }
-            let bits = fp.value.storage.bits()
+            let bits = i32(fp.value.bits)
             let old = fp.value.get_at(i)
             if old == state {
                 return old
@@ -1856,13 +2000,13 @@ impl BlockContainer {
             if bits > 0 {
                 fp.value.compact = false
                 if let existing = fp.value.find(state) {
-                    fp.value.storage.set(i, existing)
+                    fp.value.set_word_at(i, existing)
                     return old
                 }
                 if u64(fp.value.palette.len()) < (1u64 << bits) {
                     fp.value.ensure_slots()
                     let idx = fp.value.add_palette(state)
-                    fp.value.storage.set(i, idx)
+                    fp.value.set_word_at(i, idx)
                     return old
                 }
             }
@@ -2015,14 +2159,20 @@ impl BlockContainer {
             },
             BlockContainer.FullPacked(fp) => {
                 var named = 0u8
-                if fp.value.palette.len() <= 16usize {
+                if fp.value.palette.len() <= 32usize {
                     for v in fp.value.palette {
                         named |= table[usize(v)]
                     }
                 } else {
                     named = 0xFFu8
                 }
-                box.take(x, y, z, solid, table, named, |i| fp.value.get_at(i))
+                if fp.value.bits == 4u8 {
+                    box.take(x, y, z, solid, table, named, |i| fp.value.get_at_4bit(i))
+                } else if fp.value.bits == 5u8 {
+                    box.take(x, y, z, solid, table, named, |i| fp.value.get_at_5bit(i))
+                } else {
+                    box.take(x, y, z, solid, table, named, |i| fp.value.get_at(i))
+                }
             },
             BlockContainer.Full(c) => {
                 let single = c.value.bits() == 0
@@ -2263,7 +2413,7 @@ impl BlockContainer {
                 BlockContainer.Single { value: ov, strategy: os } => a.value.to_paletted() == PalettedContainer.new(ov, os),
                 BlockContainer.Full(b) => a.value.to_paletted() == b.value,
                 BlockContainer.FullPacked(b) => {
-                    if a.value.storage.bits() == b.value.storage.bits() and a.value.palette == b.value.palette and a.value.storage == b.value.storage {
+                    if a.value.bits == b.value.bits and a.value.palette == b.value.palette and a.value.words == b.value.words {
                         return true
                     }
                     a.value.to_paletted() == b.value.to_paletted()

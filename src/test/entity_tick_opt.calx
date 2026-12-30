@@ -1,0 +1,254 @@
+/// Focused regression tests for entity-ticking optimizations:
+/// - `BlockContainer.from_paletted_packed` 4..=8-bit `FullPacked` parity (`get_index`, `write_aligned`, `sweep`)
+/// - `same_stack` 2-key fast path parity
+/// - `TapedRandom` boxed tape metadata (untaped & taped RNG/tape parity, `lend`/`put_back`, `record_like`/`collect_lines`)
+/// - `LivingFacts.near_kind_bits` parity against entity-type tag lists
+/// - `GoalSelector.panicking` fast mask checks
+module test.entity_tick_opt
+
+import nbt.snbt.{parse}
+import random.legacy.{LegacyRandom}
+import random.taped.{TapedRandom}
+import rig.registries.{load_vanilla}
+import std.palette.{BitStorage, Packed, PalettedContainer, Strategy}
+import world.block_palette.{BlockContainer}
+import world.chunk.{BlockStates}
+import world.goals.{FLAG_MOVE, Goal, GoalSelector, Panic}
+import world.living.{LivingFacts, NEAR_AXOLOTL_HOSTILE, NEAR_AXOLOTL_PREY, NEAR_FOLLOWABLE_FRIENDLY, NEAR_FROG_FOOD, NEAR_NAUTILUS_HOSTILE}
+import world.menu.{same_stack}
+import world.swept.{Swept}
+import worldgen.facts.{Facts}
+
+fn next_rand(seed: mut u64, bound: usize) -> usize {
+    seed = seed * 6364136223846793005u64 + 1442695040888963407u64
+    return usize.wrap((seed >> 33) % u64(bound))
+}
+
+fn test_full_packed_widths() {
+    var seed = 0x123456789abcdef0u64
+    let strategy = Strategy.block_states(65536u32)
+    var table: List<u8> = [0u8; 65536]
+    for s in 1usize..65536usize {
+        if s % 3usize == 0usize {
+            table[s] = 1u8
+        } else if s % 17usize == 0usize {
+            table[s] = 3u8
+        }
+    }
+
+    for count in [9usize, 16usize, 17usize, 32usize, 33usize, 64usize, 65usize, 128usize, 129usize, 256usize] {
+        let bits = if count <= 16usize { 4 } else if count <= 32usize { 5 } else if count <= 64usize { 6 } else if count <= 128usize { 7 } else { 8 }
+        var storage = BitStorage.new(bits, 4096)
+        var palette = List<u32>()
+        for j in 0usize..count {
+            palette.push(u32.wrap(j * 173usize))
+        }
+        for i in 0usize..4096usize {
+            let idx = if i < count { u32.wrap(i) } else { u32.wrap(next_rand(mut seed, count)) }
+            storage.set(i, idx)
+        }
+        let p = PalettedContainer.unpack(strategy, Packed { palette: palette.copy(), data: some(storage.longs()) })!
+        let packed_bc = BlockContainer.from_paletted_packed(p.copy(), strategy)
+        let ref_bc = BlockContainer.full(p.copy())
+
+        assert(packed_bc.bits() == bits, "expected {bits} bits for count {count}, got {packed_bc.bits()}")
+        for i in 0usize..4096usize {
+            assert(packed_bc.get_index(i) == p.get_at(i), "get_index mismatch at count={count} i={i}")
+        }
+
+        // Verify in-place mutation (`get_and_set`) parity for every FullPacked bit width.
+        var mut_bc = packed_bc.copy()
+        var mut_ref = p.copy()
+        for sample in [0usize, 1usize, 11usize, 12usize, 15usize, 16usize, 63usize, 64usize, 1000usize, 4094usize, 4095usize] {
+            let lx = i32.wrap(sample & 15usize)
+            let lz = i32.wrap((sample >> 4) & 15usize)
+            let ly = i32.wrap(sample >> 8)
+            let new_state = palette[(sample + 3usize) % count]
+            let old_got = mut_bc.get_and_set(lx, ly, lz, new_state)
+            let old_want = mut_ref.get_and_set(lx, ly, lz, new_state)
+            assert(old_got == old_want, "get_and_set old mismatch at count={count} sample={sample}")
+        }
+        // append a state, growing to the next width when the palette is full
+        let last = mut_bc.get_and_set(15, 15, 15, 65535u32)
+        assert(last == mut_ref.get_and_set(15, 15, 15, 65535u32))
+        for i in 0usize..4096usize {
+            assert(mut_bc.get_index(i) == mut_ref.get_at(i), "post get_and_set mismatch at count={count} i={i}")
+        }
+
+        let roundtrip = packed_bc.to_paletted()
+        for i in 0usize..4096usize {
+            assert(roundtrip.get_at(i) == p.get_at(i), "to_paletted mismatch at count={count} i={i}")
+        }
+
+        var want_wire = List<u8>()
+        var got_wire = List<u8>()
+        p.write_aligned(mut want_wire)
+        packed_bc.write_aligned(mut got_wire)
+        assert(got_wire == want_wire, "write_aligned mismatch at count={count}")
+
+        // Verify sweep parity for both interior-clipped and whole boxes within Swept's 256-block budget.
+        for whole in [false, true] {
+            var got_box = if whole { Swept.all_of(2, 3, 4, 6, 7, 8) } else { Swept.new(2, 3, 4, 6, 7, 8, 2u8) }
+            var ref_box = if whole { Swept.all_of(2, 3, 4, 6, 7, 8) } else { Swept.new(2, 3, 4, 6, 7, 8, 2u8) }
+            assert(got_box.fits())
+            packed_bc.sweep(0, 0, 0, 0xFFFFu16, table, mut got_box)
+            ref_bc.sweep(0, 0, 0, 0xFFFFu16, table, mut ref_box)
+            assert(got_box.flags == ref_box.flags, "sweep flags mismatch at count={count} whole={whole}")
+            for x in 2..=6 {
+                for y in 3..=7 {
+                    for z in 4..=8 {
+                        assert(got_box.state_at(x, y, z) == ref_box.state_at(x, y, z), "sweep state mismatch at count={count} ({x},{y},{z})")
+                    }
+                }
+            }
+        }
+    }
+
+    // Small registries must preserve global palette wire format.
+    for n in [32u32, 64u32] {
+        let small = Strategy.block_states(n)
+        let p = PalettedContainer.unpack(small, Packed { palette: [3u32; 257], data: some(BitStorage.new(9, 4096).longs()) })!
+        let packed_bc = BlockContainer.from_paletted_packed(p.copy(), small)
+        var want = List<u8>()
+        var got = List<u8>()
+        p.write_aligned(mut want)
+        packed_bc.write_aligned(mut got)
+        assert(got == want, "small registry wire mismatch for n={n}")
+    }
+}
+
+fn test_same_stack_fast_path() {
+    let a1 = some(parse(String("\{id:\"minecraft:bow\",count:1\}"))!)
+    let a2 = some(parse(String("\{count:1,id:\"minecraft:bow\"\}"))!)
+    let b = some(parse(String("\{id:\"minecraft:bow\",count:2\}"))!)
+    let c = some(parse(String("\{id:\"minecraft:arrow\",count:1\}"))!)
+    let d1 = some(parse(String("\{id:\"minecraft:bow\",count:1,components:\{\"minecraft:damage\":5\}\}"))!)
+    let d2 = some(parse(String("\{id:\"minecraft:bow\",count:1,components:\{\"minecraft:damage\":5\}\}"))!)
+    let d3 = some(parse(String("\{id:\"minecraft:bow\",count:1,components:\{\"minecraft:damage\":6\}\}"))!)
+
+    assert(same_stack(none, none))
+    assert(not same_stack(a1.copy(), none))
+    assert(not same_stack(none, a1.copy()))
+    assert(same_stack(a1.copy(), a2.copy()))
+    assert(not same_stack(a1.copy(), b.copy()))
+    assert(not same_stack(a1.copy(), c.copy()))
+    assert(not same_stack(a1.copy(), d1.copy()))
+    assert(same_stack(d1.copy(), d2.copy()))
+    assert(not same_stack(d1.copy(), d3.copy()))
+}
+
+fn test_taped_random_boxed_meta() {
+    // Untaped TapedRandom must match LegacyRandom exactly.
+    var u = TapedRandom.new(987654321i64)
+    var r = LegacyRandom.new(987654321i64)
+    assert(not u.taping())
+    assert(u.raw_seed_if_untaped() == some(r.raw_seed()))
+    for _ in 0..32 {
+        assert(u.next_int() == r.next_int())
+        assert(u.next_int_below(17) == r.next_int_below(17))
+        assert(u.next_int_below_48() == r.next_int_below(48))
+        assert(u.next_long() == r.next_long())
+        assert(u.next_float() == r.next_float())
+        assert(u.next_double() == r.next_double())
+        assert(u.next_gaussian() == r.next_gaussian())
+    }
+    assert(u.take_lines().is_empty())
+
+    // Taped TapedRandom must match sequence and emit expected tape lines across lend/put_back and record_like/collect_lines.
+    var t = TapedRandom.new(42i64)
+    var ref_r = LegacyRandom.new(42i64)
+    t.tape(String("minecraft:overworld"))
+    t.time = 123i64
+    t.set_site(String("entities:7"))
+    assert(t.taping())
+    assert(t.raw_seed_if_untaped() == none)
+    let v1 = t.next_int_below(16)
+    assert(v1 == ref_r.next_int_below(16))
+
+    let lent = t.lend()!
+    var sub = TapedRandom.from_lent(lent)
+    let v2 = sub.next_int()
+    assert(v2 == ref_r.next_int())
+    t.put_back(sub.given_back())
+    let lines = t.take_lines()
+    assert(lines.contains("minecraft:overworld 123 31 ") and lines.contains(" entities:7\n"), "missing v1 line: {lines}")
+    assert(lines.contains("minecraft:overworld 123 32 {v2} entities:7\n"), "missing v2 line: {lines}")
+    assert(t.take_lines().is_empty())
+
+    var child = TapedRandom.new(77i64)
+    child.record_like(t)
+    let c1 = child.next_int()
+    t.collect_lines(mut child)
+    let collected = t.take_lines()
+    assert(collected.contains("minecraft:overworld 123 32 {c1} entities:7\n"), "missing collected line: {collected}")
+    assert(child.take_lines().is_empty())
+
+    // Disabling recording must leave earlier draws available to the reader.
+    let c2 = child.next_int()
+    child.record_like(u)
+    assert(not child.taping())
+    assert(child.take_lines().contains("minecraft:overworld 123 32 {c2} entities:7\n"))
+}
+
+fn contains_u32(list: List<u32>, value: u32) -> bool {
+    for x in list {
+        if x == value {
+            return true
+        }
+    }
+    return false
+}
+
+fn test_living_facts() {
+    let loaded = load_vanilla()!
+    let reg = loaded.registries
+    let f = Facts.new(reg.builtin[reg.find_builtin(String("block"))!], reg.builtin[reg.find_builtin(String("fluid"))!], BlockStates.new([1], [1], 1))!
+    var lf = LivingFacts.new(f)
+    for k in 0u32..256u32 {
+        let bits = lf.near_kind_bits(k)
+        assert((bits & NEAR_FROG_FOOD != 0u8) == contains_u32(lf.frog_food, k))
+        assert((bits & NEAR_AXOLOTL_HOSTILE != 0u8) == contains_u32(lf.axolotl_hostiles, k))
+        assert((bits & NEAR_AXOLOTL_PREY != 0u8) == contains_u32(lf.axolotl_prey, k))
+        assert((bits & NEAR_NAUTILUS_HOSTILE != 0u8) == contains_u32(lf.nautilus_hostiles, k))
+        assert((bits & NEAR_FOLLOWABLE_FRIENDLY != 0u8) == contains_u32(lf.followable_friendly, k))
+    }
+    lf.frog_food.push(200u32)
+    lf.refresh_near_kind_flags()
+    assert((lf.near_kind_bits(200u32) & NEAR_FROG_FOOD) != 0u8)
+    assert(lf.near_kind_bits(9999u32) == 0u8)
+}
+
+fn test_goal_selector_panicking_mask() {
+    var sel = GoalSelector {}
+    assert(not sel.panicking())
+    sel.add(1, FLAG_MOVE, false, Goal.Panic(Panic { speed: 1.5 }))
+    assert(not sel.panicking())
+    sel.set_running(0, true)
+    assert(sel.panicking())
+    let panic_goal = sel.take(0)!
+    assert(not sel.panicking(), "a lent goal is absent")
+    sel.put(0, panic_goal)
+    assert(sel.panicking())
+    _ = sel.take(0)
+    sel.put(0, Goal.Float(0))
+    assert(not sel.panicking(), "a replaced goal left a stale panic candidate")
+    for _ in 1..64 {
+        sel.add(1, FLAG_MOVE, false, Goal.Float(0))
+    }
+    sel.add(1, FLAG_MOVE, false, Goal.Panic(Panic { speed: 1.5 }))
+    sel.set_running(64, true)
+    assert(sel.panicking(), "a running goal beyond the first mask word")
+    sel.remove_at(0)
+    assert(sel.panicking(), "removal moved the running goal into the mask")
+    sel.clear()
+    assert(not sel.panicking())
+}
+
+pub fn main() {
+    test_full_packed_widths()
+    test_same_stack_fast_path()
+    test_taped_random_boxed_meta()
+    test_living_facts()
+    test_goal_selector_panicking_mask()
+    println("ok")
+}
