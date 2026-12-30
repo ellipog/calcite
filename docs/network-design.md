@@ -66,11 +66,13 @@ What the network says itself is also in the `logs/latest.log` beside `network.to
 1. **Who does it.** What's typed to the network goes to the entry, or to the first server that's up. With none up, one that's asleep starts for it. A server asked in its own console, in the game or over RCON does it as well.
 2. **It says `updated`** once the new program is in place, and restarts for it. The network waits until that server has another process, so the new program has shown that it starts.
 3. **The others restart** one after another, as with `restart`. One that's still starting may have started from the old file, so it restarts once it's up. One that's stopped or asleep has the new program as it starts.
-4. **If it doesn't start,** the server goes on as it was, puts the old program back and says `undone`. The others then don't restart, or no more of them do.
+4. **If it doesn't start,** the server goes on as it was, puts the old program back and says `undone`. The others then don't restart, or no more of them do. If it ends altogether before the new program ran there for certain, they and the network's own process stay on the program they have, and the log says so.
 
-5. **The network's own process goes over last,** once no server has a restart left to do and the first one has said `lasts`: from then on it can't go back to the old program. The process puts the new program in its own place with `exec`, so its ID, its terminal, its port and every connection stay as they are.
+5. **The network's own process goes over last,** once no server has a restart left to do and the first one has said `lasts`: from then on it can't go back to the old program. One that stops to start again, or that crashes and is started again, has nothing left to go back with either, so there it's once it's up. The process puts the new program in its own place with `exec`, so its ID, its terminal, its port and every connection stay as they are.
 
-The old program first asks the new one whether it can go on from here, with all that it would be given. If it can't, or if it's from before it could, the log says so and the process stays as it is until the network is stopped. What's given is a file without a name, only for its user: the gate's connections with what's known of each client, encryption keys among it, what was still to be sent, and each server with its supervisor. Connections to the plugins' shared web address end, as in a restart.
+The old program first asks the new one whether it can go on from here, with all that it would be given. If it can't, or if it's from before it could, the log says so and the process stays as it is until the network is stopped. What's given is a file without a name, only for its user, and on Linux only in memory: the gate's connections with what's known of each client, encryption keys among it, what was still to be sent, and each server with its supervisor. Connections to the plugins' shared web address end, as in a restart. A file the gate is sending a player, such as a resource pack, is waited for, but only for 5 minutes, and then cut off.
+
+A server prints to one socket and reads what's typed from another, as `exec` keeps sockets and `std.process` hands on no pipes. They're two because of Linux: when the network is killed with something a server printed still unread, that socket gives the server an error, and only the one it reads from gives it the end.
 
 `update rollback` goes the same way. Each supervisor stays on the old program until its server is stopped and started, as the supervisor of a server on its own does. So the lines they talk to the network with have to stay readable from one build to the next. `upgrade` and `update --plugins` also change what's one server's own, its world and its plugins, so the network's console asks for a server first. After an `upgrade` the others don't restart, as their worlds have no backup yet.
 
@@ -87,7 +89,7 @@ When the network ends, however that comes, the channel closes, and each server s
 
 | From | To | Message |
 | --- | --- | --- |
-| Supervisor | Network | `console` as it starts, if it was given a socket to print to, `up`, `died`, `stopping`, `again` as it starts a server that stopped to restart, `sleeping`, `asleep`, `updated`, `undone`, `lasts`, and the server's `gate`, `pages` and `pid` lines |
+| Supervisor | Network | `console` as it starts, if it was given sockets to print to and read from, `up`, `died`, `stopping`, `again` as it starts a server that stopped to restart, `sleeping`, `asleep`, `updated`, `undone`, `lasts`, and the server's `gate`, `pages` and `pid` lines |
 | Network | Supervisor | `tell`, a line for the server, and `stop` |
 | Network | Entry, by `tell` | `crowd`: how many players and places the network has, and some names |
 
@@ -134,9 +136,9 @@ In a world made in adventure mode, vanilla puts a new player at the bottom of th
 | Test | What it checks |
 | --- | --- |
 | `src/test/network_file.calx` | Reading the file, and its mistakes |
-| `src/test/network_host.calx` | The process, its console, sleep, restarts and updates, and how it goes over to another program, with real supervisors |
+| `src/test/network_host.calx` | The process, its console, sleep, restarts and updates, and how it goes over to another program and when it doesn't, with real supervisors |
 | `src/test/network_restart.calx` | Real servers that restart, one of which has to stop first, and update and roll back |
-| `src/test/proxy.calx` | Who's taken for a supervisor, who comes while the entry is stopped, and another gate that goes on with an encrypted client |
+| `src/test/proxy.calx` | Who's taken for a supervisor, who comes while the entry is stopped, and another gate that goes on with an encrypted client, and with one on the way to another server |
 | `src/test/server_switch.calx` | Going to a server that sleeps, the same account twice, how many players there are |
 | `src/test/network_plugins.calx` | The shared plugins in a server's folder, as they change and go |
 | `src/test/plugin_servers.calx` | The list of servers, the send and its event, and the dialog on the pause screen, with the Servers sample |

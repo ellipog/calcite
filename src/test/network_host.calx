@@ -8,7 +8,8 @@ module test.network_host
 // again, one that crashes over and over isn't, and one that's stopped is once it's asked for, all while
 // the others go on; `restart` has one restart, or all of them, each once the one before has, and so does
 // SIGUSR2, which starts the ones that crashed too often too; `update` goes to one that's up, and the others
-// restart once it runs the new program, or don't where that doesn't start; one that has to stop to restart is started
+// restart once it runs the new program, or don't where that doesn't start, and the network's own process goes
+// over to it last; one that has to stop to restart is started
 // again as one of the network's; one with
 // `deep-sleep` has no process till a player goes to it, and the network goes on with every one asleep; and
 // `stop`, SIGTERM and the network's end by SIGKILL end every process. A file with a mistake in it, servers
@@ -27,7 +28,7 @@ import server.proxy.{packet_bytes}
 import server.restart.{CONSOLE_CHANNEL, SUPERVISOR_COLD_UPGRADE, SUPERVISOR_SLEEP}
 import server.supervisor.{NETWORK_KEY, supervise}
 import std.env.{args, os, variable}
-import std.fs.{exists, make_dir_all, read_text, remove_dir_all, set_mode, temp_dir, write, write_text}
+import std.fs.{exists, make_dir_all, make_link, read_text, remove_dir_all, rename, set_mode, temp_dir, write, write_text}
 import std.io.{flush}
 import std.net.{Conn, Event, Net}
 import std.process.{Child, Command, Stdio, current_exe, exit}
@@ -77,7 +78,8 @@ fn say(net: Net, control: Conn, line: String) {
 // `waits` it has no first tick till it's told to stop, as one that's stopped while it starts, and with a file
 // `late` none till that's gone. Typed `update` it restarts as one that has put a new program in place does, and
 // with a file `broken` the new one ends once that's gone, after it took over, so that it goes on itself. Where
-// it doesn't end it says that it lasts, once a file `tried` is gone.
+// it doesn't end it says that it lasts, once a file `tried` is gone. Typed `half` it writes the first half of a
+// line, whose other half comes with `whole`, and with a file `chatty` it writes one all the time.
 fn play(all: List<String>) -> never {
     // As a server does: a signal to the network's process group is no end to it.
     handle()
@@ -111,6 +113,10 @@ fn play(all: List<String>) -> never {
     loop {
         net.poll(100, mut events)
         var stops = false
+        if exists(String("chatty")) {
+            println("still here")
+            flush()
+        }
         for e in events {
             if e == Event.Closed(control) { exit(0) }
             if e == Event.Received(control) { _ = net.read(control, mut heard) }
@@ -125,6 +131,11 @@ fn play(all: List<String>) -> never {
         }
         while let input = lines.next() {
             if let ConsoleInput.Line(line) = input {
+                if line == "half" or line == "whole" {
+                    if line == "half" { print("half a line, ") } else { println("and the rest") }
+                    flush()
+                    continue
+                }
                 println("typed {line}")
                 flush()
                 if line == "crash" { exit(3) }
@@ -136,7 +147,9 @@ fn play(all: List<String>) -> never {
                     say(net, control, String("asleep -"))
                     exit(0)
                 }
-                if line == "restart" and exists(String("cold")) {
+                let has_new = line.starts_with("update")
+                if has_new { say(net, control, String("updated")) }
+                if (has_new or line == "restart") and exists(String("cold")) {
                     assert(all.contains(SUPERVISOR_COLD_UPGRADE), "network_host: it isn't told who starts it again")
                     say(net, control, String("stopping"))
                     if exists(String("trips")) { exit(3) }
@@ -145,8 +158,7 @@ fn play(all: List<String>) -> never {
                     exit(0)
                 }
                 if line == "restart" { restarts = true }
-                if line.starts_with("update") {
-                    say(net, control, String("updated"))
+                if has_new {
                     if exists(String("broken")) {
                         say(net, control, String("beat 1 0"))
                         while exists(String("broken")) { rest(10) }
@@ -257,6 +269,14 @@ impl Going {
         self.until_said(String("The network itself runs Calcite "), times)
         let said = Command.new(String("ps")).args([String("-o"), String("args="), String("-p"), "{self.network.id()}"]).output()!
         if not (String.from_utf8(said.stdout) ?? String()).contains(GOES_ON) { self.fail_with(String("its process isn't the one that went over")) }
+    }
+
+    // The network, started with `asked_of`, has asked a program `times` times whether it can go over to it, which
+    // is the first it does, and goes on.
+    fn stays_as_it_is(self, times: usize) {
+        rest(1000)
+        let asked = self.file("asked.txt").lines().len()
+        if asked != times { self.fail_with("the network was about to go over to a program that isn't known to start: {asked} times, not {times}") }
     }
 
     fn ends(self, code: i32) {
@@ -684,14 +704,17 @@ fn updates(root: String) {
     rest(300)
     if g.file("out.txt").contains("The network itself runs") { g.fail_with(String("the network didn't wait till the update lasts")) }
     let told = g.file("out.txt").split("[lobby] told client").len() - 1
+    for line in ["use survival", "half"] { g.typed(line) }
+    rest(300)
     delete("{g.dir}/servers/lobby/tried")
     g.went_over(1)
+    g.typed("whole")
+    g.until_said(String("[survival] half a line, and the rest\n"))
     g.until_said(String("[lobby] told client"), told + 1)
     var events = List<Event>()
     net.poll(0, mut events)
     if events.contains(Event.Closed(who)) { g.fail_with(String("a client was closed as the network went over")) }
-    // Asked of a server itself, it's no other for the network.
-    g.typed("use survival")
+    // Asked of a server itself, it's no other for the network. What's typed still goes to survival.
     g.typed("update")
     g.until_said(String("The program has changed and survival runs it. These restart for it too, one after another: lobby"))
     g.until_said(String("lobby has restarted, in "))
@@ -712,6 +735,8 @@ fn updates(root: String) {
     delete("{survival}/late")
     g.until_said(theirs, 2)
     g.until_said(String("survival has restarted, in "), 2)
+    // One that's typed before the network has gone over for the last is gone over for with it.
+    g.went_over(3)
     // With the entry off it's another's, and what's off stays so.
     g.typed("stop lobby")
     g.until_said(String("lobby has stopped"))
@@ -804,6 +829,136 @@ fn updates_asleep(root: String) {
     g.alone(15)
     g.ends(0)
     g.all_gone()
+}
+
+// This program, noting in the folder of the network that asks it each time it's asked whether it can go on.
+fn asked_of(root: String, what: str) -> String {
+    let path = "{root}/{what}-program"
+    write_text(path.copy(), "#!/bin/sh\nif [ \"$1\" = --internal-network-reads ]; then echo asked >> asked.txt; fi\nexec '{root}/calcite' \"$@\"\n")!
+    set_mode(path.copy(), 0o755)!
+    return path
+}
+
+// The entry has to stop first to run the new program, so nothing goes over till that's up. One that doesn't
+// come up is the entry's alone to try, and the next server that's asked puts another there.
+fn updates_cold(root: String) {
+    let g = Going.start(root, String("update-cold"), String(TWO), true, itself: some(asked_of(root, "update-cold")))
+    let lobby = "{g.dir}/servers/lobby"
+    g.until_said(String("Every server is up"))
+    for file in ["cold", "late"] { write_text("{lobby}/{file}", "")! }
+    g.typed("update")
+    g.until_said(String("[lobby] it waits"))
+    g.stays_as_it_is(0)
+    delete("{lobby}/late")
+    g.until_said(String("one after another: survival"))
+    g.went_over(1)
+    write_text("{lobby}/unloadable", "7")!
+    g.typed("update")
+    g.until_said(String("lobby has ended before the changed program ran there for certain"))
+    g.stays_as_it_is(1)
+    if g.file("out.txt").split("[survival] typed restart").len() != 2 { g.fail_with(String("survival was restarted for a program that didn't start")) }
+    g.typed("update")
+    g.until_said(String("The program has changed and survival runs it. The network itself"))
+    g.went_over(2)
+    // The network ends by itself then, with the status that the entry ended with before it went over.
+    g.typed("stop survival")
+    g.ends(7)
+    g.all_gone()
+}
+
+// The server that runs the new program crashes before it says that it lasts, and is started again on it, which
+// is as good: nothing's left to undo it. Then it's stopped before it restarts for another, for which none does.
+fn updates_crashed(root: String) {
+    let g = Going.start(root, String("update-crashed"), String(TWO), true, itself: some(asked_of(root, "update-crashed")))
+    let lobby = "{g.dir}/servers/lobby"
+    g.until_said(String("Every server is up"))
+    write_text("{lobby}/tried", "")!
+    g.typed("update")
+    g.until_said(String("survival has restarted, in "))
+    g.typed("use lobby")
+    g.stays_as_it_is(0)
+    g.typed("crash")
+    g.until_said(String("lobby crashed"))
+    g.went_over(1)
+    write_text("{lobby}/slow", "")!
+    g.typed("update")
+    g.until_said(String("[lobby] typed update"), 2)
+    g.typed("use network")
+    g.typed("stop lobby")
+    g.until_said(String("[lobby] typed stop"))
+    delete("{lobby}/slow")
+    g.until_said(String("lobby has ended before the changed program ran there for certain"))
+    g.stays_as_it_is(1)
+    if g.file("out.txt").split("[survival] typed restart").len() != 2 { g.fail_with(String("survival was restarted for a program that never ran")) }
+    g.typed("stop")
+    g.ends(0)
+    g.all_gone()
+}
+
+// An `update` that waits for the entry to start isn't done where that ends instead, nor by a server that's
+// started later.
+fn updates_no_more(root: String) {
+    let g = Going.start(root, String("update-no-more"), String(SLEEPY), true)
+    g.until_said(String("Every server is up but survival"))
+    write_text("{g.dir}/servers/lobby/unloadable", "")!
+    g.typed("use lobby")
+    g.typed("doze")
+    g.until_said(String("lobby has stopped, as nobody was on it"))
+    g.typed("update check")
+    g.until_said(String("`update check` wasn't done, as no server is up or starting"))
+    g.typed("start survival")
+    g.until_said(String("survival is up"))
+    rest(300)
+    if g.file("out.txt").contains("typed update") { g.fail_with(String("a server was given an update that wasn't to be done any more")) }
+    g.typed("stop")
+    g.ends(0)
+    g.all_gone()
+}
+
+// The new program says it can go on and then can't be started, as what it's run with is gone. The network goes on,
+// but hears no signal any more, so it tries again, also after the program said no: the one that then takes its
+// place hears of the signal that came meanwhile.
+fn goes_over_later(root: String) {
+    let itself = "{root}/later-program"
+    make_link("/bin/sh", "{root}/later-sh")!
+    write_text(itself.copy(), "#!{root}/later-sh\nif [ \"$1\" = --internal-network-reads ]; then\necho asked >> '{root}/later-asked'\ncase $(grep -c asked '{root}/later-asked') in\n1) mv '{root}/later-sh' '{root}/later-away';;\n2) echo \"it can't go on: not yet\"; exit 1;;\nesac\nfi\nexec '{root}/calcite' \"$@\"\n")!
+    set_mode(itself.copy(), 0o755)!
+    let g = Going.start(root, String("later"), String(TWO), true, itself: some(itself))
+    g.until_said(String("Every server is up"))
+    g.typed("update")
+    g.until_said(String("The network itself can't go over to the changed program while it runs"))
+    g.alone(15)
+    rename("{root}/later-away", "{root}/later-sh")!
+    g.typed("servers")
+    g.until_said(String("lobby (up), survival (up)"))
+    g.until_said(String("The network itself runs Calcite "))
+    if g.file("out.txt").split("The network itself can't go over").len() != 2 { g.fail_with(String("it said more than once that it stays")) }
+    g.ends(0)
+    g.all_gone()
+}
+
+// The network is killed with something its servers wrote still to be read. They stop as they do otherwise.
+fn killed_unread(root: String) {
+    let g = Going.start(root, String("killed-unread"), String(TWO), true)
+    g.until_said(String("Every server is up"))
+    g.alone(if os() == "macos" { 17 } else { 19 })
+    for id in ["lobby", "survival"] {
+        for file in ["chatty", "slow"] { write_text("{g.dir}/servers/{id}/{file}", "")! }
+    }
+    rest(500)
+    g.alone(9)
+    // They take a while to stop, as one that saves its world does, and nothing ends them in that.
+    rest(500)
+    for id in ["lobby", "survival"] {
+        for pid in g.pids(id) {
+            if not runs(pid) { g.fail_with("{id} ended before it had stopped, as the network was killed") }
+        }
+        delete("{g.dir}/servers/{id}/slow")
+    }
+    g.all_gone()
+    for id in ["lobby", "survival"] {
+        if exists("{g.dir}/servers/{id}/crash-reports") { g.fail_with("{id} crashed as the network was killed") }
+    }
 }
 
 // The language is the one the entry's own calcite.properties has, where the network's file says none.
@@ -998,6 +1153,11 @@ impl Task for Checked {
             28 => update_ends(self.root),
             29 => stays_old(self.root, "stays-old", "case \"$1\" in --internal-network-reads) echo \"it can't go on: not today\"; exit 1;; esac", " (not today). It runs that"),
             30 => stays_old(self.root, "older", "for a do shift; case \"$a\" in -Dcalcite.networkConsole=*) ;; *) set -- \"$@\" \"$a\";; esac; done", ". It runs that"),
+            31 => updates_cold(self.root),
+            32 => updates_crashed(self.root),
+            33 => updates_no_more(self.root),
+            34 => goes_over_later(self.root),
+            35 => killed_unread(self.root),
             _ => refused(self.root, "world", TWO, true, 1, [String("--world is for one server")], [String("--world"), String("w")]),
         }
     }
@@ -1020,7 +1180,7 @@ pub fn main() {
     let root = temp_dir()!
     _ = started_by_name(root.copy())
     var threads = List<Thread>()
-    for what in 0usize..32 { threads.push(unsafe { Thread.spawn(Checked { root: root.copy(), what: what }) }) }
+    for what in 0usize..37 { threads.push(unsafe { Thread.spawn(Checked { root: root.copy(), what: what }) }) }
     while let t = threads.pop() { t.join() }
     remove_dir_all(root)!
     println("ok")

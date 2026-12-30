@@ -11,7 +11,7 @@ module test.proxy
 import auth.profile.{GameProfile}
 import java.uuid.{Uuid}
 import protocol.codec.{Codec, Decoder, Encoder}
-import protocol.common.{ChatVisibility, ClientInformation, ClientboundKeepAlive, HumanoidArm, ParticleStatus, ServerboundClientInformation, ServerboundKeepAlive}
+import protocol.common.{ChatVisibility, ClientInformation, ClientboundKeepAlive, ClientboundResourcePackPop, HumanoidArm, ParticleStatus, ServerboundClientInformation, ServerboundKeepAlive}
 import protocol.configuration.{ClientboundFinishConfiguration, ServerboundFinishConfiguration}
 import protocol.frame.{frame}
 import protocol.handshake.{ClientIntent, ClientIntention}
@@ -23,9 +23,9 @@ import protocol.status.{ClientboundStatusResponse, ServerboundStatusRequest}
 import protocol.wire.{Reader, Writer}
 import chat.component.{Component}
 import server.i18n.{Locale, log_proxy_translated}
-import server.proxy.{CIPHER, CLOSE, DATA, DATA_SPLIT, Enveloped, GateState, Inbound, MOST_RECORD, Member, Offer, Outbound, PHASE, PROFILE, Parting, Proxy, RECORDS_KEEP_CAP, RECORDS_SHRINK_DRAINS, RECORDS_SHRINK_MS, RESUME_MAGIC, Records, Resume, Said, ScratchBuf, THRESHOLD, TRANSLATED, gate_hello, offer_of, packet_bytes, phase_byte, record, split_offers, supervisor_hello, threshold_body}
+import server.proxy.{CIPHER, CLOSE, DATA, DATA_SPLIT, Enveloped, GateState, Inbound, LET_GO, MOST_RECORD, MOVE, Member, Offer, Outbound, PHASE, PROFILE, Parting, Proxy, RECORDS_KEEP_CAP, RECORDS_SHRINK_DRAINS, RECORDS_SHRINK_MS, RESUME_MAGIC, Records, Resume, Said, ScratchBuf, THRESHOLD, TRANSLATED, gate_hello, offer_of, packet_bytes, phase_byte, record, split_offers, supervisor_hello, threshold_body}
 import server.supervisor.{ALLOC_CLOSE_MS, ALLOC_IDLE_MS, TrimAction, TrimDispatcher, TrimSchedule}
-import std.bytes.{put_u32_be}
+import std.bytes.{from_hex, put_u32_be}
 import std.crypto.{random_bytes}
 import std.net.{Conn, Event, Net}
 import std.thread.{sleep}
@@ -988,6 +988,90 @@ fn through(goes_over: bool) {
     run.send(packet_bytes(ServerboundKeepAlive { challenge: 6 }, State.Configuration))
     run.wait_got(4, String("the client reads the server once more"))
     run.wait_server(mut server2, State.Configuration, 3, String("the server reads the client once more"))
+}
+
+// The next line the gate has for the server `member` that begins with `word`, in words.
+fn next_line(run: mut Run, member: usize, word: str) -> List<String> {
+    let began = unsafe { Instant.now() }
+    while ms_since_test(began) < 5000 {
+        run.step(1)
+        while not run.gate.members[member].lines.is_empty() {
+            let words = run.gate.members[member].lines.remove(0).split(" ")
+            if words[0] == word { return words }
+        }
+    }
+    panic("server {member} was never told `{word}`")
+}
+
+// Alice goes from one server to another, and logs in again from somewhere else, `goes_over` with another gate
+// that takes over at each step: while the other server is asked, while hers is told to let her go, once it has,
+// with a word for her, and while the other is to take her. What was told is told again, as the server may have
+// been told by the gate before and dropped it.
+fn on_the_move(goes_over: bool) {
+    var gate = Proxy.open(Net.new()!, String("127.0.0.1"), 0)!
+    gate.members = [Member { id: "lobby", up: true }, Member { id: "survival", up: true }]
+    let other = Net.new()!
+    let client = other.connect(String("127.0.0.1"), gate.port)!
+    var run = Run { gate: gate, other: other, client: client, codec: Codec.new(), goes_over: goes_over }
+    let login = packet_bytes(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake)
+    let name = packet_bytes(ServerboundHello { name: "Alice", profile_id: Uuid.new(1, 2) }, State.Login)
+    for p in [login.copy(), name.copy(), packet_bytes(ServerboundLoginAcknowledged {}, State.Login), packet_bytes(ServerboundClientInformation { information: info() }, State.Configuration), packet_bytes(ServerboundFinishConfiguration {}, State.Configuration)] { run.send(p.copy()) }
+    let profile = GameProfile { id: Uuid.new(1, 2), name: "Alice", properties: [] }
+    var pw = Writer.new()
+    profile.write(mut pw)
+    let its_profile = pw.into_bytes()
+    let who = Uuid.new(1, 2).to_string()
+    var lobby = run.taken()
+    run.wait_server(mut lobby, State.Login, 5, String("all that Alice sent"))
+    lobby.record(other, PROFILE, its_profile)
+    lobby.record(other, PHASE, [phase_byte(State.Play)])
+    lobby.data(other, packet_bytes(ClientboundSystemChat { content: Component.literal("hello"), overlay: false }, State.Play))
+    run.wait_got(1, String("Alice hears the lobby"))
+    lobby.record(other, MOVE, String("survival").to_bytes())
+    let ticket = next_line(mut run, 1, "admit")[1].copy()
+    _ = run.over()
+    run.gate.heard("admitted {ticket}", 1)
+    for _ in 0..2 {
+        check(next_line(mut run, 0, "release").join(" "), "release {who} survival", "the lobby's told to let her go")
+        _ = run.over()
+        run.gate.again_ms = 100
+    }
+    let why = Component.literal("off you go").to_json()
+    lobby.record(other, LET_GO, why.to_bytes())
+    run.wait_got(2, String("Alice is asked back to configuration"))
+    _ = run.over()
+    run.send(packet_bytes(ServerboundConfigurationAcknowledged {}, State.Play))
+    run.wait_got(4, String("Alice is rid of the lobby's packs"))
+    check("{run.got}", "[{ClientboundSystemChat.id(State.Play)}, {ClientboundStartConfiguration.id(State.Play)}, {ClientboundResourcePackPop.id(State.Configuration)}, {ClientboundKeepAlive.id(State.Configuration)}]", "what Alice was sent")
+    _ = run.over()
+    var asked = Reader.new(run.got_bodies[3].copy())
+    _ = asked.varint()!
+    run.send(packet_bytes(ServerboundKeepAlive { challenge: asked.i64()! }, State.Configuration))
+    var offer = List<String>()
+    for i in 0..2 {
+        offer = next_line(mut run, 1, "resume")
+        let resume = Resume.from_blob(from_hex(offer[3]) ?? [])!
+        check("{resume.moved} {resume.from} {resume.why}", "true lobby {why}", "what survival's told of her")
+        if i == 0 { _ = run.over() }
+        run.gate.again_ms = 100
+    }
+    let there = other.connect_local(run.gate.local.copy())!
+    other.write(there, gate_hello(u32.parse(offer[1]) ?? 0, from_hex(offer[2]) ?? []))
+    var survival = Server { conn: there, decoder: Decoder.new(), encoder: Encoder.new() }
+    survival.record(other, PHASE, [phase_byte(State.Play)])
+    survival.data(other, packet_bytes(ClientboundSystemChat { content: Component.literal("welcome"), overlay: false }, State.Play))
+    run.wait_got(5, String("Alice hears survival"))
+    // Someone else with her account, on the lobby: survival is to close her.
+    let second = other.connect(String("127.0.0.1"), run.gate.port)!
+    var codec = Codec.new()
+    for p in [login.copy(), name.copy()] { other.write(second, codec.encode(p.copy())!) }
+    let again = run.taken()
+    again.record(other, PROFILE, its_profile)
+    for i in 0..2 {
+        check(next_line(mut run, 1, "elsewhere").join(" "), "elsewhere {who}", "survival's told that she's elsewhere")
+        if i == 0 { _ = run.over() }
+        run.gate.again_ms = 100
+    }
 }
 
 // Two servers behind one gate. Alice is with the first, Bob with the second, and Carol was offered to
@@ -1973,6 +2057,8 @@ pub fn main() {
     lines()
     through(false)
     through(true)
+    on_the_move(false)
+    on_the_move(true)
     two_servers()
     supervisors_come()
     another_version()
