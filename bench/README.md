@@ -387,7 +387,7 @@ These print their results, or write them where they're told. None is recorded in
 | [`inv_changed_bench.calx`](../src/rig/inv_changed_bench.calx) | Idle and single-slot-change ticks with 20 players carrying 0, 12, or 35 full shulker boxes |
 | [`crafting_lookup_bench.calx`](../src/rig/crafting_lookup_bench.calx) | Crafting recipe lookups (`world.crafting.find`) across vanilla 26.4.1 recipes for non-matching and shaped grids |
 | [`mob_farm_bench.calx`](../src/rig/mob_farm_bench.calx) | Server tick times, packet and movement digests in a walled pen with a player, live mobs and configurable cramming damage |
-| [`mob_ai_bench.calx`](../src/rig/mob_ai_bench.calx) | The tick with a field of mobs, without a plugin and with one running their AI |
+| [`mob_ai_bench.calx`](../src/rig/mob_ai_bench.calx) | [Mob turns across regions](#mob-turns-across-regions), without a plugin and with one running their AI |
 | [`mob_pen_bench.calx`](../src/rig/mob_pen_bench.calx) | The tick with 100 to 300 cows, piglins, zombified piglins, villagers, baby villagers, axolotls or hoglins crowded in a small pen |
 | [`player_move_bench.calx`](../src/rig/player_move_bench.calx) | Time per move with no plugin, an idle listener, a handler that reads the mover or one that lists all players, with empty or full inventories |
 | [`slot_event_bench.calx`](../src/rig/slot_event_bench.calx) | Time per `player_slot_change` event with an idle listener across 10 to 200 online players |
@@ -407,3 +407,24 @@ These print their results, or write them where they're told. None is recorded in
 | [`entity_scenes_bench.calx`](../src/rig/entity_scenes_bench.calx) | Compare tick times, saved entities and packets in crowds of vehicles, mobs, items and orbs |
 
 `hoppers.calx`, `technical.calx` and `tnt.calx` take `--server` (a Calcite binary or a server jar), `--dir` (a new folder) and `--eula-file` (an `eula.txt` you've accepted).
+
+### Mob turns across regions
+
+To measure what the worker pool does for mob turns, keep the four areas, the order of turns and the regional updates the same.
+
+```sh
+calx run --release src/rig/mob_ai_bench.calx -- --areas 4 --workers 4 --schedule direct --digest
+calx run --release src/rig/mob_ai_bench.calx -- --areas 4 --workers 4 --schedule workers --digest
+```
+
+| Schedule | Entity turns | Regional updates |
+|---|---|---|
+| `whole` | One pass | Off |
+| `regions` | One pass | On when players are far enough apart |
+| `split` | By owner on the tick thread | Off |
+| `direct` | By owner on the tick thread | On |
+| `workers` | By owner, ready mob turns on the worker pool | On |
+
+The first two match the server's two settings for `parallel-regions`. The last three are for tests and need several areas. As before, omitting `--schedule` selects `whole` in one area and `split` in several. The separate `--serial` switch controls plugin sensing.
+
+Compare the two digests, then vary `--workers` and check each schedule against itself. A digest covers the 20 ticks after timing. Changing the order of turns or regional updates can give a mob different random numbers. Wave width counts the most mob turns ready together in a timed tick, even when one thread runs them.
