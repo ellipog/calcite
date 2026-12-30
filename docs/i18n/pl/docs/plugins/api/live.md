@@ -428,7 +428,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 | Parametr | Typ | Opis |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Świat. |
-| `particle` | `bytes` | Cząsteczka w postaci złożonego znacznika NBT bez nazwy w formacie binarnym. Zawiera `type` i opcje w formacie odczytywanym przez `/particle`. |
+| `particle` | `bytes` | Cząsteczka w postaci złożonego znacznika NBT bez nazwy w formacie binarnym. Zawiera `type` i opcje w formacie odczytywanym przez `/particle`. Od wersji API 1.97 `destination` wibracji może być też bytem. Starszy serwer odrzuca to, zwracając `bad_argument`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Środek. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | Rozrzut wzdłuż każdej osi. |
 | `speed` | `f32` | Prędkość cząsteczek. |
@@ -440,7 +440,7 @@ W razie powodzenia zwraca 0.
 
 ## live_game_event
 
-Powiadamia skalkowe czujniki i innych odbiorców o zdarzeniu w grze.
+Powiadamia skalkowe czujniki i innych odbiorców o zdarzeniu gry lub wtyczki. Zwraca `not_found` dla zdarzenia, którego serwer nie zna lub które nie ma ustawień powiadamiania, oraz `wrong_phase`, zanim dane bloków świata będą gotowe. Gdy chunk nie jest wczytany, wywołanie się udaje, ale nikt tego nie słyszy.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1136,7 +1136,7 @@ int32_t calcite_v1_live_player_cooldown(uint64_t ctx, uint64_t player, uint32_t 
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Gracz. |
 | `item` | `u32` | ID przedmiotu nadane w czasie działania serwera. |
-| `ticks` | `i32` | Liczba ticków od teraz lub -1, aby pozostawić czas bez zmian. |
+| `ticks` | `i32` | Liczba ticków od teraz lub -1, aby pozostawić czas bez zmian. `bad_argument`, jeśli koniec wykracza poza zakres zegara. |
 
 Zwraca liczbę elementów. Liczba ticków, które pozostały przed wywołaniem funkcji.
 
@@ -2671,3 +2671,167 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | Stosy z siatki wiersz po wierszu. Każdy stos poprzedza jego długość jako `u32` w formacie little-endian. |
 
 Wynik: `bytes`. Identyfikator receptury w UTF-8, stos wynikowy i po jednym stosie na każde pierwotne pole po wytworzeniu. Potem liczba zwrotów, które się nie zmieściły, jako `u32` w formacie little-endian, a dla każdego z nich jego pole jako `u32` w formacie little-endian i jego stos, w kolejności pól. Identyfikator i każdy stos poprzedza jego długość w bajtach jako `u32` w formacie little-endian. Późniejsze wersje mogą dodać coś na końcu, więc ignoruj to, co następuje dalej.
+
+## live_item_info
+
+Czyta to, czego nie mówią domyślne komponenty przedmiotu, zarówno z gry, jak i z wtyczek: blok, który stawia, i to, czy mieści się w przedmiotach-kontenerach. Skrzynka shulkera się nie mieści, podobnie jak przedmiot wtyczki, którego definicja mówi to przez `can_fit_inside_container` albo którego blok ma skrzynkę shulkera jako `template`. To, co zostaje po wytwarzaniu, podaje `item_crafting_remainder`. Zwraca `bad_argument` dla powietrza, `not_found` dla nieznanego lub wycofanego przedmiotu i `unsupported`, dopóki serwer nie jest gotowy.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 485 | 1.101 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `item` | `u32` | ID przedmiotu nadane w czasie działania serwera. |
+
+Wynik: `bytes`. Bezimienny binarny compound NBT: `block` (Long), uchwyt `registry_entry` bloku, który stawia, nieobecny, gdy żadnego nie stawia, oraz `can_fit_inside_container` (Byte, 0 lub 1), czy mieści się w skrzynce shulkera albo sakwie. Późniejsze wersje mogą dodać klucze.
+
+## live_fluid_info
+
+Odczytuje, jaki jest płyn: woda, lawa albo płyn wtyczki. Z `world` podaje, jak płyn zachowuje się w tym świecie. Lawa jest szybsza i płynie dalej tam, gdzie wymiar ma szybką lawę, jak w Netherze, a zasady gry określają, czy dwa źródła wody lub lawy tworzą trzecie. Z 0 podaje wartości jak w Overworldzie przy domyślnych zasadach. Płyn wtyczki jest taki sam w każdym świecie. Zwraca `bad_argument` dla `minecraft:empty`, `not_found` dla nieznanego lub wycofanego płynu, `stale_handle` dla świata, który nie jest wczytany, i `unsupported`, dopóki serwer nie jest gotowy.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 486 | 1.102 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat, w którym płynie, lub 0 dla wartości domyślnych. Może to być uchwyt null. |
+| `fluid` | `u32` | Identyfikator wykonawczy płynu. |
+
+Wynik: `bytes`. Bezimienny binarny znacznik złożony NBT: `translation_key` (String), klucz, który klient tłumaczy na nazwę; `block` i `bucket` (Long), uchwyty `registry_entry` jego bloku i wiadra, pominięte, gdy ich nie ma; `tick_rate` (Int), liczba ticków między krokami; `spread` (Int), ile bloków płynie po płaskim podłożu; `slope_distance` (Int), jak daleko szuka drogi w dół; `source_conversion` (Byte, 0 lub 1), czy dwa źródła tworzą trzecie; `physics` (String), `none`, `water` lub `lava`; oraz `fall_distance` (Float), część drogi spadania pozostała po każdym ruchu w płynie. Późniejsze wersje mogą dodać klucze i rodzaje `physics`.
+
+## live_sign_editor
+
+Gracz, na którego przypada edycja wczytanej tabliczki. Serwer nadal sprawdza przesłany tekst. Zwraca `not_found`, gdy nikt nie edytuje tabliczki lub nie jest ona wczytana.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 490 | 1.105 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat tabliczki. |
+| `x` | `i32` | X bloku. |
+| `y` | `i32` | Y bloku. |
+| `z` | `i32` | Z bloku. |
+
+Wynik: [`layout:Uuid`](types.md#uuid). UUID osoby edytującej.
+
+## live_sign_editor_set
+
+Rezerwuje tabliczkę dla pobliskiego gracza z prawem budowania lub ją zwalnia. Rezerwacja wymaga dwóch edytowalnych stron bez wosku. Ochrona lub inny edytujący daje `conflict`, a odmowa `denied`. 0 zwalnia tabliczkę bez względu na to, kto ją ma, więc najpierw sprawdź przez `live_sign_editor`, czy to Twój gracz.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 491 | 1.105 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat tabliczki. |
+| `x` | `i32` | X bloku. |
+| `y` | `i32` | Y bloku. |
+| `z` | `i32` | Z bloku. |
+| `player` | [`handle:player`](README.md#handles) | Gracz online w tym świecie lub 0, aby zwolnić tabliczkę. Może to być uchwyt null. |
+
+W razie powodzenia zwraca 0.
+
+## live_explode_with_source
+
+Wywołuje eksplozję ze wskazanym źródłem. Inne wtyczki mogą ją anulować, zmienić jej siłę lub oszczędzić bloki. Chunk ze środkiem eksplozji musi być wczytany. Zwraca true, jeśli doszło do eksplozji, lub false, jeśli nie doszło, zwykle dlatego, że ją anulowano.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 496 | 1.118 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len, uint32_t flags);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Środek. |
+| `power` | `f32` | Siła od 0 do 128, dla TNT 4. |
+| `fire` | `bool` | Czy po eksplozji ma pozostać ogień. |
+| `blocks` | [`enum:LiveExplosion`](types.md#liveexplosion) | Wpływ eksplozji na bloki. |
+| `source` | [`handle:entity`](README.md#handles) | Byt, który wywołał eksplozję. |
+| `damage` | `str` | ID typu obrażeń. Pomiń, aby użyć domyślnego typu obrażeń od eksplozji. |
+| `flags` | `u32` | Bity z `LiveExplodeFlag`. Każdy inny bit daje `bad_argument`. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_score_triggerable
+
+Sprawdza, czy właściciel wyniku może użyć `/trigger`. Zwraca false, gdy wynik nie istnieje, jest zablokowany lub kryterium jest inne. Zwraca `not_found`, gdy brakuje celu, oraz `bad_argument`, gdy nazwa właściciela jest pusta albo za długa, by ją wysłać lub zapisać.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.124 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_score_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `objective` | `str` | Nazwa celu. |
+| `holder` | `str` | Nazwa gracza lub innego właściciela wyniku. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_score_set_triggerable
+
+Zwraca true, jeśli zmieniło się to, czy właściciel może użyć `/trigger`. Gdy wyniku brakuje, odblokowanie tworzy go z wartością 0, a zablokowanie nic nie robi. Zwraca `conflict`, jeśli kryterium jest inne niż `trigger`, `not_found`, gdy brakuje celu, oraz `bad_argument`, gdy nazwa właściciela jest pusta albo za długa, by ją wysłać lub zapisać.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 503 | 1.124 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `objective` | `str` | Nazwa celu. |
+| `holder` | `str` | Nazwa gracza lub innego właściciela wyniku. |
+| `triggerable` | `bool` | Ustaw true, aby pozwolić na jednorazowe użycie `/trigger`, lub false, aby zablokować wynik. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_player_stack_cooldown
+
+Odczytuje lub zmienia czas odnowienia gracza dla grupy używanej przez stos.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 505 | 1.129 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `stack` | `bytes` | Niepusty stos z aktywnej instancji. `bad_argument`, jeśli jest pusty lub nieprawidłowy. |
+| `ticks` | `i32` | Liczba ticków od teraz, 0 usuwa czas odnowienia, a -1 go odczytuje. `bad_argument`, jeśli koniec wykracza poza zakres zegara. |
+
+Zwraca liczbę elementów. Liczba ticków, które pozostały przed wywołaniem funkcji.

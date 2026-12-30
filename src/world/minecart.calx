@@ -36,7 +36,7 @@ import world.living.{Blast}
 import world.loot.{nonliving_snapshot}
 import world.entity_data.{BOOLEAN, AIR_SUPPLY, CART_COMMAND, CART_DISPLAY_BLOCK, CART_DISPLAY_OFFSET, CART_FUEL, CART_LAST_OUTPUT, COMPONENT, STRING, CUSTOM_NAME, CUSTOM_NAME_VISIBLE, EntityData, GLOWING_FLAG, NO_GRAVITY, SHARED_FLAGS, SILENT, TICKS_FROZEN, VEHICLE_DAMAGE, VEHICLE_HURT, VEHICLE_HURT_DIR, Value, minecart_data}
 import world.item_tracker.{CartStep}
-import world.inside.{Acted, BlockEffect, CLEAR_FREEZE, Collector, EXTINGUISH, FIRE_IGNITE, FREEZE, Gateways, LAVA_IGNITE, Movement, Rain, Touched, bubble_open_above, fluid_effects, inside_told, touch_block_with}
+import world.inside.{Acted, BlockEffect, CLEAR_FREEZE, Collector, EXTINGUISH, FIRE_IGNITE, FREEZE, Gateways, Inside, LAVA_IGNITE, Movement, Rain, Told, Touched, bubble_open_above, fluid_effects, inside_check_cached, touch_block_with}
 import world.pos.{BlockPos}
 import world.event_source.{EventSource}
 import world.movement.{MovementStates, WHO_MINECART}
@@ -52,6 +52,43 @@ const ASCENDING_WEST: i32 = 3
 const ASCENDING_NORTH: i32 = 4
 const ASCENDING_SOUTH: i32 = 5
 
+const KIND_PLAIN: u8 = 0
+const KIND_CHEST: u8 = 1
+const KIND_FURNACE: u8 = 2
+const KIND_TNT: u8 = 3
+const KIND_HOPPER: u8 = 4
+const KIND_COMMAND: u8 = 5
+const KIND_SPAWNER: u8 = 6
+
+const CART_NAMES: [str; 7] = [
+    "minecraft:minecart",
+    "minecraft:chest_minecart",
+    "minecraft:furnace_minecart",
+    "minecraft:tnt_minecart",
+    "minecraft:hopper_minecart",
+    "minecraft:command_block_minecart",
+    "minecraft:spawner_minecart",
+]
+
+fn find_cart_kind(name: String) -> u8? {
+    let n = name.len()
+    if n == 18 {
+        if name == "minecraft:minecart" { return some(KIND_PLAIN) }
+    } else if n == 22 {
+        if name == "minecraft:tnt_minecart" { return some(KIND_TNT) }
+    } else if n == 24 {
+        if name == "minecraft:chest_minecart" { return some(KIND_CHEST) }
+    } else if n == 25 {
+        if name == "minecraft:hopper_minecart" { return some(KIND_HOPPER) }
+    } else if n == 26 {
+        if name == "minecraft:furnace_minecart" { return some(KIND_FURNACE) }
+        if name == "minecraft:spawner_minecart" { return some(KIND_SPAWNER) }
+    } else if n == 32 {
+        if name == "minecraft:command_block_minecart" { return some(KIND_COMMAND) }
+    }
+    return none
+}
+
 /// The minecarts' types that Calcite makes, by name.
 pub fn minecart_kinds() -> List<str> {
     return ["minecraft:minecart", "minecraft:chest_minecart", "minecraft:furnace_minecart", "minecraft:tnt_minecart", "minecraft:hopper_minecart", "minecraft:command_block_minecart", "minecraft:spawner_minecart"]
@@ -59,12 +96,7 @@ pub fn minecart_kinds() -> List<str> {
 
 /// Whether `name` is a minecart's type Calcite makes.
 pub fn is_minecart_kind(name: String) -> bool {
-    for k in minecart_kinds() {
-        if name == k {
-            return true
-        }
-    }
-    return false
+    return find_cart_kind(name) != none
 }
 
 /// `AbstractMinecart.EXITS`: the two ways out of a rail of the shape `s`, each x, y, z.
@@ -153,6 +185,19 @@ pub struct Minecart {
     pub data: EntityData
     /// Its type, as `minecraft:minecart`.
     pub kind: String
+    kind_id: u8 = KIND_PLAIN
+    point_move: List<Movement> = List<Movement>()
+    rail_cache_total: u32 = 0u32
+    rail_cache_s0: u32 = u32.MAX
+    rail_cache_is0: bool = false
+    rail_cache_blk0: u32 = 0u32
+    rail_cache_shape0: i32 = NORTH_SOUTH
+    rail_cache_pow0: bool = false
+    rail_cache_s1: u32 = u32.MAX
+    rail_cache_is1: bool = false
+    rail_cache_blk1: u32 = 0u32
+    rail_cache_shape1: i32 = NORTH_SOUTH
+    rail_cache_pow1: bool = false
     /// Whether it's turned round from the way it last went, `flipped`. Whether it was on a rail as
     /// its tick last found, `onRails`, is its body's, `on_rails`, which steps it (CAL-1106).
     pub flipped: bool = false
@@ -279,7 +324,8 @@ impl Minecart {
         // (CAL-1409).
         body.air_drag = 0.95f32
         let offset = default_offset(kind)
-        var c = Minecart { body: body, data: minecart_data(offset), kind: kind }
+        let kind_id = find_cart_kind(kind) ?? KIND_PLAIN
+        var c = Minecart { body: body, data: minecart_data(offset), kind: kind, kind_id: kind_id }
         if c.has_chest() {
             for _ in 0..c.slot_count() {
                 c.items.push(none)
@@ -301,7 +347,7 @@ impl Minecart {
 
     /// Whether it's a TNT minecart, `MinecartTNT`.
     pub fn is_tnt(self) -> bool {
-        return self.kind == "minecraft:tnt_minecart"
+        return self.kind_id == KIND_TNT
     }
 
     /// `MinecartTNT.primeFuse`, by something where `sourced`, `by` the one of that UUID where
@@ -414,6 +460,9 @@ impl Minecart {
     // squared, before the `HIT_GROUND` posted after it; and `Entity.move` stops there, as it's
     // removed: no bounce, no steps, and no blocks act on it, `isAffectedByBlocks` (CAL-1208).
     pub fn moved_acts<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, sounds: mut List<EntitySound>) {
+        if not self.body.has_moved_acts() and not (self.is_tnt() and self.body.fell_on != none) {
+            return
+        }
         // `HoneyBlock.fallOn` plays its slide sound and broadcasts entity event 54 before calling
         // `causeFallDamage` (`MinecartTNT.causeFallDamage` may explode and discard the cart, CAL-1459).
         if let (a, heard) = self.body.honey_fall_act(mut sounds) {
@@ -472,7 +521,7 @@ impl Minecart {
 
     /// Whether it's a furnace minecart, `isFurnace`.
     pub fn is_furnace(self) -> bool {
-        return self.kind == "minecraft:furnace_minecart"
+        return self.kind_id == KIND_FURNACE
     }
 
     /// `MinecartFurnace.addFuel` from a player at `px`, `pz` holding fuel, `#furnace_minecart_fuel`:
@@ -493,22 +542,22 @@ impl Minecart {
 
     /// Whether it holds items, a chest or hopper minecart, `AbstractMinecartContainer`.
     pub fn has_chest(self) -> bool {
-        return self.kind == "minecraft:chest_minecart" or self.is_hopper()
+        return self.kind_id == KIND_CHEST or self.kind_id == KIND_HOPPER
     }
 
     /// Whether it's a hopper minecart, `MinecartHopper` (CAL-388).
     pub fn is_hopper(self) -> bool {
-        return self.kind == "minecraft:hopper_minecart"
+        return self.kind_id == KIND_HOPPER
     }
 
     /// Whether it's a spawner minecart, `MinecartSpawner` (CAL-388).
     pub fn is_spawner(self) -> bool {
-        return self.kind == "minecraft:spawner_minecart"
+        return self.kind_id == KIND_SPAWNER
     }
 
     /// Whether it's a command block minecart, `MinecartCommandBlock` (CAL-388).
     pub fn is_command(self) -> bool {
-        return self.kind == "minecraft:command_block_minecart"
+        return self.kind_id == KIND_COMMAND
     }
 
     /// What a comparator reads of it on a powered detector rail, as
@@ -593,12 +642,7 @@ impl Minecart {
 
     /// Its type's name, `EntityType.getKey`.
     pub fn type_name(self) -> str {
-        for k in minecart_kinds() {
-            if self.kind == k {
-                return k
-            }
-        }
-        return "minecraft:minecart"
+        return CART_NAMES[usize(self.kind_id)]
     }
 
     /// Whether it's silent, `isSilent`.
@@ -608,7 +652,7 @@ impl Minecart {
 
     /// `Minecart.isRideable`.
     pub fn rideable(self) -> bool {
-        return self.kind == "minecraft:minecart"
+        return self.kind_id == KIND_PLAIN
     }
 
     /// `canAddPassenger`: none rides it yet.
@@ -618,9 +662,11 @@ impl Minecart {
 
     /// Gravity in blocks per tick squared, taking water and the no-gravity flag into account.
     pub fn gravity(self) -> f64 {
-        if self.body.no_gravity {
-            return 0.0
-        }
+        return if self.body.no_gravity { 0.0 } else { self.default_gravity() }
+    }
+
+    /// `getDefaultGravity`: 0.005 in water, else 0.04.
+    pub fn default_gravity(self) -> f64 {
         return if self.body.in_water { 0.005 } else { 0.04 }
     }
 
@@ -650,9 +696,20 @@ impl Minecart {
     // `applyNaturalSlowdown` of the motion vx, vy, vz, as `natural_slowdown` has it.
     fn slowed(mut self, f: Facts, vx: f64, vy: f64, vz: f64) -> (f64, f64, f64) {
         if self.has_chest() {
+            if vx == 0.0 and vz == 0.0 {
+                return (vx, 0.0, vz)
+            }
             var keep = 0.98f32
             if self.loot_table == none {
-                let emptiness = 15 - slots_signal(f, self.items)
+                var any = false
+                for s in self.items {
+                    if s != none {
+                        any = true
+                        break
+                    }
+                }
+                let signal = if any { slots_signal(f, self.items) } else { 0 }
+                let emptiness = 15 - signal
                 keep = keep + f32.nearest(emptiness) * 0.001f32
             }
             if self.body.in_water {
@@ -784,10 +841,10 @@ impl Minecart {
             // it moves (CAL-315).
             self.moved.clear()
             self.off_step = none
-            let (rx, ry, rz) = self.rail_pos(f, blocks)
-            let state = blocks.collision_state(rx, ry, rz) ?? 0
             if self.body.first_tick {
-                self.body.on_rails = is_rail(f, state)
+                let (rx, ry, rz, state) = self.rail_pos_state(f, t, blocks)
+                let (rails, _, _, _) = self.rail_lookup(f, t, state)
+                self.body.on_rails = rails
                 self.adjust_to_rails(f, rx, ry, rz, state, true)
             }
             self.body.vy = self.body.vy - self.gravity()
@@ -801,13 +858,13 @@ impl Minecart {
         }
         // `OldMinecartBehavior.tick`.
         self.body.vy = self.body.vy - self.gravity()
-        let (rx, ry, rz) = self.rail_pos(f, blocks)
-        let state = blocks.collision_state(rx, ry, rz) ?? 0
-        self.body.on_rails = is_rail(f, state)
-        if self.body.on_rails {
-            self.move_along_track(f, m, t, blocks, rx, ry, rz, state, intent, types, drops, mut sounds)
-            if t.activator_rail == some(f.block(state)) {
-                self.activate(f.get_bool(state, "powered"), mut out, mut sounds)
+        let (rx, ry, rz, state) = self.rail_pos_state(f, t, blocks)
+        let (rails, blk, shape, powered) = self.rail_lookup(f, t, state)
+        self.body.on_rails = rails
+        if rails {
+            self.move_along_track(f, m, t, blocks, rx, ry, rz, state, blk, shape, powered, intent, types, drops, mut sounds)
+            if t.activator_rail == some(blk) {
+                self.activate(powered, mut out, mut sounds)
                 // A command block minecart's command runs here, right after its move along the
                 // track, before what its blocks do to it, its turn and its pushes: its tick stops
                 // for its level to run it, `tick_on` the rest from its turn as the tick began
@@ -883,7 +940,7 @@ impl Minecart {
         _ = self.body.update_fluids(f, t, blocks, fast_lava, true, mut sounds)
         // A silent one's splash unheard, its draws made all the same, as `playSound` asks `isSilent`
         // once its pitch is drawn (CAL-930).
-        if self.silent() {
+        if sounds.len() > heard_before and self.silent() {
             sounds.truncate(heard_before)
         }
         // Its splash's `SPLASH`, made by it (CAL-275).
@@ -966,10 +1023,56 @@ impl Minecart {
         if let a = self.body.step_on_block(f, t, blocks, none) {
             self.act(a, sounds.len())
         }
-        let froze = self.body.extras.contains("TicksFrozen")
+        let froze = not self.body.extras.is_empty() and self.body.extras.contains("TicksFrozen")
+        let asked = blocks.intersections_asked()
+        let (inside, said) = inside_check_cached(f, t.inside, blocks, moves, self.body.width, self.body.height, none, self.body.fall, asked, mut self.body.plain_env)
+        if inside.is_empty() and not asked and self.body.fire == 0 and not froze {
+            self.body.ask_rain(blocks)
+            self.show_primed(mut sounds)
+            return
+        }
+        self.blocks_act_inside(f, t, types, blocks, inside, said, froze, drops, mut sounds)
+    }
+
+    fn blocks_act_point<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, t: BodyFacts, types: DamageTypes, blocks: B, drops: bool, sounds: mut List<EntitySound>) {
+        if self.body.removed or self.body.no_physics {
+            return
+        }
+        if let a = self.body.step_on_block(f, t, blocks, none) {
+            self.act(a, sounds.len())
+        }
+        let froze = not self.body.extras.is_empty() and self.body.extras.contains("TicksFrozen")
+        let asked = blocks.intersections_asked()
+        let (inside, said) = inside_check_cached(f, t.inside, blocks, self.point_move, self.body.width, self.body.height, none, self.body.fall, asked, mut self.body.plain_env)
+        if inside.is_empty() and not asked and self.body.fire == 0 and not froze {
+            self.body.ask_rain(blocks)
+            self.show_primed(mut sounds)
+            return
+        }
+        self.blocks_act_inside(f, t, types, blocks, inside, said, froze, drops, mut sounds)
+    }
+
+    fn blocks_act_last<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, t: BodyFacts, types: DamageTypes, blocks: B, drops: bool, sounds: mut List<EntitySound>) {
+        if self.body.removed or self.body.no_physics {
+            return
+        }
+        if let a = self.body.step_on_block(f, t, blocks, none) {
+            self.act(a, sounds.len())
+        }
+        let froze = not self.body.extras.is_empty() and self.body.extras.contains("TicksFrozen")
+        let asked = blocks.intersections_asked()
+        let (inside, said) = inside_check_cached(f, t.inside, blocks, self.body.last_moves, self.body.width, self.body.height, none, self.body.fall, asked, mut self.body.plain_env)
+        if inside.is_empty() and not asked and self.body.fire == 0 and not froze {
+            self.body.ask_rain(blocks)
+            self.show_primed(mut sounds)
+            return
+        }
+        self.blocks_act_inside(f, t, types, blocks, inside, said, froze, drops, mut sounds)
+    }
+
+    fn blocks_act_inside<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, t: BodyFacts, types: DamageTypes, blocks: B, inside: List<Inside>, said: own Told, froze: bool, drops: bool, sounds: mut List<EntitySound>) {
         let was = (self.body.burning(false), froze, self.body.fire)
         var c = Collector()
-        let (inside, said) = inside_told(f, blocks, moves, self.body.width, self.body.height, self.body.fall, blocks.intersections_asked())
         var told = said
         for i in inside {
             self.tell_met(told.done(), sounds.len())
@@ -1099,7 +1202,7 @@ impl Minecart {
             }
         }
         let rained = self.body.in_rain(blocks)
-        let freezing = self.body.extras.contains("TicksFrozen")
+        let freezing = not self.body.extras.is_empty() and self.body.extras.contains("TicksFrozen")
         self.body.after_inside(false, was, freezing, rained, mut sounds)
         self.show_primed(mut sounds)
     }
@@ -1146,7 +1249,7 @@ impl Minecart {
     // in items but where it's powered; a command block minecart runs its command; the others do
     // nothing.
     fn activate(mut self, powered: bool, out: mut CartTicked, sounds: mut List<EntitySound>) {
-        if powered and self.kind == "minecraft:minecart" {
+        if powered and self.kind_id == KIND_PLAIN {
             // If already removed earlier in this tick (e.g. during `move_along_track`), vanilla's
             // `setRemoved` already ejected all passengers so `isVehicle()` is false here.
             if not self.body.removed {
@@ -1178,6 +1281,70 @@ impl Minecart {
             self.last_activated = self.body.tick_count
             self.command_now = true
         }
+    }
+
+    // 2-slot cached `(is_rail, block, shape, powered)` for rail states.
+    // Note: `is_rail` depends on `t.rails` (which can change on datapack reload) so we verify
+    // `f.in_set(state, t.rails)` on non-zero states while caching the expensive `neighbour_class`
+    // string compare, `rail_shape` property lookup, and `get_bool("powered")` lookup.
+    fn rail_lookup(mut self, f: Facts, t: BodyFacts, state: u32) -> (bool, u32, i32, bool) {
+        if state == 0u32 {
+            return (false, 0u32, NORTH_SOUTH, false)
+        }
+        let total = f.codec.total()
+        if self.rail_cache_total == total {
+            if self.rail_cache_s0 == state {
+                let rails = self.rail_cache_is0 and f.in_set(state, t.rails)
+                return (rails, self.rail_cache_blk0, self.rail_cache_shape0, self.rail_cache_pow0)
+            }
+            if self.rail_cache_s1 == state {
+                let rails = self.rail_cache_is1 and f.in_set(state, t.rails)
+                return (rails, self.rail_cache_blk1, self.rail_cache_shape1, self.rail_cache_pow1)
+            }
+        } else {
+            self.rail_cache_total = total
+            self.rail_cache_s0 = u32.MAX
+            self.rail_cache_s1 = u32.MAX
+        }
+        let blk = f.block(state)
+        let is_base = f.neighbour_class(blk) == "BaseRailBlock"
+        let shape = if is_base { rail_shape(f, state) } else { NORTH_SOUTH }
+        let powered = is_base and (t.powered_rail == some(blk) or t.activator_rail == some(blk)) and f.state_powered(state)
+        self.rail_cache_s1 = self.rail_cache_s0
+        self.rail_cache_is1 = self.rail_cache_is0
+        self.rail_cache_blk1 = self.rail_cache_blk0
+        self.rail_cache_shape1 = self.rail_cache_shape0
+        self.rail_cache_pow1 = self.rail_cache_pow0
+        self.rail_cache_s0 = state
+        self.rail_cache_is0 = is_base
+        self.rail_cache_blk0 = blk
+        self.rail_cache_shape0 = shape
+        self.rail_cache_pow0 = powered
+        return (is_base and f.in_set(state, t.rails), blk, shape, powered)
+    }
+
+    // `rail_pos` paired with the block state at that rail position, avoiding a duplicate block read
+    // when the rail is one block below.
+    fn rail_pos_state<B: CollisionBlocks>(self, f: Facts, t: BodyFacts, blocks: B) -> (i32, i32, i32, u32) {
+        let x = i32.saturate(self.body.x.floor())
+        let z = i32.saturate(self.body.z.floor())
+        if self.experimental {
+            let under = self.body.y - 0.1 - f64(1.0e-5f32)
+            let uy = i32.saturate(under.floor())
+            let below = blocks.collision_state(x, uy, z) ?? 0
+            if below != 0u32 and f.in_set(below, t.rails) {
+                return (x, uy, z, below)
+            }
+            let y = i32.saturate(self.body.y.floor())
+            let state = if y == uy { below } else { blocks.collision_state(x, y, z) ?? 0 }
+            return (x, y, z, state)
+        }
+        let y = i32.saturate(self.body.y.floor())
+        let below = blocks.collision_state(x, y - 1, z) ?? 0
+        if below != 0u32 and f.in_set(below, t.rails) {
+            return (x, y - 1, z, below)
+        }
+        return (x, y, z, blocks.collision_state(x, y, z) ?? 0)
     }
 
     // `getCurrentBlockPosOrRailBelow`: the block it's in, or the one under it where that's a rail;
@@ -1222,9 +1389,12 @@ impl Minecart {
     // A piston's push has them too (CAL-791).
     pub fn moved_effects<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, t: BodyFacts, types: DamageTypes, blocks: B, drops: bool, sounds: mut List<EntitySound>) {
         let here = (self.body.x, self.body.y, self.body.z)
-        var moves = List<Movement>()
-        moves.push(Movement { from: here, to: here })
-        self.blocks_act(f, t, types, blocks, moves, drops, mut sounds)
+        if self.point_move.is_empty() {
+            self.point_move.push(Movement { from: here, to: here })
+        } else {
+            self.point_move[0] = Movement { from: here, to: here }
+        }
+        self.blocks_act_point(f, t, types, blocks, drops, mut sounds)
     }
 
     // `comeOffTrack`: its motion across held to its top speed, halved on the ground, then its move,
@@ -1265,24 +1435,26 @@ impl Minecart {
     }
 
     // `OldMinecartBehavior.moveAlongTrack` on the rail `state` at rx, ry, rz.
-    fn move_along_track<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, rx: i32, ry: i32, rz: i32, state: u32, intent: (f64, f64, f64)?, types: DamageTypes, drops: bool, sounds: mut List<EntitySound>) {
+    fn move_along_track<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, rx: i32, ry: i32, rz: i32, state: u32, blk: u32, shape: i32, state_powered: bool, intent: (f64, f64, f64)?, types: DamageTypes, drops: bool, sounds: mut List<EntitySound>) {
         self.body.reset_fall()
         var x = self.body.x
         var y = self.body.y
         var z = self.body.z
-        let old = Minecart.track_pos(f, blocks, x, y, z)
+        let (e0, e1) = exits(shape)
+        let (e0x, e0y, e0z) = e0
+        let (e1x, e1y, e1z) = e1
+        let oy = track_y_for(rx, ry, rz, e0, e1, x, z)
         y = f64(ry)
         var power = false
         var halt = false
-        if t.powered_rail == some(f.block(state)) {
-            power = f.get_bool(state, "powered")
+        if t.powered_rail == some(blk) {
+            power = state_powered
             halt = not power
         }
         var slide = 0.0078125
         if self.body.in_water {
             slide = slide * 0.2
         }
-        let shape = rail_shape(f, state)
         if shape == ASCENDING_EAST {
             self.body.vx = self.body.vx - slide
             y += 1.0
@@ -1296,18 +1468,15 @@ impl Minecart {
             self.body.vz = self.body.vz - slide
             y += 1.0
         }
-        let (e0, e1) = exits(shape)
-        let (e0x, e0y, e0z) = e0
-        let (e1x, e1y, e1z) = e1
         var xd = f64(e1x - e0x)
         var zd = f64(e1z - e0z)
-        let length = (xd * xd + zd * zd).sqrt()
+        let length = if shape <= 5 { 2.0 } else { (xd * xd + zd * zd).sqrt() }
         let flip = self.body.vx * xd + self.body.vz * zd
         if flip < 0.0 {
             xd = -xd
             zd = -zd
         }
-        let across = (self.body.vx * self.body.vx + self.body.vz * self.body.vz).sqrt()
+        let across = if self.body.vx == 0.0 and self.body.vz == 0.0 { 0.0 } else { (self.body.vx * self.body.vx + self.body.vz * self.body.vz).sqrt() }
         let pow = if across < 2.0 { across } else { 2.0 }
         self.body.vx = pow * xd / length
         self.body.vz = pow * zd / length
@@ -1370,21 +1539,21 @@ impl Minecart {
             self.place(cx, cy, cz)
         }
         self.natural_slowdown(f)
-        let now = Minecart.track_pos(f, blocks, self.body.x, self.body.y, self.body.z)
-        if let (_, ny, _) = now {
-            if let (_, oy, _) = old {
-                let speed = (oy - ny) * 0.05
-                let other = (self.body.vx * self.body.vx + self.body.vz * self.body.vz).sqrt()
-                if other > 0.0 {
-                    self.body.vx = self.body.vx * ((other + speed) / other)
-                    self.body.vz = self.body.vz * ((other + speed) / other)
-                }
-                let (cx, cz) = (self.body.x, self.body.z)
-                self.place(cx, ny, cz)
-            }
-        }
         let xn = i32.saturate(self.body.x.floor())
+        let yn = i32.saturate(self.body.y.floor())
         let zn = i32.saturate(self.body.z.floor())
+        let (bx, bz) = (self.body.x, self.body.z)
+        let now_y = self.track_pos(f, t, blocks, xn, yn, zn, rx, ry, rz, state, shape, bx, bz)
+        if let ny = now_y {
+            let speed = (oy - ny) * 0.05
+            let other = (self.body.vx * self.body.vx + self.body.vz * self.body.vz).sqrt()
+            if other > 0.0 {
+                self.body.vx = self.body.vx * ((other + speed) / other)
+                self.body.vz = self.body.vz * ((other + speed) / other)
+            }
+            let (cx, cz) = (self.body.x, self.body.z)
+            self.place(cx, ny, cz)
+        }
         if xn != rx or zn != rz {
             let other = (self.body.vx * self.body.vx + self.body.vz * self.body.vz).sqrt()
             self.body.vx = other * f64(xn - rx)
@@ -1413,47 +1582,37 @@ impl Minecart {
         }
     }
 
-    // `OldMinecartBehavior.getPos`: where along the rail at or under x, y, z it is, none where
-    // there's no rail.
-    fn track_pos<B: CollisionBlocks>(f: Facts, blocks: B, x: f64, y: f64, z: f64) -> (f64, f64, f64)? {
-        let xt = i32.saturate(x.floor())
-        var yt = i32.saturate(y.floor())
-        let zt = i32.saturate(z.floor())
-        let below = blocks.collision_state(xt, yt - 1, zt) ?? 0
-        if f.in_tag(below, "minecraft:rails") {
-            yt -= 1
-        }
-        let state = blocks.collision_state(xt, yt, zt) ?? 0
-        if not is_rail(f, state) {
-            return none
-        }
-        let (e0, e1) = exits(rail_shape(f, state))
-        let (e0x, e0y, e0z) = e0
-        let (e1x, e1y, e1z) = e1
-        let x0 = f64(xt) + 0.5 + f64(e0x) * 0.5
-        let y0 = f64(yt) + 0.0625 + f64(e0y) * 0.5
-        let z0 = f64(zt) + 0.5 + f64(e0z) * 0.5
-        let x1 = f64(xt) + 0.5 + f64(e1x) * 0.5
-        let y1 = f64(yt) + 0.0625 + f64(e1y) * 0.5
-        let z1 = f64(zt) + 0.5 + f64(e1z) * 0.5
-        let xd = x1 - x0
-        let yd = (y1 - y0) * 2.0
-        let zd = z1 - z0
-        var progress = 0.0
-        if xd == 0.0 {
-            progress = z - f64(zt)
-        } else if zd == 0.0 {
-            progress = x - f64(xt)
+    // `OldMinecartBehavior.getPos`'s Y component, reusing the current rail `(rx, ry, rz, state, shape)`
+    // when the cart stayed on it and avoiding duplicate block reads when a rail is below.
+    fn track_pos<B: CollisionBlocks>(mut self, f: Facts, t: BodyFacts, blocks: B, xt: i32, y_in: i32, zt: i32, rx: i32, ry: i32, rz: i32, known_state: u32, known_shape: i32, x: f64, z: f64) -> f64? {
+        var yt = y_in
+        var st = 0u32
+        var sh = -1
+        if xt == rx and zt == rz and yt == ry + 1 {
+            yt = ry
+            st = known_state
+            sh = known_shape
         } else {
-            progress = ((x - x0) * xd + (z - z0) * zd) * 2.0
+            let below = blocks.collision_state(xt, yt - 1, zt) ?? 0
+            if below != 0u32 and f.in_set(below, t.rails) {
+                yt -= 1
+                st = below
+            } else if xt == rx and yt == ry and zt == rz {
+                st = known_state
+                sh = known_shape
+            } else {
+                st = blocks.collision_state(xt, yt, zt) ?? 0
+            }
+            if sh < 0 {
+                let (rails, _, found_shape, _) = self.rail_lookup(f, t, st)
+                if not rails {
+                    return none
+                }
+                sh = found_shape
+            }
         }
-        var py = y0 + yd * progress
-        if yd < 0.0 {
-            py += 1.0
-        } else if yd > 0.0 {
-            py += 0.5
-        }
-        return some((x0 + xd * progress, py, z0 + zd * progress))
+        let (e0, e1) = exits(sh)
+        return some(track_y_for(xt, yt, zt, e0, e1, x, z))
     }
 
     /// `VehicleEntity.hurtServer` by `amount` of the damage `kind`, by a player in creative mode
@@ -1762,23 +1921,52 @@ struct TrackIteration {
 /// powder snow; else what's left of it after the block's reduction, `getFallDistanceReduction`.
 pub fn fall_taken(f: Facts, m: MovementStates, fell: f64, on: u32) -> (f64, f32, bool)? {
     let block = f.block(on)
-    if f.is_a(block, String("PowderSnowBlock")) {
+    if f.is_a_str(block, "PowderSnowBlock") {
         return none
     }
-    if f.is_a(block, String("HayBlock")) or f.is_a(block, String("HoneyBlock")) {
+    if f.is_a_str(block, "HayBlock") or f.is_a_str(block, "HoneyBlock") {
         return some((fell, 0.2f32, false))
     }
-    if f.is_a(block, String("SlimeBlock")) {
+    if f.is_a_str(block, "SlimeBlock") {
         return some((fell, 0.0f32, false))
     }
-    if f.is_a(block, String("PointedDripstoneBlock")) or f.is_a(block, String("IcicleBlock")) {
-        let up = f.get_name(on, String("vertical_direction")) == some(String("up"))
-        let tip = f.get_name(on, String("thickness")) == some(String("tip"))
+    if f.is_a_str(block, "PointedDripstoneBlock") or f.is_a_str(block, "IcicleBlock") {
+        let up = if let v = f.get_name(on, String("vertical_direction")) { v == "up" } else { false }
+        let tip = if let v = f.get_name(on, String("thickness")) { v == "tip" } else { false }
         if up and tip {
             return some((fell + 2.5, 2.0f32, true))
         }
     }
     return some((fell * f64(m.fall_left(f, on)), 1.0f32, false))
+}
+
+fn track_y_for(xt: i32, yt: i32, zt: i32, e0: (i32, i32, i32), e1: (i32, i32, i32), x: f64, z: f64) -> f64 {
+    let (e0x, e0y, e0z) = e0
+    let (e1x, e1y, e1z) = e1
+    let x0 = f64(xt) + 0.5 + f64(e0x) * 0.5
+    let y0 = f64(yt) + 0.0625 + f64(e0y) * 0.5
+    let z0 = f64(zt) + 0.5 + f64(e0z) * 0.5
+    let x1 = f64(xt) + 0.5 + f64(e1x) * 0.5
+    let y1 = f64(yt) + 0.0625 + f64(e1y) * 0.5
+    let z1 = f64(zt) + 0.5 + f64(e1z) * 0.5
+    let xd = x1 - x0
+    let yd = (y1 - y0) * 2.0
+    let zd = z1 - z0
+    var progress = 0.0
+    if xd == 0.0 {
+        progress = z - f64(zt)
+    } else if zd == 0.0 {
+        progress = x - f64(xt)
+    } else {
+        progress = ((x - x0) * xd + (z - z0) * zd) * 2.0
+    }
+    var py = y0 + yd * progress
+    if yd < 0.0 {
+        py += 1.0
+    } else if yd > 0.0 {
+        py += 0.5
+    }
+    return py
 }
 
 // `Mth.SQRT_OF_TWO`, a float.
@@ -1950,22 +2138,24 @@ impl Minecart {
                 it = was
                 ivx = vx
                 ivz = vz
-                self.track_step(f, m, t, blocks, ivx, ivz, mut it, rx, ry, rz, state, input, mut sounds)
+                let (_, blk, shape, state_powered) = self.rail_lookup(f, t, state)
+                self.track_step(f, m, t, blocks, ivx, ivz, mut it, rx, ry, rz, state, blk, shape, state_powered, false, input, mut sounds)
             } else {
-                let (rx, ry, rz) = self.rail_pos(f, blocks)
-                let state = blocks.collision_state(rx, ry, rz) ?? 0
-                let rails = is_rail(f, state)
+                let (rx, ry, rz, state) = self.rail_pos_state(f, t, blocks)
+                let (rails, blk, shape, state_powered) = self.rail_lookup(f, t, state)
+                var adjusted = false
                 if self.body.on_rails != rails {
                     self.body.on_rails = rails
                     self.adjust_to_rails(f, rx, ry, rz, state, false)
+                    adjusted = true
                 }
                 if rails {
                     self.body.reset_fall()
                     self.body.xo = self.body.x
                     self.body.yo = self.body.y
                     self.body.zo = self.body.z
-                    if t.activator_rail == some(f.block(state)) {
-                        self.activate(f.get_bool(state, "powered"), mut out, mut sounds)
+                    if t.activator_rail == some(blk) {
+                        self.activate(state_powered, mut out, mut sounds)
                         if self.body.passengers.is_empty() {
                             input = none
                         }
@@ -1977,7 +2167,7 @@ impl Minecart {
                             return true
                         }
                     }
-                    self.track_step(f, m, t, blocks, ivx, ivz, mut it, rx, ry, rz, state, input, mut sounds)
+                    self.track_step(f, m, t, blocks, ivx, ivz, mut it, rx, ry, rz, state, blk, shape, state_powered, not adjusted, input, mut sounds)
                 } else {
                     // The step that follows, which sends its motion as `comeOffTrack` left it, its
                     // push inside its move with it, `off_step` (CAL-1137).
@@ -2020,9 +2210,8 @@ impl Minecart {
     // A step of its way along the track on the rail `state` at rx, ry, rz, its motion across
     // ivx, ivz as the step began: its speed there, `calculateTrackSpeed`, what's left of its
     // way, and its step, `makeStepAlongTrack`.
-    fn track_step<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, ivx: f64, ivz: f64, it: mut TrackIteration, rx: i32, ry: i32, rz: i32, state: u32, intent: (f64, f64, f64)?, sounds: mut List<EntitySound>) {
-        let shape = rail_shape(f, state)
-        let (nx, ny, nz) = self.track_speed(f, t, blocks, ivx, ivz, mut it, rx, ry, rz, state, shape, intent)
+    fn track_step<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, ivx: f64, ivz: f64, it: mut TrackIteration, rx: i32, ry: i32, rz: i32, state: u32, blk: u32, shape: i32, state_powered: bool, rail_known: bool, intent: (f64, f64, f64)?, sounds: mut List<EntitySound>) {
+        let (nx, ny, nz) = self.track_speed(f, t, blocks, ivx, ivz, mut it, rx, ry, rz, blk, shape, state_powered, intent)
         let across = (nx * nx + nz * nz).sqrt()
         if it.first {
             it.left = across
@@ -2033,7 +2222,7 @@ impl Minecart {
         self.body.vy = ny
         self.body.vz = nz
         if it.first { self.body.ask_block(f, BLOCK_MINECART, (rx, ry, rz), state) }
-        it.left = self.step_along(f, m, t, blocks, rx, ry, rz, shape, it.left, mut sounds)
+        it.left = self.step_along(f, m, t, blocks, rx, ry, rz, shape, rail_known, it.left, mut sounds)
         // `MinecartHopper.makeStepAlongTrack`: a hopper minecart, alive and enabled, tries to take
         // in from where the step left it, `tryConsumeItems`, its level's to do (CAL-700).
         if self.is_hopper() and self.enabled and not self.body.removed {
@@ -2044,14 +2233,14 @@ impl Minecart {
     // `Entity.applyEffectsFromBlocks`, as a minecart that moves as `NewMinecartBehavior` has it
     // takes it: along the moves it made since it last did, then forgotten.
     fn entity_effects<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, t: BodyFacts, types: DamageTypes, blocks: B, drops: bool, sounds: mut List<EntitySound>) {
-        let moves = self.body.final_moves()
-        self.blocks_act(f, t, types, blocks, moves, drops, mut sounds)
+        self.body.finish_moves()
+        self.blocks_act_last(f, t, types, blocks, drops, mut sounds)
     }
 
     // `NewMinecartBehavior.calculateTrackSpeed` of the motion across vx, vz on the rail `state`:
     // its slope's pull, once a tick; its rider's push, on the first go; a halt, once; its
     // slowing and top speed, on the first go; a boost, once.
-    fn track_speed<B: CollisionBlocks>(mut self, f: Facts, t: BodyFacts, blocks: B, vx: f64, vz: f64, it: mut TrackIteration, rx: i32, ry: i32, rz: i32, state: u32, shape: i32, intent: (f64, f64, f64)?) -> (f64, f64, f64) {
+    fn track_speed<B: CollisionBlocks>(mut self, f: Facts, t: BodyFacts, blocks: B, vx: f64, vz: f64, it: mut TrackIteration, rx: i32, ry: i32, rz: i32, blk: u32, shape: i32, state_powered: bool, intent: (f64, f64, f64)?) -> (f64, f64, f64) {
         var (nx, ny, nz) = (vx, 0.0, vz)
         if not it.sloped {
             var slide = (nx * nx + nz * nz).sqrt() * 0.02
@@ -2095,8 +2284,8 @@ impl Minecart {
                 }
             }
         }
-        let powered_rail = t.powered_rail == some(f.block(state))
-        let powered = powered_rail and f.get_bool(state, "powered")
+        let powered_rail = t.powered_rail == some(blk)
+        let powered = powered_rail and state_powered
         if not it.halted and powered_rail and not powered {
             // `calculateHaltTrackSpeed`: an unpowered powered rail halves it, or stops it.
             let speed = (nx * nx + ny * ny + nz * nz).sqrt()
@@ -2169,7 +2358,7 @@ impl Minecart {
     // `NewMinecartBehavior.stepAlongTrack` on the rail of `shape` at rx, ry, rz, with `left` of
     // its way to go: toward the way out it's heading for, as far as that or as `left` takes it,
     // held to its slope; the way left once it's out, else none.
-    fn step_along<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, rx: i32, ry: i32, rz: i32, shape: i32, left: f64, sounds: mut List<EntitySound>) -> f64 {
+    fn step_along<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, rx: i32, ry: i32, rz: i32, shape: i32, rail_known: bool, left: f64, sounds: mut List<EntitySound>) -> f64 {
         if left < hair() {
             return 0.0
         }
@@ -2191,7 +2380,7 @@ impl Minecart {
             ox = ix
             oz = iz
         }
-        let (nx, ny, nz) = unit(ox, 0.0, oz)
+        let (nx, ny, nz) = (ox * 2.0, 0.0, oz * 2.0)
         let k = f64(1.0e-5f32)
         let ex = f64(rx) + 0.5 + ox + 0.0 + nx * k
         var ey = f64(ry) + 0.0 + 0.0 + 0.1 + ny * k
@@ -2215,10 +2404,12 @@ impl Minecart {
             gy = ey
             gz = ez
         }
-        self.move_new(f, m, t, blocks, gx - px, gy - py, gz - pz, true, mut sounds)
-        let landed = blocks.collision_state(i32.saturate(gx.floor()), i32.saturate(gy.floor()), i32.saturate(gz.floor())) ?? 0
+        let known_rail: (i32, i32, i32, i32)? = if rail_known { some((rx, ry, rz, shape)) } else { none }
+        self.move_new(f, m, t, blocks, gx - px, gy - py, gz - pz, true, known_rail, mut sounds)
         if hill {
-            if is_rail(f, landed) and self.rest_at_v(shape, rail_shape(f, landed)) {
+            let landed = blocks.collision_state(i32.saturate(gx.floor()), i32.saturate(gy.floor()), i32.saturate(gz.floor())) ?? 0
+            let (landed_rails, _, landed_shape, _) = self.rail_lookup(f, t, landed)
+            if landed_rails and self.rest_at_v(shape, landed_shape) {
                 return 0.0
             }
             let (hx, hz) = (self.body.x - ex, self.body.z - ez)
@@ -2263,9 +2454,9 @@ impl Minecart {
     // about it, `near`: that rides it for the rest of its tick, its box no longer in its way; and,
     // where the move collided and, ridden now, it pushes nothing, it moves on there and then as far
     // as it was going, `AbstractMinecart.move`'s second `move`, which takes in nothing (CAL-732).
-    fn move_new<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, dx: f64, dy: f64, dz: f64, on_track: bool, sounds: mut List<EntitySound>) {
+    fn move_new<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, dx: f64, dy: f64, dz: f64, on_track: bool, known_rail: (i32, i32, i32, i32)?, sounds: mut List<EntitySound>) {
         let (tx, ty, tz) = (self.body.x + dx, self.body.y + dy, self.body.z + dz)
-        self.cart_move(f, m, t, blocks, dx, dy, dz)
+        self.cart_move(f, m, t, blocks, dx, dy, dz, known_rail)
         // `AbstractMinecart.move`: what's about it taken in from where it is now, and, where it
         // collided, pushed (CAL-707).
         let collided = self.body.horizontal_collision or self.body.vertical_collision
@@ -2279,20 +2470,17 @@ impl Minecart {
         }
         self.moved[at].moved_on = true
         let (x, y, z) = (self.body.x, self.body.y, self.body.z)
-        self.cart_move(f, m, t, blocks, tx - x, ty - y, tz - z)
+        self.cart_move(f, m, t, blocks, tx - x, ty - y, tz - z, none)
         self.moved_acts(f, m, t, blocks, mut sounds)
     }
 
     // `Entity.move` of it by dx, dy, dz, colliding with no block under the rail it's on, nor the
     // one its slope climbs onto, `MinecartCollisionContext`.
-    fn cart_move<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, dx: f64, dy: f64, dz: f64) {
-        let (rx, ry, rz) = self.rail_pos(f, blocks)
-        let state = blocks.collision_state(rx, ry, rz) ?? 0
+    fn cart_move<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, dx: f64, dy: f64, dz: f64, known_rail: (i32, i32, i32, i32)?) {
         self.body.skip_a = none
         self.body.skip_b = none
-        if is_rail(f, state) {
+        if let (rx, ry, rz, shape) = known_rail {
             self.body.skip_a = some((rx, ry - 1, rz))
-            let shape = rail_shape(f, state)
             if shape == ASCENDING_EAST {
                 self.body.skip_b = some((rx + 1, ry, rz))
             } else if shape == ASCENDING_WEST {
@@ -2301,6 +2489,21 @@ impl Minecart {
                 self.body.skip_b = some((rx, ry, rz - 1))
             } else if shape == ASCENDING_SOUTH {
                 self.body.skip_b = some((rx, ry, rz + 1))
+            }
+        } else {
+            let (rx, ry, rz, state) = self.rail_pos_state(f, t, blocks)
+            let (rails, _, shape, _) = self.rail_lookup(f, t, state)
+            if rails {
+                self.body.skip_a = some((rx, ry - 1, rz))
+                if shape == ASCENDING_EAST {
+                    self.body.skip_b = some((rx + 1, ry, rz))
+                } else if shape == ASCENDING_WEST {
+                    self.body.skip_b = some((rx - 1, ry, rz))
+                } else if shape == ASCENDING_NORTH {
+                    self.body.skip_b = some((rx, ry, rz - 1))
+                } else if shape == ASCENDING_SOUTH {
+                    self.body.skip_b = some((rx, ry, rz + 1))
+                }
             }
         }
         self.body.move_by(f, m, t, blocks, dx, dy, dz)
@@ -2361,7 +2564,7 @@ impl Minecart {
             self.body.vz = self.body.vz * 0.5
         }
         let (vx, vy, vz) = (self.body.vx, self.body.vy, self.body.vz)
-        self.move_new(f, m, t, blocks, vx, vy, vz, false, mut sounds)
+        self.move_new(f, m, t, blocks, vx, vy, vz, false, none, mut sounds)
         if not self.body.on_ground {
             let drag = f64(0.95f32)
             self.body.vx = self.body.vx * drag

@@ -159,7 +159,7 @@ pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-- `cooldown_ticks` (0 bis 72000) zeigt die Vanilla-Abklingzeit am Gegenstand an und funktioniert nur mit `"player_use_item"`. Eine Schlagbewegung lässt sich nicht abbrechen. Auch wenn du sie verarbeitest, findet der Angriff statt.
+- `cooldown_ticks` (0 bis 72000) zeigt die Vanilla-Abklingzeit am Gegenstand an und funktioniert nur mit `"player_use_item"`. Beim Beanspruchen eines Schwungs bleibt die Animation erhalten. Mit `Event.cancel` blendest du sie für andere Spieler aus. Der Angriff ist davon unabhängig.
 - Um mit Beginn der Abklingzeit eine Ladung zu verbrauchen, setze bei `player_use_item` in der `Ability`-Regel für `claim` das Feld `after_use: some(try item.build(ctx))`. Damit schlägst du eine Änderung vor. Lass den Platz bis zum Ende des Ereignisses unverändert. Mit `after_use: some([])` leerst du die Hand. Lass das Argument weg, um den Gegenstand zu behalten.
 - Ein Klick auf einen Block kann zusätzlich ein Ereignis für die Benutzung des Gegenstands auslösen. Mit einem eigenen `AbilityGate` pro Spieler lässt du dieselbe Fähigkeit höchstens einmal pro Tick auslösen.
 - Prüfe die ID des Gegenstands oder eine private Komponente. Name und Beschreibung lassen sich kopieren und eignen sich daher nicht zur Prüfung.
@@ -172,6 +172,26 @@ Für weitere Aufgaben stehen dir diese Module zur Verfügung:
 | `calcite.item_triggers` | `first_trigger(ctx, e, rules)` liefert den Index der ersten Regel, die zu einem Ereignis passt. Kriterien sind etwa Gegenstand, Hand, Block, Welt und Berechtigung. Die Funktion führt selbst keine Aktion aus. |
 | `calcite.item_instances` | Verwaltet Einzelstücke. Jedes erhält eine Seriennummer und eine Revisionsnummer in privaten Komponenten sowie einen gespeicherten Datensatz. Kopien älterer Revisionen werden abgewiesen. Verwende das Modul nur in der globalen Instanz. Der Kommentar am Anfang des Moduls erklärt, wie du einen Gegenstand sicher übergibst. |
 | `calcite.item_models` | Erzeugt beim Build die Gegenstandsdefinitionen, Modelle, Texturen und Ausrüstungsdateien eines Ressourcenpakets (`ModelPack`). Lege die Dateien vor dem Packen im Plugin-Ordner ab. |
+
+### Bilddateien vor dem Packen prüfen {#check-image-files-before-packing}
+
+`TextureAsset.new` verknüpft eine ID mit ihrer PNG-Datei. `identifier()` liefert die ID, `texture_path()` den Ressourcenschlüssel und `file()` den Pfad ab dem Plugin-Verzeichnis. `TextureAsset.from_file` leitet die übliche ID ab. Ein zweiter Schlüssel beschreibt, wo der Client das Bild bereits sucht. Er ändert den Suchpfad des Clients nicht.
+
+Ein expliziter Pfad muss eine PNG-Datei unter `textures/` angeben, etwa `smith:textures/entity/ash.png`. Verwende für die Animation von Tiertexturen und getragener Ausrüstung `none`. Die Animationsdaten gelten für Sprites in einem Atlas, etwa für Block- und Gegenstandstexturen.
+
+```calx
+import calcite.{AbiError}
+import calcite.item_models.{ModelPack, TextureAsset}
+import calcite.variants.{SkinVariant}
+
+pub fn check_skin(pack: mut ModelPack, skin: SkinVariant, png: List<u8>) -> List<String> ! AbiError {
+    let ash = try TextureAsset.new("smith:entity/wolf/ash")
+    try pack.add_texture(ash, png, none)
+    return try pack.missing_textures(try skin.textures())
+}
+```
+
+`SkinVariant.textures()` listet jedes Bild einmal auf, die der erwachsenen Tiere zuerst. `EquipmentLayers.textures()` behält die Zeichenreihenfolge bei. Zwei Körperteile können dieselbe ID für verschiedene Dateien verwenden. `missing_textures` listet jede fehlende Datei aus diesem Namensraum einmal auf. Mit `include_external` auf `true` zählen auch andere Namensräume. Die Prüfung sieht nur die Dateien, die diesem Build hinzugefügt wurden.
 
 ### Ausrüstungssets und Werte {#equipment-sets-and-stats}
 
@@ -233,6 +253,7 @@ Erstelle einen Stern mit `FireworkExplosion` und einer `FireworkShape`. `colors`
 | --- | --- | --- |
 | `item_make(item, count, components)` | Erstellt einen Stapel mit der Anzahl `count` und dem Registereintrag `item` des Gegenstands. Für `components` übergibst du einen Compound mit Änderungen an Datenkomponenten wie im Feld `components` eines Stapels. Ein `!` vor der ID entfernt die Komponente. Eine leere Bytefolge bedeutet, dass es keine Änderungen gibt. Das Ergebnis ist ein NBT-Stapel für `inventory_set`. Wie bei einem Gegenstand aus einem Vanilla-Befehl prüft der Server jede Komponente anhand ihres Codecs und die Anzahl auf den Bereich von 1 bis zur maximalen Stapelgröße. | `bad_handle`, wenn der Eintrag kein Gegenstand ist. `bad_argument` bei Luft, einer unzulässigen Anzahl, einem unbekannten Komponententyp, einem vom Codec abgelehnten Wert, einer nur übertragenen und nie gespeicherten Plugin-Komponente, wenn `custom_data` den Schlüssel `"calcite:item"` setzt, bei mehr als 2 MiB NBT-Daten pro Stapel oder wenn `components` kein Compound ist. `bad_layout`, wenn `components` keine gültigen NBT-Daten enthält. `wrong_phase`, solange die Register der Welt fehlen, etwa in `on_load`. |
 | `item_component(stack, component)` | Liefert zum Registereintrag eines Komponententyps die Datenkomponente als NBT. Vorrang hat der Wert des Stapels, danach gilt der Standardwert des Gegenstands. Fehlen beide oder ist der Stapel leer, erhältst du eine leere Bytefolge. | `bad_handle`, wenn der Eintrag kein Komponententyp ist. `bad_argument`, wenn sich die Daten nicht als Stapel lesen lassen. `bad_layout`, wenn `stack` keine gültigen NBT-Daten enthält. `wrong_phase`, solange die Register der Welt fehlen. |
+| `item_potion(stack)` | Liest den Trankinhalt eines Stapels, die Grundeffekte vor der Anwendung und die angezeigte Farbe. Dabei wird kein Effekt angewendet. Ein NBT-Verbund mit den gespeicherten `contents`, der Liste `base_effects` und der 32-Bit-Ganzzahl `color`. Leere Bytefolge bei fehlender Komponente oder leerem Stapel. | `bad_argument`, `bad_layout`, `wrong_phase` |
 | `item_crafting_remainder(item)` | Gibt den Gegenstand zurück, der für eine verbrauchte Einheit der Zutat normalerweise im Handwerksfeld zurückbleibt. Es bleibt einer zurück, mit seinen Standardkomponenten. | `not_found`, wenn nichts zurückbleibt oder der verbleibende Gegenstand nicht verfügbar ist. `bad_handle` bei einem ungültigen Eintrag, einem stillgelegten Gegenstand oder einem anderen Register. `wrong_phase` beim Laden oder solange die Gegenstandsregister noch nicht bereit sind. |
 
 Ein Wassereimer hinterlässt einen leeren Eimer. Setze bei eigenen Gegenständen `ItemType.crafting_remainder` vor der Registrierung zum Beispiel auf `some(String("minecraft:bowl"))`. Ein Rezept kann selbst bestimmen, was zurückbleibt, etwa beim Kopieren eines Buches. Die Komponente `minecraft:use_remainder` gilt beim Benutzen eines Gegenstands.
@@ -244,6 +265,18 @@ var patch = List<u8>()
 encode_any(parse_snbt("\{'minecraft:damage': 5, 'minecraft:custom_name': 'Edge'\}")!, mut patch)
 let edge = try ctx.item_make(sword, 1, patch)
 let worn = try ctx.item_component(edge, damage)    // 5, as NBT
+```
+
+Beim Bearbeiten eines Tranks oder eines getränkten Pfeils bleiben die Grundeffekte getrennt. In der Liste eigener Effekte würden sie die Dosis verdoppeln. `effects()` führt beide Gruppen in Reihenfolge auf, bevor die Dauer skaliert wird.
+
+```calx
+import calcite.potions.{potion_of}
+
+if let info = try potion_of(ctx, stack) {
+    var contents = info.contents.copy()
+    contents.custom_color = some(0x3366cc)
+    try contents.apply(mut edit)
+}
 ```
 
 ## Virtuelle Behälter {#virtual-containers}
@@ -401,6 +434,30 @@ pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! 
 `insert` füllt zuerst passende Stapel auf und belegt dann leere Plätze. Es gilt der kleinere Wert aus `max_stack_size` des Gegenstands und dem optionalen Limit je Platz (1 bis 99, Vorgabe 99). `remove` entnimmt passende Gegenstände in der angegebenen Reihenfolge. Beide verwenden die angeforderte Menge, ignorieren die Anzahl im Muster und geben die übertragene Menge zurück. Private Daten, Mengen enthaltener Gegenstände und inaktive Verzauberungen müssen übereinstimmen. `stack(slot)` liest den geplanten Stapel.
 
 Der Plan ändert kein Inventar. Ohne Änderungen gibt `transaction()` den Wert `none` zurück. Erstelle andernfalls die Anfrage und übergib sie für denselben Spieler an `player_item_transaction`. Nur geänderte Plätze werden mit der Momentaufnahme verglichen. Jede Momentaufnahme darf höchstens 262144 Byte umfassen. Für die gesamte Anfrage gilt weiterhin das obige Limit.
+
+### Einen Tausch prüfen {#checking-a-trade}
+
+Mit `stock` fragst du den aktuellen Plan ab. Bei passenden Stapeln mit 5, 2 und 5 Smaragden führt `slots` die Platznummern und Mengen in der gewählten Reihenfolge auf. Bei einem Muster mit fünf Smaragden enthält `exact` die Nummern des ersten und dritten Platzes. `units` ergibt 12.
+
+Der Tausch kostet sieben Smaragde und einen Apfel. `quote` prüft zuerst bis zu 36 Kostenpositionen der Reihe nach und versucht dann, bis zu 36 Belohnungen unterzubringen. Jedes Paar gibt die Menge an. Bei null entfällt die Position.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.storage_plan.{Stock, StoragePlan, StorageQuote}
+
+pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiError {
+    let gems = try new_item("emerald", 5)
+    let stock = try plan.stock(ctx, gems)
+    let costs: List<(ItemEdit, u32)> = [(gems, 7u32), (try new_item("apple"), 1u32)]
+    let rewards: List<(ItemEdit, u32)> = [(try new_item("bread"), 4u32), (try new_item("carrot"), 2u32)]
+    return (stock, try plan.quote(ctx, costs, rewards))
+}
+```
+
+`StorageQuote.Missing` nennt die Fehlmengen in der Reihenfolge der Kosten und überspringt die Belohnungen. `StorageQuote.Overflow` nennt die Restmengen in der Reihenfolge der Belohnungen. Beide behalten Nullen bei. `StorageQuote.Fits` umfasst frühere Änderungen und enthält `none`, wenn sich insgesamt nichts ändert.
+
+Die Prüfung lässt den Plan unverändert und reserviert nichts. Prüfe die Größe der Anfrage mit `build`. Sende sie für denselben Spieler und kontrolliere später `player_item_sequence`. Der Tausch kann noch scheitern, wenn sich ein Platz geändert hat oder eine Belohnung an jemand anderen gebunden ist.
 
 ## Ein komplettes Kit vergeben {#giving-a-whole-kit}
 

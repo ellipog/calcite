@@ -666,6 +666,17 @@ Por que uma entidade foi gerada.
 | `conversion` | 8 | A conversão de outra entidade, como ao curar um aldeão zumbi. |
 | `other` | 9 | Qualquer outro caso, como um item solto, um projétil, um bloco que cai, um golem construído ou uma invasão. |
 
+### OrbSource
+
+A recompensa que criou um orbe de experiência. Versões futuras podem acrescentar outras.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `bottle` | 0 | Um frasco de experiência se quebrou. |
+| `trade` | 1 | Um comerciante recompensou uma troca. |
+| `breeding` | 2 | Animais se reproduziram. |
+| `fishing` | 3 | Um jogador recolheu uma captura na pesca. |
+
 ### WorldgenStage
 
 As etapas da geração de chunks que um provedor de geração do mundo pode substituir ou envolver.
@@ -998,8 +1009,8 @@ Campo numérico de uma entidade. Os indicadores valem 0 ou 1. As distâncias sã
 | `needs_sync` | 81 | Se sua posição e seu movimento são enviados na próxima atualização, `needsSync`, mesmo que ainda não fosse a vez. |
 | `fishing_max_distance` | 82 | O quanto este anzol pode ficar longe de quem o lançou, em blocos, acima de 0 e até 512. Começa em 32. O novo limite é verificado no próximo tick ou ao recolher a linha. |
 | `air_drag` | 83 | Somente leitura. Fração da velocidade vertical mantida no ar, incluindo o modificador atual da resistência do ar para seres vivos. |
-| `default_gravity` | 84 | Somente leitura. Gravidade em blocos por tick ao quadrado antes de considerar a desativação da gravidade ou o ajuste pela água. Inclui os modificadores atuais dos atributos. |
-| `gravity` | 85 | Somente leitura. Gravidade após considerar se está desativada e o ajuste para carrinhos na água, antes de efeitos como queda lenta. |
+| `default_gravity` | 84 | Somente leitura. Gravidade em blocos por tick ao quadrado, mesmo quando está desativada. Inclui os modificadores atuais dos atributos e a gravidade menor de um carrinho na água. |
+| `gravity` | 85 | Somente leitura. O mesmo número, ou 0 enquanto a gravidade está desativada. Não inclui efeitos como queda lenta. |
 
 ### LiveSlot
 
@@ -1104,6 +1115,63 @@ A situação da invasão de um invasor.
 | `victory` | 2 | Os jogadores venceram. |
 | `loss` | 3 | Os invasores venceram. |
 | `stopped` | 4 | Cancelada. |
+
+### QuitCause
+
+Por que um jogador saiu.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `disconnected` | 0 | A outra ponta fechou a conexão ou a causa exata é desconhecida. |
+| `kicked` | 1 | Uma expulsão, um banimento ou a remoção da lista de jogadores permitidos encerrou a sessão. |
+| `timed_out` | 2 | O prazo de leitura ou de resposta ao keep-alive expirou. |
+| `fault` | 3 | Houve uma falha ao ler, processar ou codificar um pacote. |
+| `server` | 4 | O servidor encerrou a sessão por outro motivo, como o envio de mensagens demais. |
+| `transferred` | 5 | O gateway liberou o jogador para outro servidor. |
+| `replaced` | 6 | A mesma conta entrou de novo, aqui ou em outro servidor da rede. |
+| `idle` | 7 | O jogador ficou inativo por mais tempo do que o servidor permite. |
+
+### FishingHookProgress
+
+Uma mudança enquanto o anzol boia na água. Versões futuras podem acrescentar outros.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `lured` | 0 | Um peixe começa a se aproximar do anzol. |
+| `bite` | 1 | Um peixe morde a isca. O jogador pode puxá-lo. |
+| `missed` | 2 | O peixe escapou antes que o jogador recolhesse a linha. |
+
+### HealSource
+
+O que restaura a vida em `entity_heal`. Versões futuras podem acrescentar outros.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `regeneration` | 0 | O efeito de regeneração cura a entidade. |
+| `passive` | 1 | Uma criatura recupera vida por conta própria. |
+| `wither_spawn` | 2 | Um wither se cura ao surgir. |
+| `instant_effect` | 3 | Um efeito instantâneo restaura a vida. |
+| `peaceful` | 4 | O jogador recupera vida porque a dificuldade está no modo pacífico. |
+| `food` | 5 | Um jogador recupera vida com a alimentação ou a saturação. |
+| `interaction` | 6 | Um jogador alimenta ou conserta uma criatura. |
+| `wither_skull` | 7 | Um crânio de wither mata uma entidade e cura quem o disparou. |
+
+### LiveExplodeFlag
+
+Do que os `flags` de `live_explode_with_source` são feitos. Versões posteriores podem adicionar outros.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `include_source` | 1 | A explosão também pode ferir e empurrar a entidade de origem. Valem as proteções habituais. |
+
+### PauseHold
+
+Os dois valores especiais de `ticks` em `server_pause_hold`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `release` | 0 | Retira o pedido deste plugin. |
+| `until_released` | 4294967295 | Vale até o plugin retirar o pedido. |
 
 ## Layouts {#layouts}
 
@@ -1905,7 +1973,7 @@ O que `data_folder_stat` encontrou. 24 bytes, com alinhamento de 8.
 
 ### GameEventInfo
 
-Como o servidor avisa os ouvintes sobre um evento de jogo integrado. 8 bytes, com alinhamento de 4.
+Como o servidor avisa os ouvintes de um evento do jogo. 8 bytes, com alinhamento de 4.
 
 | Campo | Tipo | Deslocamento | Significado |
 | --- | --- | --- | --- |

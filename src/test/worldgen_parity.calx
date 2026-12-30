@@ -13,6 +13,10 @@
 ///    whose minimum is below 1 must fail to read.
 /// 5. Numeric codecs (`Codec.INT`, `Codec.FLOAT`, `Codec.DOUBLE`, density function values and
 ///    int/float providers): JSON booleans are not numbers and must fail to read.
+/// 6. `StraightTrunkPlacer.trunk_width`: an optional positive int provider, 1 by default, that
+///    makes a square trunk of that width. The attachment is at the square's lower corner, a
+///    double trunk only at width 2, and below-trunk blocks and logs are placed in
+///    `BlockPos.betweenClosed` order.
 module test.worldgen_parity
 
 import json.tree.{Json, parse}
@@ -370,6 +374,202 @@ fn test_numeric_booleans_rejected(d: Loaded, failures: mut List<String>) {
     }
 }
 
+fn tree_json_with(trunk_provider: String, trunk_width: String, minimum_size: String) -> String {
+    var json = String(#"{"trunk_provider":"#)
+    json.push_str(trunk_provider)
+    json.push_str(#","below_trunk_provider":{"id":"minecraft:dirt"},"foliage_provider":{"id":"minecraft:oak_leaves"},"trunk_placer":{"type":"minecraft:straight_trunk_placer","base_height":4,"height_rand_a":0,"height_rand_b":0"#)
+    if not trunk_width.is_empty() {
+        json.push_str(",\"trunk_width\":")
+        json.push_str(trunk_width)
+    }
+    json.push_str(#"},"foliage_placer":{"type":"minecraft:acacia_foliage_placer","radius":2,"offset":0},"minimum_size":"#)
+    json.push_str(minimum_size)
+    json.push_str(#","decorators":[],"ignore_vines":false}"#)
+    return json
+}
+
+fn tree_json(trunk_width: String, minimum_size: String) -> String {
+    return tree_json_with(#"{"id":"minecraft:oak_log"}"#, trunk_width, minimum_size)
+}
+
+fn grow_tree_with(d: Loaded, f: Facts, rd: Readers, trunk_provider: String, trunk_width: String, minimum_size: String, seed: i64, x: i32, y: i32, z: i32) -> (Region, Grow) {
+    var ps = Providers.new()
+    let json = tree_json_with(trunk_provider, trunk_width, minimum_size)
+    let tree = read_tree(mut ps, d.zip, f, rd, map_of(parse(json)!)!)!
+    var r = make_test_region(f)
+    var rand = TapedRandom.new(seed)
+    var g = Grow.new()
+    let grew = grow(test_env(f), ps, SinTable.new(), mut r, mut rand, tree, mut g, x, y, z)!
+    check(grew, "tree of width {trunk_width} did not grow")
+    return (r, g)
+}
+
+fn grow_tree(d: Loaded, f: Facts, rd: Readers, trunk_width: String, minimum_size: String, seed: i64, x: i32, y: i32, z: i32) -> (Region, Grow) {
+    return grow_tree_with(d, f, rd, #"{"id":"minecraft:oak_log"}"#, trunk_width, minimum_size, seed, x, y, z)
+}
+
+fn block_is(f: Facts, r: Region, block: String, x: i32, y: i32, z: i32) -> bool {
+    let want = f.default_state(f.named_block(block)!)
+    return r.state(f, x, y, z)! == want
+}
+
+fn count_block(f: Facts, r: Region, block: String) -> i32 {
+    let want = f.default_state(f.named_block(block)!)
+    var n = 0
+    for y in 0..32 {
+        for z in 0..16 {
+            for x in 0..16 {
+                if r.state(f, x, y, z)! == want {
+                    n += 1
+                }
+            }
+        }
+    }
+    return n
+}
+
+fn test_straight_trunk_width_validation(d: Loaded) {
+    let f = d.facts.copy()
+    let rd = readers(d)
+    let size = String(#"{"type":"minecraft:two_layers_feature_size"}"#)
+    for bad in ["0", "-3", #"{"type":"minecraft:uniform","min_inclusive":0,"max_inclusive":4}"#, "true"] {
+        var ps = Providers.new()
+        let json = tree_json(String(bad), size.copy())
+        match read_tree(mut ps, d.zip, f, rd, map_of(parse(json)!)!) {
+            ok(_) => panic("trunk_width {bad} must fail to read"),
+            err(e) => {
+                if bad != "true" {
+                    check(e.contains("Value provider too low: 1"), "trunk_width {bad} must fail as too low, got: {e}")
+                }
+            },
+        }
+    }
+    for good in ["1", "2147483647", #"{"type":"minecraft:uniform","min_inclusive":1,"max_inclusive":4}"#] {
+        var ps = Providers.new()
+        let json = tree_json(String(good), size.copy())
+        match read_tree(mut ps, d.zip, f, rd, map_of(parse(json)!)!) {
+            ok(_) => {},
+            err(e) => panic("trunk_width {good} must read, got: {e}"),
+        }
+    }
+}
+
+fn test_straight_trunk_widths(d: Loaded) {
+    let f = d.facts.copy()
+    let rd = readers(d)
+    let x = 8
+    let y = 10
+    let z = 8
+    let size = String(#"{"type":"minecraft:two_layers_feature_size"}"#)
+
+    // No `trunk_width`, and an explicit 1, are the plain single-column straight trunk.
+    let (r_default, _) = grow_tree(d, f, rd, String(), size.copy(), 101i64, x, y, z)
+    let (r_one, _) = grow_tree(d, f, rd, String("1"), size.copy(), 101i64, x, y, z)
+    for (label, r1) in [("absent", r_default), ("1", r_one)] {
+        check(count_block(f, r1, String("oak_log")) == 4, "width {label}: four logs")
+        check(count_block(f, r1, String("dirt")) == 1, "width {label}: one block below")
+        check(count_block(f, r1, String("oak_leaves")) == 29, "width {label}: single-trunk acacia leaves")
+        check(block_is(f, r1, String("oak_log"), x, y, z) and block_is(f, r1, String("oak_log"), x, y + 3, z), "width {label}: one log column")
+        check(block_is(f, r1, String("oak_leaves"), x + 1, y + 4, z), "width {label}: leaf row around the trunk")
+        check(not block_is(f, r1, String("oak_leaves"), x + 2, y + 4, z), "width {label}: no extra leaf column")
+    }
+
+    // Width 2 is a 2x2 trunk from the start and a double-trunk attachment at the start.
+    let (r2, _) = grow_tree(d, f, rd, String("2"), size.copy(), 101i64, x, y, z)
+    check(count_block(f, r2, String("oak_log")) == 16, "width 2: sixteen logs")
+    check(count_block(f, r2, String("dirt")) == 4, "width 2: four blocks below")
+    check(count_block(f, r2, String("oak_leaves")) == 44, "width 2: double-trunk acacia leaves")
+    check(block_is(f, r2, String("oak_log"), x, y, z) and block_is(f, r2, String("oak_log"), x + 1, y + 3, z + 1), "width 2: 2x2 logs")
+    check(not block_is(f, r2, String("oak_log"), x - 1, y, z), "width 2: no log west of the start")
+    check(block_is(f, r2, String("oak_leaves"), x + 2, y + 4, z + 2), "width 2: double trunk extends the leaf row")
+    check(block_is(f, r2, String("oak_leaves"), x + 3, y + 3, z), "width 2: double trunk extends the lower row")
+
+    // Width 3 is a 3x3 trunk centered on the start, but its attachment is at the lower corner.
+    let (r3, _) = grow_tree(d, f, rd, String("3"), size.copy(), 101i64, x, y, z)
+    check(count_block(f, r3, String("oak_log")) == 36, "width 3: thirty-six logs")
+    check(count_block(f, r3, String("dirt")) == 9, "width 3: nine blocks below")
+    check(count_block(f, r3, String("oak_leaves")) == 22, "width 3: single-trunk acacia leaves")
+    check(block_is(f, r3, String("oak_log"), x - 1, y, z - 1) and block_is(f, r3, String("oak_log"), x + 1, y + 3, z + 1), "width 3: 3x3 logs")
+    check(not block_is(f, r3, String("oak_log"), x + 2, y, z), "width 3: no log east of the 3x3 trunk")
+    check(block_is(f, r3, String("oak_leaves"), x - 2, y + 4, z - 1), "width 3: leaves around the lower corner")
+    check(not block_is(f, r3, String("oak_leaves"), x + 1, y + 4, z), "width 3: no leaf at the start's east")
+
+    // Width 4 is a 4x4 trunk from start - 1 to start + 2, with the same lower-corner attachment.
+    let (r4, _) = grow_tree(d, f, rd, String("4"), size.copy(), 101i64, x, y, z)
+    check(count_block(f, r4, String("oak_log")) == 64, "width 4: sixty-four logs")
+    check(count_block(f, r4, String("dirt")) == 16, "width 4: sixteen blocks below")
+    check(count_block(f, r4, String("oak_leaves")) == 22, "width 4: single-trunk acacia leaves")
+    check(block_is(f, r4, String("oak_log"), x - 1, y, z - 1) and block_is(f, r4, String("oak_log"), x + 2, y + 3, z + 2), "width 4: 4x4 logs")
+    check(not block_is(f, r4, String("oak_log"), x + 3, y, z), "width 4: no log east of the 4x4 trunk")
+    check(block_is(f, r4, String("oak_leaves"), x - 2, y + 4, z - 1), "width 4: leaves around the lower corner")
+    check(not block_is(f, r4, String("oak_leaves"), x + 1, y + 4, z), "width 4: no leaf at the start's east")
+}
+
+fn test_straight_trunk_width_provider(d: Loaded) {
+    let f = d.facts.copy()
+    let rd = readers(d)
+    let x = 8
+    let y = 10
+    let z = 8
+    let seed = 20261229i64
+    let width_json = String(#"{"type":"minecraft:uniform","min_inclusive":2,"max_inclusive":4}"#)
+    let (r, _) = grow_tree(d, f, rd, width_json, String(#"{"type":"minecraft:two_layers_feature_size"}"#), seed, x, y, z)
+    var probe = TapedRandom.new(seed)
+    _ = probe.next_int_below(1)
+    _ = probe.next_int_below(1)
+    let width = 2 + probe.next_int_below(3)
+    check(count_block(f, r, String("oak_log")) == width * width * 4, "uniform trunk_width {width}: logs")
+    check(count_block(f, r, String("dirt")) == width * width, "uniform trunk_width {width}: blocks below")
+    let leaves = if width == 2 { 44 } else { 22 }
+    check(count_block(f, r, String("oak_leaves")) == leaves, "uniform trunk_width {width}: leaves")
+}
+
+fn test_straight_trunk_log_order(d: Loaded) {
+    let f = d.facts.copy()
+    let rd = readers(d)
+    let x = 8
+    let y = 10
+    let z = 8
+    let seed = 303i64
+    let provider = String(#"{"type":"minecraft:random_block","blocks":["minecraft:oak_log","minecraft:birch_log"]}"#)
+    let (r, _) = grow_tree_with(d, f, rd, provider, String("3"), String(#"{"type":"minecraft:two_layers_feature_size"}"#), seed, x, y, z)
+    var expected = TapedRandom.new(seed)
+    _ = expected.next_int_below(1)
+    _ = expected.next_int_below(1)
+    for iy in 0..4 {
+        for pz in (z - 1)..(z + 2) {
+            for px in (x - 1)..(x + 2) {
+                let pick = expected.next_int_below(2)
+                let want = if pick == 0 { String("oak_log") } else { String("birch_log") }
+                check(block_is(f, r, want, px, y + iy, pz), "wide trunk log at {px} {y + iy} {pz} follows betweenClosed order")
+            }
+        }
+    }
+}
+
+fn test_straight_trunk_width_blocked(d: Loaded) {
+    let f = d.facts.copy()
+    let rd = readers(d)
+    let x = 8
+    let y = 10
+    let z = 8
+    let size = String(#"{"type":"minecraft:two_layers_feature_size","limit":1,"lower_size":0,"upper_size":0}"#)
+    let stone = f.default_state(f.named_block("stone")!)
+    var blocked_region = make_test_region(f)
+    _ = blocked_region.set_block(f, x + 1, y + 1, z + 1, stone, 2)
+    _ = blocked_region.set_block(f, x - 1, y - 1, z - 1, stone, 2)
+    var ps = Providers.new()
+    let tree = read_tree(mut ps, d.zip, f, rd, map_of(parse(tree_json(String("3"), size))!)!)!
+    var rand = TapedRandom.new(404i64)
+    var g = Grow.new()
+    check(grow(test_env(f), ps, SinTable.new(), mut blocked_region, mut rand, tree, mut g, x, y, z)!, "a wide tree grows around a blocked trunk cell")
+    check(block_is(f, blocked_region, String("stone"), x + 1, y + 1, z + 1), "a blocked trunk cell keeps its block")
+    check(block_is(f, blocked_region, String("oak_log"), x + 1, y + 2, z + 1), "the trunk goes on above a blocked cell")
+    check(count_block(f, blocked_region, String("oak_log")) == 35, "one of thirty-six logs is left out")
+    check(block_is(f, blocked_region, String("dirt"), x - 1, y - 1, z - 1), "a block below replaces the existing block")
+    check(count_block(f, blocked_region, String("dirt")) == 9, "all nine blocks below are placed")
+}
+
 // An upwards trunk grows through stone and vines. A log leaves room for the
 // tree but the trunk cannot replace it. Check the first column of the next chunk too.
 fn test_tree_clearance(d: Loaded) {
@@ -409,6 +609,11 @@ fn test_tree_clearance(d: Loaded) {
 
 pub fn main() {
     let d = load_data()
+    test_straight_trunk_width_validation(d)
+    test_straight_trunk_widths(d)
+    test_straight_trunk_width_provider(d)
+    test_straight_trunk_log_order(d)
+    test_straight_trunk_width_blocked(d)
     test_tree_clearance(d)
     test_matching_fluids_source_range(d)
     test_fixed_placement_non_empty(d)

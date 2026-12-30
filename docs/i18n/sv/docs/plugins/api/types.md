@@ -666,6 +666,17 @@ Varför en entitet spawnade.
 | `conversion` | 8 | En annan entitet som omvandlas, som en zombiebybo som botas. |
 | `other` | 9 | Allt annat, som ett släppt föremål, en projektil, ett fallande block, en golem som byggs eller en räd. |
 
+### OrbSource
+
+Belöningen som skapade ett erfarenhetsklot. Senare versioner kan lägga till fler.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `bottle` | 0 | En erfarenhetsflaska gick sönder. |
+| `trade` | 1 | En handlare gav en belöning för en affär. |
+| `breeding` | 2 | Djur parade sig. |
+| `fishing` | 3 | En spelare drog in en fångst. |
+
 ### WorldgenStage
 
 Stegen i chunkgenereringen som en leverantör av världsgenerering kan ersätta eller omsluta.
@@ -998,8 +1009,8 @@ Ett talfält för en entitet. Flaggor är 0 eller 1. Avstånd anges i block.
 | `needs_sync` | 81 | Om dess plats och rörelse skickas vid nästa uppdatering, `needsSync`, även om det inte är dags för det än. |
 | `fishing_max_distance` | 82 | Hur långt från fiskaren den här fiskekroken får vara, i block, över 0 och upp till 512. Den börjar på 32. Den nya gränsen kontrolleras vid nästa tick eller när linan vevas in. |
 | `air_drag` | 83 | Skrivskyddat. Andelen av den lodräta hastigheten som behålls i luften, inklusive den aktuella justeringen av luftmotstånd för levande varelser. |
-| `default_gravity` | 84 | Skrivskyddat. Tyngdaccelerationen i block per tick i kvadrat innan hänsyn tas till avstängd tyngdkraft eller vatten. Aktuella attributmodifierare räknas med. |
-| `gravity` | 85 | Skrivskyddat. Tyngdaccelerationen när hänsyn tagits till avstängd tyngdkraft och vatten för gruvvagnar, före effekter som långsamt fall. |
+| `default_gravity` | 84 | Skrivskyddat. Tyngdaccelerationen i block per tick i kvadrat, även när tyngdkraften är avstängd. Aktuella attributmodifierare och det lägre värdet för en gruvvagn i vatten räknas med. |
+| `gravity` | 85 | Skrivskyddat. Samma tal, eller 0 så länge tyngdkraften är avstängd. Effekter som långsamt fall räknas inte med. |
 
 ### LiveSlot
 
@@ -1104,6 +1115,63 @@ Hur det står till med en angripares räd.
 | `victory` | 2 | Spelarna vann. |
 | `loss` | 3 | Angriparna vann. |
 | `stopped` | 4 | Avbruten. |
+
+### QuitCause
+
+Varför en spelare lämnade servern.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `disconnected` | 0 | Den andra änden stängde anslutningen eller den exakta orsaken är okänd. |
+| `kicked` | 1 | Spelaren blev utsparkad, avstängd eller borttagen från listan över tillåtna spelare. |
+| `timed_out` | 2 | Tidsgränsen för läsning eller svar på ett keep-alive-meddelande gick ut. |
+| `fault` | 3 | Det gick inte att läsa, hantera eller koda ett paket. |
+| `server` | 4 | Servern avslutade sessionen av något annat skäl, till exempel för många meddelanden. |
+| `transferred` | 5 | Porten släppte vidare spelaren till en annan server. |
+| `replaced` | 6 | Samma konto loggade in igen, här eller på en annan server i nätverket. |
+| `idle` | 7 | Spelaren var inaktiv längre än servern tillåter. |
+
+### FishingHookProgress
+
+En förändring medan fiskekroken flyter i vattnet. Senare versioner kan lägga till fler.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `lured` | 0 | En fisk börjar närma sig kroken. |
+| `bite` | 1 | En fisk nappar. Spelaren kan veva in den. |
+| `missed` | 2 | Fisken släppte taget innan spelaren vevade in den. |
+
+### HealSource
+
+Vad som återställer hälsan i `entity_heal`. Senare versioner kan lägga till fler.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `regeneration` | 0 | Regenereringseffekten ger entiteten hälsa tillbaka. |
+| `passive` | 1 | En mobb återfår hälsa på egen hand. |
+| `wither_spawn` | 2 | En wither återfår hälsa när den dyker upp. |
+| `instant_effect` | 3 | En omedelbar effekt återställer hälsan. |
+| `peaceful` | 4 | En spelare återfår hälsa för att svårighetsgraden är inställd på Fridfull. |
+| `food` | 5 | En spelare återfår hälsa genom mat eller mättnad. |
+| `interaction` | 6 | En spelare matar eller reparerar en mobb. |
+| `wither_skull` | 7 | En witherskalle dödar en entitet och ger skytten hälsa tillbaka. |
+
+### LiveExplodeFlag
+
+Det som `flags` i `live_explode_with_source` består av. Senare versioner kan lägga till fler.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `include_source` | 1 | Explosionen kan också skada och knuffa undan källan. Vanliga skyddsregler gäller. |
+
+### PauseHold
+
+De två särskilda värdena för `ticks` i `server_pause_hold`.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `release` | 0 | Återkallar den här pluginens begäran. |
+| `until_released` | 4294967295 | Gäller tills pluginen återkallar den. |
 
 ## Layouter {#layouts}
 
@@ -1905,7 +1973,7 @@ Det `data_folder_stat` hittade. 24 byte, justerat till 8.
 
 ### GameEventInfo
 
-Hur servern meddelar lyssnare om en inbyggd spelhändelse. 8 byte, justerat till 4.
+Hur servern meddelar lyssnare om en spelhändelse. 8 byte, justerat till 4.
 
 | Fält | Typ | Förskjutning | Betydelse |
 | --- | --- | --- | --- |
