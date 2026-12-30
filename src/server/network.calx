@@ -552,6 +552,8 @@ import world.scheduled.{ScheduledEvents, Scheduled as ScheduledRun, saved_id as 
 import world.game_rule_map.{RULES, game_rules_id, rule_enabled, rule_is_number, rule_range}
 import world.raids.{RaidView, raid_at, LOSS, MAX_OMEN, ONGOING, PRE_RAID_TICKS, Raid, Raids, STOPPED, VICTORY, dist_sqr as raid_dist, raider_types, raid_name, raid_name_remaining, raid_over_name, raids_id, ravager_rider}
 import world.stopwatches.{Watch, stopwatches_id}
+import server.live_teams.{MAX_TEAM_BODY, MAX_TEAM_ROSTER, edited_team, encode_team, team_details, team_entries, team_key, team_members, team_move_status}
+import world.scoreboard.{MAX_TEAM_MOVE_HOLDER_BYTES, MAX_TEAM_MOVE_NAME_BYTES, TeamKey}
 import world.scoreboard.{ALLY_TAME, Allegiance, Change, Objective, Scoreboard, RULE_ALWAYS, RULE_OTHER_TEAMS, RULE_OWN_TEAM, ScoreSent, Team, collision_name, criteria_named, color_name, color_rgb, format_on_wire, read_only, saved_id as scoreboard_id, slot_name, team_pushes, visibility_name}
 import world.random_ticks.{TickPlace, Viewer}
 import world.advancements.{Advancements, DisplayInfo, Listener, PlayerAdvancements, TimeOffsets, decode_conditions_nbt}
@@ -194824,6 +194826,60 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_team(mut self, ctx: CtxToken, name: String, out: mut List<u8>) -> i32 {
+        let n = unsafe { network_at(self.at) }
+        let status = team_details(n.value.world.scoreboard, name, false, mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_team_of(mut self, ctx: CtxToken, holder: String, out: mut List<u8>) -> i32 {
+        let n = unsafe { network_at(self.at) }
+        let status = team_details(n.value.world.scoreboard, holder, true, mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_team_entry(mut self, ctx: CtxToken, entity: AbiHandle, out: mut String) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_team_entry(entity, mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_team_members(mut self, ctx: CtxToken, name: String, serial: i32, out: mut List<u8>) -> i32 {
+        let n = unsafe { network_at(self.at) }
+        let status = team_members(n.value.world.scoreboard, name, serial, mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_team_edit(mut self, ctx: CtxToken, name: String, serial: i32, changes: List<u8>) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_team_edit(name, serial, changes)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_team_move(mut self, ctx: CtxToken, source: String, source_serial: i32, destination: String, destination_serial: i32, entries: List<u8>) -> i32 {
+        let from = match team_key(source, source_serial) {
+            ok(v) => v,
+            err(e) => return e,
+        }
+        let to = match team_key(destination, destination_serial) {
+            ok(v) => v,
+            err(e) => return e,
+        }
+        let holders = match team_entries(entries) {
+            ok(v) => v,
+            err(e) => return e,
+        }
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_team_move(from, to, holders)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
     fn live_scores(mut self, ctx: CtxToken, objective: String, out: mut List<u8>) -> i32 {
         let n = unsafe { network_at(self.at) }
         let status = n.value.on_live_scores(objective, mut out)
@@ -201223,6 +201279,100 @@ impl Network {
 
 // Scores, statistics and texts.
 impl Network {
+    fn on_live_team_entry(mut self, entity: AbiHandle, out: mut String) -> i32 {
+        let found = self.live_find_part(entity.raw) else return STATUS_STALE_HANDLE
+        match found {
+            LiveFound.Player(slot) => {
+                let name = self.score_name(slot) else return STATUS_STALE_HANDLE
+                out = name
+            },
+            LiveFound.Mob(d, id) => {
+                let (seen, _) = self.live_seen(d, id) else return STATUS_STALE_HANDLE
+                out = Uuid.new(i64.wrap(seen.uuid_most), i64.wrap(seen.uuid_least)).to_string()
+            },
+        }
+        return STATUS_OK
+    }
+
+    // New players get one packet with the entire roster. Budget for that
+    // packet before changing the team, even when the update itself is tiny.
+    fn live_team_fits(self, t: Team, added: List<String>) -> i32 {
+        let current = self.world.scoreboard.teams.find(t.name) else return STATUS_NOT_FOUND
+        if current.serial != t.serial { return STATUS_CONFLICT }
+        if current.players.len() + added.len() > MAX_TEAM_ROSTER { return STATUS_BUDGET_EXCEEDED }
+        let packet = ClientboundSetPlayerTeam { name: t.name.copy(), body: TeamBody { method: 0, params: some(team_params(t)) } }
+        var w = packet_writer(self.world.registries)
+        write_packet(packet, State.Play, mut w)
+        if w.problem() != none { return STATUS_BAD_ARGUMENT }
+        // The empty list already includes a one-byte count. Reserve the
+        // rest of a VarInt and at most five bytes per string length.
+        var size = w.len() + 4
+        for p in current.players {
+            if p.len() > MAX_TEAM_MOVE_HOLDER_BYTES { return STATUS_BUDGET_EXCEEDED }
+            size += p.len() + 5
+        }
+        for p in added { size += p.len() + 5 }
+        if size > MAX_TEAM_BODY { return STATUS_BUDGET_EXCEEDED }
+        return STATUS_OK
+    }
+
+    fn on_live_team_edit(mut self, name: String, serial: i32, changes: List<u8>) -> i32 {
+        if name.is_empty() or serial <= 0 or not self.items_ready() { return STATUS_BAD_ARGUMENT }
+        if name.len() > MAX_TEAM_MOVE_NAME_BYTES { return STATUS_BUDGET_EXCEEDED }
+        let old = self.world.scoreboard.team_called(name) else return STATUS_NOT_FOUND
+        if old.serial != serial { return STATUS_CONFLICT }
+        let updated = match edited_team(old.copy(), changes, self.items!) {
+            ok(t) => t,
+            err(e) => return e,
+        }
+        let visible = team_params(old) != team_params(updated)
+        if not visible and old.death_messages == updated.death_messages { return 0 }
+        var check = List<u8>()
+        let status = encode_team(updated, 0, mut check)
+        if status != STATUS_OK { return status }
+        if visible {
+            let valid = self.live_team_fits(updated, [])
+            if valid != STATUS_OK { return valid }
+        }
+        let recolor = old.color != updated.color
+        if not self.world.scoreboard.change_team_settings(updated.copy()) { return STATUS_CONFLICT }
+        if visible {
+            let body = TeamBody { method: 2, params: some(team_params(updated)) }
+            let packet = encode_play_with(ClientboundSetPlayerTeam { name: name.copy(), body }, self.world.registries)
+            self.broadcast(packet)
+        }
+        if recolor {
+            var holders = List<String>()
+            for p in self.world.scoreboard.teams[name].players { holders.push(p.copy()) }
+            for p in holders { self.remake_waypoint_of(p) }
+        }
+        return 1
+    }
+
+    fn on_live_team_move(mut self, from: TeamKey?, to: TeamKey?, holders: List<String>) -> i32 {
+        if from != to {
+            if let dest = to {
+                let t = self.world.scoreboard.team_called(dest.name) else return STATUS_NOT_FOUND
+                if t.serial != dest.serial { return STATUS_CONFLICT }
+                let status = self.live_team_fits(t, holders)
+                if status != STATUS_OK { return status }
+            }
+        }
+        let moved = match self.world.scoreboard.move_team_members(holders, from, to) {
+            ok(count) => count,
+            err(e) => return team_move_status(e),
+        }
+        if moved == 0 { return 0 }
+        if let left = from {
+            self.broadcast(encode_play(ClientboundSetPlayerTeam { name: left.name.copy(), body: TeamBody { method: 4, players: holders.copy() } }))
+        }
+        if let joined = to {
+            self.broadcast(encode_play(ClientboundSetPlayerTeam { name: joined.name.copy(), body: TeamBody { method: 3, players: holders.copy() } }))
+        }
+        for p in holders { self.remake_waypoint_of(p) }
+        return i32.wrap(moved)
+    }
+
     fn on_live_scores(self, objective: String, out: mut List<u8>) -> i32 {
         let o = self.world.scoreboard.objective(objective.copy()) else return STATUS_NOT_FOUND
         var title = List<u8>()

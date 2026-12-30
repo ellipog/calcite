@@ -492,12 +492,43 @@ Do odbierania i wysyłania danych potrzebujesz uprawnienia `modded_clients`. Ser
 | `live_portal_exit` | Wskazuje, dokąd prowadzi portal do Netheru. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Obsługa celów tablicy wyników. |
 | `live_score_triggerable`, `live_score_set_triggerable` | Sprawdź lub zezwól na jednorazowe użycie `/trigger`. Odblokowanie tworzy brakujący wynik o wartości 0. Istniejący wynik zachowuje wartość, wyświetlaną nazwę i format liczby. Po pomyślnym wykonaniu polecenia wynik znów jest zablokowany. |
+| `live_team`, `live_team_of`, `live_team_entry` | Wyszukaj drużynę według nazwy lub wpisu albo pobierz wpis bytu. |
+| `live_team_members`, `live_team_edit`, `live_team_move` | Wyświetl listę członków, zmień ustawienia lub przenieś kilka wpisów naraz. |
 | `live_text_resolve` | Wstawia do tekstu wyniki, wartości selektorów i dane NBT. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | Dostęp do położenia i skali mapy oraz znaczników umieszczonych na niej przez wtyczkę. |
 
 Od wersji API 1.97 za pomocą `live_particles` można wysłać wibrację do poruszającej się istoty. W `destination` podaj `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` z jej UUID, a w `arrival_in_ticks` dodatnią liczbę całkowitą. Domyślnie trafia ona do stóp celu. W `destination` można podać `y_offset`, czyli wysokość od stóp, na przykład 1.62 dla oczu stojącego gracza. Cel musi być w tym świecie. Nawet z `far` lub `only` cząstkę widzą tylko gracze śledzący cel oraz sam gracz docelowy.
 
 Funkcja `live_portal_exit` może wymagać załadowania chunków, co jest niemożliwe w trakcie wywołania. Za pierwszym razem zwraca wtedy `conflict`. Od końca tego ticka przez 100 ticków to samo wywołanie zwraca już wynik. Zapamiętaj więc żądanie i ponów je w następnym ticku.
+
+### Drużyny na tablicy wyników {#scoreboard-teams}
+
+Wywołania na żywo dotyczą istniejących drużyn. Zmiany można odczytać od razu. Zwykłe wywołania tworzące, usuwające lub formatujące drużynę albo przypisujące gracza nadal trafiają do kolejki.
+
+`LiveTeam.named` wyszukuje dokładną nazwę. Dla wpisu bez drużyny `LiveTeam.of` zwraca `none`. Bezpośrednie wywołanie `live_team_of` zwraca wtedy zero bajtów. Klucz `key` łączy nazwę z dodatnim numerem seryjnym. Po ponownym uruchomieniu serwera lub odtworzeniu drużyny pobierz nowy klucz.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.teams.{LiveTeam, TeamEdit, move_members}
+
+pub fn move_to_team(ctx: LiveCtx, holder: String, name: String) -> i32 ! AbiError {
+    let target = try LiveTeam.named(ctx, name)
+    let current = try LiveTeam.of(ctx, holder)
+    let source = if let team = current { some(team.key.copy()) } else { none }
+    return try move_members(ctx, [holder.copy()], source, some(target.key.copy()))
+}
+
+pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
+    let team = try LiveTeam.named(ctx, name)
+    return try team.key.edit(ctx, TeamEdit { friendly_fire: some(false) })
+}
+```
+
+`key.members(ctx)` odczytuje pełną listę członków. `key.edit` zachowuje pominięte ustawienia i zwraca true tylko w razie zmiany.
+
+`move_members` sprawdza wszystkie wpisy przed przeniesieniem. Podaj od 1 do 256 różnych wpisów. Użyj `none` jako źródła dla wpisów bez drużyny lub jako celu, aby opuścić drużynę. Zmiana przynależności lub numeru seryjnego powoduje błąd `conflict`.
+
+W UTF-8 nazwa drużyny może zajmować do 128 bajtów, a wpis do 1 024. Stan drużyny lub zmiana ustawień może zajmować do 256 KiB. Lista członków może zawierać do 4 096 wpisów. Każda lista może zajmować do 1 MiB. Przekroczenie limitu powoduje błąd `budget_exceeded`.
 
 ### Efekty bloków {#block-effects}
 

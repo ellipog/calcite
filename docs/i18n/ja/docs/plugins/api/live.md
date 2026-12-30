@@ -2835,3 +2835,118 @@ int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, con
 | `ticks` | `i32` | 今からのティック数。0 で解除し、-1 で読み取ります。終了時点が時計の範囲を超える場合は `bad_argument`。 |
 
 件数を返します。 呼び出し前に残っていたティック数。
+
+## live_team
+
+スコアボードの既存のチームを読み取ります。チームが見つからない場合は `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.130 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_team(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `name` | `str` | 空でない正確なチーム名。UTF-8 で 128 バイトを超えると `budget_exceeded` を返します。 |
+
+結果: `bytes`. 最大 256 KiB の無名の NBT 複合タグ。`name` は文字列、`serial` は正の整数、`count` はメンバー数を示す整数です。`title`、`prefix`、`suffix` はテキストコンポーネントです。整数 `color` は 0 から 15 で、-1 は色なしを表します。`friendly_fire` と `see_invisibles` は 0 または 1 のバイトです。整数 `name_tags` と `death_messages` は `NameTagVisibility`、`collision` は `CollisionRule` の宣言順に 0 から 3 を取ります。
+
+## live_team_of
+
+スコアボードのエントリーが所属するチームを調べます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 507 | 1.130 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_team_of(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `holder` | `str` | 空でない正確なエントリー。UTF-8 で 1,024 バイトを超えると `budget_exceeded` を返します。 |
+
+結果: `bytes`. `live_team` と同じスナップショット。チームに所属していない場合は 0 バイトを返します。
+
+## live_team_entry
+
+エンティティのスコアボード上のエントリーを取得します。無効になったハンドルには `stale_handle` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 508 | 1.130 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_team_entry(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 対象のエンティティ。プレイヤーも指定できます。 |
+
+結果: `str`. プレイヤーの名前、または他のエンティティの UUID を表す文字列。
+
+## live_team_members
+
+全メンバーをゲーム内の順序で読み取ります。チームが見つからない場合は `not_found`、シリアル番号が異なる場合は `conflict` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 509 | 1.130 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_team_members(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `name` | `str` | 空でない正確なチーム名。UTF-8 で 128 バイトを超えると `budget_exceeded` を返します。 |
+| `serial` | `i32` | スナップショットに含まれる正のシリアル番号。サーバーの次回起動時には使えません。 |
+
+結果: `bytes`. 無名の NBT 文字列リスト。最大 4,096 件、合計 1 MiB までです。上限を超えると `budget_exceeded` を返します。
+
+## live_team_edit
+
+既存のチームを直ちに変更します。省略した設定の値は維持されます。値が変わったときだけ true を返します。チームが見つからない場合は `not_found`、シリアル番号が異なる場合は `conflict` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.130 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_team_edit(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `name` | `str` | 空でない正確なチーム名。UTF-8 で 128 バイトを超えると `budget_exceeded` を返します。 |
+| `serial` | `i32` | スナップショットに含まれる正のシリアル番号。サーバーの次回起動時には使えません。 |
+| `changes` | `bytes` | 空でない無名の NBT 複合タグ。最大 256 KiB です。`live_team` の設定を指定します。`name`、`serial`、`count` は読み取り専用です。未知のフィールドや不正な形式のデータには `bad_argument` を返します。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_team_move
+
+移動元と移動先が同じでも、移動前に両チームと全エントリーを確認します。チームが見つからない場合は `not_found`、シリアル番号または所属先が異なる場合は `conflict` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.130 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_team_move(uint64_t ctx, const uint8_t* source_ptr, size_t source_len, int32_t source_serial, const uint8_t* destination_ptr, size_t destination_len, int32_t destination_serial, const uint8_t* entries_ptr, size_t entries_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `source` | `str` | 移動元の正確なチーム名。空文字列を指定すると、どのチームにも所属しないエントリーだけを受け付けます。 |
+| `source_serial` | `i32` | チームの正のシリアル番号。チーム名が空なら 0 です。 |
+| `destination` | `str` | 移動先の正確なチーム名。チームから外す場合は空文字列を指定します。 |
+| `destination_serial` | `i32` | チームの正のシリアル番号。チーム名が空なら 0 です。 |
+| `entries` | `bytes` | 重複のない空でない文字列を 1 から 256 件含む無名の NBT リスト。各文字列は UTF-8 で最大 1,024 バイト、合計 1 MiB までです。無効なデータには `bad_argument`、上限を超えた場合は `budget_exceeded` を返します。 |
+
+件数を返します。 所属先が変わったエントリーの数。

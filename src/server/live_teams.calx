@@ -1,0 +1,196 @@
+/// The live instance's view of existing scoreboard teams. Keep the roster
+/// separate so looking up a name or a setting never copies every member.
+module server.live_teams
+
+import nbt.tag.{Accounter, CompoundScan, DEFAULT_QUOTA, Tag, read_any}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_NOT_FOUND, STATUS_OK}
+import registry.components.{ItemCodecs}
+import world.scoreboard.{MAX_TEAM_MOVE_ENTRIES, MAX_TEAM_MOVE_HOLDER_BYTES, MAX_TEAM_MOVE_NAME_BYTES, Scoreboard, Team, TeamKey, TeamMoveError}
+
+pub const MAX_TEAM_BODY: usize = 1048576
+pub const MAX_TEAM_ROSTER: usize = 4096
+const MAX_TEAM_DETAILS: usize = 262144
+
+pub fn team_move_status(problem: TeamMoveError) -> i32 {
+    return match problem {
+        TeamMoveError.Invalid => STATUS_BAD_ARGUMENT,
+        TeamMoveError.TooLarge => STATUS_BUDGET_EXCEEDED,
+        TeamMoveError.Missing => STATUS_NOT_FOUND,
+        TeamMoveError.Stale | TeamMoveError.Conflict => STATUS_CONFLICT,
+    }
+}
+
+pub fn team_key(name: String, serial: i32) -> TeamKey? ! i32 {
+    if name.is_empty() and serial == 0 { return none }
+    if name.is_empty() or serial <= 0 { fail STATUS_BAD_ARGUMENT }
+    if name.len() > MAX_TEAM_MOVE_NAME_BYTES { fail STATUS_BUDGET_EXCEEDED }
+    return some(TeamKey { name: name.copy(), serial })
+}
+
+pub fn team_details(board: Scoreboard, name: String, by_holder: bool, out: mut List<u8>) -> i32 {
+    if name.is_empty() { return STATUS_BAD_ARGUMENT }
+    if name.len() > (if by_holder { MAX_TEAM_MOVE_HOLDER_BYTES } else { MAX_TEAM_MOVE_NAME_BYTES }) { return STATUS_BUDGET_EXCEEDED }
+    var key = name.copy()
+    if by_holder {
+        let found = board.team_name(name) else {
+            out.clear()
+            return STATUS_OK
+        }
+        key = found
+    }
+    let team = board.teams.find(key) else return STATUS_NOT_FOUND
+    return encode_team(team, team.players.len(), mut out)
+}
+
+pub fn encode_team(team: Team, count: usize, out: mut List<u8>) -> i32 {
+    if team.name.len() > MAX_TEAM_MOVE_NAME_BYTES or count > usize.wrap(i32.MAX) { return STATUS_BUDGET_EXCEEDED }
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert("name", Tag.Str(team.name.copy()))
+    fields.insert("serial", Tag.Int(team.serial))
+    fields.insert("count", Tag.Int(i32.wrap(count)))
+    fields.insert("title", team.display_name.copy())
+    fields.insert("prefix", team.prefix.copy())
+    fields.insert("suffix", team.suffix.copy())
+    fields.insert("color", Tag.Int(team.color ?? -1))
+    fields.insert("friendly_fire", Tag.Byte(if team.friendly_fire { 1i8 } else { 0i8 }))
+    fields.insert("see_invisibles", Tag.Byte(if team.see_invisibles { 1i8 } else { 0i8 }))
+    fields.insert("name_tags", Tag.Int(team.name_tags))
+    fields.insert("death_messages", Tag.Int(team.death_messages))
+    fields.insert("collision", Tag.Int(team.collision))
+    var bytes = List<u8>()
+    if let err(_) = Tag.Compound(fields).write_any(mut bytes) { return STATUS_BUDGET_EXCEEDED }
+    if bytes.len() > MAX_TEAM_DETAILS { return STATUS_BUDGET_EXCEEDED }
+    out = bytes
+    return STATUS_OK
+}
+
+pub fn team_members(board: Scoreboard, name: String, serial: i32, out: mut List<u8>) -> i32 {
+    if name.is_empty() or serial <= 0 { return STATUS_BAD_ARGUMENT }
+    if name.len() > MAX_TEAM_MOVE_NAME_BYTES { return STATUS_BUDGET_EXCEEDED }
+    let team = board.teams.find(name) else return STATUS_NOT_FOUND
+    if team.serial != serial { return STATUS_CONFLICT }
+    if team.players.len() > MAX_TEAM_ROSTER { return STATUS_BUDGET_EXCEEDED }
+    var members = List<Tag>()
+    var size = 6usize
+    for p in team.players {
+        if p.len() > MAX_TEAM_MOVE_HOLDER_BYTES or p.len() + 2 > MAX_TEAM_BODY - size { return STATUS_BUDGET_EXCEEDED }
+        size += p.len() + 2
+        members.push(Tag.Str(p.copy()))
+    }
+    var bytes = List<u8>()
+    if let err(_) = Tag.List(members).write_any(mut bytes) { return STATUS_BUDGET_EXCEEDED }
+    // Modified UTF-8 may occupy more bytes than the strings in memory.
+    if bytes.len() > MAX_TEAM_BODY { return STATUS_BUDGET_EXCEEDED }
+    out = bytes
+    return STATUS_OK
+}
+
+pub fn team_entries(bytes: List<u8>) -> List<String> ! i32 {
+    if bytes.len() > MAX_TEAM_BODY { fail STATUS_BUDGET_EXCEEDED }
+    // A list of strings. Check the length before asking the tag reader to
+    // reserve space for any entries.
+    if bytes.len() < 6 or bytes[0] != 9 or bytes[1] != 8 or bytes[2] >= 128 { fail STATUS_BAD_ARGUMENT }
+    let count = (usize(bytes[2]) << 24) | (usize(bytes[3]) << 16) | (usize(bytes[4]) << 8) | usize(bytes[5])
+    if count > MAX_TEAM_MOVE_ENTRIES { fail STATUS_BUDGET_EXCEEDED }
+    if count == 0 { fail STATUS_BAD_ARGUMENT }
+    var at = 0usize
+    var limit = Accounter.new(DEFAULT_QUOTA, 2)
+    let ok(Tag.List(rows)) = read_any(bytes, mut at, mut limit) else fail STATUS_BAD_ARGUMENT
+    if at != bytes.len() { fail STATUS_BAD_ARGUMENT }
+    var entries = List<String>()
+    for row in rows {
+        let Tag.Str(name) = row else fail STATUS_BAD_ARGUMENT
+        if name.len() > MAX_TEAM_MOVE_HOLDER_BYTES { fail STATUS_BUDGET_EXCEEDED }
+        if name.is_empty() { fail STATUS_BAD_ARGUMENT }
+        entries.push(name.copy())
+    }
+    return entries
+}
+
+fn flag(tag: Tag) -> bool ! i32 {
+    let Tag.Byte(b) = tag else fail STATUS_BAD_ARGUMENT
+    if b != 0 and b != 1 { fail STATUS_BAD_ARGUMENT }
+    return b == 1
+}
+
+fn rule(tag: Tag) -> i32 ! i32 {
+    let Tag.Int(i) = tag else fail STATUS_BAD_ARGUMENT
+    if i < 0 or i > 3 { fail STATUS_BAD_ARGUMENT }
+    return i
+}
+
+fn component(items: ItemCodecs, tag: Tag) -> Tag ! i32 {
+    // Use the scoreboard save reader. Reject a component that would
+    // come back only in part on the next load.
+    let (saved, problem) = items.name_text_reporting(tag)
+    let text = saved else fail STATUS_BAD_ARGUMENT
+    if problem != none or not text.fits_depth(64) { fail STATUS_BAD_ARGUMENT }
+    return text
+}
+
+// Count keys before parsing into a map so a repeated setting cannot hide
+// an earlier invalid value. Check the whole patch on a detached team.
+pub fn edited_team(team: own Team, changes: List<u8>, items: ItemCodecs) -> Team ! i32 {
+    if changes.len() > MAX_TEAM_DETAILS { fail STATUS_BUDGET_EXCEEDED }
+    let ok(opened) = CompoundScan.open(changes, DEFAULT_QUOTA) else fail STATUS_BAD_ARGUMENT
+    var scan = opened
+    var keys = 0usize
+    loop {
+        let ok(key) = scan.next(changes) else fail STATUS_BAD_ARGUMENT
+        if key == none { break }
+        keys += 1
+        if keys > 9 { fail STATUS_BAD_ARGUMENT }
+    }
+    var at = 0usize
+    var limit = Accounter.new(DEFAULT_QUOTA, 65)
+    let ok(Tag.Compound(patch)) = read_any(changes, mut at, mut limit) else fail STATUS_BAD_ARGUMENT
+    if keys == 0 or patch.len() != keys or at != changes.len() { fail STATUS_BAD_ARGUMENT }
+    var next = team
+    for (key, value) in patch {
+        match key {
+            "title" => next.display_name = try component(items, value),
+            "prefix" => next.prefix = try component(items, value),
+            "suffix" => next.suffix = try component(items, value),
+            "color" => {
+                let Tag.Int(c) = value else fail STATUS_BAD_ARGUMENT
+                if c < -1 or c > 15 { fail STATUS_BAD_ARGUMENT }
+                next.color = if c < 0 { none } else { some(c) }
+            },
+            "friendly_fire" => next.friendly_fire = try flag(value),
+            "see_invisibles" => next.see_invisibles = try flag(value),
+            "name_tags" => next.name_tags = try rule(value),
+            "death_messages" => next.death_messages = try rule(value),
+            "collision" => next.collision = try rule(value),
+            _ => fail STATUS_BAD_ARGUMENT,
+        }
+    }
+    return next
+}
+
+@test
+fn team_requests_bound_the_number_of_strings_before_decoding() {
+    assert(team_entries([9, 8, 0, 0, 0, 1, 0, 1, 97])! == [String("a")])
+    let invalid: List<List<u8>> = [[9u8, 8, 0, 0, 0, 1, 0, 0], [9u8, 8, 0, 0, 0, 1, 0, 1, 97, 0], [9u8, 8, 0, 0, 0, 0], [9u8, 4, 0, 0, 0, 1], [9u8, 8, 255, 255, 255, 255]]
+    for bad in invalid {
+        let err(problem) = team_entries(bad) else panic("invalid team move")
+        assert(problem == STATUS_BAD_ARGUMENT)
+    }
+    let err(too_many) = team_entries([9, 8, 0, 0, 1, 1]) else panic("257 entries")
+    assert(too_many == STATUS_BUDGET_EXCEEDED)
+}
+
+@test
+fn team_reads_distinguish_an_absent_holder_from_an_empty_team() {
+    var board = Scoreboard {}
+    board.add_team("empty")
+    let serial = board.teams[String("empty")].serial
+    var out = List<u8>()
+    assert(team_details(board, "offline", true, mut out) == STATUS_OK and out.is_empty())
+    assert(team_details(board, "offline", false, mut out) == STATUS_NOT_FOUND)
+    assert(team_members(board, "empty", serial, mut out) == STATUS_OK and out.len() == 6)
+    let before = out.copy()
+    for i in 0..MAX_TEAM_ROSTER + 1 { _ = board.join_team("p{i}", "empty") }
+    assert(team_members(board, "empty", serial, mut out) == STATUS_BUDGET_EXCEEDED and out == before)
+    assert(team_details(board, "p1", true, mut out) == STATUS_OK and out.len() < 256)
+    assert(team_members(board, "empty", serial + 1, mut out) == STATUS_CONFLICT)
+}

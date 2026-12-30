@@ -2835,3 +2835,118 @@ int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, con
 | `ticks` | `i32` | Antall tick fra nå, 0 for å fjerne nedkjølingen eller -1 for å lese den. `bad_argument` hvis slutten er utenfor klokkens område. |
 
 Returnerer antallet. Tickene som gjensto før kallet.
+
+## live_team
+
+Leser et eksisterende lag på resultattavlen. Et manglende lag gir `not_found`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.130 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_team(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `name` | `str` | Det nøyaktige lagnavnet. Det kan ikke være tomt. Mer enn 128 byte i UTF-8 gir `budget_exceeded`. |
+
+Resultat: `bytes`. En navnløs NBT-sammensetning på opptil 256 KiB. Den inneholder strengen `name` og heltallene `serial` (positivt) og `count` (antall medlemmer). `title`, `prefix` og `suffix` er tekstkomponenter. Heltallet `color` er fra 0 til 15, eller -1 for ingen farge. `friendly_fire` og `see_invisibles` er byte med verdien 0 eller 1. Heltallene `name_tags` og `death_messages` følger rekkefølgen i `NameTagVisibility` og `collision` den i `CollisionRule`, fra 0 til 3.
+
+## live_team_of
+
+Finner laget til en oppføring på resultattavlen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 507 | 1.130 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_team_of(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `holder` | `str` | Den nøyaktige oppføringen. Den kan ikke være tom. Mer enn 1 024 byte i UTF-8 gir `budget_exceeded`. |
+
+Resultat: `bytes`. Samme øyeblikksbilde som fra `live_team`, eller null byte hvis oppføringen ikke tilhører noe lag.
+
+## live_team_entry
+
+Finner entitetens oppføring på resultattavlen. Et utdatert håndtak gir `stale_handle`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 508 | 1.130 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_team_entry(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, som også kan være en spiller. |
+
+Resultat: `str`. Navnet på spilleren eller UUID-en til en annen entitet som tekst.
+
+## live_team_members
+
+Leser alle medlemmene i spillets rekkefølge. Et manglende lag gir `not_found` og et annet serienummer gir `conflict`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 509 | 1.130 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_team_members(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `name` | `str` | Det nøyaktige lagnavnet. Det kan ikke være tomt. Mer enn 128 byte i UTF-8 gir `budget_exceeded`. |
+| `serial` | `i32` | Det positive serienummeret fra øyeblikksbildet. Det gjelder bare til serveren starter på nytt. |
+
+Resultat: `bytes`. En navnløs NBT-liste med opptil 4 096 strenger og 1 MiB. Større lister gir `budget_exceeded`.
+
+## live_team_edit
+
+Endrer et eksisterende lag med en gang. Utelatte innstillinger beholder verdiene sine. Gir bare true når en verdi endres. Et manglende lag gir `not_found` og et annet serienummer gir `conflict`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.130 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_team_edit(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `name` | `str` | Det nøyaktige lagnavnet. Det kan ikke være tomt. Mer enn 128 byte i UTF-8 gir `budget_exceeded`. |
+| `serial` | `i32` | Det positive serienummeret fra øyeblikksbildet. Det gjelder bare til serveren starter på nytt. |
+| `changes` | `bytes` | En navnløs NBT-sammensetning på opptil 256 KiB med minst én innstilling fra `live_team`. Feltene `name`, `serial` og `count` kan bare leses. Ukjente felt eller feil format gir `bad_argument`. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_team_move
+
+Sjekker begge lagene og alle oppføringene før noen flyttes, også når lagene er like. Et manglende lag gir `not_found`. Feil serienummer eller lagtilhørighet gir `conflict`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.130 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_team_move(uint64_t ctx, const uint8_t* source_ptr, size_t source_len, int32_t source_serial, const uint8_t* destination_ptr, size_t destination_len, int32_t destination_serial, const uint8_t* entries_ptr, size_t entries_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `source` | `str` | Det nøyaktige navnet på laget oppføringene flyttes fra. En tom streng krever at oppføringene er uten lag. |
+| `source_serial` | `i32` | Lagets positive serienummer, eller 0 hvis navnet er tomt. |
+| `destination` | `str` | Det nøyaktige navnet på laget oppføringene flyttes til, eller en tom streng for å forlate laget. |
+| `destination_serial` | `i32` | Lagets positive serienummer, eller 0 hvis navnet er tomt. |
+| `entries` | `bytes` | En navnløs NBT-liste med 1 til 256 forskjellige strenger som ikke er tomme. Hver kan være på opptil 1 024 byte i UTF-8 og listen på opptil 1 MiB. Ugyldige data gir `bad_argument`. Overskrides en grense, gir kallet `budget_exceeded`. |
+
+Returnerer antallet. Antall oppføringer som endret lagtilhørighet.

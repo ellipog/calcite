@@ -492,12 +492,43 @@ Für beides brauchst du `modded_clients`. Der Server sendet die Nutzdaten nach E
 | `live_portal_exit` | Ermittelt das Ziel eines Netherportals. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Verwalten die Ziele und Punktestände der Anzeigetafel. |
 | `live_score_triggerable`, `live_score_set_triggerable` | Prüfe oder erlaube die einmalige Nutzung von `/trigger`. Beim Freigeben wird ein fehlender Punktestand mit 0 angelegt. Wert, Anzeigename und Zahlenformat eines bestehenden Punktestands bleiben erhalten. Ein erfolgreicher Befehl sperrt ihn wieder. |
+| `live_team`, `live_team_of`, `live_team_entry` | Ein Team nach Name oder Eintrag suchen oder den Scoreboard-Eintrag einer Entität ermitteln. |
+| `live_team_members`, `live_team_edit`, `live_team_move` | Mitglieder auflisten, Einstellungen ändern oder mehrere Einträge gemeinsam verschieben. |
 | `live_text_resolve` | Setzt Punktestände, Selektoren und NBT-Daten in einen Text ein. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | Betreffen Position und Maßstab einer Karte sowie die Markierungen des Plugins darauf. |
 
 Ab API 1.97 kann eine Vibration mit `live_particles` einer bewegten Entität folgen. Setze `destination` auf `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` mit ihrer UUID und `arrival_in_ticks` auf eine positive ganze Zahl. Sie führt zu den Füßen. Mit `y_offset` in `destination` kannst du eine Höhe darüber angeben, zum Beispiel 1.62 für die Augen eines stehenden Spielers. Das Ziel muss in dieser Welt sein. Auch mit `far` oder `only` sehen nur Spieler, die das Ziel verfolgen, und der Zielspieler selbst das Partikel.
 
 Für `live_portal_exit` muss der Server unter Umständen Chunks laden. Während eines Aufrufs ist das nicht möglich. Beim ersten Versuch erhältst du dann `conflict`. Ab dem Ende dieses Ticks liefert derselbe Aufruf 100 Ticks lang das Ergebnis. Merke dir daher die Anfrage und wiederhole sie im nächsten Tick.
+
+### Scoreboard-Teams {#scoreboard-teams}
+
+Die Live-Aufrufe arbeiten mit bestehenden Teams. Du kannst ihre Änderungen sofort lesen. Gewöhnliche Aufrufe zum Erstellen, Entfernen oder Formatieren eines Teams oder zum Zuweisen eines Spielers bleiben in der Warteschlange.
+
+`LiveTeam.named` sucht nach dem genauen Namen. `LiveTeam.of` liefert `none` für einen Eintrag ohne Team. Der direkte Aufruf `live_team_of` liefert dann null Bytes. Der Schlüssel `key` verbindet den Namen mit einer positiven Seriennummer. Hole nach einem Serverneustart oder nach dem Neuerstellen des Teams einen neuen Schlüssel.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.teams.{LiveTeam, TeamEdit, move_members}
+
+pub fn move_to_team(ctx: LiveCtx, holder: String, name: String) -> i32 ! AbiError {
+    let target = try LiveTeam.named(ctx, name)
+    let current = try LiveTeam.of(ctx, holder)
+    let source = if let team = current { some(team.key.copy()) } else { none }
+    return try move_members(ctx, [holder.copy()], source, some(target.key.copy()))
+}
+
+pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
+    let team = try LiveTeam.named(ctx, name)
+    return try team.key.edit(ctx, TeamEdit { friendly_fire: some(false) })
+}
+```
+
+`key.members(ctx)` liest die vollständige Mitgliederliste. `key.edit` behält ausgelassene Einstellungen bei und gibt nur bei einer Änderung true zurück.
+
+`move_members` prüft alle 1 bis 256 verschiedenen Einträge vor dem Verschieben. Übergib `none` als Ausgangsteam für Einträge ohne Team oder als Zielteam zum Verlassen. Eine abweichende Teamzugehörigkeit oder Seriennummer ergibt `conflict`.
+
+Teamnamen dürfen bis zu 128 UTF-8-Bytes lang sein, Einträge bis zu 1.024. Eine Momentaufnahme oder Änderung darf bis zu 256 KiB umfassen. Die Mitgliederliste darf höchstens 4.096 Einträge enthalten. Für jede Liste gilt eine Grenze von 1 MiB. Eine Überschreitung ergibt `budget_exceeded`.
 
 ### Blockeffekte {#block-effects}
 

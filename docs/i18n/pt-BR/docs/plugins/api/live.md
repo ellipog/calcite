@@ -2835,3 +2835,118 @@ int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, con
 | `ticks` | `i32` | Ticks a partir de agora, 0 para remover a espera ou -1 para consultar. `bad_argument` se o fim passar do limite do relógio. |
 
 Retorna a quantidade. Os ticks que restavam antes da chamada.
+
+## live_team
+
+Lê uma equipe existente do placar. Se a equipe não existir, retorna `not_found`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.130 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_team(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `name` | `str` | O nome exato da equipe, que não pode ser vazio. Se passar de 128 bytes em UTF-8, retorna `budget_exceeded`. |
+
+Resultado: `bytes`. Um composto NBT sem nome de até 256 KiB. Contém a string `name` e os inteiros `serial` (positivo) e `count` (número de membros). `title`, `prefix` e `suffix` são componentes de texto. O inteiro `color` vai de 0 a 15, ou vale -1 para indicar ausência de cor. `friendly_fire` e `see_invisibles` são bytes com valor 0 ou 1. Os inteiros `name_tags` e `death_messages` seguem a ordem de declaração de `NameTagVisibility` e `collision` a de `CollisionRule`, de 0 a 3.
+
+## live_team_of
+
+Consulta a equipe de uma entrada do placar.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 507 | 1.130 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_team_of(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `holder` | `str` | A entrada exata, que não pode ser vazia. Se passar de 1.024 bytes em UTF-8, retorna `budget_exceeded`. |
+
+Resultado: `bytes`. O mesmo instantâneo de `live_team`, ou zero bytes se a entrada não tiver equipe.
+
+## live_team_entry
+
+Obtém a entrada da entidade no placar. Um identificador que perdeu a validade resulta em `stale_handle`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 508 | 1.130 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_team_entry(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade, que pode ser um jogador. |
+
+Resultado: `str`. O nome do jogador ou o UUID de outra entidade em texto.
+
+## live_team_members
+
+Lê todos os membros na ordem do jogo. Se a equipe não existir, retorna `not_found`. Se o número de série não corresponder, retorna `conflict`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 509 | 1.130 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_team_members(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `name` | `str` | O nome exato da equipe, que não pode ser vazio. Se passar de 128 bytes em UTF-8, retorna `budget_exceeded`. |
+| `serial` | `i32` | O número de série positivo do instantâneo, válido apenas durante esta execução do servidor. |
+
+Resultado: `bytes`. Uma lista NBT sem nome com até 4.096 strings e 1 MiB. Se passar de um limite, retorna `budget_exceeded`.
+
+## live_team_edit
+
+Altera uma equipe existente de imediato. Mantém as configurações omitidas. Só retorna true se algum valor mudar. Se a equipe não existir, retorna `not_found`. Se o número de série não corresponder, retorna `conflict`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.130 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_team_edit(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `name` | `str` | O nome exato da equipe, que não pode ser vazio. Se passar de 128 bytes em UTF-8, retorna `budget_exceeded`. |
+| `serial` | `i32` | O número de série positivo do instantâneo, válido apenas durante esta execução do servidor. |
+| `changes` | `bytes` | Um composto NBT sem nome, não vazio, de até 256 KiB. Use as configurações de `live_team`. Os campos `name`, `serial` e `count` são somente leitura. Campos desconhecidos ou dados malformados resultam em `bad_argument`. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_team_move
+
+Verifica as duas equipes e todas as entradas antes de mover qualquer uma delas, mesmo se a origem e o destino forem iguais. Se faltar uma equipe, retorna `not_found`. Se o número de série ou a equipe de uma entrada não corresponder, retorna `conflict`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.130 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_team_move(uint64_t ctx, const uint8_t* source_ptr, size_t source_len, int32_t source_serial, const uint8_t* destination_ptr, size_t destination_len, int32_t destination_serial, const uint8_t* entries_ptr, size_t entries_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `source` | `str` | O nome exato da equipe de origem, ou uma string vazia para exigir entradas sem equipe. |
+| `source_serial` | `i32` | O número de série positivo da equipe, ou 0 se o nome estiver vazio. |
+| `destination` | `str` | O nome exato da equipe de destino, ou uma string vazia para sair da equipe. |
+| `destination_serial` | `i32` | O número de série positivo da equipe, ou 0 se o nome estiver vazio. |
+| `entries` | `bytes` | Uma lista NBT sem nome com 1 a 256 strings distintas e não vazias, de até 1.024 bytes em UTF-8 cada e 1 MiB no total. Dados inválidos resultam em `bad_argument`. Exceder um limite resulta em `budget_exceeded`. |
+
+Retorna a quantidade. O número de entradas que mudaram de equipe.

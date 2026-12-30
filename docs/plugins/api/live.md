@@ -2835,3 +2835,118 @@ int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, con
 | `ticks` | `i32` | Ticks from now, 0 to clear or -1 to read. `bad_argument` if the end is past the clock's range. |
 
 Returns the count. The ticks left before the call.
+
+## live_team
+
+Read an existing scoreboard team. A missing team gives `not_found`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.130 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_team(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `name` | `str` | The exact, nonempty team name. More than 128 UTF-8 bytes gives `budget_exceeded`. |
+
+Result: `bytes`. One unnamed NBT compound up to 256 KiB. It holds the string `name` and the ints `serial` (positive) and `count` (members). `title`, `prefix` and `suffix` are text components. The int `color` is 0 to 15 or -1 for no color. `friendly_fire` and `see_invisibles` are bytes 0 or 1. The ints `name_tags` and `death_messages` follow `NameTagVisibility`, and `collision` follows `CollisionRule`, each from 0 to 3 in declaration order.
+
+## live_team_of
+
+Look up the team of a scoreboard entry.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 507 | 1.130 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_team_of(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `holder` | `str` | The exact, nonempty entry. More than 1,024 UTF-8 bytes gives `budget_exceeded`. |
+
+Result: `bytes`. The snapshot from `live_team`, or zero bytes if the entry has no team.
+
+## live_team_entry
+
+Resolve an entity's scoreboard entry. A stale handle gives `stale_handle`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 508 | 1.130 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_team_entry(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, which can be a player. |
+
+Result: `str`. The player's name or the UUID of another entity as text.
+
+## live_team_members
+
+Read all members in game order. A missing team gives `not_found` and a different serial gives `conflict`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 509 | 1.130 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_team_members(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `name` | `str` | The exact, nonempty team name. More than 128 UTF-8 bytes gives `budget_exceeded`. |
+| `serial` | `i32` | The positive serial from the snapshot, valid only for this server run. |
+
+Result: `bytes`. One unnamed NBT list of strings, up to 4,096 entries and 1 MiB. Larger lists give `budget_exceeded`.
+
+## live_team_edit
+
+Edit an existing team immediately. Omitted settings keep their values. Returns true only if a value changes. A missing team gives `not_found` and a different serial gives `conflict`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.130 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_team_edit(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `name` | `str` | The exact, nonempty team name. More than 128 UTF-8 bytes gives `budget_exceeded`. |
+| `serial` | `i32` | The positive serial from the snapshot, valid only for this server run. |
+| `changes` | `bytes` | One nonempty unnamed NBT compound up to 256 KiB. Use the settings from `live_team`. The fields `name`, `serial` and `count` are read-only. Unknown fields or malformed data give `bad_argument`. |
+
+Returns 1 for yes and 0 for no.
+
+## live_team_move
+
+Check both teams and every entry before moving anyone, even if both teams are the same. A missing team gives `not_found`. A different serial or unexpected membership gives `conflict`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.130 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_team_move(uint64_t ctx, const uint8_t* source_ptr, size_t source_len, int32_t source_serial, const uint8_t* destination_ptr, size_t destination_len, int32_t destination_serial, const uint8_t* entries_ptr, size_t entries_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `source` | `str` | The exact source team name, or an empty string to require entries with no team. |
+| `source_serial` | `i32` | The team's positive serial, or 0 for an empty name. |
+| `destination` | `str` | The exact destination team name, or an empty string to leave the team. |
+| `destination_serial` | `i32` | The team's positive serial, or 0 for an empty name. |
+| `entries` | `bytes` | One unnamed NBT list of 1 to 256 distinct nonempty strings, up to 1,024 UTF-8 bytes each and 1 MiB in all. Invalid data gives `bad_argument`. Exceeding a limit gives `budget_exceeded`. |
+
+Returns the count. The number of entries whose membership changed.
