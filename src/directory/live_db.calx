@@ -13,6 +13,8 @@ pub struct LiveDb {
     path: String
     // Whether a symlink to the file is refused.
     no_follow: bool
+    // A failed rollback on a reader must never reopen it with write permissions.
+    read_only: bool = false
     // The settings SQLite keeps for a connection rather than in the file, run on each one.
     settings: str
     // The one connection, in a list so another can take its place.
@@ -41,6 +43,15 @@ impl LiveDb {
             }
         }
         return LiveDb.of(db, path, no_follow, settings)
+    }
+
+    /// Open the existing catalog without write access, following the catalog's symlink
+    /// policy. Replacing a failed connection keeps those permissions.
+    pub fn open_read(path: String) -> LiveDb ! SqliteError {
+        let conn = try Database.open_read(path)
+        var reader = LiveDb.of(conn, path, false, "")
+        reader.read_only = true
+        return reader
     }
 
     /// `db`, which the caller opened at `path` and ran `settings` on.
@@ -154,13 +165,18 @@ impl LiveDb {
         }
     }
 
+    fn reopen(self) -> Database ! SqliteError {
+        if self.read_only { return try Database.open_read(self.path, self.no_follow) }
+        return try Database.open(self.path, self.no_follow)
+    }
+
     /// Gets a new connection if a rollback failed and there's none yet. Call it with no
     /// transaction of the caller's own open.
     pub fn mend(mut self) {
         if not self.retired() {
             return
         }
-        match Database.open(self.path, self.no_follow) {
+        match self.reopen() {
             ok(db) => self.conn.push(db),
             err(e) => {
                 self.stuck = some(e)
@@ -239,6 +255,23 @@ fn a_failed_rollback_gets_a_new_connection() {
     let again = LiveDb.open(path, "", "")!
     assert(again.query("SELECT x FROM t ORDER BY x")! == [[Value.Int(2)], [Value.Int(4)]])
     again.close()!
+    remove_dir_all(dir)!
+}
+
+@test
+fn a_read_only_connection_stays_read_only_after_recovery() {
+    let dir = temp_dir()!
+    let file = "{dir}/catalog.sqlite"
+    let writer = LiveDb.open(file.copy(), "", "CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);")!
+    var reader = LiveDb.open_read(file)!
+    for _ in 0..2 {
+        assert(reader.query("SELECT x FROM t")! == [[Value.Int(1)]])
+        assert(match reader.execute("DELETE FROM t") { ok(_) => false, err(e) => e.code == 8 })
+        reader.jam("PRAGMA query_only = ON")!
+        reader.mend()
+    }
+    reader.close()!
+    writer.close()!
     remove_dir_all(dir)!
 }
 

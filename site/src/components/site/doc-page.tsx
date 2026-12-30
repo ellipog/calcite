@@ -3,6 +3,7 @@
 
 import Link from 'next/link';
 import { Markdown } from '@/components/markdown';
+import { ForumLink } from '@/components/store/forum-visibility';
 import { Accordion, Table } from '@/components/ui/feedback';
 import { docHref, routes } from '@/lib/docs';
 import { getClientDict } from '@/lib/i18n/client';
@@ -13,7 +14,6 @@ import { SETTING_ABOUT } from '@/lib/i18n/settings-docs';
 import { headings, parse, plain } from '@/lib/markdown';
 import { calciteSettings, differences, docs, type Doc } from '@/lib/repo';
 import { SITE } from '@/lib/site';
-import { FORUM_BASE } from '@/lib/store/config';
 
 function Settings({ locale }: { locale: Locale }) {
 	const dp = getServerDict(locale).docPage;
@@ -87,9 +87,7 @@ export function DocPage({ doc, locale = DEFAULT_LOCALE }: { doc: Doc; locale?: L
 					sectionLinkAria={dp.sectionLinkAria}
 					directives={{ 'calcite.properties': <Settings locale={locale} />, differences: <Differences locale={locale} /> }}
 				/>
-				<p lang={HTML_LANG[locale]} className="mt-10">
-					<Link href={localePath(locale, `${FORUM_BASE}?area=guide`)} className="link">{getForumDict(locale).guideLink} →</Link>
-				</p>
+				<ForumLink locale={locale} area="guide">{getForumDict(locale).guideLink} →</ForumLink>
 				<nav lang={HTML_LANG[locale]} aria-label={dp.morePagesAria} className="mt-6 grid grid-cols-1 gap-4 rule-t pt-6 sm:grid-cols-2">
 					{prev ? (
 						<Link href={docHref(prev, locale)} className="group grid gap-1.5 rule p-4">

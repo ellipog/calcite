@@ -18,12 +18,12 @@ export type StoreList = 'plugins' | 'creators' | 'forums';
 
 /** The store's lists. `current` is the one the page is, or with `inside` the one it belongs to. */
 export function StoreTabs({ current, inside = false }: { current?: StoreList; inside?: boolean }) {
-	const { d, forum, href } = useStore();
-	const tabs = [
+	const { d, forum, forumMode, href } = useStore();
+	const tabs: [StoreList, string, string][] = [
 		['plugins', STORE_BASE, d.tabs.plugins],
 		['creators', CREATORS, d.creators.title],
-		['forums', FORUM_BASE, forum.title],
-	] as const;
+	];
+	if (forumMode !== 'off') tabs.push(['forums', FORUM_BASE, forum.title]);
 	return (
 		<nav className="tabs" aria-label={d.tabs.label}>
 			{tabs.map(([key, path, label]) => (

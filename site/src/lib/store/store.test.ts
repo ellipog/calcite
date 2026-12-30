@@ -598,7 +598,7 @@ test('a newly issued creator key starts masked with reveal and copy controls', (
 });
 
 test('the store has tabs for plugins, creators and forums, without counts', () => {
-	const store = { d: STORE_EN, asOf: ymd(AS_OF), categories: [], names: {} };
+	const store = { d: STORE_EN, asOf: ymd(AS_OF), categories: [], names: {}, forumMode: 'on' as const };
 	const render = (content: React.ReactNode) => renderToStaticMarkup(createElement(StoreProvider, store, content));
 	for (const [tab, active] of [['plugins', '/plugins'], ['creators', '/plugins/creators'], ['forums', '/forums']] as const) {
 		const nav = render(createElement(StoreTabs, { current: tab }));

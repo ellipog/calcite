@@ -23,13 +23,14 @@ import { getStoreDict } from '@/lib/i18n/store';
 import { catalogueOf, ymd, type Project } from '@/lib/store/catalogue';
 import { creatorsOf, publisherOf } from '@/lib/store/creators';
 import { AS_OF, NEWEST, SHELVES } from '@/lib/store/fixtures/listings';
+import type { ForumMode } from '@/lib/store/forum-mode';
 
 // What a crawler reads: the page's text with its tags taken out and nothing put in their place.
 // "99" beside "4 days ago" was read as "994 days ago" (CAL-3428).
 
 const projects = catalogueOf(NEWEST);
 
-const render = (locale: Locale, content: ReactNode, asOf = ymd(AS_OF)) => {
+const render = (locale: Locale, content: ReactNode, asOf = ymd(AS_OF), forumMode: ForumMode = 'on') => {
 	const routed = (
 		<AppRouterContext.Provider value={{} as never}>
 			<PathnameContext.Provider value="/plugins">{content}</PathnameContext.Provider>
@@ -37,7 +38,7 @@ const render = (locale: Locale, content: ReactNode, asOf = ymd(AS_OF)) => {
 	);
 	return renderToStaticMarkup(
 		<LocaleProvider locale={locale} dict={getClientDict(locale)}>
-			<StoreProvider d={getStoreDict(locale)} forum={getForumDict(locale)} asOf={asOf} categories={[]}>
+			<StoreProvider d={getStoreDict(locale)} forum={getForumDict(locale)} forumMode={forumMode} asOf={asOf} categories={[]}>
 				{routed}
 			</StoreProvider>
 		</LocaleProvider>,
@@ -82,6 +83,17 @@ test('the store bar names all three tabs and links back to the forum in the curr
 		const nav = html.match(/<nav\b.*?<\/nav>/)?.[0] ?? '';
 		assert.equal(plain(nav), [d.tabs.plugins, d.creators.title, getForumDict(locale).title].join(' '), locale);
 		assert.match(nav, new RegExp(`<a(?=[^>]*aria-current="true")(?=[^>]*href="${forums}")[^>]*>`), locale);
+	}
+});
+
+test('turning the forum off hides the tab, project link and section, while read-only keeps all three', () => {
+	const project = projects[0];
+	for (const mode of ['off', 'read_only'] as const) {
+		const html = render('en', <><StoreBar /><ProjectPage project={project} publisher={null} description={null} /></>, undefined, mode);
+		assert.ok(html.includes('href="/plugins"') && html.includes('href="/plugins/creators"'));
+		for (const marker of ['href="/forums"', 'href="#discussions"', 'id="discussions"', `href="/forums?plugin=${project.id}"`]) {
+			assert.equal(html.includes(marker), mode === 'read_only', `${mode}: ${marker}`);
+		}
 	}
 });
 

@@ -1,0 +1,123 @@
+/// Rolling limits charged in the transaction that saves a forum change.
+module directory.forum_limits
+
+import directory.live_db.{LiveDb}
+import plugin.directory_handover.{Owner}
+import std.sqlite.{Database, SqliteError, Value}
+
+const HOUR: i64 = 3600
+const DAY: i64 = 86400
+
+/// Keep the old minute log. Import existing contributors and recent posts only once, so
+/// restarting never charges a post twice or restores an erased account's counters.
+pub fn prepare_limits(db: Database) ! SqliteError {
+    let upgrade = try db.query_one(#"
+        SELECT 1 FROM sqlite_schema WHERE name='forum_posts'
+        AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='forum_contributors')
+        "#) != none
+    let seed = if upgrade {
+        #"
+        INSERT INTO forum_contributors(provider,account,first_post)
+            SELECT provider,account,min(created) FROM forum_posts WHERE account<>'' GROUP BY provider,account;
+        INSERT INTO forum_post_times(provider,account,at)
+            SELECT provider,account,created FROM forum_posts WHERE account<>'' AND created>unixepoch()-86400;
+        "#
+    } else { "" }
+    try db.execute_script(#"
+        SAVEPOINT forum_limits;
+        CREATE TABLE IF NOT EXISTS forum_changes (
+            provider TEXT NOT NULL,
+            account TEXT NOT NULL,
+            at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS forum_changes_by_account ON forum_changes(provider,account,at);
+        CREATE INDEX IF NOT EXISTS forum_changes_by_time ON forum_changes(at);
+        CREATE TABLE IF NOT EXISTS forum_contributors (
+            provider TEXT NOT NULL,
+            account TEXT NOT NULL,
+            first_post INTEGER NOT NULL,
+            PRIMARY KEY(provider,account)
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS forum_post_times (
+            provider TEXT NOT NULL,
+            account TEXT NOT NULL,
+            at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS forum_post_times_by_account ON forum_post_times(provider,account,at);
+        CREATE INDEX IF NOT EXISTS forum_post_times_by_time ON forum_post_times(at);
+        #{seed}
+        RELEASE forum_limits;
+        "#)
+}
+
+// Of the latest `cap` entries, the oldest must expire before another can be added.
+// The index lookup stops there even if an older version allowed many more posts.
+fn wait_for(db: LiveDb, table: str, who: Owner?, now: i64, window: i64, cap: i64) -> i64 ! SqliteError {
+    var args = [Value.Int(now - window), Value.Int(cap - 1)].to_list()
+    var filter = ""
+    if let actor = who {
+        filter = "AND provider=?3 AND account=?4"
+        args.push(Value.Text(actor.provider.copy()))
+        args.push(Value.Text(actor.account.copy()))
+    }
+    let row = try db.query_one("SELECT at FROM {table} WHERE at>?1 {filter} ORDER BY at DESC LIMIT 1 OFFSET ?2", args) else return 0
+    return (row[0].as_int() ?? now) - now + window
+}
+
+// After a quiet period don't make the next writer clear the whole backlog. Old rows don't
+// count even while they wait to be swept. Only constant table names enter these statements.
+fn sweep(db: LiveDb, table: str, cutoff: i64) ! SqliteError {
+    _ = try db.execute("DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE at<=? ORDER BY at LIMIT 64)", [Value.Int(cutoff)])
+}
+
+/// Seconds to retry, or none when charged. Only a new thread or reply is a post. The caller
+/// skips idempotent retries and moderation and rolls back the charge if the change fails.
+pub fn charge(db: LiveDb, who: Owner, now: i64, posting: bool) -> i64? ! SqliteError {
+    let actor = some(who.copy())
+    var retry = try wait_for(db, "forum_changes", actor, now, 60, 20)
+    var entry = [Value.Text(who.provider.copy()), Value.Text(who.account.copy())].to_list()
+    if posting {
+        if let row = try db.query_one("SELECT first_post FROM forum_contributors WHERE provider=? AND account=?", entry) {
+            let new_for = (row[0].as_int() ?? now) - now + 7 * DAY
+            if new_for > 0 {
+                // The lower limits also expire at the end of the first week.
+                retry = retry.max((try wait_for(db, "forum_post_times", actor, now, HOUR, 5)).min(new_for))
+                retry = retry.max((try wait_for(db, "forum_post_times", actor, now, DAY, 20)).min(new_for))
+            }
+            retry = retry.max(try wait_for(db, "forum_post_times", actor, now, HOUR, 30))
+            retry = retry.max(try wait_for(db, "forum_post_times", actor, now, DAY, 100))
+        }
+        retry = retry.max(try wait_for(db, "forum_post_times", none, now, 60, 20))
+        retry = retry.max(try wait_for(db, "forum_post_times", none, now, HOUR, 200))
+    }
+    if retry > 0 { return some(retry) }
+
+    try sweep(db, "forum_changes", now - 60)
+    try sweep(db, "forum_post_times", now - DAY)
+    entry.push(Value.Int(now))
+    _ = try db.execute("INSERT INTO forum_changes(provider,account,at) VALUES(?,?,?)", entry)
+    if posting {
+        _ = try db.execute("INSERT INTO forum_contributors(provider,account,first_post) VALUES(?,?,?) ON CONFLICT DO NOTHING", entry)
+        _ = try db.execute("INSERT INTO forum_post_times(provider,account,at) VALUES(?,?,?)", entry)
+    }
+    return none
+}
+
+pub fn erase_limits(db: LiveDb, who: Owner) ! SqliteError {
+    for table in ["forum_changes", "forum_post_times", "forum_contributors"] {
+        _ = try db.execute("DELETE FROM {table} WHERE provider=? AND account=?", [Value.Text(who.provider.copy()), Value.Text(who.account.copy())])
+    }
+}
+
+/// Check the text normalized by long_text. Include leading and trailing lines in both
+/// limits, and count Unicode whitespace as blank without changing indentation in code.
+pub fn body_ok(body: String) -> bool {
+    var lines: usize = 0
+    var blanks: usize = 0
+    for line in body.split("\n") {
+        lines += 1
+        blanks = if line.trim().is_empty() { blanks + 1 } else { 0 }
+        if lines > 100 or blanks > 2 { return false }
+    }
+    return lines > blanks
+}

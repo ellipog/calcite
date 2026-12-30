@@ -7,6 +7,7 @@ export const AREAS = ['general', 'guide', 'release'] as const;
 export type Kind = typeof KINDS[number];
 export type Area = typeof AREAS[number];
 export type Plugin = { id: string; name: string };
+export type Report = { at: number; reason: string; title: string; body: string };
 
 export interface Post {
 	id: number;
@@ -15,8 +16,12 @@ export interface Post {
 	body: string;
 	created_at: number;
 	edited_at: number | null;
+	deleted?: boolean;
+	blocked?: boolean;
 	hidden?: boolean;
 	reported?: boolean;
+	report_count?: number;
+	reports?: Report[];
 }
 
 export interface Thread extends Post {
@@ -31,11 +36,19 @@ export interface Thread extends Post {
 	votes: number;
 	voted: boolean;
 	following: boolean;
+	locked?: boolean;
+	archived?: boolean;
 }
 
-export type Listing = { threads: Thread[]; next: string | null };
-export type Conversation = { thread: Thread; replies: Post[]; next: string | null };
-export type Filter = 'solved' | 'unanswered' | 'mine' | 'following' | 'reported' | 'hidden';
+interface Page {
+	next: string | null;
+	viewer_blocked?: boolean;
+}
+
+export type Listing = Page & { threads: Thread[]; blocked_accounts?: Post['author'][] };
+export type Conversation = Page & { thread: Thread; replies: Post[] };
+const FILTERS = ['solved', 'unanswered', 'mine', 'following', 'reported', 'hidden', 'blocked'] as const;
+export type Filter = typeof FILTERS[number];
 export type Filters = { q: string; plugin: string; area: Area | ''; version: string; kind: Kind | ''; filter: Filter | '' };
 
 export function filtersFrom(query: Pick<URLSearchParams, 'get'>, plugins: Plugin[]): Filters {
@@ -46,7 +59,7 @@ export function filtersFrom(query: Pick<URLSearchParams, 'get'>, plugins: Plugin
 		area: plugin ? '' : AREAS.find((a) => a === query.get('area')) ?? '',
 		version: plugin ? (query.get('version') ?? '').slice(0, 128) : '',
 		kind: KINDS.find((k) => k === query.get('kind')) ?? '',
-		filter: (['solved', 'unanswered', 'mine', 'following', 'reported', 'hidden'] as const).find((f) => f === query.get('filter')) ?? '',
+		filter: FILTERS.find((f) => f === query.get('filter')) ?? '',
 	};
 }
 
@@ -61,6 +74,7 @@ export const postPath = (thread: number, id: number) => threadPath(thread) + (th
 
 export function forumError(d: ForumDict, error: unknown, reading = false) {
 	if (error instanceof ApiError) {
+		if (error.code === 'forum_read_only') return d.readOnly;
 		switch (error.status) {
 			case 400:
 			case 413: return d.invalid;
@@ -81,7 +95,41 @@ export function appendPage<T extends { id: number }>(before: T[], incoming: T[])
 	return [...byId.values()];
 }
 
+/** Count blank lines even at the edges so whitespace padding cannot fill a page. */
+export function validLines(body: string) {
+	const lines = body.split(/\r\n?|\n/);
+	if (lines.length > 100) return false;
+	let empty = 0;
+	for (const line of lines) {
+		empty = line.trim() ? 0 : empty + 1;
+		if (empty > 2) return false;
+	}
+	return true;
+}
+
 export function validPost(title: string, body: string, needsTitle: boolean) {
 	return (!needsTitle || (!!title.trim() && [...title.trim()].length <= 110)) &&
-		!!body.trim() && [...body].length <= 4000;
+		!!body.trim() && [...body].length <= 4000 && validLines(body);
+}
+
+/** Even entries are prose, odd entries are code. Discard the fence's own newline only. */
+export function postParts(body: string) {
+	const parts = body.split('```');
+	if (parts.length % 2 === 0) {
+		const tail = parts.pop();
+		parts[parts.length - 1] += '```' + tail;
+	}
+	for (let i = 1; i < parts.length; i += 2) {
+		parts[i] = parts[i].replace(/^\r?\n/, '').replace(/\r?\n$/, '');
+	}
+	return parts;
+}
+
+export const previewText = (body: string) => postParts(body).join(' ').replace(/\s+/g, ' ').trim();
+
+export function threadTitle(thread: Thread, d: ForumDict) {
+	if (thread.deleted) return d.deleted;
+	if (thread.title) return thread.title;
+	const text = [...previewText(thread.body)];
+	return text.length > 80 ? text.slice(0, 79).join('') + '…' : text.join('') || d.comment;
 }

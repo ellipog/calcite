@@ -3,6 +3,7 @@
 // Webhook destinations with their controls and the form that adds one, recent deliveries, and the
 // directory's activity. A new or rotated secret shows once, in this page's memory only.
 
+import Link from 'next/link';
 import { useEffect, useState, type FormEvent } from 'react';
 import { fill } from '@/lib/i18n/store-en';
 import {
@@ -17,26 +18,26 @@ import {
 	rotateHook,
 	formatTimestamp,
 	webhooks as loadWebhooks,
+	type DirectoryEvent,
 	type Hook,
 	type Webhooks as Data,
 } from '@/lib/store/admin';
+import { postPath } from '@/lib/store/forum';
 import { useStore } from '../context';
 import { CopyField } from '../parts';
 import { Problems, Requirement, useAdmin } from './shell';
 
-
-
 function Destination({ hook, secret, reload, onSecret }: { hook: Hook; secret: string | null; reload: () => Promise<void>; onSecret: (value: string) => void }) {
-	const { d } = useStore();
+	const store = useStore();
 	const { token, run } = useAdmin();
 	const [confirming, setConfirming] = useState(false);
-	const a = d.admin;
+	const a = store.d.admin;
 	return (
 		<div className="activity-row hook">
 			<b>{hook.name}</b>
 			{hook.paused && <small className="paused">{a.paused}</small>}
 			<code>{hook.url}</code>
-			<small>{hook.events.map((t) => eventLabel(a.types, t)).join(', ')}</small>
+			<small>{hook.events.map((t) => eventLabel(store, t)).join(', ')}</small>
 			<div className="row-actions">
 				<button
 					type="button"
@@ -88,17 +89,32 @@ function Destination({ hook, secret, reload, onSecret }: { hook: Hook; secret: s
 					</button>
 				)}
 			</div>
-			{secret && <CopyField label={d.admin.secret} value={secret} />}
+			{secret && <CopyField label={a.secret} value={secret} />}
+		</div>
+	);
+}
+
+export function WebhookActivity({ event }: { event: DirectoryEvent }) {
+	const store = useStore();
+	const { thread, post, count, plugin, version } = event.data;
+	const report = event.type === 'forum.reported';
+	const label = eventLabel(store, event.type) + (report && post ? ` #${post}` : '');
+	const link = report && thread && post && store.forumMode !== 'off' ? store.href(postPath(thread, post)) : null;
+	return (
+		<div className="activity-row">
+			{link ? <Link className="link" href={link} prefetch={false}>{label}</Link> : <b>{label}</b>}{' '}
+			{plugin} {report ? <>· {store.forum.reportCount} {count}</> : version && `v${version}`}
+			<small>{formatTimestamp(store.intl, event.created)}</small>
 		</div>
 	);
 }
 
 export function Webhooks() {
-	const { d, intl } = useStore();
+	const store = useStore();
 	const { token, run, version, fail } = useAdmin();
 	const [data, setData] = useState<Data | null>(null);
 	const [secret, setSecret] = useState<{ hook: number; value: string } | null>(null);
-	const a = d.admin;
+	const a = store.d.admin;
 
 	useEffect(() => {
 		let live = true;
@@ -161,7 +177,7 @@ export function Webhooks() {
 								</legend>
 								{EVENT_TYPES.map((t) => (
 									<label key={t}>
-										<input name="events" type="checkbox" value={t} defaultChecked={DEFAULT_EVENTS.includes(t)} /> {a.types[t]}
+										<input name="events" type="checkbox" value={t} defaultChecked={DEFAULT_EVENTS.includes(t)} /> {eventLabel(store, t)}
 									</label>
 								))}
 							</fieldset>
@@ -174,7 +190,7 @@ export function Webhooks() {
 					{data.deliveries.length === 0 && <small>{a.noDeliveries}</small>}
 					{data.deliveries.map((x) => (
 						<div className="activity-row" key={`${x.hook}/${x.event}`}>
-							<b>{x.hook_name}</b> {eventLabel(a.types, x.type)}
+							<b>{x.hook_name}</b> {eventLabel(store, x.type)}
 							{x.retry && (
 								<button
 									type="button"
@@ -200,12 +216,7 @@ export function Webhooks() {
 			<section>
 				<h2>{a.activity}</h2>
 				{data.events.length === 0 && <small>{a.noEvents}</small>}
-				{data.events.map((e) => (
-					<div className="activity-row" key={e.id}>
-						<b>{eventLabel(a.types, e.type)}</b> {e.data.plugin} {e.data.version && `v${e.data.version}`}
-						<small>{formatTimestamp(intl, e.created)}</small>
-					</div>
-				))}
+				{data.events.map((e) => <WebhookActivity key={e.id} event={e} />)}
 			</section>
 		</div>
 	);

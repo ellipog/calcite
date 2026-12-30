@@ -1,8 +1,9 @@
-/// Checks that public and signed-in requests waiting for the directory store share the waiting bound, so a
-/// store lock cannot grow the waiting list without limit.
+/// Public and signed-in requests share the store's bound. Forum reads have their own
+/// worker and queue so searches cannot take away space for ordinary store traffic.
 module test.directory_waiting
 
 import directory.routes.{SESSION_COOKIE, SIGN_IN_COOKIE}
+import directory.settings.{ForumMode}
 import std.fs.{remove_dir_all, temp_dir}
 import std.http
 import std.sqlite.{Database}
@@ -17,9 +18,7 @@ fn check(good: bool, what: String) {
     }
 }
 
-fn waiting(port: u16, catalog: String, path: str, session: String?, what: str) {
-    let db = Database.open(catalog)!
-    _ = db.execute(String("BEGIN EXCLUSIVE"))!
+fn fill(port: u16, path: str, session: String?) -> List<http.Request> {
     var requests = List<http.Request>()
     for _ in 0..40 {
         let headers: List<http.Header> = if let cookie = session { [h("Cookie", "{SESSION_COOKIE}={cookie}")] } else { [] }
@@ -39,8 +38,11 @@ fn waiting(port: u16, catalog: String, path: str, session: String?, what: str) {
         }
         unsafe { sleep(1000000) }
     }
-    _ = db.execute(String("ROLLBACK"))!
-    db.close()!
+    check(ready == 8, "{path}: expected 8 immediate refusals while the store was held, got {ready}")
+    return requests
+}
+
+fn drain(requests: own List<http.Request>, public: bool, what: str) {
     var busy = 0
     var answered = 0
     for r in requests {
@@ -49,13 +51,36 @@ fn waiting(port: u16, catalog: String, path: str, session: String?, what: str) {
             check(header(resp.headers.copy(), "Retry-After") == some(String("10")), "{what}: busy response has no Retry-After: 10")
             busy += 1
         } else {
-            if session == none {
+            if public {
                 check(resp.status == 200, "{what}: queued request returned HTTP {resp.status}")
             }
             answered += 1
         }
     }
     check(busy == 8 and answered == 32, "{what}: {busy} busy, {answered} other")
+}
+
+fn waiting(port: u16, catalog: String, path: str, session: String?, what: str) {
+    let db = Database.open(catalog)!
+    _ = db.execute(String("BEGIN EXCLUSIVE"))!
+    let requests = fill(port, path, session)
+    _ = db.execute(String("ROLLBACK"))!
+    db.close()!
+    drain(requests, session == none, what)
+}
+
+// Hold both readers long enough to fill each queue. If forum reads consume any store
+// slots, more than eight listing requests will be refused before the lock is released.
+fn separate_waiting(port: u16, catalog: String) {
+    let db = Database.open(catalog)!
+    _ = db.execute(String("BEGIN EXCLUSIVE"))!
+    let searches = fill(port, "/api/v1/forum?q=search", none)
+    refused(send("GET", port, String("/api/v1/forum?q=ab"), [], []), 400, "bad_request", "a short search never queues")
+    let listings = fill(port, "/api/v1/listings", none)
+    _ = db.execute(String("ROLLBACK"))!
+    db.close()!
+    drain(searches, true, "forum searches")
+    drain(listings, true, "store listings while forum reads are full")
 }
 
 fn failed_store_reads(port: u16, catalog: String) {
@@ -117,12 +142,14 @@ fn provider_waiting() {
 pub fn main() {
     let gh = FakeGitHub.start("kid-1")
     let dir = temp_dir()!
-    let svc = started(service_settings(dir.copy(), gh, false, String(DISK_BLOBS)))
+    var settings = service_settings(dir.copy(), gh, false, String(DISK_BLOBS))
+    settings.forum_mode = ForumMode.On
+    let svc = started(settings)
     let session = sign_in_as(svc.port, "4242")
     let catalog = "{dir}/store/catalog.sqlite"
     waiting(svc.port, catalog.copy(), "/api/v1/uploads", some(session), "signed-in store waiting")
     waiting(svc.port, catalog.copy(), "/api/v1/listings", none, "public store waiting")
-    waiting(svc.port, catalog.copy(), "/api/v1/forum", none, "public forum waiting")
+    separate_waiting(svc.port, catalog.copy())
     failed_store_reads(svc.port, catalog)
     svc.stop()
     gh.stop()

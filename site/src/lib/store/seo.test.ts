@@ -31,7 +31,7 @@ test('the Store is indexed only when STORE_INDEXABLE=1, and Studio and admin nev
 test('the sitemap lists every Store page, and leaves the Store out while it is noindex', async (t) => {
 	t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 503 }));
 	const projects = catalogueOf(NEWEST);
-	const pages = storePages(projects);
+	const pages = storePages(projects, 'on');
 	const paths = pages.map(([p]) => p);
 	assert.deepEqual(paths.slice(0, 2), ['/plugins', '/plugins/ports']);
 	for (const p of projects) assert.ok(paths.includes(`/plugins/${p.id}`), p.id);
@@ -40,9 +40,13 @@ test('the sitemap lists every Store page, and leaves the Store out while it is n
 	assert.ok(paths.some((p) => /^\/plugins\/creators\/github\/[1-9][0-9]*$/.test(p)));
 	assert.equal(new Set(paths).size, paths.length);
 	for (const [, at] of pages) if (at) assert.match(at, /^\d{4}-\d{2}-\d{2}$/);
-	assert.deepEqual(storePages([]), [['/plugins', undefined], ['/plugins/ports', undefined], ['/plugins/creators', undefined], ['/forums', undefined]]);
+	assert.ok(paths.includes('/forums'));
+	assert.deepEqual(storePages(projects, 'read_only'), pages);
+	assert.deepEqual(storePages(projects, 'off'), pages.filter(([path]) => path !== '/forums'));
+	assert.deepEqual(storePages([]), [['/plugins', undefined], ['/plugins/ports', undefined], ['/plugins/creators', undefined]]);
 
 	const urls = (await sitemap()).map((e) => e.url);
+	assert.ok(!urls.some((u) => u.endsWith('/forums')));
 	assert.equal(urls.some((u) => /^https:\/\/calcitemc\.com(?:\/[a-z]{2})?\/plugins(?:\/|$)/.test(u)), STORE_INDEXED);
 	assert.ok(urls.includes('https://calcitemc.com/docs/plugins'));
 	assert.ok(urls.includes('https://calcitemc.com') && urls.includes('https://calcitemc.com/zh') && urls.includes('https://calcitemc.com/pt/download'));
@@ -50,6 +54,28 @@ test('the sitemap lists every Store page, and leaves the Store out while it is n
 		const languages: Record<string, unknown> = e.alternates?.languages ?? {};
 		assert.equal(Object.keys(languages).length, LOCALES.length + 1, e.url);
 		assert.equal(languages['x-default'], languages.en, e.url);
+	}
+});
+
+test('the sitemap lists public forums in every language only when the Store is indexed', async (t) => {
+	const base = process.env.CALCITE_DIRECTORY_URL;
+	process.env.CALCITE_DIRECTORY_URL = 'https://directory.example.invalid';
+	let mode = 'read_only';
+	let reads = 0;
+	t.mock.method(globalThis, 'fetch', async (url: string) => {
+		if (String(url) !== 'https://directory.example.invalid/api/v1/forum/status') return new Response(null, { status: 404 });
+		reads++;
+		return Response.json({ mode });
+	});
+	try {
+		const forums = async () => (await sitemap()).filter((e) => e.url.endsWith('/forums'));
+		assert.equal((await forums()).length, STORE_INDEXED ? LOCALES.length : 0);
+		mode = 'off';
+		assert.equal((await forums()).length, 0);
+		assert.equal(reads, STORE_INDEXED ? 2 : 0);
+	} finally {
+		if (base === undefined) delete process.env.CALCITE_DIRECTORY_URL;
+		else process.env.CALCITE_DIRECTORY_URL = base;
 	}
 });
 

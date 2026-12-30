@@ -2,14 +2,16 @@ import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { STORE_EN, type StoreDict } from '@/lib/i18n/store-en';
-import { STORE_ES } from '@/lib/i18n/store-es';
-import { STORE_JA } from '@/lib/i18n/store-ja';
-import { STORE_NB } from '@/lib/i18n/store-nb';
-import { STORE_PT } from '@/lib/i18n/store-pt';
-import { STORE_ZH } from '@/lib/i18n/store-zh';
+import { CLIENT_NB } from '@/lib/i18n/client-nb';
+import { LOCALES } from '@/lib/i18n/config';
+import { getForumDict } from '@/lib/i18n/forum';
+import { getStoreDict } from '@/lib/i18n/store';
+import { STORE_EN } from '@/lib/i18n/store-en';
+import { LocaleProvider } from '@/components/locale-provider';
+import { StoreProvider } from '@/components/store/context';
 import { Release } from '@/components/store/admin/reviews';
 import { AdminContext } from '@/components/store/admin/shell';
+import { WebhookActivity } from '@/components/store/admin/webhooks';
 import { INDEX } from '@/lib/store/fixtures/index';
 import { AS_OF, NEWEST } from '@/lib/store/fixtures/listings';
 import { api, ApiError, decide, decideMedia, DEFAULT_EVENTS, deliveryStatus, EVENT_TYPES, eventFaults, eventLabel, findListed, listed, moveTo, pendingMedia, placeOf, revoke, saveFeatured, shelfFaults, signInTo, takeDown, formatTimestamp, type ReleaseDetails } from './admin';
@@ -65,15 +67,35 @@ test('a decision says whose upload it was and when it was sent, as shown', async
 const shelf = (over: Partial<Shelf> = {}): Shelf => ({ title: { en: 'Top' }, items: ['a', 'b'], ranked: true, ...over });
 
 test('event labels come from the dictionary, unknown types show as sent', () => {
-	assert.equal(eventLabel(STORE_EN.admin.types, 'project.updated'), 'Owner changed or release withdrawn');
-	assert.equal(eventLabel(STORE_EN.admin.types, 'review.requested'), 'Approval required');
-	assert.equal(eventLabel(STORE_EN.admin.types, 'something.new'), 'something.new');
+	const store = { d: STORE_EN, forum: getForumDict('en') };
+	assert.equal(eventLabel(store, 'project.updated'), 'Owner changed or release withdrawn');
+	assert.equal(eventLabel(store, 'review.requested'), 'Approval required');
+	assert.equal(eventLabel(store, 'something.new'), 'something.new');
+	assert.ok(EVENT_TYPES.includes('forum.reported'));
 	assert.deepEqual(DEFAULT_EVENTS, ['project.created', 'project.updated', 'release.created', 'release.updated', 'review.requested']);
 });
 
 test('every dictionary labels every event type', () => {
-	for (const d of [STORE_EN, STORE_ZH, STORE_JA, STORE_ES, STORE_PT, STORE_NB] as StoreDict[]) {
-		for (const t of EVENT_TYPES) assert.ok(d.admin.types[t], t);
+	for (const locale of LOCALES) {
+		const store = { d: getStoreDict(locale), forum: getForumDict(locale) };
+		for (const t of EVENT_TYPES) {
+			const label = eventLabel(store, t);
+			assert.ok(label && label !== t, locale + ' ' + t);
+		}
+		assert.equal(eventLabel(store, 'forum.reported'), store.forum.forumReported);
+	}
+});
+
+test('webhook activity shows the count and links to the reported post while the forum is available', () => {
+	const forum = getForumDict('nb');
+	const event = { id: 'evt_1', type: 'forum.reported', created: 1, data: { plugin: 'sample', thread: 42, post: 85, count: 3 } };
+	for (const forumMode of ['on', 'read_only', 'off'] as const) {
+		const store = createElement(StoreProvider, { d: getStoreDict('nb'), forum, forumMode, categories: [] }, createElement(WebhookActivity, { event }));
+		const norwegian = { locale: 'nb' as const, dict: CLIENT_NB, children: store };
+		const html = renderToStaticMarkup(createElement(LocaleProvider, norwegian));
+		assert.equal(html.includes('href="/nb/forums/42?post=85#post-85"'), forumMode !== 'off');
+		assert.ok(html.includes(forum.forumReported + ' #85'));
+		assert.ok(html.includes('sample · ' + forum.reportCount + ' 3'));
 	}
 });
 

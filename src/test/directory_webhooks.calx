@@ -136,7 +136,7 @@ fn saving() {
         check((metadata(path.copy())!.mode & 0o777) == 0o600, "only its owner reads the database")
     }
     let every = event_kinds()
-    check(every.len() == 7 and every[0].name() == "project.created" and every[6].name() == "review.rejected", "seven kinds")
+    check(every.len() == 8 and every[0].name() == "project.created" and every[6].name() == "review.rejected" and every[7].name() == "forum.reported", "eight kinds")
     for k in every {
         check(EventKind.named(String(k.name())) == some(k), "{k.name()} reads back")
     }
@@ -275,6 +275,38 @@ fn delivering() {
     let events = db.events(10)!
     check(events.len() == 4 and events[0].kind == EventKind.ReviewRequested and events[3].id == event, "every event, newest first")
     db.close()!
+    remove_dir_all(dir)!
+}
+
+// Previously saved destinations keep their subscriptions. Only the forum keeps the evidence.
+fn forum_reports() {
+    let dir = temp_dir()!
+    let path = "{dir}/webhooks.sqlite"
+    var db = WebhookDb.open(path.copy())!
+    _ = added(db, "existing", [EventKind.ProjectCreated, EventKind.ProjectUpdated, EventKind.ReleaseCreated, EventKind.ReleaseUpdated,
+        EventKind.ReviewRequested, EventKind.ReviewApproved, EventKind.ReviewRejected].to_list())
+    _ = db.emit(EventKind.ForumReported, parse_strict(String(#"{"thread":1,"post":1,"count":1,"plugin":""}"#))!, NOW)!
+    check(db.deliveries(10)!.is_empty(), "reports are opt-in")
+    let (hook, secret) = added(db, "moderators", [EventKind.ForumReported].to_list())
+    db.close()!
+
+    var again = WebhookDb.open(path)!
+    for bad in [#"{"thread":1,"post":"snapshot","count":1,"plugin":""}"#, #"{"thread":1,"post":3,"count":2,"plugin":"private text"}"#] {
+        let invalid = parse_strict(String(bad))!
+        check(match again.emit(EventKind.ForumReported, invalid, NOW) { ok(_) => false, err(_) => true }, "text in place of a report ID cannot enter the log")
+    }
+    let report = parse_strict(String(#"{"thread":1,"post":3,"count":2,"plugin":"sample","reason":"private","body":"snapshot","owner":"github:583231","reporter":"someone"}"#))!
+    let id = again.emit(EventKind.ForumReported, report, NOW + 1)!
+    let due = again.take_due(NOW + 1, 10)!
+    check(due.len() == 1 and due[0].hook == hook and due[0].event == id, "only new reports go to the selected destination")
+    verify(due[0], secret)
+    let events = again.events(10)!
+    check(events.len() == 2 and events[0].kind == EventKind.ForumReported and events[0].body == due[0].body, "the log holds the signed body")
+    let body = parse_strict(due[0].body.copy())!
+    check(body.get(String("type")) == some(Json.Str(String("forum.reported"))), "the report event type")
+    check(body.get(String("data")) == some(parse_strict(String(#"{"count":2,"plugin":"sample","post":3,"thread":1}"#))!), "only the IDs and count leave the forum")
+    check(again.creator_events(alice(), String("sample"), 0)!.is_empty(), "no report in the creator feed")
+    again.close()!
     remove_dir_all(dir)!
 }
 
@@ -446,6 +478,7 @@ pub fn main() {
     destinations()
     saving()
     delivering()
+    forum_reports()
     answers()
     response_queue()
     all_or_none()

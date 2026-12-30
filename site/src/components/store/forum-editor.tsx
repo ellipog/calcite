@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { api, ApiError, type Session } from '@/lib/store/admin';
 import { readReleases } from '@/lib/store/api';
 import { FORUM_BASE, projectPath } from '@/lib/store/config';
-import { AREAS, KINDS, forumError, threadPath, validPost, type Area, type Filters, type Kind, type Plugin, type Post } from '@/lib/store/forum';
+import { AREAS, KINDS, forumError, threadPath, validLines, validPost, type Area, type Filters, type Kind, type Plugin, type Post } from '@/lib/store/forum';
 import { useStore } from './context';
 import { SignIn } from './forum-common';
 import { Select } from './parts';
@@ -93,13 +93,17 @@ function initial(target: Target, key: string): Draft {
 export function Editor({ account, target, done, cancel }: {
 	account: Session; target: Target; done: (id: number) => void; cancel?: () => void;
 }) {
-	const { forum: d } = useStore();
+	const { forum: d, forumMode } = useStore();
 	const { mode } = target;
 	const thread = 'thread' in target ? target.thread : 0;
 	const context = target.mode === 'edit' ? target.post.id : target.mode === 'comment' ? target.plugin : thread;
 	const key = ['calcite.forum', account.account.account_id, mode, context].join('.');
 	const [draft, setDraft] = useState(() => initial(target, key));
 	const [saved, setSaved] = useState<boolean | undefined>(draft.nonce ? true : undefined);
+	const form = useRef<HTMLFormElement>(null);
+	useEffect(() => {
+		if (mode === 'new') form.current?.querySelector<HTMLElement>('input, textarea')?.focus();
+	}, [mode]);
 	const mounted = useRef(false);
 	useEffect(() => {
 		mounted.current = true;
@@ -111,6 +115,9 @@ export function Editor({ account, target, done, cancel }: {
 	const version = target.mode === 'comment' && !draft.nonce ? target.selected : draft.version;
 	const conflict = target.mode === 'edit' && original !== target.post.body;
 	const needsTitle = mode === 'new' && kind !== 'comment';
+	const length = [...body].length;
+	const bodyError = length > 4000 ? d.invalid : !validLines(body) ? d.tooManyLines : '';
+	const canSubmit = forumMode === 'on' && !conflict && validPost(title, body, needsTitle) && (mode !== 'edit' || body !== original);
 	const label = mode === 'edit' ? d.save : mode === 'reply' ? d.sendReply : needsTitle ? d.publish : d.sendComment;
 	const path = thread ? threadPath(thread) : mode === 'comment' ? projectPath(plugin) : FORUM_BASE;
 	const update = (changes: Partial<Draft>) => {
@@ -132,7 +139,7 @@ export function Editor({ account, target, done, cancel }: {
 	};
 	const submit = async (event: FormEvent) => {
 		event.preventDefault();
-		if (busy || conflict || !validPost(title, body, needsTitle)) return;
+		if (busy || !canSubmit) return;
 		setBusy(true);
 		setError(undefined);
 		const nonce = draft.nonce || crypto.randomUUID();
@@ -152,8 +159,8 @@ export function Editor({ account, target, done, cancel }: {
 		finally { setBusy(false); }
 	};
 	return (
-		<form className="forum-editor" onSubmit={submit}>
-			<fieldset disabled={busy}>
+		<form ref={form} className="forum-editor" onSubmit={submit}>
+			<fieldset disabled={busy || forumMode !== 'on'}>
 				{target.mode === 'new' && (
 					<div className="forum-controls">
 						<Select label={d.type} value={kind} options={KINDS.map((k) => [k, d[k]])} onChange={(kind) => update({ kind: kind as Kind })} />
@@ -163,18 +170,18 @@ export function Editor({ account, target, done, cancel }: {
 				)}
 				{needsTitle && <label>{d.threadTitle} <input required value={title} aria-invalid={[...title.trim()].length > 110} onChange={(e) => update({ title: e.target.value })} /></label>}
 				<label>{mode === 'comment' ? d.addComment : mode === 'reply' ? d.reply : mode === 'edit' ? d.edit : d.message}{' '}
-					<textarea required rows={mode === 'new' ? 6 : 3} value={body} onChange={(e) => update({ body: e.target.value })} />
+					<textarea required aria-invalid={!!bodyError} rows={mode === 'new' ? 6 : 3} value={body} onChange={(e) => update({ body: e.target.value })} />
 				</label>
 				{conflict && <p role="alert">{d.changed} <button type="button" className="link" onClick={() => update({ original: target.post.body })}>{d.edit}</button></p>}
 				{saved === false && <p role="alert">{d.notSaved}</p>}
 				<div className="forum-controls">
 					{target.mode === 'comment' && <Versions plugin={plugin} versions={target.versions} value={version} onChange={(version) => update({ version })} />}
-					<small className="forum-length">{saved && d.draft + ' · '}{[...body].length}/4000</small>
+					<small className="forum-length">{saved && d.draft + ' · '}{length}/4000</small>
 					{cancel && <button type="button" className="btn" onClick={() => { clear(); cancel(); }}>{d.cancel}</button>}
-					<button className="action" disabled={conflict || !validPost(title, body, needsTitle) || (mode === 'edit' && body === original)}>{busy ? d.loading : label}</button>
+					<button className="action" disabled={!canSubmit}>{busy ? d.loading : label}</button>
 				</div>
 				{needsTitle && [...title.trim()].length > 110 && <p role="alert">{d.titleLimit}</p>}
-				{[...body].length > 4000 && <p role="alert">{d.invalid}</p>}
+				{bodyError && <p role="alert">{bodyError}</p>}
 				{error != null && <p role="alert">{forumError(d, error)} {error instanceof ApiError && error.status === 401 && <SignIn path={path} />}</p>}
 			</fieldset>
 		</form>

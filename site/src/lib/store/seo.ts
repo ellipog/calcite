@@ -4,6 +4,7 @@ import type { Metadata } from 'next';
 import type { Project } from './catalogue';
 import { FORUM_BASE, projectPath, STORE_BASE, tabPath } from './config';
 import { CREATORS, creatorPath, creatorsOf } from './creators';
+import type { ForumMode } from './forum-mode';
 
 /** Opt in to Store indexing and sitemap inclusion. */
 export const indexed = (storeIndexable: string | undefined) => storeIndexable === '1';
@@ -23,14 +24,15 @@ const newest = (projects: Project[]) =>
 		.at(-1);
 
 /** The Store pages a sitemap lists, unprefixed, each with the day it last changed when known:
- *  the browse page, its mod ports, every project, the creator index, each creator and the forums. */
-export function storePages(projects: Project[]): [path: string, modified?: string][] {
-	return [
+ *  the browse page, its mod ports, every project, the creator index, each creator and any public forum. */
+export function storePages(projects: Project[], forumMode: ForumMode = 'off'): [path: string, modified?: string][] {
+	const pages: [string, string?][] = [
 		[STORE_BASE, newest(projects)],
 		[tabPath('ports'), newest(projects.filter((p) => p.tab === 'ports'))],
 		...projects.map((p): [string, string?] => [projectPath(p.id), newest([p])]),
 		[CREATORS, newest(projects)],
 		...creatorsOf(projects).map((c): [string, string?] => [creatorPath(c.account), newest(c.projects)]),
-		[FORUM_BASE, undefined],
 	];
+	if (forumMode !== 'off') pages.push([FORUM_BASE, undefined]);
+	return pages;
 }

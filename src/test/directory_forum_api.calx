@@ -2,11 +2,13 @@
 module test.directory_forum_api
 
 import directory.routes.{LONG_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, forum_query, route}
+import directory.settings.{ForumMode}
 import directory.sign_in.{store_return}
 import server.i18n.{Locale, directory_forum_forbidden}
 import std.fs.{remove_dir_all, temp_dir}
 import std.http
 import std.http.{Header, Response}
+import std.json
 import std.json.{Json}
 import test.support.directory_uploads.{upload}
 import test.support.directory_web.{ADMIN, ANSWER_MS, DISK_BLOBS, answer as reply_to, h, header, json_of, refused, send, service_settings, sign_in_callback, signed_in, started, write_headers}
@@ -15,6 +17,8 @@ import test.support.fake_github.{FakeGitHub}
 const FORUM: str = "/api/v1/forum"
 
 fn paths() {
+    assert(route("GET", "{FORUM}/status", "/callback") == Route.ForumStatus)
+    assert(route("POST", "{FORUM}/status", "/callback") == Route.WrongMethod("GET"))
     for (path, id) in [(String(FORUM), 0i64), ("{FORUM}/26", 26i64)] {
         let read = route("GET", path, "/callback")
         let write = route("POST", path, "/callback")
@@ -36,9 +40,10 @@ fn paths() {
     }
     let page = forum_query("plugin=sample&kind=question&version=1.0.0&q=Find+me&limit=50&after=here", 0) ?? panic("query")
     assert(page.plugin == "sample" and page.kind == "question" and page.version == "1.0.0" and page.q == "Find me" and page.limit == 50 and page.after == "here")
-    for bad in ["limit=0", "limit=51", "limit=2&limit=3", "limit=+5", "limit=0x5", "owner=admin", "q=a&%71=b"] {
+    for bad in ["limit=0", "limit=51", "limit=2&limit=3", "limit=+5", "limit=0x5", "owner=admin", "q=abc&%71=bcd", "q=", "q=++ab+", "q=你好"] {
         assert(forum_query(String(bad), 0) == none, "query {bad}")
     }
+    assert(forum_query("q=你好家", 0) != none)
     assert(forum_query("plugin=sample", 1) == none)
 }
 
@@ -75,6 +80,13 @@ fn browser(port: u16, who: str) -> List<Header> {
     return write_headers(token, form)
 }
 
+fn status(port: u16, expected: str) {
+    let r = get(port, "/status")
+    assert(r.status == 200)
+    assert(header(r.headers, "Cache-Control") == some(String("no-store")))
+    assert(json_of(r).get(String("mode")) == some(Json.Str(String(expected))))
+}
+
 fn guard(port: u16, author: List<Header>) {
     let (back, state) = sign_in_callback(port, "88", "?return_to=%2Fnb%2Fforums%2F42")
     let redirect = send("GET", port, back, [h("Cookie", "{SIGN_IN_COOKIE}={state}")], [])
@@ -85,7 +97,7 @@ fn guard(port: u16, author: List<Header>) {
     refused(get(port, "?limit=51"), 400, "bad_request", "list too long")
     refused(get(port, "?filter=mine"), 401, "signed_out", "a guest's threads")
     refused(get(port, "?filter=following", [h("Cookie", "{SESSION_COOKIE}=expired")]), 401, "signed_out", "an expired session")
-    for key in ["reported", "hidden"] {
+    for key in ["reported", "hidden", "blocked"] {
         refused(get(port, "?filter={key}", author), 403, "admins_only", "a private queue")
     }
     var off_site = author.copy()
@@ -97,6 +109,10 @@ fn guard(port: u16, author: List<Header>) {
         refused(post(port, tail, off_site, #"{}"#), 403, "cross_site", "another origin")
         refused(post(port, tail, author, "[]"), 400, "bad_request", "only JSON objects")
     }
+    for action in ["block", "hide_all", "lock", "erase_account"] {
+        refused(post(port, "/21", author, #"{"action":"#{action}"}"#), 403, "admins_only", "restricted moderation")
+    }
+    refused(post(port, "", author, #"{"action":"unblock"}"#), 403, "admins_only", "unblock an account")
     refused(post(port, "/21", author, #"{"action":"dismiss","post":21}"#), 403, "admins_only", "dismiss a report")
     refused(post(port, "/21", author, #"{"action":"moderate","post":21,"enabled":true}"#), 403, "admins_only", "hide a thread")
     refused(post(port, "", author, " ".repeat(LONG_BODY_MAX + 1)), 413, "body_too_large", "an oversized post")
@@ -118,6 +134,9 @@ fn comment(port: u16, author: List<Header>) {
     let doc = #"{"kind":"comment","title":"","plugin":"sample","version":"","body":"#{text}","nonce":"comment-1"}"#
     refused(post(port, "", author, doc.replace(text, "{text}家")), 400, "bad_request", "an oversized comment")
     refused(post(port, "", author, doc.replace(#""title":"#, #""developer":true,"title":"#)), 400, "bad_request", "a forged badge")
+    refused(post(port, "", author, doc.replace(text, #"line\n \n\n\nline"#)), 400, "bad_request", "too many blank lines")
+    let lines = String(#"line\n"#).repeat(100)
+    refused(post(port, "", author, doc.replace(text, "{lines}end")), 400, "bad_request", "too many lines")
     var calls = List<http.Request>()
     for _ in 0..2 {
         calls.push(http.request(String("POST"), "http://127.0.0.1:{port}{FORUM}", author.copy(), doc.to_bytes(), ANSWER_MS, 65536, http.Version.Http1, 0))
@@ -129,6 +148,41 @@ fn comment(port: u16, author: List<Header>) {
     let comments = accepted(get(port, "?plugin=sample&kind=comment"))
     assert(comments.pointer(String("/threads/0/body")) == some(Json.Str(edited)))
     assert(comments.pointer(String("/threads/1")) == none)
+}
+
+fn moderation(port: u16, id: i64, answer: i64, author: List<Header>, developer: List<Header>, admin: List<Header>) {
+    let path = "/{id}"
+    changed(post(port, path, admin, #"{"action":"lock","enabled":true}"#))
+    assert(accepted(get(port, path)).pointer(String("/thread/locked")) == some(Json.Bool(true)))
+    refused(post(port, path, author, #"{"action":"reply","nonce":"locked-1","body":"Another question"}"#), 403, "forbidden", "reply while locked")
+    refused(post(port, path, developer, #"{"action":"edit","post":#{answer},"original":"Use /home set base","body":"Other"}"#), 403, "forbidden", "edit while locked")
+    refused(post(port, path, author, #"{"action":"report","post":#{answer}}"#), 400, "bad_request", "report with no reason")
+    let report = #"{"action":"report","post":#{answer},"reason":"Dangerous command"}"#
+    changed(post(port, path, author, report))
+    assert(accepted(post(port, path, author, report)).get(String("changed")) == some(Json.Bool(false)))
+    let events = accepted(send("GET", port, "/api/v1/admin/webhooks", admin, []))
+    let kind = Json.Str(String("forum.reported"))
+    assert(events.pointer(String("/events/0/type")) == some(kind.copy()))
+    assert(events.pointer(String("/events/1/type")) != some(kind))
+    let data = json.parse(#"{"count":1,"plugin":"sample","post":#{answer},"thread":#{id}}"#)!
+    assert(events.pointer(String("/events/0/data")) == some(data), "reports omit private text and identities")
+    changed(post(port, path, admin, #"{"action":"lock","enabled":false}"#))
+    let visible = accepted(get(port, path, developer))
+    for key in ["reported", "hidden", "blocked", "reports", "report_count"] {
+        assert(visible.pointer("/replies/0/{key}") == none)
+    }
+    let details = accepted(get(port, path, [admin[0].copy()]))
+    assert(details.pointer(String("/replies/0/reported")) == some(Json.Bool(true)))
+    assert(details.pointer(String("/replies/0/reports/0/reason")) == some(Json.Str(String("Dangerous command"))))
+    assert(details.pointer(String("/replies/0/reports/0/body")) == some(Json.Str(String("Use /home set base"))))
+    changed(post(port, path, admin, #"{"action":"block","post":#{answer},"enabled":true}"#))
+    assert(accepted(get(port, path, developer)).get(String("viewer_blocked")) == some(Json.Bool(true)))
+    refused(post(port, path, developer, #"{"action":"follow","enabled":false}"#), 403, "forbidden", "blocked account")
+    let blocked = accepted(get(port, "?filter=blocked", admin))
+    assert(blocked.pointer(String("/blocked_accounts/0/account_id")) == some(Json.Str(String("88"))))
+    changed(post(port, "", admin, #"{"action":"unblock","provider":"github","account_id":"88"}"#))
+    assert(accepted(get(port, "?filter=blocked", admin)).pointer(String("/blocked_accounts/0")) == none)
+    assert(accepted(get(port, path, developer)).get(String("viewer_blocked")) == some(Json.Bool(false)))
 }
 
 fn discussion(port: u16, author: List<Header>, developer: List<Header>, admin: List<Header>) -> String {
@@ -166,10 +220,7 @@ fn discussion(port: u16, author: List<Header>, developer: List<Header>, admin: L
     assert(public.pointer(String("/threads/0/solution")) == some(Json.Int(answer)))
     assert(public.pointer(String("/threads/0/voted")) == some(Json.Bool(false)))
     assert(public.pointer(String("/threads/0/following")) == some(Json.Bool(false)))
-    changed(post(port, path, author, #"{"action":"report","post":#{answer}}"#))
-    let visible = accepted(get(port, path, developer))
-    assert(visible.pointer(String("/replies/0/reported")) == none and visible.pointer(String("/replies/0/hidden")) == none)
-    assert(accepted(get(port, path, admin)).pointer(String("/replies/0/reported")) == some(Json.Bool(true)))
+    moderation(port, id, answer, author, developer, admin)
     let queue = accepted(get(port, "?filter=reported", admin))
     assert(queue.pointer(String("/threads/0/id")) == some(Json.Int(id)))
     changed(post(port, path, admin, #"{"action":"dismiss","post":#{answer}}"#))
@@ -185,28 +236,37 @@ fn discussion(port: u16, author: List<Header>, developer: List<Header>, admin: L
 
 fn limits(port: u16) {
     let user = browser(port, "55")
-    for n in 1..21 {
+    for n in 1..6 {
         let doc = #"{"kind":"discussion","area":"guide","plugin":"","version":"","title":"Guide #{n}","body":"Notes","nonce":"guide-post-#{n}"}"#
         _ = created(post(port, "", user, doc))
     }
     _ = created(post(port, "", user, #"{"kind":"discussion","area":"guide","plugin":"","version":"","title":"Guide 1","body":"Notes","nonce":"guide-post-1"}"#))
-    let refused_post = post(port, "", user, #"{"kind":"discussion","area":"guide","plugin":"","version":"","title":"New","body":"Notes","nonce":"guide-post-21"}"#)
-    refused(refused_post, 429, "rate_limited", "an account's 21st change in one minute")
+    let refused_post = post(port, "", user, #"{"kind":"discussion","area":"guide","plugin":"","version":"","title":"New","body":"Notes","nonce":"guide-post-6"}"#)
+    refused(refused_post, 429, "rate_limited", "a new account's sixth post in an hour")
     let wait = i64.parse(header(refused_post.headers, "Retry-After") ?? String()) ?? 0
-    assert(wait > 0 and wait <= 60)
+    assert(wait > 0 and wait <= 3600)
     let first = accepted(get(port, "?area=guide&limit=1"))
     let next = first.get(String("next"))?.as_str() ?? panic("expected a second page")
     let second = accepted(get(port, "?area=guide&limit=1&after={next}"))
-    assert(first.pointer(String("/threads/0/title")) == some(Json.Str(String("Guide 20"))))
-    assert(second.pointer(String("/threads/0/title")) == some(Json.Str(String("Guide 19"))))
+    assert(first.pointer(String("/threads/0/title")) == some(Json.Str(String("Guide 5"))))
+    assert(second.pointer(String("/threads/0/title")) == some(Json.Str(String("Guide 4"))))
 }
 
 pub fn main() {
     paths()
     let dir = temp_dir()!
     let gh = FakeGitHub.start("kid-1")
-    let settings = service_settings(dir.copy(), gh, false, String(DISK_BLOBS))
+    var settings = service_settings(dir.copy(), gh, false, String(DISK_BLOBS))
+    let disabled = started(settings.copy())
+    status(disabled.port, "off")
+    for path in ["", "/19"] {
+        refused(get(disabled.port, String(path)), 404, "not_found", "reading a disabled forum")
+        refused(post(disabled.port, String(path), [], #"{}"#), 404, "not_found", "posting to a disabled forum")
+    }
+    disabled.stop()
+    settings.forum_mode = ForumMode.On
     let svc = started(settings.copy())
+    status(svc.port, "on")
     let author = browser(svc.port, "77")
     let developer = browser(svc.port, "88")
     let admin = browser(svc.port, ADMIN)
@@ -217,10 +277,20 @@ pub fn main() {
     limits(svc.port)
     svc.stop()
 
+    settings.forum_mode = ForumMode.ReadOnly
+    let frozen = started(settings.copy())
+    status(frozen.port, "read_only")
+    assert(accepted(get(frozen.port, path, [developer[0].copy()])).pointer(String("/thread/following")) == some(Json.Bool(true)))
+    refused(post(frozen.port, "", [], #"{}"#), 403, "forum_read_only", "read-only forum refuses new threads")
+    refused(post(frozen.port, path, admin, #"{"action":"lock","enabled":true}"#), 403, "forum_read_only", "read-only forum refuses admin changes")
+    frozen.stop()
+
+    settings.forum_mode = ForumMode.On
     let again = started(settings)
     assert(accepted(get(again.port, path, developer)).pointer(String("/thread/following")) == some(Json.Bool(true)))
     changed(send("POST", again.port, "/api/v1/admin/revoke/{digest}", admin, []))
     refused(get(again.port, path), 404, "not_found", "the plugin is no longer listed")
+    assert(accepted(get(again.port, path, admin)).pointer(String("/thread/archived")) == some(Json.Bool(true)))
     again.stop()
     gh.stop()
     remove_dir_all(dir)!

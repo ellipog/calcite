@@ -6,7 +6,9 @@ import type { Locale } from '@/lib/i18n/config';
 import { FORUM_EN, type ForumDict } from '@/lib/i18n/forum-en';
 import { STORE_EN, type StoreDict } from '@/lib/i18n/store-en';
 import { session, type Session } from '@/lib/store/admin';
+import type { ForumMode } from '@/lib/store/forum-mode';
 import type { Category } from '@/lib/store/listing';
+import { ForumModeContext } from './forum-visibility';
 
 interface StoreData {
 	d: StoreDict;
@@ -24,7 +26,7 @@ const AccountContext = createContext<Session | null | undefined>(undefined);
 /** The header and discussions see the same signed-in account, including while it loads. */
 export const useStoreAccount = () => useContext(AccountContext);
 
-export function StoreProvider({ children, asOf = '1970-01-01', names = {}, forum = FORUM_EN, ...value }: Pick<StoreData, 'd' | 'categories'> & Partial<StoreData> & { children?: ReactNode }) {
+export function StoreProvider({ children, asOf = '1970-01-01', names = {}, forum = FORUM_EN, forumMode = 'off', ...value }: Pick<StoreData, 'd' | 'categories'> & Partial<StoreData> & { forumMode?: ForumMode; children?: ReactNode }) {
 	const [account, setAccount] = useState<Session | null | undefined>(undefined);
 	useEffect(() => {
 		let live = true;
@@ -36,7 +38,9 @@ export function StoreProvider({ children, asOf = '1970-01-01', names = {}, forum
 	}, []);
 	return (
 		<StoreContext.Provider value={{ ...value, forum, asOf, names }}>
-			<AccountContext.Provider value={account}>{children}</AccountContext.Provider>
+			<ForumModeContext.Provider value={forumMode}>
+				<AccountContext.Provider value={account}>{children}</AccountContext.Provider>
+			</ForumModeContext.Provider>
 		</StoreContext.Provider>
 	);
 }
@@ -46,7 +50,8 @@ export function StoreCatalogueData({ children, ...data }: Partial<Pick<StoreData
 	return <StoreContext.Provider value={{ ...store, ...data }}>{children}</StoreContext.Provider>;
 }
 
-export function useStore(): StoreData & { locale: Locale; intl: string; href: (path: string) => string } {
+export function useStore(): StoreData & { forumMode: ForumMode; locale: Locale; intl: string; href: (path: string) => string } {
 	const { locale, intl, href } = useLocale();
-	return { ...useContext(StoreContext), locale, intl, href };
+	const forumMode = useContext(ForumModeContext) ?? 'off';
+	return { ...useContext(StoreContext), forumMode, locale, intl, href };
 }

@@ -59,6 +59,24 @@ To redirect another hostname to the site, such as `www.calcitemc.com`, add its D
 
 Render into a separate checkout/state pair first: rendering also writes the directory's public URL. Add the new apex to the staged TLS allowlist and validate the complete candidate before activation. Probe both names on a private listener using host resolution overrides. At cutover, coordinate the Caddy configuration, apex DNS, directory public URL and GitHub callback `https://calcitemc.com/auth/callback/directory`. Directory sessions remain host-only; old sessions do not carry over. Update the health probe's `monitor.netrc` hostname and verify sign-in and the signed index before retiring the old host's Store routes.
 
+## Forum
+
+Set `STORE_FORUM_MODE` in the state directory's `.env` and run the bootstrap again in the same deployment mode. It writes `directory/config/directory.toml` and restarts the directory. A service restart alone reuses the last rendered file. Both `render` and `deploy` overwrite manual edits to that file.
+
+If you run the directory without the installer, set `mode` under `[forum]` in `directory.toml`, for example `mode = "read_only"`. Restart the directory after changing it.
+
+- `off` is the default, including on upgrades. It removes forum links and plugin discussions from the site and returns HTTP 404 for forum requests. Existing data stays in the directory.
+- `read_only` allows reading and searching. All changes, including moderation and reports, return HTTP 403.
+- `on` allows signed-in users to contribute and accounts in `STORE_ADMINS` to moderate.
+
+Check the active mode with `GET /api/v1/forum/status` on the site hostname. It works in every mode, behind the usual password gate on a private Store. For the gateway and publish smoke tests, set `STORE_FORUM_MODE=on` on the disposable test Store before deploying it.
+
+To stop abuse, block the account or lock the thread against replies and edits. Hiding one post or all posts by an account keeps the text and reports for review. Admins can restore hidden posts individually.
+
+Authors and admins can permanently delete a post, removing its text and report evidence from the live forum. A placeholder keeps replies in context. Admins can also erase an account's entire forum history, including posts, votes, saved threads and reports. This also lifts any forum block on that account.
+
+To receive reports, select **Forum post reported** (`forum.reported`) when adding a destination on the Webhooks tab in Store admin. It is off by default. The event carries the thread and post IDs, report count and plugin ID where applicable. It omits account details, post text and reasons. Sign in as an admin and open **Reports** in the forum to review the reasons and the text as it was reported.
+
 ## Update and rollback
 
 Check out the reviewed revision in the operator checkout and run the bootstrap again with the same mode. When `calx-release.env` names another Calx than the one installed at `/opt/calcite-store-calx`, the bootstrap replaces it first. If the download fails, it stops there and the old one stays. For a private Store on a shared host, install the revision's Caddy snippet first if it changed, as described in [Shared host with an existing Caddy](#shared-host-with-an-existing-caddy). The bootstrap builds revision-tagged images, takes and ships an encrypted backup of the current directory, then starts the new revision. The directory creates or migrates SQLite on startup. There is no separate migration command. Never run two directory writers against the same data. Check health and a known signed download. Watch free space under Docker as well as the data directory.
@@ -90,6 +108,8 @@ The timer runs on the Store's own host, so it can't tell you when that host is d
 ## Backup and restore
 
 The daily timer stops the directory during the local snapshot and restarts it before upload. Run the operator tool with backup to do it manually. Archives contain SQLite, private staging, approved blobs, deployment metadata and directory configuration, including encrypted copies of its credentials. They do not include the root private key, the age identity, Caddy's TLS keys, profile uploads, or the rclone and monitor credentials. Keep the age identity and transport credentials separately. Limit access to plaintext scratch on the VPS and investigate any scratch directory left after a crash before reusing that disk.
+
+Deleting forum data leaves existing backups intact until they expire. Restrict access to local and off-host copies. When restoring, set `STORE_FORUM_MODE=off` in the fresh `.env` before deploying. If the snapshot predates any deletions or account erasures, reapply them with the forum enabled only on an isolated instance. Verify the restored data before reopening the forum.
 
 Use only an archive from the trusted backup destination. Stop the old stack, keep its data aside, and prepare a fresh state directory and .env with init. Point it at the correct project, hosts and backup target. With an authorized copy of the age identity on protected storage, run:
 

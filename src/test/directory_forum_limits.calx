@@ -1,0 +1,187 @@
+/// Exercise rolling limits in SQLite with the same transaction boundaries as forum writes.
+module test.directory_forum_limits
+
+import directory.forum_limits.{body_ok, charge, erase_limits, prepare_limits}
+import directory.live_db.{LiveDb}
+import plugin.directory_handover.{Owner}
+import std.fs.{remove_dir_all, temp_dir}
+import std.sqlite.{Database, Value}
+
+// Cross a minute, hour and day boundary three seconds into the rolling windows.
+const START: i64 = 1727999997
+const HOUR: i64 = 3600
+const DAY: i64 = 86400
+
+fn author(id: i64) -> Owner {
+    return Owner { provider: String("github"), account: "{id}" }
+}
+
+fn open_limits(path: String) -> LiveDb {
+    let db = Database.open(path)!
+    prepare_limits(db)!
+    return LiveDb.of(db, path, false, "")
+}
+
+fn change(db: LiveDb, who: Owner, now: i64, posting: bool = true) -> i64? {
+    db.begin()!
+    let retry = charge(db, who, now, posting)!
+    if retry == none { db.commit_unmended()! } else { db.undo_unmended() }
+    return retry
+}
+
+fn allow(db: LiveDb, who: Owner, now: i64, count: usize, posting: bool = true) {
+    for i in 0..count {
+        if let wait = change(db, who, now, posting) {
+            panic("unexpected wait of {wait}s for account {who.account}, change {i + 1} at {now}")
+        }
+    }
+}
+
+fn new_account(path: String) {
+    let db = open_limits(path)
+    let who = author(1)
+    // Neither a rolled-back first post nor a report makes an account an established author.
+    db.begin()!
+    assert(charge(db, who, START - 8 * DAY, true)! == none)
+    db.undo_unmended()
+    allow(db, who, START - 8 * DAY, 1, false)
+    allow(db, who, START, 15, false)
+    allow(db, who, START, 5)
+    db.close()!
+
+    let again = open_limits(path)
+    assert(change(again, who, START + 5, false) == some(55))
+    assert(change(again, who, START + 5) == some(HOUR - 5))
+    allow(again, who, START + 60, 1, false)
+    assert(change(again, who, START + HOUR - 1) == some(1))
+    for hour in 1i64..4 {
+        allow(again, who, START + hour * HOUR, 5)
+    }
+    // Wait for the daily limit even when the hourly limit is also full.
+    assert(change(again, who, START + 3 * HOUR) == some(DAY - 3 * HOUR))
+    assert(change(again, who, START + DAY - 1) == some(1))
+    allow(again, who, START + DAY, 5)
+    again.close()!
+}
+
+fn established_account(path: String) {
+    let db = open_limits(path)
+    let who = author(2)
+    let week = START + 7 * DAY
+    allow(db, who, START, 1)
+    allow(db, who, week - 60, 5)
+    assert(change(db, who, week - 10) == some(10))
+    db.close()!
+
+    let again = open_limits(path)
+    // The first five still count towards 30/hour and 100/day when the caps rise.
+    allow(again, who, week, 20)
+    allow(again, who, week + 60, 5)
+    assert(change(again, who, week + 60) == some(HOUR - 120))
+    for hour in 1i64..3 {
+        allow(again, who, week + hour * HOUR, 20)
+        allow(again, who, week + hour * HOUR + 60, 10)
+    }
+    allow(again, who, week + 3 * HOUR, 10)
+    assert(change(again, who, week + 3 * HOUR) == some(DAY - 3 * HOUR - 60))
+    allow(again, who, week + DAY - 60, 5)
+    again.close()!
+}
+
+fn forum_burst(path: String) {
+    let db = open_limits(path)
+    for minute in 0i64..10 {
+        let now = START + minute * 60
+        for i in 1i64..5 {
+            allow(db, author(4 * minute + i), now, 5)
+        }
+        let retry = if minute == 9 { HOUR - minute * 60 - 5 } else { 55 }
+        assert(change(db, author(41), now + 5) == some(retry))
+        // Reports still work when the entire forum is at capacity.
+        allow(db, author(41), now + 5, 1, false)
+    }
+    db.close()!
+
+    let again = open_limits(path)
+    assert(change(again, author(41), START + HOUR - 1) == some(1))
+    allow(again, author(41), START + HOUR, 1)
+    // One write after a long idle period sweeps a bounded batch. The remainder can't
+    // block new posts, and disappears as more changes come in.
+    allow(again, author(42), START + 2 * DAY, 1)
+    assert(again.query("SELECT count(*) FROM forum_post_times")! == [[Value.Int(201 - 64 + 1)]])
+    allow(again, author(42), START + 2 * DAY, 3)
+    assert(again.query("SELECT count(*) FROM forum_post_times")! == [[Value.Int(4)]])
+    assert(again.query("SELECT count(*) FROM forum_changes")! == [[Value.Int(4)]])
+    again.close()!
+}
+
+fn erase_account(path: String) {
+    let db = open_limits(path)
+    let who = author(1)
+    allow(db, who, START, 5)
+    allow(db, who, START, 15, false)
+    allow(db, author(2), START, 5)
+    db.begin()!
+    erase_limits(db, who)!
+    db.undo_unmended()
+    assert(change(db, who, START) == some(HOUR))
+    db.begin()!
+    erase_limits(db, who)!
+    db.commit_unmended()!
+    db.close()!
+
+    let again = open_limits(path)
+    for table in ["forum_changes", "forum_post_times", "forum_contributors"] {
+        assert(again.query("SELECT DISTINCT account FROM {table}")! == [[Value.Text(String("2"))]])
+    }
+    assert(change(again, author(2), START) == some(HOUR))
+    allow(again, who, START, 5)
+    again.close()!
+}
+
+fn upgrade(path: String) {
+    let db = Database.open(path)!
+    db.execute_script(#"
+        CREATE TABLE forum_changes(provider TEXT NOT NULL, account TEXT NOT NULL, at INTEGER NOT NULL);
+        CREATE TABLE forum_posts(provider TEXT, account TEXT, created INTEGER);
+        INSERT INTO forum_posts VALUES('github','1',unixepoch()-700000),('github','1',unixepoch()),('','',unixepoch());
+        "#)!
+    let recent = db.query("SELECT max(created) FROM forum_posts")![0][0].as_int()!
+    for _ in 0..20 {
+        _ = db.execute("INSERT INTO forum_changes VALUES('github','1',?)", [Value.Int(recent)])!
+    }
+    prepare_limits(db)!
+    db.close()!
+    let again = open_limits(path)
+    assert(change(again, author(1), recent + 15, false) == some(45))
+    assert(again.query("SELECT count(*) FROM forum_post_times")! == [[Value.Int(1)]])
+    assert(again.query("SELECT first_post FROM forum_contributors")! == again.query("SELECT min(created) FROM forum_posts")!)
+    again.close()!
+}
+
+fn bodies() {
+    assert(body_ok("  first line  \n\n\n  next  \n"))
+    assert(body_ok("\n\n家\n\n"))
+    assert(body_ok("a\r\n\t\r\n\u{3000}\r\nb"))
+    let hundred = "a\n".repeat(99)
+    assert(body_ok("{hundred}b"))
+    assert(not body_ok("{hundred}b\n"))
+    assert(not body_ok("x{"\n".repeat(3999)}"))
+    assert(not body_ok("a\n\n\n\nb"))
+    assert(not body_ok("x\n \t\n\u{a0}\n\u{3000}\ny"))
+    assert(not body_ok("\u{2007}\n\n\t\ntext"))
+    assert(not body_ok("text\n\u{202f}\n \n"))
+    assert(not body_ok("\t\n\u{2002}"))
+}
+
+pub fn main() {
+    bodies()
+    let dir = temp_dir()!
+    new_account("{dir}/new.sqlite")
+    established_account("{dir}/established.sqlite")
+    forum_burst("{dir}/burst.sqlite")
+    erase_account("{dir}/erase.sqlite")
+    upgrade("{dir}/upgrade.sqlite")
+    remove_dir_all(dir)!
+    println("ok")
+}

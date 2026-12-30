@@ -1,17 +1,18 @@
 /// Forum persistence, ownership, visibility and transactional limits in a real catalog.
 module test.directory_forum
 
-import directory.forum.{ForumQuery, ForumRequest, ForumResult}
+import directory.forum.{ForumQuery, ForumRequest, ForumResult, prepare_forum}
 import directory.logins.{Logins}
 import directory.sessions.{ServiceDb}
 import directory.settings.{Account}
 import plugin.directory_handover.{Owner}
 import plugin.directory_review.{Decision}
 import plugin.directory_store.{DirectoryStore, catalog_path}
-import std.fs.{make_dir_all, remove_dir_all, temp_dir}
+import std.bytes.{find}
+import std.fs.{make_dir_all, read as file_bytes, remove_dir_all, temp_dir}
 import std.json
 import std.json.{Json}
-import std.sqlite.{Database}
+import std.sqlite.{Database, Value}
 import test.support.directory_uploads.{NOW, account, admin, key_list, loaded, online, staged, upload}
 
 fn check(good: bool, what: String) {
@@ -83,7 +84,8 @@ fn listings(dir: String) {
     check(at(replies, "/replies/0/author/login") == Json.Str(String("original")) and at(replies, "/replies/0/developer") == Json.Bool(true), "current login and plugin owner")
     check(at(replies, "/thread/developer") == Json.Bool(false), "reader isn't the developer")
     check(count(store, ForumQuery { plugin: String("sample"), version: String("1.0.0"), kind: String("question"), q: String("DØRA") }) == 1, "case-insensitive Norwegian text and combined filters")
-    check(count(store, ForumQuery { q: String("ØR") }) == 1 and count(store, ForumQuery { q: String("\" OR *") }) == 0, "short terms and FTS operators are literal")
+    check(store.forum(ForumRequest { query: ForumQuery { q: String(" ØR ") } })! == ForumResult.Invalid, "no full text scans for short terms")
+    check(count(store, ForumQuery { q: String("\" OR *") }) == 0, "FTS operators are literal")
     check(store.offer_handover(String("sample"), owner, reader, NOW + 2)! and store.accept_handover(String("sample"), reader, signer, NOW + 3)!, "transfer ownership")
     people.set_login(user, String("renamed"))!
     let changed = read(store, topic, ForumQuery {}, none)
@@ -91,6 +93,11 @@ fn listings(dir: String) {
     check(store.revoke(review.sha256, admin(), none, NOW + 4)!, "withdraw publication")
     check(count(store, ForumQuery {}) == 1 and count(store, ForumQuery { plugin: String("sample") }) == 0, "a withdrawn thread disappears from lists")
     check(store.forum(ForumRequest { thread: topic })! == ForumResult.Missing and post(store, reader, topic, String(REPLY)) == ForumResult.Missing, "a withdrawn thread can't be opened or changed")
+    let archived = read(store, topic, ForumQuery {}, some(admin()))
+    check(at(archived, "/thread/archived") == Json.Bool(true) and at(archived, "/replies/0/id") == Json.Int(first), "admins can still retrieve an archived discussion")
+    check(post(store, admin(), topic, String(REPLY)) == ForumResult.Missing, "admins cannot add to an archive")
+    _ = data(post(store, admin(), topic, #"{"action":"moderate","post":#{topic},"enabled":true}"#))
+    check(at(read(store, 0, ForumQuery { filter: String("hidden") }, some(admin())), "/threads/0/archived") == Json.Bool(true), "moderate a withdrawn version")
     store.close()!
     people.close()!
 }
@@ -106,12 +113,12 @@ fn permissions(dir: String) {
     let solve = #"{"action":"solve","post":#{reply},"enabled":true}"#
     let edit = #"{"action":"edit","post":#{reply},"original":"Kjør /home","body":"Try /spawn"}"#
     let hide = #"{"action":"moderate","post":#{reply},"enabled":true}"#
-    let report = #"{"action":"report","post":#{reply}}"#
+    let report = #"{"action":"report","post":#{reply},"reason":"Unwanted link"}"#
     check(post(store, other, topic, solve) == ForumResult.Forbidden, "a reply can't accept itself")
     check(post(store, author, guide, solve) == ForumResult.Missing and post(store, other, guide, edit) == ForumResult.Missing, "a post in another thread can't be changed")
     check(post(store, author, topic, hide) == ForumResult.Forbidden and post(store, other, topic, report) == ForumResult.Forbidden, "author and moderator roles")
     check(store.forum(ForumRequest { admin: true, thread: topic })! == ForumResult.Forbidden, "no anonymous admin")
-    for filter in ["reported", "hidden", "following", "mine"] {
+    for filter in ["reported", "hidden", "blocked", "following", "mine"] {
         check(store.forum(ForumRequest { query: ForumQuery { filter: String(filter) } })! == ForumResult.Forbidden, "private filter {filter}")
     }
     check(post(store, other, topic, #"{"action":"edit","post":#{reply},"body":"No original"}"#) == ForumResult.Invalid, "edits need the original text")
@@ -120,7 +127,8 @@ fn permissions(dir: String) {
     check(id(post(store, other, topic, String(REPLY))) == reply, "replaying the first write keeps the edited answer")
     check(count(store, ForumQuery { q: String("home") }) == 0 and count(store, ForumQuery { q: String("spawn") }) == 1, "replace indexed text on edit")
     _ = data(post(store, author, topic, solve))
-    _ = data(post(store, author, topic, report))
+    let ForumResult.Reported(event) = post(store, author, topic, report) else panic("no report event")
+    check(event.len() == 4 and at(event, "/thread") == Json.Int(topic) and at(event, "/post") == Json.Int(reply) and at(event, "/plugin") == Json.Str(String()) and at(event, "/count") == Json.Int(1), "webhook carries only the target and count")
     check(at(data(post(store, author, topic, report)), "/changed") == Json.Bool(false), "one report per account")
     check(read(store, topic, ForumQuery {}, some(author.copy())).pointer(String("/replies/0/reported")) == none, "reports are private")
     _ = data(post(store, admin(), topic, hide))
@@ -157,17 +165,21 @@ fn limits(dir: String) {
         check(store.forum(ForumRequest { query: ForumQuery { after: String(cursor) } })! == ForumResult.Invalid, "invalid cursor {cursor}")
     }
     let topic = id(post(store, who, 0, question))
-    for n in 1..20 {
+    for n in 1..5 {
         _ = id(post(store, who, topic, #"{"action":"reply","body":"Reply #{n}","nonce":"answer-#{n}"}"#))
+    }
+    for n in 0..15 {
+        let enable = n % 2 == 0
+        _ = data(post(store, who, topic, #"{"action":"follow","enabled":#{enable}}"#))
     }
     store.close()!
     let again = DirectoryStore.open(dir.copy())!
     let late = String(#"{"action":"reply","body":"Delayed","nonce":"answer-20"}"#)
-    check(id(post(again, who, 0, question, NOW + 5)) == topic and post(again, who, topic, late, NOW + 5) == ForumResult.Limited(55), "retries and limits survive restart")
+    check(id(post(again, who, 0, question, NOW + 5)) == topic and post(again, who, topic, late, NOW + 5) == ForumResult.Limited(3595), "retries and limits survive restart")
     check(post(again, who, topic, #"{"action":"vote","enabled":true}"#, NOW + 5) == ForumResult.Limited(55), "a vote over the limit is refused")
     check(at(read(again, topic, ForumQuery {}, none), "/thread/votes") == Json.Int(0), "a refused vote is undone")
-    check(count(again, ForumQuery { q: String("Delayed") }) == 0 and at(read(again, topic, ForumQuery {}, none), "/thread/replies") == Json.Int(19), "limited write leaves no reply, activity change or search result")
-    _ = id(post(again, who, topic, late, NOW + 60))
+    check(count(again, ForumQuery { q: String("Delayed") }) == 0 and at(read(again, topic, ForumQuery {}, none), "/thread/replies") == Json.Int(4), "limited write leaves no reply, activity change or search result")
+    _ = id(post(again, who, topic, late, NOW + 3600))
     again.close()!
 
     // Fail the last statement after saving the post, index and activity. Reopening must see none
@@ -176,17 +188,126 @@ fn limits(dir: String) {
     db.execute_script("CREATE TRIGGER stop_write AFTER UPDATE OF activity ON forum_threads BEGIN SELECT RAISE(ABORT,'test'); END;")!
     db.close()!
     let interrupted = DirectoryStore.open(dir.copy())!
-    let attempt = ForumRequest { actor: some(who), thread: topic, body: some(json.parse(late.replace("Delayed", "Interrupted").replace("20", "21"))!), now: NOW + 100 }
+    let attempt = ForumRequest { actor: some(who), thread: topic, body: some(json.parse(late.replace("Delayed", "Interrupted").replace("20", "21"))!), now: NOW + 3700 }
     check(match interrupted.forum(attempt) { err(_) => true, ok(_) => false }, "last statement failed")
     interrupted.close()!
     let fixed = Database.open(catalog_path(dir.copy()))!
     fixed.execute_script("DROP TRIGGER stop_write;")!
     fixed.close()!
     let restored = DirectoryStore.open(dir.copy())!
-    check(count(restored, ForumQuery { q: String("Interrupted") }) == 0 and at(read(restored, topic, ForumQuery {}, none), "/thread/updated_at") == Json.Int(NOW + 60), "failed transaction is undone")
+    check(count(restored, ForumQuery { q: String("Interrupted") }) == 0 and at(read(restored, topic, ForumQuery {}, none), "/thread/updated_at") == Json.Int(NOW + 3600), "failed transaction is undone")
     _ = id(restored.forum(attempt)!)
     check(count(restored, ForumQuery { q: String("Interrupted") }) == 1, "retry after failure")
     restored.close()!
+}
+
+fn reported(result: ForumResult, count: i64) {
+    let ForumResult.Reported(event) = result else panic("report not accepted: {result}")
+    check(at(event, "/count") == Json.Int(count), "updated report count")
+}
+
+fn moderation(dir: String) {
+    let store = DirectoryStore.open(dir.copy())!
+    let author = account("345")
+    let other = account("678")
+    let original = String(#"{"kind":"question","title":"Issue","body":"Before","nonce":"first-post"}"#)
+    let topic = id(post(store, author, 0, original))
+    let guide = id(post(store, other, 0, String(COMMENT)))
+    let reply = id(post(store, author, guide, String(REPLY)))
+    let lock = #"{"action":"lock","enabled":true}"#
+    let block = #"{"action":"block","post":#{topic},"enabled":true}"#
+    let hide = #"{"action":"hide_all","post":#{topic}}"#
+    let delete = #"{"action":"delete","post":#{topic}}"#
+    let unblock = String(#"{"action":"unblock","provider":"github","account_id":"345"}"#)
+    for doc in [lock.copy(), block.copy(), hide.copy(), delete.copy(), #"{"action":"erase_account","post":#{topic}}"#] {
+        check(post(store, other, topic, doc) == ForumResult.Forbidden, "ordinary account can't moderate")
+    }
+    check(post(store, other, 0, unblock) == ForumResult.Forbidden, "unblocking requires an admin")
+    check(store.forum(ForumRequest { actor: some(admin()), admin: true, admins: [author.copy()], thread: topic, body: some(json.parse(block.copy())!) })! == ForumResult.Forbidden, "an admin can't block another admin")
+    let reason = #"{"action":"report","post":#{topic},"reason":"Not helpful"}"#
+    check(post(store, other, topic, reason.replace("Not helpful", "  ")) == ForumResult.Invalid, "empty report")
+    check(post(store, other, topic, reason.replace("Not helpful", "字".repeat(301))) == ForumResult.Invalid, "report too long")
+    reported(post(store, other, topic, reason), 1)
+    let edit = #"{"action":"edit","post":#{topic},"original":"Before","body":"After"}"#
+    _ = data(post(store, author, topic, edit))
+    _ = data(post(store, admin(), topic, lock))
+    check(post(store, other, topic, String(REPLY)) == ForumResult.Forbidden and post(store, author, topic, edit) == ForumResult.Forbidden, "lock stops replies and edits")
+    reported(post(store, account("901"), topic, reason.replace("Not helpful", "New reason"), NOW + 1), 2)
+    let review = read(store, topic, ForumQuery {}, some(admin()))
+    check(at(review, "/thread/locked") == Json.Bool(true) and at(review, "/thread/report_count") == Json.Int(2), "locked discussions can still be reported")
+    check(at(review, "/thread/reports/1/body") == Json.Str(String("Before")) and at(review, "/thread/reports/1/title") == Json.Str(String("Issue")) and at(review, "/thread/reports/1/reason") == Json.Str(String("Not helpful")), "edits don't change the original evidence")
+    check(at(review, "/thread/reports/0/body") == Json.Str(String("After")), "each reporter sees the post at a different time")
+    let public = read(store, topic, ForumQuery {}, some(other.copy()))
+    check(public.pointer(String("/thread/reports")) == none and public.pointer(String("/thread/report_count")) == none and public.pointer(String("/thread/blocked")) == none and not "{public}".contains("Before"), "readers can't see evidence or other users' blocks")
+    _ = data(post(store, admin(), topic, block))
+    check(at(read(store, topic, ForumQuery {}, some(author.copy())), "/viewer_blocked") == Json.Bool(true), "blocked viewer can read")
+    check(post(store, author, 0, String(COMMENT)) == ForumResult.Forbidden and post(store, author, guide, #"{"action":"vote","enabled":true}"#) == ForumResult.Forbidden, "all writes blocked across threads")
+    _ = data(post(store, admin(), topic, hide))
+    check(store.forum(ForumRequest { thread: topic })! == ForumResult.Missing and at(read(store, guide, ForumQuery {}, none), "/thread/replies") == Json.Int(0), "hide everything by one account")
+    _ = data(post(store, admin(), topic, delete))
+    _ = data(post(store, admin(), guide, #"{"action":"delete","post":#{reply}}"#))
+    let blocks = read(store, 0, ForumQuery { filter: String("blocked") }, some(admin()))
+    check(at(blocks, "/blocked_accounts/0/account_id") == Json.Str(author.account.copy()), "block remains manageable without public posts")
+    _ = data(post(store, admin(), 0, unblock))
+    check(post(store, author, 0, original) == ForumResult.Conflict, "unblocking never replays a deleted post")
+    let next = id(post(store, author, guide, REPLY.replace("answer-1", "answer-2")))
+    _ = data(post(store, admin(), guide, lock))
+    _ = data(post(store, author, guide, #"{"action":"delete","post":#{next}}"#))
+    check(at(read(store, guide, ForumQuery {}, none), "/thread/replies") == Json.Int(0), "authors can delete in a locked thread")
+    store.close()!
+}
+
+fn erasure(dir: String) {
+    let store = DirectoryStore.open(dir.copy())!
+    let author = account("92436812349876")
+    let reader = account("891")
+    let original = String(#"{"kind":"question","title":"redacted-title","body":"redacted-original","nonce":"redacted-nonce"}"#)
+    let topic = id(post(store, author, 0, original))
+    let kept = id(post(store, reader, topic, String(REPLY)))
+    let guide = id(post(store, reader, 0, String(COMMENT)))
+    let removed = id(post(store, author, guide, REPLY.replace("Kjør /home", "redacted-reply")))
+    reported(post(store, reader, topic, #"{"action":"report","post":#{topic},"reason":"redacted-reason"}"#), 1)
+    _ = data(post(store, author, topic, #"{"action":"edit","post":#{topic},"original":"redacted-original","body":"redacted-update"}"#))
+    reported(post(store, author, guide, #"{"action":"report","post":#{guide},"reason":"redacted-report"}"#), 1)
+    for who in [author.copy(), reader.copy()] {
+        _ = data(post(store, who, guide, #"{"action":"vote","enabled":true}"#))
+        _ = data(post(store, who, guide, #"{"action":"follow","enabled":true}"#))
+    }
+    _ = data(post(store, admin(), topic, #"{"action":"block","post":#{topic},"enabled":true}"#))
+    _ = data(post(store, admin(), guide, #"{"action":"erase_account","post":#{removed}}"#))
+    let tombstone = read(store, topic, ForumQuery {}, some(admin()))
+    check(at(tombstone, "/thread/deleted") == Json.Bool(true) and at(tombstone, "/thread/author/account_id") == Json.Str(String()) and at(tombstone, "/thread/author/login") == Json.Str(String()) and at(tombstone, "/thread/title") == Json.Str(String()) and at(tombstone, "/thread/body") == Json.Str(String()), "keep only a placeholder for surviving replies")
+    check(at(tombstone, "/thread/reports").len() == 0 and at(tombstone, "/replies/0/id") == Json.Int(kept), "erase evidence without touching another author's reply")
+    let intact = read(store, guide, ForumQuery {}, some(reader.copy()))
+    check(at(intact, "/thread/votes") == Json.Int(1) and at(intact, "/thread/following") == Json.Bool(true) and at(intact, "/thread/replies") == Json.Int(0), "erase only the selected account's votes, follows and replies")
+    check(count(store, ForumQuery { q: String("redacted") }) == 0, "erased posts disappear from search")
+    store.close()!
+    let bytes = file_bytes(catalog_path(dir.copy()))!
+    for text in ["redacted-", "92436812349876"] {
+        check(find(bytes, text.to_bytes()) == none, "erased strings are not retained in catalog pages: {text}")
+    }
+    let again = DirectoryStore.open(dir.copy())!
+    check(post(again, author, 0, original) == ForumResult.Conflict, "retrying an erased write after a restart cannot bring it back")
+    check(at(read(again, 0, ForumQuery { filter: String("reported") }, some(admin())), "/threads").len() == 0, "no reports by the erased account")
+    _ = data(post(again, reader, topic, #"{"action":"delete","post":#{kept}}"#))
+    check(again.forum(ForumRequest { thread: topic })! == ForumResult.Missing, "drop a tombstone when the last reply goes away")
+    again.close()!
+}
+
+fn migration() {
+    let db = Database.open(":memory:")!
+    db.execute_script(#"
+        CREATE TABLE forum_posts(id INTEGER PRIMARY KEY,thread INTEGER,provider TEXT,account TEXT,nonce TEXT,digest TEXT,body TEXT,created INTEGER,edited INTEGER,hidden INTEGER,UNIQUE(provider,account,nonce));
+        CREATE TABLE forum_threads(id INTEGER PRIMARY KEY,area TEXT,plugin TEXT,version TEXT,kind TEXT,title TEXT,activity INTEGER,solution INTEGER);
+        CREATE TABLE forum_reports(post INTEGER,provider TEXT,account TEXT,at INTEGER,PRIMARY KEY(post,provider,account));
+        INSERT INTO forum_posts VALUES(1,NULL,'github','7','old-nonce','old-digest','Edited since',32,NULL,0);
+        INSERT INTO forum_threads VALUES(1,'general','','','comment','',1,NULL);
+        INSERT INTO forum_reports VALUES(1,'github','8',33);
+        "#)!
+    prepare_forum(db)!
+    prepare_forum(db)!
+    check(db.query("SELECT deleted,locked,reason,forum_reports.body FROM forum_posts JOIN forum_threads USING(id) JOIN forum_reports ON post=id")! == [[Value.Int(0),Value.Int(0),Value.Text(String()),Value.Text(String())]], "older reports survive without manufacturing evidence")
+    db.close()!
 }
 
 pub fn main() {
@@ -194,6 +315,9 @@ pub fn main() {
     listings(dir.copy())
     permissions("{dir}/permissions")
     limits("{dir}/limits")
+    moderation("{dir}/moderation")
+    erasure("{dir}/erasure")
+    migration()
     remove_dir_all(dir)!
     println("ok")
 }

@@ -67,7 +67,8 @@ import directory.blob_log.{BlobLog}
 import directory.blobs.{BlobNote, DiskBlobs, MediaCopy, MediaPlace, MediaType}
 import directory.ci_gate.{FetchedKeys, KEY_SET_BYTES_MAX, KeyRing, KeyStep, key_set, trigger_ok}
 import directory.ci_token.{CiKeys, CiToken, CiTokenProblem, ci_token_problem, official, verify_ci_token}
-import directory.forum.{ForumRequest, ForumResult}
+import directory.forum.{ForumRequest, ForumResult, read_forum as read_forum_page}
+import directory.live_db.{LiveDb}
 import directory.limits.{Inspections, Over, Usage}
 import directory.logins.{Logins}
 import directory.media.{Intake, MediaKind, MediaLimits, MediaRefusal, alt_text}
@@ -80,7 +81,7 @@ import directory.mcp
 import directory.remote_blobs.{Credentials, RemoteBlobs}
 import directory.routes.{FIND_BYTES_MAX, FOUND_MAX, FORM_TOKEN_HEADER, LONG_BODY_MAX, PROJECT_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, account_json, activity_days, activity_json, answer, asking_for_all, bearer, blob, blob_head, blob_headers, body_json, body_problem, credit_login, decision_in, details_json, document, empty_profile, event_in, featured_refusal, field_refusal, focus_in, forced_in, forum_answer, forum_query, found_json, handover_page_of, handovers_json, held_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, named, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, release_json, repositories_in, review_json, route, search_of, same_site, seen_in, too_busy, taken_out_json, upload_json, view_source, wrapped}
 import directory.sessions.{AdminKey, CreatorKey, SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, Session, SweepClock, cookie, set_cookie}
-import directory.settings.{Account, Backend, CiSettings, MediaSettings, Settings, read_credentials, read_settings}
+import directory.settings.{Account, Backend, CiSettings, ForumMode, MediaSettings, Settings, read_credentials, read_settings}
 import directory.sign_timer.{CHANGE_RETRY_SECONDS, SignTimer}
 import directory.sign_in.{SignIn, store_return, token_of, unanswered, user_of}
 import directory.webhooks.{EventKind, LIST_MAX, Saved, WebhookDb, answer_status, delivery_json, event_json, hook_json, project_data, review_data, revoked_data, url_ok}
@@ -91,9 +92,9 @@ import plugin.directory_listing.{field_problem}
 import plugin.directory_members.{Creator}
 import plugin.directory_mcp.{Result as McpResult, Tool, field, projects, take_member, valid_said}
 import plugin.directory_review.{Decision, Review}
-import plugin.directory_store.{CiSource, Credit, CreditResult, DECIDED_MAX, DayCounts, DirectoryStore, FEEDBACK_MAX, FeaturedSet, HandoverPage, HeldPlugin, LISTINGS_MAX, Listed, MediaRow, MediaStaged, PAGE_MAX, ReviewDetails, Source, Staged, StoreError, UploadDraft, feedback_problem, unix_day, Withdrawn}
+import plugin.directory_store.{CiSource, Credit, CreditResult, DECIDED_MAX, DayCounts, DirectoryStore, FEEDBACK_MAX, FeaturedSet, HandoverPage, HeldPlugin, LISTINGS_MAX, Listed, MediaRow, MediaStaged, PAGE_MAX, ReviewDetails, Source, Staged, StoreError, UploadDraft, catalog_path, feedback_problem, unix_day, Withdrawn}
 import plugin.escape.{escaped}
-import server.i18n.{Locale, directory_admins_only, directory_log_admin_mcp, directory_bad_request, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_feedback, directory_listening, directory_log_ci_key_skipped, directory_log_ci_keys, directory_log_error, directory_log_index_reset, directory_log_sign_in, directory_log_sweep_clock_behind, directory_login_shared, directory_login_unknown, directory_media_blocked, directory_media_full, directory_media_off, directory_media_other_kind, directory_media_owner, directory_not_found, directory_owner_changed, directory_project_exists, directory_release_approved, directory_release_decided, directory_release_restaged, directory_release_withdrawn, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_revision_conflict, directory_unchanged, directory_wrong_method}
+import server.i18n.{Locale, directory_admins_only, directory_log_admin_mcp, directory_bad_request, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_feedback, directory_forum_read_only, directory_listening, directory_log_ci_key_skipped, directory_log_ci_keys, directory_log_error, directory_log_index_reset, directory_log_sign_in, directory_log_sweep_clock_behind, directory_login_shared, directory_login_unknown, directory_media_blocked, directory_media_full, directory_media_off, directory_media_other_kind, directory_media_owner, directory_not_found, directory_owner_changed, directory_project_exists, directory_release_approved, directory_release_decided, directory_release_restaged, directory_release_withdrawn, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_revision_conflict, directory_unchanged, directory_wrong_method}
 import std.bytes.{from_base64, hex}
 import std.crypto.{compare_digest, random_bytes}
 import std.env.{args}
@@ -129,6 +130,8 @@ const SIGN_INS_MAX: i64 = 10000
 const SIGN_IN_CALLS_MAX: usize = 32
 // Requests that need no account waiting for the store, past which another is answered busy.
 const PUBLIC_WAITING_MAX: usize = 32
+// Forum pages have their own reader and waiting slots. They cannot fill the catalog writer's queue.
+const FORUM_WAITING_MAX: usize = 32
 // CI uploads waiting for the key set, past which another is answered busy.
 const CI_WAITING_MAX: usize = 32
 // How many reviews or listings a page gives unless it asks for another number.
@@ -644,6 +647,106 @@ impl ImageFetches {
     }
 }
 
+// Only the reader touches these read-only connections. It serializes the response here too,
+// so a large results page cannot hold up the service loop or the writer.
+struct ForumTask {
+    root: String
+    asks: Receiver<(ForumRequest, Locale)>
+    answers: Sender<ForumPage>
+    opened: Sender<String?>
+    waker: Waker
+    log: Locale
+}
+
+enum ForumPage {
+    Ready(Response)
+    Failed(String)
+}
+
+impl Task for ForumTask {
+    fn run(own self) {
+        thread_name("Dir forum")
+        var opened = self.opened
+        let path = catalog_path(self.root)
+        var reader = match LiveDb.open_read(path) {
+            ok(db) => db,
+            err(e) => {
+                opened.send(some("{path}: {e}"))
+                return
+            },
+        }
+        let logins = match Logins.open("{self.root}/service.sqlite") {
+            ok(names) => some(names),
+            err(e) => {
+                if let err(_) = reader.close() {}
+                opened.send(some("{self.root}/service.sqlite: {e}"))
+                return
+            },
+        }
+        opened.send(none)
+        var asks = self.asks
+        var answers = self.answers
+        while let (request, loc) = asks.wait() {
+            reader.mend()
+            answers.send(match read_forum_page(reader, logins, request) {
+                ok(result) => ForumPage.Ready(forum_answer(result, loc)),
+                err(e) => ForumPage.Failed("{e}"),
+            })
+            self.waker.wake()
+        }
+        if let names = logins {
+            if let err(e) = names.close() { eprintln(directory_log_error(self.log, "{e}")) }
+        }
+        if let err(e) = reader.close() { eprintln(directory_log_error(self.log, "{e}")) }
+    }
+}
+
+struct ForumWait {
+    at: Parked
+    request: ForumRequest
+}
+
+// Keep the bounded FIFO on the service loop. Only its head is handed to the reader, so
+// shutting down need not wait for a backlog of searches and no ticket lookup is needed.
+struct ForumReader {
+    asks: Sender<(ForumRequest, Locale)>
+    answers: Receiver<ForumPage>
+    thread: Thread
+    waiting: List<ForumWait> = List<ForumWait>()
+}
+
+impl ForumReader {
+    fn start(root: own String, waker: Waker, log: Locale) -> ForumReader ! String {
+        let asks = Receiver<(ForumRequest, Locale)>()
+        let to = asks.sender()
+        let answers = Receiver<ForumPage>()
+        var opened = Receiver<String?>()
+        let thread = unsafe { Thread.spawn(ForumTask { root: root, asks: asks, answers: answers.sender(), opened: opened.sender(), waker: waker, log: log }) }
+        if let why = opened.wait() ?? some(String("the forum reader stopped")) {
+            thread.join()
+            fail why
+        }
+        return ForumReader { asks: to, answers: answers, thread: thread }
+    }
+
+    fn send_first(mut self) {
+        self.asks.send((self.waiting[0].request.copy(), self.waiting[0].at.loc))
+    }
+
+    fn next(mut self) -> (Parked, ForumPage)? {
+        let reply = self.answers.next() else return none
+        let done = self.waiting.remove(0)
+        if not self.waiting.is_empty() { self.send_first() }
+        return some((done.at, reply))
+    }
+
+    fn stop(own self) -> List<ForumWait> {
+        self.asks.close()
+        self.thread.join()
+        return self.waiting
+    }
+}
+
 struct StoreTask {
     root: String
     blobs: Backend
@@ -976,6 +1079,7 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, ask: own St
             }
         },
         StoreAsk.Forum(t, request) => match store.forum(request) {
+            ok(ForumResult.Reported(data)) => [StoreAnswer.Event(EventKind.ForumReported, data), StoreAnswer.Changed(t, some(true))],
             ok(result) => [StoreAnswer.Forum(t, result)],
             err(e) => [failed(t, e)],
         },
@@ -1769,6 +1873,7 @@ struct Loop {
     store_asks: Sender<StoreAsk>
     store_answers: Receiver<StoreAnswer>
     store_thread: Thread
+    forum_reader: ForumReader? = none
     // What the store notes about its blobs, and the log's lines about them.
     blob_notes: Receiver<BlobNote>
     blob_log: BlobLog
@@ -1937,6 +2042,15 @@ impl Loop {
             hooks: hooks,
         }
         l.signed(first, unix_now())
+        if l.settings.forum_mode != ForumMode.Off {
+            match ForumReader.start(l.settings.store.copy(), waker, l.log) {
+                ok(reader) => l.forum_reader = some(reader),
+                err(e) => {
+                    l.close()
+                    fail e
+                },
+            }
+        }
         // A stop between the catalog's change and the upload log's leaves an upload counted that was
         // rejected, withdrawn or removed. Asked before any request is taken, so an upload of the same
         // bytes is logged after the answer.
@@ -1970,6 +2084,16 @@ impl Loop {
             }
             let now = unix_now()
             self.store_done(now)
+            let completed = if let reader = mut self.forum_reader { reader.next() } else { none }
+            if let (at, page) = completed {
+                match page {
+                    ForumPage.Ready(reply) => self.send(at, reply),
+                    ForumPage.Failed(why) => {
+                        self.note(why)
+                        self.unavailable(at)
+                    },
+                }
+            }
             while let note = self.blob_notes.next() {
                 if let line = self.blob_log.line(self.log, note, now) { eprintln(line) }
             }
@@ -2007,6 +2131,13 @@ impl Loop {
             h.stop()
         }
         l.store_asks.send(StoreAsk.Stop)
+        if let reader = l.forum_reader.take() {
+            var waiting = reader.stop()
+            while not waiting.is_empty() {
+                let w = waiting.remove(0)
+                l.unavailable(w.at)
+            }
+        }
         while not l.uploads.is_empty() {
             let u = l.uploads.remove(0)
             u.thread.join()
@@ -2142,6 +2273,22 @@ impl Loop {
         self.send(at, too_busy(loc))
     }
 
+    // Enforce the operator's switch before accepting a body or asking for a session.
+    fn forum_denied(self, r: Route, loc: Locale) -> Response? {
+        match r {
+            Route.Forum(_) | Route.PostForum(_) => {
+                if self.settings.forum_mode == ForumMode.Off {
+                    return some(refusal(404, "not_found", directory_not_found(loc)))
+                }
+                if r.writes() and self.settings.forum_mode == ForumMode.ReadOnly {
+                    return some(refusal(403, "forum_read_only", directory_forum_read_only(loc)))
+                }
+            },
+            _ => {},
+        }
+        return none
+    }
+
     // A request whose body hasn't been read: refused if it would be whatever the body says, else
     // its body read, up to what its route takes. `take` has it next, and checks it again, as a key
     // may have been revoked while the body came.
@@ -2149,10 +2296,14 @@ impl Loop {
         let r = route(req.method.copy(), req.path.copy(), self.callback.copy())
         let loc = locale_of(req.header(String("Accept-Language")))
         let at = Parked { req: req, loc: loc }
+        if let denied = self.forum_denied(r, loc) {
+            self.send(at, denied)
+            return
+        }
         match r {
             Route.Unknown | Route.WrongMethod(_) => self.take(at.req, now),
             // Routes for everyone, whose bodies are short.
-            Route.Keys | Route.IndexDoc | Route.Blob(_) | Route.Listings | Route.Listing(_) | Route.Search | Route.Forum(_) | Route.CountView(_) | Route.CountSave(_) | Route.Publisher(_, _) | Route.Handovers(_) | Route.SignIn | Route.Callback | Route.Featured => self.read_body(at, LONG_BODY_MAX),
+            Route.Keys | Route.IndexDoc | Route.Blob(_) | Route.Listings | Route.Listing(_) | Route.Search | Route.ForumStatus | Route.Forum(_) | Route.CountView(_) | Route.CountSave(_) | Route.Publisher(_, _) | Route.Handovers(_) | Route.SignIn | Route.Callback | Route.Featured => self.read_body(at, LONG_BODY_MAX),
             Route.CiUpload => self.ci_upload(at, false, now),
             Route.Mcp => {
                 match self.key_holder(at.req, loc, now) {
@@ -2395,6 +2546,10 @@ impl Loop {
         let loc = locale_of(req.header(String("Accept-Language")))
         let r = route(req.method.copy(), req.path.copy(), self.callback.copy())
         let at = Parked { req: req, loc: loc }
+        if let denied = self.forum_denied(r, loc) {
+            self.send(at, denied)
+            return
+        }
         if public_wait(r) and self.waiting.len() >= PUBLIC_WAITING_MAX {
             self.busy(at)
             return
@@ -2435,6 +2590,14 @@ impl Loop {
                 let t = self.ticket()
                 self.store_asks.send(StoreAsk.Listing(t, id.copy(), now))
                 self.park(t, at, Then.Listing(id))
+            },
+            Route.ForumStatus => {
+                let mode = match self.settings.forum_mode {
+                    ForumMode.Off => "off",
+                    ForumMode.ReadOnly => "read_only",
+                    ForumMode.On => "on",
+                }
+                self.send(at, answer(200, wrapped("mode", Json.Str(String(mode)))))
             },
             Route.Forum(thread) => self.read_forum(at, thread, now),
             Route.Search => {
@@ -2514,7 +2677,7 @@ impl Loop {
         }
         let loc = at.loc
         let admin = if let s = session { self.settings.is_admin(s.account.copy()) } else { false }
-        if (query.filter == "reported" or query.filter == "hidden") and not admin {
+        if (query.filter == "reported" or query.filter == "hidden" or query.filter == "blocked") and not admin {
             self.send(at, refusal(403, "admins_only", directory_admins_only(loc)))
             return
         }
@@ -2523,13 +2686,18 @@ impl Loop {
             return
         }
         let actor = if let s = session { some(owner_of(s.account)) } else { none }
-        self.forum(at, ForumRequest { actor: actor, admin: admin, thread: thread, query: query, now: now })
-    }
-
-    fn forum(mut self, at: own Parked, request: own ForumRequest) {
-        let t = self.ticket()
-        self.store_asks.send(StoreAsk.Forum(t, request))
-        self.park(t, at, Then.Plain)
+        let full = if let r = self.forum_reader { r.waiting.len() >= FORUM_WAITING_MAX } else { false }
+        if full {
+            self.busy(at)
+            return
+        }
+        let reader = mut self.forum_reader else {
+            self.unavailable(at)
+            return
+        }
+        let request = ForumRequest { actor: actor, admin: admin, thread: thread, query: query, now: now }
+        reader.waiting.push(ForumWait { at: at, request: request })
+        if reader.waiting.len() == 1 { reader.send_first() }
     }
 
     // Waits for the store's answer to the ask with ticket `t`, then does `then` with it.
@@ -2874,11 +3042,20 @@ impl Loop {
                     return
                 }
                 let action = field(body, "action")
-                if (action == "moderate" or action == "dismiss") and not admin {
+                let restricted = match action {
+                    "moderate" | "dismiss" | "block" | "unblock" | "hide_all" | "lock" | "erase_account" => true,
+                    _ => false,
+                }
+                if restricted and not admin {
                     self.send(at, refusal(403, "admins_only", directory_admins_only(loc)))
                     return
                 }
-                self.forum(at, ForumRequest { actor: some(owner_of(session.account)), admin: admin, thread: thread, body: some(body), now: now })
+                var admins: List<Owner> = []
+                for account in self.settings.admins { admins.push(owner_of(account)) }
+                let request = ForumRequest { actor: some(owner_of(session.account)), admin: admin, admins: admins, thread: thread, body: some(body), now: now }
+                let ticket = self.ticket()
+                self.store_asks.send(StoreAsk.Forum(ticket, request))
+                self.park(ticket, at, Then.Plain)
             },
             Route.SignOut => {
                 if let err(e) = self.db.end_session(token) {
@@ -4499,7 +4676,6 @@ fn public_wait(r: Route) -> bool {
         Route.Listings => true,
         Route.Listing(_) => true,
         Route.Search => true,
-        Route.Forum(_) => true,
         Route.CountView(_) => true,
         Route.CountSave(_) => true,
         Route.Publisher(_, _) => true,
