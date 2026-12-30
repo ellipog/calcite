@@ -47,6 +47,80 @@ In normalen Regionsereignissen, Aufgaben, die einem Spieler folgen, und Regionsb
 
 Findet der Server die Entität nicht, erhältst du `stale_handle`. Liegt sie in einer anderen Region, erhältst du `out_of_region`.
 
+## Chunk-Zugriff und Entitätsabfragen {#chunk-access-and-entity-queries}
+
+Ab API 1.154 prüft `ctx.region_owns_chunks(world, min_x, min_z, max_x, max_z)` alle Chunks zwischen den beiden Ecken einschließlich der Grenzen. Bei vertauschten Grenzen, mehr als 1024 Chunks oder einem Chunk außerhalb des `i32`-Bereichs für Blockkoordinaten erhältst du `bad_argument`. Ein veraltetes Welt-Handle ergibt `stale_handle`.
+
+Eine Region liefert nur dann wahr, wenn sie alle Chunks besitzt. Vorübergehend an diesen Aufruf verliehene Chunks zählen mit. Für einen gültigen Bereich ergibt sie im Serverkontext mit `whole_world` wahr, im globalen und im Live-Kontext falsch. Sie nennt keinen Besitzer und garantiert weder geladene Chunks noch Schreibrechte oder späteren Zugriff.
+
+In `calcite.regions` prüfen `owns_chunk`, `owns_block` und `owns_location` ein Quadrat mit einem Radius von 0 bis 15 Chunks. Der Standardwert ist 0. `owns_entity` gibt bei `out_of_region` falsch zurück und reicht andere Fehler weiter.
+
+`ctx.entities_in_box_filtered(world, box, filter)` verwendet eine `BlockBox` und einen `Filter`, den dieses Plugin beim letzten Laden registriert hat. Positionsprüfung, Momentaufnahme und Reihenfolge entsprechen `entities_in_box`. Der Filter erweitert den Zugriff nicht.
+
+Die SDK-Funktionen `entities` und `nearest` akzeptieren einen optionalen Filter. Sie prüfen die genaue Position in einer `Aabb` einschließlich der unteren und ausschließlich der oberen Grenzen. `nearest` nimmt einen `Vec3`-Punkt und behält bei gleichem Abstand den ersten Treffer. Jede Achse braucht eine positive Länge und der Punkt endliche Koordinaten.
+
+`count_in_block` liefert außerhalb der Region `none` und für einen zugänglichen Block ohne Treffer `some(0)`.
+
+```calx
+import calcite.{AbiError, BlockPos, Filter, RegionCtx, World}
+import calcite.geometry.{block_bounds}
+import calcite.regions.{entities, owns_block}
+
+pub fn count_in_block(ctx: RegionCtx, world: World, at: BlockPos, wanted: Filter) -> usize? ! AbiError {
+    if not (try owns_block(ctx, world, at)) { return none }
+    let matches = try entities(ctx, world, block_bounds(at), filter: some(wanted))
+    return some(matches.len())
+}
+```
+
+## Angriffswaffen {#attack-weapons}
+
+Verwende `AttackWeapon.read(ctx, entity)` in einer Region oder mit `whole_world`. Für einen Spieler übergib das Ergebnis von `ctx.player_entity(player)`. In einer Live-Instanz verwendest du `AttackWeapon.live(ctx, entity)` (`live_entity_weapon`). Der Aufruf liest den aktuellen Stapel. Vorgemerkte Änderungen werden erst mit ihrer Übernahme wirksam.
+
+Das Feld `source` hat den Typ `WeaponSource`. Bei Spielern hat die Hand, die gerade zusticht, Vorrang. Danach folgen der laufende Wirbelangriff und schließlich die Haupthand. Auch mit einem Gegenstand in der Hand kann ein Spieler einen unbewaffneten Wirbelangriff ausführen. Kreaturen und Rüstungsständer verwenden die Haupthand. Das optionale Feld `item` ist eine unabhängige Kopie vom Typ `ItemEdit`. Änderungen daran lassen die Entität unberührt.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.weapons.{AttackWeapon, SavedLauncher}
+
+pub fn saved_crossbow(ctx: RegionCtx, arrow: Entity) -> ItemEdit? ! AbiError {
+    let hit = try AttackWeapon.read(ctx, arrow)
+    if let SavedLauncher.Crossbow = hit.saved_launcher() { return hit.item.copy() }
+    return none
+}
+```
+
+Pfeile und Spektralpfeile speichern die Waffe getrennt vom aufhebbaren Gegenstand. `saved_launcher()` erkennt Bogen und Armbrust an der gespeicherten ID und behält andere IDs als `SavedLauncher.Other(id)` bei. Ein Befehl kann den Stapel setzen und Treffer können die Waffe verschleißen, bis sie zerbricht. Die ID allein verrät nicht, wie der Pfeil abgeschossen wurde. Dreizack, Schneeball und Eiskugel verwenden jeweils ihren eigenen Stapel. Das SDK behält unbekannte Quellen als `WeaponSource.Other(name)` bei. Feuerwerksraketen haben keinen Waffenplatz.
+
+## Gegenstand in Benutzung {#active-item-use}
+
+`ActiveUse.read(ctx, entity)` liest den Gegenstand, den ein Spieler, ein lebender Mob oder ein Rüstungsständer bei der letzten Aktualisierung benutzt hat. `ActiveUse.player(ctx, player)` ermittelt die Entität über `player_entity`. Beide rufen `entity_active_item` in einem `RegionCtx` oder `ServerCtx` auf. Der Callback braucht Zugriff auf die lokale Entität. Eine weitere Berechtigung ist nicht nötig. In einem `LiveCtx` nutzt `ActiveUse.live(ctx, entity)` den Aufruf `live_entity_active_item` mit der Berechtigung `live`.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.active_items.{ActiveUse}
+
+pub fn using_player_item(ctx: RegionCtx, player: Player) -> String? ! AbiError {
+    let active = try ActiveUse.player(ctx, player) else return none
+    return some("{active.item.item_id()} {active.elapsed()}/{active.duration}")
+}
+```
+
+Die Abfrage ändert nichts und lässt ausstehende Änderungen an Slots außer Acht. Ist kein Gegenstand in Benutzung oder kein nutzbarer Stapel vorhanden, ist das unbenannte NBT-Compound leer und das Ergebnis lautet `none`. Sonst ist `hand` ein Int (`HAND_MAIN` = 0 oder `HAND_OFF` = 1) und `item` ein Compound, das als eigene `ItemEdit`-Kopie gelesen wird. Am Stapel kannst du `item_id()` und `amount()` abfragen.
+
+`duration`, `remaining` und das optionale Feld `block_delay` geben die Zeit in Ticks als Int mit Vorzeichen an. Nur `remaining` darf negativ sein. `elapsed()` berechnet die Differenz von `duration` und `remaining` in `i64`. Nur Spieler können eine Verzögerung vor dem Blocken haben. Die Berechnung berücksichtigt Standardwerte, Überschreibungen und entfernte Komponenten. `blocking()` liefert true, wenn die Verzögerung vorliegt und abgelaufen ist. Treffer oder Schaden lassen sich daraus nicht vorhersagen. Bei Spielern ist `duration` die Dauer vom Beginn der Benutzung. Bei Mobs wird sie aus dem Stapel berechnet, den sie gerade benutzen.
+
+Die Abfrage schlägt fehl, wenn das Handle veraltet ist, die Entität nicht zu den Lebewesen gehört, die Bindung fehlt, die Region falsch ist oder die Antwort 1 MiB überschreitet. In `entity_land` und `mob_item_damage` lässt sich der Mob des Ereignisses selbst nicht abfragen, das ergibt `wrong_phase`.
+
+## Steuerung von Entitäten {#actor-controls}
+
+In einem `LiveCtx` ruft `ActorControls.read(ctx, entity)` aus `calcite.actor_controls` mit der Berechtigung `live` die Funktion `live_actor_controls` auf. Das Ergebnis enthält immer `horizontal_collision` und `vertical_collision`. Fehlen Gelände- oder Blockdaten, ist `climbing` gleich `none`. Die Abfrage fordert keine Chunks an.
+
+Bei Spielern enthält `source` die Variante `ControlSource.Player` mit den zuletzt gemeldeten Tasten in `PlayerKeys`. Die Bits in `input_flags` entsprechen `forward()` (1), `backward()` (2), `left()` (4), `right()` (8), `jump()` (16), `sneak()` (32) und `sprint()` (64). Links zählt bei `sideways_axis()` positiv, vorwärts bei `forward_axis()`. Gegenrichtungen heben sich auf. Die Abfrage leitet für Spieler weder den Drehwinkel noch eine Eingabe nach oben ab.
+
+Bei Mobs und Rüstungsständern liefert `ControlSource.Mob` ein `MobControls` mit `body_yaw`, `sideways`, `upward`, `forward` und `jumping`. Die Abfrage misst keine Wegstrecke und sagt keine Bewegung voraus. Sie schlägt fehl, wenn das Handle veraltet ist, die Entität nicht lokal verfügbar ist oder kein Lebewesen ist oder die Antwort 1024 Byte überschreitet.
+
 ## Fallengelassene Gegenstände {#dropped-items}
 
 Verwende `calcite.dropped_items` für ein `minecraft:item` in einer Region oder mit `whole_world`. Die beiden optionalen UUIDs haben unterschiedliche Aufgaben. `owner` beschränkt das Aufheben auf einen Spieler. `thrower` hält fest, wer den Gegenstand geworfen hat. `ready_for` prüft nur Besitzer und Wartezeit. Auch die Bindung des Stapels, Schutzregeln, Ereignisse und Platz im Inventar spielen eine Rolle. Trichter ignorieren Besitzer und Wartezeit, Mobs ignorieren den Besitzer.
@@ -120,6 +194,7 @@ Jeder Aufruf, dem du eine Entität übergibst, kann auch mit `stale_handle` fehl
 | Aufruf | Wirkung | Fehler |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Liest den Zustand der Entität wie oben beschrieben. | `stale_handle`, `out_of_region`. |
+| `entity_weapon(entity)` | Liest die aktuelle Quelle und den optionalen Stapel. | `out_of_region`, `bad_argument` bei anderen Typen, `unsupported` oder `wrong_phase` bei fehlendem Zugriff auf die Ansicht, `budget_exceeded` über 1 MiB. Ist die Entität einem anderen Thread zugewiesen, liefert der Aufruf `conflict`. |
 | `entities_in_box(world, box)` | Liefert zuerst die Spieler in der Reihenfolge ihres Beitritts, dann alle übrigen Entitäten nach Entitäts-ID sortiert. | `out_of_region`, wenn mindestens ein Chunk des Bereichs außerhalb der Region liegt. `bad_argument` bei vertauschten Grenzen oder mehr als 1024 Chunks. `stale_handle`, wenn die Welt nicht geladen ist. |
 | `entity_filter(spec)` | Liefert den Filter für die Angaben in `spec`, einem NBT-Compound mit den optionalen Schlüsseln `types`, `type_tag` und `category`. Dasselbe `spec` ergibt immer denselben Filter. [`@entity_filter`](events.md#entity-filters) ruft die Funktion auf. | `bad_argument` bei einem unbekannten Schlüssel, einer unbekannten Kategorie oder einem Wert vom falschen Typ. `bad_layout`, wenn die Bytes kein NBT-Compound ergeben. `budget_exceeded` bei mehr als 64 Filtern in einem Plugin. `not_found` nach dem Laden für einen Filter, den das Plugin nie erstellt hat. |
 | `entity_matches(entity, filter)` | Gibt an, ob eine Entität, auch ein Spieler, einem Filter entspricht. | `bad_handle` oder `stale_handle` bei einem Filter, der nicht dem Plugin gehört. `out_of_region`. |
@@ -258,6 +333,43 @@ Der Mob befolgt eine Anweisung einmal, bei seinem nächsten KI-Schritt. Seine ei
 Eine Anweisung verfällt, wenn der Mob in seinem nächsten Zug keinen KI-Schritt ausführt, etwa mit `NoAI`, oder wenn sein Chunk keine Entitäten tickt. Solange `/tick freeze` aktiv ist, wartet sie. Was kein Mob ist, ergibt `unsupported`, ebenso ein Enderdrache und ein Mannequin. Ein Mob in einer anderen Region ergibt `out_of_region`. Welche Ziele ein Mob annimmt und was `mob_attack` treffen kann, ist wie bei der [Mob-KI](providers.md#mob-ai).
 
 ## Ausrüstung von Kreaturen {#mob-equipment}
+
+`WornEquipment.read` liest die Ausrüstung eines Lebewesens außer Spielern, auch von Rüstungsständern und Schaufensterpuppen. Verwende bei einer Live-Instanz `live`. Die Gegenstände sind Kopien. `ItemEquipment.read` berücksichtigt Änderungen am Stapel. `ItemEquipment.defaults(ctx, id)` liefert die Vorgaben eines neuen Gegenstands. Ohne Vorgabe wählt `preferred_slot()` die Haupthand. Das Beispiel zählt passende Modifikatoren, auch ausgeblendete. Die Anzahl gibt keinen Rüstungswert an. Die Liste zeigt auch Modifikatoren, die nicht wirken: Ein späterer mit demselben Attribut und derselben ID ersetzt einen früheren, und ein zerbrochener Gegenstand wendet keinen an.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{ItemEquipment, Slot, WornEquipment}
+
+pub fn boot_modifiers(ctx: RegionCtx, entity: Entity) -> usize ! AbiError {
+    let gear = try WornEquipment.read(ctx, entity)
+    let boots = try gear.item(ctx, Slot.Feet) else return 0
+    let stats = try ItemEquipment.read(ctx, boots)
+    return stats.for_attribute("minecraft:armor", some(Slot.Feet)).len()
+}
+```
+
+Mit `ModifierEdits` änderst du mehrere Modifikatoren an einer unabhängigen Kopie vom Typ `ItemEdit`. Das Beispiel entfernt einen früheren Rüstungsbonus, falls vorhanden, und fügt auf dem Platz für die Füße einen Rüstungspunkt hinzu. Ist `trail:boots` für `armor` schon vorhanden, schlägt die Änderung fehl. Um das Inventar zu ändern, schreibst du den Gegenstand separat zurück.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.equipment.{EquipmentModifier, ModifierDisplay, ModifierEdits}
+import calcite.items.{ItemEdit, Modifier}
+
+pub fn upgrade_boot_bonus(ctx: RegionCtx, item: mut ItemEdit) -> bool ! AbiError {
+    let bonus = Modifier { attribute: "armor", id: "trail:boots", amount: 1.0, slot: "feet" }
+    let edits = ModifierEdits {
+        remove: [(String("armor"), String("trail:old_boots"))],
+        insert: [EquipmentModifier { modifier: bonus, display: ModifierDisplay.Default }],
+    }
+    return try edits.apply(ctx, mut item)
+}
+```
+
+Das Paar aus Attribut und Modifikator-ID kennzeichnet einen Eintrag. Namen ohne Namensraum und Namen mit führendem `:` verwenden `minecraft`. Verschiedene Attribute können dieselbe ID verwenden. `insert` hängt neue Einträge in der angegebenen Reihenfolge an. `update` erfordert ein vorhandenes Paar und ändert Betrag, Operation und Ausrüstungsplatz. Darstellung und Listenposition bleiben erhalten. `ItemEdit.modifier` fügt weiterhin einen einzelnen Eintrag hinzu oder aktualisiert ihn.
+
+`remove` nimmt Paare entgegen. `remove_slots` entfernt jeden Eintrag vollständig, der für einen der gewählten Plätze gilt. `any` umfasst alle Plätze, `hand` beide Hände und `armor` auch den Körper, ausgenommen den Sattel. Andere Einträge behalten ihre Reihenfolge. Einzelne Änderungen scheitern bei doppelten Paaren, beim Aktualisieren eines gleichzeitig über den Platz entfernten Eintrags oder bei unbekannten Feldern in einem ausstehenden Eintrag oder seiner Darstellung. Verwende `replace` allein, um eine geordnete Liste festzulegen, Duplikate zu bereinigen oder mit `some([])` alle Modifikatoren zu entfernen. Für die Darstellung stehen `Default`, `Hidden` und `Override(Tag)` mit eigenem, auf Wunsch formatiertem Text zur Wahl.
+
+`apply` prüft zuerst den gesamten bearbeiteten Gegenstand. Bei einem Fehler bleiben die bisherigen Änderungen erhalten. Nur wenn sich die wirksame Liste ändert, erhältst du true. Eine leere Änderung, eine Entfernung ohne Treffer oder eine gleichwertige Liste ergibt false und lässt geerbte Werte und ausstehende Änderungen unangetastet.
 
 `MobEquipment.read(ctx, mob)` erfasst die gespeicherte Ausrüstung einer Kreatur und die Grundchancen, mit denen sie diese fallen lässt. Verwende `RegionCtx` oder `ServerCtx` mit `whole_world`. Die Entitätsdaten dürfen höchstens 1 MiB groß sein. Für Spieler, Rüstungsständer und Schaufensterpuppen gibt es diese Würfe nicht. `occupied()` listet die belegten Plätze in Spielreihenfolge auf, zuerst die Hände, dann die Rüstung von den Füßen bis zum Kopf, Körperpanzer und Sattel. `item(ctx, slot)` liefert eine unabhängige Kopie des Gegenstands oder `none`.
 

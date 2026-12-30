@@ -324,6 +324,29 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 
 Befehle, Strukturen und Gegenstände können ohne Rückfrage NBT-Daten in eine Blockentität schreiben. `block_entity_data` meldet das und liefert die Daten nach 24 Byte für Welt, Position und Zustand. Normalerweise folgt der Aufruf auf `place`. Bei `/setblock` und `/fill` mit `strict` entfällt jedoch `place`. Übernimm daher auch hier Blockentitäten, die du noch nicht kennst.
 
+### Spawner {#spawners}
+
+Ab API 1.158 liest du einen geladenen Monsterspawner mit `LiveSpawner.read` (`live_spawner`) und eine geladene Spawner-Lore mit `read_cart` (`live_cart_spawner`). `player_in_range` prüft, ob ein Spieler die Bedingungen erfüllt. `spawner_blocks_work` gibt die Spielregel getrennt an. Das Beispiel verlängert eine kurze Restzeit auf 200 Ticks. Ein ausstehender Reset bleibt erhalten.
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, World}
+import calcite.spawners.{LiveSpawner}
+
+pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    var spawner = try LiveSpawner.read(ctx, world, pos)
+    if spawner.settings.delay >= 0 and spawner.settings.delay < 200 {
+        spawner.settings.delay = 200
+    }
+    return try spawner.edit(ctx, world, pos)
+}
+```
+
+Verwende `edit` (`live_spawner_edit`) oder `edit_cart` (`live_cart_spawner_edit`) für dasselbe Ziel. Beide senden nur geänderte Zahlenwerte und geben false zurück, wenn sich nichts ändert. Hast du `next_spawn` oder `potentials` geändert, schlägt `edit` mit `bad_argument` fehl.
+
+`LiveSpawner.reset` (`live_spawner_reset`) und `reset_cart` (`live_cart_spawner_reset`) setzen die Wartezeit sofort. Bei mindestens einem positiven Gewicht wird der nächste Spawn ausgelost. Der Reset sendet Ereignis 1 ohne Spawnversuch. Verhindert ein Schutz die Änderung oder den Reset, liefert der Aufruf `conflict`. Auch eine Lore, die eine andere Region tickt, liefert `conflict`, selbst beim Lesen. Ist das Ziel nicht geladen oder kein Spawner, kommt `not_found`.
+
+`LiveTrialSpawner.read` (`live_trial_spawner`) gibt nur Lesezugriff auf den Prüfungsspawner. `normal` und `ominous` enthalten jeweils die geltenden Regeln in `rules`, ihre Herkunft in `source` und den gegebenenfalls gespeicherten Schlüssel in `key`. Bei `TrialSource.Missing` hat ein Neuladen den Eintrag entfernt, während der Block geladen war, und es gelten die Ersatzregeln. Ein Name, den es beim Laden des Blocks nicht gab, erscheint als `Default`. Spätere Versionen können weitere Quellen hinzufügen, die als `Other` erscheinen. `can_spawn` prüft nur Schwierigkeitsgrad und Spielregeln. Alle drei Lesezugriffe ergeben bei mehr als 1 MiB Daten `budget_exceeded`.
+
 ## Entitäten {#entities}
 
 | Funktion | Wirkung |
@@ -332,6 +355,7 @@ Befehle, Strukturen und Gegenstände können ohne Rückfrage NBT-Daten in eine B
 | `live_entity_by_uuid`, `live_entity_numbered` | Suchen eine Entität anhand ihrer UUID oder der Netzwerk-ID aus einem Clientpaket. |
 | `live_player_hook`, `live_hook_pull` | Suche den Haken des Spielers und ziehe an der Leine, ohne sie einzuholen. Ohne Fang ergibt das false. |
 | `live_hook_retrieve` | Hole diesen Wurf mit der Angel in Hand 0 oder 1 ein. Der Aufruf verarbeitet den Fang und gibt den Haltbarkeitsverlust zurück. Wende die Abnutzung bei Bedarf selbst an. Es wird nie neu ausgeworfen. Dabei wird kein Geräusch abgespielt. |
+| `live_projectile_state`, `live_arrow_edit`, `live_projectile_can_hit` | Lies ein Projektil aus, ändere einen Pfeil direkt oder prüfe ein mögliches Ziel. |
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Erzeugen eine Entität, lassen einen Stapel fallen oder entfernen eine Entität. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Platzieren eine Entität, bewegen sie so weit, wie Blöcke es zulassen, setzen ihre Geschwindigkeit oder bringen sie in eine andere Welt. |
 | `live_entity_set` | Setzt über `LIVE_FIELD_*` einen Zahlenwert der Entität, etwa Lebenspunkte in halben Herzen, Brenndauer in Ticks oder Fallstrecke in Blöcken. |
@@ -339,6 +363,7 @@ Befehle, Strukturen und Gegenstände können ohne Rückfrage NBT-Daten in eine B
 | `live_entity_read`, `live_entity_write` | Lesen die gespeicherten Daten aus oder führen sie wie `/data` mit neuen Daten zusammen. Langsamer als die übrigen Funktionen. |
 | `live_entity_kept`, `live_entity_keep` | Lesen und schreiben eigene Daten des Plugins, die zusammen mit einer beliebigen Entität gespeichert werden. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Fügen Schaden zu, lösen die Folgen eines Angriffs aus, verleihen oder entfernen einen Effekt, senden ein Entitätsereignis an Clients oder lassen die Entität den Arm schwingen. |
+| `live_entity_sounds` | `EntitySounds.read(ctx, who)` in `calcite.sounds` liest auch bei stummgeschalteten Entitäten die eingestellten Geräusche. Gib die Schadensart als letztes Argument an, um das Verletzungsgeräusch zu ermitteln. `fall(5)` wählt das Geräusch eines schweren Sturzes. |
 | `live_entity_hurt_animation` | Zeigt den Treffer sofort ohne Schaden. Die Argumente sind dieselben wie bei `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Steuern das Reiten und liefern Informationen zu Reitern und Sitzpositionen. |
 | `live_raider`, `live_raider_join`, `live_raider_leave` | Vor der Verwendung der Überfall-ID `raid_status` prüfen. Vor einem Wechsel erst den bisherigen Überfall verlassen. Mit false bei `live_raider_leave` holt ein naher Überfall den Angreifer nicht zurück. Eine Schutzregel beim Angreifer oder im Zentrum des Überfalls kann die Änderung verhindern. |
@@ -347,7 +372,41 @@ Befehle, Strukturen und Gegenstände können ohne Rückfrage NBT-Daten in eine B
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Betreffen den Begrenzungsquader, einen Block, den die Entität durchquert, und die Wirkung der Blöcke, in denen sie sich befindet. |
 | `live_entity_watch` | Fordert `entity_load`, `entity_unload` und `entity_tick` für Vanilla-Entitäten eines bestimmten Typs oder `item_come` an. |
 | `live_watchers` | Listet die Spieler auf, die die Entität sehen. |
-| `live_collide`, `live_clip` | Ermitteln, wie weit sich ein Quader bewegen kann und worauf eine Linie trifft. |
+| `live_collide`, `live_clip`, `live_clip_hits` | Ermitteln, wie weit sich ein Quader bewegen kann und worauf eine Linie trifft. |
+
+`live_clip` liefert weiterhin einen einzelnen `LiveHit`. `live_clip_hits` liefert für jeden Treffer einen `LiveRayHit` mit `fluid` gleich 0 für einen Block oder 1 für eine Flüssigkeit. Eine Zelle kann beide Treffer liefern, den näheren zuerst. Bei genau gleichem Abstand kommt der Block zuerst. Ohne Flüssigkeiten bleiben die Blocktreffer unverändert. Die Endpunkte bleiben fest, nicht verfügbare Zellen werden übersprungen.
+
+`Ray.directed` nimmt Startpunkt, Richtung ungleich null und eine endliche Reichweite in Blöcken entgegen. `Ray.first_block` übergibt jeden Block- oder Flüssigkeitstreffer als `LiveRayHit` an deinen Filter und liefert den ersten passenden Treffer als `LiveRayHit?`. Das Beispiel `first_water` ignoriert Blöcke, auch Wände.
+
+`Ray.first` prüft auch die Boxen, die `live_entities` für die Maske liefert. Beide Listen werden vor den Filtern gelesen. Liegt der Start in einer Entitätsbox, ist der Treffer der Startpunkt ohne Seite. Eine Linie der Länge null hat kein Ziel. Mit `padding` von 0 bis 4096 erweiterst du nur die Entitätsboxen.
+
+Das Ergebnis kann `RayTarget.Block(LiveRayHit)`, `RayTarget.Fluid(LiveRayHit)` oder `RayTarget.Entity` sein. Eine Entität hat nur Vorrang, wenn sie um mehr als `1e-7` Blöcke näher liegt als der akzeptierte Block- oder Flüssigkeitstreffer. Schließe bei einem Strahl aus den Augen eines Spielers diesen Spieler aus, wie in `aim`.
+
+`inside` ist 1, wenn die Form den Punkt bei einem Tausendstel der ursprünglichen Strecke enthält. Dieser Punkt bleibt im Ergebnis. Nur für den Vergleich der Entfernungen setzt `Ray.first` diesen Treffer auf Abstand null, wenn der Start in der getroffenen Zelle liegt. Die unteren Grenzen gehören zur Zelle, die oberen nicht.
+
+```calx
+import calcite.{AbiError, LIVE_CLIP_FLUID_WATER, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_PLAYERS, LiveCtx, LiveRayHit, Player, Vec3, World}
+import calcite.rays.{Ray, RayTarget}
+
+pub fn first_water(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    return try ray.first_block(ctx, world, |hit| hit.fluid == 1)
+}
+
+pub fn aim(ctx: LiveCtx, player: Player, look: Vec3) -> RayTarget? ! AbiError {
+    let me = try ctx.live_player(player)
+    let eye = Vec3 { x: me.x, y: me.eye_y, z: me.z }
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    let kinds = LIVE_ENTITIES_LIVING | LIVE_ENTITIES_PLAYERS
+    return try ray.first(ctx, World { raw: me.world }, kinds, |_| true, |other| other.entity != me.entity)
+}
+```
+
+`source` gibt den Lautstärkeregler aus `SoundSource` an. Ein Zombie hat einen eigenen Laut für `step`. Fehlt `step`, prüfe `step_from_block`. Bei einem Spieler ist der Wert `true`, also bestimmt der Block unter den Füßen das Geräusch. Bei einer Biene ist er `false`, denn sie hat kein gewöhnliches Schrittgeräusch. Nur Mobs haben `volume` und `ambient_interval`. Das Intervall wird in Ticks angegeben. Eine Schaufensterpuppe hat keines der beiden Felder.
+
+`ambient` hängt vom aktuellen Zustand der Entität ab. Ein Ertrunkener im Wasser liefert `minecraft:entity.drowned.ambient_water`. Würde das Spiel einen Laut zufällig auswählen, liefert die Abfrage den üblichen Laut. Sie ändert keinen Zustand und zieht keine Zufallszahlen. Ein Skelettpferd liefert `minecraft:entity.skeleton_horse.swim` für `swim`. Ein gültiges Körperteil des Drachen hat die allgemeinen Schwimm- und Platschgeräusche, aber keine Rufe des Drachen.
 
 Ab API 1.130 gibt `ctx.live_entity_get(e, LIVE_FIELD_AIR_DRAG)` den Anteil der vertikalen Geschwindigkeit an, der in der Luft erhalten bleibt. `LIVE_FIELD_DEFAULT_GRAVITY` ist in Blöcken pro Tick zum Quadrat angegeben und enthält aktuelle Attributmodifikatoren. Eine Lore hat 0,04, im Wasser 0,005, und Tintenfische haben immer 0,08. `LIVE_FIELD_GRAVITY` ist dieselbe Zahl oder 0, solange die Schwerkraft abgeschaltet ist. Diese schreibgeschützten Werte gelten vor Effekten wie sanftem Fall. Die nächste Geschwindigkeit lässt sich daraus allein nicht ableiten.
 
@@ -370,6 +429,33 @@ Handles bleiben gültig, solange die Entität in ihrer Welt bleibt. Wechselt sie
 
 Mit `entity_dismount` kann das Plugin festlegen, wo ein Reiter beim Absteigen landet. Antworte mit einem `Vec3` oder lass die Antwort leer, um dem Server die Wahl zu überlassen. `entity_seen` erhältst du nur für Entitäten, für die du bei `live_entity_spawn_data` die Option `when_seen` angegeben hast. Antworte mit den Nutzdaten für den jeweiligen Spieler. Der Server sendet Entitäten eines Plugin-Typs erst nach `entity_load` an die Clients. So kommen alle dort gesetzten Werte rechtzeitig an, auch bei einer mit `/summon` erzeugten Entität.
 
+### Projektile {#projectiles}
+
+Verwende `calcite.projectiles` in einer nativen Instanz mit der Berechtigung `live`. `ProjectileState.read` liefert die Familie, die optionale Besitzer-UUID und die Flugflags. Eine Familie, die ein späterer Server hinzufügt, kommt als `Other` mit ihrer Nummer. Die Besitzer-UUID kann aus lauter Nullen bestehen. Nicht anwendbare Felder liefern `none`. Zähler mit Vorzeichen behalten den gespeicherten Wert. Bei Pfeilen und Dreizacken zählt `grounded_ticks` die Ticks bis zum Verschwinden. Der Zähler kann zurückgesetzt werden.
+
+Dieses Beispiel erhöht die Leuchtdauer eines Spektralpfeils auf 120 Ticks, wenn er das Ziel jetzt treffen kann. Die Änderung bleibt am Pfeil, auch wenn er später ein anderes Ziel trifft.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.projectiles.{ArrowEdit, ProjectileState}
+
+pub fn prepare_spectral_arrow(ctx: LiveCtx, projectile: Entity, target: Entity) -> bool ! AbiError {
+    let state = try ProjectileState.read(ctx, projectile)
+    let ticks = state.glow_ticks else return false
+    if ticks >= 120 { return false }
+    let allowed = try ProjectileState.can_hit(ctx, projectile, target)
+    if not allowed { return false }
+    let edit = ArrowEdit { glow_ticks: some(120) }
+    return try edit.apply(ctx, projectile)
+}
+```
+
+`ProjectileState.can_hit` prüft Besitzer, Fahrzeug, Team, bisherige Kontakte und Drachenteile. Der Aufruf löst weder einen Treffer noch ein Ereignis aus und erteilt keine Berechtigung. Reichweite, Schutz und Schaden werden separat geprüft. `projectile_hit_entity` stellt weiterhin eine Trefferanfrage in die Warteschlange.
+
+Verwende `ArrowEdit` für normale Pfeile und Spektralpfeile. Setze mindestens ein Feld. `pickup` akzeptiert 0 (nie), 1 (erlaubt) oder 2 (nur im Kreativmodus). `critical` ist ein Wahrheitswert, `pierce` liegt zwischen 0 und 127 und `base_damage` muss eine endliche Zahl von 0 bis einschließlich 2147483647 sein. Nur Spektralpfeile akzeptieren `glow_ticks` mit einem Mindestwert von 0.
+
+`apply` prüft die gesamte Änderung und bewahrt Bewegung und bisherige Kontakte. Die Methode gibt bei Änderungen true und bei gleichwertigen Werten false zurück. Ein späterer Pluginfehler macht die Änderung nicht rückgängig. Ein ungültiges Handle ergibt `bad_handle`, eine verschwundene Entität `stale_handle` und eine nicht lokale Entität oder eine in einer anderen Welt `out_of_region`. Ein falscher Typ oder eine ungültige Änderung ergibt `bad_argument`, eine pausierte Kontaktverarbeitung `conflict`.
+
 ## Spieler {#players}
 
 | Funktion | Wirkung |
@@ -379,6 +465,7 @@ Mit `entity_dismount` kann das Plugin festlegen, wo ein Reiter beim Absteigen la
 | `live_player_cooldown`, `live_player_using` | Betreffen die Abklingzeit eines Gegenstands und das Gedrückthalten der Benutzen-Taste. |
 | `live_player_stack_cooldown` | Die Gruppe des Stapels aus `use_cooldown` oder die ID des Gegenstands, falls die Gruppe fehlt. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Erfüllen ein Fortschrittskriterium, erhöhen eine Statistik oder lesen sie aus. |
+| `live_player_stat_edit` | Eine Statistik korrigieren, ohne Punkte zu ändern. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Prüfen, ob Spawnschutz, Weltgrenze und Schutzregeln anderer Plugins einem Spieler auch offline erlauben, einen Block zu ändern, und ob sein Spielmodus das zulässt. |
 | `live_guarded` | Prüft, ob die Schutzregeln anderer Plugins dem Plugin selbst Änderungen an einer Position erlauben. |
 
@@ -408,6 +495,20 @@ pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! Ab
 `named` nimmt eine kurze ID oder eine ID mit Namensraum an. Für eingebaute Zähler geht nur der Name, etwa `StatisticKind.Custom.named("jump")`. Der Server prüft den Namen bei jedem Lesen oder Erhöhen. Ein unbekannter Name ergibt `not_found`. Eine bekannte Statistik beginnt bei null.
 
 `award` addiert standardmäßig eins. Bei null oder einem negativen Betrag meldet es `bad_argument`. Der Server begrenzt den Zähler auf `2147483647` und aktualisiert die passenden Scoreboard-Ziele wie gewohnt.
+
+`set_count`, `increase` und `decrease` korrigieren den Zähler und liefern den neuen Wert. Der optionale Vergleichswert berücksichtigt bereits in diesem Tick verdiente Zuwächse. Bei einer Abweichung ergibt sich `conflict`. Zum Addieren oder Subtrahieren ist eine positive Zahl nötig. Ein Ergebnis außerhalb von 0 bis 2147483647 ergibt `bad_argument`. Bei beiden Fehlern bleibt der Wert unverändert.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.statistics.{StatisticKind}
+
+pub fn undo_jump(ctx: LiveCtx, player: Player, displayed: i32) -> i32 ! AbiError {
+    let jumps = StatisticKind.Custom.named("jump")
+    return try jumps.decrease(ctx, player, expected: some(displayed))
+}
+```
+
+`add_objective` erstellt ein Scoreboard-Ziel für eine eingebaute Statistik. `none` verwendet den Standardtitel. Ein vorhandenes Ziel bleibt unverändert und der Aufruf liefert `false`. Vergabe und Zurücksetzen wirken sich auf die Punkte aus. Korrekturen lassen sie unverändert. Es kann zu einer anderen Statistik gehören. Ein neues Ziel bleibt bestehen, wenn das Plugin entfernt wird. Nimm deshalb die ID des Plugins in den Namen auf.
 
 ## Behälter und Stapel {#containers-and-stacks}
 
@@ -493,6 +594,8 @@ Für beides brauchst du `modded_clients`. Der Server sendet die Nutzdaten nach E
 | `live_portal_exit` | Ermittelt das Ziel eines Netherportals. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Verwalten die Ziele und Punktestände der Anzeigetafel. |
 | `live_score_triggerable`, `live_score_set_triggerable` | Prüfe oder erlaube die einmalige Nutzung von `/trigger`. Beim Freigeben wird ein fehlender Punktestand mit 0 angelegt. Wert, Anzeigename und Zahlenformat eines bestehenden Punktestands bleiben erhalten. Ein erfolgreicher Befehl sperrt ihn wieder. |
+| `live_team`, `live_team_of`, `live_team_entry` | Ein Team nach Name oder Eintrag suchen oder den Scoreboard-Eintrag einer Entität ermitteln. |
+| `live_team_members`, `live_team_edit`, `live_team_move` | Mitglieder auflisten, Einstellungen ändern oder mehrere Einträge gemeinsam verschieben. |
 | `live_objective`, `live_objective_edit` | Liest oder ändert ein Ziel der Hauptanzeigetafel. |
 | `live_score`, `live_score_edit`, `live_score_reset` | Liest, ändert oder entfernt den Punktestand eines Eintrags. |
 | `live_text_resolve` | Setzt Punktestände, Selektoren und NBT-Daten in einen Text ein. |
@@ -501,6 +604,35 @@ Für beides brauchst du `modded_clients`. Der Server sendet die Nutzdaten nach E
 Ab API 1.97 kann eine Vibration mit `live_particles` einer bewegten Entität folgen. Setze `destination` auf `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` mit ihrer UUID und `arrival_in_ticks` auf eine positive ganze Zahl. Sie führt zu den Füßen. Mit `y_offset` in `destination` kannst du eine Höhe darüber angeben, zum Beispiel 1.62 für die Augen eines stehenden Spielers. Das Ziel muss in dieser Welt sein. Auch mit `far` oder `only` sehen nur Spieler, die das Ziel verfolgen, und der Zielspieler selbst das Partikel.
 
 Für `live_portal_exit` muss der Server unter Umständen Chunks laden. Während eines Aufrufs ist das nicht möglich. Beim ersten Versuch erhältst du dann `conflict`. Ab dem Ende dieses Ticks liefert derselbe Aufruf 100 Ticks lang das Ergebnis. Merke dir daher die Anfrage und wiederhole sie im nächsten Tick.
+
+### Scoreboard-Teams {#scoreboard-teams}
+
+Die Live-Aufrufe arbeiten mit bestehenden Teams. Du kannst ihre Änderungen sofort lesen. Gewöhnliche Aufrufe zum Erstellen, Entfernen oder Formatieren eines Teams oder zum Zuweisen eines Spielers bleiben in der Warteschlange.
+
+`LiveTeam.named` sucht nach dem genauen Namen. `LiveTeam.of` liefert `none` für einen Eintrag ohne Team. Der direkte Aufruf `live_team_of` liefert dann null Bytes. Der Schlüssel `key` verbindet den Namen mit einer positiven Seriennummer. Hole nach einem Serverneustart oder nach dem Neuerstellen des Teams einen neuen Schlüssel.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.teams.{LiveTeam, TeamEdit, move_members}
+
+pub fn move_to_team(ctx: LiveCtx, holder: String, name: String) -> i32 ! AbiError {
+    let target = try LiveTeam.named(ctx, name)
+    let current = try LiveTeam.of(ctx, holder)
+    let source = if let team = current { some(team.key.copy()) } else { none }
+    return try move_members(ctx, [holder.copy()], source, some(target.key.copy()))
+}
+
+pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
+    let team = try LiveTeam.named(ctx, name)
+    return try team.key.edit(ctx, TeamEdit { friendly_fire: some(false) })
+}
+```
+
+`key.members(ctx)` liest die vollständige Mitgliederliste. `key.edit` behält ausgelassene Einstellungen bei und gibt nur bei einer Änderung true zurück.
+
+`move_members` prüft alle 1 bis 256 verschiedenen Einträge vor dem Verschieben. Übergib `none` als Ausgangsteam für Einträge ohne Team oder als Zielteam zum Verlassen. Eine abweichende Teamzugehörigkeit oder Seriennummer ergibt `conflict`.
+
+Teamnamen dürfen bis zu 128 UTF-8-Bytes lang sein, Einträge bis zu 1.024. Eine Momentaufnahme oder Änderung darf bis zu 256 KiB umfassen. Die Mitgliederliste darf höchstens 4.096 Einträge enthalten. Für jede Liste gilt eine Grenze von 1 MiB. Eine Überschreitung ergibt `budget_exceeded`. Größere Teams lassen sich weiterhin ändern und können Mitglieder aufnehmen, solange Name, Einstellungen und Mitglieder zusammen höchstens 1 MiB belegen.
 
 ### Blockeffekte {#block-effects}
 
@@ -610,11 +742,12 @@ Für das natürliche Spawnen fügst du `SpawnRule`-Einträge zu `spawn_condition
 
 In einem Live-Aufruf kannst du auch Funktionen aus dem regionalen und globalen Gültigkeitsbereich verwenden, die an keine bestimmte Region gebunden sind. Dazu gehören `log`, `id_resolve`, `player_send`, `data_read` und `data_write`, `task_schedule`, `message_send`, `async_file`, `custom_payload_send` und weitere. Sie funktionieren unabhängig vom Aufenthaltsort des Spielers und erfordern dieselben Berechtigungen wie sonst. Ihre Änderungen werden erst nach Ende des Aufrufs wirksam. Schlägt er fehl, entfallen sie ganz.
 
-Für die folgenden Funktionen musst du in Live-Aufrufen die jeweilige Live-Variante verwenden.
+Diese regulären Funktionen sind in einem Live-Callback nicht verfügbar.
 
-| Reguläre Funktion | Fehler | Live-Variante |
+| Reguläre Funktion | Fehler | Alternative |
 | --- | --- | --- |
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
+| `block_conditions` | `out_of_region` | Rufe die Funktion im Regions- oder Serverkontext auf. |
 | `entity_spawn` und weitere Aufrufe für Entitäten einer Region | `wrong_phase` oder `unsupported` | `live_entity_spawn` und weitere |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
 | `player_teleport_request` | `wrong_phase` | `live_entity_place` |
@@ -660,7 +793,7 @@ Dafür muss `part_call` den Aufruftyp `CALL_KIND_ASYNC` weiterleiten. Verwendet 
 | Arbeitsspeicher | `plugin-heap-mb` (standardmäßig 256 MiB) oder der pluginspezifische Wert `heap-mb` in `plugins/capabilities.toml`, maximal 1024 MiB. Darin liegt alles, was die Instanz während ihrer Laufzeit im Speicher hält. |
 | Protokoll | 128 Zeilen oder 64 KiB pro Aufruf. |
 | `live_blocks_read` | 4096 Blöcke. |
-| `live_clip` | 4096 Blöcke pro Achse. |
+| `live_clip`, `live_clip_hits` | 4096 Blöcke pro Achse. |
 | `live_collide`, `live_entity_move`, `live_entity_box` | Der Quader und sein Bewegungsweg dürfen zusammen höchstens 33.554.432 Blöcke abdecken. Pro Achse darf der Weg höchstens 1000 Blöcke lang sein. |
 | `live_tick_schedule` | 72000 Ticks. |
 | Positionen | Vom Mittelpunkt aus 30.000.000 Blöcke entlang der x- und z-Achse und 20.000.000 entlang der y-Achse. |

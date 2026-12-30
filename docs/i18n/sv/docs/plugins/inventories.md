@@ -117,6 +117,10 @@ I ett regionåteranrop skickar du den aktuella platsen från `inventory_get` til
 
 `change` granskar patchen. `component` läser det gällande värdet. `unset` döljer ett standardvärde, `reset` återställer det och `copy_component` för över ett beräknat värde. Använd `set` för varje sparad komponent som dess codec godtar. `Tool`-regler avgör hastighet och drops var för sig i ordning. `modifier` ersätter ett par av attribut och id. `on_consume` lägger till en effekt.
 
+Från API 1.142 ger `components(ctx)` ([`item_defaults`](api/inventory.md#item_defaults)) alla gällande värden, även de ärvda. `item_defaults` returnerar `wrong_phase` i `on_load` både när pluginen läses in första gången och när den läses in på nytt. `changed_keys()` listar bara ändringar, även borttagningar. `overridden` kontrollerar om värdet avviker från standardvärdet.
+
+`with_changes` kopierar valda ändringar till en ny stack och kontrollerar hela resultatet. Filtret får fullständiga ID:n. Om du väljer `minecraft:enchantments` eller `minecraft:stored_enchantments` kopieras även den komponentens inaktiva förtrollningar. `matches_without` bortser från de angivna komponenterna och från antalet om det sista argumentet är `true`. Om listan innehåller en okänd komponent returnerar `matches_without` felet `not_found`. Föremålstypen och inaktiva förtrollningar räknas alltid.
+
 `parry` sätter den vanliga maximala räckvidden till fyra block och halverar skadan från träffar som uppfyller villkoren när spelaren blockerar. Ett föremål utan `attack_range` använder spelarens `entity_interaction_range`. Efter `parry` använder det komponentens värden, med en marginal på 0.3 runt entiteten och en räckvidd på 5 i kreativt läge. `read` tar med ärvda värden och returnerar `none` om komponenten saknas. `set` ersätter bara den komponenten. Alla matchande regler i `damage_reductions` tillämpas i ordning. En tom lista blockerar ingen skada. Använd ett `RegistrySet` med `REGISTRY_DAMAGE_TYPE` för `types` eller `bypassed_by`, `BlockingWear` för slitage på föremålet och `SoundEvent` för ljud.
 
 `put_data` och `put_tag` lagrar klientvisad `custom_data` med namnrymd. Lita aldrig på den för laddningar eller ägarskap. En privat komponent stannar på servern och kan läsas av andra serverpluginer.
@@ -124,6 +128,26 @@ I ett regionåteranrop skickar du den aktuella platsen från `inventory_get` til
 Bind en stapel med `edit.bind_to(ctx, owner)`, där `owner` är spelarens UUID. Läs bindningen med `edit.bound_to(ctx)` eller ta bort den med `edit.unbind(ctx)`. Spara den ändrade stapeln. UUID:t syns i `minecraft:custom_data` under `calcite:soulbound`. Äldre servrar utan stöd behandlar det som vanliga data.
 
 Ägaren kan flytta föremålet och bära det som utrustning men kan inte kasta det eller lägga det i en kista. Ett bundet block kan inte placeras. En bunden båt, gruvvagn, ett rustningsställ eller en tavla kan det, och blir ett vanligt föremål när det förstörs. Ägaren behåller det vid dödsfall även med försvinnandets förbannelse. Begränsningen gäller också påsar och lådor som innehåller föremålet. Trattar kan inte flytta det. Föremålet kan fortfarande slitas eller förbrukas. Operatörer och insticksprogram med skrivåtkomst kan ersätta eller ta bort det.
+
+### Verktygstips och modelldata {#tooltips-and-model-data}
+
+Exemplet döljer förtrollningarna i verktygstipset och ersätter `strings` med en lista som bara innehåller `reward`. Resurspaketet måste använda värdet för att föremålets utseende ska ändras. `mark_reward` returnerar en separat stack utan att ändra inventariet.
+
+```calx
+import calcite.{RegionCtx, AbiError}
+import calcite.items.{edit_item, TooltipEdit, ModelDataEdit}
+
+pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    _ = try item.edit_tooltip(ctx, TooltipEdit { hide: [String("enchantments")] })
+    _ = try item.edit_model_data(ctx, ModelDataEdit { strings: some([String("reward")]) })
+    return try item.build(ctx)
+}
+```
+
+Anropa `item.current_tooltip(ctx)` och använd `.hides(name)` på resultatet för att se om en komponent finns i listan över dolda komponenter, oavsett hur `hide_tooltip` är inställt. Samma komponent får inte stå i både `hide` och `show`, även om du använder olika namn som `enchantments` och `minecraft:enchantments`.
+
+`item.current_model_data(ctx)` läser de modelldata som gäller. Bara de listor du anger ersätts. Använd `[]` för att tömma en kanal. De övriga kanalerna behåller sina värden i samma ordning. Ange nya färger som 24-bitars RGB. Om inga värden ändras förblir saknade, borttagna och ärvda komponenter oförändrade.
 
 ### Beskrivning per betraktare {#lore-per-viewer}
 
@@ -255,6 +279,28 @@ pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? 
 
 Skapa en stjärna med `FireworkExplosion` och välj en form med `FireworkShape`. Listorna `colors` och `fade_colors` behåller heltal med tecken, upprepningar och ordning. Ange `has_trail` och `has_twinkle` oberoende av varandra. En raket kan ha upp till 256 effekter. Värdet för `flight_duration` är mellan 0 och 255. En vanlig raket ärver 1. En tom `Fireworks`-komponent använder 0.
 
+## Spara platser i en behållare {#saving-container-slots}
+
+Skicka `Items`-listan från en enskild blockentitet till `ItemSlots.read_items`. Kodeken omvandlar numeriska platsnummer till heltal. Om `Slot` saknas används 0. Bara de 8 lägsta bitarna räknas, så `-1b` betyder plats 255. För `minecraft:container` kräver `ItemSlots.read_container` ett numeriskt `slot` och ett nästlat `item`. Ange kapaciteten (0–256) varje gång så att tomma platser i slutet finns kvar. Båda läsarna avvisar felaktiga poster, dubbla platsnummer och index utanför intervallet. Hela listan måste hålla sig inom gränserna på 2 MiB för föremåls-NBT.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_slots.{ItemSlots}
+import calcite.items.{new_item}
+import std.nbt.{Tag}
+
+pub fn packed(ctx: RegionCtx, items: Tag) -> List<u8> ! AbiError {
+    let slots = try ItemSlots.read_items(ctx, 27, items)
+    var box = try new_item("shulker_box")
+    try box.set("container", try slots.container(ctx))
+    return try box.build(ctx)
+}
+```
+
+Börja med `ItemSlots.empty(size)` eller en sparad lista. `get(slot)` ger en kopia eller `none`. Båda läsarna behåller det sparade antalet om det ligger mellan 1 och 99, även om föremålstypens nuvarande stapelgräns är lägre. Kontrollera stapeln med `build(ctx)` innan du skriver den. `set(ctx, slot, stack)` kontrollerar först den nya stacken. Skicka `none` för att tömma platsen. `items(ctx)` och `container(ctx)` kontrollerar varje stapel och ger bara de upptagna platserna i nummerordning, utan att skriva till inventariet.
+
+`edit.with_type(ctx, "iron_pickaxe")` skapar en kontrollerad kopia med samma antal, uttryckligen angivna värden och markeringar för borttagning. Övriga komponenter ärver den nya typens standardvärden. Originalet förblir oförändrat även om antalet överskrider den nya gränsen.
+
 ## Bygga stackar utan SDK:n {#building-stacks-without-the-sdk}
 
 | Anrop | Gör | Misslyckas med |
@@ -286,6 +332,29 @@ if let info = try potion_of(ctx, stack) {
     try contents.apply(mut edit)
 }
 ```
+
+## Den aktuella menyn {#the-current-menu}
+
+I ett region- eller serveranrop med åtkomst till inventariet läser `current_menu` de bekräftade övre platserna i `slots` och stapeln på pekaren i `carried`. Tomma platser behåller sina positioner. När ingen behållare är öppen har `inventory` tillverkningsresultatet på plats 0 och ingredienserna på plats 1 till 4. Använd `item` för att redigera en fristående kopia. Väntande ändringar syns efter bekräftelse. SDK:t anropar `player_menu_view` en gång per ögonblicksbild.
+
+`menu` innehåller menyns ID. Ett riddjurs inventarium använder `mount` och spelarens eget tillverkningsrutnät använder `inventory`. För en tillverkare innehåller `slots` bara de nio inmatningsplatserna. Resultatplatsen utelämnas.
+
+```calx
+import calcite.menu_view.{MenuDetails, current_menu}
+
+let screen = try current_menu(ctx, player)
+if let MenuDetails.Choices(rows) = screen.details {
+    if let id = rows.choice() { try ctx.log(LOG_LEVEL_INFO, id) }
+}
+```
+
+`Choices` visar stenhuggarens recept eller vävstolens mönster i knappordning. Finns ingen motsvarande rad ger `choice` värdet `none`. Vid handel är `hint` den begärda raden och `active` erbjudandet som betalningen täcker, eller -1. `Furnace` visar återstående brinntid och förfluten tillagningstid. `Brewing` visar återstående tid och bränsle. Kontrollera varje total före division.
+
+`MenuDetails.Plain` saknar extra uppgifter. Det gäller kostnader vid förtrollningsbord och städ, sidan på läspulpeten, fyrens inställningar och spärrade platser i tillverkaren. Senare versioner kan lägga till fler varianter. `Brewing` ger `ticks_left`, `total_ticks`, `fuel` och `total_fuel`. En handlare kan ha upp till 4 096 erbjudanden om svaret ryms inom 1 MiB. Handelsleverantörens striktare gränser för kostnad, antal användningar och erfarenhet gäller inte här.
+
+Klienten kan återanvända `window` och räknaren `state` kan börja om. Använd `same_opening` under samma serverkörning. Om menyn har ersatts misslyckas `refresh` med `conflict`. Endast den ägande instansen av insticksmodulen får vyns ID och redigeringsrevision från `Tracked`. Vyer utan spårning och vyer från liveinstanser är inte tillgängliga.
+
+Vid `wrong_phase` kan du försöka igen i ett senare regionanrop. Det kan hända under en varelses tur, medan servern behandlar ett klick eller ett recept eller när menyns entiteter är otillgängliga. Anrop från tjänster, leverantörer och `mob_ai` kan inte läsa spårade vyer, inte ens sina egna. Om en öppen behållare får en `LootTable` ger läsningen `conflict`.
 
 ## Virtuella behållare {#virtual-containers}
 
@@ -416,6 +485,27 @@ pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
 Ett lyckat anrop förbereder bara planen. Om kommandot misslyckas, användningen avbryts eller något annat skrivs till spelarens inventarium kan planen fortfarande förkastas utan besked. En teleportering i sig gör inte det. När användningen lyckas gäller nedkylningen det ursprungliga föremålet.
 
 Börja med `player_item_sequence(player)` plus ett. Ha bara en väntande begäran per insticksprogram och spelare. Kontrollera numret i ett senare anrop och använd samma nummer om du upprepar samma begäran. Servern sparar kvittot med inventariet. En krasch före nästa sparning eller återställning av en säkerhetskopia kan återställa båda till ett tidigare läge. Vanilla tar bort kvittona när spelet sparas. Insticksprogrammets data, kommandon och externa betalningar är separata.
+
+### Spelarutrustning {#player-equipment}
+
+`PlayerEquipment.read` läser den valda platsen i snabbfältet, den andra handen och fyra rustningsplatser. Ändra en plats eller anropa `replace_armor` med `ArmorContents`. Utelämnade delar tas bort. `clear_armor` lämnar båda händerna orörda. `clear_hands_and_armor` kastar alla sex staplarna. Övriga platser påverkas inte. Kontrollera vad som passar före bytet.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.equipment.{PlayerEquipment, Slot}
+import calcite.items.{new_item}
+
+pub fn fit_armor(ctx: RegionCtx, player: Player, sequence: i64) -> bool ! AbiError {
+    var gear = try PlayerEquipment.read(ctx, player)
+    let armor = try gear.armor(ctx)
+    if armor.feet != none or armor.head != none { return false }
+    try gear.set(Slot.Feet, some(try new_item("minecraft:iron_boots")))
+    try gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    return try gear.stage(ctx, sequence)
+}
+```
+
+Anropa `stage` i samma återanrop med `world_write` och ett positivt sekvensnummer. Använd exemplet i spelarens eget kommando. Om du anpassar det för en användning som pluginen tar över måste du sätta `handled` till true och även ändra föremålet i den använda handen i samma transaktion innan du anropar `stage`. Exemplet fyller två tomma platser samtidigt. Utan ändringar får du `false`. Efter godkännande kontrollerar du `player_item_sequence` i ett senare anrop för att bekräfta transaktionen.
 
 ### Planera en del av en överföring {#planning-a-partial-transfer}
 

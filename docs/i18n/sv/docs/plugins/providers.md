@@ -490,6 +490,8 @@ Den frågar inte om dessa slag:
 - En tabell som skrivs direkt på plats, och föremålet som ett valv visar upp.
 - Det som en [liveinstans](live-instance.md) slår fram eller dödar i sina egna anrop.
 
+Använd [`loot_table_add`](registries.md#loot-tables) för att lägga till pooler i en tabell, även i dessa.
+
 Ett anspråk på en vanilla-tabell under `blocks/`, `chests/`, `barrels/`, `dispensers/` eller `pots/` misslyckas med `unsupported`, utom valvbelöningarna `minecraft:chests/trial_chambers/reward` och `minecraft:chests/trial_chambers/reward_ominous`. Servern kan inte veta var ett datapaket slår i sina egna tabeller, så ett anspråk på en av dem laddas även om servern aldrig frågar om den.
 
 ## Handel {#trades}
@@ -517,6 +519,30 @@ fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiErro
 ```
 
 `read_offers` ger oberoende kopior i den ordning erbjudandena drogs. Antalet för varje `TradeItem` är 1 till 99. De komponenter som anges för betalningen måste stämma exakt. Endast i resultatet kan du ta bort en komponent med en tom sammansatt tagg under en nyckel som börjar med `!`. `write_offers` kontrollerar de sparade talen och begränsar både kodad storlek och beräknad minnesåtgång till 1 MiB vardera. Servern kontrollerar föremålens och komponenternas namn och beräknar priset för kunden.
+
+Här betalar kunden fyra smaragder för en kompass med eget namn och förtrollningsglans.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.trade_offers.{TradeCosts, TradeItem, TradeOffer}
+
+pub fn custom_trade(ctx: RegionCtx) -> TradeOffer ! AbiError {
+    var compass: ItemEdit = try new_item("minecraft:compass")
+    try compass.named("North Star")
+    try compass.glint(true)
+    let emeralds = try new_item("minecraft:emerald", 4)
+    var costs = TradeCosts.new()
+    try costs.add(try TradeItem.cost(ctx, emeralds))
+    return try costs.offer(try TradeItem.result(ctx, compass))
+}
+```
+
+Betalningen måste matcha varje komponent som du har angett uttryckligen, även om värdet är detsamma som föremålets standardvärde. Använd `reset` för att utelämna komponenten ur priset. Använd `item.edit(ctx)` för att få tillbaka betalningen eller resultatet som en `ItemEdit`. Det misslyckas för en kostnad med ett antal över stapelgränsen. En kostnad kan inte ta bort komponenter. Efter `remove_data` anropar du också `reset("custom_data")`. Konverteringarna avvisar `calcite:inactive_enchantments` på rotnivå och extra fält i sparade data.
+
+`TradeCosts.new()` börjar med en tom lista. `offer.costs()` hämtar kostnaderna från ett erbjudande. `add` lägger till en kostnad sist och `replace` ersätter listan. `items()` ger en kopia i samma ordning. `remove(0)` tar bort den första kostnaden och returnerar den. `costs.offer(sell)` och `offer.with_costs(costs)` kräver en eller två kostnader.
+
+`offer.adjust_item(ctx, item)` kopierar en giltig stapel och ändrar bara antalet utifrån erbjudandets sparade villkor och stapelns egen gräns. Lager och kunduppgifter förblir oförändrade. Anropet använder `trade_price` från API 1.140.
 
 Använd `offer.adjusted_buy(ctx)` för den första kostnaden med den sparade justeringen eller `offer.villager_buy(ctx, 10, some(0))` för en kund med anseende 10 och Byns hjälte I. Utelämna det sista argumentet om kunden saknar effekten. Båda ger en kopia som tar hänsyn till efterfrågan och stapelgränsen. De ändrar inte den andra kostnaden, kontrollerar inte lagret och öppnar ingen meny. Båda anropar `trade_price` med ett erbjudande.
 

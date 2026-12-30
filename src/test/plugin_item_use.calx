@@ -21,15 +21,16 @@ import world.pos.{BlockPos}
 
 const ACTION: str = #"
 import calcite.{BlockBox, RegistryEntry, STATUS_CONFLICT}
+import calcite.active_items.{ActiveUse}
 import calcite.item_triggers.{Filter, Trigger, first_trigger}
-import calcite.{AbiError, BlockPos, EVENT_ITEM_PICKUP_COMMITTED, EVENT_REDSTONE_CHANGE, FACE_NORTH, FACE_UP, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_SWING, HAND_MAIN, HAND_OFF, LOG_LEVEL_INFO, REGISTRY_MENU, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED}
+import calcite.{AbiError, BlockPos, EVENT_ITEM_PICKUP_COMMITTED, EVENT_REDSTONE_CHANGE, FACE_NORTH, FACE_UP, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_SWING, Entity, HAND_MAIN, HAND_OFF, LOG_LEVEL_INFO, REGISTRY_MENU, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_DENIED, STATUS_OUT_OF_REGION}
 import calcite.attrs.{Owner, Priority, on, plugin, session}
 import calcite.item_abilities.{Ability, AbilityGate, BlockClick, ability_input}
 import calcite.items.{edit_item, new_item}
 import calcite.kit.{Event, to_bytes}
 import std.nbt.{Tag, parse_snbt}
 
-@plugin(id: "action", api: "1.133")
+@plugin(id: "action", api: "1.161")
 pub struct Action {
     gate: ActionGate
     offer: Offer
@@ -289,7 +290,48 @@ pub fn hit_entity(ctx: RegionCtx, e: Event) ! AbiError {
 
 @on("player_swing")
 pub fn punch(ctx: RegionCtx, e: Event) ! AbiError {
-    try targeted(ctx, e, EVENT_PLAYER_SWING, "swing")
+    if e.get<bool>("sneaking") == some(true) {
+        try targeted(ctx, e, EVENT_PLAYER_SWING, "swing")
+        return
+    }
+    // This event carries the main hand, even while the other hand is in use.
+    let player = e.player("player")!
+    let entity = try ctx.player_entity(player)
+    let err(wrong) = ActiveUse.read(ctx, Entity { raw: player.raw }) else panic("used a player handle as an entity")
+    assert(wrong.code == STATUS_BAD_HANDLE)
+    let first = (try ActiveUse.player(ctx, player)) else {
+        assert((try ActiveUse.read(ctx, entity)) == none)
+        try ctx.log(LOG_LEVEL_INFO, "idle {try ctx.player_name(player)}")
+        return
+    }
+    let id = first.item.item_id()
+    let count = first.item.amount()
+    let bytes = try first.item.build(ctx)
+    if id == "minecraft:golden_apple" {
+        let Tag.Compound(main) = e.fields["item"] else panic("missing main hand")
+        assert(main["id"] == Tag.String("minecraft:iron_sword") and first.hand == HAND_OFF)
+        assert((try first.item.data_tag(ctx, "sample")) == some(Tag.Int(if count == 3 { 7 } else { 11 })))
+        let peer = try ctx.player_by_name("Steve")
+        let err(outside) = ActiveUse.player(ctx, peer) else panic("read another region")
+        assert(outside.code == STATUS_OUT_OF_REGION)
+    } else {
+        assert(first.hand == HAND_MAIN)
+    }
+    if id == "minecraft:shield" {
+        assert(first.block_delay == some(5) and first.blocking() == (first.elapsed() >= 5))
+    } else {
+        assert(first.block_delay == none and not first.blocking())
+    }
+    let elapsed = first.elapsed()
+    var detached = first.item
+    if count > 1 { detached.set_amount(1) }
+    try detached.put_tag(ctx, "sample", Tag.Int(-1))
+    assert((try detached.build(ctx)) != bytes)
+    let again = (try ActiveUse.read(ctx, entity)) else panic("a read ended the use")
+    assert(again.hand == first.hand and again.duration == first.duration and again.remaining == first.remaining)
+    assert(again.block_delay == first.block_delay and again.elapsed() == elapsed)
+    assert(again.item.amount() == count and (try again.item.build(ctx)) == bytes)
+    try ctx.log(LOG_LEVEL_INFO, "using {id} {count} for {elapsed} ticks, {first.remaining} of {first.duration} left")
 }
 
 // A handler that returns without claiming must not charge the next one's item.
@@ -551,6 +593,23 @@ fn request(rig: mut Rig, slot: usize, hand: i32, seq: i32, expected: List<(Strin
     }
     if stop_use { assert(corrected, "release the predicted draw on the local client") }
     assert(sent == expected, "cooldowns {seq}: {sent}, expected {expected}")
+}
+
+// A separate packet asks the ordinary swing listener about the current use.
+fn inspect_hand(rig: mut Rig, slot: usize) {
+    rig.send(slot, packet(ServerboundPunch {}, State.Play))
+    rig.tick()
+}
+
+// Read the running counter independently before the packet. Only the player's next tick
+// should decrement it, even though the listener takes two snapshots and edits its copy.
+fn in_use(rig: mut Rig, slot: usize, item: str, count: i32, duration: i32) -> String {
+    let name = rig.clients[slot].name.copy()
+    let left = rig.server.player_use_remaining(name)!
+    assert(left > 1 and left < duration, "{item}: {left} of {duration} left")
+    inspect_hand(mut rig, slot)
+    assert(rig.server.player_use_remaining(name) == some(left - 1))
+    return "using minecraft:{item} {count} for {duration - left} ticks, {left} of {duration} left"
 }
 
 fn launched(rig: Rig, slot: usize) -> i32 {
@@ -950,6 +1009,12 @@ fn scene(rig: mut Rig, active: bool) -> List<String> {
     var arrow = -1
     var rocket = -1
     var cart = -1
+    var raising = String()
+    var guarding = String()
+    var drawing = String()
+    var eating = String()
+    var before_tick = String()
+    var changed = String()
     if active {
         rig.console("item replace entity Alex weapon.mainhand with minecraft:fishing_rod")
         rig.tick_n(2)
@@ -968,10 +1033,16 @@ fn scene(rig: mut Rig, active: bool) -> List<String> {
         rig.console("item replace entity Alex weapon.mainhand with minecraft:shield[minecraft:damage=335]")
         rig.tick_n(2)
         request(mut rig, alex, 0, 12, [])
-        rig.tick_n(5)
+        assert(rig.server.player_use_remaining(String("Alex"))! > 71995)
+        raising = in_use(mut rig, alex, "shield", 1, 72000)
+        rig.tick_n(2)
+        assert(rig.server.player_use_remaining(String("Alex"))! <= 71995)
+        guarding = in_use(mut rig, alex, "shield", 1, 72000)
+        rig.tick()
         rig.console("damage Alex 5 minecraft:mob_attack at 12.5 -60 3.5")
         rig.tick_n(3)
         check(mut rig, "unless items entity Alex weapon.mainhand *")
+        inspect_hand(mut rig, alex)
         // Empty a bucket into a cauldron, refill it and place powder snow
         // against the same stone. Only the committed actions count.
         rig.console("item replace entity Alex weapon.mainhand with minecraft:water_bucket")
@@ -1013,11 +1084,13 @@ fn scene(rig: mut Rig, active: bool) -> List<String> {
         rig.console("give Alex minecraft:arrow")
         rig.tick_n(3)
         request(mut rig, alex, 0, 16, [])
-        rig.tick_n(18)
+        drawing = in_use(mut rig, alex, "bow", 1, 72000)
+        rig.tick_n(17)
         rig.clients[alex].play_bytes = some([])
         rig.send(alex, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0, sequence: 17 }, State.Play))
         rig.tick_n(3)
         arrow = launched(rig, alex)
+        inspect_hand(mut rig, alex)
         rig.console(#"item replace entity Alex weapon.mainhand with minecraft:crossbow[minecraft:charged_projectiles=[{id:"minecraft:firework_rocket",count:1}]]"#)
         rig.tick_n(2)
         request(mut rig, alex, 0, 18, [])
@@ -1082,6 +1155,7 @@ fn scene(rig: mut Rig, active: bool) -> List<String> {
         rig.console("give Steve minecraft:arrow")
         rig.tick_n(3)
         request(mut rig, steve, 0, 17, [], stop_use: true)
+        inspect_hand(mut rig, steve)
         check(mut rig, "if items entity Steve weapon.mainhand minecraft:bow")
         rig.console("item replace entity Steve weapon.mainhand with minecraft:compass")
         rig.tick_n(3)
@@ -1182,6 +1256,36 @@ fn scene(rig: mut Rig, active: bool) -> List<String> {
     request(mut rig, steve, 1, 24, [])
     sulfur(mut rig, alex, active)
     parts(mut rig, alex, active)
+    if active {
+        // Far enough for a different region. Replacing the apple with another apple
+        // refreshes the active stack at the next tick, without restarting its timer.
+        rig.console("gamemode survival Alex")
+        rig.console("tp Alex 8192.5 -60 0.5")
+        rig.accept_pending(alex)
+        rig.console("item replace entity Alex weapon.mainhand with minecraft:iron_sword")
+        rig.console(#"item replace entity Alex weapon.offhand with minecraft:golden_apple[minecraft:custom_data={"action:sample":7},minecraft:consumable={consume_seconds:2.0f}] 3"#)
+        rig.tick_n(10)
+        request(mut rig, alex, 1, 281, [])
+        eating = in_use(mut rig, alex, "golden_apple", 3, 40)
+        let before = rig.server.player_use_remaining(String("Alex"))!
+        rig.console(#"item replace entity Alex weapon.offhand with minecraft:golden_apple[minecraft:custom_data={"action:sample":11},minecraft:consumable={consume_seconds:1.0f}] 2"#)
+        let pair = String(#"execute if items entity Alex weapon.offhand minecraft:golden_apple[custom_data~{"action:sample":11}]"#)
+        assert(answer(mut rig, pair.copy()) == "Test passed. Count: 2")
+        // The slot has two already. The active copy still has three until the player ticks.
+        before_tick = in_use(mut rig, alex, "golden_apple", 3, 40)
+        rig.tick_n(2)
+        assert(rig.server.player_use_remaining(String("Alex")) == some(before - 3))
+        changed = in_use(mut rig, alex, "golden_apple", 2, 40)
+        rig.send(alex, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0, sequence: 282 }, State.Play))
+        rig.tick_n(2)
+        inspect_hand(mut rig, alex)
+        check(mut rig, "if items entity Alex weapon.mainhand minecraft:iron_sword")
+        assert(answer(mut rig, pair) == "Test passed. Count: 2")
+        request(mut rig, alex, 1, 283, [])
+        rig.console("item replace entity Alex weapon.offhand with minecraft:stick")
+        rig.tick_n(2)
+        inspect_hand(mut rig, alex)
+    }
     let driver = mut rig.server.driver.value else panic("missing item-use driver")
     let got = notices(mut driver.host)
     let expected: List<String> = [
@@ -1193,17 +1297,18 @@ fn scene(rig: mut Rig, active: bool) -> List<String> {
         String("Alex 0 minecraft:water_bucket"),
         String("Alex 0 minecraft:water_bucket"), String("action bucket_empty -1 minecraft:water_bucket"),
         String("Alex 0 minecraft:bucket"), String("action bucket_fill -1 minecraft:water_bucket"),
-        String("Alex 0 minecraft:shield"), String("action shield_block -1 minecraft:shield"), String("action shield_break -1 minecraft:shield"),
+        String("Alex 0 minecraft:shield"), raising, guarding,
+        String("action shield_block -1 minecraft:shield"), String("action shield_break -1 minecraft:shield"), String("idle Alex"),
         String("action bucket_empty -1 minecraft:water_bucket"), String("action bucket_fill -1 minecraft:water_bucket"),
         String("action bucket_empty -1 minecraft:powder_snow_bucket"), "action bucket_milk {cow} minecraft:milk_bucket",
         "action bucket_capture {cod} minecraft:cod_bucket",
-        String("Alex 0 minecraft:bow"), "action projectile_release {arrow} minecraft:arrow",
+        String("Alex 0 minecraft:bow"), drawing, "action projectile_release {arrow} minecraft:arrow", String("idle Alex"),
         String("Alex 0 minecraft:crossbow"), "action projectile_release {rocket} minecraft:firework_rocket", String("action fertilize -1 minecraft:bone_meal"),
         String("action brush_complete -1 minecraft:brush"), String("action mending -1 minecraft:diamond_pickaxe"),
         String("Steve 0 minecraft:experience_bottle"), String("Steve 1 minecraft:stick"),
         String("Steve 0 minecraft:snowball"), String("Steve 1 minecraft:snowball"),
         String("Steve 0 minecraft:ender_pearl"), String("Steve 1 minecraft:ender_pearl"), String("Steve 0 minecraft:snowball"),
-        String("Steve 0 minecraft:bow"), String("Steve 0 minecraft:compass"), String("Steve 1 minecraft:compass"),
+        String("Steve 0 minecraft:bow"), String("idle Steve"), String("Steve 0 minecraft:compass"), String("Steve 1 minecraft:compass"),
         String("Steve 0 minecraft:feather"), String("Steve 0 minecraft:ender_pearl"), "action projectile_release {pearl} minecraft:ender_pearl",
         String("Steve 0 minecraft:goat_horn"), String("Steve 0 minecraft:golden_apple"), String("Steve 1 minecraft:stick"), String("Steve 0 minecraft:golden_apple"),
         String("Steve 0 minecraft:paper"), String("Steve 0 minecraft:clay_ball"), String("Steve 0 minecraft:brick"),
@@ -1218,6 +1323,8 @@ fn scene(rig: mut Rig, active: bool) -> List<String> {
         String("click 9 0"), String("click 10 0"), String("click 11 0"), String("click 12 1"), String("click 13 0"), String("click 13 0"),
         String("action sneak_start -1 -"), String("click 10 0"), String("action sneak_stop -1 -"),
         String("click 11 0"), String("click 11 0"), String("click 11 0"), String("click 11 0"), String("click 9 0"),
+        String("Alex 1 minecraft:golden_apple"), eating, before_tick, changed, String("idle Alex"),
+        String("Alex 1 minecraft:golden_apple"), String("idle Alex"),
     ]
     if active {
         assert(got == expected, "uses {got}, expected {expected}")
@@ -1247,14 +1354,14 @@ fn exercise(dir: String, active: bool, replay: bool) {
         assert(report.same(), report.to_string())
         let driver = mut server.driver.value else panic("missing replay driver")
         let got = notices(mut driver.host)
-        assert(got.len() == 95 and got.join("\n") == read_text("{dir}/events")!!, "item use replay changed {got}")
+        assert(got.len() == 108 and got.join("\n") == read_text("{dir}/events")!!, "item use replay changed {got}")
         driver.host.shutdown()
         return
     }
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     let trace = scene(mut rig, active)
-    assert(trace.len() == (if active { 95usize } else { 0usize }), "item use events {trace}")
+    assert(trace.len() == (if active { 108usize } else { 0usize }), "item use events {trace}")
     stopped(mut rig)
     if active {
         write_text("{dir}/events", trace.join("\n"))!
@@ -1283,7 +1390,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
-            assert(build_plugin(dir.copy(), "action", String(ACTION), "\"events\", \"world_write\", \"virtual\", \"persistence\"", runtime == "wasm", "1.133"))
+            assert(build_plugin(dir.copy(), "action", String(ACTION), "\"events\", \"world_write\", \"virtual\", \"persistence\"", runtime == "wasm", "1.161"))
             assert(build_plugin(dir.copy(), "later", String(LATER), "\"events\", \"world_write\"", runtime == "wasm", "1.133"))
         }
         if not published(dir.copy(), publish, runtime) {

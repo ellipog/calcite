@@ -393,3 +393,81 @@ int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t of
 | `hero` | `i32` | Hero of the Village amplifier from 0 to 255, or -1 for no effect. Use -1 for a saved price. |
 
 Result: `i32`. Number of items in the first cost, from 1 to the stack limit.
+
+## enchantment_conflicts
+
+Whether the enchantments are the same or either excludes the other. Returns `wrong_phase` during load.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 517 | 1.142 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_enchantment_conflicts(uint64_t ctx, uint64_t first, uint64_t second);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `first` | [`handle:registry_entry`](README.md#handles) | The first enchantment. |
+| `second` | [`handle:registry_entry`](README.md#handles) | The second enchantment. |
+
+Returns 1 for yes and 0 for no.
+
+## enchantment_supports
+
+Whether the enchantment supports this item type under the current rules. Returns `wrong_phase` during load.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 518 | 1.142 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_enchantment_supports(uint64_t ctx, uint64_t enchantment, uint64_t item, uint32_t primary);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `enchantment` | [`handle:registry_entry`](README.md#handles) | The enchantment. |
+| `item` | [`handle:registry_entry`](README.md#handles) | The item type. |
+| `primary` | `bool` | Also require a primary item for level-based selection. |
+
+Returns 1 for yes and 0 for no.
+
+## item_enchantment_preview
+
+Selects enchantments without applying them or using a player's seed. Ignores existing levels. Returns `wrong_phase` during load and `not_found` for a missing tag.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 519 | 1.142 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `stack` | `bytes` | A nonempty stack as NBT, including any change to `enchantable`. |
+| `cost` | `i32` | The cost in levels before random adjustment, 1 to 238609311. |
+| `seed` | `i64` | The seed for a fresh legacy random source. |
+| `tag` | `str` | An enchantment tag without `#`, or an empty string for all enchantments. |
+
+Result: `bytes`. An NBT list in selection order. Each compound has a string `id` and an Int `level`. The list is empty if nothing qualifies.
+
+## item_defaults
+
+The registered defaults of an item type, before any stack overrides or removals. Returns `wrong_phase` in `on_load`, including on plugin reload.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 520 | 1.142 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | The item type. |
+
+Result: `bytes`. A binary NBT compound keyed by full component ID.

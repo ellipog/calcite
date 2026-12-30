@@ -11,7 +11,7 @@ Assinatura de eventos, alteração e cancelamento do evento atual e eventos defi
 
 ## event_subscribe
 
-Inscreve o plugin em um evento. O host só distribui eventos que algum plugin assina, então eventos sem assinantes não têm custo. Alguns eventos exigem uma capacidade além de `events` e, sem ela, retornam `missing_capability`: `action_audit` para `block_break_check`, `block_break_committed`, `item_pickup_committed` e `world_restore_result`, `protect_mining` para `player_break_check` abaixo de `observe`, `mine_as_player` para `player_mined` e `player_break_result`, e `virtual` para `virtual_menu`. `player_teleport_result` também exige `world_write`.
+Inscreve o plugin em um evento. O host só distribui eventos que algum plugin assina, então eventos sem assinantes não têm custo. Alguns eventos exigem uma capacidade além de `events` e, sem ela, retornam `missing_capability`: `action_audit` para `block_break_check`, `block_break_committed`, `item_pickup_committed` e `world_restore_result`, `protect_mining` para `player_break_check` abaixo de `observe`, `mine_as_player` para `player_mined` e `player_break_result`, e `virtual` para `virtual_menu`. `player_teleport_result` e `terrain_result` também exigem `world_write`. `plugin_broadcast` exige `broadcast_filter`. A inscrição em `service_change` também requer `messaging`. `player_profile_result` também precisa de `net_http`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

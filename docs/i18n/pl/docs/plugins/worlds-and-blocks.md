@@ -202,6 +202,27 @@ Funkcje zmieniające ustawienia działają w instancji globalnej dla dowolnego w
 | `world_set_time(world, ticks)` | Ustawia domyślny zegar świata. Od tej chwili świat ma własny czas, który można też zmieniać poleceniem `/time` wykonanym w tym świecie. | `bad_argument` dla ujemnej liczby ticków. `unsupported` dla świata bez zegara. |
 | `world_set_weather(world, weather, ticks)` | Ustawia pogodę na podaną liczbę ticków. 0 oznacza bezchmurne niebo, 1 deszcz, a 2 burzę. Wywołuje zdarzenie `"weather_change"`. | `bad_argument` dla innej liczby lub czasu trwania krótszego niż 1 tick. `unsupported` dla świata bez pogody. |
 
+### Obrażenia od pustki {#void-damage}
+
+Od wersji API 1.148 regułę odczytasz przez `world_void_damage(world)`, a zmienisz przez `world_set_void_damage(world, enabled, amount, offset)`. Zmiana wymaga `world_write` w instancji globalnej lub obejmującej cały świat. Obowiązuje od granicy ticka do wyładowania świata.
+
+Próg obrażeń to minimalna wysokość budowania powiększona o `offset`. Wartość ujemna ustawia próg poniżej tej wysokości. Wartość domyślna to `-64`. Żywe istoty poniżej progu otrzymują domyślnie 4 punkty obrażeń. Dodatnie obrażenia nadal niszczą stojak na zbroję. Podaj skończone wartości i nieujemne obrażenia. Wyłączenie obrażeń zachowuje pozostałe wartości. Zasada nie zmienia momentu znikania przedmiotów i pocisków.
+
+```calx
+import calcite.{AbiError, GlobalCtx, World, WorldInfo}
+import calcite.worlds.{void_damage_at}
+
+fn suspend_void(ctx: GlobalCtx, world: World) ! AbiError {
+    let rule = try ctx.world_void_damage(world)
+    try ctx.world_set_void_damage(world, false, rule.amount, rule.offset)
+}
+
+fn base_damage(ctx: GlobalCtx, info: WorldInfo, y: f64) -> f32 ! AbiError {
+    let rule = try ctx.world_void_damage(World { raw: info.world })
+    return void_damage_at(rule, info, y)
+}
+```
+
 ### Zegary i osie czasu {#clocks-and-timelines}
 
 Za pomocą `calcite.clocks` przygotujesz pliki paczki danych. Zapisz pierwszą wartość JSON w `data/market/world_clock/bell.json`, a drugą w `data/market/timeline/day.json`. Plik zegara zawiera pusty obiekt. Upływ czasu śledzi serwer. Ostatni argument `add_marker` sprawia, że `market:open` pojawia się w podpowiedziach poleceń.
@@ -222,6 +243,24 @@ pub fn market_day() -> (Json, Json) ! AbiError {
 
 `WorldClock.live` i `Timeline.live` odczytują pliki wybranych paczek. Do gotowego JSON użyj `Timeline.read`. Klucze znaczników muszą być unikalne w obrębie zegara. Znaczniki muszą wypadać przed końcem okresu, a ostatnia klatka kluczowa ścieżki może wypadać dokładnie na jego końcu. Dla jednorazowych znaczników ustaw `period_ticks` na `none`. Do `occurs_at` i `resolve_to` przekaż liczbę ticków zegara sterującego osią czasu. Używaj `WorldState.time` tylko dla domyślnego zegara świata. Gdy zegar wskazuje powtarzający się znacznik, `resolve_to` zwraca czas o cały okres późniejszy.
 
+Po wczytaniu paczki przekaż drugą wartość JSON z `market_day()` jako `file`. `Timeline.sample` odczytuje `market:bell` w tym świecie, nawet jeśli domyślny jest inny zegar. W tiku 100 przykład zwraca 1300, czyli bezwzględny numer tiku kolejnego otwarcia. Pauzy i zmiany tempa wpływają na to, ile czasu zostało do otwarcia.
+
+```calx
+import calcite.{AbiError, RegionCtx, World}
+import calcite.clocks.{Timeline}
+import std.json.{Json}
+
+pub fn next_market_open(ctx: RegionCtx, world: World, file: Json) -> i64 ! AbiError {
+    let day = try Timeline.read(file)
+    let bell = try day.sample(ctx, world)
+    return try day.resolve_to("market:open", bell.ticks)
+}
+```
+
+W `RegionCtx`, `ServerCtx`, `GlobalCtx` lub `LiveCtx` wywołanie `default_clock(ctx, world)` (ABI `world_clock`) zwraca `none`, jeśli świat nie ma domyślnego zegara. `WorldClock.state` i `Timeline.sample` zgłaszają błąd `not_found`, gdy brakuje zegara o podanej nazwie. `ClockState` zawiera nazwę `name`, liczbę pełnych tików `ticks` i ułamek tiku `fraction`. `is_default` wskazuje zegar domyślny, a `own_clocks` informuje, czy świat ma własny zestaw zegarów. `rate` to ustawione tempo. `shown_rate()` zwraca zero, gdy `paused` ma wartość prawda lub `advance_time` ma wartość fałsz.
+
+Użyj `PlayerSky.read(ctx, player)` (ABI `player_sky`) w `RegionCtx` dla gracza w tym regionie albo w `ServerCtx` lub `LiveCtx`. Wynik uwzględnia zatwierdzone ustawienia gracza i zmiany już dodane do kolejki przez to wywołanie zwrotne. Pola `mode` i `ticks` pozwalają ustalić stałą godzinę lub przesunąć czas tylko na zegarze domyślnym. `clock` zawiera wartości, które wysłałby serwer, albo `none`, gdy nie ma domyślnego zegara. O sposobie wyświetlania decyduje klient. `weather` określa pogodę gracza (`-1` oznacza pogodę świata), a `has_weather` wskazuje, czy świat obsługuje pogodę.
+
 ## Sprawdzanie miejsca docelowego przed teleportacją {#looking-at-a-place-before-a-teleport}
 
 Funkcja `block_get` widzi tylko region wywołania. Poniższe funkcje pozwalają z regionu lub z instancji globalnej sprawdzić teren w dowolnym wczytanym świecie. Dzięki temu wtyczka może znaleźć bezpieczne miejsce przed teleportacją gracza.
@@ -229,10 +268,26 @@ Funkcja `block_get` widzi tylko region wywołania. Poniższe funkcje pozwalają 
 | Wywołanie | Działanie | Błędy |
 | --- | --- | --- |
 | `terrain_request(world, x, z)` | Zleca serwerowi wczytanie chunka zawierającego blok o współrzędnych `x`, `z` po pomyślnym zakończeniu wywołania. Nikogo nie przenosi. Ponowne zgłoszenie tego samego chunka nic nie kosztuje. Wymaga uprawnienia `world_write`. | `budget_exceeded`, gdy łączna liczba chunków utrzymywanych przez wtyczki osiągnie limit `plugin-terrain-tickets` (domyślnie 16). `wrong_phase` podczas wczytywania wtyczki lub w wywołaniu usługi. |
+| `terrain_request_batch(world, chunks)` | Zleca wczytanie od 1 do 16 chunków, licząc powtórzenia. Serwer przyjmuje całą partię albo ją odrzuca. Wczytywanie może spowodować wygenerowanie terenu. | `bad_argument` przy nieprawidłowej liczbie chunków lub współrzędnej. `budget_exceeded`, jeśli nowe bilety lub partia przekroczyłyby limit. |
 | `terrain_top_y(world, x, z, heightmap)` | Zwraca współrzędną Y tuż nad najwyższym blokiem w kolumnie. | `pending` do pełnego wczytania chunka. `bad_argument` dla dwóch map wysokości dostępnych tylko w trakcie generowania chunka. |
 | `terrain_block_get(world, pos)` | Zwraca stan bloku w podanym miejscu. | `pending` do pełnego wczytania chunka. `bad_argument` dla pozycji powyżej lub poniżej świata. |
 
 Zleć wczytanie w jednym ticku, a dane odczytaj w jednym z kolejnych. Nigdy nie czekaj wewnątrz wywołania. Serwer zwalnia chunk po upływie `plugin-terrain-ready-ticks` ticków od jego wczytania (domyślnie 100). Oba ustawienia znajdziesz w pliku `calcite.properties`. Współrzędne X i Z muszą być większe lub równe −30 000 000 i mniejsze niż 30 000 000.
+
+Od API 1.154 zadeklaruj `world_write` i `events`. Najpierw zasubskrybuj [`"terrain_result"`](events.md#world). Wyślij żądanie w trakcie ticka z wywołania regionalnego, globalnego lub serwerowego. Na obu osiach podawaj **współrzędne chunków** od `-1875000` do `1874999` włącznie. W module `calcite.terrain` funkcja `request` przyjmuje listę par współrzędnych typu `TerrainChunk`. Funkcja `request_area` uwzględnia oba narożniki. Przechodzi każdy wiersz w kolejności rosnącego X, po czym zwiększa Z. Tak zlecisz wczytanie dziewięciu chunków wokół początku układu współrzędnych.
+
+```calx
+import calcite.{AbiError, RegionCtx, World}
+import calcite.terrain.{request_area}
+
+pub fn request_square(ctx: RegionCtx, world: World) -> i64 ! AbiError {
+    return try request_area(ctx, world, -1, -1, 1, 1)
+}
+```
+
+Zachowaj dodatni numer żądania. Obowiązuje wspólny limit biletów z `terrain_request`. Dla nowego biletu serwer sprawdza teren do 101 razy. Gdy świat jest wstrzymany, kolejne kontrole mogą mieć ten sam numer ticka. Ponowne zgłoszenie tego samego chunka wykorzystuje pozostały czas biletu. Na dostarczenie wyniku może czekać do 8 partii na wtyczkę i do 256 na całym serwerze. Podczas otwierania świata wywołanie zwraca `pending`. Gdy otwarcie się nie powiodło, zwraca `io_error`. Limit biletów dotyczy całego serwera, więc jedna wtyczka może go wyczerpać. Zlecaj po kilka chunków naraz i spróbuj ponownie po `budget_exceeded`. Gotowy chunk pozostaje wczytany do dostarczenia wyniku i zwykle jeszcze przez 20 ticków. Jeśli wtyczka zostanie wcześniej przeładowana, wynik nie nadejdzie i trzeba poprosić ponownie.
+
+Bez subskrypcji, podczas wczytywania i zamykania oraz w wywołaniach na żywo, dostawców, usług i podpowiedzi otrzymasz `wrong_phase`. Jeśli polecenie zgłosi niepowodzenie, serwer odrzuci partię nawet wtedy, gdy żądanie zwróciło już numer.
 
 ## Bloki {#blocks}
 
@@ -241,6 +296,7 @@ Przy zapisie podajesz flagi [`BlockUpdate`](api/types.md#blockupdate), tak jak w
 | Wywołanie | Działanie | Błędy |
 | --- | --- | --- |
 | `block_get(world, pos)` | Zwraca stan bloku w podanym miejscu według stanu świata w chwili wywołania. Dla dostawcy `mob_ai` w fazie `sense` jest to stan sprzed ruchu jakiegokolwiek bytu w tym ticku, a w fazie `act` stan z początku tury moba, uwzględniający zmiany z wcześniejszych tur. W wywołaniu `combat` liczy się stan z chwili trafienia. Powyżej i poniżej świata funkcja zwraca `minecraft:void_air`. | `out_of_region` dla innego świata lub pozycji poza regionem wywołania. `not_found`, jeśli chunk nie jest w pełni wczytany. `stale_handle`, jeśli świat nie jest wczytany. `wrong_phase` w wywołaniu dostawcy uprawnień. |
+| `block_conditions(world, pos)` | Stan bloku, biom, temperatura, opady i reguła duszenia w tym miejscu. | `bad_argument`, `out_of_region`, `not_found`, `conflict`, `wrong_phase`, `stale_handle`, `unsupported`. |
 | `block_set(world, pos, state, flags)` | Po pomyślnym zakończeniu wywołania ustawia stan bloku w podanym miejscu, tak jak `setBlock` z flagami `flags` w standardowym Minecrafcie. Zobacz, [kiedy serwer ustawia bloki](#when-blocks-are-set). | `bad_argument` dla pozycji powyżej lub poniżej świata, nieprawidłowego stanu lub nieznanej flagi. `out_of_region` dla innego świata lub pozycji poza regionem wywołania. `not_found`, jeśli chunk nie jest w pełni wczytany. `budget_exceeded` po przekroczeniu 32 768 bloków w jednym wywołaniu, wliczając wywołane w nim usługi. `stale_handle`, jeśli świat nie jest wczytany. `wrong_phase` w wywołaniu `mob_ai`, `combat`, `block_rules` lub dostawcy uprawnień. |
 | `block_decay_leaves(world, pos, state)` | Dodaje do kolejki naturalny tick liści, które nie są trwałe i mają odległość 7. W chwili zapisu stan liści musi się nadal zgadzać. Obowiązują zwykłe zasady ochrony, przetwarzania ticków i wypadania przedmiotów. Jeśli wywołasz tę funkcję podczas losowych ticków chunków, serwer wykona operację po ich zakończeniu. | Jak w `block_set`. |
 | `blocks_read(world, box)` | Odczytuje wszystkie stany bloków w obszarze `BlockBox`, włącznie z oboma narożnikami. Zwraca je jako wartości `u32` w porządku little-endian, kolejno według Y, Z i X, więc X zmienia się najszybciej. Limit wynosi 4096 bloków, np. sześcian 16 × 16 × 16. Każdy blok jest odczytywany tak jak przez `block_get`. | `bad_argument` dla ponad 4096 bloków lub odwróconych granic na którejkolwiek osi. `out_of_region` dla innego świata lub obszaru sięgającego do chunka poza regionem wywołania. `not_found`, jeśli choć jeden chunk w obszarze nie jest w pełni wczytany. Funkcja nic wtedy nie odczytuje. `stale_handle`, jeśli świat nie jest wczytany. `wrong_phase` w wywołaniu dostawcy uprawnień. |
@@ -248,6 +304,21 @@ Przy zapisie podajesz flagi [`BlockUpdate`](api/types.md#blockupdate), tak jak w
 | `block_entity_nbt_read(world, pos)` | Zwraca dane NBT bytu blokowego w takiej postaci, jaką pokazuje `/data get block`. | `out_of_region`, `not_found`. |
 | `block_entity_nbt_merge(world, pos, nbt)` | Scala podane dane NBT z danymi bytu blokowego, tak jak `/data merge block`, i wysyła wynik do klientów. | `out_of_region`. `not_found`, jeśli nie ma tam bytu blokowego. `bad_layout`, jeśli bajty nie tworzą pojedynczego tagu NBT, i `bad_argument`, jeśli nie jest to tag złożony. `denied` bez uprawnienia `console` w przypadku bloków, których dane w standardowym Minecrafcie mogą zmieniać tylko operatorzy. Należą do nich bloki poleceń, pulpity, tabliczki, wiszące tabliczki, generatory potworów i generatory prób. `budget_exceeded` po przekroczeniu 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Ustawia tabelę łupów i ziarno dla wczytanego bloku pojemnika w tym regionie, tak jak `/data merge block`. Łupy pozostają do wylosowania. Funkcja wymaga uprawnienia `world_write`. Aby w tym samym wywołaniu przypisać łupy nowo postawionemu pojemnikowi, dodaj tę operację do kolejki po `block_set`. Wartość zero oznacza użycie standardowego źródła losowości. | `bad_argument` dla nieprawidłowego identyfikatora tabeli lub bloku, który nie przechowuje tabeli łupów. |
+
+### Biom, klimat i duszenie w miejscu bloku {#biome-climate-and-suffocation-at-a-block}
+
+Od wersji API 1.144 konteksty `RegionCtx` i `ServerCtx` mogą odczytać [`BlockConditions`](api/types.md#blockconditions) z w pełni wczytanego chunka. `ChunkView.biome` pobiera próbkę co czwarty blok wzdłuż każdej osi. `block_conditions` odczytuje biom ustalony dla dokładnych współrzędnych z uwzględnieniem zmian wprowadzonych przez `fillbiome`. Wywołanie w regionie widzi dotychczasowy blok do chwili zastosowania oczekujących zmian.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, RegistryEntry, World}
+
+fn biome_name(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! AbiError {
+    let here = try ctx.block_conditions(world, pos)
+    return try ctx.id_name(RegistryEntry { raw: here.biome })
+}
+```
+
+`temperature` uwzględnia poziom morza w tym świecie. `downfall` może wynosić zero również przy udanym odczycie. Brak danych klimatycznych daje `not_found`. `suffocating` uwzględnia bieżącą regułę bloku, w tym położenie wieka shulkerowej skrzyni. Obrażenia zależą też od pozycji i odporności bytu. Jeśli po zapisie wywołanie serwerowe zwróci `conflict`, ponów odczyt po zastosowaniu zmiany.
 
 ### Ustawione sztandary {#placed-banners}
 
@@ -306,6 +377,27 @@ pub fn beacon_label(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! Abi
 ```
 
 `pulse_effects()` pokazuje efekty, które nadałby impuls. Nie określa, czy wiązka ma wolną drogę ani kto otrzymał efekt. Poziom zero lub brak głównego efektu daje pustą listę. Drugi wybór liczy się tylko na poziomie czwartym. Powtórzenie głównego efektu zwiększa `amplifier` z 0 do 1. Inny efekt dodatkowy pojawia się po głównym. Każdy efekt trwa `ticks` ticków gry. `Beacon.decode(bytes)` odczytuje jeden zapisany tag złożony `minecraft:beacon` o rozmiarze do 1 MiB. Brakujące lub nieobsługiwane moce dają `none`. Brak `Levels` oznacza zero. Nieprawidłowy poziom daje `bad_layout`.
+
+## Zapisany stan maszyn {#saved-machine-state}
+
+`Machine.read` odczytuje jedną zapisaną encję bloku w bieżącym regionie lub na serwerze z `whole_world`. Menu i ekwipunek pozostają bez zmian.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.machines.{FurnaceProgress, Machine}
+
+pub fn furnace_progress(ctx: RegionCtx, world: World, pos: BlockPos) -> FurnaceProgress? ! AbiError {
+    let Machine.Furnace(furnace) = try Machine.read(ctx, world, pos) else return none
+    return some(furnace.progress)
+}
+```
+
+- `Furnace` obejmuje piece, piece hutnicze i wędzarki. `progress` zawiera pozostały czas spalania paliwa, czas dotychczasowego przetwarzania i oba całkowite czasy w tickach. `fuel_speed` dotyczy bieżącego paliwa. `recipes_used` przechowuje liczbę użyć według identyfikatora receptury do chwili odebrania wyniku. Zapisane zero różni się od braku klucza.
+- `HopperState.cooldown` opóźnia przesyłanie, dopóki ma wartość dodatnią. Nowy lej może mieć wartość −1. `Crafter` podaje pozostałe ticki animacji, stan wyzwolenia i blokady dziewięciu pól w kolejności wierszy. Tylko wartość 1 ustawia `triggered`. Powtórzone indeksy i indeksy spoza zakresu w `disabled_slots` nie mają wpływu na wynik. Pola z przedmiotami pozostają aktywne.
+- `Jukebox` przechowuje identyfikator płyty i pozycję na liście odtwarzania (−1, gdy jej brak). `elapsed` to zapisana liczba ticków. Zero oznacza początek utworu. Po zatrzymaniu odtwarzania płyta może pozostać w szafie bez licznika czasu. Przy braku płyty `ticks_since_song_started` jest pomijane.
+- `Hive` zawiera wszystkich zapisanych mieszkańców ula lub gniazda, ich identyfikatory encji i czasy oraz opcjonalną pozycję kwiatu. Sam minimalny czas pobytu nie określa chwili wylotu pszczoły. `flower_pos` przyjmuje listę lub tablicę liczb.
+
+`Machine.decode(bytes)` odczytuje jeden zapisany tag złożony NBT o rozmiarze do 1 MiB. Nieobsługiwana encja bloku daje `bad_argument`, błędne pola dają `bad_layout`, a przekroczenie rozmiaru daje `budget_exceeded`. W późniejszych wersjach mogą pojawić się nowe warianty `Machine`.
 
 ## Właściwości bloku {#what-a-block-is-like}
 
@@ -371,6 +463,25 @@ Od API 1.119 `block_fluid_current(world, pos, state)` podaje kierunek, w którym
 Liczą się tylko zastosowane zmiany u sąsiadów. W zakresie serwera `block_get` pokazuje blok, który wywołanie właśnie ustawiło, ale prąd jest jeszcze taki jak wcześniej.
 
 Funkcja zwraca `bad_argument` dla błędnego stanu lub wysokości, `out_of_region` po przekroczeniu granicy regionu, `not_found`, gdy sąsiedni chunk nie jest wczytany lub jest właśnie wyładowywany, oraz `wrong_phase` w wywołaniu dostawcy lub podczas sprawdzania uprawnień.
+
+## Odczytywanie tabliczek {#reading-signs}
+
+`Sign.read(ctx, world, pos)` odczytuje wczytaną tabliczkę zwykłą lub wiszącą w bieżącym regionie. W zakresie serwera wymaga `whole_world`. `Sign.decode(ctx, bytes)` odczytuje w dowolnym kontekście `Ctx` pojedynczy zapisany tag złożony o rozmiarze do 1 MiB. Migawka zawiera `hanging`, `waxed` i `allow_op_features`. Zarówno przód `front`, jak i tył `back` mają kolor barwnika `color`, stan świecenia `glowing`, cztery wiersze w `messages` i opcjonalne `filtered_messages`. Każdy wiersz zachowuje oryginalny komponent `component` i zwykły tekst `plain`.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.kit.{Event}
+import calcite.signs.{SignView}
+
+pub fn filtered_first_line(ctx: RegionCtx, e: Event) -> String? ! AbiError {
+    let side = (try SignView.for_command(ctx, e)) else return none
+    return some(side.filtered_lines[0].copy())
+}
+```
+
+W zdarzeniu `player_sign_command` wywołanie `SignView.for_command` ponownie odczytuje klikniętą stronę przed wykonaniem każdego polecenia. Wcześniejsze polecenie mogło zmienić tabliczkę. Jeśli ją usunęło, wywołanie zwraca `none`, a pozostałe polecenia nadal mogą się wykonać. Zdarzenie nie udostępnia ustawień filtrowania gracza. Zapisane flagi nie nadają uprawnień. Zmiana polecenia nadal wymaga `console`.
+
+`Sign.filtered_side(front)` udostępnia ten sam widok z migawki. Pole `filtered_lines` zawsze zawiera cztery wiersze. Pole `has_filtered_copy` ma wartość prawda tylko wtedy, gdy dana strona zawiera poprawną listę `filtered_messages`. Jeśli listy brakuje lub ma ona błędny format, wszystkie cztery wiersze pochodzą z `messages` po tej samej stronie.
 
 ## Ogniska {#campfires}
 
@@ -1052,6 +1163,9 @@ Wtyczka prosi o uprawnienia `commands`, `permissions`, `persistence` i `world_wr
 | `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Zastępuje całą sekcję, ponownie oblicza jej oświetlenie i wysyła ją do klientów. Wymaga uprawnienia `world_write`. | `bad_argument`, jeśli współrzędna chunka wykracza poza zakres od -134217728 do 134217727, sekcja leży nad światem lub pod nim albo numer stanu bloku lub biomu nie istnieje. `bad_layout`, jeśli `states` lub `biomes` ma niewłaściwą długość albo `reserved` jest różne od 0. `out_of_region`, `not_found`. |
 | `chunk_at(world, chunk_x, chunk_z)` | Zwraca uchwyt chunka na podstawie współrzędnych w siatce chunków. Pozwala on uzyskać dostęp do danych NBT, [rekordów](data-and-config.md#owners-and-lifetimes) i zadań chunka. | `bad_argument`, jeśli współrzędna chunka wykracza poza zakres od -134217728 do 134217727. `out_of_region`, `not_found`. `budget_exceeded`, jeśli serwerowi zabrakło wolnych uchwytów chunków. |
 | `chunk_nbt_read(chunk)` | Umieszcza dane NBT chunka w formacie zapisu Anvil w buforze tymczasowym do odczytu przez `scratch_read`. | `out_of_region`, `not_found`. `stale_handle`, jeśli uchwyt chunka stracił ważność. `budget_exceeded`, jeśli jest za dużo buforów tymczasowych. |
+| `chunk_structure_starts(chunk)` | Struktury z indeksu rozpoczynające się w tym chunku. | `out_of_region`, `not_found`, `stale_handle`, `budget_exceeded` po przekroczeniu 65536 bajtów. |
+
+Zaimportuj `ChunkStarts` z `calcite.structure_starts`. Przekaż uchwyt z `chunk_at` lub bieżącego zdarzenia `"chunk_load"` do `ChunkStarts.read(try ctx.chunk_structure_starts(chunk))`. Migawka zawiera współrzędne chunka `chunk_x` i `chunk_z` oraz listę `starts` w kolejności zapisu. Każdy początek ma identyfikator `structure`, liczbę odwołań `references`, granice `bounds` wraz z krawędziami i pole `pieces` typu `List<StartPiece>`. Każda część ma pole `kind`, puste w razie braku typu, oraz granice `bounds` w postaci `BlockBox` obejmującej obie krawędzie. Wywołanie pomija początki bez obwiedni, nie ładuje chunków i nie podąża za odwołaniami. Części mogą sięgać do innych chunków. Sam indeks nie wskazuje, które bloki zostały umieszczone.
 
 Dostęp do danych bytów blokowych i chunków wymaga zwykłego wywołania regionalnego i w pełni wczytanego chunka w danym regionie. Zmiany wchodzą w życie dopiero po pomyślnym zakończeniu wywołania. Odczyty zwracają zatwierdzone dane. Uchwyt zwrócony przez `chunk_at` możesz zachować między wywołaniami. Uchwyt przekazany w zdarzeniu dotyczącym chunka jest ważny tylko w trakcie obsługi tego zdarzenia. Przy każdym odczycie serwer sprawdza, czy chunk jest nadal w pełni wczytany w regionie wywołania. Odczytaj nieskompresowane dane NBT w formacie Anvil za pomocą `scratch_read`, a następnie zwolnij bufor za pomocą `scratch_free`.
 

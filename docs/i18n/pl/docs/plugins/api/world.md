@@ -776,3 +776,127 @@ int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* ou
 | `world` | [`handle:world`](README.md#handles) | Wczytany świat. |
 
 Wynik: `bytes`. Lista NBT z identyfikatorami funkcji w postaci ciągów znaków. Kolejność może się zmieniać.
+
+## world_void_damage
+
+Odczytuje zasadę wraz ze zmianami zleconymi w tym wywołaniu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 527 | 1.148 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Wczytany świat. |
+
+Wynik: [`layout:WorldVoid`](types.md#worldvoid). Obrażenia od pustki dla żywych istot we wczytanym świecie.
+
+## world_set_void_damage
+
+Zleca zmianę na granicy ticka. Zasada obowiązuje do wyładowania świata. Ujemne obrażenia i wartości nieskończone lub NaN skutkują `bad_argument`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 528 | 1.148 | global, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Wczytany świat. |
+| `enabled` | `bool` | Czy pustka zadaje obrażenia. |
+| `amount` | `f32` | Obrażenia na uderzenie przed zastosowaniem zwykłych zasad. Zero pomija uderzenie. |
+| `offset` | `f64` | Wysokość względem dolnej granicy budowania. Wartości ujemne ustawiają próg obrażeń poniżej tej granicy. Wartość domyślna to -64. Obrażenia dotyczą tylko bytów poniżej progu. |
+
+W razie powodzenia zwraca 0.
+
+## world_sound_with
+
+Jak `world_sound` z opcjami odtwarzania. Stały zasięg albo ten, z którym wtyczka zarejestrowała dźwięk, zastępuje promień zależny od głośności. Dźwięk otrzymują tylko gracze w odległości mniejszej od tego promienia, a klient nadal ścisza go zależnie od głośności.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 533 | 1.151 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat, do którego należy ten region. |
+| `sound` | `str` | Identyfikator dźwięku. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | Kategoria określająca, który suwak reguluje głośność dźwięku. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Pozycja. |
+| `volume` | `f32` | Głośność. Wartość 1 oznacza zwykłą głośność. Powyżej 1 dźwięk słychać z większej odległości. |
+| `pitch` | `f32` | Wysokość dźwięku. Wartość 1 oznacza zwykłą wysokość. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Opcjonalne ustawienia wariantu, kodowania i zasięgu dźwięku. Nieużywane pola ustaw na zero. |
+
+W razie powodzenia zwraca 0.
+
+## world_clock
+
+Odczytuje działający lub wstrzymany zegar w tym świecie. Uwzględnia zmiany czasu zakolejkowane w tym wywołaniu. Nieprawidłowy klucz daje `bad_argument`, a nieznany `not_found`. `paused` oznacza pauzę samego zegara i pozostaje fałszem, gdy zegary zatrzymuje `/tick freeze`. Usunięty świat daje `stale_handle`, a świat w trakcie otwierania `pending`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 535 | 1.153 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_world_clock(uint64_t ctx, uint64_t world, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `name` | `str` | Klucz z `world_clock` lub pusty ciąg znaków dla zegara domyślnego. |
+
+Wynik: `bytes`. Złożony znacznik NBT zawierający `name` (ciąg znaków), `ticks` (long), `fraction` i ustawioną wartość `rate` (float) oraz flagi bajtowe `paused`, `advance_time`, `is_default` i `own_clocks`. Pusty, gdy nie wskazano zegara, a świat nie ma zegara domyślnego.
+
+## terrain_request_batch
+
+Prosi o tymczasowe bilety wczytywania dla wszystkich chunków albo żadnego. Wczytywanie może wygenerować teren. Najpierw zasubskrybuj `terrain_result`. Limit biletów jest wspólny z `terrain_request`. Limit dotyczy całego serwera. Gotowy chunk pozostaje wczytany do dostarczenia wyniku. Przeładowanie wtyczki usuwa wynik.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 537 | 1.154 | region, global, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t flags, int64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat docelowy. |
+| `chunks` | `bytes` | Od jednej do szesnastu par współrzędnych chunków. Każda para to X, a następnie Z jako `i32` w porządku little-endian od -1875000 do 1874999 włącznie. |
+| `flags` | `u32` | 0. Inne bity dają `bad_argument`. |
+
+Wynik: `i64`. Dodatni numer tego żądania, który powtarza jego `terrain_result`.
+
+## region_owns_chunks
+
+Sprawdza, czy bieżące wywołanie ma pod kontrolą prostokąt chunków wraz z oboma narożnikami. Granice muszą być uporządkowane, mieścić się w 32-bitowych współrzędnych bloków ze znakiem i obejmować najwyżej 1024 chunki. Nie ładuje ani nie rezerwuje chunków.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 538 | 1.154 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint32_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `min_x` | `i32` | Najmniejsze X chunka. |
+| `min_z` | `i32` | Najmniejsze Z chunka. |
+| `max_x` | `i32` | Największe X chunka. |
+| `max_z` | `i32` | Największe Z chunka. |
+
+Wynik: `bool`. Prawda w zakresie serwera lub gdy wszystkie chunki należą do regionu, także tymczasowo. Fałsz w wywołaniach globalnych i na żywo.
