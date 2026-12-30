@@ -34,7 +34,7 @@ import plugin.abi_v1.{CAP_CONSOLE, CAP_WORLD_WRITE, EVENT_COMMAND_PREPROCESS, EV
 import plugin.abi_v1.{Abilities, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_LIVE, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode, WorldInfo}
 import plugin.abi_v1.{ABI_MINOR, ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_INVOCATION_INPUT, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PARTICLE_FLAG_FORCE, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, REGISTRY_GAME_EVENT, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, TRANSLATE_FLAG_RESUME, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_LIVE, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
-import plugin.abi_v1.{WorldBorderState, REGISTRY_DIMENSION_TYPE, WORLD_FLAG_HARDCORE, WORLD_FLAG_PVP, WORLD_FLAG_RAINING, WORLD_FLAG_SPAWNING, WORLD_FLAG_THUNDERING, WorldState}
+import plugin.abi_v1.{WorldBorderState, REGISTRY_DIMENSION_TYPE, WORLD_FLAG_HARDCORE, WORLD_FLAG_HAS_WEATHER, WORLD_FLAG_PVP, WORLD_FLAG_RAINING, WORLD_FLAG_SPAWNING, WORLD_FLAG_THUNDERING, WorldState}
 import plugin.abi_v1.{PROVIDER_LOOT, PROVIDER_TRADES}
 import plugin.item_stacks.{checked_stack}
 import plugin.particles.{read_particle}
@@ -96,7 +96,7 @@ import plugin.legacy_items.{keep_in_field, keep_levels, older_event, older_stack
 import registry.registry.{Registry}
 import registry.registries.{Registries, builtin_registries}
 import registry.streams.{Streams}
-import protocol.play.{Abilities as PlayerAbilities}
+import protocol.play.{Abilities as PlayerAbilities, ClockUpdate}
 import random.legacy.{LegacyRandom}
 import registry.builtin.{builtin_entries}
 import resources.identifier.{Identifier}
@@ -1791,7 +1791,11 @@ impl WorldChange {
             WorldChange.Pvp(on) => row.set(WORLD_FLAG_PVP, on),
             WorldChange.Spawning(on) => row.set(WORLD_FLAG_SPAWNING, on),
             WorldChange.Difficulty(id) => row.difficulty = if row.has(WORLD_FLAG_HARDCORE) { 3u32 } else { u32.wrap(id) },
-            WorldChange.Time(ticks) => row.time = i64(ticks),
+            WorldChange.Time(ticks) => {
+                row.time = i64(ticks)
+                row.time_set = true
+                row.own_clocks = true
+            },
             WorldChange.Weather(kind, _) => {
                 row.set(WORLD_FLAG_RAINING, kind != 0)
                 row.set(WORLD_FLAG_THUNDERING, kind == 2)
@@ -1801,9 +1805,40 @@ impl WorldChange {
     }
 }
 
+// The numbers change every tick. The keys are already in the shared
+// registry. Worlds following the same clocks share one frame.
+pub struct ClockFrame {
+    pub registries: Shared<Registries>?
+    pub readings: List<(ClockUpdate, bool)>
+    pub advance: bool
+}
+
+pub struct PersonalSky {
+    pub mode: i32 = 0
+    pub ticks: i32 = 0
+    pub weather: i32 = -1
+}
+
+// The same adjustment for the clock in the packet and the plugin's view.
+pub fn show_player_time(clock: mut ClockUpdate, mode: i32, ticks: i32) {
+    if mode == 1 {
+        clock.total_ticks = i64(ticks)
+        clock.partial_tick = 0.0f32
+        clock.rate = 0.0f32
+    } else if mode == 2 {
+        clock.total_ticks = clock.total_ticks.wrapping_add(i64(ticks))
+        // The moon's phases go round in 8 days.
+        if clock.total_ticks < 0 { clock.total_ticks = clock.total_ticks % 192000 + 192000 }
+    }
+}
+
 /// A world's state as `world_state` gives it: `flags` are `WorldFlag`'s, `time` and `day_length`
 /// its default clock's, 0 where it has none, and `world` its handle, 0 for one that's gone.
 pub struct WorldRow {
+    pub clocks: Shared<ClockFrame>? = none
+    pub default_clock: i32? = none
+    pub own_clocks: bool = false
+    time_set: bool = false
     pub world: u64 = 0
     pub time: i64 = 0
     pub day_length: u32 = 0
@@ -1814,6 +1849,48 @@ pub struct WorldRow {
 }
 
 impl WorldRow {
+    // Empty selects the default. A world without one can still have named clocks.
+    fn clock(self, name: String, sky: PersonalSky?) -> Tag ! i32 {
+        var fields = JavaHashMap<String, Tag>()
+        if name.is_empty() and self.default_clock == none { return Tag.Compound(fields) }
+        let frame = self.clocks else fail STATUS_WRONG_PHASE
+        let regs = frame.value.registries else fail STATUS_WRONG_PHASE
+        let at = regs.value.find("world_clock") else fail STATUS_NOT_FOUND
+        let id = if name.is_empty() {
+            self.default_clock!
+        } else {
+            let key = try bounded_id(name)
+            if key.path.is_empty() { fail STATUS_BAD_ARGUMENT }
+            let found = regs.value.synced[at].id(key) else fail STATUS_NOT_FOUND
+            found
+        }
+        let i = usize.wrap(id)
+        if i >= frame.value.readings.len() { fail STATUS_NOT_FOUND }
+        let key = regs.value.synced[at].name_of(i) else fail STATUS_NOT_FOUND
+        let (sample, paused) = frame.value.readings[i]
+        if sample.clock != id { fail STATUS_NOT_FOUND }
+        let primary = some(id) == self.default_clock
+        var clock = sample
+        if primary and self.time_set {
+            clock.total_ticks = self.time
+            clock.partial_tick = 0.0f32
+        }
+        if let p = sky {
+            if paused or not frame.value.advance { clock.rate = 0.0f32 }
+            show_player_time(mut clock, p.mode, p.ticks)
+        } else {
+            fields.insert("paused", Tag.Byte(if paused { 1i8 } else { 0i8 }))
+            fields.insert("advance_time", Tag.Byte(if frame.value.advance { 1i8 } else { 0i8 }))
+            fields.insert("is_default", Tag.Byte(if primary { 1i8 } else { 0i8 }))
+            fields.insert("private", Tag.Byte(if self.own_clocks { 1i8 } else { 0i8 }))
+        }
+        fields.insert("name", Tag.Str(key))
+        fields.insert("ticks", Tag.Long(clock.total_ticks))
+        fields.insert("fraction", Tag.Float(clock.partial_tick))
+        fields.insert("rate", Tag.Float(clock.rate))
+        return Tag.Compound(fields)
+    }
+
     pub fn has(self, flag: u32) -> bool {
         return self.flags & flag != 0
     }
@@ -2363,6 +2440,7 @@ fn fire_answer(cancelled: bool, payload: List<u8>) -> List<u8> {
 }
 
 pub struct OnlinePlayer {
+    pub sky: PersonalSky? = none
     pub mining_origin: i64 = 0
     pub mining_views: Shared<List<ViewRow>>? = none
     pub visibility: VisibilitySnapshot? = none
@@ -4401,7 +4479,7 @@ impl CoreHost {
             if let rows = b.world_rows {
                 status = STATUS_STALE_HANDLE
                 for row in rows.value {
-                    if row.world == world.raw { found = some(row) }
+                    if row.world == world.raw { found = some(row.copy()) }
                 }
             }
         }
@@ -7788,6 +7866,45 @@ impl HostV1 for CoreHost {
         return self.queue_player(PlayerChange.ClearTitle(player.raw, reset), 0, some(player))
     }
 
+    fn player_sky(mut self, ctx: CtxToken, player: AbiHandle, out: mut List<u8>) -> i32 {
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
+        var sky = p.sky else return STATUS_WRONG_PHASE
+        let world = AbiHandle { raw: p.info.world }
+        let row = match self.world_row(ctx, world) { ok(v) => v, err(e) => return e }
+        // The directory shows committed overrides. Apply only this invocation's
+        // later edits, leaving the shared directory and other players alone.
+        var s = unsafe { state_at(self.state) }
+        if s.value.effects != 0 {
+            let e = s.value.changes()
+            for change in e.value.players {
+                match change {
+                    PlayerChange.OwnTime(raw, _, mode, ticks) => {
+                        if raw == player.raw {
+                            sky.mode = mode
+                            sky.ticks = if mode == 0 { 0 } else { ticks }
+                        }
+                    },
+                    PlayerChange.OwnWeather(raw, _, kind) => { if raw == player.raw { sky.weather = kind } },
+                    _ => {},
+                }
+            }
+            unsafe { _ = e.into_ptr() }
+        }
+        unsafe { _ = s.into_ptr() }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert("mode", Tag.Int(sky.mode))
+        fields.insert("ticks", Tag.Int(sky.ticks))
+        fields.insert("weather", Tag.Int(sky.weather))
+        fields.insert("has_weather", Tag.Byte(if row.has(WORLD_FLAG_HAS_WEATHER) { 1i8 } else { 0i8 }))
+        if row.default_clock != none {
+            let clock = match row.clock(String(), some(sky)) { ok(v) => v, err(e) => return e }
+            fields.insert("clock", clock)
+        }
+        if let err(_) = Tag.Compound(fields).write_any(mut out) { return STATUS_INTERNAL }
+        return STATUS_OK
+    }
+
     fn player_set_time(mut self, ctx: CtxToken, player: AbiHandle, mode: i32, ticks: i32) -> i32 {
         if mode < 0 or mode > 2 or (mode == 1 and ticks < 0) { return STATUS_BAD_ARGUMENT }
         if let err(e) = self.local_player(player) { return e }
@@ -9732,6 +9849,13 @@ impl HostV1 for CoreHost {
             ok(border) => out = border,
             err(status) => return status,
         }
+        return STATUS_OK
+    }
+
+    fn world_clock(mut self, ctx: CtxToken, world: AbiHandle, name: String, out: mut List<u8>) -> i32 {
+        let row = match self.world_row(ctx, world) { ok(v) => v, err(e) => return e }
+        let clock = match row.clock(name, none) { ok(v) => v, err(e) => return e }
+        if let err(_) = clock.write_any(mut out) { return STATUS_INTERNAL }
         return STATUS_OK
     }
 

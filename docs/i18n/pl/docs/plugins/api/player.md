@@ -1556,3 +1556,21 @@ int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const 
 | `key` | `str` | Klucz w przestrzeni nazw tej wtyczki, do 128 bajtów. |
 
 W razie powodzenia zwraca 0.
+
+## player_sky
+
+Odczytuje czas i pogodę ustawione dla gracza wraz z oczekującymi zmianami z tego wywołania. Osobisty czas dotyczy tylko domyślnego zegara.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 503 | 1.124 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_sky(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
+
+Wynik: `bytes`. Złożony znacznik NBT zawierający `mode` i `ticks` z `player_set_time`, `weather` z `player_set_weather` (liczby całkowite) i `has_weather` (bajt). Jeśli istnieje domyślny zegar, `clock` zawiera `name`, `ticks`, `fraction` i `rate` w postaci wysyłanej przez serwer.

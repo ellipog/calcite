@@ -216,6 +216,24 @@ pub fn market_day() -> (Json, Json) ! AbiError {
 
 `WorldClock.live` och `Timeline.live` läser filerna från valda paket. Använd `Timeline.read` för JSON du redan har. Markörernas nycklar måste vara unika för varje klocka. Markörerna måste ligga före periodens slut, medan spårets sista nyckelbild får ligga precis på gränsen. Sätt `period_ticks` till `none` för engångsmarkörer. Skicka antalet tick från klockan som styr tidslinjen till `occurs_at` och `resolve_to`. Använd `WorldState.time` enbart för världens standardklocka. Vid en återkommande markör går `resolve_to` en hel period framåt.
 
+När paketet har lästs in skickar du det andra JSON-värdet från `market_day()` som `file`. `Timeline.sample` läser av `market:bell` i den här världen även om en annan klocka är standard. Vid tick 100 returnerar exemplet 1300, det absoluta tickvärdet för nästa öppning. Pauser och ändrad hastighet påverkar hur lång tid det tar att nå dit.
+
+```calx
+import calcite.{AbiError, RegionCtx, World}
+import calcite.clocks.{Timeline}
+import std.json.{Json}
+
+pub fn next_market_open(ctx: RegionCtx, world: World, file: Json) -> i64 ! AbiError {
+    let day = try Timeline.read(file)
+    let bell = try day.sample(ctx, world)
+    return try day.resolve_to("market:open", bell.ticks)
+}
+```
+
+I `RegionCtx`, `ServerCtx` eller `GlobalCtx` returnerar `default_clock(ctx, world)` (ABI `world_clock`) värdet `none` om världen saknar en standardklocka. `WorldClock.state` och `Timeline.sample` ger felet `not_found` om den namngivna klockan saknas. `ClockState` innehåller namnet `name`, hela tick (`ticks`) och andelen av ett tick (`fraction`). `is_default` anger om klockan är standard och `own_clocks` om världen har en egen uppsättning klockor. `rate` är den inställda hastigheten. `shown_rate()` ger noll när `paused` är sant eller `advance_time` är falskt.
+
+Använd `PlayerSky.read(ctx, player)` (ABI `player_sky`) i `RegionCtx` för en spelare i regionen eller i `ServerCtx`. Resultatet innehåller spelarens gällande inställningar och de ändringar som den här återanropsfunktionen redan har köat. Bara standardklockan kan låsas vid en tidpunkt eller förskjutas med `mode` och `ticks`. `clock` innehåller de värden servern skulle skicka, eller `none` om standardklockan saknas. Klienten styr visningen. `weather` anger spelarens väderinställning (`-1` följer världen) och `has_weather` visar om världen har stöd för väder.
+
 ## Titta på en plats före en teleport {#looking-at-a-place-before-a-teleport}
 
 `block_get` ser bara den anropande regionen. De här ser vilken inläst värld som helst, från en region eller den globala instansen, så en plugin kan hitta en säker plats innan den teleporterar någon:

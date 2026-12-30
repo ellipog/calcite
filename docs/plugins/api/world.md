@@ -758,3 +758,22 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 | `chunk_z` | `i32` | The chunk's Z. |
 
 Returns 1 for yes and 0 for no.
+
+## world_clock
+
+Read a running or paused clock in this world. Includes time changes queued by this call. An invalid key gives `bad_argument` and an unknown key gives `not_found`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.124 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_clock(uint64_t ctx, uint64_t world, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `name` | `str` | A `world_clock` key or the empty string for the default. |
+
+Result: `bytes`. An NBT compound with `name` (string), `ticks` (long), `fraction` and configured `rate` (floats), and the byte flags `paused`, `advance_time`, `is_default` and `private`. Empty when the world has no default and none was named.

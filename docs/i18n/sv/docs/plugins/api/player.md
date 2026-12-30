@@ -1556,3 +1556,21 @@ int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const 
 | `key` | `str` | En nyckel i den här pluginens namnrymd på högst 128 byte. |
 
 Returnerar 0 vid framgång.
+
+## player_sky
+
+Läs den tid och det väder som angetts för en spelare, inklusive väntande ändringar från anropet. Spelarens egen tid påverkar bara standardklockan.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 503 | 1.124 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_sky(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren i den här regionen. |
+
+Resultat: `bytes`. En NBT-sammansättning med `mode` och `ticks` från `player_set_time`, `weather` från `player_set_weather` (heltal) och `has_weather` (byte). Om det finns en standardklocka innehåller `clock` fälten `name`, `ticks`, `fraction` och `rate` som servern skulle skicka dem.

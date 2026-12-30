@@ -758,3 +758,22 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 | `chunk_z` | `i32` | O Z do chunk. |
 
 Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## world_clock
+
+Lê um relógio em execução ou em pausa neste mundo. Inclui as mudanças de horário pendentes desta chamada. Uma chave inválida retorna `bad_argument` e uma desconhecida retorna `not_found`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.124 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_clock(uint64_t ctx, uint64_t world, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `name` | `str` | Uma chave de `world_clock` ou uma string vazia para o relógio padrão. |
+
+Resultado: `bytes`. Um composto NBT com `name` (string), `ticks` (long), `fraction` e a `rate` configurada (float), além dos indicadores de um byte `paused`, `advance_time`, `is_default` e `private`. Vazio se nenhum relógio foi especificado e o mundo não tem relógio padrão.

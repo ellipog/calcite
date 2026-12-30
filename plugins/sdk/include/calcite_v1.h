@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 123u
-#define CALCITE_V1_ABI_VERSION 0x1007bu
-#define CALCITE_V1_FN_COUNT 502u
+#define CALCITE_V1_ABI_MINOR 124u
+#define CALCITE_V1_ABI_VERSION 0x1007cu
+#define CALCITE_V1_FN_COUNT 504u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2575,6 +2575,8 @@ typedef struct CalciteHostV1 {
     int32_t (*server_ticking_worlds)(void* host, uint64_t ctx);
     int32_t (*server_pause_hold)(void* host, uint64_t ctx, uint32_t ticks);
     int32_t (*server_paused)(void* host, uint64_t ctx);
+    int32_t (*world_clock)(void* host, uint64_t ctx, uint64_t world, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_sky)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5072,6 +5074,14 @@ CALCITE_V1_IMPORT("server_pause_hold") int32_t calcite_v1_server_pause_hold(uint
  * hold takes effect at the next decision. This flag is independent of `/tick freeze`. (ID 501)
  */
 CALCITE_V1_IMPORT("server_paused") int32_t calcite_v1_server_paused(uint64_t ctx);
+/* Read a running or paused clock in this world. Includes time changes queued by this call. An
+ * invalid key gives `bad_argument` and an unknown key gives `not_found`. (ID 502)
+ */
+CALCITE_V1_IMPORT("world_clock") int32_t calcite_v1_world_clock(uint64_t ctx, uint64_t world, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+/* Read the time and weather set for one player, including this call’s pending edits. Only the
+ * default clock takes the player’s time override. (ID 503)
+ */
+CALCITE_V1_IMPORT("player_sky") int32_t calcite_v1_player_sky(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

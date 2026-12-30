@@ -758,3 +758,22 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 | `chunk_z` | `i32` | Die Z-Koordinate des Chunks. |
 
 Gibt 1 für ja und 0 für nein zurück.
+
+## world_clock
+
+Liest eine laufende oder angehaltene Uhr dieser Welt einschließlich der in diesem Aufruf vorgemerkten Zeitänderungen. Ein ungültiger Schlüssel ergibt `bad_argument`, ein unbekannter `not_found`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.124 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_world_clock(uint64_t ctx, uint64_t world, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `name` | `str` | Ein Schlüssel aus `world_clock` oder eine leere Zeichenfolge für die Standarduhr. |
+
+Ergebnis: `bytes`. Ein NBT-Verbund mit `name` (Zeichenfolge), `ticks` (Long), `fraction` und der eingestellten `rate` (Float) sowie den Byte-Flags `paused`, `advance_time`, `is_default` und `private`. Leer, wenn keine Uhr angegeben wurde und die Welt keine Standarduhr hat.

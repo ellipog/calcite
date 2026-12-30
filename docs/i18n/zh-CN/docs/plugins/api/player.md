@@ -1556,3 +1556,21 @@ int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const 
 | `key` | `str` | 本插件命名空间内的键，最多 128 字节。 |
 
 成功时返回 0。
+
+## player_sky
+
+读取单个玩家的时间和天气设置，包括本次调用中尚未提交的更改。玩家的个人时间仅影响默认时钟。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 503 | 1.124 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_sky(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+
+结果： `bytes`. NBT 复合标签，包含 `player_set_time` 的 `mode` 和 `ticks`、`player_set_weather` 的 `weather`（整数）以及 `has_weather`（字节）。如果存在默认时钟，`clock` 包含服务器准备发送的 `name`、`ticks`、`fraction` 和 `rate`。

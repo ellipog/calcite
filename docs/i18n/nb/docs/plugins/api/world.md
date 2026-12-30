@@ -758,3 +758,22 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 | `chunk_z` | `i32` | Z for chunken. |
 
 Returnerer 1 for ja og 0 for nei.
+
+## world_clock
+
+Les en klokke i denne verdenen, enten den går eller er satt på pause. Tar med tidsendringer som er lagt i kø i dette kallet. En ugyldig nøkkel gir `bad_argument`, og en ukjent nøkkel gir `not_found`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.124 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_clock(uint64_t ctx, uint64_t world, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `name` | `str` | En nøkkel i `world_clock` eller en tom streng for standardklokken. |
+
+Resultat: `bytes`. En NBT-sammensetning med `name` (streng), `ticks` (long), `fraction` og innstilt `rate` (float) og byteflaggene `paused`, `advance_time`, `is_default` og `private`. Tom hvis ingen klokke er angitt og verdenen mangler standardklokke.

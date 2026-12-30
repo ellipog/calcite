@@ -4056,4 +4056,20 @@ int32_t calcite_v1_server_paused(uint64_t ctx) {
     return t->server_paused(t->host, ctx);
 }
 
+int32_t calcite_v1_world_clock(uint64_t ctx, uint64_t world, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 502u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_clock) + sizeof(t->world_clock) || t->world_clock == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_clock(t->host, ctx, world, name_ptr, name_len, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_player_sky(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 503u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_sky) + sizeof(t->player_sky) || t->player_sky == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_sky(t->host, ctx, player, out_ptr, out_cap);
+}
+
 #endif

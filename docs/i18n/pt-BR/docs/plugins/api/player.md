@@ -1556,3 +1556,21 @@ int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const 
 | `key` | `str` | Uma chave no espaço de nomes deste plugin, com até 128 bytes. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## player_sky
+
+Lê a hora e o clima definidos para um jogador, incluindo as alterações pendentes desta chamada. A hora personalizada só afeta o relógio padrão.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 503 | 1.124 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_sky(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador nesta região. |
+
+Resultado: `bytes`. Um composto NBT com `mode` e `ticks` de `player_set_time`, `weather` de `player_set_weather` (inteiros) e `has_weather` (byte). Se houver um relógio padrão, `clock` contém `name`, `ticks`, `fraction` e `rate` como o servidor os enviaria.

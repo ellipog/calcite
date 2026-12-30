@@ -216,6 +216,24 @@ pub fn market_day() -> (Json, Json) ! AbiError {
 
 `WorldClock.live` e `Timeline.live` leem os arquivos dos pacotes selecionados. Use `Timeline.read` se já tiver o JSON. As chaves dos marcadores devem ser únicas por relógio. Os marcadores devem vir antes do fim do período, mas o último quadro-chave de uma faixa pode coincidir com esse limite. Para marcadores sem repetição, defina `period_ticks` como `none`. Passe para `occurs_at` e `resolve_to` os ticks do relógio que controla a linha do tempo. Use `WorldState.time` somente para o relógio padrão do mundo. Quando o relógio está em um marcador periódico, `resolve_to` avança um período inteiro.
 
+Depois de carregar o pacote, passe o segundo valor JSON de `market_day()` como `file`. `Timeline.sample` lê `market:bell` neste mundo mesmo que outro relógio seja o padrão. No tick 100, o exemplo retorna 1300, o tick absoluto da próxima abertura. Pausas e mudanças de velocidade afetam quanto tempo falta para a abertura.
+
+```calx
+import calcite.{AbiError, RegionCtx, World}
+import calcite.clocks.{Timeline}
+import std.json.{Json}
+
+pub fn next_market_open(ctx: RegionCtx, world: World, file: Json) -> i64 ! AbiError {
+    let day = try Timeline.read(file)
+    let bell = try day.sample(ctx, world)
+    return try day.resolve_to("market:open", bell.ticks)
+}
+```
+
+Em `RegionCtx`, `ServerCtx` ou `GlobalCtx`, `default_clock(ctx, world)` (ABI `world_clock`) retorna `none` se o mundo não tiver um relógio padrão. `WorldClock.state` e `Timeline.sample` retornam o erro `not_found` se o relógio indicado não existir. `ClockState` contém o nome `name`, os ticks inteiros (`ticks`) e a fração de tick (`fraction`). `is_default` identifica o relógio padrão e `own_clocks` indica se o mundo tem seu próprio conjunto de relógios. `rate` é a velocidade configurada. `shown_rate()` retorna zero quando `paused` é verdadeiro ou `advance_time` é falso.
+
+Use `PlayerSky.read(ctx, player)` (ABI `player_sky`) em `RegionCtx` para um jogador da região ou em `ServerCtx`. O resultado inclui as configurações individuais já aplicadas e as alterações que esse callback já colocou na fila. `mode` e `ticks` só podem fixar ou deslocar a hora do relógio padrão. `clock` contém os valores que o servidor enviaria, ou `none` se não houver relógio padrão. O cliente controla a renderização. `weather` indica o clima definido para o jogador (`-1` segue o clima do mundo) e `has_weather` informa se o mundo tem clima.
+
 ## Olhar um lugar antes de um teletransporte {#looking-at-a-place-before-a-teleport}
 
 `block_get` só vê a região que chama. Estas veem qualquer mundo carregado, de uma região ou da instância global, então um plugin pode encontrar um lugar seguro antes de teletransportar alguém:

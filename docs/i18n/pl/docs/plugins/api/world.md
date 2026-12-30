@@ -758,3 +758,22 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 | `chunk_z` | `i32` | Współrzędna Z chunku. |
 
 Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## world_clock
+
+Odczytuje działający lub wstrzymany zegar w tym świecie. Uwzględnia zmiany czasu zakolejkowane w tym wywołaniu. Nieprawidłowy klucz daje `bad_argument`, a nieznany `not_found`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.124 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_world_clock(uint64_t ctx, uint64_t world, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `name` | `str` | Klucz z `world_clock` lub pusty ciąg znaków dla zegara domyślnego. |
+
+Wynik: `bytes`. Złożony znacznik NBT zawierający `name` (ciąg znaków), `ticks` (long), `fraction` i ustawioną wartość `rate` (float) oraz flagi bajtowe `paused`, `advance_time`, `is_default` i `private`. Pusty, gdy nie wskazano zegara, a świat nie ma zegara domyślnego.

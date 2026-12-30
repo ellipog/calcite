@@ -216,6 +216,24 @@ pub fn market_day() -> (Json, Json) ! AbiError {
 
 `WorldClock.live` und `Timeline.live` lesen die Dateien der ausgewählten Pakete. Vorhandenes JSON liest du mit `Timeline.read`. Markenschlüssel müssen pro Uhr eindeutig sein. Marken müssen vor dem Ende der Periode liegen, das letzte Schlüsselbild einer Spur darf genau auf das Ende fallen. Setze `period_ticks` für einmalige Marken auf `none`. Übergib `occurs_at` und `resolve_to` die Ticks der zugehörigen Uhr. Verwende `WorldState.time` nur für die Standarduhr der Welt. An einer wiederkehrenden Marke springt `resolve_to` eine ganze Periode weiter.
 
+Übergib nach dem Laden des Datenpakets den zweiten JSON-Wert aus `market_day()` als `file`. `Timeline.sample` liest in dieser Welt `market:bell` aus, auch wenn eine andere Uhr die Standarduhr ist. Bei Tick 100 liefert das Beispiel 1300, den absoluten Tick der nächsten Öffnung. Pausen und Tempoänderungen beeinflussen, wann die Uhr ihn erreicht.
+
+```calx
+import calcite.{AbiError, RegionCtx, World}
+import calcite.clocks.{Timeline}
+import std.json.{Json}
+
+pub fn next_market_open(ctx: RegionCtx, world: World, file: Json) -> i64 ! AbiError {
+    let day = try Timeline.read(file)
+    let bell = try day.sample(ctx, world)
+    return try day.resolve_to("market:open", bell.ticks)
+}
+```
+
+In `RegionCtx`, `ServerCtx` oder `GlobalCtx` liefert `default_clock(ctx, world)` (ABI `world_clock`) für eine Welt ohne Standarduhr `none`. Fehlt eine benannte Uhr, melden `WorldClock.state` und `Timeline.sample` den Fehler `not_found`. `ClockState` enthält `name`, ganze Ticks (`ticks`) und den Bruchteil eines Ticks (`fraction`). `is_default` kennzeichnet die Standarduhr. `own_clocks` zeigt an, ob die Welt einen eigenen Satz Uhren hat. `rate` ist das eingestellte Tempo. `shown_rate()` liefert null, wenn `paused` wahr oder `advance_time` falsch ist.
+
+Verwende `PlayerSky.read(ctx, player)` (ABI `player_sky`) in `RegionCtx` für einen Spieler der Region oder in `ServerCtx`. Du erhältst die übernommenen Einstellungen einschließlich der Änderungen, die dieser Callback bereits vorgemerkt hat. Mit `mode` und `ticks` lässt sich nur die Standarduhr anhalten oder verschieben. `clock` enthält die Werte, die der Server senden würde, oder `none` ohne Standarduhr. Die Darstellung bestimmt der Client. `weather` gibt die Wettervorgabe an (`-1` übernimmt das Wetter der Welt), `has_weather` zeigt an, ob die Welt Wetter unterstützt.
+
 ## Ziel vor dem Teleportieren prüfen {#looking-at-a-place-before-a-teleport}
 
 `block_get` erfasst nur die aufrufende Region. Mit den folgenden Funktionen kannst du aus einer Region oder der globalen Instanz jede geladene Welt abfragen. So findest du einen sicheren Ort, bevor du jemanden dorthin teleportierst.

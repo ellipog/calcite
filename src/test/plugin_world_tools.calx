@@ -4,7 +4,7 @@
 /// it, a chest's items included.
 module test.plugin_world_tools
 
-import plugin.abi_v1.{STATUS_WRONG_PHASE}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_OUT_OF_REGION, STATUS_WRONG_PHASE}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
@@ -212,8 +212,9 @@ pub fn fling(ctx: RegionCtx, src: Source, x: i32) -> Text { return Text.plain(ma
 "#
 
 const WARDS: str = #"
-import calcite.{AbiError, BlockPos, GlobalCtx, LOG_LEVEL_INFO, Location, REGISTRY_BIOME, RegionCtx, STATUS_NOT_FOUND, STATUS_PENDING, Uuid, World}
+import calcite.{AbiError, BlockPos, GlobalCtx, LOG_LEVEL_INFO, Location, Player, REGISTRY_BIOME, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, STATUS_OUT_OF_REGION, STATUS_PENDING, Uuid, World}
 import calcite.attrs.{Owner, command, on, plugin, session}
+import calcite.clocks.{PlayerSky, default_clock}
 import calcite.kit.{Event, Source, Text, from_bytes, to_bytes}
 import calcite.world_tools.{
     ACT_ARRIVE, ACT_HEAL, ACT_HUNGER, ACT_BREAK, ACT_BUILD, ACT_DROP, ACT_ENTER, ACT_FALL_HURT, ACT_LEAVE, ACT_MOB_HURT, ACT_MOB_SPAWN, ACT_MONSTER_SPAWN, ACT_PICK_UP, ACT_PLACED_HURT, ACT_PLAYER_HURT, ACT_PVP, ACT_WARP, BoxesChanged, CAUSE_DECAY, CAUSE_FLUID_FORM, CAUSE_GROWTH, CAUSE_PISTON, CAUSE_SPREAD, CHANGE_ENTITY_GONE, CHANGE_ITEM_JOINED, CHANGE_ITEM_MADE, CHANGE_SLOT, EDIT_DONE, Edit, Guard, ItemIds, all_commanded, all_explosions, all_fire, all_fluids, copy_area,
@@ -221,7 +222,7 @@ import calcite.world_tools.{
 }
 import std.nbt.{Tag}
 
-@plugin(id: "wards")
+@plugin(id: "wards", api: "1.124")
 pub struct Wards {
     watching: Watching
     changes: Changes
@@ -246,6 +247,7 @@ pub struct Wards {
     hang: Hang
     wall: Wall
     sky: Sky
+    sky_read: SkyRead
     scratch: Scratch
     opened: Opened
     ended: Ended
@@ -258,11 +260,62 @@ pub struct Opened {
     pub world: u64 = 0
 }
 
+// Sample the player and the world's clock in the same call. A held clock
+// stops completely. The offset in this scene goes back across tick zero.
+fn checked_sky(ctx: RegionCtx, p: Player) -> PlayerSky ! AbiError {
+    let personal = try PlayerSky.read(ctx, p)
+    let world = World { raw: (try ctx.player_location(p)).world }
+    if let base = try default_clock(ctx, world) {
+        let shown = personal.clock else fail AbiError { code: -1 }
+        assert(shown.name == base.name)
+        if personal.mode == 1 {
+            assert(shown.ticks == i64(personal.ticks) and shown.fraction == 0.0f32 and shown.rate == 0.0f32)
+        } else {
+            var ticks = base.ticks
+            if personal.mode == 2 {
+                assert(personal.ticks == -7000 and ticks < 7000 and shown.rate != 0.0f32)
+                ticks += 192000 - 7000
+            }
+            assert(shown.ticks == ticks and shown.fraction == base.fraction and shown.rate == base.shown_rate())
+        }
+    } else {
+        assert(personal.clock == none)
+    }
+    return personal
+}
+
+fn sky_of(ctx: RegionCtx, name: String) -> String ! AbiError {
+    let personal = try checked_sky(ctx, try ctx.player_by_name(name))
+    let clock = if let shown = personal.clock { shown.name.copy() } else { String("none") }
+    return "seen {personal.mode} {personal.ticks} {personal.weather} {personal.has_weather} {clock}"
+}
+
+@command("skyread")
+pub fn sky_read(ctx: RegionCtx, name: String) -> Text {
+    return Text.plain(match sky_of(ctx, name) { ok(s) => s, err(e) => "failed {e.code}" })
+}
+
 // Shows whoever asks a time and a weather of their own.
 fn skied(ctx: RegionCtx, src: Source, mode: i32, ticks: i32, weather: i32) -> String ! AbiError {
     let p = src.player() else fail AbiError { code: -1 }
+    let before = try PlayerSky.read(ctx, p)
     try ctx.player_set_time(p, mode, ticks)
+    let time = try checked_sky(ctx, p)
+    let expected = if mode == 0 { 0 } else { ticks }
+    assert(time.mode == mode and time.ticks == expected and time.weather == before.weather)
     try ctx.player_set_weather(p, weather)
+    // Rejected setters leave both pending edits in place.
+    let err(bad_time) = ctx.player_set_time(p, 1, -1) else fail AbiError { code: -1 }
+    let err(bad_weather) = ctx.player_set_weather(p, 3) else fail AbiError { code: -1 }
+    assert(bad_time.code == STATUS_BAD_ARGUMENT and bad_weather.code == STATUS_BAD_ARGUMENT)
+    let pending = try checked_sky(ctx, p)
+    assert(pending.mode == mode and pending.ticks == expected and pending.weather == weather)
+    // Steve has an override in this call. Alex is either nearby or in another region.
+    let alex = try ctx.player_by_name(String("Alex"))
+    match PlayerSky.read(ctx, alex) {
+        ok(other) => assert(other.mode == 0 and other.ticks == 0 and other.weather == -1),
+        err(e) => assert(e.code == STATUS_OUT_OF_REGION),
+    }
     return "sky {mode}"
 }
 
@@ -626,9 +679,14 @@ fn bad(ctx: RegionCtx) -> String ! AbiError {
 }
 
 @command("crash")
-pub fn crash(ctx: RegionCtx) -> Text {
+pub fn crash(ctx: RegionCtx, src: Source) -> Text {
+    // A fault after staging the player's sky must leave both edits unsent.
+    let p = src.player() else return Text.plain("no player")
+    if let err(_) = ctx.player_set_time(p, 1, 12345) { return Text.plain("time failed") }
+    if let err(_) = ctx.player_set_weather(p, 2) { return Text.plain("weather failed") }
+    let ok(personal) = PlayerSky.read(ctx, p) else return Text.plain("read failed")
+    if personal.mode != 1 or personal.ticks != 12345 or personal.weather != 2 { return Text.plain("wrong pending sky") }
     let none_held = List<Text>()
-    _ = ctx
     return none_held[0].copy()
 }
 
@@ -719,14 +777,14 @@ fn notices(rig: mut Rig) -> List<String> {
 // `MISSED_UNKNOWN`, what a page of another log says it missed.
 const UNKNOWN: i64 = 9223372036854775807
 
-// What Steve is told after running the plugin's command `line`.
-fn asked(rig: mut Rig, line: String) -> String {
-    rig.clients[0].command_packets = some([])
-    rig.send(0, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+// What the player is told after running the plugin's command, Steve by default.
+fn asked(rig: mut Rig, line: String, at: usize = 0) -> String {
+    rig.clients[at].command_packets = some([])
+    rig.send(at, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
     rig.tick()
     var reply: String? = none
     for _ in 0..400 {
-        if let packets = mut rig.clients[0].command_packets {
+        if let packets = mut rig.clients[at].command_packets {
             while let (name, body) = packets.pop() {
                 if name == "system_chat" {
                     var r = Reader.new(body)
@@ -1743,6 +1801,7 @@ fn sky_scenes(rig: mut Rig, steve: usize) {
     rig.console("time set 1000")
     rig.console("weather clear")
     rig.tick_n(110)
+    _ = expect(mut rig, "skyread Steve", "seen 0 0 -1 true minecraft:overworld")
     for at in [steve, alex] { _ = skies(mut rig, at) }
     _ = expect(mut rig, String("sky 1 18000 2"), String("sky 1"))
     rig.tick_n(2)
@@ -1758,13 +1817,18 @@ fn sky_scenes(rig: mut Rig, steve: usize) {
     let (theirs, rain) = skies(mut rig, alex)
     assert(theirs.len() == 1 and theirs[0].clocks.any(|c| c.total_ticks == 6000), "another's time: {theirs.len()}")
     assert(rain.contains((1u8, 0.0f32)), "another's rain")
+    _ = expect(mut rig, "skyread Steve", "seen 1 18000 2 true minecraft:overworld")
+    let other = asked(mut rig, "skyread Alex", alex)
+    assert(other.contains("seen 0 0 -1 true minecraft:overworld"), "Alex read Steve's sky: {other}")
 
     // Into another world and back it's theirs still.
     _ = expect(mut rig, String("sky 2 -7000 0"), String("sky 2"))
+    _ = expect(mut rig, "skyread Steve", "seen 2 -7000 0 true minecraft:overworld")
     _ = skies(mut rig, steve)
     rig.console("execute in minecraft:the_nether run tp Steve 0 200 0")
     rig.accept_pending(steve)
     rig.tick_n(3)
+    _ = expect(mut rig, "skyread Steve", "seen 2 -7000 0 false none")
     rig.console("execute in minecraft:overworld run tp Steve 3.5 -60 70.5")
     rig.accept_pending(steve)
     rig.tick_n(3)
@@ -1772,13 +1836,17 @@ fn sky_scenes(rig: mut Rig, steve: usize) {
     assert(moved.len() == 2 and clear == [(2u8, 0.0f32), (7u8, 0.0f32), (8u8, 0.0f32)], "changing worlds: {moved.len()} {clear.len()}")
     assert(moved[1].clocks.any(|c| c.total_ticks > 184000 and c.total_ticks < 192000 and c.rate != 0.0f32), "shifted time: {moved[1].clocks.map(|c| "{c.total_ticks}").join(",")}")
 
-    // And the world's again.
-    _ = expect(mut rig, String("sky 0 0 -1"), String("sky 0"))
+    _ = expect(mut rig, "skyread Steve", "seen 2 -7000 0 true minecraft:overworld")
+
+    // Reset ignores the supplied ticks, even before the change commits.
+    _ = expect(mut rig, String("sky 0 123 -1"), String("sky 0"))
     rig.tick_n(2)
     let (back, wet) = skies(mut rig, steve)
     assert(back.len() == 1 and back[0].clocks.any(|c| c.total_ticks > 6000 and c.total_ticks < 8000), "the world's time back")
     assert(wet == [(1u8, 0.0f32), (7u8, 1.0f32), (8u8, 0.0f32)], "the world's rain back: {wet.len()}")
-    _ = expect(mut rig, String("sky 3 0 0"), String("failed"))
+    _ = expect(mut rig, "skyread Steve", "seen 0 0 -1 true minecraft:overworld")
+    _ = expect(mut rig, "sky 3 0 0", "failed {STATUS_BAD_ARGUMENT}")
+    _ = expect(mut rig, "skyread Steve", "seen 0 0 -1 true minecraft:overworld")
     rig.console("weather clear")
     rig.console("time set midnight")
     rig.tick_n(110)
@@ -2878,6 +2946,8 @@ fn split(dir: String) {
     let from = number_in(asked(mut rig, String("changes 0 1000")), "next ")
     _ = expect(mut rig, String("sky 1 18000 2"), String("sky 1"))
     rig.tick_n(2)
+    _ = expect(mut rig, "skyread Steve", "seen 1 18000 2 true minecraft:overworld")
+    _ = expect(mut rig, "skyread Alex", "failed {STATUS_OUT_OF_REGION}")
     _ = skies(mut rig, 0)
     let again = answer(mut rig, String("plugin reload wards"))
     assert(again.contains("ready to reload"), again)
@@ -2901,6 +2971,7 @@ fn split(dir: String) {
     assert(swapped, "the plugin didn't reload")
     assert(back.len() == 1 and not back[0].clocks.any(|c| c.total_ticks == 18000), "a reload kept a player's own time: {back.len()}")
     assert(clear == [(2u8, 0.0f32), (7u8, 0.0f32), (8u8, 0.0f32)], "a reload kept a player's own weather: {clear.len()}")
+    _ = expect(mut rig, "skyread Steve", "seen 0 0 -1 true minecraft:overworld")
     rig.console("summon tnt 7.5 -60 5.5 \{fuse:1\}")
     rig.tick_n(5)
     holds(mut rig, 6, -60, 4, "dirt")
@@ -2919,6 +2990,7 @@ fn split(dir: String) {
     _ = expect(mut rig, "changes {from} -60", String("8,4 k0 c4"))
     _ = notices(mut rig)
     let steve = 0usize
+    rig.clients[steve].play_bytes = some([])
     rig.send(steve, packet(ServerboundChatCommand { command: String("crash") }, State.Play))
     rig.tick_n(3)
     var disabled = false
@@ -2928,6 +3000,10 @@ fn split(dir: String) {
         }
     }
     assert(disabled, "the crash disabled nothing")
+    let (times, weather) = skies(mut rig, steve)
+    assert(not times.any(|t| t.clocks.any(|c| c.total_ticks == 12345)), "a failed call set the player's time")
+    assert(not weather.contains((8u8, 1.0f32)), "a failed call set the player's thunder")
+    rig.clients[steve].play_bytes = none
     kept_through(mut rig)
 
     // A restart finds them saved. They wait for their plugin where it isn't there, and hold with
@@ -3251,7 +3327,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
-            assert(build_plugin(dir.copy(), ID, String(WARDS), CAPABILITIES, runtime == "wasm", "1.11"), "building wards needs calx")
+            assert(build_plugin(dir.copy(), ID, String(WARDS), CAPABILITIES, runtime == "wasm", "1.124"), "building wards needs calx")
             assert(build_plugin(dir.copy(), PAINTER, String(PAINTER_CODE), "\"commands\", \"events\", \"action_audit\", \"world_write\"", runtime == "wasm", "1.19"), "building painter needs calx")
         }
         if not published(dir.copy(), publish, runtime) {

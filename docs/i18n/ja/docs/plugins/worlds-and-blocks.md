@@ -216,6 +216,24 @@ pub fn market_day() -> (Json, Json) ! AbiError {
 
 `WorldClock.live` と `Timeline.live` は選択中のパックのファイルを読み込みます。手元の JSON には `Timeline.read` を使います。マーカーのキーは時計ごとに一意にします。マーカーは周期の終点より前に置きますが、トラックの最後のキーフレームは終点にも置けます。繰り返さない場合は `period_ticks` を `none` にします。`occurs_at` と `resolve_to` には対応する時計のティック数を渡します。`WorldState.time` はワールドの既定の時計にのみ使用します。繰り返しマーカーの時刻にいる場合、`resolve_to` は 1 周期先の時刻を返します。
 
+データパックを読み込んだら、`market_day()` が返す二つ目の JSON 値を `file` に渡します。`Timeline.sample` は別の時計が既定でも、このワールドの `market:bell` を読み取ります。時計が 100 ティックを指すとき、次の開店時刻を表す絶対ティック数 1300 が返ります。一時停止や速度の変更によって、開店までの実時間は変わります。
+
+```calx
+import calcite.{AbiError, RegionCtx, World}
+import calcite.clocks.{Timeline}
+import std.json.{Json}
+
+pub fn next_market_open(ctx: RegionCtx, world: World, file: Json) -> i64 ! AbiError {
+    let day = try Timeline.read(file)
+    let bell = try day.sample(ctx, world)
+    return try day.resolve_to("market:open", bell.ticks)
+}
+```
+
+`RegionCtx`、`ServerCtx`、`GlobalCtx` で `default_clock(ctx, world)`（ABI `world_clock`） を呼ぶと、既定の時計がないワールドでは `none` が返ります。指定した名前の時計がない場合、`WorldClock.state` と `Timeline.sample` は `not_found` エラーを返します。`ClockState` には名前 `name`、ティック数の整数部 `ticks` と小数部 `fraction` が入ります。`is_default` は既定の時計かどうか、`own_clocks` はワールド独自の時計セットを使うかどうかを示します。`rate` は設定上の速度です。`paused` が真または `advance_time` が偽なら、`shown_rate()` はゼロを返します。
+
+`PlayerSky.read(ctx, player)`（ABI `player_sky`） は `RegionCtx` では同じリージョンのプレイヤーに使用でき、`ServerCtx` でも呼び出せます。確定済みの個別設定と、このコールバックで既にキューに入れた変更が反映されます。`mode` と `ticks` による時刻の固定や補正は既定の時計にのみ適用されます。`clock` はサーバーが送信する値で、既定の時計がなければ `none` です。描画はクライアントが行います。`weather` は個別の天候設定（`-1` でワールドに従う）、`has_weather` はワールドが天候に対応しているかどうかを示します。
+
 ## テレポートの前に場所を調べる {#looking-at-a-place-before-a-teleport}
 
 `block_get` が読めるのは呼び出し元のリージョンだけです。次の呼び出しは、リージョンからもグローバルインスタンスからも、読み込まれている任意のワールドを調べられます。そのため、プラグインは誰かをテレポートさせる前に安全な場所を探せます：

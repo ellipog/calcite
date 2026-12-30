@@ -216,6 +216,24 @@ pub fn market_day() -> (Json, Json) ! AbiError {
 
 `WorldClock.live` y `Timeline.live` leen los archivos de los paquetes seleccionados. Usa `Timeline.read` si ya tienes el JSON. Las claves de los marcadores deben ser únicas por reloj. Los marcadores deben ir antes del final del período, aunque el último fotograma clave de una pista puede coincidir con ese límite. Usa `period_ticks` con valor `none` para marcadores sin repetición. Pasa a `occurs_at` y `resolve_to` los ticks del reloj correspondiente. Usa `WorldState.time` solo para el reloj predeterminado del mundo. En un marcador periódico, `resolve_to` avanza un período completo.
 
+Una vez cargado el paquete, pasa el segundo valor JSON de `market_day()` como `file`. `Timeline.sample` lee `market:bell` en este mundo aunque otro reloj sea el predeterminado. En el tick 100 el ejemplo devuelve 1300, el tick absoluto de la próxima apertura. Las pausas y los cambios de velocidad afectan al tiempo que falta para llegar a él.
+
+```calx
+import calcite.{AbiError, RegionCtx, World}
+import calcite.clocks.{Timeline}
+import std.json.{Json}
+
+pub fn next_market_open(ctx: RegionCtx, world: World, file: Json) -> i64 ! AbiError {
+    let day = try Timeline.read(file)
+    let bell = try day.sample(ctx, world)
+    return try day.resolve_to("market:open", bell.ticks)
+}
+```
+
+En `RegionCtx`, `ServerCtx` o `GlobalCtx`, `default_clock(ctx, world)` (ABI `world_clock`) devuelve `none` si el mundo carece de reloj predeterminado. `WorldClock.state` y `Timeline.sample` devuelven el error `not_found` si falta el reloj indicado. `ClockState` incluye `name`, los ticks enteros (`ticks`) y la fracción de tick (`fraction`). `is_default` identifica el reloj predeterminado y `own_clocks` indica si el mundo tiene su propio conjunto de relojes. `rate` es la velocidad configurada. `shown_rate()` devuelve cero si `paused` es verdadero o `advance_time` es falso.
+
+Usa `PlayerSky.read(ctx, player)` (ABI `player_sky`) en `RegionCtx` para un jugador de la región o en `ServerCtx`. Incluye los ajustes ya aplicados y los cambios que esta función de retorno haya puesto en cola. `mode` y `ticks` solo permiten fijar o desplazar la hora del reloj predeterminado. `clock` contiene los valores que enviaría el servidor, o `none` si no hay reloj predeterminado. El cliente decide cómo mostrarlos. `weather` indica el clima asignado (`-1` sigue el del mundo) y `has_weather` indica si el mundo admite cambios de clima.
+
 ## Mirar un lugar antes de teletransportar {#looking-at-a-place-before-a-teleport}
 
 `block_get` solo ve la región que llama. Estas ven cualquier mundo cargado, desde una región o desde la instancia global, así que un plugin puede encontrar un sitio seguro antes de teletransportar a alguien:

@@ -216,6 +216,24 @@ pub fn market_day() -> (Json, Json) ! AbiError {
 
 `WorldClock.live` and `Timeline.live` read the selected pack files. Use `Timeline.read` for JSON you already have. Keep marker keys unique per clock. Markers must fall before the period ends, while the last keyframe of a track can land on the boundary. Set `period_ticks` to `none` for one-time markers. Pass the driving clock's ticks to `occurs_at` and `resolve_to`. Use `WorldState.time` only for the world's default clock. At a repeating marker, `resolve_to` advances a full period.
 
+Once the pack is loaded, pass the second JSON value from `market_day()` as `file`. `Timeline.sample` reads `market:bell` in this world even if another clock is the default. At tick 100 this example returns 1300, the absolute tick of the next opening. Pauses and rate changes affect when it arrives.
+
+```calx
+import calcite.{AbiError, RegionCtx, World}
+import calcite.clocks.{Timeline}
+import std.json.{Json}
+
+pub fn next_market_open(ctx: RegionCtx, world: World, file: Json) -> i64 ! AbiError {
+    let day = try Timeline.read(file)
+    let bell = try day.sample(ctx, world)
+    return try day.resolve_to("market:open", bell.ticks)
+}
+```
+
+In `RegionCtx`, `ServerCtx` or `GlobalCtx`, `default_clock(ctx, world)` (ABI `world_clock`) returns `none` for a world without a default. `WorldClock.state` and `Timeline.sample` report `not_found` for a missing named clock. `ClockState` gives its `name`, whole `ticks` and `fraction`. `is_default` identifies the default and `own_clocks` means the world has its own set of clocks. `rate` is the configured speed. `shown_rate()` returns zero when `paused` is true or `advance_time` is false.
+
+Use `PlayerSky.read(ctx, player)` (ABI `player_sky`) in `RegionCtx` for a local player or in `ServerCtx`. It includes committed overrides and edits already queued by this callback. `mode` and `ticks` can hold or offset only the default clock. `clock` gives the values the server would send, or `none` without a default. The client controls rendering. `weather` is the override (`-1` follows the world) and `has_weather` tells you whether the world supports weather.
+
 ## Looking at a place before a teleport
 
 `block_get` sees only the calling region. These see any loaded world, from a region or the global instance, so a plugin can find a safe spot before it teleports someone:
