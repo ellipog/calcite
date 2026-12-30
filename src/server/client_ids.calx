@@ -9,7 +9,7 @@ import plugin.abi_v1.{REGISTRY_ATTRIBUTE, REGISTRY_BIOME, REGISTRY_BLOCK, REGIST
 import plugin.block_views.{BlockView}
 import plugin.net_hooks.{ConnHooks, NetHooks}
 import plugin.registries.{PluginRegistries, REGISTRY_COUNT, registry_name}
-import protocol.common.{ClientboundUpdateTags}
+import protocol.common.{ClientboundUpdateTags, TagIds}
 import protocol.compression.{decompress}
 import protocol.configuration.{ClientboundRegistryData, RegistryEntry}
 import protocol.play.{ClientboundDebugBlockValue, ClientboundDebugEvent, ClientboundMapItemData, DEBUG_BEE_HIVES, DEBUG_GAME_EVENTS}
@@ -19,6 +19,7 @@ import protocol.play.{ClientboundPlaceGhostRecipe, ClientboundRecipeBookAdd, Cli
 import protocol.wire.{DecodeError, Reader, Writer}
 import registry.builtin.{builtin_entries}
 import registry.components.{ItemCodecs}
+import registry.registry.{Registry}
 import registry.streams.{Stream, Streams, WirePart}
 import resources.identifier.{Identifier}
 import world.biome_palette.{BIOME_ENTRIES, BIOME_MAX_BITS, BiomeContainer}
@@ -240,6 +241,35 @@ fn registry_data(c: ConnHooks, h: NetHooks, r: own Reader, w: own Writer) -> Lis
         out.raw(entry)
     }
     return out.into_bytes()
+}
+
+// The shared packet can go straight to a vanilla client. Put back only
+// events the recipient has an explicit ID for, at their original positions.
+// A connection's own map replaces the entire server map for this registry.
+fn mapped_game_events(c: ConnHooks, h: NetHooks, events: Registry, tags: mut List<TagIds>) {
+    let count = events.entries.len()
+    if events.name_of(count) == none { return }
+    let personal = c.remap.has(REGISTRY_GAME_EVENT)
+    var by_name = Map<Identifier, usize>()
+    for i in 0..tags.len() { by_name.insert(tags[i].name.copy(), i) }
+    for source in events.tags {
+        let i = by_name.get(source.name) else continue
+        if source.values.len() <= tags[i].ids.len() { continue }
+        var plain = List<i32>()
+        var mapped_ids = List<i32>()
+        for id in source.values {
+            if id < 0 { continue }
+            if usize.wrap(id) < count {
+                plain.push(id)
+            } else {
+                let known = if personal { c.remap.gives(REGISTRY_GAME_EVENT, u32.wrap(id)) } else { h.server_remap.gives(REGISTRY_GAME_EVENT, u32.wrap(id)) }
+                if not known or events.name_of(usize.wrap(id)) == none { continue }
+            }
+            mapped_ids.push(id)
+        }
+        // Keep a change an interception made to this tag's membership.
+        if tags[i].ids == plain { tags[i].ids = mapped_ids }
+    }
 }
 
 fn dedup_i32(ids: mut List<i32>) {
@@ -996,6 +1026,13 @@ pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u
                 if key == REGISTRY_BLOCK and c.viewed(h) {
                     for t in mut update.registries[i].tags {
                         t.ids.retain(|b| not h.block_view.is_custom(u32.wrap(b)))
+                    }
+                } else if key == REGISTRY_GAME_EVENT {
+                    if let codecs = items {
+                        let registries = codecs.item_registries()
+                        if let at = registries.value.find_builtin("game_event") {
+                            mapped_game_events(c, h, registries.value.builtin[at], mut update.registries[i].tags)
+                        }
                     }
                 }
                 for j in 0..update.registries[i].tags.len() {

@@ -132,7 +132,7 @@ export function Player({ name, src, poster, onClose }: { name: string; src: stri
 	const shown = `${clock(time)} / ${length ? clock(length) : '--:--'}`;
 	const toggleLabel = ended ? p.replay : paused ? p.play : p.pause;
 	return createPortal(
-		<dialog ref={dialog} className="viewer cinema" aria-label={fill(p.label, { name })} onClose={(e) => shut(e.currentTarget, onClose)} onKeyDown={onKey}>
+		<dialog ref={dialog} className="viewer cinema light" aria-label={fill(p.label, { name })} onClose={(e) => shut(e.currentTarget, onClose)} onKeyDown={onKey}>
 			<div className="player" ref={box}>
 				<header>
 					<b>{name}</b>
