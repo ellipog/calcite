@@ -186,6 +186,19 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `keys()` listar namnen i ett avsnitt och `paths()` sökvägen till varje nyckel på alla nivåer. `set_defaults` och `add_default` anger reservvärden. `is_set` bortser från dem och `has` räknar med dem. `section` ger en fristående kopia. `set` och `remove` ändrar kopian i minnet. `encode()` ger kontrollerad TOML utan kommentarer och reservvärden. Vid inläsning lägger `write_defaults` till de av avsnittets värden som saknas i `config.toml`, även reservvärdena.
 
+Behåll en `SectionPath` mellan omladdningar och skicka de senaste inställningarna till `read` eller `defaults`. Börja med `SectionPath.root()` eller läs in en TOML-sökväg. `child` lägger till en enda nyckel precis som den skrivs. Här är `north.east` alltså namnet på en grupp. Använd `parent` för att gå upp en nivå eller `relative_to` för att få sökvägen från ett överordnat avsnitt. `install` lägger en tabell med en kopia av de uttryckligen angivna värdena på sökvägen och ersätter alla lokala värden där, även ett som inte är en tabell. Målets standardvärden och filen förblir oförändrade.
+
+```calx
+import calcite.configuration.{Section, SectionPath}
+
+fn store_group(settings: mut Section, name: String, values: Section) -> String ! String {
+    let groups = try SectionPath.parse("groups")
+    let target = try groups.child(name)
+    try target.install(mut settings, values)
+    return target.path()
+}
+```
+
 `get_bools` läser en lista med booleska värden och `get_numbers` en lista med heltal eller flyttal. Ett enda värde av fel typ gör att läsningen misslyckas. `fill_defaults` fyller i standardvärden som saknas, även i tabeller. Befintliga listor lämnas orörda. För att lägga standardvärden i lager anropar du `set_defaults` med dem som ska gälla först och sedan `fill_defaults` med nästa. `get_defaults()` ger en separat kopia av standardvärdena, även de som inställningarna åsidosätter.
 
 Använd `get_rgb` för att läsa en 24-bitarsfärg som ett heltal. I en tabell med `x`, `y` och `z` kräver `get_block_pos` 32-bitars heltal med tecken och `get_vector` godtar ändliga tal. `get_location` kräver också ett världsnamn i `world`. Vinklarna `yaw` och `pitch` anges i grader och är som standard noll. Standardvärden kan fylla i enskilda fält. Om inställningen saknas får du `none`. En ofullständig inställning eller fel typ ger ett fel.
