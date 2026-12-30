@@ -18,13 +18,13 @@ import tools.jar2calcite.licences.{UNSAID, data_notices, packed_in, terms}
 import tools.jar2calcite.loaders.{Boot, LibraryJar, Member, Missed, World, new_world, open_library, ours}
 import tools.jar2calcite.maven.{Artifact, CENTRAL, GAME, Store, artifact, is_not_there, open_store}
 import tools.jar2calcite.moved.{put_back}
-import tools.jar2calcite.pack.{Ask, Events, PACKETS, Plan, asks_for, events_in, events_of, first_start, likely_size, most_module, pack, plan, plugin_id, plugins_in, server_files, short_events, too_large, unheard, why_unheard, write_all, write_data}
+import tools.jar2calcite.pack.{Ask, Events, PACKETS, Plan, asks_for, events_in, events_of, first_start, likely_size, made_of, most_module, pack, plan, plugin_id, plugins_in, server_files, short_events, too_large, unheard, why_unheard, write_all, write_data}
 import tools.jar2calcite.needs.{needs_of}
 import tools.jar2calcite.old_names.{names_for, with_new_classes}
 import tools.jar2calcite.program.{Program, shown}
 import tools.jar2calcite.reflect.{build}
 import tools.jar2calcite.rewrites.{is_nashorn}
-import tools.jar2calcite.sorting.{Bunch, Tie, apart, Card, card, smaller, sorted, why_together}
+import tools.jar2calcite.sorting.{Bunch, MOST_DANGER, Tie, apart, Card, card, danger, may_ask, smaller, sorted, why_together, with_askers}
 import tools.jar2calcite.versions.{is_games}
 import tools.repo.{root}
 
@@ -38,17 +38,18 @@ Turns a Java plugin for Bukkit or Paper into a Calcite plugin. No Java is needed
       plugin and goes in the folder this is run from.
   calx tools/jar2calcite.calx A.jar B.jar... OUT.calcite
   calx tools/jar2calcite.calx FOLDER [OUT.calcite]
-      Makes one bundle of several plugins, or of all in a folder. Best is one with all of a server's plugins.
-      Those that use each other, as many do Vault or PlaceholderAPI, have to be in one: apart, they can't
-      reach each other's Java objects. So do those that ask each other with an event, as one that fells trees
-      asks one that protects land: apart, the second never hears of it. Each keeps its name, its settings
-      and its commands. Plugins that have nothing to do with each other take less memory and load faster
-      apart, with --each.
-  calx tools/jar2calcite.calx FOLDER --each OUT
-      Makes as many bundles as it can of the plugins in a folder, and puts them in the folder OUT. Those
-      that need each other go into one, called after the plugin the others need, and each of the rest gets
-      its own. It says first which go together and why, and at the end which don't hear an event another
-      fires. A jar that can't be converted doesn't stop the rest.
+      Makes one bundle of several plugins, or of all in a folder. Those that use each other, as many do Vault or
+      PlaceholderAPI, have to be in one: apart, they can't reach each other's Java objects. So do those that ask
+      each other with an event, as one that fells trees asks one that protects land. --each sorts them so by
+      itself. Each keeps its name, its settings and its commands.
+  calx tools/jar2calcite.calx FOLDER --each OUT [--apart]
+      Makes the bundles for a whole server of the plugins in a folder, and puts them in the folder OUT. Those
+      that need each other go into one, called after the plugin the others need. So do one that fires an event
+      of Paper's itself and those that may refuse it, where it's about what plugins guard (blocks, damage, teleports,
+      spawns, interactions and commands) and there's room. Each of the rest gets its own, which takes less memory
+      and loads faster. It says first which go together and why, and at the end who else isn't asked. A jar that
+      can't be converted doesn't stop the rest. With --apart, those that only ask each other with events get
+      bundles of their own.
   calx tools/jar2calcite.calx --inspect PLUGIN.jar...
       Says what's in the jar, what works differently on Calcite and what's missing. Makes nothing.
   calx tools/jar2calcite.calx --traces ...
@@ -96,6 +97,8 @@ const FOLDER: str = "--libraries"
 const OFFLINE: str = "--no-downloads"
 /// The option for as many bundles as can be, with the folder for them.
 const EACH: str = "--each"
+/// With that, those that only ask each other with events stay in bundles of their own.
+const APART: str = "--apart"
 /// The option for a table of what a jar needs and the library hasn't got, for whoever works on the library: see `needs.calx`.
 const TABLE: str = "--table"
 /// The option for a bundle that's passed on.
@@ -212,7 +215,7 @@ fn plain_args(all: List<String>) -> List<String> {
                 wrong("{TABLE} takes the file to write what's missing to")
             }
             i += 1
-        } else if all[i] != TRACES and all[i] != OFFLINE and all[i] != TO_SHARE {
+        } else if all[i] != TRACES and all[i] != OFFLINE and all[i] != TO_SHARE and all[i] != APART {
             out.push(all[i].copy())
         }
         i += 1
@@ -262,6 +265,9 @@ fn run() ! Error {
     let how = given[0].copy()
     let rest = given[1..]
     let bundles = folder_for_each(args())
+    if bundles.is_empty() and args().any(|a| a == APART) {
+        wrong("{APART} goes with {EACH}")
+    }
     if not bundles.is_empty() {
         if let odd = given.find(|a| a.starts_with("-") or a.ends_with(".calcite")) {
             wrong("{EACH} goes with a folder of plugins, and {odd} isn't one")
@@ -661,6 +667,8 @@ struct Beside {
     there: List<(String, String)> = []
     /// What there's to say about them.
     lines: List<String> = []
+    /// Whether it's one of the bundles of `--each`, which says itself who doesn't hear whom.
+    is_each: bool = false
     /// Which of its plugins would do as well in bundles of their own.
     apart: List<String> = []
 }
@@ -676,7 +684,9 @@ fn plan_of(r: Ready, name: String, beside: Beside) -> Plan ! String {
             }
         }
     }
-    return try plan(r.group.all.map(|p| p.info.copy()), name, likes)
+    var out = try plan(r.group.all.map(|p| p.info.copy()), name, likes)
+    out.jars = r.group.all.map(|p| p.file.copy())
+    return out
 }
 
 // Makes the bundle, and says what it is and what it can't do.
@@ -693,6 +703,8 @@ fn convert_jars(jars: List<String>, wanted: String) ! Error {
     let name = path.file_stem(if wanted.is_empty() { path.normalize(jars[0]) } else { wanted.copy() }) ?? "plugins"
     let as_plugin = try plan_of(r, name, Beside {})
     let out = if wanted.is_empty() { "{as_plugin.id}.calcite" } else { wanted.copy() }
+    let names = r.group.all.map(|p| p.info.name.copy())
+    try keeps_others(out, names)
     if let size = try make_bundle(r, as_plugin, out, started, Beside { apart: try better_apart(jars, r, out) }) {
         let why = too_large(size, most_module())
         if r.group.all.len() == 1 {
@@ -700,6 +712,9 @@ fn convert_jars(jars: List<String>, wanted: String) ! Error {
         }
         let parent = path.parent_dir(out) ?? ""
         fail "{why}. To have as many of them in one as there's room for, run: calx tools/jar2calcite.calx {jars.map(|j| in_shell(j)).join(" ")} {EACH} {in_shell(if parent.is_empty() { String("plugins") } else { parent })}"
+    }
+    for l in try left_there(path.parent_dir(out) ?? "", [path.file_name(out) ?? out.copy()], names, false) {
+        say_whole("  {l}")
     }
 }
 
@@ -742,7 +757,8 @@ fn make_bundle(r: Ready, as_plugin: Plan, out: String, started: Instant, beside:
     var marked = as_plugin.copy()
     marked.asks = events.asks_all.copy()
     marked.tells = events.tells_all.copy()
-    marked.listens = events.listens.copy()
+    // Somebody else's menu is nobody's to refuse, though each that has one listens to every click.
+    marked.listens = events.listens.filter(|e| not is_of_menus(e))
 
     let notes = p.reflected.notes.copy()
     let statistics = [("bStats", "bstats/"), ("FastStats", "faststats/")].filter(|s| p.files.any(|f| f.name.contains(s.1)))
@@ -784,7 +800,7 @@ fn make_bundle(r: Ready, as_plugin: Plan, out: String, started: Instant, beside:
         tell_absent(r.group, one, beside)
         tell_differences(one, r.notes[n], alone)
     }
-    tell_events(events, alone)
+    if not beside.is_each { tell_events(events, alone) }
     // Those that ask each other are better off as they are.
     if not asks_within { for l in beside.apart { say_whole("  {l}") } }
     for l in beside.lines {
@@ -799,6 +815,10 @@ fn make_bundle(r: Ready, as_plugin: Plan, out: String, started: Instant, beside:
     tell_unasked(unasked)
     tell_notes(notes)
     return none
+}
+
+fn is_of_menus(event: String) -> bool {
+    return ["Click", "Creative", "Drag", "Interact", "Open", "Close"].any(|w| event == "org.bukkit.event.inventory.Inventory{w}Event")
 }
 
 // What to say of a bundle whose plugins ask or tell others with events of Paper's that they fire themselves.
@@ -816,8 +836,8 @@ fn tell_events(events: Events, alone: bool) {
 }
 
 // Which of the bundles `made` in `folder` have a plugin that asks or tells others with an event itself, and which of the others would hear
-// it on Paper.
-fn fired_apart(folder: String, made: List<String>) -> List<String> ! Error {
+// it on Paper. For those in `said`, a bundle and another, it's been said who isn't asked about what they guard.
+fn fired_apart(folder: String, made: List<String>, said: List<(String, String)>) -> List<String> ! Error {
     var all: List<(String, Events)> = []
     for file in made {
         all.push((file.copy(), try events_in(path.join(folder, file))))
@@ -828,7 +848,8 @@ fn fired_apart(folder: String, made: List<String>) -> List<String> ! Error {
             var events: List<String> = []
             var others: List<String> = []
             for (other, theirs) in all {
-                let heard = fires.filter(|e| other != file and theirs.listens.contains(e))
+                let is_said = said.any(|s| s.0 == file and s.1 == other)
+                let heard = fires.filter(|e| other != file and theirs.listens.contains(e) and not (is_said and danger(e) != none))
                 if heard.is_empty() { continue }
                 others.push(other.copy())
                 for e in heard { if not events.contains(e) { events.push(e.copy()) } }
@@ -836,13 +857,162 @@ fn fired_apart(folder: String, made: List<String>) -> List<String> ! Error {
             if others.is_empty() { continue }
             let what = listed(short_events(events))
             if is_question {
-                out.push("{file} asks other plugins before it does some things itself ({what}). On Calcite only plugins in the same bundle are asked, so these aren't: {listed(others)}. If one of them protects land, counts blocks or stops teleports, convert their jars together")
+                let last = if events.any(|e| danger(e) != none) { "If one of them protects land, counts blocks or stops teleports, convert their jars together" } else { "If they should be, convert their jars together" }
+                out.push("{file} asks other plugins before it does some things itself ({what}). On Calcite only plugins in the same bundle are asked, so these aren't: {listed(others)}. {last}")
             } else {
                 out.push("{file} tells other plugins of some things itself ({what}). On Calcite only plugins in the same bundle hear of them, so these don't: {listed(others)}. If they should, convert their jars together")
             }
         }
     }
     return out
+}
+
+/// Who asks whom among the plugins of `--each`, by firing one of Paper's events itself about what others guard: those that may refuse or
+/// change it, and those that only look on.
+struct Asking {
+    ties: List<Tie> = []
+    watchers: List<Tie> = []
+}
+
+// The bundles that may take part are put together once, as only that says what of their code can run, and put away again. What can't be
+// converted is said as its turn comes.
+fn who_asks(cards: List<Card>, bunches: List<Bunch>) -> Asking ! Error {
+    let lib = try read_library(runtime_folder())
+    var looked: List<usize> = []
+    for (i, one) in bunches.enumerate() {
+        for (k, other) in bunches.enumerate() {
+            if i == k or not may_ask(cards, one, other, |event| line_of(lib, event)) {
+                continue
+            }
+            for n in [i, k] {
+                if not looked.contains(n) { looked.push(n) }
+            }
+        }
+    }
+    if looked.is_empty() {
+        return Asking()
+    }
+    looked.sort()
+    say("looking whether {listed(looked.map(|i| names_of(cards, bunches[i].members)))} ask each other with events")
+    var all: List<(usize, Events)> = []
+    for i in looked {
+        if let ok(theirs) = events_in_bunch(cards, bunches[i]) { all.extend(theirs) }
+    }
+    return asking_of(all, bunches)
+}
+
+// Who asks whom among plugins, from what each does with events. Those that are in one of `bunches` already are left out.
+fn asking_of(all: List<(usize, Events)>, bunches: List<Bunch>) -> Asking {
+    var out = Asking()
+    for (from, a) in all {
+        for (to, b) in all {
+            if from == to or bunches.any(|one| one.members.contains(from) and one.members.contains(to)) {
+                continue
+            }
+            let asked = a.asks_all.filter(|e| danger(e) != none and b.listens.contains(e))
+            if not asked.is_empty() {
+                var worst = MOST_DANGER
+                for e in asked { worst = worst.min(danger(e) ?? worst) }
+                out.ties.push(Tie { from: from, to: to, class: "", events: asked, danger: worst })
+                continue
+            }
+            let seen = a.asks_all.filter(|e| danger(e) != none and b.watches.contains(e))
+            if not seen.is_empty() { out.watchers.push(Tie { from: from, to: to, class: "", events: seen }) }
+        }
+    }
+    return out
+}
+
+// A class of the library's and those it extends, by their names.
+fn line_of(lib: Lib, name: String) -> List<String> {
+    var out: List<String> = []
+    var up = name.copy()
+    while let k = lib.by_name.get(up) {
+        out.push(up.copy())
+        up = lib.classes[k].super_name.copy()
+    }
+    return out
+}
+
+// What each plugin of a bundle does with Paper's events, by its number among the cards.
+fn events_in_bunch(cards: List<Card>, b: Bunch) -> List<(usize, Events)> ! Error {
+    let r = try ready(try open_jars(b.members.map(|m| cards[m].path.copy()), tell_nothing))
+    let names = r.group.all.map(|p| p.info.name.copy())
+    let p = try convert(r)
+    var out: List<(usize, Events)> = []
+    for (n, name) in names.enumerate() {
+        if let m = b.members.find(|m| cards[m].info.name == name) { out.push((m, events_of(p, some(n)))) }
+    }
+    return out
+}
+
+// What to say of the plugins that look on at events another fires, from a bundle of their own.
+fn unheard_by_watchers(cards: List<Card>, bunches: List<Bunch>, watchers: List<Tie>, folder: String) -> List<String> {
+    var out: List<String> = []
+    var said: List<usize> = []
+    for t in watchers {
+        if said.contains(t.to) {
+            continue
+        }
+        said.push(t.to)
+        let mine = bunches.find(|b| b.members.contains(t.to)) else continue
+        var firing: List<String> = []
+        var events: List<String> = []
+        for other in watchers {
+            if other.to != t.to or mine.members.contains(other.from) {
+                continue
+            }
+            firing.push(cards[other.from].info.name.copy())
+            for e in other.events { if not events.contains(e) { events.push(e.copy()) } }
+        }
+        if firing.is_empty() {
+            continue
+        }
+        let theirs = bunches.find(|b| b.members.contains(t.from)) else continue
+        var jars = theirs.members.map(|m| in_shell(cards[m].path))
+        jars.extend(mine.members.map(|m| in_shell(cards[m].path)))
+        let (keeps, goes) = (path.join(folder, "{bundle_id(cards[theirs.after])}.calcite"), path.join(folder, "{bundle_id(cards[mine.after])}.calcite"))
+        let name = cards[t.to].info.name.copy()
+        let whose = if firing.len() == 1 { "that one does" } else { "those do" }
+        out.push("{name} only looks on ({listed(short_events(events))}) and never refuses anything of that, so it's in another bundle than {listed(firing)} and doesn't hear of what {whose} itself. If it should, delete {in_shell(goes)} and run: calx tools/jar2calcite.calx {jars.join(" ")} {in_shell(keeps)}")
+    }
+    return out
+}
+
+// The bundles made whose plugins are only together because they ask each other, and that a small server can't start with.
+fn heavy_ones(cards: List<Card>, bunches: List<Bunch>, folder: String, made: List<String>) -> List<String> ! Error {
+    var out: List<String> = []
+    for b in bunches {
+        if b.members.is_empty() or not b.ties.any(|t| not t.events.is_empty()) {
+            continue
+        }
+        let file = "{bundle_id(cards[b.after])}.calcite"
+        if not made.contains(file) {
+            continue
+        }
+        let (_, size) = try made_of(path.join(folder, file))
+        if let heavy = first_start(size) {
+            out.push("{file} is large, as its plugins ask each other: {heavy}. With {APART} they get bundles of their own, and then one that protects land isn't asked by the others")
+        }
+    }
+    return out
+}
+
+// Fails where a bundle from before is in the place of the new one and has plugins that the new one hasn't.
+fn keeps_others(out: String, names: List<String>) ! Error {
+    let ok(there) = plugins_in(out) else return
+    let lost = there.filter(|t| not names.any(|n| plugin_id(n.replace(" ", "_")) == plugin_id(t)))
+    if lost.is_empty() {
+        return
+    }
+    fail "{out} has {listed(lost)} in it too, and the new one wouldn't. {together_again(out)}. If you don't want {if lost.len() == 1 { "it" } else { "them" }} any more, delete {in_shell(out)} first"
+}
+
+// How to make a bundle with several plugins again.
+fn together_again(file: String) -> String {
+    let jars = if let ok((its, _)) = made_of(file) { its } else { [] }
+    let which = if jars.is_empty() { String("the jars of all its plugins") } else { "{listed(jars)}, or newer ones" }
+    return "They were converted together and have to be again: give the converter {which}, and {in_shell(file)}"
 }
 
 // Makes a bundle of the plugins that need each other, and one of each of the rest, in the folder `out`.
@@ -875,7 +1045,10 @@ fn convert_each(files: List<String>, out: String) ! Error {
     for i in 0..cards.len() {
         every.push(i)
     }
-    var bunches = sorted(cards, every)
+    let needed = sorted(cards, every)
+    let is_apart = args().any(|a| a == APART)
+    let asking = if is_apart { Asking() } else { try who_asks(cards, needed) }
+    var bunches = with_askers(cards, needed, asking.ties)
     say("{how_many(cards.len(), "plugin")} in {how_many(bunches.len(), "bundle")}:")
     tell_bunches(cards, bunches)
     try make_dir_all(out)
@@ -898,7 +1071,15 @@ fn convert_each(files: List<String>, out: String) ! Error {
             },
             ok(Went.TooLarge(size)) => {
                 let why = too_large(size, most_module())
-                let parts = smaller(cards, b, f64.nearest(most_module()) / f64.nearest(size))
+                // They may be in one for each other's classes, and ask each other too.
+                var whole = b.copy()
+                if not is_apart and b.members.len() > 1 {
+                    if let ok(theirs) = events_in_bunch(cards, b) {
+                        whole.ties.retain(|t| t.events.is_empty())
+                        whole.ties.extend(asking_of(theirs, []).ties)
+                    }
+                }
+                let parts = smaller(cards, whole, f64.nearest(most_module()) / f64.nearest(size))
                 if parts.is_empty() {
                     let together = if b.members.len() > 1 { ", and they depend on each other" } else { "" }
                     left_out.push("{names_of(cards, b.members)} can't be converted: {why}{together}")
@@ -911,7 +1092,8 @@ fn convert_each(files: List<String>, out: String) ! Error {
             },
             ok(Went.Without(n, why)) => {
                 left_out.push("{cards[n].path} can't be converted: {why}")
-                let rest = sorted(cards, b.members.filter(|m| m != n))
+                let left = b.members.filter(|m| m != n)
+                let rest = with_askers(cards, sorted(cards, left), b.ties.filter(|t| not t.events.is_empty() and left.contains(t.from) and left.contains(t.to)))
                 if not rest.is_empty() {
                     say("{cards[n].info.name} can't be converted: {why.lines()[0].trim_suffix(".")}. The others go on without it:")
                     tell_bunches(cards, rest)
@@ -927,10 +1109,26 @@ fn convert_each(files: List<String>, out: String) ! Error {
     for n in notes {
         say("  {n}")
     }
-    for l in try fired_apart(out, made) {
+    for l in unheard_by_watchers(cards, bunches, asking.watchers, out) {
         say_whole("  {l}")
     }
-    for l in try left_there(out, made, plugins) {
+    var said: List<(String, String)> = []
+    for b in bunches {
+        for t in b.cut {
+            let whose = bunches.find(|other| other.members.contains(t.to)) else continue
+            if not t.events.is_empty() { said.push(("{bundle_id(cards[b.after])}.calcite", "{bundle_id(cards[whose.after])}.calcite")) }
+        }
+    }
+    for l in try fired_apart(out, made, said) {
+        say_whole("  {l}")
+    }
+    for l in try heavy_ones(cards, bunches, out, made) {
+        say_whole("  {l}")
+    }
+    if bunches.any(|b| b.members.len() > 1) {
+        say_whole("  to update a plugin that's in a bundle with others, put its new jar in the place of the old one and run this again. They have to be converted together")
+    }
+    for l in try left_there(out, made, plugins, true) {
         say("  {l}")
     }
     if not left_out.is_empty() {
@@ -960,15 +1158,48 @@ const MANY: usize = 6
 fn tell_bunches(cards: List<Card>, bunches: List<Bunch>) {
     for b in bunches {
         say_whole("  {bundle_id(cards[b.after])}.calcite: {names_of(cards, b.members)}")
-        if b.members.len() > MANY {
-            say_whole("    together because of {why_together(cards.map(|c| c.info.name.copy()), b.ties)}")
-            continue
+        let needs = b.ties.filter(|t| t.events.is_empty())
+        if b.members.len() > MANY and not needs.is_empty() {
+            say_whole("    together because of {why_together(cards.map(|c| c.info.name.copy()), needs)}")
+        } else {
+            for t in needs {
+                let whose = cards[t.to].info.name.copy()
+                say("    {cards[t.from].info.name} {if t.class.is_empty() { "depends on {whose}" } else { "uses {t.class}, which {whose} has" }}")
+            }
         }
-        for t in b.ties {
-            let whose = cards[t.to].info.name.copy()
-            say("    {cards[t.from].info.name} {if t.class.is_empty() { "depends on {whose}" } else { "uses {t.class}, which {whose} has" }}")
+        for q in questions(b.ties) {
+            let (name, whom) = (cards[q.from].info.name.copy(), names_of(cards, q.to))
+            let it = if q.to.len() == 1 { "it" } else { "them" }
+            say_whole("    {name} asks other plugins before it does some things itself ({q.what}). Put into one bundle with {whom}, so that it asks {it}")
         }
     }
+}
+
+/// What one plugin asks others with events, over all of those.
+struct Question {
+    from: usize
+    to: List<usize>
+    /// The events, for a line.
+    what: String
+}
+
+fn questions(holds: List<Tie>) -> List<Question> {
+    var out: List<Question> = []
+    var events: List<List<String>> = []
+    for t in holds {
+        if t.events.is_empty() {
+            continue
+        }
+        let at = out.position(|q| q.from == t.from) ?? out.len()
+        if at == out.len() {
+            out.push(Question { from: t.from, to: [], what: "" })
+            events.push([])
+        }
+        if not out[at].to.contains(t.to) { out[at].to.push(t.to) }
+        for e in t.events { if not events[at].contains(e) { events[at].push(e.copy()) } }
+    }
+    for i in 0..out.len() { out[i].what = listed(short_events(events[i])) }
+    return out
 }
 
 // How it went with one of the bundles of `--each`.
@@ -994,14 +1225,16 @@ fn bundle_of(cards: List<Card>, bunches: List<Bunch>, b: Bunch, out: String, not
     for (n, lacks) in lacking.enumerate() {
         r.world.lacks.push((r.group.all[n].info.name.replace(" ", "_"), lacks.copy()))
     }
-    let beside = beside_of(cards, bunches, b, path.parent_dir(out) ?? "")
+    var beside = beside_of(cards, bunches, b, path.parent_dir(out) ?? "")
+    beside.is_each = true
     let as_plugin = try plan_of(r, cards[b.after].info.name.replace(" ", "_"), beside)
     if let size = try make_bundle(r, as_plugin, out, started, beside) {
         return Went.TooLarge(size)
     }
     for t in b.cut {
-        notes.push(cut_off(cards, bunches, t))
+        if t.events.is_empty() { notes.push(cut_off(cards, bunches, t)) }
     }
+    notes.extend(not_asked(cards, b))
     for (n, lacks) in lacking.enumerate() {
         if lacks.is_empty() {
             continue
@@ -1025,13 +1258,25 @@ fn cut_off(cards: List<Card>, bunches: List<Bunch>, t: Tie) -> String {
     return "{one} uses {t.class}, which {other} has{there}, but they're too large for one bundle. {one} runs as if {other} weren't there"
 }
 
+// Which plugins those of a bundle would ask on Paper, and don't, as all of them were too large for one.
+fn not_asked(cards: List<Card>, b: Bunch) -> List<String> {
+    var out: List<String> = []
+    for q in questions(b.cut) {
+        let (name, whom) = (cards[q.from].info.name.copy(), names_of(cards, q.to))
+        let are = if q.to.len() == 1 { "isn't" } else { "aren't" }
+        out.push("{name} asks other plugins before it does some things itself ({q.what}), but it's too large for one bundle with {whom}, which {are} asked")
+    }
+    return out
+}
+
 // What there's to know of the plugins that some in `b` like and that another bundle has.
 fn beside_of(cards: List<Card>, bunches: List<Bunch>, b: Bunch, folder: String) -> Beside {
     let who = called(cards.map(|c| c.info.copy()))
     var out = Beside {}
     for t in b.cut {
-        out.lines.push(cut_off(cards, bunches, t))
+        if t.events.is_empty() { out.lines.push(cut_off(cards, bunches, t)) }
     }
+    out.lines.extend(not_asked(cards, b))
     for m in b.members {
         let name = cards[m].info.name.copy()
         var with: List<Bunch> = [b.copy()]
@@ -1073,7 +1318,8 @@ fn in_shell(file: String) -> String {
 }
 
 // Bundles from before in the folder that have one of `plugins` too. The server loads no plugin that's in two.
-fn left_there(folder: String, made: List<String>, plugins: List<String>) -> List<String> ! Error {
+// With `is_each` all jars of a folder were converted, and else some by themselves.
+fn left_there(folder: String, made: List<String>, plugins: List<String>, is_each: bool) -> List<String> ! Error {
     var names = try list(folder)
     names.sort()
     var out: List<String> = []
@@ -1084,7 +1330,15 @@ fn left_there(folder: String, made: List<String>, plugins: List<String>) -> List
         let file = path.join(folder, name)
         let ok(there) = plugins_in(file) else continue
         let twice = plugins.filter(|p| there.any(|t| plugin_id(t) == plugin_id(p.replace(" ", "_"))))
-        if not twice.is_empty() {
+        let rest = there.filter(|t| not plugins.any(|p| plugin_id(t) == plugin_id(p.replace(" ", "_"))))
+        if not twice.is_empty() and not rest.is_empty() {
+            let both = "{file} is from before and has {listed(twice)} too, with {listed(rest)}. The server loads no plugin that's in two bundles"
+            out.push(if is_each {
+                "{both}. Add the {if rest.len() == 1 { "jar" } else { "jars" }} of {listed(rest)} and run this again, and then delete {in_shell(file)}"
+            } else {
+                "{both}. {together_again(file)}, and delete {listed(made)}"
+            })
+        } else if not twice.is_empty() {
             out.push("{file} is from before and has {listed(twice)} too. Delete it: the server loads no plugin that's in two bundles")
         }
     }
