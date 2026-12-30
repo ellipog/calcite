@@ -2006,7 +2006,7 @@ Aktueller Zustand des Projektils. Unbenutzte Felder sind null. Werte mit Vorzeic
 | `base_damage` | `f64` | 16 | Grundschaden von normalen Pfeilen und Spektralpfeilen. |
 | `grounded_ticks` | `i32` | 24 | Zähler für das Verschwinden feststeckender Pfeile und Dreizacke. Er kann zurückgesetzt werden und misst kein Alter. |
 | `glow_ticks` | `i32` | 28 | Dauer des Leuchtens in Ticks nach einem Treffer mit einem Spektralpfeil. |
-| `family` | `u32` | 32 | 1 Pfeil, 2 Spektralpfeil, 3 Dreizack, 4 Wurfgeschoss (auch Angelhaken und Raketen), 5 Feuerkugel (auch Shulker-Geschosse). |
+| `family` | `u32` | 32 | 1 Pfeil, 2 Spektralpfeil, 3 Dreizack, 4 Wurfgeschoss (auch Angelhaken und Raketen), 5 Feuerkugel (auch Shulker-Geschosse). Spätere Versionen können Familien hinzufügen. |
 | `flags` | `u32` | 36 | 1 Besitzer vorhanden, 2 Besitzer verlassen, 4 abgeschossen, 8 steckt fest (Pfeile und Dreizacke), 16 kritisch (nur Pfeile). |
 | `pickup` | `i32` | 40 | Aufheben von Pfeilen und Dreizacken. 0 nie, 1 erlaubt, 2 nur im Kreativmodus. |
 | `pierce` | `i32` | 44 | Durchschlagsstufe von normalen Pfeilen und Spektralpfeilen. |

@@ -373,7 +373,7 @@ Handles stay valid while the entity is in its world. One that goes to another wo
 
 ### Projectiles
 
-Use `calcite.projectiles` in a native instance with `live`. `ProjectileState.read` gives you the family, optional owner UUID and flight flags. An owner UUID can be all zeros. Fields that do not apply are `none`. Signed counters keep their stored values. On arrows and tridents, `grounded_ticks` counts toward despawning and can reset.
+Use `calcite.projectiles` in a native instance with `live`. `ProjectileState.read` gives you the family, optional owner UUID and flight flags. A family that a later server adds comes as `Other` with its number. An owner UUID can be all zeros. Fields that do not apply are `none`. Signed counters keep their stored values. On arrows and tridents, `grounded_ticks` counts toward despawning and can reset.
 
 This example raises a spectral arrow’s glow duration to 120 ticks if the target is eligible now. The change stays with the arrow even if it hits something else.
 

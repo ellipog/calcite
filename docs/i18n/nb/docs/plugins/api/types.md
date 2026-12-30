@@ -2006,7 +2006,7 @@ Prosjektilets nåværende tilstand. Ubrukte felt er null. Verdier med fortegn le
 | `base_damage` | `f64` | 16 | Grunnskade for vanlige piler og spektralpiler. |
 | `grounded_ticks` | `i32` | 24 | Teller for når fastsittende piler og treforker forsvinner. Den kan nullstilles og måler ikke alderen. |
 | `glow_ticks` | `i32` | 28 | Hvor mange ticks en spektralpil får målet til å gløde. |
-| `family` | `u32` | 32 | 1 pil, 2 spektralpil, 3 trefork, 4 kastet gjenstand (også fiskekroker og raketter), 5 ildkule (også prosjektiler fra shulkere). |
+| `family` | `u32` | 32 | 1 pil, 2 spektralpil, 3 trefork, 4 kastet gjenstand (også fiskekroker og raketter), 5 ildkule (også prosjektiler fra shulkere). Senere versjoner kan legge til familier. |
 | `flags` | `u32` | 36 | 1 har eier, 2 har forlatt eieren, 4 avfyrt, 8 sitter fast (piler og treforker), 16 kritisk (bare piler). |
 | `pickup` | `i32` | 40 | Opphenting av piler og treforker. 0 aldri, 1 tillatt, 2 bare i kreativ modus. |
 | `pierce` | `i32` | 44 | Gjennomtrengningsnivå for vanlige piler og spektralpiler. |

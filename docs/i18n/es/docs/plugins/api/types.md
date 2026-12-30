@@ -2006,7 +2006,7 @@ Estado actual del proyectil. Los campos sin uso valen cero. Los valores con sign
 | `base_damage` | `f64` | 16 | Daño base de flechas normales y espectrales. |
 | `grounded_ticks` | `i32` | 24 | Contador de desaparición de las flechas y los tridentes clavados. Puede reiniciarse y no mide la edad. |
 | `glow_ticks` | `i32` | 28 | Duración del brillo de una flecha espectral en ticks. |
-| `family` | `u32` | 32 | 1 flecha, 2 flecha espectral, 3 tridente, 4 objeto lanzado (incluidos anzuelos y cohetes), 5 bola de fuego (incluidas balas). |
+| `family` | `u32` | 32 | 1 flecha, 2 flecha espectral, 3 tridente, 4 objeto lanzado (incluidos anzuelos y cohetes), 5 bola de fuego (incluidas balas). Las versiones posteriores pueden añadir familias. |
 | `flags` | `u32` | 36 | 1 tiene dueño, 2 se alejó del dueño, 4 disparado, 8 clavado (flechas y tridentes), 16 crítico (solo flechas). |
 | `pickup` | `i32` | 40 | Recogida de flechas y tridentes. 0 nunca, 1 permitida, 2 solo en creativo. |
 | `pierce` | `i32` | 44 | Nivel de perforación de flechas normales y espectrales. |

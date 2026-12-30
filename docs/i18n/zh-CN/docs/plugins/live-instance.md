@@ -373,7 +373,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 
 ### 弹射物 {#projectiles}
 
-在拥有 `live` 权限的原生实例中使用 `calcite.projectiles`。`ProjectileState.read` 返回类别、可选的所有者 UUID 和飞行标志。所有者 UUID 可以全为零。不适用的字段为 `none`。有符号计数器保留原值。箭和三叉戟的 `grounded_ticks` 用于计算何时消失，可以重置。
+在拥有 `live` 权限的原生实例中使用 `calcite.projectiles`。`ProjectileState.read` 返回类别、可选的所有者 UUID 和飞行标志。以后的服务器新增的类别会以带编号的 `Other` 返回。所有者 UUID 可以全为零。不适用的字段为 `none`。有符号计数器保留原值。箭和三叉戟的 `grounded_ticks` 用于计算何时消失，可以重置。
 
 如果当前可以命中目标，这个示例会将光灵箭的发光时长提高到 120 游戏刻。即使最终命中其他目标，修改依然有效。
 

@@ -373,7 +373,7 @@ Mit `entity_dismount` kann das Plugin festlegen, wo ein Reiter beim Absteigen la
 
 ### Projektile {#projectiles}
 
-Verwende `calcite.projectiles` in einer nativen Instanz mit der Berechtigung `live`. `ProjectileState.read` liefert die Familie, die optionale Besitzer-UUID und die Flugflags. Die Besitzer-UUID kann aus lauter Nullen bestehen. Nicht anwendbare Felder liefern `none`. Zähler mit Vorzeichen behalten den gespeicherten Wert. Bei Pfeilen und Dreizacken zählt `grounded_ticks` die Ticks bis zum Verschwinden. Der Zähler kann zurückgesetzt werden.
+Verwende `calcite.projectiles` in einer nativen Instanz mit der Berechtigung `live`. `ProjectileState.read` liefert die Familie, die optionale Besitzer-UUID und die Flugflags. Eine Familie, die ein späterer Server hinzufügt, kommt als `Other` mit ihrer Nummer. Die Besitzer-UUID kann aus lauter Nullen bestehen. Nicht anwendbare Felder liefern `none`. Zähler mit Vorzeichen behalten den gespeicherten Wert. Bei Pfeilen und Dreizacken zählt `grounded_ticks` die Ticks bis zum Verschwinden. Der Zähler kann zurückgesetzt werden.
 
 Dieses Beispiel erhöht die Leuchtdauer eines Spektralpfeils auf 120 Ticks, wenn er das Ziel jetzt treffen kann. Die Änderung bleibt am Pfeil, auch wenn er später ein anderes Ziel trifft.
 

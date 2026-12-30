@@ -373,7 +373,7 @@ Et handle er gyldig så lenge entiteten er i verdenen sin. En som går til en an
 
 ### Prosjektiler {#projectiles}
 
-Bruk `calcite.projectiles` i en native instans med tillatelsen `live`. `ProjectileState.read` gir familien, eierens UUID hvis den finnes, og flaggene for flyging. Alle bitene i eierens UUID kan være null. Felt som ikke gjelder, gir `none`. Tellere med fortegn beholder de lagrede verdiene. For piler og treforker avgjør `grounded_ticks` når de forsvinner. Telleren kan nullstilles.
+Bruk `calcite.projectiles` i en native instans med tillatelsen `live`. `ProjectileState.read` gir familien, eierens UUID hvis den finnes, og flaggene for flyging. En familie som en senere server legger til, kommer som `Other` med nummeret sitt. Alle bitene i eierens UUID kan være null. Felt som ikke gjelder, gir `none`. Tellere med fortegn beholder de lagrede verdiene. For piler og treforker avgjør `grounded_ticks` når de forsvinner. Telleren kan nullstilles.
 
 Eksemplet øker glødetiden for en spektralpil til 120 ticks hvis den kan treffe målet nå. Endringen følger pila selv om den treffer et annet mål.
 

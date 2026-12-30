@@ -2006,7 +2006,7 @@ Bieżący stan pocisku. Nieużywane pola mają wartość zero. Wartości ze znak
 | `base_damage` | `f64` | 16 | Podstawowe obrażenia strzał zwykłych i widmowych. |
 | `grounded_ticks` | `i32` | 24 | Licznik znikania wbitych strzał i trójzębów. Może się wyzerować i nie mierzy wieku pocisku. |
 | `glow_ticks` | `i32` | 28 | Czas świecenia po trafieniu widmową strzałą, w tickach. |
-| `family` | `u32` | 32 | 1 strzała, 2 widmowa strzała, 3 trójząb, 4 rzucony obiekt (także haczyki i rakiety), 5 kula ognia (także pociski shulkera). |
+| `family` | `u32` | 32 | 1 strzała, 2 widmowa strzała, 3 trójząb, 4 rzucony obiekt (także haczyki i rakiety), 5 kula ognia (także pociski shulkera). Późniejsze wersje mogą dodać rodziny. |
 | `flags` | `u32` | 36 | 1 ma właściciela, 2 opuścił właściciela, 4 wystrzelony, 8 wbity (strzały i trójzęby), 16 krytyczny (tylko strzały). |
 | `pickup` | `i32` | 40 | Podnoszenie strzał i trójzębów. 0 nigdy, 1 dozwolone, 2 tylko w trybie kreatywnym. |
 | `pierce` | `i32` | 44 | Poziom przeszycia strzał zwykłych i widmowych. |

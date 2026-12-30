@@ -2006,7 +2006,7 @@ Current projectile state. Unused fields are zero. Signed values are returned as 
 | `base_damage` | `f64` | 16 | Base damage for ordinary and spectral arrows. |
 | `grounded_ticks` | `i32` | 24 | Grounded despawn counter for arrows and tridents. It can reset and does not measure age. |
 | `glow_ticks` | `i32` | 28 | How many ticks a spectral arrow makes its target glow. |
-| `family` | `u32` | 32 | 1 arrow, 2 spectral arrow, 3 trident, 4 thrown (including hooks and rockets), 5 fireball (including bullets). |
+| `family` | `u32` | 32 | 1 arrow, 2 spectral arrow, 3 trident, 4 thrown (including hooks and rockets), 5 fireball (including bullets). Later versions may add families. |
 | `flags` | `u32` | 36 | 1 owner present, 2 left owner, 4 shot, 8 in ground (arrows and tridents), 16 critical (arrows only). |
 | `pickup` | `i32` | 40 | Arrows and tridents use 0 for never, 1 for allowed and 2 for creative only. |
 | `pierce` | `i32` | 44 | Piercing level for ordinary and spectral arrows. |

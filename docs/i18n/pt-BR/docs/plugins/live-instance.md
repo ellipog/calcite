@@ -373,7 +373,7 @@ Os handles continuam válidos enquanto a entidade está no mundo dela. Uma que v
 
 ### Projéteis {#projectiles}
 
-Use `calcite.projectiles` em uma instância nativa com a permissão `live`. `ProjectileState.read` retorna a família, o UUID opcional do dono e os indicadores de voo. O UUID do dono pode ser todo zero. Campos que não se aplicam valem `none`. Contadores com sinal mantêm os valores armazenados. Em flechas e tridentes, `grounded_ticks` conta os ticks para o desaparecimento e pode ser reiniciado.
+Use `calcite.projectiles` em uma instância nativa com a permissão `live`. `ProjectileState.read` retorna a família, o UUID opcional do dono e os indicadores de voo. Uma família que um servidor posterior adicionar vem como `Other` com o número dela. O UUID do dono pode ser todo zero. Campos que não se aplicam valem `none`. Contadores com sinal mantêm os valores armazenados. Em flechas e tridentes, `grounded_ticks` conta os ticks para o desaparecimento e pode ser reiniciado.
 
 Este exemplo aumenta para 120 ticks a duração do brilho de uma flecha espectral se ela puder atingir o alvo agora. A mudança continua valendo para a flecha mesmo que ela acabe atingindo outro alvo.
 

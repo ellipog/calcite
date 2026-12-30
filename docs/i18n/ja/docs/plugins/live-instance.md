@@ -373,7 +373,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 
 ### 飛び道具 {#projectiles}
 
-`live` 権限を持つネイティブインスタンスで `calcite.projectiles` を使います。`ProjectileState.read` は種類、所有者の UUID（任意）、飛行フラグを返します。所有者の UUID は全桁がゼロの場合もあります。該当しないフィールドは `none` です。符号付きのカウンターは格納値を保ちます。矢とトライデントの `grounded_ticks` は消滅判定用のカウンターで、リセットされることがあります。
+`live` 権限を持つネイティブインスタンスで `calcite.projectiles` を使います。`ProjectileState.read` は種類、所有者の UUID（任意）、飛行フラグを返します。後のサーバーで追加された種類は、番号付きの `Other` になります。所有者の UUID は全桁がゼロの場合もあります。該当しないフィールドは `none` です。符号付きのカウンターは格納値を保ちます。矢とトライデントの `grounded_ticks` は消滅判定用のカウンターで、リセットされることがあります。
 
 この例では、現在の対象に命中できる場合に光の矢の発光時間を 120 ティックまで延ばします。別の対象に当たっても変更は矢に残ります。
 

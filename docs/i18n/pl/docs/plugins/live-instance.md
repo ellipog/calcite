@@ -373,7 +373,7 @@ Wywołanie `entity_dismount` pozwala wtyczce wybrać miejsce, w którym znajdzie
 
 ### Pociski {#projectiles}
 
-Użyj `calcite.projectiles` w natywnej instancji z uprawnieniem `live`. `ProjectileState.read` zwraca rodzinę, opcjonalny UUID właściciela i flagi lotu. UUID właściciela może składać się z samych zer. Pola, które nie dotyczą pocisku, mają wartość `none`. Liczniki ze znakiem zachowują zapisane wartości. Dla strzał i trójzębów `grounded_ticks` zlicza ticki do zniknięcia i może się wyzerować.
+Użyj `calcite.projectiles` w natywnej instancji z uprawnieniem `live`. `ProjectileState.read` zwraca rodzinę, opcjonalny UUID właściciela i flagi lotu. Rodzina dodana przez późniejszy serwer przychodzi jako `Other` ze swoim numerem. UUID właściciela może składać się z samych zer. Pola, które nie dotyczą pocisku, mają wartość `none`. Liczniki ze znakiem zachowują zapisane wartości. Dla strzał i trójzębów `grounded_ticks` zlicza ticki do zniknięcia i może się wyzerować.
 
 Ten przykład wydłuża czas świecenia po trafieniu widmową strzałą do 120 ticków, jeżeli strzała może teraz trafić w cel. Zmiana pozostaje przypisana do strzały, nawet jeśli trafi ona w inny cel.
 

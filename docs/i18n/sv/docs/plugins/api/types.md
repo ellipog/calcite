@@ -2006,7 +2006,7 @@ Projektilens aktuella tillstånd. Oanvända fält är noll. Värden med tecken l
 | `base_damage` | `f64` | 16 | Grundskada för vanliga pilar och spektralpilar. |
 | `grounded_ticks` | `i32` | 24 | Räknare för när fastsittande pilar och treuddar försvinner. Den kan nollställas och mäter inte åldern. |
 | `glow_ticks` | `i32` | 28 | Hur många tick en spektralpil får målet att glöda. |
-| `family` | `u32` | 32 | 1 pil, 2 spektralpil, 3 treudd, 4 kastat föremål (även fiskekrokar och raketer), 5 eldklot (även shulkerkulor). |
+| `family` | `u32` | 32 | 1 pil, 2 spektralpil, 3 treudd, 4 kastat föremål (även fiskekrokar och raketer), 5 eldklot (även shulkerkulor). Senare versioner kan lägga till familjer. |
 | `flags` | `u32` | 36 | 1 har ägare, 2 har lämnat ägaren, 4 avfyrad, 8 sitter fast (pilar och treuddar), 16 kritisk (bara pilar). |
 | `pickup` | `i32` | 40 | Upplockning av pilar och treuddar. 0 aldrig, 1 tillåten, 2 bara i kreativt läge. |
 | `pierce` | `i32` | 44 | Genomträngningsnivå för vanliga pilar och spektralpilar. |
