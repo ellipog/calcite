@@ -72,6 +72,19 @@ Calcites egna kommandon kommer efter vanillas. `gmc` och liknande, `flyspeed`, `
 | `dimension <dimension> [<player>]` | Tar en spelare till en annan dimension, för tester |
 | `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv\|de\|pl]` | Visar eller byter språk för Calcites kommandon, meddelanden i spelet och (från konsolen) Calcites konsolgränssnitt och serverloggar |
 
+## I chatten {#in-chat}
+
+När en spelare kör ett av Calcites kommandon står svaret bredvid en färgad kant, så det är lätt att se var det börjar och slutar. Färgen säger hur det gick:
+
+| Kant | Betydelse | Exempel |
+| --- | --- | --- |
+| Blå | Ett svar, en inställning du ändrade eller något som har börjat | `tps`, `gmc` eller en sida i pluginbutiken |
+| Grön | Det är klart, eller så fanns det inget kvar att göra | En uppdatering är installerad, eller så har du redan den senaste versionen |
+| Gul | Det väntar på dig, eller så gick det på ett annat sätt än du bad om | En plugin som startar vid nästa omstart |
+| Röd | Det blev inte gjort, och varför | En nedladdning som misslyckades |
+
+Medan servern kontrollerar eller laddar ner något står det ovanför snabbfältet. Håll pekaren över namnet på en plugin eller en förkortad text för att se resten, och klicka på orden inom hakparentes, till exempel `[Installera]`, för att gå vidare. Konsolen, RCON och kommandoblock får samma svar som vanlig text.
+
 ## Loggar {#logs}
 
 Varje rad går till konsolen och till `logs/latest.log`, i Mojangs mönster, `[12:04:31] [Server thread/INFO]: ...`, och filen roteras som vanillas: vid starten och vid första raden varje dag, till `logs/<day>-<N>.log.gz`, högst sju per dag. Filen skrivs, roteras och komprimeras utanför servertråden, så en långsam disk håller aldrig upp en tick.

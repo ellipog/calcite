@@ -72,6 +72,19 @@ Calcite's own commands come after vanilla's. `gmc` and its like, `flyspeed`, `di
 | `dimension <dimension> [<player>]` | Takes a player to another dimension, for testing |
 | `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv\|de\|pl]` | Shows or switches the language for Calcite commands, in-game messages, and (from the console) the Calcite console UI and server logs |
 
+## In chat
+
+A player who runs one of Calcite's commands reads the answer beside a colored edge, so it's clear where it starts and ends. The color says how it went:
+
+| Edge | Meaning | Example |
+| --- | --- | --- |
+| Blue | An answer, a setting you changed, or something that has begun | `tps`, `gmc` or a page of the plugin store |
+| Green | It's done, or there was nothing left to do | An update is installed, or you already have the newest build |
+| Yellow | It waits for you, or went another way than you asked for | A plugin that starts at the next restart |
+| Red | It wasn't done, and why | A download that failed |
+
+While the server checks or downloads something, it says so above the hotbar. Point at a plugin's name or a shortened text for the rest of it, and click the words in brackets, such as `[Install]`, to go on. The console, RCON and command blocks get the same answers as plain text.
+
 ## Logs
 
 Each line goes to the console and to `logs/latest.log`, in Mojang's pattern, `[12:04:31] [Server thread/INFO]: ...`, and the file rolls as vanilla's does: at the start and at the first line of each day, into `logs/<day>-<N>.log.gz`, seven a day at most. The file is written, rolled and compressed off the server thread, so a slow disk never holds a tick up.

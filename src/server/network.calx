@@ -206,7 +206,7 @@ import plugin.isolation.{Budget as PluginBudget, CLIENT_ADDRESS}
 import plugin.value_codec.{Codec, ComponentDef}
 import protocol.play.{RuleEntry, UPDATE_DISPLAY_NAME}
 import world.entity_data.{DISPLAY_BILLBOARD, DISPLAY_INTERPOLATION_DELAY, DISPLAY_TEXT, text_display_data}
-import plugin.notices.{entries as notice_entries, ops_chat}
+import plugin.notices.{entries as notice_entries, ops_chat, ops_tone}
 import server.command_permissions.{Access as CommandAccess, Decisions, Paths, command_paths, command_roots, plugin_paths}
 import server.commands.{packet as command_packet}
 import command.dispatcher.{ArgType, Kind as DispatchKind, Node as DispatchNode, PluginRun, finish as finish_command, signed_spans}
@@ -247,7 +247,8 @@ import server.plugin_resource_pack.{Listener as PluginPackListener, Settings as 
 import server.handoff.{HandedClaim, HandedHooks, HandedIntercept, HandedPack, HandedPlayer, HandedServer, needs_configuring}
 import server.i18n.{log_player_back_here, log_player_moved_here, server_lost, server_not_taken, server_sent_back, server_waking}
 import server.i18n.{cmd_plugin_recording, cmd_plugin_store_checking, local_chat_tag, local_whitelist_request, store_removing}
-import server.commands.{PluginAsk}
+import server.card.{ChatCard, Tone}
+import server.commands.{PluginAsk, answers_in_card, answers_later}
 import server.plugin_store.{HostPlugin, PluginState, StoreNames, host_plugin}
 import server.i18n.{Locale, RestartWait, log_generators_cleared, log_generators_not_cleared, log_generators_not_saved, log_generators_refused, log_spawn_unmade, pregen_stopped, unmade_place, cmd_cant_change_data, cmd_cant_change_data_no_reg, cmd_cant_clear_tests, cmd_cant_compute_no_blocks, cmd_cant_compute_no_loot, cmd_cant_enchant_no_codecs, cmd_cant_enchant_no_reg, cmd_cant_give_recipes, cmd_cant_grant_advancements, cmd_cant_item_particle, cmd_cant_load_test_chunk, cmd_cant_look_blocks, cmd_cant_look_blocks_yet, cmd_cant_make_items, cmd_cant_random_seq, cmd_cant_roll_loot, cmd_cant_run_test_kind, cmd_cant_set_blocks, cmd_cant_spread_entities, cmd_cant_summon_mobs, cmd_cant_summon_no_codecs, cmd_cant_summon_yet, cmd_cant_test_blocks, cmd_cant_test_blocks_yet, cmd_cant_test_items, cmd_cant_test_predicates_no_blocks, cmd_cant_test_predicates_no_loot, cmd_cant_vibration_entity, cmd_dimension_other, cmd_dimension_self, cmd_flyspeed_query, cmd_flyspeed_set, cmd_invalid_selector_component, cmd_lang_player_auto, cmd_lang_player_override, cmd_lang_player_server, cmd_lang_player_set, cmd_lang_player_set_auto, cmd_lang_server_current, cmd_lang_server_set, cmd_no_clock, cmd_plugin_rcon_denied, cmd_plugin_reload_busy, cmd_plugin_reload_nothing, cmd_plugin_reload_readying, cmd_plugin_reload_recording, cmd_plugin_reload_stopping, cmd_plugin_reload_unknown, cmd_no_timeline, cmd_pregen_already_running, cmd_pregen_cancelled, cmd_pregen_center, cmd_pregen_dimension, cmd_pregen_empty_selection, cmd_pregen_none_paused, cmd_pregen_none_running, cmd_pregen_pattern, cmd_pregen_paused, cmd_pregen_quiet, cmd_pregen_radius, cmd_pregen_resumed, cmd_pregen_selection, cmd_pregen_shape, cmd_pregen_silent, cmd_pregen_spawn, cmd_pregen_spawn_pending, cmd_pregen_started, cmd_pregen_worldborder, cmd_profile_already_running, cmd_profile_cancelled, cmd_profile_monitor_enabled, cmd_profile_monitor_stopped, cmd_profile_monitor_usage, cmd_profile_not_running, cmd_profile_not_running_stop, cmd_profile_started, cmd_profile_status_idle, cmd_profile_status_running, cmd_quarantine_chunk_unloaded, cmd_quarantine_count, cmd_quarantine_empty, cmd_quarantine_no_level, cmd_quarantine_not_found, cmd_quarantine_released, cmd_quarantine_unreadable, cmd_restart_already, cmd_restart_into_console_only, cmd_restart_starting, cmd_unrun, cmd_update_applying, cmd_update_checking, cmd_update_rcon_denied, cmd_update_rolling_back, cmd_upgrade_checking, cmd_upgrade_rcon_denied, cmd_upgrade_starting, console_function_load_error, console_joined, console_left, console_quarantine_removed, console_quarantined_startup, console_restart_transfer_no_target, console_restart_transfer_unreachable, console_saving_world, console_stopping, console_turned_away, crash_back, log_pending_connections, login_refused, login_throttled, pregen_radii, restart_back, restart_failed, restart_missing, restart_rejoin, restart_start, update_rejoin, upgrade_rejoin, velocity_old_client}
 import server.holding.{PASSED, PastEnd}
@@ -13149,6 +13150,9 @@ pub struct Network {
     // empty and every connection is allowed.
     allowed_connection_ids: Set<String>? = none
     lang: Language
+    // The card the command that runs answers a player in.
+    card: OpenCard? = none
+    waiting: Waiting? = none
     services: Services
     // The status response's JSON, and when it's next rebuilt, on the caller's clock.
     status_json: String
@@ -15021,6 +15025,27 @@ struct HotRestart {
     update_rejoin_default: bool = false
 }
 
+// What one of Calcite's own commands has said so far to the player in `slot`, who reads it as one
+// message once the command's done, or above the hotbar where it's answered `later`.
+struct OpenCard {
+    slot: usize
+    later: bool
+    card: ChatCard
+    replay_check: bool = true
+}
+
+// What the player `client` reads above their hotbar while they wait for an answer. A client shows it
+// for three seconds, so it's sent `again` till the answer's there, or `until`.
+struct Waiting {
+    client: u64
+    text: String
+    again: u64
+    until: u64
+}
+
+const BAR_AGAIN_NS: u64 = 2000000000
+const BAR_UNTIL_NS: u64 = 120000000000
+
 /// Who asked for a moment (CAL-3709): a player as `tell_asker` takes them, or 0; an agent's call, or 0;
 /// and the name others are told.
 pub struct MomentBy {
@@ -15630,7 +15655,7 @@ impl Network {
     /// agent, or why there was none.
     pub fn moment_over(mut self, by: MomentBy, said: String, data: AgentAnswer?) {
         self.hot.moment_going = false
-        self.tell_asker(by.player, said)
+        self.tell_asker(by.player, said, if data == none { Tone.Failed } else { Tone.Done })
         self.logs.push(if data == none { Entry.warn(said.copy()) } else { Entry.info(said.copy()) })
         for i in 0..self.agent_runs.len() {
             if self.agent_runs[i].number != by.call or not self.agent_runs[i].moment { continue }
@@ -15673,7 +15698,7 @@ impl Network {
     /// Tells everyone who asked for the server to go back to the moment `name`, as it's about to.
     pub fn tell_going_back(mut self, name: String, by: MomentBy) {
         let said = moment_going_back(self.locale, name, by.name)
-        self.broadcast_system(Component.literal(said), Look.Plain)
+        self.broadcast_card(Component.literal(said))
     }
 
     /// In the process that runs on from the moment `m`: the game frozen, or running at the moment's rate.
@@ -15686,7 +15711,7 @@ impl Network {
         let noted = moment_back(Locale.En, m.name.copy(), not run)
         // Its entities aren't in yet, so whoever asks waits for them.
         if self.hot.moment_waits != none and not self.hot.moment_in { self.hot.moment_noted = some(noted) } else { self.note_moment(noted) }
-        self.broadcast_system(Component.literal(said), Look.Plain)
+        self.broadcast_card(Component.literal(said))
     }
 
     /// Has the levels take in what they load in an order of its own, not as the disk gives it, so runs from
@@ -15931,13 +15956,18 @@ impl Network {
     /// the server's loop or the updater answers later than the command: an `update`, `upgrade` or
     /// `restart` from chat, whose answer would otherwise be in the console alone. One who's gone,
     /// or isn't an owner now, is told nothing.
-    pub fn tell_asker(mut self, client: u64, message: String) {
-        self.tell_asker_chat(client, Component.literal(message))
+    pub fn tell_asker(mut self, client: u64, message: String, tone: Tone = Tone.Info) {
+        self.answered(client)
+        let slot = self.asker_slot(client) else return
+        self.tell_card(slot, Component.literal(message), tone)
     }
 
-    /// `tell_asker`, with a message that has links and commands to click.
-    pub fn tell_asker_chat(mut self, client: u64, message: own Component) {
-        if let slot = self.asker_slot(client) { self.tell_slot(slot, message) }
+    /// `tell_asker`, with a card made by whoever answers, which can have links and commands to click.
+    pub fn tell_asker_card(mut self, client: u64, card: ChatCard) {
+        self.answered(client)
+        let slot = self.asker_slot(client) else return
+        let said = if self.agent_types(slot) { card.words() } else { card.shown(self.lang) }
+        self.tell_slot(slot, said)
     }
 
     /// `tell_asker`, above the hotbar.
@@ -15948,6 +15978,21 @@ impl Network {
             self.send(mut con, ClientboundSystemChat { content: Component.literal(message), overlay: true }, State.Play)
         }
         self.put_conn(slot, con)
+        // A replay has no answer to end it.
+        if not self.taped() { self.waiting = some(Waiting { client: client, text: message.copy(), again: self.now + BAR_AGAIN_NS, until: self.now + BAR_UNTIL_NS }) }
+    }
+
+    // Has the one who waits for an answer go on seeing that it's under way.
+    fn waiting_in(mut self) {
+        if (self.waiting?.again ?? u64.MAX) > self.now { return }
+        let held = self.waiting.take() else return
+        if self.now >= held.until { return }
+        self.tell_asker_bar(held.client, held.text)
+        if let w = mut self.waiting { w.until = held.until }
+    }
+
+    fn answered(mut self, client: u64) {
+        if (self.waiting?.client ?? 0) == client { self.waiting = none }
     }
 
     // Where the owner `client` is, as `tell_asker` takes them.
@@ -16341,9 +16386,9 @@ impl Network {
         self.crash_notice_until = until_ms
     }
 
-    /// Tells each operator in play a red line in chat, `texts[i]` in the language `Locale.all()[i]`
+    /// Tells each operator in play a card in chat, `texts[i]` in the language `Locale.all()[i]`
     /// as each reads it: the plugin host's alerts, such as a plugin disabled for its faults (CAL-1563).
-    pub fn tell_ops(mut self, texts: List<String>) {
+    pub fn tell_ops(mut self, texts: List<String>, tone: Tone = Tone.Failed) {
         let locales = Locale.all()
         for slot in 0..self.connections.len() {
             if not self.playing(slot) {
@@ -16354,7 +16399,8 @@ impl Network {
                 let loc = self.player_locale(con)
                 for i in 0..locales.len() {
                     if locales[i] == loc and i < texts.len() {
-                        self.system_message(mut con, Component.literal(texts[i].copy()).colored("red"))
+                        let said = self.carded(con, Component.literal(texts[i].copy()), tone)
+                        self.system_message(mut con, said)
                     }
                 }
             }
@@ -21437,7 +21483,7 @@ impl Network {
                 self.logs.push(Entry.warn(pregen_stopped(Locale.En, dim.copy())).calcite(Look.Words(pregen_stopped(self.locale, dim.copy()))))
                 if let who = run.starter {
                     let loc = self.starter_locale(who)
-                    self.tell_player(who, Component.literal(pregen_stopped(loc, dim)))
+                    self.tell_starter(who, Component.literal(pregen_stopped(loc, dim)), Tone.Warn)
                 }
                 self.pregen_touched = true
             }
@@ -21490,7 +21536,7 @@ impl Network {
                 self.logs.push(Entry.info(run.done_line_in(self.locale)))
                 if let who = run.starter {
                     let loc = self.starter_locale(who)
-                    self.tell_player(who, Component.literal(run.done_line_in(loc)))
+                    self.tell_starter(who, Component.literal(run.done_line_in(loc)), Tone.Done)
                 }
                 self.save_pregen()
                 continue
@@ -21505,7 +21551,7 @@ impl Network {
                     run.told_tenths = tenths
                     if let who = run.starter {
                         let loc = self.starter_locale(who)
-                        self.tell_player(who, Component.literal(run.line_in(loc, false)).colored("gray"))
+                        self.tell_starter(who, Component.literal(run.line_in(loc, false)), Tone.Info)
                     }
                 }
             }
@@ -21517,8 +21563,8 @@ impl Network {
         }
     }
 
-    // A system message to the player in play whose UUID is `id`, if they're on.
-    fn tell_player(mut self, id: Uuid, message: own Component) {
+    // How the pregeneration they started goes, to the player in play whose UUID is `id`, if they're on.
+    fn tell_starter(mut self, id: Uuid, message: own Component, tone: Tone) {
         for slot in 0..self.connections.len() {
             var found = false
             if let cx_cb_11309 = self.connections[slot] {
@@ -21528,7 +21574,7 @@ impl Network {
                 }
             }
             if found {
-                self.tell_slot(slot, message)
+                self.tell_card(slot, message, tone)
                 return
             }
         }
@@ -24978,6 +25024,7 @@ impl Network {
             self.profile_uploads_in()
             self.diags_in()
             self.fetches_in()
+            self.waiting_in()
             self.filters_in()
             self.settle_between()
             self.rpc_ticked()
@@ -25118,6 +25165,7 @@ impl Network {
         self.profile_uploads_in()
         self.diags_in()
         self.fetches_in()
+        self.waiting_in()
         self.filters_in()
         self.profiler.part(STEP_TASKS_IN)
         self.settle_between()
@@ -25340,7 +25388,9 @@ impl Network {
             if let (src, owner) = self.monitor_source {
                 if self.source_alive(src, owner) {
                     let mloc = self.source_locale(src)
+                    let outer = self.open_card(src)
                     self.success(src, format_monitor_line_in(alert, skipped, mloc), false, replay_check: false)
+                    self.close_card(outer)
                 } else {
                     self.monitor_source = none
                     self.profiler.monitor_threshold_ns = none
@@ -25349,7 +25399,9 @@ impl Network {
         }
         if not self.halted and self.profiler.should_auto_stop(self.now) {
             let src = self.live_profile_source()
+            let outer = self.open_card(src)
             self.finish_user_profile(src, none, none)
+            self.close_card(outer)
         }
         if took >= STALL_NS and timed {
             let last = self.profiler.last_tick(took, plugin_ns, top)
@@ -54338,8 +54390,9 @@ impl Network {
             pending
         } else { return }
         for conflict in conflicts {
-            if let text = ops_chat(conflict, self.player_locale(con), 0) {
-                self.system_message(mut con, Component.literal(text).colored("red"))
+            if let text = ops_chat(conflict.copy(), self.player_locale(con), 0) {
+                let said = self.carded(con, Component.literal(text), ops_tone(conflict))
+                self.system_message(mut con, said)
             }
         }
     }
@@ -138725,8 +138778,27 @@ impl Network {
     }
 
     // A command read, run as `source`: what it gives, as vanilla's `Command.run` returns it, or
-    // why it failed (D566).
+    // why it failed (D566). A player reads what one of Calcite's own says in a card.
     fn perform(mut self, source: Source, p: own Parsed, signed: List<(String, ChatMessage)>) -> i32 ! Failure {
+        if not answers_in_card(p) { return try self.performed(source, p, signed) }
+        let outer = self.open_card(source, answers_later(p))
+        let carded = self.card != none
+        var failure: Failure? = none
+        var result = 0
+        match self.performed(source, p, signed) {
+            ok(r) => result = r,
+            err(f) => failure = some(f),
+        }
+        self.close_card(outer)
+        if let f = failure {
+            var why = f
+            if carded { why.card = true }
+            fail why
+        }
+        return result
+    }
+
+    fn performed(mut self, source: Source, p: own Parsed, signed: List<(String, ChatMessage)>) -> i32 ! Failure {
         self.active_cmd_locale = self.source_locale(source)
         // What the loot its level rolls by itself reads of the world lent it as it is now, as the
         // commands before may have changed it (CAL-678); commands that never trigger a level loot
@@ -139008,7 +139080,7 @@ impl Network {
                     err(said) => done = some(Failure.alone(Component.literal(said))),
                 }
             },
-            Parsed.GameMode(mode, targets) => {
+            Parsed.GameMode(mode, targets, _) => {
                 match self.game_mode_command(source, mode, targets) {
                     ok(r) => result = r,
                     err(f) => done = some(f),
@@ -142619,7 +142691,7 @@ impl Network {
         }
         self.diag = some(DiagAsk { source: told_later(source), owner: self.source_owner(source), full: full, due: due })
         let secs: u64? = if self.diag_profile_owned { some(DIAG_SECONDS) } else { none }
-        self.success(source, Component.literal(cmd_diag_started(loc, secs)).colored(String("green")), false, replay_check: false)
+        self.success(source, Component.literal(cmd_diag_started(loc, secs)), false, replay_check: false)
         return 1
     }
 
@@ -142726,6 +142798,12 @@ impl Network {
     fn tell_diag(mut self, asked: Source, owner: i32?, full: bool, given: Written?) {
         var source = asked
         if asked.output == Output.Rcon or not self.source_alive(asked, owner) { source = self.console_source() }
+        let outer = self.open_card(source)
+        self.say_diag(source, full, given)
+        self.close_card(outer)
+    }
+
+    fn say_diag(mut self, source: Source, full: bool, given: Written?) {
         let loc = self.source_locale(source)
         let made = given else {
             self.source_failure(source, Component.literal(cmd_diag_late(loc)), replay_check: false)
@@ -142848,7 +142926,7 @@ impl Network {
                 self.profile_source = some((told_later(source), self.source_owner(source)))
                 self.disown_profile()
                 let note = cmd_profile_started(loc, opts.limit_ns / 1000000000, self.profile_will_upload(opts.local_only), opts.share)
-                self.success(source, Component.literal(note).colored(String("green")), false)
+                self.success(source, Component.literal(note), false)
                 return 1
             },
             ProfileAction.Stop(raw) => {
@@ -142880,7 +142958,7 @@ impl Network {
                 }
                 self.profile_source = none
                 self.disown_profile()
-                self.success(source, Component.literal(cmd_profile_cancelled(loc)).colored(String("yellow")), false)
+                self.success(source, Component.literal(cmd_profile_cancelled(loc)), false)
                 return 1
             },
             ProfileAction.Spikes => {
@@ -142934,7 +143012,7 @@ impl Network {
                 if trimmed == "stop" or trimmed == "off" {
                     self.profiler.monitor_threshold_ns = none
                     self.monitor_source = none
-                    self.success(source, Component.literal(cmd_profile_monitor_stopped(loc)).colored(String("yellow")), false)
+                    self.success(source, Component.literal(cmd_profile_monitor_stopped(loc)), false)
                     return 0
                 }
                 var thresh_ms: u64 = 50
@@ -142944,7 +143022,7 @@ impl Network {
                 }
                 self.profiler.monitor_threshold_ns = some(thresh_ms * 1000000)
                 self.monitor_source = some((told_later(source), self.source_owner(source)))
-                self.success(source, Component.literal(cmd_profile_monitor_enabled(loc, thresh_ms)).colored(String("green")), false)
+                self.success(source, Component.literal(cmd_profile_monitor_enabled(loc, thresh_ms)), false)
                 return 1
             },
         }
@@ -142968,6 +143046,7 @@ impl Network {
         for msg in format_profile_summary_in(res.copy(), saved.copy(), will_upload, res.share, self.profiler.upload_url.copy(), loc) {
             self.success(source, msg.copy(), false, replay_check: false)
         }
+        if let open = mut self.card { open.card.tone = Tone.Done }
         if will_upload {
             let fallback = saved ?? String("debug/profiling/")
             let owner = self.source_owner(source)
@@ -143007,7 +143086,10 @@ impl Network {
             if let res = u.try_take() {
                 if self.source_alive(src, owner) {
                     let uloc = self.source_locale(src)
+                    let outer = self.open_card(src)
+                    if not res.ok { if let open = mut self.card { open.card.tone = Tone.Warn } }
                     self.success(src, format_upload_done_in(res, fallback, upload_url.copy(), uloc), false, replay_check: false)
+                    self.close_card(outer)
                 }
             } else {
                 kept.push((src, owner, u, fallback))
@@ -160041,10 +160123,12 @@ impl Network {
             con.player.abilities.flying_speed = FLYING_SPEED * s
             let abilities = con.player.abilities
             self.send(mut con, ClientboundPlayerAbilities { abilities: abilities }, State.Play)
-            self.system_message(mut con, Component.literal(cmd_flyspeed_set(loc, "{s}")))
+            let said = self.carded(con, Component.literal(cmd_flyspeed_set(loc, "{s}")))
+            self.system_message(mut con, said)
         } else {
             let times = con.player.abilities.flying_speed / FLYING_SPEED
-            self.system_message(mut con, Component.literal(cmd_flyspeed_query(loc, "{times}")))
+            let said = self.carded(con, Component.literal(cmd_flyspeed_query(loc, "{times}")))
+            self.system_message(mut con, said)
         }
         self.put_conn(slot, con)
         return 1
@@ -160401,12 +160485,15 @@ impl Network {
             }
             let name = self.world.dims[to].id.to_string()
             let ploc = self.player_locale(con)
-            self.system_message(mut con, Component.literal(cmd_dimension_self(ploc, name.copy())))
+            let said = self.carded(con, Component.literal(cmd_dimension_self(ploc, name.copy())))
+            self.system_message(mut con, said)
             let moved = player_name(con)
             self.put_conn(slot, con)
             if let source = t.told {
                 let sloc = self.source_locale(source)
+                let outer = self.open_card(source)
                 self.success(source, Component.literal(cmd_dimension_other(sloc, moved, name)), false)
+                self.close_card(outer)
             }
         }
     }
@@ -160480,7 +160567,7 @@ impl Network {
             Output.Agent(n, _) => self.agent_hears(n, message.copy()),
             Output.Player(slot) => {
                 if feedback {
-                    self.tell_slot(slot, message.copy(), replay_check: replay_check)
+                    self.answer_slot(slot, message.copy(), replay_check: replay_check)
                 }
             },
             Output.Trace => self.trace_message(message.copy()),
@@ -160514,7 +160601,7 @@ impl Network {
             Output.Agent(n, _) => self.agent_hears(n, caller_msg),
             Output.Player(slot) => {
                 if feedback {
-                    self.tell_slot(slot, caller_msg)
+                    self.answer_slot(slot, caller_msg)
                 }
             },
             Output.Trace => self.trace_message(caller_msg),
@@ -160693,6 +160780,10 @@ impl Network {
             },
             Output.Agent(n, _) => self.agent_failed(n, f, where_),
             Output.Player(slot) => {
+                if f.card {
+                    self.tell_card(slot, f.message.copy(), Tone.Failed)
+                    return
+                }
                 var con = self.take_conn(slot) else return
                 self.failure(mut con, f.message.copy())
                 if let c = where_ {
@@ -160735,6 +160826,10 @@ impl Network {
             Output.Block(_, _, _, _) => self.held_output(source.output, red(message)),
             Output.Cart(_, _) => self.held_output(source.output, red(message)),
             Output.Player(slot) => {
+                if self.card != none {
+                    self.answer_slot(slot, message.colored("red"), replay_check: replay_check)
+                    return
+                }
                 var con = self.take_conn(slot) else return
                 self.failure(mut con, message, replay_check: replay_check)
                 self.put_conn(slot, con)
@@ -160750,6 +160845,63 @@ impl Network {
         var con = self.take_conn(slot) else return
         if con.phase == Phase.Play {
             self.system_message(mut con, message, replay_check: replay_check)
+        }
+        self.put_conn(slot, con)
+    }
+
+    // Has what's said to `source` from now on put in one card, where a player reads it.
+    // An agent's reads it as text, so it gets none. It gives the card that was open before.
+    fn open_card(mut self, source: Source, later: bool = false) -> OpenCard? {
+        let outer = self.card.take()
+        if let Output.Player(slot) = source.output {
+            if not source.silent and not self.agent_types(slot) {
+                self.card = some(OpenCard { slot: slot, later: later, card: ChatCard() })
+            }
+        }
+        return outer
+    }
+
+    // Sends the card since `open_card`, which gave `outer`, where anything was said.
+    fn close_card(mut self, outer: own OpenCard?) {
+        let held = self.card.take()
+        self.card = outer
+        let open = held else return
+        let card = open.card
+        if card.is_empty() { return }
+        if open.later {
+            let client = if let cx = self.connections[open.slot] { if let con = cx.value { plugin_player(con) } else { 0u64 } } else { 0u64 }
+            let words = card.words().get_string(self.lang)
+            self.tell_asker_bar(client, words)
+        } else {
+            let shown = card.shown(self.lang)
+            self.tell_slot(open.slot, shown, replay_check: open.replay_check)
+        }
+    }
+
+    // `message` in the card open for the player in `slot`, or as it is where there's none.
+    fn answer_slot(mut self, slot: usize, message: own Component, replay_check: bool = true) {
+        if let open = mut self.card {
+            if open.slot == slot {
+                open.card.hear(message)
+                open.replay_check = open.replay_check and replay_check
+                return
+            }
+        }
+        self.tell_slot(slot, message, replay_check: replay_check)
+    }
+
+    // `said` as a card for the player of `con`, or as it is for an agent, who reads text.
+    fn carded(self, con: Connection, said: own Component, tone: Tone = Tone.Info) -> Component {
+        if con.agent != none { return said }
+        return ChatCard.saying(tone, said).shown(self.lang)
+    }
+
+    // Tells the player in `slot` `said` in a card of its own.
+    fn tell_card(mut self, slot: usize, said: own Component, tone: Tone = Tone.Info) {
+        var con = self.take_conn(slot) else return
+        if con.phase == Phase.Play {
+            let shown = self.carded(con, said, tone)
+            self.system_message(mut con, shown)
         }
         self.put_conn(slot, con)
     }
@@ -178138,6 +178290,18 @@ impl Network {
             return
         }
         self.logs.push(Entry.info("System chat: {message.get_string(self.lang)}").calcite(look))
+        self.send_to_all(message, before_join)
+    }
+
+    // `said` to everyone, in a card, and to the console as it is.
+    fn broadcast_card(mut self, said: own Component) {
+        if self.hot.adopting { return }
+        self.logs.push(Entry.info("System chat: {said.get_string(self.lang)}").calcite(Look.Plain))
+        let card = ChatCard.saying(Tone.Info, said).shown(self.lang)
+        self.send_to_all(card, none)
+    }
+
+    fn send_to_all(mut self, message: own Component, before_join: u64?) {
         let packet = self.system_chat_bytes(message)
         if packet.problem == none {
             var fan = self.fanout_of(packet.bytes)
