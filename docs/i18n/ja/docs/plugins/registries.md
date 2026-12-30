@@ -594,7 +594,7 @@ pub fn register_kiln(ctx: GlobalCtx) ! AbiError {
 
 石切台には `StonecuttingRecipe` を使います。`SmithingRecipe` には `SmithingResult.Transform(RecipeResult)` または `SmithingResult.Trim(pattern)` を指定します。装飾には `template`、`base`、`addition` の 3 組の入力がすべて必要です。調理、石切り、鍛冶、変換の材料には、Minecraft 標準のアイテム名を 1 つ以上含むリストを使います。タグは使えません。
 
-`RecipeResult` には `item`、`count` と、省略可能な `components` を指定します。コンポーネントには `IngredientPart` の値を使います。サーバーは引き続きレジストリの項目、所有権、スタック上限、模様、レシピのサイズを確認します。
+`RecipeResult` には `item`、`count` と、省略可能な `components` を指定します。コンポーネントには `IngredientPart` の値を使います。サーバーは引き続きレジストリの項目、所有権、スタック上限、模様、レシピのサイズを確認します。`Transmute` の `count` は素材スロットの数で、1～8 です。完成品は個数を 1 にし、コンポーネントは付けられません。入力、素材、完成品に同じアイテムは使えません。`SmithingResult.Transform` の完成品も個数は 1 です。1 つのリストに同じアイテムを 2 回書くことはできません。
 
 同じ名前のデータパックのレシピがあれば、そちらが優先されます。既定では、プラグインのリロード時に同じレシピを宣言する必要があります。
 

@@ -594,7 +594,7 @@ Użyj `CraftingRecipe` z `CraftingGrid.Shaped(rows, keys)`, `Shapeless(ingredien
 
 Do przecinarki służy `StonecuttingRecipe`. `SmithingRecipe` przyjmuje `SmithingResult.Transform(RecipeResult)` lub `SmithingResult.Trim(pattern)`. Zdobienie zbroi wymaga wszystkich trzech zestawów składników, `template`, `base` i `addition`. Przy gotowaniu, cięciu kamienia, kowalstwie i transmutacji podaj niepuste listy nazw przedmiotów z podstawowej wersji Minecrafta. Te listy nie przyjmują tagów.
 
-`RecipeResult` zawiera `item`, `count` i opcjonalne pole `components` z wartościami typu `IngredientPart`. Serwer nadal sprawdza wpisy w rejestrze, właściciela, limity stosów, wzory i rozmiar receptury.
+`RecipeResult` zawiera `item`, `count` i opcjonalne pole `components` z wartościami typu `IngredientPart`. Serwer nadal sprawdza wpisy w rejestrze, właściciela, limity stosów, wzory i rozmiar receptury. W `Transmute` pole `count` to liczba miejsc na materiał, od 1 do 8. Wynik musi mieć liczbę 1 i nie może mieć komponentów, a wejście, materiał i wynik nie mogą mieć wspólnego przedmiotu. `SmithingResult.Transform` także wymaga liczby 1. Lista nie może zawierać tego samego przedmiotu dwa razy.
 
 Receptura z paczki danych o tej samej nazwie ma pierwszeństwo. Domyślnie podczas przeładowania wtyczka musi zadeklarować te same receptury.
 

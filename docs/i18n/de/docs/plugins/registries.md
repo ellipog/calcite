@@ -594,7 +594,7 @@ Verwende `CraftingRecipe` mit `CraftingGrid.Shaped(rows, keys)`, `Shapeless(ingr
 
 Verwende `StonecuttingRecipe` für die Steinsäge. `SmithingRecipe` nimmt `SmithingResult.Transform(RecipeResult)` oder `SmithingResult.Trim(pattern)` an. Für Rüstungsbesätze brauchst du alle drei Zutatengruppen, `template`, `base` und `addition`. Beim Garen, Steinsägen, Schmieden und Umwandeln muss jede Zutatenliste mindestens einen normalen Gegenstandsnamen aus Minecraft enthalten. Tags sind hier unzulässig.
 
-`RecipeResult` enthält `item`, `count` und optional `components` mit Werten vom Typ `IngredientPart`. Der Server prüft weiterhin Registereinträge, Eigentümerschaft, Stapelgrenzen, Muster und Größe des Rezepts.
+`RecipeResult` enthält `item`, `count` und optional `components` mit Werten vom Typ `IngredientPart`. Der Server prüft weiterhin Registereinträge, Eigentümerschaft, Stapelgrenzen, Muster und Größe des Rezepts. Bei `Transmute` ist `count` die Anzahl der Materialfelder, 1 bis 8. Das Ergebnis braucht die Anzahl 1 und keine Komponenten, und Eingabe, Material und Ergebnis dürfen keinen Gegenstand gemeinsam haben. Auch `SmithingResult.Transform` braucht die Anzahl 1. Eine Liste darf denselben Gegenstand nicht zweimal nennen.
 
 Ein gleichnamiges Datenpaketrezept hat Vorrang. Standardmäßig muss das Plugin beim Neuladen dieselben Rezepte anmelden.
 

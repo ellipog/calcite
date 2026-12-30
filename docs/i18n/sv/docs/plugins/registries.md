@@ -594,7 +594,7 @@ Använd `CraftingRecipe` med `CraftingGrid.Shaped(rows, keys)`, `Shapeless(ingre
 
 Använd `StonecuttingRecipe` för stenhuggaren. `SmithingRecipe` tar `SmithingResult.Transform(RecipeResult)` eller `SmithingResult.Trim(pattern)`. Rustningsdekorationer kräver alla tre ingrediensgrupperna, `template`, `base` och `addition`. Vid tillagning, stenhuggning, smide och omvandling ska varje lista innehålla minst ett vanligt föremålsnamn från Minecraft. Taggar kan inte användas här.
 
-`RecipeResult` innehåller `item`, `count` och det valfria fältet `components` med värden av typen `IngredientPart`. Servern kontrollerar fortfarande registerposter, ägarskap, stapelgränser, mönster och receptets storlek.
+`RecipeResult` innehåller `item`, `count` och det valfria fältet `components` med värden av typen `IngredientPart`. Servern kontrollerar fortfarande registerposter, ägarskap, stapelgränser, mönster och receptets storlek. I `Transmute` är `count` antalet materialrutor, 1 till 8. Resultatet måste ha antalet 1 och inga komponenter, och indata, material och resultat får inte ha något föremål gemensamt. `SmithingResult.Transform` kräver också antalet 1. En lista får inte nämna samma föremål två gånger.
 
 Ett recept med samma namn i ett datapaket har företräde. Som standard måste en plugin ange samma recept när den laddas om.
 

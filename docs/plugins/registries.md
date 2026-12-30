@@ -594,7 +594,7 @@ Use `CraftingRecipe` with `CraftingGrid.Shaped(rows, keys)`, `Shapeless(ingredie
 
 Use `StonecuttingRecipe` for the stonecutter. `SmithingRecipe` takes `SmithingResult.Transform(RecipeResult)` or `SmithingResult.Trim(pattern)`. Trims require all three input sets, `template`, `base` and `addition`. For stations and transmuting, supply nonempty lists of ordinary Minecraft item names. Tags aren’t accepted there.
 
-`RecipeResult` holds `item`, `count` and optional `components` built from `IngredientPart` values. The server still checks registry entries, ownership, stack limits, patterns and recipe size.
+`RecipeResult` holds `item`, `count` and optional `components` built from `IngredientPart` values. The server still checks registry entries, ownership, stack limits, patterns and recipe size. In `Transmute`, `count` is the number of material slots, 1 to 8. Its result needs a count of 1 and no components, and the input, material and result can’t share an item. `SmithingResult.Transform` also needs a count of 1. A list can’t name the same item twice.
 
 A data pack recipe with the same name wins. By default, a plugin reload must declare the same recipes.
 

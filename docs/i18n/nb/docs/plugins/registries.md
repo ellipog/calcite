@@ -594,7 +594,7 @@ Bruk `CraftingRecipe` med `CraftingGrid.Shaped(rows, keys)`, `Shapeless(ingredie
 
 Bruk `StonecuttingRecipe` til steinkutteren. `SmithingRecipe` tar `SmithingResult.Transform(RecipeResult)` eller `SmithingResult.Trim(pattern)`. Rustningspynt krever alle tre ingrediensgruppene, `template`, `base` og `addition`. Ved tilberedning, steinkutting, smiing og omdanning må hver liste inneholde minst ett vanlig gjenstandsnavn fra Minecraft. Tagger kan ikke brukes her.
 
-`RecipeResult` inneholder `item`, `count` og eventuelt `components` med verdier av typen `IngredientPart`. Serveren sjekker fortsatt registeroppføringer, eierskap, stabelgrenser, mønstre og størrelsen på oppskriften.
+`RecipeResult` inneholder `item`, `count` og eventuelt `components` med verdier av typen `IngredientPart`. Serveren sjekker fortsatt registeroppføringer, eierskap, stabelgrenser, mønstre og størrelsen på oppskriften. I `Transmute` er `count` antall materialruter, 1 til 8. Resultatet må ha antallet 1 og ingen komponenter, og inndata, materiale og resultat kan ikke dele en gjenstand. `SmithingResult.Transform` krever også antallet 1. En liste kan ikke nevne samme gjenstand to ganger.
 
 En oppskrift med samme navn i en datapack har forrang. Som standard må pluginen oppgi de samme oppskriftene når den lastes inn på nytt.
 

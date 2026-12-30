@@ -594,7 +594,7 @@ pub fn register_kiln(ctx: GlobalCtx) ! AbiError {
 
 切石机使用 `StonecuttingRecipe`。`SmithingRecipe` 接受 `SmithingResult.Transform(RecipeResult)` 或 `SmithingResult.Trim(pattern)`。纹饰配方必须提供 `template`、`base` 和 `addition` 三组输入。烹饪、切石、锻造和转化配方的原料都要用非空的 Minecraft 原版物品名称列表，不能用标签。
 
-`RecipeResult` 包含 `item`、`count` 和可选的 `components`。组件用 `IngredientPart` 值指定。服务器仍会检查注册表条目、归属、堆叠上限、图案和配方大小。
+`RecipeResult` 包含 `item`、`count` 和可选的 `components`。组件用 `IngredientPart` 值指定。服务器仍会检查注册表条目、归属、堆叠上限、图案和配方大小。`Transmute` 的 `count` 是材料格的数量，范围是 1 到 8。它的产物数量必须为 1，且不能带组件；输入、材料和产物不能有相同的物品。`SmithingResult.Transform` 的产物数量也必须为 1。同一个列表中不能重复写同一个物品。
 
 数据包中的同名配方优先。默认情况下，插件重载时必须声明与之前相同的配方。
 

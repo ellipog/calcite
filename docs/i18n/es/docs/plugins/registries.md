@@ -594,7 +594,7 @@ Usa `CraftingRecipe` con `CraftingGrid.Shaped(rows, keys)`, `Shapeless(ingredien
 
 Usa `StonecuttingRecipe` para el cortapiedras. `SmithingRecipe` admite `SmithingResult.Transform(RecipeResult)` o `SmithingResult.Trim(pattern)`. Para los adornos hacen falta los tres grupos de ingredientes, `template`, `base` y `addition`. Para cocinar, cortar piedra, trabajar en la mesa de herrería o transmutar, usa listas no vacías de nombres de objetos de Minecraft vanilla. No se admiten etiquetas.
 
-`RecipeResult` contiene `item`, `count` y, opcionalmente, `components` con valores `IngredientPart`. El servidor sigue comprobando las entradas del registro, la propiedad, los límites de apilamiento, los patrones y el tamaño de la receta.
+`RecipeResult` contiene `item`, `count` y, opcionalmente, `components` con valores `IngredientPart`. El servidor sigue comprobando las entradas del registro, la propiedad, los límites de apilamiento, los patrones y el tamaño de la receta. En `Transmute`, `count` es el número de casillas de material, de 1 a 8. Su resultado debe tener cantidad 1 y ningún componente, y la entrada, el material y el resultado no pueden compartir objetos. `SmithingResult.Transform` también exige cantidad 1. Una lista no puede repetir un objeto.
 
 Si un paquete de datos tiene una receta con el mismo nombre, prevalece la suya. De forma predeterminada, el plugin debe declarar las mismas recetas al recargarse.
 
