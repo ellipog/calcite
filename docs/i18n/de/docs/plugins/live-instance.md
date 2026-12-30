@@ -296,6 +296,7 @@ Eine Position besteht aus drei `i32`-Werten nach dem Handle der Welt. Die meiste
 | `live_signal`, `live_signal_set` | Lesen ein Redstone-Signal aus und setzen die Signale, die ein Block des Plugins ausgibt. |
 | `live_tick_schedule`, `live_fluid_tick` | Planen einen Tick für den Block oder die Flüssigkeit an einer Position. Blockticks lassen sich bis zu 72000 Ticks im Voraus planen. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | Lesen und schreiben die gespeicherten Daten einer Blockentität und die Daten für Clients. |
+| `live_sign_editor`, `live_sign_editor_set` | Die Reservierung eines geladenen Schilds lesen, setzen oder aufheben. Sie öffnet kein Fenster und bleibt nur im Speicher. Der Server prüft eingereichten Text weiterhin. Der Editor öffnet sich, wenn der Spieler das Schild anklickt oder das Plugin das Paket mit `raw_packets` sendet. |
 | `live_chunk_state`, `live_chunk_watchers` | Ermitteln den Ladezustand eines Chunks und die Spieler, die ihn sehen. |
 | `live_chunk_pause` | Lässt einen Chunk stillstehen oder weiterlaufen. |
 | `live_drops`, `live_tree` | Ermitteln, welche Beute ein Block fallen lassen würde und was aus einem Setzling wachsen würde. |
@@ -334,7 +335,7 @@ Befehle, Strukturen und Gegenstände können ohne Rückfrage NBT-Daten in eine B
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Erzeugen eine Entität, lassen einen Stapel fallen oder entfernen eine Entität. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Platzieren eine Entität, bewegen sie so weit, wie Blöcke es zulassen, setzen ihre Geschwindigkeit oder bringen sie in eine andere Welt. |
 | `live_entity_set` | Setzt über `LIVE_FIELD_*` einen Zahlenwert der Entität, etwa Lebenspunkte in halben Herzen, Brenndauer in Ticks oder Fallstrecke in Blöcken. |
-| `live_entity_get` | Liest über `LIVE_FIELD_*` einen Zahlenwert der Entität. Bisher ist das nur `LIVE_FIELD_FISHING_MAX_DISTANCE`, der größte Abstand eines Angelhakens vom Angler. Die meisten anderen liefern `live_entity` und `live_entity_read`. |
+| `live_entity_get` | Liest `LIVE_FIELD_FISHING_MAX_DISTANCE` eines Angelhakens oder eines der folgenden Bewegungsfelder. Weitere Werte liefern `live_entity` und `live_entity_read`. |
 | `live_entity_read`, `live_entity_write` | Lesen die gespeicherten Daten aus oder führen sie wie `/data` mit neuen Daten zusammen. Langsamer als die übrigen Funktionen. |
 | `live_entity_kept`, `live_entity_keep` | Lesen und schreiben eigene Daten des Plugins, die zusammen mit einer beliebigen Entität gespeichert werden. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Fügen Schaden zu, lösen die Folgen eines Angriffs aus, verleihen oder entfernen einen Effekt, senden ein Entitätsereignis an Clients oder lassen die Entität den Arm schwingen. |
@@ -347,6 +348,10 @@ Befehle, Strukturen und Gegenstände können ohne Rückfrage NBT-Daten in eine B
 | `live_entity_watch` | Fordert `entity_load`, `entity_unload` und `entity_tick` für Vanilla-Entitäten eines bestimmten Typs oder `item_come` an. |
 | `live_watchers` | Listet die Spieler auf, die die Entität sehen. |
 | `live_collide`, `live_clip` | Ermitteln, wie weit sich ein Quader bewegen kann und worauf eine Linie trifft. |
+
+Ab API 1.130 gibt `ctx.live_entity_get(e, LIVE_FIELD_AIR_DRAG)` den Anteil der vertikalen Geschwindigkeit an, der in der Luft erhalten bleibt. `LIVE_FIELD_DEFAULT_GRAVITY` ist in Blöcken pro Tick zum Quadrat angegeben und enthält aktuelle Attributmodifikatoren. Eine Lore hat 0,04, im Wasser 0,005, und Tintenfische haben immer 0,08. `LIVE_FIELD_GRAVITY` ist dieselbe Zahl oder 0, solange die Schwerkraft abgeschaltet ist. Diese schreibgeschützten Werte gelten vor Effekten wie sanftem Fall. Die nächste Geschwindigkeit lässt sich daraus allein nicht ableiten.
+
+Die drei Felder gelten für Mobs, Rüstungsständer, fallengelassene Gegenstände, Erfahrungskugeln, gezündetes TNT, fallende Blöcke, Boote, Loren, Pfeile, Dreizacke und gewöhnliche Wurfgeschosse einschließlich Lamaspucke. Andere Entitäten wie Spieler, Feuerkugeln, Raketen, Angelhaken und eigene Typen ergeben `unsupported`. Prüfe nach dem Entfernen auf `stale_handle`.
 
 `live_entity_swing_animation(entity, hand, kind, duration, to_self)` hat dieselben Argumente wie `entity_swing` und wirkt sofort. In der ersten Hälfte eines Schwungs ist kein weiterer möglich. Auch der Gegenstand in der Hand des Spielers kann ihn verhindern. `live_entity_swing` führt weiterhin einen Schlag von sechs Ticks aus.
 
@@ -361,7 +366,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 }
 ```
 
-Handles bleiben gültig, solange die Entität in ihrer Welt bleibt. Wechselt sie die Welt, entsteht dort eine neue Entität mit einem neuen Handle, das `live_entity_level` zurückgibt. Spieler behalten ihr Handle. Sobald eine Entität verschwunden ist, liefern die Funktionen für sie `not_found`. Das ist normal. Prüfe bei jedem Zugriff, ob sie noch existiert.
+Handles bleiben gültig, solange die Entität in ihrer Welt bleibt. Wechselt sie die Welt, entsteht dort eine neue Entität mit einem neuen Handle, das `live_entity_level` zurückgibt. Spieler behalten ihr Handle. Sobald eine Entität verschwunden ist, liefert `live_entity` den Status `not_found` und `live_entity_get` den Status `stale_handle`. Das ist normal. Prüfe bei jedem Zugriff, ob sie noch existiert.
 
 Mit `entity_dismount` kann das Plugin festlegen, wo ein Reiter beim Absteigen landet. Antworte mit einem `Vec3` oder lass die Antwort leer, um dem Server die Wahl zu überlassen. `entity_seen` erhältst du nur für Entitäten, für die du bei `live_entity_spawn_data` die Option `when_seen` angegeben hast. Antworte mit den Nutzdaten für den jeweiligen Spieler. Der Server sendet Entitäten eines Plugin-Typs erst nach `entity_load` an die Clients. So kommen alle dort gesetzten Werte rechtzeitig an, auch bei einer mit `/summon` erzeugten Entität.
 
@@ -372,6 +377,7 @@ Mit `entity_dismount` kann das Plugin festlegen, wo ein Reiter beim Absteigen la
 | `live_player` | Liefert Position, Reichweite, Spielmodus, ausgewählten Slot, Nahrungspunkte, Erfahrungsstufen und Flags als `LivePlayer`. |
 | `live_player_stack`, `live_player_stacks`, `live_player_stack_set`, `live_player_give` | Greifen auf das Spielerinventar mit den Slots 0 bis 40 zu. |
 | `live_player_cooldown`, `live_player_using` | Betreffen die Abklingzeit eines Gegenstands und das Gedrückthalten der Benutzen-Taste. |
+| `live_player_stack_cooldown` | Die Gruppe des Stapels aus `use_cooldown` oder die ID des Gegenstands, falls die Gruppe fehlt. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Erfüllen ein Fortschrittskriterium, erhöhen eine Statistik oder lesen sie aus. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Prüfen, ob Spawnschutz, Weltgrenze und Schutzregeln anderer Plugins einem Spieler auch offline erlauben, einen Block zu ändern, und ob sein Spielmodus das zulässt. |
 | `live_guarded` | Prüft, ob die Schutzregeln anderer Plugins dem Plugin selbst Änderungen an einer Position erlauben. |
@@ -380,7 +386,7 @@ Jeder Spieler hat zwei Handles. Das Spieler-Handle übergibst du `live_player`, 
 
 Beim Verschieben nimmt das Plugin etwas in einem Aufruf weg und fügt es in einem zweiten wieder hinzu. Unter Umständen wird nur der erste Aufruf abgelehnt. So könnte eine Maschine am Rand eines geschützten Bereichs in jedem Tick eine ganze Truhe samt Inhalt oder einen herumliegenden Gegenstand duplizieren. Prüfe deshalb vor jeder Entnahme oder Übergabe alle beteiligten Positionen mit `live_guarded`. Behandle geschützte Objekte so, als wären sie nicht vorhanden. Der Rückgabewert 2 bedeutet, dass das Plugin hier nichts ändern darf. Bei 1 sind nur andere Positionen geschützt. Bei 0 gibt es in der ganzen Welt keinen Schutz, sodass eine einzige Abfrage genügt.
 
-Von den Ereignissen anderer Plugins werden während eines Live-Aufrufs nur `"entity_damage"` und `"entity_heal"` ausgelöst. Ihre Handler können die Wirkung auf Spieler oder Mobs ändern oder verhindern. Verhindern sie einen Treffer, gibt `live_entity_hurt` false zurück. Rückstoß, `entity_hit` und Beute entfallen. Schutzregeln greifen zuerst. Verbieten sie einen Treffer, werden keine Handler aufgerufen. Während eigener Live-Aufrufe bleiben die Handler des Plugins für beide Ereignisse inaktiv. Das gilt auch für Plugins, in deren Dienst der Aufruf gerade läuft oder deren Ereignishandler er ausgelöst hat. Entitäten eines Plugin-Typs lösen diese Ereignisse nie aus und erhalten wie gewohnt ihren Callback `hurt`. Änderungen der Handler werden nach dem Live-Aufruf wirksam. Davon ausgenommen ist, was sie dem getroffenen Spieler geben. Die Handler können dabei weder Chunks laden noch Welten erstellen. Ihre Laufzeit zählt zum Live-Aufruf.
+Von den Ereignissen anderer Plugins werden während eines Live-Aufrufs `"entity_damage"` und `"entity_heal"` ausgelöst. Ihre Handler können die Wirkung auf Spieler oder Mobs ändern oder verhindern. Verhindern sie einen Treffer, gibt `live_entity_hurt` false zurück. Rückstoß, `entity_hit` und Beute entfallen. Schutzregeln greifen zuerst. Verbieten sie einen Treffer, werden keine Handler aufgerufen. Während eigener Live-Aufrufe bleiben die Handler des Plugins für beide Ereignisse inaktiv. Das gilt auch für Plugins, in deren Dienst der Aufruf gerade läuft oder deren Ereignishandler er ausgelöst hat. Entitäten eines Plugin-Typs lösen diese Ereignisse nie aus und erhalten wie gewohnt ihren Callback `hurt`. Änderungen der Handler werden nach dem Live-Aufruf wirksam. Davon ausgenommen ist, was sie dem getroffenen Spieler geben. Die Handler können dabei weder Chunks laden noch Welten erstellen. Ihre Laufzeit zählt zum Live-Aufruf. `"explosion"` wird während eines Live-Aufrufs nur bei `live_explode_with_source` ausgelöst. Für die Handler gilt dasselbe: Die eigenen werden nicht aufgerufen, und die Laufzeit zählt zum Live-Aufruf.
 
 Klicks erreichen die Instanz, bevor der Server sie verarbeitet. Mit der Antwort 1 gilt der Klick als erledigt. Der Server benutzt keinen Block, platziert keinen Gegenstand und fragt keine weitere Live-Instanz eines anderen Plugins. Antworte daher nur bei Klicks mit 1, die dein Plugin selbst verarbeitet.
 
@@ -413,7 +419,8 @@ Ein Stapel beginnt mit der Laufzeit-ID des Gegenstands als `u32` und der Anzahl 
 | `live_container_side`, `live_container_may` | Ermitteln, welche Slots von einer Seite aus erreichbar sind und ob sich ein Stapel einlegen oder entnehmen lässt. |
 | `live_storage_read`, `live_storage_move` | Greifen über eine Seite auf den Ressourcenspeicher eines anderen Plugins zu, so wie `Storage<T>` der Transfer API von Fabric ihn liest: Ansichten von Gegenständen, Flüssigkeiten oder Energie, Einlegen oder Entnehmen bis zu einer Menge oder nur ermitteln, wie viel bewegt würde. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | Kodieren einen Stapel im Paketformat oder lesen ihn aus einem Paket oder den JSON-Daten eines Rezepts. |
-| `live_item`, `live_burn_time` | Liefern die Standardkomponenten und die Brenndauer eines Gegenstands. |
+| `live_item`, `live_item_info`, `live_burn_time` | Die Standardkomponenten eines Gegenstands, der Block, den er platziert, und ob er in Behältergegenstände passt, sowie seine Brenndauer. |
+| `live_fluid_info` | Wie eine Flüssigkeit in einer Welt ist, als `calcite.fluids.FluidInfo`: Übersetzungsschlüssel, Block, Eimer, Fließverhalten und Physik. |
 | `live_craft` | Liefert das Ergebnis eines Handwerksfelds. |
 | `live_craft_preview` | Übergib die Live-Stapel zeilenweise an `calcite.crafting.preview(ctx, world, width, height, grid)`. Du erhältst `recipe`, `result`, das Feld `matrix` nach einer Herstellung und `overflow` für Rückgaben, die keinen Platz hatten, jeweils mit ihrem `slot`. Der Aufruf bewegt keine Gegenstände und löst keine Spielerereignisse aus. Er steht für eine Herstellung im Feld eines Spielers oder an einer Werkbank: Ein Werker wirft alles aus, was ein Rezept zurückgibt, und stellt nie ein mit `player_only` markiertes Rezept her. |
 | `live_act`, `live_dispense` | Verwenden einen Stapel wie ein Spieler, ohne dass ein Spieler anwesend sein muss, oder wie ein Werfer. |
@@ -485,9 +492,11 @@ Für beides brauchst du `modded_clients`. Der Server sendet die Nutzdaten nach E
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Übermitteln Spielern in der Nähe Geräusche, Partikel, Weltereignisse und Abbaurisse. |
 | `live_game_event`, `live_explode` | Benachrichtigen Sculk-Sensoren oder lösen eine Explosion aus. |
 | `live_minecart_explode` | Lässt eine TNT-Lore explodieren. Der Schaden wird `igniter` zugerechnet, bei `none` dem, der die Lore gezündet hat. `speed` gibt Blöcke pro Tick an, `-1.0` steht für die eigene horizontale Geschwindigkeit der Lore. Ist `tnt_explodes` aus, gibt der Aufruf false zurück und entfernt nur gezündete Loren. Schadenshandler können laufen. Ein verschachteltes `explosion`-Ereignis wird nicht ausgelöst. |
+| `live_explode_with_source` | Wie `live_explode`, aber mit einem festen Verursacher. Mit `LIVE_EXPLODE_FLAG_INCLUDE_SOURCE` in `flags` kann die Explosion auch ihn verletzen und wegstoßen. In beiden Fällen können andere Plugins bei `explosion` die Stärke ändern, Blöcke verschonen oder die Explosion absagen. `entities` im Ereignis enthält den Verursacher, wenn die Explosion ihn treffen kann, aber keine anderen Spieler. Der Aufruf gibt false zurück, wenn es keine Explosion gab, meist weil sie abgesagt wurde. `live_explode` verschont den Verursacher und löst während des Aufrufs kein `explosion` aus. |
 | `live_loot` | Ermittelt zufällige Beute anhand einer Beutetabelle. |
 | `live_portal_exit` | Ermittelt das Ziel eines Netherportals. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Verwalten die Ziele und Punktestände der Anzeigetafel. |
+| `live_score_triggerable`, `live_score_set_triggerable` | Prüfe oder erlaube die einmalige Nutzung von `/trigger`. Beim Freigeben wird ein fehlender Punktestand mit 0 angelegt. Wert, Anzeigename und Zahlenformat eines bestehenden Punktestands bleiben erhalten. Ein erfolgreicher Befehl sperrt ihn wieder. |
 | `live_text_resolve` | Setzt Punktestände, Selektoren und NBT-Daten in einen Text ein. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | Betreffen Position und Maßstab einer Karte sowie die Markierungen des Plugins darauf. |
 

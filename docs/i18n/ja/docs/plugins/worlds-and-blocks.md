@@ -165,7 +165,7 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 
 ## ゲームの機能 {#game-features}
 
-`world_game_features(world)` (API 1.99)
+`world_game_features(world)` (API 1.135)
 
 読み込んだワールドで有効なゲームの機能を列挙します。 `minecraft:minecart_improvements` などの実験的な機能は `calcite.worlds.game_features(ctx, world)` で確認します。`has_feature` はホストの機能を確認します。 呼び出せるスコープとエラーは `world_state` と同じです。
 
@@ -339,6 +339,12 @@ fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError 
 
 これらの呼び出しが最初に行われたとき、サーバーは全ステートの情報を一度だけ計算します。その時間はプラグインの tick 予算に数えません。
 
+### 関心地点 {#points-of-interest}
+
+API 1.120 以降、`calcite.blocks` の `point_of_interest(ctx, state)` は `PointOfInterest` または `none` を返します。赤色のベッドの頭側では `kind` が `minecraft:home` になります。足側やわらのベッドには関心地点がありません。プラグインのブロックには、テンプレートに関心地点があっても今のところ関心地点がありません。今後のバージョンで持てるようになる可能性があります。
+
+鐘の場合、`kind` は `minecraft:meeting`、`max_tickets` は 32、`valid_range` は 6 ブロックです。Mob がチケットを取得しても定員は変わりません。養蜂箱は定員が 0 の関心地点です。この関数は `block_poi(state)` の `not_found` を `none` に変換し、それ以外のエラーはそのまま返します。`block_info` と同様にワールドや権限は不要です。
+
 ### 流体の高さ {#fluid-height}
 
 `FluidState.of(info)` はサーバーを呼び出さずに `BlockInfo` を読み取ります。流体のないブロックでは `entry` は `none`、`amount` は 0 です。流体源（`source`）も落下中の流体も量は 8 です。落下中かどうかは `is_falling()` で確認できます。
@@ -357,6 +363,14 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
     return here.height(above)
 }
 ```
+
+### 流体の流れ {#fluid-current}
+
+API 1.119 以降、`block_fluid_current(world, pos, state)` は、ある場所で流体が流れる向き、つまりそこにいるエンティティを押す向きを返します。長さ 1 のベクトルで、流体がない場合や流れがない場合はゼロベクトルです。押す強さは分かりません。現在の流れには `block_get` の結果を渡し、試したいときは別の状態を渡します。段差があると横へ流れ、落下中の水は壁に沿って下へ流れることがあります。
+
+隣のブロックは反映済みの状態だけを使います。サーバースコープでは、その呼び出しで置いたばかりのブロックが `block_get` で見えますが、流れはまだ置く前のものです。
+
+状態や高さが無効なら `bad_argument`、リージョンの境界を越えると `out_of_region`、隣のチャンクが読み込まれていないかアンロード中なら `not_found`、プロバイダーの呼び出しや権限の確認の中では `wrong_phase` を返します。
 
 ## 焚き火 {#campfires}
 
@@ -406,6 +420,32 @@ pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) 
 ```
 
 スポナーの `target_cooldown_length` の既定値は 36,000 ティック、`required_player_range` は 14 ブロック（1～128）です。宝物庫の `activation_range` と `deactivation_range` の既定値は 4 ブロックと 4.5 ブロックです。`decode(state, bytes)` には同じティックの対応する `BlockData` と保存された完全なタグ（最大 1 MiB）を渡します。種類が合わない場合は `bad_argument`、時間や範囲が不正な場合は `bad_layout` を返します。
+
+### スポナーの設定 {#spawner-settings}
+
+`calcite.spawners` でスナップショットを編集できます。`SpawnerSettings.read` は通常のスポナーを読み取ります。`decode(bytes)` には ID が `minecraft:mob_spawner` の完全な保存タグを渡します。遅延が `-1` なら再抽選します。プレイヤーの検出範囲が `0` なら起動せず、負の値なら距離を確認しません。
+
+`TrialSettings.read` は `normal` と `ominous` を個別に保持します。`TrialConfig.Named` はレジストリのキーを、`TrialConfig.Inline` はスポーン条件と重み付き報酬を保持します。`targets(additional_players)` は 2 人目以降の人数を反映してから小数点以下を切り捨てます。この例ではインラインの不吉な設定だけに変更を用意します。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.spawners.{TrialConfig, TrialSettings}
+
+pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! AbiError {
+    var settings = try TrialSettings.read(ctx, world, pos)
+    let TrialConfig.Inline(current) = settings.ominous.copy() else return none
+    var wave = current
+    wave.ticks_between_spawn = 80
+    settings.ominous = TrialConfig.Inline(wave)
+    return some(try settings.patch())
+}
+```
+
+読み取り時には各フィールドの型を確認するので、通常の範囲を外れた保存値も修正できます。`patch()` は最初に読み取った値と異なるフィールドだけを検証して返します。変更がなければ空の複合タグを返します。リストを編集するとリスト全体が置き換わりますが、引き継いだ項目の追加フィールドは保持されます。
+
+同じコールバック内で、読み取ったブロックに対して `block_entity_nbt_merge` を呼ぶと、変更がキューに入ります。`world_write` と `console` の両方が必要です。サーバーがブロックを確認し、保存規則を適用します。マージするたびに、次の編集の前にブロックを読み直してください。
+
+どちらのスポナーでも、`potentials` を変更しても選択済みの Mob は変わりません。マージではキーを削除できません。通常のスポナーで `next_spawn` を置き換えるとルールや装備などのデータが失われる場合、`patch()` は `bad_argument` を返します。代わりに `potentials` を置き換えて `delay = -1` にすると、起動時に再抽選します。`SpawnPotential.of` は ID の書式だけを確認し、Mob が存在するかは調べません。トライアルスポナーのクールダウンとプレイヤーの検出範囲は読み取り専用です。
 
 ## 変更の復元 {#restoring-changes}
 
@@ -500,7 +540,7 @@ API 1.40 以降、範囲の対象を特定のものに絞れます。`types` に
 | `enderpearl` | `ACT_WARP` | `minecraft:ender_pearl` |
 | `chorus-fruit-teleport` | `ACT_WARP` | `minecraft:chorus_fruit` |
 
-範囲で判断するのは、プレイヤーが壊すか置くブロックとその残り半分で、それに伴って起こることではありません。看板、松明、レールを守る範囲でも、それらが付いているブロックは掘ることができ、掘るとそれらはドロップします。背の低い草、雪、水を守る範囲でも、そこにブロックを置けます。下にあるものも指定するか、`"block_break"` と `"block_place"` をキャンセルしてください。ほかのプラグインが `"block_place"` でブロックを別のものに変えても、改めて判断はしません。クリーパーへの着火は、クリーパーに対する `ACT_USE_ENTITY` なので、`lighter` では止められません。
+範囲で判断するのは、プレイヤーが壊すか置くブロックとその残り半分で、それに伴って起こることではありません。看板、松明、レールを守る範囲でも、それらが付いているブロックは掘ることができ、掘るとそれらはドロップします。背の低い草、雪、水を守る範囲でも、そこにブロックを置けます。下にあるものも指定するか、`"block_break"` と `"block_place"` をキャンセルしてください。ほかのプラグインが `"block_place"` でブロックを別のものに変えても、改めて判断はしません。クリーパーへの着火は、クリーパーに対する `ACT_USE_ENTITY` なので、`lighter` では止められません。ゴーレムとウィザーは例外です。パターンのブロックのどれか 1 つの変更、または銅ゴーレムが残すチェストを範囲が拒否すると、何も作られず、すべてのブロックが残ります。
 
 額縁にアイテムを入れることと、そこで回転させることは同じ行動で、モブに乗ることと餌をやることも同じ行動です。`#minecraft:logs` の成長を拒否する範囲では幹のない木ができるので、木全体を止めるには苗木を指定してください。ベッドとリスポーンアンカーは、元になるエンティティなしで爆発するので、`all_but` を付けた範囲か `types` のない範囲でしか止められません。
 

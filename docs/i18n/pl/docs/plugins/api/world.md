@@ -765,7 +765,7 @@ Wylicza funkcje gry włączone we wczytanym świecie.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 484 | 1.99 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+| 507 | 1.135 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);

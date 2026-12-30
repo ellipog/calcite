@@ -296,6 +296,7 @@ Las posiciones son tres `i32` después del handle del mundo. Los mundos vienen c
 | `live_signal`, `live_signal_set` | Leen una señal de redstone, y fijan las que da uno de los bloques del plugin. |
 | `live_tick_schedule`, `live_fluid_tick` | Programan un tick del bloque o del fluido de un lugar, el de un bloque con 72.000 ticks de antelación como mucho. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | Los datos guardados de una entidad de bloque, y lo que reciben de ella los clientes. |
+| `live_sign_editor`, `live_sign_editor_set` | Consulta, reserva o libera un cartel cargado para editarlo. La reserva no abre una pantalla y solo se mantiene en memoria. El servidor sigue comprobando el texto enviado. El editor se abre cuando el jugador hace clic en el cartel o cuando el plugin envía el paquete con `raw_packets`. |
 | `live_chunk_state`, `live_chunk_watchers` | Hasta qué punto está cargado un chunk, y quién lo ve. |
 | `live_chunk_pause` | Detiene un chunk, o hace que continúe. |
 | `live_drops`, `live_tree` | Lo que soltaría un bloque, y en qué crecería un brote. |
@@ -334,7 +335,7 @@ Los comandos, las estructuras y los objetos ponen NBT en una entidad de bloque s
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Añaden una, sueltan una pila, quitan una. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | La ponen en un sitio, la mueven hasta donde dejan los bloques, fijan su velocidad, la llevan a otro mundo. |
 | `live_entity_set` | Fija un número suyo, según un `LIVE_FIELD_*`: la salud en medios corazones, el fuego en ticks, la distancia de caída en bloques, etc. |
-| `live_entity_get` | Lee un número suyo, según un `LIVE_FIELD_*`. Por ahora solo `LIVE_FIELD_FISHING_MAX_DISTANCE`, lo lejos que puede estar un anzuelo de su dueño. La mayoría de los demás los dan `live_entity` y `live_entity_read`. |
+| `live_entity_get` | Lee `LIVE_FIELD_FISHING_MAX_DISTANCE` de un anzuelo o uno de los siguientes campos de movimiento. Para otros valores, consulta `live_entity` y `live_entity_read`. |
 | `live_entity_read`, `live_entity_write` | Sus datos guardados, leídos y combinados como hace `/data`. Más lentas que las demás. |
 | `live_entity_kept`, `live_entity_keep` | Los datos propios del plugin en una entidad, cualquiera, guardados con ella. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Le hacen daño, hacen lo que sigue a un ataque, le dan o quitan un efecto, envían su evento a los clientes, mueven su brazo. |
@@ -347,6 +348,10 @@ Los comandos, las estructuras y los objetos ponen NBT en una entidad de bloque s
 | `live_entity_watch` | Pide `entity_load`, `entity_unload` y `entity_tick` de las entidades de vanilla de un tipo, o `item_come`. |
 | `live_watchers` | Los jugadores que la ven. |
 | `live_collide`, `live_clip` | Hasta dónde puede moverse una caja, y con qué se encuentra una línea. |
+
+Desde la API 1.130, `ctx.live_entity_get(e, LIVE_FIELD_AIR_DRAG)` da la fracción de la velocidad vertical que se conserva en el aire. `LIVE_FIELD_DEFAULT_GRAVITY` se mide en bloques por tick al cuadrado e incluye los modificadores actuales de los atributos. Una vagoneta tiene 0,04, o 0,005 en el agua, y los calamares siempre tienen 0,08. `LIVE_FIELD_GRAVITY` es el mismo número, o 0 mientras la gravedad está desactivada. Estos valores de solo lectura preceden a efectos como la caída lenta y no bastan para predecir la velocidad siguiente.
+
+Los tres campos se aplican a mobs, soportes para armaduras, objetos soltados, orbes de experiencia, TNT activada, bloques que caen, barcas, vagonetas, flechas, tridentes y proyectiles arrojados normales, incluida la saliva de llama. Otras entidades, como jugadores, bolas de fuego, cohetes, anzuelos y tipos personalizados, devuelven `unsupported`. Tras eliminar una entidad, comprueba si recibes `stale_handle`.
 
 `live_entity_swing_animation(entity, hand, kind, duration, to_self)` usa los mismos argumentos que `entity_swing` y actúa al instante. La primera mitad de un movimiento impide iniciar otro. El objeto en la mano del jugador también puede impedirlo. `live_entity_swing` sigue dando un golpe de seis ticks.
 
@@ -361,7 +366,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 }
 ```
 
-Los handles siguen siendo válidos mientras la entidad está en su mundo. Una que pasa a otro mundo es allí otra entidad con otro handle, el que da `live_entity_level`. Los jugadores conservan el suyo. Cuando una entidad ya no está, las funciones dan `not_found` para ella. No es un error, solo algo que comprobar cada vez.
+Los handles siguen siendo válidos mientras la entidad está en su mundo. Una que pasa a otro mundo es allí otra entidad con otro handle, el que da `live_entity_level`. Los jugadores conservan el suyo. Cuando una entidad ya no está, `live_entity` devuelve `not_found` y `live_entity_get` devuelve `stale_handle`. No es un error, solo algo que comprobar cada vez.
 
 `entity_dismount` permite al plugin elegir dónde queda quien se baja: responde un `Vec3`, o nada para usar el lugar del servidor. `entity_seen` solo llega para las entidades cuyo `live_entity_spawn_data` lo pidió con `when_seen`, y se responde con la carga útil para ese jugador. A los clientes solo se les envía una entidad de los tipos del plugin después de su `entity_load`, así que lo que se fija ahí les llega a tiempo, también para una añadida con `/summon`.
 
@@ -372,6 +377,7 @@ Los handles siguen siendo válidos mientras la entidad está en su mundo. Una qu
 | `live_player` | Posición, alcance, modo de juego, ranura elegida, comida, niveles e indicadores, como `LivePlayer`. |
 | `live_player_stack`, `live_player_stacks`, `live_player_stack_set`, `live_player_give` | Su inventario, ranuras de 0 a 40. |
 | `live_player_cooldown`, `live_player_using` | El enfriamiento de un objeto, y mantener pulsado el uso. |
+| `live_player_stack_cooldown` | El grupo de `use_cooldown` de la pila o, si no tiene grupo, el ID del objeto. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Dan un criterio de un avance, suman a una estadística, leen una. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Si la protección del punto de aparición, el borde del mundo y las protecciones de otros plugins les dejan cambiar un bloque, a ellos o a alguien que no está conectado, y si su modo de juego lo permite. |
 | `live_guarded` | Si las protecciones de otros plugins dejan que el propio plugin cambie lo que hay en una posición. |
@@ -380,7 +386,7 @@ Un jugador tiene dos handles: el suyo, que recibe `live_player`, y el de su enti
 
 Un plugin que mueve algo lo quita en una llamada y lo da en otra, y puede que solo se niegue la primera: una máquina en el borde de un lugar protegido copiaría un cofre de allí con todo lo que contiene, o en cada tick un objeto que está allí en el suelo. Por eso, pregunta con `live_guarded` por cada posición antes de quitar o dar nada, y trata lo protegido como si no estuviera. Da 2 donde el plugin no puede cambiar nada, 1 donde solo están protegidas otras posiciones, y 0 donde no hay nada protegido en el mundo, y entonces basta con una pregunta.
 
-De los eventos de otros plugins, durante una llamada live solo se disparan `"entity_damage"` y `"entity_heal"`, y sus manejadores pueden cambiar o cancelar lo que la llamada le hace a un jugador o a una criatura. Si cancelan un golpe, `live_entity_hurt` da false y no hay empujón, ni `entity_hit`, ni botín. Las protecciones van primero: un golpe que rechazan no se consulta a nadie. Los manejadores del propio plugin para esos dos eventos no se ejecutan durante sus llamadas live, ni tampoco los de un plugin cuyo servicio esté atendiendo la llamada o cuyo manejador esté respondiendo a un evento que ella disparó. Una entidad del tipo de un plugin nunca los dispara, y recibe su callback `hurt` como siempre. Lo que cambian los manejadores se aplica después de la llamada live, salvo lo que le dan al jugador golpeado. En ese momento no pueden cargar chunks ni crear mundos, y su tiempo cuenta como el de la llamada live.
+De los eventos de otros plugins, durante una llamada live se disparan `"entity_damage"` y `"entity_heal"`, y sus manejadores pueden cambiar o cancelar lo que la llamada le hace a un jugador o a una criatura. Si cancelan un golpe, `live_entity_hurt` da false y no hay empujón, ni `entity_hit`, ni botín. Las protecciones van primero: un golpe que rechazan no se consulta a nadie. Los manejadores del propio plugin para esos dos eventos no se ejecutan durante sus llamadas live, ni tampoco los de un plugin cuyo servicio esté atendiendo la llamada o cuyo manejador esté respondiendo a un evento que ella disparó. Una entidad del tipo de un plugin nunca los dispara, y recibe su callback `hurt` como siempre. Lo que cambian los manejadores se aplica después de la llamada live, salvo lo que le dan al jugador golpeado. En ese momento no pueden cargar chunks ni crear mundos, y su tiempo cuenta como el de la llamada live. `"explosion"` solo se dispara durante una llamada live con `live_explode_with_source`, y a sus manejadores se les aplica lo mismo: los del propio plugin no se ejecutan y su tiempo cuenta como el de la llamada live.
 
 Las llamadas de clic llegan antes de que el servidor haya hecho nada con el clic. Responder 1 significa que ya está hecho: no se usa ningún bloque, no se coloca ningún objeto y no se pregunta a la instancia live de ningún otro plugin. Respóndelo solo para los clics que son tuyos.
 
@@ -413,7 +419,8 @@ Una pila es el ID de ejecución de su objeto como `u32` little-endian, la cantid
 | `live_container_side`, `live_container_may` | Las ranuras a las que llega un lado, y si una pila puede entrar o salir. |
 | `live_storage_read`, `live_storage_move` | El almacenamiento de recursos de otro plugin a través de un lado, como lo lee `Storage<T>` de la Transfer API de Fabric: vistas de objetos, fluidos o energía, y poner o sacar hasta una cantidad, o solo averiguar cuánto se movería. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | Una pila tal como la escriben los paquetes, leída de un paquete o leída del JSON de una receta. |
-| `live_item`, `live_burn_time` | Los componentes predeterminados de un objeto, y cuánto arde. |
+| `live_item`, `live_item_info`, `live_burn_time` | Los componentes predeterminados de un objeto, el bloque que coloca y si cabe en objetos contenedores, y cuánto arde. |
+| `live_fluid_info` | Cómo es un fluido en un mundo, como `calcite.fluids.FluidInfo`: su clave de traducción, bloque, cubo, flujo y física. |
 | `live_craft` | Lo que da una cuadrícula de fabricación. |
 | `live_craft_preview` | Con las pilas live ordenadas por filas, `calcite.crafting.preview(ctx, world, width, height, grid)` devuelve `recipe`, `result`, la cuadrícula `matrix` tras una fabricación y `overflow` con los objetos que no caben en sus casillas, cada uno con su `slot`. No mueve objetos ni activa eventos de jugador. Es una fabricación en la cuadrícula de un jugador o en una mesa de trabajo: un fabricador expulsa todo lo que devuelve una receta y nunca fabrica una receta marcada con `player_only`. |
 | `live_act`, `live_dispense` | Usan una pila como lo haría un jugador, sin jugador, o como lo haría un dispensador. |
@@ -485,9 +492,11 @@ Ambas cosas necesitan `modded_clients`. Sale cuando termina la llamada. Si la ll
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Sonidos, partículas, eventos de nivel y grietas, para los jugadores cercanos. |
 | `live_game_event`, `live_explode` | Avisan a los sensores de sculk, provocan una explosión. |
 | `live_minecart_explode` | Hace explotar una vagoneta con TNT. El daño se atribuye a `igniter` o, con `none`, a quien encendió la mecha. `speed` se da en bloques por tick, y `-1.0` usa la velocidad horizontal de la propia vagoneta. Con `tnt_explodes` desactivado, devuelve false y solo retira las vagonetas con la mecha encendida. Los controladores de daño pueden ejecutarse, pero no se emite un evento `explosion` anidado. |
+| `live_explode_with_source` | Como `live_explode`, pero exige la entidad que provocó la explosión. Con `LIVE_EXPLODE_FLAG_INCLUDE_SOURCE` en `flags` también puede dañarla y empujarla. En ambos casos, otros plugins pueden cambiar la potencia, salvar bloques o cancelar la explosión en `explosion`. `entities` en el evento incluye el origen si la explosión puede alcanzarlo, pero no a otros jugadores. Devuelve false si no hubo explosión, normalmente porque se canceló. `live_explode` deja a salvo el origen y no dispara `explosion` durante la llamada. |
 | `live_loot` | Tira una tabla de botín. |
 | `live_portal_exit` | Adónde lleva un portal del Nether. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Objetivos del marcador. |
+| `live_score_triggerable`, `live_score_set_triggerable` | Consulta o permite un uso de `/trigger`. Desbloquear crea la puntuación a cero si falta. Si ya existe, conserva su valor, nombre visible y formato numérico. Al ejecutar el comando con éxito, vuelve a bloquearse. |
 | `live_text_resolve` | Rellena las puntuaciones, los selectores y el NBT de un texto. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | El lugar y la escala de un mapa, y las marcas del plugin en él. |
 

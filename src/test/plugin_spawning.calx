@@ -1,9 +1,11 @@
 module test.plugin_spawning
 
 import nbt.tag.{Tag}
+import plugin.abi_v1.{AbiHandle, HANDLE_WORLD, PROVIDER_SPAWNING_OP_SPAWNER_MINECART}
 import plugin.bundle.{native_ext}
+import plugin.host.{mob_handle}
 import plugin.loader.{Notice, PluginHost, Settings}
-import plugin.spawning.{RaidWaveAnswer, RaidWaveLimits, caps_answer, raid_wave_answer, spawn_choices, spawner_answer, spawning_input}
+import plugin.spawning.{RaidWaveAnswer, RaidWaveLimits, caps_answer, raid_wave_answer, spawn_choices, spawner_answer, spawning_answer_ok, spawning_input}
 import plugin.wasm.{WasmConfig}
 import server.link.{Link}
 import std.env.{variable}
@@ -12,8 +14,8 @@ import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers, workers}
 import std.process.{Command, current_exe, which}
-import test.plugin_mob_ai.{build, mob_server}
-import test.support.hostile.{Rig, Vanilla, load_vanilla_data, stopped}
+import test.plugin_mob_ai.{build, mob_server, tagged_id}
+import test.support.hostile.{Rig, Vanilla, answer, load_nether, load_vanilla_data, stopped}
 import test.support.plugin_compiler.{has_wasm_ld}
 import test.support.plugin_spawning_fixture.{SPAWNING_FIXTURE}
 import world.mob.{PHANTOM}
@@ -29,17 +31,25 @@ fn fixtures(dir: String, calx: String, wasm: bool) {
     write_text(join(dest, "spawning_wrap.toml"), "id = \"spawning_wrap\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\"]\n")!
 }
 
-fn host(v: Vanilla, dir: String, name: str, mode: str, replaying: bool) -> PluginHost {
+fn host(v: Vanilla, dir: String, name: str, mode: str, replaying: bool, blocks_only: bool = false) -> PluginHost {
     let folder = join(dir.copy(), "plugins-{name}")
-    copy_dir_all(join(dir.copy(), String(mode)), folder.copy())!
+    if blocks_only {
+        make_dir_all(folder.copy())!
+        let ext = native_ext()
+        copy(join(dir.copy(), "native/spawning_test.{ext}"), join(folder.copy(), "spawning_block.{ext}"))!
+        write_text(join(folder.copy(), "spawning_block.toml"), "id = \"spawning_block\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\"]\n")!
+    } else {
+        copy_dir_all(join(dir.copy(), String(mode)), folder.copy())!
+    }
     var s = Settings {
         dir: folder, cache: join(dir.copy(), "cache-{name}"), reports: join(dir.copy(), "reports-{name}"),
-        universe: join(dir, "universe-{name}"), trusted: ["spawning_test", "spawning_wrap"], replays: replaying,
+        universe: join(dir, "universe-{name}"), trusted: ["spawning_test", "spawning_wrap", "spawning_block"], replays: replaying,
     }
     s.budgets.tick_ms = 5000
     if mode == "wasm" { s.wasm = some(WasmConfig { library: variable("CALCITE_TEST_WASMTIME"), allow_download: true }) }
     var h = PluginHost.start(s, [])
-    assert(h.plugins.len() == 2, "expected both {mode} plugins: {h.take_notices()}")
+    let expected = if blocks_only { 1usize } else { 2usize }
+    assert(h.plugins.len() == expected, "expected {expected} {mode} plugins: {h.take_notices()}")
     for p in h.plugins { assert(p.runtime == mode, "expected {mode}, got {p.runtime}") }
     h.bind_registries(v.registries.copy())
     _ = h.take_notices()
@@ -239,6 +249,18 @@ fn wire() {
     Tag.List([Tag.Compound(entity)]).write_any(mut bytes)!
     assert(spawn_choices(bytes) == none, "spawning must not attach a mob to a raid")
     assert(spawner_answer([0]) != none and spawner_answer([1]) != none and spawner_answer([2]) == none)
+    let op = PROVIDER_SPAWNING_OP_SPAWNER_MINECART
+    assert(op == 6 and spawning_answer_ok(op, [0]) and spawning_answer_ok(op, [1]))
+    assert(not spawning_answer_ok(op, empty) and not spawning_answer_ok(op, [1, 0]))
+    var pig = JavaHashMap<String, Tag>()
+    pig.insert(String("id"), Tag.Str(String("minecraft:pig")))
+    var data = JavaHashMap<String, Tag>()
+    data.insert(String("entity"), Tag.Compound(pig))
+    bytes.clear()
+    Tag.Compound(data).write_any(mut bytes)!
+    assert(spawning_answer_ok(op, bytes))
+    bytes.push(0)
+    assert(not spawning_answer_ok(op, bytes))
     var caps = JavaHashMap<String, Tag>()
     caps.insert(String("local"), Tag.Int(1024))
     bytes.clear()
@@ -306,10 +328,131 @@ fn raid_scene(v: Vanilla, dir: String, mode: str) {
     stopped(mut rig)
 }
 
+// A cart is identified by its entity handle, even beside another at the same position.
+fn put_cart(rig: mut Rig, tag: str, kind: str, x: f64, target: f64, range: i32 = 24) -> i64 {
+    let entity = "\{id:\"minecraft:{kind}\",Pos:[{target}d,-60.0d,3.5d],NoAI:1b,Tags:[\"from_{tag}\"]\}"
+    let data = "\{entity:{entity},custom_spawn_rules:\{\}\}"
+    rig.console("summon minecraft:spawner_minecart {x} -59.5 1.5 \{Tags:[\"{tag}\"],NoGravity:1b,Delay:0s,MinSpawnDelay:200s,MaxSpawnDelay:200s,RequiredPlayerRange:{range}s,SpawnCount:3s,SpawnData:{data}\}")
+    let id = tagged_id(rig.server, tag)
+    assert(id > 0, "no cart tagged {tag}")
+    return i64.wrap(mob_handle(id))
+}
+
+fn cart_draw(rows: List<String>, handle: i64, x: i32, kind: str, dimension: u32 = 0, y: i32 = -60) -> String {
+    let world = i64.wrap(AbiHandle.make(HANDLE_WORLD, dimension, 1).raw)
+    let start = "spawning_test cart {world} {handle} {x} {y} 1 minecraft:{kind} "
+    let matches = rows.filter(|row| row.starts_with(start))
+    assert(matches.len() == 1, "expected one due cycle with {start} in {rows}")
+    let (_, draw) = matches[0].split_once(start) else panic("missing cart draw")
+    return draw.copy()
+}
+
+fn notes(rig: mut Rig) -> List<String> {
+    let dr = mut rig.server.driver.value else panic("spawning provider host missing")
+    return traces(dr.host.take_notices())
+}
+
+// Return the level's random draws over a delegated cart cycle, for comparison with a provider
+// that claims only the block beside it. Record the active providers and replay on four workers.
+fn cart_scene(v: Vanilla, dir: String, mode: str, blocks_only: bool = false) -> String {
+    let name = if blocks_only { "blocks" } else if mode == "wasm" { "carts-wasm" } else { "carts-native" }
+    let net = Net.new()!
+    let link = if blocks_only { Link.live(net) } else { Link.record(net) }
+    var server = mob_server(v, link, join(dir.copy(), "world-{name}"))
+    let port = server.listen("127.0.0.1", 0)!
+    server.install_plugins(host(v, dir.copy(), name, mode, false, blocks_only))
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "gamerule random_tick_speed 0", "gamerule advance_time false", "time set day", "forceload add -16 -16 15 15"] {
+        rig.console(String(c))
+    }
+    let player = rig.join(String("Carts"), some(160))
+    rig.console(String("tp Carts 0.5 -60 6.5"))
+    rig.accept_pending(player)
+    rig.tick_n(40)
+    rig.console(String(#"setblock 2 -60 1 minecraft:spawner{Delay:0s,SpawnCount:3s,SpawnData:{entity:{id:"minecraft:pig",Pos:[2.5d,-60.0d,3.5d],Tags:["from_block"]},custom_spawn_rules:{}}}"#))
+    let plain = put_cart(mut rig, "plain", "pig", 1.5, 4.5)
+    _ = rig.server.take_tape(false)
+    rig.tick_n(1)
+    let tape = rig.server.take_tape(false)
+    var rows = notes(mut rig)
+    assert(tagged_id(rig.server, "from_plain") > 0 and tagged_id(rig.server, "from_block") < 0, "expected only the cart to spawn: {rows}")
+    if blocks_only {
+        assert(rows == [String("spawning_block spawning op 2")], "the block claim reached a cart: {rows}")
+        stopped(mut rig)
+        return tape
+    }
+    _ = cart_draw(rows, plain, 1, "pig")
+    for id in ["spawning_test", "spawning_wrap"] {
+        assert(rows.contains("{id} spawning op 2") and rows.contains("{id} spawning op 6"), "missing provider: {rows}")
+    }
+
+    let skipped = put_cart(mut rig, "skipped", "chicken", -2.5, -2.5)
+    let replaced = put_cart(mut rig, "replaced", "cow", -2.5, -4.5)
+    let invalid = put_cart(mut rig, "invalid", "sheep", -4.5, -6.5)
+    let broken = put_cart(mut rig, "broken", "rabbit", -6.5, -8.5)
+    _ = put_cart(mut rig, "inactive", "pig", 5.5, 9.5, 0)
+    rig.tick_n(1)
+    let due = notes(mut rig)
+    let first = cart_draw(due, skipped, -3, "chicken")
+    let second = cart_draw(due, replaced, -3, "cow")
+    assert(first != second, "carts at the same block shared a provider draw")
+    _ = cart_draw(due, invalid, -5, "sheep")
+    _ = cart_draw(due, broken, -7, "rabbit")
+    assert(due.filter(|row| row == "spawning_test spawning op 6").len() == 4, "a cart was asked out of turn: {due}")
+    rows.extend(due)
+    for tag in ["changed", "from_invalid", "from_broken"] {
+        assert(tagged_id(rig.server, tag) > 0, "missing spawn tagged {tag}")
+    }
+    for tag in ["from_skipped", "from_replaced", "from_inactive", "from_block"] {
+        assert(tagged_id(rig.server, tag) < 0, "unexpected spawn tagged {tag}")
+    }
+    assert(answer(mut rig, String("data get entity @e[tag=replaced,limit=1] SpawnData.entity.id")).contains("minecraft:cow"), "a replacement changed the saved spawn")
+    rig.tick_n(1)
+    let again = notes(mut rig)
+    assert(again.filter(|row| row == "spawning_test spawning op 6").len() == 1, "expected just the skipped cart to retry: {again}")
+    _ = cart_draw(again, skipped, -3, "chicken")
+    rows.extend(again)
+
+    // The same provider also sees the cart's own dimension away from the overworld.
+    rig.console(String("setblock 2 -60 1 air"))
+    rig.console(String("kill @e[type=minecraft:spawner_minecart]"))
+    load_nether(mut rig)
+    rig.console(String("gamemode creative Carts"))
+    rig.console(String("execute in minecraft:the_nether run tp Carts 2.5 128 2.5"))
+    rig.accept_pending(player)
+    rig.tick_n(3)
+    rig.console(String(#"execute in minecraft:the_nether run summon minecraft:spawner_minecart 1.5 128.5 1.5 {Tags:["away"],NoGravity:1b,Delay:0s,SpawnData:{entity:{id:"minecraft:chicken"}}}"#))
+    rig.tick_n(1)
+    let away = notes(mut rig)
+    var cart = -1
+    for (p, _, _, _, _) in rig.server.entity_turns(1) {
+        if not p.tags.is_empty() and p.tags[0] == "away" { cart = p.id }
+    }
+    assert(cart > 0, "missing cart in the Nether")
+    _ = cart_draw(away, i64.wrap(mob_handle(cart)), 1, "chicken", dimension: 1, y: 128)
+    rows.extend(away)
+    _ = rig.server.take_logs()
+    let log = rig.server.take_log()
+    stopped(mut rig)
+
+    set_workers(4)
+    let again_name = if mode == "wasm" { "cart-replay-wasm" } else { "cart-replay-native" }
+    var replay = mob_server(v, Link.replay(log)!, join(dir.copy(), "world-{again_name}"))
+    replay.install_plugins(host(v, dir, again_name, mode, true))
+    let result = replay.replay_all()
+    assert(result.same(), "cart replay differs: {result.to_string()}")
+    let dr = mut replay.driver.value else panic("no cart host on replay")
+    assert(traces(dr.host.take_notices()) == rows, "cart provider calls or draws differed on replay")
+    set_workers(1)
+    return tape
+}
+
 fn exercise(dir: String) {
     let original = unsafe { workers() }
     set_workers(1)
     let v = load_vanilla_data()
+    let ordinary = cart_scene(v, dir.copy(), "native", blocks_only: true)
+    assert(not ordinary.is_empty() and cart_scene(v, dir.copy(), "native") == ordinary, "a delegated cart changed the level's draws")
     let (recorded, log) = scene(v, dir.copy(), "native", true, false)
     set_workers(4)
     var replay = mob_server(v, Link.replay(log)!, join(dir.copy(), "world-replay"))
@@ -325,6 +468,7 @@ fn exercise(dir: String) {
     println("ok a region's limit with the setting off and on")
     set_workers(1)
     if is_dir(join(dir.copy(), String("wasm"))) {
+        assert(cart_scene(v, dir.copy(), "wasm") == ordinary, "a Wasm cart changed the level's draws")
         raid_scene(v, dir.copy(), "wasm")
         _ = scene(v, dir, "wasm", false, true)
         println("ok spawning on native and Wasmtime, replay 1 to 4 workers")

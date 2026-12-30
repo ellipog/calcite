@@ -165,7 +165,7 @@ Unlike the [virtual border](virtual-objects.md#camera-and-border), the real one 
 
 ## Game features
 
-`world_game_features(world)` (API 1.99)
+`world_game_features(world)` (API 1.135)
 
 Lists the game features enabled in a loaded world. Use `calcite.worlds.game_features(ctx, world)` to check for an experiment such as `minecraft:minecart_improvements`. `has_feature` checks host capabilities. This call has the same scopes and errors as `world_state`.
 
@@ -339,6 +339,12 @@ The shape is the block's own, before anything around it counts. In the world, fl
 
 The first of these calls makes the server work out every state, once. That time doesn't count toward a plugin's tick budget.
 
+### Points of interest
+
+Since API 1.120, `point_of_interest(ctx, state)` in `calcite.blocks` returns a `PointOfInterest` or `none`. The head of a red bed has `kind` equal to `minecraft:home`. Its foot and a straw bed have no point. A plugin's block has no point today, whatever its template has. Later versions may let it have one.
+
+For a bell, `kind` is `minecraft:meeting`, `max_tickets` is 32 and `valid_range` is 6 blocks. The limit stays the same as mobs claim tickets. A beehive has a point with a limit of zero. The helper maps `not_found` from `block_poi(state)` to `none` and passes through other errors. Like `block_info`, it needs no world or capability.
+
 ### Fluid height
 
 `FluidState.of(info)` reads a `BlockInfo` without calling the server. In a dry block, `entry` is `none` and `amount` is 0. A source and a falling fluid both have an amount of 8. Check `source` or `is_falling()` to tell them apart.
@@ -357,6 +363,14 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
     return here.height(above)
 }
 ```
+
+### Fluid current
+
+Since API 1.119, `block_fluid_current(world, pos, state)` gives the direction a fluid flows in at one place, the way it pushes entities there. It's a vector of length 1, or zero for a dry block or still fluid, and says nothing about how hard the push is. Pass the result of `block_get` for the current there now, or another state to try it out. A ledge can pull a stream sideways and a wall can turn falling water down.
+
+Only committed neighbors count. In the server scope `block_get` shows a block the call has just set, but the current is still the one from before.
+
+It returns `bad_argument` for an invalid state or height, `out_of_region` across a region's edge, `not_found` where a neighboring chunk isn't loaded or is being unloaded, and `wrong_phase` in a provider's call or a permission check.
 
 ## Campfires
 
@@ -406,6 +420,32 @@ pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) 
 ```
 
 The spawner's `target_cooldown_length` defaults to 36,000 ticks and `required_player_range` to 14 blocks (1–128). A vault's `activation_range` and `deactivation_range` default to 4 and 4.5 blocks. For `decode(state, bytes)` use a matching `BlockData` and full saved tag from the same tick, up to 1 MiB. A mismatched type gives `bad_argument`. Invalid timers or ranges give `bad_layout`.
+
+### Spawner settings
+
+Use `calcite.spawners` to edit a snapshot. `SpawnerSettings.read` reads a mob spawner. `decode(bytes)` expects its full saved tag, with ID `minecraft:mob_spawner`. A delay of `-1` requests a fresh draw. A player range of `0` disables activation. A negative range removes the distance check.
+
+`TrialSettings.read` keeps `normal` and `ominous` separate. `TrialConfig.Named` preserves the registry key. `TrialConfig.Inline` holds the spawn rules and weighted rewards. `targets(additional_players)` rounds down after counting players beyond the first. This example prepares a change only for inline ominous settings.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.spawners.{TrialConfig, TrialSettings}
+
+pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! AbiError {
+    var settings = try TrialSettings.read(ctx, world, pos)
+    let TrialConfig.Inline(current) = settings.ominous.copy() else return none
+    var wave = current
+    wave.ticks_between_spawn = 80
+    settings.ominous = TrialConfig.Inline(wave)
+    return some(try settings.patch())
+}
+```
+
+Reading checks field types so you can repair unusual saved values. `patch()` checks and returns only the fields that differ from the original read. If nothing changed, it returns an empty compound. A changed list replaces the whole list and keeps extra fields on entries you carry over.
+
+In the same callback, use `block_entity_nbt_merge` on the block you read. This queues the edit and requires both `world_write` and `console`. The server checks the block and applies its save rules. Read the block again after each merge before editing it further.
+
+For both kinds of spawner, changing `potentials` leaves the mob already chosen in place. A merge cannot delete keys. If replacing `next_spawn` on a mob spawner would drop rules, equipment or other data, `patch()` gives `bad_argument`. Replace `potentials` and set `delay = -1` for a fresh draw on activation. `SpawnPotential.of` checks the ID syntax without looking up the mob. For trial spawners the cooldown and player range are read-only.
 
 ## Restoring changes
 
@@ -500,7 +540,7 @@ Some of the flags a region plugin usually has, as boxes:
 | `enderpearl` | `ACT_WARP` | `minecraft:ender_pearl` |
 | `chorus-fruit-teleport` | `ACT_WARP` | `minecraft:chorus_fruit` |
 
-A box is asked about the block a player breaks or puts down, with its other half, and not about what goes with it. One that keeps signs, torches or rails lets someone dig the block they're on, which drops them, and one that keeps short grass, snow or water lets them build into it. Name what they stand on as well, or cancel `"block_break"` and `"block_place"`. What another plugin makes of a block in `"block_place"` isn't asked about again. Lighting a creeper is `ACT_USE_ENTITY`, about the creeper, so `lighter` doesn't stop it.
+A box is asked about the block a player breaks or puts down, with its other half, and not about what goes with it. One that keeps signs, torches or rails lets someone dig the block they're on, which drops them, and one that keeps short grass, snow or water lets them build into it. Name what they stand on as well, or cancel `"block_break"` and `"block_place"`. What another plugin makes of a block in `"block_place"` isn't asked about again. Lighting a creeper is `ACT_USE_ENTITY`, about the creeper, so `lighter` doesn't stop it. A golem or a wither is the exception: if a box refuses a change to one block of the pattern, or the chest a copper golem leaves, nothing is built and every block stays.
 
 An item put in a frame and one turned there are the same act, and so are riding a mob and feeding it. A box that keeps `#minecraft:logs` from growing leaves a tree without a trunk, so name the sapling to stop it whole. Beds and respawn anchors blow up with no entity behind them, so only a box with `all_but` or without `types` stops them.
 

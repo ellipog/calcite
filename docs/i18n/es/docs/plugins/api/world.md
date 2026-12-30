@@ -765,7 +765,7 @@ Enumera las funciones del juego activadas en un mundo cargado.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 484 | 1.99 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 507 | 1.135 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);

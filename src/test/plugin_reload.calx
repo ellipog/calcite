@@ -23,7 +23,7 @@ import plugin.reload.{FOLDER, MOST_NATIVE_RELOADS, copy_library, lock_run, prune
 import plugin.stats.{SLOT_RELOAD, SLOT_RPC}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
-import protocol.common.{ServerboundCustomPayload}
+import protocol.common.{ServerboundCustomPayload, ServerboundKeepAlive}
 import protocol.play.{ClientboundCooldown, ClientboundSystemChat, ServerboundClientTickEnd, ServerboundUseItem}
 import protocol.state.{State}
 import protocol.wire.{Reader, Writer}
@@ -76,6 +76,57 @@ pub struct Keeper {
 pub struct Idle {}
 
 impl Part for Idle {}
+"#
+
+// First login completes immediately. The same task on a player already here waits for
+// the mod's response on its channel. The plugin keeps that distinction per connection.
+const RECHECK: str = #"
+import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, Connection, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Part, Text}
+import std.registration
+
+@plugin(id: "keeper", version: "1.0.0")
+pub struct Keeper {
+    check: Check
+    again: Again
+}
+
+pub struct Check {}
+
+impl Part for Check {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.channel_register("keeper:ok", 1u32 << PROTOCOL_STATE_CONFIGURATION)
+        let task = try ctx.config_task_register("ready")
+        if not registration.set(0, i64.wrap(task.raw)) { fail AbiError { code: -1 } }
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_CONFIG_TASK { return none }
+        let ctx = NetCtx { token: token }
+        let connection = Connection { raw: 0x0900000000000000 }
+        let task = ConfigTask { raw: target }
+        if ctx.connection_state_read(connection)!.is_empty() {
+            ctx.connection_state_write(connection, [1])!
+        } else if data.is_empty() {
+            ctx.custom_payload_send(connection, "keeper:ok", [1])!
+            return some(0)
+        } else if data != [9u8, 107, 101, 101, 112, 101, 114, 58, 111, 107, 2] {
+            return some(-1)
+        }
+        ctx.config_task_finish(connection, task, true, [])!
+        return some(0)
+    }
+}
+
+@command("check-again")
+pub fn again(ctx: RegionCtx) -> Text {
+    let player = ctx.player_by_name("Alex")!
+    let task = ConfigTask { raw: u64.wrap(registration.get(0)!) }
+    ctx.player_reconfigure(player, task)!
+    ctx.player_reconfigure(player, task)!
+    return Text.plain("queued")
+}
 "#
 
 const SYNCED: str = #"
@@ -369,6 +420,7 @@ pub fn coins(ctx: GlobalCtx, input: List<u8>) -> List<u8> {
 // A shop that looks the bank's service up as it loads, at the versions @REQ@ takes, and calls it at
 // each tick's start, logging the answer and the handle it called, or the call's failure.
 const SHOP: str = #"
+import calcite.plugins.{PluginList, ServiceList}
 import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, Service}
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event, Part, registered_target}
@@ -383,6 +435,14 @@ pub struct Lookup {}
 
 impl Part for Lookup {
     fn part_target(ctx: GlobalCtx, targets: mut LinkedMap<String, u64>) ! AbiError {
+        let listed = try ServiceList.decode(try ctx.plugin_services("bank"))
+        assert(listed.entries.len() == 1 and listed.entries[0].name == "bank.coins" and listed.version("bank.coins") != none and listed.version("bank") == none)
+        assert(ServiceList.decode(String())!.entries.is_empty())
+        // A later server's rows can have more fields.
+        assert(PluginList.decode("a 1.0.0 more here\nb 2.0.0")!.version("a") == some(String("1.0.0")))
+        for wrong in ["wrong", " 1.0.0", "a ", "a 1.0.0\n"] {
+            if let ok(_) = ServiceList.decode(wrong) { fail AbiError { code: -1 } }
+        }
         let s = try ctx.service_lookup(String("bank"), String("bank.coins"), String("@REQ@"))
         targets.insert(String("@ID@:bank"), s.raw)
         @LOOKUPS@
@@ -487,6 +547,7 @@ fn build_stages(work: String, fixtures: String, runtime: str) {
     let ext = ext_of(runtime)
     let from = join(fixtures.copy(), String(runtime))
     let builds = [
+        ("recheck", String(RECHECK), "1.0.0"),
         ("v1", source("v1", "1.0.0", "1", "Done"), "1.0.0"),
         ("v2", source("v2", "2.0.0", "2", "Wrote"), "2.0.0"),
         ("broken", source("broken", "1.5.0", "1", "Spoil"), "1.5.0"),
@@ -502,11 +563,13 @@ fn build_stages(work: String, fixtures: String, runtime: str) {
     ]
     for (stage, code, version) in builds {
         let at = join(join(work.copy(), String(runtime)), String(stage))
-        assert(build_plugin(at.copy(), ID, code, CAPABILITIES, wasm), "building the reload fixtures needs calx")
+        let grants = if stage == "recheck" { "\"commands\", \"modded_clients\", \"player_admin\"" } else { CAPABILITIES }
+        assert(build_plugin(at.copy(), ID, code, grants, wasm), "building the reload fixtures needs calx")
         let out = join(from.copy(), String(stage))
         make_dir_all(out.copy())!
         copy(join(join(at, "plugins"), "{ID}.{ext}"), join(out.copy(), "{ID}.{ext}"))!
-        write_text(join(out, "{ID}.toml"), manifest(version, "1.0", synced: stage.starts_with("synced-")))!
+        let toml = if stage == "recheck" { service_manifest(ID, version, grants, "") } else { manifest(version, "1.0", synced: stage.starts_with("synced-")) }
+        write_text(join(out, "{ID}.toml"), toml)!
     }
     if not wasm {
         let at = join(work.copy(), "loose")
@@ -868,6 +931,67 @@ fn shown_wands(rig: Rig, at: usize, model: str) {
         assert(field(wand, "id") == some(Tag.Str(String(base))))
         assert(component(wand, "minecraft:item_model") == some(Tag.Str(String(expected))), "slot {slot}: {wand.to_snbt()}")
     }
+}
+
+fn request_again(rig: mut Rig, at: usize) {
+    rig.clients[at].listening = true
+    rig.clients[at].heard.clear()
+    let reply = said(mut rig, at, "check-again")
+    assert(reply.contains("queued"), "{reply}")
+    rig.tick()
+    let heard = rig.clients[at].heard.copy()
+    assert(not heard.is_empty() and heard[heard.len() - 1] == "start_configuration", "{heard}")
+    assert(heard.filter(|p| p == "start_configuration").len() == 1, "two requests sent two starts")
+    rig.clients[at].configuration_packets = some([])
+    rig.begin_reconfigure(at)
+    rig.tick_n(2)
+    let packets = rig.clients[at].configuration_packets.copy()!
+    assert(packets.contains(String("select_known_packs")) and not packets.contains(String("finish_configuration")), "{packets}")
+    assert(not rig.clients[at].finished and not rig.clients[at].closed)
+}
+
+fn requested_configuration(boot: VanillaBoot, dir: String, fixtures: String, runtime: str) {
+    let home = join(dir, "recheck-{runtime}")
+    var moved = 0u32
+    put(join(join(fixtures, String(runtime)), "recheck"), join(home.copy(), "plugins"), runtime, mut moved)
+    var rig = server(boot, home, runtime)
+    let at = rig.join(String("Alex"))
+    let id = rig.clients[at].id
+    let socket = rig.clients[at].conn.id()
+    let other = rig.join(String("Bob"))
+    rig.clients[other].listening = true
+    rig.clients[other].heard.clear()
+    request_again(mut rig, at)
+    _ = answer(mut rig, String("advancement grant Alex only minecraft:story/root"))
+    let third = rig.join(String("Charlie"))
+    assert(rig.server.players_online() == 3 and not rig.clients[third].closed, "one player's task blocked another login")
+    assert(not rig.clients[other].heard.contains(String("start_configuration")) and not rig.clients[at].finished)
+    rig.send(at, packet(ServerboundCustomPayload { channel: Identifier { namespace: "keeper", path: "ok" }, payload: [2] }, State.Configuration))
+    rig.until_finished(at)
+    assert(not rig.clients[at].closed and rig.clients[at].configuration_packets!.filter(|p| p == "finish_configuration").len() == 1)
+    rig.clients[at].heard.clear()
+    rig.finish_join(at)
+    assert(rig.clients[at].heard.contains(String("update_advancements")), "{rig.clients[at].heard}")
+    assert(rig.clients[at].conn.id() == socket and rig.clients[at].id == id and rig.clients[at].login_finishes == 1)
+    assert(rig.server.players_online() == 3)
+    // Replacing the owner keeps the registered handle, but cannot inherit the hold.
+    request_again(mut rig, at)
+    reloaded(reload(mut rig, "plugin reload keeper"), "1.0.0", "1.0.0", runtime)
+    rig.tick_n(2)
+    assert(rig.closes(at) and not rig.clients[other].closed and not rig.clients[third].closed)
+    let fresh = rig.join(String("Alex"))
+    assert(rig.clients[fresh].conn.id() != socket and not rig.clients[fresh].closed and rig.server.players_online() == 3)
+    // Keeping the socket alive cannot extend the configuration deadline.
+    request_again(mut rig, fresh)
+    rig.now += u64.wrap(KEEP_ALIVE_MS) * 1000000
+    rig.tick()
+    assert(not rig.clients[fresh].closed and rig.clients[fresh].configuration_packets!.contains(String("keep_alive")))
+    let challenge = i64.wrap(rig.now / 1000000)
+    rig.send(fresh, packet(ServerboundKeepAlive { challenge: challenge }, State.Configuration))
+    rig.now += u64.wrap(KEEP_ALIVE_MS) * 1000000
+    rig.tick()
+    assert(rig.closes(fresh) and not rig.clients[fresh].finished and not rig.clients[other].closed)
+    stopped(mut rig)
 }
 
 fn synced_reload(boot: VanillaBoot, dir: String, fixtures: String, runtime: str) {
@@ -1722,6 +1846,7 @@ pub fn main() {
         for runtime in RUNTIMES {
             if is_dir(join(fixtures.copy(), String(runtime))) {
                 live(boot, dir.copy(), fixtures.copy(), runtime)
+                requested_configuration(boot, dir.copy(), fixtures.copy(), runtime)
                 synced_reload(boot, dir.copy(), fixtures.copy(), runtime)
             }
         }
