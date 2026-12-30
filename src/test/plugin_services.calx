@@ -8,7 +8,7 @@ module test.plugin_services
 
 import chat.language.{Language}
 import command.coordinates.{Origin}
-import command.dispatcher.{Context, Tree, argument_type, entity_type_names, entity_types, finish, parse}
+import command.dispatcher.{Builder, Context, Known, Tree, argument_type, entity_type_names, entity_types, finish, parse, suggest_node, suggestion_context}
 import java.uuid.{Uuid}
 import nbt.snbt.{parse_compound}
 import nbt.tag.{Tag as NbtTag}
@@ -844,6 +844,93 @@ fn pattern_spec(pattern: Tag, error: Tag?, suggest: bool = false) -> List<u8> {
     props.insert(String("pattern"), pattern.copy())
     if let failure_text = error { props.insert(String("error"), failure_text.copy()) }
     return arg_props_spec("pattern", props, suggest)
+}
+
+fn typed_arguments() {
+    var reg = CommandRegistry.new()
+    for bad in [
+        bounds_spec("time", some(Tag.Long(-2147483649)), none),
+        bounds_spec("time", none, some(Tag.Long(2147483648))),
+        bounds_spec("time", some(Tag.Int(3)), some(Tag.Int(2))),
+        bounds_spec("time", none, some(Tag.Int(-1))),
+        bounds_spec("time", some(Tag.Double(0.5)), none),
+    ] { same(reg.register("homes", 1, bad).0, STATUS_BAD_LAYOUT, "invalid time bounds") }
+    check(reg.len() == 0 and reg.version() == 0, "invalid bounds changed the tree")
+    let delay = CommandSpec.read(bounds_spec("time", none, none))!
+    check(delay.args[0].properties == [1, 0, 0, 0, 0], "send the zero minimum to the client")
+    same(reg.register("homes", 1, bounds_spec("time", some(Tag.Int(-2)), some(Tag.Int(42)))).0, STATUS_OK, "bounded time")
+    let measures = spec(["measure"], [("delay", "time", false), ("levels", "int_range", false), ("size", "float_range", false), ("anchor", "entity_anchor", false)], 3, "homes.use", "global")
+    same(reg.register("homes", 2, measures).0, STATUS_OK, "ranges and an optional anchor")
+    let board = spec(["standing"], [("color", "team_color", false), ("slot", "scoreboard_slot", false), ("criterion", "objective_criteria", false)], -1, "", "global")
+    same(reg.register("homes", 3, board).0, STATUS_OK, "scoreboard arguments")
+    let layout = spec(["layout"], [("map", "heightmap", false), ("mirror", "template_mirror", false), ("turn", "template_rotation", false)], -1, "", "global")
+    same(reg.register("homes", 4, layout).0, STATUS_OK, "structure arguments")
+    let merged = reg.merge(Tree.vanilla())
+    let hidden = root_names(merged.packet_for(0, Set<String>()))
+    check(not hidden.contains(String("measure")) and not hidden.contains(String("homes:measure")), "both commands need permission")
+    var grants = Set<String>()
+    grants.insert(String("homes.use"))
+    let packet = merged.packet_for(0, grants)
+    let player = Source.Player(pl(1), grants)
+    var writer = Writer.new()
+    packet.write(mut writer)
+    check(writer.problem() == none, "could not write the command arguments")
+    var reader = Reader.new(writer.into_bytes())
+    let back = ClientboundCommands.read(mut reader)!
+    check(reader.left() == 0 and back == packet, "typed command packet round trip")
+    var found = 0
+    for node in back.nodes {
+        let NodeKind.Argument { name, parser, properties, suggestions } = node.kind else continue
+        if name != "n" or parser != argument_type("time") { continue }
+        check(properties == [3, 255, 255, 255, 254, 0, 0, 0, 42] and suggestions == none, "the client has both signed bounds and suggests units")
+        found += 1
+    }
+    same(found, 2, "bare and namespaced durations")
+    let types = entity_types()
+    let input = String("home 1.25")
+    let (parent, start) = suggestion_context(parse(merged.tree, input, 0, types), input.len())
+    let known = Known { players: [], level: 0, selectors: false, objectives: [], types: types.copy() }
+    var b = Builder.new(input, start)
+    for child in merged.tree.nodes[parent].children {
+        suggest_node(merged.tree, child, mut b, known)
+    }
+    var units = Set<String>()
+    for option in b.list { units.insert(option.text.copy()) }
+    for unit in ["d", "s", "t"] { check(units.contains(String(unit)), "missing duration unit {unit}") }
+
+    for (line_in, ticks) in [("home -2t", -2), ("home -2.5", -2), ("homes:home 2.1s", 42), ("home 1.25s", 25), ("home 0.5", 1)] {
+        let sent = merged.call(parsed(merged.tree, String(line_in), 0), String(line_in), player, Names {})!
+        var at: usize = 0
+        let payload = decode_any(sent.input, mut at)!
+        check(payload.get("args")!.get("n")! == Tag.Int(ticks), "rounded ticks for {line_in}")
+    }
+    for invalid in [
+        "home -2.51t", "home 2.13s", "home 1d", "home 1m", "home 1t!",
+        "measure -1 2 1", "measure 1 3..2 1", "measure 1 .. 1", "measure 1 1 2..1",
+        "measure 1 1 0..-0", "measure 1 1 ..", "measure 1 1 0 head", "measure 1 2147483648 0",
+        "standing bold list dummy", "standing white sidebar.team.bad dummy", "standing white sidebar no_such_criterion",
+        "layout floor none none", "layout world_surface upside_down none", "layout world_surface none 90",
+    ] {
+        if let ok(_) = finish(parse(merged.tree, String(invalid), 0, types)) { panic("{invalid} ran") }
+    }
+    let line = String("measure 1.25s -3.. ..1.0000000000000002 eyes")
+    let sent = merged.call(parsed(merged.tree, line, 0), line, player, Names {})!
+    var at: usize = 0
+    let payload = decode_any(sent.input, mut at)!
+    let args = payload.get("args")!
+    check(args.get("delay")! == Tag.Int(25) and args.get("anchor")! == Tag.String("eyes"), "duration and anchor")
+    check(payload.get("raw")!.get("delay")! == Tag.String("1.25s"), "raw duration was preserved")
+    let levels = args.get("levels")!
+    let size = args.get("size")!
+    check(levels.get("min")! == Tag.Int(-3) and levels.get("max") == none, "open integer range")
+    check(size.get("min") == none and size.get("max")! == Tag.Double(1.0000000000000002), "open range keeps double precision")
+    let fallback = String("homes:measure 1d 7 -0..0")
+    let short = merged.call(parsed(merged.tree, fallback, 0), fallback, player, Names {})!
+    var pos: usize = 0
+    let plain = decode_any(short.input, mut pos)!.get("args")!
+    check(plain.get("delay")! == Tag.Int(24000) and plain.get("anchor") == none, "a day and no anchor")
+    let exact = plain.get("levels")!
+    check(exact.get("min")! == Tag.Int(7) and exact.get("max")! == Tag.Int(7), "single integer")
 }
 
 fn pattern_arguments() {
@@ -3043,6 +3130,7 @@ pub fn main() {
     unrouted_fires(dir.copy())
     custom_commands(dir)
     mob_services()
+    typed_arguments()
     pattern_arguments()
     resource_arguments()
     commands()

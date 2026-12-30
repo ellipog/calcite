@@ -1,0 +1,239 @@
+/// Stage one drop in the sender's command with `world_write`. A successful call
+/// queues the request. Only `player_drop_result` confirms what happened.
+module player_drops
+
+import block_data.{BlockCtx}
+import calcite.{AbiError, EVENT_ITEM_DROP, EVENT_PLAYER_DROP_RESULT, Entity, HANDLE_ENTITY, HANDLE_PLAYER, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT}
+import equipment.{Slot}
+import items.{ItemEdit, edit_item}
+import kit.{Event, one_tag, to_bytes}
+import std.nbt.{Tag}
+
+/// Use as the amount to drop everything in a slot. The server caps it at the available count.
+pub const WHOLE_STACK: i32 = i32.MAX
+
+fn invalid() -> AbiError { return AbiError { code: STATUS_BAD_ARGUMENT } }
+fn malformed() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
+
+fn check_slot(request: i64, slot: u32, amount: i32) ! AbiError {
+    if request <= 0 or slot > 40 or amount <= 0 { fail invalid() }
+}
+
+/// Drop from a player inventory slot, 0 through 40. Scatter gives the item a
+/// random direction. By default the player throws it where they look.
+pub fn drop_slot<C: BlockCtx>(ctx: C, player: Player, request: i64, slot: u32, amount: i32 = 1, scatter: bool = false) ! AbiError {
+    try check_slot(request, slot, amount)
+    try ctx.blocks_ctx().player_drop_slot(player, request, slot, amount, scatter)
+}
+
+/// Drop one item from the selected hotbar slot, or pass `WHOLE_STACK` for all of it.
+pub fn drop_selected<C: BlockCtx>(ctx: C, player: Player, request: i64, amount: i32 = 1, scatter: bool = false) ! AbiError {
+    if request <= 0 or amount <= 0 { fail invalid() }
+    let region = ctx.blocks_ctx()
+    let selected = try region.player_selected_slot(player)
+    if selected > 8 { fail malformed() }
+    try region.player_drop_slot(player, request, selected, amount, scatter)
+}
+
+fn fixed_slot(slot: Slot) -> u32 ! AbiError {
+    return match slot {
+        Slot.Feet => 36u32,
+        Slot.Legs => 37u32,
+        Slot.Chest => 38u32,
+        Slot.Head => 39u32,
+        Slot.OffHand => 40u32,
+        _ => fail invalid(),
+    }
+}
+
+/// The main hand follows the selection. Players have no body or saddle slot.
+pub fn drop_equipment<C: BlockCtx>(ctx: C, player: Player, request: i64, slot: Slot, amount: i32 = 1, scatter: bool = false) ! AbiError {
+    if slot == Slot.MainHand {
+        try drop_selected(ctx, player, request, amount, scatter)
+    } else {
+        try drop_slot(ctx, player, request, try fixed_slot(slot), amount, scatter)
+    }
+}
+
+/// Supply one complete stack. This never removes items from the player's inventory.
+pub fn drop_stack<C: BlockCtx>(ctx: C, player: Player, request: i64, item: ItemEdit, scatter: bool = false) ! AbiError {
+    if request <= 0 { fail invalid() }
+    let region = ctx.blocks_ctx()
+    try region.player_drop_stack(player, request, try item.build(region), scatter)
+}
+
+fn check_offer(e: Event) ! AbiError {
+    if e.id != EVENT_ITEM_DROP { fail invalid() }
+    let Tag.Compound(_) = e.fields.find("item") else fail malformed()
+}
+
+/// Open the current `item_drop` proposal as a detached editor.
+pub fn offered_item(ctx: RegionCtx, e: Event) -> ItemEdit ! AbiError {
+    try check_offer(e)
+    return try edit_item(ctx, to_bytes(e.fields["item"]))
+}
+
+/// Change the stack about to enter the world. The amount taken from a source
+/// slot stays the same. Use `Event.cancel` to refuse the drop.
+pub fn set_offered_item(ctx: RegionCtx, e: mut Event, item: ItemEdit) ! AbiError {
+    try check_offer(e)
+    let bytes = try item.build(ctx)
+    let tag = try one_tag(bytes)
+    try ctx.event_set_field("item", bytes)
+    e.fields.insert("item", tag)
+}
+
+pub enum DropReason {
+    Dropped
+    Denied
+    Changed
+    /// A reason from a newer server, by its name.
+    Other(String)
+}
+
+/// Only the requesting plugin receives this event, while the same plugin load
+/// and player session last. Failed or unknown commands discard the request.
+/// An exhausted event budget can skip the result even after a drop.
+/// Use the number to match a reply. Repeating it can drop another item.
+pub struct DropResult {
+    pub player: Player
+    pub request: i64
+    /// None for a supplied stack.
+    pub slot: u32?
+    pub removed: i32
+    /// The final count after edits, which can differ from the amount removed.
+    pub emitted: i32
+    pub entity: Entity?
+    pub reason: DropReason
+}
+
+impl DropResult {
+    /// Read `player_drop_result`. Only a successful drop has an item entity.
+    pub fn read(e: Event) -> DropResult ! AbiError {
+        if e.id != EVENT_PLAYER_DROP_RESULT { fail invalid() }
+        let player = e.player("player") else fail malformed()
+        let Tag.Long(request) = e.fields.find("request") else fail malformed()
+        let Tag.Int(slot) = e.fields.find("slot") else fail malformed()
+        let Tag.Int(removed) = e.fields.find("removed") else fail malformed()
+        let Tag.Int(emitted) = e.fields.find("emitted") else fail malformed()
+        let Tag.String(name) = e.fields.find("reason") else fail malformed()
+        if u32.wrap(player.raw >> 56) != HANDLE_PLAYER or request <= 0 or slot < -1 or slot > 40 { fail malformed() }
+        let reason = match name {
+            "dropped" => DropReason.Dropped,
+            "denied" => DropReason.Denied,
+            "changed" => DropReason.Changed,
+            _ => DropReason.Other(name.copy()),
+        }
+        var entity: Entity? = none
+        if let DropReason.Other(_) = reason {
+            // Its fields may go together in ways these checks don't know.
+            entity = e.entity("entity")
+        } else if reason == DropReason.Dropped {
+            let item = e.entity("entity") else fail malformed()
+            if u32.wrap(item.raw >> 56) != HANDLE_ENTITY or emitted <= 0 { fail malformed() }
+            if (slot == -1 and removed != 0) or (slot >= 0 and removed <= 0) { fail malformed() }
+            entity = some(item)
+        } else if e.fields.contains("entity") or removed != 0 or emitted != 0 {
+            fail malformed()
+        }
+        return DropResult {
+            player, request, slot: if slot == -1 { none } else { some(u32.wrap(slot)) },
+            removed, emitted, entity, reason,
+        }
+    }
+}
+
+@test
+fn drop_amounts_and_player_slots() {
+    check_slot(1, 0, 1)!
+    check_slot(i64.MAX, 40, WHOLE_STACK)!
+    for (number, slot, amount) in [(0i64, 0u32, 1), (-1i64, 40u32, 1), (1i64, 41u32, 1), (1i64, 1u32, 0), (1i64, 1u32, -1)] {
+        let err(e) = check_slot(number, slot, amount) else panic("accepted invalid drop")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+    assert(fixed_slot(Slot.Feet)! == 36 and fixed_slot(Slot.Legs)! == 37)
+    assert(fixed_slot(Slot.Chest)! == 38 and fixed_slot(Slot.Head)! == 39)
+    assert(fixed_slot(Slot.OffHand)! == 40)
+    for slot in [Slot.Body, Slot.Saddle] {
+        let err(e) = fixed_slot(slot) else panic("accepted a non-player slot")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+}
+
+fn result_event(reason: str, slot: i32, removed: i32, emitted: i32, entity: bool) -> Event {
+    var fields = LinkedMap<String, Tag>()
+    fields.insert("player", Tag.Long((i64(HANDLE_PLAYER) << 56) | 7))
+    fields.insert("request", Tag.Long(i64.MAX))
+    fields.insert("slot", Tag.Int(slot))
+    fields.insert("removed", Tag.Int(removed))
+    fields.insert("emitted", Tag.Int(emitted))
+    fields.insert("reason", Tag.String(String(reason)))
+    if entity { fields.insert("entity", Tag.Long((i64(HANDLE_ENTITY) << 56) | 42)) }
+    return Event { id: EVENT_PLAYER_DROP_RESULT, fields }
+}
+
+@test
+fn drop_results_distinguish_debits_and_edited_counts() {
+    let hand = DropResult.read(result_event("dropped", 0, 1, 3, true))!
+    assert(hand.reason == DropReason.Dropped and hand.request == i64.MAX and hand.slot == some(0u32))
+    assert(hand.removed == 1 and hand.emitted == 3 and hand.entity != none)
+    let supplied = DropResult.read(result_event("dropped", -1, 0, 1, true))!
+    assert(supplied.slot == none and supplied.removed == 0 and supplied.entity != none)
+    let changed = DropResult.read(result_event("changed", 40, 0, 0, false))!
+    assert(changed.reason == DropReason.Changed and changed.slot == some(40u32) and changed.entity == none)
+    let denied = DropResult.read(result_event("denied", -1, 0, 0, false))!
+    assert(denied.reason == DropReason.Denied and denied.slot == none and denied.emitted == 0)
+    let newer = DropResult.read(result_event("full", 3, 1, 0, false))!
+    assert(newer.reason == DropReason.Other("full") and newer.slot == some(3u32) and newer.removed == 1 and newer.entity == none)
+}
+
+fn reject_result(e: Event) {
+    let err(bad) = DropResult.read(e) else panic("accepted malformed drop result")
+    assert(bad.code == STATUS_BAD_LAYOUT)
+}
+
+@test
+fn drop_results_require_consistent_fields() {
+    reject_result(result_event("unknown", 41, 0, 0, false))
+    reject_result(result_event("dropped", -2, 1, 1, true))
+    reject_result(result_event("dropped", 41, 1, 1, true))
+    reject_result(result_event("dropped", 1, 1, 1, false))
+    reject_result(result_event("dropped", -1, 1, 1, true))
+    reject_result(result_event("dropped", 1, 0, 1, true))
+    reject_result(result_event("dropped", 1, 1, 0, true))
+    reject_result(result_event("dropped", 1, -1, 2, true))
+    reject_result(result_event("denied", 1, 0, 0, true))
+    reject_result(result_event("changed", 1, 1, 0, false))
+    reject_result(result_event("denied", 1, 0, 1, false))
+    let valid = result_event("dropped", 1, 2, 1, true)
+    for (name, value) in [
+        ("request", Tag.Long(0)), ("request", Tag.Int(1)), ("slot", Tag.Long(1)),
+        ("entity", Tag.Long(0)), ("entity", valid.fields["player"].copy()), ("player", valid.fields["entity"].copy()),
+    ] {
+        var bad = valid.copy()
+        bad.fields.insert(String(name), value.copy())
+        reject_result(bad)
+    }
+    var missing = valid.copy()
+    _ = missing.fields.remove("removed")
+    reject_result(missing)
+}
+
+@test
+fn drop_edits_and_results_belong_to_different_events() {
+    var e = result_event("dropped", 1, 1, 1, true)
+    let err(wrong) = check_offer(e) else panic("edited the result")
+    assert(wrong.code == STATUS_BAD_ARGUMENT)
+    e.id = EVENT_ITEM_DROP
+    let err(missing) = check_offer(e) else panic("missing offer")
+    assert(missing.code == STATUS_BAD_LAYOUT)
+    e.fields.insert("item", Tag.Int(1))
+    let err(wrong_type) = check_offer(e) else panic("accepted an integer offer")
+    assert(wrong_type.code == STATUS_BAD_LAYOUT)
+    var stack = LinkedMap<String, Tag>()
+    stack.insert("id", Tag.String(String("minecraft:stone")))
+    e.fields.insert("item", Tag.Compound(stack))
+    check_offer(e)!
+    let err(offer) = DropResult.read(e) else panic("read an offer as a result")
+    assert(offer.code == STATUS_BAD_ARGUMENT)
+}

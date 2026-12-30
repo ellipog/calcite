@@ -143,6 +143,24 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` accepts -32768 to 32767. At 6000 ticks the item despawns. `FROZEN_AGE` stops aging. `pickup_delay` accepts 0 to 32767 ticks. Some mobs also check this delay. `NEVER_PICKUP` keeps the delay from counting down. Either special value prevents merging. Set the corresponding field to 0 to restart the lifetime or end the delay. A live instance can change the timers immediately with `live_set_age` and `live_set_pickup_delay`.
 
+Use `DropEdit.spawn` for an exact `Vec3` or `DropEdit.scatter` for a random spot in a `BlockPos`. Scatter draws three values with `random_float` from the plugin's stream, picks the middle half of each axis and lowers Y by 0.125 blocks, half the item's height.
+
+```calx
+import calcite.{AbiError, BlockPos, Entity, RegionCtx, Uuid, World}
+import calcite.dropped_items.{DropEdit}
+import calcite.items.{new_item}
+
+pub fn drop_reward(ctx: RegionCtx, world: World, pos: BlockPos, player: Uuid) -> Entity ! AbiError {
+    let item = try new_item("minecraft:emerald")
+    let edit = DropEdit { owner: some(player) }
+    return try edit.scatter(ctx, world, pos, item)
+}
+```
+
+Set `owner` or `thrower` as needed. `clear_owner` and `clear_thrower` are invalid at spawn. The default pickup delay is 10 ticks.
+
+Both calls need `world_write`. Before reserving an ID, `world_drop_item` checks that the supplied stack can be saved and that neither it nor its contents are bound. The usual `entity_spawn` protections and cancellation still apply, so the returned handle is provisional. Neither call debits a player's inventory, issues a receipt or fires `item_drop` or `player_drop_result`.
+
 ## Area effect clouds
 
 Use `CloudState.read` on an existing `minecraft:area_effect_cloud` in a region or with `whole_world`. It reads the full entity NBT. The owner UUID is read-only here. The saved doses precede duration scaling and `custom_color` is only an explicit override.

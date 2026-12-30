@@ -2079,6 +2079,24 @@ Utlöses en gång för entiteten som går genom portalen när landningsplatsen o
 | `proposed` | `vec3` | nej | Den vanliga absoluta hastigheten efter en eventuell vridning eller nollställning, i block per tick. Den kan ligga utanför det `velocity` godtar. |
 | `velocity` | `vec3` | ja | Absolut hastighet för den här resan. Fältet saknas från början. Varje komponent måste vara ett ändligt tal från och med -10 till och med 10 block per tick. Även värdet i `proposed` ger absolut hastighet när du anger det. Ta bort fältet för att behålla de vanliga relativa flaggorna. Valfritt. |
 
+## player_drop_result
+
+Resultatet av det köade kastet. Kräver `world_write`. Bara den plugininstans som begärde kastet får resultatet, och bara medan både den och spelarens session är aktiva. Om kommandot misslyckas förkastas begäran.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 123 | 1.169 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som körde kommandot. |
+| `request` | `i64` | nej | Talet som skickades med anropet. |
+| `slot` | `i32` | nej | Platsen föremålen kom från eller -1 om pluginen angav stapeln. |
+| `removed` | `i32` | nej | Antalet som togs ur inventariet. Noll om kastet nekades eller om pluginen angav stapeln. |
+| `emitted` | `i32` | nej | Antalet som dök upp i världen efter eventuella ändringar. Noll om kastet nekades. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Den nya föremålsentiteten, bara om kastet lyckades. Valfritt. |
+| `reason` | `str` | nej | `dropped` om kastet lyckades, `denied` om det nekades eller `changed` om villkoren inte längre var uppfyllda. `vanished` om en hanterare av `item_drop` satte `spawns` till false: Stacken är borta från inventariet och inget föremål dök upp. |
+
 ## entity_change_block
 
 En entitet som inte är en spelare ska just ändra ett block: en enderman tar eller ställer ner ett, ett fallande block landar, ett får betar, en zombie slår sönder en dörr, en mobb trampar ner åkerjord, en ravager eller en wither krossar det som står i vägen, eller en båt ett näckrosblad. Att avbryta låter blocket vara. Ett fallande block som nekas försvinner och släpper inget.

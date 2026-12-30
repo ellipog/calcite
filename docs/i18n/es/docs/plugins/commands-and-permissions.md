@@ -104,6 +104,43 @@ Un tipo propio del plugin implementa `Argument`: `READS` (`"word"`, `"phrase"` o
 
 Las funciones `arg_` devuelven `none` para un argumento que no se dio, y fallan con un `Text` para uno que no se puede leer como el tipo.
 
+### Elegir un parser {#choosing-a-parser}
+
+Usa `parsers` en `@command` para elegir el parser de cada parámetro por su nombre. Separa los pares `name=parser` con comas. Indica cada parámetro una sola vez y usa el tipo de la tabla. Los alias usan los mismos parsers.
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{DoubleRange, IntRange, Text}
+
+@plugin(id: "surveyor")
+pub struct Surveyor {
+    measure: Measure
+}
+
+@command("measure", aliases: "sample", parsers: "delay=time, levels=int_range, size=float_range, anchor=entity_anchor")
+pub fn measure(_ctx: GlobalCtx, delay: i32, levels: IntRange, size: DoubleRange, anchor: String = "feet") -> Text {
+    return Text.plain("{delay} ticks {levels.contains(4)} {size.contains(1.125)} {anchor}")
+}
+```
+
+El comando `/measure 1.25s 2..4 1..2 eyes` responde `25 ticks true true eyes`. El alias `/sample 0 4 ..1.125` usa el valor predeterminado `feet`.
+
+| Tipo | Parser | Entrada y resultado |
+| --- | --- | --- |
+| `i32` | `time` | Ticks con `t` o sin sufijo, segundos con `s` (20 ticks) y días con `d` (24000 ticks). |
+| `IntRange` | `int_range` | Intervalo de enteros con límites inclusivos de tipo `i32?`. |
+| `DoubleRange` | `float_range` | Intervalo de decimales con límites inclusivos de tipo `f64?`. |
+| `String` | `entity_anchor` | `feet`, `eyes` |
+| `String` | `heightmap` | `world_surface`, `ocean_floor`, `motion_blocking`, `motion_blocking_no_leaves` |
+| `String` | `template_mirror` | `none`, `left_right`, `front_back` |
+| `String` | `template_rotation` | `none`, `clockwise_90`, `180`, `counterclockwise_90` |
+| `String` | `objective_criteria` | Un criterio como `dummy` o una estadística válida como `minecraft.mined:minecraft.stone`. |
+| `i32` | `team_color` | Nombres de color por orden de ID, del 0 al 15 (`black`, `dark_blue`, `dark_green`, `dark_aqua`, `dark_red`, `dark_purple`, `gold`, `gray`, `dark_gray`, `blue`, `green`, `aqua`, `red`, `light_purple`, `yellow`, `white`) |
+| `i32` | `scoreboard_slot` | `list` devuelve 0, `sidebar` 1 y `below_name` 2. Para `sidebar.team.<color>`, suma 3 al ID del color. `sidebar.team.gold` devuelve 9. |
+
+En `CommandInput.args`, `i32` y `String` se representan con `Tag.Int` y `Tag.String`. Cada intervalo es un `Tag.Compound` con `min` y `max` de tipo `Tag.Int` para enteros o `Tag.Double` para decimales. Un solo valor fija ambos límites. `2..` omite el superior y `..4` el inferior. El límite omitido se lee como `none`. Los intervalos sin límites o con los límites invertidos dan error.
+
 ### La especificación {#the-spec}
 
 Usa un compuesto NBT para especificar reglas de argumentos más precisas, como límites numéricos.
@@ -125,11 +162,12 @@ Usa un compuesto NBT para especificar reglas de argumentos más precisas, como l
 
 Una llamada de comando que devuelve `COMMAND_ANSWER_UNKNOWN` indica que ese comando no existe para quien lo envió, que recibe la respuesta del propio servidor a un comando desconocido.
 
-Cada argumento tiene un `name`, un `parser`, `props` opcionales y, con `suggest: "ask_server"`, completados del plugin. Los parsers son los de vanilla: `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `pattern`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` y `word`.
+Cada argumento tiene un `name`, un `parser`, `props` opcionales y, con `suggest: "ask_server"`, completados del plugin. Los parsers son los de vanilla: `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `entity_anchor`, `float`, `float_range`, `game_profile`, `gamemode`, `greedy_string`, `heightmap`, `hex_color`, `int_range`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `objective_criteria`, `pattern`, `quoted_string`, `resource`, `resource_location`, `rotation`, `scoreboard_slot`, `swizzle`, `team`, `team_color`, `template_mirror`, `template_rotation`, `time`, `uuid`, `vec2`, `vec3` y `word`.
 
 `props` depende del parser:
 
 - `integer`, `long`, `float` y `double` aceptan `min` y `max`, del mismo tipo que el parser. Ambos deben ser finitos, y `min` no puede ser mayor que `max`. El cliente rechaza un número fuera de ellos antes de enviarlo.
+- `time` convierte la duración a ticks y redondea al entero más cercano. En caso de empate, elige el mayor. Después comprueba los límites inclusivos `min` y `max` de `props`, ambos de tipo `i32` con signo. Deben estar en `-2147483648..2147483647`. El intervalo predeterminado es `0..2147483647`. Para aceptar de −20 a 200 ticks, importa `time_arg` de `calcite.kit` y pasa `[time_arg("delay", -20, some(200))]` como `args` a `command_spec`.
 - `entity` acepta los bytes `single` (una sola coincidencia) y `players` (solo jugadores).
 - `resource` acepta `registry`, el registro en el que debe estar el ID.
 - `pattern` valida `props.pattern` en el cliente y el servidor. El campo opcional `props.error` admite texto con formato de hasta 256 bytes en UTF-8. La función del SDK `pattern_arg(name, pattern, error, ask_server)` acepta un `Text` o `none` y de forma predeterminada no solicita sugerencias. El cliente y el servidor muestran `props.error` cuando nada coincide al principio del argumento. Si solo coincide la primera parte, como en `vault:main!`, muestran el mensaje de Minecraft sobre un espacio que falta. Lee la coincidencia con `arg_text` o conviértela con `arg_parsed<T>`. Responde a las solicitudes de sugerencias antes de analizar una entrada parcial.

@@ -440,6 +440,26 @@ reads every file of the world in `<folder>`, the folder that holds `level.dat`, 
 
 It changes nothing and doesn't lock the world. Run it with the server stopped: a file the server is writing at that moment can read as missing. Temporary files that a save left behind (`*.tmp`) are counted but aren't problems.
 
+### Repairing the world's region files
+
+```
+calcite --repair-world <folder>
+```
+
+repairs the region, entity and POI files of the world in `<folder>`, the folder that holds `level.dat` or `level.dat_old`. Run it with the server stopped, as the user that runs the server: changed files belong to whoever runs the command.
+
+**What it does.** It takes the world's `session.lock` while it runs and stops if another server holds it. It refuses a folder without `level.dat` or `level.dat_old`, and a world kept by a storage plugin, saying which plugin. It skips `datapacks/`, `storage/`, `dimensions/<namespace>/<name>/storage/anvil/` (where a storage conversion keeps the old files), its own `repair-backups/` folder, which `--check-world` also skips, and linked files and folders, and prints a line for each link it skips. Kept chunks keep their saved times and are written again from the first sector after the header, which compacts shared sectors and unused space. A chunk whose bytes are in its `c.X.Z.mcc` file keeps that file and its stub is rewritten; a `c.X.Z.mcc` file of the region that no kept chunk uses is removed.
+
+**What it drops.** It drops a chunk whose header entry points into the header, past the file or at no sectors, whose stream is truncated or doesn't inflate, whose compression is unknown, or that doesn't read as NBT of its kind. A chunk that says it belongs elsewhere is dropped only when the chunk it claims to be is also in the file with the same data; if the data differs, it is kept with a warning.
+
+**What it keeps.** A readable chunk whose saved position is wrong or missing is kept with a warning. A chunk over 32 MiB is kept with a warning.
+
+**Where the backup is.** Before a rewrite that drops a chunk or removes an external file, the original region file and any removed `.mcc` file are copied, synced and kept in a dated folder under `repair-backups/`, and the command prints that folder's path. Changed region files are replaced in one step and keep their file mode.
+
+**Putting a backup back.** Stop the server. Copy the region file from `<folder>/repair-backups/<date>/` back to its old path in `<folder>` (for example, `dimensions/minecraft/overworld/region/r.0.0.mca`), and copy back any `.mcc` files from the same folder. Putting a region file back also undoes everything built in that region since the repair. Start the server again.
+
+The command prints a line for each dropped or kept-with-warning chunk, removed file, skipped link, backup folder, repaired or compacted file and failure, then a summary that counts repaired and compacted files apart. It ends with status 1 if a file couldn't be read, listed or written, if a file isn't named `r.X.Z.mca`, if the folder isn't a world or is locked, or if a storage plugin keeps the world, and 0 otherwise.
+
 ## Starting again after a crash
 
 Vanilla ends when it crashes, and whatever started it has to start it again. Calcite starts itself again. With `crash-guard=true`, the default on Linux and macOS, the process you start is a supervisor: it runs the server as a process of its own and starts it again after a crash. It keeps its process ID the whole time, so PID 1 in a container, a systemd service or a terminal goes on waiting on it, and it is the [holder](#the-holder) for hot restarts.

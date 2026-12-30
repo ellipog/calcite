@@ -24,6 +24,7 @@ test('a text is in the language it has the characters or the common words of, an
 		['sv', 'Lägg till hem på din server och kom tillbaka till dem med ett kommando.'],
 		['de', 'Füge deinem Server Häuser hinzu und kehre mit einem Befehl zu ihnen zurück.'],
 		['pl', 'Dodaj domy na swój serwer i wracaj do nich za pomocą polecenia, gdy się zgubisz.'],
+		['ru', 'Создайте дом на сервере и вернитесь в него одной командой.'],
 		['en', 'Shows its menus in English and 中文.'],
 		['en', 'Homes, warps, kits'],
 		['en', ''],

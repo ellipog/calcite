@@ -901,6 +901,27 @@ int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_
 
 Resultado: `bool`. Verdadero en el ámbito del servidor o si la región controla todos los chunks, incluidos los prestados temporalmente. Falso en llamadas globales y en vivo.
 
+## world_drop_item
+
+Pone en cola la creación de una entidad de objeto con la pila indicada sin modificar el inventario. Antes de reservar un ID, comprueba las vinculaciones de la pila y su contenido y si se puede guardar. Aplica las reglas de ámbito, protección y cancelación de `entity_spawn`. No se generan eventos de lanzamiento de objetos por parte de un jugador.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 584 | 1.169 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* stack_ptr, size_t stack_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `at` | [`layout:Vec3`](types.md#vec3) | La posición dentro de la región de la llamada. |
+| `stack` | `bytes` | Una pila no vacía en NBT, de hasta 262144 bytes. |
+| `settings` | `bytes` | Un compuesto NBT opcional de hasta 1024 bytes. Acepta `Health`, `Age` y `PickupDelay` como enteros cortos y `Owner` y `Thrower` como UUID. La espera predeterminada antes de recoger el objeto es de diez ticks. |
+
+Resultado: [`handle:entity`](README.md#handles). La entidad reservada. Si más tarde se rechaza la creación, el handle puede quedar obsoleto.
+
 ## world_look
 
 Lee una parte de un mundo cargado, contando lo que esta llamada y las anteriores le hicieron. `time` tiene `clock`, el reloj por el que se rige, si lo hay, `time`, los ticks de ese reloj, o 0 si no lo hay, `paused` si está parado, `rate`, lo rápido que va, `game_time`, `fixed` donde el día no avanza, y `bright` donde el cielo tiene tanta luz que nadie puede dormir. `weather` tiene `raining`, `thundering` y cuántos ticks duran aún el buen tiempo, `clear`, la lluvia, `rain`, y la tormenta, `thunder`. `rules` tiene las reglas de juego del servidor, con las de sí o no como byte. `settings` tiene `dimension_type`, `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat`, `autosave`, `view_distance`, `simulation_distance`, `structures`, que es 1 donde se generan estructuras, `weather`, que es 1 donde puede llover, y `made` y `without` tal como los recibió `world_open`, o 0. `spawning` tiene `monsters` y `animals`, 1 si aparecen solos, y `limits` y `every`, cuántos puede haber por jugador y cada cuántos ticks salen más, para `monster`, `creature`, `ambient`, `axolotls`, `underground_water_creature`, `water_creature` y `water_ambient`, en ese orden. `ticks` tiene el `rate` de ticks del servidor, si está `frozen` o `sprinting`, cuántos `steps` y cuánto `sprint` le quedan, cuánto tardaron los últimos ticks, `times`, y su media, `average`, en nanosegundos. `raids` tiene `raids`, cada una con su número `raid`, `started`, su `status`, que es `ongoing`, `victory`, `loss` o `stopped`, `ticks`, `omen`, cuántas de sus oleadas, `waves`, han salido, `spawned`, `pos`, los UUID de sus `heroes`, los handles de sus `raiders` y la vida de todos juntos, `health`. `battle` tiene, en un mundo con una pelea contra el dragón, `killed`, `previously_killed`, el UUID del `dragon`, dónde está su portal de salida, `portal`, la fase de su regreso, `stage`, de 0 a 4, cuántos `gateways` quedan por salir y los UUID de los `crystals` que lo traen de vuelta. Los dos tienen `bar`, la barra de jefe en las pantallas de los jugadores: su `title`, su `color` y su `style`, un número cada uno, `flags`, 1 para oscurecer el cielo, 2 para la música y 4 para la niebla, sumados, `visible`, `progress` y los UUID de los `players` que la ven. `border` tiene `damage` por cada bloque más allá de `buffer`, `warning_distance` y `warning_time` en ticks. `spawn` tiene `pos`, `yaw` y `pitch`, o solo `height`, la Y donde lo pondría su generador, si no se le dio ninguno al mundo. `spawn` dice además con `first` si los jugadores llegan primero a este mundo. `generator` tiene `stem`, el `type` y el `generator` del mundo como los tiene una dimensión en un paquete de datos, `seed`, `structures` y `server`, que es 1 para un mundo que el servidor crea por sí mismo. `chunks` tiene los chunks cargados, `loaded`, y los que se mantienen cargados, `forced`, empaquetados como `x & 0xFFFFFFFF | z << 32`. Devuelve `bad_argument` para otra parte.

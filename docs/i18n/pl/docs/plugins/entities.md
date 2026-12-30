@@ -143,6 +143,24 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` przyjmuje wartości od -32768 do 32767. Po 6000 tickach przedmiot znika. `FROZEN_AGE` zatrzymuje starzenie. `pickup_delay` przyjmuje od 0 do 32767 ticków. Niektóre moby też sprawdzają ten czas oczekiwania. `NEVER_PICKUP` zatrzymuje odliczanie. Obie wartości specjalne uniemożliwiają łączenie stosów. Ustaw odpowiednie pole na 0, aby od nowa liczyć czas życia lub zakończyć oczekiwanie. Instancja live może natychmiast zmienić te czasy za pomocą `live_set_age` i `live_set_pickup_delay`.
 
+Użyj `DropEdit.spawn`, aby podać dokładną pozycję jako `Vec3`, lub `DropEdit.scatter`, aby wybrać losowy punkt w bloku wskazanym przez `BlockPos`. Druga metoda pobiera za pomocą `random_float` trzy wartości ze strumienia liczb losowych wtyczki, wybiera punkt w środkowej połowie każdej osi i obniża współrzędną Y o 0.125 bloku, czyli o połowę wysokości przedmiotu.
+
+```calx
+import calcite.{AbiError, BlockPos, Entity, RegionCtx, Uuid, World}
+import calcite.dropped_items.{DropEdit}
+import calcite.items.{new_item}
+
+pub fn drop_reward(ctx: RegionCtx, world: World, pos: BlockPos, player: Uuid) -> Entity ! AbiError {
+    let item = try new_item("minecraft:emerald")
+    let edit = DropEdit { owner: some(player) }
+    return try edit.scatter(ctx, world, pos, item)
+}
+```
+
+W razie potrzeby podaj `owner` i `thrower`. Przy tworzeniu przedmiotu nie można użyć `clear_owner` ani `clear_thrower`. Domyślnie przedmiot można podnieść po 10 tickach.
+
+Obie metody wymagają `world_write`. Przed zarezerwowaniem ID `world_drop_item` sprawdza, czy można zapisać podany stos i czy ani on, ani jego zawartość nie są przypisane do gracza. Nadal obowiązują reguły ochrony i anulowania z `entity_spawn`, więc zwrócony uchwyt jest tymczasowy. Żaden gracz nie traci przedmiotów i nie powstaje pokwitowanie. Wywołania nie uruchamiają zdarzeń `item_drop` ani `player_drop_result`.
+
 ## Chmury efektów obszarowych {#area-effect-clouds}
 
 Użyj `CloudState.read` dla istniejącej encji `minecraft:area_effect_cloud` w regionie lub z uprawnieniem `whole_world`. Wywołanie odczytuje pełne dane NBT encji. UUID właściciela jest tu tylko do odczytu. Czas trwania zapisanych efektów jest podany przed skalowaniem. `custom_color` zawiera tylko jawnie ustawiony kolor.

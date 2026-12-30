@@ -50,7 +50,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_inventory(player)` | 玩家的物品栏。 | `out_of_region`、`stale_handle`。 |
 | `inventory_size(inventory)` | 槽位数，即 41。 | 句柄来自其他调用或玩家已离开时返回 `stale_handle`。`out_of_region`。 |
 | `inventory_get(inventory, slot)` | 槽位中的堆叠，格式为 NBT；空槽位为空字节。 | 槽位超过 40 时返回 `bad_argument`。`stale_handle`、`out_of_region`。 |
-| `inventory_set(inventory, slot, item)` | 将堆叠放入槽位，传入空字节时清空该槽位。需要 `world_write`。 | 槽位超过 40、堆叠没有字符串类型的 `id`，或组件与其编解码器不匹配时返回 `bad_argument`。`item` 不是 NBT 时返回 `bad_layout`。在同一调用中 `player_grant_items` 或 `player_item_transaction` 之后返回 `conflict`。`stale_handle`、`out_of_region`。 |
+| `inventory_set(inventory, slot, item)` | 将堆叠放入槽位，传入空字节时清空该槽位。需要 `world_write`。 | 槽位超过 40、堆叠没有字符串类型的 `id`，或组件与其编解码器不匹配时返回 `bad_argument`。`item` 不是 NBT 时返回 `bad_layout`。在同一调用中 `player_drop_slot`、`player_drop_stack`、`player_grant_items` 或 `player_item_transaction` 之后返回 `conflict`。`stale_handle`、`out_of_region`。 |
 
 这些调用也适用于其他物品栏：`"container_open"` 处理函数得到的物品栏，可以更改；`"inventory_click"`、`"virtual_menu"` 和 `"container_close"` 给出的只读物品栏（`inventory_set` 返回 `denied`）；以及[虚拟容器](#virtual-containers)，仅在打开它的调用运行期间有效。它们的大小各不相同，请用 `inventory_size` 查询。`reserved_loot` 的快照为只读。
 
@@ -147,7 +147,38 @@ pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
 
 调用 `item.current_tooltip(ctx)` 后，用返回值的 `.hides(name)` 检查某个组件是否在隐藏列表中。结果不受 `hide_tooltip` 影响。同一组件不能同时出现在 `hide` 和 `show` 中，即使用 `enchantments` 和 `minecraft:enchantments` 这样的不同写法也不行。
 
+`hide_groups` 和 `show_groups` 接受 `TooltipGroup` 的值，可以与名称放在同一次编辑中。`TooltipGroup.Details` 表示物品的内容，共 17 个组件，例如 `potion_contents`、`banner_patterns`、`map_id` 和 `written_book_content`。它不包括 `jukebox_playable`、`ominous_bottle_amplifier` 和 `suspicious_stew_effects`，这些可以按名称隐藏。其他每个组只有一个组件，`components()` 会列出 ID。要重新显示已隐藏组中的某一行，请在之后的编辑中将它的名称写入 `show`。只有整组都已隐藏时，`hides_group(group)` 和 `hidden_groups()` 才会计入该组。
+
+如果一次编辑中有未知组件，或要求同时隐藏和显示同一个组件，物品会保持原样。显示物品默认隐藏的内容时，这项修改会保存在物品堆上。`item.reset("tooltip_display")` 可恢复默认值。隐藏的行只是不再出现在物品提示中，客户端仍会收到该组件，因此请将机密数据放在私有组件中。
+
 `item.current_model_data(ctx)` 读取实际生效的模型数据。只会替换你指定的列表。传入 `[]` 可清空对应的通道，其他通道的值和顺序保持不变。新颜色使用 24 位 RGB。若编辑没有改变任何值，原本不存在、已移除或从默认值继承的组件会保持原状。
+
+### 名称、稀有度和说明 {#names-rarity-and-lore}
+
+`calcite.item_names` 提供玩家看到的名称。这个示例发送带方括号的物品堆名称，鼠标悬停时显示物品提示。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_names.{ItemName}
+import calcite.items.{edit_item}
+import calcite.kit.{to_bytes}
+
+pub fn show_name(ctx: RegionCtx, player: Player, stack: List<u8>) ! AbiError {
+    let item = try edit_item(ctx, stack)
+    let name = try ItemName.read(ctx, item)
+    try ctx.player_send(player, to_bytes(name.label()), false)
+}
+```
+
+`text()` 返回自定义名称，没有时返回成书的标题，再没有时返回物品本身的名称。药水、药箭、玩家头颅、带有 `lodestone_tracker` 的指南针和染色盾牌的名称取决于物品堆上的数据。插件的物品使用它的 `item_name`，没有时使用 ID。如果它的 `base` 是上述物品之一，客户端可能显示另一个名称，因为客户端依据的是物品堆上的数据。
+
+`styled()` 会加上稀有度的颜色，并将自定义名称设为斜体。`hover` 只包含物品提示，可用于你自己的文本。它不含插件的组件和未激活的附魔，物品内部的物品堆也是如此。`custom_data` 会保留，因为客户端本来就会随物品收到它。
+
+每个客户端都用自己的语言显示可翻译的名称。`translation_key()` 返回物品本身名称的翻译键。需要英文文本时，例如写入日志，请调用 `ctx.text_plain(to_bytes(name.text()))`。与 `components` 一样，`ItemName.read` 需要 API 1.142，并且在 `on_load` 中返回 `wrong_phase`。
+
+`Rarity.read(ctx, item)` 返回保存的稀有度，`Rarity.Epic.set(mut item)` 可以修改它。与名称的颜色一样，`name.rarity` 也会考虑附魔，但不考虑未激活的附魔。
+
+除非文本另有设置，自定义名称和说明都显示为斜体。`upright(ctx, text)` 将 `Text` 转换为不带斜体的标签，可用于 `item.set("custom_name", tag)` 或 `item.lore_line`。`shown_lore(ctx, item)` 返回带有物品提示颜色和斜体的说明。
 
 ### 按查看者显示说明 {#lore-per-viewer}
 
@@ -156,6 +187,69 @@ pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
 `key` 是插件的某个自定义物品的路径，例如 `charm`。要为其他任意堆叠添加说明，请用 `viewer_key` 在堆叠上设置一个键。其他客户端能看到这个键，因此只能用于显示。没有任何行的键会隐藏该物品的说明。创造模式下的玩家看到的是保存的说明。
 
 键位于其他命名空间时返回 `denied`。超过 32 个键、每个键 16 行、每行 256 字节或总计 8192 字节时返回 `bad_argument`。
+
+### 以文本表示物品 {#items-as-text}
+
+`calcite.item_text` 按命令的写法把物品写成文本，便于存入配置文件，或让管理员查看物品上的数据。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_text.{format_item, parse_item}
+import calcite.items.{edit_item}
+
+// Such as minecraft:iron_sword[minecraft:damage=5,!minecraft:tool].
+pub fn describe(ctx: RegionCtx, stack: List<u8>) -> String ! AbiError {
+    let item = try edit_item(ctx, stack)
+    return try format_item(ctx, item)
+}
+
+pub fn three_of(ctx: RegionCtx, text: String) -> List<u8> ! AbiError {
+    let item = try parse_item(ctx, text, 3)
+    return try item.build(ctx)
+}
+```
+
+文本包含完整 ID 和物品堆自身的修改，不含数量和物品的默认值。与 `hover` 不同，它包含插件的组件，也包括私有组件，因此不要向不该看到它们的玩家展示。
+
+`parse_item` 读取与 `/give` 相同的写法，例如 `iron_sword[damage=5,!tool]`，并检查最终的物品堆。物品未知时返回 `not_found`，其他无法读取的内容返回 `bad_argument`。如果无法从文本还原出相同的物品堆，`format_item` 会返回 `unsupported`。存在未激活的附魔、数据中有 NaN，或修改超过 64 KiB 时就是如此。
+
+### 食物、饮品和装备 {#food-drinks-and-equipment}
+
+`calcite.consumables` 设置物品用掉时会发生什么。`tonic` 制作一种半秒就能喝完的饮品。它先解除中毒，再以一半的概率给予速度效果，并开始十秒的冷却。
+
+```calx
+import calcite.{AbiError, REGISTRY_MOB_EFFECT, RegionCtx}
+import calcite.consumables.{Consumable, ConsumeEffect, Food, UseAnimation, UseCooldown}
+import calcite.items.{ItemEffect, new_item}
+import calcite.registry_sets.{RegistrySet}
+import calcite.sounds.{SoundEvent}
+
+pub fn tonic(ctx: RegionCtx) -> List<u8> ! AbiError {
+    var poison = RegistrySet.empty(REGISTRY_MOB_EFFECT)
+    _ = try poison.add(ctx, "poison")
+    let drink = Consumable {
+        seconds: 0.5f32, animation: UseAnimation.Drink, particles: false,
+        sound: some(SoundEvent.Named("item.honey_bottle.drink")),
+        effects: [
+            ConsumeEffect.Remove(poison),
+            ConsumeEffect.Apply([ItemEffect { id: "speed", ticks: 200 }], 0.5f32),
+        ],
+    }
+    let gain = Food { nutrition: 2, saturation: 0.4f32, can_always_eat: true }
+    let wait = UseCooldown { seconds: 10.0f32 }
+    var item = try new_item("honey_bottle")
+    try drink.set(mut item)
+    try gain.set(mut item)
+    try wait.set(mut item)
+    return try item.build(ctx)
+}
+```
+
+没有 `Consumable` 的物品既不能吃也不能喝。`Food` 决定它能恢复多少饥饿值。没有 `can_always_eat` 时，不饿的玩家只能在创造模式下使用它。`effects` 在使用结束时按顺序执行。`Apply` 只判定一次，要么给予全部效果，要么一个也不给。其余几种是 `Remove`、`ClearAll`、`Teleport` 和 `PlaySound`。没有 `sound` 时，使用物品不会发出声音。
+
+`calcite.equipment` 中的 `Equippable` 是完整的 `equippable` 组件，包括槽位、音效、`asset_id`、谁可以穿戴该物品，以及发射器和剪刀能否对它起作用。
+
+`read` 和 `set` 的用法与 `AttackRange` 相同。`item.food`、`item.cooldown` 和 `item.equip` 可以更简短地设置常用字段。要用作自定义物品的默认值，请将 `as_tag()` 放入 `components`。带有 `hidden_effect` 的效果无法保留，因此 `Consumable.read` 会返回 `unsupported`。请用 `item.component` 读取这样的物品堆。
 
 ### 物品技能 {#item-abilities}
 
@@ -300,6 +394,30 @@ pub fn packed(ctx: RegionCtx, items: Tag) -> List<u8> ! AbiError {
 可以从 `ItemSlots.empty(size)` 或已保存的列表开始。`get(slot)` 返回副本或 `none`。两种读取方式都会保留 1 到 99 之间的已存数量，即使该物品类型当前的堆叠上限更低。写入前，请调用 `build(ctx)` 验证物品堆。`set(ctx, slot, stack)` 先检查要放入的物品，传入 `none` 即可清空槽位。`items(ctx)` 和 `container(ctx)` 会验证每个物品堆，仅按编号升序输出非空槽位，都不会写入物品栏。
 
 用 `edit.with_type(ctx, "iron_pickaxe")` 创建经过校验的副本，保留数量、显式设置的值和移除标记。其余组件继承新类型的默认值。即使数量超出新类型的堆叠上限，原件也不会改变。
+
+### 在自己的数据中保存物品 {#items-in-your-own-data}
+
+`calcite.item_records` 可将物品堆转换为字节，用于已保存的记录或文件，也可转换回来。`save_items(ctx, items)` 最多接受 256 个槽位，空槽位用 `none` 表示。`load_items(ctx, bytes)` 返回相同的列表，顺序、长度和空槽位都不变。`save_item` 和 `load_item` 用于单个物品堆。它们会保留所有组件（包括私有组件）、容器内的物品以及 1 到 99 的数量。超出物品上限的数量也会保留，但 `build(ctx)` 会拒绝，因此放入槽位前请先拆分。
+
+```calx
+import calcite.{AbiError, DATA_OWNER_PLAYER, LIFETIME_SAVED, Player, RegionCtx}
+import calcite.item_records.{load_items, save_items}
+import calcite.items.{ItemEdit}
+
+pub fn store_backpack(ctx: RegionCtx, player: Player, items: List<ItemEdit?>) ! AbiError {
+    try ctx.data_write(DATA_OWNER_PLAYER, player.raw, LIFETIME_SAVED, "backpack", try save_items(ctx, items))
+}
+
+pub fn backpack(ctx: RegionCtx, player: Player) -> List<ItemEdit?> ! AbiError {
+    let record = try ctx.data_read(DATA_OWNER_PLAYER, player.raw, LIFETIME_SAVED, "backpack")
+    if record.is_empty() { return [] }
+    return try load_items(ctx, record)
+}
+```
+
+每次调用要么处理全部物品堆，要么失败，因此绝不会得到不完整的列表。如果某个物品堆无效，或记录会超过 2 MiB 或 64 层嵌套容器，保存会以 `bad_argument` 失败。`data_write` 接受的记录最大为 1 MiB。加载时，如果字节不是单个 NBT 标签，会返回 `bad_layout`；如果物品未注册（例如来自缺失的插件），会返回 `not_found`；记录的其他问题均返回 `bad_argument`。加载失败时请保留记录。世界尚未加载注册表时（如在 `on_load` 中），保存和加载都会以 `wrong_phase` 失败。
+
+记录会注明保存它的游戏版本，在其他版本上加载会以 `unsupported` 失败。更新后，可以传入 `any_version: true` 照样尝试。内容不会经过任何转换，因此格式已改变的物品堆可能会加载失败，或与原来不同。如果记录含有更高版本 SDK 新增的字段，加载总会以 `unsupported` 失败。替换记录前请先检查结果。
 
 ## 不使用 SDK 构建堆叠 {#building-stacks-without-the-sdk}
 
@@ -557,6 +675,25 @@ pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiEr
 `StorageQuote.Missing` 按费用顺序列出不足的数量，并跳过奖励。`StorageQuote.Overflow` 按奖励顺序列出放不下的数量。两者都保留零值。`StorageQuote.Fits` 包含之前计划的修改，如果没有净变化则返回 `none`。
 
 试算不会修改计划，也不会预留物品或空间。调用 `build` 检查请求大小。为同一名玩家提交后，稍后用 `player_item_sequence` 确认结果。如果槽位内容已变或奖励绑定了其他玩家，交易仍可能失败。
+
+## 通过命令丢出物品 {#dropping-items-from-a-command}
+
+有了 `world_write`，普通命令只能为执行该命令的玩家提交一次丢出请求。`drop_selected` 通过 `player_drop_slot` 丢出快捷栏当前选中槽位（0 到 8）中的物品。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.player_drops.{WHOLE_STACK, drop_selected}
+
+pub fn drop_hand(ctx: RegionCtx, player: Player, request: i64) ! AbiError {
+    try drop_selected(ctx, player, request, WHOLE_STACK)
+}
+```
+
+其他槽位可用 `drop_slot` 或 `drop_equipment`。9 到 35 是物品栏的其余槽位，36 到 39 依次对应脚、腿、胸和头，40 是副手。`drop_stack` 通过 `player_drop_stack` 丢出插件提供的物品堆，不扣除物品栏中的物品。绑定的物品和装有绑定物品的箱子都不能丢出。
+
+调用成功只表示请求已排队。命令执行失败、返回失败响应或未识别出命令时，请求会被丢弃。`item_drop` 和 `entity_spawn` 都必须允许丢出。任一事件否决或来源槽位发生变化时，本次操作不会扣除物品。调用之后，如果执行者移动了位置，更换了世界、游戏模式或选中的槽位，或者打开或关闭了菜单，即使是同一命令造成的，也不会扣除。丢出被拒绝时，执行者只会看到命令失败，看不到命令的任何回复，但命令的其他更改仍然有效。修改准备丢出的数量只会改变实际出现在世界中的数量。
+
+在区域内订阅 `player_drop_result`，需要 `events` 和 `world_write`。用 `DropResult.read(e)` 查看 `.reason`、`.slot`、`.removed`、`.emitted` 和 `.entity`。为 `request` 选择正数以匹配结果。插件重新加载或玩家会话结束后，可能收不到结果。事件预算耗尽时，服务器也可能跳过结果通知。使用同一编号重试可能导致重复丢出物品。
 
 ## 在任何容器上打开菜单 {#menus-over-anything}
 

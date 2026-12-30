@@ -48,7 +48,7 @@ Resultat: `bytes`. Föremålsstacken som NBT, tom för en tom plats.
 
 ## inventory_set
 
-Lägger en föremålsstack på en plats. Returnerar `denied` för en skrivskyddad ögonblicksbild, som den i `inventory_click`, och `conflict` för en spelares inventarium efter `player_grant_items` eller `player_item_transaction` i samma anrop. Ger också `conflict` för spelarens inventarium i `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` och `player_advancement_awarded`, även i tjänster och anpassade händelser som de anropar. Medan en plugin med `follows = "paper"` körs släpper `item_damage` och `item_mend` igenom anropet, men inte medan spelaren äter eller dricker klart. Då ligger stacken på plats innan föremålet slits eller repareras, och en som läggs på föremålets egen plats förblir som den är.
+Lägger en föremålsstack på en plats. Returnerar `denied` för en skrivskyddad ögonblicksbild, som den i `inventory_click`, och `conflict` för en spelares inventarium efter `player_drop_slot`, `player_drop_stack`, `player_grant_items` eller `player_item_transaction` i samma anrop. Ger också `conflict` för spelarens inventarium i `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` och `player_advancement_awarded`, även i tjänster och anpassade händelser som de anropar. Medan en plugin med `follows = "paper"` körs släpper `item_damage` och `item_mend` igenom anropet, men inte medan spelaren äter eller dricker klart. Då ligger stacken på plats innan föremålet slits eller repareras, och en som läggs på föremålets egen plats förblir som den är.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -471,6 +471,49 @@ int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, 
 | `item` | [`handle:registry_entry`](README.md#handles) | Föremålstypen. |
 
 Resultat: `bytes`. En binär NBT-tagg av typen compound med fullständiga komponent-ID:n som nycklar.
+
+## player_drop_slot
+
+Köar ett kast från kommandosändarens inventarium. En tom plats ger `not_found`. Ett andra kast, en tilldelning, en föremålstransaktion eller en skrivning till avsändarens inventarium i samma anrop ger `conflict` oavsett ordning. Ger `denied` för alla utom kommandosändaren och för ett bundet föremål, `wrong_phase` när kommandot körs inuti ett annat kast eller en inventarieändring, `stale_handle` för en spelare som är på väg ut och `budget_exceeded` för en stapel som är för stor för anropet. Även om kommandot lyckas måste både `item_drop` och `entity_spawn` tillåta kastet. Det nekas med `changed` om avsändaren har flyttat sig, bytt värld, spelläge eller vald plats, eller öppnat eller stängt en meny sedan anropet, även när kommandot självt gjorde det. Se `player_drop_result`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 582 | 1.169 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_drop_slot(uint64_t ctx, uint64_t player, int64_t request, uint32_t slot, int32_t amount, uint32_t scatter);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren som kör det här kommandot. |
+| `request` | `i64` | Ett positivt tal som pluginen väljer för att koppla begäran till resultatet. Att återanvända talet hindrar inte ett nytt kast. |
+| `slot` | `u32` | En plats i inventariet från 0 till 40, inklusive platserna för rustning och den andra handen. |
+| `amount` | `i32` | Antalet som ska tas ut. Ange minst ett. Högst så många som finns tillgängliga tas ut. Antalet påverkas inte av ändringar i föremålet som ska kastas. |
+| `scatter` | `bool` | Med true kastas föremålet i en slumpmässig riktning. Med false kastas det åt det håll spelaren tittar. |
+
+Returnerar 0 vid framgång.
+
+## player_drop_stack
+
+Köar ett kast där kommandosändaren kastar en ny stapel utan att något tas ur inventariet. Delar gräns och kontroller med `player_drop_slot`. Ett lyckat anrop lägger bara begäran i kö.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 583 | 1.169 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_drop_stack(uint64_t ctx, uint64_t player, int64_t request, const uint8_t* stack_ptr, size_t stack_len, uint32_t scatter);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren som kör det här kommandot. |
+| `request` | `i64` | Ett positivt tal som pluginen väljer för att koppla begäran till resultatet. Att återanvända talet hindrar inte ett nytt kast. |
+| `stack` | `bytes` | En namnlös sammansatt tagg för ett föremål på högst 262144 byte. Antalet måste rymmas inom stapelns gräns. |
+| `scatter` | `bool` | Med true kastas föremålet i en slumpmässig riktning. Med false kastas det åt det håll spelaren tittar. |
+
+Returnerar 0 vid framgång.
 
 ## item_parse
 

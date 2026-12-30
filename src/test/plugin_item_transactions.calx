@@ -27,7 +27,7 @@ import world.pos.{BlockPos}
 const TICKETS: str = #"
 import calcite.{AbiError, GlobalCtx, REGISTRY_MENU, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_DENIED, STATUS_WRONG_PHASE, Uuid}
 import calcite.attrs.{Priority, command, on, plugin}
-import calcite.configuration.{Section}
+import calcite.configuration.{SavedItem, Section}
 import calcite.equipment.{ArmorContents, PlayerEquipment, Slot}
 import calcite.item_transactions.{ItemTransaction}
 import calcite.item_types.{ItemType, register_private_component}
@@ -145,6 +145,50 @@ fn configured_items(ctx: RegionCtx) {
     let err(kind) = cfg.get_item(ctx, "rewards.key") else panic("read an integer as an item")
     assert(kind.contains("rewards.key") and kind.contains("string"), kind)
     assert(cfg.remove("rewards.key")! and cfg.get_item(ctx, "rewards.key")!!.item_id() == "tickets:pass")
+}
+
+// A list of stacks is read and written whole. An error says which entry stopped it.
+fn configured_kits(ctx: RegionCtx) {
+    let pass = edit_item(ctx, ticket(ctx, 2, 7))!
+    let bread = new_item("bread", 16)!
+    var cfg = Section.new()
+    cfg.set_items(ctx, "kits.starter", [bread.copy(), pass.copy()])!
+    cfg.set_items(ctx, "kits.bare", [])!
+    let saved = cfg.encode()!
+    let starter = Section.parse(saved)!.get_items(ctx, "kits.starter")!!
+    assert(starter.len() == 2 and starter[0].item_id() == "minecraft:bread" and starter[0].amount() == 16)
+    assert(starter[1].item_id() == "tickets:pass" and starter[1].component(ctx, "tickets:revision")! == some(Tag.Long(7)))
+    assert(cfg.get_items(ctx, "kits.bare")!!.is_empty() and cfg.get_items(ctx, "kits.absent")! == none)
+
+    var lossy = bread.copy()
+    var fields = LinkedMap<String, Tag>()
+    fields.insert("reading", Tag.Double(f64.NAN))
+    lossy.set("custom_data", Tag.Compound(fields))!
+    let err(loss) = cfg.set_items(ctx, "kits.starter", [pass.copy(), lossy.copy()]) else panic("stored half a kit")
+    assert(loss.contains("kits.starter[1]") and loss.contains("round-trip"), loss)
+    assert(cfg.encode()! == saved)
+
+    // A typed stack goes by its name. A string that happens to hold a stack isn't one.
+    var prizes = Section.new()
+    prizes.set_typed("first", SavedItem.capture(ctx, pass)!)!
+    prizes.set("note", Toml.Str(String("\{id:\"minecraft:bread\"\}")))!
+    let round = Section.parse(prizes.encode()!)!
+    let first = round.typed<SavedItem>("first")!!.resolve(ctx)!
+    assert(first.item_id() == "tickets:pass" and first.component(ctx, "tickets:revision")! == some(Tag.Long(7)))
+    assert(round.typed<SavedItem>("note")! == none and round.get_item(ctx, "note")! != none)
+    let gone = Section.parse("[prize]\ntype = 'item'\nsnbt = '\{id:\"tickets:gone\"\}'\n")!.typed<SavedItem>("prize")!!
+    if let ok(_) = gone.resolve(ctx) { panic("resolved an item nobody registered") }
+    let err(changed) = SavedItem.capture(ctx, lossy) else panic("captured a stack that changes")
+    assert(changed.contains("round-trip"), changed)
+
+    // The default is a good kit. It never covers for a bad entry in the file.
+    for (value, place) in [("['\{id:bread\}', '\{id:bread,count:0\}']", "kits.starter[1]"), ("[1]", "kits.starter[0]"), ("'bread'", "kits.starter")] {
+        var bad = Section.parse("kits.starter = {value}\n")!
+        bad.set_defaults(cfg)
+        let err(e) = bad.get_items(ctx, "kits.starter") else panic("read {value} as a kit")
+        assert(e.contains("`{place}`"), e)
+        assert(bad.remove("kits.starter")! and bad.get_items(ctx, "kits.starter")!!.len() == 2)
+    }
 }
 
 fn plan_slots(ctx: RegionCtx) {
@@ -376,6 +420,7 @@ pub fn trade(ctx: RegionCtx, src: Source, op: String, number: i64) -> Text ! Tex
     }
     if op == "storage" {
         configured_items(ctx)
+        configured_kits(ctx)
         plan_slots(ctx)
         let apple = new_item("apple")!
         // A valid first replacement must not survive a stale second slot.

@@ -50,6 +50,9 @@ struct Server {
     // take on a busy machine.
     slow: bool = false
     cut_off: i64 = 0
+    // Another program writes to the database too, so a statement may be refused after its wait for the lock.
+    shared: bool = false
+    refused: i64 = 0
     // Stops the thread that makes the copies once it has begun the next one, until `gate` lets it go on.
     pauses: bool = false
     gate: Sender<bool>? = none
@@ -107,7 +110,9 @@ impl Server {
             var at: usize = 0
             let said = decode_any(bytes, mut at)!.to_snbt()
             let cut_off = self.slow and c.callback == 0 and said.contains("interrupted")
-            check(cut_off or said.contains("ok:1b"), "statement {c.callback}: {said}")
+            let refused = self.shared and said.contains("database is locked")
+            if refused { self.refused += 1 }
+            check(cut_off or refused or said.contains("ok:1b"), "statement {c.callback}: {said}")
             if c.callback == 0 {
                 if cut_off { self.cut_off += 1 }
                 self.others += 1
@@ -511,9 +516,11 @@ fn in_a_large_transaction(journal: str) {
 }
 
 // Another program that writes to the database all the time makes the copy start over, but not for
-// ever.
-fn with_another_writer() {
+// ever. A statement the plugin has waiting meanwhile may be refused, but only where the other one had the
+// database for long, as on a machine that held it up: false then, as the plugin's rows aren't all there.
+fn with_another_writer() -> bool {
     var s = server("wal", 40)
+    s.shared = true
     let db = Database.open(s.database())!
     _ = db.execute("CREATE TABLE other(n)")!
     let done = Receiver<String>()
@@ -522,18 +529,23 @@ fn with_another_writer() {
     var heard = done
     let from = unsafe { Instant.now() }
     var said: String? = none
+    var longest = 0.0
     while said == none {
         s.tick()
+        let at = unsafe { Instant.now() }
         _ = db.execute("INSERT INTO other VALUES (1)")!
+        longest = longest.max(seconds(at))
         said = heard.next()
         check(seconds(from) < 60.0, "the copy never ends")
     }
     thread.join()
     check(said == some(String("ok")), "{said}")
     db.close()!
-    _ = rows_in(join(dest, "plugins/homes"))
+    s.settle()
+    check(s.refused == 0 or longest >= 0.05, "{s.refused} statements were refused, and the other writer took {longest} s at most")
+    if s.refused == 0 { _ = rows_in(join(dest, "plugins/homes")) }
     s.end()
-    println("ok another writer")
+    return s.refused == 0
 }
 
 // Another program that writes to the database after a backup, while the plugin's transaction is open.
@@ -840,7 +852,12 @@ pub fn main() {
     first_used_during_a_copy()
     in_a_large_transaction("delete")
     in_a_large_transaction("wal")
-    with_another_writer()
+    tries = 1
+    while not with_another_writer() {
+        tries += 1
+        check(tries <= 5, String("the other writer was held up each time"))
+    }
+    println("ok another writer")
     locks_stay()
     unloaded("delete")
     unloaded("wal")

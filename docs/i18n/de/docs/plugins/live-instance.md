@@ -548,6 +548,8 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
 
 `amount` ist angekommen. `unconfirmed` ist, was keines der beiden Enden bestätigt: Scheitert das Plugin des Ziels, kann es die Ressource gespeichert haben, deshalb wird sie nicht zurückgelegt, sonst gäbe es sie womöglich zweimal. Verloren ist die Ressource, wenn das Entnehmen fast die ganze Zeit verbraucht hat, die der Hänger-Watchdog lässt, denn dann kann keines der beiden Enden mehr gefragt werden. Am ehesten passiert das in `start` oder mit einem niedrigen `crash-hang-seconds`. Schützt ein anderes Plugin eines der Enden, ergibt es `conflict`, bevor sich etwas bewegt. Das Simulieren allein prüft den Schutz nicht. Frage deshalb `guarded`, wenn du `extract` und `insert` selbst verwendest. `calcite.energy` bietet dasselbe für Energie in der Form von Team Reborn Energy.
 
+`slot(n)` grenzt einen Speicher auf einen seiner Slots oder Tanks ein, ab 0 gezählt, wie `views` sie auflistet: `tank.slot(1).move_to(...)`. Ohne `calcite.transfer` ist das `live_storage_slot_move`. Der Besitzer beantwortet dafür zusätzlich `storage_slot_move`, oder mit dem Byte 0, wenn sein Speicher keine einzeln erreichbaren Slots hat. Dann lautet das Ergebnis `unsupported`, ebenso beim Simulieren, wenn der Besitzer gar nicht antwortet. Was das Ziel doch nicht annimmt, geht in denselben Slot zurück. Lässt sich dort nichts einlegen, bleibt es in `unconfirmed`.
+
 ## Menüs {#menus}
 
 `live_menu_open(player, menu, title)` öffnet ein Menü und liefert dessen Fensternummer. Für `menu` kannst du jeden Menütyp verwenden. Vanilla-Typen wie `generic_9x1` aus `REGISTRY_MENU` funktionieren auf allen Clients. Eigene Menütypen des Plugins erfordern einen Client mit der Mod. Bei anderen Clients erhältst du `unsupported`. Bei leerem Titel sendet der Server nichts. So kann dein Plugin das Menü mit eigenen Nutzdaten öffnen.
@@ -839,7 +841,7 @@ Die meisten dieser Probleme traten bei der Umsetzung der Create-Mod als Plugin a
 
 ## Tests {#testing}
 
-Eine Live-Instanz braucht einen Server mit Welten. Ein [Test nur mit dem Host](testing.md) reicht daher nicht aus. Starte einen Testserver mit einem eigenen Weltordner. Verwende dafür niemals eine Welt, die dir wichtig ist. Prüfe das Verhalten mit `/setblock`, `/data get block`, `/execute if block`, `/tick step` und `/forceload`. Was `data get block` anzeigt, wird auch gespeichert. Damit testest du zugleich `block_entity_read`.
+Eine Live-Instanz braucht einen Server mit Welten. Ein [Test nur mit dem Host](testing.md#test-the-host-alone) reicht daher nicht aus. Starte einen Testserver mit einem eigenen Weltordner. Verwende dafür niemals eine Welt, die dir wichtig ist. Prüfe das Verhalten mit `/setblock`, `/data get block`, `/execute if block`, `/tick step` und `/forceload`. Was `data get block` anzeigt, wird auch gespeichert. Damit testest du zugleich `block_entity_read`.
 
 Für jede Blockentität lohnen sich die folgenden Tests.
 

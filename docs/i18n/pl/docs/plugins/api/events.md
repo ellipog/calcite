@@ -2079,6 +2079,24 @@ Zdarzenie występuje raz dla bytu przechodzącego przez portal, gdy znane są ju
 | `proposed` | `vec3` | nie | Domyślna prędkość bezwzględna po ewentualnym obrocie lub wyzerowaniu, w blokach na tick. Może wykraczać poza zakres, który przyjmuje `velocity`. |
 | `velocity` | `vec3` | tak | Prędkość bezwzględna na tę podróż. Początkowo pole jest nieobecne. Każda składowa musi być liczbą skończoną od -10 do 10 bloków na tick włącznie. Nawet wpisanie wartości z `proposed` ustawia prędkość bezwzględną. Usuń pole, aby zachować zwykłe flagi względne. Opcjonalne. |
 
+## player_drop_result
+
+Wynik zleconego wyrzutu. Wymaga `world_write`. Otrzymuje go tylko instancja wtyczki, która zleciła wyrzut, o ile ona i sesja gracza są nadal aktywne. Nieudane polecenie powoduje odrzucenie żądania.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 123 | 1.169 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz, który wykonał polecenie. |
+| `request` | `i64` | nie | Liczba przekazana w wywołaniu. |
+| `slot` | `i32` | nie | Slot źródłowy albo -1, jeśli stos przekazała wtyczka. |
+| `removed` | `i32` | nie | Liczba przedmiotów pobranych z ekwipunku. Zero, jeśli odmówiono wyrzutu lub stos przekazała wtyczka. |
+| `emitted` | `i32` | nie | Liczba przedmiotów, które pojawiły się w świecie po uwzględnieniu zmian. Zero w razie odmowy. |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Nowy byt przedmiotu, tylko w razie powodzenia. Opcjonalne. |
+| `reason` | `str` | nie | `dropped` po udanym wyrzucie, `denied` w razie odmowy lub `changed`, jeśli warunki wstępne nie są już spełnione. `vanished`, gdy procedura obsługi `item_drop` ustawiła `spawns` na false: stos zniknął z ekwipunku, a żaden przedmiot się nie pojawił. |
+
 ## entity_change_block
 
 Byt, który nie jest graczem, ma zmienić blok: enderman zabiera lub stawia blok, spadający blok ląduje, owca skubie trawę, zombie wyłamuje drzwi, mob tratuje pole uprawne, dewastator lub Wither niszczy to, co stoi mu na drodze, a łódź liść lilii wodnej. Po anulowaniu blok pozostaje. Spadający blok, któremu odmówiono, znika i nic z niego nie wypada.

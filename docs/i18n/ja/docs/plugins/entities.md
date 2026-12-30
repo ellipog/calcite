@@ -143,6 +143,24 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` の範囲は -32768 ～ 32767 です。6000 ティックでアイテムが消えます。`FROZEN_AGE` で経過時間の加算が止まります。`pickup_delay` の範囲は 0 ～ 32767 ティックです。一部のモブもこの待ち時間を確認します。`NEVER_PICKUP` では待ち時間が減りません。どちらの特殊値でもスタックはまとめられません。該当フィールドを 0 にすると、寿命を最初から数え直すか、待ち時間を終了できます。ライブインスタンスでは `live_set_age` と `live_set_pickup_delay` で即座に変更できます。
 
+正確な位置を `Vec3` で指定するには `DropEdit.spawn` を、`BlockPos` が示すブロック内にランダムに出現させるには `DropEdit.scatter` を使います。後者は `random_float` でプラグインの乱数列から値を三つ取り、各軸の中央半分の範囲で位置を選びます。そこからアイテムの高さの半分にあたる 0.125 ブロック分だけ Y 座標を下げます。
+
+```calx
+import calcite.{AbiError, BlockPos, Entity, RegionCtx, Uuid, World}
+import calcite.dropped_items.{DropEdit}
+import calcite.items.{new_item}
+
+pub fn drop_reward(ctx: RegionCtx, world: World, pos: BlockPos, player: Uuid) -> Entity ! AbiError {
+    let item = try new_item("minecraft:emerald")
+    let edit = DropEdit { owner: some(player) }
+    return try edit.scatter(ctx, world, pos, item)
+}
+```
+
+必要に応じて `owner` や `thrower` を指定します。出現時には `clear_owner` と `clear_thrower` は使えません。拾えるまでの待ち時間は既定で 10 ティックです。
+
+どちらの呼び出しにも `world_write` が必要です。`world_drop_item` は ID を予約する前に、渡したスタックを保存できることと、スタックにもその中身にも紐付けがないことを確認します。`entity_spawn` の保護とキャンセルの規則が適用されるため、返されるハンドルは仮のものです。プレイヤーのアイテムは減らず、受領証も発行されません。`item_drop` と `player_drop_result` は発生しません。
+
 ## 範囲効果の雲 {#area-effect-clouds}
 
 リージョン内の既存の `minecraft:area_effect_cloud` を `CloudState.read` で読み取ります。`whole_world` でも利用できます。エンティティの NBT 全体を読む処理です。ここでは所有者の UUID は読み取り専用です。保存された効果の持続時間は倍率を適用する前の値です。`custom_color` には明示的に指定した色だけが入ります。

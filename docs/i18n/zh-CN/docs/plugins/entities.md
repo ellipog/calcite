@@ -143,6 +143,24 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` 的取值范围为 -32768 到 32767。达到 6000 刻时，掉落物会消失。`FROZEN_AGE` 可以暂停计龄。`pickup_delay` 的取值范围为 0 到 32767 刻。部分生物也会检查这段延迟。`NEVER_PICKUP` 会停止倒计时。这两个特殊值都会阻止物品堆合并。将相应的字段设为 0 可重新计算寿命或结束拾取延迟。实时实例可以通过 `live_set_age` 和 `live_set_pickup_delay` 立即修改计时。
 
+要在指定的 `Vec3` 坐标生成物品，请用 `DropEdit.spawn`。要在 `BlockPos` 指定的方块内随机生成物品，请用 `DropEdit.scatter`。后者调用三次 `random_float`，从插件的随机数流中取值，在每条轴的中间一半范围内选点，再将 Y 坐标下移 0.125 格，即物品高度的一半。
+
+```calx
+import calcite.{AbiError, BlockPos, Entity, RegionCtx, Uuid, World}
+import calcite.dropped_items.{DropEdit}
+import calcite.items.{new_item}
+
+pub fn drop_reward(ctx: RegionCtx, world: World, pos: BlockPos, player: Uuid) -> Entity ! AbiError {
+    let item = try new_item("minecraft:emerald")
+    let edit = DropEdit { owner: some(player) }
+    return try edit.scatter(ctx, world, pos, item)
+}
+```
+
+可按需指定 `owner` 或 `thrower`。生成时不能使用 `clear_owner` 和 `clear_thrower`。默认拾取延迟为 10 刻。
+
+两种调用都需要 `world_write`。预留 ID 前，`world_drop_item` 会确认提供的物品堆可以保存，且物品堆及其内容均未绑定。`entity_spawn` 的保护和取消规则仍然适用，因此返回的句柄是临时的。不会扣除玩家的物品，也没有回执，不会触发 `item_drop` 或 `player_drop_result`。
+
 ## 区域效果云 {#area-effect-clouds}
 
 在区域内或拥有 `whole_world` 权限时，用 `CloudState.read` 读取已存在的 `minecraft:area_effect_cloud`。调用会读取实体的完整 NBT。此处的所有者 UUID 只读。保存的效果时长尚未乘以时长系数。`custom_color` 仅表示显式指定的颜色。

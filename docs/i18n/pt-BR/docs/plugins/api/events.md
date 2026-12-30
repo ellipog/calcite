@@ -2079,6 +2079,24 @@ Disparado uma vez para a entidade que atravessa o portal quando o ponto de chega
 | `proposed` | `vec3` | não | A velocidade absoluta padrão depois de mudar de direção ou zerar a velocidade, em blocos por tick. Pode passar do que `velocity` aceita. |
 | `velocity` | `vec3` | sim | Velocidade absoluta para esta viagem. O campo começa ausente. Cada componente deve ser finito e ficar entre -10 e 10 blocos por tick, inclusive. Mesmo com o valor de `proposed`, a velocidade passa a ser absoluta. Remova o campo para manter os sinalizadores relativos habituais. Opcional. |
 
+## player_drop_result
+
+Resultado do arremesso solicitado. Requer `world_write`. Só a instância do plugin que fez o pedido recebe o resultado, enquanto ela e a sessão do jogador continuarem ativas. Se o comando falhar, o pedido será descartado.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 123 | 1.169 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que executou o comando. |
+| `request` | `i64` | não | O número passado na chamada. |
+| `slot` | `i32` | não | O slot de origem ou -1 se o plugin forneceu a pilha. |
+| `removed` | `i32` | não | Quantidade retirada do inventário. É zero se o arremesso foi recusado ou se o plugin forneceu a pilha. |
+| `emitted` | `i32` | não | Quantidade que apareceu no mundo após as edições. É zero se o arremesso foi recusado. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A nova entidade de item, apenas em caso de sucesso. Opcional. |
+| `reason` | `str` | não | `dropped` em caso de sucesso, `denied` se o arremesso foi recusado ou `changed` se as condições iniciais deixaram de valer. `vanished` se um manipulador de `item_drop` definiu `spawns` como false: a pilha saiu do inventário e nenhum item apareceu. |
+
 ## entity_change_block
 
 Uma entidade que não é um jogador está prestes a mudar um bloco: um enderman pega ou deixa um, um bloco em queda se assenta, uma ovelha pasta, um zumbi quebra uma porta, uma criatura pisoteia terra arada, um devastador ou um wither quebra o que está no caminho, ou um barco uma vitória-régia. Cancelar mantém o bloco. Um bloco em queda recusado some e não solta nada.

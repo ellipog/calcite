@@ -1,0 +1,280 @@
+/// That plugins are still asked where the server goes the quick way (CAL-2835). A drop by command takes the item entity
+/// its `item_drop` told of, with what a handler gave it, also where the stack vanishes, and leaves none behind for the
+/// next drop. Minecarts and boats that stand in one another are met, `vehicle_meet`, though nothing's pushed, and a
+/// refusal keeps two carts together. In a pile of cows, one that doesn't collide isn't counted, and two that a plugin
+/// excepts don't count each other. On native and wasm guests.
+module test.plugin_asked_crowds
+
+import plugin.loader.{Notice}
+import protocol.play.{ServerboundPlayerAction}
+import protocol.state.{State}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, plugin_host, run_child, typed}
+import world.digging.{DROP_ITEM}
+import world.pos.{BlockPos}
+
+const CROWDS: str = #"
+import calcite.{AbiError, BlockBox, Entity, EntitySnapshot, LOG_LEVEL_INFO, Player, REGISTRY_ENTITY_TYPE, RegionCtx, RegistryEntry, ServerCtx, World}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Source, Text, from_bytes, to_bytes}
+import std.nbt.{Tag, parse_snbt}
+
+@plugin(id: "crowds", api: "1.900")
+pub struct Crowds {
+    drops: Drops
+    sorts: Sorts
+    offered: Offered
+    arriving: Arriving
+    came: Came
+    met: Met
+}
+
+fn near(ctx: ServerCtx, p: Player, kind: str) -> List<EntitySnapshot> ! AbiError {
+    let at = try ctx.player_location(p)
+    let wanted = (try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:{kind}")).raw
+    let all = try ctx.entities_in_box(World { raw: at.world }, BlockBox { min_x: -32, min_y: -64, min_z: -32, max_x: 32, max_y: 0, max_z: 32 })
+    return all.filter(|s| s.kind == wanted)
+}
+
+fn uuid_of(s: EntitySnapshot) -> Tag {
+    return Tag.IntArray([i32.wrap(s.uuid_most >> 32), i32.wrap(s.uuid_most), i32.wrap(s.uuid_least >> 32), i32.wrap(s.uuid_least)])
+}
+
+// The first cow doesn't collide, and the second and the third are excepted from each other.
+fn sorted(ctx: ServerCtx, p: Player) -> String ! AbiError {
+    let cows = try near(ctx, p, "cow")
+    if cows.len() < 3 { return "only {cows.len()} cows" }
+    var still = LinkedMap<String, Tag>()
+    still.insert("collides", Tag.Byte(0))
+    _ = try ctx.entity_act(Entity { raw: cows[0].entity }, "state", to_bytes(Tag.Compound(still)))
+    for (one, other) in [(1usize, 2usize), (2usize, 1usize)] {
+        var but = LinkedMap<String, Tag>()
+        but.insert("exempt", Tag.List([uuid_of(cows[other])]))
+        _ = try ctx.entity_act(Entity { raw: cows[one].entity }, "state", to_bytes(Tag.Compound(but)))
+    }
+    for (i, name) in [(0usize, "still"), (1usize, "one"), (2usize, "other")] {
+        let tags = parse_snbt("\{patch:\{Tags:[\"{name}\"]\}\}")!
+        _ = try ctx.entity_act(Entity { raw: cows[i].entity }, "set", to_bytes(tags))
+    }
+    return "sorted {cows.len()}"
+}
+
+@command("drops")
+pub fn drops(ctx: RegionCtx, src: Source, what: String) -> Text ! Text {
+    let me = src.player() else fail Text.plain("players only")
+    try ctx.player_drop_slot(me, 7, 7, 2, true)
+    return Text.plain("staged {what}.")
+}
+
+@command("sorts")
+pub fn sorts(ctx: ServerCtx, src: Source) -> Text ! Text {
+    let me = src.player() else fail Text.plain("players only")
+    return Text.plain("{try sorted(ctx, me)}.")
+}
+
+// The entity it'll be has to be the one that comes. Bricks vanish.
+@on("item_drop")
+pub fn offered(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.Compound(stack) = e.fields["item"] else fail AbiError { code: -1 }
+    let Tag.String(id) = stack["id"] else fail AbiError { code: -2 }
+    let Tag.String(uuid) = e.fields["uuid"] else fail AbiError { code: -3 }
+    try ctx.log(LOG_LEVEL_INFO, "told {uuid}")
+    try ctx.event_set_field("nbt", to_bytes(parse_snbt("\{PickupDelay:500s\}")!))
+    if id == "minecraft:brick" { try ctx.event_set_field("spawns", to_bytes(Tag.Byte(0))) }
+}
+
+@on("entity_spawn")
+pub fn arriving(ctx: RegionCtx, e: Event) ! AbiError {
+    let s = try ctx.entity_snapshot(e.entity("entity")!)
+    if (try ctx.id_name(RegistryEntry { raw: s.kind })) != "minecraft:item" { return }
+    let ok(steve) = ctx.player_by_name("Steve") else return
+    let Tag.Compound(stack) = try from_bytes(try ctx.inventory_get(try ctx.player_inventory(steve), 7)) else return
+    if stack["id"] == Tag.String("minecraft:emerald") { try Event.cancel(ctx, true) }
+}
+
+@on("player_drop_result")
+pub fn came(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.String(reason) = e.fields["reason"] else fail AbiError { code: -4 }
+    try ctx.log(LOG_LEVEL_INFO, "{e.get<i32>("removed")!} {e.get<i32>("emitted")!} {reason} {if e.entity("entity") == none { "nothing" } else { "an item" }}")
+}
+
+fn kind_of(ctx: RegionCtx, e: Entity) -> String ! AbiError {
+    let name = try ctx.id_name(RegistryEntry { raw: (try ctx.entity_snapshot(e)).kind })
+    return name.trim_prefix("minecraft:").copy()
+}
+
+// Minecarts by a chest minecart are kept from pushing each other.
+@on("vehicle_meet")
+pub fn met(ctx: RegionCtx, e: Event) ! AbiError {
+    let other = e.entity("other") else return
+    let (one, two) = (try kind_of(ctx, e.entity("entity")!), try kind_of(ctx, other))
+    try ctx.log(LOG_LEVEL_INFO, "met {one} {two}")
+    if one == "chest_minecart" or two == "chest_minecart" { try Event.cancel(ctx, true) }
+}
+"#
+
+fn heard(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    var out = List<String>()
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}, after {out}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn passes(rig: mut Rig, test: String) -> bool { return answer(mut rig, "execute {test}").contains("passed") }
+
+// The UUID that was told of last.
+fn told(all: List<String>) -> String {
+    let at = all.position(|l| l.starts_with("told ")) else panic("no drop was told of: {all}")
+    return all[at][5..].copy()
+}
+
+// Steve throws one of what's in slot 7, as their client does, and it's the entity its handler was told of.
+fn throws(rig: mut Rig, steve: usize, what: str) {
+    rig.console("item replace entity Steve hotbar.0 from entity Steve hotbar.7")
+    rig.tick_n(2)
+    _ = heard(mut rig)
+    rig.send(steve, packet(ServerboundPlayerAction { action: DROP_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+    rig.tick_n(2)
+    let uuid = told(heard(mut rig))
+    assert(passes(mut rig, "if entity {uuid}"), "{what}: the throw after it isn't the entity told of, {uuid}")
+    rig.console("kill @e[type=item]")
+    rig.tick()
+}
+
+fn drops(rig: mut Rig, steve: usize) {
+    for (item, result, appears, left) in [("gold_ingot", "2 2 dropped an item", true, 4), ("brick", "2 0 vanished nothing", false, 4), ("emerald", "0 0 denied nothing", false, 6)] {
+        rig.console("item replace entity Steve hotbar.7 with minecraft:{item} 6")
+        rig.tick_n(2)
+        _ = heard(mut rig)
+        _ = typed(mut rig, steve, "crowds:drops {item}")
+        rig.tick_n(2)
+        let all = heard(mut rig)
+        assert(all.len() == 2 and all[1] == result, "{item}: {all}")
+        let uuid = told(all)
+        assert(passes(mut rig, "if entity {uuid}") == appears, "{item}: whether the entity told of is there")
+        assert(passes(mut rig, String("if entity @e[type=item]")) == appears, "{item}: another came")
+        if appears {
+            assert(passes(mut rig, "if data entity {uuid} \{Item:\{count:2\}\}"), "{item}: its stack")
+            assert(answer(mut rig, "data get entity {uuid} PickupDelay").contains(": 49"), "{item}: what the handler gave it")
+            rig.console("kill @e[type=item]")
+            rig.tick()
+        }
+        assert(passes(mut rig, "if items entity Steve hotbar.7 minecraft:{item}[minecraft:count={left}]"), "{item}: what's left")
+        if item == "gold_ingot" { throws(mut rig, steve, item) }
+    }
+    rig.console("clear Steve")
+}
+
+// How far apart the two that `selector` finds are along x, in thousandths.
+fn apart(rig: mut Rig, one: str, two: str) -> i32 {
+    var at: [i32; 2] = [0, 0]
+    for (i, tag) in [(0usize, one), (1usize, two)] {
+        let said = answer(mut rig, "data get entity @e[tag={tag},limit=1] Pos[0] 1000")
+        at[i] = i32.parse(said.split(" is ")[1].trim())!
+    }
+    return (at[0] - at[1]).abs()
+}
+
+fn vehicles(rig: mut Rig) {
+    // In one another, so nothing's pushed: a cart at rest, one that goes, and boats.
+    for (kind, z, more) in [("minecart", 0, ""), ("furnace_minecart", 8, ""), ("oak_boat", 16, "")] {
+        for _ in 0..2 { rig.console("summon {kind} 10.5 -60 {z}.5 \{Silent:1b{more}\}") }
+    }
+    rig.tick_n(4)
+    let all = heard(mut rig)
+    for kind in ["minecart", "furnace_minecart", "oak_boat"] {
+        assert(all.contains("met {kind} {kind}"), "two of {kind} in one another weren't told of: {all}")
+    }
+    rig.console("kill @e[type=!player]")
+    rig.tick_n(2)
+    // Beside each other: two carts part, and two that a plugin keeps from it stay but for their first push.
+    for (kind, z) in [("minecart", 0), ("chest_minecart", 8)] {
+        for (side, x) in [("left", "10.3"), ("right", "10.8")] { rig.console("summon {kind} {x} -60 {z}.5 \{Tags:[{side}{z}]\}") }
+    }
+    rig.tick_n(40)
+    let (free, kept) = (apart(mut rig, "left0", "right0"), apart(mut rig, "left8", "right8"))
+    assert(free > 1000 and kept < 900, "carts that push are {free} apart, those that mayn't {kept}")
+    rig.console("kill @e[type=!player]")
+    rig.tick_n(2)
+    _ = heard(mut rig)
+}
+
+// Whether one that `selector` finds has been hurt by the others within 40 ticks, of `most` that may be there.
+fn crammed(rig: mut Rig, selector: str, most: i32) -> bool {
+    rig.console("gamerule max_entity_cramming {most}")
+    for _ in 0..4 {
+        rig.tick_n(10)
+        if passes(mut rig, "if entity @e[type=cow,{selector},nbt=\{Health:4.0f\}]") { return true }
+    }
+    return false
+}
+
+fn cows(rig: mut Rig, steve: usize) {
+    rig.console("gamerule max_entity_cramming 0")
+    rig.console("fill 7 -60 7 9 -58 9 glass")
+    rig.console("fill 8 -60 8 8 -58 8 air")
+    for _ in 0..140 { rig.console_fast("summon cow 8.5 -60 8.5 \{NoAI:1b,Silent:1b\}") }
+    rig.tick_n(3)
+    let said = typed(mut rig, steve, "crowds:sorts")
+    assert(said.contains("sorted 140."), said)
+    rig.tick_n(3)
+    // 139 collide. Each of those counts 138, but the two that are excepted count 137.
+    assert(not crammed(mut rig, "tag=!nobody", 139), "the one that doesn't collide is counted")
+    assert(crammed(mut rig, "tag=!still,tag=!one,tag=!other", 138), "138 others hurt nobody")
+    for tag in ["still", "one", "other"] {
+        assert(passes(mut rig, "if entity @e[type=cow,tag={tag},nbt=\{Health:10.0f\}]"), "{tag}: a cow was hurt by those it doesn't collide with")
+    }
+    rig.console("gamerule max_entity_cramming 0")
+    rig.console("kill @e[type=cow]")
+    rig.tick_n(2)
+}
+
+fn exercise(dir: String, wasm: bool) {
+    let (vanilla, host) = load_vanilla_data_for(plugin_host(dir.copy(), [String("crowds")], wasm: wasm))
+    let net = Net.new()!
+    var server = open_server_on(vanilla, Link.live(net), join(dir, "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let steve = rig.join("Steve")
+    for one in ["spawn_mobs false", "advance_time false", "advance_weather false", "mob_drops false", "entity_drops false"] { rig.console("gamerule {one}") }
+    rig.console("op Steve")
+    rig.console("gamemode survival Steve")
+    rig.console("fill -20 -61 -20 20 -61 20 minecraft:stone")
+    rig.console("tp Steve 0.5 -60 0.5 0 0")
+    rig.tick()
+    rig.accept_pending(steve)
+    rig.tick_n(10)
+    drops(mut rig, steve)
+    vehicles(mut rig)
+    cows(mut rig, steve)
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+pub fn main() {
+    for (key, wasm) in [("CALCITE_ASKED_CROWDS_NATIVE", false), ("CALCITE_ASKED_CROWDS_WASM", true)] {
+        if let dir = variable(String(key)) {
+            exercise(dir, wasm)
+            return
+        }
+    }
+    for (key, wasm) in [("CALCITE_ASKED_CROWDS_NATIVE", false), ("CALCITE_ASKED_CROWDS_WASM", true)] {
+        let dir = temp_dir()!
+        assert(build_plugin(dir.copy(), "crowds", String(CROWDS), "\"commands\", \"events\", \"world_write\", \"whole_world\"", wasm, "1.900"), "building crowds needs calx")
+        run_child("plugin_asked_crowds", key, dir)
+        println("{if wasm { "wasm" } else { "native" }} drops, carts and cows")
+    }
+    println("ok")
+}

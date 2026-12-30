@@ -141,6 +141,18 @@ test('plugins and mod ports are found by name, creator or ID', async () => {
 
 const jam = (over: Partial<StoreEvent> = {}): StoreEvent => ({ title: { en: 'Jam' }, starts: '2026-12-01', ends: '2026-12-14', art: null, entries: ['a'], placement: 'feature', ...over });
 
+test('saving shelves and events sends only title languages the directory accepts', async () => {
+	let sent: unknown;
+	globalThis.fetch = (async (_url: string, init: RequestInit) => {
+		sent = JSON.parse(init.body as string);
+		return Response.json({ changed: true, set_at: 9 });
+	}) as typeof fetch;
+	const title = { en: 'Jam', ru: 'Reader only', pl: ' Konkurs ', ja: '大会' };
+	await saveFeatured('tok', { shelves: [shelf({ title })], event: jam({ title }), set_at: 8 });
+	const expected = { en: 'Jam', pl: 'Konkurs', ja: '大会' };
+	assert.deepEqual(sent, { shelves: [shelf({ title: expected })], event: jam({ title: expected }), set_at: 8 });
+});
+
 test('event checks catch each limit', () => {
 	const wrong = (over: Partial<StoreEvent>) => Object.keys(eventFaults(STORE_EN, jam(over)) ?? {});
 	assert.deepEqual(wrong({}), []);

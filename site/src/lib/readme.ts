@@ -54,6 +54,7 @@ export function chartData(w = worldgen()) {
 }
 
 const polishThreads = new Intl.PluralRules('pl-PL');
+const russianThreads = new Intl.PluralRules('ru-RU');
 const TABLE_THREADS = [1, 8, 32];
 const TABLE: Record<Locale, { server: string; vanilla: string; threads: (n: number) => string }> = {
 	en: { server: 'Server', vanilla: 'Vanilla', threads: (n) => (n === 1 ? '1 thread' : `${n} threads`) },
@@ -66,6 +67,14 @@ const TABLE: Record<Locale, { server: string; vanilla: string; threads: (n: numb
 		server: 'Serwer',
 		vanilla: 'Vanilla',
 		threads: (n) => n === 1 ? '1 wątek' : `${n} ${polishThreads.select(n) === 'few' ? 'wątki' : 'wątków'}`,
+	},
+	ru: {
+		server: 'Сервер',
+		vanilla: 'Vanilla',
+		threads: (n) => {
+			const form = russianThreads.select(n);
+			return `${n} ${form === 'one' ? 'поток' : form === 'few' ? 'потока' : 'потоков'}`;
+		},
 	},
 	de: { server: 'Server', vanilla: 'Vanilla', threads: (n) => (n === 1 ? '1 Thread' : `${n} Threads`) },
 	sv: { server: 'Server', vanilla: 'Vanilla', threads: (n) => (n === 1 ? '1 tråd' : `${n} trådar`) },

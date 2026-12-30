@@ -143,6 +143,24 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` aceita valores de -32768 a 32767. Aos 6000 ticks o item desaparece. `FROZEN_AGE` interrompe o envelhecimento. `pickup_delay` aceita de 0 a 32767 ticks. Algumas criaturas também verificam esse tempo de espera. `NEVER_PICKUP` interrompe a contagem regressiva. Os dois valores especiais impedem a união de pilhas. Defina o campo correspondente como 0 para reiniciar o tempo de vida ou encerrar a espera. Uma instância ao vivo pode alterar os tempos imediatamente com `live_set_age` e `live_set_pickup_delay`.
 
+Use `DropEdit.spawn` para indicar uma posição exata com `Vec3` ou `DropEdit.scatter` para escolher um ponto aleatório no bloco indicado por `BlockPos`. A segunda opção usa `random_float` para obter três valores do gerador do plugin, escolhe um ponto na metade central de cada eixo e reduz a coordenada Y em 0.125 bloco, metade da altura do item.
+
+```calx
+import calcite.{AbiError, BlockPos, Entity, RegionCtx, Uuid, World}
+import calcite.dropped_items.{DropEdit}
+import calcite.items.{new_item}
+
+pub fn drop_reward(ctx: RegionCtx, world: World, pos: BlockPos, player: Uuid) -> Entity ! AbiError {
+    let item = try new_item("minecraft:emerald")
+    let edit = DropEdit { owner: some(player) }
+    return try edit.scatter(ctx, world, pos, item)
+}
+```
+
+Defina `owner` e `thrower` se precisar. `clear_owner` e `clear_thrower` são inválidos na criação. O tempo de espera padrão para a coleta é de 10 ticks.
+
+As duas chamadas exigem `world_write`. Antes de reservar um ID, `world_drop_item` verifica se é possível salvar a pilha fornecida e se tanto ela quanto o conteúdo estão livres de vínculos. As regras de proteção e cancelamento de `entity_spawn` continuam valendo, por isso o handle retornado é provisório. Nenhum jogador perde itens e nenhum recibo é emitido. As chamadas não disparam `item_drop` nem `player_drop_result`.
+
 ## Nuvens de efeito de área {#area-effect-clouds}
 
 Use `CloudState.read` em uma `minecraft:area_effect_cloud` existente na região ou com `whole_world`. A chamada lê todo o NBT da entidade. Aqui o UUID do dono é somente leitura. A duração dos efeitos salvos ainda não inclui o fator de escala. `custom_color` indica apenas uma cor definida explicitamente.

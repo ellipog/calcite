@@ -548,6 +548,8 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
 
 `amount` é o que chegou. `unconfirmed` é o que nenhuma das pontas confirma: se o plugin do destino falha, ele pode ter guardado o recurso, então ele não é devolvido, pois poderia ser duplicado. O recurso se perde quando retirá-lo gastou quase todo o tempo que o watchdog de travamento deixa, pois então nenhuma das pontas pode ser consultada de novo. É mais provável em `start` ou com um `crash-hang-seconds` baixo. Dá `conflict` quando outro plugin protege uma das pontas, antes de mover qualquer coisa. A simulação sozinha não verifica as proteções, então consulte `guarded` se você usa `extract` e `insert` diretamente. `calcite.energy` faz o mesmo para energia, na forma do Team Reborn Energy.
 
+`slot(n)` restringe um armazenamento a um de seus slots ou tanques, contados a partir de 0 como `views` os lista: `tank.slot(1).move_to(...)`. Sem `calcite.transfer`, é `live_storage_slot_move`. Para isso, o dono também responde `storage_slot_move`, ou o byte 0 se o armazenamento dele não tiver slots para acessar. Nesse caso o resultado é `unsupported`, assim como ao simular quando o dono não responde nada. O que o destino acaba não aceitando volta para o mesmo slot, então, se nada puder ser colocado nele, fica em `unconfirmed`.
+
 ## Menus {#menus}
 
 `live_menu_open(player, menu, title)` abre um menu e dá o número da janela. `menu` é qualquer tipo de menu: os do vanilla, como `generic_9x1` de `REGISTRY_MENU`, funcionam para todo cliente. Um tipo do próprio plugin precisa de um cliente com o mod, e é `unsupported` para os outros. Com um título vazio o servidor não envia nada, para um plugin que abre a tela com um payload próprio.
@@ -839,7 +841,7 @@ A maioria destas apareceu enquanto o mod Create era transformado em plugin.
 
 ## Testes {#testing}
 
-Uma instância live precisa de um servidor com mundos, então [um teste só do host](testing.md) não basta. Inicie um servidor de teste em uma pasta de mundo própria, nunca em uma que importa para você, e verifique com comandos: `/setblock`, `/data get block`, `/execute if block`, `/tick step` e `/forceload`. O que `data get block` mostra é o que é salvo, então ele também testa `block_entity_read`.
+Uma instância live precisa de um servidor com mundos, então [um teste só do host](testing.md#test-the-host-alone) não basta. Inicie um servidor de teste em uma pasta de mundo própria, nunca em uma que importa para você, e verifique com comandos: `/setblock`, `/data get block`, `/execute if block`, `/tick step` e `/forceload`. O que `data get block` mostra é o que é salvo, então ele também testa `block_entity_read`.
 
 Testes que valem a pena para cada entidade de bloco:
 

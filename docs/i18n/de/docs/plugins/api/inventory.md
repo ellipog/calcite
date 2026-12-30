@@ -48,7 +48,7 @@ Ergebnis: `bytes`. Der Gegenstandsstapel als NBT oder ein leerer Wert bei leerem
 
 ## inventory_set
 
-Legt einen Gegenstandsstapel in einen Slot. Gibt `denied` bei einer schreibgeschützten Momentaufnahme wie `inventory_click` zurück und `conflict` beim Zugriff auf ein Spielerinventar nach `player_grant_items` oder `player_item_transaction` im selben Aufruf. Gibt für das Inventar des betroffenen Spielers auch in `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` und `player_advancement_awarded` den Wert `conflict` zurück, auch in darüber aufgerufenen Diensten und eigenen Ereignissen. Solange ein Plugin mit `follows = "paper"` läuft, lassen `item_damage` und `item_mend` den Aufruf durch, außer während der Spieler etwas zu Ende isst oder trinkt. Dann liegt der Stapel im Slot, bevor der Gegenstand abgenutzt oder repariert wird. Einer im Slot dieses Gegenstands bleibt, wie er ist.
+Legt einen Gegenstandsstapel in einen Slot. Gibt `denied` bei einer schreibgeschützten Momentaufnahme wie `inventory_click` zurück und `conflict` beim Zugriff auf ein Spielerinventar nach `player_drop_slot`, `player_drop_stack`, `player_grant_items` oder `player_item_transaction` im selben Aufruf. Gibt für das Inventar des betroffenen Spielers auch in `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` und `player_advancement_awarded` den Wert `conflict` zurück, auch in darüber aufgerufenen Diensten und eigenen Ereignissen. Solange ein Plugin mit `follows = "paper"` läuft, lassen `item_damage` und `item_mend` den Aufruf durch, außer während der Spieler etwas zu Ende isst oder trinkt. Dann liegt der Stapel im Slot, bevor der Gegenstand abgenutzt oder repariert wird. Einer im Slot dieses Gegenstands bleibt, wie er ist.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -471,6 +471,49 @@ int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, 
 | `item` | [`handle:registry_entry`](README.md#handles) | Der Gegenstandstyp. |
 
 Ergebnis: `bytes`. Ein binäres NBT-Compound mit vollständigen Komponenten-IDs als Schlüsseln.
+
+## player_drop_slot
+
+Merkt einen Wurf aus dem Inventar des Befehlsabsenders vor. Bei einem leeren Slot gibt der Aufruf `not_found` zurück. Ein zweiter Wurf, eine Vergabe, eine Gegenstandstransaktion oder ein Schreibzugriff auf das Inventar des Absenders führt im selben Aufruf unabhängig von der Reihenfolge zu `conflict`. `denied` kommt bei jedem anderen als dem Befehlsabsender und bei einem gebundenen Gegenstand, `wrong_phase`, wenn der Befehl innerhalb eines anderen Wurfs oder einer Inventaränderung läuft, `stale_handle` bei einem Spieler, der gerade geht, und `budget_exceeded` bei einem für den Aufruf zu großen Stapel. Auch bei einem erfolgreichen Befehl müssen `item_drop` und `entity_spawn` den Wurf zulassen. Er wird mit `changed` abgelehnt, wenn der Absender seit dem Aufruf seine Position, die Welt, den Spielmodus oder den ausgewählten Slot gewechselt oder ein Menü geöffnet oder geschlossen hat, auch durch den Befehl selbst. Siehe `player_drop_result`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 582 | 1.169 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_drop_slot(uint64_t ctx, uint64_t player, int64_t request, uint32_t slot, int32_t amount, uint32_t scatter);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler, der diesen Befehl ausführt. |
+| `request` | `i64` | Eine positive Zahl, die das Plugin wählt, um das Ergebnis zuzuordnen. Die erneute Verwendung derselben Zahl verhindert keinen weiteren Wurf. |
+| `slot` | `u32` | Ein Inventarslot von 0 bis 40, einschließlich der Rüstungsslots und der Nebenhand. |
+| `amount` | `i32` | Die zu entnehmende Anzahl. Gib mindestens einen Gegenstand an. Entnommen werden höchstens so viele, wie vorhanden sind. Änderungen am vorgesehenen Gegenstand ändern diese Anzahl nicht. |
+| `scatter` | `bool` | Bei true fliegt der Gegenstand in eine zufällige Richtung, bei false in Blickrichtung des Spielers. |
+
+Gibt bei Erfolg 0 zurück.
+
+## player_drop_stack
+
+Merkt einen neuen Stapel vor, den der Befehlsabsender wirft, ohne dass etwas aus seinem Inventar entnommen wird. Teilt sich das Limit mit `player_drop_slot` und verwendet dieselben Prüfungen. Ein erfolgreicher Aufruf stellt die Anfrage nur in die Warteschlange.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 583 | 1.169 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_drop_stack(uint64_t ctx, uint64_t player, int64_t request, const uint8_t* stack_ptr, size_t stack_len, uint32_t scatter);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler, der diesen Befehl ausführt. |
+| `request` | `i64` | Eine positive Zahl, die das Plugin wählt, um das Ergebnis zuzuordnen. Die erneute Verwendung derselben Zahl verhindert keinen weiteren Wurf. |
+| `stack` | `bytes` | Ein unbenanntes Compound-Tag für einen Gegenstand mit höchstens 262144 Byte. Die Menge darf die maximale Stapelgröße nicht überschreiten. |
+| `scatter` | `bool` | Bei true fliegt der Gegenstand in eine zufällige Richtung, bei false in Blickrichtung des Spielers. |
+
+Gibt bei Erfolg 0 zurück.
 
 ## item_parse
 

@@ -2079,6 +2079,24 @@ Se dispara una vez para la entidad que atraviesa el portal cuando ya se conocen 
 | `proposed` | `vec3` | no | La velocidad absoluta predeterminada tras el giro o el reinicio de la velocidad, en bloques por tick. Puede superar lo que admite `velocity`. |
 | `velocity` | `vec3` | sí | Velocidad absoluta para este viaje. Al principio se omite. Cada componente debe ser finito y estar entre -10 y 10 bloques por tick, ambos incluidos. Incluso si se fija el valor de `proposed`, la velocidad pasa a ser absoluta. Borra el campo para conservar los indicadores relativos habituales. Opcional. |
 
+## player_drop_result
+
+Resultado del lanzamiento solicitado. Requiere `world_write`. Solo lo recibe la instancia del plugin que lo solicitó, mientras sigan activos esa instancia y la sesión del jugador. Si el comando falla, se descarta la solicitud.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 123 | 1.169 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador que ejecutó el comando. |
+| `request` | `i64` | no | El número pasado en la llamada. |
+| `slot` | `i32` | no | La ranura de origen o -1 si el plugin proporcionó la pila. |
+| `removed` | `i32` | no | Cantidad retirada del inventario. Es cero si se rechazó el lanzamiento o si el plugin proporcionó la pila. |
+| `emitted` | `i32` | no | Cantidad que apareció en el mundo tras aplicar los cambios. Es cero si se rechazó el lanzamiento. |
+| `entity` | [`handle:entity`](README.md#handles) | no | La nueva entidad de objeto, solo si el lanzamiento tuvo éxito. Opcional. |
+| `reason` | `str` | no | `dropped` si se lanzó el objeto, `denied` si se rechazó el lanzamiento o `changed` si ya no se cumplen las condiciones previas. `vanished` si un manejador de `item_drop` puso `spawns` en false: la pila ya no está en el inventario y no apareció ningún objeto. |
+
 ## entity_change_block
 
 Una entidad que no es un jugador está a punto de cambiar un bloque: un enderman coge o deja uno, un bloque que cae se asienta, una oveja pasta, un zombi rompe una puerta, una criatura pisotea tierra de cultivo, un devastador o un wither rompe lo que le estorba, o una barca un nenúfar. Cancelar deja el bloque como está. Un bloque que cae y se rechaza desaparece y no suelta nada.

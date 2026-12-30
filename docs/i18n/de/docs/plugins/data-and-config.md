@@ -199,7 +199,40 @@ fn store_group(settings: mut Section, name: String, values: Section) -> String !
 }
 ```
 
+Ein `SectionPath` arbeitet auch direkt mit deinen Einstellungen. `section(settings, path)` sucht einen Abschnitt darunter und liefert sonst `none`. `create` legt einen mit einer Kopie der Werte eines anderen Abschnitts an oder mit `Section.new()` einen leeren. `set` und `remove` ändern darin eine Einstellung, und `at` liefert deren vollständigen Pfad für die übrigen Methoden von `settings`, etwa `get_int`, `set_typed` oder `add_default`. Der übergeordnete Abschnitt und alle anderen Pfade sehen jede Änderung sofort. Jeder dieser Aufrufe schlägt fehl, wenn der Pfad zu keinem Abschnitt mehr führt. Ersetzt `create` einen Abschnitt, führen ältere Pfade zum neuen.
+
+```calx
+import calcite.configuration.{SavedLocation, Section, SectionPath, quote}
+import std.toml.{Toml}
+
+fn add_arena(settings: mut Section, name: String, exit: SavedLocation) -> SectionPath ! String {
+    let arena = try SectionPath.root().create(mut settings, "arenas.{quote(name)}", try Section.parse("players = 8"))
+    try arena.set(mut settings, "open", Toml.Bool(true))
+    let key = try arena.at(settings, "exit")
+    try settings.set_typed(key, exit)
+    return arena
+}
+```
+
+Für Pfade mit einem anderen Trennzeichen, etwa `groups/north.east` aus einem Befehl, übernimmt `SectionPath.split(text, '/')` jeden Namen so, wie er dasteht. `join('/')` setzt sie wieder zusammen und schlägt fehl, wenn ein Name `/` enthält.
+
 `get_bools` liest ein Array von Wahrheitswerten, `get_numbers` eines mit Ganz- oder Gleitkommazahlen. Schon ein einziger Wert vom falschen Typ lässt das Lesen scheitern. `fill_defaults` ergänzt fehlende Standardwerte auch in Tabellen. Bestehende Arrays bleiben unverändert. Für mehrere Ebenen rufst du `set_defaults` mit den Werten auf, die Vorrang haben, und danach `fill_defaults` mit den nächsten. `get_defaults()` gibt eine eigene Kopie der Standardwerte zurück, auch der durch Einstellungen verdeckten Werte.
+
+Ein falscher Wert muss nicht gleich alle Einstellungen unbrauchbar machen. Lege die Standardwerte fest und rufe danach `drop_mistyped()` auf. Der Aufruf entfernt jede Einstellung, deren Typ vom Standardwert abweicht, sodass dieser gilt, und gibt zu jeder eine Meldung zurück. Eine Ganzzahl passt auch dann, wenn der Standardwert eine Gleitkommazahl ist. Ein Array muss Werte desselben Typs enthalten wie das Standardarray. `set_vector` und `set_location` schreiben Gleitkommazahlen. Gib ihre Standardwerte deshalb mit Dezimalpunkt an, etwa `y = 64.0`. [Einstellungen mit Typ](#typed-settings) werden nicht geprüft. Einstellungen ohne Standardwert bleiben erhalten, und die Datei ändert sich nicht. Ein Wert kann den richtigen Typ haben und trotzdem zu einem Fehler führen, etwa eine Zahl außerhalb des Bereichs. Entferne ihn dann mit `remove` und lies erneut, um den Standardwert zu erhalten.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx}
+import calcite.configuration.{Section}
+
+fn checked_settings(ctx: RegionCtx, defaults: Section) -> Section ! AbiError {
+    var settings = try Section.read(ctx)
+    settings.set_defaults(defaults)
+    for problem in settings.drop_mistyped() {
+        try ctx.log(LOG_LEVEL_WARN, "config.toml: {problem}")
+    }
+    return settings
+}
+```
 
 Bei gemischten Arrays wählt `array(path)` das gesamte Array aus der Datei, auch wenn es leer ist. Fehlt der Schlüssel oder hat der Wert den falschen Typ, wird das Standardarray verwendet. Fehlt auch dieses, erhältst du `none`. `array_or(path, fallback)` verwendet anstelle der konfigurierten Standardwerte die angegebene Liste. Ohne diese Angabe gilt `[]`. `is_array(path)` prüft die Standardwerte nur, wenn der Schlüssel in der Datei fehlt. Ungültige Pfade und Pfade durch Skalare führen weiterhin zu einem Fehler.
 
@@ -246,6 +279,8 @@ fn destination(settings: Section, name: String) -> NamedLocation? ! String {
 }
 ```
 
+`get_argb` liest eine Farbe mit vorangestellter Deckkraft. `0x80ff0000` ist also ein halbtransparentes Rot. `get_uuid` liest eine UUID mit oder ohne Bindestriche. `get_timestamp` liest Datum und Uhrzeit mit UTC-Offset, etwa `2027-01-05T18:00:00Z`, und liefert wie `now_millis` in `calcite.kit` die Millisekunden seit 1970. Ohne Offset gibt es einen Fehler. Zum Schreiben dienen `set_argb`, `set_uuid` und `set_timestamp`.
+
 Sobald die Gegenstandsregistrierungen verfügbar sind, liest `settings.get_item(ctx, "reward")` einen vollständigen Stapel aus einer SNBT-Zeichenkette. `settings.set_item(ctx, "reward", item)` prüft vor der Änderung der Momentaufnahme, ob der Stapel nach dem Schreiben und erneuten Lesen erhalten bleibt. Beide Aufrufe verwenden die Gegenstandsprüfungen des Hosts und begrenzen den SNBT-Text auf 2 MiB. Das Inventar bleibt unverändert.
 
 Fehlt die Einstellung für den Gegenstand, ergibt das Lesen `none`. Fehler vom Typ `String` nennen den Pfad und den Grund, warum das Einlesen oder Prüfen scheiterte. Die Obergrenze von 64 verschachtelten Containern gilt für den gesamten Stapel einschließlich Wurzel und Komponenten.
@@ -258,6 +293,113 @@ fn set_reward_count(ctx: RegionCtx, settings: mut Section, path: String, count: 
     var item = try settings.get_item(ctx, path) else return
     item.set_amount(count)
     try settings.set_item(ctx, path, item)
+}
+```
+
+`get_text` liest eine Textkomponente aus einer SNBT-Zeichenkette, geschrieben wie bei `/tellraw`. `set_text` speichert eine Komponente vollständig, auch mit ihren Klick- und Hover-Aktionen. In beiden Fällen prüft der Host, ob es eine Komponente ist, und es gelten die Grenzen für Stapel. Das Ergebnis ist NBT für Aufrufe wie `player_send`. Reiner Text braucht eigene Anführungszeichen, wie `goodbye` zeigt. Für [Markup](calling-the-host.md#ids-and-text) wie `<gold>Hello` liest du eine Zeichenkette und übergibst sie an `Text.parse`.
+
+```toml
+welcome = '{text:"Welcome back",color:"gold",hover_event:{action:"show_text",value:"Type /help"}}'
+goodbye = '"See you soon"'
+starter = ['{id:"minecraft:bread",count:16}', '{id:"minecraft:stone_pickaxe"}']
+```
+
+`get_items` und `get_texts` lesen ein Array solcher Zeichenketten, `set_items` und `set_texts` schreiben eines. Schon ein ungültiger Eintrag lässt den ganzen Aufruf scheitern. Der Fehler nennt ihn, zum Beispiel `starter[1]` für den zweiten. `sections(path)` liefert jede Tabelle aus einem Array von Tabellen als Abschnitt, und `set_sections` schreibt sie ohne ihre Standardwerte zurück.
+
+`copy_to(mut target, replace)` übernimmt die Werte eines Abschnitts Tabelle für Tabelle in einen anderen. Bei `false` behält das Ziel seine Werte, bei `true` haben die kopierten Vorrang. Eine Einstellung mit Typ wird immer als Ganzes behalten oder ersetzt. Standardwerte werden nicht kopiert. Sollen sie ausdrücklich gesetzt werden, kopiere den Abschnitt, den `get_defaults()` liefert.
+
+Für einen gespeicherten Datensatz oder eine Nachricht liefert `snapshot()` einen `SectionSnapshot` der gesetzten Werte. Der Aufruf schlägt fehl, wenn ein Wert in TOML nicht erhalten bliebe, etwa der 30. Februar, und der Datensatz bleibt unverändert. `section()` gibt die Werte zum Lesen und Bearbeiten zurück, ohne ihre Standardwerte. Hier hat die Auswahl jedes Spielers Vorrang vor den Einstellungen in der Datei.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.attrs.{Owner, save}
+import calcite.configuration.{Section, SectionSnapshot}
+
+@save(per: Owner.Player)
+pub struct Preferences {
+    pub chosen: SectionSnapshot = SectionSnapshot {}
+}
+
+fn preferences(ctx: RegionCtx, player: Player) -> Section ! AbiError {
+    let saved = try Preferences.of(ctx, player)
+    var settings = saved.chosen.section()
+    settings.set_defaults(try Section.read(ctx))
+    return settings
+}
+
+fn choose(ctx: RegionCtx, player: Player, settings: Section) ! AbiError {
+    let ok(chosen) = settings.snapshot() else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    try Preferences { chosen: chosen }.put(ctx, player)
+}
+```
+
+## Einstellungen mit Typ {#typed-settings}
+
+Kann eine Einstellung Verschiedenes enthalten, speichere den Typ mit. `set_typed` schreibt eine Tabelle mit dem Namen ihres Typs, und `typed` liest einen Wert nur als diesen Typ. Steht in der Datei ein anderer Typ oder nichts, erhältst du den Standardwert, sofern er den richtigen Typ hat, sonst `none`. `typed_or(path, fallback)` verwendet den angegebenen Ersatzwert anstelle des konfigurierten Standardwerts. Ein Wert wird immer als Ganzes übernommen, Standardwerte ergänzen also keine einzelnen Felder. `write_defaults` tut das weiterhin, denn es schreibt jeden Schlüssel, der in der Datei fehlt. Stimmt `type`, aber ein Feld ist ungültig, gibt es einen Fehler.
+
+| Typ | `type` in der Datei | Felder |
+| --- | --- | --- |
+| `SavedLocation` | `location` | `x`, `y` und `z`, bei Bedarf auch `world`, `yaw` und `pitch` |
+| `Direction` | `direction` | `yaw` und `pitch` |
+| `Vec3` | `vector` | `x`, `y` und `z` |
+| `Color` | `color` | `argb` |
+| `PlayerRef` | `player` | `uuid` |
+| `SavedItem` | `item` | `snbt` |
+
+```toml
+[arena.exit]
+type = "location"
+world = ""
+x = 0.5
+y = 64
+z = -8.5
+yaw = 90
+
+[arena.owner]
+type = "player"
+uuid = "069a79f4-44e9-4726-a5be-fca90e38aaf5"
+```
+
+`capture(ctx, value)` erstellt eine `SavedLocation`, eine `PlayerRef` oder ein `SavedItem`, und `resolve(ctx)` findet das Original wieder: eine geladene Welt, einen Spieler, den der Server schon gesehen hat, oder einen Gegenstand aus den Registrierungen. Ist es nicht vorhanden, schlägt `resolve` fehl. `Direction.toward(vector)` und `vector()` wandeln Vektoren und Richtungen ineinander um. Ein leeres `world` bedeutet keine Welt, deshalb wird die Position oben mit der Welt 0 aufgelöst. Lass die Zeile stehen, denn `write_defaults` ergänzt ein fehlendes `world` aus dem Standardwert. Das Beispiel setzt die Position in die Welt der Arena.
+
+```calx
+import calcite.{AbiError, Location, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{SavedLocation, Section}
+
+fn arena_exit(ctx: RegionCtx, settings: Section, arena: Location) -> Location ! AbiError {
+    let ok(saved) = settings.typed<SavedLocation>("arena.exit") else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    let place = saved else return arena
+    var at = try place.resolve(ctx)
+    if at.world == 0 { at.world = arena.world }
+    return at
+}
+```
+
+Für einen eigenen Typ implementierst du `Setting` mit einem Namen, der mit der ID deines Plugins beginnt. Die Umwandlung schreibt `@toml` aus `std.toml`. `set_typed` liest die Tabelle zur Kontrolle wieder ein und schlägt fehl, wenn etwas verloren ging.
+
+```calx
+import calcite.configuration.{Setting}
+import std.toml.{Toml, toml}
+
+@toml
+pub struct Kit {
+    pub cooldown: i64 = 300
+    pub items: List<String> = []
+}
+
+impl Setting for Kit {
+    const TYPE = "kits:kit"
+
+    fn to_setting(self) -> Toml ! String {
+        return self.to_toml()
+    }
+
+    fn from_setting(value: Toml, path: String) -> Kit ! String {
+        return match Kit.from_toml_at(value, path) {
+            ok(kit) => kit,
+            err(e) => fail e.message,
+        }
+    }
 }
 ```
 

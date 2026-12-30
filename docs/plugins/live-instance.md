@@ -548,6 +548,8 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
 
 `amount` is what arrived. `unconfirmed` is what neither end answers for: where the target's plugin fails, it may have stored the resource, so it isn't put back, which could double it. The resource is lost where taking it used up nearly all the time the hang watchdog leaves, since then neither end can be asked again. That's likeliest in `start` or with a low `crash-hang-seconds`. It gives `conflict` where another plugin guards either end, before anything moves. Simulating alone doesn't see a guard, so ask `guarded` where you use `extract` and `insert` yourself. `calcite.energy` does the same for energy in the shape of Team Reborn Energy.
 
+`slot(n)` narrows a storage down to one of its slots or tanks, counted from 0 as `views` lists them: `tank.slot(1).move_to(...)`. Without `calcite.transfer` that's `live_storage_slot_move`. Its owner answers `storage_slot_move` too for that, or the byte 0 where its storage has no slots to reach. Then it's `unsupported`, as it is when simulating where the owner doesn't answer at all. What the target doesn't take after all goes back into the same slot, so where nothing can be put into that slot, it stays `unconfirmed`.
+
 ## Menus
 
 `live_menu_open(player, menu, title)` opens a menu and gives its window number. `menu` is any menu type: vanilla's, such as `generic_9x1` from `REGISTRY_MENU`, works for every client. A type of the plugin's own needs a client with the mod, and is `unsupported` for others. With an empty title the server sends nothing, for a plugin that opens the screen with a payload of its own.
@@ -839,7 +841,7 @@ Most of these came up while the Create mod was made into a plugin.
 
 ## Testing
 
-A live instance needs a server with worlds, so [a test of the host alone](testing.md) isn't enough. Start a test server on a world folder of its own, never on one you care about, and check through commands: `/setblock`, `/data get block`, `/execute if block`, `/tick step` and `/forceload`. What `data get block` shows is what's saved, so it also tests `block_entity_read`.
+A live instance needs a server with worlds, so [a test of the host alone](testing.md#test-the-host-alone) isn't enough. Start a test server on a world folder of its own, never on one you care about, and check through commands: `/setblock`, `/data get block`, `/execute if block`, `/tick step` and `/forceload`. What `data get block` shows is what's saved, so it also tests `block_entity_read`.
 
 Tests worth having for each block entity:
 

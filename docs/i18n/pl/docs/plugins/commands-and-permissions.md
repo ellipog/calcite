@@ -104,6 +104,43 @@ Atrybut `@command` generuje kod odczytujący argumenty. Jeśli wtyczka sama reje
 
 Jeśli pominięto argument, funkcje pomocnicze z prefiksem `arg_` zwracają `none`. Jeśli nie da się odczytać argumentu jako wartości oczekiwanego typu, zgłaszają błąd typu `Text`.
 
+### Wybór parsera {#choosing-a-parser}
+
+W `@command` ustaw `parsers`, aby wybrać parser według nazwy parametru. Pary `name=parser` oddziel przecinkami. Każdy parametr podaj najwyżej raz i użyj typu z tabeli. Aliasy korzystają z tych samych parserów.
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{DoubleRange, IntRange, Text}
+
+@plugin(id: "surveyor")
+pub struct Surveyor {
+    measure: Measure
+}
+
+@command("measure", aliases: "sample", parsers: "delay=time, levels=int_range, size=float_range, anchor=entity_anchor")
+pub fn measure(_ctx: GlobalCtx, delay: i32, levels: IntRange, size: DoubleRange, anchor: String = "feet") -> Text {
+    return Text.plain("{delay} ticks {levels.contains(4)} {size.contains(1.125)} {anchor}")
+}
+```
+
+Polecenie `/measure 1.25s 2..4 1..2 eyes` zwraca `25 ticks true true eyes`. Wywołanie przez alias `/sample 0 4 ..1.125` używa domyślnej wartości `feet`.
+
+| Typ | Parser | Dane wejściowe i wynik |
+| --- | --- | --- |
+| `i32` | `time` | Ticki z przyrostkiem `t` lub bez przyrostka, sekundy z `s` (20 ticków) i dni z `d` (24000 ticków). |
+| `IntRange` | `int_range` | Przedział liczb całkowitych z włączonymi końcami typu `i32?`. |
+| `DoubleRange` | `float_range` | Przedział liczb dziesiętnych z włączonymi końcami typu `f64?`. |
+| `String` | `entity_anchor` | `feet`, `eyes` |
+| `String` | `heightmap` | `world_surface`, `ocean_floor`, `motion_blocking`, `motion_blocking_no_leaves` |
+| `String` | `template_mirror` | `none`, `left_right`, `front_back` |
+| `String` | `template_rotation` | `none`, `clockwise_90`, `180`, `counterclockwise_90` |
+| `String` | `objective_criteria` | Kryterium takie jak `dummy` lub prawidłowa statystyka, np. `minecraft.mined:minecraft.stone`. |
+| `i32` | `team_color` | Nazwy kolorów według identyfikatora od 0 do 15 (`black`, `dark_blue`, `dark_green`, `dark_aqua`, `dark_red`, `dark_purple`, `gold`, `gray`, `dark_gray`, `blue`, `green`, `aqua`, `red`, `light_purple`, `yellow`, `white`) |
+| `i32` | `scoreboard_slot` | `list` zwraca 0, `sidebar` 1, a `below_name` 2. Dla `sidebar.team.<color>` dodaj 3 do identyfikatora koloru. `sidebar.team.gold` zwraca 9. |
+
+W `CommandInput.args` typom `i32` i `String` odpowiadają `Tag.Int` i `Tag.String`. Przedział to `Tag.Compound` z polami `min` i `max` typu `Tag.Int` dla liczb całkowitych lub `Tag.Double` dla liczb dziesiętnych. Pojedyncza wartość określa oba końce. Zapis `2..` pomija górną granicę, a `..4` dolną. Pominięta granica ma wartość `none`. Brak obu granic lub odwrotna kolejność powoduje błąd.
+
 ### Specyfikacja polecenia {#the-spec}
 
 Użyj złożonego znacznika NBT, aby precyzyjnie określić reguły argumentów, takie jak zakres liczb.
@@ -125,11 +162,12 @@ Użyj złożonego znacznika NBT, aby precyzyjnie określić reguły argumentów,
 
 Jeśli wywołanie polecenia zwróci `COMMAND_ANSWER_UNKNOWN`, oznacza to, że dla nadawcy takie polecenie nie istnieje. Otrzyma on standardową odpowiedź serwera na nieznane polecenie.
 
-Każdy argument ma pola `name` (nazwa) i `parser` (parser) oraz opcjonalne pole `props` (właściwości). Po ustawieniu `suggest: "ask_server"` podpowiedzi dostarcza wtyczka. Dostępne są parsery z podstawowej wersji gry, czyli `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `pattern`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` i `word`.
+Każdy argument ma pola `name` (nazwa) i `parser` (parser) oraz opcjonalne pole `props` (właściwości). Po ustawieniu `suggest: "ask_server"` podpowiedzi dostarcza wtyczka. Dostępne są parsery z podstawowej wersji gry, czyli `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `entity_anchor`, `float`, `float_range`, `game_profile`, `gamemode`, `greedy_string`, `heightmap`, `hex_color`, `int_range`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `objective_criteria`, `pattern`, `quoted_string`, `resource`, `resource_location`, `rotation`, `scoreboard_slot`, `swizzle`, `team`, `team_color`, `template_mirror`, `template_rotation`, `time`, `uuid`, `vec2`, `vec3` i `word`.
 
 Zawartość pola `props` zależy od parsera.
 
 - Parsery `integer`, `long`, `float` i `double` przyjmują wartości `min` i `max` tego samego typu co odczytywana liczba. Obie wartości muszą być skończone, a `min` nie może przekraczać `max`. Klient odrzuca liczbę spoza tego zakresu przed wysłaniem jej na serwer.
+- `time` przelicza czas na ticki i zaokrągla do najbliższej liczby całkowitej. Przy równych odległościach wybiera większą liczbę. Następnie sprawdza granice `min` i `max` w `props`. Obie należą do przedziału i mają typ `i32` ze znakiem. Muszą się mieścić w zakresie `-2147483648..2147483647`. Domyślny zakres to `0..2147483647`. Aby dopuścić od −20 do 200 ticków, zaimportuj `time_arg` z `calcite.kit` i przekaż `[time_arg("delay", -20, some(200))]` jako `args` do `command_spec`.
 - Parser `entity` przyjmuje dwa pola jednobajtowe, `single` (tylko jedno dopasowanie) i `players` (tylko gracze).
 - Parser `resource` przyjmuje pole `registry` wskazujące rejestr, w którym musi występować identyfikator.
 - `pattern` sprawdza `props.pattern` po stronie klienta i serwera. Opcjonalne `props.error` przyjmuje tekst ze znacznikami do 256 bajtów w UTF-8. Funkcja SDK `pattern_arg(name, pattern, error, ask_server)` przyjmuje `Text` lub `none` i domyślnie nie prosi o podpowiedzi. Klient i serwer pokazują `props.error`, gdy nic nie pasuje na początku argumentu. Jeśli pasuje tylko pierwsza część, jak w `vault:main!`, pokazują komunikat Minecrafta o brakującej spacji. Odczytaj dopasowanie przez `arg_text` lub przekształć je przez `arg_parsed<T>`. Odpowiedz na żądania podpowiedzi przed analizą niepełnych danych.

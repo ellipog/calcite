@@ -89,6 +89,7 @@ import worldgen.structure_world.{DEBUG_GEN_DEPTH, DEBUG_GEN_MIN_Y, DEBUG_GEN_SEA
 import worldgen.debug_gen.{place_debug}
 import worldgen.structures.{BlockSpreadCache, Config as StructureConfig, RingSearch, RingVisit, Rings, StructureState, Structures, create_structures, create_structures_in_block, generate, monument_again, prepare_block_spread, ring_search, start_tag_at}
 import worldgen.survive.{Env}
+import worldgen.temperature.{Temperatures}
 import worldgen.template.{Bounds, Processor, Settings, Template, TemplateAsk, TemplateService, Templates, place_in_world}
 import worldgen.noise.{Volume}
 import worldgen.terrain.{Filled, Shape, SharedSurfaceLevels, SurfaceLevels, air_filled, clamped, could_be_given, fill_given, fill_noise_with_program, padded, precompile_shape, read_shape, replacement_aquifer_program, reprime_wg_heightmaps, same_fill}
@@ -1094,6 +1095,125 @@ impl Job {
             _ => some(self.copy()),
         }
     }
+}
+
+// The part of a running level a placement sees. Its random is independent
+// of the one lent by the level and starts at the middle chunk's corner.
+struct PlaceRegion {
+    min_y: i32
+    height: i32
+    zoom_seed: i64
+    seed: i64
+    sea: i32
+    random: AnyPositional
+}
+
+impl PlaceRegion {
+    fn around(self, cx: i32, cz: i32, reach: i32, chunks: own List<RegionChunk>, biomes: own List<List<i32>>, plan: own List<i32>, shulker_lids: own OpenHashMap<i64, (bool, f32)>, open_counts: own OpenHashMap<i64, i32>, songs: own Songs, moving_pistons: own OpenHashMap<i64, (List<(u32, f64, f64, f64)>?, bool)>, tnt_explodes: bool) -> Region {
+        let zoom = Zoom { chunk_x: cx, chunk_z: cz, min_y: self.min_y, height: self.height, seed: self.zoom_seed, chunks: share_chunks(biomes) }
+        let region_random = self.random.at(cx * 16, 0, cz * 16)
+        var r = Region.around(cx, cz, chunks, zoom, self.seed, self.sea, region_random)
+        r.chunk_reach = reach
+        r.journal = some(List<Placing>())
+        r.drop_plan = plan
+        r.shulker_lids = shulker_lids
+        r.open_counts = open_counts
+        r.songs = songs
+        r.moving_pistons = moving_pistons
+        r.tnt_explodes = tnt_explodes
+        return r
+    }
+}
+
+impl Worker {
+    fn place_region(self) -> PlaceRegion {
+        return PlaceRegion { min_y: self.w.level_min, height: self.w.level_height, zoom_seed: self.w.biomes.seed, seed: self.seed, sea: self.w.sea_level(), random: self.w.functions.value.random_factory(String("minecraft:worldgen_region_random")) }
+    }
+
+    // Nothing here keeps the terrain, the worker, its templates or its block
+    // tables alive. Changed packs and plugin generators use the normal worker.
+    pub fn trees(self) -> IdleTrees? {
+        if self.setup.value.data == none or not self.zip.value.is_one_archive() or self.setup.value.terrain_hook != none or self.setup.value.features != none or self.setup.value.templates != none or self.setup.value.custom_blocks != none { return none }
+        if not self.g.catalog.value.templates.logged.is_empty() or not self.w.logged.is_empty() { return none }
+        let trees = self.g.catalog.value.trees()
+        if trees.features.is_empty() { return none }
+        return some(IdleTrees { area: self.place_region(), ctx: self.g.env.ctx, depth: self.g.env.gen_depth, temps: self.g.temps.copy(), catalog: trees, file: self.zip.value.archive_path() })
+    }
+}
+
+/// A dimension's named trees between bursts of generation. Only a placement
+/// needs the block tables and the lookup tables built from them.
+pub struct IdleTrees {
+    area: PlaceRegion
+    ctx: GenContext
+    depth: i32
+    temps: Temperatures
+    catalog: Catalog
+    pub file: String?
+    active: Gen? = none
+}
+
+impl IdleTrees {
+    pub fn awake(self) -> bool { return self.active != none }
+    pub fn release(mut self) { self.active = none }
+
+    pub fn index(self, job: PlaceJob) -> usize? {
+        let Placement.Feature(value) = job.what else return none
+        return self.catalog.named_tree(value)
+    }
+
+    pub fn wake(mut self, setup: GenSetup) -> bool {
+        let ok(facts) = setup.block_facts() else return false
+        let env = Env { facts: facts, ctx: self.ctx, sky_light: setup.sky_light, gen_depth: self.depth, lang: setup.lang.copy() }
+        self.active = some(Gen.new(env, self.catalog.copy(), Decoration.empty(), self.temps.copy()))
+        return true
+    }
+
+    pub fn place(self, fi: usize, job: own PlaceJob) -> PlaceBack {
+        let PlaceJob { x: x, y: y, z: z, cx: cx, cz: cz, reach: reach, chunks: chunks, biomes: biomes, random: given, live: live, drop_plan: plan, shulker_lids: shulker_lids, open_counts: open_counts, songs: songs, moving_pistons: moving_pistons, tnt_explodes: tnt_explodes, .. } = job
+        var r = self.area.around(cx, cz, reach, chunks, biomes, plan, shulker_lids, open_counts, songs, moving_pistons, tnt_explodes)
+        var random = given
+        var problems = List<String>()
+        var thrown: Thrown? = none
+        var placed = false
+        if let g = self.active {
+            match place_feature(g, mut r, mut random, fi, x, y, z) {
+                ok(p) => placed = p,
+                err(t) => caught(t, "Couldn't place a feature at {x}, {y}, {z}", mut problems, mut thrown),
+            }
+        }
+        // A beehive's bees are block entity data. The tree creates no live mobs.
+        let numbered = if let l = live { some((l.ids, l.seeds)) } else { none }
+        return placement_back(r, placed, random, problems, thrown, none, numbered)
+    }
+}
+
+fn placement_back(region: own Region, placed: bool, random: own TapedRandom, problems: own List<String>, thrown: own Thrown?, start_back: own Start?, before: (IdBlock, Seeds)?) -> PlaceBack {
+    var r = region
+    var done = List<Placing>()
+    for p in r.journal.take() ?? List<Placing>() {
+        match p {
+            Placing.Data(bx, by, bz) => {
+                if let tag = r.block_entity_tag(bx, by, bz) {
+                    done.push(Placing.Loaded(bx, by, bz, tag))
+                }
+            },
+            _ => done.push(p.copy()),
+        }
+    }
+    var wg_read = List<(usize, bool, bool)>()
+    for i in 0..r.chunks.len() {
+        if r.chunks[i].surface_wg_read or r.chunks[i].floor_wg_read {
+            wg_read.push((i, r.chunks[i].surface_wg_read, r.chunks[i].floor_wg_read))
+        }
+    }
+    // How far its entities numbered the server's IDs and seeds, for the next placing to go on
+    // from (CAL-1303).
+    var numbered = before
+    if let mobs = r.mobs.take() {
+        numbered = mobs.live_numbered()
+    }
+    return PlaceBack { placed: placed, done: done, random: random, problems: problems, start: start_back, wg_read: wg_read, logged: r.logged.copy(), thrown: thrown, numbered: numbered }
 }
 
 impl Worker {
@@ -2859,18 +2979,7 @@ impl Worker {
             },
             _ => {},
         }
-        let zoom = Zoom { chunk_x: cx, chunk_z: cz, min_y: self.w.level_min, height: self.w.level_height, seed: self.w.biomes.seed, chunks: share_chunks(biomes) }
-        var region_hash = self.w.functions.value.positional().from_hash_of(String("minecraft:worldgen_region_random"))
-        let region_random = region_hash.fork_positional().at(cx * 16, 0, cz * 16)
-        var r = Region.around(cx, cz, chunks, zoom, self.seed, self.w.sea_level(), region_random)
-        r.chunk_reach = reach
-        r.journal = some(List<Placing>())
-        r.drop_plan = plan
-        r.shulker_lids = shulker_lids
-        r.open_counts = open_counts
-        r.songs = songs
-        r.moving_pistons = moving_pistons
-        r.tnt_explodes = tnt_explodes
+        var r = self.place_region().around(cx, cz, reach, chunks, biomes, plan, shulker_lids, open_counts, songs, moving_pistons, tnt_explodes)
         // Its structures' mobs made and finalized as they're placed, from the level's random,
         // at the level's difficulty where each is (CAL-368).
         if let l = live {
@@ -2959,30 +3068,9 @@ impl Worker {
             },
             Placement.Bounds(_) => {},
         }
-        var done = List<Placing>()
-        for p in r.journal.take() ?? List<Placing>() {
-            match p {
-                Placing.Data(bx, by, bz) => {
-                    if let tag = r.block_entity_tag(bx, by, bz) {
-                        done.push(Placing.Loaded(bx, by, bz, tag))
-                    }
-                },
-                _ => done.push(p.copy()),
-            }
-        }
-        var wg_read = List<(usize, bool, bool)>()
-        for i in 0..r.chunks.len() {
-            if r.chunks[i].surface_wg_read or r.chunks[i].floor_wg_read {
-                wg_read.push((i, r.chunks[i].surface_wg_read, r.chunks[i].floor_wg_read))
-            }
-        }
-        // How far its entities numbered the server's IDs and seeds, for the next placing to go on
-        // from (CAL-1303).
-        var numbered: (IdBlock, Seeds)? = none
-        if let mobs = r.mobs.take() {
-            numbered = mobs.live_numbered()
-        }
-        return PlaceBack { placed: placed, done: done, random: random, problems: problems, start: start_back, wg_read: wg_read, logged: r.logged.copy(), thrown: thrown, numbered: numbered, random_after: random_after }
+        var back = placement_back(r, placed, random, problems, thrown, start_back, none)
+        back.random_after = random_after
+        return back
     }
 
     // `JigsawPlacement.generateJigsaw`'s pieces, before they're placed (CAL-362): `addPieces` from
