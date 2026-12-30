@@ -521,9 +521,9 @@ pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! 
 
 ### 目的とスコア {#objectives-and-scores}
 
-永続化されるメインのスコアボードには、`live` 権限のあるネイティブの `LiveCtx` から `calcite.live_scores` でアクセスします。`LiveObjective.read` はスナップショットを返します。`score` は一つのエントリーだけを読み取り、スコアがなければ `none` を返します。変更後は読み直してください。正の整数 `serial` は今回のサーバー起動中だけ有効です。目的がなければ `not_found`、同名の別の目的に置き換わっていれば `conflict` を返します。
+永続化されるメインのスコアボードには、`live` 権限のあるネイティブの `LiveCtx` から `calcite.live_scores` でアクセスします。`LiveObjective.named` はスナップショットを返し、その `key` で目的とスコアを読み書きします。`score` は一つのエントリーだけを読み取り、スコアがなければ `none` を返します。変更後は読み直してください。正の整数 `serial` は今回のサーバー起動中だけ有効です。目的がなければ `not_found`、同名の別の目的に置き換わっていれば `conflict` を返します。
 
-この例は書き込み可能な目的 `points` の数値を非表示にします。`some(0)` は既存の 0 に一致します。`none` はスコアが存在しないことを条件に、`value` で新規作成します。すでに空欄なら false を返します。
+この例は書き込み可能な目的 `points` の数値を非表示にします。`edit_score` は先に数値を比較し、`create_score` はスコアが存在しないことを条件に新規作成します。すでに空欄なら false を返します。
 
 ```calx
 import calcite.{AbiError, LiveCtx}
@@ -531,22 +531,20 @@ import calcite.live_scores.{LiveObjective, ScoreEdit}
 import calcite.scoreboards.{ScoreFormat}
 
 pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
-    let objective = try LiveObjective.read(ctx, "points")
-    let score = try objective.score(ctx, holder)
-    var edit = ScoreEdit { format: some(ScoreFormat.Blank) }
-    if let current = score {
-        return try objective.edit_score(ctx, holder, some(current.value), edit)
+    let points = (try LiveObjective.named(ctx, "points")).key
+    let blank = ScoreEdit { format: some(ScoreFormat.Blank) }
+    if let current = try points.score(ctx, holder) {
+        return try points.edit_score(ctx, holder, current.value, blank)
     }
-    edit.value = some(0)
-    return try objective.edit_score(ctx, holder, none, edit)
+    return try points.create_score(ctx, holder, 0, blank)
 }
 ```
 
-`edit` は `ObjectiveEdit` を、`edit_score` は `ScoreEdit` を受け取ります。どちらも先に編集内容全体を検証し、変更があった場合だけ true を返します。変更は直ちに反映され、同じコールバックの後続処理でエラーが起きても残ります。省略したフィールドの値は変わりません。追跡中の目的やスコアの編集では、更新通知は 1 回につき最大 1 件です。`reset` はスコアを一つ削除し、なければ false を返します。`expected` と比較するのは数値だけです。値が一致しない場合や、読み取り専用の値を書き換えるか削除する場合は `conflict` を返します。既存のスコアのラベルと数値形式は編集できます。新しいスコアはロックされています。表示を編集しても `/trigger` のロック状態は変わりません。
+`edit` は `ObjectiveEdit` を、`edit_score` と `create_score` は `ScoreEdit` を受け取ります。どちらも先に編集内容全体を検証し、変更があった場合だけ true を返します。変更は直ちに反映され、同じコールバックの後続処理でエラーが起きても残ります。省略したフィールドの値は変わりません。追跡中の目的やスコアの編集では、更新通知は 1 回につき最大 1 件です。`reset` はスコアを一つ削除し、なければ false を返します。`expected` と比較するのは数値だけです。値が一致しない場合や、読み取り専用の値を書き換える場合は `conflict` を返します。読み取り専用のスコアも `/scoreboard players reset` と同じように削除できます。新しいスコアには、指定しない限りラベルがありません。`auto_update` が有効な目的では、コマンド、トリガー、基準によってスコアが変わると、ラベルが対象の表示名になります。既存のスコアのラベルと数値形式は編集できます。新しいスコアはロックされています。表示を編集しても `/trigger` のロック状態は変わりません。
 
-低レベルの呼び出しでは無名の NBT 複合タグを使います。スコアがなければ 0 バイトを返します。`serial`、`value`、`expected` は `Int` です。`criterion` は文字列です。`slots` は表示スロット名を ID 順に並べたリストです。`hearts`、`auto_update`、`read_only`、`locked` は 0 または 1 の `Byte` フラグです。`title` と `label` は保存形式のテキストコンポーネントです。`format` の `type` は `minecraft:blank`、`value` にコンポーネントを持つ `minecraft:fixed`、またはスタイルのフィールドを持つ `minecraft:styled` です。
+低レベルの呼び出しでは無名の NBT 複合タグを使います。スコアがなければ 0 バイトを返します。`serial`、`value`、`expected` は `Int` です。`criterion` は文字列です。`slots` は表示スロット名を ID 順に並べたリストです。`hearts`、`auto_update`、`read_only`、`locked` は 0 または 1 の `Byte` フラグです。`title` と `label` は保存形式のテキストコンポーネントです。`format` の `type` は `minecraft:blank`、`value` にコンポーネントを持つ `minecraft:fixed`、またはスタイルのフィールドを持つ `minecraft:styled` です。後のバージョンでフィールド、スロット、形式が増えることがあります。SDK が知らない形式は `other_format` で受け取れます。
 
-`clear_label` または `clear_format` に `Byte` の 1 を指定し、対応する設定フィールドは省略します。空の編集、未知または重複したキー、矛盾するフィールド、型の誤りは `bad_argument` になります。目的とエントリーの名前はそれぞれ空にできず、UTF-16 で 32,767 符号単位、修正 UTF-8 で 65,535 バイトまでです。NBT の応答や編集が 256 KiB を超えると `budget_exceeded` になります。
+`clear_label` または `clear_format` に `Byte` の 1 を指定し、対応する設定フィールドは省略します。空の編集、未知または重複したキー、矛盾するフィールド、型の誤りは `bad_argument` になります。目的とエントリーの名前はそれぞれ空にできず、UTF-16 で 32,767 符号単位、修正 UTF-8 で 65,535 バイトまでです。NBT の応答や編集が 256 KiB を超えるか、64 階層より深くなると `budget_exceeded` になります。
 
 ### 地図の印 {#marks-on-maps}
 

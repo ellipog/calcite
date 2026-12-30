@@ -2891,7 +2891,7 @@ int32_t calcite_v1_live_objective(uint64_t ctx, const uint8_t* objective_ptr, si
 | --- | --- | --- |
 | `objective` | `str` | Der Name des Ziels. |
 
-Ergebnis: `bytes`. Ein namenloser NBT-Verbund mit `serial`, `criterion`, `title`, `hearts`, `auto_update`, `read_only`, `slots` und optional `format`.
+Ergebnis: `bytes`. Ein namenloser NBT-Verbund mit `serial`, `criterion`, `title`, `hearts`, `auto_update`, `read_only`, `slots` und optional `format`. Die Anleitung zur Live-Instanz nennt Typen und Grenzen. Spätere Versionen können Felder, Plätze und Formate hinzufügen.
 
 ## live_objective_edit
 
@@ -2956,7 +2956,7 @@ Gibt 1 für ja und 0 für nein zurück.
 
 ## live_score_reset
 
-Entfernt einen beschreibbaren Punktestand, wenn der Wert noch übereinstimmt. Gibt bei fehlendem Punktestand false zurück. Ein abweichender oder schreibgeschützter Wert ergibt `conflict`.
+Entfernt einen Punktestand, wenn der Wert noch übereinstimmt, auch einen schreibgeschützten. Gibt bei fehlendem Punktestand false zurück. Ein abweichender Wert ergibt `conflict`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

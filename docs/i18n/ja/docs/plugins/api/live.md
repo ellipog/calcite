@@ -2891,7 +2891,7 @@ int32_t calcite_v1_live_objective(uint64_t ctx, const uint8_t* objective_ptr, si
 | --- | --- | --- |
 | `objective` | `str` | 目的の名前。 |
 
-結果: `bytes`. `serial`、`criterion`、`title`、`hearts`、`auto_update`、`read_only`、`slots` と任意の `format` を含む無名の NBT 複合タグ。
+結果: `bytes`. `serial`、`criterion`、`title`、`hearts`、`auto_update`、`read_only`、`slots` と任意の `format` を含む無名の NBT 複合タグ。型と上限はライブインスタンスのガイドにあります。後のバージョンでフィールド、スロット、形式が増えることがあります。
 
 ## live_objective_edit
 
@@ -2956,7 +2956,7 @@ int32_t calcite_v1_live_score_edit(uint64_t ctx, const uint8_t* objective_ptr, s
 
 ## live_score_reset
 
-値が引き続き一致する場合に書き込み可能なスコアを一つ削除します。スコアがなければ false、値が異なるか読み取り専用なら `conflict` を返します。
+値が引き続き一致する場合に、読み取り専用のものも含めてスコアを一つ削除します。スコアがなければ false、値が異なれば `conflict` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |

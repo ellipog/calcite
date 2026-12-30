@@ -2891,7 +2891,7 @@ int32_t calcite_v1_live_objective(uint64_t ctx, const uint8_t* objective_ptr, si
 | --- | --- | --- |
 | `objective` | `str` | Nazwa celu. |
 
-Wynik: `bytes`. Bezimienny znacznik złożony NBT z polami `serial`, `criterion`, `title`, `hearts`, `auto_update`, `read_only`, `slots` i opcjonalnym polem `format`.
+Wynik: `bytes`. Bezimienny znacznik złożony NBT z polami `serial`, `criterion`, `title`, `hearts`, `auto_update`, `read_only`, `slots` i opcjonalnym polem `format`. Typy i limity opisuje poradnik o instancji live. Późniejsze wersje mogą dodać pola, miejsca i formaty.
 
 ## live_objective_edit
 
@@ -2956,7 +2956,7 @@ Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
 
 ## live_score_reset
 
-Usuwa jeden wynik, który można zapisywać, jeśli jego wartość nadal się zgadza. Zwraca false, gdy wyniku nie ma. Inna wartość lub wartość tylko do odczytu powoduje błąd `conflict`.
+Usuwa jeden wynik, jeśli jego wartość nadal się zgadza, także wynik tylko do odczytu. Zwraca false, gdy wyniku nie ma. Inna wartość powoduje błąd `conflict`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

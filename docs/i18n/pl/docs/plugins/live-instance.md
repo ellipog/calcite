@@ -521,9 +521,9 @@ Cząsteczki niszczonego bloku zobaczą wszyscy gracze w tym samym świecie oddal
 
 ### Cele i wyniki {#objectives-and-scores}
 
-We wtyczce natywnej z uprawnieniem `live` użyj `calcite.live_scores` w kontekście `LiveCtx`, aby pracować z główną tablicą wyników zapisywaną na serwerze. `LiveObjective.read` zwraca migawkę. `score` odczytuje tylko jeden wpis i zwraca `none`, gdy wyniku nie ma. Aby zobaczyć zmiany, odczytaj dane ponownie. Dodatni numer seryjny `serial` obowiązuje tylko podczas bieżącego uruchomienia serwera. Brak celu powoduje błąd `not_found`, a zastąpienie go innym celem o tej samej nazwie powoduje błąd `conflict`.
+We wtyczce natywnej z uprawnieniem `live` użyj `calcite.live_scores` w kontekście `LiveCtx`, aby pracować z główną tablicą wyników zapisywaną na serwerze. `LiveObjective.named` zwraca migawkę, a jej `key` odczytuje i zmienia cel oraz jego wyniki. `score` odczytuje tylko jeden wpis i zwraca `none`, gdy wyniku nie ma. Aby zobaczyć zmiany, odczytaj dane ponownie. Dodatni numer seryjny `serial` obowiązuje tylko podczas bieżącego uruchomienia serwera. Brak celu powoduje błąd `not_found`, a zastąpienie go innym celem o tej samej nazwie powoduje błąd `conflict`.
 
-Ten przykład ukrywa liczbę dla celu `points`, w którym można zapisywać wyniki. `some(0)` pasuje do istniejącego zera. `none` wymaga, by wynik jeszcze nie istniał, i tworzy go z wartością `value`. Jeśli liczba jest już ukryta, przykład zwraca false.
+Ten przykład ukrywa liczbę dla celu `points`, w którym można zapisywać wyniki. `edit_score` najpierw porównuje wartość, a `create_score` wymaga, by wynik jeszcze nie istniał. Jeśli liczba jest już ukryta, przykład zwraca false.
 
 ```calx
 import calcite.{AbiError, LiveCtx}
@@ -531,22 +531,20 @@ import calcite.live_scores.{LiveObjective, ScoreEdit}
 import calcite.scoreboards.{ScoreFormat}
 
 pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
-    let objective = try LiveObjective.read(ctx, "points")
-    let score = try objective.score(ctx, holder)
-    var edit = ScoreEdit { format: some(ScoreFormat.Blank) }
-    if let current = score {
-        return try objective.edit_score(ctx, holder, some(current.value), edit)
+    let points = (try LiveObjective.named(ctx, "points")).key
+    let blank = ScoreEdit { format: some(ScoreFormat.Blank) }
+    if let current = try points.score(ctx, holder) {
+        return try points.edit_score(ctx, holder, current.value, blank)
     }
-    edit.value = some(0)
-    return try objective.edit_score(ctx, holder, none, edit)
+    return try points.create_score(ctx, holder, 0, blank)
 }
 ```
 
-`edit` przyjmuje `ObjectiveEdit`, a `edit_score` przyjmuje `ScoreEdit`. Obie metody najpierw sprawdzają całą zmianę i zwracają true tylko wtedy, gdy coś się zmieniło. Zmiany obowiązują od razu i pozostają w mocy po późniejszym błędzie w tym samym wywołaniu zwrotnym. Pominięte pola zachowują swoje wartości. Każda zmiana śledzonego celu lub wyniku wysyła najwyżej jedną aktualizację. `reset` usuwa jeden wynik i zwraca false, gdy go nie ma. Z `expected` porównywana jest tylko wartość. Niezgodność lub próba zapisu albo usunięcia wartości tylko do odczytu powoduje błąd `conflict`. Nadal można zmieniać etykietę i format liczby dla istniejącego wyniku. Nowe wyniki są początkowo zablokowane. Zmiany wyglądu zachowują stan blokady `/trigger`.
+`edit` przyjmuje `ObjectiveEdit`, a `edit_score` i `create_score` przyjmują `ScoreEdit`. Wszystkie te metody najpierw sprawdzają całą zmianę i zwracają true tylko wtedy, gdy coś się zmieniło. Zmiany obowiązują od razu i pozostają w mocy po późniejszym błędzie w tym samym wywołaniu zwrotnym. Pominięte pola zachowują swoje wartości. Każda zmiana śledzonego celu lub wyniku wysyła najwyżej jedną aktualizację. `reset` usuwa jeden wynik i zwraca false, gdy go nie ma. Z `expected` porównywana jest tylko wartość. Niezgodność lub próba zapisu wartości tylko do odczytu powoduje błąd `conflict`. Wynik tylko do odczytu można usunąć, tak jak robi to `/scoreboard players reset`. Nowy wynik nie ma etykiety, jeśli jej nie podasz. W celu z `auto_update` etykieta staje się nazwą wyświetlaną, gdy polecenie, wyzwalacz lub kryterium zmieni wynik. Nadal można zmieniać etykietę i format liczby dla istniejącego wyniku. Nowe wyniki są początkowo zablokowane. Zmiany wyglądu zachowują stan blokady `/trigger`.
 
-Bezpośrednie wywołania używają bezimiennych znaczników złożonych NBT. Brak wyniku oznacza zero bajtów. Pola `serial`, `value` i `expected` mają typ `Int`. `criterion` jest napisem. `slots` zawiera nazwy miejsc wyświetlania w kolejności identyfikatorów. `hearts`, `auto_update`, `read_only` i `locked` to flagi typu `Byte` o wartości 0 lub 1. `title` i `label` są komponentami tekstowymi w formacie zapisu. Pole `type` w `format` przyjmuje `minecraft:blank`, `minecraft:fixed` z komponentem w `value` albo `minecraft:styled` z polami stylu.
+Bezpośrednie wywołania używają bezimiennych znaczników złożonych NBT. Brak wyniku oznacza zero bajtów. Pola `serial`, `value` i `expected` mają typ `Int`. `criterion` jest napisem. `slots` zawiera nazwy miejsc wyświetlania w kolejności identyfikatorów. `hearts`, `auto_update`, `read_only` i `locked` to flagi typu `Byte` o wartości 0 lub 1. `title` i `label` są komponentami tekstowymi w formacie zapisu. Pole `type` w `format` przyjmuje `minecraft:blank`, `minecraft:fixed` z komponentem w `value` albo `minecraft:styled` z polami stylu. Późniejsze wersje mogą dodać pola, miejsca i formaty. Format, którego SDK nie zna, znajdziesz w `other_format`.
 
-Ustaw `clear_label` lub `clear_format` na 1 typu `Byte` i pomiń odpowiadające mu pole. Puste zmiany, nieznane lub powtórzone klucze, sprzeczne pola i błędne typy powodują błąd `bad_argument`. Nazwy celu i wpisu muszą być niepuste. Każda może zajmować najwyżej 32 767 jednostek kodowych UTF-16 i 65 535 bajtów w zmodyfikowanym UTF-8. Odpowiedź lub zmiana NBT większa niż 256 KiB powoduje błąd `budget_exceeded`.
+Ustaw `clear_label` lub `clear_format` na 1 typu `Byte` i pomiń odpowiadające mu pole. Puste zmiany, nieznane lub powtórzone klucze, sprzeczne pola i błędne typy powodują błąd `bad_argument`. Nazwy celu i wpisu muszą być niepuste. Każda może zajmować najwyżej 32 767 jednostek kodowych UTF-16 i 65 535 bajtów w zmodyfikowanym UTF-8. Odpowiedź lub zmiana NBT większa niż 256 KiB albo zagnieżdżona głębiej niż na 64 poziomy powoduje błąd `budget_exceeded`.
 
 ### Znaczniki na mapach {#marks-on-maps}
 

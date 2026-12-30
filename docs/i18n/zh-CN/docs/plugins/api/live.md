@@ -2891,7 +2891,7 @@ int32_t calcite_v1_live_objective(uint64_t ctx, const uint8_t* objective_ptr, si
 | --- | --- | --- |
 | `objective` | `str` | 目标的名称。 |
 
-结果： `bytes`. 未命名的 NBT 复合标签，包含 `serial`、`criterion`、`title`、`hearts`、`auto_update`、`read_only`、`slots` 和可选的 `format`。
+结果： `bytes`. 未命名的 NBT 复合标签，包含 `serial`、`criterion`、`title`、`hearts`、`auto_update`、`read_only`、`slots` 和可选的 `format`。类型和上限见 live 实例指南。以后的版本可能新增字段、显示槽和格式。
 
 ## live_objective_edit
 
@@ -2956,7 +2956,7 @@ int32_t calcite_v1_live_score_edit(uint64_t ctx, const uint8_t* objective_ptr, s
 
 ## live_score_reset
 
-仅在值仍匹配时移除一个可写分数。分数不存在时返回 false。值不符或只读时返回 `conflict`。
+仅在值仍匹配时移除一个分数，只读分数也可以移除。分数不存在时返回 false。值不符时返回 `conflict`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

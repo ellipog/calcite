@@ -521,9 +521,9 @@ Alle Spieler in derselben Welt, die weniger als 64 Blöcke entfernt sind, sehen 
 
 ### Ziele und Punktestände {#objectives-and-scores}
 
-Greife in einem nativen Plugin mit der Berechtigung `live` über `LiveCtx` und `calcite.live_scores` auf die dauerhaft gespeicherte Hauptanzeigetafel zu. `LiveObjective.read` liefert eine Momentaufnahme. `score` liest einen einzelnen Eintrag und liefert `none`, wenn der Punktestand fehlt. Lies nach Änderungen erneut. Die positive Seriennummer `serial` gilt nur bis zum nächsten Serverstart. Fehlt das Ziel, erhältst du `not_found`. Wurde es durch ein gleichnamiges Ziel ersetzt, erhältst du `conflict`.
+Greife in einem nativen Plugin mit der Berechtigung `live` über `LiveCtx` und `calcite.live_scores` auf die dauerhaft gespeicherte Hauptanzeigetafel zu. `LiveObjective.named` liefert eine Momentaufnahme, deren `key` das Ziel und seine Punktestände liest und ändert. `score` liest einen einzelnen Eintrag und liefert `none`, wenn der Punktestand fehlt. Lies nach Änderungen erneut. Die positive Seriennummer `serial` gilt nur bis zum nächsten Serverstart. Fehlt das Ziel, erhältst du `not_found`. Wurde es durch ein gleichnamiges Ziel ersetzt, erhältst du `conflict`.
 
-Dieses Beispiel blendet die Zahl für das beschreibbare Ziel `points` aus. `some(0)` passt zu einem vorhandenen Nullwert. `none` setzt voraus, dass der Punktestand fehlt, und legt ihn mit `value` an. Ist die Zahl bereits ausgeblendet, gibt das Beispiel false zurück.
+Dieses Beispiel blendet die Zahl für das beschreibbare Ziel `points` aus. `edit_score` vergleicht zuerst den Wert, und `create_score` setzt voraus, dass der Punktestand fehlt. Ist die Zahl bereits ausgeblendet, gibt das Beispiel false zurück.
 
 ```calx
 import calcite.{AbiError, LiveCtx}
@@ -531,22 +531,20 @@ import calcite.live_scores.{LiveObjective, ScoreEdit}
 import calcite.scoreboards.{ScoreFormat}
 
 pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
-    let objective = try LiveObjective.read(ctx, "points")
-    let score = try objective.score(ctx, holder)
-    var edit = ScoreEdit { format: some(ScoreFormat.Blank) }
-    if let current = score {
-        return try objective.edit_score(ctx, holder, some(current.value), edit)
+    let points = (try LiveObjective.named(ctx, "points")).key
+    let blank = ScoreEdit { format: some(ScoreFormat.Blank) }
+    if let current = try points.score(ctx, holder) {
+        return try points.edit_score(ctx, holder, current.value, blank)
     }
-    edit.value = some(0)
-    return try objective.edit_score(ctx, holder, none, edit)
+    return try points.create_score(ctx, holder, 0, blank)
 }
 ```
 
-`edit` erwartet ein `ObjectiveEdit` und `edit_score` ein `ScoreEdit`. Beide prüfen die ganze Änderung vorab und geben nur bei einer Änderung true zurück. Änderungen gelten sofort und bleiben bei einem späteren Fehler im selben Rückruf bestehen. Ausgelassene Felder behalten ihre Werte. Bei einem verfolgten Ziel oder Punktestand sendet jede Änderung höchstens eine Aktualisierung. `reset` entfernt einen Punktestand und gibt false zurück, wenn er fehlt. Nur der Wert wird mit `expected` verglichen. Ein anderer Wert oder der Versuch, einen schreibgeschützten Wert zu setzen oder zu entfernen, ergibt `conflict`. Bei einem vorhandenen Punktestand kannst du weiterhin Beschriftung und Zahlenformat ändern. Neue Punktestände sind anfangs gesperrt. Änderungen der Darstellung lassen die Sperre für `/trigger` unberührt.
+`edit` erwartet ein `ObjectiveEdit`. `edit_score` und `create_score` erwarten ein `ScoreEdit`. Alle prüfen die ganze Änderung vorab und geben nur bei einer Änderung true zurück. Änderungen gelten sofort und bleiben bei einem späteren Fehler im selben Rückruf bestehen. Ausgelassene Felder behalten ihre Werte. Bei einem verfolgten Ziel oder Punktestand sendet jede Änderung höchstens eine Aktualisierung. `reset` entfernt einen Punktestand und gibt false zurück, wenn er fehlt. Nur der Wert wird mit `expected` verglichen. Ein anderer Wert oder der Versuch, einen schreibgeschützten Wert zu setzen, ergibt `conflict`. Ein schreibgeschützter Punktestand lässt sich entfernen, wie es `/scoreboard players reset` tut. Ein neuer Punktestand hat keine Beschriftung, wenn du ihm keine gibst. Bei einem Ziel mit `auto_update` wird die Beschriftung zum Anzeigenamen, sobald ein Befehl, ein Auslöser oder ein Kriterium den Punktestand ändert. Bei einem vorhandenen Punktestand kannst du weiterhin Beschriftung und Zahlenformat ändern. Neue Punktestände sind anfangs gesperrt. Änderungen der Darstellung lassen die Sperre für `/trigger` unberührt.
 
-Die direkten Aufrufe verwenden namenlose NBT-Verbunde. Ein fehlender Punktestand ergibt null Byte. `serial`, `value` und `expected` haben den Typ `Int`. `criterion` ist eine Zeichenkette. `slots` listet die Namen der Anzeigeplätze nach ID auf. `hearts`, `auto_update`, `read_only` und `locked` sind `Byte`-Felder mit dem Wert 0 oder 1. `title` und `label` sind Textkomponenten im Speicherformat. Für `type` in `format` gibt es `minecraft:blank`, `minecraft:fixed` mit einer Komponente in `value` oder `minecraft:styled` mit Stilfeldern.
+Die direkten Aufrufe verwenden namenlose NBT-Verbunde. Ein fehlender Punktestand ergibt null Byte. `serial`, `value` und `expected` haben den Typ `Int`. `criterion` ist eine Zeichenkette. `slots` listet die Namen der Anzeigeplätze nach ID auf. `hearts`, `auto_update`, `read_only` und `locked` sind `Byte`-Felder mit dem Wert 0 oder 1. `title` und `label` sind Textkomponenten im Speicherformat. Für `type` in `format` gibt es `minecraft:blank`, `minecraft:fixed` mit einer Komponente in `value` oder `minecraft:styled` mit Stilfeldern. Spätere Versionen können Felder, Plätze und Formate hinzufügen. Ein Format, das das SDK nicht kennt, steht in `other_format`.
 
-Setze `clear_label` oder `clear_format` auf `Byte` 1 und lass das zugehörige Feld weg. Leere Änderungen, unbekannte oder doppelte Schlüssel, widersprüchliche Felder und falsche Typen ergeben `bad_argument`. Die Namen von Ziel und Eintrag müssen jeweils mindestens ein Zeichen enthalten und dürfen weder 32.767 UTF-16-Codeeinheiten noch 65.535 Byte in modifiziertem UTF-8 überschreiten. Eine NBT-Antwort oder Änderung über 256 KiB ergibt `budget_exceeded`.
+Setze `clear_label` oder `clear_format` auf `Byte` 1 und lass das zugehörige Feld weg. Leere Änderungen, unbekannte oder doppelte Schlüssel, widersprüchliche Felder und falsche Typen ergeben `bad_argument`. Die Namen von Ziel und Eintrag müssen jeweils mindestens ein Zeichen enthalten und dürfen weder 32.767 UTF-16-Codeeinheiten noch 65.535 Byte in modifiziertem UTF-8 überschreiten. Eine NBT-Antwort oder Änderung über 256 KiB oder mit mehr als 64 Ebenen ergibt `budget_exceeded`.
 
 ### Markierungen auf Karten {#marks-on-maps}
 

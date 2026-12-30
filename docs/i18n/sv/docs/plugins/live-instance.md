@@ -521,9 +521,9 @@ Alla spelare i samma värld som är mindre än 64 block bort, utom `player`, ser
 
 ### Mål och poäng {#objectives-and-scores}
 
-Använd `calcite.live_scores` från `LiveCtx` i en native plugin med behörigheten `live` för att arbeta med huvudresultattavlan som sparas på servern. `LiveObjective.read` ger en ögonblicksbild. `score` läser en enda post och ger `none` om poängen saknas. Läs igen för att se ändringar. Det positiva serienumret `serial` gäller bara under den här serverkörningen. Om målet saknas får du `not_found`. Om det har ersatts av ett annat med samma namn får du `conflict`.
+Använd `calcite.live_scores` från `LiveCtx` i en native plugin med behörigheten `live` för att arbeta med huvudresultattavlan som sparas på servern. `LiveObjective.named` ger en ögonblicksbild, och med dess `key` läser och ändrar du målet och poängen. `score` läser en enda post och ger `none` om poängen saknas. Läs igen för att se ändringar. Det positiva serienumret `serial` gäller bara under den här serverkörningen. Om målet saknas får du `not_found`. Om det har ersatts av ett annat med samma namn får du `conflict`.
 
-Exemplet döljer talet på det skrivbara målet `points`. `some(0)` matchar ett befintligt nollvärde. `none` kräver att poängposten saknas och använder `value` för att skapa den. Om talet redan är dolt returnerar exemplet false.
+Exemplet döljer talet på det skrivbara målet `points`. `edit_score` jämför värdet först och `create_score` kräver att poängposten saknas. Om talet redan är dolt returnerar exemplet false.
 
 ```calx
 import calcite.{AbiError, LiveCtx}
@@ -531,22 +531,20 @@ import calcite.live_scores.{LiveObjective, ScoreEdit}
 import calcite.scoreboards.{ScoreFormat}
 
 pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
-    let objective = try LiveObjective.read(ctx, "points")
-    let score = try objective.score(ctx, holder)
-    var edit = ScoreEdit { format: some(ScoreFormat.Blank) }
-    if let current = score {
-        return try objective.edit_score(ctx, holder, some(current.value), edit)
+    let points = (try LiveObjective.named(ctx, "points")).key
+    let blank = ScoreEdit { format: some(ScoreFormat.Blank) }
+    if let current = try points.score(ctx, holder) {
+        return try points.edit_score(ctx, holder, current.value, blank)
     }
-    edit.value = some(0)
-    return try objective.edit_score(ctx, holder, none, edit)
+    return try points.create_score(ctx, holder, 0, blank)
 }
 ```
 
-`edit` tar en `ObjectiveEdit` och `edit_score` en `ScoreEdit`. Båda kontrollerar hela ändringen i förväg och returnerar true bara om något ändrades. Ändringarna gäller direkt och står kvar även om ett fel uppstår senare i samma återanrop. Utelämnade fält behåller sina värden. Varje ändring av ett mål eller en poängpost som följs skickar högst en uppdatering. `reset` tar bort en poängpost och returnerar false om den saknas. Bara värdet jämförs med `expected`. Ett annat värde eller ett försök att skriva eller ta bort ett skrivskyddat värde ger `conflict`. Du kan fortfarande ändra etikett och talformat för en befintlig poängpost. Nya poängposter är låsta från början. Visningsändringar påverkar inte låset för `/trigger`.
+`edit` tar en `ObjectiveEdit`. `edit_score` och `create_score` tar en `ScoreEdit`. Alla kontrollerar hela ändringen i förväg och returnerar true bara om något ändrades. Ändringarna gäller direkt och står kvar även om ett fel uppstår senare i samma återanrop. Utelämnade fält behåller sina värden. Varje ändring av ett mål eller en poängpost som följs skickar högst en uppdatering. `reset` tar bort en poängpost och returnerar false om den saknas. Bara värdet jämförs med `expected`. Ett annat värde eller ett försök att skriva ett skrivskyddat värde ger `conflict`. En skrivskyddad poängpost kan tas bort, som `/scoreboard players reset` gör. En ny poängpost har ingen etikett om du inte ger den en. På ett mål med `auto_update` blir etiketten visningsnamnet när ett kommando, en utlösare eller ett kriterium ändrar poängen. Du kan fortfarande ändra etikett och talformat för en befintlig poängpost. Nya poängposter är låsta från början. Visningsändringar påverkar inte låset för `/trigger`.
 
-De direkta anropen använder namnlösa NBT-sammansättningar. En saknad poängpost ger noll byte. `serial`, `value` och `expected` har typen `Int`. `criterion` är en sträng. `slots` listar visningsplatsernas namn i ID-ordning. `hearts`, `auto_update`, `read_only` och `locked` är `Byte`-flaggor med värdet 0 eller 1. `title` och `label` är textkomponenter i lagringsformatet. Fältet `type` i `format` kan vara `minecraft:blank`, `minecraft:fixed` med en komponent i `value` eller `minecraft:styled` med stilfält.
+De direkta anropen använder namnlösa NBT-sammansättningar. En saknad poängpost ger noll byte. `serial`, `value` och `expected` har typen `Int`. `criterion` är en sträng. `slots` listar visningsplatsernas namn i ID-ordning. `hearts`, `auto_update`, `read_only` och `locked` är `Byte`-flaggor med värdet 0 eller 1. `title` och `label` är textkomponenter i lagringsformatet. Fältet `type` i `format` kan vara `minecraft:blank`, `minecraft:fixed` med en komponent i `value` eller `minecraft:styled` med stilfält. Senare versioner kan lägga till fält, platser och format. SDK:n ger dig ett format den inte känner till i `other_format`.
 
-Sätt `clear_label` eller `clear_format` till `Byte` 1 och utelämna motsvarande fält. Tomma ändringar, okända eller upprepade nycklar, motstridiga fält och felaktiga typer ger `bad_argument`. Namnen på mål och poster måste ha innehåll. Varje namn får omfatta högst 32 767 UTF-16-kodenheter och 65 535 byte i modifierad UTF-8. NBT-svar och ändringar över 256 KiB ger `budget_exceeded`.
+Sätt `clear_label` eller `clear_format` till `Byte` 1 och utelämna motsvarande fält. Tomma ändringar, okända eller upprepade nycklar, motstridiga fält och felaktiga typer ger `bad_argument`. Namnen på mål och poster måste ha innehåll. Varje namn får omfatta högst 32 767 UTF-16-kodenheter och 65 535 byte i modifierad UTF-8. NBT-svar och ändringar över 256 KiB eller med fler än 64 nivåer ger `budget_exceeded`.
 
 ### Märken på kartor {#marks-on-maps}
 

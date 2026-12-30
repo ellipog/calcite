@@ -2891,7 +2891,7 @@ int32_t calcite_v1_live_objective(uint64_t ctx, const uint8_t* objective_ptr, si
 | --- | --- | --- |
 | `objective` | `str` | Målets namn. |
 
-Resultat: `bytes`. En namnlös NBT-sammansättning med `serial`, `criterion`, `title`, `hearts`, `auto_update`, `read_only`, `slots` och eventuellt `format`.
+Resultat: `bytes`. En namnlös NBT-sammansättning med `serial`, `criterion`, `title`, `hearts`, `auto_update`, `read_only`, `slots` och eventuellt `format`. Guiden för liveinstansen har typerna och gränserna. Senare versioner kan lägga till fält, platser och format.
 
 ## live_objective_edit
 
@@ -2956,7 +2956,7 @@ Returnerar 1 för ja och 0 för nej.
 
 ## live_score_reset
 
-Tar bort en skrivbar poängpost om värdet fortfarande stämmer. Returnerar false om posten saknas och ger `conflict` om värdet är ett annat eller är skrivskyddat.
+Tar bort en poängpost om värdet fortfarande stämmer, även en skrivskyddad. Returnerar false om posten saknas och ger `conflict` om värdet är ett annat.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

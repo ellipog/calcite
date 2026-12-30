@@ -2891,7 +2891,7 @@ int32_t calcite_v1_live_objective(uint64_t ctx, const uint8_t* objective_ptr, si
 | --- | --- | --- |
 | `objective` | `str` | El nombre del objetivo. |
 
-Resultado: `bytes`. Un compuesto NBT sin nombre con `serial`, `criterion`, `title`, `hearts`, `auto_update`, `read_only`, `slots` y, opcionalmente, `format`.
+Resultado: `bytes`. Un compuesto NBT sin nombre con `serial`, `criterion`, `title`, `hearts`, `auto_update`, `read_only`, `slots` y, opcionalmente, `format`. La guía de la instancia live indica sus tipos y límites. Las versiones posteriores pueden añadir campos, posiciones y formatos.
 
 ## live_objective_edit
 
@@ -2956,7 +2956,7 @@ Devuelve 1 si se cumple la condición y 0 si no.
 
 ## live_score_reset
 
-Elimina una puntuación modificable si su valor aún coincide. Devuelve false si falta la puntuación y `conflict` si el valor es distinto o de solo lectura.
+Elimina una puntuación si su valor aún coincide, también una de solo lectura. Devuelve false si falta la puntuación y `conflict` si el valor es distinto.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

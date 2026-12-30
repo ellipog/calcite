@@ -5205,8 +5205,8 @@ CALCITE_V1_IMPORT("live_score") int32_t calcite_v1_live_score(uint64_t ctx, cons
  * writing a read-only value gives `conflict`. (ID 519)
  */
 CALCITE_V1_IMPORT("live_score_edit") int32_t calcite_v1_live_score_edit(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, const uint8_t* changes_ptr, size_t changes_len);
-/* Remove one writable score if its value still matches. Returns false for a missing score and
- * gives `conflict` for a different or read-only value. (ID 520)
+/* Remove one score if its value still matches, a read-only one too. Returns false for a missing
+ * score and gives `conflict` for a different value. (ID 520)
  */
 CALCITE_V1_IMPORT("live_score_reset") int32_t calcite_v1_live_score_reset(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, int32_t expected);
 

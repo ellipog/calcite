@@ -521,9 +521,9 @@ This shows breaking particles to players less than 64 blocks away in the same wo
 
 ### Objectives and scores
 
-Use `calcite.live_scores` in a native `LiveCtx` with `live` for the persistent main scoreboard. `LiveObjective.read` takes a snapshot. `score` reads just one entry and returns `none` if it is missing. Read again to see changes. The positive `serial` lasts only for this server run. A missing objective gives `not_found` and a replacement under the same name gives `conflict`.
+Use `calcite.live_scores` in a native `LiveCtx` with `live` for the persistent main scoreboard. `LiveObjective.named` takes a snapshot, whose `key` reads and changes the objective and its scores. `score` reads just one entry and returns `none` if it is missing. Read again to see changes. The positive `serial` lasts only for this server run. A missing objective gives `not_found` and a replacement under the same name gives `conflict`.
 
-This hides the number on a writable `points` objective. `some(0)` matches an existing zero. `none` requires the score to be absent and `value` to create it. If the number is already blank, the example returns false.
+This hides the number on a writable `points` objective. `edit_score` compares the value first and `create_score` requires the score to be absent. If the number is already blank, the example returns false.
 
 ```calx
 import calcite.{AbiError, LiveCtx}
@@ -531,22 +531,20 @@ import calcite.live_scores.{LiveObjective, ScoreEdit}
 import calcite.scoreboards.{ScoreFormat}
 
 pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
-    let objective = try LiveObjective.read(ctx, "points")
-    let score = try objective.score(ctx, holder)
-    var edit = ScoreEdit { format: some(ScoreFormat.Blank) }
-    if let current = score {
-        return try objective.edit_score(ctx, holder, some(current.value), edit)
+    let points = (try LiveObjective.named(ctx, "points")).key
+    let blank = ScoreEdit { format: some(ScoreFormat.Blank) }
+    if let current = try points.score(ctx, holder) {
+        return try points.edit_score(ctx, holder, current.value, blank)
     }
-    edit.value = some(0)
-    return try objective.edit_score(ctx, holder, none, edit)
+    return try points.create_score(ctx, holder, 0, blank)
 }
 ```
 
-`edit` takes an `ObjectiveEdit` and `edit_score` takes a `ScoreEdit`. Both validate the whole edit first and return true only for a change. Changes take effect immediately and survive a later error in the same callback. Omitted fields keep their values. Each edit to a tracked objective or score sends at most one update. `reset` removes one score and returns false if absent. Only the value is compared with `expected`. A mismatch, writing a read-only value or removing it gives `conflict`. You can still edit an existing score’s label and number format. New scores start locked. Display edits leave the `/trigger` lock alone.
+`edit` takes an `ObjectiveEdit`. `edit_score` and `create_score` take a `ScoreEdit`. Both validate the whole edit first and return true only for a change. Changes take effect immediately and survive a later error in the same callback. Omitted fields keep their values. Each edit to a tracked objective or score sends at most one update. `reset` removes one score and returns false if absent. Only the value is compared with `expected`. A mismatch or writing a read-only value gives `conflict`. A read-only score can be removed, as `/scoreboard players reset` does. A new score has no label unless you give it one. On an objective with `auto_update`, a command, trigger or criterion that changes the score sets the label to the holder's display name. You can still edit an existing score’s label and number format. New scores start locked. Display edits leave the `/trigger` lock alone.
 
-The raw calls use unnamed NBT compounds. A missing score returns zero bytes. `serial`, `value` and `expected` are `Int` fields. `criterion` is a string. `slots` lists slot names in ID order. `hearts`, `auto_update`, `read_only` and `locked` are `Byte` flags, 0 or 1. `title` and `label` are saved text components. The `type` in `format` is `minecraft:blank`, `minecraft:fixed` with a component in `value`, or `minecraft:styled` with style fields.
+The raw calls use unnamed NBT compounds. A missing score returns zero bytes. `serial`, `value` and `expected` are `Int` fields. `criterion` is a string. `slots` lists slot names in ID order. `hearts`, `auto_update`, `read_only` and `locked` are `Byte` flags, 0 or 1. `title` and `label` are saved text components. The `type` in `format` is `minecraft:blank`, `minecraft:fixed` with a component in `value`, or `minecraft:styled` with style fields. Later versions can add fields, slots and formats. The SDK gives you a format it doesn't know in `other_format`.
 
-Set `clear_label` or `clear_format` to `Byte` 1 and omit the corresponding field. Empty edits, unknown or repeated keys, contradictory fields and wrong types give `bad_argument`. Objective and holder names must be nonempty and fit both 32,767 UTF-16 units and 65,535 modified UTF-8 bytes each. An NBT reply or edit over 256 KiB gives `budget_exceeded`.
+Set `clear_label` or `clear_format` to `Byte` 1 and omit the corresponding field. Empty edits, unknown or repeated keys, contradictory fields and wrong types give `bad_argument`. Objective and holder names must be nonempty and fit both 32,767 UTF-16 units and 65,535 modified UTF-8 bytes each. An NBT reply or edit over 256 KiB or nested more than 64 levels deep gives `budget_exceeded`.
 
 ### Marks on maps
 

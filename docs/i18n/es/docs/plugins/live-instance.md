@@ -521,9 +521,9 @@ Los jugadores del mismo mundo a menos de 64 bloques de distancia ven las partíc
 
 ### Objetivos y puntuaciones {#objectives-and-scores}
 
-Usa `calcite.live_scores` desde un `LiveCtx` nativo con la capacidad `live` para acceder al marcador principal persistente. `LiveObjective.read` devuelve una instantánea. `score` lee una sola entrada y devuelve `none` si falta la puntuación. Vuelve a leerla para ver los cambios. El número positivo `serial` solo es válido durante la ejecución actual del servidor. Si falta el objetivo, se obtiene `not_found`. Si se sustituyó por otro con el mismo nombre, se obtiene `conflict`.
+Usa `calcite.live_scores` desde un `LiveCtx` nativo con la capacidad `live` para acceder al marcador principal persistente. `LiveObjective.named` devuelve una instantánea, cuya `key` lee y cambia el objetivo y sus puntuaciones. `score` lee una sola entrada y devuelve `none` si falta la puntuación. Vuelve a leerla para ver los cambios. El número positivo `serial` solo es válido durante la ejecución actual del servidor. Si falta el objetivo, se obtiene `not_found`. Si se sustituyó por otro con el mismo nombre, se obtiene `conflict`.
 
-Este ejemplo oculta el número en el objetivo modificable `points`. `some(0)` coincide con un cero existente. `none` exige que falte la puntuación y usa `value` para crearla. Si el número ya está en blanco, el ejemplo devuelve false.
+Este ejemplo oculta el número en el objetivo modificable `points`. `edit_score` compara antes el valor y `create_score` exige que falte la puntuación. Si el número ya está en blanco, el ejemplo devuelve false.
 
 ```calx
 import calcite.{AbiError, LiveCtx}
@@ -531,22 +531,20 @@ import calcite.live_scores.{LiveObjective, ScoreEdit}
 import calcite.scoreboards.{ScoreFormat}
 
 pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
-    let objective = try LiveObjective.read(ctx, "points")
-    let score = try objective.score(ctx, holder)
-    var edit = ScoreEdit { format: some(ScoreFormat.Blank) }
-    if let current = score {
-        return try objective.edit_score(ctx, holder, some(current.value), edit)
+    let points = (try LiveObjective.named(ctx, "points")).key
+    let blank = ScoreEdit { format: some(ScoreFormat.Blank) }
+    if let current = try points.score(ctx, holder) {
+        return try points.edit_score(ctx, holder, current.value, blank)
     }
-    edit.value = some(0)
-    return try objective.edit_score(ctx, holder, none, edit)
+    return try points.create_score(ctx, holder, 0, blank)
 }
 ```
 
-`edit` recibe un `ObjectiveEdit` y `edit_score` un `ScoreEdit`. Ambos validan la edición completa antes de aplicarla y solo devuelven true si hubo cambios. Los cambios son inmediatos y se conservan aunque falle una operación posterior de la misma función de respuesta. Los campos omitidos conservan su valor. Cada edición de un objetivo o puntuación en seguimiento envía a lo sumo una actualización. `reset` elimina una puntuación y devuelve false si falta. Solo se compara el valor con `expected`. Si difiere o se intenta escribir o eliminar un valor de solo lectura, se obtiene `conflict`. Aún puedes editar la etiqueta y el formato numérico de una puntuación existente. Las puntuaciones nuevas nacen bloqueadas. Los cambios de presentación conservan el bloqueo de `/trigger`.
+`edit` recibe un `ObjectiveEdit`. `edit_score` y `create_score` reciben un `ScoreEdit`. Todos validan la edición completa antes de aplicarla y solo devuelven true si hubo cambios. Los cambios son inmediatos y se conservan aunque falle una operación posterior de la misma función de respuesta. Los campos omitidos conservan su valor. Cada edición de un objetivo o puntuación en seguimiento envía a lo sumo una actualización. `reset` elimina una puntuación y devuelve false si falta. Solo se compara el valor con `expected`. Si difiere o se intenta escribir un valor de solo lectura, se obtiene `conflict`. Una puntuación de solo lectura se puede eliminar, como hace `/scoreboard players reset`. Una puntuación nueva no tiene etiqueta si no le das una. En un objetivo con `auto_update`, cuando un comando, un disparador o un criterio cambia la puntuación, la etiqueta pasa a ser el nombre visible de su titular. Aún puedes editar la etiqueta y el formato numérico de una puntuación existente. Las puntuaciones nuevas nacen bloqueadas. Los cambios de presentación conservan el bloqueo de `/trigger`.
 
-Las llamadas directas usan compuestos NBT sin nombre. Si falta la puntuación, se reciben cero bytes. `serial`, `value` y `expected` son campos `Int`. `criterion` es una cadena. `slots` enumera los nombres de las posiciones de visualización por ID. `hearts`, `auto_update`, `read_only` y `locked` son indicadores `Byte` de valor 0 o 1. `title` y `label` son componentes de texto en su formato guardado. El campo `type` de `format` admite `minecraft:blank`, `minecraft:fixed` con un componente en `value` o `minecraft:styled` con campos de estilo.
+Las llamadas directas usan compuestos NBT sin nombre. Si falta la puntuación, se reciben cero bytes. `serial`, `value` y `expected` son campos `Int`. `criterion` es una cadena. `slots` enumera los nombres de las posiciones de visualización por ID. `hearts`, `auto_update`, `read_only` y `locked` son indicadores `Byte` de valor 0 o 1. `title` y `label` son componentes de texto en su formato guardado. El campo `type` de `format` admite `minecraft:blank`, `minecraft:fixed` con un componente en `value` o `minecraft:styled` con campos de estilo. Las versiones posteriores pueden añadir campos, posiciones y formatos. El SDK entrega en `other_format` un formato que no conoce.
 
-Asigna el valor `Byte` 1 a `clear_label` o `clear_format` y omite el campo correspondiente. Las ediciones vacías, las claves desconocidas o repetidas, los campos contradictorios y los tipos incorrectos dan `bad_argument`. Los nombres del objetivo y de la entrada deben tener contenido y respetar ambos límites por nombre, 32.767 unidades UTF-16 y 65.535 bytes en UTF-8 modificado. Una respuesta o edición NBT de más de 256 KiB da `budget_exceeded`.
+Asigna el valor `Byte` 1 a `clear_label` o `clear_format` y omite el campo correspondiente. Las ediciones vacías, las claves desconocidas o repetidas, los campos contradictorios y los tipos incorrectos dan `bad_argument`. Los nombres del objetivo y de la entrada deben tener contenido y respetar ambos límites por nombre, 32.767 unidades UTF-16 y 65.535 bytes en UTF-8 modificado. Una respuesta o edición NBT de más de 256 KiB o con más de 64 niveles de anidamiento da `budget_exceeded`.
 
 ### Marcas en los mapas {#marks-on-maps}
 

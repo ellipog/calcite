@@ -2891,7 +2891,7 @@ int32_t calcite_v1_live_objective(uint64_t ctx, const uint8_t* objective_ptr, si
 | --- | --- | --- |
 | `objective` | `str` | The objective's name. |
 
-Result: `bytes`. An unnamed NBT compound with `serial`, `criterion`, `title`, `hearts`, `auto_update`, `read_only`, `slots` and optional `format`.
+Result: `bytes`. An unnamed NBT compound with `serial`, `criterion`, `title`, `hearts`, `auto_update`, `read_only`, `slots` and optional `format`. The live instance guide has their types and limits. Later versions can add fields, slots and formats.
 
 ## live_objective_edit
 
@@ -2956,7 +2956,7 @@ Returns 1 for yes and 0 for no.
 
 ## live_score_reset
 
-Remove one writable score if its value still matches. Returns false for a missing score and gives `conflict` for a different or read-only value.
+Remove one score if its value still matches, a read-only one too. Returns false for a missing score and gives `conflict` for a different value.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
