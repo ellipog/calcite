@@ -6,7 +6,7 @@ import jrt.bukkit_text.{plain_component}
 import jrt.classes.{CRAFT_BLOCK_COMMAND_SENDER, CRAFT_ENTITY, CRAFT_MINECART_COMMAND, CRAFT_OFFLINE_PLAYER, CRAFT_PLAYER, CRAFT_REMOTE_CONSOLE_COMMAND_SENDER, CRAFT_SERVER, ENTITY_TELEPORT_EVENT, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, LISTENING_SENDER, NULL_COMMAND_SENDER, OFFLINE_PLAYER, PLAYER_TELEPORT_EVENT, TELEPORT_CAUSE, TERMINAL_CONSOLE_COMMAND_SENDER}
 import jrt.component.{like}
 import jrt.entities
-import jrt.entities.{GONE, NAME, body_of, info, kind_of, last_place, loaded_ref, note, last_info, logs_in}
+import jrt.entities.{GONE, NAME, body_of, info, kind_of, known_as, last_place, loaded_ref, note, last_info, logs_in, set_value, value}
 import jrt.entity_host.{act, mount, mount_gone, move_told}
 import jrt.entity_kinds.{type_ref}
 import jrt.entity_names.{type_name, type_words}
@@ -14,10 +14,11 @@ import jrt.entity_values.{block_name, custom_name_text, saved_component}
 import jrt.enums_bukkit.{game_mode, game_mode_number, known, sound_key}
 import jrt.events.{CAUSE, FROM, TELEPORT_FLAGS, TO, fire, is_cancelled, new_event}
 import jrt.game.{ENGLISH, PLAYERS, component, in_language, json_of, log_thrown, need, need_there, said_in, table_in}
-import jrt.outside.{EntityInfo, Experience, Place, TitleTimes, Uuid}
+import jrt.outside.{Abilities, EntityInfo, Experience, Place, TitleTimes, Uuid}
 import jrt.locations.{check_finite, clone_location, spot}
 import jrt.legacy.{last_colors, message_json, section_component, section_text, text_json}
 import jrt.ride_events.{may_ride}
+import jrt.stack.{flag}
 import jrt.vm.{Vm}
 import jrt.worlds.{category_name, id_of, location_at, new_uuid, place_at, uuid_hash, world_ref}
 import std.hash.{md5}
@@ -33,6 +34,8 @@ const SHOWN_NAME: usize = 3
 const SHOWN_END: usize = 8
 /// The place of the address they were connected from, once they've left.
 pub const LEFT_FROM: usize = 10
+/// The place of the container with the persistent data they left with, or null for one who hasn't.
+pub const LEFT_VALUES: usize = 11
 /// The place of the game mode they had when they left.
 const LEFT_MODE: usize = 9
 
@@ -356,6 +359,16 @@ pub fn left_connection(vm: Vm, player: Ref) -> Tag {
     return if let ok(t) = decode_any(bytes, mut at) { t } else { Tag.End }
 }
 
+/// What their client was shown as they left, as `jrt.player_client` asks for it of one who's here.
+pub fn left_client(vm: Vm, player: Ref) -> Tag {
+    if not vm.is_a(player, CRAFT_PLAYER) or not has_left(vm, player) { return Tag.End }
+    let Bytes(kept) = vm.objects[player.page()].value[player.slot()].data else return Tag.End
+    let bytes = kept.map(|b| u8.wrap(b))
+    var at: usize = 0
+    let ok(_) = decode_any(bytes, mut at) else return Tag.End
+    return if let ok(t) = decode_any(bytes, mut at) { t } else { Tag.End }
+}
+
 /// One of the options of a player's client, by the server's name for it, or `End` where it isn't known.
 pub fn option_of(vm: Vm, player: Ref, name: str) -> Tag ! Thrown {
     if try is_here(vm, player) {
@@ -518,9 +531,8 @@ pub fn equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
         return true
     }
     if vm.is_a(this, OFFLINE_PLAYER) {
-        // Someone who left and came back isn't the player they were, but is the same offline player.
-        let both = vm.is_a(this, CRAFT_PLAYER) and vm.is_a(other, CRAFT_PLAYER)
-        if both or not vm.is_a(other, OFFLINE_PLAYER) {
+        // Whoever left and came back is the same player to Bukkit, though it's another object: recorded on Paper 26.4.1 (round 150).
+        if not vm.is_a(other, OFFLINE_PLAYER) {
             return false
         }
     } else if not vm.is_a(other, CRAFT_ENTITY) {
@@ -1241,37 +1253,88 @@ pub fn get_ping(vm: Vm, this: Ref) -> i32 ! Thrown {
 
 // Flying and walking. Bukkit's speeds are twice and five times what the game keeps.
 
+// Whether there's something of a player to change: one who's online, or one who has left and whose object keeps what they had.
+fn has_state(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try is_here(vm, this)) or (try known_as(mut vm, this)) != none
+}
+
+// What's kept of somebody who has left, by its name in a player's file, or none for one who's here: then the server has it.
+fn left_value(vm: mut Vm, this: Ref, key: str) -> Tag? ! Thrown {
+    return if try is_here(vm, this) { none } else { try value(mut vm, this, String(key)) }
+}
+
+fn is_on(abilities: Tag, name: str) -> bool {
+    return (abilities.get(name) ?? Tag.End).as_int() == some(1)
+}
+
+fn speed_in(abilities: Tag, name: str, usual: f64) -> f32 {
+    return f32.nearest((abilities.get(name) ?? Tag.End).as_float() ?? usual)
+}
+
+fn abilities_of(vm: mut Vm, this: Ref) -> Abilities ! Thrown {
+    if let t = try left_value(mut vm, this, "abilities") {
+        return Abilities { may_fly: is_on(t, "mayfly"), flying: is_on(t, "flying"), fly_speed: speed_in(t, "flySpeed", 0.05), walk_speed: speed_in(t, "walkSpeed", 0.1) }
+    }
+    return vm.host.abilities(try uuid_of(vm, this))
+}
+
+fn put_abilities(vm: mut Vm, this: Ref, to: Abilities) ! Thrown {
+    if try is_here(vm, this) {
+        let who = try uuid_of(vm, this)
+        vm.host.set_abilities(who, to)
+        return
+    }
+    let all: List<(str, Tag)> = [("mayfly", flag(to.may_fly)), ("flying", flag(to.flying)), ("flySpeed", Tag.Float(to.fly_speed)), ("walkSpeed", Tag.Float(to.walk_speed))]
+    for (key, now) in all { _ = try set_value(mut vm, this, "abilities.{key}", now.copy()) }
+}
+
+fn food_of(vm: mut Vm, this: Ref) -> (i32, f32) ! Thrown {
+    if let food = try left_value(mut vm, this, "foodLevel") {
+        let saturation = (try left_value(mut vm, this, "foodSaturationLevel")) ?? Tag.End
+        return (i32.wrap(food.as_int() ?? 20), f32.nearest(saturation.as_float() ?? 5.0))
+    }
+    return vm.host.food(try uuid_of(vm, this))
+}
+
+fn put_food(vm: mut Vm, this: Ref, food: i32, saturation: f32) ! Thrown {
+    if try is_here(vm, this) {
+        let who = try uuid_of(vm, this)
+        vm.host.set_food(who, food, saturation)
+        return
+    }
+    _ = try set_value(mut vm, this, "foodLevel", Tag.Int(food))
+    _ = try set_value(mut vm, this, "foodSaturationLevel", Tag.Float(saturation))
+}
+
 //@ org/bukkit/entity/Player.getAllowFlight()Z
-pub fn get_allow_flight(vm: Vm, this: Ref) -> bool ! Thrown {
-    return vm.host.abilities(try uuid_of(vm, this)).may_fly
+pub fn get_allow_flight(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try abilities_of(mut vm, this)).may_fly
 }
 
 //@ org/bukkit/entity/Player.setAllowFlight(Z)V
 pub fn set_allow_flight(vm: mut Vm, this: Ref, to: bool) ! Thrown {
-    if try is_here(vm, this) {
-        let who = try uuid_of(vm, this)
-        var a = vm.host.abilities(who)
+    if try has_state(mut vm, this) {
+        var a = try abilities_of(mut vm, this)
         a.may_fly = to
         a.flying = a.flying and to
-        vm.host.set_abilities(who, a)
+        try put_abilities(mut vm, this, a)
     }
 }
 
 //@ org/bukkit/entity/Player.isFlying()Z
-pub fn is_flying(vm: Vm, this: Ref) -> bool ! Thrown {
-    return vm.host.abilities(try uuid_of(vm, this)).flying
+pub fn is_flying(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try abilities_of(mut vm, this)).flying
 }
 
 //@ org/bukkit/entity/Player.setFlying(Z)V
 pub fn set_flying(vm: mut Vm, this: Ref, to: bool) ! Thrown {
-    if try is_here(vm, this) {
-        let who = try uuid_of(vm, this)
-        var a = vm.host.abilities(who)
+    if try has_state(mut vm, this) {
+        var a = try abilities_of(mut vm, this)
         if to and not a.may_fly {
             fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Player is not allowed to fly (check #getAllowFlight())")
         }
         a.flying = to
-        vm.host.set_abilities(who, a)
+        try put_abilities(mut vm, this, a)
     }
 }
 
@@ -1282,71 +1345,70 @@ fn speed_allowed(vm: mut Vm, speed: f32) ! Thrown {
 }
 
 //@ org/bukkit/entity/Player.getFlySpeed()F
-pub fn get_fly_speed(vm: Vm, this: Ref) -> f32 ! Thrown {
-    return vm.host.abilities(try uuid_of(vm, this)).fly_speed * 2.0
+pub fn get_fly_speed(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    return (try abilities_of(mut vm, this)).fly_speed * 2.0
 }
 
 //@ org/bukkit/entity/Player.setFlySpeed(F)V
 pub fn set_fly_speed(vm: mut Vm, this: Ref, speed: f32) ! Thrown {
     try speed_allowed(mut vm, speed)
-    if try is_here(vm, this) {
-        let who = try uuid_of(vm, this)
-        var a = vm.host.abilities(who)
+    if try has_state(mut vm, this) {
+        var a = try abilities_of(mut vm, this)
         a.fly_speed = speed / 2.0
-        vm.host.set_abilities(who, a)
-        outlasts_death(mut vm, who)
+        try put_abilities(mut vm, this, a)
+        try outlasts_death(mut vm, this)
     }
 }
 
 // Their speeds stay as a plugin made them when they respawn.
-fn outlasts_death(vm: mut Vm, who: Uuid) {
-    _ = act(mut vm.host, who, "set", [("lasts", Tag.Byte(1))])
+fn outlasts_death(vm: mut Vm, this: Ref) ! Thrown {
+    if try is_here(vm, this) {
+        let who = try uuid_of(vm, this)
+        _ = act(mut vm.host, who, "set", [("lasts", Tag.Byte(1))])
+    }
 }
 
 //@ org/bukkit/entity/Player.getWalkSpeed()F
-pub fn get_walk_speed(vm: Vm, this: Ref) -> f32 ! Thrown {
-    return vm.host.abilities(try uuid_of(vm, this)).walk_speed * 2.0
+pub fn get_walk_speed(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    return (try abilities_of(mut vm, this)).walk_speed * 2.0
 }
 
 //@ org/bukkit/entity/Player.setWalkSpeed(F)V
 pub fn set_walk_speed(vm: mut Vm, this: Ref, speed: f32) ! Thrown {
     try speed_allowed(mut vm, speed)
-    if try is_here(vm, this) {
-        let who = try uuid_of(vm, this)
-        var a = vm.host.abilities(who)
+    if try has_state(mut vm, this) {
+        var a = try abilities_of(mut vm, this)
         a.walk_speed = speed / 2.0
-        vm.host.set_abilities(who, a)
-        outlasts_death(mut vm, who)
+        try put_abilities(mut vm, this, a)
+        try outlasts_death(mut vm, this)
     }
 }
 
 // Food.
 
 //@ org/bukkit/entity/HumanEntity.getFoodLevel()I
-pub fn get_food(vm: Vm, this: Ref) -> i32 ! Thrown {
-    return vm.host.food(try uuid_of(vm, this)).0
+pub fn get_food(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return (try food_of(mut vm, this)).0
 }
 
 //@ org/bukkit/entity/HumanEntity.setFoodLevel(I)V
 pub fn set_food(vm: mut Vm, this: Ref, to: i32) ! Thrown {
-    if try is_here(vm, this) {
-        let who = try uuid_of(vm, this)
-        let (_, saturation) = vm.host.food(who)
-        vm.host.set_food(who, to, saturation)
+    if try has_state(mut vm, this) {
+        let (_, saturation) = try food_of(mut vm, this)
+        try put_food(mut vm, this, to, saturation)
     }
 }
 
 //@ org/bukkit/entity/HumanEntity.getSaturation()F
-pub fn get_saturation(vm: Vm, this: Ref) -> f32 ! Thrown {
-    return vm.host.food(try uuid_of(vm, this)).1
+pub fn get_saturation(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    return (try food_of(mut vm, this)).1
 }
 
 //@ org/bukkit/entity/HumanEntity.setSaturation(F)V
 pub fn set_saturation(vm: mut Vm, this: Ref, to: f32) ! Thrown {
-    if try is_here(vm, this) {
-        let who = try uuid_of(vm, this)
-        let (food, _) = vm.host.food(who)
-        vm.host.set_food(who, food, to)
+    if try has_state(mut vm, this) {
+        let (food, _) = try food_of(mut vm, this)
+        try put_food(mut vm, this, food, to)
     }
 }
 
@@ -1356,7 +1418,12 @@ pub fn set_saturation(vm: mut Vm, this: Ref, to: f32) ! Thrown {
 const FULL: f32 = 0.99999994f32
 
 /// How far a player has come.
-pub fn experience(vm: Vm, this: Ref) -> Experience ! Thrown {
+pub fn experience(vm: mut Vm, this: Ref) -> Experience ! Thrown {
+    if let level = try left_value(mut vm, this, "XpLevel") {
+        let part = (try left_value(mut vm, this, "XpP")) ?? Tag.End
+        let total = (try left_value(mut vm, this, "XpTotal")) ?? Tag.End
+        return Experience { level: i32.wrap(level.as_int() ?? 0), progress: f32.nearest(part.as_float() ?? 0.0), total: i32.wrap(total.as_int() ?? 0) }
+    }
     var e = vm.host.experience(try uuid_of(vm, this))
     if e.progress == FULL { e.progress = 1.0 }
     return e
@@ -1368,12 +1435,16 @@ pub fn put_experience(vm: mut Vm, this: Ref, to: Experience) ! Thrown {
         var e = to
         if e.progress == 1.0 { e.progress = FULL }
         vm.host.set_experience(who, e)
+        return
     }
+    if not (try has_state(mut vm, this)) { return }
+    let all: List<(str, Tag)> = [("XpLevel", Tag.Int(to.level)), ("XpP", Tag.Float(to.progress)), ("XpTotal", Tag.Int(to.total))]
+    for (key, now) in all { _ = try set_value(mut vm, this, String(key), now.copy()) }
 }
 
 //@ org/bukkit/entity/Player.getLevel()I
-pub fn get_level(vm: Vm, this: Ref) -> i32 ! Thrown {
-    return (try experience(vm, this)).level
+pub fn get_level(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return (try experience(mut vm, this)).level
 }
 
 //@ org/bukkit/entity/Player.setLevel(I)V
@@ -1381,14 +1452,14 @@ pub fn set_level(vm: mut Vm, this: Ref, to: i32) ! Thrown {
     if to < 0 {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Experience level must not be negative ({to})")
     }
-    var e = try experience(vm, this)
+    var e = try experience(mut vm, this)
     e.level = to
     try put_experience(mut vm, this, e)
 }
 
 //@ org/bukkit/entity/Player.getExp()F
-pub fn get_exp(vm: Vm, this: Ref) -> f32 ! Thrown {
-    return (try experience(vm, this)).progress
+pub fn get_exp(vm: mut Vm, this: Ref) -> f32 ! Thrown {
+    return (try experience(mut vm, this)).progress
 }
 
 //@ org/bukkit/entity/Player.setExp(F)V
@@ -1396,14 +1467,14 @@ pub fn set_exp(vm: mut Vm, this: Ref, to: f32) ! Thrown {
     if not (to >= 0.0 and to <= 1.0) {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Experience progress must be between 0.0 and 1.0 ({to})")
     }
-    var e = try experience(vm, this)
+    var e = try experience(mut vm, this)
     e.progress = to
     try put_experience(mut vm, this, e)
 }
 
 //@ org/bukkit/entity/Player.getTotalExperience()I
-pub fn get_total_experience(vm: Vm, this: Ref) -> i32 ! Thrown {
-    return (try experience(vm, this)).total
+pub fn get_total_experience(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return (try experience(mut vm, this)).total
 }
 
 //@ org/bukkit/entity/Player.setTotalExperience(I)V
@@ -1411,7 +1482,7 @@ pub fn set_total_experience(vm: mut Vm, this: Ref, to: i32) ! Thrown {
     if to < 0 {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Total experience points must not be negative ({to})")
     }
-    var e = try experience(vm, this)
+    var e = try experience(mut vm, this)
     e.total = to
     try put_experience(mut vm, this, e)
 }
@@ -1423,7 +1494,7 @@ pub fn points_in(level: i32) -> f32 {
 
 //@ org/bukkit/entity/Player.giveExp(I)V
 pub fn give_exp(vm: mut Vm, this: Ref, amount: i32) ! Thrown {
-    var e = try experience(vm, this)
+    var e = try experience(mut vm, this)
     e.progress += f32.nearest(amount) / points_in(e.level)
     e.total = i32.saturate(f64(e.total) + f64(amount)).max(0)
     while e.progress < 0.0 {
@@ -1445,7 +1516,7 @@ pub fn give_exp(vm: mut Vm, this: Ref, amount: i32) ! Thrown {
 
 //@ org/bukkit/entity/Player.giveExpLevels(I)V
 pub fn give_exp_levels(vm: mut Vm, this: Ref, amount: i32) ! Thrown {
-    var e = try experience(vm, this)
+    var e = try experience(mut vm, this)
     e.level = i32.saturate(f64(e.level) + f64(amount))
     if e.level < 0 {
         e = Experience()
