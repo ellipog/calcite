@@ -386,7 +386,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `stop_sound` | 音を止めます。 | `sound` と `category`。 |
 | `game_event` | 雨などのゲームイベント。 | `event` と `param`。 |
 
-`world_act` で何かを行うものは `explode` と `save` の2つです。`explode` は `at`、128 までの `power`、`fire`、0 ならブロックを壊さない `breaks`、`source` を受け取ります。`source` がなければ、壊れたブロックはすべてドロップします。あれば、TNT またはモブのゲームルールで決まり、`hurts_source` が 1 でない限り `source` は爆発のダメージを受けません。もう1つの `save` は `save-all flush` と同じくすべてのワールドを保存し、呼び出しが終わった時点でファイルは書き終わっています。 `forget_uuid` は、開いていないワールドの `name` を受け取り、Paper がそのフォルダーに保存した UUID を削除します。これには `whole_world` も必要です。 `put_player` は、UUID の `player` と、`get_saved` が返すものすべてである `data` を受け取り、オンラインでないプレイヤーのデータとして保存します。退出時の保存がまだ残っていれば、その後に書き込まれます。オンラインまたは参加中のプレイヤーなら `conflict`、一度も来たことがなければ `not_found`、データが別のプレイヤーのものか、ログイン時に読み込めないものなら `bad_argument` で失敗します。これには `player_admin` も必要です。
+`world_act` で何かを行うものは `explode` と `save` の2つです。`explode` は `at`、128 までの `power`、`fire`、0 ならブロックを壊さない `breaks`、`source` を受け取ります。`source` がなければ、壊れたブロックはすべてドロップします。あれば、TNT またはモブのゲームルールで決まり、`hurts_source` が 1 でない限り `source` は爆発のダメージを受けません。もう1つの `save` は `save-all flush` と同じくすべてのワールドを保存し、呼び出しが終わった時点でファイルは書き終わっています。 `forget_uuid` は、開いていないワールドの `name` を受け取り、Paper がそのフォルダーに保存した UUID を削除します。これには `whole_world` も必要です。 `put_player` は、UUID の `player` と、`get_saved` が返すものすべてである `data` を受け取り、オンラインでないプレイヤーのデータとして保存します。退出時の保存がまだ残っていれば、その後に書き込まれます。まだ返していないアイテムなど、サーバーが自身のためにそのファイルに保存しているものは、ファイルの内容のまま残ります。オンラインまたは参加中のプレイヤーなら `conflict`、一度も来たことがなければ `not_found`、データが別のプレイヤーのものか、ログイン時に読み込めないものなら `bad_argument` で失敗します。これには `player_admin` も必要です。
 
 ### 参照 {#looks}
 
