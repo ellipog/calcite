@@ -56,7 +56,7 @@ Pluginen velger et tall som identifiserer funksjonen som skal kalles. Hosten sen
 
 En plugin kan ha opptil 65 536 oppgaver. Oppgaver som planlegges i en region, blir registrert ved barrieren på slutten av ticken. Hvis flere regioner vil bruke de siste ledige plassene i samme tick, prioriteres de med lavest region-ID. Deretter gjelder rekkefølgen oppgavene ble planlagt i. Hosten logger hver avviste oppgave, og handlet blir ugyldig.
 
-Fra og med API `1.136` kan du bruke `calcite.kit.schedule_until_leave` for å få beskjed når en spiller logger av, en entitet forsvinner eller lastes ut, eller en chunk lastes ut. Med to `@task`-deler planlegger `schedule_until_leave(ctx, TaskOn.Player(p), 20, 0, Ready.callback(), Left.callback(), captures)` at `Ready` skal kjøre etter 20 tick med en `RegionCtx`. Du kan også håndtere funksjonsnumrene selv i `on_call`.
+Fra og med API `1.159` kan du bruke `calcite.kit.schedule_until_leave` for å få beskjed når en spiller logger av, en entitet forsvinner eller lastes ut, eller en chunk lastes ut. Med to `@task`-deler planlegger `schedule_until_leave(ctx, TaskOn.Player(p), 20, 0, Ready.callback(), Left.callback(), captures)` at `Ready` skal kjøre etter 20 tick med en `RegionCtx`. Du kan også håndtere funksjonsnumrene selv i `on_call`.
 
 Hvis eieren forsvinner før en registrert engangsoppgave kjører eller mens en gjentakende oppgave venter på å kjøre, blir oppgaven en global engangsoppgave med samme handle. Ingen kode fra pluginen kjøres under oppryddingen. `on_leave` (her `Left`) er satt opp til neste oppgavetick og får de opprinnelige bytene i `captures` og en `GlobalCtx` uten tilgang til regionen. Det vanlige tidsbudsjettet per tick gjelder, og du kan fortsatt avbryte oppgaven.
 

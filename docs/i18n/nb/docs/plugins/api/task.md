@@ -116,7 +116,7 @@ Planlegger en engangsoppgave eller en gjentakende oppgave for en spiller, en ent
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 510 | 1.136 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+| 556 | 1.159 | region, global, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_task_schedule_until_leave(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);

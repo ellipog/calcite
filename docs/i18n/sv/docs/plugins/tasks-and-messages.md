@@ -56,7 +56,7 @@ pub fn show(ctx: RegionCtx, m: Tip) ! AbiError {
 
 En plugin kan ha upp till 65 536 uppgifter. En uppgift som schemaläggs i en region bekräftas vid barriären i slutet av ticken. Om flera regioner tar pluginens sista lediga platser i en tick vinner de lägre region-id:na, sedan ordningen som uppgifterna schemalades i; värden loggar varje uppgift som den avvisar, och dess handtag blir inaktuellt.
 
-Från och med API `1.136` kan du använda `calcite.kit.schedule_until_leave` för att få ett återanrop när en spelare loggar ut, en entitet försvinner eller laddas ur, eller en chunk laddas ur. Med två `@task`-delar schemalägger `schedule_until_leave(ctx, TaskOn.Player(p), 20, 0, Ready.callback(), Left.callback(), captures)` en körning av `Ready` efter 20 tickar med en `RegionCtx`. Du kan också hantera återanropsnumren själv i `on_call`.
+Från och med API `1.159` kan du använda `calcite.kit.schedule_until_leave` för att få ett återanrop när en spelare loggar ut, en entitet försvinner eller laddas ur, eller en chunk laddas ur. Med två `@task`-delar schemalägger `schedule_until_leave(ctx, TaskOn.Player(p), 20, 0, Ready.callback(), Left.callback(), captures)` en körning av `Ready` efter 20 tickar med en `RegionCtx`. Du kan också hantera återanropsnumren själv i `on_call`.
 
 Om ägaren försvinner innan en bekräftad engångsuppgift körs eller medan nästa upprepning väntar blir uppgiften en global engångsuppgift med samma handtag. Ingen kod från pluginen körs under städningen. `on_leave` (här `Left`) är schemalagt till nästa uppgiftstick och får de ursprungliga bytena i `captures` och en `GlobalCtx` utan tillgång till regionen. Den vanliga tidsbudgeten per tick gäller och du kan fortfarande avbryta uppgiften.
 

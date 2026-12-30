@@ -56,7 +56,7 @@ pub fn show(ctx: RegionCtx, m: Tip) ! AbiError {
 
 一个插件最多可以有 65,536 个任务。在区域中安排的任务在游戏刻结束时的同步屏障处提交。如果多个区域在同一游戏刻内占用了插件最后的空闲名额，区域 ID 较小者优先，其次按任务的安排顺序；宿主会为每个被拒绝的任务记录日志，其句柄随之失效。
 
-从 API `1.136` 起，可用 `calcite.kit.schedule_until_leave` 在玩家退出、实体消失或卸载、区块卸载时收到回调。假设有两个 `@task` 组件，`schedule_until_leave(ctx, TaskOn.Player(p), 20, 0, Ready.callback(), Left.callback(), captures)` 会安排 `Ready` 在 20 个游戏刻后用 `RegionCtx` 运行。也可以在 `on_call` 中自行按回调编号分派。
+从 API `1.159` 起，可用 `calcite.kit.schedule_until_leave` 在玩家退出、实体消失或卸载、区块卸载时收到回调。假设有两个 `@task` 组件，`schedule_until_leave(ctx, TaskOn.Player(p), 20, 0, Ready.callback(), Left.callback(), captures)` 会安排 `Ready` 在 20 个游戏刻后用 `RegionCtx` 运行。也可以在 `on_call` 中自行按回调编号分派。
 
 任务提交后，如果所有者在单次任务运行前或等待下一次重复运行时离开，同一句柄就会指向一个全局单次任务。清理期间不会执行插件代码。`on_leave`（这里是 `Left`）预定在下一个任务刻运行，收到原来的 `captures` 和无法访问区域的 `GlobalCtx`。通常的每刻预算仍然适用，此时仍可取消任务。
 

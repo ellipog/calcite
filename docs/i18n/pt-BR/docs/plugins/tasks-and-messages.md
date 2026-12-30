@@ -56,7 +56,7 @@ O callback é um número que o plugin escolhe, e o host o devolve com as captura
 
 Um plugin pode ter até 65.536 tarefas. Uma tarefa agendada em uma região é confirmada na barreira no fim do tick. Se várias regiões ocuparem as últimas vagas livres do plugin em um mesmo tick, vencem os IDs de região menores e, depois, a ordem em que as tarefas foram agendadas; o host registra no log cada tarefa que rejeita, e o handle dela fica obsoleto.
 
-A partir da API `1.136`, use `calcite.kit.schedule_until_leave` para receber um callback quando um jogador sair, uma entidade desaparecer ou for descarregada, ou um chunk for descarregado. Com dois componentes `@task`, `schedule_until_leave(ctx, TaskOn.Player(p), 20, 0, Ready.callback(), Left.callback(), captures)` agenda `Ready` para rodar após 20 ticks com um `RegionCtx`. Você também pode tratar os números dos callbacks em `on_call`.
+A partir da API `1.159`, use `calcite.kit.schedule_until_leave` para receber um callback quando um jogador sair, uma entidade desaparecer ou for descarregada, ou um chunk for descarregado. Com dois componentes `@task`, `schedule_until_leave(ctx, TaskOn.Player(p), 20, 0, Ready.callback(), Left.callback(), captures)` agenda `Ready` para rodar após 20 ticks com um `RegionCtx`. Você também pode tratar os números dos callbacks em `on_call`.
 
 Se o dono sair antes da execução de uma tarefa única já confirmada ou enquanto uma repetição estiver pendente, a tarefa mantém o identificador e passa a rodar uma única vez na instância global. A limpeza não executa código do plugin. `on_leave` (aqui, `Left`) fica agendado para o próximo tick de tarefas, com os `captures` originais e um `GlobalCtx` sem acesso à região. O orçamento normal por tick se aplica e você ainda pode cancelar a tarefa.
 

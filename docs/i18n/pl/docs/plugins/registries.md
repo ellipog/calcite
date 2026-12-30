@@ -77,7 +77,7 @@ grant = ["registries"]
 
 ## Wywołania {#calls}
 
-Te wywołania działają tylko w instancji globalnej podczas ładowania wtyczki. Funkcję `recipe_register` opisano w [osobnej sekcji](#recipes).
+Te wywołania działają tylko w instancji globalnej podczas ładowania wtyczki. Funkcje `recipe_register` i `loot_table_add` opisano w osobnych sekcjach: [receptury](#recipes) i [tabele łupów](#loot-tables).
 
 | Wywołanie | Działanie | Możliwe błędy |
 | --- | --- | --- |
@@ -99,6 +99,24 @@ import calcite.registry_sets.{RegistrySet}
 fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
     let logs = try RegistrySet.tag(REGISTRY_BLOCK, "minecraft:logs")
     return try logs.contains(ctx, block)
+}
+```
+
+W instancji live natywnej wtyczki `set.snapshot(ctx)` rozwija tag w kolejności pakietów lub sprawdza jawną listę w kolejności dodawania wpisów. Wynikowy `RegistrySnapshot` zawiera każdą nazwę tylko raz. Pusty tag jest prawidłowy. Brak tagu daje `not_found`, a tabele łupów i wymiary zwracają `unsupported`. Migawka tagu pomija wycofane przedmioty i zachowuje kolejność pozostałych wpisów. Dla jawnych list `set.explicit_snapshot(ctx)` działa w każdym zakresie, również w WebAssembly.
+
+Odczytaj liczbę wpisów za pomocą `len()`, przejdź po `names()` lub sprawdź zapisaną nazwę przez `contains_name`. Użyj `contains(ctx, entry)`, aby sprawdzić bieżący uchwyt, i `entries(ctx)`, aby ponownie odszukać wszystkie nazwy. Jeśli choć jednej nie da się znaleźć, nie otrzymasz częściowej listy. Migawka zapisana w instancji live zachowuje nazwy po wykonaniu `/reload`. Aby zobaczyć zmiany, utwórz nową migawkę pierwotnego zbioru. Polecenie `/plugin reload` zastępuje instancję live i usuwa zapisane w niej migawki.
+
+`intersection` i `difference` zachowują kolejność z lewej strony. `union` dopisuje nowe nazwy w kolejności ich występowania po prawej stronie. Łączenie różnych rejestrów daje `bad_argument` nawet przy pustych migawkach.
+
+```calx
+import calcite.{AbiError, LiveCtx, REGISTRY_BLOCK}
+import calcite.registry_sets.{RegistrySet}
+
+fn available_logs(ctx: LiveCtx, excluded: RegistrySet) -> List<String> ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "logs")
+    let all = try logs.snapshot(ctx)
+    let skip = try excluded.snapshot(ctx)
+    return (try all.difference(skip)).names()
 }
 ```
 
@@ -139,6 +157,10 @@ W przestrzeni nazw `camp` identyfikator to `camp:bell`. Aby czujniki słyszały 
 
 Starsze wersje API i definicje bez `notification` rezerwują tylko nazwę. Odczyt ustawień zwraca `unsupported`, a wysłanie zdarzenia zwraca `not_found`.
 
+## Efekty i mikstury {#effects-and-potions}
+
+`calcite.status_effects` działa w każdym zakresie. `EffectType.read(ctx, speed, 1)` (`effect_info`) zwraca kolor i kategorię efektu Szybkość II. Lista `modifiers` wskazuje, o ile zmienia się prędkość ruchu. `potion_effects(ctx, potion, 0.5f32)` zwraca `List<ItemEffect>` z czasem trwania skróconym o połowę i zaokrąglonym w dół do pełnych ticków, ale nie krótszym niż jeden tick. Użyj `effect(ctx, dose)`, aby odczytać definicję efektu o sile danej dawki. Wywołania używają uchwytów rejestru. Nie nakładają efektów i pomijają niestandardowe efekty w butelce.
+
 ## Pliki tagów {#tag-files}
 
 Użyj `calcite.tag_files`, aby zapisać tag w paczce danych. Zapisz JSON z `tools_file` pod zwróconą ścieżką `data/garden/tags/item/tools.json`. Podaj `TagEntry.id` bez początkowego znaku `#`. Ustaw `tag: true`, aby dołączyć inny tag z tego samego rejestru, lub `required: false`, aby pominąć odwołanie do nieistniejącego elementu.
@@ -163,6 +185,38 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 
 `TagFile.read` i `TagFile.json` zachowują kolejność i powtórzenia odwołań w jednym pliku. Domyślna przestrzeń nazw to `minecraft`. Serwer łączy paczki po kolei, rozwija zagnieżdżone tagi i zachowuje pierwsze wystąpienie każdego wpisu. Użyj `replace: true`, aby odrzucić wpisy z wcześniejszych paczek, a `live_tag`, aby odczytać aktualną zawartość tagu.
 
+## Listy okien dialogowych {#dialog-lists}
+
+Użyj `calcite.dialog_lists`, aby utworzyć menu w paczce danych. Zapisz zwrócony JSON w `data/garden/dialog/guide.json`, a tag zdefiniuj w `data/garden/tags/dialog/trails.json`. Jeśli odpowiedź ma trafić do wtyczki, zobacz [wirtualne okna dialogowe](virtual-objects.md#dialogs).
+
+```calx
+import calcite.{AbiError}
+import calcite.dialog_lists.{DialogList, DialogRef, Dialogs}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn guide_file() -> (String, Json) ! AbiError {
+    let trails = DialogList { title: Json.Str("Trails"), dialogs: Dialogs.Tag("garden:trails") }
+    let guide = DialogList {
+        title: Json.Str("Guide"),
+        dialogs: Dialogs.Entries([
+            DialogRef.Named("minecraft:server_links"),
+            DialogRef.Inline(try trails.json()),
+        ]),
+        columns: 1,
+    }
+    return (try pack_path("dialog", "garden:guide"), try guide.json())
+}
+```
+
+`Dialogs.Tag` przyjmuje identyfikator tagu dla całej listy bez znaku `#`. `Dialogs.Entries` zachowuje kolejność i powtórzenia okien wskazanych nazwą oraz zdefiniowanych bezpośrednio na liście. `DialogList.read` akceptuje też pustą listę lub pojedynczy cel. `json` zapisuje pojedynczy cel bez otaczającej go listy. Nazwy i tagi bez przestrzeni nazw otrzymują `minecraft`.
+
+`columns` ma domyślną wartość 2 i musi być dodatnie. `button_width` ma domyślną wartość 150 i przyjmuje wartości od 1 do 1024. Aby ustawić `after_action` na `none`, ustaw `pause` na false. `DialogList.live` odczytuje wybrany plik paczki według identyfikatora. Podczas ładowania paczek serwer wyszukuje identyfikatory i tagi oraz sprawdza formatowany tekst, akcje, elementy treści i pola wejściowe.
+
+Polecenie `/reload` ponownie odczytuje tagi i zachowuje definicje okien dialogowych wczytane przy starcie serwera. Po zmianie pliku okna dialogowego `DialogList.live` może odczytać nową wersję. Do ponownego uruchomienia serwera gracze nadal otrzymują starą wersję.
+
+Aby pokazać listę przez [`dialog_show`](virtual-objects.md#pause-screen-dialogs) albo otwierać ją z ekranu Esc, zamień jej JSON na NBT za pomocą `to_bytes(parse_snbt("{json}")!)`. `to_bytes` jest w `calcite.kit`, a `parse_snbt` w `std.nbt`. Oba wywołania przyjmują do 64 poziomów zagnieżdżenia. Plik w paczce danych może mieć ich więcej.
+
 ## Co można zarejestrować {#what-can-be-registered}
 
 | Rejestr | Klucze definicji |
@@ -179,7 +233,7 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 | `REGISTRY_SOUND_EVENT` | `range` określa stały zasięg słyszalności dźwięku. |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`. |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec` oraz `fallback`, czyli zastępczy typ argumentu z podstawowej gry (domyślnie `brigadier:string`). |
-| `REGISTRY_MOB_EFFECT` | `category` o wartości `beneficial`, `harmful` lub `neutral`, `color` w formacie `0xRRGGBB` oraz `instant`. |
+| `REGISTRY_MOB_EFFECT` | `category` o wartości `beneficial`, `harmful` lub `neutral`, `color` w formacie `0xRRGGBB` oraz `instant`. `modifiers` to lista tego, co efekt zmienia, dopóki trwa, każda pozycja z `attribute`, atrybutem z gry podstawowej, który może wystąpić tylko raz, `amount`, czyli wartością na poziom, i `operation`: `add_value` (domyślnie), `add_multiplied_base` lub `add_multiplied_total`. Za wszystko inne odpowiada wtyczka. Gracze i moby zachowują go po zapisie, a `/effect` nadaje go po ID. Klient dowiaduje się o nim tylko wtedy, gdy zawiera go mapowanie. |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id` wskazuje grafikę w atlasie `map_decorations` klienta (domyślnie identyfikator samego wpisu). `show_on_item_frame` określa, czy znacznik jest widoczny na mapie w ramce (domyślnie nie). `track_count` określa, czy znacznik wlicza się do limitu 256 dekoracji, po przekroczeniu którego nie można już dodawać sztandarów do mapy (domyślnie nie). Aby umieścić taki znacznik na mapie, użyj [`live_map_mark`](live-instance.md#marks-on-maps). Klient, który nie zna tego typu, nie otrzymuje takich znaczników. |
 
 Jeśli we wpisie brakuje klucza, obowiązuje jego wartość domyślna. Host zachowuje też klucze, których nie rozpoznaje. Dla bloków i typów bytów możesz dodatkowo podać `callbacks`, czyli opisaną poniżej listę metod obsługiwanych przez wtyczkę. Biomy i typy obrażeń zachowują podaną definicję. Host sprawdza [zaklęcia](#enchantments) tym samym kodekiem co w paczkach danych.
@@ -251,6 +305,10 @@ pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 Trzymając miecz, wypróbuj `/enchant @s runes:edge 2`. Funkcja `level_on` odczytuje poziomy aktywne, `stored_in` zapisane, a `book` tworzy zaklętą książkę. `Levels.of` wybiera komponent dla `ItemEdit`. W `Levels.set` wartość 0 usuwa zaklęcie, a wartości od 1 do 255 ustawiają poziom bez sprawdzania zwykłych ograniczeń i konfliktów. Wywołaj `Levels.put` przed utworzeniem stosu.
+
+Po wczytaniu sprawdź typ przedmiotu za pomocą `supports(ctx, id, edit.item_id())` ([`enchantment_supports`](api/inventory.md#enchantment_supports)) z modułu `calcite.enchantments`. Dodaj `primary: true`, aby sprawdzić, czy przedmiot należy do podstawowych. Przy wyborze według poziomów ten warunek jest pomijany dla zwykłej książki (`minecraft:book`). `conflicts(ctx, a, b)` ([`enchantment_conflicts`](api/inventory.md#enchantment_conflicts)) sprawdza wykluczenia w obu kierunkach i uznaje dwa takie same zaklęcia za konflikt. Do sprawdzania aktywnych lub zapisanych poziomów służy `levels.conflicts(ctx, id)`. Nieznana nazwa powoduje błąd nawet wtedy, gdy wcześniej wykryto konflikt.
+
+`preview(ctx, edit, 20, 42)` ([`item_enchantment_preview`](api/inventory.md#item_enchantment_preview)) zwraca niezależną listę `List` par (pełny identyfikator zaklęcia, poziom) w kolejności wyboru dla kosztu 20 poziomów i ziarna 42. Przy wyborze używa wartości `enchantable` stosu oraz `minecraft:in_enchanting_table`. Podaj `tag: ""`, aby uwzględnić wszystkie zaklęcia. Brak tagu powoduje błąd. Jeśli żadne zaklęcie nie spełnia warunków, lista jest pusta. W przypadku zwykłej książki podgląd pokazuje poziomy, które można zapisać. Przed połączeniem sprawdź osobno istniejące poziomy. Podgląd pozostawia przedmiot, ekwipunek, doświadczenie i ziarno gracza bez zmian. Podgląd kończy się przed ostatnimi krokami stołu do zaklinania. Jeśli stół wybierze kilka zaklęć dla zwykłej książki, losowo usuwa jedno z nich. Jeśli pozostało jakieś zaklęcie, losuje wskazówkę.
 
 Klient bez modyfikacji dostaje wpis podczas konfiguracji. Dodaj ID do `#minecraft:in_enchanting_table` w paczce danych, aby udostępnić zaklęcie na stole do zaklinania. Zachowaj to samo ID po ponownym uruchomieniu. Powtórzone ID w paczce zatrzymuje ładowanie, a przeładowanie nie może usunąć zaklęcia.
 
@@ -504,6 +562,26 @@ Wywołania na żywo odczytują plik z wybranej paczki o najwyższym priorytecie.
 
 W `ItemEdit` metody `ArmorTrim.set` i `ArmorTrim.read` obsługują wpisy wskazane nazwą i zdefiniowane bezpośrednio w przedmiocie. Tak samo działają `set_banner_layers` i `banner_layers`. Opisy zdobień osadzone w przedmiocie używają typu `Tag`. Do składnika kowalskiego użyj `TrimMaterialRef.set`. Funkcje `set_painting` i `set_pottery_pattern` przyjmują klucze rejestru. Wywołaj `build`, aby sprawdzić odwołania.
 
+### Ustawione sztandary i zdobione garnki {#placed-banners-and-decorated-pots}
+
+Odczytuj wczytane bloki w swoim regionie lub użyj `whole_world` w kontekście serwera. Zrób to przed dodaniem zmian tego samego bloku do kolejki. `PlacedBanner.read` pobiera kolor tła ze stanu bloku i zachowuje formatowanie nazwy oraz kolejność warstw wzoru. `DecoratedPot.read` tworzy migawkę bez otwierania garnka. Obie metody odczytują zapisane dane za pomocą `decode(ctx, state, bytes)`.
+
+Strony `back`, `left`, `right` i `front` zależą od ustawienia garnka. Każda strona może mieć szablon `ItemEdit`. Brak wartości różni się od jawnie podanej cegły. Użyj `pot_decorations(ctx, item)`, aby odczytać te same strony przedmiotu. Dekoracje zachowują nieaktywne zaklęcia. Zarówno szablony poszczególnych stron, jak i stos w garnku zachowują zapisaną liczbę przedmiotów od 1 do 99, nawet jeśli bieżący limit stosu jest niższy. Przed zapisem sprawdź każdy stos za pomocą `build(ctx)`.
+
+`PotContents.Empty` oznacza pusty garnek, `PotContents.Item` przechowywany stos, a `PotContents.Loot` tabelę łupów z ziarnem przed losowaniem. Wartość liczbowa pola `LootTableSeed` jest zaokrąglana w dół. Jeśli brakuje tego pola, przyjmowana jest wartość 0. W przypadku braku `LootTable` ziarno jest pomijane.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{DecoratedPot, PlacedBanner}
+
+pub fn describe_pair(ctx: RegionCtx, world: World, flag: BlockPos, vase: BlockPos) -> String ! AbiError {
+    let banner = try PlacedBanner.read(ctx, world, flag)
+    let pot = try DecoratedPot.read(ctx, world, vase)
+    let front = if let side = pot.decorations.front { side.item_id() } else { "-" }
+    return "{banner.base_color} {banner.layers.len()} {front}"
+}
+```
+
 ## Receptury {#recipes}
 
 Wywołanie `recipe_register(name, definition)` dodaje recepturę podczas ładowania wtyczki. Argument `definition` to tekst JSON w formacie receptury z paczki danych, z pełnym identyfikatorem w polu `type`. Wywołanie wymaga uprawnienia `registries`.
@@ -572,6 +650,50 @@ Receptura z paczki danych o tej samej nazwie ma pierwszeństwo. Domyślnie podcz
 Przy ustawieniu `plugin-reload-registry-policy=reconfigure` zadeklaruj pełną listę w `on_load`. Zachowaj nazwę, aby zmienić recepturę, nadaj nową nazwę, aby dodać recepturę, lub pomiń recepturę, aby ją usunąć. Po udanym przeładowaniu kolejność wtyczek pozostaje bez zmian, a serwer aktualizuje książki receptur i podgląd wyników w otwartych oknach wytwarzania. Jeśli serwer odrzuci przeładowanie, nadal obowiązują dotychczasowe receptury.
 
 Wywołanie zwraca błąd `bad_argument`, jeśli nie da się odczytać definicji, jej rozmiar przekracza 8192 bajty albo nazwa ma więcej niż 256 bajtów lub należy do innej przestrzeni nazw. Zajęta nazwa powoduje błąd `conflict`. Przekroczenie limitu 256 receptur na wtyczkę lub 1024 na wszystkie wtyczki powoduje błąd `budget_exceeded`. Po załadowaniu wtyczki wywołanie zwraca `wrong_phase`.
+
+## Tabele łupów {#loot-tables}
+
+`loot_table_add(table, definition, flags)` dodaje pule do tabeli łupów podczas ładowania wtyczki. Tabela może pochodzić z vanilla, z paczki danych lub z samej wtyczki. Wywołanie wymaga `registries` i API 1.157.
+
+`definition` to tekst JSON zawierający tylko `pools`, zapisany tak jak w tabeli z paczki danych. Pule są losowane po pulach tabeli, w kolejności ładowania wtyczek. Serwer dodaje je, gdy wczytuje paczki danych, czyli przy starcie i przy każdym `/reload`, więc podczas losowania nie działa żaden kod wtyczki.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "tags", name: "Tags", version: "0.1.0")
+pub struct Tags {
+    loot: Loot
+}
+
+pub struct Loot {}
+
+impl Part for Loot {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        // One dungeon chest in ten gets an extra name tag.
+        try ctx.loot_table_add(String("minecraft:chests/simple_dungeon"), String(#"
+            {
+              "pools": [{
+                "rolls": 1,
+                "condition": { "type": "minecraft:random_chance", "chance": 0.1 },
+                "entries": [{ "type": "minecraft:item", "name": "minecraft:name_tag" }]
+              }]
+            }
+        "#), 0)
+    }
+}
+```
+
+Przy `flags` równym 0 tabela z paczki danych świata pozostaje taka, jak w tej paczce. Podaj `LOOT_ADD_DATA_PACKS`, aby dodać pule także tam.
+
+Serwer pomija dodatek, którego nie może użyć, i zapisuje w logu powód wraz z nazwą wtyczki: tabela nie istnieje, pul nie da się odczytać lub wskazują coś, czego nie ma. Jeśli pule wtyczki uniemożliwiłyby wczytanie paczek danych, na przykład przez tabelę zawierającą samą siebie, serwer pomija wszystkie dodatki tej wtyczki.
+
+Domyślnie przeładowana wtyczka musi zadeklarować te same dodatki w tej samej kolejności. Przy ustawieniu `plugin-reload-registry-policy=reconfigure` nowa lista zastępuje starą, a tabele zmieniają się przy następnym `/reload`.
+
+Serwer z dodatkami nie korzysta z pamięci podręcznej rozruchu, więc uruchamia się dłużej. Długi łańcuch tabel, z których każda kilka razy wymienia następną, może bardzo spowolnić wczytywanie. Pule, przez które tabela miałaby ponad 512 poziomów, są pomijane. Po następnym `/reload` pule wyłączonej wtyczki znikają.
+
+Wywołanie zwraca `bad_argument`, gdy tabela nie jest identyfikatorem lub przekracza 256 bajtów, gdy definicja przekracza 8192 bajty lub zawiera coś innego niż niepustą listę `pools`, oraz przy innych flagach. Zwraca `budget_exceeded` powyżej 256 dodatków na wtyczkę lub 1024 łącznie, a po załadowaniu `wrong_phase`.
 
 ## Instrumenty i utwory szafy grającej {#instruments-and-jukebox-songs}
 

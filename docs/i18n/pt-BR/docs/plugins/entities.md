@@ -47,6 +47,52 @@ Eventos regionais, tarefas que acompanham um jogador e comandos regionais podem 
 
 A chamada falha com `stale_handle` para uma entidade que não encontra e com `out_of_region` para uma em outra região.
 
+## Acesso a chunks e consultas de entidades {#chunk-access-and-entity-queries}
+
+A partir da API 1.154, `ctx.region_owns_chunks(world, min_x, min_z, max_x, max_z)` verifica todos os chunks entre os dois cantos, inclusive os das extremidades. Limites invertidos, mais de 1024 chunks ou um chunk fora da faixa `i32` das coordenadas de bloco resultam em `bad_argument`. Um identificador de mundo desatualizado resulta em `stale_handle`.
+
+Uma região só retorna verdadeiro se todos os chunks pertencerem a ela. Os emprestados a esta chamada também contam. Para uma área válida, o escopo de servidor com `whole_world` retorna verdadeiro. Os escopos global e ao vivo retornam falso. O resultado não identifica o proprietário nem garante que os chunks estejam carregados, que haja permissão de escrita ou que o acesso continue na próxima chamada.
+
+Em `calcite.regions`, `owns_chunk`, `owns_block` e `owns_location` verificam um quadrado com raio de 0 a 15 chunks. O padrão é 0. `owns_entity` retorna falso em caso de `out_of_region` e propaga os outros erros.
+
+`ctx.entities_in_box_filtered(world, box, filter)` recebe uma `BlockBox` e um `Filter` que o plugin registrou no carregamento atual. Mantém o teste de posição, o snapshot e a ordem de `entities_in_box` sem ampliar o acesso.
+
+As funções `entities` e `nearest` do SDK aceitam um filtro opcional. Elas verificam as posições exatas em uma `Aabb`, incluindo os limites inferiores e excluindo os superiores. `nearest` recebe um ponto `Vec3` e escolhe a primeira entidade em caso de empate na distância. Use um comprimento positivo em cada eixo e um ponto com coordenadas finitas.
+
+`count_in_block` retorna `none` fora da região e `some(0)` para um bloco acessível sem entidades correspondentes.
+
+```calx
+import calcite.{AbiError, BlockPos, Filter, RegionCtx, World}
+import calcite.geometry.{block_bounds}
+import calcite.regions.{entities, owns_block}
+
+pub fn count_in_block(ctx: RegionCtx, world: World, at: BlockPos, wanted: Filter) -> usize? ! AbiError {
+    if not (try owns_block(ctx, world, at)) { return none }
+    let matches = try entities(ctx, world, block_bounds(at), filter: some(wanted))
+    return some(matches.len())
+}
+```
+
+## Armas de ataque {#attack-weapons}
+
+Use `AttackWeapon.read(ctx, entity)` em uma região ou com `whole_world`. Para um jogador, passe o resultado de `ctx.player_entity(player)`. Em uma instância ao vivo, use `AttackWeapon.live(ctx, entity)` (`live_entity_weapon`). A leitura mostra a pilha atual. Alterações na fila entram em vigor após a confirmação.
+
+O campo `source` é do tipo `WeaponSource`. Para jogadores, a prioridade é a mão da estocada, seguida pelo ataque giratório ativo e depois pela mão principal. O giro pode ocorrer sem arma mesmo com a mão ocupada. Criaturas e suportes de armaduras usam a mão principal. O campo opcional `item` é uma cópia independente do tipo `ItemEdit`. Editá-la mantém a entidade intacta.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.weapons.{AttackWeapon, SavedLauncher}
+
+pub fn saved_crossbow(ctx: RegionCtx, arrow: Entity) -> ItemEdit? ! AbiError {
+    let hit = try AttackWeapon.read(ctx, arrow)
+    if let SavedLauncher.Crossbow = hit.saved_launcher() { return hit.item.copy() }
+    return none
+}
+```
+
+Flechas comuns e espectrais guardam a arma separadamente do item que pode ser coletado. `saved_launcher()` identifica o arco ou a besta pelo ID salvo e preserva os demais IDs como `SavedLauncher.Other(id)`. Um comando pode definir essa pilha e os impactos podem desgastar a arma até quebrá-la. Só o ID não revela como a flecha foi disparada. Tridentes, bolas de neve e bolas de gelo usam a própria pilha. O SDK preserva uma origem desconhecida como `WeaponSource.Other(name)`. Foguetes de artifício não têm espaço para arma.
+
 ## Itens soltos {#dropped-items}
 
 Use `calcite.dropped_items` com um `minecraft:item` em uma região ou com `whole_world`. Os dois UUIDs opcionais têm funções diferentes. `owner` restringe a coleta a um jogador. `thrower` registra quem lançou o item. `ready_for` verifica apenas o dono e o tempo de espera. O vínculo da pilha, a proteção, os eventos e o espaço no inventário também influenciam a coleta. Funis ignoram o dono e o tempo de espera, e as criaturas ignoram o dono.
@@ -120,6 +166,7 @@ Toda chamada que recebe uma entidade também pode falhar com `stale_handle` para
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Lê a entidade, como acima. | `stale_handle`, `out_of_region`. |
+| `entity_weapon(entity)` | Lê a origem atual e a pilha opcional. | `out_of_region`, `bad_argument` para outros tipos, `unsupported` ou `wrong_phase` se a chamada não tiver acesso à visão, `budget_exceeded` acima de 1 MiB. A chamada retorna `conflict` se outra thread estiver responsável pela entidade. |
 | `entities_in_box(world, box)` | Jogadores por ordem de entrada, depois as outras entidades por ID. | `out_of_region` quando algum chunk da caixa está fora da região. `bad_argument` para uma caixa com os cantos invertidos ou com mais de 1024 chunks. `stale_handle` para um mundo que não está carregado. |
 | `entity_filter(spec)` | O filtro para o que `spec` pede, um composto NBT com `types`, `type_tag` e `category`, todos opcionais. O mesmo `spec` sempre dá o mesmo filtro. [`@entity_filter`](events.md#entity-filters) a chama. | `bad_argument` para uma chave ou categoria desconhecida ou um valor do tipo errado. `bad_layout` para bytes que não são um composto NBT. `budget_exceeded` acima de 64 filtros em um plugin. `not_found` depois do carregamento para um filtro que o plugin nunca criou. |
 | `entity_matches(entity, filter)` | Se uma entidade, jogador ou não, passa em um filtro. | `bad_handle` ou `stale_handle` para um filtro que não é do plugin. `out_of_region`. |
@@ -176,6 +223,24 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 Ele precisa de `events` e `world_write`. Perto da borda de uma região, a caixa pode passar dela, e então `entities_in_box` falha com `out_of_region`.
+
+## Modelos de entidades {#entity-templates}
+
+`EntityTemplate.parse(ctx, text)` lê até 64 KiB de SNBT com no máximo 64 níveis de aninhamento. Se já tiver uma tag composta, use `EntityTemplate.from_nbt(ctx, tag)`. Ambos consultam a string `id` no registro de tipos de entidade. `id()` fornece o nome completo e `nbt()` retorna uma nova cópia. É possível guardar o modelo entre chamadas.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Vec3, World}
+import calcite.entity_templates.{EntityTemplate}
+
+pub fn pig(ctx: RegionCtx, world: World, at: Vec3) -> Entity ! AbiError {
+    let pet = try EntityTemplate.parse(ctx, #"{id:pig,Tags:['pet']}"#)
+    return try pet.spawn(ctx, world, at)
+}
+```
+
+Informe a posição ao gerar a entidade. Os modelos rejeitam `Pos`, `leash` e `RaidId` na raiz e reservam `UUID`, `UUIDMost`, `UUIDLeast`, `Passengers`, `Riding` e `RootVehicle` em qualquer nível, inclusive nos dados personalizados. Outras referências, como o dono, a equipe ou as memórias do cérebro, são copiadas como estão.
+
+`spawn` consulta o nome novamente e usa `entity_spawn` em uma região, ou no servidor com `whole_world`. Ele precisa de `world_write`. Se informar apenas o ID, os valores padrão serão mantidos. A leitura não verifica se o tipo pode ser invocado. Cada solicitação aceita reserva um novo identificador. O mundo ainda pode recusar a geração depois da chamada.
 
 ## Entidades de exibição e interação {#displays-and-interactions}
 
@@ -240,6 +305,43 @@ O mob cumpre uma ordem uma vez, na próxima vez que pensa. As metas ou o Brain d
 Uma ordem é descartada se o mob não pensa no próximo turno dele, como com `NoAI`, ou se o chunk dele não processa entidades. Ela espera enquanto `/tick freeze` está ativo. O que não é um mob retorna `unsupported`, assim como um dragão do End e um manequim. Um mob de outra região retorna `out_of_region`. Os alvos que um mob assume e o que `mob_attack` pode golpear são os mesmos da [IA de mobs](providers.md#mob-ai).
 
 ## Equipamento de criaturas {#mob-equipment}
+
+`WornEquipment.read` lê o equipamento de uma entidade viva que não seja jogador, inclusive suporte de armaduras ou manequim. Use `live` na instância live. Os itens são cópias independentes. `ItemEquipment.read` inclui as alterações na pilha. Use `ItemEquipment.defaults(ctx, id)` para um item novo. Sem preferência, `preferred_slot()` escolhe a mão principal. O exemplo conta os modificadores correspondentes, inclusive os ocultos. A contagem não indica os pontos de armadura. A lista também mostra modificadores que não terão efeito: um posterior com o mesmo atributo e ID substitui o anterior, e um item quebrado não aplica nenhum.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{ItemEquipment, Slot, WornEquipment}
+
+pub fn boot_modifiers(ctx: RegionCtx, entity: Entity) -> usize ! AbiError {
+    let gear = try WornEquipment.read(ctx, entity)
+    let boots = try gear.item(ctx, Slot.Feet) else return 0
+    let stats = try ItemEquipment.read(ctx, boots)
+    return stats.for_attribute("minecraft:armor", some(Slot.Feet)).len()
+}
+```
+
+Use `ModifierEdits` para alterar vários modificadores em uma cópia independente do tipo `ItemEdit`. Este exemplo remove um bônus de armadura antigo, se houver, e acrescenta um ponto de armadura no espaço dos pés. A edição falha se `trail:boots` já existir para `armor`. Para mudar o inventário, grave o item de volta em uma etapa separada.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.equipment.{EquipmentModifier, ModifierDisplay, ModifierEdits}
+import calcite.items.{ItemEdit, Modifier}
+
+pub fn upgrade_boot_bonus(ctx: RegionCtx, item: mut ItemEdit) -> bool ! AbiError {
+    let bonus = Modifier { attribute: "armor", id: "trail:boots", amount: 1.0, slot: "feet" }
+    let edits = ModifierEdits {
+        remove: [(String("armor"), String("trail:old_boots"))],
+        insert: [EquipmentModifier { modifier: bonus, display: ModifierDisplay.Default }],
+    }
+    return try edits.apply(ctx, mut item)
+}
+```
+
+O atributo e o ID do modificador formam um par que identifica cada entrada. Nomes sem namespace ou iniciados por `:` usam `minecraft`. Um ID pode aparecer em atributos diferentes. `insert` acrescenta as entradas ao final na ordem indicada. `update` exige um par existente e altera a quantidade, a operação e o espaço de equipamento, preservando a exibição e a posição na lista. `ItemEdit.modifier` continua permitindo adicionar ou atualizar uma entrada.
+
+`remove` recebe pares. `remove_slots` remove por inteiro cada entrada que se aplica a algum dos espaços selecionados. `any` abrange todos os espaços, `hand` as duas mãos e `armor` inclui o corpo e exclui a sela. As demais entradas mantêm a ordem. Edições individuais falham se houver pares duplicados, se uma entrada removida por espaço também for atualizada ou se houver um campo desconhecido em uma entrada pendente ou na sua exibição. Use `replace` sozinho para substituir a lista na ordem indicada, resolver duplicatas ou apagar todos os modificadores com `some([])`. As opções de exibição são `Default`, `Hidden` e `Override(Tag)` para texto personalizado com estilo opcional.
+
+`apply` valida o item editado por inteiro antes de aplicar a mudança. Um erro mantém a edição original intacta. O retorno só é true quando a lista efetiva muda. Edições vazias, remoções sem correspondência e listas equivalentes retornam false e preservam os valores herdados e as alterações pendentes.
 
 `MobEquipment.read(ctx, mob)` obtém uma captura do equipamento salvo da criatura e das chances básicas de ela soltá-lo. Use `RegionCtx` ou `ServerCtx` com `whole_world`. Os dados da entidade devem caber em 1 MiB. Jogadores, suportes de armadura e manequins não usam esse sorteio. `occupied()` lista os espaços ocupados na ordem do jogo, primeiro as mãos, depois a armadura dos pés à cabeça, a proteção do corpo e a sela. `item(ctx, slot)` retorna uma cópia independente do item ou `none`.
 

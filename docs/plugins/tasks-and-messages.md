@@ -56,7 +56,7 @@ The callback is a number the plugin picks, and the host hands it back with the c
 
 A plugin can have up to 65,536 tasks. A task scheduled in a region is committed at the barrier at the end of the tick. If several regions take the plugin's last free slots in one tick, the lower region IDs win, then the order the tasks were scheduled in; the host logs each task it rejects, and its handle goes stale.
 
-In API `1.136` and later, use `calcite.kit.schedule_until_leave` to get a callback when a player logs out, an entity disappears or unloads, or a chunk unloads. With two `@task` parts, `schedule_until_leave(ctx, TaskOn.Player(p), 20, 0, Ready.callback(), Left.callback(), captures)` schedules `Ready` to run after 20 ticks with a `RegionCtx`. You can also dispatch the callback numbers yourself in `on_call`.
+In API `1.159` and later, use `calcite.kit.schedule_until_leave` to get a callback when a player logs out, an entity disappears or unloads, or a chunk unloads. With two `@task` parts, `schedule_until_leave(ctx, TaskOn.Player(p), 20, 0, Ready.callback(), Left.callback(), captures)` schedules `Ready` to run after 20 ticks with a `RegionCtx`. You can also dispatch the callback numbers yourself in `on_call`.
 
 If the owner leaves while a committed task is waiting for its first or next run, the task becomes a global one-shot with the same handle. Cleanup runs no plugin code. `on_leave` (`Left` here) is due on the next task tick with the original `captures` and a `GlobalCtx` without region access. The usual tick budget applies. You can still cancel the task.
 

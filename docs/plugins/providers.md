@@ -490,6 +490,8 @@ It doesn't ask about these rolls:
 - A table written inline, and the item a vault shows.
 - What a [live instance](live-instance.md) rolls or kills in its own calls.
 
+To add pools to a table, including one of these, use [`loot_table_add`](registries.md#loot-tables).
+
 Claiming a vanilla table under `blocks/`, `chests/`, `barrels/`, `dispensers/` or `pots/` fails with `unsupported`, except the vault rewards `minecraft:chests/trial_chambers/reward` and `minecraft:chests/trial_chambers/reward_ominous`. The server can't tell where a data pack rolls its own tables, so a claim on one loads even if it's never asked about.
 
 ## Trades
@@ -517,5 +519,28 @@ fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiErro
 ```
 
 `read_offers` returns independent copies in draw order. Each `TradeItem` has a count from 1 to 99. Costs match the listed components exactly. Only the result allows removal with an empty compound under a `!` key. `write_offers` checks the saved numbers and a 1 MiB limit on both encoded and accounted size. The server validates item and component names and calculates the customer’s price.
+
+Use `offer.adjusted_buy(ctx)` for the first cost with its saved adjustment, or `offer.villager_buy(ctx, 10, some(0))` for a customer with reputation 10 and Hero of the Village I. Omit the last argument for no effect. Both return a copy with demand and the stack limit applied. Neither changes the second cost, checks stock or opens a menu. Both call `trade_price` with one offer.
+
+Set `offer.keep_special_price = true` to keep `special_price` across customers and restocks. This skips reputation and Hero of the Village, including surcharges. Demand can still change the price. Use a zero multiplier to ignore demand too.
+
+Before relying on `keep_special_price` or `trade_price`, check that `ctx.abi_version()` returns at least `0x1008c` (API `1.140`). Older servers accept an `api_version` with the same major version. They discard the flag as soon as they draw the offer, so the next customer can silently change the special price. Vanilla also ignores the flag.
+
+To quote a price in a region, pass the `i64` value from `weighted()` directly to `villager_buy`. This example assumes no Hero of the Village effect. If the villager has no gossip or no entry for the customer, reputation defaults to zero. Read errors still propagate.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, STATUS_UNSUPPORTED, Uuid}
+import calcite.gossip.{VillagerGossip}
+import calcite.trade_offers.{TradeItem, TradeOffer}
+
+pub fn customer_quote(ctx: RegionCtx, villager: Entity, customer: Uuid, offer: TradeOffer) -> TradeItem ! AbiError {
+    if (try ctx.abi_version()) < 0x1008c { fail AbiError { code: STATUS_UNSUPPORTED } }
+    var reputation: i64 = 0
+    if let saved = try VillagerGossip.read(ctx, villager) {
+        if let points = saved.by_target.get(customer) { reputation = points.weighted() }
+    }
+    return try offer.villager_buy(ctx, reputation)
+}
+```
 
 Reference: [provider](api/provider.md), [providers](api/providers.md).

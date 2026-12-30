@@ -201,6 +201,8 @@ Ein Spieler hat einen Gegenstand auf einen Block angewendet oder den Block mit l
 | `face` | [`enum:Face`](types.md#face) | nein | Die angeklickte Blockseite. |
 | `hand` | [`enum:Hand`](types.md#hand) | nein | Die verwendete Hand. |
 | `item` | `item` | nein | Der Gegenstand in der Hand. Entfällt bei leerer Hand. Optional. |
+| `use_block` | `bool` | ja | Erlaubt dem angeklickten Block zu reagieren, etwa ein Menü zu öffnen. Vorgabe ist `true`. Wenn der Klick fortgesetzt wird, kann eine Live-Instanz ihn weiterhin verarbeiten und ihr Menü öffnen. |
+| `use_item` | `bool` | ja | Erlaubt dem Block, den gehaltenen Gegenstand zu verwenden, und dem Gegenstand, zu wirken oder platziert zu werden. Vorgabe ist `true`. |
 
 ## player_interact_entity
 
@@ -1147,6 +1149,10 @@ Eine bereits ausgeführte Spielaktion. Über dieses Ereignis kannst du sie nur b
 | `slot` | `str` | nein | Der Ausrüstungsslot des reparierten Gegenstands. Optional. |
 | `amount` | `i32` | nein | Durch diese Reparatur wiederhergestellte Haltbarkeit in Punkten. Optional. |
 | `block` | `block_pos` | nein | Der Zielblock der Aktion, sofern vorhanden. Optional. |
+| `mend_slot` | `i32` | nein | Inventarindex des Gegenstands zum Zeitpunkt der Reparatur, außerhalb des Inventars -1. Nur für `mending`. Optional. |
+| `xp_spent` | `i32` | nein | In diesem Schritt von `mending` verbrauchte Erfahrung. Bei einer kostenlosen Reparatur steht hier null. Optional. |
+| `xp_left` | `i32` | nein | Verbleibende Erfahrung direkt nach diesem Schritt von `mending`, vor der nächsten Reparatur oder dem Ereignis für den Erfahrungsgewinn. Optional. |
+| `xp_source` | `str` | nein | Quelle der Erfahrung für `mending`, entweder `orb` oder `mining`. Optional. |
 
 ## block_placed
 
@@ -1836,3 +1842,94 @@ Der Atem eines Drachen oder ein Drachenfeuerball erzeugt gleich eine Wolke. Abbr
 | `duration` | `i32` | nein | Aktive Ticks nach der Wartezeit, sofern die Wolke nicht früher entfernt wird. |
 | `targets` | [`list:handle:entity`](README.md#handles) | nein | Bei einem Feuerball bis zu 1024 Kandidaten für den Mittelpunkt in Suchreihenfolge. Die Liste kann leer sein. Die Kandidaten werden nicht unbedingt getroffen. Optional. |
 | `more` | `bool` | nein | Bei einem Feuerball wahr, wenn Kandidaten fehlen. Optional. |
+
+## player_change_server
+
+Ein Spieler soll über `player_change_server` auf einen anderen Server des Netzwerks wechseln. Bei einem Abbruch bleibt er hier. Das Ereignis wird nicht ausgelöst, wenn das Netzwerk einen Spieler auf den Einstiegsserver zurückschickt, etwa nach einem Kick.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 115 | 1.136 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `server` | `str` | ja | Die ID des anderen Servers. Ist es kein anderer Server des Netzwerks, bleibt die bisherige Angabe erhalten. |
+
+## mob_block_contact
+
+Ein Mob hat einen Block berührt, der ihn beeinflussen kann. Brich das Ereignis ab, um die Wirkung dieses Blocks für diesen Durchgang zu überspringen. Andere Blöcke und Flüssigkeiten wirken weiterhin. Der Filter wählt den Mob aus.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 116 | 1.139 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Mob. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block, den der Mob berührt hat. |
+| `state` | `u32` | nein | Die Laufzeit-ID des Blockzustands bei der Berührung. |
+
+## structure_placed
+
+Ein Befehl `/place structure` hat alle Chunks fehlerfrei bearbeitet. Das Ereignis tritt einmal in der Region der angegebenen Position auf. Natürliche Generierung und andere Platzierungsbefehle sind ausgeschlossen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 117 | 1.141 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Befehls. |
+| `structure` | `str` | nein | Die ID der Struktur mit Namensraum. |
+| `pos` | `block_pos` | nein | Die angegebene Blockposition. |
+| `min` | `block_pos` | nein | Die kleinsten Koordinaten aller Teile nach der Platzierung, jeweils einschließlich. |
+| `max` | `block_pos` | nein | Die größten Koordinaten aller Teile nach der Platzierung, jeweils einschließlich. |
+| `piece_count` | `i32` | nein | Die Anzahl der Teile im fertigen Strukturstart. |
+
+## plugin_broadcast
+
+Eine Systemnachricht eines Plugins steht an der Barriere bereit. Erfordert `broadcast_filter`. Ein Abbruch verhindert die Zustellung an Spieler und Konsole.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 118 | 1.146 | global | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nein | ID des sendenden Plugins. Ein Plugin erhält auch seine eigenen Ankündigungen. |
+| `message` | `text` | ja | Die zu sendende Textkomponente. |
+| `permission` | `str` | nein | Der ursprüngliche Berechtigungsknoten. Eine leere Zeichenfolge steht für alle. |
+| `players` | [`list:handle:player`](README.md#handles) | nein | Berechtigte Spieler in der Reihenfolge ihres Beitritts. Handler können keine Spieler hinzufügen. |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | ja | Diese Spieler auslassen. Eine neue Liste ersetzt alle bisherigen Ausschlüsse. Unbekannte oder doppelte Handles wirken sich nicht aus. Optional. |
+| `console` | `bool` | ja | Ob die Konsole eine Kopie erhält. Anfangs wahr. |
+
+## service_change
+
+Ein anderes Plugin hat einen Dienst bereitgestellt oder zurückgezogen. Erfordert `events` und `messaging`.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 119 | 1.149 | global | nein | `services` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nein | Die ID des Plugins, das den Dienst bereitstellt. |
+| `name` | `str` | nein | Der öffentliche Name des Dienstes ohne das Präfix `live:`. |
+| `version` | `str` | nein | Die exportierte Version ohne Build-Metadaten. |
+| `reason` | `str` | nein | `export` meldet eine Registrierung an. `reload`, `unload`, `faults` oder `budget` melden sie ab. |
+
+## terrain_result
+
+Meldet die Ergebnisse nur der anfragenden Plugin-Instanz. Jede Zeile beschreibt eine frühere Prüfung. Prüfe den Chunk vor der Verwendung erneut.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 120 | 1.154 | global | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `request` | `i64` | nein | Die positive Nummer, die `terrain_request_batch` zurückgibt. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die angefragte Welt. Ihr Handle kann abgelaufen sein. |
+| `chunks` | `nbt` | nein | In der Reihenfolge der Anfrage, einschließlich Duplikaten. Jeder Verbund enthält die Chunk-Koordinaten `x` und `z`, den Server-`tick` und den `status` `ready`, `expired` oder `closed`. `tick` ist die Zeit der Prüfung, wie `server_tick` sie angibt. Spätere Versionen können weitere Status ergänzen. |

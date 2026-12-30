@@ -117,6 +117,10 @@ In one region callback, pass the current slot from `inventory_get` to `spend`. O
 
 `change` inspects the patch. `component` reads the effective value. `unset` masks a default, `reset` restores it, and `copy_component` transfers one resolved value. Use `set` for any saved component its codec accepts. `Tool` rules resolve speed and drops separately in order. `modifier` replaces one attribute and ID pair. `on_consume` appends an effect.
 
+With API 1.142, `components(ctx)` ([`item_defaults`](api/inventory.md#item_defaults)) returns all effective values, including inherited ones. `item_defaults` returns `wrong_phase` in `on_load`, both on the first load and on plugin reload. `changed_keys()` lists just the edits, including removals. `overridden` checks whether the value differs from the default.
+
+`with_changes` copies selected edits into a new stack and checks the whole result. The filter gets full IDs. Selecting `minecraft:enchantments` or `minecraft:stored_enchantments` also copies the inactive enchantments for that component. `matches_without` ignores the listed components and, with a final `true`, the count. If the list names an unknown component, `matches_without` returns `not_found`. Item type and inactive enchantments still count.
+
 `parry` sets the normal maximum reach to four blocks and halves the damage of eligible hits while blocking. An item without `attack_range` uses the player's `entity_interaction_range`. After `parry` it uses the component's values instead, with a hitbox margin of 0.3 and a creative reach of 5. `read` includes inherited values and returns `none` for an absent component. `set` replaces just that component. All matching rules in `damage_reductions` contribute in order. An empty list blocks no damage. Use a `RegistrySet` of `REGISTRY_DAMAGE_TYPE` for `types` or `bypassed_by`, `BlockingWear` for item wear and `SoundEvent` for sounds.
 
 `put_data` and `put_tag` store namespaced, client-visible `custom_data`. Never trust it for charges or ownership. A private component stays on the server and is readable by other server plugins.
@@ -124,6 +128,26 @@ In one region callback, pass the current slot from `inventory_get` to `spend`. O
 Bind an individual stack with `edit.bind_to(ctx, owner)`, where `owner` is the player's UUID. Read it with `edit.bound_to(ctx)` or remove it with `edit.unbind(ctx)`. Save the edited stack. The UUID is visible in `minecraft:custom_data` under `calcite:soulbound`. Use a server with binding support. Older servers treat it as ordinary data.
 
 The owner can move and equip the item, but cannot drop it or store it in a chest. A bound block cannot be placed. A bound boat, minecart, armor stand or painting can, and becomes an ordinary item when broken. It stays on death, even with Curse of Vanishing. A bundle or box containing it is also restricted. Hoppers cannot move it. Binding does not prevent wear or consumption. Operators and plugins with write access can still replace or remove it.
+
+### Tooltips and model data
+
+This example hides enchantments in the tooltip and replaces `strings` with a list containing only `reward`. The resource pack must use that value to change how the item looks. `mark_reward` returns a separate stack and leaves the inventory untouched.
+
+```calx
+import calcite.{RegionCtx, AbiError}
+import calcite.items.{edit_item, TooltipEdit, ModelDataEdit}
+
+pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    _ = try item.edit_tooltip(ctx, TooltipEdit { hide: [String("enchantments")] })
+    _ = try item.edit_model_data(ctx, ModelDataEdit { strings: some([String("reward")]) })
+    return try item.build(ctx)
+}
+```
+
+Call `item.current_tooltip(ctx)` and use `.hides(name)` on the result to check the list of hidden components, regardless of `hide_tooltip`. A component cannot appear in both `hide` and `show`, even under different names such as `enchantments` and `minecraft:enchantments`.
+
+`item.current_model_data(ctx)` reads the effective model data. Only the lists you supply are replaced. Use `[]` to clear one channel. The other channels keep their values in order. New colors use 24-bit RGB. If an edit changes nothing, an absent, removed or inherited component stays that way.
 
 ### Lore per viewer
 
@@ -136,6 +160,14 @@ It fails with `denied` for a key in another namespace, and `bad_argument` past 3
 ### Item abilities
 
 `calcite.item_abilities` turns a click with an item into one action. Subscribe to the events the ability starts from with `@on`: `"player_use_item"` (a right click), `"player_interact_block"`, `"player_interact_entity"` or `"player_swing"`. `ability_input(ctx, e)` reads the event, and gives `none` for an empty hand or a click another handler already took. `claim(ctx, rule)` checks the item, the hand and sneaking, looks at the slot again, and marks the click as handled, so call it before doing anything.
+
+On `player_interact_block`, read `BlockClick.read(e)` from `calcite.item_abilities`. Call `set_block(ctx, false)` to skip the block and let the item try, for example to place a block against a barrel. Call `set_item(ctx, false)` to keep the normal main-hand action, such as opening the barrel, without letting the block take the item or the item place itself.
+
+With the item disabled, the block gets its default main-hand action only if the original stack would normally lead to `TRY_WITH_EMPTY_HAND`. A second flower leaves a full pot alone. A stick with glowstone in the other hand does not set off a charged respawn anchor. Neither adding a candle to a cake nor eating it happens when the candle would have been placed.
+
+Disabling the block leaves the live instance hook in place. It can still open its own menu. On older hosts, `BlockClick.read` treats each missing choice as `true`.
+
+Both choices start at `true` for each hand. A later handler can change either one. The usual checks for sneaking, permission and cooldown still apply. Cancelling stops both parts. A separate `player_use_item` request has its own decision.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -247,6 +279,28 @@ pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? 
 
 Create a star with `FireworkExplosion` and a `FireworkShape`. Its `colors` and `fade_colors` keep signed integers, duplicates and order. Set `has_trail` and `has_twinkle` independently. A rocket accepts up to 256 effects. Its `flight_duration` is a setting from 0 to 255. An ordinary rocket inherits 1. An empty `Fireworks` component uses 0.
 
+## Saving container slots
+
+Pass the `Items` list of one block entity to `ItemSlots.read_items`. The codec converts numeric slot values to integers. A missing `Slot` means 0. Only the low 8 bits count, so `-1b` means slot 255. For `minecraft:container`, `ItemSlots.read_container` requires a numeric `slot` and a nested `item`. Supply the capacity (0–256) each time to keep trailing empty slots. Both readers reject malformed rows, duplicate slots and out-of-range indices. The whole list must fit the 2 MiB item NBT limits.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_slots.{ItemSlots}
+import calcite.items.{new_item}
+import std.nbt.{Tag}
+
+pub fn packed(ctx: RegionCtx, items: Tag) -> List<u8> ! AbiError {
+    let slots = try ItemSlots.read_items(ctx, 27, items)
+    var box = try new_item("shulker_box")
+    try box.set("container", try slots.container(ctx))
+    return try box.build(ctx)
+}
+```
+
+Start with `ItemSlots.empty(size)` or a saved list. `get(slot)` returns a copy or `none`. Both readers preserve saved counts from 1 to 99 even when the item type’s current stack limit is lower. Use `build(ctx)` to check a stack before writing. `set(ctx, slot, stack)` checks the replacement first. Pass `none` to clear it. `items(ctx)` and `container(ctx)` check each stack and emit only occupied slots in ascending order. Neither writes to an inventory.
+
+Use `edit.with_type(ctx, "iron_pickaxe")` for a checked copy with the same count, explicit values and removals. Other components inherit the new type’s defaults. The original stays intact even if the new count limit rejects the copy.
+
 ## Building stacks without the SDK
 
 | Call | Does | Fails with |
@@ -278,6 +332,29 @@ if let info = try potion_of(ctx, stack) {
     try contents.apply(mut edit)
 }
 ```
+
+## The current menu
+
+In a region or server call with inventory access, `current_menu` reads the committed top `slots` and the `carried` stack. Empty slots keep their places. With no container open, `inventory` has the crafting result at 0 and the four inputs at 1 to 4. Use `item` to edit a detached copy. Queued edits appear after they commit. The SDK calls `player_menu_view` once per snapshot.
+
+Check `menu` for the menu ID. A mount's inventory uses `mount` and the player's own crafting grid uses `inventory`. A crafter's `slots` contain only its nine inputs. The result is separate from those slots and is omitted.
+
+```calx
+import calcite.menu_view.{MenuDetails, current_menu}
+
+let screen = try current_menu(ctx, player)
+if let MenuDetails.Choices(rows) = screen.details {
+    if let id = rows.choice() { try ctx.log(LOG_LEVEL_INFO, id) }
+}
+```
+
+`Choices` lists stonecutting recipes or loom patterns in button order. `choice` returns `none` without a matching row. For a merchant, `hint` is the requested row and `active` is the offer the payment buys, or -1. `Furnace` gives burn time left and cooking time spent. `Brewing` gives time left and fuel. Check each total before dividing.
+
+`MenuDetails.Plain` has no extra data. This includes enchanting and anvil costs, lectern pages, beacon settings and a crafter's disabled slots. Later versions may add more cases. `Brewing` reports `ticks_left`, `total_ticks`, `fuel` and `total_fuel`. A merchant can have up to 4,096 offers within the 1 MiB reply limit. The trades provider's narrower limits on costs, uses and XP do not apply here.
+
+The client can reuse `window` and wrap `state`. Use `same_opening` within one server run. `refresh` fails with `conflict` if the menu changed. `Tracked` gives the view ID and edit revision only to the owning plugin instance. Untracked displays and live instance screens are unavailable.
+
+Try again in a later region call on `wrong_phase`. This can happen during a mob's turn, while a click or recipe is being applied, or while the menu's entities are unavailable. Service, provider and `mob_ai` calls cannot inspect tracked displays, even their own. If an open container gains a `LootTable`, the read returns `conflict`.
 
 ## Virtual containers
 
@@ -408,6 +485,27 @@ pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
 Success only stages the plan. A command failure, cancellation or any other write to this player's inventory can still discard it without notice. A teleport alone does not. On a successful use, the cooldown applies to the original item.
 
 Start at `player_item_sequence(player)` plus one. Keep one request outstanding per plugin and player. Check the number in a later call and retry the same request with the same number. The server saves the receipt with the inventory. A crash before saving or a backup restore can roll both back. Vanilla drops the receipts when saving. Plugin data, commands and external payments are separate.
+
+### Player equipment
+
+`PlayerEquipment.read` takes the selected hotbar slot, offhand and four armor slots. Set one slot or call `replace_armor` with `ArmorContents`. Omitted pieces are cleared. `clear_armor` keeps the hands. `clear_hands_and_armor` discards all six stacks. Other storage stays untouched. These are inventory edits. Check what fits before replacing an item.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.equipment.{PlayerEquipment, Slot}
+import calcite.items.{new_item}
+
+pub fn fit_armor(ctx: RegionCtx, player: Player, sequence: i64) -> bool ! AbiError {
+    var gear = try PlayerEquipment.read(ctx, player)
+    let armor = try gear.armor(ctx)
+    if armor.feet != none or armor.head != none { return false }
+    try gear.set(Slot.Feet, some(try new_item("minecraft:iron_boots")))
+    try gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    return try gear.stage(ctx, sequence)
+}
+```
+
+Call `stage` in the same callback with `world_write` and a positive sequence. Use this example in the sender’s command. To adapt it to a handled item use, set `handled` to true and change the used hand in the same transaction before calling `stage`. The example fills two empty slots together. No change gives `false`. If accepted, check `player_item_sequence` in a later call to confirm the transaction.
 
 ### Planning a partial transfer
 

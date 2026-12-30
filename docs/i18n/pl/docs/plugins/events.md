@@ -177,7 +177,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 
 Byt musi spełniać każdy podany warunek. Argument `types` to jeden lub więcej identyfikatorów typów bytów, z których wystarczy dowolny. Argument `type_tag` to tag typów bytów bez znaku `#`. Argument `category` to kategoria mobów, np. `monster` lub `creature`. Kategoria `misc` obejmuje to, co nie pojawia się samo, np. przedmioty, łodzie, osadników i graczy. Identyfikatory bez przestrzeni nazw dotyczą wersji Vanilla. Możesz też podać własne typy bytów wtyczki. Typ lub tag, którego serwer nie ma, do niczego nie pasuje i trafia do dziennika. Po `/reload` serwer ponownie odczytuje tagi. `Livestock.has(ctx, entity)` sprawdza pojedynczy byt w dowolnym wywołaniu regionalnym.
 
-Parametr `filter` działa dla `"entity_death"`, `"entity_land"`, `"player_attack_entity"`, `"player_spin_contact"`, `"player_interact_entity"`, `"effect_apply"`, `"entity_effect_tick"`, `"sulfur_launch"`, `"projectile_enter_liquid"`, `"projectile_hit"` i `"portal_use"`. W przypadku `"projectile_hit"` i `"projectile_enter_liquid"` filtr dotyczy pocisku, a nie tego, w co pocisk trafia. Funkcja obsługi z filtrem musi być w danej wtyczce jedyną dla swojego zdarzenia i priorytetu, więc drugiej nadaj inny priorytet. Wtyczka może utworzyć do 64 filtrów.
+Parametr `filter` działa dla `"entity_death"`, `"entity_land"`, `"mob_block_contact"`, `"player_attack_entity"`, `"player_spin_contact"`, `"player_interact_entity"`, `"effect_apply"`, `"entity_effect_tick"`, `"sulfur_launch"`, `"projectile_enter_liquid"`, `"projectile_hit"` i `"portal_use"`. W przypadku `"projectile_hit"` i `"projectile_enter_liquid"` filtr dotyczy pocisku, a nie tego, w co pocisk trafia. Funkcja obsługi z filtrem musi być w danej wtyczce jedyną dla swojego zdarzenia i priorytetu, więc drugiej nadaj inny priorytet. Wtyczka może utworzyć do 64 filtrów.
 
 ## Wywołania API {#calls}
 
@@ -204,10 +204,19 @@ Każda funkcja obsługi wymaga uprawnienia `events`. Poniższe zdarzenia wymagaj
 | `"block_break_check"`, `"block_break_committed"`, `"item_pickup_committed"`, `"world_restore_result"` | `action_audit`, nawet do samej obserwacji |
 | `"player_break_check"`, z wyjątkiem priorytetu `Observe` | `protect_mining` |
 | `"player_mined"`, `"player_break_result"` | `mine_as_player` |
+| `"service_change"` | `messaging` |
 | `"virtual_menu"` | `virtual` |
 | `"player_teleport_result"` | `world_write` |
+| `"terrain_result"` | `world_write` |
+| `"plugin_broadcast"` | `broadcast_filter` |
 
-Domyślnie serwer przyznaje uprawnienia wymagane do obsługi tych zdarzeń, chyba że operator ich odmówi. Przy ustawieniu `require-trusted-plugins=true` każde z uprawnień `action_audit`, `protect_mining`, `mining_observer`, `visibility_control`, `reserved_loot`, `mine_as_player` i `mine_from_origin` wymaga jawnego wpisu `grant` w pliku `plugins/capabilities.toml`. Dotyczy to również wtyczek z listy `trusted-plugins`. Zobacz [Uprawnienia](capabilities-and-budgets.md#capabilities).
+Domyślnie serwer przyznaje uprawnienia wymagane do obsługi tych zdarzeń, chyba że operator ich odmówi. Przy ustawieniu `require-trusted-plugins=true` każde z uprawnień `action_audit`, `protect_mining`, `mining_observer`, `visibility_control`, `reserved_loot`, `broadcast_filter`, `mine_as_player` i `mine_from_origin` wymaga jawnego wpisu `grant` w pliku `plugins/capabilities.toml`. Dotyczy to również wtyczek z listy `trusted-plugins`. Zobacz [Uprawnienia](capabilities-and-budgets.md#capabilities).
+
+Zaimportuj `calcite.broadcasts.{Broadcast}` i użyj `var notice = try Broadcast.read(event)` w globalnej funkcji obsługi `plugin_broadcast`. Serwer najpierw sprawdza uprawnienia. Wiadomość mogą otrzymać tylko gracze z listy `notice.players`. Pole `notice.plugin` jest tylko do odczytu i zawiera identyfikator nadawcy. Wtyczka otrzymuje również własne ogłoszenia.
+
+`Broadcast.replace` zmienia treść, a `Broadcast.to_console` steruje wysyłką kopii do konsoli. Użyj `try notice.exclude(ctx, players)`, aby dodać graczy do listy wykluczeń z wcześniejszych filtrów. Bezpośredni zapis do `excluded_recipients` przez `event_set_field` zastępuje całą listę. Kolejny filtr może cofnąć anulowanie. Serwer zapisuje w dzienniku, która wtyczka co zmieniła. Ten wpis nie zawiera treści ani listy odbiorców.
+
+Jeśli filtr zgłosi błąd lub przekroczy limit czasu, serwer kontynuuje wysyłkę bez jego zmian. Jeśli wiadomość i lista odbiorców łącznie przekraczają limit zdarzenia, serwer zapisuje ostrzeżenie i wysyła oryginał do konsoli oraz uprawnionych graczy. Podczas obsługi zdarzenia `server_broadcast` zwraca `denied` również przy wywołaniu przez usługę. Zaplanowane zadanie lub polecenie konsoli z kolejki może wysłać ogłoszenie później. Podpisany czat, wiadomości prywatne, `/say`, `/tellraw` i powiadomienia o dołączeniu, wyjściu, śmierci i postępach omijają to zdarzenie.
 
 ## Zdarzenia {#events}
 
@@ -244,6 +253,7 @@ W jednym ticku serwer wywołuje najwyżej 16 zdarzeń `"status_ping"` i 16 zdarz
 | `"player_quit"` | Nie | `player`, `message`*?, `cause` |
 | `"player_kick"` | Tak | `player`, `reason`* |
 | `"player_transfer"` | Tak | `player`, `host`*, `port`* |
+| `"player_change_server"` | Tak | `player`, `server`* |
 | `"player_move"` | Tak | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"player_move_block"` | Tak | `player`, `from`, `to`, `cause` |
 | `"tab_complete"` | Nie | `player`, `command`, `suggestions`* |
@@ -254,7 +264,7 @@ W jednym ticku serwer wywołuje najwyżej 16 zdarzeń `"status_ping"` i 16 zdarz
 | `"player_chat"` | Tak | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
 | `"command_preprocess"` | Tak | `player`?, `command`* |
 | `"player_sign_command"` | Tak | `player`, `world`, `pos`, `front`, `command`* |
-| `"player_interact_block"` | Tak | `player`, `pos`, `face`, `hand`, `item`? |
+| `"player_interact_block"` | Tak | `player`, `pos`, `face`, `hand`, `item`?, `use_block`*, `use_item`* |
 | `"player_interact_entity"` | Tak | `player`, `entity`, `hand`, `drop_leads`* |
 | `"player_attack_block"` | Tak | `player`, `world`, `pos`, `face`, `state`, `item`? |
 | `"player_attack_entity"` | Tak | `player`, `entity` |
@@ -272,7 +282,7 @@ W jednym ticku serwer wywołuje najwyżej 16 zdarzeń `"status_ping"` i 16 zdarz
 
 Dla gracza przeniesionego podczas restartu na gorąco serwer wywołuje `"hot_restart_adopt"` zamiast `"player_join"`. Nigdy nie wywołuje obu zdarzeń. Pole `how` wskazuje, czy gracz pozostał w grze, ponownie przeszedł konfigurację czy wrócił po przeniesieniu na inny serwer. Serwer nikomu nie ogłasza dołączenia gracza, więc zdarzenie nie zawiera komunikatu.
 
-Każda funkcja obsługi `"player_join"`, `"player_kick"`, `"player_quit"`, `"player_transfer"` i `"hot_restart_adopt"` otrzymuje własny pełny budżet na tick. Jej czas obciąża wyłącznie danego gracza. Serwer wywołuje ją nawet wtedy, gdy gracz wyczerpał już swój przydział. Jeśli funkcja przekroczy własny limit, serwer nadal może zaliczyć wtyczce błąd.
+Każda funkcja obsługi `"player_join"`, `"player_kick"`, `"player_quit"`, `"player_transfer"`, `"player_change_server"` i `"hot_restart_adopt"` otrzymuje własny pełny budżet na tick. Jej czas obciąża wyłącznie danego gracza. Serwer wywołuje ją nawet wtedy, gdy gracz wyczerpał już swój przydział. Jeśli funkcja przekroczy własny limit, serwer nadal może zaliczyć wtyczce błąd.
 
 Serwer wywołuje `"player_kick"` przed rozłączeniem, po jednym razie dla każdego gracza online wskazanego w poleceniu `/kick`. Robi to także, zanim wywołanie `player_kick` przez wtyczkę rozłączy gracza. Jeśli anulujesz zdarzenie, gracz pozostanie na serwerze, a polecenie pominie go w wyniku. Żądanie rozłączenia dodane do kolejki przez wtyczkę zostanie wtedy odrzucone. Zmieniona treść `reason` pojawi się zarówno na ekranie rozłączenia, jak i w odpowiedzi na polecenie. Bany, błędy protokołu, rozłączenia z poziomu interfejsu zarządzania i utrata połączenia nie wywołują tego zdarzenia.
 
@@ -285,6 +295,8 @@ Od wersji 1.99 pole `cause` tylko do odczytu ma wartość typu `QuitCause`. Odcz
 Zbyt długi brak aktywności daje `idle`, a ponowne zalogowanie się na to samo konto `replaced`. Wywołanie `connection_disconnect` przez wtyczkę liczy się jako wyrzucenie. Po `/transfer` lub `player_transfer` klient sam zamyka połączenie, co daje `disconnected`. Na starszym serwerze `e.get` zwraca `none`. Kolejne wersje mogą dodać nowe przyczyny, więc nieznaną traktuj jak `server`.
 
 Serwer wywołuje `"player_transfer"`, zanim polecenie `/transfer` lub wywołanie `player_transfer` przez wtyczkę przeniesie gracza na inny serwer. Jeśli anulujesz zdarzenie, gracz pozostanie na tym serwerze, a `/transfer` nie uwzględni go w wyniku. Funkcja obsługi może zmienić `host` i `port`. Jeśli podasz pustą nazwę hosta lub port spoza zakresu od 1 do 65535, dane pole zachowa poprzednią wartość. Transfery wykonywane przez serwer w ramach restartu na gorąco nie wywołują tego zdarzenia.
+
+Serwer wywołuje `"player_change_server"`, zanim wtyczka przeniesie gracza wywołaniem `player_change_server` na inny serwer [sieci](../guide/network.md). Po anulowaniu gracz pozostaje tutaj. Funkcja obsługi może zmienić `server`. Jeśli ID nie oznacza innego serwera sieci, zostaje poprzednia wartość. Zdarzenie nie zachodzi, gdy sieć odsyła gracza na serwer wejściowy, na przykład po wyrzuceniu. Jego funkcje obsługi nie mogą wywołać `player_change_server`, `player_transfer` ani `player_kick`.
 
 Serwer wywołuje `"player_move"` dla każdego pakietu ruchu, który zmienia pozycję gracza lub kierunek jego patrzenia. Robi to po zaakceptowaniu ruchu, a przed `"player_move_block"`. Jeśli anulujesz pierwsze zdarzenie, drugie nie wystąpi. Pola `to_yaw` i `to_pitch` zawierają kąty w postaci przechowywanej przez serwer. Kąt obrotu w poziomie mieści się w zakresie od -180 do 180, a kąt nachylenia od -90 do 90. Ruch podczas jazdy, snu lub oczekiwania na potwierdzenie teleportacji nie wywołuje tego zdarzenia.
 
@@ -429,6 +441,10 @@ Zdarzenie `"item_mend"` występuje przy każdej naprawie opłacanej doświadczen
 
 `send_to` zmienia cel, ale do czasu ustawienia wartości `Mend.amount()` nadal podaje wielkość naprawy pierwotnego przedmiotu. Domyślnie serwer wykorzystuje całe `worth` do naprawy nowego przedmiotu, do wysokości jego uszkodzenia. Ustawienie `amount` pozwala naprawić więcej, niż pokrywa doświadczenie. Koszt jest zaokrąglany w dół, więc naprawa za mniej niż jeden punkt jest darmowa.
 
+Podczas `item_mend` wywołanie `Mend.proposal(ctx)` korzysta z `event_mend_plan` i odczytuje po wszystkich dotychczasowych zmianach cel `target`, ilość ograniczoną do uszkodzenia `amount`, koszt `spent`, resztę `left` i stan anulowania `cancelled`. Gdy `points` wynosi 7, a `worth` 21, naprawa 11 punktów kosztuje 3 i pozostawia 4. Przy prawidłowym celu pierwszeństwo ma jawnie ustawiona reszta. Anulowanie lub nieprawidłowy cel pozostawia wszystkie punkty. Kolejna procedura obsługi może zmienić propozycję.
+
+Po wykonaniu akcji `mending` wywołanie `MendSettlement.read(e)` odczytuje pola `mend_slot`, `xp_spent`, `xp_left` i `xp_source` z `player_action`. Miejsce oznacza indeks w ekwipunku w chwili naprawy lub -1 poza ekwipunkiem. Źródłem jest `orb` lub `mining`. Reszta jest zapisywana przed następną naprawą lub zdarzeniem `player_experience_gain`. Powiadomienie pojawia się tylko po zwiększeniu trwałości. Dla starszych hostów i innych akcji wynikiem jest `none`.
+
 Ta wtyczka zwraca połowę kosztu w zaokrągleniu w dół, gdy `tinker:discount` w stosie ma wartość całkowitą 1.
 
 ```calx
@@ -438,7 +454,7 @@ import calcite.durability.{Mend}
 import calcite.kit.{Event}
 import std.nbt.{Tag}
 
-@plugin(id: "tinker", api: "1.60")
+@plugin(id: "tinker", api: "1.137")
 pub struct Tinker {
     save: Save
 }
@@ -448,9 +464,8 @@ pub fn save(ctx: RegionCtx, e: Event) ! AbiError {
     var mend = try Mend.read(e)
     let item = try mend.item(ctx)
     if let Tag.Int(1) = (try item.data_tag(ctx, "discount")) ?? Tag.End {
-        let left = mend.left()
-        let refund = (mend.experience - left) / 2
-        try mend.set_left(ctx, left + refund)
+        let plan = try Mend.proposal(ctx)
+        if plan.spent > 1 { try mend.set_left(ctx, plan.left + plan.spent / 2) }
     }
 }
 ```
@@ -708,10 +723,11 @@ Serwer wywołuje `"container_close"` raz przy zamknięciu lub zastąpieniu otwar
 | `"entity_death"` | Nie | `entity`, `killer`?, `weapon`?, `drops`*, `xp`*, `source`?, `attacker`?, `direct`? |
 | `"entity_heal"` | Tak | `entity`, `amount`*, `reason`, `source`? |
 | `"entity_land"` | Tak | `entity`, `world`, `pos`, `state`, `distance`* |
+| `"mob_block_contact"` | Tak | `entity`, `world`, `pos`, `state` |
 | `"entity_effect_tick"` | Tak | `entity`, `effect`, `duration`, `amplifier`, `flags`, `player`? |
 | `"effect_apply"` | Tak | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
 | `"player_effect_removed"` | Nie | `player`, `effect`, `active_again` |
-| `"player_action"` | Nie | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block`? |
+| `"player_action"` | Nie | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block`?, `mend_slot`?, `xp_spent`?, `xp_left`?, `xp_source`? |
 | `"block_placed"` | Nie | `player`, `world`, `tick`, `pos`, `against`, `state`, `hand`, `item` |
 | `"piston_committed"` | Nie | `world`, `pos`, `extending`, `blocks`, `destinations`, `states`, `destroyed` |
 | `"player_equipment_changed"` | Nie | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
@@ -777,6 +793,14 @@ Zdarzenie `"entity_heal"` występuje, gdy ranny gracz lub mob ma odzyskać zdrow
 Od wersji 1.111 `e.get<u32>("source")` zwraca wartość `HealSource` tylko do odczytu. Gdy `reason` ma wartość `regen`, można odróżnić efekt regeneracji (`regeneration`), samoczynne leczenie moba (`passive`) i pojawianie się withera (`wither_spawn`). Dla `eating` wartość `food` oznacza, że zdrowie odzyskuje sam gracz, a `interaction`, że gracz karmi lub naprawia moba. Starsze hosty pomijają `source`. W kolejnych wersjach mogą pojawić się inne, więc przy nieznanej wartości kieruj się polem `reason`.
 
 `"entity_land"` wywołuje się raz na upadek z dodatniej wysokości przed reakcją bloku, również niestandardowego. Zmień `distance`, aby ustawić wysokość dla obliczania obrażeń i reakcji bloku. Przy zerze blok nadal może zareagować. Anulowanie pomija reakcję i obrażenia. Lądowanie, ruch, pył i drgania podłoża pozostają bez zmian. Pasażer, który jedynie dzieli obrażenia, nie wywołuje drugiego zdarzenia. Inne zmiany, o które prosi funkcja obsługi, następują po lądowaniu, więc anuluj zdarzenie, aby zatrzymać reakcję. Funkcja obsługi nie może odczytać NBT moba: `entity_nbt_read` zwraca `unsupported`. Bez filtra bytów otrzymuje wszystkie żywe typy. Każdy typ moba, który otrzymuje, zatrzymuje moby w głównym wątku serwera, więc podaj tylko potrzebne typy. Filtr zawierający tylko graczy nic nie kosztuje mobów.
+
+`"mob_block_contact"` wywołuje się tuż przed tym, jak blok z podstawowej gry zadziała na moba, nawet jeśli mob jest odporny. Obejmuje ogień, zapalone ogniska, kaktusy, kotły z zawartością, pajęczyny, sypki śnieg, bloki miodu, kolumny bąbelków, krzewy słodkich jagód, róże Withera i oczniaki. W kolejnych wersjach na tej liście mogą się pojawić nowe bloki.
+
+Serwer wywołuje zdarzenie osobno dla każdego bloku. Jeśli pierwszy kaktus zabije moba, serwer nie wywoła zdarzenia dla następnego kaktusa. Anuluj zdarzenie, aby tym razem pominąć działanie tego bloku. Gdy świnia dotyka dwóch bloków ognia, po anulowaniu jednego drugi nadal może ją poparzyć. Tłok może przesunąć ją przez ten sam blok ponownie w tym samym ticku.
+
+Jeśli serwer pominie funkcję obsługi, bo wtyczka wyczerpała swój budżet czasu, blok nadal zadziała, chyba że inna funkcja anuluje zdarzenie. Płyny, zerowanie odległości upadku, lądowania, sygnały i portale zachowują własne zasady.
+
+`filter` wybiera moba. Tylko pasujące typy wymagają głównego wątku serwera do obsługi tego zdarzenia. Wystarczy jedna subskrypcja bez filtra, aby serwer przetwarzał wszystkie moby w głównym wątku. Użyj `entity_snapshot`, aby odczytać stan moba. W trakcie jego tury `entity_nbt_read` zwraca `unsupported`, a pozostałe zmiany czekają do końca tury.
 
 Serwer wywołuje `"projectile_hit"`, gdy strzała, trójząb, rzucony przedmiot, kula ognia, ładunek wiatru, pocisk shulkera, ślina lamy, haczyk wędki lub rakieta fajerwerkowa trafia w byt lub blok, zanim wystąpią skutki trafienia. Pole `entity` wskazuje trafiony byt, którym może być również gracz. W przypadku smoka Endu zawsze wskazuje samego smoka, niezależnie od trafionej części ciała. Przy trafieniu w blok `pos` podaje jego pozycję. Jeśli anulujesz trafienie w byt, pocisk poleci dalej i już nie trafi w ten byt. Jeśli anulujesz trafienie w blok, blok pozostanie nienaruszony. Rzucony przedmiot, kula ognia, pocisk shulkera lub ślina znikną wtedy bez efektu. Strzała, trójząb lub haczyk nadal się zatrzymają, a rakieta poleci dalej. Strzała trafiająca kilka bytów wywołuje zdarzenie dla każdego z osobna. Haczyk leżący na bloku lub rakieta dociskana do bloku wywołuje zdarzenie co tick. Granica świata go nie wywołuje. Zmiany w świecie zlecone przez funkcję obsługi wchodzą w życie po trafieniu.
 
@@ -844,6 +868,8 @@ Ustaw `duration` po uwzględnieniu standardowego skalowania w grze. Podaj dodatn
 | --- | --- | --- |
 | `"chunk_load"` | Nie | `world`, `chunk`, `generated` |
 | `"chunk_unload"` | Nie | `world`, `chunk` |
+| `"terrain_result"` | Nie | `request`, `world`, `chunks` |
+| `"structure_placed"` | Nie | `world`, `structure`, `pos`, `min`, `max`, `piece_count` |
 | `"brew_start"` | Nie | `world`, `pos`, `ingredient`, `bottles`, `recipes`, `ticks`* |
 | `"brew"` | Tak | `world`, `pos`, `ingredient`, `bottles`, `recipes`, `results`*, `ticks` |
 | `"block_physics"` | Tak | `world`, `pos`, `state`, `source` |
@@ -852,6 +878,12 @@ Ustaw `duration` po uwzględnieniu standardowego skalowania w grze. Podaj dodatn
 | `"weather_change"` | Tak | `world`, `raining`*, `thundering`* |
 | `"world_state_change"` | Nie | `world`, `what`, `cause`, `before`, `after` |
 | `"game_rule_change"` | Nie | `rule`, `cause`, `before`, `after` |
+
+Tylko instancja wtyczki, która wywołała [`terrain_request_batch`](worlds-and-blocks.md#looking-at-a-place-before-a-teleport), otrzyma `"terrain_result"` w późniejszym wywołaniu globalnym. Użyj `TerrainResult.read(e)` z modułu `calcite.terrain`. Porównaj `request` z zapisanym numerem. Uchwyt `world` może już być nieważny. Każdy `TerrainReport` na liście `chunks` zawiera `x`, `z`, numer ticka serwera w chwili sprawdzenia (`tick`) i `status`. Kolejność jest taka jak w żądaniu, wraz z powtórzeniami. `tick` to ten sam czas co `ctx.server_tick()`.
+
+`ready` (`TerrainStatus.Ready`) oznacza, że w danym ticku teren był dostępny. `expired` (`TerrainStatus.Expired`) oznacza upływ czasu oczekiwania, a `closed` (`TerrainStatus.Closed`) zamknięcie świata. Nawet jeśli każdy wiersz ma stan `ready`, chunki mogły być dostępne w różnych chwilach. Sprawdź to ponownie przed użyciem. Raport nie utrzymuje chunka w pamięci ani nie gwarantuje, że chunk należy do twojego regionu lub że encje są gotowe. Późniejsze wersje mogą dodać kolejne stany, które przychodzą jako `TerrainStatus.Other`.
+
+`"structure_placed"` występuje raz w regionie `pos`, gdy `/place structure` zakończy pracę we wszystkich chunkach. Odczytaj `calcite.structure_starts.StructurePlacement` za pomocą `StructurePlacement.read(e)`. Obszar od `min` do `max` włącznie obejmuje wszystkie części po umieszczeniu. Może zawierać luki i pomijać zmiany poza częściami. Błędy, niepełne umieszczenie, inne polecenia i naturalne generowanie nie wywołują zdarzenia. Polecenie nie zapisuje początku struktury.
 
 Serwer wywołuje `"brew_start"` raz, gdy statyw alchemiczny zużywa jednostkę paliwa, aby rozpocząć warzenie nowej partii. Początkowa wartość `ticks` uwzględnia szybkość warzenia z danym paliwem. Ustaw ją na liczbę całkowitą od 1 do 32767, aby jednocześnie zmienić czas warzenia i wskazanie paska postępu. Wznowienie zapisanego procesu warzenia nie wywołuje ponownie zdarzenia rozpoczęcia. Przed `"brew"` statyw jeszcze raz sprawdza, które receptury faktycznie pasują.
 
@@ -904,7 +936,9 @@ Zdarzenie `"piston_move"` występuje w regionie tłoka przed jego wysunięciem l
 | `"server_stopping"` | Nie | |
 | `"autosave"` | Nie | |
 | `"plugin_enabled"` | Nie | `plugin` |
+| `"plugin_broadcast"` | Tak | `plugin`, `message`*, `permission`, `players`, `excluded_recipients`*?, `console`* |
 | `"plugin_disabled"` | Nie | `plugin`, `reason` |
+| `"service_change"` | Nie | `plugin`, `name`, `version`, `reason` |
 
 Te zdarzenia występują w instancji globalnej. Zdarzenie `"tick_end"` występuje też w każdym regionie. Funkcja z `GlobalCtx` otrzymuje jedno wywołanie na tick, z `RegionCtx` po jednym na każdy aktywny region, a z `u64` wszystkie wywołania.
 
@@ -926,4 +960,6 @@ Wtyczka otrzymuje `"plugin_enabled"` dla innych wtyczek, które zakończą łado
 
 Po zatwierdzeniu przeładowania serwer wysyła `"plugin_disabled"` z polem `reason` ustawionym na `reload`, a następnie `"plugin_enabled"`. Jeśli odrzuci próbę załadowania lub zastąpienia wtyczki, nie wyśle powiadomienia o włączeniu ani przeładowaniu. Gdy wtyczka zostanie wyłączona z powodu błędu, obserwatorzy otrzymają `budget` przy przekroczeniu limitu czasu lub paliwa, a `faults` w przypadku paniki lub zwrócenia statusu błędu. Host dostarcza te powiadomienia poza wywołaniem, które zakończyło się błędem, w następnym ticku lub przed przeładowaniem albo zatrzymaniem serwera. Błąd u odbiorcy zgłosi dopiero po zakończeniu obsługi bieżącego powiadomienia. Przy ostatecznym zatrzymaniu serwer wyładowuje wtyczki w odwrotnej kolejności i wysyła `unload` wyłącznie do nadal działających odbiorców. Podczas przekazywania sesji, które można jeszcze cofnąć, nie wysyła powiadomień o wyładowaniu.
 
-Obecnie wywoływane: `"anvil_prepare"`, `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"dragon_cloud"`, `"effect_apply"`, `"enchanting_apply"`, `"enchanting_prepare"`, `"entity_construct"`, `"entity_damage"`, `"entity_death"`, `"entity_effect_tick"`, `"entity_heal"`, `"entity_land"`, `"entity_remove"`, `"entity_spawn"`, `"entity_target"`, `"experience_orb_rules"`, `"explosion"`, `"falling_block_land"`, `"fishing_hook_progress"`, `"fishing_hook_state"`, `"game_rule_change"`, `"grindstone_prepare"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_damage"`, `"item_drop"`, `"item_mend"`, `"item_pickup"`, `"item_pickup_committed"`, `"jukebox_playlist_advance"`, `"mob_item_damage"`, `"phantom_spawn"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_advancement_awarded"`, `"player_attack_block"`, `"player_attack_entity"`, `"player_block_contact"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_client_tick_end"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_natural_spawning"`, `"player_quit"`, `"player_respawn"`, `"player_sign_command"`, `"player_slot_change"`, `"player_spin_contact"`, `"player_swing"`, `"player_teleport"`, `"player_teleport_result"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"projectile_enter_liquid"`, `"projectile_fired"`, `"projectile_hit"`, `"projectile_launch"`, `"projectile_prepare"`, `"recipe_book_place"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"sulfur_cube_swallow"`, `"sulfur_launch"`, `"smithing_prepare"`, `"status_ping"`, `"tab_complete"`, `"thrown_egg_hatch"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`, `"world_state_change"`.
+Wtyczka z uprawnieniami `events` i `messaging` otrzymuje `"service_change"` raz na usługę, w kolejności eksportowania, po odpowiednim powiadomieniu o wtyczce. Otrzymuje jedynie zmiany innych wtyczek po rozpoczęciu subskrypcji. `export` oznacza rejestrację, a pozostałe powody wyrejestrowanie. Po udanym przeładowaniu najpierw pojawiają się stare eksporty z powodem `reload`, a potem nowe z powodem `export`, nawet gdy uchwyt zostaje zachowany. Nieudana wymiana nie wysyła powiadomień. Jeśli słuchaczowi zabraknie czasu, w następnym ticku serwer ponowi wywołania tylko dla pominiętych priorytetów, zanim zgłosi nowsze zmiany. Przy wyłączaniu serwera usługa jest już niedostępna, gdy dociera powiadomienie `unload`.
+
+Obecnie wywoływane: `"anvil_prepare"`, `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"dragon_cloud"`, `"effect_apply"`, `"enchanting_apply"`, `"enchanting_prepare"`, `"entity_construct"`, `"entity_damage"`, `"entity_death"`, `"entity_effect_tick"`, `"entity_heal"`, `"entity_land"`, `"mob_block_contact"`, `"entity_remove"`, `"entity_spawn"`, `"entity_target"`, `"experience_orb_rules"`, `"explosion"`, `"falling_block_land"`, `"fishing_hook_progress"`, `"fishing_hook_state"`, `"game_rule_change"`, `"grindstone_prepare"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_damage"`, `"item_drop"`, `"item_mend"`, `"item_pickup"`, `"item_pickup_committed"`, `"jukebox_playlist_advance"`, `"mob_block_contact"`, `"mob_item_damage"`, `"phantom_spawn"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_advancement_awarded"`, `"player_attack_block"`, `"player_attack_entity"`, `"player_block_contact"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_server"`, `"player_change_world"`, `"player_chat"`, `"player_client_tick_end"`, `"player_crafted"`, `"player_death"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_natural_spawning"`, `"player_quit"`, `"player_respawn"`, `"player_sign_command"`, `"player_slot_change"`, `"player_spin_contact"`, `"player_swing"`, `"player_teleport"`, `"player_teleport_result"`, `"player_transfer"`, `"player_use_item"`, `"plugin_broadcast"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_use"`, `"pre_auth"`, `"projectile_enter_liquid"`, `"projectile_fired"`, `"projectile_hit"`, `"projectile_launch"`, `"projectile_prepare"`, `"recipe_book_place"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"service_change"`, `"sulfur_cube_swallow"`, `"sulfur_launch"`, `"smithing_prepare"`, `"status_ping"`, `"structure_placed"`, `"tab_complete"`, `"terrain_result"`, `"thrown_egg_hatch"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`, `"world_state_change"`.

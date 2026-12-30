@@ -56,7 +56,7 @@ pub fn show(ctx: RegionCtx, m: Tip) ! AbiError {
 
 プラグインは 65,536 個までタスクを持てます。リージョンで予約したタスクは、ティックの終わりのバリアで確定します。1 つのティックで複数のリージョンがプラグインの最後の空きを取り合った場合、リージョン ID の小さいほうが優先され、次にタスクを予約した順になります。ホストは拒否した各タスクをログに記録し、そのハンドルは失効します。
 
-API `1.136` 以降では、`calcite.kit.schedule_until_leave` を使うと、プレイヤーの退出、エンティティの消滅やアンロード、チャンクのアンロードをコールバックで受け取れます。2 つの `@task` 部品を使った `schedule_until_leave(ctx, TaskOn.Player(p), 20, 0, Ready.callback(), Left.callback(), captures)` は、20 ティック後に `RegionCtx` で `Ready` を実行するよう予約します。`on_call` でコールバック番号に応じて自分で処理を振り分けることもできます。
+API `1.159` 以降では、`calcite.kit.schedule_until_leave` を使うと、プレイヤーの退出、エンティティの消滅やアンロード、チャンクのアンロードをコールバックで受け取れます。2 つの `@task` 部品を使った `schedule_until_leave(ctx, TaskOn.Player(p), 20, 0, Ready.callback(), Left.callback(), captures)` は、20 ティック後に `RegionCtx` で `Ready` を実行するよう予約します。`on_call` でコールバック番号に応じて自分で処理を振り分けることもできます。
 
 予約が確定した後、1 回限りの実行前や次の繰り返しを待つ間に所有者がいなくなると、同じハンドルのままグローバルで 1 回だけ実行するタスクに変わります。後処理中にプラグインのコードは実行されません。`on_leave`（この例では `Left`）は次のタスクティックに実行予定で、元の `captures` とリージョンにアクセスできない `GlobalCtx` を受け取ります。通常のティック予算が適用され、変更後もキャンセルできます。
 

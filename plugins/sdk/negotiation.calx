@@ -1,0 +1,194 @@
+/// The input of a configuration task or a message on a custom payload channel.
+module negotiation
+
+import calcite.{
+    AbiError, Connection, HANDLE_CONNECTION, NET_PAYLOAD_KIND_CONFIG_PAYLOAD, NET_PAYLOAD_KIND_LOGIN_DECLINED,
+    NET_PAYLOAD_KIND_LOGIN_REPLY, NET_PAYLOAD_KIND_PLAY_PAYLOAD, NET_PAYLOAD_KIND_TASK_REPLY, NET_PAYLOAD_KIND_TASK_START,
+    NetCtx, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8,
+}
+
+/// The connection handling this net call. Only use it in this call.
+pub fn current_connection() -> Connection {
+    return Connection { raw: u64(HANDLE_CONNECTION) << 56 }
+}
+
+/// Task starts carry the channels the client announced. Replies carry the
+/// channel and its bytes. An empty login reply still answers the query.
+/// `Other` holds the kind and the bytes of an input that a newer server added.
+pub enum NetPayload {
+    TaskStart(List<String>)
+    TaskReply(String, List<u8>)
+    LoginDeclined(String)
+    LoginReply(String, List<u8>)
+    ConfigPayload(String, List<u8>)
+    PlayPayload(String, List<u8>)
+    Other(u32, List<u8>)
+}
+
+impl NetPayload {
+    /// Read the current input. The host distinguishes starts from replies,
+    /// including when both would give the same bytes.
+    pub fn read(ctx: NetCtx) -> NetPayload ! AbiError {
+        let kind = try ctx.net_payload_kind()
+        return try received(ctx, kind, try ctx.invocation_input())
+    }
+
+    /// Use the unchanged input already passed to this call, as in Part.part_call.
+    pub fn from_input(ctx: NetCtx, data: List<u8>) -> NetPayload ! AbiError {
+        return try received(ctx, try ctx.net_payload_kind(), data)
+    }
+}
+
+fn received(ctx: NetCtx, kind: u32, data: List<u8>) -> NetPayload ! AbiError {
+    var channel: String? = none
+    if kind == NET_PAYLOAD_KIND_LOGIN_DECLINED or kind == NET_PAYLOAD_KIND_LOGIN_REPLY or
+        kind == NET_PAYLOAD_KIND_CONFIG_PAYLOAD or kind == NET_PAYLOAD_KIND_PLAY_PAYLOAD {
+        channel = some(try ctx.custom_payload_channel())
+    }
+    return try decode(kind, data, channel)
+}
+
+fn decode(kind: u32, data: List<u8>, channel: String? = none) -> NetPayload ! AbiError {
+    if kind == NET_PAYLOAD_KIND_TASK_START { return NetPayload.TaskStart(try announced(data)) }
+    if kind == NET_PAYLOAD_KIND_TASK_REPLY { return try reply(data) }
+    let name = channel else return NetPayload.Other(kind, data.copy())
+    return match kind {
+        NET_PAYLOAD_KIND_LOGIN_DECLINED => {
+            if not data.is_empty() { fail malformed() }
+            NetPayload.LoginDeclined(name.copy())
+        },
+        NET_PAYLOAD_KIND_LOGIN_REPLY => NetPayload.LoginReply(name.copy(), data.copy()),
+        NET_PAYLOAD_KIND_CONFIG_PAYLOAD => NetPayload.ConfigPayload(name.copy(), data.copy()),
+        NET_PAYLOAD_KIND_PLAY_PAYLOAD => NetPayload.PlayPayload(name.copy(), data.copy()),
+        _ => NetPayload.Other(kind, data.copy()),
+    }
+}
+
+fn malformed() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
+
+// The host has already supplied a namespace, including for a bare path.
+fn channel_name(bytes: own List<u8>) -> String ! AbiError {
+    let name = String.from_utf8(bytes) else fail AbiError { code: STATUS_BAD_UTF8 }
+    let colon = name.find(":") else fail malformed()
+    if colon == 0 or name[..colon] == ".." { fail malformed() }
+    for i in 0..name.len() {
+        if i == colon { continue }
+        let b = name.byte_at(i)
+        if (b >= b'a' and b <= b'z') or (b >= b'0' and b <= b'9') or b == b'_' or b == b'.' or b == b'-' { continue }
+        if b == b'/' and i > colon { continue }
+        fail malformed()
+    }
+    return name
+}
+
+// The host limits how many names there are and how long they get. A later one may allow more.
+fn announced(data: List<u8>) -> List<String> ! AbiError {
+    if data.is_empty() { return [] }
+    var names = List<String>()
+    var start = 0usize
+    for i in 0..=data.len() {
+        if i < data.len() and data[i] != 0 { continue }
+        if i == start { fail malformed() }
+        names.push(try channel_name(data[start..i]))
+        start = i + 1
+    }
+    return names
+}
+
+// The host writes the channel as a protocol string. IDs are ASCII, so
+// at most 32767 bytes and three bytes for their length. The rest is opaque.
+fn reply(data: List<u8>) -> NetPayload ! AbiError {
+    var size = 0u32
+    for i in 0u32..3u32 {
+        if usize(i) >= data.len() { fail malformed() }
+        let b = data[usize(i)]
+        size |= u32(b & 127) << (i * 7)
+        if b >= 128 { continue }
+        let start = usize(i) + 1
+        if b == 0 or size > 32767 or usize(size) > data.len() - start { fail malformed() }
+        let end = start + usize(size)
+        let name = try channel_name(data[start..end])
+        return NetPayload.TaskReply(name, data[end..])
+    }
+    fail malformed()
+}
+
+@test
+fn identical_bytes_can_start_a_task_or_answer_it() {
+    var name = String("demo:")
+    name.push_str(String("x").repeat(43))
+    // The ASCII '0' at the start is also the length of the channel after it.
+    let announced_name: String = "0{name}"
+    let bytes = announced_name.to_bytes()
+    assert(decode(NET_PAYLOAD_KIND_TASK_START, bytes)! == NetPayload.TaskStart([announced_name]))
+    assert(decode(NET_PAYLOAD_KIND_TASK_REPLY, bytes)! == NetPayload.TaskReply(name, []))
+    assert(decode(NET_PAYLOAD_KIND_TASK_START, [])! == NetPayload.TaskStart([]))
+    let channels = String("a:one\u{0}b:dir/two").to_bytes()
+    assert(decode(NET_PAYLOAD_KIND_TASK_START, channels)! == NetPayload.TaskStart(["a:one", "b:dir/two"]))
+}
+
+@test
+fn a_login_reply_can_be_empty() {
+    let channel = some(String("demo:version"))
+    assert(decode(NET_PAYLOAD_KIND_LOGIN_DECLINED, [], channel)! == NetPayload.LoginDeclined("demo:version"))
+    assert(decode(NET_PAYLOAD_KIND_LOGIN_REPLY, [], channel)! == NetPayload.LoginReply("demo:version", []))
+    let err(e) = decode(NET_PAYLOAD_KIND_LOGIN_DECLINED, [1], channel) else panic("a decline carried data")
+    assert(e.code == STATUS_BAD_LAYOUT)
+    let body: List<u8> = [0, 255, 128, 0]
+    assert(decode(NET_PAYLOAD_KIND_LOGIN_REPLY, body, channel)! == NetPayload.LoginReply("demo:version", body.copy()))
+    assert(decode(NET_PAYLOAD_KIND_CONFIG_PAYLOAD, body, channel)! == NetPayload.ConfigPayload("demo:version", body.copy()))
+    assert(decode(NET_PAYLOAD_KIND_PLAY_PAYLOAD, body, channel)! == NetPayload.PlayPayload("demo:version", body))
+    assert(current_connection().raw == 0x0900000000000000)
+}
+
+@test
+fn long_names_and_many_channels_are_read_as_the_host_gives_them() {
+    var name = String("a:")
+    name.push_str(String("x").repeat(127))
+    assert(announced(name.to_bytes())! == [name.copy()])
+    var bytes: List<u8> = [129, 1]
+    bytes.extend(name.to_bytes())
+    bytes.extend([255u8, 0, 128])
+    assert(reply(bytes)! == NetPayload.TaskReply(name, [255, 0, 128]))
+    var longest = String("a:")
+    longest.push_str(String("x").repeat(32765))
+    var large: List<u8> = [255, 255, 1]
+    large.extend(longest.to_bytes())
+    assert(reply(large)! == NetPayload.TaskReply(longest, []))
+    var many = String()
+    for i in 100..357 {
+        if i > 100 { many.push_str("\u{0}") }
+        many.push_str("demo:{i}")
+    }
+    assert(announced(many.to_bytes())!.len() == 257)
+}
+
+@test
+fn malformed_task_framing_fails_before_returning_a_partial_value() {
+    let invalid: List<String> = [
+        "\u{0}a:b", "a:b\u{0}", "a:b\u{0}\u{0}b:c",
+        "a:b\u{0}bad", "A:b", ":b", "..:b", "a:b:c",
+    ]
+    for text in invalid {
+        let err(e) = announced(text.to_bytes()) else panic("accepted bad announcements")
+        assert(e.code == STATUS_BAD_LAYOUT)
+    }
+    let bad: List<List<u8>> = [
+        [], [0], [128], [128, 128], [128, 128, 128], [128, 128, 2],
+        [3, 97, 58], [131, 0, 97, 58, 98], [2, 97, 98],
+    ]
+    for bytes in bad {
+        let err(e) = reply(bytes) else panic("accepted a bad channel prefix")
+        assert(e.code == STATUS_BAD_LAYOUT)
+    }
+    let err(invalid_start) = announced([97, 58, 255]) else panic("accepted invalid UTF-8 in a start")
+    assert(invalid_start.code == STATUS_BAD_UTF8)
+    let err(utf) = reply([3, 97, 58, 255]) else panic("accepted invalid UTF-8")
+    assert(utf.code == STATUS_BAD_UTF8)
+}
+
+@test
+fn an_input_of_a_newer_kind_keeps_its_bytes() {
+    assert(decode(u32.MAX, [1, 2])! == NetPayload.Other(u32.MAX, [1, 2]))
+    assert(decode(7, [], some(String("demo:version")))! == NetPayload.Other(7, []))
+}
