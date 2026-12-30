@@ -12,6 +12,7 @@ import random.source.{RandomSource}
 import std.java.math.{pow}
 import world.analog_output.{book_pages}
 import world.block_level.{BlockLevel, update_output_signal}
+import world.switching.{current_after, switches}
 import world.containers.{recheck}
 import world.level_writer.{UPDATE_LIMIT}
 import world.pos.{BlockPos}
@@ -137,18 +138,22 @@ pub fn source_tick<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: 
         return true
     }
     if kind == "TargetBlock" {
-        if (f.get_int(state, "power") ?? 0) != 0 {
-            _ = level.set_block_limited(x, y, z, try f.with_int(state, "power", 0), 3, UPDATE_LIMIT)
+        let power = f.get_int(state, "power") ?? 0
+        if power != 0 {
+            let left = current_after(mut level, x, y, z, power, 0)
+            if left != power { _ = level.set_block_limited(x, y, z, try f.with_int(state, "power", left), 3, UPDATE_LIMIT) }
         }
         return true
     }
     if kind == "LightningRodBlock" {
+        if not switches(mut level, x, y, z, false) { return true }
         _ = level.set_block_limited(x, y, z, try f.with_bool(state, "powered", false), 3, UPDATE_LIMIT)
         try rod_neighbours(f, mut level, state, x, y, z)
         return true
     }
     if kind == "LecternBlock" {
         // `changePowered`, off, then `updateBelow`.
+        if not switches(mut level, x, y, z, false) { return true }
         _ = level.set_block_limited(x, y, z, try f.with_bool(state, "powered", false), 3, UPDATE_LIMIT)
         try lectern_below(f, mut level, state, x, y, z)
         return true
@@ -214,9 +219,11 @@ fn lectern_turned<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, x: i32, y
     let state = try level.state(f, x, y, z)
     let block = f.block(state)
     try update_output_signal(f, mut level, block, x, y, z)
-    _ = level.set_block_limited(x, y, z, try f.with_bool(state, "powered", true), 3, UPDATE_LIMIT)
-    try lectern_below(f, mut level, state, x, y, z)
-    level.schedule_block(block, x, y, z, 2, 0)
+    if switches(mut level, x, y, z, true) {
+        _ = level.set_block_limited(x, y, z, try f.with_bool(state, "powered", true), 3, UPDATE_LIMIT)
+        try lectern_below(f, mut level, state, x, y, z)
+        level.schedule_block(block, x, y, z, 2, 0)
+    }
     level.level_event(1043, x, y, z, 0)
 }
 
@@ -302,7 +309,7 @@ fn button_check<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32,
         }
     }
     let released = try f.with_bool(state, "powered", false)
-    if released == state { return }
+    if released == state or not switches(mut level, x, y, z, false) { return }
     _ = level.set_block_limited(x, y, z, released, 3, UPDATE_LIMIT)
     try attached_neighbours(f, mut level, state, x, y, z)
     click(f, mut level, block, x, y, z, false)
@@ -316,7 +323,7 @@ fn button_check<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32,
 pub fn arrow_press<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, by: EventSource) ! Thrown {
     let block = f.block(state)
     let pressed = try f.with_bool(state, "powered", true)
-    if pressed == state { return }
+    if pressed == state or not switches(mut level, x, y, z, true) { return }
     _ = level.set_block_limited(x, y, z, pressed, 3, UPDATE_LIMIT)
     try attached_neighbours(f, mut level, state, x, y, z)
     click(f, mut level, block, x, y, z, true)
@@ -428,7 +435,8 @@ fn ceil_float(v: f32) -> i32 {
 // went into it, or nothing for its tick (CAL-275).
 fn plate_check<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, signal: i32, by: EventSource) ! Thrown {
     let block = f.block(state)
-    let now = plate_strength(f, level, block, x, y, z)
+    let strength = plate_strength(f, level, block, x, y, z)
+    let now = if strength == signal { signal } else { current_after(mut level, x, y, z, signal, strength) }
     let was_on = signal > 0
     let on = now > 0
     if signal != now {
@@ -462,9 +470,11 @@ fn plate_neighbours_with_notice<L: BlockLevel, F: FnMut(L.NoticeLevel)>(level: m
 /// `setBlockAndUpdate`, the block it's fixed to told, and its tick to let go 8 on. Its axis, x 0,
 /// y 1 and z 2, for level event 3002, which its level sends after.
 pub fn rod_struck<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32) -> i32 ! Thrown {
-    _ = level.set_block_limited(x, y, z, try f.with_bool(state, "powered", true), 3, UPDATE_LIMIT)
-    try rod_neighbours(f, mut level, state, x, y, z)
-    level.schedule_block(f.block(state), x, y, z, 8, 0)
+    if switches(mut level, x, y, z, true) {
+        _ = level.set_block_limited(x, y, z, try f.with_bool(state, "powered", true), 3, UPDATE_LIMIT)
+        try rod_neighbours(f, mut level, state, x, y, z)
+        level.schedule_block(f.block(state), x, y, z, 8, 0)
+    }
     let d = try facing_of(f, state)
     return if d == 0 or d == 1 { 1 } else if d == 2 or d == 3 { 2 } else { 0 }
 }
@@ -501,6 +511,12 @@ pub fn sculk_tick<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: m
     let block = f.block(state)
     let phase = f.sculk_phase_id(state)
     if phase == 1u8 {
+        let power = f.get_int(state, "power") ?? 0
+        let left = current_after(mut level, x, y, z, power, 0)
+        if left != 0 {
+            if left != power { _ = level.set_block_limited(x, y, z, try f.with_int(state, "power", left), 3, UPDATE_LIMIT) }
+            return
+        }
         let cooling = try f.sculk_with_cooldown(state)
         _ = level.set_block_limited(x, y, z, cooling, 3, UPDATE_LIMIT)
         level.schedule_block(block, x, y, z, 10, 0)
@@ -523,7 +539,9 @@ pub fn sculk_tick<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: m
 /// under water.
 pub fn sculk_activate<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, power: i32, frequency: i32, source: EventSource) ! Thrown {
     let block = f.block(state)
-    let active = try f.sculk_with_active(state, power)
+    let given = current_after(mut level, x, y, z, f.get_int(state, "power") ?? 0, power)
+    if given == 0 { return }
+    let active = try f.sculk_with_active(state, given)
     _ = level.set_block_limited(x, y, z, active, 3, UPDATE_LIMIT)
     let ticks = if f.template(block) == f.ids.calibrated_sculk_sensor { 10 } else { 30 }
     level.schedule_block(block, x, y, z, ticks, 0)
@@ -731,21 +749,28 @@ fn calculate_state_with_notice<L: BlockAccess + BlockLevel + RandomSource, F: Fn
     }
     attached = attached and receiver > 1
     powered = powered and attached
-    let fresh = f.try_bool(f.try_bool(f.default_state(block), "attached", attached), "powered", powered)
+    let fresh = f.try_bool(f.default_state(block), "attached", attached)
+    let (ox, oy, oz) = (x + step_x(d) * receiver, y + step_y(d) * receiver, z + step_z(d) * receiver)
+    // The other hook is asked about first, and each keeps its own current.
+    var theirs = powered
     if receiver > 0 {
-        let (ox, oy, oz) = (x + step_x(d) * receiver, y + step_y(d) * receiver, z + step_z(d) * receiver)
+        let had = f.get_bool(try level.state(f, ox, oy, oz), "powered")
+        if had != powered and not switches(mut level, ox, oy, oz, powered) { theirs = had }
+    }
+    if was_powered != powered and not destroyed and not switches(mut level, x, y, z, powered) { powered = was_powered }
+    if receiver > 0 {
         let back = opposite(d)
-        _ = level.set_block_with_notice(ox, oy, oz, try f.with_name(fresh, "facing", direction_name(back)), 3, UPDATE_LIMIT, notify)
+        _ = level.set_block_with_notice(ox, oy, oz, try f.with_name(f.try_bool(fresh, "powered", theirs), "facing", direction_name(back)), 3, UPDATE_LIMIT, notify)
         hook_neighbours_with_notice(mut level, block, ox, oy, oz, back, notify)
         if f.block(try level.state(f, x, y, z)) != f.ids.tripwire_hook {
-            try hook_removed_with_notice(f, mut level, fresh, x, y, z, notify)
+            try hook_removed_with_notice(f, mut level, f.try_bool(fresh, "powered", powered), x, y, z, notify)
             return
         }
-        try emit_state(f, mut level, ox, oy, oz, attached, powered, was_attached, was_powered)
+        try emit_state(f, mut level, ox, oy, oz, attached, theirs, was_attached, was_powered)
     }
     try emit_state(f, mut level, x, y, z, attached, powered, was_attached, was_powered)
     if not destroyed {
-        _ = level.set_block_with_notice(x, y, z, try f.with_name(fresh, "facing", direction_name(d)), 3, UPDATE_LIMIT, notify)
+        _ = level.set_block_with_notice(x, y, z, try f.with_name(f.try_bool(fresh, "powered", powered), "facing", direction_name(d)), 3, UPDATE_LIMIT, notify)
         if tell_hook_neighbours {
             hook_neighbours_with_notice(mut level, block, x, y, z, d, notify)
         }

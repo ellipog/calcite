@@ -4931,3 +4931,18 @@ El servidor ha escrito algo en el registro: líneas suyas, como quién ha entrad
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
 | `lines` | `list:nbt` | no | Las líneas, de la más antigua a la más reciente. Cada una es un compound con `level`, el número de un `LogLevel`, `text`, `thread`, el nombre del hilo, y `time`, en milisegundos desde 1970. La línea de un plugin tiene además `plugin`, su ID, y `name`, lo que aparece entre corchetes antes del texto en el registro. Un plugin también recibe sus propias líneas. Cada comando que ejecuta un jugador es una línea como `Alex issued server command: /home`, que no está en el propio registro. Un texto de más de 32.000 bytes se recorta. |
+
+## redstone_switch
+
+La redstone está a punto de activar o desactivar un bloque, o de darle otra corriente. El polvo tiene `redstone_change` en su lugar. Llega para palancas, botones, placas de presión, ganchos de cuerda, repetidores, comparadores, observadores, lámparas, antorchas, raíles, bloques de comandos, dianas, sensores de luz solar, campanas, puertas, trampillas, puertas de valla, bloques musicales, bombillas de cobre, estantes, cabezas de dragón, cofres trampa, pararrayos, atriles y sensores de sculk. No llega para dispensadores, soltadores, tolvas, pistones, crafters ni tocadiscos.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 756 | 1.900 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque. |
+| `old_power` | `i32` | no | La corriente que tiene ahora: 0 o 15 para un bloque que solo está encendido o apagado. |
+| `new_power` | `i32` | sí | La corriente que va a tener, de 0 a 15. Las placas de presión, las dianas, los sensores de luz solar y los sensores de sculk toman lo que se ponga aquí. Cualquier otro bloque se queda como está en cuanto esta ya no es la corriente que iba a tener. Un cofre trampa da cuántos lo tienen abierto, se ponga lo que se ponga. |

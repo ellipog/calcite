@@ -4931,3 +4931,18 @@ Serveren har skrevet noe i loggen: egne linjer, som hvem som kom inn, det som si
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
 | `lines` | `list:nbt` | nei | Linjene, den eldste først. Hver av dem er en compound med `level`, tallet til et `LogLevel`, `text`, `thread`, navnet på tråden, og `time`, i millisekunder siden 1970. En linje fra en plugin har også `plugin`, ID-en til pluginen, og `name`, det som står i klammer foran teksten i loggen. En plugin får også sine egne linjer. Hver kommando en spiller kjører, er en linje som `Alex issued server command: /home`, som ikke står i selve loggen. En tekst på mer enn 32 000 byte blir kuttet. |
+
+## redstone_switch
+
+Redstone er i ferd med å slå en blokk av eller på, eller gi den en annen strøm. Støv har `redstone_change` i stedet. Hendelsen kommer for spaker, knapper, trykkplater, snubletrådkroker, repeatere, komparatorer, observatører, lamper, fakler, skinner, kommandoblokker, blinker, dagslyssensorer, bjeller, dører, luker, grinder, noteblokker, kobberpærer, hyller, dragehoder, fellekister, lynavledere, lesepulter og sculk-sensorer. Den kommer ikke for utskytere, droppere, trakter, stempler, crafterblokker og platespillere.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 756 | 1.900 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken. |
+| `old_power` | `i32` | nei | Strømmen den har nå: 0 eller 15 for en blokk som bare er av eller på. |
+| `new_power` | `i32` | ja | Strømmen den skal få, fra 0 til 15. Trykkplater, blinker, dagslyssensorer og sculk-sensorer tar det som settes her. Alle andre blokker forblir som de er når dette ikke lenger er strømmen de skulle få. En fellekiste gir hvor mange som har den åpen, uansett hva som settes. |
