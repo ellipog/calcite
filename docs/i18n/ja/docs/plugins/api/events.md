@@ -1855,3 +1855,18 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `server` | `str` | はい | 移動先のサーバーの ID。ネットワーク内の別のサーバーでなければ変更しません。 |
+
+## mob_block_contact
+
+モブが、影響を受ける可能性のあるブロックに触れました。キャンセルすると、今回だけそのブロックの効果を無視します。他のブロックや流体の効果は残ります。フィルターの対象はモブです。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 116 | 1.139 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | ブロックに触れたモブ。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | モブが触れたブロック。 |
+| `state` | `u32` | いいえ | 接触時のブロック状態の実行時 ID。 |

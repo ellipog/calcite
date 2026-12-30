@@ -1855,3 +1855,18 @@ Gracz ma zostać przeniesiony na inny serwer sieci za pomocą `player_change_ser
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `server` | `str` | tak | ID drugiego serwera. Jeśli nie jest to inny serwer sieci, zostaje poprzednia wartość. |
+
+## mob_block_contact
+
+Mob dotknął bloku, który może na niego zadziałać. Anuluj zdarzenie, aby tym razem pominąć działanie tego bloku. Pozostałe bloki i płyny nadal działają. Filtr wybiera moba.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 116 | 1.139 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Mob. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `pos` | `block_pos` | nie | Blok, którego dotknął mob. |
+| `state` | `u32` | nie | Identyfikator stanu bloku odczytany w chwili kontaktu. |

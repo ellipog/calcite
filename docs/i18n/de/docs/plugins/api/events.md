@@ -1855,3 +1855,18 @@ Ein Spieler soll über `player_change_server` auf einen anderen Server des Netzw
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `server` | `str` | ja | Die ID des anderen Servers. Ist es kein anderer Server des Netzwerks, bleibt die bisherige Angabe erhalten. |
+
+## mob_block_contact
+
+Ein Mob hat einen Block berührt, der ihn beeinflussen kann. Brich das Ereignis ab, um die Wirkung dieses Blocks für diesen Durchgang zu überspringen. Andere Blöcke und Flüssigkeiten wirken weiterhin. Der Filter wählt den Mob aus.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 116 | 1.139 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Mob. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block, den der Mob berührt hat. |
+| `state` | `u32` | nein | Die Laufzeit-ID des Blockzustands bei der Berührung. |

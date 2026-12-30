@@ -1855,3 +1855,18 @@ En spiller skal sendes til en annen server i nettverket med `player_change_serve
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `server` | `str` | ja | Den andre serverens ID. Er det ikke en annen server i nettverket, beholdes forrige verdi. |
+
+## mob_block_contact
+
+En mobb berørte en blokk som kan påvirke den. Avbryt for å hoppe over virkningen av denne blokken denne gangen. Andre blokker og væsker virker fortsatt. Filteret velger mobben.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 116 | 1.139 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Mobben. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken som mobben berørte. |
+| `state` | `u32` | nei | Blokktilstandens ID under kjøring da mobben berørte blokken. |

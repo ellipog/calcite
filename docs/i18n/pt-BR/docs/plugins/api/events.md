@@ -1855,3 +1855,18 @@ Um jogador vai ser enviado a outro servidor da rede por `player_change_server`. 
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `server` | `str` | sim | O ID do outro servidor. Se não for outro servidor da rede, mantém o valor anterior. |
+
+## mob_block_contact
+
+Um mob tocou um bloco que pode afetá-lo. Cancele para ignorar o efeito desse bloco nesta passagem. Os outros blocos e os fluidos continuam agindo. O filtro seleciona o mob.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 116 | 1.139 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | O mob. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco que o mob tocou. |
+| `state` | `u32` | não | O ID de execução do estado do bloco no momento do contato. |

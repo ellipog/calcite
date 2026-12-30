@@ -1855,3 +1855,18 @@ En spelare ska just skickas till en annan server i nätverket med `player_change
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `server` | `str` | ja | Den andra serverns ID. Är det inte en annan server i nätverket behålls det tidigare. |
+
+## mob_block_contact
+
+En mobb rörde vid ett block som kan påverka den. Avbryt för att hoppa över effekten av just det blocket den här gången. Andra block och vätskor verkar fortfarande. Filtret väljer mobben.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 116 | 1.139 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Mobben. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket som mobben rörde vid. |
+| `state` | `u32` | nej | Blocktillståndets ID under körning vid kontakten. |

@@ -1855,3 +1855,18 @@ A player is about to be sent to another server of the network by `player_change_
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `server` | `str` | yes | The other server's ID. One that isn't another server of the network keeps the one before. |
+
+## mob_block_contact
+
+A mob touched a block that can affect it. Cancel to skip this block's effect on this pass. Other blocks and fluids still act. A filter selects the mob.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 116 | 1.139 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The mob. |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block the mob touched. |
+| `state` | `u32` | no | The runtime ID of the block state at contact. |
