@@ -16,13 +16,15 @@ import jrt.happenings.{Happening, Reply}
 import jrt.inventories.{get_item, set_item}
 import jrt.locations.{WORLD}
 import jrt.object.{text_of}
+import jrt.breaking as deeds
 import jrt.player_blocks
+import jrt.players.{player_ref}
 import jrt.plugins
 import jrt.slots.{new_item}
 import jrt.stack.{Stack}
 import jrt.tile_data.{field, put_field}
-import jrt.vm.{Vm}
-import jrt.worlds.{id_of, position}
+import jrt.vm.{Vm, int}
+import jrt.worlds.{id_of, new_block, position, world_ref}
 import std.nbt.{Tag}
 
 const PLUGIN_YML: str = ##"
@@ -84,11 +86,11 @@ fn put_there(vm: mut Vm, x: i32, y: i32, z: i32, name: str) {
     vm.host.done.clear()
 }
 
-fn ask(vm: mut Vm, runs: List<fn(mut Vm, Happening, mut Reply)>, fields: List<(str, Tag)>) -> Reply {
+fn ask(vm: mut Vm, runs: List<fn(mut Vm, Happening, mut Reply)>, fields: List<(str, Tag)>, is_refused: bool = false) -> Reply {
     var all = LinkedMap<String, Tag>()
     for (name, to) in fields { all.insert(String(name), to.copy()) }
     var reply = Reply()
-    for run in runs { run(mut vm, Happening { fields: all.copy() }, mut reply) }
+    for run in runs { run(mut vm, Happening { fields: all.copy(), is_cancelled: is_refused }, mut reply) }
     return reply
 }
 
@@ -131,6 +133,16 @@ fn on_cancel(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
     try events.set_cancelled(mut vm, event, true)
 }
 
+fn on_break_seen(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let line = "{class_said(vm, event)} {vm.peek_i(event, 1)}"
+    vm.host.done.push(line)
+}
+
+fn on_break_freed(vm: mut Vm, executor: Ref, listener: Ref, event: Ref) ! Thrown {
+    try on_break_seen(mut vm, executor, listener, event)
+    try events.set_cancelled(mut vm, event, false)
+}
+
 /// A block that breaks is there still, and gives what the listeners leave.
 fn broken() {
     var vm = server()
@@ -144,6 +156,44 @@ fn broken() {
     assert(changed.cancelled == none and changed.changes == [("xp", Tag.Int(7)), ("drops", Tag.List([]))], "no drops, and more experience: {changed.changes}")
     vm.hooks.execute_event = on_cancel
     assert(ask(mut vm, [player_blocks.breaks, player_blocks.drops], breaking([])).cancelled == some(true), "a block that stays")
+    // What a creative player's sword can't break is refused before anybody hears of it, and breaks where one of them lets it (round 160).
+    vm.hooks.execute_event = on_break_seen
+    let both: List<fn(mut Vm, Happening, mut Reply)> = [player_blocks.breaks, player_blocks.drops]
+    _ = done(mut vm)
+    for (frees, want) in [(false, ["BlockBreakEvent 1"].to_list()), (true, ["BlockBreakEvent 1", "BlockDropItemEvent 0"])] {
+        vm.hooks.execute_event = if frees { on_break_freed } else { on_break_seen }
+        vm.refused = true
+        vm.takes_back = false
+        let its = ask(mut vm, both, breaking([]), is_refused: true)
+        assert((its.cancelled == some(true)) == not frees and vm.takes_back == frees, "freed, {frees}: {its.cancelled}")
+        same(done(mut vm), want)
+    }
+    // A command block stays for whoever may not touch it, and drops nothing.
+    var stays = breaking([])
+    stays.push(("stays", Tag.Byte(1)))
+    vm.hooks.execute_event = on_break_seen
+    assert(ask(mut vm, both, stays).cancelled == none, "one that stays")
+    same(done(mut vm), ["BlockBreakEvent 0"])
+    // The same where a plugin has her break it itself: its listeners hear of it before the call is over, and in adventure mode nobody does (round 161).
+    let who = vm.host.players[0].id
+    let ann = player_ref(mut vm, who)
+    let world = world_ref(mut vm, HERE)
+    let stone = new_block(mut vm, world, 3, 70, -4)
+    for (kept, frees, gives, asked) in [
+        ("refused", false, false, "break_block Ann pos=[I;3,70,-4] told=1b"), ("refused", true, true, "break_block Ann pos=[I;3,70,-4] told=1b freed=1b"),
+        ("stays", false, false, "break_block Ann pos=[I;3,70,-4] told=1b"), ("barred", true, false, ""), ("", false, true, "break_block Ann pos=[I;3,70,-4] told=1b"),
+    ] {
+        vm.hooks.execute_event = if frees { on_break_freed } else { on_break_seen }
+        var keeps = LinkedMap<String, Tag>()
+        if not kept.is_empty() { keeps.insert(String(kept), Tag.Byte(1)) }
+        vm.host.bodies.answers.insert("{who.text()} get_break", Tag.Compound(keeps))
+        let broke = deeds.break_block(mut vm, ann, stone)!
+        let told = done(mut vm)
+        var heard: List<String> = []
+        if kept != "barred" { heard = ["BlockBreakEvent {int(kept == "refused")}", String(asked)] }
+        assert(broke == gives and told == heard, "broken by the plugin, {kept} {frees}: {broke} {told}")
+    }
+    vm.hooks.execute_event = on_cancel
     // Nobody the server has, and no block.
     let nobody = ask(mut vm, [player_blocks.breaks, player_blocks.drops], [("player", Tag.Long(9)), ("pos", Tag.IntArray([3, 70, -4]))])
     assert(nobody.cancelled == none, "nobody's block")

@@ -296,7 +296,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | `"player_use_item"` | はい | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*?, `block`?, `face`?, `at`? |
 | `"bucket_use"` | はい | `player`, `world`, `pos`, `clicked`, `face`, `hand`, `fills`, `item`, `result`* |
 | `"player_swing"` | はい | `player`, `hand`, `item`?, `sneaking`, `block`?, `face`?, `entity`? |
-| `"player_hit_block"` | はい | `player`, `pos`, `face`, `item`?, `instant`* |
+| `"player_hit_block"` | はい | `player`, `pos`, `face`, `item`?, `instant`*, `stays`? |
 | `"player_dig_abort"` | いいえ | `player`, `pos`, `item`? |
 | `"player_release_item"` | いいえ | `player`, `hand`, `item`, `ticks` |
 | `"item_cooldown"` | はい | `player`, `group`, `item`?, `ticks`* |
@@ -442,7 +442,7 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 | イベント | キャンセル可能 | フィールド |
 | --- | --- | --- |
 | `"player_break_check"` | はい | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `input_flags`? |
-| `"block_break"` | はい | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`?, `drop_data`*? |
+| `"block_break"` | はい | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`?, `drop_data`*?, `stays`? |
 | `"player_mined"` | いいえ | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
 | `"block_place"` | はい | `player`, `pos`, `state`*, `against`, `hand`, `data`*? |
 | `"item_drop"` | はい | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
@@ -767,7 +767,7 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 
 `inventory_close_virtual(player, view)` でメニューを閉じます。`closed`、`rejected` または再読み込み時にビューを破棄します。切断後は `uuid` しかない場合があります。インベントリのハンドルを次のコールバックに持ち越さないでください。プレイヤーの切断時や `"hot_restart_adopt"` を受け取ったときは、保存したビュー ID を破棄してください。サーバーの再起動後は使えません。
 
-`"block_break"` は、それが引き起こした進捗の報酬が、プラグインのコマンドや別のプレイヤーへの変更など、サーバーが取り消せないことを実行した場合はキャンセルできません。その時点でブロックはすでになく、報酬も実行済みなので、`Event.cancel` は `denied` を返します。ブロックの破壊が、プラグインが `"block_rules"` で取得したブロックを更新する場合も、サーバーは破壊の前にそのプラグインに問い合わせられないため、キャンセルできません。`drops` と `xp` はまだ変更できますが、チェストの中身やかまどの経験値のように、その種類のものがすでに一部出現している場合は変更できません。`ctx.event_flags()` で事前に確認できます。
+`"block_break"` は、それが引き起こした進捗の報酬が、プラグインのコマンドや別のプレイヤーへの変更など、サーバーが取り消せないことを実行した場合はキャンセルできません。その時点でブロックはすでになく、報酬も実行済みなので、`Event.cancel` は `denied` を返します。ブロックの破壊が、プラグインが `"block_rules"` で取得したブロックを更新する場合も、サーバーは破壊の前にそのプラグインに問い合わせられないため、キャンセルできません。`drops` と `xp` はまだ変更できますが、チェストの中身やかまどの経験値のように、その種類のものがすでに一部出現している場合は変更できません。`ctx.event_flags()` で事前に確認できます。Paper 向けに作られたプラグインには、壊れないブロックについても届きます。剣のように、クリエイティブのプレイヤーが持っているものでは壊せない場合は最初からキャンセルされた状態で、ゲームマスターにしか壊せない場合は `stays` 付きで届きます。前者は、いずれかのプラグインがキャンセルを取り消すと実際に壊れ、その時点でほかのすべてのプラグインにも通常どおり届きます。壊れないものは、ほかのプラグインには届きません。
 
 `"block_place"` は操作と設置の判定後、ブロックを書き込んだりアイテムを消費したりする前に発生します。`pos` は設置先、`against` はクリックしたブロック、または水上で狙ったブロックです。キャンセルすると、設置によるワールドや手持ちのアイテムの変更はありません。有効な `state` はアイテムの状態を置き換えます。無効な状態や、ベッドやドアのような複数ブロックの設置に対する変更は無視されます。ブロックエンティティを持つブロックでは、アイテムが与えるそのデータが `data` に入ります。ハンドラーはこれを変更でき、ブロックは設置されたあとに受け取ります。
 

@@ -258,6 +258,7 @@ En spiller ødela en blokk. Avbryter du, blir blokken stående. Du kan ikke avbr
 | `xp` | `i32` | ja | Hvor mye erfaring blokken gir. |
 | `input_flags` | `i32` | nei | Siste bevegelsesvalg klienten meldte i ticken da blokkbruddet kjøres (også for sekundære brudd): fremover 1, bakover 2, venstre 4, høyre 8, hopp 16, snik 32, sprint 64. Udefinerte høyere biter nullstilles. Verdiene angir inndata, ikke fysiske taster eller bekreftet bevegelse. Valgfritt. |
 | `drop_data` | `list:nbt` | ja | Det et plugin har gitt itementitetene som faller, én compound for hver i `drops`, i samme rekkefølge. Hver flettes inn i sitt item når det kommer til verden, slik `nbt` i `item_drop` gjør, og itemet får dens `UUID`. Mangler til et plugin setter det. En liste med en annen lengde enn `drops` gjør ingenting. Lagt til i Calcite 1.900. Valgfritt. |
+| `stays` | `bool` | nei | Om blokken blir stående uansett hva som skjer med hendelsen, som en kommandoblokk for en spiller uten tillatelse. Bare plugins laget for Paper får vite om det; utelates ellers. Siden 1.900. Valgfritt. |
 
 ## block_place
 
@@ -2498,6 +2499,7 @@ En spiller klikket på en blokk for å grave den. Skjer én gang per klikk, før
 | `face` | [`enum:Face`](types.md#face) | nei | Siden spilleren klikket på. |
 | `item` | `item` | nei | Itemet i hovedhånden. Utelates hvis hånden er tom. Valgfritt. |
 | `instant` | `bool` | ja | Om blokken knuses med en gang, slik gress gjør, og alle blokker i kreativ modus. Sett den til true for å knuse en som ellers ikke ville gjort det. False har ingen virkning. |
+| `stays` | `bool` | nei | Om spilleren ikke kan hakke den ut, som i eventyrmodus, så det bare er et klikk. Bare plugins laget for Paper får vite om det; utelates ellers. Valgfritt. |
 
 ## player_dig_abort
 

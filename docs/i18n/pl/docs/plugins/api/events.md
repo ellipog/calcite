@@ -258,6 +258,7 @@ Gracz zniszczył blok. Po anulowaniu zdarzenia blok pozostaje na miejscu. Nie mo
 | `xp` | `i32` | tak | Doświadczenie, które wypada z bloku. |
 | `input_flags` | `i32` | nie | Ostatni stan sterowania ruchem zgłoszony przez klienta w ticku zniszczenia bloku (także przy zniszczeniach wtórnych). Ruch do przodu ma wartość 1, do tyłu 2, w lewo 4, w prawo 8, skok 16, skradanie się 32, sprint 64. Niezdefiniowane starsze bity są zerowane. Te dane wejściowe nie zawierają kodów fizycznych klawiszy ani nie potwierdzają, że gracz się poruszył. Opcjonalne. |
 | `drop_data` | `list:nbt` | tak | To, co plugin nadał wypadającym encjom przedmiotów, po jednym compoundzie na każdy element `drops`, w tej samej kolejności. Każdy jest łączony ze swoim przedmiotem, gdy ten się pojawia, tak jak `nbt` w `item_drop`, a przedmiot dostaje jego `UUID`. Brak, dopóki plugin tego nie ustawi. Lista o innej długości niż `drops` nic nie zmienia. Dodano w Calcite 1.900. Opcjonalne. |
+| `stays` | `bool` | nie | Czy blok zostaje bez względu na to, co stanie się ze zdarzeniem, jak blok poleceń u gracza bez uprawnień. Dowiadują się o tym tylko wtyczki stworzone dla Papera; w innych przypadkach pole jest pomijane. Od wersji 1.900. Opcjonalne. |
 
 ## block_place
 
@@ -2498,6 +2499,7 @@ Gracz kliknął blok, aby zacząć go kopać. Zdarzenie występuje raz na klikni
 | `face` | [`enum:Face`](types.md#face) | nie | Kliknięta ściana bloku. |
 | `item` | `item` | nie | Przedmiot w głównej ręce. Pole pomijane, gdy ręka jest pusta. Opcjonalne. |
 | `instant` | `bool` | tak | Czy blok niszczy się od razu, tak jak trawa, a w trybie kreatywnym każdy blok. Ustaw true, aby zniszczyć blok, który by się nie zniszczył. Wartość false jest ignorowana. |
+| `stays` | `bool` | nie | Czy gracz nie może go wydobyć, jak w trybie przygody, więc jest to tylko kliknięcie. Dowiadują się o tym tylko wtyczki stworzone dla Papera; w innych przypadkach pole jest pomijane. Opcjonalne. |
 
 ## player_dig_abort
 

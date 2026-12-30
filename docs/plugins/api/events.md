@@ -258,6 +258,7 @@ A player broke a block. Cancelling keeps the block. A break that updates a block
 | `xp` | `i32` | yes | The experience it drops. |
 | `input_flags` | `i32` | no | Last movement controls reported by the client on the break's execution tick (including secondary breaks): forward 1, backward 2, left 4, right 8, jump 16, sneak 32, sprint 64. Undefined higher bits are cleared. These are inputs, not physical key codes or proof of movement. Optional. |
 | `drop_data` | `list:nbt` | yes | What a plugin gave the item entities that drop, one compound for each of `drops`, in the same order. Each is merged into its item as it spawns, as `nbt` of `item_drop` is, and its `UUID` is the one the item gets. It's left out until a plugin sets it, and a list of another length than `drops` does nothing. Added in Calcite 1.900. Optional. |
+| `stays` | `bool` | no | Whether the block stays whatever comes of the event, as a command block does for a player who may not touch it. Only plugins made for Paper hear of those; left out otherwise. Since 1.900. Optional. |
 
 ## block_place
 
@@ -2498,6 +2499,7 @@ A player clicked a block to dig it, once a click, before the block hears of it a
 | `face` | [`enum:Face`](types.md#face) | no | The face they clicked. |
 | `item` | `item` | no | The item in their main hand, left out if empty. Optional. |
 | `instant` | `bool` | yes | Whether the block breaks at once, as grass does, and every block for a player in creative mode. Set to true to break one that wouldn't. False is ignored. |
+| `stays` | `bool` | no | Whether they can't dig it, as in adventure mode, so it's a click and no more. Only plugins made for Paper hear of those; left out otherwise. Optional. |
 
 ## player_dig_abort
 

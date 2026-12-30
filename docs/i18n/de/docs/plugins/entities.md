@@ -602,7 +602,7 @@ Diese gelten für Spieler:
 | `cooldown` | Legt fest, wie lange ein Gegenstand nicht benutzbar ist. | `group` und `ticks`. |
 | `mend` | Repariert mit Erfahrung, was er trägt. Antwortet mit `left`, dem Rest. | `amount`. |
 | `active` | Zählt für `player-idle-timeout` als etwas, was er getan hat. | |
-| `break_block` | Baut einen Block mit dem ab, was er hält, als hätte er es selbst getan. Antwortet mit `broke`. Mit `told` werden die eigenen Handler des Plugins für `"block_break"` nicht gefragt, und wenn andere Plugins zuhören, bricht der Block am Ende des Aufrufs, ohne Antwort. | `pos` und `told`, 0 oder 1. |
+| `break_block` | Baut einen Block mit dem ab, was er hält, als hätte er es selbst getan. Antwortet mit `broke`. Mit `told` werden die eigenen Handler des Plugins für `"block_break"` nicht gefragt, und wenn andere Plugins zuhören, bricht der Block am Ende des Aufrufs, ohne Antwort. | `pos`, `told`, 0 oder 1, und `freed`, 1, um ihn abzubauen, was auch immer der Spieler hält, wenn `get_break` `refused` dazu sagt. |
 | `view_distance` | Legt fest, wie viele Chunks weit ihm gesendet werden, höchstens so viele, wie der Server sendet. | `chunks` oder 0 für den Wert des Servers. |
 | `simulation_distance` | Legt fest, wie viele Chunks weit um ihn herum die Welt tickt, unabhängig von der eigenen Distanz des Servers. | `chunks`, von 2 bis 32, oder 0 für den Wert des Servers. |
 | `save` | Speichert ihn jetzt. | |
@@ -671,6 +671,7 @@ Eine Aktion, deren Name mit `get_` beginnt, sieht nur nach und antwortet mit dem
 | `get_sees` | 1 oder 0, wenn ein Plugin etwas vor dem Spieler verbirgt. | `uuid`. |
 | `get_client` | Was der Server über den Client des Spielers weiß, etwa `brand`, `address`, `input` und `idle_ms`. `loaded` ist 1, sobald er die Welt um sich hat. `made` ist mit dem Wert 1 da, wenn ein Plugin den Spieler erstellt hat, der dann keinen hat. | |
 | `get_respawn` | Wo der Spieler durch sein Bett oder seinen Anker respawnen würde: `dimension`, `at`, `yaw` und `pitch`. | |
+| `get_break` | Was den Spieler davon abhielte, einen Block abzubauen, jeweils mit 1 und nur, wenn es zutrifft: `refused`, dass das, was er hält, es im Kreativmodus nicht kann, etwa ein Schwert, `stays`, dass es nur Spielleiter dürfen, und `barred`, sein Spielmodus. | `pos`. |
 | `get_stat`, `get_cooldown` | `count` oder `ticks`. | `kind` und `value` oder `group`. |
 
 Und von einer Welt, mit `world_act`:

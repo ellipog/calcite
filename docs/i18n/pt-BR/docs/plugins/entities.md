@@ -602,7 +602,7 @@ Estas são para jogadores:
 | `cooldown` | Define por quanto tempo um item não pode ser usado. | `group` e `ticks`. |
 | `mend` | Conserta com experiência o que ele está vestindo. Responde quanto sobra, `left`. | `amount`. |
 | `active` | Conta como algo que ele fez, para `player-idle-timeout`. | |
-| `break_block` | Quebra um bloco com o que ele segura, como se o tivesse minerado. Responde `broke`. Com `told`, os manipuladores de `"block_break"` do próprio plugin não são consultados e, se outros plugins escutam, o bloco quebra quando a chamada termina, sem resposta. | `pos` e `told`, 0 ou 1. |
+| `break_block` | Quebra um bloco com o que ele segura, como se o tivesse minerado. Responde `broke`. Com `told`, os manipuladores de `"block_break"` do próprio plugin não são consultados e, se outros plugins escutam, o bloco quebra quando a chamada termina, sem resposta. | `pos`, `told`, 0 ou 1, e `freed`, 1 para quebrá-lo seja o que for que ele segure, quando `get_break` diz que está `refused`. |
 | `view_distance` | Define a quantos chunks de distância ele os recebe, até o que o servidor envia. | `chunks`, ou 0 para tantos quanto o servidor. |
 | `simulation_distance` | Define a quantos chunks do jogador o mundo avança, seja qual for a distância do servidor. | `chunks`, de 2 a 32, ou 0 para tantos quanto o servidor. |
 | `save` | Salva o jogador agora. | |
@@ -671,6 +671,7 @@ Uma ação cujo nome começa com `get_` só olha e responde com o que encontrou,
 | `get_sees` | 1, ou 0 onde um plugin esconde algo do jogador. | `uuid`. |
 | `get_client` | O que o servidor sabe do cliente do jogador, como `brand`, `address`, `input` e `idle_ms`. `loaded` é 1 quando ele já tem o mundo ao redor. `made` está lá, como 1, para um jogador criado por um plugin, que não tem cliente. | |
 | `get_respawn` | Onde a cama ou a âncora fariam o jogador renascer: `dimension`, `at`, `yaw` e `pitch`. | |
+| `get_break` | O que impediria o jogador de quebrar um bloco, cada item com 1 e só quando se aplica: `refused`, que o que ele segura não consegue no modo criativo, como uma espada, `stays`, que só mestres de jogo podem, e `barred`, o modo de jogo em que ele está. | `pos`. |
 | `get_stat`, `get_cooldown` | `count` ou `ticks`. | `kind` e `value`, ou `group`. |
 
 E de um mundo, com `world_act`:

@@ -602,7 +602,7 @@ These are for players:
 | `cooldown` | Sets how long an item can't be used. | `group` and `ticks`. |
 | `mend` | Mends what they have on with experience. Answers how much is `left`. | `amount`. |
 | `active` | Counts as something they did, against `player-idle-timeout`. | |
-| `break_block` | Breaks a block with what they hold, as if they had mined it. Answers `broke`. With `told`, the plugin's own handlers of `"block_break"` aren't asked, and where other plugins listen the block breaks as the call ends, without an answer. | `pos` and `told`, 0 or 1. |
+| `break_block` | Breaks a block with what they hold, as if they had mined it. Answers `broke`. With `told`, the plugin's own handlers of `"block_break"` aren't asked, and where other plugins listen the block breaks as the call ends, without an answer. | `pos`, `told`, 0 or 1, and `freed`, 1 to break it whatever they hold, for one that `get_break` says is `refused`. |
 | `view_distance` | Sets how many chunks away they're sent, up to what the server sends. | `chunks`, or 0 for as many as the server has it. |
 | `simulation_distance` | Sets how many chunks away from them the world ticks, whatever the server's own distance is. | `chunks`, from 2 to 32, or 0 for as many as the server has it. |
 | `save` | Saves them now. | |
@@ -671,6 +671,7 @@ An act whose name starts with `get_` only looks and answers with what it found, 
 | `get_sees` | 1, or 0 where a plugin hides something from the player. | `uuid`. |
 | `get_client` | What the server knows of the player's client, such as `brand`, `address`, `input` and `idle_ms`. `loaded` is 1 once it has the world around them. `made` is there, as 1, for a player a plugin made, who has none. | |
 | `get_respawn` | Where the player's bed or anchor would have them respawn: `dimension`, `at`, `yaw` and `pitch`. | |
+| `get_break` | What would keep the player from breaking a block, each there with 1 only where it does: `refused`, that what they hold can't in creative mode, such as a sword, `stays`, that only game masters may, and `barred`, the game mode they're in. | `pos`. |
 | `get_stat`, `get_cooldown` | `count` or `ticks`. | `kind` and `value`, or `group`. |
 
 And of a world, with `world_act`:

@@ -296,7 +296,7 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | `"player_use_item"` | sim | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*?, `block`?, `face`?, `at`? |
 | `"bucket_use"` | sim | `player`, `world`, `pos`, `clicked`, `face`, `hand`, `fills`, `item`, `result`* |
 | `"player_swing"` | sim | `player`, `hand`, `item`?, `sneaking`, `block`?, `face`?, `entity`? |
-| `"player_hit_block"` | sim | `player`, `pos`, `face`, `item`?, `instant`* |
+| `"player_hit_block"` | sim | `player`, `pos`, `face`, `item`?, `instant`*, `stays`? |
 | `"player_dig_abort"` | não | `player`, `pos`, `item`? |
 | `"player_release_item"` | não | `player`, `hand`, `item`, `ticks` |
 | `"item_cooldown"` | sim | `player`, `group`, `item`?, `ticks`* |
@@ -442,7 +442,7 @@ O evento dispara depois que os itens com Maldição do Desaparecimento somem e a
 | Evento | Cancelável | Campos |
 | --- | --- | --- |
 | `"player_break_check"` | sim | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `input_flags`? |
-| `"block_break"` | sim | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`?, `drop_data`*? |
+| `"block_break"` | sim | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`?, `drop_data`*?, `stays`? |
 | `"player_mined"` | não | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
 | `"block_place"` | sim | `player`, `pos`, `state`*, `against`, `hand`, `data`*? |
 | `"item_drop"` | sim | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
@@ -767,7 +767,7 @@ Aguarde `opened`. Em `click`, o instantâneo continua sendo somente leitura. Em 
 
 Feche o menu com `inventory_close_virtual(player, view)`. Descarte a referência à tela em `closed`, `rejected` ou ao recarregar. Após uma desconexão, talvez só haja o `uuid`. Não guarde identificadores de inventário entre callbacks. Descarte os identificadores de visualização salvos quando o jogador se desconectar ou ao receber `"hot_restart_adopt"`. Eles só valem durante uma execução do servidor.
 
-Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas que ele dispara executam algo que o servidor não pode desfazer, como um comando de plugin ou uma mudança em outro jogador: nesse ponto o bloco já se foi e a recompensa já rodou, então `Event.cancel` retorna `denied`. Também não pode ser cancelado um cuja quebra atualiza um bloco que um plugin reivindica com `"block_rules"`, porque o servidor não pode consultar esse plugin antes da quebra. Seus `drops` e `xp` ainda podem ser alterados, exceto um tipo do qual algo já apareceu, como o conteúdo de um baú ou a XP de uma fornalha. `ctx.event_flags()` avisa o handler com antecedência.
+Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas que ele dispara executam algo que o servidor não pode desfazer, como um comando de plugin ou uma mudança em outro jogador: nesse ponto o bloco já se foi e a recompensa já rodou, então `Event.cancel` retorna `denied`. Também não pode ser cancelado um cuja quebra atualiza um bloco que um plugin reivindica com `"block_rules"`, porque o servidor não pode consultar esse plugin antes da quebra. Seus `drops` e `xp` ainda podem ser alterados, exceto um tipo do qual algo já apareceu, como o conteúdo de um baú ou a XP de uma fornalha. `ctx.event_flags()` avisa o handler com antecedência. Os plugins feitos para o Paper também ficam sabendo de um bloco que não vai quebrar: cancelado desde o início quando o que um jogador no criativo segura não consegue quebrá-lo, como uma espada, e com `stays` quando só mestres de jogo podem. Se um deles desfaz o cancelamento, o primeiro quebra mesmo, e então todos os outros plugins ficam sabendo como de qualquer quebra. De um que não quebra, nenhum outro plugin é avisado.
 
 `"block_place"` é disparado após as verificações de interação e colocação, antes de gravar o bloco ou consumir o item. `pos` é o destino e `against` é o bloco que o jogador clicou ou mirou na água. Cancelar impede que a colocação altere o mundo ou o item na mão. Um `state` de substituição válido é usado no lugar do estado do item; estados inválidos e alterações em colocações de vários blocos, como camas e portas, mantêm o estado original. Em um bloco com entidade de bloco, `data` é o que ela vai ter, como o item dá. Um manipulador pode mudar isso, e o bloco recebe quando está colocado.
 

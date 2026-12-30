@@ -2142,6 +2142,9 @@ fn mining_radius_uses_the_original_block_center() {
 }
 
 struct MiningAttempt {
+    // Whether a plugin has let what the player holds break it though it can't, and whether a debug stick has done its own work (CAL-2839).
+    is_freed: bool = false
+    has_picked: bool = false
     origin: i64 = 0
     // How far from the direct break it may be past the player's own reach, 0 for not at all.
     origin_radius: i32 = 0
@@ -16681,6 +16684,8 @@ pub struct Network {
     turns_from: i32 = -1
     dropped_by: i32 = -1
     struck_by: i32 = -1
+    // What the plugins made for Paper made of the break that goes on, where they were asked before the others (CAL-2839).
+    papers_left: EventOutcome? = none
     place_refused: bool = false
     turn_refused: bool = false
     // Who throws what's added next, and whether plugins kept that from flying or from using one up; and
@@ -52622,9 +52627,12 @@ impl Network {
         _ = self.audit_record(con, d, EVENT_BLOCK_BREAK_COMMITTED, operation, record)
     }
 
-    fn break_event(mut self, event: u32, con: mut Connection, x: i32, y: i32, z: i32, state: u32, rewards: BreakRewards, cancellable: bool, fixed: List<String> = [], op: i64 = 0, origin: i64 = 0) -> EventOutcome {
+    // With `papers` it's only for the plugins made for Paper: `refused`, cancelled to begin with, or one that `stays` in any case. Once they have
+    // been asked, it's only for the others, and gives what both made of it.
+    fn break_event(mut self, event: u32, con: mut Connection, x: i32, y: i32, z: i32, state: u32, rewards: BreakRewards, cancellable: bool, fixed: List<String> = [], op: i64 = 0, origin: i64 = 0, papers: bool = false, refused: bool = false, stays: bool = false) -> EventOutcome {
         let lent = self.lend_player(con)
-        if not lent { return EventOutcome { cancelled: event == EVENT_PLAYER_BREAK_CHECK, check_failed: event == EVENT_PLAYER_BREAK_CHECK } }
+        if not lent { return EventOutcome { cancelled: refused or event == EVENT_PLAYER_BREAK_CHECK, check_failed: event == EVENT_PLAYER_BREAK_CHECK } }
+        let before = if event == EVENT_BLOCK_BREAK and not papers { self.papers_left.copy() } else { none }
         let slots = self.by_joining()
         var joined = List<usize>()
         // Nearly every event reads only the acting player, if anyone. Build the full online
@@ -52643,7 +52651,7 @@ impl Network {
         let draws = self.lend_draws()
         var drawn: EntityDraws? = none
         self.lend_players()
-        var outcome = EventOutcome { cancelled: event == EVENT_PLAYER_BREAK_CHECK, check_failed: event == EVENT_PLAYER_BREAK_CHECK }
+        var outcome = EventOutcome { cancelled: refused or event == EVENT_PLAYER_BREAK_CHECK, check_failed: event == EVENT_PLAYER_BREAK_CHECK }
         if let d = mut self.driver.value {
             for p in directory.value {
                 if p.info.player != plugin_player(con) { continue }
@@ -52655,6 +52663,8 @@ impl Network {
                 if event == EVENT_BLOCK_BREAK {
                     fields.insert(String("drops"), Tag.List(rewards.items.copy()))
                     fields.insert(String("xp"), Tag.Int(rewards.xp))
+                    if let b = before { for name in ["drops", "xp"] { if let tag = b.field(name) { if b.changed(name) { fields.insert(String(name), tag) } } } }
+                    if stays { fields.insert(String("stays"), Tag.Byte(1)) }
                 } else {
                     fields.insert(String("world"), Tag.Long(i64.wrap(world_handle)))
                     fields.insert(String("op"), Tag.Long(op))
@@ -52679,7 +52689,9 @@ impl Network {
                 d.host.bindings.region_world = p.info.world
                 d.host.client = p.info.player
                 if event == EVENT_BLOCK_BREAK {
-                    outcome = d.host.dispatch_break(fields, cancellable, fixed.copy())
+                    if papers or before != none { d.host.among = some((event, papers)) }
+                    outcome = d.host.dispatch_break(fields, cancellable, fixed.copy(), refused)
+                    d.host.among = none
                 } else if let ok(input) = frame_event(fields) {
                     d.host.bindings.secondary_break = origin != 0
                     outcome = d.host.dispatch_fields(event, SCOPE_REGION, input)
@@ -52712,6 +52724,7 @@ impl Network {
             if self.follows_paper() { self.apply_inventory_changes() }
         }
         self.take_lent(mut con, lent)
+        if let b = before { outcome.after(b) }
         return outcome
     }
 
@@ -62231,7 +62244,7 @@ impl Network {
                 let (x, y, z) = block_field(m, "pos")
                 var is_cancelled = false
                 if int_or(m, "told", 0) != 0 { self.unheard_by(EVENT_BLOCK_BREAK, plugin) }
-                let broke = self.destroy_block(mut con, x, y, z, mut is_cancelled)
+                let broke = self.destroy_block(mut con, x, y, z, mut is_cancelled, is_freed: int_or(m, "freed", 0) != 0)
                 self.heard_by_all()
                 var out = JavaHashMap<String, Tag>()
                 out.insert(String("broke"), Tag.Byte(if broke { 1 } else { 0 }))
@@ -62867,6 +62880,28 @@ impl Network {
     // Where the player at `slot` would respawn by the block their spawn is set by, with none of its
     // charge used, or an empty compound where they'd go to the world's spawn. A block that isn't
     // loaded is taken to be good still, with them on its middle.
+    // What would keep the player in `slot` from breaking the block at `at`: what they hold in creative mode, `refused`, that only game masters may,
+    // `stays`, or the mode they're in, `barred`.
+    fn break_look(mut self, slot: usize, at: (i32, i32, i32)) -> LiveAnswer {
+        let con = self.take_conn(slot) else return LiveAnswer.Refused(STATUS_STALE_HANDLE, "gone")
+        let (x, y, z) = at
+        let d = con.player.dim
+        var out = JavaHashMap<String, Tag>()
+        if let shared = self.levels[d].shared_env() {
+            let Env { facts: f, .. } = shared.value
+            if let state = self.block_at(d, f, x, y, z) {
+                let held = con.player.inventory.selected(con.player.selected)
+                var refused = stack_item(held.copy()) == "minecraft:debug_stick"
+                if let items = self.items { refused = refused or not can_destroy(held, items, con.player.abilities.instabuild) }
+                if refused and con.player.abilities.instabuild { out.insert(String("refused"), Tag.Byte(1)) }
+                if self.stays_for(con, f, state) { out.insert(String("stays"), Tag.Byte(1)) }
+                if self.restricted(con, f, state, x, y, z) { out.insert(String("barred"), Tag.Byte(1)) }
+            }
+        }
+        self.put_conn(slot, con)
+        return LiveAnswer.Done(Tag.Compound(out))
+    }
+
     fn plugin_respawn_look(mut self, slot: usize) -> LiveAnswer {
         var out = JavaHashMap<String, Tag>()
         let spawn = self.connections[slot]!.value!.player.respawn.copy()
@@ -63933,6 +63968,11 @@ impl Network {
             "get_combat" => {
                 let Tag.Compound(m) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
                 return self.plugin_combat_look(who, m.contains("message"))
+            },
+            "get_break" => {
+                let Picked.Player(slot) = who else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a player")
+                let Tag.Compound(m) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
+                return self.break_look(slot, block_field(m, "pos"))
             },
             "get_client" | "get_respawn" => {
                 let Picked.Player(slot) = who else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a player")
@@ -143054,16 +143094,33 @@ impl Network {
         }
     }
 
+    // A block that the player starts to dig and may not, sent them again. In adventure mode plugins made for Paper hear of the click, as recorded on
+    // Paper 26.4.1 (round 160).
+    fn click_only(mut self, con: mut Connection, f: Facts, x: i32, y: i32, z: i32, face: i32) {
+        let d = con.player.dim
+        if con.player.mode == GameType.Adventure and self.papers_hear(EVENT_PLAYER_HIT_BLOCK) {
+            _ = self.hit_told(mut con, x, y, z, face, false, stays: true)
+            if con.closing or con.gone or con.player.dim != d { return }
+        }
+        self.send_block(mut con, f, x, y, z)
+    }
+
     // `player_hit_block`, as the player clicks the block at `x`, `y`, `z`, which breaks at once if
     // `instant`. Gives whether it does now, or none where a plugin keeps the block (CAL-2835).
-    fn hit_told(mut self, con: mut Connection, x: i32, y: i32, z: i32, face: i32, instant: bool) -> bool? {
+    // One that `stays` can't be dug, which only plugins made for Paper hear of.
+    fn hit_told(mut self, con: mut Connection, x: i32, y: i32, z: i32, face: i32, instant: bool, stays: bool = false) -> bool? {
         if self.dry != none or not self.plugins_listen(EVENT_PLAYER_HIT_BLOCK) { return some(instant) }
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("pos"), Tag.IntArray([x, y, z]))
         fields.insert(String("face"), Tag.Int(face.max(0).min(5)))
         fields.insert(String("instant"), Tag.Byte(if instant { 1i8 } else { 0i8 }))
         if let item = held_marked(con, 0) { fields.insert(String("item"), item) }
+        if stays {
+            fields.insert(String("stays"), Tag.Byte(1))
+            if let h = mut self.driver.value { h.host.among = some((EVENT_PLAYER_HIT_BLOCK, true)) }
+        }
         let outcome = self.client_player_event(mut con, EVENT_PLAYER_HIT_BLOCK, fields)
+        if stays { if let h = mut self.driver.value { h.host.among = none } }
         if outcome.cancelled { return none }
         if let Tag.Byte(now) = outcome.field("instant") ?? Tag.End { return some(instant or now != 0) }
         return some(instant)
@@ -143193,7 +143250,7 @@ impl Network {
             if self.dry == none and self.plugins_listen(EVENT_PLAYER_ATTACK_BLOCK) {
                 let struck = self.block_at(d, f, x, y, z) else return
                 if self.restricted(con, f, struck, x, y, z) {
-                    self.send_block(mut con, f, x, y, z)
+                    self.click_only(mut con, f, x, y, z, direction)
                     return
                 }
                 if not self.block_attack_let(mut con, f, struck, x, y, z, direction) { return }
@@ -143209,7 +143266,7 @@ impl Network {
             }
             let state = self.block_at(d, f, x, y, z) else return
             if self.restricted(con, f, state, x, y, z) {
-                self.send_block(mut con, f, x, y, z)
+                self.click_only(mut con, f, x, y, z, direction)
                 return
             }
             var at_once = false
@@ -145318,20 +145375,23 @@ impl Network {
     // Commit callback writes only once the mining transaction has released the
     // level and tool. A teleport or slot replacement must not redirect the break.
     // `cancelled` where a plugin cancelled the break (CAL-1685).
-    fn destroy_block(mut self, con: mut Connection, x: i32, y: i32, z: i32, cancelled: mut bool, delayed: bool = false) -> bool {
+    // One that `is_freed` breaks whatever the player holds, as a plugin has let it.
+    fn destroy_block(mut self, con: mut Connection, x: i32, y: i32, z: i32, cancelled: mut bool, delayed: bool = false, is_freed: bool = false) -> bool {
         // Holding attack can start a dig behind a block that just broke. The previous
         // batch waits until the player lets go or commits to breaking the next block.
         if con.mining_origin != none {
             con.mining_origin = none
             self.settle_player_batches(plugin_player(con), none, "interrupted")
         }
-        var attempt = MiningAttempt()
+        var attempt = MiningAttempt { is_freed: is_freed }
         return self.attempt_break(mut con, x, y, z, delayed, mut cancelled, mut attempt)
     }
 
     fn attempt_break(mut self, con: mut Connection, x: i32, y: i32, z: i32, delayed: bool, cancelled: mut bool, attempt: mut MiningAttempt) -> bool {
         var dispatched = false
+        let was_left = self.papers_left.take()
         let mined = self.mine_target(mut con, x, y, z, delayed, mut dispatched, mut cancelled, mut attempt)
+        self.papers_left = was_left
         if not dispatched { return mined }
         var pending = List<(usize, PlayerChange)>()
         if let d = mut self.driver.value {
@@ -145657,30 +145717,33 @@ impl Network {
         let held = con.player.inventory.selected(con.player.selected)
         let instabuild = con.player.abilities.instabuild
         let block = f.block(state)
-        // The debug stick breaks nothing, but picks a property, `canDestroyBlock` (CAL-434).
-        if stack_item(held.copy()) == "minecraft:debug_stick" {
+        // Paper asks its plugins about a block that what a creative player holds can't break too, and about one that stays whatever they say, but
+        // about none that their mode keeps them from (rounds 160 and 161).
+        let asks = instabuild and self.asks_papers_first(f, state) and not self.restricted(con, f, state, x, y, z)
+        // The debug stick breaks nothing, but picks a property, `canDestroyBlock` (CAL-434), also where a plugin has let the block break.
+        if not attempt.has_picked and stack_item(held.copy()) == "minecraft:debug_stick" {
             if let stick = held.copy() {
                 self.debug_select(mut con, stick, state)
             }
-            return false
+            attempt.has_picked = true
+            if attempt.is_freed { return self.mine_target(mut con, x, y, z, delayed, mut dispatched, mut cancelled, mut attempt) }
+            return asks and self.freed_break(mut con, x, y, z, delayed, mut dispatched, mut cancelled, mut attempt)
         }
         if let (_, breaks_nothing) = self.item_restrains(held) {
             if breaks_nothing { return false }
         }
+        if not attempt.is_freed and (if let items = self.items { not can_destroy(held, items, instabuild) } else { false }) {
+            return asks and self.freed_break(mut con, x, y, z, delayed, mut dispatched, mut cancelled, mut attempt)
+        }
         var correct = false
         if let items = self.items {
-            if not can_destroy(held, items, instabuild) {
-                return false
-            }
             let (dug, needs) = f.dug_as(f.block(self.levels[d].counted_at(f, state, x, y, z)))
             correct = has_correct_tool(held, dug, items, needs)
         }
-        if game_master(f, block) and not (instabuild and con.player.level >= GAMEMASTERS) {
-            let lets_them = f.is_a(block, String("CommandBlock")) and self.level_or(con, COMMAND_BLOCK_NODE)
-            if not lets_them {
-                self.levels[d].block_updated(x, y, z)
-                return false
-            }
+        if self.stays_for(con, f, state) {
+            if asks and self.papers_left == none and not self.ask_staying(mut con, x, y, z, delayed, state, mut dispatched, mut cancelled, attempt) { return false }
+            self.levels[d].block_updated(x, y, z)
+            return false
         }
         if self.restricted(con, f, state, x, y, z) {
             return false
@@ -145795,6 +145858,50 @@ impl Network {
             }
         }
         return mined
+    }
+
+    // Whether a block of `state` is one only game masters break, as a command block, and the player is none.
+    fn stays_for(self, con: Connection, f: Facts, state: u32) -> bool {
+        let block = f.block(state)
+        if not game_master(f, block) or (con.player.abilities.instabuild and con.player.level >= GAMEMASTERS) { return false }
+        return not (f.is_a(block, String("CommandBlock")) and self.level_or(con, COMMAND_BLOCK_NODE))
+    }
+
+    // Whether plugins made for Paper hear of a block of `state` that isn't to break, `block_break` told cancelled or with `stays` (CAL-2839).
+    // No other plugin does, so none takes it for a break.
+    fn asks_papers_first(self, f: Facts, state: u32) -> bool {
+        return not f.is_air(state) and self.papers_hear(EVENT_BLOCK_BREAK)
+    }
+
+    // `destroyBlock` on Paper of a block that what the player holds can't break: its event comes cancelled, and where a plugin takes that back
+    // the block breaks as by an empty hand. Recorded on Paper 26.4.1 (round 160). The other plugins hear of it then as of any break. Whether it
+    // broke.
+    fn freed_break(mut self, con: mut Connection, x: i32, y: i32, z: i32, delayed: bool, dispatched: mut bool, cancelled: mut bool, attempt: mut MiningAttempt) -> bool {
+        let d = con.player.dim
+        let shared = self.levels[d].shared_env() else return false
+        let state = self.block_at(d, shared.value.facts, x, y, z) else return false
+        let held = con.player.inventory.selected(con.player.selected)
+        let target = BreakTarget { pos: BlockPos { x: x, y: y, z: z }, state: state, correct: false, held: held }
+        let Projected { rewards: projected, staged: staged, .. } = self.dry_run(con, x, z, DryTask.Break(target, shared.copy()))
+        self.end_mined(d, staged, false)
+        dispatched = true
+        let stays = self.stays_for(con, shared.value.facts, state)
+        let left = self.break_event(EVENT_BLOCK_BREAK, mut con, x, y, z, state, projected ?? BreakRewards(), true, papers: true, refused: true, stays: stays)
+        if left.cancelled { return false }
+        self.papers_left = some(left)
+        attempt.is_freed = true
+        return self.mine_target(mut con, x, y, z, delayed, mut dispatched, mut cancelled, mut attempt)
+    }
+
+    // The same of a block that stays whatever they say, as a command block does for a player who may not touch it. False where one of them
+    // cancelled the break.
+    fn ask_staying(mut self, con: mut Connection, x: i32, y: i32, z: i32, delayed: bool, state: u32, dispatched: mut bool, cancelled: mut bool, attempt: MiningAttempt) -> bool {
+        dispatched = true
+        let left = self.break_event(EVENT_BLOCK_BREAK, mut con, x, y, z, state, BreakRewards(), true, papers: true, stays: true)
+        if not left.cancelled { return true }
+        cancelled = true
+        if let shared = self.levels[con.player.dim].shared_env() { if attempt.origin == 0 { self.reject_break(mut con, shared.value.facts, x, y, z, delayed) } }
+        return false
     }
 
     fn reject_break(mut self, con: mut Connection, f: Facts, x: i32, y: i32, z: i32, delayed: bool) {

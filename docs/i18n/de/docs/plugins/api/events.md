@@ -258,6 +258,7 @@ Ein Spieler hat einen Block abgebaut. Bei Abbruch bleibt der Block erhalten. Der
 | `xp` | `i32` | ja | Die abgegebenen Erfahrungspunkte. |
 | `input_flags` | `i32` | nein | Die letzten vom Client im Tick des Blockabbaus gemeldeten Bewegungseingaben, auch bei Folgeaktionen: vorwärts 1, rückwärts 2, links 4, rechts 8, springen 16, schleichen 32, sprinten 64. Nicht definierte höhere Bits werden gelöscht. Dies sind Eingaben, keine physischen Tastencodes oder Belege für eine Bewegung. Optional. |
 | `drop_data` | `list:nbt` | ja | Was ein Plugin den fallenden Gegenstandsentitäten gegeben hat, eine Compound je Eintrag in `drops`, in derselben Reihenfolge. Jede wird beim Spawnen mit ihrem Gegenstand zusammengeführt, wie `nbt` bei `item_drop`, und er bekommt ihre `UUID`. Fehlt, bis ein Plugin es setzt. Eine Liste mit einer anderen Länge als `drops` bewirkt nichts. Hinzugefügt in Calcite 1.900. Optional. |
+| `stays` | `bool` | nein | Ob der Block stehen bleibt, was auch immer mit dem Ereignis geschieht, wie ein Befehlsblock bei einem Spieler ohne Berechtigung. Nur für Paper gemachte Plugins erfahren davon; entfällt sonst. Seit 1.900. Optional. |
 
 ## block_place
 
@@ -2498,6 +2499,7 @@ Ein Spieler hat einen Block angeklickt, um ihn abzubauen. Das Ereignis kommt ein
 | `face` | [`enum:Face`](types.md#face) | nein | Die angeklickte Seite. |
 | `item` | `item` | nein | Der Gegenstand in der Haupthand. Entfällt bei leerer Hand. Optional. |
 | `instant` | `bool` | ja | Ob der Block sofort zerbricht, wie Gras und im Kreativmodus jeder Block. Setze true, um einen zu zerbrechen, der es sonst nicht täte. False wird ignoriert. |
+| `stays` | `bool` | nein | Ob der Spieler ihn nicht abbauen darf, wie im Abenteuermodus, sodass es bei einem Klick bleibt. Nur für Paper gemachte Plugins erfahren davon; entfällt sonst. Optional. |
 
 ## player_dig_abort
 

@@ -296,7 +296,7 @@ Hver tick utløser opptil 16 `"status_ping"`- og 16 `"pre_auth"`-hendelser. En k
 | `"player_use_item"` | ja | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*?, `block`?, `face`?, `at`? |
 | `"bucket_use"` | ja | `player`, `world`, `pos`, `clicked`, `face`, `hand`, `fills`, `item`, `result`* |
 | `"player_swing"` | ja | `player`, `hand`, `item`?, `sneaking`, `block`?, `face`?, `entity`? |
-| `"player_hit_block"` | ja | `player`, `pos`, `face`, `item`?, `instant`* |
+| `"player_hit_block"` | ja | `player`, `pos`, `face`, `item`?, `instant`*, `stays`? |
 | `"player_dig_abort"` | nei | `player`, `pos`, `item`? |
 | `"player_release_item"` | nei | `player`, `hand`, `item`, `ticks` |
 | `"item_cooldown"` | ja | `player`, `group`, `item`?, `ticks`* |
@@ -442,7 +442,7 @@ Hendelsen utløses etter at items med Curse of Vanishing er borte og før noe sl
 | Hendelse | Kan avbrytes | Felt |
 | --- | --- | --- |
 | `"player_break_check"` | ja | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `input_flags`? |
-| `"block_break"` | ja | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`?, `drop_data`*? |
+| `"block_break"` | ja | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`?, `drop_data`*?, `stays`? |
 | `"player_mined"` | nei | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
 | `"block_place"` | ja | `player`, `pos`, `state`*, `against`, `hand`, `data`*? |
 | `"item_drop"` | ja | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
@@ -767,7 +767,7 @@ Vent på `opened`. Øyeblikksbildet ved `click` er skrivebeskyttet. I en regiona
 
 Lukk menyen med `inventory_close_virtual(player, view)`. Glem visningen ved `closed`, `rejected` eller omlasting. Etter frakobling kan du ha bare `uuid`. Ikke behold inventarreferanser mellom callbacks. Slett lagrede visnings-ID-er når spilleren kobler fra eller du mottar `"hot_restart_adopt"`. ID-ene gjelder bare til serveren starter på nytt.
 
-En `"block_break"` kan ikke avbrytes etter at en belønning for et advancement har utløst noe serveren ikke kan angre, for eksempel en pluginkommando eller en endring hos en annen spiller. Da er blokken allerede borte og belønningen gitt, så `Event.cancel` returnerer `denied`. Hendelsen kan heller ikke avbrytes hvis ødeleggelsen oppdaterer en blokk en plugin har reservert med `"block_rules"`. Serveren kan ikke spørre pluginen før blokken ødelegges. Du kan fortsatt endre `drops` og `xp`, unntatt hvis noe av samme slag allerede har spawnet, for eksempel innholdet i en kiste eller XP fra en ovn. `ctx.event_flags()` forteller håndtereren dette på forhånd.
+En `"block_break"` kan ikke avbrytes etter at en belønning for et advancement har utløst noe serveren ikke kan angre, for eksempel en pluginkommando eller en endring hos en annen spiller. Da er blokken allerede borte og belønningen gitt, så `Event.cancel` returnerer `denied`. Hendelsen kan heller ikke avbrytes hvis ødeleggelsen oppdaterer en blokk en plugin har reservert med `"block_rules"`. Serveren kan ikke spørre pluginen før blokken ødelegges. Du kan fortsatt endre `drops` og `xp`, unntatt hvis noe av samme slag allerede har spawnet, for eksempel innholdet i en kiste eller XP fra en ovn. `ctx.event_flags()` forteller håndtereren dette på forhånd. Plugins laget for Paper får også vite om en blokk som ikke kommer til å bli ødelagt: avbrutt fra starten når det en kreativ spiller holder, ikke kan ødelegge den, som et sverd, og med `stays` når bare spillmestere kan. Tar en av dem avbruddet tilbake, blir den første ødelagt likevel, og da får alle andre plugins vite om det som ellers. Ingen andre plugins får vite om en som blir stående.
 
 `"block_place"` utløses etter kontrollene for samhandling og plassering, før serveren setter blokken eller bruker opp itemet. `pos` er målposisjonen, og `against` er blokken spilleren klikket på eller siktet mot på vannet. Ved avbrudd påvirker ikke plasseringen verdenen eller stabelen i hånden. En gyldig erstatning i `state` brukes i stedet for tilstanden fra itemet. Ved ugyldige tilstander og endringer i plasseringer med flere blokker, som senger og dører, beholdes den opprinnelige tilstanden. For en blokk med blokkentitet er `data` det den kommer til å ha, slik itemet gir den det. En behandler kan endre det, og blokken får det når den er plassert.
 

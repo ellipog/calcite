@@ -602,7 +602,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `cooldown` | アイテムを使えない時間を設定します。 | `group` と `ticks`。 |
 | `mend` | 身に着けているものを経験値で修理します。答えは残りの量 `left`。 | `amount`。 |
 | `active` | `player-idle-timeout` に対して、何か操作したものとして数えます。 | |
-| `break_block` | 手に持っているもので、採掘したのと同じようにブロックを壊します。`broke` を返します。`told` があれば、そのプラグイン自身の `"block_break"` ハンドラーには尋ねません。ほかのプラグインが待ち受けているときは、呼び出しが終わるときに壊れ、答えは返りません。 | `pos` と、0 か 1 の `told`。 |
+| `break_block` | 手に持っているもので、採掘したのと同じようにブロックを壊します。`broke` を返します。`told` があれば、そのプラグイン自身の `"block_break"` ハンドラーには尋ねません。ほかのプラグインが待ち受けているときは、呼び出しが終わるときに壊れ、答えは返りません。 | `pos`、0 か 1 の `told`、および `freed`。`get_break` が `refused` を返すブロックを、持っているものに関係なく壊すには 1 にします。 |
 | `view_distance` | 何チャンク先まで送るかを、サーバーが送る範囲内で設定します。 | `chunks`。0 ならサーバーと同じ。 |
 | `simulation_distance` | プレイヤーから何チャンク先までワールドの tick を進めるかを、サーバー自身の距離に関係なく設定します。 | `chunks`。2 から 32 まで。0 ならサーバーと同じ。 |
 | `save` | 今すぐ保存します。 | |
@@ -671,6 +671,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_sees` | 1。プラグインがプレイヤーから隠しているものは 0。 | `uuid`。 |
 | `get_client` | `brand`、`address`、`input`、`idle_ms` など、プレイヤーのクライアントについてサーバーが知っていること。周りのワールドが届くと `loaded` が 1 になります。プラグインが作った、クライアントのないプレイヤーには `made` が 1 として入ります。 | |
 | `get_respawn` | プレイヤーのベッドやアンカーでリスポーンする場所。`dimension`、`at`、`yaw`、`pitch`。 | |
+| `get_break` | プレイヤーがブロックを壊せない理由。当てはまるものだけが 1 で含まれます。`refused` は剣のように、クリエイティブモードで持っているものでは壊せないこと、`stays` はゲームマスターだけが壊せること、`barred` は現在のゲームモードのためです。 | `pos`。 |
 | `get_stat`、`get_cooldown` | `count` または `ticks`。 | `kind` と `value`、または `group`。 |
 
 ワールドについては `world_act` を使います：

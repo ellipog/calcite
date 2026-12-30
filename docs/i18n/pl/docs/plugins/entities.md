@@ -602,7 +602,7 @@ Te dotyczą graczy:
 | `cooldown` | Ustawia, jak długo nie można używać przedmiotu. | `group` i `ticks`. |
 | `mend` | Naprawia doświadczeniem to, co gracz ma na sobie. Odpowiada `left`, czyli ile pozostało. | `amount`. |
 | `active` | Liczy się jako aktywność gracza dla `player-idle-timeout`. | |
-| `break_block` | Niszczy blok tym, co gracz trzyma, jakby sam go wydobył. Odpowiada `broke`. Z `told` własne funkcje obsługi `"block_break"` tej wtyczki nie są pytane, a gdy nasłuchują inne wtyczki, blok zostaje zniszczony po zakończeniu wywołania, bez odpowiedzi. | `pos` i `told`, 0 lub 1. |
+| `break_block` | Niszczy blok tym, co gracz trzyma, jakby sam go wydobył. Odpowiada `broke`. Z `told` własne funkcje obsługi `"block_break"` tej wtyczki nie są pytane, a gdy nasłuchują inne wtyczki, blok zostaje zniszczony po zakończeniu wywołania, bez odpowiedzi. | `pos`, `told`, 0 lub 1, oraz `freed`, 1, aby zniszczyć go bez względu na to, co gracz trzyma, gdy `get_break` podaje dla niego `refused`. |
 | `view_distance` | Ustawia, z ilu chunków wokół otrzymuje dane, najwyżej tyle, ile wysyła serwer. | `chunks` lub 0 dla wartości serwera. |
 | `simulation_distance` | Ustawia, na ile chunków wokół niego świat wykonuje ticki, niezależnie od wartości serwera. | `chunks`, od 2 do 32, lub 0 dla wartości serwera. |
 | `save` | Zapisuje go teraz. | |
@@ -671,6 +671,7 @@ Czynność o nazwie zaczynającej się od `get_` tylko odczytuje i odpowiada tym
 | `get_sees` | 1 lub 0, jeśli wtyczka ukrywa coś przed graczem. | `uuid`. |
 | `get_client` | Co serwer wie o kliencie gracza, np. `brand`, `address`, `input` i `idle_ms`. `loaded` ma wartość 1, gdy klient ma już świat wokół siebie. `made` jest obecne, z wartością 1, dla gracza utworzonego przez wtyczkę, który klienta nie ma. | |
 | `get_respawn` | Gdzie gracz odrodziłby się dzięki łóżku lub kotwicy: `dimension`, `at`, `yaw` i `pitch`. | |
+| `get_break` | Co nie pozwoliłoby graczowi zniszczyć bloku; każde z wartością 1 i tylko wtedy, gdy zachodzi: `refused`, że nie może tego zrobić to, co trzyma w trybie kreatywnym, na przykład miecz, `stays`, że mogą to tylko mistrzowie gry, oraz `barred`, czyli jego tryb gry. | `pos`. |
 | `get_stat`, `get_cooldown` | `count` lub `ticks`. | `kind` i `value` lub `group`. |
 
 A dla świata, przez `world_act`:

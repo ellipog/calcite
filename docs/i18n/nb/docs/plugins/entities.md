@@ -602,7 +602,7 @@ Disse er for spillere:
 | `cooldown` | Setter hvor lenge et item ikke kan brukes. | `group` og `ticks`. |
 | `mend` | Reparerer det spilleren har på seg, med erfaring. Svarer med hvor mye som er igjen, `left`. | `amount`. |
 | `active` | Regnes som noe spilleren gjorde, for `player-idle-timeout`. | |
-| `break_block` | Ødelegger en blokk med det spilleren holder, som om de hadde hakket den ut. Svarer `broke`. Med `told` blir ikke pluginens egne behandlere av `"block_break"` spurt, og når andre plugins lytter, ødelegges blokken idet kallet er over, uten svar. | `pos` og `told`, 0 eller 1. |
+| `break_block` | Ødelegger en blokk med det spilleren holder, som om de hadde hakket den ut. Svarer `broke`. Med `told` blir ikke pluginens egne behandlere av `"block_break"` spurt, og når andre plugins lytter, ødelegges blokken idet kallet er over, uten svar. | `pos`, `told`, 0 eller 1, og `freed`, 1 for å ødelegge den uansett hva spilleren holder, når `get_break` sier at den er `refused`. |
 | `view_distance` | Setter hvor mange chunks unna spilleren får tilsendt, opptil det serveren sender. | `chunks`, eller 0 for like mange som serveren har. |
 | `simulation_distance` | Setter hvor mange chunks unna spilleren verden ticker, uansett hva serverens egen avstand er. | `chunks`, fra 2 til 32, eller 0 for like mange som serveren har. |
 | `save` | Lagrer spilleren nå. | |
@@ -671,6 +671,7 @@ En handling som begynner med `get_`, ser bare etter og svarer med det den fant, 
 | `get_sees` | 1, eller 0 der en plugin skjuler noe for spilleren. | `uuid`. |
 | `get_client` | Det serveren vet om klienten til spilleren, for eksempel `brand`, `address`, `input` og `idle_ms`. `loaded` er 1 når den har verdenen rundt spilleren. `made` finnes, som 1, for en spiller en plugin har laget, og som ikke har noen klient. | |
 | `get_respawn` | Hvor sengen eller ankeret til spilleren ville latt spilleren respawne: `dimension`, `at`, `yaw` og `pitch`. | |
+| `get_break` | Hva som ville hindret spilleren i å ødelegge en blokk, hver med 1 og bare når det gjelder: `refused`, at det spilleren holder, ikke kan i kreativ modus, som et sverd, `stays`, at bare spillmestere kan, og `barred`, spillmodusen de er i. | `pos`. |
 | `get_stat`, `get_cooldown` | `count` eller `ticks`. | `kind` og `value`, eller `group`. |
 
 Og for en verden, med `world_act`:

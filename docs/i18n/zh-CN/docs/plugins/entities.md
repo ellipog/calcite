@@ -602,7 +602,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `cooldown` | 设置物品多久不能使用。 | `group` 和 `ticks`。 |
 | `mend` | 用经验修补玩家穿戴的物品。返回剩余的经验 `left`。 | `amount`。 |
 | `active` | 对 `player-idle-timeout` 而言，算作玩家做了某事。 | |
-| `break_block` | 用玩家手中的物品破坏方块，如同玩家挖掉它。返回 `broke`。有 `told` 时不会询问该插件自己的 `"block_break"` 处理函数；若有其他插件监听，方块会在调用结束时破坏，且没有返回值。 | `pos`，以及为 0 或 1 的 `told`。 |
+| `break_block` | 用玩家手中的物品破坏方块，如同玩家挖掉它。返回 `broke`。有 `told` 时不会询问该插件自己的 `"block_break"` 处理函数；若有其他插件监听，方块会在调用结束时破坏，且没有返回值。 | `pos`；为 0 或 1 的 `told`；以及 `freed`，当 `get_break` 给出 `refused` 时，设为 1 可无视手持物品将其破坏。 |
 | `view_distance` | 设置发送给玩家的区块距离，最多为服务器发送的距离。 | `chunks`，为 0 时与服务器相同。 |
 | `simulation_distance` | 设置世界在玩家周围多少区块内进行刻更新，与服务器自身的距离无关。 | `chunks`，2 到 32，为 0 时与服务器相同。 |
 | `save` | 立即保存玩家。 | |
@@ -671,6 +671,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_sees` | 1；插件对玩家隐藏了它时为 0。 | `uuid`。 |
 | `get_client` | 服务器所知的玩家客户端信息，例如 `brand`、`address`、`input` 和 `idle_ms`。客户端已有周围的世界时，`loaded` 为 1。由插件创建、没有客户端的玩家带有值为 1 的 `made`。 | |
 | `get_respawn` | 玩家的床或重生锚会让其在哪里重生：`dimension`、`at`、`yaw` 和 `pitch`。 | |
+| `get_break` | 会阻止玩家破坏方块的原因，仅在成立时出现，值为 1：`refused` 表示创造模式下手持的物品（例如剑）无法破坏，`stays` 表示只有游戏管理员可以破坏，`barred` 表示受其当前游戏模式限制。 | `pos`。 |
 | `get_stat`、`get_cooldown` | `count` 或 `ticks`。 | `kind` 和 `value`，或 `group`。 |
 
 对于世界，使用 `world_act`：

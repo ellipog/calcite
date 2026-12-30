@@ -602,7 +602,7 @@ De här är för spelare:
 | `cooldown` | Sätter hur länge ett föremål inte kan användas. | `group` och `ticks`. |
 | `mend` | Lagar det spelaren har på sig med erfarenhet. Svarar med hur mycket som är kvar, `left`. | `amount`. |
 | `active` | Räknas som något spelaren gjorde, för `player-idle-timeout`. | |
-| `break_block` | Har sönder ett block med det spelaren håller i, som om de hade brutit det. Svarar `broke`. Med `told` tillfrågas inte pluginens egna hanterare av `"block_break"`, och när andra plugin lyssnar går blocket sönder när anropet är över, utan svar. | `pos` och `told`, 0 eller 1. |
+| `break_block` | Har sönder ett block med det spelaren håller i, som om de hade brutit det. Svarar `broke`. Med `told` tillfrågas inte pluginens egna hanterare av `"block_break"`, och när andra plugin lyssnar går blocket sönder när anropet är över, utan svar. | `pos`, `told`, 0 eller 1, och `freed`, 1 för att ha sönder det vad spelaren än håller i, när `get_break` säger att det är `refused`. |
 | `view_distance` | Anger hur många chunkar bort spelaren får skickade, upp till vad servern skickar. | `chunks`, eller 0 för lika många som servern har. |
 | `simulation_distance` | Anger hur många chunkar bort från spelaren världen tickar, oavsett serverns eget avstånd. | `chunks`, från 2 till 32, eller 0 för lika många som servern har. |
 | `save` | Sparar spelaren nu. | |
@@ -671,6 +671,7 @@ En handling vars namn börjar med `get_` bara tittar och svarar med det den fann
 | `get_sees` | 1, eller 0 där en plugin döljer något för spelaren. | `uuid`. |
 | `get_client` | Vad servern vet om spelarens klient, som `brand`, `address`, `input` och `idle_ms`. `loaded` är 1 när den har världen runt spelaren. `made` finns, som 1, för en spelare som en plugin har skapat och som inte har någon klient. | |
 | `get_respawn` | Var spelarens säng eller ankare skulle låta spelaren återuppstå: `dimension`, `at`, `yaw` och `pitch`. | |
+| `get_break` | Vad som skulle hindra spelaren från att ha sönder ett block, vart och ett med 1 och bara när det gäller: `refused`, att det spelaren håller i inte kan i kreativt läge, som ett svärd, `stays`, att bara spelledare får, och `barred`, spelläget de är i. | `pos`. |
 | `get_stat`, `get_cooldown` | `count` eller `ticks`. | `kind` och `value`, eller `group`. |
 
 Och för en värld, med `world_act`:

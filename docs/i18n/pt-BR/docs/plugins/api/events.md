@@ -258,6 +258,7 @@ Um jogador quebrou um bloco. Cancelar mantém o bloco. Não é possível cancela
 | `xp` | `i32` | sim | A experiência que é liberada. |
 | `input_flags` | `i32` | não | Últimos controles de movimento do cliente no tick de execução da quebra (incluindo quebras secundárias): frente 1, trás 2, esquerda 4, direita 8, pular 16, agachar 32, correr 64. Bits superiores não definidos são zerados. Não são códigos de teclas físicas nem prova de movimento. Opcional. |
 | `drop_data` | `list:nbt` | sim | O que um plugin deu às entidades de item que caem, um compound para cada item de `drops`, na mesma ordem. Cada um é mesclado ao seu item quando ele surge, como o `nbt` de `item_drop`, e o item recebe o `UUID` dele. Fica ausente até um plugin definir. Uma lista com tamanho diferente de `drops` não faz nada. Adicionado no Calcite 1.900. Opcional. |
+| `stays` | `bool` | não | Se o bloco fica, aconteça o que acontecer com o evento, como um bloco de comando para um jogador sem permissão. Só os plugins feitos para o Paper ficam sabendo; nos demais casos é omitido. Desde 1.900. Opcional. |
 
 ## block_place
 
@@ -2498,6 +2499,7 @@ Um jogador clicou em um bloco para minerá-lo. Acontece uma vez por clique, ante
 | `face` | [`enum:Face`](types.md#face) | não | A face em que clicou. |
 | `item` | `item` | não | O item na mão principal. É omitido se a mão estiver vazia. Opcional. |
 | `instant` | `bool` | sim | Se o bloco quebra na hora, como a grama, e todos no modo criativo. Defina como true para quebrar um que não quebraria. False não tem efeito. |
+| `stays` | `bool` | não | Se ele não pode quebrá-lo, como no modo aventura, então é só um clique. Só os plugins feitos para o Paper ficam sabendo; nos demais casos é omitido. Opcional. |
 
 ## player_dig_abort
 

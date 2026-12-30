@@ -602,7 +602,7 @@ Estas son para jugadores:
 | `cooldown` | Fija cuánto tiempo no se puede usar un objeto. | `group` y `ticks`. |
 | `mend` | Repara con experiencia lo que lleva puesto. Responde cuánta queda, `left`. | `amount`. |
 | `active` | Cuenta como algo que hizo, para `player-idle-timeout`. | |
-| `break_block` | Rompe un bloque con lo que tiene en la mano, como si lo hubiera minado. Responde `broke`. Con `told` no se pregunta a los manejadores de `"block_break"` del propio plugin y, si otros plugins escuchan, el bloque se rompe al terminar la llamada, sin respuesta. | `pos` y `told`, 0 o 1. |
+| `break_block` | Rompe un bloque con lo que tiene en la mano, como si lo hubiera minado. Responde `broke`. Con `told` no se pregunta a los manejadores de `"block_break"` del propio plugin y, si otros plugins escuchan, el bloque se rompe al terminar la llamada, sin respuesta. | `pos`, `told`, 0 o 1, y `freed`, 1 para romperlo lleve lo que lleve en la mano, si `get_break` dice que está `refused`. |
 | `view_distance` | Fija a cuántos chunks de distancia se le envían, hasta lo que envía el servidor. | `chunks`, o 0 para tantos como tenga el servidor. |
 | `simulation_distance` | Fija a cuántos chunks a su alrededor avanza el mundo, sea cual sea la distancia del servidor. | `chunks`, de 2 a 32, o 0 para tantos como tenga el servidor. |
 | `save` | Guarda al jugador ahora. | |
@@ -671,6 +671,7 @@ Una acción cuyo nombre empieza por `get_` solo mira y responde con lo que encon
 | `get_sees` | 1, o 0 donde un plugin oculta algo al jugador. | `uuid`. |
 | `get_client` | Lo que el servidor sabe del cliente del jugador, como `brand`, `address`, `input` e `idle_ms`. `loaded` es 1 cuando ya tiene el mundo a su alrededor. `made` está, como 1, para un jugador que ha creado un plugin, que no tiene cliente. | |
 | `get_respawn` | Dónde lo harían reaparecer su cama o su nexo: `dimension`, `at`, `yaw` y `pitch`. | |
+| `get_break` | Qué impediría al jugador romper un bloque, cada cosa con 1 y solo si se da: `refused`, que lo que sostiene no puede en modo creativo, como una espada; `stays`, que solo pueden los maestros del juego, y `barred`, el modo de juego en que está. | `pos`. |
 | `get_stat`, `get_cooldown` | `count` o `ticks`. | `kind` y `value`, o `group`. |
 
 Y de un mundo, con `world_act`:

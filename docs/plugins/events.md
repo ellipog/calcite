@@ -296,7 +296,7 @@ A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer th
 | `"player_use_item"` | yes | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*?, `block`?, `face`?, `at`? |
 | `"bucket_use"` | yes | `player`, `world`, `pos`, `clicked`, `face`, `hand`, `fills`, `item`, `result`* |
 | `"player_swing"` | yes | `player`, `hand`, `item`?, `sneaking`, `block`?, `face`?, `entity`? |
-| `"player_hit_block"` | yes | `player`, `pos`, `face`, `item`?, `instant`* |
+| `"player_hit_block"` | yes | `player`, `pos`, `face`, `item`?, `instant`*, `stays`? |
 | `"player_dig_abort"` | no | `player`, `pos`, `item`? |
 | `"player_release_item"` | no | `player`, `hand`, `item`, `ticks` |
 | `"item_cooldown"` | yes | `player`, `group`, `item`?, `ticks`* |
@@ -442,7 +442,7 @@ It fires after Curse of Vanishing items are gone and before anything drops. `dro
 | Event | Cancellable | Fields |
 | --- | --- | --- |
 | `"player_break_check"` | yes | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `input_flags`? |
-| `"block_break"` | yes | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`?, `drop_data`*? |
+| `"block_break"` | yes | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`?, `drop_data`*?, `stays`? |
 | `"player_mined"` | no | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
 | `"block_place"` | yes | `player`, `pos`, `state`*, `against`, `hand`, `data`*? |
 | `"item_drop"` | yes | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
@@ -767,7 +767,7 @@ Wait for `opened`. On `click`, the snapshot stays read-only. In a region callbac
 
 Use `inventory_close_virtual(player, view)` to close the menu. Forget the view on `closed`, `rejected` or reload. A disconnected player may have only a `uuid`. Never keep inventory handles across callbacks. Discard saved view IDs when the player disconnects or you receive `"hot_restart_adopt"`. View IDs belong to one server run.
 
-A `"block_break"` can't be cancelled once the advancement rewards it sets off run something the server can't take back, such as a plugin command or a change to another player: by then the block is gone and the reward has run, so `Event.cancel` returns `denied`. Nor can one whose break updates a block a plugin claims with `"block_rules"`, since the server can't ask that plugin ahead of the break. Its `drops` and `xp` can still be changed, except a kind of which some has already spawned, such as a chest's contents or a furnace's XP. `ctx.event_flags()` tells the handler beforehand.
+A `"block_break"` can't be cancelled once the advancement rewards it sets off run something the server can't take back, such as a plugin command or a change to another player: by then the block is gone and the reward has run, so `Event.cancel` returns `denied`. Nor can one whose break updates a block a plugin claims with `"block_rules"`, since the server can't ask that plugin ahead of the break. Its `drops` and `xp` can still be changed, except a kind of which some has already spawned, such as a chest's contents or a furnace's XP. `ctx.event_flags()` tells the handler beforehand. Plugins made for Paper also hear of a block that isn't going to break: cancelled from the start where what a creative player holds can't break it, such as a sword, and with `stays` where only game masters may. If one of them takes the cancel back, the first kind does break, and then every other plugin hears of it as of any break. No other plugin is told of one that doesn't.
 
 `"block_place"` fires after interaction and placement checks, before the server writes the block or consumes the item. `pos` is the destination and `against` is the block the player clicked or targeted on water. Cancelling leaves the world and the held stack unchanged by the placement. A valid replacement `state` is placed instead of the item's state; invalid states and edits to multi-block placements such as beds and doors leave the original state in place. For a block with a block entity, `data` is what that will have, as the item gives it. A handler can change it, and the block gets it once it's placed.
 

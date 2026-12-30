@@ -296,7 +296,7 @@ W jednym ticku serwer wywołuje najwyżej 16 zdarzeń `"status_ping"` i 16 zdarz
 | `"player_use_item"` | Tak | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*?, `block`?, `face`?, `at`? |
 | `"bucket_use"` | Tak | `player`, `world`, `pos`, `clicked`, `face`, `hand`, `fills`, `item`, `result`* |
 | `"player_swing"` | Tak | `player`, `hand`, `item`?, `sneaking`, `block`?, `face`?, `entity`? |
-| `"player_hit_block"` | Tak | `player`, `pos`, `face`, `item`?, `instant`* |
+| `"player_hit_block"` | Tak | `player`, `pos`, `face`, `item`?, `instant`*, `stays`? |
 | `"player_dig_abort"` | Nie | `player`, `pos`, `item`? |
 | `"player_release_item"` | Nie | `player`, `hand`, `item`, `ticks` |
 | `"item_cooldown"` | Tak | `player`, `group`, `item`?, `ticks`* |
@@ -442,7 +442,7 @@ Zdarzenie występuje po zniknięciu przedmiotów z Klątwą znikania, zanim coko
 | Zdarzenie | Można anulować | Pola |
 | --- | --- | --- |
 | `"player_break_check"` | Tak | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `input_flags`? |
-| `"block_break"` | Tak | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`?, `drop_data`*? |
+| `"block_break"` | Tak | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`?, `drop_data`*?, `stays`? |
 | `"player_mined"` | Nie | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
 | `"block_place"` | Tak | `player`, `pos`, `state`*, `against`, `hand`, `data`*? |
 | `"item_drop"` | Tak | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
@@ -767,7 +767,7 @@ Poczekaj na `opened`. Przy `click` migawka nadal jest tylko do odczytu. W region
 
 Aby zamknąć menu, użyj `inventory_close_virtual(player, view)`. Usuń widok z pamięci po `closed`, `rejected` lub przeładowaniu wtyczki. Po rozłączeniu gracza dostępne może być tylko pole `uuid`. Nigdy nie przechowuj uchwytów ekwipunku między wywołaniami zwrotnymi. Odrzuć zapisane identyfikatory widoków, gdy gracz się rozłączy lub otrzymasz `"hot_restart_adopt"`. Identyfikatory widoków obowiązują tylko do ponownego uruchomienia serwera.
 
-Zdarzenia `"block_break"` nie możesz już anulować, jeśli przyznanie nagrody za zdobyty w ten sposób postęp spowodowało coś, czego serwer nie potrafi cofnąć, na przykład wykonanie polecenia wtyczki lub zmianę dotyczącą innego gracza. Blok już zniknął, a nagroda została przyznana, więc `Event.cancel` zwraca `denied`. Anulowanie jest też niemożliwe, gdy zniszczenie bloku powoduje aktualizację innego bloku, którego obsługę wtyczka przejęła za pomocą `"block_rules"`. Serwer nie może wcześniej zapytać tej wtyczki o wynik aktualizacji. Nadal możesz zmienić `drops` i `xp`, chyba że część danego rodzaju łupu pojawiła się już w świecie, na przykład zawartość skrzyni lub doświadczenie z pieca. Możesz to sprawdzić z wyprzedzeniem za pomocą `ctx.event_flags()`.
+Zdarzenia `"block_break"` nie możesz już anulować, jeśli przyznanie nagrody za zdobyty w ten sposób postęp spowodowało coś, czego serwer nie potrafi cofnąć, na przykład wykonanie polecenia wtyczki lub zmianę dotyczącą innego gracza. Blok już zniknął, a nagroda została przyznana, więc `Event.cancel` zwraca `denied`. Anulowanie jest też niemożliwe, gdy zniszczenie bloku powoduje aktualizację innego bloku, którego obsługę wtyczka przejęła za pomocą `"block_rules"`. Serwer nie może wcześniej zapytać tej wtyczki o wynik aktualizacji. Nadal możesz zmienić `drops` i `xp`, chyba że część danego rodzaju łupu pojawiła się już w świecie, na przykład zawartość skrzyni lub doświadczenie z pieca. Możesz to sprawdzić z wyprzedzeniem za pomocą `ctx.event_flags()`. Wtyczki stworzone dla Papera dowiadują się też o bloku, który nie zostanie zniszczony: od początku anulowanym, gdy nie może go zniszczyć to, co trzyma gracz w trybie kreatywnym, na przykład miecz, oraz z `stays`, gdy mogą to zrobić tylko mistrzowie gry. Jeśli któraś z nich cofnie anulowanie, pierwszy z nich jednak zostaje zniszczony i wtedy wszystkie inne wtyczki dowiadują się o tym jak zwykle. O bloku, który zostaje, żadna inna wtyczka się nie dowiaduje.
 
 Zdarzenie `"block_place"` następuje po sprawdzeniu interakcji i możliwości postawienia bloku, zanim serwer zapisze blok lub zużyje przedmiot. Pole `pos` wskazuje miejsce docelowe, a `against` blok, który gracz kliknął lub w który wycelował na wodzie. Anulowanie zapobiega zmianom w świecie i w stosie trzymanym przez gracza, które wynikałyby z postawienia bloku. Jeśli podasz prawidłową wartość `state`, serwer użyje jej zamiast stanu wynikającego z przedmiotu. Przy nieprawidłowym stanie lub próbie zmiany konstrukcji wieloblokowej, takiej jak łóżko czy drzwi, zachowa pierwotny stan. W przypadku bloku z bytem blokowym `data` zawiera jego przyszłe dane, pochodzące z przedmiotu. Funkcja obsługi może je zmienić, a blok otrzyma je po postawieniu.
 
