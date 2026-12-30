@@ -5,7 +5,7 @@
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { useEffect, useState } from 'react';
-import { LiveMark } from '@/components/live-mark';
+import { Mark } from '@/components/mark';
 import { useLocale } from '@/components/locale-provider';
 import { LangMenu, LangSwitcher } from '@/components/site/lang-switcher';
 import { ThemeToggle } from '@/components/theme';
@@ -47,7 +47,7 @@ export function SiteHeader() {
 		<header className="sticky top-0 z-40 rule-b bg-paper">
 			<div className="flex h-16 items-center gap-2 px-(--gutter)">
 				<Link href={href('/')} className="mr-auto flex items-center gap-2.5 font-display text-[24px] leading-none font-extrabold tracking-display" aria-label={dict.nav.homeAria}>
-					<LiveMark cells={24} size={24} />
+					<Mark size={32} cells={32} />
 					calcite
 				</Link>{' '}
 				<nav aria-label={dict.nav.siteAria} className="flex items-center gap-1 max-lg:hidden">
