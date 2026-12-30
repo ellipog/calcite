@@ -48,8 +48,8 @@ En spelares inventarium har 41 platser: 0 till 8 snabbfältet, 9 till 35 resten,
 | Anrop | Returnerar | Misslyckas med |
 | --- | --- | --- |
 | `player_inventory(player)` | Spelarens inventarium. | `out_of_region`, `stale_handle`. |
-| `inventory_size(inventory)` | Antalet platser, 41. | `stale_handle` för ett handtag från ett annat anrop eller en spelare som har lämnat. `out_of_region`. |
-| `inventory_get(inventory, slot)` | Stacken på en plats som NBT, eller tomma bytes för en tom plats. | `bad_argument` för en plats efter 40. `stale_handle`, `out_of_region`. |
+| `inventory_size(inventory)` | Antalet platser, 41. | `stale_handle` för ett handtag från ett annat anrop eller en spelare som har lämnat. `out_of_region`. `conflict` för en [kastad menyändring](#virtual-containers). |
+| `inventory_get(inventory, slot)` | Stacken på en plats som NBT, eller tomma bytes för en tom plats. | `bad_argument` för en plats efter 40. `stale_handle`, `out_of_region`. `conflict` som i `inventory_size`. |
 | `inventory_set(inventory, slot, item)` | Lägger en stack på en plats, eller tömmer den för tomma bytes. Kräver `world_write`. | `bad_argument` för en plats efter 40, en stack utan ett `id` som sträng, eller komponenter som inte matchar sina codecs. `bad_layout` om `item` inte är NBT. `conflict` efter `player_drop_slot`, `player_drop_stack`, `player_grant_items` eller `player_item_transaction` i samma anrop. `stale_handle`, `out_of_region`. |
 
 De här anropen fungerar också på andra inventarier: det som en `"container_open"`-hanterare får, som går att ändra, de skrivskyddade som `"inventory_click"`, `"virtual_menu"` och `"container_close"` ger (`denied` för `inventory_set`), och en [virtuell behållare](#virtual-containers) medan anropet som öppnade den körs. De har egna storlekar, så fråga `inventory_size`. Ögonblicksbilderna för `reserved_loot` är skrivskyddade.
@@ -487,7 +487,7 @@ En plugin kan öppna en behållarskärm som inte har något block bakom sig, fö
 | `inventory_set_virtual_title(inventory, title)` | Byter titel med en sådan ändring, utan att stänga skärmen. | `unsupported` för ett städ eller en tratt. `denied` för ett inventarium som inte är en ändring. |
 | `inventory_close_virtual(player, view)` | Stänger skärmen, om det fortfarande är den som är öppen. | Som `inventory_edit_virtual`. |
 
-Om en skrivning till en ändring misslyckas kastas hela ändringen. För en meny med sidor byter du platserna och titeln på samma ändring.
+Om en skrivning till en ändring misslyckas kastas hela ändringen. För en plugin som anger API 1.174 eller senare ger `inventory_size` och `inventory_get` sedan `conflict` för den. För en meny med sidor byter du platserna och titeln på samma ändring.
 
 `"virtual_menu"` säger när skärmen öppnades, när spelaren klickade och när den stängdes. `/menu` öppnar en rad med en smaragd i mitten, och ett klick på den stänger menyn:
 
@@ -674,6 +674,49 @@ pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiEr
 `StorageQuote.Missing` anger hur mycket som saknas för varje kostnad i ordning och hoppar över belöningarna. `StorageQuote.Overflow` anger hur mycket som inte fick plats i samma ordning som belöningarna. Båda behåller nollorna. `StorageQuote.Fits` inkluderar tidigare ändringar och innehåller `none` om ingen nettoändring återstår.
 
 Beräkningen lämnar planen oförändrad och reserverar ingenting. Anropa `build` för att kontrollera begärans storlek. Skicka den för samma spelare och kontrollera `player_item_sequence` senare. Bytet kan fortfarande misslyckas om innehållet på en plats har ändrats eller en belöning är bunden till någon annan.
+
+### Redigera ett helt inventarium {#editing-a-whole-inventory}
+
+`InventoryEdit` i `calcite.storage_plan` planerar ändringar av alla platser i ett inventarium, och `apply` skriver dem i samma anrop. Använd `of_player` för en spelares 41 platser och `read` för andra handtag som anropet kan skriva till, till exempel det i `"container_open"` eller det för en virtuell behållare. Den kräver `world_write`, men varken ett kommando eller att ett föremål används. Ange API 1.56 eller senare. En äldre version döljer inaktiva förtrollningar för pluginen, så de kan gå förlorade vid en redigering. Ange API 1.174 eller senare för att redigera en spårad meny.
+
+```calx
+import calcite.{AbiError, Inventory, Player, RegionCtx}
+import calcite.items.{new_item}
+import calcite.storage_plan.{InventoryEdit}
+
+/// Takes the whole price or nothing.
+pub fn charge(ctx: RegionCtx, player: Player, price: u32) -> bool ! AbiError {
+    var bag = try InventoryEdit.of_player(ctx, player)
+    if (try bag.take(ctx, try new_item("emerald"), price)) != price { return false }
+    _ = try bag.apply(ctx)
+    return true
+}
+
+/// Puts bread in a container. Returns how much went in.
+pub fn restock(ctx: RegionCtx, chest: Inventory) -> u32 ! AbiError {
+    var edit = try InventoryEdit.read(ctx, chest)
+    let put = try edit.add(ctx, try new_item("bread"), 200)
+    _ = try edit.apply(ctx)
+    return put
+}
+```
+
+| Metod | Vad den gör |
+| --- | --- |
+| `add(ctx, item, n)` | Lägger föremål på matchande staplar först och sedan på tomma platser. Returnerar hur många som lades in. |
+| `take(ctx, item, n)`, `take_anywhere(ctx, item, n)` | Tar matchande föremål i platsordning. Returnerar hur många som togs ut. Bara `take_anywhere` tittar också på rustning och den andra handen. |
+| `clear_type(id)`, `clear_exact(ctx, item)` | Tömmer platserna med det här föremålet oavsett data, eller bara dem där hela stapeln är lika, även antalet. |
+| `clear()`, `clear_storage()` | Tömmer alla platser, eller alla förvaringsplatser. |
+| `set(slot, stack)`, `set_contents(stacks)`, `set_storage_contents(stacks)` | Ersätter en plats, alla eller bara förvaringsplatserna. En kortare lista tömmer resten. En längre misslyckas med `bad_argument`. |
+| `stack(slot)`, `contents()`, `storage_contents()`, `stock(ctx, item)` | Läser inventariet med de planerade ändringarna. |
+
+Förvaringsplatser är platserna 0 till 35 hos en spelare och alla platser i andra inventarier. `add`, `take`, `clear_type`, `clear_exact` och `stock` håller sig till dem. Föremål matchas och staplas som i `StoragePlan`. En stapel som är större än föremålet tillåter förblir som den är tills något tas från den. `of_player` reserverar de fem sista platserna för utrustning. Bara en plan från `of_player` kan användas med `transaction()`. Som standard räknar `read` alla platser som förvaringsplatser, även de 41 i en öppen tratt. Skicka med `storage` för att ange hur många av de första platserna som är förvaringsplatser, och `maximum` för att begränsa staplarna som `add` gör.
+
+`apply` skriver alla ändrade platser eller ingen. Den misslyckas med `conflict` om det här anropet har ändrat någon av dem efter läsningen, med `denied` för ett skrivskyddat inventarium och med `bad_argument` för ett bundet föremål som inte får ligga där. En redigering från ett tidigare anrop misslyckas med `stale_handle`. Om servern nekar en skrivning till en spelares inventarium efter att ha godtagit en tidigare får `apply` panik i stället. Då stoppas hanteraren, allt den har ändrat kastas och det räknas som en [krasch](capabilities-and-budgets.md#faults) i pluginen. Planera därför ett bundet föremål bara för dess ägare. Behöver du ett kvitto skickar du i stället `transaction()` till `player_item_transaction`.
+
+Om en skrivning till en spårad meny misslyckas förkastar servern hela ändringen. Då ger `inventory_size` och `inventory_get` felet `conflict` för det handtaget om pluginen anger API 1.174 eller senare. En äldre plugin läser fortfarande de kastade staplarna. Börja om i ett senare anrop.
+
+Flytta inte föremål mellan en spelare och en behållare i `"container_open"`. Om behållaren inte öppnas kastas dess ändringar, men inte spelarens. Detsamma gäller en virtuell behållare vars skärm stängs först. För en behållare som ingen håller på att öppna använder du [`Edit.set_slot`](worlds-and-blocks.md#put-items-back-into-a-container). Den kontrollerar och sätter varje plats för sig, så det kan hända att bara en del av ändringen går igenom.
 
 ## Kasta föremål med ett kommando {#dropping-items-from-a-command}
 

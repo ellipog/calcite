@@ -48,8 +48,8 @@ O inventário de um jogador tem 41 slots: de 0 a 8 a hotbar, de 9 a 35 o restant
 | Chamada | Retorna | Falha com |
 | --- | --- | --- |
 | `player_inventory(player)` | O inventário do jogador. | `out_of_region`, `stale_handle`. |
-| `inventory_size(inventory)` | O número de slots, 41. | `stale_handle` para um handle de outra chamada ou de um jogador que saiu. `out_of_region`. |
-| `inventory_get(inventory, slot)` | A pilha em um slot como NBT, ou bytes vazios para um slot vazio. | `bad_argument` para um slot acima de 40. `stale_handle`, `out_of_region`. |
+| `inventory_size(inventory)` | O número de slots, 41. | `stale_handle` para um handle de outra chamada ou de um jogador que saiu. `out_of_region`. `conflict` para uma [edição de menu descartada](#virtual-containers). |
+| `inventory_get(inventory, slot)` | A pilha em um slot como NBT, ou bytes vazios para um slot vazio. | `bad_argument` para um slot acima de 40. `stale_handle`, `out_of_region`. `conflict` como em `inventory_size`. |
 | `inventory_set(inventory, slot, item)` | Coloca uma pilha em um slot, ou o esvazia com bytes vazios. Exige `world_write`. | `bad_argument` para um slot acima de 40, uma pilha sem um `id` do tipo string, ou componentes que não correspondem aos seus codecs. `bad_layout` se `item` não for NBT. `conflict` depois de `player_drop_slot`, `player_drop_stack`, `player_grant_items` ou `player_item_transaction` na mesma chamada. `stale_handle`, `out_of_region`. |
 
 Essas chamadas também funcionam em outros inventários: o que um handler de `"container_open"` recebe, que pode ser alterado, os somente leitura que `"inventory_click"`, `"virtual_menu"` e `"container_close"` dão (`denied` para `inventory_set`), e um [contêiner virtual](#virtual-containers) enquanto roda a chamada que o abriu. Cada um tem o próprio tamanho, então consulte `inventory_size`. Os instantâneos de `reserved_loot` são somente leitura.
@@ -487,7 +487,7 @@ Um plugin pode abrir uma tela de contêiner sem nenhum bloco por trás, para um 
 | `inventory_set_virtual_title(inventory, title)` | Muda o título com uma dessas edições, sem fechar a tela. | `unsupported` para uma bigorna ou um funil. `denied` para um inventário que não é uma edição. |
 | `inventory_close_virtual(player, view)` | Fecha a tela, se ela ainda for a que está aberta. | Como `inventory_edit_virtual`. |
 
-Se uma escrita em uma edição falhar, a edição inteira é descartada. Em um menu com páginas, mude os slots e o título na mesma edição.
+Se uma escrita em uma edição falhar, a edição inteira é descartada. Para um plugin que declara a API 1.174 ou uma mais recente, `inventory_size` e `inventory_get` passam a retornar `conflict` para ela. Em um menu com páginas, mude os slots e o título na mesma edição.
 
 `"virtual_menu"` diz quando a tela abriu, quando o jogador clicou e quando ela fechou. `/menu` abre uma linha com uma esmeralda no meio, e clicar nela fecha o menu:
 
@@ -674,6 +674,49 @@ pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiEr
 `StorageQuote.Missing` informa quanto falta para cada cobrança, na ordem, e pula as recompensas. `StorageQuote.Overflow` informa quanto sobrou de cada recompensa, na ordem. Ambos mantêm os zeros. `StorageQuote.Fits` inclui as alterações anteriores e contém `none` se não houver mudança líquida.
 
 A consulta mantém o plano intacto e não reserva nada. Chame `build` para verificar o tamanho da solicitação. Envie para o mesmo jogador e confira `player_item_sequence` depois. A troca ainda pode falhar se um slot tiver mudado ou se uma recompensa estiver vinculada a outra pessoa.
+
+### Editar um inventário inteiro {#editing-a-whole-inventory}
+
+`InventoryEdit`, em `calcite.storage_plan`, planeja mudanças em todos os espaços de um inventário, e `apply` as grava na mesma chamada. Use `of_player` para os 41 espaços de um jogador e `read` para qualquer outro handle em que a chamada possa gravar, como o de `"container_open"` ou o de um contêiner virtual. Ele exige `world_write`, mas nenhum comando nem uso de item. Declare a API 1.56 ou uma mais recente: uma versão anterior oculta do plugin os encantamentos inativos, e eles podem se perder na edição. Para editar um menu monitorado, declare a API 1.174 ou uma mais recente.
+
+```calx
+import calcite.{AbiError, Inventory, Player, RegionCtx}
+import calcite.items.{new_item}
+import calcite.storage_plan.{InventoryEdit}
+
+/// Takes the whole price or nothing.
+pub fn charge(ctx: RegionCtx, player: Player, price: u32) -> bool ! AbiError {
+    var bag = try InventoryEdit.of_player(ctx, player)
+    if (try bag.take(ctx, try new_item("emerald"), price)) != price { return false }
+    _ = try bag.apply(ctx)
+    return true
+}
+
+/// Puts bread in a container. Returns how much went in.
+pub fn restock(ctx: RegionCtx, chest: Inventory) -> u32 ! AbiError {
+    var edit = try InventoryEdit.read(ctx, chest)
+    let put = try edit.add(ctx, try new_item("bread"), 200)
+    _ = try edit.apply(ctx)
+    return put
+}
+```
+
+| Método | O que faz |
+| --- | --- |
+| `add(ctx, item, n)` | Coloca os itens primeiro nas pilhas correspondentes e depois em espaços vazios. Devolve quantos foram colocados. |
+| `take(ctx, item, n)`, `take_anywhere(ctx, item, n)` | Retira os itens correspondentes na ordem dos espaços. Devolve quantos foram retirados. Só `take_anywhere` também olha a armadura e a mão secundária. |
+| `clear_type(id)`, `clear_exact(ctx, item)` | Esvazia os espaços com este item, quaisquer que sejam os dados, ou só aqueles cuja pilha inteira é igual, incluindo a quantidade. |
+| `clear()`, `clear_storage()` | Esvazia todos os espaços ou todos os de armazenamento. |
+| `set(slot, stack)`, `set_contents(stacks)`, `set_storage_contents(stacks)` | Substitui um espaço, todos ou só os de armazenamento. Uma lista mais curta esvazia o resto. Uma mais longa falha com `bad_argument`. |
+| `stack(slot)`, `contents()`, `storage_contents()`, `stock(ctx, item)` | Lê o inventário com as mudanças planejadas. |
+
+O armazenamento são os espaços 0 a 35 de um jogador e todos os espaços de qualquer outro inventário. `add`, `take`, `clear_type`, `clear_exact` e `stock` se limitam a ele. Os itens correspondem e se empilham como em `StoragePlan`. Uma pilha maior do que o item permite fica como está até que algo seja retirado dela. `of_player` reserva os cinco últimos espaços para equipamento. Só um plano de `of_player` pode usar `transaction()`. Por padrão, `read` trata todos os espaços como armazenamento, inclusive os 41 de um funil aberto. Passe `storage` para dizer quantos dos primeiros espaços são de armazenamento e `maximum` para limitar as pilhas que `add` forma.
+
+`apply` grava todos os espaços alterados ou nenhum. Falha com `conflict` se esta chamada mudou algum deles desde a leitura, com `denied` para um inventário somente leitura e com `bad_argument` para um item vinculado que não pode ir para lá. Uma edição de uma chamada anterior falha com `stale_handle`. Se o servidor recusar uma gravação no inventário de um jogador depois de aceitar outra, `apply` entra em pânico. Isso interrompe o handler, descarta tudo o que ele mudou e conta como uma [falha](capabilities-and-budgets.md#faults) do plugin, então planeje um item vinculado só para o dono dele. Se precisar de um recibo, passe `transaction()` para `player_item_transaction`.
+
+Se uma gravação em um menu monitorado falhar, o servidor descarta a edição. Nesse caso, `inventory_size` e `inventory_get` retornam `conflict` para esse handle se o plugin declarar a API 1.174 ou uma mais recente. Um plugin mais antigo continua lendo as pilhas descartadas. Inicie outra edição em uma chamada posterior.
+
+Não mova itens entre um jogador e um contêiner em `"container_open"`. Se o contêiner não abrir, as mudanças dele são descartadas e as do jogador não. O mesmo vale para um contêiner virtual cuja tela feche antes. Para um contêiner que ninguém está abrindo, use [`Edit.set_slot`](worlds-and-blocks.md#put-items-back-into-a-container). Ele verifica e altera cada espaço separadamente, então pode ser que só parte da mudança seja aplicada.
 
 ## Arremessar itens por comando {#dropping-items-from-a-command}
 

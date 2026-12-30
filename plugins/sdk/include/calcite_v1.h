@@ -32,8 +32,8 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 173u
-#define CALCITE_V1_ABI_VERSION 0x100adu
+#define CALCITE_V1_ABI_MINOR 174u
+#define CALCITE_V1_ABI_VERSION 0x100aeu
 #define CALCITE_V1_FN_COUNT 597u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
@@ -3180,9 +3180,13 @@ CALCITE_V1_IMPORT("chunk_section_write") int32_t calcite_v1_chunk_section_write(
 CALCITE_V1_IMPORT("chunk_at") int32_t calcite_v1_chunk_at(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint64_t* out);
 /* A chunk's uncompressed Anvil NBT in file format, in a scratch buffer. (ID 67) */
 CALCITE_V1_IMPORT("chunk_nbt_read") int32_t calcite_v1_chunk_nbt_read(uint64_t ctx, uint64_t chunk, uint64_t* out);
-/* How many slots an inventory has. (ID 68) */
+/* How many slots an inventory has. Gives `conflict` for an edit of a tracked menu once a write to
+ * it has failed, if the plugin declares API 1.174 or newer. (ID 68)
+ */
 CALCITE_V1_IMPORT("inventory_size") int32_t calcite_v1_inventory_size(uint64_t ctx, uint64_t inventory);
-/* The item stack in a slot. (ID 69) */
+/* The item stack in a slot. Gives `conflict` for an edit of a tracked menu once a write to it has
+ * failed, if the plugin declares API 1.174 or newer. (ID 69)
+ */
 CALCITE_V1_IMPORT("inventory_get") int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
 /* Puts an item stack in a slot. Returns `denied` for a read-only snapshot, such as
  * `inventory_click`'s, and `conflict` for a player's inventory after `player_drop_slot`,
