@@ -11,6 +11,7 @@ import tools.jar2calcite.as_written.{is_of_changed_kind}
 import tools.jar2calcite.mirror.{captured, mirror_of, mirrored, sought}
 import tools.jar2calcite.program.{BOOTSTRAP, CREATE_PLUGIN, Program, Target, Virtual, WHOLE_BOXES, check_lambda, given_by, is_around, is_nothing, is_polymorphic, is_unseen, lambda_trouble, number_method, owner_of, plain, primitive_of, runs_polymorphic, taken_by, types_of}
 import tools.jar2calcite.pack.{DATA_FILE, goes_to_worlds}
+import tools.jar2calcite.null_words.{Trail, Words, trail}
 
 // Writes a program as Calx. Each Java method becomes a function that takes the machine, `_vm`, and
 // fails with `Thrown` where Java throws. A method that jumps is a loop over its blocks, with the
@@ -55,6 +56,40 @@ struct Call {
     wrap: str
     /// Whether it can fail with a wait, for the method around it to stop.
     waits: bool = false
+    /// The object it's on and the place of the words for null there, or -1 where it has none.
+    on: String = ""
+    place: i32 = -1
+}
+
+/// What Java says of null at each place in the plugins' code: the texts in it, each once, and for each place the numbers of
+/// its parts, as `jrt.null_places` reads them.
+struct NullPlaces {
+    texts: List<String> = [""]
+    text_ids: Map<String, i32> = Map()
+    parts: List<u64> = []
+    ids: Map<u64, i32> = Map()
+}
+
+impl NullPlaces {
+    fn text(mut self, s: String) -> u64 {
+        if s.is_empty() { return 0 }
+        if let known = self.text_ids.get(s) { return u64.wrap(i64(known)) }
+        let n = i32.wrap(self.texts.len())
+        self.texts.push(s.copy())
+        self.text_ids.insert(s.copy(), n)
+        return u64.wrap(i64(n))
+    }
+
+    // The number of a place with these words. Places that say the same have the same.
+    fn place(mut self, w: Words) -> i32 {
+        let (of, why) = (self.text(w.of), self.text(w.why))
+        let parts = u64(w.what) | (if w.returned { 128u64 } else { 0 }) | (of << 8) | (why << 36)
+        if let known = self.ids.get(parts) { return known }
+        let n = i32.wrap(self.parts.len())
+        self.parts.push(parts)
+        self.ids.insert(parts, n)
+        return n
+    }
 }
 
 struct Writer {
@@ -63,6 +98,12 @@ struct Writer {
     /// The strings the program has, and each one's number.
     texts: List<String> = []
     text_ids: Map<String, usize> = Map()
+    /// What Java says of null at places in the code, how the values of the function that's being written got onto the stack,
+    /// with that function's number, and the references that were looked at in the block that's being written.
+    nulls: NullPlaces = NullPlaces()
+    trail: Trail? = none
+    trail_of: i32 = -1
+    seen: Set<String> = Set()
     /// The runtime's modules it uses, and the names it takes from `jrt.vm`.
     modules: SortedMap<String, bool> = SortedMap()
     vm_names: SortedMap<String, bool> = SortedMap()
@@ -432,6 +473,52 @@ impl Writer {
         return i32.wrap(self.body.blocks.len()) + landing
     }
 
+    // Whether a reference can't be null where it's used: something just made, `this`, or what was looked at before in the
+    // same block.
+    fn is_there(self, v: Val, text: String) -> bool {
+        let known = match v {
+            Temp(t, _) => self.sure.contains(t),
+            Local(0, Kind.R) => {
+                // Not a copy of the function: a long method that calls itself would copy all of it each time.
+                let class = self.p.functions[self.at].class
+                let method = self.p.functions[self.at].method
+                not self.p.files[class].methods[method].is_static() and not self.body.locals.contains((0, Kind.R))
+            },
+            _ => false,
+        }
+        return known or self.seen.contains(text)
+    }
+
+    // Notes that what `v` is has been looked at, so it isn't null from here on in the block.
+    fn is_seen(mut self, v: Val, text: String) {
+        match v {
+            Temp(_, _) | Local(_, _) => self.seen.insert(text.copy()),
+            _ => {},
+        }
+    }
+
+    // The place of the words for null at an instruction, or -1 where there are none.
+    fn null_place(mut self, at: i32) -> i32 {
+        if at < 0 { return -1 }
+        let f = (self.p.functions[self.at].class, self.p.functions[self.at].method)
+        if self.trail_of != i32.wrap(self.at) {
+            self.trail_of = i32.wrap(self.at)
+            self.trail = if let ok(t) = trail(self.p.files[f.0], self.p.files[f.0].methods[f.1]) { some(t) } else { none }
+        }
+        let words = if let t = self.trail { t.said(self.p.files[f.0], at) } else { return -1 }
+        return if let w = words { self.nulls.place(w) } else { -1 }
+    }
+
+    // The same call with what it's on, so that Java's words go with a null there.
+    fn on_it(mut self, c: own Call, v: Val, text: String, at: i32) -> Call {
+        var out = c
+        if out.fails and not self.is_there(v, text) {
+            out.place = self.null_place(at)
+            out.on = text.copy()
+        }
+        return out
+    }
+
     // A name for the value of `c`, or an exception on its way.
     fn checked(mut self, c: Call, landing: i32) -> String {
         // What changes the machine can't stay inside another call that does.
@@ -456,8 +543,13 @@ impl Writer {
             self.line("{start}match {c.text} \{")
             self.line("    ok(_v) => {open}_v{close},")
             self.line("    err(_e) => \{")
-            self.failed(landing, "        ")
+            self.failed(landing, "        ", failure(c))
             self.line("    \},")
+            self.line("\}")
+        } else if landing < 0 and c.place >= 0 {
+            self.line("{start}match {c.text} \{")
+            self.line("    ok(_v) => {open}_v{close},")
+            self.line("    err(_e) => fail {failure(c)},")
             self.line("\}")
         } else if landing < 0 {
             self.line("{start}{open}try {c.text}{close}")
@@ -466,7 +558,7 @@ impl Writer {
             self.line("{start}match {c.text} \{")
             self.line("    ok(_v) => {open}_v{close},")
             self.line("    err(_e) => \{")
-            self.line("        _ex = try _vm.landed(_e)")
+            self.land(failure(c), "        ")
             self.level("        ")
             self.line("        _pc = {to}")
             self.line("        continue")
@@ -476,7 +568,7 @@ impl Writer {
     }
 
     // Where a call that can wait goes when it fails: to put the frame aside, or where its exception goes.
-    fn failed(mut self, landing: i32, pad: str) {
+    fn failed(mut self, landing: i32, pad: str, how: String) {
         let (here, leaving) = (self.block_now, self.leaving)
         self.line("{pad}if _e == Thrown.Waiting \{")
         self.line("{pad}    _at = {here}")
@@ -484,14 +576,25 @@ impl Writer {
         self.line("{pad}    continue")
         self.line("{pad}\}")
         if landing < 0 {
-            self.line("{pad}fail _e")
+            self.line("{pad}fail {how}")
             return
         }
         let to = self.landing_block(landing)
-        self.line("{pad}_ex = try _vm.landed(_e)")
+        self.land(how, pad)
         self.level(pad)
         self.line("{pad}_pc = {to}")
         self.line("{pad}continue")
+    }
+
+    // Has a handler of the method's get what was thrown.
+    fn land(mut self, how: String, pad: str) {
+        if how == "_e" {
+            self.line("{pad}_ex = try _vm.landed(_e)")
+            return
+        }
+        let name = self.name()
+        self.line("{pad}let {name} = {how}")
+        self.line("{pad}_ex = try _vm.landed({name})")
     }
 
     // A call that gives nothing.
@@ -502,14 +605,16 @@ impl Writer {
             self.line(c.text)
         } else if c.waits and self.pauses {
             self.line("if let err(_e) = {c.text} \{")
-            self.failed(landing, "    ")
+            self.failed(landing, "    ", failure(c))
             self.line("\}")
+        } else if landing < 0 and c.place >= 0 {
+            self.line("if let err(_e) = {c.text} \{ fail {failure(c)} \}")
         } else if landing < 0 {
             self.line("{unused}try {c.text}")
         } else {
             let to = self.landing_block(landing)
             self.line("if let err(_e) = {c.text} \{")
-            self.line("    _ex = try _vm.landed(_e)")
+            self.land(failure(c), "    ")
             self.level("    ")
             self.line("    _pc = {to}")
             self.line("    continue")
@@ -1117,6 +1222,8 @@ impl Writer {
 
     fn block(mut self, b: Block, result: String) ! String {
         self.is_first = true
+        // What the one before it looked at says nothing here: another way may lead to this one, and it can be another method's.
+        self.seen.clear()
         var at: usize = 0
         // One that can wait comes first in its block, and stays in this function, whose frame it goes on from.
         let stays: usize = if self.pauses and not b.stmts.is_empty() and (self.statement_waits(b.stmts[0]) or self.entries_here.contains(self.block_now)) { 1 } else { 0 }
@@ -1179,13 +1286,15 @@ impl Writer {
                     self.line("return")
                 }
             },
-            Throw(v, landing) => {
+            Throw(v, landing, from) => {
                 let text = self.val(v)
+                let place = if self.is_there(v, text) { -1 } else { self.null_place(from) }
+                let thrown = if place < 0 { "_vm.thrown({text})" } else { "_vm.thrown_at({text}, {place})" }
                 if landing < 0 {
-                    self.line("fail Thrown.Ex(_vm.thrown({text}))")
+                    self.line("fail Thrown.Ex({thrown})")
                 } else {
                     let to = self.landing_block(landing)
-                    self.line("_ex = _vm.thrown({text})")
+                    self.line("_ex = {thrown}")
                     self.line("_pc = {to}")
                 }
             },
@@ -1209,9 +1318,11 @@ impl Writer {
         let had = self.indent
         let start = self.out.len()
         self.indent = "    "
+        self.seen.clear()
         for s in b.stmts[p.from..p.to] {
             try self.statement(s)
         }
+        self.seen.clear()
         let text = "\n// A part of the one above\n@noinline\nfn {name}(_vm: mut Vm{takes}) ! Thrown \{\n{self.out[start..]}\}\n"
         self.parts.push_str(text)
         self.out.truncate(start)
@@ -1227,7 +1338,10 @@ impl Writer {
             },
             SetLocal(n, v) => {
                 let text = self.val(v)
-                self.line("_l{n}{letter(value_kind(v))} = {text}")
+                let name = "_l{n}{letter(value_kind(v))}"
+                self.line("{name} = {text}")
+                self.seen.remove(name)
+                if self.seen.contains(text) { self.seen.insert(name) }
             },
             SetSlot(n, v) => {
                 let text = self.val(v)
@@ -1266,7 +1380,13 @@ impl Writer {
             GetField(m, v) => {
                 let of = self.val(v)
                 if let place = self.p.field(m, false) {
-                    self.give(s, may_fail("_vm.field_{letter(place.kind)}({of}, {place.at})"))
+                    if self.is_there(v, of) {
+                        self.give(s, plain_call("_vm.peek_{letter(place.kind)}({of}, {place.at})"))
+                        return
+                    }
+                    let spot = self.null_place(s.at)
+                    self.give(s, may_fail(if spot < 0 { "_vm.field_{letter(place.kind)}({of}, {place.at})" } else { "_vm.field_{letter(place.kind)}_at({of}, {place.at}, {spot})" }))
+                    self.is_seen(v, of)
                 } else if let f = self.p.library_field(m, false) {
                     let c = self.library_call(f, m.desc, [of])
                     self.give(s, c)
@@ -1279,7 +1399,13 @@ impl Writer {
                 let of = self.val(v)
                 let value = self.val(x)
                 if let place = self.p.field(m, false) {
-                    self.run(may_fail("_vm.set_field_{letter(place.kind)}({of}, {place.at}, {value})"), s.landing)
+                    if self.is_there(v, of) {
+                        self.run(plain_call("_vm.put_{letter(place.kind)}({of}, {place.at}, {value})"), s.landing)
+                        return
+                    }
+                    let spot = self.null_place(s.at)
+                    self.run(may_fail(if spot < 0 { "_vm.set_field_{letter(place.kind)}({of}, {place.at}, {value})" } else { "_vm.set_field_{letter(place.kind)}_at({of}, {place.at}, {value}, {spot})" }), s.landing)
+                    self.is_seen(v, of)
                 } else if let f = self.p.library_field(m, true) {
                     let args = Writer.library_args([of, value], [m.desc.copy()])
                     let c = self.library_call(f, "V", args)
@@ -1349,18 +1475,24 @@ impl Writer {
             },
             Length(v) => {
                 let text = self.val(v)
-                self.give(s, may_fail("_vm.array_length({text})"))
+                let c = self.on_it(may_fail("_vm.array_length({text})"), v, text, s.at)
+                self.give(s, c)
+                self.is_seen(v, text)
             },
             Load(op, a, i) => {
                 let array = self.val(a)
                 let index = self.val(i)
-                self.give(s, may_fail("_vm.load_{element(op - 46)}({array}, {index})"))
+                let c = self.on_it(may_fail("_vm.load_{element(op - 46)}({array}, {index})"), a, array, s.at)
+                self.give(s, c)
+                self.is_seen(a, array)
             },
             Store(op, a, i, v) => {
                 let array = self.val(a)
                 let index = self.val(i)
                 let value = self.val(v)
-                self.run(may_fail("_vm.store_{element(op - 79)}({array}, {index}, {value})"), s.landing)
+                let c = self.on_it(may_fail("_vm.store_{element(op - 79)}({array}, {index}, {value})"), a, array, s.at)
+                self.run(c, s.landing)
+                self.is_seen(a, array)
             },
             Cast(name, v) => {
                 let text = self.val(v)
@@ -1397,7 +1529,7 @@ impl Writer {
             Enter(v) => {
                 let text = self.val(v)
                 if not self.p.has_monitors {
-                    self.run(may_fail("_vm.not_null({text})"), s.landing)
+                    self.check_null(v, text, s.landing, s.at)
                     return
                 }
                 self.modules.insert("jobs", true)
@@ -1768,13 +1900,15 @@ impl Writer {
             let t = self.p.exact_target(m.owner, m.name, m.desc)
             if let Function(_) = t {
                 if how != CallKind.Static {
-                    self.check_null(args[0], texts[0], s.landing)
+                    self.check_null(args[0], texts[0], s.landing, s.at)
                 }
             }
-            self.target_call(t, sig, texts, "{m.owner}.{m.name}{m.desc}")
+            let made = self.target_call(t, sig, texts, "{m.owner}.{m.name}{m.desc}")
+            if how == CallKind.Static { made } else { self.on_it(made, args[0], texts[0], s.at) }
         } else {
             let v = self.p.need_virtual(m.owner, m.name, m.desc)
-            try self.virtual_call(v, some(args[0]), texts, s.landing)
+            let made = try self.virtual_call(v, some(args[0]), texts, s.landing, s.at)
+            self.on_it(made, args[0], texts[0], s.at)
         }
         if sig.result == "V" {
             self.run(c, s.landing)
@@ -1889,20 +2023,11 @@ impl Writer {
         self.line("\}")
     }
 
-    fn check_null(mut self, v: Val, text: String, landing: i32) {
-        let known = match v {
-            Temp(t, _) => self.sure.contains(t),
-            Local(0, Kind.R) => {
-                // Not a copy of the function: a long method that calls itself would copy all of it each time.
-                let class = self.p.functions[self.at].class
-                let method = self.p.functions[self.at].method
-                not self.p.files[class].methods[method].is_static() and not self.body.locals.contains((0, Kind.R))
-            },
-            _ => false,
-        }
-        if not known {
-            self.run(may_fail("_vm.not_null({text})"), landing)
-        }
+    fn check_null(mut self, v: Val, text: String, landing: i32, at: i32) {
+        if self.is_there(v, text) { return }
+        let place = self.null_place(at)
+        self.run(may_fail(if place < 0 { "_vm.not_null({text})" } else { "_vm.there({text}, {place})" }), landing)
+        self.is_seen(v, text)
     }
 
     fn need_dispatch(mut self, v: usize) {
@@ -1911,7 +2036,7 @@ impl Writer {
         }
     }
 
-    fn virtual_call(mut self, v: usize, receiver: Val?, args: List<String>, landing: i32) -> Call ! String {
+    fn virtual_call(mut self, v: usize, receiver: Val?, args: List<String>, landing: i32, at: i32 = -1) -> Call ! String {
         let call = self.p.virtuals[v].copy()
         let sig = try signature(call.desc)
         let (some_of, other) = self.p.choices(v)
@@ -1920,13 +2045,13 @@ impl Writer {
         if some_of.is_empty() and not is_dynamic {
             // There's such a method and nobody who has it, so the reference can only be null, which Java says first.
             if is_nothing(other) and self.p.declares(call.owner, call.name, call.desc) {
-                if let r = receiver { self.check_null(r, args[0], landing) }
+                if let r = receiver { self.check_null(r, args[0], landing, at) }
             }
             return self.target_call(other, sig, args, what)
         }
         if some_of.len() == 1 and is_nothing(other) and not is_dynamic and not is_around(some_of[0].0) {
             if let r = receiver {
-                self.check_null(r, args[0], landing)
+                self.check_null(r, args[0], landing, at)
             } else {
                 self.run(may_fail("_vm.not_null({args[0]})"), landing)
             }
@@ -2793,6 +2918,14 @@ impl Writer {
             }
         }
         self.out.push_str("]\n")
+        if not self.nulls.parts.is_empty() {
+            self.modules.insert("null_places", true)
+            let written = quoted(self.nulls.texts.join("\n"))
+            let many = self.nulls.parts.len()
+            self.out.push_str("\nconst NULL_TEXTS: str = {written}\n\nconst NULL_PLACES: [u64; {many}] = [\n")
+            for p in self.nulls.parts { self.out.push_str("    {p},\n") }
+            self.out.push_str("]\n\nfn null_words(place: i32) -> String \{\n    return null_places.null_words(NULL_TEXTS, NULL_PLACES[usize.wrap(place)])\n\}\n")
+        }
         self.mirrors()
         self.out.push_str("\n/// A machine with the plugin's classes, before any of its code has run.\npub fn start() -> Vm \{\n    var vm = Vm.new(CLASSES, {static_refs}, {static_prims}, Hooks \{\n")
         for (i, h) in self.p.lib.hooks.enumerate() {
@@ -2849,6 +2982,7 @@ impl Writer {
         if self.p.makes_updaters {
             self.volatile_fields(mut rows)
         }
+        if not self.nulls.parts.is_empty() { rows.push_str("    vm.null_words = some(null_words)\n") }
         for (n, b) in self.p.world.boots.enumerate() {
             if not b.name.is_empty() {
                 rows.push_str("    vm.boots.push(boot_{n})\n")
@@ -3042,7 +3176,7 @@ fn ends_with(end: End) -> List<Val> {
         If(_, a, b, _, _) => [a, b],
         Switch(v, _, _) => [v],
         Return(some(v)) => [v],
-        Throw(v, _) => [v],
+        Throw(v, _, _) => [v],
         _ => [],
     }
 }
@@ -3105,6 +3239,11 @@ fn member_value(desc: String, at: usize) -> String {
         F => "f32.from_bits(u32.wrap(_p[{at}]))",
         D => "f64.from_bits(u64.wrap(_p[{at}]))",
     }
+}
+
+// How what `c` failed with goes on, which `_e` is.
+fn failure(c: Call) -> String {
+    return if c.place < 0 { "_e" } else { "_vm.at(_e, {c.on}, {c.place})" }
 }
 
 fn may_fail(text: String) -> Call {
