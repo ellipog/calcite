@@ -3299,7 +3299,7 @@ Kocioł ma się napełnić lub opróżnić. Po anulowaniu kocioł i użyty na ni
 
 ## tnt_prime
 
-Blok TNT ma zostać odpalony. Po anulowaniu blok pozostaje. Ogień obok próbuje ponownie i za każdym razem znów wywołuje to zdarzenie. Jeśli blok zniszczyła eksplozja lub niszczy go gracz, i tak znika, a TNT po prostu nie zostaje odpalone.
+Blok TNT ma zostać odpalony. Po anulowaniu blok pozostaje, także wtedy, gdy zniszczyłby go ogień lub eksplozja. Ogień próbuje ponownie i za każdym razem znów wywołuje to zdarzenie. Jeśli blok niszczy gracz, i tak znika, a TNT po prostu nie zostaje odpalone.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |

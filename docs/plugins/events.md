@@ -1212,7 +1212,7 @@ Run `/reload` after editing the file. On a successful reload, a brew in progress
 
 `"structure_grow"`, `"portal_create"` and `"sponge_absorb"` run on the tick budget in the block's region, before any block in `states` changes. A handler can take blocks out, change their states or add more, and what's left is what changes. `"block_dispense"`, `"cauldron_change"`, `"tnt_prime"` and `"sign_change"` run there too, before the block or the item changes. While a plugin listens to any of the first three, random ticks run on one thread.
 
-Cancelling `"tnt_prime"` keeps the block, so TNT that a claim protects survives a fire beside it. The fire tries again, and the event is fired again each time. An explosion has already taken the block, and TNT that a player breaks goes too. There, cancelling only keeps the TNT from being lit.
+Cancelling `"tnt_prime"` keeps the block, so TNT that a claim protects survives a fire or an explosion beside it. The fire tries again, and the event is fired again each time. TNT that a player breaks is gone all the same. There, cancelling only keeps it from being lit.
 
 `"redstone_change"` runs on the tick budget in the dust's region, before either wire evaluator writes a power change. Edits to `new_power` are clamped to 0 to 15 and affect downstream dust. Everything else that redstone switches fires `"redstone_switch"`, in the block's region, before it changes. A block that's only on or off stays as it is unless `new_power` is still what it was to be, and pressure plates, targets, daylight detectors and sculk sensors take what's set. A trapped chest gives how many have it open all the same. It doesn't come for dispensers, droppers, hoppers, pistons, crafters and jukeboxes.
 

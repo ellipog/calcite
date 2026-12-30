@@ -3299,7 +3299,7 @@ Ein Kessel füllt oder leert sich gleich. Bei einem Abbruch bleiben er und der d
 
 ## tnt_prime
 
-Ein TNT-Block wird gleich gezündet. Bei einem Abbruch bleibt der Block. Ein Feuer daneben versucht es erneut und löst das Ereignis jedes Mal wieder aus. Hat eine Explosion den Block erfasst oder baut ein Spieler ihn ab, ist er trotzdem weg, und nur das TNT bleibt ungezündet.
+Ein TNT-Block wird gleich gezündet. Bei einem Abbruch bleibt der Block, auch wenn ein Feuer oder eine Explosion ihn sonst erfasst hätte. Das Feuer versucht es erneut und löst das Ereignis jedes Mal wieder aus. Baut ein Spieler den Block ab, ist er trotzdem weg, und nur das TNT bleibt ungezündet.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |

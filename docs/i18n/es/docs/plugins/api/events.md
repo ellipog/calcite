@@ -3299,7 +3299,7 @@ Un caldero está a punto de llenarse o vaciarse. Cancelarlo lo deja como está, 
 
 ## tnt_prime
 
-Un bloque de TNT está a punto de encenderse. Cancelarlo deja el bloque. Un fuego contiguo vuelve a intentarlo y dispara el evento cada vez. Si una explosión se llevó el bloque o un jugador lo rompe, desaparece igualmente, y solo la TNT queda sin encender.
+Un bloque de TNT está a punto de encenderse. Cancelarlo deja el bloque, también si un fuego o una explosión se lo hubiera llevado. El fuego vuelve a intentarlo y dispara el evento cada vez. Si un jugador rompe el bloque, desaparece igualmente, y solo la TNT queda sin encender.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
