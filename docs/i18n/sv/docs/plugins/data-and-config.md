@@ -218,7 +218,7 @@ För sökvägar med ett annat skiljetecken, till exempel `groups/north.east` fr�
 
 `get_bools` läser en lista med booleska värden och `get_numbers` en lista med heltal eller flyttal. Ett enda värde av fel typ gör att läsningen misslyckas. `fill_defaults` fyller i standardvärden som saknas, även i tabeller. Befintliga listor lämnas orörda. För att lägga standardvärden i lager anropar du `set_defaults` med dem som ska gälla först och sedan `fill_defaults` med nästa. `get_defaults()` ger en separat kopia av standardvärdena, även de som inställningarna åsidosätter.
 
-Ett felaktigt värde behöver inte förstöra resten. Ange standardvärdena och anropa sedan `drop_mistyped()`. Den tar bort varje inställning som har en annan typ än sitt standardvärde, så att standardvärdet gäller i stället, och ger ett meddelande om var och en. Ett heltal går bra där standardvärdet är ett flyttal, och en lista måste innehålla samma typ som standardlistan. Inställningar utan standardvärde blir kvar, och filen ändras inte. Ett värde kan ha rätt typ och ändå ge fel, till exempel ett tal utanför intervallet. Ta då bort det med `remove` och läs igen för att få standardvärdet.
+Ett felaktigt värde behöver inte förstöra resten. Ange standardvärdena och anropa sedan `drop_mistyped()`. Den tar bort varje inställning som har en annan typ än sitt standardvärde, så att standardvärdet gäller i stället, och ger ett meddelande om var och en. Ett heltal går bra där standardvärdet är ett flyttal, och en lista måste innehålla samma typ som standardlistan. `set_vector` och `set_location` skriver flyttal, så använd decimalpunkt i deras standardvärden, som i `y = 64.0`. [Inställningar med typ](#typed-settings) kontrolleras inte. Inställningar utan standardvärde blir kvar, och filen ändras inte. Ett värde kan ha rätt typ och ändå ge fel, till exempel ett tal utanför intervallet. Ta då bort det med `remove` och läs igen för att få standardvärdet.
 
 ```calx
 import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx}
@@ -306,7 +306,7 @@ starter = ['{id:"minecraft:bread",count:16}', '{id:"minecraft:stone_pickaxe"}']
 
 `get_items` och `get_texts` läser en lista med sådana strängar, och `set_items` och `set_texts` skriver en. Ett enda ogiltigt värde gör att hela anropet misslyckas. Felet anger vilket, till exempel `starter[1]` för det andra. `sections(path)` ger varje tabell i en lista med tabeller som ett avsnitt, och `set_sections` skriver tillbaka dem utan deras standardvärden.
 
-`copy_to(mut target, replace)` för in ett avsnitts värden i ett annat, tabell för tabell. Med `false` behåller målet sina värden, och med `true` gäller de kopierade. Standardvärdena följer inte med. Vill du göra dem uttryckliga kopierar du avsnittet som `get_defaults()` ger.
+`copy_to(mut target, replace)` för in ett avsnitts värden i ett annat, tabell för tabell. Med `false` behåller målet sina värden, och med `true` gäller de kopierade. En inställning med typ behålls eller ersätts alltid i sin helhet. Standardvärdena följer inte med. Vill du göra dem uttryckliga kopierar du avsnittet som `get_defaults()` ger.
 
 För en sparad post eller ett meddelande ger `snapshot()` en `SectionSnapshot` med värdena som har angetts. Anropet misslyckas om ett värde inte skulle bevaras i TOML, till exempel den 30 februari, och posten förblir som den var. `section()` ger tillbaka värdena så att du kan läsa och ändra dem, utan standardvärden. Här går varje spelares egna val före inställningarna i filen.
 

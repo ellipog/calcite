@@ -218,7 +218,7 @@ For paths with another separator, such as `groups/north.east` from a command, `S
 
 `get_bools` reads an array of booleans and `get_numbers` an array of integers or floats. A single value of the wrong type fails the read. Use `fill_defaults` to fill gaps in the current defaults, including inside tables. It keeps existing arrays whole. To layer defaults, call `set_defaults` with the ones that should win, then `fill_defaults` with the next. `get_defaults()` returns a separate copy of the defaults, even where a setting hides one.
 
-One bad value needn't cost you the rest. Set the defaults, then call `drop_mistyped()`. It removes each setting of another type than its default, so that the default applies, and returns a message about each. An integer is fine where the default is a float, and an array has to hold the same type as the default array. Settings without a default stay, and the file isn't changed. A value can have the right type and still fail, such as a number out of range. `remove` it and read again to get the default.
+One bad value needn't cost you the rest. Set the defaults, then call `drop_mistyped()`. It removes each setting of another type than its default, so that the default applies, and returns a message about each. An integer is fine where the default is a float, and an array has to hold the same type as the default array. `set_vector` and `set_location` write floats, so give their defaults a decimal point, as in `y = 64.0`. [Typed settings](#typed-settings) aren't checked. Settings without a default stay, and the file isn't changed. A value can have the right type and still fail, such as a number out of range. `remove` it and read again to get the default.
 
 ```calx
 import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx}
@@ -306,7 +306,7 @@ starter = ['{id:"minecraft:bread",count:16}', '{id:"minecraft:stone_pickaxe"}']
 
 `get_items` and `get_texts` read an array of such strings, and `set_items` and `set_texts` write one. One bad entry fails the whole call. The error names it, such as `starter[1]` for the second. `sections(path)` gives each table in an array of tables as a section, and `set_sections` writes them back without their defaults.
 
-`copy_to(mut target, replace)` merges a section's values into another's, table by table. With `false` the target keeps what it has, and with `true` the copied values win. Defaults stay behind. To make them explicit, copy the section `get_defaults()` gives.
+`copy_to(mut target, replace)` merges a section's values into another's, table by table. With `false` the target keeps what it has, and with `true` the copied values win. A typed setting is always kept or replaced whole. Defaults stay behind. To make them explicit, copy the section `get_defaults()` gives.
 
 For a saved record or a message, `snapshot()` gives a `SectionSnapshot` of the values that were set. It fails if one wouldn't survive in TOML, such as February 30, and the record stays as it was. `section()` gives the values back to read and edit, without their defaults. Here each player's own choices go over the settings in the file.
 

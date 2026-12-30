@@ -218,7 +218,7 @@ fn add_arena(settings: mut Section, name: String, exit: SavedLocation) -> Sectio
 
 `get_bools` 读取布尔值数组，`get_numbers` 读取整数或浮点数数组。只要有一个值类型错误，读取就会失败。`fill_defaults` 补齐现有默认值中缺少的项，包括表内的项，并完整保留已有数组。要叠加多层默认值，请先用优先的一层调用 `set_defaults`，再用下一层调用 `fill_defaults`。`get_defaults()` 返回默认值的独立副本，其中也包括被当前设置覆盖的值。
 
-一个错误的值不必影响其他设置。先设置默认值，再调用 `drop_mistyped()`。它会移除类型与默认值不同的每个设置，使默认值生效，并为每个设置返回一条消息。默认值为浮点数时，也可以使用整数。数组元素的类型必须与默认数组相同。没有默认值的设置会保留，文件也不会更改。有些值类型正确但仍会报错，例如超出范围的数字。这时用 `remove` 移除它，再重新读取，即可得到默认值。
+一个错误的值不必影响其他设置。先设置默认值，再调用 `drop_mistyped()`。它会移除类型与默认值不同的每个设置，使默认值生效，并为每个设置返回一条消息。默认值为浮点数时，也可以使用整数。数组元素的类型必须与默认数组相同。`set_vector` 和 `set_location` 写入浮点数，因此它们的默认值要带小数点，例如 `y = 64.0`。[带类型的设置](#typed-settings)不受检查。没有默认值的设置会保留，文件也不会更改。有些值类型正确但仍会报错，例如超出范围的数字。这时用 `remove` 移除它，再重新读取，即可得到默认值。
 
 ```calx
 import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx}
@@ -306,7 +306,7 @@ starter = ['{id:"minecraft:bread",count:16}', '{id:"minecraft:stone_pickaxe"}']
 
 `get_items` 和 `get_texts` 读取由这类字符串组成的数组，`set_items` 和 `set_texts` 写入这样的数组。只要有一个元素无效，整个调用就会失败。错误信息会指出是哪一个，例如第二个元素为 `starter[1]`。`sections(path)` 将表数组中的每个表作为一个分节返回，`set_sections` 则将它们写回，不包含各自的默认值。
 
-`copy_to(mut target, replace)` 将一个分节的值逐表合并到另一个分节。传入 `false` 时保留目标已有的值，传入 `true` 时以复制的值为准。默认值不会被复制。要将默认值变为显式值，请复制 `get_defaults()` 返回的分节。
+`copy_to(mut target, replace)` 将一个分节的值逐表合并到另一个分节。传入 `false` 时保留目标已有的值，传入 `true` 时以复制的值为准。带类型的设置总是整体保留或替换。默认值不会被复制。要将默认值变为显式值，请复制 `get_defaults()` 返回的分节。
 
 对于已保存的记录或消息，`snapshot()` 返回一个包含已设置值的 `SectionSnapshot`。如果某个值无法保留在 TOML 中，例如 2 月 30 日，它会失败，记录保持不变。`section()` 返回这些值以供读取和编辑，不包含默认值。在下面的示例中，每名玩家自己的选择优先于文件中的设置。
 

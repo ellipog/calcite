@@ -417,7 +417,7 @@ pub fn backpack(ctx: RegionCtx, player: Player) -> List<ItemEdit?> ! AbiError {
 
 Cada llamada funciona para todas las pilas o falla, así que nunca recibes una lista a medias. Guardar falla con `bad_argument` si una pila no es válida o si el registro superaría los 2 MiB o los 64 contenedores anidados. `data_write` admite registros de hasta 1 MiB. Cargar falla con `bad_layout` si los bytes no son una sola etiqueta NBT, con `not_found` si un objeto no está registrado, por ejemplo el de un plugin que falta, y con `bad_argument` ante cualquier otro problema del registro. Consérvalo si la carga falla. Ambas operaciones fallan con `wrong_phase` antes de que el mundo tenga sus registros, como en `on_load`.
 
-Un registro indica la versión del juego que lo guardó, y cargarlo en otra falla con `unsupported`. Tras una actualización, pasa `any_version: true` para intentarlo de todos modos. No se convierte nada, así que una pila cuyo formato haya cambiado puede fallar o salir distinta. Comprueba el resultado antes de reemplazar el registro.
+Un registro indica la versión del juego que lo guardó, y cargarlo en otra falla con `unsupported`. Tras una actualización, pasa `any_version: true` para intentarlo de todos modos. No se convierte nada, así que una pila cuyo formato haya cambiado puede fallar o salir distinta. Un registro con campos añadidos por una versión posterior del SDK siempre falla con `unsupported`. Comprueba el resultado antes de reemplazar el registro.
 
 ## Crear stacks sin el SDK {#building-stacks-without-the-sdk}
 

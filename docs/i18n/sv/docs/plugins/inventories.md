@@ -417,7 +417,7 @@ pub fn backpack(ctx: RegionCtx, player: Player) -> List<ItemEdit?> ! AbiError {
 
 Varje anrop fungerar för alla staplar eller misslyckas, så du får aldrig bara en del av en lista. Att spara misslyckas med `bad_argument` om en stapel är ogiltig, eller om posten skulle överskrida 2 MiB eller 64 nästlade behållare. `data_write` tar poster på upp till 1 MiB. Att ladda misslyckas med `bad_layout` om byten inte är en enda NBT-tagg, `not_found` för ett föremål som inte är registrerat, till exempel från en plugin som saknas, och `bad_argument` för allt annat som är fel med posten. Behåll den om laddningen misslyckas. Båda misslyckas med `wrong_phase` innan världen har sina register, som i `on_load`.
 
-En post anger spelversionen som sparade den, och att ladda den i en annan misslyckas med `unsupported`. Efter en uppdatering kan du skicka `any_version: true` för att försöka ändå. Inget konverteras, så en stapel vars format har ändrats kan misslyckas eller bli annorlunda. Kontrollera resultatet innan du ersätter posten.
+En post anger spelversionen som sparade den, och att ladda den i en annan misslyckas med `unsupported`. Efter en uppdatering kan du skicka `any_version: true` för att försöka ändå. Inget konverteras, så en stapel vars format har ändrats kan misslyckas eller bli annorlunda. En post med fält som en senare version av SDK:n har lagt till misslyckas alltid med `unsupported`. Kontrollera resultatet innan du ersätter posten.
 
 ## Bygga stackar utan SDK:n {#building-stacks-without-the-sdk}
 

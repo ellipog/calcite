@@ -373,7 +373,9 @@ impl Section {
 
     /// Remove each local value of another type than its default, so that the default shows.
     /// Gives a message with the path of each. An integer fits a default with a fraction, and an
-    /// array has to hold what its default holds. A value without a default stays.
+    /// array has to hold what its default holds. A value without a default stays. So does a table
+    /// that `typed` reads, as it checks the fields itself. `set_vector` and `set_location` write
+    /// floats, so write their defaults that way too, such as `y = 64.0`.
     pub fn drop_mistyped(mut self) -> List<String> {
         var problems = List<String>()
         prune(mut self.fields, self.defaults, String(), mut problems)
@@ -381,9 +383,10 @@ impl Section {
     }
 
     /// Merge the explicit values into another section's, table by table. The target keeps the
-    /// values it has unless `replace` is true. Neither section's defaults take part.
+    /// values it has unless `replace` is true. A table that `typed` reads stays or goes as a whole.
+    /// Neither section's defaults take part.
     pub fn copy_to(self, target: mut Section, replace: bool) {
-        if replace { overlay(mut target.fields, self.fields) } else { fill(mut target.fields, self.fields) }
+        merge(mut target.fields, self.fields, replace)
     }
 
     /// A key in this section itself, ignoring defaults.
@@ -1355,19 +1358,31 @@ fn fill(fields: mut LinkedMap<String, Toml>, defaults: LinkedMap<String, Toml>) 
     }
 }
 
-// As `fill`, where what comes in wins.
-fn overlay(fields: mut LinkedMap<String, Toml>, more: LinkedMap<String, Toml>) {
+// As `fill`, but a typed value is never mixed with another. With `replace` what comes in wins.
+fn merge(fields: mut LinkedMap<String, Toml>, more: LinkedMap<String, Toml>, replace: bool) {
     for (key, value) in more {
-        if let Toml.Table(child) = value {
-            if fields.contains(key) {
+        if fields.contains(key) {
+            if let Toml.Table(child) = value {
                 if let Toml.Table(here) = mut fields[key] {
-                    overlay(mut here, child)
-                    continue
+                    if not is_typed(here) and not is_typed(child) {
+                        merge(mut here, child, replace)
+                        continue
+                    }
                 }
             }
+            if not replace { continue }
         }
         fields.insert(key.copy(), value.copy())
     }
+}
+
+// Whether a table is a `Setting`: one of those here, or a plugin's own with its ID in the name.
+// A section can have a `type` of another kind, such as `type = "sand"`.
+fn is_typed(fields: LinkedMap<String, Toml>) -> bool {
+    let Toml.Str(name) = fields.find(TYPE_KEY) else return false
+    if name.contains(":") { return true }
+    let known: List<str> = [SavedLocation.TYPE, Direction.TYPE, Vec3.TYPE, Color.TYPE, PlayerRef.TYPE, SavedItem.TYPE]
+    return known.any(|one| name == one)
 }
 
 fn prune(fields: mut LinkedMap<String, Toml>, defaults: LinkedMap<String, Toml>, prefix: String, problems: mut List<String>) {
@@ -1376,7 +1391,7 @@ fn prune(fields: mut LinkedMap<String, Toml>, defaults: LinkedMap<String, Toml>,
         let path = "{prefix}{quote(key)}"
         if let Toml.Table(more) = sample {
             if let Toml.Table(child) = mut fields[key] {
-                prune(mut child, more, "{path}.", mut problems)
+                if not is_typed(child) and not is_typed(more) { prune(mut child, more, "{path}.", mut problems) }
                 continue
             }
         }
@@ -1702,6 +1717,40 @@ fn mistyped_values_give_way_to_their_defaults() {
     assert(cfg.get_int("mask.inner.x")! == some(2i64) and cfg.get_int("zones.north.size")! == some(8i64))
     assert(cfg.get_int("zones.'a.b'.size")! == some(3i64) and cfg.get_int("zones.'a.b'.keep")! == some(7i64))
     assert(cfg.get_bool("extra")! == some(true) and not cfg.is_set("homes")! and not cfg.is_set("spare")!)
+}
+
+@test
+fn typed_values_are_checked_and_copied_whole() {
+    let old = "[exit]\ntype = 'location'\nworld = 'w'\nx = 0\ny = 64\nz = -8\nyaw = 90\n"
+    let place = SavedLocation { position: Vec3 { x: 10.5, y: 70.25, z: 3.5 }, yaw: 12.5f32 }
+    let tint = Color { argb: 7 }
+    var cfg = Section.new()
+    cfg.set_typed("exit", place)!
+    cfg.set_defaults(Section.parse(old)!)
+    assert(cfg.drop_mistyped().is_empty() and cfg.typed<SavedLocation>("exit")!! == place)
+    // Nor is a value of another type, or one of a plugin's own.
+    for name in ["color", "shop:offer"] {
+        var other = Section.parse("[exit]\ntype = '{name}'\ny = 1.5\n")!
+        other.set_defaults(Section.parse(old)!)
+        assert(other.drop_mistyped().is_empty() and other.typed<SavedLocation>("exit")!!.yaw == 90.0f32, name)
+    }
+    // A section's own `type` doesn't make it one.
+    var pit = Section.parse("[pit]\ntype = 'sand'\ndepth = 1.5\n")!
+    pit.set_defaults(Section.parse("[pit]\ntype = 'clay'\ndepth = 3\n")!)
+    assert(pit.drop_mistyped().len() == 1 and pit.get_int("pit.depth")! == some(3i64))
+
+    let source = Section.parse("[exit]\ntype = 'location'\nx = 7\ny = 8\nz = 9\n[pit]\ntype = 'sand'\n")!
+    let there = "[exit]\ntype = 'location'\nworld = 'w'\nx = 0\ny = 64\nz = -8\nyaw = 90\n[pit]\ndepth = 3\n"
+    for replace in [false, true] {
+        var target = Section.parse(String(there))!
+        source.copy_to(mut target, replace)
+        let want = if replace { source.copy() } else { Section.parse(String(there))! }
+        assert(target.typed<SavedLocation>("exit")!! == want.typed<SavedLocation>("exit")!!, "{replace}")
+        assert(target.get_int("pit.depth")! == some(3i64) and target.get_string("pit.type")! == some(String("sand")))
+        target.set_typed("exit", tint)!
+        source.copy_to(mut target, replace)
+        assert(target.typed<Color>("exit")! == (if replace { none } else { some(tint) }), "{replace}")
+    }
 }
 
 @test

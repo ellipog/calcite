@@ -417,7 +417,7 @@ pub fn backpack(ctx: RegionCtx, player: Player) -> List<ItemEdit?> ! AbiError {
 
 每次调用要么处理全部物品堆，要么失败，因此绝不会得到不完整的列表。如果某个物品堆无效，或记录会超过 2 MiB 或 64 层嵌套容器，保存会以 `bad_argument` 失败。`data_write` 接受的记录最大为 1 MiB。加载时，如果字节不是单个 NBT 标签，会返回 `bad_layout`；如果物品未注册（例如来自缺失的插件），会返回 `not_found`；记录的其他问题均返回 `bad_argument`。加载失败时请保留记录。世界尚未加载注册表时（如在 `on_load` 中），保存和加载都会以 `wrong_phase` 失败。
 
-记录会注明保存它的游戏版本，在其他版本上加载会以 `unsupported` 失败。更新后，可以传入 `any_version: true` 照样尝试。内容不会经过任何转换，因此格式已改变的物品堆可能会加载失败，或与原来不同。替换记录前请先检查结果。
+记录会注明保存它的游戏版本，在其他版本上加载会以 `unsupported` 失败。更新后，可以传入 `any_version: true` 照样尝试。内容不会经过任何转换，因此格式已改变的物品堆可能会加载失败，或与原来不同。如果记录含有更高版本 SDK 新增的字段，加载总会以 `unsupported` 失败。替换记录前请先检查结果。
 
 ## 不使用 SDK 构建堆叠 {#building-stacks-without-the-sdk}
 

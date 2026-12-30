@@ -218,7 +218,7 @@ Para caminhos com outro separador, como `groups/north.east` de um comando, `Sect
 
 `get_bools` lê um vetor de booleanos e `get_numbers` um de inteiros ou números de ponto flutuante. Um único valor do tipo errado faz a leitura falhar. `fill_defaults` completa os valores padrão que faltam, inclusive dentro das tabelas. Os vetores existentes ficam intactos. Para combinar camadas, chame `set_defaults` com os valores que devem prevalecer e depois `fill_defaults` com os seguintes. `get_defaults()` devolve uma cópia independente dos valores padrão, inclusive os ocultos pelas configurações em uso.
 
-Um valor errado não precisa comprometer os outros. Defina os valores padrão e depois chame `drop_mistyped()`. A função remove cada configuração cujo tipo difere do tipo do valor padrão, para que o padrão passe a valer, e retorna uma mensagem sobre cada uma. Um inteiro serve onde o padrão é um número de ponto flutuante, e um vetor precisa conter o mesmo tipo que o vetor padrão. Configurações sem valor padrão são mantidas, e o arquivo não muda. Um valor pode ter o tipo certo e ainda assim gerar erro, como um número fora do intervalo. Nesse caso, remova-o com `remove` e leia de novo para obter o padrão.
+Um valor errado não precisa comprometer os outros. Defina os valores padrão e depois chame `drop_mistyped()`. A função remove cada configuração cujo tipo difere do tipo do valor padrão, para que o padrão passe a valer, e retorna uma mensagem sobre cada uma. Um inteiro serve onde o padrão é um número de ponto flutuante, e um vetor precisa conter o mesmo tipo que o vetor padrão. `set_vector` e `set_location` gravam números de ponto flutuante, então use um ponto decimal nos valores padrão deles, como em `y = 64.0`. As [configurações com tipo](#typed-settings) não são verificadas. Configurações sem valor padrão são mantidas, e o arquivo não muda. Um valor pode ter o tipo certo e ainda assim gerar erro, como um número fora do intervalo. Nesse caso, remova-o com `remove` e leia de novo para obter o padrão.
 
 ```calx
 import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx}
@@ -306,7 +306,7 @@ starter = ['{id:"minecraft:bread",count:16}', '{id:"minecraft:stone_pickaxe"}']
 
 `get_items` e `get_texts` leem um vetor dessas strings, e `set_items` e `set_texts` gravam um. Uma única entrada inválida faz a chamada inteira falhar. O erro indica qual é, como `starter[1]` para a segunda. `sections(path)` retorna cada tabela de um vetor de tabelas como uma seção, e `set_sections` as grava de volta sem os valores padrão.
 
-`copy_to(mut target, replace)` mescla os valores de uma seção em outra, tabela por tabela. Com `false`, o destino mantém os próprios valores e, com `true`, os copiados prevalecem. Os valores padrão não são copiados. Para torná-los explícitos, copie a seção que `get_defaults()` devolve.
+`copy_to(mut target, replace)` mescla os valores de uma seção em outra, tabela por tabela. Com `false`, o destino mantém os próprios valores e, com `true`, os copiados prevalecem. Uma configuração com tipo é sempre mantida ou substituída por inteiro. Os valores padrão não são copiados. Para torná-los explícitos, copie a seção que `get_defaults()` devolve.
 
 Para um registro salvo ou uma mensagem, `snapshot()` retorna um `SectionSnapshot` com os valores definidos. A chamada falha se algum deles não fosse preservado em TOML, como 30 de fevereiro, e o registro fica como estava. `section()` devolve os valores para leitura e edição, sem os padrões. Aqui, as escolhas de cada jogador têm prioridade sobre as configurações do arquivo.
 

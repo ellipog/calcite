@@ -417,7 +417,7 @@ pub fn backpack(ctx: RegionCtx, player: Player) -> List<ItemEdit?> ! AbiError {
 
 Every call works for all the stacks or fails, so you never get part of a list. Saving fails with `bad_argument` if a stack isn't valid, or if the record would exceed 2 MiB or 64 nested containers. `data_write` takes records up to 1 MiB. Loading fails with `bad_layout` if the bytes aren't one NBT tag, `not_found` for an item that isn't registered, such as one from a plugin that's missing, and `bad_argument` for anything else that's wrong with it. Keep the record if loading fails. Both fail with `wrong_phase` before the world has its registries, as in `on_load`.
 
-A record names the game version that saved it, and loading it on another one fails with `unsupported`. After an update, pass `any_version: true` to try anyway. Nothing gets converted, so a stack whose format has changed can fail or come out different. Check the result before you replace the record.
+A record names the game version that saved it, and loading it on another one fails with `unsupported`. After an update, pass `any_version: true` to try anyway. Nothing gets converted, so a stack whose format has changed can fail or come out different. A record with fields that a later version of the SDK added always fails with `unsupported`. Check the result before you replace the record.
 
 ## Building stacks without the SDK
 

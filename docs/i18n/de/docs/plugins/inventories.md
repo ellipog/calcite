@@ -417,7 +417,7 @@ pub fn backpack(ctx: RegionCtx, player: Player) -> List<ItemEdit?> ! AbiError {
 
 Jeder Aufruf gelingt für alle Stapel oder schlägt fehl, du bekommst also nie nur einen Teil einer Liste. Das Speichern scheitert mit `bad_argument`, wenn ein Stapel ungültig ist oder der Datensatz 2 MiB oder 64 verschachtelte Container überschreiten würde. `data_write` nimmt Datensätze bis 1 MiB an. Das Laden scheitert mit `bad_layout`, wenn die Bytes kein einzelnes NBT-Tag sind, mit `not_found` bei einem nicht registrierten Gegenstand, etwa aus einem fehlenden Plugin, und mit `bad_argument` bei allen anderen Fehlern im Datensatz. Behalte ihn, wenn das Laden scheitert. Beides scheitert mit `wrong_phase`, solange die Register der Welt fehlen, etwa in `on_load`.
 
-Ein Datensatz nennt die Spielversion, die ihn gespeichert hat. In einer anderen scheitert das Laden mit `unsupported`. Nach einem Update kannst du es mit `any_version: true` trotzdem versuchen. Dabei wird nichts umgewandelt, ein Stapel mit geändertem Format kann also scheitern oder anders aussehen. Prüfe das Ergebnis, bevor du den Datensatz ersetzt.
+Ein Datensatz nennt die Spielversion, die ihn gespeichert hat. In einer anderen scheitert das Laden mit `unsupported`. Nach einem Update kannst du es mit `any_version: true` trotzdem versuchen. Dabei wird nichts umgewandelt, ein Stapel mit geändertem Format kann also scheitern oder anders aussehen. Ein Datensatz mit Feldern, die eine spätere Version des SDK hinzugefügt hat, scheitert immer mit `unsupported`. Prüfe das Ergebnis, bevor du den Datensatz ersetzt.
 
 ## Stapel ohne SDK erstellen {#building-stacks-without-the-sdk}
 

@@ -417,7 +417,7 @@ pub fn backpack(ctx: RegionCtx, player: Player) -> List<ItemEdit?> ! AbiError {
 
 Hvert kall virker for alle stablene eller mislykkes, så du får aldri bare en del av en liste. Lagring mislykkes med `bad_argument` hvis en stabel er ugyldig, eller hvis posten ville blitt større enn 2 MiB eller hatt over 64 nøstede beholdere. `data_write` tar poster på opptil 1 MiB. Lasting mislykkes med `bad_layout` hvis bytene ikke er én NBT-tagg, `not_found` for en gjenstand som ikke er registrert, for eksempel fra en plugin som mangler, og `bad_argument` for alt annet som er galt med posten. Behold den hvis lastingen mislykkes. Begge deler mislykkes med `wrong_phase` før verdenen har fått registrene sine, som i `on_load`.
 
-En post oppgir spillversjonen som lagret den, og å laste den i en annen mislykkes med `unsupported`. Etter en oppdatering kan du sende `any_version: true` for å prøve likevel. Ingenting blir konvertert, så en stabel der formatet er endret, kan mislykkes eller bli annerledes. Kontroller resultatet før du erstatter posten.
+En post oppgir spillversjonen som lagret den, og å laste den i en annen mislykkes med `unsupported`. Etter en oppdatering kan du sende `any_version: true` for å prøve likevel. Ingenting blir konvertert, så en stabel der formatet er endret, kan mislykkes eller bli annerledes. En post med felter som en senere versjon av SDK-en har lagt til, mislykkes alltid med `unsupported`. Kontroller resultatet før du erstatter posten.
 
 ## Lag stabler uten SDK-et {#building-stacks-without-the-sdk}
 

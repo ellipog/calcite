@@ -417,7 +417,7 @@ pub fn backpack(ctx: RegionCtx, player: Player) -> List<ItemEdit?> ! AbiError {
 
 Każde wywołanie udaje się dla wszystkich stosów albo kończy się błędem, więc nigdy nie otrzymasz części listy. Zapis kończy się błędem `bad_argument`, jeśli stos jest nieprawidłowy lub rekord przekroczyłby 2 MiB albo 64 zagnieżdżone kontenery. `data_write` przyjmuje rekordy do 1 MiB. Odczyt kończy się błędem `bad_layout`, jeśli bajty nie są jednym znacznikiem NBT, `not_found` dla niezarejestrowanego przedmiotu, na przykład z brakującej wtyczki, i `bad_argument` przy każdym innym problemie z rekordem. Zachowaj go, jeśli odczyt się nie uda. Zapis i odczyt kończą się błędem `wrong_phase`, jeśli rejestry świata nie są jeszcze dostępne, np. w `on_load`.
 
-Rekord podaje wersję gry, która go zapisała, a odczyt w innej kończy się błędem `unsupported`. Po aktualizacji przekaż `any_version: true`, aby mimo to spróbować. Nic nie jest konwertowane, więc stos o zmienionym formacie może się nie odczytać lub wyjść inny. Sprawdź wynik, zanim zastąpisz rekord.
+Rekord podaje wersję gry, która go zapisała, a odczyt w innej kończy się błędem `unsupported`. Po aktualizacji przekaż `any_version: true`, aby mimo to spróbować. Nic nie jest konwertowane, więc stos o zmienionym formacie może się nie odczytać lub wyjść inny. Rekord z polami dodanymi przez późniejszą wersję SDK zawsze kończy się błędem `unsupported`. Sprawdź wynik, zanim zastąpisz rekord.
 
 ## Tworzenie stosów bez SDK {#building-stacks-without-the-sdk}
 
