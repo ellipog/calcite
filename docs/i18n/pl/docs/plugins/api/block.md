@@ -486,7 +486,7 @@ Wynik: `bytes`. Nienazwany element NBT typu compound. `push` to reakcja, jakiej 
 
 ## block_shape_at
 
-Prostopadłościany kształtu stanu takie, jakie są na danej pozycji, bez uwzględniania żadnego bytu. Kwiaty i bambus stoją poza środkiem, shulkerowa skrzynia jest otwarta tak jak ta, która tam stoi, a blok przesuwany przez tłok jest tam, gdzie wskazuje jego byt blokowy. Można wypróbować dowolny stan bez względu na to, co tam stoi. Nigdy nie wczytuje chunka. Zwraca `bad_argument` dla stanu, rodzaju lub wysokości, które nie istnieją, `not_found`, gdy chunk nie jest w pełni wczytany, `out_of_region` poza regionem wywołującym oraz `wrong_phase` podczas sprawdzania uprawnień lub w wywołaniu `mob_ai`.
+Prostopadłościany kształtu stanu takie, jakie są na danej pozycji, bez uwzględniania żadnego bytu. Kwiaty i bambus stoją poza środkiem, shulkerowa skrzynia jest otwarta tak jak ta, która tam stoi, a blok przesuwany przez tłok jest tam, gdzie wskazuje jego byt blokowy. Można wypróbować dowolny stan bez względu na to, co tam stoi. Nigdy nie wczytuje chunka. Zwraca `bad_argument` dla stanu, rodzaju lub wysokości, które nie istnieją, `not_found`, gdy chunk nie jest w pełni wczytany albo jest właśnie usuwany z pamięci, `out_of_region` poza regionem wywołującym oraz `wrong_phase` podczas sprawdzania uprawnień lub w wywołaniu `mob_ai`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -530,7 +530,7 @@ Wynik: [`layouts:LiveRayHit`](types.md#liverayhit). Jeden `LiveRayHit` na trafie
 
 ## block_signals
 
-Sygnały redstone na danej pozycji. To, dokąd prowadzi przewód redstone, zależy od otaczających go bloków, więc każdy chunk w odległości do 3 bloków musi być w pełni wczytany, a w wywołaniu regionu także do niego należeć. W przeciwnym razie zwraca `not_found` lub `out_of_region`, nigdy domysł. Oczekujące zmiany z tego samego wywołania jeszcze się nie liczą. Zwraca `conflict`, jeśli `block_rules` wtyczki decyduje o mocy tego bloku lub bloku oddalonego o najwyżej 2 bloki, `unsupported` dla bloku, którego sygnału serwer nie zna, `bad_argument` dla wysokości poza światem oraz `wrong_phase` podczas sprawdzania uprawnień lub w wywołaniu `mob_ai`.
+Sygnały redstone na danej pozycji. To, dokąd prowadzi przewód redstone, zależy od otaczających go bloków, więc każdy chunk w odległości do 3 bloków musi być w pełni wczytany i nie może być właśnie usuwany z pamięci, a w wywołaniu regionu musi także do niego należeć. W przeciwnym razie zwraca `not_found` lub `out_of_region`, nigdy domysł. Oczekujące zmiany z tego samego wywołania jeszcze się nie liczą. Zwraca `conflict`, jeśli `block_rules` wtyczki decyduje o mocy tego bloku lub bloku oddalonego o najwyżej 2 bloki, `unsupported` dla bloku, którego sygnału serwer nie zna, `bad_argument` dla wysokości poza światem oraz `wrong_phase` podczas sprawdzania uprawnień lub w wywołaniu `mob_ai`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

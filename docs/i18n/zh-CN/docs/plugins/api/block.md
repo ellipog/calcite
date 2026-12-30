@@ -486,7 +486,7 @@ int32_t calcite_v1_block_traits(uint64_t ctx, uint32_t state, uint8_t* out_ptr, 
 
 ## block_shape_at
 
-方块状态的形状在某位置的各个框，不针对特定实体。花和竹子会偏离中心，潜影盒的开启程度与该处的潜影盒相同，移动中的活塞位于其方块实体所示的位置。无论该处是什么方块，都可以试用任何状态。从不加载区块。状态、种类或高度不存在时返回 `bad_argument`，区块未完全加载时返回 `not_found`，超出调用方所在区域时返回 `out_of_region`，在权限判定或 `mob_ai` 调用中返回 `wrong_phase`。
+方块状态的形状在某位置的各个框，不针对特定实体。花和竹子会偏离中心，潜影盒的开启程度与该处的潜影盒相同，移动中的活塞位于其方块实体所示的位置。无论该处是什么方块，都可以试用任何状态。从不加载区块。状态、种类或高度不存在时返回 `bad_argument`，区块未完全加载或正在卸载时返回 `not_found`，超出调用方所在区域时返回 `out_of_region`，在权限判定或 `mob_ai` 调用中返回 `wrong_phase`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -530,7 +530,7 @@ int32_t calcite_v1_block_ray(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 
 ## block_signals
 
-某位置的红石信号。红石粉的指向取决于周围的方块，因此 3 格内的所有区块都必须完全加载，在区域调用中还必须属于该区域，否则返回 `not_found` 或 `out_of_region`，绝不猜测。同一次调用中尚未生效的更改还不算在内。如果插件的 `block_rules` 决定此方块或 2 格以内某个方块的能量，则返回 `conflict`；服务器不了解某个方块的信号时返回 `unsupported`；高度在世界之外时返回 `bad_argument`；在权限判定或 `mob_ai` 调用中返回 `wrong_phase`。
+某位置的红石信号。红石粉的指向取决于周围的方块，因此 3 格内的所有区块都必须完全加载且不在卸载中，在区域调用中还必须属于该区域，否则返回 `not_found` 或 `out_of_region`，绝不猜测。同一次调用中尚未生效的更改还不算在内。如果插件的 `block_rules` 决定此方块或 2 格以内某个方块的能量，则返回 `conflict`；服务器不了解某个方块的信号时返回 `unsupported`；高度在世界之外时返回 `bad_argument`；在权限判定或 `mob_ai` 调用中返回 `wrong_phase`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

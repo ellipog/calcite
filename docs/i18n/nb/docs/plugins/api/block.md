@@ -486,7 +486,7 @@ Resultat: `bytes`. Et NBT-compound uten navn. `push` er det blokken ber et stemp
 
 ## block_shape_at
 
-Boksene i formen til en tilstand slik de er på en posisjon, uten tanke på noen entitet. Blomster og bambus står ute av midten, en shulkerboks er like åpen som den som står der, og et stempel i bevegelse er der blokkentiteten har det. Alle tilstander kan prøves, uansett hva som står der. Laster aldri inn en chunk. Gir `bad_argument` for en tilstand, en type eller en høyde som ikke finnes, `not_found` når chunken ikke er helt innlastet, `out_of_region` utenfor regionen som kaller, og `wrong_phase` i en tilgangssjekk eller et `mob_ai`-kall.
+Boksene i formen til en tilstand slik de er på en posisjon, uten tanke på noen entitet. Blomster og bambus står ute av midten, en shulkerboks er like åpen som den som står der, og et stempel i bevegelse er der blokkentiteten har det. Alle tilstander kan prøves, uansett hva som står der. Laster aldri inn en chunk. Gir `bad_argument` for en tilstand, en type eller en høyde som ikke finnes, `not_found` når chunken ikke er helt innlastet eller er på vei ut, `out_of_region` utenfor regionen som kaller, og `wrong_phase` i en tilgangssjekk eller et `mob_ai`-kall.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -530,7 +530,7 @@ Resultat: [`layouts:LiveRayHit`](types.md#liverayhit). Én `LiveRayHit` per tref
 
 ## block_signals
 
-Redstone-signalene på en posisjon. Redstonepulver peker dit blokkene rundt lar det, så alle chunker innen 3 blokker må være helt innlastet og, i et regionkall, høre til regionen. Ellers får du `not_found` eller `out_of_region`, aldri en gjetning. Ventende endringer fra samme kall teller ikke ennå. Gir `conflict` hvis `block_rules` i en plugin bestemmer styrken til denne blokken eller en som er opptil 2 blokker unna, `unsupported` for en blokk med et signal serveren ikke kjenner, `bad_argument` for en høyde utenfor verdenen og `wrong_phase` i en tilgangssjekk eller et `mob_ai`-kall.
+Redstone-signalene på en posisjon. Redstonepulver peker dit blokkene rundt lar det, så alle chunker innen 3 blokker må være helt innlastet, ikke på vei ut og, i et regionkall, høre til regionen. Ellers får du `not_found` eller `out_of_region`, aldri en gjetning. Ventende endringer fra samme kall teller ikke ennå. Gir `conflict` hvis `block_rules` i en plugin bestemmer styrken til denne blokken eller en som er opptil 2 blokker unna, `unsupported` for en blokk med et signal serveren ikke kjenner, `bad_argument` for en høyde utenfor verdenen og `wrong_phase` i en tilgangssjekk eller et `mob_ai`-kall.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

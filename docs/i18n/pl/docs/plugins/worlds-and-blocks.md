@@ -493,7 +493,7 @@ Od API 1.176 te wywołania odczytują blok na jego pozycji, w regionie lub w zak
 
 | Wywołanie | Wynik | Błędy |
 | --- | --- | --- |
-| `block_shape_at(world, pos, state, kind)` | Prostopadłościany, które `state` miałby w tym miejscu, w formacie `block_shape`. Kwiaty stoją poza środkiem, a shulkerowa skrzynia jest otwarta tak jak ta, która tam stoi. | `bad_argument` dla stanu, rodzaju lub wysokości, które nie istnieją. `not_found`, gdy chunk nie jest w pełni wczytany. `out_of_region` poza regionem wywołania. |
+| `block_shape_at(world, pos, state, kind)` | Prostopadłościany, które `state` miałby w tym miejscu, w formacie `block_shape`. Kwiaty stoją poza środkiem, a shulkerowa skrzynia jest otwarta tak jak ta, która tam stoi. | `bad_argument` dla stanu, rodzaju lub wysokości, które nie istnieją. `not_found`, gdy chunk nie jest w pełni wczytany albo jest właśnie usuwany z pamięci. `out_of_region` poza regionem wywołania. |
 | `block_ray(world, pos, from, to, blocks, fluids)` | Gdzie i z której strony linia trafia w ten jeden blok i jego płyn, od najbliższego trafienia. Bloki po drodze jej nie zatrzymują. | Jak wyżej, a także `conflict` dla bloku, który to wywołanie serwerowe właśnie ustawiło. |
 | `block_signals(world, pos)` | Sygnały redstone po jego sześciu stronach jako [`BlockSignals`](api/types.md#blocksignals). | `not_found` lub `out_of_region` dla dowolnego chunka w odległości do 3 bloków. `conflict`, gdy `block_rules` wtyczki decyduje o mocy w pobliżu. |
 | `block_check(world, pos, state)` | Bity [`BlockCheck`](api/types.md#blockcheck): czy `state` mógłby tam pozostać i czy kogoś by dusił. | `not_found` lub `out_of_region` dla dowolnego chunka w odległości do 1 bloku. |
@@ -522,7 +522,7 @@ pub fn would_light(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiErr
 
 `Signals` podaje dla każdej strony sygnał, który tamtejszy blok daje temu (`received`), moc, którą bezpośrednio go zasila (`direct`), sygnał, który ten blok daje w tę stronę (`given`), oraz moc przewodu redstone po tej stronie (`dust`). `power()` to moc najsilniejszego przewodu, który daje mu sygnał, albo 15, jeśli daje go tylko coś innego. Bloki ustawione wcześniej w tym samym wywołaniu jeszcze się nie liczą, także dla `block_check`.
 
-`Ray.on_block` sprawdza jeden blok. `Ray.first_loaded` przechodzi przez najwyżej `limit` bloków, domyślnie 256, i kończy się błędem na pierwszym, którego nie może odczytać, więc trafienie nigdy nie leży za luką. Instancje live używają zamiast tego `Ray.first_block` i `Signals.live`. W kontekście serwera promień przechodzi przez bloki usunięte w tym wywołaniu. Przy bloku ustawionym na stan inny niż powietrze wyszukiwanie kończy się błędem `conflict`, dopóki zmiana nie zostanie zastosowana.
+`Ray.on_block` sprawdza jeden blok. `Ray.first_loaded` przechodzi przez najwyżej `limit` bloków, domyślnie 256, i kończy się błędem na pierwszym, którego nie może odczytać, więc trafienie nigdy nie leży za luką. Linia przechodząca przez więcej niż `limit` bloków kończy się błędem `bad_argument`, zanim odczyta którykolwiek. Instancje live używają zamiast tego `Ray.first_block` i `Signals.live`. W kontekście serwera promień przechodzi przez bloki usunięte w tym wywołaniu. Przy bloku ustawionym na stan inny niż powietrze wyszukiwanie kończy się błędem `conflict`, dopóki zmiana nie zostanie zastosowana.
 
 ## Odczytywanie tabliczek {#reading-signs}
 

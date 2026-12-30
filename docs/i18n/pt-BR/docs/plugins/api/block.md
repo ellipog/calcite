@@ -486,7 +486,7 @@ Resultado: `bytes`. Um compound NBT sem nome. `push` é o que o bloco pede a um 
 
 ## block_shape_at
 
-As caixas da forma de um estado como são em uma posição, sem nenhuma entidade em mente. Flores e bambus ficam fora do centro, uma caixa de shulker está tão aberta quanto a que está ali, e um pistão em movimento fica onde a entidade de bloco o tem. Dá para testar qualquer estado, não importa o que esteja ali. Nunca carrega um chunk. Retorna `bad_argument` para um estado, um tipo ou uma altura que não existe, `not_found` onde o chunk não está completo, `out_of_region` fora da região que chama e `wrong_phase` em uma consulta de permissão ou chamada de `mob_ai`.
+As caixas da forma de um estado como são em uma posição, sem nenhuma entidade em mente. Flores e bambus ficam fora do centro, uma caixa de shulker está tão aberta quanto a que está ali, e um pistão em movimento fica onde a entidade de bloco o tem. Dá para testar qualquer estado, não importa o que esteja ali. Nunca carrega um chunk. Retorna `bad_argument` para um estado, um tipo ou uma altura que não existe, `not_found` onde o chunk não está completo ou está sendo descarregado, `out_of_region` fora da região que chama e `wrong_phase` em uma consulta de permissão ou chamada de `mob_ai`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -530,7 +530,7 @@ Resultado: [`layouts:LiveRayHit`](types.md#liverayhit). Um `LiveRayHit` por cont
 
 ## block_signals
 
-Os sinais de redstone em uma posição. O pó aponta para onde os blocos em volta deixam, então todo chunk a até 3 blocos precisa estar completo e, em uma chamada de região, pertencer à região. Senão, retorna `not_found` ou `out_of_region`, nunca um palpite. Alterações pendentes da mesma chamada ainda não contam. Retorna `conflict` se as `block_rules` de um plugin decidem a energia deste bloco ou de um a até 2 blocos, `unsupported` para um bloco cujo sinal o servidor não conhece, `bad_argument` para uma altura fora do mundo e `wrong_phase` em uma consulta de permissão ou chamada de `mob_ai`.
+Os sinais de redstone em uma posição. O pó aponta para onde os blocos em volta deixam, então todo chunk a até 3 blocos precisa estar completo, não estar sendo descarregado e, em uma chamada de região, pertencer à região. Senão, retorna `not_found` ou `out_of_region`, nunca um palpite. Alterações pendentes da mesma chamada ainda não contam. Retorna `conflict` se as `block_rules` de um plugin decidem a energia deste bloco ou de um a até 2 blocos, `unsupported` para um bloco cujo sinal o servidor não conhece, `bad_argument` para uma altura fora do mundo e `wrong_phase` em uma consulta de permissão ou chamada de `mob_ai`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

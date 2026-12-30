@@ -493,7 +493,7 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 
 | 调用 | 返回 | 失败情况 |
 | --- | --- | --- |
-| `block_shape_at(world, pos, state, kind)` | `state` 在该处会有的框，格式与 `block_shape` 相同。花会偏离中心，潜影盒的开启程度与该处的潜影盒相同。 | 状态、种类或高度不存在时返回 `bad_argument`。区块未完全加载时返回 `not_found`。在调用区域之外返回 `out_of_region`。 |
+| `block_shape_at(world, pos, state, kind)` | `state` 在该处会有的框，格式与 `block_shape` 相同。花会偏离中心，潜影盒的开启程度与该处的潜影盒相同。 | 状态、种类或高度不存在时返回 `bad_argument`。区块未完全加载或正在卸载时返回 `not_found`。在调用区域之外返回 `out_of_region`。 |
 | `block_ray(world, pos, from, to, blocks, fluids)` | 线段在何处、从哪一面命中这一个方块及其流体，较近的在前。中间的方块不会阻挡它。 | 同上，对本次服务器调用刚放置的方块返回 `conflict`。 |
 | `block_signals(world, pos)` | 它六个面上的红石信号，以 [`BlockSignals`](api/types.md#blocksignals) 返回。 | 3 格内的任何区块都可能导致 `not_found` 或 `out_of_region`。插件的 `block_rules` 决定附近的能量时返回 `conflict`。 |
 | `block_check(world, pos, state)` | [`BlockCheck`](api/types.md#blockcheck) 位：`state` 能否留在该处，以及是否会使人窒息。 | 1 格内的任何区块都可能导致 `not_found` 或 `out_of_region`。 |
@@ -522,7 +522,7 @@ pub fn would_light(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiErr
 
 对于每个面，`Signals` 给出那里的方块给予此方块的信号（`received`）、对它的直接充能（`direct`）、此方块给予该面的信号（`given`）以及那里红石粉的强度（`dust`）。`power()` 是给予它信号的红石粉中最强的强度；如果只有其他来源给予信号，则为 15。同一次调用中先前放置的方块还不算在内，`block_check` 也是如此。
 
-`Ray.on_block` 检查一个方块。`Ray.first_loaded` 最多经过 `limit` 个方块，默认 256 个，并在第一个无法读取的方块处失败，因此命中点绝不会在空缺之后。live 实例改用 `Ray.first_block` 和 `Signals.live`。在服务器作用域内，射线会穿过本次调用移除的方块。遇到本次调用设为非空气状态的方块时，在改动生效前，搜索会停止并返回 `conflict`。
+`Ray.on_block` 检查一个方块。`Ray.first_loaded` 最多经过 `limit` 个方块，默认 256 个，并在第一个无法读取的方块处失败，因此命中点绝不会在空缺之后。如果线段经过的方块超过 `limit` 个，则在读取任何方块之前就以 `bad_argument` 失败。live 实例改用 `Ray.first_block` 和 `Signals.live`。在服务器作用域内，射线会穿过本次调用移除的方块。遇到本次调用设为非空气状态的方块时，在改动生效前，搜索会停止并返回 `conflict`。
 
 ## 读取告示牌 {#reading-signs}
 

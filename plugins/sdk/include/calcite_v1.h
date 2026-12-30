@@ -6079,8 +6079,8 @@ CALCITE_V1_IMPORT("block_traits") int32_t calcite_v1_block_traits(uint64_t ctx, 
  * bamboo are off center, a shulker box is as open as the one there, and a moving piston is where
  * its block entity has it. Any state can be tried, whatever stands there. Never loads a chunk.
  * Returns `bad_argument` for a state, a kind or a height there isn't, `not_found` where the chunk
- * isn't full, `out_of_region` beyond the calling region and `wrong_phase` in a permission vote or
- * a `mob_ai` call. (ID 605)
+ * isn't full or is being unloaded, `out_of_region` beyond the calling region and `wrong_phase` in
+ * a permission vote or a `mob_ai` call. (ID 605)
  */
 CALCITE_V1_IMPORT("block_shape_at") int32_t calcite_v1_block_shape_at(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
 /* What a line meets of the block at one position, wherever else it goes. Blocks in between don't
@@ -6091,11 +6091,12 @@ CALCITE_V1_IMPORT("block_shape_at") int32_t calcite_v1_block_shape_at(uint64_t c
  */
 CALCITE_V1_IMPORT("block_ray") int32_t calcite_v1_block_ray(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
 /* The redstone signals at a position. Dust points where the blocks around it let it, so every
- * chunk within 3 blocks has to be full and, in a region call, in the region: `not_found` or
- * `out_of_region` otherwise, never a guess. Writes waiting from the same call don't count yet.
- * Returns `conflict` if a plugin's `block_rules` decides the power of this block or one up to 2
- * blocks away, `unsupported` for a block whose signal the server doesn't know, `bad_argument` for
- * a height outside the world and `wrong_phase` in a permission vote or a `mob_ai` call. (ID 607)
+ * chunk within 3 blocks has to be full, not on its way out and, in a region call, in the region:
+ * `not_found` or `out_of_region` otherwise, never a guess. Writes waiting from the same call don't
+ * count yet. Returns `conflict` if a plugin's `block_rules` decides the power of this block or one
+ * up to 2 blocks away, `unsupported` for a block whose signal the server doesn't know,
+ * `bad_argument` for a height outside the world and `wrong_phase` in a permission vote or a
+ * `mob_ai` call. (ID 607)
  */
 CALCITE_V1_IMPORT("block_signals") int32_t calcite_v1_block_signals(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
 /* Whether a block state could stay at a position, and whether it would suffocate someone there.
@@ -6110,8 +6111,9 @@ CALCITE_V1_IMPORT("block_check") int32_t calcite_v1_block_check(uint64_t ctx, ui
  * composters don't take, `unsupported` if a data pack makes the chance depend on more than the
  * composter's block state, `bad_argument` for an invalid stack or state, and `wrong_phase` during
  * the load. Malformed NBT or extra bytes after it give `bad_layout`. Only composter states are
- * valid. Arithmetic and rules that take more than 256 provider steps also return `unsupported`.
- * (ID 609)
+ * valid. Arithmetic and rules that take more than 256 provider steps also return `unsupported`, as
+ * do a named predicate, a `uniform` or `binomial` whose limits or tries are drawn themselves, and
+ * a `binomial` whose `p` isn't a plain number. (ID 609)
  */
 CALCITE_V1_IMPORT("item_compost_chance") int32_t calcite_v1_item_compost_chance(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t state, double* out);
 /* The translation key for the name of a block, item or entity type, such as

@@ -486,7 +486,7 @@ Resultado: `bytes`. Un compuesto NBT sin nombre. `push` es lo que el bloque le p
 
 ## block_shape_at
 
-Las cajas de la forma de un estado tal como son en una posición, sin ninguna entidad en mente. Las flores y el bambú quedan descentrados, una caja de shulker está tan abierta como la de ahí y un pistón en movimiento está donde lo tiene su entidad de bloque. Se puede probar cualquier estado, haya lo que haya ahí. Nunca carga un chunk. Devuelve `bad_argument` para un estado, un tipo o una altura que no existe, `not_found` si el chunk no está completo, `out_of_region` fuera de la región que llama y `wrong_phase` en una consulta de permisos o una llamada de `mob_ai`.
+Las cajas de la forma de un estado tal como son en una posición, sin ninguna entidad en mente. Las flores y el bambú quedan descentrados, una caja de shulker está tan abierta como la de ahí y un pistón en movimiento está donde lo tiene su entidad de bloque. Se puede probar cualquier estado, haya lo que haya ahí. Nunca carga un chunk. Devuelve `bad_argument` para un estado, un tipo o una altura que no existe, `not_found` si el chunk no está completo o se está descargando, `out_of_region` fuera de la región que llama y `wrong_phase` en una consulta de permisos o una llamada de `mob_ai`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -530,7 +530,7 @@ Resultado: [`layouts:LiveRayHit`](types.md#liverayhit). Un `LiveRayHit` por cont
 
 ## block_signals
 
-Las señales de redstone en una posición. El polvo apunta hacia donde se lo permiten los bloques que lo rodean, así que todos los chunks a 3 bloques o menos tienen que estar completos y, en una llamada de región, ser de la región. Si no, devuelve `not_found` o `out_of_region`, nunca una suposición. Los cambios pendientes de la misma llamada aún no cuentan. Devuelve `conflict` si las `block_rules` de un plugin deciden la energía de este bloque o de uno a 2 bloques como máximo, `unsupported` para un bloque cuya señal el servidor no conoce, `bad_argument` para una altura fuera del mundo y `wrong_phase` en una consulta de permisos o una llamada de `mob_ai`.
+Las señales de redstone en una posición. El polvo apunta hacia donde se lo permiten los bloques que lo rodean, así que todos los chunks a 3 bloques o menos tienen que estar completos, no estar descargándose y, en una llamada de región, ser de la región. Si no, devuelve `not_found` o `out_of_region`, nunca una suposición. Los cambios pendientes de la misma llamada aún no cuentan. Devuelve `conflict` si las `block_rules` de un plugin deciden la energía de este bloque o de uno a 2 bloques como máximo, `unsupported` para un bloque cuya señal el servidor no conoce, `bad_argument` para una altura fuera del mundo y `wrong_phase` en una consulta de permisos o una llamada de `mob_ai`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

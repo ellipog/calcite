@@ -517,7 +517,7 @@ Returns 0 on success.
 
 ## item_compost_chance
 
-The chance, from 0 to 1, that one item of a stack adds a layer to a composter. Follows the stack's `compostable` component and the loaded data packs. A composter with 7 or more layers takes nothing, so its chance is 0. Returns `not_found` for an empty stack or an item that composters don't take, `unsupported` if a data pack makes the chance depend on more than the composter's block state, `bad_argument` for an invalid stack or state, and `wrong_phase` during the load. Malformed NBT or extra bytes after it give `bad_layout`. Only composter states are valid. Arithmetic and rules that take more than 256 provider steps also return `unsupported`.
+The chance, from 0 to 1, that one item of a stack adds a layer to a composter. Follows the stack's `compostable` component and the loaded data packs. A composter with 7 or more layers takes nothing, so its chance is 0. Returns `not_found` for an empty stack or an item that composters don't take, `unsupported` if a data pack makes the chance depend on more than the composter's block state, `bad_argument` for an invalid stack or state, and `wrong_phase` during the load. Malformed NBT or extra bytes after it give `bad_layout`. Only composter states are valid. Arithmetic and rules that take more than 256 provider steps also return `unsupported`, as do a named predicate, a `uniform` or `binomial` whose limits or tries are drawn themselves, and a `binomial` whose `p` isn't a plain number.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

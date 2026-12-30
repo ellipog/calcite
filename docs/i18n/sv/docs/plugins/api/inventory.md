@@ -517,7 +517,7 @@ Returnerar 0 vid framgång.
 
 ## item_compost_chance
 
-Chansen, från 0 till 1, att ett föremål ur en stack lägger till ett lager i en kompost. Följer stackens komponent `compostable` och de inlästa datapaketen. En kompost med 7 lager eller fler tar inte emot något, så där är chansen 0. Returnerar `not_found` för en tom stack eller ett föremål som komposter inte tar emot, `unsupported` om ett datapaket låter chansen bero på mer än kompostens blocktillstånd, `bad_argument` för en ogiltig stack eller ett ogiltigt tillstånd och `wrong_phase` under inläsningen. Felaktigt formaterad NBT eller extra byte efter NBT-data ger `bad_layout`. Bara tillstånd för komposter är giltiga. Räkneoperationer och regler som kräver fler än 256 leverantörssteg ger också `unsupported`.
+Chansen, från 0 till 1, att ett föremål ur en stack lägger till ett lager i en kompost. Följer stackens komponent `compostable` och de inlästa datapaketen. En kompost med 7 lager eller fler tar inte emot något, så där är chansen 0. Returnerar `not_found` för en tom stack eller ett föremål som komposter inte tar emot, `unsupported` om ett datapaket låter chansen bero på mer än kompostens blocktillstånd, `bad_argument` för en ogiltig stack eller ett ogiltigt tillstånd och `wrong_phase` under inläsningen. Felaktigt formaterad NBT eller extra byte efter NBT-data ger `bad_layout`. Bara tillstånd för komposter är giltiga. Räkneoperationer och regler som kräver fler än 256 leverantörssteg ger också `unsupported`. Det gör även ett namngivet predikat, en `uniform` eller `binomial` vars gränser eller antal försök själva lottas, och en `binomial` vars `p` inte är ett vanligt tal.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

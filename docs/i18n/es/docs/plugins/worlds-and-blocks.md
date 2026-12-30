@@ -493,7 +493,7 @@ Desde la API 1.176, estas llamadas leen un bloque en su posición, en una regió
 
 | Llamada | Devuelve | Falla con |
 | --- | --- | --- |
-| `block_shape_at(world, pos, state, kind)` | Las cajas que tendría `state` ahí, en el formato de `block_shape`. Las flores quedan descentradas y una caja de shulker está tan abierta como la de ahí. | `bad_argument` para un estado, un tipo o una altura que no existe. `not_found` si el chunk no está completo. `out_of_region` fuera de la región que llama. |
+| `block_shape_at(world, pos, state, kind)` | Las cajas que tendría `state` ahí, en el formato de `block_shape`. Las flores quedan descentradas y una caja de shulker está tan abierta como la de ahí. | `bad_argument` para un estado, un tipo o una altura que no existe. `not_found` si el chunk no está completo o se está descargando. `out_of_region` fuera de la región que llama. |
 | `block_ray(world, pos, from, to, blocks, fluids)` | Dónde toca una línea este único bloque y su fluido, primero lo más cercano, y por qué lado. Los bloques que haya en medio no la detienen. | Lo mismo, y `conflict` para un bloque que esta llamada del servidor acaba de poner. |
 | `block_signals(world, pos)` | Las señales de redstone en sus seis lados, como [`BlockSignals`](api/types.md#blocksignals). | `not_found` u `out_of_region` para cualquier chunk a 3 bloques o menos. `conflict` donde las `block_rules` de un plugin deciden la energía cercana. |
 | `block_check(world, pos, state)` | Bits de [`BlockCheck`](api/types.md#blockcheck): si `state` podría mantenerse ahí y si asfixiaría a alguien. | `not_found` u `out_of_region` para cualquier chunk a 1 bloque o menos. |
@@ -522,7 +522,7 @@ pub fn would_light(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiErr
 
 Para cada lado, `Signals` tiene lo que el bloque de ahí le da a este (`received`), la energía que le da directamente (`direct`), lo que este da hacia ese lado (`given`) y la energía del polvo de ahí (`dust`). `power()` es el polvo más fuerte que le da una señal, o 15 si solo se la da otra cosa. Los bloques puestos antes en la misma llamada aún no cuentan, tampoco para `block_check`.
 
-`Ray.on_block` comprueba un bloque. `Ray.first_loaded` recorre como máximo `limit` bloques, 256 por defecto, y falla en el primero que no puede leer, así que un impacto nunca queda detrás de un hueco. Las instancias live usan `Ray.first_block` y `Signals.live` en su lugar. En el ámbito del servidor, el rayo atraviesa los bloques que se han quitado en esta llamada. Si la llamada ha puesto un bloque distinto de aire, la búsqueda se detiene en él con `conflict` hasta que se aplique el cambio.
+`Ray.on_block` comprueba un bloque. `Ray.first_loaded` recorre como máximo `limit` bloques, 256 por defecto, y falla en el primero que no puede leer, así que un impacto nunca queda detrás de un hueco. Una línea que cruza más de `limit` bloques falla con `bad_argument` antes de leer ninguno. Las instancias live usan `Ray.first_block` y `Signals.live` en su lugar. En el ámbito del servidor, el rayo atraviesa los bloques que se han quitado en esta llamada. Si la llamada ha puesto un bloque distinto de aire, la búsqueda se detiene en él con `conflict` hasta que se aplique el cambio.
 
 ## Leer carteles {#reading-signs}
 

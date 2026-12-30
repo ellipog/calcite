@@ -493,7 +493,7 @@ Seit API 1.176 lesen diese Aufrufe einen Block an seiner Position, in einer Regi
 
 | Aufruf | Rückgabewert | Fehler |
 | --- | --- | --- |
-| `block_shape_at(world, pos, state, kind)` | Die Quader, die `state` dort hätte, im Format von `block_shape`. Blumen stehen außerhalb der Mitte, und eine Shulkerkiste ist so weit offen wie die dort. | `bad_argument` für einen Zustand, eine Art oder eine Höhe, die es nicht gibt. `not_found`, wenn der Chunk nicht vollständig ist. `out_of_region` außerhalb der aufrufenden Region. |
+| `block_shape_at(world, pos, state, kind)` | Die Quader, die `state` dort hätte, im Format von `block_shape`. Blumen stehen außerhalb der Mitte, und eine Shulkerkiste ist so weit offen wie die dort. | `bad_argument` für einen Zustand, eine Art oder eine Höhe, die es nicht gibt. `not_found`, wenn der Chunk nicht vollständig ist oder gerade entladen wird. `out_of_region` außerhalb der aufrufenden Region. |
 | `block_ray(world, pos, from, to, blocks, fluids)` | Wo und auf welcher Seite eine Linie diesen einen Block und seine Flüssigkeit trifft, der nähere Treffer zuerst. Blöcke dazwischen halten sie nicht auf. | Ebenso, außerdem `conflict` bei einem Block, den dieser Serveraufruf gerade gesetzt hat. |
 | `block_signals(world, pos)` | Die Redstone-Signale auf seinen sechs Seiten als [`BlockSignals`](api/types.md#blocksignals). | `not_found` oder `out_of_region` für jeden Chunk im Umkreis von 3 Blöcken. `conflict`, wenn `block_rules` eines Plugins die Stärke in der Nähe bestimmt. |
 | `block_check(world, pos, state)` | [`BlockCheck`](api/types.md#blockcheck)-Bits: ob `state` dort bestehen könnte und ob jemand darin ersticken würde. | `not_found` oder `out_of_region` für jeden Chunk im Umkreis von 1 Block. |
@@ -522,7 +522,7 @@ pub fn would_light(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiErr
 
 `Signals` enthält für jede Seite, was der Block dort diesem gibt (`received`), womit er ihn direkt versorgt (`direct`), was dieser Block dorthin gibt (`given`), und die Stärke des Staubs dort (`dust`). `power()` ist der stärkste Staub, der ihm ein Signal gibt, oder 15, wenn das nur etwas anderes tut. Blöcke, die derselbe Aufruf vorher gesetzt hat, zählen noch nicht, auch nicht für `block_check`.
 
-`Ray.on_block` prüft einen Block. `Ray.first_loaded` geht höchstens `limit` Blöcke durch, standardmäßig 256, und schlägt beim ersten fehl, den es nicht lesen kann. Ein Treffer liegt also nie hinter einer Lücke. Live-Instanzen nutzen stattdessen `Ray.first_block` und `Signals.live`. Im Serverkontext geht der Strahl durch Blöcke, die dieser Aufruf entfernt hat. An einem Block, den der Aufruf auf einen anderen Zustand als Luft gesetzt hat, endet die Suche mit `conflict`, bis die Änderung wirksam wird.
+`Ray.on_block` prüft einen Block. `Ray.first_loaded` geht höchstens `limit` Blöcke durch, standardmäßig 256, und schlägt beim ersten fehl, den es nicht lesen kann. Ein Treffer liegt also nie hinter einer Lücke. Eine Linie durch mehr als `limit` Blöcke schlägt mit `bad_argument` fehl, bevor sie einen liest. Live-Instanzen nutzen stattdessen `Ray.first_block` und `Signals.live`. Im Serverkontext geht der Strahl durch Blöcke, die dieser Aufruf entfernt hat. An einem Block, den der Aufruf auf einen anderen Zustand als Luft gesetzt hat, endet die Suche mit `conflict`, bis die Änderung wirksam wird.
 
 ## Schilder lesen {#reading-signs}
 

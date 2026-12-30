@@ -493,7 +493,7 @@ Siden API 1.176 leser disse kallene en blokk på posisjonen den har, i en region
 
 | Kall | Returnerer | Mulige feil |
 | --- | --- | --- |
-| `block_shape_at(world, pos, state, kind)` | Boksene `state` ville hatt der, i samme format som `block_shape`. Blomster står ute av midten, og en shulkerboks er like åpen som den som står der. | `bad_argument` for en tilstand, type eller høyde som ikke finnes. `not_found` når chunken ikke er helt innlastet. `out_of_region` utenfor regionen som kaller. |
+| `block_shape_at(world, pos, state, kind)` | Boksene `state` ville hatt der, i samme format som `block_shape`. Blomster står ute av midten, og en shulkerboks er like åpen som den som står der. | `bad_argument` for en tilstand, type eller høyde som ikke finnes. `not_found` når chunken ikke er helt innlastet eller er på vei ut. `out_of_region` utenfor regionen som kaller. |
 | `block_ray(world, pos, from, to, blocks, fluids)` | Hvor en linje treffer denne ene blokken og væsken i den, det nærmeste først, og på hvilken side. Blokker imellom stopper den ikke. | Det samme, og `conflict` for en blokk dette serverkallet nettopp har satt. |
 | `block_signals(world, pos)` | Redstone-signalene på de seks sidene, som [`BlockSignals`](api/types.md#blocksignals). | `not_found` eller `out_of_region` for enhver chunk innen 3 blokker. `conflict` der `block_rules` i en plugin bestemmer styrken i nærheten. |
 | `block_check(world, pos, state)` | [`BlockCheck`](api/types.md#blockcheck)-biter: om `state` kunne blitt stående der, og om den ville kvalt noen. | `not_found` eller `out_of_region` for enhver chunk innen 1 blokk. |
@@ -522,7 +522,7 @@ pub fn would_light(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiErr
 
 For hver side har `Signals` det blokken der gir denne (`received`), det den driver den direkte med (`direct`), det denne gir til den siden (`given`), og styrken til redstonepulveret der (`dust`). `power()` er det sterkeste pulveret som gir den et signal, eller 15 hvis bare noe annet gjør det. Blokker satt tidligere i samme kall teller ikke ennå, heller ikke for `block_check`.
 
-`Ray.on_block` tester én blokk. `Ray.first_loaded` går gjennom opptil `limit` blokker, 256 som standard, og feiler ved den første den ikke kan lese. Et treff ligger altså aldri bak et hull. Live-instanser bruker `Ray.first_block` og `Signals.live` i stedet. I serverkonteksten går strålen gjennom blokker som dette kallet har fjernet. Ved en blokk som kallet har satt til noe annet enn luft, stopper søket med `conflict` til endringen trer i kraft.
+`Ray.on_block` tester én blokk. `Ray.first_loaded` går gjennom opptil `limit` blokker, 256 som standard, og feiler ved den første den ikke kan lese. Et treff ligger altså aldri bak et hull. En linje som krysser flere enn `limit` blokker, feiler med `bad_argument` før den leser noen. Live-instanser bruker `Ray.first_block` og `Signals.live` i stedet. I serverkonteksten går strålen gjennom blokker som dette kallet har fjernet. Ved en blokk som kallet har satt til noe annet enn luft, stopper søket med `conflict` til endringen trer i kraft.
 
 ## Lese skilt {#reading-signs}
 

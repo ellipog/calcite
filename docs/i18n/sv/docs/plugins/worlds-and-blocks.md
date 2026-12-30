@@ -493,7 +493,7 @@ Sedan API 1.176 läser de här anropen ett block på dess position, i en region 
 
 | Anrop | Returnerar | Misslyckas med |
 | --- | --- | --- |
-| `block_shape_at(world, pos, state, kind)` | Lådorna som `state` skulle ha där, i samma format som `block_shape`. Blommor står vid sidan av mitten, och en shulkerlåda är lika öppen som den som står där. | `bad_argument` för ett tillstånd, en sort eller en höjd som inte finns. `not_found` där chunken inte är helt inläst. `out_of_region` utanför den anropande regionen. |
+| `block_shape_at(world, pos, state, kind)` | Lådorna som `state` skulle ha där, i samma format som `block_shape`. Blommor står vid sidan av mitten, och en shulkerlåda är lika öppen som den som står där. | `bad_argument` för ett tillstånd, en sort eller en höjd som inte finns. `not_found` där chunken inte är helt inläst eller är på väg ut. `out_of_region` utanför den anropande regionen. |
 | `block_ray(world, pos, from, to, blocks, fluids)` | Var en linje träffar just det här blocket och dess vätska, det närmaste först, och på vilken sida. Block emellan stoppar den inte. | Detsamma, och `conflict` för ett block som det här serveranropet just har satt. |
 | `block_signals(world, pos)` | Redstonesignalerna på dess sex sidor, som [`BlockSignals`](api/types.md#blocksignals). | `not_found` eller `out_of_region` för varje chunk inom 3 block. `conflict` där `block_rules` i en plugin avgör styrkan i närheten. |
 | `block_check(world, pos, state)` | [`BlockCheck`](api/types.md#blockcheck)-bitar: om `state` kunde stå kvar där, och om det skulle kväva någon. | `not_found` eller `out_of_region` för varje chunk inom 1 block. |
@@ -522,7 +522,7 @@ pub fn would_light(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiErr
 
 För varje sida har `Signals` vad blocket där ger det här (`received`), vad det driver det direkt med (`direct`), vad det här ger åt den sidan (`given`) och styrkan hos redstonedammet där (`dust`). `power()` är det starkaste dammet som ger blocket en signal, eller 15 om bara något annat gör det. Block som satts tidigare i samma anrop räknas inte ännu, inte heller för `block_check`.
 
-`Ray.on_block` testar ett block. `Ray.first_loaded` går igenom högst `limit` block, 256 som standard, och misslyckas vid det första det inte kan läsa, så en träff ligger aldrig bakom en lucka. Liveinstanser använder `Ray.first_block` och `Signals.live` i stället. I serverkontexten går strålen genom block som det här anropet har tagit bort. Vid ett block som anropet satt till något annat än luft stannar sökningen med `conflict` tills ändringen träder i kraft.
+`Ray.on_block` testar ett block. `Ray.first_loaded` går igenom högst `limit` block, 256 som standard, och misslyckas vid det första det inte kan läsa, så en träff ligger aldrig bakom en lucka. En linje som korsar fler än `limit` block misslyckas med `bad_argument` innan den läser något. Liveinstanser använder `Ray.first_block` och `Signals.live` i stället. I serverkontexten går strålen genom block som det här anropet har tagit bort. Vid ett block som anropet satt till något annat än luft stannar sökningen med `conflict` tills ändringen träder i kraft.
 
 ## Läsa skyltar {#reading-signs}
 

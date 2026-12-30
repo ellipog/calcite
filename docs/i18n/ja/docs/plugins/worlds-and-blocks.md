@@ -493,7 +493,7 @@ API 1.176 以降、これらの呼び出しはリージョンやサーバース�
 
 | 呼び出し | 戻り値 | 失敗するステータス |
 | --- | --- | --- |
-| `block_shape_at(world, pos, state, kind)` | `state` がそこで持つボックス。形式は `block_shape` と同じです。花は中心からずれ、シュルカーボックスはそこにあるものと同じだけ開きます。 | 存在しない状態、種類、高さには `bad_argument`。チャンクが完全に読み込まれていなければ `not_found`。呼び出し元のリージョン外では `out_of_region`。 |
+| `block_shape_at(world, pos, state, kind)` | `state` がそこで持つボックス。形式は `block_shape` と同じです。花は中心からずれ、シュルカーボックスはそこにあるものと同じだけ開きます。 | 存在しない状態、種類、高さには `bad_argument`。チャンクが完全に読み込まれていないかアンロード中なら `not_found`。呼び出し元のリージョン外では `out_of_region`。 |
 | `block_ray(world, pos, from, to, blocks, fluids)` | 線がこのブロックとその流体のどこに、どの面から当たるか。近い順です。途中のブロックには遮られません。 | 同上。このサーバー呼び出しで置いたばかりのブロックには `conflict`。 |
 | `block_signals(world, pos)` | 六つの面のレッドストーン信号。[`BlockSignals`](api/types.md#blocksignals) で返します。 | 3 ブロック以内のどのチャンクについても `not_found` か `out_of_region`。プラグインの `block_rules` が近くの信号を決める場合は `conflict`。 |
 | `block_check(world, pos, state)` | [`BlockCheck`](api/types.md#blockcheck) のビット。`state` がそこに存在できるか、誰かを窒息させるか。 | 1 ブロック以内のどのチャンクについても `not_found` か `out_of_region`。 |
@@ -522,7 +522,7 @@ pub fn would_light(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiErr
 
 `Signals` は面ごとに、そこのブロックがこのブロックに与える信号（`received`）、直接与える動力（`direct`）、このブロックがその面に与える信号（`given`）、そこのダストの強さ（`dust`）を持ちます。`power()` は信号を与えるダストのうち最も強いものの強さで、ダスト以外だけが信号を与える場合は 15 です。同じ呼び出しで先に置いたブロックは、`block_check` でもまだ数えません。
 
-`Ray.on_block` は一つのブロックを調べます。`Ray.first_loaded` は最大 `limit` ブロック（既定値は 256）をたどり、読み取れないブロックに着いた時点で失敗します。そのため、読み取れない場所の向こう側にある交点を返すことはありません。live インスタンスでは代わりに `Ray.first_block` と `Signals.live` を使います。サーバースコープでは、この呼び出しで取り除いたブロックを光線が通り抜けます。空気以外に設定したブロックに当たると、変更が反映されるまでは `conflict` で探索が止まります。
+`Ray.on_block` は一つのブロックを調べます。`Ray.first_loaded` は最大 `limit` ブロック（既定値は 256）をたどり、読み取れないブロックに着いた時点で失敗します。そのため、読み取れない場所の向こう側にある交点を返すことはありません。線が `limit` を超える数のブロックを通る場合は、ブロックを読む前に `bad_argument` で失敗します。live インスタンスでは代わりに `Ray.first_block` と `Signals.live` を使います。サーバースコープでは、この呼び出しで取り除いたブロックを光線が通り抜けます。空気以外に設定したブロックに当たると、変更が反映されるまでは `conflict` で探索が止まります。
 
 ## 看板を読み取る {#reading-signs}
 

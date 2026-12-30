@@ -493,7 +493,7 @@ Since API 1.176, these calls read a block at its position, in a region or the se
 
 | Call | Returns | Fails with |
 | --- | --- | --- |
-| `block_shape_at(world, pos, state, kind)` | The boxes `state` would have there, as `block_shape` gives them. Flowers are off center, and a shulker box is as open as the one there. | `bad_argument` for a state, kind or height there isn't. `not_found` where the chunk isn't full. `out_of_region` outside the calling region. |
+| `block_shape_at(world, pos, state, kind)` | The boxes `state` would have there, as `block_shape` gives them. Flowers are off center, and a shulker box is as open as the one there. | `bad_argument` for a state, kind or height there isn't. `not_found` where the chunk isn't full or is being unloaded. `out_of_region` outside the calling region. |
 | `block_ray(world, pos, from, to, blocks, fluids)` | Where a line meets this one block and its fluid, nearer first, and on which side. Blocks in between don't stop it. | The same, and `conflict` for a block this server call has just set. |
 | `block_signals(world, pos)` | The redstone signals on its six sides, as [`BlockSignals`](api/types.md#blocksignals). | `not_found` or `out_of_region` for any chunk within 3 blocks. `conflict` where a plugin's `block_rules` decides the power nearby. |
 | `block_check(world, pos, state)` | [`BlockCheck`](api/types.md#blockcheck) bits: whether `state` could stay there, and whether it would suffocate someone. | `not_found` or `out_of_region` for any chunk within 1 block. |
@@ -522,7 +522,7 @@ pub fn would_light(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiErr
 
 For each side, `Signals` has what the block there gives this one (`received`), what it powers it with directly (`direct`), what this one gives that side (`given`) and the power of dust there (`dust`). `power()` is the strongest dust that gives it a signal, or 15 if only something else does. Blocks set earlier in the same call don't count yet, for `block_check` either.
 
-`Ray.on_block` tests one block. `Ray.first_loaded` goes through up to `limit` blocks, 256 by default, and fails at the first one it can't read, so a hit is never behind a gap. Live instances use `Ray.first_block` and `Signals.live` instead. In the server scope the ray passes through blocks this call has removed. A block it has set to a non-air state stops the search with `conflict` until the change takes effect.
+`Ray.on_block` tests one block. `Ray.first_loaded` goes through up to `limit` blocks, 256 by default, and fails at the first one it can't read, so a hit is never behind a gap. A line that crosses more than `limit` blocks fails with `bad_argument` before it reads any. Live instances use `Ray.first_block` and `Signals.live` instead. In the server scope the ray passes through blocks this call has removed. A block it has set to a non-air state stops the search with `conflict` until the change takes effect.
 
 ## Reading signs
 

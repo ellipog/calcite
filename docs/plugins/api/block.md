@@ -486,7 +486,7 @@ Result: `bytes`. An unnamed NBT compound. `push` is what the block asks of a pis
 
 ## block_shape_at
 
-The boxes of a state's shape as they are at a position, with no entity in mind. Flowers and bamboo are off center, a shulker box is as open as the one there, and a moving piston is where its block entity has it. Any state can be tried, whatever stands there. Never loads a chunk. Returns `bad_argument` for a state, a kind or a height there isn't, `not_found` where the chunk isn't full, `out_of_region` beyond the calling region and `wrong_phase` in a permission vote or a `mob_ai` call.
+The boxes of a state's shape as they are at a position, with no entity in mind. Flowers and bamboo are off center, a shulker box is as open as the one there, and a moving piston is where its block entity has it. Any state can be tried, whatever stands there. Never loads a chunk. Returns `bad_argument` for a state, a kind or a height there isn't, `not_found` where the chunk isn't full or is being unloaded, `out_of_region` beyond the calling region and `wrong_phase` in a permission vote or a `mob_ai` call.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -530,7 +530,7 @@ Result: [`layouts:LiveRayHit`](types.md#liverayhit). One `LiveRayHit` per contac
 
 ## block_signals
 
-The redstone signals at a position. Dust points where the blocks around it let it, so every chunk within 3 blocks has to be full and, in a region call, in the region: `not_found` or `out_of_region` otherwise, never a guess. Writes waiting from the same call don't count yet. Returns `conflict` if a plugin's `block_rules` decides the power of this block or one up to 2 blocks away, `unsupported` for a block whose signal the server doesn't know, `bad_argument` for a height outside the world and `wrong_phase` in a permission vote or a `mob_ai` call.
+The redstone signals at a position. Dust points where the blocks around it let it, so every chunk within 3 blocks has to be full, not on its way out and, in a region call, in the region: `not_found` or `out_of_region` otherwise, never a guess. Writes waiting from the same call don't count yet. Returns `conflict` if a plugin's `block_rules` decides the power of this block or one up to 2 blocks away, `unsupported` for a block whose signal the server doesn't know, `bad_argument` for a height outside the world and `wrong_phase` in a permission vote or a `mob_ai` call.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

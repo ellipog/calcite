@@ -486,7 +486,7 @@ Ergebnis: `bytes`. Ein unbenanntes NBT-Compound. `push` ist das, was der Block v
 
 ## block_shape_at
 
-Die Quader der Form eines Zustands, wie sie an einer Position sind, ohne Bezug auf eine Entität. Blumen und Bambus stehen außerhalb der Mitte, eine Shulkerkiste ist so weit offen wie die dort, und ein bewegter Kolben ist dort, wo ihn seine Blockentität hat. Jeder Zustand lässt sich ausprobieren, egal was dort steht. Lädt nie einen Chunk. Gibt `bad_argument` für einen Zustand, eine Art oder eine Höhe zurück, die es nicht gibt, `not_found`, wenn der Chunk nicht vollständig ist, `out_of_region` außerhalb der aufrufenden Region und `wrong_phase` in einer Berechtigungsprüfung oder einem `mob_ai`-Aufruf.
+Die Quader der Form eines Zustands, wie sie an einer Position sind, ohne Bezug auf eine Entität. Blumen und Bambus stehen außerhalb der Mitte, eine Shulkerkiste ist so weit offen wie die dort, und ein bewegter Kolben ist dort, wo ihn seine Blockentität hat. Jeder Zustand lässt sich ausprobieren, egal was dort steht. Lädt nie einen Chunk. Gibt `bad_argument` für einen Zustand, eine Art oder eine Höhe zurück, die es nicht gibt, `not_found`, wenn der Chunk nicht vollständig ist oder gerade entladen wird, `out_of_region` außerhalb der aufrufenden Region und `wrong_phase` in einer Berechtigungsprüfung oder einem `mob_ai`-Aufruf.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -530,7 +530,7 @@ Ergebnis: [`layouts:LiveRayHit`](types.md#liverayhit). Ein `LiveRayHit` je Treff
 
 ## block_signals
 
-Die Redstone-Signale an einer Position. Wohin Staub zeigt, hängt von den Blöcken um ihn ab. Deshalb muss jeder Chunk im Umkreis von 3 Blöcken vollständig sein und bei einem Regionsaufruf zur Region gehören. Sonst kommt `not_found` oder `out_of_region` zurück, nie eine Vermutung. Ausstehende Änderungen desselben Aufrufs zählen noch nicht. Gibt `conflict` zurück, wenn `block_rules` eines Plugins die Stärke dieses Blocks oder eines bis zu 2 Blöcke entfernten bestimmt, `unsupported` bei einem Block, dessen Signal der Server nicht kennt, `bad_argument` bei einer Höhe außerhalb der Welt und `wrong_phase` in einer Berechtigungsprüfung oder einem `mob_ai`-Aufruf.
+Die Redstone-Signale an einer Position. Wohin Staub zeigt, hängt von den Blöcken um ihn ab. Deshalb muss jeder Chunk im Umkreis von 3 Blöcken vollständig sein, darf nicht gerade entladen werden und muss bei einem Regionsaufruf zur Region gehören. Sonst kommt `not_found` oder `out_of_region` zurück, nie eine Vermutung. Ausstehende Änderungen desselben Aufrufs zählen noch nicht. Gibt `conflict` zurück, wenn `block_rules` eines Plugins die Stärke dieses Blocks oder eines bis zu 2 Blöcke entfernten bestimmt, `unsupported` bei einem Block, dessen Signal der Server nicht kennt, `bad_argument` bei einer Höhe außerhalb der Welt und `wrong_phase` in einer Berechtigungsprüfung oder einem `mob_ai`-Aufruf.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

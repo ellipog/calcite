@@ -517,7 +517,7 @@ Returnerer 0 når kallet lykkes.
 
 ## item_compost_chance
 
-Sjansen, fra 0 til 1, for at ett item fra en stabel legger et lag til en kompostbinge. Følger komponenten `compostable` på stabelen og de innlastede datapakkene. En kompostbinge med 7 eller flere lag tar ingenting, så der er sjansen 0. Returnerer `not_found` for en tom stabel eller et item kompostbinger ikke tar, `unsupported` hvis en datapakke lar sjansen avhenge av mer enn blokktilstanden til kompostbingen, `bad_argument` for en ugyldig stabel eller tilstand og `wrong_phase` under innlasting. Ugyldig NBT-format eller ekstra byte etter NBT-dataene gir `bad_layout`. Bare tilstander for kompostbeholdere er gyldige. Regneoperasjoner og regler som krever mer enn 256 leverandørtrinn, gir også `unsupported`.
+Sjansen, fra 0 til 1, for at ett item fra en stabel legger et lag til en kompostbinge. Følger komponenten `compostable` på stabelen og de innlastede datapakkene. En kompostbinge med 7 eller flere lag tar ingenting, så der er sjansen 0. Returnerer `not_found` for en tom stabel eller et item kompostbinger ikke tar, `unsupported` hvis en datapakke lar sjansen avhenge av mer enn blokktilstanden til kompostbingen, `bad_argument` for en ugyldig stabel eller tilstand og `wrong_phase` under innlasting. Ugyldig NBT-format eller ekstra byte etter NBT-dataene gir `bad_layout`. Bare tilstander for kompostbinger er gyldige. Regneoperasjoner og regler som krever mer enn 256 leverandørtrinn, gir også `unsupported`. Det gjør også et navngitt predikat, en `uniform` eller `binomial` der grensene eller antall forsøk selv trekkes, og en `binomial` der `p` ikke er et vanlig tall.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

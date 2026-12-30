@@ -486,7 +486,7 @@ Resultat: `bytes`. En namnlös NBT-compound. `push` är vad blocket ber en kolv 
 
 ## block_shape_at
 
-Lådorna i ett tillstånds form som de är på en position, utan någon entitet i åtanke. Blommor och bambu står vid sidan av mitten, en shulkerlåda är lika öppen som den som står där, och en kolv i rörelse är där dess blockentitet har den. Alla tillstånd kan prövas, vad som än står där. Läser aldrig in en chunk. Returnerar `bad_argument` för ett tillstånd, en sort eller en höjd som inte finns, `not_found` där chunken inte är helt inläst, `out_of_region` utanför den anropande regionen och `wrong_phase` i en behörighetskontroll eller ett `mob_ai`-anrop.
+Lådorna i ett tillstånds form som de är på en position, utan någon entitet i åtanke. Blommor och bambu står vid sidan av mitten, en shulkerlåda är lika öppen som den som står där, och en kolv i rörelse är där dess blockentitet har den. Alla tillstånd kan prövas, vad som än står där. Läser aldrig in en chunk. Returnerar `bad_argument` för ett tillstånd, en sort eller en höjd som inte finns, `not_found` där chunken inte är helt inläst eller är på väg ut, `out_of_region` utanför den anropande regionen och `wrong_phase` i en behörighetskontroll eller ett `mob_ai`-anrop.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -530,7 +530,7 @@ Resultat: [`layouts:LiveRayHit`](types.md#liverayhit). En `LiveRayHit` per träf
 
 ## block_signals
 
-Redstonesignalerna på en position. Redstonedamm pekar dit blocken runt det tillåter, så varje chunk inom 3 block måste vara helt inläst och, i ett regionanrop, tillhöra regionen. Annars returneras `not_found` eller `out_of_region`, aldrig en gissning. Väntande ändringar från samma anrop räknas inte ännu. Returnerar `conflict` om `block_rules` i en plugin avgör styrkan hos det här blocket eller ett upp till 2 block bort, `unsupported` för ett block vars signal servern inte känner till, `bad_argument` för en höjd utanför världen och `wrong_phase` i en behörighetskontroll eller ett `mob_ai`-anrop.
+Redstonesignalerna på en position. Redstonedamm pekar dit blocken runt det tillåter, så varje chunk inom 3 block måste vara helt inläst, inte på väg ut och, i ett regionanrop, tillhöra regionen. Annars returneras `not_found` eller `out_of_region`, aldrig en gissning. Väntande ändringar från samma anrop räknas inte ännu. Returnerar `conflict` om `block_rules` i en plugin avgör styrkan hos det här blocket eller ett upp till 2 block bort, `unsupported` för ett block vars signal servern inte känner till, `bad_argument` för en höjd utanför världen och `wrong_phase` i en behörighetskontroll eller ett `mob_ai`-anrop.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
