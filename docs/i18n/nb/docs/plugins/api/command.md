@@ -224,4 +224,4 @@ int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t f
 | `from` | `bytes` | Hvem som ville kjørt den, som for `command_run_now`, eller `player`, et håndtak, for en spiller. |
 | `line` | `str` | Kommandoen uten `/`. |
 
-Resultat: `bytes`. Et NBT-compound: `known`, om de har den, og `fault`, hva som er galt med linjen, hvis den ikke kan leses.
+Resultat: `bytes`. Et NBT-compound: `known`, om de har den, og `fault`, hva som er galt med linjen, hvis den ikke kan leses. Finnes ikke kommandoen, eller er den bare halv, er `unknown` tekstkomponenten de ville fått.

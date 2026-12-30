@@ -224,4 +224,4 @@ int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t f
 | `from` | `bytes` | Quem o executaria, como em `command_run_now`, ou `player`, um identificador, para um jogador. |
 | `line` | `str` | O comando, sem a `/`. |
 
-Resultado: `bytes`. Um compound NBT: `known`, se ele o tem, e `fault`, o que há de errado com a linha, se ela não puder ser lida.
+Resultado: `bytes`. Um compound NBT: `known`, se ele o tem, e `fault`, o que há de errado com a linha, se ela não puder ser lida. Se o comando não existe ou está incompleto, `unknown` é o componente de texto que ele receberia.

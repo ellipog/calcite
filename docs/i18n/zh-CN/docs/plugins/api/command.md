@@ -224,4 +224,4 @@ int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t f
 | `from` | `bytes` | 由谁运行，与 `command_run_now` 相同；玩家则用 `player`（句柄）。 |
 | `line` | `str` | 命令，不含开头的 `/`。 |
 
-结果： `bytes`. 一个 NBT compound：`known` 表示是否可用；该行无法读取时有 `fault`，说明问题所在。
+结果： `bytes`. 一个 NBT compound：`known` 表示是否可用；该行无法读取时有 `fault`，说明问题所在。命令不存在或不完整时，`unknown` 是会告知对方的文本组件。

@@ -592,6 +592,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | --- | --- | --- |
 | `kick` | 切断します。 | `reason`。 |
 | `say` | 本人の名前でチャットに発言します。プラグインにも `by_plugin` 付きで届きます。クライアントには送信者のないメッセージとして届き、スパムには数えません。`told` があれば、そのプラグイン自身の `"player_chat"` ハンドラーには尋ねません。ほかに待ち受けているプラグインがなければ、呼び出しが先へ進む前に発言します。 | 16,384 文字までの `text`、0 か 1 の `told`、それと一緒に使う、イベントと同じ形の `shown` と `excluded_recipients`。 |
+| `unknown_command` | 入力させた行のコマンドが存在しない、または途中までしかないことを本人に伝えます。`told` があれば、そのプラグイン自身の `"unknown_command"` ハンドラーには尋ねず、ほかのプラグインに先に尋ねます。 | `/` を含まない `line`、0 か 1 の `told`、`command_check` が `unknown` で返すテキストコンポーネントの `message`。なければ何も伝えません。 |
 | `respawn` | 死んでいれば、呼び出しが終わったあとにリスポーンさせます。呼び出しの途中で行うには、まず `ask` を使います。場所を探し、`player_respawn` と同じ `world`、`at`、`yaw`、`pitch`、`kind`、`missing` を返します。呼び出しが終わるまで待つ必要があれば `later` を返します。次に `go` でそこに現れます。この方法では自分の `player_respawn` ハンドラーには尋ねず、ほかのプラグインのものだけに尋ねます。 | `ask` または `go`。`go` では、別の場所にするための `world`、`at`、`yaw`、`pitch` も。 |
 | `respawn_point` | リスポーンする場所を設定するか、忘れさせます。`told` があれば、先にほかのプラグインに `"player_spawn_set"` でたずねます。 | `pos`、`dimension`、`yaw`、`pitch`、`forced`、`told`。 |
 | `sleep`、`wake` | ベッドに寝かせるか、起こします。`sleep` の答えは `slept`。 | `pos`。時刻に関係なく眠らせるなら `forced`。 |

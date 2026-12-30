@@ -224,4 +224,4 @@ int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t f
 | `from` | `bytes` | Who would run it, as for `command_run_now`, or `player`, a handle, for a player. |
 | `line` | `str` | The command, without the `/`. |
 
-Result: `bytes`. An NBT compound: `known`, whether they have it, and `fault`, what's wrong with the line, if it can't be read.
+Result: `bytes`. An NBT compound: `known`, whether they have it, and `fault`, what's wrong with the line, if it can't be read. Where there's no such command, or only half of one is given, `unknown` is the text component they'd be told.

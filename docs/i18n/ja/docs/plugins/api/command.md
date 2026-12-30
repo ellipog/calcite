@@ -224,4 +224,4 @@ int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t f
 | `from` | `bytes` | 実行する人。`command_run_now` と同じか、プレイヤーなら `player`（ハンドル）。 |
 | `line` | `str` | コマンド。先頭の `/` は含みません。 |
 
-結果: `bytes`. NBT compound。`known` は使えるかどうか、`fault` は行を読み取れない場合にどこがおかしいか。
+結果: `bytes`. NBT compound。`known` は使えるかどうか、`fault` は行を読み取れない場合にどこがおかしいか。コマンドが存在しないか途中までの場合、`unknown` はその人に伝えられるテキストコンポーネント。

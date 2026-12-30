@@ -224,4 +224,4 @@ int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t f
 | `from` | `bytes` | Kto miałby go wykonać, tak jak w `command_run_now`, lub `player`, czyli uchwyt, dla gracza. |
 | `line` | `str` | Polecenie bez znaku `/`. |
 
-Wynik: `bytes`. Złożony tag NBT: `known`, czyli czy ma to polecenie, oraz `fault`, czyli co jest nie tak z wierszem, jeśli nie można go odczytać.
+Wynik: `bytes`. Złożony tag NBT: `known`, czyli czy ma to polecenie, oraz `fault`, czyli co jest nie tak z wierszem, jeśli nie można go odczytać. Gdy polecenie nie istnieje lub jest niepełne, `unknown` to komponent tekstowy, który by zobaczył.

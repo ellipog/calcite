@@ -7941,6 +7941,16 @@ fn is_unknown_command(f: Failure) -> bool {
     return false
 }
 
+// What `unknown_command` begins with: both lines in one, as Paper has them.
+fn unknown_message(f: Failure) -> Component {
+    var parts: List<Component> = [f.message.copy()]
+    if let c = failure_context(f) {
+        parts.push(Component.literal("\n"))
+        parts.push(c)
+    }
+    return Component { contents: Contents.Text(""), extra: parts }.colored("red")
+}
+
 // The settings plugins read, and those of them they change, by their names in server.properties.
 fn plugin_settings() -> List<(str, Setting)> {
     return [
@@ -59874,7 +59884,10 @@ impl Network {
     // A line that can't be read: there's no such command for whoever runs it, or what's wrong with the rest, as
     // vanilla's exception says it.
     fn line_fault(mut self, source: Source, input: String, f: Failure) -> LiveRun {
-        if is_unknown_command(f) and not self.has_command(source, input) { return LiveRun.Queued(false) }
+        if is_unknown_command(f) {
+            let fault: String? = if self.has_command(source, input) { some(exception_message(f, self.lang)) } else { none }
+            return LiveRun.Unknown(unknown_message(f).to_nbt(), fault)
+        }
         return LiveRun.Faulty(exception_message(f, self.lang))
     }
 
@@ -60843,6 +60856,8 @@ impl Network {
             _ => {},
         }
         let Picked.Player(slot) = picked else return refused
+        // Told with them in their place, as others are asked.
+        if what == "unknown_command" { return self.unknown_typed(slot, m, plugin) }
         return self.plugin_player_act(slot, what, m, plugin)
     }
 
@@ -160042,12 +160057,7 @@ impl Network {
             self.command_failed(source, f)
             return
         }
-        var parts: List<Component> = [f.message.copy()]
-        if let c = failure_context(f) {
-            parts.push(Component.literal("\n"))
-            parts.push(c)
-        }
-        let said = Component { contents: Contents.Text(""), extra: parts }.colored("red")
+        let said = unknown_message(f)
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("command"), Tag.Str(input.copy()))
         fields.insert(String("message"), said.to_nbt())
@@ -160082,6 +160092,31 @@ impl Network {
                 self.put_conn(at, con)
             },
         }
+    }
+
+    // What the plugin `owner` had the player in `slot` type is no command, and its own listeners have heard so: `message` of `m` is what they
+    // left to say of it, or nothing. The others are asked, and then the player's told (CAL-2839).
+    fn unknown_typed(mut self, slot: usize, m: JavaHashMap<String, Tag>, owner: String) -> LiveAnswer {
+        var left: Tag? = if m.contains("message") { some(m["message"].copy()) } else { none }
+        if self.others_listen(EVENT_UNKNOWN_COMMAND, owner) {
+            let raw = self.plugin_argument_handle(some(slot)) else return LiveAnswer.Refused(STATUS_STALE_HANDLE, "gone")
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("command"), Tag.Str(text_field(m, "line") ?? String()))
+            fields.insert(String("player"), Tag.Long(i64.wrap(raw)))
+            if let t = left { fields.insert(String("message"), t.copy()) }
+            self.unheard_by(EVENT_UNKNOWN_COMMAND, owner)
+            let outcome = self.slot_event(slot, EVENT_UNKNOWN_COMMAND, fields, client: raw)
+            self.heard_by_all()
+            if outcome.changed("message") { left = outcome.field("message") }
+        }
+        if let t = left {
+            if let ok(said) = Component.from_nbt(t) {
+                var con = self.take_conn(slot) else return LiveAnswer.Refused(STATUS_STALE_HANDLE, "gone")
+                self.system_message(mut con, said)
+                self.put_conn(slot, con)
+            }
+        }
+        return LiveAnswer.Done(Tag.End)
     }
 
     // A command that panicked as it was parsed (CAL-1046): its source is told `command.failed`,
