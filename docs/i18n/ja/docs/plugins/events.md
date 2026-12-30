@@ -277,7 +277,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | `"player_change_world"` | いいえ | `player`, `from`, `to` |
 | `"player_respawn"` | いいえ | `player`, `world`*, `at`*, `yaw`*, `pitch`*, `kind`, `missing`, `ends`, `asked` |
 | `"player_death"` | はい | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`?, `message`*?, `screen_message`*?, `show_messages`*?, `keep_inventory`*?, `keep_level`*?, `keep_items`*?, `respawn_xp`*?, `respawn_level`*?, `respawn_total_xp`*?, `revive`*?, `sound`*?, `sound_category`*?, `sound_volume`*?, `sound_pitch`*?, `by`?, `dealt_by`?, `gone`? |
-| `"player_chat"` | はい | `player`, `message`, `filter_mask`*?, `excluded_recipients`*?, `shown`*? |
+| `"player_chat"` | はい | `player`, `message`, `filter_mask`*?, `excluded_recipients`*?, `shown`*?, `by_plugin`? |
 | `"command_preprocess"` | はい | `player`?, `command`*, `rcon`? |
 | `"block_command"` | はい | `world`, `pos`?, `minecart`?, `name`, `command`* |
 | `"unknown_command"` | いいえ | `player`?, `command`, `message`*?, `rcon`?, `world`?, `pos`?, `minecart`?, `name`? |

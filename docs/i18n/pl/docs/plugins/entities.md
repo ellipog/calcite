@@ -591,7 +591,7 @@ Te dotyczą graczy:
 | Czynność | Działanie | Dane |
 | --- | --- | --- |
 | `kick` | Rozłącza gracza. | `reason`. |
-| `say` | Mówi coś na czacie, jakby gracz to wpisał, więc wtyczki się o tym dowiadują. | `text`, do 256 znaków. |
+| `say` | Mówi coś na czacie w imieniu gracza, więc wtyczki się o tym dowiadują, z `by_plugin`. Klienty dostają to jako wiadomość bez nadawcy i nigdy nie liczy się to jako spam. Z `told` własne funkcje obsługi `"player_chat"` tej wtyczki nie są pytane, a gdy żadna inna wtyczka nie nasłuchuje, wiadomość pada, zanim wywołanie pójdzie dalej. | `text`, do 16 384 znaków, `told`, 0 lub 1, a z nim `shown` i `excluded_recipients` takie jak w zdarzeniu. |
 | `respawn` | Odradza gracza po zakończeniu wywołania, jeśli nie żyje. Aby nastąpiło to podczas wywołania, użyj najpierw `ask`: ustala ono miejsce i odpowiada `world`, `at`, `yaw`, `pitch`, `kind` i `missing`, tak jak `player_respawn`, lub `later`, jeśli musi to poczekać na koniec wywołania. Potem `go` tam go umieszcza. Twoja własna funkcja obsługi `player_respawn` nie jest wtedy pytana, tylko te z innych wtyczek. | `ask` lub `go`. Z `go` także `world`, `at`, `yaw` i `pitch`, aby umieścić go gdzie indziej. |
 | `respawn_point` | Ustawia miejsce odrodzenia gracza lub je usuwa. Z `told` pozostałe wtyczki są najpierw pytane przez `"player_spawn_set"`. | `pos`, `dimension`, `yaw`, `pitch`, `forced` i `told`. |
 | `sleep`, `wake` | Kładzie gracza spać lub go budzi. `sleep` odpowiada `slept`. | `pos` i `forced`, aby spać niezależnie od pory. |

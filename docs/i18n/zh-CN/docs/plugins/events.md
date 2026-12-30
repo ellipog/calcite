@@ -277,7 +277,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | `"player_change_world"` | 否 | `player`、`from`、`to` |
 | `"player_respawn"` | 否 | `player`、`world`*、`at`*、`yaw`*、`pitch`*、`kind`、`missing`、`ends`、`asked` |
 | `"player_death"` | 是 | `player`、`pos`、`drops`*、`xp`*、`source`?、`attacker`?、`direct`?、`killer`?、`weapon`?、`message`*?、`screen_message`*?、`show_messages`*?、`keep_inventory`*?、`keep_level`*?、`keep_items`*?、`respawn_xp`*?、`respawn_level`*?、`respawn_total_xp`*?、`revive`*?、`sound`*?、`sound_category`*?、`sound_volume`*?、`sound_pitch`*?、`by`?、`dealt_by`?、`gone`? |
-| `"player_chat"` | 是 | `player`、`message`、`filter_mask`*?、`excluded_recipients`*?、`shown`*? |
+| `"player_chat"` | 是 | `player`、`message`、`filter_mask`*?、`excluded_recipients`*?、`shown`*?、`by_plugin`? |
 | `"command_preprocess"` | 是 | `player`?、`command`*、`rcon`? |
 | `"block_command"` | 是 | `world`、`pos`?、`minecart`?、`name`、`command`* |
 | `"unknown_command"` | 否 | `player`?、`command`、`message`*?、`rcon`?、`world`?、`pos`?、`minecart`?、`name`? |

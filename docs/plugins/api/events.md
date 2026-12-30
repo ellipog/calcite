@@ -191,6 +191,7 @@ A player sent a signed chat message. It can be cancelled or masked with vanilla'
 | `filter_mask` | `nbt` | yes | Vanilla's filter mask: `type`, and `mask` as a long array for a partial mask. Optional. |
 | `excluded_recipients` | [`list:handle:player`](README.md#handles) | yes | Player handles that must not receive this message. Absent or empty excludes nobody. Replacing the list replaces earlier exclusions. The sender can be excluded. Duplicate, stale and non-player handles have no effect. Optional. |
 | `shown` | `nbt` | yes | What's shown in place of the text, which is still sent beside it as its sender signed it. `lines` is a list of compounds with `to`, a list of player handles, and `text`, a text component. With `whole` at 1, `text` is the whole line, else what comes after the sender's name. `console` is the text component the console gets. An empty one logs nothing. Whoever isn't in a line gets the message as it is. Since 1.900. Optional. |
+| `by_plugin` | `bool` | no | Whether a plugin had them say it, left out where they wrote it themselves. Since 1.900. Optional. |
 
 ## command_preprocess
 

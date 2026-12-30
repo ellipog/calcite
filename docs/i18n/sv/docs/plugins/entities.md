@@ -591,7 +591,7 @@ De här är för spelare:
 | Handling | Gör | Tar |
 | --- | --- | --- |
 | `kick` | Kopplar från spelaren. | `reason`. |
-| `say` | Säger något i chatten som om spelaren skrev det, så plugins får veta det. | `text`, upp till 256 tecken. |
+| `say` | Säger något i chatten i spelarens namn, så plugins får veta det, med `by_plugin`. Klienter får det som ett meddelande utan avsändare, och det räknas aldrig som skräp. Med `told` tillfrågas inte pluginens egna hanterare av `"player_chat"`, och när inget annat plugin lyssnar sägs det innan anropet går vidare. | `text`, upp till 16 384 tecken, `told`, 0 eller 1, och med den `shown` och `excluded_recipients` så som händelsen har dem. |
 | `respawn` | Får en död spelare att återuppstå när anropet är klart. För att det ska ske under anropet använder du först `ask`: Det hittar platsen och svarar med `world`, `at`, `yaw`, `pitch`, `kind` och `missing` som `player_respawn` har dem, eller `later` om det måste vänta tills anropet är klart. Sedan placerar `go` spelaren där. Då tillfrågas inte din egen `player_respawn`-hanterare, bara andra plugins. | `ask` eller `go`. Med `go` även `world`, `at`, `yaw` och `pitch`, för att placera spelaren någon annanstans. |
 | `respawn_point` | Sätter var spelaren återuppstår, eller glömmer det. Med `told` tillfrågas de andra pluginen först med `"player_spawn_set"`. | `pos`, `dimension`, `yaw`, `pitch`, `forced` och `told`. |
 | `sleep`, `wake` | Lägger spelaren i en säng eller väcker spelaren. `sleep` svarar med `slept`. | `pos`, och `forced` för att sova vad klockan än är. |

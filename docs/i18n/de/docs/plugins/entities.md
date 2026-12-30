@@ -591,7 +591,7 @@ Diese gelten für Spieler:
 | Aktion | Funktion | Angaben |
 | --- | --- | --- |
 | `kick` | Trennt seine Verbindung. | `reason`. |
-| `say` | Sagt etwas im Chat, als hätte er es eingetippt, sodass Plugins davon erfahren. | `text`, bis zu 256 Zeichen. |
+| `say` | Sagt etwas im Chat in seinem Namen, sodass Plugins davon erfahren, mit `by_plugin`. Clients bekommen es als Nachricht ohne Absender, und als Spam zählt es nie. Mit `told` werden die eigenen Handler des Plugins für `"player_chat"` nicht gefragt, und wenn kein anderes Plugin zuhört, wird es gesagt, bevor der Aufruf weitergeht. | `text`, bis zu 16.384 Zeichen, `told`, 0 oder 1, und dazu `shown` und `excluded_recipients` wie im Ereignis. |
 | `respawn` | Lässt ihn nach dem Aufruf respawnen, falls er tot ist. Soll es während des Aufrufs geschehen, verwende zuerst `ask`: Das ermittelt den Ort und antwortet mit `world`, `at`, `yaw`, `pitch`, `kind` und `missing` wie `player_respawn` oder mit `later`, wenn es bis nach dem Aufruf warten muss. Dann bringt `go` ihn dorthin. Dein eigener `player_respawn`-Handler wird so nicht gefragt, nur die anderer Plugins. | `ask` oder `go`. Mit `go` auch `world`, `at`, `yaw` und `pitch`, um ihn woandershin zu bringen. |
 | `respawn_point` | Legt fest, wo er respawnt, oder vergisst es. Mit `told` werden die anderen Plugins vorher mit `"player_spawn_set"` gefragt. | `pos`, `dimension`, `yaw`, `pitch`, `forced` und `told`. |
 | `sleep`, `wake` | Legt ihn schlafen oder lässt ihn aufstehen. `sleep` antwortet mit `slept`. | `pos` und `forced`, um unabhängig von der Uhrzeit zu schlafen. |
