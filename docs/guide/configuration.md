@@ -315,6 +315,7 @@ A plugin made from a Java plugin for Paper has `follows = "paper"` in its `plugi
 | Where others hear a block being placed | At the new block | At the block that was clicked |
 | The UUID of a new world that such a plugin makes | Always the same for a world of that name | A random one, kept in the world's folder |
 | A copy of an open world's folder that still has that world's UUID | A plugin can open it | It isn't opened, and the console says why |
+| What a plugin puts in a player's hand, or takes out of it, as a block they break is about to go | It's changed once the block has broken | It's changed first, and that wears |
 | What a plugin puts in a player's inventory as one of their items wears or is repaired | It can't put anything there then | It's there before the item wears or is repaired |
 
 Everything else stays as in the game, and so does all of it on a server without such a plugin. To keep these as in the game too, set `follow-paper=false` in `calcite.properties`. The default is `true`. A converted plugin that counts on one of them may then work differently than on Paper.

@@ -1,0 +1,106 @@
+/// A converted plugin that changes what's in a player's hand as it hears of a break, on a live server (CAL-2839). What it puts there is there before
+/// the block breaks and wears by that, as recorded on Paper 26.4.1 (round 169). So a tool it writes on at every break, as plugins that count them
+/// do, still wears out.
+module test.plugin_java_marked_tools
+
+import protocol.play.{ON_GROUND, ServerboundMovePlayerRot, ServerboundPlayerAction}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.digging.{START_DESTROY_BLOCK}
+import world.pos.{BlockPos}
+
+const MARKS: str = #"
+field String way
+enable
+  way = "looks"
+command does
+  way = Arrays.asList(args).get(0) as String
+on BlockBreakEvent
+  PlayerInventory slots = e.getPlayer().getInventory() as PlayerInventory
+  if way.equals("marks")
+    ItemStack held = slots.getItemInMainHand()
+    ItemMeta meta = held.getItemMeta()
+    meta.setLore(Arrays.asList("one more"))
+    held.setItemMeta(meta)
+  end
+  if way.equals("swaps")
+    slots.setItemInMainHand(new ItemStack(Material.WOODEN_PICKAXE))
+  end
+  if way.equals("empties")
+    slots.setItemInMainHand(null)
+  end
+on PlayerItemDamageEvent
+  log "wears", e.getItem().getType(), e.getDamage()
+on PlayerItemBreakEvent
+  log "snaps", e.getBrokenItem().getType()
+"#
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Marks.jar")
+    write(jar.copy(), plugin_jar("Marks", MARKS))!
+    let made = convert(calx, [jar], join(plugins, "marks.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it"), made)
+    var s = Server.start(dir.copy())
+    // Without drops, as she would pick them up into her empty hand.
+    for l in ["gamerule minecraft:spawn_mobs false", "gamerule minecraft:block_drops false"] { s.rig.console(l) }
+    let ann = s.join("Ann")
+    s.rig.accept_pending(ann)
+    for l in ["gamemode survival Ann", "attribute Ann minecraft:block_break_speed base set 1024", "tp Ann 0.5 -60 0.5 -90 40"] { s.rig.console(l) }
+    s.rig.tick_n(3)
+    s.rig.accept_pending(ann)
+    s.rig.send(ann, packet(ServerboundMovePlayerRot { y_rot: -90.0f32, x_rot: 40.0f32, flags: ON_GROUND }, State.Play))
+    s.rig.tick_n(2)
+
+    // How the plugin goes, what she hits the blocks with, what the plugin hears at each, and what's in her hand after each.
+    let ways: List<(str, str, List<String>, List<str>)> = [
+        ("looks", "iron_pickaxe", ["wears IRON_PICKAXE 1"], ["iron_pickaxe[damage=1]", "iron_pickaxe[damage=2]", "iron_pickaxe[damage=3]"]),
+        ("marks", "iron_pickaxe", ["wears IRON_PICKAXE 1"], ["iron_pickaxe[damage=1]", "iron_pickaxe[damage=2]", "iron_pickaxe[damage=3]"]),
+        // With one use left it breaks, written on or not.
+        ("looks", "iron_pickaxe[damage=249]", ["wears IRON_PICKAXE 1", "snaps IRON_PICKAXE"], [""]),
+        ("marks", "iron_pickaxe[damage=249]", ["wears IRON_PICKAXE 1", "snaps IRON_PICKAXE"], [""]),
+        // Another tool in its place is what wears, and an empty hand doesn't.
+        ("swaps", "iron_pickaxe", ["wears WOODEN_PICKAXE 1"], ["wooden_pickaxe[damage=1]"]),
+        ("empties", "iron_pickaxe", [], [""]),
+    ]
+    var sequence = 1
+    for (way, tool, want, after) in ways {
+        s.rig.console("does {way}")
+        s.rig.console("item replace entity Ann weapon.mainhand with {tool}")
+        for (turn, held) in after.enumerate() {
+            let what = "it {way}, block {turn + 1} with {tool}"
+            s.rig.console("setblock 2 -60 0 stone")
+            s.rig.tick_n(2)
+            s.listen()
+            s.log.clear()
+            s.rig.send(ann, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 2, y: -60, z: 0 }, direction: 4u8, sequence: sequence }, State.Play))
+            sequence += 1
+            s.rig.tick_n(2)
+            s.listen()
+            let told = s.log.filter(|l| l.contains("wears ") or l.contains("snaps ")).map(|l| l[(l.find("] ") ?? 0) + 2..].copy())
+            s.want(told == want, "{what}: {told}")
+            let gone = answer_fast(mut s.rig, "execute if block 2 -60 0 air")
+            s.want(gone.contains("passed"), "{what}: the block is still there: {gone}")
+            let hand = answer_fast(mut s.rig, if held.is_empty() { "execute unless items entity Ann weapon.mainhand *" } else { "execute if items entity Ann weapon.mainhand {held}" })
+            let holds = answer_fast(mut s.rig, "data get entity Ann SelectedItem")
+            s.want(hand.contains("passed"), "{what}: she doesn't hold {if held.is_empty() { "nothing" } else { held }}: {holds}")
+            if way == "marks" and not held.is_empty() { s.want(holds.contains("one more"), "{what}: what the plugin wrote on it isn't there: {holds}") }
+        }
+    }
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

@@ -315,6 +315,7 @@ En plugin laget av en Java-plugin for Paper har `follows = "paper"` i sin `plugi
 | Hvor andre hører at en blokk plasseres | Ved den nye blokken | Ved blokken som ble klikket på |
 | UUID-en til en ny verden som en slik plugin lager | Alltid den samme for en verden med det navnet | En tilfeldig, som lagres i verdenens mappe |
 | En kopi av mappen til en åpen verden som fortsatt har den verdenens UUID | En plugin kan åpne den | Den åpnes ikke, og konsollen sier hvorfor |
+| Det en plugin legger i en spillers hånd, eller tar ut av den, når en blokk er i ferd med å bli ødelagt | Endres etter at blokken er ødelagt | Endres først, og det slites |
 | Det en plugin legger i en spillers inventar når en av gjenstandene slites eller repareres | Den kan ikke legge noe der da | Det ligger der før gjenstanden slites eller repareres |
 
 Alt annet er som i spillet, og på en server uten en slik plugin er dette det også. Sett `follow-paper=false` i `calcite.properties` for å beholde også dette som i spillet. Standard er `true`. En konvertert plugin som regner med noe av dette, kan da oppføre seg annerledes enn på Paper.
