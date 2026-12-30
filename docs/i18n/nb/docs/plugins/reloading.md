@@ -10,7 +10,7 @@ description: Bytt til en ny versjon av en plugin mens serveren kjører, med /plu
 ## Slik foregår det {#what-happens}
 
 1. Kommandoen svarer med én gang. Hosten klargjør den nye versjonen utenfor ticken. Den finner pluginfilen ut fra ID-en, kontrollerer den og avgjør hvilke rettigheter pluginen får, som ved oppstart. Deretter pakker hosten ut, bygger eller kopierer det native biblioteket, eller kompilerer WASM-modulen.
-2. Ved slutten av en tick får [live-instansen](live-instance.md#the-life-of-an-instance) til den gamle versjonen, hvis den har en, `save` og `stop`. Så kjører `on_unload` i den gamle versjonen, og deretter `on_load` i den nye.
+2. Ved slutten av en tick får [live-instansen](live-instance.md#the-life-of-an-instance) til den gamle versjonen, hvis den har en, `save` og `stop`. Så kjører `on_unload` i den gamle versjonen, og deretter `on_load` i den nye. For en plugin med `follows = "paper"` og `whole_world` kommer `on_unload` før alt dette, med serverens verdener og spillere utlånt til den. Det den gjør der, er gjort før den nye versjonen lastes inn.
 3. Hvis dette lykkes, overtar den nye versjonen plassen i innlastingsrekkefølgen. Funksjonen `@on_reload` kjøres med versjonen den erstattet, og spillerne får det nye kommandotreet.
 4. Operatørene får vite hvilken versjon serveren byttet fra og til og hvor lang tid byttet tok, eller hvorfor det mislyktes.
 

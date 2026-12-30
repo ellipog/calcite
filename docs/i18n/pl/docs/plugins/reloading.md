@@ -10,7 +10,7 @@ Poleceniem `/plugin reload <id>` zastąpisz działającą wtyczkę jej aktualną
 ## Jak przebiega zmiana wersji {#what-happens}
 
 1. Odpowiedź na polecenie otrzymujesz od razu. Host przygotowuje nową wersję poza wątkiem ticków. Tak jak przy uruchamianiu serwera odnajduje plik wtyczki na podstawie jej identyfikatora, sprawdza go i ustala uprawnienia wtyczki. Następnie rozpakowuje, kompiluje lub kopiuje bibliotekę natywną albo kompiluje moduł WASM.
-2. Pod koniec ticka host wywołuje `save` i `stop` dla [instancji live](live-instance.md#the-life-of-an-instance) starej wersji, jeśli wtyczka ją ma. Następnie wywołuje `on_unload` starej wersji i `on_load` nowej.
+2. Pod koniec ticka host wywołuje `save` i `stop` dla [instancji live](live-instance.md#the-life-of-an-instance) starej wersji, jeśli wtyczka ją ma. Następnie wywołuje `on_unload` starej wersji i `on_load` nowej. W przypadku wtyczki z `follows = "paper"` i `whole_world` `on_unload` wykonuje się przed tym wszystkim, z użyczonymi jej światami i graczami serwera. To, co tam zrobi, jest gotowe, zanim wczyta się nowa wersja.
 3. Jeśli wszystko się powiedzie, nowa wersja zajmuje miejsce starej w kolejności wczytywania. Jej funkcja `@on_reload` otrzymuje numer poprzedniej wersji, a gracze dostają nowe drzewo poleceń.
 4. Operatorzy otrzymują potwierdzenie z numerami starej i nowej wersji oraz czasem trwania zmiany. W razie niepowodzenia poznają jego przyczynę.
 

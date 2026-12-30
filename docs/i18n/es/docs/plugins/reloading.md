@@ -10,7 +10,7 @@ description: Poner la nueva versión de un plugin en un servidor en marcha con /
 ## Qué pasa {#what-happens}
 
 1. El comando responde al momento. La nueva versión se prepara fuera del tick: el host encuentra el archivo del plugin por su ID, lo comprueba y decide sus capacidades como hace un arranque, y extrae, compila o copia su biblioteca nativa, o compila su módulo WASM.
-2. Al final de un tick, la [instancia live](live-instance.md#the-life-of-an-instance) de la versión antigua, si tiene una, recibe `save` y `stop`. Después se ejecuta su `on_unload`, y luego el `on_load` de la nueva.
+2. Al final de un tick, la [instancia live](live-instance.md#the-life-of-an-instance) de la versión antigua, si tiene una, recibe `save` y `stop`. Después se ejecuta su `on_unload`, y luego el `on_load` de la nueva. En un plugin con `follows = "paper"` y `whole_world`, `on_unload` va antes que todo eso, con los mundos y jugadores del servidor prestados. Lo que hace ahí queda hecho antes de que cargue la versión nueva.
 3. Si sale bien, la nueva versión ocupa el lugar de la antigua en el orden de carga. Su función `@on_reload` se ejecuta con la versión a la que sustituyó, y los jugadores reciben el nuevo árbol de comandos.
 4. Se avisa a los operadores de que se recargó, de qué versión a cuál y cuánto tardó el cambio, o de por qué no se recargó.
 

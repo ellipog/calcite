@@ -1,12 +1,13 @@
 /// What a converted plugin does as it's disabled, on a live server that stops (CAL-2839): a plugin in another file that's
 /// still on hears of it, as on Paper, where they go off one after the other, the last to load first. One that goes off hears
-/// nothing any more.
+/// nothing any more. The same as one is reloaded, before its new version is loaded.
 module test.plugin_java_off
 
-import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.fs.{make_dir_all, read, remove_dir_all, temp_dir, write}
 import std.path.{join}
 import test.support.hostile.{answer_fast}
-import test.support.java_lines.{plugin_jar}
+import test.support.java_class.{jar_of}
+import test.support.java_lines.{class_text, plugin_jar}
 import test.support.java_server.{Server, convert}
 import test.support.plugin_compiler.{has_wasm_ld, test_calx}
 
@@ -26,6 +27,8 @@ disable
 "#
 
 const LATE: str = #"
+enable
+  log "on"
 on PlayerGameModeChangeEvent
   log "mode", e.getPlayer().getName(), e.getNewGameMode()
 command same
@@ -55,6 +58,18 @@ fn sits(s: mut Server, ann: usize) {
     s.log.clear()
 }
 
+// Reloads Late while Ann sits in a minecart: what both log until it is on again.
+fn reloads(s: mut Server, ann: usize) -> List<String> {
+    sits(mut s, ann)
+    s.rig.console("plugin reload late")
+    for _ in 0..2000 {
+        s.rig.tick_n(1)
+        s.listen()
+        if s.log.any(|l| l == "[late] on") { break }
+    }
+    return s.log.filter(|l| l == "[late] on" or l == "[late] off" or (l.starts_with("[early] ") and not l.contains("abling ")))
+}
+
 pub fn main() {
     let calx = test_calx() ?? String()
     if calx.is_empty() or not has_wasm_ld() {
@@ -70,6 +85,13 @@ pub fn main() {
         let made = convert(calx.copy(), [jar], join(plugins.copy(), "{name.to_lower_root()}.calcite"))
         assert(not made.contains("aren't there") and not made.contains("never tells it"), made)
     }
+    // A version of Late that throws as it is made.
+    let made = "invokespecial org/bukkit/plugin/java/JavaPlugin.<init> ()V\n"
+    let parts = class_text("Late", LATE).split(made)
+    assert(parts.len() == 2, "the constructor of Late")
+    let broken = join(dir.copy(), "Broken.jar")
+    write(broken, jar_of(parts.join("{made}new java/lang/IllegalStateException\ndup\ninvokespecial java/lang/IllegalStateException.<init> ()V\nathrow\n")))!
+    _ = convert(calx.copy(), [broken], join(dir.copy(), "broken.calcite"))
     var s = Server.start(dir.copy(), plugins: 2)
     s.rig.console("gamerule minecraft:spawn_mobs false")
     let ann = s.join("Ann")
@@ -82,6 +104,17 @@ pub fn main() {
     s.listen()
     let before = heard(s, "early")
     s.want(before.len() == 4 and before.contains("mode Ann CREATIVE") and before.filter(|l| not l.starts_with("mode")) == ["exit Ann MINECART", "dismount Ann MINECART", "gone MINECART"], "in a command: {before}")
+
+    // A reload: what the old version does as it goes off happens, and is heard, before the new one is loaded.
+    var wanted: List<String> = ["[late] off"]
+    for l in before { wanted.push("[early] {l}") }
+    wanted.push("[late] on")
+    let good = reloads(mut s, ann)
+    s.want(good == wanted, "at a reload: {good}, in a command: {before}")
+    // One whose new version fails as it loads has gone off by then, and the old one begins again.
+    write(join(plugins.copy(), "late.calcite"), read(join(dir.copy(), "broken.calcite"))!)!
+    let bad = reloads(mut s, ann)
+    s.want(bad == wanted, "at a reload that fails: {bad}, in a command: {before}")
 
     sits(mut s, ann)
     s.stop()

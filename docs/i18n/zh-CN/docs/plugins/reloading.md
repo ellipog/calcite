@@ -10,7 +10,7 @@ description: 用 /plugin reload 在运行中的服务器上换上插件的新版
 ## 过程 {#what-happens}
 
 1. 命令立即答复。新版本在游戏刻之外准备：宿主按 ID 找到插件的文件，像启动时一样检查它并决定其能力，然后解压、构建或复制它的原生库，或编译它的 WASM 模块。
-2. 在某个游戏刻结束时，旧版本的 [live 实例](live-instance.md#the-life-of-an-instance)（如果有）收到 `save` 和 `stop`。然后运行它的 `on_unload`，再运行新版本的 `on_load`。
+2. 在某个游戏刻结束时，旧版本的 [live 实例](live-instance.md#the-life-of-an-instance)（如果有）收到 `save` 和 `stop`。然后运行它的 `on_unload`，再运行新版本的 `on_load`。对于带有 `follows = "paper"` 和 `whole_world` 的插件，`on_unload` 在这一切之前运行，此时服务器的世界和玩家会借给它。它在那里所做的事会在新版本加载之前完成。
 3. 如果成功，新版本接替旧版本在加载顺序中的位置。它的 `@on_reload` 函数以被替换的版本运行，玩家收到新的命令树。
 4. 管理员会收到通知：插件已重载、从哪个版本到哪个版本、替换用了多久，或者为什么没有重载。
 

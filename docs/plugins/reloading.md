@@ -10,7 +10,7 @@ description: Putting a plugin's new version in place on a running server with /p
 ## What happens
 
 1. The command answers at once. The new version is made ready off the tick: the host finds the plugin's file by its ID, checks it and decides its capabilities as a start does, and extracts, builds or copies its native library, or compiles its WASM module.
-2. At the end of a tick, the old version's [live instance](live-instance.md#the-life-of-an-instance), if it has one, gets `save` and `stop`. Then its `on_unload` runs, and the new version's `on_load`.
+2. At the end of a tick, the old version's [live instance](live-instance.md#the-life-of-an-instance), if it has one, gets `save` and `stop`. Then its `on_unload` runs, and the new version's `on_load`. For a plugin with `follows = "paper"` and `whole_world`, `on_unload` comes before all that, with the server's worlds and players lent to it. What it does there is done before the new version loads.
 3. If that succeeds, the new version takes the old one's place in the load order. Its `@on_reload` function runs with the version it replaced, and players get the new command tree.
 4. Operators are told it reloaded, from which version to which, and how long the swap took, or why it didn't.
 

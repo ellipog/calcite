@@ -4683,6 +4683,8 @@ pub struct PluginHost {
     // The plugins waiting for the server to lend the world or bind the recipe
     // stream before on_reload, by ID and the version each replaced (CAL-2839).
     entering: List<(String, String)> = []
+    // The IDs of those whose `on_unload` has run already for the reload that's due (CAL-2839).
+    left: List<String> = []
     /// Whether the server runs, from the end of `server_started` till it stops: what holds it up then holds players up.
     pub running: bool = false
     /// Whether players are on, as the server says before it puts new versions in place and before it starts or stops.
@@ -7531,7 +7533,7 @@ impl PluginHost {
         }
         if scope == SCOPE_LIVE { self.living = some(i) }
         if budget == Budget.Load {
-            let stops = kind == CALL_KIND_EVENT and (u32.wrap(subject) == EVENT_SERVER_STOPPING or u32.wrap(subject) == EVENT_RESTART_HANDOFF)
+            let stops = slot == SLOT_UNLOAD or (kind == CALL_KIND_EVENT and (u32.wrap(subject) == EVENT_SERVER_STOPPING or u32.wrap(subject) == EVENT_RESTART_HANDOFF))
             let given = self.plugins[i].guard.budgets
             self.plugins[i].guard.load_ms = self.loading_begins(id, given, stops)
         }
@@ -8469,6 +8471,8 @@ impl PluginHost {
         // A management RPC method's negative status is its error answer, as a service's failure
         // is, not a fault, so clients sending bad requests can't get its plugin disabled (CAL-2090).
         let faults = kind != CALL_KIND_RPC
+        // As it's put away it borrows nobody's service, `leave_for_reload`.
+        if slot == SLOT_UNLOAD { return invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, slot, Entry.Unload, scope, false, budget, 0, 0, []) }
         let winner = self.bindings.permissions
         // Like on_unload, a notification during shutdown cannot borrow a
         // service or permission provider that may already have shut down. Nor can a call made in the
@@ -12615,6 +12619,33 @@ impl PluginHost {
         return out
     }
 
+    /// The plugins that follow Paper which `finish_reloads` would now put a new version in place of, by their place, the last
+    /// to load first (CAL-2839).
+    pub fn reloads_leave(mut self) -> List<usize> {
+        var rest = self.take_readied() else return []
+        var seen = List<Readied>()
+        var out = List<usize>()
+        while not rest.is_empty() {
+            let r = rest.remove(0)
+            if let i = self.find(r.id.copy()) {
+                let is_papers = self.plugins[i].enabled and self.plugins[i].manifest.follows_paper and self.plugins[i].whole()
+                if is_papers and r.problem == none and self.reload_problem(i, r, rest) == none { out.push(i) }
+            }
+            seen.push(r)
+        }
+        self.reloads.arrived = some(seen)
+        out.sort()
+        out.reverse()
+        return out
+    }
+
+    /// Runs the `on_unload` of plugin `i` while the server's worlds and players are lent to it, as its new version is about
+    /// to be put in place. What it does then is kept as that of any call (CAL-2839).
+    pub fn leave_for_reload(mut self, i: usize) {
+        self.left.push(self.plugins[i].manifest.id.copy())
+        _ = self.call(i, String("on_unload"), SCOPE_GLOBAL, Budget.Load, CALL_KIND_RELOAD, 0, [], slot: SLOT_UNLOAD)
+    }
+
     /// The name of this run's folder of native library copies, empty before its first reload.
     pub fn reload_run(self) -> String {
         return self.reloads.run.copy()
@@ -12629,7 +12660,9 @@ impl PluginHost {
 
     pub fn finish_reloads_with<R: ReloadRegistries>(mut self, registries: mut R) -> bool {
         let readied = self.take_readied() else return false
-        return self.swap_all(readied, mut registries)
+        let swapped = self.swap_all(readied, mut registries)
+        self.left.clear()
+        return swapped
     }
 
     /// At a barrier while the server stops or restarts: tells of each new version made ready
@@ -13254,6 +13287,11 @@ impl PluginHost {
 
     // Runs plugin `i`'s `on_unload` as a live reload takes it out.
     fn unload_for_reload(mut self, i: usize) {
+        // It had its turn already, `leave_for_reload`.
+        if self.left.contains(self.plugins[i].manifest.id) {
+            self.tell_untold(i)
+            return
+        }
         self.bindings.plugin = u32.wrap(i)
         let id = self.plugins[i].manifest.id.copy()
         let token = self.begin_service_call(id, SCOPE_GLOBAL, false, [])

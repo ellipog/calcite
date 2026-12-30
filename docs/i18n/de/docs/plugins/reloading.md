@@ -10,7 +10,7 @@ Mit `/plugin reload <id>` ersetzt du ein laufendes Plugin durch die Version, die
 ## So läuft der Versionswechsel ab {#what-happens}
 
 1. Du bekommst sofort eine Antwort. Der Host bereitet die neue Version außerhalb des Ticks vor. Wie beim Serverstart sucht er die Plugin-Datei anhand der ID, prüft sie und ermittelt die Berechtigungen. Dann entpackt, erstellt oder kopiert er die native Bibliothek oder kompiliert das WASM-Modul.
-2. Am Ende eines Ticks ruft der Host für die [Live-Instanz](live-instance.md#the-life-of-an-instance) der alten Version, sofern vorhanden, `save` und `stop` auf. Danach folgen `on_unload` der alten und `on_load` der neuen Version.
+2. Am Ende eines Ticks ruft der Host für die [Live-Instanz](live-instance.md#the-life-of-an-instance) der alten Version, sofern vorhanden, `save` und `stop` auf. Danach folgen `on_unload` der alten und `on_load` der neuen Version. Bei einem Plugin mit `follows = "paper"` und `whole_world` kommt `on_unload` vor alldem, und die Welten und Spieler des Servers sind ihm dabei geliehen. Was es dort tut, geschieht, bevor die neue Version lädt.
 3. Wenn alles klappt, übernimmt die neue Version den Platz der alten in der Ladereihenfolge. Ihre Funktion `@on_reload` erhält die bisherige Versionsnummer. Die Spieler bekommen den neuen Befehlsbaum.
 4. Die Operatoren erfahren, von welcher Version auf welche der Server gewechselt hat und wie lange das gedauert hat. Schlägt der Wechsel fehl, erfahren sie den Grund.
 

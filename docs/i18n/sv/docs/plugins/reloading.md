@@ -10,7 +10,7 @@ description: Sätta en plugins nya version på plats på en server som körs med
 ## Vad som händer {#what-happens}
 
 1. Kommandot svarar direkt. Den nya versionen görs redo utanför ticken: värden hittar pluginens fil via dess id, kontrollerar den och avgör dess behörigheter som en start gör, och packar upp, bygger eller kopierar dess native bibliotek, eller kompilerar dess WASM-modul.
-2. I slutet av en tick får den gamla versionens [liveinstans](live-instance.md#the-life-of-an-instance), om den har en, `save` och `stop`. Sedan körs dess `on_unload`, och därefter den nya versionens `on_load`.
+2. I slutet av en tick får den gamla versionens [liveinstans](live-instance.md#the-life-of-an-instance), om den har en, `save` och `stop`. Sedan körs dess `on_unload`, och därefter den nya versionens `on_load`. För ett plugin med `follows = "paper"` och `whole_world` kommer `on_unload` före allt detta, med serverns världar och spelare utlånade till det. Det som görs där är klart innan den nya versionen laddas.
 3. Om det lyckas tar den nya versionen den gamlas plats i laddningsordningen. Dess `@on_reload`-funktion körs med versionen den ersatte, och spelare får det nya kommandoträdet.
 4. Operatörer får veta att den laddades om, från vilken version till vilken, och hur lång tid bytet tog, eller varför det inte gjorde det.
 
