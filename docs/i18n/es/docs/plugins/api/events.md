@@ -2099,7 +2099,7 @@ Resultado del lanzamiento solicitado. Requiere `world_write`. Solo lo recibe la 
 
 ## entity_change_block
 
-Una entidad está a punto de cambiar un bloque: un enderman coge o deja uno, un bloque que cae se asienta, una oveja pasta, un zombi rompe una puerta, una criatura o un jugador pisotea tierra de cultivo, un jugador come de una tarta, un devastador o un wither rompe lo que le estorba, o una barca un nenúfar. Cancelar deja el bloque como está. Un bloque que cae y se rechaza desaparece y no suelta nada.
+Una entidad está a punto de cambiar un bloque: un enderman coge o deja uno, un bloque que cae se asienta, una oveja pasta, un zombi rompe una puerta, una criatura o un jugador pisotea tierra de cultivo, un jugador come de una tarta, una flecha en llamas prende dinamita, un devastador o un wither rompe lo que le estorba, o una barca un nenúfar. Cancelar deja el bloque como está. Un bloque que cae y se rechaza desaparece y no suelta nada.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
