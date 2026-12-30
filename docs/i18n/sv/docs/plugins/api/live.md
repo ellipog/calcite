@@ -2874,3 +2874,26 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Z. |
 
 Resultat: `bytes`. En struktur med samma nycklar som `live_environment` ger.
+
+## live_explode_at
+
+Utlöser en explosion utan en entitet som källa. Andra pluginer kan avbryta den, ändra styrkan eller skona block. Chunken i mitten måste vara inläst. Ger true om explosionen gick av, även om den inte träffade något.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_explode_at(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, const uint8_t* damage_ptr, size_t damage_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Mittpunkten. |
+| `power` | `f32` | Styrka från 0 till 128, 4 för TNT. |
+| `fire` | `bool` | Om den lämnar eld efter sig. |
+| `blocks` | [`enum:LiveExplosion`](types.md#liveexplosion) | Vad den gör med block. |
+| `damage` | `str` | Skadetypens id, eller ingenting för en explosions egen. |
+
+Returnerar 1 för ja och 0 för nej.

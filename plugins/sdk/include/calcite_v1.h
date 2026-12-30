@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 140u
-#define CALCITE_V1_ABI_VERSION 0x1008cu
-#define CALCITE_V1_FN_COUNT 516u
+#define CALCITE_V1_ABI_MINOR 141u
+#define CALCITE_V1_ABI_VERSION 0x1008du
+#define CALCITE_V1_FN_COUNT 517u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2606,6 +2606,7 @@ typedef struct CalciteHostV1 {
     int32_t (*dialog_show)(void* host, uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);
     int32_t (*event_mend_plan)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*trade_price)(void* host, uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+    int32_t (*live_explode_at)(void* host, uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, const uint8_t* damage_ptr, size_t damage_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5186,6 +5187,11 @@ CALCITE_V1_IMPORT("event_mend_plan") int32_t calcite_v1_event_mend_plan(uint64_t
  * `bad_argument` for an invalid offer or customer. (ID 515)
  */
 CALCITE_V1_IMPORT("trade_price") int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+/* Sets off an explosion without a source entity. Other plugins can cancel it, change its power or
+ * spare blocks. The center chunk must be loaded. Returns true if the blast went off, even if it
+ * hit nothing. (ID 516)
+ */
+CALCITE_V1_IMPORT("live_explode_at") int32_t calcite_v1_live_explode_at(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, const uint8_t* damage_ptr, size_t damage_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

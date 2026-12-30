@@ -2874,3 +2874,26 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Z 坐标。 |
 
 结果： `bytes`. 键与 `live_environment` 返回的相同的复合标签。
+
+## live_explode_at
+
+引发一次没有来源实体的爆炸。其他插件可以取消爆炸、调整威力或保留部分方块。爆心所在的区块必须已加载。只要发生了爆炸，即使没有波及任何方块或实体，也返回 true。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_explode_at(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, const uint8_t* damage_ptr, size_t damage_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 中心位置。 |
+| `power` | `f32` | 威力范围为 0 至 128，TNT 的威力为 4。 |
+| `fire` | `bool` | 是否留下火焰。 |
+| `blocks` | [`enum:LiveExplosion`](types.md#liveexplosion) | 对方块的作用。 |
+| `damage` | `str` | 伤害类型的 ID；没有内容则为爆炸自身的类型。 |
+
+是则返回 1，否则返回 0。
