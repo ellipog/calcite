@@ -440,6 +440,26 @@ To polecenie odczytuje wszystkie pliki świata w folderze `<folder>`, czyli tym,
 
 Polecenie niczego nie zmienia i nie blokuje świata. Uruchom je przy zatrzymanym serwerze, bo plik, do którego serwer właśnie zapisuje dane, może zostać uznany za brakujący. Polecenie zlicza pliki tymczasowe pozostałe po zapisie (`*.tmp`), ale nie traktuje ich jako błędów.
 
+### Naprawianie plików regionów świata {#repairing-the-worlds-region-files}
+
+```
+calcite --repair-world <folder>
+```
+
+naprawia pliki regionów, bytów i punktów zainteresowania świata w folderze `<folder>`, zawierającym `level.dat` lub `level.dat_old`. Uruchom je przy zatrzymanym serwerze, jako użytkownik, który uruchamia serwer: zmienione pliki należą do tego, kto wykonuje polecenie.
+
+**Co robi.** Przez cały czas działania blokuje `session.lock` świata i zatrzymuje się, jeśli trzyma go inny serwer. Odrzuca folder bez `level.dat` ani `level.dat_old` oraz świat utrzymywany przez wtyczkę magazynującą, podając jej nazwę. Pomija `datapacks/`, `storage/`, `dimensions/<namespace>/<name>/storage/anvil/` (gdzie konwersja magazynu zachowuje stare pliki), własny folder `repair-backups/`, który `--check-world` też pomija, oraz linki do plików i folderów, wypisując wiersz dla każdego pominiętego linku. Zachowane chunki zachowują czas zapisu i są zapisywane od nowa od pierwszego sektora po nagłówku, co zagęszcza wspólne sektory i nieużywaną przestrzeń. Chunk, którego bajty są w pliku `c.X.Z.mcc`, zachowuje ten plik, a jego stub jest zapisywany od nowa; plik `c.X.Z.mcc` regionu, którego nie używa żaden zachowany chunk, jest usuwany.
+
+**Co usuwa.** Usuwa chunk, którego wpis nagłówka wskazuje do nagłówka, poza plik lub na żaden sektor, którego strumień jest ucięty lub się nie rozpakowuje, którego kompresja jest nieznana lub którego nie da się odczytać jako NBT jego rodzaju. Chunk twierdzący, że należy gdzie indziej, jest usuwany tylko wtedy, gdy chunk, którym twierdzi być, także jest w pliku i ma te same dane; jeśli dane się różnią, zostaje zachowany z ostrzeżeniem.
+
+**Co zachowuje.** Czytelny chunk z błędną lub brakującą zapisaną pozycją zostaje zachowany z ostrzeżeniem. Chunk większy niż 32 MiB zostaje zachowany z ostrzeżeniem.
+
+**Gdzie jest kopia zapasowa.** Przed zapisem, który usuwa chunk lub plik zewnętrzny, oryginalny plik regionu i każdy usuwany plik `.mcc` są kopiowane, synchronizowane i zapisywane w folderze z datą w `repair-backups/`, a polecenie wypisuje ścieżkę tego folderu. Zmienione pliki regionów są podmieniane w jednym kroku i zachowują tryb pliku.
+
+**Jak przywrócić kopię zapasową.** Zatrzymaj serwer. Skopiuj plik regionu z `<folder>/repair-backups/<date>/` z powrotem na jego dawną ścieżkę w `<folder>` (na przykład `dimensions/minecraft/overworld/region/r.0.0.mca`) i skopiuj z powrotem pliki `.mcc` z tego samego folderu. Przywrócenie pliku regionu cofa też wszystko, co zbudowano w tym regionie od naprawy. Następnie uruchom serwer ponownie.
+
+Polecenie wypisuje wiersz dla każdego usuniętego lub zachowanego z ostrzeżeniem chunka, usuniętego pliku, pominiętego linku, folderu kopii zapasowej, naprawionego lub zagęszczonego pliku i błędu, a potem podsumowanie liczące osobno pliki naprawione i zagęszczone. Kończy się kodem 1, jeśli pliku nie udało się odczytać, wylistować lub zapisać, nie nazywa się `r.X.Z.mca`, folder nie jest światem lub jest zablokowany albo wtyczka magazynująca utrzymuje świat, a w przeciwnym razie kodem 0.
+
 ## Ponowne uruchamianie po awarii {#starting-again-after-a-crash}
 
 Po awarii serwer vanilla kończy pracę i wymaga ponownego uruchomienia z zewnątrz. Calcite wznawia pracę samodzielnie. Przy `crash-guard=true`, czyli domyślnie w Linuksie i macOS, uruchamiasz proces nadzorujący. Uruchamia on serwer w osobnym procesie i wznawia jego pracę po awarii. Przez cały czas zachowuje swój identyfikator procesu, więc PID 1 w kontenerze, usługa systemd lub terminal nadal czeka na jego zakończenie. Przy restartach na gorąco pełni on rolę [procesu podtrzymującego](#the-holder).
